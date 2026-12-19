@@ -14,14 +14,74 @@ class OpeningAudio extends AudioWorkletProcessor {
   #read = 0;
   #firstSignal = -1;
   #lastSignal = -1;
-  // 100 ms holds whole cycles of both 50 and 60 Hz mains and their harmonics.
-  // Learn only from the opening room tone. Never adapt the floor upwards during speech.
+  // Measure over 100 ms, not a render quantum: each window contains whole
+  // cycles of both mains frequencies. No raw samples leave this worklet.
   #room = new Float32Array(Math.round(sampleRate / 10));
+  #pos = 0;
+  #energy = 0;
+  #difference = 0;
+  #slope = 0;
+  #previous = 0;
+  #floorEnergy = 0;
+  #floorSlope = 0;
+  #steadySamples = 0;
+  #exactRoom = true;
+  #firstDeviation = -1;
+  #lastDeviation = -1;
   #samples = 0;
-  #roomEnergy = 0;
-  #residualEnergy = 0;
-  #nonMainsEnergy = 0;
-  #roomVerified = false;
+
+  // An ambiguous opening (including a quiet vowel) is always played. Drop
+  // backlog only once *all* unread audio is inside a sustained stationary gap.
+  #observeRoom(frame: Float32Array) {
+    const period = this.#room.length;
+    let steady = 0;
+    let energy = 0;
+    let deviation = 0;
+    for (const sample of frame) {
+      const d = sample - this.#previous;
+      this.#previous = sample;
+      this.#slope += d * d;
+      const square = sample * sample;
+      energy += square;
+      this.#energy += square;
+      if (this.#samples < period) this.#room[this.#pos] = sample;
+      else {
+        const error = sample - this.#room[this.#pos]!;
+        this.#difference += error * error;
+        deviation += error * error;
+      }
+      this.#samples++;
+      if (++this.#pos < period) continue;
+      const power = this.#energy;
+      const slope = this.#slope;
+      const quiet = power > 0 && power < period * 0.02 ** 2 && slope > 0;
+      // Stationary broadband noise has a higher energy variance than hum.
+      const broadband = slope > power;
+      const tolerance = broadband ? 0.08 : 0.012;
+      if (
+        !quiet ||
+        Math.abs(power - this.#floorEnergy) > this.#floorEnergy * tolerance ||
+        Math.abs(slope - this.#floorSlope) > this.#floorSlope * 0.2
+      ) {
+        this.#steadySamples = quiet ? period : 0;
+        this.#floorEnergy = power;
+        this.#floorSlope = slope;
+      } else this.#steadySamples += period;
+      if (this.#samples <= 2 * period && (!quiet || this.#difference > power * 1e-8))
+        this.#exactRoom = false;
+      steady = this.#steadySamples;
+      this.#pos = this.#energy = this.#slope = this.#difference = 0;
+    }
+    if (energy > 0) {
+      this.#lastSignal = this.#frames.length;
+      if (this.#firstSignal < 0) this.#firstSignal = this.#lastSignal;
+    }
+    if (this.#exactRoom && deviation > 1e-14) {
+      if (this.#firstDeviation < 0) this.#firstDeviation = this.#frames.length;
+      this.#lastDeviation = this.#frames.length;
+    }
+    return steady;
+  }
 
   constructor() {
     super();
@@ -55,60 +115,31 @@ class OpeningAudio extends AudioWorkletProcessor {
     }
     const frame = input?.slice() ?? new Float32Array(output.length);
     const margin = Math.ceil((0.12 * sampleRate) / output.length);
-    let energy = 0;
-    let residual = 0;
-    const period = this.#room.length;
-    for (const sample of frame) {
-      const pos = this.#samples++ % period;
-      energy += sample * sample;
-      if (this.#samples <= period) {
-        this.#room[pos] = sample;
-        this.#roomEnergy += sample * sample;
-        // Reject periodic voiced audio that merely happens to repeat every 100 ms.
-        // Cascaded cycle differences cancel 50/60 Hz and their harmonics, even mixed.
-        const a = Math.round(sampleRate / 50);
-        const b = Math.round(sampleRate / 60);
-        if (pos >= a + b) {
-          const d = sample - this.#room[pos - a]! - this.#room[pos - b]! + this.#room[pos - a - b]!;
-          this.#nonMainsEnergy += d * d;
-        }
-      } else {
-        const difference = sample - this.#room[pos]!;
-        residual += difference * difference;
-        if (this.#samples <= 2 * period) this.#residualEnergy += difference * difference;
-        if (
-          this.#samples === 2 * period &&
-          !this.#open &&
-          this.#roomEnergy > 0 &&
-          this.#nonMainsEnergy < this.#roomEnergy * 0.001 &&
-          this.#roomEnergy < period * 0.02 ** 2 &&
-          this.#residualEnergy < this.#roomEnergy * 0.001
-        ) {
-          this.#roomVerified = true;
-          this.#firstSignal = -1;
-          this.#lastSignal = -1;
-        }
-      }
-    }
-    // Anything other than silence or the independently verified repeating floor
-    // is retained, including a quiet utterance with no louder syllable after it.
-    const roomOnly =
-      this.#roomVerified && residual * period <= this.#roomEnergy * frame.length * 0.002;
-    if (energy > 0 && !roomOnly) {
-      this.#lastSignal = this.#frames.length;
-      if (this.#firstSignal < 0) this.#firstSignal = this.#lastSignal;
-    }
+    const steady = this.#observeRoom(frame);
     this.#frames.push(frame);
     if (!this.#open) return true;
 
     // Keep a lead-in for soft consonants. Play at original speed until the first quiet
     // gap long enough to catch up without cutting across another word.
-    // The first deviation from a known floor includes soft consonants themselves.
-    const lead = this.#roomVerified ? Math.ceil((0.04 * sampleRate) / output.length) : margin;
-    if (this.#read === 0) this.#read = Math.max(0, this.#firstSignal - lead);
+    if (this.#read === 0) {
+      // Trim a pure repeating lead-in only when the *same* room tone has
+      // returned after the opening. Never erase a sound that fell to silence.
+      const repeatedRoom =
+        this.#exactRoom &&
+        this.#firstDeviation > 0 &&
+        this.#lastDeviation + margin < this.#frames.length;
+      this.#read = Math.max(
+        0,
+        repeatedRoom
+          ? this.#firstDeviation - Math.ceil((0.04 * sampleRate) / output.length)
+          : this.#firstSignal - margin,
+      );
+    }
+    const backlogSamples = (this.#frames.length - this.#read) * output.length;
     if (
       this.#firstSignal < 0 ||
       this.#read > this.#lastSignal + margin ||
+      (steady >= 0.6 * sampleRate && steady >= backlogSamples + 0.12 * sampleRate) ||
       this.#read === this.#frames.length - 1
     ) {
       this.#live = true;
@@ -123,6 +154,7 @@ class OpeningAudio extends AudioWorkletProcessor {
       this.#frames = this.#frames.slice(this.#read);
       this.#lastSignal -= this.#read;
       this.#firstSignal = 0;
+      this.#exactRoom = false;
       this.#read = 0;
     }
     return true;
