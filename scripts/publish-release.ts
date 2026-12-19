@@ -37,6 +37,9 @@ function shellQuote(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
+export const REMOTE_LINUX_REPO_EXPAND_SNIPPET =
+  'case "$repo" in "~/"*) repo="$HOME/${repo:2}" ;; esac';
+
 const REMOTE_LINUX_BUILD_SCRIPT = `
 set -euo pipefail
 repo="$1"
@@ -44,7 +47,7 @@ tag="$2"
 commit="$3"
 base_url="$4"
 expected_arch="$5"
-case "$repo" in "~/"*) repo="$HOME/\${repo#~/}" ;; esac
+${REMOTE_LINUX_REPO_EXPAND_SNIPPET}
 actual_arch="$(uname -m)"
 case "$actual_arch" in
   x86_64) actual_arch="x64" ;;
