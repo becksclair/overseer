@@ -64,6 +64,7 @@ uniform vec4 u_coronaGeom;          // x = radius, y = softRimWidth, z = outerLi
 uniform highp vec4 u_coronaParams;  // x = energy, y = driftT (unbounded), z = slowDrift.x, w = slowDrift.y
 uniform vec3 u_coronaDeep;
 uniform vec3 u_coronaMid;
+uniform vec4 u_stellarMix;
 
 const highp float INV_NOISE_SIZE = 1.0 / 128.0;
 const highp float INV_FBM_PERIOD = 1.0 / 16.0;
@@ -191,8 +192,29 @@ void main() {
   );
   vec3 coronaColor = mix(outerLightColor, rimMatchedColor, exp(-radialDist * 20.0) * 0.85);
 
-  // Premultiplied RGBA output for artifact-free GL_LINEAR upsampling and native SRC-OVER blending.
-  gl_FragColor = vec4(coronaColor * coronaAlpha, coronaAlpha);
+  float altitude = radialDist / max(radius, 0.0001);
+  float wind = texNoise3D(vec3(dir * 9.0, driftT * 0.7));
+  float strand = texNoise3D(vec3(dir * 24.0 + lightWarp * 0.6, driftT));
+  float ray = clamp(0.52 + 0.42 * wind + 0.28 * strand, 0.0, 1.0);
+  float reach = altitude / (1.0 + 0.52 * energy * lobeShape);
+  float halo = (0.42 + ray * ray) * exp(-reach * (3.7 - ray * 1.8));
+  float flare = (0.72 + 0.32 * strand + 0.23 * wind) * exp(-reach * 4.2);
+  if (altitude < 0.9 && radialLength > 0.0001) {
+    float longitude = atan(dir.y, dir.x) * (12.0 / 6.2831853) + lobeB * 0.13;
+    float foot = fract(longitude) - 0.5;
+    float prominence = 0.68 + 0.32 * fract(mod(floor(longitude), 12.0) * 0.618);
+    float height = 0.14 + (0.39 * lobeShape + energy * 0.23) * prominence;
+    vec2 loop = vec2(foot / 0.29, (altitude + 0.04) / height);
+    float arc = 1.0 - smoothstep(0.0, 0.22, abs(length(loop) - 1.0));
+    flare += arc * prominence * smoothstep(0.40, 0.94, lobeShape + 0.28 * lobeC) * (0.32 + energy * 0.52);
+  }
+  float glow = clamp((u_stellarMix.y * flare + u_stellarMix.z * halo) * 1.65, 0.0, 1.0)
+               * rimOverlap * edgeGuard;
+  float smoke = coronaAlpha * mix(u_stellarMix.x, u_stellarMix.w, smoothstep(0.0, 0.55, altitude));
+  float limb = exp(-altitude * 5.0);
+  vec3 emission = mix(vec3(1.0, 0.055, 0.42), CORONA_HOT, limb * lightBias * 0.84);
+  vec3 cloud = mix(coronaColor, emission, 0.45 * limb) * smoke;
+  gl_FragColor = vec4(cloud + emission * glow * (1.0 - cloud), smoke + glow * (1.0 - smoke));
 }
 `;
 
@@ -208,7 +230,8 @@ uniform highp float u_time;
 uniform vec4 u_audio;
 uniform highp vec4 u_cumulativeAudio;
 uniform vec4 u_orbGeom;   // x = radius, y = softRimWidth, z = coreOpacity, w = audioEnergy
-uniform vec2 u_orbAnim;   // x = overallSoundScale, y = microAmp
+uniform vec4 u_orbAnim;
+uniform vec4 u_stellarMix;
 uniform vec3 u_mainColor;
 uniform vec3 u_lowColor;
 uniform vec3 u_midColor;
@@ -266,9 +289,7 @@ void main() {
 
   highp float radialLength = length(v_lifted);
   float dist = radialLength - radius;
-  float edge = 1.0 - smoothstep(-softRimWidth * 0.7, softRimWidth, dist);
-  float coreAlpha = edge * coreOpacity;
-  if (coreAlpha <= 0.001) {
+  if (dist >= softRimWidth) {
     gl_FragColor = vec4(0.0);
     return;
   }
@@ -390,6 +411,25 @@ void main() {
     (1.0 - smoothstep(0.12, 0.42, fineColorNoise)) * 0.018
   );
 
+  float rim = 0.0;
+  if (u_orbAnim.z > 0.0) {
+    vec2 p = v_orbUv * 2.0 - 1.0;
+    float r2 = dot(p, p);
+    float cell = texNoise3D(vec3(p * 3.4 + vec2(noiseX, noiseY), time * 0.56));
+    float granule = texNoise3D(vec3(p * 9.0 + cell, time * 0.91));
+    float fleck = texNoise3D(vec3(p * 18.0 + granule, time * 1.17));
+    float convection = 0.074 * granule + 0.048 * fleck + 0.076 * cell;
+    float heat = 0.746 - 0.259 * r2 - 0.123 * p.y + convection * (1.0 + 0.36 * u_orbAnim.w);
+    float light = 0.995 - 0.5 * r2 - 0.07 * p.y + 0.054 * noiseX + 0.027 * cell;
+    vec3 flare = mix(vec3(0.70, 0.06, 0.38), vec3(1.0, 0.32, 0.57), smoothstep(0.29, 0.61, heat));
+    flare = mix(flare, vec3(1.0, 0.98, 0.98), smoothstep(0.56, 1.04, heat));
+    vec3 halo = mix(vec3(0.87, 0.12, 0.49), vec3(1.0, 0.98, 0.99), smoothstep(0.41, 0.98, light));
+    vec3 stellar = color * u_stellarMix.x + flare * u_stellarMix.y + halo * u_stellarMix.z;
+    color = mix(color, stellar, u_orbAnim.z);
+    rim = (0.65 * cell + 0.56 * granule + 0.37 * fleck) * u_orbAnim.z;
+  }
+  float edge = smoothstep(-0.7 - 0.72 * u_orbAnim.z + rim, 1.0, dist / softRimWidth);
+  float coreAlpha = (1.0 - edge) * coreOpacity;
   gl_FragColor = vec4(color * coreAlpha, coreAlpha);
 }
 `;

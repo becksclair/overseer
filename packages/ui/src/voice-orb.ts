@@ -772,7 +772,7 @@ export class VoiceOrb {
     gl.uniform4fv(pipe.orbUniforms.audio, this.audio);
     gl.uniform4fv(pipe.orbUniforms.cumulativeAudio, this.cumulative);
     gl.uniform4f(pipe.orbUniforms.orbGeom, radiusNorm, softRimWidth, coreOpacity, audioEnergy);
-    gl.uniform2f(pipe.orbUniforms.orbAnim, overallSoundScale, microAmp);
+    gl.uniform4f(pipe.orbUniforms.orbAnim, overallSoundScale, microAmp, 1 - analysis, outputEnergy);
     gl.uniform3f(pipe.orbUniforms.mainColor, mainR, mainG, mainB);
     gl.uniform3f(pipe.orbUniforms.lowColor, lowR, lowG, lowB);
     gl.uniform3f(pipe.orbUniforms.midColor, midR, midG, midB);
@@ -1026,7 +1026,11 @@ export class VoiceOrb {
       coronaDeep: gl.getUniformLocation(coronaProgram, "u_coronaDeep"),
       coronaMid: gl.getUniformLocation(coronaProgram, "u_coronaMid"),
     };
+    const setStellarMix = (program: WebGLProgram) => {
+      gl.uniform4f(gl.getUniformLocation(program, "u_stellarMix"), 0.55, 0.24, 0.21, 0.75);
+    };
     gl.useProgram(coronaProgram);
+    setStellarMix(coronaProgram);
     gl.uniform1i(coronaUniforms.noiseTex, 0);
 
     const blitUniforms: BlitUniforms = {
@@ -1054,6 +1058,7 @@ export class VoiceOrb {
       highColor: gl.getUniformLocation(orbProgram, "u_highColor"),
     };
     gl.useProgram(orbProgram);
+    setStellarMix(orbProgram);
     gl.uniform1i(orbUniforms.noiseTex, 0);
 
     this.pipeline = {
