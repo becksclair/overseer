@@ -4,18 +4,27 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  ALERT_WINDOW_SEC,
+  candidateMetadataMatches,
   canSkipDevicePoll,
   compareSemver,
   computeIosBuildNumber,
   DAY_SEC,
   decideIpadSyncAction,
   evaluateDeviceIdle,
+  fingerprintArcoreKey,
+  formatIpadFailureNotification,
+  formatXcodebuildFailure,
   isSingleDeviceLocalProfile,
+  isXcodeSigningAccountError,
+  MIN_NEW_LIFE_SEC,
   parseStableReleaseRecord,
   profileMatchesTarget,
   renderLaunchAgentPlist,
+  RENEW_WINDOW_SEC,
   resolveGitCommitForTarget,
   runIpadSync,
+  shouldNotifyIpadFailure,
   type DaemonDeviceActivity,
   type InstalledIpadApp,
   type IpadReceipt,
@@ -137,6 +146,47 @@ describe("ipad-updater pure logic", () => {
       expect(upgrade.targetTag).toBe("v10.4.0");
       expect(upgrade.targetCommit).toBe(COMMIT_B);
       expect(upgrade.targetBuildNumber).toBe(10_004_001);
+      expect(upgrade.minExpirySec).toBe(NOW + RENEW_WINDOW_SEC);
+    }
+
+    const midWindowUpgrade = decideIpadSyncAction({
+      nowSec: NOW,
+      force: false,
+      installed: makeInstalled("10.21.0"),
+      receipt: { version: "10.21.0", expires: NOW + 2.5 * DAY_SEC, url: OLD_URL },
+      cachedProfileExpirySec: null,
+      stable: makeStable("10.27.0"),
+    });
+    expect(midWindowUpgrade.action).toBe("upgrade");
+    if (midWindowUpgrade.action === "upgrade") {
+      expect(midWindowUpgrade.minExpirySec).toBe(NOW + RENEW_WINDOW_SEC);
+      expect(NOW + 2.5 * DAY_SEC).toBeGreaterThan(midWindowUpgrade.minExpirySec);
+    }
+
+    const dueUpgrade = decideIpadSyncAction({
+      nowSec: NOW,
+      force: false,
+      installed: makeInstalled("10.21.0"),
+      receipt: { version: "10.21.0", expires: NOW + 1.5 * DAY_SEC, url: OLD_URL },
+      cachedProfileExpirySec: null,
+      stable: makeStable("10.27.0"),
+    });
+    expect(dueUpgrade.action).toBe("upgrade");
+    if (dueUpgrade.action === "upgrade") {
+      expect(dueUpgrade.minExpirySec).toBe(NOW + MIN_NEW_LIFE_SEC);
+    }
+
+    const forcedUpgrade = decideIpadSyncAction({
+      nowSec: NOW,
+      force: true,
+      installed: makeInstalled("10.21.0"),
+      receipt: { version: "10.21.0", expires: NOW + 2.5 * DAY_SEC, url: OLD_URL },
+      cachedProfileExpirySec: null,
+      stable: makeStable("10.27.0"),
+    });
+    expect(forcedUpgrade.action).toBe("upgrade");
+    if (forcedUpgrade.action === "upgrade") {
+      expect(forcedUpgrade.minExpirySec).toBe(NOW + MIN_NEW_LIFE_SEC);
     }
 
     const noop = decideIpadSyncAction({
@@ -326,6 +376,102 @@ describe("ipad-updater pure logic", () => {
     expect(plist).toContain("<string>/usr/bin/lockf</string>");
     expect(plist).toContain("<integer>900</integer>");
     expect(plist).toContain("OVERSEER_IPAD_UPDATER_LOCKED");
+  });
+
+  test("formats xcodebuild failure errors cleanly, scrubs secrets, and classifies signing-account notifications", () => {
+    const formatted = formatXcodebuildFailure(
+      65,
+      [
+        "/tmp/build/App.xcodeproj: error: No Accounts: Add a new account in Accounts settings. (in target 'App' from project 'App')",
+        "/tmp/build/App.xcodeproj: error: No profiles for 'com.heliasar.overseer' were found: Xcode couldn't find any iOS App Development provisioning profiles matching 'com.heliasar.overseer'. (in target 'App' from project 'App')",
+        "** BUILD FAILED **",
+      ].join("\n"),
+      "key=SECRET_IOS_ARCORE_KEY_12345678",
+      ["SECRET_IOS_ARCORE_KEY_12345678"],
+    );
+    expect(formatted).toContain("xcodebuild failed (65):");
+    expect(formatted).toContain("No Accounts: Add a new account in Accounts settings.");
+    expect(formatted).toContain("No profiles for 'com.heliasar.overseer' were found");
+    expect(formatted).not.toContain("SECRET_IOS_ARCORE_KEY_12345678");
+
+    const fallback = formatXcodebuildFailure(
+      65,
+      "",
+      "fatal failure with SECRET_IOS_ARCORE_KEY_12345678\n",
+      ["SECRET_IOS_ARCORE_KEY_12345678"],
+    );
+    expect(fallback).toBe("xcodebuild failed (65): fatal failure with [redacted]");
+
+    expect(isXcodeSigningAccountError(formatted)).toBe(true);
+    expect(isXcodeSigningAccountError("Overseer has an active control session")).toBe(false);
+    expect(
+      shouldNotifyIpadFailure({
+        mode: "sync",
+        remainingSec: 1.5 * DAY_SEC,
+        reason: formatted,
+      }),
+    ).toBe(true);
+    expect(
+      shouldNotifyIpadFailure({
+        mode: "sync",
+        remainingSec: 1.5 * DAY_SEC,
+        reason: "Skadi unreachable on Wi-Fi",
+      }),
+    ).toBe(false);
+    expect(
+      shouldNotifyIpadFailure({
+        mode: "sync",
+        remainingSec: ALERT_WINDOW_SEC - 60,
+        reason: "Skadi unreachable on Wi-Fi",
+      }),
+    ).toBe(true);
+    expect(
+      shouldNotifyIpadFailure({
+        mode: "prepare",
+        remainingSec: 60,
+        reason: formatted,
+      }),
+    ).toBe(false);
+    expect(formatIpadFailureNotification("Skadi", formatted)).toContain(
+      "Xcode Settings → Accounts",
+    );
+  });
+
+  test("invalidates cached candidate reuse when ARCore iOS key presence or value changes", () => {
+    const keyHashA = fingerprintArcoreKey("AIzaSyTestKeyA1234567890");
+    const keyHashB = fingerprintArcoreKey("AIzaSyTestKeyB1234567890");
+    expect(keyHashA).toMatch(/^[0-9a-f]{64}$/);
+    expect(keyHashA).not.toBe(keyHashB);
+    expect(fingerprintArcoreKey(undefined)).toBeNull();
+    expect(fingerprintArcoreKey("   ")).toBeNull();
+
+    const baseExpected = {
+      version: "10.27.0",
+      buildNumber: 10_027_001,
+      commit: COMMIT_B,
+      arcoreKeyHash: keyHashA,
+    };
+    const legacyMeta = {
+      version: "10.27.0",
+      buildNumber: 10_027_001,
+      commit: COMMIT_B,
+    };
+    expect(candidateMetadataMatches(legacyMeta, baseExpected)).toBe(false);
+    expect(candidateMetadataMatches({ ...legacyMeta, arcoreKeyHash: keyHashA }, baseExpected)).toBe(
+      true,
+    );
+    expect(candidateMetadataMatches({ ...legacyMeta, arcoreKeyHash: keyHashB }, baseExpected)).toBe(
+      false,
+    );
+    expect(
+      candidateMetadataMatches(
+        { ...legacyMeta, arcoreKeyHash: keyHashA },
+        { ...baseExpected, arcoreKeyHash: null },
+      ),
+    ).toBe(false);
+    expect(candidateMetadataMatches(legacyMeta, { ...baseExpected, arcoreKeyHash: null })).toBe(
+      true,
+    );
   });
 });
 

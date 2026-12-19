@@ -178,6 +178,7 @@ final class VoicePeer: CAPPlugin, CAPBridgedPlugin, RTCPeerConnectionDelegate,
   private var videoCapturer: RTCVideoCapturer?
   private var videoTrack: RTCVideoTrack?
   private var outputGain: Double = 1.0
+  private var outputEnabled = true
   private var id: String?
   private var pending: CAPPluginCall?
   private let constraints = RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)
@@ -209,6 +210,7 @@ final class VoicePeer: CAPPlugin, CAPBridgedPlugin, RTCPeerConnectionDelegate,
       } else {
         outputGain = 1.0
       }
+      outputEnabled = call.getBool("outputEnabled") ?? true
       let track = factory.audioTrack(withTrackId: "microphone")
       microphone = track
       track.isEnabled = call.getBool("inputEnabled") ?? true
@@ -296,7 +298,7 @@ final class VoicePeer: CAPPlugin, CAPBridgedPlugin, RTCPeerConnectionDelegate,
       peer.setRemoteDescription(RTCSessionDescription(type: .answer, sdp: sdp)) { error in
         DispatchQueue.main.async {
           if peer === self.peer && error == nil {
-            self.applyRemoteOutputGain()
+            self.applyRemoteOutputAudio()
             if let currentId = self.id, let transceiver = self.videoTransceiver, self.videoSender != nil {
               var direction = RTCRtpTransceiverDirection.inactive
               let videoAccepted =
@@ -339,7 +341,9 @@ final class VoicePeer: CAPPlugin, CAPBridgedPlugin, RTCPeerConnectionDelegate,
         call.reject("Call ended")
         return
       }
-      microphone.isEnabled = call.getBool("inputEnabled") == true
+      microphone.isEnabled = call.getBool("inputEnabled") ?? true
+      outputEnabled = call.getBool("outputEnabled") ?? true
+      applyRemoteOutputAudio()
       call.resolve()
     }
   }
@@ -443,11 +447,13 @@ final class VoicePeer: CAPPlugin, CAPBridgedPlugin, RTCPeerConnectionDelegate,
     }
   }
 
-  private func applyRemoteOutputGain() {
-    guard let peer, outputGain != 1.0 else { return }
+  private func applyRemoteOutputAudio() {
+    guard let peer else { return }
+    let targetVolume = outputEnabled ? outputGain : 0.0
     for receiver in peer.receivers {
       if let audioTrack = receiver.track as? RTCAudioTrack {
-        audioTrack.source.volume = outputGain
+        audioTrack.isEnabled = outputEnabled
+        audioTrack.source.volume = targetVolume
       }
     }
   }
@@ -458,6 +464,7 @@ final class VoicePeer: CAPPlugin, CAPBridgedPlugin, RTCPeerConnectionDelegate,
     pending = nil
     id = nil
     outputGain = 1.0
+    outputEnabled = true
     VoicePeerVideoBridge.shared.unregisterPeer(peerId: closingId, owner: self)
     videoSender?.track = nil
     videoTrack?.isEnabled = false
@@ -509,7 +516,7 @@ final class VoicePeer: CAPPlugin, CAPBridgedPlugin, RTCPeerConnectionDelegate,
   func peerConnection(_ connection: RTCPeerConnection, didChange state: RTCSignalingState) {}
   func peerConnection(_ connection: RTCPeerConnection, didAdd stream: RTCMediaStream) {
     DispatchQueue.main.async {
-      if self.peer === connection { self.applyRemoteOutputGain() }
+      if self.peer === connection { self.applyRemoteOutputAudio() }
     }
   }
   func peerConnection(
@@ -517,7 +524,14 @@ final class VoicePeer: CAPPlugin, CAPBridgedPlugin, RTCPeerConnectionDelegate,
     streams mediaStreams: [RTCMediaStream]
   ) {
     DispatchQueue.main.async {
-      if self.peer === connection { self.applyRemoteOutputGain() }
+      if self.peer === connection { self.applyRemoteOutputAudio() }
+    }
+  }
+  func peerConnection(
+    _ connection: RTCPeerConnection, didStartReceivingOn transceiver: RTCRtpTransceiver
+  ) {
+    DispatchQueue.main.async {
+      if self.peer === connection { self.applyRemoteOutputAudio() }
     }
   }
   func peerConnection(_ connection: RTCPeerConnection, didRemove stream: RTCMediaStream) {}
