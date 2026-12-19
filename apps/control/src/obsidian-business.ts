@@ -339,6 +339,8 @@ export type BusinessNoteContext = Readonly<{
 export type ReadBusinessContextOptions = {
   includePreferencesScopes?: readonly PreferenceScope[];
   includeStandingInstructionsScope?: boolean;
+  fallbackCategory?: string;
+  fallbackGoal?: string;
 };
 
 export type BusinessDetailUpdate = {
@@ -441,7 +443,7 @@ function splitDirAndFile(relativePath: string): { dir: string; file: string } {
 function sanitizeBusinessFilename(businessName: string): string {
   const cleaned = businessName
     .replace(/[\r\n\t\p{Cc}]+/gu, " ")
-    .replace(/[/\\:*?"<>|]/g, " ")
+    .replace(/[/\\:*?"<>|[\]]/g, " ")
     .replace(/^\.+/, "")
     .replace(/\s+/g, " ")
     .trim();
@@ -568,11 +570,24 @@ type SectionSpan = {
   endExclusive: number;
 };
 
+/** Returns the first line index after a leading YAML frontmatter block (`--- ... ---`), or `0`. */
+function findFrontmatterEndLine(lines: readonly string[]): number {
+  if (lines.length < 2 || lines[0]!.trim() !== "---") return 0;
+  for (let i = 1; i < lines.length; i++) {
+    const trimmed = lines[i]!.trim();
+    if (trimmed === "---" || trimmed === "...") {
+      return i + 1;
+    }
+  }
+  return 0;
+}
+
 function scanMarkdownSections(lines: readonly string[]): SectionSpan[] {
   const closedFences = findClosedFenceLineIndices(lines);
+  const startIndex = findFrontmatterEndLine(lines);
   const headers: { level: number; title: string; start: number; end: number }[] = [];
 
-  for (let i = 0; i < lines.length; i++) {
+  for (let i = startIndex; i < lines.length; i++) {
     if (closedFences.has(i)) continue;
     const line = lines[i]!;
     const nextLine = i + 1 < lines.length && !closedFences.has(i + 1) ? lines[i + 1] : undefined;
@@ -696,29 +711,46 @@ export function inferPreferenceScopes(input: {
 // Index Parsing & Non-Destructive Index Updating
 // ============================================================================
 
-function parseWikilinkTarget(cell: string, businessesDir: string): string | undefined {
+function parseWikilinkTarget(
+  cell: string,
+  businessesDir: string,
+  disallowedFilenames: readonly string[] = [
+    DEFAULT_BUSINESS_DIRECTORY_FILENAME,
+    LEGACY_BUSINESS_INDEX_FILENAME,
+  ],
+): string | undefined {
   const trimmed = cell.trim();
   const wiki = /^\[\[([^\]|]+)(?:\|[^\]]+)?\]\]$/.exec(trimmed);
   const raw = wiki ? wiki[1]!.trim() : trimmed;
   if (!raw) return undefined;
   const withExt = raw.endsWith(".md") ? raw : `${raw}.md`;
-  if (withExt.includes("/")) {
-    try {
-      return normalizeRelativeVaultPath(withExt);
-    } catch {
-      return undefined;
-    }
-  }
+
+  let resolved: string;
   try {
-    return normalizeRelativeVaultPath(`${businessesDir}/${withExt}`);
+    if (withExt.includes("/")) {
+      resolved = normalizeRelativeVaultPath(withExt);
+    } else {
+      resolved = normalizeRelativeVaultPath(`${businessesDir}/${withExt}`);
+    }
   } catch {
     return undefined;
   }
+
+  // Strictly contain all business index links inside `businessesDir/` and exclude index files.
+  const normalizedBusinessesDir = normalizeRelativeVaultPath(businessesDir);
+  if (!resolved.startsWith(`${normalizedBusinessesDir}/`)) return undefined;
+  const relUnderDir = resolved.slice(normalizedBusinessesDir.length + 1);
+  if (disallowedFilenames.some((name) => relUnderDir === name)) return undefined;
+  return resolved;
 }
 
 export function parseBusinessIndexMarkdown(
   markdown: string,
   businessesDir: string = DEFAULT_BUSINESSES_DIR,
+  disallowedFilenames: readonly string[] = [
+    DEFAULT_BUSINESS_DIRECTORY_FILENAME,
+    LEGACY_BUSINESS_INDEX_FILENAME,
+  ],
 ): BusinessIndexEntry[] {
   const lines = markdown.replace(/^\uFEFF/, "").split(/\r?\n/);
   const closedFences = findClosedFenceLineIndices(lines);
@@ -756,7 +788,7 @@ export function parseBusinessIndexMarkdown(
     const rawAliases = cells[3] ?? "";
     const rawCategory = cells[4] ?? "";
     const rawUpdated = cells[5] ?? "";
-    const path = parseWikilinkTarget(fileCell, businessesDir);
+    const path = parseWikilinkTarget(fileCell, businessesDir, disallowedFilenames);
     if (!businessName || !path) continue;
 
     const normalizedPhone = rawPhone ? normalizeE164PhoneNumber(rawPhone) : undefined;
@@ -780,11 +812,20 @@ export function parseBusinessIndexMarkdown(
   return entries;
 }
 
-function formatIndexRow(entry: BusinessIndexEntry): string {
-  const baseName = splitDirAndFile(entry.path).file.replace(/\.md$/i, "");
+function formatIndexRow(
+  entry: BusinessIndexEntry,
+  businessesDir: string = DEFAULT_BUSINESSES_DIR,
+): string {
+  const normalizedBusinessesDir = normalizeRelativeVaultPath(businessesDir);
+  const relUnderDir = entry.path.startsWith(`${normalizedBusinessesDir}/`)
+    ? entry.path.slice(normalizedBusinessesDir.length + 1)
+    : splitDirAndFile(entry.path).file;
+  const fileLink = relUnderDir.includes("/")
+    ? `[[${escapeTableCell(entry.path.replace(/\.md$/i, ""))}]]`
+    : `[[${escapeTableCell(relUnderDir.replace(/\.md$/i, ""))}]]`;
   const cols = [
     escapeTableCell(entry.businessName),
-    `[[${escapeTableCell(baseName)}]]`,
+    fileLink,
     escapeTableCell(entry.phoneNumber ?? ""),
     escapeTableCell(entry.aliases.join(", ")),
     escapeTableCell(entry.category ?? ""),
@@ -802,7 +843,7 @@ export function upsertBusinessIndexMarkdown(
   const bom = hasBom ? "\uFEFF" : "";
   const content = hasBom ? existing.slice(1) : existing;
   const eol = content.includes("\r\n") ? "\r\n" : "\n";
-  const newRow = formatIndexRow(entry);
+  const newRow = formatIndexRow(entry, businessesDir);
 
   if (!content.trim()) {
     return (
@@ -958,21 +999,32 @@ function upsertLabeledFieldsInSection(
 
   const closedFences = findClosedFenceLineIndices(lines);
   const toAppend: string[] = [];
+  const duplicateIndicesToRemove = new Set<number>();
 
   for (const field of fields) {
     const targetLabel = normalizeLookupText(field.label);
-    let replaced = false;
+    let replacedFirst = false;
     for (let i = existing.headerEnd + 1; i < existing.endExclusive; i++) {
       if (closedFences.has(i)) continue;
       const match = LABELED_FIELD_RE.exec(lines[i]!);
       if (match && normalizeLookupText(match[1]!) === targetLabel) {
-        lines[i] = field.line;
-        replaced = true;
-        break;
+        if (!replacedFirst) {
+          lines[i] = field.line;
+          replacedFirst = true;
+        } else {
+          duplicateIndicesToRemove.add(i);
+        }
       }
     }
-    if (!replaced) {
+    if (!replacedFirst) {
       toAppend.push(field.line);
+    }
+  }
+
+  if (duplicateIndicesToRemove.size > 0) {
+    const descending = [...duplicateIndicesToRemove].toSorted((a, b) => b - a);
+    for (const idx of descending) {
+      lines.splice(idx, 1);
     }
   }
 
@@ -988,38 +1040,56 @@ function upsertHeaderMetadataFields(
   fields: readonly { label: string; line: string }[],
 ): void {
   if (fields.length === 0) return;
+  const bodyStart = findFrontmatterEndLine(lines);
   const sections = scanMarkdownSections(lines);
   const h1 = sections.find((s) => s.level === 1);
-  const firstH2 = sections.find((s) => s.level === 2);
-
-  const rangeStart = h1 ? h1.headerEnd + 1 : 0;
+  const rangeStart = h1 ? h1.headerEnd + 1 : bodyStart;
+  const firstH2 = sections.find((s) => s.level === 2 && s.headerStart >= rangeStart);
   const rangeEnd = firstH2 ? firstH2.headerStart : lines.length;
   const closedFences = findClosedFenceLineIndices(lines);
 
   const toInsert: string[] = [];
+  const duplicateIndicesToRemove = new Set<number>();
+
   for (const field of fields) {
     const targetLabel = normalizeLookupText(field.label);
-    let replaced = false;
+    let replacedFirst = false;
     for (let i = rangeStart; i < rangeEnd; i++) {
       if (closedFences.has(i)) continue;
       const match = LABELED_FIELD_RE.exec(lines[i]!);
       if (match && normalizeLookupText(match[1]!) === targetLabel) {
-        lines[i] = field.line;
-        replaced = true;
-        break;
+        if (!replacedFirst) {
+          lines[i] = field.line;
+          replacedFirst = true;
+        } else {
+          duplicateIndicesToRemove.add(i);
+        }
       }
     }
-    if (!replaced) {
+    if (!replacedFirst) {
       toInsert.push(field.line);
     }
   }
 
+  if (duplicateIndicesToRemove.size > 0) {
+    const descending = [...duplicateIndicesToRemove].toSorted((a, b) => b - a);
+    for (const idx of descending) {
+      lines.splice(idx, 1);
+    }
+  }
+
   if (toInsert.length > 0) {
-    let insertAt = rangeEnd;
-    while (insertAt > rangeStart && lines[insertAt - 1]!.trim() === "") {
+    const refreshedSections = scanMarkdownSections(lines);
+    const refreshedH1 = refreshedSections.find((s) => s.level === 1);
+    const refreshedStart = refreshedH1 ? refreshedH1.headerEnd + 1 : bodyStart;
+    const refreshedFirstH2 = refreshedSections.find(
+      (s) => s.level === 2 && s.headerStart >= refreshedStart,
+    );
+    let insertAt = refreshedFirstH2 ? refreshedFirstH2.headerStart : lines.length;
+    while (insertAt > refreshedStart && lines[insertAt - 1]!.trim() === "") {
       insertAt--;
     }
-    if (h1 && insertAt === h1.headerEnd + 1 && lines[insertAt]?.trim() !== "") {
+    if (refreshedH1 && insertAt === refreshedH1.headerEnd + 1 && lines[insertAt]?.trim() !== "") {
       lines.splice(insertAt, 0, "", ...toInsert);
     } else {
       lines.splice(insertAt, 0, ...toInsert);
@@ -1307,9 +1377,9 @@ export function parseBusinessNoteMarkdown(
   } = {},
 ): Omit<BusinessNoteContext, "preferences" | "loadedPreferencePaths"> {
   const now = options.now ?? new Date();
-  const fallbackDate = options.fileMtimeIsoDate;
   const canonicalPointer = formatObsidianCanonicalPointer(path);
   const lines = scrubbedMarkdown.replace(/^\uFEFF/, "").split(/\r?\n/);
+  const bodyStart = findFrontmatterEndLine(lines);
   const closedFences = findClosedFenceLineIndices(lines);
   const sections = scanMarkdownSections(lines);
 
@@ -1317,9 +1387,45 @@ export function parseBusinessNoteMarkdown(
   const defaultName = splitDirAndFile(path).file.replace(/\.md$/i, "");
   const businessName = h1?.title.trim() || defaultName;
 
-  const firstH2 = sections.find((s) => s.level === 2);
-  const headerStart = h1 ? h1.headerEnd + 1 : 0;
+  const headerStart = h1 ? h1.headerEnd + 1 : bodyStart;
+  const firstH2 = sections.find((s) => s.level === 2 && s.headerStart >= headerStart);
   const headerEnd = firstH2 ? firstH2.headerStart : lines.length;
+
+  /**
+   * Builds provenance for a parsed note line. Lines WITHOUT an explicit `[observed: YYYY-MM-DD]`
+   * tag MUST NOT inherit the file's latest mtime as `"fresh"` (otherwise an unrelated note edit
+   * would silently refresh old untagged facts); untagged lines are capped at `"aging"`.
+   */
+  const buildNoteLineProvenance = (params: {
+    provenanceClass: ProvenanceClass;
+    sourceKind: ProvenanceSourceKind;
+    sourceId: string;
+    observedAt?: string;
+    category: ProvenanceFactCategory;
+    verifiedBy: string;
+  }): ProvenanceRecord => {
+    if (params.observedAt) {
+      return createProvenanceRecord(
+        {
+          ...params,
+          sourcePathOrUrl: path,
+          canonicalPointer,
+        },
+        now,
+      );
+    }
+    return {
+      provenanceClass: params.provenanceClass,
+      sourceKind: params.sourceKind,
+      sourceId: params.sourceId,
+      sourcePathOrUrl: path,
+      observedAt: "untagged",
+      freshness: "aging",
+      category: params.category,
+      verifiedBy: params.verifiedBy,
+      canonicalPointer,
+    };
+  };
 
   let aliases: string[] = [];
   let category: string | undefined;
@@ -1358,19 +1464,14 @@ export function parseBusinessNoteMarkdown(
       if (!parsed.text) continue;
       standingInstructions.push({
         value: parsed.text,
-        provenance: createProvenanceRecord(
-          {
-            provenanceClass: "owner_instruction",
-            sourceKind: "obsidian_owner_instruction",
-            sourceId: `obsidian:${path}#standing`,
-            sourcePathOrUrl: path,
-            observedAt: parsed.observedAt ?? fallbackDate,
-            category: "standing_instruction",
-            verifiedBy: parsed.verifiedBy || "owner",
-            canonicalPointer,
-          },
-          now,
-        ),
+        provenance: buildNoteLineProvenance({
+          provenanceClass: "owner_instruction",
+          sourceKind: "obsidian_owner_instruction",
+          sourceId: `obsidian:${path}#standing`,
+          observedAt: parsed.observedAt,
+          category: "standing_instruction",
+          verifiedBy: parsed.verifiedBy || "owner",
+        }),
       });
     }
   }
@@ -1423,21 +1524,15 @@ export function parseBusinessNoteMarkdown(
         key === "phone" ? (normalizeE164PhoneNumber(parsed.text) ?? parsed.text) : parsed.text;
       const fact: ProvenancedFact<string> = {
         value,
-        provenance: createProvenanceRecord(
-          {
-            provenanceClass,
-            sourceKind,
-            sourceId: `obsidian:${path}#verified:${key}`,
-            sourcePathOrUrl: path,
-            observedAt: parsed.observedAt ?? fallbackDate,
-            category: categoryForField,
-            verifiedBy:
-              parsed.verifiedBy ||
-              (provenanceClass === "owner_instruction" ? "owner" : "owner_note"),
-            canonicalPointer,
-          },
-          now,
-        ),
+        provenance: buildNoteLineProvenance({
+          provenanceClass,
+          sourceKind,
+          sourceId: `obsidian:${path}#verified:${key}`,
+          observedAt: parsed.observedAt,
+          category: categoryForField,
+          verifiedBy:
+            parsed.verifiedBy || (provenanceClass === "owner_instruction" ? "owner" : "owner_note"),
+        }),
       };
 
       if (key === "phone") phoneNumber = fact;
@@ -1464,19 +1559,14 @@ export function parseBusinessNoteMarkdown(
       // Fail closed: lines under External Claims can NEVER promote above `external_claim`.
       externalClaims.push({
         value: parsed.text,
-        provenance: createProvenanceRecord(
-          {
-            provenanceClass: "external_claim",
-            sourceKind: "obsidian_external_claim",
-            sourceId: `obsidian:${path}#external`,
-            sourcePathOrUrl: path,
-            observedAt: parsed.observedAt ?? fallbackDate,
-            category: "general",
-            verifiedBy: parsed.verifiedBy || "unverified_external",
-            canonicalPointer,
-          },
-          now,
-        ),
+        provenance: buildNoteLineProvenance({
+          provenanceClass: "external_claim",
+          sourceKind: "obsidian_external_claim",
+          sourceId: `obsidian:${path}#external`,
+          observedAt: parsed.observedAt,
+          category: "general",
+          verifiedBy: parsed.verifiedBy || "unverified_external",
+        }),
       });
     }
   }
@@ -1520,31 +1610,45 @@ function parsePreferenceNoteMarkdown(
 ): ScopedPreferenceContext {
   const now = options.now ?? new Date();
   const lines = scrubbedMarkdown.replace(/^\uFEFF/, "").split(/\r?\n/);
+  const bodyStart = findFrontmatterEndLine(lines);
   const closedFences = findClosedFenceLineIndices(lines);
   const rules: ProvenancedFact<string>[] = [];
   const canonicalPointer = formatObsidianCanonicalPointer(path);
 
-  for (let i = 0; i < lines.length; i++) {
+  for (let i = bodyStart; i < lines.length; i++) {
     if (closedFences.has(i)) continue;
     const bullet = BULLET_LINE_RE.exec(lines[i]!);
     if (!bullet) continue;
     const parsed = parseProvenanceSuffix(bullet[1]!);
     if (!parsed.text) continue;
-    rules.push({
-      value: parsed.text,
-      provenance: createProvenanceRecord(
-        {
+    const provenance: ProvenanceRecord = parsed.observedAt
+      ? createProvenanceRecord(
+          {
+            provenanceClass: "owner_instruction",
+            sourceKind: "obsidian_owner_instruction",
+            sourceId: `obsidian:${path}`,
+            sourcePathOrUrl: path,
+            observedAt: parsed.observedAt,
+            category: "standing_instruction",
+            verifiedBy: parsed.verifiedBy || "owner",
+            canonicalPointer,
+          },
+          now,
+        )
+      : {
           provenanceClass: "owner_instruction",
           sourceKind: "obsidian_owner_instruction",
           sourceId: `obsidian:${path}`,
           sourcePathOrUrl: path,
-          observedAt: parsed.observedAt ?? options.fileMtimeIsoDate,
+          observedAt: "untagged",
+          freshness: "aging",
           category: "standing_instruction",
           verifiedBy: parsed.verifiedBy || "owner",
           canonicalPointer,
-        },
-        now,
-      ),
+        };
+    rules.push({
+      value: parsed.text,
+      provenance,
     });
   }
 
@@ -1602,7 +1706,6 @@ const readOnlyLookupInputSchema = z.strictObject({
 
 const readOnlyContextInputSchema = z.strictObject({
   businessPath: z.string().trim().min(1).max(512),
-  includePreferencesScopes: z.array(z.enum(PREFERENCE_SCOPES)).max(5).optional(),
 });
 
 export class ObsidianBusinessStore {
@@ -1706,9 +1809,15 @@ export class ObsidianBusinessStore {
   /**
    * Opens or creates a descendant directory segment-by-segment strictly under the pinned root,
    * verifying every segment via `ContainedDirectory.openDirectory` (`O_DIRECTORY | O_NOFOLLOW`).
+   * Returns `{ dir, owned: false }` for `relativeDir === ""` so the pinned root is never disposed.
    */
-  async #ensureDirectory(relativeDir: string): Promise<ContainedDirectory | undefined> {
+  async #ensureDirectory(
+    relativeDir: string,
+  ): Promise<{ dir: ContainedDirectory; owned: boolean } | undefined> {
     if (!(await this.#rootIsCurrent()) || !this.#directory) return undefined;
+    if (relativeDir === "") {
+      return { dir: this.#directory, owned: false };
+    }
     const normalized = normalizeRelativeVaultPath(relativeDir);
     const segments = normalized.split("/");
 
@@ -1752,7 +1861,7 @@ export class ObsidianBusinessStore {
           currentHandle = next;
         }
       }
-      return currentHandle;
+      return currentHandle ? { dir: currentHandle, owned: true } : undefined;
     } catch {
       currentHandle?.[Symbol.dispose]();
       return undefined;
@@ -1824,8 +1933,9 @@ export class ObsidianBusinessStore {
 
     try {
       if (!(await this.#rootIsCurrent()) || !this.#directory) return { ok: false };
-      const targetDir = await this.#ensureDirectory(relativeDir);
-      if (!targetDir) return { ok: false };
+      const ensured = await this.#ensureDirectory(relativeDir);
+      if (!ensured) return { ok: false };
+      const { dir: targetDir, owned } = ensured;
 
       try {
         const locked = await acquireContainedLock(
@@ -1852,7 +1962,9 @@ export class ObsidianBusinessStore {
           }
         }
       } finally {
-        targetDir[Symbol.dispose]();
+        if (owned) {
+          targetDir[Symbol.dispose]();
+        }
       }
     } catch {
       return { ok: false };
@@ -1983,21 +2095,41 @@ export class ObsidianBusinessStore {
     const raw = await this.#readContainedFile(relativePath, MAX_INDEX_BYTES);
     if (!raw) return [];
     const scrubbed = await this.#scrubText(raw.text, true);
-    return parseBusinessIndexMarkdown(scrubbed, this.businessesDir);
+    return parseBusinessIndexMarkdown(scrubbed, this.businessesDir, [
+      this.indexFilename,
+      DEFAULT_BUSINESS_DIRECTORY_FILENAME,
+      LEGACY_BUSINESS_INDEX_FILENAME,
+    ]);
   }
 
   async readIndex(): Promise<readonly BusinessIndexEntry[]> {
     const primary = await this.#readIndexFile(this.indexPath);
-    if (primary.length > 0 || this.indexPath === this.legacyIndexPath) {
+    if (this.indexPath === this.legacyIndexPath) {
       return primary;
     }
-    return this.#readIndexFile(this.legacyIndexPath);
+    const legacy = await this.#readIndexFile(this.legacyIndexPath);
+    if (legacy.length === 0) return primary;
+    const seenPaths = new Set(primary.map((e) => e.path));
+    const seenNames = new Set(primary.map((e) => normalizeLookupText(e.businessName)));
+    const merged = [...primary];
+    for (const entry of legacy) {
+      if (seenPaths.has(entry.path) || seenNames.has(normalizeLookupText(entry.businessName))) {
+        continue;
+      }
+      seenPaths.add(entry.path);
+      seenNames.add(normalizeLookupText(entry.businessName));
+      merged.push(entry);
+    }
+    return merged;
   }
 
   #matchEntries(
     entries: readonly BusinessIndexEntry[],
     query: BusinessLookupQuery,
-  ): { entry: BusinessIndexEntry; matchedBy: "phone" | "name" | "alias" | "tokens" } | undefined {
+  ):
+    | { entry: BusinessIndexEntry; matchedBy: "phone" | "name" | "alias" | "tokens" }
+    | "ambiguous"
+    | undefined {
     const normalizedPhone = query.phoneNumber
       ? normalizeE164PhoneNumber(query.phoneNumber)
       : undefined;
@@ -2033,11 +2165,12 @@ export class ObsidianBusinessStore {
       }
     }
 
-    // Specific token match (requires all query tokens or >= 2 matching tokens for multi-token names)
+    // Specific token match (requires >= 2 matching tokens for multi-token queries; fails closed on ties).
     const queryTokens = [...new Set(tokenizeLookup(rawName))];
     if (queryTokens.length === 0) return undefined;
 
     let best: { entry: BusinessIndexEntry; score: number } | undefined;
+    let tied = false;
     for (const entry of entries) {
       const hayTokens = new Set([
         ...tokenizeLookup(entry.businessName),
@@ -2048,18 +2181,25 @@ export class ObsidianBusinessStore {
         if (hayTokens.has(token)) matched += 1;
       }
       const required = queryTokens.length >= 2 ? 2 : 1;
-      if (matched >= required && (!best || matched > best.score)) {
-        best = { entry, score: matched };
+      if (matched >= required) {
+        if (!best || matched > best.score) {
+          best = { entry, score: matched };
+          tied = false;
+        } else if (matched === best.score) {
+          tied = true;
+        }
       }
     }
 
+    if (tied) return "ambiguous";
     return best ? { entry: best.entry, matchedBy: "tokens" } : undefined;
   }
 
   /**
    * Resolves a business note by canonical name, alias, or normalized E.164 phone number.
-   * Reads `_Directory.md` (and tolerates legacy `_Index.md`) FIRST (O(1) fast path); falls back
-   * to a bounded direct folder scan ONLY when the directory index is missing or misses the query.
+   * Reads `_Directory.md` (merged with legacy `_Index.md` if present) FIRST (O(1) fast path);
+   * fails closed on ambiguous index ties; falls back to a bounded direct folder scan ONLY when
+   * the directory index misses the query.
    */
   async lookupBusinessByNameOrPhone(
     rawQuery: string | BusinessLookupQuery,
@@ -2067,28 +2207,23 @@ export class ObsidianBusinessStore {
     const query: BusinessLookupQuery =
       typeof rawQuery === "string" ? { query: rawQuery } : rawQuery;
 
-    // Fast path: O(1) read of `_Directory.md` (with legacy `_Index.md` fallback if present).
-    const primaryEntries = await this.#readIndexFile(this.indexPath);
-    const primaryHit = this.#matchEntries(primaryEntries, query);
-    if (primaryHit) {
-      return { ...primaryHit, resolvedVia: "index" };
-    }
-    if (this.indexPath !== this.legacyIndexPath) {
-      const legacyEntries = await this.#readIndexFile(this.legacyIndexPath);
-      const legacyHit = this.#matchEntries(legacyEntries, query);
-      if (legacyHit) {
-        return { ...legacyHit, resolvedVia: "index" };
-      }
+    // Fast path: O(1) read of merged `_Directory.md` + legacy `_Index.md`.
+    const indexEntries = await this.readIndex();
+    const indexHit = this.#matchEntries(indexEntries, query);
+    if (indexHit === "ambiguous") return undefined;
+    if (indexHit) {
+      return { ...indexHit, resolvedVia: "index" };
     }
 
-    // Bounded fallback scan of `Businesses/` only on index miss.
+    // Bounded fallback scan of `Businesses/` only on index miss; keep pinned dir fd open & verify identity.
     if (!(await this.#rootIsCurrent()) || !this.#directory) return undefined;
     const bizDirHandle = this.#tryOpenDirectory(this.businessesDir);
     if (!bizDirHandle) return undefined;
-    bizDirHandle[Symbol.dispose]();
 
     let filenames: string[];
     try {
+      const beforeIdentity = bizDirHandle.identity();
+      if (!(await this.#rootIsCurrent())) return undefined;
       filenames = (await readdir(join(this.root, this.businessesDir)))
         .filter(
           (name) =>
@@ -2100,8 +2235,22 @@ export class ObsidianBusinessStore {
         )
         .toSorted()
         .slice(0, MAX_FALLBACK_SCAN_FILES);
+
+      if (!(await this.#rootIsCurrent())) return undefined;
+      const verifyDirHandle = this.#tryOpenDirectory(this.businessesDir);
+      if (!verifyDirHandle) return undefined;
+      try {
+        const afterIdentity = verifyDirHandle.identity();
+        if (afterIdentity.dev !== beforeIdentity.dev || afterIdentity.ino !== beforeIdentity.ino) {
+          return undefined;
+        }
+      } finally {
+        verifyDirHandle[Symbol.dispose]();
+      }
     } catch {
       return undefined;
+    } finally {
+      bizDirHandle[Symbol.dispose]();
     }
 
     const scannedEntries: BusinessIndexEntry[] = [];
@@ -2127,7 +2276,7 @@ export class ObsidianBusinessStore {
     }
 
     const scanHit = this.#matchEntries(scannedEntries, query);
-    return scanHit ? { ...scanHit, resolvedVia: "scan" } : undefined;
+    return scanHit && scanHit !== "ambiguous" ? { ...scanHit, resolvedVia: "scan" } : undefined;
   }
 
   /** Reads ONLY the requested scoped owner preference notes, scrubbed and tagged `owner_instruction`. */
@@ -2185,8 +2334,9 @@ export class ObsidianBusinessStore {
     const scopes: PreferenceScope[] = options.includePreferencesScopes
       ? [...new Set(options.includePreferencesScopes)]
       : inferPreferenceScopes({
-          category: parsed.category,
+          category: parsed.category ?? options.fallbackCategory,
           venueName: parsed.businessName,
+          goal: options.fallbackGoal,
           includeStandingInstructions: options.includeStandingInstructionsScope !== false,
         });
 
@@ -2353,9 +2503,11 @@ export class ObsidianBusinessStore {
     }
 
     const { dir: noteDir, file: noteFile } = splitDirAndFile(targetPath);
-    let finalPhoneForIndex = indexPhone;
-    let finalAliasesForIndex = scrubbedAliases ?? [];
-    let finalCategoryForIndex = scrubbedCategory;
+    let latestIndexMeta: { phone?: string; aliases: string[]; category?: string } = {
+      phone: indexPhone,
+      aliases: scrubbedAliases ?? [],
+      category: scrubbedCategory,
+    };
 
     const noteResult = await this.#atomicModifyContainedFile(
       noteDir,
@@ -2373,19 +2525,27 @@ export class ObsidianBusinessStore {
           externalClaimLines,
           historyLines,
         });
-        // Extract merged metadata so `_Index.md` stays completely in sync with existing fields.
-        const parsedAfter = parseBusinessNoteMarkdown(merged, targetPath, {
+        // Re-scrub and extract attempt-fresh metadata so retries never leak stale or unscrubbed data into `_Directory.md`.
+        const scrubbedMerged = await this.#scrubText(merged, true);
+        const parsedAfter = parseBusinessNoteMarkdown(scrubbedMerged, targetPath, {
           fileMtimeIsoDate: todayIso,
           now,
         });
-        finalPhoneForIndex =
-          finalPhoneForIndex ??
+        const attemptPhone =
+          indexPhone ??
           (parsedAfter.phoneNumber?.value
             ? normalizeE164PhoneNumber(parsedAfter.phoneNumber.value)
             : undefined);
-        finalAliasesForIndex =
-          finalAliasesForIndex.length > 0 ? finalAliasesForIndex : [...parsedAfter.aliases];
-        finalCategoryForIndex = finalCategoryForIndex ?? parsedAfter.category;
+        const attemptAliases =
+          scrubbedAliases && scrubbedAliases.length > 0
+            ? [...scrubbedAliases]
+            : [...parsedAfter.aliases];
+        const attemptCategory = scrubbedCategory ?? parsedAfter.category;
+        latestIndexMeta = {
+          phone: attemptPhone,
+          aliases: attemptAliases,
+          category: attemptCategory,
+        };
         return { nextText: merged, changed: merged !== existingText };
       },
     );
@@ -2397,9 +2557,9 @@ export class ObsidianBusinessStore {
     const indexEntry: BusinessIndexEntry = {
       businessName: scrubbedBusinessName,
       path: targetPath,
-      ...(finalPhoneForIndex ? { phoneNumber: finalPhoneForIndex } : {}),
-      aliases: finalAliasesForIndex,
-      ...(finalCategoryForIndex ? { category: finalCategoryForIndex } : {}),
+      ...(latestIndexMeta.phone ? { phoneNumber: latestIndexMeta.phone } : {}),
+      aliases: latestIndexMeta.aliases,
+      ...(latestIndexMeta.category ? { category: latestIndexMeta.category } : {}),
       updatedAt: todayIso,
     };
 
@@ -2566,9 +2726,8 @@ export class ObsidianBusinessStore {
           if (!parsed.success) {
             return { kind: "denied", reason: "Invalid Obsidian business context request" };
           }
-          const context = await this.readBusinessContext(parsed.data.businessPath, {
-            includePreferencesScopes: parsed.data.includePreferencesScopes,
-          });
+          // Public phone sessions strictly infer preference scopes from the business note (never caller-overridden).
+          const context = await this.readBusinessContext(parsed.data.businessPath);
           if (!current()) return { kind: "denied", reason: "Tool binding is no longer active" };
           if (!context) {
             return {

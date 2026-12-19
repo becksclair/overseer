@@ -17,6 +17,7 @@ import {
   OBSIDIAN_WRITE_AUTHORITY,
   obsidianLookupBusinessToolName,
   obsidianReadBusinessContextToolName,
+  parseBusinessIndexMarkdown,
 } from "./obsidian-business.ts";
 
 const tempDirs: string[] = [];
@@ -686,6 +687,200 @@ describe("ObsidianBusinessStore", () => {
         { toolCallId: "tc-pointer-1" },
       )) as { kind: string; reason?: string };
       expect(pointerAttempt.kind).toBe("denied");
+
+      // S2 + Bugbot 4989528815: public binding rejects caller-supplied `includePreferencesScopes` override!
+      const scopeOverrideAttempt = (await binding!.invoke(
+        obsidianReadBusinessContextToolName,
+        {
+          businessPath: `${DEFAULT_BUSINESSES_DIR}/Taller Ficticio Norte.md`,
+          includePreferencesScopes: [
+            "Food, Dining & Delivery",
+            "Repairs & Services",
+            "Appointments & Clinics",
+            "Couriers & Deliveries",
+            "Standing Instructions",
+          ],
+        },
+        { toolCallId: "tc-scope-override" },
+      )) as { kind: string; reason?: string };
+      expect(scopeOverrideAttempt.kind).toBe("denied");
+    } finally {
+      store![Symbol.dispose]();
+    }
+  });
+
+  test("regression S1/Bugbot-4989528807/Bugbot-4989528811: YAML frontmatter preserved, duplicate labels deduplicated, untagged facts stay aging after unrelated edits", async () => {
+    const vault = await makeTempVault();
+    const fixedNow = new Date("2026-12-19T12:00:00.000Z");
+    const relPath = `${DEFAULT_BUSINESSES_DIR}/Taller Ficticio Norte.md`;
+    await writeFile(
+      join(vault, relPath),
+      [
+        "---",
+        "title: Taller Ficticio Norte",
+        "tags: [repairs, madrid]",
+        "---",
+        "",
+        "# Taller Ficticio Norte",
+        "- **Category**: Repairs & Services",
+        "- **Category**: Legacy Duplicate Category",
+        "",
+        "## Verified Details",
+        "- **Phone**: +34900111222",
+        "- **Phone**: +34900999000",
+        "- **Address**: Calle Antigua 1",
+        "",
+        "## Notes & History",
+        "Original manual note.",
+        "",
+      ].join("\n"),
+    );
+
+    const store = await configureObsidianBusinessStore(vault, () => {}, { now: () => fixedNow });
+    expect(store).toBeDefined();
+
+    try {
+      // Unrelated history edit + phone update: frontmatter must stay intact, duplicate Phone/Category removed,
+      // and untouched untagged Address must NOT become `"fresh"` just because file mtime changed!
+      await store!.upsertBusinessNote({
+        writeAuthority: OBSIDIAN_WRITE_AUTHORITY,
+        businessName: "Taller Ficticio Norte",
+        category: "Repairs & Services",
+        verifiedDetails: {
+          phoneNumber: {
+            value: "+34900111888",
+            observedAt: "2026-12-19",
+            verifiedBy: "google_places",
+          },
+        },
+        historyEntries: ["Called to verify status"],
+      });
+
+      const onDisk = await readFile(join(vault, relPath), "utf8");
+      expect(
+        onDisk.startsWith("---\ntitle: Taller Ficticio Norte\ntags: [repairs, madrid]\n---\n"),
+      ).toBe(true);
+      expect(onDisk).not.toContain("Legacy Duplicate Category");
+      expect(onDisk).not.toContain("+34900111222");
+      expect(onDisk).not.toContain("+34900999000");
+
+      const ctx = await store!.readBusinessContext(relPath);
+      expect(ctx).toBeDefined();
+      expect(ctx!.businessName).toBe("Taller Ficticio Norte");
+      expect(ctx!.category).toBe("Repairs & Services");
+      expect(ctx!.phoneNumber?.value).toBe("+34900111888");
+      expect(ctx!.phoneNumber?.provenance.freshness).toBe("fresh");
+      // Untagged address was NOT tagged with an observedAt date -> stays `"aging"`, never `"fresh"`!
+      expect(ctx!.address?.value).toBe("Calle Antigua 1");
+      expect(ctx!.address?.provenance.observedAt).toBe("untagged");
+      expect(ctx!.address?.provenance.freshness).toBe("aging");
+    } finally {
+      store![Symbol.dispose]();
+    }
+  });
+
+  test("regression S8/S9/S10/S11/S14/Bugbot-4989528826/Bugbot-4989528837: wikilink containment, nested paths, bracket filenames, root-level note, scrubbed index metadata, legacy merge & tied token fail-closed", async () => {
+    const vault = await makeTempVault();
+    const fixedNow = new Date("2026-12-19T12:00:00.000Z");
+
+    // S8: parseBusinessIndexMarkdown rejects links outside businessesDir and index filenames!
+    const parsedIndex = parseBusinessIndexMarkdown(
+      [
+        "# Business Directory",
+        "| Business | File | Phone | Aliases | Category | Updated |",
+        "| --- | --- | --- | --- | --- | --- |",
+        "| Escape Note | [[00 System/Now]] | +34900111000 | | | 2026-12-19 |",
+        "| Agent Ref | [[30 Areas/Personal/Agents - Personal Reference]] | +34900111001 | | | 2026-12-19 |",
+        "| Self Dir | [[_Directory]] | +34900111002 | | | 2026-12-19 |",
+        "| Legacy Idx | [[_Index]] | +34900111003 | | | 2026-12-19 |",
+        "| Valid Nested | [[30 Areas/Personal/Businesses/Madrid/Taller Sur]] | +34900111004 | | Repairs & Services | 2026-12-19 |",
+      ].join("\n"),
+      DEFAULT_BUSINESSES_DIR,
+    );
+    expect(parsedIndex.map((e) => e.businessName)).toEqual(["Valid Nested"]);
+    expect(parsedIndex[0]?.path).toBe(`${DEFAULT_BUSINESSES_DIR}/Madrid/Taller Sur.md`);
+
+    // S10: root-level `agentInfoNotePath` (`relativeDir === ""`) works without disposing pinned root!
+    await writeFile(join(vault, "Root Agent Ref.md"), "# Root Ref\n\n## Notes for Agents\n- Hi\n");
+    const store = await configureObsidianBusinessStore(vault, () => {}, {
+      agentInfoNotePath: "Root Agent Ref.md",
+      now: () => fixedNow,
+    });
+    expect(store).toBeDefined();
+
+    try {
+      const rootPtr = await store!.ensureAgentInfoPointer({
+        writeAuthority: OBSIDIAN_WRITE_AUTHORITY,
+      });
+      expect(rootPtr.changed).toBe(true);
+
+      // S8 + Bugbot 4989528826: nested business note round-trips cleanly through _Directory.md!
+      const nestedRes = await store!.upsertBusinessNote({
+        writeAuthority: OBSIDIAN_WRITE_AUTHORITY,
+        businessName: "Taller Sur",
+        path: `${DEFAULT_BUSINESSES_DIR}/Madrid/Taller Sur.md`,
+        category: "Repairs & Services",
+        verifiedDetails: {
+          phoneNumber: { value: "+34900222333", observedAt: "2026-12-19" },
+        },
+      });
+      expect(nestedRes.path).toBe(`${DEFAULT_BUSINESSES_DIR}/Madrid/Taller Sur.md`);
+      const nestedLookup = await store!.lookupBusinessByNameOrPhone({ name: "Taller Sur" });
+      expect(nestedLookup?.resolvedVia).toBe("index");
+      expect(nestedLookup?.entry.path).toBe(`${DEFAULT_BUSINESSES_DIR}/Madrid/Taller Sur.md`);
+      const nestedCtx = await store!.readBusinessContext(nestedLookup!.entry.path);
+      expect(nestedCtx?.phoneNumber?.value).toBe("+34900222333");
+
+      // S11: brackets in businessName are stripped from filename so wikilink round-trips cleanly!
+      const bracketRes = await store!.upsertBusinessNote({
+        writeAuthority: OBSIDIAN_WRITE_AUTHORITY,
+        businessName: "Taller [Centro]",
+        verifiedDetails: { phoneNumber: { value: "+34900444555", observedAt: "2026-12-19" } },
+      });
+      expect(bracketRes.path).not.toContain("[");
+      expect(bracketRes.path).not.toContain("]");
+      const bracketLookup = await store!.lookupBusinessByNameOrPhone({ name: "Taller [Centro]" });
+      expect(bracketLookup?.resolvedVia).toBe("index");
+      expect(bracketLookup?.entry.path).toBe(bracketRes.path);
+
+      // S9: manual secret in existing note header does NOT leak unscrubbed into _Directory.md!
+      const secretNotePath = `${DEFAULT_BUSINESSES_DIR}/Clinic Secret Test.md`;
+      await writeFile(
+        join(vault, secretNotePath),
+        "# Clinic Secret Test\n- **Aliases**: Clinic sk-live-1234567890abcdef1234\n",
+      );
+      await store!.upsertBusinessNote({
+        writeAuthority: OBSIDIAN_WRITE_AUTHORITY,
+        businessName: "Clinic Secret Test",
+        verifiedDetails: { phoneNumber: { value: "+34900666777", observedAt: "2026-12-19" } },
+      });
+      const dirOnDisk = await readFile(
+        join(vault, DEFAULT_BUSINESSES_DIR, DEFAULT_BUSINESS_DIRECTORY_FILENAME),
+        "utf8",
+      );
+      expect(dirOnDisk).not.toContain("sk-live-1234567890abcdef1234");
+
+      // S14: readIndex() merges deduplicated entries from `_Directory.md` + legacy `_Index.md`!
+      await writeFile(
+        join(vault, DEFAULT_BUSINESSES_DIR, LEGACY_BUSINESS_INDEX_FILENAME),
+        [
+          "# Businesses Index",
+          "| Business | File | Phone | Aliases | Category | Updated |",
+          "| --- | --- | --- | --- | --- | --- |",
+          "| Taller Sur | [[30 Areas/Personal/Businesses/Madrid/Taller Sur]] | +34900999999 | | Repairs & Services | 2025-01-01 |",
+          "| Kebab Legado | [[Kebab Legado]] | +34900888999 | | Food, Dining & Delivery | 2026-12-01 |",
+        ].join("\n"),
+      );
+      const mergedIndex = await store!.readIndex();
+      expect(mergedIndex.some((e) => e.businessName === "Kebab Legado")).toBe(true);
+      // Primary `_Directory.md` wins collision on Taller Sur!
+      expect(mergedIndex.find((e) => e.businessName === "Taller Sur")?.phoneNumber).toBe(
+        "+34900222333",
+      );
+
+      // Bugbot 4989528837: tied partial token matches fail closed (`undefined`)!
+      const tiedLookup = await store!.lookupBusinessByNameOrPhone({ query: "Taller" });
+      expect(tiedLookup).toBeUndefined();
     } finally {
       store![Symbol.dispose]();
     }

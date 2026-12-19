@@ -90,6 +90,7 @@ export function validateCanonicalObsidianPath(rawPath: string | undefined): stri
     /^[a-z]:/i.test(trimmed) ||
     trimmed.includes("\\") ||
     trimmed.includes("\0") ||
+    /[\r\n\p{Cc}|[\]<>"]/u.test(trimmed) ||
     LONE_SURROGATE_RE.test(trimmed)
   ) {
     return undefined;
@@ -528,6 +529,7 @@ export function reconcileHindsightWithObsidian(
 
   for (const item of hindsightItems) {
     let hadConflict = false;
+    let rejectedUnbacked = false;
 
     const recordConflict = (
       field: HindsightObsidianConflictField,
@@ -611,6 +613,7 @@ export function reconcileHindsightWithObsidian(
         (rule) => normalizeLookupKey(rule.value) === normalizeLookupKey(item.summary),
       );
       if (!backedByObsidian) {
+        rejectedUnbacked = true;
         rejectedUnbackedPreferences.push(item);
         if (obsidianContext.standingInstructions[0]) {
           recordConflict(
@@ -623,7 +626,7 @@ export function reconcileHindsightWithObsidian(
       }
     }
 
-    if (!hadConflict) {
+    if (!hadConflict && !rejectedUnbacked) {
       nonConflictingPointers.push(item);
     }
   }

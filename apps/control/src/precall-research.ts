@@ -332,6 +332,7 @@ export type ResearchConflictField =
 
 export type ResearchConflictResolution =
   | "trust_canonical_owner"
+  | "trust_independent_verification"
   | "verify_stale_canonical"
   | "escalate_to_owner";
 
@@ -510,6 +511,94 @@ type FieldBuckets = {
     snippet: string;
   }[];
 };
+
+async function scrubOptionalMetadata(
+  raw: string | undefined,
+  maxChars: number,
+  opts: ScrubOpts,
+): Promise<string | undefined> {
+  if (!raw?.trim()) return undefined;
+  const cleaned = truncateChars(collapseWhitespace(await scrubStrict(raw, opts)), maxChars);
+  return cleaned || undefined;
+}
+
+function mergeBuckets(target: FieldBuckets, source: FieldBuckets): void {
+  target.venueNames.push(...source.venueNames);
+  target.phones.push(...source.phones);
+  target.usualOrders.push(...source.usualOrders);
+  target.openingHours.push(...source.openingHours);
+  target.addresses.push(...source.addresses);
+  target.standingInstructions.push(...source.standingInstructions);
+  target.externalClaims.push(...source.externalClaims);
+  target.inferences.push(...source.inferences);
+  target.untrustedSnippets.push(...source.untrustedSnippets);
+}
+
+function sortUntrustedSnippetsDeterministically(
+  snippets: FieldBuckets["untrustedSnippets"],
+): FieldBuckets["untrustedSnippets"] {
+  return snippets.toSorted((a, b) => {
+    const rankDiff =
+      priorityRankForSourceKind(a.sourceKind) - priorityRankForSourceKind(b.sourceKind);
+    if (rankDiff !== 0) return rankDiff;
+    const aMs = parseObservedAtMs(a.observedAt) ?? Number.NEGATIVE_INFINITY;
+    const bMs = parseObservedAtMs(b.observedAt) ?? Number.NEGATIVE_INFINITY;
+    if (aMs !== bMs) return bMs - aMs;
+    const idDiff = a.sourceId.localeCompare(b.sourceId);
+    if (idDiff !== 0) return idDiff;
+    return a.snippet.localeCompare(b.snippet);
+  });
+}
+
+async function resolveMatchingObsidianContextFromHindsightPointers(
+  items: readonly HindsightPhoneRecallItem[],
+  obsidianStore: ObsidianBusinessStore,
+  options: {
+    venueAnchor?: string;
+    explicitPhone?: string;
+    fallbackCategory?: string;
+    fallbackGoal?: string;
+    signal?: AbortSignal;
+  },
+): Promise<BusinessNoteContext | undefined> {
+  const hasVenueTokens = Boolean(
+    options.venueAnchor && tokenizeVenue(options.venueAnchor).length > 0,
+  );
+  const seenPaths = new Set<string>();
+
+  for (const item of items) {
+    if (options.signal?.aborted) return undefined;
+    // Never follow a canonical Obsidian pointer asserted by an unverified external claim.
+    if (item.provenance.provenanceClass === "external_claim") continue;
+    const candidatePath = item.canonicalObsidianPath;
+    if (!candidatePath || seenPaths.has(candidatePath)) continue;
+    seenPaths.add(candidatePath);
+
+    const ctx = await obsidianStore.readBusinessContext(candidatePath, {
+      fallbackCategory: options.fallbackCategory,
+      fallbackGoal: options.fallbackGoal,
+    });
+    if (!ctx) continue;
+
+    if (options.explicitPhone) {
+      const ctxPhone = ctx.phoneNumber?.value
+        ? normalizeE164PhoneNumber(ctx.phoneNumber.value)
+        : undefined;
+      const phoneMatches = ctxPhone === options.explicitPhone;
+      const nameMatches =
+        hasVenueTokens &&
+        hitMatchesVenueTokens([ctx.businessName, ...ctx.aliases].join(" "), options.venueAnchor);
+      if (!phoneMatches && !nameMatches) continue;
+    } else if (hasVenueTokens) {
+      const nameHaystack = [ctx.businessName, ...ctx.aliases].join(" ");
+      if (!hitMatchesVenueTokens(nameHaystack, options.venueAnchor)) continue;
+    }
+
+    return ctx;
+  }
+
+  return undefined;
+}
 
 function createEmptyBuckets(): FieldBuckets {
   return {
@@ -695,7 +784,9 @@ function resolveFieldWithConflicts(
       if (seenChallengers.has(dedupeKey)) continue;
       seenChallengers.add(dedupeKey);
 
-      const winnerIsOwner = winner.provenance.provenanceClass === "owner_instruction";
+      const winnerIsOwnerOrCanonicalObsidian =
+        winner.provenance.provenanceClass === "owner_instruction" ||
+        winner.provenance.sourceKind === "obsidian_verified_note";
       const winnerIsStale = winner.provenance.freshness === "stale";
       const challengerIsVerified = canVerifyVenueFact(candidate.provenance);
       const challengerIsFresh = candidate.provenance.freshness === "fresh";
@@ -706,15 +797,18 @@ function resolveFieldWithConflicts(
       if (winnerIsStale && challengerIsVerified && challengerIsFresh) {
         resolution = "verify_stale_canonical";
         reason = `Canonical ${field} (${winner.provenance.sourceKind}) is stale (${winner.provenance.observedAt}) and conflicts with fresh ${candidate.provenance.sourceKind}.`;
-      } else if (winnerIsOwner && !challengerIsVerified) {
+      } else if (winnerIsOwnerOrCanonicalObsidian && !challengerIsVerified) {
         resolution = "trust_canonical_owner";
-        reason = `Owner instruction (${winner.provenance.sourceKind}) overrides unverified ${candidate.provenance.sourceKind}.`;
+        reason = `Canonical owner/Obsidian ${field} (${winner.provenance.sourceKind}) overrides unverified ${candidate.provenance.sourceKind}.`;
       } else if (challengerIsVerified && canVerifyVenueFact(winner.provenance)) {
         resolution = "escalate_to_owner";
         reason = `Two trusted sources disagree on ${field}: ${winner.provenance.sourceKind} vs ${candidate.provenance.sourceKind}.`;
+      } else if (canVerifyVenueFact(winner.provenance) && !challengerIsVerified) {
+        resolution = "trust_independent_verification";
+        reason = `Independently verified ${field} (${winner.provenance.sourceKind}) overrides unverified ${candidate.provenance.sourceKind}.`;
       } else {
-        resolution = "trust_canonical_owner";
-        reason = `Higher-priority ${winner.provenance.sourceKind} overrides ${candidate.provenance.sourceKind}.`;
+        resolution = "escalate_to_owner";
+        reason = `Conflicting ${field} between ${winner.provenance.sourceKind} and ${candidate.provenance.sourceKind}.`;
       }
 
       conflicts.push({
@@ -758,6 +852,11 @@ async function ingestPublicWebHits(
   scrubOpts: ScrubOpts,
   now: Date,
 ): Promise<void> {
+  // Fail closed: never ingest or promote public web hits without concrete venue match tokens.
+  if (!venueAnchor || tokenizeVenue(venueAnchor).length === 0) {
+    return;
+  }
+
   type DomainFactRecord = {
     domain: string;
     url: string;
@@ -808,13 +907,14 @@ async function ingestPublicWebHits(
       : undefined;
 
     const combinedText = [title, venueName, snippet, address].filter(Boolean).join(" ");
-    if (venueAnchor && !hitMatchesVenueTokens(combinedText, venueAnchor)) {
+    if (!hitMatchesVenueTokens(combinedText, venueAnchor)) {
       continue;
     }
 
     const observedAt = raw.observedAt?.trim() || formatIsoDateOnly(now);
     const sourceId = raw.id ? `public_web:${raw.id}` : `public_web:hit-${idx + 1}`;
-    const sourceUrl = raw.url?.trim() || "public_web://unknown";
+    const sourceUrl =
+      (await scrubOptionalMetadata(raw.url, 512, scrubOpts)) ?? "public_web://unknown";
 
     if (snippet) {
       const claimProv = createProvenanceRecord(
@@ -1081,6 +1181,7 @@ export async function runFastPreCallResearch(
 
   let obsidianBusinessContext: BusinessNoteContext | undefined;
   let loadedPreferencePaths: string[] = [];
+  let obsidianLookupWasPartialTokenMatch = false;
 
   if (options.obsidianStore) {
     sourcesConsulted.push("obsidian");
@@ -1090,7 +1191,11 @@ export async function runFastPreCallResearch(
       query: scrubbedVenueName || scrubbedGoal,
     });
     if (lookup) {
-      const ctx = await options.obsidianStore.readBusinessContext(lookup.entry.path);
+      obsidianLookupWasPartialTokenMatch = lookup.matchedBy === "tokens";
+      const ctx = await options.obsidianStore.readBusinessContext(lookup.entry.path, {
+        fallbackCategory: input.category,
+        fallbackGoal: scrubbedGoal,
+      });
       if (ctx) {
         obsidianBusinessContext = ctx;
         loadedPreferencePaths = [...ctx.loadedPreferencePaths];
@@ -1113,20 +1218,31 @@ export async function runFastPreCallResearch(
     }
   }
 
-  const hasTrustedFreshVenueAndPhone = () => {
-    const bestVenue = buckets.venueNames.toSorted(compareProvenancedFactsDeterministically)[0];
-    const bestPhone = buckets.phones
+  const isTrustedFreshEvidenceSatisfied = (
+    candidateBuckets: readonly FieldBuckets[],
+    allowStage0PartialMatch: boolean,
+  ): boolean => {
+    if (!allowStage0PartialMatch && obsidianLookupWasPartialTokenMatch && !explicitPhone) {
+      return false;
+    }
+    const allVenues = candidateBuckets.flatMap((b) => b.venueNames);
+    const allPhones = candidateBuckets.flatMap((b) => b.phones);
+    const bestVenue = allVenues.toSorted(compareProvenancedFactsDeterministically)[0];
+    const bestPhone = allPhones
       .toSorted(compareProvenancedFactsDeterministically)
-      .find((p) => canVerifyVenueFact(p.provenance) && p.provenance.freshness !== "stale");
+      .find((p) => canVerifyVenueFact(p.provenance) && p.provenance.freshness === "fresh");
     if (!bestVenue || !bestPhone) return false;
     if (!referencesTheUsual) return true;
-    const bestUsual = buckets.usualOrders
+    const allUsuals = candidateBuckets.flatMap((b) => b.usualOrders);
+    const bestUsual = allUsuals
       .toSorted(compareProvenancedFactsDeterministically)
       .find(
-        (o) => canAuthorizeStandingPreference(o.provenance) && o.provenance.freshness !== "stale",
+        (o) => canAuthorizeStandingPreference(o.provenance) && o.provenance.freshness === "fresh",
       );
     return Boolean(bestUsual);
   };
+
+  const hasTrustedFreshVenueAndPhone = () => isTrustedFreshEvidenceSatisfied([buckets], false);
 
   const configuredExternalIds = (
     ["hindsight", "places", "public_web", "email", "whatsapp"] as const
@@ -1167,8 +1283,28 @@ export async function runFastPreCallResearch(
     ];
 
     if (obsidianBusinessContext && hindsightItems.length > 0) {
-      const recon = reconcileHindsightWithObsidian(obsidianBusinessContext, hindsightItems, now);
+      // Strip non-dialable owner/premium-rate numbers before reconciliation so they never surface as conflicts.
+      const sanitizedHindsightItems = hindsightItems.map((item) => {
+        if (!item.phoneNumber) return item;
+        const safePhone = isDialableVenuePhone(item.phoneNumber, ownerPhoneNumbers);
+        if (safePhone === item.phoneNumber) return item;
+        const { phoneNumber: _dropped, ...rest } = item;
+        return safePhone ? { ...rest, phoneNumber: safePhone } : rest;
+      });
+      const recon = reconcileHindsightWithObsidian(
+        obsidianBusinessContext,
+        sanitizedHindsightItems,
+        now,
+      );
       for (const hConflict of recon.conflicts) {
+        if (
+          hConflict.field === "phone_number" &&
+          phoneRes.winner?.provenance.sourceKind === "explicit_owner_input" &&
+          normalizeE164PhoneNumber(phoneRes.winner.value) ===
+            normalizeE164PhoneNumber(hConflict.hindsightFact.value)
+        ) {
+          continue;
+        }
         const alreadyRecorded = conflicts.some(
           (c) =>
             c.field === hConflict.field &&
@@ -1236,8 +1372,8 @@ export async function runFastPreCallResearch(
       loadedPreferencePaths,
       sourcesConsulted,
       sourcesSkipped,
-      sourcesAborted,
-      sourcesFailed,
+      sourcesAborted: [...new Set(sourcesAborted)].toSorted(),
+      sourcesFailed: sourcesFailed.toSorted((a, b) => a.sourceId.localeCompare(b.sourceId)),
       allFacts,
       synthesizerInvoked,
     };
@@ -1290,21 +1426,32 @@ export async function runFastPreCallResearch(
           }),
         hsController.signal,
       );
+      if (hsController.signal.aborted || totalController.signal.aborted) {
+        sourcesAborted.push("hindsight");
+        return;
+      }
       collectedHindsightItems.push(...items);
       ingestHindsightItems(items, buckets, ownerPhoneNumbers, now);
 
-      // Follow canonical Obsidian pointer from Hindsight if we didn't already load the business note!
+      // Follow matching non-external canonical Obsidian pointer from Hindsight if not yet loaded!
       if (!obsidianBusinessContext && options.obsidianStore) {
-        const pointerPath = items.find((i) => i.canonicalObsidianPath)?.canonicalObsidianPath;
-        if (pointerPath) {
-          const ctx = await options.obsidianStore.readBusinessContext(pointerPath);
-          if (ctx) {
-            obsidianBusinessContext = ctx;
-            loadedPreferencePaths = [
-              ...new Set([...loadedPreferencePaths, ...ctx.loadedPreferencePaths]),
-            ];
-            ingestObsidianBusinessContext(ctx, buckets, ownerPhoneNumbers, now);
-          }
+        const ctx = await resolveMatchingObsidianContextFromHindsightPointers(
+          items,
+          options.obsidianStore,
+          {
+            venueAnchor: currentVenueAnchor(),
+            explicitPhone,
+            fallbackCategory: input.category,
+            fallbackGoal: scrubbedGoal,
+            signal: hsController.signal,
+          },
+        );
+        if (ctx && !hsController.signal.aborted && !totalController.signal.aborted) {
+          obsidianBusinessContext = ctx;
+          loadedPreferencePaths = [
+            ...new Set([...loadedPreferencePaths, ...ctx.loadedPreferencePaths]),
+          ];
+          ingestObsidianBusinessContext(ctx, buckets, ownerPhoneNumbers, now);
         }
       }
     } catch (error) {
@@ -1354,46 +1501,62 @@ export async function runFastPreCallResearch(
       referencesTheUsual,
     };
 
+    type Stage1TaskOutcome = {
+      buckets: FieldBuckets;
+      hindsightItems: HindsightPhoneRecallItem[];
+      obsidianContext?: BusinessNoteContext;
+      loadedPreferencePaths: string[];
+    };
+
     type LaunchTask = {
       id: PreCallExternalSourceId;
-      maxPossiblePhoneRank: number;
-      run: (signal: AbortSignal) => Promise<void>;
+      run: (signal: AbortSignal) => Promise<Stage1TaskOutcome>;
     };
 
     const tasks: LaunchTask[] = [];
-    const activeControllers = new Map<
-      PreCallExternalSourceId,
-      { controller: AbortController; maxPossiblePhoneRank: number }
-    >();
+    const activeControllers = new Map<PreCallExternalSourceId, AbortController>();
+    const completedOutcomes = new Map<PreCallExternalSourceId, Stage1TaskOutcome>();
 
     if (options.sources?.hindsight && !hindsightAlreadyRan) {
       tasks.push({
         id: "hindsight",
-        maxPossiblePhoneRank: priorityRankForSourceKind("hindsight_pointer"),
         run: async (sig) => {
           hindsightAlreadyRan = true;
+          const localBuckets = createEmptyBuckets();
           const hsQuery = [resolvedVenueName, scrubbedGoal].filter(Boolean).join(" — ");
           const items = await recallPhoneContext(options.sources!.hindsight!, hsQuery, {
             ...scrubOpts,
             signal: sig,
             now: nowFn,
           });
-          collectedHindsightItems.push(...items);
-          ingestHindsightItems(items, buckets, ownerPhoneNumbers, now);
+          ingestHindsightItems(items, localBuckets, ownerPhoneNumbers, now);
 
+          let discoveredCtx: BusinessNoteContext | undefined;
+          let discoveredPrefPaths: string[] = [];
           if (!obsidianBusinessContext && options.obsidianStore && !sig.aborted) {
-            const pointerPath = items.find((i) => i.canonicalObsidianPath)?.canonicalObsidianPath;
-            if (pointerPath) {
-              const ctx = await options.obsidianStore.readBusinessContext(pointerPath);
-              if (ctx) {
-                obsidianBusinessContext = ctx;
-                loadedPreferencePaths = [
-                  ...new Set([...loadedPreferencePaths, ...ctx.loadedPreferencePaths]),
-                ];
-                ingestObsidianBusinessContext(ctx, buckets, ownerPhoneNumbers, now);
-              }
+            const ctx = await resolveMatchingObsidianContextFromHindsightPointers(
+              items,
+              options.obsidianStore,
+              {
+                venueAnchor: venueAnchorForMatching,
+                explicitPhone,
+                fallbackCategory: input.category,
+                fallbackGoal: scrubbedGoal,
+                signal: sig,
+              },
+            );
+            if (ctx) {
+              discoveredCtx = ctx;
+              discoveredPrefPaths = [...ctx.loadedPreferencePaths];
+              ingestObsidianBusinessContext(ctx, localBuckets, ownerPhoneNumbers, now);
             }
           }
+          return {
+            buckets: localBuckets,
+            hindsightItems: [...items],
+            ...(discoveredCtx ? { obsidianContext: discoveredCtx } : {}),
+            loadedPreferencePaths: discoveredPrefPaths,
+          };
         },
       });
     }
@@ -1402,14 +1565,16 @@ export async function runFastPreCallResearch(
       const placesFn = options.sources.places;
       tasks.push({
         id: "places",
-        maxPossiblePhoneRank: priorityRankForSourceKind("places_independent_verification"),
         run: async (sig) => {
+          const localBuckets = createEmptyBuckets();
           const hits = await placesFn(query, sig);
           for (const [idx, raw] of hits.slice(0, MAX_HITS_PER_SOURCE).entries()) {
             const observedAt = raw.observedAt?.trim() || todayIso;
             const sourceId = raw.id ? `places:${raw.id}` : `places:hit-${idx + 1}`;
-            const sourceUrl = raw.url?.trim() || "google_places://lookup";
-            const verifiedBy = raw.verifiedBy?.trim() || "google_places";
+            const sourceUrl =
+              (await scrubOptionalMetadata(raw.url, 512, scrubOpts)) ?? "google_places://lookup";
+            const verifiedBy =
+              (await scrubOptionalMetadata(raw.verifiedBy, 120, scrubOpts)) ?? "google_places";
 
             const venue = raw.venueName
               ? collapseWhitespace(await scrubStrict(raw.venueName, scrubOpts))
@@ -1423,7 +1588,7 @@ export async function runFastPreCallResearch(
             const safePhone = isDialableVenuePhone(raw.phoneNumber, ownerPhoneNumbers);
 
             if (venue) {
-              buckets.venueNames.push({
+              localBuckets.venueNames.push({
                 value: venue,
                 provenance: createProvenanceRecord(
                   {
@@ -1440,7 +1605,7 @@ export async function runFastPreCallResearch(
               });
             }
             if (safePhone) {
-              buckets.phones.push({
+              localBuckets.phones.push({
                 value: safePhone,
                 provenance: createProvenanceRecord(
                   {
@@ -1457,7 +1622,7 @@ export async function runFastPreCallResearch(
               });
             }
             if (hours) {
-              buckets.openingHours.push({
+              localBuckets.openingHours.push({
                 value: hours,
                 provenance: createProvenanceRecord(
                   {
@@ -1474,7 +1639,7 @@ export async function runFastPreCallResearch(
               });
             }
             if (addr) {
-              buckets.addresses.push({
+              localBuckets.addresses.push({
                 value: addr,
                 provenance: createProvenanceRecord(
                   {
@@ -1491,27 +1656,34 @@ export async function runFastPreCallResearch(
               });
             }
           }
+          return { buckets: localBuckets, hindsightItems: [], loadedPreferencePaths: [] };
         },
       });
     }
 
     if (options.sources?.public_web) {
-      const webFn = options.sources.public_web;
-      tasks.push({
-        id: "public_web",
-        maxPossiblePhoneRank: priorityRankForSourceKind("multi_domain_web_verification"),
-        run: async (sig) => {
-          const hits = await webFn(query, sig);
-          await ingestPublicWebHits(
-            hits,
-            resolvedVenueName,
-            buckets,
-            ownerPhoneNumbers,
-            scrubOpts,
-            now,
-          );
-        },
-      });
+      if (!hasVenueMatchTokens) {
+        // Fail closed: never read or promote public web hits without concrete venue match tokens.
+        sourcesSkipped.push("public_web");
+      } else {
+        const webFn = options.sources.public_web;
+        tasks.push({
+          id: "public_web",
+          run: async (sig) => {
+            const localBuckets = createEmptyBuckets();
+            const hits = await webFn(query, sig);
+            await ingestPublicWebHits(
+              hits,
+              venueAnchorForMatching,
+              localBuckets,
+              ownerPhoneNumbers,
+              scrubOpts,
+              now,
+            );
+            return { buckets: localBuckets, hindsightItems: [], loadedPreferencePaths: [] };
+          },
+        });
+      }
     }
 
     const addUntrustedMessagingTask = (id: "email" | "whatsapp") => {
@@ -1526,8 +1698,8 @@ export async function runFastPreCallResearch(
         id === "email" ? "email_external_claim" : "whatsapp_external_claim";
       tasks.push({
         id,
-        maxPossiblePhoneRank: priorityRankForSourceKind(sourceKind),
         run: async (sig) => {
+          const localBuckets = createEmptyBuckets();
           const hits = await fn(query, sig);
           for (const [idx, raw] of hits.slice(0, MAX_HITS_PER_SOURCE).entries()) {
             const snippet = truncateChars(
@@ -1554,8 +1726,11 @@ export async function runFastPreCallResearch(
 
             const observedAt = raw.observedAt?.trim() || todayIso;
             const sourceId = raw.id ? `${id}:${raw.id}` : `${id}:hit-${idx + 1}`;
-            const sourceUrl = raw.url?.trim() || `${id}://message/${idx + 1}`;
-            const verifiedBy = raw.verifiedBy?.trim() || `${id}_receipt`;
+            const sourceUrl =
+              (await scrubOptionalMetadata(raw.url, 512, scrubOpts)) ??
+              `${id}://message/${idx + 1}`;
+            const verifiedBy =
+              (await scrubOptionalMetadata(raw.verifiedBy, 120, scrubOpts)) ?? `${id}_receipt`;
 
             if (snippet) {
               const prov = createProvenanceRecord(
@@ -1570,8 +1745,8 @@ export async function runFastPreCallResearch(
                 },
                 now,
               );
-              buckets.externalClaims.push({ value: snippet, provenance: prov });
-              buckets.untrustedSnippets.push({
+              localBuckets.externalClaims.push({ value: snippet, provenance: prov });
+              localBuckets.untrustedSnippets.push({
                 sourceId,
                 sourceKind,
                 provenanceClass: "external_claim",
@@ -1582,7 +1757,7 @@ export async function runFastPreCallResearch(
 
             const safePhone = isDialableVenuePhone(raw.phoneNumber, ownerPhoneNumbers);
             if (safePhone) {
-              buckets.phones.push({
+              localBuckets.phones.push({
                 value: safePhone,
                 provenance: createProvenanceRecord(
                   {
@@ -1600,7 +1775,7 @@ export async function runFastPreCallResearch(
             }
 
             if (order) {
-              buckets.usualOrders.push({
+              localBuckets.usualOrders.push({
                 value: order,
                 provenance: createProvenanceRecord(
                   {
@@ -1617,6 +1792,7 @@ export async function runFastPreCallResearch(
               });
             }
           }
+          return { buckets: localBuckets, hindsightItems: [], loadedPreferencePaths: [] };
         },
       });
     };
@@ -1624,20 +1800,21 @@ export async function runFastPreCallResearch(
     addUntrustedMessagingTask("email");
     addUntrustedMessagingTask("whatsapp");
 
-    const maybeCancelLowerPriorityStragglers = () => {
-      if (!earlyCancelStragglers || !hasTrustedFreshVenueAndPhone()) return;
-      const bestTrustedPhone = buckets.phones
-        .toSorted(compareProvenancedFactsDeterministically)
-        .find((p) => canVerifyVenueFact(p.provenance) && p.provenance.freshness !== "stale");
-      if (!bestTrustedPhone) return;
-      const bestRank = priorityRankForSourceKind(bestTrustedPhone.provenance.sourceKind);
+    const maybeCancelUnverifiedStragglers = () => {
+      // Never early-cancel when `forceFreshLookup` is set, and NEVER early-cancel authoritative
+      // verification sources (`hindsight`, `places`, `public_web`) — only unverified messaging.
+      if (input.forceFreshLookup || !earlyCancelStragglers) return;
+      const allCompletedBuckets = [
+        buckets,
+        ...[...completedOutcomes.values()].map((outcome) => outcome.buckets),
+      ];
+      if (!isTrustedFreshEvidenceSatisfied(allCompletedBuckets, true)) return;
 
-      for (const [pendingId, entry] of activeControllers.entries()) {
-        // Cancel strictly lower-priority stragglers that cannot beat the already-trusted phone or
-        // satisfy any remaining required field.
-        if (entry.maxPossiblePhoneRank > bestRank && !entry.controller.signal.aborted) {
-          entry.controller.abort(
-            new SourceAbortError(`Cancelled lower-priority straggler ${pendingId}`),
+      for (const pendingId of ["email", "whatsapp"] as const) {
+        const controller = activeControllers.get(pendingId);
+        if (controller && !controller.signal.aborted) {
+          controller.abort(
+            new SourceAbortError(`Cancelled unverified messaging straggler ${pendingId}`),
           );
         }
       }
@@ -1650,10 +1827,7 @@ export async function runFastPreCallResearch(
       }
       sourcesConsulted.push(task.id);
       const sourceController = new AbortController();
-      activeControllers.set(task.id, {
-        controller: sourceController,
-        maxPossiblePhoneRank: task.maxPossiblePhoneRank,
-      });
+      activeControllers.set(task.id, sourceController);
       const unlinkTotal = linkParentSignal(totalController.signal, sourceController);
       const sourceBudget = Math.min(perSourceTimeoutMs, remainingMs());
       const sourceTimer = setTimeout(() => {
@@ -1661,9 +1835,14 @@ export async function runFastPreCallResearch(
       }, sourceBudget);
 
       return runWithAbortRace((sig) => task.run(sig), sourceController.signal)
-        .then(() => {
+        .then((outcome) => {
           activeControllers.delete(task.id);
-          maybeCancelLowerPriorityStragglers();
+          if (sourceController.signal.aborted || totalController.signal.aborted) {
+            sourcesAborted.push(task.id);
+            return;
+          }
+          completedOutcomes.set(task.id, outcome);
+          maybeCancelUnverifiedStragglers();
         })
         .catch((error) => {
           activeControllers.delete(task.id);
@@ -1687,6 +1866,35 @@ export async function runFastPreCallResearch(
 
     await Promise.allSettled(promises);
 
+    // Merge all non-aborted Stage 1b outcomes in strict deterministic source order regardless of resolution order.
+    const DETERMINISTIC_STAGE1_ORDER: readonly PreCallExternalSourceId[] = [
+      "hindsight",
+      "places",
+      "public_web",
+      "email",
+      "whatsapp",
+    ];
+    for (const sourceId of DETERMINISTIC_STAGE1_ORDER) {
+      const outcome = completedOutcomes.get(sourceId);
+      if (!outcome) continue;
+      mergeBuckets(buckets, outcome.buckets);
+      if (outcome.hindsightItems.length > 0) {
+        collectedHindsightItems.push(...outcome.hindsightItems);
+      }
+      if (!obsidianBusinessContext && outcome.obsidianContext) {
+        obsidianBusinessContext = outcome.obsidianContext;
+      }
+      if (outcome.loadedPreferencePaths.length > 0) {
+        loadedPreferencePaths = [
+          ...new Set([...loadedPreferencePaths, ...outcome.loadedPreferencePaths]),
+        ];
+      }
+    }
+
+    const deterministicUntrustedSnippets = sortUntrustedSnippetsDeterministically(
+      buckets.untrustedSnippets,
+    );
+
     // Optional scoped unprivileged synthesizer ONLY when multi-source conflict or long untrusted
     // snippet synthesis is genuinely warranted, passing strictly scrubbed untrusted snippets only!
     let synthesizerInvoked = false;
@@ -1696,11 +1904,13 @@ export async function runFastPreCallResearch(
       remainingMs() > 0
     ) {
       const prelim = finalize(1, false, collectedHindsightItems, false);
-      const hasLongUntrusted = buckets.untrustedSnippets.some((s) => s.snippet.length >= 240);
+      const hasLongUntrusted = deterministicUntrustedSnippets.some((s) => s.snippet.length >= 240);
       const needsSynthesis =
-        prelim.conflicts.length > 0 || buckets.untrustedSnippets.length >= 2 || hasLongUntrusted;
+        prelim.conflicts.length > 0 ||
+        deterministicUntrustedSnippets.length >= 2 ||
+        hasLongUntrusted;
 
-      if (needsSynthesis && buckets.untrustedSnippets.length > 0) {
+      if (needsSynthesis && deterministicUntrustedSnippets.length > 0) {
         synthesizerInvoked = true;
         const synthController = new AbortController();
         const unlinkTotal = linkParentSignal(totalController.signal, synthController);
@@ -1719,56 +1929,85 @@ export async function runFastPreCallResearch(
                   goal: scrubbedGoal,
                   ...(prelim.venueName ? { venueName: prelim.venueName.value } : {}),
                   conflicts: prelim.conflicts,
-                  untrustedSnippets: buckets.untrustedSnippets.map((s) => ({ ...s })),
+                  untrustedSnippets: deterministicUntrustedSnippets,
                 },
                 sig,
               ),
             synthController.signal,
           );
-          if (synthResult?.summary) {
-            const cleanSummary = truncateChars(
-              collapseWhitespace(await scrubStrict(synthResult.summary, scrubOpts)),
-              MAX_SNIPPET_CHARS,
-            );
-            if (cleanSummary) {
-              buckets.inferences.push({
-                value: cleanSummary,
-                provenance: createProvenanceRecord(
-                  {
-                    provenanceClass: "inference",
-                    sourceKind: "synthesizer_inference",
-                    sourceId: "synthesizer:summary",
-                    sourcePathOrUrl: "synthesizer://unprivileged",
-                    observedAt: todayIso,
-                    category: "general",
-                    verifiedBy: "scoped_unprivileged_synthesizer",
-                  },
-                  now,
-                ),
-              });
+          if (synthController.signal.aborted || totalController.signal.aborted) {
+            sourcesAborted.push("synthesizer");
+          } else {
+            if (synthResult?.summary) {
+              const cleanSummary = truncateChars(
+                collapseWhitespace(await scrubStrict(synthResult.summary, scrubOpts)),
+                MAX_SNIPPET_CHARS,
+              );
+              if (cleanSummary) {
+                buckets.inferences.push({
+                  value: cleanSummary,
+                  provenance: createProvenanceRecord(
+                    {
+                      provenanceClass: "inference",
+                      sourceKind: "synthesizer_inference",
+                      sourceId: "synthesizer:summary",
+                      sourcePathOrUrl: "synthesizer://unprivileged",
+                      observedAt: todayIso,
+                      category: "general",
+                      verifiedBy: "scoped_unprivileged_synthesizer",
+                    },
+                    now,
+                  ),
+                });
+              }
             }
-          }
-          if (synthResult?.suggestedOrderCandidate) {
-            const cleanCandidate = truncateChars(
-              collapseWhitespace(await scrubStrict(synthResult.suggestedOrderCandidate, scrubOpts)),
-              300,
-            );
-            if (cleanCandidate) {
-              buckets.usualOrders.push({
-                value: cleanCandidate,
-                provenance: createProvenanceRecord(
-                  {
-                    provenanceClass: "inference",
-                    sourceKind: "synthesizer_inference",
-                    sourceId: "synthesizer:order_candidate",
-                    sourcePathOrUrl: "synthesizer://unprivileged",
-                    observedAt: todayIso,
-                    category: "usual_order",
-                    verifiedBy: "scoped_unprivileged_synthesizer",
-                  },
-                  now,
+            if (synthResult?.suggestedOrderCandidate) {
+              const cleanCandidate = truncateChars(
+                collapseWhitespace(
+                  await scrubStrict(synthResult.suggestedOrderCandidate, scrubOpts),
                 ),
-              });
+                300,
+              );
+              if (cleanCandidate) {
+                buckets.usualOrders.push({
+                  value: cleanCandidate,
+                  provenance: createProvenanceRecord(
+                    {
+                      provenanceClass: "inference",
+                      sourceKind: "synthesizer_inference",
+                      sourceId: "synthesizer:order_candidate",
+                      sourcePathOrUrl: "synthesizer://unprivileged",
+                      observedAt: todayIso,
+                      category: "usual_order",
+                      verifiedBy: "scoped_unprivileged_synthesizer",
+                    },
+                    now,
+                  ),
+                });
+              }
+            }
+            for (const [noteIdx, rawNote] of (synthResult?.notes ?? []).slice(0, 8).entries()) {
+              const cleanNote = truncateChars(
+                collapseWhitespace(await scrubStrict(rawNote, scrubOpts)),
+                MAX_SNIPPET_CHARS,
+              );
+              if (cleanNote) {
+                buckets.inferences.push({
+                  value: cleanNote,
+                  provenance: createProvenanceRecord(
+                    {
+                      provenanceClass: "inference",
+                      sourceKind: "synthesizer_inference",
+                      sourceId: `synthesizer:note-${noteIdx + 1}`,
+                      sourcePathOrUrl: "synthesizer://unprivileged",
+                      observedAt: todayIso,
+                      category: "general",
+                      verifiedBy: "scoped_unprivileged_synthesizer",
+                    },
+                    now,
+                  ),
+                });
+              }
             }
           }
         } catch (error) {

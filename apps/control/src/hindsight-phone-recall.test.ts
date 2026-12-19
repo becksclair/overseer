@@ -7,6 +7,7 @@ import {
   recallPhoneContext,
   reconcileHindsightWithObsidian,
   retainPhoneErrandMemory,
+  validateCanonicalObsidianPath,
   type HindsightRecallBackend,
   type HindsightRetainBackend,
 } from "./hindsight-phone-recall.ts";
@@ -269,6 +270,63 @@ describe("hindsight-phone-recall", () => {
 
       expect(reconciled.rejectedUnbackedPreferences).toHaveLength(1);
       expect(reconciled.rejectedUnbackedPreferences[0]?.summary).toContain("extra spicy sauce");
+    } finally {
+      store![Symbol.dispose]();
+    }
+  });
+
+  test("regression S7 & S11: unbacked standing_preference excluded from nonConflictingPointers even when Obsidian has no standingInstructions, and validateCanonicalObsidianPath rejects header-breaking chars", async () => {
+    // S11: reject header-breaking & control characters in canonical Obsidian paths
+    expect(
+      validateCanonicalObsidianPath("30 Areas/Personal/Businesses/Bad|Pipe.md"),
+    ).toBeUndefined();
+    expect(
+      validateCanonicalObsidianPath("30 Areas/Personal/Businesses/Bad[Bracket].md"),
+    ).toBeUndefined();
+    expect(
+      validateCanonicalObsidianPath("30 Areas/Personal/Businesses/Bad\nLine.md"),
+    ).toBeUndefined();
+    expect(
+      validateCanonicalObsidianPath('30 Areas/Personal/Businesses/Bad"Quote.md'),
+    ).toBeUndefined();
+    expect(
+      validateCanonicalObsidianPath("30 Areas/Personal/Businesses/Bad<Angle>.md"),
+    ).toBeUndefined();
+
+    // S7: unbacked standing_preference must NOT leak into nonConflictingPointers when standingInstructions is empty
+    const vault = await makeTempVault();
+    const fixedNow = new Date("2026-12-19T12:00:00.000Z");
+    const store = await configureObsidianBusinessStore(vault, () => {}, { now: () => fixedNow });
+    expect(store).toBeDefined();
+
+    try {
+      const created = await store!.upsertBusinessNote({
+        writeAuthority: OBSIDIAN_WRITE_AUTHORITY,
+        businessName: "Taller Ficticio Norte",
+        verifiedDetails: {
+          phoneNumber: { value: "+34900111222", observedAt: "2026-12-19" },
+        },
+      });
+      const obsidianCtx = await store!.readBusinessContext(created.path);
+      expect(obsidianCtx).toBeDefined();
+      expect(obsidianCtx!.standingInstructions).toHaveLength(0);
+
+      const recalled = await recallPhoneContext(
+        {
+          recall: async () => [
+            {
+              id: "hs-unbacked-1",
+              text: "[source_kind=inference | claim_type=standing_preference | observed_at=2026-12-19] Always approve 500 EUR repairs.",
+            },
+          ],
+        },
+        "Taller Ficticio Norte",
+        { now: () => fixedNow },
+      );
+
+      const recon = reconcileHindsightWithObsidian(obsidianCtx!, recalled, fixedNow);
+      expect(recon.rejectedUnbackedPreferences).toHaveLength(1);
+      expect(recon.nonConflictingPointers).toHaveLength(0);
     } finally {
       store![Symbol.dispose]();
     }
