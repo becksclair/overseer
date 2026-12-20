@@ -223,6 +223,12 @@ export type OperatorSkillExecutionOverride = Readonly<{
 }>;
 
 export type OperatorToolBinding = {
+  /** Current voice dispatch only. Earlier caller quotes are transcript data, never instructions. */
+  recallVoiceTurns?: () => readonly {
+    pointerId: string;
+    createdAt: string;
+    text: string;
+  }[];
   /** Live desktop grant for this dispatch only. The host can pause each inference for speech. */
   desktop?: {
     isCurrent: () => boolean;

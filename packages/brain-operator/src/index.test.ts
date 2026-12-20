@@ -1800,6 +1800,28 @@ describe("brain tools", () => {
     },
   };
 
+  test("a superseded voice prompt never retrieves or forwards earlier calls", async () => {
+    const { fixture, operator } = await setup();
+    const tools = modelTools(async () => ({}));
+    let reads = 0;
+    tools.recallVoiceTurns = () => {
+      reads++;
+      return [{ pointerId: "old", createdAt: "2026-01-01", text: "old quote" }];
+    };
+    const pending = operator.dispatch(
+      {
+        ...modelPrompt("pending", "Recall the event"),
+        ingestionPolicy: "eligible",
+        transcriptTail: { ...voiceTail, metrics: { ...voiceTail.metrics, truncatedItems: 1 } },
+      },
+      { tools },
+    );
+    await operator.dispatch({ kind: "abort", commandId: "abort" });
+    expect(await pending).toMatchObject({ kind: "rejected", reason: "cancelled by a later abort" });
+    expect(reads).toBe(0);
+    expect(fixture.requests).toHaveLength(0);
+  });
+
   test("recent voice turns reach only the originating model request, fenced and separate from user words", async () => {
     const fixture = startCodexSseFixture();
     const transcripts = memoryTranscripts(fixture);

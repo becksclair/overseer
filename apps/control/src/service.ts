@@ -286,6 +286,7 @@ import {
 import {
   createContextPointerToolBinding,
   createSqliteContextPointerResolvers,
+  recallVoiceTurns,
   type ContextPointerPeekResolvers,
 } from "./context-pointer-peek.ts";
 import { refreshScopedPointers } from "./context-pointer-sources.ts";
@@ -7360,6 +7361,35 @@ export function createControlService(options: ControlServiceOptions = {}) {
       // Latch per-turn taint across outer wrappers too (such as `tool_search` matching untrusted
       // portable MCP schemas outside `registry.invoke`).
       const taintTrackingBinding: OperatorToolBinding = {
+        ...(pointers &&
+          allowVoicePlugins &&
+          trigger === "read-only" && {
+            // Before admission the active task isn't visible to pointerAccess yet.
+            recallVoiceTurns() {
+              if (!isCurrentRun() || !sameOwner() || !pointerEligible()) return [];
+              try {
+                // Match only the original request, before plugin cues and other prompt context.
+                const request = ledger.taskDispatchForCommand(dispatchId);
+                if (
+                  request?.state !== "dispatching" ||
+                  request.ingestionPolicy !== "eligible" ||
+                  request.sessionId !== sessionId
+                )
+                  return [];
+                const turns = recallVoiceTurns(
+                  ledger.database,
+                  ledger.contextPointers,
+                  sessionId,
+                  request.instruction,
+                );
+                if (turns.length) turnTainted = true;
+                return turns;
+              } catch (error) {
+                options.onError?.(error);
+                return [];
+              }
+            },
+          }),
         get tools() {
           return wrappedBinding.tools;
         },

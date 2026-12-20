@@ -8,6 +8,7 @@ import {
   createContextPointerToolBinding,
   createSqliteContextPointerResolvers,
   fastPeekPointers,
+  recallVoiceTurns,
   fenceUntrustedPointerExcerpt,
   type PeekContextOwnerResult,
   type PeekContextUntrustedResult,
@@ -37,6 +38,66 @@ function hasLoneSurrogate(value: string): boolean {
   }
   return false;
 }
+
+test("earlier voice quotes keep corrections together and stop at a reset", () => {
+  const ledger = new Ledger(":memory:");
+  try {
+    const sessionId = "reset-test";
+    const epoch = ledger.startSessionConnection(sessionId, "openai", "desktop");
+    const store = ledger.contextPointers;
+    store.upsertPointer({
+      parentSessionId: sessionId,
+      kind: "episode",
+      state: "completed",
+      refId: "past",
+      providerSessionId: "call",
+      title: "Lighthouse mural",
+      summary: "The mural is ready.",
+    });
+    const say = (text: string) => {
+      const turnId = "voice:call:user:" + crypto.randomUUID();
+      ledger.appendEvent(sessionId, epoch, {
+        eventId: turnId,
+        source: "openai",
+        type: "UserTurnFinal",
+        ingestionPolicy: "eligible",
+        payload: { turnId, text },
+      });
+    };
+    const recall = () =>
+      recallVoiceTurns(
+        ledger.database,
+        store,
+        sessionId,
+        "Where is the lighthouse mural paint?",
+      ).map((row) => row.text);
+    const original = "The mural paint is in locker lilac.";
+    const correction = "For the mural, not lilac. Use amber.";
+    say(original);
+    say(correction);
+    expect(recall()).toEqual([original, correction]);
+    say("Actually, locker amber.");
+    expect(recall()).toEqual([]);
+    say(original);
+    expect(recall()).toEqual([original]);
+    ledger.commitSessionReset({
+      protocolVersion: 1,
+      sessionId,
+      provider: "openai",
+      connectionEpoch: epoch,
+      eventId: "reset",
+      commandId: "reset",
+      source: "desktop",
+      ingestionPolicy: "eligible",
+      createdAt: new Date().toISOString(),
+      type: "SessionReset",
+      payload: { expectedThreadGeneration: 1, expectedContextEpoch: 1 },
+    });
+    expect(recall()).toEqual([]);
+  } finally {
+    ledger.close();
+  }
+});
 
 describe("Speed 1: fastPeekPointers (silent local SQLite peek)", () => {
   test("scores utterances locally in <5ms, re-warms last_touched_at, and preserves owner capture", () => {
