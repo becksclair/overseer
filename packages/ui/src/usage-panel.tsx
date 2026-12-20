@@ -1,7 +1,7 @@
 import type { MonthlyUsageRollup } from "@overseer/protocol";
 import { ChevronLeft, RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { costSource, formatCost as formatUsd } from "./call-cost.ts";
+import { backendCostBasis, costSource, formatCost as formatUsd } from "./call-cost.ts";
 import { Button } from "./button.tsx";
 
 export type UsagePanelApi = {
@@ -126,12 +126,7 @@ export function UsagePanel({ active, onBack, api, initialSnapshot, className }: 
     };
   }, [active, api, refreshUsage, selectedMonth]);
 
-  const apiBasis = snapshot?.costBasis &&
-    snapshot.surfaces.voice.costBasis && {
-      estimated: snapshot.costBasis.estimated - snapshot.surfaces.voice.costBasis.estimated,
-      reported: snapshot.costBasis.reported - snapshot.surfaces.voice.costBasis.reported,
-      missing: snapshot.costBasis.missing - snapshot.surfaces.voice.costBasis.missing,
-    };
+  const apiBasis = backendCostBasis(snapshot?.costBasis, snapshot?.surfaces.voice.costBasis);
   const availableMonths = snapshot?.availableMonths ?? [];
   const months =
     availableMonths.length > 0

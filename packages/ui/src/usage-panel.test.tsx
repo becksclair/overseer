@@ -5,7 +5,7 @@ import {
   type MonthlyUsageRollup,
 } from "@overseer/protocol";
 import { renderToStaticMarkup } from "react-dom/server";
-import { formatCost } from "./call-cost.ts";
+import { formatCallCost, formatCost } from "./call-cost.ts";
 import { UsagePanel, type UsagePanelApi } from "./usage-panel.tsx";
 
 type SurfaceSummary = MonthlyUsageRollup["surfaces"]["voice"];
@@ -349,6 +349,11 @@ test("protocol usage schemas parse valid and reject invalid monthly and call cos
   const parsedMessage = callCostUpdatedControlMessageSchema.parse(message);
   expect(parsedMessage.type).toBe("CallCostUpdated");
   expect(parsedMessage.rollup.voice.totalSeconds).toBe(120);
+  expect(formatCallCost(parsedMessage.rollup)).toEqual([
+    "Call cost · $1.25",
+    "Voice $0.50",
+    "Brain & tools $0.75",
+  ]);
 
   expect(() => callCostUpdatedControlMessageSchema.parse({ ...message, type: "Other" })).toThrow();
   expect(() =>
@@ -376,4 +381,42 @@ test("distinguishes no price, provider zero, mixed partial and sub-cent usage on
   expect(html).toContain("UTC");
   expect(html).toContain("Provider reported · Estimated · Missing usage or rate");
   expect(html).toContain("· partial");
+});
+
+test("the call receipt separates estimated media and missing or reported backend fees", () => {
+  const voice = { estimated: 1, reported: 0, missing: 0 };
+  const receipt = {
+    totalCostUsd: 0.9,
+    costBasis: { ...voice, missing: 1 },
+    voiceCostUsd: 0.9,
+    llmCostUsd: 0,
+    voiceSessionId: "test",
+    voice: {
+      activeSeconds: 1036,
+      pausedSeconds: 0,
+      videoActiveSeconds: 100,
+      totalSeconds: 1036,
+      costUsd: 0.9,
+      providerSessionCount: 1,
+    },
+    byProviderModel: [],
+    totalTokens: 0,
+    cachedInputTokens: 0,
+    subscriptionTokens: 0,
+    updatedAt: "2026-12-20T22:38:59Z",
+    bySurface: { ...emptySnapshot.detailedSurfaces, voice: surface({ costBasis: voice }) },
+  };
+  expect(formatCallCost(receipt)).toEqual([
+    "Call cost · ~$0.90 · partial",
+    "Voice + video ~$0.90",
+    "Brain & tools Unavailable",
+  ]);
+  expect(
+    formatCallCost({
+      ...receipt,
+      totalCostUsd: 1.12,
+      costBasis: { ...voice, reported: 1 },
+      llmCostUsd: 0.22,
+    }),
+  ).toEqual(["Call cost · ~$1.12", "Voice + video ~$0.90", "Brain & tools $0.22"]);
 });
