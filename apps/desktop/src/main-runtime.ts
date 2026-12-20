@@ -747,7 +747,12 @@ function createWindow() {
   const bundleRoot = path.join(sourceRoot, "dist");
   if (!app.isPackaged) app.dock?.setIcon(path.join(bundleRoot, "dock-icon.png"));
   const developmentUrl = developmentRendererPage("renderer.html");
+  const offscreen =
+    !app.isPackaged &&
+    process.argv.includes("--synthetic-mic") &&
+    process.argv.includes("--offscreen-lab");
   const window = new BrowserWindow({
+    show: !offscreen,
     width: 520,
     height: 720,
     minWidth: 420,
@@ -765,6 +770,7 @@ function createWindow() {
     backgroundColor: canvasColor(),
     icon: path.join(bundleRoot, "app-icon.png"),
     webPreferences: {
+      ...(offscreen ? { offscreen: true, backgroundThrottling: false } : {}),
       preload: path.join(bundleRoot, "preload.cjs"),
       additionalArguments: ownsDaemon ? ["--overseer-local-commands"] : [],
       contextIsolation: true,

@@ -7,6 +7,7 @@
  * `.overseer/voice-selftest/<timestamp>/report.json`.
  *
  * Usage: bun run voice:selftest --say "First thing to say" [--say "Second"] [options]
+ * For the guided Apparition journeys, see scripts/voice-apparition.md.
  *   --say "+4:Text"        speak this 4 seconds after the previous line ended, without waiting
  *                          for that turn to settle (to add to or cancel work in progress)
  *   --converse <port>      instead of scripted lines, hold a live conversation: the call stays
@@ -78,6 +79,7 @@
  * Needs T3 Code running and signed in (`bun run t3:sign-in`) and OPENAI_API_KEY (env or .env).
  * The operator runs with full access: keep prompts read-only.
  */
+import { setupApparitionLab, guardLabCall, labUsage } from "./apparition-lab.ts";
 import { Database } from "bun:sqlite";
 import { seedCallback, callbackEvidence } from "./phone-callback-fixture.ts";
 import { cp, mkdir, mkdtemp, open, readFile, rm, stat, writeFile } from "node:fs/promises";
@@ -152,6 +154,7 @@ type TimelineEntry = { label: string; text: string; kind: string };
 type Snapshot = {
   waitingForAnalysisPeer: boolean;
   lastResponseAt: number;
+  lastSpokenAt: number;
   farewellEnded: boolean;
   activity: string;
   working: boolean;
@@ -241,6 +244,7 @@ export type VoiceSelftestOptions = {
         audio: PartnerAudioConfig;
       }
     | undefined;
+  apparitionLab?: string;
   seedPluginsFrom: string | undefined;
   seedPlugins: string[];
   build: boolean;
@@ -280,7 +284,7 @@ export function parseForkFrom(value: string | undefined, previous?: string): str
   return value;
 }
 
-export function parseVoiceSelftestOptions(argv: string[]): VoiceSelftestOptions {
+export function parseVoiceSelftestOptions(argv: string[], guided = false): VoiceSelftestOptions {
   let forkFrom: string | undefined;
   const says: string[] = [];
   const seedPlugins: string[] = [];
@@ -329,7 +333,7 @@ export function parseVoiceSelftestOptions(argv: string[]): VoiceSelftestOptions 
   const partner = values.get("--partner");
   const partnerLang = values.get("--partner-lang");
   if (
-    [converse, partner !== undefined, says.length > 0].filter(Boolean).length !== 1 ||
+    [guided, converse, partner !== undefined, says.length > 0].filter(Boolean).length !== 1 ||
     says.some((line) => !line.trim())
   )
     throw new Error('Give --say "<what to say>" lines, or --converse <port>, or --partner <scene>');
@@ -340,6 +344,8 @@ export function parseVoiceSelftestOptions(argv: string[]): VoiceSelftestOptions 
     return value;
   };
   const rawChannel = values.get("--session-channel");
+  if (guided && (rawChannel === "phone_call" || forkFrom || flags.has("--analysis-evidence")))
+    throw new Error("Guided turns require a fresh standard call");
   let sessionChannel: SessionChannel | undefined;
   if (rawChannel !== undefined) {
     const parsed = sessionChannelSchema.safeParse(rawChannel);
@@ -476,6 +482,7 @@ export function parseVoiceSelftestOptions(argv: string[]): VoiceSelftestOptions 
           audio,
         }
       : undefined,
+    apparitionLab: values.get("--apparition-lab"),
     seedPluginsFrom: values.get("--seed-plugins-from"),
     seedPlugins: seedPlugins.filter((name) => name.trim().length > 0),
     build: !flags.has("--no-build"),
@@ -1324,6 +1331,8 @@ export async function attach(debugPort: number) {
 const FAREWELL_ENDED = `!!window.overseerSyntheticMic?.trace.some(event => event.type === "overseer.farewell.ended" || event.type === "overseer.phone_call.ended" || event.type === "overseer.voice_call.ended")`;
 const SNAPSHOT = `({
   waitingForAnalysisPeer: window.__waitingForAnalysisPeer?.() ?? false,
+  lastSpokenAt: window.overseerSyntheticMic?.trace.findLast(
+    event => event.type === "session.output_transcript.delta")?.at ?? 0,
   lastResponseAt: window.overseerSyntheticMic?.trace.some(event => event.type === "overseer.analysis.audio_gate")
     ? window.overseerSyntheticMic.trace.findLast(event =>
         event.type === "session.output_transcript.delta" || event.type === "session.started")?.at ?? 0
@@ -2112,6 +2121,20 @@ export type PartnerScene = {
   controlToken: string;
 };
 
+export type GuidedVoiceTurn = {
+  startedAt: number;
+  endedAt: number;
+  caller: string;
+  assistant: string;
+};
+
+export type GuidedVoiceCall = {
+  page: PartnerScene["page"];
+  report: PartnerScene["report"];
+  sessionId: string;
+  say(text: string): Promise<GuidedVoiceTurn>;
+};
+
 /** A shell or .env file must not select a checkpoint, enable storage or turn this into a phone call. */
 export function selftestEnvironment(inherited: NodeJS.ProcessEnv) {
   const env = { ...inherited };
@@ -2173,13 +2196,26 @@ export async function readSelftestCheckpoint(scratch: string, forkFrom?: string)
 
 /**
  * Place one call. `direct` takes over a `--partner` call after the partner joins, and the call ends
- * when it settles. Returns the evidence folder and the report.
+ * when it settles. `guide` drives a standard call with spoken turns and checks between turns.
+ * Returns the evidence folder and the report.
  */
 export async function placeCall(
   argv: string[],
   direct?: (scene: PartnerScene) => Promise<void>,
+  guide?: (call: GuidedVoiceCall) => Promise<void>,
 ): Promise<{ evidence: string; report: Record<string, unknown> }> {
-  const selected = parseVoiceSelftestOptions(argv);
+  const selected = parseVoiceSelftestOptions(argv, Boolean(guide));
+  if (
+    selected.apparitionLab !== undefined &&
+    (!selected.apparitionLab ||
+      !guide ||
+      !selected.withBrain ||
+      selected.seedPluginsFrom ||
+      selected.seedPlugins.length ||
+      selected.partner ||
+      selected.sessionChannel === "phone_call")
+  )
+    throw new Error("The lab requires a guided --with-brain call without seeded plugins");
   const brainEnv = selected.withBrain ? await loadSelftestBrainEnv() : {};
   const inherited = selftestEnvironment(process.env);
   const mergedEnv: NodeJS.ProcessEnv = { ...inherited, ...brainEnv };
@@ -2240,6 +2276,7 @@ export async function placeCall(
     }
   };
   // Children outlive this process if it is killed, so stop them on a signal too.
+  let stopGuard: (() => void) | undefined;
   const onSignal = () => {
     page?.close();
     void stopChildren()
@@ -2271,6 +2308,15 @@ export async function placeCall(
       dirty: dirty.stdout.toString().trim().length > 0,
     };
 
+    if (selected.apparitionLab) {
+      await setupApparitionLab(scratch, selected.apparitionLab);
+      mergedEnv.HOME = scratch;
+      if (
+        mergedEnv.OVERSEER_OPERATOR_DRIVER !== "brain" ||
+        !mergedEnv.OVERSEER_BRAIN_MODEL?.includes("deepseek-v4p1-flash")
+      )
+        throw new Error("Lab requires the metered DeepSeek Flash Brain");
+    }
     if (selected.seedPluginsFrom) {
       const oauthSource = join(selected.seedPluginsFrom, "oauth");
       const oauthDest = join(scratch, "plugin-state", "oauth");
@@ -2454,14 +2500,20 @@ export async function placeCall(
       };
     }
 
-    if (selected.seedPluginsFrom) {
+    if (selected.seedPluginsFrom || selected.apparitionLab) {
       const headers = controlHeaders;
       const listRes = await fetch(`http://127.0.0.1:${controlPort}/v1/plugins`, { headers });
       if (!listRes.ok) throw new Error(`GET /v1/plugins failed: HTTP ${listRes.status}`);
       const snap = (await listRes.json()) as {
         plugins: Array<{ name: string; enabled: boolean }>;
       };
-      const allowlist = selected.seedPlugins.length > 0 ? new Set(selected.seedPlugins) : undefined;
+      if (selected.apparitionLab && !snap.plugins.some((plugin) => plugin.name === "apparition"))
+        throw new Error("Lab plugin not discovered");
+      const allowlist = selected.apparitionLab
+        ? new Set(["apparition"])
+        : selected.seedPlugins.length > 0
+          ? new Set(selected.seedPlugins)
+          : undefined;
       for (const plugin of snap.plugins) {
         if (allowlist && !allowlist.has(plugin.name)) continue;
         const enableRes = await fetch(`http://127.0.0.1:${controlPort}/v1/plugins/enable`, {
@@ -2489,6 +2541,7 @@ export async function placeCall(
       if (afterRes.ok) report.seededPlugins = await afterRes.json();
     }
 
+    if (selected.apparitionLab) stopGuard = guardLabCall(database, onSignal);
     const electron = (
       (await import(resolve(projectRoot, "apps/desktop/node_modules/electron/index.js"))) as {
         default: string;
@@ -2504,6 +2557,7 @@ export async function placeCall(
           `--user-data-dir=${join(scratch, "electron")}`,
           `--remote-debugging-port=${debugPort}`,
           "--synthetic-mic",
+          ...(selected.apparitionLab ? ["--offscreen-lab"] : []),
           "--mute-audio",
         ],
         {
@@ -2536,7 +2590,12 @@ export async function placeCall(
     page = await attach(debugPort);
     const snapshot = () => page!.evaluate<Snapshot>(SNAPSHOT);
     /** Wait until the call has been idle (listening, no work) for the quiet period. */
-    const settle = async (minimumEntries: number, timeoutMs: number, since = Infinity) => {
+    const settle = async (
+      minimumEntries: number,
+      timeoutMs: number,
+      since = Infinity,
+      requireSpeech = false,
+    ) => {
       let quietSince: number | undefined;
       return until("the conversation to settle", timeoutMs, async () => {
         const now = await snapshot();
@@ -2555,7 +2614,9 @@ export async function placeCall(
           now.activity === "listening" &&
           !now.waitingForAnalysisPeer &&
           !now.working &&
-          (now.entries.length >= minimumEntries || now.lastResponseAt >= since);
+          (requireSpeech
+            ? now.lastSpokenAt >= since
+            : now.entries.length >= minimumEntries || now.lastResponseAt >= since);
         quietSince = idle ? (quietSince ?? Date.now()) : undefined;
         return quietSince !== undefined && Date.now() - quietSince >= selected.quietMs
           ? now
@@ -2614,6 +2675,14 @@ export async function placeCall(
         });
       })()`);
     }
+    if (guide)
+      await page.evaluate(`window.overseer.control.onMessage(raw => {
+        const message = JSON.parse(raw);
+        if (message.type === "session")
+          window.__guidedVoiceConnection = {
+            sessionId: message.sessionId, epoch: message.connectionEpoch, provider: message.provider,
+          };
+      })`);
     await page.evaluate(`(() => {
       window.__selftestErrors = [];
       window.addEventListener("error", (event) => window.__selftestErrors.push(String(event.error ?? event.message)));
@@ -2671,6 +2740,59 @@ export async function placeCall(
     }
     let seen = selected.partner ? [] : (await settle(0, 30_000)).entries;
     report.opening = seen;
+
+    const speak = async (text: string, index: number) => {
+      if (await page!.evaluate<boolean>(FAREWELL_ENDED))
+        throw new Error("Call ended before the remaining scripted turns");
+      const clip = await synthesize(text, join(scratch, `say-${index}.wav`), selected.voice);
+      const startedAt = Date.now();
+      await page!.evaluate(`(() => {
+        if (${FAREWELL_ENDED}) throw new Error("Call ended before the remaining scripted turns");
+        return window.overseerSyntheticMic.speak(${JSON.stringify(clip)});
+      })()`);
+      return startedAt;
+    };
+    if (guide) {
+      const readConnection = () =>
+        page!.evaluate<{ sessionId: string; epoch: number; provider: string } | undefined>(
+          "window.__guidedVoiceConnection",
+        );
+      const connection = await readConnection();
+      if (!connection?.sessionId || connection.provider !== "openai")
+        throw new Error("Guided turns require a connected OpenAI Live session");
+      let index = 0;
+      await guide({
+        page,
+        report,
+        sessionId: connection.sessionId,
+        async say(text) {
+          const startedAt = await speak(text, index++);
+          const after = await settle(seen.length + 1, selected.turnTimeoutMs, startedAt, true);
+          const turn = await page!.evaluate<{ caller: string; assistant: string }>(`(() => {
+            const events = window.overseerSyntheticMic.trace.filter(event => event.at >= ${startedAt});
+            const words = side => events.filter(event => event.type === "session." + side + "_transcript.delta")
+              .map(event => event.transcript ?? "").join("").trim();
+            return { caller: words("input"), assistant: words("output") };
+          })()`);
+          const turnEvidence = { ...turn, startedAt, endedAt: Date.now() };
+          (report.turns as unknown[]).push({
+            said: text,
+            tookMs: turnEvidence.endedAt - startedAt,
+            heard: after.entries.slice(seen.length),
+            ...turnEvidence,
+          });
+          seen = after.entries;
+          const current = await readConnection();
+          if (
+            after.farewellEnded ||
+            current?.sessionId !== connection.sessionId ||
+            current?.epoch !== connection.epoch
+          )
+            throw new Error("The guided call ended or changed connection mid-journey");
+          return turnEvidence;
+        },
+      });
+    }
 
     const lines = selected.says.map((line) => {
       const timed = /^\+(\d+(?:\.\d+)?):(.*)$/su.exec(line);
@@ -2915,13 +3037,7 @@ export async function placeCall(
     for (const [index, line] of lines.entries()) {
       if (line.afterMs !== undefined) await Bun.sleep(line.afterMs);
       else startedAt = Date.now();
-      if (await page.evaluate<boolean>(FAREWELL_ENDED))
-        throw new Error("Call ended before the remaining scripted turns");
-      const clip = await synthesize(line.text, join(scratch, `say-${index}.wav`), selected.voice);
-      await page.evaluate(`(() => {
-        if (${FAREWELL_ENDED}) throw new Error("Call ended before the remaining scripted turns");
-        return window.overseerSyntheticMic.speak(${JSON.stringify(clip)});
-      })()`);
+      await speak(line.text, index);
       said.push(line.text);
       // A timed next line is spoken into this turn, so the turn is not over yet.
       if (lines[index + 1]?.afterMs !== undefined) continue;
@@ -3013,6 +3129,7 @@ export async function placeCall(
   }
   try {
     const ledger = new Database(database, { readonly: true });
+    if (selected.apparitionLab) report.labUsage = labUsage(ledger);
     if (callbackPhone) report.callbackOutcome = callbackEvidence(ledger);
     report.events = ledger
       .query<{ sequence: number; event_type: string; payload: string | null }, []>(
@@ -3139,6 +3256,7 @@ export async function placeCall(
       .catch(() => undefined);
     page?.close();
     await stopChildren();
+    stopGuard?.();
     if (!failure && selected.record && selected.sessionChannel !== "phone_call") {
       const checkpoint = await readSelftestCheckpoint(scratch, selected.forkFrom).catch(
         () => undefined,

@@ -104,6 +104,7 @@ export async function startDisposableAndroidAcceptanceDaemon(
     displayName?: string;
     emulatorLoopback?: boolean;
     acceptanceDelegationInstruction?: string;
+    apparitionLab?: string;
   } = {},
 ): Promise<{
   enrollmentPayload: string;
@@ -112,6 +113,8 @@ export async function startDisposableAndroidAcceptanceDaemon(
   diagnostics(): { stdout: string; stderr: string };
   cleanup(): Promise<void>;
 }> {
+  if (options.apparitionLab && !options.emulatorLoopback)
+    throw new Error("Scene lab requires an emulator");
   const normalizedRepositoryRoot = resolve(repositoryRoot);
   const reservation = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
   const daemonPort = reservation.port;
@@ -121,29 +124,58 @@ export async function startDisposableAndroidAcceptanceDaemon(
   const database = join(temporary, "overseer.sqlite");
   const controlToken = secret();
 
-  const daemon = Bun.spawn([process.execPath, "run", "apps/control/src/main.ts"], {
-    cwd: normalizedRepositoryRoot,
-    env: {
-      ...process.env,
-      // The Android voice and coding acceptance checks assert T3 thread behavior.
-      OVERSEER_OPERATOR_DRIVER: "t3",
-      OVERSEER_HOST: "127.0.0.1",
-      OVERSEER_PORT: String(daemonPort),
-      OVERSEER_CONTROL_TOKEN: controlToken,
-      OVERSEER_DATABASE: database,
-      OVERSEER_PHONE_MCP_CONFIG: join(temporary, "phone-mcp.json"),
-      OVERSEER_PROJECT_DIR: normalizedRepositoryRoot,
-      ...(options.emulatorLoopback ? { OVERSEER_BACKGROUND_CHECKS: "0" } : {}),
-      OVERSEER_ACCEPTANCE_TRACE_CONTROL: "1",
-      ...(options.acceptanceDelegationInstruction
-        ? {
-            OVERSEER_ACCEPTANCE_DELEGATION_INSTRUCTION: options.acceptanceDelegationInstruction,
-          }
-        : {}),
+  const labEnv: Record<string, string> = {};
+  if (options.apparitionLab) {
+    try {
+      const { loadSelftestBrainEnv } = await import("./voice-selftest.ts");
+      const { setupApparitionLab } = await import("./apparition-lab.ts");
+      Object.assign(labEnv, await loadSelftestBrainEnv({ currentEnv: {} }), {
+        HOME: temporary,
+        OVERSEER_LIVE_CONTEXT_BRIEFING: "0",
+      });
+      if (
+        labEnv.OVERSEER_OPERATOR_DRIVER !== "brain" ||
+        !labEnv.OVERSEER_BRAIN_MODEL?.includes("deepseek-v4p1-flash")
+      )
+        throw new Error("Lab requires a metered Brain");
+      await setupApparitionLab(temporary, options.apparitionLab);
+    } catch (error) {
+      await rm(temporary, { recursive: true, force: true });
+      throw error;
+    }
+  }
+  const daemon = Bun.spawn(
+    [
+      process.execPath,
+      ...(options.apparitionLab ? ["--no-env-file"] : []),
+      "run",
+      "apps/control/src/main.ts",
+    ],
+    {
+      cwd: normalizedRepositoryRoot,
+      env: {
+        ...process.env,
+        // The Android voice and coding acceptance checks assert T3 thread behavior.
+        OVERSEER_OPERATOR_DRIVER: "t3",
+        ...labEnv,
+        OVERSEER_HOST: "127.0.0.1",
+        OVERSEER_PORT: String(daemonPort),
+        OVERSEER_CONTROL_TOKEN: controlToken,
+        OVERSEER_DATABASE: database,
+        OVERSEER_PHONE_MCP_CONFIG: join(temporary, "phone-mcp.json"),
+        OVERSEER_PROJECT_DIR: normalizedRepositoryRoot,
+        ...(options.emulatorLoopback ? { OVERSEER_BACKGROUND_CHECKS: "0" } : {}),
+        OVERSEER_ACCEPTANCE_TRACE_CONTROL: "1",
+        ...(options.acceptanceDelegationInstruction
+          ? {
+              OVERSEER_ACCEPTANCE_DELEGATION_INSTRUCTION: options.acceptanceDelegationInstruction,
+            }
+          : {}),
+      },
+      stdout: "pipe",
+      stderr: "pipe",
     },
-    stdout: "pipe",
-    stderr: "pipe",
-  });
+  );
   let daemonStdout = "";
   let daemonStderr = "";
   void drain(daemon.stdout, (chunk) => {
@@ -263,6 +295,19 @@ export async function startDisposableAndroidAcceptanceDaemon(
       }
       if (!(await fetch(new URL("/health", origin)).catch(() => undefined))?.ok)
         throw new Error("Disposable Tailnet HTTPS route did not become ready");
+    }
+    if (options.apparitionLab) {
+      for (const [operation, fields] of [
+        ["enable", { enabled: true }],
+        ["permission", { permissionTier: "allow_low_risk" }],
+      ] as const) {
+        const response = await fetch(new URL("/v1/plugins/" + operation, base), {
+          method: "POST",
+          headers: { authorization: "Bearer " + controlToken, "content-type": "application/json" },
+          body: JSON.stringify({ plugin: "apparition", ...fields }),
+        });
+        if (!response.ok) throw new Error("Cannot configure the isolated lab");
+      }
     }
     const ticket = await fetch(new URL("/v1/android/enrollment-tickets", base), {
       method: "POST",
