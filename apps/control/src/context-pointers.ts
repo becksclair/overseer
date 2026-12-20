@@ -1875,6 +1875,17 @@ export class ContextPointerStore {
     return row ? rowToContextPointer(row) : undefined;
   }
 
+  getLatestCompletedEpisode(parentSessionId: string): ContextPointer | undefined {
+    const row = this.#database
+      .query<ContextPointerRow, [string]>(
+        `SELECT * FROM context_pointers
+         WHERE parent_session_id = ? AND kind IN ('episode', 'live_fork') AND state = 'completed'
+         ORDER BY completed_at DESC, created_at DESC LIMIT 1`,
+      )
+      .get(parentSessionId);
+    return row ? rowToContextPointer(row) : undefined;
+  }
+
   getLatestForkableEpisode(parentSessionId: string): ContextPointer | undefined {
     const row = this.#database
       .query<ContextPointerRow, [string]>(
