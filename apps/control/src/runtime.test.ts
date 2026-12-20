@@ -1949,6 +1949,51 @@ describe("local context at call startup", () => {
     }
   });
 
+  test("compaction restores the call device, locality, current weather and motion without another sensor lookup", async () => {
+    let fetches = 0;
+    const fixture = await localCallFixture(
+      {
+        fetchLocalWeather: async () => {
+          fetches++;
+          return observation("Synthetic sunshine");
+        },
+      },
+      "brain",
+      "watch",
+    );
+    try {
+      const call = await fixture.begin();
+      const observedAt = new Date().toISOString();
+      await call.reply({
+        status: "local_context",
+        locality: "Test Borough",
+        observedAt,
+        weatherCenter: { latitude: 34.2, longitude: 123.4 },
+        motion: { activity: "walking", since: observedAt, observedAt },
+      });
+      expect((await call.signal("POST")).ok).toBeTrue();
+      const { gateway, runtime } = fixture;
+      await until(() =>
+        gateway.backgrounds.some((item) => item.brief.includes("Synthetic sunshine")),
+      );
+      gateway.backgrounds.length = 0;
+      runtime.handleOpenAiContextCompacted({
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_1",
+      });
+      await until(() => gateway.backgrounds.some((item) => item.brief.includes("as_of=refresh")));
+      const local = gateway.backgrounds.find((item) => item.brief.includes("Wear OS watch"));
+      expect(local).toMatchObject({ volatile: true, trust: "untrusted" });
+      expect(local!.brief).toContain("Test Borough");
+      expect(local!.brief).toContain("Synthetic sunshine");
+      expect(local!.brief).toContain("walking");
+      expect(local!.brief).not.toContain("123.4");
+      expect(fetches).toBe(1);
+    } finally {
+      await fixture.close();
+    }
+  });
+
   test("startup motion reaches initial instructions for a watch call", async () => {
     const fixture = await localCallFixture(
       { fetchLocalWeather: async () => undefined },

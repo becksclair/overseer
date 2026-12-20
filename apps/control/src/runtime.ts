@@ -397,6 +397,8 @@ const QUIET_PREP_TIMEOUT_MS = 120_000;
 const quietContextKey = (conversation: string): string =>
   createHash("sha256").update(conversation.replace(/\s+/gu, " ").trim()).digest("hex");
 
+type CallIdentity = Pick<FunctionCall, "voiceSessionId" | "providerSessionId">;
+
 type CallLocality = {
   locality: string;
   observedAt: string;
@@ -759,6 +761,7 @@ export type OperatorRuntimeOptions = Omit<
       scrubbedText: string,
       role?: "user" | "assistant",
     ): boolean;
+    setOwnerBriefingCoverage?(call: CallIdentity, areas: readonly OwnerBriefingArea[]): void;
     /** Silent background for the voice model; see `prepare_context`. */
     addBackground?(input: {
       volatile?: boolean;
@@ -1700,6 +1703,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     briefedFingerprints?: Set<string>;
     deliveredPeeks?: Set<string>;
     pointerSnapshot?: PointerIndexSnapshot;
+    briefingRefresh?: symbol;
     pointerBinding?: Pick<ContextSnapshot, "threadGeneration" | "contextEpoch">;
     episodeSaved?: boolean;
     ownerBriefingBlock?: string;
@@ -9452,7 +9456,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     return lane;
   };
 
-  type CallIdentity = Pick<FunctionCall, "voiceSessionId" | "providerSessionId">;
   type QuietLookupContext = {
     lane: QuietLane;
     current: () => boolean;
@@ -9842,7 +9845,82 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     }
   };
 
-  const handleOpenAiContextCompacted = (call: CallIdentity) => sendPointerIndex(call, true);
+  const refreshOwnerBriefing = async (call: CallIdentity) => {
+    const gateway = options.openAiRealtime;
+    if (!gateway?.addBackground || options.backgroundChecksEnabled === false) return;
+    const connection = pointerConnection(call);
+    if (!connection || connection.sessionChannel === "phone_call") return;
+    const refresh = Symbol();
+    connection.briefingRefresh = refresh;
+    const invalidation = ownerBriefingBuilder.invalidationSignal;
+    const isCurrent = () =>
+      !invalidation.aborted &&
+      connection.briefingRefresh === refresh &&
+      pointerConnection(call) === connection;
+
+    // Thinking can disappear on compaction. Don't treat old coverage as an
+    // answer or reuse it during an Analysis swap while rebuilding the snapshot.
+    delete connection.ownerBriefingBlock;
+    delete connection.ownerBriefingCovers;
+    connection.briefedFingerprints?.clear();
+    gateway.setOwnerBriefingCoverage?.(call, []);
+    const locale = sessionLocale(call.voiceSessionId);
+    const briefing = await ownerBriefingBuilder.prepareOwnerBriefing({
+      sessionId: call.voiceSessionId,
+      timeZone: connection.callDevice?.timeZone,
+      locale,
+      refresh: true,
+    });
+    if (!isCurrent()) return;
+
+    // Reuse observations from this call only. Never ask the device for a new
+    // fix or replay a motion update that was cleared while the send was queued.
+    const device = service.conversationDeviceContext(
+      call.voiceSessionId,
+      undefined,
+      connection.callDevice,
+    );
+    const localFacts = () => {
+      const { location, motion, weather } = connection.surroundings ?? {};
+      const current = (at: string) => isCurrentObservation(Date.parse(at));
+      const here = location && current(location.observedAt) ? location : undefined;
+      const moving = motion && current(motion.observedAt) ? motion : undefined;
+      return {
+        brief: localDeviceContext(device, { location: here, motion: moving, weather }, locale),
+        private: !!here,
+      };
+    };
+    const local = localFacts();
+    if (local.private || briefing.hasUntrustedExternal) connection.privateStartup = true;
+    gateway.addBackground({
+      voiceSessionId: call.voiceSessionId,
+      providerSessionId: call.providerSessionId,
+      brief: local.brief,
+      volatile: true,
+      trust: local.private ? "untrusted" : "owner_memory",
+      isCurrent: () => isCurrent() && localFacts().brief === local.brief,
+    });
+    if (!briefing.instructionsBlock) return;
+    gateway.addBackground({
+      voiceSessionId: call.voiceSessionId,
+      providerSessionId: call.providerSessionId,
+      brief: briefing.instructionsBlock,
+      volatile: true,
+      trust: briefing.hasUntrustedExternal ? "untrusted" : "owner_memory",
+      isCurrent,
+      onSent: () => {
+        if (!isCurrent()) return;
+        if (briefing.instructionsBlock) connection.ownerBriefingBlock = briefing.instructionsBlock;
+        connection.ownerBriefingCovers = briefing.coveredAreas;
+        for (const fp of briefing.includedFingerprints) connection.briefedFingerprints?.add(fp);
+        gateway.setOwnerBriefingCoverage?.(call, briefing.coveredAreas);
+      },
+    });
+  };
+  const handleOpenAiContextCompacted = (call: CallIdentity) => {
+    sendPointerIndex(call, true);
+    void refreshOwnerBriefing(call).catch((error: unknown) => options.onError?.(error));
+  };
   function updatePointerIndex(voiceSessionId: string) {
     const connection = openAiConnections.get(voiceSessionId);
     if (connection?.state === "ready" && connection.sessionChannel !== "phone_call")

@@ -340,8 +340,8 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
     const briefedExclusions: string[] = [];
     const briefedExamples: string[] = [];
     if (briefedAreas?.has("episodes")) {
-      briefedParts.push("recent calls and open loops/decisions from previous conversations");
-      briefedExclusions.push("recapping a recent call or open loop");
+      briefedParts.push("brief summaries of recent calls, decisions and open tasks");
+      briefedExclusions.push("a general recap of a recent call or open task");
       briefedExamples.push("'did we decide about that thing?'");
     }
     if (briefedAreas?.has("calendar")) {
@@ -547,6 +547,15 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
             "Explicitly continue or finish the same identified task as originally requested. No change or new action. Excludes simple assent or encouragement.",
         });
     }
+    // Coverage names topics, not the contents of every turn. Let the existing
+    // operator retrieve details without sending private summaries to the judge.
+    if (briefedAreas?.has("episodes")) {
+      choices.push({
+        value: "episode_detail",
+        description:
+          "Asks for a specific fact from an earlier conversation beyond the broad decision or outstanding task, such as a location, identifier, quantity or exact wording. Includes a recap combined with even one such question. Excludes simple recaps and repeating what was just said.",
+      });
+    }
     try {
       const [answer] = await decideWithConfidence(
         options,
@@ -587,6 +596,9 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
                   role: "developer" as const,
                   text:
                     `At call start, the assistant was already briefed on: ${briefedSummary}. ` +
+                    (briefedAreas?.has("episodes")
+                      ? "Choose episode_detail for a request to recover a precise detail from an earlier conversation, even alongside a decision or pending task. The summary may omit it. "
+                      : "") +
                     `A conversational question asking about only those already-briefed items${briefedExclusionClause} should be classified as none (or offer if she mentions something new she might want help checking later, without asking). ` +
                     "Still choose delegate whenever she asks for live git/repo/branch/file/PR/code state, running a command, checking or sending email/messages, looking up anything not in the briefed list above, verifying whether something changed, or taking an action.",
                 },
@@ -680,18 +692,24 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         return answer.confidence >= HANGUP_MIN_CONFIDENCE ? "hangup" : "unsure";
       }
       if (answer.choice === "ambient") return "desktop_comment";
-      if (answer.choice === "other_work") {
+      const choice =
+        answer.choice === "episode_detail"
+          ? desktopMode
+            ? "other_work"
+            : "delegate"
+          : answer.choice;
+      if (choice === "other_work") {
         // Never downgrade `other_work` to `"unsure"` under `desktopMode`, because
         // `routeScreenIntent` intercepts `"unsure"` as a Mac desktop ambiguity.
         return activeTask ? "steer" : "delegate";
       }
-      if (answer.choice === "delegate" && hasBriefedActionableOverview && !desktopMode) {
+      if (choice === "delegate" && hasBriefedActionableOverview && !desktopMode) {
         onThreshold?.("BRIEFED_DELEGATE_MIN_CONFIDENCE", BRIEFED_DELEGATE_MIN_CONFIDENCE);
         if (answer.confidence < BRIEFED_DELEGATE_MIN_CONFIDENCE) return "unsure";
       }
       if (desktopMode === "read" && !ordinaryContext && answer.choice === "unsure")
         return "desktop_unclear";
-      return answer.choice as TurnIntent;
+      return choice as TurnIntent;
     } catch (error) {
       options.onError?.(error);
       return "unsure";

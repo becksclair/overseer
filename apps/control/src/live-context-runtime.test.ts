@@ -194,6 +194,21 @@ describe("GPT-Live owner context integration", () => {
       );
       expect(createdCalls[1]!.instructions).toContain("delete the legacy retry shim");
       expect(createdCalls[1]!.greetingHint).toContain("stressed or drained");
+      const before = backgrounds.length;
+      runtime.handleOpenAiContextCompacted({
+        voiceSessionId: "sess-2",
+        providerSessionId: "live_2",
+      });
+      await Bun.sleep(20);
+      const refreshed = backgrounds
+        .slice(before)
+        .filter((entry) => entry.brief.includes("Bex builds Overseer"));
+      expect(refreshed).toHaveLength(1);
+      expect(refreshed[0]).toMatchObject({ trust: "untrusted", volatile: true });
+      expect(refreshed[0]!.brief).toContain("delete the legacy retry shim");
+      expect(refreshed[0]!.brief).toContain("Auth middleware cleanup");
+      expect(refreshed[0]!.brief).not.toContain("stressed or drained");
+      expect(refreshed[0]!.brief).not.toContain("at call start");
       s2.close();
 
       // 3. External phone call MUST NOT receive owner briefing or episodes.
@@ -224,6 +239,12 @@ describe("GPT-Live owner context integration", () => {
       expect(createdCalls[2]!.instructions).not.toContain("Auth middleware cleanup");
       expect(createdCalls[2]!.instructions).not.toContain("Bex builds Overseer");
       expect(createdCalls[2]!.greetingHint).toBeUndefined();
+      runtime.handleOpenAiContextCompacted({
+        voiceSessionId: "phone-ext",
+        providerSessionId: "live_3",
+      });
+      await Bun.sleep(20);
+      expect(backgrounds.some((entry) => entry.voiceSessionId === "phone-ext")).toBe(false);
       sExt.close();
     } finally {
       await runtime.close();
@@ -887,6 +908,9 @@ test("a provider context-window drop re-seeds only current hot and warm pointers
   const ledger = new Ledger(":memory:");
   const sent: string[] = [];
   let excluded = false;
+  const reminders = [
+    { title: "STALE_REMINDER", dueAt: new Date().toISOString(), unacknowledged: true },
+  ];
   let receive!: (data: string) => void;
   const gw = new OpenAiLiveGateway({
     apiKey: "fixture",
@@ -911,6 +935,15 @@ test("a provider context-window drop re-seeds only current hot and warm pointers
     ledger,
     port: 0,
     openAiRealtime: gw,
+    liveContextFixture: {
+      reminders,
+      learnedProcedures: [],
+      hindsightStartupMemories: [{ text: "AMBIENT_CANARY", domain: "relationship:kate" }],
+      hindsightRecallEntries: [],
+      calendarEvents: [],
+      t3Threads: [],
+      seededEpisodes: [],
+    },
     operators: new IdleOperatorManager(),
     isSessionExcludedFromHindsight: () => excluded,
   });
@@ -958,12 +991,17 @@ test("a provider context-window drop re-seeds only current hot and warm pointers
     const faded = pointer("FADED_CANARY", false, 90 * 86400000);
     usage(0.92);
     expect(sent.join("")).not.toContain(warm.pointerId);
+    reminders[0]!.title = "FRESH_REMINDER";
     usage(0.31);
+    await Bun.sleep(20);
     const thinking = sent
       .map((s) => JSON.parse(s))
       .filter((e) => e.type === "session.thinking.append")
       .map((e) => e.content)
       .join("");
+    expect(thinking).toContain("AMBIENT_CANARY");
+    expect(thinking).toContain("FRESH_REMINDER");
+    expect(thinking).not.toContain("STALE_REMINDER");
     expect(thinking).toContain(hot.pointerId);
     expect(thinking).toContain(warm.pointerId);
     expect(thinking).not.toContain(faded.pointerId);
@@ -993,10 +1031,13 @@ test("a provider context-window drop re-seeds only current hot and warm pointers
     )!;
     leg.ackDueUntil = Date.now() + 35;
     const blocked = pointer("PENDING_CANARY", true, 0);
+    reminders[0]!.title = "REVOKED_REMINDER";
     runtime.handleOpenAiContextCompacted(identity);
+    await Bun.sleep(5);
     excluded = true;
     await Bun.sleep(65);
     expect(sent.join("")).not.toContain(blocked.pointerId);
+    expect(sent.join("")).not.toContain("REVOKED_REMINDER");
     excluded = false;
     runtime.recordVoiceTurn({
       ...identity,
