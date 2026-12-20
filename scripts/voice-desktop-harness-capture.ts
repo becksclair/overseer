@@ -175,8 +175,6 @@ export const START_CAPTURE = `(() => {
     }
     each.endedAt = performance.now();
   };
-  // Only the local recording needs the repeating marker used by judgeByNoise.
-  // Tap the caller on the same audio clock, before the call's opening buffer.
   const markedCaller = (source) => {
     const { context } = source;
     const destination = context.createMediaStreamDestination();

@@ -2,7 +2,6 @@ import { expect, test } from "bun:test";
 import { createSyntheticMicrophone } from "./synthetic-microphone.ts";
 
 test("the scripted mic stays clocked at zero between clips and passes even a quiet onset unaltered", async () => {
-  // Sample the connected graph when each source starts, without a device or wall clock.
   const played: number[] = [];
   class Node {
     inputs: Node[] = [];
