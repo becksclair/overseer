@@ -164,29 +164,20 @@ test("prices Fireworks DeepSeek V4.1 Flash cached vs uncached input and output a
     cacheWriteTokens: 10_000,
     outputTokens: 50_000,
   });
-  // 200k * $0.56 + 100k * $0.07 + 10k * $0.56 + 50k * $1.68 per million = $0.2086
-  expect(priced.costUsd).toBe(0.2086);
+  expect(priced.costUsd).toBe(0.1545);
   expect(priced.billingMode).toBe("api");
   expect(priced.pricingVersion).toBe(PRICING_VERSION);
   expect(priced.unknownModel).toBe(false);
 
-  const served = priceLlmUsage({
-    provider: "fireworks",
-    model: "accounts/fireworks/models/deepseek-v4p1-flash-1017",
-    inputTokens: 1_000_000,
-    outputTokens: 0,
-  });
-  expect(served.costUsd).toBe(0.56);
-
-  // inputTokens is uncached input only; cached tokens are billed separately.
-  const router1017 = priceLlmUsage({
-    provider: "fireworks",
-    model: "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast",
-    inputTokens: 0,
-    cachedInputTokens: 1_000_000,
-    outputTokens: 0,
-  });
-  expect(router1017.costUsd).toBe(0.07);
+  for (const [model, input, cached, output] of [
+    ["accounts/fireworks/models/deepseek-v4p1-flash-1017", 0.3, 0.006, 1.2],
+    ["accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast", 1.2, 0.024, 4.8],
+  ] as const) {
+    const base = { provider: "fireworks", model, inputTokens: 0, outputTokens: 0 };
+    expect(priceLlmUsage({ ...base, inputTokens: 1_000_000 }).costUsd).toBe(input);
+    expect(priceLlmUsage({ ...base, cachedInputTokens: 1_000_000 }).costUsd).toBe(cached);
+    expect(priceLlmUsage({ ...base, outputTokens: 1_000_000 }).costUsd).toBe(output);
+  }
 });
 
 test("prices Anthropic and Ollama Cloud models", () => {
@@ -302,8 +293,7 @@ test("records aborted and failed LLM calls with exact tokens and cost", () => {
   expect(aborted.aborted).toBe(true);
   expect(aborted.failed).toBe(false);
   expect(aborted.stopReason).toBe("aborted");
-  // 100k * 0.56 + 50k * 0.07 + 25k * 1.68 = 0.056 + 0.0035 + 0.042 = 0.1015
-  expect(aborted.costUsd).toBe(0.1015);
+  expect(aborted.costUsd).toBe(0.03015);
   expect(aborted.totalTokens).toBe(175_000);
 
   const failed = ctx.store.recordLlmUsage({
@@ -369,8 +359,7 @@ test("callRollup combines voice, main brain, subagents, and compaction", () => {
   expect(rollup.voice.pausedSeconds).toBe(30);
   expect(rollup.voice.totalSeconds).toBe(150);
 
-  // Subagent: 100k * 0.56 + 10k * 1.68 = 0.056 + 0.0168 = 0.0728.
-  expect(rollup.bySurface.subagent.costUsd).toBe(0.0728);
+  expect(rollup.bySurface.subagent.costUsd).toBe(0.021);
   expect(rollup.bySurface.subagent.calls).toBe(1);
   expect(rollup.bySurface.subagent.totalTokens).toBe(110_000);
 
@@ -380,8 +369,8 @@ test("callRollup combines voice, main brain, subagents, and compaction", () => {
   expect(rollup.bySurface.brain.totalTokens).toBe(15_000);
   expect(rollup.bySurface.brain.subscriptionTokens).toBe(15_000);
 
-  expect(rollup.llmCostUsd).toBe(0.2978);
-  expect(rollup.totalCostUsd).toBe(0.4078);
+  expect(rollup.llmCostUsd).toBe(0.246);
+  expect(rollup.totalCostUsd).toBe(0.356);
   expect(rollup.totalTokens).toBe(180_000);
   expect(rollup.cachedInputTokens).toBe(2_000);
   expect(rollup.subscriptionTokens).toBe(15_000);
@@ -524,10 +513,9 @@ test("monthlyRollup isolates month boundaries, rolls up surfaces, and survives s
   expect(december.voicePausedSeconds).toBe(60);
   expect(december.callCount).toBe(1);
 
-  // LLM: fireworks $0.56 + anthropic haiku $0.40 + ollama $0.80; subscription/unknown $0.
-  expect(december.llmCostUsd).toBe(1.76);
-  expect(december.apiCostUsd).toBe(1.76);
-  expect(december.totalCostUsd).toBe(1.855);
+  expect(december.llmCostUsd).toBe(1.35);
+  expect(december.apiCostUsd).toBe(1.35);
+  expect(december.totalCostUsd).toBe(1.445);
 
   expect(december.surfaces.voice.costUsd).toBe(0.095);
   expect(december.surfaces.voice.calls).toBe(2);
@@ -538,7 +526,7 @@ test("monthlyRollup isolates month boundaries, rolls up surfaces, and survives s
   expect(december.surfaces.brain.totalTokens).toBe(421_000);
   expect(december.surfaces.brain.subscriptionTokens).toBe(20_000);
 
-  expect(december.surfaces.subagents.costUsd).toBe(0.56);
+  expect(december.surfaces.subagents.costUsd).toBe(0.15);
   expect(december.surfaces.subagents.calls).toBe(1);
 
   expect(december.surfaces.routines.costUsd).toBe(0.8);
@@ -561,12 +549,12 @@ test("monthlyRollup isolates month boundaries, rolls up surfaces, and survives s
     totalTokens: 2_000_000,
     costUsd: 0.8,
   });
-  expect(december.byProviderModel[1]).toMatchObject({
+  expect(december.byProviderModel[2]).toMatchObject({
     provider: "fireworks",
     model: "deepseek-v4p1-flash-1214",
     calls: 1,
     totalTokens: 1_000_000,
-    costUsd: 0.56,
+    costUsd: 0.15,
   });
 
   const november = ctx.store.monthlyRollup("2026-11");
@@ -933,8 +921,8 @@ test("Ledger migrates to Schema v62 and exposes usage store", () => {
       outputTokens: 10_000,
       createdAt: "2026-12-16T12:00:00.000Z",
     });
-    expect(event.costUsd).toBe(0.0763);
-    expect(ledger.usage.callRollup("sess-1").llmCostUsd).toBe(0.0763);
+    expect(event.costUsd).toBe(0.052875);
+    expect(ledger.usage.callRollup("sess-1").llmCostUsd).toBe(0.052875);
   } finally {
     ledger.close();
   }
@@ -972,7 +960,7 @@ test("logical calls isolate reused conversations, retain each leg's UTC month an
   ctx.store.recordLlmUsage(tool);
   ctx.store.recordLlmUsage(tool);
   const partial = ctx.store.callRollup(voiceSessionId, "a");
-  expect(partial.totalCostUsd).toBe(0.00174157);
+  expect(partial.totalCostUsd).toBe(0.001723445);
   expect(partial.costBasis).toEqual({ estimated: 2, reported: 0, missing: 1 });
   expect(ctx.store.monthlyRollup("2027-01").callCount).toBe(2);
 

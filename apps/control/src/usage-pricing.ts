@@ -1,6 +1,11 @@
-import { FIREWORKS_RECEIPT_MODELS } from "@overseer/operator-contract";
+import {
+  FIREWORKS_BRAIN_MODEL,
+  FIREWORKS_1017_MODEL,
+  FIREWORKS_SERVED_MODEL,
+  FIREWORKS_1017_SERVED_MODEL,
+} from "@overseer/operator-contract";
 
-export const PRICING_VERSION = "2026-12-v3";
+export const PRICING_VERSION = "2026-12-v4";
 
 export const CONTEXT_TIER_272K = 272_000;
 
@@ -82,6 +87,23 @@ function voiceEntry(
   };
 }
 
+function fireworksPrice(
+  modelMatch: string,
+  inputPerMillionUsd: number,
+  cachedInputPerMillionUsd: number,
+  outputPerMillionUsd: number,
+): TokenPriceEntry {
+  return tokenEntry({
+    provider: "fireworks",
+    modelMatch,
+    billingMode: "api",
+    inputPerMillionUsd,
+    cachedInputPerMillionUsd,
+    cacheWritePerMillionUsd: inputPerMillionUsd,
+    outputPerMillionUsd,
+  });
+}
+
 /**
  * Versioned token pricing table. Rates are USD per million tokens.
  *
@@ -97,16 +119,11 @@ function voiceEntry(
  * More specific entries appear before shorter prefixes and wildcard fallbacks.
  */
 export const TOKEN_PRICES: readonly TokenPriceEntry[] = [
-  tokenEntry({
-    provider: "fireworks",
-    modelMatch: "deepseek-v4p1-flash",
-    billingMode: "api",
-    inputPerMillionUsd: 0.56,
-    cachedInputPerMillionUsd: 0.07,
-    cacheWritePerMillionUsd: 0.56,
-    outputPerMillionUsd: 1.68,
-    notes: "DeepSeek V4.1 Flash routers (1214/1017) and served models",
-  }),
+  // https://docs.fireworks.ai/serverless/pricing — router IDs select Ultra-fast.
+  fireworksPrice(FIREWORKS_BRAIN_MODEL, 0.375, 0.0075, 1.5),
+  fireworksPrice(FIREWORKS_1017_MODEL, 1.2, 0.024, 4.8),
+  fireworksPrice(FIREWORKS_SERVED_MODEL, 0.15, 0.003, 0.6),
+  fireworksPrice(FIREWORKS_1017_SERVED_MODEL, 0.3, 0.006, 1.2),
   tokenEntry({
     provider: "anthropic",
     modelMatch: "claude-haiku",
@@ -545,25 +562,15 @@ export function resolveTokenPrice(
   // When an OpenAI Codex subscription route is explicitly billed as API, price it with OpenAI rates.
   const lookupProvider = normalizedProvider === "openai-codex" ? "openai" : normalizedProvider;
 
-  // The checkpoint alone does not establish a different router's speed tier.
-  if (
-    lookupProvider === "fireworks" &&
-    !FIREWORKS_RECEIPT_MODELS.some(
-      (id) => id === normalizedModel || id.split("/").at(-1) === normalizedModel,
-    )
-  )
-    return zeroRateEntry(
-      lookupProvider,
-      normalizedModel,
-      "api",
-      "Unknown model: unpriced Fireworks router or checkpoint",
-    );
-
   const match = TOKEN_PRICES.find(
     (entry) =>
       entry.billingMode === "api" &&
       entry.provider === lookupProvider &&
-      matchesModel(normalizedModel, entry.modelMatch),
+      // A suffix can select a different speed tier. Accept only exact IDs or their short names.
+      (lookupProvider === "fireworks"
+        ? entry.modelMatch === normalizedModel ||
+          entry.modelMatch.split("/").at(-1) === normalizedModel
+        : matchesModel(normalizedModel, entry.modelMatch)),
   );
   if (match) return match;
 

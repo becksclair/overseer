@@ -96,8 +96,8 @@ test("/v1/usage, /v1/sessions/:id/usage, and session-scoped CallCostUpdated WS b
     const monthly = monthlyUsageRollupSchema.parse(await monthlyRes.json());
     expect(monthly.month).toBe("2026-12");
     expect(monthly.voiceCostUsd).toBe(0.12);
-    expect(monthly.surfaces.brain.compactionCostUsd).toBe(0.03136);
-    expect(monthly.totalCostUsd).toBe(0.23816);
+    expect(monthly.surfaces.brain.compactionCostUsd).toBe(0.02175);
+    expect(monthly.totalCostUsd).toBe(0.19575);
 
     const badMonthRes = await fetch(`${baseUrl}/v1/usage?month=2026-13`, { headers });
     expect(badMonthRes.status).toBe(400);
@@ -111,7 +111,7 @@ test("/v1/usage, /v1/sessions/:id/usage, and session-scoped CallCostUpdated WS b
     expect(sessionRes.status).toBe(200);
     const callRollup = callUsageRollupSchema.parse(await sessionRes.json());
     expect(callRollup.voiceSessionId).toBe("sess-a");
-    expect(callRollup.totalCostUsd).toBe(0.23816);
+    expect(callRollup.totalCostUsd).toBe(0.19575);
 
     const sockA = await openSocket(wsUrl, "sess-a");
     const sockB = await openSocket(wsUrl, "sess-b");
@@ -126,7 +126,7 @@ test("/v1/usage, /v1/sessions/:id/usage, and session-scoped CallCostUpdated WS b
       expect(updatesB).toHaveLength(0);
       const parsed = callCostUpdatedControlMessageSchema.parse(updatesA[0]);
       expect(parsed.voiceSessionId).toBe("sess-a");
-      expect(parsed.rollup.totalCostUsd).toBe(0.23816);
+      expect(parsed.rollup.totalCostUsd).toBe(0.19575);
       expect(parsed.rollup.costBasis?.missing).toBe(1);
     } finally {
       sockA.ws.close();
