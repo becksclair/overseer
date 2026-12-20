@@ -1,6 +1,15 @@
 import { z } from "zod";
 import { draftEditPayloadSchema, draftRespondPayloadSchema } from "./draft-card.ts";
 export {
+  apparitionMarker,
+  apparitionFallback,
+  withoutApparition,
+  apparitionRequestSchema,
+  apparitionStateSchema,
+  type ApparitionRequest,
+  type ApparitionState,
+} from "./apparition.ts";
+export {
   BTW_QUESTION_MAX_LENGTH,
   BTW_REQUEST_ID_MAX_LENGTH,
   btwAskCommandSchema,

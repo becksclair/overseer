@@ -1,6 +1,8 @@
 import { z } from "zod";
 import { personaContracts, personaLanguage, resolvePersonaVoice } from "@overseer/personas";
 import {
+  apparitionRequestSchema,
+  apparitionStateSchema,
   callConnectLatencySampleSchema,
   callConnectSurfaceSchema,
   analysisCompanionRequestSchema,
@@ -617,6 +619,10 @@ export type ControlServiceOptions = {
   workGraph?: WorkGraphProjector;
   /** Daemon-owned plugin installation, enablement, permission tier, OAuth, and marketplace API. */
   plugins?: PluginManager;
+  apparition?: Pick<
+    import("./portable-mcp-pool.ts").PortableMcpPool,
+    "callReadOnlyTool" | "callTool"
+  >;
   /** Daemon-owned MCP connector event subscriptions and signed webhook ingress. */
   connectorEvents?: ConnectorEventManager;
   /** Marks a session as a SkyPhone phone-call session for conditional plugins and controls. */
@@ -1628,6 +1634,27 @@ export function createControlService(options: ControlServiceOptions = {}) {
     const task = options.activeToolDispatch?.(sessionId);
     return task && daemonToolScopeForDispatch(sessionId, task, confirmingSocket);
   }
+  function pluginScope(
+    sessionId: string,
+    socket: ServerWebSocket<SocketData>,
+    scope = daemonToolScope(sessionId, socket),
+  ) {
+    const scene = sceneScope(sessionId, socket);
+    return scene && pluginApprovals.currentCard(scene) ? scene : scope;
+  }
+  function sceneScope(sessionId: string, socket: ServerWebSocket<SocketData>) {
+    if (
+      !options.apparition ||
+      socket.data.principal.kind !== "admin" ||
+      socket.data.owner !== "desktop"
+    )
+      return;
+    return daemonToolScopeForDispatch(
+      sessionId,
+      { taskId: "apparition", dispatchId: "apparition" },
+      socket,
+    );
+  }
   /** Whether a dispatch's scope still has its owner: the same client, generation and epochs. */
   function sameDispatchOwner(expected: DaemonToolScope): boolean {
     const current = daemonToolScopeForDispatch(expected.sessionId, expected);
@@ -1750,6 +1777,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const owner = daemonToolOwner(sessionId, socket);
       const scope = owner && daemonToolScope(sessionId, socket);
       if (actionApprovalCards) {
+        const plugin =
+          socket.data.pluginApprovalCards && owner && pluginScope(sessionId, socket, scope);
         const message: ActionApprovalControlMessage = {
           type: "action.approval",
           sessionId,
@@ -1758,9 +1787,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             (socket.data.codingApprovalCards && scope
               ? codingApprovals.currentCard(scope)
               : undefined) ??
-            (socket.data.pluginApprovalCards && scope
-              ? pluginApprovals.currentCard(scope)
-              : undefined) ??
+            (plugin ? pluginApprovals.currentCard(plugin) : undefined) ??
             (owner ? daemonTools.currentCard(owner, scope) : null),
         };
         socket.send(JSON.stringify(message));
@@ -2567,6 +2594,72 @@ export function createControlService(options: ControlServiceOptions = {}) {
         return taken
           ? new Response(null, { status: 204 })
           : errorResponse("conflict", "This camera was switched off", 409);
+      }
+      if (url.pathname === "/v1/plugins/apparition/scene" && request.method === "POST") {
+        if (authenticated.kind !== "admin")
+          return errorResponse("forbidden", "Desktop authorization required", 403);
+        if (!options.apparition) return errorResponse("unavailable", "Apparition unavailable", 503);
+        const sessionId = request.headers.get("x-session-id") ?? "";
+        const clientId = request.headers.get("x-client-id") ?? "";
+        const epoch = Number(request.headers.get("x-connection-epoch"));
+        const socket = targetFor(ledger.actionSession(sessionId), false)?.socket;
+        if (!socket || !isDesktopConnection(sessionId, clientId, epoch))
+          return errorResponse("forbidden", "Active desktop connection required", 403);
+        let args;
+        try {
+          args = apparitionRequestSchema.parse(
+            JSON.parse(await readBoundedRequestBody(request, 16384)),
+          );
+        } catch {
+          return errorResponse("invalid_request", "Invalid scene request", 400);
+        }
+        const target = { plugin: "apparition", server: "apparition" };
+        bunServer.timeout(request, 0);
+        try {
+          if (!("type" in args)) {
+            const result = await options.apparition.callReadOnlyTool(target, "scene_state", args, {
+              signal: request.signal,
+            });
+            const state = apparitionStateSchema.safeParse(result.data);
+            if (
+              !result.isError &&
+              state.success &&
+              ("unchanged" in state.data ? args.revision !== undefined : state.data.id === args.id)
+            )
+              return Response.json(state.data, { headers: { "cache-control": "no-store" } });
+            return errorResponse("unavailable", "Scene unavailable", 502);
+          }
+          const currentScope = () => sceneScope(sessionId, socket);
+          const scope = currentScope();
+          if (!scope || scope.ownerId !== clientId || scope.connectionEpoch !== epoch)
+            return errorResponse("forbidden", "Scene session changed", 403);
+          const authorize = pluginApprovals.bind(
+            scope,
+            () => {
+              const current = currentScope();
+              return !!current && daemonToolScopeKey(current) === daemonToolScopeKey(scope);
+            },
+            () => {
+              const active = daemonToolScope(sessionId, socket);
+              return (
+                socket.data.pluginApprovalCards === true &&
+                !(active && codingApprovals.currentCard(active)) &&
+                daemonTools.currentCard(scope, active)?.state !== "pending"
+              );
+            },
+            () => sendApprovalCards(socket),
+            { signal: request.signal },
+          );
+          const result = await options.apparition.callTool(target, "interact", args, {
+            authorize,
+            signal: request.signal,
+          });
+          return result.isError
+            ? errorResponse("conflict", "Refresh scene", 409)
+            : json({ ok: true });
+        } catch {
+          return errorResponse("unavailable", "Apparition request failed", 502);
+        }
       }
       const snapshotMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/snapshots$/);
       if (snapshotMatch && (request.method === "POST" || request.method === "DELETE")) {
@@ -5971,7 +6064,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               throw new Error("Plugin approval is outside the current owner");
             const result = pluginApprovals.respond(
               command,
-              daemonToolScope(command.sessionId, socket),
+              pluginScope(command.sessionId, socket),
               lookup,
             );
             options.workGraph?.markDirty(command.sessionId);

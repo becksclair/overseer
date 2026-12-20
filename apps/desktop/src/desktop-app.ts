@@ -1,5 +1,9 @@
 import { mountOperatorPicker } from "@overseer/ui/operator-picker";
-import { operatorModelChoiceSchema } from "@overseer/protocol";
+import {
+  operatorModelChoiceSchema,
+  withoutApparition,
+  apparitionFallback,
+} from "@overseer/protocol";
 import { mountChatPreferences, mountChatTimeline, type ChatTimelineRow } from "@overseer/ui/chat";
 import { createChatProjection, createHeldTasks } from "@overseer/ui/chat-events";
 import "@fontsource-variable/inter";
@@ -1522,6 +1526,18 @@ const chatTimeline = mountChatTimeline(timeline, {
   assistantName: "Kate",
   onPinnedChange: (pinned) => {
     jumpLatestButton.hidden = pinned;
+  },
+  apparition: async (input, signal) => {
+    const key = crypto.randomUUID();
+    const cancel = () => window.overseer.plugins.cancelApparition(key);
+    signal?.addEventListener("abort", cancel, { once: true });
+    try {
+      const result = await window.overseer.plugins.apparition(input, key);
+      if (!result.available) throw new Error("Apparition unavailable");
+      return result.body;
+    } finally {
+      signal?.removeEventListener("abort", cancel);
+    }
   },
   onSubmitEditableTable: async (markdown) => {
     setChatDrawer(true);
@@ -3159,7 +3175,11 @@ function handleControlEvent(event: EventEnvelope, replay = false) {
         event.taskId === pendingSubmissionTaskId,
     });
     if (row.text && row.role !== "activity")
-      void bubbleClient.setText(row.text).catch(reportBubblePresentationError);
+      void bubbleClient
+        .setText(
+          row.role === "assistant" ? withoutApparition(row.text) || apparitionFallback : row.text,
+        )
+        .catch(reportBubblePresentationError);
   }
   const started = heldTasks.apply(event);
   if (started) activeTaskId = started;

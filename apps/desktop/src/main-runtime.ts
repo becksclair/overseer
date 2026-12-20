@@ -2483,6 +2483,35 @@ const postPluginJson = (endpoint: string, body: unknown, timeoutMs = 15_000) =>
     signal: AbortSignal.timeout(timeoutMs),
   });
 
+const sceneRequests = new Map<string, AbortController>();
+ipcMain.on("plugins-apparition-cancel", (event, key: string) => {
+  if (event.senderFrame === event.sender.mainFrame)
+    sceneRequests.get(event.sender.id + ":" + key)?.abort();
+});
+ipcMain.handle("plugins-apparition", async (event, input, key: string) => {
+  const record = controlSockets.get(event.sender.id);
+  if (event.senderFrame !== event.sender.mainFrame || !record?.identity)
+    return { available: false, reason: "Control session is not ready" };
+  const id = event.sender.id + ":" + key;
+  const controller = new AbortController();
+  sceneRequests.set(id, controller);
+  try {
+    return await controlHttpRequest("/v1/plugins/apparition/scene", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Session-Id": record.identity.sessionId,
+        "X-Client-Id": record.clientId,
+        "X-Connection-Epoch": String(record.identity.connectionEpoch),
+      },
+      body: JSON.stringify(input),
+      // A user may take up to two minutes to answer a plugin approval.
+      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(180_000)]),
+    });
+  } finally {
+    sceneRequests.delete(id);
+  }
+});
 ipcMain.handle("plugins-list", () => controlHttpRequest("/v1/plugins"));
 ipcMain.handle("plugins-events-list", () => controlHttpRequest("/v1/plugins/events"));
 ipcMain.handle("plugins-events-refresh", (_event, body) =>

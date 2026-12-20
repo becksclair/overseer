@@ -10,6 +10,17 @@ const [database, marker] = process.argv.slice(2);
 const token = process.env.OVERSEER_CONTROL_TOKEN;
 if (!database || !marker || !token) throw new Error("Missing QA ledger, marker or fixture token");
 const ledger = new Ledger(database);
+const apparition = process.argv.includes("--apparition");
+const sceneId = crypto.randomUUID();
+let revision = 1;
+let selected: string | undefined;
+const outcome = (data: unknown, isError = false) => ({
+  trust: "untrusted" as const,
+  data,
+  text: "",
+  isError,
+  durationMs: 1,
+});
 const permissions = process.argv.includes("--permissions");
 // Chat attachments are supported only on T3 generations; other QA modes keep the Brain default.
 if (process.argv.includes("--attachments")) ledger.operatorDriver = "t3";
@@ -100,6 +111,69 @@ const service = createControlService({
   ledger,
   brainCapabilities: () => brainCapabilitiesFor(FIREWORKS_PROVIDER, FIREWORKS_BRAIN_MODEL),
   codingWorkers,
+  apparition: apparition
+    ? {
+        async callReadOnlyTool(_, name, input) {
+          const args = input as { id: string; revision?: number };
+          if (name !== "scene_state" || args.id !== sceneId) throw new Error("Unexpected read");
+          console.log(JSON.stringify({ read: args.revision ?? "full" }));
+          if (args.revision === revision) return outcome({ unchanged: true });
+          return outcome({
+            id: sceneId,
+            revision,
+            presented: false,
+            title: "Tonight",
+            body: "Choose a film.",
+            scene: {
+              layout: "fan",
+              position: "center",
+              motion: "deal",
+              selected,
+              items: [
+                {
+                  id: "one",
+                  title: "First light",
+                  subtitle: "Drama",
+                  image:
+                    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPQiFoAAAHQASMcErYsAAAAAElFTkSuQmCC",
+                },
+                {
+                  id: "two",
+                  title: "After hours",
+                  subtitle: "Comedy",
+                  detail: "A midnight adventure.",
+                  actions: [{ id: "play", label: "Play" }],
+                },
+                { id: "three", title: "Orbits", subtitle: "Sci-fi" },
+              ],
+            },
+          });
+        },
+        async callTool({ plugin, server }, name, input, options) {
+          const args = input as Record<string, unknown>;
+          if (name !== "interact" || args.id !== sceneId || args.revision !== revision)
+            throw new Error("Unexpected interaction");
+          const allowed = await options?.authorize?.({
+            plugin,
+            server,
+            tool: { name, inputSchema: {}, annotations: { destructiveHint: false } },
+            arguments: args,
+            permissionTier: "ask",
+            decision: "require_approval",
+            signal: options.signal,
+          });
+          if (!allowed) throw new Error("Denied");
+          revision++;
+          if (revision === 2) {
+            selected = "three";
+            return outcome({}, true);
+          }
+          if (args.type !== "select" || args.itemId !== "two") throw new Error("Unexpected action");
+          selected = "two";
+          return outcome({});
+        },
+      }
+    : undefined,
   activeToolDispatch: () => active,
   draftTransport: permissions
     ? {
@@ -152,6 +226,20 @@ const service = createControlService({
             type: "TaskAccepted",
             payload: { title: command.payload.instruction.slice(0, 120) },
           },
+          ...(apparition
+            ? [
+                {
+                  eventId: `answer:${command.commandId}`,
+                  source: "operator" as const,
+                  ingestionPolicy: "eligible" as const,
+                  type: "AssistantTurnFinal" as const,
+                  payload: {
+                    turnId: command.commandId,
+                    text: `Here are your picks.\n\n[[apparition:${sceneId}]]`,
+                  },
+                },
+              ]
+            : []),
         ]
       : [],
   authenticate: (request) => request.headers.get("authorization") === `Bearer ${token}`,

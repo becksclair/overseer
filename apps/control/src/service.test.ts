@@ -3715,3 +3715,101 @@ describe("control service", () => {
     }
   });
 });
+
+test("Apparition binds reads and approval-gated clicks to the connected desktop after a turn", async () => {
+  const id = crypto.randomUUID();
+  const target = { plugin: "apparition", server: "apparition" };
+  const calls: unknown[] = [];
+  const outcome = { trust: "untrusted" as const, text: "", isError: false, durationMs: 1 };
+  let active = false;
+  const service = createControlService({
+    activeToolDispatch: () => (active ? { taskId: "unrelated", dispatchId: "other" } : undefined),
+    prepareSession: async () => ({ commit() {}, rollback() {} }),
+    authenticate: (req) =>
+      req.headers.has("x-test-device") ? { kind: "device", deviceId: "mobile" } : { kind: "admin" },
+    apparition: {
+      async callReadOnlyTool(server, name, args) {
+        calls.push([server, name, args]);
+        return { ...outcome, data: { unchanged: true } };
+      },
+      async callTool(server, name, args, options) {
+        if (
+          !(await options?.authorize?.({
+            ...server,
+            tool: { name, inputSchema: {} },
+            arguments: args as Record<string, unknown>,
+            decision: "require_approval",
+            permissionTier: "ask",
+          }))
+        )
+          throw new Error("Denied");
+        calls.push([server, name, args]);
+        return { ...outcome, data: { private: "should not reach the renderer" } };
+      },
+    },
+  });
+  const base = `127.0.0.1:${service.port}`;
+  const inbox = await SocketInbox.open(`ws://${base}/v1/control`, {
+    "x-client-id": "desktop-test",
+  });
+  try {
+    inbox.socket.send(
+      JSON.stringify({
+        type: "start",
+        sessionId: "session-1",
+        owner: "desktop",
+        provider: "openai",
+        actionApprovalCards: 1,
+        pluginApprovalCards: 1,
+      }),
+    );
+    const { connectionEpoch } = await inbox.next("session");
+    const post = (body: unknown, headers: Record<string, string> = {}) =>
+      fetch(`http://${base}/v1/plugins/apparition/scene`, {
+        method: "POST",
+        headers: {
+          "x-session-id": "session-1",
+          "x-client-id": "desktop-test",
+          "x-connection-epoch": String(connectionEpoch),
+          ...headers,
+        },
+        body: JSON.stringify(body),
+      });
+    const read = { id, revision: 1 };
+    expect((await post(read, { "x-test-device": "yes" })).status).toBe(403);
+    expect((await post(read, { "x-client-id": "other" })).status).toBe(403);
+    expect((await post(read, { "x-connection-epoch": "0" })).status).toBe(403);
+    expect((await post({ ...read, type: "action", itemId: "one" })).status).toBe(400);
+    expect((await post({ ...read, tool: "play" })).status).toBe(400);
+    expect(await (await post(read)).json()).toEqual({ unchanged: true });
+    const action = { ...read, type: "action", itemId: "one", actionId: "play" };
+    for (const decision of ["deny", "approve"]) {
+      const result = post(action);
+      let card;
+      do {
+        card = (await inbox.next("action.approval")).approval;
+      } while (!card);
+      expect(card.args).toMatchObject({ ...target, mcpTool: "interact" });
+      expect(calls).toEqual([[target, "scene_state", read]]);
+      active = !active;
+      inbox.socket.send(
+        JSON.stringify({
+          ...command(connectionEpoch, decision),
+          type: "ApprovalRespond",
+          taskId: card.taskId,
+          payload: { approvalId: card.approvalId, decision },
+        }),
+      );
+      const response = await result;
+      if (decision === "deny") expect(response.ok).toBe(false);
+      else expect(await response.json()).toEqual({ ok: true });
+    }
+    expect(calls).toEqual([
+      [target, "scene_state", read],
+      [target, "interact", action],
+    ]);
+  } finally {
+    inbox.socket.close();
+    await service.close();
+  }
+});

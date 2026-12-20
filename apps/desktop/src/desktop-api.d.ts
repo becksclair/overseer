@@ -259,6 +259,11 @@ interface Window {
       patchItem(sessionId: string, itemId: string, body: unknown): Promise<SettingsResponse>;
     };
     plugins: {
+      apparition(
+        input: import("@overseer/protocol").ApparitionRequest,
+        key: string,
+      ): Promise<SettingsResponse>;
+      cancelApparition(key: string): void;
       list(): Promise<SettingsResponse>;
       install(body: import("@overseer/protocol").PluginInstallRequest): Promise<SettingsResponse>;
       uninstall(
