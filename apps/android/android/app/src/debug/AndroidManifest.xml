@@ -1,3 +1,5 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="dev.bex.skybifrost.scenelab.voice.permission.CONTROL_SCENE" />
+    <queries><package android:name="dev.bex.skybifrost.scenelab.voice" /></queries>
     <application android:usesCleartextTraffic="true" />
 </manifest>

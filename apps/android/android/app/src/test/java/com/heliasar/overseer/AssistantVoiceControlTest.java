@@ -1,0 +1,42 @@
+package com.heliasar.overseer;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
+
+import org.json.JSONObject;
+import org.junit.Test;
+
+public final class AssistantVoiceControlTest {
+    @Test public void coldStartUsesItsOwnPhoneVoiceFenceAndOnlyAdvertisesSupportedActions() throws Exception {
+        JSONObject start = AssistantVoiceControl.bootstrap("thread", "call", "Pixel");
+        assertEquals("start", start.getString("type"));
+        assertEquals("thread", start.getString("sessionId"));
+        assertEquals("call", start.getString("voiceCallId"));
+        assertEquals("openai", start.getString("provider"));
+        assertEquals("android", start.getString("owner"));
+        assertEquals("phone", start.getJSONObject("callDevice").getString("kind"));
+        assertEquals("Pixel", start.getJSONObject("callDevice").getString("name"));
+        assertEquals(1, start.getInt("callLocality"));
+        assertFalse(start.has("phoneActions"));
+        assertFalse(start.has("intentActions"));
+    }
+
+    @Test public void bootstrapRequiresPairedRecipientAndNegotiatedMediaChannel() throws Exception {
+        JSONObject session = new JSONObject().put("recipientId", "android:phone")
+            .put("openaiDataChannelId", 4);
+        assertTrue(AssistantVoiceControl.acceptsSession(session, "phone"));
+        assertFalse(AssistantVoiceControl.acceptsSession(session, "other-phone"));
+        assertFalse(AssistantVoiceControl.acceptsSession(session.put("openaiDataChannelId", 3), "phone"));
+    }
+
+    @Test public void bothSignalingAndHangupCarryTheCallFenceAndEventsMatchTheEpoch() throws Exception {
+        var binding = new AssistantVoice.Binding("thread", 3, "call");
+        JSONObject fence = AssistantVoiceControl.fence(binding);
+        assertEquals("call", fence.getString("voiceCallId"));
+        assertTrue(AssistantVoiceControl.matches(fence, binding));
+        assertFalse(AssistantVoiceControl.matches(fence.put("connectionEpoch", 2), binding));
+        assertFalse(AssistantVoiceControl.matches(fence.put("connectionEpoch", 3)
+            .put("sessionId", "other"), binding));
+    }
+}

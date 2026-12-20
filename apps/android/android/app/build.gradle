@@ -40,9 +40,10 @@ android {
     packaging.dex.useLegacyPackaging = false
     buildTypes {
         debug {
-            applicationIdSuffix ".dev"
-            resValue "string", "app_name", "Overseer Dev"
-            resValue "string", "title_activity_main", "Overseer Dev"
+            def sceneLab = project.findProperty("sceneLab") == "true"
+            applicationIdSuffix sceneLab ? ".dev.scenelab" : ".dev"
+            resValue "string", "app_name", sceneLab ? "Overseer Lab" : "Overseer Dev"
+            resValue "string", "title_activity_main", sceneLab ? "Overseer Lab" : "Overseer Dev"
             resValue "string", "package_name", "com.heliasar.overseer.dev"
             resValue "string", "custom_url_scheme", "com.heliasar.overseer.dev"
         }

@@ -58,7 +58,7 @@ public final class CallAudioPlugin extends Plugin {
     }
     static boolean callInProgress() {
         CallAudioPlugin owner = current;
-        return owner != null && (owner.callId != null || owner.awaitingRendererStop != null);
+        return AssistantVoice.hasCall() || (owner != null && (owner.callId != null || owner.awaitingRendererStop != null));
     }
 
     static boolean owns(VoiceCallService service) { return current != null && current.service == service; }
@@ -95,6 +95,10 @@ public final class CallAudioPlugin extends Plugin {
         main.post(() -> {
             if (!BuildConfig.DEBUG && ReleaseUpdates.installInProgress(getContext())) {
                 call.reject("Overseer is installing an update");
+                return;
+            }
+            if (AssistantVoice.hasCall()) {
+                call.reject("End the assistant call first.");
                 return;
             }
             if (WearPhoneService.binding(getContext()) != null) {
@@ -241,6 +245,10 @@ public final class CallAudioPlugin extends Plugin {
         if (owns(service) && id != null && id.equals(current.callId)) current.endExternally(true);
     }
 
+    static void endFromAssistant(String id) {
+        if (ownsCall(id)) current.endExternally(false);
+    }
+
     static void serviceLost(VoiceCallService service) {
         if (owns(service)) current.endExternally(false);
     }
@@ -286,6 +294,7 @@ public final class CallAudioPlugin extends Plugin {
             pendingStart.reject(reason);
             pendingStart = null;
         }
+        AssistantVoice.warmEnded(endedId);
     }
 
     @Override protected void handleOnDestroy() {
