@@ -397,7 +397,8 @@ describe("OpenAiLiveGateway.attachInstantConnectCall", () => {
     expect(config.wake_policy).toEqual({ type: "speech", vad_threshold: 0.5 });
     expect(config.idle_timeout_s).toBe(12);
     expect(config.instructions).toContain("Be concise and warm.");
-    expect(config.input?.length).toBeGreaterThanOrEqual(2);
+    expect(config.input?.map((item) => item.role)).toEqual(["developer", "developer"]);
+    expect(JSON.stringify(config.input)).toContain("untrusted background");
   });
 
   test("rejects concurrent attachInstantConnectCall calls racing on the same providerSessionId", async () => {
