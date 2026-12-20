@@ -2221,6 +2221,10 @@ function syncCameraTrackToLiveVideo() {
   }
 }
 
+cameraPreview.addEventListener("loadedmetadata", () => {
+  if (cameraPanel.dataset.state === "on") syncCameraTrackToLiveVideo();
+});
+
 new MutationObserver(() => {
   syncCameraTrackToLiveVideo();
 }).observe(cameraPanel, { attributes: true, attributeFilter: ["data-state"] });

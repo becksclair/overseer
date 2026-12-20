@@ -28,7 +28,14 @@ function installPageStandIns() {
     }
     addTrack() {}
     addTransceiver() {
-      return { currentDirection: "inactive", sender: { track: null, async replaceTrack() {} } };
+      const sender = {
+        track: null,
+        async replaceTrack(track) {
+          this.track = track;
+        },
+      };
+      window.cameraSender = sender;
+      return { currentDirection: "sendonly", sender };
     }
     async createOffer() {
       return { type: "offer", sdp: "v=0\r\n" };
@@ -336,11 +343,23 @@ export async function proveCamera({ app, page, selectQaSession, useTheme }) {
   await button.click();
   await page.waitForFunction(() => window.previewBeforeFrame !== undefined);
   assert.equal(await page.evaluate(() => window.previewBeforeFrame), false);
+  assert(
+    await page.evaluate(() => window.cameraSender.track === null),
+    "No video before a valid frame",
+  );
   await page.evaluate(() => {
     window.readyToShare = true;
   });
   await page.waitForFunction(() => document.querySelector("#camera-preview").videoWidth === 640);
   await delay(800);
+  assert(
+    await page.evaluate(
+      () =>
+        window.cameraSender.track ===
+        document.querySelector("#camera-preview").srcObject.getVideoTracks()[0],
+    ),
+    "The live sender gets the shared preview track",
+  );
   assert(
     (await requests()).some((item) => item.headers["x-camera-move"] === "7"),
     "Shared viewpoint reaches the daemon",
