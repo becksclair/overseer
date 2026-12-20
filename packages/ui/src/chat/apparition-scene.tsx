@@ -6,18 +6,14 @@ import type { ChatTimelineOptions } from "./model.ts";
 type Snapshot = Extract<ApparitionState, { id: string }>;
 
 type RequestScene = NonNullable<ChatTimelineOptions["apparition"]>;
-export function embedApparitionScenes(children: ReactNode, request: RequestScene) {
+export function embedApparitionScenes(children: ReactNode, request?: RequestScene) {
   return Children.map(children, (child) => {
     if (typeof child !== "string") return child;
-    return child
-      .split(apparitionMarker)
-      .map((part, index) =>
-        index % 2 ? (
-          <ApparitionScene key={index + part} id={part.toLowerCase()} request={request} />
-        ) : (
-          part
-        ),
-      );
+    return child.split(apparitionMarker).map((part, index) => {
+      if (index % 2 === 0) return part;
+      if (!request) return "Open this scene in Overseer on desktop.";
+      return <ApparitionScene key={index + part} id={part.toLowerCase()} request={request} />;
+    });
   });
 }
 

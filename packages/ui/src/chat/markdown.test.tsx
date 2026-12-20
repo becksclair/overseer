@@ -209,5 +209,8 @@ test("only live assistant prose embeds an Apparition UUID, leaving code and link
   expect(html).toContain("<code>" + marker + "</code>");
   expect(show("user")).not.toContain("chat-scene");
   expect(show("activity")).not.toContain("chat-scene");
-  expect(render(marker)).toContain(marker);
+  expect(render(marker)).toContain("Open this scene in Overseer on desktop.");
+  expect(render("Picks " + marker)).not.toContain(marker);
+  expect(render(text)).toContain("<code>" + marker + "</code>");
+  expect(show("user")).toContain(marker);
 });

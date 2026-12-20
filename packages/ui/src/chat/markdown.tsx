@@ -240,12 +240,11 @@ export function ChatMarkdown({
     };
     const request = options.apparition;
     return {
-      ...(request &&
-        row.role === "assistant" && {
-          p: ({ children, className }) => (
-            <p className={className}>{embedApparitionScenes(children, request)}</p>
-          ),
-        }),
+      ...(row.role === "assistant" && {
+        p: ({ children, className }) => (
+          <p className={className}>{embedApparitionScenes(children, request)}</p>
+        ),
+      }),
       pre: ({ node }) => <Fence node={node} options={options} />,
       code: ({ className, children }) =>
         className?.includes("math-inline") ? (
