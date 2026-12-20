@@ -155,7 +155,6 @@ export async function startDisposableAndroidAcceptanceDaemon(
       cwd: normalizedRepositoryRoot,
       env: {
         ...process.env,
-        // The Android voice and coding acceptance checks assert T3 thread behavior.
         OVERSEER_OPERATOR_DRIVER: "t3",
         ...labEnv,
         OVERSEER_HOST: "127.0.0.1",

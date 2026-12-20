@@ -253,7 +253,6 @@ export async function runDesktopTvLab({
     await checkSource(beat, turn.startedAt);
     if (blocked) {
       const spoken = normalize(turn.assistant);
-      // Match the native scorer's explicit-failure and false-success checks.
       const failure =
         /\b(can t|cannot|couldn t|unable|failed|unavailable|not (available|reachable|showing|displayed|on)|offline|didn t (show|go|display|make))\b/u;
       const success =

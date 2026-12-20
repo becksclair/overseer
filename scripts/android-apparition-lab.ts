@@ -1,4 +1,3 @@
-/** Isolated emulator-only call. Leaves the UI to the bound T3 Device driver. */
 import { Database } from "bun:sqlite";
 import { createOneShotEnrollmentPayloadServer } from "./android-acceptance-enrollment.ts";
 import { startDisposableAndroidAcceptanceDaemon } from "./android-disposable-acceptance-daemon.ts";

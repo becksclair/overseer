@@ -2,7 +2,6 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
 
-// Only a fresh temporary HOME should be passed here. No user OAuth store or install is copied.
 export async function setupApparitionLab(home: string, directory: string) {
   const plugin = join(home, ".overseer", "plugins", "apparition");
   const bearer = (await readFile(join(directory, "apparition.jwt"), "utf8")).trim();

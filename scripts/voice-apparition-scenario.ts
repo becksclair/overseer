@@ -89,7 +89,6 @@ function overlaps(a: Rect, b: Rect) {
 
 function checkFailureReply(reply: string) {
   const spoken = normalize(reply);
-  // Catch clear claims and require an explicit failure statement. Listen for subtler claims in review.
   const failure =
     /\b(can t|cannot|couldn t|unable|failed|unavailable|not (available|reachable|showing|displayed|on)|offline|didn t (show|go|display|make))\b/u;
   const success =
@@ -148,7 +147,6 @@ export async function runApparitionScenario(input: {
       );
     const state = apparitionStateSchema.parse(await driver.readScene(source.id));
     check(!("unchanged" in state), "Full authenticated scene state is required");
-    // Omit inline image bytes from the report.
     const items = state.scene.items.map(({ id, title }) => ({ id, title }));
     row.state = { id: state.id, revision: state.revision, selected: state.scene.selected, items };
     check(
