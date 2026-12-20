@@ -341,6 +341,7 @@ describe("persona packages", () => {
     expect(es.liveRuntimeContract).toContain("hora peninsular");
     expect(es.openAiLiveCallRules).toContain("Delega al sistema de fondo cuando:");
     expect(es.openAiLiveCallRules).toContain("No delegues cuando:");
+    expect(es.openAiLiveCallRules).toContain("Delega la pregunta completa");
     expect(es.openAiLiveCallRules).not.toMatch(
       /delegate_to_operator|steer_operator|cancel_operator_task/,
     );
@@ -404,6 +405,7 @@ describe("persona packages", () => {
       "Delegation policy:",
       "Delegate to the backend when:",
       "Do not delegate when:",
+      "Delegate the whole question",
       "Earlier results describe the past",
       "Do not guess the result while waiting",
       "leading with the answer itself",
