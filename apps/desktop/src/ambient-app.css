@@ -514,8 +514,16 @@ select {
 .chat-drawer[data-open="true"] .conversation {
   margin-top: 3rem;
 }
+.chat-drawer .composer {
+  anchor-name: --drawer-composer;
+}
+.chat-drawer .plan-checklist-host {
+  bottom: calc(anchor(--drawer-composer top) + 0.5rem);
+}
 .chat-drawer .plan-checklist:not([data-collapsed]) {
   margin-top: 3rem;
+  max-height: calc(100% - 3rem);
+  overflow: auto;
 }
 .chat-drawer .plan-checklist[data-collapsed] {
   max-width: calc(100% - 12rem);

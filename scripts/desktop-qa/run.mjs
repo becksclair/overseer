@@ -772,18 +772,32 @@ try {
     );
     await win.evaluate((window) => {
       window.webContents.setZoomFactor(1);
-      window.setSize(900, 720);
+      window.setSize(900, 600);
     });
-    await page.waitForFunction(() => innerWidth === 900);
+    await page.waitForFunction(() => innerWidth === 900 && innerHeight === 600);
     await timeline.evaluate((node) => (node.scrollTop = 0));
     await press(page, "Expand plan");
     await assertExposed(page.getByRole("button", { name: "Collapse plan" }));
     await assertExposed(page.getByText("Here are your picks for tonight.", { exact: true }));
     await assertExposed(closeScene);
+    await page.locator(".plan-checklist__item").nth(9).waitFor({ state: "attached" });
+    const draft = page.locator("#task-input");
+    await draft.fill("One line\nAnother line");
+    const plan = await page.locator(".plan-checklist").boundingBox();
+    const composer = await page.locator(".composer").boundingBox();
+    assert(plan.y + plan.height <= composer.y, "Expanded plan overlaps composer");
+    await page.locator("#send-task").click({ trial: true });
+    await assertExposed(draft);
+    await assertExposed(page.getByRole("textbox", { name: "New plan item" }));
     await page.screenshot({ path: "test-results/apparition-wide.png" });
+    await draft.fill("");
     await press(page, "Collapse plan");
     await win.evaluate((window) => window.setSize(420, 600));
     await page.waitForFunction(() => innerWidth === 420 && innerHeight === 600);
+    // Crossing the narrow breakpoint animates the drawer from 72vh to 78vh.
+    await page.locator("#chat-drawer").evaluate(async (drawer) => {
+      await Promise.all(drawer.getAnimations().map((animation) => animation.finished));
+    });
     await timeline.evaluate((node) => (node.scrollTop = node.scrollHeight));
     await assertExposed(scene.getByRole("button", { name: "Play" }));
     await assertExposed(closeScene);

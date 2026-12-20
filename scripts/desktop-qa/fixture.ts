@@ -1,5 +1,6 @@
 import { FIREWORKS_BRAIN_MODEL } from "../../packages/operator-contract/src/index";
 import { FIREWORKS_PROVIDER } from "../../packages/brain-operator/src/index";
+import { SessionPlanStore } from "../../apps/control/src/session-plan-store";
 import { Ledger } from "../../apps/control/src/ledger";
 import { brainCapabilitiesFor } from "../../apps/control/src/operator-drivers";
 import { createControlService } from "../../apps/control/src/service";
@@ -55,6 +56,17 @@ if (process.argv.includes("--glass")) {
 }
 const epoch = ledger.startSessionConnection(marker, "openai", "desktop");
 if (apparition) {
+  new SessionPlanStore(ledger.database).replacePlan({
+    voiceSessionId: marker,
+    threadGeneration: ledger.operatorGeneration(marker)?.threadGeneration ?? 1,
+    expectedRevision: 0,
+    updatedBy: "user",
+    items: Array.from({ length: 10 }, (_, i) => ({
+      id: "check-" + i,
+      text: "Prepare item " + (i + 1),
+      status: "pending" as const,
+    })),
+  });
   ledger.appendEvent(marker, epoch, {
     eventId: crypto.randomUUID(),
     source: "operator",
