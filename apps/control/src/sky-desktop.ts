@@ -63,6 +63,8 @@ export type SkyDesktopElement = {
   role: string;
   label?: string;
   value?: string;
+  /** The service captured only an excerpt. Inspection cannot recover the missing text. */
+  truncated?: true;
   states?: string[];
   actions?: string[];
   /** Where the selection is in the full value, in UTF-16 code units. Only with select_text. */
@@ -71,7 +73,7 @@ export type SkyDesktopElement = {
   box?: [number, number, number, number];
   /** Set when this element belongs to an open menu or popover. */
   layer?: "menu" | "popover";
-  /** Listed without its actions, selection, box and any value beside its label. Its id still works. */
+  /** Listed without actions, selection, box and sometimes value. Its id still works. */
   brief?: true;
   /** Inspection only: the rest of this element's text or actions is on the next page. */
   partial?: true;
@@ -2439,7 +2441,11 @@ function isTerminalText(element: SkyElement, value: string, window?: SkyWindow) 
   if (element.role !== "text" && element.role !== "text_area") return false;
   if (/\b(?:terminal|console|shell)\b/iu.test(`${element.name ?? ""} ${element.description ?? ""}`))
     return true;
-  return value.includes("\n") && !!window && terminalPattern.test(`${window.app} ${window.appId}`);
+  return (
+    (value.includes("\n") || element.text?.truncated) &&
+    !!window &&
+    terminalPattern.test(`${window.app} ${window.appId}`)
+  );
 }
 
 function isAddressBar(element: SkyElement, shot: Observed["shot"]) {
@@ -2565,6 +2571,7 @@ function eligible({ elements, capabilities }: Observed["shot"], find: string | u
       element,
       label,
       value,
+      truncated: shown !== undefined && element.text?.truncated,
       actions,
       states,
       selection: selectionOf(element, capabilities),
@@ -2578,7 +2585,7 @@ function boxOf({ bounds }: SkyElement) {
   return [x, y, width, height].map(Math.round) as [number, number, number, number];
 }
 
-/** One page of elements in full, in id order. An element larger than a page spans several. */
+/** One page of captured elements, in id order. An element larger than a page spans several. */
 function pageElements(
   shot: Observed["shot"],
   { find, element: first, offset }: Place,
@@ -2614,7 +2621,7 @@ type Eligible = ReturnType<typeof eligible>[number];
 
 /** The label, the value and the actions count as one sequence, which `from` and `to` cut. */
 function detail(
-  { element, label, value, actions, states, selection }: Eligible,
+  { element, label, value, truncated, actions, states, selection }: Eligible,
   from = 0,
   to = Number.POSITIVE_INFINITY,
   layer?: OverlayLayer,
@@ -2634,6 +2641,7 @@ function detail(
     role: clip(element.role),
     ...(labelPart && { label: labelPart }),
     ...(valuePart && { value: valuePart }),
+    ...(truncated && { truncated: true }),
     ...(!from && states.length && { states }),
     ...(!from && layer && { layer }),
     ...(actionPart.length && { actions: actionPart }),
@@ -2914,7 +2922,7 @@ function overlayLayout(shot: Observed["shot"]) {
 function listElements(shot: Observed["shot"], find: string | undefined, window?: SkyWindow) {
   const { ranks, top, layers } = overlayLayout(shot);
   const useful = eligible(shot, find).map((item) => {
-    const { element, label, value, actions, states, selection } = item;
+    const { element, label, value, truncated, actions, states, selection } = item;
     const box = boxOf(element);
     const layer = layers[element.element_index];
     const terminal = value !== undefined && isTerminalText(element, value, window);
@@ -2925,8 +2933,9 @@ function listElements(shot: Observed["shot"], find: string | undefined, window?:
     const short: SkyDesktopElement = {
       id: element.element_index,
       role: clip(element.role),
-      ...(label ? { label: clip(label) } : shownValue && { value: shownValue }),
-      ...(addressBar && shownValue && { value: shownValue }),
+      ...(label && { label: clip(label) }),
+      ...((!label || addressBar || terminal) && shownValue && { value: shownValue }),
+      ...(truncated && { truncated: true }),
       ...(states.length && { states }),
       ...(layer && { layer }),
     };
@@ -2999,6 +3008,10 @@ function listElements(shot: Observed["shot"], find: string | undefined, window?:
     omitted && `${omitted} more elements are not listed.`,
   ].filter((text) => typeof text === "string");
   if (notes.length)
-    notes.push("desktop_inspect_elements gives the rest from this same observation.");
+    notes.push("Use desktop_inspect_elements for more detail from this observation.");
+  if (listed.some(({ truncated }) => truncated))
+    notes.push(
+      "Elements marked truncated contain only an excerpt. The missing text was not captured.",
+    );
   return { elements: listed, omitted, ...(notes.length && { note: notes.join(" ") }) };
 }
