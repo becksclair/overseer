@@ -7364,11 +7364,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ...(pointers &&
           allowVoicePlugins &&
           trigger === "read-only" && {
-            // Before admission the active task isn't visible to pointerAccess yet.
             recallVoiceTurns() {
               if (!isCurrentRun() || !sameOwner() || !pointerEligible()) return [];
               try {
-                // Match only the original request, before plugin cues and other prompt context.
                 const request = ledger.taskDispatchForCommand(dispatchId);
                 if (
                   request?.state !== "dispatching" ||

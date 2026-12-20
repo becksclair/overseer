@@ -642,7 +642,6 @@ export function recallVoiceTurns(
     kinds: ["episode", "live_fork"],
     limit: DEFAULT_FAST_PEEK_MAX_HITS,
   });
-  // Do not reach back to a superseded call if a more recent match is inconclusive.
   for (const { pointer } of matches.toSorted((a, b) =>
     (b.pointer.completedAt ?? b.pointer.createdAt).localeCompare(
       a.pointer.completedAt ?? a.pointer.createdAt,
@@ -661,7 +660,6 @@ export function recallVoiceTurns(
         [pointer.title, pointer.summary, ...pointer.topics, ...pointer.openLoops].join(" "),
       ),
     );
-    // A single shared word is too weak to automatically surface a conversation.
     const topic = query.filter((token) => known.has(token));
     if (topic.length < 2) continue;
     if (topic.length === query.length) return [];
@@ -678,8 +676,6 @@ export function recallVoiceTurns(
        ORDER BY e.sequence DESC`,
       )
       .iterate(sessionId, `voice:${leg}:user:*`);
-    // Keep a complete on-topic suffix. A short correction can lack every search term,
-    // so never reach past a change of topic to present an older assertion in isolation.
     const suffix: { pointerId: string; createdAt: string; text: string }[] = [];
     let through = 0;
     let chars = 0;
