@@ -24,6 +24,26 @@ export function costSource(basis: Basis): string {
   );
 }
 
+export function backendCostBasis(total: Basis, voice: Basis): Basis {
+  if (!total || !voice) return undefined;
+  return {
+    estimated: total.estimated - voice.estimated,
+    reported: total.reported - voice.reported,
+    missing: total.missing - voice.missing,
+  };
+}
+
+export function formatCallCost(rollup: CallUsageRollup) {
+  const voice = rollup.bySurface.voice.costBasis;
+  const backend = backendCostBasis(rollup.costBasis, voice);
+  const media = rollup.voice.videoActiveSeconds ? "Voice + video" : "Voice";
+  return [
+    `Call cost · ${formatCost(rollup.totalCostUsd, rollup.costBasis)}`,
+    `${media} ${formatCost(rollup.voiceCostUsd, voice)}`,
+    `Brain & tools ${formatCost(rollup.llmCostUsd, backend)}`,
+  ];
+}
+
 export function callCostReceipt(
   voiceSessionId: string,
   logicalCallId: string | undefined,
@@ -48,7 +68,13 @@ export function callCostReceipt(
         rollup.logicalCallId !== logicalCallId
       )
         return;
-      toast.textContent = `Call cost · ${formatCost(rollup.totalCostUsd, rollup.costBasis)}`;
+      toast.replaceChildren(
+        ...formatCallCost(rollup).map((text) => {
+          const line = document.createElement("span");
+          line.textContent = text;
+          return line;
+        }),
+      );
     };
     render(response);
     document.body.append(toast);

@@ -282,6 +282,11 @@
 }
 
 .call-cost-toast {
+  box-sizing: border-box;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.2rem 0.85rem;
   position: fixed;
   z-index: 2147483001;
   bottom: calc(5.5rem + env(safe-area-inset-bottom, 0px));
@@ -298,4 +303,13 @@
   font-variant-numeric: tabular-nums;
   text-align: center;
   pointer-events: none;
+}
+
+.call-cost-toast > :first-child {
+  flex-basis: 100%;
+}
+
+.call-cost-toast > :not(:first-child) {
+  font-size: 0.825rem;
+  font-weight: 500;
 }

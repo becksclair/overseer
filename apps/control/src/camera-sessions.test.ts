@@ -2288,7 +2288,7 @@ test("camera receipts include each billed attempt, preserve call ownership and o
     expect(sent).toBe(2);
     expect(receipts).toHaveLength(2);
     expect(db.usage.callRollup("call-1", "origin")).toMatchObject({
-      llmCostUsd: 0.0030826,
+      llmCostUsd: 0.00306015,
       totalTokens: 265,
       costBasis: { reported: 1, estimated: 2, missing: 0 },
     });

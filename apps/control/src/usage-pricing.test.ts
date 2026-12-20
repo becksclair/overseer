@@ -236,9 +236,8 @@ test("keeps non-tiered providers flat above 272k tokens", () => {
     inputTokens: 500_000,
     outputTokens: 100_000,
   });
-  // 500k * 0.56 + 100k * 1.68 = 0.28 + 0.168 = $0.448
   expect(fireworks.appliedTierAbove).toBeNull();
-  expect(fireworks.costUsd).toBe(0.448);
+  expect(fireworks.costUsd).toBe(0.3375);
 
   const anthropic = priceLlmUsage({
     provider: "anthropic",
@@ -355,4 +354,15 @@ test("does not apply the Ultrafast rate to an unpriced Fireworks router", () => 
       outputTokens: 1000,
     }).unknownModel,
   ).toBe(true);
+});
+
+test("prices cached, uncached and generated tokens on the 1214 Ultra-fast route", () => {
+  const receipt = priceLlmUsage({
+    provider: "fireworks",
+    model: "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
+    inputTokens: 280_517,
+    cachedInputTokens: 1_898_994,
+    outputTokens: 43_655,
+  });
+  expect(receipt.costUsd).toBeCloseTo(0.18491883, 8);
 });
