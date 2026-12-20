@@ -682,20 +682,13 @@ export function recallVoiceTurns(
     const text = scrubPointerText(row.text);
     const words = new Set(tokenizePointerSearchText(text));
     if (!topic.some((token) => words.has(token))) break;
-    if (through && query.filter((token) => words.has(token)).length < 2) break;
+    if (query.filter((token) => words.has(token)).length < 2) break;
     chars += text.length;
     if (chars > DEFAULT_PEEK_MAX_CHARS) return [];
     suffix.push({ pointerId: pointer.pointerId, createdAt: row.created_at, text });
     if (missing.some((token) => words.has(token))) through = suffix.length;
   }
-  const quotes = suffix.slice(0, through).toReversed();
-  const related = new Set(query);
-  for (const quote of quotes) {
-    const words = tokenizePointerSearchText(quote.text);
-    if (words.filter((word) => related.has(word)).length < 2) return [];
-    for (const word of words) related.add(word);
-  }
-  return quotes;
+  return suffix.slice(0, through).toReversed();
 }
 
 function prioritizeLinesByFocus(lines: readonly string[], focus: string | undefined): string[] {

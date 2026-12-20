@@ -7378,6 +7378,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   return;
                 const call = ledger.delegationForTask(sessionId, request.taskId);
                 if (call?.commandId !== dispatchId) return;
+                const sequence = ledger.sessionEventSequence(sessionId);
                 const turns = recallVoiceTurns(
                   ledger.database,
                   ledger.contextPointers,
@@ -7396,7 +7397,17 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   ((text: string) => phoneLinePassphrase.scrubPassphrase(text));
                 for (const turn of turns) turn.text = await scrub(turn.text);
                 turnTainted = true;
-                return { isCurrent: canRecall, turns };
+                return {
+                  turns,
+                  isCurrent: () =>
+                    canRecall() &&
+                    !ledger.database
+                      .query(
+                        `SELECT 1 FROM session_events WHERE session_id = ? AND sequence > ?
+                         AND event_type = 'UserTurnFinal' LIMIT 1`,
+                      )
+                      .get(sessionId, sequence),
+                };
               } catch {
                 return;
               }

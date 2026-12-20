@@ -72,7 +72,7 @@ test("earlier voice quotes keep corrections together and stop at a reset", () =>
         "Where is the lighthouse mural paint?",
       ).map((row) => row.text);
     const original = "The mural paint is in locker lilac.";
-    const correction = "For the mural, not lilac. Use amber.";
+    const correction = "For the mural paint, not lilac. Use amber.";
     say(original);
     say(correction);
     expect(recall()).toEqual([original, correction]);
@@ -81,6 +81,12 @@ test("earlier voice quotes keep corrections together and stop at a reset", () =>
     say(original);
     expect(recall()).toEqual([original]);
     say("After the mural I have a medical appointment.");
+    expect(recall()).toEqual([]);
+    say("The mural paint is in locker lilac at the library.");
+    say("After the mural I have a medical appointment at the library.");
+    expect(recall()).toEqual([]);
+    say(original);
+    say("For the mural, not lilac. Use amber.");
     expect(recall()).toEqual([]);
     say(original);
     expect(recall()).toEqual([original]);

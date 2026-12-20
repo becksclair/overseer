@@ -3432,9 +3432,11 @@ describe("brain driver", () => {
     const callbacks: string[] = [];
     let excluded = false;
     let scrubFailed = false;
+    let duringScrub: (() => void) | undefined;
     const { runtime } = await start(ledger, undefined, true, undefined, undefined, {
       phoneDataScrubber: async (text) => {
         if (scrubFailed) throw new Error("Scrubber unavailable");
+        if (text.includes("locker lilac")) duringScrub?.();
         return text.replaceAll("snowy orchard", "[redacted]");
       },
       isSessionExcludedFromHindsight: () => excluded,
@@ -3529,6 +3531,9 @@ describe("brain driver", () => {
       scrubFailed = true;
       expect(JSON.stringify(await ask("unavailable", question))).not.toContain("locker lilac");
       scrubFailed = false;
+      duringScrub = () => say(providerSessionId, "Correction, use locker amber.");
+      expect(JSON.stringify(await ask("in-flight", question))).not.toContain("locker lilac");
+      duringScrub = undefined;
       say("past_leg", "No, use amber.");
       const corrected = await ask("corrected", question);
       expect(corrected.tools).toContain("peek_context");
@@ -3543,6 +3548,7 @@ describe("brain driver", () => {
         "other",
         "excluded",
         "unavailable",
+        "in-flight",
         "corrected",
         "truncated",
       ]);
