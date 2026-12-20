@@ -852,79 +852,119 @@ describe("GPT-Live owner context integration", () => {
     }
   });
 
-  test("records lateBriefs line fingerprints onto connection so mid-call recall does not duplicate them", async () => {
-    const ledger = new Ledger(":memory:");
-    const backgrounds: Array<{ brief: string; trust?: "untrusted" | "owner_memory" }> = [];
-    const fakeRealtime = {
-      async createCall() {
-        return { answerSdp: "v=0\r\nanswer", providerSessionId: "live_late_1" };
-      },
-      async waitUntilConnected() {},
-      async sendFunctionOutput() {},
-      closeCall() {},
-      closeAll() {},
-      addBackground(input: { brief: string; trust?: "untrusted" | "owner_memory" }) {
-        backgrounds.push(input);
-      },
-    };
-    let callNum = 0;
-    const runtime = await createOperatorRuntime({
-      ledger,
-      port: 0,
-      operators: new IdleOperatorManager(),
-      openAiRealtime: fakeRealtime,
-      liveContextPreconnectBudgetMs: 15,
-      hindsight: {
-        bind: () => ({
-          tools: [],
-          invoke: async () => ({ kind: "unavailable" as const, reason: "test" }),
-        }),
-        beginLiveCapture: () => () => {},
-        recallBackground: async () => {
-          callNum += 1;
-          if (callNum === 1) await Bun.sleep(45);
-          return [{ text: "Sara moved to Lisbon last autumn.", domain: "relationship:kate" }];
+  test.each(["normal", "pending", "queued"])(
+    "lateBriefs deduplicate recall and expire at compaction (%s)",
+    async (phase) => {
+      const startup = Promise.withResolvers<void>();
+      const refreshed = Promise.withResolvers<void>();
+      const queued = Promise.withResolvers<void>();
+      const ledger = new Ledger(":memory:");
+      type Background = {
+        brief: string;
+        trust?: "untrusted" | "owner_memory";
+        volatile?: boolean;
+        isCurrent?: () => boolean;
+        onSent?: () => void;
+      };
+      const backgrounds: Background[] = [];
+      const fakeRealtime = {
+        async createCall() {
+          return { answerSdp: "v=0\r\nanswer", providerSessionId: "live_late_1" };
         },
-      },
-    });
-    try {
-      const sock = await openSocket(runtime.port!, {
-        type: "start",
-        sessionId: "sess-late",
-        provider: "openai",
-        owner: "desktop",
+        async waitUntilConnected() {},
+        async sendFunctionOutput() {},
+        closeCall() {},
+        closeAll() {},
+        addBackground(input: Background) {
+          backgrounds.push(input);
+          if (input.brief.includes("Sara moved")) queued.resolve();
+          if (input.brief.includes("as_of=refresh")) {
+            input.onSent?.();
+            refreshed.resolve();
+          }
+        },
+      };
+      let callNum = 0;
+      const runtime = await createOperatorRuntime({
+        ledger,
+        port: 0,
+        operators: new IdleOperatorManager(),
+        openAiRealtime: fakeRealtime,
+        liveContextPreconnectBudgetMs: 15,
+        hindsight: {
+          bind: () => ({
+            tools: [],
+            invoke: async () => ({ kind: "unavailable" as const, reason: "test" }),
+          }),
+          beginLiveCapture: () => () => {},
+          recallBackground: async () => {
+            callNum += 1;
+            if (callNum === 1) await startup.promise;
+            else if (phase !== "normal")
+              return [{ text: "Sara now lives in Porto.", domain: "relationship:kate" }];
+            return [{ text: "Sara moved to Lisbon last autumn.", domain: "relationship:kate" }];
+          },
+        },
       });
-      await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
+      try {
+        const sock = await openSocket(runtime.port!, {
+          type: "start",
           sessionId: "sess-late",
-          connectionEpoch: sock.epoch,
-          sdp: "v=0\r\n",
-        }),
-      });
-      // Wait for lateBriefs to land after pre-connect timeout.
-      await Bun.sleep(90);
-      expect(backgrounds).toHaveLength(1);
-      expect(backgrounds[0]!.trust).toBe("owner_memory");
-      expect(backgrounds[0]!.brief).toContain("Sara moved to Lisbon");
+          provider: "openai",
+          owner: "desktop",
+        });
+        await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            sessionId: "sess-late",
+            connectionEpoch: sock.epoch,
+            sdp: "v=0\r\n",
+          }),
+        });
+        if (phase !== "pending") {
+          startup.resolve();
+          await queued.promise;
+        }
+        if (phase !== "normal") {
+          runtime.handleOpenAiContextCompacted({
+            voiceSessionId: "sess-late",
+            providerSessionId: "live_late_1",
+          });
+          await refreshed.promise;
+          startup.resolve();
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          const late = backgrounds.filter((item) => item.brief.includes("Sara moved"));
+          if (phase === "pending") expect(late).toHaveLength(0);
+          else {
+            expect(late[0]?.volatile).toBe(true);
+            expect(late[0]?.isCurrent?.()).toBe(false);
+          }
+          expect(backgrounds.some((item) => item.brief.includes("Porto"))).toBe(true);
+          sock.close();
+          return;
+        }
+        expect(backgrounds).toHaveLength(1);
+        expect(backgrounds[0]!.trust).toBe("owner_memory");
+        expect(backgrounds[0]!.brief).toContain("Sara moved to Lisbon");
 
-      // Mid-call recall returning the exact same memory must be deduplicated cleanly.
-      await runtime.handleOpenAiFunctionCall({
-        voiceSessionId: "sess-late",
-        providerSessionId: "live_late_1",
-        providerCallId: "prep-late",
-        name: "prepare_context",
-        instruction: "Her: Sara texted from Lisbon!",
-      });
-      await Bun.sleep(30);
-      expect(backgrounds).toHaveLength(1);
-      sock.close();
-    } finally {
-      await runtime.close();
-      ledger.close();
-    }
-  });
+        // Mid-call recall returning the exact same memory must be deduplicated cleanly.
+        await runtime.handleOpenAiFunctionCall({
+          voiceSessionId: "sess-late",
+          providerSessionId: "live_late_1",
+          providerCallId: "prep-late",
+          name: "prepare_context",
+          instruction: "Her: Sara texted from Lisbon!",
+        });
+        await Bun.sleep(30);
+        expect(backgrounds).toHaveLength(1);
+        sock.close();
+      } finally {
+        await runtime.close();
+        ledger.close();
+      }
+    },
+  );
 });
 
 test("a provider context-window drop restores current ambient facts and hot and warm pointers as volatile thinking", async () => {

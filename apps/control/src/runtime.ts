@@ -76,6 +76,7 @@ import {
   normalizeBriefFingerprint,
   type LiveContextFixture,
   type OwnerBriefingArea,
+  type OwnerStartupBriefing,
 } from "./live-context-briefing.ts";
 import { parseCallMotion } from "./phone-actions.ts";
 import { SessionPlanStore } from "./session-plan-store.ts";
@@ -1704,6 +1705,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     briefedFingerprints?: Set<string>;
     deliveredPeeks?: Set<string>;
     pointerSnapshot?: PointerIndexSnapshot;
+    startupBriefing?: AbortController;
     briefingRefresh?: symbol;
     pointerBinding?: Pick<ContextSnapshot, "threadGeneration" | "contextEpoch">;
     episodeSaved?: boolean;
@@ -6794,6 +6796,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   toolContext && !intent?.recovering
                     ? options.hindsight?.beginLiveCapture(sessionId)
                     : undefined;
+                const startupBriefing = new AbortController();
                 let currentBriefing:
                   | Awaited<ReturnType<typeof ownerBriefingBuilder.prepareOwnerBriefing>>
                   | undefined;
@@ -6827,7 +6830,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                           sessionId,
                           timeZone: callDevice?.timeZone,
                           locale,
-                          signal: creation.abort.signal,
+                          signal: AbortSignal.any([creation.abort.signal, startupBriefing.signal]),
                           sidebandReady: ready.promise,
                         })
                       : undefined;
@@ -7025,6 +7028,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   owner: ledger.sessionOwner(sessionId),
                   state: "ready",
                   startedAtIso: new Date().toISOString(),
+                  startupBriefing,
                   briefedFingerprints: mergedBriefedFingerprints,
                   ...(effectiveOwnerBriefingBlock
                     ? { ownerBriefingBlock: effectiveOwnerBriefingBlock }
@@ -7070,29 +7074,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   );
                 }
                 if (currentBriefing) {
-                  void currentBriefing.lateBriefs
-                    .then((items) => {
-                      if (
-                        closing ||
-                        openAiConnections.get(sessionId) !== connection ||
-                        connection.state !== "ready" ||
-                        sessionTrustTier(sessionId) !== "owner"
-                      )
-                        return;
-                      for (const item of items) {
-                        const fp = normalizeBriefFingerprint(item.brief);
-                        if (!fp || connection.briefedFingerprints?.has(fp)) continue;
-                        connection.briefedFingerprints?.add(fp);
-                        if (item.trust !== "owner_memory") connection.privateStartup = true;
-                        options.openAiRealtime?.addBackground?.({
-                          voiceSessionId: sessionId,
-                          providerSessionId: connection.providerSessionId,
-                          brief: item.brief,
-                          trust: item.trust,
-                        });
-                      }
-                    })
-                    .catch((error: unknown) => options.onError?.(error));
+                  void deliverLateBriefs(sessionId, connection, currentBriefing, true).catch(
+                    (error: unknown) => options.onError?.(error),
+                  );
                 }
                 return {
                   ok: true as const,
@@ -7373,6 +7357,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 : toolContext && isOwnerSession && !intent?.recovering && !recoveringMediaConnection
                   ? options.hindsight?.beginLiveCapture(sessionId)
                   : undefined;
+              const startupBriefing = new AbortController();
               const ownerBriefing =
                 isOwnerSession &&
                 !analysisSwap &&
@@ -7382,7 +7367,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                       sessionId,
                       timeZone: callDevice?.timeZone,
                       locale: personaLanguage(persona),
-                      signal: creation.abort.signal,
+                      signal: AbortSignal.any([creation.abort.signal, startupBriefing.signal]),
                     })
                   : undefined;
               if (ownerBriefing?.diagnosticSummary) {
@@ -7679,6 +7664,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                           : {}),
                       startedAtIso:
                         recoveringMediaConnection?.startedAtIso ?? new Date().toISOString(),
+                      startupBriefing,
                       briefedFingerprints: mergedBriefedFingerprints,
                       ...(effectiveOwnerBriefingBlock
                         ? { ownerBriefingBlock: effectiveOwnerBriefingBlock }
@@ -7807,31 +7793,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   );
                 }
                 if (ownerBriefing) {
-                  void ownerBriefing.lateBriefs
-                    .then((items) => {
-                      if (
-                        closing ||
-                        openAiConnections.get(sessionId) !== connection ||
-                        connection.state !== "ready" ||
-                        sessionTrustTier(sessionId) !== "owner"
-                      )
-                        return;
-                      for (const item of items) {
-                        for (const line of item.brief.split(/\r?\n/u).slice(1)) {
-                          const fp = normalizeBriefFingerprint(line);
-                          if (fp) connection.briefedFingerprints?.add(fp);
-                        }
-                        if (item.trust !== "owner_memory") connection.privateStartup = true;
-                        options.openAiRealtime?.addBackground?.({
-                          voiceSessionId: sessionId,
-                          providerSessionId: connection.providerSessionId,
-                          brief: item.brief,
-                          trust: item.trust,
-                          onSent: contextLedger?.retrieval(sessionId, "late_briefing", 1),
-                        });
-                      }
-                    })
-                    .catch((error: unknown) => options.onError?.(error));
+                  void deliverLateBriefs(sessionId, connection, ownerBriefing, false).catch(
+                    (error: unknown) => options.onError?.(error),
+                  );
                 }
               }
               return {
@@ -9851,6 +9815,48 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     }
   };
 
+  // A refresh supersedes startup work, including results already waiting for
+  // a sideband acknowledgement. Check the same lifetime again at socket send.
+  const deliverLateBriefs = async (
+    sessionId: string,
+    connection: OpenAiConnection,
+    briefing: OwnerStartupBriefing,
+    instant: boolean,
+  ) => {
+    const invalidation = ownerBriefingBuilder.invalidationSignal;
+    const isCurrent = () =>
+      !closing &&
+      !invalidation.aborted &&
+      !connection.startupBriefing?.signal.aborted &&
+      openAiConnections.get(sessionId) === connection &&
+      connection.state === "ready" &&
+      sessionTrustTier(sessionId) === "owner";
+    const items = await briefing.lateBriefs;
+    if (!isCurrent()) return;
+    for (const item of items) {
+      if (instant) {
+        const fp = normalizeBriefFingerprint(item.brief);
+        if (!fp || connection.briefedFingerprints?.has(fp)) continue;
+        connection.briefedFingerprints?.add(fp);
+      } else {
+        for (const line of item.brief.split(/\r?\n/u).slice(1)) {
+          const fp = normalizeBriefFingerprint(line);
+          if (fp) connection.briefedFingerprints?.add(fp);
+        }
+      }
+      if (item.trust !== "owner_memory") connection.privateStartup = true;
+      options.openAiRealtime?.addBackground?.({
+        voiceSessionId: sessionId,
+        providerSessionId: connection.providerSessionId,
+        brief: item.brief,
+        volatile: true,
+        isCurrent,
+        trust: item.trust,
+        onSent: instant ? undefined : contextLedger?.retrieval(sessionId, "late_briefing", 1),
+      });
+    }
+  };
+
   const refreshOwnerBriefing = async (call: CallIdentity) => {
     const gateway = options.openAiRealtime;
     if (!gateway?.addBackground || options.backgroundChecksEnabled === false) return;
@@ -9858,6 +9864,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (!connection || connection.sessionChannel === "phone_call") return;
     const refresh = Symbol();
     connection.briefingRefresh = refresh;
+    connection.startupBriefing?.abort();
     const invalidation = ownerBriefingBuilder.invalidationSignal;
     const isCurrent = () =>
       !invalidation.aborted &&

@@ -771,6 +771,10 @@ export class LiveContextBriefingBuilder {
     this.#invalidation.abort();
     this.#invalidation = new AbortController();
     this.#localNotes.clear();
+    this.#clearRemoteCaches();
+  }
+
+  #clearRemoteCaches(): void {
     this.#hindsightCache = undefined;
     this.#calendarCache = undefined;
     this.#t3Cache = undefined;
@@ -874,6 +878,9 @@ export class LiveContextBriefingBuilder {
 
     const personalRefTask = this.#localNote("reference", input.sessionId, nowMs, fetchSignal);
     const nowMdTask = this.#localNote("now", input.sessionId, nowMs, fetchSignal);
+    // A queued startup result may already be cached even if it never reached
+    // the call. Only local notes have revisions we can revalidate on refresh.
+    if (input.refresh) this.#clearRemoteCaches();
     const hindsightTask = this.#loadHindsightDossier(nowMs, fetchSignal);
     const calendarTask = this.#loadCalendar(nowMs, fetchSignal);
     const t3Task = this.#loadT3Threads(nowMs, fetchSignal);
