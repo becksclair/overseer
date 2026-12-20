@@ -1,5 +1,6 @@
 import { FIREWORKS_BRAIN_MODEL } from "../../packages/operator-contract/src/index";
 import { FIREWORKS_PROVIDER } from "../../packages/brain-operator/src/index";
+import { SessionPlanStore } from "../../apps/control/src/session-plan-store";
 import { Ledger } from "../../apps/control/src/ledger";
 import { brainCapabilitiesFor } from "../../apps/control/src/operator-drivers";
 import { createControlService } from "../../apps/control/src/service";
@@ -53,8 +54,31 @@ if (codingWorkers) await codingWorkers.start();
 if (process.argv.includes("--glass")) {
   for (let i = 0; i < 24; i++) ledger.startSessionConnection(`history-${i}`, "openai", "desktop");
 }
-ledger.startSessionConnection(marker, "openai", "desktop");
-if (process.argv.includes("--phone-inbox")) {
+const epoch = ledger.startSessionConnection(marker, "openai", "desktop");
+if (apparition) {
+  new SessionPlanStore(ledger.database).replacePlan({
+    voiceSessionId: marker,
+    threadGeneration: ledger.operatorGeneration(marker)?.threadGeneration ?? 1,
+    expectedRevision: 0,
+    updatedBy: "user",
+    items: Array.from({ length: 10 }, (_, i) => ({
+      id: "check-" + i,
+      text: "Prepare item " + (i + 1),
+      status: "pending" as const,
+    })),
+  });
+  ledger.appendEvent(marker, epoch, {
+    eventId: crypto.randomUUID(),
+    source: "operator",
+    ingestionPolicy: "eligible",
+    type: "AssistantTurnFinal",
+    payload: {
+      turnId: crypto.randomUUID(),
+      text: `Here are your picks for tonight.\n\n[[apparition:${sceneId}]]`,
+    },
+  });
+}
+if (apparition || process.argv.includes("--phone-inbox")) {
   const createdAt = new Date().toISOString();
   const errandId = "qa-repair-errand";
   ledger.phoneErrands.createErrand({
@@ -226,20 +250,6 @@ const service = createControlService({
             type: "TaskAccepted",
             payload: { title: command.payload.instruction.slice(0, 120) },
           },
-          ...(apparition
-            ? [
-                {
-                  eventId: `answer:${command.commandId}`,
-                  source: "operator" as const,
-                  ingestionPolicy: "eligible" as const,
-                  type: "AssistantTurnFinal" as const,
-                  payload: {
-                    turnId: command.commandId,
-                    text: `Here are your picks.\n\n[[apparition:${sceneId}]]`,
-                  },
-                },
-              ]
-            : []),
         ]
       : [],
   authenticate: (request) => request.headers.get("authorization") === `Bearer ${token}`,
