@@ -493,11 +493,13 @@ If the picker fails, times out or returns an uncertain or unlisted choice, the
 session's effort stays in effect. Follow-ups, retries and recovery reuse that
 decision without another pick. The next task starts from the session setting.
 
-### Quiet-prep subagent (opt-in)
+### Public web search in owner conversations
 
 On direct owner requests, Brain can use `public_web_search` and `public_web_fetch` for current facts such as a restaurant menu. Search uses Brave when `BRAVE_SEARCH_API_KEY` is set and [Exa’s free, rate-limited search](https://exa.ai/mcp) otherwise. The reader follows public HTTPS links on request and extracts text from PDFs with PDFKit on macOS or `/usr/bin/pdftotext` on Linux. Scanned pages require another source. A task gets eight network lookups, up to 4 MiB per download. Long results have a continuation offset for the same snapshot. External phone calls keep their own separate, more limited reader.
 
 Run `bun run eval:voice-web --scene es-menu` or `--scene en-price` with the voice self-test and Fireworks credentials. Each places a metered GPT Live partner call in an isolated profile. The partner names the restaurant earlier and asks about its menu later. Check the dialogue and recording alongside the score. Add `--report <path-to-report.json>` to rescore offline.
+
+### Quiet-prep subagent (opt-in)
 
 By default, the background check the voice model asks for mid-call (`prepare_context`) is a T3 look-up that searches her calendar, notes, mail, messages and the web. A `subagents.quietPrep` section in the TOML file named by `OVERSEER_SUBAGENTS_CONFIG` replaces that one check with a `quietPrep` subagent on the brain.
 
