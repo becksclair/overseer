@@ -1946,6 +1946,23 @@ public class SecureCredentialPlugin extends Plugin {
             && target.ready && target.epoch == epoch;
     }
 
+    private synchronized boolean currentAssistantLocation(WebSocket socket, long generation, ControlResume target,
+                                                          AssistantVoice.Binding binding, DeviceConfig device) {
+        if (current != this || !currentPhoneAction(socket, generation, target, binding.epoch()) ||
+            !ownsMedia(binding.sessionId(), binding.epoch(), binding.callId())) return false;
+        try {
+            return device.equals(config()) && matchesAssistantControlEnrollment(socket.request(), device);
+        } catch (Exception unavailable) {
+            return false;
+        }
+    }
+
+    static boolean matchesAssistantControlEnrollment(Request request, DeviceConfig device) {
+        return request.url().equals(HttpUrl.get(endpoint(device, "/v1/control")))
+            && ("android:" + device.deviceId()).equals(request.header("X-Client-Id"))
+            && ("Bearer " + device.credential()).equals(request.header("Authorization"));
+    }
+
     private void handlePhoneAction(WebSocket socket, long generation, ControlResume target, JSONObject frame) {
         int epoch = frame.optInt("connectionEpoch", -1);
         if (!target.sessionId.equals(frame.optString("sessionId")) || !currentPhoneAction(socket, generation, target, epoch)) return;
@@ -1962,6 +1979,13 @@ public class SecureCredentialPlugin extends Plugin {
             MainActivity activity = (MainActivity) getActivity();
             activity.runOnUiThread(() -> {
                 synchronized (this) {
+                    if (!currentPhoneAction(socket, generation, target, epoch)) return;
+                    if ("location".equals(action.kind()) && target.voiceCallId != null) {
+                        var binding = new AssistantVoice.Binding(target.sessionId, epoch, target.voiceCallId);
+                        if (AssistantVoice.warmLocation(binding, action,
+                            device -> currentAssistantLocation(socket, generation, target, binding, device),
+                            reply)) return;
+                    }
                     activity.phoneActions.run(target.sessionId, target.voiceCallId, action,
                         () -> currentPhoneAction(socket, generation, target, epoch), reply);
                 }
@@ -2038,7 +2062,12 @@ public class SecureCredentialPlugin extends Plugin {
                                 && value.optInt("connectionEpoch") == target.epoch
                                 && value.optString("captureId").equals(screenCaptureId)) {
                                 screenOffered = false;
-                                withdrawScreen();
+                                if (assistantOwnsCapture) {
+                                    String consumed = screenCaptureId;
+                                    screenCaptureId = null;
+                                    assistantOwnsCapture = false;
+                                    if (AssistantScreenPlugin.state.consumeText(consumed)) AssistantScreenPlugin.changed();
+                                } else withdrawScreen();
                             }
                             if ("session".equals(type) && target.session(value.optString("sessionId"),
                                 value.optString("owner"), value.optString("provider"), value.optInt("connectionEpoch"))) {

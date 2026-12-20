@@ -2649,6 +2649,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             event,
             async ({ decision }) => decision === "allow" && current(),
             request.signal,
+            body.surfaceId,
           );
           if (!current()) return errorResponse("forbidden", "Call changed", 403);
           return Response.json(response, { headers: { "cache-control": "no-store" } });
@@ -6973,6 +6974,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const sceneHost = ownerVisuals
         ? options.voiceScenes?.(sessionId, expected.connectionEpoch, "android")
         : undefined;
+      const surfaceSignal = sceneHost?.surfaceSignal;
       const registry: OperatorToolBinding = {
         getSkillOverride: () => {
           if (!isCurrentRun() || !sameOwner()) return undefined;
@@ -7046,7 +7048,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
           }
           if (name === sceneHostTool.name) {
             const input = sceneHostTool.inputSchema.safeParse(args);
-            if (!input.success || !sceneHost?.phoneActive() || !isOwnerCurrent()) return denied;
+            if (
+              !input.success ||
+              !sceneHost?.phoneActive() ||
+              surfaceSignal?.aborted ||
+              !isOwnerCurrent()
+            )
+              return denied;
             try {
               const data = await sceneHost.control(input.data, isOwnerCurrent, call.signal);
               return { kind: "untrusted", source: "apparition", data };

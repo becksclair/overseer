@@ -1196,6 +1196,7 @@ describe("control service", () => {
         }),
       );
       const { connectionEpoch: epoch } = await client.next("session");
+      const surfaceId = crypto.randomUUID();
       const post = (extra = {}, headers: Record<string, string> = {}) =>
         fetch("http://" + base + "/v1/assistant/scene", {
           method: "POST",
@@ -1204,6 +1205,7 @@ describe("control service", () => {
             sessionId: "voice",
             epoch,
             callId,
+            surfaceId,
             event: { type: "poll" },
             ...extra,
           }),
@@ -1213,6 +1215,9 @@ describe("control service", () => {
       expect((await post({ epoch: epoch + 1 })).status).toBe(403);
       expect((await post({ callId: crypto.randomUUID() })).status).toBe(403);
       expect((await post({ event: { type: "send_scene" } })).status).toBe(400);
+      expect((await post()).status).toBe(409);
+      expect((await post({ event: { type: "open" } })).status).toBe(200);
+      expect((await post({ surfaceId: crypto.randomUUID() })).status).toBe(409);
       expect(await (await post()).json()).toEqual({ idle: true });
       client.socket.close();
     } finally {

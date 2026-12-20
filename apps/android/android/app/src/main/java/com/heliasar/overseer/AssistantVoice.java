@@ -7,6 +7,7 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.location.LocationManager;
 import android.media.AudioManager;
 import android.os.Handler;
 import android.os.Looper;
@@ -14,18 +15,23 @@ import android.os.PowerManager;
 import android.os.SystemClock;
 import android.service.voice.VoiceInteractionService;
 import android.util.Log;
+import com.getcapacitor.JSObject;
 import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 import org.json.JSONException;
 import org.json.JSONObject;
 
 /** Owns cold assistant calls outside MainActivity. Lifecycle and all media operations run on the main looper. */
 final class AssistantVoice {
     record Binding(String sessionId, int epoch, String callId) {}
-    private record ReusedCall(Context app, String id, Consumer<String> status) {}
+    private record ReusedCall(Context app, SecureCredentialPlugin.DeviceConfig device,
+                              AssistantCallLocation location, Consumer<String> status) {
+        String id() { return location.binding.callId(); }
+    }
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     // Let a fenced DELETE cancel an in-flight offer on the daemon.
@@ -98,12 +104,16 @@ final class AssistantVoice {
         }
         Binding warm = SecureCredentialPlugin.assistantBinding();
         if (warm != null) {
-            reused = new ReusedCall(app, warm.callId(), status);
+            if (reused != null) reused.location().release();
+            reused = new ReusedCall(app, device, new AssistantCallLocation(warm), status);
             if (acceptsCapture(app, ticket)) SecureCredentialPlugin.assistantCapture(ticket);
             status.accept(LISTENING);
             return;
         }
-        reused = null;
+        if (reused != null) {
+            reused.location().release();
+            reused = null;
+        }
         if (CallAudioPlugin.callInProgress() || SecureCredentialPlugin.isVoiceConnecting()) {
             reject(ticket, status, "A phone call is already starting or active.");
             return;
@@ -136,10 +146,14 @@ final class AssistantVoice {
             && power != null && power.isInteractive();
     }
 
+    private static boolean holdsAssistantRole(Context context) {
+        return DefaultAssistantAccess.isAssistantRoleHeld(context) &&
+            VoiceInteractionService.isActiveService(context,
+                new ComponentName(context, OverseerVoiceInteractionService.class));
+    }
+
     private static String refusal(Context context) {
-        if (!DefaultAssistantAccess.isAssistantRoleHeld(context) ||
-            !VoiceInteractionService.isActiveService(context,
-                new ComponentName(context, OverseerVoiceInteractionService.class)))
+        if (!holdsAssistantRole(context))
             return "Select Overseer as your Android assistant to start voice.";
         if (!unlocked(context)) return "Unlock your phone to start Overseer voice.";
         if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
@@ -182,6 +196,7 @@ final class AssistantVoice {
         ReusedCall ended = reused;
         if (ended == null || !ended.id().equals(id)) return;
         reused = null;
+        ended.location().release();
         ended.status().accept("Voice call ended.");
     }
 
@@ -218,6 +233,7 @@ final class AssistantVoice {
     static void screenOff() {
         AssistantScenes.screenOff();
         AssistantScreenPlugin.clearCapture(null);
+        if (reused != null) reused.location().release();
         AssistantVoice owner = current;
         if (owner == null) return;
         if (owner.live == null) owner.finish("Unlock your phone to start Overseer voice.");
@@ -379,7 +395,9 @@ final class AssistantVoice {
         } else if (offered && frame.optString("captureId").equals(captureId)) {
             if ("android.screen.consumed".equals(type)) {
                 offered = false;
-                clearScreenOffer();
+                String consumed = captureId;
+                captureId = null;
+                if (AssistantScreenPlugin.state.consumeText(consumed)) AssistantScreenPlugin.changed();
             } else if ("android.screen.read".equals(type)) {
                 String request = frame.getString("requestId");
                 if (request.isBlank()) return;
@@ -391,11 +409,44 @@ final class AssistantVoice {
         }
     }
 
-    private boolean allowsLocation() {
+    private static boolean allowsLocation(Context app) {
         return unlocked(app) && app.getSharedPreferences("phone-location", Context.MODE_PRIVATE)
             .getBoolean("during-calls", true)
             && (app.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
                 || app.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED);
+    }
+
+    static boolean warmLocation(Binding binding, PhoneAction action,
+                                Predicate<SecureCredentialPlugin.DeviceConfig> current, Consumer<JSObject> reply) {
+        ReusedCall attached = reused;
+        if (attached == null || !attached.location().handles(binding, action)) return false;
+        Context app = attached.app();
+        attached.location().request(action.id(),
+            () -> holdsAssistantRole(app) && allowsLocation(app) && current.test(attached.device()),
+            complete -> sampleWarmLocation(app, complete), reply);
+        return true;
+    }
+
+    private static Runnable sampleWarmLocation(Context app, Consumer<JSObject> complete) {
+        PhoneLocationFix sample = new PhoneLocationFix(MAIN, (fix, error) -> {
+            if (fix == null) {
+                complete.accept(PhoneActions.unavailable(error));
+                return;
+            }
+            JSObject result = new JSObject().put("status", "location").put("latitude", fix.getLatitude())
+                .put("longitude", fix.getLongitude());
+            if (fix.hasAccuracy()) result.put("accuracyMeters", (double) fix.getAccuracy());
+            complete.accept(result);
+        });
+        LocationManager manager = app.getSystemService(LocationManager.class);
+        try {
+            if (manager != null) sample.start(manager, 15_000);
+            else complete.accept(AssistantCallLocation.unavailable());
+        } catch (SecurityException unavailable) {
+            sample.cancel();
+            complete.accept(AssistantCallLocation.unavailable());
+        }
+        return sample::cancel;
     }
 
     private void localContext(JSONObject frame) throws JSONException {
@@ -403,7 +454,7 @@ final class AssistantVoice {
         if (!PhoneAction.validId(id)) return;
         String kind = frame.getJSONObject("action").optString("kind");
         if ("location".equals(kind)) {
-            if (live == null || !allowsLocation() || placeFix != null) {
+            if (live == null || !allowsLocation(app) || placeFix != null) {
                 replyLocation(id, null);
                 return;
             }
@@ -415,14 +466,14 @@ final class AssistantVoice {
             return;
         }
         if (!"local_context".equals(kind)) return;
-        if (allowsLocation()) locality.get(result -> replyLocalContext(id, result));
+        if (allowsLocation(app)) locality.get(result -> replyLocalContext(id, result));
         else replyLocalContext(id, null);
     }
 
     private void replyLocation(String id, android.location.Location fix) {
         if (current != this) return;
         try {
-            JSONObject result = fix != null && allowsLocation()
+            JSONObject result = fix != null && allowsLocation(app)
                 ? new JSONObject().put("status","location").put("latitude",fix.getLatitude())
                     .put("longitude",fix.getLongitude())
                 : PhoneActions.unavailable("Phone location unavailable.");
@@ -437,7 +488,7 @@ final class AssistantVoice {
         try {
             JSONObject motion = unlocked(app) ? CallMotion.currentSnapshot(app) : null;
             boolean resolved = location != null && "local_context".equals(location.optString("status"))
-                && allowsLocation();
+                && allowsLocation(app);
             JSONObject result;
             if (resolved) result = new JSONObject(location.toString());
             else if (motion != null) result = new JSONObject().put("status", "local_context");

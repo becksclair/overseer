@@ -8,7 +8,7 @@ const deliveryId = crypto.randomUUID();
 const revision = 1;
 const response = { trust: "untrusted" as const, text: "", durationMs: 0, isError: false };
 const layout: ApparitionLayout = { id, revision, items: [{ id: "one", bounds: [10, 20, 30, 40] }] };
-function setup() {
+function setup(beforeWrite?: () => Promise<void>) {
   let live = true;
   const calls: unknown[] = [];
   const host = new VoiceScenes(
@@ -31,7 +31,9 @@ function setup() {
           },
         };
       },
-      async callTool(server, name, args) {
+      async callTool(server, name, args, options) {
+        if (beforeWrite) await beforeWrite();
+        options?.signal?.throwIfAborted();
         calls.push([server, name, args]);
         return { ...response, data: { id, revision, receiverId, deliveryId, status: "queued" } };
       },
@@ -185,5 +187,52 @@ test("opening a new surface interrupts an outstanding request without replay", a
   await host.receive({ type: "open" }, allow);
   expect(await pending).toContain("No fresh");
   expect(await host.receive({ type: "poll" }, allow)).toEqual({ idle: true });
+  expect(calls).toEqual([]);
+});
+
+test("a new gesture fences a show whose authenticated read has not settled", async () => {
+  const { host } = setup();
+  await host.receive({ type: "open" }, allow);
+  const showing = host.control({ id, revision, command: "show" }, allow).catch(() => "expired");
+  await host.receive({ type: "open" }, allow);
+  await Bun.sleep(0);
+  const result = await host.receive({ type: "poll" }, allow);
+  await host.receive({ type: "dismiss", id }, allow);
+  await showing;
+  expect(result).toEqual({ idle: true });
+});
+
+test("multiple visible scenes remain ambiguous regardless of heartbeat order", () => {
+  const { host } = setup();
+  const other = { ...layout, id: crypto.randomUUID() };
+  host.observe(layout);
+  host.observe(other);
+  host.observe(layout);
+  host.speechStarted();
+  host.observe({ ...other, items: [] });
+  expect(host.context()).toContain(other.id);
+  expect(host.context()).toContain("multiple");
+  host.speechStarted();
+  expect(host.context()).not.toContain(other.id);
+});
+
+test("an offer waiting for its connection cannot run after another gesture", async () => {
+  const wait = Promise.withResolvers<void>();
+  const { host, calls } = setup(() => wait.promise);
+  const surface = crypto.randomUUID();
+  await host.receive({ type: "open" }, allow, undefined, surface);
+  const shown = host.control({ id, revision, command: "show" }, allow);
+  await Bun.sleep(0);
+  await host.receive({ type: "layout", layout }, allow, undefined, surface);
+  await shown;
+  const offer = host.receive(
+    { type: "offer", id, revision, receiverId },
+    allow,
+    undefined,
+    surface,
+  );
+  await host.receive({ type: "open" }, allow, undefined, crypto.randomUUID());
+  wait.resolve();
+  await expect(offer).rejects.toThrow();
   expect(calls).toEqual([]);
 });

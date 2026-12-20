@@ -8,7 +8,6 @@ import livekit.org.webrtc.audio.JavaAudioDeviceModule;
 import org.json.JSONException;
 import org.json.JSONObject;
 
-/** The assistant's audio-only GPT-Live peer is independent of the Capacitor bridge. */
 final class AssistantVoicePeer extends OpenAiRtcPeer {
     private final AssistantVoice owner;
 

@@ -3781,6 +3781,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const endingRegister = wasOwnerStandardCall
       ? (currentRegister ?? connection.lastKnownRegister)
       : undefined;
+    connection.scenes?.reset();
+    connection.scenes = undefined;
     connection.state = "closed";
     connection.closedAtMs = Date.now();
     desktopAccess?.endCall(sessionId, connection.connectionEpoch);
@@ -8282,6 +8284,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           )
             closeOpenAiConnection(session.sessionId, connection, false, session.connectionEpoch);
           else if (connection) {
+            if (connection.connectionEpoch !== session.connectionEpoch) {
+              connection.scenes?.reset();
+              connection.scenes = undefined;
+            }
             connection.connectionEpoch = session.connectionEpoch;
             const analysisStillActive =
               sessionTrustTier(session.sessionId) === "owner" &&

@@ -25,7 +25,6 @@ import okhttp3.OkHttpClient;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-/** One transient view of an active call. Never carry a pending write across a reconnect. */
 final class AssistantScenes {
     private static final String BIFROST = "dev.bex.skybifrost";
     private static final String HOST = BuildConfig.DEBUG ? BIFROST + ".scenelab.voice" : BIFROST;
@@ -38,6 +37,7 @@ final class AssistantScenes {
     private final Context app;
     private final AssistantVoice.Binding call;
     private final String ticket;
+    private final String surfaceId = UUID.randomUUID().toString();
     private OverseerVoiceInteractionSession session;
     private AssistantPanel panel;
     private String id, receiver, delivery;
@@ -96,7 +96,7 @@ final class AssistantScenes {
     private void post(JSObject event, Consumer<JSONObject> reply) {
         if (!active()) { stop(); return; }
         JSObject request = new JSObject().put("sessionId", call.sessionId()).put("epoch", call.epoch())
-            .put("callId", call.callId()).put("event", event);
+            .put("callId", call.callId()).put("surfaceId", surfaceId).put("event", event);
         IO.execute(() -> {
             if (stopped || !active()) return;
             try {
@@ -126,6 +126,10 @@ final class AssistantScenes {
             } else if (response.has("command") && response.optString("id").equals(id)) {
                 if ("leave".equals(response.optString("command"))) {
                     dismiss();
+                    return;
+                }
+                if (attaching) {
+                    MAIN.postDelayed(this::poll, 800);
                     return;
                 }
                 moveId = response.optString("requestId", null);
@@ -253,7 +257,7 @@ final class AssistantScenes {
         Intent prepare = new Intent(BIFROST + ".PREPARE_SCENE")
             .setClassName(HOST, "sky.bifrost.tv.PrepareSceneActivity")
             .putExtra("sceneId", id).putExtra("revision", revision).putExtra("reply", frameworkReceiver(reply));
-        if (AssistantScreenPlugin.state.expectsCapture(ticket, SystemClock.elapsedRealtime())
+        if (AssistantScreenPlugin.state.mayPlace(ticket, SystemClock.elapsedRealtime())
                 && AssistantScreenPlugin.mayCapture(app)) prepare.putExtra("avoid", panel.avoid());
         try {
             MAIN.postDelayed(timeout, 12_000);
