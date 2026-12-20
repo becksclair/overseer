@@ -551,7 +551,7 @@ export const DEFAULT_TIMING = {
   assistantTurnGapMs: 1_500,
   /** How long to wait for a delegation before judging a turn ourselves. */
   missedDelegationMs: 2_500,
-  /** How long a delegation waits for its words before the last user turn is used. */
+  /** How long a delegation waits for speech before checking recent speech. */
   orphanDelegationMs: 3_000,
   /** Delays between "still working" updates while work runs; none after the last. */
   workingNudgeMs: [9_000, 20_000, 30_000] as readonly number[],
@@ -1023,6 +1023,7 @@ type ActiveCall = {
   asked?: string;
   /** Finished user turns that no delegation has claimed yet, oldest first. `settle` ends their routing. */
   unclaimed?: Array<{ request: Request; timer: Timer; settle(): void; recover(): void }>;
+  lateRequest?: Request;
   /** A delegation whose words have not arrived yet. */
   orphan?: {
     delegationId: string;
@@ -1150,6 +1151,24 @@ const developerMessage = (text: string) => ({
   role: "developer",
   content: [{ type: "input_text", text }],
 });
+
+export function formatLiveDialogueHistory(
+  dialogue: readonly Pick<DialogueTurn, "role" | "text" | "visual" | "analysis">[],
+  locale: VoiceLocale,
+): string | undefined {
+  const turns = dialogue
+    .filter(
+      ({ visual, analysis, text }) => !visual && !analysis && text !== "[REDACTED_PASSPHRASE]",
+    )
+    .map(({ role, text }) => ({ role, text }));
+  if (!turns.length) return;
+  return `${openAiPrompts(locale).dialogueHistory}\n${JSON.stringify(turns)}`;
+}
+
+function historyInput(history: string | undefined, earlierCall?: string) {
+  return history ? [developerMessage(earlierCall ? `${earlierCall} ${history}` : history)] : [];
+}
+
 const pickGreeting = (styles: readonly string[], random = Math.random) =>
   styles[Math.floor(random() * styles.length)]!;
 
@@ -1486,14 +1505,10 @@ export function buildOpenAiLiveSessionConfig(
       )}`
     : input.persona.effectiveLiveInstructions;
   const sessionInput: Array<Record<string, unknown>> = [
-    ...(dialogue.length > 0 && !reconnected
-      ? [developerMessage(prompts.earlierCallNote(input.priorDialogueAgeMs))]
-      : []),
-    ...dialogue.map(({ role, text }) => ({
-      type: "message",
-      role,
-      content: [{ type: role === "user" ? "input_text" : "output_text", text }],
-    })),
+    ...historyInput(
+      formatLiveDialogueHistory(dialogue, locale),
+      !reconnected ? prompts.earlierCallNote(input.priorDialogueAgeMs) : undefined,
+    ),
     developerMessage(
       deviceNote +
         (reconnected
@@ -1859,6 +1874,7 @@ export class OpenAiLiveGateway {
       dialogue.length && effectiveCallDevice
         ? prompts.currentCallDeviceNote(JSON.stringify(effectiveCallDevice))
         : "";
+    const history = formatLiveDialogueHistory(dialogue, locale);
     let instructions: string;
     let sessionInput: Array<Record<string, unknown>>;
     if (swapMode === "enter") {
@@ -1881,11 +1897,7 @@ export class OpenAiLiveGateway {
       if (handoff) exitSections.push(prompts.analysisMode.recallAvailable);
       instructions = exitSections.join("\n\n");
       sessionInput = [
-        ...dialogue.map(({ role, text }) => ({
-          type: "message",
-          role,
-          content: [{ type: role === "user" ? "input_text" : "output_text", text }],
-        })),
+        ...historyInput(history),
         developerMessage(deviceNote + prompts.analysisMode.silentResumeNote),
       ];
     } else {
@@ -1895,14 +1907,10 @@ export class OpenAiLiveGateway {
           )}`
         : input.persona.effectiveLiveInstructions;
       sessionInput = [
-        ...(dialogue.length > 0 && !reconnected
-          ? [developerMessage(prompts.earlierCallNote(input.priorDialogueAgeMs))]
-          : []),
-        ...dialogue.map(({ role, text }) => ({
-          type: "message",
-          role,
-          content: [{ type: role === "user" ? "input_text" : "output_text", text }],
-        })),
+        ...historyInput(
+          history,
+          !reconnected ? prompts.earlierCallNote(input.priorDialogueAgeMs) : undefined,
+        ),
         developerMessage(
           deviceNote +
             (reconnected
@@ -2160,9 +2168,6 @@ export class OpenAiLiveGateway {
           call.muteController.requestMute(true, () => false);
         }
         if (exitCapabilitiesNote) call.lastCapabilitiesNote = exitCapabilitiesNote;
-        for (const entry of dialogue) {
-          if (entry.role === "user") call.claimed.add(entry);
-        }
       }
       const publish = input.onOrdinaryDialogue;
       if (
@@ -2301,7 +2306,7 @@ export class OpenAiLiveGateway {
             ? JSON.stringify(effectiveTasks.map(snapshotTaskSummary))
             : undefined,
           deviceNote,
-          dialogue.length ? JSON.stringify({ recentDialogue: dialogue }) : undefined,
+          history,
           input.isMediaReconnect || reconnected ? prompts.reconnectGreeting : input.greetingHint,
         ]
           .filter(Boolean)
@@ -3488,8 +3493,9 @@ export class OpenAiLiveGateway {
       ratio !== undefined &&
       ratio < previousRatio * 0.6 &&
       previousRatio - ratio >= 0.05;
-    if ((compaction || contextDropped) && (call.capabilitiesTracked || this.isVideoActive(call))) {
-      this.syncCapabilities(call, true);
+    if (compaction || contextDropped) {
+      call.lateRequest = undefined;
+      if (call.capabilitiesTracked || this.isVideoActive(call)) this.syncCapabilities(call, true);
     }
     if (!compaction) return;
     // Appended instructions survive a compaction; thinking and commentary may not, and the
@@ -3535,7 +3541,10 @@ export class OpenAiLiveGateway {
   private setStandby(call: ActiveCall, standby: boolean, eventId: unknown): void {
     if (call.standby === standby) return;
     call.standby = standby;
-    if (standby) call.lastAddressOnly = undefined;
+    if (standby) {
+      call.lastAddressOnly = undefined;
+      call.lateRequest = undefined;
+    }
     this.diagnose(call, "call.standby", { standby });
     if (!standby) call.lastTranscriptAt = Date.now();
     this.scheduleIdleNudge(call);
@@ -4663,7 +4672,9 @@ export class OpenAiLiveGateway {
         this.emitHangupCall(call, finished, turn.delegationId);
         return;
       }
-      const routed = this.route(call, { turn: finished, context }, turn.delegationId, turn.folded);
+      const request = { turn: finished, context };
+      call.lateRequest = turn.delegationId ? undefined : request;
+      const routed = this.route(call, request, turn.delegationId, turn.folded);
       if (
         this.opts.onMemoryRecall &&
         !call.analysis &&
@@ -4839,6 +4850,7 @@ export class OpenAiLiveGateway {
       return this.tell(call, delegationId, openAiPrompts(call.locale).desktopRetired);
     // Its words have not been transcribed yet, or were already used by an earlier delegation.
     if (call.orphan) this.clearOrphan(call);
+    const delegatedAt = Date.now();
     const orphan = {
       delegationId,
       analysis: call.analysis === true,
@@ -4865,8 +4877,7 @@ export class OpenAiLiveGateway {
         ) {
           return this.tell(call, delegationId, openAiPrompts(call.locale).notWork);
         }
-        const index = call.dialogue.findLastIndex((turn) => turn.role === "user");
-        const turn = call.dialogue[index];
+        const turn = call.dialogue.findLast((entry) => entry.role === "user");
         const recencyWindowMs = this.timing.missedDelegationMs + this.timing.orphanDelegationMs;
         const turnRecentlyFinished =
           turn !== undefined &&
@@ -4943,14 +4954,6 @@ export class OpenAiLiveGateway {
           const held = call.heldBack.get(turn);
           if (held) return this.tell(call, delegationId, held);
         }
-        if (this.isExternalPhone(call)) {
-          if (turn && call.claimed.has(turn) && call.work && index === call.dialogue.length - 1) {
-            return this.fold(call, delegationId);
-          }
-          if (turn) call.claimed.add(turn);
-          void this.dispatchPhoneCallDelegation(call, delegationId, turn?.text);
-          return;
-        }
         if (!turn)
           return this.tell(call, delegationId, openAiPrompts(call.locale).noRequestCameThrough);
         const visual = call.visualTurns.get(turn);
@@ -4988,13 +4991,15 @@ export class OpenAiLiveGateway {
           return;
         }
         if (call.claimed.has(turn)) return this.fold(call, delegationId);
-        // A replayed dialogue tail has no live caller turn to authorize desktop work.
-        if (this.desktopMode(call) && !turn.provisionalVisual)
-          return this.tell(call, delegationId, openAiPrompts(call.locale).notWork);
-        const context = call.dialogue
-          .slice(Math.max(0, index - 6), index)
-          .filter((entry) => !entry.visual);
-        void this.route(call, { turn, context }, delegationId);
+        const request = call.lateRequest;
+        if (
+          request?.turn !== turn ||
+          turn.finishedAt === undefined ||
+          delegatedAt - turn.finishedAt > recencyWindowMs ||
+          (this.desktopMode(call) && !turn.provisionalVisual)
+        )
+          return this.tell(call, delegationId, openAiPrompts(call.locale).noFreshRequest);
+        void this.route(call, request, delegationId);
       }, this.timing.orphanDelegationMs),
     };
     call.orphan = orphan;
@@ -5505,8 +5510,9 @@ export class OpenAiLiveGateway {
           inspection.desktopActive || this.opts.activeTask?.(call.voiceSessionId) !== undefined;
         if (running || inspection.desktopMode === "on") {
           if (this.routeScreenIntent(call, request.turn, intent, delegationId, folded)) return;
-          // A native handoff alone must never turn conversation into a desktop steer.
-          if (inspection.desktopMode && delegationId && intent === "none") {
+          if (intent === "none" && !delegationId && call.lateRequest === request)
+            call.lateRequest = undefined;
+          if (delegationId && intent === "none") {
             this.recordRoute(request.turn, "NOT_WORK", "withheld");
             call.heldBack.set(request.turn, openAiPrompts(call.locale).notWork);
             for (const id of [delegationId, ...folded])
@@ -7581,6 +7587,7 @@ export class OpenAiLiveGateway {
       call.reply?.sink?.({ type: "status", status: "swapped" });
       call.reply = undefined;
       delete call.onStored;
+      call.lateRequest = undefined;
       call.analysis = true;
       if (!already) {
         call.preAnalysisRegister = call.register.current;

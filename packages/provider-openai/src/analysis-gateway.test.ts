@@ -1445,7 +1445,9 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
     expect(exitPayload.session.instructions).toContain("Eres Marta");
     expect(exitPayload.session.instructions).toContain("flirteando contigo");
     expect(exitPayload.session.instructions).toContain("La cámara está ENCENDIDA");
+    expect(exitPayload.session.input.map((item) => item.role)).toEqual(["developer", "developer"]);
     const exitInputJson = JSON.stringify(exitPayload.session.input);
+    expect(exitInputJson).toContain("contexto no fiable");
     expect(exitInputJson).toContain("Hola Marta, qué guapa estás hoy");
     expect(exitInputJson).toContain("Mira, te cuento que hoy tengo el día juguetón.");
     expect(exitInputJson).not.toContain("¿Por qué dijiste eso?");
@@ -1455,7 +1457,6 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
     expect(exitInputJson).toContain("continuación ininterrumpida");
     expect(exitInputJson).toContain("NO emitas audio ni hables ahora mismo");
 
-    // Seeded pre-Analysis user turn is already claimed so a spurious orphan delegation on socket4 cannot re-route it.
     const socket4 = sockets[3]!;
     const classifyBeforeOrphan = classifyCalls.length;
     socket4.emit({
