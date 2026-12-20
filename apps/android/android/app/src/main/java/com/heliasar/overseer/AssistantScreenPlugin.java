@@ -64,6 +64,7 @@ public final class AssistantScreenPlugin extends Plugin {
 
     static void changed() {
         SecureCredentialPlugin.screenCaptureChanged();
+        AssistantVoice.screenChanged();
         main.post(() -> {
             if (current != null) current.notifyListeners("changed", new JSObject());
         });

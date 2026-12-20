@@ -5,7 +5,10 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.ServiceInfo;
 import android.net.Uri;
 import android.os.Build;
@@ -17,12 +20,19 @@ import android.os.IBinder;
  */
 public final class VoiceCallService extends Service {
     static final String END = "com.heliasar.overseer.END_VOICE";
+    static final String ASSISTANT_START = "com.heliasar.overseer.START_ASSISTANT_VOICE";
     static final String STOP_CAMERA = "com.heliasar.overseer.STOP_CAMERA";
     private static final String CHANNEL = "active_voice";
     private static final int NOTIFICATION = 14;
 
     private String activeCallId;
     private boolean cameraActive;
+    private boolean watchingScreen;
+    private final BroadcastReceiver screen = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            if (Intent.ACTION_SCREEN_OFF.equals(intent.getAction())) AssistantVoice.screenOff();
+        }
+    };
 
     @Override public IBinder onBind(Intent intent) { return null; }
 
@@ -30,21 +40,29 @@ public final class VoiceCallService extends Service {
         String id = intent == null ? null : intent.getStringExtra("callId");
         String action = intent == null ? null : intent.getAction();
         if (END.equals(action)) {
-            LiveCameraPlugin.stopFromSystem("call_ended");
-            CallAudioPlugin.endFromSystem(this, id);
+            if (!AssistantVoice.endFromSystem(this, id)) CallAudioPlugin.endFromSystem(this, id);
         } else if (STOP_CAMERA.equals(action)) {
-            LiveCameraPlugin.stopFromSystem("notification");
+            if (activeCallId != null && activeCallId.equals(id))
+                LiveCameraPlugin.stopFromSystem("notification");
+        } else if (ASSISTANT_START.equals(action)) {
+            AssistantVoice.serviceStarted(this, id);
         } else {
             CallAudioPlugin.serviceStarted(this, id);
         }
-        if (!CallAudioPlugin.owns(this)) stopSelf(startId);
+        if (!CallAudioPlugin.owns(this) && !AssistantVoice.owns(this)) stopSelf(startId);
         return START_NOT_STICKY;
     }
 
     void promote(String id) {
         activeCallId = id;
         cameraActive = false;
-        updateForeground(false);
+        updateForeground(false, true);
+        if (!watchingScreen) {
+            IntentFilter filter = new IntentFilter(Intent.ACTION_SCREEN_OFF);
+            if (Build.VERSION.SDK_INT >= 33) registerReceiver(screen, filter, Context.RECEIVER_NOT_EXPORTED);
+            else registerReceiver(screen, filter);
+            watchingScreen = true;
+        }
     }
 
     void setCameraActive(boolean active) {
@@ -54,15 +72,15 @@ public final class VoiceCallService extends Service {
         }
         if (cameraActive == active) return;
         if (active) {
-            updateForeground(true);
+            updateForeground(true, false);
             cameraActive = true;
         } else {
             cameraActive = false;
-            updateForeground(false);
+            updateForeground(false, false);
         }
     }
 
-    private void updateForeground(boolean withCamera) {
+    private void updateForeground(boolean withCamera, boolean starting) {
         String id = activeCallId;
         if (id == null) return;
         NotificationManager manager = getSystemService(NotificationManager.class);
@@ -76,8 +94,7 @@ public final class VoiceCallService extends Service {
             builder = new Notification.Builder(this);
         }
         int immutable = PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT;
-        Intent open = new Intent(this, MainActivity.class)
-            .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        boolean assistant = AssistantVoice.owns(this);
         Intent end = new Intent(this, VoiceCallService.class).setAction(END)
             .setData(Uri.fromParts("overseer-call", id, null)).putExtra("callId", id);
         builder
@@ -86,12 +103,16 @@ public final class VoiceCallService extends Service {
             .setContentText(
                 withCamera
                     ? "Live camera is active. Tap to return or turn off camera."
-                    : "Tap to return to your conversation"
+                    : assistant ? "Assistant voice is active" : "Tap to return to your conversation"
             )
-            .setContentIntent(PendingIntent.getActivity(this, 0, open, immutable))
             .setCategory(Notification.CATEGORY_CALL)
             .setOnlyAlertOnce(true)
             .setOngoing(true);
+        if (!assistant) {
+            Intent open = new Intent(this, MainActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            builder.setContentIntent(PendingIntent.getActivity(this, 0, open, immutable));
+        }
         if (withCamera) {
             Intent stopCamera = new Intent(this, VoiceCallService.class).setAction(STOP_CAMERA)
                 .setData(Uri.fromParts("overseer-camera", id, null)).putExtra("callId", id);
@@ -116,7 +137,7 @@ public final class VoiceCallService extends Service {
                 startForeground(NOTIFICATION, notification);
             }
         } catch (RuntimeException error) {
-            if (withCamera) throw error;
+            if (withCamera || starting) throw error;
             // Demoting from camera+mic back to mic-only while backgrounded/locked on Android 14+
             // can throw ForegroundServiceStartNotAllowedException/SecurityException; refresh the
             // ongoing notification without breaking camera teardown.
@@ -129,15 +150,18 @@ public final class VoiceCallService extends Service {
     }
 
     @Override public void onTaskRemoved(Intent intent) {
+        if (AssistantVoice.owns(this)) return;
         LiveCameraPlugin.stopFromSystem("task_removed");
         CallAudioPlugin.serviceLost(this);
         stopSelf();
     }
 
     @Override public void onDestroy() {
+        if (watchingScreen) unregisterReceiver(screen);
         cameraActive = false;
         LiveCameraPlugin.stopFromSystem("service_destroyed");
         CallAudioPlugin.serviceLost(this);
+        AssistantVoice.serviceLost(this);
         super.onDestroy();
     }
 }

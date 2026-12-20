@@ -598,6 +598,7 @@ export type LiveGatewayOptions = {
   onVisualQuestion?: (question: VisualQuestion) => void | Promise<void>;
   /** Only the foreground Brain on a local Mac call can opt in. */
   desktopMode?: (voiceSessionId: string, providerSessionId: string) => DesktopMode | undefined;
+  onSceneSpeechStarted?: (event: SessionIds) => void;
   onDesktopSpeech?: (event: SessionIds & { phase: DesktopPhase; turnId?: string }) => void;
   /** A finished turn with Computer Use on is about to be judged, and no Mac request is open. */
   onDesktopJudging?: (event: SessionIds & { turnId: string }) => void;
@@ -3347,6 +3348,10 @@ export class OpenAiLiveGateway {
     }
     call.ordinary?.observe(event.error ? "error" : event.type, event.client_event_id);
     if (event.type === "session.input_audio.speech_started") {
+      this.opts.onSceneSpeechStarted?.({
+        voiceSessionId: call.voiceSessionId,
+        providerSessionId: call.providerSessionId,
+      });
       call.userSpeechStopped = false;
       if (call.analysis && call.activeSpokenAnalysisReadout) {
         const spoken = call.activeSpokenAnalysisReadout;

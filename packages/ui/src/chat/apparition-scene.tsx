@@ -88,6 +88,56 @@ function ApparitionScene({ id, request }: { id: string; request: RequestScene })
     };
   }, [visible, pending, closed, id, request]);
 
+  useEffect(() => {
+    const node = root.current;
+    if (!node || !visible || closed || !snapshot) return;
+    const { revision, scene } = snapshot;
+    const report = (clear = false) => {
+      const items = clear
+        ? []
+        : Array.from(node.querySelectorAll<HTMLElement>("[data-scene-item]")).flatMap((element) => {
+            const rect = element.getBoundingClientRect();
+            const bounds: [number, number, number, number] = [
+              Math.round(Math.max(0, rect.left)),
+              Math.round(Math.max(0, rect.top)),
+              Math.round(Math.min(innerWidth, rect.right)),
+              Math.round(Math.min(innerHeight, rect.bottom)),
+            ];
+            if (
+              bounds[0] >= bounds[2] ||
+              bounds[1] >= bounds[3] ||
+              !element.contains(
+                document.elementFromPoint((bounds[0] + bounds[2]) / 2, (bounds[1] + bounds[3]) / 2),
+              )
+            )
+              return [];
+            return [{ id: element.dataset.sceneItem!, bounds }];
+          });
+      void request({ type: "layout", id, revision, selected: scene.selected, items }).catch(
+        () => {},
+      );
+    };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const schedule = () => {
+      timer ??= setTimeout(() => {
+        timer = undefined;
+        report();
+      }, 100);
+    };
+    const observer = new ResizeObserver(schedule);
+    observer.observe(node);
+    window.addEventListener("scroll", schedule, true);
+    const heartbeat = setInterval(schedule, 2000);
+    schedule();
+    return () => {
+      clearInterval(heartbeat);
+      clearTimeout(timer);
+      observer.disconnect();
+      window.removeEventListener("scroll", schedule, true);
+      report(true);
+    };
+  }, [snapshot, visible, closed, id, request]);
+
   const disabled = status !== "ready";
   async function interact(itemId: string, actionId?: string) {
     if (disabled || !snapshot || interaction.current) return;
@@ -134,6 +184,7 @@ function ApparitionScene({ id, request }: { id: string; request: RequestScene })
             <button
               type="button"
               key={item.id}
+              data-scene-item={item.id}
               aria-pressed={selected === item}
               disabled={disabled}
               onClick={() => void interact(item.id)}

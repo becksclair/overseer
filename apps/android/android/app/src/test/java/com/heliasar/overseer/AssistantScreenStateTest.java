@@ -52,6 +52,26 @@ public class AssistantScreenStateTest {
         assertNull(state.take(id, 60_002));
     }
 
+    @Test public void oneTurnTextDoesNotExtendOrRevokeCurrentPlacement() {
+        var state = new AssistantScreenState();
+        String id = state.begin(true, 1000);
+        assertTrue(state.claimLaunch(id, 1001));
+        assertTrue(state.accept(id, 1002));
+        state.stage(id, "Reader", "text", 1003);
+        assertTrue(state.consumeText(id));
+        assertNull(state.take(id, 1004));
+        assertNull(state.metadata(1004));
+        assertTrue(state.mayPlace(id, 1004));
+        assertFalse(state.mayPlace("old", 1004));
+        assertFalse(state.mayPlace(id, 1000 + AssistantScreenState.TTL_MS));
+        id = state.begin(true, 100000);
+        assertTrue(state.consumeText(id));
+        assertTrue(state.clear(id));
+        assertFalse(state.mayPlace(id, 100001));
+        id = state.begin(false, 100002);
+        assertFalse(state.mayPlace(id, 100003));
+    }
+
     @Test public void launchTicketExpiresBeforeWebViewCaptureDeadline() {
         var state = new AssistantScreenState();
         String id = state.begin(true, 0);

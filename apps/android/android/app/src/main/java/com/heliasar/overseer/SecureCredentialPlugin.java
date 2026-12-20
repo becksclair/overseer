@@ -121,6 +121,7 @@ public class SecureCredentialPlugin extends Plugin {
     private Network defaultNetwork;
     private ControlResume resume;
     private String screenCaptureId;
+    private boolean assistantOwnsCapture;
     private boolean screenOffered;
     private Request controlRequest;
     private Runnable retry;
@@ -1945,6 +1946,23 @@ public class SecureCredentialPlugin extends Plugin {
             && target.ready && target.epoch == epoch;
     }
 
+    private synchronized boolean currentAssistantLocation(WebSocket socket, long generation, ControlResume target,
+                                                          AssistantVoice.Binding binding, DeviceConfig device) {
+        if (current != this || !currentPhoneAction(socket, generation, target, binding.epoch()) ||
+            !ownsMedia(binding.sessionId(), binding.epoch(), binding.callId())) return false;
+        try {
+            return device.equals(config()) && matchesAssistantControlEnrollment(socket.request(), device);
+        } catch (Exception unavailable) {
+            return false;
+        }
+    }
+
+    static boolean matchesAssistantControlEnrollment(Request request, DeviceConfig device) {
+        return request.url().equals(HttpUrl.get(endpoint(device, "/v1/control")))
+            && ("android:" + device.deviceId()).equals(request.header("X-Client-Id"))
+            && ("Bearer " + device.credential()).equals(request.header("Authorization"));
+    }
+
     private void handlePhoneAction(WebSocket socket, long generation, ControlResume target, JSONObject frame) {
         int epoch = frame.optInt("connectionEpoch", -1);
         if (!target.sessionId.equals(frame.optString("sessionId")) || !currentPhoneAction(socket, generation, target, epoch)) return;
@@ -1961,6 +1979,13 @@ public class SecureCredentialPlugin extends Plugin {
             MainActivity activity = (MainActivity) getActivity();
             activity.runOnUiThread(() -> {
                 synchronized (this) {
+                    if (!currentPhoneAction(socket, generation, target, epoch)) return;
+                    if ("location".equals(action.kind()) && target.voiceCallId != null) {
+                        var binding = new AssistantVoice.Binding(target.sessionId, epoch, target.voiceCallId);
+                        if (AssistantVoice.warmLocation(binding, action,
+                            device -> currentAssistantLocation(socket, generation, target, binding, device),
+                            reply)) return;
+                    }
                     activity.phoneActions.run(target.sessionId, target.voiceCallId, action,
                         () -> currentPhoneAction(socket, generation, target, epoch), reply);
                 }
@@ -2022,11 +2047,27 @@ public class SecureCredentialPlugin extends Plugin {
                                 handlePhoneAction(socket, generation, target, value);
                                 return;
                             }
+                            if (assistantOwnsCapture && "android.screen.read".equals(type)
+                                && target.sessionId.equals(value.optString("sessionId"))
+                                && value.optInt("connectionEpoch") == target.epoch
+                                && value.optString("captureId").equals(screenCaptureId)
+                                && !value.optString("requestId").isEmpty() && assistantBinding() != null) {
+                                String capture = AssistantScreenPlugin.takeText(getContext(), screenCaptureId);
+                                if (capture == null || !socket.send(assistantFrame("android.screen.result")
+                                    .put("requestId", value.getString("requestId")).put("text", capture).toString()))
+                                    withdrawScreen();
+                                return;
+                            }
                             if ("android.screen.consumed".equals(type) && target.sessionId.equals(value.optString("sessionId"))
                                 && value.optInt("connectionEpoch") == target.epoch
                                 && value.optString("captureId").equals(screenCaptureId)) {
                                 screenOffered = false;
-                                withdrawScreen();
+                                if (assistantOwnsCapture) {
+                                    String consumed = screenCaptureId;
+                                    screenCaptureId = null;
+                                    assistantOwnsCapture = false;
+                                    if (AssistantScreenPlugin.state.consumeText(consumed)) AssistantScreenPlugin.changed();
+                                } else withdrawScreen();
                             }
                             if ("session".equals(type) && target.session(value.optString("sessionId"),
                                 value.optString("owner"), value.optString("provider"), value.optInt("connectionEpoch"))) {
@@ -2103,6 +2144,29 @@ public class SecureCredentialPlugin extends Plugin {
         }
     }
 
+    static AssistantVoice.Binding assistantBinding() {
+        SecureCredentialPlugin plugin = current;
+        if (plugin == null) return null;
+        synchronized (plugin) {
+            ControlResume session = plugin.resume;
+            if (session == null || session.voiceCallId == null || plugin.controlSocket == null ||
+                !plugin.ownsMedia(session.sessionId, session.epoch, session.voiceCallId)) return null;
+            return new AssistantVoice.Binding(session.sessionId, session.epoch, session.voiceCallId);
+        }
+    }
+
+    static void assistantCapture(String ticket) {
+        SecureCredentialPlugin plugin = current;
+        if (plugin == null) return;
+        synchronized (plugin) {
+            if (plugin != current || assistantBinding() == null) return;
+            plugin.withdrawScreen();
+            plugin.screenCaptureId = ticket;
+            plugin.assistantOwnsCapture = true;
+        }
+        AssistantScreenPlugin.changed();
+    }
+
     static void screenCaptureChanged() {
         SecureCredentialPlugin plugin = current;
         if (plugin == null) return;
@@ -2110,7 +2174,17 @@ public class SecureCredentialPlugin extends Plugin {
             if (plugin.screenCaptureId != null &&
                 !AssistantScreenPlugin.state.expectsCapture(plugin.screenCaptureId, SystemClock.elapsedRealtime()))
                 plugin.withdrawScreen();
+            if (plugin.assistantOwnsCapture && !plugin.screenOffered && assistantBinding() != null) {
+                var metadata = AssistantScreenPlugin.state.metadata(SystemClock.elapsedRealtime());
+                if (metadata != null && metadata.id().equals(plugin.screenCaptureId))
+                    plugin.screenOffered = plugin.controlSocket.send(plugin.assistantFrame("android.screen.offer").toString());
+            }
         }
+    }
+
+    private JSObject assistantFrame(String type) {
+        return new JSObject().put("type", type).put("sessionId", resume.sessionId)
+            .put("connectionEpoch", resume.epoch).put("captureId", screenCaptureId);
     }
 
     // Revocation, native hangup or socket loss can precede renderer callbacks. Called under the lock.
@@ -2118,6 +2192,7 @@ public class SecureCredentialPlugin extends Plugin {
         String id = screenCaptureId;
         if (id == null) return;
         screenCaptureId = null;
+        assistantOwnsCapture = false;
         if (screenOffered && controlSocket != null && resume != null && resume.ready) {
             JSObject clear = new JSObject().put("type", "android.screen.clear").put("sessionId", resume.sessionId)
                 .put("connectionEpoch", resume.epoch).put("captureId", id);

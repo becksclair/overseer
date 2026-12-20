@@ -8,6 +8,7 @@ import android.net.Uri;
 import android.view.View;
 import java.net.URI;
 import java.util.Locale;
+import java.util.ArrayList;
 import java.util.regex.Pattern;
 
 /** Reads only visible text and a web origin. Never reads app extras, intent data, or field values. */
@@ -20,12 +21,22 @@ final class AssistantScreenText {
     private int bytes;
     private final StringBuilder output = new StringBuilder();
 
+    private final ArrayList<Rect> controls = new ArrayList<>();
+
     static String read(AssistStructure structure, AssistContent content) {
+        return read(structure, content, new ArrayList<>());
+    }
+
+    static String read(AssistStructure structure, AssistContent content, ArrayList<Rect> avoid) {
         // There is no public window-focus flag. A dialog (including a secure one) may cover its host.
         if (structure == null || structure.getWindowNodeCount() != 1) return null;
         var window = structure.getWindowNodeAt(0);
         var reader = new AssistantScreenText();
         reader.visit(window.getRootViewNode(), 0, 0, new Rect(0, 0, window.getWidth(), window.getHeight()));
+        for (Rect rect : reader.controls) {
+            rect.offset(window.getLeft(), window.getTop());
+            avoid.add(rect);
+        }
         if (reader.output.length() == 0) return null;
         Uri uri = content == null ? null : content.getWebUri();
         String origin = uri == null ? null : safeOrigin(uri.toString());
@@ -61,6 +72,8 @@ final class AssistantScreenText {
         int top = parentY + node.getTop();
         Rect visible = new Rect(left, top, left + node.getWidth(), top + node.getHeight());
         if (!visible.intersect(clip)) return;
+        if (node.isClickable() && visible.width() * (long) visible.height() < clip.width() * (long) clip.height() / 2)
+            controls.add(new Rect(visible));
         CharSequence text = node.getText();
         if (text != null && text.length() > 0) {
             int start = node.getTextSelectionStart();
@@ -74,6 +87,7 @@ final class AssistantScreenText {
     }
 
     private static boolean sensitive(ViewNode node) {
+        if (android.os.Build.VERSION.SDK_INT < 26) return true;
         if (node.getInputType() != 0 || node.getAutofillType() != View.AUTOFILL_TYPE_NONE
                 || node.getAutofillHints() != null || sensitiveLabel(node.getIdEntry())
                 || sensitiveLabel(node.getHint()) || sensitiveLabel(node.getClassName())) return true;

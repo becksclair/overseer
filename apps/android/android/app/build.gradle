@@ -40,11 +40,19 @@ android {
     packaging.dex.useLegacyPackaging = false
     buildTypes {
         debug {
-            applicationIdSuffix ".dev"
-            resValue "string", "app_name", "Overseer Dev"
-            resValue "string", "title_activity_main", "Overseer Dev"
-            resValue "string", "package_name", "com.heliasar.overseer.dev"
-            resValue "string", "custom_url_scheme", "com.heliasar.overseer.dev"
+            if (project.findProperty("sceneLab") == "true") {
+                applicationIdSuffix ".dev.scenelab"
+                resValue "string", "app_name", "Overseer Lab"
+                resValue "string", "title_activity_main", "Overseer Lab"
+                resValue "string", "package_name", "com.heliasar.overseer.dev.scenelab"
+                resValue "string", "custom_url_scheme", "com.heliasar.overseer.dev.scenelab"
+            } else {
+                applicationIdSuffix ".dev"
+                resValue "string", "app_name", "Overseer Dev"
+                resValue "string", "title_activity_main", "Overseer Dev"
+                resValue "string", "package_name", "com.heliasar.overseer.dev"
+                resValue "string", "custom_url_scheme", "com.heliasar.overseer.dev"
+            }
         }
         arm64Debug {
             initWith debug

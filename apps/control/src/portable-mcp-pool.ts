@@ -890,6 +890,7 @@ export class PortableMcpPool {
     conn.inFlightCalls += 1;
     this.#clearIdleTimer(conn);
     try {
+      options.signal?.throwIfAborted();
       const result = await conn.client.callTool(
         { name: rawTool.name, arguments: parsedArgs.data },
         undefined,

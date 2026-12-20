@@ -1,3 +1,6 @@
+import { isCoordinates } from "./phone-places.ts";
+import { voicePlaces, resolveArea, voicePlaceChoices } from "./voice-places.ts";
+import { assistantSceneRequest, sceneHostTool, type VoiceScenes } from "./voice-scenes.ts";
 import { z } from "zod";
 import { personaContracts, personaLanguage, resolvePersonaVoice } from "@overseer/personas";
 import {
@@ -618,6 +621,12 @@ export type ControlServiceOptions = {
   workGraph?: WorkGraphProjector;
   /** Daemon-owned plugin installation, enablement, permission tier, OAuth, and marketplace API. */
   plugins?: PluginManager;
+  voiceScenes?: (
+    sessionId: string,
+    epoch: number,
+    owner: "android" | "desktop",
+    callId?: string,
+  ) => VoiceScenes | undefined;
   apparition?: Pick<
     import("./portable-mcp-pool.ts").PortableMcpPool,
     "callReadOnlyTool" | "callTool"
@@ -2602,6 +2611,52 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ? new Response(null, { status: 204 })
           : errorResponse("conflict", "This camera was switched off", 409);
       }
+      if (url.pathname === "/v1/assistant/scene" && request.method === "POST") {
+        if (authenticated.kind !== "device")
+          return errorResponse("forbidden", "Device required", 403);
+        let body;
+        try {
+          body = assistantSceneRequest.parse(
+            JSON.parse(await readBoundedRequestBody(request, 16384)),
+          );
+        } catch {
+          return errorResponse("invalid_request", "Invalid host request", 400);
+        }
+        const { sessionId, epoch, callId, event } = body;
+        const socket = targetFor(ledger.actionSession(sessionId), false)?.socket;
+        const owner = daemonToolContext(sessionId, socket, authenticated);
+        if (
+          !socket ||
+          socket.data.owner !== "android" ||
+          socket.data.sessionChannel === "phone_call" ||
+          !owner ||
+          owner.connectionEpoch !== epoch
+        )
+          return errorResponse("forbidden", "Current phone required", 403);
+        const host = options.voiceScenes?.(sessionId, epoch, "android", callId);
+        if (!host) return errorResponse("forbidden", "Current call required", 403);
+        const current = () => {
+          const now = daemonToolContext(sessionId, socket, authenticated);
+          return (
+            now?.connectionEpoch === epoch &&
+            now.contextEpoch === owner.contextEpoch &&
+            now.threadGeneration === owner.threadGeneration &&
+            options.voiceScenes?.(sessionId, epoch, "android", callId) === host
+          );
+        };
+        try {
+          const response = await host.receive(
+            event,
+            async ({ decision }) => decision === "allow" && current(),
+            request.signal,
+            body.surfaceId,
+          );
+          if (!current()) return errorResponse("forbidden", "Call changed", 403);
+          return Response.json(response, { headers: { "cache-control": "no-store" } });
+        } catch {
+          return errorResponse("conflict", "Scene unavailable or approval required", 409);
+        }
+      }
       if (url.pathname === "/v1/plugins/apparition/scene" && request.method === "POST") {
         if (authenticated.kind !== "admin")
           return errorResponse("forbidden", "Desktop authorization required", 403);
@@ -2632,9 +2687,19 @@ export function createControlService(options: ControlServiceOptions = {}) {
               !result.isError &&
               state.success &&
               ("unchanged" in state.data ? args.revision !== undefined : state.data.id === args.id)
-            )
+            ) {
+              if ("scene" in state.data && isDesktopConnection(sessionId, clientId, epoch))
+                options.voiceScenes?.(sessionId, epoch, "desktop")?.remember(state.data);
               return Response.json(state.data, { headers: { "cache-control": "no-store" } });
+            }
             return errorResponse("unavailable", "Scene unavailable", 502);
+          }
+          if (args.type === "layout") {
+            if (!isDesktopConnection(sessionId, clientId, epoch))
+              return errorResponse("forbidden", "Desktop changed", 403);
+            const { type: _type, ...layout } = args;
+            options.voiceScenes?.(sessionId, epoch, "desktop")?.observe(layout);
+            return json({ ok: true });
           }
           const currentScope = () => sceneScope(sessionId, socket);
           const scope = currentScope();
@@ -5167,7 +5232,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
               value.callLocality === 1 &&
               (!!data.actionProvider ||
                 (data.principal.kind === "device" &&
-                  (data.callDevice?.kind === "ipad" || data.callDevice?.kind === "watch") &&
+                  (data.callDevice?.kind === "ipad" ||
+                    data.callDevice?.kind === "watch" ||
+                    data.callDevice?.kind === "phone") &&
                   !!voiceCallId));
             if (
               data.principal.kind === "admin" &&
@@ -6897,6 +6964,17 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   : { trustTier: initialTrustTier }),
             })
           : undefined;
+      const ownerVisuals =
+        !!options.apparition &&
+        !lookup &&
+        !ephemeralReplay &&
+        allowVoicePlugins &&
+        !phoneCallSession &&
+        initialTrustTier === "owner";
+      const sceneHost = ownerVisuals
+        ? options.voiceScenes?.(sessionId, expected.connectionEpoch, "android")
+        : undefined;
+      const surfaceSignal = sceneHost?.surfaceSignal;
       const registry: OperatorToolBinding = {
         getSkillOverride: () => {
           if (!isCurrentRun() || !sameOwner()) return undefined;
@@ -6919,6 +6997,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...(createTool ? [createTool] : []),
           ...(moveTool ? [moveTool] : []),
           ...(weather ? [getCallWeather] : []),
+          ...(sceneHost?.phoneActive() ? [sceneHostTool] : []),
+          ...(ownerVisuals ? [voicePlaces] : []),
           ...(memory?.tools ?? []),
           ...desktopBrainTools.flatMap((group) => group?.tools ?? []),
           ...(subagentBinding?.tools ?? []),
@@ -6934,6 +7014,54 @@ export function createControlService(options: ControlServiceOptions = {}) {
         async invoke(name, args, call) {
           if (call.signal?.aborted || !isCurrentRun() || !sameOwner()) return denied;
           if (!(await admissionAccepted) || call.signal?.aborted || !isCurrentRun()) return denied;
+          if (name === voicePlaces.name) {
+            const input = voicePlaces.inputSchema.safeParse(args);
+            if (!input.success || !ownerVisuals || !isOwnerCurrent()) return denied;
+            const socket = targetFor(ledger.actionSession(sessionId), false)?.socket;
+            const active = () =>
+              isOwnerCurrent() &&
+              !call.signal?.aborted &&
+              !!socket &&
+              targetFor(ledger.actionSession(sessionId), false)?.socket === socket;
+            try {
+              const { area, category } = input.data;
+              const center = area ? await resolveArea(area, call.signal) : undefined;
+              const fix =
+                !area && sceneHost && socket?.data.callLocality
+                  ? await phoneActions.send(socket, sessionId, expected.connectionEpoch, {
+                      kind: "location",
+                    })
+                  : undefined;
+              const point = center ?? (fix?.status === "location" ? fix : undefined);
+              if (!point || !isCoordinates(point) || !active())
+                return {
+                  kind: "denied",
+                  reason: "No fresh location. Ask for a public landmark and city.",
+                };
+              const data = await voicePlaceChoices(category, point, call.signal);
+              if (!active()) return denied;
+              turnTainted = true;
+              return { kind: "untrusted", source: "nearby_places", data };
+            } catch {
+              return { kind: "denied", reason: "Nearby lookup failed. Do not invent choices." };
+            }
+          }
+          if (name === sceneHostTool.name) {
+            const input = sceneHostTool.inputSchema.safeParse(args);
+            if (
+              !input.success ||
+              !sceneHost?.phoneActive() ||
+              surfaceSignal?.aborted ||
+              !isOwnerCurrent()
+            )
+              return denied;
+            try {
+              const data = await sceneHost.control(input.data, isOwnerCurrent, call.signal);
+              return { kind: "untrusted", source: "apparition", data };
+            } catch {
+              return { kind: "denied", reason: "Scene unavailable. Do not claim it was shown." };
+            }
+          }
           if (name === getCallWeather.name) {
             if (!weather || !desktopBrainCurrent() || !weather.isCurrent()) return denied;
             if (!getCallWeather.inputSchema.safeParse(args).success)

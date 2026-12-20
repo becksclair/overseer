@@ -11,6 +11,7 @@ final class AssistantScreenState {
     private long startedAt;
     private boolean launchClaimed;
     private boolean captureAllowed;
+    private boolean geometryAllowed;
     private boolean accepted;
     private String appName;
     private String text;
@@ -19,7 +20,7 @@ final class AssistantScreenState {
         id = UUID.randomUUID().toString();
         startedAt = now;
         launchClaimed = accepted = false;
-        captureAllowed = allowCapture;
+        captureAllowed = geometryAllowed = allowCapture;
         text = appName = null;
         return id;
     }
@@ -61,9 +62,22 @@ final class AssistantScreenState {
         return result;
     }
 
-    synchronized boolean clear(String ticket) {
-        if (!captureAllowed || (ticket != null && !ticket.equals(id))) return false;
+    // The provider consumes a single text offer. Placement still needs the non-text
+    // rectangles on this same invocation until expiry, explicit revocation or hide.
+    synchronized boolean consumeText(String ticket) {
+        if (!captureAllowed || !id.equals(ticket)) return false;
         captureAllowed = accepted = false;
+        text = appName = null;
+        return true;
+    }
+
+    synchronized boolean mayPlace(String ticket, long now) {
+        return matches(ticket, now) && geometryAllowed;
+    }
+
+    synchronized boolean clear(String ticket) {
+        if (!geometryAllowed || (ticket != null && !ticket.equals(id))) return false;
+        geometryAllowed = captureAllowed = accepted = false;
         text = appName = null;
         return true;
     }
