@@ -50,6 +50,7 @@ export type VoiceCallUsageRecord = {
 };
 
 export type RecordLlmUsageInput = {
+  webSearchCalls?: number;
   logicalCallId?: string;
   requestId?: string;
   reportedCostUsd?: number;
@@ -479,6 +480,7 @@ export class UsageStore {
     const totalTokens = Math.max(clampCount(input.totalTokens), componentTokens);
 
     const priced = priceLlmUsage({
+      webSearchCalls: input.webSearchCalls,
       provider: input.provider,
       model: input.model,
       billingMode: input.billingMode,

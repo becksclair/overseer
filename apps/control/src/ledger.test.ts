@@ -599,7 +599,7 @@ describe("SQLite ledger", () => {
       "desktop",
       operatorBinding("session-1", "opencode-tail"),
     );
-    for (let index = 0; index < 8; index += 1)
+    for (let index = 0; index < 14; index += 1)
       ledger.appendEvent("session-1", epoch, {
         eventId: `dialogue-${index}`,
         source: index % 2 === 0 ? "desktop" : "openai",
@@ -607,7 +607,7 @@ describe("SQLite ledger", () => {
         type: index % 2 === 0 ? "UserTurnFinal" : "AssistantTurnFinal",
         payload: {
           turnId: `turn-${index}`,
-          text: index === 7 ? "🧪".repeat(1_000) : `dialogue ${index}`,
+          text: index === 13 ? "🧪".repeat(1_000) : `dialogue ${index}`,
         },
       });
     ledger.appendEvent("session-1", epoch, {
@@ -633,28 +633,20 @@ describe("SQLite ledger", () => {
       command(epoch, { payload: { instruction: "Build it", includeTranscriptTail: true } }),
     );
     const first = ledger.recoverTaskDispatches()[0]!;
-    expect(first.transcriptTail?.items.map((item) => item.role)).toEqual([
-      "user",
-      "assistant",
-      "user",
-      "assistant",
-      "user",
-      "assistant",
-    ]);
-    expect(first.transcriptTail?.items.slice(0, -1).map((item) => item.text)).toEqual([
-      "dialogue 2",
-      "dialogue 3",
-      "dialogue 4",
-      "dialogue 5",
-      "dialogue 6",
-    ]);
+    expect(first.transcriptTail?.items.slice(0, -1)).toEqual(
+      Array.from({ length: 11 }, (_, i) => ({
+        role: i % 2 === 0 ? "user" : "assistant",
+        text: `dialogue ${i + 2}`,
+      })),
+    );
+    expect(first.transcriptTail?.items.at(-1)?.role).toBe("assistant");
     expect(new TextEncoder().encode(first.transcriptTail!.items.at(-1)!.text).byteLength).toBe(
       TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItemUtf8Bytes,
     );
     expect(first.transcriptTail?.metrics).toEqual({
       ...TASK_STEER_TRANSCRIPT_TAIL_LIMITS,
-      includedItems: 6,
-      includedUtf8Bytes: TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItemUtf8Bytes + 50,
+      includedItems: 12,
+      includedUtf8Bytes: TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItemUtf8Bytes + 113,
       truncatedItems: 3,
     });
     expect(JSON.stringify(first.transcriptTail)).not.toContain("SECRET_");

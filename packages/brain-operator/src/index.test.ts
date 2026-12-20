@@ -1782,6 +1782,43 @@ describe("brain tools", () => {
     expect(seen).toEqual([["other", ["background"]]]);
   });
 
+  const voiceTail: Extract<OperatorAction, { kind: "prompt" }>["transcriptTail"] = {
+    schemaVersion: 1,
+    tag: "task_steer_transcript_tail",
+    untrusted: true,
+    possiblyStale: true,
+    ingestionPolicy: "exclude",
+    order: "chronological",
+    items: [{ role: "user", text: "tail-only" }],
+    metrics: {
+      maxItems: 6,
+      maxItemUtf8Bytes: 2000,
+      maxUtf8Bytes: 6000,
+      includedItems: 1,
+      includedUtf8Bytes: 9,
+      truncatedItems: 0,
+    },
+  };
+
+  test("recent voice turns reach only the originating model request, fenced and separate from user words", async () => {
+    const fixture = startCodexSseFixture();
+    const transcripts = memoryTranscripts(fixture);
+    const { operator } = await setup({ fixture, transcripts: transcripts.store });
+    fixture.answer(() => "Dinner");
+    await runPrompt(operator, "voice", "Find their menu", {
+      transcriptTail: voiceTail,
+    });
+    const blocks = fixture.requests[0]!.userBlocks;
+    expect(blocks[0]).toBe("Find their menu");
+    expect(blocks[1]).toContain('source="transcript"');
+    expect(blocks[1]).toContain('{"role":"user","text":"tail-only"}');
+    expect(captures(transcripts)).toEqual([{ role: "user", text: "Find their menu" }]);
+    fixture.answer(() => "Another reply");
+    await runPrompt(operator, "next", "Next");
+    expect(JSON.stringify(fixture.requests[1])).not.toContain("tail-only");
+    expect(JSON.stringify(transcripts.commits)).not.toContain("tail-only");
+  });
+
   test("background reaches a live steer and restored history, transcript tails stay local to the run", async () => {
     const transcripts = memoryTranscripts();
     const { operator, manager } = await setup({ transcripts: transcripts.store });
@@ -1801,23 +1838,7 @@ describe("brain tools", () => {
     await operator.dispatch(
       {
         ...modelPrompt("start"),
-        transcriptTail: {
-          schemaVersion: 1,
-          tag: "task_steer_transcript_tail",
-          untrusted: true,
-          possiblyStale: true,
-          ingestionPolicy: "exclude",
-          order: "chronological",
-          items: [{ role: "user", text: "tail-only" }],
-          metrics: {
-            maxItems: 6,
-            maxItemUtf8Bytes: 2000,
-            maxUtf8Bytes: 6000,
-            includedItems: 1,
-            includedUtf8Bytes: 9,
-            truncatedItems: 0,
-          },
-        },
+        transcriptTail: voiceTail,
       },
       { tools },
     );

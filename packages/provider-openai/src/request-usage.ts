@@ -13,6 +13,7 @@ export type AuxiliaryUsage = {
   cacheWriteTokens: number;
   outputTokens: number;
   reportedCostUsd?: number;
+  webSearchCalls?: number;
 };
 export type UsageObserver = (usage: AuxiliaryUsage, owner?: UsageOwner) => void;
 
@@ -46,6 +47,16 @@ export async function readMeteredResponse(
         write !== undefined &&
         read + write <= total &&
         output !== undefined;
+      const webSearchCalls =
+        count(payload?.tool_usage?.web_search?.num_requests) ??
+        (Array.isArray(payload?.output)
+          ? payload.output.filter(
+              (item: { type?: string; status?: string; action?: { type?: string } } | null) =>
+                item?.type === "web_search_call" &&
+                item.status === "completed" &&
+                item.action?.type === "search",
+            ).length
+          : 0);
       const fee = usage?.cost_usd ?? payload?.cost_usd;
       const id = payload?.id ?? response.headers.get("x-request-id");
       try {
@@ -60,6 +71,7 @@ export async function readMeteredResponse(
             cachedInputTokens: valid ? read : 0,
             cacheWriteTokens: valid ? write : 0,
             outputTokens: valid ? output : 0,
+            ...(webSearchCalls && { webSearchCalls }),
             reportedCostUsd: typeof fee === "number" ? fee : undefined,
           },
           owner,

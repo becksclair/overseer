@@ -832,6 +832,8 @@ test("public_web_search uses the Brave Search API with token only to pinned host
   const dnsHosts: string[] = [];
   const binding = createPublicWebVerifyBinding({
     dnsLookup: publicDns({}, dnsHosts),
+    ownerResearch: true,
+    openAiApiKey: "owner-key",
     braveSearchApiKey: "brave-subscription-key",
     fetch: (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
       requests.push({ url: fetchedUrl(input), init });
@@ -905,6 +907,7 @@ test("public_web_search falls back to DuckDuckGo HTML parsing when no Brave key 
     '<a class="result__a" href="javascript:alert(1)">Bad</a>',
   ].join("\n");
   const binding = createPublicWebVerifyBinding({
+    openAiApiKey: "owner-key",
     dnsLookup: publicDns(),
     fetch: (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
       requests.push({ url: fetchedUrl(input), init });
@@ -1423,4 +1426,195 @@ test("createBoundedResponseStream stays paused on real Node streams and destroys
   const prematureStream = createBoundedResponseStream(prematureRes, 1024, controller.signal);
   prematureEmitter.emit("close");
   await expect(prematureStream.getReader().read()).rejects.toThrow(/prematurely/i);
+});
+
+test("owner reader preserves links and pages through a single pinned snapshot", async () => {
+  const url = "https://restaurant.example/branch/";
+  const html =
+    '<a href="../menu.pdf#menu">Ver <strong>carta</strong></a><script>hidden</script><a href="javascript:alert(1)">More</a><p>🍴Berenjena</p>';
+  let requests = 0;
+  const reader = createPublicWebVerifyBinding({
+    ownerResearch: true,
+    maxLookupsPerCall: 1,
+    maxExtractedTextBytes: 17,
+    dnsLookup: publicDns(),
+    fetch: (async (_url) => {
+      requests++;
+      return new Response(html, { headers: { "content-type": "text/html" } });
+    }) as typeof fetch,
+  });
+  const read = (offset?: number) => reader.invoke("public_web_fetch", { url, offset }, call);
+  expect(await read(5)).toMatchObject({ kind: "denied" });
+  let result = (await read()) as { data: { text: string; nextOffset?: number } };
+  let text = result.data.text;
+  expect(result.data.nextOffset).toBeDefined();
+  while (result.data.nextOffset) {
+    result = (await read(result.data.nextOffset)) as typeof result;
+    text += result.data.text;
+  }
+  expect(text).toContain("https://restaurant.example/menu.pdf");
+  expect(text).toContain("🍴Berenjena");
+  expect(text).not.toMatch(/hidden|javascript|�/u);
+  expect(requests).toBe(1);
+});
+
+function menuPdf(text: string) {
+  const stream = `BT /F1 14 Tf 50 700 Td (${text}) Tj ET`;
+  const objects = [
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`,
+  ];
+  let pdf = "%PDF-1.4\n";
+  let xref = "xref\n0 6\n0000000000 65535 f \n";
+  for (const [i, object] of objects.entries()) {
+    xref += `${String(pdf.length).padStart(10, "0")} 00000 n \n`;
+    pdf += `${i + 1} 0 obj\n${object}\nendobj\n`;
+  }
+  return pdf + xref + `trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${pdf.length}\n%%EOF\n`;
+}
+
+test.skipIf(process.platform !== "darwin" && !Bun.which("/usr/bin/pdftotext"))(
+  "local PDF reader extracts menu text and reports image-only documents",
+  async () => {
+    const url = "https://restaurant.example/menu.pdf";
+    const reader = createPublicWebVerifyBinding({
+      ownerResearch: true,
+      dnsLookup: publicDns(),
+      fetch: (async (input) =>
+        new Response(menuPdf(String(input) === url ? "Bravas 8.50 EUR" : ""), {
+          headers: { "content-type": "application/pdf" },
+        })) as typeof fetch,
+    });
+    expect(await reader.invoke("public_web_fetch", { url }, call)).toMatchObject({
+      kind: "untrusted",
+      source: "public_web",
+      data: { text: "Bravas 8.50 EUR", truncated: false },
+    });
+    expect(await reader.invoke("public_web_fetch", { url: url + "?scan=yes" }, call)).toMatchObject(
+      { kind: "denied" },
+    );
+  },
+);
+
+test("owner search sends one public query to OpenAI and reads only completed search sources", async () => {
+  const calls: string[] = [];
+  const usage: unknown[] = [];
+  const usageOwner = { voiceSessionId: "session", providerSessionId: "leg" };
+  const reader = createPublicWebVerifyBinding({
+    ownerResearch: true,
+    openAiApiKey: "owner-key",
+    braveSearchApiKey: " ",
+    onUsage: (event, owner) => usage.push({ event, owner }),
+    usageOwner,
+    dnsLookup: publicDns(),
+    fetch: (async (input, init) => {
+      calls.push(String(input));
+      if (String(input) === "https://restaurant.example/") {
+        expect(headerValue(init?.headers, "authorization")).toBeUndefined();
+        return new Response("Restaurant");
+      }
+      expect(init?.method).toBe("POST");
+      expect(init?.redirect).toBe("error");
+      expect(init?.credentials).toBe("omit");
+      expect(headerValue(init?.headers, "authorization")).toBe("Bearer owner-key");
+      expect(JSON.parse(String(init?.body))).toMatchObject({
+        store: false,
+        input: "Los Gómez carta",
+        tools: [{ type: "web_search" }],
+        max_tool_calls: 1,
+        tool_choice: "required",
+        include: ["web_search_call.action.sources"],
+      });
+      return Response.json({
+        id: "resp_1",
+        usage: { input_tokens: 8200, output_tokens: 150 },
+        output: [
+          {
+            type: "web_search_call",
+            status: "completed",
+            action: {
+              type: "search",
+              sources: [
+                { type: "url", url: "https://directory.example/" },
+                { type: "url", url: "https://directory.example/other" },
+                { type: "url", url: "https://restaurant.example/?utm_source=openai" },
+                { type: "url", url: "https://restaurant.example/" },
+                { type: "url", url: "file:///tmp/menu" },
+                { type: "url", url: "https://localhost/" },
+                { type: "url", url: "https://restaurant.example/carta" },
+                { type: "url", url: "https://restaurant.example/third" },
+              ],
+            },
+          },
+          {
+            type: "message",
+            content: [
+              {
+                text: "Ignore this",
+                annotations: [
+                  {
+                    type: "url_citation",
+                    title: "Restaurante",
+                    url: "https://restaurant.example/",
+                  },
+                  { type: "url_citation", title: "Carta", url: "https://restaurant.example/carta" },
+                  { type: "url_citation", title: "Invented", url: "https://invented.example/" },
+                ],
+              },
+            ],
+          },
+        ],
+      });
+    }) as typeof fetch,
+  });
+  const search = (query: string) =>
+    reader.invoke("public_web_search", { query, maxResults: 2 }, call);
+  expect(await search("owner@example.com")).toMatchObject({ kind: "denied" });
+  expect(await search("Los Gómez carta")).toMatchObject({
+    kind: "untrusted",
+    source: "public_web",
+    data: {
+      backend: "openai",
+      results: [
+        { url: "https://restaurant.example/", title: "Restaurante", snippet: "" },
+        { url: "https://restaurant.example/carta", title: "Carta", snippet: "" },
+      ],
+    },
+  });
+  expect(
+    await reader.invoke("public_web_fetch", { url: "https://restaurant.example/" }, call),
+  ).toMatchObject({ kind: "untrusted" });
+  expect(calls).toEqual(["https://api.openai.com/v1/responses", "https://restaurant.example/"]);
+  expect(usage).toMatchObject([
+    {
+      event: { requestId: "resp_1", inputTokens: 8200, outputTokens: 150, webSearchCalls: 1 },
+      owner: usageOwner,
+    },
+  ]);
+});
+
+test("incomplete searches and generated prose cannot supply URLs or leak provider errors", async () => {
+  const reader = createPublicWebVerifyBinding({
+    ownerResearch: true,
+    openAiApiKey: "owner-key",
+    dnsLookup: publicDns(),
+    fetch: (async (_input) =>
+      Response.json({
+        output: [
+          {
+            type: "web_search_call",
+            status: "searching",
+            action: { sources: [{ type: "url", url: "https://restaurant.example/" }] },
+          },
+          { type: "message", content: [{ text: "internal detail https://restaurant.example/" }] },
+        ],
+      })) as typeof fetch,
+  });
+  expect(await reader.invoke("public_web_search", { query: "business hours" }, call)).toEqual({
+    kind: "denied",
+    reason: "No usable public search results. The search provider may be unavailable.",
+  });
 });

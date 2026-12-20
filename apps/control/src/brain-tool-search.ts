@@ -1,3 +1,4 @@
+import { PUBLIC_WEB_TOOL_NAMES } from "./public-web-verify.ts";
 import {
   codeModeSearchCatalog,
   type CodeModeDiscoveryCatalog,
@@ -19,6 +20,7 @@ export const DEFAULT_CORE_BRAIN_TOOLS: ReadonlySet<string> = new Set([
   "list_plugins",
   "apparition_host",
   "nearby_places",
+  ...PUBLIC_WEB_TOOL_NAMES,
   "spawn_agent",
   "send_input",
   "wait_agent",

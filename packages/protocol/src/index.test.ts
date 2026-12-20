@@ -1039,7 +1039,7 @@ describe("task steer transcript tail contract", () => {
       taskSteerTranscriptTailSchema.parse({
         ...valid,
         items: Array.from({ length: 7 }, () => ({ role: "user", text: "" })),
-        metrics: transcriptTailMetrics(7, 0),
+        metrics: { ...transcriptTailMetrics(7, 0), maxItems: 6 },
       }),
     ).toThrow();
     expect(() => taskSteerTranscriptTailSchema.parse({ ...valid, extra: true })).toThrow();

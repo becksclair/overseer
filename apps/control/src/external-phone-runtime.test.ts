@@ -1,3 +1,4 @@
+import { DeferredToolRegistry } from "./brain-tool-search.ts";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { z } from "zod";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -640,6 +641,48 @@ describe("external phone runtime integration", () => {
   });
 
   describe("service.bindOperatorTools + withToolDiagnostics", () => {
+    test("web research is immediate on direct owner voice and typed turns only", async () => {
+      const web = toolBinding(["public_web_search", "public_web_fetch"]);
+      const fixture = await createServiceFixture({
+        ownerWeb: () => web.binding,
+        deferredTools: new DeferredToolRegistry(),
+      });
+      try {
+        let active = true;
+        const bind = (
+          trigger: "user" | "read-only",
+          voice = false,
+          replay = false,
+          accepted = true,
+        ) =>
+          fixture.service.bindOperatorTools(
+            fixture.scope,
+            trigger,
+            Promise.resolve(accepted),
+            () => active,
+            undefined,
+            undefined,
+            replay,
+            voice,
+          )!;
+        const voice = bind("read-only", true);
+        for (const binding of [voice, bind("user")]) {
+          expect(toolNames(binding)).toContain("public_web_search");
+          expect(toolNames(binding)).toContain("public_web_fetch");
+        }
+        for (const binding of [bind("read-only"), bind("user", false, true)])
+          expect(toolNames(binding)).not.toContain("public_web_search");
+        const call = { toolCallId: "lookup" };
+        await voice.invoke("public_web_search", {}, call);
+        await bind("user", false, false, false).invoke("public_web_search", {}, call);
+        active = false;
+        await voice.invoke("public_web_search", {}, call);
+        expect(web.invocations).toEqual(["public_web_search"]);
+      } finally {
+        await fixture.close();
+      }
+    });
+
     test("owner_locked exposes only end_phone_call and latches against a mid-run unlock", async () => {
       const detach = addDiagnosticSink({ record() {}, protect() {} });
       expect(diagnosticsOn()).toBe(true);
@@ -647,6 +690,7 @@ describe("external phone runtime integration", () => {
       const phoneBinding = toolBinding(["end_phone_call", "send_dtmf", "escalate_to_owner"]);
       const fixture = await createServiceFixture({
         publicWebVerify: publicWeb.binding,
+        ownerWeb: () => publicWeb.binding,
         portableRead: { bind: () => portableBinding(["portable_owner_read"], () => {}) },
       });
       try {

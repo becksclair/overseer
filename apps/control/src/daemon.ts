@@ -1565,6 +1565,20 @@ async function startDaemon(
         },
       };
     },
+    ownerWeb: (sessionId) => {
+      const providerSessionId = sessionId && voice?.activeOpenAiProviderSessionId(sessionId);
+      return createPublicWebVerifyBinding({
+        ownerResearch: true,
+        openAiApiKey,
+        onUsage: onAuxiliaryUsage,
+        usageOwner:
+          sessionId && providerSessionId
+            ? { voiceSessionId: sessionId, providerSessionId }
+            : undefined,
+        braveSearchApiKey: process.env.BRAVE_SEARCH_API_KEY,
+        ownerPhoneNumbers: ledger.phoneLineSettings().ownerPhoneNumbers,
+      });
+    },
     // Security invariant (PR #264): NEVER pass PhoneLinePassphraseStore into public-web-verify!
     // Cached per active phone call (`callId`) so the 8-lookup-per-call cap holds across turns.
     publicWebVerify: (sessionId) => {

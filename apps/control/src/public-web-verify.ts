@@ -1,3 +1,9 @@
+import {
+  readMeteredResponse,
+  type UsageObserver,
+  type UsageOwner,
+} from "@overseer/provider-openai";
+import { readPublicPdf } from "./public-web-pdf.ts";
 import { lookup as nodeDnsLookup } from "node:dns/promises";
 import { request as nodeHttpRequest } from "node:http";
 import { request as nodeHttpsRequest } from "node:https";
@@ -24,6 +30,7 @@ export const PUBLIC_WEB_MAX_RESPONSE_BYTES = 256 * 1024;
 export const PUBLIC_WEB_MAX_EXTRACTED_TEXT_BYTES = 8 * 1024;
 export const PUBLIC_WEB_MAX_SEARCH_RESULTS = 5;
 
+const OPENAI_SEARCH_MODEL = "gpt-5.4-mini";
 const BRAVE_SEARCH_ENDPOINT = "https://api.search.brave.com/res/v1/web/search";
 const DUCKDUCKGO_HTML_ENDPOINT = "https://html.duckduckgo.com/html/";
 const NEUTRAL_USER_AGENT = "OverseerPublicVerify/1.0";
@@ -78,12 +85,17 @@ export type PublicWebSearchBackend = (
 ) => Promise<{ backend: string; results: PublicWebSearchResultItem[] }>;
 
 export type PublicWebVerifyOptions = {
+  /** Direct owner requests can follow links, page through text and read PDF menus. */
+  ownerResearch?: boolean;
   /** Injectable HTTP fetch for deterministic tests (defaults to pinned-IP stateless transport). */
   fetch?: typeof globalThis.fetch;
   /** Injectable DNS resolver for deterministic SSRF/rebinding tests. */
   dnsLookup?: PublicWebDnsLookup;
   /** Optional Brave Search API key (sent ONLY to pinned `api.search.brave.com` with no redirects). */
   braveSearchApiKey?: string;
+  openAiApiKey?: string;
+  onUsage?: UsageObserver;
+  usageOwner?: UsageOwner;
   /** Optional custom search backend override. */
   searchBackend?: PublicWebSearchBackend;
   /**
@@ -117,6 +129,15 @@ const publicWebSearchInputSchema = z.strictObject({
 
 const publicWebFetchInputSchema = z.strictObject({
   url: z.string().trim().min(1).max(PUBLIC_WEB_MAX_URL_CHARS),
+});
+
+const ownerFetchSchema = publicWebFetchInputSchema.extend({
+  offset: z
+    .number()
+    .int()
+    .positive()
+    .optional()
+    .describe("For continuation, the exact nextOffset returned with this URL."),
 });
 
 const defaultDnsLookup: PublicWebDnsLookup = async (hostname) => {
@@ -879,6 +900,7 @@ function pinnedNodeFetch(
   headers: Record<string, string>,
   signal: AbortSignal,
   maxBytes: number,
+  requestBody?: string,
 ): Promise<Response> {
   return new Promise<Response>((resolve, reject) => {
     if (signal.aborted) {
@@ -895,7 +917,7 @@ function pinnedNodeFetch(
         hostname,
         port: url.port ? Number(url.port) : isHttps ? 443 : 80,
         path: `${url.pathname}${url.search}`,
-        method: "GET",
+        method: requestBody ? "POST" : "GET",
         headers: {
           ...headers,
           Host: url.host,
@@ -943,7 +965,7 @@ function pinnedNodeFetch(
     req.on("close", () => {
       signal.removeEventListener("abort", onAbort);
     });
-    req.end();
+    req.end(requestBody);
   });
 }
 
@@ -1004,10 +1026,14 @@ function extractTagName(tagInner: string): { closing: boolean; name: string } | 
  * including unclosed blocks caused by 256 KB truncation at EOF so raw script/comment bodies never
  * leak into extracted text.
  */
-export function extractPlainTextFromHtml(html: string): { title?: string; text: string } {
+export function extractPlainTextFromHtml(
+  html: string,
+  baseUrl?: string,
+): { title?: string; text: string } {
   const lower = html.toLowerCase();
   const out: string[] = [];
   let title: string | undefined;
+  let destination: string | undefined;
   let i = 0;
 
   while (i < html.length) {
@@ -1085,6 +1111,34 @@ export function extractPlainTextFromHtml(html: string): { title?: string; text: 
       }
     }
 
+    if (baseUrl && tagInfo.name === "a") {
+      if (tagInfo.closing) {
+        if (destination) out.push(" (" + destination + ")");
+        destination = undefined;
+      } else {
+        destination = undefined;
+        const href = parseTagAttributes(html.slice(lt + 1, gt)).href?.trim();
+        if (href && !href.startsWith("#") && href.length <= PUBLIC_WEB_MAX_URL_CHARS) {
+          try {
+            const url = new URL(decodeHtmlEntities(href), baseUrl);
+            url.hash = "";
+            if (
+              url.protocol === "https:" &&
+              !url.username &&
+              !url.password &&
+              !url.port &&
+              url.href.length <= PUBLIC_WEB_MAX_URL_CHARS &&
+              !isBlockedHostname(url.hostname)
+            ) {
+              destination = url.href;
+            }
+          } catch {
+            destination = undefined;
+          }
+        }
+      }
+    }
+
     if (BLOCK_HTML_TAGS.has(tagInfo.name)) {
       out.push("\n");
     } else {
@@ -1112,7 +1166,7 @@ function truncateUtf8(text: string, maxBytes: number): { text: string; truncated
     end -= 1;
   }
   const decoder = new TextDecoder("utf-8", { fatal: false });
-  return { text: decoder.decode(encoded.subarray(0, end)).trimEnd(), truncated: true };
+  return { text: decoder.decode(encoded.subarray(0, end)), truncated: true };
 }
 
 async function readBoundedResponseBytes(
@@ -1255,6 +1309,57 @@ function hasCssClass(classValue: string | undefined, target: string): boolean {
   return classValue.split(/\s+/u).includes(target);
 }
 
+function publicSourceUrl(raw: string) {
+  const url = URL.parse(raw);
+  if (
+    !url ||
+    url.protocol !== "https:" ||
+    url.username ||
+    url.password ||
+    url.port ||
+    url.href.length > PUBLIC_WEB_MAX_URL_CHARS ||
+    isBlockedHostname(url.hostname)
+  )
+    return;
+  if (url.searchParams.get("utm_source") === "openai") url.searchParams.delete("utm_source");
+  return url.href;
+}
+
+type SearchOutput = {
+  type: string;
+  status?: string;
+  action?: { sources?: { type: string; url?: string }[] };
+  content?: { annotations?: { type: string; title?: string; url?: string }[] }[];
+};
+function openAiResults({ output = [] }: { output?: SearchOutput[] }, limit: number) {
+  const sources = new Set<string>();
+  const titles = new Map<string, string>();
+  for (const item of output) {
+    if (item.type !== "message") continue;
+    for (const part of item.content ?? []) {
+      for (const citation of part.annotations ?? []) {
+        if (citation.type !== "url_citation" || !citation.url || !citation.title) continue;
+        const url = publicSourceUrl(citation.url);
+        if (url) titles.set(url, truncateUtf8(citation.title, 200).text);
+      }
+    }
+  }
+  for (const item of output) {
+    if (item.type !== "web_search_call" || item.status !== "completed") continue;
+    for (const source of item.action?.sources ?? []) {
+      if (source.type !== "url" || !source.url) continue;
+      const url = publicSourceUrl(source.url);
+      if (url) sources.add(url);
+    }
+  }
+  const cited = [...titles.keys()].filter((url) => sources.has(url));
+  return [...new Set([...cited, ...sources])].slice(0, limit).map((url) => ({
+    title: titles.get(url) ?? new URL(url).hostname,
+    url,
+    snippet: "",
+  }));
+}
+
 /** Linear-time DuckDuckGo HTML result parser handling attributes in any order. */
 function parseDuckDuckGoHtmlResults(html: string, maxResults: number): PublicWebSearchResultItem[] {
   const lower = html.toLowerCase();
@@ -1331,7 +1436,7 @@ function parseDuckDuckGoHtmlResults(html: string, maxResults: number): PublicWeb
 
 /**
  * Creates a stateless, unprivileged, SSRF-hardened `OperatorToolBinding` providing
- * `public_web_search` and `public_web_fetch` for `external_phone` sessions.
+ * `public_web_search` and `public_web_fetch` for owner research or external phone verification.
  *
  * Results are always returned as `{ kind: "untrusted", source: "public_web", data }` so
  * `BrainOperator` fences them inside `<untrusted_data_<nonce> source="public_web">`.
@@ -1342,15 +1447,52 @@ export function createPublicWebVerifyBinding(
   if (options.braveSearchApiKey) {
     protectText(options.braveSearchApiKey);
   }
+  const braveKey = options.braveSearchApiKey?.trim();
+  const openAiKey = options.ownerResearch && !braveKey ? options.openAiApiKey?.trim() : undefined;
+  if (openAiKey) protectText(openAiKey);
   const customFetch = options.fetch;
   const dnsLookup = options.dnsLookup ?? defaultDnsLookup;
   const maxLookups = options.maxLookupsPerCall ?? PUBLIC_WEB_DEFAULT_MAX_LOOKUPS_PER_CALL;
   const timeoutMs = options.timeoutMs ?? PUBLIC_WEB_DEFAULT_TIMEOUT_MS;
   const maxRedirects = options.maxRedirects ?? PUBLIC_WEB_MAX_REDIRECTS;
-  const maxResponseBytes = options.maxResponseBytes ?? PUBLIC_WEB_MAX_RESPONSE_BYTES;
+  const owner = options.ownerResearch === true;
+  const maxResponseBytes =
+    options.maxResponseBytes ?? (owner ? 4 * 1024 * 1024 : PUBLIC_WEB_MAX_RESPONSE_BYTES);
+  const fetchSchema = owner ? ownerFetchSchema : publicWebFetchInputSchema;
+  type WebPage = {
+    text: string;
+    nextOffset: number;
+    contentType: string;
+    title?: string;
+    truncated: boolean;
+    status: number;
+  };
+  const pages = new Map<string, WebPage>();
   const maxExtractedTextBytes =
-    options.maxExtractedTextBytes ?? PUBLIC_WEB_MAX_EXTRACTED_TEXT_BYTES;
+    options.maxExtractedTextBytes ?? (owner ? 16 * 1024 : PUBLIC_WEB_MAX_EXTRACTED_TEXT_BYTES);
   const allowHttpForTests = options.allowHttpForTests === true;
+
+  function pageResult(url: string, page: WebPage) {
+    const { text, title, nextOffset: offset, truncated, ...metadata } = page;
+    const chunk = truncateUtf8(text.slice(offset), maxExtractedTextBytes);
+    const nextOffset =
+      owner && chunk.truncated && chunk.text.length ? offset + chunk.text.length : undefined;
+    if (nextOffset) pages.set(url, { ...page, nextOffset });
+    else pages.delete(url);
+    return {
+      kind: "untrusted",
+      source: PUBLIC_WEB_UNTRUSTED_SOURCE,
+      data: {
+        url,
+        ...metadata,
+        ...(title && { title: truncateUtf8(title, 200).text }),
+        text: chunk.text,
+        truncated: truncated || chunk.truncated,
+        ...(nextOffset && { nextOffset }),
+        ...(owner && truncated && { downloadTruncated: true }),
+      },
+    };
+  }
 
   let lookupsUsed = 0;
 
@@ -1360,10 +1502,12 @@ export function createPublicWebVerifyBinding(
     headers: Record<string, string>,
     redirectMode: "manual" | "error",
     signal: AbortSignal,
+    body?: string,
   ): Promise<Response> {
     if (customFetch) {
       return customFetch(url.toString(), {
-        method: "GET",
+        method: body ? "POST" : "GET",
+        body,
         credentials: "omit",
         redirect: redirectMode,
         cache: "no-store",
@@ -1371,7 +1515,14 @@ export function createPublicWebVerifyBinding(
         headers,
       });
     }
-    const response = await pinnedNodeFetch(url, resolvedIps, headers, signal, maxResponseBytes);
+    const response = await pinnedNodeFetch(
+      url,
+      resolvedIps,
+      headers,
+      signal,
+      maxResponseBytes,
+      body,
+    );
     if (
       redirectMode === "error" &&
       (response.status === 301 ||
@@ -1468,7 +1619,10 @@ export function createPublicWebVerifyBinding(
         .split(";")[0]!
         .trim()
         .toLowerCase();
-      if (!ALLOWED_CONTENT_TYPES.has(rawContentType)) {
+      if (
+        !ALLOWED_CONTENT_TYPES.has(rawContentType) &&
+        !(owner && !fetchOpts.allowedRedirectHostSuffix && rawContentType === "application/pdf")
+      ) {
         await response.body?.cancel().catch(() => undefined);
         return {
           ok: false,
@@ -1498,15 +1652,37 @@ export function createPublicWebVerifyBinding(
     return { ok: false, reason: `Too many redirects (max ${hopLimit}).` };
   }
 
-  async function runBraveSearch(
+  async function runSearchApi(
     query: string,
     maxResults: number,
-    apiKey: string,
     signal: AbortSignal,
-  ): Promise<{ backend: "brave"; results: PublicWebSearchResultItem[] } | { denied: string }> {
-    const searchUrl = new URL(BRAVE_SEARCH_ENDPOINT);
-    searchUrl.searchParams.set("q", query);
-    searchUrl.searchParams.set("count", String(maxResults));
+  ): Promise<
+    { backend: "brave" | "openai"; results: PublicWebSearchResultItem[] } | { denied: string }
+  > {
+    if (!braveKey && !openAiKey) return { denied: "Public web search is not configured." };
+    const createdAt = new Date().toISOString();
+    const searchUrl = new URL(
+      braveKey ? BRAVE_SEARCH_ENDPOINT : "https://api.openai.com/v1/responses",
+    );
+    let body: string | undefined;
+    if (braveKey) {
+      searchUrl.searchParams.set("q", query);
+      searchUrl.searchParams.set("count", String(maxResults));
+    } else {
+      body = JSON.stringify({
+        model: OPENAI_SEARCH_MODEL,
+        reasoning: { effort: "none" },
+        store: false,
+        instructions:
+          "Run exactly one search with the given query verbatim. Return only the titles of the results with citations, ranking official primary sources and matching locations first. Never answer the query or run follow-up searches.",
+        input: query,
+        tools: [{ type: "web_search", search_context_size: "medium" }],
+        tool_choice: "required",
+        max_tool_calls: 1,
+        max_output_tokens: 500,
+        include: ["web_search_call.action.sources"],
+      });
+    }
     const checked = await validatePublicWebUrl(searchUrl.toString(), {
       dnsLookup,
       allowHttpForTests: false,
@@ -1520,13 +1696,19 @@ export function createPublicWebVerifyBinding(
         checked.url,
         checked.resolvedIps,
         {
-          Accept: "application/json",
           "User-Agent": NEUTRAL_USER_AGENT,
-          "X-Subscription-Token": apiKey,
+          Accept: "application/json",
+          ...(braveKey
+            ? { "X-Subscription-Token": braveKey }
+            : {
+                Authorization: `Bearer ${openAiKey}`,
+                "Content-Type": "application/json",
+              }),
         },
         // Never follow redirects when sending a search API subscription key.
         "error",
         signal,
+        body,
       );
     } catch {
       return { denied: "Public web search request failed or timed out." };
@@ -1544,7 +1726,20 @@ export function createPublicWebVerifyBinding(
     }
 
     try {
-      const parsed = JSON.parse(new TextDecoder("utf-8", { fatal: false }).decode(bytes)) as {
+      if (!braveKey) {
+        const payload = await readMeteredResponse(
+          new Response(new TextDecoder().decode(bytes)),
+          OPENAI_SEARCH_MODEL,
+          createdAt,
+          options.onUsage,
+          options.usageOwner,
+        );
+        const results = openAiResults(payload, maxResults);
+        return results.length
+          ? { backend: "openai", results }
+          : { denied: "No usable public search results. The search provider may be unavailable." };
+      }
+      const parsed = JSON.parse(new TextDecoder().decode(bytes)) as {
         web?: { results?: Array<{ title?: unknown; url?: unknown; description?: unknown }> };
       };
       const rawItems = Array.isArray(parsed.web?.results) ? parsed.web.results : [];
@@ -1599,16 +1794,18 @@ export function createPublicWebVerifyBinding(
     tools: [
       {
         name: PUBLIC_WEB_SEARCH_TOOL_NAME,
-        description:
-          "Run a stateless, unprivileged public web search to verify public business info (opening hours, addresses, specs). Never pass personal data, phone numbers, emails, IDs, or passphrases.",
+        description: owner
+          ? "Search the public web directly for current facts, restaurants, menus and prices. Use the public name and locality from recent dialogue. Open the official source with public_web_fetch. Never send private context, personal data or secrets."
+          : "Run a stateless, unprivileged public web search to verify public business info (opening hours, addresses, specs). Never pass personal data, phone numbers, emails, IDs, or passphrases.",
         inputSchema: publicWebSearchInputSchema,
         validateRawArguments: true as const,
       },
       {
         name: PUBLIC_WEB_FETCH_TOOL_NAME,
-        description:
-          "Fetch a public HTTPS webpage with zero cookies or authentication and return bounded plain text to verify public facts mid-call. Private networks, local hosts, and personal data in URLs are blocked.",
-        inputSchema: publicWebFetchInputSchema,
+        description: owner
+          ? "Read a public HTTPS page or text PDF. Follow relevant links (including full menus) and use url with nextOffset as offset for more text. Verify exact dishes and prices. Recommend a couple of choices in your own words. Omit popularity claims and rankings. Keep voice answers brief. Never send private data."
+          : "Fetch a public HTTPS webpage with zero cookies or authentication and return bounded plain text to verify public facts mid-call. Private networks, local hosts, and personal data in URLs are blocked.",
+        inputSchema: fetchSchema,
         validateRawArguments: true as const,
       },
     ],
@@ -1620,6 +1817,18 @@ export function createPublicWebVerifyBinding(
         return { kind: "denied", reason: `Unknown public web tool "${name}".` };
       }
 
+      const input =
+        name === PUBLIC_WEB_FETCH_TOOL_NAME ? fetchSchema.safeParse(rawArgs).data : undefined;
+      if (input && "offset" in input && input.offset !== undefined) {
+        const page = pages.get(input.url);
+        if (!page || page.nextOffset !== input.offset)
+          return {
+            kind: "denied",
+            reason: "Use the returned URL and nextOffset from the current lookup.",
+          };
+        return pageResult(input.url, page);
+      }
+
       if (lookupsUsed >= maxLookups) {
         return {
           kind: "denied",
@@ -1629,7 +1838,12 @@ export function createPublicWebVerifyBinding(
       // Consume budget before any network I/O to prevent blind probing/exfiltration retries.
       lookupsUsed += 1;
 
-      const { signal, cleanup } = createCombinedAbortSignal(timeoutMs, call.signal);
+      const { signal, cleanup } = createCombinedAbortSignal(
+        openAiKey && name === PUBLIC_WEB_SEARCH_TOOL_NAME
+          ? (options.timeoutMs ?? 15_000)
+          : timeoutMs,
+        call.signal,
+      );
       try {
         if (name === PUBLIC_WEB_SEARCH_TOOL_NAME) {
           const parsed = publicWebSearchInputSchema.safeParse(rawArgs);
@@ -1666,9 +1880,10 @@ export function createPublicWebVerifyBinding(
             }
           }
 
-          const searchResult = options.braveSearchApiKey
-            ? await runBraveSearch(query, maxResults, options.braveSearchApiKey, signal)
-            : await runDuckDuckGoSearch(query, maxResults, signal);
+          const searchResult =
+            owner || braveKey
+              ? await runSearchApi(query, maxResults, signal)
+              : await runDuckDuckGoSearch(query, maxResults, signal);
           if ("denied" in searchResult) {
             return { kind: "denied", reason: searchResult.denied };
           }
@@ -1683,36 +1898,42 @@ export function createPublicWebVerifyBinding(
           };
         }
 
-        const parsed = publicWebFetchInputSchema.safeParse(rawArgs);
-        if (!parsed.success) {
-          return { kind: "denied", reason: "Invalid public_web_fetch arguments." };
-        }
-        const fetched = await safeStatelessFetch(parsed.data.url, signal);
+        if (!input) return { kind: "denied", reason: "Invalid public_web_fetch arguments." };
+        const fetched = await safeStatelessFetch(input.url, signal);
         if (!fetched.ok) {
           return { kind: "denied", reason: fetched.reason };
         }
-
+        if (fetched.contentType === "application/pdf") {
+          if (fetched.truncated)
+            return { kind: "denied", reason: "PDF exceeds the download limit." };
+          try {
+            const text = await readPublicPdf(fetched.bytes, signal);
+            if (!text)
+              return { kind: "denied", reason: "No readable text in this PDF. It may be a scan." };
+            return pageResult(fetched.finalUrl, {
+              text,
+              contentType: fetched.contentType,
+              status: fetched.status,
+              truncated: false,
+              nextOffset: 0,
+            });
+          } catch {
+            return { kind: "denied", reason: "Could not extract PDF text. Try another source." };
+          }
+        }
         const decodedBody = new TextDecoder("utf-8", { fatal: false }).decode(fetched.bytes);
         const isHtml =
           fetched.contentType === "text/html" || fetched.contentType === "application/xhtml+xml";
         const extracted = isHtml
-          ? extractPlainTextFromHtml(decodedBody)
+          ? extractPlainTextFromHtml(decodedBody, owner ? fetched.finalUrl : undefined)
           : { text: decodedBody.trim() };
-        const boundedText = truncateUtf8(extracted.text, maxExtractedTextBytes);
-        const boundedTitle = extracted.title ? truncateUtf8(extracted.title, 200).text : undefined;
-
-        return {
-          kind: "untrusted",
-          source: PUBLIC_WEB_UNTRUSTED_SOURCE,
-          data: {
-            url: fetched.finalUrl,
-            status: fetched.status,
-            contentType: fetched.contentType,
-            ...(boundedTitle ? { title: boundedTitle } : {}),
-            text: boundedText.text,
-            truncated: fetched.truncated || boundedText.truncated,
-          },
-        };
+        return pageResult(fetched.finalUrl, {
+          ...extracted,
+          contentType: fetched.contentType,
+          status: fetched.status,
+          truncated: fetched.truncated,
+          nextOffset: 0,
+        });
       } finally {
         cleanup();
       }

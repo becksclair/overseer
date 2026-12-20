@@ -2204,7 +2204,7 @@ export async function placeCall(
   argv: string[],
   direct?: (scene: PartnerScene) => Promise<void>,
   guide?: (call: GuidedVoiceCall) => Promise<void>,
-  options?: { isolatedHome?: boolean },
+  options?: { isolatedHome?: boolean; webEvidence?: boolean },
 ): Promise<{ evidence: string; report: Record<string, unknown> }> {
   const selected = parseVoiceSelftestOptions(argv, Boolean(guide));
   if (
@@ -3273,6 +3273,35 @@ export async function placeCall(
           report.error = message;
         } else report.checkpointError = message;
       }
+    }
+    if (options?.webEvidence && options.isolatedHome) {
+      const events = [];
+      for await (const path of new Bun.Glob("diagnostics/diagnostics-*.jsonl").scan(scratch)) {
+        for (const line of (await readFile(join(scratch, path), "utf8")).split("\n")) {
+          if (!line) continue;
+          try {
+            const event = JSON.parse(line);
+            if (
+              event.type === "turn" ||
+              (event.type === "tool" &&
+                ["public_web_search", "public_web_fetch"].includes(event.name))
+            )
+              events.push(event);
+            if (event.type === "error" && event.source === "live")
+              events.push({ seq: event.seq, type: "live.error" });
+            if (event.type === "model.start")
+              events.push({
+                seq: event.seq,
+                type: event.type,
+                model: event.model,
+                task: event.task,
+              });
+          } catch {
+            continue;
+          }
+        }
+      }
+      report.webEvidence = events.toSorted((a, b) => a.seq - b.seq);
     }
     if (harnessTelemetry) await harnessTelemetry.flush().catch(() => undefined);
     if (phoneToolsLogPath) {

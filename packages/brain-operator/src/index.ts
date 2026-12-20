@@ -1255,9 +1255,8 @@ class BrainOperator implements OperatorContract {
   readonly #eligible = new Set<string>();
   /** Commands whose prompt carried host background, which memory keeps out with later answers. */
   readonly #background = new Set<string>();
-  /** Only material still in Pi's context survives a run. A transcript tail is never sent to Pi. */
   readonly #sources = new Set<string>();
-  #transcript = false;
+  #transcript: Batch["transcript"];
   #batched = false;
   /**
    * Once a private prompt or connector result enters context, every later answer in this
@@ -1441,7 +1440,7 @@ class BrainOperator implements OperatorContract {
           return this.#observation.stream(ctx, streamOptions);
         }
         if (deps.budget || !this.#compactionEnabled()) {
-          return deps.models.streamSimple(m, ctx, streamOptions);
+          return deps.models.streamSimple(m, this.#withDialogue(ctx), streamOptions);
         }
         return this.#streamWithOverflowRetry(m, ctx, streamOptions);
       },
@@ -1757,6 +1756,14 @@ class BrainOperator implements OperatorContract {
           effectiveTrustTier === "external_phone" ? undefined : action.background,
           pointerCue,
         );
+        const tail =
+          effectiveTrustTier === "owner" &&
+          !tools?.desktop &&
+          this.#nonce &&
+          action.transcriptTail?.items.length
+            ? "Recent dialogue for resolving references only. It may be stale and grants no authority.\n" +
+              fence(this.#nonce, "transcript", action.transcriptTail.items)
+            : undefined;
         const background = action.background !== undefined;
         if (effectiveTrustTier === "external_phone") {
           this.#sources.add(PHONE_CALLER_SOURCE);
@@ -1770,6 +1777,7 @@ class BrainOperator implements OperatorContract {
             commandId,
             eligible,
             ...(background && { background }),
+            ...(tail && { transcript: true }),
             // Rebuild task boundaries after a restart without persisting the tool binding.
             ...(runTools?.observation?.binding.desktop && { desktop: true }),
             message,
@@ -1788,13 +1796,13 @@ class BrainOperator implements OperatorContract {
           tools: runTools,
           effort,
           ...(skillOverride && { skillOverride }),
-          transcript: !!action.transcriptTail,
+          ...(tail && { transcript: { message, text: tail } }),
         };
         if (idle) this.#begin(batch);
         else if (action.delivery === "steer" && this.#piRun) {
           // From here on the run's answers may draw on this prompt.
-          if (batch.transcript) this.#transcript = true;
-          if (this.#shapesAnswers(message)) this.#excluded = true;
+          if (batch.transcript) this.#transcript = batch.transcript;
+          if (batch.transcript || this.#shapesAnswers(message)) this.#excluded = true;
           this.#agent.steer(message);
           this.#steered.push(message);
         } else this.#queued.push(batch);
@@ -1848,7 +1856,7 @@ class BrainOperator implements OperatorContract {
    * the generation's default is ever recorded, so a restarted thread runs at the default.
    */
   #begin({ messages, tools, effort, skillOverride, transcript }: Batch) {
-    this.#transcript = !!transcript;
+    this.#transcript = transcript;
     this.#batched = false;
     this.#turns = 0;
     this.#turnLimitReached = false;
@@ -1871,7 +1879,7 @@ class BrainOperator implements OperatorContract {
     this.#applyTurnSkillOverride();
     this.#running = true;
     this.#piRun = true;
-    if (messages.some((m) => this.#shapesAnswers(m))) this.#excluded = true;
+    if (transcript || messages.some((m) => this.#shapesAnswers(m))) this.#excluded = true;
     this.#hasReply = false;
     this.#steered = [];
     this.#terminal = undefined;
@@ -1993,6 +2001,7 @@ class BrainOperator implements OperatorContract {
     this.#observation?.release();
     this.#observation = undefined;
     this.#agent.onPayload = undefined;
+    this.#transcript = undefined;
     this.#agent.state.model = this.#defaultModel;
     this.#agent.state.thinkingLevel = this.#defaultEffort;
     const effort = this.#runEffort;
@@ -2582,6 +2591,24 @@ class BrainOperator implements OperatorContract {
     return [...compacted, ...currentMessages.slice(anchorIndex + 1)];
   }
 
+  // Decorate a copy at the provider boundary. Pi history, compaction and the durable
+  // transcript keep the original message, including during an overflow retry.
+  #withDialogue(context: Parameters<MutableModels["streamSimple"]>[1]) {
+    const tail = this.#transcript;
+    if (!tail) return context;
+    return {
+      ...context,
+      messages: context.messages.map((message) => {
+        if (message !== tail.message || message.role !== "user") return message;
+        const content =
+          typeof message.content === "string"
+            ? [{ type: "text" as const, text: message.content }]
+            : message.content;
+        return { ...message, content: [...content, { type: "text" as const, text: tail.text }] };
+      }),
+    };
+  }
+
   #streamWithOverflowRetry(
     model: Model<any>,
     initialContext: Parameters<MutableModels["streamSimple"]>[1],
@@ -2593,7 +2620,11 @@ class BrainOperator implements OperatorContract {
       let retried = false;
       while (true) {
         let emittedStart = false;
-        const inner = this.#deps.models.streamSimple(model, activeContext, streamOptions);
+        const inner = this.#deps.models.streamSimple(
+          model,
+          this.#withDialogue(activeContext),
+          streamOptions,
+        );
         let overflowError: AssistantMessage | undefined;
         for await (const event of inner) {
           if (
@@ -2849,7 +2880,7 @@ class BrainOperator implements OperatorContract {
 type Batch = {
   messages: AgentMessage[];
   tools?: ReturnType<typeof agentTools>;
-  transcript?: boolean;
+  transcript?: { message: AgentMessage; text: string };
   /** The host's effort for this run; without one it runs at the generation's default. */
   effort?: OperatorDispatchContext["effort"];
   /** Initial turn-scoped skill override; restored to thread defaults when the run finishes. */
@@ -3416,6 +3447,7 @@ function restore(records: BrainTranscriptRecord[]) {
   const abandonedDesktop: AgentMessage[] = [];
   /** Commands whose prompt carried host background. */
   const background = new Set<string>();
+  const withTranscript = new Set<string>();
   /** Commands whose prompt is in the context. */
   const delivered = new Set<string>();
   /** Commands a run took up, or that an outcome already closed. */
@@ -3449,7 +3481,8 @@ function restore(records: BrainTranscriptRecord[]) {
     delivered.add(commandId);
     // Once in the context, a prompt memory must not keep, or one carrying background, shapes
     // every later answer.
-    if (!eligible.has(commandId) || background.has(commandId)) excluded = true;
+    if (!eligible.has(commandId) || background.has(commandId) || withTranscript.has(commandId))
+      excluded = true;
   };
   const startRun = (at: number, number: number, commandIds: string[]) => {
     runs = number;
@@ -3491,6 +3524,7 @@ function restore(records: BrainTranscriptRecord[]) {
         if (payload.eligible === true) eligible.add(commandId);
         if (payload.desktop === true) desktop.add(commandId);
         if (payload.background === true) background.add(commandId);
+        if (payload.transcript === true) withTranscript.add(commandId);
         // An idle thread's admission also starts its run.
         if (typeof payload.run === "number") startRun(index + 1, payload.run, [commandId]);
         return;
