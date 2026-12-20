@@ -13,6 +13,7 @@ import {
   type VoiceLocale,
 } from "@overseer/protocol";
 import {
+  type UsageObserver,
   createAnswerPicker,
   createTandemPicker,
   createToolIntentJudge,
@@ -981,7 +982,18 @@ async function startDaemon(
       phoneToolsFixture)
   )
     throw new StartupError("A fork checkpoint requires an isolated recorded owner selftest.");
+  const onAuxiliaryUsage: UsageObserver = (usage, owner) => {
+    try {
+      const logicalCallId = ledger.usage.recordAuxiliaryUsage(usage, owner);
+      if (owner && logicalCallId)
+        voice?.broadcastCallCostUpdated(owner.voiceSessionId, logicalCallId);
+    } catch (error) {
+      console.error("Usage event could not be recorded", errorMessage(error));
+    }
+  };
+  const classifier = createDecisionsClassifier({ apiKey: openAiApiKey, onUsage: onAuxiliaryUsage });
   const decisions = {
+    onUsage: onAuxiliaryUsage,
     apiKey: openAiApiKey,
     fetch: notedJudgeFetch(),
     onError: (error: unknown) => console.error("Decisions request failed", errorMessage(error)),
@@ -1061,6 +1073,7 @@ async function startDaemon(
     log: (message) => console.log(message),
   });
   const openAiRealtime = new OpenAiLiveGateway({
+    onDecisionUsage: onAuxiliaryUsage,
     apiKey: openAiApiKey,
     audioControlFlags: resolveLiveAudioControlFlags(process.env),
     async onFunctionCall(call) {
@@ -1343,7 +1356,7 @@ async function startDaemon(
       : undefined,
     analysisMode: {
       brain: brain.manager,
-      classify: createDecisionsClassifier({ apiKey: openAiApiKey }),
+      classify: classifier,
       model: brain.foreground
         ? {
             instanceId: brain.foreground.provider,

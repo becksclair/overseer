@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import type { OperatorModelSelection } from "@overseer/operator-contract";
-import type { TandemPicker } from "@overseer/provider-openai";
+import type { TandemPicker, UsageOwner } from "@overseer/provider-openai";
 import type { ResolvedTandem, TandemSelection } from "./subagents-config.ts";
 
 /**
@@ -223,6 +223,7 @@ export type ChoiceOutcome =
 export async function chooseTandem(
   options: Pick<TaskEffortOptions, "probe" | "pick" | "timeoutMs">,
   request: {
+    usageCall?: UsageOwner;
     excerpt: string;
     candidates: readonly ResolvedTandem[];
     signal: AbortSignal;
@@ -255,11 +256,14 @@ export async function chooseTandem(
   let answer: string | undefined;
   try {
     const picked = await Promise.race([
-      options.pick({
-        excerpt: request.excerpt,
-        candidates: request.candidates.map(({ name, description }) => ({ name, description })),
-        signal,
-      }),
+      options.pick(
+        {
+          excerpt: request.excerpt,
+          candidates: request.candidates.map(({ name, description }) => ({ name, description })),
+          signal,
+        },
+        request.usageCall,
+      ),
       aborted,
     ]);
     if (picked === ABORTED) return ended() ?? { state: "none", reason: "cancelled" };

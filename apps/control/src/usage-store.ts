@@ -1,3 +1,4 @@
+import type { AuxiliaryUsage, UsageOwner } from "@overseer/provider-openai";
 import type { Database } from "bun:sqlite";
 import {
   priceLlmUsage,
@@ -452,6 +453,21 @@ export function resolveUsageVoiceSessionId(
 
 export class UsageStore {
   constructor(private readonly database: Database) {}
+
+  recordAuxiliaryUsage(usage: AuxiliaryUsage, owner?: UsageOwner) {
+    const logicalCallId =
+      owner &&
+      ("logicalCallId" in owner
+        ? owner.logicalCallId
+        : this.logicalCallForLeg(owner.voiceSessionId, owner.providerSessionId));
+    this.recordLlmUsage({
+      ...usage,
+      surface: "ephemeral",
+      logicalCallId,
+      voiceSessionId: logicalCallId ? owner?.voiceSessionId : null,
+    });
+    return logicalCallId;
+  }
 
   recordLlmUsage(input: RecordLlmUsageInput): UsageEventRecord {
     const inputTokens = clampCount(input.inputTokens);

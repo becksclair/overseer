@@ -11,6 +11,13 @@
  * the control runtime adds the surrounding conversation to a new task).
  * Results go back as commentary, which the voice model speaks in its own words.
  */
+export {
+  readMeteredResponse,
+  type AuxiliaryUsage,
+  type UsageObserver,
+  type UsageOwner,
+} from "./request-usage.ts";
+import type { UsageObserver } from "./request-usage.ts";
 import {
   alternatives,
   intentSnapshot,
@@ -664,6 +671,7 @@ export type LiveGatewayOptions = {
   }) => void | Promise<void>;
   /** Judges user turns. Defaults to the Decisions API. */
   classify?: TurnClassifier;
+  onDecisionUsage?: UsageObserver;
   /**
    * Judges the register of the conversation after each user turn. When it changes, the voice
    * model gets one standing line saying how to pitch itself. Off when not given.
@@ -1577,6 +1585,7 @@ export class OpenAiLiveGateway {
       options.classify ??
       createDecisionsClassifier({
         apiKey: options.apiKey,
+        onUsage: options.onDecisionUsage,
         ...(options.fetch ? { fetch: options.fetch as typeof fetch } : {}),
         ...(options.onError ? { onError: options.onError } : {}),
       });
@@ -4728,9 +4737,13 @@ export class OpenAiLiveGateway {
     const started = Date.now();
     try {
       let answer: TurnAnswer | undefined;
-      const verdict = await judge(dialogue, (raw) => {
-        answer = raw;
-      });
+      const verdict = await judge(
+        dialogue,
+        (raw) => {
+          answer = raw;
+        },
+        { voiceSessionId: call.voiceSessionId, providerSessionId: call.providerSessionId },
+      );
       // A later turn's verdict already applied wins over this one.
       if (!verdict || call.closed || call.analysis || userTurn < state.applied) return;
       state.applied = userTurn;
@@ -5112,7 +5125,11 @@ export class OpenAiLiveGateway {
   /** The classifier's verdict, with how sure it was kept for the host's log. */
   private async judge(call: ActiveCall, turn: DialogueTurn, input: TurnIntentRequest) {
     const sink = this.causal.get(turn)?.sink;
-    if (!this.opts.onDiagnostic && !sink) return this.classify(input);
+    const owner = {
+      voiceSessionId: call.voiceSessionId,
+      providerSessionId: call.providerSessionId,
+    };
+    if (!this.opts.onDiagnostic && !sink) return this.classify(input, owner);
     let threshold: number | null = null;
     let thresholdLabel: string | null = null;
     const started = performance.now();
@@ -5129,14 +5146,17 @@ export class OpenAiLiveGateway {
         input,
       });
     try {
-      const intent = await this.classify({
-        ...input,
-        onAnswer: (given) => (answer = given),
-        onThreshold: (label, value) => {
-          thresholdLabel = label;
-          threshold = value;
+      const intent = await this.classify(
+        {
+          ...input,
+          onAnswer: (given) => (answer = given),
+          onThreshold: (label, value) => {
+            thresholdLabel = label;
+            threshold = value;
+          },
         },
-      });
+        owner,
+      );
       if (answer)
         sink?.({
           type: "decision",
@@ -6328,10 +6348,14 @@ export class OpenAiLiveGateway {
       const started = Date.now();
       let raw: TurnAnswer | undefined;
       let threshold: number | undefined;
-      const wanted = await classify(context, (answer, value) => {
-        raw = answer;
-        threshold = value;
-      });
+      const wanted = await classify(
+        context,
+        (answer, value) => {
+          raw = answer;
+          threshold = value;
+        },
+        { voiceSessionId: call.voiceSessionId, providerSessionId: call.providerSessionId },
+      );
       sink?.({
         type: "decision",
         decision: {

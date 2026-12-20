@@ -60,11 +60,14 @@ export type QuietPrepBrain = {
  * candidates' descriptions. Its answer is untrusted: anything but a candidate's name, or no answer
  * in time, selects the static tandem.
  */
-export type QuietPrepPicker = (request: {
-  excerpt: string;
-  candidates: readonly { name: string; description: string }[];
-  signal: AbortSignal;
-}) => Promise<string | undefined>;
+export type QuietPrepPicker = (
+  request: {
+    excerpt: string;
+    candidates: readonly { name: string; description: string }[];
+    signal: AbortSignal;
+  },
+  owner?: OperatorDispatchContext["usageCall"],
+) => Promise<string | undefined>;
 
 /** Adaptive selection for the child: a validated candidate set and the picker that chooses. */
 export type QuietPrepAdaptive = {
@@ -86,6 +89,7 @@ async function selectTandem(
   excerpt: string,
   signal: AbortSignal,
   current: () => boolean,
+  owner?: OperatorDispatchContext["usageCall"],
 ): Promise<ResolvedTandem | undefined> {
   const { selection } = adaptive;
   // Checked with nothing awaited before the call, so an ended lane never reaches the picker.
@@ -106,9 +110,9 @@ async function selectTandem(
     const candidates = selection.candidates.map(({ name, description }) => ({ name, description }));
     let picked: Promise<string | undefined>;
     try {
-      picked = Promise.resolve(adaptive.pick({ excerpt, candidates, signal: pickSignal })).catch(
-        () => undefined,
-      );
+      picked = Promise.resolve(
+        adaptive.pick({ excerpt, candidates, signal: pickSignal }, owner),
+      ).catch(() => undefined);
     } catch {
       picked = Promise.resolve(undefined);
     }
@@ -261,7 +265,13 @@ export async function runQuietPrepChild(options: {
     // A fresh credential check, not the manager's last known state: no pick for a child that
     // could not run.
     if (!(await probed(brain, signal))) return NOT_COMPLETED;
-    const tandem = await selectTandem(adaptive, excerpt, signal, options.current);
+    const tandem = await selectTandem(
+      adaptive,
+      excerpt,
+      signal,
+      options.current,
+      options.usageCall,
+    );
     if (!tandem) return NOT_COMPLETED;
     model = tandem.model;
     // Again with nothing awaited before creation: the call may have changed as selection returned.

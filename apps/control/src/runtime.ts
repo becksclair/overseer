@@ -2840,11 +2840,18 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const { connectionEpoch } = connection;
     const ownerEventId = latestSessionOwnerEventId(ledger.database, sessionId);
     if (!ownerEventId) return;
+    const classify = options.analysisMode?.classify;
     return createAnalysisReplay({
       ...hooks,
       sessionId,
       ledger: turnLedger,
-      classify: options.analysisMode?.classify,
+      classify:
+        classify &&
+        ((request) =>
+          classify(request, {
+            voiceSessionId: sessionId,
+            logicalCallId: callIdForUsage(connection),
+          })),
       isCurrent: () =>
         !closing &&
         analysisCoordinator?.epoch(sessionId) === epoch &&
@@ -3666,6 +3673,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     effortChoicesInFlight.set(claimed.commandId, abort);
     try {
       const outcome = await chooseTandem(config, {
+        usageCall: taskUsageCall(claimed),
         excerpt: claimed.instruction,
         candidates,
         signal: abort.signal,
@@ -8878,10 +8886,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     let verdict: Awaited<ReturnType<ReplyJudge>> = "complete";
     if (options.judgeReply && !task.askedForRest)
       try {
-        verdict = await options.judgeReply({
-          asked: [task.instruction, ...(task.additions ?? [])],
-          reply: task.replyText!,
-        });
+        verdict = await options.judgeReply(
+          {
+            asked: [task.instruction, ...(task.additions ?? [])],
+            reply: task.replyText!,
+          },
+          taskUsageCall(task),
+        );
       } catch (error) {
         options.onError?.(error);
       }
@@ -9088,7 +9099,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           const retried = task.retried;
           task.pendingReplyChecks = (task.pendingReplyChecks ?? 0) + 1;
           task.replyChecks = (task.replyChecks ?? Promise.resolve())
-            .then(() => judge(event.text).catch(() => false))
+            .then(() => judge(event.text, taskUsageCall(task)).catch(() => false))
             .then((narration) => {
               if (task.retried !== retried) return;
               if (narration) (task.narration ??= []).push(event.text);
@@ -10575,13 +10586,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       if (waiting) {
         const said = sanitizedInstruction;
         const picks = options.pickAnswers
-          ? await options.pickAnswers({
-              questions: waiting.questions.map((asked) => ({
-                question: asked.question,
-                options: asked.options.map((option) => option.label),
-              })),
-              said,
-            })
+          ? await options.pickAnswers(
+              {
+                questions: waiting.questions.map((asked) => ({
+                  question: asked.question,
+                  options: asked.options.map((option) => option.label),
+                })),
+                said,
+              },
+              usageForLeg(call.voiceSessionId, call.providerSessionId),
+            )
           : [];
         if (!isActive(task) || task.question !== waiting) return;
         task.question = undefined;

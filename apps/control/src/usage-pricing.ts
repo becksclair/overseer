@@ -641,12 +641,14 @@ export function priceLlmUsage(input: {
   const totalInputTokens = inputTokens + cachedInputTokens + cacheWriteTokens;
   const { rates, appliedTierAbove } = resolveEffectiveTokenRates(entry, totalInputTokens);
 
-  const costUsd = roundUsd(
-    (inputTokens * rates.inputPerMillionUsd +
-      cachedInputTokens * rates.cachedInputPerMillionUsd +
-      cacheWriteTokens * rates.cacheWritePerMillionUsd +
-      outputTokens * rates.outputPerMillionUsd) /
-      1_000_000,
+  const costUsd = Number(
+    (
+      (inputTokens * rates.inputPerMillionUsd +
+        cachedInputTokens * rates.cachedInputPerMillionUsd +
+        cacheWriteTokens * rates.cacheWritePerMillionUsd +
+        outputTokens * rates.outputPerMillionUsd) /
+      1_000_000
+    ).toPrecision(15),
   );
 
   return {
