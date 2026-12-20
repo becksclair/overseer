@@ -2384,18 +2384,45 @@ describe("OpenAiLiveGateway", () => {
         live.say("Nice weather.");
         await Bun.sleep(50);
         expect(live.classified).toHaveLength(1);
+        const second = Promise.withResolvers<void>();
+        live.state.classifyGate = second.promise;
         live.delegate("remark");
         if (when === "after") await Bun.sleep(65);
         gate.resolve();
+        await Bun.sleep(10);
+        live.state.intent = "unsure";
+        second.resolve();
         await Bun.sleep(70);
         expect(live.calls).toEqual([]);
-        if (when === "before") expect(live.classified).toHaveLength(1);
+        expect(live.classified).toHaveLength(1);
         expect(live.appends("commentary")).toMatchObject([{ delegation_id: "remark" }]);
       } finally {
         live.gateway.closeAll();
       }
     },
   );
+
+  test("a handoff joins a pending interruption once even when the verdict is uncertain", async () => {
+    const live = harness({ intent: "unsure" });
+    try {
+      await live.start();
+      live.state.activeTask = "Count the test items";
+      const gate = Promise.withResolvers<void>();
+      live.state.classifyGate = gate.promise;
+      live.say("Only the green ones.");
+      await Bun.sleep(50);
+      live.delegate("amend");
+      await Bun.sleep(65);
+      gate.resolve();
+      await Bun.sleep(30);
+      expect(live.classified).toHaveLength(1);
+      expect(live.calls).toMatchObject([
+        { name: "steer_operator", providerCallId: "amend", instruction: "Only the green ones." },
+      ]);
+    } finally {
+      live.gateway.closeAll();
+    }
+  });
 
   test("a fresh external phone correction can be handed off after transcription", async () => {
     const live = harness({ sessionChannel: "phone_call", intent: "cancel" });

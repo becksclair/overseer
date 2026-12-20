@@ -903,7 +903,7 @@ type OpenTurn = {
   analysisSilentThinkingSent?: true;
 };
 /** A finished user turn with the conversation that led up to it. */
-type Request = { turn: DialogueTurn; context: Dialogue };
+type Request = { turn: DialogueTurn; context: Dialogue; activeHandoff?: string[] };
 
 type PreAnalysisSnapshot = {
   dialogue: Dialogue;
@@ -4999,6 +4999,10 @@ export class OpenAiLiveGateway {
           (this.desktopMode(call) && !turn.provisionalVisual)
         )
           return this.tell(call, delegationId, openAiPrompts(call.locale).noFreshRequest);
+        if (request.activeHandoff) {
+          request.activeHandoff.push(delegationId);
+          return;
+        }
         void this.route(call, request, delegationId);
       }, this.timing.orphanDelegationMs),
     };
@@ -5491,6 +5495,7 @@ export class OpenAiLiveGateway {
         call.ordinary?.discard();
         // The voice model says "cancelling" without telling anyone, so every turn spoken while
         // work runs is judged here.
+        if (!delegationId) request.activeHandoff = folded;
         const judged = await this.judgeTurn(
           call,
           request.turn,
@@ -5499,7 +5504,8 @@ export class OpenAiLiveGateway {
           folded,
         );
         const { intent } = judged;
-        delegationId = judged.delegationId;
+        request.activeHandoff = undefined;
+        delegationId = judged.delegationId ?? folded.shift();
         if (superseded()) return;
         if (intent === "hangup") {
           this.routeHangup(call, request.turn, delegationId, folded);
@@ -5640,6 +5646,7 @@ export class OpenAiLiveGateway {
         unclaimed.push(waiting);
       });
     } catch (error) {
+      if (request.activeHandoff === folded) request.activeHandoff = undefined;
       if (trace && trace.attempt === attempt) trace.sink({ type: "status", status: "failed" });
       this.diagnose(call, "turn.route_failed", { startMs: request.turn.startMs, error });
       this.opts.onError?.(error);
