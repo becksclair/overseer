@@ -608,6 +608,7 @@ export function resolveEffectiveTokenRates(
 }
 
 export function priceLlmUsage(input: {
+  webSearchCalls?: number;
   provider: string;
   model: string;
   billingMode?: BillingMode;
@@ -641,13 +642,15 @@ export function priceLlmUsage(input: {
   const totalInputTokens = inputTokens + cachedInputTokens + cacheWriteTokens;
   const { rates, appliedTierAbove } = resolveEffectiveTokenRates(entry, totalInputTokens);
 
+  const searchFee = input.provider === "openai" ? clampTokenCount(input.webSearchCalls) * 0.01 : 0;
   const costUsd = Number(
     (
       (inputTokens * rates.inputPerMillionUsd +
         cachedInputTokens * rates.cachedInputPerMillionUsd +
         cacheWriteTokens * rates.cacheWritePerMillionUsd +
         outputTokens * rates.outputPerMillionUsd) /
-      1_000_000
+        1_000_000 +
+      searchFee
     ).toPrecision(15),
   );
 

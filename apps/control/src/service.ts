@@ -670,7 +670,7 @@ export type ControlServiceOptions = {
   /** Called when 1Password settings or credentials change so active secret-backed transports can reset. */
   onOnePasswordSettingsChanged?: () => void | Promise<void>;
   /** A fresh reader per direct owner request, including all its continuations. */
-  ownerWeb?: () => OperatorToolBinding;
+  ownerWeb?: (voiceSessionId?: string) => OperatorToolBinding;
   /** Optional unprivileged public-web verification tools for `external_phone` calls. */
   publicWebVerify?: OperatorToolBinding | ((sessionId: string) => OperatorToolBinding | undefined);
   /** Safe scrubbed Personal Reference reader (Track 1D) for `external_public` phone calls. */
@@ -6976,7 +6976,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         !phoneCallSession &&
         initialTrustTier === "owner" &&
         (trigger === "user" || allowVoicePlugins)
-          ? options.ownerWeb?.()
+          ? options.ownerWeb?.(allowVoicePlugins ? sessionId : undefined)
           : undefined;
       const ownerVisuals =
         !!options.apparition &&

@@ -106,7 +106,7 @@ export function scoreConversation(scene: Scene, events: Event[]) {
       /l[ao]s gomez/u.test(fold(e.args?.query)) &&
       /pobla|farnals/u.test(fold(e.args?.query)) &&
       e.result.data?.results?.length &&
-      ["brave", "exa"].includes(e.result.data.backend ?? ""),
+      ["brave", "openai"].includes(e.result.data.backend ?? ""),
   );
   if (
     !search?.task ||
@@ -134,6 +134,8 @@ export function scoreConversation(scene: Scene, events: Event[]) {
     if (!/\d+[.,]\d{2}\s*€/u.test(menu)) continue;
     foundMenu = true;
     if (spanish) {
+      if (/\b(?:el|la) mas (?:pedid[oa]|vendid[oa]|popular)\b/u.test(answer))
+        return "Unsupported bestseller claim";
       if (
         /\b(?:yo me mojaria|para picar|pediria|yo iria|recomiendo|probaria|pedid|empezaria|para compartir|me iria|os diria|arrancaria|para empezar|me quedo|iria a por|pide)\b/u.test(
           answer,
@@ -197,6 +199,7 @@ if (import.meta.main) {
       console.log(
         e.name,
         e.args,
+        e.result?.data?.backend ?? "",
         e.result?.reason ?? e.result?.data?.url ?? e.result?.data?.results?.length,
       );
   }

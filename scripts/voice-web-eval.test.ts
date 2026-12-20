@@ -39,6 +39,12 @@ test("Marta recommends a dish from the official menu after a separate mention", 
   ).toBeUndefined();
   expect(scoreConversation("es-menu", [...turns, { type: "live.error" }, answer])).toBeDefined();
   expect(scoreConversation("es-menu", [...turns, assistant("Yo pediría pizza.")])).toBeDefined();
+  expect(
+    scoreConversation("es-menu", [
+      ...turns,
+      assistant("Para compartir, las croquetas, que presentan como el más pedido de la casa."),
+    ]),
+  ).toBeDefined();
   expect(scoreConversation("es-menu", [...turns.slice(0, -1), answer, fetch])).toBeDefined();
   expect(
     scoreConversation("es-menu", [...turns.slice(0, -1), { ...fetch, task: "other" }, answer]),

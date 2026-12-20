@@ -2,6 +2,7 @@ import { createVisionLane } from "./vision-lane.ts";
 import { expect, test } from "bun:test";
 import {
   createDecisionsClassifier,
+  readMeteredResponse,
   createReplyJudge,
   createAnswerPicker,
 } from "@overseer/provider-openai";
@@ -184,4 +185,49 @@ test("Responses inspection meters a real screen read, keeps unowned work monthly
   } finally {
     db.close();
   }
+});
+
+test("owner web searches count the hosted tool fee once alongside tokens, with billed totals taking precedence", () => {
+  const db = new Ledger(":memory:");
+  try {
+    db.usage.upsertVoiceUsage({ ...first, ...leg, activeSeconds: 15 });
+    const usage = {
+      provider: "openai",
+      model: "gpt-5.4-mini",
+      requestId: "resp_search",
+      createdAt: new Date().toISOString(),
+      webSearchCalls: 1,
+      inputTokens: 8000,
+      cachedInputTokens: 0,
+      cacheWriteTokens: 0,
+      outputTokens: 100,
+    };
+    const cost = () => db.usage.callRollup("shared", "origin").totalCostUsd;
+    const base = cost();
+    db.usage.recordAuxiliaryUsage(usage, leg);
+    db.usage.recordAuxiliaryUsage(usage, leg);
+    expect(cost() - base).toBeCloseTo(0.01645, 8);
+    db.usage.recordAuxiliaryUsage({ ...usage, reportedCostUsd: 0.018 }, leg);
+    expect(cost() - base).toBeCloseTo(0.018, 8);
+  } finally {
+    db.close();
+  }
+});
+
+test("web fees respect the provider's billable count and exclude page opens", async () => {
+  const calls: number[] = [];
+  for (const count of [0, 2, undefined]) {
+    const response = Response.json({
+      tool_usage: { web_search: { num_requests: count } },
+      output: ["search", "open_page", "find_in_page"].map((type) => ({
+        type: "web_search_call",
+        status: "completed",
+        action: { type },
+      })),
+    });
+    await readMeteredResponse(response, "gpt-5.4-mini", new Date().toISOString(), (usage) =>
+      calls.push(usage.webSearchCalls ?? 0),
+    );
+  }
+  expect(calls).toEqual([0, 2, 1]);
 });
