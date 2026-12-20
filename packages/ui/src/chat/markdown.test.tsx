@@ -181,3 +181,33 @@ test("preview-capable links request metadata only on interaction and never mark 
   expect(html).toContain(`href="https://github.com.invalid/acme/repo/pull/15"`);
   expect(html).not.toContain("PR #");
 });
+
+test("only live assistant prose embeds an Apparition UUID, leaving code and links inert", () => {
+  const marker = "[[apparition:2a281042-5ad0-46c1-b3d2-3bc82c4c6a51]]";
+  const text = [
+    "Picks " + marker,
+    "`" + marker + "`",
+    "[" + marker + "](https://example.org)",
+    "```\n" + marker + "\n```",
+    "[[apparition:not-an-id]]",
+  ].join("\n\n");
+  const show = (role: "user" | "assistant" | "activity") =>
+    renderToStaticMarkup(
+      <ChatMarkdown
+        row={{ role, text }}
+        options={{
+          apparition: async () => {
+            throw new Error("Unexpected read");
+          },
+        }}
+      />,
+    );
+  const html = show("assistant");
+  expect(html.match(/class="chat-scene"/g)).toHaveLength(1);
+  expect(html).toContain("Picks ");
+  expect(html).toContain("[[apparition:not-an-id]]");
+  expect(html).toContain("<code>" + marker + "</code>");
+  expect(show("user")).not.toContain("chat-scene");
+  expect(show("activity")).not.toContain("chat-scene");
+  expect(render(marker)).toContain(marker);
+});

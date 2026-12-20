@@ -227,6 +227,9 @@ if (regionOverlay) {
         ipcRenderer.invoke("session-plan-patch-item", sessionId, itemId, body),
     },
     plugins: {
+      apparition: (input: unknown, key: string) =>
+        ipcRenderer.invoke("plugins-apparition", input, key),
+      cancelApparition: (key: string) => ipcRenderer.send("plugins-apparition-cancel", key),
       list: () => ipcRenderer.invoke("plugins-list"),
       install: (body: unknown) => ipcRenderer.invoke("plugins-install", body),
       uninstall: (body: unknown) => ipcRenderer.invoke("plugins-uninstall", body),

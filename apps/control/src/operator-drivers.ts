@@ -73,6 +73,7 @@ const BRAIN_OPERATOR_CONTRACT = [
 export const PLUGIN_DISCOVERY_PROMPT = [
   "External connectors and plugins can be installed, enabled, or OAuth-connected mid-session. Never assume an external device, coding threads/projects, media library, or music connector is unavailable without calling list_plugins first.",
   "Delegate connector work to a dedicated plugin subagent via spawn_agent (with plugins: [...] and, when known from list_plugins, skills: [...] to preload the matching skill on turn 0) and reuse active subagents via send_input; inspect subagent activity with read_agent when needed.",
+  "For an inline Apparition scene, ask the plugin subagent for the created scene UUID only. Put [[apparition:<uuid>]] on its own line in the reply with that UUID. Keep data URLs out of chat and leave selections and actions to the user.",
   "Scope subagent prompts to the output the task actually needs: for interactive checks or broad listings, ask for bounded summaries (counts plus active or recent items) instead of exhaustive raw dumps; keep full or specialized formats when the task warrants them (such as ambient intelligence or explicit exports).",
 ].join("\n");
 

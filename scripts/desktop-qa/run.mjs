@@ -19,6 +19,7 @@ const interactive = process.argv.includes("--interactive");
 const attachments = process.argv.includes("--attachments");
 const phoneInbox = process.argv.includes("--phone-inbox");
 const look = process.argv.includes("--look");
+const apparition = process.argv.includes("--apparition");
 const permissions = process.argv.includes("--permissions");
 const glass = process.argv.includes("--glass");
 const camera = process.argv.includes("--camera");
@@ -34,6 +35,7 @@ const fixture = spawn(
   [
     join(home, "sessions.sqlite"),
     marker,
+    ...(apparition ? ["--apparition"] : []),
     ...(permissions ? ["--permissions"] : []),
     ...(glass ? ["--glass"] : []),
     ...(attachments ? ["--attachments"] : []),
@@ -694,7 +696,59 @@ try {
   await browse.click();
   const card = page.locator(`[role="option"][data-session-id="${marker}"]`);
   await card.waitFor({ state: "visible" });
-  if (permissions) {
+  if (apparition) {
+    await mkdir("test-results", { recursive: true });
+    const reads = [];
+    lines.on("line", (entry) => reads.push(JSON.parse(entry).read));
+    await selectQaSession(page);
+    const input = page.locator("#task-input");
+    await input.fill("Show my picks.");
+    await input.press("Enter");
+    const scene = page.getByRole("group", { name: "Apparition" });
+    const second = scene.getByRole("button", { name: /After hours/ });
+    const approval = page.getByRole("region", { name: "Confirm plugin action" });
+    await second.waitFor({ timeout: 8000 });
+    await delay(2300);
+    assert.deepEqual(reads.slice(0, 2), ["full", 1]);
+    assert(await scene.locator("img").evaluate((image) => image.naturalWidth > 0));
+    assert(!(await page.locator("#timeline").innerText()).includes("data:image/"));
+    assert.equal(await approval.count(), 0);
+    await second.click();
+    await press(approval, "Allow once");
+    await scene.getByRole("button", { name: /Orbits/, pressed: true }).waitFor();
+    assert.equal(reads.at(-1), "full");
+    await second.click();
+    await press(approval, "Allow once");
+    await scene.getByText("A midnight adventure.").waitFor();
+    for (const theme of ["light", "dark"]) {
+      await useTheme(page, theme);
+      await delay(350);
+      assert(await scene.evaluate((node) => node.scrollWidth <= node.clientWidth + 1));
+      await page.screenshot({ path: `test-results/apparition-${theme}.png` });
+    }
+    await press(scene, "Play");
+    await approval.waitFor();
+    assert.match(await approval.innerText(), /"actionId":"play"/);
+    await press(approval, "Deny");
+    await scene.getByText(/Interaction unconfirmed/).waitFor();
+    await page.locator("#chat-drawer-toggle").click();
+    await delay(400);
+    const paused = reads.length;
+    await delay(2250);
+    assert.equal(reads.length, paused);
+    await page.locator("#chat-drawer-toggle").click();
+    await scene.getByText("A midnight adventure.").waitFor();
+    await press(scene, "Play");
+    await approval.waitFor();
+    await press(scene, "Close scene");
+    await approval.waitFor({ state: "hidden", timeout: 5000 });
+    await scene.waitFor({ state: "detached" });
+    const closed = reads.length;
+    await delay(2250);
+    assert.equal(reads.length, closed);
+    await writeFile("test-results/apparition.json", JSON.stringify({ reads, paused, closed }));
+    await closeApp();
+  } else if (permissions) {
     await mkdir("test-results", { recursive: true });
     await selectQaSession(page);
     await proveApprovals(page, lines);

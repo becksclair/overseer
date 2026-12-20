@@ -1,10 +1,11 @@
+import { withoutApparition, apparitionFallback } from "@overseer/protocol";
 import { basename } from "node:path";
 import { fileURLToPath } from "node:url";
 import { fromMarkdown } from "mdast-util-from-markdown";
 import { gfmTableFromMarkdown } from "mdast-util-gfm-table";
 import { gfmTable } from "micromark-extension-gfm-table";
 
-export const DISPLAY_SUMMARY = "The result is in the chat.";
+export const DISPLAY_SUMMARY = apparitionFallback;
 
 export interface LocalMediaLink {
   start: number;
@@ -84,13 +85,14 @@ export function localMediaLinks(text: string): LocalMediaLink[] {
 /** A final containing visual content still has a separate, readable spoken result. */
 export function spokenRichReply(text: string): string | undefined {
   if (!text.includes("[") && !/^\s*(?:`{3,}|~{3,}|\$\$)|\|/m.test(text)) return;
-  const document = fromMarkdown(text, {
+  const projected = withoutApparition(text);
+  const document = fromMarkdown(projected, {
     extensions: [gfmTable()],
     mdastExtensions: [gfmTableFromMarkdown()],
   });
   const paragraphs: string[] = [];
   const media = new Set(documentMediaLinks(document).map((link) => link.start));
-  let rich = media.size > 0;
+  let rich = media.size > 0 || text.trim() !== projected;
   type Block = (typeof document.children)[number];
   function spoken(node: Block): string {
     // A paragraph starts at its first link's offset, so only the link itself is omitted.

@@ -8,6 +8,7 @@ import type { Element, Nodes, Root } from "hast";
 import { Code2, Network, WrapText } from "lucide-react";
 import { EDITABLE_TABLE_FENCE, parseEditableMarkdownTable } from "@overseer/protocol";
 import { EditableTableCard } from "../editable-table-card.tsx";
+import { embedApparitionScenes } from "./apparition-scene.tsx";
 import { CopyButton } from "./copy-button.tsx";
 import { MarkdownLink } from "./markdown-link.tsx";
 import { Media, PreviewableImage } from "./media.tsx";
@@ -237,7 +238,14 @@ export function ChatMarkdown({
         />
       );
     };
+    const request = options.apparition;
     return {
+      ...(request &&
+        row.role === "assistant" && {
+          p: ({ children, className }) => (
+            <p className={className}>{embedApparitionScenes(children, request)}</p>
+          ),
+        }),
       pre: ({ node }) => <Fence node={node} options={options} />,
       code: ({ className, children }) =>
         className?.includes("math-inline") ? (
@@ -263,7 +271,7 @@ export function ChatMarkdown({
         )),
       table: ({ children }) => <MarkdownTable>{children}</MarkdownTable>,
     };
-  }, [options, row.assets]);
+  }, [options, row.assets, row.role]);
 
   // Append unmentioned attachments after parsing, so code examples and escaped Markdown
   // never hide a real attachment and reference-style links resolve like inline links.

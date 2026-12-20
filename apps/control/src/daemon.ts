@@ -1384,6 +1384,7 @@ async function startDaemon(
     deferredTools,
     workGraph,
     plugins: pluginManager,
+    apparition: pluginMcpPool,
     connectorEvents,
     onePassword,
     phoneLinePassphrase,
