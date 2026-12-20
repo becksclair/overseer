@@ -8435,6 +8435,17 @@ export class OpenAiLiveGateway {
       if (!this.append(call, kind, id, content))
         throw Object.assign(new Error("sideband send failed"), { code: "send-failed" });
     };
+    const deliverResult = (summary: string) => {
+      // Live rejects appends over 500 tokens. A byte is a conservative token bound.
+      // Only the last part should trigger speech and release the native delegation.
+      const parts = splitText(summary, APPEND_TOKENS);
+      const final = parts.pop()!;
+      for (const part of parts) {
+        if (!this.append(call, "thinking", undefined, part))
+          throw Object.assign(new Error("sideband send failed"), { code: "send-failed" });
+      }
+      deliver("commentary", final);
+    };
     const prompts = openAiPrompts(call.locale);
     const outputPrompts = prompts.functionOutput;
     const told = (result: string) => {
@@ -8444,7 +8455,7 @@ export class OpenAiLiveGateway {
     if (output.status === "completed" && output.earlierPartsTold) {
       this.endWork(call, id);
       if (trimmed(output.summary)) {
-        deliver("commentary", outputPrompts.completedRest(trimmed(output.summary)));
+        deliverResult(outputPrompts.completedRest(trimmed(output.summary)));
         told(trimmed(output.summary));
       } else deliver("conclude", outputPrompts.completedAlreadyHeard);
     } else if (output.status === "completed") {
@@ -8457,7 +8468,7 @@ export class OpenAiLiveGateway {
         )
       )
         deliver("thinking", outputPrompts.completedWrapUpThinking);
-      deliver("commentary", summary || outputPrompts.completedDefault);
+      deliverResult(summary || outputPrompts.completedDefault);
       if (summary) told(summary);
     } else if (output.status === "failed") {
       this.endWork(call, id);
@@ -8485,7 +8496,7 @@ export class OpenAiLiveGateway {
       if (call.work) call.work.folded = call.work.folded.filter((item) => item !== id);
       deliver("commentary", prompts.acknowledged[output.status]);
     } else if (output.status === "partial") {
-      deliver("commentary", outputPrompts.partial(trimmed(output.summary)));
+      deliverResult(outputPrompts.partial(trimmed(output.summary)));
       if (trimmed(output.summary))
         told(`${prompts.partialResultMarker} ${trimmed(output.summary)}`);
     } else if (output.status === "answered") deliver("conclude", prompts.acknowledged.answered);

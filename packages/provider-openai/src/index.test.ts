@@ -1640,6 +1640,41 @@ describe("OpenAiLiveGateway", () => {
     expect(meter.ratio).toBe(0.45);
   });
 
+  test("long menu results arrive in order within Live's token limit and release the delegation once", async () => {
+    const live = harness();
+    await live.start();
+    live.say("¿Qué nos recomiendas?");
+    live.delegate("item_1");
+    await Bun.sleep(30);
+    const summary =
+      "Patatas bravas 8,50 € — buñuelos de bacalao 13,40 €.\n".repeat(40) +
+      "Yo pediría las bravas.";
+    await live.gateway.sendFunctionOutput({
+      voiceSessionId: "voice-1",
+      providerSessionId: "live_1",
+      providerCallId: "item_1",
+      output: { status: "partial", summary },
+    });
+    const partial = live.appends("commentary");
+    expect(partial).toMatchObject([{ delegation_id: null }]);
+    expect(Buffer.byteLength(partial[0]!.content as string)).toBeLessThanOrEqual(500);
+    const before = live.appends("thinking").length;
+    await live.gateway.sendFunctionOutput({
+      voiceSessionId: "voice-1",
+      providerSessionId: "live_1",
+      providerCallId: "item_1",
+      output: { status: "completed", summary },
+    });
+    const earlier = live.appends("thinking").slice(before);
+    const spoken = live.appends("commentary").slice(partial.length);
+    expect(spoken).toHaveLength(1);
+    expect(spoken[0]?.delegation_id).toBe("item_1");
+    expect(earlier.every((frame) => frame.delegation_id === null)).toBe(true);
+    const parts = [...earlier, ...spoken].map((frame) => frame.content as string);
+    expect(parts.every((part) => Buffer.byteLength(part) <= 500)).toBe(true);
+    expect(parts.join("")).toBe(summary);
+  });
+
   test("passes a wrap-up question to the voice model with a silent cue to yield the floor", async () => {
     const live = harness();
     await live.start();
