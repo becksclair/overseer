@@ -637,6 +637,7 @@ class FakeOpenAiRealtime {
     voiceSessionId: string;
     providerSessionId: string;
     brief: string;
+    isCurrent?: () => boolean;
   }> = [];
 
   addBackground(input: { voiceSessionId: string; providerSessionId: string; brief: string }) {
@@ -1949,6 +1950,73 @@ describe("local context at call startup", () => {
     }
   });
 
+  test("compaction restores the call device, locality, current weather and motion without another sensor lookup", async () => {
+    let fetches = 0;
+    const fixture = await localCallFixture(
+      {
+        fetchLocalWeather: async () => {
+          fetches++;
+          return observation("Synthetic sunshine");
+        },
+      },
+      "brain",
+      "watch",
+    );
+    try {
+      const call = await fixture.begin();
+      const observedAt = new Date().toISOString();
+      await call.reply({
+        status: "local_context",
+        locality: "Test Borough",
+        observedAt,
+        weatherCenter: { latitude: 34.2, longitude: 123.4 },
+        motion: { activity: "walking", since: observedAt, observedAt },
+      });
+      expect((await call.signal("POST")).ok).toBeTrue();
+      const { gateway, runtime } = fixture;
+      await until(() =>
+        gateway.backgrounds.some((item) => item.brief.includes("Synthetic sunshine")),
+      );
+      gateway.backgrounds.length = 0;
+      runtime.handleOpenAiContextCompacted({
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_1",
+      });
+      await until(() => gateway.backgrounds.some((item) => item.brief.includes("as_of=refresh")));
+      const pending = gateway.backgrounds.slice();
+      const deliverable = () =>
+        pending
+          .filter((item) => item.isCurrent?.())
+          .map((item) => item.brief)
+          .join("\n");
+      expect(pending.find((item) => item.brief.includes("Test Borough"))).toMatchObject({
+        volatile: true,
+        trust: "untrusted",
+      });
+      expect(deliverable()).toContain("walking");
+      expect(deliverable()).not.toContain("123.4");
+      const time = Date.now();
+      const clock = spyOn(Date, "now").mockReturnValue(time + 31 * 60_000);
+      try {
+        expect(deliverable()).not.toContain("walking");
+        expect(deliverable()).not.toContain("Synthetic sunshine");
+        expect(deliverable()).toContain("Wear OS watch");
+        clock.mockReturnValue(time + 61 * 60_000);
+        expect(deliverable()).not.toContain("Test Borough");
+      } finally {
+        clock.mockRestore();
+      }
+      await call.motion(null);
+      expect(deliverable()).not.toContain("walking");
+      expect(deliverable()).toContain("Wear OS watch");
+      expect(deliverable()).toContain("Test Borough");
+      expect(deliverable()).toContain("Synthetic sunshine");
+      expect(fetches).toBe(1);
+    } finally {
+      await fixture.close();
+    }
+  });
+
   test("startup motion reaches initial instructions for a watch call", async () => {
     const fixture = await localCallFixture(
       { fetchLocalWeather: async () => undefined },
@@ -1972,6 +2040,22 @@ describe("local context at call startup", () => {
       );
       await Bun.sleep(20);
       expect(fixture.gateway.backgrounds).toEqual([]);
+      const clock = spyOn(Date, "now").mockReturnValue(nowMs + 31 * 60_000);
+      try {
+        fixture.runtime.handleOpenAiContextCompacted({
+          voiceSessionId: "voice-1",
+          providerSessionId: "rtc_voice_1",
+        });
+        await Bun.sleep(20);
+        expect(
+          fixture.gateway.backgrounds.some((item) => item.brief.includes("Wear OS watch")),
+        ).toBe(true);
+        expect(fixture.gateway.backgrounds.some((item) => item.brief.includes("walking"))).toBe(
+          false,
+        );
+      } finally {
+        clock.mockRestore();
+      }
     } finally {
       await fixture.close();
     }

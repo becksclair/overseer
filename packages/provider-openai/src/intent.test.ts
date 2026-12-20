@@ -366,6 +366,33 @@ describe("createDecisionsClassifier hangup routing", () => {
     expect(desktopBody.questions[0]!.choices.map((c) => c.value)).toContain("hangup");
   });
 
+  test("routes a detailed question alongside a recap through ordinary work only with episode coverage", async () => {
+    const dialogue = [
+      {
+        role: "user" as const,
+        text: "What did we decide for the trip and which gate was on the ticket?",
+      },
+    ];
+    const response = answering([{ choice: "episode_detail", confidence: 0.96 }]);
+    const classify = createDecisionsClassifier({ apiKey: "dummy-key", fetch: response.fetcher });
+    const covered = { dialogue, ownerBriefingCovers: ["episodes"] as const };
+    expect(await classify(covered)).toBe("delegate");
+    expect(await classify({ ...covered, desktopMode: "on" })).toBe("delegate");
+    expect(await classify({ dialogue, ownerBriefingCovers: ["calendar"] })).toBe("unsure");
+    expect(await classify({ ...covered, activeTask: "Running tests" })).toBe("unsure");
+    const recap = answering([{ choice: "none", confidence: 0.98 }]);
+    expect(
+      await createDecisionsClassifier({ apiKey: "dummy-key", fetch: recap.fetcher })({
+        ...covered,
+        dialogue: [{ role: "user", text: "What did we decide last time?" }],
+      }),
+    ).toBe("none");
+    const uncertain = answering([{ choice: "episode_detail", confidence: 0.4 }]);
+    expect(
+      await createDecisionsClassifier({ apiKey: "dummy-key", fetch: uncertain.fetcher })(covered),
+    ).toBe("unsure");
+  });
+
   test("gates low-confidence delegate verdicts to unsure strictly for populated briefing areas and never hijacks desktopMode other_work", async () => {
     const low = answering([{ choice: "delegate", confidence: 0.55 }]);
     const classifyLow = createDecisionsClassifier({ apiKey: "dummy-key", fetch: low.fetcher });

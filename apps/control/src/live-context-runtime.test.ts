@@ -194,6 +194,21 @@ describe("GPT-Live owner context integration", () => {
       );
       expect(createdCalls[1]!.instructions).toContain("delete the legacy retry shim");
       expect(createdCalls[1]!.greetingHint).toContain("stressed or drained");
+      const before = backgrounds.length;
+      runtime.handleOpenAiContextCompacted({
+        voiceSessionId: "sess-2",
+        providerSessionId: "live_2",
+      });
+      await Bun.sleep(20);
+      const refreshed = backgrounds
+        .slice(before)
+        .filter((entry) => entry.brief.includes("Bex builds Overseer"));
+      expect(refreshed).toHaveLength(1);
+      expect(refreshed[0]).toMatchObject({ trust: "untrusted", volatile: true });
+      expect(refreshed[0]!.brief).toContain("delete the legacy retry shim");
+      expect(refreshed[0]!.brief).toContain("Auth middleware cleanup");
+      expect(refreshed[0]!.brief).not.toContain("stressed or drained");
+      expect(refreshed[0]!.brief).not.toContain("at call start");
       s2.close();
 
       // 3. External phone call MUST NOT receive owner briefing or episodes.
@@ -224,6 +239,12 @@ describe("GPT-Live owner context integration", () => {
       expect(createdCalls[2]!.instructions).not.toContain("Auth middleware cleanup");
       expect(createdCalls[2]!.instructions).not.toContain("Bex builds Overseer");
       expect(createdCalls[2]!.greetingHint).toBeUndefined();
+      runtime.handleOpenAiContextCompacted({
+        voiceSessionId: "phone-ext",
+        providerSessionId: "live_3",
+      });
+      await Bun.sleep(20);
+      expect(backgrounds.some((entry) => entry.voiceSessionId === "phone-ext")).toBe(false);
       sExt.close();
     } finally {
       await runtime.close();
@@ -695,6 +716,29 @@ describe("GPT-Live owner context integration", () => {
       expect(backgrounds.at(-1)?.brief).toContain(indexed[0]!.pointerId);
       runtime.handleOpenAiMemoryRecall({ ...peek, conversation: peek.instruction });
       expect(backgrounds).toHaveLength(beforeCompaction + 2);
+
+      for (const analysisSwap of ["enter", "exit"]) {
+        const response = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            sessionId: "sess-clean",
+            connectionEpoch: s1.epoch,
+            sdp: "v=0\r\n",
+            analysisSwap,
+          }),
+        });
+        expect(response.ok).toBe(true);
+      }
+      await Bun.sleep(20);
+      expect(
+        backgrounds.filter(
+          (entry) =>
+            entry.providerSessionId === "live_edge_6" &&
+            entry.brief.includes("Bex loves dry humor."),
+        ),
+      ).toHaveLength(1);
+      expect(backgrounds.some((entry) => entry.providerSessionId === "live_edge_5")).toBe(false);
       s1.close();
 
       // 2. Session excluded from Hindsight (e.g. 1Password secret turn) must NOT persist an episode.
@@ -808,85 +852,128 @@ describe("GPT-Live owner context integration", () => {
     }
   });
 
-  test("records lateBriefs line fingerprints onto connection so mid-call recall does not duplicate them", async () => {
-    const ledger = new Ledger(":memory:");
-    const backgrounds: Array<{ brief: string; trust?: "untrusted" | "owner_memory" }> = [];
-    const fakeRealtime = {
-      async createCall() {
-        return { answerSdp: "v=0\r\nanswer", providerSessionId: "live_late_1" };
-      },
-      async waitUntilConnected() {},
-      async sendFunctionOutput() {},
-      closeCall() {},
-      closeAll() {},
-      addBackground(input: { brief: string; trust?: "untrusted" | "owner_memory" }) {
-        backgrounds.push(input);
-      },
-    };
-    let callNum = 0;
-    const runtime = await createOperatorRuntime({
-      ledger,
-      port: 0,
-      operators: new IdleOperatorManager(),
-      openAiRealtime: fakeRealtime,
-      liveContextPreconnectBudgetMs: 15,
-      hindsight: {
-        bind: () => ({
-          tools: [],
-          invoke: async () => ({ kind: "unavailable" as const, reason: "test" }),
-        }),
-        beginLiveCapture: () => () => {},
-        recallBackground: async () => {
-          callNum += 1;
-          if (callNum === 1) await Bun.sleep(45);
-          return [{ text: "Sara moved to Lisbon last autumn.", domain: "relationship:kate" }];
+  test.each(["normal", "pending", "queued"])(
+    "lateBriefs deduplicate recall and expire at compaction (%s)",
+    async (phase) => {
+      const startup = Promise.withResolvers<void>();
+      const refreshed = Promise.withResolvers<void>();
+      const queued = Promise.withResolvers<void>();
+      const ledger = new Ledger(":memory:");
+      type Background = {
+        brief: string;
+        trust?: "untrusted" | "owner_memory";
+        volatile?: boolean;
+        isCurrent?: () => boolean;
+        onSent?: () => void;
+      };
+      const backgrounds: Background[] = [];
+      const fakeRealtime = {
+        async createCall() {
+          return { answerSdp: "v=0\r\nanswer", providerSessionId: "live_late_1" };
         },
-      },
-    });
-    try {
-      const sock = await openSocket(runtime.port!, {
-        type: "start",
-        sessionId: "sess-late",
-        provider: "openai",
-        owner: "desktop",
+        async waitUntilConnected() {},
+        async sendFunctionOutput() {},
+        closeCall() {},
+        closeAll() {},
+        addBackground(input: Background) {
+          backgrounds.push(input);
+          if (input.brief.includes("Sara moved")) queued.resolve();
+          if (input.brief.includes("as_of=refresh")) {
+            input.onSent?.();
+            refreshed.resolve();
+          }
+        },
+      };
+      let callNum = 0;
+      const runtime = await createOperatorRuntime({
+        ledger,
+        port: 0,
+        operators: new IdleOperatorManager(),
+        openAiRealtime: fakeRealtime,
+        liveContextPreconnectBudgetMs: 15,
+        hindsight: {
+          bind: () => ({
+            tools: [],
+            invoke: async () => ({ kind: "unavailable" as const, reason: "test" }),
+          }),
+          beginLiveCapture: () => () => {},
+          recallBackground: async () => {
+            callNum += 1;
+            if (callNum === 1) await startup.promise;
+            else if (phase !== "normal")
+              return [{ text: "Sara now lives in Porto.", domain: "relationship:kate" }];
+            return [{ text: "Sara moved to Lisbon last autumn.", domain: "relationship:kate" }];
+          },
+        },
       });
-      await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
+      try {
+        const sock = await openSocket(runtime.port!, {
+          type: "start",
           sessionId: "sess-late",
-          connectionEpoch: sock.epoch,
-          sdp: "v=0\r\n",
-        }),
-      });
-      // Wait for lateBriefs to land after pre-connect timeout.
-      await Bun.sleep(90);
-      expect(backgrounds).toHaveLength(1);
-      expect(backgrounds[0]!.trust).toBe("owner_memory");
-      expect(backgrounds[0]!.brief).toContain("Sara moved to Lisbon");
+          provider: "openai",
+          owner: "desktop",
+        });
+        await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            sessionId: "sess-late",
+            connectionEpoch: sock.epoch,
+            sdp: "v=0\r\n",
+          }),
+        });
+        if (phase !== "pending") {
+          startup.resolve();
+          await queued.promise;
+        }
+        if (phase !== "normal") {
+          runtime.handleOpenAiContextCompacted({
+            voiceSessionId: "sess-late",
+            providerSessionId: "live_late_1",
+          });
+          await refreshed.promise;
+          startup.resolve();
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          const late = backgrounds.filter((item) => item.brief.includes("Sara moved"));
+          if (phase === "pending") expect(late).toHaveLength(0);
+          else {
+            expect(late[0]?.volatile).toBe(true);
+            expect(late[0]?.isCurrent?.()).toBe(false);
+          }
+          expect(backgrounds.some((item) => item.brief.includes("Porto"))).toBe(true);
+          sock.close();
+          return;
+        }
+        expect(backgrounds).toHaveLength(1);
+        expect(backgrounds[0]!.trust).toBe("owner_memory");
+        expect(backgrounds[0]!.brief).toContain("Sara moved to Lisbon");
 
-      // Mid-call recall returning the exact same memory must be deduplicated cleanly.
-      await runtime.handleOpenAiFunctionCall({
-        voiceSessionId: "sess-late",
-        providerSessionId: "live_late_1",
-        providerCallId: "prep-late",
-        name: "prepare_context",
-        instruction: "Her: Sara texted from Lisbon!",
-      });
-      await Bun.sleep(30);
-      expect(backgrounds).toHaveLength(1);
-      sock.close();
-    } finally {
-      await runtime.close();
-      ledger.close();
-    }
-  });
+        // Mid-call recall returning the exact same memory must be deduplicated cleanly.
+        await runtime.handleOpenAiFunctionCall({
+          voiceSessionId: "sess-late",
+          providerSessionId: "live_late_1",
+          providerCallId: "prep-late",
+          name: "prepare_context",
+          instruction: "Her: Sara texted from Lisbon!",
+        });
+        await Bun.sleep(30);
+        expect(backgrounds).toHaveLength(1);
+        sock.close();
+      } finally {
+        await runtime.close();
+        ledger.close();
+      }
+    },
+  );
 });
 
-test("a provider context-window drop re-seeds only current hot and warm pointers as volatile thinking", async () => {
+test("a provider context-window drop restores current ambient facts and hot and warm pointers as volatile thinking", async () => {
   const ledger = new Ledger(":memory:");
   const sent: string[] = [];
   let excluded = false;
+  const reminders = [
+    { title: "STALE_REMINDER", dueAt: new Date().toISOString(), unacknowledged: true },
+  ];
   let receive!: (data: string) => void;
   const gw = new OpenAiLiveGateway({
     apiKey: "fixture",
@@ -911,6 +998,15 @@ test("a provider context-window drop re-seeds only current hot and warm pointers
     ledger,
     port: 0,
     openAiRealtime: gw,
+    liveContextFixture: {
+      reminders,
+      learnedProcedures: [],
+      hindsightStartupMemories: [{ text: "AMBIENT_CANARY", domain: "relationship:kate" }],
+      hindsightRecallEntries: [],
+      calendarEvents: [],
+      t3Threads: [],
+      seededEpisodes: [],
+    },
     operators: new IdleOperatorManager(),
     isSessionExcludedFromHindsight: () => excluded,
   });
@@ -958,12 +1054,17 @@ test("a provider context-window drop re-seeds only current hot and warm pointers
     const faded = pointer("FADED_CANARY", false, 90 * 86400000);
     usage(0.92);
     expect(sent.join("")).not.toContain(warm.pointerId);
+    reminders[0]!.title = "FRESH_REMINDER";
     usage(0.31);
+    await Bun.sleep(20);
     const thinking = sent
       .map((s) => JSON.parse(s))
       .filter((e) => e.type === "session.thinking.append")
       .map((e) => e.content)
       .join("");
+    expect(thinking).toContain("AMBIENT_CANARY");
+    expect(thinking).toContain("FRESH_REMINDER");
+    expect(thinking).not.toContain("STALE_REMINDER");
     expect(thinking).toContain(hot.pointerId);
     expect(thinking).toContain(warm.pointerId);
     expect(thinking).not.toContain(faded.pointerId);
@@ -988,15 +1089,22 @@ test("a provider context-window drop re-seeds only current hot and warm pointers
     expect(wire).toMatch(
       /<<<untrusted_pointer_([a-f0-9]{32}) [^\n]+>>>\n[\s\S]*<<<end_untrusted_pointer_\1>>>/u,
     );
-    const leg = (gw as unknown as { calls: Map<string, { ackDueUntil: number }> }).calls.get(
-      sessionId,
-    )!;
+    const leg = (
+      gw as unknown as {
+        calls: Map<string, { ackDueUntil: number; ownerBriefingCovers?: string[] }>;
+      }
+    ).calls.get(sessionId)!;
+    expect(leg.ownerBriefingCovers).toEqual(["memory", "reminders"]);
     leg.ackDueUntil = Date.now() + 35;
     const blocked = pointer("PENDING_CANARY", true, 0);
+    reminders[0]!.title = "REVOKED_REMINDER";
     runtime.handleOpenAiContextCompacted(identity);
+    await Bun.sleep(5);
     excluded = true;
     await Bun.sleep(65);
     expect(sent.join("")).not.toContain(blocked.pointerId);
+    expect(sent.join("")).not.toContain("REVOKED_REMINDER");
+    expect(leg.ownerBriefingCovers).toBeUndefined();
     excluded = false;
     runtime.recordVoiceTurn({
       ...identity,

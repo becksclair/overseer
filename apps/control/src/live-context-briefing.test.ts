@@ -484,6 +484,16 @@ describe("owner Live startup briefing", () => {
     expect(briefing.greetingHint).toContain("hace 10 h");
     expect(briefing.greetingHint).toContain("sonaba cansada o agobiada");
 
+    const refresh = await builder.prepareOwnerBriefing({
+      sessionId: "s-es",
+      locale: "es-ES",
+      refresh: true,
+    });
+    expect(refresh.instructionsBlock).toContain("Contexto actualizado");
+    expect(refresh.instructionsBlock).toContain("Decidir si borrar el retry shim");
+    expect(refresh.instructionsBlock).not.toContain("al empezar la llamada");
+    expect(refresh.greetingHint).toBeUndefined();
+
     // Accent-insensitive Spanish recall + Spanish stop-word filtering
     expect(matchFixtureHindsightRecall(fixture, "Me escribio Sara por el finde")).toHaveLength(1);
     expect(

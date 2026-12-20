@@ -6730,6 +6730,16 @@ export class OpenAiLiveGateway {
     }
   }
 
+  setOwnerBriefingCoverage(
+    identity: { voiceSessionId: string; providerSessionId: string },
+    areas: readonly OwnerBriefingArea[],
+  ): void {
+    const call = this.calls.get(identity.voiceSessionId);
+    if (!call || call.closed || call.providerSessionId !== identity.providerSessionId) return;
+    if (areas.length) call.ownerBriefingCovers = [...areas];
+    else delete call.ownerBriefingCovers;
+  }
+
   /**
    * Give the voice model background it did not ask for: something found while she talked about
    * something else. It is silent and is used only if the conversation goes there.
