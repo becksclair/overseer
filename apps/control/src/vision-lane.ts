@@ -1,3 +1,8 @@
+import {
+  readMeteredResponse,
+  type UsageObserver,
+  type UsageOwner,
+} from "@overseer/provider-openai";
 import { defineLocaleCatalog, forLocale, type VoiceLocale } from "@overseer/protocol";
 import type { EphemeralSnapshot } from "./snapshot-store.ts";
 
@@ -6,6 +11,7 @@ export const DEFAULT_VISION_MODEL = "gpt-6-luna";
 export type VisionFetcher = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
 export interface VisionLaneOptions {
+  onUsage?: UsageObserver;
   apiKey?: string;
   model?: string;
   fetch?: VisionFetcher;
@@ -14,6 +20,7 @@ export interface VisionLaneOptions {
 }
 
 export interface VisionInspectionInput {
+  usageOwner?: UsageOwner;
   question: string;
   snapshots: readonly EphemeralSnapshot[];
   selectedText?: string;
@@ -161,6 +168,7 @@ export function createVisionLane(options: VisionLaneOptions) {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
+        const createdAt = new Date().toISOString();
         const response = await fetcher("https://api.openai.com/v1/responses", {
           method: "POST",
           headers: {
@@ -182,7 +190,9 @@ export function createVisionLane(options: VisionLaneOptions) {
             latencyMs,
           };
         }
-        const summary = extractOutputText(await response.json());
+        const summary = extractOutputText(
+          await readMeteredResponse(response, model, createdAt, options.onUsage, input.usageOwner),
+        );
         if (!summary) {
           return {
             ok: false,

@@ -47,7 +47,7 @@ describe("PhoneErrandStore durable operations and v68 schema", () => {
     try {
       const ledger1 = new Ledger(dbPath);
       try {
-        expect(SCHEMA_VERSION).toBe(68);
+        expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(68);
         const created = ledger1.phoneErrands.createErrand({
           errandId: "errand_repair_1",
           originatingSessionId: "owner-session-1",

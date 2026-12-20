@@ -13,6 +13,7 @@ import {
   type VoiceLocale,
 } from "@overseer/protocol";
 import {
+  type UsageObserver,
   createAnswerPicker,
   createTandemPicker,
   createToolIntentJudge,
@@ -452,11 +453,16 @@ async function startDaemon(
   await mkdir(dirname(ledgerPath), { recursive: true, mode: 0o700 });
   const ledger = new Ledger(ledgerPath);
   recordBrainUsage = (event) => {
-    const voiceSessionId = resolveUsageVoiceSessionId(
-      event.threadId,
-      (agentId) => ledger.subagents.get(agentId)?.voiceSessionId,
-    );
+    const voiceSessionId =
+      event.usageCall?.voiceSessionId ??
+      resolveUsageVoiceSessionId(
+        event.threadId,
+        (agentId) => ledger.subagents.get(agentId)?.voiceSessionId,
+      );
     ledger.usage.recordLlmUsage({
+      logicalCallId: event.usageCall?.logicalCallId,
+      requestId: event.requestId,
+      reportedCostUsd: event.reportedCostUsd,
       voiceSessionId,
       threadId: event.threadId,
       surface: event.surface,
@@ -476,7 +482,7 @@ async function startDaemon(
       createdAt: event.timestamp,
     });
     if (voiceSessionId) {
-      voice?.broadcastCallCostUpdated(voiceSessionId, ledger.usage.callRollup(voiceSessionId));
+      voice?.broadcastCallCostUpdated(voiceSessionId, event.usageCall?.logicalCallId);
     }
   };
   const localDesktop = macAppOwned && desktopInstance && listener.hostname === "127.0.0.1";
@@ -976,7 +982,18 @@ async function startDaemon(
       phoneToolsFixture)
   )
     throw new StartupError("A fork checkpoint requires an isolated recorded owner selftest.");
+  const onAuxiliaryUsage: UsageObserver = (usage, owner) => {
+    try {
+      const logicalCallId = ledger.usage.recordAuxiliaryUsage(usage, owner);
+      if (owner && logicalCallId)
+        voice?.broadcastCallCostUpdated(owner.voiceSessionId, logicalCallId);
+    } catch (error) {
+      console.error("Usage event could not be recorded", errorMessage(error));
+    }
+  };
+  const classifier = createDecisionsClassifier({ apiKey: openAiApiKey, onUsage: onAuxiliaryUsage });
   const decisions = {
+    onUsage: onAuxiliaryUsage,
     apiKey: openAiApiKey,
     fetch: notedJudgeFetch(),
     onError: (error: unknown) => console.error("Decisions request failed", errorMessage(error)),
@@ -1015,6 +1032,7 @@ async function startDaemon(
   // `videoTransmitting`, and Analysis swap continuity work even when `OVERSEER_CAMERA=0` disables
   // camera frame ingestion and the Fireworks examiner.
   const camera = new CameraSessions({
+    onExaminerUsage: onAuxiliaryUsage,
     ...(cameraKeyFile
       ? {
           examiner: createCameraExaminer(
@@ -1040,7 +1058,10 @@ async function startDaemon(
           model: OPENAI_LIVE_MODEL,
           videoActiveSeconds,
         });
-        voice?.broadcastCallCostUpdated(sessionId, ledger.usage.callRollup(sessionId));
+        voice?.broadcastCallCostUpdated(
+          sessionId,
+          ledger.usage.logicalCallForLeg(sessionId, providerSessionId),
+        );
       } catch (error) {
         console.error("Voice video usage could not be recorded", errorMessage(error));
       }
@@ -1053,6 +1074,7 @@ async function startDaemon(
     log: (message) => console.log(message),
   });
   const openAiRealtime = new OpenAiLiveGateway({
+    onDecisionUsage: onAuxiliaryUsage,
     apiKey: openAiApiKey,
     audioControlFlags: resolveLiveAudioControlFlags(process.env),
     async onFunctionCall(call) {
@@ -1120,6 +1142,7 @@ async function startDaemon(
       seconds,
       activeSeconds,
       pausedSeconds,
+      reportedCostUsd,
       contextRatio,
     }) {
       note("call.usage", { session, seconds, activeSeconds, pausedSeconds, contextRatio });
@@ -1129,6 +1152,7 @@ async function startDaemon(
       if (
         typeof seconds === "number" ||
         typeof activeSeconds === "number" ||
+        typeof reportedCostUsd === "number" ||
         typeof pausedSeconds === "number"
       ) {
         try {
@@ -1139,8 +1163,12 @@ async function startDaemon(
             seconds,
             activeSeconds,
             pausedSeconds,
+            reportedCostUsd,
           });
-          voice?.broadcastCallCostUpdated(session, ledger.usage.callRollup(session));
+          voice?.broadcastCallCostUpdated(
+            session,
+            ledger.usage.logicalCallForLeg(session, providerSessionId),
+          );
         } catch (error) {
           console.error("Voice usage could not be recorded", errorMessage(error));
         }
@@ -1268,6 +1296,7 @@ async function startDaemon(
     return { qr: androidEnrollmentQrSchema.parse(JSON.parse(issued.payload)) };
   };
   const visionLane = createVisionLane({
+    onUsage: onAuxiliaryUsage,
     apiKey: openAiApiKey,
     model: process.env.OVERSEER_VISION_MODEL,
     onError(error) {
@@ -1329,7 +1358,7 @@ async function startDaemon(
       : undefined,
     analysisMode: {
       brain: brain.manager,
-      classify: createDecisionsClassifier({ apiKey: openAiApiKey }),
+      classify: classifier,
       model: brain.foreground
         ? {
             instanceId: brain.foreground.provider,

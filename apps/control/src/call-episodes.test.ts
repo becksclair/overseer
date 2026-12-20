@@ -125,6 +125,7 @@ describe("call episode summaries", () => {
       ],
     })!;
 
+    let owner: unknown;
     let discarded = false;
     const makeBrain = (reply: string) => ({
       async createEphemeral() {
@@ -147,7 +148,8 @@ describe("call episode summaries", () => {
               yield { kind: "completed" as const, threadId: "ep-child", eventId: "e2" };
             })();
           },
-          async dispatch(action: { commandId: string }) {
+          async dispatch(action: { commandId: string }, context?: { usageCall?: unknown }) {
+            owner = context?.usageCall;
             return { kind: "accepted" as const, commandId: action.commandId };
           },
           async reconcile() {
@@ -161,6 +163,7 @@ describe("call episode summaries", () => {
     });
 
     const refined = await refineCallEpisodeWithBrain({
+      usageCall: { voiceSessionId: "sess-r", logicalCallId: "a" },
       brain: makeBrain(
         JSON.stringify({
           summary: "Planned a GPT-Live eval with Mary playing Bex to tune contextual attunement.",
@@ -176,6 +179,7 @@ describe("call episode summaries", () => {
         { role: "assistant", text: "Love it, let's build a real scene and listen back." },
       ],
     });
+    expect(owner).toEqual({ voiceSessionId: "sess-r", logicalCallId: "a" });
     expect(discarded).toBe(true);
     expect(refined).toMatchObject({
       episodeId: baseline.episodeId,
@@ -185,6 +189,7 @@ describe("call episode summaries", () => {
     });
 
     const broken = await refineCallEpisodeWithBrain({
+      usageCall: { voiceSessionId: "sess-r", logicalCallId: "a" },
       brain: makeBrain("not json at all"),
       model: { instanceId: "brain", model: "test", options: [] },
       baseline,

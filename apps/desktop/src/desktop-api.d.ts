@@ -306,6 +306,7 @@ interface Window {
       testConnection(): Promise<SettingsResponse>;
     };
     usage: {
+      call(sessionId: string, callId: string): Promise<SettingsResponse>;
       monthly(month?: string): Promise<SettingsResponse>;
     };
     history: {

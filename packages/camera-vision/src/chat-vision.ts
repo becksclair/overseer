@@ -23,12 +23,15 @@ export interface ChatVisionOptions extends VisionHttpOptions {
 }
 
 interface ChatEvent {
+  id?: string;
+  cost_usd?: number;
   error?: { code?: unknown; type?: unknown };
   choices?: Array<{
     delta?: { content?: string | null; refusal?: string | null };
     finish_reason?: string | null;
   }>;
   usage?: {
+    cost_usd?: number;
     prompt_tokens?: number;
     completion_tokens?: number;
     total_tokens?: number;
@@ -46,12 +49,19 @@ export function createChatVision(options: ChatVisionOptions): VisionClient {
 
   const onEvent = (raw: Record<string, unknown>, state: StreamState) => {
     const event = raw as ChatEvent;
+    if (event.id) state.requestId = event.id;
+    const fee = event.usage?.cost_usd ?? event.cost_usd;
     if (event.error) {
       state.done = true;
       state.errorCode = safeCode(event.error.code ?? event.error.type, apiKey) ?? "an error";
       return;
     }
-    if (event.usage) {
+    if (
+      event.usage &&
+      typeof event.usage.prompt_tokens === "number" &&
+      (typeof event.usage.completion_tokens === "number" ||
+        typeof event.usage.total_tokens === "number")
+    ) {
       const prompt = event.usage.prompt_tokens ?? 0;
       state.usage = {
         inputTokens: prompt,
@@ -61,8 +71,12 @@ export function createChatVision(options: ChatVisionOptions): VisionClient {
           event.usage.completion_tokens ?? 0,
           (event.usage.total_tokens ?? 0) - prompt,
         ),
-        costUsd: null,
+        costUsd: state.usage?.costUsd ?? null,
       };
+    }
+    if (typeof fee === "number" && Number.isFinite(fee) && fee >= 0) {
+      state.usage ??= { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, costUsd: null };
+      state.usage.costUsd = fee;
     }
     const choice = event.choices?.[0];
     if (!choice) return;

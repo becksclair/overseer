@@ -1,4 +1,7 @@
 import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Database } from "bun:sqlite";
 import { Ledger, SCHEMA_VERSION } from "./ledger.ts";
 import { priceLlmUsage, priceVoiceUsage, PRICING_VERSION } from "./usage-pricing.ts";
@@ -643,6 +646,18 @@ test("prices seconds-only voice ticks as active seconds and resolves Brain threa
   expect(row.pausedSeconds).toBe(0);
   expect(row.costUsd).toBe(0.05);
 
+  const leg = { voiceSessionId: row.voiceSessionId, providerSessionId: row.providerSessionId };
+  const corrected = ctx.store.upsertVoiceUsage({
+    ...leg,
+    seconds: 70,
+    activeSeconds: 30,
+    pausedSeconds: 40,
+  });
+  expect(corrected.activeSeconds).toBe(30);
+  expect(corrected.costUsd).toBe(0.03833333);
+  ctx.store.upsertVoiceUsage({ ...leg, seconds: 60 });
+  expect(ctx.store.callRollup(leg.voiceSessionId).voice.activeSeconds).toBe(30);
+
   expect(resolveUsageVoiceSessionId("sess-123/2")).toBe("sess-123");
   expect(
     resolveUsageVoiceSessionId("subagent:ag_42", (id) => (id === "ag_42" ? "sess-sub" : null)),
@@ -923,4 +938,167 @@ test("Ledger migrates to Schema v62 and exposes usage store", () => {
   } finally {
     ledger.close();
   }
+});
+
+test("logical calls isolate reused conversations, retain each leg's UTC month and reconcile late fees", () => {
+  using ctx = withStore();
+  const voiceSessionId = "shared";
+  const firstSeenAt = "2026-12-31T23:59:58.000Z";
+  const january = "2027-01-01T00:00:02.000Z";
+  const first = { voiceSessionId, logicalCallId: "a", providerSessionId: "first", firstSeenAt };
+  const leg = { ...first, providerSessionId: "second", firstSeenAt: january };
+  ctx.store.upsertVoiceUsage({ ...first, activeSeconds: 2 });
+  ctx.store.upsertVoiceUsage(leg);
+  ctx.store.upsertVoiceUsage({
+    ...leg,
+    logicalCallId: "b",
+    providerSessionId: "third",
+    activeSeconds: 60,
+  });
+  const request = {
+    voiceSessionId,
+    surface: "brain" as const,
+    model: "deepseek-v4p1-flash-1214-ultrafast",
+    provider: "fireworks",
+    providerSessionId: "brain-thread",
+    inputTokens: 50,
+    cachedInputTokens: 70,
+    outputTokens: 25,
+    reasoningTokens: 9,
+    createdAt: january,
+  };
+  ctx.store.recordLlmUsage({ ...request, requestId: "typed", reportedCostUsd: 2 });
+  const tool = { ...request, logicalCallId: "a", requestId: "tool" };
+  ctx.store.recordLlmUsage(tool);
+  ctx.store.recordLlmUsage(tool);
+  const partial = ctx.store.callRollup(voiceSessionId, "a");
+  expect(partial.totalCostUsd).toBe(0.00174157);
+  expect(partial.costBasis).toEqual({ estimated: 2, reported: 0, missing: 1 });
+  expect(ctx.store.monthlyRollup("2027-01").callCount).toBe(2);
+
+  ctx.store.upsertVoiceUsage({ ...leg, activeSeconds: 3, pausedSeconds: 1 });
+  ctx.store.upsertVoiceUsage({ ...leg, activeSeconds: 1 });
+  ctx.store.recordLlmUsage({ ...tool, reportedCostUsd: 0.003 });
+  ctx.store.recordLlmUsage({ ...tool, reportedCostUsd: 0.002 });
+  ctx.store.recordLlmUsage(tool);
+  ctx.store.recordLlmUsage({ ...tool, requestId: "result", reportedCostUsd: 0 });
+  migrateUsageLedger(ctx.database);
+  const reopened = new UsageStore(ctx.database);
+  const final = reopened.callRollup(voiceSessionId, "a");
+  expect(final.voice.providerSessionCount).toBe(2);
+  expect(final.bySurface.brain.calls).toBe(2);
+  expect(final.totalCostUsd).toBe(0.0065);
+  expect(final.costBasis).toEqual({ estimated: 2, reported: 2, missing: 0 });
+  expect(reopened.monthlyRollup("2026-12").totalCostUsd).toBe(0.00166667);
+  expect(reopened.monthlyRollup("2027-01").totalCostUsd).toBe(2.05483333);
+});
+
+test("schema 68 upgrade preserves legacy attribution, then reconciles explicit call fees across restarts", () => {
+  const dir = mkdtempSync(join(tmpdir(), "usage-upgrade-"));
+  const file = join(dir, "ledger.sqlite");
+  const voiceSessionId = "shared";
+  const firstSeenAt = "2026-11-30T23:59:58.000Z";
+  const leg = { voiceSessionId, providerSessionId: "new", logicalCallId: "a", activeSeconds: 15 };
+  const request = {
+    voiceSessionId,
+    surface: "ephemeral" as const,
+    model: "deepseek-v4p1-flash-1214",
+    provider: "fireworks",
+    outputTokens: 0,
+    inputTokens: 1000,
+    createdAt: firstSeenAt,
+  };
+  let ledger = new Ledger(file);
+  try {
+    ledger.usage.upsertVoiceUsage({
+      voiceSessionId,
+      providerSessionId: "legacy",
+      firstSeenAt,
+      activeSeconds: 60,
+    });
+    ledger.usage.recordLlmUsage(request);
+    const before = ledger.usage.monthlyRollup("2026-11");
+    ledger.database.exec(`
+      DROP INDEX usage_events_request;
+      DROP INDEX usage_events_logical_call;
+      DROP INDEX voice_call_usage_logical_call;
+      ALTER TABLE usage_events DROP COLUMN request_id;
+      ALTER TABLE usage_events DROP COLUMN logical_call_id;
+      ALTER TABLE usage_events DROP COLUMN reported_cost_usd;
+      ALTER TABLE voice_call_usage DROP COLUMN logical_call_id;
+      ALTER TABLE voice_call_usage DROP COLUMN reported_cost_usd;
+      PRAGMA user_version=68;
+    `);
+    ledger.close();
+    ledger = new Ledger(file);
+    expect(ledger.database.query("PRAGMA user_version").get()).toEqual({
+      user_version: SCHEMA_VERSION,
+    });
+    expect(ledger.usage.monthlyRollup("2026-11")).toEqual(before);
+    expect(ledger.usage.logicalCallForLeg(voiceSessionId, "legacy")).toBeUndefined();
+    ledger.usage.upsertVoiceUsage({ ...leg, firstSeenAt: "2026-12-01T00:00:00.000Z" });
+    ledger.close();
+    ledger = new Ledger(file);
+    expect(ledger.usage.callRollup(voiceSessionId, "a").totalCostUsd).toBe(0.0125);
+    const child = {
+      ...request,
+      logicalCallId: "a",
+      requestId: "child",
+      createdAt: "2026-12-01T00:00:15.000Z",
+      reportedCostUsd: 0.0004295,
+    };
+    ledger.usage.recordLlmUsage(child);
+    ledger.usage.recordLlmUsage({ ...child, createdAt: "2027-01-03T00:00:00.000Z" });
+    expect(ledger.usage.callRollup(voiceSessionId, "a").totalCostUsd).toBe(0.0129295);
+    ledger.usage.upsertVoiceUsage({ ...leg, reportedCostUsd: 0.01 });
+    ledger.usage.upsertVoiceUsage({ ...leg, reportedCostUsd: 0.009 });
+    ledger.usage.upsertVoiceUsage(leg);
+    ledger.close();
+    ledger = new Ledger(file);
+    expect(ledger.usage.monthlyRollup("2026-11")).toEqual({
+      ...before,
+      availableMonths: ["2026-12", "2026-11"],
+    });
+    expect(ledger.usage.monthlyRollup("2026-12").totalCostUsd).toBe(0.0094295);
+    expect(ledger.usage.monthlyRollup("2027-01").totalCostUsd).toBe(0);
+    expect(ledger.usage.callRollup(voiceSessionId, "a").costBasis).toEqual({
+      reported: 2,
+      estimated: 0,
+      missing: 0,
+    });
+  } finally {
+    ledger.close();
+    rmSync(dir, { recursive: true });
+  }
+});
+
+test("standalone /btw and typed requests remain monthly-only without an explicit call owner", () => {
+  using ctx = withStore();
+  const voiceSessionId = "shared";
+  const createdAt = "2026-12-01T10:00:00.000Z";
+  ctx.store.upsertVoiceUsage({
+    voiceSessionId,
+    providerSessionId: "leg",
+    logicalCallId: "active",
+    firstSeenAt: createdAt,
+    activeSeconds: 15,
+  });
+  for (const [threadId, surface] of [
+    ["ephemeral:btw-shared-1", "ephemeral"],
+    ["shared/1", "brain"],
+  ] as const) {
+    ctx.store.recordLlmUsage({
+      voiceSessionId: resolveUsageVoiceSessionId(threadId),
+      threadId,
+      surface,
+      createdAt,
+      provider: "fireworks",
+      model: "fixture",
+      inputTokens: 1,
+      outputTokens: 1,
+      reportedCostUsd: 0.003,
+    });
+  }
+  expect(ctx.store.callRollup(voiceSessionId, "active").totalCostUsd).toBe(0.0125);
+  expect(ctx.store.monthlyRollup("2026-12").totalCostUsd).toBe(0.0185);
 });

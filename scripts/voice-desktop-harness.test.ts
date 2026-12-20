@@ -1283,6 +1283,13 @@ describe("what is kept", () => {
         opencode_session_id TEXT, driver TEXT, provider_id TEXT, model_id TEXT, variant TEXT);
       INSERT INTO operator_thread_bindings VALUES
         ('thread', 'brain', 'fireworks', 'model', 'high'), (NULL, 'brain', NULL, NULL, NULL);
+      CREATE TABLE usage_events (provider TEXT, model TEXT, input_tokens INTEGER, cached_input_tokens INTEGER,
+        cache_write_tokens INTEGER, cost_usd REAL, reported_cost_usd REAL, thread_id TEXT);
+      INSERT INTO usage_events VALUES
+        ('openai','gpt-6-luna:decisions',100,10,5,0.000010725,NULL,'private words'),
+        ('openai','gpt-6-luna:decisions',200,0,0,0.001,0.001,'private words'),
+        ('openai','gpt-6-luna:decisions',0,0,0,0,NULL,'private words'),
+        ('openai','gpt-6-luna',555,0,0,0.1,NULL,'private words');
       CREATE TABLE brain_transcript_entries (kind TEXT, payload TEXT);
       CREATE TABLE session_events (
         sequence INTEGER, event_type TEXT, created_at TEXT, envelope_json TEXT);
@@ -1304,6 +1311,15 @@ describe("what is kept", () => {
       { driver: "brain", provider: "fireworks", model: "model", variant: "high" },
     ]);
     expect(evidence.brainUsage).toEqual({ requests: 2, input: 200, output: 40, cacheRead: 10 });
+    expect(evidence.decisionsUsage).toEqual({
+      requests: 3,
+      input: 315,
+      cacheRead: 10,
+      cacheWrite: 5,
+      costUsd: 0.001010725,
+      reported: 1,
+      missing: 1,
+    });
     expect(ledgerSpend(path)).toEqual({ requests: 2, unpriced: 0, input: 210, output: 40 });
     expect(evidence.events).toEqual([
       { sequence: 1, type: "TaskAccepted", createdAt: "2026-12-15", taskId: "task" },

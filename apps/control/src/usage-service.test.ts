@@ -49,6 +49,7 @@ test("/v1/usage, /v1/sessions/:id/usage, and session-scoped CallCostUpdated WS b
   const service = createControlService({
     ledger,
     port: 0,
+    hasPendingCallUsage: (sid, id) => sid === "sess-a" && id === "call-a",
     authenticate: (request) =>
       request.headers.get("authorization") === `Bearer ${ADMIN_TOKEN}` ? { kind: "admin" } : false,
   });
@@ -59,6 +60,7 @@ test("/v1/usage, /v1/sessions/:id/usage, and session-scoped CallCostUpdated WS b
   try {
     ledger.usage.upsertVoiceUsage({
       voiceSessionId: "sess-a",
+      logicalCallId: "call-a",
       providerSessionId: "live-1",
       activeSeconds: 120,
       pausedSeconds: 60,
@@ -67,6 +69,7 @@ test("/v1/usage, /v1/sessions/:id/usage, and session-scoped CallCostUpdated WS b
     });
     ledger.usage.recordLlmUsage({
       voiceSessionId: "sess-a",
+      logicalCallId: "call-a",
       threadId: "sess-a/1",
       surface: "brain",
       provider: "fireworks",
@@ -78,6 +81,7 @@ test("/v1/usage, /v1/sessions/:id/usage, and session-scoped CallCostUpdated WS b
     });
     ledger.usage.recordLlmUsage({
       voiceSessionId: "sess-a",
+      logicalCallId: "call-a",
       threadId: "sess-a/1",
       surface: "compaction",
       provider: "fireworks",
@@ -112,7 +116,7 @@ test("/v1/usage, /v1/sessions/:id/usage, and session-scoped CallCostUpdated WS b
     const sockA = await openSocket(wsUrl, "sess-a");
     const sockB = await openSocket(wsUrl, "sess-b");
     try {
-      service.broadcastCallCostUpdated("sess-a", callRollup);
+      service.broadcastCallCostUpdated("sess-a", "call-a");
       await Bun.sleep(40);
       const updatesA = sockA.messages.filter(
         (m) => m.type === "CallCostUpdated",
@@ -123,6 +127,7 @@ test("/v1/usage, /v1/sessions/:id/usage, and session-scoped CallCostUpdated WS b
       const parsed = callCostUpdatedControlMessageSchema.parse(updatesA[0]);
       expect(parsed.voiceSessionId).toBe("sess-a");
       expect(parsed.rollup.totalCostUsd).toBe(0.23816);
+      expect(parsed.rollup.costBasis?.missing).toBe(1);
     } finally {
       sockA.ws.close();
       sockB.ws.close();
@@ -262,6 +267,69 @@ test("/v1/sessions/:id/usage enforces device session authorization while keeping
     expect(
       (await fetch(`${baseUrl}/v1/sessions/device-b-sess/usage`, { headers: adminHeaders })).status,
     ).toBe(200);
+  } finally {
+    await service.close();
+    ledger.close();
+  }
+});
+
+test("mobile recovery has no receipt, repeated final hangups reconcile only the originating call", async () => {
+  const ledger = new Ledger(":memory:");
+  const deviceId = "fixture-device",
+    sessionId = "shared",
+    voiceCallId = crypto.randomUUID();
+  let pending = true;
+  const service = createControlService({
+    ledger,
+    port: 0,
+    authenticate: () => ({ kind: "device", deviceId }),
+    endOpenAiCall: () => ({ closed: true }),
+    hasPendingCallUsage: (sid, id) => pending && sid === sessionId && id === voiceCallId,
+  });
+  const base = `http://127.0.0.1:${service.port}/v1`;
+  try {
+    const connectionEpoch = ledger.startSessionConnection(
+      sessionId,
+      "openai",
+      "android",
+      undefined,
+      deviceId,
+    );
+    const hangup = async (reason?: string) =>
+      (
+        await fetch(base + "/openai/calls", {
+          method: "DELETE",
+          body: JSON.stringify({ sessionId, connectionEpoch, voiceCallId, reason }),
+        })
+      ).json();
+    const leg = { voiceSessionId: sessionId, logicalCallId: voiceCallId, activeSeconds: 15 };
+    ledger.usage.upsertVoiceUsage({ ...leg, providerSessionId: "one" });
+    expect(await hangup("media-recovery")).toEqual({ closed: true });
+    ledger.usage.upsertVoiceUsage({ ...leg, providerSessionId: "two" });
+    ledger.usage.upsertVoiceUsage({
+      ...leg,
+      providerSessionId: "other",
+      logicalCallId: "elsewhere",
+    });
+    expect(await hangup()).toMatchObject({
+      rollup: { totalCostUsd: 0.025, costBasis: { missing: 1 } },
+    });
+    ledger.usage.recordLlmUsage({
+      ...leg,
+      inputTokens: 0,
+      outputTokens: 0,
+      surface: "ephemeral",
+      provider: "fireworks",
+      model: "fixture",
+      reportedCostUsd: 0.0004295,
+    });
+    pending = false;
+    const final = callUsageRollupSchema.parse(
+      await (await fetch(base + `/sessions/${sessionId}/usage?callId=${voiceCallId}`)).json(),
+    );
+    expect(final.totalCostUsd).toBe(0.0254295);
+    expect(final.voice.providerSessionCount).toBe(2);
+    expect(await hangup()).toEqual({ closed: true, rollup: final });
   } finally {
     await service.close();
     ledger.close();

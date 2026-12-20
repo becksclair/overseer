@@ -1286,6 +1286,11 @@ export class Ledger {
         migrateSkyPhoneErrands(this.database);
         this.database.exec("PRAGMA user_version = 68");
       });
+    if (version < 69)
+      this.transaction(() => {
+        migrateUsageLedger(this.database);
+        this.database.exec("PRAGMA user_version = 69");
+      });
   }
 
   /** A request held until T3 Code answers waits as `queued`, outside the one-task slot. */

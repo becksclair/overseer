@@ -345,3 +345,14 @@ test("UsageStore persists stepped-up >272k API cost and pricing version in call 
     database.close();
   }
 });
+
+test("does not apply the Ultrafast rate to an unpriced Fireworks router", () => {
+  expect(
+    priceLlmUsage({
+      provider: "fireworks",
+      model: "accounts/fireworks/routers/deepseek-v4p1-flash-1214-fast",
+      inputTokens: 1000,
+      outputTokens: 1000,
+    }).unknownModel,
+  ).toBe(true);
+});

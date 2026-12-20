@@ -227,7 +227,9 @@ describe("adaptive quietPrep selection", () => {
     const fixture = startCodexSseFixture();
     fixture.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
     const credentialsFile = await fixtureCredentials(options.withCredential ?? true);
+    const owners: unknown[] = [];
     const manager = new BrainOperatorManager({
+      onUsage: (event) => owners.push(event.usageCall),
       credentialsFile,
       systemPrompt: "Foreground.",
       baseUrl: fixture.baseUrl,
@@ -253,6 +255,7 @@ describe("adaptive quietPrep selection", () => {
     const run = (signal = new AbortController().signal, current = () => true) =>
       runQuietPrepChild({
         brain,
+        usageCall: { voiceSessionId: "shared", logicalCallId: "a" },
         model: selection.static.model,
         conversation: CONVERSATION,
         earlierBriefs: [],
@@ -267,7 +270,7 @@ describe("adaptive quietPrep selection", () => {
           },
         },
       });
-    return { fixture, credentialsFile, picks, created, run, brain, manager };
+    return { fixture, credentialsFile, picks, created, run, brain, manager, owners };
   }
 
   test("the picker sees only the excerpt and candidates, once, and its tandem runs the child", async () => {
@@ -276,6 +279,7 @@ describe("adaptive quietPrep selection", () => {
       completed: true,
       brief: 'From the conversation: "Inma\'s birthday is on Saturday the 29th." (conversation)',
     });
+    expect(prep.owners).toEqual([{ voiceSessionId: "shared", logicalCallId: "a" }]);
     expect(prep.picks).toHaveLength(1);
     const { signal: _signal, ...seen } = prep.picks[0]!;
     expect(seen).toEqual({

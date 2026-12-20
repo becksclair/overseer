@@ -280,3 +280,22 @@
   font-size: 0.72rem;
   color: var(--t3-foreground-muted);
 }
+
+.call-cost-toast {
+  position: fixed;
+  z-index: 2147483001;
+  bottom: calc(5.5rem + env(safe-area-inset-bottom, 0px));
+  left: 50%;
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: 90vw;
+  padding: 0.65rem 1rem;
+  border-radius: 1.25rem;
+  background: var(--t3-prominent-action);
+  color: var(--t3-prominent-action-foreground);
+  font-size: 0.9rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  pointer-events: none;
+}

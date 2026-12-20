@@ -255,6 +255,8 @@ if (regionOverlay) {
       testConnection: () => ipcRenderer.invoke("onepassword-test"),
     },
     usage: {
+      call: (sessionId: string, callId: string) =>
+        ipcRenderer.invoke("usage-call", sessionId, callId),
       monthly: (month?: string) => ipcRenderer.invoke("usage-monthly", month),
     },
     history: {

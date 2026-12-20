@@ -1,3 +1,5 @@
+import { FIREWORKS_RECEIPT_MODELS } from "@overseer/operator-contract";
+
 export const PRICING_VERSION = "2026-12-v3";
 
 export const CONTEXT_TIER_272K = 272_000;
@@ -543,6 +545,20 @@ export function resolveTokenPrice(
   // When an OpenAI Codex subscription route is explicitly billed as API, price it with OpenAI rates.
   const lookupProvider = normalizedProvider === "openai-codex" ? "openai" : normalizedProvider;
 
+  // The checkpoint alone does not establish a different router's speed tier.
+  if (
+    lookupProvider === "fireworks" &&
+    !FIREWORKS_RECEIPT_MODELS.some(
+      (id) => id === normalizedModel || id.split("/").at(-1) === normalizedModel,
+    )
+  )
+    return zeroRateEntry(
+      lookupProvider,
+      normalizedModel,
+      "api",
+      "Unknown model: unpriced Fireworks router or checkpoint",
+    );
+
   const match = TOKEN_PRICES.find(
     (entry) =>
       entry.billingMode === "api" &&
@@ -625,12 +641,14 @@ export function priceLlmUsage(input: {
   const totalInputTokens = inputTokens + cachedInputTokens + cacheWriteTokens;
   const { rates, appliedTierAbove } = resolveEffectiveTokenRates(entry, totalInputTokens);
 
-  const costUsd = roundUsd(
-    (inputTokens * rates.inputPerMillionUsd +
-      cachedInputTokens * rates.cachedInputPerMillionUsd +
-      cacheWriteTokens * rates.cacheWritePerMillionUsd +
-      outputTokens * rates.outputPerMillionUsd) /
-      1_000_000,
+  const costUsd = Number(
+    (
+      (inputTokens * rates.inputPerMillionUsd +
+        cachedInputTokens * rates.cachedInputPerMillionUsd +
+        cacheWriteTokens * rates.cacheWritePerMillionUsd +
+        outputTokens * rates.outputPerMillionUsd) /
+      1_000_000
+    ).toPrecision(15),
   );
 
   return {

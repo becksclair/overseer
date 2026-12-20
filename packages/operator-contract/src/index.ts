@@ -310,6 +310,8 @@ export type OperatorToolBinding = {
 
 /** Live authority for this dispatch only. A reconciled action never carries it. */
 export type OperatorDispatchContext = {
+  /** Billing attribution only, never included in the model's prompt. */
+  usageCall?: { voiceSessionId: string; logicalCallId: string };
   tools?: OperatorToolBinding;
   /**
    * Trust tier of the calling session (`owner` by default). When set to `external_phone`,

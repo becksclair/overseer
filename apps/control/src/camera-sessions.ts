@@ -1,3 +1,4 @@
+import type { UsageObserver, UsageOwner } from "@overseer/provider-openai";
 import {
   buildOwnerIdentityHint,
   IDENTITY_HINT_COOLDOWN_MS,
@@ -245,6 +246,7 @@ export interface LiveVideoDiagnosticSnapshot {
 }
 
 export interface CameraAskOptions {
+  usageOwner?: UsageOwner;
   signal?: AbortSignal;
   /** Optional conversation transcript anchors for phrases like `"before the router discussion"`. */
   transcriptAnchors?: readonly TranscriptAnchor[];
@@ -308,6 +310,7 @@ export interface CameraVideoUsageUpdate {
 export interface CameraSessionsOptions {
   /** Optional on-demand vision client used strictly for post-compaction lookback and fine-OCR. */
   examiner?: VisionClient;
+  onExaminerUsage?: UsageObserver;
   /** Optional frame cropper used for question-aware high-resolution OCR region crops. */
   cropFrame?: FrameCropper;
   /** Silent context for the voice model. Returns false when it could not be taken. */
@@ -1864,6 +1867,7 @@ export class CameraSessions {
       (recall.temporalAnchor.kind === "earlier_general" && camera.buffer.hasExpiredKeyWindow);
 
     const reply = await examiner.look({
+      onUsage: this.#examinerMeter(examiner.model, askOptions.usageOwner),
       purpose: "examine",
       instructions: localizedVisionInstructions(ON_DEMAND_EXAMINE_INSTRUCTIONS, locale),
       context: questionContext(
@@ -1896,12 +1900,43 @@ export class CameraSessions {
     return text || fallbacks.failed;
   }
 
+  #examinerMeter(model: string, owner?: UsageOwner): VisionRequest["onUsage"] {
+    const observe = this.#options.onExaminerUsage;
+    if (!observe) return;
+    return ({ createdAt, requestId, usage }) => {
+      const prompt = usage?.inputTokens ?? 0;
+      const cached = usage?.cachedInputTokens ?? 0;
+      const output = usage?.outputTokens ?? 0;
+      const valid =
+        [prompt, cached, output].every((n) => Number.isSafeInteger(n) && n >= 0) &&
+        cached <= prompt;
+      observe(
+        {
+          provider: "fireworks",
+          model,
+          createdAt,
+          requestId,
+          inputTokens: valid ? prompt - cached : 0,
+          cachedInputTokens: valid ? cached : 0,
+          cacheWriteTokens: 0,
+          outputTokens: valid ? output : 0,
+          reportedCostUsd: usage?.costUsd ?? undefined,
+        },
+        owner,
+      );
+    };
+  }
+
   /**
    * On-demand inspection for a silent visual delegation (no fresh user speech while video is live).
    * Examines the latest RAM frame + pose when an examiner is configured; returns `undefined` if no
    * examiner is available or examination fails so stale cached Places/log text is never replayed.
    */
-  async inspectSilentVisual(sessionId: string, signal?: AbortSignal): Promise<string | undefined> {
+  async inspectSilentVisual(
+    sessionId: string,
+    signal?: AbortSignal,
+    usageOwner?: UsageOwner,
+  ): Promise<string | undefined> {
     const camera = this.#cameras.get(sessionId);
     if (!camera || this.#now() - camera.lastArrivedAt > FROZEN_AFTER_MS) return undefined;
     const latest = camera.buffer.latest();
@@ -1933,6 +1968,7 @@ export class CameraSessions {
     if (signal?.aborted || this.#cameras.get(sessionId) !== camera) return undefined;
 
     const reply = await examiner.look({
+      onUsage: this.#examinerMeter(examiner.model, usageOwner),
       purpose: "examine",
       instructions: localizedVisionInstructions(ON_DEMAND_EXAMINE_INSTRUCTIONS, locale),
       context: questionContext(

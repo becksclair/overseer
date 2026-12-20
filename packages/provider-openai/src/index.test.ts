@@ -58,6 +58,7 @@ function harness(
     isMediaReconnect?: boolean;
     callDevice?: { kind: "phone" | "watch" | "desktop"; name?: string };
     intent?: TurnIntent;
+    onDecisionUsage?: LiveGatewayOptions["onDecisionUsage"];
     /** Register verdicts, one per user turn, in order; an error is thrown by the judge. */
     registers?: Array<{ register: Register; confidence: number } | Error>;
     onOrdinaryDialogue?: (pair: OrdinaryDialogue) => void;
@@ -111,6 +112,12 @@ function harness(
     fetch: async (input, init) => {
       const url = String(input);
       requests.push({ url, ...(init?.body ? { body: JSON.parse(String(init.body)) } : {}) });
+      if (url.endsWith("/decisions"))
+        return Response.json({
+          id: "dec_live",
+          answers: [{ choice: "none", confidence: 0.99 }],
+          usage: { input_tokens: 480 },
+        });
       if (url.endsWith("/content")) return new Response(new Uint8Array([82, 73, 70, 70]));
       return Response.json(
         { session: { id: "live_1" }, transport: { type: "webrtc", sdp: SDP } },
@@ -146,16 +153,19 @@ function harness(
     activeTask: () => state.activeTask,
     waitingTask: () => state.waitingTask,
     offerPassed: (_voiceSessionId, offerId) => passedOffers.push(offerId),
-    classify: async ({ dialogue, activeTask, waitingTask, allowHangup }) => {
-      classified.push({
-        ...(activeTask ? { activeTask } : {}),
-        ...(waitingTask ? { waitingTask } : {}),
-        last: dialogue.at(-1)!.text,
-      });
-      classifiedAllowHangup.push(Boolean(allowHangup));
-      await state.classifyGate;
-      return state.intent;
-    },
+    onDecisionUsage: options.onDecisionUsage,
+    classify: options.onDecisionUsage
+      ? undefined
+      : async ({ dialogue, activeTask, waitingTask, allowHangup }) => {
+          classified.push({
+            ...(activeTask ? { activeTask } : {}),
+            ...(waitingTask ? { waitingTask } : {}),
+            last: dialogue.at(-1)!.text,
+          });
+          classifiedAllowHangup.push(Boolean(allowHangup));
+          await state.classifyGate;
+          return state.intent;
+        },
     ...(options.registers
       ? {
           judgeRegister: async () => {
@@ -845,7 +855,7 @@ describe("OpenAiLiveGateway", () => {
     expect(live.gateway.enqueueIdleNudge(notification)).toBeFalse();
     live.push({
       type: "session.usage.updated",
-      usage: { seconds: 31, active_seconds: 18, paused_seconds: 13 },
+      usage: { seconds: 31, active_seconds: 18, paused_seconds: 13, cost_usd: 0.023 },
     });
     live.push({ type: "session.resumed", event_id: "wake-1" });
     live.push(pause); // delayed sideband replay
@@ -855,7 +865,7 @@ describe("OpenAiLiveGateway", () => {
       { ...recipient, eventId: "wake-1", standby: false },
     ]);
     expect(live.usage).toEqual([
-      { ...recipient, seconds: 31, activeSeconds: 18, pausedSeconds: 13 },
+      { ...recipient, seconds: 31, activeSeconds: 18, pausedSeconds: 13, reportedCostUsd: 0.023 },
     ]);
     expect(live.turns).toEqual([]);
     expect(live.calls).toEqual([]);
@@ -2358,8 +2368,18 @@ describe("OpenAiLiveGateway", () => {
           live.push({ type: "session.paused" });
           live.push({ type: "session.resumed" });
         } else if (boundary === "compaction") {
-          for (const usage_ratio of [0.92, 0.15])
-            live.push({ type: "session.usage.updated", context_window: { usage_ratio } });
+          live.push({ type: "session.usage.updated", context_window: { usage_ratio: 0.92 } });
+          live.push({
+            type: "session.usage.updated",
+            context_window: { usage_ratio: 0.15 },
+            usage: { seconds: 60, active_seconds: 45, paused_seconds: 15, cost_usd: 0.0425 },
+          });
+          expect(live.usage.at(-1)).toMatchObject({
+            activeSeconds: 45,
+            pausedSeconds: 15,
+            reportedCostUsd: 0.0425,
+            contextRatio: 0.15,
+          });
         } else await Bun.sleep(70);
         live.delegate("after_reset");
         await Bun.sleep(70);
@@ -3499,4 +3519,29 @@ describe("Decisions judges", () => {
     live.gateway.closeCall("voice-1");
     expect(live.gateway.reflectedAudioStats("voice-1")).toBeUndefined();
   });
+});
+
+test("the default live classifier meters the speaking provider leg once", async () => {
+  const receipt = Promise.withResolvers<unknown>();
+  const events: unknown[] = [];
+  const live = harness({
+    onDecisionUsage: (usage, owner) => {
+      events.push({ usage, owner });
+      receipt.resolve(undefined);
+    },
+  });
+  try {
+    await live.start();
+    live.say("Tell me about the meeting.");
+    await receipt.promise;
+    expect(events).toMatchObject([
+      {
+        usage: { model: "gpt-6-luna:decisions", requestId: "dec_live", inputTokens: 480 },
+        owner: { voiceSessionId: "voice-1", providerSessionId: "live_1" },
+      },
+    ]);
+    expect(JSON.stringify(events)).not.toContain("meeting");
+  } finally {
+    live.gateway.closeAll();
+  }
 });

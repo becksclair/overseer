@@ -1,3 +1,4 @@
+import type { AuxiliaryUsage, UsageOwner } from "@overseer/provider-openai";
 import type { Database } from "bun:sqlite";
 import {
   priceLlmUsage,
@@ -49,6 +50,9 @@ export type VoiceCallUsageRecord = {
 };
 
 export type RecordLlmUsageInput = {
+  logicalCallId?: string;
+  requestId?: string;
+  reportedCostUsd?: number;
   voiceSessionId?: string | null;
   threadId?: string | null;
   surface: LlmSurface;
@@ -70,6 +74,8 @@ export type RecordLlmUsageInput = {
 };
 
 export type UpsertVoiceUsageInput = {
+  logicalCallId?: string;
+  reportedCostUsd?: number;
   voiceSessionId: string;
   providerSessionId: string;
   provider?: string;
@@ -86,7 +92,10 @@ export type RecordVoiceVideoSecondsInput = Omit<UpsertVoiceUsageInput, "videoAct
   videoActiveSeconds: number;
 };
 
+type CostBasis = { reported: number; estimated: number; missing: number };
+
 export type SurfaceUsageSummary = {
+  costBasis: CostBasis;
   costUsd: number;
   calls: number;
   inputTokens: number;
@@ -98,6 +107,7 @@ export type SurfaceUsageSummary = {
 };
 
 export type ProviderModelUsageSummary = {
+  costBasis: CostBasis;
   provider: string;
   model: string;
   billingMode: BillingMode;
@@ -110,7 +120,9 @@ export type ProviderModelUsageSummary = {
 };
 
 export type CallUsageRollup = {
+  logicalCallId?: string;
   voiceSessionId: string;
+  costBasis: CostBasis;
   totalCostUsd: number;
   voiceCostUsd: number;
   llmCostUsd: number;
@@ -137,6 +149,7 @@ export type MonthlyBrainSurfaceSummary = SurfaceUsageSummary & {
 export type MonthlyUsageRollup = {
   month: string;
   pricingVersion: string;
+  costBasis: CostBasis;
   totalCostUsd: number;
   apiCostUsd: number;
   voiceCostUsd: number;
@@ -177,6 +190,8 @@ type UsageEventRow = {
   reasoning_tokens: number;
   total_tokens: number;
   cost_usd: number;
+  logical_call_id: string | null;
+  reported_cost_usd: number | null;
   stop_reason: string | null;
   aborted: number;
   failed: number;
@@ -194,6 +209,8 @@ type VoiceCallUsageRow = {
   paused_seconds: number;
   video_active_seconds: number;
   cost_usd: number;
+  logical_call_id: string | null;
+  reported_cost_usd: number | null;
   first_seen_at: string;
   updated_at: string;
 };
@@ -246,15 +263,61 @@ export function migrateUsageLedger(database: Database): void {
     CREATE INDEX IF NOT EXISTS voice_call_usage_first_seen ON voice_call_usage (first_seen_at);
   `);
 
-  const voiceColumns = database
-    .query<{ name: string }, []>("PRAGMA table_info(voice_call_usage)")
-    .all();
-  if (!voiceColumns.some((column) => column.name === "video_active_seconds")) {
-    database.exec(`
-      ALTER TABLE voice_call_usage
-      ADD COLUMN video_active_seconds REAL NOT NULL DEFAULT 0 CHECK (video_active_seconds >= 0)
-    `);
+  for (const table of ["voice_call_usage", "usage_events"]) {
+    const columns = new Set(
+      database
+        .query<{ name: string }, []>(`PRAGMA table_info(${table})`)
+        .all()
+        .map((row) => row.name),
+    );
+    const add = (name: string, type: string) => {
+      if (!columns.has(name)) database.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`);
+    };
+    add("logical_call_id", "TEXT");
+    add("reported_cost_usd", "REAL CHECK (reported_cost_usd >= 0)");
+    if (table === "voice_call_usage") {
+      add("video_active_seconds", "REAL NOT NULL DEFAULT 0 CHECK (video_active_seconds >= 0)");
+    } else {
+      add("request_id", "TEXT");
+    }
+    database.exec(
+      `CREATE INDEX IF NOT EXISTS ${table}_logical_call ON ${table} (voice_session_id, logical_call_id)`,
+    );
   }
+  database.exec(
+    "CREATE UNIQUE INDEX IF NOT EXISTS usage_events_request ON usage_events (provider, request_id)",
+  );
+}
+
+function validFee(value: number | undefined): number | null {
+  return value !== undefined && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function emptyBasis(): CostBasis {
+  return { reported: 0, estimated: 0, missing: 0 };
+}
+
+function addBasis(target: CostBasis, source: CostBasis) {
+  target.reported += source.reported;
+  target.estimated += source.estimated;
+  target.missing += source.missing;
+}
+
+function basisFor(row: VoiceCallUsageRow | UsageEventRow): CostBasis {
+  const basis = emptyBasis();
+  if ("billing_mode" in row && row.billing_mode === "subscription") return basis;
+  if (row.reported_cost_usd !== null) basis.reported++;
+  else if (row.cost_usd > 0) basis.estimated++;
+  else basis.missing++;
+  if (
+    "seconds" in row &&
+    row.reported_cost_usd === null &&
+    row.cost_usd > 0 &&
+    (row.active_seconds + row.paused_seconds === 0 ||
+      row.seconds > row.active_seconds + row.paused_seconds + 1e-8)
+  )
+    basis.missing++;
+  return basis;
 }
 
 function clampCount(value: number | undefined): number {
@@ -269,11 +332,12 @@ function clampSeconds(value: number | undefined): number {
 
 function roundUsd(value: number): number {
   if (!Number.isFinite(value) || value <= 0) return 0;
-  return Math.round(value * 1e8) / 1e8;
+  return Number(value.toPrecision(15));
 }
 
 function emptySurfaceSummary(): SurfaceUsageSummary {
   return {
+    costBasis: emptyBasis(),
     costUsd: 0,
     calls: 0,
     inputTokens: 0,
@@ -287,6 +351,7 @@ function emptySurfaceSummary(): SurfaceUsageSummary {
 
 function addEventToSummary(summary: SurfaceUsageSummary, row: UsageEventRow): void {
   summary.costUsd = roundUsd(summary.costUsd + row.cost_usd);
+  addBasis(summary.costBasis, basisFor(row));
   summary.calls += 1;
   summary.inputTokens += row.input_tokens;
   summary.cachedInputTokens += row.cached_input_tokens;
@@ -300,6 +365,7 @@ function addEventToSummary(summary: SurfaceUsageSummary, row: UsageEventRow): vo
 
 function addSurfaces(target: SurfaceUsageSummary, source: SurfaceUsageSummary): void {
   target.costUsd = roundUsd(target.costUsd + source.costUsd);
+  addBasis(target.costBasis, source.costBasis);
   target.calls += source.calls;
   target.inputTokens += source.inputTokens;
   target.cachedInputTokens += source.cachedInputTokens;
@@ -335,6 +401,12 @@ function toEventRecord(row: UsageEventRow): UsageEventRecord {
   };
 }
 
+// GPT-Live can provide only cumulative seconds until a later active/standby split.
+// Keep the provisional estimate out of the measured counters.
+function estimatedActive(seconds: number, active: number, paused: number) {
+  return active || paused ? active : seconds;
+}
+
 function toVoiceRecord(row: VoiceCallUsageRow): VoiceCallUsageRecord {
   return {
     voiceSessionId: row.voice_session_id,
@@ -343,7 +415,7 @@ function toVoiceRecord(row: VoiceCallUsageRow): VoiceCallUsageRecord {
     model: row.model,
     pricingVersion: row.pricing_version,
     seconds: row.seconds,
-    activeSeconds: row.active_seconds,
+    activeSeconds: estimatedActive(row.seconds, row.active_seconds, row.paused_seconds),
     pausedSeconds: row.paused_seconds,
     videoActiveSeconds: row.video_active_seconds ?? 0,
     costUsd: row.cost_usd,
@@ -382,6 +454,21 @@ export function resolveUsageVoiceSessionId(
 export class UsageStore {
   constructor(private readonly database: Database) {}
 
+  recordAuxiliaryUsage(usage: AuxiliaryUsage, owner?: UsageOwner) {
+    const logicalCallId =
+      owner &&
+      ("logicalCallId" in owner
+        ? owner.logicalCallId
+        : this.logicalCallForLeg(owner.voiceSessionId, owner.providerSessionId));
+    this.recordLlmUsage({
+      ...usage,
+      surface: "ephemeral",
+      logicalCallId,
+      voiceSessionId: logicalCallId ? owner?.voiceSessionId : null,
+    });
+    return logicalCallId;
+  }
+
   recordLlmUsage(input: RecordLlmUsageInput): UsageEventRecord {
     const inputTokens = clampCount(input.inputTokens);
     const cachedInputTokens = clampCount(input.cachedInputTokens);
@@ -402,14 +489,30 @@ export class UsageStore {
     });
 
     const createdAt = input.createdAt ?? new Date().toISOString();
-    const result = this.database.run(
-      `INSERT INTO usage_events (
+    const fee = priced.billingMode === "api" ? validFee(input.reportedCostUsd) : null;
+    const row = this.database
+      .query<UsageEventRow, (string | number | null)[]>(
+        `INSERT INTO usage_events (
         voice_session_id, thread_id, surface, provider, model, served_model, provider_session_id,
         billing_mode, pricing_version, input_tokens, cached_input_tokens, cache_write_tokens,
         output_tokens, reasoning_tokens, total_tokens, cost_usd, stop_reason, aborted, failed,
-        created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
+        created_at, logical_call_id, request_id, reported_cost_usd
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(provider, request_id) DO UPDATE SET
+        voice_session_id = COALESCE(usage_events.voice_session_id, excluded.voice_session_id),
+        logical_call_id = COALESCE(usage_events.logical_call_id, excluded.logical_call_id),
+        reported_cost_usd = COALESCE(excluded.reported_cost_usd, usage_events.reported_cost_usd),
+        cost_usd = COALESCE(excluded.reported_cost_usd, usage_events.reported_cost_usd,
+          CASE WHEN excluded.total_tokens > 0 THEN excluded.cost_usd ELSE usage_events.cost_usd END),
+        input_tokens = CASE WHEN excluded.total_tokens > 0 THEN excluded.input_tokens ELSE usage_events.input_tokens END,
+        cached_input_tokens = CASE WHEN excluded.total_tokens > 0 THEN excluded.cached_input_tokens ELSE usage_events.cached_input_tokens END,
+        cache_write_tokens = CASE WHEN excluded.total_tokens > 0 THEN excluded.cache_write_tokens ELSE usage_events.cache_write_tokens END,
+        output_tokens = CASE WHEN excluded.total_tokens > 0 THEN excluded.output_tokens ELSE usage_events.output_tokens END,
+        reasoning_tokens = CASE WHEN excluded.total_tokens > 0 THEN excluded.reasoning_tokens ELSE usage_events.reasoning_tokens END,
+        total_tokens = CASE WHEN excluded.total_tokens > 0 THEN excluded.total_tokens ELSE usage_events.total_tokens END
+      RETURNING *`,
+      )
+      .get(
         input.voiceSessionId ?? null,
         input.threadId ?? null,
         input.surface,
@@ -425,17 +528,15 @@ export class UsageStore {
         outputTokens,
         reasoningTokens,
         totalTokens,
-        priced.costUsd,
+        fee ?? priced.costUsd,
         input.stopReason ?? null,
         input.aborted ? 1 : 0,
         input.failed ? 1 : 0,
         createdAt,
-      ],
-    );
-
-    const row = this.database
-      .query<UsageEventRow, [number]>("SELECT * FROM usage_events WHERE id = ?")
-      .get(Number(result.lastInsertRowid));
+        input.logicalCallId ?? null,
+        input.requestId || null,
+        fee,
+      );
     if (!row) throw new Error("Failed to read recorded usage event");
     return toEventRecord(row);
   }
@@ -447,12 +548,7 @@ export class UsageStore {
   upsertVoiceUsage(input: UpsertVoiceUsageInput): VoiceCallUsageRecord {
     const now = new Date().toISOString();
     const suppliedPaused = clampSeconds(input.pausedSeconds);
-    const suppliedActive =
-      input.activeSeconds !== undefined
-        ? clampSeconds(input.activeSeconds)
-        : input.pausedSeconds === undefined && input.seconds !== undefined
-          ? clampSeconds(input.seconds)
-          : 0;
+    const suppliedActive = clampSeconds(input.activeSeconds);
     const suppliedSeconds = clampSeconds(
       input.seconds !== undefined && Number.isFinite(input.seconds)
         ? input.seconds
@@ -476,10 +572,11 @@ export class UsageStore {
       const priced = priceVoiceUsage({
         provider,
         model,
-        activeSeconds,
+        activeSeconds: estimatedActive(seconds, activeSeconds, pausedSeconds),
         pausedSeconds,
         videoActiveSeconds,
       });
+      const fee = validFee(input.reportedCostUsd) ?? existing?.reported_cost_usd ?? null;
       const firstSeenAt = existing
         ? input.firstSeenAt && input.firstSeenAt < existing.first_seen_at
           ? input.firstSeenAt
@@ -494,9 +591,11 @@ export class UsageStore {
       this.database.run(
         `INSERT INTO voice_call_usage (
           voice_session_id, provider_session_id, provider, model, pricing_version, seconds,
-          active_seconds, paused_seconds, video_active_seconds, cost_usd, first_seen_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          active_seconds, paused_seconds, video_active_seconds, cost_usd, first_seen_at, updated_at, logical_call_id, reported_cost_usd
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(voice_session_id, provider_session_id) DO UPDATE SET
+          logical_call_id = COALESCE(voice_call_usage.logical_call_id, excluded.logical_call_id),
+          reported_cost_usd = excluded.reported_cost_usd,
           provider = excluded.provider,
           model = excluded.model,
           pricing_version = excluded.pricing_version,
@@ -517,9 +616,11 @@ export class UsageStore {
           activeSeconds,
           pausedSeconds,
           videoActiveSeconds,
-          priced.costUsd,
+          fee ?? priced.costUsd,
           firstSeenAt,
           updatedAt,
+          input.logicalCallId ?? null,
+          fee,
         ],
       );
 
@@ -535,18 +636,39 @@ export class UsageStore {
     return record;
   }
 
-  callRollup(voiceSessionId: string): CallUsageRollup {
-    const voiceRows = this.database
-      .query<VoiceCallUsageRow, [string]>(
-        "SELECT * FROM voice_call_usage WHERE voice_session_id = ? ORDER BY first_seen_at ASC",
-      )
-      .all(voiceSessionId);
-    const eventRows = this.database
-      .query<UsageEventRow, [string]>(
-        "SELECT * FROM usage_events WHERE voice_session_id = ? ORDER BY created_at ASC, id ASC",
-      )
-      .all(voiceSessionId);
+  logicalCallForLeg(voiceSessionId: string, providerSessionId: string): string | undefined {
+    return (
+      this.database
+        .query<{ logical_call_id: string | null }, [string, string]>(
+          "SELECT logical_call_id FROM voice_call_usage WHERE voice_session_id = ? AND provider_session_id = ?",
+        )
+        .get(voiceSessionId, providerSessionId)?.logical_call_id ?? undefined
+    );
+  }
 
+  callRollup(voiceSessionId: string, logicalCallId?: string): CallUsageRollup {
+    const filter = logicalCallId === undefined ? "" : " AND logical_call_id = ?";
+    const args = logicalCallId === undefined ? [voiceSessionId] : [voiceSessionId, logicalCallId];
+    const voiceRows = this.database
+      .query<VoiceCallUsageRow, string[]>(
+        `SELECT * FROM voice_call_usage WHERE voice_session_id = ?${filter} ORDER BY first_seen_at ASC`,
+      )
+      .all(...args);
+    const eventRows = this.database
+      .query<UsageEventRow, string[]>(
+        `SELECT * FROM usage_events WHERE voice_session_id = ?${filter} ORDER BY created_at ASC, id ASC`,
+      )
+      .all(...args);
+
+    const summary = this.#summarize(voiceRows, eventRows);
+    if (logicalCallId && !voiceRows.length) {
+      summary.costBasis.missing++;
+      summary.bySurface.voice.costBasis.missing++;
+    }
+    return { voiceSessionId, logicalCallId, ...summary };
+  }
+
+  #summarize(voiceRows: VoiceCallUsageRow[], eventRows: UsageEventRow[]) {
     const bySurface: Record<UsageSurface, SurfaceUsageSummary> = {
       voice: emptySurfaceSummary(),
       brain: emptySurfaceSummary(),
@@ -564,12 +686,13 @@ export class UsageStore {
     let latestAt = "";
 
     for (const row of voiceRows) {
-      voiceActiveSeconds += row.active_seconds;
+      voiceActiveSeconds += estimatedActive(row.seconds, row.active_seconds, row.paused_seconds);
       voicePausedSeconds += row.paused_seconds;
       voiceVideoActiveSeconds += row.video_active_seconds ?? 0;
       voiceTotalSeconds += row.seconds;
       voiceCostUsd = roundUsd(voiceCostUsd + row.cost_usd);
       if (row.updated_at > latestAt) latestAt = row.updated_at;
+      addBasis(bySurface.voice.costBasis, basisFor(row));
       bySurface.voice.calls += 1;
       bySurface.voice.costUsd = roundUsd(bySurface.voice.costUsd + row.cost_usd);
     }
@@ -586,6 +709,7 @@ export class UsageStore {
       model: string,
       billingMode: BillingMode,
       row: {
+        costBasis: CostBasis;
         inputTokens: number;
         cachedInputTokens: number;
         outputTokens: number;
@@ -596,6 +720,7 @@ export class UsageStore {
       const key = `${provider}\u0000${model}\u0000${billingMode}`;
       const existing = modelMap.get(key);
       if (existing) {
+        addBasis(existing.costBasis, row.costBasis);
         existing.calls += 1;
         existing.inputTokens += row.inputTokens;
         existing.cachedInputTokens += row.cachedInputTokens;
@@ -608,6 +733,7 @@ export class UsageStore {
           model,
           billingMode,
           calls: 1,
+          costBasis: row.costBasis,
           inputTokens: row.inputTokens,
           cachedInputTokens: row.cachedInputTokens,
           outputTokens: row.outputTokens,
@@ -624,6 +750,7 @@ export class UsageStore {
         outputTokens: 0,
         totalTokens: 0,
         costUsd: row.cost_usd,
+        costBasis: basisFor(row),
       });
     }
 
@@ -637,14 +764,17 @@ export class UsageStore {
         outputTokens: row.output_tokens,
         totalTokens: row.total_tokens,
         costUsd: row.cost_usd,
+        costBasis: basisFor(row),
       });
       if (row.created_at > latestAt) latestAt = row.created_at;
     }
 
+    const costBasis = emptyBasis();
     let totalTokens = 0;
     let cachedInputTokens = 0;
     let subscriptionTokens = 0;
     for (const summary of Object.values(bySurface)) {
+      addBasis(costBasis, summary.costBasis);
       totalTokens += summary.totalTokens;
       cachedInputTokens += summary.cachedInputTokens;
       subscriptionTokens += summary.subscriptionTokens;
@@ -659,7 +789,7 @@ export class UsageStore {
     );
 
     return {
-      voiceSessionId,
+      costBasis,
       totalCostUsd: roundUsd(voiceCostUsd + llmCostUsd),
       voiceCostUsd,
       llmCostUsd,
@@ -707,95 +837,11 @@ export class UsageStore {
       )
       .all(start, end);
 
-    const detailedSurfaces: Record<UsageSurface, SurfaceUsageSummary> = {
-      voice: emptySurfaceSummary(),
-      brain: emptySurfaceSummary(),
-      subagent: emptySurfaceSummary(),
-      compaction: emptySurfaceSummary(),
-      routine: emptySurfaceSummary(),
-      ephemeral: emptySurfaceSummary(),
-    };
-
-    const modelMap = new Map<string, ProviderModelUsageSummary>();
-    const addModelUsage = (
-      provider: string,
-      model: string,
-      billingMode: BillingMode,
-      row: {
-        inputTokens: number;
-        cachedInputTokens: number;
-        outputTokens: number;
-        totalTokens: number;
-        costUsd: number;
-      },
-    ) => {
-      const key = `${provider}\u0000${model}\u0000${billingMode}`;
-      const existing = modelMap.get(key);
-      if (existing) {
-        existing.calls += 1;
-        existing.inputTokens += row.inputTokens;
-        existing.cachedInputTokens += row.cachedInputTokens;
-        existing.outputTokens += row.outputTokens;
-        existing.totalTokens += row.totalTokens;
-        existing.costUsd = roundUsd(existing.costUsd + row.costUsd);
-      } else {
-        modelMap.set(key, {
-          provider,
-          model,
-          billingMode,
-          calls: 1,
-          inputTokens: row.inputTokens,
-          cachedInputTokens: row.cachedInputTokens,
-          outputTokens: row.outputTokens,
-          totalTokens: row.totalTokens,
-          costUsd: roundUsd(row.costUsd),
-        });
-      }
-    };
-
-    let voiceCostUsd = 0;
-    let voiceActiveSeconds = 0;
-    let voicePausedSeconds = 0;
-    let voiceVideoActiveSeconds = 0;
-    const voiceSessions = new Set<string>();
-    for (const row of voiceRows) {
-      voiceCostUsd = roundUsd(voiceCostUsd + row.cost_usd);
-      voiceActiveSeconds += row.active_seconds;
-      voicePausedSeconds += row.paused_seconds;
-      voiceVideoActiveSeconds += row.video_active_seconds ?? 0;
-      voiceSessions.add(row.voice_session_id);
-      detailedSurfaces.voice.calls += 1;
-      detailedSurfaces.voice.costUsd = roundUsd(detailedSurfaces.voice.costUsd + row.cost_usd);
-      addModelUsage(row.provider, row.model, "api", {
-        inputTokens: 0,
-        cachedInputTokens: 0,
-        outputTokens: 0,
-        totalTokens: 0,
-        costUsd: row.cost_usd,
-      });
-    }
-    voiceActiveSeconds = Math.round(voiceActiveSeconds * 1e8) / 1e8;
-    voicePausedSeconds = Math.round(voicePausedSeconds * 1e8) / 1e8;
-    voiceVideoActiveSeconds = Math.round(voiceVideoActiveSeconds * 1e8) / 1e8;
-
-    let llmCostUsd = 0;
-    let totalTokens = 0;
-    let cachedInputTokens = 0;
-    let subscriptionTokens = 0;
-    for (const row of eventRows) {
-      llmCostUsd = roundUsd(llmCostUsd + row.cost_usd);
-      totalTokens += row.total_tokens;
-      cachedInputTokens += row.cached_input_tokens;
-      if (row.billing_mode === "subscription") subscriptionTokens += row.total_tokens;
-      addEventToSummary(detailedSurfaces[row.surface as LlmSurface], row);
-      addModelUsage(row.provider, row.model, row.billing_mode as BillingMode, {
-        inputTokens: row.input_tokens,
-        cachedInputTokens: row.cached_input_tokens,
-        outputTokens: row.output_tokens,
-        totalTokens: row.total_tokens,
-        costUsd: row.cost_usd,
-      });
-    }
+    const summary = this.#summarize(voiceRows, eventRows);
+    const detailedSurfaces = summary.bySurface;
+    const voiceSessions = new Set(
+      voiceRows.map((row) => JSON.stringify([row.voice_session_id, row.logical_call_id])),
+    );
 
     const brain: MonthlyBrainSurfaceSummary = {
       ...emptySurfaceSummary(),
@@ -813,14 +859,6 @@ export class UsageStore {
       routines: { ...detailedSurfaces.routine },
     };
 
-    const byProviderModel = [...modelMap.values()].toSorted(
-      (a, b) =>
-        b.costUsd - a.costUsd ||
-        b.totalTokens - a.totalTokens ||
-        a.provider.localeCompare(b.provider) ||
-        a.model.localeCompare(b.model),
-    );
-
     const availableMonths = this.listMonths();
     if (!availableMonths.includes(month)) availableMonths.push(month);
     const sortedAvailableMonths = availableMonths.toSorted((a, b) => (a < b ? 1 : a > b ? -1 : 0));
@@ -828,20 +866,21 @@ export class UsageStore {
     return {
       month,
       pricingVersion: PRICING_VERSION,
-      totalCostUsd: roundUsd(voiceCostUsd + llmCostUsd),
-      apiCostUsd: llmCostUsd,
-      voiceCostUsd,
-      llmCostUsd,
-      totalTokens,
-      cachedInputTokens,
-      subscriptionTokens,
-      voiceActiveSeconds,
-      voicePausedSeconds,
-      voiceVideoActiveSeconds,
+      costBasis: summary.costBasis,
+      totalCostUsd: summary.totalCostUsd,
+      apiCostUsd: summary.llmCostUsd,
+      voiceCostUsd: summary.voiceCostUsd,
+      llmCostUsd: summary.llmCostUsd,
+      totalTokens: summary.totalTokens,
+      cachedInputTokens: summary.cachedInputTokens,
+      subscriptionTokens: summary.subscriptionTokens,
+      voiceActiveSeconds: summary.voice.activeSeconds,
+      voicePausedSeconds: summary.voice.pausedSeconds,
+      voiceVideoActiveSeconds: summary.voice.videoActiveSeconds,
       callCount: voiceSessions.size,
       surfaces,
       detailedSurfaces,
-      byProviderModel,
+      byProviderModel: summary.byProviderModel,
       availableMonths: sortedAvailableMonths,
     };
   }

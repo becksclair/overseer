@@ -5048,7 +5048,7 @@ test("schema 68 migrates a v67 ledger cleanly to add SkyPhone errand, inbox, dec
         .query<{ user_version: number }, []>("PRAGMA user_version")
         .get();
       expect(version).toEqual({ user_version: SCHEMA_VERSION });
-      expect(SCHEMA_VERSION).toBe(68);
+      expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(68);
 
       const tables = migrated.database
         .query<{ name: string }, []>(

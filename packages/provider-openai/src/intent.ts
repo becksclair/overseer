@@ -1,3 +1,5 @@
+import { readMeteredResponse, type UsageObserver, type UsageOwner } from "./request-usage.ts";
+
 /**
  * Judges what a spoken user turn asks for, using OpenAI's Decisions API (`POST /v1/decisions`).
  *
@@ -103,7 +105,10 @@ export type TurnAnswer = {
   probabilities: Record<string, number>;
 };
 
-export type TurnClassifier = (request: TurnIntentRequest) => Promise<TurnIntent>;
+export type TurnClassifier = (
+  request: TurnIntentRequest,
+  owner?: UsageOwner,
+) => Promise<TurnIntent>;
 
 const DECISIONS_MODEL = "gpt-6-luna";
 
@@ -197,6 +202,8 @@ const WAITING_CHOICES = {
 } as const;
 
 type DecisionsOptions = {
+  owner?: UsageOwner;
+  onUsage?: UsageObserver;
   apiKey: string;
   fetch?: typeof fetch;
   timeoutMs?: number;
@@ -217,6 +224,7 @@ async function decideWithConfidence(
   questions: readonly Question[],
   signal?: AbortSignal,
 ): Promise<Array<TurnAnswer | undefined>> {
+  const createdAt = new Date().toISOString();
   const response = await (options.fetch ?? fetch)("https://api.openai.com/v1/decisions", {
     method: "POST",
     redirect: "error",
@@ -243,7 +251,13 @@ async function decideWithConfidence(
     }),
   });
   if (!response.ok) throw new Error(`Decisions API responded with HTTP ${response.status}`);
-  const parsed = (await response.json()) as {
+  const parsed = (await readMeteredResponse(
+    response,
+    `${DECISIONS_MODEL}:decisions`,
+    createdAt,
+    options.onUsage,
+    options.owner,
+  )) as {
     answers?: Array<{
       choice?: unknown;
       confidence?: unknown;
@@ -294,28 +308,31 @@ export function isOfferBackchannel(text: string): boolean {
 
 /** A classifier backed by the Decisions API. Any failure resolves to "unsure". */
 export function createDecisionsClassifier(options: DecisionsOptions): TurnClassifier {
-  return async ({
-    dialogue,
-    activeTask,
-    waitingTask,
-    allowVisual,
-    allowHangup,
-    cameraOn,
-    screenOffered,
-    desktopMode,
-    desktopActive,
-    assistantName,
-    desktopHeld,
-    desktopReference,
-    desktopFileVerified,
-    desktopAsked,
-    recentDesktopAction,
-    assistantAsked,
-    ownerBriefingCovers,
-    signal,
-    onAnswer,
-    onThreshold,
-  }) => {
+  return async (
+    {
+      dialogue,
+      activeTask,
+      waitingTask,
+      allowVisual,
+      allowHangup,
+      cameraOn,
+      screenOffered,
+      desktopMode,
+      desktopActive,
+      assistantName,
+      desktopHeld,
+      desktopReference,
+      desktopFileVerified,
+      desktopAsked,
+      recentDesktopAction,
+      assistantAsked,
+      ownerBriefingCovers,
+      signal,
+      onAnswer,
+      onThreshold,
+    },
+    owner,
+  ) => {
     if (waitingTask?.state === "offered" && isOfferBackchannel(dialogue.at(-1)?.text ?? ""))
       return "unsure";
     const activeChoices = [
@@ -556,7 +573,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
     }
     try {
       const [answer] = await decideWithConfidence(
-        options,
+        { ...options, owner },
         [
           {
             role: "developer",
@@ -716,11 +733,14 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
 }
 
 /** Whether a reply covers what was asked. */
-export type ReplyJudge = (input: {
-  /** The request, then anything added to it while it ran. */
-  asked: readonly string[];
-  reply: string;
-}) => Promise<"complete" | "partial">;
+export type ReplyJudge = (
+  input: {
+    /** The request, then anything added to it while it ran. */
+    asked: readonly string[];
+    reply: string;
+  },
+  owner?: UsageOwner,
+) => Promise<"complete" | "partial">;
 
 const REPLY_CHOICES = [
   {
@@ -740,10 +760,10 @@ const REPLY_CHOICES = [
  * a failed request, resolves to "complete", so a reply is never held back by the judge itself.
  */
 export function createReplyJudge(options: DecisionsOptions): ReplyJudge {
-  return async ({ asked, reply }) => {
+  return async ({ asked, reply }, owner) => {
     try {
       const [verdict] = await decide(
-        options,
+        { ...options, owner },
         [
           {
             role: "developer",
@@ -774,16 +794,19 @@ export type OfferedQuestion = { question: string; options: readonly string[] };
  * Matches what the user said to the choices offered for each question. An entry is the label of
  * the choice she picked, or undefined when she picked none of them.
  */
-export type AnswerPicker = (input: {
-  questions: readonly OfferedQuestion[];
-  said: string;
-}) => Promise<Array<string | undefined>>;
+export type AnswerPicker = (
+  input: {
+    questions: readonly OfferedQuestion[];
+    said: string;
+  },
+  owner?: UsageOwner,
+) => Promise<Array<string | undefined>>;
 
 const NO_CHOICE = "none_of_these";
 
 /** An answer picker backed by the Decisions API. Any failure resolves to no picks. */
 export function createAnswerPicker(options: DecisionsOptions): AnswerPicker {
-  return async ({ questions, said }) => {
+  return async ({ questions, said }, owner) => {
     const none = questions.map(() => undefined);
     const offered = questions
       .map((question, index) => ({ question, index }))
@@ -793,7 +816,7 @@ export function createAnswerPicker(options: DecisionsOptions): AnswerPicker {
       // The questions are shown as asked: with the choices only in the answer slots, a
       // described or half-named choice ("the overseer one") is not matched with confidence.
       const picks = await decide(
-        options,
+        { ...options, owner },
         [
           {
             role: "developer",
@@ -847,6 +870,7 @@ export type Register = "flirting" | "friendly" | "task" | "upset";
 export type RegisterJudge = (
   dialogue: ReadonlyArray<{ role: "user" | "assistant"; text: string }>,
   onAnswer?: (answer: TurnAnswer | undefined) => void,
+  owner?: UsageOwner,
 ) => Promise<{ register: Register; confidence: number } | undefined>;
 
 const REGISTER_CHOICES: ReadonlyArray<{ value: Register; description: string }> = [
@@ -875,10 +899,10 @@ const REGISTER_CHOICES: ReadonlyArray<{ value: Register; description: string }> 
  * light of the ones before it. Any failure resolves to undefined.
  */
 export function createRegisterJudge(options: DecisionsOptions): RegisterJudge {
-  return async (dialogue, onAnswer) => {
+  return async (dialogue, onAnswer, owner) => {
     try {
       const [answer] = await decideWithConfidence(
-        options,
+        { ...options, owner },
         [
           {
             role: "developer",
@@ -907,7 +931,7 @@ export function createRegisterJudge(options: DecisionsOptions): RegisterJudge {
 }
 
 /** Whether an operator reply is only narration: what it is about to do, with no result in it. */
-export type NarrationJudge = (reply: string) => Promise<boolean>;
+export type NarrationJudge = (reply: string, owner?: UsageOwner) => Promise<boolean>;
 
 const REPLY_KIND_CHOICES = [
   {
@@ -924,10 +948,10 @@ const REPLY_KIND_CHOICES = [
 
 /** A narration judge backed by the Decisions API. Anything short of a confident verdict keeps the reply. */
 export function createNarrationJudge(options: DecisionsOptions): NarrationJudge {
-  return async (reply) => {
+  return async (reply, owner) => {
     try {
       const [kind] = await decide(
-        options,
+        { ...options, owner },
         [
           {
             role: "developer",
@@ -955,6 +979,7 @@ export function createNarrationJudge(options: DecisionsOptions): NarrationJudge 
 export type BackgroundJudge = (
   dialogue: ReadonlyArray<{ role: "user" | "assistant"; text: string }>,
   onAnswer?: (answer: TurnAnswer | undefined, threshold: number) => void,
+  owner?: UsageOwner,
 ) => Promise<boolean>;
 
 const BACKGROUND_CHOICES = [
@@ -978,10 +1003,10 @@ const BACKGROUND_THRESHOLD = 0.5;
  * likely to help as not (BACKGROUND_THRESHOLD). Any failure means no look-up.
  */
 export function createBackgroundJudge(options: DecisionsOptions): BackgroundJudge {
-  return async (dialogue, onAnswer) => {
+  return async (dialogue, onAnswer, owner) => {
     try {
       const [verdict] = await decideWithConfidence(
-        options,
+        { ...options, owner },
         [
           {
             role: "developer",
@@ -1086,11 +1111,14 @@ export function createWatchTriage(options: DecisionsOptions): WatchTriage {
  * Chooses one tandem from a task's instruction or a child's excerpt and the candidate descriptions.
  * Undefined means no usable choice, and the caller keeps its default.
  */
-export type TandemPicker = (request: {
-  excerpt: string;
-  candidates: readonly { name: string; description: string }[];
-  signal: AbortSignal;
-}) => Promise<string | undefined>;
+export type TandemPicker = (
+  request: {
+    excerpt: string;
+    candidates: readonly { name: string; description: string }[];
+    signal: AbortSignal;
+  },
+  owner?: UsageOwner,
+) => Promise<string | undefined>;
 
 /**
  * A tandem picker backed by the Decisions API, asked once per task or child. It sends only the excerpt
@@ -1102,11 +1130,11 @@ export function createTandemPicker(
   route: "quietPrep" | "foreground" = "quietPrep",
 ): TandemPicker {
   const foreground = route === "foreground";
-  return async ({ excerpt, candidates, signal }) => {
+  return async ({ excerpt, candidates, signal }, owner) => {
     if (signal.aborted) return undefined;
     try {
       const [choice] = await decide(
-        options,
+        { ...options, owner },
         [
           {
             role: "developer",

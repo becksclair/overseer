@@ -1,6 +1,7 @@
 import type { MonthlyUsageRollup } from "@overseer/protocol";
 import { ChevronLeft, RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { costSource, formatCost as formatUsd } from "./call-cost.ts";
 import { Button } from "./button.tsx";
 
 export type UsagePanelApi = {
@@ -16,14 +17,17 @@ export type UsagePanelProps = {
   className?: string;
 };
 
-const usdFormatter = new Intl.NumberFormat("en-US", {
-  style: "currency",
-  currency: "USD",
-});
 const tokenFormatter = new Intl.NumberFormat("en-US");
 
-function formatUsd(value: number): string {
-  return usdFormatter.format(Number.isFinite(value) ? value : 0);
+function monthRange(month: string) {
+  const start = new Date(`${month}-01T00:00:00Z`);
+  const end = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + 1, 0));
+  return (
+    new Intl.DateTimeFormat("en-US", { dateStyle: "medium", timeZone: "UTC" }).formatRange(
+      start,
+      end,
+    ) + " UTC"
+  );
 }
 
 function formatTokens(value: number): string {
@@ -32,6 +36,7 @@ function formatTokens(value: number): string {
 
 function formatMinutes(seconds: number): string {
   const safe = Number.isFinite(seconds) && seconds > 0 ? seconds : 0;
+  if (safe > 0 && safe < 60) return `${Math.ceil(safe)} sec`;
   return `${Math.round(safe / 60)} min`;
 }
 
@@ -54,6 +59,7 @@ export function UsagePanel({ active, onBack, api, initialSnapshot, className }: 
   const [selectedMonth, setSelectedMonth] = useState<string>(
     initialSnapshot?.month ?? currentMonth(),
   );
+  const followCurrent = useRef(true);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string>();
   const loadSequence = useRef(0);
@@ -87,33 +93,49 @@ export function UsagePanel({ active, onBack, api, initialSnapshot, className }: 
       setLoadError(undefined);
       return;
     }
+    followCurrent.current = true;
     const month = currentMonth();
     setSelectedMonth(month);
     void refreshUsage(month);
   }, [active, refreshUsage]);
 
   useEffect(() => {
-    if (!active || !api.subscribeUpdated) return;
-    if (selectedMonth !== currentMonth()) return;
-    let debounceTimer: ReturnType<typeof setTimeout> | undefined;
-    const unsubscribe = api.subscribeUpdated(() => {
-      if (selectedMonth !== currentMonth()) return;
-      if (debounceTimer) clearTimeout(debounceTimer);
-      debounceTimer = setTimeout(() => {
-        debounceTimer = undefined;
-        void refreshUsage(selectedMonth, { background: true });
+    if (!active) return;
+    // The control socket may be disconnected after hangup. Reconcile late usage
+    // while Settings is visible, including for a leg in the previous UTC month.
+    const refresh = () => {
+      if (document.hidden) return;
+      const month = followCurrent.current ? currentMonth() : selectedMonth;
+      void refreshUsage(month, { background: true });
+    };
+    const timer = setInterval(refresh, 15000);
+    document.addEventListener("visibilitychange", refresh);
+    let debounce: ReturnType<typeof setTimeout> | undefined;
+    const unsubscribe = api.subscribeUpdated?.(() => {
+      if (debounce) return;
+      debounce = setTimeout(() => {
+        debounce = undefined;
+        refresh();
       }, 300);
     });
     return () => {
-      if (debounceTimer) clearTimeout(debounceTimer);
-      unsubscribe();
+      clearInterval(timer);
+      clearTimeout(debounce);
+      document.removeEventListener("visibilitychange", refresh);
+      unsubscribe?.();
     };
   }, [active, api, refreshUsage, selectedMonth]);
 
+  const apiBasis = snapshot?.costBasis &&
+    snapshot.surfaces.voice.costBasis && {
+      estimated: snapshot.costBasis.estimated - snapshot.surfaces.voice.costBasis.estimated,
+      reported: snapshot.costBasis.reported - snapshot.surfaces.voice.costBasis.reported,
+      missing: snapshot.costBasis.missing - snapshot.surfaces.voice.costBasis.missing,
+    };
   const availableMonths = snapshot?.availableMonths ?? [];
   const months =
     availableMonths.length > 0
-      ? Array.from(new Set([selectedMonth, ...availableMonths])).toSorted((a, b) =>
+      ? Array.from(new Set([currentMonth(), selectedMonth, ...availableMonths])).toSorted((a, b) =>
           b.localeCompare(a),
         )
       : [selectedMonth];
@@ -158,6 +180,7 @@ export function UsagePanel({ active, onBack, api, initialSnapshot, className }: 
             disabled={loading && !snapshot}
             onChange={(event) => {
               const month = event.target.value;
+              followCurrent.current = month === currentMonth();
               setSelectedMonth(month);
               setLoadError(undefined);
               void refreshUsage(month);
@@ -191,7 +214,8 @@ export function UsagePanel({ active, onBack, api, initialSnapshot, className }: 
               <div className="usage-section__header">
                 <div>
                   <h3 id="usage-summary-heading">Summary</h3>
-                  <p className="usage-section__sub">{snapshot.month}</p>
+                  <p className="usage-section__sub">{monthRange(snapshot.month)}</p>
+                  <p className="usage-section__sub">{costSource(snapshot.costBasis)}</p>
                 </div>
               </div>
 
@@ -199,17 +223,15 @@ export function UsagePanel({ active, onBack, api, initialSnapshot, className }: 
                 <article className="usage-summary-card" data-summary="total">
                   <span className="usage-summary-card__label">Total Monthly Spend</span>
                   <strong className="usage-summary-card__value">
-                    {formatUsd(snapshot.totalCostUsd)}
+                    {formatUsd(snapshot.totalCostUsd, snapshot.costBasis)}
                   </strong>
-                  <span className="usage-summary-card__sub">
-                    {formatUsd(snapshot.apiCostUsd)} API · {formatUsd(snapshot.voiceCostUsd)} voice
-                  </span>
+                  <span className="usage-summary-card__sub">USD · metered charges</span>
                 </article>
 
                 <article className="usage-summary-card" data-summary="voice">
                   <span className="usage-summary-card__label">Voice</span>
                   <strong className="usage-summary-card__value">
-                    {formatUsd(snapshot.voiceCostUsd)}
+                    {formatUsd(snapshot.voiceCostUsd, snapshot.surfaces.voice.costBasis)}
                   </strong>
                   <span className="usage-summary-card__sub">
                     {formatMinutes(snapshot.voiceActiveSeconds)} active ·{" "}
@@ -221,7 +243,7 @@ export function UsagePanel({ active, onBack, api, initialSnapshot, className }: 
                 <article className="usage-summary-card" data-summary="llm">
                   <span className="usage-summary-card__label">API LLM</span>
                   <strong className="usage-summary-card__value">
-                    {formatUsd(snapshot.llmCostUsd)}
+                    {formatUsd(snapshot.llmCostUsd, apiBasis)}
                   </strong>
                   <span className="usage-summary-card__sub">
                     {formatTokens(snapshot.totalTokens)} ·{" "}
@@ -290,7 +312,7 @@ export function UsagePanel({ active, onBack, api, initialSnapshot, className }: 
                           ) : null}
                         </div>
                         <strong className="usage-surface__cost">
-                          {formatUsd(row.summary.costUsd)}
+                          {formatUsd(row.summary.costUsd, row.summary.costBasis)}
                         </strong>
                       </div>
                       <div className="usage-surface__meta">
@@ -372,7 +394,9 @@ export function UsagePanel({ active, onBack, api, initialSnapshot, className }: 
                           <td>{row.model}</td>
                           <td>
                             <span className={`usage-pill usage-pill--${row.billingMode}`}>
-                              {row.billingMode === "subscription" ? "Subscription" : "API"}
+                              {row.billingMode === "subscription"
+                                ? "Subscription"
+                                : costSource(row.costBasis)}
                             </span>
                           </td>
                           <td className="usage-table__num">{tokenFormatter.format(row.calls)}</td>
@@ -388,7 +412,7 @@ export function UsagePanel({ active, onBack, api, initialSnapshot, className }: 
                           <td className="usage-table__num">
                             {row.billingMode === "subscription"
                               ? "$0.00 (Sub)"
-                              : formatUsd(row.costUsd)}
+                              : formatUsd(row.costUsd, row.costBasis)}
                           </td>
                         </tr>
                       ))}
