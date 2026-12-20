@@ -1,3 +1,4 @@
+import { createVisionLane } from "./vision-lane.ts";
 import { expect, test } from "bun:test";
 import {
   createDecisionsClassifier,
@@ -130,6 +131,56 @@ test("twenty independent Decisions sends stay on the original calls even without
       totalTokens: 9664,
       llmCostUsd: 0.0009664,
     });
+  } finally {
+    db.close();
+  }
+});
+
+test("Responses inspection meters a real screen read, keeps unowned work monthly and redacts its input", async () => {
+  const db = new Ledger(":memory:");
+  try {
+    db.usage.upsertVoiceUsage({ ...first, ...leg, activeSeconds: 15 });
+    const request = {
+      snapshots: [],
+      question: "private question",
+      selectedText: "private selection",
+      usageOwner: leg,
+    };
+    let payload: Record<string, unknown> = {
+      id: "resp_read",
+      output_text: "private text",
+      usage: {
+        input_tokens: 200,
+        output_tokens: 20,
+        input_tokens_details: { cached_tokens: 100 },
+        output_tokens_details: { reasoning_tokens: 15 },
+      },
+    };
+    const lane = createVisionLane({
+      apiKey: "fixture",
+      onUsage: db.usage.recordAuxiliaryUsage.bind(db.usage),
+      fetch: async () => Response.json(payload),
+    });
+    await lane.inspect({ ...request, selectedText: "" });
+    expect(db.usage.callRollup("shared", "origin").costBasis.missing).toBe(0);
+    expect(await lane.inspect(request)).toMatchObject({ ok: true, summary: "private text" });
+    await lane.inspect(request);
+    const call = () => db.usage.callRollup("shared", "origin");
+    expect(call()).toMatchObject({
+      totalTokens: 220,
+      llmCostUsd: 0.000021,
+      costBasis: { estimated: 2, missing: 0 },
+    });
+    payload = { id: "resp_2", usage: { cost_usd: 0.017 } };
+    await lane.inspect({ ...request, usageOwner: undefined });
+    expect(call().llmCostUsd).toBe(0.000021);
+    expect(db.usage.monthlyRollup(new Date().toISOString().slice(0, 7)).llmCostUsd).toBe(0.017021);
+    payload = { id: "resp_3", output_text: "private answer" };
+    await lane.inspect(request);
+    expect(call().costBasis.missing).toBe(1);
+    const rows = db.database.query("select * from usage_events").all();
+    expect(rows).toHaveLength(3);
+    expect(JSON.stringify(rows)).not.toContain("private");
   } finally {
     db.close();
   }

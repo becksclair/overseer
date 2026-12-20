@@ -1,6 +1,9 @@
+import { Ledger } from "./ledger.ts";
+import type { AuxiliaryUsage } from "@overseer/provider-openai";
 import { describe, expect, jest, test } from "bun:test";
 import {
   createFakeVision,
+  createChatVision,
   type FramePose,
   type VisionClient,
   type VisionReply,
@@ -2219,4 +2222,84 @@ describe("CameraSessions ($0-idle ring, unified sender state, metering, swap con
 
     cameras.closeSession("call-1");
   });
+});
+
+test("camera receipts include each billed attempt, preserve call ownership and omit visual content", async () => {
+  const db = new Ledger(":memory:");
+  const owner = { voiceSessionId: "call-1", logicalCallId: "origin" };
+  const receipts: AuxiliaryUsage[] = [];
+  let sent = 0;
+  const model = "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast";
+  const stream = createChatVision({
+    model,
+    baseUrl: "https://fixture.invalid",
+    apiKey: "fixture",
+    timeoutMs: 1000,
+    fetch: Object.assign(async () => {
+      sent++;
+      const event = {
+        id: "chat_" + sent,
+        choices: [
+          {
+            delta: { content: "private answer" },
+            finish_reason: sent === 1 ? "content_filter" : "stop",
+          },
+        ],
+      };
+      const data: unknown[] = [event];
+      if (sent === 1)
+        data.push({
+          id: event.id,
+          usage: {
+            prompt_tokens: 120,
+            completion_tokens: 10,
+            prompt_tokens_details: { cached_tokens: 20 },
+            cost_usd: 0.003,
+          },
+        });
+      if (sent === 2)
+        data.push({
+          id: event.id,
+          usage: {
+            prompt_tokens: 120,
+            completion_tokens: 10,
+            total_tokens: 135,
+            prompt_tokens_details: { cached_tokens: 20 },
+          },
+        });
+      return new Response(
+        data.map((e) => "data: " + JSON.stringify(e) + "\n\n").join("") + "data: [DONE]\n\n",
+      );
+    }, fetch),
+  });
+  const cameras = new CameraSessions({
+    note: () => true,
+    examiner: { model, look: (request) => lookTwice(stream, request, 500) },
+    onExaminerUsage: (usage, origin) => {
+      receipts.push(usage);
+      db.usage.recordAuxiliaryUsage(usage, origin);
+    },
+  });
+  try {
+    db.usage.upsertVoiceUsage({ ...owner, providerSessionId: "leg", activeSeconds: 15 });
+    cameras.frame(upload(0));
+    expect(receipts).toHaveLength(0);
+    await cameras.ask("call-1", "private prompt", { usageOwner: owner });
+    expect(sent).toBe(2);
+    expect(receipts).toHaveLength(2);
+    expect(db.usage.callRollup("call-1", "origin")).toMatchObject({
+      llmCostUsd: 0.0030826,
+      totalTokens: 265,
+      costBasis: { reported: 1, estimated: 2, missing: 0 },
+    });
+    await cameras.inspectSilentVisual("call-1", undefined, owner);
+    expect(db.usage.callRollup("call-1", "origin").costBasis.missing).toBe(1);
+    await cameras.ask("call-1", "private prompt");
+    expect(db.usage.callRollup("call-1", "origin").costBasis.missing).toBe(1);
+    expect(db.usage.monthlyRollup(new Date().toISOString().slice(0, 7)).costBasis.missing).toBe(2);
+    expect(JSON.stringify(receipts)).not.toMatch(/prompt|private|frame|image|fixture|jpeg/);
+  } finally {
+    cameras.closeAll();
+    db.close();
+  }
 });

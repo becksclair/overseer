@@ -11612,6 +11612,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       }
       if (question.desktopMode && !question.androidScreen)
         return spokenDesktopRequest(question, true);
+      const usageOwner = {
+        voiceSessionId: question.voiceSessionId,
+        providerSessionId: question.providerSessionId,
+      };
       const deliver = (summary: string) => {
         options.openAiRealtime?.deliverVisualAnswer?.({
           voiceSessionId: question.voiceSessionId,
@@ -11624,7 +11628,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       const visualCopy = controlPrompts(locale);
       try {
         if (question.camera && options.camera) {
-          deliver(await options.camera.ask(question.voiceSessionId, question.question));
+          deliver(
+            await options.camera.ask(question.voiceSessionId, question.question, { usageOwner }),
+          );
           return;
         }
         if (!options.visionLane) {
@@ -11652,6 +11658,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             return;
           }
           const result = await options.visionLane.inspect({
+            usageOwner,
             question: question.question,
             snapshots: [],
             screenText: text,
@@ -11714,6 +11721,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             return;
           }
           const result = await options.visionLane.inspect({
+            usageOwner,
             question: question.question,
             snapshots: [],
             selectedText: selected.text,
@@ -11772,6 +11780,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           ? sameEpoch.slice(0, targetIndex + 1)
           : [sameEpoch[targetIndex]!];
         const result = await options.visionLane.inspect({
+          usageOwner,
           question: question.question,
           snapshots: chosen,
           locale,
@@ -11861,7 +11870,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       if (voice?.state !== "ready" || voice.providerSessionId !== delegation.providerSessionId)
         return undefined;
       if (!options.camera?.isOn(delegation.voiceSessionId)) return undefined;
-      return options.camera.inspectSilentVisual?.(delegation.voiceSessionId);
+      return options.camera.inspectSilentVisual?.(delegation.voiceSessionId, undefined, {
+        voiceSessionId: delegation.voiceSessionId,
+        providerSessionId: delegation.providerSessionId,
+      });
     },
     activeOpenAiProviderSessionId(sessionId: string): string | undefined {
       const voice = openAiConnections.get(sessionId);

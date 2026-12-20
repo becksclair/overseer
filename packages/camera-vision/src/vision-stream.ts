@@ -41,6 +41,7 @@ export interface StreamState {
   /** A short, safe code from an error event. */
   errorCode?: string;
   usage?: VisionUsage;
+  requestId?: string;
 }
 
 /** Only short identifiers may leave a provider's error: its prose can echo the request. */
@@ -170,6 +171,8 @@ export async function streamVision(
       ? failure("aborted", "Aborted")
       : failure("timeout", `No complete answer within ${options.timeoutMs} ms`);
 
+  const createdAt = new Date().toISOString();
+  let accepted = false;
   try {
     const response = await untilAborted(
       (options.fetch ?? fetch)(call.url, {
@@ -183,6 +186,8 @@ export async function streamVision(
     );
     if (!response.ok)
       return failure("http", `HTTP ${response.status}${await errorCodes(response, apiKey)}`);
+    accepted = true;
+    state.requestId = response.headers.get("x-request-id") ?? undefined;
     if (!response.body) return failure("empty", "The response had no body");
 
     await readEvents(response.body, signal, (data) => {
@@ -228,5 +233,16 @@ export async function streamVision(
     return failure("network", kind ? `Request failed (${kind})` : "Request failed");
   } finally {
     clearTimeout(timer);
+    if (accepted && request.onUsage) {
+      try {
+        const id = state.requestId;
+        request.onUsage({
+          createdAt,
+          requestId:
+            typeof id === "string" && /^[a-zA-Z0-9._:-]+$/.test(id) ? id : crypto.randomUUID(),
+          usage: state.usage,
+        });
+      } catch {}
+    }
   }
 }

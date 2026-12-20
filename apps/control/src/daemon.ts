@@ -1032,6 +1032,7 @@ async function startDaemon(
   // `videoTransmitting`, and Analysis swap continuity work even when `OVERSEER_CAMERA=0` disables
   // camera frame ingestion and the Fireworks examiner.
   const camera = new CameraSessions({
+    onExaminerUsage: onAuxiliaryUsage,
     ...(cameraKeyFile
       ? {
           examiner: createCameraExaminer(
@@ -1295,6 +1296,7 @@ async function startDaemon(
     return { qr: androidEnrollmentQrSchema.parse(JSON.parse(issued.payload)) };
   };
   const visionLane = createVisionLane({
+    onUsage: onAuxiliaryUsage,
     apiKey: openAiApiKey,
     model: process.env.OVERSEER_VISION_MODEL,
     onError(error) {

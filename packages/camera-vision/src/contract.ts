@@ -68,6 +68,7 @@ export interface VisionUsage {
 }
 
 export interface VisionRequest {
+  onUsage?: (receipt: { createdAt: string; requestId: string; usage?: VisionUsage }) => void;
   /** `describe` keeps the timeline current. `examine` looks at chosen frames for one question. */
   purpose: "describe" | "examine";
   /** Trusted instructions. Anything read from the scene belongs in `context`. */
