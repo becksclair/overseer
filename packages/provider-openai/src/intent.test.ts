@@ -378,7 +378,6 @@ describe("createDecisionsClassifier hangup routing", () => {
     const covered = { dialogue, ownerBriefingCovers: ["episodes"] as const };
     expect(await classify(covered)).toBe("delegate");
     expect(await classify({ ...covered, desktopMode: "on" })).toBe("delegate");
-    // Reject a choice the judge was never offered.
     expect(await classify({ dialogue, ownerBriefingCovers: ["calendar"] })).toBe("unsure");
     expect(await classify({ ...covered, activeTask: "Running tests" })).toBe("unsure");
     const recap = answering([{ choice: "none", confidence: 0.98 }]);

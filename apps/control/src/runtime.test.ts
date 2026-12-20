@@ -637,6 +637,7 @@ class FakeOpenAiRealtime {
     voiceSessionId: string;
     providerSessionId: string;
     brief: string;
+    isCurrent?: () => boolean;
   }> = [];
 
   addBackground(input: { voiceSessionId: string; providerSessionId: string; brief: string }) {
@@ -1982,12 +1983,34 @@ describe("local context at call startup", () => {
         providerSessionId: "rtc_voice_1",
       });
       await until(() => gateway.backgrounds.some((item) => item.brief.includes("as_of=refresh")));
-      const local = gateway.backgrounds.find((item) => item.brief.includes("Wear OS watch"));
-      expect(local).toMatchObject({ volatile: true, trust: "untrusted" });
-      expect(local!.brief).toContain("Test Borough");
-      expect(local!.brief).toContain("Synthetic sunshine");
-      expect(local!.brief).toContain("walking");
-      expect(local!.brief).not.toContain("123.4");
+      const pending = gateway.backgrounds.slice();
+      const deliverable = () =>
+        pending
+          .filter((item) => item.isCurrent?.())
+          .map((item) => item.brief)
+          .join("\n");
+      expect(pending.find((item) => item.brief.includes("Test Borough"))).toMatchObject({
+        volatile: true,
+        trust: "untrusted",
+      });
+      expect(deliverable()).toContain("walking");
+      expect(deliverable()).not.toContain("123.4");
+      const time = Date.now();
+      const clock = spyOn(Date, "now").mockReturnValue(time + 31 * 60_000);
+      try {
+        expect(deliverable()).not.toContain("walking");
+        expect(deliverable()).not.toContain("Synthetic sunshine");
+        expect(deliverable()).toContain("Wear OS watch");
+        clock.mockReturnValue(time + 61 * 60_000);
+        expect(deliverable()).not.toContain("Test Borough");
+      } finally {
+        clock.mockRestore();
+      }
+      await call.motion(null);
+      expect(deliverable()).not.toContain("walking");
+      expect(deliverable()).toContain("Wear OS watch");
+      expect(deliverable()).toContain("Test Borough");
+      expect(deliverable()).toContain("Synthetic sunshine");
       expect(fetches).toBe(1);
     } finally {
       await fixture.close();
@@ -2017,6 +2040,22 @@ describe("local context at call startup", () => {
       );
       await Bun.sleep(20);
       expect(fixture.gateway.backgrounds).toEqual([]);
+      const clock = spyOn(Date, "now").mockReturnValue(nowMs + 31 * 60_000);
+      try {
+        fixture.runtime.handleOpenAiContextCompacted({
+          voiceSessionId: "voice-1",
+          providerSessionId: "rtc_voice_1",
+        });
+        await Bun.sleep(20);
+        expect(
+          fixture.gateway.backgrounds.some((item) => item.brief.includes("Wear OS watch")),
+        ).toBe(true);
+        expect(fixture.gateway.backgrounds.some((item) => item.brief.includes("walking"))).toBe(
+          false,
+        );
+      } finally {
+        clock.mockRestore();
+      }
     } finally {
       await fixture.close();
     }

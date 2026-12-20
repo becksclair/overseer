@@ -716,6 +716,29 @@ describe("GPT-Live owner context integration", () => {
       expect(backgrounds.at(-1)?.brief).toContain(indexed[0]!.pointerId);
       runtime.handleOpenAiMemoryRecall({ ...peek, conversation: peek.instruction });
       expect(backgrounds).toHaveLength(beforeCompaction + 2);
+
+      for (const analysisSwap of ["enter", "exit"]) {
+        const response = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            sessionId: "sess-clean",
+            connectionEpoch: s1.epoch,
+            sdp: "v=0\r\n",
+            analysisSwap,
+          }),
+        });
+        expect(response.ok).toBe(true);
+      }
+      await Bun.sleep(20);
+      expect(
+        backgrounds.filter(
+          (entry) =>
+            entry.providerSessionId === "live_edge_6" &&
+            entry.brief.includes("Bex loves dry humor."),
+        ),
+      ).toHaveLength(1);
+      expect(backgrounds.some((entry) => entry.providerSessionId === "live_edge_5")).toBe(false);
       s1.close();
 
       // 2. Session excluded from Hindsight (e.g. 1Password secret turn) must NOT persist an episode.
@@ -904,7 +927,7 @@ describe("GPT-Live owner context integration", () => {
   });
 });
 
-test("a provider context-window drop re-seeds only current hot and warm pointers as volatile thinking", async () => {
+test("a provider context-window drop restores current ambient facts and hot and warm pointers as volatile thinking", async () => {
   const ledger = new Ledger(":memory:");
   const sent: string[] = [];
   let excluded = false;
@@ -1026,9 +1049,12 @@ test("a provider context-window drop re-seeds only current hot and warm pointers
     expect(wire).toMatch(
       /<<<untrusted_pointer_([a-f0-9]{32}) [^\n]+>>>\n[\s\S]*<<<end_untrusted_pointer_\1>>>/u,
     );
-    const leg = (gw as unknown as { calls: Map<string, { ackDueUntil: number }> }).calls.get(
-      sessionId,
-    )!;
+    const leg = (
+      gw as unknown as {
+        calls: Map<string, { ackDueUntil: number; ownerBriefingCovers?: string[] }>;
+      }
+    ).calls.get(sessionId)!;
+    expect(leg.ownerBriefingCovers).toEqual(["memory", "reminders"]);
     leg.ackDueUntil = Date.now() + 35;
     const blocked = pointer("PENDING_CANARY", true, 0);
     reminders[0]!.title = "REVOKED_REMINDER";
@@ -1038,6 +1064,7 @@ test("a provider context-window drop re-seeds only current hot and warm pointers
     await Bun.sleep(65);
     expect(sent.join("")).not.toContain(blocked.pointerId);
     expect(sent.join("")).not.toContain("REVOKED_REMINDER");
+    expect(leg.ownerBriefingCovers).toBeUndefined();
     excluded = false;
     runtime.recordVoiceTurn({
       ...identity,

@@ -547,8 +547,6 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
             "Explicitly continue or finish the same identified task as originally requested. No change or new action. Excludes simple assent or encouragement.",
         });
     }
-    // Coverage names topics, not the contents of every turn. Let the existing
-    // operator retrieve details without sending private summaries to the judge.
     if (briefedAreas?.has("episodes")) {
       choices.push({
         value: "episode_detail",

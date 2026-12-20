@@ -77,6 +77,7 @@ import {
   type LiveContextFixture,
   type OwnerBriefingArea,
 } from "./live-context-briefing.ts";
+import { parseCallMotion } from "./phone-actions.ts";
 import { SessionPlanStore } from "./session-plan-store.ts";
 import { desktopTelemetry } from "./desktop-telemetry.ts";
 import { note } from "./diagnostic-note.ts";
@@ -7785,6 +7786,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               if (resolvedSessionChannel !== "phone_call" && analysisSwap !== "enter")
                 updatePointerIndex(sessionId);
               if (analysisSwap === "exit") {
+                if (connection.briefingRefresh)
+                  handleOpenAiContextCompacted({
+                    voiceSessionId: sessionId,
+                    providerSessionId: connection.providerSessionId,
+                  });
                 drainHiddenLateOutcomesForActiveCall(sessionId, owner.connectionEpoch);
               }
               if (sessionTrustTier(sessionId) === "owner") {
@@ -9873,33 +9879,36 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     });
     if (!isCurrent()) return;
 
-    // Reuse observations from this call only. Never ask the device for a new
-    // fix or replay a motion update that was cleared while the send was queued.
-    const device = service.conversationDeviceContext(
-      call.voiceSessionId,
-      undefined,
-      connection.callDevice,
+    const { location, weather, motion } = connection.surroundings ?? {};
+    const hasLocation = () =>
+      location !== undefined &&
+      connection.surroundings?.location === location &&
+      isCurrentObservation(Date.parse(location.observedAt));
+    const hasWeather = () =>
+      hasLocation() &&
+      weather !== undefined &&
+      connection.surroundings?.weather === weather &&
+      isFreshWeather(weather);
+    const hasMotion = () => connection.surroundings?.motion === motion && !!parseCallMotion(motion);
+    const sendFact = (brief: string, valid: () => boolean, trust: "untrusted" | "owner_memory") =>
+      gateway.addBackground?.({
+        voiceSessionId: call.voiceSessionId,
+        providerSessionId: call.providerSessionId,
+        brief,
+        volatile: true,
+        trust,
+        isCurrent: () => isCurrent() && valid(),
+      });
+    if (hasLocation() || briefing.hasUntrustedExternal) connection.privateStartup = true;
+    sendFact(
+      service.conversationDeviceContext(call.voiceSessionId, undefined, connection.callDevice),
+      () => true,
+      "owner_memory",
     );
-    const localFacts = () => {
-      const { location, motion, weather } = connection.surroundings ?? {};
-      const current = (at: string) => isCurrentObservation(Date.parse(at));
-      const here = location && current(location.observedAt) ? location : undefined;
-      const moving = motion && current(motion.observedAt) ? motion : undefined;
-      return {
-        brief: localDeviceContext(device, { location: here, motion: moving, weather }, locale),
-        private: !!here,
-      };
-    };
-    const local = localFacts();
-    if (local.private || briefing.hasUntrustedExternal) connection.privateStartup = true;
-    gateway.addBackground({
-      voiceSessionId: call.voiceSessionId,
-      providerSessionId: call.providerSessionId,
-      brief: local.brief,
-      volatile: true,
-      trust: local.private ? "untrusted" : "owner_memory",
-      isCurrent: () => isCurrent() && localFacts().brief === local.brief,
-    });
+    if (location && hasLocation())
+      sendFact(locationBrief(location, locale), hasLocation, "untrusted");
+    if (weather && hasWeather()) sendFact(weather.brief, hasWeather, "untrusted");
+    if (motion && hasMotion()) sendFact(motionBrief(motion, locale), hasMotion, "owner_memory");
     if (!briefing.instructionsBlock) return;
     gateway.addBackground({
       voiceSessionId: call.voiceSessionId,
@@ -9910,6 +9919,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       isCurrent,
       onSent: () => {
         if (!isCurrent()) return;
+        delete connection.briefingRefresh;
         if (briefing.instructionsBlock) connection.ownerBriefingBlock = briefing.instructionsBlock;
         connection.ownerBriefingCovers = briefing.coveredAreas;
         for (const fp of briefing.includedFingerprints) connection.briefedFingerprints?.add(fp);
@@ -11063,6 +11073,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         }
         clearAnalysis(change.voiceSessionId);
         if (!change.swap) {
+          if (connection.briefingRefresh) handleOpenAiContextCompacted(change);
           drainHiddenLateOutcomesForActiveCall(change.voiceSessionId, connection.connectionEpoch);
           const eligible = ledger.eligibleDelegation(
             change.voiceSessionId,

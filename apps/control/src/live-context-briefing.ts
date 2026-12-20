@@ -810,8 +810,6 @@ export class LiveContextBriefingBuilder {
       timeZone: effectiveTimeZone,
       locale,
     });
-    // A refresh runs in the background. Include slow sources in the same bounded
-    // snapshot instead of delivering separate call-start notes after compaction.
     const budgetMs = input.refresh
       ? LATE_ENRICH_BUDGET_MS
       : (this.sources.preconnectBudgetMs ?? DEFAULT_PRECONNECT_BUDGET_MS);
