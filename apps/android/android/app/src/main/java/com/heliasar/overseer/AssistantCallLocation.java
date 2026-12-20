@@ -46,6 +46,10 @@ final class AssistantCallLocation {
 
     void release() {
         released = true;
+        screenOff();
+    }
+
+    void screenOff() {
         Pending request = pending;
         pending = null;
         if (request != null) request.cancel.run();

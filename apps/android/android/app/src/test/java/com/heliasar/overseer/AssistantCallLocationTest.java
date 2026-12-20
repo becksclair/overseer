@@ -85,6 +85,24 @@ public final class AssistantCallLocationTest {
         assertEquals("unavailable", replies.get(0).optString("status"));
     }
 
+    @Test public void screenOffDropsPendingFixButUnlockPermitsANewAuthorizedRequest() {
+        var attachment = new AssistantCallLocation(BINDING);
+        var old = new Sample();
+        var next = new Sample();
+        var replies = new ArrayList<JSObject>();
+        attachment.request(REQUEST, () -> true, old::start, replies::add);
+        attachment.screenOff();
+        assertTrue(old.cancelled);
+        attachment.request("locked", () -> false, next::start, replies::add);
+        assertEquals(0, next.starts);
+        attachment.request("unlocked", () -> true, next::start, replies::add);
+        old.found();
+        assertEquals(1, replies.size());
+        assertEquals(1, next.starts);
+        next.found();
+        assertEquals("location", replies.get(1).optString("status"));
+    }
+
     @Test public void warmSocketMustUseTheAttachedOriginDeviceAndCredential() {
         var device = new SecureCredentialPlugin.DeviceConfig("https://example.test", "device", "Phone", "synthetic");
         var request = new Request.Builder().url("wss://example.test/v1/control")

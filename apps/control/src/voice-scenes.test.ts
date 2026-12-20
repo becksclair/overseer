@@ -76,7 +76,8 @@ test("command receipts require the actual revision, visible items and matching m
   await host.receive({ type: "layout", layout }, allow);
   expect(await show).toContain("draw");
   const move = host.control({ id, revision, command: "move" }, allow);
-  const command = await host.receive({ type: "poll" }, allow);
+  const ready = { type: "poll" as const, id, revision, canMove: true };
+  const command = await host.receive(ready, allow);
   if (!("requestId" in command) || !command.requestId) throw new Error("Missing command");
   await host.receive({ type: "layout", layout, requestId: crypto.randomUUID() }, allow);
   expect(await host.control({ id, revision, command: "leave" }, allow)).toContain("unavailable");
@@ -181,10 +182,10 @@ test("only a polling assistant needs the phone route and a matching display rece
 
 test("opening a new surface interrupts an outstanding request without replay", async () => {
   const { host, calls } = setup();
-  await host.receive({ type: "open" }, allow);
+  await host.receive({ type: "open", generation: 1 }, allow);
   const pending = host.control({ id, revision, command: "show" }, allow);
   await Bun.sleep(0);
-  await host.receive({ type: "open" }, allow);
+  await host.receive({ type: "open", generation: 2 }, allow);
   expect(await pending).toContain("No fresh");
   expect(await host.receive({ type: "poll" }, allow)).toEqual({ idle: true });
   expect(calls).toEqual([]);
@@ -192,9 +193,9 @@ test("opening a new surface interrupts an outstanding request without replay", a
 
 test("a new gesture fences a show whose authenticated read has not settled", async () => {
   const { host } = setup();
-  await host.receive({ type: "open" }, allow);
+  await host.receive({ type: "open", generation: 1 }, allow);
   const showing = host.control({ id, revision, command: "show" }, allow).catch(() => "expired");
-  await host.receive({ type: "open" }, allow);
+  await host.receive({ type: "open", generation: 2 }, allow);
   await Bun.sleep(0);
   const result = await host.receive({ type: "poll" }, allow);
   await host.receive({ type: "dismiss", id }, allow);
@@ -220,7 +221,7 @@ test("an offer waiting for its connection cannot run after another gesture", asy
   const wait = Promise.withResolvers<void>();
   const { host, calls } = setup(() => wait.promise);
   const surface = crypto.randomUUID();
-  await host.receive({ type: "open" }, allow, undefined, surface);
+  await host.receive({ type: "open", generation: 1 }, allow, undefined, surface);
   const shown = host.control({ id, revision, command: "show" }, allow);
   await Bun.sleep(0);
   await host.receive({ type: "layout", layout }, allow, undefined, surface);
@@ -231,8 +232,74 @@ test("an offer waiting for its connection cannot run after another gesture", asy
     undefined,
     surface,
   );
-  await host.receive({ type: "open" }, allow, undefined, crypto.randomUUID());
+  await host.receive({ type: "open", generation: 2 }, allow, undefined, crypto.randomUUID());
   wait.resolve();
   await expect(offer).rejects.toThrow();
   expect(calls).toEqual([]);
+});
+
+test("a delayed or duplicate open cannot replace the current surface, even after dismissal", async () => {
+  const { host } = setup();
+  const surface = crypto.randomUUID();
+  await host.receive({ type: "open", generation: 2 }, allow, undefined, surface);
+  for (const generation of [1, 2]) {
+    await expect(
+      host.receive({ type: "open", generation }, allow, undefined, crypto.randomUUID()),
+    ).rejects.toThrow();
+  }
+  expect(await host.receive({ type: "poll" }, allow, undefined, surface)).toEqual({ idle: true });
+  host.reset();
+  await expect(
+    host.receive({ type: "open", generation: 1 }, allow, undefined, crypto.randomUUID()),
+  ).rejects.toThrow();
+});
+
+test("a lost poll delivers the same command until acknowledged, only on the settled renderer", async () => {
+  const { host } = setup();
+  const show = host.control({ id, revision, command: "show" }, allow);
+  await Bun.sleep(0);
+  await host.receive({ type: "layout", layout }, allow);
+  await show;
+  const ready = { type: "poll" as const, id, revision, canMove: true };
+  const move = host.control({ id, revision, command: "move" }, allow);
+  const first = await host.receive(ready, allow);
+  if (!("requestId" in first) || !first.requestId) throw new Error("Missing command");
+  const second = await host.receive(ready, allow);
+  const acknowledged = await host.receive({ ...ready, applied: first.requestId }, allow);
+  expect(acknowledged).not.toHaveProperty("command");
+  await host.receive(
+    {
+      type: "layout",
+      requestId: first.requestId,
+      layout: { ...layout, items: [{ id: "one", bounds: [2, 4, 22, 44] }] },
+    },
+    allow,
+  );
+  expect(await move).toContain("draw");
+  expect(second).toMatchObject({ command: "move", requestId: first.requestId });
+  const leave = host.control({ id, revision, command: "leave" }, allow);
+  const original = await host.receive(ready, allow);
+  const repeated = await host.receive(ready, allow);
+  await host.receive({ type: "dismiss", id }, allow);
+  expect(await leave).toContain("Closed");
+  expect(repeated).toMatchObject({ command: "leave" });
+  expect(repeated).toMatchObject({
+    requestId: "requestId" in original ? original.requestId : null,
+  });
+});
+
+test("a move arriving during handoff stays pending for the next settled draw", async () => {
+  const { host } = setup();
+  const show = host.control({ id, revision, command: "show" }, allow);
+  await Bun.sleep(0);
+  await host.receive({ type: "layout", layout }, allow);
+  await show;
+  const poll = { type: "poll" as const, id, revision };
+  const move = host.control({ id, revision, command: "move" }, allow);
+  const busy = await host.receive({ ...poll, canMove: false }, allow);
+  const settled = await host.receive({ ...poll, canMove: true }, allow);
+  host.reset();
+  await move;
+  expect(busy).not.toHaveProperty("command");
+  expect(settled).toMatchObject({ command: "move" });
 });

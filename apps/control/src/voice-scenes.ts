@@ -32,8 +32,14 @@ export const assistantSceneRequest = z.strictObject({
   callId: uuid,
   surfaceId: uuid,
   event: z.discriminatedUnion("type", [
-    z.strictObject({ type: z.literal("open") }),
-    z.strictObject({ type: z.literal("poll"), revision: revision.optional(), id: uuid.optional() }),
+    z.strictObject({ type: z.literal("open"), generation: z.int().positive() }),
+    z.strictObject({
+      type: z.literal("poll"),
+      revision: revision.optional(),
+      id: uuid.optional(),
+      canMove: z.boolean().optional(),
+      applied: uuid.optional(),
+    }),
     z.strictObject({
       type: z.literal("layout"),
       requestId: uuid.optional(),
@@ -54,8 +60,13 @@ type Pool = Pick<PortableMcpPool, "callReadOnlyTool" | "callTool">;
 
 export class VoiceScenes {
   private scene?: Scene;
-  private command?: "move" | "leave";
-  private requestId?: string;
+  private generation = 0;
+  private command?: {
+    command: "move" | "leave";
+    requestId: string;
+    revision: number;
+    expiresAt: number;
+  };
   private pending?: "move" | "leave" | "show";
   private layouts = new Map<string, { layout: ApparitionLayout; seen: number }>();
   private spoken: ApparitionLayout[] = [];
@@ -222,8 +233,12 @@ export class VoiceScenes {
     } else {
       if (!this.scene || this.scene.id !== args.id || this.scene.revision !== args.revision)
         return "Refresh the scene";
-      this.requestId = crypto.randomUUID();
-      this.command = args.command;
+      this.command = {
+        command: args.command,
+        requestId: crypto.randomUUID(),
+        revision: args.revision,
+        expiresAt: Date.now() + 8000,
+      };
     }
     this.pending = args.command;
     const drawn = await new Promise<boolean>((resolve) => {
@@ -233,7 +248,6 @@ export class VoiceScenes {
         this.drawing = undefined;
         this.command = undefined;
         this.pending = undefined;
-        this.requestId = undefined;
         resolve(ok);
       };
       const cancel = () => done(false);
@@ -261,6 +275,8 @@ export class VoiceScenes {
   ) {
     if (!this.current()) throw new Error("Call changed");
     if (event.type === "open") {
+      if (event.generation <= this.generation) throw new Error("Superseded assistant");
+      this.generation = event.generation;
       this.reset();
       this.surfaceId = surfaceId;
       this.lastPhonePoll = Date.now();
@@ -274,12 +290,28 @@ export class VoiceScenes {
     const active = () => this.current() && !invocation.aborted && this.scene === scene;
     if (event.type === "poll") {
       const command = this.command;
-      this.command = undefined;
-      if (command) return { command, id: scene.id, requestId: this.requestId };
       if (event.id !== scene.id || event.revision !== scene.revision) return scene;
+      if (
+        command &&
+        command.revision === scene.revision &&
+        command.expiresAt > Date.now() &&
+        command.requestId !== event.applied &&
+        (command.command === "leave" || event.canMove)
+      ) {
+        return {
+          command: command.command,
+          id: scene.id,
+          revision: scene.revision,
+          requestId: command.requestId,
+          remainingMs: command.expiresAt - Date.now(),
+        };
+      }
       const state = await this.read({ id: scene.id, revision: scene.revision }, signal);
       if (!active()) throw new Error("Scene changed");
-      if ("scene" in state) this.scene = state;
+      if ("scene" in state) {
+        if (this.command && this.command.revision !== state.revision) this.drawing?.(false);
+        this.scene = state;
+      }
       return state;
     }
     if (event.type === "layout") {
@@ -295,9 +327,8 @@ export class VoiceScenes {
       this.observe(layout);
       if (
         event.requestId &&
-        this.requestId === event.requestId &&
-        this.pending === "move" &&
-        !this.command &&
+        this.command?.requestId === event.requestId &&
+        this.command.command === "move" &&
         layout.items.length &&
         previous &&
         previous.id === layout.id &&

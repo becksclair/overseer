@@ -28,6 +28,7 @@ final class AssistantScenes {
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private final AssistantSceneRequests requests = new AssistantSceneRequests();
     private static AssistantScenes current;
+    private static long generation;
 
     private final Context app;
     private final AssistantVoice.Binding call;
@@ -72,7 +73,7 @@ final class AssistantScenes {
     }
 
     private void begin() {
-        post(new JSObject().put("type", "open"), response -> {
+        post(new JSObject().put("type", "open").put("generation", ++generation), response -> {
             if (response == null || !response.optBoolean("idle")) {
                 if (panel != null) panel.label.setText("Voice only");
                 stop();
@@ -112,27 +113,31 @@ final class AssistantScenes {
 
     private void poll() {
         if (stopped || closing) return;
-        JSObject event = new JSObject().put("type", "poll");
+        long started = SystemClock.elapsedRealtime();
+        JSObject event = new JSObject().put("type", "poll").put("canMove", prepared && !attaching);
+        if (moveId != null) event.put("applied", moveId);
         if (id != null) event.put("id", id).put("revision", revision);
         post(event, response -> {
             if (closing) return;
             if (response == null) {
                 if (panel != null && id != null) panel.label.setText("Scene unavailable");
-            } else if (response.has("command") && response.optString("id").equals(id)) {
+            } else if (response.has("command") && response.optString("id").equals(id)
+                    && response.optInt("revision") == revision
+                    && SystemClock.elapsedRealtime() - started < response.optLong("remainingMs")) {
                 if ("leave".equals(response.optString("command"))) {
                     dismiss();
                     return;
                 }
-                if (attaching) {
-                    MAIN.postDelayed(this::poll, 800);
-                    return;
-                }
-                moveId = response.optString("requestId", null);
-                moved = true;
-                if (handedOff) command("move");
-                else {
-                    panel.move();
-                    afterDraw();
+                String request = response.optString("requestId", null);
+                if (prepared && !attaching && request != null && !request.equals(moveId)
+                        && "move".equals(response.optString("command"))) {
+                    moveId = request;
+                    moved = true;
+                    if (handedOff) command("move");
+                    else {
+                        panel.move();
+                        afterDraw();
+                    }
                 }
             } else if (response.has("scene")) {
                 id = response.optString("id");
@@ -186,10 +191,7 @@ final class AssistantScenes {
         JSObject layout = new JSObject().put("id", id).put("revision", revision).put("items", items);
         if (selected != null) layout.put("selected", selected);
         JSObject event = new JSObject().put("type", "layout").put("layout", layout);
-        if (changed && moveId != null) {
-            event.put("requestId", moveId);
-            moveId = null;
-        }
+        if (moveId != null && (changed || !moved)) event.put("requestId", moveId);
         post(event, ignored -> {});
     }
 
@@ -204,12 +206,13 @@ final class AssistantScenes {
                 fired = true;
                 MAIN.post(() -> {
                     if (source.getViewTreeObserver().isAlive()) source.getViewTreeObserver().removeOnDrawListener(this);
-                    if (!active() || panel != source || !source.isShown() || expected != revision) return;
+                    if (closing || session == null || !active() || panel != source ||
+                            !source.isShown() || expected != revision) return;
                     JSONArray items = source.visibleItems();
                     if (items.length() == 0) return;
                     report(items, moved);
                     moved = false;
-                    if (!prepared) prepare();
+                    if (!prepared && !stopped && session != null) prepare();
                 });
             }
         });
@@ -330,6 +333,7 @@ final class AssistantScenes {
         if (needsPermission && android.os.Build.VERSION.SDK_INT >= 31) {
             panel.label.setText("Enable floating view");
             panel.label.setOnClickListener(v -> {
+                if (closing || session == null || !active()) return;
                 try {
                     session.startAssistantActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                         Uri.parse("package:" + HOST)));

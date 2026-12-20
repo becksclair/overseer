@@ -234,7 +234,7 @@ final class AssistantVoice {
     static void screenOff() {
         AssistantScenes.screenOff();
         AssistantScreenPlugin.clearCapture(null);
-        if (reused != null) reused.location().release();
+        if (reused != null) reused.location().screenOff();
         AssistantVoice owner = current;
         if (owner == null) return;
         if (owner.live == null) owner.finish("Unlock your phone to start Overseer voice.");
