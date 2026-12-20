@@ -732,7 +732,7 @@ export const CONTEXT_SNAPSHOT_LIMITS = {
 
 export const TASK_STEER_TRANSCRIPT_TAIL_SCHEMA_VERSION = 1 as const;
 export const TASK_STEER_TRANSCRIPT_TAIL_LIMITS = {
-  maxItems: 6,
+  maxItems: CONTEXT_SNAPSHOT_LIMITS.dialogue.maxItems,
   maxItemUtf8Bytes: 2_000,
   maxUtf8Bytes: 6_000,
 } as const;
@@ -861,7 +861,8 @@ const taskSteerTranscriptTailItemSchema = z
 
 const taskSteerTranscriptTailMetricsSchema = z
   .object({
-    maxItems: z.literal(TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItems),
+    // Existing frozen dispatches retain their original six-item budget.
+    maxItems: z.literal([6, TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItems]),
     maxItemUtf8Bytes: z.literal(TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItemUtf8Bytes),
     maxUtf8Bytes: z.literal(TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxUtf8Bytes),
     includedItems: z.number().int().nonnegative().max(TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItems),
@@ -903,6 +904,12 @@ export const taskSteerTranscriptTailSchema = z
       context.addIssue({
         code: "custom",
         message: "Transcript tail exceeds maxUtf8Bytes",
+        path: ["items"],
+      });
+    if (value.items.length > value.metrics.maxItems)
+      context.addIssue({
+        code: "custom",
+        message: "Transcript tail exceeds maxItems",
         path: ["items"],
       });
     if (value.metrics.includedItems !== value.items.length)
