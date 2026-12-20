@@ -63,6 +63,10 @@ final class OverseerVoiceInteractionSession extends VoiceInteractionSession {
         main.removeCallbacks(expire);
         main.postDelayed(expire, CALLBACK_TIMEOUT_MS);
         String invocation = ticket;
+        if (content != null) content.clearControls();
+        if (capture) main.postDelayed(() -> {
+            if (invocation.equals(ticket) && content != null) content.clearControls();
+        }, AssistantScreenState.TTL_MS);
         AssistantVoice.start(getContext(), ticket, message -> {
             if (!showing || !invocation.equals(ticket) || content == null) return;
             content.label.setText(message);
@@ -91,9 +95,10 @@ final class OverseerVoiceInteractionSession extends VoiceInteractionSession {
             ArrayList<Rect> controls = new ArrayList<>();
             String value = AssistantScreenText.read(structure, data.getAssistContent(), controls);
             if (content != null && AssistantScreenPlugin.mayCapture(getContext())) {
-                content.avoid(controls);
-                main.postDelayed(() -> { if (content != null) content.avoid(new ArrayList<>()); },
-                    AssistantScreenState.TTL_MS);
+                String invocation = ticket;
+                content.avoid(controls, () -> showing && AssistantScreenPlugin.state.mayPlace(
+                    invocation, SystemClock.elapsedRealtime()) && AssistantScreenPlugin.mayCapture(getContext())
+                    && (getUserDisabledShowContext() & SHOW_WITH_ASSIST) == 0);
             }
             if (value == null) return;
             String source = component.getPackageName();
@@ -120,7 +125,7 @@ final class OverseerVoiceInteractionSession extends VoiceInteractionSession {
         if (scenes != null) scenes.hidden();
         scenes = null;
         if (content != null) {
-            content.avoid(new ArrayList<>());
+            content.clearControls();
             content.items.removeAllViews();
         }
         super.onHide();

@@ -18,10 +18,7 @@ import android.provider.Settings;
 import android.view.ViewTreeObserver;
 import com.getcapacitor.JSObject;
 import java.util.UUID;
-import java.util.concurrent.Executors;
-import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
-import okhttp3.OkHttpClient;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -29,9 +26,7 @@ final class AssistantScenes {
     private static final String BIFROST = "dev.bex.skybifrost";
     private static final String HOST = BuildConfig.DEBUG ? BIFROST + ".scenelab.voice" : BIFROST;
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
-    private static final java.util.concurrent.ExecutorService IO = Executors.newSingleThreadExecutor();
-    private static final OkHttpClient HTTP = new OkHttpClient.Builder()
-        .retryOnConnectionFailure(false).followRedirects(false).callTimeout(8, TimeUnit.SECONDS).build();
+    private final AssistantSceneRequests requests = new AssistantSceneRequests();
     private static AssistantScenes current;
 
     private final Context app;
@@ -97,10 +92,10 @@ final class AssistantScenes {
         if (!active()) { stop(); return; }
         JSObject request = new JSObject().put("sessionId", call.sessionId()).put("epoch", call.epoch())
             .put("callId", call.callId()).put("surfaceId", surfaceId).put("event", event);
-        IO.execute(() -> {
+        requests.execute(() -> {
             if (stopped || !active()) return;
             try {
-                var response = SecureCredentialPlugin.executeRequest(HTTP, SecureCredentialPlugin.config(app),
+                var response = SecureCredentialPlugin.executeRequest(requests.client, SecureCredentialPlugin.config(app),
                     "/v1/assistant/scene", "POST", request, null);
                 MAIN.post(() -> {
                     if (active()) reply.accept(response);
@@ -367,6 +362,7 @@ final class AssistantScenes {
     private void stop() {
         if (stopped) return;
         stopped = true;
+        requests.stop();
         MAIN.removeCallbacks(timeout);
         command("leave");
         if (current == this) current = null;

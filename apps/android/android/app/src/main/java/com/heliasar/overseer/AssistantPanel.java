@@ -12,6 +12,7 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 import java.util.ArrayList;
 import java.util.function.Consumer;
+import java.util.function.BooleanSupplier;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -27,6 +28,7 @@ final class AssistantPanel extends FrameLayout {
     private boolean manuallyMoved;
     private final ArrayList<Rect> controls = new ArrayList<>();
     private int screenWidth, screenHeight;
+    private BooleanSupplier placementAllowed;
 
     AssistantPanel(Context context, Runnable close, Runnable hangup) {
         super(context);
@@ -111,7 +113,8 @@ final class AssistantPanel extends FrameLayout {
         move.setEnabled(enabled);
     }
 
-    void avoid(ArrayList<Rect> rects) {
+    void avoid(ArrayList<Rect> rects, BooleanSupplier allowed) {
+        placementAllowed = allowed;
         controls.clear();
         controls.addAll(rects);
         screenWidth = getResources().getDisplayMetrics().widthPixels;
@@ -119,7 +122,20 @@ final class AssistantPanel extends FrameLayout {
         requestLayout();
     }
 
+    void clearControls() {
+        controls.clear();
+        placementAllowed = null;
+    }
+
+    private void checkControls() {
+        if (controls.isEmpty()) return;
+        if (screenWidth != getResources().getDisplayMetrics().widthPixels ||
+                screenHeight != getResources().getDisplayMetrics().heightPixels ||
+                !placementAllowed.getAsBoolean()) clearControls();
+    }
+
     int[] avoid() {
+        checkControls();
         int[] result = new int[controls.size() * 4];
         int i = 0;
         for (Rect r : controls) {
@@ -154,8 +170,7 @@ final class AssistantPanel extends FrameLayout {
         super.onLayout(changed, l, t, r, b);
         int top = panel.getTop();
         int lower = Math.max(top, getHeight() - getPaddingBottom() - gap - panel.getHeight());
-        if (screenWidth != getResources().getDisplayMetrics().widthPixels ||
-                screenHeight != getResources().getDisplayMetrics().heightPixels) controls.clear();
+        checkControls();
         if (!manuallyMoved && !controls.isEmpty()) bottom = overlap(lower) < overlap(top);
         if (bottom) panel.offsetTopAndBottom(lower - top);
     }

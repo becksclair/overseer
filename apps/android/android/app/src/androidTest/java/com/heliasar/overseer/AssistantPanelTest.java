@@ -37,7 +37,12 @@ public class AssistantPanelTest {
                     View.MeasureSpec.makeMeasureSpec(2400, View.MeasureSpec.EXACTLY));
                 root.layout(0, 0, 1080, 2400);
             };
-            view.avoid(new ArrayList<>(Collections.singletonList(new Rect(0, 0, 1080, 600))));
+            var controls = new ArrayList<>(Collections.singletonList(new Rect(0, 0, 1080, 600)));
+            view.avoid(controls, () -> false);
+            layout.run();
+            assertTrue(view.panel.getTop() < 600);
+            assertEquals(0, view.avoid().length);
+            view.avoid(controls, () -> true);
             layout.run();
             assertTrue(view.panel.getTop() >= 600);
             view.move.performClick();
