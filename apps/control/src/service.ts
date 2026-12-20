@@ -6926,6 +6926,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const pointerEligible = () =>
         !options.isPhoneCallSession?.(sessionId) && options.canPeekContext?.(sessionId) === true;
       const pointerAccess = () => isOwnerCurrent() && pointerEligible();
+      const canRecall = () => isCurrentRun() && sameOwner() && pointerEligible();
       const pointers =
         !lookup &&
         !ephemeralReplay &&
@@ -7364,27 +7365,40 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ...(pointers &&
           allowVoicePlugins &&
           trigger === "read-only" && {
-            recallVoiceTurns() {
-              if (!isCurrentRun() || !sameOwner() || !pointerEligible()) return [];
+            async recallVoiceTurns() {
               try {
+                if (!canRecall()) return;
                 const request = ledger.taskDispatchForCommand(dispatchId);
                 if (
                   request?.state !== "dispatching" ||
                   request.ingestionPolicy !== "eligible" ||
-                  request.sessionId !== sessionId
+                  request.sessionId !== sessionId ||
+                  !request.transcriptTail
                 )
-                  return [];
+                  return;
+                const call = ledger.delegationForTask(sessionId, request.taskId);
+                if (call?.commandId !== dispatchId) return;
                 const turns = recallVoiceTurns(
                   ledger.database,
                   ledger.contextPointers,
                   sessionId,
                   request.instruction,
+                  {
+                    providerSessionId: call.providerSessionId,
+                    userTurns: request.transcriptTail.items
+                      .filter((item) => item.role === "user")
+                      .map((item) => item.text),
+                  },
                 );
-                if (turns.length) turnTainted = true;
-                return turns;
-              } catch (error) {
-                options.onError?.(error);
-                return [];
+                if (!turns.length) return;
+                const scrub =
+                  options.phoneDataScrubber ??
+                  ((text: string) => phoneLinePassphrase.scrubPassphrase(text));
+                for (const turn of turns) turn.text = await scrub(turn.text);
+                turnTainted = true;
+                return { isCurrent: canRecall, turns };
+              } catch {
+                return;
               }
             },
           }),

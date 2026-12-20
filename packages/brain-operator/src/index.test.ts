@@ -1804,9 +1804,9 @@ describe("brain tools", () => {
     const { fixture, operator } = await setup();
     const tools = modelTools(async () => ({}));
     let reads = 0;
-    tools.recallVoiceTurns = () => {
+    tools.recallVoiceTurns = async () => {
       reads++;
-      return [{ pointerId: "old", createdAt: "2026-01-01", text: "old quote" }];
+      return undefined;
     };
     const pending = operator.dispatch(
       {
@@ -1821,6 +1821,36 @@ describe("brain tools", () => {
     expect(reads).toBe(0);
     expect(fixture.requests).toHaveLength(0);
   });
+
+  test.each([true, false])(
+    "prior call evidence is sent once while the call is current (%s)",
+    async (revoke) => {
+      const { fixture, operator } = await setup();
+      const tools = modelTools(async () => ({ kind: "denied", reason: "Unavailable" }));
+      let current = true;
+      tools.recallVoiceTurns = async () => ({
+        isCurrent: () => current,
+        turns: [{ pointerId: "old", createdAt: "2026-01-01", text: "old quote" }],
+      });
+      tools.getSkillOverride = () => {
+        if (revoke) current = false;
+        return undefined;
+      };
+      const events = await subscribe(operator);
+      await operator.dispatch(
+        {
+          ...modelPrompt("recall"),
+          ingestionPolicy: "eligible",
+          transcriptTail: { ...voiceTail, metrics: { ...voiceTail.metrics, truncatedItems: 1 } },
+        },
+        { tools },
+      );
+      await untilTerminal(events);
+      expect(fixture.requests).toHaveLength(2);
+      expect(JSON.stringify(fixture.requests[0]).includes("old quote")).toBe(!revoke);
+      expect(JSON.stringify(fixture.requests[1])).not.toContain("old quote");
+    },
+  );
 
   test("recent voice turns reach only the originating model request, fenced and separate from user words", async () => {
     const fixture = startCodexSseFixture();

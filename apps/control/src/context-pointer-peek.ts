@@ -635,62 +635,67 @@ export function recallVoiceTurns(
   store: ContextPointerStore,
   sessionId: string,
   instruction: string,
+  current?: { providerSessionId: string; userTurns: string[] },
 ) {
   const query = tokenizePointerSearchText(instruction);
   if (query.length < 3) return [];
-  const matches = store.searchPointers(sessionId, instruction, {
-    kinds: ["episode", "live_fork"],
-    limit: DEFAULT_FAST_PEEK_MAX_HITS,
-  });
-  for (const { pointer } of matches.toSorted((a, b) =>
-    (b.pointer.completedAt ?? b.pointer.createdAt).localeCompare(
-      a.pointer.completedAt ?? a.pointer.createdAt,
+  const pointer = store.getLatestCompletedEpisode(sessionId);
+  const leg = pointer?.providerSessionId;
+  if (
+    !pointer ||
+    pointer.trust !== "owner_memory" ||
+    !leg ||
+    leg.includes(":") ||
+    leg === current?.providerSessionId
+  )
+    return [];
+  const known = new Set(
+    tokenizePointerSearchText(
+      [pointer.title, pointer.summary, ...pointer.topics, ...pointer.openLoops].join(" "),
     ),
-  )) {
-    const leg = pointer.providerSessionId;
-    if (
-      pointer.trust !== "owner_memory" ||
-      pointer.state !== "completed" ||
-      !leg ||
-      !/^[a-zA-Z0-9_-]+$/u.test(leg)
-    )
-      continue;
-    const known = new Set(
-      tokenizePointerSearchText(
-        [pointer.title, pointer.summary, ...pointer.topics, ...pointer.openLoops].join(" "),
-      ),
-    );
-    const topic = query.filter((token) => known.has(token));
-    if (topic.length < 2) continue;
-    if (topic.length === query.length) return [];
+  );
+  const topic = query.filter((token) => known.has(token));
+  if (topic.length < 2 || topic.length === query.length) return [];
 
-    const missing = query.filter((token) => !known.has(token));
-    const rows = database
-      .query<{ text: string; created_at: string }, [string, string]>(
-        `SELECT json_extract(e.envelope_json, '$.payload.text') AS text, e.created_at
+  const missing = query.filter((token) => !known.has(token));
+  const rows = database
+    .query<{ event_id: string; text: string; created_at: string }, [string]>(
+      `SELECT e.event_id, json_extract(e.envelope_json, '$.payload.text') AS text, e.created_at
        FROM session_events e JOIN operator_thread_bindings b ON b.voice_session_id = e.session_id
        WHERE e.session_id = ? AND b.status = 'active' AND e.sequence > b.context_start_sequence
-         AND e.event_id GLOB ? AND e.event_type = 'UserTurnFinal'
+         AND e.event_id GLOB 'voice:*:user:*' AND e.event_type = 'UserTurnFinal'
          AND json_extract(e.envelope_json, '$.source') = 'openai'
          AND json_extract(e.envelope_json, '$.ingestionPolicy') = 'eligible'
        ORDER BY e.sequence DESC`,
-      )
-      .iterate(sessionId, `voice:${leg}:user:*`);
-    const suffix: { pointerId: string; createdAt: string; text: string }[] = [];
-    let through = 0;
-    let chars = 0;
-    for (const row of rows) {
-      const text = scrubPointerText(row.text);
-      const words = new Set(tokenizePointerSearchText(text));
-      if (!topic.some((token) => words.has(token))) break;
-      chars += text.length;
-      if (chars > DEFAULT_PEEK_MAX_CHARS) return [];
-      suffix.push({ pointerId: pointer.pointerId, createdAt: row.created_at, text });
-      if (missing.some((token) => words.has(token))) through = suffix.length;
+    )
+    .iterate(sessionId);
+  const suffix: { pointerId: string; createdAt: string; text: string }[] = [];
+  let through = 0;
+  let chars = 0;
+  let recent = current?.userTurns.length ?? 0;
+  for (const row of rows) {
+    if (current && row.event_id.startsWith(`voice:${current.providerSessionId}:user:`)) {
+      if (row.text !== current.userTurns[--recent]) return [];
+      continue;
     }
-    return suffix.slice(0, through).toReversed();
+    if (!row.event_id.startsWith(`voice:${leg}:user:`)) break;
+    const text = scrubPointerText(row.text);
+    const words = new Set(tokenizePointerSearchText(text));
+    if (!topic.some((token) => words.has(token))) break;
+    if (through && query.filter((token) => words.has(token)).length < 2) break;
+    chars += text.length;
+    if (chars > DEFAULT_PEEK_MAX_CHARS) return [];
+    suffix.push({ pointerId: pointer.pointerId, createdAt: row.created_at, text });
+    if (missing.some((token) => words.has(token))) through = suffix.length;
   }
-  return [];
+  const quotes = suffix.slice(0, through).toReversed();
+  const related = new Set(query);
+  for (const quote of quotes) {
+    const words = tokenizePointerSearchText(quote.text);
+    if (words.filter((word) => related.has(word)).length < 2) return [];
+    for (const word of words) related.add(word);
+  }
+  return quotes;
 }
 
 function prioritizeLinesByFocus(lines: readonly string[], focus: string | undefined): string[] {

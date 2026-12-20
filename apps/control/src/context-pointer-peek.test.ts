@@ -54,8 +54,8 @@ test("earlier voice quotes keep corrections together and stop at a reset", () =>
       title: "Lighthouse mural",
       summary: "The mural is ready.",
     });
-    const say = (text: string) => {
-      const turnId = "voice:call:user:" + crypto.randomUUID();
+    const say = (text: string, leg = "call") => {
+      const turnId = `voice:${leg}:user:` + crypto.randomUUID();
       ledger.appendEvent(sessionId, epoch, {
         eventId: turnId,
         source: "openai",
@@ -80,6 +80,10 @@ test("earlier voice quotes keep corrections together and stop at a reset", () =>
     expect(recall()).toEqual([]);
     say(original);
     expect(recall()).toEqual([original]);
+    say("After the mural I have a medical appointment.");
+    expect(recall()).toEqual([]);
+    say(original);
+    expect(recall()).toEqual([original]);
     ledger.commitSessionReset({
       protocolVersion: 1,
       sessionId,
@@ -92,6 +96,20 @@ test("earlier voice quotes keep corrections together and stop at a reset", () =>
       createdAt: new Date().toISOString(),
       type: "SessionReset",
       payload: { expectedThreadGeneration: 1, expectedContextEpoch: 1 },
+    });
+    expect(recall()).toEqual([]);
+    say(original);
+    expect(recall()).toEqual([original]);
+    say("Correction, it's amber now.", "later");
+    expect(recall()).toEqual([]);
+    store.upsertPointer({
+      parentSessionId: sessionId,
+      kind: "live_fork",
+      refId: "later",
+      providerSessionId: "later",
+      state: "completed",
+      title: "Storage",
+      summary: "Changed plans.",
     });
     expect(recall()).toEqual([]);
   } finally {
