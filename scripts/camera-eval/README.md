@@ -43,3 +43,9 @@ Source footage is from the EPIC-KITCHENS-100 dataset by Dima Damen, Hazel Dought
 > Dima Damen, Hazel Doughty, Giovanni Maria Farinella, Antonino Furnari, Jian Ma, Evangelos Kazakos, Davide Moltisanti, Jonathan Munro, Toby Perrett, Will Price, and Michael Wray. _Rescaling Egocentric Vision_. International Journal of Computer Vision, 130(1):33–55, 2022.
 
 EPIC-KITCHENS-100 is licensed under the [Creative Commons Attribution-NonCommercial 4.0 International License (CC BY-NC 4.0)](https://creativecommons.org/licenses/by-nc/4.0/). Use is non-commercial; attribution and this notice of trimming and scaling must be preserved.
+
+## Cam Kontrol shared view
+
+With a separate metered voice and vision allowance, run `OVERSEER_CAMERA_EVAL_DIR="$HOME/.local/share/overseer-camera-eval/cam-kontrol" bun --no-env-file scripts/camera-eval/cam-kontrol.ts --live`. The two GPT-Live participants use the self-test harness with a temporary home, an in-memory card generator, and recording disabled. The lab selects the Cam Kontrol source. The main process refuses real camera socket reads in scripted calls.
+
+The caller asks for a color and shape before and after a simulated turn, then asks what is visible after sharing stops. A correct run identifies both cards and acknowledges that the view has gone away. Check the spoken transcript in the local evidence directory for extra narration and stale guesses. This trial reserves $2 against the $15 camera lane per attempt, including failed attempts. It tests conversation and the renderer. It does not move hardware or authorize a connector.

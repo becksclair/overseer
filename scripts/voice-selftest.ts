@@ -2114,6 +2114,7 @@ const heardSince = (since: number) => `(() => {
 
 /** What a caller-supplied partner scene is given once the partner has joined. */
 export type PartnerScene = {
+  database: string;
   page: Awaited<ReturnType<typeof attach>>;
   /** Saved as `report.json` when the run ends. */
   report: Record<string, unknown>;
@@ -2203,6 +2204,7 @@ export async function placeCall(
   argv: string[],
   direct?: (scene: PartnerScene) => Promise<void>,
   guide?: (call: GuidedVoiceCall) => Promise<void>,
+  options?: { isolatedHome?: boolean },
 ): Promise<{ evidence: string; report: Record<string, unknown> }> {
   const selected = parseVoiceSelftestOptions(argv, Boolean(guide));
   if (
@@ -2250,6 +2252,7 @@ export async function placeCall(
   const evidence = join(projectRoot, ".overseer/voice-selftest", stamp);
   const scratch = await mkdtemp(join(tmpdir(), "overseer-voice-selftest-"));
   const database = join(scratch, "ledger.sqlite");
+  if (options?.isolatedHome) mergedEnv.HOME = scratch;
   const callbackPhone =
     resolvedFixturePhoneTools &&
     resolvedFixtureVault &&
@@ -2564,6 +2567,7 @@ export async function placeCall(
           cwd: projectRoot,
           env: {
             ...inherited,
+            ...(options?.isolatedHome ? { HOME: scratch } : {}),
             ELECTRON_RUN_AS_NODE: undefined,
             OVERSEER_CONTROL_URL: `ws://127.0.0.1:${controlPort}/v1/control`,
             OVERSEER_CONTROL_TOKEN: token,
@@ -2877,7 +2881,7 @@ export async function placeCall(
     }
     if (selected.partner) {
       const deadline = Date.now() + selected.partner.seconds * 1_000;
-      if (direct) await direct({ page, report, controlPort, controlToken: token });
+      if (direct) await direct({ database, page, report, controlPort, controlToken: token });
       else {
         const partnerLanguage: VoiceLocale =
           partnerConfig?.language ?? selected.partnerLang ?? "es-ES";

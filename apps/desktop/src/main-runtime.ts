@@ -1294,9 +1294,10 @@ function createWindow() {
       offered.available && (offered.body as { available?: unknown } | undefined)?.available === true
     );
   });
-  window.webContents.ipc.handle("camera-access", (event) =>
+  window.webContents.ipc.handle("camera-access", (event, shared) =>
     fromDesktopPage(event)
       ? resolveCameraAccess({
+          shared: shared === true,
           platform: process.platform,
           preferences: systemPreferences,
           // The same scripted-run switch as the synthetic microphone, and nothing else.
@@ -1306,6 +1307,11 @@ function createWindow() {
   );
   window.webContents.ipc.handle("camera-begin", (event, input) =>
     fromDesktopPage(event) ? cameraHost.begin(input) : { ok: false, reason: notFromDesktopCamera },
+  );
+  window.webContents.ipc.handle("camera-shared-view", (event, id) =>
+    fromDesktopPage(event) && !process.argv.includes("--synthetic-mic")
+      ? cameraHost.sharedView(id)
+      : "ended",
   );
   window.webContents.ipc.handle("camera-frame", (event, frame) =>
     fromDesktopPage(event) ? cameraHost.frame(frame) : "ended",

@@ -29,6 +29,7 @@ export interface CameraFrame {
   height: number;
   /** Optional mobile spatial pose. Stays in memory only; never log or persist coordinates. */
   pose?: FramePose;
+  moveId?: number;
 }
 
 /** A small grayscale copy of a frame, one byte per pixel, row by row. Used only to compare frames. */

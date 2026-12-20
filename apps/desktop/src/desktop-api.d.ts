@@ -131,14 +131,16 @@ interface Window {
     };
     camera: {
       available(): Promise<boolean>;
-      access(): Promise<
+      access(shared?: boolean): Promise<
         { granted: true; synthetic?: boolean } | { granted: false; reason: string }
       >;
       begin(input: {
+        shared: boolean;
         cameraId: string;
         sessionId: string;
         connectionEpoch: number;
       }): Promise<{ ok: true } | { ok: false; reason: string }>;
+      sharedView(id: string): Promise<import("./cam-kontrol.ts").SharedView | "skip" | "ended">;
       frame(
         frame: import("./camera-frame.ts").CameraFramePayload,
       ): Promise<"accepted" | "refused" | "failed" | "ended">;

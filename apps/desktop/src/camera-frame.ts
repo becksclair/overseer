@@ -13,6 +13,7 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export interface CameraFrame {
   /** Milliseconds from the first frame of this camera session. */
   atMs: number;
+  moveId?: number;
   width: number;
   height: number;
   lumaWidth: number;
@@ -61,7 +62,21 @@ export function parseCameraFrame(input: unknown): CameraFrameCheck {
     return { ok: false, reason: "The image is not a JPEG" };
   return {
     ok: true,
-    frame: { cameraId: frame.cameraId, atMs, width, height, lumaWidth, lumaHeight, luma, jpeg },
+    frame: {
+      ...(typeof frame.moveId === "number" &&
+      Number.isSafeInteger(frame.moveId) &&
+      frame.moveId >= 0
+        ? { moveId: frame.moveId }
+        : {}),
+      cameraId: frame.cameraId,
+      atMs,
+      width,
+      height,
+      lumaWidth,
+      lumaHeight,
+      luma,
+      jpeg,
+    },
   };
 }
 
@@ -95,6 +110,7 @@ export function cameraFrameHeaders(
   return {
     ...cameraRequestHeaders(identity),
     "Content-Type": "application/octet-stream",
+    ...(frame.moveId !== undefined ? { "X-Camera-Move": String(frame.moveId) } : {}),
     "X-Frame-At-Ms": String(Math.round(frame.atMs)),
     "X-Frame-Size": `${frame.width}x${frame.height}`,
     "X-Luma-Size": `${frame.lumaWidth}x${frame.lumaHeight}`,

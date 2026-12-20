@@ -285,6 +285,7 @@ export interface CameraUpload {
   width: number;
   height: number;
   jpeg: Uint8Array;
+  moveId?: number;
   luma: { width: number; height: number; data: Uint8Array };
   /** Optional mobile spatial pose. Stays in memory only; never logged or persisted. */
   pose?: FramePose;
@@ -590,6 +591,7 @@ export class CameraSessions {
       atMs: upload.atMs,
       mime: "image/jpeg",
       bytes: upload.jpeg,
+      ...(upload.moveId !== undefined ? { moveId: upload.moveId } : {}),
       width: upload.width,
       height: upload.height,
       ...(upload.pose ? { pose: upload.pose } : {}),

@@ -2573,7 +2573,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const expectedOwner = authenticated.kind === "device" ? "android" : "desktop";
         if (!camera.isOn(sessionId) && !options.canStartCamera?.(sessionId, expectedOwner))
           return errorResponse("unavailable", "The camera needs a voice call", 503);
+        const moveId = Number(request.headers.get("x-camera-move") ?? NaN);
         const taken = camera.frame({
+          ...(Number.isSafeInteger(moveId) && moveId >= 0 ? { moveId } : {}),
           sessionId,
           connectionEpoch: epoch,
           cameraId,
