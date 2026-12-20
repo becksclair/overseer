@@ -1,5 +1,6 @@
 import type {
   OperatorContract,
+  OperatorDispatchContext,
   OperatorModelSelection,
   OperatorEvent,
   OperatorUnavailableReason,
@@ -226,6 +227,7 @@ const UNSENT = { completed: false, unsent: true } as const;
  * discarded, which aborts its run and releases it, and nothing it says afterwards is used.
  */
 export async function runQuietPrepChild(options: {
+  usageCall?: OperatorDispatchContext["usageCall"];
   brain: QuietPrepBrain;
   model: OperatorModelSelection;
   conversation: string;
@@ -387,12 +389,15 @@ async function attemptChild(
     // sent, with nothing awaited in between.
     if (signal.aborted || !options.current()) return NOT_COMPLETED;
     const nonce = crypto.randomUUID().replaceAll("-", "");
-    const sent = await operator.dispatch({
-      kind: "prompt",
-      text: quietPrepChildPrompt(excerpt, nonce),
-      commandId: childId,
-      ingestionPolicy: "exclude",
-    });
+    const sent = await operator.dispatch(
+      {
+        kind: "prompt",
+        text: quietPrepChildPrompt(excerpt, nonce),
+        commandId: childId,
+        ingestionPolicy: "exclude",
+      },
+      { usageCall: options.usageCall },
+    );
     if (sent.kind !== "accepted") {
       // Only an admission refusal for a credential, on a lane that is still this call's, can
       // move the child; a closed thread, an ended lane or any other rejection cannot.

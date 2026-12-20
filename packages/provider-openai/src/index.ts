@@ -690,6 +690,7 @@ export type LiveGatewayOptions = {
     seconds?: number;
     activeSeconds?: number;
     pausedSeconds?: number;
+    reportedCostUsd?: number;
     contextRatio?: number;
   }) => void;
   /** Confirmed by the provider, never inferred from local teardown. */
@@ -3472,10 +3473,11 @@ export class OpenAiLiveGateway {
     const ratio = call.meter.ratio;
     if (ratio !== undefined) call.lastContextRatio = ratio;
     if (typeof event.context_window?.usage_ratio === "number") call.unmeteredTokens = 0;
-    const { seconds, active_seconds, paused_seconds } = event.usage ?? {};
+    const { seconds, active_seconds, paused_seconds, cost_usd } = event.usage ?? {};
     this.opts.onUsage?.({
       voiceSessionId: call.voiceSessionId,
       providerSessionId: call.providerSessionId,
+      ...(typeof cost_usd === "number" ? { reportedCostUsd: cost_usd } : {}),
       ...(typeof seconds === "number" ? { seconds } : {}),
       ...(typeof active_seconds === "number" ? { activeSeconds: active_seconds } : {}),
       ...(typeof paused_seconds === "number" ? { pausedSeconds: paused_seconds } : {}),

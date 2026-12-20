@@ -259,7 +259,6 @@ import {
   type ActionApprovalControlMessage,
   type AnalysisReadoutControlMessage,
   type CallCostUpdatedControlMessage,
-  type CallUsageRollup,
   type DraftCardControlMessage,
   type PluginsChangedControlMessage,
   type ReminderPauseControlMessage,
@@ -742,6 +741,7 @@ export type ControlServiceOptions = {
   createOpenAiCall?: (
     request: OpenAiCallRequest,
   ) => Promise<{ answerSdp: string; outputGainDb?: number }>;
+  hasPendingCallUsage?: (sessionId: string, logicalCallId: string) => boolean;
   endOpenAiCall?: (
     request: OpenAiCallEndRequest,
   ) => { closed: boolean } | Promise<{ closed: boolean }>;
@@ -1363,6 +1363,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
   };
   const ownsLedger = options.ledger === undefined;
   const ledger = options.ledger ?? new Ledger(options.ledgerPath ?? ":memory:");
+  const callUsage = (sessionId: string, logicalCallId?: string) => {
+    const rollup = ledger.usage.callRollup(sessionId, logicalCallId);
+    if (logicalCallId && options.hasPendingCallUsage?.(sessionId, logicalCallId)) {
+      rollup.costBasis.missing++;
+    }
+    return rollup;
+  };
   const fallbackLatencyStore = new CallConnectLatencyStore();
   const notifySettingsChanged = (affectedSessionIds?: readonly string[]) => {
     if (!options.onSettingsChanged) return;
@@ -3990,7 +3997,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
           }
         }
         try {
-          return json(callUsageRollupSchema.parse(ledger.usage.callRollup(sessionId)));
+          return json(
+            callUsageRollupSchema.parse(
+              callUsage(sessionId, url.searchParams.get("callId") ?? undefined),
+            ),
+          );
         } catch (error) {
           if (busy(error)) return ledgerBusy();
           return requestFailure(error, "invalid_request", 400);
@@ -4893,8 +4904,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (authenticated.kind === "device")
             ledger.assertSessionAuthorized(body.sessionId, authenticated.deviceId);
           const voiceCallId = androidVoiceCallId(body.voiceCallId, authenticated);
+          const attemptId = desktopAttemptId(body.desktopAttemptId, authenticated);
           const result = await options.endOpenAiCall({
-            desktopAttemptId: desktopAttemptId(body.desktopAttemptId, authenticated),
+            desktopAttemptId: attemptId,
             ...(typeof body.providerSessionId === "string"
               ? { providerSessionId: body.providerSessionId }
               : {}),
@@ -4912,6 +4924,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
             });
             if (hadScreenOnEpoch && !(options.camera?.isOn(body.sessionId) ?? false)) {
               options.onVideoSenderStopped?.(body.sessionId);
+            }
+            const logicalCallId = voiceCallId ?? attemptId;
+            if (logicalCallId) {
+              try {
+                const rollup = callUsage(body.sessionId, logicalCallId);
+                if (rollup.voice.providerSessionCount) return json({ ...result, rollup });
+              } catch (error) {
+                options.onError?.(error);
+              }
             }
           }
           return json(result);
@@ -7370,7 +7391,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         }
       }
     },
-    broadcastCallCostUpdated(voiceSessionId: string, rollup: CallUsageRollup): void {
+    broadcastCallCostUpdated(voiceSessionId: string, logicalCallId?: string): void {
+      const rollup = callUsage(voiceSessionId, logicalCallId);
       const encoded = JSON.stringify({
         type: "CallCostUpdated",
         voiceSessionId,

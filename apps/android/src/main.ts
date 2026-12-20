@@ -147,6 +147,7 @@ import {
 } from "./native-openai-media.ts";
 import { decodePcm16, pcm16Base64 } from "./gemini-media.ts";
 import {
+  callCostReceipt,
   createBtwControlClient,
   isPointInsideOrb,
   mountActionApprovalCard,
@@ -341,6 +342,7 @@ type NativeBridge = {
       effects: string[];
     }>;
   }>;
+  getUsage(options: { sessionId: string; callId: string }): Promise<unknown>;
   endOpenAiCall(options: {
     sessionId: string;
     connectionEpoch: number;
@@ -692,6 +694,7 @@ function activeAndroidOutputGain(session?: OwningClientSession): number {
   return dbToLinearGain(gainDb);
 }
 let activeOpenAiGeneration = 0;
+let finishCostReceipt: ReturnType<typeof callCostReceipt> | undefined;
 let activeOpenAiCallId: string | undefined;
 let openAiSignalingIdentity: { sessionId: string; connectionEpoch: number } | undefined;
 let pendingReplayAnalysisSwap: { mode: "enter" | "exit"; generation: number } | undefined;
@@ -3518,6 +3521,13 @@ async function startVoice(options?: { assistant?: boolean; captureId?: string })
           await callAudio.start(id);
         }
         voiceCall.assertCurrent(generation);
+        finishCostReceipt = callCostReceipt(
+          current.sessionId,
+          id,
+          current.provider === "openai" && !isIPad
+            ? () => Native.getUsage({ sessionId: current.sessionId, callId: id })
+            : undefined,
+        );
         callAudio.showControls(options?.assistant === true);
         void liveCamera.syncAvailability();
         interruptButton.disabled =
@@ -3665,10 +3675,15 @@ async function releaseVoice(
     repair,
     thread.identity,
   );
-  if (signal && hangup)
-    await Native.endOpenAiCall(hangup).catch((error) => {
-      endError ??= error;
-    });
+  const receipt = finishCostReceipt;
+  finishCostReceipt = undefined;
+  const response =
+    signal && hangup
+      ? await Native.endOpenAiCall(hangup).catch((error) => {
+          endError ??= error;
+        })
+      : undefined;
+  receipt?.(response);
   try {
     const { closed } = await Native.disconnectControl({ afterVoice: true });
     if (closed) {

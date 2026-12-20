@@ -5,6 +5,7 @@ import {
   type MonthlyUsageRollup,
 } from "@overseer/protocol";
 import { renderToStaticMarkup } from "react-dom/server";
+import { formatCost } from "./call-cost.ts";
 import { UsagePanel, type UsagePanelApi } from "./usage-panel.tsx";
 
 type SurfaceSummary = MonthlyUsageRollup["surfaces"]["voice"];
@@ -356,4 +357,23 @@ test("protocol usage schemas parse valid and reject invalid monthly and call cos
       rollup: { ...callRollup, llmCostUsd: null },
     }),
   ).toThrow();
+});
+
+test("distinguishes no price, provider zero, mixed partial and sub-cent usage on the UTC statement", () => {
+  const unknown = { missing: 1, reported: 0, estimated: 0 };
+  expect(formatCost(0, unknown)).toBe("Unavailable");
+  expect(formatCost(0, { ...unknown, reported: 1, missing: 0 })).toBe("$0.00");
+  expect(formatCost(0.0004295, { ...unknown, reported: 1, missing: 0 })).toBe("< $0.01");
+  const costBasis = { estimated: 2, reported: 1, missing: 1 };
+  const html = renderToStaticMarkup(
+    <UsagePanel
+      active
+      onBack={() => {}}
+      api={noopApi}
+      initialSnapshot={{ ...populatedSnapshot, costBasis }}
+    />,
+  );
+  expect(html).toContain("UTC");
+  expect(html).toContain("Provider reported · Estimated · Missing usage or rate");
+  expect(html).toContain("· partial");
 });

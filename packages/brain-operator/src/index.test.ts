@@ -11980,6 +11980,48 @@ describe("Fireworks foreground Brain", () => {
     },
   );
 
+  test("desktop meters each billed correction before filtering its output", async () => {
+    const usage: BrainUsageEvent[] = [];
+    const { fixture, tools, operator, transcripts } = await desktopSetup(undefined, {
+      onUsage: (event) => usage.push(event),
+    });
+    fixture.inspect(() => {
+      const index = fixture.requests.length;
+      const delta =
+        index === 1
+          ? {
+              tool_calls: [
+                {
+                  index: 0,
+                  id: "invalid id",
+                  type: "function",
+                  function: { name: "desktop_type_text", arguments: "{}" },
+                },
+              ],
+            }
+          : { content: "[observed] No change." };
+      const chunk = {
+        id: "receipt-" + index,
+        model: servedModel,
+        choices: [{ index: 0, delta, finish_reason: index === 1 ? "tool_calls" : "stop" }],
+        usage: { prompt_tokens: 12, completion_tokens: 5, cost_usd: index * 0.003 },
+      };
+      return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
+        headers: { "content-type": "text/event-stream" },
+      });
+    });
+    const usageCall = { voiceSessionId: "session", logicalCallId: "origin" };
+    const events = await subscribe(operator);
+    await operator.dispatch(prompt, { tools, usageCall });
+    await untilTerminal(events);
+    expect(fixture.requests).toHaveLength(2);
+    expect(usage.map((e) => [e.requestId, e.reportedCostUsd, e.usageCall])).toEqual([
+      ["receipt-1", 0.003, usageCall],
+      ["receipt-2", 0.006, usageCall],
+    ]);
+    expect(JSON.stringify(transcripts.commits)).not.toContain("receipt-");
+  });
+
   test("desktop earns one correction from a batch, not one for each failed reply to it", async () => {
     const { fixture, run, calls, rejections } = await repairSetup(
       [badId, edit("1"), badId, badTool, edit("2")],
@@ -12953,6 +12995,7 @@ describe("onUsage, persisted providerSessionId, maxTurns, and 400k compaction", 
       port: 0,
       fetch() {
         const chunk1 = {
+          id: "request-1",
           model: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
           choices: [{ index: 0, delta: { content: "All good." }, finish_reason: "stop" }],
         };
@@ -12960,6 +13003,7 @@ describe("onUsage, persisted providerSessionId, maxTurns, and 400k compaction", 
           model: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
           choices: [],
           usage: {
+            cost_usd: 0.003,
             prompt_tokens: 120,
             completion_tokens: 25,
             total_tokens: 145,
@@ -12990,12 +13034,16 @@ describe("onUsage, persisted providerSessionId, maxTurns, and 400k compaction", 
       options: [{ id: "reasoningEffort", value: "high" }],
     });
     const events = await subscribe(operator);
-    await operator.dispatch({ kind: "prompt", text: "Hi", commandId: "c1" });
+    const usageCall = { voiceSessionId: "fw-s", logicalCallId: "call-a" };
+    await operator.dispatch({ kind: "prompt", text: "Hi", commandId: "c1" }, { usageCall });
     const seen = await untilTerminal(events);
     expect(seen.at(-1)?.kind).toBe("completed");
     expect(texts(seen)).toEqual(["All good."]);
     expect(received).toHaveLength(1);
     expect(received[0]).toMatchObject({
+      usageCall,
+      requestId: "request-1",
+      reportedCostUsd: 0.003,
       threadId: "fw-s/1",
       surface: "brain",
       provider: FIREWORKS_PROVIDER,

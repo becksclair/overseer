@@ -2763,6 +2763,7 @@ export class ObservationRun {
   readonly #attempted = new Set<string>();
   /** Host diagnostics only: the error behind a rejection, which nothing else reports. */
   onError?: (stage: string, error: unknown) => void;
+  onUsage?: (answer: AssistantMessage) => void;
 
   constructor(
     readonly route: ReturnType<typeof fireworksRoute>,
@@ -3279,7 +3280,8 @@ export class ObservationRun {
         ...options,
         signal,
         fetch: this.route.fetchFor(transport),
-        onProviderStreamEvent: (event) => {
+        onProviderStreamEvent: (event, providerModel) => {
+          options?.onProviderStreamEvent?.(event, providerModel);
           // Pi coalesces by index or ID and keeps the first nonempty name and ID.
           // Fragments may omit or repeat metadata, but never contradict it.
           if (
@@ -3381,6 +3383,7 @@ export class ObservationRun {
       // Pi Agent stores partial messages too. Never pass raw deltas, provider metadata,
       // thinking, tool arguments or error echoes through the agent stream.
       const answer = await abortable(() => response.result(), signal);
+      this.onUsage?.(answer);
       if (!sent || !prefix || signal.aborted || !this.current()) throw unavailable();
       const calls = answer.content.filter((block) => block.type === "toolCall");
       attemptRecord?.({

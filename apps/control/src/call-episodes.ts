@@ -1,7 +1,11 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { legacyBackground, PHONE_CALLER_SOURCE } from "@overseer/brain-operator";
-import type { OperatorContract, OperatorModelSelection } from "@overseer/operator-contract";
+import type {
+  OperatorContract,
+  OperatorDispatchContext,
+  OperatorModelSelection,
+} from "@overseer/operator-contract";
 import { REDACTED_PASSPHRASE_MARKER, type VoiceLocale } from "@overseer/protocol";
 import { z } from "zod";
 
@@ -716,6 +720,7 @@ const synthesizedPayloadSchema = z.object({
  * Always fails soft and returns `undefined` on timeout, abort, or invalid JSON so the baseline stands.
  */
 export async function refineCallEpisodeWithBrain(input: {
+  usageCall?: OperatorDispatchContext["usageCall"];
   brain: EpisodeRefinerBrain;
   model: OperatorModelSelection;
   baseline: CallEpisodeSummary;
@@ -760,12 +765,15 @@ export async function refineCallEpisodeWithBrain(input: {
       },
     );
     const events = await operator.events(signal);
-    const sent = await operator.dispatch({
-      kind: "prompt",
-      text: prompt,
-      commandId: childId,
-      ingestionPolicy: "exclude",
-    });
+    const sent = await operator.dispatch(
+      {
+        kind: "prompt",
+        text: prompt,
+        commandId: childId,
+        ingestionPolicy: "exclude",
+      },
+      { usageCall: input.usageCall },
+    );
     if (sent.kind !== "accepted") return undefined;
     let reply: string | undefined;
     let completed = false;

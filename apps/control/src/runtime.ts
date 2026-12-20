@@ -1733,6 +1733,33 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     offerRevision?: number;
   };
   const openAiConnections = new Map<string, OpenAiConnection>();
+  const callIdForUsage = (connection: OpenAiConnection) =>
+    connection.voiceCallId ??
+    connection.desktopAttemptId ??
+    connection.providerSessionIds?.values().next().value ??
+    connection.providerSessionId;
+
+  const registerCallLeg = (sessionId: string, connection: OpenAiConnection) => {
+    try {
+      ledger.usage.upsertVoiceUsage({
+        voiceSessionId: sessionId,
+        providerSessionId: connection.providerSessionId,
+        logicalCallId: callIdForUsage(connection),
+      });
+    } catch (error) {
+      options.onError?.(error);
+    }
+  };
+
+  const usageForLeg = (voiceSessionId: string, providerSessionId: string) => {
+    const logicalCallId = ledger.usage.logicalCallForLeg(voiceSessionId, providerSessionId);
+    return logicalCallId ? { voiceSessionId, logicalCallId } : undefined;
+  };
+  const taskUsageCall = (task: TaskDispatch) => {
+    const delegation = ledger.delegationForTask(task.sessionId, task.taskId);
+    if (!delegation) return undefined;
+    return usageForLeg(task.sessionId, delegation.providerSessionId);
+  };
   const clearAnalysis = (sessionId: string) => {
     analysisEpochBySession.delete(sessionId);
     analysisFallbackQuerySeqBySession.delete(sessionId);
@@ -1992,7 +2019,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       : undefined;
   const sharedSessionPlans = options.sessionPlans ?? new SessionPlanStore(ledger.database);
   const episodeRefinerAbort = new AbortController();
-  const pendingEpisodeRefines = new Set<Promise<void>>();
+  const pendingEpisodeRefines = new Map<
+    Promise<void>,
+    { voiceSessionId: string; logicalCallId: string }
+  >();
   const ownerBriefingBuilder = new LiveContextBriefingBuilder({
     listRecentEpisodes: (opts) => callEpisodes.listRecent(opts),
     recallHindsight: async (query, opts) => {
@@ -2152,7 +2182,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const refiner = options.episodeRefiner;
     if (!refiner || closing) return;
     const taskList = [...tasksById.values()];
+    const usageCall = { voiceSessionId: sessionId, logicalCallId: callIdForUsage(connection) };
     const job = refineCallEpisodeWithBrain({
+      usageCall,
       brain: refiner.brain,
       model: refiner.model,
       baseline,
@@ -2178,7 +2210,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         saveIndexedEpisode(refined, connection);
       })
       .catch(() => undefined);
-    pendingEpisodeRefines.add(job);
+    pendingEpisodeRefines.set(job, usageCall);
     void job.finally(() => pendingEpisodeRefines.delete(job));
   };
   /** Sessions explicitly marked as SkyPhone phone-call sessions (by call request or options). */
@@ -4142,9 +4174,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               };
             } else {
               const effort = taskEffort(claimed, operator);
+              const usageCall = taskUsageCall(claimed);
               result =
-                tools || effort || currentTrustTier === "external_phone"
+                usageCall || tools || effort || currentTrustTier === "external_phone"
                   ? await operator.dispatch(action, {
+                      ...(usageCall && { usageCall }),
                       ...(tools ? { tools: withToolDiagnostics(tools, claimed) } : {}),
                       ...(effort ? { effort } : {}),
                       ...(currentTrustTier === "external_phone"
@@ -4525,9 +4559,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             followupTrustTier === "external_phone"
               ? { ...action, deviceContext: undefined, background: undefined }
               : action;
+          const usageCall = taskUsageCall(task);
           result =
-            effort || followupTrustTier === "external_phone"
+            usageCall || effort || followupTrustTier === "external_phone"
               ? await operator.dispatch(safeAction, {
+                  ...(usageCall && { usageCall }),
                   ...(effort ? { effort } : {}),
                   ...(followupTrustTier === "external_phone"
                     ? { trustTier: "external_phone" as const }
@@ -5781,6 +5817,17 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     service = createControlService({
       ...options,
       ledger,
+      hasPendingCallUsage(sessionId, logicalCallId) {
+        for (const call of pendingEpisodeRefines.values()) {
+          if (call.voiceSessionId === sessionId && call.logicalCallId === logicalCallId)
+            return true;
+        }
+        const belongs = (task: TaskDispatch) =>
+          task.sessionId === sessionId && taskUsageCall(task)?.logicalCallId === logicalCallId;
+        return (
+          Boolean(slot.task && belongs(slot.task)) || ledger.queuedTaskDispatches().some(belongs)
+        );
+      },
       sessionPlans: sharedSessionPlans,
       desktopAccess,
       ...(outboundErrandToolEnabled
@@ -7055,6 +7102,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 if (intent) intent.recovering = false;
                 clearAnalysis(sessionId);
                 openAiConnections.set(sessionId, connection);
+                registerCallLeg(sessionId, connection);
                 options.camera?.activateProviderLeg?.(sessionId, connection.providerSessionId);
                 service.resetLiveVideoSwapGeneration(sessionId);
                 phoneCallSessions.delete(sessionId);
@@ -7687,6 +7735,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   // Commit the swapped connection immediately so a superseding swap sees the live providerSessionId.
                   connection = nextConnection;
                   openAiConnections.set(sessionId, connection);
+                  registerCallLeg(sessionId, connection);
                   if (analysisSwap) {
                     options.camera?.completeAnalysisSwap?.(
                       sessionId,
@@ -7726,6 +7775,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               if (intent && !analysisSwap) intent.recovering = false;
               if (!analysisSwap) clearAnalysis(sessionId);
               openAiConnections.set(sessionId, connection);
+              if (!call.replacedProviderSessionId) registerCallLeg(sessionId, connection);
               if (analysisSwap) {
                 if (!call.replacedProviderSessionId) {
                   options.camera?.completeAnalysisSwap?.(
@@ -8347,7 +8397,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               })),
           }
         : undefined;
-    const callRollup = ledger.usage.callRollup(sessionId);
+    const callRollup = ledger.usage.callRollup(sessionId, connection && callIdForUsage(connection));
     const locale = sessionLocale(sessionId);
     return {
       sessionId,
@@ -9624,12 +9674,15 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       operator = await lane.operator;
       const events = await operator.events(abort.signal);
       if (abort.signal.aborted || !current()) return { completed: false };
-      const sent = await operator.dispatch({
-        kind: "prompt",
-        text: prompt,
-        commandId: crypto.randomUUID(),
-        delivery: "queue",
-      });
+      const sent = await operator.dispatch(
+        {
+          kind: "prompt",
+          text: prompt,
+          commandId: crypto.randomUUID(),
+          delivery: "queue",
+        },
+        { usageCall: usageForLeg(call.voiceSessionId, call.providerSessionId) },
+      );
       if (sent.kind !== "accepted") return { completed: false };
       running = true;
       let brief: string | undefined;
@@ -10086,6 +10139,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             const { fallback, ...route } = quietPrep;
             return runQuietPrepChild({
               ...route,
+              usageCall: usageForLeg(request.call.voiceSessionId, request.call.providerSessionId),
               ...(fallback && {
                 fallback: {
                   ...fallback,
@@ -11213,6 +11267,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
 
       try {
         const answer = await analysisCoordinator.ask(sessionId, question.text, {
+          logicalCallId: callIdForUsage(connection),
           model: cfg.model,
           locale: sessionLocale(sessionId),
           turnLedger,
@@ -11279,7 +11334,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               }
             : undefined,
           usage: {
-            callRollup: (sid) => ledger.usage.callRollup(sid),
+            callRollup: (sid) => ledger.usage.callRollup(sid, callIdForUsage(connection)),
             monthlyRollup: (month) => ledger.usage.monthlyRollup(month),
           },
           workGraph: options.workGraph
@@ -11812,7 +11867,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     async close() {
       closing = true;
       episodeRefinerAbort.abort();
-      await Promise.allSettled(pendingEpisodeRefines);
+      await Promise.allSettled(pendingEpisodeRefines.keys());
       if (ownsOutboundErrands) outboundErrands?.close();
       unsubscribeWorkGraph?.();
       unsubscribePlugins?.();

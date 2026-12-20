@@ -110,6 +110,7 @@ export {
   type PlanChecklistPanelApi,
   type PlanChecklistPanelProps,
 } from "./plan-checklist-panel.tsx";
+export { callCostReceipt } from "./call-cost.ts";
 export { UsagePanel, type UsagePanelApi, type UsagePanelProps } from "./usage-panel.tsx";
 export {
   describePhoneCallStatus,

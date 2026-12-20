@@ -79,6 +79,7 @@ import {
   LoaderCircle,
   Plus,
   X,
+  callCostReceipt,
   createBtwControlClient,
   mountActionApprovalCard,
   mountAnalysisCompanion,
@@ -577,6 +578,7 @@ let pendingQuestion:
   | undefined;
 let questionSubmitting = false;
 let running = false;
+let finishCostReceipt: ReturnType<typeof callCostReceipt> | undefined;
 let callGeneration = 0;
 const appVersionLabel = element<HTMLElement>("#app-version");
 let formattedAppVersion: string | null = null;
@@ -4677,14 +4679,19 @@ async function stopSession() {
   micAnalyser = undefined;
   outputAnalyser = undefined;
   await discardComposerAttachments();
+  const receipt = finishCostReceipt;
+  finishCostReceipt = undefined;
+  let response: unknown;
   if (voiceProvider === "gemini") {
     await window.overseer.gemini.close();
   } else if (identity && openAiHangup) {
     const target = { ...identity, ...openAiHangup };
     openAiHangup = undefined;
     const result = await window.overseer.endCall(target);
+    response = result.available ? result.body : undefined;
     if (!result.available) endCallError = new Error(result.reason);
   }
+  receipt?.(response);
   await window.overseer.control.disconnect();
   identity = undefined;
   computerUse.reset(true);
@@ -4841,6 +4848,17 @@ async function startSession() {
       callLifetime.signal.throwIfAborted();
       analysisMode.setCallRunning(true);
     }
+    const attemptId = openAiHangup?.desktopAttemptId;
+    finishCostReceipt = callCostReceipt(
+      currentIdentity.sessionId,
+      attemptId,
+      attemptId
+        ? async () => {
+            const result = await window.overseer.usage.call(currentIdentity.sessionId, attemptId);
+            return result.available ? result.body : undefined;
+          }
+        : undefined,
+    );
     await refreshSessionCatalog();
     callLifetime.signal.throwIfAborted();
     await enterVoiceBubble();

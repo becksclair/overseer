@@ -37,6 +37,7 @@ export type AnalysisModeTurnTimingObserver = {
 };
 
 export type AnalysisModeTurnDeps = {
+  logicalCallId?: string;
   model: OperatorModelSelection;
   locale?: VoiceLocale;
   timeZone?: string;
@@ -326,7 +327,12 @@ export class AnalysisModeCoordinator {
             commandId,
             ingestionPolicy: "exclude",
           },
-          { tools },
+          {
+            tools,
+            ...(deps.logicalCallId && {
+              usageCall: { voiceSessionId: sessionId, logicalCallId: deps.logicalCallId },
+            }),
+          },
         );
         if (dispatch.kind !== "accepted") {
           return {

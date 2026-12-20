@@ -5,6 +5,7 @@
  * type appears in its exports. The first driver is the ChatGPT subscription route over SSE.
  * WebSocket stays off until the live transport gate passes.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import {
   Agent,
   type AgentEvent,
@@ -162,7 +163,24 @@ export type BrainCompactionEvent = {
   reason: "threshold" | "overflow";
 };
 
+type UsageCall = OperatorDispatchContext["usageCall"];
+const usageCall = new AsyncLocalStorage<UsageCall>();
+
+// Pi populates usage.cost from its own rate table. Only an explicit provider fee is reported.
+function observeFee(options: SimpleStreamOptions, record: (usd: number) => void) {
+  const previous = options.onProviderStreamEvent;
+  options.onProviderStreamEvent = (event, model) => {
+    const data = event as { cost_usd?: unknown; usage?: { cost_usd?: unknown } } | null;
+    const usd = data?.usage?.cost_usd ?? data?.cost_usd;
+    if (typeof usd === "number" && Number.isFinite(usd) && usd >= 0) record(usd);
+    return previous?.(event, model);
+  };
+}
+
 export type BrainUsageEvent = {
+  usageCall?: UsageCall;
+  requestId?: string;
+  reportedCostUsd?: number;
   threadId: string;
   surface: BrainUsageSurface;
   provider: string;
@@ -1223,6 +1241,8 @@ class BrainOperator implements OperatorContract {
   #closing: Promise<void> | undefined;
   /** The command that admitted each user message, so the transcript records what it consumed. */
   readonly #commands = new WeakMap<AgentMessage, string>();
+  readonly #usageCalls = new WeakMap<AgentMessage, UsageCall>();
+  #reportedCostUsd?: number;
   /** 1-based sequence of each committed message in the thread's full raw history. */
   readonly #messageSequences = new WeakMap<AgentMessage, number>();
   #messageCount = 0;
@@ -1399,12 +1419,25 @@ class BrainOperator implements OperatorContract {
           ...deps.streamOptions,
           ...deps.budget?.request(m.maxTokens, options?.maxTokens),
         } as typeof options;
+        this.#reportedCostUsd = undefined;
+        if (streamOptions)
+          observeFee(streamOptions, (usd) => {
+            this.#reportedCostUsd = usd;
+          });
         if (this.#observation) {
           if (this.#desktopStart !== undefined)
             ctx = {
               ...ctx,
               messages: ctx.messages.filter((message) => !this.#abandonedDesktop.has(message)),
             };
+          this.#observation.onUsage = (answer) => {
+            this.#emitUsage(
+              answer,
+              usageSurfaceForThread(this.target.threadId),
+              this.#reportedCostUsd,
+            );
+            this.#reportedCostUsd = undefined;
+          };
           return this.#observation.stream(ctx, streamOptions);
         }
         if (deps.budget || !this.#compactionEnabled()) {
@@ -1466,9 +1499,12 @@ class BrainOperator implements OperatorContract {
       const epoch = this.#aborts;
       // Read now: a caller that reuses or changes the context later cannot change this dispatch.
       const { tools, effort, trustTier } = context ?? {};
+      const attribution =
+        context?.usageCall ??
+        (this.target.threadId.startsWith("subagent:") ? usageCall.getStore() : undefined);
       const skillOverride = context?.skillOverride ? { ...context.skillOverride } : undefined;
       result = this.#dispatching.then(() =>
-        this.#attempt(action, epoch, tools, effort, skillOverride, trustTier),
+        this.#attempt(action, epoch, tools, effort, skillOverride, trustTier, attribution),
       );
       this.#dispatching = result.catch(() => undefined);
     }
@@ -1614,6 +1650,7 @@ class BrainOperator implements OperatorContract {
     effort?: OperatorDispatchContext["effort"],
     skillOverride?: OperatorSkillExecutionOverride,
     dispatchTrustTier?: TrustTier,
+    attribution?: UsageCall,
   ): Promise<OperatorResult> {
     const { commandId } = action;
     if (this.#closed) return { kind: "rejected", commandId, reason: "brain thread is closed" };
@@ -1743,6 +1780,7 @@ class BrainOperator implements OperatorContract {
           return { kind: "rejected", commandId, reason: "the brain could not record the turn" };
         }
         this.#commands.set(message, commandId);
+        this.#usageCalls.set(message, attribution);
         if (eligible) this.#eligible.add(commandId);
         if (background) this.#background.add(commandId);
         const batch: Batch = {
@@ -1859,15 +1897,18 @@ class BrainOperator implements OperatorContract {
           ...messages,
         ]
       : messages;
-    void this.#agent.prompt(promptMessages).then(
-      () => this.#finish(),
-      (error: unknown) => {
-        tap?.note("brain.run_error", { error });
-        // Provider and transport errors can echo the request, so none of their text is reported.
-        this.#terminal = { kind: "failed", ...this.#ids(), message: "The brain run failed" };
-        return this.#finish();
-      },
-    );
+    const attribution = messages[0] && this.#usageCalls.get(messages[0]);
+    void usageCall
+      .run(attribution, () => this.#agent.prompt(promptMessages))
+      .then(
+        () => this.#finish(),
+        (error: unknown) => {
+          tap?.note("brain.run_error", { error });
+          // Provider and transport errors can echo the request, so none of their text is reported.
+          this.#terminal = { kind: "failed", ...this.#ids(), message: "The brain run failed" };
+          return this.#finish();
+        },
+      );
   }
 
   #logIgnoredOverride(key: string, detail: Record<string, unknown>): void {
@@ -2076,7 +2117,12 @@ class BrainOperator implements OperatorContract {
           ) {
             message.timestamp = this.#lastCompactedMs;
           }
-          this.#emitUsage(message, usageSurfaceForThread(this.target.threadId));
+          if (!observation)
+            this.#emitUsage(
+              message,
+              usageSurfaceForThread(this.target.threadId),
+              this.#reportedCostUsd,
+            );
         }
         // Every message is kept, aborted ones included; only finalized text is offered for capture.
         // Pi awaits this before it sends a user turn, and a throw fails the run before anything is
@@ -2198,11 +2244,18 @@ class BrainOperator implements OperatorContract {
     }
   }
 
-  #emitUsage(message: AssistantMessage, surface: BrainUsageSurface): void {
+  #emitUsage(
+    message: AssistantMessage,
+    surface: BrainUsageSurface,
+    reportedCostUsd?: number,
+  ): void {
     const sink = this.#deps.onUsage;
     if (!sink) return;
     const usage = message.usage;
     const event: BrainUsageEvent = {
+      usageCall: usageCall.getStore(),
+      requestId: message.responseId || crypto.randomUUID(),
+      reportedCostUsd,
       threadId: this.target.threadId,
       surface,
       provider: message.provider || this.#deps.model.provider,
@@ -2371,6 +2424,10 @@ class BrainOperator implements OperatorContract {
         ...(this.#deps.streamOptions as Partial<SimpleStreamOptions>),
         ...(signal && { signal }),
       };
+      let fee: number | undefined;
+      observeFee(summaryOptions, (usd) => {
+        fee = usd;
+      });
       const stream = this.#deps.models.streamSimple(
         this.#deps.model,
         summaryContext,
@@ -2380,7 +2437,7 @@ class BrainOperator implements OperatorContract {
       if (this.#deps.model.provider === FOREGROUND_PROVIDER) {
         separateFireworksAnswer(reply);
       }
-      this.#emitUsage(reply, "compaction");
+      this.#emitUsage(reply, "compaction", fee);
       if (reply.stopReason !== "error" && reply.stopReason !== "aborted") {
         const text = textOf(reply).trim();
         if (text) return text;

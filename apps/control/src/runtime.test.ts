@@ -2939,12 +2939,20 @@ describe("operator runtime", () => {
     try {
       const epoch = await control("start", callId);
       expect((await call("POST", epoch, callId)).status).toBe(200);
-      expect(await (await call("DELETE", epoch, callId)).json()).toEqual({ closed: true });
+      const ended = await (await call("DELETE", epoch, callId)).json();
+      expect(ended).toMatchObject({
+        closed: true,
+        rollup: {
+          logicalCallId: callId,
+          voice: { providerSessionCount: 1 },
+          costBasis: { missing: 1 },
+        },
+      });
       const resumed = await control("resume", callId);
       expect(resumed).toBeGreaterThan(epoch);
       const retry = await call("DELETE", epoch, callId);
       expect(retry.status).toBe(200);
-      expect(await retry.json()).toEqual({ closed: false });
+      expect(await retry.json()).toEqual({ closed: false, rollup: ended.rollup });
       expect((await call("POST", resumed, callId)).ok).toBeFalse();
       expect((await call("DELETE", resumed + 1, callId)).ok).toBeFalse();
       expect(gateway.closedCalls).toEqual(["voice-1"]);
@@ -14246,6 +14254,10 @@ describe("queueing work while T3 is down", () => {
       await Bun.sleep(50);
       expect(voice.operator.actions).toEqual([]);
 
+      const current = await fetch(
+        `http://127.0.0.1:${voice.runtime.port}/v1/sessions/voice-1/usage?callId=rtc_voice_1`,
+      );
+      expect(await current.json()).toMatchObject({ costBasis: { missing: 2 } });
       // T3 returns while overseerd keeps running.
       voice.operator.available = true;
       await until(() => voice.prompts().length === 1);

@@ -452,11 +452,16 @@ async function startDaemon(
   await mkdir(dirname(ledgerPath), { recursive: true, mode: 0o700 });
   const ledger = new Ledger(ledgerPath);
   recordBrainUsage = (event) => {
-    const voiceSessionId = resolveUsageVoiceSessionId(
-      event.threadId,
-      (agentId) => ledger.subagents.get(agentId)?.voiceSessionId,
-    );
+    const voiceSessionId =
+      event.usageCall?.voiceSessionId ??
+      resolveUsageVoiceSessionId(
+        event.threadId,
+        (agentId) => ledger.subagents.get(agentId)?.voiceSessionId,
+      );
     ledger.usage.recordLlmUsage({
+      logicalCallId: event.usageCall?.logicalCallId,
+      requestId: event.requestId,
+      reportedCostUsd: event.reportedCostUsd,
       voiceSessionId,
       threadId: event.threadId,
       surface: event.surface,
@@ -476,7 +481,7 @@ async function startDaemon(
       createdAt: event.timestamp,
     });
     if (voiceSessionId) {
-      voice?.broadcastCallCostUpdated(voiceSessionId, ledger.usage.callRollup(voiceSessionId));
+      voice?.broadcastCallCostUpdated(voiceSessionId, event.usageCall?.logicalCallId);
     }
   };
   const localDesktop = macAppOwned && desktopInstance && listener.hostname === "127.0.0.1";
@@ -1040,7 +1045,10 @@ async function startDaemon(
           model: OPENAI_LIVE_MODEL,
           videoActiveSeconds,
         });
-        voice?.broadcastCallCostUpdated(sessionId, ledger.usage.callRollup(sessionId));
+        voice?.broadcastCallCostUpdated(
+          sessionId,
+          ledger.usage.logicalCallForLeg(sessionId, providerSessionId),
+        );
       } catch (error) {
         console.error("Voice video usage could not be recorded", errorMessage(error));
       }
@@ -1120,6 +1128,7 @@ async function startDaemon(
       seconds,
       activeSeconds,
       pausedSeconds,
+      reportedCostUsd,
       contextRatio,
     }) {
       note("call.usage", { session, seconds, activeSeconds, pausedSeconds, contextRatio });
@@ -1129,6 +1138,7 @@ async function startDaemon(
       if (
         typeof seconds === "number" ||
         typeof activeSeconds === "number" ||
+        typeof reportedCostUsd === "number" ||
         typeof pausedSeconds === "number"
       ) {
         try {
@@ -1139,8 +1149,12 @@ async function startDaemon(
             seconds,
             activeSeconds,
             pausedSeconds,
+            reportedCostUsd,
           });
-          voice?.broadcastCallCostUpdated(session, ledger.usage.callRollup(session));
+          voice?.broadcastCallCostUpdated(
+            session,
+            ledger.usage.logicalCallForLeg(session, providerSessionId),
+          );
         } catch (error) {
           console.error("Voice usage could not be recorded", errorMessage(error));
         }

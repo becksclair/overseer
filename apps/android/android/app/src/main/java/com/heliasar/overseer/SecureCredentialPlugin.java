@@ -1428,6 +1428,12 @@ public class SecureCredentialPlugin extends Plugin {
 
     @PluginMethod
     public void getUsage(PluginCall call) {
+        String sessionId = call.getString("sessionId");
+        String callId = call.getString("callId");
+        if (sessionId != null && callId != null) {
+            runPluginHttp(call, "/v1/sessions/" + encodePathComponent(sessionId) + "/usage?callId=" + encodePathComponent(callId), "GET", null);
+            return;
+        }
         String month = call.getString("month");
         if (month != null && !month.isEmpty()) {
             if (!month.matches("^\\d{4}-(0[1-9]|1[0-2])$")) {

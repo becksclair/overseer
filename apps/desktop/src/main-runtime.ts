@@ -2578,6 +2578,13 @@ ipcMain.handle("plugins-open-auth-url", (event, value) => {
   }
   return shell.openExternal(value);
 });
+ipcMain.handle("usage-call", (_event, sessionId, callId) => {
+  if (typeof sessionId !== "string" || !sessionId || typeof callId !== "string" || !callId)
+    return { available: false, reason: "Invalid call identity." };
+  return controlHttpRequest(
+    `/v1/sessions/${encodeURIComponent(sessionId)}/usage?callId=${encodeURIComponent(callId)}`,
+  );
+});
 ipcMain.handle("usage-monthly", (_event, month) => {
   if (month !== undefined) {
     if (typeof month !== "string" || !/^\d{4}-(0[1-9]|1[0-2])$/u.test(month))

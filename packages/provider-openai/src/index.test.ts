@@ -839,7 +839,7 @@ describe("OpenAiLiveGateway", () => {
     expect(live.gateway.enqueueIdleNudge(notification)).toBeFalse();
     live.push({
       type: "session.usage.updated",
-      usage: { seconds: 31, active_seconds: 18, paused_seconds: 13 },
+      usage: { seconds: 31, active_seconds: 18, paused_seconds: 13, cost_usd: 0.023 },
     });
     live.push({ type: "session.resumed", event_id: "wake-1" });
     live.push(pause); // delayed sideband replay
@@ -849,7 +849,7 @@ describe("OpenAiLiveGateway", () => {
       { ...recipient, eventId: "wake-1", standby: false },
     ]);
     expect(live.usage).toEqual([
-      { ...recipient, seconds: 31, activeSeconds: 18, pausedSeconds: 13 },
+      { ...recipient, seconds: 31, activeSeconds: 18, pausedSeconds: 13, reportedCostUsd: 0.023 },
     ]);
     expect(live.turns).toEqual([]);
     expect(live.calls).toEqual([]);
@@ -1454,7 +1454,7 @@ describe("OpenAiLiveGateway", () => {
     const usage = (ratio: number) =>
       live.push({
         type: "session.usage.updated",
-        usage: { seconds: 60 },
+        usage: { seconds: 60, active_seconds: 45, paused_seconds: 15, cost_usd: 0.0425 },
         context_window: { usage_ratio: ratio },
       });
     usage(0.6);
@@ -1462,6 +1462,12 @@ describe("OpenAiLiveGateway", () => {
     expect(live.appends("instructions")).toHaveLength(0);
     usage(0.92);
     usage(0.31);
+    expect(live.usage.at(-1)).toMatchObject({
+      activeSeconds: 45,
+      pausedSeconds: 15,
+      reportedCostUsd: 0.0425,
+      contextRatio: 0.31,
+    });
     const [reseed] = live.appends("instructions");
     expect(reseed?.delegation_id).toBeNull();
     expect(reseed?.content).toContain("just compacted");

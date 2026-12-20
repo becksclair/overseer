@@ -287,7 +287,10 @@ describe("Control daemon Instant Connect wiring", () => {
           expect((await end({ ...warm, desktopAttemptId: crypto.randomUUID() })).ok).toBe(false);
           expect((await end({ ...warm, providerSessionId: "unrelated" })).ok).toBe(false);
           expect(closed).toBe(0);
-          expect(await (await end(warm)).json()).toEqual({ closed: true });
+          expect(await (await end(warm)).json()).toMatchObject({
+            closed: true,
+            rollup: { logicalCallId: desktopAttemptId, costBasis: { missing: 1 } },
+          });
           expect(closed).toBe(1);
           return;
         }
@@ -314,7 +317,25 @@ describe("Control daemon Instant Connect wiring", () => {
       expect((await end({ desktopAttemptId: crypto.randomUUID() })).ok).toBe(false);
       if (mode === "replacement") expect((await end(warm)).ok).toBe(false);
       expect(closed).toBe(0);
-      expect(await (await end()).json()).toEqual({ closed: true });
+      ledger.usage.upsertVoiceUsage({
+        voiceSessionId: sessionId,
+        providerSessionId: "direct_leg",
+        activeSeconds: 60,
+      });
+      if (mode === "replacement")
+        ledger.usage.upsertVoiceUsage({
+          voiceSessionId: sessionId,
+          providerSessionId: "warm_leg",
+          pausedSeconds: 30,
+        });
+      expect(await (await end()).json()).toMatchObject({
+        closed: true,
+        rollup: {
+          logicalCallId: desktopAttemptId,
+          totalCostUsd: mode === "replacement" ? 0.06 : 0.05,
+          voice: { providerSessionCount: mode === "replacement" ? 2 : 1 },
+        },
+      });
       if (mode === "rate limited callback") {
         const callback = crypto.randomUUID();
         const refused = await post("calls", {

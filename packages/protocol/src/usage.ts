@@ -11,7 +11,14 @@ export const usageSurfaceSchema = z.enum([
   "ephemeral",
 ]);
 
+const costBasisSchema = z.object({
+  reported: z.number().int().nonnegative(),
+  estimated: z.number().int().nonnegative(),
+  missing: z.number().int().nonnegative(),
+});
+
 export const surfaceUsageSummarySchema = z.object({
+  costBasis: costBasisSchema.optional(),
   costUsd: z.number(),
   calls: z.number(),
   inputTokens: z.number(),
@@ -30,6 +37,7 @@ export const providerModelUsageSummarySchema = z.object({
   provider: z.string(),
   model: z.string(),
   billingMode: billingModeSchema,
+  costBasis: costBasisSchema.optional(),
   calls: z.number(),
   inputTokens: z.number(),
   cachedInputTokens: z.number(),
@@ -40,7 +48,9 @@ export const providerModelUsageSummarySchema = z.object({
 
 export const callUsageRollupSchema = z.object({
   voiceSessionId: z.string(),
+  logicalCallId: z.string().optional(),
   totalCostUsd: z.number(),
+  costBasis: costBasisSchema.optional(),
   voiceCostUsd: z.number(),
   llmCostUsd: z.number(),
   voice: z.object({
@@ -63,6 +73,7 @@ export const monthlyUsageRollupSchema = z.object({
   month: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/),
   pricingVersion: z.string(),
   totalCostUsd: z.number(),
+  costBasis: costBasisSchema.optional(),
   apiCostUsd: z.number(),
   voiceCostUsd: z.number(),
   llmCostUsd: z.number(),
