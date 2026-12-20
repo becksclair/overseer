@@ -106,8 +106,8 @@ describe("desktop T3 Chat theme", () => {
     expect(ambientCss).toMatch(/#orb-host\s*\{[^}]*width:\s*260px;[^}]*height:\s*260px;/s);
     expect(ambientCss).toMatch(/#orb-host\s*\{[^}]*justify-self:\s*center;/s);
     expect(ambientCss).not.toContain("--voice-orb-size: clamp(");
-    expect(ambientCss).not.toContain("min-width: 560px");
-    expect(ambientCss).not.toContain("min-width: 760px");
+    // A media query can adapt to wide windows without imposing a minimum width.
+    expect(ambientCss).not.toMatch(/[{;]\s*min-width\s*:\s*(?:560|760)px\b/i);
     expect(ambientCss).not.toContain("--voice-orb-size: 112px");
   });
 

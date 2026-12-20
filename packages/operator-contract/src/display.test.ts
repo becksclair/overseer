@@ -43,3 +43,10 @@ test("visual finals keep the narrative and omit code, tables and media destinati
     "is the intro; the build passed.",
   );
 });
+
+test("Apparition scene references remain silent in spoken replies", () => {
+  const marker = "[[apparition:" + crypto.randomUUID() + "]]";
+  expect(spokenRichReply("Your picks. " + marker + " " + marker)).toBe("Your picks.");
+  expect(spokenRichReply(marker)).toBe("The result is in the chat.");
+  expect(spokenRichReply("[[apparition:unknown]]")).toBeUndefined();
+});

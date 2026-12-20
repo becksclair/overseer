@@ -37,6 +37,10 @@ export interface GithubPreview {
 }
 
 export interface ChatTimelineOptions {
+  apparition?: (
+    input: import("@overseer/protocol").ApparitionRequest,
+    signal?: AbortSignal,
+  ) => Promise<unknown>;
   githubPreview?: (href: string) => Promise<GithubPreview | null>;
   resolveAssetUrl?: (id: string) => string;
   downloadAsset?: (asset: ChatAsset) => void;

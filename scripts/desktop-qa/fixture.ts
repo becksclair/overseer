@@ -1,5 +1,6 @@
 import { FIREWORKS_BRAIN_MODEL } from "../../packages/operator-contract/src/index";
 import { FIREWORKS_PROVIDER } from "../../packages/brain-operator/src/index";
+import { SessionPlanStore } from "../../apps/control/src/session-plan-store";
 import { Ledger } from "../../apps/control/src/ledger";
 import { brainCapabilitiesFor } from "../../apps/control/src/operator-drivers";
 import { createControlService } from "../../apps/control/src/service";
@@ -10,6 +11,17 @@ const [database, marker] = process.argv.slice(2);
 const token = process.env.OVERSEER_CONTROL_TOKEN;
 if (!database || !marker || !token) throw new Error("Missing QA ledger, marker or fixture token");
 const ledger = new Ledger(database);
+const apparition = process.argv.includes("--apparition");
+const sceneId = crypto.randomUUID();
+let revision = 1;
+let selected: string | undefined;
+const outcome = (data: unknown, isError = false) => ({
+  trust: "untrusted" as const,
+  data,
+  text: "",
+  isError,
+  durationMs: 1,
+});
 const permissions = process.argv.includes("--permissions");
 // Chat attachments are supported only on T3 generations; other QA modes keep the Brain default.
 if (process.argv.includes("--attachments")) ledger.operatorDriver = "t3";
@@ -42,8 +54,31 @@ if (codingWorkers) await codingWorkers.start();
 if (process.argv.includes("--glass")) {
   for (let i = 0; i < 24; i++) ledger.startSessionConnection(`history-${i}`, "openai", "desktop");
 }
-ledger.startSessionConnection(marker, "openai", "desktop");
-if (process.argv.includes("--phone-inbox")) {
+const epoch = ledger.startSessionConnection(marker, "openai", "desktop");
+if (apparition) {
+  new SessionPlanStore(ledger.database).replacePlan({
+    voiceSessionId: marker,
+    threadGeneration: ledger.operatorGeneration(marker)?.threadGeneration ?? 1,
+    expectedRevision: 0,
+    updatedBy: "user",
+    items: Array.from({ length: 10 }, (_, i) => ({
+      id: "check-" + i,
+      text: "Prepare item " + (i + 1),
+      status: "pending" as const,
+    })),
+  });
+  ledger.appendEvent(marker, epoch, {
+    eventId: crypto.randomUUID(),
+    source: "operator",
+    ingestionPolicy: "eligible",
+    type: "AssistantTurnFinal",
+    payload: {
+      turnId: crypto.randomUUID(),
+      text: `Here are your picks for tonight.\n\n[[apparition:${sceneId}]]`,
+    },
+  });
+}
+if (apparition || process.argv.includes("--phone-inbox")) {
   const createdAt = new Date().toISOString();
   const errandId = "qa-repair-errand";
   ledger.phoneErrands.createErrand({
@@ -100,6 +135,69 @@ const service = createControlService({
   ledger,
   brainCapabilities: () => brainCapabilitiesFor(FIREWORKS_PROVIDER, FIREWORKS_BRAIN_MODEL),
   codingWorkers,
+  apparition: apparition
+    ? {
+        async callReadOnlyTool(_, name, input) {
+          const args = input as { id: string; revision?: number };
+          if (name !== "scene_state" || args.id !== sceneId) throw new Error("Unexpected read");
+          console.log(JSON.stringify({ read: args.revision ?? "full" }));
+          if (args.revision === revision) return outcome({ unchanged: true });
+          return outcome({
+            id: sceneId,
+            revision,
+            presented: false,
+            title: "Tonight",
+            body: "Choose a film.",
+            scene: {
+              layout: "fan",
+              position: "center",
+              motion: "deal",
+              selected,
+              items: [
+                {
+                  id: "one",
+                  title: "First light",
+                  subtitle: "Drama",
+                  image:
+                    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPQiFoAAAHQASMcErYsAAAAAElFTkSuQmCC",
+                },
+                {
+                  id: "two",
+                  title: "After hours",
+                  subtitle: "Comedy",
+                  detail: "A midnight adventure.",
+                  actions: [{ id: "play", label: "Play" }],
+                },
+                { id: "three", title: "Orbits", subtitle: "Sci-fi" },
+              ],
+            },
+          });
+        },
+        async callTool({ plugin, server }, name, input, options) {
+          const args = input as Record<string, unknown>;
+          if (name !== "interact" || args.id !== sceneId || args.revision !== revision)
+            throw new Error("Unexpected interaction");
+          const allowed = await options?.authorize?.({
+            plugin,
+            server,
+            tool: { name, inputSchema: {}, annotations: { destructiveHint: false } },
+            arguments: args,
+            permissionTier: "ask",
+            decision: "require_approval",
+            signal: options.signal,
+          });
+          if (!allowed) throw new Error("Denied");
+          revision++;
+          if (revision === 2) {
+            selected = "three";
+            return outcome({}, true);
+          }
+          if (args.type !== "select" || args.itemId !== "two") throw new Error("Unexpected action");
+          selected = "two";
+          return outcome({});
+        },
+      }
+    : undefined,
   activeToolDispatch: () => active,
   draftTransport: permissions
     ? {

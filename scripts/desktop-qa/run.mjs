@@ -19,6 +19,7 @@ const interactive = process.argv.includes("--interactive");
 const attachments = process.argv.includes("--attachments");
 const phoneInbox = process.argv.includes("--phone-inbox");
 const look = process.argv.includes("--look");
+const apparition = process.argv.includes("--apparition");
 const permissions = process.argv.includes("--permissions");
 const glass = process.argv.includes("--glass");
 const camera = process.argv.includes("--camera");
@@ -34,6 +35,7 @@ const fixture = spawn(
   [
     join(home, "sessions.sqlite"),
     marker,
+    ...(apparition ? ["--apparition"] : []),
     ...(permissions ? ["--permissions"] : []),
     ...(glass ? ["--glass"] : []),
     ...(attachments ? ["--attachments"] : []),
@@ -105,6 +107,21 @@ async function selectQaSession(page, click = false) {
 }
 
 const press = (region, name) => region.getByRole("button", { name, exact: true }).click();
+
+async function assertExposed(target) {
+  // A locator click can scroll or retry around an obstruction.
+  const exposed = await target.evaluate((node) => {
+    const { left, top, width, height } = node.getBoundingClientRect();
+    for (const x of [0.1, 0.5, 0.9]) {
+      for (const y of [0.1, 0.5, 0.9]) {
+        if (!node.contains(document.elementFromPoint(left + width * x, top + height * y)))
+          return false;
+      }
+    }
+    return true;
+  });
+  assert(exposed, `${target} obstructed`);
+}
 
 // Real renderer, control socket and permission gate. Only the worker and delivery sink are local doubles.
 async function proveApprovals(page, lines) {
@@ -694,7 +711,125 @@ try {
   await browse.click();
   const card = page.locator(`[role="option"][data-session-id="${marker}"]`);
   await card.waitFor({ state: "visible" });
-  if (permissions) {
+  if (apparition) {
+    await mkdir("test-results", { recursive: true });
+    const reads = [];
+    lines.on("line", (entry) => reads.push(JSON.parse(entry).read));
+    await selectQaSession(page);
+    if ((await page.locator("#chat-drawer").getAttribute("data-open")) !== "true")
+      await page.locator("#chat-drawer-toggle").click();
+    const scene = page.getByRole("group", { name: "Apparition" });
+    const second = scene.getByRole("button", { name: /After hours/ });
+    const approval = page.getByRole("region", { name: "Confirm plugin action" });
+    await second.waitFor({ timeout: 8000 });
+    await delay(2300);
+    assert.deepEqual(reads.slice(0, 2), ["full", 1]);
+    assert(await scene.locator("img").evaluate((image) => image.naturalWidth > 0));
+    assert(!(await page.locator("#timeline").innerText()).includes("data:image/"));
+    assert.equal(await approval.count(), 0);
+    await second.click();
+    await press(approval, "Allow once");
+    await scene.getByRole("button", { name: /Orbits/, pressed: true }).waitFor();
+    assert.equal(reads.at(-1), "full");
+    await second.click();
+    await press(approval, "Allow once");
+    await scene.getByText("A midnight adventure.").waitFor();
+    const closeScene = scene.getByRole("button", { name: "Close scene" });
+    const win = await app.browserWindow(page);
+    const timeline = page.locator("#timeline");
+    for (const [width, height] of [
+      [520, 720],
+      [420, 600],
+    ]) {
+      await win.evaluate((window, size) => window.setSize(...size), [width, height]);
+      await page.waitForFunction(
+        ([w, h]) => innerWidth === w && innerHeight === h,
+        [width, height],
+      );
+      await assertExposed(closeScene);
+      await timeline.evaluate((node) => (node.scrollTop = 0));
+      await page.screenshot({ path: `test-results/apparition-${width}.png` });
+      for (const target of [
+        page.getByText("Here are your picks for tonight.", { exact: true }),
+        scene.getByText("Tonight", { exact: true }),
+        closeScene,
+        page.getByRole("button", { name: "Expand plan" }),
+        page.locator(".phone-inbox-drawer__trigger"),
+      ]) {
+        await assertExposed(target);
+      }
+    }
+    const inbox = page.locator(".phone-inbox-drawer__trigger");
+    await inbox.locator(".phone-inbox-drawer__badge").waitFor();
+    await inbox.locator(".phone-inbox-drawer__pending-dot").waitFor();
+    await win.evaluate((window) => window.webContents.setZoomFactor(2));
+    await page.waitForFunction(() => innerWidth === 210);
+    await assertExposed(inbox);
+    await assertExposed(page.getByRole("button", { name: "Expand plan" }));
+    await writeFile(
+      "test-results/apparition-zoom.png",
+      await win.evaluate(async (window) => (await window.webContents.capturePage()).toPNG()),
+    );
+    await win.evaluate((window) => {
+      window.webContents.setZoomFactor(1);
+      window.setSize(900, 600);
+    });
+    await page.waitForFunction(() => innerWidth === 900 && innerHeight === 600);
+    await timeline.evaluate((node) => (node.scrollTop = 0));
+    await press(page, "Expand plan");
+    await assertExposed(page.getByRole("button", { name: "Collapse plan" }));
+    await assertExposed(page.getByText("Here are your picks for tonight.", { exact: true }));
+    await assertExposed(closeScene);
+    await page.locator(".plan-checklist__item").nth(9).waitFor({ state: "attached" });
+    const draft = page.locator("#task-input");
+    await draft.fill("One line\nAnother line");
+    const plan = await page.locator(".plan-checklist").boundingBox();
+    const composer = await page.locator(".composer").boundingBox();
+    assert(plan.y + plan.height <= composer.y, "Expanded plan overlaps composer");
+    await page.locator("#send-task").click({ trial: true });
+    await assertExposed(draft);
+    await assertExposed(page.getByRole("textbox", { name: "New plan item" }));
+    await page.screenshot({ path: "test-results/apparition-wide.png" });
+    await draft.fill("");
+    await press(page, "Collapse plan");
+    await win.evaluate((window) => window.setSize(420, 600));
+    await page.waitForFunction(() => innerWidth === 420 && innerHeight === 600);
+    // Crossing the narrow breakpoint animates the drawer from 72vh to 78vh.
+    await page.locator("#chat-drawer").evaluate(async (drawer) => {
+      await Promise.all(drawer.getAnimations().map((animation) => animation.finished));
+    });
+    await timeline.evaluate((node) => (node.scrollTop = node.scrollHeight));
+    await assertExposed(scene.getByRole("button", { name: "Play" }));
+    await assertExposed(closeScene);
+    for (const theme of ["light", "dark"]) {
+      await useTheme(page, theme);
+      await delay(350);
+      assert(await scene.evaluate((node) => node.scrollWidth <= node.clientWidth + 1));
+      await page.screenshot({ path: `test-results/apparition-${theme}.png` });
+    }
+    await press(scene, "Play");
+    await approval.waitFor();
+    assert.match(await approval.innerText(), /"actionId":"play"/);
+    await press(approval, "Deny");
+    await scene.getByText(/Interaction unconfirmed/).waitFor();
+    await page.locator("#chat-drawer-toggle").click();
+    await delay(400);
+    const paused = reads.length;
+    await delay(2250);
+    assert.equal(reads.length, paused);
+    await page.locator("#chat-drawer-toggle").click();
+    await scene.getByText("A midnight adventure.").waitFor();
+    await press(scene, "Play");
+    await approval.waitFor();
+    await press(scene, "Close scene");
+    await approval.waitFor({ state: "hidden", timeout: 5000 });
+    await scene.waitFor({ state: "detached" });
+    const closed = reads.length;
+    await delay(2250);
+    assert.equal(reads.length, closed);
+    await writeFile("test-results/apparition.json", JSON.stringify({ reads, paused, closed }));
+    await closeApp();
+  } else if (permissions) {
     await mkdir("test-results", { recursive: true });
     await selectQaSession(page);
     await proveApprovals(page, lines);
