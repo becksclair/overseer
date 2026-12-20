@@ -79,7 +79,8 @@ final class AssistantVoice {
     }
 
     private static void startOnMain(Context app, String ticket, Consumer<String> status) {
-        if (!AssistantScreenPlugin.state.claimLaunch(ticket, SystemClock.elapsedRealtime())) {
+        if (android.os.Build.VERSION.SDK_INT < 31 ||
+                !AssistantScreenPlugin.state.claimLaunch(ticket, SystemClock.elapsedRealtime())) {
             status.accept("Invoke Overseer again to start voice.");
             return;
         }

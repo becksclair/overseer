@@ -87,6 +87,7 @@ final class AssistantScreenText {
     }
 
     private static boolean sensitive(ViewNode node) {
+        if (android.os.Build.VERSION.SDK_INT < 26) return true;
         if (node.getInputType() != 0 || node.getAutofillType() != View.AUTOFILL_TYPE_NONE
                 || node.getAutofillHints() != null || sensitiveLabel(node.getIdEntry())
                 || sensitiveLabel(node.getHint()) || sensitiveLabel(node.getClassName())) return true;

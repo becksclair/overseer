@@ -83,7 +83,7 @@ final class OverseerVoiceInteractionSession extends VoiceInteractionSession {
     }
 
     @Override public void onHandleAssist(AssistState data) {
-        if (!waiting || !data.isFocused()) return;
+        if (Build.VERSION.SDK_INT < 31 || !waiting || !data.isFocused()) return;
         waiting = false;
         try {
             if (!AssistantScreenPlugin.state.expectsCapture(ticket, SystemClock.elapsedRealtime())
