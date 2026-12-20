@@ -53,8 +53,20 @@ if (codingWorkers) await codingWorkers.start();
 if (process.argv.includes("--glass")) {
   for (let i = 0; i < 24; i++) ledger.startSessionConnection(`history-${i}`, "openai", "desktop");
 }
-ledger.startSessionConnection(marker, "openai", "desktop");
-if (process.argv.includes("--phone-inbox")) {
+const epoch = ledger.startSessionConnection(marker, "openai", "desktop");
+if (apparition) {
+  ledger.appendEvent(marker, epoch, {
+    eventId: crypto.randomUUID(),
+    source: "operator",
+    ingestionPolicy: "eligible",
+    type: "AssistantTurnFinal",
+    payload: {
+      turnId: crypto.randomUUID(),
+      text: `Here are your picks for tonight.\n\n[[apparition:${sceneId}]]`,
+    },
+  });
+}
+if (apparition || process.argv.includes("--phone-inbox")) {
   const createdAt = new Date().toISOString();
   const errandId = "qa-repair-errand";
   ledger.phoneErrands.createErrand({
@@ -226,20 +238,6 @@ const service = createControlService({
             type: "TaskAccepted",
             payload: { title: command.payload.instruction.slice(0, 120) },
           },
-          ...(apparition
-            ? [
-                {
-                  eventId: `answer:${command.commandId}`,
-                  source: "operator" as const,
-                  ingestionPolicy: "eligible" as const,
-                  type: "AssistantTurnFinal" as const,
-                  payload: {
-                    turnId: command.commandId,
-                    text: `Here are your picks.\n\n[[apparition:${sceneId}]]`,
-                  },
-                },
-              ]
-            : []),
         ]
       : [],
   authenticate: (request) => request.headers.get("authorization") === `Bearer ${token}`,

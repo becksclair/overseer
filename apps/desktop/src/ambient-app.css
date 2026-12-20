@@ -511,6 +511,35 @@ select {
 .chat-drawer__content > .composer {
   grid-area: 1 / 1;
 }
+.chat-drawer[data-open="true"] .conversation {
+  margin-top: 3rem;
+}
+.chat-drawer .plan-checklist:not([data-collapsed]) {
+  margin-top: 3rem;
+}
+.chat-drawer .plan-checklist[data-collapsed] {
+  max-width: calc(100% - 12rem);
+  padding-block: 0.35rem;
+}
+.chat-drawer .plan-checklist[data-collapsed] .plan-checklist__heading {
+  flex-direction: row;
+  align-items: center;
+  gap: 0.5rem;
+}
+@media (min-width: 760px) {
+  .chat-drawer:has(.plan-checklist:not([data-collapsed])) .conversation {
+    margin-right: max(0px, 25rem - (100vw - 100%) / 2);
+  }
+}
+@media (max-width: 384px) {
+  .chat-drawer .plan-checklist[data-collapsed] {
+    margin-top: 3rem;
+    max-width: 100%;
+  }
+  .chat-drawer[data-open="true"] .conversation {
+    margin-top: 6rem;
+  }
+}
 .chat-drawer:not([data-dragging]) .conversation[aria-hidden="true"] {
   visibility: hidden;
   pointer-events: none;
