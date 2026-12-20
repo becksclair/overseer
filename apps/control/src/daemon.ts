@@ -1565,6 +1565,12 @@ async function startDaemon(
         },
       };
     },
+    ownerWeb: () =>
+      createPublicWebVerifyBinding({
+        ownerResearch: true,
+        braveSearchApiKey: process.env.BRAVE_SEARCH_API_KEY,
+        ownerPhoneNumbers: ledger.phoneLineSettings().ownerPhoneNumbers,
+      }),
     // Security invariant (PR #264): NEVER pass PhoneLinePassphraseStore into public-web-verify!
     // Cached per active phone call (`callId`) so the 8-lookup-per-call cap holds across turns.
     publicWebVerify: (sessionId) => {

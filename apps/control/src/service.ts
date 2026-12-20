@@ -1,3 +1,4 @@
+import { PUBLIC_WEB_TOOL_NAMES } from "./public-web-verify.ts";
 import { isCoordinates } from "./phone-places.ts";
 import { voicePlaces, resolveArea, voicePlaceChoices } from "./voice-places.ts";
 import { assistantSceneRequest, sceneHostTool, type VoiceScenes } from "./voice-scenes.ts";
@@ -668,6 +669,8 @@ export type ControlServiceOptions = {
   stateDirectory?: string;
   /** Called when 1Password settings or credentials change so active secret-backed transports can reset. */
   onOnePasswordSettingsChanged?: () => void | Promise<void>;
+  /** A fresh reader per direct owner request, including all its continuations. */
+  ownerWeb?: () => OperatorToolBinding;
   /** Optional unprivileged public-web verification tools for `external_phone` calls. */
   publicWebVerify?: OperatorToolBinding | ((sessionId: string) => OperatorToolBinding | undefined);
   /** Safe scrubbed Personal Reference reader (Track 1D) for `external_public` phone calls. */
@@ -6786,6 +6789,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           (onePasswordToolNames as readonly string[]).includes(name) ||
           (nodeReplToolNames as readonly string[]).includes(name) ||
           name === TOOL_SEARCH_TOOL_NAME ||
+          PUBLIC_WEB_TOOL_NAMES.some((webName) => webName === name) ||
           name === draftMessageToolName ||
           name === pauseReminderTool.name ||
           name === createReminderTool.name ||
@@ -6966,6 +6970,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   : { trustTier: initialTrustTier }),
             })
           : undefined;
+      const ownerWeb =
+        !lookup &&
+        !ephemeralReplay &&
+        !phoneCallSession &&
+        initialTrustTier === "owner" &&
+        (trigger === "user" || allowVoicePlugins)
+          ? options.ownerWeb?.()
+          : undefined;
       const ownerVisuals =
         !!options.apparition &&
         !lookup &&
@@ -7000,6 +7012,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...(moveTool ? [moveTool] : []),
           ...(weather ? [getCallWeather] : []),
           ...(sceneHost?.phoneActive() ? [sceneHostTool] : []),
+          ...(ownerWeb?.tools ?? []),
           ...(ownerVisuals ? [voicePlaces] : []),
           ...(memory?.tools ?? []),
           ...desktopBrainTools.flatMap((group) => group?.tools ?? []),
@@ -7016,6 +7029,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
         async invoke(name, args, call) {
           if (call.signal?.aborted || !isCurrentRun() || !sameOwner()) return denied;
           if (!(await admissionAccepted) || call.signal?.aborted || !isCurrentRun()) return denied;
+          if (ownerWeb?.tools.some((tool) => tool.name === name)) {
+            if (!isOwnerCurrent()) return denied;
+            const result = await ownerWeb.invoke(name, args, call);
+            if (call.signal?.aborted || !isOwnerCurrent()) return denied;
+            if (isUntrustedToolResult(result)) turnTainted = true;
+            return result;
+          }
           if (name === voicePlaces.name) {
             const input = voicePlaces.inputSchema.safeParse(args);
             if (!input.success || !ownerVisuals || !isOwnerCurrent()) return denied;

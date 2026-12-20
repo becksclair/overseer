@@ -1424,3 +1424,129 @@ test("createBoundedResponseStream stays paused on real Node streams and destroys
   prematureEmitter.emit("close");
   await expect(prematureStream.getReader().read()).rejects.toThrow(/prematurely/i);
 });
+
+test("owner reader preserves links and pages through a single pinned snapshot", async () => {
+  const url = "https://restaurant.example/branch/";
+  const html =
+    '<a href="../menu.pdf#menu">Ver <strong>carta</strong></a><script>hidden</script><a href="javascript:alert(1)">More</a><p>🍴Berenjena</p>';
+  let requests = 0;
+  const reader = createPublicWebVerifyBinding({
+    ownerResearch: true,
+    maxLookupsPerCall: 1,
+    maxExtractedTextBytes: 17,
+    dnsLookup: publicDns(),
+    fetch: (async (_url) => {
+      requests++;
+      return new Response(html, { headers: { "content-type": "text/html" } });
+    }) as typeof fetch,
+  });
+  const read = (offset?: number) => reader.invoke("public_web_fetch", { url, offset }, call);
+  expect(await read(5)).toMatchObject({ kind: "denied" });
+  let result = (await read()) as { data: { text: string; nextOffset?: number } };
+  let text = result.data.text;
+  expect(result.data.nextOffset).toBeDefined();
+  while (result.data.nextOffset) {
+    result = (await read(result.data.nextOffset)) as typeof result;
+    text += result.data.text;
+  }
+  expect(text).toContain("https://restaurant.example/menu.pdf");
+  expect(text).toContain("🍴Berenjena");
+  expect(text).not.toMatch(/hidden|javascript|�/u);
+  expect(requests).toBe(1);
+});
+
+function menuPdf(text: string) {
+  const stream = `BT /F1 14 Tf 50 700 Td (${text}) Tj ET`;
+  const objects = [
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`,
+  ];
+  let pdf = "%PDF-1.4\n";
+  let xref = "xref\n0 6\n0000000000 65535 f \n";
+  for (const [i, object] of objects.entries()) {
+    xref += `${String(pdf.length).padStart(10, "0")} 00000 n \n`;
+    pdf += `${i + 1} 0 obj\n${object}\nendobj\n`;
+  }
+  return pdf + xref + `trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${pdf.length}\n%%EOF\n`;
+}
+
+test.skipIf(process.platform !== "darwin" && !Bun.which("/usr/bin/pdftotext"))(
+  "local PDF reader extracts menu text and reports image-only documents",
+  async () => {
+    const url = "https://restaurant.example/menu.pdf";
+    const reader = createPublicWebVerifyBinding({
+      ownerResearch: true,
+      dnsLookup: publicDns(),
+      fetch: (async (input) =>
+        new Response(menuPdf(String(input) === url ? "Bravas 8.50 EUR" : ""), {
+          headers: { "content-type": "application/pdf" },
+        })) as typeof fetch,
+    });
+    expect(await reader.invoke("public_web_fetch", { url }, call)).toMatchObject({
+      kind: "untrusted",
+      source: "public_web",
+      data: { text: "Bravas 8.50 EUR", truncated: false },
+    });
+    expect(await reader.invoke("public_web_fetch", { url: url + "?scan=yes" }, call)).toMatchObject(
+      { kind: "denied" },
+    );
+  },
+);
+
+test("owner search sends only public query terms to the fixed search endpoint", async () => {
+  const calls: string[] = [];
+  const reader = createPublicWebVerifyBinding({
+    ownerResearch: true,
+    dnsLookup: publicDns(),
+    fetch: (async (input, init) => {
+      calls.push(String(input));
+      expect(init?.method).toBe("POST");
+      expect(init?.redirect).toBe("error");
+      expect(init?.credentials).toBe("omit");
+      expect(JSON.parse(String(init?.body))).toMatchObject({
+        method: "tools/call",
+        params: { name: "web_search_exa", arguments: { query: "Los Gómez carta", numResults: 2 } },
+      });
+      const text =
+        "Title: Restaurante\nURL: https://restaurant.example/\nHighlights:\nBienvenidos\n\nTitle: Bad\nURL: file:///tmp/menu\nTitle: Carta\nURL: https://restaurant.example/carta\nHighlights:\nCarta de invierno";
+      const packet = JSON.stringify({ id: 1, result: { content: [{ type: "text", text }] } });
+      return new Response(`event: message\ndata: ${packet}\n\n`, {
+        headers: { "content-type": "text/event-stream" },
+      });
+    }) as typeof fetch,
+  });
+  const search = (query: string) =>
+    reader.invoke("public_web_search", { query, maxResults: 2 }, call);
+  expect(await search("owner@example.com")).toMatchObject({ kind: "denied" });
+  expect(await search("Los Gómez carta")).toMatchObject({
+    kind: "untrusted",
+    source: "public_web",
+    data: {
+      backend: "exa",
+      results: [
+        { url: "https://restaurant.example/", title: "Restaurante", snippet: "Bienvenidos" },
+        { url: "https://restaurant.example/carta", title: "Carta", snippet: "Carta de invierno" },
+      ],
+    },
+  });
+  expect(calls).toEqual(["https://mcp.exa.ai/mcp"]);
+});
+
+test("search provider errors are not mistaken for empty results or returned to the model", async () => {
+  const reader = createPublicWebVerifyBinding({
+    ownerResearch: true,
+    dnsLookup: publicDns(),
+    fetch: (async (_input) =>
+      Response.json({
+        id: 1,
+        result: { isError: true, content: [{ type: "text", text: "internal detail" }] },
+      })) as typeof fetch,
+  });
+  expect(await reader.invoke("public_web_search", { query: "business hours" }, call)).toEqual({
+    kind: "denied",
+    reason: "No usable public search results. The search provider may be unavailable.",
+  });
+});
