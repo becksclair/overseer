@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test";
-import { sharedCamera } from "./cam-kontrol.ts";
-import { cameraFrameHeaders, parseCameraFrame } from "./camera-frame.ts";
+import { readFrameResponse, sharedCamera } from "./cam-kontrol.ts";
+import { MAX_CAMERA_JPEG_BYTES, cameraFrameHeaders, parseCameraFrame } from "./camera-frame.ts";
 
 const frame = {
   ok: true,
@@ -71,4 +71,30 @@ test("only validated movement IDs cross the daemon boundary", () => {
       typeof moveId === "number" && moveId >= 0 ? String(moveId) : undefined,
     );
   }
+});
+
+test("the socket accepts a split base64 response up to the decoded JPEG limit", async () => {
+  for (const size of [MAX_CAMERA_JPEG_BYTES - 1, MAX_CAMERA_JPEG_BYTES]) {
+    const bytes = Buffer.alloc(size);
+    bytes.set([255, 216, 255]);
+    const line = JSON.stringify({ ...frame, jpeg: bytes.toString("base64") });
+    async function* chunks() {
+      yield line.slice(0, 900000);
+      yield line.slice(900000);
+      yield "\n";
+    }
+    const result = await sharedCamera(() => readFrameResponse(chunks()))();
+    expect(typeof result === "string" ? result : result.jpeg.length).toBe(
+      size < MAX_CAMERA_JPEG_BYTES ? size : "ended",
+    );
+  }
+});
+
+test("an oversized unterminated response stops the socket reader", async () => {
+  const oversized = "x".repeat(2 * MAX_CAMERA_JPEG_BYTES);
+  async function* chunks() {
+    yield oversized;
+    throw Error("Read past the limit");
+  }
+  await expect(readFrameResponse(chunks())).rejects.toThrow("Oversized camera response");
 });

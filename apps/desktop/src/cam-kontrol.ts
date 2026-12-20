@@ -8,19 +8,26 @@ export interface SharedView {
   moveId: number;
 }
 
+const MAX_BASE64_CHARS = 4 * Math.ceil(MAX_CAMERA_JPEG_BYTES / 3);
+const MAX_RESPONSE_CHARS = MAX_BASE64_CHARS + 4096;
+
+export async function readFrameResponse(chunks: AsyncIterable<string>): Promise<unknown> {
+  let line = "";
+  for await (const chunk of chunks) {
+    if (line.length + chunk.length > MAX_RESPONSE_CHARS) throw Error("Oversized camera response");
+    line += chunk;
+    if (chunk.includes("\n")) return JSON.parse(line);
+  }
+  throw Error("Incomplete camera response");
+}
+
 async function requestFrame(session?: string): Promise<unknown> {
   const socket = createConnection(join(homedir(), ".config/cam-kontrol/camera.sock"));
   const timer = setTimeout(() => socket.destroy(), 1500);
   try {
     socket.write(JSON.stringify({ op: "frame", session }) + "\n");
     socket.setEncoding("utf8");
-    let line = "";
-    for await (const chunk of socket) {
-      line += chunk;
-      if (line.length > 1250000) break;
-      if (line.includes("\n")) return JSON.parse(line);
-    }
-    throw Error("Incomplete camera response");
+    return await readFrameResponse(socket);
   } finally {
     clearTimeout(timer);
     socket.destroy();
