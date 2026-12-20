@@ -415,12 +415,36 @@ test("phone controller requests and choices never grant leave to the operator", 
   await showScene(host);
   expect(host.routePhone("Selecciona la de la izquierda")).toBeUndefined();
   expect(host.routePhone("Mueve las tarjetas a la tele")).toBeUndefined();
-  expect(host.routePhone("No cierres las tarjetas")).toBeUndefined();
+  for (const text of [
+    "No cierres las tarjetas",
+    "Don't close them",
+    "Can you keep them open?",
+    "Puedes cerrar las tarjetas de la tele",
+  ]) {
+    expect(host.routePhone(text)).toBeUndefined();
+  }
   expect(await host.routePhone("Y deja el móvil que mando")).toContain("Kept");
   expect(await host.receive(ready, allow)).not.toHaveProperty("command");
   expect(
     sceneHostTool.inputSchema.safeParse({ id, revision, command: "leave" }).success,
   ).toBeFalse();
+});
+
+test.each([
+  "close them",
+  "Could you hide the panel, please?",
+  "¿Puedes cerrar las tarjetas?",
+  "Ciérralas",
+])("explicit dismissal of the visible phone panel: %s", async (text) => {
+  const { host } = setup();
+  await host.receive({ type: "open", generation: 1 }, allow);
+  await showScene(host);
+  const leaving = host.routePhone(text);
+  const command = await host.receive(ready, allow);
+  if (!("requestId" in command)) throw new Error("Missing leave");
+  expect(command.command).toBe("leave");
+  await host.receive({ type: "dismiss", id, requestId: command.requestId }, allow);
+  expect(await leaving).toContain("Closed");
 });
 
 test("only explicit reshow recovers the last draw and current selection on the same call", async () => {
@@ -482,6 +506,14 @@ test("voice TV shares preserve the phone and require explicit full screen for ca
   expect(await invoke("present", { mode: "canvas" })).toBeFalse();
   request = "Pon las tarjetas en la tele a pantalla completa, sin quitar el mando del móvil";
   expect(await invoke("present", { mode: "canvas" })).toBeTrue();
+  request = "Put them full screen, not overlay";
+  expect(await invoke("present", { mode: "canvas" })).toBeTrue();
+  request = "Ponlas a pantalla completa, no sobre el reloj";
+  expect(await invoke("present", { mode: "canvas" })).toBeTrue();
+  request = "Put them full screen, actually use overlay";
+  expect(await invoke("present", { mode: "canvas" })).toBeFalse();
+  request = "Use overlay, not full screen";
+  expect(await invoke("present", { mode: "canvas" })).toBeFalse();
   request = "Ponlas en la tele a pantalla completa";
   expect(await invoke("present", { mode: "canvas" })).toBeTrue();
 });

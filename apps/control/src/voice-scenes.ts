@@ -88,9 +88,14 @@ function phoneCommand(text: string) {
     /^move (?:the (?:cards|panel)|them|those)(?: aside| out of the way| up| down)?$/.test(placement)
   )
     return "move";
+  const dismissal = request.replace(/ (?:en el movil|del movil|on (?:my|the) phone)$/, "");
   if (
-    /^(?:cierra|oculta) (?:las tarjetas|el panel|la ventana)(?: (?:en|del) (?:el )?movil)?$|^(?:close|hide|dismiss) the (?:cards|panel)(?: on (?:my|the) phone)?$/.test(
-      request,
+    /^(?:(?:can|could|would) you (?:please )?)?(?:close|hide|dismiss) (?:them|the cards|the panel)$/.test(
+      dismissal,
+    ) ||
+    /^(?:cierra|oculta)(?:las| las tarjetas| el panel| la ventana)$/.test(dismissal) ||
+    /^(?:puedes|podrias) (?:cerrar|ocultar)(?:las| las tarjetas| el panel| la ventana)$/.test(
+      dismissal,
     )
   )
     return "leave";
@@ -107,11 +112,14 @@ function allowsVoicePresentation(instruction: string, mode: unknown) {
   const clause = instruction
     .split(/[,;.!?]/)
     .map(words)
-    .findLast((part) =>
-      /\b(?:pantalla completa|full ?screen|overlay|superpuest[ao]|sobre el reloj|over the clock)\b/.test(
-        part,
-      ),
-    );
+    .findLast((part) => {
+      if (/\b(?:pantalla completa|full ?screen)\b/.test(part)) return true;
+      const overlay = /\b(?:overlay|superpuest[ao]|sobre el reloj|over the clock)\b/.exec(part);
+      return (
+        overlay &&
+        !/\b(?:not|no|sin|without|avoid|evita|don t)\b/.test(part.slice(0, overlay.index))
+      );
+    });
   if (!clause || !/\b(?:pantalla completa|full ?screen)\b/.test(clause)) return false;
   const before = clause.split(/\b(?:pantalla completa|full ?screen)\b/)[0]!;
   return (
