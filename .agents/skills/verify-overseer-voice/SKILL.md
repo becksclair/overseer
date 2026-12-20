@@ -296,8 +296,9 @@ leftovers with `pgrep -fl overseer-voice-selftest` and kill only those pids.
 
 - "Settled" is a heuristic (idle for `--quiet-ms`). If a turn's `heard` is cut short, raise
   `--quiet-ms`; if a run hangs, `lastSnapshot` shows the activity and status it was stuck on.
-- The scripted microphone carries a faint noise floor between clips on purpose. Digital
-  silence stops audio packets, and the provider then never detects the end of an utterance.
+- The scripted microphone keeps an active silent source between clips so the provider can
+  hear utterances end. Only the desktop harness's local recording adds a repeating timing
+  marker to detect missing audio. The marker must never enter the call.
 - Audio output is muted (`--mute-audio`). Judge what was said by the transcript, and how it
   sounded by the recording. A transcript shows sounds as tags such as `[laugh]`; it cannot tell
   you whether the laugh or the humming sounds natural. To check that a tag was performed and

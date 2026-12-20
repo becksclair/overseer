@@ -601,7 +601,6 @@ const edgesIn = (from: number, to: number) => (index: number) => {
 describe("the recording made in the page", () => {
   const wall = 1_800_000_000_000;
   type Side = Drained["caller"];
-  /** One second of the synthetic microphone's noise, which it plays in a loop. */
   const noise = Int16Array.from({ length: 16_000 }, () => Math.round((Math.random() * 2 - 1) * 33));
   /**
    * One side's 10 ms buffers, loud from `from` to `to` in the audio's own time, over the looped

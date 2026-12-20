@@ -628,6 +628,69 @@ export function fastPeekPointers(input: FastPeekInput): FastPeekResult {
   };
 }
 
+/** Look only for details missing from a directly matched call summary. Never fall back
+ * to a time window or the session as a whole when the provider leg is unknown. */
+export function recallVoiceTurns(
+  database: Database,
+  store: ContextPointerStore,
+  sessionId: string,
+  instruction: string,
+  current?: { providerSessionId: string; userTurns: string[] },
+) {
+  const query = tokenizePointerSearchText(instruction);
+  if (query.length < 3) return [];
+  const pointer = store.getLatestCompletedEpisode(sessionId);
+  const leg = pointer?.providerSessionId;
+  if (
+    !pointer ||
+    pointer.trust !== "owner_memory" ||
+    !leg ||
+    leg.includes(":") ||
+    leg === current?.providerSessionId
+  )
+    return [];
+  const known = new Set(
+    tokenizePointerSearchText(
+      [pointer.title, pointer.summary, ...pointer.topics, ...pointer.openLoops].join(" "),
+    ),
+  );
+  const topic = query.filter((token) => known.has(token));
+  if (topic.length < 2 || topic.length === query.length) return [];
+
+  const missing = query.filter((token) => !known.has(token));
+  const rows = database
+    .query<{ event_id: string; text: string; created_at: string }, [string]>(
+      `SELECT e.event_id, json_extract(e.envelope_json, '$.payload.text') AS text, e.created_at
+       FROM session_events e JOIN operator_thread_bindings b ON b.voice_session_id = e.session_id
+       WHERE e.session_id = ? AND b.status = 'active' AND e.sequence > b.context_start_sequence
+         AND e.event_id GLOB 'voice:*:user:*' AND e.event_type = 'UserTurnFinal'
+         AND json_extract(e.envelope_json, '$.source') = 'openai'
+         AND json_extract(e.envelope_json, '$.ingestionPolicy') = 'eligible'
+       ORDER BY e.sequence DESC`,
+    )
+    .iterate(sessionId);
+  const suffix: { pointerId: string; createdAt: string; text: string }[] = [];
+  let through = 0;
+  let chars = 0;
+  let recent = current?.userTurns.length ?? 0;
+  for (const row of rows) {
+    if (current && row.event_id.startsWith(`voice:${current.providerSessionId}:user:`)) {
+      if (row.text !== current.userTurns[--recent]) return [];
+      continue;
+    }
+    if (!row.event_id.startsWith(`voice:${leg}:user:`)) break;
+    const text = scrubPointerText(row.text);
+    const words = new Set(tokenizePointerSearchText(text));
+    if (!topic.some((token) => words.has(token))) break;
+    if (query.filter((token) => words.has(token)).length < 2) break;
+    chars += text.length;
+    if (chars > DEFAULT_PEEK_MAX_CHARS) return [];
+    suffix.push({ pointerId: pointer.pointerId, createdAt: row.created_at, text });
+    if (missing.some((token) => words.has(token))) through = suffix.length;
+  }
+  return suffix.slice(0, through).toReversed();
+}
+
 function prioritizeLinesByFocus(lines: readonly string[], focus: string | undefined): string[] {
   if (!focus?.trim() || lines.length <= 2) return [...lines];
   const focusTokens = tokenizePointerSearchText(focus);
