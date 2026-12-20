@@ -1428,7 +1428,10 @@ describe("selection", () => {
       const actions = ["set_value", "focus"];
       service.elements = [
         element(0, "button", "Before"),
-        element(1, "text", "Body", { value, semantic_actions: actions }),
+        element(1, "text", "Body", {
+          text: { content: value, truncated: true },
+          semantic_actions: actions,
+        }),
         element(2, "button", "After"),
       ];
       const { id } = await observe();
@@ -1436,6 +1439,7 @@ describe("selection", () => {
       const body = pages.flatMap(({ elements }) => elements).filter((item) => item.id === 1);
       expect(pages.every(({ elements }) => textSize(elements) <= 16_000)).toBe(true);
       expect(body.length).toBeGreaterThan(2);
+      expect(body.every((item) => item.truncated)).toBe(true);
       expect(body.map((item) => item.value ?? "").join("")).toBe(value);
       expect(
         body.every((item) => !/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/.test(item.value ?? "")),
@@ -1448,13 +1452,20 @@ describe("selection", () => {
 
     test("never shows or matches a secure value", async () => {
       service.elements = [
-        element(0, "text", "Passphrase", { ...flags("password"), value: "hunter2" }),
-        element(1, "text", "Token", { text: { content: "hunter2", content_suppressed: true } }),
+        element(0, "text", "Passphrase", {
+          ...flags("password"),
+          value: "hunter2",
+          text: { truncated: true },
+        }),
+        element(1, "text", "Token", {
+          text: { content: "hunter2", content_suppressed: true, truncated: true },
+        }),
       ];
       const { id } = await observe();
       const { elements } = await inspect({ observation: id });
       expect(elements.map(({ label }) => label)).toEqual(["Passphrase", "Token"]);
       expect(JSON.stringify(elements)).not.toContain("hunter2");
+      expect(elements.some((item) => item.truncated)).toBe(false);
       expect(await inspect({ observation: id, find: "hunter2" })).toMatchObject({
         elements: [],
         remaining: 0,
@@ -5465,31 +5476,89 @@ describe("multi-window observation, terminal tail truncation, and browser addres
     expect(changed.observation?.elements[0]?.label).toBe("Changed");
   });
 
-  test("terminal element truncation preserves the newest tail lines and active prompt", async () => {
-    service.windows[0] = {
-      ...service.windows[0],
-      app_id: "com.superlogical.rex",
-      wm_class: "Rex",
-      title: "zsh ~/Downloads",
-    };
-    const oldLines = Array.from({ length: 40 }, (_, i) => `old-line-${i} ${"x".repeat(40)}`).join(
-      "\n",
-    );
-    const tail = "[download] 100% of 42MiB\n~/Downloads ➜ : ";
-    service.elements = [
-      element(0, "window", "zsh ~/Downloads"),
-      element(1, "text", "Terminal", {
+  test("one terminal download leaves its completion and prompt visible beyond 4096 characters", async () => {
+    Object.assign(service.windows[0]!, { app_id: "com.apple.Terminal", wm_class: "Terminal" });
+    const history = "old listing\n".repeat(500);
+    const command = "fetch-fixture";
+    const prompt = "fixture-219 ➜ ";
+    const tail = "[download] 100% fixture.txt\n" + prompt;
+    const artifact = join(root, "fixture.txt");
+    const terminal = (output: string) => {
+      const content = [...output].slice(-4096).join("");
+      return element(1, "text", "Terminal", {
         parent_index: 0,
-        state_flags: ["ax", "enabled", "focused", "readonly"],
-        value: `${oldLines}\n${tail}`,
+        ...flags("focused", "readonly"),
+        value: content,
+        text: { content, truncated: true, character_count: output.length },
+      });
+    };
+    const before = history + prompt + command;
+    service.elements = [element(0, "window", "zsh"), terminal(before)];
+    let starts = 0;
+    service.act = ({ kind, key }) => {
+      if (kind !== "press_key" || key !== "Return") return;
+      starts++;
+      writeFileSync(artifact, "fixture payload");
+      service.elements[1] = terminal(before + "\n" + tail);
+    };
+
+    const { id } = await observe();
+    const result = expectAction(
+      await invoke("desktop_press_key", { observation: id, key: "Return" }),
+    );
+    const observation = result.observation!;
+    const pane = observation.elements.find((el) => el.label === "Terminal")!;
+    expect(pane.value).toStartWith("…");
+    expect(pane.value).toEndWith(tail);
+    expect(observation.note).toContain("Longer labels and values are cut");
+    const page = await inspect({ observation: observation.id, find: "100%" });
+    expect(page.elements[0]?.value).toBe((before + "\n" + tail).slice(-4096));
+    expect(page.next).toBeUndefined();
+    expect(starts).toBe(1);
+    expect(await Bun.file(artifact).text()).toBe("fixture payload");
+    expect(pane.truncated).toBe(true);
+    expect(page.elements[0]?.truncated).toBe(true);
+    expect(observation.note).not.toContain("gives the rest");
+  });
+
+  test("a short visible terminal excerpt stays truncated on the last inspect page", async () => {
+    const content = "✓ complete\nfixture-219 ➜ ";
+    service.elements = [
+      element(0, "text", "Terminal", {
+        ...flags("focused", "readonly"),
+        value: content,
+        text: { content, truncated: true, character_count: 6000 },
       }),
     ];
-    const observation = await observe();
-    const terminal = observation.elements.find((el) => el.label === "Terminal")!;
-    expect(terminal.value).toStartWith("…");
-    expect(terminal.value).toEndWith(tail);
-    expect(terminal.value).not.toContain("old-line-0");
-    expect(observation.note).toContain("Longer labels and values are cut");
+    const { id, elements, note } = await observe();
+    const page = await inspect({ observation: id });
+    expect(page.elements[0]).toMatchObject({ value: content, truncated: true });
+    expect(page.elements[0]?.partial).toBeUndefined();
+    expect(page.remaining).toBe(0);
+    expect(page.next).toBeUndefined();
+    expect(elements[0]).toMatchObject({ value: content, truncated: true });
+    expect(note).toContain("truncated");
+    expect(note).not.toContain("desktop_inspect_elements");
+  });
+
+  test("a brief terminal element keeps the prompt without splitting a surrogate pair", async () => {
+    Object.assign(service.windows[0]!, { app_id: "com.superlogical.rex", wm_class: "Rex" });
+    const content = "earlier😀" + "x".repeat(797) + "% ";
+    service.elements = [
+      element(0, "text", "Session", {
+        ...flags("focused", "readonly"),
+        semantic_actions: ["focus", "click"],
+        text: { content, truncated: true },
+      }),
+      ...Array.from({ length: 600 }, (_, i) => tinyCell(i + 1)),
+    ];
+    const { elements } = await observe();
+    expect(textSize(elements)).toBeLessThanOrEqual(16_000);
+    expect(elements[0]).toMatchObject({
+      brief: true,
+      value: "…" + content.slice(-799),
+      truncated: true,
+    });
   });
 
   test("non-terminal multi-line readonly text keeps head truncation and 200-char bound, while iTerm2 uses tail truncation", async () => {
@@ -5510,6 +5579,7 @@ describe("multi-window observation, terminal tail truncation, and browser addres
     ];
     const mailObs = await observe();
     const message = mailObs.elements.find((el) => el.label === "Message Body")!;
+    expect(message.truncated).toBeUndefined();
     expect(message.value).toStartWith("Opening line of email");
     expect(message.value).toEndWith("…");
     expect(message.value!.length).toBeLessThanOrEqual(201);
@@ -5533,6 +5603,10 @@ describe("multi-window observation, terminal tail truncation, and browser addres
     const pane = itermObs.elements.find((el) => el.label === "Session")!;
     expect(pane.value).toStartWith("…");
     expect(pane.value).toEndWith("~/Downloads % ");
+
+    editor().text = { content: scrollback.replace("\n", " "), truncated: true };
+    const line = await observe({ app: "iTerm2" });
+    expect(byId(line.elements, 1)?.value).toEndWith("~/Downloads % ");
   });
 
   test("dense browser observation preserves the address bar URL even when elements are brief", async () => {
