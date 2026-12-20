@@ -1,6 +1,6 @@
 /**
- * Records both sides of a call in the app page: the caller as sent into it, and the assistant as
- * the app received her for playback. Each buffer is placed by its own time on the system clock.
+ * Records the caller with a local timing marker and the assistant as received for playback.
+ * Each buffer is placed by its own time on the system clock.
  *
  * Counting samples cannot date this audio. In a guest, a recorder built on an AudioWorklet fell to
  * half speed and lost what it missed, while the same call reached the provider whole. So the
@@ -175,9 +175,30 @@ export const START_CAPTURE = `(() => {
     }
     each.endedAt = performance.now();
   };
+  // Only the local recording needs the repeating marker used by judgeByNoise.
+  // Tap the caller on the same audio clock, before the call's opening buffer.
+  const markedCaller = (source) => {
+    const { context } = source;
+    const destination = context.createMediaStreamDestination();
+    source.connect(destination);
+    const noise = context.createBuffer(1, context.sampleRate, context.sampleRate);
+    const samples = noise.getChannelData(0);
+    for (let at = 0; at < samples.length; at += 1) samples[at] = (Math.random() * 2 - 1) * 0.001;
+    const room = new AudioBufferSourceNode(context, { buffer: noise, loop: true });
+    room.connect(destination);
+    room.start();
+    capture.stopMarker = () => {
+      room.stop();
+      source.disconnect(destination);
+      destination.stream.getTracks().forEach(track => track.stop());
+    };
+    return destination.stream;
+  };
   const joining = setInterval(() => {
     const mic = window.overseerSyntheticMic;
-    for (const [name, stream] of [["caller", mic?.stream], ["assistant", mic?.heard]]) {
+    if (mic?.recordingSource && !capture.callerStream)
+      capture.callerStream = markedCaller(mic.recordingSource);
+    for (const [name, stream] of [["caller", capture.callerStream], ["assistant", mic?.heard]]) {
       const each = capture.sides[name];
       const track = stream?.getAudioTracks()[0];
       if (each.attachedAt !== null || !track) continue;
@@ -253,6 +274,7 @@ export const STOP_CAPTURE = `(async () => {
   const endAt = performance.now();
   await new Promise((done) => setTimeout(done, 300));
   window.__capture.endAt = endAt;
+  window.__capture.stopMarker?.();
   // A cancelled or failed call may not have received any playout statistics.
   window.releaseSyntheticPlayback?.();
 })()`;
@@ -354,19 +376,15 @@ export const START_REHEARSAL = `(async () => {
     const context = new AudioContext();
     await context.resume();
     const destination = context.createMediaStreamDestination();
-    // The synthetic microphone's noise floor. With nothing playing, a track delivers nothing.
-    const noise = context.createBuffer(1, context.sampleRate, context.sampleRate);
-    const samples = noise.getChannelData(0);
-    for (let at = 0; at < samples.length; at += 1) samples[at] = (Math.random() * 2 - 1) * 0.001;
-    const room = new AudioBufferSourceNode(context, { buffer: noise, loop: true });
-    room.connect(destination);
-    room.start();
+    const silence = new ConstantSourceNode(context, { offset: 0 });
+    silence.connect(destination);
+    silence.start();
     const level = new GainNode(context, { gain: 0.3 });
     level.connect(destination);
-    return { context, level, room, stream: destination.stream };
+    return { context, level, silence, stream: destination.stream };
   };
   const voices = { caller: await voice(), assistant: await voice() };
-  const mic = (window.overseerSyntheticMic = { stream: voices.caller.stream, trace: [] });
+  const mic = (window.overseerSyntheticMic = { recordingSource: voices.caller.level, trace: [] });
   const [near, far] = [new RTCPeerConnection(), new RTCPeerConnection()];
   const element = document.createElement("audio");
   await (${LOOPBACK})(near, far, voices.caller.context, element, voices.assistant.stream,
@@ -784,7 +802,7 @@ function slowest(pauses: readonly Pause[]) {
   return worst;
 }
 
-/** The synthetic microphone repeats its noise floor this often, sample for sample. */
+/** The local caller recording repeats its marker this often, sample for sample. */
 const NOISE_PERIOD = RATE;
 const NOISE_WINDOW = RATE / 10;
 /** Above the noise, which peaks at 33, and below any speech. */
