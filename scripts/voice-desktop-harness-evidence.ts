@@ -566,6 +566,22 @@ export function ledgerEvidence(path: string) {
            WHERE kind = 'message' AND json_extract(payload, '$.message.role') = 'assistant'`,
         )
         .get(),
+      decisionsUsage: ledger
+        .query<
+          Record<
+            "requests" | "input" | "cacheRead" | "cacheWrite" | "costUsd" | "reported" | "missing",
+            number
+          >,
+          []
+        >(
+          `SELECT count(*) AS requests,
+             total(input_tokens + cached_input_tokens + cache_write_tokens) AS input,
+             total(cached_input_tokens) AS cacheRead, total(cache_write_tokens) AS cacheWrite,
+             total(cost_usd) AS costUsd, count(reported_cost_usd) AS reported,
+             count(*) FILTER (WHERE reported_cost_usd IS NULL AND cost_usd = 0) AS missing
+           FROM usage_events WHERE provider = 'openai' AND model = 'gpt-6-luna:decisions'`,
+        )
+        .get(),
       events: ledger
         .query<{ sequence: number; type: string; createdAt: string; taskId: string | null }, []>(
           `SELECT sequence, event_type AS type, created_at AS createdAt,

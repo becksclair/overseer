@@ -747,7 +747,6 @@ async function main() {
       });
       const keepLog = async (stream: ReadableStream<Uint8Array>, fromDaemon: boolean) => {
         for await (const line of createInterface({ input: Readable.fromWeb(stream as never) })) {
-          // One such line for each turn judged: the only Decisions requests that can be counted.
           if (line.startsWith("Register after user turn ")) decisions += 1;
           // The app relays what the daemon prints on the stream of its own it came on.
           if (fromDaemon && line === SESSION_CLOSED_LINE) daemonClosedAt.push(Date.now());
@@ -1075,11 +1074,13 @@ async function main() {
     );
     await collect("trace", keepTrace);
     let brainUsage: ReturnType<typeof ledgerEvidence>["brainUsage"] = null;
+    let decisionsUsage: ReturnType<typeof ledgerEvidence>["decisionsUsage"] = null;
     await collect("ledger", () => {
       const { operators, events: taskEvents, ...used } = ledgerEvidence(database);
       report.operators = operators;
       report.events = taskEvents;
       brainUsage = used.brainUsage;
+      decisionsUsage = used.decisionsUsage;
       const onRoute = operators.every(
         ({ driver, provider, model }) =>
           driver === "brain" && provider === providerId && model === modelId,
@@ -1100,8 +1101,7 @@ async function main() {
         kate: closed.kate.usage ?? liveUsage(log),
         partner: closed.partner.usage ?? partnerUsage.at(-1) ?? null,
         brain: brainUsage,
-        // Billed, but nothing the app exposes reports it.
-        notMetered: ["OpenAI Decisions requests"],
+        decisions: decisionsUsage,
       };
     });
     if (stereo)
