@@ -21,8 +21,8 @@ const offer = z.object({
 export const sceneHostTool = {
   name: "apparition_host",
   description:
-    "Show an existing Apparition scene on this caller’s phone, move it aside, or close the local view only on explicit request. Get id and current revision from Apparition. A draw cannot prove visibility over a protected app. Never retry a failed write automatically.",
-  inputSchema: z.strictObject({ ...mutation, command: z.enum(["show", "move", "leave"]) }),
+    "Show an existing Apparition scene on this caller’s phone or move that same panel aside without changing the scene. The caller alone controls dismissal. Get id and current revision from Apparition. A draw cannot prove visibility over a protected app. Never retry a failed write automatically.",
+  inputSchema: z.strictObject({ ...mutation, command: z.enum(["show", "move"]) }),
   validateRawArguments: true,
 } as const;
 
@@ -51,23 +51,111 @@ export const assistantSceneRequest = z.strictObject({
       itemId: z.string().regex(/^[A-Za-z0-9_-]{1,80}$/),
     }),
     z.strictObject({ type: z.literal("offer"), ...mutation, receiverId: uuid }),
-    z.strictObject({ type: z.literal("dismiss"), id: uuid }),
+    z.strictObject({ type: z.literal("dismiss"), id: uuid, requestId: uuid.optional() }),
   ]),
 });
 type Event = z.infer<typeof assistantSceneRequest>["event"];
 type Scene = Extract<ApparitionState, { id: string }>;
 type Pool = Pick<PortableMcpPool, "callReadOnlyTool" | "callTool">;
 
+function words(text: string) {
+  return text
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/\p{M}/gu, "")
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+}
+
+function phoneCommand(text: string) {
+  const request = words(text)
+    .replace(/^(?:(?:kate|a ver|eh|si|por favor|please) )+/, "")
+    .replace(/ (?:a ver|por favor|porfa|please)$/, "");
+  if (
+    /^(?:y )?deja el movil (?:que|de|como) mando$|^keep (?:my|the) phone as (?:the )?(?:remote|controller)$/.test(
+      request,
+    )
+  )
+    return "keep";
+  const placement = request.replace(
+    / (?:para (?:que (?:yo )?pueda )?(?:pulsar|tocar|ver)|so i can (?:still )?(?:tap|see|press)) .+$/,
+    "",
+  );
+  if (
+    /^(?:(?:mueve|aparta|desplaza) (?:las tarjetas|el panel|la ventana)|(?:mueve|aparta)las)(?: (?:a un lado|arriba|abajo))?$/.test(
+      placement,
+    ) ||
+    /^move (?:the (?:cards|panel)|them|those)(?: aside| out of the way| up| down)?$/.test(placement)
+  )
+    return "move";
+  if (
+    /^(?:cierra|oculta) (?:las tarjetas|el panel|la ventana)(?: (?:en|del) (?:el )?movil)?$|^(?:close|hide|dismiss) the (?:cards|panel)(?: on (?:my|the) phone)?$/.test(
+      request,
+    )
+  )
+    return "leave";
+  if (
+    /^(?:vuelve a (?:mostrar|ensenar)(?:la|las|lo| (?:las (?:tres )?tarjetas|el panel))|(?:muestra|ensena)me (?:de nuevo|otra vez) las (?:tres )?tarjetas)(?: en (?:este|el) movil)?$|^(?:show (?:it|them|the cards|the panel) again|bring (?:it|them|the cards|the panel) back)$/.test(
+      request,
+    )
+  )
+    return "show";
+}
+
+function allowsVoicePresentation(instruction: string, mode: unknown) {
+  if (mode !== "canvas") return mode === "overlay" || mode === undefined;
+  const clause = instruction
+    .split(/[,;.!?]/)
+    .map(words)
+    .findLast((part) =>
+      /\b(?:pantalla completa|full ?screen|overlay|superpuest[ao]|sobre el reloj|over the clock)\b/.test(
+        part,
+      ),
+    );
+  if (!clause || !/\b(?:pantalla completa|full ?screen)\b/.test(clause)) return false;
+  const before = clause.split(/\b(?:pantalla completa|full ?screen)\b/)[0]!;
+  return (
+    !/\b(?:no|sin|not|never|don t|without|avoid|evita|esta|estaba|is|was|overlay)\b/.test(before) &&
+    (/^(?:(?:mejor|ahora|si|please|en|a|in|go|make it) )*$/.test(before) ||
+      /\b(?:pon(?:las?|los?)?|muestra(?:las?|los?)?|ensena(?:las?|los?)?|quiero|show|put|display|share|use|switch)\b/.test(
+        before,
+      ))
+  );
+}
+
+export function authorizeSceneTools(
+  approve: PortableMcpCallAuthorization,
+  instruction: () => string | undefined,
+  phone?: VoiceScenes,
+): PortableMcpCallAuthorization {
+  return (call) => {
+    if (call.plugin === target.plugin && call.server === target.server) {
+      const { tool, arguments: args } = call;
+      if (tool.name === "present" && !allowsVoicePresentation(instruction() ?? "", args.mode))
+        return false;
+      if (
+        phone?.controls(args.id) &&
+        (tool.name === "detach_scene" ||
+          (tool.name === "send_scene" && args.moveFrom !== undefined) ||
+          (tool.name === "dismiss" && !args.target))
+      )
+        return false;
+    }
+    return approve(call);
+  };
+}
+
 export class VoiceScenes {
   private scene?: Scene;
   private generation = 0;
+  private lastDraw?: { id: string; revision: number };
   private command?: {
-    command: "move" | "leave";
+    command: "move" | "leave" | "show";
     requestId: string;
     revision: number;
     expiresAt: number;
+    baseline?: ApparitionLayout;
   };
-  private pending?: "move" | "leave" | "show";
   private layouts = new Map<string, { layout: ApparitionLayout; seen: number }>();
   private spoken: ApparitionLayout[] = [];
   private surfaceId?: string;
@@ -86,6 +174,7 @@ export class VoiceScenes {
   remember(state: Scene) {
     if (!this.current() || (this.latest?.id === state.id && this.latest.revision > state.revision))
       return;
+    if (this.scene?.id === state.id && this.scene.revision < state.revision) this.drawing?.(false);
     this.latest = {
       id: state.id,
       revision: state.revision,
@@ -123,7 +212,7 @@ export class VoiceScenes {
     }
     if (
       layout.items.length &&
-      this.pending === "show" &&
+      !this.command &&
       this.scene?.id === layout.id &&
       this.scene.revision === layout.revision
     )
@@ -151,6 +240,11 @@ export class VoiceScenes {
   }
 
   reset() {
+    this.lastDraw = undefined;
+    this.clearSurface();
+  }
+
+  private clearSurface() {
     this.invocation.abort();
     this.invocation = new AbortController();
     this.drawing?.(false);
@@ -162,6 +256,10 @@ export class VoiceScenes {
     this.surfaceId = undefined;
   }
 
+  controls(id: unknown) {
+    return this.current() && this.scene !== undefined && this.scene.id === id;
+  }
+
   phoneActive() {
     return (
       this.current() && this.lastPhonePoll !== undefined && Date.now() - this.lastPhonePoll < 5000
@@ -169,12 +267,43 @@ export class VoiceScenes {
   }
 
   forSpeech(text: string) {
-    if (this.lastPhonePoll === undefined) return text;
+    if (this.lastPhonePoll === undefined && !this.lastDraw) return text;
     for (const match of text.matchAll(apparitionMarker)) {
       if (this.visible()?.id !== match[1])
         return "A chat result was returned without a matching phone draw. Tell the caller you could not confirm the phone display. Do not retry.";
     }
     return text;
+  }
+
+  routePhone(text: string): Promise<string> | undefined {
+    if (!this.lastDraw || !this.current()) return;
+    const command = phoneCommand(text);
+    if (!command) return;
+    if (!this.phoneActive())
+      return Promise.resolve(
+        "Phone surface lost. Ask the caller to use the assistant gesture again and ask to show the cards again in this call.",
+      );
+    const visible = this.visible();
+    if (command === "keep")
+      return Promise.resolve(
+        visible ? "Kept the phone controller open." : "Phone controller unconfirmed.",
+      );
+    if (command === "show") {
+      const saved = this.scene?.id === this.lastDraw.id ? this.scene : this.lastDraw;
+      return this.control(
+        { command, id: saved.id, revision: saved.revision },
+        this.current,
+        undefined,
+        true,
+      ).catch(() => "Could not restore the phone view. Do not retry.");
+    }
+    if (
+      !visible ||
+      visible.id !== this.lastDraw.id ||
+      (this.spoken.length && (this.spoken.length !== 1 || this.spoken[0]?.id !== visible.id))
+    )
+      return Promise.resolve("No matching phone view. Do not retry.");
+    return this.control({ command, id: visible.id, revision: visible.revision }, this.current);
   }
 
   context() {
@@ -204,34 +333,43 @@ export class VoiceScenes {
       ("scene" in state ? state.id !== args.id : !args.revision)
     )
       throw new Error("Scene unavailable");
+    if ("scene" in state && this.latest?.id === state.id && this.latest.revision > state.revision)
+      throw new Error("Stale scene");
     if ("scene" in state) this.remember(state);
     return state;
   }
 
   async control(
-    args: z.infer<typeof sceneHostTool.inputSchema>,
+    args: { id: string; revision: number; command: "show" | "move" | "leave" },
     valid: () => boolean,
     signal?: AbortSignal,
+    restore = false,
   ) {
     if (!valid() || !this.current() || this.drawing || this.command) return "Host unavailable";
     const invocation = this.surfaceSignal;
-    if (args.command === "show") {
-      if (this.scene && this.visible())
-        return "A phone scene is already open. Move or close that view first.";
+    const redraw = restore && !!this.scene;
+    if (args.command === "show" && !redraw) {
+      if (this.scene && (this.scene.id !== args.id || this.visible()))
+        return "A phone scene is already open. Keep it open.";
       const state = await this.read({ id: args.id }, signal);
       if (
         !valid() ||
         invocation.aborted ||
         !("scene" in state) ||
-        state.revision !== args.revision ||
+        (restore ? state.revision < args.revision : state.revision !== args.revision) ||
         this.drawing ||
         (this.scene && this.scene.id !== args.id)
       )
-        return "Close the existing scene first or refresh the scene";
+        return "Refresh the scene. Keep the phone view open.";
       this.scene = state;
       this.offered = false;
     } else {
-      if (!this.scene || this.scene.id !== args.id || this.scene.revision !== args.revision)
+      if (
+        !this.scene ||
+        this.scene.id !== args.id ||
+        this.scene.revision !== args.revision ||
+        this.latest?.revision !== args.revision
+      )
         return "Refresh the scene";
       this.command = {
         command: args.command,
@@ -240,14 +378,12 @@ export class VoiceScenes {
         expiresAt: Date.now() + 8000,
       };
     }
-    this.pending = args.command;
     const drawn = await new Promise<boolean>((resolve) => {
       const done = (ok: boolean) => {
         clearTimeout(timer);
         signal?.removeEventListener("abort", cancel);
         this.drawing = undefined;
         this.command = undefined;
-        this.pending = undefined;
         resolve(ok);
       };
       const cancel = () => done(false);
@@ -259,12 +395,15 @@ export class VoiceScenes {
     if (invocation.aborted && args.command !== "leave")
       return "No fresh host acknowledgment. Do not claim success.";
     if (!drawn || !valid() || !this.current()) {
-      if (args.command === "show" && !this.visible()) this.scene = undefined;
+      if (args.command === "show" && !redraw && !this.visible() && !invocation.aborted)
+        this.scene = undefined;
       return "No fresh host acknowledgment. Do not claim success.";
     }
     return args.command === "leave"
       ? "Closed on phone"
-      : "Phone reported a draw. Visibility over other apps is unknown.";
+      : args.command === "move"
+        ? "Phone reported a draw at changed bounds. Visibility over other apps is unknown."
+        : "Phone reported a draw. Visibility over other apps is unknown.";
   }
 
   async receive(
@@ -277,7 +416,7 @@ export class VoiceScenes {
     if (event.type === "open") {
       if (event.generation <= this.generation) throw new Error("Superseded assistant");
       this.generation = event.generation;
-      this.reset();
+      this.clearSurface();
       this.surfaceId = surfaceId;
       this.lastPhonePoll = Date.now();
       return { idle: true };
@@ -290,14 +429,18 @@ export class VoiceScenes {
     const active = () => this.current() && !invocation.aborted && this.scene === scene;
     if (event.type === "poll") {
       const command = this.command;
+      const baseline = command && this.visible();
       if (event.id !== scene.id || event.revision !== scene.revision) return scene;
       if (
         command &&
         command.revision === scene.revision &&
         command.expiresAt > Date.now() &&
         command.requestId !== event.applied &&
-        (command.command === "leave" || event.canMove)
+        (command.command === "leave" ||
+          (command.command === "show" && event.canMove) ||
+          (event.canMove && baseline?.id === scene.id && baseline.revision === scene.revision))
       ) {
+        command.baseline ??= baseline;
         return {
           command: command.command,
           id: scene.id,
@@ -308,43 +451,48 @@ export class VoiceScenes {
       }
       const state = await this.read({ id: scene.id, revision: scene.revision }, signal);
       if (!active()) throw new Error("Scene changed");
-      if ("scene" in state) {
-        if (this.command && this.command.revision !== state.revision) this.drawing?.(false);
-        this.scene = state;
-      }
+      if ("scene" in state) this.scene = state;
       return state;
     }
     if (event.type === "layout") {
       const layout = event.layout;
       if (
+        this.latest?.revision !== scene.revision ||
         layout.id !== scene.id ||
         layout.revision !== scene.revision ||
         layout.selected !== scene.scene.selected ||
         layout.items.some((item) => !scene.scene.items.some((i) => i.id === item.id))
       )
         throw new Error("Refresh scene");
-      const previous = this.layouts.get(layout.id)?.layout;
+      const previous = this.command?.baseline;
+      if (layout.items.length) this.lastDraw = { id: layout.id, revision: layout.revision };
       this.observe(layout);
       if (
         event.requestId &&
         this.command?.requestId === event.requestId &&
-        this.command.command === "move" &&
+        this.command.expiresAt > Date.now() &&
         layout.items.length &&
-        previous &&
-        previous.id === layout.id &&
-        previous.revision === layout.revision &&
-        layout.items.some((item) => {
-          const prior = previous.items.find((i) => i.id === item.id);
-          return prior && prior.bounds.some((v, i) => v !== item.bounds[i]);
-        })
+        (this.command.command === "show" ||
+          (this.command.command === "move" &&
+            previous &&
+            previous.id === layout.id &&
+            previous.revision === layout.revision &&
+            layout.items.some((item) => {
+              const prior = previous.items.find((i) => i.id === item.id);
+              return prior && prior.bounds.some((v, i) => v !== item.bounds[i]);
+            })))
       )
         this.drawing?.(true);
       return { ok: true };
     }
     if (event.id !== scene.id) throw new Error("Scene changed");
     if (event.type === "dismiss") {
-      this.drawing?.(this.pending === "leave");
-      this.reset();
+      this.drawing?.(
+        this.command?.command === "leave" &&
+          this.command.requestId === event.requestId &&
+          this.command.expiresAt > Date.now(),
+      );
+      this.clearSurface();
       return { ok: true };
     }
     if (event.revision !== scene.revision) throw new Error("Refresh scene");

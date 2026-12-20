@@ -7045,6 +7045,54 @@ describe("sending work back to the operator", () => {
     }
   });
 
+  test("voice steers update the presentation permission on an existing plugin binding", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "overseer-voice-present-"));
+    const ledger = new Ledger(":memory:");
+    ledger.operatorDriver = "brain";
+    const operator = new FakeOperator();
+    operator.target.projectId = BRAIN_PROJECT_ID;
+    const { pool, brainSubagents } = voicePluginFixture(ledger, dir, []);
+    let authorize: Parameters<BrainSubagentCoordinator["bind"]>[0]["authorizePluginCall"];
+    const bind = brainSubagents.bind.bind(brainSubagents);
+    brainSubagents.bind = (params) => {
+      authorize = params.authorizePluginCall;
+      return bind(params);
+    };
+    const { runtime, voiceCall, close } = await voiceTask(operator, {
+      ledger,
+      brainSubagents,
+      apparition: pool,
+    });
+    const canvas = () =>
+      authorize?.({
+        plugin: "apparition",
+        server: "apparition",
+        tool: { name: "present", inputSchema: {} },
+        arguments: { mode: "canvas" },
+        permissionTier: "full_access",
+        decision: "allow",
+      });
+    const steer = (instruction: string) =>
+      runtime.handleOpenAiFunctionCall({
+        ...voiceCall,
+        providerCallId: crypto.randomUUID(),
+        name: "steer_operator",
+        instruction,
+      });
+    try {
+      expect(await canvas()).toBeFalse();
+      await steer("Pon las tarjetas en la tele a pantalla completa");
+      expect(await canvas()).toBeTrue();
+      await steer("Mejor sobre el reloj");
+      expect(await canvas()).toBeFalse();
+    } finally {
+      await close();
+      await pool.close();
+      ledger.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("voice steer keeps read-only voice foreground tools open until the turn finishes", async () => {
     let initialBinding: OperatorToolBinding | undefined;
     class CapturingOperator extends FakeOperator {

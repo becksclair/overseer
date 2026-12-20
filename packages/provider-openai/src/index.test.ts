@@ -51,6 +51,7 @@ const budget = (maxItems: number, maxUtf8Bytes: number, includedItems: number, b
 function harness(
   options: {
     language?: "en" | "es-ES";
+    onPhoneSceneCommand?: LiveGatewayOptions["onPhoneSceneCommand"];
     recordCalls?: boolean;
     sessionChannel?: "standard" | "phone_call";
     speechEagerness?: OpenAiSpeechEagerness;
@@ -105,6 +106,7 @@ function harness(
   let eventId = 0;
   const gateway = new OpenAiLiveGateway({
     apiKey: "key",
+    onPhoneSceneCommand: options.onPhoneSceneCommand,
     timing: { ...TIMING, ...options.timing },
     ...(options.recordCalls ? { recordCalls: true } : {}),
     ...(options.audioControlFlags ? { audioControlFlags: options.audioControlFlags } : {}),
@@ -3580,3 +3582,34 @@ test("the default live classifier meters the speaking provider leg once", async 
     live.gateway.closeAll();
   }
 });
+
+test.each([true, false])(
+  "phone panel command claims a single turn before work routing (handoff %s)",
+  async (handoff) => {
+    const receipt = Promise.withResolvers<string>();
+    const onPhoneSceneCommand = jest.fn(() => receipt.promise);
+    const live = harness({
+      intent: "delegate",
+      onPhoneSceneCommand,
+      callDevice: { kind: "phone" },
+    });
+    await live.start();
+    if (handoff) live.state.activeTask = "Share the current scene";
+    live.say("Mueve las tarjetas para que pueda pulsar cómo llegar");
+    if (handoff) live.delegate("move");
+    await Bun.sleep(60);
+    expect(onPhoneSceneCommand).toHaveBeenCalledTimes(1);
+    expect(live.appends("commentary")).toEqual([]);
+    receipt.resolve("Panel moved");
+    await Bun.sleep(10);
+    expect(live.appends("commentary")).toMatchObject([
+      { content: "Panel moved", delegation_id: handoff ? "move" : null },
+    ]);
+    live.delegate("late");
+    await Bun.sleep(70);
+    expect(onPhoneSceneCommand).toHaveBeenCalledTimes(1);
+    expect(live.classified).toEqual([]);
+    expect(live.calls).toEqual([]);
+    live.gateway.closeAll();
+  },
+);

@@ -4177,6 +4177,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 false,
                 allowVoicePlugins,
                 currentPhoneTrust,
+                { voiceInstruction: () => claimed.additions?.at(-1) ?? claimed.instruction },
               );
             // A correction of a completed file change has only file tools.
             // Its independent Finder check replaces the window observation.
@@ -11946,6 +11947,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         voiceSessionId: delegation.voiceSessionId,
         providerSessionId: delegation.providerSessionId,
       });
+    },
+    phoneSceneCommand(turn: { voiceSessionId: string; providerSessionId: string; text: string }) {
+      const connection = openAiConnections.get(turn.voiceSessionId);
+      if (
+        connection?.providerSessionId === turn.providerSessionId &&
+        connection.owner === "android"
+      )
+        return connection.scenes?.routePhone(turn.text);
     },
     sceneSpeechStarted({
       voiceSessionId,
