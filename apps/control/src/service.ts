@@ -1,7 +1,12 @@
 import { PUBLIC_WEB_TOOL_NAMES } from "./public-web-verify.ts";
 import { isCoordinates } from "./phone-places.ts";
 import { voicePlaces, resolveArea, voicePlaceChoices } from "./voice-places.ts";
-import { assistantSceneRequest, sceneHostTool, type VoiceScenes } from "./voice-scenes.ts";
+import {
+  assistantSceneRequest,
+  sceneHostTool,
+  authorizeSceneTools,
+  type VoiceScenes,
+} from "./voice-scenes.ts";
 import { z } from "zod";
 import { personaContracts, personaLanguage, resolvePersonaVoice } from "@overseer/personas";
 import {
@@ -6445,7 +6450,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       ephemeralReplay = false,
       allowVoicePlugins = false,
       phoneTrust?: ExternalPhoneBindOptions,
-      bindOptions?: { skipDeferredWrap?: boolean },
+      bindOptions?: { skipDeferredWrap?: boolean; voiceInstruction?: () => string },
     ): OperatorToolBinding | undefined {
       const { sessionId, dispatchId } = expected;
       const scopeKey = daemonToolScopeKey(expected);
@@ -6872,7 +6877,18 @@ export function createControlService(options: ControlServiceOptions = {}) {
             onEvent: options.onVoiceCallToolEvent,
           })
         : undefined;
-      const authorizePluginCall = !ephemeralReplay
+      const ownerVisuals =
+        !!options.apparition &&
+        !lookup &&
+        !ephemeralReplay &&
+        allowVoicePlugins &&
+        !phoneCallSession &&
+        initialTrustTier === "owner";
+      const sceneHost = ownerVisuals
+        ? options.voiceScenes?.(sessionId, expected.connectionEpoch, "android")
+        : undefined;
+      const surfaceSignal = sceneHost?.surfaceSignal;
+      const approve = !ephemeralReplay
         ? pluginApprovals.bind(
             expected,
             isOwnerCurrent,
@@ -6884,6 +6900,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
             refreshCards,
           )
         : undefined;
+      const authorizePluginCall =
+        ownerVisuals && approve
+          ? authorizeSceneTools(
+              approve,
+              bindOptions?.voiceInstruction ?? (() => undefined),
+              sceneHost,
+            )
+          : approve;
       let turnTainted = false;
       // Plugin subagents bind on typed user turns, live voice calls (explicitly opted in via
       // allowVoicePlugins, never attachment-downgraded turns or generic read-only wakes), and
@@ -6980,17 +7004,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
         (trigger === "user" || allowVoicePlugins)
           ? options.ownerWeb?.(allowVoicePlugins ? sessionId : undefined)
           : undefined;
-      const ownerVisuals =
-        !!options.apparition &&
-        !lookup &&
-        !ephemeralReplay &&
-        allowVoicePlugins &&
-        !phoneCallSession &&
-        initialTrustTier === "owner";
-      const sceneHost = ownerVisuals
-        ? options.voiceScenes?.(sessionId, expected.connectionEpoch, "android")
-        : undefined;
-      const surfaceSignal = sceneHost?.surfaceSignal;
       const registry: OperatorToolBinding = {
         getSkillOverride: () => {
           if (!isCurrentRun() || !sameOwner()) return undefined;

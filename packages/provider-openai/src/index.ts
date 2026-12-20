@@ -599,6 +599,8 @@ export type LiveGatewayOptions = {
   /** Only the foreground Brain on a local Mac call can opt in. */
   desktopMode?: (voiceSessionId: string, providerSessionId: string) => DesktopMode | undefined;
   onSceneSpeechStarted?: (event: SessionIds) => void;
+  /** A local command claims its turn synchronously, then waits for a native receipt. */
+  onPhoneSceneCommand?: (event: SessionIds & { text: string }) => Promise<string> | undefined;
   onDesktopSpeech?: (event: SessionIds & { phase: DesktopPhase; turnId?: string }) => void;
   /** A finished turn with Computer Use on is about to be judged, and no Mac request is open. */
   onDesktopJudging?: (event: SessionIds & { turnId: string }) => void;
@@ -5494,6 +5496,24 @@ export class OpenAiLiveGateway {
       // Work that is still starting counts as running once its start returns.
       await call.starting;
       if (superseded()) return;
+      if (!this.isExternalPhone(call) && !call.analysis && !call.standby) {
+        const receipt = this.opts.onPhoneSceneCommand?.({
+          voiceSessionId: call.voiceSessionId,
+          providerSessionId: call.providerSessionId,
+          text,
+        });
+        if (receipt) {
+          call.claimed.add(request.turn);
+          this.recordRoute(request.turn, "phone_scene", "local");
+          call.ordinary?.discard();
+          const result = await receipt;
+          if (call.closed || call.analysis || call.standby) return;
+          for (const id of folded) this.tell(call, id, openAiPrompts(call.locale).folded);
+          if (delegationId) this.tell(call, delegationId, result);
+          else this.append(call, "commentary", undefined, result);
+          return;
+        }
+      }
       // Claiming the turn here retires every other handoff for these words, early or late.
       const phrase = this.instantPhrase(call, request.turn);
       if (phrase) {

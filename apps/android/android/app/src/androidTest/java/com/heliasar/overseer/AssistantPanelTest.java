@@ -45,9 +45,25 @@ public class AssistantPanelTest {
             view.avoid(controls, () -> true);
             layout.run();
             assertTrue(view.panel.getTop() >= 600);
+            var selected = new java.util.concurrent.atomic.AtomicReference<String>();
+            var scene = new com.getcapacitor.JSObject()
+                .put("selected", "a")
+                .put("items", new org.json.JSONArray()
+                    .put(new com.getcapacitor.JSObject().put("id", "a").put("title", "One"))
+                    .put(new com.getcapacitor.JSObject().put("id", "b").put("title", "Two")));
+            view.scene(new com.getcapacitor.JSObject().put("scene", scene), selected::set);
+            layout.run();
+            View first = view.items.getChildAt(0);
+            assertTrue(first.isSelected());
+            int before = view.panel.getTop();
             view.move.performClick();
             layout.run();
-            assertTrue(view.panel.getTop() < 600);
+            assertTrue(view.panel.getTop() < before);
+            assertSame(first, view.items.getChildAt(0));
+            assertTrue(first.isSelected());
+            assertNull(selected.get());
+            view.items.getChildAt(1).performClick();
+            assertEquals("b", selected.get());
         });
     }
 }

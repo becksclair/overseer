@@ -1,5 +1,10 @@
 import { expect, test } from "bun:test";
-import { VoiceScenes, assistantSceneRequest } from "./voice-scenes.ts";
+import {
+  VoiceScenes,
+  assistantSceneRequest,
+  authorizeSceneTools,
+  sceneHostTool,
+} from "./voice-scenes.ts";
 import type { ApparitionLayout } from "@overseer/protocol";
 
 const id = crypto.randomUUID();
@@ -8,28 +13,27 @@ const deliveryId = crypto.randomUUID();
 const revision = 1;
 const response = { trust: "untrusted" as const, text: "", durationMs: 0, isError: false };
 const layout: ApparitionLayout = { id, revision, items: [{ id: "one", bounds: [10, 20, 30, 40] }] };
+const sceneState = {
+  id,
+  revision,
+  title: "choices",
+  body: "",
+  presented: false,
+  scene: {
+    layout: "row" as const,
+    position: "center" as const,
+    motion: "none" as const,
+    items: [{ id: "one", title: "One" }],
+  },
+};
 function setup(beforeWrite?: () => Promise<void>) {
   let live = true;
   const calls: unknown[] = [];
+  const state = structuredClone(sceneState);
   const host = new VoiceScenes(
     {
       async callReadOnlyTool() {
-        return {
-          ...response,
-          data: {
-            id,
-            revision,
-            title: "choices",
-            body: "",
-            presented: false,
-            scene: {
-              layout: "row",
-              position: "center",
-              motion: "none",
-              items: [{ id: "one", title: "One" }],
-            },
-          },
-        };
+        return { ...response, data: state };
       },
       async callTool(server, name, args, options) {
         if (beforeWrite) await beforeWrite();
@@ -42,6 +46,7 @@ function setup(beforeWrite?: () => Promise<void>) {
   );
   return {
     host,
+    state,
     calls,
     expire() {
       live = false;
@@ -49,6 +54,24 @@ function setup(beforeWrite?: () => Promise<void>) {
   };
 }
 const allow = () => true;
+const ready = { type: "poll" as const, id, revision, canMove: true };
+const movedLayout: ApparitionLayout = {
+  ...layout,
+  items: [{ id: "one", bounds: [2, 4, 22, 44] }],
+};
+
+async function showScene(host: VoiceScenes) {
+  const controller = new AbortController();
+  const show = host.control({ id, revision, command: "show" }, allow, controller.signal);
+  try {
+    await Bun.sleep(0);
+    await host.receive({ type: "layout", layout }, allow);
+  } finally {
+    controller.abort();
+  }
+  expect(await show).toContain("draw");
+}
+
 const unavailable = async () => {
   throw new Error("Unexpected read");
 };
@@ -76,7 +99,6 @@ test("command receipts require the actual revision, visible items and matching m
   await host.receive({ type: "layout", layout }, allow);
   expect(await show).toContain("draw");
   const move = host.control({ id, revision, command: "move" }, allow);
-  const ready = { type: "poll" as const, id, revision, canMove: true };
   const command = await host.receive(ready, allow);
   if (!("requestId" in command) || !command.requestId) throw new Error("Missing command");
   await host.receive({ type: "layout", layout, requestId: crypto.randomUUID() }, allow);
@@ -112,7 +134,9 @@ test("command receipts require the actual revision, visible items and matching m
     ],
   ]);
   const leave = host.control({ id, revision, command: "leave" }, allow);
-  await host.receive({ type: "dismiss", id }, allow);
+  const close = await host.receive(ready, allow);
+  if (!("requestId" in close) || !close.requestId) throw new Error("Missing leave command");
+  await host.receive({ type: "dismiss", id, requestId: close.requestId }, allow);
   expect(await leave).toContain("Closed");
   expect(await host.receive({ type: "poll" }, allow)).toEqual({ idle: true });
 });
@@ -260,7 +284,6 @@ test("a lost poll delivers the same command until acknowledged, only on the sett
   await Bun.sleep(0);
   await host.receive({ type: "layout", layout }, allow);
   await show;
-  const ready = { type: "poll" as const, id, revision, canMove: true };
   const move = host.control({ id, revision, command: "move" }, allow);
   const first = await host.receive(ready, allow);
   if (!("requestId" in first) || !first.requestId) throw new Error("Missing command");
@@ -280,12 +303,10 @@ test("a lost poll delivers the same command until acknowledged, only on the sett
   const leave = host.control({ id, revision, command: "leave" }, allow);
   const original = await host.receive(ready, allow);
   const repeated = await host.receive(ready, allow);
-  await host.receive({ type: "dismiss", id }, allow);
+  if (!("requestId" in original) || !original.requestId) throw new Error("Missing leave command");
+  await host.receive({ type: "dismiss", id, requestId: original.requestId }, allow);
   expect(await leave).toContain("Closed");
-  expect(repeated).toMatchObject({ command: "leave" });
-  expect(repeated).toMatchObject({
-    requestId: "requestId" in original ? original.requestId : null,
-  });
+  expect(repeated).toMatchObject({ command: "leave", requestId: original.requestId });
 });
 
 test("a move arriving during handoff stays pending for the next settled draw", async () => {
@@ -302,4 +323,223 @@ test("a move arriving during handoff stays pending for the next settled draw", a
   await move;
   expect(busy).not.toHaveProperty("command");
   expect(settled).toMatchObject({ command: "move" });
+});
+
+test("move compares the tagged draw with the bounds at first delivery", async () => {
+  const { host } = setup();
+  await showScene(host);
+  const controller = new AbortController();
+  const move = host.control({ id, revision, command: "move" }, allow, controller.signal);
+  const beforeDelivery: ApparitionLayout = {
+    ...layout,
+    items: [{ id: "one", bounds: [12, 24, 32, 44] }],
+  };
+  try {
+    await host.receive({ type: "layout", layout: beforeDelivery }, allow);
+    const command = await host.receive(ready, allow);
+    if (!("requestId" in command) || !command.requestId) throw new Error("Missing move command");
+    const receipt = { type: "layout" as const, requestId: command.requestId };
+    await host.receive({ ...receipt, layout: beforeDelivery }, allow);
+    expect(await host.receive(ready, allow)).toMatchObject({ requestId: command.requestId });
+
+    await host.receive({ type: "layout", layout: movedLayout }, allow);
+    expect(await host.receive(ready, allow)).toMatchObject({ requestId: command.requestId });
+    await host.receive({ ...receipt, layout: movedLayout }, allow);
+  } finally {
+    controller.abort();
+  }
+  expect(await move).toContain("draw");
+});
+
+test("a known newer scene revision prevents dispatch of a stale move", async () => {
+  const { host } = setup();
+  await showScene(host);
+  host.remember({ ...sceneState, revision: revision + 1 });
+  expect(await host.control({ id, revision, command: "move" }, allow)).toContain("Refresh");
+  await expect(host.receive(ready, allow)).rejects.toThrow("Stale scene");
+});
+
+test("a superseded move cannot succeed on a late matching draw", async () => {
+  const { host } = setup();
+  await showScene(host);
+  const move = host.control({ id, revision, command: "move" }, allow);
+  const command = await host.receive(ready, allow);
+  if (!("requestId" in command) || !command.requestId) throw new Error("Missing move command");
+  host.remember({ ...sceneState, revision: revision + 1 });
+  await expect(
+    host.receive({ type: "layout", layout: movedLayout, requestId: command.requestId }, allow),
+  ).rejects.toThrow("Refresh scene");
+  expect(await move).toContain("No fresh");
+});
+
+test.each(["missing", "different"])(
+  "an explicit leave is not acknowledged by a dismiss with a %s request ID",
+  async (kind) => {
+    const { host } = setup();
+    await showScene(host);
+    const leave = host.control({ id, revision, command: "leave" }, allow);
+    expect(await host.receive(ready, allow)).toMatchObject({
+      command: "leave",
+      requestId: expect.any(String),
+    });
+    await host.receive(
+      { type: "dismiss", id, ...(kind === "different" && { requestId: crypto.randomUUID() }) },
+      allow,
+    );
+    expect(await leave).not.toContain("Closed");
+  },
+);
+
+test.each([
+  "Mueve las tarjetas para que pueda pulsar cómo llegar",
+  "A ver... eh, mueve las tarjetas para que pueda tocar el botón.",
+  "Move those aside so I can still tap Directions.",
+])("local placement keeps the drawn scene and does not write to Apparition: %s", async (text) => {
+  const { host, calls } = setup();
+  await host.receive({ type: "open", generation: 1 }, allow);
+  await showScene(host);
+  host.speechStarted();
+  const result = host.routePhone(text);
+  const move = await host.receive(ready, allow);
+  expect(move).toMatchObject({ command: "move", id, revision });
+  if (!("requestId" in move)) throw new Error("Missing move");
+  await host.receive({ type: "layout", requestId: move.requestId, layout: movedLayout }, allow);
+  expect(await result).toContain("changed bounds");
+  expect(calls).toEqual([]);
+  expect(host.phoneActive()).toBeTrue();
+});
+
+test("phone controller requests and choices never grant leave to the operator", async () => {
+  const { host } = setup();
+  await host.receive({ type: "open", generation: 1 }, allow);
+  await showScene(host);
+  expect(host.routePhone("Selecciona la de la izquierda")).toBeUndefined();
+  expect(host.routePhone("Mueve las tarjetas a la tele")).toBeUndefined();
+  for (const text of [
+    "No cierres las tarjetas",
+    "Don't close them",
+    "Can you keep them open?",
+    "Puedes cerrar las tarjetas de la tele",
+  ]) {
+    expect(host.routePhone(text)).toBeUndefined();
+  }
+  expect(await host.routePhone("Y deja el móvil que mando")).toContain("Kept");
+  expect(await host.receive(ready, allow)).not.toHaveProperty("command");
+  expect(
+    sceneHostTool.inputSchema.safeParse({ id, revision, command: "leave" }).success,
+  ).toBeFalse();
+});
+
+test.each([
+  "close them",
+  "Could you hide the panel, please?",
+  "¿Puedes cerrar las tarjetas?",
+  "Ciérralas",
+])("explicit dismissal of the visible phone panel: %s", async (text) => {
+  const { host } = setup();
+  await host.receive({ type: "open", generation: 1 }, allow);
+  await showScene(host);
+  const leaving = host.routePhone(text);
+  const command = await host.receive(ready, allow);
+  if (!("requestId" in command)) throw new Error("Missing leave");
+  expect(command.command).toBe("leave");
+  await host.receive({ type: "dismiss", id, requestId: command.requestId }, allow);
+  expect(await leaving).toContain("Closed");
+});
+
+test("only explicit reshow recovers the last draw and current selection on the same call", async () => {
+  const { host, state, calls } = setup();
+  const again = "Sí, vuelve a mostrarla, a ver";
+  await host.receive({ type: "open", generation: 1 }, allow);
+  await showScene(host);
+  const close = host.routePhone("Cierra las tarjetas");
+  const command = await host.receive(ready, allow);
+  if (!("requestId" in command)) throw new Error("Missing leave");
+  await host.receive({ type: "dismiss", id, requestId: command.requestId }, allow);
+  expect(await close).toContain("Closed");
+  expect(await host.routePhone(again)).toContain("gesture");
+  await host.receive({ type: "open", generation: 2 }, allow);
+  expect(await host.receive({ type: "poll" }, allow)).toEqual({ idle: true });
+  state.revision++;
+  Object.assign(state.scene, { selected: "one" });
+  const result = host.routePhone(again);
+  await Bun.sleep(0);
+  expect(await host.receive({ type: "poll" }, allow)).toMatchObject({
+    id,
+    revision: 2,
+    scene: { selected: "one" },
+  });
+  await host.receive(
+    { type: "layout", layout: { ...layout, revision: 2, selected: "one" } },
+    allow,
+  );
+  expect(await result).toContain("draw");
+  expect(calls).toEqual([]);
+  host.reset();
+  expect(host.routePhone(again)).toBeUndefined();
+});
+
+test("voice TV shares preserve the phone and require explicit full screen for canvas", async () => {
+  const { host } = setup();
+  await showScene(host);
+  let request = "Pon las tarjetas en la tele sobre el reloj y deja el móvil de mando";
+  const authorize = authorizeSceneTools(allow, () => request, host);
+  const invoke = (name: string, args: Record<string, unknown> = {}) =>
+    authorize({
+      plugin: "apparition",
+      server: "apparition",
+      tool: { name, inputSchema: {} },
+      arguments: { id, revision, ...args },
+      permissionTier: "full_access",
+      decision: "allow",
+    });
+  expect(await invoke("present", { mode: "overlay" })).toBeTrue();
+  expect(await invoke("present", { mode: "canvas" })).toBeFalse();
+  expect(await invoke("detach_scene")).toBeFalse();
+  expect(await invoke("dismiss")).toBeFalse();
+  expect(await invoke("send_scene", { moveFrom: { receiverId, deliveryId } })).toBeFalse();
+  expect(await invoke("dismiss", { target: "tv" })).toBeTrue();
+  expect(await invoke("interact", { type: "select", itemId: "one" })).toBeTrue();
+  request = "Ponlas en la tele, no a pantalla completa";
+  expect(await invoke("present", { mode: "canvas" })).toBeFalse();
+  request = "Pon las tarjetas en la tele, el reloj está a pantalla completa";
+  expect(await invoke("present", { mode: "canvas" })).toBeFalse();
+  request = "Pon las tarjetas en la tele a pantalla completa, sin quitar el mando del móvil";
+  expect(await invoke("present", { mode: "canvas" })).toBeTrue();
+  request = "Put them full screen, not overlay";
+  expect(await invoke("present", { mode: "canvas" })).toBeTrue();
+  request = "Ponlas a pantalla completa, no sobre el reloj";
+  expect(await invoke("present", { mode: "canvas" })).toBeTrue();
+  request = "Put them full screen, actually use overlay";
+  expect(await invoke("present", { mode: "canvas" })).toBeFalse();
+  request = "Use overlay, not full screen";
+  expect(await invoke("present", { mode: "canvas" })).toBeFalse();
+  request = "Ponlas en la tele a pantalla completa";
+  expect(await invoke("present", { mode: "canvas" })).toBeTrue();
+});
+
+test("explicit reshow asks a still-polling phone for a new draw at the same revision", async () => {
+  const { host, calls } = setup();
+  await host.receive({ type: "open", generation: 1 }, allow);
+  await showScene(host);
+  await host.receive({ type: "layout", layout: { ...layout, items: [] } }, allow);
+  const showing = host.routePhone("Sí, vuelve a mostrarla, a ver");
+  await Bun.sleep(0);
+  try {
+    const draw = await host.receive(ready, allow);
+    expect({ ...draw }).toMatchObject({
+      id,
+      revision,
+      command: "show",
+      requestId: expect.any(String),
+    });
+    if (!("requestId" in draw)) throw new Error("Missing redraw");
+    await host.receive({ type: "layout", layout }, allow);
+    expect(await host.receive(ready, allow)).toMatchObject({ requestId: draw.requestId });
+    await host.receive({ type: "layout", layout, requestId: draw.requestId }, allow);
+    expect(await showing).toContain("draw");
+    expect(calls).toEqual([]);
+  } finally {
+    host.reset();
+  }
 });

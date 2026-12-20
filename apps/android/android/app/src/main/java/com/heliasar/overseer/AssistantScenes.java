@@ -39,13 +39,13 @@ final class AssistantScenes {
     private String id, receiver, delivery;
     private int revision;
     private String selected;
-    private boolean handedOff, attaching, selecting, moved;
+    private boolean handedOff, attaching, selecting, awaitingDraw;
     private volatile boolean stopped;
     private JSONArray remoteItems;
     private Bundle futureDraw;
     private final HashSet<String> keys = new HashSet<>();
     private boolean closing;
-    private String moveId;
+    private String drawId;
 
     private final Runnable timeout = () -> fallback(false);
 
@@ -115,7 +115,7 @@ final class AssistantScenes {
         if (stopped || closing) return;
         long started = SystemClock.elapsedRealtime();
         JSObject event = new JSObject().put("type", "poll").put("canMove", prepared && !attaching);
-        if (moveId != null) event.put("applied", moveId);
+        if (drawId != null) event.put("applied", drawId);
         if (id != null) event.put("id", id).put("revision", revision);
         post(event, response -> {
             if (closing) return;
@@ -124,18 +124,19 @@ final class AssistantScenes {
             } else if (response.has("command") && response.optString("id").equals(id)
                     && response.optInt("revision") == revision
                     && SystemClock.elapsedRealtime() - started < response.optLong("remainingMs")) {
-                if ("leave".equals(response.optString("command"))) {
-                    dismiss();
+                String request = response.optString("requestId", null);
+                String action = response.optString("command");
+                if (request != null && "leave".equals(action)) {
+                    dismiss(request);
                     return;
                 }
-                String request = response.optString("requestId", null);
-                if (prepared && !attaching && request != null && !request.equals(moveId)
-                        && "move".equals(response.optString("command"))) {
-                    moveId = request;
-                    moved = true;
-                    if (handedOff) command("move");
+                if (prepared && !attaching && request != null && !request.equals(drawId)
+                        && ("move".equals(action) || "show".equals(action))) {
+                    drawId = request;
+                    awaitingDraw = true;
+                    if (handedOff) command(action);
                     else {
-                        panel.move();
+                        if ("move".equals(action)) panel.move();
                         afterDraw();
                     }
                 }
@@ -191,7 +192,7 @@ final class AssistantScenes {
         JSObject layout = new JSObject().put("id", id).put("revision", revision).put("items", items);
         if (selected != null) layout.put("selected", selected);
         JSObject event = new JSObject().put("type", "layout").put("layout", layout);
-        if (moveId != null && (changed || !moved)) event.put("requestId", moveId);
+        if (drawId != null && (changed || !awaitingDraw)) event.put("requestId", drawId);
         post(event, ignored -> {});
     }
 
@@ -210,8 +211,8 @@ final class AssistantScenes {
                             !source.isShown() || expected != revision) return;
                     JSONArray items = source.visibleItems();
                     if (items.length() == 0) return;
-                    report(items, moved);
-                    moved = false;
+                    report(items, awaitingDraw);
+                    awaitingDraw = false;
                     if (!prepared && !stopped && session != null) prepare();
                 });
             }
@@ -242,7 +243,7 @@ final class AssistantScenes {
                 if (closing || !active() || (!attaching && !handedOff)) return;
                 try {
                     if (code == 0 || data == null) {
-                        if (handedOff) dismiss();
+                        if (handedOff) dismiss(null);
                         else fallback(data != null && "overlay_permission".equals(data.getString("reason")));
                     } else if (code == 1 && receiver == null && attaching) {
                         receiver = UUID.fromString(data.getString("receiverId")).toString();
@@ -307,8 +308,8 @@ final class AssistantScenes {
         MAIN.removeCallbacks(timeout);
         handedOff = true;
         attaching = false;
-        report(items, moved);
-        moved = false;
+        report(items, awaitingDraw);
+        awaitingDraw = false;
         if (session != null) {
             var source = session;
             panel = null;
@@ -344,7 +345,7 @@ final class AssistantScenes {
         }
     }
 
-    private void dismiss() {
+    private void dismiss(String requestId) {
         if (closing || stopped) return;
         closing = true;
         MAIN.removeCallbacks(timeout);
@@ -352,7 +353,9 @@ final class AssistantScenes {
         if (id != null && active()) {
             command("leave");
             delivery = null;
-            post(new JSObject().put("type", "dismiss").put("id", id), ignored -> stop());
+            JSObject event = new JSObject().put("type", "dismiss").put("id", id);
+            if (requestId != null) event.put("requestId", requestId);
+            post(event, ignored -> stop());
         } else stop();
         if (source != null) source.finish();
     }
@@ -360,7 +363,7 @@ final class AssistantScenes {
     void hidden() {
         if (!handedOff) {
             session = null;
-            dismiss();
+            dismiss(null);
         }
     }
 
