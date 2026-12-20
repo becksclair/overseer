@@ -942,6 +942,7 @@ async function startDaemon(
         | "desktopMode"
         | "desktopWaiting"
         | "desktopSpeech"
+        | "sceneSpeechStarted"
         | "desktopJudging"
         | "allowDesktopPhrase"
         | "handleDesktopRequest"
@@ -1083,6 +1084,7 @@ async function startDaemon(
     },
     onSidebandReconnected: (call) => voice?.handleOpenAiSidebandReconnected(call),
     desktopMode: (sessionId, providerSessionId) => voice?.desktopMode(sessionId, providerSessionId),
+    onSceneSpeechStarted: (edge) => voice?.sceneSpeechStarted(edge),
     onDesktopSpeech: (edge) => voice?.desktopSpeech(edge),
     onDesktopJudging: (turn) => voice?.desktopJudging(turn),
     onDesktopRoute: (operation) => desktopTelemetry({ kind: "route", operation }),

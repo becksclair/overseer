@@ -12,7 +12,25 @@ const revision = z.int().positive();
 const key = z.string().regex(/^[A-Za-z0-9_-]{1,80}$/);
 const interaction = { id, revision, itemId: key };
 
+export const apparitionLayoutSchema = z.strictObject({
+  id,
+  revision,
+  selected: key.optional(),
+  items: z
+    .array(
+      z.strictObject({
+        id: key,
+        bounds: z
+          .tuple([z.int(), z.int(), z.int(), z.int()])
+          .refine(([l, t, r, b]) => r > l && b > t),
+      }),
+    )
+    .max(3),
+});
+export type ApparitionLayout = z.infer<typeof apparitionLayoutSchema>;
+
 export const apparitionRequestSchema = z.union([
+  apparitionLayoutSchema.extend({ type: z.literal("layout") }),
   z.strictObject({ id, revision: revision.optional() }),
   z.strictObject({ ...interaction, type: z.literal("select") }),
   z.strictObject({ ...interaction, type: z.literal("action"), actionId: key }),

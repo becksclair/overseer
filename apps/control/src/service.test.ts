@@ -1,3 +1,4 @@
+import { VoiceScenes } from "./voice-scenes.ts";
 import { Database } from "bun:sqlite";
 import { createHash, createHmac } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -153,6 +154,9 @@ function enrollTestDevice(
   ledger.enrollAndroidDevice({ ticket: payload.ticket, deviceId, credential, displayName });
 }
 
+const unavailable = async () => {
+  throw new Error("Unexpected read");
+};
 describe("control service", () => {
   test("turns Gemini off unless the daemon enables it", async () => {
     const ledger = new Ledger(":memory:");
@@ -1157,6 +1161,65 @@ describe("control service", () => {
       }
     },
   );
+
+  test("assistant scene polls require the same enrolled phone, connection epoch and call", async () => {
+    const ledger = new Ledger(":memory:");
+    const deviceId = crypto.randomUUID(),
+      callId = crypto.randomUUID();
+    enrollTestDevice(ledger, deviceId, "p".repeat(43), "Phone");
+    const host = new VoiceScenes(
+      { callTool: unavailable, callReadOnlyTool: unavailable },
+      () => true,
+    );
+    const service = createControlService({
+      ledger,
+      authenticate: (req) =>
+        req.headers.has("admin")
+          ? { kind: "admin" }
+          : { kind: "device", deviceId: req.headers.get("device") ?? deviceId },
+      prepareSession: async () => ({ commit() {}, rollback() {} }),
+      voiceScenes: (session, epoch, owner, call) =>
+        session === "voice" && owner === "android" && call === callId ? host : undefined,
+    });
+    try {
+      const base = "127.0.0.1:" + service.port;
+      const client = await SocketInbox.open("ws://" + base + "/v1/control", {});
+      client.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice",
+          voiceCallId: callId,
+          owner: "android",
+          provider: "openai",
+          callLocality: 1,
+          callDevice: { kind: "phone", name: "Test" },
+        }),
+      );
+      const { connectionEpoch: epoch } = await client.next("session");
+      const post = (extra = {}, headers: Record<string, string> = {}) =>
+        fetch("http://" + base + "/v1/assistant/scene", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            sessionId: "voice",
+            epoch,
+            callId,
+            event: { type: "poll" },
+            ...extra,
+          }),
+        });
+      expect((await post({}, { admin: "1" })).status).toBe(403);
+      expect((await post({}, { device: crypto.randomUUID() })).status).toBe(403);
+      expect((await post({ epoch: epoch + 1 })).status).toBe(403);
+      expect((await post({ callId: crypto.randomUUID() })).status).toBe(403);
+      expect((await post({ event: { type: "send_scene" } })).status).toBe(400);
+      expect(await (await post()).json()).toEqual({ idle: true });
+      client.socket.close();
+    } finally {
+      await service.close();
+      ledger.close();
+    }
+  });
 
   test("silent iPad threads retain the device label without advertising phone actions", async () => {
     const ledger = new Ledger(":memory:");

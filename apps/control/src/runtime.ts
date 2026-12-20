@@ -1,3 +1,4 @@
+import { VoiceScenes } from "./voice-scenes.ts";
 import { SQLiteError } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
 import {
@@ -1543,7 +1544,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   let service: ReturnType<typeof createControlService>;
   /** For a task whose earlier parts were spoken as they came in, the replies not yet spoken. */
   const toldEarlier = new Map<string, string[]>();
-  const terminalOutputForVoice = (event: EventEnvelope) => {
+  const terminalOutputForVoice = (event: EventEnvelope, scenes?: VoiceScenes) => {
+    if (scenes && event.type === "TaskCompleted" && event.payload.summary) {
+      const summary = scenes.forSpeech(event.payload.summary);
+      if (summary !== event.payload.summary) {
+        if (event.taskId) toldEarlier.delete(event.taskId);
+        return { status: "completed", summary };
+      }
+    }
     const rest = event.taskId ? toldEarlier.get(event.taskId) : undefined;
     if (rest === undefined || event.type !== "TaskCompleted")
       return normalizedTerminalOutput(ledger, event);
@@ -1689,6 +1697,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     }
   };
   type OpenAiConnection = {
+    scenes?: VoiceScenes;
     desktopAttemptId?: string;
     forkParent?: string;
     closedAtMs?: number;
@@ -3144,9 +3153,15 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         voiceSessionId: claimed.sessionId,
         providerSessionId: claimed.providerSessionId,
         providerCallId: claimed.providerCallId,
-        output: offered === undefined ? terminalOutputForVoice(event) : { status: "unavailable" },
-        responseInstructions: controlPrompts(sessionLocale(claimed.sessionId))
-          .terminalResultResponseInstructions,
+        output:
+          offered === undefined
+            ? terminalOutputForVoice(event, openAi.scenes)
+            : { status: "unavailable" },
+        responseInstructions:
+          controlPrompts(sessionLocale(claimed.sessionId)).terminalResultResponseInstructions +
+          (openAi.scenes?.context()
+            ? " For a screen presentation only report the send or the failure. There is no TV visibility or playback evidence in this call. Never say the caller can see the result."
+            : ""),
       });
       if (offered === undefined) {
         contextLedger?.delivered(claimed.sessionId, claimed.taskId, event.type);
@@ -5826,6 +5841,46 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     service = createControlService({
       ...options,
       ledger,
+      voiceScenes(sessionId, epoch, owner, callId) {
+        const c = openAiConnections.get(sessionId);
+        if (
+          !options.apparition ||
+          !c ||
+          c.owner !== owner ||
+          c.connectionEpoch !== epoch ||
+          (callId !== undefined && callId !== c.voiceCallId) ||
+          (owner === "android" && (!c.voiceCallId || c.callDevice?.kind !== "phone"))
+        )
+          return;
+        const current = () => {
+          const binding = ledger.operatorGeneration(sessionId);
+          return (
+            openAiConnections.get(sessionId) === c &&
+            c.state === "ready" &&
+            !c.standby &&
+            !c.endingReason &&
+            c.connectionEpoch === epoch &&
+            c.toolContext?.connectionEpoch === epoch &&
+            !!binding &&
+            binding.threadGeneration === c.toolContext.threadGeneration &&
+            binding.contextEpoch === c.toolContext.contextEpoch &&
+            !privateVoiceSession(sessionId) &&
+            sessionTrustTier(sessionId) === "owner" &&
+            !isPhoneCallSessionId(sessionId)
+          );
+        };
+        if (!current()) return;
+        return (c.scenes ??= new VoiceScenes(options.apparition, current, (brief, isCurrent) => {
+          options.openAiRealtime?.addBackground?.({
+            voiceSessionId: sessionId,
+            providerSessionId: c.providerSessionId,
+            brief,
+            trust: "untrusted",
+            volatile: true,
+            isCurrent,
+          });
+        }));
+      },
       hasPendingCallUsage(sessionId, logicalCallId) {
         for (const call of pendingEpisodeRefines.values()) {
           if (call.voiceSessionId === sessionId && call.logicalCallId === logicalCallId)
@@ -8794,7 +8849,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         providerCallId: delegation.providerCallId,
         output:
           typeof output.summary === "string"
-            ? { ...output, summary: voiceSummary(ledger, task.sessionId, output.summary) }
+            ? {
+                ...output,
+                summary: voiceSummary(
+                  ledger,
+                  task.sessionId,
+                  connection.scenes?.forSpeech(output.summary) ?? output.summary,
+                ),
+              }
             : output,
         createResponse: false,
       });
@@ -10785,7 +10847,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     // The background goes only to the operator: the task stays her words, which the turn and
     // reply judges and the task title read.
     await dispatchPending(pending, {
-      background: externalPhoneSession ? undefined : backgroundFor(call.voiceSessionId),
+      background: externalPhoneSession
+        ? undefined
+        : [backgroundFor(call.voiceSessionId), connection.scenes?.context()]
+            .filter(Boolean)
+            .join("\n") || undefined,
       foregroundTools:
         toolContext && isCurrentCall()
           ? {
@@ -11874,6 +11940,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         voiceSessionId: delegation.voiceSessionId,
         providerSessionId: delegation.providerSessionId,
       });
+    },
+    sceneSpeechStarted({
+      voiceSessionId,
+      providerSessionId,
+    }: {
+      voiceSessionId: string;
+      providerSessionId: string;
+    }) {
+      const connection = openAiConnections.get(voiceSessionId);
+      if (connection?.providerSessionId === providerSessionId) connection.scenes?.speechStarted();
     },
     activeOpenAiProviderSessionId(sessionId: string): string | undefined {
       const voice = openAiConnections.get(sessionId);

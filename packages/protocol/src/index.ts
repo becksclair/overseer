@@ -2,6 +2,8 @@ import { z } from "zod";
 import { draftEditPayloadSchema, draftRespondPayloadSchema } from "./draft-card.ts";
 export {
   apparitionMarker,
+  apparitionLayoutSchema,
+  type ApparitionLayout,
   apparitionFallback,
   withoutApparition,
   apparitionRequestSchema,

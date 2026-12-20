@@ -17,6 +17,8 @@ export const DEFAULT_CORE_BRAIN_TOOLS: ReadonlySet<string> = new Set([
   "peek_context",
   "search_pointers",
   "list_plugins",
+  "apparition_host",
+  "nearby_places",
   "spawn_agent",
   "send_input",
   "wait_agent",
