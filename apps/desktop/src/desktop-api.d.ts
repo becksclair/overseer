@@ -131,9 +131,9 @@ interface Window {
     };
     camera: {
       available(): Promise<boolean>;
-      access(shared?: boolean): Promise<
-        { granted: true; synthetic?: boolean } | { granted: false; reason: string }
-      >;
+      access(
+        shared?: boolean,
+      ): Promise<{ granted: true; synthetic?: boolean } | { granted: false; reason: string }>;
       begin(input: {
         shared: boolean;
         cameraId: string;
