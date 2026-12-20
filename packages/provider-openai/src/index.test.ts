@@ -1460,7 +1460,7 @@ describe("OpenAiLiveGateway", () => {
     const usage = (ratio: number) =>
       live.push({
         type: "session.usage.updated",
-        usage: { seconds: 60, active_seconds: 45, paused_seconds: 15, cost_usd: 0.0425 },
+        usage: { seconds: 60 },
         context_window: { usage_ratio: ratio },
       });
     usage(0.6);
@@ -1468,12 +1468,6 @@ describe("OpenAiLiveGateway", () => {
     expect(live.appends("instructions")).toHaveLength(0);
     usage(0.92);
     usage(0.31);
-    expect(live.usage.at(-1)).toMatchObject({
-      activeSeconds: 45,
-      pausedSeconds: 15,
-      reportedCostUsd: 0.0425,
-      contextRatio: 0.31,
-    });
     const [reseed] = live.appends("instructions");
     expect(reseed?.delegation_id).toBeNull();
     expect(reseed?.content).toContain("just compacted");
@@ -2364,8 +2358,18 @@ describe("OpenAiLiveGateway", () => {
           live.push({ type: "session.paused" });
           live.push({ type: "session.resumed" });
         } else if (boundary === "compaction") {
-          for (const usage_ratio of [0.92, 0.15])
-            live.push({ type: "session.usage.updated", context_window: { usage_ratio } });
+          live.push({ type: "session.usage.updated", context_window: { usage_ratio: 0.92 } });
+          live.push({
+            type: "session.usage.updated",
+            context_window: { usage_ratio: 0.15 },
+            usage: { seconds: 60, active_seconds: 45, paused_seconds: 15, cost_usd: 0.0425 },
+          });
+          expect(live.usage.at(-1)).toMatchObject({
+            activeSeconds: 45,
+            pausedSeconds: 15,
+            reportedCostUsd: 0.0425,
+            contextRatio: 0.15,
+          });
         } else await Bun.sleep(70);
         live.delegate("after_reset");
         await Bun.sleep(70);
