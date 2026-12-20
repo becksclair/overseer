@@ -25,7 +25,11 @@ export function fenceContext(value: string): string {
 }
 
 export function frameLabel(frame: CameraFrame): string {
-  return `Frame ${frame.id}, scene time ${(frame.atMs / 1000).toFixed(1)} s:`;
+  const view =
+    frame.moveId === undefined
+      ? ""
+      : ` camera viewpoint ${frame.moveId} (a changed viewpoint means the camera moved),`;
+  return `Frame ${frame.id},${view} scene time ${(frame.atMs / 1000).toFixed(1)} s:`;
 }
 
 export function frameDataUrl(frame: CameraFrame): string {

@@ -22,10 +22,11 @@ export async function resolveCameraAccess(options: {
   platform: NodeJS.Platform;
   preferences: CameraAccessPreferences;
   synthetic: boolean;
+  shared?: boolean;
 }): Promise<CameraAccess> {
   const { platform, preferences, synthetic } = options;
   if (synthetic) return { granted: true, synthetic: true };
-  if (platform !== "darwin") return { granted: true };
+  if (options.shared || platform !== "darwin") return { granted: true };
   const status = preferences.getMediaAccessStatus("camera");
   if (status === "granted") return { granted: true };
   if (status === "not-determined" && (await preferences.askForMediaAccess("camera")))

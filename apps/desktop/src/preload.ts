@@ -96,9 +96,14 @@ if (regionOverlay) {
     },
     camera: {
       available: () => ipcRenderer.invoke("camera-available"),
-      access: () => ipcRenderer.invoke("camera-access"),
-      begin: (input: { cameraId: string; sessionId: string; connectionEpoch: number }) =>
-        ipcRenderer.invoke("camera-begin", input),
+      access: (shared = false) => ipcRenderer.invoke("camera-access", shared),
+      begin: (input: {
+        shared: boolean;
+        cameraId: string;
+        sessionId: string;
+        connectionEpoch: number;
+      }) => ipcRenderer.invoke("camera-begin", input),
+      sharedView: (id: string) => ipcRenderer.invoke("camera-shared-view", id),
       frame: (frame: unknown) => ipcRenderer.invoke("camera-frame", frame),
       identityHint: (input: unknown) => ipcRenderer.invoke("camera-identity-hint", input),
       identityModels: () => ipcRenderer.invoke("camera-identity-models"),

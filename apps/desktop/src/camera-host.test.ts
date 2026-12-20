@@ -73,6 +73,21 @@ function fixture() {
 }
 
 describe("camera host", () => {
+  test("only the chosen shared camera in a visible, current call may request a view", async () => {
+    const { host, state } = fixture();
+    const input = { cameraId: ID, sessionId: "s 1", connectionEpoch: 3 };
+    expect(await host.sharedView(ID)).toBe("ended");
+    expect(host.begin(input)).toEqual({ ok: true });
+    expect(await host.sharedView(ID)).toBe("ended");
+    expect(host.begin({ ...input, shared: true })).toEqual({ ok: true });
+    expect(await host.sharedView(OTHER_ID)).toBe("ended");
+    state.canShow = false;
+    expect(await host.sharedView(ID)).toBe("ended");
+    state.canShow = true;
+    state.connection = undefined;
+    expect(await host.sharedView(ID)).toBe("ended");
+  });
+
   test("begins only for the connection that is open", () => {
     const { host, state } = fixture();
     expect(host.begin({ cameraId: ID, sessionId: "other", connectionEpoch: 3 }).ok).toBe(false);

@@ -6,6 +6,7 @@
  * process as typed arrays and no image is turned into a data URL, logged or stored.
  */
 import { createBrowserCameraIdentityRuntime } from "./camera-identity-runtime.ts";
+import { camKontrolSource } from "./cam-kontrol-source.ts";
 import { captureCamera } from "./camera-capture.ts";
 import {
   cameraFrameFromCandidate,
@@ -33,6 +34,7 @@ export interface CameraElements {
 
 /** What a script supplies in a scripted run, in place of the device. */
 type SyntheticCameraWindow = Window & {
+  overseerSyntheticSharedView?: Window["overseer"]["camera"]["sharedView"];
   overseerSyntheticCamera?: () => MediaStream | Promise<MediaStream>;
 };
 
@@ -85,10 +87,18 @@ export function bindCamera(elements: CameraElements): BoundCameraController {
   let shownNotice: string | undefined;
   let lastAnnouncement = "";
 
+  const source = document.querySelector<HTMLSelectElement>("#camera-source")!;
   const ports: CameraPorts = {
     checkAvailable: () => window.overseer.camera.available(),
-    requestAccess: () => window.overseer.camera.access(),
+    requestAccess: () => window.overseer.camera.access(source.value === "shared"),
     async openSource(access) {
+      if (source.value === "shared") {
+        const read = access.synthetic
+          ? (window as SyntheticCameraWindow).overseerSyntheticSharedView
+          : window.overseer.camera.sharedView;
+        if (!read) throw new Error("The scripted run supplied no shared view.");
+        return camKontrolSource(preview, read);
+      }
       const opened = await openStream(access.synthetic);
       let capture: ReturnType<typeof captureCamera> | undefined;
       let released = false;
@@ -122,7 +132,11 @@ export function bindCamera(elements: CameraElements): BoundCameraController {
       } satisfies CameraSource;
     },
     begin: (cameraId, sessionIdentity) =>
-      window.overseer.camera.begin({ cameraId, ...sessionIdentity }),
+      window.overseer.camera.begin({
+        cameraId,
+        ...sessionIdentity,
+        shared: source.value === "shared",
+      }),
     sendFrame: (cameraId, frame) => window.overseer.camera.frame({ cameraId, ...frame }),
     end: (cameraId) => window.overseer.camera.end(cameraId),
     newId: () => crypto.randomUUID(),
@@ -145,6 +159,7 @@ export function bindCamera(elements: CameraElements): BoundCameraController {
   };
 
   const render = (view: CameraView) => {
+    source.disabled = view.state !== "off";
     button.hidden = !view.visible;
     button.disabled = !view.enabled;
     button.setAttribute("aria-pressed", String(view.pressed));
@@ -152,12 +167,17 @@ export function bindCamera(elements: CameraElements): BoundCameraController {
     button.title = view.pressed ? "Turn the camera off" : "Turn the camera on";
     button.dataset.state = view.state;
     panel.hidden = view.state === "off";
-    title.textContent = view.state === "on" ? "Camera on" : "Starting camera…";
+    title.textContent =
+      view.state === "on"
+        ? source.value === "shared"
+          ? "Camera on · Cam Kontrol"
+          : "Camera on"
+        : "Starting camera…";
     panel.dataset.state = view.state;
     // The preview shows exactly what is being sent, and is cleared whenever the camera is off.
-    if (view.state === "off" || !stream) {
+    if (view.state === "off") {
       if (preview.srcObject) preview.srcObject = null;
-    } else if (preview.srcObject !== stream) {
+    } else if (stream && preview.srcObject !== stream) {
       preview.srcObject = stream;
       void preview.play().catch(() => {});
     }

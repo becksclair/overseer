@@ -59,6 +59,7 @@ describe("camera main process", () => {
       "camera-access",
       "camera-begin",
       "camera-frame",
+      "camera-shared-view",
       "camera-identity-hint",
       "camera-identity-models",
       "camera-owner-profile-get",

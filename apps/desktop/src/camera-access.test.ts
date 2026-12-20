@@ -14,6 +14,21 @@ function preferences(status: string, answer = false) {
 }
 
 describe("camera access", () => {
+  test("a shared view never asks for direct device access", async () => {
+    for (const status of ["denied", "not-determined"]) {
+      const prefs = preferences(status);
+      expect(
+        await resolveCameraAccess({
+          platform: "darwin",
+          preferences: prefs,
+          synthetic: false,
+          shared: true,
+        }),
+      ).toEqual({ granted: true });
+      expect(prefs.asked).toEqual([]);
+    }
+  });
+
   test("is granted without asking off macOS", async () => {
     const prefs = preferences("denied");
     expect(

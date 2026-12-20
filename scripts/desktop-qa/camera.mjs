@@ -27,6 +27,16 @@ function installPageStandIns() {
       return new Channel();
     }
     addTrack() {}
+    addTransceiver() {
+      const sender = {
+        track: null,
+        async replaceTrack(track) {
+          this.track = track;
+        },
+      };
+      window.cameraSender = sender;
+      return { currentDirection: "sendonly", sender };
+    }
     async createOffer() {
       return { type: "offer", sdp: "v=0\r\n" };
     }
@@ -314,6 +324,54 @@ export async function proveCamera({ app, page, selectQaSession, useTheme }) {
   assert.equal(await count("DELETE"), 4);
   await daemon({ postStatus: 204 });
 
+  await page.evaluate(async () => {
+    document.querySelector("#camera-source").value = "shared";
+    const canvas = document.createElement("canvas");
+    canvas.width = 640;
+    canvas.height = 360;
+    const jpeg = new Uint8Array(
+      await (await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg"))).arrayBuffer(),
+    );
+    window.overseerSyntheticSharedView = async () => {
+      if (!window.readyToShare) {
+        window.previewBeforeFrame = !!document.querySelector("#camera-preview").srcObject;
+        return "skip";
+      }
+      return { jpeg, moveId: 7 };
+    };
+  });
+  await button.click();
+  await page.waitForFunction(() => window.previewBeforeFrame !== undefined);
+  assert.equal(await page.evaluate(() => window.previewBeforeFrame), false);
+  assert(
+    await page.evaluate(() => window.cameraSender.track === null),
+    "No video before a valid frame",
+  );
+  await page.evaluate(() => {
+    window.readyToShare = true;
+  });
+  await page.waitForFunction(() => document.querySelector("#camera-preview").videoWidth === 640);
+  await delay(800);
+  assert(
+    await page.evaluate(
+      () =>
+        window.cameraSender.track ===
+        document.querySelector("#camera-preview").srcObject.getVideoTracks()[0],
+    ),
+    "The live sender gets the shared preview track",
+  );
+  assert(
+    (await requests()).some((item) => item.headers["x-camera-move"] === "7"),
+    "Shared viewpoint reaches the daemon",
+  );
+  await page.evaluate(() => {
+    window.overseerSyntheticSharedView = undefined;
+  });
+  await page.locator("#camera-stop").click();
+  await panel.waitFor({ state: "hidden" });
+  await page.evaluate(() => {
+    document.querySelector("#camera-source").value = "device";
+  });
   // The floating bubble says the camera is on while the main window is out of the way.
   await button.click();
   await page.waitForFunction(() => document.querySelector("#camera-panel")?.dataset.state === "on");
@@ -334,7 +392,7 @@ export async function proveCamera({ app, page, selectQaSession, useTheme }) {
   await page.reload();
   await voice.waitFor({ state: "visible" });
   await delay(800);
-  assert.equal(await count("DELETE"), 5, "A reload sends one DELETE");
+  assert.equal(await count("DELETE"), 6, "A reload sends one DELETE");
   await bubble.waitForFunction(
     () => document.querySelector("#bubble-camera-pill").hidden,
     undefined,

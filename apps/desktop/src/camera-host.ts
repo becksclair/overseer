@@ -4,6 +4,7 @@
  * ends it. It holds the session itself so a hung or reloaded page cannot leave the daemon's copy
  * open.
  */
+import { sharedCamera } from "./cam-kontrol.ts";
 import {
   cameraFrameBody,
   cameraFrameHeaders,
@@ -62,9 +63,11 @@ export interface CameraHost {
   /** Ends the session if its control connection is no longer the open one. */
   reconcile(): Promise<void>;
   active(): boolean;
+  sharedView(cameraId: unknown): ReturnType<ReturnType<typeof sharedCamera>>;
 }
 
 interface Session {
+  readShared?: ReturnType<typeof sharedCamera>;
   cameraId: string;
   connection: CameraConnection;
   sending?: { abort: AbortController; done: Promise<void> };
@@ -124,7 +127,7 @@ export function createCameraHost(ports: CameraHostPorts): CameraHost {
   return {
     begin(input) {
       const request = input as
-        | { cameraId?: unknown; sessionId?: unknown; connectionEpoch?: unknown }
+        | { shared?: unknown; cameraId?: unknown; sessionId?: unknown; connectionEpoch?: unknown }
         | null
         | undefined;
       if (
@@ -148,12 +151,28 @@ export function createCameraHost(ports: CameraHostPorts): CameraHost {
           reason: "The camera needs the floating voice bubble, which is not available.",
         };
       const previous = session;
-      session = { cameraId: request.cameraId, connection: { ...connection } };
+      session = {
+        readShared: request.shared === true ? sharedCamera() : undefined,
+        cameraId: request.cameraId,
+        connection: { ...connection },
+      };
       if (previous) void close(previous);
       else ports.onActive(true);
       return { ok: true };
     },
 
+    async sharedView(cameraId) {
+      const current = session;
+      const valid = () =>
+        current &&
+        session === current &&
+        current.cameraId === cameraId &&
+        ports.canShowCamera() &&
+        sameConnection(ports.connection(), current.connection);
+      if (!current?.readShared || !valid()) return "ended";
+      const image = await current.readShared();
+      return valid() ? image : "ended";
+    },
     async frame(input) {
       const current = session;
       if (!current) return "ended";
