@@ -4851,6 +4851,7 @@ export class OpenAiLiveGateway {
     // Its words have not been transcribed yet, or were already used by an earlier delegation.
     if (call.orphan) this.clearOrphan(call);
     const delegatedAt = Date.now();
+    const request = call.lateRequest;
     const orphan = {
       delegationId,
       analysis: call.analysis === true,
@@ -4991,7 +4992,6 @@ export class OpenAiLiveGateway {
           return;
         }
         if (call.claimed.has(turn)) return this.fold(call, delegationId);
-        const request = call.lateRequest;
         if (
           request?.turn !== turn ||
           turn.finishedAt === undefined ||
@@ -5516,13 +5516,15 @@ export class OpenAiLiveGateway {
           inspection.desktopActive || this.opts.activeTask?.(call.voiceSessionId) !== undefined;
         if (running || inspection.desktopMode === "on") {
           if (this.routeScreenIntent(call, request.turn, intent, delegationId, folded)) return;
-          if (intent === "none" && !delegationId && call.lateRequest === request)
-            call.lateRequest = undefined;
-          if (delegationId && intent === "none") {
+          if (intent === "none") {
+            const note = openAiPrompts(call.locale).notWork;
+            call.heldBack.set(request.turn, note);
+            if (!delegationId) {
+              this.recordRoute(request.turn, "no_handoff", "conversation");
+              return;
+            }
             this.recordRoute(request.turn, "NOT_WORK", "withheld");
-            call.heldBack.set(request.turn, openAiPrompts(call.locale).notWork);
-            for (const id of [delegationId, ...folded])
-              this.tell(call, id, openAiPrompts(call.locale).notWork);
+            for (const id of [delegationId, ...folded]) this.tell(call, id, note);
             return;
           }
           if (!running) {

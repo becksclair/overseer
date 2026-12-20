@@ -2402,27 +2402,37 @@ describe("OpenAiLiveGateway", () => {
     },
   );
 
-  test("a handoff joins a pending interruption once even when the verdict is uncertain", async () => {
-    const live = harness({ intent: "unsure" });
-    try {
-      await live.start();
-      live.state.activeTask = "Count the test items";
-      const gate = Promise.withResolvers<void>();
-      live.state.classifyGate = gate.promise;
-      live.say("Only the green ones.");
-      await Bun.sleep(50);
-      live.delegate("amend");
-      await Bun.sleep(65);
-      gate.resolve();
-      await Bun.sleep(30);
-      expect(live.classified).toHaveLength(1);
-      expect(live.calls).toMatchObject([
-        { name: "steer_operator", providerCallId: "amend", instruction: "Only the green ones." },
-      ]);
-    } finally {
-      live.gateway.closeAll();
-    }
-  });
+  test.each(["no reset", "standby", "compaction", "context drop"])(
+    "a handoff already waiting across %s joins the pending interruption once",
+    async (boundary) => {
+      const live = harness({ intent: "unsure" });
+      try {
+        await live.start();
+        live.state.activeTask = "Count the test items";
+        const gate = Promise.withResolvers<void>();
+        live.state.classifyGate = gate.promise;
+        live.say("Only the green ones.");
+        await Bun.sleep(50);
+        live.delegate("amend");
+        if (boundary === "standby") {
+          live.push({ type: "session.paused" });
+          live.push({ type: "session.resumed" });
+        } else if (boundary !== "no reset") {
+          for (const usage_ratio of [boundary === "compaction" ? 0.92 : 0.5, 0.15])
+            live.push({ type: "session.usage.updated", context_window: { usage_ratio } });
+        }
+        await Bun.sleep(65);
+        gate.resolve();
+        await Bun.sleep(30);
+        expect(live.classified).toHaveLength(1);
+        expect(live.calls).toMatchObject([
+          { name: "steer_operator", providerCallId: "amend", instruction: "Only the green ones." },
+        ]);
+      } finally {
+        live.gateway.closeAll();
+      }
+    },
+  );
 
   test("a fresh external phone correction can be handed off after transcription", async () => {
     const live = harness({ sessionChannel: "phone_call", intent: "cancel" });
