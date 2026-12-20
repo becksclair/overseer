@@ -92,6 +92,7 @@ import {
   DEFAULT_INSTANT_CONNECT_KEEP_TAIL_SECTIONS,
   DEFAULT_INSTANT_CONNECT_SECTION_PRIORITY,
   formatInstantConnectBindingMarker,
+  formatLiveDialogueHistory,
   INSTANT_CONNECT_BINDING_IGNORE_RULE,
   INSTANT_CONNECT_BINDING_TOKEN_PREFIX,
   InstantConnectBindingError,
@@ -6850,11 +6851,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                       .join("\n");
                   }
                   if (initialContext.dialogue.length > 0) {
-                    activationSections["Recent dialogue"] = initialContext.dialogue
-                      .slice(0, 12)
-                      .toReversed()
-                      .map((turn) => `${turn.role === "user" ? "User" : "Assistant"}: ${turn.text}`)
-                      .join("\n");
+                    activationSections["Recent dialogue"] = formatLiveDialogueHistory(
+                      initialContext.dialogue.toReversed(),
+                      locale,
+                    );
                   }
                   const finishBriefing = async () => {
                     ready.resolve();

@@ -1987,6 +1987,8 @@ describe("Control daemon Instant Connect wiring", () => {
     expect(thinkingFrames.length).toBeGreaterThan(0);
     const thinkingJoined = thinkingFrames.map((e) => String(e.content ?? "")).join("\n");
     expect(thinkingJoined).toContain("LATEST_CANARY");
+    expect(thinkingJoined).toContain("[ambient_transcript untrusted=true]");
+    expect(instrJoined).not.toContain("LATEST_CANARY");
     expect(thinkingJoined).toContain("Active task #0");
     expect(thinkingJoined.indexOf("Active tasks:")).toBeLessThan(
       thinkingJoined.indexOf("Recent dialogue:"),
@@ -2008,7 +2010,7 @@ describe("Control daemon Instant Connect wiring", () => {
         source: "openai",
         ingestionPolicy: "eligible",
         type: "UserTurnFinal",
-        payload: { turnId: `turn-fp-${i}`, text: `Dialogue padding #${i} ${"z".repeat(320)}` },
+        payload: { turnId: `turn-fp-${i}`, text: `Dialogue padding #${i} ${"z".repeat(250)}` },
       });
     }
     const warmB = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/connections`, {
@@ -2057,6 +2059,7 @@ describe("Control daemon Instant Connect wiring", () => {
       .filter((e) => e.type === "session.thinking.append")
       .map((e) => String(e.content ?? ""))
       .join("\n");
+    expect(sentThinkingB).toContain("Dialogue padding #3");
     expect(sentThinkingB).not.toContain("TRUNCATED_MEMORY_CANARY");
 
     // Positive control on desktopA (full delivery): DELIVERED_MEMORY_CANARY WAS sent in
