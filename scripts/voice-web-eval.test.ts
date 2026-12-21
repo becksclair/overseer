@@ -241,3 +241,11 @@ test("Marta leads with one recommendation instead of a menu recital", () => {
   ])
     expect(scoreConversation("es-menu", [...start, assistant(text)])).toBeDefined();
 });
+
+test("a second fragment asking for the recommendation must precede the spoken pick", () => {
+  const start = [venue, user("¿Me buscas la carta?"), model, search, fetch];
+  const fragment = user("Y me recomiendas un plato.");
+  const pick = assistant("Yo me pediría el puchero.");
+  expect(scoreConversation("es-menu", [...start, fragment, pick])).toBeUndefined();
+  expect(scoreConversation("es-menu", [...start, pick, fragment])).toBeDefined();
+});

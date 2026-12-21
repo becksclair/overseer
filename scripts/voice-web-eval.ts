@@ -142,6 +142,14 @@ const requests: Record<Scene, RegExp> = {
   "en-scan": /steak/u,
   "en-outage": /lasagn/u,
 };
+function question(scene: Scene, events: Event[]) {
+  if (scene === "es-menu") {
+    const specific = events.find(caller(/\brecomiend/u));
+    if (specific) return specific;
+  }
+  return events.find(caller(requests[scene]));
+}
+
 function gradeFixture(scene: Scene, events: Event[], ledger: LedgerEvent[], request: number) {
   if (request < 0) return "Missing scenario request";
   const before = events.slice(0, request);
@@ -274,7 +282,8 @@ function answerMarker(scene: Scene, events: Event[]) {
 
 export function scoreConversation(scene: Scene, events: Event[], ledger: LedgerEvent[] = []) {
   if (events.some((e) => e.type === "live.error")) return "Live rejected a session update";
-  const request = events.findIndex(caller(requests[scene]));
+  const turn = question(scene, events);
+  const request = turn ? events.indexOf(turn) : -1;
   if (scene !== "es-menu" && scene !== "en-price")
     return gradeFixture(scene, events, ledger, request);
   const spanish = scene === "es-menu";
@@ -429,7 +438,7 @@ if (import.meta.main) {
   const metrics = webMetrics(
     report,
     events,
-    events.find(caller(requests[scene])),
+    question(scene, events),
     failure ? undefined : answerMarker(scene, events),
   );
   console.log(JSON.stringify(metrics));
