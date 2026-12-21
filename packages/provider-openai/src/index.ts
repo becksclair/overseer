@@ -4714,10 +4714,7 @@ export class OpenAiLiveGateway {
       }
       const request = { turn: finished, context };
       call.lateRequest = turn.delegationId ? undefined : request;
-      const eligibility = provisionalVisual ? Promise.withResolvers<void>() : undefined;
-      if (eligibility) this.eligibility.set(finished, eligibility);
       const routed = this.route(call, request, turn.delegationId, turn.folded);
-      if (eligibility) void routed.then(eligibility.resolve, eligibility.resolve);
       if (
         this.opts.onMemoryRecall &&
         !call.analysis &&
@@ -5426,6 +5423,11 @@ export class OpenAiLiveGateway {
     folded: string[] = [],
   ): Promise<void> {
     // A late native handoff can re-enter route() before the original attempt settles.
+    const eligibility = request.turn.provisionalVisual ? Promise.withResolvers<void>() : undefined;
+    if (eligibility) {
+      this.eligibility.get(request.turn)?.resolve(eligibility.promise);
+      this.eligibility.set(request.turn, eligibility);
+    }
     const trace = this.causal.get(request.turn);
     const attempt = trace && ++trace.attempt;
     try {
@@ -5545,6 +5547,7 @@ export class OpenAiLiveGateway {
         });
         if (receipt) {
           call.claimed.add(request.turn);
+          eligibility?.resolve();
           this.recordRoute(request.turn, "phone_scene", "local");
           call.ordinary?.discard();
           const result = await receipt;
@@ -5741,7 +5744,9 @@ export class OpenAiLiveGateway {
       this.diagnose(call, "turn.route_failed", { startMs: request.turn.startMs, error });
       this.opts.onError?.(error);
     } finally {
+      eligibility?.resolve();
       const { turn } = request;
+      if (eligibility && this.eligibility.get(turn) === eligibility) this.eligibility.delete(turn);
       const ordinaryOnly = turn.desktopSpeech?.ordinaryOnly;
       if (trace && trace.attempt === attempt)
         trace.sink({

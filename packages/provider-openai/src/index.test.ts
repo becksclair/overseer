@@ -3609,6 +3609,7 @@ test.each([true, false])(
     const live = harness({
       intent: "delegate",
       onPhoneSceneCommand,
+      inspection: true,
       callDevice: { kind: "phone" },
     });
     await live.start();
@@ -3618,6 +3619,10 @@ test.each([true, false])(
     await Bun.sleep(60);
     expect(onPhoneSceneCommand).toHaveBeenCalledTimes(1);
     expect(live.appends("commentary")).toEqual([]);
+    await live.gateway.waitForTurnEligibility(
+      { voiceSessionId: "voice-1", providerSessionId: "live_1" },
+      AbortSignal.timeout(200),
+    );
     receipt.resolve("Panel moved");
     await Bun.sleep(10);
     expect(live.appends("commentary")).toMatchObject([

@@ -1928,6 +1928,45 @@ describe("OpenAiLiveGateway with the camera on", () => {
     orphanDelegationMs: 300,
   };
   const ids = { voiceSessionId: "sess-vis", providerSessionId: "live_vis_1" };
+  test("a late camera handoff owns eligibility after the initial verdict returns", async () => {
+    const first = Promise.withResolvers<"none">();
+    const second = Promise.withResolvers<"delegate">();
+    const started = Promise.withResolvers<void>();
+    const handedOff = Promise.withResolvers<void>();
+    let checks = 0;
+    const { gateway, socket, turns } = await setupCall({
+      cameraOn: () => true,
+      classify: () => {
+        if (++checks === 1) {
+          started.resolve();
+          return first.promise;
+        }
+        handedOff.resolve();
+        return second.promise;
+      },
+      timing,
+    });
+    try {
+      askAloud(socket, "Ask about the pickup entrance.");
+      await started.promise;
+      let settled = false;
+      const wait = gateway.waitForTurnEligibility(ids, AbortSignal.timeout(2000)).then(() => {
+        settled = true;
+      });
+      handOff(socket, "late");
+      await handedOff.promise;
+      first.resolve("none");
+      await Bun.sleep(0);
+      expect(settled).toBeFalse();
+      second.resolve("delegate");
+      await wait;
+      expect(turns.at(-1)?.visual).toBeFalse();
+    } finally {
+      second.resolve("delegate");
+      gateway.closeAll();
+    }
+  });
+
   test("a handoff on a camera lookback question routes once the turn settles without early glance stalls", async () => {
     let judged = 0;
     const { gateway, socket, visualQuestions } = await setupCall({
