@@ -2547,6 +2547,39 @@ describe("SQLite ledger", () => {
     }
   });
 
+  test("upgrade from WhatsApp schema 71 preserves subscriptions and isolates a pending legacy dispatch", () => {
+    const path = databasePath();
+    let ledger = t3Ledger(path);
+    const epoch = ledger.startSessionConnection("session-1", "openai", "desktop");
+    ledger.commitCommand(command(epoch));
+    ledger.database.exec(`
+      INSERT INTO whatsapp_subscription_defaults (event_name) VALUES ('incoming');
+      DROP INDEX task_dispatches_one_nonterminal;
+      ALTER TABLE task_dispatches DROP COLUMN quarantined_session_id;
+      DROP TABLE legacy_operator_quarantine;
+      CREATE UNIQUE INDEX task_dispatches_one_nonterminal ON task_dispatches ((1))
+        WHERE state IN ('pending','dispatching','active','indeterminate');
+      PRAGMA user_version = 71;
+    `);
+    ledger.close();
+    ledger = new Ledger(path);
+    try {
+      expect(ledger.retireLegacyOperators()).toMatchObject([{ sessionId: "session-1" }]);
+      expect(
+        ledger.database.query("SELECT event_name FROM whatsapp_subscription_defaults").all(),
+      ).toContainEqual({ event_name: "incoming" });
+      expect(ledger.taskDispatchForCommand("command-1")?.state).toBe("pending");
+      expect(ledger.recoverTaskDispatches()).toEqual([]);
+      const next = ledger.startSessionConnection("healthy", "openai", "desktop");
+      ledger.commitCommand(
+        command(next, { sessionId: "healthy", eventId: "new", commandId: "local" }),
+      );
+      expect(ledger.database.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    } finally {
+      ledger.close();
+    }
+  });
+
   test.each(["pending", "dispatching", "active", "indeterminate"] as const)(
     "legacy migration preserves dispatch state %s and leaves only one usable slot",
     (state) => {

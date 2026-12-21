@@ -89,7 +89,7 @@ export function mountBrainModel(
       option.type = "button";
       option.textContent = effortLabel(level);
       option.setAttribute("aria-pressed", String(!adaptive && level === effort));
-      option.onclick = () => {
+      option.addEventListener("click", () => {
         if (saving || (!adaptive && level === effort)) return;
         void load({
           instanceId,
@@ -97,7 +97,7 @@ export function mountBrainModel(
           effort: level,
           expectedThreadGeneration: threadGeneration,
         });
-      };
+      });
       choices.append(option);
     }
   }
@@ -134,9 +134,9 @@ export function mountBrainModel(
   }
 
   // Refresh when opened, including after a missed reply or a change from another client.
-  info.ontoggle = (event) => {
+  info.addEventListener("toggle", (event) => {
     if (event.newState === "open" && !saving) void load();
-  };
+  });
   return {
     setSession(id: string | undefined, threadGeneration: number | undefined) {
       if (id === sessionId && generation === threadGeneration) return;

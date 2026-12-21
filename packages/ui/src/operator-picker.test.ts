@@ -2,13 +2,15 @@ import { expect, test } from "bun:test";
 import type { SessionModel, SessionModelUpdate } from "@overseer/protocol";
 import { mountBrainModel } from "./operator-picker.ts";
 
-class ElementStub {
+class ElementStub extends EventTarget {
   children: ElementStub[] = [];
   ownerDocument = { createElement: (): ElementStub => new ElementStub() };
   attributes = new Map<string, string>();
   title = "";
   textContent = "";
-  onclick?: () => void;
+  click() {
+    this.dispatchEvent(new Event("click"));
+  }
   setAttribute(name: string, value: string) {
     this.attributes.set(name, value);
   }
@@ -77,8 +79,8 @@ test("the composer displays effective effort and saves only a supported level on
     "Max",
   ]);
   expect(choices.children[2]!.attributes.get("aria-pressed")).toBe("true");
-  choices.children[1]!.onclick!();
-  choices.children[3]!.onclick!();
+  choices.children[1]!.click();
+  choices.children[3]!.click();
   expect(requests).toHaveLength(2);
   expect(requests[1]!.change).toEqual({
     instanceId: "fireworks",
@@ -90,7 +92,7 @@ test("the composer displays effective effort and saves only a supported level on
   await requests[1]!.result.promise.catch(() => {});
   expect(status.textContent).toBe("Busy");
   expect(button.children[0]!.textContent).toBe("High");
-  choices.children[1]!.onclick!();
+  choices.children[1]!.click();
   requests[2]!.result.resolve({ ...current, effort: "low" });
   await requests[2]!.result.promise;
   expect(button.children[0]!.textContent).toBe("Low");
@@ -103,7 +105,7 @@ test("a late save cannot change another session's badge", async () => {
   requests[0]!.result.resolve({ ...current, adaptive: true });
   await requests[0]!.result.promise;
   expect(button.children[0]!.textContent).toBe("Auto");
-  choices.children[2]!.onclick!();
+  choices.children[2]!.click();
   badge.setSession("next", 1);
   requests[2]!.result.resolve({ ...current, threadGeneration: 1, effort: "none" });
   await requests[2]!.result.promise;

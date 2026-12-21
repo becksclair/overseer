@@ -451,7 +451,14 @@ async function proveBrainComposer(page) {
     await model.click();
     const info = page.locator(".brain-model-info");
     assert(await info.isVisible());
+    const selected = info.locator('button[aria-pressed="true"]');
     assert.match(await info.innerText(), /deepseek.*high/i);
+    assert.equal(await selected.innerText(), "High");
+    for (const level of ["Low", "High"]) {
+      await info.getByRole("button", { name: level, exact: true }).click();
+      await info.getByRole("button", { name: level, pressed: true }).waitFor({ timeout: 5000 });
+      assert.equal(await model.innerText(), level);
+    }
     assert.equal(await page.locator(".operator-picker-dialog[open]").count(), 0);
     await page.screenshot({ path: `test-results/brain-composer-${theme}.png` });
     await page.keyboard.press("Escape");
