@@ -5863,12 +5863,26 @@ export function createControlService(options: ControlServiceOptions = {}) {
               }
               return;
             }
-            const isCurrent = () => clients.has(socket) && isPhoneInboxCompanion(data);
+            const access = inboxAccess(data);
+            const isCurrent = () => clients.has(socket) && access && inboxAccess(data) === access;
             try {
-              if (!isCurrent() || data.principal.kind !== "device") return deny();
+              if (!access || !isCurrent() || data.principal.kind !== "device") return deny();
               const store = ledger.phoneErrands;
               const command = request.data;
               const { action } = command;
+              if (access === "whatsapp") {
+                if (action === "get") {
+                  send({
+                    ...envelope,
+                    ok: true,
+                    action,
+                    snapshot: store.getInboxSnapshot(undefined, "whatsapp"),
+                  });
+                  return;
+                }
+                if (action !== "review" && action !== "remove") return deny();
+                if (!store.hasCurrentWhatsAppItem(command.itemId)) return deny();
+              }
               if (action === "get") {
                 delete data.phoneUnlock;
                 const epoch = data.epoch;
@@ -6351,7 +6365,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     options.isPhoneCallSession?.(sessionId) !== true &&
     options.sessionTrustTier?.(sessionId) !== "external_phone";
 
-  function isPhoneInboxCompanion(data: SocketData): boolean {
+  function inboxAccess(data: SocketData): false | "companion" | "whatsapp" {
     if (
       closed ||
       !data.sessionId ||
@@ -6363,7 +6377,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       return false;
     const { deviceId } = data.principal;
     if (
-      phoneLineControl.deviceRole(deviceId) !== "outbound_companion" ||
+      phoneLineControl.deviceRole(deviceId) === "full_line" ||
       !ledger
         .androidDevices()
         .some((device) => device.deviceId === deviceId && device.status === "active")
@@ -6375,7 +6389,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
       return false;
     }
     const current = ledger.currentSessionConnection(data.sessionId);
-    return current?.connectionEpoch === data.epoch && current.owner === "android";
+    if (current?.connectionEpoch !== data.epoch || current.owner !== "android") return false;
+    return phoneLineControl.deviceRole(deviceId) === "outbound_companion"
+      ? "companion"
+      : "whatsapp";
   }
 
   const stopInboxChanges = ledger.phoneErrands.onInboxChange(() => {
@@ -6389,7 +6406,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           isEligibleOwnerChatSession(data.sessionId) &&
           ledger.currentSessionConnection(data.sessionId)?.owner === "desktop" &&
           ledger.currentSessionConnection(data.sessionId)?.connectionEpoch === data.epoch;
-        if (desktop || isPhoneInboxCompanion(data))
+        if (desktop || inboxAccess(data))
           socket.send(JSON.stringify({ type: "phone_inbox.changed" }));
       } catch {
         /* The next connection reads the current snapshot. */

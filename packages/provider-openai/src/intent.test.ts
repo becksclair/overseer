@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   createDecisionsClassifier,
   createToolIntentJudge,
+  createWhatsAppReplyJudge,
   TOOL_INTENT_LIMITS,
   type ToolIntentJudge,
 } from "./index.ts";
@@ -14,6 +15,30 @@ const answering = (answers: unknown[], status = 200) => {
   }) as unknown as typeof fetch;
   return { bodies, fetcher };
 };
+
+test("WhatsApp checks both call relevance and the incoming answer in one decision", async () => {
+  const input = {
+    ownerTurns: ["Ask when the survey is.", "What should we take hiking?"],
+    chat: "WhatsApp · Nora",
+    outgoing: "When is the survey?",
+    incoming: "Thursday",
+    quoted: true,
+  };
+  const check = async (context: string, reply: string, confidence = 0.95) => {
+    const mock = answering([
+      { choice: context, confidence },
+      { choice: reply, confidence: 0.98 },
+    ]);
+    const judge = createWhatsAppReplyJudge({ apiKey: "dummy-key", fetch: mock.fetcher });
+    const result = await judge(input, AbortSignal.timeout(1000));
+    expect(mock.bodies).toMatchObject([{ questions: [{ name: "context" }, { name: "reply" }] }]);
+    return result;
+  };
+  expect(await check("related", "answer")).toBeTrue();
+  expect(await check("related", "quiet")).toBeFalse();
+  expect(await check("unrelated", "answer")).toBeFalse();
+  expect(await check("related", "answer", 0.5)).toBeFalse();
+});
 
 const baseRequest = (overrides: Partial<Parameters<ToolIntentJudge>[0]> = {}) => ({
   instruction: "Check my reminders for today",

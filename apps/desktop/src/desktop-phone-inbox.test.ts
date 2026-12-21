@@ -184,6 +184,8 @@ describe("Desktop phone inbox UI wiring", () => {
     );
     expect(app).toContain("mountPhoneInbox");
     expect(app).toContain("createDesktopPhoneInboxApi(window.overseer.phoneInbox)");
+    expect(app).toContain("hasAttachments: () => composerAttachments.size > 0");
+    expect(app).toContain("open: () => setChatDrawer(true)");
     const drawer = app.slice(
       app.indexOf("function setChatDrawer("),
       app.indexOf("setChatDrawer(false);"),

@@ -77,6 +77,25 @@ if (apparition) {
     },
   });
 }
+if (process.argv.includes("--whatsapp")) {
+  const now = new Date().toISOString();
+  ledger.phoneErrands.upsertInboxItem({
+    kind: "whatsapp",
+    whatsappMessage: { chatId: "chat123", messageId: "abc123" },
+    itemId: "qa-reply",
+    priority: "high",
+    state: "unread",
+    title: "WhatsApp · Nora",
+    summary: "The survey moved to Thursday at the glass studio.",
+    lockScreenSummary: "Message",
+    actions: [],
+    deepLink: "overseer://phone-inbox/qa-reply",
+    createdAt: now,
+    updatedAt: now,
+    expiresAt: new Date(Date.now() + 3600000).toISOString(),
+    dedupeKey: "qa-reply",
+  });
+}
 if (apparition || process.argv.includes("--phone-inbox")) {
   const createdAt = new Date().toISOString();
   const errandId = "qa-repair-errand";
