@@ -1,6 +1,7 @@
 import { constants } from "node:fs";
 import { open } from "node:fs/promises";
 import { isAbsolute } from "node:path";
+import { setTimeout as wait } from "node:timers/promises";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { z } from "zod";
 import {
@@ -126,6 +127,8 @@ export const phoneToolsFixtureSchema = z.object({
     .optional(),
   publicWeb: z
     .object({
+      unavailable: z.boolean().optional(),
+      delayMs: z.number().int().nonnegative().optional(),
       searchResults: z.array(fixtureSearchItemSchema).default([]),
       pages: z.record(z.string(), fixturePageSchema).default({}),
     })
@@ -673,12 +676,19 @@ export function createFixtureLookupRunner(
 export function createFixturePublicWebVerifyBinding(
   fixture: PhoneToolsFixture,
   ownerPhoneNumbers: readonly string[],
+  ownerVoice = false,
 ): OperatorToolBinding {
   const webFixture = fixture.publicWeb ?? { searchResults: [], pages: {} };
   return createPublicWebVerifyBinding({
     ownerPhoneNumbers,
+    ownerResearch: ownerVoice,
+    voiceRequest: ownerVoice,
+    timeoutMs: webFixture.delayMs ? webFixture.delayMs + 6000 : undefined,
     dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
-    searchBackend: async (query, maxResults) => {
+    searchBackend: async (query, maxResults, signal) => {
+      if (webFixture.delayMs) await wait(webFixture.delayMs, undefined, { signal });
+      signal.throwIfAborted();
+      if (webFixture.unavailable) throw new Error("Simulated search outage");
       const lower = query.toLowerCase();
       const filtered: PublicWebSearchResultItem[] = webFixture.searchResults
         .filter((item) => !item.queryIncludes || lower.includes(item.queryIncludes.toLowerCase()))

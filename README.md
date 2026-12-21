@@ -499,6 +499,10 @@ On direct owner requests, Brain can use `public_web_search` and `public_web_fetc
 
 Run `bun run eval:voice-web --scene es-menu` or `--scene en-price` with the voice self-test and Fireworks credentials. Each places a metered GPT Live partner call in an isolated profile. The partner names the restaurant earlier and asks about its menu later. Check the dialogue and recording alongside the score. Add `--report <path-to-report.json>` to rescore offline.
 
+The same live voices and Brain can use controlled public web results for `en-follow` (vegetarian main, price and desserts), `en-clarify` (ambiguous name), `en-interrupt` (cancel), `en-correct` (change restaurants), `en-aside` (chat during a lookup), `en-scan` (image-only menu) and `en-outage` (search failure). The menu fixture delays searches by 10.5 seconds to leave time to interrupt. These calls still incur voice and model charges.
+
+The JSON line measures time from the end of the question to the first matching answer words on the audio clock. It counts web calls, skipped parallel searches, repeated successful requests and repeated waiting phrases. App cost comes from the isolated call ledger and excludes the partner and any unmetered provider fees. Missing timings are null. Treat timing and phrase matches as heuristics and check the recording for unsupported details and conversational flow.
+
 ### Quiet-prep subagent (opt-in)
 
 By default, the background check the voice model asks for mid-call (`prepare_context`) is a T3 look-up that searches her calendar, notes, mail, messages and the web. A `subagents.quietPrep` section in the TOML file named by `OVERSEER_SUBAGENTS_CONFIG` replaces that one check with a `quietPrep` subagent on the brain.

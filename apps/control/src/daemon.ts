@@ -1573,9 +1573,16 @@ async function startDaemon(
       };
     },
     ownerWeb: (sessionId) => {
+      if (sessionId && memoryProfile !== "production" && phoneToolsFixture?.publicWeb)
+        return createFixturePublicWebVerifyBinding(
+          phoneToolsFixture,
+          ledger.phoneLineSettings().ownerPhoneNumbers,
+          true,
+        );
       const providerSessionId = sessionId && voice?.activeOpenAiProviderSessionId(sessionId);
       return createPublicWebVerifyBinding({
         ownerResearch: true,
+        voiceRequest: !!sessionId,
         openAiApiKey,
         onUsage: onAuxiliaryUsage,
         usageOwner:
