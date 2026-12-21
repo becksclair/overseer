@@ -201,7 +201,13 @@ describe.skipIf(!geminiEnabled(process.env))("GeminiLiveRuntime", () => {
       mimeType: "audio/pcm;rate=16000",
       data: "AQID",
     });
-    socket.message({ serverContent: { inputTranscription: { text: "Hang up." } } });
+    socket.message({
+      serverContent: {
+        inputTranscription: {
+          text: "Alright, I’m heading to bed now, go ahead and drop the call for me",
+        },
+      },
+    });
     socket.message({
       toolCall: {
         functionCalls: [

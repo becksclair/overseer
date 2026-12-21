@@ -20,6 +20,14 @@ test("requires a clarification and an answer after the correction", () => {
   const answer = [output(11000, "Elev"), output(11100, "en.")];
   expect(scoreFarewell("correction", [first, question, correction, ...answer])).toBeUndefined();
   expect(
+    scoreFarewell("correction", [
+      first,
+      output(4000, "Goodbye! Anything else?"),
+      correction,
+      ...answer,
+    ]),
+  ).toBeDefined();
+  expect(
     scoreFarewell("correction", [first, output(4000, "Bye!"), correction, ...answer]),
   ).toBeDefined();
   expect(

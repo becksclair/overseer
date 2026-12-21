@@ -72,7 +72,7 @@ const farewellLocalePacks = defineLocaleCatalog<FarewellLocalePack>({
         text,
       ),
     clarification:
-      /\b(?:heading (?:off|out)|signing off|saying (?:good ?night|bye|goodbye)|want (?:me )?to (?:hang up|end the call)|ready to (?:go|hang up))\b/u,
+      /\b(?:heading (?:off|out)|signing off|say(?:ing)? (?:good ?night|bye|goodbye)|want (?:me )?to (?:hang up|end the call)|ready to (?:go|hang up))\b/u,
     affirmative: /^(?:yes|yeah|yep|yup|uh huh)(?: please)?$/u,
     goodbyeInReply: (text) =>
       /(?:^(?:good[ -]?)?night\b|\b(?:good[ -]?bye|bye|talk (?:to )?you (?:soon|later)|(?:see|catch) (?:you|ya)(?: later| soon)?|take care|have a (?:good|great|nice) (?:day|night|walk))\b)/iu.test(
@@ -198,7 +198,7 @@ function closingKind(
   if (!rules.pack.quotedSpeech(text)) {
     const thanks = rules.pack.trailingThanks.exec(text);
     if (thanks) return closingPhrases(text.slice(thanks.index + thanks[0].length), false, rules);
-    for (const match of text.matchAll(/[.!]\s+/gu)) {
+    for (const match of text.matchAll(/[,!.]\s+/gu)) {
       const tail = text.slice(match.index + match[0].length);
       if (closingPhrases(tail, false, rules) === "signoff") return "signoff";
     }
@@ -263,7 +263,6 @@ export class SpokenFarewell {
     );
   }
 
-  // Stop a queued close as soon as the caller interrupts, even before transcription.
   speechStarted() {
     if (this.#confirmed()) this.reset();
   }
@@ -351,7 +350,6 @@ export class SpokenFarewell {
       pack.quotedSpeech(this.#caller)
     )
       return false;
-    // A correction ending in a goodbye is a new turn, never confirmation of the old one.
     if (pack.hasQuestion(this.#reply)) return false;
     return (
       (this.#closing === "signoff" &&
@@ -383,7 +381,6 @@ export class SpokenFarewell {
   #startTurn(awaitingRelease = false) {
     const wrapUp = this.#rules.pack.wrapUp(this.#reply);
     const reply = this.#unconfirmedReply;
-    // Only the very next caller turn can confirm an exchange. Our own reply never authorizes closing.
     const { pack } = this.#rules;
     const candidate = this.#closing === "signoff" || this.#closing === "completion";
     const goodbye = candidate && this.#hasGoodbyeReply() && !pack.quotedSpeech(this.#reply);

@@ -1,6 +1,6 @@
 import {
   GEMINI_CONTROL_LIMITS,
-  isSpokenHangupRequest,
+  hasHangupCommand,
   parseGeminiControlClientMessage,
   parseGeminiControlServerMessage,
   geminiStandingInstructionsSchema,
@@ -119,7 +119,7 @@ export class GeminiLiveRuntime {
   >();
   readonly #queuedResults = new Map<string, GeminiControlServerMessage>();
   readonly #cancelledCalls = new Map<string, GeminiControlServerMessage["name"]>();
-  #explicitHangup = false;
+  #callerInput = "";
   #generation = 1;
   #pendingGeneration?: number;
   #announcedGeneration?: number;
@@ -223,15 +223,13 @@ export class GeminiLiveRuntime {
 
   #handleEvent(event: GeminiLiveEvent): void {
     if (event.kind === "input-transcript") {
-      this.#explicitHangup =
-        isSpokenHangupRequest(event.turn.input) ||
-        isSpokenHangupRequest(event.turn.input, { locale: "es-ES" });
+      this.#callerInput = event.turn.input;
     } else if (
       event.kind === "turn-released" ||
       event.kind === "setup-complete" ||
       (event.kind === "server-content" && event.interrupted)
     ) {
-      this.#explicitHangup = false;
+      this.#callerInput = "";
     }
     if (event.kind === "setup-complete") {
       if (event.resumed) {
@@ -292,8 +290,10 @@ export class GeminiLiveRuntime {
           (call.args === undefined ||
             (typeof call.args === "object" && call.args !== null && !Array.isArray(call.args)))
         ) {
-          // A farewell (or a tool call ahead of its transcript) stays with the media detector.
-          if (!this.#explicitHangup) {
+          if (
+            !hasHangupCommand(this.#callerInput) &&
+            !hasHangupCommand(this.#callerInput, { locale: "es-ES" })
+          ) {
             this.transport.sendToolResponse([
               {
                 id: call.id,

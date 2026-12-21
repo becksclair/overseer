@@ -3412,7 +3412,6 @@ export class OpenAiLiveGateway {
       this.delegated(call, event.delegation?.id, event.event_id);
     else if (
       event.type === "session.function_call" &&
-      // Voice hangups are routed from caller words, never the model’s own tool request.
       (event.name === "end_phone_call" || event.name === "send_dtmf")
     ) {
       const args =

@@ -31,7 +31,13 @@ export function scoreFarewell(scenario: Scenario, events: VoiceEvent[]): string 
   if (scenario === "correction") {
     if (!/^night\b/iu.test(first.text) || !/\b(?:nine|9)\b/iu.test(second.text))
       return "Missing the misheard night or the correction to nine";
-    if (!between.includes("?")) return "Expected a clarification after night";
+    if (
+      !/\b(?:heading (?:off|out)|signing off|say(?:ing)? (?:good ?night|night|bye|goodbye)|hang up|end the call|going to bed|off to bed)\b[^.!?]*\?/iu.test(
+        between,
+      ) ||
+      /\b(?:good[ -]?bye|bye|good[ -]?night)\b[^.!?]*[.!]/iu.test(between)
+    )
+      return "Expected a clarification after night";
     if (end || !/\b(?:eleven|11)\b/iu.test(after))
       return "Expected eleven and an open call after the correction";
   } else {

@@ -202,6 +202,25 @@ describe.skipIf(!geminiEnabled(process.env))("AndroidGeminiHost", () => {
     value.host.close();
   });
 
+  test("a deferred hangup leaves the mic open for the caller's answer", async () => {
+    const value = fixture();
+    const socket = await ready(value);
+    value.host.sendAudio("AQI=");
+    socket.message({ serverContent: { inputTranscription: { text: "Night." } } });
+    socket.message({
+      toolCall: { functionCalls: [{ id: "early", name: "end_voice_call", args: {} }] },
+    });
+    socket.message({
+      serverContent: {
+        outputTranscription: { text: "Heading off?" },
+        generationComplete: true,
+        turnComplete: true,
+      },
+    });
+    expect(value.host.sendAudio("AwQ=")).toBeTrue();
+    value.host.close();
+  });
+
   test("ends and pauses live audio while a synchronous tool call is pending", async () => {
     const value = fixture();
     const socket = await ready(value);

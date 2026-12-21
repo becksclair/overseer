@@ -672,6 +672,9 @@ test("es-ES closes after multi-clause goodbyes with muchísimas gracias and wrap
 
 test.each([
   ["Night.", "Bye.", "", 0],
+  ["Night.", "Did you say goodnight?", "Yes, bye.", 1],
+  ["I'm super tired, heading off to sleep now, goodnight!", "Goodbye.", "Yeah, bye.", 1],
+  ["He said, goodbye.", "Goodbye.", "Yeah, bye.", 0],
   ["Bye.", "Goodbye!", "", 0],
   ["That's it.", "Bye!", "", 0],
   ["Night.", "You heading off?", "Yeah.", 1],
