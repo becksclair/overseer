@@ -24,6 +24,7 @@ import { useChatPreferences } from "./preferences.tsx";
 import { SubagentRow } from "./subagent.tsx";
 import "./timeline.css";
 
+export { showQuarantinedHistory } from "./quarantined-history.ts";
 export { mountChatPreferences } from "./preferences.tsx";
 
 export type { ChatAsset, ChatTimelineOptions, ChatTimelineRow, GithubPreview } from "./model.ts";

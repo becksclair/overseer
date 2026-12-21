@@ -7,7 +7,7 @@ export const DEFAULT_IMAGE_FIT_MAX_DIMENSION = 1568;
 export const DEFAULT_IMAGE_FIT_MAX_BYTES = 1_500_000;
 export const DEFAULT_IMAGE_FIT_QUALITY = 85;
 
-export type ImageFitPurpose = "attachment" | "mcp_image" | "desktop_cua";
+export type ImageFitPurpose = "attachment" | "brain_attachment" | "mcp_image" | "desktop_cua";
 
 export type ImageFitOptions = {
   bytes: Uint8Array;
@@ -40,6 +40,7 @@ export type ImageFitResult = {
 };
 
 type SharpMetadata = {
+  pages?: number;
   width?: number;
   height?: number;
   orientation?: number;
@@ -171,7 +172,8 @@ export async function fitImage(options: ImageFitOptions): Promise<ImageFitResult
   }
 
   const normalizedMime = normalizeMimeType(mimeType);
-  if (!SUPPORTED_RASTER_MIMES.has(normalizedMime)) {
+  const upload = purpose === "brain_attachment";
+  if (!SUPPORTED_RASTER_MIMES.has(normalizedMime) && !(upload && normalizedMime === "image/gif")) {
     return {
       bytes,
       mimeType,
@@ -218,6 +220,8 @@ export async function fitImage(options: ImageFitOptions): Promise<ImageFitResult
     };
   }
 
+  if (upload && (metadata.pages ?? 1) > 1)
+    throw new Error("Choose a still image. Animated or multi-page images are not supported.");
   const originalWidth = metadata.width;
   const originalHeight = metadata.height;
   const needsOrient = typeof metadata.orientation === "number" && metadata.orientation > 1;
@@ -231,7 +235,7 @@ export async function fitImage(options: ImageFitOptions): Promise<ImageFitResult
     (effectiveHeight !== undefined && effectiveHeight > maxDimension);
   const needsShrinkBytes = bytes.byteLength > maxBytes;
 
-  if (!needsOrient && !needsResize && !needsShrinkBytes) {
+  if (!upload && !needsOrient && !needsResize && !needsShrinkBytes) {
     return {
       bytes,
       mimeType,
@@ -335,7 +339,7 @@ export async function fitImage(options: ImageFitOptions): Promise<ImageFitResult
   }
 
   // Never return a larger buffer than the original when no orientation or resize was needed.
-  if (!needsOrient && !needsResize && encoded.data.byteLength >= bytes.byteLength) {
+  if (!upload && !needsOrient && !needsResize && encoded.data.byteLength >= bytes.byteLength) {
     return {
       bytes,
       mimeType,

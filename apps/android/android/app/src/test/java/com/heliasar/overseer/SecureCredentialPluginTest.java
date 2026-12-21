@@ -6,6 +6,8 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
+import com.getcapacitor.JSObject;
+import com.getcapacitor.PluginCall;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -16,6 +18,17 @@ import org.json.JSONObject;
 import org.junit.Test;
 
 public class SecureCredentialPluginTest {
+    @Test
+    public void historyCursorAcceptsBothJsonIntegerWidths() throws Exception {
+        var data = new JSObject();
+        var call = new PluginCall(null, "test", "1", "getSessionMessages", data);
+        assertNull(SecureCredentialPlugin.historyCursor(call));
+        data.put("beforeSequence", 42);
+        assertEquals(Long.valueOf(42), SecureCredentialPlugin.historyCursor(call));
+        data.put("beforeSequence", 3000000000L);
+        assertEquals(Long.valueOf(3000000000L), SecureCredentialPlugin.historyCursor(call));
+    }
+
     @Test
     public void pendingInboxEligibilityDoesNotBlockWarmActivation() throws Exception {
         try (var signaling = Executors.newSingleThreadExecutor();

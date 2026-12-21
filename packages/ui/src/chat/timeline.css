@@ -1376,3 +1376,41 @@ summary.chat-agent-heading::-webkit-details-marker {
 .chat-scene [role="status"]:empty {
   display: none;
 }
+
+dialog.quarantined-history {
+  color: var(--t3-foreground);
+  background: var(--t3-sheet-solid);
+  border: 1px solid var(--t3-border);
+  border-radius: 1.2rem;
+  width: min(34rem, 85vw);
+  max-height: 85dvh;
+  padding: 1rem;
+  text-align: start;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.quarantined-history::backdrop {
+  background: rgb(0 0 0 / 45%);
+}
+.quarantined-history button {
+  background: var(--t3-grouped-card);
+  color: inherit;
+  padding: 0.5rem 0.85rem;
+  border-radius: 1rem;
+}
+.quarantined-history button:first-of-type {
+  float: right;
+}
+.quarantined-history section {
+  max-height: 52dvh;
+  overflow: auto;
+  white-space: pre-wrap;
+  user-select: text;
+}
+.quarantined-history p {
+  margin: 1rem 0;
+}
+.quarantined-history section strong {
+  display: block;
+  color: var(--t3-foreground-secondary);
+}

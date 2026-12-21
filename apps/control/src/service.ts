@@ -240,6 +240,7 @@ import {
   SETTINGS_CAPABILITIES_BASE,
   settingsCapabilitiesSchema,
   operatorModelChoiceSchema,
+  sessionModelUpdateSchema,
   cameraSettingsUpdateSchema,
   phoneLineSettingsSchema,
   phoneDecisionReplyRequestSchema,
@@ -276,6 +277,8 @@ import {
   type ReminderCreateControlMessage,
   type ReminderMoveControlMessage,
   type OperatorModelChoice,
+  type SessionModel,
+  type SessionModelUpdate,
   type PhoneCallDirection,
   type PhoneAuthState,
   type SessionPlanControlMessage,
@@ -739,7 +742,7 @@ export type ControlServiceOptions = {
   /** Passive tool reads must never trigger the background refresh used by /health. */
   operatorAvailabilitySnapshot?: () => OperatorAvailability | undefined;
   reportDefaultModel?: () => Promise<OperatorModelChoice>;
-  threadModel?: (sessionId: string, choice?: OperatorModelChoice) => Promise<OperatorModelChoice>;
+  threadModel?: (sessionId: string, choice?: SessionModelUpdate) => Promise<SessionModel>;
   /** Live operator model catalog for the settings capabilities response. */
   operatorCatalog?: (search?: string) => Promise<SettingsCapabilities["operator"]["providers"]>;
   /** Active Brain provider/model catalog entry for settings capabilities. */
@@ -1573,7 +1576,36 @@ export function createControlService(options: ControlServiceOptions = {}) {
       }
     }
   }
-  const deviceLastHttpAt = new Map<string, number>();
+
+  const sessionUsagePath = /^\/v1\/sessions\/([^/]+)\/usage$/;
+  const deviceHttp = new Map<string, { pending: number; lastHttpAtMs: number }>();
+  function trackDeviceHttp(auth: AuthPrincipal, method: string, path: string) {
+    if (auth.kind !== "device") return;
+
+    // The reminder strip, usage panel and post-call receipt refresh without user input.
+    // Other reads (including the watch's mid-call enrollment check) still count.
+    if (
+      method === "GET" &&
+      (path === "/v1/reminders" || path === "/v1/usage" || sessionUsagePath.test(path))
+    )
+      return;
+
+    const state = deviceHttp.get(auth.deviceId) ?? { pending: 0, lastHttpAtMs: Date.now() };
+    deviceHttp.set(auth.deviceId, state);
+    state.pending++;
+    return {
+      [Symbol.dispose]() {
+        state.pending--;
+        state.lastHttpAtMs = Date.now();
+      },
+    };
+  }
+
+  function lastHttpAtMs(deviceId: string, nowMs: number) {
+    const state = deviceHttp.get(deviceId);
+    return state?.pending ? nowMs : (state?.lastHttpAtMs ?? null);
+  }
+
   const sessionPlans = options.sessionPlans ?? new SessionPlanStore(ledger.database);
   const stopSessionPlanBroadcast = sessionPlans.onChanged((plan) => {
     const encoded = JSON.stringify({
@@ -2109,7 +2141,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       return errorResponse("unavailable", "Android revocation is unavailable", 503);
     try {
       const revoked = options.revokeAndroidDevice(deviceId);
-      deviceLastHttpAt.delete(deviceId);
+      deviceHttp.delete(deviceId);
       phoneLineControl.disconnectDevice(deviceId);
       for (const [socket, data] of clients)
         if (data.principal.kind === "device" && data.principal.deviceId === deviceId)
@@ -2196,10 +2228,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
       }
       const authenticated = principal(await authenticate(request));
       if (!authenticated) return errorResponse("unauthorized", "Unauthorized", 401);
-      if (authenticated.kind === "device") deviceLastHttpAt.set(authenticated.deviceId, Date.now());
+      // oxlint-disable-next-line no-unused-vars -- Scope exit records completion, so await async handlers below.
+      using activity = trackDeviceHttp(authenticated, request.method, url.pathname);
       const sessionPlanRoute = matchSessionPlanRoute(url.pathname);
       if (sessionPlanRoute) {
-        return handleSessionPlanRoute({
+        return await handleSessionPlanRoute({
           request,
           match: sessionPlanRoute,
           store: sessionPlans,
@@ -3442,6 +3475,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       if (url.pathname === "/v1/android/devices/activity" && request.method === "GET") {
         if (authenticated.kind !== "admin")
           return errorResponse("forbidden", "Administrator authorization required", 403);
+        const nowMs = Date.now();
         const enrolled = androidDeviceListResponseSchema.parse({
           devices: options.listAndroidDevices?.() ?? [],
         }).devices;
@@ -3464,7 +3498,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             deviceId: device.deviceId,
             displayName: device.displayName,
             connected: connectedIds.has(device.deviceId),
-            lastHttpAtMs: deviceLastHttpAt.get(device.deviceId) ?? null,
+            lastHttpAtMs: lastHttpAtMs(device.deviceId, nowMs),
           });
         }
         for (const deviceId of connectedIds) {
@@ -3473,11 +3507,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
               deviceId,
               displayName: null,
               connected: true,
-              lastHttpAtMs: deviceLastHttpAt.get(deviceId) ?? null,
+              lastHttpAtMs: lastHttpAtMs(deviceId, nowMs),
             });
           }
         }
-        return json({ nowMs: Date.now(), devices: [...byId.values()] });
+        return json({ nowMs, devices: [...byId.values()] });
       }
       const handoffMatch =
         /^\/v1\/android\/devices\/self\/handoffs(?:\/([a-f0-9-]{36})(\/ack)?)?$/.exec(url.pathname);
@@ -3524,7 +3558,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       if (url.pathname === "/v1/android/devices/self" && request.method === "DELETE") {
         if (authenticated.kind !== "device")
           return errorResponse("forbidden", "Android device authorization required", 403);
-        return revokeAndroidDevice(authenticated.deviceId);
+        return await revokeAndroidDevice(authenticated.deviceId);
       }
       const deviceMatch = url.pathname.match(/^\/v1\/android\/devices\/([^/]+)$/);
       if (deviceMatch && request.method === "DELETE") {
@@ -4029,7 +4063,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return requestFailure(error, "invalid_request", 400);
         }
       }
-      const sessionUsageMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/usage$/);
+      const sessionUsageMatch = url.pathname.match(sessionUsagePath);
       if (sessionUsageMatch && request.method === "GET") {
         let sessionId: string;
         try {
@@ -4372,9 +4406,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
         if (!options.threadModel)
           return errorResponse("unavailable", "Operator model selection is unavailable", 503);
         try {
+          ledger.assertSessionNotQuarantined(sessionId);
           const choice =
             request.method === "PATCH"
-              ? operatorModelChoiceSchema.parse(
+              ? sessionModelUpdateSchema.parse(
                   JSON.parse(await readBoundedRequestBody(request, 8192)),
                 )
               : undefined;
@@ -4470,6 +4505,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return requestFailure(error, "forbidden", 403);
           }
         try {
+          ledger.assertSessionNotQuarantined(sessionId);
           bunServer.timeout(request, 0);
           const body = await readBoundedRequestBody(request, BTW_HTTP_BODY_MAX_BYTES);
           return await handleBtwHttpRequest({ btw: options.btw, sessionId, body });
@@ -5052,7 +5088,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const closedData = socket.data;
         clients.delete(socket);
         if (closedData.principal.kind === "device" && code !== 4003) {
-          deviceLastHttpAt.set(closedData.principal.deviceId, Date.now());
+          const state = deviceHttp.get(closedData.principal.deviceId);
+          if (state) state.lastHttpAtMs = Date.now();
         }
         if (closedData.sessionId && closedData.epoch) {
           const hadScreenOnEpoch = hasScreenVideoOnEpoch(closedData.sessionId, closedData.epoch);
@@ -5125,11 +5162,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
               }
             }
             // Refuse another device's session before consulting its operator binding.
-            if (init.mode === "resume" && options.prepareSession)
+            if (init.mode === "resume" && options.prepareSession) {
               ledger.assertSessionAuthorized(
                 init.sessionId,
                 data.principal.kind === "device" ? data.principal.deviceId : undefined,
               );
+              ledger.assertSessionNotQuarantined(init.sessionId);
+            }
             const prepared = options.prepareSession
               ? await (mark("session-prepare-start"), options.prepareSession(init))
               : undefined;

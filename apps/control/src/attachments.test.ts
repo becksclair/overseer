@@ -835,8 +835,6 @@ describe("daemon attachment spool", () => {
   });
 });
 
-const refusal = "Brain can't use attachments. Remove the files to send just the text.";
-
 function brainSetup() {
   const root = mkdtempSync(join(tmpdir(), "overseer-attachments-test-"));
   roots.push(root);
@@ -859,7 +857,7 @@ const receipts = (ledger: Ledger) =>
   ledger.database.query("SELECT command_id FROM command_receipts").all();
 
 describe("attachments on a Brain generation", () => {
-  test("refuses before anything is recorded, keeps the upload removable, and the text alone still sends", async () => {
+  test("rejects a foreign upload without consuming it, then admits the owner exactly once", async () => {
     const { ledger, epoch, store } = brainSetup();
     expect(ledger.operatorGeneration("session-1")?.driver).toBe("brain");
     const uploaded = await uploadNotes(store, epoch);
@@ -872,67 +870,57 @@ describe("attachments on a Brain generation", () => {
         () => [accepted("command-1")],
         (event) => published.push(event),
         undefined,
-        "desktop-client",
+        "different-client",
       ),
-    ).toThrow(refusal);
+    ).toThrow(/unauthorized/);
     expect(published).toEqual([]);
     expect(receipts(ledger)).toEqual(before);
     expect(ledger.taskDispatchForCommand("command-1")).toBeNull();
     expect(ledger.attachmentRecord(uploaded.id)?.boundCommandId).toBeUndefined();
 
-    // Resubmitting just the text is a new command, and it is admitted as before.
-    const text = { ...task(epoch, [], "command-2"), payload: { instruction: "Read these" } };
-    const committed = ledger.commitCommand(
-      text,
-      () => [accepted("command-2")],
-      undefined,
-      undefined,
-      "desktop-client",
-    );
-    expect(committed.duplicate).toBe(false);
-    expect(committed.events[0]?.payload).toEqual({
-      title: "Read",
-      submission: { text: "Read these", attachments: [] },
-    });
-
-    await store.remove(uploaded.id, "session-1", "desktop-client", epoch);
-    expect(ledger.attachmentRecord(uploaded.id)).toBeUndefined();
+    const send = (id: string) =>
+      ledger.commitCommand(
+        task(epoch, [uploaded.id], id),
+        () => [accepted(id)],
+        undefined,
+        undefined,
+        "desktop-client",
+      );
+    expect(send("command-1").duplicate).toBe(false);
+    expect(send("command-1").duplicate).toBe(true);
+    expect(() => send("command-2")).toThrow(/already submitted/);
+    expect(await store.resolve("command-1")).toMatchObject([
+      { filename: "notes.txt", dataBase64: Buffer.from("synthetic notes").toString("base64") },
+    ]);
     await store.close();
     ledger.close();
   });
 
-  test("the generation's pinned driver decides, not the ledger default for new generations", async () => {
-    // A T3 generation still takes attachments after the ledger default moves new generations to Brain.
-    const t3 = setup();
-    t3.ledger.operatorDriver = "brain";
-    const t3Upload = await uploadNotes(t3.store, t3.epoch);
-    expect(
-      t3.ledger.commitCommand(
-        task(t3.epoch, [t3Upload.id]),
-        () => [accepted("command-1")],
-        undefined,
-        undefined,
-        "desktop-client",
-      ).duplicate,
-    ).toBe(false);
-    await t3.store.close();
-    t3.ledger.close();
-
-    // A Brain generation still refuses them after the ledger default moves new generations to T3.
-    const brain = brainSetup();
-    brain.ledger.operatorDriver = "t3";
-    const brainUpload = await uploadNotes(brain.store, brain.epoch);
+  test("unsupported media leaves the entire selection unbound and removable", async () => {
+    const { ledger, epoch, store } = brainSetup();
+    const notes = await uploadNotes(store, epoch);
+    const audio = await store.upload({
+      sessionId: "session-1",
+      ownerId: "desktop-client",
+      epoch,
+      filename: "audio.wav",
+      body: body(Buffer.from("RIFF1234WAVE")),
+    });
+    const before = receipts(ledger);
     expect(() =>
-      brain.ledger.commitCommand(
-        task(brain.epoch, [brainUpload.id]),
+      ledger.commitCommand(
+        task(epoch, [notes.id, audio.id]),
         () => [accepted("command-1")],
         undefined,
         undefined,
         "desktop-client",
       ),
-    ).toThrow(refusal);
-    await brain.store.close();
-    brain.ledger.close();
+    ).toThrow(/audio or video/);
+    expect(receipts(ledger)).toEqual(before);
+    for (const file of [notes, audio])
+      await store.remove(file.id, "session-1", "desktop-client", epoch);
+    await store.close();
+    ledger.close();
   });
 
   test("an exact replay of a task admitted on T3 keeps its receipt after a Reset onto Brain", async () => {

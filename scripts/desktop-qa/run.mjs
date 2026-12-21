@@ -38,6 +38,7 @@ const fixture = spawn(
     marker,
     ...(apparition ? ["--apparition"] : []),
     ...(permissions ? ["--permissions"] : []),
+    ...(attachments ? ["--attachments"] : []),
     ...(glass ? ["--glass"] : []),
     ...(phoneInbox ? ["--phone-inbox"] : []),
     ...(whatsapp ? ["--whatsapp"] : []),
@@ -305,6 +306,133 @@ async function useTheme(page, theme) {
   );
 }
 
+function pick(filePaths) {
+  return app.evaluate(({ dialog }, selected) => {
+    dialog.showOpenDialog = async () => ({ canceled: false, filePaths: selected });
+  }, filePaths);
+}
+
+async function proveCompleteAttachmentSend(page) {
+  const files = join(home, "attachments");
+  await mkdir(files);
+  const ready = ["まとめ.md", "🌤.txt", "plain.md"];
+  for (const name of ready) await writeFile(join(files, name), `synthetic ${name}\n`);
+  await writeFile(join(files, "binary.txt"), Buffer.from([0, 1, 2, 3]));
+  const paths = [...ready.slice(0, 2), "binary.txt", ready[2]].map((name) => join(files, name));
+  const dangerColour = { light: "rgb(157, 23, 77)", dark: "rgb(251, 208, 232)" };
+  const shot = async (name) => {
+    for (const theme of ["light", "dark"]) {
+      await useTheme(page, theme);
+      const hint = page.locator(".attachment-hint");
+      if (await hint.count())
+        assert.equal(
+          await hint.evaluate((element) => getComputedStyle(element).color),
+          dangerColour[theme],
+        );
+      await delay(800);
+      await page.screenshot({ path: `test-results/${name}-${theme}.png` });
+    }
+  };
+  const cursorKey = `overseer.desktop.cursor.${marker}`;
+  const cursor = () => page.evaluate((key) => localStorage.getItem(key), cursorKey);
+  await mkdir("test-results", { recursive: true });
+  const input = page.locator("#task-input");
+  const send = page.locator("#send-task");
+  const chips = page.locator(".attachment-chip");
+  const chipStates = () =>
+    chips.evaluateAll((items) =>
+      items.map((item) => [
+        item.querySelector(".attachment-chip__name").textContent,
+        item.dataset.state,
+      ]),
+    );
+
+  await input.fill("Synthetic attachment check");
+  await pick([paths[0], paths[3]]);
+  await page.locator("#add-attachment").click();
+  await page.waitForFunction(
+    () => document.querySelectorAll('.attachment-chip[data-state="ready"]').length === 2,
+    undefined,
+    { timeout: 20000 },
+  );
+  await page.getByRole("button", { name: "Open session history" }).click();
+  await page.locator("#new-session").click();
+  await page.waitForFunction(
+    () => document.querySelectorAll('.attachment-chip[data-state="failed"]').length === 2,
+  );
+  await selectQaSession(page);
+  assert.deepEqual(await chipStates(), [
+    ["まとめ.md", "failed"],
+    ["plain.md", "failed"],
+  ]);
+  assert.match(await chips.first().getAttribute("title"), /The connection changed/);
+  assert(await send.isDisabled(), "Send must stay disabled after the connection changed");
+  assert.equal(await input.inputValue(), "Synthetic attachment check");
+  await shot("attachments-stale");
+  for (const name of ["まとめ.md", "plain.md"])
+    await page.getByRole("button", { name: `Remove ${name}` }).click();
+  await page.waitForFunction(() => !document.querySelector(".attachment-chip"));
+  assert.equal(await input.inputValue(), "Synthetic attachment check");
+
+  await pick(paths);
+  await page.locator("#add-attachment").click();
+  await page.waitForFunction(
+    () =>
+      document.querySelectorAll(".attachment-chip").length === 4 &&
+      !document.querySelector('.attachment-chip[data-state="uploading"]'),
+    undefined,
+    { timeout: 20000 },
+  );
+  const states = await chipStates();
+  assert.deepEqual(states, [
+    ["まとめ.md", "ready"],
+    ["🌤.txt", "ready"],
+    ["binary.txt", "failed"],
+    ["plain.md", "ready"],
+  ]);
+  assert(await send.isDisabled(), "Send must stay disabled while a file has failed");
+  const hint = await page.locator(".attachment-hint").innerText();
+  assert.match(hint, /Remove failed attachments/);
+  await shot("attachments-blocked");
+
+  const before = await cursor();
+  await input.focus();
+  await page.keyboard.press("Enter");
+  await send.click({ force: true });
+  await page.evaluate(() => document.querySelector("#task-form").requestSubmit());
+  await delay(1500);
+  assert.equal(await input.inputValue(), "Synthetic attachment check");
+  assert.equal(await chips.count(), 4);
+  assert.equal(await page.locator("#timeline .chat-attachment").count(), 0);
+  assert.equal(await cursor(), before, "A blocked send must not reach the ledger");
+
+  await page.getByRole("button", { name: "Remove binary.txt" }).click();
+  await page.waitForFunction(() => document.querySelectorAll(".attachment-chip").length === 3);
+  assert.equal(await page.locator(".attachment-hint").count(), 0);
+  assert(await send.isEnabled(), "Send must allow the remaining ready files");
+  await shot("attachments-ready");
+
+  await send.click();
+  await page.waitForFunction(
+    () => document.querySelectorAll("#timeline .chat-attachment").length === 3,
+    undefined,
+    { timeout: 20000 },
+  );
+  const sent = await page.locator("#timeline .chat-attachment").allInnerTexts();
+  assert.deepEqual(
+    sent.map((text) => ready.find((name) => text.includes(name))),
+    ready,
+    `Sent attachments were ${JSON.stringify(sent)}`,
+  );
+  assert.equal(await input.inputValue(), "");
+  assert.equal(await chips.count(), 0);
+  await shot("attachments-sent");
+  await writeFile(
+    "test-results/attachments.json",
+    JSON.stringify({ marker, blocked: states, cursorWhileBlocked: before, sent }),
+  );
+}
+
 async function proveBrainComposer(page) {
   await mkdir("test-results", { recursive: true });
   const input = page.locator("#task-input");
@@ -313,11 +441,18 @@ async function proveBrainComposer(page) {
   await model.waitFor({ state: "visible" });
   for (const theme of ["light", "dark"]) {
     await useTheme(page, theme);
-    assert(await page.locator("#add-attachment").isDisabled());
+    assert(await page.locator("#add-attachment").isEnabled());
     await model.click();
     const info = page.locator(".brain-model-info");
     assert(await info.isVisible());
+    const selected = info.locator('button[aria-pressed="true"]');
     assert.match(await info.innerText(), /deepseek.*high/i);
+    assert.equal(await selected.innerText(), "High");
+    for (const level of ["Low", "High"]) {
+      await info.getByRole("button", { name: level, exact: true }).click();
+      await info.getByRole("button", { name: level, pressed: true }).waitFor({ timeout: 5000 });
+      assert.equal(await model.innerText(), level);
+    }
     assert.equal(await page.locator(".operator-picker-dialog[open]").count(), 0);
     await page.screenshot({ path: `test-results/brain-composer-${theme}.png` });
     await page.keyboard.press("Escape");
@@ -852,8 +987,25 @@ try {
     await proveWindowSelection();
     await closeApp();
   } else if (attachments) {
+    await mkdir("test-results", { recursive: true });
+    const archive = page.locator('[role="option"][data-session-id="qa-quarantined"]');
+    await archive.click();
+    const history = page.getByRole("dialog", { name: "Read-only chat history" });
+    await history.getByText("Saved message number 41.").waitFor({ timeout: 5000 });
+    assert.equal(await history.locator("section p").count(), 40);
+    await history.getByRole("button", { name: "Load earlier messages" }).click();
+    await history.getByText("Saved message number 1.").waitFor({ timeout: 5000 });
+    assert.equal(await history.locator("section p").count(), 41);
+    assert.equal(await archive.getAttribute("aria-selected"), "false");
+    assert.equal(await history.locator("input,textarea").count(), 0);
+    for (const theme of ["light", "dark"]) {
+      await useTheme(page, theme);
+      await page.screenshot({ path: `test-results/read-only-${theme}.png` });
+    }
+    await history.getByRole("button", { name: "Close" }).click();
     await selectQaSession(page);
     await proveBrainComposer(page);
+    await proveCompleteAttachmentSend(page);
     const video = page.video();
     assert(video, "Missing desktop recording");
     await closeApp();

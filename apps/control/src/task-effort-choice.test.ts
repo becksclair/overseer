@@ -47,8 +47,11 @@ const TASK = { commandId: "command-1", sessionId: "session-1", taskId: "task-1" 
 function store() {
   const database = new Database(":memory:", { strict: true });
   database.exec("PRAGMA foreign_keys = ON");
-  database.exec("CREATE TABLE task_dispatches (command_id TEXT PRIMARY KEY) STRICT");
-  database.query("INSERT INTO task_dispatches VALUES (?)").run(TASK.commandId);
+  database.exec(
+    "CREATE TABLE task_dispatches (command_id TEXT PRIMARY KEY, session_id TEXT) STRICT",
+  );
+  database.exec("CREATE TABLE legacy_operator_quarantine (session_id TEXT PRIMARY KEY) STRICT");
+  database.query("INSERT INTO task_dispatches VALUES (?, ?)").run(TASK.commandId, TASK.sessionId);
   migrateTaskEffortChoices(database);
   migrateTaskEffortChoices(database);
   return { database, choices: new TaskEffortChoices(database, () => 1) };

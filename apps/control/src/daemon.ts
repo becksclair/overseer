@@ -444,6 +444,12 @@ async function startDaemon(
   });
   await mkdir(dirname(ledgerPath), { recursive: true, mode: 0o700 });
   const ledger = new Ledger(ledgerPath);
+  for (const { sessionId, reason } of ledger.retireLegacyOperators())
+    console.warn(
+      "Legacy T3 session quarantined. Start a new session. Migration is blocked",
+      reason,
+      { sessionId },
+    );
   recordBrainUsage = (event) => {
     const voiceSessionId =
       event.usageCall?.voiceSessionId ??
@@ -535,7 +541,6 @@ async function startDaemon(
       return [];
     }
   };
-  ledger.retireLegacyOperators();
   const deferredTools = new DeferredToolRegistry();
   let nodeRepl: NodeReplWorkerPool | undefined;
   const workGraph = new WorkGraphProjector({

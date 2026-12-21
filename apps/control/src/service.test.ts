@@ -5,9 +5,9 @@ import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { SPOKEN_FAREWELL_RULE } from "@overseer/personas";
-import { createControlService } from "./service.ts";
+import { createControlService, type ControlServiceOptions } from "./service.ts";
 import { Ledger } from "./ledger.ts";
 import { PhoneLineControlBridge } from "./phone-line-control.ts";
 import { resetBoundSession, startBoundSession, t3Ledger } from "./test-support.ts";
@@ -1153,7 +1153,7 @@ describe("control service", () => {
   });
 
   test.each(["desktop", "android"] as const)(
-    "refuses a %s task with attachments on a Brain generation and admits its text alone",
+    "admits an authenticated %s upload and binds it to a Brain task",
     async (owner) => {
       const ledger = new Ledger(":memory:");
       ledger.operatorDriver = "brain";
@@ -1209,34 +1209,15 @@ describe("control service", () => {
           payload: { instruction: "Summarize", attachmentIds: [attachment.id] },
         };
         inbox.socket.send(JSON.stringify(withFile));
-        // The very next frame is the refusal: nothing was accepted before it.
-        expect(await inbox.next()).toMatchObject({
-          type: "error",
-          commandId: "with-file",
-          error: {
-            message: "Brain can't use attachments. Remove the files to send just the text.",
-          },
-        });
-        expect(await inbox.hasQueued("event")).toBeFalse();
-        expect(ledger.attachmentRecord(attachment.id)?.boundCommandId).toBeUndefined();
-
-        // The client keeps the draft; sending just its text is admitted.
-        inbox.socket.send(
-          JSON.stringify({
-            ...command(session.connectionEpoch, "text-only"),
-            source: owner,
-            taskId: "task-2",
-            payload: { instruction: "Summarize" },
-          }),
-        );
-        expect((await inbox.next("event")).event.payload.submission).toEqual({
+        expect((await inbox.next("event")).event.payload.submission).toMatchObject({
           text: "Summarize",
-          attachments: [],
+          attachments: [{ id: attachment.id, filename: "notes.txt", mime: "text/plain" }],
         });
         expect(await inbox.next("command")).toMatchObject({
-          commandId: "text-only",
+          commandId: "with-file",
           duplicate: false,
         });
+        expect(ledger.attachmentRecord(attachment.id)?.boundCommandId).toBe("with-file");
         inbox.socket.close();
       } finally {
         await service.close();
@@ -3802,57 +3783,126 @@ describe("control service", () => {
       ledger.close();
     }
   });
+});
+
+function mobileActivityFixture(operatorCatalog?: ControlServiceOptions["operatorCatalog"]) {
+  const ledger = new Ledger(":memory:");
+  const issued = ledger.createAndroidEnrollmentTicket({
+    origin: "https://overseer.example.ts/",
+    displayName: "Skadi",
+  });
+  const qr = JSON.parse(issued.payload) as { ticket: string; displayName: string };
+  const deviceId = "11111111-1111-4111-8111-111111111111";
+  const credential = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+  ledger.enrollAndroidDevice({
+    ticket: qr.ticket,
+    deviceId,
+    displayName: qr.displayName,
+    credential,
+  });
+  const service = createControlService({
+    ledger,
+    operatorCatalog,
+    authenticate: (request) => {
+      const supplied = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "");
+      if (supplied === "admin") return { kind: "admin" };
+      const device = supplied ? ledger.authenticateAndroidDevice(supplied) : undefined;
+      return device ? { kind: "device", deviceId: device.deviceId } : false;
+    },
+    listAndroidDevices: () => ledger.androidDevices(),
+    revokeAndroidDevice: (id) => ledger.revokeAndroidDevice(id),
+  });
+  const base = `http://127.0.0.1:${service.port}`;
+  const headers = { authorization: `Bearer ${credential}` };
+  const activity = async () => {
+    const response = await fetch(`${base}/v1/android/devices/activity`, {
+      headers: { authorization: "Bearer admin" },
+    });
+    expect(response.status).toBe(200);
+    return (await response.json()) as {
+      nowMs: number;
+      devices: Array<{
+        deviceId: string;
+        displayName: string | null;
+        connected: boolean;
+        lastHttpAtMs: number | null;
+      }>;
+    };
+  };
+  return { ledger, service, base, deviceId, headers, activity };
+}
+
+describe("mobile update activity", () => {
+  test("mobile reminder and usage polls neither create nor extend update activity", async () => {
+    const { ledger, service, base, deviceId, headers, activity } = mobileActivityFixture();
+    const start = Date.now();
+    using clock = spyOn(Date, "now").mockReturnValue(start);
+    try {
+      ledger.startSessionConnection("mobile", "openai", "android", undefined, deviceId);
+      const poll = async () => {
+        for (const path of [
+          "/v1/reminders",
+          "/v1/usage?month=2026-12",
+          "/v1/sessions/mobile/usage?callId=ended",
+        ]) {
+          expect((await fetch(base + path, { headers })).status).toBe(200);
+        }
+      };
+      await poll();
+      expect((await activity()).devices[0]).toMatchObject({ connected: false, lastHttpAtMs: null });
+
+      expect((await fetch(`${base}/v1/sessions?view=library`, { headers })).status).toBe(200);
+      expect((await activity()).devices[0]?.lastHttpAtMs).toBe(start);
+      clock.mockReturnValue(start + 5_000);
+      const created = await fetch(`${base}/v1/reminders`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ title: "Test", dueAt: new Date(start + 3_600_000).toISOString() }),
+      });
+      expect(created.status).toBe(201);
+      clock.mockReturnValue(start + 90_000);
+      await poll();
+      expect((await activity()).devices[0]?.lastHttpAtMs).toBe(start + 5_000);
+    } finally {
+      await service.close();
+      ledger.close();
+    }
+  });
+
+  test("mobile work stays recent through overlapping requests and after completion", async () => {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<[]>();
+    const { ledger, service, base, headers, activity } = mobileActivityFixture(async () => {
+      entered.resolve();
+      return release.promise;
+    });
+    const start = Date.now();
+    using clock = spyOn(Date, "now").mockReturnValue(start);
+    try {
+      const pending = fetch(`${base}/v1/settings/capabilities?includeFavorites=1`, { headers });
+      await entered.promise;
+      expect((await fetch(`${base}/v1/settings/defaults`, { headers })).status).toBe(200);
+      clock.mockReturnValue(start + 90_000);
+      expect((await activity()).devices[0]?.lastHttpAtMs).toBe(start + 90_000);
+      release.resolve([]);
+      expect((await pending).status).toBe(200);
+      clock.mockReturnValue(start + 180_000);
+      expect((await activity()).devices[0]?.lastHttpAtMs).toBe(start + 90_000);
+    } finally {
+      release.resolve([]);
+      await service.close();
+      ledger.close();
+    }
+  });
 
   test("reports live mobile device WebSocket and HTTP activity to admins only", async () => {
-    const ledger = new Ledger(":memory:");
-    const issued = ledger.createAndroidEnrollmentTicket({
-      origin: "https://overseer.example.ts/",
-      displayName: "Skadi",
-    });
-    const qr = JSON.parse(issued.payload) as { ticket: string; displayName: string };
-    const deviceId = "11111111-1111-4111-8111-111111111111";
-    const credential = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
-    ledger.enrollAndroidDevice({
-      ticket: qr.ticket,
-      deviceId,
-      displayName: qr.displayName,
-      credential,
-    });
-    const service = createControlService({
-      ledger,
-      authenticate: (request) => {
-        const supplied = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "");
-        if (supplied === "admin") return { kind: "admin" };
-        const device = supplied ? ledger.authenticateAndroidDevice(supplied) : undefined;
-        return device ? { kind: "device", deviceId: device.deviceId } : false;
-      },
-      listAndroidDevices: () => ledger.androidDevices(),
-      revokeAndroidDevice: (id) => ledger.revokeAndroidDevice(id),
-    });
+    const { ledger, service, base, deviceId, headers, activity } = mobileActivityFixture();
+    const start = Date.now();
+    using clock = spyOn(Date, "now").mockReturnValue(start);
     try {
-      const base = `http://127.0.0.1:${service.port}`;
       expect((await fetch(`${base}/v1/android/devices/activity`)).status).toBe(401);
-      expect(
-        (
-          await fetch(`${base}/v1/android/devices/activity`, {
-            headers: { authorization: `Bearer ${credential}` },
-          })
-        ).status,
-      ).toBe(403);
-
-      const initialRes = await fetch(`${base}/v1/android/devices/activity`, {
-        headers: { authorization: "Bearer admin" },
-      });
-      expect(initialRes.status).toBe(200);
-      const initial = (await initialRes.json()) as {
-        nowMs: number;
-        devices: Array<{
-          deviceId: string;
-          displayName: string | null;
-          connected: boolean;
-          lastHttpAtMs: number | null;
-        }>;
-      };
+      expect((await fetch(`${base}/v1/android/devices/activity`, { headers })).status).toBe(403);
+      const initial = await activity();
       expect(initial.devices).toEqual([
         expect.objectContaining({
           deviceId,
@@ -3862,18 +3912,13 @@ describe("control service", () => {
         }),
       ]);
 
-      const ws = new WebSocket(`ws://127.0.0.1:${service.port}/v1/control`, {
-        headers: { authorization: `Bearer ${credential}` },
-      } as never);
-      await new Promise<void>((resolve, reject) => {
-        ws.addEventListener("open", () => resolve(), { once: true });
-        ws.addEventListener("error", () => reject(new Error("ws error")), { once: true });
-      });
-
-      const liveRes = await fetch(`${base}/v1/android/devices/activity`, {
-        headers: { authorization: "Bearer admin" },
-      });
-      const live = (await liveRes.json()) as typeof initial;
+      const { socket: ws } = await SocketInbox.open(
+        `ws://127.0.0.1:${service.port}/v1/control`,
+        headers,
+      );
+      clock.mockReturnValue(start + 90_000);
+      expect((await fetch(`${base}/v1/reminders`, { headers })).status).toBe(200);
+      const live = await activity();
       expect(live.devices[0]?.connected).toBe(true);
 
       await new Promise<void>((resolve) => {
@@ -3881,17 +3926,12 @@ describe("control service", () => {
         ws.close();
       });
 
-      const afterCloseRes = await fetch(`${base}/v1/android/devices/activity`, {
-        headers: { authorization: "Bearer admin" },
-      });
-      const afterClose = (await afterCloseRes.json()) as typeof initial;
+      const afterClose = await activity();
       expect(afterClose.devices[0]?.connected).toBe(false);
+      expect(afterClose.devices[0]?.lastHttpAtMs).toBe(start + 90_000);
 
       ledger.revokeAndroidDevice(deviceId);
-      const afterRevokeRes = await fetch(`${base}/v1/android/devices/activity`, {
-        headers: { authorization: "Bearer admin" },
-      });
-      const afterRevoke = (await afterRevokeRes.json()) as typeof initial;
+      const afterRevoke = await activity();
       expect(afterRevoke.devices).toEqual([]);
     } finally {
       await service.close();

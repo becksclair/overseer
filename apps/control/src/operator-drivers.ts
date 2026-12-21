@@ -25,6 +25,7 @@ import {
 import {
   type OperatorAvailability,
   OperatorBackendError,
+  runEffortSchema,
   type OperatorCatalog,
   type OperatorContract,
   type OperatorDeletionResult,
@@ -160,6 +161,21 @@ export function brainCapabilitiesFor(providerId: string, modelId: string): Brain
         }
       : null,
   };
+}
+
+/** An unused generation may change providers before its first task. Apply the same catalog
+ * fallback in previews and on every send, including sends on a cached, already-bound thread. */
+export function brainEffortOverride(
+  selection: OperatorModelSelection,
+  override: string | undefined,
+  capabilities?: BrainCapabilities,
+) {
+  if (!override) return undefined;
+  const { effort } = capabilities ?? brainCapabilitiesFor(selection.instanceId, selection.model);
+  if (!effort) return undefined;
+  return runEffortSchema.parse(
+    resolveBrainEffort([{ id: effort.id, value: override }], effort).value,
+  );
 }
 
 /** The Codex model also serves scheduled learning. Only foreground sessions can select Fireworks. */
