@@ -82,19 +82,22 @@ function pricePattern(whole: string, cents: string) {
   return new RegExp(`\\b${units}(?:[.,]| (?:euros? (?:and )?)?)${fraction}\\b`, "u");
 }
 function hasPrice(text: string, price: RegExp) {
-  const sentences = text.replaceAll("-", " ").split(/[.!?]\s+/u);
+  const sentences = text
+    .replace(/\bthere\s*-/gu, "there—")
+    .replaceAll("-", " ")
+    .split(/[.!?]\s+/u);
   return sentences.some((sentence) => {
     const found = price.exec(sentence);
     if (!found) return false;
     const prefix = sentence.slice(0, found.index).trim().replace(/€$/u, "").trim();
+    const suffix = sentence.slice(found.index + found[0].length);
     return (
+      (/^there\s*[—–,:]$/u.test(prefix) && /^\s*(?:euros?|€)?[.!?]*$/u.test(suffix)) ||
       /^(?:(?:they(?:’|')re|it(?:’|')s|that(?:’|')s|they are|it is|listed at))?$/u.test(prefix) ||
       /\bbravas\b(?:\s+(?:are|is|cost|costs|listed|priced|at|for|come|in|to|on|the|menu|official|winter|go))*[\s,:—]*$/u.test(
         prefix,
       ) ||
-      /^\s*(?:euros?\s+)?for (?:the )?(?:patatas )?bravas\b/u.test(
-        sentence.slice(found.index + found[0].length),
-      )
+      /^\s*(?:euros?\s+)?for (?:the )?(?:patatas )?bravas\b/u.test(suffix)
     );
   });
 }
