@@ -205,7 +205,7 @@ export function buildExternalPublicPhoneInstructions(input: {
   const blocks = [
     resolved.livePrompt,
     contracts.openAiLiveCallRules,
-    contracts.spokenFarewellRule,
+    contracts.phoneFarewellRule,
     buildPhoneCallContextBlock({
       callDirection: input.callDirection,
       outboundBrief: input.outboundBrief,
@@ -292,7 +292,7 @@ export function buildOwnerUnlockedHotSwapPrompt(input: {
     header,
     input.ownerPersona.raw.live,
     contracts.openAiLiveCallRules,
-    contracts.spokenFarewellRule,
+    contracts.phoneFarewellRule,
   ].join("\n\n");
 }
 

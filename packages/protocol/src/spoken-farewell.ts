@@ -21,6 +21,8 @@ type FarewellLocalePack = {
   hasQuestion: (text: string) => boolean;
   rejectQuotedSpeech: boolean;
   quotedSpeech: (text: string) => boolean;
+  clarification: RegExp;
+  affirmative: RegExp;
   goodbyeInReply: (text: string) => boolean;
   wrapUp: (reply: string) => boolean;
   trailingThanks: RegExp;
@@ -69,15 +71,18 @@ const farewellLocalePacks = defineLocaleCatalog<FarewellLocalePack>({
       /["“”:\n]|\b(?:say|saying|said|tell|quote|text|write|send|translate|dictate|dictating|message)\b/iu.test(
         text,
       ),
+    clarification:
+      /\b(?:heading (?:off|out)|signing off|say(?:ing)? (?:good ?night|bye|goodbye)|want (?:me )?to (?:hang up|end the call)|ready to (?:go|hang up))\b/u,
+    affirmative: /^(?:yes|yeah|yep|yup|uh huh)(?: please)?$/u,
     goodbyeInReply: (text) =>
-      /\b(?:good[ -]?bye|bye|talk (?:to )?you (?:soon|later)|(?:see|catch) (?:you|ya)(?: later| soon)?|take care|have a (?:good|great|nice) (?:day|night|walk))\b/iu.test(
+      /(?:^(?:good[ -]?)?night\b|\b(?:good[ -]?bye|bye|talk (?:to )?you (?:soon|later)|(?:see|catch) (?:you|ya)(?: later| soon)?|take care|have a (?:good|great|nice) (?:day|night|walk))\b)/iu.test(
         text,
       ),
     wrapUp: (reply) => /\banything else\b[^?.!]{0,75}\?\s*$/iu.test(reply),
     trailingThanks: /[.!]\s+(?=(?:(?:uh|um)[, ]+)?thank(?:s| you)\b)/iu,
     compile: (assistant) => ({
       signoff:
-        /^(?:good\s?bye|bye(?: bye)?(?: for now)?|(?:i ll )?(?:(?:speak to|talk to|see|catch) (?:you|ya) (?:soon|later)|see (?:ya|you))|that (?:s|is) (?:it|all) for now|that will be all for now|i (?:have|need) to go|i ve got to go|gotta go)\b/u,
+        /^(?:night|good\s?night|good\s?bye|bye(?: bye)?(?: for now)?|(?:i ll )?(?:(?:speak to|talk to|see|catch) (?:you|ya) (?:soon|later)|see (?:ya|you))|that (?:s|is) (?:it|all) for now|that will be all for now|i (?:have|need) to go|i ve got to go|gotta go)\b/u,
       courtesy: new RegExp(
         `^(?:okay|ok|all right|alright|well|yeah|yes|uh|um|oh|${assistant}|babe|please|(?:thanks|thank you)(?: again| so much| a lot| for (?:the|your) help)?|take care|have a (?:good|great|nice) (?:day|night))\\b`,
         "u",
@@ -110,6 +115,9 @@ const farewellLocalePacks = defineLocaleCatalog<FarewellLocalePack>({
       /\b(?:di|dile|decir|diciendo|dijo|cita|escribe|manda|envia|traduce|dicta|dictando|mensaje)\b/u.test(
         normalizeSpanish(text),
       ),
+    clarification:
+      /\b(?:te vas|te despides|estas despidiendote|quieres (?:que cuelgue|colgar|terminar la llamada)|colgamos)\b/u,
+    affirmative: /^(?:si|vale|claro)(?: por favor)?$/u,
     goodbyeInReply: (text) =>
       /\b(?:adios|hasta (?:luego|pronto|manana)|nos vemos(?: pronto| luego)?|hablamos(?: pronto| luego)?|chao|chau|cuidate|que tengas (?:un buen dia|una buena noche|buen paseo)|que descanses|un beso)\b/u.test(
         normalizeSpanish(text),
@@ -155,6 +163,22 @@ export function isSpokenHangupRequest(text: string, options?: SpokenFarewellOpti
   return matchesHangupRequest(text, createFarewellRules(options));
 }
 
+/** A classifier can resolve a longer command, but a farewell alone never qualifies. */
+export function hasHangupCommand(text: string, options?: SpokenFarewellOptions): boolean {
+  const rules = createFarewellRules(options);
+  if (rules.pack.quotedSpeech(text)) return false;
+  const normalized =
+    options?.locale === "es-ES"
+      ? text
+      : text.replace(/\b(?:drop|disconnect|close) (?=(?:this|the) (?:voice )?call\b)/giu, "end ");
+  if (matchesHangupRequest(normalized, rules)) return true;
+  for (const boundary of normalized.matchAll(/[,!.]\s+/gu)) {
+    if (matchesHangupRequest(normalized.slice(boundary.index + boundary[0].length), rules))
+      return true;
+  }
+  return false;
+}
+
 type ClosingKind = "hangup" | "signoff" | "completion" | "courtesy";
 
 const sentenceEnded = /[.!?]\s*$/u;
@@ -174,7 +198,7 @@ function closingKind(
   if (!rules.pack.quotedSpeech(text)) {
     const thanks = rules.pack.trailingThanks.exec(text);
     if (thanks) return closingPhrases(text.slice(thanks.index + thanks[0].length), false, rules);
-    for (const match of text.matchAll(/[.!]\s+/gu)) {
+    for (const match of text.matchAll(/[,!.]\s+/gu)) {
       const tail = text.slice(match.index + match[0].length);
       if (closingPhrases(tail, false, rules) === "signoff") return "signoff";
     }
@@ -217,21 +241,21 @@ export class SpokenFarewell {
   #closed = false;
   #closing?: ClosingKind;
   #answeredWrapUp = false;
-  #returningGoodbye = false;
+  #confirming?: "goodbye" | "question";
   #timer?: ReturnType<typeof setTimeout>;
   #rules: FarewellRules;
 
   constructor(
     private readonly endCall: () => void,
     private readonly isPlaybackActive: () => boolean = () => false,
-    options?: SpokenFarewellOptions,
+    private readonly options?: SpokenFarewellOptions,
   ) {
     this.#rules = createFarewellRules(options);
   }
 
   get pending() {
     return (
-      this.#closing === "hangup" ||
+      this.#confirmed() ||
       this.#closing === "signoff" ||
       (this.#closing === "completion" &&
         this.#hasGoodbyeReply() &&
@@ -239,9 +263,26 @@ export class SpokenFarewell {
     );
   }
 
-  completeTurn() {
+  speechStarted() {
+    if (this.#confirmed()) this.reset();
+  }
+
+  completeTurn(hangupInput?: string) {
     this.#unconfirmedReply = "";
     if (this.#turnPhase === "awaiting-caller") return;
+    // A late fragment can look like a new utterance after a spoken reply.
+    // Use Gemini's assembled input, provided the caller hasn't been reset by an interruption.
+    if (
+      this.#caller &&
+      hangupInput &&
+      hangupInput.length <= 512 &&
+      (hasHangupCommand(hangupInput, { ...this.options, locale: "en" }) ||
+        hasHangupCommand(hangupInput, { ...this.options, locale: "es-ES" }))
+    ) {
+      this.#closing = "hangup";
+      clearTimeout(this.#timer);
+      this.#finishWhenQuiet();
+    }
     this.#turnPhase = this.#reply ? "released" : "open";
   }
 
@@ -271,9 +312,7 @@ export class SpokenFarewell {
       const followsReply =
         typeof audioTimeMs === "number" &&
         this.#replyEndMs !== undefined &&
-        audioTimeMs >= this.#replyEndMs &&
-        sentenceEnded.test(this.#caller) &&
-        sentenceEnded.test(this.#reply);
+        audioTimeMs >= this.#replyEndMs;
       // Gemini holds a completed turn briefly for late transcripts. Keep a new
       // caller utterance, but only the next turn can supply its reciprocal goodbye.
       const duringSettle = this.#canStartDuringSettle();
@@ -285,7 +324,8 @@ export class SpokenFarewell {
         (this.#turnPhase === "released" ||
           duringSettle ||
           followsReply ||
-          now - this.#lastInput > 1600)
+          ((typeof audioTimeMs !== "number" || this.#replyEndMs === undefined) &&
+            now - this.#lastInput > 1600))
       ) {
         this.#startTurn(duringSettle);
       }
@@ -310,12 +350,28 @@ export class SpokenFarewell {
     }
 
     clearTimeout(this.#timer);
-    if (this.#closing === "hangup" || (this.pending && this.#hasGoodbyeReply()))
-      this.#finishWhenQuiet();
+    if (this.#confirmed()) this.#finishWhenQuiet();
+  }
+
+  #confirmed() {
+    if (this.#closing === "hangup") return true;
+    const { pack } = this.#rules;
+    if (
+      !this.#confirming ||
+      this.#caller.length > 512 ||
+      pack.hasQuestion(this.#caller) ||
+      pack.quotedSpeech(this.#caller)
+    )
+      return false;
+    if (pack.hasQuestion(this.#reply)) return false;
+    return (
+      (this.#closing === "signoff" &&
+        closingPhrases(this.#caller, false, this.#rules) === "signoff") ||
+      (this.#confirming === "question" && pack.affirmative.test(pack.cleanForPhrases(this.#caller)))
+    );
   }
 
   #hasGoodbyeReply() {
-    if (!this.#reply.trim()) return this.#returningGoodbye && this.#closing === "signoff";
     return (
       this.#rules.pack.goodbyeInReply(this.#reply) && !this.#rules.pack.hasQuestion(this.#reply)
     );
@@ -338,11 +394,15 @@ export class SpokenFarewell {
   #startTurn(awaitingRelease = false) {
     const wrapUp = this.#rules.pack.wrapUp(this.#reply);
     const reply = this.#unconfirmedReply;
-    // A caller may answer our goodbye with one more "Bye" before playback drains.
-    // Only another complete signoff may use the previous turn's reply.
-    const returningGoodbye = this.pending && this.#hasGoodbyeReply();
+    const { pack } = this.#rules;
+    const candidate = this.#closing === "signoff" || this.#closing === "completion";
+    const goodbye = candidate && this.#hasGoodbyeReply() && !pack.quotedSpeech(this.#reply);
+    const question =
+      candidate &&
+      pack.hasQuestion(this.#reply) &&
+      pack.clarification.test(pack.cleanForPhrases(this.#reply));
     this.reset();
-    this.#returningGoodbye = returningGoodbye;
+    if (goodbye || question) this.#confirming = question ? "question" : "goodbye";
     if (awaitingRelease) {
       this.#turnPhase = "awaiting-release";
       this.#unconfirmedReply = reply;
@@ -351,7 +411,7 @@ export class SpokenFarewell {
   }
 
   #finishWhenQuiet() {
-    if (this.#closed || !this.pending) return;
+    if (this.#closed) return;
     const now = Date.now();
     if (this.isPlaybackActive()) this.#lastAudible = now;
     if (now - Math.max(this.#lastOutput, this.#lastInput) < 1600 || now - this.#lastAudible < 500) {
@@ -372,7 +432,7 @@ export class SpokenFarewell {
     this.#lastAudible = 0;
     this.#closing = undefined;
     this.#answeredWrapUp = false;
-    this.#returningGoodbye = false;
+    this.#confirming = undefined;
   }
 
   close() {

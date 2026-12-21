@@ -106,7 +106,7 @@ export type GeminiLiveEvent =
   | { kind: "tool-call-cancellation"; ids: string[] }
   | { kind: "input-transcript"; turn: GeminiTurn; text: string }
   | { kind: "output-transcript"; turn: GeminiTurn; text: string }
-  | { kind: "turn-released"; turn: GeminiTurn }
+  | { kind: "turn-released"; turn: GeminiTurn; hangupRequested?: boolean }
   | { kind: "output-resumed" }
   | {
       kind: "server-content";

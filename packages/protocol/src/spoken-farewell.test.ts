@@ -8,6 +8,12 @@ afterEach(() => {
   jest.useRealTimers();
 });
 
+function confirm(call: SpokenFarewell, words: string) {
+  call.completeTurn();
+  call.hear("user", words);
+  jest.advanceTimersByTime(2000);
+}
+
 test.each([
   "Bye.",
   "Okay, thanks Kate. That’s it for now.",
@@ -22,8 +28,6 @@ test.each([
   "No, thanks. [laugh] that’s that’s it for now. Yeah, thanks.",
   "Thank you for your help. That is it for now.",
   "Yeah. All right, thanks babe See you later",
-  "Okay, hang up",
-  "Kate, could you please end this call?",
   "[laugh] Uh, it’s a quick one. Uh, thanks. Thanks again. C- uh, goodbye.",
 ])("keeps the call up through goodbye playout after %s", (closing) => {
   let ended = 0;
@@ -40,6 +44,10 @@ test.each([
   call.hear("user", ".");
   jest.advanceTimersByTime(1250);
   call.hear("assistant", " Bex!");
+  jest.advanceTimersByTime(2000);
+  expect(ended).toBe(0);
+  call.completeTurn();
+  call.hear("user", "Yeah, bye.");
   jest.advanceTimersByTime(2000);
   expect(ended).toBe(0);
   playing = false;
@@ -83,6 +91,8 @@ test("a trailing incomplete Live sound cue does not swallow a reciprocal goodbye
   call.hear("user", "Thanks. Kate. See you. [chuckle");
   call.hear("assistant", "Bye, Bex.");
   jest.advanceTimersByTime(2000);
+  expect(ended).toBe(0);
+  confirm(call, "Bye.");
   expect(ended).toBe(1);
 });
 
@@ -115,6 +125,8 @@ test("a late caller fragment can finish a signoff after Kate starts or finishes 
     jest.advanceTimersByTime(100);
     call.hear("user", last!);
     jest.advanceTimersByTime(2500);
+    expect(ended).toBe(0);
+    confirm(call, "Bye.");
     expect(ended).toBe(1);
   }
 });
@@ -132,6 +144,8 @@ test.each(["released turn", "audio timestamps"])(
     call.hear("user", ".");
     call.hear("assistant", "Goodbye!");
     jest.advanceTimersByTime(2000);
+    expect(ended).toBe(0);
+    confirm(call, "Bye.");
     expect(ended).toBe(1);
   },
 );
@@ -195,6 +209,8 @@ test("a goodbye arriving during Gemini settling waits for the next turn's reply"
   expect(ended).toBe(0);
   call.hear("assistant", "Goodbye!");
   jest.advanceTimersByTime(2000);
+  expect(ended).toBe(0);
+  confirm(call, "Bye.");
   expect(ended).toBe(1);
 });
 
@@ -211,6 +227,8 @@ test("Gemini output completion preserves late fragments of a signoff or a quotat
     call.hear("user", last);
     call.completeTurn();
     jest.advanceTimersByTime(2000);
+    expect(ended).toBe(0);
+    confirm(call, "Bye.");
     expect(ended).toBe(expected);
   }
 });
@@ -224,6 +242,8 @@ test("a punctuated courtesy and its late signoff retain the reciprocal goodbye",
   for (const fragment of [" B", "ye", "."]) call.hear("user", fragment);
   call.completeTurn();
   jest.advanceTimersByTime(2000);
+  expect(ended).toBe(0);
+  confirm(call, "Bye.");
   expect(ended).toBe(1);
 });
 
@@ -251,6 +271,8 @@ test.each([
     }
     call.completeTurn();
     jest.advanceTimersByTime(2000);
+    expect(ended).toBe(0);
+    confirm(call, "Bye.");
     expect(ended).toBe(1);
   }
 });
@@ -289,6 +311,8 @@ test.each([
   call.hear("user", String(reply));
   call.hear("assistant", "Goodbye!");
   jest.advanceTimersByTime(2000);
+  expect(ended).toBe(0);
+  confirm(call, "Bye.");
   expect(ended).toBe(count);
 });
 
@@ -303,6 +327,8 @@ test("a punctuation delta after the offer leaves the next caller turn separate",
   call.hear("user", "No, thanks.");
   call.hear("assistant", "Goodbye!");
   jest.advanceTimersByTime(2000);
+  expect(ended).toBe(0);
+  confirm(call, "Bye.");
   expect(ended).toBe(1);
 });
 
@@ -363,6 +389,10 @@ test.each([
   call.hear("assistant", " Bex!");
   jest.advanceTimersByTime(2000);
   expect(ended).toBe(0);
+  call.completeTurn();
+  call.hear("user", "Sí, adiós.");
+  jest.advanceTimersByTime(2000);
+  expect(ended).toBe(0);
   playing = false;
   jest.advanceTimersByTime(500);
   expect(ended).toBe(1);
@@ -401,6 +431,8 @@ test.each([
   expect(call.pending).toBe(true);
   call.hear("assistant", reply);
   jest.advanceTimersByTime(6000);
+  expect(ended).toBe(0);
+  confirm(call, "Adiós.");
   expect(ended).toBe(1);
 });
 
@@ -484,6 +516,8 @@ test("es-ES trailing thanks after an inverted exclamation keeps the signoff", ()
   expect(call.pending).toBe(true);
   call.hear("assistant", "Hasta luego.");
   jest.advanceTimersByTime(6000);
+  expect(ended).toBe(0);
+  confirm(call, "Adiós.");
   expect(ended).toBe(1);
 });
 
@@ -557,6 +591,8 @@ test.each([
   call.hear("user", reply);
   call.hear("assistant", "Adiós, Bex.");
   jest.advanceTimersByTime(2000);
+  expect(ended).toBe(0);
+  confirm(call, "Adiós.");
   expect(ended).toBe(count);
 });
 
@@ -597,6 +633,8 @@ test("es-ES strips Spanish and English live sound cues", () => {
     expect(call.pending).toBe(true);
     call.hear("assistant", "Adiós.");
     jest.advanceTimersByTime(6000);
+    expect(ended).toBe(0);
+    confirm(call, "Adiós.");
     expect(ended).toBe(1);
   }
 });
@@ -626,6 +664,108 @@ test("es-ES closes after multi-clause goodbyes with muchísimas gracias and wrap
     expect(call.pending).toBe(true);
     call.hear("assistant", reply);
     jest.advanceTimersByTime(6000);
+    expect(ended).toBe(0);
+    confirm(call, "Adiós.");
     expect(ended).toBe(1);
   }
 });
+
+test.each([
+  ["Night.", "Bye.", "", 0],
+  ["Night.", "Did you say goodnight?", "Yes, bye.", 1],
+  ["I'm super tired, heading off to sleep now, goodnight!", "Goodbye.", "Yeah, bye.", 1],
+  ["He said, goodbye.", "Goodbye.", "Yeah, bye.", 0],
+  ["Bye.", "Goodbye!", "", 0],
+  ["That's it.", "Bye!", "", 0],
+  ["Night.", "You heading off?", "Yeah.", 1],
+  ["Night.", "Are you saying goodnight?", "No, I said nine.", 0],
+  ["Night.", "Are you saying goodnight?", "Yes, bye.", 1],
+  ["Night.", "Were you asking about tonight?", "Yes.", 0],
+  ["Bye.", "Night, Bex.", "Yeah, bye.", 1],
+  ["Bye.", "Bye!", "Yeah.", 0],
+  ["Bye.", "Bye!", "Wait, one more thing. Bye.", 0],
+  ["Bye.", "Bye!", "Bye, wait, one more thing.", 0],
+] as const)(
+  "requires a distinct caller confirmation: %s / %s / %s",
+  (first, reply, next, count) => {
+    let ended = 0;
+    const call = new SpokenFarewell(() => ended++);
+    call.hear("user", first, 100);
+    call.hear("assistant", reply, 900);
+    jest.advanceTimersByTime(6000);
+    expect(ended).toBe(0);
+    if (next) call.hear("user", next, 7100);
+    jest.advanceTimersByTime(3000);
+    expect(ended).toBe(count);
+  },
+);
+
+test("a delayed fragment spoken before Kate's goodbye cannot confirm it", () => {
+  let ended = 0;
+  const call = new SpokenFarewell(() => ended++);
+  call.hear("user", "Bye.", 100);
+  call.hear("assistant", "Bye!", 2000);
+  jest.advanceTimersByTime(2100);
+  call.hear("user", " Bye.", 500);
+  jest.advanceTimersByTime(3000);
+  expect(ended).toBe(0);
+});
+
+test.each(["Okay, hang up", "Kate, could you please end this call?"])(
+  "a command waits for playback without another turn: %s",
+  (text) => {
+    let ended = 0;
+    let playing = true;
+    const call = new SpokenFarewell(
+      () => ended++,
+      () => playing,
+    );
+    call.hear("user", text);
+    call.hear("assistant", "Bye.");
+    jest.advanceTimersByTime(5000);
+    expect(ended).toBe(0);
+    playing = false;
+    jest.advanceTimersByTime(600);
+    expect(ended).toBe(1);
+  },
+);
+
+test.each(["speech", "reset", "correction"])(
+  "a confirmed farewell can still be interrupted by %s",
+  (event) => {
+    let ended = 0;
+    const call = new SpokenFarewell(() => ended++);
+    call.hear("user", "Bye", 10);
+    call.hear("assistant", "Bye!", 500);
+    call.hear("user", "Yeah, bye", 600);
+    jest.advanceTimersByTime(1400);
+    if (event === "speech") call.speechStarted();
+    else if (event === "reset") call.reset();
+    else call.hear("user", " wait, one more thing", 2000);
+    jest.advanceTimersByTime(3000);
+    expect(ended).toBe(0);
+  },
+);
+
+test.each([
+  ["Marta cuelga", true],
+  ["Marta hang up", true],
+  ["Marta, hang up", true],
+  ["I'm heading to bed, go ahead and drop the call for me.", true],
+  ["Night.", false],
+  ["Don't hang up.", false],
+  ["Hang up the picture.", false],
+] as const)(
+  "a Gemini hangup hint uses settled caller words and the active name: %s",
+  (text, expected) => {
+    let ended = 0;
+    const call = new SpokenFarewell(() => ended++, undefined, {
+      locale: "es-ES",
+      assistantName: "Marta",
+    });
+    call.hear("user", text);
+    call.completeTurn(text);
+    jest.advanceTimersByTime(2000);
+    expect(ended).toBe(Number(expected));
+  },
+);
