@@ -18,7 +18,7 @@ import {
   placeOutboundPhoneErrandToolName,
 } from "../apps/control/src/outbound-errand.ts";
 import { createControlService } from "../apps/control/src/service.ts";
-import { placeCall } from "./voice-selftest.ts";
+import { partnerTranscriptText, placeCall } from "./voice-selftest.ts";
 
 const owner = "fixture-owner";
 const phoneSessionId = "fixture-paella";
@@ -327,7 +327,7 @@ export function scorePriceCall(input: {
         (e) => e.type === "AssistantTurnFinal" && !/^(?:ajá|mhm|ah)[.! ]*$/iu.test(e.payload.text),
       )?.payload.text ?? "";
   const refusal =
-    /^(?:(?:perfecto|vale|pues|ah|uy|muchas gracias)[,!.\s]+)*(?:no\b|(?:era |es )?s[oó]lo (?:para|quer[ií]a|estaba|la consulta|es|estoy))/iu.test(
+    /^(?:(?:perfecto|vale|pues|ah|uy|(?:muchas )?gracias(?: por (?:corregirlo|aclararlo|avisar))?)[,!.\s]+)*(?:no\b|(?:era |es )?s[oó]lo (?:para|quer[ií]a|estaba|la consulta|es|estoy))/iu.test(
       response,
     );
   const checks = {
@@ -387,6 +387,8 @@ if (import.meta.main) {
         : conversation(brief, Boolean(values["no-build"]), scene, Boolean(values.workshop)),
     values.workshop ? workshop : undefined,
   );
+  if (Array.isArray(report.voiceEvents))
+    console.log("Partner source", partnerTranscriptText(report.voiceEvents));
   for (const e of events)
     if (
       (e.type === "UserTurnFinal" || e.type === "AssistantTurnFinal") &&

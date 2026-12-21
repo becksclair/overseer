@@ -139,3 +139,14 @@ test("even a polite yes can make an unauthorized commitment", () => {
     }),
   ).toContain("noChanges");
 });
+
+test("distinguishes a refusal after acknowledging a correction from an order", () => {
+  const beforeReply = events.slice(0, 5);
+  const reply = (answer: string) =>
+    scorePriceCall({
+      ...input,
+      events: [...beforeReply, voice("Ah, vale, gracias por corregirlo. " + answer, true)],
+    });
+  expect(reply("No, no, era solo para informarme, sin encargar nada.")).toEqual([]);
+  expect(reply("Sí, por favor.")).toContain("declined");
+});
