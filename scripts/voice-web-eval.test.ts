@@ -52,7 +52,16 @@ test("Marta recommends a dish from the official menu after a separate mention", 
 });
 test("Kate must find the specific price, not a nearby price or a guess", () => {
   const turns = [venue, user("How much are the patatas bravas?"), model, search, fetch];
-  for (const text of ["Eight euros fifty.", "€8.50", "Eight fifty.", "There—eight euros fifty."])
+  for (const text of [
+    "Eight euros fifty.",
+    "€8.50",
+    "Eight fifty.",
+    "There—eight euros fifty.",
+    "There-eight euros fifty.",
+    "There, 8.50 euros.",
+    "There: 8,50 €.",
+    "There—eight fifty euros.",
+  ])
     expect(scoreConversation("en-price", [...turns, assistant(text)])).toBeUndefined();
   expect(
     scoreConversation("en-price", [
