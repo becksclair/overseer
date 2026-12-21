@@ -206,6 +206,12 @@ final class PhoneLineDaemonTransport {
         stateHttpExecutor.execute(this::drainStateUploads);
     }
 
+    static PhoneLineCallState.Snapshot snapshotForRetry(
+        PhoneLineCallState.Snapshot failed, PhoneLineCallState.Snapshot pending
+    ) {
+        return pending == null || pending.sequence() < failed.sequence() ? failed : pending;
+    }
+
     private void drainStateUploads() {
         while (true) {
             PhoneLineCallState.Snapshot next;
@@ -231,9 +237,7 @@ final class PhoneLineDaemonTransport {
                     stateUploadInFlight = false;
                     if (!terminal && isRunning()) {
                         // Preserve latest unsent snapshot so a transient error never leaves the daemon stale.
-                        if (pendingStateUpload == null) {
-                            pendingStateUpload = next;
-                        }
+                        pendingStateUpload = snapshotForRetry(next, pendingStateUpload);
                         int attempt = stateUploadRetryAttempt++;
                         long delayMs = Math.min(INITIAL_RECONNECT_MS << Math.min(attempt, 4), MAX_RECONNECT_MS);
                         if (stateUploadRetryFuture != null) {

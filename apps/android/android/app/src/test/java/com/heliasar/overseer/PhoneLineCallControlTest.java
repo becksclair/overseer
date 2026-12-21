@@ -1645,6 +1645,19 @@ public class PhoneLineCallControlTest {
     // ---------------------------------------------------------------------
 
     @Test
+    public void retryKeepsTheNewestReportWhenUploadsOverlap() {
+        PhoneLineCallState.Tracker tracker = new PhoneLineCallState.Tracker(1_000L);
+        PhoneLineCallState.Snapshot idle = tracker.snapshot();
+        PhoneLineCallState.Snapshot active = tracker.updateFromCompanionOutbound(
+            "companion-1", PhoneLineCallState.STATE_ACTIVE, "+34960000002", 1_001L
+        );
+        assertEquals(active, PhoneLineDaemonTransport.snapshotForRetry(active, null));
+        assertEquals(active, PhoneLineDaemonTransport.snapshotForRetry(active, idle));
+        PhoneLineCallState.Snapshot ended = tracker.clearToIdle(1_002L);
+        assertEquals(ended, PhoneLineDaemonTransport.snapshotForRetry(active, ended));
+    }
+
+    @Test
     public void lostGenerationRecoversLatestStateWithoutReplayingStaleIdle() throws Exception {
         for (long generation : new long[]{1L, 4L}) {
             PhoneLineCallState.Tracker previous = new PhoneLineCallState.Tracker(1_000L, generation);
