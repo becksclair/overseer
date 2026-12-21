@@ -30,6 +30,7 @@
     "learning:install": "bun run scripts/operator-learning-install.ts",
     "eval:farewell": "bun run scripts/voice-farewell-eval.ts",
     "eval:voice-web": "bun run scripts/voice-web-eval.ts",
+    "voice:whatsapp": "bun run scripts/whatsapp-awareness-eval.ts",
     "voice:selftest": "bun run scripts/voice-selftest.ts",
     "voice:transcript": "bun run scripts/voice-transcript.ts",
     "phone-line:bridge": "bun run --cwd packages/phone-line-bridge build:cli && node packages/phone-line-bridge/dist/cli.mjs",

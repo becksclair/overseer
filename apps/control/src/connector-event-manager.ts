@@ -947,15 +947,20 @@ export class ConnectorEventManager {
     }
   }
 
-  async revokeForPlugin(plugin: string): Promise<void> {
+  async revokeForPlugin(plugin: string, unchanged?: ReadonlySet<string>): Promise<void> {
     if (this.#closed) return;
     await this.#trackOperation(
       this.withPluginRevocation(plugin, async () => {
         if (this.#closed) return;
-        const subs = this.#store
-          .listSubscriptions({ plugin })
-          .filter((sub) => sub.state !== "revoking");
-        await this.#revokeList(subs);
+        const revoke: ConnectorEventSubscriptionRecord[] = [];
+        for (const sub of this.#store.listSubscriptions({ plugin })) {
+          if (sub.state === "revoking") continue;
+          if (sub.state !== "pending" && unchanged?.has(sub.server)) {
+            this.#store.requestRenewal(sub.id);
+            this.#nextRetryAtMs.delete(sub.id);
+          } else revoke.push(sub);
+        }
+        await this.#revokeList(revoke);
       }),
     );
   }
@@ -1346,7 +1351,11 @@ export class ConnectorEventManager {
 
       const sub = this.#store.getSubscription(id);
       if (!sub || (sub.state !== "active" && sub.state !== "degraded")) continue;
-      if (!this.#stateStore.getInstallation(sub.plugin)?.enabled) continue;
+      if (
+        this.#revokingPlugins.has(sub.plugin) ||
+        !this.#stateStore.getInstallation(sub.plugin)?.enabled
+      )
+        continue;
 
       const currentOrigin = URL.parse(sub.callbackUrl)?.origin;
       if (this.#eventsOrigin && currentOrigin !== this.#eventsOrigin) {

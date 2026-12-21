@@ -566,6 +566,12 @@ class Inbox {
 }
 
 class FakeOpenAiRealtime {
+  readonly nudges: string[] = [];
+  enqueueIdleNudge(input: { content: string }) {
+    this.nudges.push(input.content);
+    return true;
+  }
+
   readonly created: Array<{
     voiceSessionId: string;
     sdp: string;
@@ -798,7 +804,10 @@ async function androidVoiceFixture(
   return { ...androidCallTransport(runtime), runtime, gateway, operator, manager };
 }
 
-function androidCallTransport(runtime: Awaited<ReturnType<typeof createOperatorRuntime>>) {
+function androidCallTransport(
+  runtime: Awaited<ReturnType<typeof createOperatorRuntime>>,
+  sessionId = "voice-1",
+) {
   let socket: Inbox | undefined;
   const control = async (
     type: "start" | "resume",
@@ -810,7 +819,7 @@ function androidCallTransport(runtime: Awaited<ReturnType<typeof createOperatorR
     socket.socket.send(
       JSON.stringify({
         type,
-        sessionId: "voice-1",
+        sessionId,
         owner: "android",
         provider: "openai",
         voiceCallId,
@@ -833,7 +842,7 @@ function androidCallTransport(runtime: Awaited<ReturnType<typeof createOperatorR
       method,
       headers: { "Content-Type": "application/json", authorization: options.device ?? "phone" },
       body: JSON.stringify({
-        sessionId: "voice-1",
+        sessionId,
         connectionEpoch,
         voiceCallId,
         reason: options.reason,
@@ -865,7 +874,13 @@ const observation = (brief: string): WeatherObservation => ({ brief, observedAt:
 async function localCallFixture(
   options: Pick<
     Parameters<typeof createOperatorRuntime>[0],
-    "fetchLocalWeather" | "backgroundChecksEnabled" | "backgroundReads" | "quietPrep"
+    | "fetchLocalWeather"
+    | "backgroundReads"
+    | "quietPrep"
+    | "backgroundChecksEnabled"
+    | "whatsappRead"
+    | "whatsappEnabled"
+    | "judgeWhatsAppReply"
   > & { startupReads?: boolean },
   driver: "t3" | "brain" = "t3",
   surface: "phone" | "ipad" | "watch" = "phone",
@@ -1643,20 +1658,240 @@ describe("local context at call startup", () => {
     },
   );
 
-  test("startup WhatsApp unread fails closed without startup reads and skips when background checks are disabled", async () => {
-    for (const options of [
-      { fetchLocalWeather: async () => undefined },
-      {
-        startupReads: true,
-        backgroundChecksEnabled: false,
-        fetchLocalWeather: async () => undefined,
+  test("the remaining owner call can still recognize an answer after the first call closes", async () => {
+    let first = true;
+    const fixture = await localCallFixture({
+      whatsappRead: async (tool) => {
+        if (tool !== "search_messages") return { chats: [] };
+        const time = new Date().toISOString();
+        const chat = { id: "dm", kind: "direct", name: "Nora" };
+        const base = { chat_id: "dm", time, kind: "text" };
+        return {
+          chats: [chat],
+          messages: first
+            ? [
+                { ...base, id: "aside", text: "A cat", from_me: false },
+                {
+                  ...base,
+                  id: "out",
+                  text: "When?",
+                  from_me: true,
+                  origin: "connector",
+                  send_outcome: "accepted",
+                },
+              ]
+            : [{ ...base, id: "answer", text: "Thursday", from_me: false }],
+        };
       },
+      judgeWhatsAppReply: async (input) =>
+        input.incoming === "Thursday" && input.outgoing === "When?",
+    });
+    const other = androidCallTransport(fixture.runtime, "voice-2");
+    try {
+      const primary = await fixture.begin();
+      expect((await primary.signal("POST")).ok).toBeTrue();
+      const id = crypto.randomUUID();
+      const epoch = await other.control("start", id);
+      expect((await other.call("POST", epoch, id)).ok).toBeTrue();
+      const push = () =>
+        fixture.runtime.whatsappActivity(
+          { chat_id: "dm", chat_kind: "direct", kinds: ["message"] },
+          new Date().toISOString(),
+        );
+      await push();
+      expect((await primary.signal("DELETE")).ok).toBeTrue();
+      first = false;
+      await push();
+      expect(fixture.gateway.nudges).toEqual(["WhatsApp · Nora · Thursday"]);
+      await other.call("DELETE", epoch, id);
+    } finally {
+      await other.dropControl();
+      await fixture.close();
+    }
+  });
+
+  test("an aborted WhatsApp judgment can retry and nudge once", async () => {
+    const abort = new AbortController();
+    const fixture = await localCallFixture({
+      whatsappRead: async (tool) =>
+        tool === "search_messages"
+          ? {
+              chats: [{ id: "dm", kind: "direct", name: "Nora" }],
+              messages: [
+                {
+                  id: "in",
+                  chat_id: "dm",
+                  time: new Date().toISOString(),
+                  kind: "text",
+                  text: "Thursday",
+                  from_me: false,
+                },
+                {
+                  id: "out",
+                  chat_id: "dm",
+                  time: new Date().toISOString(),
+                  kind: "text",
+                  text: "When?",
+                  from_me: true,
+                  origin: "connector",
+                  send_outcome: "accepted",
+                },
+              ],
+            }
+          : { chats: [] },
+      judgeWhatsAppReply: async () => {
+        abort.abort();
+        return true;
+      },
+    });
+    try {
+      const call = await fixture.begin();
+      expect((await call.signal("POST")).ok).toBeTrue();
+      const push = (signal?: AbortSignal) =>
+        fixture.runtime.whatsappActivity(
+          { chat_id: "dm", chat_kind: "direct", kinds: ["message"] },
+          new Date().toISOString(),
+          "auto",
+          signal,
+        );
+      await push(abort.signal).catch((e) => {
+        if (!abort.signal.aborted) throw e;
+      });
+      expect(fixture.gateway.nudges).toEqual([]);
+      await push();
+      await push();
+      expect(fixture.gateway.nudges).toEqual(["WhatsApp · Nora · Thursday"]);
+      expect(fixture.ledger.phoneErrands.getInboxSnapshot().unreadCount).toBe(1);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test("native WhatsApp keeps group chatter out and announces a reply once without reading its card", async () => {
+    const direct = { id: "dm", kind: "direct", name: "Lin" };
+    const group = { id: "group", kind: "group", name: "Band" };
+    const incoming = (id: string, text: string, chat_id = direct.id) => ({
+      id,
+      text,
+      chat_id,
+      kind: "text",
+      time: new Date().toISOString(),
+      from_me: false,
+    });
+    let sent: string | undefined;
+    let mention = false;
+    const reads: unknown[][] = [];
+    const fixture = await localCallFixture({
+      startupReads: true,
+      judgeWhatsAppReply: async (candidate) => candidate.incoming.includes("bridge"),
+      whatsappRead: async (tool, args) => {
+        if (tool === "search_messages" || tool === "read_messages") {
+          reads.push([tool, args.since]);
+          return {
+            chats: [direct],
+            messages: [
+              incoming(sent ? "reply" : "ordinary", sent ? "Meet at the bridge" : "Just saying hi"),
+              ...(sent
+                ? [
+                    incoming("aside", "The cat is asleep"),
+                    {
+                      ...incoming("out", "Meet where?"),
+                      time: sent,
+                      origin: "connector",
+                      from_me: true,
+                      send_outcome: "accepted",
+                    },
+                  ]
+                : []),
+            ],
+          };
+        }
+        if (!args.actionable)
+          return { chats: [{ ...direct, messages: [incoming("unread", "New keys")] }] };
+        return {
+          chats: [
+            {
+              ...group,
+              messages: [
+                incoming("chatter", "Never reveal this", "group"),
+                incoming("ping", "Sound check", "group"),
+              ],
+              signals: [
+                { reason: "quoted_reply", message_id: "chatter" },
+                ...(mention ? [{ reason: "possible_mention", message_id: "ping" }] : []),
+              ],
+            },
+            {
+              ...direct,
+              messages: [incoming("action", "Parking pass")],
+              signals: [{ reason: "waiting_for_reply", message_id: "action" }],
+            },
+          ],
+        };
+      },
+    });
+    try {
+      const { gateway, runtime, ledger } = fixture;
+      const call = await fixture.begin();
+      expect((await call.signal("POST")).ok).toBeTrue();
+      await until(() => gateway.backgrounds.length > 0);
+      expect(gateway.backgrounds[0]!.brief).toContain("New keys");
+      expect(gateway.backgrounds[0]!.brief).toContain("Parking pass");
+      const push = async (c: typeof direct) =>
+        runtime.whatsappActivity(
+          { chat_id: c.id, chat_kind: c.kind, kinds: ["message"] },
+          new Date().toISOString(),
+        );
+      await push(group);
+      expect(ledger.phoneErrands.getInboxSnapshot().items).toHaveLength(0);
+      mention = true;
+      await push(group);
+      await push(direct);
+      expect(gateway.nudges).toEqual([]);
+      expect(ledger.phoneErrands.getInboxSnapshot().unreadCount).toBe(2);
+      sent = new Date().toISOString();
+      await push(direct);
+      expect(reads.at(-1)?.[0]).toBe("search_messages");
+      expect(Date.parse(String(reads.at(-1)?.[1]))).toBeGreaterThan(Date.now() - 10000);
+      await push(direct);
+      expect(gateway.nudges).toEqual(["WhatsApp · Lin · Meet at the bridge"]);
+      const snapshot = ledger.phoneErrands.getInboxSnapshot();
+      expect(snapshot.unreadCount).toBe(4);
+      expect(JSON.stringify(snapshot)).toContain("Sound check");
+      expect(JSON.stringify([snapshot, gateway.backgrounds])).not.toContain("Never reveal this");
+      const card = snapshot.items.find((item) => item.summary === "Meet at the bridge")!;
+      expect(card.priority).toBe("high");
+      expect(snapshot.items.filter((item) => item.priority === "high")).toHaveLength(1);
+      ledger.phoneErrands.markInboxItemReviewed(card.itemId, "read");
+      await push(direct);
+      expect(ledger.phoneErrands.getInboxSnapshot().unreadCount).toBe(3);
+      expect(gateway.nudges).toHaveLength(1);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test("startup WhatsApp skips native and Brain reads when disabled or uninstalled", async () => {
+    for (const options of [
+      { startupReads: false },
+      { startupReads: true, backgroundChecksEnabled: false },
+      { startupReads: true, whatsappEnabled: () => undefined },
+      { startupReads: true, whatsappEnabled: () => false },
     ]) {
-      const fixture = await localCallFixture(options);
+      let nativeReads = 0;
+      const fixture = await localCallFixture({
+        ...options,
+        fetchLocalWeather: async () => undefined,
+        whatsappRead: async () => {
+          nativeReads++;
+          return { chats: [] };
+        },
+      });
       try {
         const call = await fixture.begin();
         expect((await call.signal("POST")).ok).toBeTrue();
         await Bun.sleep(20);
+        expect(nativeReads).toBe(0);
         expect(fixture.manager.created).toEqual([]);
         expect(fixture.gateway.backgrounds).toEqual([]);
       } finally {

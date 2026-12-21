@@ -632,8 +632,15 @@ button:active:not(:disabled) {
 }
 #phone-inbox-root[hidden],
 #phone-inbox-root:empty,
-.chat-drawer[data-open="false"] #phone-inbox-root {
+.chat-drawer[data-open="false"] #phone-inbox-root:not(:has(.phone-inbox-arrival)) {
   display: none;
+}
+.chat-drawer[data-open="false"] #phone-inbox-root {
+  inset-block: auto calc(100% + 0.6rem);
+  width: auto;
+}
+.chat-drawer[data-open="true"]:has(.phone-inbox-preview) .thread-feed {
+  margin-top: 3.75rem;
 }
 #phone-inbox-root .phone-inbox-drawer-mount {
   justify-items: end;

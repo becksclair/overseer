@@ -423,7 +423,7 @@ describe("Android private phone inbox wiring", () => {
     );
   });
 
-  it("routes control messages, gates on the owner companion role, and tears down on disconnect", () => {
+  it("requires a matching owner session without phone setup and tears down on disconnect", () => {
     expect(main).toContain("createAndroidPhoneInboxClient");
     expect(main).toContain("createAndroidPhoneInboxHost");
     expect(main).toContain("mountPhoneInbox");
@@ -431,7 +431,8 @@ describe("Android private phone inbox wiring", () => {
     expect(main).toContain("phoneInboxHost?.onDrawerOpenChange(open)");
     expect(main).toContain("void phoneInboxHost?.sync()");
     expect(main).toContain("phoneInboxHost?.deactivate(");
-    expect(main).toContain('role === "outbound_companion"');
+    expect(main).toContain("thread.identity.recipientId === `android:${androidDeviceId}`");
+    expect(main).toContain("hasAttachments: () => selectedFiles.size > 0");
     expect(main).toContain('thread.identity.owner !== "android"');
     expect(main).toContain("if (isIPad || !enrolled || suspended || !thread.ready");
     expect(main).toContain('deactivatePhoneInbox("Control disconnected.")');
@@ -454,9 +455,12 @@ describe("Android private phone inbox wiring", () => {
       main.indexOf("let phoneInboxHost"),
       main.indexOf("function renderConnectionBadge"),
     );
-    expect(
-      setup.slice(0, setup.indexOf("async function consumePendingPhoneInboxAction")),
-    ).not.toContain(".open(");
+    const beforeNotification = setup.slice(
+      0,
+      setup.indexOf("async function consumePendingPhoneInboxAction"),
+    );
+    expect(beforeNotification).not.toContain("getPhoneLineSettings");
+    expect(beforeNotification).toContain("open: () => chatDrawerController.open()");
     expect(setup).toMatch(
       /if \(target && \(await phoneInboxHost\.openNotificationTarget\(target\)\)\)\s+chatDrawerController\.open\(\)/u,
     );
