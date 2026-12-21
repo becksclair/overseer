@@ -1394,6 +1394,20 @@ function createWindow() {
         })
       : { available: false, reason: notFromDesktopCamera },
   );
+  window.webContents.ipc.handle("settings-standing-get", (event) =>
+    fromDesktopPage(event)
+      ? controlHttpRequest("/v1/settings/standing-instructions")
+      : { available: false, reason: "Open standing instructions from the desktop window." },
+  );
+  window.webContents.ipc.handle("settings-standing-put", (event, body) =>
+    fromDesktopPage(event)
+      ? controlHttpRequest("/v1/settings/standing-instructions", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        })
+      : { available: false, reason: "Open standing instructions from the desktop window." },
+  );
   window.webContents.ipc.handle("settings-phone-line-get", (event) =>
     fromDesktopPage(event)
       ? controlHttpRequest("/v1/settings/phone-line")
@@ -1911,7 +1925,10 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
     ) {
       bubbleByWindow.get(event.sender.id)?.setCompact(false);
     }
-    if (message?.type === "gemini.tool.result") {
+    if (
+      message?.type === "gemini.tool.result" ||
+      message?.type === "gemini.standing-instructions"
+    ) {
       geminiCoordinator.acceptControlMessage(event.sender, message);
       return;
     }

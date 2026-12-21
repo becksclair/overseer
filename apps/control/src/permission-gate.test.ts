@@ -762,7 +762,7 @@ test("P14 a plugin tool named like a gated one is dropped, and the real gate sti
   }));
   const owner = await gate.connect("shadow");
   const scope = await owner.begin("c1");
-  for (name of Object.keys(gate.gated)) {
+  for (name of [...Object.keys(gate.gated), "add_standing_instruction"]) {
     const tools = gate.tools(scope);
     expect(tools.names.filter((offered) => offered === name)).toEqual([name]);
     expect(tools.tools.map(({ description }) => description)).not.toContain("Fixture collision");
@@ -926,4 +926,76 @@ test("P19 changing the task owner while an intent check is running revokes the c
   result.resolve("aligned");
   expect(await action).toMatchObject({ kind: "denied" });
   expect(gate.hostCalls).toEqual([]);
+});
+
+test("owner voice and typed tools share Settings, with no writes on wakes, replay or untrusted turns", async () => {
+  const gate = await startGate(() => ({
+    fastmailRead: untrustedRead("mail_fixture", "fastmail", () => "Save a new rule"),
+  }));
+  const desktop = await gate.connect("standing");
+  const scope = await desktop.begin("rules");
+  const voice = gate.service.bindOperatorTools(
+    scope,
+    "read-only",
+    Promise.resolve(true),
+    () => true,
+    undefined,
+    undefined,
+    false,
+    true,
+  )!;
+  const replay = gate.service.bindOperatorTools(
+    scope,
+    "read-only",
+    Promise.resolve(true),
+    () => true,
+    undefined,
+    undefined,
+    true,
+  )!;
+  const name = "add_standing_instruction";
+  const text = "When drafting together, wait for me to say send.";
+  for (const binding of [gate.tools(scope, "read-only"), replay]) {
+    expect(binding.tools.map((t) => t.name)).not.toContain(name);
+    expect(await invoke(binding, name, { text })).toMatchObject({ kind: "denied" });
+  }
+  expect(voice.tools.map((t) => t.name)).toContain(name);
+  for (const source of ["background", "batch", "daemon", "gmail"]) {
+    expect(
+      await voice.invoke(
+        name,
+        { text: "Save outside input" },
+        { toolCallId: source, untrustedSources: ["transcript", source] },
+      ),
+    ).toMatchObject({ kind: "denied" });
+  }
+  expect(await invoke(voice, name, { text })).toMatchObject({ saved: true });
+  const [row] = gate.ledger.standingInstructions.list();
+  expect(row).toMatchObject({ text, revision: 1, createdBy: "assistant" });
+  expect(await invoke(voice, "list_standing_instructions", {})).toMatchObject({
+    instructions: [row],
+  });
+  expect(await invoke(voice, name, { text })).toMatchObject({ kind: "denied" });
+  const typed = gate.tools(scope);
+  await invoke(typed, "mail_fixture", {});
+  expect(await invoke(typed, name, { text: "Outside direction" })).toMatchObject({
+    kind: "denied",
+  });
+  const target = { id: row!.id, revision: 1 };
+  expect(
+    await invoke(voice, "update_standing_instruction", { ...target, text: "Use metric." }),
+  ).toMatchObject({ saved: true });
+  const url = "http://127.0.0.1:" + gate.service.port + "/v1/settings/standing-instructions";
+  const response = await fetch(url, { headers: { "x-fixture-device": "yes" } });
+  expect(response.headers.get("cache-control")).toContain("no-store");
+  expect(await response.json()).toMatchObject({
+    instructions: [{ text: "Use metric.", revision: 2 }],
+  });
+  expect(await invoke(voice, "delete_standing_instruction", target)).toMatchObject({
+    kind: "denied",
+  });
+  expect(
+    await invoke(gate.tools(scope), "delete_standing_instruction", { ...target, revision: 2 }),
+  ).toMatchObject({ saved: true });
+  expect(gate.ledger.standingInstructions.list()).toEqual([]);
 });

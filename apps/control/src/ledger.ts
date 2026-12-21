@@ -1,3 +1,4 @@
+import { StandingInstructionStore } from "./standing-instructions.ts";
 import { operatorTargetSchema, type OperatorTarget } from "@overseer/operator-contract";
 import { Database } from "bun:sqlite";
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
@@ -903,6 +904,7 @@ export class Ledger {
   readonly usage: UsageStore;
   readonly contextPointers: ContextPointerStore;
   readonly phoneErrands: PhoneErrandStore;
+  readonly standingInstructions: StandingInstructionStore;
   /** The driver new generations are created on (always "brain" in production). */
   operatorDriver: OperatorDriverName = "brain";
 
@@ -934,6 +936,7 @@ export class Ledger {
     this.phoneErrands = new PhoneErrandStore(this.database);
     this.configure();
     this.migrate();
+    this.standingInstructions = new StandingInstructionStore(this.database);
     this.assertPersonaRevisions();
   }
 
@@ -1290,6 +1293,11 @@ export class Ledger {
       this.transaction(() => {
         migrateUsageLedger(this.database);
         this.database.exec("PRAGMA user_version = 69");
+      });
+    if (version < 70)
+      this.transaction(() => {
+        StandingInstructionStore.migrate(this.database);
+        this.database.exec("PRAGMA user_version = 70");
       });
   }
 

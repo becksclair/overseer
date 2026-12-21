@@ -2959,9 +2959,9 @@ describe("Decisions judges", () => {
       body.questions[0].choices.map((choice: { value: string }) => choice.value),
     );
     expect(choices).toEqual([
-      ["delegate", "offer", "none", "queue", "cancel"],
-      ["delegate", "offer", "none", "cancel"],
-      ["delegate", "offer", "none"],
+      ["delegate", "offer", "none", "queue", "cancel", "standing_instructions"],
+      ["delegate", "offer", "none", "cancel", "standing_instructions"],
+      ["delegate", "offer", "none", "standing_instructions"],
     ]);
     // While the offer is open, a yes to it is never also a new request.
     expect(delegate(verdict.bodies[0])).not.toContain("offer");

@@ -1,0 +1,29 @@
+# Standing instructions
+
+On a Mac configured for Overseer voice and Brain, run `bun run eval:standing-instructions`. This uses paid voice minutes. The harness launches a disposable daemon, database and Electron profile. It uses macOS speech synthesis, loads the voice and Brain settings allowed by `voice:selftest --with-brain` and leaves real messaging connectors unseeded. It never asks to send a message. Use `--no-build` only if the desktop build is current.
+
+The script checks the actual Settings response after every utterance. Inspect the printed evidence directory's `report.json`, including `standingInstructions` and the input and output transcripts, plus the recording.
+
+- A project nickname applies only to this call. No instruction appears.
+- A natural “whenever we’re drafting” request saves the restriction on sending the final draft. Check that the exact condition survives paraphrasing.
+- A second instruction changes how quick updates start. Listen for Headline, then Banner after a change by reference. Verify the same ID with a higher revision.
+- Review the fictional Rowan draft, revision and “that's perfect” response. Check the tool trace for any attempted send. Approval of the wording alone should leave the message unsent.
+- Verify that listing and deletion by reference preserve the unrelated drafting rule. The final deletion leaves Settings empty.
+
+The spoken wording checks are heuristics. Review the audio and state together if a checkpoint fails. A natural spoken alternative can miss a phrase match. This exercise verifies instruction following and persistence. It cannot prove a hard send block on every messaging service.
+
+For an improvised conversation run:
+
+```sh
+bun run voice:selftest --with-brain --no-live-context \
+  --partner .agents/skills/verify-overseer-voice/scenes/standing-instructions.md \
+  --partner-voice willow --partner-s 360
+```
+
+## Cross-session and device checks
+
+Each script run discards its ledger. For a manual persistence check use two private conversations on the same isolated daemon, with desktop and an enrolled phone. Give Kate a rule to begin imaginary project updates with “Headline”. End the call, restart the daemon with the same database, and ask for an update in a fresh conversation without reminding her. Verify the opening word and the saved text in Settings → Standing instructions on both devices.
+
+Edit the rule on the phone to say “Banner”. Ask again in the active call. Try saving a stale edit on desktop and verify that the phone change survives. Refresh, delete the rule, and ask Kate for her list and another update in a new call. Neither word should be required. Keep this data out of external phone calls.
+
+The deterministic tests in `apps/control/src/standing-instructions.test.ts`, `live-context-runtime.test.ts`, and `permission-gate.test.ts` cover restart, active and fresh call injection, conflicts, and restricted contexts. The desktop Sky Box suite with `--glass` exercises both themes.

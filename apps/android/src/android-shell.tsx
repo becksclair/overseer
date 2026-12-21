@@ -29,6 +29,8 @@ import {
   Menu,
   PluginsPanel,
   Settings,
+  StandingInstructionsPanel,
+  type StandingInstructionsApi,
   UsagePanel,
   type PluginsPanelApi,
   type UsagePanelApi,
@@ -37,7 +39,7 @@ import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { createRoot } from "react-dom/client";
 
-type Panel = "sessions" | "settings" | "plugins" | "usage";
+type Panel = "sessions" | "settings" | "plugins" | "standing" | "usage";
 
 type PluginsNativeBridge = {
   listPlugins(): Promise<unknown>;
@@ -57,6 +59,10 @@ type PluginsNativeBridge = {
     options: { id: string } & ConnectorEventSubscriptionUpdateRequest,
   ): Promise<unknown>;
   unsubscribePluginEvent(options: { id: string }): Promise<unknown>;
+  getStandingInstructions(): Promise<unknown>;
+  changeStandingInstruction(
+    options: import("@overseer/protocol").StandingInstructionChange,
+  ): Promise<unknown>;
   getUsage(options?: { month?: string }): Promise<unknown>;
 };
 
@@ -70,7 +76,11 @@ function setPanel(panel?: Panel) {
 
 function readActivePanel(): Panel | undefined {
   const value = document.documentElement.dataset.panel;
-  return value === "sessions" || value === "settings" || value === "plugins" || value === "usage"
+  return value === "sessions" ||
+    value === "settings" ||
+    value === "plugins" ||
+    value === "standing" ||
+    value === "usage"
     ? value
     : undefined;
 }
@@ -216,12 +226,27 @@ function AndroidUsagePanel() {
   );
 }
 
+const standingApi: StandingInstructionsApi = {
+  list: () => NativePlugins.getStandingInstructions(),
+  change: (request) => NativePlugins.changeStandingInstruction(request),
+};
+
 function AndroidShell() {
+  const standing = usePanelActive("standing");
   return (
     <>
       <PanelBackdrop />
       <AndroidPluginsPanel />
       <AndroidUsagePanel />
+      {standing &&
+        createPortal(
+          <StandingInstructionsPanel
+            api={standingApi}
+            className="panel"
+            onBack={() => setPanel("settings")}
+          />,
+          document.querySelector("#app") ?? document.body,
+        )}
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
           <Button variant="ghost" size="icon" aria-label="Open Overseer menu">
@@ -257,5 +282,6 @@ document.addEventListener("click", (event) => {
   if (!(target instanceof HTMLElement)) return;
   if (target.closest("[data-close-panel]")) setPanel();
   else if (target.closest("[data-open-plugins]")) setPanel("plugins");
+  else if (target.closest("[data-open-standing]")) setPanel("standing");
   else if (target.closest("[data-open-usage]")) setPanel("usage");
 });

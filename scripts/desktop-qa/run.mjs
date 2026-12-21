@@ -629,6 +629,24 @@ try {
           node.scrollTop = 0;
         });
       }
+      await panel.locator("[data-open-standing]").click();
+      const rules = page.locator(".standing-panel");
+      await press(rules, "Add instruction");
+      await rules.getByRole("textbox").fill("Wait for explicit permission before sending a draft.");
+      await press(rules, "Save");
+      await press(rules, "Edit");
+      await rules.getByRole("textbox").fill("When drafting together, wait for me to say send.");
+      await press(rules, "Save");
+      await rules.getByText("When drafting together, wait for me to say send.").waitFor();
+      await press(rules, "Back to settings");
+      await panel.locator("[data-open-standing]").click();
+      await rules.getByText("When drafting together, wait for me to say send.").waitFor();
+      await panel.waitFor({ state: "hidden" });
+      await page.screenshot({ path: `test-results/standing-${colorScheme}.png` });
+      await press(rules, "Delete");
+      await press(rules, "Confirm deletion");
+      await rules.getByText("No standing instructions yet.").waitFor();
+      await press(rules, "Back to settings");
       await page.locator(".settings-panel .panel-close").click();
       await delay(300);
     }

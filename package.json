@@ -1,6 +1,6 @@
 {
   "name": "overseer",
-  "version": "14.1.2",
+  "version": "14.2.0",
   "private": true,
   "workspaces": [
     "apps/*",
@@ -32,6 +32,7 @@
     "voice:selftest": "bun run scripts/voice-selftest.ts",
     "voice:transcript": "bun run scripts/voice-transcript.ts",
     "phone-line:bridge": "bun run --cwd packages/phone-line-bridge build:cli && node packages/phone-line-bridge/dist/cli.mjs",
+    "eval:standing-instructions": "bun run scripts/standing-instructions-eval.ts",
     "eval:bex-context": "bun run scripts/bex-context-eval.ts",
     "codex:phone-wrapper": "bun run scripts/phone-operator-wrapper.ts",
     "codex:lookup-wrapper": "bun run scripts/codex-lookup-wrapper.ts",

@@ -234,6 +234,10 @@ interface Window {
       learningStatus(): Promise<import("./learning-status.ts").LearningStatusResult>;
       camera(): Promise<SettingsResponse>;
       updateCamera(body: unknown): Promise<SettingsResponse>;
+      standingInstructions(): Promise<SettingsResponse>;
+      changeStandingInstruction(
+        body: import("@overseer/protocol").StandingInstructionChange,
+      ): Promise<SettingsResponse>;
       phoneLine(): Promise<SettingsResponse>;
       updatePhoneLine(body: unknown): Promise<SettingsResponse>;
     };
