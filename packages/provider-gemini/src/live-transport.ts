@@ -291,6 +291,13 @@ export class GeminiLiveTransport {
     this.#sendApplication({ clientContent: { turns, turnComplete } }, turn);
   }
 
+  sendStandingInstructions(text: string): void {
+    this.#requireReady();
+    this.#sendApplication({
+      clientContent: { turns: [{ role: "user", parts: [{ text }] }], turnComplete: false },
+    });
+  }
+
   sendAudio(turn: string, audio: GeminiAudioChunk): void {
     this.#requireReady();
     if (

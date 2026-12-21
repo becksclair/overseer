@@ -797,6 +797,7 @@ button:active:not(:disabled) {
 :root[data-panel="sessions"] #sessions-panel:not([hidden]),
 :root[data-panel="settings"] #settings-panel:not([hidden]),
 :root[data-panel="plugins"] .plugins-panel,
+:root[data-panel="standing"] .standing-panel,
 :root[data-panel="usage"] .usage-panel {
   position: fixed;
   top: calc(var(--titlebar-height) + 0.75rem);

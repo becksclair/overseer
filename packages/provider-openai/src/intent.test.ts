@@ -393,6 +393,19 @@ describe("createDecisionsClassifier hangup routing", () => {
     ).toBe("unsure");
   });
 
+  test("routes lasting directions and saved-rule requests even when preferences were briefed", async () => {
+    const response = answering([{ choice: "standing_instructions", confidence: 0.93 }]);
+    const classify = createDecisionsClassifier({ apiKey: "dummy-key", fetch: response.fetcher });
+    const dialogue = [
+      { role: "user" as const, text: "Whenever we draft together, wait for me to say send." },
+    ];
+    expect(await classify({ dialogue, ownerBriefingCovers: ["memory", "episodes"] })).toBe(
+      "delegate",
+    );
+    expect(await classify({ dialogue, desktopMode: "on" })).toBe("delegate");
+    expect(await classify({ dialogue, activeTask: "Drafting" })).toBe("steer");
+  });
+
   test("gates low-confidence delegate verdicts to unsure strictly for populated briefing areas and never hijacks desktopMode other_work", async () => {
     const low = answering([{ choice: "delegate", confidence: 0.55 }]);
     const classifyLow = createDecisionsClassifier({ apiKey: "dummy-key", fetch: low.fetcher });

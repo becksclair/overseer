@@ -1,0 +1,65 @@
+import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { standingInstructionsSchema } from "@overseer/protocol";
+import { Ledger } from "./ledger.ts";
+import { createControlService } from "./service.ts";
+
+test("standing instructions survive a daemon restart and reject stale edits across clients", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "standing-"));
+  const file = join(dir, "ledger.sqlite");
+  const ledger = new Ledger(file);
+  ledger.database.exec("DROP TABLE standing_instructions; PRAGMA user_version=69");
+  ledger.close();
+  const start = () =>
+    createControlService({
+      ledgerPath: file,
+      port: 0,
+      authenticate: (req) => req.headers.has("x-test"),
+    });
+  let service = start();
+  const request = (body?: object) =>
+    fetch("http://127.0.0.1:" + service.port + "/v1/settings/standing-instructions", {
+      headers: { "x-test": "owner" },
+      method: body ? "PUT" : "GET",
+      body: body && JSON.stringify(body),
+    });
+  const snapshot = async (change?: object) =>
+    standingInstructionsSchema.parse(await (await request(change)).json());
+  try {
+    expect(
+      (await fetch("http://127.0.0.1:" + service.port + "/v1/settings/standing-instructions"))
+        .status,
+    ).toBe(401);
+    expect((await request({ action: "add", text: "   " })).status).toBe(400);
+    expect((await request({ action: "add", text: "A", createdBy: "assistant" })).status).toBe(400);
+    const { instructions } = await snapshot({ action: "add", text: "  Use metric. " });
+    const saved = instructions[0]!;
+    expect(saved).toMatchObject({ text: "Use metric.", createdBy: "owner", revision: 1 });
+    await service.close();
+    service = start();
+    expect((await snapshot()).instructions).toEqual(instructions);
+    const target = { id: saved.id, revision: saved.revision };
+    const updated = await snapshot({ action: "update", ...target, text: "Use Celsius." });
+    expect(updated.instructions[0]).toMatchObject({
+      id: saved.id,
+      revision: 2,
+      text: "Use Celsius.",
+    });
+    expect(await snapshot({ action: "update", ...target, text: "Use Fahrenheit." })).toEqual({
+      ...updated,
+      conflict: "stale",
+    });
+    expect(await snapshot({ action: "delete", ...target })).toEqual({
+      ...updated,
+      conflict: "stale",
+    });
+    expect(await snapshot({ action: "delete", id: saved.id, revision: 2 })).toEqual({
+      instructions: [],
+    });
+  } finally {
+    await service.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

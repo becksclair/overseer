@@ -1800,6 +1800,35 @@ describe("brain tools", () => {
     },
   };
 
+  test("listing standing instructions keeps its own source separate from outside data", async () => {
+    const { operator } = await setup();
+    const seen: (readonly string[] | undefined)[] = [];
+    const tools: OperatorToolBinding = {
+      tools: ["list_standing_instructions", "other"].map((name) => ({
+        name,
+        description: name,
+        inputSchema: operatorModelSelectionSchema.pick({}),
+      })),
+      async invoke(_name, _args, call) {
+        seen.push(call.untrustedSources);
+        return { instructions: [], privateContext: true };
+      },
+    };
+    const events = await subscribe(operator);
+    for (const name of ["list_standing_instructions", "other", "other"]) {
+      await operator.dispatch(
+        { ...modelPrompt(String(seen.length), "call:" + name + " {}"), transcriptTail: voiceTail },
+        { tools },
+      );
+      await untilTerminal(events);
+    }
+    expect(seen).toEqual([
+      ["transcript"],
+      ["standing-instructions", "transcript"],
+      ["standing-instructions", "daemon", "transcript"],
+    ]);
+  });
+
   test("a superseded voice prompt never retrieves or forwards earlier calls", async () => {
     const { fixture, operator } = await setup();
     const tools = modelTools(async () => ({}));
@@ -2502,6 +2531,30 @@ function promptFixture() {
 }
 
 describe("session system prompts", () => {
+  test("owner rules refresh on each dispatch without freezing them into restored history", async () => {
+    const { fixture, sessions } = promptFixture();
+    const manager = await foregroundSetup(fixture, sessions, logged([]));
+    const operator = await manager.create("voice-1", 1, MODEL, "full-access");
+    let rule = "Only send final drafts on request";
+    async function run(commandId: string) {
+      const events = await subscribe(operator);
+      await operator.dispatch(
+        { kind: "prompt", commandId, text: "Draft something" },
+        { standingInstructions: () => rule },
+      );
+      await untilTerminal(events);
+      return fixture.requests.at(-1)!.instructions.join("\n");
+    }
+    expect(await run("c1")).toContain(rule);
+    expect(systemMessages(sessions, "voice-1/1").join("")).not.toContain(rule);
+    rule = "Use metric";
+    const next = await run("c2");
+    expect(next).toContain(rule);
+    expect(next).not.toContain("Only send final drafts");
+    rule = "";
+    expect(await run("c3")).not.toContain("Use metric");
+    await manager.close();
+  });
   test("a new generation opens with its foreground prompt, and a resumed one keeps its own", async () => {
     const { fixture, sessions } = promptFixture();
     const reads: string[] = [];
@@ -12862,7 +12915,11 @@ describe("a run's own effort", () => {
     }) as typeof fetch);
     cleanup.push(() => spy.mockRestore());
     const events = await subscribe(operator);
-    await operator.dispatch({ kind: "prompt", text: "first", commandId: "c1" }, { effort: "high" });
+    let rule = "Use metric";
+    await operator.dispatch(
+      { kind: "prompt", text: "first", commandId: "c1" },
+      { effort: "high", standingInstructions: () => rule },
+    );
     await reached.promise;
     expect(
       await operator.dispatch(
@@ -12870,9 +12927,11 @@ describe("a run's own effort", () => {
         { effort: "low" },
       ),
     ).toMatchObject({ kind: "accepted" });
+    rule = "Use Celsius";
     fail.resolve();
     expect((await untilTerminal(events)).at(-1)?.kind).toBe("failed");
     expect(texts(await untilTerminal(events))).toEqual(["Echo: and also"]);
+    expect(fixture.requests[0]!.instructions.join("\n")).toContain(rule);
     expect(sent(fixture)).toEqual([["and also", "gpt-6.1-terra", "high"]]);
   });
 

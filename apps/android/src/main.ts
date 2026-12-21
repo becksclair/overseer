@@ -102,7 +102,6 @@ import "@overseer/ui/glass.css";
 import {
   type ClientDelivery,
   type ClientDeliveryControlClientMessage,
-  type GeminiControlServerMessage,
   type PhoneLineSettings,
   type PhoneLineSettingsUpdate,
   type Provider,
@@ -2226,8 +2225,8 @@ async function onControlMessage(raw: string) {
     return;
   }
   if (analysisModeControl.handleResult(message)) return;
-  if (typeof message.type === "string" && message.type === "gemini.tool.result") {
-    geminiHost?.acceptControl(message as unknown as GeminiControlServerMessage);
+  if (message.type === "gemini.tool.result" || message.type === "gemini.standing-instructions") {
+    geminiHost?.acceptControl(message);
     return;
   }
   if (message.type === "camera.owner_profile.changed") {

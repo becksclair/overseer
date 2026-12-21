@@ -317,6 +317,8 @@ export type OperatorToolBinding = {
 
 /** Live authority for this dispatch only. A reconciled action never carries it. */
 export type OperatorDispatchContext = {
+  /** Owner rules for this foreground run, read at inference time and never journaled. */
+  standingInstructions?: () => string | undefined;
   /** Billing attribution only, never included in the model's prompt. */
   usageCall?: { voiceSessionId: string; logicalCallId: string };
   tools?: OperatorToolBinding;
