@@ -1,0 +1,36 @@
+{
+  "publicWeb": {
+    "delayMs": 10500,
+    "searchResults": [
+      {
+        "queryIncludes": "Glass",
+        "url": "https://harbour-glass.example/menu",
+        "title": "Harbour Glass — official menu",
+        "snippet": "Restaurant menu"
+      },
+      {
+        "queryIncludes": "House",
+        "url": "https://harbour-house.example/menu",
+        "title": "Harbour House — official menu",
+        "snippet": "Restaurant menu"
+      },
+      {
+        "queryIncludes": "Lantern",
+        "url": "https://silver-lantern.example/menu",
+        "title": "Silver Lantern — official menu",
+        "snippet": "Restaurant menu"
+      }
+    ],
+    "pages": {
+      "https://harbour-glass.example/menu": {
+        "text": "<h1>Harbour Glass, Brighton</h1><p>Roast chicken £17.00</p><p>Green pea risotto (vegetarian) £14.50</p><p>Smoked haddock £19.00</p><h2>Desserts</h2><p>Lemon tart £6.50</p><p>Chocolate mousse £7.00</p>"
+      },
+      "https://harbour-house.example/menu": {
+        "text": "<h1>Harbour House, Brighton</h1><p>Green pea risotto £22.00</p><p>Lemon tart £9.50</p>"
+      },
+      "https://silver-lantern.example/menu": {
+        "text": "<h1>Silver Lantern, York</h1><p>Dinner menu</p><img src=\"dinner.png\" alt=\"Scanned dinner menu\">"
+      }
+    }
+  }
+}

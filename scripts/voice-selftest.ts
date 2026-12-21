@@ -114,6 +114,7 @@ import {
 } from "../apps/control/src/phone-selftest-fixture.ts";
 import { sessionChannelSchema, type SessionChannel } from "../apps/control/src/session-channel.ts";
 import { ANALYSIS_V2_SCENES } from "./analysis-v2-scenes.ts";
+import { UsageStore } from "../apps/control/src/usage-store.ts";
 
 const projectRoot = resolve(import.meta.dir, "..");
 
@@ -3298,6 +3299,27 @@ export async function placeCall(
         }
       }
       report.webEvidence = events.toSorted((a, b) => a.seq - b.seq);
+      try {
+        const usageLedger = new Database(database, { readonly: true });
+        try {
+          const usage = new UsageStore(usageLedger);
+          const sessions = new Set<string>(
+            events.filter((e) => e.type === "turn" && e.session).map((e) => e.session),
+          );
+          report.isolatedUsage = {
+            partnerIncluded: false,
+            calls: [...sessions].map((id) => usage.callRollup(id)),
+          };
+        } finally {
+          usageLedger.close();
+        }
+      } catch (error) {
+        report.isolatedUsage = {
+          partnerIncluded: false,
+          error: error instanceof Error ? error.message : String(error),
+          calls: [],
+        };
+      }
     }
     if (harnessTelemetry) await harnessTelemetry.flush().catch(() => undefined);
     if (phoneToolsLogPath) {
