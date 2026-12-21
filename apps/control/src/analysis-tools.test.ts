@@ -832,7 +832,7 @@ test("analysis tools enrich timed telemetry with local clock formatting and huma
             totalTokens: 1200,
             cachedInputTokens: 0,
             subscriptionTokens: 0,
-            voice: { activeSeconds: 328, pausedSeconds: 0 },
+            voice: { activeSeconds: 313, pausedSeconds: 15, totalSeconds: 328 },
           }) as never,
         monthlyRollup: () => ({ month: "2026-12", totalCostUsd: 1.5 }) as never,
       },

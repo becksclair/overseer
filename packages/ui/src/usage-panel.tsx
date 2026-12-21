@@ -126,6 +126,9 @@ export function UsagePanel({ active, onBack, api, initialSnapshot, className }: 
     };
   }, [active, api, refreshUsage, selectedMonth]);
 
+  const voiceTime = snapshot
+    ? `${formatMinutes(snapshot.voiceActiveSeconds)} active · ${snapshot.voicePausedSeconds > 0 ? "~" : ""}${formatMinutes(snapshot.voicePausedSeconds)} standby`
+    : "";
   const apiBasis = backendCostBasis(snapshot?.costBasis, snapshot?.surfaces.voice.costBasis);
   const availableMonths = snapshot?.availableMonths ?? [];
   const months =
@@ -229,9 +232,7 @@ export function UsagePanel({ active, onBack, api, initialSnapshot, className }: 
                     {formatUsd(snapshot.voiceCostUsd, snapshot.surfaces.voice.costBasis)}
                   </strong>
                   <span className="usage-summary-card__sub">
-                    {formatMinutes(snapshot.voiceActiveSeconds)} active ·{" "}
-                    {formatMinutes(snapshot.voicePausedSeconds)} standby · {snapshot.callCount}{" "}
-                    {snapshot.callCount === 1 ? "call" : "calls"}
+                    {voiceTime} · {snapshot.callCount} {snapshot.callCount === 1 ? "call" : "calls"}
                   </span>
                 </article>
 
@@ -314,8 +315,7 @@ export function UsagePanel({ active, onBack, api, initialSnapshot, className }: 
                         {row.id === "voice" ? (
                           <>
                             {snapshot.callCount} {snapshot.callCount === 1 ? "call" : "calls"} ·{" "}
-                            {formatMinutes(snapshot.voiceActiveSeconds)} active ·{" "}
-                            {formatMinutes(snapshot.voicePausedSeconds)} standby
+                            {voiceTime}
                           </>
                         ) : (
                           <>

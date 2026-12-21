@@ -1,6 +1,7 @@
 import type { AuxiliaryUsage, UsageOwner } from "@overseer/provider-openai";
 import type { Database } from "bun:sqlite";
 import {
+  estimatedStandbySeconds,
   priceLlmUsage,
   priceVoiceUsage,
   PRICING_VERSION,
@@ -574,7 +575,7 @@ export class UsageStore {
       const priced = priceVoiceUsage({
         provider,
         model,
-        activeSeconds: estimatedActive(seconds, activeSeconds, pausedSeconds),
+        activeSeconds: Math.max(seconds - pausedSeconds, activeSeconds),
         pausedSeconds,
         videoActiveSeconds,
       });
@@ -689,9 +690,10 @@ export class UsageStore {
 
     for (const row of voiceRows) {
       voiceActiveSeconds += estimatedActive(row.seconds, row.active_seconds, row.paused_seconds);
-      voicePausedSeconds += row.paused_seconds;
+      const standby = estimatedStandbySeconds(row.provider, row.model, row.paused_seconds);
+      voicePausedSeconds += standby;
       voiceVideoActiveSeconds += row.video_active_seconds ?? 0;
-      voiceTotalSeconds += row.seconds;
+      voiceTotalSeconds += Math.max(row.seconds - row.paused_seconds, row.active_seconds) + standby;
       voiceCostUsd = roundUsd(voiceCostUsd + row.cost_usd);
       if (row.updated_at > latestAt) latestAt = row.updated_at;
       addBasis(bySurface.voice.costBasis, basisFor(row));

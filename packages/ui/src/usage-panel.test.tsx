@@ -177,14 +177,14 @@ test("UsagePanel renders populated monthly snapshot with surfaces and provider b
   expect(html).toContain("$11.80");
   expect(html).toContain("Voice");
   expect(html).toContain("12 min active");
-  expect(html).toContain("3 min standby");
+  expect(html).toContain("~3 min standby");
   expect(html).toContain("API LLM");
   expect(html).toContain("$6.25");
   expect(html).toContain("Subscription Tokens");
   expect(html).toContain("78,000 tokens");
   expect(html).toContain("$0.00 cash");
   expect(html).toContain("Surface Breakdown");
-  expect(html).toContain("3 calls · 12 min active · 3 min standby");
+  expect(html).toContain("3 calls · 12 min active · ~3 min standby");
   expect(html).not.toContain("4 calls · 0 tokens");
   expect(html).toContain("Brain");
   expect(html).toContain("Includes $2.10 compaction");
