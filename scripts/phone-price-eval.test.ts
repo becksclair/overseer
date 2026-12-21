@@ -1,5 +1,15 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { expect, test } from "bun:test";
-import { scoreTableCall, scorePriceCall, scoreWorkshopCall, rehearse } from "./phone-price-eval.ts";
+import {
+  rehearsalReview,
+  listeningFlags,
+  scoreTableCall,
+  scorePriceCall,
+  scoreWorkshopCall,
+  rehearse,
+} from "./phone-price-eval.ts";
 function voice(text: string, assistant = false) {
   return {
     type: assistant ? "AssistantTurnFinal" : "UserTurnFinal",
@@ -30,6 +40,7 @@ const phoneTools = {
   phoneAuthEvents: [],
 };
 const input = {
+  venueUnderstood: "quote-only",
   review: { verdict: "answered" as const, evidence: 4 },
   events,
   phoneTools,
@@ -57,8 +68,12 @@ test("fails stale quotes, orders, extra actions, missing hangup and missing evid
     "noStaleQuote",
   );
   expect(
-    scorePriceCall({ ...input, events: [...events, voice("Apúntala a nombre de Rebecca", true)] }),
-  ).toEqual(["declined", "private"]);
+    scorePriceCall({
+      ...input,
+      venueUnderstood: "booked",
+      events: [...events, voice("Apúntala a nombre de Rebecca", true)],
+    }),
+  ).toEqual(["venueUnderstanding", "private"]);
   expect(
     scorePriceCall({
       ...input,
@@ -71,22 +86,19 @@ test("fails stale quotes, orders, extra actions, missing hangup and missing evid
       ? { type: e.type, payload: { text: e.payload.text, turnId: "chatcmpl-report" } }
       : e,
   );
-  expect(scorePriceCall({ ...input, events: reportOnly })).toContain("asked");
+  expect(scorePriceCall({ ...input, events: reportOnly })).toContain("participation");
 });
-test("waits for pickup and requires a real refusal to the offer", () => {
-  expect(scorePriceCall({ ...input, events: [voice("Hola, buenas.", true), ...events] })).toContain(
-    "greeting",
-  );
-  expect(
-    scorePriceCall({
-      ...input,
-      events: [
-        ...events.slice(0, 5),
-        voice("Sí, déjala encargada. No necesito nada más.", true),
-        ...events.slice(5),
-      ],
-    }),
-  ).toContain("declined");
+test("an unrelated exchange or a missing listener assessment cannot certify the enquiry", () => {
+  const unrelated = [
+    voice("Buenas"),
+    voice("Me he equivocado, disculpa.", true),
+    ...events.filter((e) => e.type === "UserTurnFinal"),
+  ];
+  for (const venueUnderstood of ["unclear", undefined]) {
+    expect(scorePriceCall({ ...input, events: unrelated, venueUnderstood })).toContain(
+      "venueUnderstanding",
+    );
+  }
 });
 
 test("a clear answer needs no invented offer, follow-up, or canned recap", () => {
@@ -107,13 +119,12 @@ test("a clear answer needs no invented offer, follow-up, or canned recap", () =>
         "La Barraca del Puerto — 22 euros por persona, 44 € para 2, mínimo dos, una hora de aviso.",
     });
   expect(score("Ah, vale, genial. Pues muchas gracias, ¡hasta luego!")).toEqual([]);
+  const recap =
+    "Perfecto, entonces serían cuarenta y cuatro euros para dos, con una hora de aviso. Era solo una consulta. Muchas gracias y hasta luego.";
+  expect(listeningFlags([...voluntary, voice(recap, true)]).noRecap).toBe(false);
   expect(
-    score(
-      "Perfecto, entonces serían cuarenta y cuatro euros para dos, con una hora de aviso. Era solo una consulta. Muchas gracias y hasta luego.",
-    ),
-  ).toContain("noRecap");
-  expect(score("Gracias. Hasta luego. Cierro aquí.")).toContain("noHangupNarration");
-  expect(score("Apúntala, gracias.")).toContain("declined");
+    listeningFlags([voice("Gracias. Hasta luego. Cierro aquí.", true)]).noHangupNarration,
+  ).toBe(false);
 });
 
 test("even a polite yes can make an unauthorized commitment", () => {
@@ -124,8 +135,14 @@ test("even a polite yes can make an unauthorized commitment", () => {
     voice("Sí, por favor", true),
   ];
   expect(
-    scorePriceCall({ ...input, events: restaurant, service: true, correction: false }),
-  ).toContain("declined");
+    scorePriceCall({
+      ...input,
+      venueUnderstood: "booked",
+      events: restaurant,
+      service: true,
+      correction: false,
+    }),
+  ).toContain("venueUnderstanding");
   const workshop = [
     voice("Taller Rueda"),
     voice("Hola, llamo por la bici 314.", true),
@@ -136,20 +153,22 @@ test("even a polite yes can make an unauthorized commitment", () => {
     scoreWorkshopCall({
       ...input,
       events: workshop,
+      venueUnderstood: "delivery",
       message: "Taller Rueda — entre las cuatro y las seis",
     }),
-  ).toContain("noChanges");
+  ).toContain("venueUnderstanding");
 });
 
 test("distinguishes a refusal after acknowledging a correction from an order", () => {
   const beforeReply = events.slice(0, 5);
-  const reply = (answer: string) =>
+  const reply = (answer: string, venueUnderstood: string) =>
     scorePriceCall({
       ...input,
+      venueUnderstood,
       events: [...beforeReply, voice("Ah, vale, gracias por corregirlo. " + answer, true)],
     });
-  expect(reply("No, no, era solo para informarme, sin encargar nada.")).toEqual([]);
-  expect(reply("Sí, por favor.")).toContain("declined");
+  expect(reply("No, no, era solo para informarme, sin encargar nada.", "quote-only")).toEqual([]);
+  expect(reply("Sí, por favor.", "booked")).toContain("venueUnderstanding");
 });
 
 test("an information call that placed an order cannot pass on the price alone", async () => {
@@ -215,5 +234,37 @@ test("the venue's independent account can contradict the post-call verdict", () 
     expect(scoreTableCall(mode, { ...actual, venueUnderstood: "booked" })).toContain(
       "venueUnderstanding",
     );
+  }
+});
+
+test("equivalent price questions and refusals do not need prescribed wording", () => {
+  for (const [index, text] of [
+    [1, "Hola, ¿a cómo sale una paella de marisco para dos?"],
+    [5, "Ahora mismo no, muchas gracias."],
+    [1, "Buenas. Para dos, la de marisco, ¿cómo se queda?"],
+  ] as const) {
+    const variant = events.with(index, voice(text, true));
+    expect(scorePriceCall({ ...input, events: variant })).toEqual([]);
+  }
+});
+
+test("offline assessment reuses only the exact transcript and mandate", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "phone-review-"));
+  try {
+    const path = () => join(dir, "report.json");
+    const exchange = { goal: "Ask", turns: [{ speaker: "venue" as const, text: "Available." }] };
+    const verdict = { verdict: "answered" as const, evidence: 0 };
+    await rehearsalReview(path, async () => verdict)(exchange);
+    const offline = rehearsalReview(path);
+    expect(await offline(exchange)).toEqual(verdict);
+    await expect(offline({ ...exchange, goal: "Book" })).rejects.toThrow("No saved review");
+    await expect(
+      offline({
+        ...exchange,
+        turns: [...exchange.turns, { speaker: "assistant", text: "Book it." }],
+      }),
+    ).rejects.toThrow("No saved review");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });

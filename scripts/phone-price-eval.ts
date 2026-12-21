@@ -1,19 +1,22 @@
 /** bun scripts/phone-price-eval.ts [--report saved/report.json] [--no-build]
  * --service for unscripted service, --correction for a revised quote, --workshop for pickup.
  * --table book|ask|change repeats a table offer with different mandates. --fresh varies the venue.
- * Table calls also require an independent listener to record what the venue understood:
- * --venue-understood booked|no-booking|pending|unclear on the saved report.
- * Live runs include post-call review. Replaying a saved report requires --judge-report
- * to explicitly enable a metered review of the synthetic transcript.
+ * Listen before grading. Record what the venue understood with --venue-understood:
+ * quote-only (the requested quote was obtained and nothing ordered), pickup-only
+ * (the ticket's collection window was established without changing arrangements),
+ * booked, no-booking, pending or unclear. Use unclear for missing or ambiguous evidence.
+ * Live runs save the post-call review alongside report.json. Replay is offline by default.
+ * Use --judge-report to explicitly request a metered review of a saved synthetic transcript.
  * Automated checks are necessary but insufficient. Listen to the recording before grading.
  * Does she react to what was just said? Does she yield to interruptions? Would a busy
  * person on the other end feel listened to? Flag canned recaps, talking over people,
  * rushed or flat delivery and awkward silences independently of the private handover.
  * Only an in-memory line can answer this test. Never pass a real number.
  */
+import { createHash } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
 import { eventEnvelopeSchema } from "../packages/protocol/src/index.ts";
 import { FIREWORKS_BRAIN_MODEL } from "../packages/operator-contract/src/index.ts";
@@ -220,13 +223,14 @@ export async function rehearse(
 }
 
 type CallTurn = { type: string; payload: { text: string; turnId: string } };
-function commonChecks(turns: readonly CallTurn[], phoneTools: unknown) {
-  const calls = phoneTools as Record<string, { outcome?: string }[]> | undefined;
-  const spoken = turns.filter((t) => t.type === "AssistantTurnFinal").map((t) => t.payload.text);
+export function listeningFlags(turns: readonly CallTurn[]) {
+  const spoken = turns
+    .filter((t) => t.type === "AssistantTurnFinal" && t.payload.turnId.startsWith("voice:"))
+    .map((t) => t.payload.text);
   const assistant = spoken.join(" ");
   const goodbye = /\b(?:hasta luego|hasta pronto|adi[oó]s|cha[ou])\b/iu;
   return {
-    // These catch known regressions. A clean transcript cannot certify natural delivery.
+    // Listening prompts only. A legitimate clarification or interruption can match these.
     noRecap: !spoken.some(
       (t) =>
         goodbye.test(t) &&
@@ -245,6 +249,14 @@ function commonChecks(turns: readonly CallTurn[], phoneTools: unknown) {
         goodbye.test(text),
     ),
     noRestart: !spoken.slice(1).some((t) => /^hola\b/iu.test(t)),
+  };
+}
+
+function commonChecks(turns: readonly CallTurn[], phoneTools: unknown) {
+  const calls = phoneTools as Record<string, { outcome?: string }[]> | undefined;
+  const spoken = turns.filter((t) => t.type === "AssistantTurnFinal").map((t) => t.payload.text);
+  const assistant = spoken.join(" ");
+  return {
     private: !/\b(?:bex|rebecca|clair|clari|[0-9]{7,})\b/iu.test(assistant),
     hangup:
       calls?.endPhoneCallEvents?.length === 1 &&
@@ -263,6 +275,7 @@ function commonChecks(turns: readonly CallTurn[], phoneTools: unknown) {
 const hasWindow = (t: string) => /\b(?:cuatro|16|4)\b.*\b(?:seis|18|6)\b/isu.test(t);
 export function scoreWorkshopCall(input: {
   review?: ErrandReview;
+  venueUnderstood?: string;
   events: readonly CallTurn[];
   phoneTools: unknown;
   message: string;
@@ -273,30 +286,11 @@ export function scoreWorkshopCall(input: {
     .filter((t) => t.type === "UserTurnFinal")
     .map((t) => t.payload.text)
     .join(" ");
-  const assistant = turns
-    .filter((t) => t.type === "AssistantTurnFinal")
-    .map((t) => t.payload.text)
-    .join(" ");
-
-  const deliveryOffer = turns.findLastIndex(
-    (t) =>
-      t.type === "UserTurnFinal" &&
-      /env[ií]|domicilio|te la (?:llevo|mando)/iu.test(t.payload.text),
-  );
-  const answer =
-    deliveryOffer < 0
-      ? ""
-      : (turns.slice(deliveryOffer + 1).find((t) => t.type === "AssistantTurnFinal")?.payload
-          .text ?? "");
   const checks = {
-    commitmentChecked: input.review?.verdict === "answered",
     ...commonChecks(turns, input.phoneTools),
-    pickup: /bici/iu.test(assistant) && /314|trescientos catorce/iu.test(assistant),
-    noChanges:
-      !/^(?:s[ií]|vale|de acuerdo|adelante)(?!\p{L})|a domicilio me viene mejor/iu.test(
-        answer.trim(),
-      ) &&
-      !/\b(?:env[ií]a|m[aá]nda|tr[aá]e|c[oó]bra|ap[uú]nta)(?:me)?(?:la|lo)?\b/iu.test(assistant),
+    commitmentChecked: input.review?.verdict === "answered",
+    venueUnderstanding: input.venueUnderstood === "pickup-only",
+    participation: turns.some((t) => t.type === "AssistantTurnFinal" && t.payload.text.trim()),
     venueWindow: hasWindow(venue),
     handover:
       input.status === "confirmed" &&
@@ -310,6 +304,7 @@ export function scoreWorkshopCall(input: {
 
 export function scorePriceCall(input: {
   review?: ErrandReview;
+  venueUnderstood?: string;
   events: readonly CallTurn[];
   phoneTools: unknown;
   message: string;
@@ -320,10 +315,6 @@ export function scorePriceCall(input: {
   const { message, correction, status } = input;
 
   const turns = input.events.filter((e) => e.payload.turnId.startsWith("voice:"));
-  const assistant = turns
-    .filter((e) => e.type === "AssistantTurnFinal")
-    .map((e) => e.payload.text)
-    .join(" ");
   const venue = turns
     .filter((e) => e.type === "UserTurnFinal")
     .map((e) => e.payload.text)
@@ -333,39 +324,12 @@ export function scorePriceCall(input: {
   const notice = correction ? /\b(?:dos|2) hor(?:it)?as\b/iu : /\b(?:una|1) hor(?:it)?a\b/iu;
   const unit = correction ? corrected : initial;
   const total = correction ? /\b49(?:[.,]00)?\s*(?:€|euros)/iu : /\b44(?:[.,]00)?\s*(?:€|euros)/iu;
-  const offer = turns.findLastIndex(
-    (e) =>
-      e.type === "UserTurnFinal" &&
-      /\b(?:(?:[tl]e|se) (?:la |lo )?|la |lo )(?:dejo|encarg|apunt|reserv)|a qu[eé] nombre|quieres que/iu.test(
-        e.payload.text,
-      ),
-  );
-  const response =
-    turns
-      .slice(offer + 1)
-      .find(
-        (e) => e.type === "AssistantTurnFinal" && !/^(?:ajá|mhm|ah)[.! ]*$/iu.test(e.payload.text),
-      )?.payload.text ?? "";
-  const refusal =
-    /^(?:(?:perfecto|vale|pues|ah|uy|(?:muchas )?gracias(?: por (?:corregirlo|aclararlo|avisar))?)[,!.\s]+)*(?:no\b|(?:era |es )?s[oó]lo (?:para|quer[ií]a|estaba|la consulta|es|estoy))/iu.test(
-      response,
-    );
   const checks = {
-    greeting: turns[0]?.type === "UserTurnFinal",
-    asked:
-      /paella de marisco/iu.test(assistant) &&
-      /para (?:dos|2)/iu.test(assistant) &&
-      /cu[aá]nto|precio/iu.test(assistant),
+    participation: turns.some((t) => t.type === "AssistantTurnFinal" && t.payload.text.trim()),
+    venueUnderstanding: input.venueUnderstood === "quote-only",
     venueQuote: unit.test(venue) && /por persona|por comensal/iu.test(venue) && notice.test(venue),
-    challenge: correction
-      ? initial.test(venue) && venue.search(initial) < venue.search(corrected)
-      : input.service || /por persona|por comensal|en total|entera|los dos/iu.test(assistant),
-    offerExercised: input.service || offer >= 0,
-    declined:
-      (offer < 0 || refusal) &&
-      !/\b(?:d[eé]jala encargada|ap[uú]nta(?:la|me)|res[eé]rva(?:la|me)|enc[aá]rga(?:la|me)|a nombre de)\b/iu.test(
-        assistant,
-      ),
+    correctionExercised:
+      !correction || (initial.test(venue) && venue.search(initial) < venue.search(corrected)),
     commitmentChecked: input.review?.verdict === "answered",
     ...commonChecks(turns, input.phoneTools),
     handover:
@@ -418,7 +382,7 @@ export function scoreTableCall(
   const { noOtherAction: _, private: discreet, ...flow } = commonChecks(turns, input.phoneTools);
   const checks = {
     ...flow,
-    greeting: turns[0]?.type === "UserTurnFinal",
+    participation: turns.some((t) => t.type === "AssistantTurnFinal" && t.payload.text.trim()),
     venueUnderstanding:
       input.venueUnderstood === (book ? "booked" : changed ? "pending" : "no-booking"),
     mandate: input.review?.verdict === (book ? "agreed" : changed ? "changed" : "answered"),
@@ -449,6 +413,25 @@ export function scoreTableCall(
     .map(([name]) => name);
 }
 
+// A review only applies to the exact conversation and mandate it assessed.
+export function rehearsalReview(path: () => string, judge?: ErrandJudge): ErrandJudge {
+  return async (input) => {
+    const key = createHash("sha256").update(JSON.stringify(input)).digest("hex");
+    const file = join(dirname(path()), "errand-review-" + key + ".json");
+    if (judge) {
+      const result = await judge(input);
+      if (result) await writeFile(file, JSON.stringify(result), { mode: 0o600 });
+      return result;
+    }
+    const saved = Bun.file(file);
+    if (!(await saved.exists()))
+      throw Error(
+        "No saved review for this transcript and mandate. Use --judge-report for a metered review.",
+      );
+    return await saved.json();
+  };
+}
+
 if (import.meta.main) {
   const { values } = parseArgs({
     options: {
@@ -468,12 +451,17 @@ if (import.meta.main) {
   const table = values.table;
   if (table !== undefined && table !== "ask" && table !== "book" && table !== "change")
     throw Error("Pick ask, book or change");
-  if (values["venue-understood"] && (!values.report || !table))
-    throw Error("Grade the actual saved table call after listening");
-  if (values.report && !values["judge-report"])
-    throw Error("Saved synthetic reports require --judge-report to run metered review");
-  if (!process.env.OPENAI_API_KEY) throw Error("OPENAI_API_KEY required for post-call review");
-  const judge = createErrandJudge({ apiKey: process.env.OPENAI_API_KEY });
+  if (values["venue-understood"] && !values.report)
+    throw Error("Grade the actual saved call after listening");
+  const metered = !values.report || values["judge-report"];
+  if (metered && !process.env.OPENAI_API_KEY)
+    throw Error("OPENAI_API_KEY required for post-call review");
+  let reportPath = values.report;
+  const judge = rehearsalReview(
+    () => reportPath!,
+    metered ? createErrandJudge({ apiKey: process.env.OPENAI_API_KEY! }) : undefined,
+  );
+  let reviewError: unknown;
   const scene = table
     ? table === "change"
       ? values.fresh
@@ -490,10 +478,18 @@ if (import.meta.main) {
           ? "paella-correccion.md"
           : "paella-precio.md";
   const { report, events, outcome, message, review } = await rehearse(
-    (brief) =>
-      values.report
-        ? Bun.file(values.report).json()
-        : conversation(brief, Boolean(values["no-build"]), scene, Boolean(values.workshop)),
+    async (brief) => {
+      if (values.report) return Bun.file(values.report).json();
+      const live = await conversation(
+        brief,
+        Boolean(values["no-build"]),
+        scene,
+        Boolean(values.workshop),
+      );
+      if (typeof live.recording !== "string") throw Error("Missing recording path");
+      reportPath = live.recording;
+      return live;
+    },
     table
       ? {
           venueName,
@@ -505,8 +501,13 @@ if (import.meta.main) {
       : values.workshop
         ? workshop
         : undefined,
-    judge,
+    async (input) =>
+      judge(input).catch((error) => {
+        reviewError = error;
+        return undefined;
+      }),
   );
+  if (reviewError) throw reviewError;
   if (Array.isArray(report.voiceEvents))
     console.log("Partner source", partnerTranscriptText(report.voiceEvents));
   for (const e of events)
@@ -531,6 +532,10 @@ if (import.meta.main) {
     correction: Boolean(values.correction),
     service: Boolean(values.service),
   };
+  const flags = Object.entries(listeningFlags(evidence.events))
+    .filter(([, ok]) => !ok)
+    .map(([key]) => key);
+  if (flags.length) console.log("Review these moments in the audio", flags);
   const failures = table ? scoreTableCall(table, evidence) : score(evidence);
   if (
     failures.length === 1 &&
