@@ -1986,6 +1986,7 @@ const eventPayloadSchemas = {
     message: z.string().min(1),
     /** Display-only caption for itemId. Null ends that item's caption. */
     activity: z.string().min(1).nullable().optional(),
+    review: z.string().min(1).optional(),
     /** A held task was sent to T3 Code and now holds the operator. */
     started: z.literal(true).optional(),
     itemId: z.string().min(1).optional(),

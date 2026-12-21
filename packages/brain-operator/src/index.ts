@@ -1259,6 +1259,7 @@ class BrainOperator implements OperatorContract {
   readonly #sources = new Set<string>();
   #standingInstructions: OperatorDispatchContext["standingInstructions"];
   #transcript: Batch["transcript"];
+  #pendingReview?: { text: string; itemId: string; review: string };
   #batched = false;
   /**
    * Once a private prompt or connector result enters context, every later answer in this
@@ -1365,6 +1366,18 @@ class BrainOperator implements OperatorContract {
         return { context: { ...turn.context, tools: syncedTools } };
       },
       prepareRequest: async ({ context }, signal) => {
+        const pending = this.#pendingReview;
+        this.#pendingReview = undefined;
+        const last = context.messages.at(-1);
+        if (
+          pending &&
+          last?.role === "toolResult" &&
+          last.toolCallId === pending.itemId &&
+          !last.isError &&
+          !signal?.aborted
+        ) {
+          this.#emit({ kind: "progress", ...this.#ids(), ...pending });
+        }
         const override = this.#applyTurnSkillOverride();
         if (this.#observation) {
           if (this.#observationStarted) return override;
@@ -1757,14 +1770,17 @@ class BrainOperator implements OperatorContract {
               !ROUTINE_THREAD.test(this.target.threadId),
               effectiveTrustTier === "owner" &&
                 usageSurfaceForThread(this.target.threadId) === "brain",
-              (text, itemId, activity) =>
+              promptText,
+              (text, itemId, activity, review) => {
+                if (review) this.#pendingReview = { text, itemId, review };
                 this.#emit({
                   kind: "progress",
                   ...this.#ids(),
                   text,
                   itemId,
                   ...(activity !== undefined && { activity }),
-                }),
+                });
+              },
               this.#deps.computerRoute,
               this.#compactionThresholds().compactAtTokens,
             );
@@ -1896,6 +1912,7 @@ class BrainOperator implements OperatorContract {
     this.#standingInstructions = standingInstructions;
     this.#transcript = transcript;
     this.#batched = false;
+    this.#pendingReview = undefined;
     this.#turns = 0;
     this.#turnLimitReached = false;
     this.#turnLimitWarned = false;
@@ -3237,19 +3254,32 @@ function echoesInput(words: string, value: unknown): boolean {
   );
 }
 
-function splitActivity(args: unknown) {
-  if (!isRecord(args) || !Object.hasOwn(args, "overseer_activity")) return { args };
-  const { overseer_activity, ...input } = args;
-  const text = typeof overseer_activity === "string" ? overseer_activity.trim() : "";
-  // Respect the floating window IPC limit and reject links, paths and multi-line output.
-  const activity =
-    text &&
-    text.length <= 2048 &&
-    !echoesInput(" " + captionWords(text) + " ", input) &&
-    !/[\p{C}\p{Zl}\p{Zp}<>@/\\`{}]|\S+\.\w{2,}|\w+=\S|\d{6}/u.test(text)
+function splitActivity(args: unknown, ownerWords: string, publicField?: string) {
+  if (!isRecord(args)) return { args };
+  const { overseer_activity, overseer_review, ...input } = args;
+  const subject = publicField && input[publicField];
+  const allowSubject =
+    publicField &&
+    typeof subject === "string" &&
+    /^[\p{L}\p{M}]+(?:[ ’'-][\p{L}\p{M}]+)*$/u.test(subject) &&
+    ownerWords.includes(" " + captionWords(subject) + " ");
+  const protectedInputs = allowSubject
+    ? Object.entries(input)
+        .filter(([key]) => key !== publicField)
+        .map(([, value]) => value)
+    : input;
+
+  function caption(value: unknown) {
+    const text = typeof value === "string" ? value.trim() : "";
+    // The floating window accepts at most 2048 characters.
+    return text &&
+      text.length <= 2048 &&
+      !echoesInput(" " + captionWords(text) + " ", protectedInputs) &&
+      !/[\p{C}\p{Zl}\p{Zp}<>@/\\`{}]|\S+\.\w{2,}|\w+=\S|\d{6}/u.test(text)
       ? text
       : undefined;
-  return { args: input, activity };
+  }
+  return { args: input, activity: caption(overseer_activity), review: caption(overseer_review) };
 }
 
 /** Pi's view of a dispatch's tools. Failures reach the model without their text. */
@@ -3259,10 +3289,12 @@ function agentTools(
   untrustedSources: () => readonly string[] | undefined,
   foreground: boolean,
   allowCaptions: boolean,
-  progress: (name: string, id: string, activity?: string | null) => void,
+  request: string,
+  progress: (name: string, id: string, activity?: string | null, review?: string) => void,
   computerRoute?: OperatorDeps["computerRoute"],
   compactAtTokens: number = DEFAULT_COMPACTION_CONFIG.compactAtTokens,
 ) {
+  const ownerWords = allowCaptions ? " " + captionWords(request) + " " : "";
   const desktop = binding.desktop;
   const names = binding.tools.map((tool) => tool.name);
   const look = names.includes(OBSERVE);
@@ -3318,10 +3350,17 @@ function agentTools(
       !observation &&
       parameters.type === "object" &&
       isRecord(properties) &&
-      !Object.hasOwn(properties, "overseer_activity");
+      !Object.hasOwn(properties, "overseer_activity") &&
+      !Object.hasOwn(properties, "overseer_review");
+    const split = (args: unknown) => splitActivity(args, ownerWords, tool.publicSubjectField);
     if (captions) {
       parameters.properties = {
         ...properties,
+        overseer_review: {
+          type: "string",
+          description:
+            "For lookups, add a short status for examining returned data in the user's language. Same privacy rules as overseer_activity. Describe reviewing the subject, never predict results, success or a later action.",
+        },
         overseer_activity: {
           type: "string",
           description:
@@ -3337,19 +3376,20 @@ function agentTools(
       ...((validateRawArguments || captions) && {
         prepareArguments(args: unknown) {
           if (observation) args = observation.arguments(name, args);
-          const input = captions ? splitActivity(args) : { args };
+          const input = captions ? split(args) : { args };
           if (validateRawArguments && !inputSchema.safeParse(input.args).success) {
             observation?.reportRejection("raw_arguments");
             throw new Error("Invalid tool arguments");
           }
-          return input.activity ? args : input.args;
+          return input.activity || input.review ? args : input.args;
         },
       }),
       // A call whose outcome is unknown after a restart is never made again.
       replay: "never",
       execute: async (toolCallId, raw, signal) => {
         // Pi's tool_execution_start also fires for invalid and truncated calls.
-        const { args, activity } = captions ? splitActivity(raw) : { args: raw };
+        const { args, activity, review } = captions ? split(raw) : { args: raw };
+        let reviewing: string | undefined;
         progress(name, toolCallId, activity);
         try {
           const call = {
@@ -3360,19 +3400,25 @@ function agentTools(
           const sources = untrustedSources();
           if (sources) Object.defineProperty(call, "untrustedSources", { value: sources });
           // Consume inside the abort race. A late host result must still have its bytes erased.
-          return await abortable(async () => {
+          const result = await abortable(async () => {
             if (observation) {
               const receipt = await observation.invoke(name, args, call);
               return { ...toolText(receipt), details: EXCLUDE_CAPTURE };
             }
-            return toolResult(await binding.invoke(name, args, call), nonce);
+            const response = await binding.invoke(name, args, call);
+            if (isRecord(response) && response.kind === "untrusted" && response.data != null)
+              reviewing = review;
+            return toolResult(response, nonce);
           }, signal);
+          if ("isError" in result && result.isError) reviewing = undefined;
+          return result;
         } catch {
+          reviewing = undefined;
           if (signal?.aborted) observation?.reportRejection("authority");
           // Includes a result that cannot be serialized: no failure's own text reaches the model.
           return toolText(TOOL_FAILED, true);
         } finally {
-          if (activity) progress(name, toolCallId, null);
+          if (activity || reviewing) progress(name, toolCallId, null, reviewing);
         }
       },
     } satisfies AgentTool;

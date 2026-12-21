@@ -210,7 +210,14 @@ export async function proveAnalysisMode({ app, page, selectQaSession, useTheme }
     assert(
       await status.evaluate(
         (el) =>
-          getComputedStyle(el, "::before").maskImage !== "none" &&
+          el.querySelectorAll(".work-bars i").length === 5 &&
+          new Set(
+            [...el.querySelectorAll(".work-bars i")].map(
+              (bar) => getComputedStyle(bar).animationDelay,
+            ),
+          ).size === 5 &&
+          getComputedStyle(el.querySelector(".work-label")).animationIterationCount !==
+            "infinite" &&
           getComputedStyle(el).backgroundColor === "rgba(0, 0, 0, 0)" &&
           el.scrollWidth <= el.clientWidth,
       ),
@@ -243,9 +250,40 @@ export async function proveAnalysisMode({ app, page, selectQaSession, useTheme }
       win.focus();
     });
   }
+  await page.evaluate(() => {
+    const el = document.querySelector("#work-status");
+    globalThis.workLabels = [];
+    new MutationObserver(() => globalThis.workLabels.push(el.textContent)).observe(el, {
+      childList: true,
+    });
+  });
+  const review = "Reviewing the ferry times";
   await send("TaskProgress", { ...progress, activity: null }, 4);
-  await status.getByText("Thinking").waitFor({ timeout: 5000 });
-  await send("TaskCompleted", { summary: "Done" }, 5);
+  await send("TaskProgress", { ...progress, review }, 5);
+  await status.getByText(review).waitFor({ timeout: 5000 });
+  await send("TaskProgress", { message: "lookup", itemId: "b", activity: "Checking fares" }, 6);
+  await send("TaskProgress", { message: "lookup", itemId: "b", activity: null }, 7);
+  await send(
+    "TaskProgress",
+    { message: "lookup", itemId: "c", activity: "Reading the timetable" },
+    8,
+  );
+  await status.getByText("Reading the timetable").waitFor({ timeout: 5000 });
+  assert.deepEqual(await page.evaluate(() => globalThis.workLabels), [
+    review,
+    "Reading the timetable",
+  ]);
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  assert.equal(
+    await status
+      .locator(".work-bars i")
+      .first()
+      .evaluate((el) => getComputedStyle(el).animationName),
+    "none",
+  );
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await send("TaskProgress", { message: "lookup", itemId: "c", activity: null }, 9);
+  await send("TaskCompleted", { summary: "Done" }, 10);
   await status.waitFor({ state: "hidden", timeout: 5000 });
 
   const panel = page.locator("#analysis-companion-root");

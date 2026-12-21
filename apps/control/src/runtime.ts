@@ -9220,6 +9220,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           payload: {
             message: event.text,
             ...(event.activity !== undefined && { activity: event.activity }),
+            ...(event.review && { review: event.review }),
             ...(event.itemId ? { itemId: event.itemId } : {}),
             ...(event.detail ? { detail: event.detail } : {}),
             ...(event.item ? { item: event.item } : {}),

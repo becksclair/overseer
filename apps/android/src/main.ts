@@ -92,7 +92,12 @@ import { mountChatPreferences, mountChatTimeline } from "@overseer/ui/chat";
 import { mountBrainModel } from "@overseer/ui/operator-picker";
 import { mountChatDrawer } from "./chat-drawer.ts";
 import { mountComposerAttachments } from "./composer-attachments.ts";
-import { createChatProjection, createHeldTasks, mountWorkStatus } from "@overseer/ui/chat-events";
+import {
+  createCaptionPresenter,
+  createChatProjection,
+  createHeldTasks,
+  mountWorkStatus,
+} from "@overseer/ui/chat-events";
 import "@fontsource-variable/dm-sans";
 import "./style.css";
 import "./ambient-app.css";
@@ -1392,8 +1397,7 @@ function updateComposer() {
     running && thread.ready && !pendingQuestion && !pendingApproval
       ? (chatProjection.caption(activeTaskId) ?? "Thinking")
       : undefined;
-  chatTimeline.setThinking(thinking);
-  workStatus.setTask(activeTaskId, voiceCall.phase === "active" ? thinking : undefined);
+  presentCaption(activeTaskId, thinking, voiceCall.phase === "active");
   brainModel.setSession(
     thread.ready ? thread.identity?.sessionId : undefined,
     thread.identity?.threadGeneration,
@@ -1427,6 +1431,10 @@ function setActivity(value: VoiceOrbActivity | "connecting") {
   if (states && states.at(-1) !== value && states.length < 64) states.push(value);
 }
 const chatProjection = createChatProjection();
+const presentCaption = createCaptionPresenter((label) => {
+  chatTimeline.setThinking(label);
+  workStatus.setTask(activeTaskId, voiceCall.phase === "active" ? label : undefined);
+});
 const assetUrl = (id: string) => {
   const sessionId = thread.target?.sessionId;
   if (!sessionId) throw new Error("Open a session to view its media");
@@ -1494,6 +1502,7 @@ function clearChat(keepComposer = false) {
     selectedFiles.clear();
     renderSelectedFiles();
   }
+  presentCaption(undefined, undefined);
   chatProjection.clear();
   chatTimeline.clear();
   planChecklist.setSession(undefined);

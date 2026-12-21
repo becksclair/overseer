@@ -1805,6 +1805,7 @@ export function createPublicWebVerifyBinding(
             voiceAnswer
           : "Run a stateless, unprivileged public web search to verify public business info (opening hours, addresses, specs). Never pass personal data, phone numbers, emails, IDs, or passphrases.",
         inputSchema: publicWebSearchInputSchema,
+        ...(owner && { publicSubjectField: "query" }),
         validateRawArguments: true as const,
       },
       {

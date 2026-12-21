@@ -1905,7 +1905,7 @@ describe("brain driver", () => {
             "voice-1",
             connectionEpoch,
             "read-note",
-            `call:${obsidianReadNoteToolName} ${JSON.stringify({ path: notePath, overseer_activity: "Reading the itinerary in Obsidian" })}`,
+            `call:${obsidianReadNoteToolName} ${JSON.stringify({ path: notePath, overseer_activity: "Reading the itinerary in Obsidian", overseer_review: "Reviewing the itinerary" })}`,
           ),
         ),
       );
@@ -1915,9 +1915,10 @@ describe("brain driver", () => {
       const steps = messages
         .filter((m) => m.event?.type === "TaskProgress")
         .map((m) => m.event.payload);
-      expect(steps.map((step) => step.activity)).toEqual([
+      expect(steps.map((step) => step.activity ?? step.review ?? null)).toEqual([
         "Reading the itinerary in Obsidian",
         null,
+        "Reviewing the itinerary",
       ]);
       expect(steps[0].itemId).toBe(steps[1].itemId);
       expect(JSON.stringify(steps)).not.toContain(notePath);

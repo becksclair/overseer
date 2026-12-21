@@ -530,7 +530,14 @@ function Feed({
         )}
         {thinking && preferences.thinking && (
           <div className="chat-thinking work-wave" role="status">
-            <span className="chat-thinking-label" key={thinking}>
+            <span className="work-bars" aria-hidden="true">
+              <i />
+              <i />
+              <i />
+              <i />
+              <i />
+            </span>
+            <span className="chat-thinking-label work-label" key={thinking}>
               {thinking}
             </span>
           </div>

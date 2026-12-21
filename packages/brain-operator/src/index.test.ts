@@ -1752,6 +1752,52 @@ const nonceIn = (instructions: string[]) =>
   /untrusted_data_([0-9a-f]{32})/.exec(instructions.join("\n"))?.[1];
 
 describe("brain tools", () => {
+  test("a public lookup can name the requested subject and review a returned result", async () => {
+    const { operator, fixture } = await setup();
+    const events = await subscribe(operator);
+    const seen: unknown[] = [];
+    const tools: OperatorToolBinding = {
+      tools: [
+        {
+          name: "lookup",
+          description: "Search the public web",
+          inputSchema: operatorModelSelectionSchema.pick({}).strict().extend({
+            query: operatorModelSelectionSchema.shape.instanceId,
+          }),
+          publicSubjectField: "query",
+          validateRawArguments: true,
+        },
+      ],
+      async invoke(_, args) {
+        seen.push(args);
+        return seen.length === 1
+          ? { kind: "untrusted", source: "web", data: { temperature: 18 } }
+          : { kind: "denied", reason: "unavailable" };
+      },
+    };
+    const args = {
+      query: "Valencia",
+      overseer_activity: "Checking the weather in Valencia",
+      overseer_review: "Reading the forecast for Valencia",
+    };
+    const request = "What's the weather in Valencia?";
+    fixture.callToolFor(request, "lookup", args);
+    for (const id of ["ok", "denied"]) {
+      await operator.dispatch(modelPrompt(id, request), { tools });
+      const steps = (await untilTerminal(events)).filter((e) => e.kind === "progress");
+      expect(steps.map((e) => e.activity ?? e.review ?? null)).toEqual([
+        args.overseer_activity,
+        null,
+        ...(id === "ok" ? [args.overseer_review] : []),
+      ]);
+    }
+    expect(seen).toEqual([{ query: "Valencia" }, { query: "Valencia" }]);
+    fixture.callToolFor("Check the weather here", "lookup", args);
+    await operator.dispatch(modelPrompt("inferred", "Check the weather here"), { tools });
+    const steps = (await untilTerminal(events)).filter((e) => e.kind === "progress");
+    expect(steps.map((e) => e.activity ?? e.review)).toEqual([undefined]);
+  });
+
   test("a model caption follows only an executing tool and never reaches its arguments", async () => {
     const { operator } = await setup();
     const seen: unknown[] = [];
@@ -1790,6 +1836,7 @@ describe("brain tools", () => {
     const echo = await run("echo", {
       query,
       overseer_activity: "Looking up private itinerary in your notes",
+      overseer_review: "Reviewing private itinerary",
     });
     expect(echo.map((e) => e.activity)).toEqual([undefined]);
     const menu = await run("menu", {

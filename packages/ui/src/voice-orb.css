@@ -41,14 +41,36 @@
   }
 }
 
-.work-wave::before {
-  content: "";
+.work-bars {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
   flex: none;
   width: 1.35em;
   height: 1.35em;
-  background: var(--t3-audio-accent);
-  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 23 23'%3E%3Cpath d='M1.5 9v6M6.5 4v15M11.5 6.5v10M16.5 2v19M21.5 9v6' stroke='black' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E")
-    center / contain no-repeat;
+  color: var(--t3-audio-accent);
+}
+.work-bars i {
+  width: 13%;
+  height: 36%;
+  border-radius: 999px;
+  background: currentColor;
+}
+.work-bars i:nth-child(2) {
+  height: 76%;
+  animation-delay: -0.37s;
+}
+.work-bars i:nth-child(3) {
+  height: 56%;
+  animation-delay: -0.71s;
+}
+.work-bars i:nth-child(4) {
+  height: 94%;
+  animation-delay: -0.19s;
+}
+.work-bars i:nth-child(5) {
+  height: 46%;
+  animation-delay: -0.52s;
 }
 .voice-stage .work-status:not([hidden]) {
   display: flex;
@@ -69,12 +91,27 @@
   display: none;
 }
 @media (prefers-reduced-motion: no-preference) {
-  .work-status.work-wave span {
-    animation: work-status-in 180ms ease-out;
+  .work-bars i {
+    animation: work-bar-pulse 1.35s ease-in-out infinite;
+  }
+  .work-label {
+    animation: work-status-in 160ms ease-out;
+  }
+}
+@keyframes work-bar-pulse {
+  0%,
+  100% {
+    transform: scaleY(0.68);
+  }
+  45% {
+    transform: scaleY(1.05);
+  }
+  75% {
+    transform: scaleY(0.82);
   }
 }
 @keyframes work-status-in {
   from {
-    opacity: 0;
+    opacity: 0.55;
   }
 }
