@@ -1052,6 +1052,25 @@ desktop note tools. Leave it unset to disable this integration. An explicitly
 configured general vault below takes precedence. Phone tool fixtures ignore
 the errand-only setting.
 
+### Share context on private calls
+
+For private OpenAI calls with Kate and Marta, set `OVERSEER_AMBIENT_VAULT_ROOT` to the vault
+directory and restart the daemon. This enables a read-only briefing from active
+sections of `00 System/Now.md` and open items in `Groceries.md` and `Shopping.md` while
+they are embedded in `Home.md`. Other links stay private. This setting grants no general
+note tool or phone-line access. Remove the setting and restart to disable it.
+
+On Android and iPad enable **Share calendar in private OpenAI calls** and grant calendar
+access. Android uses visible calendars. On iPad use **Choose calendars** to select the
+calendars to share. Each supported private mobile connection sends one snapshot with titles
+and times from two days ago through three days ahead, including all-day dates. There is
+no calendar polling. Turn sharing off before the next call to stop sending snapshots.
+
+Analysis mode can inspect source readiness, delivery path, elapsed milliseconds and whether
+the card arrived before the first detected speech with `inspect_context_at_turn`. Its running
+count covers spoken calls with a configured card since daemon startup. Measurements exclude
+note text, event titles, messages and card contents.
+
 ### Read an exact Obsidian note
 
 Set `OVERSEER_OBSIDIAN_VAULT_ROOT` to the absolute path of a vault directory or
@@ -1358,8 +1377,8 @@ untrusted data. Automatic capture is a separate opt-in. The daemon talks directl
 Collective for personal memory. It does not need T3 Code for either operation.
 
 Private Kate and Marta calls share Kate’s Hindsight card about Bex. The installed daemon reads
-`GET /ext/overseer/v1/context/bex` with its production companion grant at startup and refreshes
-it on calls. The ledger caches the last successful response for offline calls, scoped to the
+`GET /ext/overseer/v1/context/bex` with its production companion grant when a call starts.
+Concurrent requests share a refresh. Unchanged cards skip the cache write. The ledger caches the last successful response for offline calls, scoped to the
 destination and grant. Empty cards and denied reads clear that copy. The card is private background
 data, separate from the persona’s naming rules. Development grants, idle voice tickets and
 external phone calls do not receive it.
@@ -1390,8 +1409,9 @@ Keep development and fixture settings out of the desktop launch
 environment. Start development with a fresh home and ledger. Do not copy a live
 ledger, grant file or T3 profile. T3 can have its own capture hooks outside Overseer.
 
-Before each recall or retain, the daemon checks the grant's authenticated `/identity`
-against the expected role, peer, scope and bank. Development requires private-only
+Card and recall requests authenticate directly with the companion grant. The daemon
+checks the returned scope. It verifies the capture grant’s bank mapping before the first
+write and checks each receipt. Local recall continuations recheck grant access. Development requires private-only
 access for both grants. Production can read shared and own memories. All writes are
 private to the selected peer. Missing or invalid settings never select another profile.
 

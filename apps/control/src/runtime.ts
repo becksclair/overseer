@@ -1,3 +1,4 @@
+import { deviceCalendarBrief, type DeviceCalendar } from "./device-calendar.ts";
 import { liveStandingGuidance } from "./standing-instructions.ts";
 import {
   whatsappStartup,
@@ -88,6 +89,7 @@ import {
   type LiveContextFixture,
   type OwnerBriefingArea,
   type OwnerStartupBriefing,
+  type OwnerBriefingSources,
 } from "./live-context-briefing.ts";
 import { parseCallMotion } from "./phone-actions.ts";
 import { SessionPlanStore } from "./session-plan-store.ts";
@@ -609,6 +611,7 @@ export type OperatorRuntimeOptions = Omit<
   listLearnedProcedures?: () => readonly string[];
   /** Enable/disable the owner startup context briefing and episodic memory (defaults to true). */
   liveContextEnabled?: boolean;
+  dashboardRead?: OwnerBriefingSources["dashboardRead"];
   liveForksEnabled?: boolean;
   selftestForkFrom?: string;
   /** Optional synthetic dev/selftest fixture backing the owner startup briefing and mid-call recall. */
@@ -1631,11 +1634,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     ended: boolean;
     localityRequest?: ReturnType<typeof requestLocality>;
     pendingMotion?: PendingMotionUpdate;
+    calendar?: DeviceCalendar;
   };
   const androidCallIntents = new Map<string, AndroidCallIntent>();
   type OpenAiCreation = {
     desktopAttemptId?: string;
     providerSessionId?: string;
+    earlySpeech?: string;
     owner: { connectionEpoch: number; voiceCallId?: string };
     ended: boolean;
     analysisSwap?: "enter" | "exit";
@@ -1756,6 +1761,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     deliveredPeeks?: Set<string>;
     pointerSnapshot?: PointerIndexSnapshot;
     startupBriefing?: AbortController;
+    ambient?: OwnerStartupBriefing["delivery"];
+    calendarSnapshot?: DeviceCalendar;
     briefingRefresh?: symbol;
     pointerBinding?: Pick<ContextSnapshot, "threadGeneration" | "contextEpoch">;
     episodeSaved?: boolean;
@@ -2052,6 +2059,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           tools: ctx ? inspectNormalSessionToolNames(sessionId, connection) : undefined,
           desktopAccessMode: (ctx && desktopAccess?.mode(ctx)) ?? "off",
           briefing: connection.ownerBriefingCovers,
+          ambient: connection.ambient?.snapshot(),
           recallAvailable:
             options.liveContextEnabled !== false &&
             !!(
@@ -2077,7 +2085,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     options.liveContextEnabled !== false && !options.liveContextFixture
       ? options.hindsight?.ownerCard
       : undefined;
-  void ownerCard?.refresh().catch((error: unknown) => options.onError?.(error));
   const ownerBriefingBuilder = new LiveContextBriefingBuilder({
     ownerCard,
     listRecentEpisodes: (opts) => callEpisodes.listRecent(opts),
@@ -2091,6 +2098,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     },
     personalReference: () => options.personalReference?.(),
     obsidianRead: () => options.obsidianRead?.(),
+    dashboardRead: options.dashboardRead,
     googleCalendarRead: options.googleCalendarRead,
     t3Inspector: options.t3Inspector,
     listReminders: () => ({
@@ -2640,6 +2648,15 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     sessionTrustTier(sessionId) === "owner" && !isPhoneCallSessionId(sessionId)
       ? ledger.standingInstructions.prompt()
       : undefined;
+  const ambientGuidance = (id: string) => {
+    if (options.liveContextEnabled === false || (id !== "sky" && id !== "marta")) return "";
+    return (
+      "\n\n" +
+      (id === "marta"
+        ? "Relaciona el contexto reciente, los mensajes, la agenda y los recados pendientes. Si hay una oportunidad concreta y oportuna, coméntala brevemente en una pausa natural después de responder. No interrumpas, no recites listas ni repitas sugerencias. Una invitación no confirma un plan. No inventes rutas, comercios ni horarios. El contexto no autoriza acciones."
+        : "Connect recent context, messages, the calendar and open errands. When they suggest a useful, timely opportunity, mention it briefly at a natural opening after answering. Never interrupt, recite a list or repeat a suggestion. An invitation is not a confirmed plan. Do not invent routes, shops or opening times. Context does not authorize actions.")
+    );
+  };
   const liveRules = (sessionId: string) => {
     const rules = ownerRules(sessionId);
     return rules ? "\n\n" + liveStandingGuidance + "\n" + rules : "";
@@ -6160,6 +6177,25 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       requestVoiceCallEnd,
       onVoiceCallToolEvent: (event) =>
         note("voice_call.tool", { session: event.sessionId, ...event }),
+      onCallCalendar:
+        options.liveContextEnabled === false ||
+        options.backgroundChecksEnabled === false ||
+        options.liveContextFixture
+          ? undefined
+          : (sessionId, epoch, snapshot) => {
+              const intent = androidCallIntents.get(sessionId);
+              if (
+                !intent ||
+                intent.ended ||
+                intent.connectionEpoch !== epoch ||
+                sessionTrustTier(sessionId) !== "owner" ||
+                isPhoneCallSessionId(sessionId)
+              )
+                return;
+              intent.calendar = snapshot;
+              const connection = openAiConnections.get(sessionId);
+              if (connection?.state === "ready") deliverDeviceCalendar(sessionId, connection);
+            },
       onCallMotion(sessionId, connectionEpoch, motion) {
         if (sessionTrustTier(sessionId) !== "owner") return;
         const voice = openAiConnections.get(sessionId);
@@ -7152,7 +7188,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                         })
                       : undefined;
                   void pendingBriefing?.catch(() => {});
-                  const ownerInstructionsBase = `${ledger.privateLivePrompt(persona)}${rules}\n\n${contracts.openAiLiveCallRules}${desktopRules ? `\n\n${contracts.openAiLiveDesktopRules}` : ""}\n\n${contracts.spokenFarewellRule}\n\n${localDeviceContext(service.conversationDeviceContext(sessionId, undefined, callDevice), surroundings, locale)}`;
+                  const ownerInstructionsBase = `${ledger.privateLivePrompt(persona)}${ambientGuidance(persona.id)}${rules}\n\n${contracts.openAiLiveCallRules}${desktopRules ? `\n\n${contracts.openAiLiveDesktopRules}` : ""}\n\n${contracts.spokenFarewellRule}\n\n${localDeviceContext(service.conversationDeviceContext(sessionId, undefined, callDevice), surroundings, locale)}`;
                   // Priority order: Active tasks and newest Recent dialogue MUST precede long
                   // background Owner briefing so recent turns are never evicted by a large dossier.
                   const activationSections: Record<string, string | undefined> = {};
@@ -7253,7 +7289,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                         onStored: (id: string) =>
                           recordCheckpoint(sessionId, id, connection, warmRevision, 0),
                       }),
-                    deferredPersonaInstructions: ledger.privateLivePrompt(persona) + rules,
+                    deferredPersonaInstructions:
+                      ledger.privateLivePrompt(persona) + ambientGuidance(persona.id) + rules,
                     sessionChannel: "standard",
                     ...(settings.desired.realtime.speech_eagerness
                       ? { speechEagerness: settings.desired.realtime.speech_eagerness }
@@ -7346,6 +7383,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   state: "ready",
                   startedAtIso: new Date().toISOString(),
                   startupBriefing,
+                  ambient: currentBriefing?.delivery,
                   briefedFingerprints: mergedBriefedFingerprints,
                   ...(effectiveOwnerBriefingBlock
                     ? { ownerBriefingBlock: effectiveOwnerBriefingBlock }
@@ -7396,7 +7434,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                     (error: unknown) => options.onError?.(error),
                   );
                 }
+                deliverDeviceCalendar(sessionId, connection);
                 if (currentBriefing) {
+                  if (creation.earlySpeech === connection.providerSessionId)
+                    currentBriefing.delivery.firstSpeech();
+                  for (const source of currentBriefing.startupSources) {
+                    if (source === "card" || !attached.briefingDeltaTruncated)
+                      currentBriefing.delivery.sent(source, "startup");
+                  }
                   void deliverLateBriefs(sessionId, connection, currentBriefing, true).catch(
                     (error: unknown) => options.onError?.(error),
                   );
@@ -7956,7 +8001,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                       language: built.locale,
                     };
                   }
-                  const ownerInstructionsBase = `${ledger.privateLivePrompt(persona)}${rules}\n\n${contracts.openAiLiveCallRules}${desktopAccess?.mode(effectiveToolContext) ? `\n\n${contracts.openAiLiveDesktopRules}` : ""}\n\n${contracts.spokenFarewellRule}\n\n${localDeviceContext(service.conversationDeviceContext(sessionId, undefined, callDevice), surroundings, locale)}`;
+                  const ownerInstructionsBase = `${ledger.privateLivePrompt(persona)}${ambientGuidance(persona.id)}${rules}\n\n${contracts.openAiLiveCallRules}${desktopAccess?.mode(effectiveToolContext) ? `\n\n${contracts.openAiLiveDesktopRules}` : ""}\n\n${contracts.spokenFarewellRule}\n\n${localDeviceContext(service.conversationDeviceContext(sessionId, undefined, callDevice), surroundings, locale)}`;
                   return {
                     effectiveLiveInstructions: isOwnerSession
                       ? effectiveOwnerBriefingBlock
@@ -8038,6 +8083,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                       startedAtIso:
                         recoveringMediaConnection?.startedAtIso ?? new Date().toISOString(),
                       startupBriefing,
+                      ambient: ownerBriefing?.delivery,
                       briefedFingerprints: mergedBriefedFingerprints,
                       ...(effectiveOwnerBriefingBlock
                         ? { ownerBriefingBlock: effectiveOwnerBriefingBlock }
@@ -8177,7 +8223,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                     (error: unknown) => options.onError?.(error),
                   );
                 }
+                deliverDeviceCalendar(sessionId, connection, analysisSwap === "exit");
                 if (ownerBriefing) {
+                  if (creation.earlySpeech === connection.providerSessionId)
+                    ownerBriefing.delivery.firstSpeech();
+                  for (const name of ownerBriefing.startupSources)
+                    ownerBriefing.delivery.sent(name, "startup");
                   void deliverLateBriefs(sessionId, connection, ownerBriefing, false).catch(
                     (error: unknown) => options.onError?.(error),
                   );
@@ -8536,6 +8587,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               if (service.ownsOpenAiCall(resumed)) connection.toolContext = resumed;
             }
             // A lost final hangup acknowledgement may be retried across a same-call resume.
+            if (intent.connectionEpoch !== session.connectionEpoch) delete intent.calendar;
             intent.connectionEpoch = session.connectionEpoch;
             // A result can become durable while control is offline, before there is a delivery to replay.
             if (!intent.ended)
@@ -10226,8 +10278,61 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     }
   };
 
-  // A refresh supersedes startup work, including results already waiting for
-  // a sideband acknowledgement. Check the same lifetime again at socket send.
+  function deliverDeviceCalendar(sessionId: string, connection: OpenAiConnection, force = false) {
+    const intent = androidCallIntents.get(sessionId);
+    const snapshot = intent?.calendar;
+    if (!snapshot || !intent || (!force && connection.calendarSnapshot === snapshot)) return;
+    const epoch = intent.connectionEpoch;
+    const providerSessionId = connection.providerSessionId;
+    const isCurrent = () =>
+      !closing &&
+      !intent.ended &&
+      androidCallIntents.get(sessionId) === intent &&
+      intent.connectionEpoch === epoch &&
+      intent.calendar === snapshot &&
+      intent.voiceCallId === connection.voiceCallId &&
+      connection.state === "ready" &&
+      connection.providerSessionId === providerSessionId &&
+      openAiConnections.get(sessionId) === connection &&
+      connection.sessionChannel !== "phone_call" &&
+      !isPhoneCallSessionId(sessionId) &&
+      sessionTrustTier(sessionId) === "owner" &&
+      !options.openAiRealtime?.isAnalysisMode?.(sessionId) &&
+      !analysisCoordinator?.isActive(sessionId);
+    if (!isCurrent()) return;
+    connection.calendarSnapshot = snapshot;
+    const brief = deviceCalendarBrief(
+      snapshot,
+      sessionLocale(sessionId) ?? "en",
+      connection.callDevice?.timeZone,
+    );
+    connection.ambient?.ready(
+      "deviceCalendar",
+      snapshot.overflow ? "overflow" : brief ? "ready" : "empty",
+    );
+    if (!brief) return;
+    connection.privateStartup = true;
+    options.openAiRealtime?.addBackground?.({
+      voiceSessionId: sessionId,
+      providerSessionId,
+      brief,
+      volatile: true,
+      isCurrent,
+      trust: "untrusted",
+      onSent: () => {
+        if (!isCurrent()) return;
+        connection.ambient?.sent("deviceCalendar", "late");
+        connection.ownerBriefingCovers = [
+          ...new Set<OwnerBriefingArea>([...(connection.ownerBriefingCovers ?? []), "calendar"]),
+        ];
+        options.openAiRealtime?.setOwnerBriefingCoverage?.(
+          { voiceSessionId: sessionId, providerSessionId },
+          connection.ownerBriefingCovers,
+        );
+      },
+    });
+  }
+
   const deliverLateBriefs = async (
     sessionId: string,
     connection: OpenAiConnection,
@@ -10242,30 +10347,42 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       openAiConnections.get(sessionId) === connection &&
       connection.state === "ready" &&
       sessionTrustTier(sessionId) === "owner";
-    const items = await briefing.lateBriefs;
-    if (!isCurrent()) return;
-    for (const item of items) {
-      if (instant) {
-        const fp = normalizeBriefFingerprint(item.brief);
-        if (!fp || connection.briefedFingerprints?.has(fp)) continue;
-        connection.briefedFingerprints?.add(fp);
-      } else {
-        for (const line of item.brief.split(/\r?\n/u).slice(1)) {
-          const fp = normalizeBriefFingerprint(line);
-          if (fp) connection.briefedFingerprints?.add(fp);
+    await Promise.all(
+      briefing.lateBriefs.map(async (pending) => {
+        const item = await pending;
+        if (!item || !isCurrent()) return;
+        if (instant) {
+          const fp = normalizeBriefFingerprint(item.brief);
+          if (!fp || connection.briefedFingerprints?.has(fp)) return;
+          connection.briefedFingerprints?.add(fp);
+        } else {
+          for (const line of item.brief.split(/\r?\n/u).slice(1)) {
+            const fp = normalizeBriefFingerprint(line);
+            if (fp) connection.briefedFingerprints?.add(fp);
+          }
         }
-      }
-      if (item.trust !== "owner_memory") connection.privateStartup = true;
-      options.openAiRealtime?.addBackground?.({
-        voiceSessionId: sessionId,
-        providerSessionId: connection.providerSessionId,
-        brief: item.brief,
-        volatile: true,
-        isCurrent,
-        trust: item.trust,
-        onSent: instant ? undefined : contextLedger?.retrieval(sessionId, "late_briefing", 1),
-      });
-    }
+        if (item.trust !== "owner_memory") connection.privateStartup = true;
+        const markSent = contextLedger?.retrieval(sessionId, "late_briefing", 1);
+        options.openAiRealtime?.addBackground?.({
+          voiceSessionId: sessionId,
+          providerSessionId: connection.providerSessionId,
+          brief: item.brief,
+          volatile: true,
+          isCurrent,
+          trust: item.trust,
+          onSent: () => {
+            if (!isCurrent()) return;
+            markSent?.();
+            briefing.delivery.sent(item.source, "late");
+            if (item.source === "card") {
+              connection.ownerBriefingBlock = [item.brief, connection.ownerBriefingBlock]
+                .filter(Boolean)
+                .join("\n\n");
+            }
+          },
+        });
+      }),
+    );
   };
 
   const refreshOwnerBriefing = async (call: CallIdentity) => {
@@ -10328,6 +10445,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       sendFact(locationBrief(location, locale), hasLocation, "untrusted");
     if (weather && hasWeather()) sendFact(weather.brief, hasWeather, "untrusted");
     if (motion && hasMotion()) sendFact(motionBrief(motion, locale), hasMotion, "owner_memory");
+    deliverDeviceCalendar(call.voiceSessionId, connection, true);
     if (!briefing.instructionsBlock) return;
     gateway.addBackground({
       voiceSessionId: call.voiceSessionId,
@@ -10340,9 +10458,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         if (!isCurrent()) return;
         delete connection.briefingRefresh;
         if (briefing.instructionsBlock) connection.ownerBriefingBlock = briefing.instructionsBlock;
-        connection.ownerBriefingCovers = briefing.coveredAreas;
+        connection.ownerBriefingCovers = [
+          ...new Set([...(connection.ownerBriefingCovers ?? []), ...briefing.coveredAreas]),
+        ];
         for (const fp of briefing.includedFingerprints) connection.briefedFingerprints?.add(fp);
-        gateway.setOwnerBriefingCoverage?.(call, briefing.coveredAreas);
+        gateway.setOwnerBriefingCoverage?.(call, connection.ownerBriefingCovers);
       },
     });
   };
@@ -10743,14 +10863,26 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       currentSurroundings(sessionId) === surroundings;
     if (!current()) return;
     const call = { voiceSessionId: sessionId, providerSessionId: connection.providerSessionId };
+    const send = (brief: string) => {
+      connection.ambient?.ready("whatsapp", "ready");
+      const sent = contextLedger?.retrieval(sessionId, "background_lookup", 1);
+      options.openAiRealtime?.addBackground?.({
+        ...call,
+        brief,
+        trust: "untrusted",
+        isCurrent: current,
+        onSent: () => {
+          if (current()) {
+            sent?.();
+            connection.ambient?.sent("whatsapp", "late");
+          }
+        },
+      });
+    };
     const existing = quietLanes.get(sessionId);
     if (existing?.unread?.checked) {
-      if (existing.unread.brief)
-        options.openAiRealtime.addBackground({
-          ...call,
-          brief: existing.unread.brief,
-          onSent: contextLedger?.retrieval(sessionId, "background_lookup", 1),
-        });
+      if (existing.unread.brief) send(existing.unread.brief);
+      else connection.ambient?.ready("whatsapp", "empty");
       return;
     }
     const locale = sessionLocale(sessionId);
@@ -10772,6 +10904,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     )
       return;
     if (!result.brief) {
+      connection.ambient?.ready("whatsapp", "empty");
       lane.unread = { checked: true };
       return;
     }
@@ -10783,11 +10916,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         result.brief
       : formatWhatsAppUnreadBrief(result.brief, Date.now(), locale);
     lane.unread = { checked: result.completed, brief };
-    options.openAiRealtime.addBackground({
-      ...call,
-      brief,
-      onSent: contextLedger?.retrieval(sessionId, "background_lookup", 1),
-    });
+    send(brief);
   }
 
   async function enrichEnabledPlugins(sessionId: string, connection: OpenAiConnection) {
@@ -12368,7 +12497,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       providerSessionId: string;
     }) {
       const connection = openAiConnections.get(voiceSessionId);
-      if (connection?.providerSessionId === providerSessionId) connection.scenes?.speechStarted();
+      if (connection?.providerSessionId === providerSessionId) {
+        connection.ambient?.firstSpeech();
+        connection.scenes?.speechStarted();
+      } else {
+        const creating = creatingOpenAiCalls.get(voiceSessionId);
+        if (creating) creating.earlySpeech = providerSessionId;
+      }
     },
     activeOpenAiProviderSessionId(sessionId: string): string | undefined {
       const voice = openAiConnections.get(sessionId);

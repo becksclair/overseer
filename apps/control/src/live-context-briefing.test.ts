@@ -43,7 +43,9 @@ describe("owner Live startup briefing", () => {
       expect(result.instructionsBlock).toContain("Updated fact");
       expect(result.instructionsBlock).not.toContain("Old fact");
       expect(result.coveredAreas).toContain("memory");
-      expect(await result.lateBriefs).toEqual([]);
+      expect((await Promise.all(result.lateBriefs)).filter((item) => item !== undefined)).toEqual(
+        [],
+      );
     } finally {
       jest.useRealTimers();
     }
@@ -80,7 +82,9 @@ profile>>>`,
     const saved = entries;
     entries = [];
     refresh.resolve();
-    expect(await pending.lateBriefs).toEqual([]);
+    expect((await Promise.all(pending.lateBriefs)).filter((item) => item !== undefined)).toEqual(
+      [],
+    );
     entries = saved;
     const marta = await builder.prepareOwnerBriefing({
       sessionId: "s",
@@ -93,10 +97,10 @@ profile>>>`,
     expect(marta.coveredAreas).toEqual(["memory"]);
     expect(marta.diagnosticSummary).not.toContain("Fact");
     entries = [{ text: "Updated fact", authority: "generated" }];
-    expect(await marta.lateBriefs).toEqual([]);
+    expect((await Promise.all(marta.lateBriefs)).filter((item) => item !== undefined)).toEqual([]);
     const kate = await builder.prepareOwnerBriefing({ sessionId: "s", personaId: "sky" });
     expect(kate.instructionsBlock).toContain("(inferred) Updated fact");
-    expect(await kate.lateBriefs).toEqual([]);
+    expect((await Promise.all(kate.lateBriefs)).filter((item) => item !== undefined)).toEqual([]);
     expect(reads).toBe(3);
   });
 
@@ -165,7 +169,9 @@ profile>>>`,
     const startup = await pending;
     expect(startup.instructionsBlock).toContain("active project");
     memory.resolve([{ text: "The project is a garden renovation.", domain: "shared" }]);
-    expect(await startup.lateBriefs).toMatchObject([
+    expect(
+      (await Promise.all(startup.lateBriefs)).filter((item) => item !== undefined),
+    ).toMatchObject([
       { trust: "owner_memory", brief: expect.stringContaining("garden renovation") },
     ]);
   });
@@ -407,7 +413,9 @@ profile>>>`,
     expect(briefing.greetingHint).toContain("morning");
     expect(briefing.greetingHint).toContain("stressed or drained");
     expect(briefing.greetingHint).toContain("delete the legacy retry shim");
-    expect(await briefing.lateBriefs).toEqual([]);
+    expect((await Promise.all(briefing.lateBriefs)).filter((item) => item !== undefined)).toEqual(
+      [],
+    );
   });
 
   test("does not block startup on slow async sources and delivers them via lateBriefs with owner_memory trust", async () => {
@@ -428,7 +436,7 @@ profile>>>`,
     expect(briefing.instructionsBlock).toBeUndefined();
     expect(briefing.hasUntrustedExternal).toBe(false);
 
-    const late = await briefing.lateBriefs;
+    const late = (await Promise.all(briefing.lateBriefs)).filter((item) => item !== undefined);
     expect(late).toHaveLength(1);
     expect(late[0]!.trust).toBe("owner_memory");
     expect(late[0]!.brief).toContain("Toma Cafe");
@@ -684,7 +692,7 @@ profile>>>`,
       },
     });
     const slowBriefing = await slowPersonal.prepareOwnerBriefing({ sessionId: "s-slow-personal" });
-    const late = await slowBriefing.lateBriefs;
+    const late = (await Promise.all(slowBriefing.lateBriefs)).filter((item) => item !== undefined);
     expect(late).toHaveLength(2);
     expect(late.every((entry) => entry.trust === "untrusted")).toBe(true);
   });
@@ -805,4 +813,105 @@ profile>>>`,
       }
     }
   });
+});
+
+test("a fast private card releases startup and another late source can arrive during recall", async () => {
+  const recall = Promise.withResolvers<[]>();
+  const file = Promise.withResolvers<string>();
+  const builder = new LiveContextBriefingBuilder({
+    preconnectBudgetMs: 60_000,
+    ownerCard: {
+      current: () => [{ authority: "generated", text: "Enjoys hiking." }],
+      refresh: async () => "fresh",
+    },
+    recallHindsight: () => recall.promise,
+    personalReference: () => ({
+      briefingRevision: () => file.promise,
+      bind: () =>
+        ({
+          invoke: async () => ({ kind: "untrusted", data: { text: "- Likes summer walks." } }),
+        }) as never,
+    }),
+  });
+  const result = await builder.prepareOwnerBriefing({ sessionId: "kate", personaId: "sky" });
+  expect(result.instructionsBlock).toContain("Enjoys hiking.");
+  expect(result.startupSources).toContain("card");
+  file.resolve("updated");
+  const ready = Promise.withResolvers<string>();
+  for (const task of result.lateBriefs)
+    void task.then((item) => {
+      if (item) ready.resolve(item.brief);
+    });
+  expect(await ready.promise).toContain("summer walks");
+  recall.resolve([]);
+  expect(result.delivery.snapshot().sources.card?.outcome).toBe("fresh");
+});
+
+test("a ready memory releases startup during a slow card refresh", async () => {
+  const request = Promise.withResolvers<void>();
+  const builder = new LiveContextBriefingBuilder({
+    preconnectBudgetMs: 60_000,
+    ownerCard: {
+      current: () => [{ authority: "generated", text: "Likes hiking." }],
+      refresh: () => request.promise,
+    },
+    recallHindsight: async () => [
+      { text: "She is planning a cottage renovation.", domain: "shared" },
+    ],
+  });
+  const result = await builder.prepareOwnerBriefing({ sessionId: "kate", personaId: "marta" });
+  expect(result.instructionsBlock).toContain("cottage renovation");
+  expect(result.instructionsBlock).not.toContain("Likes hiking");
+  request.resolve();
+  expect(
+    (await Promise.all(result.lateBriefs)).some((item) => item?.brief.includes("Likes hiking")),
+  ).toBeTrue();
+});
+
+test("a private dashboard follows only active, allowlisted lists and revalidates completion", async () => {
+  const root = await mkdtemp(join(tmpdir(), "owner-notes-"));
+  try {
+    await mkdir(dirname(join(root, NOW_FOLLOWUP_NOTE_PATH)), { recursive: true });
+    await writeFile(
+      join(root, NOW_FOLLOWUP_NOTE_PATH),
+      "## Focus\n- [ ] Follow [[Places/Cafe|lunch plan]]\n## Open Loops\n- [ ] Return the book\n## Archive\n- Finished task",
+    );
+    await writeFile(join(root, "Home.md"), "> ![[Groceries]]\n> ![[Shopping]]\n![[Private]]");
+    await writeFile(join(root, "Private.md"), "## Need Soon\n- [ ] Secret");
+    await writeFile(
+      join(root, "Shopping.md"),
+      "## Urgent\n- [ ] Lamp\n## Bought / closed\n- [ ] Old lamp",
+    );
+    await writeFile(
+      join(root, "Groceries.md"),
+      "## Need Soon\n- [ ] Milk\n- [x] Tea\n~~~\n- [ ] Hidden\n~~~\n## Whenever\n- [ ] Coffee\n### Meal combinations\n- [ ] Example",
+    );
+    using obsidian = await configureObsidianRead(root, () => {});
+    const builder = new LiveContextBriefingBuilder({ dashboardRead: () => obsidian });
+    const prepare = (personaId: string) =>
+      builder.prepareOwnerBriefing({ sessionId: "one", personaId });
+    expect((await prepare("base")).instructionsBlock).toBeUndefined();
+    const first = await prepare("sky");
+    expect(first.hasUntrustedExternal).toBeTrue();
+    expect(first.startupSources).toContain("errands");
+    expect(first.instructionsBlock).toContain("Follow lunch plan");
+    expect(first.instructionsBlock).toContain("Return the book");
+    expect(first.instructionsBlock).toContain("Lamp");
+    expect(first.instructionsBlock).toContain("Milk");
+    expect(first.instructionsBlock).toContain("Coffee");
+    expect(first.instructionsBlock).not.toMatch(
+      /Old lamp|Tea|Hidden|Example|Secret|Finished task|Places\//,
+    );
+    await writeFile(join(root, "Groceries.md"), "## Need Soon\n- [x] Milk\n- [ ] Juice");
+    const updated = await prepare("marta");
+    expect(updated.instructionsBlock).toContain("Juice");
+    expect(updated.instructionsBlock).not.toContain("Milk");
+    await writeFile(
+      join(root, "Home.md"),
+      "<!-- ![[Groceries]] -->\n~~~\n![[Shopping]]\n~~~\n[[Groceries]]",
+    );
+    expect((await prepare("sky")).instructionsBlock).not.toMatch(/Juice|Lamp/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

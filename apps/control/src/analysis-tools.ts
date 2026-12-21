@@ -312,7 +312,7 @@ const contextArgs = z.strictObject({
 const inspectContextTool = {
   name: "inspect_context_at_turn",
   description:
-    "What was available when an ordinary spoken answer started? Use at most one selector (default selected companion turn, otherwise latest). Compare with now by default. Tools are normal operator bindings, not proof of use. Memory counts retained briefing areas/items; status is latest lookup. Positive task deltas are later deliveries, not evidence for that answer.",
+    "What was available when an ordinary spoken answer started? Use at most one selector (default selected companion turn, otherwise latest). Compare with now by default. Tools are normal operator bindings, not proof of use. Memory counts retained briefing areas/items; status is latest lookup. Ambient timings are milliseconds since briefing preparation. Compare source ready times to successful sends and cardBeforeFirstSpeech. An absent speech marker is unknown. Positive task deltas are later deliveries, not evidence for that answer.",
   inputSchema: contextArgs,
   validateRawArguments: true as const,
 };

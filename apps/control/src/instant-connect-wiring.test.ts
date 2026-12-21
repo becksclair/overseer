@@ -134,6 +134,7 @@ async function connectSession(
     owner: "desktop" | "android";
     clientId?: string;
     resume?: boolean;
+    calendar?: boolean;
     voiceCallId?: string;
   },
 ) {
@@ -143,14 +144,17 @@ async function connectSession(
       ...(options.clientId ? { "x-client-id": options.clientId } : {}),
     },
   } as never);
+  let calendar = false;
   const ready = Promise.withResolvers<number>();
   socket.addEventListener("message", ({ data }) => {
     const message = JSON.parse(String(data)) as {
       type: string;
       connectionEpoch?: number;
       message?: string;
+      callCalendar?: number;
     };
     if (message.type === "session" && typeof message.connectionEpoch === "number") {
+      calendar = message.callCalendar === 1;
       ready.resolve(message.connectionEpoch);
     }
     if (message.type === "error") {
@@ -165,6 +169,10 @@ async function connectSession(
       sessionId: options.sessionId,
       provider: "openai",
       owner: options.owner,
+      ...(options.calendar && {
+        callCalendar: 1,
+        callDevice: { kind: "phone", name: "Test phone", timeZone: "Europe/Madrid" },
+      }),
       ...(options.voiceCallId ? { voiceCallId: options.voiceCallId } : {}),
     }),
   );
@@ -172,10 +180,107 @@ async function connectSession(
   closers.push(async () => {
     socket.close();
   });
-  return { socket, epoch };
+  return { socket, epoch, calendar };
 }
 
 describe("Control daemon Instant Connect wiring", () => {
+  test("negotiated calendar follows only the matching private device call and epoch", async () => {
+    const ledger = new Ledger(":memory:");
+    const delivered: string[] = [];
+    const first = Promise.withResolvers<void>();
+    const resumed = Promise.withResolvers<void>();
+    const runtime = await createOperatorRuntime({
+      port: 0,
+      ledger,
+      operators: fakeOperators(),
+      authenticate: (request) =>
+        request.headers.get("authorization") === "Bearer phone"
+          ? { kind: "device", deviceId: "phone-a" }
+          : false,
+      openAiRealtime: {
+        createCall: async () => ({ providerSessionId: "live_mobile", answerSdp: "v=0\\r\\n" }),
+        closeCall() {},
+        closeAll() {},
+        waitUntilConnected: async () => {},
+        sendFunctionOutput: async () => {},
+        addBackground(input) {
+          if (!input.brief.includes("Device calendar")) return;
+          expect(input.trust).toBe("untrusted");
+          expect(input.volatile).toBeTrue();
+          expect(input.isCurrent?.()).toBeTrue();
+          input.onSent?.();
+          delivered.push(input.brief);
+          if (delivered.length === 1) first.resolve();
+          else resumed.resolve();
+        },
+      },
+    });
+    closers.push(() => runtime.close());
+    const sessionId = "mobile-calendar";
+    const voiceCallId = crypto.randomUUID();
+    const settings = {
+      token: "phone",
+      sessionId,
+      owner: "android" as const,
+      voiceCallId,
+      calendar: true,
+    };
+    const mobile = await connectSession(runtime.port!, settings);
+    expect(mobile.calendar).toBeTrue();
+    const send = (socket: WebSocket, epoch: number, title: string) =>
+      socket.send(
+        JSON.stringify({
+          type: "call.calendar",
+          sessionId,
+          connectionEpoch: epoch,
+          events: [
+            {
+              title,
+              allDay: false,
+              start: new Date().toISOString(),
+              endExclusive: new Date(Date.now() + 3600_000).toISOString(),
+            },
+          ],
+        }),
+      );
+    send(mobile.socket, mobile.epoch + 1, "Wrong epoch");
+    send(mobile.socket, mobile.epoch, "Lunch with a friend");
+    send(mobile.socket, mobile.epoch, "Replayed");
+    const result = await fetch("http://127.0.0.1:" + runtime.port + "/v1/openai/calls", {
+      method: "POST",
+      headers: { authorization: "Bearer phone", "content-type": "application/json" },
+      body: JSON.stringify({
+        sessionId,
+        connectionEpoch: mobile.epoch,
+        voiceCallId,
+        sdp: "v=0\\r\\n",
+      }),
+    });
+    expect(result.status).toBe(200);
+    await result.body?.cancel();
+    await first.promise;
+    expect(delivered[0]).toContain("Lunch with a friend");
+    const next = await connectSession(runtime.port!, { ...settings, resume: true });
+    expect(next.calendar).toBeTrue();
+    send(next.socket, mobile.epoch, "Replaced connection");
+    send(next.socket, next.epoch, "Changed plan");
+    await resumed.promise;
+    expect(delivered).toHaveLength(2);
+    expect(delivered[1]).toContain("Changed plan");
+    const disabled = await connectSession(runtime.port!, {
+      ...settings,
+      calendar: false,
+      resume: true,
+    });
+    expect(disabled.calendar).toBeFalse();
+    const noCall = await connectSession(runtime.port!, {
+      ...settings,
+      sessionId: "control-only",
+      voiceCallId: undefined,
+    });
+    expect(noCall.calendar).toBeFalse();
+  });
+
   for (const mode of [
     "direct",
     "replacement",
