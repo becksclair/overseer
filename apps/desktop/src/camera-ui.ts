@@ -90,9 +90,15 @@ export function bindCamera(elements: CameraElements): BoundCameraController {
   const source = document.querySelector<HTMLSelectElement>("#camera-source")!;
   const ports: CameraPorts = {
     checkAvailable: () => window.overseer.camera.available(),
-    requestAccess: () => window.overseer.camera.access(source.value === "shared"),
+    requestAccess: (cameraId) => {
+      const choice = source.value;
+      return window.overseer.camera.access(
+        choice === "auto" || choice === "shared" ? choice : "device",
+        cameraId,
+      );
+    },
     async openSource(access) {
-      if (source.value === "shared") {
+      if (access.shared) {
         const read = access.synthetic
           ? (window as SyntheticCameraWindow).overseerSyntheticSharedView
           : window.overseer.camera.sharedView;
@@ -131,11 +137,11 @@ export function bindCamera(elements: CameraElements): BoundCameraController {
         },
       } satisfies CameraSource;
     },
-    begin: (cameraId, sessionIdentity) =>
+    begin: (cameraId, sessionIdentity, shared) =>
       window.overseer.camera.begin({
         cameraId,
         ...sessionIdentity,
-        shared: source.value === "shared",
+        shared,
       }),
     sendFrame: (cameraId, frame) => window.overseer.camera.frame({ cameraId, ...frame }),
     end: (cameraId) => window.overseer.camera.end(cameraId),
@@ -169,9 +175,9 @@ export function bindCamera(elements: CameraElements): BoundCameraController {
     panel.hidden = view.state === "off";
     title.textContent =
       view.state === "on"
-        ? source.value === "shared"
+        ? view.shared
           ? "Camera on · Cam Kontrol"
-          : "Camera on"
+          : "Camera on · Default camera"
         : "Starting camera…";
     panel.dataset.state = view.state;
     // The preview shows exactly what is being sent, and is cleared whenever the camera is off.
@@ -200,7 +206,7 @@ export function bindCamera(elements: CameraElements): BoundCameraController {
   return {
     ...controller,
     refreshOwnerProfile() {
-      if (!activeRun) return;
+      if (!activeRun || controller.view().shared) return;
       identity.start({
         cameraId: activeRun.cameraId,
         video: preview,

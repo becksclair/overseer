@@ -132,8 +132,9 @@ interface Window {
     camera: {
       available(): Promise<boolean>;
       access(
-        shared?: boolean,
-      ): Promise<{ granted: true; synthetic?: boolean } | { granted: false; reason: string }>;
+        source?: import("./camera-access.ts").CameraPreference,
+        cameraId?: string,
+      ): Promise<import("./camera-access.ts").CameraAccess>;
       begin(input: {
         shared: boolean;
         cameraId: string;

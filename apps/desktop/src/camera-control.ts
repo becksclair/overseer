@@ -26,8 +26,9 @@ export type CameraStopReason =
   | "connection-lost"
   | "start-failed";
 
-/** How long the daemon may go without accepting a frame before the camera is turned off. */
+/** Maximum silence from the camera or daemon before the camera is turned off. */
 export const CAMERA_SILENCE_LIMIT_MS = 5_000;
+const MOTION_CHECK_INTERVAL_MS = 1_000;
 
 export interface CameraIdentity {
   sessionId: string;
@@ -50,19 +51,26 @@ export type CameraFrameOutcome = "accepted" | "refused" | "failed" | "ended";
 
 /** The open camera. `stop` releases every track and may be called any number of times. */
 export interface CameraSource {
-  start(handlers: { cameraId?: string; onFrame(frame: CameraFrame): void; onEnded(): void }): void;
+  start(handlers: {
+    cameraId?: string;
+    onFrame(frame: CameraFrame): void;
+    /** A decoded preview during motion, without a sample for analysis. */
+    onMovingFrame(atMs: number): void;
+    onEnded(): void;
+  }): void;
   stop(): void;
 }
 
 export interface CameraPorts {
   /** Whether the daemon offers the camera. A failed request counts as no. */
   checkAvailable(): Promise<boolean>;
-  requestAccess(): Promise<CameraAccess>;
+  requestAccess(cameraId: string): Promise<CameraAccess>;
   /** Opens the camera, or throws an error whose message is fit to show. */
   openSource(access: Extract<CameraAccess, { granted: true }>): Promise<CameraSource>;
   begin(
     cameraId: string,
     identity: CameraIdentity,
+    shared: boolean,
   ): Promise<{ ok: true } | { ok: false; reason: string }>;
   sendFrame(cameraId: string, frame: CameraFrame): Promise<CameraFrameOutcome>;
   end(cameraId: string): Promise<void>;
@@ -77,6 +85,7 @@ export interface CameraView {
   enabled: boolean;
   state: "off" | "starting" | "on";
   pressed: boolean;
+  shared: boolean;
   label: string;
   /** Why the camera is off, when the person might not expect it. */
   notice: string | undefined;
@@ -98,9 +107,11 @@ interface Run {
   stopped: boolean;
   cameraId?: string;
   source?: CameraSource;
+  shared?: boolean;
   waiting?: CameraFrame;
   sending: boolean;
   watchdog?: unknown;
+  motionCheck?: { nextMs: number; pending?: boolean };
 }
 
 const sameIdentity = (left: CameraIdentity | undefined, right: CameraIdentity | undefined) =>
@@ -149,6 +160,7 @@ export function createCameraController(ports: CameraPorts, onView: (view: Camera
       enabled: visible && (phase !== "off" || ready()),
       state: phase,
       pressed: phase === "on",
+      shared: current?.shared === true,
       label,
       notice,
       announcement,
@@ -163,11 +175,24 @@ export function createCameraController(ports: CameraPorts, onView: (view: Camera
     }, CAMERA_SILENCE_LIMIT_MS);
   };
 
+  // A long pan intentionally has no uploads. Require both fresh preview frames and a
+  // reachable daemon during that gap. Never let a probe hide a stuck or failed upload.
+  const checkMotion = async (run: Run, atMs: number) => {
+    const check = run.motionCheck;
+    if (run.stopped || !check || check.pending || atMs < check.nextMs) return;
+    check.pending = true;
+    check.nextMs = atMs + MOTION_CHECK_INTERVAL_MS;
+    const available = await ports.checkAvailable().catch(() => false);
+    check.pending = false;
+    if (available && !run.stopped && run.motionCheck === check) armWatchdog(run);
+  };
+
   const pump = async (run: Run) => {
     while (!run.stopped && !run.sending && run.waiting && run.cameraId) {
       const frame = run.waiting;
       run.waiting = undefined;
       run.sending = true;
+      run.motionCheck = undefined;
       let outcome: CameraFrameOutcome;
       try {
         outcome = await ports.sendFrame(run.cameraId, frame);
@@ -176,8 +201,10 @@ export function createCameraController(ports: CameraPorts, onView: (view: Camera
       }
       run.sending = false;
       if (run.stopped) return;
-      if (outcome === "accepted") armWatchdog(run);
-      else if (outcome === "refused") return void stop("refused");
+      if (outcome === "accepted") {
+        if (run.shared) run.motionCheck = { nextMs: frame.atMs + MOTION_CHECK_INTERVAL_MS };
+        armWatchdog(run);
+      } else if (outcome === "refused") return void stop("refused");
       else if (outcome === "ended") return void stop("connection-changed");
     }
   };
@@ -213,16 +240,17 @@ export function createCameraController(ports: CameraPorts, onView: (view: Camera
     announcement = "Starting camera";
     render();
     try {
-      const access = await ports.requestAccess();
+      const cameraId = ports.newId();
+      const access = await ports.requestAccess(cameraId);
       if (run.stopped) return;
       if (!access.granted) return void stop("start-failed", access.reason);
       const source = await ports.openSource(access);
       // A late answer after the call ended must not leave the camera running.
       if (run.stopped) return void source.stop();
       run.source = source;
-      const cameraId = ports.newId();
+      run.shared = access.shared === true;
       run.cameraId = cameraId;
-      const begun = await ports.begin(cameraId, identity);
+      const begun = await ports.begin(cameraId, identity, run.shared);
       if (run.stopped) return;
       if (!begun.ok) {
         // The daemon never took the session, so there is nothing to delete.
@@ -231,10 +259,12 @@ export function createCameraController(ports: CameraPorts, onView: (view: Camera
       }
       phase = "on";
       announcement = "Camera on";
+      if (run.shared) run.motionCheck = { nextMs: MOTION_CHECK_INTERVAL_MS };
       armWatchdog(run);
       render();
       source.start({
         cameraId,
+        onMovingFrame: (atMs) => void checkMotion(run, atMs),
         onFrame: (frame) => {
           if (run.stopped) return;
           // Only the newest waiting frame is kept.

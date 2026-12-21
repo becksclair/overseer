@@ -96,7 +96,10 @@ if (regionOverlay) {
     },
     camera: {
       available: () => ipcRenderer.invoke("camera-available"),
-      access: (shared = false) => ipcRenderer.invoke("camera-access", shared),
+      access: (
+        source: import("./camera-access.ts").CameraPreference = "device",
+        cameraId?: string,
+      ) => ipcRenderer.invoke("camera-access", source, cameraId),
       begin: (input: {
         shared: boolean;
         cameraId: string;

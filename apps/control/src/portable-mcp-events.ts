@@ -407,7 +407,7 @@ export async function sniffEventsCapabilityFromHttpResponse(
  * 3. Enforce per-request deadlines and disable redirects.
  */
 export function createMcpEventsFetch(options: {
-  baseFetch: typeof fetch;
+  baseFetch: FetchLike;
   timeoutMs: number;
   eventRpcMaxTimeoutMs?: number;
   onEventsCapability: (supported: boolean) => void;

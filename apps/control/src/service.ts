@@ -2583,7 +2583,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
         if (!camera.isOn(sessionId) && !options.canStartCamera?.(sessionId, expectedOwner))
           return errorResponse("unavailable", "The camera needs a voice call", 503);
         const moveId = Number(request.headers.get("x-camera-move") ?? NaN);
+        const share = expectedOwner === "desktop" ? request.headers.get("x-camera-share") : null;
         const taken = camera.frame({
+          ...(share && /^[a-f0-9-]{36}$/i.test(share) && Number.isSafeInteger(moveId) && moveId >= 0
+            ? { nativeShare: share }
+            : {}),
           ...(Number.isSafeInteger(moveId) && moveId >= 0 ? { moveId } : {}),
           sessionId,
           connectionEpoch: epoch,

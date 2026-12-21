@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import { SessionFlightRecorder } from "./analysis-flight-recorder.ts";
 import { Ledger } from "./ledger.ts";
-import { createPluginSubagentRuntime } from "./plugin-subagent-runtime.ts";
+import { bindCameraCommand, createPluginSubagentRuntime } from "./plugin-subagent-runtime.ts";
 import { onePasswordToolNames } from "./onepassword-secrets.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import { PortableMcpPool } from "./portable-mcp-pool.ts";
@@ -765,3 +765,19 @@ test("PluginSubagentRuntime preloads spawn skill hints on turn 0 and selectively
     rmSync(root, { recursive: true, force: true });
   }
 }, 20_000);
+
+test("live steering pins the video's native session, even if the worker supplies another", () => {
+  for (const tool of ["camera_nudge", "camera_look_at", "camera_inspect"]) {
+    const args = { action: "begin", session: "unrelated" };
+    expect(bindCameraCommand(tool, args, { share: "live" })).toEqual({
+      action: "begin",
+      session: "live",
+    });
+    expect(() => bindCameraCommand(tool, args, {})).toThrow("not showing Cam Kontrol");
+    expect(bindCameraCommand(tool, args)).toEqual(args);
+  }
+  const restore = { action: "restore", inspection: "original" };
+  expect(bindCameraCommand("camera_inspect", restore, {})).toEqual(restore);
+  for (const name of ["camera_stop", "camera_privacy", "camera_status"])
+    expect(bindCameraCommand(name, {}, {})).toEqual({});
+});

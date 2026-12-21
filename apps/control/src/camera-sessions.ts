@@ -286,6 +286,7 @@ export interface CameraUpload {
   height: number;
   jpeg: Uint8Array;
   moveId?: number;
+  nativeShare?: string;
   luma: { width: number; height: number; data: Uint8Array };
   /** Optional mobile spatial pose. Stays in memory only; never logged or persisted. */
   pose?: FramePose;
@@ -348,6 +349,7 @@ export interface CameraSessionsOptions {
 }
 
 interface Camera {
+  nativeShare?: string;
   sessionId: string;
   connectionEpoch: number;
   cameraId: string;
@@ -568,6 +570,7 @@ export class CameraSessions {
       camera = undefined;
     }
     camera ??= this.#start(upload);
+    if (camera.nativeShare !== upload.nativeShare) return false;
 
     const arrivedAt = this.#now();
     camera.lastArrivedAt = arrivedAt;
@@ -1526,6 +1529,10 @@ export class CameraSessions {
     );
   }
 
+  nativeShare(sessionId: string): string | undefined {
+    return this.#cameras.get(sessionId)?.nativeShare;
+  }
+
   /** Latest in-memory mobile pose for this session, if the active camera sends pose telemetry. */
   latestPose(sessionId: string): FramePose | undefined {
     return this.#cameras.get(sessionId)?.latestPose;
@@ -2070,6 +2077,7 @@ export class CameraSessions {
       sessionId: upload.sessionId,
       connectionEpoch: upload.connectionEpoch,
       cameraId: upload.cameraId,
+      nativeShare: upload.nativeShare,
       buffer: new FrameBuffer(this.#options.frameBufferOptions),
       changeFilter: createChangeFilter(),
       clock,

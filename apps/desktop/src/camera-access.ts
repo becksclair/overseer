@@ -1,5 +1,7 @@
+export type CameraPreference = "auto" | "device" | "shared";
+
 export type CameraAccess =
-  | { granted: true; synthetic?: boolean }
+  | { granted: true; synthetic?: boolean; shared?: true }
   | { granted: false; reason: string };
 
 /** The parts of Electron's systemPreferences used for macOS camera permission. */
@@ -22,11 +24,27 @@ export async function resolveCameraAccess(options: {
   platform: NodeJS.Platform;
   preferences: CameraAccessPreferences;
   synthetic: boolean;
-  shared?: boolean;
+  source?: CameraPreference;
+  /** Only supplied for calls on this computer's daemon. Never used for enrollment. */
+  prepareShared?: () => Promise<boolean>;
 }): Promise<CameraAccess> {
   const { platform, preferences, synthetic } = options;
+  if (options.source === "shared")
+    return synthetic
+      ? { granted: true, shared: true, synthetic: true }
+      : { granted: true, shared: true };
   if (synthetic) return { granted: true, synthetic: true };
-  if (options.shared || platform !== "darwin") return { granted: true };
+  if (options.source === "auto" && options.prepareShared) {
+    try {
+      if (await options.prepareShared()) return { granted: true, shared: true };
+    } catch {
+      return {
+        granted: false,
+        reason: "Could not check Cam Kontrol. Retry or select a camera source in Settings.",
+      };
+    }
+  }
+  if (platform !== "darwin") return { granted: true };
   const status = preferences.getMediaAccessStatus("camera");
   if (status === "granted") return { granted: true };
   if (status === "not-determined" && (await preferences.askForMediaAccess("camera")))

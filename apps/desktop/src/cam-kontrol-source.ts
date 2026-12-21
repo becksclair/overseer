@@ -1,6 +1,9 @@
 import { toLuma } from "./camera-capture.ts";
 import type { CameraSource } from "./camera-control.ts";
 
+const PREVIEW_PERIOD_MS = 1000 / 24;
+const SAMPLE_PERIOD_MS = 1000 / 4;
+
 export function camKontrolSource(
   preview: HTMLVideoElement,
   read: Window["overseer"]["camera"]["sharedView"],
@@ -15,11 +18,14 @@ export function camKontrolSource(
   let timer: ReturnType<typeof setTimeout> | undefined;
   let stopped = false;
   return {
-    start({ cameraId, onFrame, onEnded }) {
+    start({ cameraId, onFrame, onMovingFrame, onEnded }) {
       if (!cameraId) return onEnded();
       let published = false;
+      let lastSample = -Infinity;
+      let sampledMove: number | undefined;
       const start = performance.now();
       async function tick(id: string) {
+        const beforeRead = performance.now();
         try {
           const image = await read(id);
           if (stopped) return;
@@ -30,8 +36,8 @@ export function camKontrolSource(
               if (stopped) return;
               const { width, height } = bitmap;
               if (width > 4096 || height > 4096) return onEnded();
-              canvas.width = width;
-              canvas.height = height;
+              if (canvas.width !== width) canvas.width = width;
+              if (canvas.height !== height) canvas.height = height;
               surface!.drawImage(bitmap, 0, 0);
               // Attaching the preview switches WebRTC away from an active screen share.
               if (!published) {
@@ -40,29 +46,40 @@ export function camKontrolSource(
                 void preview.play().catch(() => {});
               }
               track.requestFrame();
-              small.width = 160;
-              small.height = Math.max(1, Math.round((height * 160) / width));
-              scaled!.drawImage(bitmap, 0, 0, small.width, small.height);
-              const luma = toLuma(
-                scaled!.getImageData(0, 0, small.width, small.height).data,
-                small.width,
-                small.height,
-              );
-              onFrame({
-                width,
-                height,
-                atMs: performance.now() - start,
-                jpeg: image.jpeg,
-                luma: luma.data,
-                lumaWidth: luma.width,
-                lumaHeight: luma.height,
-                moveId: image.moveId,
-              });
+              const now = performance.now();
+              if (image.moving) {
+                onMovingFrame(now - start);
+              } else if (image.moveId !== sampledMove || now - lastSample >= SAMPLE_PERIOD_MS) {
+                sampledMove = image.moveId;
+                lastSample = now;
+                const scaledHeight = Math.max(1, Math.round((height * 160) / width));
+                if (small.width !== 160) small.width = 160;
+                if (small.height !== scaledHeight) small.height = scaledHeight;
+                scaled!.drawImage(bitmap, 0, 0, small.width, small.height);
+                const luma = toLuma(
+                  scaled!.getImageData(0, 0, small.width, small.height).data,
+                  small.width,
+                  small.height,
+                );
+                onFrame({
+                  width,
+                  height,
+                  atMs: now - start,
+                  jpeg: image.jpeg,
+                  luma: luma.data,
+                  lumaWidth: luma.width,
+                  lumaHeight: luma.height,
+                  moveId: image.moveId,
+                });
+              }
             } finally {
               bitmap.close();
             }
           }
-          if (!stopped) timer = setTimeout(() => void tick(id), 250);
+          if (!stopped) {
+            const remaining = PREVIEW_PERIOD_MS - (performance.now() - beforeRead);
+            timer = setTimeout(() => void tick(id), Math.max(0, remaining));
+          }
         } catch {
           if (!stopped) onEnded();
         }
