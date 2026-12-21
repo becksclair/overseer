@@ -294,6 +294,7 @@ export class ConnectorEventManager {
   readonly #protectSecret?: (secret: string) => void;
   readonly #reconcileIntervalMs: number;
   readonly #renewalLeadMs: number;
+  readonly #schedule: ReturnType<ConnectorEventStore["reconciliationSchedule"]>;
   readonly #now: () => number;
   readonly #onError?: (error: unknown) => void;
 
@@ -332,6 +333,9 @@ export class ConnectorEventManager {
       options.reconcileIntervalMs ?? DEFAULT_RECONCILE_INTERVAL_MS,
     );
     this.#renewalLeadMs = Math.max(0, options.renewalLeadMs ?? DEFAULT_RENEWAL_LEAD_MS);
+    this.#schedule = this.#store.reconciliationSchedule(this.#eventsOrigin, (refresh, ttl) =>
+      this.#renewalAt(refresh, ttl),
+    );
     this.#now = options.now ?? Date.now;
     this.#onError = options.onError;
   }
@@ -1308,10 +1312,17 @@ export class ConnectorEventManager {
     }
   }
 
+  #renewalAt(refresh: number, ttl: number) {
+    return refresh - Math.min(this.#renewalLeadMs, Math.floor(ttl * 0.35));
+  }
+
   async #runReconcile(): Promise<void> {
     if (this.#closed || this.#backgroundAbort.signal.aborted) return;
 
-    this.#store.clearExpiredPreviousSecrets(this.#now());
+    const now = this.#now();
+    const schedule = this.#schedule();
+    if (schedule.cleanup <= now) this.#store.clearExpiredPreviousSecrets(now);
+    if (schedule.reconcile > now) return;
 
     let changed = false;
 
@@ -1364,9 +1375,9 @@ export class ConnectorEventManager {
         continue;
       }
 
-      const dynamicLeadMs = Math.min(this.#renewalLeadMs, Math.floor(sub.ttlMs * 0.35));
       const due =
-        sub.refreshBeforeMs === null || sub.refreshBeforeMs <= this.#now() + dynamicLeadMs;
+        sub.refreshBeforeMs === null ||
+        this.#renewalAt(sub.refreshBeforeMs, sub.ttlMs) <= this.#now();
       if (!due || this.#isBackedOff(sub.id)) continue;
 
       if (await this.#renewSubscription(sub.id)) changed = true;

@@ -33,6 +33,7 @@ import {
   type SpeakerAttributedFact,
 } from "@overseer/protocol";
 import { z } from "zod";
+import { ledgerHint } from "./ledger-hint.ts";
 import type { OutboundCallOutcome } from "./outbound-errand.ts";
 import { migratePhoneAuthThrottle } from "./phone-auth-throttle.ts";
 import { normalizeE164PhoneNumber } from "./phone-trust-gate.ts";
@@ -619,12 +620,39 @@ export class PhoneErrandStore {
     });
   }
   readonly #database: Database;
+  readonly #schedule: () => { expiry: string | null; work: string | null };
 
   constructor(database: Database, options?: { ensureSchema?: boolean }) {
     this.#database = database;
+    this.#schedule = ledgerHint(database, () =>
+      database
+        .query<{ expiry: string | null; work: string | null }, []>(`
+          SELECT
+            (SELECT min(due) FROM (
+              SELECT min(expires_at) AS due FROM phone_inbox_items
+              UNION ALL SELECT '' WHERE EXISTS (SELECT 1 FROM phone_inbox_items WHERE state = 'expired')
+              UNION ALL SELECT min(expires_at) FROM phone_decision_cards WHERE state = 'pending'
+            )) AS expiry,
+            (SELECT min(due) FROM (
+              SELECT min(callback_expected_until) AS due FROM phone_errands WHERE state = 'awaiting_venue_callback'
+              UNION ALL SELECT min(next_retry_at) FROM phone_errands WHERE state = 'scheduled_retry'
+              UNION ALL SELECT '' WHERE EXISTS (
+                SELECT 1 FROM phone_errand_attempts WHERE phone_session_id IS NOT NULL
+                  AND wrapup_completed = 0 AND pending_outcome_json IS NOT NULL
+              )
+            )) AS work
+        `)
+        .get()!,
+    );
     if (options?.ensureSchema) {
       migrateSkyPhoneErrands(database);
     }
+  }
+
+  /** Empty timestamps mean immediate work. Compare the canonical UTC deadlines on every wake. */
+  scheduledWorkDue(nowIso: string) {
+    const { expiry, work } = this.#schedule();
+    return { purge: expiry !== null && expiry <= nowIso, process: work !== null && work <= nowIso };
   }
 
   /** Creates an isolated in-memory store with schema v68 migrated (for unit tests). */

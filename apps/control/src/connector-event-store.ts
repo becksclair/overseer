@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
+import { ledgerHint } from "./ledger-hint.ts";
 import { canonicalJson } from "./portable-mcp-target.ts";
 
 export type ConnectorEventHydrationMode = "pointer_only" | "read_only_summary";
@@ -294,6 +295,41 @@ export class ConnectorEventStore {
 
   constructor(database: Database) {
     this.#database = database;
+  }
+
+  /** Keep only deadlines, never the secret-bearing subscriptions or their callback URLs. */
+  reconciliationSchedule(
+    origin: string | undefined,
+    renewalAt: (refresh: number, ttl: number) => number,
+  ) {
+    return ledgerHint(this.#database, () => {
+      let cleanup = Infinity;
+      let reconcile = Infinity;
+      const subscriptions = this.#database
+        .query<
+          Pick<
+            SubscriptionRow,
+            "previous_secret_until_ms" | "state" | "callback_url" | "refresh_before_ms" | "ttl_ms"
+          >,
+          []
+        >(
+          `SELECT previous_secret_until_ms, state, callback_url, refresh_before_ms, ttl_ms
+           FROM connector_event_subscriptions`,
+        )
+        .all();
+      for (const sub of subscriptions) {
+        cleanup = Math.min(cleanup, sub.previous_secret_until_ms ?? Infinity);
+        if (sub.state === "revoking") reconcile = -Infinity;
+        if (sub.state !== "active" && sub.state !== "degraded") continue;
+        if (
+          sub.refresh_before_ms === null ||
+          (origin && URL.parse(sub.callback_url)?.origin !== origin)
+        )
+          reconcile = -Infinity;
+        else reconcile = Math.min(reconcile, renewalAt(sub.refresh_before_ms, sub.ttl_ms));
+      }
+      return { cleanup, reconcile };
+    });
   }
 
   #transaction<T>(operation: () => T): T {

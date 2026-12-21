@@ -7969,31 +7969,27 @@ export class Ledger {
   }
 
   acknowledge(clientId: string, sessionId: string, throughSequence: number): number {
-    const session = this.session(sessionId);
-    if (
-      !Number.isInteger(throughSequence) ||
-      throughSequence < 0 ||
-      throughSequence > session.last_event_sequence
-    ) {
-      throw new Error(`Invalid acknowledgement ${throughSequence}`);
+    if (Number.isSafeInteger(throughSequence) && throughSequence >= 0) {
+      const advanced = this.database
+        .query<{ through_sequence: number }, [string, number, string, string, number]>(`
+          INSERT INTO client_cursors (client_id, session_id, through_sequence, updated_at)
+          SELECT ?, session_id, ?, ? FROM sessions WHERE session_id = ? AND last_event_sequence >= ?
+          ON CONFLICT(client_id, session_id) DO UPDATE SET
+            through_sequence = excluded.through_sequence, updated_at = excluded.updated_at
+          WHERE excluded.through_sequence > client_cursors.through_sequence
+          RETURNING through_sequence
+        `)
+        .get(clientId, throughSequence, new Date().toISOString(), sessionId, throughSequence);
+      if (advanced) return advanced.through_sequence;
+      const current = this.database
+        .query<{ through_sequence: number }, [string, string]>(
+          "SELECT through_sequence FROM client_cursors WHERE client_id = ? AND session_id = ?",
+        )
+        .get(clientId, sessionId);
+      if (current && current.through_sequence >= throughSequence) return current.through_sequence;
     }
-    const now = new Date().toISOString();
-    this.database
-      .query(`
-      INSERT INTO client_cursors (client_id, session_id, through_sequence, updated_at)
-      VALUES (?, ?, ?, ?)
-      ON CONFLICT(client_id, session_id) DO UPDATE SET
-        through_sequence = MAX(client_cursors.through_sequence, excluded.through_sequence),
-        updated_at = excluded.updated_at
-    `)
-      .run(clientId, sessionId, throughSequence, now);
-    return (
-      this.database
-        .query<{ through_sequence: number }, [string, string]>(`
-      SELECT through_sequence FROM client_cursors WHERE client_id = ? AND session_id = ?
-    `)
-        .get(clientId, sessionId)?.through_sequence ?? 0
-    );
+    this.session(sessionId); // Preserve the unknown/deleted session errors.
+    throw new Error(`Invalid acknowledgement ${throughSequence}`);
   }
 
   private assertClientDeliveryFence(

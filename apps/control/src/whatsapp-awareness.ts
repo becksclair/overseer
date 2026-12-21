@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import { PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS } from "@overseer/protocol";
 import type { Ledger } from "./ledger.ts";
+import { ledgerHint } from "./ledger-hint.ts";
 
 export const whatsappServer = { plugin: "whatsapp-mcp", server: "whatsapp" };
 export type WhatsAppRead = (
@@ -373,15 +374,12 @@ export function startWhatsAppSubscriptions(
     pending.delete(row.event_name);
   const controller = new AbortController();
   const { signal } = controller;
+  const installed = ledgerHint(ledger.database, () =>
+    Boolean(ledger.plugins.getInstallation(whatsappServer.plugin)?.enabled),
+  );
   let running = false;
   async function seed() {
-    if (
-      running ||
-      !pending.size ||
-      signal.aborted ||
-      !ledger.plugins.getInstallation(whatsappServer.plugin)?.enabled
-    )
-      return;
+    if (running || !pending.size || signal.aborted || !installed()) return;
     running = true;
     try {
       for (const eventName of pending) {
