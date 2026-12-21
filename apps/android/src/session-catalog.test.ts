@@ -15,6 +15,7 @@ import {
   globalDeleteAllDecision,
   loadMoreVisible,
   resetSessionCatalog,
+  resumeCandidate,
   sessionCatalogLoadMoreIsCurrent,
   sessionCatalogLookupIsCurrent,
   sessionCatalogRefreshIsCurrent,
@@ -259,4 +260,12 @@ describe("Android session catalog state", () => {
     expect(notFound).toEqual({ code: "HTTP_404" });
     expect(committedNotFound).toBeFalse();
   });
+});
+
+test("Resume last skips quarantined selections and fallback rows", () => {
+  const archived = item("legacy", { quarantineReason: "by outstanding operator work" });
+  const active = item("active");
+  expect(resumeCandidate([archived, active], archived)).toBe(active);
+  expect(resumeCandidate([archived])).toBeUndefined();
+  expect(resumeCandidate([active], archived)).toBe(active);
 });

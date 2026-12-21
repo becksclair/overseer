@@ -962,10 +962,16 @@ public class SecureCredentialPlugin extends Plugin {
         readCatalog(call, "/v1/sessions/" + encodePathComponent(sessionId) + "?view=library");
     }
 
+    static Long historyCursor(PluginCall call) {
+        Object value = call.getData().opt("beforeSequence");
+        if (value == null) return null;
+        return value instanceof Integer || value instanceof Long ? ((Number) value).longValue() : -1L;
+    }
+
     @PluginMethod
     public void getSessionMessages(PluginCall call) {
         String id = call.getString("sessionId");
-        Long before = call.getLong("beforeSequence");
+        Long before = historyCursor(call);
         if (id == null || id.isBlank() || (before != null && before < 1)) {
             call.reject("Invalid chat history request", "INVALID_ARGUMENT");
             return;

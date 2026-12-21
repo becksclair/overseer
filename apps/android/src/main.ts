@@ -75,6 +75,7 @@ import {
   createSessionCatalogRequestFence,
   globalDeleteAllDecision,
   libraryRowText,
+  resumeCandidate,
   loadMoreVisible,
   resetSessionCatalog,
   SESSION_CATALOG_PAGE_LIMIT,
@@ -1579,7 +1580,7 @@ function retryableDeletion(item: SessionCatalogItem | undefined) {
 function lastResumableThread() {
   const selected =
     catalog.find((item) => item.sessionId === selectedSessionId) ?? selectedCatalogRecord;
-  return selected && !selected.deletion ? selected : catalog.find((item) => !item.deletion);
+  return resumeCandidate(catalog, selected);
 }
 
 function renderCatalog() {
