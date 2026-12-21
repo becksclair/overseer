@@ -1808,6 +1808,7 @@ describe("brain tools", () => {
       [batch[0]!.itemId, args.overseer_review],
     ]);
 
+    seen.length = 0;
     const mixed = "Check Valencia weather. Private rehearsal notes is my note title.";
     fixture.callToolFor(mixed, "lookup", {
       query: "Private rehearsal notes",
@@ -1816,9 +1817,9 @@ describe("brain tools", () => {
     });
     await operator.dispatch(modelPrompt("mixed", mixed), { tools });
     expect(
-      (await untilTerminal(events))
-        .filter((e) => e.kind === "progress")
-        .flatMap((e) => [e.activity, e.review]),
+      (await untilTerminal(events)).flatMap((e) =>
+        e.kind === "progress" ? [e.activity, e.review] : [],
+      ),
     ).toEqual([undefined, undefined]);
   });
 
