@@ -987,3 +987,45 @@ test("a minimum blocks an impossible quote and cannot be skipped when requested"
   expect(tooFew.notes).not.toContain("44 €");
   expect(extract("Son 22 euros por persona.", request).classification).toBe("partial");
 });
+
+test("pickup replies can be short, numeric or introduced by a noun", () => {
+  const goal = "Averigua la hora de recogida de la bici hoy.";
+  for (const window of [
+    "entre las cuatro y las seis",
+    "entre las 4 y las 6",
+    "entre las 16:30 y las 18:15",
+  ]) {
+    for (const prefix of ["", "La recogida es "]) {
+      expect(extract(prefix + window + ".", goal).etaOrTime).toBe(window);
+    }
+  }
+  for (const text of [
+    "Entre las 4 y las 6 estamos cerrados.",
+    "Entre las 4 y las 6 te llamamos.",
+    "Entre las 4 y las 6:90.",
+  ]) {
+    expect(extract(text, goal).etaOrTime).toBeUndefined();
+  }
+});
+
+test("currency from the requested dish cannot price a different dish", () => {
+  const goal = "Pregunta cuánto cuesta una paella de marisco para dos.";
+  const price = (reply: string) =>
+    extractSpeakerAttributedOutcome(
+      [
+        turn("UserTurnFinal", "La de marisco son 22 euros por persona."),
+        turn("UserTurnFinal", reply),
+      ],
+      true,
+      { ...baseContext, goal },
+    ).price;
+  for (const reply of [
+    "La valenciana son 16,50 por persona.",
+    "El menú cuesta 16,50 por persona.",
+    "La de pollo son 16,50 por persona.",
+    "16,50 por persona para la de pollo.",
+  ]) {
+    expect(price(reply)).toBe("22 euros por persona");
+  }
+  expect(price("Perdona, la de marisco son 24,50 por persona.")).toBe("24,50 euros por persona");
+});

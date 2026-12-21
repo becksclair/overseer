@@ -804,3 +804,62 @@ test("v69 inbox migration preserves reviewed cards and accepts WhatsApp", () => 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("upgrade assigns legacy briefs to their original conversation, including pending retries", () => {
+  const dir = mkdtempSync(join(tmpdir(), "overseer-errand-origin-"));
+  const path = join(dir, "ledger.sqlite");
+  try {
+    const old = new Ledger(path);
+    try {
+      old.startSessionConnection("owner", "openai", "desktop");
+      old.database.exec(`
+        UPDATE operator_thread_bindings SET created_at = '${T0}', status = 'superseded' WHERE voice_session_id = 'owner';
+        INSERT INTO operator_thread_bindings (voice_session_id, thread_generation, context_epoch, status, created_at, updated_at, driver)
+        VALUES ('owner', 2, 2, 'active', '${T2}', '${T2}', 'brain');
+        PRAGMA user_version=73;
+      `);
+      for (const [errandId, createdAt] of [
+        ["prior", T1],
+        ["current", T2],
+        ["explicit", T2],
+      ] as const) {
+        old.phoneErrands.createErrand({
+          errandId,
+          createdAt,
+          originatingSessionId: "owner",
+          venueName: "Taller Norte",
+          normalizedPhone: "+34900111222",
+          goal: "Check pickup",
+          state: "scheduled_retry",
+          nextRetryAt: T2,
+          brief: {
+            goal: "Check pickup",
+            venueName: "Taller Norte",
+            phoneNumber: "+34900111222",
+            targetLanguage: "es-ES",
+            personaId: "marta-public",
+            personaDisplayName: "Marta",
+            orderOrDetails: "Check pickup",
+            officialBusiness: false,
+            clientNameForExternalParty: "Marta",
+            ...(errandId === "explicit" ? { originatingGeneration: 1 } : {}),
+          },
+        });
+      }
+    } finally {
+      old.close();
+    }
+    const ledger = new Ledger(path);
+    try {
+      expect(ledger.phoneErrands.listWorkItems("owner", 2).map((row) => row.errandId)).toEqual([
+        "current",
+      ]);
+      expect(ledger.phoneErrands.getErrand("prior")?.brief?.originatingGeneration).toBe(1);
+      expect(ledger.phoneErrands.getErrand("current")?.brief?.originatingGeneration).toBe(2);
+    } finally {
+      ledger.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

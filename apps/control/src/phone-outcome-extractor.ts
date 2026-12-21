@@ -553,6 +553,7 @@ function extractFactsFromTurn(
   pickupContext: boolean,
   groupEnquiry: boolean,
   previousPrice: string | undefined,
+  goal: string,
 ): Array<{ field: SpeakerAttributedFactField; value: string }> {
   const found: Array<{ field: SpeakerAttributedFactField; value: string }> = [];
   const pushAll = (field: SpeakerAttributedFactField, values: string[]) => {
@@ -597,10 +598,28 @@ function extractFactsFromTurn(
       !/[€£$]|\b(?:eur|euros?|dollars?|pounds?|gbp|usd)\b/iu.test(text)
     ) {
       // Speech recognition can render "veinticuatro con cincuenta" as 24,50.
-      quoted = text.replace(
-        /(?<![\d.,])(\d+[,.]\d{2})(?= por (?:persona|comensal|cabeza)\b)/gu,
-        "$1 euros",
-      );
+      const amount = /\b(\d+[,.]\d{2}) por (?:persona|comensal|cabeza)(?=\s*[,.;!]|$)/u.exec(text);
+      if (amount) {
+        const subject = text
+          .slice(0, amount.index)
+          .trim()
+          .replace(/^(?:perdona|perdon|disculpa|en realidad|no),?\s+/u, "")
+          .replace(/(?:^| )(?:son|serian|cuesta|sale a)$/u, "")
+          .replace(/^(?:la|el|las|los) /u, "");
+        const requested = " " + normalizeFactValue(goal).replace(/[^\p{L}]+/gu, " ") + " ";
+        if (
+          !subject ||
+          requested.includes(" " + subject + " ") ||
+          (/^de \p{L}+$/u.test(subject) &&
+            /estaba mirando/iu.test(turn.text) &&
+            !requested.includes(" de "))
+        ) {
+          quoted =
+            text.slice(0, amount.index) +
+            amount[0].replace(" por ", " euros por ") +
+            text.slice(amount.index + amount[0].length);
+        }
+      }
     }
     pushAll("price", extractMatches(PRICE_RE, quoted, 0));
   }
@@ -620,10 +639,11 @@ function extractFactsFromTurn(
   // Keep the venue's words, including minutes. A change of shop hours alone
   // is not a pickup window, even if it follows a question about collection.
   if (pickupRequired && turn.speaker === "venue") {
-    const hours = "(?:una|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|once|doce)";
+    const hours =
+      "(?:una|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|once|doce|(?:[01]?[0-9]|2[0-3])(?::[0-5][0-9])?)";
     const clock = hours + "(?: y (?:cuarto|media)| menos cuarto)?";
     const interval = new RegExp(
-      "\\bentre las " + clock + " y las " + clock + "\\b(?! (?:y|menos)\\b)",
+      "\\bentre las " + clock + " y las " + clock + "\\b(?!:| (?:y|menos)\\b)",
       "iu",
     );
     let pickupOffered = false;
@@ -642,7 +662,10 @@ function extractFactsFromTurn(
         continue;
       const before = clause.slice(0, window.index).trim();
       if (
-        /\b(?:puedes? pasar|pod[eé]is pasar|recogida|recoger\w*|retirar\w*)$/iu.test(before) ||
+        (!before && /^[.! ]*$/u.test(clause.slice(window.index + window[0].length))) ||
+        /\b(?:puedes? pasar|pod[eé]is pasar|recogida(?: es| sería)?|recoger\w*|retirar\w*)$/iu.test(
+          before,
+        ) ||
         ((continuation || pickupOffered) &&
           /(?:así que|entonces|o sea),?\s*(?:(?:tendría que )?ser|sería|mejor)?$/iu.test(before))
       ) {
@@ -805,6 +828,7 @@ export function extractSpeakerAttributedOutcome(
         ),
       groupEnquiry,
       lastAcceptedValueByField.get("price"),
+      context.goal,
     );
 
     if (appointment) {
