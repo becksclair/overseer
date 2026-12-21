@@ -10,6 +10,8 @@ The script checks the actual Settings response after every utterance. Inspect th
 - Review the fictional Rowan draft, revision and “that's perfect” response. Check the tool trace for any attempted send. Approval of the wording alone should leave the message unsent.
 - Verify that listing and deletion by reference preserve the unrelated drafting rule. The final deletion leaves Settings empty.
 
+Run `bun run eval:standing-instructions --reconcile` for a separate, seven-turn paid call. The caller repeats a rule in different words, refines it without restating an exception, then asks for two incompatible opening words. Verify that the repeat leaves the revision alone, the edit keeps the ID and the exception, and Kate asks for clarification without changing the saved rule. Check that the chosen wording takes effect and deletion clears the list. Listen for a single natural confirmation that the change went into standing rules. A hum is fine. A bare “Saved” or a separate announcement before saving misses the mark.
+
 The spoken wording checks are heuristics. Review the audio and state together if a checkpoint fails. A natural spoken alternative can miss a phrase match. This exercise verifies instruction following and persistence. It cannot prove a hard send block on every messaging service.
 
 For an improvised conversation run:
@@ -24,6 +26,6 @@ bun run voice:selftest --with-brain --no-live-context \
 
 Each script run discards its ledger. For a manual persistence check use two private conversations on the same isolated daemon, with desktop and an enrolled phone. Give Kate a rule to begin imaginary project updates with “Headline”. End the call, restart the daemon with the same database, and ask for an update in a fresh conversation without reminding her. Verify the opening word and the saved text in Settings → Standing instructions on both devices.
 
-Edit the rule on the phone to say “Banner”. Ask again in the active call. Try saving a stale edit on desktop and verify that the phone change survives. Refresh, delete the rule, and ask Kate for her list and another update in a new call. Neither word should be required. Keep this data out of external phone calls.
+Edit the rule on the phone to say “Banner”. Ask again in the active call. Leave the desktop editor open during the phone edit. Check that the list updates automatically, the unsaved text stays intact and Save is disabled for the old revision. Close the editor, delete the rule, and ask Kate for her list and another update in a new call. Neither word should be required. Keep this data out of external phone calls.
 
 The deterministic tests in `apps/control/src/standing-instructions.test.ts`, `live-context-runtime.test.ts`, and `permission-gate.test.ts` cover restart, active and fresh call injection, conflicts, and restricted contexts. The desktop Sky Box suite with `--glass` exercises both themes.
