@@ -134,10 +134,7 @@ export async function startDisposableAndroidAcceptanceDaemon(
         HOME: temporary,
         OVERSEER_LIVE_CONTEXT_BRIEFING: "0",
       });
-      if (
-        labEnv.OVERSEER_OPERATOR_DRIVER !== "brain" ||
-        !labEnv.OVERSEER_BRAIN_MODEL?.includes("deepseek-v4p1-flash")
-      )
+      if (!labEnv.OVERSEER_BRAIN_MODEL?.includes("deepseek-v4p1-flash"))
         throw new Error("Lab requires a metered Brain");
       await setupApparitionLab(temporary, options.apparitionLab);
     } catch (error) {
@@ -156,8 +153,9 @@ export async function startDisposableAndroidAcceptanceDaemon(
       cwd: normalizedRepositoryRoot,
       env: {
         ...process.env,
-        OVERSEER_OPERATOR_DRIVER: "t3",
         ...labEnv,
+        OVERSEER_WHATSAPP_UNREAD: "0",
+        OVERSEER_WEATHER_SUMMARY: "0",
         OVERSEER_HOST: "127.0.0.1",
         OVERSEER_PORT: String(daemonPort),
         OVERSEER_CONTROL_TOKEN: controlToken,

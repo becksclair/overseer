@@ -122,7 +122,6 @@ if (import.meta.main) {
   Object.assign(process.env, {
     OVERSEER_CAMERA: "1",
     OVERSEER_BACKGROUND_CHECKS: "0",
-    OVERSEER_OPERATOR_DRIVER: "brain",
   });
   const { evidence, report } = await placeCall(
     [

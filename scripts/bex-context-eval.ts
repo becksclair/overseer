@@ -594,7 +594,6 @@ async function resolveEvalEnv(explicitEnvFile?: string): Promise<Record<string, 
       continue;
     }
   }
-  merged.OVERSEER_OPERATOR_DRIVER ??= "brain";
   if (!merged.OPENAI_API_KEY) {
     throw new Error("OPENAI_API_KEY is required. Set it in env, .env, or pass --env-file <path>.");
   }

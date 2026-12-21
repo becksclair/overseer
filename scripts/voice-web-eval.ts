@@ -165,7 +165,6 @@ if (import.meta.main) {
   if (scene !== "es-menu" && scene !== "en-price")
     throw new Error("Choose --scene es-menu or --scene en-price");
   const [persona, lang, voice, brief] = scenes[scene];
-  process.env.OVERSEER_OPERATOR_DRIVER = "brain";
   process.env.OVERSEER_BRAIN_MODEL = FIREWORKS_BRAIN_MODEL;
   process.env.OVERSEER_BACKGROUND_CHECKS = "0";
   const report: Record<string, unknown> = values.report

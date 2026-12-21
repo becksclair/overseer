@@ -6,11 +6,11 @@ The Android OpenAI vertical keeps durable credentials and authenticated networki
 
 Native Android owns authenticated Tailnet HTTPS/WSS, control replay cursors, OpenAI signaling, revocation, and the ongoing-call service. For GPT-Live, the bundled native WebRTC library owns microphone capture, speaker playback, and the peer connection. The WebView renders the native audio levels and presents tasks, questions, approvals, and call controls. The durable ledger excludes raw provider frames, audio, credentials, and provider secrets. The emulator demo explicitly records test audio on the Mac.
 
-Explicit session selection replays from sequence zero and resumes only a session created by that enrolled device and its recorded operator thread. The daemon does not list or accept resume/signaling for another device's or desktop-only session. A transient control reconnect resumes from the last applied cursor and is fenced by session and connection epoch. Starting a new session creates a distinct T3 operator thread; there is no silent fresh-session fallback.
+Explicit session selection replays from sequence zero and resumes only a session created by that enrolled device and its recorded operator thread. The daemon does not list or accept resume/signaling for another device's or desktop-only session. A transient control reconnect resumes from the last applied cursor and is fenced by session and connection epoch. Starting a new session gets a fresh Brain context; there is no silent fresh-session fallback.
 
 ## Reproducible local flow
 
-Prerequisites are Java 21, Android SDK/ADB, an unlocked physical Android device, a signed-in T3 Code instance, an explicitly authorized OpenAI credential, and a Tailnet HTTPS/WSS endpoint mapped to a disposable loopback daemon. The QR producer is:
+Prerequisites are Java 21, Android SDK/ADB, an unlocked physical Android device, a configured Brain, an explicitly authorized OpenAI credential, and a Tailnet HTTPS/WSS endpoint mapped to a disposable loopback daemon. The QR producer is:
 
 ```bash
 OVERSEER_CONTROL_TOKEN=... bun run android:enroll:qr https://host.tailnet.ts:port "Device label"
@@ -22,7 +22,7 @@ The live operator performs these bounded checks:
 
 1. scan the one-time QR and verify the catalog/settings load through authenticated Tailnet HTTPS;
 2. create one voice session and complete two non-sensitive spoken turns on the same foreground call;
-3. end voice explicitly, select the recorded session, and verify exact history replay without creating another session or T3 binding;
+3. end voice explicitly, select the recorded session, and verify exact history replay without creating another session or Brain binding;
 4. revoke the phone, confirm the daemon marks the credential revoked and the app returns to enrollment;
 5. enroll with a fresh one-time QR and confirm the old credential remains revoked;
 6. revoke the disposable credential, settle the disposable thread and remove its local session/state and Tailnet mapping, and stop all temporary processes.
@@ -115,7 +115,7 @@ Device panel's default headless boot can include `-no-audio`. With ports 5554/55
 
 Select that **running** emulator in T3's Device panel and use the bound executable returned
 by `device_open` as `OVERSEER_ANDROID_DRIVER`. Build and install the debug app once, and
-again after changing app code. The default demo asks the T3 operator to read a freshly
+again after changing app code. The default demo asks Brain to read a freshly
 generated four-word code from a private temporary file on the Mac:
 
 ```sh
@@ -124,12 +124,12 @@ bun run android:install
 bun run android:voice:selftest --device "$ANDROID_SERIAL" --driver "$OVERSEER_ANDROID_DRIVER"
 ```
 
-The self-test requires the same live OpenAI credential and T3 sign-in as desktop. It runs a
+The self-test requires the same live OpenAI credential and Brain configuration as desktop. It runs a
 disposable daemon, exchanges a one-time enrollment ticket through debug instrumentation and
 `adb reverse`, arms the audio driver, and accepts the Android microphone prompt on the first call through the Device panel. The
 caller names only the file. The default verdict requires the four words in order in both
-the T3 task completion and an independent Whisper transcription of the emulator speaker.
-It also checks the caller transcript, the same session's T3 binding, and a finalized assistant turn containing the code. T3 can stream its answer before it records completion. The self-test extracts the right channel from the raw stereo WAV after hanging
+the Brain task completion and an independent Whisper transcription of the emulator speaker.
+It also checks the caller transcript, the same session's Brain binding, and a finalized assistant turn containing the code. Brain can stream its answer before it records completion. The self-test extracts the right channel from the raw stereo WAV after hanging
 up and sends only that channel to the OpenAI transcription API using the configured voice
 credential. Each default run uses voice minutes and one short transcription.
 

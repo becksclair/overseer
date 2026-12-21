@@ -3775,8 +3775,7 @@ async function resetSelectedSession() {
   const confirmed = await confirmLifecycle({
     eyebrow: "Reset session",
     title: "Start with an empty operator thread?",
-    message:
-      "This keeps the session and its earlier history for audit, but all new work uses a brand-new empty operator thread in T3 Code.",
+    message: "This keeps your session history and starts a fresh Brain conversation.",
     confirmLabel: "Reset session",
   });
   if (!confirmed) return;
@@ -3856,7 +3855,7 @@ async function deleteHistory(scope: { kind: "session"; sessionId: string } | { k
   const confirmed = await confirmLifecycle({
     eyebrow: scope.kind === "all" ? "Delete all history" : "Delete session",
     title: scope.kind === "all" ? "Delete every voice session?" : "Delete this voice session?",
-    message: `This permanently deletes ${preview.sessionCount} Overseer session${preview.sessionCount === 1 ? "" : "s"} and archives ${preview.targetCount} operator thread${preview.targetCount === 1 ? "" : "s"} in T3 Code. It cannot be undone.`,
+    message: `This permanently deletes ${preview.sessionCount} Overseer session${preview.sessionCount === 1 ? "" : "s"} and removes ${preview.targetCount} operator thread${preview.targetCount === 1 ? "" : "s"}. Any historical T3 threads will be archived. It cannot be undone.`,
     confirmLabel: scope.kind === "all" ? "Delete all" : "Delete session",
   });
   if (!confirmed) {

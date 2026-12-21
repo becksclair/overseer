@@ -287,6 +287,8 @@ async function startAndResume(mode: string, command: string[], checkBrain: boole
         HOME: home,
         TMPDIR: temporary,
         OPENAI_API_KEY: "offline-smoke-key",
+        OVERSEER_OPERATOR_DRIVER: "t3",
+        OVERSEER_BACKGROUND_INSTANCE: "codexo",
         OVERSEER_PORT: String(port),
         HTTP_PROXY: trap.url,
         HTTPS_PROXY: trap.url,

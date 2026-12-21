@@ -18,7 +18,7 @@ export const STOP_MS = 60_000;
 const UNREAD_MS = 10_000;
 
 /**
- * Integer microdollars, as scripts/comparison-meter.ts bounds them. All input counts as uncached,
+ * Integer microdollars. All input counts as uncached,
  * and a request with no usage costs the most one can.
  */
 const PRICE = {

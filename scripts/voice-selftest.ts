@@ -3,7 +3,7 @@
  *
  * Starts an isolated overseerd (own port, ledger and token) and the desktop app with a scripted
  * microphone, speaks each `--say` line with macOS `say`, waits for the conversation to settle
- * after each one, hangs up, and writes what happened (timeline, ledger events, T3 thread) to
+ * after each one, hangs up, and writes what happened (timeline, ledger events, Brain binding) to
  * `.overseer/voice-selftest/<timestamp>/report.json`.
  *
  * Usage: bun run voice:selftest --say "First thing to say" [--say "Second"] [options]
@@ -76,7 +76,7 @@
  *   --fixture-live-context <json> synthetic owner dossier, episodes, calendar, T3, and memory fixture
  *   --no-live-context      disable the owner startup context briefing and episodic memory (A/B baseline)
  *
- * Needs T3 Code running and signed in (`bun run t3:sign-in`) and OPENAI_API_KEY (env or .env).
+ * Needs OPENAI_API_KEY (env or .env).
  * The operator runs with full access: keep prompts read-only.
  */
 import { setupApparitionLab, guardLabCall, labUsage } from "./apparition-lab.ts";
@@ -667,7 +667,6 @@ const MAX_OUTBOUND_BRIEF_FILE_BYTES = 64 * 1024;
 /** Allowlist of Brain/Fireworks/OpenAI env keys `--with-brain` may read from `~/.overseer/daemon.env`. */
 export const SELFTEST_BRAIN_ENV_ALLOWLIST = new Set([
   "OPENAI_API_KEY",
-  "OVERSEER_OPERATOR_DRIVER",
   "OVERSEER_BRAIN_MODEL",
   "OVERSEER_BRAIN_CREDENTIALS",
   "OVERSEER_BRAIN_BASE_URL",
@@ -2142,6 +2141,10 @@ export function selftestEnvironment(inherited: NodeJS.ProcessEnv) {
   for (const key of Object.keys(env)) {
     if (key.startsWith("OVERSEER_SELFTEST_")) delete env[key];
   }
+  delete env.OVERSEER_OPERATOR_DRIVER;
+  delete env.OVERSEER_BACKGROUND_INSTANCE;
+  env.OVERSEER_WHATSAPP_UNREAD = "0";
+  env.OVERSEER_WEATHER_SUMMARY = "0";
   delete env.OVERSEER_INSTANT_CONNECT;
   delete env.OVERSEER_RECORD_CALLS_DIR;
   delete env.OVERSEER_VOICE_SELFTEST_ALLOW_ANALYSIS_RECORDING;
@@ -2314,10 +2317,7 @@ export async function placeCall(
     if (selected.apparitionLab) {
       await setupApparitionLab(scratch, selected.apparitionLab);
       mergedEnv.HOME = scratch;
-      if (
-        mergedEnv.OVERSEER_OPERATOR_DRIVER !== "brain" ||
-        !mergedEnv.OVERSEER_BRAIN_MODEL?.includes("deepseek-v4p1-flash")
-      )
+      if (!mergedEnv.OVERSEER_BRAIN_MODEL?.includes("deepseek-v4p1-flash"))
         throw new Error("Lab requires the metered DeepSeek Flash Brain");
     }
     if (selected.seedPluginsFrom) {
@@ -2337,7 +2337,6 @@ export async function placeCall(
         cwd: projectRoot,
         env: {
           ...mergedEnv,
-          OVERSEER_OPERATOR_DRIVER: mergedEnv.OVERSEER_OPERATOR_DRIVER || "t3",
           OVERSEER_PORT: String(controlPort),
           OVERSEER_DATABASE: database,
           OVERSEER_CONTROL_TOKEN: token,
@@ -3087,9 +3086,6 @@ export async function placeCall(
       )
       .catch(() => undefined);
   }
-  // The daemon settles the operator thread on hang-up, polling every few seconds. After a
-  // failed turn the operator may still be working, so give it longer to finish.
-  await Bun.sleep(failure ? 25_000 : 8_000);
   if (selected.record && page) {
     // The daemon saves one stereo WAV per OpenAI Live session (her on the left, the assistant on
     // the right) a few seconds after each session closes; hot-swapped Analysis Mode calls produce
@@ -3147,7 +3143,7 @@ export async function placeCall(
       }));
     report.operatorThreads = ledger
       .query<{ thread: string }, []>(
-        "SELECT opencode_session_id AS thread FROM operator_thread_bindings",
+        "SELECT opencode_session_id AS thread FROM operator_thread_bindings WHERE opencode_session_id IS NOT NULL",
       )
       .all()
       .map((row) => row.thread);

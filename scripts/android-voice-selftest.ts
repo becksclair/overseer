@@ -106,9 +106,9 @@ async function verifySpokenAnswer(evidence: string, expected: string, completed:
   });
   if (!verdict.passed)
     throw new Error(
-      `Incorrect code in ${!verdict.operatorMatched ? "T3 task completion" : "emulator speaker audio"}; see ${evidence}`,
+      `Incorrect code in ${!verdict.operatorMatched ? "Brain task completion" : "emulator speaker audio"}; see ${evidence}`,
     );
-  console.log("T3 read the fresh code and the Android speaker repeated it in order.");
+  console.log("Brain read the fresh code and the Android speaker repeated it in order.");
 }
 
 async function saveEvidence(
@@ -169,10 +169,11 @@ async function saveEvidence(
       throw new Error("Missing caller transcript or spoken response in the session ledger");
     if (
       expectTask &&
-      (!finished || !bindings.some((b) => b.agent === "t3" && b.sessionId === finished.sessionId))
+      (!finished ||
+        !bindings.some((b) => b.agent === "brain" && b.sessionId === finished.sessionId))
     )
       throw new Error(
-        "The default read-only demo needs a T3 task completion in the same thread as the spoken result",
+        "The default read-only demo needs a Brain task completion in the same session as the spoken result",
       );
     return String(finished?.payload?.summary ?? "");
   }

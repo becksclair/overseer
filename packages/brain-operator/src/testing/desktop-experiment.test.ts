@@ -29,7 +29,6 @@ test.skipIf(process.platform !== "darwin")(
         const env = {
           HOME: home,
           TMPDIR: tmp,
-          OVERSEER_OPERATOR_DRIVER: "brain",
           OVERSEER_DATABASE: join(data, "eval.sqlite"),
           OVERSEER_BRAIN_MODEL: model,
           OVERSEER_FIREWORKS_KEY_FILE: join(data, arm + ".key"),

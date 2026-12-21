@@ -4,7 +4,7 @@
 
 > **Accepted architecture roadmap:** Overseer is transitioning `overseerd` from a T3-coupled voice wrapper into an independent, general-purpose personal bot runtime—with its own Pi/Bun-backed brain, durable routines/watch clock, fail-closed subscription + Ollama Cloud routing, Hindsight memory, portable Agent/Cursor/Codex plugins, and T3 Code demoted to a lazy coding arm. See the [ADRs](docs/adr/README.md), [Harness Migration Roadmap](docs/architecture/harness-migration-roadmap.md), and [Spike 0 evidence](docs/spikes/minimal-agent-harness-2026-11-29.md).
 
-> **Status:** the durable operator/control spine, KDE desktop OpenAI vertical, foreground Android OpenAI and Gemini Live verticals, and API-backed settings vertical are green. Repository-owned Base revision 4 and Sky revision 9 persona packages, immutable per-session prompt/voice snapshots, frozen Base revision 1 migration compatibility, and Sky-by-default session creation are implemented. The owned brain is the default operator driver for new session generations and Reset, with T3 Code available as an explicit override and for on-demand coding jobs (see [Brain driver](#brain-driver)). OpenAI now uses purpose-tagged classification, request-specific acknowledgement playback, execution dispatch, verified progress, and terminal presentation while keeping the internal split out of speech. Desktop and Android keep the voice orb and its start/stop control front and center, with a draggable bottom drawer for chat history and typed messages that can include attachments only in T3 sessions. Desktop settings includes admin device management for issuing one-use enrollment QR codes, listing active devices, and confirming revocation. The daemon CLI and desktop use the bundled JavaScript QR renderer, and both clients share shadcn-style controls with T3’s platform font stacks. The Electron 42.3.0 desktop coding path has passed the assembled live gate; deterministic workspace, build, Android build/unit, and clickthrough-native gates are green. The macOS Android emulator demo has completed a spoken GPT-Live request through the production WebView microphone, a real T3 operator task, and an audible reply through the guest speaker. Daemon/core Reset generation rotation, coupled confirmed deletion, deterministic `ContextSnapshot` startup delivery, normalized voice updates, typed owning-client delivery, bounded TaskSteer tails, coordinator reporting/recovery, late outcomes, and Gemini checkpoint handling remain implemented. No separate consult runtime exists.
+> **Status:** [Brain](#brain-driver) runs every voice and typed session. T3 remains available for operational work, including [coding jobs](#delegate-coding-to-stock-t3) and problem reports.
 
 The Gemini checkpoint now also includes a usable typed KDE desktop loop: Electron main owns the credential/runtime/provider socket, the sandboxed renderer owns deterministic PCM capture/playback and orb metering, and only normalized lifecycle/tool traffic reaches the daemon. A controlled credentialed two-utterance run proved capture, provider playback, sanitized transcript-event flow, conservative retained-turn release, same-call checkpoint resumption, explicit close, and complete disposable cleanup. KDE and foreground Android now also consume a daemon-delivered frozen `ContextSnapshot` to perform silent role-preserving reconstruction on each fresh Gemini call. This is never provider-confirmed exact resume: the current Developer API exposes no history-consumed acknowledgement. Audio replay, target-policy ducking, and recovery of an already-live Gemini call across daemon restart remain deferred.
 
@@ -18,10 +18,10 @@ On Svartal, run `bun run release:publish vX.Y.Z` from the clean checkout at that
 
 The first release checkpoint is deliberately narrow:
 
-- Desktop and Android clients. Android supports silent T3 threads and starts voice on demand. A user-started call has native mute, audio routing and an ongoing notification.
+- Desktop and Android clients. Android supports text conversations and starts voice on demand. A user-started call has native mute, audio routing and an ongoing notification.
 - OpenAI GPT-Live and Gemini Live, selected when a session starts with no mid-call failover.
 - Provider-native direct media: OpenAI uses client WebRTC plus a daemon sideband; Gemini uses a client WebSocket and forwards normalized tool events through `overseerd`.
-- A voice session can stay unbound. The first operator task or an explicit operator-model change creates its T3 thread on demand. A saved session resumes its own history and retains its recorded binding if it has one.
+- The first operator task binds a Brain thread to the session. A saved session resumes its own history.
 - A deterministic `overseerd` control service for authentication, ordering, replay, persistence, approvals, and task correlation.
 - Durable finalized dialogue and normalized task history until explicit per-session or delete-all removal.
 - Tailnet access and one-time QR enrollment for Android, with revocable credentials stored in Android Keystore.
@@ -44,7 +44,7 @@ flowchart LR
     OA["OpenAI Realtime<br/>WebRTC"]
     GL["Gemini Live<br/>WebSocket"]
     OVR["overseerd<br/>control and history"]
-    OC["T3 Code<br/>on-demand operator thread"]
+    OC["Brain<br/>internal operator"]
     T["Tools and workspace"]
 
     U <--> D
@@ -65,25 +65,25 @@ Clients send audio directly to the chosen realtime provider. The two providers s
 
 - OpenAI calls use direct client WebRTC, while `overseerd` owns signaling and the server sideband.
 - Gemini calls use a direct client-to-provider bidirectional WebSocket. The client forwards tool calls and results between Gemini and `overseerd`; the adapter assembles transcripts and server content that may arrive independently or out of order.
-- A provider disconnect does not cancel work already accepted by T3 Code. Realtime recovery is provider-specific and never silently switches providers.
+- A provider disconnect does not cancel work already accepted by Brain. Realtime recovery is provider-specific and never silently switches providers.
 
 ## Authority boundaries (current implementation)
 
-| Concern                                                       | Authority                                                                     |
-| ------------------------------------------------------------- | ----------------------------------------------------------------------------- |
-| Audio, playback, mute, and platform lifecycle                 | Active client                                                                 |
-| Turn-taking, barge-in, acknowledgement, and spoken delivery   | Selected realtime provider                                                    |
-| Consequential task interpretation, planning, and consultation | The generation's pinned driver: `overseerd` brain (default) or T3 Code thread |
-| Tools, mutations, artifacts, approvals, and completion status | The pinned driver; daemon-native tools follow `overseerd` policy              |
-| Clock, reminders, routines, and watch rules                   | `overseerd`                                                                   |
-| Identity, ordering, replay, correlation, pairing, and history | `overseerd`                                                                   |
-| Durable autobiographical memory                               | Hindsight, reached directly by `overseerd`                                    |
+| Concern                                                       | Authority                                  |
+| ------------------------------------------------------------- | ------------------------------------------ |
+| Audio, playback, mute, and platform lifecycle                 | Active client                              |
+| Turn-taking, barge-in, acknowledgement, and spoken delivery   | Selected realtime provider                 |
+| Consequential task interpretation, planning, and consultation | Brain                                      |
+| Tools, mutations, artifacts, approvals, and completion status | `overseerd`                                |
+| Clock, reminders, routines, and watch rules                   | `overseerd`                                |
+| Identity, ordering, replay, correlation, pairing, and history | `overseerd`                                |
+| Durable autobiographical memory                               | Hindsight, reached directly by `overseerd` |
 
-The driver is chosen when a session generation is created and never changes for that generation. On a T3 generation, `overseerd` transports and normalizes operator decisions, T3 approval prompts stay in T3 Code, and voice alone never constitutes approval. On a brain generation, `overseerd` runs the reasoning loop and owns approval: daemon-native approval cards confirm one exact effect (removing a watch rule, pausing or creating a reminder) before it runs. Brain recalls memories through the configured Hindsight service. Automatic capture is separately opt-in (see [Using Hindsight memory](#using-hindsight-memory)). Brain can [delegate coding to stock T3](#delegate-coding-to-stock-t3). The ADRs' full tool plane is still in progress—see the [roadmap](docs/architecture/harness-migration-roadmap.md) and [ADR 0001](docs/adr/0001-owned-brain-on-pi-and-bun.md) through [ADR 0004](docs/adr/0004-durable-routines-and-daemon-topology.md).
+Brain runs the reasoning loop. On a brain generation, `overseerd` runs the reasoning loop and owns approval: daemon-native approval cards confirm one exact effect (removing a watch rule, pausing or creating a reminder) before it runs. Brain recalls memories through the configured Hindsight service. Automatic capture is separately opt-in (see [Using Hindsight memory](#using-hindsight-memory)). Brain can [delegate coding to stock T3](#delegate-coding-to-stock-t3). The ADRs' full tool plane is still in progress—see the [roadmap](docs/architecture/harness-migration-roadmap.md) and [ADR 0001](docs/adr/0001-owned-brain-on-pi-and-bun.md) through [ADR 0004](docs/adr/0004-durable-routines-and-daemon-topology.md).
 
 ## Operator configuration
 
-The default operator backend for new generations and Reset is `overseerd`'s [brain driver](#brain-driver); T3 Code, running on the same Mac as `overseerd`, remains available as an explicit override and for [delegated coding jobs](#delegate-coding-to-stock-t3). On a T3 generation, bound voice sessions use exclusive threads in a dedicated T3 project, **Overseer**, rooted at `~/.overseer/operator`. The project's `AGENTS.md` holds the operator's standing instructions. The thread inherits the global agent configuration (persona, skills, MCP servers). `operator.runtime_mode` sets its T3 permission mode: `full-access` (the default) asks for nothing, and `auto-accept-edits` accepts file edits but holds other steps (for example network commands) for approval. Overseer cannot answer those prompts: approve them in T3 Code, while Overseer shows the task as waiting for approval. Structured questions still flow through Overseer.
+Voice and typed tasks run inside `overseerd`. T3 connects on demand for [coding jobs](#delegate-coding-to-stock-t3), reports, thread inspection and legacy history cleanup. A T3 sign-in is optional for voice.
 
 `overseerd` talks to T3 as an approved MCP client. On a Mac with Overseer installed in Applications, run the bundled sign-in command and approve **Overseer** in T3 Code with Full access.
 
@@ -101,7 +101,7 @@ The credential is stored owner-only at `~/.overseer/t3-mcp-client.json`. T3 issu
 
 If the session's operator is unavailable before a GPT-Live request starts, Kate offers to try
 later. Say yes to queue that request. It survives a restart and stays with the operator
-chosen for that session (T3 Code or Brain), even if you change the default. The daemon
+bound to the session. The daemon
 checks the oldest queued request first. On reconnect it checks already-active work against
 its recorded thread.
 
@@ -110,7 +110,7 @@ happened, it neither resends the request nor sends an interrupt. This can leave 
 pending and block later work across restarts. If the operator accepted the request but
 the attempt failed, Kate can ask it once to check what it already did and finish the work.
 
-The operator model lives in settings (`operator.provider_instance_id`, `operator.model`, `operator.options`), chosen from T3's live provider catalog. The default is Codex `gpt-6.1-terra` with `reasoningEffort: low` and `serviceTier: priority` (T3's "fast" tier). `operator.settle_on_hangup` controls whether a session's thread is settled in T3 once its work finishes after the call ends. Deleting a session archives its T3 threads.
+The daemon selects the [Brain model](#brain-driver). T3 model selection applies to operational work.
 
 For project work, the operator follows the caller’s explicit thread choice. Otherwise it checks recent activity in the target project and continues an existing top-level thread when the same unfinished task is still current. New work, stale context, or an unclear match calls for a fresh thread. Overseer instructs the operator to launch new threads with the saved T3 coding model and reasoning effort and check the receipt before sending the task. Supporting research subagents may use their own model and effort.
 
@@ -309,22 +309,22 @@ Optional environment overrides:
 | `OVERSEER_T3_WORKSPACE`  | `~/.overseer/operator`                                   |
 | `OVERSEER_T3_PROJECT_ID` | resolved from the workspace root, created if missing     |
 
-The daemon and the T3 adapter share the dispatch, event, display, and recovery types in `@overseer/operator-contract`. The adapter implements those contracts and owns T3 transport and thread inspection.
+The T3 adapter owns transport for operational integrations.
 
 Spike evidence for this backend is in [docs/spikes/t3-operator-2026-11-25.md](docs/spikes/t3-operator-2026-11-25.md).
 
 ### Brain driver
 
-`overseerd`'s own brain (`@overseer/brain-operator`, on Pi) is the default operator for new session generations and Reset. Each session generation is pinned to a driver when it is created, at session start or Reset. Changing the selector affects only generations created afterwards: existing T3 or Brain sessions keep running on the driver they started with, and explicit T3 overrides (`OVERSEER_OPERATOR_DRIVER=t3` or Settings > Operator driver > T3 Code) continue to create T3 generations.
+On upgrade, the daemon preserves old T3 thread references for history and deletion. It starts a fresh Brain context for each active T3 session. Finish or cancel outstanding legacy work before upgrading. Existing Brain bindings keep their models. The obsolete `OVERSEER_OPERATOR_DRIVER` and `OVERSEER_BACKGROUND_INSTANCE` settings have no effect.
 
-| Variable                      | Effect                                                                                                                                                                                                                |
-| ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `OVERSEER_OPERATOR_DRIVER`    | `brain` (default when unset) or `t3`, for new generations and Reset. Any other value stops startup.                                                                                                                   |
-| `OVERSEER_BRAIN_CREDENTIALS`  | An owner-only Codex credential file. The Codex brain sends nothing without it; with it missing, expired or invalid, each Codex brain prompt is refused as unavailable, and interrupted brain work still ends cleanly. |
-| `OVERSEER_BRAIN_MODEL`        | Defaults to `gpt-6.1-terra`. Codex inherits the session's reasoning effort. The Fireworks route below always uses high.                                                                                               |
-| `OVERSEER_FIREWORKS_KEY_FILE` | Absolute path to a separate, owner-only file containing one Fireworks key. Required only for the Fireworks model below.                                                                                               |
+| Variable | Effect |
+| -------- | ------ |
 
-To use [Fireworks DeepSeek V4.1 Flash 1214](https://app.fireworks.ai/models/fireworks/deepseek-v4p1-flash-1214) Ultrafast for foreground Brain work, set the following in the daemon environment and restart the daemon. Brain is already the default for new sessions and Reset when `OVERSEER_OPERATOR_DRIVER` is unset and the desktop driver setting is Environment (or Brain). Setting `OVERSEER_OPERATOR_DRIVER=brain` explicitly remains accepted.
+| `OVERSEER_BRAIN_CREDENTIALS` | An owner-only Codex credential file. The Codex brain sends nothing without it; with it missing, expired or invalid, each Codex brain prompt is refused as unavailable, and interrupted brain work still ends cleanly. |
+| `OVERSEER_BRAIN_MODEL` | Defaults to `gpt-6.1-terra`. Codex inherits the session's reasoning effort. The Fireworks route below always uses high. |
+| `OVERSEER_FIREWORKS_KEY_FILE` | Absolute path to a separate, owner-only file containing one Fireworks key. Required only for the Fireworks model below. |
+
+To use [Fireworks DeepSeek V4.1 Flash 1214](https://app.fireworks.ai/models/fireworks/deepseek-v4p1-flash-1214) Ultrafast for foreground Brain work, set the following in the daemon environment and restart the daemon.
 
 ```dotenv
 OVERSEER_BRAIN_MODEL=accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast
@@ -393,11 +393,9 @@ One confirmation allows one capture for up to 60 seconds. The foreground DeepSee
 
 For a paid, synthetic check of this exact route, set `OVERSEER_FIREWORKS_KEY_FILE` and run `bun run scripts/trial-brain-vision.ts --live`. It draws two random rows of digits. Brain must use the earlier conversation to choose the row and prefix, then read the digits through Pi without accessing a real window. For the consent dialog with synthetic window metadata, run `~/.agents/skills/sky-box/scripts/sky-box test -- --look` from the Mac worktree.
 
-Bound threads keep their original provider across restart. To switch new work back to T3 while keeping existing Fireworks threads usable, select T3 in desktop settings or set `OVERSEER_OPERATOR_DRIVER=t3` with the desktop choice on Environment. Keep the model and key file configured until those Fireworks sessions are finished. Voice, scheduled learning, quiet checks and delegated coding jobs keep their separate routes.
+Keep the model and key file configured until bound Fireworks sessions are finished.
 
 The brain keeps its full transcript in the ledger (`brain_transcript_entries`), so a restart resumes the same context. Work interrupted mid-run is closed as failed and never re-sent. The runtime's usual recovery then asks for the work to be checked and finished. The brain does not appear in the Settings model catalog yet.
-
-**Choosing it in Settings.** Settings > Operator driver offers Environment (whatever `OVERSEER_OPERATOR_DRIVER` says, defaulting to Brain when unset), T3 Code or Brain. The choice is stored in the daemon's database and applies to every session's new generations and Reset, like the variable it overrides. An existing session keeps its driver until you Reset it. The Brain option names Fireworks when selected and stays disabled without a credential path. Restart Overseer after setting the Codex credential path or the Fireworks model and key path.
 
 #### Signing the brain in
 
@@ -409,7 +407,7 @@ The Codex brain uses its own ChatGPT sign-in, never the Codex CLI's. To create i
 
 - **Before anything is sent** it shows what will happen and asks for a yes. It uses Pi's OpenAI Codex sign-in, which is the same OAuth client the Codex CLI uses: signing in adds a separate grant for Overseer and never reads, changes or reuses `~/.codex`. You approve it in your browser with a one-time device code; nothing is pasted back into the terminal. OpenAI's sign-in service receives the device-code request and the token exchange.
 - **A new file only.** The tokens go to `OVERSEER_BRAIN_CREDENTIALS` (from the environment or `~/.overseer/daemon.env`), or `~/.overseer/brain-credentials.json` when that is unset, at mode `0600` in a directory only you can write to. An existing file is refused without being read, so a working sign-in and the daemon refreshing it are never disturbed; to sign in again, choose a new path. A declined, cancelled (Ctrl-C) or failed sign-in stores nothing, and its errors never quote a server response.
-- **Nothing else changes.** It writes no other file or setting. It shows the setup steps before asking and again after signing in: make sure `~/.overseer/daemon.env` sets `OVERSEER_BRAIN_CREDENTIALS` to the stored file's path (a variable set only in your shell does not reach the daemon) and restart Overseer. Brain is the default when Settings > Operator driver is Environment (unless `OVERSEER_OPERATOR_DRIVER=t3`); if T3 Code is selected there, choose Environment or Brain and click **Save driver**. Only new generations use it; Reset a session to move it over.
+- **Nothing else changes.** It writes no other file or setting. It shows the setup steps before asking and again after signing in: make sure `~/.overseer/daemon.env` sets `OVERSEER_BRAIN_CREDENTIALS` to the stored file's path (a variable set only in your shell does not reach the daemon) and restart Overseer.
 
 What the brain offers to memory capture (Hindsight) is narrower than its transcript:
 
@@ -446,8 +444,7 @@ has passed, create a new reminder.
 
 The brain normally uses the session's reasoning effort throughout a task.
 To let it choose per task, point `OVERSEER_SUBAGENTS_CONFIG` at a TOML file
-with a `foreground` section. This file alone leaves the operator driver setting
-and voice checks unchanged.
+with a `foreground` section. This file alone leaves voice checks unchanged.
 
 ```toml
 version = 1
@@ -518,7 +515,7 @@ tandem = "quiet-fast"
 
 - **What changes.** Opting in sends the most recent 4 KiB (UTF-8) of the conversation the voice model supplied to the tandem's model. A fresh brain thread with no tools picks exact quotes from it. The daemon keeps only quotes it finds in that excerpt and passes them to the voice model as untrusted background, labelled as coming from the conversation. The check no longer searches anything. If nothing qualifies, nothing is added.
 - **What stays.** Weather and unread-message checks still run on T3, and the foreground operator is unchanged. The child never sees the operator's transcript, persona or tools. On `openai-codex` it shares the brain's credential (`OVERSEER_BRAIN_CREDENTIALS`); on Ollama Cloud or Anthropic it uses only that route's own key file, described below. Without its credential the check is skipped; it never falls back to T3, or to another provider unless you configure a [fallback](#static-fallback). Nothing about the child is stored, apart from a fallback's claims, described there.
-- **Strict.** The tandem's provider is `openai-codex`, `ollama-cloud` or `anthropic`, with one static tandem for `quietPrep`, or the candidates of a [picked](#picked-per-check) route. The model must be one that provider offers here, and the effort one that model takes. An unknown key or subagent type stops startup. Unset or empty (`OVERSEER_SUBAGENTS_CONFIG=`) keeps the default, as with `OVERSEER_OPERATOR_DRIVER`; a path that cannot be read stops startup.
+- **Strict.** The tandem's provider is `openai-codex`, `ollama-cloud` or `anthropic`, with one static tandem for `quietPrep`, or the candidates of a [picked](#picked-per-check) route. The model must be one that provider offers here, and the effort one that model takes. An unknown key or subagent type stops startup. Unset or empty (`OVERSEER_SUBAGENTS_CONFIG=`) keeps the default; a path that cannot be read stops startup.
 
 #### On Ollama Cloud
 
@@ -609,7 +606,7 @@ OpenAI voice runs on the GPT-Live API with `gpt-live-1.2`, a full-duplex voice a
 - **Sending work back.** A failed operator attempt is retried once on the same thread, with a message that asks it to check what is already done rather than repeating the request; a second failure is final. A reply is judged with the Decisions API too: one that leaves out part of what was asked is sent back once for the rest, and both replies make up the result. The voice model is told silently either way, so it keeps sounding busy instead of reporting a failure that was not final.
 - **Operator questions.** When the operator asks a question, the voice model asks it aloud. What the user says next is her answer: the Decisions API matches it to the choices offered, her own words stand in where she named none, and the operator carries on.
 - **Persona.** The voice persona (`packages/personas/personas/sky`, shown as **Kate**) sets identity, mood and how she sounds. `OPENAI_LIVE_CALL_RULES` in `packages/personas/src/index.ts` adds the rules of a Live call to whichever persona is selected: backchannels, interruptions, when to hand work off, and how to speak results. (Gemini calls keep the tool-based `LIVE_RUNTIME_CONTRACT`.)
-- **Background look-ups.** When she mentions something worth knowing more about (a birthday, a plan, a message) without asking, a second operator thread per call quietly checks her calendar, notes, mail and messages, and the facts it finds reach the voice model as background, fenced as untrusted data. Because that thread reads what other people write, it should run on a Codex that can only read; see [Read-only look-ups](#read-only-look-ups-codexo).
+- **Background look-ups.** Brain uses an isolated child for each [quiet check](#read-only-look-ups).
 
 Desktop and Android pre-negotiate WebRTC data channel 4 when the daemon advertises support. With an older client or daemon, the call opens its data channel in-band. Both updated clients wait for GPT-Live's `session.started` event before sending commands. Electron 45 negotiates DTLS 1.3 by default with a compatible peer. Overseer enables the Chromium trials for DTLS during the ICE handshake (SPED) and SCTP negotiation in SDP (SNAP). Android uses the app's bundled native WebRTC library for GPT-Live, with DTLS 1.3, SPED, and SNAP enabled. The phone's System WebView selection does not affect this connection. See [OpenAI's WebRTC WARP guide](https://developers.openai.com/api/docs/guides/realtime-webrtc-warp).
 
@@ -623,15 +620,16 @@ Desktop and Android pre-negotiate WebRTC data channel 4 when the daemon advertis
 
 Overseer sets speech wake at Live's default threshold of 0.5 when opening the call. These are fixed call settings, independent of turn detection and noise reduction. A handoff from Live keeps it awake for the operator's answer, including through long gaps between hums. If Overseer had to start work on its own and Live is already asleep, the answer waits for speech. See the [standby call measurements](docs/spikes/live-standby-2026-12-14.md).
 
-| Variable                       | Effect                                                                                                                                                                                                                                                                                                  |
-| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `OVERSEER_RECORD_CALLS_DIR`    | Record every OpenAI call. OpenAI stores it for 30 days; a stereo WAV (user left, assistant right) is saved here after hang-up. Off unless set.                                                                                                                                                          |
-| `OVERSEER_REGISTER_ROUTING`    | Set to `0` to turn register routing off. On by default: after each user turn the Decisions API judges whether the user is flirting, chatting, asking for work or upset, and when that changes the voice model gets one standing instruction on how to pitch itself.                                     |
-| `OVERSEER_DESKTOP_PHRASES`     | Set to `1` on `overseerd` to run a few exact spoken scroll, tab and browser requests without a Brain turn while Computer Use is on. Off by default.                                                                                                                                                     |
-| `OVERSEER_ENABLE_GEMINI`       | Set to `1` on `overseerd` to turn Gemini Live on. Off by default: the daemon creates no Gemini token issuer, refuses Gemini sessions, tokens and control messages, and lists only OpenAI as a realtime provider, so desktop and Android do not offer Gemini. Gemini tests are skipped unless it is set. |
-| `OVERSEER_BACKGROUND_CHECKS`   | Set to `0` to turn background look-ups off. On by default.                                                                                                                                                                                                                                              |
-| `OVERSEER_BACKGROUND_INSTANCE` | The T3 provider instance background look-ups run on, such as `codexo` (see [Read-only look-ups](#read-only-look-ups-codexo)). Without it they run on the operator's instance and mode.                                                                                                                  |
-| `OVERSEER_CAMERA`              | Set to `1` on `overseerd` with the Fireworks Brain to let the desktop app switch on a camera during a call. Off by default. Frames stay in memory and go to Fireworks to be described. See [Live camera](docs/live-camera.md).                                                                          |
+| Variable                     | Effect                                                                                                                                                                                                                                                                                                  |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `OVERSEER_RECORD_CALLS_DIR`  | Record every OpenAI call. OpenAI stores it for 30 days; a stereo WAV (user left, assistant right) is saved here after hang-up. Off unless set.                                                                                                                                                          |
+| `OVERSEER_REGISTER_ROUTING`  | Set to `0` to turn register routing off. On by default: after each user turn the Decisions API judges whether the user is flirting, chatting, asking for work or upset, and when that changes the voice model gets one standing instruction on how to pitch itself.                                     |
+| `OVERSEER_DESKTOP_PHRASES`   | Set to `1` on `overseerd` to run a few exact spoken scroll, tab and browser requests without a Brain turn while Computer Use is on. Off by default.                                                                                                                                                     |
+| `OVERSEER_ENABLE_GEMINI`     | Set to `1` on `overseerd` to turn Gemini Live on. Off by default: the daemon creates no Gemini token issuer, refuses Gemini sessions, tokens and control messages, and lists only OpenAI as a realtime provider, so desktop and Android do not offer Gemini. Gemini tests are skipped unless it is set. |
+| `OVERSEER_BACKGROUND_CHECKS` | Set to `0` to turn background look-ups off. On by default.                                                                                                                                                                                                                                              |
+| `OVERSEER_WHATSAPP_UNREAD`   | Set to `1` for one read-only WhatsApp check at startup. Off by default.                                                                                                                                                                                                                                 |
+| `OVERSEER_WEATHER_SUMMARY`   | Set to `1` for a Brain summary of measured weather. Off by default.                                                                                                                                                                                                                                     |
+| `OVERSEER_CAMERA`            | Set to `1` on `overseerd` with the Fireworks Brain to let the desktop app switch on a camera during a call. Off by default. Frames stay in memory and go to Fireworks to be described. See [Live camera](docs/live-camera.md).                                                                          |
 
 `bun run voice:selftest --say "..."` places a real call with scripted speech and no microphone, and writes the transcript, timings and a recording under `.overseer/voice-selftest/`; `--converse <port>` keeps the call up for a live, turn-by-turn conversation instead, and `--partner <scene.md>` has a second GPT-Live session play a scripted scene with her at natural speed. `bun run voice:transcript` prints a run as a conversation. The `verify-overseer-voice` skill documents all of it, including how persona changes are iterated on scene by scene. Contract findings for the Live API are in [docs/spikes/gpt-live-2026-11-25.md](docs/spikes/gpt-live-2026-11-25.md).
 
@@ -647,12 +645,9 @@ To enable hands-free playback, open **Settings → Hands-free music playback** i
 
 On first launch, the Android app requests precise location while the app is in use. Android also offers approximate access. You can change call location sharing in Overseer Settings. When a GPT-Live call starts, Kate and the foreground operator receive the device’s locality and the time of the fix as soon as available. A nearby-business search can still take its own fresh fix. On a Mac, automatic locality uses an existing location grant.
 
-With background checks enabled, the daemon requests current conditions from Open-Meteo using coordinates rounded to a tenth of a degree. Kate receives the timestamped weather silently. When `OVERSEER_BACKGROUND_INSTANCE` (`codexo`) is also configured, the read-only background lane checks `whatsapp_get_unread_messages` on call startup and shares any unread direct messages silently with Kate and the foreground operator, fenced as untrusted data. The call can start and continue while any startup lookup is pending or unavailable. Set `OVERSEER_BACKGROUND_CHECKS=0` to disable background checks, including weather and startup unread WhatsApp lookups. [Weather data by Open-Meteo](https://open-meteo.com/)
+With background checks enabled, the daemon requests current conditions from Open-Meteo using coordinates rounded to a tenth of a degree. Kate receives the timestamped weather silently. When `OVERSEER_WHATSAPP_UNREAD=1`, the read-only background lane checks `whatsapp_get_unread_messages` on call startup and shares any unread direct messages silently with Kate and the foreground operator, fenced as untrusted data. The call can start and continue while any startup lookup is pending or unavailable. Set `OVERSEER_BACKGROUND_CHECKS=0` to disable background checks, including weather and startup unread WhatsApp lookups. [Weather data by Open-Meteo](https://open-meteo.com/)
 
-1. On the machine running T3 and `overseerd`, run `bun run codex:phone-wrapper`. It writes the standalone launcher to `~/.local/bin/codex-overseer`. Use `--out` or `--codex` to select a different output path or Codex executable.
-2. Add a Codex provider instance in T3 with that launcher as its binary. In Overseer settings, select that instance and the desired model for the interactive operator. Use `codexo` for the separate background lookup instance as described below. Use this operator selection in the Android or Mac conversation.
-3. The launcher reads the daemon's owner-only `~/.overseer/phone-mcp.json` on thread start and resume. A separate daemon on a custom port can publish to its own path by setting `OVERSEER_PHONE_MCP_CONFIG` on both the daemon and the launcher. Each thread receives its own authentication header. The daemon checks its current session binding and sends actions over the owning client’s connection. Codex automatically approves the tools offered by this thread’s authenticated `overseer-phone` server. Other MCP servers and shell commands keep their configured approval policies.
-4. Nearby business search uses Photon’s public OpenStreetMap service by default. A lookup sends the search location and a business name or category to the search provider. The operator gets named candidates, addresses, coordinates and straight-line distances, and can reuse the selected result ID for walking navigation. For Google Places Text Search instead, set `OVERSEER_GOOGLE_PLACES_API_KEY` on the daemon to a key restricted to Places API (New). Google bills those searches to the key’s project. Google Maps navigation works with either provider.
+Nearby business search uses Photon’s public OpenStreetMap service by default. A lookup sends the search location and a business name or category to the search provider. The operator gets named candidates, addresses, coordinates and straight-line distances, and can reuse the selected result ID for walking navigation. For Google Places Text Search instead, set `OVERSEER_GOOGLE_PLACES_API_KEY` on the daemon to a key restricted to Places API (New). Google bills those searches to the key’s project. Google Maps navigation works with either provider.
 
 From a Mac conversation, “send those walking directions to my phone” sends the selected place to the single enrolled phone that has registered for handoffs. The phone posts a private notification. Tapping it opens walking directions. A queued response means the phone has up to ten minutes to collect the route. Kate can confirm the notification only after the phone acknowledges posting it.
 
@@ -660,22 +655,9 @@ To register a phone for handoffs, build its APK with the matching Firebase Andro
 
 To check the path on an unlocked phone, ask Kate to open an HTTPS link. Then ask her to find a nearby business and say “get me walking directions there.” Verify the destination and walking mode in Maps and speak to Kate again while Maps is in front. After switching away from Overseer during the call, a subsequent link or navigation request should offer a tappable notification. On a Mac, ask for walking directions to the same place once with the default and once with “in Apple Maps.”
 
-### Read-only look-ups (codexo)
+### Read-only look-ups
 
-Background look-ups read mail and messages other people write, so a prompt injected there must not be able to act. T3's approval-required mode does not stop Codex app tools (a Gmail draft goes through), so the look-up thread runs on its own Codex, `codexo`, that only has read tools:
-
-- every app is off except the read-only tools (by the app's own `readOnlyHint`) of Gmail, Google Calendar, Google Contacts, Google Drive, Fastmail, Obsidian and WhatsApp;
-- every MCP server from the Codex config, every plugin except those behind those apps, and web search are off;
-- the MCP servers T3 adds to each thread (through which a thread could hand work to another, unrestricted provider) are removed from the thread's config before Codex sees it;
-- the threads run in approval-required mode, and a look-up that stops for approval (a shell command or a file edit) is cancelled.
-
-Setting it up:
-
-1. `bun run codex:lookup-wrapper` writes `~/.local/bin/codexo` (`--out` and `--codex` change where it goes and which `codex` it wraps). It refuses to write a launcher it cannot make safe.
-2. In T3, add a Codex provider instance (for example `codexo`) with that binary path.
-3. Set `OVERSEER_BACKGROUND_INSTANCE` to the instance id and restart `overseerd`. Look-ups use the operator's model on that instance, so the operator must be on a Codex model.
-
-**Keep it current.** The allowlist is taken from Codex's cached app tool list when the script runs, so `codexo` does not see later changes. Rerun `bun run codex:lookup-wrapper` after you connect, update or remove a Codex app or plugin, or upgrade Codex, then restart the running `codexo` app server (quit T3 Code, or stop the `codex app-server` process with `apps._default.enabled=false` in its arguments; T3 starts a fresh one for the next thread). Until then, a new app's tools stay off, but a newly installed bundled plugin can stay on (bundled plugins ignore the default-off switch), so rerun it promptly after installing one. The script fails if one of the look-up apps is missing from the cache.
+Each check runs in a disposable Brain context. Conversation preparation and weather summaries have no tools. The WhatsApp check requires the enabled `whatsapp-mcp` plugin, its read-only `whatsapp/get_unread_messages` tool and explicit opt-in. Brain can call it once with default arguments. Results are untrusted. A failed, cancelled or unsupported read supplies no brief. Voice self-tests disable the startup reads even when the parent environment enables them.
 
 ## Technology stack
 
@@ -735,7 +717,7 @@ All directories shown above exist. Platform-specific media, lifecycle, and secur
 - Barge-in stops speech, not backend execution. Cancellation is a separate acknowledged command.
 - Finalized user/assistant dialogue and task events persist until explicit deletion; raw audio, interim deltas, and hidden reasoning do not.
 - Deleting history is coupled to backend lifecycle: after explicit confirmation and only with no outstanding work/interactions, Overseer archives each recorded T3 thread generation and verifies archival or absence before finalizing local ledger removal. Failure or uncertainty remains visible/recoverable and never reports deletion success.
-- The first vertical creates no consult session or consult transcript. Any deeper reasoning occurs inside the same bound T3 thread.
+- Brain handles consultation in the active session.
 - Context sources have fixed budgets and deterministic extractive truncation. Raw tool payloads, hidden reasoning, interim text, credentials, approvals, question metadata, other sessions/projects, and filesystem scans are excluded; logs record only per-source budgets and included/truncated counts.
 - Initial `TaskSteer` may explicitly request a role-preserving finalized-dialogue tail only when its distilled instruction is insufficient. The implemented V1 tail is materialized atomically before dispatch from the same session/current Reset epoch, persists chronologically with limits of twelve items, 2,000 UTF-8 bytes per item and 6,000 total, remains immutable across restart, and is tagged untrusted/stale/ingestion-excluded. Brain supplies this dialogue to the current model run only, fenced as data. It stays out of Pi history and compaction. The T3 adapter appends the role-labeled, JSON-escaped tail to the task text. It is not startup `ContextSnapshot`, task authority, or part of active `delegation_steers`; omitted/legacy rows stay tail-less with no inference.
 - Each voice session has at most one active delegation. Progress never closes it; only completed, failed, or cancelled does. Stale/mismatched updates are dropped. New speech steers the active delegation unless it invokes the explicit cancellation path.

@@ -2791,6 +2791,34 @@ export class Ledger {
     );
   }
 
+  /** Preserve old targets for history/deletion and start a fresh local context.
+   * Never replay an unresolved remote dispatch on a different backend. */
+  retireLegacyOperators(): void {
+    this.transaction(() => {
+      const legacy = this.database
+        .query<{ voice_session_id: string; thread_generation: number; context_epoch: number }, []>(`
+        SELECT voice_session_id, thread_generation, context_epoch FROM operator_thread_bindings b
+        WHERE status = 'active' AND driver = 't3'
+          AND NOT EXISTS (SELECT 1 FROM deletion_operation_sessions s
+            JOIN deletion_operations o USING (deletion_operation_id)
+            WHERE s.session_id = b.voice_session_id AND o.state <> 'finalized')
+      `)
+        .all();
+      this.operatorDriver = "brain";
+      for (const row of legacy) {
+        const sessionId = row.voice_session_id;
+        if (
+          this.database
+            .query(`SELECT 1 FROM task_dispatches WHERE session_id = ?
+            AND state NOT IN ('completed','failed','cancelled') LIMIT 1`)
+            .get(sessionId)
+        )
+          throw new Error("Finish or cancel outstanding legacy T3 work before upgrading Overseer");
+        this.advanceOperatorGeneration(sessionId, row);
+      }
+    });
+  }
+
   /**
    * Advances `operator_thread_bindings` to a fresh unbound generation when a locked phone session
    * unlocks (`owner_locked` -> `owner_unlocked`) and already had a pre-unlock `external_phone`
@@ -2810,25 +2838,32 @@ export class Ledger {
         )
         .get(voiceSessionId);
       if (!current || current.opencode_session_id === null) return false;
-      const now = new Date().toISOString();
-      this.database
-        .query(
-          `UPDATE operator_thread_bindings
-           SET status = 'superseded', updated_at = ?
-           WHERE voice_session_id = ? AND thread_generation = ? AND status = 'active'`,
-        )
-        .run(now, voiceSessionId, current.thread_generation);
-      this.insertOperatorGenerationInside(
-        {
-          voiceSessionId,
-          threadGeneration: current.thread_generation + 1,
-          contextEpoch: current.context_epoch + 1,
-        },
-        this.session(voiceSessionId).last_event_sequence,
-        now,
-      );
+      this.advanceOperatorGeneration(voiceSessionId, current);
       return true;
     });
+  }
+
+  private advanceOperatorGeneration(
+    voiceSessionId: string,
+    current: { thread_generation: number; context_epoch: number },
+  ) {
+    const now = new Date().toISOString();
+    this.database
+      .query(
+        `UPDATE operator_thread_bindings
+           SET status = 'superseded', updated_at = ?
+           WHERE voice_session_id = ? AND thread_generation = ? AND status = 'active'`,
+      )
+      .run(now, voiceSessionId, current.thread_generation);
+    this.insertOperatorGenerationInside(
+      {
+        voiceSessionId,
+        threadGeneration: current.thread_generation + 1,
+        contextEpoch: current.context_epoch + 1,
+      },
+      this.session(voiceSessionId).last_event_sequence,
+      now,
+    );
   }
 
   operatorBindingHistory(voiceSessionId: string): OperatorBindingRecord[] {

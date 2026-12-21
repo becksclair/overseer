@@ -6,7 +6,7 @@ description: Run a real Overseer voice call with no human and no microphone - sp
 # Verify Overseer voice
 
 `bun run voice:selftest` places a real call: real OpenAI GPT-Live session (`gpt-live-1.2`), real
-T3 Code operator thread, real desktop app. Only the microphone is replaced. It is isolated from the user's own
+desktop app and a disposable Brain session. Only the microphone is replaced. It is isolated from the user's own
 Overseer: its own daemon port, ledger and control token, and its own Electron profile.
 
 For Android, follow [the emulator voice runbook](../../../docs/testing/android-openai-voice.md#emulator-microphone-and-speaker-on-macos). `bun run android:voice:selftest` drives the installed debug APK through the T3 Device panel, injects speech at the virtual microphone, and records the guest speaker. Use its ledger and recording together to verify what the operator did and what the caller heard.
@@ -41,8 +41,7 @@ bun run voice:selftest --say "Which git branch is the overseer project on right 
 - The daemon is run from source, so daemon, provider and persona changes need no build.
 - The operator has full access to this machine. Keep prompts read-only unless the task is to
   test a change the user asked for.
-- A run costs real OpenAI voice minutes and creates one thread in the T3 "Overseer" project,
-  settled on hang-up.
+- A run costs real OpenAI voice minutes and uses its own temporary ledger.
 - The call is recorded unless `--no-record` is given. OpenAI keeps a stored call for 30 days.
 
 ### A live conversation
@@ -196,14 +195,8 @@ recording for her.
    silences by the response delays and the recording. Lines are grouped by pauses, so in a fast
    exchange her reply can join her previous line; the recording has the true order.
 
-   The background look-up thread is not in `report.json` (`operatorThreads` holds only the
-   operator). It exists only once a look-up fired, on `OVERSEER_BACKGROUND_INSTANCE` when that
-   is set and on the operator's instance otherwise. Find it in T3 with `t3_thread_list`: it is
-   titled "Voice <minute>" like the operator's thread and like any run started in the same
-   minute, so confirm it by matching the conversation quoted in its prompts to the run's
-   transcript. A completed reply other than "Nothing relevant" is a brief eligible for delivery
-   (it can still miss her if the call ends while she is speaking); a reply from a look-up that
-   did not complete (failed, timed out, or stopped for approval and cancelled) never reached her.
+   Quiet preparation runs in disposable Brain contexts. Check the call events for delivery.
+   The harness disables startup inbox reads even with inherited production settings.
 
 4. **Listen.** The transcript shows what was said; only `recording.m4a` shows how: whether a
    laugh or hum is performed or read out, the pacing, silences. Judge both.
@@ -245,8 +238,6 @@ recording for her.
 Run these before blaming the app:
 
 ```sh
-curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:3773/   # T3 Code up: 200
-ls ~/.overseer/t3-mcp-client.json                                  # signed in (bun run t3:sign-in)
 grep -c '^OPENAI_API_KEY=' .env                                    # key present: 1
 ```
 
@@ -276,8 +267,7 @@ Every run writes `.overseer/voice-selftest/<timestamp>/` (gitignored, kept after
     original (`*.wav`, user left, assistant right) sits beside it.
   - `recordingAnalysis`: when each side spoke, and `responseDelaysMs` - how long the assistant
     took to start speaking after each time the user stopped.
-  - `operatorThreads[]`: T3 thread ids. Read one with the T3 `t3_thread_read` tool
-    (`view: "activity"`) to see the operator's commands and replies.
+  - `operatorThreads[]` lists bound Brain threads in the disposable ledger.
   - `pageErrors[]`, and on failure `error` and `lastSnapshot`.
 - `daemon.log`, `desktop.log`.
 
@@ -286,8 +276,7 @@ not just a zero exit code. The exit code only says every turn settled.
 
 ## Cleanup
 
-The driver hangs up (also after a failed turn), waits for the daemon to settle the operator
-thread, stops the two processes it started and deletes its scratch folder (ledger, Electron
+The driver hangs up (also after a failed turn), stops the two processes it started and deletes its scratch folder (ledger, Electron
 profile, WAV clips). A run that fails before the call connects leaves no thread. It never touches the user's daemon on
 port 8787, `~/.overseer/control-token`, or their ledger. If a run is killed hard, look for
 leftovers with `pgrep -fl overseer-voice-selftest` and kill only those pids.
