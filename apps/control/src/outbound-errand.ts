@@ -4460,6 +4460,7 @@ export class OutboundErrandOrchestrator {
           (await judge({
             goal: active.brief.goal,
             authority: active.brief.mandate?.action,
+            partySize: active.brief.mandate?.partySize,
             noticeRequested: active.brief.mandate?.requested?.includes("notice"),
             privateObjective: await scrubObjective(snapshot, scrubOpts),
             details: active.brief.orderOrDetails,
@@ -4949,6 +4950,7 @@ export class OutboundErrandOrchestrator {
             details: matchedErrand.brief?.orderOrDetails,
             ownerDecisions: matchedErrand.brief?.ownerInstructions,
             authority: matchedErrand.brief?.mandate?.action,
+            partySize: matchedErrand.brief?.mandate?.partySize,
             noticeRequested: matchedErrand.brief?.mandate?.requested?.includes("notice"),
             previousTerms: matchedErrand.acceptedTerms?.summary,
             turns,

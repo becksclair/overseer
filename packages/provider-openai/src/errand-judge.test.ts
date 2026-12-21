@@ -170,3 +170,41 @@ test.each([0.4, 0.99])(
     expect(review?.supportingTurns ?? []).toEqual(confidence < 0.75 ? [1] : []);
   },
 );
+
+test.each(["price_1_each", "price_1_total", "none", "price_1"])(
+  "bind the group basis to a selected price or abstain: %s",
+  async (choice) => {
+    const prices = [
+      { turn: 0, value: "4 euros", segment: "El suplemento son 4 euros." },
+      { turn: 0, value: "24 euros", segment: "El arroz son 24 euros." },
+    ];
+    const result = await createErrandJudge({
+      apiKey: "fixture",
+      fetch: (async (_, opts) => {
+        const body = JSON.parse(String(opts?.body));
+        expect(body.questions[2].choices.map((v: { value: string }) => v.value)).toEqual([
+          "none",
+          "price_0_each",
+          "price_0_total",
+          "price_1_each",
+          "price_1_total",
+        ]);
+        return Response.json({
+          answers: ["answered", "turn_0", choice].map((answer) => ({
+            choice: answer,
+            confidence: 1,
+          })),
+        });
+      }) as typeof fetch,
+    })({
+      goal: "Consulta el precio para dos",
+      partySize: 2,
+      turns: [{ speaker: "venue", text: prices.map((p) => p.segment).join(" ") }],
+      prices,
+    });
+    if (choice === "price_1_each" || choice === "price_1_total") {
+      expect(result?.price).toEqual(prices[1]);
+      expect(result?.priceBasis).toBe(choice === "price_1_each" ? "each" : "total");
+    } else expect(result?.price ?? null).toBeNull();
+  },
+);

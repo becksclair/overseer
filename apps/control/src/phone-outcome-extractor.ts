@@ -310,7 +310,11 @@ function groupPriceNotes(
   const people = context.mandate?.partySize;
   const min = minimum ? Number(minimumDiners.exec(normalizeQuoteNumbers(minimum))?.[1]) : undefined;
   const spanish = context.language !== "en";
-  const clauses = [price];
+  const clauses = [
+    people && context.review?.priceBasis === "total"
+      ? price + (spanish ? " en total para " : " total for ") + people
+      : price,
+  ];
   if (
     people &&
     perPerson &&
@@ -356,7 +360,7 @@ function groupPriceNotes(
           ? "no pude confirmar la antelación"
           : "advance notice unconfirmed",
     );
-  return clauses.join(", ").replace(/\.+$/u, "") + ".";
+  return clauses.join(", ").replace(/[.;,\s]+$/u, "") + ".";
 }
 
 export function confirmedInterval(lastTurn: string) {
@@ -451,13 +455,10 @@ function extractMatches(regex: RegExp, text: string, captureGroup = 0): string[]
 
 function extractFactsFromTurn(
   turn: TranscriptTurn,
-  sourceSessionId: string,
   pickupRequired: boolean,
   pickupContext: boolean,
   groupEnquiry: boolean,
-  previousPrice: string | undefined,
-  selectedQuote: boolean,
-): Array<{ field: SpeakerAttributedFactField; value: string }> {
+): Array<{ field: SpeakerAttributedFactField; value: string; selected?: boolean }> {
   const found: Array<{ field: SpeakerAttributedFactField; value: string }> = [];
   const pushAll = (field: SpeakerAttributedFactField, values: string[]) => {
     for (const value of values) {
@@ -468,6 +469,7 @@ function extractFactsFromTurn(
   pushAll("confirmation_ref", jobTickets(turn.text));
   pushAll("confirmation_ref", extractMatches(CONFIRMATION_REF_RE, turn.text, 1));
   pushAll("part_number", extractMatches(PART_NUMBER_RE, turn.text, 1));
+  if (turn.speaker === "assistant") pushAll("price", extractMatches(PRICE_RE, turn.text));
   const statement = groupEnquiry
     ? turn.text.replace(
         /,\s+(?=(?:son|ser[ií]an|cuesta|sino|en realidad|no|m[ií]nimo)\b)|\s+(?:y|and) (?=no\b)/giu,
@@ -482,51 +484,6 @@ function extractFactsFromTurn(
           text,
         ),
     );
-  const prices = affirmativeClauses.filter(
-    (text) =>
-      !/\b(?:deposit|depósito|anticipo|señal|fee|recargo|tip|propina|discount|descuento|paid|pagado|tax alone)\b/iu.test(
-        text,
-      ),
-  );
-  for (const clause of prices) {
-    const text = groupEnquiry ? normalizeQuoteNumbers(clause) : clause;
-    if (groupEnquiry && /\b(?:cien(?:to)?|mil|\w+cient[ao]s)\b/u.test(normalizeFactValue(clause)))
-      continue;
-    let quoted = text;
-    // A unit rate can share its currency with an explicit total in this
-    // sentence. It remains a candidate until selected by the reviewer.
-    if (
-      groupEnquiry &&
-      selectedQuote &&
-      /(?:€|\beuros?\b)/iu.test(text) &&
-      !/[£$]|\b(?:usd|gbp|pounds?|dollars?)\b/iu.test(text)
-    )
-      quoted = text.replace(
-        /\b(\d+(?:[,.]\d{1,2})?) por (persona|comensal|cabeza)\b/giu,
-        "$1 euros por $2",
-      );
-    if (
-      groupEnquiry &&
-      turn.speaker === "venue" &&
-      previousPrice &&
-      euroCents(previousPrice) !== undefined &&
-      !/[€£$]|\b(?:eur|euros?|dollars?|pounds?|gbp|usd)\b/iu.test(text)
-    ) {
-      // Speech recognition can render "veinticuatro con cincuenta" as 24,50.
-      const amount = /\b(\d+[,.]\d{2}) por (?:persona|comensal|cabeza)(?=\s*[,.;!]|$)/u.exec(text);
-      if (amount) {
-        // The semantic review selects the relevant quote. A decimal alone
-        // does not establish that a different item shares this currency.
-        if (selectedQuote || amount.index === 0) {
-          quoted =
-            text.slice(0, amount.index) +
-            amount[0].replace(" por ", " euros por ") +
-            text.slice(amount.index + amount[0].length);
-        }
-      }
-    }
-    pushAll("price", extractMatches(PRICE_RE, quoted, 0));
-  }
   // Keep the venue's words, including minutes. A change of shop hours alone
   // is not a pickup window, even if it follows a question about collection.
   if (pickupRequired && turn.speaker === "venue") {
@@ -561,7 +518,7 @@ function extractFactsFromTurn(
     }
   }
   // "We'll call you back in two hours" is a watchdog deadline, not pickup.
-  const schedule = affirmativeClauses.filter(
+  const schedule = (groupEnquiry && !pickupRequired ? [] : affirmativeClauses).filter(
     (sentence) =>
       !/\b(?:open|opens|close|closed|closes|cerrad[oa]s?|abrimos|cerramos|horario|opening hours|closing time)\b/iu.test(
         sentence,
@@ -597,7 +554,6 @@ function extractFactsFromTurn(
   pushAll("address", extractMatches(ADDRESS_RE, turn.text, 0));
   pushAll("substitution", extractMatches(SUBSTITUTION_RE, turn.text, 0));
 
-  void sourceSessionId;
   return found;
 }
 
@@ -621,33 +577,35 @@ export function extractTranscriptTurns(
   return turns;
 }
 
-/**
- * Rigorous speaker-attributed phone outcome extractor:
- * 1. Venue evidence required: accepted terms & `confirmed` require venue turns (or assistant
- *    readback explicitly affirmed in a subsequent venue turn). Assistant-only turns NEVER confirm.
- * 2. Corrections win: chronologically last venue-confirmed value supersedes earlier quotes.
- * 3. Rich classification: `confirmed | partial | pending_callback | uncertain | declined |
- *    unanswered | escalated | failed`.
- * 4. Natural readback summary & safe memory gate with provenance.
- */
-// Candidate values are grounded in venue speech. The model picks their meaning
-// in the same post-call decision that checks the owner's authority.
+// Enumerate amounts before interpreting any clauses. The reviewer sees the full
+// venue segment, including negations, fees and other alternatives.
+function amountsInSegment(segment: string, previousPrice?: string) {
+  let text = normalizeQuoteNumbers(segment).replace(/\bveintiun(?= euros?\b| €)/gu, "21");
+  // Unsupported hundreds must not turn "ciento cuarenta y cuatro" into €44.
+  text = text.replace(/\b(?:cien(?:to)?|mil|\w+cient[ao]s)\s+\d+(?:[.,]\d+)?\b/gu, " ");
+  if (!/[£$]|\b(?:usd|gbp|pounds?|dollars?)\b/iu.test(text)) {
+    if (/(?:€|\beuros?\b)/iu.test(text)) {
+      text = text.replace(
+        /(?<![€\d.,])\b(\d+(?:[,.]\d{1,2})?) por (persona|comensal|cabeza)\b/giu,
+        "$1 euros por $2",
+      );
+    } else if (previousPrice && euroCents(previousPrice) !== undefined && !/\beur\b/iu.test(text)) {
+      text = text.replace(/\b(\d+[,.]\d{2}) por (persona|comensal|cabeza)\b/giu, "$1 euros por $2");
+    }
+  }
+  const literal = extractMatches(PRICE_RE, segment);
+  return extractMatches(PRICE_RE, text).map(
+    (value) => literal.find((v) => normalizeFactValue(v) === value) ?? value,
+  );
+}
+
 export function quoteCandidates(turns: readonly Pick<TranscriptTurn, "speaker" | "text">[]) {
   const prices: { turn: number; value: string; segment: string }[] = [];
   turns.forEach(({ speaker, text }, turn) => {
     if (speaker !== "venue") return;
     for (const segment of text.split(/(?<=[.!?;])\s+/u)) {
-      const items = extractFactsFromTurn(
-        { speaker, text: segment, turnIndex: turn, observedAt: "" },
-        "",
-        false,
-        false,
-        true,
-        prices.at(-1)?.value,
-        true,
-      );
-      for (const item of items)
-        if (item.field === "price") prices.push({ turn, value: item.value, segment });
+      for (const value of amountsInSegment(segment, prices.at(-1)?.value))
+        prices.push({ turn, value, segment });
     }
   });
   return prices;
@@ -670,7 +628,7 @@ export function conditionCandidates(
       if (includeClauses) {
         const spans = new Set(
           text
-            .split(/(?<=[.!?;])\s+|,\s+/u)
+            .split(/(?<=[.!?;])\s+|,\s+|(?<=[\p{Ll}\d])\s+(?=\p{Lu})/u)
             .map((part) => part.trim())
             .filter(Boolean),
         );
@@ -682,7 +640,17 @@ export function conditionCandidates(
         // narrow candidates for turns containing several offers.
         if (
           forReview &&
-          [...spans].every((v) => v.length <= 360) &&
+          [...spans].every((v) => {
+            const match = conditionPattern[kind].exec(v);
+            return (
+              v.length <= 360 &&
+              (!match ||
+                !v
+                  .slice(match.index + match[0].length)
+                  .trim()
+                  .replace(/[.!?;]+$/u, ""))
+            );
+          }) &&
           [...text.matchAll(new RegExp(conditionPattern[kind].source, "giu"))].length <= 1
         )
           continue;
@@ -721,19 +689,16 @@ export function extractSpeakerAttributedOutcome(
   const candidates = reviewed ? quoteCandidates(turns) : [];
   const selectedOffer =
     selectedPrice &&
-    candidates.find((p) => p.turn === selectedPrice.turn && p.value === selectedPrice.value);
-  const distinctOffers = candidates.length > 1;
-  const unit =
-    selectedOffer && unitPrice.test(selectedOffer.value)
-      ? euroCents(selectedOffer.value)
-      : undefined;
-  const matchesTotal = (value: string) =>
-    unit !== undefined &&
-    !!context.mandate?.partySize &&
-    !unitPrice.test(value) &&
-    euroCents(value) === unit * context.mandate.partySize;
+    candidates.find(
+      (p) =>
+        p.turn === selectedPrice.turn &&
+        p.value === selectedPrice.value &&
+        (selectedPrice.segment === undefined || p.segment === selectedPrice.segment) &&
+        !(context.review?.priceBasis === "total" && unitPrice.test(p.value)),
+    );
   const conflictingOffer =
-    Boolean(selectedPrice && !selectedOffer) || (distinctOffers && !selectedOffer);
+    Boolean(selectedPrice && !selectedOffer) ||
+    (requested.includes("price") && candidates.length > 0 && !selectedOffer);
   const facts: SpeakerAttributedFact[] = [];
   const lastAcceptedValueByField = new Map<SpeakerAttributedFactField, string>();
   const review = context.review;
@@ -765,17 +730,20 @@ export function extractSpeakerAttributedOutcome(
     const prior = turns[turn.turnIndex - 1];
     const rawFacts = extractFactsFromTurn(
       turn,
-      sessionTag,
       !appointment && requested.includes("etaOrTime"),
       lastAcceptedValueByField.has("eta_or_time") ||
         Boolean(context.previousTerms?.etaOrTime) ||
         Boolean(prior?.speaker === "assistant" && requested.includes("etaOrTime")),
-      groupEnquiry,
-      reviewed
-        ? candidates.find((p) => p.turn < turn.turnIndex)?.value
-        : lastAcceptedValueByField.get("price"),
-      selectedPrice?.turn === turn.turnIndex,
+      groupEnquiry && requested.includes("price"),
     );
+    for (const candidate of candidates) {
+      if (candidate.turn === turn.turnIndex)
+        rawFacts.push({
+          field: "price",
+          value: candidate.value,
+          selected: candidate === selectedOffer,
+        });
+    }
 
     if (groupEnquiry && turn.speaker === "venue") {
       // A price alone does not identify which conditions belong to it.
@@ -845,20 +813,24 @@ export function extractSpeakerAttributedOutcome(
       // A caller repeating the owner's ticket identifies the job; it is not
       // a new confirmation code and must not replace one given earlier.
       if (item.field === "confirmation_ref" && knownCodes.has(item.value.toLowerCase())) continue;
+      const accepted = item.field !== "price" || item.selected === true;
+      const value =
+        item.field === "price" &&
+        accepted &&
+        review?.priceBasis === "each" &&
+        !unitPrice.test(item.value)
+          ? item.value + (context.language === "en" ? " per person" : " por persona")
+          : item.value;
       const prevNorm = lastAcceptedValueByField.get(item.field);
-      const nextNorm = normalizeFactValue(item.value);
-      const supersedes = prevNorm !== undefined && prevNorm !== nextNorm;
+      const nextNorm = normalizeFactValue(value);
+      const supersedes = accepted && prevNorm !== undefined && prevNorm !== nextNorm;
       facts.push({
         field: item.field,
-        value: item.value,
+        value,
         speaker: "venue",
         turnIndex: turn.turnIndex,
         ...(supersedes ? { supersedesPrevious: true } : {}),
-        acceptedByVenue:
-          item.field !== "price" ||
-          selectedPrice === undefined ||
-          (selectedPrice?.turn === turn.turnIndex && selectedPrice.value === item.value) ||
-          (!!selectedOffer && turn.turnIndex >= selectedOffer.turn && matchesTotal(item.value)),
+        acceptedByVenue: accepted,
         provenance: {
           sourceKind: "external_claim",
           sourceId: `${sessionTag}:turn:${turn.turnIndex}`,
@@ -886,13 +858,6 @@ export function extractSpeakerAttributedOutcome(
   const confirmationRefFact = latestAccepted("confirmation_ref");
   const etaFact = latestAccepted("eta_or_time");
   const dateFact = latestAccepted("date");
-  const ambiguousPrice =
-    reviewed &&
-    selectedPrice === undefined &&
-    new Set(facts.filter((f) => f.acceptedByVenue && f.field === "price").map((f) => f.value))
-      .size > 1;
-  if (ambiguousPrice)
-    for (const fact of facts) if (fact.field === "price") fact.acceptedByVenue = false;
   const priceFact = latestAccepted("price");
   const perPerson = groupEnquiry
     ? facts.findLast((f) => f.field === "price" && f.acceptedByVenue && unitPrice.test(f.value))
@@ -959,7 +924,7 @@ export function extractSpeakerAttributedOutcome(
       if (verdict === "answered") {
         if (transactional) return "uncertain";
         if (missing.length && context.isCallback) return "pending_callback";
-        return missing.length || ambiguousPrice || conflictingOffer ? "partial" : "confirmed";
+        return missing.length || conflictingOffer ? "partial" : "confirmed";
       }
       return context.escalated ? "escalated" : "uncertain";
     })();
@@ -1133,8 +1098,19 @@ export function extractSpeakerAttributedOutcome(
     notesParts.push(groupPriceNotes(context, priceFact.value, perPerson, minimum, notice));
     for (const i of review?.supportingTurns ?? []) {
       const statement = turns[i];
-      if (statement?.speaker === "venue" && verdict === "answered") notesParts.push(statement.text);
+      if (statement?.speaker === "venue" && verdict === "answered")
+        notesParts.push(
+          context.language === "en"
+            ? "Venue: “" + statement.text + "”"
+            : "El local dijo: «" + statement.text + "»",
+        );
     }
+    if (notesParts.length > 1 && verdict === "answered")
+      notesParts.push(
+        context.language === "en"
+          ? "Information only. No new commitment."
+          : "Solo consulté, sin compromiso.",
+      );
   } else if (classification === "failed") {
     notesParts.push(
       "The call connected, but there was no usable transcript to confirm the result.",

@@ -2119,7 +2119,8 @@ describe("post-call wrap-up, Now.md follow-up, and Hindsight retention", () => {
       ),
     ];
     const orchestrator = createOrchestrator({
-      judgeErrand: async ({ turns }) => ({
+      judgeErrand: async ({ turns, prices }) => ({
+        price: prices?.at(-1),
         verdict: "agreed",
         evidence: turns.findLastIndex((t) => t.speaker === "venue"),
       }),
@@ -5220,7 +5221,11 @@ test("restaurant rehearsal hands over the quote privately without callbacks, cal
   const control = new FakePhoneLineControl();
   const chats: OwnerChatDeliveryInput[] = [];
   const orchestrator = createOrchestrator({
-    judgeErrand: async () => ({ verdict: "answered", evidence: 1 }),
+    judgeErrand: async ({ prices }) => ({
+      price: prices?.at(-1),
+      verdict: "answered",
+      evidence: 1,
+    }),
     getPhoneLineSettings: () => makeSettings(),
     phoneLineControl: control,
     deliverOwnerChat: async (input) => {

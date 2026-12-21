@@ -390,7 +390,8 @@ describe("Callback recovery through the control runtime", () => {
 
       const operators = new StubOperatorManager();
       const runtime = await createOperatorRuntime({
-        judgeCallback: async ({ turns }) => ({
+        judgeCallback: async ({ turns, prices }) => ({
+          price: prices?.at(-1),
           verdict: "answered",
           evidence: turns.findLastIndex((t) => t.speaker === "venue"),
         }),
