@@ -78,7 +78,7 @@ const farewellLocalePacks = defineLocaleCatalog<FarewellLocalePack>({
     departure:
       /^(?:(?:oh|well|okay|all right|alright|so) )*(?:i (?:m|am) (?:(?:so|really|super) )?(?:sleepy|tired|exhausted) )?(?:(?:i (?:m|am) )?(?:(?:already )?tucked (?:in|into) bed|(?:heading (?:off )?to|going to|off to) (?:bed|sleep))|i (?:have to|need to|gotta) go|i (?:m|am) (?:leaving|heading (?:off|out)))(?: now)?$/u,
     clarification:
-      /^(?:(?:oh|hey|wait|so|hm|hmm) )*(?:(?:are )?you (?:leaving|heading (?:off|out|to bed)|signing off|going to bed|off to bed|ready to (?:go|hang up))|want (?:me )?to (?:hang up|end the call)|you off|heading off|off to bed)(?: now| then)?$/u,
+      /^(?:(?:oh|hey|okay|ok|all right|alright|wait|so|hm|hmm) )*(?:(?:are )?you (?:leaving|heading (?:off|out|to bed)|signing off|going to bed|off to bed|ready to (?:go|hang up))|want (?:me )?to (?:hang up|end the call)|you off|heading off|off to bed)(?: now| then)?$/u,
     wordCheck: /\b(?:say|saying|hear) (?:good ?night|night|bye|goodbye)\b/u,
     returnedGoodbye:
       /^(?:(?:yeah|yes|yep|okay|alright|all right) )?(?:talk (?:to you )?tomorrow|catch you tomorrow)$|^(?:alright|all right|okay) (?:darling|love|babe)$/u,
@@ -131,7 +131,7 @@ const farewellLocalePacks = defineLocaleCatalog<FarewellLocalePack>({
     departure:
       /^(?:(?:bueno|vale|pues|venga) )*(?:me voy (?:a dormir|a la cama)|ya estoy en la cama|me tengo que ir)(?: ya)?$/u,
     clarification:
-      /^(?:(?:ah|oye|entonces) )*(?:te vas|te despides|estas despidiendote|quieres (?:que cuelgue|colgar|terminar la llamada)|colgamos)(?: ya)?$/u,
+      /^(?:(?:ah|oye|vale|bueno|entonces) )*(?:te vas|te despides|estas despidiendote|quieres (?:que cuelgue|colgar|terminar la llamada)|colgamos)(?: ya)?$/u,
     wordCheck: /\b(?:dicho|dijiste|oido) (?:buenas noches|adios|hasta luego)\b/u,
     returnedGoodbye: /^(?:(?:si|vale) )?hablamos manana$|^vale (?:carino|amor)$/u,
     affirmative: /^(?:si|vale|claro)(?: por favor)?$/u,
@@ -263,6 +263,7 @@ export class SpokenFarewell {
   #unconfirmedReply = "";
   #turnPhase: "open" | "settling" | "awaiting-release" | "awaiting-caller" | "released" = "open";
   #replyEndMs?: number;
+  #previousReply?: { endMs: number; text: string };
   #lastInput = 0;
   #lastOutput = 0;
   #lastAudible = 0;
@@ -345,6 +346,24 @@ export class SpokenFarewell {
         typeof audioTimeMs === "number" &&
         this.#replyEndMs !== undefined &&
         audioTimeMs > this.#replyEndMs;
+      // GPT-Live can start answering a short “bye” before its transcript arrives.
+      // Only split across a proven gap between the old and new replies.
+      if (
+        hasWords &&
+        this.#previousReply &&
+        typeof audioTimeMs === "number" &&
+        audioTimeMs > this.#previousReply.endMs &&
+        !followsReply &&
+        closingPhrases(delta, false, this.#rules) === "signoff" &&
+        this.#reply.startsWith(this.#previousReply.text)
+      ) {
+        const reply = this.#reply.slice(this.#previousReply.text.length);
+        const end = this.#replyEndMs;
+        this.reset();
+        this.#reply = reply;
+        this.#replyEndMs = end;
+      }
+      if (hasWords) this.#previousReply = undefined;
       // Gemini holds a completed turn briefly for late transcripts. Keep a new
       // caller utterance, but only the next turn can supply its reciprocal goodbye.
       const duringSettle = this.#canStartDuringSettle();
@@ -386,6 +405,14 @@ export class SpokenFarewell {
         return;
       }
       if (!this.#caller && this.#turnPhase !== "awaiting-caller") return;
+      if (
+        typeof audioTimeMs === "number" &&
+        this.#replyEndMs !== undefined &&
+        audioTimeMs - this.#replyEndMs > 1600 &&
+        !this.pending &&
+        this.#turnPhase === "open"
+      )
+        this.#previousReply = { endMs: this.#replyEndMs, text: this.#reply };
       this.#lastOutput = now;
       this.#reply = (this.#reply + delta).slice(-512);
       if (typeof audioTimeMs === "number") this.#replyEndMs = audioTimeMs;
@@ -491,6 +518,7 @@ export class SpokenFarewell {
     this.#unconfirmedReply = "";
     this.#turnPhase = "open";
     this.#replyEndMs = undefined;
+    this.#previousReply = undefined;
     this.#lastAudible = 0;
     this.#closing = undefined;
     this.#answeredWrapUp = false;

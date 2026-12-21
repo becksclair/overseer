@@ -678,6 +678,7 @@ test.each([
   ["Bye.", "You can take care of that tomorrow.", "Alright darling.", 0],
   ["Bye.", "I see you found the file.", "Alright darling.", 0],
   ["Bye.", "You heading off, Bex?", "Yep.", 1],
+  ["Bye.", "Okay, are you leaving?", "Yep.", 1],
   ["Bye.", "Did you say you were leaving?", "Yes.", 0],
   ["Bye.", "Oh, you leaving?", "Yep, talk tomorrow.", 1],
   ["Bye.", "Oh, you leaving?", "Alright darling.", 0],
@@ -889,6 +890,7 @@ test.each([
   ["Me voy a dormir. Buenas noches.", "Buenas noches, cariño.", "", 1],
   ["Adiós.", "¿Te vas?", "Sí.", 1],
   ["Adiós.", "¿Te vas, cariño?", "Sí.", 1],
+  ["Adiós.", "¿Vale, te vas?", "Sí.", 1],
   ["Adiós.", "¿Has dicho adiós?", "Sí.", 0],
   ["Adiós.", "Adiós.", "Vale, cariño.", 1],
   ["Adiós.", "Adiós.", "Hablamos mañana.", 1],
@@ -951,3 +953,19 @@ test.each(["Goodnight, darling.", "Goodnight, darling. Sleep well, yeah?"])(
     expect(ended).toBe(1);
   },
 );
+
+test("a fast clarification can start before the transcript of an unexpected bye", () => {
+  let ended = 0;
+  const call = new SpokenFarewell(() => ended++);
+  call.hear("user", "What makes a rainbow?", 14200);
+  call.hear("assistant", "Sunlight and rain.", 25600);
+  jest.advanceTimersByTime(10600);
+  call.hear("assistant", " Oh,", 36000);
+  call.hear("user", " Bye", 36000);
+  call.hear("assistant", " you leaving?", 36400);
+  jest.advanceTimersByTime(6000);
+  expect(ended).toBe(0);
+  call.hear("user", "Yep.", 45000);
+  jest.advanceTimersByTime(2500);
+  expect(ended).toBe(1);
+});
