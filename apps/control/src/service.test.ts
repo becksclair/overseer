@@ -3648,6 +3648,16 @@ describe("control service", () => {
         expiresAt: new Date(Date.now() + 60000).toISOString(),
         dedupeKey: "wa-test",
       });
+      const [original] = ledger.phoneErrands.listInboxItems();
+      for (let index = 0; index < 201; index++) {
+        ledger.phoneErrands.upsertInboxItem({
+          ...original!,
+          kind: "call_summary",
+          itemId: "call-" + index,
+          dedupeKey: "call-" + index,
+          updatedAt: new Date(Date.parse(now) + index + 1).toISOString(),
+        });
+      }
       await inbox.next("phone_inbox.changed");
       expect(await send("get")).toMatchObject({
         ok: true,

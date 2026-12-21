@@ -1750,34 +1750,43 @@ export class PhoneErrandStore {
     nowIso?: string;
     includeExpired?: boolean;
     limit?: number;
+    kind?: PhoneInboxItem["kind"];
   }): PhoneInboxItem[] {
     const limit = Math.max(1, Math.min(200, options?.limit ?? 100));
     if (options?.includeExpired) {
       const rows = this.#database
-        .query<PhoneInboxItemRow, [number]>(
-          "SELECT * FROM phone_inbox_items ORDER BY updated_at DESC LIMIT ?",
+        .query<PhoneInboxItemRow, [string | null, string | null, number]>(
+          "SELECT * FROM phone_inbox_items WHERE (? IS NULL OR kind=?) ORDER BY updated_at DESC LIMIT ?",
         )
-        .all(limit);
+        .all(options.kind ?? null, options.kind ?? null, limit);
       return rows.map(rowToInboxItem);
     }
     const nowIso = toCanonicalUtcIso(options?.nowIso ?? new Date().toISOString());
     const rows = this.#database
-      .query<PhoneInboxItemRow, [string, number]>(
+      .query<PhoneInboxItemRow, [string, string | null, string | null, number]>(
         `
         SELECT * FROM phone_inbox_items
-        WHERE state <> 'expired' AND expires_at > ?
+        WHERE state <> 'expired' AND expires_at > ? AND (? IS NULL OR kind=?)
         ORDER BY updated_at DESC
         LIMIT ?
       `,
       )
-      .all(nowIso, limit);
+      .all(nowIso, options?.kind ?? null, options?.kind ?? null, limit);
     return rows.map(rowToInboxItem);
   }
 
-  getInboxSnapshot(nowIso = new Date().toISOString()): PhoneInboxSnapshot {
+  hasCurrentWhatsAppItem(itemId: string): boolean {
+    return !!this.#database
+      .query(
+        "SELECT 1 FROM phone_inbox_items WHERE item_id=? AND kind='whatsapp' AND state<>'expired' AND expires_at>?",
+      )
+      .get(itemId, new Date().toISOString());
+  }
+
+  getInboxSnapshot(nowIso = new Date().toISOString(), kind?: "whatsapp"): PhoneInboxSnapshot {
     const canonicalNow = toCanonicalUtcIso(nowIso);
-    const items = this.listInboxItems({ nowIso: canonicalNow, limit: 200 });
-    const pendingDecisions = this.listPendingDecisionCards(canonicalNow);
+    const items = this.listInboxItems({ nowIso: canonicalNow, limit: 200, kind });
+    const pendingDecisions = kind ? [] : this.listPendingDecisionCards(canonicalNow);
     const unreadCount = items.filter((item) => item.state === "unread").length;
     return phoneInboxSnapshotSchema.parse({
       items,

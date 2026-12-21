@@ -1182,7 +1182,10 @@ async function main(): Promise<void> {
     const startup = await whatsappStartup(read, (e) => {
       throw e;
     });
-    invariant(startup.includes(SYNTHETIC_TEXT_1), "Ambient omitted the fixture DM");
+    invariant(
+      startup.completed && startup.brief.includes(SYNTHETIC_TEXT_1),
+      "Ambient omitted the fixture DM",
+    );
     const invocation = fakeBrain.invocations[0];
     invariant(invocation, "Hydration subagent recorded no prompt invocation.");
     invariant(

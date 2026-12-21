@@ -5832,30 +5832,16 @@ export function createControlService(options: ControlServiceOptions = {}) {
               const { action } = command;
               if (access === "whatsapp") {
                 if (action === "get") {
-                  const snapshot = store.getInboxSnapshot();
-                  const items = snapshot.items.filter((item) => item.kind === "whatsapp");
                   send({
                     ...envelope,
                     ok: true,
                     action,
-                    snapshot: {
-                      ...snapshot,
-                      items,
-                      pendingDecisions: [],
-                      unreadCount: items.filter((item) => item.state === "unread").length,
-                    },
+                    snapshot: store.getInboxSnapshot(undefined, "whatsapp"),
                   });
                   return;
                 }
                 if (action !== "review" && action !== "remove") return deny();
-                if (
-                  !store
-                    .getInboxSnapshot()
-                    .items.some(
-                      (item) => item.itemId === command.itemId && item.kind === "whatsapp",
-                    )
-                )
-                  return deny();
+                if (!store.hasCurrentWhatsAppItem(command.itemId)) return deny();
               }
               if (action === "get") {
                 delete data.phoneUnlock;

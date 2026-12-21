@@ -804,7 +804,10 @@ async function androidVoiceFixture(
   return { ...androidCallTransport(runtime), runtime, gateway, operator, manager };
 }
 
-function androidCallTransport(runtime: Awaited<ReturnType<typeof createOperatorRuntime>>) {
+function androidCallTransport(
+  runtime: Awaited<ReturnType<typeof createOperatorRuntime>>,
+  sessionId = "voice-1",
+) {
   let socket: Inbox | undefined;
   const control = async (
     type: "start" | "resume",
@@ -816,7 +819,7 @@ function androidCallTransport(runtime: Awaited<ReturnType<typeof createOperatorR
     socket.socket.send(
       JSON.stringify({
         type,
-        sessionId: "voice-1",
+        sessionId,
         owner: "android",
         provider: "openai",
         voiceCallId,
@@ -839,7 +842,7 @@ function androidCallTransport(runtime: Awaited<ReturnType<typeof createOperatorR
       method,
       headers: { "Content-Type": "application/json", authorization: options.device ?? "phone" },
       body: JSON.stringify({
-        sessionId: "voice-1",
+        sessionId,
         connectionEpoch,
         voiceCallId,
         reason: options.reason,
@@ -1653,6 +1656,115 @@ describe("local context at call startup", () => {
       }
     },
   );
+
+  test("the remaining owner call can still recognize an answer after the first call closes", async () => {
+    let first = true;
+    const fixture = await localCallFixture({
+      whatsappRead: async (tool) => {
+        if (tool !== "search_messages") return { chats: [] };
+        const time = new Date().toISOString();
+        const chat = { id: "dm", kind: "direct", name: "Nora" };
+        const base = { chat_id: "dm", time, kind: "text" };
+        return {
+          chats: [chat],
+          messages: first
+            ? [
+                { ...base, id: "aside", text: "A cat", from_me: false },
+                {
+                  ...base,
+                  id: "out",
+                  text: "When?",
+                  from_me: true,
+                  origin: "connector",
+                  send_outcome: "accepted",
+                },
+              ]
+            : [{ ...base, id: "answer", text: "Thursday", from_me: false }],
+        };
+      },
+      judgeWhatsAppReply: async (input) =>
+        input.incoming === "Thursday" && input.outgoing === "When?",
+    });
+    const other = androidCallTransport(fixture.runtime, "voice-2");
+    try {
+      const primary = await fixture.begin();
+      expect((await primary.signal("POST")).ok).toBeTrue();
+      const id = crypto.randomUUID();
+      const epoch = await other.control("start", id);
+      expect((await other.call("POST", epoch, id)).ok).toBeTrue();
+      const push = () =>
+        fixture.runtime.whatsappActivity(
+          { chat_id: "dm", chat_kind: "direct", kinds: ["message"] },
+          new Date().toISOString(),
+        );
+      await push();
+      expect((await primary.signal("DELETE")).ok).toBeTrue();
+      first = false;
+      await push();
+      expect(fixture.gateway.nudges).toEqual(["WhatsApp · Nora · Thursday"]);
+      await other.call("DELETE", epoch, id);
+    } finally {
+      await other.dropControl();
+      await fixture.close();
+    }
+  });
+
+  test("an aborted WhatsApp judgment can retry and nudge once", async () => {
+    const abort = new AbortController();
+    const fixture = await localCallFixture({
+      whatsappRead: async (tool) =>
+        tool === "search_messages"
+          ? {
+              chats: [{ id: "dm", kind: "direct", name: "Nora" }],
+              messages: [
+                {
+                  id: "in",
+                  chat_id: "dm",
+                  time: new Date().toISOString(),
+                  kind: "text",
+                  text: "Thursday",
+                  from_me: false,
+                },
+                {
+                  id: "out",
+                  chat_id: "dm",
+                  time: new Date().toISOString(),
+                  kind: "text",
+                  text: "When?",
+                  from_me: true,
+                  origin: "connector",
+                  send_outcome: "accepted",
+                },
+              ],
+            }
+          : { chats: [] },
+      judgeWhatsAppReply: async () => {
+        abort.abort();
+        return true;
+      },
+    });
+    try {
+      const call = await fixture.begin();
+      expect((await call.signal("POST")).ok).toBeTrue();
+      const push = (signal?: AbortSignal) =>
+        fixture.runtime.whatsappActivity(
+          { chat_id: "dm", chat_kind: "direct", kinds: ["message"] },
+          new Date().toISOString(),
+          "auto",
+          signal,
+        );
+      await push(abort.signal).catch((e) => {
+        if (!abort.signal.aborted) throw e;
+      });
+      expect(fixture.gateway.nudges).toEqual([]);
+      await push();
+      await push();
+      expect(fixture.gateway.nudges).toEqual(["WhatsApp · Nora · Thursday"]);
+      expect(fixture.ledger.phoneErrands.getInboxSnapshot().unreadCount).toBe(1);
+    } finally {
+      await fixture.close();
+    }
+  });
 
   test("native WhatsApp keeps group chatter out and announces a reply once without reading its card", async () => {
     const direct = { id: "dm", kind: "direct", name: "Lin" };

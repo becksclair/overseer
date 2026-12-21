@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { Ledger } from "./ledger.ts";
 import {
   recordWhatsApp,
+  whatsappStartup,
   whatsappUpdates,
   whatsappServer,
   startWhatsAppSubscriptions,
@@ -145,14 +146,17 @@ test("an explicit quote answers the earlier of two sends even when delivered out
   const sends = new Map();
   const push = () =>
     whatsappUpdates(
-      async (_, args) => ({
-        chats: [chat],
-        messages: history.filter(
-          (m) =>
-            Date.parse(m.time) >= Date.parse(String(args.since)) &&
-            (!args.until || Date.parse(m.time) < Date.parse(String(args.until))),
-        ),
-      }),
+      async (tool, args) =>
+        tool === "get_unread_messages"
+          ? { chats: [{ ...chat, messages: history.filter((m) => !m.from_me) }] }
+          : {
+              chats: [chat],
+              messages: history.filter(
+                (m) =>
+                  Date.parse(m.time) >= Date.parse(String(args.since)) &&
+                  (!args.until || Date.parse(m.time) < Date.parse(String(args.until))),
+              ),
+            },
       event,
       "2026-12-21T11:41:00Z",
       AbortSignal.timeout(1000),
@@ -165,6 +169,7 @@ test("an explicit quote answers the earlier of two sends even when delivered out
     recordWhatsApp(ledger, first!, false);
     const answer = { ...message("Thursday", "38"), quote: { id: "survey", from_me: true } };
     history.splice(1, 0, answer);
+    history.unshift(message("newer", "41"));
     const delayed = (await push()).find((m) => m.summary === "Thursday");
     expect(delayed).toBeDefined();
     expect(delayed?.sentText).toBe("survey");
@@ -172,4 +177,20 @@ test("an explicit quote answers the earlier of two sends even when delivered out
   } finally {
     ledger.close();
   }
+});
+
+test("an unavailable half of startup is retried and partial results are not cached as complete", async () => {
+  let offline = true;
+  let reads = 0;
+  const read: import("./whatsapp-awareness.ts").WhatsAppRead = async (_, args) => {
+    if (args.actionable) {
+      reads++;
+      if (offline) throw new Error("offline");
+    }
+    return { chats: [] };
+  };
+  expect(await whatsappStartup(read)).toMatchObject({ completed: false });
+  expect(reads).toBeGreaterThan(1);
+  offline = false;
+  expect(await whatsappStartup(read)).toMatchObject({ completed: true, brief: "" });
 });

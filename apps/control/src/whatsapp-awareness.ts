@@ -156,7 +156,16 @@ async function inbox(
 
 export async function whatsappStartup(read: WhatsAppRead, onError?: (error: unknown) => void) {
   const signal = AbortSignal.timeout(20_000);
-  const results = await Promise.allSettled([inbox(read, false, signal), inbox(read, true, signal)]);
+  const load = async (actionable: boolean) => {
+    try {
+      return await inbox(read, actionable, signal);
+    } catch (error) {
+      if (signal.aborted) throw error;
+      await Bun.sleep(250);
+      return inbox(read, actionable, signal);
+    }
+  };
+  const results = await Promise.allSettled([load(false), load(true)]);
   const facts = new Map<string, string>();
   for (const [index, result] of results.entries()) {
     if (result.status === "rejected") {
@@ -168,7 +177,10 @@ export async function whatsappStartup(read: WhatsAppRead, onError?: (error: unkn
       facts.set(u.key, index ? "May need a reply · " + line : line);
     }
   }
-  return [...facts.values()].join("\n");
+  return {
+    completed: results.every((r) => r.status === "fulfilled"),
+    brief: [...facts.values()].join("\n"),
+  };
 }
 
 export async function whatsappUpdates(
@@ -220,23 +232,41 @@ export async function whatsappUpdates(
       }
     };
     await collect({ since });
-    // Event pointers advance by observation sequence, but WhatsApp search uses
-    // sender time. If the pointer has no new hit, look behind the watermark.
-    if (
-      ledger &&
-      previous &&
-      Date.parse(since) > start &&
-      !direct?.is_self_chat &&
-      !messages.some(
+    // Chat pointers track observations, while searches use sender time. A burst can
+    // include an older unread DM and a current message, even on a successful forward read.
+    if (ledger && previous && Date.parse(since) > start && !direct?.is_self_chat) {
+      const hasNew = messages.some(
         (m) =>
           !m.from_me &&
           !m.deleted &&
           !ledger.database
             .query("SELECT 1 FROM whatsapp_deliveries WHERE item_id=?")
             .get(key(m.chat_id, "message", m.id)),
-      )
-    ) {
-      await collect({ since: new Date(start).toISOString(), until: since });
+      );
+      if (!hasNew) await collect({ since: new Date(start).toISOString(), until: since });
+      else {
+        const earlier: z.infer<typeof message>[] = [];
+        for await (const p of pages(
+          read,
+          "get_unread_messages",
+          { chat_id: chatId, include_missed_calls: false, transcribe_voice_notes: false },
+          signal,
+        )) {
+          for (const c of p.chats ?? []) {
+            if (c.id !== direct?.id || c.kind !== "direct" || c.is_self_chat) continue;
+            for (const m of c.messages ?? []) {
+              if (
+                m.chat_id === c.id &&
+                !m.from_me &&
+                Date.parse(m.time) < Date.parse(since) &&
+                Date.parse(m.time) >= start
+              )
+                earlier.push(m);
+            }
+          }
+        }
+        messages.push(...earlier.toSorted((a, b) => Date.parse(b.time) - Date.parse(a.time)));
+      }
     }
     if (!direct || direct.kind !== "direct" || direct.is_self_chat) return [];
     const sends = pending ?? new Map<string, { id: string; time: number; text: string }>();
@@ -281,6 +311,13 @@ export function whatsappFailure(proposal: string, timestamp: string): WhatsAppUp
     title: "WhatsApp send failed",
     summary: "A message could not be sent. Check the draft before retrying.",
   };
+}
+
+export function unseenWhatsApp(ledger: Ledger, updates: WhatsAppUpdate[]) {
+  const delivered = ledger.database.query(
+    "SELECT 1 FROM whatsapp_deliveries WHERE item_id=? AND expires_ms>?",
+  );
+  return updates.filter((u) => !delivered.get(u.key, Date.now()));
 }
 
 export function recordWhatsApp(ledger: Ledger, update: WhatsAppUpdate, priority: boolean) {
