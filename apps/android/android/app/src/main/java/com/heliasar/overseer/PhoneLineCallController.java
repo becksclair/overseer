@@ -852,6 +852,10 @@ final class PhoneLineCallController {
         return stateTracker.snapshot();
     }
 
+    PhoneLineCallState.Snapshot recoverRejectedUpload(long submitted, JSONObject response) {
+        return stateTracker.recoverRejectedUpload(submitted, response);
+    }
+
     PhoneLineAutoAnswerScheduler.Snapshot autoAnswerSnapshot() {
         return autoAnswerScheduler.snapshot();
     }

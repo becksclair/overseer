@@ -191,6 +191,7 @@ final class PhoneLineDaemonTransport {
         if (!SecureCredentialPlugin.hasStoredEnrollment(appContext)) return;
         String key = snapshot.protocolContentKey();
         synchronized (stateUploadLock) {
+            if (pendingStateUpload != null && pendingStateUpload.sequence() > snapshot.sequence()) return;
             if (!force && key.equals(lastUploadedContentKey) && pendingStateUpload == null) {
                 return;
             }
@@ -265,7 +266,7 @@ final class PhoneLineDaemonTransport {
 
     JSONObject postCallStateSync(JSONObject body) throws Exception {
         SecureCredentialPlugin.DeviceConfig config = SecureCredentialPlugin.config(appContext);
-        return SecureCredentialPlugin.executeRequest(
+        JSONObject response = SecureCredentialPlugin.executeRequest(
             Clients.HTTP,
             config,
             "/v1/phone-line/call-state",
@@ -273,6 +274,11 @@ final class PhoneLineDaemonTransport {
             body,
             MAX_DAEMON_RESPONSE_BYTES
         );
+        PhoneLineCallState.Snapshot current = controller.recoverRejectedUpload(
+            body.optLong("sequence", -1), response
+        );
+        if (current != null) queueCallStateUpload(current, true);
+        return response;
     }
 
     JSONObject postCommandAckSync(JSONObject body) throws Exception {

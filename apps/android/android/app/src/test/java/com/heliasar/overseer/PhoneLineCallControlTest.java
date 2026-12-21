@@ -1645,6 +1645,28 @@ public class PhoneLineCallControlTest {
     // ---------------------------------------------------------------------
 
     @Test
+    public void lostGenerationRecoversLatestStateWithoutReplayingStaleIdle() throws Exception {
+        for (long generation : new long[]{1L, 4L}) {
+            PhoneLineCallState.Tracker previous = new PhoneLineCallState.Tracker(1_000L, generation);
+            for (int n = 0; n < 19; n++) previous.clearToIdle(1_000L);
+            JSONObject response = new JSONObject().put("callState", previous.snapshot().toProtocolJson());
+            PhoneLineCallState.Tracker restarted = new PhoneLineCallState.Tracker(2_000L, 1);
+            long submitted = restarted.snapshot().sequence();
+            restarted.updateFromInCall(
+                "call-1", PhoneLineCallState.TELECOM_STATE_RINGING, PhoneLineCallState.DIRECTION_INBOUND,
+                "+34960000001", null, 0L, null, 2_001L
+            );
+            PhoneLineCallState.Snapshot retry = restarted.recoverRejectedUpload(submitted, response);
+            assertEquals("ringing", retry.state());
+            assertEquals(previous.snapshot().sequence() + 1, retry.sequence());
+            assertNull(restarted.recoverRejectedUpload(submitted, response));
+            assertNull(restarted.recoverRejectedUpload(retry.sequence(),
+                new JSONObject().put("callState", retry.toProtocolJson())));
+            assertEquals(retry.sequence() + 1, restarted.clearToIdle(2_002L).sequence());
+        }
+    }
+
+    @Test
     public void restartedTrackerReportsRingingAboveThePreviousIdleEvenAfterClockRollback() throws Exception {
         PhoneLineCallState.Tracker previous = new PhoneLineCallState.Tracker(2_000L, 1);
         for (int i = 0; i < 19; i++) previous.clearToIdle(2_000L);
