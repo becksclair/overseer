@@ -271,6 +271,24 @@ describe("describeAndroidNativeAudioStatus", () => {
     ).toMatchObject({
       role: "outbound_companion",
       title: "Outbound-Only Companion (Shizuku / Root)",
+      companionEnabled: true,
+    });
+
+    expect(
+      describeAndroidPhoneLineDeviceMode({
+        companionStatus: {
+          companionModeEnabled: false,
+          deviceRole: "disabled",
+          allowBluetoothListenIn: false,
+          activeCompanionCall: false,
+          activeCompanionCallId: null,
+        },
+        currentDeviceId: "s26-1",
+        settings: baseSettings,
+      }),
+    ).toMatchObject({
+      role: "outbound_companion",
+      companionEnabled: false,
     });
 
     expect(
