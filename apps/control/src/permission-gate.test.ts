@@ -929,6 +929,37 @@ test("P19 changing the task owner while an intent check is running revokes the c
   expect(gate.hostCalls).toEqual([]);
 });
 
+test("one request can change multiple standing rules without accepting unseen Settings edits", async () => {
+  const gate = await startGate();
+  const desktop = await gate.connect("rule-batch");
+  const tools = gate.tools(await desktop.begin("rules-batch"));
+  const store = gate.ledger.standingInstructions;
+  const seed = store.change({ action: "add", text: "Use metric." }, "owner").instructions[0]!;
+  const add = (text: string) => invoke(tools, "add_standing_instruction", { text });
+  await invoke(tools, "list_standing_instructions", {});
+  expect(await add("Keep updates short.")).toMatchObject({ saved: true });
+  expect(
+    await invoke(tools, "update_standing_instruction", {
+      id: seed.id,
+      revision: 1,
+      text: "Use kilometers.",
+    }),
+  ).toMatchObject({ saved: true });
+  expect(await add("Use a 24-hour clock.")).toMatchObject({ saved: true });
+
+  store.change({ action: "add", text: "Use Celsius." }, "owner");
+  expect(
+    await invoke(tools, "delete_standing_instruction", {
+      id: seed.id,
+      revision: 2,
+    }),
+  ).toMatchObject({ saved: true });
+  expect(await add("Use Fahrenheit.")).toMatchObject({
+    kind: "denied",
+    reason: expect.stringContaining("list_standing_instructions"),
+  });
+});
+
 const notify = (message: Message) => message.type === "standing_instructions.changed";
 
 test("standing rules reconcile against a fresh list and notify open clients without sending rule text", async () => {

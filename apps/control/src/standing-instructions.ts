@@ -156,6 +156,10 @@ export function bindStandingTools(store: StandingInstructionStore, changed: () =
             ? "The instruction changed. List again and confirm with the owner before retrying."
             : "Call list_standing_instructions again to compare the current rules. Reuse an existing rule if it already covers the request, update a clear refinement, or clarify a conflict.",
       };
+    reviewed =
+      change.action === "delete"
+        ? reviewed.filter((row) => row.id !== change.id)
+        : result.instructions;
     changed();
     return {
       action: change.action,
