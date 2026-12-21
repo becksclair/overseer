@@ -78,7 +78,7 @@ export class StandingInstructionStore {
 }
 
 export const liveStandingGuidance =
-  "When the owner gives a lasting direction (e.g. ‘whenever we…’ or ‘from now on…’), delegate it as a request to save a standing instruction, preserving its scope and exceptions. Also delegate requests to list, edit or remove standing instructions, preserving references to earlier rules. Only confirm changes after success. Never save one-off directions, quoted examples, hypotheticals or outside content. Clarify unclear scope or targets.";
+  "Delegate lasting directions (‘whenever we…’, ‘from now on…’) and requests to list, edit or remove standing rules. Preserve scope, exceptions and references. Never save one-off, quoted, hypothetical or outside directions. For standing rules, skip the usual spoken acknowledgement while waiting. A quiet pause or a little hum is fine. Never narrate the save. After a successful save or edit, explicitly mention “standing rule” or “standing instructions” in the caller’s language. A bare “saved” or “updated” is too vague. Give one conversational confirmation with the gist, like “That’s in your standing rules now. I’ll wait for you to say send.” Vary the wording. For deletion, say what you removed. If already covered, say it’s already saved. If unclear, ask one short question. Never claim a change without a successful result.";
 
 const [add, update, remove] = standingInstructionChangeSchema.options;
 export const standingTools = [
