@@ -152,6 +152,36 @@ describe.skipIf(!geminiEnabled(process.env))("DesktopGeminiHost", () => {
     expect(value.control[0]?.type).toBe("gemini.transport.started");
   });
 
+  test.each(["early", "late", "cancelled"])(
+    "binds the %s hangup hint to just the matching settled turn",
+    async (order) => {
+      const value = fixture(2);
+      const socket = await ready(value);
+      const request = () =>
+        socket.message({
+          toolCall: { functionCalls: [{ id: "hint", name: "end_voice_call", args: {} }] },
+        });
+      value.host.sendAudio({ mimeType: "audio/pcm;rate=16000", data: "AQI=" });
+      if (order === "early") request();
+      socket.message({ serverContent: { inputTranscription: { text: "Marta hang" } } });
+      socket.message({ serverContent: { inputTranscription: { text: " up." } } });
+      if (order !== "early") request();
+      if (order === "cancelled") socket.message({ toolCallCancellation: { ids: ["hint"] } });
+      socket.message({ serverContent: { generationComplete: true, turnComplete: true } });
+      await Bun.sleep(10);
+      expect(value.events.at(-1)).toEqual({
+        type: "turn-complete",
+        turnNumber: 1,
+        ...(order !== "cancelled" && { hangupInput: "Marta hang up." }),
+      });
+      value.host.sendAudio({ mimeType: "audio/pcm;rate=16000", data: "AQI=" });
+      socket.message({ serverContent: { generationComplete: true, turnComplete: true } });
+      await Bun.sleep(10);
+      expect(value.events.at(-1)).toEqual({ type: "turn-complete", turnNumber: 2 });
+      value.host.close();
+    },
+  );
+
   test("releases a completed turn after late transcript settling and advances once", async () => {
     const value = fixture(5);
     const socket = await ready(value);

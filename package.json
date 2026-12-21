@@ -1,6 +1,6 @@
 {
   "name": "overseer",
-  "version": "14.2.1",
+  "version": "14.2.2",
   "private": true,
   "workspaces": [
     "apps/*",
@@ -28,6 +28,7 @@
     "typecheck": "tsc -b && tsc -p scripts/tsconfig.json",
     "t3:sign-in": "bun run apps/control/src/t3-sign-in.ts",
     "learning:install": "bun run scripts/operator-learning-install.ts",
+    "eval:farewell": "bun run scripts/voice-farewell-eval.ts",
     "eval:voice-web": "bun run scripts/voice-web-eval.ts",
     "voice:selftest": "bun run scripts/voice-selftest.ts",
     "voice:transcript": "bun run scripts/voice-transcript.ts",

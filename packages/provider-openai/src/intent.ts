@@ -33,7 +33,7 @@ export type TurnIntent =
   | "steer"
   /** Stops the work that is running, or the request waiting to run. */
   | "cancel"
-  /** Directly asks the assistant to hang up or end this voice call now, or gives a clear final goodbye with no other work requested. */
+  /** Directly asks the assistant to hang up or end this voice call now. A farewell alone is conversation. */
   | "hangup"
   /** Clearly accepts the offer to hold a request for a later attempt. */
   | "queue"
@@ -167,19 +167,19 @@ const BRIEFED_DELEGATE_MIN_CONFIDENCE = 0.75;
 const HANGUP_CHOICE: Choice = {
   value: "hangup",
   description:
-    "Directly asks the assistant to hang up or end this voice call right now, or gives a clear final goodbye to end this conversation with no other work requested. Excludes questions about hanging up, quoted speech, farewells to someone else, and requests that also ask for work first (choose delegate for those).",
+    "Directly asks the assistant to hang up or end this voice call right now. A farewell alone is conversation (choose none). Excludes questions about hanging up, quoted speech, farewells to someone else, and requests that also ask for work first (choose delegate for those).",
 };
 
 const ACTIVE_HANGUP_CHOICE: Choice = {
   value: "hangup",
   description:
-    "Directly asks the assistant to hang up or end this voice call itself right now (not just stopping or pausing the running work). Excludes questions about hanging up, quoted speech, or requests that want the work finished first.",
+    "Directly asks the assistant to hang up or end this voice call itself right now (not just stopping or pausing the running work). Excludes farewells, questions about hanging up, quoted speech, or requests that want the work finished first.",
 };
 
 const DESKTOP_HANGUP_CHOICE: Choice = {
   value: "hangup",
   description:
-    "Directly asks the assistant to hang up or end this voice call itself right now, or gives a clear final goodbye to end this conversation with no other work or Mac action requested. Excludes questions about hanging up, quoted speech, farewells to someone else, cancelling a Mac task, and requests that also ask for work first (choose other_work or desktop for those).",
+    "Directly asks the assistant to hang up or end this voice call itself right now. A farewell alone is conversation (choose none). Excludes questions about hanging up, quoted speech, farewells to someone else, cancelling a Mac task, and requests that also ask for work first (choose other_work or desktop for those).",
 };
 
 /** What she can say about a request that could not start, by whether she has said yes to it. */

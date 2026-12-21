@@ -191,6 +191,7 @@ export {
   type VoiceLocale,
 } from "./locale.ts";
 export {
+  hasHangupCommand,
   isSpokenHangupRequest,
   SpokenFarewell,
   type SpokenFarewellOptions,
