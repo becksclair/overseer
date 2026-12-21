@@ -1571,8 +1571,17 @@ export class OpenAiLiveGateway {
   ): Promise<void> {
     const call = this.calls.get(input.voiceSessionId);
     if (!call || call.closed || call.providerSessionId !== input.providerSessionId) return;
-    const pending = call.dialogue.flatMap((turn) => this.eligibility.get(turn)?.promise ?? []);
-    if (pending.length) await untilAborted(Promise.all(pending), signal);
+    while (!call.closed && this.calls.get(input.voiceSessionId) === call) {
+      signal.throwIfAborted();
+      const pending = call.dialogue.flatMap((turn) => this.eligibility.get(turn)?.promise ?? []);
+      if (!pending.length) return;
+      await untilAborted(Promise.all(pending), signal);
+    }
+  }
+
+  private settleEligibility(turn: DialogueTurn) {
+    this.eligibility.get(turn)?.resolve();
+    this.eligibility.delete(turn);
   }
 
   private readonly causal = new WeakMap<
@@ -5448,6 +5457,7 @@ export class OpenAiLiveGateway {
           timer: setTimeout(() => {
             const index = unclaimed.indexOf(judged);
             if (index >= 0) unclaimed.splice(index, 1);
+            judged.settle();
           }, this.timing.missedDelegationMs),
         };
         unclaimed.push(judged);
@@ -5547,7 +5557,7 @@ export class OpenAiLiveGateway {
         });
         if (receipt) {
           call.claimed.add(request.turn);
-          eligibility?.resolve();
+          this.settleEligibility(request.turn);
           this.recordRoute(request.turn, "phone_scene", "local");
           call.ordinary?.discard();
           const result = await receipt;
@@ -5744,9 +5754,18 @@ export class OpenAiLiveGateway {
       this.diagnose(call, "turn.route_failed", { startMs: request.turn.startMs, error });
       this.opts.onError?.(error);
     } finally {
-      eligibility?.resolve();
       const { turn } = request;
-      if (eligibility && this.eligibility.get(turn) === eligibility) this.eligibility.delete(turn);
+      if (eligibility && this.eligibility.get(turn) === eligibility) {
+        const late =
+          turn.camera && !call.claimed.has(turn)
+            ? call.unclaimed?.find((entry) => entry.request === request)
+            : undefined;
+        if (late)
+          late.settle = () => {
+            if (this.eligibility.get(turn) === eligibility) this.settleEligibility(turn);
+          };
+        else this.settleEligibility(turn);
+      }
       const ordinaryOnly = turn.desktopSpeech?.ordinaryOnly;
       if (trace && trace.attempt === attempt)
         trace.sink({
@@ -6188,7 +6207,7 @@ export class OpenAiLiveGateway {
   private promoteNonVisualTurn(call: ActiveCall, turn: DialogueTurn): void {
     if (!turn.provisionalVisual) return;
     turn.provisionalVisual = false;
-    this.eligibility.get(turn)?.resolve();
+    this.settleEligibility(turn);
     if (turn.androidScreen) {
       turn.androidScreen.finish();
       this.sendAndroidScreenNotice(
@@ -6231,7 +6250,7 @@ export class OpenAiLiveGateway {
       turn.screenConnectionEpoch;
     const wasVisual = Boolean(turn.visual);
     turn.provisionalVisual = false;
-    this.eligibility.get(turn)?.resolve();
+    this.settleEligibility(turn);
     turn.visual = true;
     this.recordRoute(
       turn,

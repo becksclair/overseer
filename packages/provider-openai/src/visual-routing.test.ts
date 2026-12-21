@@ -1928,6 +1928,60 @@ describe("OpenAiLiveGateway with the camera on", () => {
     orphanDelegationMs: 300,
   };
   const ids = { voiceSessionId: "sess-vis", providerSessionId: "live_vis_1" };
+  test.each(["another turn", "late handoff"])(
+    "eligibility follows %s after an uncertain camera verdict",
+    async (next) => {
+      const first = Promise.withResolvers<"unsure">();
+      const second = Promise.withResolvers<"delegate">();
+      const started = Promise.withResolvers<void>();
+      const continued = Promise.withResolvers<void>();
+      let checks = 0;
+      const { gateway, socket, turns } = await setupCall({
+        cameraOn: () => true,
+        classify: () => {
+          if (++checks === 1) {
+            started.resolve();
+            return first.promise;
+          }
+          continued.resolve();
+          return second.promise;
+        },
+        timing: { ...timing, userTurnGapMs: 20, missedDelegationMs: 120 },
+      });
+      try {
+        askAloud(socket, "Check the entrance.");
+        await started.promise;
+        let settled = false;
+        const wait = gateway.waitForTurnEligibility(ids, AbortSignal.timeout(2000)).then(() => {
+          settled = true;
+        });
+        if (next === "another turn") {
+          socket.emit({
+            type: "session.input_transcript.delta",
+            event_id: "more",
+            delta: "Ask about pickup.",
+            start_ms: 600,
+            end_ms: 900,
+          });
+          await continued.promise;
+        }
+        first.resolve("unsure");
+        await Bun.sleep(0);
+        if (next === "late handoff") {
+          handOff(socket, "late");
+          await continued.promise;
+        } else await Bun.sleep(150);
+        expect(settled).toBeFalse();
+        second.resolve("delegate");
+        await wait;
+        expect(turns.at(-1)?.visual).toBeFalse();
+      } finally {
+        second.resolve("delegate");
+        gateway.closeAll();
+      }
+    },
+  );
+
   test("a late camera handoff owns eligibility after the initial verdict returns", async () => {
     const first = Promise.withResolvers<"none">();
     const second = Promise.withResolvers<"delegate">();
