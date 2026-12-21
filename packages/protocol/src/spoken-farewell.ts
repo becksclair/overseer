@@ -393,7 +393,11 @@ export class SpokenFarewell {
           this.#turnPhase === "open" &&
           !this.#closing &&
           now - this.#lastInput <= 1600 &&
-          /^(?:oh+|ooh|ah|aj[aá]|mm+|hm+|m+[- ]?hm+|uh[- ]?huh)[,.!…]*$/iu.test(this.#reply.trim())
+          this.#reply
+            .trim()
+            .replace(/[,.!…]+$/u, "")
+            .split(/[,.!…]+\s*/u)
+            .every((cue) => /^(?:oh+|ooh|ah|aj[aá]|mm+|hm+|m+[- ]?hm+|uh[- ]?huh)$/iu.test(cue))
         ) {
           this.#reply = "";
           this.#replyEndMs = undefined;

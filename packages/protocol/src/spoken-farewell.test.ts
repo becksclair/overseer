@@ -995,6 +995,7 @@ test("a fast clarification can start before the transcript of an unexpected bye"
 
 test.each([
   ["en", "I'm off", "Mm,", " to bed. Goodnight.", "Goodnight."],
+  ["en", "Well, I'm so sleepy, already tucked in", "Oh, mm-hm.", " bed. Goodnight.", "Goodnight."],
   ["es-ES", "Me tengo", "Ajá.", " que ir. Adiós.", "Adiós."],
 ] as const)("a listening cue keeps a %s departure together", (locale, start, cue, rest, reply) => {
   let ended = 0;
@@ -1006,3 +1007,17 @@ test.each([
   jest.advanceTimersByTime(2500);
   expect(ended).toBe(1);
 });
+
+test.each(["Oh, are you?", "Oh, wait.", "Mm-hm. Anything else?"])(
+  "a substantive reply still separates caller turns: %s",
+  (reply) => {
+    let ended = 0;
+    const call = new SpokenFarewell(() => ended++);
+    call.hear("user", "I'm tucked in", 100);
+    call.hear("assistant", reply, 900);
+    call.hear("user", " bed. Goodnight.", 1000);
+    call.hear("assistant", "Goodnight.", 1800);
+    jest.advanceTimersByTime(2500);
+    expect(ended).toBe(0);
+  },
+);
