@@ -3794,7 +3794,7 @@ describe("brain driver", () => {
     try {
       const epoch = ledger.startSessionConnection("pending", "openai", "desktop", SETTINGS);
       ledger.commitCommand(task("pending", epoch, "first", "wait"));
-      expect(() => ledger.retireLegacyOperators()).toThrow("outstanding legacy");
+      expect(() => ledger.retireLegacyOperators()).toThrow("outstanding operator work");
       expect(ledger.operatorGeneration("pending")?.driver).toBe("t3");
     } finally {
       ledger.close();

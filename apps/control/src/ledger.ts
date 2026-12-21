@@ -2812,18 +2812,10 @@ export class Ledger {
             WHERE s.session_id = b.voice_session_id AND o.state <> 'finalized')
       `)
         .all();
+      for (const row of legacy)
+        this.assertSessionLifecycleIdleInside(row.voice_session_id, "Legacy T3 migration");
       this.operatorDriver = "brain";
-      for (const row of legacy) {
-        const sessionId = row.voice_session_id;
-        if (
-          this.database
-            .query(`SELECT 1 FROM task_dispatches WHERE session_id = ?
-            AND state NOT IN ('completed','failed','cancelled') LIMIT 1`)
-            .get(sessionId)
-        )
-          throw new Error("Finish or cancel outstanding legacy T3 work before upgrading Overseer");
-        this.advanceOperatorGeneration(sessionId, row);
-      }
+      for (const row of legacy) this.advanceOperatorGeneration(row.voice_session_id, row);
     });
   }
 
