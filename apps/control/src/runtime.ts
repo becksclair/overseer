@@ -782,6 +782,7 @@ export type OperatorRuntimeOptions = Omit<
       scrubbedText: string,
       role?: "user" | "assistant",
     ): boolean;
+    waitForTurnEligibility?(call: CallIdentity, signal: AbortSignal): Promise<void>;
     setOwnerBriefingCoverage?(call: CallIdentity, areas: readonly OwnerBriefingArea[]): void;
     /** Silent background for the voice model; see `prepare_context`. */
     addBackground?(input: {
@@ -10659,7 +10660,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               (u.failed ||
                 (u.sentAt !== undefined && u.sentAt >= started && u.sentAt <= Date.parse(u.time))),
           );
-          const ownerTurns = candidates.some((u) => !u.failed)
+          const needsContext = candidates.some((u) => !u.failed);
+          if (needsContext) {
+            await options.openAiRealtime?.waitForTurnEligibility?.(call, signal);
+            if (!stillHere() || signal.aborted || !current() || !whatsappAvailable()) return;
+          }
+          const ownerTurns = needsContext
             ? ledger
                 .replay(voiceSessionId, 0)
                 .events.flatMap((event) =>

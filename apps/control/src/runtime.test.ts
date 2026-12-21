@@ -566,6 +566,7 @@ class Inbox {
 }
 
 class FakeOpenAiRealtime {
+  waitForTurnEligibility?: () => Promise<void>;
   readonly nudges: string[] = [];
   enqueueIdleNudge(input: { content: string }) {
     this.nudges.push(input.content);
@@ -1783,7 +1784,10 @@ describe("local context at call startup", () => {
     const reads: unknown[][] = [];
     const fixture = await localCallFixture({
       startupReads: true,
-      judgeWhatsAppReply: async (candidate) => candidate.incoming.includes("bridge"),
+      judgeWhatsAppReply: async (candidate) =>
+        candidate.incoming.includes("bridge") &&
+        candidate.ownerTurns.length === 1 &&
+        candidate.ownerTurns[0] === "Where do we meet?",
       whatsappRead: async (tool, args) => {
         if (tool === "search_messages" || tool === "read_messages") {
           reads.push([tool, args.since]);
@@ -1849,6 +1853,23 @@ describe("local context at call startup", () => {
       await push(direct);
       expect(gateway.nudges).toEqual([]);
       expect(ledger.phoneErrands.getInboxSnapshot().unreadCount).toBe(2);
+      const turn = {
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_1",
+        role: "user" as const,
+        text: "Where do we meet?",
+        startMs: 100,
+      };
+      runtime.recordVoiceTurn({
+        ...turn,
+        startMs: 50,
+        text: "Read this private screen",
+        visual: true,
+      });
+      runtime.recordVoiceTurn({ ...turn, visual: true });
+      gateway.waitForTurnEligibility = async () => {
+        runtime.recordVoiceTurn({ ...turn, visual: false });
+      };
       sent = new Date().toISOString();
       await push(direct);
       expect(reads.at(-1)?.[0]).toBe("search_messages");

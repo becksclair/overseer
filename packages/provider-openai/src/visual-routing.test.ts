@@ -933,8 +933,19 @@ describe("OpenAiLiveGateway capture-armed visual routing (Phase 1a)", () => {
     });
     await Bun.sleep(35);
     expect(turns.find((t) => t.startMs === 400)?.visual).toBe(true);
+    const call = { voiceSessionId: "sess-vis", providerSessionId: "live_vis_1" };
+    const cancelled = new AbortController();
+    const waiting = gateway.waitForTurnEligibility(call, cancelled.signal);
+    cancelled.abort();
+    await expect(waiting).rejects.toThrow();
+    let settled = false;
+    const eligible = gateway.waitForTurnEligibility(call, AbortSignal.timeout(1000)).then(() => {
+      settled = true;
+    });
+    await Bun.sleep(0);
+    expect(settled).toBeFalse();
     releaseClassify("delegate");
-    await Bun.sleep(20);
+    await eligible;
     const secondTurnEvents = turns.filter((t) => t.startMs === 400);
     expect(secondTurnEvents.map((t) => t.visual)).toEqual([true, false]);
     const promotedIndex = turnAndDelegationEvents.indexOf(secondTurnEvents[1]!);
@@ -1917,6 +1928,99 @@ describe("OpenAiLiveGateway with the camera on", () => {
     orphanDelegationMs: 300,
   };
   const ids = { voiceSessionId: "sess-vis", providerSessionId: "live_vis_1" };
+  test.each(["another turn", "late handoff"])(
+    "eligibility follows %s after an uncertain camera verdict",
+    async (next) => {
+      const first = Promise.withResolvers<"unsure">();
+      const second = Promise.withResolvers<"delegate">();
+      const started = Promise.withResolvers<void>();
+      const continued = Promise.withResolvers<void>();
+      let checks = 0;
+      const { gateway, socket, turns } = await setupCall({
+        cameraOn: () => true,
+        classify: () => {
+          if (++checks === 1) {
+            started.resolve();
+            return first.promise;
+          }
+          continued.resolve();
+          return second.promise;
+        },
+        timing: { ...timing, userTurnGapMs: 20, missedDelegationMs: 120 },
+      });
+      try {
+        askAloud(socket, "Check the entrance.");
+        await started.promise;
+        let settled = false;
+        const wait = gateway.waitForTurnEligibility(ids, AbortSignal.timeout(2000)).then(() => {
+          settled = true;
+        });
+        if (next === "another turn") {
+          socket.emit({
+            type: "session.input_transcript.delta",
+            event_id: "more",
+            delta: "Ask about pickup.",
+            start_ms: 600,
+            end_ms: 900,
+          });
+          await continued.promise;
+        }
+        first.resolve("unsure");
+        await Bun.sleep(0);
+        if (next === "late handoff") {
+          handOff(socket, "late");
+          await continued.promise;
+        } else await Bun.sleep(150);
+        expect(settled).toBeFalse();
+        second.resolve("delegate");
+        await wait;
+        expect(turns.at(-1)?.visual).toBeFalse();
+      } finally {
+        second.resolve("delegate");
+        gateway.closeAll();
+      }
+    },
+  );
+
+  test("a late camera handoff owns eligibility after the initial verdict returns", async () => {
+    const first = Promise.withResolvers<"none">();
+    const second = Promise.withResolvers<"delegate">();
+    const started = Promise.withResolvers<void>();
+    const handedOff = Promise.withResolvers<void>();
+    let checks = 0;
+    const { gateway, socket, turns } = await setupCall({
+      cameraOn: () => true,
+      classify: () => {
+        if (++checks === 1) {
+          started.resolve();
+          return first.promise;
+        }
+        handedOff.resolve();
+        return second.promise;
+      },
+      timing,
+    });
+    try {
+      askAloud(socket, "Ask about the pickup entrance.");
+      await started.promise;
+      let settled = false;
+      const wait = gateway.waitForTurnEligibility(ids, AbortSignal.timeout(2000)).then(() => {
+        settled = true;
+      });
+      handOff(socket, "late");
+      await handedOff.promise;
+      first.resolve("none");
+      await Bun.sleep(0);
+      expect(settled).toBeFalse();
+      second.resolve("delegate");
+      await wait;
+      expect(turns.at(-1)?.visual).toBeFalse();
+    } finally {
+      second.resolve("delegate");
+      gateway.closeAll();
+    }
+  });
+
   test("a handoff on a camera lookback question routes once the turn settles without early glance stalls", async () => {
     let judged = 0;
     const { gateway, socket, visualQuestions } = await setupCall({
