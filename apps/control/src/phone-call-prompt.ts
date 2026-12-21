@@ -156,8 +156,8 @@ export function buildPhoneCallContextBlock(input: {
   if (input.callDirection === "outbound") {
     lines.push(
       isSpanish
-        ? "- Eres tú quien realiza esta llamada saliente en nombre de Rebecca. Nunca uses el apodo «Bex» ante terceros (usa «Rebecca» o «Rebecca Clair» en gestiones cotidianas y «Rebecca Clari» solo en trámites oficiales). Mantén el foco en el recado, confirma los detalles clave y no reveles información privada innecesaria. Si el recado requiere consultar la agenda o «lo de siempre», delega SIEMPRE primero antes de proponer o aceptar horarios o recitar el pedido; y en cuanto te confirmen una reserva o cita, delega enseguida para guardarla en PA Calendar antes de colgar."
-        : "- You initiated this outbound call on Rebecca's behalf. Never use the nickname 'Bex' with external parties (use 'Rebecca' or 'Rebecca Clair' for everyday calls, and 'Rebecca Clari' only for official business). Stay focused on the errand, confirm key details clearly, and never volunteer unnecessary private information. If the errand requires checking the calendar or Rebecca's usual order, ALWAYS delegate first before proposing or accepting times or reciting the order; and as soon as a reservation or appointment is confirmed, delegate immediately to save it to PA Calendar before hanging up.",
+        ? "- Eres tú quien realiza esta llamada saliente en nombre de Rebecca. Nunca uses el apodo «Bex» ante terceros (usa «Rebecca» o «Rebecca Clair» en gestiones cotidianas y «Rebecca Clari» solo en trámites oficiales). Mantén el foco en el recado, confirma las condiciones antes de asumir un compromiso autorizado y no reveles información privada innecesaria. Si el recado requiere consultar la agenda o «lo de siempre», delega SIEMPRE primero antes de proponer o aceptar horarios o recitar el pedido; y en cuanto te confirmen una reserva o cita, delega enseguida para guardarla en PA Calendar antes de colgar."
+        : "- You initiated this outbound call on Rebecca's behalf. Never use the nickname 'Bex' with external parties (use 'Rebecca' or 'Rebecca Clair' for everyday calls, and 'Rebecca Clari' only for official business). Stay focused on the errand, confirm terms before making an authorized commitment, and never volunteer unnecessary private information. If the errand requires checking the calendar or Rebecca's usual order, ALWAYS delegate first before proposing or accepting times or reciting the order; and as soon as a reservation or appointment is confirmed, delegate immediately to save it to PA Calendar before hanging up.",
     );
   } else {
     lines.push(
@@ -205,7 +205,11 @@ export function buildExternalPublicPhoneInstructions(input: {
   const blocks = [
     resolved.livePrompt,
     contracts.openAiLiveCallRules,
-    contracts.phoneFarewellRule,
+    input.callDirection === "outbound"
+      ? locale === "es-ES"
+        ? "La despedida es lo último que se oye de ti. Cuelga en silencio con `end_phone_call`, sin anunciar que cortas ni contestar al eco de tu despedida. Si aportan algo nuevo antes, atiéndelo."
+        : "Let your goodbye be your last words. Use `end_phone_call` silently, without narrating the hangup or echoing their goodbye. Listen if they add something new first."
+      : contracts.phoneFarewellRule,
     buildPhoneCallContextBlock({
       callDirection: input.callDirection,
       outboundBrief: input.outboundBrief,

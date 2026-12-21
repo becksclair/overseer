@@ -351,7 +351,7 @@ const PRICE_RE = new RegExp(
 
 const unitPrice = / (?:por (?:persona|comensal|cabeza)|per person)$/iu;
 const minimumDiners =
-  /\bm[ií]nimo(?: de| son| es de| para)? (\d+|dos|tres|cuatro|cinco|seis)(?: (?:personas?|comensales|raciones)\b|(?=$|[,.;?!]| (?:y|para|en|de marisco)\b))/iu;
+  /\bm[ií]nimo(?: de| son| es de| para)? (\d+|dos|tres|cuatro|cinco|seis)(?: (?:personas?|comensales|raciones)\b|(?=$|[,.:;?!]| (?:y|para|en|de marisco)\b))/iu;
 const advanceNotice =
   /\b(?:con )?(?:una?|dos|tres|cuatro|media|\d+) (?:horitas?|horas?|minutos?|d[ií]as?)(?: y media)? (?:de (?:antelaci[oó]n|aviso)|antes)\b|\b(?:an?|one|two|three|four|half an|\d+) (?:hours?|minutes?|days?)(?:['’]? (?:of )?(?:advance )?notice| in advance| ahead)\b/iu;
 const noNotice =
@@ -391,8 +391,18 @@ function groupPriceNotes(
     }
   }
   if (minimum) clauses.push(minimum.replace(/^mínimo (?:son|de|es de|para) /iu, "mínimo "));
-  if (notice) clauses.push(noNotice.test(notice) || !spanish ? notice : "hay que avisar " + notice);
-  else if (noticeRequested.test(goal))
+  if (notice) {
+    const lead = notice.toLowerCase();
+    clauses.push(
+      noNotice.test(notice) || !spanish
+        ? notice
+        : lead.endsWith(" de aviso")
+          ? lead.replace(/^con /u, "")
+          : "hay que avisar " +
+            (lead.endsWith(" de antelación") && !lead.startsWith("con ") ? "con " : "") +
+            lead,
+    );
+  } else if (noticeRequested.test(goal))
     clauses.push(spanish ? "no pude confirmar la antelación" : "advance notice unconfirmed");
   return clauses.join(", ") + ".";
 }
@@ -587,6 +597,28 @@ function extractFactsFromTurn(
           if (term) pushAll("terms", [term[0]]);
         }
       }
+    }
+  }
+  // Keep the venue's spoken pickup window even when a closing-time
+  // aside intervenes. Neither shop hours alone nor a question is a pickup.
+  if (pickupRequired && turn.speaker === "venue") {
+    for (const clause of affirmativeClauses) {
+      if (
+        /[¿?]|\b(?:mecánico|pago|factura|reparto|quizá|puede que)\b/iu.test(clause) ||
+        CALLBACK_PROMISE_RE.test(clause)
+      )
+        continue;
+      const window =
+        /\b(?:puedes? pasar|pod[eé]is pasar|recogida|recoger\w*|retirar\w*)\s+(?:a partir de las \w+\s*[.,]\s*[^?!;]*?(?:así que|entonces|o sea),?\s+(?:(?:tendría que )?ser|sería|mejor)?\s*)?(entre las \p{L}+ y las \p{L}+)\b/iu.exec(
+          clause,
+        )?.[1];
+      if (
+        window &&
+        /^entre las (?:[1-9]|1\d|2[0-3]) y las (?:[1-9]|1\d|2[0-3])$/u.test(
+          normalizeSpokenNumbers(window),
+        )
+      )
+        pushAll("eta_or_time", [window]);
     }
   }
   // "We'll call you back in two hours" is a watchdog deadline, not pickup.

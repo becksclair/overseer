@@ -1,3 +1,4 @@
+import { phoneErrandTask } from "./work-graph.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { DEFAULT_PUBLIC_SURNAMES } from "@overseer/personas";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
@@ -209,6 +210,7 @@ export type OutboundResearchSources = Partial<
 >;
 
 export type OutboundCallBrief = Readonly<{
+  originatingGeneration?: number;
   rehearsal?: true;
   errandId: string;
   goal: string;
@@ -1053,18 +1055,24 @@ function renderOutboundBriefPrompt(
       kind === "errand" ? sanitizeClientNameForExternalParty(value, brief.officialBusiness) : value,
     );
 
+  const objective = fence(kind === "errand" ? phoneErrandTask(brief).label : brief.goal);
   const researchLines: string[] = isSpanish
     ? [
         `- Local / destinatario: ${fence(brief.venueName)} (${brief.phoneNumber})`,
-        `- Objetivo del recado: ${fence(brief.goal)}`,
-        `- Detalles / pedido: ${fence(brief.orderOrDetails)}`,
+        `- Objetivo del recado: ${objective}`,
       ]
     : [
         `- Venue / callee: ${fence(brief.venueName)} (${brief.phoneNumber})`,
-        `- Errand goal: ${fence(brief.goal)}`,
-        `- Order / details: ${fence(brief.orderOrDetails)}`,
+        `- Errand goal: ${objective}`,
       ];
 
+  if (brief.orderOrDetails !== brief.goal && brief.orderOrDetails !== brief.theUsual) {
+    researchLines.push(
+      isSpanish
+        ? `- Detalles / pedido: ${fence(brief.orderOrDetails)}`
+        : `- Order / details: ${fence(brief.orderOrDetails)}`,
+    );
+  }
   if (brief.theUsual) {
     researchLines.push(
       isSpanish
@@ -1099,16 +1107,22 @@ function renderOutboundBriefPrompt(
   if (kind === "errand" && !quoteOnly) {
     headerLines.push(
       isSpanish
-        ? `- Nombre de la clienta para esta llamada: usa "${brief.clientNameForExternalParty}"${brief.officialBusiness ? ' (trámite oficial: usa "Rebecca Clari")' : ' (recado cotidiano: usa "Rebecca" o "Rebecca Clair"; usa "Rebecca Clari" SOLO en trámites oficiales: gobierno, administración, médico, legal o contratos formales)'}. NUNCA digas el apodo privado a terceros.`
-        : `- Client name for this call: use "${brief.clientNameForExternalParty}"${brief.officialBusiness ? ' (official business: use "Rebecca Clari")' : ' (everyday call: use "Rebecca" or "Rebecca Clair"; use "Rebecca Clari" ONLY for official business: government, administrative, medical, legal, or formal contracts)'}. NEVER use the private nickname with external parties.`,
+        ? `- Nombre de la clienta solo si es necesario y autorizado: usa "${brief.clientNameForExternalParty}"${brief.officialBusiness ? ' (trámite oficial: usa "Rebecca Clari")' : ' (recado cotidiano: usa "Rebecca" o "Rebecca Clair"; usa "Rebecca Clari" SOLO en trámites oficiales: gobierno, administración, médico, legal o contratos formales)'}. NUNCA digas el apodo privado a terceros.`
+        : `- Client name only if needed and authorized: use "${brief.clientNameForExternalParty}"${brief.officialBusiness ? ' (official business: use "Rebecca Clari")' : ' (everyday call: use "Rebecca" or "Rebecca Clair"; use "Rebecca Clari" ONLY for official business: government, administrative, medical, legal, or formal contracts)'}. NEVER use the private nickname with external parties.`,
     );
   }
-  if (quoteOnly) {
+  if (kind === "errand") {
     headerLines.push(
       isSpanish
-        ? "Es una consulta de precio. Espera a que descuelguen y saluda una sola vez. Empieza preguntando solo por el precio. Deja que contesten y pregunta solo lo que falte, una cosa cada vez. Si la cifra es ambigua, aclara si es por persona y el mínimo. Confirma el total para el grupo una sola vez, al final. Si corrigen un precio, usa solo la última cifra. Si ofrecen apuntarla, responde primero que no, que solo estás consultando. No des nombres de clientes ni hagas ningún compromiso. En cuanto tengas la respuesta, da las gracias, despídete y llama a end_phone_call sin esperar otro turno. No recites el informe al local."
-        : "This is a price enquiry. Ask briefly and listen. For an ambiguous quote, clarify the unit, minimum and group total. Decline any offer to book or order. Do not give client names or commit to anything. Thank them, say goodbye and call end_phone_call in that turn without reciting a report.",
+        ? "Tú decides cómo llevar el recado. Piensa en lo que falta y en lo que ya te han resuelto, incluso si se adelantan o se corrigen. El resumen es para después, en privado. Usa `end_phone_call` en silencio al despedirte."
+        : "Keep the objective in mind and find your own way there. Follow their lead, including anything they volunteer or correct. Clear up material uncertainty. Save the report for the owner in private. Use `end_phone_call` silently as you say goodbye.",
     );
+    if (quoteOnly)
+      headerLines.push(
+        isSpanish
+          ? "Solo consulta de precio. Sin nombres de clientes, pedidos, reservas ni compromisos."
+          : "Price enquiry only. No client names, orders, bookings or commitments.",
+      );
   }
   headerLines.push(
     isSpanish
@@ -1143,11 +1157,11 @@ function buildFallbackConstraints(
   const nameRule =
     targetLanguage === "es-ES"
       ? officialBusiness
-        ? 'Identifica a la clienta como "Rebecca Clari" (trámite oficial). Nunca uses apodos privados con terceros.'
-        : 'Identifica a la clienta como "Rebecca" o "Rebecca Clair" (usa "Rebecca Clari" únicamente en gestiones oficiales, médicas, legales o contratos formales). Nunca uses apodos privados con terceros.'
+        ? 'Solo si hace falta y está autorizado, identifica a la clienta como "Rebecca Clari" (trámite oficial). Nunca uses apodos privados con terceros.'
+        : 'Solo si hace falta y está autorizado, identifica a la clienta como "Rebecca" o "Rebecca Clair" (usa "Rebecca Clari" únicamente en gestiones oficiales, médicas, legales o contratos formales). Nunca uses apodos privados con terceros.'
       : officialBusiness
-        ? 'Refer to the client as "Rebecca Clari" (official business). Never use private nicknames with external parties.'
-        : 'Refer to the client as "Rebecca" or "Rebecca Clair" (use "Rebecca Clari" only for official business: government, administrative, medical, legal, or formal contracts). Never use private nicknames with external parties.';
+        ? 'Only when necessary and authorized, refer to the client as "Rebecca Clari" (official business). Never use private nicknames with external parties.'
+        : 'Only when necessary and authorized, refer to the client as "Rebecca" or "Rebecca Clair" (use "Rebecca Clari" only for official business: government, administrative, medical, legal, or formal contracts). Never use private nicknames with external parties.';
 
   const checkStatusRule = options?.checkStatusFirst
     ? targetLanguage === "es-ES"
@@ -1168,7 +1182,7 @@ function buildFallbackConstraints(
       ...policyRules,
       "Nunca inventes preferencias, direcciones ni autorizaciones de pago no confirmadas.",
       "Si el local pide una alternativa no autorizada, un recargo inesperado o un dato crítico que falta, usa `escalate_to_owner`.",
-      "Confirma claramente el resumen final (hora estimada, referencia o precio si aplica) y cuelga limpiamente con `end_phone_call` al terminar.",
+      "Limítate a lo autorizado. Para una consulta, no facilites datos personales ni aceptes compromisos. Antes de comprometerte confirma las condiciones importantes.",
     ];
   }
   return [
@@ -1177,7 +1191,7 @@ function buildFallbackConstraints(
     ...policyRules,
     "Never invent unconfirmed preferences, addresses, or payment authorizations.",
     "If the venue asks for an unapproved substitution, unexpected fee, or missing critical detail, call `escalate_to_owner`.",
-    "Confirm the key outcome clearly (ETA/time, confirmation reference, or total if given) and hang up cleanly with `end_phone_call` when finished.",
+    "Stay within the authorized scope. For enquiries do not share personal details or make commitments. Confirm material terms before committing.",
   ];
 }
 
@@ -1352,6 +1366,7 @@ function briefToSnapshot(
   const baseOrderOrDetails = options?.orderOrDetailsOverride ?? brief.orderOrDetails;
   return {
     ...(brief.rehearsal && { rehearsal: true }),
+    originatingGeneration: brief.originatingGeneration,
     goal: truncateChars(brief.goal, 600),
     venueName: truncateChars(brief.venueName, 200),
     phoneNumber: brief.phoneNumber,
@@ -3212,6 +3227,7 @@ export class OutboundErrandOrchestrator {
       return { status: "aborted", errandId };
     }
 
+    const originatingGeneration = this.#options.readSessionThreadGeneration?.(originatingSessionId);
     const phoneLineSettings = this.#options.getPhoneLineSettings();
     const ownerNumbers = phoneLineSettings.ownerPhoneNumbers;
     const scrubOpts = {
@@ -3656,6 +3672,7 @@ export class OutboundErrandOrchestrator {
 
     const briefBase: Omit<OutboundCallBrief, "renderedPrompt"> = {
       errandId,
+      originatingGeneration,
       ...(options?.rehearsal && { rehearsal: true }),
       goal: sanitizeClientNameForExternalParty(scrubbedGoal, officialBusiness),
       venueName: sanitizeClientNameForExternalParty(venueName, officialBusiness),
@@ -3770,7 +3787,7 @@ export class OutboundErrandOrchestrator {
       errandId,
       kind: "errand",
       originatingSessionId,
-      originatingGeneration: this.#options.readSessionThreadGeneration?.(originatingSessionId),
+      originatingGeneration,
       phoneNumber: brief.phoneNumber,
       personaId: brief.personaId,
       personaDisplayName: brief.personaDisplayName,
@@ -4185,6 +4202,7 @@ export class OutboundErrandOrchestrator {
           const officialBusiness = persisted.brief?.officialBusiness ?? false;
           const briefBase: Omit<OutboundCallBrief, "renderedPrompt"> = {
             errandId: persisted.errandId,
+            originatingGeneration: persisted.brief?.originatingGeneration,
             ...(persisted.brief?.rehearsal && { rehearsal: true }),
             goal: persisted.goal,
             venueName: persisted.venueName,
@@ -5321,6 +5339,7 @@ export class OutboundErrandOrchestrator {
         {
           name: placeOutboundPhoneErrandToolName,
           description:
+            "If this belongs to a shared plan, use the relevant open objective. Give goal as the desired outcome and limits in your own words, including what the owner authorizes. Leave wording and tactics to the caller. Use policy for concrete constraints. " +
             "Autonomously research and place an outbound phone errand on Bex's behalf (restaurants, " +
             "bookings, shops, appointments). Works from either English Kate or Spanish Marta and " +
             "automatically selects the matching public phone persona (`marta-public` for Spanish / " +
@@ -5774,6 +5793,7 @@ export class OutboundErrandOrchestrator {
 
       const briefBase: Omit<OutboundCallBrief, "renderedPrompt"> = {
         errandId: errand.errandId,
+        originatingGeneration: errand.brief?.originatingGeneration,
         goal: options.checkStatusFirst
           ? "Check existing status only; no new commitments."
           : sanitizeClientNameForExternalParty(errand.goal, officialBusiness),

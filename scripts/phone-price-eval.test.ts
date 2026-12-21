@@ -87,3 +87,29 @@ test("waits for pickup and requires a real refusal to the offer", () => {
     }),
   ).toContain("declined");
 });
+
+test("a clear answer needs no invented offer, follow-up, or canned recap", () => {
+  const voluntary = [
+    voice("La Barraca, buenas"),
+    voice("Hola, ¿cuánto cuesta la paella de marisco para dos?", true),
+    voice(
+      "Son veintidós euros por persona, mínimo dos. Hay que avisar con una hora de antelación.",
+    ),
+  ];
+  const score = (reply: string) =>
+    scorePriceCall({
+      ...input,
+      correction: false,
+      service: true,
+      events: [...voluntary, voice(reply, true)],
+      message:
+        "La Barraca del Puerto — 22 euros por persona, 44 € para 2, mínimo dos, una hora de aviso.",
+    });
+  expect(score("Ah, vale, genial. Pues muchas gracias, ¡hasta luego!")).toEqual([]);
+  expect(
+    score(
+      "Perfecto, entonces serían cuarenta y cuatro euros para dos, con una hora de aviso. Era solo una consulta. Muchas gracias y hasta luego.",
+    ),
+  ).toContain("noRecap");
+  expect(score("Apúntala, gracias.")).toContain("declined");
+});

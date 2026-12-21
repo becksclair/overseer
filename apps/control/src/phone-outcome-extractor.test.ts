@@ -746,6 +746,14 @@ describe("restaurant price enquiries", () => {
       true,
       { ...baseContext, goal },
     );
+  test("accepts a volunteered answer without an assistant readback", () => {
+    const result = quote(
+      "La de marisco sale a veintidós euros por persona, y es mínimo para dos: serían cuarenta y cuatro euros. Y sí, necesitamos una hora de aviso, ¿vale",
+    );
+    expect(result.notes).toContain(
+      "22 euros por persona, 44 € para 2, mínimo dos, una hora de aviso.",
+    );
+  });
   test("keeps the unit, group total and both conditions without ordering", () => {
     const result = quote(
       "Son 22 euros por persona, y el mínimo son dos personas. Y sí, hay que encargarla con una horita de antelación. ¿Te la dejo encargada entonces?",
@@ -908,4 +916,26 @@ describe("price corrections", () => {
       "confirmed",
     );
   });
+});
+
+test("the shop can volunteer a spoken pickup window even while explaining early closure", () => {
+  const goal = "Averigua la hora de recogida de la bici hoy.";
+  const pickup = (text: string) =>
+    extractSpeakerAttributedOutcome([turn("UserTurnFinal", text)], true, {
+      ...baseContext,
+      goal,
+    });
+  const result = pickup(
+    "Esa está lista ya, puedes pasar a partir de las cuatro .Eso sí, hoy cerramos antes, eh, a las seis, así que tendría que ser entre las cuatro y las seis",
+  );
+  expect(result.classification).toBe("confirmed");
+  expect(result.etaOrTime).toBe("entre las cuatro y las seis");
+  for (const text of [
+    "Abrimos entre las cuatro y las seis.",
+    "No puedes pasar entre las cuatro y las seis.",
+    "¿Puedes pasar entre las cuatro y las seis?",
+    "Puedes pasar a preguntar, el mecánico estará entre las cuatro y las seis.",
+  ]) {
+    expect(pickup(text).etaOrTime).toBeUndefined();
+  }
 });

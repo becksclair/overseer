@@ -1,3 +1,5 @@
+import { WorkGraphProjector } from "./work-graph.ts";
+import { PhoneErrandStore } from "./phone-errand-store.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -5,6 +7,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import {
   DEFAULT_OWNER_PHONE_NUMBER,
+  workGraphSnapshotSchema,
   DEFAULT_VOICE_SETTINGS,
   REDACTED_PASSPHRASE_MARKER,
   type EventEnvelope,
@@ -5203,4 +5206,66 @@ test("restaurant rehearsal hands over the quote privately without callbacks, cal
   for (const term of ["simulación", "22", "44", "mínimo dos", "una hora"])
     expect(chats[0]?.text).toContain(term);
   expect(control.placeCalls).toEqual([KEBAB_NUMBER]);
+});
+
+test("one private graph objective follows the errand across state changes and stays in its generation", async () => {
+  const { store, close } = PhoneErrandStore.inMemory();
+  registerCleanup(close);
+  let generation = 3;
+  const graph = new WorkGraphProjector({
+    getThreadGeneration: () => generation,
+    listPhoneErrands: (sessionId, gen) => store.listWorkItems(sessionId, gen),
+  });
+  registerCleanup(() => graph.close());
+  const changed: string[] = [];
+  const unsubscribe = store.onErrandChange((id) => changed.push(id));
+  registerCleanup(() => {
+    unsubscribe();
+  });
+  const control = new FakePhoneLineControl();
+  const orchestrator = createOrchestrator({
+    getPhoneLineSettings: () => makeSettings(),
+    phoneLineControl: control,
+    store,
+    readSessionThreadGeneration: () => generation,
+  });
+  const goal = "Find out when the bike can be collected today. No changes.";
+  const { errandId, brief } = await executeDialing(orchestrator, "owner", {
+    goal,
+    phoneNumber: LONDON_HOTEL_NUMBER,
+    venueName: "Workshop",
+    targetLanguage: "en",
+    contextNotes: "Private reference ABC-123",
+  });
+  const tasks = (id = "owner") =>
+    workGraphSnapshotSchema
+      .parse(graph.snapshot(id))
+      .nodes.filter((n) => n.kind === "phone_errand");
+  expect(tasks()).toMatchObject([
+    { id: "phone_errand:" + errandId, label: goal, state: "running", ownership: "background" },
+  ]);
+  expect(JSON.stringify(tasks())).not.toContain("ABC-123");
+  expect(brief.renderedPrompt).toContain(goal);
+  expect(brief.renderedPrompt).not.toContain("Confirm the key outcome");
+  expect(tasks("other")).toEqual([]);
+  expect(changed).toContain("owner");
+  orchestrator.claimPendingOutboundCall({
+    phoneSessionId: "public",
+    dialedNumber: LONDON_HOTEL_NUMBER,
+    callDirection: "outbound",
+  });
+  expect(tasks("public")).toEqual([]);
+  for (const [state, expected] of [
+    ["awaiting_owner_input", "waiting"],
+    ["scheduled_retry", "waiting"],
+    ["active", "running"],
+    ["partial", "blocked"],
+    ["confirmed", "completed"],
+  ] as const) {
+    store.updateErrand(errandId, { state });
+    expect(tasks()).toMatchObject([{ id: "phone_errand:" + errandId, state: expected }]);
+  }
+  generation++;
+  expect(tasks()).toEqual([]);
+  expect(control.placeCalls).toHaveLength(1);
 });

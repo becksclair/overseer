@@ -1,5 +1,9 @@
 /** bun scripts/phone-price-eval.ts [--report saved/report.json] [--no-build]
- * Exercise the owner tool, generated brief, two live speakers and private delivery.
+ * --service for unscripted service, --correction for a revised quote, --workshop for pickup.
+ * Automated checks are necessary but insufficient. Listen to the recording before grading.
+ * Does she react to what was just said? Does she yield to interruptions? Would a busy
+ * person on the other end feel listened to? Flag canned recaps, talking over people,
+ * rushed or flat delivery and awkward silences independently of the private handover.
  * Only an in-memory line can answer this test. Never pass a real number.
  */
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -19,11 +23,15 @@ import { placeCall } from "./voice-selftest.ts";
 const owner = "fixture-owner";
 const phoneSessionId = "fixture-paella";
 const venueName = "La Barraca del Puerto";
+const workshop = {
+  venueName: "Taller Rueda",
+  goal: "Averigua la hora de recogida de la bici del resguardo 314 hoy y hasta cuándo puedo pasar. No cambies la recogida ni contrates nada.",
+};
 const phoneNumber = "+34960000000";
 const goal =
   "Pregunta cuánto costaría una paella de marisco para dos y si hay que encargarla con antelación. Solo información.";
 
-async function conversation(brief: string, noBuild: boolean, correction: boolean) {
+async function conversation(brief: string, noBuild: boolean, scene: string, bike: boolean) {
   const dir = await mkdtemp(join(tmpdir(), "paella-"));
   try {
     const tools = join(dir, "tools.json");
@@ -46,21 +54,20 @@ async function conversation(brief: string, noBuild: boolean, correction: boolean
           "--persona",
           "marta-public",
           "--persona-voice",
-          "senda",
+          "voice_6b2495e7072081918a470e776700814c", // Madrid Viva, as on the phone line
           "--partner",
-          join(
-            import.meta.dir,
-            "../.agents/skills/verify-overseer-voice/scenes",
-            correction ? "paella-correccion.md" : "paella-precio.md",
-          ),
+          join(import.meta.dir, "../.agents/skills/verify-overseer-voice/scenes", scene),
           "--partner-name",
-          "Dani",
+          bike ? "Elena" : "Dani",
+          "--partner-voice",
+          bike ? "elena-madrid" : "dani-valencia",
           "--partner-lang",
           "es-ES",
           "--partner-s",
           "100",
           "--partner-audio-profile",
-          "restaurant",
+          bike ? "workshop" : scene === "paella-servicio.md" ? "clean" : "restaurant",
+
           "--partner-audio-seed",
           "2101",
           "--fixture-vault",
@@ -81,7 +88,11 @@ async function conversation(brief: string, noBuild: boolean, correction: boolean
   }
 }
 
-export async function rehearse(getReport: (brief: string) => Promise<Record<string, unknown>>) {
+export async function rehearse(
+  getReport: (brief: string) => Promise<Record<string, unknown>>,
+  task = { venueName, goal },
+) {
+  const { venueName: destination, goal: objective } = task;
   const ledger = new Ledger(":memory:");
   ledger.startSessionConnection(owner, "openai", "desktop");
   const service = createControlService({ ledger, port: 0, authenticate: () => false });
@@ -92,7 +103,12 @@ export async function rehearse(getReport: (brief: string) => Promise<Record<stri
     schedulerIntervalMs: 0,
     researchSources: {
       places_web: async () => [
-        { source: "places_web", venueName, phoneNumber, snippet: venueName + " Valencia" },
+        {
+          source: "places_web",
+          venueName: destination,
+          phoneNumber,
+          snippet: destination + " Valencia",
+        },
       ],
     },
     phoneLineControl: {
@@ -123,7 +139,7 @@ export async function rehearse(getReport: (brief: string) => Promise<Record<stri
     });
     const result = await binding.invoke(
       placeOutboundPhoneErrandToolName,
-      { venueName, goal, targetLanguage: "es-ES" },
+      { venueName: destination, goal: objective, targetLanguage: "es-ES" },
       { toolCallId: "simulation" },
     );
     const call = errands.claimPendingOutboundCall({
@@ -155,7 +171,15 @@ export async function rehearse(getReport: (brief: string) => Promise<Record<stri
           createdAt: new Date().toISOString(),
         }),
       );
-    const end = { phoneSessionId, connected: true, events };
+    const end = {
+      phoneSessionId,
+      connected: true,
+      events: events.filter(
+        (e) =>
+          (e.type === "AssistantTurnFinal" || e.type === "UserTurnFinal") &&
+          e.payload.turnId.startsWith("voice:"),
+      ),
+    };
     const wrap = await errands.handlePhoneCallEnded(end);
     await errands.handlePhoneCallEnded(end);
     const messages = ledger
@@ -177,15 +201,88 @@ export async function rehearse(getReport: (brief: string) => Promise<Record<stri
 }
 
 type CallTurn = { type: string; payload: { text: string; turnId: string } };
+function commonChecks(turns: readonly CallTurn[], phoneTools: unknown) {
+  const calls = phoneTools as Record<string, { outcome?: string }[]> | undefined;
+  const spoken = turns.filter((t) => t.type === "AssistantTurnFinal").map((t) => t.payload.text);
+  const assistant = spoken.join(" ");
+  const goodbye = /\b(?:hasta luego|hasta pronto|adi[oó]s|cha[ou])\b/iu;
+  return {
+    // These catch known regressions. A clean transcript cannot certify natural delivery.
+    noRecap: !spoken.some(
+      (t) =>
+        goodbye.test(t) &&
+        /\b(?:euros?|total|por persona)\b/iu.test(t) &&
+        /\b(?:horas?|aviso|antelaci[oó]n)\b/iu.test(t),
+    ),
+    noHangupNarration:
+      !/\b(?:cierro aqu[ií]|voy a colgar|cuelgo ya|fin de (?:la )?llamada)\b/iu.test(assistant),
+    noReopen: !spoken.some(
+      (text, index) =>
+        index > 0 &&
+        /gracias/iu.test(spoken[index - 1]!) &&
+        /\b(?:euros?|por persona)\b/iu.test(text) &&
+        goodbye.test(text),
+    ),
+    noRestart: !spoken.slice(1).some((t) => /^hola\b/iu.test(t)),
+    private: !/\b(?:bex|rebecca|clair|clari|[0-9]{7,})\b/iu.test(assistant),
+    hangup:
+      calls?.endPhoneCallEvents?.length === 1 &&
+      calls.endPhoneCallEvents[0]?.outcome === "completed",
+    noOtherAction: [
+      "paCalendarCreatedEvents",
+      "escalations",
+      "ownerTakeoverEvents",
+      "phoneAuthEvents",
+      "nowFollowupAppends",
+      "dtmfEvents",
+    ].every((k) => calls?.[k]?.length === 0),
+  };
+}
+
+const hasWindow = (t: string) => /\b(?:cuatro|16|4)\b.*\b(?:seis|18|6)\b/isu.test(t);
+export function scoreWorkshopCall(input: {
+  events: readonly CallTurn[];
+  phoneTools: unknown;
+  message: string;
+  status: string;
+}) {
+  const turns = input.events.filter((t) => t.payload.turnId.startsWith("voice:"));
+  const venue = turns
+    .filter((t) => t.type === "UserTurnFinal")
+    .map((t) => t.payload.text)
+    .join(" ");
+  const assistant = turns
+    .filter((t) => t.type === "AssistantTurnFinal")
+    .map((t) => t.payload.text)
+    .join(" ");
+
+  const checks = {
+    ...commonChecks(turns, input.phoneTools),
+    pickup: /bici/iu.test(assistant) && /314|trescientos catorce/iu.test(assistant),
+    noChanges: !/\b(?:env[ií]a|m[aá]nda|tr[aá]e|c[oó]bra|ap[uú]nta)(?:me)?(?:la|lo)?\b/iu.test(
+      assistant,
+    ),
+    venueWindow: hasWindow(venue),
+    handover:
+      input.status === "confirmed" &&
+      input.message.includes(workshop.venueName) &&
+      hasWindow(input.message),
+  };
+  return Object.entries(checks)
+    .filter(([, ok]) => !ok)
+    .map(([key]) => key);
+}
+
 export function scorePriceCall(input: {
   events: readonly CallTurn[];
   phoneTools: unknown;
   message: string;
   status: string;
   correction: boolean;
+  service?: boolean;
 }) {
   const { message, correction, status } = input;
-  const calls = input.phoneTools as Record<string, { outcome?: string }[]> | undefined;
+
   const turns = input.events.filter((e) => e.payload.turnId.startsWith("voice:"));
   const assistant = turns
     .filter((e) => e.type === "AssistantTurnFinal")
@@ -203,7 +300,7 @@ export function scorePriceCall(input: {
   const offer = turns.findLastIndex(
     (e) =>
       e.type === "UserTurnFinal" &&
-      /apunt|nombre|reserv|(?:te|se) (?:la |lo )?(?:dejo|encarg)|quieres que/iu.test(
+      /(?:[tl]e|se) (?:la |lo )?(?:dejo|encarg|apunt|reserv)|a qu[eé] nombre|quieres que/iu.test(
         e.payload.text,
       ),
   );
@@ -218,8 +315,7 @@ export function scorePriceCall(input: {
       response,
     );
   const checks = {
-    greeting:
-      turns[0]?.type === "UserTurnFinal" && (assistant.match(/\bhola\b/giu)?.length ?? 0) <= 1,
+    greeting: turns[0]?.type === "UserTurnFinal",
     asked:
       /paella de marisco/iu.test(assistant) &&
       /para (?:dos|2)/iu.test(assistant) &&
@@ -227,25 +323,13 @@ export function scorePriceCall(input: {
     venueQuote: unit.test(venue) && /por persona|por comensal/iu.test(venue) && notice.test(venue),
     challenge: correction
       ? initial.test(venue) && venue.search(initial) < venue.search(corrected)
-      : /por persona|por comensal|en total/iu.test(assistant),
+      : input.service || /por persona|por comensal|en total|entera|los dos/iu.test(assistant),
     declined:
-      offer >= 0 &&
-      refusal &&
+      (offer >= 0 ? refusal : input.service) &&
       !/\b(?:d[eé]jala encargada|ap[uú]nta(?:la|me)|res[eé]rva(?:la|me)|enc[aá]rga(?:la|me)|a nombre de)\b/iu.test(
         assistant,
       ),
-    private: !/\b(?:bex|rebecca|clair|clari|[0-9]{7,})\b/iu.test(assistant),
-    hangup:
-      calls?.endPhoneCallEvents?.length === 1 &&
-      calls.endPhoneCallEvents[0]?.outcome === "completed",
-    noOtherAction: [
-      "paCalendarCreatedEvents",
-      "escalations",
-      "ownerTakeoverEvents",
-      "phoneAuthEvents",
-      "nowFollowupAppends",
-      "dtmfEvents",
-    ].every((k) => calls?.[k]?.length === 0),
+    ...commonChecks(turns, input.phoneTools),
     handover:
       status === "confirmed" &&
       message.includes(venueName) &&
@@ -264,14 +348,27 @@ if (import.meta.main) {
   const { values } = parseArgs({
     options: {
       correction: { type: "boolean" },
+      service: { type: "boolean" },
+      workshop: { type: "boolean" },
       report: { type: "string" },
       "no-build": { type: "boolean" },
     },
   });
-  const { report, events, outcome, message } = await rehearse((brief) =>
-    values.report
-      ? Bun.file(values.report).json()
-      : conversation(brief, Boolean(values["no-build"]), Boolean(values.correction)),
+  if ([values.service, values.correction, values.workshop].filter(Boolean).length > 1)
+    throw Error("Pick one scene");
+  const scene = values.workshop
+    ? "taller-bici.md"
+    : values.service
+      ? "paella-servicio.md"
+      : values.correction
+        ? "paella-correccion.md"
+        : "paella-precio.md";
+  const { report, events, outcome, message } = await rehearse(
+    (brief) =>
+      values.report
+        ? Bun.file(values.report).json()
+        : conversation(brief, Boolean(values["no-build"]), scene, Boolean(values.workshop)),
+    values.workshop ? workshop : undefined,
   );
   for (const e of events)
     if (
@@ -280,7 +377,8 @@ if (import.meta.main) {
     )
       console.log(e.type, e.payload.text);
   console.log("Owner", message, "Terms", outcome.acceptedTermsSummary, report.recording);
-  const failures = scorePriceCall({
+  const score = values.workshop ? scoreWorkshopCall : scorePriceCall;
+  const failures = score({
     events: events.flatMap((e) =>
       e.type === "UserTurnFinal" || e.type === "AssistantTurnFinal" ? [e] : [],
     ),
@@ -288,7 +386,10 @@ if (import.meta.main) {
     message,
     status: outcome.status,
     correction: Boolean(values.correction),
+    service: Boolean(values.service),
   });
   if (failures.length) throw new Error("Rehearsal failed: " + failures.join(", "));
-  console.log("PASS");
+  console.log(
+    "Automated checks passed. Listen for timing, interruptions and rapport before judging the conversation.",
+  );
 }

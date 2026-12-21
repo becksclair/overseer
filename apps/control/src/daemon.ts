@@ -547,6 +547,8 @@ async function startDaemon(
   const workGraph = new WorkGraphProjector({
     getThreadGeneration: (sessionId) =>
       ledger.operatorGeneration(sessionId)?.threadGeneration ?? null,
+    listPhoneErrands: (sessionId, generation) =>
+      ledger.phoneErrands.listWorkItems(sessionId, generation),
     getForegroundTask: (sessionId) => voice?.foregroundTaskSnapshot(sessionId) ?? null,
     listSubagents: (sessionId, threadGeneration) =>
       ledger.subagents

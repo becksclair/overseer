@@ -6,6 +6,7 @@ export const workNodeKindSchema = z.enum([
   "subagent",
   "coding_thread",
   "routine_run",
+  "phone_errand",
   "approval",
   "draft",
   "node_repl",
