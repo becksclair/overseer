@@ -603,6 +603,34 @@ export type CreateDecisionCardInput = {
  * Phone Inbox summaries, and single-use owner decision cards.
  */
 export class PhoneErrandStore {
+  readonly #errandListeners = new Set<(sessionId: string) => void>();
+
+  onErrandChange(listener: (sessionId: string) => void) {
+    this.#errandListeners.add(listener);
+    return () => this.#errandListeners.delete(listener);
+  }
+
+  #errandChanged(sessionId: string) {
+    // Let nested transactions finish before the graph reads the committed row.
+    if (this.#errandListeners.size)
+      queueMicrotask(() => {
+        for (const listener of this.#errandListeners) listener(sessionId);
+      });
+  }
+
+  listWorkItems(sessionId: string, generation: number) {
+    return this.#database
+      .query<
+        Pick<PhoneErrandRecord, "errandId" | "goal" | "state" | "createdAt" | "updatedAt">,
+        [string, number]
+      >(
+        `SELECT errand_id AS errandId, goal, state, created_at AS createdAt, updated_at AS updatedAt
+       FROM phone_errands WHERE originating_session_id = ?
+         AND json_extract(brief_json, '$.originatingGeneration') = ?`,
+      )
+      .all(sessionId, generation);
+  }
+
   readonly #inboxListeners = new Set<() => void>();
   #inboxDirty = false;
 
@@ -761,6 +789,7 @@ export class PhoneErrandStore {
         validated.completedAt ?? null,
       );
 
+    this.#errandChanged(validated.originatingSessionId);
     return validated;
   }
 
@@ -946,6 +975,7 @@ export class PhoneErrandStore {
           )
           .run(errandId);
       }
+      this.#errandChanged(merged.originatingSessionId);
       return merged;
     });
   }

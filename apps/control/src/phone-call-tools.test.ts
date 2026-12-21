@@ -12,6 +12,7 @@ function fixture(
     isPhoneCallSession?: boolean;
     isCallActive?: boolean;
     fail?: "endCall" | "sendDtmf";
+    finishSpeech?: () => Promise<void>;
   } = {},
 ) {
   const calls: Array<
@@ -37,6 +38,7 @@ function fixture(
     isPhoneCallSession: () => phoneCall,
     isCallActive: () => active,
     adapter,
+    finishSpeech: options.finishSpeech,
     onEvent: (event) => events.push(event),
     now: () => new Date("2026-12-18T10:00:00.000Z"),
   });
@@ -259,4 +261,28 @@ test("concurrent end_phone_call coalesces and send_dtmf is refused while hangup 
   expect(await second).toEqual({ ok: true, ended: true, reason: "second" });
   expect(calls).toHaveLength(1);
   expect(events.map(({ outcome }) => outcome)).toEqual(["denied", "completed", "idempotent"]);
+});
+
+test("a manual hangup preempts the outbound farewell without a second bridge command", async () => {
+  const speech = Promise.withResolvers<void>();
+  const { binding, calls } = fixture({ finishSpeech: () => speech.promise });
+  const end = (toolCallId: string) =>
+    binding.invoke(endPhoneCallToolName, { reason: "done" }, { toolCallId });
+  const pending = end("assistant");
+  expect(calls).toHaveLength(0);
+  await end("owner-hangup:manual");
+  expect(calls).toHaveLength(1);
+  speech.resolve();
+  await pending;
+  expect(calls).toHaveLength(1);
+});
+
+test("a disconnected line cannot be ended after waiting for speech", async () => {
+  const speech = Promise.withResolvers<void>();
+  const { binding, calls, setActive } = fixture({ finishSpeech: () => speech.promise });
+  const pending = binding.invoke(endPhoneCallToolName, { reason: "done" }, { toolCallId: "end" });
+  setActive(false);
+  speech.resolve();
+  expect(await pending).toMatchObject({ kind: "denied" });
+  expect(calls).toHaveLength(0);
 });

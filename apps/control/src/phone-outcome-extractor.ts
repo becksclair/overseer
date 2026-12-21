@@ -22,6 +22,8 @@ export type PhoneOutcomeExtractionContext = Readonly<{
   venueName: string;
   phoneNumber: string;
   goal: string;
+  /** null means the post-call review failed. Never infer success in that case. */
+  review?: import("@overseer/provider-openai").ErrandReview | null;
   /** Previously accepted answers from this same errand, never from model tool arguments. */
   previousTerms?: PhoneErrandAcceptedTerms | null;
   isCallback?: boolean;
@@ -351,7 +353,7 @@ const PRICE_RE = new RegExp(
 
 const unitPrice = / (?:por (?:persona|comensal|cabeza)|per person)$/iu;
 const minimumDiners =
-  /\bm[ií]nimo(?: de| son| es de| para)? (\d+|dos|tres|cuatro|cinco|seis)(?: (?:personas?|comensales|raciones)\b|(?=$|[,.;?!]| (?:y|para|en|de marisco)\b))/iu;
+  /\bm[ií]nimo(?: de| son| es de| para)? (\d+|dos|tres|cuatro|cinco|seis)(?: (?:personas?|comensales|raciones)\b|(?=$|[,.:;?!]| (?:y|para|en|de marisco)\b))/iu;
 const advanceNotice =
   /\b(?:con )?(?:una?|dos|tres|cuatro|media|\d+) (?:horitas?|horas?|minutos?|d[ií]as?)(?: y media)? (?:de (?:antelaci[oó]n|aviso)|antes)\b|\b(?:an?|one|two|three|four|half an|\d+) (?:hours?|minutes?|days?)(?:['’]? (?:of )?(?:advance )?notice| in advance| ahead)\b/iu;
 const noNotice =
@@ -364,6 +366,7 @@ function euroCents(price: string) {
   return Number.isSafeInteger(cents) ? cents : undefined;
 }
 
+const minimumRequested = /\b(?:m[ií]nimo|minimum)\b/iu;
 const noticeRequested = /antelaci[oó]n|avisar|encargarl[ao]|advance|notice/iu;
 
 function groupPriceNotes(
@@ -377,7 +380,7 @@ function groupPriceNotes(
   const min = minimum ? Number(minimumDiners.exec(normalizeQuoteNumbers(minimum))?.[1]) : undefined;
   const spanish = /\bpara\b/iu.test(goal);
   const clauses = [price];
-  if (perPerson && (!minimum || (min && min <= people))) {
+  if (perPerson && ((!minimum && !minimumRequested.test(goal)) || (min && min <= people))) {
     const unit = euroCents(perPerson);
     if (unit !== undefined && Number.isSafeInteger(unit * people)) {
       const cents = unit * people;
@@ -391,8 +394,20 @@ function groupPriceNotes(
     }
   }
   if (minimum) clauses.push(minimum.replace(/^mínimo (?:son|de|es de|para) /iu, "mínimo "));
-  if (notice) clauses.push(noNotice.test(notice) || !spanish ? notice : "hay que avisar " + notice);
-  else if (noticeRequested.test(goal))
+  else if (minimumRequested.test(goal))
+    clauses.push(spanish ? "no pude confirmar el mínimo" : "minimum unconfirmed");
+  if (notice) {
+    const lead = notice.toLowerCase();
+    clauses.push(
+      noNotice.test(notice) || !spanish
+        ? notice
+        : lead.endsWith(" de aviso")
+          ? lead.replace(/^con /u, "")
+          : "hay que avisar " +
+            (lead.endsWith(" de antelación") && !lead.startsWith("con ") ? "con " : "") +
+            lead,
+    );
+  } else if (noticeRequested.test(goal))
     clauses.push(spanish ? "no pude confirmar la antelación" : "advance notice unconfirmed");
   return clauses.join(", ") + ".";
 }
@@ -539,6 +554,8 @@ function extractFactsFromTurn(
   pickupRequired: boolean,
   pickupContext: boolean,
   groupEnquiry: boolean,
+  previousPrice: string | undefined,
+  goal: string,
 ): Array<{ field: SpeakerAttributedFactField; value: string }> {
   const found: Array<{ field: SpeakerAttributedFactField; value: string }> = [];
   const pushAll = (field: SpeakerAttributedFactField, values: string[]) => {
@@ -574,7 +591,39 @@ function extractFactsFromTurn(
     const text = groupEnquiry ? normalizeQuoteNumbers(clause) : clause;
     if (groupEnquiry && /\b(?:cien(?:to)?|mil|\w+cient[ao]s)\b/u.test(normalizeFactValue(clause)))
       continue;
-    pushAll("price", extractMatches(PRICE_RE, text, 0));
+    let quoted = text;
+    if (
+      groupEnquiry &&
+      turn.speaker === "venue" &&
+      previousPrice &&
+      euroCents(previousPrice) !== undefined &&
+      !/[€£$]|\b(?:eur|euros?|dollars?|pounds?|gbp|usd)\b/iu.test(text)
+    ) {
+      // Speech recognition can render "veinticuatro con cincuenta" as 24,50.
+      const amount = /\b(\d+[,.]\d{2}) por (?:persona|comensal|cabeza)(?=\s*[,.;!]|$)/u.exec(text);
+      if (amount) {
+        const subject = text
+          .slice(0, amount.index)
+          .trim()
+          .replace(/^(?:perdona|perdon|disculpa|en realidad|no),?\s+/u, "")
+          .replace(/(?:^| )(?:son|serian|cuesta|sale a)$/u, "")
+          .replace(/^(?:la|el|las|los) /u, "");
+        const requested = " " + normalizeFactValue(goal).replace(/[^\p{L}]+/gu, " ") + " ";
+        if (
+          !subject ||
+          requested.includes(" " + subject + " ") ||
+          (/^de \p{L}+$/u.test(subject) &&
+            /estaba mirando/iu.test(turn.text) &&
+            !requested.includes(" de "))
+        ) {
+          quoted =
+            text.slice(0, amount.index) +
+            amount[0].replace(" por ", " euros por ") +
+            text.slice(amount.index + amount[0].length);
+        }
+      }
+    }
+    pushAll("price", extractMatches(PRICE_RE, quoted, 0));
   }
   if (groupEnquiry && turn.speaker === "venue") {
     for (const sentence of statement.split(/(?<=[.!?;])\s+|¿|,\s+|\s+(?:pero|but)\s+/iu)) {
@@ -583,9 +632,46 @@ function extractFactsFromTurn(
       if (negative) pushAll("terms", [negative[0]]);
       else if (!/\bno\b/iu.test(sentence)) {
         for (const pattern of [minimumDiners, advanceNotice]) {
-          const term = pattern.exec(sentence);
+          const term = pattern.exec(sentence.trim());
           if (term) pushAll("terms", [term[0]]);
         }
+      }
+    }
+  }
+  // Keep the venue's words, including minutes. A change of shop hours alone
+  // is not a pickup window, even if it follows a question about collection.
+  if (pickupRequired && turn.speaker === "venue") {
+    const hours =
+      "(?:una|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|once|doce|(?:[01]?[0-9]|2[0-3])(?::[0-5][0-9])?)";
+    const clock = hours + "(?: y (?:cuarto|media)| menos cuarto)?";
+    const interval = new RegExp(
+      "\\bentre las " + clock + " y las " + clock + "\\b(?!:| (?:y|menos)\\b)",
+      "iu",
+    );
+    let pickupOffered = false;
+    for (const clause of affirmativeClauses) {
+      const offer = /\b(?:puedes? pasar|pod[eé]is pasar|recogida|recoger\w*|retirar\w*)\b/iu.exec(
+        clause,
+      );
+      const window = interval.exec(clause);
+      const continuation = pickupOffered && /\b(?:así que|entonces|o sea)\b/iu.test(clause);
+      pickupOffered = !!offer && /\ba partir de las\b/iu.test(clause);
+      if (
+        !window ||
+        /[¿?]|\b(?:mecánico|pago|factura|reparto|quizá|puede que)\b/iu.test(clause) ||
+        CALLBACK_PROMISE_RE.test(clause)
+      )
+        continue;
+      const before = clause.slice(0, window.index).trim();
+      if (
+        (!before && /^[.! ]*$/u.test(clause.slice(window.index + window[0].length))) ||
+        /\b(?:puedes? pasar|pod[eé]is pasar|recogida(?: es| sería)?|recoger\w*|retirar\w*)$/iu.test(
+          before,
+        ) ||
+        ((continuation || pickupOffered) &&
+          /(?:así que|entonces|o sea),?\s*(?:(?:tendría que )?ser|sería|mejor)?$/iu.test(before))
+      ) {
+        pushAll("eta_or_time", [window[0]]);
       }
     }
   }
@@ -743,6 +829,8 @@ export function extractSpeakerAttributedOutcome(
           prior?.speaker === "assistant" && requestedAnswers(prior.text).includes("etaOrTime"),
         ),
       groupEnquiry,
+      lastAcceptedValueByField.get("price"),
+      context.goal,
     );
 
     if (appointment) {
@@ -990,6 +1078,15 @@ export function extractSpeakerAttributedOutcome(
       lastVenueDeclineTurn < Math.max(priceFact.turnIndex, etaFact?.turnIndex ?? -1) &&
       lastVenueCallbackTurn < Math.max(priceFact.turnIndex, etaFact?.turnIndex ?? -1));
 
+  const review = context.review;
+  const evidence = review && turns[review.evidence];
+  const verdict =
+    review === undefined
+      ? undefined
+      : !review || !evidence || (evidence.speaker !== "venue" && review.verdict !== "possible")
+        ? "unverified"
+        : review.verdict;
+  const commitmentRisk = verdict === "outside" || verdict === "possible";
   // Rule 3: Rich classification.
   const classification: PhoneErrandOutcomeClassification =
     ((): PhoneErrandOutcomeClassification => {
@@ -997,6 +1094,9 @@ export function extractSpeakerAttributedOutcome(
       if (isVoicemail) {
         return "unanswered";
       }
+      if (commitmentRisk) return "uncertain";
+      if (verdict === "agreed") return missing.length ? "partial" : "confirmed";
+      if (verdict === "changed") return "escalated";
       if (
         context.escalated &&
         !hasVenueConfirmation &&
@@ -1032,8 +1132,20 @@ export function extractSpeakerAttributedOutcome(
       ) {
         return "partial";
       }
-      if (groupEnquiry && priceFact && !notice && noticeRequested.test(context.goal))
+      if (
+        groupEnquiry &&
+        priceFact &&
+        ((!notice && noticeRequested.test(context.goal)) ||
+          (!minimum && minimumRequested.test(context.goal)))
+      )
         return "partial";
+      if (
+        verdict === "open" ||
+        verdict === "unverified" ||
+        (verdict === "answered" && transactional)
+      )
+        return "uncertain";
+      if (verdict === "answered" && !missing.length) return "confirmed";
       // Answering an information request is not authority to infer an order.
       const informationOnly = !transactional;
       if (
@@ -1046,6 +1158,7 @@ export function extractSpeakerAttributedOutcome(
       return "uncertain";
     })();
 
+  const risk = classification === "uncertain" && (commitmentRisk || verdict === "unverified");
   const errandState: PhoneErrandState = (() => {
     switch (classification) {
       case "confirmed":
@@ -1105,6 +1218,17 @@ export function extractSpeakerAttributedOutcome(
   } else if (classification === "uncertain") {
     openQuestion = `Call with ${context.venueName} ended without clear venue confirmation — verify status before retrying or repeating any order`;
   }
+
+  if (verdict === "agreed" && missing.length)
+    openQuestion = "Action agreed, still missing " + missing.join(" and ");
+  if (risk || verdict === "changed")
+    openQuestion =
+      verdict === "outside"
+        ? "The venue believes a commitment was made outside your instructions. Check before taking further action."
+        : verdict === "changed"
+          ? (context.lastEscalationQuestion ??
+            "New terms require your decision. No agreement confirmed.")
+          : "A commitment cannot be ruled out. Verify with the venue before repeating the errand.";
 
   // Follow-up routing for `00 System/Now.md`.
   let followupNeeded = false;
@@ -1166,6 +1290,31 @@ export function extractSpeakerAttributedOutcome(
 
   const notesParts: string[] = [];
   if (
+    risk ||
+    verdict === "changed" ||
+    verdict === "agreed" ||
+    (verdict === "answered" && !groupEnquiry)
+  ) {
+    if (risk || verdict === "changed") notesParts.push(openQuestion!);
+    if (verdict === "agreed") notesParts.push("The venue confirmed the requested action.");
+    if (verdict === "answered" && !groupEnquiry) {
+      for (const turn of turns)
+        if (turn.speaker === "venue" && turn !== evidence) notesParts.push("Venue: " + turn.text);
+    }
+    if (verdict === "answered") notesParts.push("Information only. No new commitment.");
+    if (verdict === "unverified") {
+      const lastVenue = turns.findLast((t) => t.speaker === "venue");
+      if (lastVenue) notesParts.push("Last venue statement: " + lastVenue.text);
+    }
+    if (evidence && verdict !== "unverified") {
+      const prior = turns[evidence.turnIndex - 1];
+      if (prior?.speaker === "assistant" && verdict !== "answered" && verdict !== "changed")
+        notesParts.push("Assistant: " + prior.text);
+      notesParts.push((evidence.speaker === "venue" ? "Venue: " : "Assistant: ") + evidence.text);
+    }
+    if (groupEnquiry && priceFact)
+      notesParts.push(groupPriceNotes(context.goal, priceFact.value, perPerson, minimum, notice));
+  } else if (
     groupEnquiry &&
     (classification === "confirmed" || classification === "partial") &&
     priceFact
@@ -1245,7 +1394,10 @@ export function extractSpeakerAttributedOutcome(
 
   return {
     classification,
-    commitmentEvidence: lastPositiveVenueTurn >= 0,
+    commitmentEvidence:
+      classification !== "unanswered" &&
+      verdict !== "changed" &&
+      (risk || verdict === "agreed" || lastPositiveVenueTurn >= 0),
     errandState,
     missingAnswers: missing,
     facts,

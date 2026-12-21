@@ -1,9 +1,12 @@
+import type { PhoneErrandRecord, PhoneErrandState } from "@overseer/protocol";
+
 export type WorkNodeKind =
   | "session"
   | "foreground_task"
   | "subagent"
   | "coding_thread"
   | "routine_run"
+  | "phone_errand"
   | "approval"
   | "draft"
   | "node_repl";
@@ -164,7 +167,41 @@ export type WorkGraphNodeReplInput = {
   metadata?: Record<string, unknown>;
 };
 
+// One outcome, however many turns or attempts it takes. The public caller gets
+// only its own objective, never the owner's graph, other tasks or private notes.
+export function phoneErrandTask(input: Pick<PhoneErrandRecord, "errandId" | "goal">) {
+  return {
+    id: `phone_errand:${input.errandId}`,
+    kind: "phone_errand",
+    label: input.goal,
+    ownership: "background",
+  } as const;
+}
+
+const phoneStates: Record<PhoneErrandState, WorkNodeState> = {
+  pending_dial: "pending",
+  dialing: "running",
+  active: "running",
+  awaiting_venue_callback: "waiting",
+  awaiting_owner_input: "waiting",
+  scheduled_retry: "waiting",
+  confirmed: "completed",
+  partial: "blocked",
+  uncertain: "blocked",
+  declined: "failed",
+  unanswered: "failed",
+  cancelled: "cancelled",
+  failed: "failed",
+};
+
 export type WorkGraphSources = {
+  listPhoneErrands?: (
+    sessionId: string,
+    generation: number,
+  ) => readonly Pick<
+    PhoneErrandRecord,
+    "errandId" | "goal" | "state" | "createdAt" | "updatedAt"
+  >[];
   getThreadGeneration?: (sessionId: string) => number | null;
   getForegroundTask?: (sessionId: string) => WorkGraphForegroundTaskInput | null | undefined;
   listSubagents?: (
@@ -193,6 +230,7 @@ const KIND_ORDER: Record<WorkNodeKind, number> = {
   node_repl: 5,
   coding_thread: 6,
   routine_run: 7,
+  phone_errand: 8,
 };
 
 type SessionGraphState = {
@@ -432,6 +470,22 @@ export class WorkGraphProjector {
         updatedAt: foregroundInput.updatedAt,
         ...(foregroundInput.metadata === undefined ? {} : { metadata: foregroundInput.metadata }),
       });
+    }
+
+    if (threadGeneration !== null) {
+      for (const errand of sources.listPhoneErrands?.(sessionId, threadGeneration) ?? []) {
+        const state = phoneStates[errand.state];
+        childNodes.push({
+          ...phoneErrandTask(errand),
+          parentId: rootId,
+          state,
+          ...(state === "waiting" || state === "blocked"
+            ? { waitingReason: errand.state.replaceAll("_", " ") }
+            : {}),
+          startedAt: errand.createdAt,
+          updatedAt: errand.updatedAt,
+        });
+      }
     }
 
     const subagentInputs = sources.listSubagents?.(sessionId, threadGeneration ?? undefined) ?? [];

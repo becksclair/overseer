@@ -178,6 +178,7 @@ export const phoneErrandBriefSnapshotSchema = z
     sourcesConsulted: z.array(boundedSafeString(40)).max(8).optional(),
     ownerInstructions: z.array(boundedSafeString(400)).max(16).optional(),
     rehearsal: z.literal(true).optional(),
+    originatingGeneration: z.number().int().positive().optional(),
     checkStatusFirst: z.boolean().optional(),
     pendingDialReason: z
       .enum([

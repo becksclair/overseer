@@ -1,3 +1,5 @@
+import { WorkGraphProjector } from "./work-graph.ts";
+import { PhoneErrandStore } from "./phone-errand-store.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -5,6 +7,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import {
   DEFAULT_OWNER_PHONE_NUMBER,
+  workGraphSnapshotSchema,
   DEFAULT_VOICE_SETTINGS,
   REDACTED_PASSPHRASE_MARKER,
   type EventEnvelope,
@@ -1892,6 +1895,7 @@ describe("production escalation decision cards after call disconnect", () => {
     async (statusOnly) => {
       const control = new FakePhoneLineControl();
       const orchestrator = createOrchestrator({
+        judgeErrand: async () => ({ verdict: "changed", evidence: 0 }),
         getPhoneLineSettings: () => makeSettings(),
         phoneLineControl: control,
         researchSources: {},
@@ -1971,7 +1975,11 @@ describe("production escalation decision cards after call disconnect", () => {
         expect(
           await binding.invoke("pa_calendar_create_event", {}, { toolCallId: "status-only" }),
         ).toMatchObject({ kind: "denied" });
-      } else expect(followup!.brief.renderedPrompt).toContain("Yes, proceed");
+      } else {
+        expect(followup!.brief.renderedPrompt).toContain("Yes, proceed");
+        expect(followup!.checkStatusFirst).not.toBe(true);
+        expect(followup!.brief.goal).toBe("Book a table for two");
+      }
     },
   );
 });
@@ -5203,4 +5211,163 @@ test("restaurant rehearsal hands over the quote privately without callbacks, cal
   for (const term of ["simulación", "22", "44", "mínimo dos", "una hora"])
     expect(chats[0]?.text).toContain(term);
   expect(control.placeCalls).toEqual([KEBAB_NUMBER]);
+});
+
+test("one private graph objective follows the errand across state changes and stays in its generation", async () => {
+  const { store, close } = PhoneErrandStore.inMemory();
+  registerCleanup(close);
+  let generation = 3;
+  const graph = new WorkGraphProjector({
+    getThreadGeneration: () => generation,
+    listPhoneErrands: (sessionId, gen) => store.listWorkItems(sessionId, gen),
+  });
+  registerCleanup(() => graph.close());
+  const changed: string[] = [];
+  const unsubscribe = store.onErrandChange((id) => changed.push(id));
+  registerCleanup(() => {
+    unsubscribe();
+  });
+  const control = new FakePhoneLineControl();
+  const orchestrator = createOrchestrator({
+    getPhoneLineSettings: () => makeSettings(),
+    phoneLineControl: control,
+    store,
+    readSessionThreadGeneration: () => generation,
+  });
+  const goal = "Find out when the bike can be collected today. No changes.";
+  const { errandId, brief } = await executeDialing(orchestrator, "owner", {
+    goal,
+    phoneNumber: LONDON_HOTEL_NUMBER,
+    venueName: "Workshop",
+    targetLanguage: "en",
+    contextNotes: "Private reference ABC-123",
+  });
+  const tasks = (id = "owner") =>
+    workGraphSnapshotSchema
+      .parse(graph.snapshot(id))
+      .nodes.filter((n) => n.kind === "phone_errand");
+  expect(tasks()).toMatchObject([
+    { id: "phone_errand:" + errandId, label: goal, state: "running", ownership: "background" },
+  ]);
+  expect(JSON.stringify(tasks())).not.toContain("ABC-123");
+  expect(brief.renderedPrompt).toContain(goal);
+  expect(brief.renderedPrompt).not.toContain("Confirm the key outcome");
+  expect(tasks("other")).toEqual([]);
+  expect(changed).toContain("owner");
+  orchestrator.claimPendingOutboundCall({
+    phoneSessionId: "public",
+    dialedNumber: LONDON_HOTEL_NUMBER,
+    callDirection: "outbound",
+  });
+  expect(tasks("public")).toEqual([]);
+  for (const [state, expected] of [
+    ["awaiting_owner_input", "waiting"],
+    ["scheduled_retry", "waiting"],
+    ["active", "running"],
+    ["partial", "blocked"],
+    ["confirmed", "completed"],
+  ] as const) {
+    store.updateErrand(errandId, { state });
+    expect(tasks()).toMatchObject([{ id: "phone_errand:" + errandId, state: expected }]);
+  }
+  generation++;
+  expect(tasks()).toEqual([]);
+  expect(control.placeCalls).toHaveLength(1);
+});
+
+test.each([true, false])(
+  "retention follows the originating generation across reset (excluded %s)",
+  async (excluded) => {
+    let generation = 3;
+    const retained: number[] = [];
+    const orch = createOrchestrator({
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: new FakePhoneLineControl(),
+      readSessionThreadGeneration: () => generation,
+      isSessionExcludedFromHindsight: (_, g) => excluded && g === 3,
+      retainHindsight: async ({ scope }) => {
+        retained.push(scope.threadGeneration);
+        return true;
+      },
+    });
+    await executeDialing(orch, "owner", {
+      goal: "Order dinner",
+      venueName: "Kebab El Sol",
+      phoneNumber: KEBAB_NUMBER,
+      contextNotes: "1x Kebab mixto con patatas",
+    });
+    orch.claimPendingOutboundCall({
+      phoneSessionId: "phone",
+      dialedNumber: KEBAB_NUMBER,
+      callDirection: "outbound",
+    });
+    generation++;
+    await orch.handlePhoneCallEnded({
+      phoneSessionId: "phone",
+      events: [transcriptEvent("UserTurnFinal", "Confirmado. Listo en 15 minutos.")],
+    });
+    expect(retained).toEqual(excluded ? [] : [3]);
+  },
+);
+
+test("review sees the live owner answer and is not billed again on delivery recovery", async () => {
+  let checks = 0;
+  let decisions: readonly string[] | undefined;
+  let fail = false;
+  const orchestrator = createOrchestrator({
+    getPhoneLineSettings: () => makeSettings(),
+    phoneLineControl: new FakePhoneLineControl(),
+    researchSources: {},
+    judgeErrand: async (input) => {
+      checks++;
+      decisions = input.ownerDecisions;
+      return { verdict: "agreed", evidence: 0 };
+    },
+    deliverOwnerChat: async () =>
+      makeChatDelivery(
+        fail
+          ? { delivered: false, persisted: false, liveClients: 0, pushSent: false }
+          : { sessionId: "owner-origin" },
+      ),
+  });
+  const dialed = await executeDialing(orchestrator, "owner-origin", {
+    goal: "Book a table for two at 20:00",
+    venueName: "Restaurante Sol",
+    phoneNumber: KEBAB_NUMBER,
+  });
+  const phoneSessionId = "review-once";
+  orchestrator.claimPendingOutboundCall({
+    phoneSessionId,
+    dialedNumber: KEBAB_NUMBER,
+    callDirection: "outbound",
+  });
+  await orchestrator.handleOwnerEscalation(
+    makeEscalation({
+      sessionId: phoneSessionId,
+      summary: "Only 21:30 is available",
+      question: "Book at 21:30?",
+    }),
+  );
+  const card = orchestrator.store.getPendingDecisionCardForErrand(dialed.errandId)!;
+  await orchestrator.answerDecisionCard({
+    cardId: card.cardId,
+    revision: card.revision,
+    singleUseNonce: card.singleUseNonce,
+    selectedOptionId: "yes",
+    clientRequestId: "approve-late",
+  });
+  const ended = {
+    phoneSessionId,
+    connected: true,
+    events: [transcriptEvent("UserTurnFinal", "Confirmed at 21:30.")],
+  };
+  fail = true;
+  await orchestrator.handlePhoneCallEnded(ended);
+  expect(decisions?.join(" ")).toContain("21:30");
+  expect(decisions?.join(" ")).toContain("Yes, proceed");
+  expect(orchestrator.store.pendingOutcome(phoneSessionId)).toBeDefined();
+  fail = false;
+  const replay = await orchestrator.handlePhoneCallEnded(ended);
+  expect(replay?.ownerChatPosted).toBe(true);
+  expect(checks).toBe(1);
 });

@@ -606,7 +606,7 @@ describe("control service", () => {
         }),
         expect.objectContaining({
           id: "marta-public",
-          revision: 8,
+          revision: 9,
           language: "es-ES",
           audience: "public",
           voices: [

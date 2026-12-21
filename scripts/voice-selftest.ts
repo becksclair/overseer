@@ -585,7 +585,7 @@ export function partnerTranscriptText(trace: readonly PartnerTraceEvent[]): stri
 }
 
 const PARTNER_HOLD_REQUEST_RE =
-  /\b(?:un\s+moment(?:o|ito)|espere|espera(?:r)?\s+(?:un\s+)?(?:momento|segundo)|(?:le|te)\s+pongo\s+en\s+espera|hold\s+on|one\s+moment|please\s+hold|espere\s+mientras|transfiero)\b/iu;
+  /\b(?:un\s+(?:moment|segund)(?:o|ito)|espere|espera(?:r)?\s+(?:un\s+)?(?:momento|segundo)|(?:le|te)\s+pongo\s+en\s+espera|hold\s+on|one\s+moment|please\s+hold|espere\s+mientras|transfiero)\b/iu;
 
 /** Latest partner turn that asked the assistant to wait on hold (and when it ended). */
 export function findLatestHoldRequestInPartnerTrace(

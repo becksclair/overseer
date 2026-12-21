@@ -1880,6 +1880,11 @@ describe("external phone runtime integration", () => {
         expect(await incoming("venue", "in-1")).toBe("external_public");
         expect(runtime.sessionTrustTier("venue")).toBe("external_phone");
         expect(realtime.created.at(-1)?.persona.effectiveLiveInstructions).toContain("Eres Dani");
+        const venuePrompt = realtime.created.at(-1)!.persona.effectiveLiveInstructions;
+        expect(runtime.externalPhoneOperatorContext("venue")?.operatorPromptOverride).toBe(
+          venuePrompt,
+        );
+        expect(runtime.operatorPersonaSnapshot("venue").effective.operator).toBe(venuePrompt);
         expect(realtime.created.at(-1)?.recordCalls).toBe(false);
         await runtime.phoneTrustGate("venue")!.handleCallerUtterance(PASSPHRASE);
         expect(runtime.sessionAuthState("venue")).toBe("external_public");

@@ -25,6 +25,7 @@ import {
   createReplyJudge,
   createWatchTriage,
   createWhatsAppReplyJudge,
+  createErrandJudge,
   OPENAI_LIVE_MODEL,
   OpenAiInstantConnectClient,
   OpenAiLiveGateway,
@@ -547,6 +548,8 @@ async function startDaemon(
   const workGraph = new WorkGraphProjector({
     getThreadGeneration: (sessionId) =>
       ledger.operatorGeneration(sessionId)?.threadGeneration ?? null,
+    listPhoneErrands: (sessionId, generation) =>
+      ledger.phoneErrands.listWorkItems(sessionId, generation),
     getForegroundTask: (sessionId) => voice?.foregroundTaskSnapshot(sessionId) ?? null,
     listSubagents: (sessionId, threadGeneration) =>
       ledger.subagents
@@ -1390,6 +1393,7 @@ async function startDaemon(
     pickAnswers: createAnswerPicker(decisions),
     triageWatchEvent: createWatchTriage(decisions),
     judgeWhatsAppReply: createWhatsAppReplyJudge(decisions),
+    judgeErrand: createErrandJudge(decisions),
     hindsight,
     brainRule,
     listLearnedProcedures,

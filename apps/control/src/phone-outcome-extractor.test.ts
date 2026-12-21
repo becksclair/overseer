@@ -746,6 +746,14 @@ describe("restaurant price enquiries", () => {
       true,
       { ...baseContext, goal },
     );
+  test("accepts a volunteered answer without an assistant readback", () => {
+    const result = quote(
+      "La de marisco sale a veintidós euros por persona, y es mínimo para dos: serían cuarenta y cuatro euros. Y sí, necesitamos una hora de aviso, ¿vale",
+    );
+    expect(result.notes).toContain(
+      "22 euros por persona, 44 € para 2, mínimo dos, una hora de aviso.",
+    );
+  });
   test("keeps the unit, group total and both conditions without ordering", () => {
     const result = quote(
       "Son 22 euros por persona, y el mínimo son dos personas. Y sí, hay que encargarla con una horita de antelación. ¿Te la dejo encargada entonces?",
@@ -908,4 +916,195 @@ describe("price corrections", () => {
       "confirmed",
     );
   });
+});
+
+test("the shop can volunteer a spoken pickup window even while explaining early closure", () => {
+  const goal = "Averigua la hora de recogida de la bici hoy.";
+  const pickup = (text: string) =>
+    extractSpeakerAttributedOutcome([turn("UserTurnFinal", text)], true, {
+      ...baseContext,
+      goal,
+    });
+  const result = pickup(
+    "Esa está lista ya, puedes pasar a partir de las cuatro .Eso sí, hoy cerramos antes, eh, a las seis, así que tendría que ser entre las cuatro y las seis",
+  );
+  expect(result.classification).toBe("confirmed");
+  expect(result.etaOrTime).toBe("entre las cuatro y las seis");
+  for (const text of [
+    "Abrimos entre las cuatro y las seis.",
+    "No puedes pasar entre las cuatro y las seis.",
+    "¿Puedes pasar entre las cuatro y las seis?",
+    "Puedes pasar a preguntar, el mecánico estará entre las cuatro y las seis.",
+  ]) {
+    expect(pickup(text).etaOrTime).toBeUndefined();
+  }
+});
+
+test("a decimal correction keeps the established currency without requiring a spoken recap", () => {
+  const request = {
+    ...baseContext,
+    goal: "Pregunta cuánto cuesta una paella para dos y con cuánta antelación hay que avisar.",
+  };
+  const result = extractSpeakerAttributedOutcome(
+    [
+      turn("UserTurnFinal", "Mira, son 22 euros por persona"),
+      turn("AssistantTurnFinal", "Vale. ¿Y habría que encargarla antes?"),
+      turn(
+        "UserTurnFinal",
+        "Perdona, que estaba mirando la valenciana; la de marisco son 24,50 por persona, mínimo para dos, y hay que avisar con dos horas de antelación",
+      ),
+      turn("AssistantTurnFinal", "Genial, muchas gracias. Que tengas buen día."),
+    ],
+    true,
+    request,
+  );
+  expect(result.notes).toBe(
+    "24,50 euros por persona, 49 € para 2, mínimo dos, hay que avisar con dos horas de antelación.",
+  );
+  expect(result.acceptedTerms.summary).not.toContain("22");
+  expect(extract("Son 24,50 por persona.", request.goal).price).toBeUndefined();
+});
+
+test("pickup window survives sentence boundaries and includes the minutes", () => {
+  const request = "Averigua la hora de recogida de la bici hoy.";
+  expect(extract("Puedes pasar entre las cuatro y las seis y media.", request).etaOrTime).toBe(
+    "entre las cuatro y las seis y media",
+  );
+  expect(
+    extract(
+      "Puedes pasar a partir de las cuatro. Eso sí, hoy cerramos antes, a las seis, así que tendría que ser entre las cuatro y las seis.",
+      request,
+    ).etaOrTime,
+  ).toBe("entre las cuatro y las seis");
+});
+test("a minimum blocks an impossible quote and cannot be skipped when requested", () => {
+  const request = "Pregunta cuánto cuesta una paella para dos y el mínimo.";
+  const tooFew = extract(
+    "Son 22 euros por persona, mínimo cuatro , y hace falta avisar antes.",
+    request,
+  );
+  expect(tooFew.notes).toContain("mínimo cuatro");
+  expect(tooFew.notes).not.toContain("44 €");
+  expect(extract("Son 22 euros por persona.", request).classification).toBe("partial");
+});
+
+test("pickup replies can be short, numeric or introduced by a noun", () => {
+  const goal = "Averigua la hora de recogida de la bici hoy.";
+  for (const window of [
+    "entre las cuatro y las seis",
+    "entre las 4 y las 6",
+    "entre las 16:30 y las 18:15",
+  ]) {
+    for (const prefix of ["", "La recogida es "]) {
+      expect(extract(prefix + window + ".", goal).etaOrTime).toBe(window);
+    }
+  }
+  for (const text of [
+    "Entre las 4 y las 6 estamos cerrados.",
+    "Entre las 4 y las 6 te llamamos.",
+    "Entre las 4 y las 6:90.",
+  ]) {
+    expect(extract(text, goal).etaOrTime).toBeUndefined();
+  }
+});
+
+test("currency from the requested dish cannot price a different dish", () => {
+  const goal = "Pregunta cuánto cuesta una paella de marisco para dos.";
+  const price = (reply: string) =>
+    extractSpeakerAttributedOutcome(
+      [
+        turn("UserTurnFinal", "La de marisco son 22 euros por persona."),
+        turn("UserTurnFinal", reply),
+      ],
+      true,
+      { ...baseContext, goal },
+    ).price;
+  for (const reply of [
+    "La valenciana son 16,50 por persona.",
+    "El menú cuesta 16,50 por persona.",
+    "La de pollo son 16,50 por persona.",
+    "16,50 por persona para la de pollo.",
+  ]) {
+    expect(price(reply)).toBe("22 euros por persona");
+  }
+  expect(price("Perdona, la de marisco son 24,50 por persona.")).toBe("24,50 euros por persona");
+});
+
+test("review grounds bookings and changed terms in the actual venue turn", () => {
+  const events = [
+    turn("AssistantTurnFinal", "Mesa para dos mañana a las ocho."),
+    turn("UserTurnFinal", "Queda en firme para mañana a las ocho."),
+  ];
+  const ctx = { ...baseContext, goal: "Reserva una mesa para dos mañana a las ocho." };
+  const booked = extractSpeakerAttributedOutcome(events, true, {
+    ...ctx,
+    review: { verdict: "agreed", evidence: 1 },
+  });
+  expect(booked.classification).toBe("confirmed");
+  expect(booked.notes).toContain("Queda en firme");
+  for (const evidence of [0, 5]) {
+    const invalid = extractSpeakerAttributedOutcome(events, true, {
+      ...ctx,
+      review: { verdict: "agreed", evidence },
+    });
+    expect(invalid.classification).toBe("uncertain");
+    expect(invalid.commitmentEvidence).toBe(true);
+  }
+  const changed = extractSpeakerAttributedOutcome(
+    [events[0]!, turn("UserTurnFinal", "Solo a las nueve con veinte euros de señal.")],
+    true,
+    { ...ctx, review: { verdict: "changed", evidence: 1 } },
+  );
+  expect(changed.classification).toBe("escalated");
+  expect(changed.commitmentEvidence).toBe(false);
+  expect(changed.notes).toContain("veinte euros de señal");
+  expect(changed.followupNeeded).toBe(true);
+});
+
+test("failed review preserves an explicit callback, decline and voicemail", () => {
+  for (const [line, classification] of [
+    ["Lo reviso y te llamamos en un par de horas.", "pending_callback"],
+    ["Lo siento, estamos cerrados hoy y sin disponibilidad.", "declined"],
+    ["Please leave a message after the tone.", "unanswered"],
+  ] as const) {
+    const result = extractSpeakerAttributedOutcome([turn("UserTurnFinal", line)], true, {
+      ...baseContext,
+      review: null,
+    });
+    expect(result.classification).toBe(classification);
+    expect(result.commitmentEvidence).toBe(false);
+    expect(result.notes).not.toContain("cannot be ruled out");
+  }
+});
+
+test("answers do not book, and agreement cannot supply a missing requested price", () => {
+  const result = extractSpeakerAttributedOutcome(
+    [turn("UserTurnFinal", "Hay sitio, pero las reservas se hacen por la web.")],
+    true,
+    { ...baseContext, goal: "Book a table for two", review: { verdict: "answered", evidence: 0 } },
+  );
+  expect(result.classification).not.toBe("confirmed");
+  const order = extractSpeakerAttributedOutcome(
+    [turn("UserTurnFinal", "Encargada, el precio te lo tiene que decir cocina.")],
+    true,
+    {
+      ...baseContext,
+      goal: "Encarga una paella y dime el precio",
+      review: { verdict: "agreed", evidence: 0 },
+    },
+  );
+  expect(order.classification).toBe("partial");
+  expect(order.openQuestion).toContain("price");
+  expect(order.commitmentEvidence).toBe(true);
+  const two = extractSpeakerAttributedOutcome(
+    [turn("UserTurnFinal", "Abrimos los domingos."), turn("UserTurnFinal", "Se admiten perros.")],
+    true,
+    {
+      ...baseContext,
+      goal: "Consulta si abren el domingo y admiten perros",
+      review: { verdict: "answered", evidence: 1 },
+    },
+  );
+  expect(two.notes).toContain("Abrimos los domingos");
+  expect(two.notes).toContain("Se admiten perros");
 });

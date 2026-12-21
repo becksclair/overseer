@@ -753,6 +753,7 @@ export type OperatorRuntimeOptions = Omit<
       input: { voiceSessionId: string; providerSessionId: string },
       timeoutMs?: number,
     ): Promise<void>;
+    finishPhoneSpeech?(input: { voiceSessionId: string; providerSessionId: string }): Promise<void>;
     isCallActive?(input: { voiceSessionId: string; providerSessionId: string }): boolean;
     sendFunctionOutput(input: {
       voiceSessionId: string;
@@ -906,6 +907,7 @@ export type OperatorRuntimeOptions = Omit<
     }>;
   };
   judgeWhatsAppReply?: import("@overseer/provider-openai").WhatsAppReplyJudge;
+  judgeErrand?: import("@overseer/provider-openai").ErrandJudge;
   whatsappRead?: WhatsAppRead;
   whatsappEnabled?: () => boolean | undefined;
   backgroundChecksEnabled?: boolean;
@@ -2388,6 +2390,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           }) ??
             true),
         adapter: options.phoneCallControl,
+        finishSpeech: () =>
+          phoneCallMeta.get(sessionId)?.callDirection === "outbound"
+            ? options.openAiRealtime?.finishPhoneSpeech?.({
+                voiceSessionId: sessionId,
+                providerSessionId: connection.providerSessionId,
+              })
+            : undefined,
         onKeypadFailure() {
           const observation = connection.phoneObservation;
           if (
@@ -8900,6 +8909,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   outboundErrands =
     options.outboundErrands ??
     new OutboundErrandOrchestrator({
+      judgeErrand: options.judgeErrand,
       store: ledger.phoneErrands,
       getPhoneLineSettings: () => ledger.phoneLineSettings(),
       phoneLineControl: options.phoneLineControl ?? service.phoneLineControl,
@@ -8987,6 +8997,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       urgentEscalationChatWaitMs: options.urgentEscalationChatWaitMs,
       onError: options.onError,
     });
+  const unsubscribeErrands =
+    options.workGraph &&
+    ledger.phoneErrands.onErrandChange((id) => options.workGraph?.markDirty(id));
   const unsubscribeWorkGraph = options.workGraph?.subscribe((snapshot) => {
     service.broadcastWorkGraphChanged(snapshot.sessionId, snapshot);
     updatePointerIndex(snapshot.sessionId);
@@ -12095,6 +12108,18 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         return baseSnapshot;
       }
       const meta = phoneCallMeta.get(sessionId);
+      if (meta?.rehearsal === "venue") {
+        return {
+          ...baseSnapshot,
+          displayName: "Dani",
+          raw: { ...baseSnapshot.raw, operator: restaurantInstructions },
+          effective: { ...baseSnapshot.effective, operator: restaurantInstructions },
+          hashes: {
+            ...baseSnapshot.hashes,
+            operator: createHash("sha256").update(restaurantInstructions).digest("hex"),
+          },
+        };
+      }
       const snapshot = resolvePersonaOverride(meta?.personaIdOverride, baseSnapshot);
       const phoneLine = ledger.phoneLineSettings();
       const resolved = applyPhonePersonaSurname(snapshot, phoneLine);
@@ -12148,6 +12173,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         return undefined;
       }
       const meta = phoneCallMeta.get(sessionId);
+      if (meta?.rehearsal === "venue")
+        return { operatorPromptOverride: restaurantInstructions, extraGuidance: "" };
       const snapshot = resolvePersonaOverride(
         meta?.personaIdOverride,
         ledger.personaSnapshot(sessionId),
@@ -12555,6 +12582,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       await Promise.allSettled(pendingEpisodeRefines.keys());
       rehearsal.close();
       if (ownsOutboundErrands) outboundErrands?.close();
+      unsubscribeErrands?.();
       unsubscribeWorkGraph?.();
       unsubscribePlugins?.();
       options.openAiRealtime?.setCallClosedObserver?.(undefined);

@@ -1359,6 +1359,24 @@ export class Ledger {
           `);
         this.database.exec("PRAGMA user_version = 73");
       });
+    if (version < 74)
+      this.transaction(() => {
+        // A retry can outlive a reset. Attribute the original brief using the binding
+        // in effect when the errand began, never the active binding at upgrade time.
+        this.database.exec(`
+          UPDATE phone_errands AS e
+          SET brief_json = json_set(brief_json, '$.originatingGeneration', b.thread_generation)
+          FROM operator_thread_bindings AS b
+          WHERE e.originating_session_id = b.voice_session_id
+            AND json_type(e.brief_json) = 'object'
+            AND json_type(e.brief_json, '$.originatingGeneration') IS NULL
+            AND b.thread_generation = (
+              SELECT max(h.thread_generation) FROM operator_thread_bindings h
+              WHERE h.voice_session_id = e.originating_session_id AND h.created_at <= e.created_at
+            );
+          PRAGMA user_version = 74;
+        `);
+      });
   }
 
   /** A request held until T3 Code answers waits as `queued`, outside the one-task slot. */

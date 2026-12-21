@@ -113,6 +113,10 @@ export {
   createToolIntentJudge,
   createWatchTriage,
   createWhatsAppReplyJudge,
+  createErrandJudge,
+  type ErrandJudge,
+  type ErrandReview,
+  type ErrandVerdict,
   type WhatsAppReplyJudge,
   isFreeT3WatchEvent,
   TOOL_INTENT_LIMITS,
@@ -8701,6 +8705,30 @@ export class OpenAiLiveGateway {
     this.diagnose(call, "call.end_requested", { reason: pending.reason });
     if (pending.onEnd) pending.onEnd();
     else this.closeCall(call.voiceSessionId);
+  }
+
+  /** Let queued speech reach the handset. The bridge still owns the actual hangup. */
+  async finishPhoneSpeech(target: {
+    voiceSessionId: string;
+    providerSessionId: string;
+  }): Promise<void> {
+    const call = this.calls.get(target.voiceSessionId);
+    if (
+      !call ||
+      call.sessionChannel !== "phone_call" ||
+      call.providerSessionId !== target.providerSessionId
+    )
+      return;
+    const deadline = Date.now() + this.timing.callEndMaxWaitMs;
+    while (!call.closed && this.calls.get(target.voiceSessionId) === call) {
+      const queuedUntil = Math.max(
+        (call.outputPlayoutUntil ?? 0) + this.timing.callEndPlayoutBufferMs,
+        (call.lastAssistantTranscriptAt ?? 0) + this.timing.callEndQuietMs,
+      );
+      const remaining = Math.min(deadline, queuedUntil) - Date.now();
+      if (remaining <= 0) return;
+      await new Promise((resolve) => setTimeout(resolve, remaining));
+    }
   }
 
   /** The exact media call still exists, including during a sideband reconnect. */
