@@ -1560,6 +1560,21 @@ export function buildOpenAiLiveSessionConfig(
 }
 
 export class OpenAiLiveGateway {
+  private readonly eligibility = new WeakMap<
+    DialogueTurn,
+    ReturnType<typeof Promise.withResolvers<void>>
+  >();
+
+  async waitForTurnEligibility(
+    input: { voiceSessionId: string; providerSessionId: string },
+    signal: AbortSignal,
+  ): Promise<void> {
+    const call = this.calls.get(input.voiceSessionId);
+    if (!call || call.closed || call.providerSessionId !== input.providerSessionId) return;
+    const pending = call.dialogue.flatMap((turn) => this.eligibility.get(turn)?.promise ?? []);
+    if (pending.length) await untilAborted(Promise.all(pending), signal);
+  }
+
   private readonly causal = new WeakMap<
     DialogueTurn,
     { sink: CausalSink; attempt: number; routed: boolean }
@@ -4699,7 +4714,10 @@ export class OpenAiLiveGateway {
       }
       const request = { turn: finished, context };
       call.lateRequest = turn.delegationId ? undefined : request;
+      const eligibility = provisionalVisual ? Promise.withResolvers<void>() : undefined;
+      if (eligibility) this.eligibility.set(finished, eligibility);
       const routed = this.route(call, request, turn.delegationId, turn.folded);
+      if (eligibility) void routed.then(eligibility.resolve, eligibility.resolve);
       if (
         this.opts.onMemoryRecall &&
         !call.analysis &&
@@ -6165,6 +6183,7 @@ export class OpenAiLiveGateway {
   private promoteNonVisualTurn(call: ActiveCall, turn: DialogueTurn): void {
     if (!turn.provisionalVisual) return;
     turn.provisionalVisual = false;
+    this.eligibility.get(turn)?.resolve();
     if (turn.androidScreen) {
       turn.androidScreen.finish();
       this.sendAndroidScreenNotice(
@@ -6207,6 +6226,7 @@ export class OpenAiLiveGateway {
       turn.screenConnectionEpoch;
     const wasVisual = Boolean(turn.visual);
     turn.provisionalVisual = false;
+    this.eligibility.get(turn)?.resolve();
     turn.visual = true;
     this.recordRoute(
       turn,

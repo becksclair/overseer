@@ -933,8 +933,19 @@ describe("OpenAiLiveGateway capture-armed visual routing (Phase 1a)", () => {
     });
     await Bun.sleep(35);
     expect(turns.find((t) => t.startMs === 400)?.visual).toBe(true);
+    const call = { voiceSessionId: "sess-vis", providerSessionId: "live_vis_1" };
+    const cancelled = new AbortController();
+    const waiting = gateway.waitForTurnEligibility(call, cancelled.signal);
+    cancelled.abort();
+    await expect(waiting).rejects.toThrow();
+    let settled = false;
+    const eligible = gateway.waitForTurnEligibility(call, AbortSignal.timeout(1000)).then(() => {
+      settled = true;
+    });
+    await Bun.sleep(0);
+    expect(settled).toBeFalse();
     releaseClassify("delegate");
-    await Bun.sleep(20);
+    await eligible;
     const secondTurnEvents = turns.filter((t) => t.startMs === 400);
     expect(secondTurnEvents.map((t) => t.visual)).toEqual([true, false]);
     const promotedIndex = turnAndDelegationEvents.indexOf(secondTurnEvents[1]!);
