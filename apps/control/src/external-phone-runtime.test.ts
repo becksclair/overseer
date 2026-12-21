@@ -1761,7 +1761,7 @@ describe("external phone runtime integration", () => {
       }
     });
 
-    test("one paired restaurant rehearsal stays public and the next owner call is locked", async () => {
+    test.each(["known", "delayed", "abandoned"])("one paired rehearsal (%s)", async (scenario) => {
       const bridge = new PhoneLineControlBridge();
       const dial = spyOn(bridge, "placeCall").mockResolvedValue({
         ok: true,
@@ -1841,7 +1841,7 @@ describe("external phone runtime integration", () => {
           singleAttempt: true,
         });
         report("companion", "out-1", "outbound", destination);
-        report("full-line", "in-1", "inbound", OWNER_NUMBER);
+        if (scenario !== "delayed") report("full-line", "in-1", "inbound", OWNER_NUMBER);
         device = "companion";
         const outbound = {
           sessionChannel: "phone_call",
@@ -1859,18 +1859,24 @@ describe("external phone runtime integration", () => {
         expect(realtime.created.at(-1)?.recordCalls).toBe(false);
         device = "full-line";
         async function incoming(sessionId: string, nativePhoneCallId: string) {
+          const delayed = scenario === "delayed" && sessionId === "venue";
           const extra = {
             sessionChannel: "phone_call",
             callDirection: "inbound",
-            callerNumber: OWNER_NUMBER,
+            callerNumber: delayed ? null : OWNER_NUMBER,
             owner: "android",
             nativePhoneCallId,
           } as const;
           const epoch = await (await socket()).start(sessionId, extra);
+          if (sessionId === "abandoned") return runtime.sessionAuthState(sessionId);
+          if (delayed) report("full-line", "in-1", "inbound", OWNER_NUMBER);
           await openCall(runtime, sessionId, epoch, extra);
           return runtime.sessionAuthState(sessionId);
         }
-        expect(await incoming("wrong-native-id", "other")).toBe("owner_locked");
+        if (scenario === "abandoned")
+          expect(await incoming("abandoned", "in-1")).toBe("owner_locked");
+        if (scenario === "known")
+          expect(await incoming("wrong-native-id", "other")).toBe("owner_locked");
         expect(await incoming("venue", "in-1")).toBe("external_public");
         expect(runtime.sessionTrustTier("venue")).toBe("external_phone");
         expect(realtime.created.at(-1)?.persona.effectiveLiveInstructions).toContain("Eres Dani");

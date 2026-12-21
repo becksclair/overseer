@@ -61,7 +61,7 @@ function fixture() {
   };
 }
 
-test("prewarm can precede both reports and only one concurrent socket wins", async () => {
+test("media can precede both reports and only one concurrent claim wins", async () => {
   const f = fixture();
   try {
     await f.start();
@@ -105,7 +105,7 @@ test("expiry, changed settings, failed dialing and interrupted calls leave verif
   }
 });
 
-test("prewarm waits for a successful dial ack with the reported companion ID", async () => {
+test("media waits for a successful dial ack with the reported companion ID", async () => {
   for (const result of ["aborted", "different", "matching"]) {
     const f = fixture();
     try {
@@ -120,11 +120,42 @@ test("prewarm waits for a successful dial ack with the reported companion ID", a
       const claim = f.rehearsal.claim("in", "a", owner);
       await Bun.sleep(1);
       ack.resolve();
-      if (result === "aborted") await expect(start).rejects.toThrow();
+      if (result !== "matching") await expect(start).rejects.toThrow();
       else await start;
       expect(await claim).toBe(result === "matching");
     } finally {
       f.close();
     }
+  }
+});
+
+test("an incomplete native ring waits for the same call to identify itself", async () => {
+  for (const id of ["a", "other"]) {
+    const f = fixture();
+    try {
+      await f.start();
+      f.report("out", "b", destination);
+      f.report("in", "a", null);
+      f.report("in", id, owner);
+      expect(await f.rehearsal.claim("out", id, null)).toBe(false);
+      expect(await f.rehearsal.claim("in", id, destination)).toBe(false);
+      expect(await f.rehearsal.claim("in", id, null)).toBe(id === "a");
+    } finally {
+      f.close();
+    }
+  }
+});
+
+test("a successful ack after cancellation warns that the phone may already be dialing", async () => {
+  const f = fixture();
+  try {
+    const ack = Promise.withResolvers<void>();
+    const start = f.start("dialing", ack.promise);
+    f.report("out", "b", destination);
+    f.report("out", null, null);
+    ack.resolve();
+    await expect(start).rejects.toThrow("Do not redial");
+  } finally {
+    f.close();
   }
 });

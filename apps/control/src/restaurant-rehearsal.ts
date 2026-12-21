@@ -30,7 +30,7 @@ type Settings = Pick<
 
 export class RestaurantRehearsal {
   private pending?: {
-    claim: (deviceId: string, callId: string, caller: string) => Promise<boolean>;
+    claim: (deviceId: string, callId: string, caller?: string | null) => Promise<boolean>;
     cancel: () => void;
   };
 
@@ -39,8 +39,7 @@ export class RestaurantRehearsal {
   }
 
   async claim(deviceId: string, callId: string, caller?: string | null) {
-    const number = normalizeE164PhoneNumber(caller);
-    return number && this.pending ? this.pending.claim(deviceId, callId, number) : false;
+    return this.pending?.claim(deviceId, callId, caller) ?? false;
   }
 
   async start(
@@ -88,6 +87,7 @@ export class RestaurantRehearsal {
     let dispatched = false;
     let acknowledgedId: string | undefined;
     let outgoingId: string | undefined;
+    let ringingId: string | undefined;
     let incomingId: string | undefined;
     const cancel = () => {
       clearTimeout(timer);
@@ -122,18 +122,24 @@ export class RestaurantRehearsal {
           !incomingId &&
           event.direction === "inbound" &&
           event.state === "ringing" &&
-          event.callerNumber === null &&
-          event.callId?.startsWith("telephony-")
-        )
+          (event.callerNumber === null || !event.callId) &&
+          (event.callerNumber === null || event.callerNumber === owner)
+        ) {
+          if (event.callId && !event.callId.startsWith("telephony-")) {
+            if (ringingId && ringingId !== event.callId) return cancel();
+            ringingId = event.callId;
+          }
           return;
+        }
         if (
           event.direction !== "inbound" ||
           event.callerNumber !== owner ||
           !event.callId ||
+          (ringingId && event.callId !== ringingId) ||
           (incomingId && event.callId !== incomingId) ||
           !["ringing", "active"].includes(event.state)
         ) {
-          if (incomingId || event.state !== "idle") cancel();
+          if (ringingId || incomingId || event.state !== "idle") cancel();
           return;
         }
         incomingId = event.callId;
@@ -143,8 +149,14 @@ export class RestaurantRehearsal {
     this.pending = {
       cancel,
       claim: async (deviceId, callId, caller) => {
-        if (!dispatched || deviceId !== inbound || caller !== owner || !callId) return false;
-        // Android prewarms the control socket concurrently with the cellular state upload.
+        if (
+          !dispatched ||
+          deviceId !== inbound ||
+          !callId ||
+          (caller != null && normalizeE164PhoneNumber(caller) !== owner)
+        )
+          return false;
+        // The media request and cellular state upload use independent connections.
         let timeout: ReturnType<typeof setTimeout> | undefined;
         await Promise.race([
           paired.promise,
@@ -200,6 +212,9 @@ export class RestaurantRehearsal {
         );
       }
       checkPair();
+      if (this.pending?.cancel !== cancel || !current() || performance.now() >= expires) {
+        throw new Error("Dial accepted but the rehearsal was cancelled. Do not redial.");
+      }
       return { status: result.status, errandId: result.errandId };
     } catch (error) {
       cancel();

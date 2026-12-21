@@ -2451,6 +2451,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   };
   const rehearsal = new RestaurantRehearsal();
   type PhoneCallBootstrapMeta = {
+    nativeCall?: SessionBootstrap["nativeCall"];
     rehearsal?: "venue" | "caller";
     callerNumber?: string | null;
     callDirection?: PhoneCallDirection;
@@ -2482,6 +2483,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const existing = phoneCallMeta.get(sessionId);
     const merged: PhoneCallBootstrapMeta = {
       ...existing,
+      ...(meta?.nativeCall && { nativeCall: meta.nativeCall }),
       ...(meta?.rehearsal && { rehearsal: meta.rehearsal }),
       ...(meta?.callerNumber !== undefined ? { callerNumber: meta.callerNumber } : {}),
       ...(meta?.callDirection !== undefined ? { callDirection: meta.callDirection } : {}),
@@ -2718,7 +2720,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (existing?.autoAttached) {
       // Once initialized with caller metadata (or unlocked), never reset attempt/lockout state mid-call.
       if (existing.gate.authState === "owner_unlocked") return;
-      if (existing.hasExplicitCallerMeta || !nextHasMeta) return;
+      if (meta?.rehearsal !== "venue" && (existing.hasExplicitCallerMeta || !nextHasMeta)) return;
     }
     const mergedMeta = mergePhoneCallMeta(sessionId, meta);
     const allowOwnerEscalation =
@@ -3351,20 +3353,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         throw new Error(`Recorded settings and persona snapshot disagree for ${session.sessionId}`);
     }
     if (session.sessionChannel === "phone_call") {
-      const restaurant =
-        session.nativeCall &&
-        !phoneTrustSessions.has(session.sessionId) &&
-        (await rehearsal.claim(
-          session.nativeCall.deviceId,
-          session.nativeCall.callId,
-          session.callerNumber,
-        ));
       const meta: PhoneCallBootstrapMeta = {
-        ...(restaurant && {
-          rehearsal: "venue",
-          allowOwnerEscalation: false,
-          personaIdOverride: "marta-public",
-        }),
+        ...(session.nativeCall && { nativeCall: session.nativeCall }),
         ...(session.callerNumber !== undefined ? { callerNumber: session.callerNumber } : {}),
         ...(session.callDirection ? { callDirection: session.callDirection } : {}),
         ...(session.outboundBrief ? { outboundBrief: session.outboundBrief } : {}),
@@ -7563,6 +7553,35 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                     });
                     bridge?.bindSessionDevice(sessionId, resolvedPhoneLineDeviceId);
                   }
+                  // Ringing can open a control socket without caller ID. Only a committed
+                  // session opening media can consume the paired cellular reports.
+                  const native = existingMeta?.nativeCall;
+                  if (
+                    native &&
+                    native.deviceId === phoneLineDeviceId &&
+                    !hadActivePhoneConn &&
+                    !existingMeta.rehearsal &&
+                    previousGateEntry?.autoAttached &&
+                    previousGateEntry.gate.authState !== "owner_unlocked" &&
+                    (callDirection ?? existingMeta.callDirection) === "inbound" &&
+                    (await rehearsal.claim(
+                      native.deviceId,
+                      native.callId,
+                      callerNumber ?? existingMeta.callerNumber,
+                    ))
+                  ) {
+                    const venue: PhoneCallBootstrapMeta = {
+                      ...existingMeta,
+                      rehearsal: "venue",
+                      allowOwnerEscalation: false,
+                      personaIdOverride: "marta-public",
+                    };
+                    installAutoPhoneTrustGate(
+                      sessionId,
+                      await buildAutoPhoneTrustGate(sessionId, venue),
+                      venue,
+                    );
+                  }
                   const hadActiveErrandBefore = Boolean(
                     outboundErrands?.activeCallForSession(sessionId),
                   );
@@ -8186,7 +8205,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               if (!analysisSwap && resolvedSessionChannel === "phone_call" && !hadActivePhoneConn) {
                 if (!hadPhoneCallBefore) phoneCallSessions.delete(sessionId);
                 if (!previousGateEntry) clearAutoPhoneTrustGate(sessionId);
-                else if (previousGateEntry.autoAttached) {
+                else if (
+                  previousGateEntry.autoAttached &&
+                  phoneCallMeta.get(sessionId)?.rehearsal !== "venue"
+                ) {
                   phoneTrustSessions.set(sessionId, previousGateEntry);
                 }
               }
