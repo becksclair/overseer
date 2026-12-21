@@ -91,7 +91,7 @@ const managedHeaders = new Set([
   "transfer-encoding",
 ]);
 
-function remoteTarget(
+export function remoteTarget(
   rawUrl: string,
   fields: Record<string, string> = {},
   oauth?: OpenAiMcpAuth,

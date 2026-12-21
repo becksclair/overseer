@@ -1,3 +1,4 @@
+import { whatsappServer, startWhatsAppSubscriptions } from "./whatsapp-awareness.ts";
 import { existsSync, readdirSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { parseEnv } from "node:util";
@@ -23,6 +24,7 @@ import {
   createRegisterJudge,
   createReplyJudge,
   createWatchTriage,
+  createWhatsAppReplyJudge,
   OPENAI_LIVE_MODEL,
   OpenAiInstantConnectClient,
   OpenAiLiveGateway,
@@ -1381,6 +1383,7 @@ async function startDaemon(
     judgeNarration: createNarrationJudge(decisions),
     pickAnswers: createAnswerPicker(decisions),
     triageWatchEvent: createWatchTriage(decisions),
+    judgeWhatsAppReply: createWhatsAppReplyJudge(decisions),
     hindsight,
     brainRule,
     listLearnedProcedures,
@@ -1412,6 +1415,12 @@ async function startDaemon(
     workGraph,
     plugins: pluginManager,
     apparition: pluginMcpPool,
+    whatsappEnabled: () => ledger.plugins.getInstallation(whatsappServer.plugin)?.enabled,
+    whatsappRead: async (tool, args, signal) => {
+      const result = await pluginMcpPool.callReadOnlyTool(whatsappServer, tool, args, { signal });
+      if (result.isError) throw new Error("WhatsApp read failed");
+      return result.data;
+    },
     connectorEvents,
     onePassword,
     phoneLinePassphrase,
@@ -1745,7 +1754,7 @@ async function startDaemon(
       pluginMcpPool,
       {
         unread:
-          process.env.OVERSEER_WHATSAPP_UNREAD === "1" &&
+          process.env.OVERSEER_WHATSAPP_UNREAD !== "0" &&
           !process.env.OVERSEER_SELFTEST_LIVE_CONTEXT_FIXTURE,
         weather: process.env.OVERSEER_WEATHER_SUMMARY === "1",
       },
@@ -1793,6 +1802,7 @@ async function startDaemon(
     store: ledger.connectorEvents,
     pool: pluginMcpPool,
     watchRules: runtime.watchRules,
+    whatsappActivity: runtime.whatsappActivity,
     brain: brain.manager,
     resolveModel: () => defaultPluginModel,
     onError: (error) => console.error("Connector event dispatch error", errorMessage(error)),
@@ -1801,6 +1811,7 @@ async function startDaemon(
     connectorEventDispatcher.dispatchReceipt(receipt, subscription),
   );
   connectorEvents.start();
+  const stopWhatsApp = startWhatsAppSubscriptions(ledger, connectorEvents, pluginManager);
 
   if (enrollmentQr) {
     const origin = enrollmentQr.origin
@@ -1873,6 +1884,7 @@ async function startDaemon(
   return async () => {
     closing = true;
     shutdown.abort();
+    stopWhatsApp();
     businesses?.[Symbol.dispose]();
     obsidian?.[Symbol.dispose]();
     personalReference?.[Symbol.dispose]();

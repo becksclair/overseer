@@ -569,7 +569,12 @@ startPhoneCallLivePolling({
   isEnabled: () => !document.hidden,
 });
 const desktopPhoneInboxApi = createDesktopPhoneInboxApi(window.overseer.phoneInbox);
-const phoneInbox = mountPhoneInbox(element("#phone-inbox-root"), desktopPhoneInboxApi);
+const phoneInbox = mountPhoneInbox(element("#phone-inbox-root"), desktopPhoneInboxApi, {
+  isOpen: () => chatDrawer.dataset.open === "true",
+  open: () => setChatDrawer(true),
+  input: taskInput,
+  hasAttachments: () => composerAttachments.size > 0,
+});
 let attachmentRoots: Root[] = [];
 // renderAttachments rebuilds every chip; only chips not shown before animate in.
 let renderedAttachmentIds = new Set<string>();
@@ -3340,6 +3345,7 @@ window.overseer.control.onMessage((raw) => {
     if (btwClient.handleMessage(message)) return;
     if (message.type === "session") {
       identity = owningClientSessionSchema.parse(message);
+      void phoneInbox.refresh();
       setActiveAssistantName(identity.persona.displayName, identity.persona.id);
       controlLost = false;
       computerUse.bindConnection(identity);

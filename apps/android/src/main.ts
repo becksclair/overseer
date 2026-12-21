@@ -112,7 +112,6 @@ import {
 } from "@overseer/protocol";
 import {
   androidPrivatePersonasForPicker,
-  describeAndroidPhoneLineDeviceMode,
   renderAndroidPhoneLineSettings,
 } from "./phone-line-settings.ts";
 import { PhoneLineController } from "./phone-line-controller.ts";
@@ -561,24 +560,10 @@ const phoneInboxClient = createAndroidPhoneInboxClient({
     deactivatePhoneInbox("Phone inbox authorization lost.");
   },
 });
-async function phoneInboxEligible(): Promise<boolean> {
+function phoneInboxEligible(): boolean {
   if (isIPad || !enrolled || suspended || !thread.ready || !thread.identity) return false;
   if (thread.identity.owner !== "android" || !androidDeviceId) return false;
-  const [settings, companionStatus] = await Promise.all([
-    Native.getPhoneLineSettings().catch(() => undefined),
-    phoneLineController
-      ? phoneLineController.getCompanionStatus().catch(() => null)
-      : Promise.resolve(null),
-  ]);
-  if (settings) latestPhoneLineSettings = settings;
-  if (!settings) return false;
-  return (
-    describeAndroidPhoneLineDeviceMode({
-      companionStatus,
-      currentDeviceId: androidDeviceId,
-      settings,
-    }).role === "outbound_companion"
-  );
+  return thread.identity.recipientId === `android:${androidDeviceId}`;
 }
 const phoneInboxNotifications =
   Capacitor.getPlatform() === "android"
@@ -594,7 +579,13 @@ const phoneInboxNotifications =
 phoneInboxHost = createAndroidPhoneInboxHost({
   root: $("#phone-inbox-root"),
   client: phoneInboxClient,
-  mount: mountPhoneInbox,
+  mount: (root, api) =>
+    mountPhoneInbox(root, api, {
+      isOpen: () => chatDrawer.dataset.open === "true",
+      open: () => chatDrawerController.open(),
+      input: taskInput,
+      hasAttachments: () => selectedFiles.size > 0,
+    }),
   checkEligibility: phoneInboxEligible,
   ...(phoneInboxNotifications ? { notifications: phoneInboxNotifications } : {}),
 });
@@ -2223,7 +2214,7 @@ async function onControlMessage(raw: string) {
   }
   if (phoneCallLiveClient.handleMessage(message)) return;
   if (message.type === "phone_inbox.changed") {
-    if (!suspended && phoneInboxHost?.isMounted()) void phoneInboxHost.sync();
+    if (!suspended) void phoneInboxHost?.sync();
     return;
   }
   if (phoneInboxClient.handleMessage(message)) return;
@@ -4719,7 +4710,7 @@ taskInput.addEventListener("input", updateComposer);
 taskInput.addEventListener("keydown", (event) => {
   if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !event.isComposing) {
     event.preventDefault();
-    taskForm.requestSubmit();
+    if (!event.repeat) taskForm.requestSubmit();
   }
 });
 function respondToApproval(decision: "approve" | "deny") {

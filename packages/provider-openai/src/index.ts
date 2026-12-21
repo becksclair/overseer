@@ -112,6 +112,8 @@ export {
   createTandemPicker,
   createToolIntentJudge,
   createWatchTriage,
+  createWhatsAppReplyJudge,
+  type WhatsAppReplyJudge,
   isFreeT3WatchEvent,
   TOOL_INTENT_LIMITS,
   type AnswerPicker,
