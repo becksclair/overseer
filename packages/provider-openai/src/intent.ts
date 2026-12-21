@@ -564,6 +564,11 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
             "Explicitly continue or finish the same identified task as originally requested. No change or new action. Excludes simple assent or encouragement.",
         });
     }
+    choices.push({
+      value: "standing_instructions",
+      description:
+        "The caller gives the assistant a lasting rule for future behavior (such as ‘whenever we draft together, wait for me to say send’ or ‘from now on, always…’), or asks to list, change or remove saved instructions, including by reference. Excludes one-off directions, just this call, hypotheticals, dictation and quoted examples.",
+    });
     if (briefedAreas?.has("episodes")) {
       choices.push({
         value: "episode_detail",
@@ -706,6 +711,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         onThreshold?.("HANGUP_MIN_CONFIDENCE", HANGUP_MIN_CONFIDENCE);
         return answer.confidence >= HANGUP_MIN_CONFIDENCE ? "hangup" : "unsure";
       }
+      if (answer.choice === "standing_instructions") return activeTask ? "steer" : "delegate";
       if (answer.choice === "ambient") return "desktop_comment";
       const choice =
         answer.choice === "episode_detail"

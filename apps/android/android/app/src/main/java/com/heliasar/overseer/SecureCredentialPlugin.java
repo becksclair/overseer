@@ -1241,6 +1241,14 @@ public class SecureCredentialPlugin extends Plugin {
         runHttp(call, "/v1/settings/capabilities" + query, "GET", null);
     }
     @PluginMethod public void getDefaultSettings(PluginCall call) { runHttp(call, "/v1/settings/defaults", "GET", null); }
+    @PluginMethod public void getStandingInstructions(PluginCall call) {
+        runHttp(call, "/v1/settings/standing-instructions", "GET", null);
+    }
+
+    @PluginMethod public void changeStandingInstruction(PluginCall call) {
+        runHttp(call, "/v1/settings/standing-instructions", "PUT", call.getData());
+    }
+
     @PluginMethod public void getPhoneLineSettings(PluginCall call) { runHttp(call, "/v1/settings/phone-line", "GET", null); }
 
     @PluginMethod

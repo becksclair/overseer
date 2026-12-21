@@ -131,6 +131,9 @@ enum DeviceAPI {
     case "getDefaultSettings", "patchDefaultSettings":
       path = "/v1/settings/defaults"
       if call.methodName == "patchDefaultSettings" { method = "PATCH" }
+    case "getStandingInstructions", "changeStandingInstruction":
+      path = "/v1/settings/standing-instructions"
+      if call.methodName == "changeStandingInstruction" { method = "PUT" }
     case "getPhoneLineSettings", "putPhoneLineSettings":
       path = "/v1/settings/phone-line"
       if call.methodName == "putPhoneLineSettings" { method = "PUT" }

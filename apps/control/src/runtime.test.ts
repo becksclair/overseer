@@ -1,3 +1,4 @@
+import { liveStandingGuidance } from "./standing-instructions.ts";
 import { afterEach, describe, expect, jest, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -2510,7 +2511,7 @@ describe("operator runtime", () => {
           language: "en",
           // An OpenAI call gets the persona's own text with the Live call rules, not its tool contract.
           effectiveLiveInstructions: expect.stringContaining(
-            `${sky.raw.live}\n\n${OPENAI_LIVE_CALL_RULES}\n\n${SPOKEN_FAREWELL_RULE}\n\nOverseer conversation device: ${isMac ? "Mac (macOS)" : "desktop computer"}.`,
+            `${sky.raw.live}\n\n${liveStandingGuidance}\n${runtime.ledger.standingInstructions.prompt()}\n\n${OPENAI_LIVE_CALL_RULES}\n\n${SPOKEN_FAREWELL_RULE}\n\nOverseer conversation device: ${isMac ? "Mac (macOS)" : "desktop computer"}.`,
           ),
           voice: "voice_6b268b111f54819186c1060a73ff5165",
         });
@@ -2583,7 +2584,7 @@ describe("operator runtime", () => {
       const spanish = personaContracts("es-ES");
       const marta = loadBundledPersonas().get("marta");
       expect(created.persona.effectiveLiveInstructions).toContain(
-        `${marta.raw.live}\n\n${spanish.openAiLiveCallRules}\n\n${spanish.spokenFarewellRule}`,
+        `${marta.raw.live}\n\n${liveStandingGuidance}\n${ledger.standingInstructions.prompt()}\n\n${spanish.openAiLiveCallRules}\n\n${spanish.spokenFarewellRule}`,
       );
       expect(created.persona.effectiveLiveInstructions).toContain("Política de delegación:");
       expect(created.persona.effectiveLiveInstructions).not.toContain(OPENAI_LIVE_CALL_RULES);
@@ -6517,7 +6518,13 @@ describe.skipIf(!GEMINI)("operator runtime with Gemini", () => {
   });
 
   test("routes normalized Gemini tools through the selected session and fences reconnect generations", async () => {
-    const operator = new FakeOperator();
+    let dispatch: OperatorDispatchContext | undefined;
+    const operator = new (class extends FakeOperator {
+      override async dispatch(action: OperatorAction, context?: OperatorDispatchContext) {
+        dispatch = context;
+        return super.dispatch(action);
+      }
+    })();
     const runtime = await createT3OperatorRuntime({
       operators: managerFor(operator),
       geminiEnabled: true,
@@ -6558,6 +6565,24 @@ describe.skipIf(!GEMINI)("operator runtime with Gemini", () => {
       expect(operator.actions[0]).toMatchObject({
         kind: "prompt",
         text: "Inspect the active project",
+      });
+      expect(await inbox.type("gemini.standing-instructions")).toMatchObject({
+        instructions: expect.stringContaining("[]"),
+      });
+      expect(dispatch?.standingInstructions?.()).toContain("Current owner standing instructions");
+      expect(dispatch?.tools?.tools.map((tool) => tool.name)).toContain("add_standing_instruction");
+      expect(
+        await dispatch?.tools?.invoke(
+          "add_standing_instruction",
+          { text: "Use metric." },
+          { toolCallId: "add" },
+        ),
+      ).toMatchObject({ saved: true });
+      expect(dispatch?.standingInstructions?.()).toContain("Use metric.");
+      expect(await inbox.type("gemini.standing-instructions")).toMatchObject({
+        logicalCallId: "gemini-live-1",
+        generation: 1,
+        instructions: expect.stringContaining("Use metric."),
       });
 
       inbox.socket.send(
@@ -10484,6 +10509,10 @@ test.each(["connected", "count-only", "standby", "sideband-timeout", "ambiguous-
       expect(runtime.ledger.taskDispatchForCommand(admitted.commandId)?.state).toBe("active");
       expect(foreground.tools.map(({ name }) => name)).toEqual([
         "list_watch_rules",
+        "list_standing_instructions",
+        "add_standing_instruction",
+        "update_standing_instruction",
+        "delete_standing_instruction",
         "end_voice_call",
         "peek_context",
         "search_pointers",

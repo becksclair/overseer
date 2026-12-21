@@ -94,6 +94,30 @@ describe.skipIf(!geminiEnabled(process.env))("GeminiLiveRuntime", () => {
     ]);
   });
 
+  test("updates standing instructions silently on the current Gemini call", async () => {
+    const { runtime, sockets } = harness();
+    const connecting = runtime.connect();
+    const socket = sockets[0]!;
+    socket.open();
+    socket.message({ setupComplete: {} });
+    await connecting;
+    const message = {
+      type: "gemini.standing-instructions",
+      logicalCallId: "live-1",
+      generation: 1,
+      instructions: "Use metric.",
+    };
+    expect(() => runtime.acceptControlMessage({ ...message, generation: 2 })).toThrow();
+    runtime.acceptControlMessage(message);
+    expect(JSON.parse(socket.sent.at(-1)!)).toEqual({
+      clientContent: {
+        turns: [{ role: "user", parts: [{ text: message.instructions }] }],
+        turnComplete: false,
+      },
+    });
+    runtime.close();
+  });
+
   test("announces setup, normalizes tools, and correlates provider responses", async () => {
     const testHarness = harness();
     const connecting = testHarness.runtime.connect();

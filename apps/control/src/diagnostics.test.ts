@@ -266,6 +266,17 @@ const run = async (name: string, args: object, answer: () => unknown) =>
   withToolDiagnostics(binding(answer), task).invoke(name, args, call);
 const field = (states: string[]) => ({ elements: [{ id: 3, role: "text", states }] });
 
+test("standing instruction tool traces omit private arguments and saved lists", async () => {
+  const root = dataFolder();
+  const log = openLog(root);
+  await run("add_standing_instruction", { text: "private direction" }, () => ({
+    instructions: [{ text: "private direction" }],
+  }));
+  const events = await written(root, log);
+  expect(only(events, "tool")).toHaveLength(1);
+  expect(JSON.stringify(events)).not.toContain("private direction");
+});
+
 test("text for a protected field is kept as its length only", async () => {
   const root = dataFolder();
   const log = openLog(root);

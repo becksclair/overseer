@@ -27,7 +27,12 @@ test("the input trigger borrows the active task question and keeps the task out 
         {
           type: "choice",
           name: "intent",
-          choices: [{ value: "cancel" }, { value: "steer" }, { value: "none" }],
+          choices: [
+            { value: "cancel" },
+            { value: "steer" },
+            { value: "none" },
+            { value: "standing_instructions" },
+          ],
         },
       ],
     },

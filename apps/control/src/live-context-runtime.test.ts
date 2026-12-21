@@ -24,7 +24,14 @@ describe("GPT-Live owner context integration", () => {
     }> = [];
     let callCounter = 0;
 
+    const updates: string[] = [];
+    let analysis = false;
     const fakeRealtime = {
+      isAnalysisMode: () => analysis,
+      updateSessionInstructions(id: string, text: string) {
+        updates.push(id + " " + text);
+        return true;
+      },
       async createCall(input: {
         voiceSessionId: string;
         persona: { effectiveLiveInstructions: string };
@@ -138,6 +145,17 @@ describe("GPT-Live owner context integration", () => {
       // Personal Reference / Now.md / T3 count as personal reads -> keep startup capture caller-only.
       expect(createdCalls[0]!.allowCleanStartupCapture).toBeUndefined();
 
+      const endpoint = `http://127.0.0.1:${runtime.port}/v1/settings/standing-instructions`;
+      const rule =
+        "For private draft reviews, " +
+        "preserve all details, ".repeat(30) +
+        "and wait for final approval.";
+      const saved = await fetch(endpoint, {
+        method: "PUT",
+        body: JSON.stringify({ action: "add", text: rule }),
+      });
+      expect(saved.ok).toBe(true);
+      expect(updates.at(-1)).toContain(rule);
       // Simulate finalized spoken turns on call 1 + mid-call prepare_context recall (even with T3 offline!).
       runtime.recordVoiceTurn({
         voiceSessionId: "sess-1",
@@ -193,6 +211,7 @@ describe("GPT-Live owner context integration", () => {
         "Recent calls & open loops (across sessions)",
       );
       expect(createdCalls[1]!.instructions).toContain("delete the legacy retry shim");
+      expect(createdCalls[1]!.instructions).toContain(rule);
       expect(createdCalls[1]!.greetingHint).toContain("stressed or drained");
       const before = backgrounds.length;
       runtime.handleOpenAiContextCompacted({
@@ -236,6 +255,18 @@ describe("GPT-Live owner context integration", () => {
       expect(resExt.status).toBe(200);
       expect(createdCalls[2]!.instructions).not.toContain("overseer_owner_briefing");
       expect(createdCalls[2]!.instructions).not.toContain("legacy retry shim");
+      expect(createdCalls[2]!.instructions).not.toContain(rule);
+      expect(createdCalls[2]!.instructions).not.toContain("standing instructions. This complete");
+      const { id, revision } = ledger.standingInstructions.list()[0]!;
+      const beforeDelete = updates.length;
+      analysis = true;
+      const deleted = await fetch(endpoint, {
+        method: "PUT",
+        body: JSON.stringify({ action: "delete", id, revision }),
+      });
+      expect(deleted.ok).toBe(true);
+      expect(updates).toHaveLength(beforeDelete);
+      expect(updates.some((text) => text.startsWith("phone-ext "))).toBe(false);
       expect(createdCalls[2]!.instructions).not.toContain("Auth middleware cleanup");
       expect(createdCalls[2]!.instructions).not.toContain("Bex builds Overseer");
       expect(createdCalls[2]!.greetingHint).toBeUndefined();

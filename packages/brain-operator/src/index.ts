@@ -1257,6 +1257,7 @@ class BrainOperator implements OperatorContract {
   /** Commands whose prompt carried host background, which memory keeps out with later answers. */
   readonly #background = new Set<string>();
   readonly #sources = new Set<string>();
+  #standingInstructions: OperatorDispatchContext["standingInstructions"];
   #transcript: Batch["transcript"];
   #batched = false;
   /**
@@ -1498,13 +1499,22 @@ class BrainOperator implements OperatorContract {
       // One action at a time, so two prompts cannot both find the agent idle.
       const epoch = this.#aborts;
       // Read now: a caller that reuses or changes the context later cannot change this dispatch.
-      const { tools, effort, trustTier } = context ?? {};
+      const { tools, effort, trustTier, standingInstructions } = context ?? {};
       const attribution =
         context?.usageCall ??
         (this.target.threadId.startsWith("subagent:") ? usageCall.getStore() : undefined);
       const skillOverride = context?.skillOverride ? { ...context.skillOverride } : undefined;
       result = this.#dispatching.then(() =>
-        this.#attempt(action, epoch, tools, effort, skillOverride, trustTier, attribution),
+        this.#attempt(
+          action,
+          epoch,
+          tools,
+          effort,
+          skillOverride,
+          trustTier,
+          attribution,
+          standingInstructions,
+        ),
       );
       this.#dispatching = result.catch(() => undefined);
     }
@@ -1651,6 +1661,7 @@ class BrainOperator implements OperatorContract {
     skillOverride?: OperatorSkillExecutionOverride,
     dispatchTrustTier?: TrustTier,
     attribution?: UsageCall,
+    standingInstructions?: OperatorDispatchContext["standingInstructions"],
   ): Promise<OperatorResult> {
     const { commandId } = action;
     if (this.#closed) return { kind: "rejected", commandId, reason: "brain thread is closed" };
@@ -1809,6 +1820,7 @@ class BrainOperator implements OperatorContract {
         const batch: Batch = {
           messages: [message],
           tools: runTools,
+          ...(effectiveTrustTier === "owner" && standingInstructions && { standingInstructions }),
           effort,
           ...(skillOverride && { skillOverride }),
           ...(tail && { transcript: { message, text: tail, recall } }),
@@ -1870,7 +1882,8 @@ class BrainOperator implements OperatorContract {
    * effort on the run's assistant messages as history for replay; no pending effort or change to
    * the generation's default is ever recorded, so a restarted thread runs at the default.
    */
-  #begin({ messages, tools, effort, skillOverride, transcript }: Batch) {
+  #begin({ messages, tools, effort, skillOverride, transcript, standingInstructions }: Batch) {
+    this.#standingInstructions = standingInstructions;
     this.#transcript = transcript;
     this.#batched = false;
     this.#turns = 0;
@@ -2024,6 +2037,7 @@ class BrainOperator implements OperatorContract {
     this.#runSkillOverride = undefined;
     this.#readToolSkillOverride = undefined;
     this.#syncRunTools = undefined;
+    this.#standingInstructions = undefined;
     this.#loggedIgnoredOverrides.clear();
     if (!this.#storageLost) {
       const transcript = new Set(this.#agent.state.messages);
@@ -2609,6 +2623,17 @@ class BrainOperator implements OperatorContract {
   // Decorate a copy at the provider boundary. Pi history, compaction and the durable
   // transcript keep the original message, including during an overflow retry.
   #withDialogue(context: Parameters<MutableModels["streamSimple"]>[1]) {
+    const rules = this.#standingInstructions?.();
+    if (rules) {
+      context = {
+        ...context,
+        messages: context.messages.map((message, index) =>
+          index === 0 && message.role === "system"
+            ? { ...message, sections: { ...message.sections, standing_instructions: rules } }
+            : message,
+        ),
+      };
+    }
     const tail = this.#transcript;
     if (!tail) return context;
     const { recall } = tail;
@@ -2901,6 +2926,7 @@ class BrainOperator implements OperatorContract {
 
 /** Prompts that start one run together, and the tools that run may call. */
 type Batch = {
+  standingInstructions?: OperatorDispatchContext["standingInstructions"];
   messages: AgentMessage[];
   tools?: ReturnType<typeof agentTools>;
   transcript?: {
@@ -3127,6 +3153,13 @@ function rememberSource(sources: Set<string>, message: AgentMessage, nonce?: str
     return;
   }
   const source = match[2]!;
+  if (
+    source === DAEMON_SOURCE &&
+    /^(list_standing_instructions|(add|update|delete)_standing_instruction)$/.test(message.toolName)
+  ) {
+    sources.add("standing-instructions");
+    return;
+  }
   if (source === "current-model" || source === "session-voice") return;
   if (sources.has(source)) return;
   if (source === DAEMON_SOURCE || source === "coding-worker") {

@@ -1,3 +1,4 @@
+import { liveStandingGuidance } from "./standing-instructions.ts";
 import { VoiceScenes } from "./voice-scenes.ts";
 import { SQLiteError } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
@@ -2585,6 +2586,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (isPhoneCallSessionId(sessionId)) return "external_phone";
     return DEFAULT_TRUST_TIER;
   };
+  const ownerRules = (sessionId: string) =>
+    sessionTrustTier(sessionId) === "owner" && !isPhoneCallSessionId(sessionId)
+      ? ledger.standingInstructions.prompt()
+      : undefined;
+  const liveRules = (sessionId: string) => {
+    const rules = ownerRules(sessionId);
+    return rules ? "\n\n" + liveStandingGuidance + "\n" + rules : "";
+  };
   const sessionAuthState = (sessionId: string): PhoneAuthState | undefined => {
     const registered = phoneTrustSessions.get(sessionId);
     if (registered) return registered.gate.authState;
@@ -2790,6 +2799,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       OPENAI_LIVE_MODEL,
       persona.id,
       persona.raw.live,
+      liveRules(sessionId),
       personaContracts(personaLanguage(persona)),
       settings,
       owner.ownerId,
@@ -3966,6 +3976,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         scope: DaemonToolScope;
         trigger: DaemonToolTrigger;
         allowVoicePlugins?: boolean;
+        standingOnly?: boolean;
         lookup?: DesktopLookup;
         isCurrent?: () => boolean;
         /** Takes the task without the operator. False only when nothing was sent. */
@@ -4180,6 +4191,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 allowVoicePlugins,
                 currentPhoneTrust,
                 {
+                  standingOnly: foregroundTools.standingOnly,
                   voiceInstruction: () => claimed.additions?.at(-1) ?? claimed.instruction,
                   voiceSteer: () => claimed.additions?.length ?? 0,
                 },
@@ -4211,6 +4223,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 usageCall || tools || effort || currentTrustTier === "external_phone"
                   ? await operator.dispatch(action, {
                       ...(usageCall && { usageCall }),
+                      ...(currentTrustTier === "owner" &&
+                        foregroundTools &&
+                        !lookup && { standingInstructions: () => ownerRules(claimed.sessionId) }),
                       ...(tools ? { tools: withToolDiagnostics(tools, claimed) } : {}),
                       ...(effort ? { effort } : {}),
                       ...(currentTrustTier === "external_phone"
@@ -4811,7 +4826,19 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     }
   };
 
+  const refreshGeminiRules = (sessionId: string, call: GeminiConnection) => {
+    if (call.state !== "ready") return;
+    const instructions = ownerRules(sessionId);
+    if (instructions)
+      service.sendGeminiToolResult(sessionId, call.connectionEpoch, {
+        type: "gemini.standing-instructions",
+        logicalCallId: call.logicalCallId,
+        generation: call.generation,
+        instructions,
+      });
+  };
   const handleGeminiControl = async (input: {
+    toolContext?: Omit<DaemonToolScope, "taskId" | "dispatchId">;
     sessionId: string;
     connectionEpoch: number;
     owner: "desktop" | "android" | "none" | "operator";
@@ -4848,6 +4875,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       } else {
         throw new Error("Gemini transport start is stale or mismatched");
       }
+      if (input.toolContext)
+        refreshGeminiRules(input.sessionId, geminiConnections.get(input.sessionId)!);
       const eligible = ledger.eligibleDelegation(input.sessionId, message.logicalCallId);
       if (eligible?.terminalEventSequence) {
         const terminal = ledger
@@ -5083,7 +5112,18 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     });
     const pending = ledger.taskDispatchForCommand(commandId);
     if (!pending) throw new Error(`Missing task dispatch ${commandId}`);
-    await dispatchPending(pending);
+    const scope = input.toolContext;
+    await dispatchPending(pending, {
+      foregroundTools: scope && {
+        scope: { ...scope, taskId: delegatedTaskId, dispatchId: commandId },
+        trigger: "read-only",
+        standingOnly: true,
+        isCurrent: () =>
+          geminiConnections.get(input.sessionId) === current &&
+          current.state === "ready" &&
+          current.generation === message.generation,
+      },
+    });
   };
 
   const snapshots = options.snapshots ?? new SnapshotStore({ maxPerSession: 3 });
@@ -5894,6 +5934,19 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     service = createControlService({
       ...options,
       ledger,
+      onStandingInstructionsChanged() {
+        for (const [id, call] of geminiConnections) refreshGeminiRules(id, call);
+        for (const [id, connection] of openAiConnections) {
+          if (
+            connection.state === "closed" ||
+            connection.sessionChannel !== "standard" ||
+            options.openAiRealtime?.isAnalysisMode?.(id)
+          )
+            continue;
+          const rules = ownerRules(id);
+          if (rules) options.openAiRealtime?.updateSessionInstructions?.(id, rules);
+        }
+      },
       voiceScenes,
       hasPendingCallUsage(sessionId, logicalCallId) {
         for (const call of pendingEpisodeRefines.values()) {
@@ -6939,6 +6992,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                         callDevice,
                       )
                     : undefined;
+                const rules = liveRules(sessionId);
                 let attached: {
                   providerSessionId: string;
                   sidebandUrl: string;
@@ -6960,7 +7014,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                         })
                       : undefined;
                   void pendingBriefing?.catch(() => {});
-                  const ownerInstructionsBase = `${persona.raw.live}\n\n${contracts.openAiLiveCallRules}${desktopRules ? `\n\n${contracts.openAiLiveDesktopRules}` : ""}\n\n${contracts.spokenFarewellRule}\n\n${localDeviceContext(service.conversationDeviceContext(sessionId, undefined, callDevice), surroundings, locale)}`;
+                  const ownerInstructionsBase = `${persona.raw.live}${rules}\n\n${contracts.openAiLiveCallRules}${desktopRules ? `\n\n${contracts.openAiLiveDesktopRules}` : ""}\n\n${contracts.spokenFarewellRule}\n\n${localDeviceContext(service.conversationDeviceContext(sessionId, undefined, callDevice), surroundings, locale)}`;
                   // Priority order: Active tasks and newest Recent dialogue MUST precede long
                   // background Owner briefing so recent turns are never evicted by a large dossier.
                   const activationSections: Record<string, string | undefined> = {};
@@ -7060,7 +7114,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                         onStored: (id: string) =>
                           recordCheckpoint(sessionId, id, connection, warmRevision, 0),
                       }),
-                    deferredPersonaInstructions: persona.raw.live,
+                    deferredPersonaInstructions: persona.raw.live + rules,
                     sessionChannel: "standard",
                     ...(settings.desired.realtime.speech_eagerness
                       ? { speechEagerness: settings.desired.realtime.speech_eagerness }
@@ -7185,6 +7239,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 phoneCallSessions.delete(sessionId);
                 activePhoneCalls.delete(sessionId);
                 clearAutoPhoneTrustGate(sessionId);
+                if (rules !== liveRules(sessionId))
+                  options.openAiRealtime?.updateSessionInstructions?.(
+                    sessionId,
+                    liveRules(sessionId),
+                  );
                 updatePointerIndex(sessionId);
                 if (
                   intent?.connectionEpoch === connectionEpoch &&
@@ -7565,6 +7624,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 : source
                   ? { providerSessionId: source.providerSessionId, required: !!forkPointerId }
                   : undefined;
+              const rules =
+                resolvedSessionChannel === "standard" && analysisSwap !== "enter"
+                  ? liveRules(sessionId)
+                  : "";
               const call = await gateway.createCall({
                 ...(forkFrom && {
                   forkFrom: {
@@ -7708,7 +7771,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                       language: built.locale,
                     };
                   }
-                  const ownerInstructionsBase = `${persona.raw.live}\n\n${contracts.openAiLiveCallRules}${desktopAccess?.mode(effectiveToolContext) ? `\n\n${contracts.openAiLiveDesktopRules}` : ""}\n\n${contracts.spokenFarewellRule}\n\n${localDeviceContext(service.conversationDeviceContext(sessionId, undefined, callDevice), surroundings, locale)}`;
+                  const ownerInstructionsBase = `${persona.raw.live}${rules}\n\n${contracts.openAiLiveCallRules}${desktopAccess?.mode(effectiveToolContext) ? `\n\n${contracts.openAiLiveDesktopRules}` : ""}\n\n${contracts.spokenFarewellRule}\n\n${localDeviceContext(service.conversationDeviceContext(sessionId, undefined, callDevice), surroundings, locale)}`;
                   return {
                     effectiveLiveInstructions: isOwnerSession
                       ? effectiveOwnerBriefingBlock
@@ -7853,6 +7916,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               if (!analysisSwap) clearAnalysis(sessionId);
               openAiConnections.set(sessionId, connection);
               if (!call.replacedProviderSessionId) registerCallLeg(sessionId, connection);
+              if (
+                rules &&
+                (analysisSwap === "exit" || call.forkedFrom || rules !== liveRules(sessionId))
+              ) {
+                gateway.updateSessionInstructions?.(sessionId, liveRules(sessionId));
+              }
               if (analysisSwap) {
                 if (!call.replacedProviderSessionId) {
                   options.camera?.completeAnalysisSwap?.(

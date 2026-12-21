@@ -2,6 +2,7 @@ import {
   GEMINI_CONTROL_LIMITS,
   parseGeminiControlClientMessage,
   parseGeminiControlServerMessage,
+  geminiStandingInstructionsSchema,
   contextSnapshotSchema,
   type ContextSnapshot,
   type GeminiControlClientMessage,
@@ -168,6 +169,14 @@ export class GeminiLiveRuntime {
   }
 
   acceptControlMessage(input: unknown): void {
+    const update = geminiStandingInstructionsSchema.safeParse(input);
+    if (update.success) {
+      const { logicalCallId, generation, instructions } = update.data;
+      if (logicalCallId !== this.#logicalCallId || generation !== this.#generation)
+        throw new Error("Gemini instruction update is stale or mismatched");
+      if (this.transport.state === "ready") this.transport.sendStandingInstructions(instructions);
+      return;
+    }
     const message = parseGeminiControlServerMessage(input);
     if (message.logicalCallId !== this.#logicalCallId || message.generation !== this.#generation)
       throw new Error("Gemini control result is stale or mismatched");

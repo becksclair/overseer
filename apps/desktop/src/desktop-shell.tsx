@@ -26,6 +26,8 @@ import {
   Settings,
   Smartphone,
   Trash2,
+  StandingInstructionsPanel,
+  type StandingInstructionsApi,
   UsagePanel,
   type OnePasswordPanelApi,
   type PluginsPanelApi,
@@ -62,6 +64,7 @@ type Panel =
   | "connection"
   | "plugins"
   | "onepassword"
+  | "standing"
   | "usage";
 
 function setPanel(panel?: Panel) {
@@ -710,7 +713,14 @@ function DesktopUsagePanel() {
   );
 }
 
+const standingApi: StandingInstructionsApi = {
+  list: () => unwrapPluginResult(window.overseer.settings.standingInstructions(), (body) => body),
+  change: (request) =>
+    unwrapPluginResult(window.overseer.settings.changeStandingInstruction(request), (body) => body),
+};
+
 function DesktopShell() {
+  const standing = usePanelActive("standing");
   return (
     <>
       <DeviceManagementPanel />
@@ -718,6 +728,13 @@ function DesktopShell() {
       <DesktopPluginsPanel />
       <DesktopOnePasswordPanel />
       <DesktopUsagePanel />
+      {standing && (
+        <StandingInstructionsPanel
+          api={standingApi}
+          className="devices-panel"
+          onBack={() => setPanel("settings")}
+        />
+      )}
       <nav className="app-chrome" aria-label="Application navigation">
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
@@ -777,5 +794,6 @@ document.addEventListener("click", (event) => {
   else if (target.closest("[data-open-connection]")) setPanel("connection");
   else if (target.closest("[data-open-plugins]")) setPanel("plugins");
   else if (target.closest("[data-open-onepassword]")) setPanel("onepassword");
+  else if (target.closest("[data-open-standing]")) setPanel("standing");
   else if (target.closest("[data-open-usage]")) setPanel("usage");
 });

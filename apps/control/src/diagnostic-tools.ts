@@ -18,7 +18,11 @@ function mapText(value: unknown, text: Text, key = ""): unknown {
 
 /** A file handle lets its holder move that file. Its stand-in only shows which steps shared one. */
 const withoutHandles = (name: string, value: unknown) =>
-  name.startsWith("desktop_") ? mapText(value, (text) => text.replaceAll(uuid, alias)) : value;
+  name.includes("_standing_instruction")
+    ? "[private instructions]"
+    : name.startsWith("desktop_")
+      ? mapText(value, (text) => text.replaceAll(uuid, alias))
+      : value;
 
 const typingTools = new Set(["desktop_type_text", "desktop_set_value"]);
 const typedKeys = new Set(["text", "value", "key"]);

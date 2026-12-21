@@ -1,3 +1,5 @@
+import { standingInstructionChangeSchema } from "@overseer/protocol";
+import { liveStandingGuidance, runStandingTool, standingTools } from "./standing-instructions.ts";
 import { PUBLIC_WEB_TOOL_NAMES } from "./public-web-verify.ts";
 import { isCoordinates } from "./phone-places.ts";
 import { voicePlaces, resolveArea, voicePlaceChoices } from "./voice-places.ts";
@@ -83,6 +85,7 @@ import type {
   EventEnvelope,
   GeminiControlClientMessage,
   GeminiControlServerMessage,
+  GeminiStandingInstructions,
   Provider,
   SessionOwner,
   TrustTier,
@@ -774,6 +777,7 @@ export type ControlServiceOptions = {
   ) => Promise<OpenAiActivateConnectionResponse>;
   recordCallConnectLatency?: (sample: CallConnectLatencySample) => CallConnectLatencySample;
   getCallConnectLatency?: (surface?: CallConnectSurface) => CallConnectLatencyReportResponse;
+  onStandingInstructionsChanged?: () => void;
   onSettingsChanged?: (affectedSessionIds?: readonly string[]) => void | Promise<void>;
   onAndroidDeviceRevoked?: (deviceId: string) => void | Promise<void>;
   onDeletionPreviewCreated?: (
@@ -858,6 +862,7 @@ export type ControlServiceOptions = {
     connectionEpoch: number;
     owner: SessionOwner;
     message: GeminiControlClientMessage;
+    toolContext?: OpenAiCallRequest["toolContext"];
   }) => void | Promise<void>;
   exchangeAndroidEnrollment?: (
     request: ReturnType<typeof androidEnrollmentExchangeSchema.parse>,
@@ -1389,6 +1394,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
     return rollup;
   };
   const fallbackLatencyStore = new CallConnectLatencyStore();
+  const standingChanged = () => {
+    try {
+      options.onStandingInstructionsChanged?.();
+    } catch (error) {
+      options.onError?.(error);
+    }
+  };
   const notifySettingsChanged = (affectedSessionIds?: readonly string[]) => {
     if (!options.onSettingsChanged) return;
     void Promise.resolve(options.onSettingsChanged(affectedSessionIds)).catch((error) =>
@@ -3770,6 +3782,27 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...(brain && { brain }),
         });
       }
+      if (url.pathname === "/v1/settings/standing-instructions") {
+        const store = ledger.standingInstructions;
+        if (request.method === "GET") return privateJson({ instructions: store.list() });
+        if (request.method !== "PUT")
+          return errorResponse("method_not_allowed", "Use GET or PUT", 405);
+        let change;
+        try {
+          change = standingInstructionChangeSchema.parse(
+            JSON.parse(await readBoundedRequestBody(request, 65536)),
+          );
+        } catch (error) {
+          return errorResponse(
+            "invalid_request",
+            "Invalid standing instruction",
+            error instanceof RequestBodyTooLarge ? 413 : 400,
+          );
+        }
+        const result = store.change(change, "owner");
+        if (!result.conflict) standingChanged();
+        return privateJson(result);
+      }
       if (url.pathname === "/v1/settings/defaults" && request.method === "GET")
         return json(ledger.defaultSettings());
       if (url.pathname === "/v1/settings/defaults" && request.method === "PATCH") {
@@ -5298,9 +5331,16 @@ export function createControlService(options: ControlServiceOptions = {}) {
               }
             })();
             const generation = ledger.operatorGeneration(init.sessionId);
+            const geminiRules =
+              init.provider === "gemini" &&
+              init.sessionChannel !== "phone_call" &&
+              !options.isPhoneCallSession?.(init.sessionId) &&
+              options.sessionTrustTier?.(init.sessionId) !== "external_phone"
+                ? "\n\n" + liveStandingGuidance + "\n" + ledger.standingInstructions.prompt()
+                : "";
             const geminiInstructions =
               init.provider === "gemini"
-                ? `${persona.effective.live}\n\n${contracts.spokenFarewellRule}\n\n${describeConversationDevice(data.owner, !!data.actionProvider, data.intentActions, undefined, data.callDevice, locale)}`
+                ? `${persona.effective.live}${geminiRules}\n\n${contracts.spokenFarewellRule}\n\n${describeConversationDevice(data.owner, !!data.actionProvider, data.intentActions, undefined, data.callDevice, locale)}`
                 : undefined;
             socket.send(
               JSON.stringify({
@@ -6004,6 +6044,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
               sessionId: data.sessionId,
               connectionEpoch: data.epoch,
               owner: data.owner,
+              toolContext:
+                data.sessionChannel !== "phone_call"
+                  ? daemonToolContext(data.sessionId, socket)
+                  : undefined,
               message,
             });
             return;
@@ -6456,6 +6500,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       phoneTrust?: ExternalPhoneBindOptions,
       bindOptions?: {
         skipDeferredWrap?: boolean;
+        standingOnly?: boolean;
         voiceInstruction?: () => string;
         voiceSteer?: () => number;
       },
@@ -6636,6 +6681,37 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const initialTrustTier: TrustTier = initialPhoneContext?.trustTier ?? "owner";
       const isOwnerCurrent = () =>
         isCurrent() && (!readPhoneContext || !isSandboxedPhoneContext(readPhoneContext()));
+      let turnTainted = false;
+      const allowStanding =
+        !lookup &&
+        !ephemeralReplay &&
+        !options.isPhoneCallSession?.(sessionId) &&
+        initialTrustTier === "owner" &&
+        (trigger === "user" || allowVoicePlugins || bindOptions?.standingOnly);
+      const standing: OperatorToolBinding = {
+        tools: allowStanding ? standingTools : [],
+        async invoke(name, args, call) {
+          if (
+            !allowStanding ||
+            !(await admissionAccepted) ||
+            call.signal?.aborted ||
+            !isOwnerCurrent() ||
+            options.isPhoneCallSession?.(sessionId) ||
+            (name !== "list_standing_instructions" &&
+              (turnTainted ||
+                call.untrustedSources?.some(
+                  (source) => source !== "transcript" && source !== "standing-instructions",
+                )))
+          )
+            return {
+              kind: "denied",
+              reason:
+                "Standing instructions require a direct owner request in a trusted conversation.",
+            };
+          return runStandingTool(ledger.standingInstructions, name, args, standingChanged);
+        },
+      };
+      if (bindOptions?.standingOnly) return standing;
       // Neither desktop lane has coding, memory or connector tools.
       if (lookup?.kind === "desktop") {
         if (!options.desktopAccess?.mode(expected) || !hasDesktopBrainOwner(sessionId, true))
@@ -6796,6 +6872,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const portable = offered?.tools.some(
         ({ name }) =>
           daemonPolicyToolNames.includes(name) ||
+          standingTools.some((tool) => tool.name === name) ||
           hindsightToolNames.includes(name) ||
           workerLaneToolNames.includes(name) ||
           (brainSubagentToolNames as readonly string[]).includes(name) ||
@@ -6918,7 +6995,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
               expected.taskId,
             )
           : approve;
-      let turnTainted = false;
       // Plugin subagents bind on typed user turns, live voice calls (explicitly opted in via
       // allowVoicePlugins, never attachment-downgraded turns or generic read-only wakes), and
       // Analysis Mode read-only replay.
@@ -7031,6 +7107,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         },
         tools: [
           ...binding.tools,
+          ...standing.tools,
           ...(draftTool ? [draftTool] : []),
           ...(pauseTool ? [pauseTool] : []),
           ...(createTool ? [createTool] : []),
@@ -7054,6 +7131,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         async invoke(name, args, call) {
           if (call.signal?.aborted || !isCurrentRun() || !sameOwner()) return denied;
           if (!(await admissionAccepted) || call.signal?.aborted || !isCurrentRun()) return denied;
+          if (standingTools.some((tool) => tool.name === name))
+            return standing.invoke(name, args, call);
           if (ownerWeb?.tools.some((tool) => tool.name === name)) {
             if (!isOwnerCurrent()) return denied;
             const result = await ownerWeb.invoke(name, args, call);
@@ -7590,7 +7669,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     sendGeminiToolResult(
       sessionId: string,
       connectionEpoch: number,
-      message: GeminiControlServerMessage,
+      message: GeminiControlServerMessage | GeminiStandingInstructions,
     ): boolean {
       const encoded = JSON.stringify(message);
       for (const [socket, data] of clients) {
