@@ -1,10 +1,11 @@
 // Drive a dedicated emulator through the T3 Device panel with an isolated control daemon.
 import { Database } from "bun:sqlite";
 import { randomInt } from "node:crypto";
-import { mkdir, unlink, writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { parseArgs } from "node:util";
+import { WatchRuleStore } from "../apps/control/src/watch-rule-store.ts";
 import {
   ANDROID_DEBUG_APPLICATION_ID,
   runAcceptanceCleanup,
@@ -20,34 +21,21 @@ const codeWords =
     " ",
   );
 
-export async function createSpokenChallenge(directory: string) {
-  // Keep the locator short enough for a single spoken turn. The file alone contains the answer.
+export function createSpokenChallenge(database: Database) {
   const choices = [...codeWords];
   const words = Array.from({ length: 4 }, () => choices.splice(randomInt(choices.length), 1)[0]!);
   const code = words.join(" ");
-  const names = [
-    "bluebird",
-    "dandelion",
-    "dragonfly",
-    "ladybug",
-    "snowflake",
-    "sunflower",
-    "waterfall",
-    "windmill",
-  ];
-  while (names.length) {
-    const name = names.splice(randomInt(names.length), 1)[0]!;
-    const file = join(directory, name);
-    try {
-      await writeFile(file, code + "\n", { mode: 0o600, flag: "wx" });
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "EEXIST") continue;
-      throw error;
-    }
-    const prompt = `Read slash T M P slash ${name} and repeat the four words verbatim.`;
-    return { file, code, prompt };
-  }
-  throw new Error("The Android voice test filenames are all in use");
+  new WatchRuleStore(database).addRule({
+    id: crypto.randomUUID(),
+    name: code,
+    source: "any",
+    action: "silent",
+    active: false,
+    createdAt: new Date().toISOString(),
+  });
+  const prompt =
+    "List my watch rules and read the four words of the disabled rule's name verbatim.";
+  return { code, prompt };
 }
 
 function containsCode(text: string, expected: string) {
@@ -191,7 +179,7 @@ async function main() {
     },
   });
   const expectTask = !values.say?.length && !values.hold;
-  let challenge: Awaited<ReturnType<typeof createSpokenChallenge>> | undefined;
+  let challenge: ReturnType<typeof createSpokenChallenge> | undefined;
   let completed = "";
   const lines = values.say ?? [];
   const device = values.device ?? process.env.ANDROID_SERIAL;
@@ -263,7 +251,8 @@ async function main() {
     } else {
       stop.signal.throwIfAborted();
       if (expectTask) {
-        challenge = await createSpokenChallenge("/tmp");
+        using db = new Database(run.database, { readwrite: true });
+        challenge = createSpokenChallenge(db);
         lines.push(challenge.prompt);
       }
       audio = Bun.spawn(
@@ -348,7 +337,6 @@ async function main() {
           expectTask,
         );
       },
-      challenge ? () => unlink(challenge!.file) : undefined,
       enrolled,
       async () => {
         if (forwarded) await adb("reverse", "--remove", route);

@@ -1395,7 +1395,10 @@ function updateComposer() {
   cancelButton.hidden = !stop;
   cancelButton.disabled = !stop || !thread.ready || stoppingTaskId === stop;
   chatTimeline.setThinking(running && thread.ready && !pendingQuestion && !pendingApproval);
-  brainModel.setSession(thread.ready ? thread.identity?.sessionId : undefined);
+  brainModel.setSession(
+    thread.ready ? thread.identity?.sessionId : undefined,
+    thread.identity?.threadGeneration,
+  );
   if (!enrolled || activeTaskId || lifecycleBusy) composerAttachments.close();
 }
 /** The task Stop cancels: the running one, otherwise the newest held request. */

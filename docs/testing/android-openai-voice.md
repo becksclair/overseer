@@ -116,7 +116,7 @@ Device panel's default headless boot can include `-no-audio`. With ports 5554/55
 Select that **running** emulator in T3's Device panel and use the bound executable returned
 by `device_open` as `OVERSEER_ANDROID_DRIVER`. Build and install the debug app once, and
 again after changing app code. The default demo asks Brain to read a freshly
-generated four-word code from a private temporary file on the Mac:
+generated four-word code from a disabled watch rule in the disposable daemon:
 
 ```sh
 export ANDROID_SERIAL=emulator-5554
@@ -127,7 +127,7 @@ bun run android:voice:selftest --device "$ANDROID_SERIAL" --driver "$OVERSEER_AN
 The self-test requires the same live OpenAI credential and Brain configuration as desktop. Export `OVERSEER_BRAIN_MODEL` and `OVERSEER_FIREWORKS_KEY_FILE` for DeepSeek in the test shell. The disposable daemon does not source the desktop daemon environment. It runs a
 disposable daemon, exchanges a one-time enrollment ticket through debug instrumentation and
 `adb reverse`, arms the audio driver, and accepts the Android microphone prompt on the first call through the Device panel. The
-caller names only the file. The default verdict requires the four words in order in both
+caller asks for the disabled rule’s name without saying the code. The default verdict requires the four words in order in both
 the Brain task completion and an independent Whisper transcription of the emulator speaker.
 It also checks the caller transcript, the same session's Brain binding, and a finalized assistant turn containing the code. Brain can stream its answer before it records completion. The self-test extracts the right channel from the raw stereo WAV after hanging
 up and sends only that channel to the OpenAI transcription API using the configured voice

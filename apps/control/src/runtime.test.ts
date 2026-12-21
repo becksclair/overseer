@@ -6628,8 +6628,16 @@ describe.skipIf(!GEMINI)("operator runtime with Gemini", () => {
   });
 
   test("routes normalized Gemini tools through the selected session and fences reconnect generations", async () => {
-    const operator = new FakeOperator();
-    const runtime = await createT3OperatorRuntime({
+    let geminiBinding: OperatorToolBinding | undefined;
+    class GeminiOperator extends FakeOperator {
+      override async dispatch(action: OperatorAction, context?: OperatorDispatchContext) {
+        geminiBinding = context?.tools;
+        return super.dispatch(action);
+      }
+    }
+    const operator = new GeminiOperator();
+    operator.target.projectId = BRAIN_PROJECT_ID;
+    const runtime = await createOperatorRuntime({
       operators: managerFor(operator),
       geminiEnabled: true,
     });
@@ -6642,6 +6650,7 @@ describe.skipIf(!GEMINI)("operator runtime with Gemini", () => {
           sessionId: "gemini-voice",
           provider: "gemini",
           owner: "desktop",
+          desktopMapActions: 1,
         }),
       );
       await inbox.type("session");
@@ -6666,6 +6675,13 @@ describe.skipIf(!GEMINI)("operator runtime with Gemini", () => {
         }),
       );
       await until(() => operator.actions.length === 1);
+      expect(geminiBinding?.tools.map(({ name }) => name)).toContain("open_link");
+      expect(await geminiBinding!.invoke("list_watch_rules", {}, { toolCallId: "before" })).toEqual(
+        {
+          kind: "result",
+          rules: [],
+        },
+      );
       expect(operator.actions[0]).toMatchObject({
         kind: "prompt",
         text: "Inspect the active project",
@@ -6716,6 +6732,11 @@ describe.skipIf(!GEMINI)("operator runtime with Gemini", () => {
       );
       await Bun.sleep(10);
       expect(operator.actions).toHaveLength(1);
+      expect(
+        await geminiBinding!.invoke("list_watch_rules", {}, { toolCallId: "after" }),
+      ).toMatchObject({
+        kind: "denied",
+      });
       inbox.socket.close();
       await Bun.sleep(20);
       operator.emit({

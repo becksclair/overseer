@@ -2474,9 +2474,6 @@ function updateComposerAvailability() {
   chatMic.title = chatMic.getAttribute("aria-label")!;
   sendTaskButton.hidden = !!activeTaskId && !canBtw;
   cancelButton.disabled = heldTasks.stopTarget(activeTaskId) === undefined;
-  brainModel.setSession(
-    sessionSelection.mode === "resume" ? sessionSelection.sessionId : undefined,
-  );
   const hasText = taskInput.value.trim().length > 0;
   // `/btw` side questions stay available while a foreground turn is running.
   taskInput.disabled = deleting;
@@ -2651,6 +2648,13 @@ loadTopics.addEventListener("click", async () => {
     if (request === topicRequest) loadTopics.disabled = false;
   }
 });
+function updateBrainModel() {
+  brainModel.setSession(
+    sessionSelection.mode === "resume" ? sessionSelection.sessionId : undefined,
+    selectedCatalogItem()?.threadGeneration,
+  );
+}
+
 function setSessionSelection(selection: SessionSelection) {
   if (commandDialog.open) chooser.cancel();
   if (lookDialog.open) lookPicker.cancel();
@@ -2660,6 +2664,7 @@ function setSessionSelection(selection: SessionSelection) {
     desktopPrewarmer.invalidate();
   }
   sessionSelection = selection;
+  updateBrainModel();
   persistSessionSelection(localStorage, selection);
   sessionCatalogRequestFence = invalidateSessionCatalogLookup(sessionCatalogRequestFence);
   if (selection.mode === "resume") maybePrewarmSelectedSession();
@@ -2678,6 +2683,7 @@ function renderSessionCatalog(
   const rows = document.createDocumentFragment();
   let focusedRow: HTMLButtonElement | undefined;
   const selected = selectedCatalogItem();
+  updateBrainModel();
   topicPanel.hidden =
     !hasRecordedTopics || running || selected?.provider !== "openai" || !!selected.deletion;
   if (topicPanel.hidden) clearTopics();

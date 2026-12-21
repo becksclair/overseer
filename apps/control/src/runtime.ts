@@ -5091,7 +5091,24 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     });
     const pending = ledger.taskDispatchForCommand(commandId);
     if (!pending) throw new Error(`Missing task dispatch ${commandId}`);
-    await dispatchPending(pending);
+    const toolContext = service.currentDaemonToolContext(input.sessionId);
+    const isCurrentCall = () =>
+      geminiConnections.get(input.sessionId) === current &&
+      current.state === "ready" &&
+      current.generation === message.generation &&
+      current.connectionEpoch === input.connectionEpoch &&
+      current.connectionEpoch === toolContext?.connectionEpoch;
+    await dispatchPending(pending, {
+      foregroundTools:
+        toolContext && isCurrentCall()
+          ? {
+              scope: { ...toolContext, taskId: delegatedTaskId, dispatchId: commandId },
+              trigger: "read-only",
+              allowVoicePlugins: true,
+              isCurrent: isCurrentCall,
+            }
+          : undefined,
+    });
   };
 
   const snapshots = options.snapshots ?? new SnapshotStore({ maxPerSession: 3 });

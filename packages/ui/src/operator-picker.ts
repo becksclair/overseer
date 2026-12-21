@@ -27,20 +27,22 @@ export function mountBrainModel(
   container: HTMLElement,
   read: (id: string) => Promise<OperatorModelChoice>,
 ) {
-  const button = document.createElement("button");
+  const button = container.ownerDocument.createElement("button");
   button.type = "button";
   button.className = "operator-picker-trigger";
   button.setAttribute("aria-label", "Brain model and reasoning effort");
-  const label = document.createElement("span");
+  const label = container.ownerDocument.createElement("span");
   label.className = "brain-model-label";
   button.append(label);
-  const info = document.createElement("div");
+  const info = container.ownerDocument.createElement("div");
   info.className = "brain-model-info";
   info.popover = "auto";
   button.popoverTargetElement = info;
   container.append(button, info);
 
   let sessionId: string | undefined;
+  let generation: number | undefined;
+  let request = 0;
   function show(selection?: OperatorModelChoice) {
     label.textContent = selection?.model.toLowerCase().includes("deepseek") ? "DS" : "AI";
     button.title = selection
@@ -54,15 +56,17 @@ export function mountBrainModel(
   }
   show();
   return {
-    setSession(id: string | undefined) {
-      if (id === sessionId) return;
+    setSession(id: string | undefined, threadGeneration: number | undefined) {
+      if (id === sessionId && generation === threadGeneration) return;
+      const current = ++request;
+      generation = threadGeneration;
       sessionId = id;
       info.hidePopover();
       show();
       if (id)
         void read(id)
           .then((value) => {
-            if (id === sessionId) show(value);
+            if (current === request) show(value);
           })
           .catch(() => {});
     },
