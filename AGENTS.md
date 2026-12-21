@@ -4,7 +4,7 @@ When asked to release Overseer, follow [Publishing Overseer to Vesper](docs/vesp
 
 Expect concurrent PRs. Keep independent changes moving through review and CI. Reuse proof for unchanged inputs across handoffs and check only affected behavior and interactions after fixes or base updates. Required checks still apply to the current head.
 
-Before choosing a version, check the stable tag, latest main and any release in progress. One publisher owns the version, tag and publication. Include compatible changes already merged and verified at the cutoff. Never hold a ready fix for unfinished work. Freeze the release commit before building. Later merges go in the next release. Recheck stable and existing tags when taking over, skip changes already shipped and share the published tag and verification with the other owners.
+Coordinate one publisher from version selection through stable verification. Check for an active publisher before starting or taking over. Batch compatible, verified changes already merged on main. Never wait for unfinished work. Freeze the release commit for the build and leave later merges for the next release. Follow the version and retry checks in the publishing guide. Share the verified tag so other owners can skip work already shipped.
 
 # Development conventions
 
