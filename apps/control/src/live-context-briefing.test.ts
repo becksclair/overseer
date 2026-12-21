@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, jest, test } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
@@ -20,6 +20,35 @@ import {
 } from "./live-context-briefing.ts";
 
 describe("owner Live startup briefing", () => {
+  test("compaction includes a card that settles just after the briefing deadline", async () => {
+    const pending = Promise.withResolvers<void>();
+    let fact = "Old fact";
+    const builder = new LiveContextBriefingBuilder({
+      ownerCard: {
+        current: () => [{ text: fact, authority: "generated" }],
+        refresh: () => pending.promise,
+      },
+    });
+    jest.useFakeTimers();
+    try {
+      const briefing = builder.prepareOwnerBriefing({
+        sessionId: "s",
+        personaId: "sky",
+        refresh: true,
+      });
+      jest.advanceTimersByTime(4_001);
+      fact = "Updated fact";
+      pending.resolve();
+      const result = await briefing;
+      expect(result.instructionsBlock).toContain("Updated fact");
+      expect(result.instructionsBlock).not.toContain("Old fact");
+      expect(result.coveredAreas).toContain("memory");
+      expect(await result.lateBriefs).toEqual([]);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   test("only private Kate and Marta receive the whole owner card, even when refresh is slow", async () => {
     const refresh = Promise.withResolvers<void>();
     let reads = 0;

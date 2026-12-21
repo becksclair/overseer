@@ -921,7 +921,11 @@ export class LiveContextBriefingBuilder {
         raceWithTimeout(hindsightTask, budgetMs, input.sidebandReady),
         raceWithTimeout(calendarTask, budgetMs, input.sidebandReady),
         raceWithTimeout(t3Task, budgetMs, input.sidebandReady),
-        cardTask ? raceWithTimeout(cardTask, budgetMs, input.sidebandReady) : undefined,
+        // Compaction replaces the briefing in one shot. The card request already
+        // has a deadline, so let it settle before reading the refreshed cache.
+        cardTask && !input.refresh
+          ? raceWithTimeout(cardTask, budgetMs, input.sidebandReady)
+          : cardTask?.then(() => ({ done: true as const })),
       ]);
 
     const personalRefLines = personalRefRace.done ? personalRefRace.value : [];
