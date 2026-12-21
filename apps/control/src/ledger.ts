@@ -1699,8 +1699,8 @@ export class Ledger {
   privateLivePrompt(persona: PersonaSnapshot, source: "raw" | "effective" = "raw"): string {
     const saved = persona[source].live;
     if (
-      (persona.id === "sky" && persona.revision < 15) ||
-      (persona.id === "marta" && persona.revision < 7)
+      (persona.id === "sky" && persona.revision < 16) ||
+      (persona.id === "marta" && persona.revision < 8)
     ) {
       const identity = this.personaPackage(persona.id).raw.live.split("\n", 1)[0]!;
       return saved.replace(

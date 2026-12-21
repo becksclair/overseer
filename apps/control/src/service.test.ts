@@ -266,8 +266,8 @@ describe("control service", () => {
 
   geminiTest("resumed Gemini sessions update only the saved owner naming line", async () => {
     for (const [id, revision, line] of [
-      ["sky", 14, "You are Kate. The user's name is Bex."],
-      ["marta", 6, "Eres Marta. La usuaria se llama Bex."],
+      ["sky", 15, "You are Kate. The user's name is Bex."],
+      ["marta", 7, "Eres Marta. La usuaria se llama Bex."],
     ] as const) {
       const ledger = t3Ledger();
       const sessionId = `saved-${id}`;
