@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { OpenAiLiveGateway, type LiveTurn, type Register } from "./index.ts";
 import { analysisModePhrase, isAnalysisExitPrefix } from "./analysis-phrases.ts";
 import { desktopPhrase, type DesktopPhrase } from "./desktop-phrases.ts";
+import { openAiPrompts } from "./prompts/index.ts";
 import { isOfferBackchannel } from "./intent.ts";
 import {
   ANALYSIS_MODE_ENTER_COMMENTARY,
@@ -9,6 +10,18 @@ import {
   formatAnalysisReadoutCommentary,
 } from "./analysis-voice.ts";
 import { LIVE_INTERRUPT_INSTRUCTION, liveInterruptInstruction } from "./client.ts";
+
+test.each(["en", "es-ES"] as const)(
+  "%s greetings and conversation cues leave pitch open",
+  (locale) => {
+    const { greetingStyles, registerLines } = openAiPrompts(locale);
+    for (const cue of [...greetingStyles, ...Object.values(registerLines)]) {
+      expect(cue).not.toMatch(
+        /pitch|sing-song|lower register|medium-low|go lower|lower, closer|registro grave|medio-bajo|más grave|baja el tono|tonillo cantarín|subida aguda/iu,
+      );
+    }
+  },
+);
 
 const SDP = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n";
 const budget = (maxItems: number, maxUtf8Bytes: number, includedItems: number, bytes: number) => ({
