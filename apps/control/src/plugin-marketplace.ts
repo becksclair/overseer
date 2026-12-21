@@ -36,7 +36,7 @@ import type {
 } from "./plugin-state-store.ts";
 import type { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import { disconnectPortableMcpOAuth } from "./portable-mcp-oauth.ts";
-import { resolvePortableMcpTarget } from "./portable-mcp-target.ts";
+import { resolvePortableMcpTarget, remoteTarget, fingerprint } from "./portable-mcp-target.ts";
 import { manifestPaths } from "./portable-plugins-schema.ts";
 import { discoverPortablePluginPackages, readPortablePluginManifest } from "./portable-plugins.ts";
 
@@ -620,7 +620,7 @@ export type FullPluginInstallOptions = {
   treatAsArchive?: boolean;
   fetchFn?: typeof fetch;
   signal?: AbortSignal;
-  onBeforeReplace?: (pluginName: string) => Promise<void> | void;
+  onBeforeReplace?: (pluginName: string, unchanged: ReadonlySet<string>) => Promise<void> | void;
 };
 
 export type FullPluginInstallResult = {
@@ -750,7 +750,18 @@ export async function installFullPluginPackage(
         throw new PluginMarketplaceError(`Staged plugin "${pluginName}" failed validation.`);
       }
       if (exists) {
-        await options.onBeforeReplace?.(pluginName);
+        const unchanged = new Set<string>();
+        if (options.enable !== false) {
+          for (const { name, declaration } of stagedPkg.components.mcpServers) {
+            if (declaration.type !== "streamable-http") continue;
+            const grant = options.grants.get({ plugin: pluginName, server: name });
+            if (!grant || grant.invalidated) continue;
+            const target = remoteTarget(declaration.url, declaration.headers, declaration.auth);
+            if (grant.transportRevision === fingerprint([pluginName, name, destination, target]))
+              unchanged.add(name);
+          }
+        }
+        await options.onBeforeReplace?.(pluginName, unchanged);
         backupDir = await mkdtemp(join(realRoot, ".overseer-backup-"));
         await rename(destination, join(backupDir, pluginName));
         backedUpDestination = destination;

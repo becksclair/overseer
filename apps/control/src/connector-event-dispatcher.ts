@@ -1,3 +1,4 @@
+import { whatsappServer } from "./whatsapp-awareness.ts";
 import type { BrainOperatorManager } from "@overseer/brain-operator";
 import type {
   OperatorContract,
@@ -73,6 +74,15 @@ export type ConnectorEventDispatcherOptions = {
   store: ConnectorEventStore;
   pool: PortableMcpPool;
   watchRules: WatchRulesBroker;
+  whatsappActivity?: (
+    data: Record<string, unknown>,
+    timestamp: string,
+    delivery: ConnectorEventSubscriptionRecord["deliveryAction"],
+    signal: AbortSignal,
+    current: () => boolean,
+    eventName: string,
+    subscribedAt: string,
+  ) => Promise<void>;
   brain?: Pick<BrainOperatorManager, "createSubagent" | "discard">;
   resolveModel?: () => OperatorModelSelection;
   pluginsRoots?: readonly string[];
@@ -664,6 +674,7 @@ export class ConnectorEventDispatcher {
   readonly #store: ConnectorEventStore;
   readonly #pool: PortableMcpPool;
   readonly #watchRules: WatchRulesBroker;
+  readonly #whatsappActivity?: ConnectorEventDispatcherOptions["whatsappActivity"];
   readonly #brain?: Pick<BrainOperatorManager, "createSubagent" | "discard">;
   readonly #resolveModel?: () => OperatorModelSelection;
   readonly #pluginsRoots?: readonly string[];
@@ -687,6 +698,7 @@ export class ConnectorEventDispatcher {
     this.#store = options.store;
     this.#pool = options.pool;
     this.#watchRules = options.watchRules;
+    this.#whatsappActivity = options.whatsappActivity;
     this.#brain = options.brain;
     this.#resolveModel = options.resolveModel;
     this.#pluginsRoots = options.pluginsRoots;
@@ -954,6 +966,65 @@ export class ConnectorEventDispatcher {
       }
 
       const receipts = remainingItems.map((item) => item.receipt);
+      if (
+        this.#whatsappActivity &&
+        subscription.plugin === whatsappServer.plugin &&
+        subscription.server === whatsappServer.server &&
+        subscription.hydrationMode === "read_only_summary" &&
+        !subscription.instructions &&
+        ["whatsapp.chat_activity", "whatsapp.send_failed"].includes(subscription.eventName)
+      ) {
+        const current = () => {
+          const latest = this.#store.getSubscription(subscription.id);
+          return (
+            !this.#closed &&
+            !!latest &&
+            (latest.state === "active" || latest.state === "degraded") &&
+            latest.hydrationMode === subscription.hydrationMode &&
+            latest.deliveryAction === subscription.deliveryAction &&
+            latest.instructions === subscription.instructions
+          );
+        };
+        for (const receipt of receipts) {
+          if (!current()) return;
+          const event = extractEventEnvelope(receipt, subscription);
+          try {
+            const signal = AbortSignal.any([
+              shutdownAbort.signal,
+              AbortSignal.timeout(this.#hydrationTimeoutMs),
+            ]);
+            await this.#whatsappActivity(
+              event.data,
+              event.timestamp ?? receipt.receivedAt,
+              subscription.deliveryAction,
+              signal,
+              current,
+              subscription.eventName,
+              subscription.createdAt,
+            );
+            signal.throwIfAborted();
+            if (!current()) return;
+            this.#store.markReceiptsDispatched(subscription.id, [receipt.webhookId]);
+          } catch {
+            if (!current()) return;
+            if (queue.retryAttempt < 3) {
+              this.#reportError(new Error("WhatsApp activity read failed, retrying"));
+              this.#scheduleRetry(queue, remainingItems);
+              return;
+            }
+            this.#store.markReceiptsFailed(
+              subscription.id,
+              [receipt.webhookId],
+              "WhatsApp activity could not be read after retries",
+            );
+            this.#reportError(new Error("WhatsApp activity could not be read after retries"));
+          }
+          queue.retryAttempt = 0;
+          remainingItems = remainingItems.slice(1);
+        }
+        queue.retryAttempt = 0;
+        return;
+      }
       let eventToDeliver: WatchEventInput;
       if (subscription.hydrationMode === "read_only_summary") {
         eventToDeliver = await this.#prepareReadOnlySummaryEvent(

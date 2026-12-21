@@ -1470,7 +1470,6 @@ test("Bugbot & security hardening: sub-60s lease cap, revocation retry/cleanup, 
     expect(staleRes.status).toBe(410);
     harness.mockServer.behavior.onUnsubscribe = undefined;
 
-    // 3. PluginManager.install({ replace: true, enable: true }) revokes existing subscriptions immediately.
     const beforeReplaceSub = await harness.manager.subscribe({
       plugin: "whatsapp",
       server: "connector",
@@ -1487,7 +1486,11 @@ test("Bugbot & security hardening: sub-60s lease cap, revocation retry/cleanup, 
       join(replacementSource, ".mcp.json"),
       JSON.stringify({
         mcpServers: {
-          connector: { type: "http", url: harness.mockServer.url },
+          connector: {
+            type: "http",
+            url: harness.mockServer.url,
+            headers: { "X-Account": "different" },
+          },
         },
       }),
     );
@@ -1685,5 +1688,54 @@ test("end-to-end signed webhook flows through ConnectorEventManager -> Connector
     expect(delivered[0]!.summary).toContain("alice@s.whatsapp.net");
   } finally {
     await Promise.all([dispatcher.close(), harness.close()]);
+  }
+});
+
+test("compatible upgrade renews with retry and keeps paused subscriptions and owner choices", async () => {
+  let now = Date.now();
+  const h = await createTestHarness({ now: () => now });
+  try {
+    const target = { plugin: "whatsapp", server: "connector" };
+    const active = await h.manager.subscribe({
+      ...target,
+      eventName: "whatsapp.chat_activity",
+      deliveryAction: "silent",
+      instructions: "Notify me only about appointments.",
+    });
+    const paused = await h.manager.subscribe({ ...target, eventName: "whatsapp.send_failed" });
+    await h.manager.updateSubscription(paused.id, { action: "pause" });
+    const before = h.ledger.connectorEvents.getSubscription(active.id)!;
+    h.mockServer.calls.length = 0;
+    h.mockServer.behavior.onSubscribe = async () => ({
+      error: { code: -32000, message: "temporary outage" },
+    });
+    const source = join(h.root, "upgrade");
+    writeTestPlugin(source, "whatsapp", "connector", h.mockServer.url);
+    await h.pluginManager.install(
+      { source: join(source, "whatsapp"), replace: true, enable: true },
+      { allowLocalPaths: true },
+    );
+    const count = (method: string) => h.mockServer.calls.filter((c) => c.method === method).length;
+    expect(count("events/unsubscribe")).toBe(0);
+    expect(count("events/subscribe")).toBe(1);
+    expect(h.ledger.connectorEvents.getSubscription(active.id)?.consecutiveFailures).toBe(1);
+    h.mockServer.behavior.onSubscribe = undefined;
+    now += 35_000;
+    await h.manager.reconcileOnce();
+    expect(count("events/subscribe")).toBe(2);
+    expect(h.ledger.connectorEvents.getSubscription(active.id)).toMatchObject({
+      state: "active",
+      consecutiveFailures: 0,
+      deliveryAction: "silent",
+      instructions: before.instructions,
+      callbackUrl: before.callbackUrl,
+      arguments: before.arguments,
+    });
+    expect(h.mockServer.calls.findLast((c) => c.method === "events/subscribe")?.params.ttlMs).toBe(
+      before.ttlMs,
+    );
+    expect(h.ledger.connectorEvents.getSubscription(paused.id)?.state).toBe("paused");
+  } finally {
+    await h.close();
   }
 });
