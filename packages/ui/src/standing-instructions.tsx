@@ -3,7 +3,7 @@ import {
   type StandingInstruction,
   type StandingInstructionChange,
 } from "@overseer/protocol";
-import { ChevronLeft, Plus, RefreshCw } from "lucide-react";
+import { ChevronLeft, Plus } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Button } from "./button.tsx";
 
@@ -28,29 +28,47 @@ export function StandingInstructionsPanel({
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [refresh, setRefresh] = useState(0);
+  const [offline, setOffline] = useState(false);
 
   useEffect(() => {
-    let current = true;
-    setBusy(true);
-    setError("");
-    void api
-      .list()
-      .then((value) => standingInstructionsSchema.parse(value))
-      .then((snapshot) => {
-        if (current) setRows(snapshot.instructions);
-      })
-      .catch(() => {
-        if (current)
-          setError("Could not load instructions. Check the service connection and refresh.");
-      })
-      .finally(() => {
-        if (current) setBusy(false);
-      });
+    if (busy) return;
+    let active = true;
+    let reading = false;
+    let pending = false;
+    async function refresh() {
+      if (!active || document.hidden) return;
+      if (reading) {
+        pending = true;
+        return;
+      }
+      reading = true;
+      try {
+        const snapshot = standingInstructionsSchema.parse(await api.list());
+        if (active) {
+          setRows(snapshot.instructions);
+          setOffline(false);
+        }
+      } catch {
+        if (active) setOffline(true);
+      } finally {
+        reading = false;
+        if (pending) {
+          pending = false;
+          void refresh();
+        }
+      }
+    }
+    void refresh();
+    const timer = setInterval(refresh, 3000);
+    document.addEventListener("visibilitychange", refresh);
+    document.addEventListener("overseer-standing-instructions-changed", refresh);
     return () => {
-      current = false;
+      active = false;
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", refresh);
+      document.removeEventListener("overseer-standing-instructions-changed", refresh);
     };
-  }, [api, refresh]);
+  }, [api, busy]);
 
   function open(next?: Editor) {
     setError("");
@@ -72,7 +90,7 @@ export function StandingInstructionsPanel({
         setError("That instruction is already saved.");
       } else open();
     } catch {
-      setError("Could not confirm the change. Refresh to check the saved list.");
+      setError("Could not confirm the change. Check the saved list before trying again.");
     } finally {
       setBusy(false);
     }
@@ -88,20 +106,12 @@ export function StandingInstructionsPanel({
           <ChevronLeft />
         </Button>
         <h2 id="standing-title">Standing instructions</h2>
-        <Button
-          variant="ghost"
-          size="icon"
-          aria-label="Refresh instructions"
-          disabled={busy}
-          onClick={() => setRefresh((n) => n + 1)}
-        >
-          <RefreshCw />
-        </Button>
       </div>
       <p>
         These rules apply across your private conversations. You can also ask your assistant to
         change them.
       </p>
+      {offline && <p role="status">Couldn’t load the latest instructions. Retrying…</p>}
       {error && <p role="alert">{error}</p>}
       {rows && !editor && (
         <Button disabled={busy} onClick={() => open({ mode: "add" })}>
@@ -141,7 +151,7 @@ export function StandingInstructionsPanel({
           </div>
         </form>
       )}
-      {busy && <p role="status">Updating…</p>}
+      {(busy || (!rows && !offline)) && <p role="status">Updating…</p>}
       {!rows?.length && rows && !editor && <p>No standing instructions yet.</p>}
       {stale && (
         <p role="status">
