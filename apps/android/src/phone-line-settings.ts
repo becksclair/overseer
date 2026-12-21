@@ -81,6 +81,7 @@ export type AndroidDeviceModePresentation = {
   title: string;
   detail: string;
   role: PhoneLineDeviceRole;
+  companionEnabled: boolean;
 };
 
 export function describeAndroidPhoneLineDeviceMode(input: {
@@ -101,6 +102,7 @@ export function describeAndroidPhoneLineDeviceMode(input: {
   if (configuredRole === "full_line") {
     return {
       role: "full_line",
+      companionEnabled: false,
       title: "Full Line (ROLE_DIALER)",
       detail:
         "Handles inbound and outbound assistant calls with Overseer as the default phone app.",
@@ -109,13 +111,16 @@ export function describeAndroidPhoneLineDeviceMode(input: {
   if (configuredRole === "outbound_companion") {
     return {
       role: "outbound_companion",
+      companionEnabled: companionStatus?.companionModeEnabled === true,
       title: "Outbound-Only Companion (Shizuku / Root)",
-      detail:
-        "Keeps your stock Phone app untouched. Handles only Overseer-initiated outbound calls and never intercepts inbound or personal calls.",
+      detail: !companionStatus?.companionModeEnabled
+        ? "Assigned to this phone. Enable companion mode here to connect it without changing your dialer."
+        : "Keeps your stock Phone app untouched. Handles only Overseer-initiated outbound calls and never intercepts inbound or personal calls.",
     };
   }
   return {
     role: "disabled",
+    companionEnabled: false,
     title: "Not assigned to Phone Line",
     detail:
       "Enable Outbound-Only Companion mode below (Shizuku / Root) or assign this phone in Desktop Phone Line settings.",
@@ -517,8 +522,7 @@ export async function renderAndroidPhoneLineSettings(options: {
     const companionToggleInput = document.createElement("input");
     companionToggleInput.id = "android-phone-companion-mode";
     companionToggleInput.type = "checkbox";
-    companionToggleInput.checked =
-      companionStatus?.companionModeEnabled === true || deviceMode.role === "outbound_companion";
+    companionToggleInput.checked = deviceMode.companionEnabled;
     companionToggleInput.disabled =
       deviceMode.role === "full_line" || !options.configureCompanionMode;
     companionToggleLabel.hidden = !options.configureCompanionMode;
