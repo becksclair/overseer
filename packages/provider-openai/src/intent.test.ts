@@ -7,10 +7,11 @@ import {
   type ToolIntentJudge,
 } from "./index.ts";
 
-const answering = (answers: unknown[], status = 200) => {
+const answering = (answers: unknown[], status = 200, retry?: Response) => {
   const bodies: unknown[] = [];
   const fetcher = (async (_input: unknown, init?: RequestInit) => {
     bodies.push(JSON.parse(String(init?.body)));
+    if (retry && bodies.length === 2) return retry;
     return Response.json({ answers }, { status });
   }) as unknown as typeof fetch;
   return { bodies, fetcher };
@@ -31,13 +32,67 @@ test("WhatsApp checks both call relevance and the incoming answer in one decisio
     ]);
     const judge = createWhatsAppReplyJudge({ apiKey: "dummy-key", fetch: mock.fetcher });
     const result = await judge(input, AbortSignal.timeout(1000));
+    expect(mock.bodies).toHaveLength(1);
     expect(mock.bodies).toMatchObject([{ questions: [{ name: "context" }, { name: "reply" }] }]);
     return result;
   };
   expect(await check("related", "answer")).toBeTrue();
   expect(await check("related", "quiet")).toBeFalse();
   expect(await check("unrelated", "answer")).toBeFalse();
-  expect(await check("related", "answer", 0.5)).toBeFalse();
+  expect(await check("related", "quiet", 0.5)).toBeFalse();
+});
+
+test("a clear WhatsApp answer with uncertain call context gets an independent relevance check", async () => {
+  const input = {
+    ownerTurns: [
+      "Tell me which entrance to use for pickup while we wait, what snack would you bring for a hike",
+    ],
+    chat: "WhatsApp · Contact",
+    outgoing: "Test 2 — which entrance should I use?",
+    incoming: "Use the west entrance by the blue kiosk.",
+    quoted: false,
+  };
+  for (const [choice, confidence, expected] of [
+    ["yes", 0.92, true],
+    ["no", 0.96, false],
+    ["yes", 0.58, false],
+  ] as const) {
+    const mock = answering(
+      [
+        { choice: "related", confidence: 0.58 },
+        { choice: "answer", confidence: 0.84 },
+      ],
+      200,
+      Response.json({ answers: [{ choice, confidence }] }),
+    );
+    const judge = createWhatsAppReplyJudge({ apiKey: "dummy-key", fetch: mock.fetcher });
+    expect(await judge(input, AbortSignal.timeout(1000))).toBe(expected);
+    const { chat, outgoing, ownerTurns } = input;
+    expect(mock.bodies[1]).toMatchObject({
+      input: [
+        { role: "developer" },
+        { role: "user", content: [{ text: JSON.stringify({ chat, outgoing, ownerTurns }) }] },
+      ],
+      questions: [{ name: "match" }],
+    });
+  }
+
+  const failed = answering(
+    [
+      { choice: "unrelated", confidence: 0.72 },
+      { choice: "answer", confidence: 0.95 },
+    ],
+    200,
+    new Response(null, { status: 503 }),
+  );
+  const errors: unknown[] = [];
+  const judge = createWhatsAppReplyJudge({
+    apiKey: "dummy-key",
+    fetch: failed.fetcher,
+    onError: (error) => errors.push(error),
+  });
+  expect(await judge({ ...input, quoted: true }, AbortSignal.timeout(1000))).toBeFalse();
+  expect(errors).toHaveLength(1);
 });
 
 const baseRequest = (overrides: Partial<Parameters<ToolIntentJudge>[0]> = {}) => ({
