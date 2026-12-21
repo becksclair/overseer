@@ -1737,9 +1737,9 @@ describe("local context at call startup", () => {
       expect(ledger.phoneErrands.getInboxSnapshot().unreadCount).toBe(2);
       sent = new Date().toISOString();
       await push(direct);
-      await push(direct);
       expect(reads.at(-1)?.[0]).toBe("search_messages");
       expect(Date.parse(String(reads.at(-1)?.[1]))).toBeGreaterThan(Date.now() - 10000);
+      await push(direct);
       expect(gateway.nudges).toEqual(["WhatsApp · Lin · Meet at the bridge"]);
       const snapshot = ledger.phoneErrands.getInboxSnapshot();
       expect(snapshot.unreadCount).toBe(4);
