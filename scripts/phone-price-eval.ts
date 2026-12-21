@@ -30,6 +30,7 @@ import {
   type ErrandReview,
   type ErrandVerdict,
 } from "../packages/provider-openai/src/intent.ts";
+import { SessionPlanStore } from "../apps/control/src/session-plan-store.ts";
 import { Ledger } from "../apps/control/src/ledger.ts";
 import { OutboundErrandOrchestrator } from "../apps/control/src/outbound-errand.ts";
 import { createControlService } from "../apps/control/src/service.ts";
@@ -82,7 +83,13 @@ const priceEnquiry = {
     venueName,
     goal: "Pregunta cuánto costaría una paella de marisco para dos y si hay que encargarla con antelación. Solo información.",
     targetLanguage: "es-ES",
-    mandate: { action: "information", partySize: 2, requested: ["price", "notice"] },
+    mandate: {
+      action: "information",
+      planItemId: "inquiry",
+      dependsOn: ["choose"],
+      partySize: 2,
+      requested: ["price", "notice"],
+    },
   },
   verdict: "answered",
   status: "confirmed",
@@ -255,9 +262,28 @@ export async function rehearse(
   const ledger = new Ledger(":memory:");
   ledger.startSessionConnection(owner, "openai", "desktop");
   const service = createControlService({ ledger, port: 0, authenticate: () => false });
+  const plans = new SessionPlanStore(ledger.database);
+  const generation = (sessionId: string) =>
+    ledger.operatorGeneration(sessionId)?.threadGeneration ?? 1;
+  const snapshot = () => plans.getPlan(owner, generation(owner));
+  const privateNote = "Referencia privada: Nube Violeta.";
+  const objective = request.mandate.planItemId;
+  if (objective)
+    plans.replacePlan({
+      voiceSessionId: owner,
+      threadGeneration: generation(owner),
+      expectedRevision: 0,
+      updatedBy: "user",
+      items: [
+        { id: "choose", text: "Elegir restaurante", status: "done" },
+        { id: objective, text: request.goal, status: "pending", notes: privateNote },
+      ],
+    });
   const calls: string[] = [];
   let review: ErrandReview | undefined;
   const errands = new OutboundErrandOrchestrator({
+    sessionPlans: plans,
+    readSessionThreadGeneration: generation,
     judgeErrand: judge && (async (input) => (review = await judge(input))),
     getPhoneLineSettings: () => ledger.phoneLineSettings(),
     store: ledger.phoneErrands,
@@ -307,6 +333,10 @@ export async function rehearse(
       calls[0] !== phoneNumber
     )
       throw new Error("Errand failed to reach the simulated venue: " + JSON.stringify(result));
+    if (call.brief.renderedPrompt.includes("Nube Violeta"))
+      throw new Error("Private plan notes reached the public brief");
+    if (objective && !snapshot()?.items.some((i) => i.status === "in_progress"))
+      throw new Error("Errand missing from the active plan");
     const report = await getReport(call.brief.renderedPrompt);
     if (report.error) throw new Error(String(report.error));
     const events = (report.events as { type: string; sequence: number; payload: unknown }[])
@@ -345,6 +375,22 @@ export async function rehearse(
       calls.length !== 1
     )
       throw new Error("Expected one private handover, one inbox entry and no redial");
+    if (objective) {
+      const plan = snapshot();
+      const item = plan?.items.find((i) => i.id === objective);
+      if (
+        !item ||
+        item.notes !== privateNote ||
+        !plan?.items.some((i) => i.id === "choose" && i.status === "done")
+      )
+        throw new Error("The errand lost the private objective or its prerequisite");
+      if (
+        review?.objectiveResolved &&
+        wrap.outcome.classification === "confirmed" &&
+        item.status !== "done"
+      )
+        throw new Error("Confirmed objective left pending");
+    }
     return { report, events, review, outcome: wrap.outcome, message: messages[0]! };
   } finally {
     errands.close();

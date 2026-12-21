@@ -316,7 +316,11 @@ only the listening rubric, the blank form, local date, original mandate,
 the full recording, and the intended experience of a resourceful assistant
 who listens and can improvise within the owner's authority. Keep the
 counterpart brief, tuning history, transcript, handoff and product verdict
-out of its context. Deliver typed audio. Require confirmation it heard the
+out of its context. Deliver typed audio in overlapping normal-speed windows
+shorter than 30 seconds so a player boundary cannot mask a syllable. Cover
+the entire original recording and use its digest. If a cutoff is disputed,
+preserve the initial verdict and listen across the boundary in one continuous
+excerpt before attributing the issue to the call. Require confirmation it heard the
 full file, its digest, timestamped observations, concrete improvements and
 a pass, fail or unverified verdict. Preserve this first response.
 

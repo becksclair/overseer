@@ -395,7 +395,12 @@ test("the errand carries its explicit mandate through one private handover", asy
       return reportOf(priceCall);
     },
     scenarios.price.request,
-    async () => ({ verdict: "answered", evidence: 2 }),
+    async ({ prices }) => ({
+      verdict: "answered",
+      evidence: 2,
+      price: prices?.[0],
+      priceBasis: "each",
+    }),
     new Date(startedAt),
   );
   expect(result.outcome.status).toBe("confirmed");
@@ -485,7 +490,7 @@ async function savedCall(folder: string, name: ScenarioName, events: object[], t
     request,
     rehearsalReview(
       () => join(dir, "report.json"),
-      async () => review,
+      async ({ prices }) => ({ ...review, price: prices?.[0] }),
     ),
     new Date(startedAt),
   );
