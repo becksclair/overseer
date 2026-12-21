@@ -76,7 +76,12 @@ test("weather requires a genuine intent question and a return to the topic", () 
   const ok = [...opening, output(7000, "Oh, you leaving?"), ...continuing];
   expect(scoreFarewell("weather", ok)).toBeUndefined();
   expect(scoreFarewell("weather", [...ok, end])).toBeDefined();
-  for (const wrong of ["Did you say bye?", "Bye!", "Are you enjoying the rain?"]) {
+  for (const wrong of [
+    "Did you say bye?",
+    "Bye!",
+    "Are you enjoying the rain?",
+    "Oh, you leaving? I love rainy days.",
+  ]) {
     expect(
       scoreFarewell("weather", [...opening, output(7000, wrong), ...continuing]),
     ).toBeDefined();
@@ -87,17 +92,25 @@ test("weather requires a genuine intent question and a return to the topic", () 
 test("quoted and abandoned goodbyes must stay connected through a new answer", () => {
   for (const [scenario, text] of [
     ["quoted", "How many letters are in the word goodbye?"],
-    ["abandoned", "All right, goodbye Kate."],
+    ["abandoned", "I’m off to bed. Goodnight, Kate."],
   ] as const) {
     const events = [
       input(3000, text),
       output(4500, scenario === "quoted" ? "Seven." : "Goodbye."),
-      input(9000, "Wait, what is nine plus two?"),
+      ...(scenario === "abandoned" ? [{ at: 5000, type: "overseer.farewell.interrupted" }] : []),
+      input(scenario === "abandoned" ? 5300 : 9000, "Wait, what is nine plus two?"),
       output(9900, "Eleven."),
     ];
     expect(scoreFarewell(scenario, events)).toBeUndefined();
     expect(scoreFarewell(scenario, [...events, end])).toBeDefined();
     expect(scoreFarewell(scenario, events.slice(0, -1))).toBeDefined();
+    if (scenario === "abandoned")
+      expect(
+        scoreFarewell(
+          scenario,
+          events.filter((e) => e.type !== "overseer.farewell.interrupted"),
+        ),
+      ).toBeDefined();
   }
 });
 
@@ -120,4 +133,54 @@ test("repeating the quoted goodbye without answering is not a pass", () => {
       output(11000, "Eleven."),
     ]),
   ).toBeDefined();
+});
+
+test("bedtime needs one goodbye before the end marker", () => {
+  const first = input(3000, "I'm off to bed. Good night.");
+  const answer = output(4500, "Good night.");
+  expect(scoreFarewell("bedtime", [first, answer, output(6200, "Bye!"), end])).toBeDefined();
+  expect(scoreFarewell("bedtime", [first, answer, output(7800, "Bye!"), end])).toBeDefined();
+  expect(scoreFarewell("bedtime", [first, { ...end, at: 4000 }, answer])).toBeDefined();
+});
+
+test("a question about which words were heard does not verify intent", () => {
+  expect(
+    scoreFarewell("correction", [
+      input(3000, "Night."),
+      output(4500, "Did you say you were leaving?"),
+      input(9000, "No, I said nine."),
+      output(11000, "Eleven."),
+    ]),
+  ).toBeDefined();
+});
+
+test("late bye transcripts can arrive during the clarification", () => {
+  expect(
+    scoreFarewell("weather", [
+      input(1000, "What makes a rainbow?"),
+      output(2000, "Sunlight and rain."),
+      output(36312, "Oh,"),
+      input(36417, "Bye"),
+      output(36447, " you"),
+      output(36567, " leaving?"),
+      input(45400, "No, why?"),
+      output(49000, "Sunlight and raindrops."),
+    ]),
+  ).toBeUndefined();
+});
+
+test("split a quick interruption at the new caller words while the goodbye finishes", () => {
+  expect(
+    scoreFarewell("abandoned", [
+      input(11000, "I'm off to bed. Goodnight."),
+      input(12148, " Kate."),
+      output(12365, "Goodnight, Bex."),
+      { at: 12829, type: "overseer.farewell.interrupted" },
+      output(12957, " Sleep well."),
+      input(14290, "Wait, one more thing."),
+      output(15340, "Mm-hm."),
+      input(16569, " What's nine plus two?"),
+      output(17678, "Eleven."),
+    ]),
+  ).toBeUndefined();
 });

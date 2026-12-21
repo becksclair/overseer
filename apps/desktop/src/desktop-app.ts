@@ -3942,7 +3942,7 @@ async function openMicrophone(
   if (!access.granted) throw new Error(access.reason);
   if (access.synthetic) {
     // Scripted runs speak through this instead of a device (see scripts/voice-selftest.ts).
-    syntheticMicrophone = createSyntheticMicrophone();
+    syntheticMicrophone = createSyntheticMicrophone(() => farewell?.confirmed === true);
     (window as Window & { overseerSyntheticMic?: SyntheticMicrophone }).overseerSyntheticMic =
       syntheticMicrophone;
     return syntheticMicrophone.stream;
