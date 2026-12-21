@@ -2658,6 +2658,8 @@ async function startOpenAiMedia(
         speaking.handle(value);
         analysisAudioGate.handleRealtimeEvent(value);
         if (!analysisMode.getState().active) {
+          if (value.type === "session.input_audio.speech_started")
+            targetRef.farewell?.speechStarted();
           if (typeof value.delta === "string") {
             if (value.type === "session.input_transcript.delta")
               targetRef.farewell?.hear("user", value.delta, value.start_ms);

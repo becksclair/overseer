@@ -3613,6 +3613,7 @@ function handleRealtime(raw: string) {
     setActivity("listening");
     drainPendingDesktopOutcomeCommentary();
   }
+  if (event.type === "session.input_audio.speech_started") farewell?.speechStarted();
   if (typeof event.delta === "string" && !analysisMode.getState().active) {
     if (event.type === "session.input_transcript.delta")
       farewell?.hear("user", event.delta, event.start_ms);

@@ -197,6 +197,11 @@ describe.skipIf(!geminiEnabled(process.env))("GeminiLiveRuntime", () => {
     ).toThrow("not pending or is mismatched");
     expect(socket.sent).toHaveLength(sentAfterResult);
 
+    testHarness.runtime.transport.sendAudio("caller", {
+      mimeType: "audio/pcm;rate=16000",
+      data: "AQID",
+    });
+    socket.message({ serverContent: { inputTranscription: { text: "Hang up." } } });
     socket.message({
       toolCall: {
         functionCalls: [
@@ -237,6 +242,25 @@ describe.skipIf(!geminiEnabled(process.env))("GeminiLiveRuntime", () => {
         ],
       },
     });
+  });
+
+  test("a model tool call cannot turn a farewell into a hangup", async () => {
+    const { runtime, sockets, control } = harness();
+    const connecting = runtime.connect();
+    const socket = sockets[0]!;
+    socket.open();
+    socket.message({ setupComplete: {} });
+    await connecting;
+    runtime.transport.sendAudio("caller", { mimeType: "audio/pcm;rate=16000", data: "AQID" });
+    socket.message({ serverContent: { inputTranscription: { text: "Night." } } });
+    socket.message({
+      toolCall: { functionCalls: [{ id: "early", name: "end_voice_call", args: {} }] },
+    });
+    expect(control.some((message) => message.type === "gemini.tool.call")).toBeFalse();
+    expect(JSON.parse(socket.sent.at(-1)!).toolResponse.functionResponses[0].response.status).toBe(
+      "deferred",
+    );
+    runtime.close();
   });
 
   test("increments generation only across a safe provider resumption", async () => {

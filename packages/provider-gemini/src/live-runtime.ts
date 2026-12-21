@@ -1,5 +1,6 @@
 import {
   GEMINI_CONTROL_LIMITS,
+  isSpokenHangupRequest,
   parseGeminiControlClientMessage,
   parseGeminiControlServerMessage,
   geminiStandingInstructionsSchema,
@@ -48,7 +49,7 @@ export const GEMINI_OPERATOR_TOOLS: JsonValue[] = [
       {
         name: "end_voice_call",
         description:
-          "End the active voice call cleanly once the caller asks to hang up or signs off.",
+          "End the active voice call cleanly only on a direct command to hang up now. Never use for a farewell.",
         parameters: {
           type: "OBJECT",
           properties: {
@@ -118,6 +119,7 @@ export class GeminiLiveRuntime {
   >();
   readonly #queuedResults = new Map<string, GeminiControlServerMessage>();
   readonly #cancelledCalls = new Map<string, GeminiControlServerMessage["name"]>();
+  #explicitHangup = false;
   #generation = 1;
   #pendingGeneration?: number;
   #announcedGeneration?: number;
@@ -220,6 +222,17 @@ export class GeminiLiveRuntime {
   }
 
   #handleEvent(event: GeminiLiveEvent): void {
+    if (event.kind === "input-transcript") {
+      this.#explicitHangup =
+        isSpokenHangupRequest(event.turn.input) ||
+        isSpokenHangupRequest(event.turn.input, { locale: "es-ES" });
+    } else if (
+      event.kind === "turn-released" ||
+      event.kind === "setup-complete" ||
+      (event.kind === "server-content" && event.interrupted)
+    ) {
+      this.#explicitHangup = false;
+    }
     if (event.kind === "setup-complete") {
       if (event.resumed) {
         if (this.#pendingGeneration !== this.#generation + 1)
@@ -279,6 +292,17 @@ export class GeminiLiveRuntime {
           (call.args === undefined ||
             (typeof call.args === "object" && call.args !== null && !Array.isArray(call.args)))
         ) {
+          // A farewell (or a tool call ahead of its transcript) stays with the media detector.
+          if (!this.#explicitHangup) {
+            this.transport.sendToolResponse([
+              {
+                id: call.id,
+                name: call.name,
+                response: { status: "deferred", reason: "Listen for the caller's confirmation." },
+              },
+            ]);
+            continue;
+          }
           const rawReason =
             call.args && typeof call.args === "object" && !Array.isArray(call.args)
               ? call.args.reason
