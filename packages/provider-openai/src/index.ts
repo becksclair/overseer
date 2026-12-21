@@ -2452,6 +2452,7 @@ export class OpenAiLiveGateway {
     warmedBriefing?: InstantConnectBriefingInput;
     currentBriefing?: InstantConnectBriefingInput;
     finishBriefing?: () => Promise<{
+      ownerProfile?: string;
       currentBriefing?: InstantConnectBriefingInput;
       coveredAreas?: readonly OwnerBriefingArea[];
       allowCleanStartupCapture: boolean;
@@ -2677,7 +2678,10 @@ export class OpenAiLiveGateway {
       //    activation cleanly so the caller falls back to a direct call with the full persona
       //    instead of answering with the generic warm stub.
       let personaInstructionsSent = 0;
-      const deferredPersona = input.deferredPersonaInstructions?.trim();
+      const deferredPersona = [input.deferredPersonaInstructions, briefing?.ownerProfile]
+        .filter(Boolean)
+        .join("\n\n")
+        .trim();
       if (deferredPersona) {
         if (call.closed || !call.connected || !call.socket) {
           throw new Error(

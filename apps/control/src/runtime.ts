@@ -597,7 +597,7 @@ export type OperatorRuntimeOptions = Omit<
   skyphonePluginRoots?: readonly string[];
   /** Optional Hindsight integration with learned-fact retention and background recall. */
   hindsight?: Pick<HindsightIntegration, "bind" | "beginLiveCapture"> &
-    Partial<Pick<HindsightIntegration, "retainLearnedFact" | "recallBackground">>;
+    Partial<Pick<HindsightIntegration, "retainLearnedFact" | "recallBackground" | "ownerCard">>;
   /** Optional owner standing rule text (`OVERSEER_BRAIN_RULE`) summarized into the owner Live briefing. */
   brainRule?: string;
   /** Optional callback returning enabled learned procedure titles for the owner Live briefing. */
@@ -725,6 +725,7 @@ export type OperatorRuntimeOptions = Omit<
       warmedBriefing?: InstantConnectBriefingInput;
       currentBriefing?: InstantConnectBriefingInput;
       finishBriefing?: () => Promise<{
+        ownerProfile?: string;
         currentBriefing?: InstantConnectBriefingInput;
         coveredAreas?: readonly OwnerBriefingArea[];
         allowCleanStartupCapture: boolean;
@@ -2053,7 +2054,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     Promise<void>,
     { voiceSessionId: string; logicalCallId: string }
   >();
+  const ownerCard =
+    options.liveContextEnabled !== false && !options.liveContextFixture
+      ? options.hindsight?.ownerCard
+      : undefined;
+  void ownerCard?.refresh().catch((error: unknown) => options.onError?.(error));
   const ownerBriefingBuilder = new LiveContextBriefingBuilder({
+    ownerCard,
     listRecentEpisodes: (opts) => callEpisodes.listRecent(opts),
     recallHindsight: async (query, opts) => {
       if (options.liveContextFixture) {
@@ -7030,6 +7037,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   const pendingBriefing =
                     options.liveContextEnabled !== false
                       ? ownerBriefingBuilder.prepareOwnerBriefing({
+                          personaId: persona.id,
                           sessionId,
                           timeZone: callDevice?.timeZone,
                           locale,
@@ -7038,7 +7046,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                         })
                       : undefined;
                   void pendingBriefing?.catch(() => {});
-                  const ownerInstructionsBase = `${persona.raw.live}${rules}\n\n${contracts.openAiLiveCallRules}${desktopRules ? `\n\n${contracts.openAiLiveDesktopRules}` : ""}\n\n${contracts.spokenFarewellRule}\n\n${localDeviceContext(service.conversationDeviceContext(sessionId, undefined, callDevice), surroundings, locale)}`;
+                  const ownerInstructionsBase = `${ledger.privateLivePrompt(persona)}${rules}\n\n${contracts.openAiLiveCallRules}${desktopRules ? `\n\n${contracts.openAiLiveDesktopRules}` : ""}\n\n${contracts.spokenFarewellRule}\n\n${localDeviceContext(service.conversationDeviceContext(sessionId, undefined, callDevice), surroundings, locale)}`;
                   // Priority order: Active tasks and newest Recent dialogue MUST precede long
                   // background Owner briefing so recent turns are never evicted by a large dossier.
                   const activationSections: Record<string, string | undefined> = {};
@@ -7089,11 +7097,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                         locale,
                       );
                     }
-                    if (currentBriefing?.instructionsBlock?.trim()) {
-                      activationSections["Owner briefing"] = currentBriefing.instructionsBlock;
+                    if (currentBriefing?.ambientBlock) {
+                      activationSections["Owner briefing"] = currentBriefing.ambientBlock;
                     }
 
                     return {
+                      ownerProfile: currentBriefing?.ownerProfile,
                       currentBriefing: { sections: activationSections },
                       coveredAreas: effectiveOwnerBriefingCovers,
                       allowCleanStartupCapture:
@@ -7138,7 +7147,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                         onStored: (id: string) =>
                           recordCheckpoint(sessionId, id, connection, warmRevision, 0),
                       }),
-                    deferredPersonaInstructions: persona.raw.live + rules,
+                    deferredPersonaInstructions: ledger.privateLivePrompt(persona) + rules,
                     sessionChannel: "standard",
                     ...(settings.desired.realtime.speech_eagerness
                       ? { speechEagerness: settings.desired.realtime.speech_eagerness }
@@ -7572,6 +7581,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 resolvedSessionChannel !== "phone_call" &&
                 options.liveContextEnabled !== false
                   ? await ownerBriefingBuilder.prepareOwnerBriefing({
+                      personaId: persona.id,
                       sessionId,
                       timeZone: callDevice?.timeZone,
                       locale: personaLanguage(persona),
@@ -7795,7 +7805,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                       language: built.locale,
                     };
                   }
-                  const ownerInstructionsBase = `${persona.raw.live}${rules}\n\n${contracts.openAiLiveCallRules}${desktopAccess?.mode(effectiveToolContext) ? `\n\n${contracts.openAiLiveDesktopRules}` : ""}\n\n${contracts.spokenFarewellRule}\n\n${localDeviceContext(service.conversationDeviceContext(sessionId, undefined, callDevice), surroundings, locale)}`;
+                  const ownerInstructionsBase = `${ledger.privateLivePrompt(persona)}${rules}\n\n${contracts.openAiLiveCallRules}${desktopAccess?.mode(effectiveToolContext) ? `\n\n${contracts.openAiLiveDesktopRules}` : ""}\n\n${contracts.spokenFarewellRule}\n\n${localDeviceContext(service.conversationDeviceContext(sessionId, undefined, callDevice), surroundings, locale)}`;
                   return {
                     effectiveLiveInstructions: isOwnerSession
                       ? effectiveOwnerBriefingBlock
@@ -10103,6 +10113,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     gateway.setOwnerBriefingCoverage?.(call, []);
     const locale = sessionLocale(call.voiceSessionId);
     const briefing = await ownerBriefingBuilder.prepareOwnerBriefing({
+      personaId: ledger.personaSnapshot(call.voiceSessionId).id,
       sessionId: call.voiceSessionId,
       timeZone: connection.callDevice?.timeZone,
       locale,

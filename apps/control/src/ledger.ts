@@ -1318,6 +1318,17 @@ export class Ledger {
           PRAGMA user_version = 71;
         `);
       });
+    if (version < 72)
+      this.transaction(() => {
+        this.database.exec(`
+          CREATE TABLE IF NOT EXISTS hindsight_owner_card (
+            singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+            scope TEXT NOT NULL,
+            entries TEXT NOT NULL CHECK (json_valid(entries))
+          ) STRICT;
+          PRAGMA user_version = 72;
+        `);
+      });
   }
 
   /** A request held until T3 Code answers waits as `queued`, outside the one-task slot. */
@@ -1682,6 +1693,22 @@ export class Ledger {
   }
   personaPackage(id: string): PersonaSnapshot {
     return this.#personas.get(id);
+  }
+
+  // Update only the legacy naming line at call time. Keep the saved voice and contract intact.
+  privateLivePrompt(persona: PersonaSnapshot, source: "raw" | "effective" = "raw"): string {
+    const saved = persona[source].live;
+    if (
+      (persona.id === "sky" && persona.revision < 16) ||
+      (persona.id === "marta" && persona.revision < 8)
+    ) {
+      const identity = this.personaPackage(persona.id).raw.live.split("\n", 1)[0]!;
+      return saved.replace(
+        /^(?:You are Kate\. The user's name is Bex\.|Eres Marta\. La usuaria se llama Bex\.)[^\n]*/u,
+        () => identity,
+      );
+    }
+    return saved;
   }
 
   personaSnapshot(sessionId: string): PersonaSnapshot {

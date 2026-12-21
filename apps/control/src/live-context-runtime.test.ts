@@ -89,6 +89,7 @@ describe("GPT-Live owner context integration", () => {
       liveContextFixture: {
         nowIso: "2026-12-19T08:45:00.000Z",
         timeZone: "Europe/Madrid",
+        ownerCard: [{ authority: "source_reported", text: "Repairs vintage telescopes" }],
         personalReferenceText: "## Profile\n- Bex builds Overseer and works at Brave.",
         nowMdText: "## Needs review\n- Check auth fallback PR",
         learnedProcedures: ["release-vesper"],
@@ -129,6 +130,12 @@ describe("GPT-Live owner context integration", () => {
         owner: "desktop",
         callDevice: { kind: "desktop", name: "Svartal", timeZone: "Europe/Madrid" },
       });
+      const snapshot = ledger.personaSnapshot("sess-1");
+      snapshot.raw.live =
+        "You are Kate. The user's name is Bex. Use her name sparingly.\n\nKeep my saved voice.";
+      ledger.database
+        .query("UPDATE session_persona_snapshots SET snapshot_json = ? WHERE session_id = ?")
+        .run(JSON.stringify({ ...snapshot, revision: 15 }), "sess-1");
       const res1 = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -139,6 +146,9 @@ describe("GPT-Live owner context integration", () => {
         "Local date and time when this context was prepared:",
       );
       expect(createdCalls[0]!.instructions).not.toContain("Europe/Madrid");
+      expect(createdCalls[0]!.instructions).toContain("Rebecca Clair");
+      expect(createdCalls[0]!.instructions).toContain("Keep my saved voice.");
+      expect(createdCalls[0]!.instructions).toContain("Repairs vintage telescopes");
       expect(createdCalls[0]!.instructions).toContain("Bex builds Overseer");
       expect(createdCalls[0]!.instructions).toContain("cursed plans");
       expect(createdCalls[0]!.instructions).toContain("Auth middleware cleanup");
@@ -253,6 +263,7 @@ describe("GPT-Live owner context integration", () => {
         }),
       });
       expect(resExt.status).toBe(200);
+      expect(createdCalls[2]!.instructions).not.toContain("Repairs vintage telescopes");
       expect(createdCalls[2]!.instructions).not.toContain("overseer_owner_briefing");
       expect(createdCalls[2]!.instructions).not.toContain("legacy retry shim");
       expect(createdCalls[2]!.instructions).not.toContain(rule);

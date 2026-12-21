@@ -264,6 +264,52 @@ describe("control service", () => {
     }
   });
 
+  geminiTest("resumed Gemini sessions update only the saved owner naming line", async () => {
+    for (const [id, revision, line] of [
+      ["sky", 15, "You are Kate. The user's name is Bex."],
+      ["marta", 7, "Eres Marta. La usuaria se llama Bex."],
+    ] as const) {
+      const ledger = t3Ledger();
+      const sessionId = `saved-${id}`;
+      startBoundSession(ledger, sessionId, "gemini", "desktop", sessionBinding(sessionId));
+      const snapshot = ledger.personaPackage(id);
+      const saved = {
+        ...snapshot,
+        revision,
+        effective: { ...snapshot.effective, live: line + "\nSaved contract" },
+      };
+      ledger.database
+        .query("UPDATE session_persona_snapshots SET snapshot_json = ? WHERE session_id = ?")
+        .run(JSON.stringify(saved), sessionId);
+      const service = createControlService({
+        ledger,
+        authenticate: () => true,
+        geminiEnabled: true,
+      });
+      const inbox = await SocketInbox.open(`ws://127.0.0.1:${service.port}/v1/control`);
+      try {
+        inbox.socket.send(
+          JSON.stringify({
+            type: "resume",
+            sessionId,
+            provider: "gemini",
+            owner: "desktop",
+            afterSequence: 0,
+          }),
+        );
+        const session = await inbox.next("session");
+        expect(session.livePersona.systemInstruction).toStartWith(
+          snapshot.raw.live.split("\n")[0] + "\nSaved contract",
+        );
+        expect(ledger.personaSnapshot(sessionId).effective.live).toBe(saved.effective.live);
+      } finally {
+        inbox.socket.close();
+        await service.close();
+        ledger.close();
+      }
+    }
+  });
+
   geminiTest("a phone channel rejects private Gemini standing instruction refreshes", async () => {
     const service = createControlService({ authenticate: () => true, geminiEnabled: true });
     const inbox = await SocketInbox.open("ws://127.0.0.1:" + service.port + "/v1/control");
@@ -542,7 +588,7 @@ describe("control service", () => {
         }),
         expect.objectContaining({
           id: "marta",
-          revision: 7,
+          revision: 8,
           language: "es-ES",
           voices: [
             { id: "senda", label: "Senda", outputGainDb: 3.5 },
@@ -579,7 +625,7 @@ describe("control service", () => {
         }),
         expect.objectContaining({
           id: "sky",
-          revision: 15,
+          revision: 16,
           voices: kateVoices,
         }),
       ]);
@@ -2539,7 +2585,7 @@ describe("control service", () => {
           owner: scenario.owner,
           threadGeneration: 1,
           contextEpoch: 1,
-          persona: { id: "sky", revision: 15, displayName: "Kate" },
+          persona: { id: "sky", revision: 16, displayName: "Kate" },
         });
         if (scenario.provider === "gemini") {
           const instructions = session.livePersona.systemInstruction;
