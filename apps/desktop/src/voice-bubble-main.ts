@@ -287,6 +287,7 @@ export function installVoiceBubble(options: {
     presentation = {
       activity: parsed.activity,
       text: parsed.text,
+      working: parsed.working,
       audio: parsed.audio,
       analysisMode: Boolean(parsed.analysisMode),
     };

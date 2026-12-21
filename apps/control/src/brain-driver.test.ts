@@ -1905,12 +1905,22 @@ describe("brain driver", () => {
             "voice-1",
             connectionEpoch,
             "read-note",
-            `call:${obsidianReadNoteToolName} ${JSON.stringify({ path: notePath })}`,
+            `call:${obsidianReadNoteToolName} ${JSON.stringify({ path: notePath, overseer_activity: "Reading the itinerary in Obsidian" })}`,
           ),
         ),
       );
       await until(() => outcomes(ledger, "voice-1").length === 1);
 
+      await until(() => messages.some((m) => m.event?.type === "TaskCompleted"));
+      const steps = messages
+        .filter((m) => m.event?.type === "TaskProgress")
+        .map((m) => m.event.payload);
+      expect(steps.map((step) => step.activity)).toEqual([
+        "Reading the itinerary in Obsidian",
+        null,
+      ]);
+      expect(steps[0].itemId).toBe(steps[1].itemId);
+      expect(JSON.stringify(steps)).not.toContain(notePath);
       expect(fixture.requests[0]!.tools).toContain(obsidianReadNoteToolName);
       const nonce = /untrusted_data_([0-9a-f]{32})/.exec(
         fixture.requests[0]!.instructions.join("\n"),

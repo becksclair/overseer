@@ -1,4 +1,4 @@
-import type { EventEnvelope } from "@overseer/protocol";
+import { voiceWorkStatusLabel, type VoiceWorkStatus, type EventEnvelope } from "@overseer/protocol";
 import { activeSubagent, type ChatTimelineRow } from "./chat/model";
 
 /**
@@ -44,11 +44,15 @@ export function createHeldTasks() {
 /** The same persisted event produces the same rows during live delivery and replay. */
 export function createChatProjection() {
   let activeTaskId: string | undefined;
+  const captions = new Map<string, string>();
   const replies = new Map<string, string[]>();
   const activeChildren = new Map<string, Map<string, ChatTimelineRow>>();
   function finishTask(taskId?: string): ChatTimelineRow[] {
     if (!taskId) return [];
-    if (activeTaskId === taskId) activeTaskId = undefined;
+    if (activeTaskId === taskId) {
+      activeTaskId = undefined;
+      captions.clear();
+    }
     replies.delete(taskId);
     const children = activeChildren.get(taskId);
     activeChildren.delete(taskId);
@@ -58,7 +62,11 @@ export function createChatProjection() {
   }
 
   function rows(event: EventEnvelope): ChatTimelineRow[] {
-    activeTaskId = operatorTask(event) ?? activeTaskId;
+    const started = operatorTask(event);
+    if (started && started !== activeTaskId) {
+      captions.clear();
+      activeTaskId = started;
+    }
     const key = { id: event.eventId, taskId: event.taskId, createdAt: event.createdAt };
     const activity = (text: string): ChatTimelineRow => ({ ...key, role: "activity", text });
     switch (event.type) {
@@ -105,6 +113,12 @@ export function createChatProjection() {
         ];
       }
       case "TaskProgress": {
+        const { itemId, activity: caption } = event.payload;
+        if (itemId && event.taskId && event.taskId === activeTaskId) {
+          if (caption === null) captions.delete(itemId);
+          else if (caption) captions.set(itemId, caption);
+        }
+        if (caption === null) return [];
         const child = event.payload.subagent;
         if (child && event.taskId) {
           const row = {
@@ -158,10 +172,53 @@ export function createChatProjection() {
   }
   return {
     rows,
+    caption(taskId?: string) {
+      return taskId && activeTaskId === taskId ? [...captions.values()].at(-1) : undefined;
+    },
     clear() {
+      captions.clear();
       activeTaskId = undefined;
       replies.clear();
       activeChildren.clear();
+    },
+  };
+}
+
+/** The task stream carries captions. Voice delivery can also report a question or outcome. */
+export function mountWorkStatus(
+  element: HTMLElement,
+  onChange?: (text: string, busy: boolean) => void,
+) {
+  let status: VoiceWorkStatus | undefined;
+  let task: string | undefined;
+  let label: string | undefined;
+
+  function render() {
+    const current = !task || status?.taskId === task ? status : undefined;
+    const pending = current?.kind === "accepted" || current?.kind === "progress";
+    const busy = !!label && (!current || pending);
+    const text = busy ? label! : pending ? "" : voiceWorkStatusLabel(current);
+    if (element.textContent === text && element.classList.contains("work-wave") === busy) return;
+    element.hidden = !text;
+    element.classList.toggle("work-wave", busy);
+    const span = document.createElement("span");
+    span.textContent = text;
+    element.replaceChildren(span);
+    onChange?.(text, busy);
+  }
+  return {
+    onStatus(next: VoiceWorkStatus | undefined) {
+      status = next;
+      render();
+    },
+    setTask(id: string | undefined, next: string | undefined) {
+      task = id;
+      label = next;
+      render();
+    },
+    clear() {
+      task = label = status = undefined;
+      render();
     },
   };
 }

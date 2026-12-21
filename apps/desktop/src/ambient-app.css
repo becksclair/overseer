@@ -397,21 +397,6 @@ select {
   font-weight: 600;
   letter-spacing: -0.02em;
 }
-.work-status {
-  display: inline-flex;
-  align-items: center;
-  min-height: 1.9rem;
-  margin: 0.15rem 0 0;
-  border: 1px solid var(--overseer-resume-glass-border);
-  border-radius: 999px;
-  padding: 0.3rem 0.7rem;
-  color: var(--t3-foreground-secondary);
-  background: var(--overseer-resume-glass-bg);
-  backdrop-filter: blur(18px) saturate(155%);
-  box-shadow: var(--overseer-resume-glass-shadow);
-  font-size: 0.78rem;
-  font-weight: 550;
-}
 .work-status[hidden] {
   display: none;
 }

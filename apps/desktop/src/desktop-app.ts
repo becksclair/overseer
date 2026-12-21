@@ -5,7 +5,7 @@ import {
   apparitionFallback,
 } from "@overseer/protocol";
 import { mountChatPreferences, mountChatTimeline, type ChatTimelineRow } from "@overseer/ui/chat";
-import { createChatProjection, createHeldTasks } from "@overseer/ui/chat-events";
+import { createChatProjection, createHeldTasks, mountWorkStatus } from "@overseer/ui/chat-events";
 import "@fontsource-variable/inter";
 import "./desktop-app.css";
 import "./ambient-app.css";
@@ -49,7 +49,6 @@ import {
   SpokenFarewell,
   withOperatorOption,
   voiceCallEndedControlMessageSchema,
-  voiceWorkStatusLabel,
   clearVoiceNativeState,
   consumeVoiceNativeConfirmation,
   emptyVoiceNativeState,
@@ -235,7 +234,9 @@ const analysisModeForget = element<HTMLButtonElement>("#analysis-mode-forget");
 const analysisModeLive = element<HTMLElement>("#analysis-mode-live");
 const analysisCompanionRoot = element<HTMLElement>("#analysis-companion-root");
 const activityLabel = element<HTMLElement>("#activity-label");
-const workStatusLabel = element<HTMLElement>("#work-status");
+const workStatus = mountWorkStatus(element<HTMLElement>("#work-status"), (text, busy) => {
+  void bubbleClient.setWork(text, busy).catch(reportBubblePresentationError);
+});
 const timeline = element<HTMLElement>("#timeline");
 const taskForm = element<HTMLFormElement>("#task-form");
 const taskInput = element<HTMLTextAreaElement>("#task-input");
@@ -758,11 +759,7 @@ const lateOutcomeClient = createLateOutcomeClient({
 const deliveryController = createOwningClientDeliveryController({
   identity: () => identity,
   send: sendDeliveryControl,
-  onStatus: (status) => {
-    workStatusLabel.textContent = voiceWorkStatusLabel(status);
-    workStatusLabel.hidden = status === undefined;
-    void bubbleClient.setText(workStatusLabel.textContent).catch(reportBubblePresentationError);
-  },
+  onStatus: workStatus.onStatus,
   // The daemon keeps the voice model aware of long-running work; nothing to say from here.
   onProgress: () => {},
   onContextSnapshot: () => "acknowledge",
@@ -809,8 +806,7 @@ async function exitVoiceBubble(): Promise<void> {
 
 function clearWorkStatus() {
   deliveryController.reset();
-  workStatusLabel.textContent = voiceWorkStatusLabel(undefined);
-  workStatusLabel.hidden = true;
+  workStatus.clear();
   void bubbleClient.resetText().catch(reportBubblePresentationError);
 }
 
@@ -2468,7 +2464,12 @@ function updateComposerAvailability() {
   const canCompose = !activeTaskId && !deleting;
   const btwQuestion = parseBtwCommand(taskInput.value);
   const canBtw = btwQuestion !== null && !deleting;
-  chatTimeline.setThinking(!!activeTaskId && !!identity && !pendingApproval && !pendingQuestion);
+  const thinking =
+    !!activeTaskId && !!identity && !pendingApproval && !pendingQuestion
+      ? (chatProjection.caption(activeTaskId) ?? "Thinking")
+      : undefined;
+  chatTimeline.setThinking(thinking);
+  workStatus.setTask(activeTaskId, running ? thinking : undefined);
   chatMic.setAttribute("aria-pressed", String(running));
   chatMic.setAttribute("aria-label", running ? "End voice call" : "Start voice call");
   chatMic.title = chatMic.getAttribute("aria-label")!;

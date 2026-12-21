@@ -8,6 +8,7 @@ interface BubbleApi {
     epoch: number;
     activity: VoiceOrbActivity;
     text: string;
+    working?: boolean;
     audio: VoiceOrbAudioBands;
     analysisMode?: boolean;
   }): Promise<{ available: boolean; reason?: string }>;
@@ -16,6 +17,7 @@ interface BubbleApi {
 interface BubblePresentation {
   activity: VoiceOrbActivity;
   text: string;
+  working?: boolean;
   audio: VoiceOrbAudioBands;
   analysisMode: boolean;
 }
@@ -30,6 +32,7 @@ export function createVoiceBubbleClient(options: {
   let active = false;
   let activity: VoiceOrbActivity = "idle";
   let text = "Listening…";
+  let work: string | undefined;
   let audio: VoiceOrbAudioBands = { low: 0, mid: 0, high: 0, overall: 0 };
   let analysisMode = false;
   const publisher = createBoundedLatestPublisher<BubblePresentation>({
@@ -45,7 +48,9 @@ export function createVoiceBubbleClient(options: {
   });
 
   const publish = () =>
-    active ? publisher.request({ activity, text, audio, analysisMode }) : Promise.resolve();
+    active
+      ? publisher.request({ activity, text: work ?? text, working: !!work, audio, analysisMode })
+      : Promise.resolve();
 
   return {
     async enter() {
@@ -90,6 +95,11 @@ export function createVoiceBubbleClient(options: {
       activity = next;
       return publish();
     },
+    setWork(next: string, busy: boolean) {
+      work = busy ? next : undefined;
+      if (!busy && next) text = next;
+      return publish();
+    },
     setText(next: string) {
       text = next;
       return publish();
@@ -99,6 +109,7 @@ export function createVoiceBubbleClient(options: {
       return publish();
     },
     resetText(next = "Listening…") {
+      work = undefined;
       text = next;
       return publish();
     },

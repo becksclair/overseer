@@ -372,18 +372,6 @@ h2 {
   font-weight: 600;
   letter-spacing: -0.02em;
 }
-.work-status {
-  min-height: 1.8rem;
-  margin: 0;
-  border: 1px solid var(--overseer-resume-glass-border);
-  border-radius: 999px;
-  padding: 0.25rem 0.65rem;
-  color: var(--t3-foreground-secondary);
-  background: var(--overseer-resume-glass-bg);
-  backdrop-filter: blur(18px) saturate(155%);
-  box-shadow: var(--overseer-resume-glass-shadow);
-  font-size: 0.75rem;
-}
 #screen-chip:not([hidden]) {
   position: fixed;
   z-index: 55;

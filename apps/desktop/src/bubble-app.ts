@@ -57,10 +57,19 @@ window.overseerBubble.onPresentation((presentation) => {
   const needsRegions = presentation.active && !active;
   active = presentation.active;
   const nextLayout = presentation.compact ? "compact" : "default";
-  const layoutChanged = document.documentElement.dataset.layout !== nextLayout;
+  const standby = presentation.activity === "standby";
+  const working = !!presentation.working && !standby;
+  const layoutChanged =
+    document.documentElement.dataset.layout !== nextLayout ||
+    text.classList.contains("work-wave") !== working;
   document.documentElement.dataset.layout = nextLayout;
-  text.textContent =
-    presentation.activity === "standby" ? "Standby" : presentation.text || "Listening…";
+  if (layoutChanged) {
+    text.classList.toggle("work-wave", working);
+    text.parentElement!.dataset.bubbleHitRegion = String(!working);
+    snapButton.parentElement!.dataset.bubbleHitRegion = String(working);
+  }
+  const label = standby ? "Standby" : presentation.text || "Listening…";
+  if (text.textContent !== label) text.textContent = label;
   const showAnalysis = Boolean(presentation.analysisMode);
   orb.setAudioBands(presentation.audio);
   orb.setState({
