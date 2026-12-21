@@ -1754,7 +1754,7 @@ async function startDaemon(
       pluginMcpPool,
       {
         unread:
-          process.env.OVERSEER_WHATSAPP_UNREAD === "1" &&
+          process.env.OVERSEER_WHATSAPP_UNREAD !== "0" &&
           !process.env.OVERSEER_SELFTEST_LIVE_CONTEXT_FIXTURE,
         weather: process.env.OVERSEER_WEATHER_SUMMARY === "1",
       },

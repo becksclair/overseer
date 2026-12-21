@@ -204,9 +204,7 @@ function fixture() {
 
 if (import.meta.main) {
   const lab = fixture();
-  process.env.OVERSEER_OPERATOR_DRIVER = "brain";
   process.env.OVERSEER_BRAIN_MODEL = FIREWORKS_BRAIN_MODEL;
-  delete process.env.OVERSEER_BACKGROUND_INSTANCE;
   try {
     const { report: result, evidence } = await placeCall(
       [
@@ -215,6 +213,9 @@ if (import.meta.main) {
         "sky",
         "--voice",
         "female",
+        // Leave time for the silent DM and the reply before Live enters standby.
+        "--quiet-ms",
+        "1250",
         "--no-live-context",
         ...(process.argv.includes("--no-build") ? ["--no-build"] : []),
       ],
@@ -246,7 +247,7 @@ if (import.meta.main) {
         if (/compost|glass studio/i.test(before)) throw new Error("Unexpected disclosure");
         await lab.push("aside");
         await until("quiet DM", 20000, async () => /1 unread/.test(await badge()) || undefined);
-        await Bun.sleep(4500);
+        await Bun.sleep(3500);
         await lab.push("reply");
         await lab.push("retry");
         await until(
@@ -256,6 +257,12 @@ if (import.meta.main) {
         );
         const reply = await until("unprompted answer", 45000, async () => {
           const words = (await speech()).slice(before.length);
+          if (
+            await page.evaluate<boolean>(
+              'window.overseerSyntheticMic.trace.findLast(e=>e.type==="session.paused"||e.type==="session.resumed")?.type==="session.paused"',
+            )
+          )
+            throw new Error("Live entered standby before announcing the reply");
           return /Thursday/i.test(words) && /glass studio/i.test(words) ? words : undefined;
         });
         report.whatsappReply = reply;
@@ -285,7 +292,7 @@ if (import.meta.main) {
           cards.some((card) => !card.includes("Reply")) ||
           !cards.some((c) => c.includes("radiator")) ||
           /radiator|cat\b/i.test((await speech()).slice(before.length)) ||
-          !cards.some((c) => c.includes("Thursday")) ||
+          !cards.some((c) => c.includes("Thursday") && c.includes("High")) ||
           !cards.some((c) => c.includes("lift")) ||
           /compost/i.test(cards.join("") + (await speech()))
         )

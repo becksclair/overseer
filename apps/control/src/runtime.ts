@@ -10422,6 +10422,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     }
   }
 
+  function whatsappAvailable() {
+    return !options.whatsappEnabled || options.whatsappEnabled() === true;
+  }
+
   async function whatsappActivity(
     data: Record<string, unknown>,
     timestamp: string,
@@ -10431,7 +10435,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     eventName = "whatsapp.chat_activity",
     subscribedAt?: string,
   ) {
-    if (!options.whatsappRead || closing || options.whatsappEnabled?.() === false) return;
+    if (!options.whatsappRead || closing || !whatsappAvailable()) return;
     const calls = [...openAiConnections].filter(
       ([session, conn]) =>
         conn.state === "ready" &&
@@ -10450,7 +10454,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             ledger,
             calls.length ? whatsappSends : undefined,
           );
-    if (closing || signal.aborted || !current() || options.whatsappEnabled?.() === false) return;
+    if (closing || signal.aborted || !current() || !whatsappAvailable()) return;
     const pending = unseenWhatsApp(ledger, updates);
     if (!pending.length) return;
     const plans = await Promise.all(
@@ -10507,7 +10511,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       }),
     );
     signal.throwIfAborted();
-    if (closing || !current() || options.whatsappEnabled?.() === false) return;
+    if (closing || !current() || !whatsappAvailable()) return;
     const fresh = pending.filter((u) =>
       recordWhatsApp(ledger, u, !!u.failed || plans.some((plan) => plan?.announce.has(u.key))),
     );
@@ -10531,9 +10535,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     connection: OpenAiConnection,
     surroundings: CallSurroundings,
   ) {
-    const enabled = options.whatsappEnabled?.();
-    if (enabled === false) return;
-    const read = options.whatsappEnabled && !enabled ? undefined : options.whatsappRead;
+    if (!whatsappAvailable()) return;
+    const read = options.whatsappRead;
     if (
       !options.backgroundReads?.unread ||
       isPhoneCallSessionId(sessionId) ||
@@ -10572,7 +10575,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       (!result.completed && !result.brief) ||
       !current() ||
       !stillOwner() ||
-      (read && options.whatsappEnabled?.() === false)
+      (read && !whatsappAvailable())
     )
       return;
     if (!result.brief) {

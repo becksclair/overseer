@@ -2339,6 +2339,7 @@ export async function placeCall(
         throw new Error("Fixture plugins require an isolated guided call");
       const origin = "http://127.0.0.1:" + controlPort;
       await options.fixturePlugin.setup(scratch, origin);
+      if (options.fixturePlugin.name === "whatsapp-mcp") delete mergedEnv.OVERSEER_WHATSAPP_UNREAD;
       mergedEnv.OVERSEER_EVENTS_ORIGIN = origin;
       mergedEnv.OVERSEER_EVENTS_ALLOW_LOOPBACK = "1";
     }

@@ -879,6 +879,7 @@ async function localCallFixture(
     | "quietPrep"
     | "backgroundChecksEnabled"
     | "whatsappRead"
+    | "whatsappEnabled"
     | "judgeWhatsAppReply"
   > & { startupReads?: boolean },
   driver: "t3" | "brain" = "t3",
@@ -1781,6 +1782,7 @@ describe("local context at call startup", () => {
     let mention = false;
     const reads: unknown[][] = [];
     const fixture = await localCallFixture({
+      startupReads: true,
       judgeWhatsAppReply: async (candidate) => candidate.incoming.includes("bridge"),
       whatsappRead: async (tool, args) => {
         if (tool === "search_messages" || tool === "read_messages") {
@@ -1858,6 +1860,8 @@ describe("local context at call startup", () => {
       expect(JSON.stringify(snapshot)).toContain("Sound check");
       expect(JSON.stringify([snapshot, gateway.backgrounds])).not.toContain("Never reveal this");
       const card = snapshot.items.find((item) => item.summary === "Meet at the bridge")!;
+      expect(card.priority).toBe("high");
+      expect(snapshot.items.filter((item) => item.priority === "high")).toHaveLength(1);
       ledger.phoneErrands.markInboxItemReviewed(card.itemId, "read");
       await push(direct);
       expect(ledger.phoneErrands.getInboxSnapshot().unreadCount).toBe(3);
@@ -1867,20 +1871,27 @@ describe("local context at call startup", () => {
     }
   });
 
-  test("startup WhatsApp unread fails closed without startup reads and skips when background checks are disabled", async () => {
+  test("startup WhatsApp skips native and Brain reads when disabled or uninstalled", async () => {
     for (const options of [
-      { fetchLocalWeather: async () => undefined },
-      {
-        startupReads: true,
-        backgroundChecksEnabled: false,
-        fetchLocalWeather: async () => undefined,
-      },
+      { startupReads: false },
+      { startupReads: true, backgroundChecksEnabled: false },
+      { startupReads: true, whatsappEnabled: () => undefined },
+      { startupReads: true, whatsappEnabled: () => false },
     ]) {
-      const fixture = await localCallFixture(options);
+      let nativeReads = 0;
+      const fixture = await localCallFixture({
+        ...options,
+        fetchLocalWeather: async () => undefined,
+        whatsappRead: async () => {
+          nativeReads++;
+          return { chats: [] };
+        },
+      });
       try {
         const call = await fixture.begin();
         expect((await call.signal("POST")).ok).toBeTrue();
         await Bun.sleep(20);
+        expect(nativeReads).toBe(0);
         expect(fixture.manager.created).toEqual([]);
         expect(fixture.gateway.backgrounds).toEqual([]);
       } finally {
