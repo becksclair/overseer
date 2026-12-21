@@ -993,7 +993,8 @@ export function extractSpeakerAttributedOutcome(
   // Rule 3: Rich classification.
   const classification: PhoneErrandOutcomeClassification =
     ((): PhoneErrandOutcomeClassification => {
-      if ((!connected && turns.length === 0) || turns.length === 0 || isVoicemail) {
+      if (turns.length === 0) return connected ? "failed" : "unanswered";
+      if (isVoicemail) {
         return "unanswered";
       }
       if (
@@ -1170,6 +1171,10 @@ export function extractSpeakerAttributedOutcome(
     priceFact
   ) {
     notesParts.push(groupPriceNotes(context.goal, priceFact.value, perPerson, minimum, notice));
+  } else if (classification === "failed") {
+    notesParts.push(
+      "The call connected, but there was no usable transcript to confirm the result.",
+    );
   } else if (classification === "unanswered") {
     notesParts.push(
       isVoicemail

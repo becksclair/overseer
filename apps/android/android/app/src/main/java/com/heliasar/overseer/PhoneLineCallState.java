@@ -167,11 +167,28 @@ final class PhoneLineCallState {
         private PhoneLineNativeAudioCapability.Status nativeAudio;
         private long connectTimeMillis;
         private String disconnectCauseLabel;
-        private long sequence = 0L;
+        private long sequence;
         private long timestampMs;
 
         Tracker(long initialTimestampMs) {
+            this(initialTimestampMs, 0L);
+        }
+
+        Tracker(long initialTimestampMs, long generation) {
+            // The daemon compares sequences across Android process lifetimes. Keep the low
+            // 30 bits for updates within a process and the result exact in JavaScript.
+            this.sequence = generation << 30;
             this.timestampMs = initialTimestampMs;
+        }
+
+        // A stale upload still gets HTTP 200 with the daemon's retained device state.
+        // Recover from lost preferences using the current state, never the rejected payload.
+        synchronized Snapshot recoverRejectedUpload(long submitted, JSONObject response) {
+            JSONObject retained = response.optJSONObject("callState");
+            long accepted = retained == null ? -1 : retained.optLong("sequence", -1);
+            if (submitted < 0 || accepted <= submitted || sequence > accepted) return null;
+            sequence = accepted + 1;
+            return snapshot();
         }
 
         synchronized Snapshot snapshot() {

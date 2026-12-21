@@ -191,6 +191,7 @@ final class PhoneLineDaemonTransport {
         if (!SecureCredentialPlugin.hasStoredEnrollment(appContext)) return;
         String key = snapshot.protocolContentKey();
         synchronized (stateUploadLock) {
+            if (pendingStateUpload != null && pendingStateUpload.sequence() > snapshot.sequence()) return;
             if (!force && key.equals(lastUploadedContentKey) && pendingStateUpload == null) {
                 return;
             }
@@ -203,6 +204,12 @@ final class PhoneLineDaemonTransport {
             stateUploadInFlight = true;
         }
         stateHttpExecutor.execute(this::drainStateUploads);
+    }
+
+    static PhoneLineCallState.Snapshot snapshotForRetry(
+        PhoneLineCallState.Snapshot failed, PhoneLineCallState.Snapshot pending
+    ) {
+        return pending == null || pending.sequence() < failed.sequence() ? failed : pending;
     }
 
     private void drainStateUploads() {
@@ -230,9 +237,7 @@ final class PhoneLineDaemonTransport {
                     stateUploadInFlight = false;
                     if (!terminal && isRunning()) {
                         // Preserve latest unsent snapshot so a transient error never leaves the daemon stale.
-                        if (pendingStateUpload == null) {
-                            pendingStateUpload = next;
-                        }
+                        pendingStateUpload = snapshotForRetry(next, pendingStateUpload);
                         int attempt = stateUploadRetryAttempt++;
                         long delayMs = Math.min(INITIAL_RECONNECT_MS << Math.min(attempt, 4), MAX_RECONNECT_MS);
                         if (stateUploadRetryFuture != null) {
@@ -265,7 +270,7 @@ final class PhoneLineDaemonTransport {
 
     JSONObject postCallStateSync(JSONObject body) throws Exception {
         SecureCredentialPlugin.DeviceConfig config = SecureCredentialPlugin.config(appContext);
-        return SecureCredentialPlugin.executeRequest(
+        JSONObject response = SecureCredentialPlugin.executeRequest(
             Clients.HTTP,
             config,
             "/v1/phone-line/call-state",
@@ -273,6 +278,11 @@ final class PhoneLineDaemonTransport {
             body,
             MAX_DAEMON_RESPONSE_BYTES
         );
+        PhoneLineCallState.Snapshot current = controller.recoverRejectedUpload(
+            body.optLong("sequence", -1), response
+        );
+        if (current != null) queueCallStateUpload(current, true);
+        return response;
     }
 
     JSONObject postCommandAckSync(JSONObject body) throws Exception {

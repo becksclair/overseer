@@ -375,6 +375,15 @@ describe("extractSpeakerAttributedOutcome", () => {
     expect(outcome.acceptedTermsSummary).not.toContain("45 euros");
   });
 
+  test("connected with no usable transcript does not trigger an unanswered retry", () => {
+    const result = extractSpeakerAttributedOutcome([], true, baseContext);
+    expect(result.classification).toBe("failed");
+    expect(result.errandState).toBe("failed");
+    expect(result.notes).toContain("connected");
+    expect(result.notes).toContain("transcript");
+    expect(result.learnedMemory).toBeUndefined();
+  });
+
   test("Rule 3: classifies pending_callback with parsed callback window and expected deadline", () => {
     const esEvents = [
       turn(
