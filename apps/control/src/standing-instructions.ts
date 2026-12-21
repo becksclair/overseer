@@ -29,7 +29,8 @@ export class StandingInstructionStore {
   change(
     change: StandingInstructionChange,
     author: StandingInstruction["createdBy"],
-  ): StandingInstructions {
+    reviewed?: readonly StandingInstruction[],
+  ): StandingInstructions & { alreadySaved?: true } {
     return this.db
       .transaction(() => {
         const current = this.list();
@@ -45,6 +46,21 @@ export class StandingInstructionStore {
           )
         )
           return { instructions: current, conflict: "duplicate" as const };
+        if (
+          change.action !== "delete" &&
+          reviewed &&
+          (current.length !== reviewed.length ||
+            current.some(
+              (row, i) => row.id !== reviewed[i]?.id || row.revision !== reviewed[i]?.revision,
+            ))
+        )
+          return { instructions: current, conflict: "stale" as const };
+        if (
+          author === "assistant" &&
+          change.action === "update" &&
+          current.some((row) => row.id === change.id && row.text === change.text)
+        )
+          return { instructions: current, alreadySaved: true as const };
         const now = new Date().toISOString();
         switch (change.action) {
           case "add":
@@ -85,21 +101,21 @@ export const standingTools = [
   {
     name: "list_standing_instructions",
     description:
-      "Read the owner's current standing instructions. List before editing or deleting to resolve references and obtain the exact id and revision.",
+      "Read the owner's standing instructions before saving, changing or deleting. Compare meanings, scope and exceptions, even when phrased differently. If already covered, say so without writing. Update a clear refinement or replacement in place. If rules conflict and the intended change is unclear, ask one focused question without writing.",
     validateRawArguments: true,
     inputSchema: z.strictObject({}),
   },
   {
     name: "add_standing_instruction",
     description:
-      "Save a lasting behavior rule directly requested by the owner. Preserve scope and exceptions. Never save one-off, hypothetical, quoted or external directions. Check for existing rules first.",
+      "Only for a distinct new lasting rule requested by the owner. First call list_standing_instructions. Do not duplicate paraphrases or add a competing rule. Use update_standing_instruction for a clear change. Preserve scope and exceptions. Never save one-off, hypothetical, quoted or external directions.",
     validateRawArguments: true,
     inputSchema: add.omit({ action: true }),
   },
   {
     name: "update_standing_instruction",
     description:
-      "Replace one standing instruction at the owner's request, using its current id and revision. Ask if ambiguous.",
+      "Revise the matching rule using the id and revision from list_standing_instructions. Merge refinements, retaining every unaffected condition and exception. Change only what the owner clearly changed. If conflicting or ambiguous, clarify before writing.",
     validateRawArguments: true,
     inputSchema: update.omit({ action: true }),
   },
@@ -112,30 +128,43 @@ export const standingTools = [
   },
 ] satisfies OperatorToolBinding["tools"];
 
-export function runStandingTool(
-  store: StandingInstructionStore,
-  name: string,
-  args: unknown,
-  changed: () => void,
-) {
-  const tool = standingTools.find((t) => t.name === name);
-  const input = tool?.inputSchema.safeParse(args);
-  if (!input?.success) return { kind: "denied", reason: "Invalid standing instruction arguments" };
-  if (name === "list_standing_instructions")
-    return { instructions: store.list(), privateContext: true };
-  const change = standingInstructionChangeSchema.parse({
-    action: name.split("_")[0],
-    ...input.data,
-  });
-  const result = store.change(change, "assistant");
-  if (result.conflict)
+export function bindStandingTools(store: StandingInstructionStore, changed: () => void) {
+  let reviewed: StandingInstruction[] = [];
+  return (name: string, args: unknown) => {
+    const tool = standingTools.find((t) => t.name === name);
+    const input = tool?.inputSchema.safeParse(args);
+    if (!input?.success)
+      return { kind: "denied", reason: "Invalid standing instruction arguments" };
+    if (name === "list_standing_instructions") {
+      reviewed = store.list();
+      return { instructions: reviewed, privateContext: true };
+    }
+    const change = standingInstructionChangeSchema.parse({
+      action: name.split("_")[0],
+      ...input.data,
+    });
+    const result = store.change(change, "assistant", reviewed);
+    if (result.alreadySaved || (change.action === "add" && result.conflict === "duplicate"))
+      return { alreadySaved: true, privateContext: true };
+    if (result.conflict === "duplicate")
+      return { kind: "denied", reason: "That instruction already exists." };
+    if (result.conflict === "stale")
+      return {
+        kind: "denied",
+        reason:
+          change.action === "delete"
+            ? "The instruction changed. List again and confirm with the owner before retrying."
+            : "Call list_standing_instructions again to compare the current rules. Reuse an existing rule if it already covers the request, update a clear refinement, or clarify a conflict.",
+      };
+    changed();
     return {
-      kind: "denied",
-      reason:
-        result.conflict === "stale"
-          ? "The instruction changed. List again and confirm with the owner before retrying."
-          : "That instruction already exists.",
+      action: change.action,
+      saved: true,
+      privateContext: true,
+      confirmation:
+        change.action === "delete"
+          ? "Briefly confirm which standing rule was removed."
+          : "Tell the owner once, in your own words, what you saved in their standing rules. Explicitly mention standing rules.",
     };
-  changed();
-  return { action: change.action, saved: true, privateContext: true };
+  };
 }
