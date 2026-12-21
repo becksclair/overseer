@@ -512,6 +512,8 @@ def run(args):
                         inject_wav_microphone(args.device, args.wav_microphone, samples)
                     else:
                         audio.inject(samples)
+                    if args.wait_for_result:
+                        (folder / "speech-injected").touch()
                     audio.wait(
                         lambda baseline=baseline, before_turn=before_turn: (
                             audio.loud_seconds - baseline >= 0.15

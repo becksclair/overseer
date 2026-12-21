@@ -70,7 +70,13 @@ function sameRect(a: Rect, b: Rect) {
   return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
 }
 
-export function readSnapshot(file: unknown, beat: string, title: string, titles: string[]) {
+export function readSnapshot(
+  file: unknown,
+  beat: string,
+  title: string,
+  titles: string[],
+  allowInitialOverlap = false,
+) {
   const snapshot = file as { at: number; data: Node[] };
   check(Array.isArray(snapshot?.data), `${beat}.json needs device snapshot data`);
   const nodes = snapshot.data.filter((node) => node.bundleId === phoneApp);
@@ -100,11 +106,13 @@ export function readSnapshot(file: unknown, beat: string, title: string, titles:
     right: Math.max(...nodes.map(({ rect }) => rect.x + rect.width)),
     bottom: Math.max(...nodes.map(({ rect }) => rect.y + rect.height)),
   };
+  const overlapsDirections =
+    panel.right > direction.x &&
+    panel.left < direction.x + direction.width &&
+    panel.bottom > direction.y &&
+    panel.top < direction.y + direction.height;
   check(
-    panel.right <= direction.x ||
-      panel.left >= direction.x + direction.width ||
-      panel.bottom <= direction.y ||
-      panel.top >= direction.y + direction.height,
+    !overlapsDirections || (beat === "show" && allowInitialOverlap),
     `${beat}: scene panel covers Directions`,
   );
 
@@ -123,7 +131,7 @@ export function readSnapshot(file: unknown, beat: string, title: string, titles:
       ),
     `${beat}: expected three distinct clickable tiles in the same row`,
   );
-  return { at: snapshot.at, direction, handle: handles[0]!.rect, tiles };
+  return { at: snapshot.at, overlapsDirections, direction, handle: handles[0]!.rect, tiles };
 }
 
 export function checkAndroidApparitionEvidence(files: Record<string, unknown>) {

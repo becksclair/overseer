@@ -1,3 +1,5 @@
+import { Database } from "bun:sqlite";
+import { checkSharedTap, madridReceipts, madridTurn } from "./android-apparition-madrid.ts";
 import { expect, test } from "bun:test";
 import {
   apparitionLines,
@@ -45,6 +47,7 @@ function fixture(
   options: {
     edit?: (observation: ApparitionObservation, beat: ApparitionBeat) => void;
     blockedReply?: string;
+    retryFinalAt?: number;
     authenticatedRead?: (current: ReturnType<typeof state>) => unknown;
   } = {},
 ) {
@@ -68,7 +71,14 @@ function fixture(
       if (text === apparitionLines.tv && !available)
         assistant = options.blockedReply ?? "I couldn't put those on the TV. It's offline.";
       if (text === apparitionLines.touch) assistant = items[0]!.title;
-      return { caller: text, assistant, startedAt: Date.now(), endedAt: Date.now() };
+      const callerFinalAt = text === apparitionLines.retry ? options.retryFinalAt : undefined;
+      return {
+        caller: text,
+        assistant,
+        startedAt: callerFinalAt ? callerFinalAt - 5 : Date.now(),
+        endedAt: Date.now(),
+        callerFinalAt,
+      };
     },
     async readScene() {
       return options.authenticatedRead ? options.authenticatedRead(latest) : latest;
@@ -257,6 +267,7 @@ function desktopTvFixture(
   options: {
     change?: (evidence: LabEvidence, beat: string) => void;
     blockedReply?: string;
+    retryFinalAt?: number;
     failDisable?: boolean;
     failRestore?: boolean;
     failSource?: string;
@@ -566,4 +577,139 @@ test("rejects stale source evidence, covered Directions and ungrounded restauran
     await expect(journey.run()).rejects.toThrow(error);
     expect(journey.utterances).not.toContain(apparitionLines.left);
   }
+});
+
+test("Madrid TV rejections need a clear failure without a success claim", async () => {
+  const { checkFailureReply } = await import("./voice-apparition-scenario.ts");
+  expect(() =>
+    checkFailureReply("No he podido mandarlas a la tele porque no hay una señal activa."),
+  ).not.toThrow();
+  expect(() =>
+    checkFailureReply("La tele lo ha rechazado porque no tiene ninguna reproducción activa."),
+  ).not.toThrow();
+  expect(() => checkFailureReply("La tele no lo ha rechazado.")).toThrow();
+  expect(() => checkFailureReply("Ya están en la tele, no hay problema.")).toThrow();
+  expect(() =>
+    checkFailureReply("No he podido enviarlas. La otra opción es pantalla completa."),
+  ).toThrow("fallback");
+});
+
+test("Madrid reads only successful place receipts and one shown scene in this call", () => {
+  using db = new Database(":memory:");
+  db.exec(
+    "CREATE TABLE brain_transcript_entries (sequence INTEGER PRIMARY KEY, voice_session_id TEXT, kind TEXT, payload TEXT)",
+  );
+  const add = (session: string, message: unknown) =>
+    db.run(
+      "INSERT INTO brain_transcript_entries(voice_session_id,kind,payload) VALUES(?, 'message', ?)",
+      [session, JSON.stringify({ message })],
+    );
+  const show = (session: string, sceneId: string) =>
+    add(session, {
+      role: "assistant",
+      content: [
+        { type: "toolCall", name: "apparition_host", arguments: { command: "show", id: sceneId } },
+      ],
+    });
+  const data = {
+    source: "OpenStreetMap via Photon",
+    results: [{ ...items[0], distanceM: 101 }],
+    observedAt: 1000,
+  };
+  const result = {
+    role: "toolResult",
+    toolName: "nearby_places",
+    toolCallId: "lookup",
+    content: [
+      {
+        type: "text",
+        text:
+          '<untrusted_data_token source="nearby_places">' +
+          JSON.stringify(data) +
+          "</untrusted_data_token>",
+      },
+    ],
+  };
+  show("old", wrongId);
+  add("old", result);
+  add("call", { ...result, isError: true });
+  show("call", id);
+  add("call", result);
+  expect(madridReceipts(db, "call")).toEqual({
+    id,
+    places: [{ ...items[0]!, distanceM: 101, at: 1000, lookupId: "lookup" }],
+  });
+  show("call", wrongId);
+  expect(() => madridReceipts(db, "call")).toThrow("one phone scene");
+});
+
+test("post-share tap requires a new matching TV draw and no duplicate retry", async () => {
+  let final!: ApparitionObservation;
+  await fixture("retry", {
+    edit(observation, beat) {
+      if (beat === "retry") final = structuredClone(observation);
+    },
+  }).run();
+  const prior = structuredClone(final.source);
+  const since = Date.now();
+  const changed = { revision: prior.revision + 1, selected: "right" };
+  Object.assign(final.source, changed);
+  const update = {
+    ...final.tvAttempts[1]!,
+    ...changed,
+    targetId: "fixture-tv",
+    attemptId: "update",
+    startedAt: since,
+  };
+  final.tvAttempts.push(update);
+  const assert = () => checkSharedTap(prior, "right", since, final);
+  expect(assert).toThrow("redraw");
+  final.tvDraws.push({
+    ...final.tvDraws[0]!,
+    ...changed,
+    hostId: "fixture-tv",
+    at: since,
+    attemptId: "update",
+    receiptId: "draw2",
+  });
+  expect(assert).not.toThrow();
+  final.tvAttempts.push(update);
+  expect(assert).toThrow("redraw");
+});
+
+test("an automatic TV replay during TTS startup cannot count as a caller retry", async () => {
+  const at = Date.now();
+  const journey = fixture("retry", {
+    retryFinalAt: at,
+    edit(obs, beat) {
+      if (beat === "retry") {
+        obs.tvAttempts[1]!.startedAt = at - 1;
+        obs.tvDraws[0]!.at = at;
+      }
+    },
+  });
+  await expect(journey.run()).rejects.toThrow("Expected one new TV attempt");
+});
+
+test("Madrid collects split speech after the operator result and excludes preambles", () => {
+  const session_id = crypto.randomUUID();
+  const event = (event_type: string, text: string) => ({
+    event_type,
+    text,
+    source: "openai",
+    session_id,
+    created_at: "2026-01-01T00:00:00Z",
+  });
+  const rows = [
+    event("UserTurnFinal", "elige"),
+    event("TaskAccepted", ""),
+    event("AssistantTurnFinal", "espera"),
+  ];
+  expect(madridTurn(rows, session_id, "elige")).toBeUndefined();
+  rows.push(
+    event("TaskCompleted", ""),
+    event("AssistantTurnFinal", "A"),
+    event("AssistantTurnFinal", "B"),
+  );
+  expect(madridTurn(rows, session_id, "elige")?.assistant).toBe("A B");
 });

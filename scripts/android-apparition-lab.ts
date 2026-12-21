@@ -89,6 +89,7 @@ try {
   try {
     if (forwarded) await adb("reverse", "--remove", port);
     using db = new Database(run.database, { readonly: true });
+    db.exec("PRAGMA busy_timeout=2000");
     const usage = labUsage(db);
     console.log("Final usage", usage);
     const events = db

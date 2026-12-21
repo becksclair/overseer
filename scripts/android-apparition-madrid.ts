@@ -13,11 +13,11 @@ import {
 import { until } from "./voice-selftest.ts";
 
 const lines = {
-  show: "Hola Marta, por favor, busca tres restaurantes cerca de la Puerta del Sol en Madrid. Muéstrame los tres restaurantes con tarjetas sobre el mapa en este móvil.",
+  show: "Por favor busca tres restaurantes cerca de la Puerta del Sol en Madrid y muéstrame los tres restaurantes con tarjetas sobre el mapa en este móvil.",
   move: "A ver, mueve las tarjetas para que pueda pulsar cómo llegar.",
   left: "Por favor, selecciona la tarjeta de la izquierda.",
   touch: "A ver, ¿qué restaurante acabo de tocar?",
-  tv: "Por favor, pon estas mismas tres tarjetas en la tele del salón durante tres minutos y deja el móvil de mando.",
+  tv: "Por favor, pon estas mismas tres tarjetas en la tele del salón y deja el móvil de mando.",
   retry: "Ahora, vuelve a intentarlo en la tele del salón.",
 };
 const device = "emulator-5554";
@@ -81,6 +81,51 @@ export function madridReceipts(db: Database, session: string) {
   }
   check(scenes.size === 1, "Expected one phone scene UUID from the current call");
   return { id: [...scenes][0]!, places };
+}
+
+type MadridEvent = {
+  session_id: string;
+  created_at: string;
+  event_type: string;
+  source: string;
+  text: string;
+};
+export function madridTurn(rows: MadridEvent[], sessionId: string, text: string) {
+  check(
+    rows.every((e) => e.session_id === sessionId),
+    "Unexpected second call",
+  );
+  const user = rows.findLastIndex((e) => e.event_type === "UserTurnFinal");
+  if (user < 0) return;
+  const caller = rows
+    .filter((e) => e.event_type === "UserTurnFinal")
+    .map((e) => e.text)
+    .join(" ");
+  if (
+    text === lines.show &&
+    !["restaurante", "sol", "madrid", "mapa"].every((term) => caller.toLowerCase().includes(term))
+  )
+    return;
+  const accepted = rows.findLastIndex((e) => e.event_type === "TaskAccepted");
+  const complete = rows.findLastIndex((e) =>
+    ["TaskCompleted", "TaskFailed", "TaskCancelled"].includes(e.event_type),
+  );
+  if (accepted > complete) return;
+  const answer = rows
+    .slice(Math.max(user, complete) + 1)
+    .filter((e) => e.event_type === "AssistantTurnFinal" && e.source === "openai");
+  if (answer.length) {
+    if (text === lines.retry)
+      check(
+        /\b(?:intentarlo|int[eé]ntalo|reintenta|probar)\b/i.test(rows[user]!.text),
+        "No explicit retry in the caller transcript",
+      );
+    return {
+      caller,
+      callerFinalAt: Date.parse(rows[user]!.created_at),
+      assistant: answer.map((e) => e.text).join(" "),
+    };
+  }
 }
 
 export async function runMadrid(
@@ -160,11 +205,8 @@ export async function runMadrid(
       ? page.find((n) => n.label === "Directions")?.rect
       : undefined;
   });
-  const events = db.query<
-    { session_id: string; event_type: string; source: string; text: string },
-    [number]
-  >(
-    "SELECT session_id,event_type,json_extract(envelope_json,'$.source') AS source,json_extract(envelope_json,'$.payload.text') AS text FROM session_events WHERE sequence>? ORDER BY sequence",
+  const events = db.query<MadridEvent, [number]>(
+    "SELECT session_id,created_at,event_type,json_extract(envelope_json,'$.source') AS source,json_extract(envelope_json,'$.payload.text') AS text FROM session_events WHERE sequence>? ORDER BY sequence",
   );
   let audio: ReturnType<typeof Bun.spawn> | undefined;
   let index = 0;
@@ -209,6 +251,7 @@ export async function runMadrid(
     started = true;
     await ui(...gesture);
     const sessionId = await until("one session", 20000, () => events.all(0)[0]?.session_id);
+    let showReply = "";
     let phoneDelivery: string | undefined;
     const observations: ApparitionObservation[] = [];
     let nextSelection: string | undefined;
@@ -219,36 +262,18 @@ export async function runMadrid(
           .query<{ seq: number }, []>("SELECT coalesce(max(sequence),0) seq FROM session_events")
           .get()!.seq;
         if (text !== lines.show) await startAudio(text);
-        const turn = await until("final spoken reply", 70000, () => {
+        const turnSoFar = () => madridTurn(events.all(seq), sessionId, text);
+        await until("final spoken reply", 70000, async () => {
           signal.throwIfAborted();
           check(audio?.exitCode === null, "Speech injection ended early");
-          const rows = events.all(seq);
-          check(
-            rows.every((e) => e.session_id === sessionId),
-            "Unexpected second call",
-          );
-          const user = rows.findIndex((e) => e.event_type === "UserTurnFinal");
-          if (user < 0) return;
-          if (index === 1) {
-            const heard = rows[user]!.text.toLowerCase();
-            check(
-              ["restaurante", "sol", "madrid", "mapa"].every((term) => heard.includes(term)),
-              "Caller ASR missed the Madrid restaurant or map request",
-            );
-          }
-          const accepted = rows.findLastIndex((e) => e.event_type === "TaskAccepted");
-          const complete = rows.findLastIndex((e) =>
-            ["TaskCompleted", "TaskFailed", "TaskCancelled"].includes(e.event_type),
-          );
-          if (accepted > complete) return;
-          const answer = rows
-            .slice(Math.max(user, complete) + 1)
-            .filter((e) => e.event_type === "AssistantTurnFinal" && e.source === "openai");
-          if (answer.length)
-            return { caller: rows[user]!.text, assistant: answer.map((e) => e.text).join(" ") };
+          if (!(await Bun.file(join(folder, String(index), "speech-injected")).exists())) return;
+          return turnSoFar();
         });
         await Bun.write(join(folder, String(index), "result-ready"), "");
         check((await audio!.exited) === 0, "No audible response");
+        const turn = turnSoFar();
+        check(turn, "Incomplete caller or assistant response after audio settled");
+        if (text === lines.show) showReply = turn.assistant;
         console.log("Settled", index, turn);
         return { ...turn, startedAt, endedAt: Date.now() };
       },
@@ -271,6 +296,16 @@ export async function runMadrid(
             (d) => d.status === "rendered" && d.renderedRevision === data.revision,
           );
           if (delivery) return { data, delivery };
+        }).catch(async (error) => {
+          const snapshot = (await nodes())
+            .filter((n) => n.bundleId === app || n.bundleId === receiver)
+            .map(({ label, rect, bundleId }) => ({ label, rect, bundleId }));
+          await save(beat + "-unconfirmed", {
+            at: Date.now(),
+            snapshot,
+            inspection: await read("inspect", id),
+          });
+          throw error;
         });
         nextSelection = undefined;
         const state = apparitionStateSchema.parse(inspection.data);
@@ -278,6 +313,11 @@ export async function runMadrid(
           "scene" in state && state.id === id && state.scene.layout === "row",
           "Unexpected phone layout",
         );
+        if (beat === "show") {
+          const titles = state.scene.items.map((i) => i.title);
+          await save("spoken-choices", { reply: showReply, titles });
+          console.log("Review spoken choices against", titles);
+        }
         const data = (await nodes())
           .filter(
             (n) => n.bundleId === receiver || (n.bundleId === maps && n.label === "Directions"),
@@ -297,7 +337,9 @@ export async function runMadrid(
           beat,
           state.title,
           state.scene.items.map((i) => i.title),
+          beat === "show",
         );
+        if (beat === "show") report.initialOverlap = view.overlapsDirections;
         check(
           JSON.stringify(view.direction) === JSON.stringify(directions),
           "Map viewport changed",
@@ -311,10 +353,14 @@ export async function runMadrid(
           return Object.assign({ id: item.id }, tile.rect);
         });
         const evidence =
-          beat === "sharedTap"
+          beat === "sharedTap" || beat === "retry"
             ? await until("TV selection redraw", 8000, async () => {
                 signal.throwIfAborted();
                 const latest = await fixture.read();
+                await save(beat + "-tv", {
+                  tvAttempts: latest.tvAttempts.filter((a) => a.id === id),
+                  tvDraws: latest.tvDraws.filter((d) => d.id === id),
+                });
                 return latest.tvDraws.some(
                   (d) => d.id === id && d.revision === state.revision && d.at >= since,
                 )
@@ -408,7 +454,10 @@ export async function runMadrid(
     checkSharedTap(source, other.id, since, after);
     report.sharedTap = after;
   } finally {
-    if (audio?.exitCode === null) audio.kill();
+    if (audio?.exitCode === null) {
+      audio.kill();
+      await audio.exited;
+    }
     await save("madrid", report);
     if (started) {
       const page = await nodes();
