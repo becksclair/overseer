@@ -87,6 +87,7 @@ export type PublicWebSearchBackend = (
 export type PublicWebVerifyOptions = {
   /** Direct owner requests can follow links, page through text and read PDF menus. */
   ownerResearch?: boolean;
+  voiceRequest?: boolean;
   /** Injectable HTTP fetch for deterministic tests (defaults to pinned-IP stateless transport). */
   fetch?: typeof globalThis.fetch;
   /** Injectable DNS resolver for deterministic SSRF/rebinding tests. */
@@ -1458,6 +1459,10 @@ export function createPublicWebVerifyBinding(
   const owner = options.ownerResearch === true;
   const maxResponseBytes =
     options.maxResponseBytes ?? (owner ? 4 * 1024 * 1024 : PUBLIC_WEB_MAX_RESPONSE_BYTES);
+  const voiceAnswer =
+    owner && options.voiceRequest
+      ? " Live call. Give just the requested fact or a single recommendation with a reason. Keep any essential qualification brief."
+      : "";
   const fetchSchema = owner ? ownerFetchSchema : publicWebFetchInputSchema;
   type WebPage = {
     text: string;
@@ -1495,6 +1500,7 @@ export function createPublicWebVerifyBinding(
   }
 
   let lookupsUsed = 0;
+  let searching = false;
 
   async function executeIsolatedRequest(
     url: URL,
@@ -1795,7 +1801,8 @@ export function createPublicWebVerifyBinding(
       {
         name: PUBLIC_WEB_SEARCH_TOOL_NAME,
         description: owner
-          ? "Search the public web directly for current facts, restaurants, menus and prices. Use the public name and locality from recent dialogue. Open the official source with public_web_fetch. Never send private context, personal data or secrets."
+          ? "Search the public web for current facts. Reuse relevant results already in this conversation for follow-ups unless a refresh is needed. Use the latest corrected public name and locality. For a common business name with no locality in context, ask which town before searching. Start with ONE focused query, then open the official source with public_web_fetch. Search again only for missing information. On a service outage, report the failure and ask for a direct link. Never send private context, personal data or secrets." +
+            voiceAnswer
           : "Run a stateless, unprivileged public web search to verify public business info (opening hours, addresses, specs). Never pass personal data, phone numbers, emails, IDs, or passphrases.",
         inputSchema: publicWebSearchInputSchema,
         validateRawArguments: true as const,
@@ -1803,7 +1810,8 @@ export function createPublicWebVerifyBinding(
       {
         name: PUBLIC_WEB_FETCH_TOOL_NAME,
         description: owner
-          ? "Read a public HTTPS page or text PDF. Follow relevant links (including full menus) and use url with nextOffset as offset for more text. Verify exact dishes and prices. Recommend a couple of choices in your own words. Omit popularity claims and rankings. Keep voice answers brief. Never send private data."
+          ? "Read a public HTTPS page or text PDF. Follow the relevant official link to the menu. Use url with nextOffset as offset for more. Reuse a page you already read. Match the branch, item and price, preserving units and conditions. Omit rankings. Never guess ingredients or prices from an image or missing text. If unavailable, explain briefly and ask for a link or photo. Never send private data." +
+            voiceAnswer
           : "Fetch a public HTTPS webpage with zero cookies or authentication and return bounded plain text to verify public facts mid-call. Private networks, local hosts, and personal data in URLs are blocked.",
         inputSchema: fetchSchema,
         validateRawArguments: true as const,
@@ -1829,6 +1837,14 @@ export function createPublicWebVerifyBinding(
         return pageResult(input.url, page);
       }
 
+      const voiceSearch = owner && options.voiceRequest && name === PUBLIC_WEB_SEARCH_TOOL_NAME;
+      if (voiceSearch && searching) {
+        return {
+          kind: "denied",
+          reason:
+            "Skipped parallel search. Read the first results, then search again if still needed.",
+        };
+      }
       if (lookupsUsed >= maxLookups) {
         return {
           kind: "denied",
@@ -1844,6 +1860,7 @@ export function createPublicWebVerifyBinding(
           : timeoutMs,
         call.signal,
       );
+      if (voiceSearch) searching = true;
       try {
         if (name === PUBLIC_WEB_SEARCH_TOOL_NAME) {
           const parsed = publicWebSearchInputSchema.safeParse(rawArgs);
@@ -1935,6 +1952,7 @@ export function createPublicWebVerifyBinding(
           nextOffset: 0,
         });
       } finally {
+        if (voiceSearch) searching = false;
         cleanup();
       }
     },

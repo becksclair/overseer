@@ -1862,12 +1862,13 @@ describe("brain tools", () => {
     });
     const blocks = fixture.requests[0]!.userBlocks;
     expect(blocks[0]).toBe("Find their menu");
+    expect(blocks[1]).toContain("quick web lookup");
     expect(blocks[1]).toContain('source="transcript"');
     expect(blocks[1]).toContain('{"role":"user","text":"tail-only"}');
     expect(captures(transcripts)).toEqual([{ role: "user", text: "Find their menu" }]);
     fixture.answer(() => "Another reply");
     await runPrompt(operator, "next", "Next");
-    expect(JSON.stringify(fixture.requests[1])).not.toContain("tail-only");
+    expect(JSON.stringify(fixture.requests[1])).not.toMatch(/tail-only|quick web lookup/u);
     expect(JSON.stringify(transcripts.commits)).not.toContain("tail-only");
   });
 

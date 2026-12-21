@@ -7142,17 +7142,26 @@ export class OpenAiLiveGateway {
     const kind = this.opts.workingNudges ?? "commentary";
     const delay = this.timing.workingNudgeMs[work.nudges];
     if (delay === undefined || kind === "off") return;
+    const lastSpeech = call.lastTranscriptAt;
     work.timer = setTimeout(() => {
       if (call.work !== work || call.closed || call.standby) return;
-      this.append(
-        call,
-        kind,
-        work.callId,
-        openAiPrompts(call.locale).stillWorking[
-          work.nudges % openAiPrompts(call.locale).stillWorking.length
-        ]!,
-      );
-      work.nudges += 1;
+      if (
+        call.lastTranscriptAt === lastSpeech &&
+        !call.open.user &&
+        !call.open.assistant &&
+        call.userSpeechStopped !== false &&
+        (call.outputPlayoutUntil ?? 0) <= Date.now()
+      ) {
+        this.append(
+          call,
+          kind,
+          work.callId,
+          openAiPrompts(call.locale).stillWorking[
+            work.nudges % openAiPrompts(call.locale).stillWorking.length
+          ]!,
+        );
+        work.nudges += 1;
+      }
       this.scheduleNudge(call, work);
     }, delay);
   }
