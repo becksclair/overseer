@@ -532,7 +532,7 @@ describe("control service", () => {
         }),
         expect.objectContaining({
           id: "marta",
-          revision: 5,
+          revision: 6,
           language: "es-ES",
           voices: [
             { id: "senda", label: "Senda", outputGainDb: 3.5 },
@@ -569,7 +569,7 @@ describe("control service", () => {
         }),
         expect.objectContaining({
           id: "sky",
-          revision: 13,
+          revision: 14,
           voices: [
             {
               id: "voice_6b268b111f54819186c1060a73ff5165",
@@ -2536,7 +2536,7 @@ describe("control service", () => {
           owner: scenario.owner,
           threadGeneration: 1,
           contextEpoch: 1,
-          persona: { id: "sky", revision: 13, displayName: "Kate" },
+          persona: { id: "sky", revision: 14, displayName: "Kate" },
         });
         if (scenario.provider === "gemini") {
           const instructions = session.livePersona.systemInstruction;

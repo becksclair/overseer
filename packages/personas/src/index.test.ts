@@ -48,6 +48,23 @@ function fixture(overrides: Record<string, unknown> = {}) {
 }
 
 describe("persona packages", () => {
+  test("bundled package hashes stay fixed for a given revision so installed ledgers can reopen", () => {
+    const released: Record<string, string> = {
+      "base:6": "c66a6694eda01dbf4456613b88334524220319e6d5948f0274eef58be66a61ae",
+      "kate-public:6": "3bc174986e643465def7a7c929b513de81d3a7e3c66136b8d33778d8c9ea5a4e",
+      "marta:6": "cc4f50ed500ba65f3906a0b48eec256ac8e9e9e6d77d3f342ff01c4d6f5a85d4",
+      "marta-public:7": "d178e0695ec516222c17d00a2b0501d063c1bfac303923a75f9789a03757d769",
+      "sky:14": "64eb0500050306fa279d54bc20d0541df122030795792cf40abfd36e0526a512",
+    };
+    for (const persona of loadBundledPersonas().all()) {
+      const key = `${persona.id}:${persona.revision}`;
+      expect(
+        persona.hashes.package,
+        `Bump the persona revision before recording a new package hash for ${key}`,
+      ).toBe(released[key]!);
+    }
+  });
+
   test("loads the selectable Base, Kate, Marta, and public phone packages with distinct hashes", () => {
     const registry = loadBundledPersonas();
     expect(
@@ -60,9 +77,9 @@ describe("persona packages", () => {
     ).toEqual([
       { id: "base", revision: 6 },
       { id: "kate-public", revision: 6, audience: "public" },
-      { id: "marta", revision: 5 },
+      { id: "marta", revision: 6 },
       { id: "marta-public", revision: 7, audience: "public" },
-      { id: "sky", revision: 13 },
+      { id: "sky", revision: 14 },
     ]);
     const base = registry.get("base");
     const marta = registry.get("marta");

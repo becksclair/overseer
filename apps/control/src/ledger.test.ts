@@ -4687,14 +4687,14 @@ describe("SQLite ledger", () => {
         language: "en",
         audience: "public",
       }),
-      expect.objectContaining({ id: "marta", revision: 5, language: "es-ES" }),
+      expect.objectContaining({ id: "marta", revision: 6, language: "es-ES" }),
       expect.objectContaining({
         id: "marta-public",
         revision: 7,
         language: "es-ES",
         audience: "public",
       }),
-      expect.objectContaining({ id: "sky", revision: 13 }),
+      expect.objectContaining({ id: "sky", revision: 14 }),
     ]);
     ledger.database.query("DELETE FROM sessions WHERE session_id = ?").run("legacy-persona");
     expect(
@@ -4704,6 +4704,46 @@ describe("SQLite ledger", () => {
     ).toBe(0);
     ledger.close();
   });
+
+  test.each([
+    ["14.1.1", "marta", 5, "e68ba536575620d1e9ab6346a74efad3ff509ee66d6993f5273ea4e258be2010"],
+    ["14.1.1", "sky", 13, "be2b5e2dec36ee95d7836b19bf4b4d2c513cd0497023199025f945ff5ad5fdf9"],
+    ["14.1.2", "marta", 5, "2aedd74c15b5239fa8cc6f5a0c7b0c2d4b0cd4f72797eafb8284402d65e5b451"],
+    ["14.1.2", "sky", 13, "b053dd1de1b099a8bb8d3c38998aaeba435f24cec1286ab425b4b777cbec6448"],
+  ] as const)(
+    "reopens a v%s ledger with %s voice history after the menu update",
+    (_version, id, revision, hash) => {
+      const path = databasePath();
+      const settings = { ...DEFAULT_VOICE_SETTINGS, persona_id: id };
+      const bundled = loadBundledPersonas();
+      const current = bundled.get(id);
+      const previous = { ...current, revision, hashes: { ...current.hashes, package: hash } };
+      const old = new PersonaRegistry(bundled.all().map((p) => (p.id === id ? previous : p)));
+      let ledger = t3Ledger(path, settings, old);
+      startBoundSession(
+        ledger,
+        "previous",
+        "openai",
+        "desktop",
+        operatorBinding("previous", "old"),
+        settings,
+      );
+      const snapshot = ledger.personaSnapshot("previous");
+      ledger.close();
+
+      ledger = new Ledger(path, settings, bundled);
+      ledger.retireLegacyOperators();
+      expect(ledger.operatorGeneration("previous")).toMatchObject({
+        driver: "brain",
+        threadGeneration: 2,
+      });
+      expect(ledger.personaSnapshot("previous")).toEqual(snapshot);
+      ledger.startSessionConnection("current", "openai", "desktop", settings);
+      expect(ledger.operatorGeneration("current")?.driver).toBe("brain");
+      expect(ledger.personaSnapshot("current").revision).toBeGreaterThan(revision);
+      ledger.close();
+    },
+  );
 
   test("fails startup when a persisted persona revision is reused with different content", () => {
     const path = databasePath();
