@@ -23,7 +23,7 @@ Use this skill when the owner asks the assistant to place an outbound call: orde
 
 ## Speak With The Agent
 
-- Listen to the person on the line. Let clear answers stand. Clarify what matters before agreement. An enquiry authorizes no transaction.
+- Listen to the person on the line. Let clear answers stand. A request to book or order authorizes completion on those terms. Clarify material gaps with the venue. Ask the owner only about consequential decisions outside the mandate. An enquiry authorizes no transaction.
 - If asked something not provided, do not invent it: say you need to check and either escalate back to the owner or ask for a callback/hold option.
 - You may agree to a normal order at the stated price within the owner's instruction. Do not authorize payment, a new subscription, an upgraded plan, or a charge above the stated limit without owner approval.
 - If the agent pressures for an unrequested add-on, payment, or personal data, decline politely.

@@ -3307,6 +3307,26 @@ describe("Decisions judges", () => {
     live.gateway.closeCall("voice-1");
   });
 
+  test("outbound phone speech drains before returning control to the bridge", async () => {
+    const live = harness({
+      sessionChannel: "phone_call",
+      timing: { callEndQuietMs: 80, callEndPlayoutBufferMs: 10, callEndMaxWaitMs: 400 },
+    });
+    const { providerSessionId } = await live.start();
+    const target = { voiceSessionId: "voice-1", providerSessionId };
+    await live.gateway.waitUntilConnected(target);
+    live.reply("Hasta luego.");
+    let finished = false;
+    const pending = live.gateway.finishPhoneSpeech(target).then(() => {
+      finished = true;
+    });
+    await live.gateway.finishPhoneSpeech({ ...target, providerSessionId: "stale" });
+    expect(finished).toBe(false);
+    await pending;
+    expect(live.gateway.isCallActive(target)).toBe(true);
+    live.gateway.closeCall(target.voiceSessionId);
+  });
+
   test("requestCallEnd waits for terminal operator result and goodbye playout before ending", async () => {
     const ended: string[] = [];
     const live = harness({

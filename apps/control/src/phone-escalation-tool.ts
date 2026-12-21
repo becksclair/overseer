@@ -150,6 +150,13 @@ export function bindOwnerEscalationTool(
             delivered,
             ...(delivery?.channel ? { channel: delivery.channel } : {}),
             status,
+            ...(delivery?.channel !== "standing_policy"
+              ? {
+                  decision: "pending",
+                  guidance:
+                    "The venue is on the line. Delivery is not approval. Never read the private question or calendar to them. Leave the offer unaccepted and end the call if there is no immediate owner decision.",
+                }
+              : {}),
             ...(note ? { note } : {}),
           },
         } as const;

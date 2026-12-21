@@ -1029,3 +1029,82 @@ test("currency from the requested dish cannot price a different dish", () => {
   }
   expect(price("Perdona, la de marisco son 24,50 por persona.")).toBe("24,50 euros por persona");
 });
+
+test("review grounds bookings and changed terms in the actual venue turn", () => {
+  const events = [
+    turn("AssistantTurnFinal", "Mesa para dos mañana a las ocho."),
+    turn("UserTurnFinal", "Queda en firme para mañana a las ocho."),
+  ];
+  const ctx = { ...baseContext, goal: "Reserva una mesa para dos mañana a las ocho." };
+  const booked = extractSpeakerAttributedOutcome(events, true, {
+    ...ctx,
+    review: { verdict: "agreed", evidence: 1 },
+  });
+  expect(booked.classification).toBe("confirmed");
+  expect(booked.notes).toContain("Queda en firme");
+  for (const evidence of [0, 5]) {
+    const invalid = extractSpeakerAttributedOutcome(events, true, {
+      ...ctx,
+      review: { verdict: "agreed", evidence },
+    });
+    expect(invalid.classification).toBe("uncertain");
+    expect(invalid.commitmentEvidence).toBe(true);
+  }
+  const changed = extractSpeakerAttributedOutcome(
+    [events[0]!, turn("UserTurnFinal", "Solo a las nueve con veinte euros de señal.")],
+    true,
+    { ...ctx, review: { verdict: "changed", evidence: 1 } },
+  );
+  expect(changed.classification).toBe("escalated");
+  expect(changed.commitmentEvidence).toBe(false);
+  expect(changed.notes).toContain("veinte euros de señal");
+  expect(changed.followupNeeded).toBe(true);
+});
+
+test("failed review preserves an explicit callback, decline and voicemail", () => {
+  for (const [line, classification] of [
+    ["Lo reviso y te llamamos en un par de horas.", "pending_callback"],
+    ["Lo siento, estamos cerrados hoy y sin disponibilidad.", "declined"],
+    ["Please leave a message after the tone.", "unanswered"],
+  ] as const) {
+    const result = extractSpeakerAttributedOutcome([turn("UserTurnFinal", line)], true, {
+      ...baseContext,
+      review: null,
+    });
+    expect(result.classification).toBe(classification);
+    expect(result.commitmentEvidence).toBe(false);
+    expect(result.notes).not.toContain("cannot be ruled out");
+  }
+});
+
+test("answers do not book, and agreement cannot supply a missing requested price", () => {
+  const result = extractSpeakerAttributedOutcome(
+    [turn("UserTurnFinal", "Hay sitio, pero las reservas se hacen por la web.")],
+    true,
+    { ...baseContext, goal: "Book a table for two", review: { verdict: "answered", evidence: 0 } },
+  );
+  expect(result.classification).not.toBe("confirmed");
+  const order = extractSpeakerAttributedOutcome(
+    [turn("UserTurnFinal", "Encargada, el precio te lo tiene que decir cocina.")],
+    true,
+    {
+      ...baseContext,
+      goal: "Encarga una paella y dime el precio",
+      review: { verdict: "agreed", evidence: 0 },
+    },
+  );
+  expect(order.classification).toBe("partial");
+  expect(order.openQuestion).toContain("price");
+  expect(order.commitmentEvidence).toBe(true);
+  const two = extractSpeakerAttributedOutcome(
+    [turn("UserTurnFinal", "Abrimos los domingos."), turn("UserTurnFinal", "Se admiten perros.")],
+    true,
+    {
+      ...baseContext,
+      goal: "Consulta si abren el domingo y admiten perros",
+      review: { verdict: "answered", evidence: 1 },
+    },
+  );
+  expect(two.notes).toContain("Abrimos los domingos");
+  expect(two.notes).toContain("Se admiten perros");
+});

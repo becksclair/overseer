@@ -67,6 +67,7 @@ export type BindPhoneCallToolsOptions = {
   isPhoneCallSession: PhoneCallPredicate;
   isCallActive: PhoneCallPredicate;
   adapter: PhoneCallControlAdapter;
+  finishSpeech?: () => Promise<void> | undefined;
   onEvent?: (event: PhoneCallToolEvent) => void;
   /** Only after an attempted bridge operation, never on invalid arguments or denied access. */
   onKeypadFailure?: () => string | undefined;
@@ -117,7 +118,7 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
     },
   ];
 
-  const invoke: OperatorToolBinding["invoke"] = async (name, rawArgs) => {
+  const invoke: OperatorToolBinding["invoke"] = async (name, rawArgs, call) => {
     if (name === endPhoneCallToolName) {
       const parsed = endPhoneCallArgsSchema.safeParse(rawArgs);
       if (!parsed.success) {
@@ -129,6 +130,16 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
         return denied("Invalid end_phone_call arguments.");
       }
       const { reason } = parsed.data;
+      // Wait outside the shared hangup promise so a manual hangup can preempt speech.
+      if (
+        !ended &&
+        !ending &&
+        !call.toolCallId.startsWith("owner-hangup:") &&
+        readPredicate(options.isCallActive)
+      ) {
+        const pending = options.finishSpeech?.();
+        if (pending) await pending;
+      }
       if (ended) {
         emit({ name: endPhoneCallToolName, outcome: "idempotent", reason });
         return { ok: true as const, ended: true as const, reason };

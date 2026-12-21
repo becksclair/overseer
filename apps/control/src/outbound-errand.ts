@@ -63,6 +63,7 @@ import type { PhoneLineControlBridge } from "./phone-line-control.ts";
 import type { PhoneLineSettingsRecord } from "./phone-line-settings.ts";
 import {
   extractSpeakerAttributedOutcome,
+  extractTranscriptTurns,
   isPriceEnquiry,
   confirmedInterval,
   jobTickets,
@@ -348,6 +349,7 @@ export type OutboundErrandWrapUpResult = {
 };
 
 export type OutboundErrandOrchestratorOptions = {
+  judgeErrand?: import("@overseer/provider-openai").ErrandJudge;
   getPhoneLineSettings: () => PhoneLineSettingsRecord;
   phoneLineControl?: Pick<
     PhoneLineControlBridge,
@@ -1181,8 +1183,8 @@ function buildFallbackConstraints(
       ...(isPriceEnquiry(options.goal) ? [] : [nameRule]),
       ...policyRules,
       "Nunca inventes preferencias, direcciones ni autorizaciones de pago no confirmadas.",
-      "Si el local pide una alternativa no autorizada, un recargo inesperado o un dato crítico que falta, usa `escalate_to_owner`.",
-      "Limítate a lo autorizado. Para una consulta, no facilites datos personales ni aceptes compromisos. Antes de comprometerte confirma las condiciones importantes.",
+      "Si el local pide una alternativa no autorizada, un recargo inesperado o un dato crítico que falta, usa `escalate_to_owner`. Si solo te confirman el envío de la consulta, queda pendiente. Deja libre al local sin comprometerte ni prometer otra llamada.",
+      "Una petición de reservar o encargar ya te autoriza a hacerlo en esas condiciones. Si os entendéis, basta con dar el sí, sin repetir lo que acaba de decirte ni pedirle permiso otra vez a la clienta. Usa solo el nombre de pila cuando baste. Si solo pregunta por disponibilidad o precio, no des sus datos ni aceptes nada.",
     ];
   }
   return [
@@ -1190,8 +1192,8 @@ function buildFallbackConstraints(
     ...(isPriceEnquiry(options.goal) ? [] : [nameRule]),
     ...policyRules,
     "Never invent unconfirmed preferences, addresses, or payment authorizations.",
-    "If the venue asks for an unapproved substitution, unexpected fee, or missing critical detail, call `escalate_to_owner`.",
-    "Stay within the authorized scope. For enquiries do not share personal details or make commitments. Confirm material terms before committing.",
+    "If the venue asks for an unapproved substitution, unexpected fee, or missing critical detail, call `escalate_to_owner`. If all you have is a delivery receipt, the decision is pending. Let the venue go without committing or promising a callback.",
+    "A request to book or order already authorizes that action on those terms. When terms are clear, a simple yes is enough. No need to recite them or ask the owner again. Use just the first name when sufficient. A request for availability or price alone authorizes no personal details or commitment.",
   ];
 }
 
@@ -1273,8 +1275,10 @@ function extractStructuredOutcomeFromTranscript(
   connected: boolean,
   observedAt: string,
   previousTerms: PhoneErrandRecord["acceptedTerms"],
+  review?: import("@overseer/provider-openai").ErrandReview | null,
 ): { outcome: OutboundCallOutcome; extraction: PhoneOutcomeExtraction } {
   const extraction = extractSpeakerAttributedOutcome(events, connected, {
+    review,
     errandId: active.errandId,
     venueName: active.brief.venueName,
     phoneNumber: active.phoneNumber,
@@ -1326,7 +1330,7 @@ function formatOwnerSummaryMessage(
   };
   const prefix = options?.isCallback ? "Callback update" : "Outbound call summary";
   const lines = [
-    `${prefix} — ${outcome.venueName} (${statusLabel[outcome.status]})`,
+    `${prefix} — ${outcome.venueName} (${outcome.classification === "uncertain" ? "Needs verification" : statusLabel[outcome.status]})`,
     `- Goal: ${outcome.goal}`,
     `- Number: ${outcome.phoneNumber}`,
   ];
@@ -4307,19 +4311,41 @@ export class OutboundErrandOrchestrator {
     try {
       const nowDate = this.#now();
       const nowIso = nowDate.toISOString();
-      const { outcome: rawOutcome, extraction } = extractStructuredOutcomeFromTranscript(
-        active,
-        events,
-        connected,
-        nowIso,
-        this.#store.getErrand(active.errandId)?.acceptedTerms,
-      );
       const scrubOpts = {
         extraSecrets: this.#options.extraSecrets,
         extraScrubber: this.#options.extraScrubber,
         asyncScrubber: this.#options.asyncScrubber,
       };
 
+      const pendingOutcome = this.#store.pendingOutcome(active.phoneSessionId);
+      const judge = this.#options.judgeErrand;
+      const transcript = extractTranscriptTurns(events, nowIso);
+      let review: import("@overseer/provider-openai").ErrandReview | null | undefined;
+      if (!pendingOutcome && judge && connected && transcript.length) {
+        // Use only this errand’s brief, scrubbed decision history and spoken exchange.
+        const turns = await Promise.all(
+          transcript.map(async ({ speaker, text }) => ({
+            speaker,
+            text: await scrubStrict(text, scrubOpts),
+          })),
+        );
+        review =
+          (await judge({
+            goal: active.brief.goal,
+            details: active.brief.orderOrDetails,
+            constraints: active.brief.fallbackConstraints,
+            ownerDecisions: this.#store.getErrand(active.errandId)?.brief?.ownerInstructions,
+            turns,
+          }).catch(() => undefined)) ?? null;
+      }
+      const { outcome: rawOutcome, extraction } = extractStructuredOutcomeFromTranscript(
+        active,
+        events,
+        connected,
+        nowIso,
+        this.#store.getErrand(active.errandId)?.acceptedTerms,
+        review,
+      );
       const scrubbedNotes = collapseWhitespace(await scrubStrict(rawOutcome.notes, scrubOpts));
       const scrubbedFollowupEntry = rawOutcome.followupEntry
         ? truncateChars(
@@ -4352,7 +4378,7 @@ export class OutboundErrandOrchestrator {
           ? await sanitizeMemoryForHindsightRetention(rawOutcome.learnedMemory, scrubOpts)
           : undefined;
 
-      const outcome: OutboundCallOutcome = this.#store.pendingOutcome(active.phoneSessionId) ?? {
+      const outcome: OutboundCallOutcome = pendingOutcome ?? {
         ...rawOutcome,
         ...(scrubbedConfirmationRef ? { confirmationReference: scrubbedConfirmationRef } : {}),
         ...(scrubbedEta ? { etaOrTime: scrubbedEta } : {}),

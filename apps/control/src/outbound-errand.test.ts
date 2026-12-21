@@ -1895,6 +1895,7 @@ describe("production escalation decision cards after call disconnect", () => {
     async (statusOnly) => {
       const control = new FakePhoneLineControl();
       const orchestrator = createOrchestrator({
+        judgeErrand: async () => ({ verdict: "changed", evidence: 0 }),
         getPhoneLineSettings: () => makeSettings(),
         phoneLineControl: control,
         researchSources: {},
@@ -1974,7 +1975,11 @@ describe("production escalation decision cards after call disconnect", () => {
         expect(
           await binding.invoke("pa_calendar_create_event", {}, { toolCallId: "status-only" }),
         ).toMatchObject({ kind: "denied" });
-      } else expect(followup!.brief.renderedPrompt).toContain("Yes, proceed");
+      } else {
+        expect(followup!.brief.renderedPrompt).toContain("Yes, proceed");
+        expect(followup!.checkStatusFirst).not.toBe(true);
+        expect(followup!.brief.goal).toBe("Book a table for two");
+      }
     },
   );
 });
@@ -5304,3 +5309,65 @@ test.each([true, false])(
     expect(retained).toEqual(excluded ? [] : [3]);
   },
 );
+
+test("review sees the live owner answer and is not billed again on delivery recovery", async () => {
+  let checks = 0;
+  let decisions: readonly string[] | undefined;
+  let fail = false;
+  const orchestrator = createOrchestrator({
+    getPhoneLineSettings: () => makeSettings(),
+    phoneLineControl: new FakePhoneLineControl(),
+    researchSources: {},
+    judgeErrand: async (input) => {
+      checks++;
+      decisions = input.ownerDecisions;
+      return { verdict: "agreed", evidence: 0 };
+    },
+    deliverOwnerChat: async () =>
+      makeChatDelivery(
+        fail
+          ? { delivered: false, persisted: false, liveClients: 0, pushSent: false }
+          : { sessionId: "owner-origin" },
+      ),
+  });
+  const dialed = await executeDialing(orchestrator, "owner-origin", {
+    goal: "Book a table for two at 20:00",
+    venueName: "Restaurante Sol",
+    phoneNumber: KEBAB_NUMBER,
+  });
+  const phoneSessionId = "review-once";
+  orchestrator.claimPendingOutboundCall({
+    phoneSessionId,
+    dialedNumber: KEBAB_NUMBER,
+    callDirection: "outbound",
+  });
+  await orchestrator.handleOwnerEscalation(
+    makeEscalation({
+      sessionId: phoneSessionId,
+      summary: "Only 21:30 is available",
+      question: "Book at 21:30?",
+    }),
+  );
+  const card = orchestrator.store.getPendingDecisionCardForErrand(dialed.errandId)!;
+  await orchestrator.answerDecisionCard({
+    cardId: card.cardId,
+    revision: card.revision,
+    singleUseNonce: card.singleUseNonce,
+    selectedOptionId: "yes",
+    clientRequestId: "approve-late",
+  });
+  const ended = {
+    phoneSessionId,
+    connected: true,
+    events: [transcriptEvent("UserTurnFinal", "Confirmed at 21:30.")],
+  };
+  fail = true;
+  await orchestrator.handlePhoneCallEnded(ended);
+  expect(decisions?.join(" ")).toContain("21:30");
+  expect(decisions?.join(" ")).toContain("Yes, proceed");
+  expect(orchestrator.store.pendingOutcome(phoneSessionId)).toBeDefined();
+  fail = false;
+  const replay = await orchestrator.handlePhoneCallEnded(ended);
+  expect(replay?.ownerChatPosted).toBe(true);
+  expect(checks).toBe(1);
+});

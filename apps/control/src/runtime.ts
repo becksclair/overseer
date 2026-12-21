@@ -753,6 +753,7 @@ export type OperatorRuntimeOptions = Omit<
       input: { voiceSessionId: string; providerSessionId: string },
       timeoutMs?: number,
     ): Promise<void>;
+    finishPhoneSpeech?(input: { voiceSessionId: string; providerSessionId: string }): Promise<void>;
     isCallActive?(input: { voiceSessionId: string; providerSessionId: string }): boolean;
     sendFunctionOutput(input: {
       voiceSessionId: string;
@@ -906,6 +907,7 @@ export type OperatorRuntimeOptions = Omit<
     }>;
   };
   judgeWhatsAppReply?: import("@overseer/provider-openai").WhatsAppReplyJudge;
+  judgeErrand?: import("@overseer/provider-openai").ErrandJudge;
   whatsappRead?: WhatsAppRead;
   whatsappEnabled?: () => boolean | undefined;
   backgroundChecksEnabled?: boolean;
@@ -2388,6 +2390,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           }) ??
             true),
         adapter: options.phoneCallControl,
+        finishSpeech: () =>
+          phoneCallMeta.get(sessionId)?.callDirection === "outbound"
+            ? options.openAiRealtime?.finishPhoneSpeech?.({
+                voiceSessionId: sessionId,
+                providerSessionId: connection.providerSessionId,
+              })
+            : undefined,
         onKeypadFailure() {
           const observation = connection.phoneObservation;
           if (
@@ -8900,6 +8909,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   outboundErrands =
     options.outboundErrands ??
     new OutboundErrandOrchestrator({
+      judgeErrand: options.judgeErrand,
       store: ledger.phoneErrands,
       getPhoneLineSettings: () => ledger.phoneLineSettings(),
       phoneLineControl: options.phoneLineControl ?? service.phoneLineControl,
