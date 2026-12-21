@@ -167,10 +167,17 @@ final class PhoneLineCallState {
         private PhoneLineNativeAudioCapability.Status nativeAudio;
         private long connectTimeMillis;
         private String disconnectCauseLabel;
-        private long sequence = 0L;
+        private long sequence;
         private long timestampMs;
 
         Tracker(long initialTimestampMs) {
+            this(initialTimestampMs, 0L);
+        }
+
+        Tracker(long initialTimestampMs, long generation) {
+            // The daemon compares sequences across Android process lifetimes. Keep the low
+            // 30 bits for updates within a process and the result exact in JavaScript.
+            this.sequence = generation << 30;
             this.timestampMs = initialTimestampMs;
         }
 

@@ -1645,6 +1645,22 @@ public class PhoneLineCallControlTest {
     // ---------------------------------------------------------------------
 
     @Test
+    public void restartedTrackerReportsRingingAboveThePreviousIdleEvenAfterClockRollback() throws Exception {
+        PhoneLineCallState.Tracker previous = new PhoneLineCallState.Tracker(2_000L, 1);
+        for (int i = 0; i < 19; i++) previous.clearToIdle(2_000L);
+        long oldIdle = previous.snapshot().toProtocolJson().getLong("sequence");
+
+        PhoneLineCallState.Tracker restarted = new PhoneLineCallState.Tracker(1_000L, 2);
+        long freshIdle = restarted.snapshot().toProtocolJson().getLong("sequence");
+        assertTrue(freshIdle > oldIdle);
+        PhoneLineCallState.Snapshot ring = restarted.updateFromInCall(
+            "call-1", PhoneLineCallState.TELECOM_STATE_RINGING, PhoneLineCallState.DIRECTION_INBOUND,
+            "+34960000001", null, 0L, null, 1_001L
+        );
+        assertEquals(freshIdle + 1, ring.toProtocolJson().getLong("sequence"));
+    }
+
+    @Test
     public void trackerIncrementsSequenceMonotonicallyAcrossStateAndMetadataUpdates() throws Exception {
         PhoneLineCallState.Tracker tracker = new PhoneLineCallState.Tracker(1_000L);
         assertEquals(0L, tracker.snapshot().sequence());

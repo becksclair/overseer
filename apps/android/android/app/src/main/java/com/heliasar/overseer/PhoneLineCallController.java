@@ -63,6 +63,7 @@ final class PhoneLineCallController {
     private static final String PREF_AUDIO_BACKEND = "audio_backend";
     private static final String PREF_ALLOW_BLUETOOTH_LISTEN_IN = "allow_bluetooth_listen_in";
     private static final String PREF_COMPANION_MODE_ENABLED = "companion_mode_enabled";
+    private static final String PREF_CALL_STATE_GENERATION = "call_state_generation";
     private static final String PREF_DEVICE_ROLE = "device_role";
     private static final int SHIZUKU_PERMISSION_REQUEST_CODE = 4817;
     private static final long COMPANION_SHIZUKU_BIND_TIMEOUT_MS = 5_000L;
@@ -458,8 +459,7 @@ final class PhoneLineCallController {
     private final CopyOnWriteArrayList<StateListener> listeners = new CopyOnWriteArrayList<>();
     private final CopyOnWriteArrayList<TelemetryListener> telemetryListeners = new CopyOnWriteArrayList<>();
 
-    private final PhoneLineCallState.Tracker stateTracker =
-        new PhoneLineCallState.Tracker(System.currentTimeMillis());
+    private final PhoneLineCallState.Tracker stateTracker;
     private final PhoneLineCompanionGuard companionGuard = new PhoneLineCompanionGuard();
     private final PhoneLineAutoAnswerScheduler.SystemTimerScheduler timerScheduler =
         new PhoneLineAutoAnswerScheduler.SystemTimerScheduler();
@@ -543,6 +543,13 @@ final class PhoneLineCallController {
 
     private PhoneLineCallController(Context appContext) {
         this.appContext = appContext;
+        SharedPreferences prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        long generation = prefs.getLong(PREF_CALL_STATE_GENERATION, 0L) + 1;
+        if (!prefs.edit().putLong(PREF_CALL_STATE_GENERATION, generation).commit()) {
+            Log.w(TAG, "Could not persist phone state generation for the next process");
+        }
+        this.stateTracker = new PhoneLineCallState.Tracker(System.currentTimeMillis(), generation);
+
         this.autoAnswerScheduler = new PhoneLineAutoAnswerScheduler(
             timerScheduler,
             this::triggerAutoAnswer,
