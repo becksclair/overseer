@@ -1,5 +1,5 @@
 import { standingInstructionChangeSchema } from "@overseer/protocol";
-import { liveStandingGuidance, runStandingTool, standingTools } from "./standing-instructions.ts";
+import { liveStandingGuidance, bindStandingTools, standingTools } from "./standing-instructions.ts";
 import { PUBLIC_WEB_TOOL_NAMES } from "./public-web-verify.ts";
 import { isCoordinates } from "./phone-places.ts";
 import { voicePlaces, resolveArea, voicePlaceChoices } from "./voice-places.ts";
@@ -1394,6 +1394,19 @@ export function createControlService(options: ControlServiceOptions = {}) {
   };
   const fallbackLatencyStore = new CallConnectLatencyStore();
   const standingChanged = () => {
+    for (const [socket, data] of clients) {
+      if (
+        !data.sessionId ||
+        data.sessionChannel === "phone_call" ||
+        !isEligibleOwnerChatSession(data.sessionId)
+      )
+        continue;
+      try {
+        socket.send(JSON.stringify({ type: "standing_instructions.changed" }));
+      } catch (error) {
+        options.onError?.(error);
+      }
+    }
     try {
       options.onStandingInstructionsChanged?.();
     } catch (error) {
@@ -6667,6 +6680,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         !options.isPhoneCallSession?.(sessionId) &&
         initialTrustTier === "owner" &&
         (trigger === "user" || allowVoicePlugins || bindOptions?.geminiVoice);
+      const runStandingTool = bindStandingTools(ledger.standingInstructions, standingChanged);
       const standing: OperatorToolBinding = {
         tools: ownerToolsAllowed ? standingTools : [],
         async invoke(name, args, call) {
@@ -6687,7 +6701,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               reason:
                 "Standing instructions require a direct owner request in a trusted conversation.",
             };
-          return runStandingTool(ledger.standingInstructions, name, args, standingChanged);
+          return runStandingTool(name, args);
         },
       };
       const denied = { kind: "denied", reason: "Tool binding is no longer active" } as const;

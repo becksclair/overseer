@@ -2312,6 +2312,10 @@ async function onControlMessage(raw: string) {
     receiveVoiceNativeDraft(message.draft);
     return;
   }
+  if (message.type === "standing_instructions.changed") {
+    document.dispatchEvent(new Event("overseer-standing-instructions-changed"));
+    return;
+  }
   if (message.type === "PluginsChanged") {
     const parsed = pluginsChangedControlMessageSchema.parse(message);
     document.dispatchEvent(new CustomEvent("overseer-plugins-changed", { detail: parsed }));
