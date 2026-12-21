@@ -1,6 +1,6 @@
 # Camera Evaluation Footage
 
-Evaluation clips are downloaded from [EPIC-KITCHENS-100](https://epic-kitchens.github.io/) using HTTP range requests so only the trimmed segments listed in [`clips.json`](./clips.json) are fetched. Footage, extracted frames and run output are kept outside the repository under `$OVERSEER_CAMERA_EVAL_DIR` (default `~/.local/share/overseer-camera-eval`).
+Run commands from the repository root. The [clip manifest](./clips.json) selects two segments from [EPIC-KITCHENS-100](https://epic-kitchens.github.io/). The [question sets](./questions/) contain 36 timed questions with hand-checked answers and supporting frame timestamps. Keep media and results out of version control.
 
 ## Fetching Clips
 
@@ -16,21 +16,27 @@ To fetch from a manifest stored outside the repository:
 bun run scripts/camera-eval/fetch-clips.ts --manifest /path/to/clips.json
 ```
 
-Clips are written to `$EVAL_DATA/footage/<clipId>.mp4`. Existing files whose SHA-256 matches the manifest are skipped. If a freshly fetched file has a different SHA-256 than recorded in the manifest, the script fails when using the same `ffmpeg` version and warns when using a different `ffmpeg` version.
+Clips are written to `footage/<clipId>.mp4` under `$OVERSEER_CAMERA_EVAL_DIR` (default `~/.local/share/overseer-camera-eval`). Existing files whose SHA-256 matches the manifest are skipped. If a freshly fetched file has a different SHA-256 than recorded in the manifest, the script fails when using the same `ffmpeg` version and warns when using a different `ffmpeg` version.
 
-## Scoring a watcher
+## Checking the kitchen fixtures offline
 
-`run.ts` plays a clip at the pace of a live camera, asks each question at its time and grades the answers. A watcher sees only frames and descriptions that would have existed by then, including each model's measured delay.
+The continuous description runner was retired when GPT-Live gained video. Its [historical scores](../../docs/live-camera.md#earlier-camera-experiments) describe the earlier pipeline. The following checks cover the clip manifest and frame timing without downloading footage or calling a model. Install both `ffmpeg` and `ffprobe` to include the generated-video tests.
 
 ```bash
-bun run scripts/camera-eval/run.ts \
-  --clip ~/.local/share/overseer-camera-eval/footage/p04-113-kitchen.mp4 \
-  --questions scripts/camera-eval/questions/p04-113-kitchen.json \
-  --approach reexamine --describer deepseek-ultrafast --examiner deepseek-ultrafast \
-  --lane-limit-usd 2
+bun test scripts/camera-eval/fetch-clips.test.ts scripts/camera-eval/frames.test.ts
 ```
 
-It needs `OPENAI_API_KEY` for the grader and the key of the chosen model. `--sample N` repeats a run with fresh model replies. Compare several samples, because the same setup swings by about three answers. Replies are cached on disk as text, never as images, and every paid call is added to `spend.jsonl`, which stops all runs at the project limit. For delays, run one question set at a time.
+These tests do not replay video or score visual recall. To investigate a missed answer, compare the supporting frames available when the question was asked with the frames retained and then selected for examination. Inspect the images before attributing a miss to the model.
+
+## Scoring a kitchen voice call
+
+[live-call.ts](./live-call.ts) plays a fetched clip as the desktop camera and uses a second voice session to ask questions. This is a metered call with recorded evidence. Only run it with permission to record and an approved budget. Set `OPENAI_API_KEY`, `FIREWORKS_API_KEY` and `LANE_LIMIT_USD` (the approved cumulative limit for the camera-live lane) before running the example. The [spend ledger](./spend.ts) also checks the project budget before the call.
+
+```bash
+bun run scripts/camera-eval/live-call.ts --clip p18-05-kitchen --lane-limit-usd "$LANE_LIMIT_USD"
+```
+
+Use `--questions id,id` to select questions. `--no-judge` skips grading but still places the call. Check `live.json` in the reported evidence directory for the questions actually asked, their timing and the answers.
 
 ## Modifications
 
