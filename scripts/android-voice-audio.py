@@ -81,12 +81,14 @@ def controller_api():
     return grpc.protos_and_services("emulator_controller.proto")
 
 
-def speech(line):
+def speech(line, voice=None, rate=None):
     with tempfile.TemporaryDirectory() as scratch:
         path = Path(scratch) / "caller.wav"
         subprocess.run(
             [
                 "say",
+                *(["-v", voice] if voice else []),
+                *(["-r", str(rate)] if rate else []),
                 "--file-format=WAVE",
                 f"--data-format=LEI16@{RATE}",
                 "-o",
@@ -413,7 +415,7 @@ def webview_probe(serial):
 
 
 def run(args):
-    lines = [(line, speech(line)) for line in args.say]
+    lines = [(line, speech(line, args.voice, args.rate)) for line in args.say]
     proto, services = controller_api()
     port, token = discovery(args.device)
     folder = (
@@ -510,6 +512,8 @@ def run(args):
                         inject_wav_microphone(args.device, args.wav_microphone, samples)
                     else:
                         audio.inject(samples)
+                    if args.wait_for_result:
+                        (folder / "speech-injected").touch()
                     audio.wait(
                         lambda baseline=baseline, before_turn=before_turn: (
                             audio.loud_seconds - baseline >= 0.15
@@ -586,6 +590,8 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--rate", type=int, help="Local speech rate in words per minute")
+    parser.add_argument("--voice", help="Local macOS say voice, e.g. Mónica")
     parser.add_argument(
         "--device", required=True, help="Selected emulator serial, e.g. emulator-5554"
     )

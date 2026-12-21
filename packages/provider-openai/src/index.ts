@@ -812,6 +812,7 @@ type DialogueTurn = {
   provisionalVisual?: boolean;
   desktopSpeech?: DesktopSpeech;
   desktopPhrase?: DesktopPhrase;
+  sceneRouted?: true;
   /** What the assistant had just asked when the caller said this. */
   assistantAsked?: string;
   startMs?: number;
@@ -5496,7 +5497,14 @@ export class OpenAiLiveGateway {
       // Work that is still starting counts as running once its start returns.
       await call.starting;
       if (superseded()) return;
-      if (!this.isExternalPhone(call) && !call.analysis && !call.standby) {
+      if (
+        !request.turn.sceneRouted &&
+        !this.isExternalPhone(call) &&
+        !call.analysis &&
+        !call.standby
+      ) {
+        // A late delegation can revisit this turn. Never renew a consumed presentation.
+        request.turn.sceneRouted = true;
         const receipt = this.opts.onPhoneSceneCommand?.({
           voiceSessionId: call.voiceSessionId,
           providerSessionId: call.providerSessionId,

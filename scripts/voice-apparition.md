@@ -52,6 +52,22 @@ bun --no-env-file scripts/android-apparition-lab.ts --live emulator-5554 "$LAB"
 
 5. Through the bound driver, open Overseer Lab to confirm enrollment, then select it as Android's default digital assistant in Settings and review any consent prompts. Open Google Maps at Puerta del Sol and select a place so the Directions control is visible. Leave Maps on that viewport for the rest of the journey.
 
+### Automated Spanish Maps and TV retry
+
+Use steps 1–3 above with a dedicated 1080 × 2400 emulator, host microphone and audio disabled, Mónica TTS installed and the virtual audio path qualified. Record the original assistant and screen-context setting. Select Overseer Lab as the digital assistant through the bound driver, keep screen sharing off and confirm the lab app has microphone and notification access. The disposable daemon uses the Spanish persona for this test only. Skip the manual daemon and speech steps.
+
+For each approved live trial run this once. The command starts a new call and never schedules another.
+
+```sh
+OVERSEER_ANDROID_DRIVER="$driver" bun --no-env-file scripts/android-apparition-lab.ts --live emulator-5554 "$LAB" --madrid
+```
+
+The runner relaunches the lab client, opens Maps at Puerta del Sol, invokes Assist and injects synthesized Spanish into the guest microphone. It checks the three cards against the call’s real place lookup. In this manual-placement scenario the panel may initially overlap Directions. The runner records that overlap, then requires changed bounds and clearance from the voice move onward. It selects the leftmost card by voice, taps a different card, checks spoken recall, disables the fixture TV and checks for one rejection. After recovery it requires an explicit spoken retry before the accepted draw. A final phone tap must produce a separate TV redraw of the same selection and revision.
+
+The guard stops on loss of metering, 240 seconds, 350,000 tokens or $1 of recorded usage. Allow for unsettled usage and track the cumulative budget across trials. Review the private evidence directory printed after `Lab ready`. Check the emulator speaker recordings and `report.json` against `spoken-choices.json` and `madrid.json`. Any spoken restaurant names must match the cards. Check that the reply treats Maps as the caller’s context, avoids unfounded visibility claims and reports the rejection once. A missing receiver acknowledgement fails the run even if a fallback panel was drawn. Keep evidence private and copy it outside temporary worktrees.
+
+After the batch verify the call ended and the temporary reverse routes are gone. Restore the original assistant and screen-context setting, remove only the temporary lab receiver grant, then have the fixture owner shut down the lab.
+
 ### Speak and capture in order
 
 Start the first audio turn and invoke the system assistant over Maps using the bound driver's assistant gesture (`gesture pan 12 2388 482 -556 550 --settle` on the 1080 × 2400 emulator). The audio runner waits for the greeting. For subsequent turns, reuse the same ledger and session with `--active-call`, and use a new numbered output folder for each utterance.

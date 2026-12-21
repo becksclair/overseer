@@ -2796,7 +2796,8 @@ describe("OpenAiLiveGateway", () => {
   });
 
   test("a delegation that arrives while a missed turn is being judged starts the work once", async () => {
-    const live = harness({ intent: "delegate" });
+    const onPhoneSceneCommand = jest.fn(() => undefined);
+    const live = harness({ intent: "delegate", onPhoneSceneCommand });
     await live.start();
     let judged!: () => void;
     live.state.classifyGate = new Promise((resolve) => (judged = resolve));
@@ -2815,6 +2816,7 @@ describe("OpenAiLiveGateway", () => {
     started();
     await Bun.sleep(30);
     expect(live.calls.map((call) => call.providerCallId)).toEqual(["item_late"]);
+    expect(onPhoneSceneCommand).toHaveBeenCalledTimes(1);
   });
 
   test("a late delegation for words already passed on to running work does not pass them on again", async () => {

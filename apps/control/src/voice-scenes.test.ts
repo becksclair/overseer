@@ -62,14 +62,18 @@ const movedLayout: ApparitionLayout = {
 
 async function showScene(host: VoiceScenes) {
   const controller = new AbortController();
-  const show = host.control({ id, revision, command: "show" }, allow, controller.signal);
+  const show = host.control({ id, revision, command: "show" }, allow, controller.signal, {
+    taskId: "draw-task",
+  });
   try {
     await Bun.sleep(0);
     await host.receive({ type: "layout", layout }, allow);
   } finally {
     controller.abort();
   }
-  expect(await show).toContain("draw");
+  const receipt = await show;
+  expect(receipt).toContain("draw");
+  return receipt;
 }
 
 const unavailable = async () => {
@@ -174,13 +178,22 @@ test("an authenticated touch change reaches voice once and a stale notification 
       motion: "none",
       position: "center",
       selected: "one",
-      items: [{ id: "one", title: "New title", image: "private-art" }],
+      items: [
+        { id: "one", title: "New title", image: "private-art" },
+        { id: "two", title: "Other choice" },
+      ],
     },
   });
-  host.observe({ ...layout, selected: "one" });
-  host.observe({ ...layout, selected: "one" });
+  const both = {
+    ...layout,
+    selected: "one",
+    items: layout.items.concat({ id: "two", bounds: [40, 20, 60, 40] }),
+  };
+  host.observe(both);
+  host.observe(both);
   expect(notifications).toHaveLength(1);
   expect(notifications[0]!.brief).toContain("New title");
+  expect(notifications[0]!.brief).toContain("Other choice");
   expect(notifications[0]!.brief).not.toContain("private-art");
   expect(notifications[0]!.current()).toBeTrue();
   host.observe({ ...layout, items: [] });
@@ -393,6 +406,7 @@ test.each(["missing", "different"])(
 test.each([
   "Mueve las tarjetas para que pueda pulsar cómo llegar",
   "A ver... eh, mueve las tarjetas para que pueda tocar el botón.",
+  "A ver, espera, siguiente prueba, mueve las tarjetas para que pueda pulsar cómo llegar",
   "Move those aside so I can still tap Directions.",
 ])("local placement keeps the drawn scene and does not write to Apparition: %s", async (text) => {
   const { host, calls } = setup();
@@ -483,9 +497,10 @@ test("voice TV shares preserve the phone and require explicit full screen for ca
   const { host } = setup();
   await showScene(host);
   let request = "Pon las tarjetas en la tele sobre el reloj y deja el móvil de mando";
-  const authorize = authorizeSceneTools(allow, () => request, host);
+  const authorize = () =>
+    authorizeSceneTools(allow, () => request, host.controls(id) ? host : undefined);
   const invoke = (name: string, args: Record<string, unknown> = {}) =>
-    authorize({
+    authorize()({
       plugin: "apparition",
       server: "apparition",
       tool: { name, inputSchema: {} },
@@ -493,6 +508,7 @@ test("voice TV shares preserve the phone and require explicit full screen for ca
       permissionTier: "full_access",
       decision: "allow",
     });
+  host.routePhone(request);
   expect(await invoke("present", { mode: "overlay" })).toBeTrue();
   expect(await invoke("present", { mode: "canvas" })).toBeFalse();
   expect(await invoke("detach_scene")).toBeFalse();
@@ -500,6 +516,7 @@ test("voice TV shares preserve the phone and require explicit full screen for ca
   expect(await invoke("send_scene", { moveFrom: { receiverId, deliveryId } })).toBeFalse();
   expect(await invoke("dismiss", { target: "tv" })).toBeTrue();
   expect(await invoke("interact", { type: "select", itemId: "one" })).toBeTrue();
+  host.reset();
   request = "Ponlas en la tele, no a pantalla completa";
   expect(await invoke("present", { mode: "canvas" })).toBeFalse();
   request = "Pon las tarjetas en la tele, el reloj está a pantalla completa";
@@ -542,4 +559,185 @@ test("explicit reshow asks a still-polling phone for a new draw at the same revi
   } finally {
     host.reset();
   }
+});
+
+test("the caller can name an underlying map before the first draw, only for this invocation", async () => {
+  const { host } = setup();
+  await host.receive({ type: "open", generation: 1 }, allow);
+  expect(host.context()).not.toContain("caller mentioned");
+  host.routePhone("Crea una tarjeta con una foto dentro");
+  expect(host.context()).not.toContain("caller mentioned");
+  host.routePhone("Muéstrame tres tarjetas sobre el mapa en este móvil");
+  expect(host.context()).toContain("caller mentioned");
+  expect(host.context()).toContain("Cómo llegar");
+  expect(host.context()).toContain("unknown");
+  const receipt = await showScene(host);
+  expect(receipt).toContain("Android overlay");
+  expect(receipt).toContain("underlying map");
+  expect(host.phoneReplyContext("draw-task")).toContain("underlying map");
+  expect(host.phoneReplyContext("weather-task")).toBe("");
+  host.routePhone("Elige la de la izquierda");
+  expect(host.context()).toContain("caller mentioned");
+  await host.receive({ type: "open", generation: 2 }, allow);
+  expect(host.context()).not.toContain("caller mentioned");
+  expect(host.phoneReplyContext("draw-task")).toBe("");
+  host.routePhone("Put the cards over Google Maps");
+  expect(host.context()).toContain("caller mentioned");
+  host.routePhone("Actually put a map inside the cards");
+  expect(host.context()).toContain("map inside the cards");
+  for (const [i, line] of [
+    "Tengo Google Maps abierto, ponme tres opciones encima",
+    "I'm looking at Google Maps, show three choices here",
+    "No quiero un widget, las quiero sobre el mapa",
+  ].entries()) {
+    await host.receive({ type: "open", generation: i + 3 }, allow);
+    host.routePhone(line);
+    expect(host.context()).toContain("caller mentioned");
+    expect(host.context()).toContain("foreground app, visibility and clearance are unknown");
+  }
+});
+
+const present = (authorize: ReturnType<typeof authorizeSceneTools>, target = "fixture-tv") =>
+  authorize({
+    plugin: "apparition",
+    server: "apparition",
+    tool: { name: "present", inputSchema: {} },
+    arguments: { id, revision, target, mode: "overlay" },
+    permissionTier: "full_access",
+    decision: "allow",
+  });
+
+test("one TV delivery per caller request across concurrent or rebound subagents", async () => {
+  const { host } = setup();
+  await host.receive({ type: "open", generation: 1 }, allow);
+  await showScene(host);
+  let text = "Pon las tres tarjetas sobre el reloj de la tele";
+  const bind = () => authorizeSceneTools(allow, () => text, host, undefined, "share-task");
+  const speak = (line: string) => {
+    text = line;
+    host.speechStarted();
+    host.routePhone(text);
+  };
+  const initial = text;
+  speak("Try again");
+  expect(await present(bind())).toBeFalse();
+  speak("Muéstrame tres tarjetas sobre el mapa en este móvil");
+  expect(await present(bind()), "phone only").toBeFalse();
+  speak(initial);
+  const first = bind();
+  expect(await Promise.all([present(first), present(first), present(bind())])).toEqual([
+    true,
+    false,
+    false,
+  ]);
+  expect(host.phoneReplyContext("share-task")).toContain("does not detach");
+  expect(host.phoneReplyContext("other-task")).toBe("");
+  speak("Vuelve a intentarlo");
+  expect(host.phoneReplyContext("share-task")).toBe("");
+  expect(await present(bind(), "other-tv")).toBeFalse();
+  expect(await present(bind())).toBeTrue();
+  for (const other of [
+    "Inténtalo otra vez en el móvil",
+    "Ponlas en la pantalla del móvil",
+    "Try again on the phone",
+    "Ponlas en el móvil, no en la tele",
+    "¿Qué ha pasado?",
+    "No vuelvas a intentarlo",
+    "¿Lo has vuelto a intentar?",
+    "No lo pongas en la tele",
+    "No quiero las tarjetas en la tele",
+    "Kate, no las pongas en la tele",
+    "Quiero saber qué hay en la tele",
+    "Pon la radio",
+    "Pon una película",
+    "Pon una película en la tele",
+    "Pon la radio en la tele",
+    "Muéstrame información sobre la película",
+    "Quiero las tarjetas sobre la película en el móvil",
+    "Show me information about the TV",
+    "Show cards on my phone over the movie",
+    "Quiero ver una película en la tele",
+    "Show me movies on my phone",
+    "Show me the radio schedule",
+    "No las compartas sobre la película",
+  ]) {
+    speak(other);
+    expect(await present(bind()), other).toBeFalse();
+  }
+  speak("Try again");
+  expect(await present(bind())).toBeFalse();
+  speak("Vuelve a intentarlo en la tele del salón");
+  expect(await present(bind())).toBeTrue();
+  expect(await present(bind())).toBeFalse();
+  for (const line of [
+    "Ponlas en la tele, no a pantalla completa",
+    "Put them on the TV, not full screen",
+    "Try again",
+    "Try putting those on the living-room TV again now.",
+    "Vuelve a intentarlo en la tele del dormitorio",
+    "Vuelve a ponerlas en la tele",
+    "Inténtalo otra vez",
+  ]) {
+    speak(line);
+    expect(await present(bind()), line).toBeTrue();
+    expect(await present(bind())).toBeFalse();
+  }
+  let steer = 0;
+  let resume!: (v: boolean) => void;
+  const waiting = new Promise<boolean>((resolve) => {
+    resume = resolve;
+  });
+  speak("Try again");
+  const pending = authorizeSceneTools(
+    () => waiting,
+    () => text,
+    host,
+    () => steer,
+  );
+  const old = present(pending);
+  steer++;
+  speak("No lo vuelvas a intentar");
+  resume(true);
+  expect(await old).toBeFalse();
+  expect(await present(pending)).toBeFalse();
+  steer++;
+  speak("Vuelve a intentarlo en la tele");
+  expect(await present(pending)).toBeTrue();
+  expect(await present(pending)).toBeFalse();
+});
+
+test.each([
+  "Compártelas en la tele",
+  "Kate, pon estas mismas tres tarjetas sobre el reloj de la tele y deja el móvil de mando",
+  "Kate, vuelve a intentarlo en la tele del salón",
+  "Ponlo sobre la película",
+  "Quiero las tarjetas en la tele",
+  "Ponlas sobre la película",
+  "Compártelas encima de la radio",
+  "Show the cards over the movie",
+  "Put them over the radio",
+  "Share the cards over movies",
+  "¿Puedes compartirlas en la tele?",
+  "Put them on the TV over the movie",
+  "Pon las tarjetas en la tele y déjalas también en el móvil",
+  "Show them on TV but keep them on my phone",
+  "I want those cards on the living-room TV",
+])("explicit screen shares get one attempt on Android and a later steer: %s", async (text) => {
+  const { host } = setup();
+  await host.receive({ type: "open", generation: 1 }, allow);
+  let steer = 0;
+  const desktop = authorizeSceneTools(
+    allow,
+    () => text,
+    undefined,
+    () => steer,
+  );
+  expect(await present(desktop)).toBeTrue();
+  host.routePhone(text);
+  const android = authorizeSceneTools(allow, () => text, host);
+  expect(await present(android)).toBeTrue();
+  expect(await present(android)).toBeFalse();
+  steer++;
+  expect(await present(desktop)).toBeTrue();
+  expect(await present(desktop)).toBeFalse();
 });

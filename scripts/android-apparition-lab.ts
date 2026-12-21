@@ -5,9 +5,15 @@ import { guardLabCall, labUsage } from "./apparition-lab.ts";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 
-const [mode, device, apparitionLab] = process.argv.slice(2);
+const [mode, device, apparitionLab, scenario, ...extra] = process.argv.slice(2);
 if (mode !== "--live" || !device || !/^emulator-\d+$/.test(device) || !apparitionLab)
   throw new Error("Use --live emulator-<port> <lab-directory>");
+if (
+  extra.length ||
+  (scenario !== undefined &&
+    (scenario !== "--madrid" || device !== "emulator-5554" || !process.env.OVERSEER_ANDROID_DRIVER))
+)
+  throw new Error("Use --madrid only on emulator-5554 with its bound OVERSEER_ANDROID_DRIVER");
 const root = resolve(import.meta.dir, "..");
 const folder = join(root, ".overseer", "android-voice", crypto.randomUUID());
 await mkdir(folder, { recursive: true, mode: 0o700 });
@@ -21,6 +27,7 @@ const run = await startDisposableAndroidAcceptanceDaemon(root, {
   emulatorLoopback: true,
   displayName: "Overseer Scene Lab",
   apparitionLab,
+  spanishLab: scenario === "--madrid",
 });
 const port = "tcp:" + run.daemonPort;
 let forwarded = false;
@@ -65,13 +72,24 @@ try {
   }
   cancelGuard = guardLabCall(run.database, end);
   console.log("Lab ready", folder, run.database);
-  while (!stop.signal.aborted && !(await Bun.file(join(folder, "stop")).exists()))
-    await Bun.sleep(200);
+  if (scenario === "--madrid") {
+    const { runMadrid } = await import("./android-apparition-madrid.ts");
+    await runMadrid(
+      folder,
+      run.database,
+      apparitionLab,
+      process.env.OVERSEER_ANDROID_DRIVER!,
+      stop.signal,
+    );
+  } else
+    while (!stop.signal.aborted && !(await Bun.file(join(folder, "stop")).exists()))
+      await Bun.sleep(200);
 } finally {
   cancelGuard?.();
   try {
     if (forwarded) await adb("reverse", "--remove", port);
     using db = new Database(run.database, { readonly: true });
+    db.exec("PRAGMA busy_timeout=2000");
     const usage = labUsage(db);
     console.log("Final usage", usage);
     const events = db

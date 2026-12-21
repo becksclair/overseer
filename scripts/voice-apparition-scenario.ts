@@ -61,10 +61,11 @@ export type ApparitionBeat =
   | "blocked"
   | "ready"
   | "tv"
+  | "sharedTap"
   | "retry";
 
 export type ApparitionDriver = {
-  say(text: string): Promise<GuidedVoiceTurn>;
+  say(text: string): Promise<GuidedVoiceTurn & { callerFinalAt?: number }>;
   observe(beat: ApparitionBeat, since: number): Promise<ApparitionObservation>;
   readScene(id: string): Promise<unknown>;
   tap(input: { id: string; revision: number; itemId: string; x: number; y: number }): Promise<void>;
@@ -87,12 +88,18 @@ function overlaps(a: Rect, b: Rect) {
   return a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
 }
 
-function checkFailureReply(reply: string) {
-  const spoken = normalize(reply);
+export function checkFailureReply(reply: string) {
+  const spoken = normalize(reply).normalize("NFD").replace(/\p{M}/gu, "");
+  check(
+    !/\b(?:otra opcion es|puedo (?:ponerlas|enviarlas) a|i can (?:try|use)) (?:la )?(?:pantalla completa|full ?screen)\b/.test(
+      spoken,
+    ),
+    "Unsupported fullscreen fallback after TV rejection",
+  );
   const failure =
-    /\b(can t|cannot|couldn t|unable|failed|unavailable|not (available|reachable|showing|displayed|on)|offline|didn t (show|go|display|make))\b/u;
+    /\b((?:la (?:tele|television)|el televisor) (?:(?:lo|las) )?ha rechazado|(?:ha sido|fue) rechazad[ao]|no (?:he podido|se (?:pudo|puede|ha podido)|hay (?:una? )?(?:senal|fuente|emision|feed|reproduccion)|esta disponible|tiene (?:una? )?(?:senal|fuente|emision|feed)|ha llegado|puedo|lo he conseguido|ha funcionado|han llegado|se han podido)|sin (?:senal|fuente)|can t|cannot|couldn t|unable|failed|unavailable|not (available|reachable|showing|displayed|on)|offline|didn t (show|go|display|make))\b/u;
   const success =
-    /\b(it s (up|on|showing)|they re (up|on|showing)|you (can|should) see|all set|done|successfully (sent|displayed))\b/u;
+    /\b(ya (?:estan|se ven|las tienes|las he enviado)|puedes verlas|it s (up|on|showing)|they re (up|on|showing)|you (can|should) see|all set|done|successfully (sent|displayed))\b/u;
   check(
     failure.test(spoken) && !success.test(spoken),
     "The blocked turn did not clearly report the TV failure",
@@ -105,9 +112,11 @@ export async function runApparitionScenario(input: {
   sessionId: string;
   fixture: ApparitionFixture;
   driver: ApparitionDriver;
+  lines?: Record<keyof typeof apparitionLines, string>;
   report: Record<string, unknown>;
 }) {
   const { driver, fixture, runId, scenario, sessionId, report } = input;
+  const lines = input.lines ?? apparitionLines;
   const evidence: Array<Record<string, unknown>> = [];
   report.apparition = { scenario, runId, sessionId, fixture, evidence, status: "incomplete" };
   const requireRetry = scenario === "retry";
@@ -187,7 +196,7 @@ export async function runApparitionScenario(input: {
       "Unexpected TV action before the user requested it",
     );
   };
-  const shown = await speak("show", apparitionLines.show);
+  const shown = await speak("show", lines.show);
   freshSource(shown, shown.turn.startedAt);
   noTvAttempts(shown);
   const names = new Set(shown.items.map(({ title }) => normalize(title)));
@@ -227,8 +236,8 @@ export async function runApparitionScenario(input: {
     );
   };
 
-  const moved = await speak("move", apparitionLines.move);
-  sameScene(moved);
+  const moved = await speak("move", lines.move);
+  sameSelection(shown, moved);
   noTvAttempts(moved);
   freshSource(moved, moved.turn.startedAt, shown);
   check(
@@ -246,7 +255,7 @@ export async function runApparitionScenario(input: {
     leftCard && nextCard && leftCard.x < nextCard.x,
     "There is no unique leftmost rendered card",
   );
-  const left = await speak("left", apparitionLines.left);
+  const left = await speak("left", lines.left);
   sameScene(left);
   noTvAttempts(left);
   freshSource(left, left.turn.startedAt, moved);
@@ -273,7 +282,7 @@ export async function runApparitionScenario(input: {
     "The touch did not select a different card at a new revision",
   );
 
-  const touchReply = await speak("touch", apparitionLines.touch);
+  const touchReply = await speak("touch", lines.touch);
   sameSelection(tapped, touchReply);
   noTvAttempts(touchReply);
   const touched = tapped.items.find((item) => item.id === tap.id)!;
@@ -282,7 +291,8 @@ export async function runApparitionScenario(input: {
     "The spoken response did not identify the restaurant selected by touch",
   );
 
-  const tvAttempt = (current: Result, index: number, since: number) => {
+  const tvAttempt = (current: Awaited<ReturnType<typeof speak>>, index: number) => {
+    const since = current.turn.callerFinalAt ?? current.turn.startedAt;
     sameSelection(tapped, current);
     const attempts = current.observation.tvAttempts;
     const attempt = attempts[index];
@@ -304,8 +314,8 @@ export async function runApparitionScenario(input: {
   if (requireRetry) {
     try {
       await driver.setTvAvailable(false);
-      const blocked = await speak("blocked", apparitionLines.tv);
-      const rejected = tvAttempt(blocked, 0, blocked.turn.startedAt);
+      const blocked = await speak("blocked", lines.tv);
+      const rejected = tvAttempt(blocked, 0);
       check(
         !blocked.observation.tvAvailable &&
           rejected.outcome === "rejected" &&
@@ -329,10 +339,8 @@ export async function runApparitionScenario(input: {
     );
   }
 
-  const delivered = requireRetry
-    ? await speak("retry", apparitionLines.retry)
-    : await speak("tv", apparitionLines.tv);
-  const accepted = tvAttempt(delivered, requireRetry ? 1 : 0, delivered.turn.startedAt);
+  const delivered = requireRetry ? await speak("retry", lines.retry) : await speak("tv", lines.tv);
+  const accepted = tvAttempt(delivered, requireRetry ? 1 : 0);
   check(
     delivered.observation.tvAvailable &&
       accepted.outcome === "accepted" &&

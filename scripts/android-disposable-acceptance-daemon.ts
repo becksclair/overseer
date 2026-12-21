@@ -105,6 +105,7 @@ export async function startDisposableAndroidAcceptanceDaemon(
     emulatorLoopback?: boolean;
     acceptanceDelegationInstruction?: string;
     apparitionLab?: string;
+    spanishLab?: boolean;
   } = {},
 ): Promise<{
   enrollmentPayload: string;
@@ -296,6 +297,30 @@ export async function startDisposableAndroidAcceptanceDaemon(
         throw new Error("Disposable Tailnet HTTPS route did not become ready");
     }
     if (options.apparitionLab) {
+      if (options.spanishLab) {
+        const url = new URL("/v1/settings/defaults", base);
+        const headers = {
+          authorization: "Bearer " + controlToken,
+          "content-type": "application/json",
+        };
+        const defaults = await fetch(url, { headers, redirect: "error" });
+        if (!defaults.ok) throw new Error("Cannot read lab settings");
+        const { revision, settings } = (await defaults.json()) as {
+          revision: number;
+          settings: { realtime: { voice?: string } };
+        };
+        delete settings.realtime.voice;
+        const changed = await fetch(url, {
+          method: "PATCH",
+          headers,
+          redirect: "error",
+          body: JSON.stringify({
+            expectedRevision: revision,
+            settings: { ...settings, persona_id: "marta" },
+          }),
+        });
+        if (!changed.ok) throw new Error("Cannot select Spanish lab persona");
+      }
       for (const [operation, fields] of [
         ["enable", { enabled: true }],
         ["permission", { permissionTier: "allow_low_risk" }],

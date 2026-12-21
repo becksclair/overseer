@@ -6454,7 +6454,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
       ephemeralReplay = false,
       allowVoicePlugins = false,
       phoneTrust?: ExternalPhoneBindOptions,
-      bindOptions?: { skipDeferredWrap?: boolean; voiceInstruction?: () => string },
+      bindOptions?: {
+        skipDeferredWrap?: boolean;
+        voiceInstruction?: () => string;
+        voiceSteer?: () => number;
+      },
     ): OperatorToolBinding | undefined {
       const { sessionId, dispatchId } = expected;
       const scopeKey = daemonToolScopeKey(expected);
@@ -6910,6 +6914,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
               approve,
               bindOptions?.voiceInstruction ?? (() => undefined),
               sceneHost,
+              bindOptions?.voiceSteer,
+              expected.taskId,
             )
           : approve;
       let turnTainted = false;
@@ -7097,7 +7103,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
             )
               return denied;
             try {
-              const data = await sceneHost.control(input.data, isOwnerCurrent, call.signal);
+              const data = await sceneHost.control(input.data, isOwnerCurrent, call.signal, {
+                taskId: expected.taskId,
+              });
               return { kind: "untrusted", source: "apparition", data };
             } catch {
               return { kind: "denied", reason: "Scene unavailable. Do not claim it was shown." };
