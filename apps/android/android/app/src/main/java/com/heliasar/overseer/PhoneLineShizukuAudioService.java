@@ -2,9 +2,11 @@ package com.heliasar.overseer;
 
 import android.annotation.SuppressLint;
 import android.content.Context;
+import android.content.ContextWrapper;
 import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
 import android.net.Uri;
+import android.os.Binder;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.IBinder;
@@ -170,7 +172,7 @@ public final class PhoneLineShizukuAudioService extends IPhoneLineNativeAudioSer
             synchronized (preciseLock) {
                 unregisterPreciseCallCallbackLocked();
                 Context privCtx = PhoneLineNativeAudioEngine.resolveAudioContext(baseContext);
-                TelephonyManager tm = (TelephonyManager) privCtx.getSystemService(Context.TELEPHONY_SERVICE);
+                TelephonyManager tm = telephonyManager(privCtx);
                 if (tm == null) {
                     out.put("ok", false);
                     out.put("error", "TelephonyManager unavailable in privileged context");
@@ -191,7 +193,18 @@ public final class PhoneLineShizukuAudioService extends IPhoneLineNativeAudioSer
         IPhoneLinePreciseCallCallback callback
     ) throws Exception {
         PreciseCallback cb = new PreciseCallback(callback);
-        tm.registerTelephonyCallback(preciseExecutor, cb);
+        // TelephonyManager requires registration outside the incoming Binder identity.
+        long identity = Binder.clearCallingIdentity();
+        try {
+            try {
+                tm.registerTelephonyCallback(preciseExecutor, cb);
+            } catch (NullPointerException failure) {
+                if (!initializeMissingTelephonyManager()) throw failure;
+                tm.registerTelephonyCallback(preciseExecutor, cb);
+            }
+        } finally {
+            Binder.restoreCallingIdentity(identity);
+        }
         IBinder.DeathRecipient deathRecipient = this::unregisterPreciseCallCallback;
         try {
             callback.asBinder().linkToDeath(deathRecipient, 0);
@@ -208,6 +221,33 @@ public final class PhoneLineShizukuAudioService extends IPhoneLineNativeAudioSer
         registeredPreciseCallback = cb;
         remotePreciseCallback = callback;
         preciseDeathRecipient = deathRecipient;
+    }
+
+    private static TelephonyManager telephonyManager(Context context) throws ReflectiveOperationException {
+        Context app = context.getApplicationContext();
+        if (app != null && context.getOpPackageName().equals(app.getOpPackageName())) {
+            return context.getSystemService(TelephonyManager.class);
+        }
+        // TelephonyManager retains the application context, which can be the system
+        // process context instead of Shizuku's own shell package.
+        Context scoped = new ContextWrapper(context) {
+            @Override
+            public Context getApplicationContext() {
+                return this;
+            }
+        };
+        return TelephonyManager.class.getConstructor(Context.class).newInstance(scoped);
+    }
+
+    // Shizuku starts a standalone process without ActivityThread's mainline module setup.
+    private static synchronized boolean initializeMissingTelephonyManager() throws ReflectiveOperationException {
+        Class<?> initializer = Class.forName("android.telephony.TelephonyFrameworkInitializer");
+        var getter = initializer.getMethod("getTelephonyServiceManager");
+        if (getter.invoke(null) != null) return false;
+        Class<?> manager = getter.getReturnType();
+        initializer.getMethod("setTelephonyServiceManager", manager)
+            .invoke(null, manager.getConstructor().newInstance());
+        return true;
     }
 
     @Override
