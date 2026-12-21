@@ -11792,6 +11792,17 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       if (sessionTrustTier(sessionId) !== "owner") return undefined;
       return analysisCoordinator?.takeaway(sessionId);
     },
+    notifyPhoneWait(sessionId: string, providerSessionId: string, quiet: boolean) {
+      const connection = openAiConnections.get(sessionId);
+      if (
+        !connection ||
+        connection.providerSessionId !== providerSessionId ||
+        connection.state !== "ready" ||
+        phoneCallMeta.get(sessionId)?.callDirection !== "outbound"
+      )
+        return;
+      service.broadcastPhoneWait(sessionId, connection.connectionEpoch, quiet);
+    },
     /** Signal active session clients right before sending an authorized Analysis Mode readout (or cancelling an idle pre-open) so client audio gates stay turn-synchronized. */
     notifyAnalysisReadoutReady(ready: LiveAnalysisReadoutReady): void {
       if (sessionTrustTier(ready.voiceSessionId) !== "owner") return;

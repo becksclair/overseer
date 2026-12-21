@@ -51,9 +51,11 @@ const budget = (maxItems: number, maxUtf8Bytes: number, includedItems: number, b
 function harness(
   options: {
     language?: "en" | "es-ES";
+    onPhoneWait?: LiveGatewayOptions["onPhoneWait"];
     onPhoneSceneCommand?: LiveGatewayOptions["onPhoneSceneCommand"];
     recordCalls?: boolean;
     sessionChannel?: "standard" | "phone_call";
+    callDirection?: "outbound" | "inbound";
     speechEagerness?: OpenAiSpeechEagerness;
     onDiagnostic?: (event: Record<string, unknown>) => void;
     isMediaReconnect?: boolean;
@@ -106,6 +108,7 @@ function harness(
   let eventId = 0;
   const gateway = new OpenAiLiveGateway({
     apiKey: "key",
+    onPhoneWait: options.onPhoneWait,
     onPhoneSceneCommand: options.onPhoneSceneCommand,
     timing: { ...TIMING, ...options.timing },
     ...(options.recordCalls ? { recordCalls: true } : {}),
@@ -205,6 +208,7 @@ function harness(
         voiceSessionId: "voice-1",
         sdp: SDP,
         ...(options.sessionChannel ? { sessionChannel: options.sessionChannel } : {}),
+        callDirection: options.callDirection,
         ...(options.speechEagerness ? { speechEagerness: options.speechEagerness } : {}),
         persona: {
           effectiveLiveInstructions: "Be Kate.",
@@ -3590,5 +3594,58 @@ test.each([true, false])(
     expect(live.classified).toEqual([]);
     expect(live.calls).toEqual([]);
     live.gateway.closeAll();
+  },
+);
+
+test("external telephone delegations never invite a private busy sound", async () => {
+  const quiet: boolean[] = [];
+  const live = harness({
+    sessionChannel: "phone_call",
+    callDirection: "outbound",
+    onPhoneWait: (_session, _provider, held) => quiet.push(held),
+    timing: { workingNudgeMs: [10], callEndPlayoutBufferMs: 40 },
+  });
+  try {
+    const { providerSessionId } = await live.start();
+    live.say("Please check the opening time.");
+    live.reply("One moment.");
+    live.delegate("external-task");
+    expect(quiet).toEqual([]);
+    await Bun.sleep(210);
+    expect(live.calls).toHaveLength(1);
+    expect(quiet).toEqual([true]);
+    await live.gateway.sendFunctionOutput({
+      voiceSessionId: "voice-1",
+      providerSessionId,
+      providerCallId: "external-task",
+      output: { status: "completed", summary: "It opens at nine." },
+    });
+    expect(quiet).toEqual([true, false]);
+    expect(live.appends("commentary").map((frame) => frame.content)).not.toContain(firstBusyCue);
+  } finally {
+    live.gateway.closeAll();
+  }
+});
+
+test.each(["inbound", "outbound"] as const)(
+  "%s requests require both outbound direction and prior assistant speech to hold playback",
+  async (callDirection) => {
+    const onPhoneWait = jest.fn(() => {});
+    const live = harness({
+      sessionChannel: "phone_call",
+      callDirection,
+      onPhoneWait,
+      timing: { callEndPlayoutBufferMs: 1 },
+    });
+    try {
+      await live.start();
+      live.say("Can you check that?");
+      if (callDirection === "inbound") live.reply("Of course.");
+      live.delegate("another-task");
+      await Bun.sleep(200);
+      expect(onPhoneWait).not.toHaveBeenCalled();
+    } finally {
+      live.gateway.closeAll();
+    }
   },
 );
