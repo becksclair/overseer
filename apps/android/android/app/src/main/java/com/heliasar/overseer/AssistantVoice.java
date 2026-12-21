@@ -262,12 +262,17 @@ final class AssistantVoice {
         return false;
     }
 
-    void controlReady(Binding binding) {
+    void controlReady(Binding binding, boolean calendarRequested) {
         controlBinding = binding;
         if (!mayContinueStartup()) return;
         peer = new AssistantVoicePeer(this, MAIN);
         try {
             peer.start(app, this::signal);
+            if (calendarRequested) {
+                CallCalendar.snapshot(app, binding.sessionId(), binding.epoch(), text -> MAIN.post(() -> {
+                    if (current == this && controlBinding == binding && unlocked(app)) control.sendCalendar(text);
+                }));
+            }
         } catch (RuntimeException | LinkageError unavailable) {
             finish("Unable to start native voice audio.");
         }

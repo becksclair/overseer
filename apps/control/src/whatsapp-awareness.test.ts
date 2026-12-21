@@ -194,3 +194,49 @@ test("an unavailable half of startup is retried and partial results are not cach
   offline = false;
   expect(await whatsappStartup(read)).toMatchObject({ completed: true, brief: "" });
 });
+
+test.each([true, false])(
+  "both startup views stream the first available half and deduplicate matching messages (%s)",
+  async (firstActionable) => {
+    const slow = Promise.withResolvers<void>();
+    const first = Promise.withResolvers<void>();
+    const received: string[] = [];
+    const request = whatsappStartup(
+      async (_, args) => {
+        if (!!args.actionable !== firstActionable) await slow.promise;
+        const message = {
+          chat_id: "dm",
+          time: new Date().toISOString(),
+          from_me: false,
+          kind: "text",
+        };
+        return {
+          chats: [
+            {
+              id: "dm",
+              name: "Nora",
+              kind: "direct",
+              messages: [
+                { ...message, id: "1", text: "Lunch?" },
+                ...(!args.actionable ? [{ ...message, id: "2", text: "At two?" }] : []),
+              ],
+              signals: [{ message_id: "1", reason: "waiting_for_reply" }],
+            },
+          ],
+        };
+      },
+      undefined,
+      (delta) => {
+        received.push(delta);
+        first.resolve();
+      },
+    );
+    await first.promise;
+    expect(received[0]).toContain("Lunch?");
+    slow.resolve();
+    const result = await request;
+    expect(received.join("\n").match(/Lunch\?/gu)).toHaveLength(1);
+    expect(received.join("\n")).toContain("At two?");
+    expect(result.brief).toContain("May need a reply");
+  },
+);

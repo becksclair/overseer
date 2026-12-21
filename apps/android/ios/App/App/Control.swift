@@ -28,6 +28,7 @@ import Foundation
   private var established = false
   private var ready = false
   private var receivedSession = false
+  private var calendarRequested = false
   private var refused = false
 
   init(_ plugin: DevicePlugin, _ device: Enrollment, _ call: CAPPluginCall) throws {
@@ -110,7 +111,10 @@ import Foundation
           ]
           if let callId {
             first["voiceCallId"] = callId
-            if provider == "openai" { first["callLocality"] = 1 }
+            if provider == "openai" {
+              first["callLocality"] = 1
+              first["callCalendar"] = 1
+            }
           } else if provider == "gemini" {
             first["voiceCallId"] = NSNull()
           }
@@ -182,6 +186,8 @@ import Foundation
         refused = true
         throw DeviceError("Session changed")
       }
+      calendarRequested = provider == "openai" && callId != nil && value["callCalendar"] as? Int == 1
+        && value["recipientId"] as? String == request.value(forHTTPHeaderField: "X-Client-Id")
       epoch = next
       receivedSession = true
     } else if type == "event", let event = value["event"] as? [String: Any],
@@ -190,11 +196,36 @@ import Foundation
     {
       ready = true
       established = true
+      if calendarRequested {
+        calendarRequested = false
+        sendCalendar()
+      }
     } else if type == "error" && !ready {
       refused = true
     }
     plugin?.notifyListeners("controlMessage", data: ["message": text])
     if refused { throw DeviceError("Session refused") }
+  }
+
+  private func sendCalendar() {
+    guard let socket, let callId, !callId.isEmpty else { return }
+    Task { [weak self, epoch, sessionId] in
+      guard self?.socket === socket, self?.callId == callId, self?.epoch == epoch else { return }
+      let selected = CallCalendar.selection
+      let text = await Task.detached(priority: .utility) {
+        try? CallCalendar.snapshot(sessionId: sessionId, epoch: epoch, selected: selected)
+      }.value
+      guard let self, self.socket === socket, self.ready, self.epoch == epoch,
+        self.callId == callId, let text
+      else { return }
+      if selected == CallCalendar.selection {
+        socket.send(.string(text)) { _ in }
+      } else if let clear = try? CallCalendarWindow.frame(
+        sessionId: sessionId, epoch: epoch, events: [])
+      {
+        socket.send(.string(clear)) { _ in }
+      }
+    }
   }
 
   func send(_ text: String) async throws {

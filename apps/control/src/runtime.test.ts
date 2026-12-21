@@ -1,3 +1,4 @@
+import { AmbientDelivery } from "./ambient-delivery.ts";
 import { liveStandingGuidance } from "./standing-instructions.ts";
 import { afterEach, describe, expect, jest, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
@@ -882,6 +883,8 @@ async function localCallFixture(
     | "whatsappRead"
     | "whatsappEnabled"
     | "judgeWhatsAppReply"
+    | "liveContextPreconnectBudgetMs"
+    | "hindsight"
   > & { startupReads?: boolean },
   driver: "t3" | "brain" = "t3",
   surface: "phone" | "ipad" | "watch" = "phone",
@@ -1838,9 +1841,10 @@ describe("local context at call startup", () => {
       const { gateway, runtime, ledger } = fixture;
       const call = await fixture.begin();
       expect((await call.signal("POST")).ok).toBeTrue();
-      await until(() => gateway.backgrounds.length > 0);
-      expect(gateway.backgrounds[0]!.brief).toContain("New keys");
-      expect(gateway.backgrounds[0]!.brief).toContain("Parking pass");
+      await until(() => gateway.backgrounds.length === 2);
+      const startup = gateway.backgrounds.map((item) => item.brief).join("\n");
+      expect(startup).toContain("New keys");
+      expect(startup).toContain("Parking pass");
       const push = async (c: typeof direct) =>
         runtime.whatsappActivity(
           { chat_id: c.id, chat_kind: c.kind, kinds: ["message"] },
@@ -2036,6 +2040,85 @@ describe("local context at call startup", () => {
     }
   });
 
+  test("startup delivers unread messages before actionable results and withdraws queued messages on disable", async () => {
+    const slow = Promise.withResolvers<void>();
+    let enabled = true;
+    const fixture = await localCallFixture({
+      startupReads: true,
+      whatsappEnabled: () => enabled,
+      whatsappRead: async (_, args) => {
+        if (args.actionable) await slow.promise;
+        return {
+          chats: [
+            {
+              id: "dm",
+              kind: "direct",
+              name: "Nora",
+              messages: [
+                {
+                  id: "lunch",
+                  chat_id: "dm",
+                  kind: "text",
+                  text: "Lunch at one?",
+                  time: new Date().toISOString(),
+                  from_me: false,
+                },
+              ],
+              signals: [{ message_id: "lunch", reason: "waiting_for_reply" }],
+            },
+          ],
+        };
+      },
+    });
+    try {
+      const call = await fixture.begin();
+      expect((await call.signal("POST")).ok).toBeTrue();
+      await until(() => fixture.gateway.backgrounds.length === 1);
+      const item = fixture.gateway.backgrounds[0]!;
+      expect(item.brief).toContain("Lunch at one?");
+      expect(item).toMatchObject({ volatile: true });
+      expect(item.isCurrent?.()).toBeTrue();
+      enabled = false;
+      expect(item.isCurrent?.()).toBeFalse();
+    } finally {
+      slow.resolve();
+      await fixture.close();
+    }
+  });
+
+  test("queued late profile is withdrawn after a companion rejection", async () => {
+    const delayed = Promise.withResolvers<"fresh">();
+    let entries = [{ text: "Photographs birds", authority: "generated" as const }];
+    const fixture = await localCallFixture({
+      liveContextPreconnectBudgetMs: 5,
+      hindsight: {
+        bind: () => ({
+          tools: [],
+          invoke: async () => ({ kind: "unavailable" as const, reason: "test" }),
+        }),
+        beginLiveCapture: () => () => {},
+        ownerCard: { refresh: () => delayed.promise, current: () => entries },
+      },
+    });
+    try {
+      const call = await fixture.begin();
+      expect((await call.signal("POST")).ok).toBeTrue();
+      delayed.resolve("fresh");
+      await until(() =>
+        fixture.gateway.backgrounds.some((item) => item.brief.includes("Photographs birds")),
+      );
+      const item = fixture.gateway.backgrounds.find((entry) =>
+        entry.brief.includes("Photographs birds"),
+      )!;
+      expect(item.isCurrent?.()).toBeTrue();
+      entries = [];
+      expect(item.isCurrent?.()).toBeFalse();
+    } finally {
+      delayed.resolve("fresh");
+      await fixture.close();
+    }
+  });
+
   test("media recovery re-delivers the captured unread brief without re-running fixture-read or duplicating operator background", async () => {
     const fixture = await localCallFixture({
       startupReads: true,
@@ -2048,6 +2131,14 @@ describe("local context at call startup", () => {
       const created = await baseCreateCall(input);
       return { ...created, providerSessionId: `rtc_voice_${++providerSeq}` };
     };
+    const spoken = new Set<AmbientDelivery>();
+    const original = AmbientDelivery.prototype.firstSpeech;
+    const speech = spyOn(AmbientDelivery.prototype, "firstSpeech").mockImplementation(function (
+      this: AmbientDelivery,
+    ) {
+      spoken.add(this);
+      original.call(this);
+    });
     try {
       const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
       const voiceCallId = crypto.randomUUID();
@@ -2073,6 +2164,7 @@ describe("local context at call startup", () => {
       operatorFinish(worker, "unread-1-done");
       await until(() => gateway.backgrounds.length === 1);
 
+      runtime.sceneSpeechStarted({ voiceSessionId: "voice-1", providerSessionId: "rtc_voice_1" });
       // Simulate Android media-recovery hangup + replacement SDP POST on the same logical call.
       const endRes = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
         method: "DELETE",
@@ -2087,6 +2179,8 @@ describe("local context at call startup", () => {
       expect(endRes.ok).toBeTrue();
       expect((await call("POST", connectionEpoch, voiceCallId)).ok).toBeTrue();
       await until(() => gateway.backgrounds.length === 2);
+      runtime.sceneSpeechStarted({ voiceSessionId: "voice-1", providerSessionId: "rtc_voice_2" });
+      expect(spoken.size).toBe(1);
       expect(gateway.backgrounds[0]!.providerSessionId).toBe("rtc_voice_1");
       expect(gateway.backgrounds[1]!.providerSessionId).toBe("rtc_voice_2");
       expect(gateway.backgrounds[1]!.brief).toBe(gateway.backgrounds[0]!.brief);
@@ -2107,6 +2201,7 @@ describe("local context at call startup", () => {
       expect(delegated.text.split("Mom (1 unread, 14:55)").length - 1).toBe(1);
       inbox.socket.close();
     } finally {
+      speech.mockRestore();
       await fixture.close();
     }
   });

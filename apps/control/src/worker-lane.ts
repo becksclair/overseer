@@ -13,6 +13,7 @@ import { z } from "zod";
 import type { CodingConsent } from "./coding-approvals.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import type { Ledger } from "./ledger.ts";
+import { ledgerHint } from "./ledger-hint.ts";
 import { handOffCodingJobs } from "./worker-jobs.ts";
 
 type JobRow = {
@@ -298,16 +299,19 @@ export function createCodingWorkerLane(options: {
     await deliver(job);
   }
 
+  const outstanding = "FROM coding_worker_jobs WHERE state IN ('launching', 'open', 'cancelling')";
+  const hasWork = ledgerHint(
+    database,
+    () => !!database.query(`SELECT 1 ${outstanding} LIMIT 1`).get(),
+  );
+
   async function sweep(resetSession?: string): Promise<void> {
     if (disposed) return;
     try {
-      if (resetSession === undefined && (await binding()) === "rejected")
-        return handOffCodingJobs(database);
-      const open = database
-        .query<JobRow, []>(
-          "SELECT * FROM coding_worker_jobs WHERE state IN ('launching', 'open', 'cancelling')",
-        )
-        .all();
+      const rejected = resetSession === undefined && (await binding()) === "rejected";
+      if (!hasWork()) return;
+      if (rejected) return handOffCodingJobs(database);
+      const open = database.query<JobRow, []>(`SELECT * ${outstanding}`).all();
       for (const job of open) {
         if (resetSession !== undefined && (job.session_id !== resetSession || isCurrent(job)))
           continue;

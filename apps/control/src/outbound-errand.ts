@@ -5084,7 +5084,9 @@ export class OutboundErrandOrchestrator {
     const nowDate = nowOverride ?? this.#now();
     const nowIso = nowDate.toISOString();
 
-    this.#store.purgeExpiredInboxItems(nowIso);
+    const due = this.#store.scheduledWorkDue(nowIso);
+    if (due.purge) this.#store.purgeExpiredInboxItems(nowIso);
+    if (!due.process) return { retriedErrandIds, escalatedErrandIds, rescheduledErrandIds };
 
     // Retry interrupted deliveries even after the phone session has gone away.
     for (const pending of this.#store.pendingWrapups()) {
@@ -5098,7 +5100,6 @@ export class OutboundErrandOrchestrator {
       }
     }
 
-    // 1. Missed callback deadline watchdog.
     // 1. Missed callback deadline watchdog.
     const overdueCallbacks = this.#store.listDueCallbackDeadlines(nowIso);
     for (const errand of overdueCallbacks) {

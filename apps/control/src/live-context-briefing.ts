@@ -13,11 +13,13 @@ import {
   type GoogleCalendarReadBinding,
 } from "./google-calendar-read.ts";
 import { ownerCardEntries, type OwnerCardEntries } from "./hindsight-collective.ts";
-import type { HindsightBackgroundItem, HindsightIntegration } from "./hindsight-capture.ts";
+import { AmbientDelivery, type AmbientSource } from "./ambient-delivery.ts";
+import type { HindsightBackgroundItem } from "./hindsight-capture.ts";
 import { NOW_FOLLOWUP_NOTE_PATH, NOW_FOLLOWUP_SECTIONS } from "./now-followup-tool.ts";
 import { obsidianReadNoteToolName, type ObsidianReadBinding } from "./obsidian-read.ts";
 import {
   DEFAULT_FORBIDDEN_MARKDOWN_SECTIONS,
+  findClosedFenceLineIndices,
   scrubPersonalData,
 } from "./personal-data-scrubber.ts";
 import {
@@ -63,6 +65,9 @@ export const liveContextFixtureSchema = z
     ownerCard: ownerCardEntries.optional(),
     personalReferenceText: z.string().optional(),
     nowMdText: z.string().optional(),
+    homeText: z.string().optional(),
+    groceriesText: z.string().optional(),
+    shoppingText: z.string().optional(),
     brainRule: z.string().optional(),
     learnedProcedures: z.array(z.string()).default([]),
     hindsightStartupMemories: z
@@ -385,7 +390,10 @@ function formatOwnerCard(entries: OwnerCardEntries, locale: VoiceLocale) {
 }
 
 export type OwnerBriefingSources = {
-  ownerCard?: HindsightIntegration["ownerCard"];
+  ownerCard?: {
+    current(): OwnerCardEntries;
+    refresh(): Promise<import("./hindsight-collective.ts").OwnerCardRefresh | void>;
+  };
   listRecentEpisodes?: (options?: {
     nowMs?: number;
     limit?: number;
@@ -396,6 +404,7 @@ export type OwnerBriefingSources = {
   ) => Promise<readonly HindsightBackgroundItem[]>;
   personalReference?: () => PersonalReferenceReadBinding | undefined;
   obsidianRead?: () => ObsidianReadBinding | undefined;
+  dashboardRead?: () => ObsidianReadBinding | undefined;
   googleCalendarRead?: GoogleCalendarReadBinding;
   t3Inspector?: Pick<T3ReadOnlyInspector, "listThreads">;
   listReminders?: () => {
@@ -419,10 +428,19 @@ export type OwnerBriefingArea =
   | "t3_threads"
   | "memory";
 
+type LateBrief = {
+  isCurrent?: () => boolean;
+  source: AmbientSource;
+  brief: string;
+  trust: "owner_memory" | "untrusted";
+};
 export type OwnerStartupBriefing = {
+  delivery: AmbientDelivery;
+  startupSources: AmbientSource[];
   /** Compact fenced briefing to embed in initial `session.instructions`. Undefined if nothing to add. */
   instructionsBlock?: string;
   ownerProfile?: string;
+  isCardCurrent?: () => boolean;
   ambientBlock?: string;
   /** Short situational cue for the initial connect greeting (time-of-day, last call recency, open loops). */
   greetingHint?: string;
@@ -435,8 +453,11 @@ export type OwnerStartupBriefing = {
   /** True if personal-read or untrusted external sources (Obsidian, calendar, coding threads) were embedded at startup. */
   hasUntrustedExternal: boolean;
   /** Resolves late-arriving async sections (finished after pre-connect budget) for silent post-connect append. */
-  lateBriefs: Promise<Array<{ brief: string; trust: "owner_memory" | "untrusted" }>>;
+  lateBriefs: Promise<LateBrief | undefined>[];
 };
+
+const lateSection = (title: string, lines: string[]) =>
+  lines.length ? title + ":\n" + lines.join("\n") : undefined;
 
 function clean(value: string, maxChars: number): string {
   const flat = value
@@ -536,36 +557,105 @@ export function summarizePersonalReference(rawMarkdown: string, maxBytes = 1_400
   return takeWithinBytes(lines, maxBytes);
 }
 
-/**
- * Extracts concise open bullets from `00 System/Now.md` under `Needs review`, `Assistant Tasks`,
- * and `Waiting` (skipping completed `[x]` checkboxes).
- */
-export function summarizeNowFollowups(rawMarkdown: string, maxBytes = 1_000): string[] {
-  const scrubbed = scrubPersonalData(rawMarkdown, {
+function dashboardLines(markdown: string) {
+  const lines = scrubPersonalData(markdown, {
     forbiddenSections: EXTRA_FORBIDDEN_BRIEFING_SECTIONS,
     stripForbiddenSections: true,
-  });
-  const targetSections = new Set(NOW_FOLLOWUP_SECTIONS.map((s) => s.toLowerCase()));
-  const lines: string[] = [];
-  let currentSection: string | undefined;
-  for (const rawLine of scrubbed.split(/\r?\n/u)) {
+  })
+    .replace(/<!--[\s\S]*?(?:-->|$)/gu, "")
+    .split(/\r?\n/u);
+  const fenced = findClosedFenceLineIndices(lines);
+  return lines.filter((_, index) => !fenced.has(index));
+}
+
+function noteLabel(text: string) {
+  return text.replace(
+    /!?\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/gu,
+    (_, path: string, title?: string) => title ?? path.split("/").pop() ?? "",
+  );
+}
+
+const nowSections = new Set(
+  [...NOW_FOLLOWUP_SECTIONS, "Focus", "Open Loops", "Brave Next-up", "Keep Warm"].map((name) =>
+    name.toLowerCase(),
+  ),
+);
+
+export function summarizeNowFollowups(rawMarkdown: string, maxBytes = 1_000): string[] {
+  const groups = new Map<string, string[]>();
+  let section: string | undefined;
+  for (const rawLine of dashboardLines(rawMarkdown)) {
     const line = rawLine.trim();
-    if (!line) continue;
-    const hMatch = /^#{1,4}\s+(.+?)(?:\s+#+)?$/u.exec(line);
-    if (hMatch) {
-      const title = hMatch[1]!.trim();
-      currentSection = targetSections.has(title.toLowerCase()) ? title : undefined;
+    const heading = /^#{1,6}\s+(.+?)(?:\s+#+)?$/u.exec(line)?.[1];
+    if (heading) {
+      section = nowSections.has(heading.toLowerCase()) ? heading : undefined;
       continue;
     }
-    if (!currentSection) continue;
-    if (/^[-*•]\s*\[[xX]\]/.test(line)) continue;
-    const item = line.replace(/^[-*•]\s*(?:\[\s*\]\s*)?/u, "").trim();
-    if (item.length < 3) continue;
-    lines.push(`- [${currentSection}] ${clean(item, 140)}`);
-    if (lines.length >= 10) break;
+    const match = /^[-*•]\s+(?!\[[^ ]\])(?:\[ \]\s*)?(.+)/u.exec(line);
+    if (!section || !match) continue;
+    const label = clean(noteLabel(match[1]!), 140);
+    if (!label) continue;
+    if (!groups.has(section)) groups.set(section, []);
+    groups.get(section)!.push("- [" + section + "] " + label);
   }
-  return takeWithinBytes(lines, maxBytes);
+  const ranked: string[] = [];
+  for (let i = 0; ; i++) {
+    const round = [...groups.values()].flatMap((items) => items[i] ?? []);
+    if (!round.length) break;
+    ranked.push(...round);
+  }
+  return takeWithinBytes(ranked, maxBytes);
 }
+
+const lists = ["Groceries", "Shopping"] as const;
+function activeLists(text: string) {
+  const embeds = new Set(
+    dashboardLines(text).map(
+      (line) => /^\s*(?:>\s*)?!\[\[([^|\]]+?)(?:\.md)?(?:\|[^\]]*)?\]\]/iu.exec(line)?.[1],
+    ),
+  );
+  return lists.filter((name) => embeds.has(name));
+}
+
+function openErrands(markdown: string, list: (typeof lists)[number]): string[] {
+  const sections =
+    list === "Groceries"
+      ? ["Need Soon", "Whenever"]
+      : ["Urgent", "Ready to compare", "Ready for review"];
+  const items = new Map<string, Set<string>>();
+  let section: string | undefined;
+  for (const line of dashboardLines(markdown)) {
+    if (/^#{1,6}\s/u.test(line)) {
+      section = sections.find((name) => line.trim() === "## " + name);
+      continue;
+    }
+    const match = /^\s*[-*+]\s+\[ \]\s+(.+)/u.exec(line);
+    if (!section || !match) continue;
+    const label = clean(noteLabel(match[1]!), match[1]!.length);
+    if (!label) continue;
+    if (!items.has(section)) items.set(section, new Set());
+    items.get(section)!.add(label);
+  }
+  return [...items].map(
+    ([heading, entries]) => "- [" + list + " · " + heading + "] " + [...entries].join(", "),
+  );
+}
+
+const localNotes = {
+  reference: { path: "", summarize: summarizePersonalReference, fixture: "personalReferenceText" },
+  now: { path: NOW_FOLLOWUP_NOTE_PATH, summarize: summarizeNowFollowups, fixture: "nowMdText" },
+  home: { path: "Home.md", summarize: activeLists, fixture: "homeText" },
+  Groceries: {
+    path: "Groceries.md",
+    summarize: (text: string) => openErrands(text, "Groceries"),
+    fixture: "groceriesText",
+  },
+  Shopping: {
+    path: "Shopping.md",
+    summarize: (text: string) => openErrands(text, "Shopping"),
+    fixture: "shoppingText",
+  },
+} as const;
 
 function domainPriority(domain?: string): number {
   if (!domain) return 2;
@@ -776,8 +866,9 @@ function extractUntrustedObject(result: unknown): Record<string, unknown> | unde
 }
 
 export class LiveContextBriefingBuilder {
+  readonly #cardTotals = { spokenCalls: 0, cardBeforeFirstSpeech: 0 };
   #localNotes = new Map<
-    "reference" | "now",
+    keyof typeof localNotes,
     CacheEntry<string[]> & { sessionId: string; revision: string }
   >();
   #invalidation = new AbortController();
@@ -821,6 +912,7 @@ export class LiveContextBriefingBuilder {
 
   async prepareOwnerBriefing(input: {
     sessionId: string;
+    delivery?: AmbientDelivery;
     timeZone?: string;
     locale?: VoiceLocale;
     signal?: AbortSignal;
@@ -904,32 +996,67 @@ export class LiveContextBriefingBuilder {
 
     const privatePersona = input.personaId === "sky" || input.personaId === "marta";
     const card = privatePersona && !fixture ? this.sources.ownerCard : undefined;
-    const cardTask = card?.refresh().catch(() => undefined);
-    const personalRefTask = this.#localNote("reference", input.sessionId, nowMs, fetchSignal);
-    const nowMdTask = this.#localNote("now", input.sessionId, nowMs, fetchSignal);
+    const delivery = input.delivery ?? new AmbientDelivery(card ? this.#cardTotals : undefined);
+    const cardTask = card?.refresh().catch(() => "unavailable" as const);
+    void cardTask?.then((outcome) =>
+      delivery.ready("card", outcome || (card?.current().length ? "ready" : "empty")),
+    );
+    const firstReady = Promise.withResolvers<void>();
+    const deadline =
+      cardTask && !input.refresh
+        ? Promise.race([
+            cardTask.then(() => {}),
+            firstReady.promise,
+            ...(input.sidebandReady ? [input.sidebandReady] : []),
+          ])
+        : input.sidebandReady;
+    const track = <T extends readonly unknown[]>(source: AmbientSource, task: Promise<T>) => {
+      void task.then(
+        (value) => {
+          delivery.ready(source, value.length ? "ready" : "empty");
+          if (value.length && !input.sidebandReady) firstReady.resolve();
+        },
+        () => delivery.ready(source, "unavailable"),
+      );
+      return task;
+    };
+    const personalRefTask = track(
+      "reference",
+      this.#localNote("reference", input.sessionId, nowMs, fetchSignal),
+    );
+    const nowMdTask = track(
+      "now",
+      this.#localNote("now", input.sessionId, nowMs, fetchSignal, false, privatePersona),
+    );
+    const errandsTask = track(
+      "errands",
+      privatePersona ? this.#errands(input.sessionId, nowMs, fetchSignal) : Promise.resolve([]),
+    );
     // A queued startup result may already be cached even if it never reached
     // the call. Only local notes have revisions we can revalidate on refresh.
     if (input.refresh) this.#clearRemoteCaches();
-    const hindsightTask = this.#loadHindsightDossier(nowMs, fetchSignal);
-    const calendarTask = this.#loadCalendar(nowMs, fetchSignal);
-    const t3Task = this.#loadT3Threads(nowMs, fetchSignal);
+    const hindsightTask = track("recall", this.#loadHindsightDossier(nowMs, fetchSignal));
+    const calendarTask = track("calendar", this.#loadCalendar(nowMs, fetchSignal));
+    const t3Task = track("threads", this.#loadT3Threads(nowMs, fetchSignal));
 
-    const [personalRefRace, nowMdRace, hindsightRace, calendarRace, t3Race, cardRace] =
+    const [personalRefRace, nowMdRace, errandsRace, hindsightRace, calendarRace, t3Race, cardRace] =
       await Promise.all([
-        raceWithTimeout(personalRefTask, budgetMs, input.sidebandReady),
-        raceWithTimeout(nowMdTask, budgetMs, input.sidebandReady),
-        raceWithTimeout(hindsightTask, budgetMs, input.sidebandReady),
-        raceWithTimeout(calendarTask, budgetMs, input.sidebandReady),
-        raceWithTimeout(t3Task, budgetMs, input.sidebandReady),
+        raceWithTimeout(personalRefTask, budgetMs, deadline),
+        raceWithTimeout(nowMdTask, budgetMs, deadline),
+        raceWithTimeout(errandsTask, budgetMs, deadline),
+        raceWithTimeout(hindsightTask, budgetMs, deadline),
+        raceWithTimeout(calendarTask, budgetMs, deadline),
+        raceWithTimeout(t3Task, budgetMs, deadline),
         // Compaction replaces the briefing in one shot. The card request already
         // has a deadline, so let it settle before reading the refreshed cache.
         cardTask && !input.refresh
-          ? raceWithTimeout(cardTask, budgetMs, input.sidebandReady)
+          ? raceWithTimeout(cardTask, budgetMs, deadline)
           : cardTask?.then(() => ({ done: true as const })),
       ]);
 
     const personalRefLines = personalRefRace.done ? personalRefRace.value : [];
     const nowMdLines = nowMdRace.done ? nowMdRace.value : [];
+    const errands = errandsRace.done ? errandsRace.value : [];
     const hindsightItems = hindsightRace.done ? hindsightRace.value : [];
     const calendarEvents = calendarRace.done ? calendarRace.value : [];
     const t3Threads = t3Race.done ? t3Race.value : [];
@@ -953,6 +1080,7 @@ export class LiveContextBriefingBuilder {
       calendarLines.length > 0 ||
       reminderLines.length > 0 ||
       nowMdLines.length > 0 ||
+      errands.length > 0 ||
       workGraphLines.length > 0 ||
       t3Lines.length > 0;
 
@@ -1083,6 +1211,14 @@ export class LiveContextBriefingBuilder {
           })),
         );
       }
+      rawWorkEntries.push(
+        ...errands.map((text): BriefingLine => ({
+          text,
+          untrusted: true,
+          area: "now_md",
+          fingerprint: true,
+        })),
+      );
       if (inFlightEntries.length > 0) {
         rawWorkEntries.push(
           { text: isEs ? "Trabajo activo en marcha:" : "Active work in flight:" },
@@ -1190,71 +1326,121 @@ export class LiveContextBriefingBuilder {
     }
 
     // Any slow source that missed the pre-connect budget can still land quietly right after connect.
-    const lateBriefs = (async () => {
-      const results: Array<{ brief: string; trust: "owner_memory" | "untrusted" }> = [];
-      if (card && cardTask && !cardRace?.done) {
-        await cardTask;
-        const latest = formatOwnerCard(card.current(), locale);
-        if (latest) results.push({ brief: latest, trust: "owner_memory" });
-      }
-      if (!personalRefRace.done) {
-        const lines = await personalRefTask.catch(() => []);
-        if (lines.length > 0) {
-          results.push({
-            brief: `${isEs ? "Notas de perfil de Bex" : "Owner profile notes"}:\n${lines.join("\n")}`,
-            trust: "untrusted",
-          });
-        }
-      }
-      if (!hindsightRace.done) {
-        const items = await hindsightTask.catch(() => []);
-        const lines = formatHindsightMemories(items, {
-          maxItems: 8,
-          maxBytes: 1_200,
-          exclude: includedFingerprints,
-          locale,
-        });
-        if (lines.length > 0) {
-          results.push({
-            brief: `${isEs ? "Recuerdos sobre Bex y vuestra relación" : "Recalled memories about Bex & us"}:\n${lines.join("\n")}`,
-            trust: "owner_memory",
-          });
-        }
-      }
-      if (!nowMdRace.done) {
-        const lines = await nowMdTask.catch(() => []);
-        if (lines.length > 0) {
-          results.push({
-            brief: `${isEs ? "Elementos abiertos de Now.md (al empezar la llamada)" : "Now.md open items (as of call start)"}:\n${lines.join("\n")}`,
-            trust: "untrusted",
-          });
-        }
-      }
-      if (!t3Race.done) {
-        const threads = await t3Task.catch(() => []);
-        const lines = formatT3Threads(threads, locale);
-        if (lines.length > 0) {
-          results.push({
-            brief: `${isEs ? "Hilos activos de T3 Code (al empezar la llamada — delega para comprobar el estado en vivo)" : "Active T3 Code threads (as of call start — delegate to verify live state)"}:\n${lines.join("\n")}`,
-            trust: "untrusted",
-          });
-        }
-      }
-      if (!calendarRace.done) {
-        const events = await calendarTask.catch(() => []);
-        const lines = formatUpcomingCalendar(events, nowMs, clock.resolvedZone, locale);
-        if (lines.length > 0) {
-          results.push({
-            brief: `${isEs ? "Agenda próxima (al empezar la llamada)" : "Upcoming calendar (as of call start)"}:\n${lines.join("\n")}`,
-            trust: "untrusted",
-          });
-        }
-      }
-      return results;
-    })();
+    const lateBriefs: OwnerStartupBriefing["lateBriefs"] = [];
+    const startupSources: AmbientSource[] = [];
+    const late = (
+      source: AmbientSource,
+      task: Promise<string | undefined>,
+      trust: LateBrief["trust"] = "untrusted",
+    ) => {
+      lateBriefs.push(task.then((brief) => (brief ? { source, brief, trust } : undefined)));
+    };
+    if (profile) startupSources.push("card");
+    if (card && cardTask && !cardRace?.done)
+      lateBriefs.push(
+        cardTask.then(() => {
+          const entries = card.current();
+          const brief = formatOwnerCard(entries, locale);
+          return brief
+            ? {
+                source: "card",
+                brief,
+                trust: "owner_memory",
+                isCurrent: () => card.current() === entries,
+              }
+            : undefined;
+        }),
+      );
+    if (!personalRefRace.done)
+      late(
+        "reference",
+        personalRefTask.then((lines) =>
+          lateSection(isEs ? "Notas de perfil de Bex" : "Owner profile notes", lines),
+        ),
+      );
+    if (!hindsightRace.done)
+      late(
+        "recall",
+        hindsightTask.then((items) =>
+          lateSection(
+            isEs ? "Recuerdos sobre Bex y vuestra relación" : "Recalled memories about Bex & us",
+            formatHindsightMemories(items, {
+              maxItems: 8,
+              maxBytes: 1_200,
+              exclude: includedFingerprints,
+              locale,
+            }),
+          ),
+        ),
+        "owner_memory",
+      );
+    if (!nowMdRace.done)
+      late(
+        "now",
+        nowMdTask.then((lines) =>
+          lateSection(
+            isEs
+              ? "Elementos abiertos de Now.md (al empezar la llamada)"
+              : "Now.md open items (as of call start)",
+            lines,
+          ),
+        ),
+      );
+    if (
+      !errandsRace.done ||
+      errands.some((text) => !keptEntries.some((entry) => entry.text === text))
+    ) {
+      late(
+        "errands",
+        errandsTask.then((lines) =>
+          lateSection(
+            isEs ? "Compras pendientes" : "Open errands",
+            lines.filter((text) => !keptEntries.some((entry) => entry.text === text)),
+          ),
+        ),
+      );
+    }
+    if (!t3Race.done)
+      late(
+        "threads",
+        t3Task.then((threads) =>
+          lateSection(
+            isEs
+              ? "Hilos activos de T3 Code (al empezar la llamada — delega para comprobar el estado en vivo)"
+              : "Active T3 Code threads (as of call start — delegate to verify live state)",
+            formatT3Threads(threads, locale),
+          ),
+        ),
+      );
+    if (!calendarRace.done)
+      late(
+        "calendar",
+        calendarTask.then((events) =>
+          lateSection(
+            isEs
+              ? "Agenda próxima (al empezar la llamada)"
+              : "Upcoming calendar (as of call start)",
+            formatUpcomingCalendar(events, nowMs, clock.resolvedZone, locale),
+          ),
+        ),
+      );
+    for (const [source, lines] of [
+      ["reference", personalRefLines],
+      ["recall", memoryLines],
+      ["now", nowMdLines],
+      ["errands", errands],
+      ["calendar", calendarLines],
+      ["threads", t3Lines],
+    ] as const) {
+      if (lines.some((line) => includedFingerprints.has(normalizeBriefFingerprint(line))))
+        startupSources.push(source);
+    }
 
     return {
+      delivery,
+      startupSources,
       ownerProfile: profile,
+      isCardCurrent: card && profile ? () => card.current() === cardEntries : undefined,
       ambientBlock: wrapped?.instructionsBlock,
       ...(instructionsBlock ? { instructionsBlock } : {}),
       ...(greetingHint ? { greetingHint } : {}),
@@ -1266,24 +1452,39 @@ export class LiveContextBriefingBuilder {
     };
   }
 
+  async #errands(sessionId: string, nowMs: number, signal: AbortSignal) {
+    const active = await this.#localNote("home", sessionId, nowMs, signal);
+    return (
+      await Promise.all(
+        lists
+          .filter((name) => active.includes(name))
+          .map((name) => this.#localNote(name, sessionId, nowMs, signal)),
+      )
+    ).flat();
+  }
+
   async #localNote(
-    kind: "reference" | "now",
+    kind: keyof typeof localNotes,
     sessionId: string,
     nowMs: number,
     signal: AbortSignal,
     idle = false,
+    dashboard = true,
   ): Promise<string[]> {
     const reference = kind === "reference";
-    const summarize = reference ? summarizePersonalReference : summarizeNowFollowups;
+    const { path, summarize, fixture: field } = localNotes[kind];
     const fixture = this.sources.fixture;
     if (fixture) {
-      const text = reference ? fixture.personalReferenceText : fixture.nowMdText;
+      const text = fixture[field];
       return text === undefined ? [] : summarize(text);
     }
     try {
-      const source = reference ? this.sources.personalReference?.() : this.sources.obsidianRead?.();
+      const source = reference
+        ? this.sources.personalReference?.()
+        : ((dashboard ? this.sources.dashboardRead?.() : undefined) ??
+          (kind === "now" ? this.sources.obsidianRead?.() : undefined));
       if (!source || (idle && !source.briefingRevision)) return [];
-      const revision = await source.briefingRevision?.(NOW_FOLLOWUP_NOTE_PATH);
+      const revision = await source.briefingRevision?.(path);
       if (signal.aborted) return [];
       const cached = this.#localNotes.get(kind);
       const ttl = reference ? DOSSIER_CACHE_TTL_MS : FAST_CACHE_TTL_MS;
@@ -1299,7 +1500,7 @@ export class LiveContextBriefingBuilder {
       if (!binding) return [];
       const result = await binding.invoke(
         reference ? readPersonalReferenceToolName : obsidianReadNoteToolName,
-        reference ? {} : { path: NOW_FOLLOWUP_NOTE_PATH },
+        reference ? {} : { path },
         { toolCallId: `briefing-${reference ? "personal-ref" : "now-md"}:${nowMs}`, signal },
       );
       const data = extractUntrustedObject(result);

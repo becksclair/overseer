@@ -1,3 +1,4 @@
+import { deviceCalendar, type DeviceCalendar } from "./device-calendar.ts";
 import { standingInstructionChangeSchema } from "@overseer/protocol";
 import { liveStandingGuidance, bindStandingTools, standingTools } from "./standing-instructions.ts";
 import { PUBLIC_WEB_TOOL_NAMES } from "./public-web-verify.ts";
@@ -363,6 +364,7 @@ type SocketData = {
   principal: AuthPrincipal;
   actionProvider?: Provider;
   callLocality?: boolean;
+  callCalendar?: boolean;
   intentActions?: boolean;
   desktopSnapshotActions?: boolean;
   actionApprovalCards?: boolean;
@@ -675,6 +677,7 @@ export type ControlServiceOptions = {
   ) => VoiceCallEndOutcome | Promise<VoiceCallEndOutcome>;
   /** Receives structured voice-call hangup tool events for logging/telemetry. */
   onVoiceCallToolEvent?: (event: VoiceCallToolEvent) => void;
+  onCallCalendar?: (sessionId: string, connectionEpoch: number, snapshot: DeviceCalendar) => void;
   /** Receives validated mid-call motion state reports (or null to clear) from the device. */
   onCallMotion?: (sessionId: string, connectionEpoch: number, motion: CallMotion | null) => void;
   /** Dual-auth 1Password secret plane (`@1password/sdk@0.6.0`). */
@@ -5360,6 +5363,17 @@ export function createControlService(options: ControlServiceOptions = {}) {
               }
             })();
             const generation = ledger.operatorGeneration(init.sessionId);
+            data.callCalendar =
+              value.callCalendar === 1 &&
+              !!voiceCallId &&
+              !!options.onCallCalendar &&
+              data.principal.kind === "device" &&
+              init.owner === "android" &&
+              init.provider === "openai" &&
+              !requestsPhoneCall &&
+              (persona.id === "sky" || persona.id === "marta") &&
+              !options.isPhoneCallSession?.(init.sessionId) &&
+              options.sessionTrustTier?.(init.sessionId) === "owner";
             const privateGemini =
               init.provider === "gemini" &&
               init.sessionChannel !== "phone_call" &&
@@ -5377,6 +5391,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 type: "session",
                 sessionId: init.sessionId,
                 connectionEpoch: epoch,
+                ...(data.callCalendar && { callCalendar: 1 }),
                 provider: init.provider,
                 recipientId: data.clientId,
                 owner: init.owner,
@@ -5548,6 +5563,25 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (value?.type === "phone.result") {
             if (data.actionProvider || data.callLocality || data.desktopSnapshotActions)
               phoneActions.receive(socket, value);
+            return;
+          }
+          if (value?.type === "call.calendar") {
+            if (
+              !data.callCalendar ||
+              !data.sessionId ||
+              !data.epoch ||
+              value.sessionId !== data.sessionId ||
+              value.connectionEpoch !== data.epoch ||
+              options.isPhoneCallSession?.(data.sessionId) ||
+              options.sessionTrustTier?.(data.sessionId) !== "owner" ||
+              !ownsCompanion(data)
+            )
+              return;
+            const snapshot = deviceCalendar.safeParse(value);
+            if (snapshot.success) {
+              data.callCalendar = false;
+              options.onCallCalendar?.(data.sessionId, data.epoch, snapshot.data);
+            }
             return;
           }
           if (value?.type === "call.motion") {

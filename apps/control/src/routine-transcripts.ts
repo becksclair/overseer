@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import { readFileSync } from "node:fs";
 import { hostname } from "node:os";
 import type { BrainTranscriptRecord, BrainTranscripts } from "@overseer/brain-operator";
+import { ledgerHint } from "./ledger-hint.ts";
 
 /**
  * Brain transcripts of scheduled routine runs (ADR 0001, ADR 0004). They belong to their run, not
@@ -109,10 +110,22 @@ export function ownerLost(runOwner: RoutineOwner | null, self: RoutineOwner): bo
 export class RoutineTranscriptStore {
   readonly #database: Database;
   readonly #transaction: Transaction;
+  readonly #oldestSettled: () => number | null;
 
   constructor(database: Database, transaction: Transaction) {
     this.#database = database;
     this.#transaction = transaction;
+    this.#oldestSettled = ledgerHint(
+      database,
+      () =>
+        database
+          .query<{ oldest: number | null }, []>(`
+          SELECT min(settled_at) AS oldest FROM routine_executions AS e
+          WHERE state IN ('completed', 'failed')
+            AND EXISTS (SELECT 1 FROM routine_transcript_entries WHERE run_id = e.run_id)
+        `)
+          .get()!.oldest,
+    );
   }
 
   /** The brain operator's view, for routine threads only. */
@@ -132,6 +145,8 @@ export class RoutineTranscriptStore {
 
   /** Drops the payloads of runs settled more than the retention before `now`. Outcomes stay. */
   prune(now: number): number {
+    const oldest = this.#oldestSettled();
+    if (oldest === null || oldest >= now - ROUTINE_TRANSCRIPT_RETENTION_MS) return 0;
     return this.#database
       .query(
         `DELETE FROM routine_transcript_entries WHERE run_id IN (

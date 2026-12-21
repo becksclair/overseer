@@ -72,8 +72,8 @@ describe("routine transcripts", () => {
     expect(db.routineTranscripts.prune(NOW)).toBe(0);
     settle("completed", NOW - ROUTINE_TRANSCRIPT_RETENTION_MS + DAY);
     expect(db.routineTranscripts.prune(NOW)).toBe(0);
-    settle("completed", NOW - ROUTINE_TRANSCRIPT_RETENTION_MS - 1);
-    expect(db.routineTranscripts.prune(NOW)).toBe(1);
+    expect(db.routineTranscripts.prune(NOW + DAY)).toBe(0);
+    expect(db.routineTranscripts.prune(NOW + DAY + 1)).toBe(1);
     expect(db.routineTranscripts.records(runId)).toEqual([]);
     // The outcome itself stays.
     expect(

@@ -97,6 +97,7 @@ struct Enrollment: Codable {
     var record = key
     record[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
     record[kSecValueData as String] = try JSONEncoder().encode(device)
+    UserDefaults.standard.removeObject(forKey: CallCalendar.key)
     guard SecItemAdd(record as CFDictionary, nil) == errSecSuccess else {
       throw DeviceError("Could not store enrollment")
     }

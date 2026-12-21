@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { addDiagnosticSink, type DiagnosticFields } from "./diagnostic-note.ts";
 import { environmentSecrets, registerRuntimeSecret, sanitize } from "./diagnostic-sanitize.ts";
 import type { LiveVideoInspectionSnapshot } from "./analysis-tools.ts";
+import type { AmbientDelivery } from "./ambient-delivery.ts";
 import type { OwnerBriefingArea } from "./live-context-briefing.ts";
 
 export type AnalysisMemoryProvenanceEntry = {
@@ -45,6 +46,7 @@ export type AnalysisContextAtTurnRecord = {
   capturedAt: string;
   capturedAtMs: number;
   memory: AnalysisMemoryProvenance;
+  ambient?: ReturnType<AmbientDelivery["snapshot"]>;
   toolsAvailable: {
     boundCount: number;
     boundTools: string[];
@@ -86,6 +88,7 @@ type LiveContext = {
   desktopAccessMode: "on" | "read" | "off";
   video: LiveVideoInspectionSnapshot;
   briefing?: readonly OwnerBriefingArea[];
+  ambient?: AnalysisContextAtTurnRecord["ambient"];
   recallAvailable: boolean;
 };
 type Source = "hindsight" | "background_lookup" | "late_briefing";
@@ -426,6 +429,7 @@ export class AnalysisContextLedger {
       sessionId: identifier(id),
       capturedAt: new Date(at).toISOString(),
       capturedAtMs: at,
+      ...(live.ambient && { ambient: live.ambient }),
       ...evidence,
       evidenceGrounding: grounding(evidence),
       toolsAvailable: {
