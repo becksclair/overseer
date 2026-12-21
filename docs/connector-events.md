@@ -2,6 +2,16 @@
 
 Overseer can subscribe to events advertised by a portable plugin's MCP server (for example, WhatsApp chat activity from `waconnectd`) and deliver verified, read-only summaries to the Watch rules broker without exposing the Owner's control plane to the public internet.
 
+## WhatsApp during a call
+
+With a working events origin and the enabled `whatsapp-mcp/whatsapp` plugin, Overseer registers `whatsapp.chat_activity` and `whatsapp.send_failed` once. It retries initial failures and respects existing filters, pauses and subsequent removals. Changing the server identity requires a new subscription. A custom instruction or pointer-only subscription retains the generic connector path.
+
+At startup the read-only tools supply unread DMs, possible outstanding replies and group messages with the connector's `possible_mention` signal for the owner. The connector matches a standalone @number for the owner. Adjacent messages and quoted replies alone do not qualify. This lookup runs silently without an events origin.
+
+For the default subscriptions a push supplies a chat pointer. Overseer searches the named chat from the last delivered message with one second of overlap. It checks older unread messages when fresh and delayed messages arrive together. If no new message appears, it also searches earlier history. The initial search starts at subscription time within inbox retention to cover delayed delivery. It deduplicates messages by chat and message ID. Ordinary arrivals update the private inbox and context silently. For a direct response after an accepted connector send in the same chat during an owner call, the Decisions model checks the incoming message against the outbound question and current owner turns. A relevant answer or a send failure can prompt Kate at an idle moment. Another client of the same connector is not identified by the WhatsApp message. Reply prepares a local draft request using the chat and message IDs. Mark read changes only the Overseer card.
+
+Run `bun run voice:whatsapp` with the voice self-test credentials and a desktop display (on headless Linux use `xvfb-run -a bun run voice:whatsapp`). It uses a live voice model, isolated home and local synthetic MCP account, replaces the plugin mid-call, pushes signed activity and checks speech and unread cards. It never sends real WhatsApp messages. The real daemon replay below separately verifies the connector responses used for startup and live reads.
+
 ## Architecture
 
 ### MCP Events client (`PortableMcpPool` + MCP events support)
@@ -33,7 +43,7 @@ Public snapshots and subscription summaries structurally omit the callback token
 - **Subscribe:** `POST /v1/plugins/events/subscriptions` validates the event descriptor and arguments, persists a `pending` subscription before the RPC, sends `events/subscribe` with a fresh Standard Webhooks secret and callback URL, and activates only after the remote accepts the signed verification challenge.
 - **Webhook ingress:** `POST /v1/plugins/events/webhook/:token` verifies the Standard Webhooks signature and timestamp, validates the envelope and payload schema, records a durable receipt, and acknowledges with `{ "ok": true }`. A repeated `Webhook-Id` returns `200 { "ok": true, "duplicate": true }` without dispatching again.
 - **Lifecycle:** updates pause/resume and preferences via `PATCH /v1/plugins/events/subscriptions/:id`, revokes via `DELETE /v1/plugins/events/subscriptions/:id`, migrates callbacks when `OVERSEER_EVENTS_ORIGIN` changes, renews leases in the background, retains previous secrets during rotation, and scrubs subscription secrets from errors.
-- **Plugin teardown:** disabling, uninstalling, or replacing a plugin revokes its active subscriptions under a revocation fence before grants are invalidated.
+- **Plugin teardown:** Disabling or uninstalling a plugin revokes its subscriptions. A replacement keeps and renews existing callbacks only for the same granted HTTP server, including endpoint, headers and authentication configuration. An incompatible replacement revokes them. Paused subscriptions stay paused. A transient renewal failure enters the normal retry path.
 
 The snapshot endpoint `GET /v1/plugins/events` returns `configured`, `eventsOrigin`, `allowLoopback`, cached catalogs, and safe subscription summaries.
 

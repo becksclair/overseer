@@ -435,6 +435,14 @@ export class ConnectorEventStore {
     });
   }
 
+  /** Keep the existing callback live through a compatible upgrade, including a daemon restart. */
+  requestRenewal(id: string): void {
+    this.#database.run(
+      "UPDATE connector_event_subscriptions SET refresh_before_ms = NULL WHERE id = ? AND state IN ('active', 'degraded', 'paused')",
+      [id],
+    );
+  }
+
   /** Marks a `pending`, `degraded` or `active` subscription active after a remote subscription. */
   activateSubscription(
     id: string,

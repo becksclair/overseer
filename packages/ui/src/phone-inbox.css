@@ -507,6 +507,64 @@
   border-color: var(--t3-focus);
 }
 
+.phone-inbox-drawer-mount:has(.phone-inbox-preview) {
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  row-gap: 0;
+}
+
+.phone-inbox-preview {
+  pointer-events: auto;
+  justify-self: stretch;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0.25rem;
+  padding-inline: 0.7rem 0.3rem;
+  border: 1px solid var(--t3-border);
+  border-radius: 0.85rem;
+  background: var(--t3-sheet-solid);
+  box-shadow: 0 4px 14px var(--t3-drawer-shadow);
+}
+
+.phone-inbox-preview__detail {
+  display: grid;
+  min-height: 2.75rem;
+  align-content: center;
+  color: var(--t3-foreground);
+  background: transparent;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  font-size: 0.8rem;
+  text-align: start;
+  cursor: pointer;
+}
+
+.phone-inbox-preview__detail > * {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.phone-inbox-preview__detail span {
+  color: var(--t3-foreground-secondary);
+}
+
+.phone-inbox__draft-error {
+  grid-column: 1 / -1;
+  font-size: 0.78rem;
+  padding-bottom: 0.25rem;
+}
+
+.phone-inbox-preview + .phone-inbox-drawer__trigger .phone-inbox-drawer__trigger-label {
+  display: none;
+}
+
+.chat-drawer:has(.phone-inbox-preview) .plan-checklist-host {
+  top: calc(var(--grip-height, var(--drawer-handle-height, 1.25rem)) + 3.75rem);
+}
+
 .phone-inbox-drawer__trigger-label {
   white-space: nowrap;
 }

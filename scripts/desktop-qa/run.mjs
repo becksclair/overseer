@@ -17,6 +17,7 @@ if (!marker) throw new Error("Run mise run desktop:qa from the worktree to use i
 const build = resolve("dist/desktop-qa");
 const interactive = process.argv.includes("--interactive");
 const attachments = process.argv.includes("--attachments");
+const whatsapp = process.argv.includes("--whatsapp");
 const phoneInbox = process.argv.includes("--phone-inbox");
 const look = process.argv.includes("--look");
 const apparition = process.argv.includes("--apparition");
@@ -39,6 +40,7 @@ const fixture = spawn(
     ...(permissions ? ["--permissions"] : []),
     ...(glass ? ["--glass"] : []),
     ...(phoneInbox ? ["--phone-inbox"] : []),
+    ...(whatsapp ? ["--whatsapp"] : []),
   ],
   {
     cwd: home,
@@ -353,7 +355,7 @@ try {
           .map((key) => [key, process.env[key]]),
       );
   app = await _electron.launch({
-    ...(interactive || phoneInbox
+    ...(interactive || phoneInbox || whatsapp
       ? {}
       : { recordVideo: { dir: join(home, "video"), size: { width: 520, height: 720 } } }),
     executablePath: isMac
@@ -754,6 +756,31 @@ try {
     await mkdir("test-results", { recursive: true });
     await selectQaSession(page);
     await proveApprovals(page, lines);
+    await closeApp();
+  } else if (whatsapp) {
+    await mkdir("test-results", { recursive: true });
+    await selectQaSession(page);
+    if ((await page.locator("#chat-drawer").getAttribute("data-open")) === "true")
+      await page.locator("#chat-drawer-toggle").click();
+    const arrival = page.locator(".phone-inbox-arrival");
+    await arrival.waitFor({ timeout: 6000 });
+    await arrival.click();
+    const preview = page.locator(".phone-inbox-preview");
+    await preview.waitFor({ timeout: 6000 });
+    for (const theme of ["light", "dark"]) {
+      await useTheme(page, theme);
+      await page.screenshot({ path: `test-results/whatsapp-${theme}.png` });
+    }
+    await preview.getByRole("button", { name: "Reply" }).click();
+    const draft = await page.locator("#task-input").inputValue();
+    assert(
+      draft.includes("Draft a reply") && !draft.includes("Nora") && !draft.includes("Thursday"),
+    );
+    await preview.locator(".phone-inbox-preview__detail").click();
+    await page.locator("article[data-kind=whatsapp] .phone-inbox__review").click();
+    await page
+      .locator("article[data-kind=whatsapp][data-unread=true]")
+      .waitFor({ state: "hidden", timeout: 6000 });
     await closeApp();
   } else if (phoneInbox) {
     await mkdir("test-results", { recursive: true });

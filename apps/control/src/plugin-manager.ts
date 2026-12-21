@@ -86,6 +86,7 @@ export type PluginManagerOptions = {
     | "stateFingerprint"
     | "withPluginRevocation"
     | "revokeForPlugin"
+    | "reconcileOnce"
     | "revokeForServer"
     | "clearCachedEventsForPlugin"
   >;
@@ -498,6 +499,7 @@ export class PluginManager {
   ): Promise<PluginsSnapshot> {
     return this.#runSerialized(async () => {
       this.#assertOpen();
+      let unchanged: ReadonlySet<string> | undefined;
       const common = {
         pluginsRoot: this.#pluginsRoot,
         stateDirectory: this.options.stateDirectory,
@@ -508,9 +510,10 @@ export class PluginManager {
         replace: request.replace ?? false,
         fetchFn: this.options.fetchFn,
         githubToken: this.options.githubToken,
-        onBeforeReplace: async (pluginName: string) => {
+        onBeforeReplace: async (pluginName: string, servers: ReadonlySet<string>) => {
+          unchanged = servers;
           await this.#withConnectorRevocation(pluginName, async () => {
-            await this.options.connectorEvents?.revokeForPlugin(pluginName);
+            await this.options.connectorEvents?.revokeForPlugin(pluginName, unchanged);
             this.options.connectorEvents?.clearCachedEventsForPlugin(pluginName);
             await this.#invalidatePluginRuntime(pluginName);
           });
@@ -558,7 +561,7 @@ export class PluginManager {
       this.#clearErrorsForPlugin(installedPlugin);
       if (request.replace || request.enable === false) {
         await this.#withConnectorRevocation(installedPlugin, async () => {
-          await this.options.connectorEvents?.revokeForPlugin(installedPlugin);
+          await this.options.connectorEvents?.revokeForPlugin(installedPlugin, unchanged);
           if (request.replace) {
             this.options.connectorEvents?.clearCachedEventsForPlugin(installedPlugin);
           }
@@ -574,6 +577,7 @@ export class PluginManager {
         await this.options.secretPlane?.revokePluginSecrets(installedPlugin).catch(() => undefined);
         await this.#invalidatePluginRuntime(installedPlugin);
       }
+      if (unchanged?.size) await this.options.connectorEvents?.reconcileOnce();
       return this.#emitChange();
     });
   }

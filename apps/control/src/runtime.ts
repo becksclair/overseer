@@ -1,4 +1,12 @@
 import { liveStandingGuidance } from "./standing-instructions.ts";
+import {
+  whatsappStartup,
+  whatsappUpdates,
+  whatsappFailure,
+  recordWhatsApp,
+  unseenWhatsApp,
+  type WhatsAppRead,
+} from "./whatsapp-awareness.ts";
 import { VoiceScenes } from "./voice-scenes.ts";
 import { SQLiteError } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
@@ -886,6 +894,9 @@ export type OperatorRuntimeOptions = Omit<
       close(): Promise<void>;
     }>;
   };
+  judgeWhatsAppReply?: import("@overseer/provider-openai").WhatsAppReplyJudge;
+  whatsappRead?: WhatsAppRead;
+  whatsappEnabled?: () => boolean | undefined;
   backgroundChecksEnabled?: boolean;
   /** How long one background check may take before it is aborted. */
   quietPrepTimeoutMs?: number;
@@ -9632,6 +9643,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     lastMemoryRecallKey?: string;
   };
   const quietLanes = new Map<string, QuietLane>();
+  const whatsappSends = new Map<string, { id: string; time: number; text: string }>();
 
   const quietLaneFor = (sessionId: string): QuietLane => {
     let lane = quietLanes.get(sessionId);
@@ -10410,13 +10422,124 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     }
   }
 
+  function whatsappAvailable() {
+    return !options.whatsappEnabled || options.whatsappEnabled() === true;
+  }
+
+  async function whatsappActivity(
+    data: Record<string, unknown>,
+    timestamp: string,
+    delivery: "auto" | "badge" | "silent" | "nudge" = "auto",
+    signal = AbortSignal.timeout(20_000),
+    current = () => true,
+    eventName = "whatsapp.chat_activity",
+    subscribedAt?: string,
+  ) {
+    if (!options.whatsappRead || closing || !whatsappAvailable()) return;
+    const calls = [...openAiConnections].filter(
+      ([session, conn]) =>
+        conn.state === "ready" &&
+        !isPhoneCallSessionId(session) &&
+        sessionTrustTier(session) === "owner",
+    );
+    const updates =
+      eventName === "whatsapp.send_failed" && typeof data.proposal_id === "string"
+        ? [whatsappFailure(data.proposal_id, timestamp)]
+        : await whatsappUpdates(
+            options.whatsappRead,
+            data,
+            timestamp,
+            signal,
+            subscribedAt,
+            ledger,
+            calls.length ? whatsappSends : undefined,
+          );
+    if (closing || signal.aborted || !current() || !whatsappAvailable()) return;
+    const pending = unseenWhatsApp(ledger, updates);
+    if (!pending.length) return;
+    const plans = await Promise.all(
+      calls.map(async ([voiceSessionId, conn]) => {
+        const call = { voiceSessionId, providerSessionId: conn.providerSessionId };
+        const lane = quietLaneFor(voiceSessionId);
+        const stillHere = quietCallCurrent(call, lane);
+        if (!stillHere()) return;
+        const started = Date.parse(conn.startedAtIso ?? "");
+        const announce = new Set<string>();
+        if (delivery === "auto") {
+          const candidates = pending.filter(
+            (u) =>
+              Date.parse(u.time) >= started &&
+              (u.failed ||
+                (u.sentAt !== undefined && u.sentAt >= started && u.sentAt <= Date.parse(u.time))),
+          );
+          const ownerTurns = candidates.some((u) => !u.failed)
+            ? ledger
+                .replay(voiceSessionId, 0)
+                .events.flatMap((event) =>
+                  event.type === "UserTurnFinal" &&
+                  event.ingestionPolicy !== "exclude" &&
+                  Date.parse(event.createdAt) >= started
+                    ? [event.payload.text]
+                    : [],
+                )
+            : [];
+          for (const candidate of candidates) {
+            if (!stillHere() || signal.aborted || !current()) return;
+            if (candidate.failed) {
+              announce.add(candidate.key);
+              continue;
+            }
+            const answer = await options
+              .judgeWhatsAppReply?.(
+                {
+                  ownerTurns,
+                  chat: candidate.title,
+                  outgoing: candidate.sentText ?? "",
+                  incoming: candidate.summary,
+                  quoted: !!candidate.quoted,
+                },
+                signal,
+              )
+              .catch((error: unknown) => {
+                if (!signal.aborted) options.onError?.(error);
+                return undefined;
+              });
+            if (answer ?? candidate.quoted) announce.add(candidate.key);
+          }
+        }
+        return { call, lane, stillHere, announce };
+      }),
+    );
+    signal.throwIfAborted();
+    if (closing || !current() || !whatsappAvailable()) return;
+    const fresh = pending.filter((u) =>
+      recordWhatsApp(ledger, u, !!u.failed || plans.some((plan) => plan?.announce.has(u.key))),
+    );
+    if (!fresh.length || delivery === "badge") return;
+    const format = (items: typeof fresh) =>
+      items.map((u) => u.title + " · " + u.summary).join("\n");
+    const brief = format(fresh);
+    for (const plan of plans) {
+      if (!plan || !plan.stillHere() || sessionTrustTier(plan.call.voiceSessionId) !== "owner")
+        continue;
+      plan.lane.briefs.push(brief);
+      options.openAiRealtime?.addBackground?.({ ...plan.call, brief });
+      const relevant = delivery === "nudge" ? fresh : fresh.filter((u) => plan.announce.has(u.key));
+      if (relevant.length)
+        options.openAiRealtime?.enqueueIdleNudge?.({ ...plan.call, content: format(relevant) });
+    }
+  }
+
   async function enrichWhatsAppUnread(
     sessionId: string,
     connection: OpenAiConnection,
     surroundings: CallSurroundings,
   ) {
+    if (!whatsappAvailable()) return;
+    const read = options.whatsappRead;
     if (
       !options.backgroundReads?.unread ||
+      isPhoneCallSessionId(sessionId) ||
       options.backgroundChecksEnabled === false ||
       !options.openAiRealtime?.addBackground
     )
@@ -10438,21 +10561,35 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       return;
     }
     const locale = sessionLocale(sessionId);
-    const result = await runQuietLookup(
-      call,
-      connection.connectionEpoch,
-      controlPrompts(locale).whatsappUnreadPrompt,
-      "unread",
-    );
-    if (!result.completed || !current()) return;
-    const lane = quietLanes.get(sessionId);
-    if (!lane) return;
+    const lane = quietLaneFor(sessionId);
+    const stillOwner = quietCallCurrent(call, lane);
+    const result = read
+      ? await whatsappStartup(read, options.onError)
+      : await runQuietLookup(
+          call,
+          connection.connectionEpoch,
+          controlPrompts(locale).whatsappUnreadPrompt,
+          "unread",
+        );
+    if (
+      (!result.completed && !result.brief) ||
+      !current() ||
+      !stillOwner() ||
+      (read && !whatsappAvailable())
+    )
+      return;
     if (!result.brief) {
       lane.unread = { checked: true };
       return;
     }
-    const brief = formatWhatsAppUnreadBrief(result.brief, Date.now(), locale);
-    lane.unread = { checked: true, brief };
+    const brief = read
+      ? (locale === "es-ES"
+          ? "WhatsApp · Sin leer o pendientes"
+          : "WhatsApp · Unread or potentially actionable") +
+        "\n" +
+        result.brief
+      : formatWhatsAppUnreadBrief(result.brief, Date.now(), locale);
+    lane.unread = { checked: result.completed, brief };
     options.openAiRealtime.addBackground({
       ...call,
       brief,
@@ -10518,6 +10655,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   const closeQuietLane = (sessionId: string) => {
     const lane = quietLanes.get(sessionId);
     quietLanes.delete(sessionId);
+    if (!quietLanes.size) whatsappSends.clear();
     if (lane) delete lane.pendingContext;
     lane?.abort?.abort();
   };
@@ -12050,6 +12188,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     pendingApprovalNodes: service.pendingApprovalNodes,
     outboundErrands: outboundErrands!,
     watchRules,
+    whatsappActivity,
     callEpisodes,
     handleInstantConnectTicketInvalidated,
     handleInstantConnectTicketReplaced,

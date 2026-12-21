@@ -18,7 +18,7 @@ export type AndroidPhoneInboxHostOptions = {
   root: HTMLElement;
   client: AndroidPhoneInboxClient;
   mount: (root: HTMLElement, api: PhoneInboxApi) => PhoneInboxController;
-  /** Resolves true only for the enrolled owner companion device with an active owner session. */
+  /** Requires an enrolled owner device and active owner chat. The daemon scopes the snapshot. */
   checkEligibility: () => boolean | Promise<boolean>;
   /** Native private notification presentation; snapshots are passed in memory only. */
   notifications?: AndroidPhoneInboxNotificationBridge;
