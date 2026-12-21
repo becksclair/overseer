@@ -3126,7 +3126,8 @@ async function startGeminiMedia(
       voice: current.livePersona.provider === "gemini" ? current.livePersona.voice : "",
       sendControl: sendGeminiControl,
       onProviderEvent: (event) => {
-        if (event.kind === "turn-released") farewell?.completeTurn();
+        if (event.kind === "turn-released")
+          farewell?.completeTurn(event.hangupRequested ? event.turn.input : undefined);
         if (event.kind === "output-resumed") farewell?.resumeOutput();
         if (event.kind === "server-content" && event.turnComplete && !event.interrupted)
           farewell?.completeOutput();

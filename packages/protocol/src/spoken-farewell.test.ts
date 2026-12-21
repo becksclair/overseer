@@ -746,3 +746,26 @@ test.each(["speech", "reset", "correction"])(
     expect(ended).toBe(0);
   },
 );
+
+test.each([
+  ["Marta cuelga", true],
+  ["Marta hang up", true],
+  ["Marta, hang up", true],
+  ["I'm heading to bed, go ahead and drop the call for me.", true],
+  ["Night.", false],
+  ["Don't hang up.", false],
+  ["Hang up the picture.", false],
+] as const)(
+  "a Gemini hangup hint uses settled caller words and the active name: %s",
+  (text, expected) => {
+    let ended = 0;
+    const call = new SpokenFarewell(() => ended++, undefined, {
+      locale: "es-ES",
+      assistantName: "Marta",
+    });
+    call.hear("user", text);
+    call.completeTurn(text);
+    jest.advanceTimersByTime(2000);
+    expect(ended).toBe(Number(expected));
+  },
+);

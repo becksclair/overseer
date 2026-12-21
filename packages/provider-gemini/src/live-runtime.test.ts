@@ -219,35 +219,10 @@ describe.skipIf(!geminiEnabled(process.env))("GeminiLiveRuntime", () => {
         ],
       },
     });
-    expect(testHarness.control.at(-1)).toEqual({
-      schemaVersion: 1,
-      type: "gemini.tool.call",
-      logicalCallId: "live-1",
-      generation: 1,
-      providerCallId: "provider-end",
-      name: "end_voice_call",
-      arguments: { reason: "User asked to hang up" },
-    });
-    testHarness.runtime.acceptControlMessage({
-      schemaVersion: 1,
-      type: "gemini.tool.result",
-      logicalCallId: "live-1",
-      generation: 1,
-      providerCallId: "provider-end",
-      name: "end_voice_call",
-      result: { status: "ending" },
-    });
-    expect(JSON.parse(socket.sent.at(-1)!)).toEqual({
-      toolResponse: {
-        functionResponses: [
-          {
-            id: "provider-end",
-            name: "end_voice_call",
-            response: { status: "ending" },
-          },
-        ],
-      },
-    });
+    expect(testHarness.runtime.hasPendingToolCalls).toBeFalse();
+    expect(JSON.parse(socket.sent.at(-1)!).toolResponse.functionResponses).toMatchObject([
+      { id: "provider-end", name: "end_voice_call", response: { status: "deferred" } },
+    ]);
   });
 
   test("a model tool call cannot turn a farewell into a hangup", async () => {

@@ -248,7 +248,7 @@ export class SpokenFarewell {
   constructor(
     private readonly endCall: () => void,
     private readonly isPlaybackActive: () => boolean = () => false,
-    options?: SpokenFarewellOptions,
+    private readonly options?: SpokenFarewellOptions,
   ) {
     this.#rules = createFarewellRules(options);
   }
@@ -267,9 +267,22 @@ export class SpokenFarewell {
     if (this.#confirmed()) this.reset();
   }
 
-  completeTurn() {
+  completeTurn(hangupInput?: string) {
     this.#unconfirmedReply = "";
     if (this.#turnPhase === "awaiting-caller") return;
+    // A late fragment can look like a new utterance after a spoken reply.
+    // Use Gemini's assembled input, provided the caller hasn't been reset by an interruption.
+    if (
+      this.#caller &&
+      hangupInput &&
+      hangupInput.length <= 512 &&
+      (hasHangupCommand(hangupInput, { ...this.options, locale: "en" }) ||
+        hasHangupCommand(hangupInput, { ...this.options, locale: "es-ES" }))
+    ) {
+      this.#closing = "hangup";
+      clearTimeout(this.#timer);
+      this.#finishWhenQuiet();
+    }
     this.#turnPhase = this.#reply ? "released" : "open";
   }
 

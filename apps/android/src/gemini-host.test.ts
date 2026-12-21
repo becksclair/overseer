@@ -1,5 +1,5 @@
-import { describe, expect, test } from "bun:test";
-import { geminiEnabled } from "@overseer/protocol";
+import { describe, expect, jest, test } from "bun:test";
+import { geminiEnabled, SpokenFarewell } from "@overseer/protocol";
 import type { GeminiLiveSocket } from "@overseer/provider-gemini";
 import { AndroidGeminiHost } from "./gemini-host.ts";
 
@@ -21,7 +21,7 @@ class FakeSocket implements GeminiLiveSocket {
   }
 }
 
-function fixture() {
+function fixture(farewell?: SpokenFarewell) {
   const sockets: FakeSocket[] = [];
   const control: unknown[] = [];
   const events: unknown[] = [];
@@ -39,7 +39,17 @@ function fixture() {
       return socket;
     },
     sendControl: (message) => control.push(message),
-    onEvent: (event) => events.push(event),
+    onProviderEvent: (event) => {
+      if (event.kind === "turn-released")
+        farewell?.completeTurn(event.hangupRequested ? event.turn.input : undefined);
+      if (event.kind === "server-content" && event.turnComplete && !event.interrupted)
+        farewell?.completeOutput();
+    },
+    onEvent: (event) => {
+      if (event.type === "transcript") farewell?.hear(event.role, event.text);
+      if (event.type === "interrupted") farewell?.reset();
+      events.push(event);
+    },
     settleMs: 2,
   });
   return { host, sockets, control, events, target: () => target };
@@ -200,6 +210,67 @@ describe.skipIf(!geminiEnabled(process.env))("AndroidGeminiHost", () => {
     socket.message({ serverContent: { outputTranscription: { text: " See you." } } });
     expect(value.host.awaitingOutputCompletion).toBeFalse();
     value.host.close();
+  });
+
+  test.each([
+    ["Marta hang", " up.", 1],
+    ["I'm heading to bed.", " Go ahead and drop the call for me.", 1],
+    ["I'm heading to bed.", " Don't drop the call for me.", 0],
+    ["Marta hang", " up the picture.", 0],
+    ["Me voy ya, Marta", " cuelga.", 1],
+    ["Night", ".", 0],
+  ] as const)(
+    "checks late caller words before ending a Gemini call: %s%s",
+    async (start, end, count) => {
+      let ended = 0;
+      const farewell = new SpokenFarewell(() => ended++, undefined, {
+        locale: "es-ES",
+        assistantName: "Marta",
+      });
+      const value = fixture(farewell);
+      const socket = await ready(value);
+      jest.useFakeTimers();
+      try {
+        value.host.sendAudio("AQI=");
+        socket.message({
+          toolCall: { functionCalls: [{ id: "early", name: "end_voice_call", args: {} }] },
+        });
+        socket.message({ serverContent: { inputTranscription: { text: start } } });
+        socket.message({ serverContent: { outputTranscription: { text: "Goodnight." } } });
+        socket.message({ serverContent: { generationComplete: true, turnComplete: true } });
+        socket.message({ serverContent: { inputTranscription: { text: end } } });
+        jest.advanceTimersByTime(3000);
+        expect(ended).toBe(count);
+        expect(value.control).toHaveLength(1);
+      } finally {
+        value.host.close();
+        farewell.close();
+        jest.useRealTimers();
+      }
+    },
+  );
+
+  test("interrupting before release cancels a deferred hangup", async () => {
+    let ended = 0;
+    const farewell = new SpokenFarewell(() => ended++);
+    const value = fixture(farewell);
+    const socket = await ready(value);
+    jest.useFakeTimers();
+    try {
+      value.host.sendAudio("AQI=");
+      socket.message({
+        toolCall: { functionCalls: [{ id: "early", name: "end_voice_call", args: {} }] },
+      });
+      socket.message({ serverContent: { inputTranscription: { text: "Drop the call." } } });
+      socket.message({ serverContent: { generationComplete: true, turnComplete: true } });
+      value.host.interrupt();
+      jest.advanceTimersByTime(3000);
+      expect(ended).toBe(0);
+    } finally {
+      value.host.close();
+      farewell.close();
+      jest.useRealTimers();
+    }
   });
 
   test("a deferred hangup leaves the mic open for the caller's answer", async () => {
