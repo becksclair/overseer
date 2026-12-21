@@ -3159,9 +3159,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             : { status: "unavailable" },
         responseInstructions:
           controlPrompts(sessionLocale(claimed.sessionId)).terminalResultResponseInstructions +
-          (openAi.scenes?.phoneActive()
-            ? " Use only the exact card names reported by the phone. A phone draw does not verify the app underneath or whether the panel is visible. Do not invent actions, addresses or distances."
-            : "") +
+          (openAi.scenes?.phoneReplyContext() ?? "") +
           (openAi.scenes?.context()
             ? " For a screen presentation only report the send or the failure. There is no TV visibility or playback evidence in this call. Never say the caller can see the result."
             : ""),
@@ -5846,50 +5844,56 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     }
     return { ok: false, reason: "There is no active voice call to end." };
   };
+  const voiceScenes: NonNullable<ControlServiceOptions["voiceScenes"]> = (
+    sessionId,
+    epoch,
+    owner,
+    callId,
+  ) => {
+    const c = openAiConnections.get(sessionId);
+    if (
+      !options.apparition ||
+      !c ||
+      c.owner !== owner ||
+      c.connectionEpoch !== epoch ||
+      (callId !== undefined && callId !== c.voiceCallId) ||
+      (owner === "android" && (!c.voiceCallId || c.callDevice?.kind !== "phone"))
+    )
+      return;
+    const current = () => {
+      const binding = ledger.operatorGeneration(sessionId);
+      return (
+        openAiConnections.get(sessionId) === c &&
+        c.state === "ready" &&
+        !c.standby &&
+        !c.endingReason &&
+        c.connectionEpoch === epoch &&
+        c.toolContext?.connectionEpoch === epoch &&
+        !!binding &&
+        binding.threadGeneration === c.toolContext.threadGeneration &&
+        binding.contextEpoch === c.toolContext.contextEpoch &&
+        !privateVoiceSession(sessionId) &&
+        sessionTrustTier(sessionId) === "owner" &&
+        !isPhoneCallSessionId(sessionId)
+      );
+    };
+    if (!current()) return;
+    return (c.scenes ??= new VoiceScenes(options.apparition, current, (brief, isCurrent) => {
+      options.openAiRealtime?.addBackground?.({
+        voiceSessionId: sessionId,
+        providerSessionId: c.providerSessionId,
+        brief,
+        trust: "untrusted",
+        volatile: true,
+        isCurrent,
+      });
+    }));
+  };
   try {
     service = createControlService({
       ...options,
       ledger,
-      voiceScenes(sessionId, epoch, owner, callId) {
-        const c = openAiConnections.get(sessionId);
-        if (
-          !options.apparition ||
-          !c ||
-          c.owner !== owner ||
-          c.connectionEpoch !== epoch ||
-          (callId !== undefined && callId !== c.voiceCallId) ||
-          (owner === "android" && (!c.voiceCallId || c.callDevice?.kind !== "phone"))
-        )
-          return;
-        const current = () => {
-          const binding = ledger.operatorGeneration(sessionId);
-          return (
-            openAiConnections.get(sessionId) === c &&
-            c.state === "ready" &&
-            !c.standby &&
-            !c.endingReason &&
-            c.connectionEpoch === epoch &&
-            c.toolContext?.connectionEpoch === epoch &&
-            !!binding &&
-            binding.threadGeneration === c.toolContext.threadGeneration &&
-            binding.contextEpoch === c.toolContext.contextEpoch &&
-            !privateVoiceSession(sessionId) &&
-            sessionTrustTier(sessionId) === "owner" &&
-            !isPhoneCallSessionId(sessionId)
-          );
-        };
-        if (!current()) return;
-        return (c.scenes ??= new VoiceScenes(options.apparition, current, (brief, isCurrent) => {
-          options.openAiRealtime?.addBackground?.({
-            voiceSessionId: sessionId,
-            providerSessionId: c.providerSessionId,
-            brief,
-            trust: "untrusted",
-            volatile: true,
-            isCurrent,
-          });
-        }));
-      },
+      voiceScenes,
       hasPendingCallUsage(sessionId, logicalCallId) {
         for (const call of pendingEpisodeRefines.values()) {
           if (call.voiceSessionId === sessionId && call.logicalCallId === logicalCallId)
@@ -11960,7 +11964,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         connection?.providerSessionId === turn.providerSessionId &&
         connection.owner === "android"
       )
-        return connection.scenes?.routePhone(turn.text);
+        return voiceScenes(turn.voiceSessionId, connection.connectionEpoch, "android")?.routePhone(
+          turn.text,
+        );
     },
     sceneSpeechStarted({
       voiceSessionId,
