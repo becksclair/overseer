@@ -514,6 +514,23 @@ describe("control service", () => {
       });
       expect(capabilitiesBody.application.new_session).toContain("realtime.speech_eagerness");
       const personaCapabilities = await fetch(`${base}/settings/capabilities`, { headers });
+      const kateVoices = [
+        {
+          id: "voice_6b268b111f54819186c1060a73ff5165",
+          label: "Velvet Alto",
+          outputGainDb: 6,
+        },
+        { id: "marin", label: "Marin" },
+        { id: "gleam", label: "Gleam (North American)" },
+        { id: "coral", label: "Coral (North American)" },
+        { id: "sage", label: "Sage (North American)" },
+        { id: "shimmer", label: "Shimmer (North American)" },
+        { id: "delta", label: "Delta (Southern US)" },
+        { id: "halo", label: "Halo (British)" },
+        { id: "willow", label: "Willow (Irish)" },
+        { id: "pearl", label: "Pearl (Australian)" },
+        { id: "quartz", label: "Quartz (Australian)" },
+      ];
       expect((await personaCapabilities.json()).personas).toEqual([
         expect.objectContaining({ id: "base", revision: 6 }),
         expect.objectContaining({
@@ -521,14 +538,7 @@ describe("control service", () => {
           revision: 7,
           language: "en",
           audience: "public",
-          voices: [
-            {
-              id: "voice_6b268b111f54819186c1060a73ff5165",
-              label: "Velvet Alto",
-              outputGainDb: 6,
-            },
-            { id: "marin", label: "Marin" },
-          ],
+          voices: kateVoices,
         }),
         expect.objectContaining({
           id: "marta",
@@ -570,14 +580,7 @@ describe("control service", () => {
         expect.objectContaining({
           id: "sky",
           revision: 15,
-          voices: [
-            {
-              id: "voice_6b268b111f54819186c1060a73ff5165",
-              label: "Velvet Alto",
-              outputGainDb: 6,
-            },
-            { id: "marin", label: "Marin" },
-          ],
+          voices: kateVoices,
         }),
       ]);
       const defaults = await fetch(`${base}/settings/defaults`, { headers });

@@ -21,6 +21,42 @@
       {
         "id": "marin",
         "label": "Marin"
+      },
+      {
+        "id": "gleam",
+        "label": "Gleam (North American)"
+      },
+      {
+        "id": "coral",
+        "label": "Coral (North American)"
+      },
+      {
+        "id": "sage",
+        "label": "Sage (North American)"
+      },
+      {
+        "id": "shimmer",
+        "label": "Shimmer (North American)"
+      },
+      {
+        "id": "delta",
+        "label": "Delta (Southern US)"
+      },
+      {
+        "id": "halo",
+        "label": "Halo (British)"
+      },
+      {
+        "id": "willow",
+        "label": "Willow (Irish)"
+      },
+      {
+        "id": "pearl",
+        "label": "Pearl (Australian)"
+      },
+      {
+        "id": "quartz",
+        "label": "Quartz (Australian)"
       }
     ]
   },
