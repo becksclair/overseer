@@ -24,7 +24,11 @@ function fixture() {
   let replacement: string;
   let subscriptions = 0;
   let delivery: Delivery | undefined;
-  const startup = message("direct", "The courier left the parcel at the blue gate.");
+  // This unread predates the subscription even with WhatsApp's whole-second timestamps.
+  const startup = {
+    ...message("direct", "The courier left the parcel at the blue gate."),
+    time: new Date(Date.now() - 3_600_000).toISOString(),
+  };
   const noise = message("group", "The compost truck is green.");
   const ping = message("group", "@1234 The lift is fixed.");
   let mention = false;
@@ -220,10 +224,13 @@ if (import.meta.main) {
           page.evaluate<string>(
             'window.overseerSyntheticMic.trace.filter(e=>e.type==="session.output_transcript.delta").map(e=>e.transcript??"").join("")',
           );
-        const badge = () =>
-          page.evaluate<string>(
+        const badge = async () => {
+          const label = await page.evaluate<string>(
             'document.querySelector(".phone-inbox-arrival")?.getAttribute("aria-label") ?? ""',
           );
+          report.whatsappBadge = label;
+          return label;
+        };
         const heard = await say("Where did the courier leave my parcel?");
         report.whatsappStartup = heard;
         if (!/blue gate/i.test(heard.assistant)) throw new Error("Missing startup fact");
