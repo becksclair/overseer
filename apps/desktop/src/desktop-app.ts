@@ -6,7 +6,12 @@ import {
   mountChatTimeline,
   type ChatTimelineRow,
 } from "@overseer/ui/chat";
-import { createChatProjection, createHeldTasks, mountWorkStatus } from "@overseer/ui/chat-events";
+import {
+  createCaptionPresenter,
+  createChatProjection,
+  createHeldTasks,
+  mountWorkStatus,
+} from "@overseer/ui/chat-events";
 import "@fontsource-variable/inter";
 import "./desktop-app.css";
 import "./ambient-app.css";
@@ -1524,6 +1529,10 @@ function setActivity(next: VoiceOrbActivity) {
 }
 
 const chatProjection = createChatProjection();
+const presentCaption = createCaptionPresenter((label) => {
+  chatTimeline.setThinking(label);
+  workStatus.setTask(activeTaskId, running ? label : undefined);
+});
 const assetUrl = (id: string) =>
   `overseer-asset://session/${encodeURIComponent(sessionSelection.sessionId)}/${encodeURIComponent(id)}`;
 const chatTimeline = mountChatTimeline(timeline, {
@@ -2482,8 +2491,7 @@ function updateComposerAvailability() {
     !!activeTaskId && !!identity && !pendingApproval && !pendingQuestion
       ? (chatProjection.caption(activeTaskId) ?? "Thinking")
       : undefined;
-  chatTimeline.setThinking(thinking);
-  workStatus.setTask(activeTaskId, running ? thinking : undefined);
+  presentCaption(activeTaskId, thinking, running);
   chatMic.setAttribute("aria-pressed", String(running));
   chatMic.setAttribute("aria-label", running ? "End voice call" : "Start voice call");
   chatMic.title = chatMic.getAttribute("aria-label")!;
@@ -2583,6 +2591,7 @@ async function discardComposerAttachments() {
 function clearTimeline(message = "Start or resume a voice session.") {
   chatTimeline.clear(message);
   planChecklist.setSession(undefined);
+  presentCaption(undefined, undefined);
   chatProjection.clear();
   void bubbleClient.setText(message).catch(reportBubblePresentationError);
   activeTaskId = undefined;

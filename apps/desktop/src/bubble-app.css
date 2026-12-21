@@ -340,7 +340,7 @@ body,
     0 0 8px var(--t3-screen);
 }
 
-#bubble-text.work-wave::before {
+#bubble-text .work-bars {
   position: absolute;
   left: 0;
   top: 50%;

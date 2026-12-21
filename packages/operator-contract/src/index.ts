@@ -114,6 +114,8 @@ export type OperatorEvent =
       itemId?: string;
       /** Display-only caption for this tool call. Null ends the caption. */
       activity?: string | null;
+      /** Displayed only while the next model turn processes a successful read. */
+      review?: string;
       detail?: { kind: "command" | "diff" | "plan"; text: string };
       /**
        * The backend's item type, its settled status, and a dynamic tool's name. `local` is false
@@ -286,6 +288,8 @@ export type OperatorToolBinding = {
     inputSchema: z.ZodType;
     /** Check the original arguments against inputSchema before the harness can coerce them. */
     validateRawArguments?: true;
+    /** A public lookup may repeat this named subject from the owner's current request. */
+    publicSubjectField?: string;
   }[];
   invoke(
     name: string,

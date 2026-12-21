@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { eventEnvelopeSchema, type EventEnvelope } from "@overseer/protocol";
-import { createChatProjection, createHeldTasks } from "./chat-events";
+import { createCaptionPresenter, createChatProjection, createHeldTasks } from "./chat-events";
 
 function event(type: EventEnvelope["type"], payload: unknown, id = type as string): EventEnvelope {
   return eventEnvelopeSchema.parse({
@@ -196,4 +196,39 @@ test("live captions follow the active task, parallel tool lifetimes and replay b
   step("d", "Checking departures");
   feed.clear();
   expect(feed.caption("task")).toBeUndefined();
+});
+
+test("result reviews are temporary and do not duplicate timeline rows", () => {
+  const feed = createChatProjection();
+  feed.rows(event("TaskAccepted", { title: "Check flights" }));
+  const step = { itemId: "a", message: "lookup" };
+  expect(feed.rows(event("TaskProgress", { ...step, review: "Reading fares" }))).toEqual([]);
+  expect(feed.caption("task")).toBe("Reading fares");
+  feed.rows(event("TaskProgress", { message: "fetch", itemId: "b" }));
+  expect(feed.caption("task")).toBeUndefined();
+  feed.rows(event("TaskProgress", { ...step, review: "Checking schedules" }));
+  feed.rows(event("TaskCompleted", { summary: "Done" }));
+  expect(feed.caption("task")).toBeUndefined();
+});
+
+test("brief gaps and bursts coalesce, but clearing or switching tasks is immediate", async () => {
+  const seen: (string | undefined)[] = [];
+  const show = createCaptionPresenter((label) => seen.push(label));
+  show("first", "Checking dates");
+  show("first", "Thinking");
+  show("first", "Looking up fares");
+  show("first", "Reading departures");
+  expect(seen).toEqual(["Checking dates"]);
+  await Bun.sleep(680);
+  expect(seen).toEqual(["Checking dates", "Reading departures"]);
+  await Bun.sleep(260);
+  show("first", "Thinking");
+  await Bun.sleep(380);
+  expect(seen).toEqual(["Checking dates", "Reading departures"]);
+  show("second", "Reviewing events");
+  show("second", "Checking dates");
+  show("second", undefined);
+  expect(seen.slice(2)).toEqual(["Reviewing events", undefined]);
+  await Bun.sleep(680);
+  expect(seen.slice(2)).toEqual(["Reviewing events", undefined]);
 });

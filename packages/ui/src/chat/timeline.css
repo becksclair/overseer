@@ -689,23 +689,6 @@ dialog.chat-asset-card:modal .chat-block-toolbar {
   .chat-thinking {
     animation: chat-step-in 180ms ease-out;
   }
-  .chat-thinking::before {
-    animation: chat-thinking-pulse 1.6s ease-in-out infinite alternate;
-  }
-  .chat-thinking-label,
-  .work-status.work-wave span {
-    color: transparent;
-    background-image:
-      linear-gradient(to right, transparent, var(--t3-foreground), transparent),
-      linear-gradient(var(--t3-foreground-secondary), var(--t3-foreground-secondary));
-    background-size:
-      4.5rem 100%,
-      100% 100%;
-    background-repeat: no-repeat;
-    background-clip: text;
-    -webkit-background-clip: text;
-    animation: chat-thinking-shine 2.2s steps(30) infinite;
-  }
   .chat-row[data-entering="true"] {
     animation: chat-message-in 240ms var(--t3-ease-drawer);
   }
@@ -827,23 +810,6 @@ dialog.chat-asset-card:modal .chat-block-toolbar {
   }
 }
 
-@keyframes chat-thinking-pulse {
-  to {
-    opacity: 0.45;
-  }
-}
-@keyframes chat-thinking-shine {
-  from {
-    background-position:
-      -4.5rem 0,
-      0 0;
-  }
-  to {
-    background-position:
-      calc(100% + 4.5rem) 0,
-      0 0;
-  }
-}
 @keyframes chat-message-in {
   from {
     opacity: 0;

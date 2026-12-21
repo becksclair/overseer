@@ -3,6 +3,7 @@ import "@overseer/ui/theme.css";
 import "./bubble-app.css";
 import "./analysis-mode-ui.css";
 import "@overseer/ui/voice-orb.css";
+import { renderWorkLabel } from "@overseer/ui/chat-events";
 import { VoiceOrb } from "@overseer/ui";
 import { collectBubbleHitRegions } from "./voice-bubble-regions.ts";
 
@@ -64,12 +65,11 @@ window.overseerBubble.onPresentation((presentation) => {
     text.classList.contains("work-wave") !== working;
   document.documentElement.dataset.layout = nextLayout;
   if (layoutChanged) {
-    text.classList.toggle("work-wave", working);
     text.parentElement!.dataset.bubbleHitRegion = String(!working);
     snapButton.parentElement!.dataset.bubbleHitRegion = String(working);
   }
   const label = standby ? "Standby" : presentation.text || "Listening…";
-  if (text.textContent !== label) text.textContent = label;
+  renderWorkLabel(text, label, working);
   const showAnalysis = Boolean(presentation.analysisMode);
   orb.setAudioBands(presentation.audio);
   orb.setState({

@@ -45,6 +45,7 @@ export function createHeldTasks() {
 export function createChatProjection() {
   let activeTaskId: string | undefined;
   const captions = new Map<string, string>();
+  let review: string | undefined;
   const replies = new Map<string, string[]>();
   const activeChildren = new Map<string, Map<string, ChatTimelineRow>>();
   function finishTask(taskId?: string): ChatTimelineRow[] {
@@ -52,6 +53,7 @@ export function createChatProjection() {
     if (activeTaskId === taskId) {
       activeTaskId = undefined;
       captions.clear();
+      review = undefined;
     }
     replies.delete(taskId);
     const children = activeChildren.get(taskId);
@@ -65,6 +67,7 @@ export function createChatProjection() {
     const started = operatorTask(event);
     if (started && started !== activeTaskId) {
       captions.clear();
+      review = undefined;
       activeTaskId = started;
     }
     const key = { id: event.eventId, taskId: event.taskId, createdAt: event.createdAt };
@@ -115,10 +118,11 @@ export function createChatProjection() {
       case "TaskProgress": {
         const { itemId, activity: caption } = event.payload;
         if (itemId && event.taskId && event.taskId === activeTaskId) {
+          review = event.payload.review;
           if (caption === null) captions.delete(itemId);
           else if (caption) captions.set(itemId, caption);
         }
-        if (caption === null) return [];
+        if (caption === null || event.payload.review) return [];
         const child = event.payload.subagent;
         if (child && event.taskId) {
           const row = {
@@ -173,15 +177,69 @@ export function createChatProjection() {
   return {
     rows,
     caption(taskId?: string) {
-      return taskId && activeTaskId === taskId ? [...captions.values()].at(-1) : undefined;
+      return taskId && activeTaskId === taskId
+        ? ([...captions.values()].at(-1) ?? review)
+        : undefined;
     },
     clear() {
       captions.clear();
+      review = undefined;
       activeTaskId = undefined;
       replies.clear();
       activeChildren.clear();
     },
   };
+}
+
+export function createCaptionPresenter(show: (label: string | undefined) => void) {
+  let voice = false;
+  let task: string | undefined;
+  let visible: string | undefined;
+  let requested: string | undefined;
+  let changed = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return (id: string | undefined, next: string | undefined, inCall = false) => {
+    const sameSurface = voice === inCall;
+    voice = inCall;
+    if (task === id && requested === next && sameSurface) return;
+    clearTimeout(timer);
+    const sameTask = id === task;
+    task = id;
+    requested = next;
+    const commit = () => {
+      visible = next;
+      changed = performance.now();
+      show(next);
+    };
+    if (!sameTask || !sameSurface || !visible || !next || visible === "Thinking") return commit();
+    if (next === visible || next === "Thinking") return;
+    const delay = 600 - (performance.now() - changed);
+    if (delay > 0) timer = setTimeout(commit, delay);
+    else commit();
+  };
+}
+
+export function renderWorkLabel(element: HTMLElement, text: string, busy: boolean) {
+  if (element.textContent === text && element.classList.contains("work-wave") === busy)
+    return false;
+  element.classList.toggle("work-wave", busy);
+  if (!busy) {
+    element.textContent = text;
+    return true;
+  }
+  if (!element.firstElementChild?.classList.contains("work-bars")) {
+    const bars = document.createElement("span");
+    bars.className = "work-bars";
+    bars.setAttribute("aria-hidden", "true");
+    for (let i = 0; i < 5; i++) bars.append(document.createElement("i"));
+    element.replaceChildren(bars);
+  }
+  const label = document.createElement("span");
+  label.className = "work-label";
+  label.textContent = text;
+  element.querySelector(".work-label")?.remove();
+  element.append(label);
+  return true;
 }
 
 /** The task stream carries captions. Voice delivery can also report a question or outcome. */
@@ -198,12 +256,8 @@ export function mountWorkStatus(
     const pending = current?.kind === "accepted" || current?.kind === "progress";
     const busy = !!label && (!current || pending);
     const text = busy ? label! : pending ? "" : voiceWorkStatusLabel(current);
-    if (element.textContent === text && element.classList.contains("work-wave") === busy) return;
+    if (!renderWorkLabel(element, text, busy)) return;
     element.hidden = !text;
-    element.classList.toggle("work-wave", busy);
-    const span = document.createElement("span");
-    span.textContent = text;
-    element.replaceChildren(span);
     onChange?.(text, busy);
   }
   return {
