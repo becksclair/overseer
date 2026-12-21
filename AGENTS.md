@@ -2,6 +2,10 @@
 
 When asked to release Overseer, follow [Publishing Overseer to Vesper](docs/vesper-updates.md). Use **Choose the version** to set the root package version, commit it and tag that commit. From the clean tagged checkout on Svartal, publish both apps with `bun run release:publish vX.Y.Z`.
 
+Expect concurrent PRs. Keep independent changes moving through review and CI. Reuse proof for unchanged inputs across handoffs and check only affected behavior and interactions after fixes or base updates. Required checks still apply to the current head.
+
+Before choosing a version, check the stable tag, latest main and any release in progress. One publisher owns the version, tag and publication. Include compatible changes already merged and verified at the cutoff. Never hold a ready fix for unfinished work. Freeze the release commit before building. Later merges go in the next release. Recheck stable and existing tags when taking over, skip changes already shipped and share the published tag and verification with the other owners.
+
 # Development conventions
 
 **Never silently discard useful information because someone picked a convenient number.**
