@@ -1,0 +1,245 @@
+"""Offline checks for authorized target selection, UI input and signed updates."""
+
+import os
+import unittest
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock, patch
+from xml.etree import ElementTree as ET
+
+import android_device as android
+from android_update import APP, next_button, require_idle, update, verify_installer
+
+INSTALLER = "com.google.android.packageinstaller"
+HOST = "192.0.2.1"
+ADDRESS = HOST + ":12345"
+PROFILE = {"serial": "TEST", "address": ADDRESS, "via": HOST}
+
+
+class Targets(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        env = patch.dict(os.environ, XDG_CONFIG_HOME=directory.name)
+        env.start()
+        self.addCleanup(env.stop)
+        android.save_profile(android.profile("phone"), PROFILE)
+
+    def test_explicit_bind_only(self):
+        self.assertEqual(android.profile("phone").stat().st_mode & 0o777, 0o600)
+        with self.assertRaises(FileExistsError):
+            android.save_profile(android.profile("phone"), {})
+        with self.assertRaises(ValueError):
+            android.profile("../phone")
+        with (
+            patch.object(
+                android, "adb", return_value="USB unauthorized transport_id:4"
+            ),
+            self.assertRaisesRegex(RuntimeError, "authorized"),
+        ):
+            android.bind("tablet", "USB", None)
+
+    @patch.object(android, "adb")
+    def test_reused_address(self, adb):
+        adb.side_effect = [f"{ADDRESS} device product:fake transport_id:3", "OTHER"]
+        with self.assertRaisesRegex(RuntimeError, "serial mismatch"):
+            android.resolve("phone")
+        adb.assert_called_with("-t", "3", "shell", "getprop ro.serialno")
+
+    @patch.object(android, "adb")
+    def test_rediscover_port_keep_route(self, adb):
+        services = (
+            "adb-OTHER-id _adb-tls-connect._tcp 192.0.2.2:9876\n"
+            "adb-TEST-id _adb-tls-pairing._tcp 192.0.2.3:1111\n"
+            "adb-TEST-id (2) _adb-tls-connect._tcp 192.0.2.3:54321"
+        )
+        live = HOST + ":54321"
+        adb.side_effect = [
+            "",
+            services,
+            "connected",
+            f"{live} device transport_id:7",
+            "TEST",
+        ]
+        self.assertEqual(android.resolve("phone").transport, "7")
+        adb.assert_any_call("connect", live, timeout=5)
+
+    @patch.object(android, "adb")
+    def test_attached_rotated_port_without_mdns(self, adb):
+        adb.side_effect = [
+            f"adb-TEST-id device transport_id:3\n{HOST}:42222 device transport_id:2\n{HOST}:34444 device transport_id:4",
+            "OTHER",
+            "TEST",
+        ]
+        self.assertEqual(android.resolve("phone").transport, "4")
+
+
+def button(package, label="Update"):
+    return ET.Element(
+        "node",
+        package=package,
+        text=label,
+        enabled="true",
+        clickable="true",
+        bounds="[3,4][17,20]",
+        **{"resource-id": "android:id/button1"},
+    )
+
+
+def prompt(version="1.2.3"):
+    return [
+        ET.Element("node", package=APP, text=f"Update Overseer to {version}?"),
+        ET.Element(
+            "node",
+            package=APP,
+            text="Open the system installer to apply the signed update from Vesper.",
+        ),
+        button(APP),
+    ]
+
+
+def confirm(package=INSTALLER, title="Overseer"):
+    return [ET.Element("node", package=package, text=title), button(package)]
+
+
+class Controls(unittest.TestCase):
+    def test_dump_and_password(self):
+        nodes = android.parse_screen(
+            'noise<hierarchy><node package="example" text="secret" password="true"/></hierarchy>status'
+        )
+        self.assertEqual(android.summary(nodes[0]), {"package": "example"})
+        with self.assertRaises(RuntimeError):
+            android.parse_screen("Killed")
+
+    def test_unique_visible_match(self):
+        hidden = button(APP)
+        hidden.set("visible-to-user", "false")
+        match = button(APP)
+        self.assertIs(
+            android.select([hidden, match, button(INSTALLER)], APP, text="Update"),
+            match,
+        )
+        with self.assertRaisesRegex(RuntimeError, "Ambiguous"):
+            android.select([match, button(APP)], APP, text="Update")
+
+    @patch.object(android, "adb")
+    def test_click_checks_bounds_and_foreground(self, adb):
+        device = android.Device("USB", "2")
+        node = button(APP)
+        adb.return_value = "mCurrentFocus=Window{f u0 other/.Activity}"
+        with self.assertRaisesRegex(RuntimeError, "Focus changed"):
+            device.click(node)
+        self.assertEqual(adb.call_count, 1)
+        adb.return_value = (
+            f"mCurrentFocus=null\nmCurrentFocus=Window{{f u0 {APP}/.Activity}}"
+        )
+        device.click(node)
+        adb.assert_called_with("-t", "2", "shell", "input tap 10 12")
+        for key, value in [
+            ("bounds", "[0,0][0,0]"),
+            ("enabled", "false"),
+            ("clickable", "false"),
+        ]:
+            node = button(APP)
+            node.set(key, value)
+            with self.assertRaises(RuntimeError):
+                device.click(node)
+
+
+LAUNCH = (
+    f"ActivityTaskManager: START u0 {{dat=content://{APP}.fileprovider/... "
+    f"typ=application/vnd.android.package-archive cmp={INSTALLER}/.InstallStart}} "
+    f"callingPackage {APP} (rr=1)"
+)
+TRUST = "User (current): deviceLocked=0"
+AUDIO = "Actual mode = MODE_NORMAL"
+
+
+class Release(unittest.TestCase):
+    def test_call_or_lock(self):
+        for state in [
+            ("locked",),
+            (TRUST, ""),
+            (TRUST, AUDIO + " Requested mode = MODE_IN_CALL"),
+            (TRUST, AUDIO, "mCallState=0\nmCallState=1"),
+        ]:
+            device = Mock()
+            device.shell.side_effect = state
+            with self.assertRaises(RuntimeError):
+                require_idle(device)
+
+    def test_no_downgrade_or_duplicate(self):
+        device = Mock()
+        device.version.return_value = "1.2.3"
+        self.assertIn("already installed", update(device, "1.2.3", 1))
+        with self.assertRaisesRegex(RuntimeError, "downgrade"):
+            update(device, "1.2.2", 1)
+        device.open.assert_not_called()
+        device.click.assert_not_called()
+
+    def test_unrelated_or_unexpected_dialog(self):
+        for nodes, package, offered in [
+            (prompt("2.0.0"), APP, False),
+            (prompt()[::2], APP, False),
+            (confirm(), INSTALLER, False),
+            (confirm("other"), "other", True),
+        ]:
+            with self.assertRaises(RuntimeError):
+                next_button(nodes, package, "1.2.3", offered)
+        self.assertIsNone(next_button(confirm(title="Other"), INSTALLER, "1.2.3", True))
+
+    @patch("android_update.time.sleep")
+    @patch("android_update.require_idle")
+    def test_verified_upgrade(self, idle, sleep):
+        device = Mock()
+        device.shell.side_effect = ["Xiaomi", "100.010", LAUNCH]
+        device.version.side_effect = ["1.2.2"] * 4 + ["1.2.3"]
+        device.foreground.side_effect = ["launcher", APP, APP, INSTALLER, APP]
+        device.screen.side_effect = [prompt(), prompt(), confirm()]
+        self.assertIn("relaunched", update(device, "1.2.3", 60))
+        self.assertEqual(
+            [c.args[0].get("package") for c in device.click.call_args_list],
+            [APP, INSTALLER],
+        )
+
+    @patch("android_update.time.sleep")
+    @patch("android_update.require_idle")
+    @patch("android_update.check_stable")
+    def test_silent_upgrade(self, stable, idle, sleep):
+        device = Mock()
+        device.shell.return_value = "samsung"
+        device.version.side_effect = ["1.2.2", "1.2.2", "1.2.3"]
+        device.foreground.return_value = APP
+        self.assertIn("relaunched", update(device, "1.2.3", 60))
+        device.screen.assert_not_called()
+        device.click.assert_not_called()
+
+        device.gesture.assert_not_called()
+        device.open.assert_called_once_with(APP)
+        stable.assert_called_once_with("1.2.3")
+
+    def test_installer_provenance(self):
+        for history in [
+            "",
+            LAUNCH.replace("callingPackage " + APP, "callingPackage other"),
+            LAUNCH.replace(APP + ".fileprovider", "other.provider"),
+            LAUNCH + "\n" + LAUNCH,
+        ]:
+            device = Mock()
+            device.shell.return_value = history
+            with self.assertRaisesRegex(RuntimeError, "launched"):
+                verify_installer(device, INSTALLER, "100.010")
+
+    @patch.dict(os.environ, OVERSEER_UPDATES_ORIGIN="https://updates.example.org")
+    @patch("android_update.urlopen")
+    @patch("android_update.require_idle")
+    def test_unexpected_stable_never_opens_app(self, idle, urlopen):
+        device = Mock()
+        device.version.return_value = "1.2.2"
+        device.shell.return_value = "Samsung"
+        urlopen.return_value.__enter__.return_value.read.return_value = (
+            b'{"versionName":"1.3.0"}'
+        )
+        with self.assertRaisesRegex(RuntimeError, "different release"):
+            update(device, "1.2.3", 10)
+        device.open.assert_not_called()
+        device.gesture.assert_not_called()
