@@ -25,6 +25,7 @@ import {
   anthropicFromEnvironment,
   BRAIN_PROJECT_ID,
   brainCapabilitiesFor,
+  brainEffortOverride,
   brainForegroundPrompt,
   brainFromEnvironment,
   DEFAULT_BRAIN_MODEL,
@@ -383,6 +384,14 @@ describe("operator drivers", () => {
         default: "medium",
       },
     });
+  });
+
+  test("an unused generation's saved effort follows the new provider catalog at cutover", () => {
+    const fireworks = { instanceId: FIREWORKS_PROVIDER, model: latest, options: [] };
+    expect(brainEffortOverride(BRAIN_MODEL, "medium")).toBe("medium");
+    expect(brainEffortOverride(fireworks, "medium")).toBe("high");
+    expect(brainEffortOverride(fireworks, "none")).toBe("none");
+    expect(brainEffortOverride(fireworks, undefined)).toBeUndefined();
   });
 
   test("new sessions default to Brain and Fireworks defaults to high when no effort option is set", async () => {

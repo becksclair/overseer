@@ -277,6 +277,8 @@ if (regionOverlay) {
         ipcRenderer.invoke("history-catalog-page", options),
       status: () => ipcRenderer.invoke("history-catalog-status"),
       item: (sessionId: string) => ipcRenderer.invoke("history-catalog-item", sessionId),
+      messages: (sessionId: string, beforeSequence?: number) =>
+        ipcRenderer.invoke("history-messages", sessionId, beforeSequence),
       preview: (clientId: string, scope: unknown) =>
         ipcRenderer.invoke("history-deletion-preview", clientId, scope),
       retry: (clientId: string, deletionOperationId: string) =>

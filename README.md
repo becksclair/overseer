@@ -315,12 +315,16 @@ Spike evidence for this backend is in [docs/spikes/t3-operator-2026-11-25.md](do
 
 ### Brain driver
 
-On upgrade, the daemon preserves old T3 thread references for history and deletion. It starts a fresh Brain context for each active T3 session. Finish or cancel outstanding legacy work before upgrading. Existing Brain bindings keep their models. The obsolete `OVERSEER_OPERATOR_DRIVER` and `OVERSEER_BACKGROUND_INSTANCE` settings have no effect.
+**Change reasoning effort.** On desktop or Android, open a chat and select the effort badge beside the message box. It shows the current level or **Auto** for adaptive effort. Open it to see the model and its available levels. When the chat is idle, choose a level for subsequent tasks. The conversation and model stay in place across restarts. Reset clears that choice and returns to the session’s original settings. For new chats, set **Operator effort** in Settings and save the defaults.
+
+The first Brain generation after a T3 migration starts at **High**, including sessions migrated by earlier versions. A level you choose afterward takes precedence. Other Brain chats keep their existing settings.
+
+On upgrade, the daemon preserves old T3 thread references for history and deletion. Settled T3 sessions start fresh Brain conversations. The daemon isolates sessions with unresolved work. Choose **Read-only history** in the session library to see saved messages and the reason for the block. Other sessions stay available. Resolve the outstanding work before restarting to retry the migration. Overseer never resends it to Brain. Existing Brain bindings keep their models. The obsolete `OVERSEER_OPERATOR_DRIVER` and `OVERSEER_BACKGROUND_INSTANCE` settings have no effect.
 
 | Variable                      | Effect                                                                                                                                                                                                                |
 | ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `OVERSEER_BRAIN_CREDENTIALS`  | An owner-only Codex credential file. The Codex brain sends nothing without it; with it missing, expired or invalid, each Codex brain prompt is refused as unavailable, and interrupted brain work still ends cleanly. |
-| `OVERSEER_BRAIN_MODEL`        | Defaults to `gpt-6.1-terra`. Codex inherits the session's reasoning effort. The Fireworks route below always uses high.                                                                                               |
+| `OVERSEER_BRAIN_MODEL`        | Defaults to `gpt-6.1-terra`. Codex and Fireworks use the session’s reasoning effort. Fireworks falls back to high for unsupported levels.                                                                             |
 | `OVERSEER_FIREWORKS_KEY_FILE` | Absolute path to a separate, owner-only file containing one Fireworks key. Required only for the Fireworks model below.                                                                                               |
 
 To use [Fireworks DeepSeek V4.1 Flash 1214](https://app.fireworks.ai/models/fireworks/deepseek-v4p1-flash-1214) Ultrafast for foreground Brain work, set the following in the daemon environment and restart the daemon.
@@ -334,7 +338,7 @@ Install a build that supports 1214 before changing the router. Overseer 9.0.1 re
 
 The first Brain task in a session generation pins its router. Existing bound threads keep that router across restarts. A new session or an unused generation picks up the new setting on its first task. Reset starts an empty generation. To switch new work back to 1017, keep the newer app, set `accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast` and restart. An unavailable router fails without trying another checkpoint. Scheduled learning and T3 coding keep their separate models.
 
-The router ID selects Ultrafast. Overseer requests [high reasoning and an error on context overflow](https://docs.fireworks.ai/api-reference/post-chatcompletions) and keeps the local 128,000-token context and 8,192-token output limits on both checkpoints. Each streamed chunk must identify the matching base model, such as `accounts/fireworks/models/deepseek-v4p1-flash-1214`. A missing or different model fails the response before answer delivery or tool execution. Sampling and prompt caching use provider defaults. Only desktop requests explicitly enable parallel tool calls, and the host still checks each proposed batch before execution.
+The router ID selects Ultrafast. Overseer requests [the selected reasoning effort and an error on context overflow](https://docs.fireworks.ai/api-reference/post-chatcompletions) and keeps the local 128,000-token context and 8,192-token output limits on both checkpoints. Each streamed chunk must identify the matching base model, such as `accounts/fireworks/models/deepseek-v4p1-flash-1214`. A missing or different model fails the response before answer delivery or tool execution. Sampling and prompt caching use provider defaults. Only desktop requests explicitly enable parallel tool calls, and the host still checks each proposed batch before execution.
 
 Fireworks receives the Brain conversation, tool definitions and results, including any personal reads you explicitly enable. The key stays in its file. The route refuses endpoint overrides and never falls back to another provider. If Fireworks refuses a request as overloaded (HTTP 503) before any answer arrives, Overseer sends the same request to the same router up to two more times within about a second. Mac work first checks that the task is still wanted and waits while you speak. Other errors are not resent. After a failed turn, Overseer can send one recovery prompt with the conversation to Fireworks. The recovery prompt can incur charges.
 
@@ -468,7 +472,7 @@ picker = "decisions"
 candidates = ["quick", "careful"]
 ```
 
-**When it applies.** The session must already use the named default tandem.
+**When it applies.** The session must already use the named default tandem. A fixed effort chosen in the chat or set by T3 migration takes precedence over automatic selection.
 This example matches a new Brain session with the stock settings,
 `gpt-6.1-terra` at `low`. If your session uses another model or effort, the
 picker stays off. To match an existing session, set the default tandem in the
@@ -727,7 +731,8 @@ All directories shown above exist. Platform-specific media, lifecycle, and secur
 - Architecture review is traceable: every proposed component, runtime, persistence path, or authority boundary must cite a recorded requirement or explicit decision. A deviation must be labeled as a proposed change, explain why it is necessary, state its scope and compatibility impact, and receive explicit approval before implementation.
 - Verified research is evidence, not a template to copy wholesale. Record observed facts separately from inference, reconcile them against Overseer's decision ledger and anti-drift rule, adapt only compatible patterns, and surface conflicts for explicit decision before changing architecture.
 - Enrollment credentials, provider tokens, T3 credentials, and pairing secrets never enter logs or conversation history.
-- Brain accepts typed text. File attachment selection is disabled. Existing attachments remain in session history.
+- On desktop and Android, attach up to five files to a DeepSeek message (10 MiB each, 20 MiB total). Brain accepts UTF-8 text, PDFs with extractable text and still images. PDF extraction omits graphics. Send scans or individual pages as images. Image processing requires the local Sky CUA installation with Sharp.
+- Attachment turns run without tools. The daemon checks the upload owner, session, connection and file integrity. It fits images and budgets the entire set against available context, failing the task if it cannot include everything. The original files stay in session history. Only the current request receives their contents, and the answer may quote them. Attach them again for another inspection.
 - Enrollment QR issuance, active-device listing, and generic device revocation are admin-only. An enrolled Android device may revoke only itself through the dedicated self endpoint.
 
 ## Delivery order

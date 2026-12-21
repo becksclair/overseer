@@ -1,3 +1,4 @@
+import { textPdf } from "./pdf-fixture.ts";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { expect, test } from "bun:test";
@@ -1458,24 +1459,6 @@ test("owner reader preserves links and pages through a single pinned snapshot", 
   expect(requests).toBe(1);
 });
 
-function menuPdf(text: string) {
-  const stream = `BT /F1 14 Tf 50 700 Td (${text}) Tj ET`;
-  const objects = [
-    "<< /Type /Catalog /Pages 2 0 R >>",
-    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
-    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
-    `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`,
-  ];
-  let pdf = "%PDF-1.4\n";
-  let xref = "xref\n0 6\n0000000000 65535 f \n";
-  for (const [i, object] of objects.entries()) {
-    xref += `${String(pdf.length).padStart(10, "0")} 00000 n \n`;
-    pdf += `${i + 1} 0 obj\n${object}\nendobj\n`;
-  }
-  return pdf + xref + `trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${pdf.length}\n%%EOF\n`;
-}
-
 test.skipIf(process.platform !== "darwin" && !Bun.which("/usr/bin/pdftotext"))(
   "local PDF reader extracts menu text and reports image-only documents",
   async () => {
@@ -1484,7 +1467,7 @@ test.skipIf(process.platform !== "darwin" && !Bun.which("/usr/bin/pdftotext"))(
       ownerResearch: true,
       dnsLookup: publicDns(),
       fetch: (async (input) =>
-        new Response(menuPdf(String(input) === url ? "Bravas 8.50 EUR" : ""), {
+        new Response(textPdf(String(input) === url ? "Bravas 8.50 EUR" : ""), {
           headers: { "content-type": "application/pdf" },
         })) as typeof fetch,
     });

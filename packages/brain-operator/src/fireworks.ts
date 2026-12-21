@@ -316,7 +316,6 @@ export function fireworksRoute(
               !Array.isArray(body.messages) ||
               !body.messages.length ||
               body[tokenLimit] !== MAX_OUTPUT ||
-              // Only the verified final group of a live observation may contain an image.
               body.messages.some(
                 (message, index, messages) =>
                   (!observation?.image || index !== messages.length - 1) &&

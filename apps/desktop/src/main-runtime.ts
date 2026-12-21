@@ -2680,6 +2680,17 @@ ipcMain.handle("history-catalog-item", (_event, sessionId) => {
     return { available: false, reason: "invalid session id" };
   return controlHttpRequest(`/v1/sessions/${encodeURIComponent(sessionId)}`);
 });
+ipcMain.handle("history-messages", (_event, sessionId, before) => {
+  if (
+    typeof sessionId !== "string" ||
+    !sessionId ||
+    (before !== undefined && (!Number.isSafeInteger(before) || before < 1))
+  )
+    return { available: false, reason: "Invalid chat history request" };
+  return controlHttpRequest(
+    `/v1/sessions/${encodeURIComponent(sessionId)}/messages${before ? "?beforeSequence=" + before : ""}`,
+  );
+});
 ipcMain.handle("history-deletion-preview", (_event, clientId, scope) => {
   if (typeof clientId !== "string" || !clientId)
     return { available: false, reason: "invalid client id" };

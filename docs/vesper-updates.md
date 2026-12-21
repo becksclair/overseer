@@ -83,6 +83,8 @@ On later publishes, let the installed clients discover the new version over Tail
 
 On Xiaomi phones, Overseer downloads and verifies the signed APK, then offers **Update**. Confirm in Android’s package installer. On other supported phones, Android can apply a self-update without an extra confirmation. For an authorized test phone, the [Android device harness](android-device.md) can handle both prompts and verify the installed version.
 
+Mobile reminder, usage and post-call usage refreshes do not delay automatic updates. These reads are passive even when triggered manually. Control connections, calls, other device requests and their disconnect or activity grace periods still protect active work.
+
 The stable feeds are `stable/mac-arm64.json` on Apple silicon, `stable/linux-x64.json` on Linux x64, and `stable/android.json` on Android. Each download URL contains its immutable version under `releases/vX.Y.Z/`. Vesper remains a read-only HTTPS origin for clients.
 
 ## iPad Wi-Fi auto-updater (Svartal)

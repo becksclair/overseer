@@ -1,4 +1,9 @@
-import type { OperatorModelChoice, SettingsCapabilities } from "@overseer/protocol";
+import type {
+  OperatorModelChoice,
+  SessionModel,
+  SessionModelUpdate,
+  SettingsCapabilities,
+} from "@overseer/protocol";
 type Providers = SettingsCapabilities["operator"]["providers"];
 
 export async function includeCurrentModel(
@@ -23,52 +28,123 @@ export async function includeCurrentModel(
   return providers;
 }
 
+const effortLabel = (value: string) =>
+  value === "xhigh" ? "Extra High" : value.charAt(0).toUpperCase() + value.slice(1);
+
+export function brainDefaultsNote(brain: SettingsCapabilities["brain"]) {
+  return brain
+    ? `New chats use ${brain.model_label}. To change an existing chat’s effort, use the badge beside the message box.`
+    : "Applies to new sessions.";
+}
+
 export function mountBrainModel(
   container: HTMLElement,
-  read: (id: string) => Promise<OperatorModelChoice>,
+  model: (id: string, change?: SessionModelUpdate) => Promise<SessionModel>,
 ) {
-  const button = container.ownerDocument.createElement("button");
+  const doc = container.ownerDocument;
+  const button = doc.createElement("button");
   button.type = "button";
   button.className = "operator-picker-trigger";
   button.setAttribute("aria-label", "Brain model and reasoning effort");
-  const label = container.ownerDocument.createElement("span");
+  const label = doc.createElement("span");
   label.className = "brain-model-label";
   button.append(label);
-  const info = container.ownerDocument.createElement("div");
+
+  const info = doc.createElement("div");
   info.className = "brain-model-info";
   info.popover = "auto";
+  const title = doc.createElement("strong");
+  const note = doc.createElement("p");
+  const choices = doc.createElement("div");
+  choices.setAttribute("role", "group");
+  choices.setAttribute("aria-label", "Reasoning effort for this chat");
+  const status = doc.createElement("div");
+  status.setAttribute("role", "status");
+  info.append(title, note, choices, status);
   button.popoverTargetElement = info;
+  button.hidden = true;
   container.append(button, info);
 
   let sessionId: string | undefined;
   let generation: number | undefined;
   let request = 0;
-  function show(selection?: OperatorModelChoice) {
-    label.textContent = selection?.model.toLowerCase().includes("deepseek") ? "DS" : "AI";
-    button.title = selection
-      ? [selection.model, selection.effort].filter(Boolean).join(" · ")
-      : "Brain";
-    info.textContent = button.title.replace(
-      /^accounts\/fireworks\/routers\/deepseek-v4p1-flash-(\d+)-ultrafast/,
-      "DeepSeek V4.1 Flash $1 Ultrafast",
-    );
-    button.hidden = !selection;
+  let saving = false;
+
+  function show(selection: SessionModel) {
+    const { instanceId, model: name, effort, efforts, threadGeneration, adaptive } = selection;
+    const value = effort ?? "Provider default";
+    label.textContent = adaptive ? "Auto" : effort ? effortLabel(effort) : "Brain";
+    button.title = [name, value].join(" · ");
+    title.textContent = [selection.modelLabel ?? name, value].join(" · ");
+    button.setAttribute("aria-description", title.textContent);
+    button.hidden = false;
+    note.textContent = adaptive
+      ? "Typed tasks can choose effort automatically. Pick a level to keep it fixed until Reset."
+      : "Reasoning effort for this chat until Reset.";
+    choices.replaceChildren();
+    note.hidden = !efforts?.length || threadGeneration === undefined;
+    if (threadGeneration === undefined) return;
+    for (const level of efforts ?? []) {
+      const option = doc.createElement("button");
+      option.type = "button";
+      option.textContent = effortLabel(level);
+      option.setAttribute("aria-pressed", String(!adaptive && level === effort));
+      option.addEventListener("click", () => {
+        if (saving || (!adaptive && level === effort)) return;
+        void load({
+          instanceId,
+          model: name,
+          effort: level,
+          expectedThreadGeneration: threadGeneration,
+        });
+      });
+      choices.append(option);
+    }
   }
-  show();
+
+  async function load(change?: SessionModelUpdate) {
+    if (!sessionId) return;
+    const current = ++request;
+    saving = !!change;
+    choices.inert = true;
+    status.textContent = change ? "Saving…" : "Loading…";
+    try {
+      const result = await model(sessionId, change);
+      if (current !== request) return;
+      show(result);
+      status.textContent = change ? "Saved for this chat." : "";
+    } catch (error) {
+      if (current !== request) return;
+      if (!change) {
+        button.hidden = false;
+        label.textContent = "Brain";
+        button.title = title.textContent = "Brain model unavailable";
+        button.setAttribute("aria-description", button.title);
+        note.hidden = true;
+        choices.replaceChildren();
+      }
+      status.textContent =
+        error instanceof Error ? error.message : "Could not load Brain settings.";
+    } finally {
+      if (current === request) {
+        saving = false;
+        choices.inert = false;
+      }
+    }
+  }
+
+  info.addEventListener("toggle", (event) => {
+    if (event.newState === "open" && !saving) void load();
+  });
   return {
     setSession(id: string | undefined, threadGeneration: number | undefined) {
       if (id === sessionId && generation === threadGeneration) return;
-      const current = ++request;
+      ++request;
       generation = threadGeneration;
       sessionId = id;
       info.hidePopover();
-      show();
-      if (id)
-        void read(id)
-          .then((value) => {
-            if (current === request) show(value);
-          })
-          .catch(() => {});
+      button.hidden = true;
+      if (id) void load();
     },
   };
 }

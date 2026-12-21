@@ -222,7 +222,7 @@ interface Window {
     settings: {
       operatorModel(
         sessionId: string,
-        choice?: import("@overseer/protocol").OperatorModelChoice,
+        choice?: import("@overseer/protocol").SessionModelUpdate,
       ): Promise<SettingsResponse>;
       capabilities(
         search?: string,
@@ -321,6 +321,7 @@ interface Window {
       page(options?: { limit?: number; cursor?: string }): Promise<SettingsResponse>;
       status(): Promise<SettingsResponse>;
       item(sessionId: string): Promise<SettingsResponse>;
+      messages(sessionId: string, beforeSequence?: number): Promise<SettingsResponse>;
       preview(clientId: string, scope: unknown): Promise<SettingsResponse>;
       retry(clientId: string, deletionOperationId: string): Promise<SettingsResponse>;
     };

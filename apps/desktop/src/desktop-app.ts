@@ -1,10 +1,11 @@
-import { mountBrainModel } from "@overseer/ui/operator-picker";
+import { brainDefaultsNote, mountBrainModel } from "@overseer/ui/operator-picker";
+import { sessionModelSchema, withoutApparition, apparitionFallback } from "@overseer/protocol";
 import {
-  operatorModelChoiceSchema,
-  withoutApparition,
-  apparitionFallback,
-} from "@overseer/protocol";
-import { mountChatPreferences, mountChatTimeline, type ChatTimelineRow } from "@overseer/ui/chat";
+  showQuarantinedHistory,
+  mountChatPreferences,
+  mountChatTimeline,
+  type ChatTimelineRow,
+} from "@overseer/ui/chat";
 import {
   createCaptionPresenter,
   createChatProjection,
@@ -39,6 +40,7 @@ import {
   defaultSettingsRecordSchema,
   dbToLinearGain,
   deletionPreviewResponseSchema,
+  MAX_ATTACHMENT_FILES,
   owningClientSessionSchema,
   pluginsChangedControlMessageSchema,
   resolveVoiceOptionOutputGainDb,
@@ -1331,6 +1333,9 @@ async function loadSettings() {
     capabilities.brain,
   );
   reasoningOptionId = reasoning?.id;
+  element("#defaults-settings-form .settings-note").textContent = brainDefaultsNote(
+    capabilities.brain,
+  );
   effortSelect.replaceChildren();
   for (const effort of reasoning?.values ?? []) option(effortSelect, effort, effortLabel(effort));
   effortSelect.disabled = !reasoning;
@@ -1649,10 +1654,10 @@ const reminderStrip = mountReminderStrip(element("#reminders-root"), {
     if (!result.available && result.status !== 404) throw new Error(result.reason);
   },
 });
-const brainModel = mountBrainModel(element("#operator-picker-root"), async (sessionId) => {
-  const result = await window.overseer.settings.operatorModel(sessionId);
+const brainModel = mountBrainModel(element("#operator-picker-root"), async (sessionId, change) => {
+  const result = await window.overseer.settings.operatorModel(sessionId, change);
   if (!result.available) throw new Error(result.reason);
-  return operatorModelChoiceSchema.parse(result.body);
+  return sessionModelSchema.parse(result.body);
 });
 chatMic.addEventListener("click", () => startButton.click());
 
@@ -2474,6 +2479,10 @@ function syncComposerFence() {
 
 function updateComposerAvailability() {
   if (syncComposerFence()) return;
+  const uploading = [...composerAttachments.values()].some((item) => item.state === "uploading");
+  const readyCount = [...composerAttachments.values()].filter(
+    (item) => item.state === "ready",
+  ).length;
   const deleting = Boolean(selectedCatalogItem()?.deletion);
   const canCompose = !activeTaskId && !deleting;
   const btwQuestion = parseBtwCommand(taskInput.value);
@@ -2495,6 +2504,7 @@ function updateComposerAvailability() {
   computerUse.setSessionBlocked(deleting);
   chooser.current();
   lookPicker.current();
+  addAttachmentButton.disabled = !canCompose || uploading || readyCount >= MAX_ATTACHMENT_FILES;
   const sendBlock = composerSendBlock(composerAttachments.values());
   sendTaskButton.disabled = (!canCompose && !canBtw) || !hasText || (!canBtw && !!sendBlock);
   if (sendBlock) sendTaskButton.title = sendBlock;
@@ -2725,9 +2735,17 @@ function renderSessionCatalog(
     const state = document.createElement("span");
     state.className = "session-card__state";
     state.dataset.state = item.deletion?.state ?? "available";
-    state.textContent = sessionLifecycleLabel(item);
+    state.textContent = item.quarantineReason ? "Read-only history" : sessionLifecycleLabel(item);
     button.append(title, meta, state);
     button.addEventListener("click", () => {
+      if (item.quarantineReason) {
+        showQuarantinedHistory(item, async (before) => {
+          const result = await window.overseer.history.messages(item.sessionId, before);
+          if (!result.available) throw new Error(result.reason);
+          return result.body;
+        });
+        return;
+      }
       setSessionSelection(resumeSessionSelection(item.sessionId));
       setActiveAssistantName(item.persona.displayName, item.persona.id);
       clearTimeline("Press Start voice to resume this session and replay its history.");
@@ -5292,7 +5310,29 @@ taskInput.addEventListener("keydown", (event) => {
 
 jumpLatestButton.addEventListener("click", () => chatTimeline.jumpToLatest());
 
-addAttachmentButton.title = "Brain does not accept file attachments";
+addAttachmentButton.addEventListener("click", async () => {
+  setChatDrawer(true);
+  try {
+    await ensureComposerControl();
+  } catch (error) {
+    showError(error);
+    return;
+  }
+  const requestId = crypto.randomUUID();
+  const ready = [...composerAttachments.values()].flatMap((item) =>
+    item.state === "ready" && item.attachment ? [item.attachment] : [],
+  );
+  void window.overseer.attachments
+    .pick({
+      requestId,
+      existingCount: ready.length,
+      existingSizeBytes: ready.reduce((total, item) => total + item.sizeBytes, 0),
+    })
+    .then((result) => {
+      if (!result.available) throw new Error(result.reason);
+    })
+    .catch(showError);
+});
 
 window.overseer.attachments.onUpdate((update) => {
   if (

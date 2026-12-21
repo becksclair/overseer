@@ -13100,7 +13100,7 @@ describe("a run's own effort", () => {
     // Refused before the credential is even read.
     const reads = spyOn(FileCredentialStore.prototype, "read");
     cleanup.push(() => reads.mockRestore());
-    const unsupported = { effort: "max" } as unknown as { effort: "high" };
+    const unsupported = { effort: "minimal" } as const;
     expect(
       await operator.dispatch({ kind: "prompt", text: "x", commandId: "c1" }, unsupported),
     ).toMatchObject({ kind: "rejected", reason: "this brain model takes no such effort" });
