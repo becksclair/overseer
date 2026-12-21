@@ -1,6 +1,11 @@
 import { brainDefaultsNote, mountBrainModel } from "@overseer/ui/operator-picker";
 import { sessionModelSchema, withoutApparition, apparitionFallback } from "@overseer/protocol";
-import { mountChatPreferences, mountChatTimeline, type ChatTimelineRow } from "@overseer/ui/chat";
+import {
+  showQuarantinedHistory,
+  mountChatPreferences,
+  mountChatTimeline,
+  type ChatTimelineRow,
+} from "@overseer/ui/chat";
 import { createChatProjection, createHeldTasks, mountWorkStatus } from "@overseer/ui/chat-events";
 import "@fontsource-variable/inter";
 import "./desktop-app.css";
@@ -2721,9 +2726,17 @@ function renderSessionCatalog(
     const state = document.createElement("span");
     state.className = "session-card__state";
     state.dataset.state = item.deletion?.state ?? "available";
-    state.textContent = sessionLifecycleLabel(item);
+    state.textContent = item.quarantineReason ? "Read-only history" : sessionLifecycleLabel(item);
     button.append(title, meta, state);
     button.addEventListener("click", () => {
+      if (item.quarantineReason) {
+        showQuarantinedHistory(item, async (before) => {
+          const result = await window.overseer.history.messages(item.sessionId, before);
+          if (!result.available) throw new Error(result.reason);
+          return result.body;
+        });
+        return;
+      }
       setSessionSelection(resumeSessionSelection(item.sessionId));
       setActiveAssistantName(item.persona.displayName, item.persona.id);
       clearTimeline("Press Start voice to resume this session and replay its history.");

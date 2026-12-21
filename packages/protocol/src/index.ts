@@ -1654,6 +1654,7 @@ export const sessionCatalogItemSchema = z
     contextEpoch: z.number().int().positive(),
     contextStartSequence: z.number().int().nonnegative(),
     hasOutstandingWork: z.boolean(),
+    quarantineReason: z.string().min(1).optional(),
     library: z
       .object({
         title: z.string().min(1).max(120).optional(),

@@ -3356,6 +3356,14 @@ export class Ledger {
     const ids = rows.map((row) => row.session_id);
     const placeholders = ids.map(() => "?").join(",");
     const summaries = library ? this.androidThreadStates(ids) : undefined;
+    const quarantines = new Map(
+      this.database
+        .query<{ session_id: string; reason: string }, string[]>(`
+        SELECT session_id, reason FROM legacy_operator_quarantine WHERE session_id IN (${placeholders})
+      `)
+        .all(...ids)
+        .map((row) => [row.session_id, row.reason]),
+    );
     const deletionRows = this.database
       .query<SessionCatalogDeletionRow, string[]>(`
         SELECT ds.session_id, d.deletion_operation_id, d.scope, d.target_session_id,
@@ -3410,6 +3418,7 @@ export class Ledger {
     }
     return rows.map((row) => {
       const deletion = deletions.get(row.session_id);
+      const quarantineReason = !deletion && quarantines.get(row.session_id);
       return {
         sessionId: row.session_id,
         provider: row.provider,
@@ -3419,7 +3428,8 @@ export class Ledger {
         threadGeneration: row.thread_generation,
         contextEpoch: row.context_epoch,
         contextStartSequence: row.context_start_sequence,
-        hasOutstandingWork: deletion ? false : blocked.has(row.session_id),
+        hasOutstandingWork: deletion ? false : !!quarantineReason || blocked.has(row.session_id),
+        ...(quarantineReason && { quarantineReason }),
         ...(summaries && !deletion ? { library: summaries.get(row.session_id)?.library } : {}),
         persona: {
           id: row.persona_id,

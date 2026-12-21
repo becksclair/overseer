@@ -89,7 +89,7 @@ import {
   AcceptanceTaskEventProjection,
   type AcceptanceTaskEvent,
 } from "./acceptance-task-events.ts";
-import { mountChatPreferences, mountChatTimeline } from "@overseer/ui/chat";
+import { showQuarantinedHistory, mountChatPreferences, mountChatTimeline } from "@overseer/ui/chat";
 import { brainDefaultsNote, mountBrainModel } from "@overseer/ui/operator-picker";
 import { mountChatDrawer } from "./chat-drawer.ts";
 import { mountComposerAttachments } from "./composer-attachments.ts";
@@ -221,6 +221,7 @@ type NativeBridge = {
   revoke(): Promise<{ revoked: boolean }>;
   getSessionCatalogPage(options: { limit: number; cursor?: string }): Promise<SessionCatalogPage>;
   getSessionCatalogStatus(): Promise<SessionCatalogStatus>;
+  getSessionMessages(options: { sessionId: string; beforeSequence?: number }): Promise<unknown>;
   getSessionCatalogItem(options: { sessionId: string }): Promise<SessionCatalogItem>;
   previewHistoryDeletion(options: {
     scope: { kind: "session"; sessionId: string } | { kind: "all" };
@@ -1595,17 +1596,28 @@ function renderCatalog() {
     const title = document.createElement("strong");
     title.textContent = label.title;
     const state = document.createElement("span");
-    state.textContent = label.detail;
+    state.textContent = item.quarantineReason ? "Read-only history" : label.detail;
     resume.append(title, state);
     resume.disabled = voiceCall.phase !== "idle" || lifecycleBusy || item.deletion !== undefined;
-    resume.addEventListener("click", () => void openThread(item).catch(showError));
+    resume.addEventListener("click", () => {
+      if (item.quarantineReason) {
+        showQuarantinedHistory(item, (beforeSequence) =>
+          Native.getSessionMessages({ sessionId: item.sessionId, beforeSequence }),
+        );
+        return;
+      }
+      void openThread(item).catch(showError);
+    });
     const actions = document.createElement("div");
     actions.className = "session-actions";
     const checkResults = document.createElement("button");
     checkResults.type = "button";
     checkResults.textContent = "Check results";
     checkResults.disabled =
-      voiceCall.phase !== "idle" || lifecycleBusy || item.deletion !== undefined;
+      !!item.quarantineReason ||
+      voiceCall.phase !== "idle" ||
+      lifecycleBusy ||
+      item.deletion !== undefined;
     checkResults.addEventListener("click", () => {
       checkResults.disabled = true;
       sessionLifecycleStatus.textContent = "Checking this session for completed results…";

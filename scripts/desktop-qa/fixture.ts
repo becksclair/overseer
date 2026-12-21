@@ -53,6 +53,23 @@ if (codingWorkers) await codingWorkers.start();
 if (process.argv.includes("--glass")) {
   for (let i = 0; i < 24; i++) ledger.startSessionConnection(`history-${i}`, "openai", "desktop");
 }
+if (process.argv.includes("--attachments")) {
+  const id = "qa-quarantined";
+  ledger.operatorDriver = "t3";
+  const epoch = ledger.startSessionConnection(id, "openai", "desktop");
+  for (let i = 1; i <= 41; i++)
+    ledger.appendEvent(id, epoch, {
+      eventId: crypto.randomUUID(),
+      source: "operator",
+      ingestionPolicy: "exclude",
+      type: "AssistantTurnFinal",
+      payload: { turnId: crypto.randomUUID(), text: `Saved message number ${i}.` },
+    });
+  ledger.database
+    .query("INSERT INTO legacy_operator_quarantine (session_id, reason, settling) VALUES (?, ?, 1)")
+    .run(id, "while the operator is settling");
+  ledger.operatorDriver = "brain";
+}
 const epoch = ledger.startSessionConnection(marker, "openai", "desktop");
 if (apparition) {
   new SessionPlanStore(ledger.database).replacePlan({

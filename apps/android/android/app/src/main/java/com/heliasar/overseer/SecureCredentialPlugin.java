@@ -961,6 +961,19 @@ public class SecureCredentialPlugin extends Plugin {
         }
         readCatalog(call, "/v1/sessions/" + encodePathComponent(sessionId) + "?view=library");
     }
+
+    @PluginMethod
+    public void getSessionMessages(PluginCall call) {
+        String id = call.getString("sessionId");
+        Long before = call.getLong("beforeSequence");
+        if (id == null || id.isBlank() || (before != null && before < 1)) {
+            call.reject("Invalid chat history request", "INVALID_ARGUMENT");
+            return;
+        }
+        String path = "/v1/sessions/" + encodePathComponent(id) + "/messages";
+        readCatalog(call, before == null ? path : path + "?beforeSequence=" + before);
+    }
+
     @PluginMethod
     public void previewHistoryDeletion(PluginCall call) {
         JSObject scope = call.getObject("scope");

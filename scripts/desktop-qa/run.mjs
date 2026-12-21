@@ -38,6 +38,7 @@ const fixture = spawn(
     marker,
     ...(apparition ? ["--apparition"] : []),
     ...(permissions ? ["--permissions"] : []),
+    ...(attachments ? ["--attachments"] : []),
     ...(glass ? ["--glass"] : []),
     ...(phoneInbox ? ["--phone-inbox"] : []),
     ...(whatsapp ? ["--whatsapp"] : []),
@@ -967,6 +968,22 @@ try {
     await proveWindowSelection();
     await closeApp();
   } else if (attachments) {
+    await mkdir("test-results", { recursive: true });
+    const archive = page.locator('[role="option"][data-session-id="qa-quarantined"]');
+    await archive.click();
+    const history = page.getByRole("dialog", { name: "Read-only chat history" });
+    await history.getByText("Saved message number 41.").waitFor({ timeout: 5000 });
+    assert.equal(await history.locator("section p").count(), 40);
+    await history.getByRole("button", { name: "Load earlier messages" }).click();
+    await history.getByText("Saved message number 1.").waitFor({ timeout: 5000 });
+    assert.equal(await history.locator("section p").count(), 41);
+    assert.equal(await archive.getAttribute("aria-selected"), "false");
+    assert.equal(await history.locator("input,textarea").count(), 0);
+    for (const theme of ["light", "dark"]) {
+      await useTheme(page, theme);
+      await page.screenshot({ path: `test-results/read-only-${theme}.png` });
+    }
+    await history.getByRole("button", { name: "Close" }).click();
     await selectQaSession(page);
     await proveBrainComposer(page);
     await proveCompleteAttachmentSend(page);

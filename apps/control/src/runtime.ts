@@ -9131,13 +9131,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     return true;
   }
 
+  const canPromptAgain = (task: ActiveTask) =>
+    !isVisualTask(task) && ledger.taskAttachmentRecords(task.commandId).length === 0;
+
   /** Complete the task, unless its reply leaves part of the request out and can be sent back. */
   async function completeIfWhole(task: ActiveTask, base: OperatorEventBase) {
     narrationAsResult(task);
     if (task.replyText === undefined) return;
     const round = task.round ?? 0;
     let verdict: Awaited<ReturnType<ReplyJudge>> = "complete";
-    if (options.judgeReply && !task.askedForRest)
+    if (options.judgeReply && !task.askedForRest && canPromptAgain(task))
       try {
         verdict = await options.judgeReply(
           {
@@ -9429,7 +9432,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         }
         const reason = spokenFailureReason(event.message, sessionLocale(task.sessionId));
         // One quiet second attempt; a second failure is final.
-        if (task.retried || isVisualTask(task)) failTask(task, base, reason);
+        if (task.retried || !canPromptAgain(task)) failTask(task, base, reason);
         else {
           task.retried = true;
           sendBack(task, "retry", base)

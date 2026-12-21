@@ -3814,7 +3814,16 @@ describe("brain driver", () => {
       variant: "[]",
     });
     const first = task("remote", epoch, "first", "Remote instruction");
-    ledger.commitCommand(first);
+    ledger.commitCommand(first, () => [
+      {
+        type: "TaskAccepted",
+        source: "operator",
+        eventId: "accepted",
+        taskId: first.taskId,
+        ingestionPolicy: "eligible",
+        payload: { title: "Remote task" },
+      },
+    ]);
     const claimed = ledger.claimTaskDispatch(first.commandId)!;
     new TaskEffortChoices(ledger.database).reserve(claimed);
     const held = ledger.startSessionConnection("held", "openai", "desktop", SETTINGS);
@@ -3866,6 +3875,17 @@ describe("brain driver", () => {
         expect(ledger.taskDispatchForCommand("blocked")).toBeNull();
 
         if (pass === 1) {
+          const url = `http://127.0.0.1:${runtime.port}/v1/sessions/remote`;
+          expect(await (await fetch(url)).json()).toMatchObject({
+            quarantineReason: expect.stringContaining("operator work"),
+          });
+          expect(await (await fetch(url + "?view=library")).json()).toMatchObject({
+            quarantineReason: expect.any(String),
+          });
+          expect(await (await fetch(url + "/messages")).json()).toMatchObject({
+            sessionId: "remote",
+            messages: [{ text: "Remote instruction" }],
+          });
           const socket = new WebSocket(`ws://127.0.0.1:${runtime.port}/v1/control`);
           try {
             const response = Promise.withResolvers<string>();
@@ -3901,7 +3921,9 @@ describe("brain driver", () => {
         expect(bind).not.toHaveBeenCalled();
         expect(t3.created).toEqual([]);
         expect(t3.actions).toEqual([]);
-        expect(ledger.replay("remote", 0).events).toEqual([]);
+        expect(ledger.replay("remote", 0).events).toMatchObject([
+          { type: "TaskAccepted", eventId: "accepted" },
+        ]);
       } finally {
         await runtime.close();
         ledger.close();
@@ -4231,27 +4253,32 @@ describe("brain driver", () => {
     const fireworks = startCompletionsFixture();
     cleanups.push(() => fireworks.stop());
 
+    const crash = join(directory, "during-upload.sqlite");
+    let incomplete = false;
+    const startFiles = (ledger: Ledger) => {
+      const fwManager = new BrainOperatorManager({
+        projectId: BRAIN_PROJECT_ID,
+        systemPrompt: "Fixture prompt",
+        transcripts: ledger.brainTranscripts.transcripts,
+        fireworksKeyFile: keyFile,
+        fireworksTestBaseUrl: fireworks.baseUrl,
+      });
+      const t3 = new RecordingT3();
+      const fwDrivers = new OperatorDrivers(
+        t3,
+        {
+          manager: fwManager,
+          model: DEFAULT_BRAIN_MODEL,
+          foreground: { provider: FIREWORKS_PROVIDER, model: FIREWORKS_BRAIN_MODEL },
+        },
+        (id, generation) => ledger.operatorGenerationDriver(id, generation),
+      );
+      return start(ledger, t3, true, async () => (incomplete ? "partial" : "complete"), undefined, {
+        operators: fwDrivers,
+      });
+    };
     const ledger = openLedger("brain");
-    const fwManager = new BrainOperatorManager({
-      projectId: BRAIN_PROJECT_ID,
-      systemPrompt: "Fixture prompt",
-      transcripts: ledger.brainTranscripts.transcripts,
-      fireworksKeyFile: keyFile,
-      fireworksTestBaseUrl: fireworks.baseUrl,
-    });
-    const t3 = new RecordingT3();
-    const fwDrivers = new OperatorDrivers(
-      t3,
-      {
-        manager: fwManager,
-        model: DEFAULT_BRAIN_MODEL,
-        foreground: { provider: FIREWORKS_PROVIDER, model: FIREWORKS_BRAIN_MODEL },
-      },
-      (id, generation) => ledger.operatorGenerationDriver(id, generation),
-    );
-    const { runtime } = await start(ledger, t3, true, undefined, undefined, {
-      operators: fwDrivers,
-    });
+    const { runtime, t3 } = await startFiles(ledger);
     const sessionId = "brain-files";
     ledger.startSessionConnection(sessionId, "openai", "desktop");
     const clientId = "files-owner";
@@ -4315,11 +4342,38 @@ describe("brain driver", () => {
       expect(wire).toHaveLength(2);
       expect(wire[1]).not.toContain("unique file contents");
       expect(wire[1]).not.toContain("image_url");
+      incomplete = true;
+      expect(await send("partial", [await upload("notes.txt", "partial details")])).toBe(
+        "TaskCompleted",
+      );
+      expect(wire).toHaveLength(3);
+      incomplete = false;
+      fireworks.inspect((messages) => {
+        wire.push(JSON.stringify(messages));
+        if (wire.length === 4) {
+          ledger.database.exec(`VACUUM INTO '${crash}'`);
+          return new Response("No", { status: 400 });
+        }
+      });
+      expect(await send("rejected", [await upload("bad.txt", "rejected details")])).toBe(
+        "TaskFailed",
+      );
+      expect(wire).toHaveLength(4);
       expect(t3.actions).toHaveLength(0);
     } finally {
       socket.close();
       await runtime.close();
       ledger.close();
+    }
+    const restored = openLedger("brain", crash);
+    const { runtime: restarted } = await startFiles(restored);
+    try {
+      await until(() => outcomes(restored, sessionId).length === 6);
+      expect(outcomes(restored, sessionId).at(-1)?.type).toBe("TaskFailed");
+      expect(wire).toHaveLength(4);
+    } finally {
+      await restarted.close();
+      restored.close();
     }
   });
 
