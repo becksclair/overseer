@@ -12,7 +12,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import { createRoot } from "react-dom/client";
-import { ArrowDown, Brain, ChevronRight, Minimize2 } from "lucide-react";
+import { ArrowDown, ChevronRight, Minimize2 } from "lucide-react";
 import { CopyButton } from "./copy-button.tsx";
 import {
   groupRows,
@@ -402,7 +402,7 @@ function Feed({
   follow: () => void;
   jump: () => void;
   pinned: boolean;
-  thinking: boolean;
+  thinking: string | undefined;
 }) {
   const preferences = useChatPreferences();
   const list = useRef<HTMLDivElement>(null);
@@ -494,7 +494,7 @@ function Feed({
                   key={row.id}
                   agent={row.subagent}
                   parentEnded={row.parentEnded}
-                  tracking={thinking}
+                  tracking={!!thinking}
                 />
               ))}
             </ul>
@@ -529,9 +529,10 @@ function Feed({
           ),
         )}
         {thinking && preferences.thinking && (
-          <div className="chat-thinking" role="status">
-            <Brain aria-hidden="true" />
-            <span className="chat-thinking-label">Thinking</span>
+          <div className="chat-thinking work-wave" role="status">
+            <span className="chat-thinking-label" key={thinking}>
+              {thinking}
+            </span>
           </div>
         )}
       </div>
@@ -572,7 +573,7 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
   let effectiveOptions: ChatTimelineOptions = options;
   let serial = 0;
   let pinned = true;
-  let thinking = false;
+  let thinking: string | undefined;
   let hydrated = false;
   let lastFollowTop = 0;
   let disposed = false;
@@ -666,9 +667,9 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
       if (row.forceScroll) jump();
       render();
     },
-    setThinking(active: boolean) {
-      if (thinking === active) return;
-      thinking = active;
+    setThinking(label: string | undefined) {
+      if (thinking === label) return;
+      thinking = label;
       render();
     },
     setAssistantName(name: string) {
@@ -682,7 +683,7 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
       render();
     },
     clear(message?: string) {
-      thinking = false;
+      thinking = undefined;
       hydrated = false;
       records.clear();
       clearMotionMarks();

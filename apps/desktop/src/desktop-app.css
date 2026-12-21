@@ -106,14 +106,6 @@ button {
   text-transform: capitalize;
 }
 
-.work-status {
-  margin: 0.35rem 0 0;
-  color: var(--t3-foreground-secondary);
-  font-size: 0.82rem;
-  font-weight: 650;
-  letter-spacing: 0.035em;
-}
-
 .button {
   min-height: 40px;
   border: 1px solid var(--t3-border);

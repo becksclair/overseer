@@ -9219,6 +9219,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           type: "TaskProgress",
           payload: {
             message: event.text,
+            ...(event.activity !== undefined && { activity: event.activity }),
             ...(event.itemId ? { itemId: event.itemId } : {}),
             ...(event.detail ? { detail: event.detail } : {}),
             ...(event.item ? { item: event.item } : {}),

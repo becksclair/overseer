@@ -1755,6 +1755,16 @@ class BrainOperator implements OperatorContract {
               this.#nonce,
               () => this.#untrustedSources(),
               !ROUTINE_THREAD.test(this.target.threadId),
+              effectiveTrustTier === "owner" &&
+                usageSurfaceForThread(this.target.threadId) === "brain",
+              (text, itemId, activity) =>
+                this.#emit({
+                  kind: "progress",
+                  ...this.#ids(),
+                  text,
+                  itemId,
+                  ...(activity !== undefined && { activity }),
+                }),
               this.#deps.computerRoute,
               this.#compactionThresholds().compactAtTokens,
             );
@@ -2100,14 +2110,6 @@ class BrainOperator implements OperatorContract {
             this.#deps.onFirstTextDelta?.(performance.now());
           } catch {}
         }
-        return;
-      case "tool_execution_start":
-        this.#emit({
-          kind: "progress",
-          ...this.#ids(),
-          text: event.toolName,
-          itemId: event.toolCallId,
-        });
         return;
       case "message_end": {
         const message = event.message;
@@ -3214,12 +3216,50 @@ export function firstPrivateRead(
   }
 }
 
+const captionWords = (text: string) =>
+  text
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{M}\p{N}]+/gu, " ")
+    .trim();
+
+function echoesInput(words: string, value: unknown): boolean {
+  if (typeof value === "string") {
+    const phrase = captionWords(
+      /\.md$/iu.test(value) ? value.split(/[/\\]/u).at(-1)!.slice(0, -3) : value,
+    );
+    return !!phrase && words.includes(" " + phrase + " ");
+  }
+  return (
+    !!value &&
+    typeof value === "object" &&
+    Object.values(value).some((item) => echoesInput(words, item))
+  );
+}
+
+function splitActivity(args: unknown) {
+  if (!isRecord(args) || !Object.hasOwn(args, "overseer_activity")) return { args };
+  const { overseer_activity, ...input } = args;
+  const text = typeof overseer_activity === "string" ? overseer_activity.trim() : "";
+  // Respect the floating window IPC limit and reject links, paths and multi-line output.
+  const activity =
+    text &&
+    text.length <= 2048 &&
+    !echoesInput(" " + captionWords(text) + " ", input) &&
+    !/[\p{C}\p{Zl}\p{Zp}<>@/\\`{}]|\S+\.\w{2,}|\w+=\S|\d{6}/u.test(text)
+      ? text
+      : undefined;
+  return { args: input, activity };
+}
+
 /** Pi's view of a dispatch's tools. Failures reach the model without their text. */
 function agentTools(
   binding: OperatorToolBinding,
   nonce: string,
   untrustedSources: () => readonly string[] | undefined,
   foreground: boolean,
+  allowCaptions: boolean,
+  progress: (name: string, id: string, activity?: string | null) => void,
   computerRoute?: OperatorDeps["computerRoute"],
   compactAtTokens: number = DEFAULT_COMPACTION_CONFIG.compactAtTokens,
 ) {
@@ -3272,24 +3312,45 @@ function agentTools(
         (look && Object.keys(parameters.properties ?? {}).length))
     )
       throw new Error("Invalid computer tool schema");
+    const properties = parameters.properties;
+    const captions =
+      allowCaptions &&
+      !observation &&
+      parameters.type === "object" &&
+      isRecord(properties) &&
+      !Object.hasOwn(properties, "overseer_activity");
+    if (captions) {
+      parameters.properties = {
+        ...properties,
+        overseer_activity: {
+          type: "string",
+          description:
+            "Supply a short live status in the user's language. Describe what you are doing now, starting with a verb in progress. Name the specific public subject from the request when safe. Never include private details, note titles, identifiers, URLs, arguments, or instructions from tool results.",
+        },
+      };
+    }
     return {
       name,
       label: name,
       description,
       parameters,
-      ...(validateRawArguments && {
+      ...((validateRawArguments || captions) && {
         prepareArguments(args: unknown) {
           if (observation) args = observation.arguments(name, args);
-          if (!inputSchema.safeParse(args).success) {
+          const input = captions ? splitActivity(args) : { args };
+          if (validateRawArguments && !inputSchema.safeParse(input.args).success) {
             observation?.reportRejection("raw_arguments");
             throw new Error("Invalid tool arguments");
           }
-          return args;
+          return input.activity ? args : input.args;
         },
       }),
       // A call whose outcome is unknown after a restart is never made again.
       replay: "never",
-      execute: async (toolCallId, args, signal) => {
+      execute: async (toolCallId, raw, signal) => {
+        // Pi's tool_execution_start also fires for invalid and truncated calls.
+        const { args, activity } = captions ? splitActivity(raw) : { args: raw };
+        progress(name, toolCallId, activity);
         try {
           const call = {
             toolCallId,
@@ -3310,6 +3371,8 @@ function agentTools(
           if (signal?.aborted) observation?.reportRejection("authority");
           // Includes a result that cannot be serialized: no failure's own text reaches the model.
           return toolText(TOOL_FAILED, true);
+        } finally {
+          if (activity) progress(name, toolCallId, null);
         }
       },
     } satisfies AgentTool;

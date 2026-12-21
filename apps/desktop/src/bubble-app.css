@@ -316,3 +316,38 @@ body,
     transform: none;
   }
 }
+
+.presentation-pill:has(#bubble-text.work-wave) {
+  border-color: transparent;
+  background: transparent;
+  box-shadow: none;
+  backdrop-filter: none;
+}
+
+#bubble-text.work-wave {
+  position: relative;
+  padding-left: 1.85em;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  font-size: 15px;
+  font-weight: 600;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  max-height: 100%;
+  text-shadow:
+    0 0 4px var(--t3-screen),
+    0 0 8px var(--t3-screen);
+}
+
+#bubble-text.work-wave::before {
+  position: absolute;
+  left: 0;
+  top: 50%;
+  transform: translateY(-50%);
+}
+
+.presentation-pill:has(.work-wave) .bubble-actions {
+  background: var(--t3-composer-surface);
+  border-radius: 999px;
+}

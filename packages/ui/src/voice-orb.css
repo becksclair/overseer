@@ -40,3 +40,41 @@
     transform: none;
   }
 }
+
+.work-wave::before {
+  content: "";
+  flex: none;
+  width: 1.35em;
+  height: 1.35em;
+  background: var(--t3-audio-accent);
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 23 23'%3E%3Cpath d='M1.5 9v6M6.5 4v15M11.5 6.5v10M16.5 2v19M21.5 9v6' stroke='black' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E")
+    center / contain no-repeat;
+}
+.voice-stage .work-status:not([hidden]) {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.6em;
+  max-width: min(100%, 30ch);
+  margin: 0;
+  color: var(--t3-foreground-secondary);
+  font-size: 1.05rem;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  text-align: start;
+  text-wrap: pretty;
+  overflow-wrap: anywhere;
+}
+.voice-stage:has(.work-status.work-wave) :is(#activity, #activity-label) {
+  display: none;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .work-status.work-wave span {
+    animation: work-status-in 180ms ease-out;
+  }
+}
+@keyframes work-status-in {
+  from {
+    opacity: 0;
+  }
+}

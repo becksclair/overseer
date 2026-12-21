@@ -177,3 +177,23 @@ test("an operator reply belongs to the held request that started, not the newest
     "Completed",
   );
 });
+
+test("live captions follow the active task, parallel tool lifetimes and replay boundaries", () => {
+  const feed = createChatProjection();
+  const step = (itemId: string, activity: string | null, taskId = "task") =>
+    feed.rows({ ...event("TaskProgress", { message: "lookup", itemId, activity }), taskId });
+  feed.rows(event("TaskAccepted", { title: "Plan the trip" }));
+  step("a", "Looking up the crossing");
+  step("b", "Checking the forecast");
+  step("c", "Unrelated", "held");
+  expect(feed.caption("task")).toBe("Checking the forecast");
+  expect(feed.caption("held")).toBeUndefined();
+  expect(step("b", null)).toEqual([]);
+  expect(feed.caption("task")).toBe("Looking up the crossing");
+  feed.rows(event("TaskCancelled", { reason: "stopped" }));
+  expect(feed.caption("task")).toBeUndefined();
+  feed.rows(event("TaskAccepted", { title: "Another trip" }));
+  step("d", "Checking departures");
+  feed.clear();
+  expect(feed.caption("task")).toBeUndefined();
+});
