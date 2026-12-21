@@ -2885,6 +2885,7 @@ export const owningClientSessionSchema = z
     livePersona: livePersonaConfigurationSchema,
     openaiDataChannelId: z.literal(OPENAI_WEBRTC_DATA_CHANNEL_ID).optional(),
     preferRecordedCallback: z.literal(true).optional(),
+    callCalendar: z.literal(1).optional(),
   })
   .strict();
 

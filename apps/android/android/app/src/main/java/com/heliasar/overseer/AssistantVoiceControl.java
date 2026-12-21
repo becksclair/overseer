@@ -49,7 +49,7 @@ final class AssistantVoiceControl extends WebSocketListener {
             .put("provider", "openai").put("owner", "android").put("voiceCallId", callId)
             .put("callDevice", new JSONObject().put("kind", "phone").put("name", phoneName)
                 .put("timeZone", TimeZone.getDefault().getID()))
-            .put("callLocality", 1);
+            .put("callLocality", 1).put("callCalendar", 1);
     }
 
     @Override public void onOpen(WebSocket ws, Response response) {
@@ -98,8 +98,7 @@ final class AssistantVoiceControl extends WebSocketListener {
             switch (type) {
                 case "session" -> {
                     if (session.acceptsCommands() || !acceptsSession(frame, device.deviceId()) ||
-                        !session.session(frame.optString("sessionId"), frame.optString("owner"),
-                            frame.optString("provider"), frame.optInt("connectionEpoch"))) {
+                        !session.session(frame, "android:" + device.deviceId())) {
                         owner.finish("Voice control returned an invalid session.");
                     }
                 }
@@ -109,7 +108,7 @@ final class AssistantVoiceControl extends WebSocketListener {
                     session.ready(event.optString("sessionId"), event.optInt("connectionEpoch"),
                         frame.optBoolean("replay"));
                     if (session.ready) owner.controlReady(new AssistantVoice.Binding(
-                        session.sessionId, session.epoch, session.voiceCallId));
+                        session.sessionId, session.epoch, session.voiceCallId), session.takeCalendarRequest());
                 }
                 case "error" -> owner.finish("The server could not start a voice session.");
                 default -> {}
@@ -134,6 +133,8 @@ final class AssistantVoiceControl extends WebSocketListener {
                 : "Voice control disconnected.");
         });
     }
+
+    void sendCalendar(String frame) { if (socket != null) socket.send(frame); }
 
     boolean send(JSONObject frame) { return socket != null && socket.send(frame.toString()); }
 
