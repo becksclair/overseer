@@ -700,16 +700,33 @@ test.each([
   },
 );
 
-test("a delayed fragment spoken before Kate's goodbye cannot confirm it", () => {
+test("a caller fragment touching the end of a reply stays in the original goodbye", () => {
   let ended = 0;
   const call = new SpokenFarewell(() => ended++);
-  call.hear("user", "Bye.", 100);
-  call.hear("assistant", "Bye!", 2000);
-  jest.advanceTimersByTime(2100);
-  call.hear("user", " Bye.", 500);
-  jest.advanceTimersByTime(3000);
+  call.hear("user", "All right, goodbye", 11000);
+  call.hear("assistant", "Bye,", 11400);
+  call.hear("user", " Kate", 11400);
+  call.hear("assistant", " Bex.", 11800);
+  jest.advanceTimersByTime(6000);
   expect(ended).toBe(0);
+  call.hear("user", "Yeah. Bye.", 19800);
+  jest.advanceTimersByTime(2000);
+  expect(ended).toBe(1);
 });
+
+test.each([500, 2000])(
+  "a fragment at %d ms cannot confirm a goodbye ending at 2000 ms",
+  (start) => {
+    let ended = 0;
+    const call = new SpokenFarewell(() => ended++);
+    call.hear("user", "Bye.", 100);
+    call.hear("assistant", "Bye!", 2000);
+    jest.advanceTimersByTime(2100);
+    call.hear("user", " Bye.", start);
+    jest.advanceTimersByTime(3000);
+    expect(ended).toBe(0);
+  },
+);
 
 test.each(["Okay, hang up", "Kate, could you please end this call?"])(
   "a command waits for playback without another turn: %s",

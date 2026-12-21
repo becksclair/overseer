@@ -445,9 +445,11 @@ test("only an explicit fork sets the daemon checkpoint and disables instant conn
     OVERSEER_VOICE_SELFTEST_ALLOW_ANALYSIS_RECORDING: "1",
     OVERSEER_DESKTOP_INSTANCE: "unrelated",
     OVERSEER_INSTANT_CONNECT: "0",
-    OVERSEER_OPERATOR_DRIVER: "brain",
+    OVERSEER_OPERATOR_DRIVER: "t3",
+    OVERSEER_BACKGROUND_INSTANCE: "codexo",
+    OVERSEER_WHATSAPP_UNREAD: "1",
   });
-  expect(inherited).toEqual({ OVERSEER_OPERATOR_DRIVER: "brain" });
+  expect(inherited).toEqual({ OVERSEER_WHATSAPP_UNREAD: "0", OVERSEER_WEATHER_SUMMARY: "0" });
   const env = (...args: string[]): NodeJS.ProcessEnv => ({
     ...inherited,
     ...selftestCallEnv(parseVoiceSelftestOptions(["--converse", "8799", ...args]), "/evidence"),
@@ -1357,7 +1359,6 @@ test("--with-brain flag parses cleanly and loadSelftestBrainEnv loads only allow
     });
     expect(loaded).toEqual({
       OPENAI_API_KEY: "sk-test-openai",
-      OVERSEER_OPERATOR_DRIVER: "brain",
       OVERSEER_FIREWORKS_KEY_FILE: "/Users/example/.overseer/fireworks.key",
     });
     expect(loaded.OVERSEER_DATABASE).toBeUndefined();

@@ -188,6 +188,7 @@ async function daemonParts(
       },
       ledger.brainTranscripts.transcripts,
     );
+    ledger.retireLegacyOperators();
     wrapBrain?.(brain.manager);
     const runtime = await createOperatorRuntime({
       operators: new OperatorDrivers(t3, brain, (voiceSessionId, threadGeneration) =>
@@ -596,7 +597,7 @@ describe("brain driver", () => {
     }
   });
 
-  test("Brain sees the enrolled phone identity without instructions for absent tools", async () => {
+  test("Brain sees the enrolled phone identity and its supported native actions", async () => {
     const deviceId = crypto.randomUUID();
     const { fixture, openLedger, start } = await daemonParts(() => ({ kind: "device", deviceId }));
     const ledger = openLedger("brain");
@@ -612,11 +613,10 @@ describe("brain driver", () => {
       control.send({ ...task("phone", control.epoch, "c1", "Ready?"), source: "android" });
       await until(() => outcomes(ledger, "phone").length === 1);
       const request = fixture.requests[0]!;
-      expect(request.tools).not.toContain("find_android_intents");
-      expect(request.tools).not.toContain("find_nearby_place");
-      expect(request.deviceContext).toBe(
-        "Device context: Overseer conversation device: Android phone.",
-      );
+      expect(request.tools).toContain("find_android_intents");
+      expect(request.tools).toContain("find_nearby_place");
+      expect(request.deviceContext).toContain("Android phone");
+      expect(request.deviceContext).toContain("find_android_intents");
     } finally {
       control.close();
       await runtime.close();
@@ -971,7 +971,6 @@ describe("brain driver", () => {
     "device",
     "absent",
     "ordinary",
-    "t3",
     "revoked",
     "wrong-task",
     "invalid",
@@ -1046,7 +1045,7 @@ describe("brain driver", () => {
         },
       );
     }
-    const ledger = openLedger(scenario === "t3" ? "t3" : "brain");
+    const ledger = openLedger("brain");
     if (owner === "android") enrollPhone(ledger, deviceId);
     const { portableRead, invocations } = collidingPortable(name);
     const { runtime, t3 } = await start(ledger, undefined, true, undefined, undefined, {
@@ -1083,7 +1082,7 @@ describe("brain driver", () => {
           ? task(sessionId, control.epoch, scope.dispatchId, instruction)
           : selected,
       );
-      if (scenario === "device" || scenario === "absent" || scenario === "t3") {
+      if (scenario === "device" || scenario === "absent") {
         await until(() => control.errors.length > 0);
         expect(control.errors[0]).toMatch(/source does not match|not configured|Brain session/);
         expect(ledger.commandResult(selected)).toBeNull();
@@ -1188,7 +1187,6 @@ describe("brain driver", () => {
     "unpaired",
     "stale",
     "codex",
-    "t3",
     "cancel",
     "reconnect",
     "window-changed",
@@ -1206,7 +1204,7 @@ describe("brain driver", () => {
     } = await daemonParts(() =>
       scenario === "unpaired" ? { kind: "admin" } : { kind: "admin", ownedDesktop: true },
     );
-    const ledger = openLedger(scenario === "t3" ? "t3" : "brain");
+    const ledger = openLedger("brain");
     const t3 = new RecordingT3();
     const fixture = startCompletionsFixture();
     cleanups.push(() => fixture.stop());
@@ -1315,7 +1313,7 @@ describe("brain driver", () => {
     };
     try {
       owner.send(steer);
-      if (scenario === "unpaired" || scenario === "t3" || scenario === "missing-client") {
+      if (scenario === "unpaired" || scenario === "missing-client") {
         await until(() => owner.errors.length > 0);
         expect(ledger.taskDispatchForCommand("read")).toBeNull();
       } else if (scenario === "cancel" || scenario === "reconnect") {
@@ -1485,7 +1483,7 @@ describe("brain driver", () => {
     },
   );
 
-  test.each(["admin", "device", "absent", "unselected", "revoked", "t3"] as const)(
+  test.each(["admin", "device", "absent", "unselected", "revoked"] as const)(
     "selected Contacts names through TaskSteer and Pi (%s)",
     async (scenario) => {
       const deviceId = crypto.randomUUID();
@@ -1593,7 +1591,7 @@ describe("brain driver", () => {
           },
         );
       }
-      const ledger = openLedger(scenario === "t3" ? "t3" : "brain");
+      const ledger = openLedger("brain");
       if (owner === "android") enrollPhone(ledger, deviceId);
       const { portableRead, invocations } = collidingPortable(name);
       const { runtime, t3 } = await start(ledger, undefined, true, undefined, undefined, {
@@ -1634,16 +1632,12 @@ describe("brain driver", () => {
           expect(tokens).toBe(0);
           return;
         }
-        if (scenario === "device" || scenario === "absent" || scenario === "t3") {
+        if (scenario === "device" || scenario === "absent") {
           control.send(selected);
           await until(() => control.errors.length > 0);
           expect(control.errors[0]).toMatch(/source does not match|not configured|Brain session/);
           expect(ledger.commandResult(selected)).toBeNull();
           expect(tokens).toBe(0);
-          if (scenario === "t3") {
-            expect(t3.actions).toEqual([]);
-            return;
-          }
         }
         control.send(
           sent
@@ -3332,9 +3326,7 @@ describe("brain driver", () => {
         expect(queued()).toHaveLength(0);
         expect(texts()).toEqual([]);
         expect(fixture.requests).toHaveLength(0);
-        expect(ledger.operatorGeneration(sessionId)?.driver).toBe(
-          scenario === "t3" ? "t3" : "brain",
-        );
+        expect(ledger.operatorGeneration(sessionId)?.driver).toBe("brain");
 
         if (scenario === "brain" || scenario === "named") {
           if (scenario === "named") {
@@ -3767,49 +3759,54 @@ describe("brain driver", () => {
     }
   }, 20_000);
 
-  test("an unbound generation keeps its driver across a restart that changes the selector", async () => {
-    const { fixture, openLedger, start } = await daemonParts();
-    // Created under the brain selector; the daemon stops before its first task.
-    let ledger = openLedger("brain");
-    let epoch = ledger.startSessionConnection("voice-1", "openai", "desktop", SETTINGS);
-    ledger.close();
-
-    ledger = openLedger("t3");
-    epoch = ledger.resumeSessionConnection("voice-1", "openai", "desktop");
-    expect(ledger.operatorGeneration("voice-1")?.driver).toBe("brain");
-    ledger.commitCommand(task("voice-1", epoch, "c1", "Still the brain"));
-    let { runtime, t3 } = await start(ledger);
+  test("retiring a legacy generation preserves history and resumes on Brain exactly once", async () => {
+    const { openLedger, start, fixture } = await daemonParts();
+    const ledger = openLedger("t3");
+    const epoch = startBoundSession(ledger, "voice-1", "openai", "desktop", {
+      voiceSessionId: "voice-1",
+      threadGeneration: 1,
+      contextEpoch: 1,
+      opencodeSessionId: "historical",
+      directory: "project",
+      agent: "t3",
+      providerId: "codex",
+      modelId: "gpt-6.1-terra",
+      variant: "[]",
+    });
+    ledger.startSessionConnection("unbound", "openai", "desktop", SETTINGS);
+    ledger.retireLegacyOperators();
+    const { runtime, t3 } = await start(ledger);
     try {
-      await until(() => outcomes(ledger, "voice-1").length === 1);
-      expect(ledger.operatorBinding("voice-1")?.agent).toBe("brain");
-      expect(fixture.requests).toHaveLength(1);
-      expect(fixture.requests[0]!.deviceContext).toBe(
-        "Device context: Overseer has no current conversation device.",
-      );
-      expect(t3.created).toEqual([]);
-
-      // Reset creates the next generation under the selector in force: T3.
-      ledger.commitSessionReset(reset("voice-1", epoch, "r1", 1));
-      expect(ledger.operatorGeneration("voice-1")).toMatchObject({
-        threadGeneration: 2,
-        driver: "t3",
-      });
+      expect(ledger.operatorBindingHistory("voice-1")).toMatchObject([
+        { status: "superseded", opencodeSessionId: "historical" },
+        { status: "active", threadGeneration: 2, contextEpoch: 2, driver: "brain" },
+      ]);
+      expect(ledger.operatorGeneration("unbound")?.driver).toBe("brain");
+      const control = await connect(runtime.port!, "voice-1");
+      try {
+        expect(control.epoch).toBeGreaterThanOrEqual(epoch);
+        control.send(task("voice-1", control.epoch, "first", "Continue locally"));
+        await until(() => outcomes(ledger, "voice-1").length === 1);
+        expect(fixture.requests).toHaveLength(1);
+        expect(t3.actions).toEqual([]);
+      } finally {
+        control.close();
+      }
     } finally {
       await runtime.close();
       ledger.close();
     }
+  });
 
-    // The reverse: a T3 generation stays on T3 once the brain is selected.
-    ledger = openLedger("brain");
-    epoch = ledger.resumeSessionConnection("voice-1", "openai", "desktop");
-    ledger.commitCommand(task("voice-1", epoch, "c2", "Now T3"));
-    ({ runtime, t3 } = await start(ledger));
+  test("unresolved remote work blocks rotation without replaying or losing it", async () => {
+    const { openLedger } = await daemonParts();
+    const ledger = openLedger("t3");
     try {
-      await until(() => outcomes(ledger, "voice-1").length === 2);
-      expect(t3.created).toEqual(["voice-1"]);
-      expect(fixture.requests).toHaveLength(1);
+      const epoch = ledger.startSessionConnection("pending", "openai", "desktop", SETTINGS);
+      ledger.commitCommand(task("pending", epoch, "first", "wait"));
+      expect(() => ledger.retireLegacyOperators()).toThrow("outstanding operator work");
+      expect(ledger.operatorGeneration("pending")?.driver).toBe("t3");
     } finally {
-      await runtime.close();
       ledger.close();
     }
   });
@@ -3828,7 +3825,7 @@ describe("brain driver", () => {
       ) STRICT;
       INSERT OR REPLACE INTO operator_driver_override VALUES (1, 't3', 3, '2026-12-17T00:00:00.000Z');
     `);
-    const epoch = startBoundSession(
+    startBoundSession(
       ledger,
       "voice-legacy",
       "openai",
@@ -3846,20 +3843,11 @@ describe("brain driver", () => {
       },
       SETTINGS,
     );
-    ledger.commitCommand(task("voice-legacy", epoch, "c-t3-1", "Legacy T3 turn"));
-    let { runtime, t3 } = await start(ledger);
-    try {
-      await until(() => outcomes(ledger, "voice-legacy").length === 1);
-      expect(t3.actions.filter((action) => action.kind === "prompt")).toHaveLength(1);
-      expect(fixture.requests).toHaveLength(0);
-    } finally {
-      await runtime.close();
-      ledger.close();
-    }
+    ledger.close();
 
     // Reopen with default Ledger settings: new sessions and Reset use Brain despite the legacy row.
     ledger = new Ledger(path, SETTINGS);
-    ({ runtime, t3 } = await start(ledger));
+    const { runtime, t3 } = await start(ledger);
     let legacyControl: Awaited<ReturnType<typeof connect>> | undefined;
     let freshControl: Awaited<ReturnType<typeof connect>> | undefined;
     try {
@@ -3868,15 +3856,14 @@ describe("brain driver", () => {
         (await fetch(`http://127.0.0.1:${runtime.port}/v1/settings/operator-driver`)).status,
       ).toBe(404);
 
-      // Existing pinned T3 generation keeps running on T3 and preserves stored history.
       legacyControl = await connect(runtime.port!, "voice-legacy");
-      expect(ledger.operatorGeneration("voice-legacy")?.driver).toBe("t3");
+      expect(ledger.operatorGeneration("voice-legacy")?.driver).toBe("brain");
       legacyControl.send(
-        task("voice-legacy", legacyControl.epoch, "c-t3-2", "Still T3 after upgrade"),
+        task("voice-legacy", legacyControl.epoch, "c-t3-2", "Resume after upgrade"),
       );
-      await until(() => outcomes(ledger, "voice-legacy").length === 2);
-      expect(t3.actions.filter((action) => action.kind === "prompt")).toHaveLength(1);
-      expect(fixture.requests).toHaveLength(0);
+      await until(() => outcomes(ledger, "voice-legacy").length === 1);
+      expect(t3.actions.filter((action) => action.kind === "prompt")).toHaveLength(0);
+      expect(fixture.requests).toHaveLength(1);
 
       // A brand-new session defaults to Brain.
       ledger.startSessionConnection("voice-fresh", "openai", "desktop", SETTINGS);
@@ -3884,22 +3871,21 @@ describe("brain driver", () => {
       freshControl = await connect(runtime.port!, "voice-fresh");
       freshControl.send(task("voice-fresh", freshControl.epoch, "c-brain-1", "Default Brain turn"));
       await until(() => outcomes(ledger, "voice-fresh").length === 1);
-      expect(fixture.requests).toHaveLength(1);
+      expect(fixture.requests).toHaveLength(2);
       expect(t3.created).toEqual([]);
 
-      // Resetting the legacy T3 session moves generation 2 to Brain while keeping generation 1 pinned to T3.
-      legacyControl.send(reset("voice-legacy", legacyControl.epoch, "r-to-brain", 1));
-      await until(() => ledger.operatorGeneration("voice-legacy")?.threadGeneration === 2);
+      legacyControl.send(reset("voice-legacy", legacyControl.epoch, "r-to-brain", 2));
+      await until(() => ledger.operatorGeneration("voice-legacy")?.threadGeneration === 3);
       expect(ledger.operatorGenerationDriver("voice-legacy", 1)).toBe("t3");
       expect(ledger.operatorGeneration("voice-legacy")).toMatchObject({
-        threadGeneration: 2,
+        threadGeneration: 3,
         driver: "brain",
       });
       legacyControl.send(
         task("voice-legacy", legacyControl.epoch, "c-brain-2", "After Reset on Brain"),
       );
-      await until(() => outcomes(ledger, "voice-legacy").length === 3);
-      expect(fixture.requests).toHaveLength(2);
+      await until(() => outcomes(ledger, "voice-legacy").length === 2);
+      expect(fixture.requests).toHaveLength(3);
     } finally {
       freshControl?.close();
       legacyControl?.close();
@@ -3908,7 +3894,7 @@ describe("brain driver", () => {
     }
   });
 
-  test("default launch without Codex sign-in fails closed on Brain while preserving pinned T3 generations", async () => {
+  test("default launch without Codex sign-in fails closed on Brain while retiring pinned T3 generations", async () => {
     const { directory, fixture, openLedger, start } = await daemonParts();
     const path = join(directory, "ledger.sqlite");
     // Seed a bound T3 generation from before the default switch.
@@ -3952,12 +3938,13 @@ describe("brain driver", () => {
       expect(fixture.requests).toHaveLength(0);
       expect(t3.created).toEqual([]);
 
-      // Existing pinned T3 generation still runs on T3 even while Brain has no credential.
       legacyControl = await connect(runtime.port!, "voice-legacy");
-      legacyControl.send(task("voice-legacy", legacyControl.epoch, "c-t3", "Still works on T3"));
+      legacyControl.send(
+        task("voice-legacy", legacyControl.epoch, "c-t3", "Check migrated session"),
+      );
       await until(() => outcomes(ledger, "voice-legacy").length === 1);
-      expect(outcomes(ledger, "voice-legacy")[0]).toMatchObject({ type: "TaskCompleted" });
-      expect(t3.actions.filter((action) => action.kind === "prompt")).toHaveLength(1);
+      expect(outcomes(ledger, "voice-legacy")[0]).toMatchObject({ type: "TaskFailed" });
+      expect(t3.actions.filter((action) => action.kind === "prompt")).toHaveLength(0);
     } finally {
       freshControl?.close();
       legacyControl?.close();
@@ -4038,8 +4025,17 @@ describe("brain driver", () => {
         fwLedger.startSessionConnection(sessionId, "openai", "desktop");
         const socket = await connect(fwRuntime.port!, sessionId);
         fwSockets.push(socket);
+        const modelUrl = `${base}/sessions/${sessionId}/operator-model`;
+        const preview = await (await fetch(modelUrl)).json();
+        expect(preview).toMatchObject({
+          instanceId: FIREWORKS_PROVIDER,
+          model: FIREWORKS_BRAIN_MODEL,
+          effort: effort === "medium" ? "high" : effort,
+        });
+        expect(fwLedger.operatorBinding(sessionId)).toBeUndefined();
         socket.send(task(sessionId, socket.epoch, `fw-${effort}`, `Hello at ${effort}`));
         await until(() => outcomes(fwLedger, sessionId).length === 1);
+        expect(await (await fetch(modelUrl)).json()).toEqual(preview);
       }
       // Supported efforts reach Fireworks verbatim; unsupported "medium" falls back to "high".
       expect(fireworks.requests.map((r) => r.reasoningEffort)).toEqual([
@@ -4252,10 +4248,17 @@ describe("brain driver", () => {
 
       const existingT3 = await connect(runtime.port!, "voice-t3");
       controls.push(existingT3);
-      existingT3.send(task("voice-t3", existingT3.epoch, "c5", "Still on T3"));
+      existingT3.send(task("voice-t3", existingT3.epoch, "c5", "Continue after migration"));
       await until(() => completed("voice-t3") === 1);
-      expect(ledger.operatorBinding("voice-t3")).toEqual(t3Binding);
-      expect(t3.actions.filter((action) => action.kind === "prompt")).toHaveLength(1);
+      expect(ledger.operatorBindingHistory("voice-t3")[0]).toMatchObject({
+        ...t3Binding,
+        status: "superseded",
+      });
+      expect(ledger.operatorBinding("voice-t3")).toMatchObject({
+        threadGeneration: 2,
+        modelId: FIREWORKS_BRAIN_MODEL,
+      });
+      expect(t3.actions.filter((action) => action.kind === "prompt")).toHaveLength(0);
       expect(t3.created).toEqual([]);
 
       // The sessions' supported effort ("low") reaches Fireworks, and only the resume carries history.
@@ -4268,6 +4271,7 @@ describe("brain driver", () => {
       ).toEqual([
         [FIREWORKS_1017_MODEL, "low", true],
         [FIREWORKS_1017_MODEL, "low", true],
+        [FIREWORKS_BRAIN_MODEL, "low", false],
         [FIREWORKS_BRAIN_MODEL, "low", false],
         [FIREWORKS_BRAIN_MODEL, "low", false],
       ]);
@@ -4437,7 +4441,7 @@ describe("brain driver", () => {
     }
   });
 
-  test("Cancel reports unconfirmed Brain delivery after restarting with T3 as the default", async () => {
+  test("Cancel reports unconfirmed Brain delivery after restarting from a legacy ledger", async () => {
     const { directory, fixture, openLedger, start } = await daemonParts();
     const ledger = openLedger("brain");
     const epoch = ledger.startSessionConnection("voice-1", "openai", "desktop", SETTINGS);
@@ -4695,7 +4699,7 @@ describe("brain driver", () => {
     }
   });
 
-  test("work interrupted on the brain ends after a restart without its credential, and T3 runs", async () => {
+  test("work interrupted on the brain ends after a restart without its credential, without a T3 fallback", async () => {
     const { directory, fixture, openLedger, start } = await daemonParts();
     const ledger = openLedger("brain");
     const epoch = ledger.startSessionConnection("voice-1", "openai", "desktop", SETTINGS);
@@ -4729,11 +4733,11 @@ describe("brain driver", () => {
     } finally {
       await next.runtime.close();
     }
-    recovered.commitCommand(task("voice-t3", t3Epoch, "c2", "Still T3"));
+    recovered.commitCommand(task("voice-t3", t3Epoch, "c2", "Continue after migration"));
     next = await start(recovered, new RecordingT3(), false);
     try {
       await until(() => outcomes(recovered, "voice-t3").length === 1);
-      expect(outcomes(recovered, "voice-t3")[0]).toMatchObject({ type: "TaskCompleted" });
+      expect(outcomes(recovered, "voice-t3")[0]).toMatchObject({ type: "TaskFailed" });
       expect(fixture.requests).toHaveLength(1);
     } finally {
       await next.runtime.close();
@@ -4741,7 +4745,7 @@ describe("brain driver", () => {
     }
   });
 
-  test("without a brain credential its generations are unavailable and T3 sessions still run", async () => {
+  test("without a brain credential its generations are unavailable including migrated sessions", async () => {
     const { fixture, openLedger, start } = await daemonParts();
     const ledger = openLedger("t3");
     const t3Epoch = startBoundSession(
@@ -4778,17 +4782,12 @@ describe("brain driver", () => {
     } finally {
       await runtime.close();
     }
-    ledger.commitCommand(task("voice-t3", t3Epoch, "c2", "Still T3"));
+    ledger.commitCommand(task("voice-t3", t3Epoch, "c2", "Continue after migration"));
     ({ runtime, t3 } = await start(ledger, new RecordingT3(), false));
     try {
       await until(() => outcomes(ledger, "voice-t3").length === 1);
-      expect(outcomes(ledger, "voice-t3")[0]).toMatchObject({ type: "TaskCompleted" });
-      expect(t3.actions).toMatchObject([
-        {
-          kind: "prompt",
-          deviceContext: expect.stringContaining("A device action needs a connected owner."),
-        },
-      ]);
+      expect(outcomes(ledger, "voice-t3")[0]).toMatchObject({ type: "TaskFailed" });
+      expect(t3.actions).toEqual([]);
       expect(fixture.requests).toHaveLength(0);
     } finally {
       await runtime.close();

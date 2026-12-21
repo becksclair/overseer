@@ -396,7 +396,7 @@ async function lazyFixture(staleAfterMs?: number) {
     credentialPath,
     writeCredential,
     async unavailable(reason: OperatorUnavailableReason) {
-      const error = await manager.bind(target).then(
+      const error = await manager.connect().then(
         () => undefined,
         (failure: unknown) => failure,
       );
@@ -426,9 +426,9 @@ test("the operator reports why T3 is unavailable and connects once it returns, w
     expect(t3.projectReads).toBe(0);
 
     await fixture.writeCredential(t3.origin);
-    expect((await fixture.manager.bind(target)).target).toEqual(target);
+    expect((await fixture.manager.connect()).projectId).toBe(target.projectId);
     expect(fixture.manager.availability()).toEqual({ status: "available" });
-    await fixture.manager.bind(target);
+    await fixture.manager.connect();
     expect(t3.projectReads).toBe(1);
   } finally {
     t3.stop();
@@ -441,7 +441,7 @@ test("concurrent uses share one connection attempt and its result", async () => 
   const t3 = t3StandIn(fixture.workspaceRoot);
   try {
     const failures = await Promise.all(
-      [1, 2, 3].map(() => fixture.manager.bind(target).catch((error: unknown) => error)),
+      [1, 2, 3].map(() => fixture.manager.connect().catch((error: unknown) => error)),
     );
     expect(new Set(failures).size).toBe(1);
     expect(failures[0]).toBeInstanceOf(OperatorUnavailableError);
@@ -449,18 +449,14 @@ test("concurrent uses share one connection attempt and its result", async () => 
     await fixture.writeCredential(t3.origin);
     const release = Promise.withResolvers<void>();
     t3.holdProjectReads(release.promise);
-    const binds = [1, 2, 3].map(() => fixture.manager.bind(target));
+    const binds = [1, 2, 3].map(() => fixture.manager.connect());
     await Bun.sleep(50);
     expect(fixture.manager.availability()).toEqual({
       status: "unavailable",
       reason: "credential-missing",
     });
     release.resolve();
-    expect((await Promise.all(binds)).map((operator) => operator.target)).toEqual([
-      target,
-      target,
-      target,
-    ]);
+    expect(new Set(await Promise.all(binds)).size).toBe(1);
     expect(t3.projectReads).toBe(1);
   } finally {
     t3.stop();
@@ -474,13 +470,13 @@ test("a T3 that refuses the configured project is a failure, not an outage", asy
   try {
     await fixture.writeCredential(t3.origin);
     t3.refuseProject = true;
-    const error = await fixture.manager.bind(target).catch((failure: unknown) => failure);
+    const error = await fixture.manager.connect().catch((failure: unknown) => failure);
     expect(error).not.toBeInstanceOf(OperatorUnavailableError);
     expect((error as Error).message).toContain("project not found");
     expect(fixture.manager.availability()).toEqual({ status: "failed" });
 
     t3.refuseProject = false;
-    expect((await fixture.manager.bind(target)).target).toEqual(target);
+    expect((await fixture.manager.connect()).projectId).toBe(target.projectId);
     expect(fixture.manager.availability()).toEqual({ status: "available" });
   } finally {
     t3.stop();

@@ -35,7 +35,6 @@ export function desktopExperiment(env: NodeJS.ProcessEnv, machine: () => boolean
     trace !== join(dir, "trace.jsonl") ||
     ![home, env.TMPDIR, dir, join(home, ".overseer")].every(privateDirectory) ||
     env.OVERSEER_DATABASE !== join(home, ".overseer/eval.sqlite") ||
-    env.OVERSEER_OPERATOR_DRIVER !== "brain" ||
     env.OVERSEER_BRAIN_MODEL !== model ||
     env.OVERSEER_FIREWORKS_KEY_FILE !== join(home, ".overseer", arm + ".key") ||
     env.OVERSEER_BRAIN_BASE_URL ||

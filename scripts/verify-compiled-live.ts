@@ -265,7 +265,6 @@ async function refreshOnce(helper: string, credentials: string, rehearsal?: Rehe
         ...tunnel.environment,
         OPENAI_API_KEY: "compiled-live-unused-key",
         OVERSEER_PORT: String(port),
-        OVERSEER_OPERATOR_DRIVER: "brain",
         OVERSEER_BRAIN_CREDENTIALS: credentials,
         OVERSEER_BRAIN_BASE_URL: codex.baseUrl,
       },

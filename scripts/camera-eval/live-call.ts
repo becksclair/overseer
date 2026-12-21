@@ -157,7 +157,6 @@ async function main(): Promise<void> {
   await writeFile(keyFile, fireworks, { mode: 0o600 });
   Object.assign(process.env, {
     OVERSEER_CAMERA: "1",
-    OVERSEER_OPERATOR_DRIVER: "brain",
     OVERSEER_BRAIN_MODEL: FIREWORKS_BRAIN_MODEL,
     OVERSEER_FIREWORKS_KEY_FILE: keyFile,
     // Joe's small talk is made up, so there is nothing to look up.

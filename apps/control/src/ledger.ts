@@ -880,7 +880,7 @@ export class SessionAuthorizationError extends Error {}
 
 /** Shown to the client that sent it, which keeps the draft. */
 const BRAIN_ATTACHMENTS_REFUSED =
-  "Brain can't use attachments. Remove the files to send just the text, or use a T3 session.";
+  "Brain can't use attachments. Remove the files to send just the text.";
 
 /** Client commands the runtime hands to the operator under their own command ID. */
 const OPERATOR_BOUND_COMMANDS = new Set<CommandEnvelope["type"]>([
@@ -2799,6 +2799,26 @@ export class Ledger {
     );
   }
 
+  /** Preserve old targets for history/deletion and start a fresh local context.
+   * Never replay an unresolved remote dispatch on a different backend. */
+  retireLegacyOperators(): void {
+    this.transaction(() => {
+      const legacy = this.database
+        .query<{ voice_session_id: string; thread_generation: number; context_epoch: number }, []>(`
+        SELECT voice_session_id, thread_generation, context_epoch FROM operator_thread_bindings b
+        WHERE status = 'active' AND driver = 't3'
+          AND NOT EXISTS (SELECT 1 FROM deletion_operation_sessions s
+            JOIN deletion_operations o USING (deletion_operation_id)
+            WHERE s.session_id = b.voice_session_id AND o.state <> 'finalized')
+      `)
+        .all();
+      for (const row of legacy)
+        this.assertSessionLifecycleIdleInside(row.voice_session_id, "Legacy T3 migration");
+      this.operatorDriver = "brain";
+      for (const row of legacy) this.advanceOperatorGeneration(row.voice_session_id, row);
+    });
+  }
+
   /**
    * Advances `operator_thread_bindings` to a fresh unbound generation when a locked phone session
    * unlocks (`owner_locked` -> `owner_unlocked`) and already had a pre-unlock `external_phone`
@@ -2818,25 +2838,32 @@ export class Ledger {
         )
         .get(voiceSessionId);
       if (!current || current.opencode_session_id === null) return false;
-      const now = new Date().toISOString();
-      this.database
-        .query(
-          `UPDATE operator_thread_bindings
-           SET status = 'superseded', updated_at = ?
-           WHERE voice_session_id = ? AND thread_generation = ? AND status = 'active'`,
-        )
-        .run(now, voiceSessionId, current.thread_generation);
-      this.insertOperatorGenerationInside(
-        {
-          voiceSessionId,
-          threadGeneration: current.thread_generation + 1,
-          contextEpoch: current.context_epoch + 1,
-        },
-        this.session(voiceSessionId).last_event_sequence,
-        now,
-      );
+      this.advanceOperatorGeneration(voiceSessionId, current);
       return true;
     });
+  }
+
+  private advanceOperatorGeneration(
+    voiceSessionId: string,
+    current: { thread_generation: number; context_epoch: number },
+  ) {
+    const now = new Date().toISOString();
+    this.database
+      .query(
+        `UPDATE operator_thread_bindings
+           SET status = 'superseded', updated_at = ?
+           WHERE voice_session_id = ? AND thread_generation = ? AND status = 'active'`,
+      )
+      .run(now, voiceSessionId, current.thread_generation);
+    this.insertOperatorGenerationInside(
+      {
+        voiceSessionId,
+        threadGeneration: current.thread_generation + 1,
+        contextEpoch: current.context_epoch + 1,
+      },
+      this.session(voiceSessionId).last_event_sequence,
+      now,
+    );
   }
 
   operatorBindingHistory(voiceSessionId: string): OperatorBindingRecord[] {
@@ -2890,17 +2917,6 @@ export class Ledger {
     return session && latestSessionOwner(this.database, session.sessionId) === session.owner
       ? session
       : null;
-  }
-
-  /** The active primary operator may act only on the current owner of its session. */
-  operatorActionSession(threadId: string) {
-    const binding = this.database
-      .query<{ voice_session_id: string }, [string]>(`
-        SELECT voice_session_id FROM operator_thread_bindings
-        WHERE opencode_session_id = ? AND status = 'active'
-      `)
-      .get(threadId);
-    return binding ? this.actionSession(binding.voice_session_id) : null;
   }
 
   operatorBindingOwner(opencodeSessionId: string): string | undefined {
@@ -3129,11 +3145,16 @@ export class Ledger {
         string[]
       >(`
       SELECT b.voice_session_id AS session_id, b.context_start_sequence,
-        (SELECT substr(coalesce(nullif(json_extract(e.envelope_json, '$.payload.title'), ''),
+        coalesce((SELECT substr(coalesce(nullif(json_extract(e.envelope_json, '$.payload.title'), ''),
                         json_extract(e.envelope_json, '$.payload.submission.text')), 1, 120)
          FROM session_events e WHERE e.session_id = b.voice_session_id
            AND e.sequence > b.context_start_sequence AND e.event_type = 'TaskAccepted'
-         ORDER BY e.sequence LIMIT 1) AS title,
+         ORDER BY e.sequence LIMIT 1),
+        (SELECT substr(coalesce(nullif(json_extract(e.envelope_json, '$.payload.title'), ''),
+                        json_extract(e.envelope_json, '$.payload.submission.text')), 1, 120)
+         FROM session_events e WHERE e.session_id = b.voice_session_id
+           AND e.sequence > legacy.context_start_sequence AND e.sequence <= b.context_start_sequence AND e.event_type = 'TaskAccepted'
+         ORDER BY e.sequence LIMIT 1)) AS title,
         CASE
            WHEN e.event_type = 'TaskCompleted' THEN 'completed'
            WHEN e.event_type = 'TaskFailed' THEN 'failed'
@@ -3141,6 +3162,9 @@ export class Ledger {
            WHEN e.event_type IS NOT NULL THEN 'working' END AS state,
         json_extract(e.envelope_json, '$.taskId') AS task_id
       FROM operator_thread_bindings b
+      LEFT JOIN operator_thread_bindings legacy ON b.driver = 'brain'
+        AND legacy.voice_session_id = b.voice_session_id AND legacy.driver = 't3'
+        AND legacy.thread_generation = b.thread_generation - 1
       LEFT JOIN session_events e ON e.session_id = b.voice_session_id AND e.sequence = (
         SELECT s.sequence FROM session_events s WHERE s.session_id = b.voice_session_id
           AND s.sequence > b.context_start_sequence AND s.event_type IN

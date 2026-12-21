@@ -1,4 +1,4 @@
-import { MCP_PROTOCOL_VERSION } from "@overseer/t3-operator";
+import { z } from "zod";
 import {
   distanceMeters,
   googlePlaceSearch,
@@ -81,83 +81,43 @@ export type PhoneResult = {
 
 const destinationTtlMs = 15 * 60_000;
 const maxDestinations = 256;
-const boundedText = { type: "string", minLength: 1, maxLength: 200 };
+const boundedText = z.string().min(1).max(200);
+const coordinates = {
+  latitude: z.number().min(-90).max(90),
+  longitude: z.number().min(-180).max(180),
+};
 const osmTagPattern = /^(?:shop|amenity|tourism|leisure|craft|office|healthcare):[a-z0-9_]{1,60}$/;
 const describeTools = (owner: ActionOwner) => [
   {
     name: "open_link",
     description:
       "Open an HTTPS link on the device running this conversation. On Android, awaiting_tap means the user must tap a notification.",
-    inputSchema: {
-      type: "object",
-      properties: { url: { type: "string", format: "uri", maxLength: 4096 } },
-      required: ["url"],
-      additionalProperties: false,
-    },
+    validateRawArguments: true as const,
+    inputSchema: z.strictObject({ url: z.string().max(4096) }),
   },
   {
     name: "find_nearby_place",
     description:
       "Get places matching a local business or category near the device running this conversation. For an explicitly named starting area, supply its verified center coordinates to search there without requesting device location. For category searches include an osmTag such as shop:tobacco, amenity:pharmacy or amenity:cafe. Omit osmTag for a business name. Distances are straight-line meters.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        query: boundedText,
-        osmTag: { type: "string", pattern: osmTagPattern.source },
-        center: {
-          type: "object",
-          properties: {
-            latitude: { type: "number", minimum: -90, maximum: 90 },
-            longitude: { type: "number", minimum: -180, maximum: 180 },
-          },
-          required: ["latitude", "longitude"],
-          additionalProperties: false,
-        },
-      },
-      required: ["query"],
-      additionalProperties: false,
-    },
+    validateRawArguments: true as const,
+    inputSchema: z.strictObject({
+      query: boundedText,
+      osmTag: z.string().regex(osmTagPattern).optional(),
+      center: z.strictObject(coordinates).optional(),
+    }),
   },
   {
     name: "walk_to_place",
     description:
       "Open walking directions to the selected place. Prefer its placeId from this session. Use label and coordinates together only for an exact destination already established with the user or verified by another search tool.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        ...(owner === "desktop"
-          ? {
-              mapsApp: {
-                type: "string",
-                enum: ["google", "apple"],
-                description:
-                  "Defaults to Google Maps in the browser. Choose apple when the user asks for the native Apple Maps app.",
-              },
-            }
-          : {}),
-        placeId: { type: "string" },
-        label: boundedText,
-        latitude: { type: "number", minimum: -90, maximum: 90 },
-        longitude: { type: "number", minimum: -180, maximum: 180 },
-      },
-      oneOf: [
-        { required: ["placeId"], properties: { label: false, latitude: false, longitude: false } },
-        { required: ["label", "latitude", "longitude"], properties: { placeId: false } },
-      ],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "end_voice_call",
-    description:
-      "End the active Overseer voice call cleanly once your brief goodbye finishes playing. Use whenever the user asks you to hang up or end the voice call.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        reason: { type: "string", minLength: 1, maxLength: 240 },
-      },
-      additionalProperties: false,
-    },
+    validateRawArguments: true as const,
+    inputSchema: z.strictObject({
+      placeId: z.string().optional(),
+      label: boundedText.optional(),
+      latitude: coordinates.latitude.optional(),
+      longitude: coordinates.longitude.optional(),
+      ...(owner === "desktop" ? { mapsApp: z.enum(["google", "apple"]).optional() } : {}),
+    }),
   },
 ];
 
@@ -169,12 +129,8 @@ const toolsByOwner = {
       name: "send_walking_directions_to_phone",
       description:
         "Send walking directions to the user's paired Android phone when they ask for them there. Use the selected placeId from find_nearby_place in this conversation. A queued result is pending delivery. An awaiting_tap result means the user must tap the phone notification.",
-      inputSchema: {
-        type: "object",
-        properties: { placeId: { type: "string" } },
-        required: ["placeId"],
-        additionalProperties: false,
-      },
+      validateRawArguments: true as const,
+      inputSchema: z.strictObject({ placeId: z.string() }),
     },
   ],
 };
@@ -184,36 +140,27 @@ const intentTools = [
     name: "find_android_intents",
     description:
       "Discover actions the named Android app offers on this phone. Optionally describe the desired action in query. Choose a matching candidate.",
-    inputSchema: {
-      type: "object",
-      properties: { app: boundedText, query: boundedText },
-      required: ["app"],
-      additionalProperties: false,
-    },
+    validateRawArguments: true as const,
+    inputSchema: z.strictObject({ app: boundedText, query: boundedText.optional() }),
   },
   {
     name: "run_android_intent",
     description:
       "Run an Android intent candidate from this conversation. For play_from_search, query is the media name. Optionally set mediaType and, for a track, artist. Launch and view take only candidateId. Receipts distinguish an activity opened, a request sent, playback scheduled for after_call, or a notification awaiting a tap.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        candidateId: { type: "string", format: "uuid" },
-        query: boundedText,
-        mediaType: { type: "string", enum: ["artist", "track", "playlist"] },
-        artist: boundedText,
-      },
-      required: ["candidateId"],
-      dependentRequired: { mediaType: ["query"], artist: ["mediaType"] },
-      dependentSchemas: { artist: { properties: { mediaType: { const: "track" } } } },
-      additionalProperties: false,
-    },
+    validateRawArguments: true as const,
+    inputSchema: z.strictObject({
+      candidateId: z.guid(),
+      query: boundedText.optional(),
+      mediaType: z.enum(["artist", "track", "playlist"]).optional(),
+      artist: boundedText.optional(),
+    }),
   },
   {
     name: "cancel_after_call_playback",
     description:
       "Cancel the music request scheduled for the end of this call. A cancelled receipt confirms the phone cleared the pending request.",
-    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    validateRawArguments: true as const,
+    inputSchema: z.strictObject({}),
   },
 ];
 
@@ -247,7 +194,6 @@ export function shortText(value: unknown, maxLength = 200): value is string {
 
 function toolResult(value: Record<string, unknown>, isError = false) {
   return {
-    content: [{ type: "text", text: JSON.stringify(value) }],
     structuredContent: value,
     isError,
   };
@@ -273,30 +219,31 @@ function failure(message: string) {
   return toolResult({ status: "unavailable", message }, true);
 }
 
-export function createPhoneMcpHandler(options: {
+export function deviceTools(owner: ActionOwner, intents: boolean) {
+  return owner === "android" && intents
+    ? [...toolsByOwner.android, ...intentTools]
+    : toolsByOwner[owner];
+}
+
+export function createDeviceActions(options: {
   dispatch: (sessionId: string, action: PhoneAction) => Promise<PhoneResult>;
   handoff?: (
-    threadId: string,
+    sessionId: string,
     action: Extract<PhoneAction, { kind: "walk_to" }>,
   ) => Promise<{ status: "queued" | "awaiting_tap" | "unavailable"; message?: string }>;
-  endVoiceCall?: (
-    threadId: string,
-    reason?: string,
-  ) => Promise<{ ok: boolean; ending?: boolean; reason?: string }>;
   search?: PlaceSearch;
   now?: () => number;
 }) {
   const apiKey = process.env.OVERSEER_GOOGLE_PLACES_API_KEY;
   const search = options.search ?? (apiKey ? googlePlaceSearch(apiKey) : photonPlaceSearch());
   const now = options.now ?? Date.now;
-  const lookups = new Map<string, AbortController>();
   const destinations = new Map<
     string,
-    { sessionId: string; expiresAt: number; place: NearbyPlace }
+    { contextId: string; expiresAt: number; place: NearbyPlace }
   >();
-  function selectedPlace(sessionId: string, placeId: string) {
+  function selectedPlace(contextId: string, placeId: string) {
     const entry = destinations.get(placeId);
-    if (entry?.sessionId === sessionId && entry.expiresAt > now()) return entry.place;
+    if (entry?.contextId === contextId && entry.expiresAt > now()) return entry.place;
   }
 
   async function callTool(
@@ -305,25 +252,9 @@ export function createPhoneMcpHandler(options: {
     name: string,
     args: Record<string, unknown>,
     signal: AbortSignal,
+    contextId: string,
   ) {
     switch (name) {
-      case "end_voice_call": {
-        if (
-          Object.keys(args).some((key) => key !== "reason") ||
-          (args.reason !== undefined && !shortText(args.reason, 240))
-        )
-          return failure("Optional reason must be a non-empty string up to 240 characters.");
-        if (!options.endVoiceCall)
-          return failure("Ending the active voice call is unavailable on this daemon.");
-        const reason = typeof args.reason === "string" ? args.reason.trim() : undefined;
-        const result = await options.endVoiceCall(sessionId, reason);
-        if (!result.ok) return failure(result.reason ?? "There is no active voice call to end.");
-        return toolResult({
-          status: "ending",
-          reason: reason ?? "Assistant ended the voice call",
-          note: "The voice call will end automatically as soon as your reply finishes. Give a short, natural goodbye (plus any requested answer) with no follow-up questions.",
-        });
-      }
       case "cancel_after_call_playback": {
         if (Object.keys(args).length) return failure("Cancellation takes no arguments.");
         const result = await options.dispatch(sessionId, { kind: "cancel_after_call_playback" });
@@ -424,7 +355,7 @@ export function createPhoneMcpHandler(options: {
               if (!oldest.done) destinations.delete(oldest.value);
             }
             const placeId = crypto.randomUUID();
-            destinations.set(placeId, { sessionId, expiresAt: time + destinationTtlMs, place });
+            destinations.set(placeId, { contextId, expiresAt: time + destinationTtlMs, place });
             return {
               placeId,
               name: place.name,
@@ -445,7 +376,7 @@ export function createPhoneMcpHandler(options: {
       case "send_walking_directions_to_phone": {
         if (!hasKeys(args, ["placeId"]) || typeof args.placeId !== "string")
           return failure("Supply the selected placeId from this conversation.");
-        const place = selectedPlace(sessionId, args.placeId);
+        const place = selectedPlace(contextId, args.placeId);
         if (!place)
           return failure("That place is unavailable in this session. Search for it again.");
         if (!options.handoff) return failure("Phone handoff is unavailable.");
@@ -466,7 +397,7 @@ export function createPhoneMcpHandler(options: {
           return failure("Choose Google Maps or Apple Maps on a Mac.");
         let action: Extract<PhoneAction, { kind: "walk_to" }>;
         if (hasKeys(destination, ["placeId"]) && typeof destination.placeId === "string") {
-          const place = selectedPlace(sessionId, destination.placeId);
+          const place = selectedPlace(contextId, destination.placeId);
           if (!place)
             return failure("That place is unavailable in this session. Search for it again.");
           const { latitude, longitude } = place;
@@ -502,93 +433,28 @@ export function createPhoneMcpHandler(options: {
   }
 
   return async (
-    request: Request,
     sessionId: string,
-    owner: ActionOwner = "android",
-    intentActions = false,
-  ): Promise<Response> => {
-    // This endpoint is for the native operator client. It accepts no browser origins.
-    if (request.headers.has("origin")) return new Response(null, { status: 403 });
-    if (request.method !== "POST")
-      return new Response(null, { status: 405, headers: { allow: "POST" } });
-    if (request.headers.get("content-type")?.split(";")[0]?.trim() !== "application/json")
-      return new Response(null, { status: 415 });
-
-    let id: string | number | null = null;
-    const rpcError = (code: number, message: string, status = 200) =>
-      Response.json({ jsonrpc: "2.0", id, error: { code, message } }, { status });
-    const reply = (result: unknown) => Response.json({ jsonrpc: "2.0", id, result });
-    let rpc: unknown;
+    owner: ActionOwner,
+    intents: boolean,
+    name: string,
+    args: unknown,
+    signal = new AbortController().signal,
+    contextId = sessionId,
+  ) => {
+    const tool = deviceTools(owner, intents).find((t) => t.name === name);
+    if (!tool || !record(args) || !tool.inputSchema.safeParse(args).success)
+      return failure("Invalid device action.");
     try {
-      rpc = await request.json();
-    } catch {
-      return rpcError(-32700, "Parse error", 400);
-    }
-    if (!record(rpc) || rpc.jsonrpc !== "2.0" || typeof rpc.method !== "string")
-      return rpcError(-32600, "Invalid Request", 400);
-    if (!Object.hasOwn(rpc, "id")) {
-      if (rpc.method === "notifications/cancelled" && record(rpc.params)) {
-        const requestId = rpc.params.requestId;
-        if (typeof requestId === "string" || Number.isSafeInteger(requestId))
-          lookups.get(JSON.stringify([sessionId, requestId]))?.abort();
-      }
-      if (rpc.method.startsWith("notifications/")) return new Response(null, { status: 202 });
-      return rpcError(-32600, "Request id required", 400);
-    }
-    if (typeof rpc.id !== "string" && !Number.isSafeInteger(rpc.id))
-      return rpcError(-32600, "Invalid request id", 400);
-    id = rpc.id as string | number;
-    // Recent Codex probes server/discover before negotiating the 2025 handshake.
-    if (rpc.method === "server/discover") return rpcError(-32601, "Method not found");
-    const version = request.headers.get("mcp-protocol-version");
-    if (version && version !== MCP_PROTOCOL_VERSION && version !== "2025-11-25")
-      return rpcError(-32600, "Unsupported MCP protocol version", 400);
-    const deviceTools =
-      owner === "android" && intentActions
-        ? [...toolsByOwner.android, ...intentTools]
-        : toolsByOwner[owner];
-    switch (rpc.method) {
-      case "initialize":
-        if (!record(rpc.params) || typeof rpc.params.protocolVersion !== "string")
-          return rpcError(-32602, "Missing protocolVersion");
-        return reply({
-          protocolVersion:
-            rpc.params.protocolVersion === "2025-11-25" ? "2025-11-25" : MCP_PROTOCOL_VERSION,
-          capabilities: { tools: {} },
-          serverInfo: { name: "overseer-phone", version: "1" },
-        });
-      case "ping":
-        return reply({});
-      case "tools/list":
-        return reply({ tools: deviceTools });
-      case "tools/call": {
-        const params = rpc.params;
-        if (
-          !record(params) ||
-          typeof params.name !== "string" ||
-          !deviceTools.some((tool) => tool.name === params.name)
-        )
-          return rpcError(-32602, "Unknown device tool");
-        const args = params.arguments ?? {};
-        if (!record(args)) return rpcError(-32602, "Expected an arguments object");
-        const lookup = params.name === "find_nearby_place" ? new AbortController() : undefined;
-        const key = JSON.stringify([sessionId, id]);
-        if (lookup) {
-          if (lookups.has(key)) return rpcError(-32600, "Lookup request ID already active");
-          lookups.set(key, lookup);
-        }
-        const signal = lookup ? AbortSignal.any([request.signal, lookup.signal]) : request.signal;
-        try {
-          return reply(await callTool(sessionId, owner, params.name, args, signal));
-        } catch (error) {
-          if (lookup && signal.aborted) return reply(failure("Nearby lookup cancelled."));
-          return reply(failure(error instanceof Error ? error.message : "Device action failed."));
-        } finally {
-          if (lookup) lookups.delete(key);
-        }
-      }
-      default:
-        return rpcError(-32601, "Method not found");
+      signal.throwIfAborted();
+      return await callTool(sessionId, owner, name, args, signal, contextId);
+    } catch (error) {
+      return failure(
+        signal.aborted
+          ? "Device action cancelled."
+          : error instanceof Error
+            ? error.message
+            : "Device action failed.",
+      );
     }
   };
 }

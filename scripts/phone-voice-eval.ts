@@ -3042,8 +3042,7 @@ export type Wave2EvalEnvironment = {
 
 /**
  * Loads the few env vars the eval driver needs from `~/.overseer/daemon.env` (and the fallback
- * `.env` for OPENAI_API_KEY) without overriding anything already in `process.env`, then forces
- * `OVERSEER_OPERATOR_DRIVER=brain`. Secret values are never logged.
+ * `.env` for OPENAI_API_KEY) without overriding anything already in `process.env`. Secret values are never logged.
  */
 export async function loadWave2EvalEnvironment(
   baseEnv: NodeJS.ProcessEnv = process.env,
@@ -3093,10 +3092,6 @@ export async function loadWave2EvalEnvironment(
       "~/Projects/overseer/.env",
     );
   }
-  if (env.OVERSEER_OPERATOR_DRIVER !== "brain") {
-    sources.OVERSEER_OPERATOR_DRIVER = "forced";
-  }
-  env.OVERSEER_OPERATOR_DRIVER = "brain";
   return { env, loadedKeys, sources };
 }
 
@@ -3473,7 +3468,6 @@ export async function runPhoneVoiceEvalCli(
   if (loadedKeys.length > 0) {
     console.log(`Loaded env keys (names only): ${loadedKeys.join(", ")}`);
   }
-  console.log(`OVERSEER_OPERATOR_DRIVER=${env.OVERSEER_OPERATOR_DRIVER} (forced)`);
   console.log(`Audio mode: ${options.audioMode}`);
   console.log(`Out dir: ${outDir}`);
   console.log(`Scenes: ${selectedScenes.map((scene) => scene.id).join(", ")}`);

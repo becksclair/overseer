@@ -84,6 +84,7 @@ import { reserveControlListener, type AuthPrincipal } from "./service.ts";
 import { loadLiveContextFixture, type LiveContextFixture } from "./live-context-briefing.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 import type { QuietPrepBrain, QuietPrepFallback } from "./quiet-prep.ts";
+import { brainBackgroundReads } from "./brain-background-reads.ts";
 import { QuietPrepFailovers } from "./quiet-prep-failover.ts";
 import { subagentsConfigFromEnvironment } from "./subagents-config.ts";
 import { createVisionLane } from "./vision-lane.ts";
@@ -114,7 +115,6 @@ import {
   ollamaCloudFromEnvironment,
 } from "./operator-drivers.ts";
 import { brainPointerIndex } from "./context-pointer-sources.ts";
-import { phoneOperatorAccess } from "./phone-access.ts";
 import { fcmHandoffPush, fcmPhoneLineWakePush } from "./handoff-push.ts";
 import { resolveControlToken } from "./control-token.ts";
 import {
@@ -440,16 +440,6 @@ async function startDaemon(
     onError: (error) =>
       console.error("T3 operator background operation failed", errorMessage(error)),
   });
-  // Voice and control serve without T3 Code; the operator connects on first use once it returns.
-  t3Operators
-    .connect()
-    .catch((error: unknown) =>
-      error instanceof OperatorUnavailableError
-        ? console.error(
-            `T3 Code is unavailable; overseerd will connect when it is needed. ${errorMessage(error.cause)}`,
-          )
-        : console.error("T3 operator could not connect", errorMessage(error)),
-    );
   await mkdir(dirname(ledgerPath), { recursive: true, mode: 0o700 });
   const ledger = new Ledger(ledgerPath);
   recordBrainUsage = (event) => {
@@ -543,8 +533,7 @@ async function startDaemon(
       return [];
     }
   };
-  // New generations and Reset always use Brain; the brain runs only when given a credential.
-  ledger.operatorDriver = "brain";
+  ledger.retireLegacyOperators();
   const deferredTools = new DeferredToolRegistry();
   let nodeRepl: NodeReplWorkerPool | undefined;
   const workGraph = new WorkGraphProjector({
@@ -935,6 +924,7 @@ async function startDaemon(
       return current?.threadGeneration === generation ? current.providerId : undefined;
     },
   );
+  void operators.probe().catch(() => undefined);
   // The gateway and the runtime need each other; the runtime is bound once it exists.
   let voice:
     | Pick<
@@ -1297,7 +1287,6 @@ async function startDaemon(
     environmentToken: process.env.OVERSEER_CONTROL_TOKEN,
     port,
   });
-  const phoneAccess = await phoneOperatorAccess(port);
   const issueEnrollmentQr = async (displayName = generatedEnrollmentLabel()) => {
     const issued = ledger.createAndroidEnrollmentTicket(
       enrollmentTicketRequest(await resolveEnrollmentOrigin(), displayName),
@@ -1718,7 +1707,6 @@ async function startDaemon(
     listener,
     hostname,
     port,
-    phoneMcpKey: phoneAccess.key,
     routineExecutors,
     ...(daemonLearning.procedureDiscovery && {
       procedureDiscovery: daemonLearning.procedureDiscovery,
@@ -1751,13 +1739,22 @@ async function startDaemon(
     createGeminiEphemeralToken,
     geminiEnabled: gemini,
     backgroundChecksEnabled: process.env.OVERSEER_BACKGROUND_CHECKS !== "0",
+    backgroundReads: brainBackgroundReads(
+      brain.manager,
+      defaultGeneralSubagentModel,
+      pluginMcpPool,
+      {
+        unread:
+          process.env.OVERSEER_WHATSAPP_UNREAD === "1" &&
+          !process.env.OVERSEER_SELFTEST_LIVE_CONTEXT_FIXTURE,
+        weather: process.env.OVERSEER_WEATHER_SUMMARY === "1",
+      },
+    ),
     taskEffort: subagents?.foreground && {
       selection: subagents.foreground,
       probe: (signal) => brain.manager.probe(signal),
       pick: createTandemPicker(decisions, "foreground"),
     },
-    // prepare_context quotes the conversation through a brain child instead of a T3 look-up.
-    // Default to the active Fireworks foreground Brain model when no explicit quietPrep route is set.
     ...(quietPrep
       ? {
           quietPrep: {
@@ -1773,22 +1770,12 @@ async function startDaemon(
             ...(quietPrepFallback && { fallback: quietPrepFallback }),
           },
         }
-      : !process.env.OVERSEER_BACKGROUND_INSTANCE && brain.foreground
-        ? {
-            quietPrep: {
-              brain: brain.manager,
-              model: {
-                instanceId: brain.foreground.provider,
-                model: brain.foreground.model,
-                options: [{ id: "reasoningEffort", value: "high" }],
-              },
-            },
-          }
-        : {}),
-    // The T3 instance background look-ups run on, set up to read only (codex:lookup-wrapper).
-    ...(process.env.OVERSEER_BACKGROUND_INSTANCE
-      ? { backgroundInstance: process.env.OVERSEER_BACKGROUND_INSTANCE }
-      : {}),
+      : {
+          quietPrep: {
+            brain: brain.manager,
+            model: defaultGeneralSubagentModel,
+          },
+        }),
     onError: (error) =>
       console.error("overseerd background operation failed:", errorMessage(error)),
   });
@@ -1826,7 +1813,6 @@ async function startDaemon(
   }
 
   await publishControlToken();
-  await phoneAccess.publish();
   let closing = false;
   const vaultRoot = process.env.OVERSEER_OBSIDIAN_VAULT_ROOT;
   await Promise.all([
