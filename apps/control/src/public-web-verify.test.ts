@@ -1618,3 +1618,35 @@ test("incomplete searches and generated prose cannot supply URLs or leak provide
     reason: "No usable public search results. The search provider may be unavailable.",
   });
 });
+
+test("owner voice reads the first search before spending on another, without blocking a correction", async () => {
+  const started = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const queries: string[] = [];
+  const reader = createPublicWebVerifyBinding({
+    ownerResearch: true,
+    voiceRequest: true,
+    maxLookupsPerCall: 2,
+    searchBackend: async (query) => {
+      queries.push(query);
+      started.resolve();
+      await finish.promise;
+      return {
+        backend: "test",
+        results: [{ title: "Menu", url: "https://restaurant.example/", snippet: "" }],
+      };
+    },
+  });
+  const search = (query: string) => reader.invoke("public_web_search", { query }, call);
+  const first = search("Harbour House menu");
+  await started.promise;
+  const second = search("Harbour House desserts");
+  finish.resolve();
+  expect(await first).toMatchObject({ kind: "untrusted" });
+  expect(await second).toMatchObject({
+    kind: "denied",
+    reason: expect.stringContaining("parallel"),
+  });
+  expect(await search("Harbour Glass corrected menu")).toMatchObject({ kind: "untrusted" });
+  expect(queries).toEqual(["Harbour House menu", "Harbour Glass corrected menu"]);
+});

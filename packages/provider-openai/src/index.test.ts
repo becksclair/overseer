@@ -1710,6 +1710,17 @@ describe("OpenAiLiveGateway", () => {
     ).rejects.toThrow();
   });
 
+  test("a spoken acknowledgement or conversation fills the busy beat without an extra cue", async () => {
+    const live = harness();
+    await live.start();
+    live.say("Find the menu.");
+    live.delegate("item_1");
+    await Bun.sleep(30);
+    live.reply("Ooh, let me have a look.");
+    await Bun.sleep(70);
+    expect(live.appends("commentary")).toHaveLength(0);
+  });
+
   test("keeps the voice model aware of long work, and stops once it ends", async () => {
     const live = harness();
     await live.start();
@@ -1817,8 +1828,7 @@ describe("OpenAiLiveGateway", () => {
       delegation_id: null,
       content: expect.stringContaining("did not get through"),
     });
-    // None of these ends the work: it is still kept alive in the call.
-    await Bun.sleep(80);
+    await Bun.sleep(130);
     expect(live.appends("commentary")).toHaveLength(4);
   });
 
@@ -2728,7 +2738,8 @@ describe("OpenAiLiveGateway", () => {
       ["delegate_to_operator", "item_1"],
       ["steer_operator", "item_2"],
     ]);
-    // The first work still has its updates; nothing says a request could not be started.
+    expect(live.appends("commentary")).toEqual([]);
+    await Bun.sleep(70);
     expect(live.appends("commentary").map((frame) => frame.content)).toEqual([firstBusyCue]);
   });
 
