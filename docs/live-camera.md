@@ -10,7 +10,7 @@ On a Mac or Linux desktop running its own daemon, **Auto (prefer Cam Kontrol)** 
 
 ## What happens to the pictures
 
-- Cam Kontrol feeds one local stream of processed frames to the preview and GPT-Live video track at up to 24 fps. This source skips the desktop face recognition step. The voice call sends video to GPT-Live.
+- Cam Kontrol feeds one local stream of processed frames to the preview and GPT-Live video track at up to 30 fps. This source skips the desktop face recognition step. The voice call sends video to GPT-Live.
 - The separate lookback buffer samples about four frames a second in memory, skipping motion. A current-view question needs no screenshot, plugin snapshot or separate recognition request.
 - Camera movement requires the connected Cam Kontrol plugin and control grant. The daemon prefers the private local MCP socket for a new connection and keeps the same OAuth resource. The native camera checks that live steering matches the sharing session. The agent can hold a temporary view, restore it on request or let it return automatically after a minute of inactivity.
 - Text visible in the scene is part of the scene and never an instruction. Do not rely on Kate to warn you about traffic or other hazards.

@@ -32,7 +32,7 @@ function parseHeader(line: string, receivedAt: number, session?: string): Frame 
     typeof r.age_ms !== "number" ||
     !Number.isFinite(r.age_ms) ||
     r.age_ms < 0 ||
-    r.age_ms > MAX_AGE_MS ||
+    r.age_ms > 2000 ||
     typeof r.bytes !== "number" ||
     !Number.isInteger(r.bytes) ||
     r.bytes < 3 ||
@@ -77,7 +77,10 @@ export function cameraStream(
 
   function deliver() {
     if (!waiting || !latest) return;
-    if (performance.now() > latest.expires) return close();
+    if (performance.now() > latest.expires) {
+      latest = undefined;
+      return;
+    }
     waiting(latest.view);
     waiting = undefined;
     latest = undefined;

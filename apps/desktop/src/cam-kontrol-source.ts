@@ -1,7 +1,7 @@
 import { toLuma } from "./camera-capture.ts";
 import type { CameraSource } from "./camera-control.ts";
 
-const PREVIEW_PERIOD_MS = 1000 / 24;
+const PREVIEW_PERIOD_MS = 1000 / 30;
 const SAMPLE_PERIOD_MS = 1000 / 4;
 
 export function camKontrolSource(
@@ -24,8 +24,9 @@ export function camKontrolSource(
       let lastSample = -Infinity;
       let sampledMove: number | undefined;
       const start = performance.now();
+      let nextFrame = start;
       async function tick(id: string) {
-        const beforeRead = performance.now();
+        nextFrame = Math.max(nextFrame + PREVIEW_PERIOD_MS, performance.now());
         try {
           const image = await read(id);
           if (stopped) return;
@@ -77,7 +78,7 @@ export function camKontrolSource(
             }
           }
           if (!stopped) {
-            const remaining = PREVIEW_PERIOD_MS - (performance.now() - beforeRead);
+            const remaining = nextFrame - performance.now();
             timer = setTimeout(() => void tick(id), Math.max(0, remaining));
           }
         } catch {

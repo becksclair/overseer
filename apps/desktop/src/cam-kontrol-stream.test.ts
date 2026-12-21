@@ -136,7 +136,7 @@ unixTest("reject bad headers and JPEG data before publication", async () => {
     record(1, { bytes: 900_001 }),
     record(1, { bytes: 3.5 }),
     record(1, { bytes: 0 }),
-    record(1, { age_ms: 751 }),
+    record(1, { age_ms: 2001 }),
     record(1, { age_ms: -1 }),
     record(1, { moving: 1 }),
     record(1, { move_id: -1 }),
@@ -160,7 +160,11 @@ unixTest("time spent completing a partial JPEG counts toward freshness", async (
     socket.write(packet.subarray(0, -1));
     await delay(40);
     socket.write(packet.subarray(-1));
-    expect(await first).toBe("ended");
+    await delay(15);
+    socket.write(record(2, { age_ms: 751 }));
+    await delay(15);
+    socket.write(record(3));
+    expect(await first).toMatchObject({ moveId: 3 });
   });
 });
 
