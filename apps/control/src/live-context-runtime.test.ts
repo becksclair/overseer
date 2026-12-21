@@ -1183,7 +1183,11 @@ test("speaks a confirmed price once to the originating owner after hanging up", 
     port: 0,
     operators: new IdleOperatorManager(),
     phoneLineControl,
-    judgeErrand: async () => ({ verdict: "answered", evidence: 0 }),
+    judgeErrand: async ({ prices, partySize }) => {
+      expect(partySize).toBe(2);
+      expect(prices).toMatchObject([{ turn: 0, value: "22 euros por persona" }]);
+      return { verdict: "answered", evidence: 0, price: prices?.[0], priceBasis: "each" };
+    },
     openAiRealtime: {
       async createCall({ voiceSessionId }) {
         return { answerSdp: "v=0\r\nanswer", providerSessionId: "live_" + voiceSessionId };
