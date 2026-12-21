@@ -326,6 +326,7 @@ test("concurrent consumers account for each eligible row once and skip excluded 
     ledger.startSessionConnection(scope.sessionId, "openai", "desktop");
     ledger.startSessionConnection(otherSession.sessionId, "openai", "desktop");
     const receipts = new HindsightReceipts(ledger.database);
+    receipts.configureCapture(memory.destination);
     const capture = new HindsightIntegration(memory, receipts);
     const concurrent = new HindsightIntegration(memory, new HindsightReceipts(reopened.database));
     const read = readCapture(
@@ -401,7 +402,10 @@ test("a restart after remote acceptance preserves uncertainty and advances acros
     import { HindsightMemory } from "./hindsight-memory.ts";
     import { Ledger } from "./ledger.ts";
     const ledger = new Ledger(process.env.OVERSEER_DATABASE);
-    const consumer = new HindsightIntegration(new HindsightMemory(process.env), new HindsightReceipts(ledger.database));
+    const memory = new HindsightMemory(process.env);
+    const receipts = new HindsightReceipts(ledger.database);
+    receipts.configureCapture(memory.destination);
+    const consumer = new HindsightIntegration(memory, receipts);
     await consumer.capture(${JSON.stringify(scope)}, (_, after) => after > 0 ? [] : [${JSON.stringify(original)}], () => true);
   `;
   const child = Bun.spawn([process.execPath, "--no-env-file", "--eval", program], {
@@ -442,6 +446,7 @@ test("a restart after remote acceptance preserves uncertainty and advances acros
     expect(reserved).toMatchObject({ status: "reserved", destination: oldMemory.destination });
     expect(receipts.cursor(scope)).toBe(1);
 
+    receipts.configureCapture(memory.destination);
     await new HindsightIntegration(memory, receipts).capture(
       scope,
       readCapture(original, {
@@ -1396,6 +1401,7 @@ test("stock loopback capture and recall preserve a long eligible correction", as
   const ledger = new Ledger(":memory:");
   ledger.startSessionConnection(scope.sessionId, "openai", "desktop");
   const receipts = new HindsightReceipts(ledger.database);
+  receipts.configureCapture(memory.destination);
   const capture = new HindsightIntegration(memory, receipts);
   try {
     const text = "a".repeat(16_000) + " synthetic correction";

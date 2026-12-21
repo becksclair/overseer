@@ -116,7 +116,6 @@ test("one eligible Brain turn reaches private capture and a new process recalls 
       "capture identity",
       "capture retain",
       "capture receipts",
-      "companion identity",
       "companion recall",
     ]);
   } finally {

@@ -56,6 +56,8 @@ type Boundary = HindsightScope & {
   brainThrough: number;
 };
 type Queued = {
+  exchange: number;
+  brainThrough: number;
   digest: string;
   envelope: string | null;
   requestId: string;
@@ -115,15 +117,19 @@ export class HindsightLiveQueue {
 
         const read = db.query<
           { envelope: string; sequence: number },
-          [string, string, number, number]
+          [string, string, number, number, string, string]
         >(`
         SELECT envelope_json AS envelope, sequence FROM session_events
         WHERE event_id = ? AND session_id = ? AND connection_epoch = ? AND sequence > ?
+          AND NOT EXISTS (SELECT 1 FROM hindsight_retain_receipts WHERE request_id = ?)
+          AND NOT EXISTS (SELECT 1 FROM hindsight_live_queue WHERE request_id = ?)
       `);
         const rows = [];
         let call: string | undefined;
         for (const id of ids) {
-          const row = read.get(id, sessionId, connectionEpoch, after);
+          // Brain uses decimal sequences as its capture keys. Live uses the canonical voice ID.
+          const requestId = hindsightRequestId(open, "capture", id);
+          const row = read.get(id, sessionId, connectionEpoch, after, requestId, requestId);
           if (!row) return false;
           const event = eventEnvelopeSchema.safeParse(JSON.parse(row.envelope)).data;
           if (
@@ -152,13 +158,6 @@ export class HindsightLiveQueue {
           call ??= match[1];
           if (call !== match[1]) return false;
 
-          // Brain uses decimal sequences as its capture keys. Live uses the canonical voice ID.
-          const requestId = hindsightRequestId(open, "capture", id);
-          if (
-            this.receipts.find(requestId) ||
-            db.query("SELECT 1 FROM hindsight_live_queue WHERE request_id = ?").get(requestId)
-          )
-            return false;
           rows.push({ sequence: row.sequence, digest: digest(row.envelope), requestId });
         }
         const insert = db.query(`
@@ -198,33 +197,26 @@ export class HindsightLiveQueue {
   next({ sessionId, threadGeneration }: HindsightScope) {
     if (this.#epoch === null) return;
     const db = this.receipts.database;
-    const head = db.query<
-      { exchange: number; brainThrough: number },
-      [string, number, string, number]
-    >(`
-      SELECT q.exchange, q.brain_through AS brainThrough FROM hindsight_live_queue q
+    const head = db.query<Queued, [string, number, string, number]>(`
+      SELECT q.exchange, q.brain_through AS brainThrough, q.envelope_digest AS digest,
+             q.request_id AS requestId, e.envelope_json AS envelope, r.request_id IS NOT NULL AS reserved
+      FROM hindsight_live_queue q
       JOIN operator_thread_bindings b
         ON b.voice_session_id = q.session_id AND b.thread_generation = q.thread_generation
       JOIN hindsight_capture_policy p ON p.singleton = 1
-      WHERE q.session_id = ? AND q.thread_generation = ? AND b.status = 'active' AND p.destination = ?
-        AND p.epoch = ?
+      LEFT JOIN session_events e ON e.session_id = q.session_id AND e.sequence = q.sequence
+      LEFT JOIN hindsight_retain_receipts r ON r.request_id = q.request_id
+      WHERE q.session_id = ?1 AND q.thread_generation = ?2 AND b.status = 'active'
+        AND p.destination = ?3 AND p.epoch = ?4
         AND NOT EXISTS (SELECT 1 FROM deletion_operation_sessions WHERE session_id = q.session_id)
-      ORDER BY q.exchange LIMIT 1
+        AND q.exchange = (SELECT exchange FROM hindsight_live_queue
+          WHERE session_id = ?1 AND thread_generation = ?2 ORDER BY exchange LIMIT 1)
+      ORDER BY q.ordinal
     `);
     for (;;) {
-      const group = head.get(sessionId, threadGeneration, this.destination, this.#epoch);
+      const rows = head.all(sessionId, threadGeneration, this.destination, this.#epoch);
+      const group = rows[0];
       if (!group) return;
-      const rows = db
-        .query<Queued, [string, number, number]>(`
-        SELECT q.envelope_digest AS digest, q.request_id AS requestId,
-               e.envelope_json AS envelope, r.request_id IS NOT NULL AS reserved
-        FROM hindsight_live_queue q
-        LEFT JOIN session_events e ON e.session_id = q.session_id AND e.sequence = q.sequence
-        LEFT JOIN hindsight_retain_receipts r ON r.request_id = q.request_id
-        WHERE q.session_id = ? AND q.thread_generation = ? AND q.exchange = ?
-        ORDER BY q.ordinal
-      `)
-        .all(sessionId, threadGeneration, group.exchange);
       const pending = rows.filter((row) => !row.reserved);
       const next = pending[0];
       if (

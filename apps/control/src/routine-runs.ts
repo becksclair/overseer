@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { ledgerHint } from "./ledger-hint.ts";
 import type { ReminderTransaction } from "./reminders.ts";
 import type { RoutineOwner } from "./routine-transcripts.ts";
 
@@ -404,6 +405,7 @@ export class RoutineRunner {
   readonly #stopGraceMs: number;
   readonly #owner: string | null;
   readonly #onReconcile?: (now: number) => void;
+  readonly #hasOutstanding: () => boolean;
   readonly #inFlight = new Set<Promise<void>>();
   /** Runs this process started and is still awaiting; others are reconciled instead. */
   readonly #watching = new Set<string>();
@@ -429,6 +431,13 @@ export class RoutineRunner {
     this.#stopGraceMs = options.stopGraceMs ?? STOP_GRACE_MS;
     this.#owner = options.owner ? JSON.stringify(options.owner) : null;
     this.#onReconcile = options.onReconcile;
+    this.#hasOutstanding = ledgerHint(
+      database,
+      () =>
+        !!database
+          .query(`SELECT 1 FROM routine_executions WHERE state IN ${OPEN_STATES} LIMIT 1`)
+          .get(),
+    );
   }
 
   /**
@@ -567,11 +576,16 @@ export class RoutineRunner {
     } catch (error) {
       this.#onError?.(error);
     }
-    const rows = [
-      ...this.#rows("indeterminate"),
-      ...this.#rows("running"),
-      ...this.#rows("starting").filter((row) => row.owner !== null),
-    ].filter(({ run_id }) => !this.#watching.has(run_id) && !this.#starting.has(run_id));
+    // Receipts can change outside the ledger. Only an empty queue can sleep through a tick.
+    if (!this.#hasOutstanding()) return;
+    const rows = this.#database
+      .query<ExecutionRow, []>(`
+        SELECT ${EXECUTION_COLUMNS} FROM routine_executions
+        WHERE state IN ${OPEN_STATES} AND state != 'claimed' AND (state != 'starting' OR owner IS NOT NULL)
+        ORDER BY state, claimed_at, run_id
+      `)
+      .all()
+      .filter(({ run_id }) => !this.#watching.has(run_id) && !this.#starting.has(run_id));
     for (const row of rows) {
       const executor = this.#executors.get(row.executor);
       if (!executor) continue;

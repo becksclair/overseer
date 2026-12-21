@@ -383,6 +383,18 @@
           >
           <button type="button" id="location-permission">Android location permission</button>
         </div>
+        <div class="call-location-setting" id="call-calendar-setting">
+          <label
+            ><input id="call-calendar-enabled" type="checkbox" aria-describedby="calendar-help" />
+            Share calendar in private OpenAI calls</label
+          >
+          <small id="calendar-help"
+            >At call start, share event titles and times from visible calendars for the past two
+            days, today and the next three days. Overseer only reads events.</small
+          >
+          <button type="button" id="calendar-selection" hidden>Choose calendars</button>
+          <button type="button" id="calendar-permission">Calendar permission</button>
+        </div>
         <div class="call-location-setting" id="call-motion-setting">
           <label
             ><input id="call-motion-enabled" type="checkbox" /> Share walking &amp; transit state

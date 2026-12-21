@@ -20,6 +20,10 @@ type CaptureFeed = {
   onCommitted(listener: (scope: CaptureScope) => void): () => void;
 };
 const captureRetryDelayMs = 1_000;
+const phoneCaller = new RegExp(
+  `^<untrusted_data_[0-9a-f]{32} source="${PHONE_CALLER_SOURCE}">`,
+  "u",
+);
 
 export function configureHindsight(
   database: Database,
@@ -190,17 +194,14 @@ export function startHindsightCapture({
               text !== undefined &&
               ((row.capture?.role === "user" && legacyBackground(text)) ||
                 text.includes(REDACTED_PASSPHRASE_MARKER) ||
-                new RegExp(
-                  `^<untrusted_data_[0-9a-f]{32} source="${PHONE_CALLER_SOURCE}">`,
-                  "u",
-                ).test(text));
+                phoneCaller.test(text));
             return excludedCapture ||
               (first !== undefined && row.sequence > first && row.capture?.role === "assistant")
               ? { sequence: row.sequence, capture: null }
               : row;
           });
         },
-        () => !stopped && hindsight.captureEnabled && isCurrent(scope) === true,
+        () => !stopped && isCurrent(scope) === true,
       ),
     );
   }
@@ -211,10 +212,7 @@ export function startHindsightCapture({
     isLiveCurrent &&
     hindsight.onLiveCommitted((scope) => {
       schedule("live:" + brainThreadId(scope.sessionId, scope.threadGeneration), () =>
-        hindsight.captureLive(
-          scope,
-          () => !stopped && hindsight.captureEnabled && isLiveCurrent(scope) === true,
-        ),
+        hindsight.captureLive(scope, () => !stopped && isLiveCurrent(scope) === true),
       );
     });
 

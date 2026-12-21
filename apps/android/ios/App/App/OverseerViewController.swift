@@ -139,7 +139,7 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
   let identifier = "DevicePlugin"
   let jsName = "SecureCredential"
   let pluginMethods = methods([
-    "status", "callLocation", "scanEnrollment", "revoke", "checkPermissions", "requestPermissions",
+    "status", "callLocation", "callCalendar", "scanEnrollment", "revoke", "checkPermissions", "requestPermissions",
     "connectControl", "sendControl", "disconnectControl", "saveChatAsset",
     "getSessionCatalogStatus", "getSessionCatalogPage", "getSessionCatalogItem",
     "previewHistoryDeletion", "retryHistoryDeletion", "getOperatorModel", "setOperatorModel",
@@ -159,6 +159,11 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
   weak var audio: CallAudio?
   @MainActor var foreground = true
   @MainActor let locality = CallLocality()
+  @MainActor private let calendars = CallCalendarSettings()
+
+  @objc func callCalendar(_ call: CAPPluginCall) {
+    Task { @MainActor in await calendars.configure(call, from: bridge?.viewController) }
+  }
 
   @objc func callLocation(_ call: CAPPluginCall) {
     Task { @MainActor in locality.configure(call) }

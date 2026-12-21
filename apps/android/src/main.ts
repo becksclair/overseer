@@ -214,6 +214,10 @@ type NativeBridge = {
     offer?: boolean;
     settings?: boolean;
   }): Promise<CallLocationPreferences>;
+  callCalendar(options: {
+    enabled?: boolean;
+    settings?: boolean;
+  }): Promise<{ enabled: boolean; permission: "allowed" | "off" }>;
   callMotion(options: {
     enabled?: boolean;
     offer?: boolean;
@@ -4294,6 +4298,38 @@ locationPermission.addEventListener("click", () => {
   void Native.callLocation({ settings: true }).catch(showError);
 });
 
+const callCalendarEnabled = $<HTMLInputElement>("#call-calendar-enabled");
+const calendarPermission = $<HTMLButtonElement>("#calendar-permission");
+const calendarSelection = $<HTMLButtonElement>("#calendar-selection");
+if (isIPad) {
+  $("#calendar-help").textContent =
+    "At call start, share event titles and times from calendars you choose for the past two days, today and the next three days. iPadOS requires Full Access to read events. Overseer never edits them.";
+}
+async function configureCalendar(options: { enabled?: boolean; settings?: boolean } = {}) {
+  const value = await Native.callCalendar(options);
+  callCalendarEnabled.checked = value.enabled;
+  calendarSelection.hidden = !isIPad || !value.enabled;
+  calendarPermission.textContent = `${isIPad ? "iPadOS" : "Android"} calendar permission · ${value.permission}`;
+}
+callCalendarEnabled.addEventListener("change", () => {
+  const enabled = callCalendarEnabled.checked;
+  callCalendarEnabled.disabled = true;
+  void configureCalendar({ enabled })
+    .catch((error) => {
+      callCalendarEnabled.checked = !enabled;
+      showError(error);
+    })
+    .finally(() => {
+      callCalendarEnabled.disabled = false;
+    });
+});
+calendarSelection.addEventListener("click", () => {
+  void configureCalendar({ enabled: true }).catch(showError);
+});
+calendarPermission.addEventListener("click", () => {
+  void configureCalendar({ settings: true }).catch(showError);
+});
+
 const callMotionEnabled = $<HTMLInputElement>("#call-motion-enabled");
 const motionPermission = $<HTMLButtonElement>("#motion-permission");
 function renderCallMotion(value: CallMotionPreferences) {
@@ -4495,6 +4531,7 @@ async function displayApp(status: EnrollmentStatus) {
   }
   syncHealthPolling();
   finishInitialScreen();
+  if (enrolled) void configureCalendar().catch(showError);
   if (isIPad) {
     appReady = true;
     if (!enrolled) return setSessionConnection();
@@ -4541,7 +4578,7 @@ if (isIPad) {
   $("#enrollment h2").textContent = "Connect this iPad";
   $("#revoke").textContent = "Revoke this iPad";
   for (const element of document.querySelectorAll<HTMLElement>(
-    ".call-location-setting:not(#call-location-setting), #report-problem",
+    ".call-location-setting:not(#call-location-setting, #call-calendar-setting), #report-problem",
   ))
     element.hidden = true;
   document.addEventListener("keydown", (event) => {
@@ -4945,6 +4982,7 @@ void Native.addListener("foregroundReady", (event) => {
   if (enrolled && !isIPad && thread.ready)
     void phoneInboxHost?.sync().then(consumePendingPhoneInboxAction);
   if (enrolled) document.dispatchEvent(new CustomEvent("overseer-plugins-changed"));
+  if (enrolled) void configureCalendar().catch(showError);
   if (enrolled || !isIPad) void Native.callLocation({}).then(renderCallLocation).catch(showError);
   if (!isIPad) void Native.callMotion?.({}).then(renderCallMotion).catch(showError);
   if (enrolled && !isIPad) {

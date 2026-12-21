@@ -34,6 +34,7 @@ import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import com.getcapacitor.annotation.Permission;
+import com.getcapacitor.annotation.PermissionCallback;
 import com.google.mlkit.common.MlKitException;
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanner;
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions;
@@ -73,13 +74,16 @@ import org.json.JSONObject;
 
 @CapacitorPlugin(
     name = "SecureCredential",
-    permissions = @Permission(alias = "microphone", strings = Manifest.permission.RECORD_AUDIO)
+    permissions = {
+        @Permission(alias = "microphone", strings = Manifest.permission.RECORD_AUDIO),
+        @Permission(alias = "calendar", strings = Manifest.permission.READ_CALENDAR)
+    }
 )
 public class SecureCredentialPlugin extends Plugin {
     private static final String ALIAS = "overseer-enrollment-credential";
     private static final String VALUE = "encrypted-device-config";
     private static final String STORE = "overseer-secure-credentials";
-    private static final int MAX_CONTROL_BYTES = 256 * 1024;
+    static final int MAX_CONTROL_BYTES = 256 * 1024;
     private static final int MAX_OPENAI_SDP_CHARS = 1_000_000;
     private static final int OPENAI_WEBRTC_DATA_CHANNEL_ID = 4;
     private static final int MAX_OPENAI_CALL_RESPONSE_BYTES = 1_000_000;
@@ -307,6 +311,7 @@ public class SecureCredentialPlugin extends Plugin {
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
         cipher.init(Cipher.ENCRYPT_MODE, key());
         byte[] ciphertext = cipher.doFinal(value.toString().getBytes(StandardCharsets.UTF_8));
+        CallCalendar.enable(getContext(), false);
         if (!preferences().edit().putString(
             VALUE,
             Base64.encodeToString(CredentialEnvelope.pack(cipher.getIV(), ciphertext), Base64.NO_WRAP)
@@ -837,6 +842,42 @@ public class SecureCredentialPlugin extends Plugin {
             if (enabled != null) activity.phoneActions.enableCallMotion(enabled);
             if (Boolean.TRUE.equals(call.getBoolean("offer"))) activity.phoneActions.offerCallMotion(call::resolve);
             else call.resolve(activity.phoneActions.motionPreferences());
+        });
+    }
+
+    @PluginMethod public void callCalendar(PluginCall call) {
+        controlTimer.post(() -> {
+            if (!(getActivity() instanceof MainActivity activity) || activity.isDestroyed()) {
+                call.reject("Open Overseer to manage calendar access.");
+                return;
+            }
+            if (call.getBoolean("settings", false)) {
+                activity.startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.fromParts("package", activity.getPackageName(), null)));
+            } else if (call.getBoolean("enabled", false) && !CallCalendar.permitted(activity)) {
+                requestPermissionForAlias("calendar", call, "calendarDecision");
+                return;
+            }
+            calendarDecision(call);
+        });
+    }
+
+    @PermissionCallback private void calendarDecision(PluginCall call) {
+        Boolean enabled = call.getBoolean("enabled");
+        if (enabled != null) CallCalendar.enable(getContext(), enabled);
+        call.resolve(new JSObject().put("enabled", CallCalendar.enabled(getContext()))
+            .put("permission", CallCalendar.permitted(getContext()) ? "allowed" : "off"));
+    }
+
+    private void sendCallCalendar(WebSocket socket, long generation, ControlResume target) {
+        if (!target.takeCalendarRequest()) return;
+        int epoch = target.epoch;
+        String callId = target.voiceCallId;
+        CallCalendar.snapshot(getContext().getApplicationContext(), target.sessionId, epoch, text -> {
+            synchronized (this) {
+                if (currentPhoneAction(socket, generation, target, epoch) && callId.equals(target.voiceCallId))
+                    socket.send(text);
+            }
         });
     }
 
@@ -2097,8 +2138,8 @@ public class SecureCredentialPlugin extends Plugin {
                                     if (AssistantScreenPlugin.state.consumeText(consumed)) AssistantScreenPlugin.changed();
                                 } else withdrawScreen();
                             }
-                            if ("session".equals(type) && target.session(value.optString("sessionId"),
-                                value.optString("owner"), value.optString("provider"), value.optInt("connectionEpoch"))) {
+                            if ("session".equals(type) && target.session(value,
+                                socket.request().header("X-Client-Id"))) {
                                 callbackState.advanceActiveCallEpoch(target.sessionId, target.epoch);
                             } else if ("event".equals(type)) {
                                 JSONObject event = value.optJSONObject("event");
@@ -2109,6 +2150,7 @@ public class SecureCredentialPlugin extends Plugin {
                                         cancelHandshakeDeadline();
                                         WearPhoneService.selected(getContext(), target.sessionId);
                                         sendCallMotion(socket, target, CallMotion.currentSnapshot(getContext()));
+                                        sendCallCalendar(socket, generation, target);
                                     }
                                 }
                             } else if ("error".equals(type) && !target.ready) {

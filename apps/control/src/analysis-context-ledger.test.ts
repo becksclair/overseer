@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { AmbientDelivery } from "./ambient-delivery.ts";
 import { AnalysisContextLedger } from "./analysis-context-ledger.ts";
 import { AnalysisTurnLedger } from "./analysis-turn-ledger.ts";
 import { note, protectText } from "./diagnostic-note.ts";
@@ -270,4 +271,25 @@ test("bindTurnId aligns context captures to canonical AnalysisTurnLedger turnIds
   } finally {
     turnLedger.close();
   }
+});
+
+test("Analysis freezes delivery before first speech and counts each spoken call once", () => {
+  const totals = { spokenCalls: 0, cardBeforeFirstSpeech: 0 };
+  const delivery = new AmbientDelivery(totals);
+  ledger = new AnalysisContextLedger(() => ({ ...live, ambient: delivery.snapshot() }));
+  delivery.ready("card", "unchanged");
+  delivery.firstSpeech();
+  ledger.capture("s");
+  delivery.sent("card", "late");
+  delivery.firstSpeech();
+  ledger.capture("s");
+  const earlier = ledger.inspect("s", { turnSeq: 1 }).atTurn?.ambient;
+  expect(earlier?.cardBeforeFirstSpeech).toBeFalse();
+  expect(earlier?.sources.card?.path).toBeUndefined();
+  expect(ledger.inspect("s").atTurn?.ambient?.sources.card?.path).toBe("late");
+  const next = new AmbientDelivery(totals);
+  next.sent("card", "startup");
+  next.firstSpeech();
+  expect(next.snapshot().sinceDaemonStart).toEqual({ spokenCalls: 2, cardBeforeFirstSpeech: 1 });
+  expect(earlier?.sinceDaemonStart).toEqual({ spokenCalls: 1, cardBeforeFirstSpeech: 0 });
 });

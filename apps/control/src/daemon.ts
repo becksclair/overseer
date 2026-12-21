@@ -305,6 +305,7 @@ async function startDaemon(
   if (gmailLabelRead)
     console.log("The desktop Brain can count messages with the selected Gmail label");
   let obsidian: Awaited<ReturnType<typeof configureObsidianRead>>;
+  let dashboard: Awaited<ReturnType<typeof configureObsidianRead>>;
   const errandVault = phoneErrandVault(process.env);
   let businesses: ObsidianBusinessStore | undefined;
   let personalReference: Awaited<ReturnType<typeof configurePersonalReferenceRead>>;
@@ -1408,6 +1409,7 @@ async function startDaemon(
         : { instanceId: BRAIN_PROVIDER, model: brain.model, options: [] },
     },
     obsidianRead: () => obsidian,
+    dashboardRead: () => dashboard,
     fastmailRead,
     googleCalendarRead,
     googleContactsRead,
@@ -1840,6 +1842,12 @@ async function startDaemon(
       if (closing) store?.[Symbol.dispose]();
       else businesses = store;
     }),
+    configureObsidianRead(process.env.OVERSEER_AMBIENT_VAULT_ROOT, () =>
+      console.error("Owner dashboard is unavailable"),
+    ).then((read) => {
+      if (closing) read?.[Symbol.dispose]();
+      else dashboard = read;
+    }),
     configureObsidianRead(vaultRoot, () => console.error("Obsidian note reading is unavailable"), {
       pathsJson: process.env.OVERSEER_OBSIDIAN_DISCOVERY_PATHS,
       onInvalid: () => console.error("Obsidian note discovery has invalid configuration"),
@@ -1892,6 +1900,7 @@ async function startDaemon(
     stopWhatsApp();
     businesses?.[Symbol.dispose]();
     obsidian?.[Symbol.dispose]();
+    dashboard?.[Symbol.dispose]();
     personalReference?.[Symbol.dispose]();
     nowFollowup?.[Symbol.dispose]();
     codingWorkers?.[Symbol.dispose]();

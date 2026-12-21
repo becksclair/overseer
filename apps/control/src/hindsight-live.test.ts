@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -205,6 +205,21 @@ test.each(["brain", "t3"] as const)(
     }
   },
 );
+
+test("Live checks both duplicate sources with each event and loads the queue head once per check", async () => {
+  using f = fixture();
+  const memory = f.configure();
+  const settle = memory.beginLiveCapture(sessionId)!;
+  const ids = [f.turn("user", "First"), f.turn("assistant", "Second")];
+  const queue = new HindsightLiveQueue(f.receipts, f.receipts.captureDestination()!);
+  using queries = spyOn(f.ledger.database, "query");
+  settle(ids);
+  const reads = () => queries.mock.calls.filter(([sql]) => sql.trimStart().startsWith("SELECT"));
+  expect(reads()).toHaveLength(2);
+  expect(queue.next(scope)?.eventId).toBe(ids[0]!);
+  expect(reads()).toHaveLength(3);
+  await memory.close();
+});
 
 test("ineligible, missing, mixed, repeated and overlapping IDs reject the entire exchange", async () => {
   using f = fixture();

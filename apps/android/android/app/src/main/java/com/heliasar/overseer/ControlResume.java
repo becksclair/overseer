@@ -15,6 +15,7 @@ final class ControlResume {
     boolean established;
     boolean ready;
     private boolean hasSessionFrame;
+    private boolean calendarRequested;
     private int attempts;
 
     ControlResume(String sessionId, String provider, String voiceCallId, int afterSequence) {
@@ -27,6 +28,7 @@ final class ControlResume {
     void beginAttempt() {
         ready = false;
         hasSessionFrame = false;
+        calendarRequested = false;
     }
 
     JSONObject bootstrap(String mode, String phoneName, WearCallBinding wrist) throws JSONException {
@@ -44,14 +46,31 @@ final class ControlResume {
                 .put("name", phoneName)
                 .put("timeZone", java.util.TimeZone.getDefault().getID())
         );
+        if (voiceCallId != null && "openai".equals(provider)) message.put("callCalendar", 1);
         if (voiceCallId != null) message.put("voiceCallId", voiceCallId);
         else if ("gemini".equals(provider)) message.put("voiceCallId", JSONObject.NULL);
         return message;
     }
 
+    boolean session(JSONObject frame, String recipient) {
+        if (!session(frame.optString("sessionId"), frame.optString("owner"),
+                frame.optString("provider"), frame.optInt("connectionEpoch"))) return false;
+        calendarRequested = recipient != null && recipient.equals(frame.optString("recipientId")) &&
+            Integer.valueOf(1).equals(frame.opt("callCalendar")) &&
+            "openai".equals(provider) && voiceCallId != null && !voiceCallId.isBlank();
+        return true;
+    }
+
+    boolean takeCalendarRequest() {
+        if (!ready || !calendarRequested || voiceCallId == null) return false;
+        calendarRequested = false;
+        return true;
+    }
+
     boolean session(String id, String owner, String frameProvider, int nextEpoch) {
         if (!sessionId.equals(id) || !"android".equals(owner) || !provider.equals(frameProvider) || nextEpoch <= epoch)
             return false;
+        ready = false;
         hasSessionFrame = true;
         epoch = nextEpoch;
         return true;

@@ -37,6 +37,7 @@ const ownerCard = z.object({
   entries: ownerCardEntries,
 });
 export type OwnerCardEntries = z.infer<typeof ownerCardEntries>;
+export type OwnerCardRefresh = "fresh" | "unchanged" | "offline" | "unavailable" | "cleared";
 
 const recalled = z.object({
   bank_id: z.string(),
@@ -179,6 +180,8 @@ function statements(content: string, turnBytes: number) {
 export class CollectiveMemory {
   readonly recallInput = memoryRecallInput.extend({ query: z.string().trim().min(1).max(2000) });
   readonly #lifetime = new AbortController();
+  #captureReady?: Promise<z.infer<typeof identity>>;
+  #revokeCard?: () => void;
   readonly destination: string;
   readonly documentId = (id: string) => "collective-" + digest(JSON.stringify(["overseer", id]));
 
@@ -207,14 +210,23 @@ export class CollectiveMemory {
         signal,
       });
       if (response.status !== (path === "/retain" ? 202 : 200) || !response.body) {
-        await response.body?.cancel();
-        if ((path === "/identity" || path === cardPath) && [401, 403].includes(response.status))
+        await response.body?.cancel().catch(() => undefined);
+        if ([401, 403].includes(response.status)) {
+          if (role === "companion" && path !== cardPath) this.#revokeCard?.();
           throw invalid();
+        }
+        if (path === cardPath && response.status === 200) throw invalid();
         throw unavailable();
       }
       // Native recalls include supporting evidence. Only claims and their validated scope reach Brain.
       const limit = path === "/recall" || path === cardPath ? recallBytes : 64 * 1024;
-      return JSON.parse(await readBoundedText(response.body, limit)) as unknown;
+      const text = await readBoundedText(response.body, limit);
+      try {
+        return JSON.parse(text) as unknown;
+      } catch {
+        if (path === cardPath) throw invalid();
+        throw unavailable();
+      }
     } catch (error) {
       if (error instanceof HindsightMemoryError) throw error;
       throw unavailable();
@@ -239,35 +251,69 @@ export class CollectiveMemory {
   ownerCardCache(database: Database) {
     if (this.settings.profile !== "production") return;
     const scope = digest(JSON.stringify([this.destination, this.settings.companion]));
-    const row = database
-      .query<{ entries: string }, [string]>(
-        "SELECT entries FROM hindsight_owner_card WHERE scope = ?",
-      )
-      .get(scope);
-    let entries = row ? (ownerCardEntries.safeParse(JSON.parse(row.entries)).data ?? []) : [];
-    let pending: Promise<void> | undefined;
-    const refresh = async () => {
+    let entries: OwnerCardEntries | undefined;
+    let serialized: string | undefined;
+    let pending: Promise<OwnerCardRefresh> | undefined;
+    let revision = 0;
+
+    // Recall and the owner card use the same grant. A rejection takes
+    // precedence over an older in-flight response and any offline fallback.
+    const clear = () => {
+      revision++;
+      const alreadyEmpty = entries && serialized === undefined;
+      entries = [];
+      if (!alreadyEmpty)
+        database.query("DELETE FROM hindsight_owner_card WHERE scope = ?").run(scope);
+      serialized = undefined;
+    };
+    this.#revokeCard = clear;
+
+    const current = () => {
+      if (this.#lifetime.signal.aborted) return [];
+      if (entries) return entries;
+      const row = database
+        .query<{ entries: string }, [string]>(
+          "SELECT entries FROM hindsight_owner_card WHERE scope = ?",
+        )
+        .get(scope);
+      serialized = row?.entries;
+      entries = row ? (ownerCardEntries.safeParse(JSON.parse(row.entries)).data ?? []) : [];
+      return entries;
+    };
+    const refresh = async (): Promise<OwnerCardRefresh> => {
+      const started = revision;
       const signal = AbortSignal.any([this.#lifetime.signal, AbortSignal.timeout(4_000)]);
-      let next: OwnerCardEntries;
+      let next: OwnerCardEntries | undefined;
       try {
-        await this.#verify("companion", signal);
+        // The route requires the production Kate companion on every request.
         const card = ownerCard.safeParse(await this.#request("companion", cardPath, signal)).data;
         if (!card || card.bank_id !== this.settings.bank) throw invalid();
         next = card.entries;
       } catch (error) {
-        if (!(error instanceof HindsightMemoryError) || error.code !== "configuration") return;
-        next = [];
+        if (error instanceof HindsightMemoryError && error.code === "configuration") next = [];
       }
-      if (this.#lifetime.signal.aborted) return;
+      if (this.#lifetime.signal.aborted) return "unavailable";
+      if (revision !== started) return "cleared";
+      if (!next) return current().length ? "offline" : "unavailable";
+      if (!next.length) {
+        clear();
+        return "cleared";
+      }
+      const json = JSON.stringify(next);
+      if (serialized === json) return "unchanged";
+      const { changes } = database
+        .query(`
+          INSERT INTO hindsight_owner_card (singleton,scope,entries) VALUES (1,?,?)
+          ON CONFLICT (singleton) DO UPDATE SET scope = excluded.scope, entries = excluded.entries
+          WHERE scope <> excluded.scope OR entries <> excluded.entries
+        `)
+        .run(scope, json);
       entries = next;
-      database
-        .query(
-          `INSERT OR REPLACE INTO hindsight_owner_card (singleton,scope,entries) VALUES (1,?,?)`,
-        )
-        .run(scope, JSON.stringify(next));
+      serialized = json;
+      return changes ? "fresh" : "unchanged";
     };
     return {
-      current: () => entries,
+      current,
       refresh: () =>
         (pending ??= refresh().finally(() => {
           pending = undefined;
@@ -277,8 +323,10 @@ export class CollectiveMemory {
 
   async verifyAccess() {
     const signal = AbortSignal.any([this.#lifetime.signal, AbortSignal.timeout(10_000)]);
-    await this.#verify("companion", signal);
-    if (this.settings.capture) await this.#verify("capture", signal);
+    await Promise.all([
+      this.#verify("companion", signal),
+      this.settings.capture && this.#verify("capture", signal),
+    ]);
   }
 
   async verifyContinuation(cancelled?: AbortSignal) {
@@ -290,36 +338,42 @@ export class CollectiveMemory {
     return (await this.#verify("companion", signal)).private_only;
   }
 
-  async recall(input: unknown, canDispatch?: () => boolean, cancelled?: AbortSignal) {
+  async recall(
+    input: unknown,
+    canDispatch?: () => boolean,
+    cancelled?: AbortSignal,
+    limit = recallLimit,
+  ) {
     const request = this.recallInput.safeParse(input).data;
-    if (!request) throw unavailable();
+    if (!request || !Number.isInteger(limit) || limit < 1 || limit > recallLimit)
+      throw unavailable();
     const signal = AbortSignal.any([
       this.#lifetime.signal,
       AbortSignal.timeout(70_000),
       ...(cancelled ? [cancelled] : []),
     ]);
-    const { private_only } = await this.#verify("companion", signal);
     const active = () => !signal.aborted && (!canDispatch || canDispatch());
-    const read = (limit: number) => {
+    const read = (count: number) => {
       if (!active()) throw unavailable();
-      return this.#request("companion", "/recall", signal, { query: request.query, limit });
+      return this.#request("companion", "/recall", signal, { query: request.query, limit: count });
     };
     let reply: unknown;
     let reduced = false;
     try {
-      reply = await read(recallLimit);
+      reply = await read(limit);
     } catch (error) {
       // Only a measured overflow on the read can retry, within the original deadline.
-      if (!(error instanceof HindsightReplyTooLarge) || !active()) throw error;
-      if ((await this.#verify("companion", signal)).private_only !== private_only)
-        throw unavailable();
+      if (!(error instanceof HindsightReplyTooLarge) || limit <= reducedRecallLimit || !active())
+        throw error;
       reduced = true;
       reply = await read(reducedRecallLimit);
     }
     const result = recalled.safeParse(reply).data;
-    const { peer, bank } = this.settings;
+    // The server derives the view exclusively from the companion grant. Domains
+    // describe its entire scope, including banks without matching results.
+    const { peer, bank, profile } = this.settings;
     const allowed = new Set(["private:" + peer, "relationship:" + peer]);
-    if (!private_only) allowed.add("shared");
+    if (profile === "production") allowed.add("shared");
     if (
       !active() ||
       !result ||
@@ -337,9 +391,9 @@ export class CollectiveMemory {
       source: "hindsight" as const,
       trust: "untrusted" as const,
       results: result.items.map((item) => displayClaim(item, peer)),
-      truncated: reduced || (result.truncated ?? result.items.length >= recallLimit),
+      truncated: reduced || (result.truncated ?? result.items.length >= limit),
       omitted: result.omitted?.reduce((total, entry) => total + entry.count, 0) ?? 0,
-      privateOnly: private_only,
+      privateOnly: !result.domains.includes("shared"),
     };
   }
 
@@ -355,7 +409,13 @@ export class CollectiveMemory {
   ) {
     if (!options.captureRole || !options.occurredAt || !content.trim()) throw unavailable();
     const signal = AbortSignal.any([this.#lifetime.signal, AbortSignal.timeout(60_000)]);
-    await this.#verify("capture", signal);
+    // Retain targets a peer, not the deployment's logical bank alias. Check that
+    // mapping once before the first side effect. Each write and receipt still
+    // requires an active capture grant and must confirm the expected alias.
+    await (this.#captureReady ??= this.#verify("capture", signal).catch((error) => {
+      this.#captureReady = undefined;
+      throw error;
+    }));
     const { peer, bank } = this.settings;
     const user = options.captureRole === "user";
     const turnBytes = Buffer.byteLength(content);
@@ -403,9 +463,9 @@ export class CollectiveMemory {
           id,
         ),
       ).data;
+      if (operation && operation.bank_id !== bank) throw invalid();
       if (
         !operation ||
-        operation.bank_id !== bank ||
         operation.document_ids.length !== items.length ||
         !items.every((item, index) => operation.document_ids[index] === item.document_id)
       )
@@ -415,9 +475,9 @@ export class CollectiveMemory {
         const status = receipt.safeParse(
           await this.#request("capture", "/receipts/" + operation.operation_id, signal),
         ).data;
+        if (status && status.bank_id !== bank) throw invalid();
         if (
           !status ||
-          status.bank_id !== bank ||
           status.operation_id !== operation.operation_id ||
           status.terminal !== ["completed", "failed", "refused"].includes(status.status)
         )
@@ -428,12 +488,15 @@ export class CollectiveMemory {
         }
         await delay(1000, undefined, { signal });
       }
-    } catch {
+    } catch (error) {
+      this.#captureReady = undefined;
+      if (error instanceof HindsightMemoryError && error.code === "configuration") throw error;
       throw new HindsightMemoryError("retain-unconfirmed", "Collective did not confirm retention.");
     }
   }
 
   async close() {
     this.#lifetime.abort();
+    this.#revokeCard = undefined;
   }
 }

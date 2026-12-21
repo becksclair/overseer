@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -3523,11 +3523,16 @@ describe("SQLite ledger", () => {
     ledger.replay = (() => {
       throw new Error("projection must not replay session history");
     }) as typeof ledger.replay;
+    const queries = spyOn(ledger.database, "query");
     expect(ledger.sessionOwner("session-1")).toBe("desktop");
     expect(ledger.pendingTaskRequest("session-1", "task-1")).toEqual({
       requestId: "approval-1",
       kind: "approval",
     });
+    expect(queries.mock.calls.filter(([sql]) => sql.includes("FROM session_events"))).toHaveLength(
+      2,
+    );
+    queries.mockRestore();
 
     ledger.replay = replay;
     ledger.commitCommand(
@@ -3616,9 +3621,16 @@ describe("SQLite ledger", () => {
       type: "SessionReady",
       payload: { owner: "desktop", resumed: true },
     });
+    const queries = spyOn(ledger.database, "query");
     expect(ledger.acknowledge("phone-1", "session-1", 1)).toBe(1);
+    expect(queries).toHaveBeenCalledTimes(1);
+    queries.mockRestore();
+    const changes = () => ledger.database.query("SELECT total_changes() AS n").get();
+    const advanced = changes();
     expect(ledger.acknowledge("phone-1", "session-1", 0)).toBe(1);
+    expect(ledger.acknowledge("phone-1", "session-1", 1)).toBe(1);
     expect(() => ledger.acknowledge("phone-1", "session-1", 2)).toThrow("Invalid acknowledgement");
+    expect(changes()).toEqual(advanced);
     ledger.close();
     const reopened = new Ledger(path);
     expect(reopened.acknowledge("phone-1", "session-1", 1)).toBe(1);

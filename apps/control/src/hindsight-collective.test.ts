@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { linkSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -211,6 +211,30 @@ function setup() {
 
 const identity = { peer_id: "kate-dev", bank_id: bank, scope: "development", private_only: true };
 
+test("a page of excluded entries advances the cursor once without contacting Collective", async () => {
+  using source = setup();
+  const db = source.ledger.database;
+  let requests = 0;
+  const memory = configureHindsight(db, development, fail, "development", async () => {
+    requests++;
+    throw new Error("unexpected request");
+  })!;
+  const changes = () => db.query<{ n: number }, []>("SELECT total_changes() AS n").get()!.n;
+  const before = changes();
+  await memory.capture(
+    scope,
+    (_scope, after, limit) =>
+      after
+        ? []
+        : Array.from({ length: limit }, (_, index) => ({ sequence: index + 1, capture: null })),
+    binding.isCurrent,
+  );
+  expect(changes() - before).toBe(1);
+  expect(source.receipts.cursor(scope)).toBe(32);
+  expect(requests).toBe(0);
+  await memory.close();
+});
+
 test("an offline Collective backs off, then a fresh turn wakes the pending capture", async () => {
   using source = setup();
   const times: number[] = [];
@@ -277,7 +301,7 @@ test.each([
   { private_only: false },
   { role: "operator" },
   { scope: undefined },
-])("a mislabelled grant sends neither query nor capture (%j)", async (override) => {
+])("a mislabelled capture grant never dispatches a write (%j)", async (override) => {
   using source = setup();
   const paths: string[] = [];
   const fetch: CollectiveFetch = async (url, init) => {
@@ -300,10 +324,7 @@ test.each([
     memory.capture(scope, (_, after, limit) => source.read(after, limit), binding.isCurrent),
   ).rejects.toThrow("Collective memory settings");
   expect(memory.captureEnabled).toBe(false);
-  expect(
-    await memory.bind(binding).invoke("memory_recall", { query: "Synthetic query" }),
-  ).toMatchObject({ kind: "unavailable" });
-  expect(paths).toEqual(Array(2).fill("/overseer/ext/overseer/v1/identity"));
+  expect(paths).toEqual(["/overseer/ext/overseer/v1/identity"]);
   expect(source.receipts.cursor(scope)).toBe(0);
   await memory.close();
 });
@@ -344,11 +365,13 @@ test("same logical alias and endpoint, independent destinations, no backfill or 
   commit("Before switching");
   await prod.close();
   const calls: string[] = [];
+  const credentials: string[] = [];
   const records: Record<string, string>[] = [];
   const operation_id = crypto.randomUUID();
   const transport: CollectiveFetch = async (url, init) => {
     const path = new URL(url).pathname.split("/v1/")[1]!;
     calls.push(path);
+    credentials.push(new Headers(init.headers).get("authorization")!);
     if (path === "identity") return Response.json({ ...identity, role: "capture" });
     if (path === "retain") {
       const { items, bank_id } = JSON.parse(String(init.body));
@@ -417,10 +440,10 @@ test("same logical alias and endpoint, independent destinations, no backfill or 
     "identity",
     "retain",
     "receipts/" + operation_id,
-    "identity",
     "retain",
     "receipts/" + operation_id,
   ]);
+  expect(credentials).toEqual(Array(5).fill("Bearer synthetic-write"));
   await restarted.close();
 });
 
@@ -472,7 +495,7 @@ test("the production companion can read shared and own results, a capture grant 
   await expect(
     memory.capture(scope, (_, after, limit) => source.read(after, limit), binding.isCurrent),
   ).rejects.toThrow("Collective memory settings");
-  expect(paths).toEqual(["identity", "recall", "identity"]);
+  expect(paths).toEqual(["recall", "identity"]);
   await memory.close();
 });
 
@@ -511,7 +534,13 @@ type Item = {
 function batchCapture(source: ReturnType<typeof setup>) {
   const operation_id = crypto.randomUUID();
   const batches: { key: string | null; items: Item[]; bank_id: string }[] = [];
-  const hooks = { offline: false, acknowledge: (ids: string[]) => ids, verify: () => {} };
+  const hooks = {
+    offline: false,
+    acknowledge: (ids: string[]) => ids,
+    verify: () => {},
+    reject: "",
+    alias: bank,
+  };
   const open = () =>
     configureHindsight(
       source.ledger.database,
@@ -525,14 +554,16 @@ function batchCapture(source: ReturnType<typeof setup>) {
           return Response.json({ ...identity, role: "capture" });
         }
         if (url.endsWith("/retain")) {
+          if (hooks.reject === "retain") return new Response(null, { status: 401 });
           const { items, bank_id } = JSON.parse(String(init.body));
           batches.push({ key: new Headers(init.headers).get("idempotency-key"), items, bank_id });
           const ids = items.map((item: Item) => item.document_id);
           return Response.json(
-            { bank_id: bank, operation_id, document_ids: hooks.acknowledge(ids) },
+            { bank_id: hooks.alias, operation_id, document_ids: hooks.acknowledge(ids) },
             { status: 202 },
           );
         }
+        if (hooks.reject === "receipt") return new Response(null, { status: 403 });
         return Response.json({ bank_id: bank, operation_id, status: "completed", terminal: true });
       },
     )!;
@@ -555,7 +586,12 @@ test.each([
   expect(await capture(memory)).toBe("retry");
   expect(source.receipts.cursor(scope)).toBe(0);
   hooks.offline = false;
+  let verifications = 0;
+  hooks.verify = () => {
+    verifications++;
+  };
   await Promise.all([capture(memory), capture(memory)]);
+  expect(verifications).toBe(1);
   await memory.close();
   const reopened = open();
   await capture(reopened);
@@ -611,6 +647,29 @@ test.each([
   });
 });
 
+test.each(["retain", "receipt", "bank"])(
+  "warm capture stops on a rejected %s and leaves the dispatched write unconfirmed",
+  async (rejection) => {
+    using source = setup();
+    const { open, capture, hooks, batches } = batchCapture(source);
+    const memory = open();
+    source.commit("First synthetic turn");
+    await capture(memory);
+    hooks.reject = rejection;
+    if (rejection === "bank") hooks.alias = "other";
+    source.commit("Second synthetic turn");
+    source.commit("Never dispatch");
+    await capture(memory);
+    expect(memory.captureEnabled).toBe(false);
+    expect(source.receipts.cursor(scope)).toBe(2);
+    expect(source.receipts.find(hindsightRequestId(scope, "capture", "2"))?.status).toBe(
+      "retain-unconfirmed",
+    );
+    expect(batches).toHaveLength(rejection === "retain" ? 1 : 2);
+    await memory.close();
+  },
+);
+
 test.each(["incomplete", "reordered", "duplicate"])(
   "%s batch acknowledgement is unconfirmed and never replays a prefix",
   async (failure) => {
@@ -655,6 +714,7 @@ const query = "Synthetic notebook correction";
 const own = { domain: "private:kate-dev", owner: "kate-dev" };
 function recallFixture(source: ReturnType<typeof setup>, texts: string[]) {
   const calls: unknown[] = [];
+  const requests: { path: string; token: string | null }[] = [];
   const response = {
     bank_id: bank,
     viewer: own.owner,
@@ -674,6 +734,10 @@ function recallFixture(source: ReturnType<typeof setup>, texts: string[]) {
     fail,
     "development",
     async (url, init) => {
+      requests.push({
+        path: new URL(url).pathname,
+        token: new Headers(init.headers).get("authorization"),
+      });
       if (url.endsWith("/identity")) {
         hooks.verify();
         return Response.json({ ...identity, bank_id: hooks.bank, role: "companion" });
@@ -683,8 +747,34 @@ function recallFixture(source: ReturnType<typeof setup>, texts: string[]) {
       return hooks.reply(request.limit);
     },
   )!;
-  return { memory, calls, response, hooks };
+  return { memory, calls, response, hooks, requests };
 }
+
+test("background reads request only the needed results with a direct companion grant", async () => {
+  using source = setup();
+  const { memory, requests, calls, response } = recallFixture(source, ["One", "Two", "Three"]);
+  expect(await memory.recallBackground(query, { limit: 2 })).toEqual([
+    { domain: own.domain, text: "One" },
+    { domain: own.domain, text: "Two" },
+  ]);
+  response.bank_id = "other";
+  expect(await memory.recallBackground(query)).toEqual([]);
+  response.bank_id = bank;
+  response.viewer = "kate";
+  expect(await memory.recallBackground(query)).toEqual([]);
+  expect(requests).toEqual(
+    Array.from({ length: 3 }, () => ({
+      path: "/overseer/ext/overseer/v1/recall",
+      token: "Bearer synthetic-read",
+    })),
+  );
+  expect(calls).toEqual([
+    { query, limit: 2 },
+    { query, limit: 10 },
+    { query, limit: 10 },
+  ]);
+  await memory.close();
+});
 
 test("recall preserves ranked corrections after item sixteen and character four thousand", async () => {
   using source = setup();
@@ -720,7 +810,7 @@ test("foreign ownership in the last ranked item invalidates the entire recall", 
 test("recall pages fit the escaped Brain fence, recheck access and remain local to one dispatch", async () => {
   using source = setup();
   const text = '<"🌺\n'.repeat(12_000) + " final correction";
-  const { memory, calls, hooks } = recallFixture(source, [text, "later"]);
+  const { memory, calls, hooks, requests } = recallFixture(source, [text, "later"]);
   let active = true;
   const bound = memory.bind({ ...binding, isCurrent: () => active });
   const read = (continuation?: string, signal?: AbortSignal) =>
@@ -759,7 +849,11 @@ test("recall pages fit the escaped Brain fence, recheck access and remain local 
     if (!page.page?.more) break;
     expect(page.page.continuation).toBeString();
     const token = page.page.continuation;
+    const before = requests.length;
     const concurrent = await Promise.all([read(token), read(token)]);
+    expect(requests.slice(before)).toEqual([
+      { path: "/overseer/ext/overseer/v1/identity", token: "Bearer synthetic-read" },
+    ]);
     expect(concurrent.filter((result) => result.kind === "denied")).toHaveLength(1);
     const next = concurrent.find((result) => result.kind === "recall");
     if (next?.kind !== "recall") throw new Error("Missing continuation");
@@ -828,7 +922,7 @@ test("a proven recall byte overflow permits one smaller scoped read with explici
     { query, limit: expect.any(Number) },
   ]);
   expect((calls[1] as { limit: number }).limit).toBeLessThan(40);
-  expect(identities).toBe(2);
+  expect(identities).toBe(0);
   expect(result.kind).toBe("recall");
   if (result.kind !== "recall") throw new Error("No smaller recall");
   expect(result.value.page).toMatchObject({ partial: true, truncated: true, more: true });
@@ -846,14 +940,15 @@ test.each(["stop", "changed grant", "second overflow", "malformed", "HTTP", "adv
       if (failure === "HTTP") return new Response(null, { status: 413 });
       if (failure === "advertised size")
         return Response.json(response, { headers: { "content-length": String(3 * 1024 * 1024) } });
-      if (failure === "changed grant") hooks.bank = "other";
+      if (failure === "changed grant" && calls.length === 2)
+        return Response.json({ ...response, bank_id: "other" });
       if (failure === "stop") stop.abort();
       return new Response(new Uint8Array(2 * 1024 * 1024 + 1));
     };
     const result = await memory
       .bind(binding)
       .invoke("memory_recall", { query }, undefined, stop.signal);
-    expect(calls).toHaveLength(failure === "second overflow" ? 2 : 1);
+    expect(calls).toHaveLength(["second overflow", "changed grant"].includes(failure) ? 2 : 1);
     expect(result.kind).toBe(
       failure === "stop" ? "denied" : failure === "advertised size" ? "recall" : "unavailable",
     );
@@ -951,8 +1046,44 @@ test("verbatim provenance neither grants access nor consumes an embedded user ma
   await memory.close();
 });
 
+test("revoked companion access during recall clears both cached and in-flight cards", async () => {
+  using source = setup();
+  const pending = Promise.withResolvers<Response>();
+  const card = {
+    bank_id: bank,
+    observer: "kate",
+    subject: "bex",
+    entries: [{ text: "Synthetic profile", authority: "generated" }],
+  };
+  let refresh = 0;
+  const memory = configureHindsight(
+    source.ledger.database,
+    production,
+    fail,
+    "production",
+    async (url) => {
+      if (url.endsWith("/recall")) return new Response(null, { status: 401 });
+      return ++refresh === 1 ? Response.json(card) : pending.promise;
+    },
+  )!;
+  expect(await memory.ownerCard!.refresh()).toBe("fresh");
+  const late = memory.ownerCard!.refresh();
+  expect(await memory.recallBackground(query)).toEqual([]);
+  expect(memory.ownerCard!.current()).toEqual([]);
+  pending.resolve(Response.json(card));
+  expect(await late).toBe("cleared");
+  expect(memory.ownerCard!.current()).toEqual([]);
+  expect(source.ledger.database.query("SELECT 1 FROM hindsight_owner_card").get()).toBeNull();
+  await memory.close();
+});
+
 test("owner card stays scoped to the production reader, survives offline restarts and clears on revocation", async () => {
   using source = setup();
+  const db = source.ledger.database;
+  const changes = () => db.query("SELECT total_changes() AS n").get();
+  using queries = spyOn(db, "query");
+  const cacheQueries = () =>
+    queries.mock.calls.filter(([sql]) => sql.includes("hindsight_owner_card"));
   const entries = [{ text: "Builds telescopes", authority: "generated" as const }];
   const card = { bank_id: bank, observer: "kate", subject: "bex", entries };
   let reply: () => Response = () => Response.json(card);
@@ -964,40 +1095,47 @@ test("owner card stays scoped to the production reader, survives offline restart
       expect(new Headers(init.headers).get("authorization")).toBe(
         "Bearer " + env.OVERSEER_HINDSIGHT_PRODUCTION_COMPANION_TOKEN,
       );
-      if (url.endsWith("/identity"))
-        return Response.json({
-          peer_id: "kate",
-          bank_id: bank,
-          scope: "production",
-          role: "companion",
-          private_only: false,
-        });
       return reply();
     })!;
   const dev = configureHindsight(source.ledger.database, development, fail, "development")!;
   expect(dev.ownerCard).toBeUndefined();
   await dev.close();
   const first = connect();
-  await Promise.all([first.ownerCard!.refresh(), first.ownerCard!.refresh()]);
-  expect(first.ownerCard!.current()).toEqual(entries);
-  expect(requests).toEqual([
-    "/overseer/ext/overseer/v1/identity",
-    "/overseer/ext/overseer/v1/context/bex",
+  expect(cacheQueries()).toHaveLength(0);
+  expect(await Promise.all([first.ownerCard!.refresh(), first.ownerCard!.refresh()])).toEqual([
+    "fresh",
+    "fresh",
   ]);
+  expect(first.ownerCard!.current()).toEqual(entries);
+  expect(requests).toEqual(["/overseer/ext/overseer/v1/context/bex"]);
+  const saved = changes();
+  expect(await first.ownerCard!.refresh()).toBe("unchanged");
+  expect(cacheQueries()).toHaveLength(1);
+  expect(changes()).toEqual(saved);
   await first.close();
 
+  const warm = connect();
+  expect(await warm.ownerCard!.refresh()).toBe("unchanged");
+  expect(changes()).toEqual(saved);
+  expect(cacheQueries()).toHaveLength(2);
+  await warm.close();
+
+  reply = () => {
+    throw new Error("offline");
+  };
   const other = connect({
     ...production,
     OVERSEER_HINDSIGHT_PRODUCTION_COMPANION_TOKEN: "different",
   });
+  expect(await other.ownerCard!.refresh()).toBe("unavailable");
   expect(other.ownerCard!.current()).toEqual([]);
+  expect(cacheQueries()).toHaveLength(3);
   await other.close();
   const next = connect();
-  reply = () => {
-    throw new Error("offline");
-  };
-  await next.ownerCard!.refresh();
+  expect(await next.ownerCard!.refresh()).toBe("offline");
   expect(next.ownerCard!.current()).toEqual(entries);
+  expect(cacheQueries()).toHaveLength(4);
+  expect(changes()).toEqual(saved);
   for (const invalid of [
     { subject: "kate" },
     { observer: "luke" },
@@ -1008,14 +1146,20 @@ test("owner card stays scoped to the production reader, survives offline restart
     await next.ownerCard!.refresh();
     expect(next.ownerCard!.current()).toEqual(entries);
     reply = () => Response.json({ ...card, ...invalid });
-    await next.ownerCard!.refresh();
+    expect(await next.ownerCard!.refresh()).toBe("cleared");
     expect(next.ownerCard!.current()).toEqual([]);
   }
-  reply = () => Response.json(card);
-  await next.ownerCard!.refresh();
-  reply = () => new Response(null, { status: 403 });
-  await next.ownerCard!.refresh();
-  expect(next.ownerCard!.current()).toEqual([]);
+  for (const invalid of [
+    () => new Response("{"),
+    () => new Response(null, { status: 401 }),
+    () => new Response(null, { status: 403 }),
+  ]) {
+    reply = () => Response.json(card);
+    expect(await next.ownerCard!.refresh()).toBe("fresh");
+    reply = invalid;
+    expect(await next.ownerCard!.refresh()).toBe("cleared");
+    expect(next.ownerCard!.current()).toEqual([]);
+  }
   await next.close();
   const reopened = connect();
   expect(reopened.ownerCard!.current()).toEqual([]);

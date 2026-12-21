@@ -15,6 +15,7 @@
 		7D1A0000ABC0000000000510 /* VoicePeer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D1A0000ABC0000000000520 /* VoicePeer.swift */; };
 		7D1A0000ABC0000000000410 /* CallAudio.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D1A0000ABC0000000000420 /* CallAudio.swift */; };
 		7D1A0000ABC0000000000610 /* CallLocality.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D1A0000ABC0000000000620 /* CallLocality.swift */; };
+		7D1A0000ABC0000000007610 /* CallCalendar.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D1A0000ABC0000000007620 /* CallCalendar.swift */; };
 		7D1A0000ABC0000000000710 /* CameraPoseMath.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D1A0000ABC0000000000720 /* CameraPoseMath.swift */; };
 		7D1A0000ABC0000000000810 /* CameraFrameFilter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D1A0000ABC0000000000820 /* CameraFrameFilter.swift */; };
 		7D1A0000ABC0000000000910 /* LiveCameraOverlay.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D1A0000ABC0000000000920 /* LiveCameraOverlay.swift */; };
@@ -41,6 +42,7 @@
 		7D1A0000ABC0000000000520 /* VoicePeer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoicePeer.swift; sourceTree = "<group>"; };
 		7D1A0000ABC0000000000420 /* CallAudio.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CallAudio.swift; sourceTree = "<group>"; };
 		7D1A0000ABC0000000000620 /* CallLocality.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CallLocality.swift; sourceTree = "<group>"; };
+		7D1A0000ABC0000000007620 /* CallCalendar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CallCalendar.swift; sourceTree = "<group>"; };
 		7D1A0000ABC0000000000720 /* CameraPoseMath.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraPoseMath.swift; sourceTree = "<group>"; };
 		7D1A0000ABC0000000000820 /* CameraFrameFilter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraFrameFilter.swift; sourceTree = "<group>"; };
 		7D1A0000ABC0000000000920 /* LiveCameraOverlay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveCameraOverlay.swift; sourceTree = "<group>"; };
@@ -108,6 +110,7 @@
 				7D1A0000ABC0000000000520 /* VoicePeer.swift */,
 				7D1A0000ABC0000000000420 /* CallAudio.swift */,
 				7D1A0000ABC0000000000620 /* CallLocality.swift */,
+				7D1A0000ABC0000000007620 /* CallCalendar.swift */,
 				7D1A0000ABC0000000000720 /* CameraPoseMath.swift */,
 				7D1A0000ABC0000000000820 /* CameraFrameFilter.swift */,
 				7D1A0000ABC0000000000920 /* LiveCameraOverlay.swift */,
@@ -220,6 +223,7 @@
 				7D1A0000ABC0000000000510 /* VoicePeer.swift in Sources */,
 				7D1A0000ABC0000000000410 /* CallAudio.swift in Sources */,
 				7D1A0000ABC0000000000610 /* CallLocality.swift in Sources */,
+				7D1A0000ABC0000000007610 /* CallCalendar.swift in Sources */,
 				7D1A0000ABC0000000000710 /* CameraPoseMath.swift in Sources */,
 				7D1A0000ABC0000000000810 /* CameraFrameFilter.swift in Sources */,
 				7D1A0000ABC0000000000910 /* LiveCameraOverlay.swift in Sources */,
