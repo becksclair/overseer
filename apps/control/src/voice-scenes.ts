@@ -21,8 +21,8 @@ const offer = z.object({
 export const sceneHostTool = {
   name: "apparition_host",
   description:
-    "Show an existing Apparition scene on this caller’s phone or move that same panel aside without changing the scene. The caller alone controls dismissal. Get id and current revision from Apparition. A draw cannot prove visibility over a protected app. Never retry a failed write automatically.",
-  inputSchema: z.strictObject({ ...mutation, command: z.enum(["show", "move"]) }),
+    "Control the Apparition panel on this caller’s phone without changing the scene. show draws an existing scene, or redraws one that is no longer visible. move shifts the visible panel aside. leave closes it on the phone, and only the caller may ask for that: never use leave to tidy up, or because a scene went to another screen. Get id and current revision from Apparition. A draw cannot prove visibility over a protected app. Never retry a failed write automatically.",
+  inputSchema: z.strictObject({ ...mutation, command: z.enum(["show", "move", "leave"]) }),
   validateRawArguments: true,
 } as const;
 
@@ -58,162 +58,45 @@ type Event = z.infer<typeof assistantSceneRequest>["event"];
 type Scene = Extract<ApparitionState, { id: string }>;
 type Pool = Pick<PortableMcpPool, "callReadOnlyTool" | "callTool">;
 
-function words(text: string) {
-  return text
-    .toLowerCase()
-    .normalize("NFD")
-    .replace(/\p{M}/gu, "")
-    .replace(/[^a-z0-9]+/g, " ")
-    .trim();
-}
-
-function phoneCommand(text: string) {
-  const request = words(text)
-    .replace(/^(?:(?:kate|a ver|eh|si|por favor|please) )+/, "")
-    .replace(/ (?:a ver|por favor|porfa|please)$/, "");
-  if (
-    /^(?:y )?deja el movil (?:que|de|como) mando$|^keep (?:my|the) phone as (?:the )?(?:remote|controller)$/.test(
-      request,
-    )
-  )
-    return "keep";
-  const placement = request
-    .replace(/^(?:(?:espera|un momento|siguiente prueba) )+/, "")
-    .replace(
-      / (?:para (?:que (?:yo )?pueda )?(?:pulsar|tocar|ver)|so i can (?:still )?(?:tap|see|press)) .+$/,
-      "",
-    );
-  if (
-    /^(?:(?:mueve|aparta|desplaza) (?:las tarjetas|el panel|la ventana)|(?:mueve|aparta)las)(?: (?:a un lado|arriba|abajo))?$/.test(
-      placement,
-    ) ||
-    /^move (?:the (?:cards|panel)|them|those)(?: aside| out of the way| up| down)?$/.test(placement)
-  )
-    return "move";
-  const dismissal = request.replace(/ (?:en el movil|del movil|on (?:my|the) phone)$/, "");
-  if (
-    /^(?:(?:can|could|would) you (?:please )?)?(?:close|hide|dismiss) (?:them|the cards|the panel)$/.test(
-      dismissal,
-    ) ||
-    /^(?:cierra|oculta)(?:las| las tarjetas| el panel| la ventana)$/.test(dismissal) ||
-    /^(?:puedes|podrias) (?:cerrar|ocultar)(?:las| las tarjetas| el panel| la ventana)$/.test(
-      dismissal,
-    )
-  )
-    return "leave";
-  if (
-    /^(?:vuelve a (?:mostrar|ensenar)(?:la|las|lo| (?:las (?:tres )?tarjetas|el panel))|(?:muestra|ensena)me (?:de nuevo|otra vez) las (?:tres )?tarjetas)(?: en (?:este|el) movil)?$|^(?:show (?:it|them|the cards|the panel) again|bring (?:it|them|the cards|the panel) back)$/.test(
-      request,
-    )
-  )
-    return "show";
-}
-
-function allowsVoicePresentation(instruction: string, mode: unknown) {
-  if (mode !== "canvas") return mode === "overlay" || mode === undefined;
-  const clause = instruction
-    .split(/[,;.!?]/)
-    .map(words)
-    .findLast((part) => {
-      if (/\b(?:pantalla completa|full ?screen)\b/.test(part)) return true;
-      const overlay = /\b(?:overlay|superpuest[ao]|sobre el reloj|over the clock)\b/.exec(part);
-      return (
-        overlay &&
-        !/\b(?:not|no|sin|without|avoid|evita|don t)\b/.test(part.slice(0, overlay.index))
-      );
-    });
-  if (!clause || !/\b(?:pantalla completa|full ?screen)\b/.test(clause)) return false;
-  const before = clause.split(/\b(?:pantalla completa|full ?screen)\b/)[0]!;
-  return (
-    !/\b(?:no|sin|not|never|don t|without|avoid|evita|esta|estaba|is|was|overlay)\b/.test(before) &&
-    (/^(?:(?:mejor|ahora|si|please|en|a|in|go|make it) )*$/.test(before) ||
-      /\b(?:pon(?:las?|los?)?|muestra(?:las?|los?)?|ensena(?:las?|los?)?|quiero|show|put|display|share|use|switch)\b/.test(
-        before,
-      ))
-  );
-}
-
-function presentationRequest(text: string) {
-  const request = words(text)
-    .replace(
-      /^(?:(?:kate|a ver|si|vale|ok|ahora|please|por favor|yes|now|puedes|podrias|can you|could you) )+/,
-      "",
-    )
-    .replace(/ (?:now|ahora|please|por favor)$/, "");
-  const retry =
-    /^(?:retry|try (?:it )?again|vuelve a (?:intentarlo|probar)|intentalo (?:otra vez|de nuevo)|reintenta(?:lo)?)$/;
-  if (retry.test(request)) return "retry";
-  const screen = /\b(?:tele|televisor|television|tv|reloj|clock)\b/.exec(request);
-  const destination =
-    screen ??
-    /\b(?:sobre|encima de|over|on top of) (?:la |el |the )?(?:pelis?|peliculas?|movies?|films?|radio)\b/.exec(
-      request,
-    );
-  if (!destination) return;
-  const before = request.slice(0, destination.index).trim();
-  if (
-    /\b(?:no|not|never|don t|nunca|sin|without|about|informacion|information)\b/.test(before) ||
-    /\b(?:en|on) (?:el |mi |the |my )?(?:movil|telefono|phone)\b/.test(screen ? before : request) ||
-    /^(?:pon|put|show) (?:una? |la |the |a )?(?:peli|pelicula|movie|film|radio)\b/.test(before)
-  )
-    return;
-  if (
-    !screen &&
-    !/\b(?:\w+l[ao]s?|tarjetas?|opciones|panel|cards?|choices|them|these|those|it)\b/.test(before)
-  )
-    return;
-  if (
-    /^(?:quiero|quisiera|i want|i d like) (?:las? |estas? |esas? |the |those |these |my )?(?:tres |three )?(?:tarjetas?|opciones|panel|cards?|choices|them|these|those)\b/.test(
-      before,
-    )
-  )
-    return "share";
-  const verb =
-    /^(?:pon(?:las?|los?)?|poner(?:las?|los?)?|muestra(?:las?|los?)?|ensena(?:las?|los?)?|compart(?:e|ir)(?:las?|los?)?|manda(?:las?|los?)?|envia(?:las?|los?)?|vuelve a (?:poner|mostrar|enviar)(?:las?|los?)?|try (?:putting|showing|sending)|show|put|display|share|send)\b/;
-  if (verb.test(before) || retry.test(before.replace(/ (?:en|on) (?:la|el|the)(?: .+)?$/, "")))
-    return "share";
-}
-
 type PresentationGrant = {
   used: boolean;
   attemptedTarget?: string;
   replyTaskId?: string;
-  retryTarget?: string;
 };
 
+/**
+ * Bounds side effects, not meaning. The model decides whether the caller asked for a screen, which
+ * one and in what mode. The host allows one send per instruction, and on a phone one per caller turn.
+ */
 export function authorizeSceneTools(
   approve: PortableMcpCallAuthorization,
-  instruction: () => string | undefined,
   phone?: VoiceScenes,
   steer = () => 0,
   taskId?: string,
 ): PortableMcpCallAuthorization {
-  let turn = steer();
-  let grant = phone?.presentation;
-  let attempted = false;
+  let attemptedSteer: number | undefined;
   return async (call) => {
     if (call.plugin === target.plugin && call.server === target.server) {
       const { tool, arguments: args } = call;
       if (tool.name === "present") {
-        const currentTurn = steer();
-        const text = instruction() ?? "";
-        if (turn !== currentTurn) {
-          turn = currentTurn;
-          grant = phone?.presentation;
-          if (phone ? grant && !grant.used : presentationRequest(text)) attempted = false;
-        }
-        const ticket = grant;
+        const turn = steer();
+        const ticket = phone?.presentation;
+        const request = taskId === undefined ? undefined : `${taskId}:${turn}`;
         const blocked = () =>
-          attempted || ticket?.used || ticket !== phone?.presentation || currentTurn !== steer();
-        if (ticket?.retryTarget && args.target !== ticket.retryTarget) return false;
-        if (!allowsVoicePresentation(text, args.mode) || blocked()) return false;
+          attemptedSteer === turn ||
+          steer() !== turn ||
+          ticket?.used ||
+          ticket !== phone?.presentation ||
+          phone?.presented(request);
+        if (blocked()) return false;
         if (!(await approve(call)) || call.signal?.aborted || blocked()) return false;
         // Consume before the MCP write, including when its response is a rejection.
-        attempted = true;
+        attemptedSteer = turn;
         if (ticket) {
           ticket.used = true;
           ticket.replyTaskId = taskId;
           if (typeof args.target === "string") ticket.attemptedTarget = args.target;
+          phone?.recordPresentation(request);
         }
         return true;
       }
@@ -232,11 +115,20 @@ export function authorizeSceneTools(
 export class VoiceScenes {
   private scene?: Scene;
   private generation = 0;
-  private mapMentioned = false;
   private grant: PresentationGrant = { used: true };
+  /** The latest request that sent a scene. A later turn alone never lets it send again. */
+  private presentedRequest?: string;
 
   get presentation() {
     return this.grant;
+  }
+
+  presented(request: string | undefined) {
+    return request !== undefined && request === this.presentedRequest;
+  }
+
+  recordPresentation(request: string | undefined) {
+    this.presentedRequest = request;
   }
 
   private lastDraw?: { id: string; revision: number };
@@ -350,7 +242,6 @@ export class VoiceScenes {
     this.lastPhonePoll = undefined;
     this.surfaceId = undefined;
     this.grant = { used: true };
-    this.mapMentioned = false;
   }
 
   controls(id: unknown) {
@@ -372,49 +263,13 @@ export class VoiceScenes {
     return text;
   }
 
-  routePhone(text: string): Promise<string> | undefined {
-    if (!this.current()) return;
-    if (this.phoneActive() && /\b(?:maps?|mapas?)\b/.test(words(text))) this.mapMentioned = true;
-    const request = presentationRequest(text);
-    const previousTarget = this.grant.attemptedTarget;
-    this.grant = {
-      used: !request || (request === "retry" && !previousTarget),
-      retryTarget: request === "retry" ? previousTarget : undefined,
-    };
-    if (!this.lastDraw) return;
-    const command = phoneCommand(text);
-    if (!command) return;
-    if (!this.phoneActive())
-      return Promise.resolve(
-        "Phone surface lost. Ask the caller to use the assistant gesture again and ask to show the cards again in this call.",
-      );
-    const visible = this.visible();
-    if (command === "keep")
-      return Promise.resolve(
-        visible ? "Kept the phone controller open." : "Phone controller unconfirmed.",
-      );
-    if (command === "show") {
-      const saved = this.scene?.id === this.lastDraw.id ? this.scene : this.lastDraw;
-      return this.control(
-        { command, id: saved.id, revision: saved.revision },
-        this.current,
-        undefined,
-        { restore: true },
-      ).catch(() => "Could not restore the phone view. Do not retry.");
-    }
-    if (
-      !visible ||
-      visible.id !== this.lastDraw.id ||
-      (this.spoken.length && (this.spoken.length !== 1 || this.spoken[0]?.id !== visible.id))
-    )
-      return Promise.resolve("No matching phone view. Do not retry.");
-    return this.control({ command, id: visible.id, revision: visible.revision }, this.current);
+  /** A new caller turn may send a scene to a screen once. Its meaning is left to the model. */
+  callerTurn() {
+    if (this.current()) this.grant = { used: false };
   }
 
-  private mapContext() {
-    return this.mapMentioned
-      ? "The caller mentioned a map in this invocation. Cards OVER a map use the Android overlay. The underlying map and Directions (Cómo llegar) belong to the other app. An overlay needs no map widget, directions action or link. Do not report a missing map feature for placement. Distinguish an explicit request for a map inside the cards, pins or navigation. The foreground app, visibility and clearance are unknown. "
-      : "";
+  private overlayContext() {
+    return "Cards on this phone are an Android overlay. The app underneath, such as a map, and its own controls belong to that app. Placing cards over it needs no map widget, directions action or link, so do not report one as missing. A map, pins or navigation inside the cards is a different request. The foreground app, visibility and clearance are unknown. ";
   }
 
   phoneReplyContext(taskId: string) {
@@ -423,18 +278,27 @@ export class VoiceScenes {
       return " Report only the TV send or rejection and the confirmed phone selection. A TV presentation does not detach the phone controller. There is no evidence of TV visibility or playback. Do not offer fullscreen, playback changes or other workarounds. Wait for an explicit new request.";
     return (
       " Use only the exact card names reported by the phone. A phone draw does not verify the app underneath or whether the panel is visible. Do not invent actions, addresses or distances. " +
-      this.mapContext()
+      this.overlayContext()
     );
   }
 
   context() {
     if (!this.current()) return;
     const current = this.freshLayouts();
-    const route = this.phoneActive()
+    const { lastDraw } = this;
+    const active = this.phoneActive();
+    const restore =
+      lastDraw && !current.some((layout) => layout.id === lastDraw.id)
+        ? active
+          ? `The last scene drawn on this phone in this call was ${JSON.stringify(lastDraw)}. It is not confirmed on the phone now. If the caller wants it back, get its current revision and use show. `
+          : "The phone surface is no longer connected. If the caller wants the cards on the phone, ask them to use the assistant gesture again and then ask for the cards in this call. "
+        : "";
+    const route = active
       ? "The caller is using the Android assistant over another app. " +
-        this.mapContext() +
-        "For an explicit visual request you must call apparition_host with show, the scene UUID and current revision after creation. Give the caller the actual card titles in plain text. Chat markers cannot display anything here. For a request to move aside use apparition_host with move. Report only acknowledged results. Present to TV once per request. A rejection is final until the caller explicitly retries. Report the reason briefly, without offering playback or mode changes. Sharing the same scene keeps the phone as controller in either mode. "
-      : "";
+        this.overlayContext() +
+        "For an explicit visual request you must call apparition_host with show, the scene UUID and current revision after creation. Give the caller the actual card titles in plain text. Chat markers cannot display anything here. For a request to move the phone panel aside use apparition_host with move, and use leave only when the caller asks to close it. If they ask to keep the phone as the controller, leave it open. Report only acknowledged results. Present to TV only when the caller asks for that screen, once per request, on the screen they named. Use overlay unless they asked for full screen. A rejection is final until the caller explicitly retries. Report the reason briefly, without offering playback or mode changes. Sharing the same scene keeps the phone as controller in either mode. " +
+        restore
+      : restore;
     if (!current.length && !this.spoken.length) return route || undefined;
     return (
       route +
@@ -466,21 +330,31 @@ export class VoiceScenes {
     args: { id: string; revision: number; command: "show" | "move" | "leave" },
     valid: () => boolean,
     signal?: AbortSignal,
-    { restore, taskId }: { restore?: boolean; taskId?: string } = {},
+    { taskId }: { taskId?: string } = {},
   ) {
     if (!valid() || !this.current() || this.drawing || this.command) return "Host unavailable";
     if (taskId && !this.grant.attemptedTarget) this.grant.replyTaskId = taskId;
     const invocation = this.surfaceSignal;
-    const redraw = restore && !!this.scene;
-    if (args.command === "show" && !redraw) {
-      if (this.scene && (this.scene.id !== args.id || this.visible()))
-        return "A phone scene is already open. Keep it open.";
+    const show = args.command === "show";
+    const visible = this.visible();
+    if (show && this.scene && (this.scene.id !== args.id || visible))
+      return "A phone scene is already open. Keep it open.";
+    // The phone still holds this revision but no longer draws it, so ask for a new draw.
+    const redraw = show && this.scene?.revision === args.revision;
+    if (
+      !show &&
+      this.lastDraw &&
+      (visible?.id !== args.id ||
+        (this.spoken.length && (this.spoken.length !== 1 || this.spoken[0]?.id !== args.id)))
+    )
+      return "No matching phone view. Do not retry.";
+    if (show && !redraw) {
       const state = await this.read({ id: args.id }, signal);
       if (
         !valid() ||
         invocation.aborted ||
         !("scene" in state) ||
-        (restore ? state.revision < args.revision : state.revision !== args.revision) ||
+        state.revision !== args.revision ||
         this.drawing ||
         (this.scene && this.scene.id !== args.id)
       )
@@ -519,8 +393,7 @@ export class VoiceScenes {
     if (invocation.aborted && args.command !== "leave")
       return "No fresh host acknowledgment. Do not claim success.";
     if (!drawn || !valid() || !this.current()) {
-      if (args.command === "show" && !redraw && !this.visible() && !invocation.aborted)
-        this.scene = undefined;
+      if (show && !redraw && !this.visible() && !invocation.aborted) this.scene = undefined;
       return "No fresh host acknowledgment. Do not claim success.";
     }
     return args.command === "leave"
@@ -528,7 +401,7 @@ export class VoiceScenes {
       : args.command === "move"
         ? "Phone reported a draw at changed bounds. Visibility over other apps is unknown."
         : "Phone reported a draw of the Android overlay. Visibility over other apps is unknown. " +
-          this.mapContext();
+          this.overlayContext();
   }
 
   async receive(

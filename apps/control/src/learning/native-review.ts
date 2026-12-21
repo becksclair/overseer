@@ -5,16 +5,15 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { type BrainEvidence, findBrainEvidence } from "./brain-evidence.ts";
 import { markReviewed, openHistory, recoverSkillWrites, writeLearnedSkill } from "./history.ts";
-import { listArchivedSkills } from "./maintenance.ts";
+import { listArchivedSkillContents } from "./maintenance.ts";
 import {
   checkSkillProtection,
   DISCOVERY_SKILL_MAX_BYTES,
   ensureProjectSubdirectory,
   LEARNED_AUTHOR,
-  listSkills,
+  listSkillContents,
   parseSkillFrontmatter,
   readSkill,
-  type SkillSummary,
   SkillWriteError,
 } from "./skill.ts";
 
@@ -31,8 +30,6 @@ export type BrainReviewTrigger = z.infer<typeof triggerSchema>;
 export type BrainReviewResult = {
   status: "no-eligible" | "unchanged" | "saved" | "updated" | "invalidated" | "failed";
 };
-
-export { isLearnThatRequest } from "./brain-evidence.ts";
 
 export const TRIAGE_DEADLINE_MS = 60_000;
 export type TriageVerdict = "review" | "routine" | "uncertain";
@@ -119,43 +116,41 @@ const checks = {
   get_current_model: {
     slug: "current-model",
     subject: "the requested model and effort",
-    match: /\b(?:(?:current|requested|brain) model|model (?:and )?effort)\b/,
     step: "Use `get_current_model` for the model and effort requested for this turn. Leave the actual serving model unknown.",
   },
   get_session_voice: {
     slug: "session-voice",
     subject: "the saved session voice",
-    match: /\b(?:session voice|saved voice|voice (?:for (?:the |this )?)?session)\b/,
     step: "Use `get_session_voice` for the saved provider and voice. A saved setting does not establish a live call.",
   },
   get_daemon_health: {
     slug: "daemon-health",
     subject: "daemon health",
-    match: /\bdaemon health\b/,
     step: "Use `get_daemon_health` for local health. Report operator availability only when returned.",
   },
-} satisfies Record<Tool, { slug: string; subject: string; match: RegExp; step: string }>;
+} satisfies Record<Tool, { slug: string; subject: string; step: string }>;
+const tools = Object.keys(checks) as Tool[];
 
-function match(skill: SkillSummary, wanted: Tool[]) {
-  const words = skill.description.toLowerCase().replace(/[-_\s]+/g, " ");
-  if (!wanted.every((tool) => checks[tool].match.test(words))) return;
-  // A procedure for changing a setting can mention exactly the same subjects.
-  if (
-    !/\b(check|identify|inspect|read|report|look up|show|find|verify|asked about|get)\b/.test(words)
-  )
-    return;
-  const subjects = Object.values(checks).filter((check) => check.match.test(words));
-  return subjects.length === wanted.length ? "exact" : "broader";
+/** The read tools a procedure names by identifier. Its prose is never interpreted. */
+const references = (content: string) =>
+  new Set(
+    tools.filter((tool) => new RegExp(`(?<![A-Za-z0-9_])${tool}(?![A-Za-z0-9_])`).test(content)),
+  );
+
+function match(content: string, wanted: Tool[]) {
+  const named = references(content);
+  if (!wanted.every((tool) => named.has(tool))) return;
+  return named.size === wanted.length ? "exact" : "broader";
 }
 
 async function proposal(workspace: string, proof: BrainEvidence, explicit: boolean) {
   const wanted = proof.requestedTools;
   if (!explicit && !proof.recovered && wanted.length === 1) return null;
   const canonical = "check-" + wanted.map((tool) => checks[tool].slug).join("-and-");
-  const catalog = await listSkills(workspace, { localOnly: true });
-  const matches = catalog.filter((skill) => match(skill, wanted));
+  const catalog = await listSkillContents(workspace, { localOnly: true });
+  const matches = catalog.filter((skill) => match(skill.content, wanted));
   const learned = matches.filter((skill) => skill.learned && skill.name !== "kate-learn");
-  const exact = learned.filter((skill) => match(skill, wanted) === "exact");
+  const exact = learned.filter((skill) => match(skill.content, wanted) === "exact");
   const closest = exact.length ? exact : learned;
   // Do not guess between equally close alternatives or recreate an archived procedure.
   const target =
@@ -165,8 +160,8 @@ async function proposal(workspace: string, proof: BrainEvidence, explicit: boole
   if (!target && (matches.length || catalog.some((skill) => skill.name === name))) return null;
   if (
     !target &&
-    (await listArchivedSkills(workspace)).some(
-      (skill) => skill.name === name || match(skill, wanted),
+    (await listArchivedSkillContents(workspace)).some(
+      (skill) => skill.name === name || match(skill.content, wanted),
     )
   )
     return null;
@@ -250,7 +245,7 @@ export async function reviewBrainTask(
     await recoverSkillWrites(history);
     const proof = history.transaction(() => select(history, trigger))();
     if (!proof) {
-      // Auto-review can finish before the owner says "learn that". Check the very same
+      // Auto-review can finish before the owner asks to learn. Check the very same
       // eligible source, including its current owner and generation, without replaying it.
       if (
         trigger.kind === "explicit" &&

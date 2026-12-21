@@ -1748,7 +1748,7 @@ describe("Android assist screen offer", () => {
     async (question) => {
       const capture = androidScreenOffer();
       const { gateway, socket, visualQuestions } = await setupCall({
-        classify: async () => "unsure",
+        classify: async () => "visual",
       });
       try {
         gateway.offerAndroidScreen("sess-vis", "live_vis_1", capture);
@@ -1772,7 +1772,7 @@ describe("Android assist screen offer", () => {
       }
     },
   );
-  test.each(["visual", "unsure"] as const)(
+  test.each(["visual"] as const)(
     "a deictic first question uses only the offered screen on %s",
     async (intent) => {
       const capture = androidScreenOffer();
@@ -1806,31 +1806,33 @@ describe("Android assist screen offer", () => {
     },
   );
 
-  test.each(["delegate", "unsure"] as const)(
-    "an unrelated music request consumes the offer unread on %s",
-    async (intent) => {
-      const capture = androidScreenOffer();
-      const { gateway, socket, functionCalls, visualQuestions } = await setupCall({
-        canInspectScreen: () => false,
-        classify: async () => intent,
+  // Only the judge's verdict reads the screen. Words that point at it are not enough.
+  test.each([
+    ["delegate", "Play music"],
+    ["unsure", "Play music"],
+    ["unsure", "What does this mean?"],
+  ] as const)("a request judged %s consumes the offer unread: %s", async (intent, text) => {
+    const capture = androidScreenOffer();
+    const { gateway, socket, functionCalls, visualQuestions } = await setupCall({
+      canInspectScreen: () => false,
+      classify: async () => intent,
+    });
+    try {
+      gateway.offerAndroidScreen("sess-vis", "live_vis_1", capture);
+      speakWithDelegation(socket, text, "music1");
+      await Bun.sleep(70);
+      expect(visualQuestions).toHaveLength(0);
+      expect(capture.signal.aborted).toBeTrue();
+      expect(capture.reads).toBe(0);
+      expect(functionCalls).toHaveLength(1);
+      expect(functionCalls[0]).toMatchObject({
+        name: "delegate_to_operator",
+        instruction: text,
       });
-      try {
-        gateway.offerAndroidScreen("sess-vis", "live_vis_1", capture);
-        speakWithDelegation(socket, "Play music", "music1");
-        await Bun.sleep(70);
-        expect(visualQuestions).toHaveLength(0);
-        expect(capture.signal.aborted).toBeTrue();
-        expect(capture.reads).toBe(0);
-        expect(functionCalls).toHaveLength(1);
-        expect(functionCalls[0]).toMatchObject({
-          name: "delegate_to_operator",
-          instruction: "Play music",
-        });
-      } finally {
-        gateway.closeAll();
-      }
-    },
-  );
+    } finally {
+      gateway.closeAll();
+    }
+  });
 
   test("clearing during classification never reads the replacement or delegates the first question", async () => {
     const first = androidScreenOffer();
@@ -2600,9 +2602,11 @@ describe("OpenAiLiveGateway with the camera on", () => {
 
   test("silent visual delegation guard does not hijack spoken hangup, armed capture, or in-flight visual lookback while camera is on", async () => {
     const silentCalls: string[] = [];
+    // The judge hears the hangup first; every later turn is visual.
+    let judged = 0;
     const { gateway, socket, visualQuestions } = await setupCall({
       cameraOn: () => true,
-      classify: async () => "visual",
+      classify: async () => (judged++ === 0 ? "hangup" : "visual"),
       judgeBackground: async () => false,
       onSilentVisualDelegation: async ({ delegationId }) => {
         silentCalls.push(delegationId);
@@ -2617,7 +2621,7 @@ describe("OpenAiLiveGateway with the camera on", () => {
       },
     });
 
-    // 1) Spoken hangup while camera is on: late delegation concludes with endingCallNote.
+    // 1) A hangup verdict while the camera is on: late delegation concludes with endingCallNote.
     const hangupSentBefore = socket.sent.length;
     askAloud(socket, "Hang up.");
     await Bun.sleep(45);

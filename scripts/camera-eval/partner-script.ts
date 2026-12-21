@@ -14,7 +14,12 @@
  */
 import type { ClipQuestion } from "../../packages/camera-vision/src/questions.ts";
 import { endsSentence, type PartnerSpeech } from "../desktop-partner-cues.ts";
-import { asks, matchQuestion, points } from "./question-match.ts";
+import {
+  assessmentForm,
+  readAssessment,
+  type AssessmentForm,
+  type CheckStatus,
+} from "../transcript-assessment.ts";
 
 export type ScriptQuestion = Pick<ClipQuestion, "id" | "text" | "askWindow">;
 export type ClipWindow = ScriptQuestion["askWindow"];
@@ -65,12 +70,12 @@ export type CueReceipt = {
   text: string;
   window: ClipWindow;
   /**
-   * `asked`: a question heard with its interrogative and every important word. `spoken`: the
-   * caller talked after a small-talk direction. `ambiguous`: something was said that may or may
-   * not be the question. `missed`: the window closed without it. `waiting` and `prompted` are only
-   * seen while the script is running.
+   * `spoken`: the caller began a sentence after the cue, inside its window, so it is filed under
+   * the cue by timing alone. Whether that sentence was the question is for an independent assessor
+   * (`cueAssessment`). `missed`: the window closed with nothing said. `waiting` and `prompted` are
+   * only seen while the script is running.
    */
-  status: "waiting" | "prompted" | "asked" | "spoken" | "ambiguous" | "missed";
+  status: "waiting" | "prompted" | "spoken" | "missed";
   /** Why it is missed. */
   reason?: "never-prompted" | "not-said" | "call-ended";
   promptedAtMs: number[];
@@ -78,16 +83,12 @@ export type CueReceipt = {
   lastWordAtMs: number | null;
   /** The words heard for it, which may paraphrase the question. */
   heard: string;
-  /** Every important word of the question was heard. */
-  complete: boolean;
-  /** The question heard again after it was settled, or after its window had closed. */
-  heardAgain: Heard[];
 };
 
 export type ScriptReceipts = {
   cues: CueReceipt[];
-  /** What the caller said that no cue asked for. `matches` names a question it sounded like. */
-  unprompted: Array<Heard & { matches?: string }>;
+  /** What the caller said outside any cue. */
+  unprompted: Heard[];
   finished: boolean;
 };
 
@@ -147,8 +148,6 @@ export function partnerScript(
     firstWordAtMs: null,
     lastWordAtMs: null,
     heard: "",
-    complete: false,
-    heardAgain: [],
   });
   const cues = [
     ...script.questions.map((q) => receipt("question", q.id, q.text, q.askWindow)),
@@ -158,38 +157,32 @@ export function partnerScript(
 
   const sentences: Sentence[] = [];
   let outstanding: CueReceipt | undefined;
-  /** What may or may not have been the outstanding question, and the sentences it covers. */
-  let candidate: { heard: Heard; from: Sentence[] } | undefined;
   let lastSpeechAt = Number.NEGATIVE_INFINITY;
   /** The earliest the next cue may go out. */
   let freeAt = Number.NEGATIVE_INFINITY;
 
   const open = () => sentences.at(-1)?.closed === false && sentences.at(-1);
 
-  const fullMatch = (text: string) =>
-    cues.find((cue) => cue.type === "question" && matchQuestion(cue.text, text) === "full");
-
-  const attach = (cue: CueReceipt, said: Heard, status: CueReceipt["status"]) => {
-    cue.status = status;
+  const attach = (cue: CueReceipt, said: Heard) => {
+    cue.status = "spoken";
     cue.firstWordAtMs = said.firstWordAtMs;
     cue.lastWordAtMs = said.lastWordAtMs;
     cue.heard = said.text.trim();
-    cue.complete = status === "asked";
   };
 
-  /** Files the words of the sentence being spoken under the cue they answer, if any. */
+  /**
+   * Files the sentence being spoken under the outstanding cue by timing alone: the first sentence
+   * begun after the cue and inside its window. What it says is never read here.
+   */
   const judge = (said: Sentence) => {
-    const previous = sentences.at(-2);
     const owner = said.owner;
     if (owner) {
-      if (owner.status === "asked" || owner.status === "spoken") {
-        owner.lastWordAtMs = said.lastWordAtMs;
-        owner.heard = said.text.trim();
-        freeAt = Math.max(
-          freeAt,
-          said.lastWordAtMs + (owner.type === "chat" ? times.chatMs : times.answerMs),
-        );
-      }
+      owner.lastWordAtMs = said.lastWordAtMs;
+      owner.heard = said.text.trim();
+      freeAt = Math.max(
+        freeAt,
+        said.lastWordAtMs + (owner.type === "chat" ? times.chatMs : times.answerMs),
+      );
       return;
     }
     const cue = outstanding;
@@ -199,54 +192,10 @@ export function partnerScript(
       return;
     }
     if (cue && said.firstWordAtMs >= cue.promptedAtMs[0]!) {
-      if (cue.type === "chat") {
-        said.owner = cue;
-        attach(cue, said, "spoken");
-        outstanding = undefined;
-        freeAt = said.lastWordAtMs + times.chatMs;
-        return;
-      }
-      const match = matchQuestion(cue.text, said.text);
-      if (match === "full") {
-        said.owner = cue;
-        attach(cue, said, "asked");
-        outstanding = candidate = undefined;
-        freeAt = said.lastWordAtMs + times.answerMs;
-        return;
-      }
-      if (fullMatch(said.text)) return;
-      // "That pasta smells good. Where did it go?" names the object in the sentence before.
-      const before =
-        previous && !previous.owner && asks(said.text) && points(said.text) ? previous : undefined;
-      const pair = before && `${before.text.trim()} ${said.text.trim()}`;
-      if (before && pair && matchQuestion(cue.text, pair) === "full")
-        candidate = {
-          heard: { ...said, firstWordAtMs: before.firstWordAtMs, text: pair },
-          from: [before, said],
-        };
-      else if (match === "partial") candidate = { heard: said, from: [said] };
-    }
-  };
-
-  /** A finished sentence with no cue: an early or repeated question, or plain talk. */
-  const file = (said: Sentence) => {
-    const known = said.owner ? undefined : fullMatch(said.text);
-    if (!known || known === outstanding) return;
-    const heard = {
-      firstWordAtMs: said.firstWordAtMs,
-      lastWordAtMs: said.lastWordAtMs,
-      text: said.text.trim(),
-    };
-    const inWindow =
-      said.firstWordAtMs >= known.window.fromMs && said.firstWordAtMs <= known.window.toMs;
-    if (known.status === "waiting" && inWindow) {
-      said.owner = known;
-      attach(known, said, "asked");
-      freeAt = said.lastWordAtMs + times.answerMs;
-    } else if (known.status !== "waiting") {
-      said.owner = known;
-      known.heardAgain.push(heard);
-      freeAt = Math.max(freeAt, said.lastWordAtMs + times.answerMs);
+      said.owner = cue;
+      attach(cue, said);
+      outstanding = undefined;
+      freeAt = said.lastWordAtMs + (cue.type === "chat" ? times.chatMs : times.answerMs);
     }
   };
 
@@ -254,7 +203,6 @@ export function partnerScript(
     const said = open();
     if (!said) return;
     said.closed = true;
-    file(said);
   };
 
   const hear = (piece: PartnerSpeech) => {
@@ -281,14 +229,10 @@ export function partnerScript(
     cue.reason = reason;
   };
 
-  /** Ends the outstanding cue without a full match. */
+  /** Ends the outstanding cue with nothing said for it. */
   const giveUp = (cue: CueReceipt, nowMs: number, reason: "not-said" | "call-ended") => {
-    if (candidate) {
-      for (const said of candidate.from) said.owner = cue;
-      attach(cue, candidate.heard, "ambiguous");
-      freeAt = candidate.heard.lastWordAtMs + times.answerMs;
-    } else miss(cue, reason);
-    outstanding = candidate = undefined;
+    miss(cue, reason);
+    outstanding = undefined;
     freeAt = Math.max(freeAt, nowMs);
   };
 
@@ -307,9 +251,7 @@ export function partnerScript(
     }
     const quiet = nowMs - Math.max(cue.promptedAtMs.at(-1)!, lastSpeechAt);
     if (quiet < times.repeatMs) return undefined;
-    // Something that may have been the question was said, so asking for it again could double it.
-    if (candidate) giveUp(cue, nowMs, "not-said");
-    else if (cue.promptedAtMs.length === 1 && nowMs + times.leadMs <= cue.window.toMs)
+    if (cue.promptedAtMs.length === 1 && nowMs + times.leadMs <= cue.window.toMs)
       return prompt(cue, nowMs);
     return undefined;
   };
@@ -376,20 +318,66 @@ export function partnerScript(
         cues,
         unprompted: sentences
           .filter((said) => !said.owner)
-          .map(({ firstWordAtMs, lastWordAtMs, text }) => {
-            const like = cues.find(
-              (cue) => cue.type === "question" && matchQuestion(cue.text, text) !== "none",
-            );
-            const heard: ScriptReceipts["unprompted"][number] = {
-              firstWordAtMs,
-              lastWordAtMs,
-              text: text.trim(),
-            };
-            if (like) heard.matches = like.id;
-            return heard;
-          }),
+          .map(({ firstWordAtMs, lastWordAtMs, text }) => ({
+            firstWordAtMs,
+            lastWordAtMs,
+            text: text.trim(),
+          })),
         finished: finished(),
       });
     },
+  };
+}
+
+export type CueVerdict = { id: string; status: CheckStatus; detail: string };
+
+/**
+ * Asks an independent assessor, for each question cue the caller spoke after, whether those words
+ * were that question in any phrasing. Until the form is filled, every cue is unverified; a cue
+ * nobody spoke for is missing, never asked.
+ */
+export function cueAssessment(
+  receipts: ScriptReceipts,
+  assessment?: unknown,
+): { form: AssessmentForm; verdicts: CueVerdict[] } {
+  const spoken = receipts.cues.filter((cue) => cue.type === "question" && cue.status === "spoken");
+  const lines = [
+    ...spoken.map((cue) => ({ atMs: cue.firstWordAtMs!, text: cue.heard, cue })),
+    ...receipts.unprompted.map((heard) => ({
+      atMs: heard.firstWordAtMs,
+      text: heard.text,
+      cue: undefined,
+    })),
+  ].toSorted((a, b) => a.atMs - b.atMs);
+  const questions = spoken.map((cue) => {
+    const line = lines.findIndex((entry) => entry.cue === cue) + 1;
+    return {
+      id: `asked_${cue.id}`,
+      question: `Was line ${line} the caller asking this question, in any words: "${cue.text}"?`,
+      expect: "yes" as const,
+    };
+  });
+  const input = {
+    situation:
+      "A caller on a voice call with Kate was told, line by line, which questions to ask about a video Kate could see. Each line is a sentence the caller said; line numbers count from 1.",
+    transcript: lines.map((entry, index) => ({
+      index: index + 1,
+      atMs: entry.atMs,
+      speaker: "Caller",
+      text: entry.text,
+    })),
+    questions,
+  };
+  const read = readAssessment(assessment, input);
+  return {
+    form: assessmentForm(input),
+    verdicts: receipts.cues
+      .filter((cue) => cue.type === "question")
+      .map((cue): CueVerdict => {
+        if (cue.status !== "spoken")
+          return { id: cue.id, status: "fail", detail: `Not asked (${cue.reason ?? cue.status})` };
+        const { status, detail } = read(questions[spoken.indexOf(cue)]!);
+        return { id: cue.id, status, detail };
+      }),
   };
 }

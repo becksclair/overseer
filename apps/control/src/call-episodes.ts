@@ -81,139 +81,6 @@ const PHONE_FENCE_RE = new RegExp(
   "u",
 );
 
-const OPEN_LOOP_RE =
-  /\b(?:later|tomorrow|tonight|next week|still need to|need to|have to|haven't decided|not sure whether|decide whether|remind me|follow up|circle back|check back|before I|don't let me forget|we should|let's look at|pending|waiting on|pendiente|mañana|esta noche|semana que viene|próximo finde|el finde|falta por|hay que|tenemos que|no hemos decidido|decidir si|recuérdame|no me dejes olvidar|esperando a|esperando por|quedamos en|mirar luego|a medias|colgado|sin cerrar|revisar luego)\b/iu;
-
-const STOP_WORDS = new Set([
-  "about",
-  "actually",
-  "after",
-  "again",
-  "already",
-  "also",
-  "always",
-  "anything",
-  "around",
-  "back",
-  "been",
-  "before",
-  "being",
-  "better",
-  "check",
-  "could",
-  "doing",
-  "going",
-  "gonna",
-  "great",
-  "have",
-  "here",
-  "just",
-  "keep",
-  "kind",
-  "know",
-  "like",
-  "little",
-  "make",
-  "maybe",
-  "more",
-  "need",
-  "okay",
-  "pretty",
-  "quick",
-  "really",
-  "right",
-  "should",
-  "some",
-  "something",
-  "sound",
-  "sounds",
-  "still",
-  "stuff",
-  "super",
-  "sure",
-  "talk",
-  "that",
-  "them",
-  "then",
-  "there",
-  "they",
-  "thing",
-  "things",
-  "think",
-  "this",
-  "time",
-  "today",
-  "wanna",
-  "want",
-  "were",
-  "what",
-  "when",
-  "where",
-  "which",
-  "with",
-  "worry",
-  "would",
-  "yeah",
-  "your",
-  "ahora",
-  "algo",
-  "anoche",
-  "antes",
-  "aquí",
-  "aqui",
-  "bueno",
-  "claro",
-  "como",
-  "cosa",
-  "cosas",
-  "creo",
-  "cuando",
-  "después",
-  "despues",
-  "donde",
-  "entonces",
-  "entre",
-  "estaba",
-  "estamos",
-  "estas",
-  "estás",
-  "este",
-  "esto",
-  "estoy",
-  "finde",
-  "hacer",
-  "igual",
-  "luego",
-  "mañana",
-  "mira",
-  "mucho",
-  "nada",
-  "noche",
-  "para",
-  "pero",
-  "poco",
-  "porque",
-  "puede",
-  "puedo",
-  "pues",
-  "quiero",
-  "sabes",
-  "semana",
-  "sobre",
-  "solo",
-  "también",
-  "tambien",
-  "tarde",
-  "tema",
-  "tengo",
-  "tiene",
-  "tienes",
-  "todo",
-  "todos",
-  "vale",
-  "vamos",
-]);
-
 function cleanLine(value: string, maxChars: number): string {
   const flat = value
     .replaceAll(/\[[^\]]{1,24}\]/gu, " ")
@@ -253,31 +120,6 @@ function sanitizeEpisodeTasks(
   return clean;
 }
 
-function extractTopics(
-  turns: readonly CallEpisodeTurnInput[],
-  tasks: readonly CallEpisodeTaskInput[],
-): string[] {
-  const counts = new Map<string, number>();
-  const bump = (raw: string, weight: number) => {
-    for (const token of raw.matchAll(/\p{L}[\p{L}\p{N}_/-]{3,28}/gu)) {
-      const word = token[0]!;
-      const key = word.toLowerCase();
-      if (STOP_WORDS.has(key)) continue;
-      counts.set(key, (counts.get(key) ?? 0) + weight);
-    }
-  };
-  for (const task of tasks) {
-    if (task.title) bump(task.title, 3);
-  }
-  for (const turn of turns) {
-    bump(turn.text, turn.role === "user" ? 2 : 1);
-  }
-  return [...counts.entries()]
-    .toSorted((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-    .slice(0, CALL_EPISODE_MAX_TOPICS)
-    .map(([word]) => word.slice(0, CALL_EPISODE_MAX_TOPIC_CHARS));
-}
-
 function formatTaskStatusLabel(status: string, locale: VoiceLocale): string {
   if (locale === "es-ES") {
     switch (status) {
@@ -298,8 +140,8 @@ function formatTaskStatusLabel(status: string, locale: VoiceLocale): string {
   return status.replaceAll("_", " ");
 }
 
-function extractDeterministicOpenLoops(
-  turns: readonly CallEpisodeTurnInput[],
+/** Open loops known from task state alone. */
+function taskOpenLoops(
   tasks: readonly CallEpisodeTaskInput[],
   locale: VoiceLocale = "en",
 ): string[] {
@@ -334,18 +176,13 @@ function extractDeterministicOpenLoops(
     if (loops.length >= CALL_EPISODE_MAX_OPEN_LOOPS) return loops;
   }
 
-  // Scan user turns newest-first so recent commitments win.
-  for (const turn of [...turns].toReversed()) {
-    if (turn.role !== "user") continue;
-    if (!OPEN_LOOP_RE.test(turn.text)) continue;
-    pushLoop(turn.text);
-    if (loops.length >= CALL_EPISODE_MAX_OPEN_LOOPS) break;
-  }
+  // Which spoken lines are unfinished business is a judgment: the Brain refiner reads the call.
   return loops;
 }
 
 /**
- * Builds a deterministic baseline call episode digest from finalized turns and task outcomes.
+ * Builds a baseline call episode digest from finalized turns and task outcomes. It quotes and
+ * reports task state, and leaves judgments about the conversation to the Brain refiner.
  * Returns `undefined` for empty or trivial calls with no meaningful user utterance.
  */
 export function buildDeterministicCallEpisode(input: {
@@ -424,8 +261,9 @@ export function buildDeterministicCallEpisode(input: {
     ...(input.deviceKind ? { deviceKind: input.deviceKind } : {}),
     registerArc: input.registerArc ?? "friendly",
     summary,
-    openLoops: extractDeterministicOpenLoops(cleanTurns, tasks, locale),
-    topics: extractTopics(cleanTurns, tasks),
+    openLoops: taskOpenLoops(tasks, locale),
+    // Topics need understanding; the Brain refiner supplies them.
+    topics: [],
     turnCount: cleanTurns.length,
     source: "deterministic",
   });

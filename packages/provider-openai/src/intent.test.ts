@@ -572,3 +572,110 @@ describe("createDecisionsClassifier hangup routing", () => {
     expect(JSON.stringify(body.input)).toContain("restore the camera require computer work");
   });
 });
+
+test("a desktop acknowledgement is the judge's choice and reaches the host as a comment", async () => {
+  const response = answering([{ choice: "acknowledge", confidence: 0.9 }]);
+  const classify = createDecisionsClassifier({ apiKey: "dummy-key", fetch: response.fetcher });
+  let choice: string | undefined;
+  expect(
+    await classify({
+      dialogue: [{ role: "user", text: "Mm-hmm." }],
+      desktopMode: "on",
+      desktopActive: true,
+      onAnswer: (answer) => (choice = answer?.choice),
+    }),
+  ).toBe("desktop_comment");
+  expect(choice).toBe("acknowledge");
+  const body = response.bodies[0] as { questions: Array<{ choices: Array<{ value: string }> }> };
+  expect(body.questions[0]!.choices.map(({ value }) => value)).toContain("acknowledge");
+});
+
+const user = (text: string) => ({ role: "user" as const, text });
+
+/** Asks the ordinary question and reports the verdict and whether entry was a choice. */
+const offered = async (analysis?: "available") => {
+  const mock = answering([{ choice: "analysis", confidence: 0.9 }]);
+  const intent = await createDecisionsClassifier({ apiKey: "k", fetch: mock.fetcher })({
+    dialogue: [user("Kate, freeze all motor functions.")],
+    ...(analysis && { analysis }),
+  });
+  const body = mock.bodies[0] as { questions: Array<{ choices: Array<{ value: string }> }> };
+  return [intent, body.questions[0]!.choices.some(({ value }) => value === "analysis")];
+};
+
+describe("Analysis Mode judgments", () => {
+  test("entry is a choice of the ordinary question only when it is available", async () => {
+    expect(await offered("available")).toEqual(["analysis", true]);
+    // Never offered, so never routed.
+    expect(await offered()).toEqual(["unsure", false]);
+  });
+
+  test("an unsure entry is not an entry", async () => {
+    const mock = answering([{ choice: "analysis", confidence: 0.6 }]);
+    const thresholds: unknown[] = [];
+    expect(
+      await createDecisionsClassifier({ apiKey: "k", fetch: mock.fetcher })({
+        dialogue: [user("Should we freeze all motor functions?")],
+        analysis: "available",
+        onThreshold: (...pair) => thresholds.push(pair),
+      }),
+    ).toBe("unsure");
+    expect(thresholds).toEqual([["ANALYSIS_MIN_CONFIDENCE", 0.7]]);
+  });
+
+  test.each([
+    ["question", 0.99, "none"],
+    ["exit", 0.9, "analysis_exit"],
+    ["exit_forget", 0.9, "analysis_forget"],
+    ["restart", 0.9, "analysis"],
+    ["hangup", 0.9, "hangup"],
+    ["unfinished", 0.9, "unsure"],
+    // Leaving on an unsure answer would act on a guess, so the words go to the analysis.
+    ["exit", 0.5, "none"],
+    ["exit_forget", 0.69, "none"],
+  ] as const)("in Analysis Mode, %s at %d is %s", async (choice, confidence, expected) => {
+    const mock = answering([{ choice, confidence }]);
+    const intent = await createDecisionsClassifier({ apiKey: "k", fetch: mock.fetcher })({
+      dialogue: [user("Kate"), user("private words")],
+      analysis: "active",
+      assistantName: "Kate",
+    });
+    expect(intent).toBe(expected);
+    // One private question with only these words: no ordinary conversation or routing choices.
+    expect(mock.bodies).toMatchObject([
+      {
+        questions: [{ name: "analysis" }],
+        input: [
+          { role: "developer" },
+          { role: "user", content: [{ text: "Kate" }] },
+          { role: "user", content: [{ text: "private words" }] },
+        ],
+      },
+    ]);
+  });
+
+  test("a failed judgment in Analysis Mode leaves the words for the analysis", async () => {
+    const mock = answering([], 500);
+    expect(
+      await createDecisionsClassifier({ apiKey: "k", fetch: mock.fetcher, onError: () => {} })({
+        dialogue: [user("why did that fail?")],
+        analysis: "active",
+      }),
+    ).toBe("none");
+  });
+
+  test.each([
+    ["recall", 0.9, "analysis_recall"],
+    ["recall", 0.6, "none"],
+    ["other", 0.95, "none"],
+  ] as const)("right after Analysis Mode, %s at %d is %s", async (choice, confidence, expected) => {
+    const mock = answering([{ choice, confidence }]);
+    expect(
+      await createDecisionsClassifier({ apiKey: "k", fetch: mock.fetcher })({
+        dialogue: [user("What did we keep?")],
+        analysis: "recall",
+      }),
+    ).toBe(expected);
+    expect(mock.bodies).toMatchObject([{ questions: [{ name: "recall" }] }]);
+  });
+});

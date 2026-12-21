@@ -7,7 +7,6 @@ import {
   callCostUpdatedControlMessageSchema,
   draftCardControlMessageSchema,
   isDaemonApprovalId,
-  SpokenFarewell,
   createOwningClientDeliveryController,
   defaultSettingsRecordSchema,
   dbToLinearGain,
@@ -751,7 +750,6 @@ const acceptanceOpenAiOracle = {
   terminalResultSpoken: false,
 };
 let liveSpeaking: LiveSpeakingState | undefined;
-let spokenFarewell: SpokenFarewell | undefined;
 let pendingVoiceEndTimer: number | undefined;
 let activeTaskId: string | undefined;
 let acceptedTaskId: string | undefined;
@@ -991,7 +989,7 @@ const callAudio = createCallAudioControls({
     }
   },
   playbackInterrupted: (held) => {
-    if (held) spokenFarewell?.reset();
+    if (held) clearPendingVoiceEnd();
     if (activeProvider !== "gemini") return;
     const change = ++focusChange;
     if (audioContext) void (held ? audioContext.suspend() : audioContext.resume()).catch(showError);
@@ -2462,10 +2460,10 @@ function syncGeminiMeter() {
   }
 }
 
-function startOpenAiMeter(media: AndroidOpenAiMedia, farewell?: SpokenFarewell) {
+function startOpenAiMeter(media: AndroidOpenAiMedia) {
   let reading = false;
   openAiMeterTimer = window.setInterval(async () => {
-    if (reading || !media.sessionStarted || (!voiceOrb.visible && !farewell?.pending)) return;
+    if (reading || !media.sessionStarted || !voiceOrb.visible) return;
     reading = true;
     try {
       const stats = await media.stats({ includeVideoStats: false });
@@ -2575,26 +2573,6 @@ function scheduleGeminiVoiceEnd(generation: number) {
   pendingVoiceEndTimer = window.setTimeout(check, 100);
 }
 
-function startSpokenFarewell(generation: number, isPlaybackActive: () => boolean) {
-  spokenFarewell?.close();
-  const farewell = new SpokenFarewell(
-    () => {
-      if (voiceCall.isCurrent(generation) && spokenFarewell === farewell)
-        void finishConversation().catch(showError);
-    },
-    isPlaybackActive,
-    {
-      locale: thread.identity?.persona.language,
-      assistantName: assistantNameForPersona(
-        thread.identity?.persona.id,
-        thread.identity?.persona.displayName,
-      ),
-    },
-  );
-  spokenFarewell = farewell;
-  return farewell;
-}
-
 async function startOpenAiMedia(
   current: OwningClientSession,
   generation: number,
@@ -2642,10 +2620,7 @@ async function startOpenAiMedia(
   }
   const surface: CallConnectSurface = isIPad ? "ios" : "android";
   const tapAtMs = performance.now();
-  const buildLiveCallbacks = (targetRef: {
-    media?: AndroidOpenAiMedia;
-    farewell?: SpokenFarewell;
-  }) => ({
+  const buildLiveCallbacks = (targetRef: { media?: AndroidOpenAiMedia }) => ({
     current: isCurrent,
     event(value: Record<string, unknown>) {
       const target = targetRef.media;
@@ -2671,21 +2646,10 @@ async function startOpenAiMedia(
           screenShare.clear();
           void liveCamera.onDisconnected();
         }
-        targetRef.farewell?.close();
       }
       if (target.sessionStarted) {
         speaking.handle(value);
         analysisAudioGate.handleRealtimeEvent(value);
-        if (!analysisMode.getState().active) {
-          if (value.type === "session.input_audio.speech_started")
-            targetRef.farewell?.speechStarted();
-          if (typeof value.delta === "string") {
-            if (value.type === "session.input_transcript.delta")
-              targetRef.farewell?.hear("user", value.delta, value.start_ms);
-            if (value.type === "session.output_transcript.delta")
-              targetRef.farewell?.hear("assistant", value.delta, value.end_ms);
-          }
-        }
       }
     },
     disconnected() {
@@ -2695,7 +2659,6 @@ async function startOpenAiMedia(
         screenShare.clear();
         void liveCamera.onDisconnected();
       }
-      targetRef.farewell?.close();
       interruptButton.disabled = true;
       if (
         target.negotiated &&
@@ -2738,7 +2701,7 @@ async function startOpenAiMedia(
   });
   let instantFallbackReason: string | undefined;
   if (!replacing && !swap) {
-    const warmRef: { media?: AndroidOpenAiMedia; farewell?: SpokenFarewell } = {};
+    const warmRef: { media?: AndroidOpenAiMedia } = {};
     const adoption = await prewarm.tryActivateWarmed({
       session: current,
       callId,
@@ -2773,14 +2736,13 @@ async function startOpenAiMedia(
     if (!isCurrent()) throw new Error("OpenAI voice startup was cancelled");
     if (adoption.status === "activated") {
       const { media } = adoption;
-      warmRef.farewell = startSpokenFarewell(generation, () => media.playbackActive);
-      startOpenAiMeter(media, warmRef.farewell);
+      startOpenAiMeter(media);
       liveVideoStatsPublisher.onPeerChanged();
       return media;
     }
     instantFallbackReason = adoption.fallbackReason;
   }
-  const directRef: { media?: AndroidOpenAiMedia; farewell?: SpokenFarewell } = {};
+  const directRef: { media?: AndroidOpenAiMedia } = {};
   const liveCallbacks = buildLiveCallbacks(directRef);
   const media = new AndroidOpenAiMedia(
     replacing ? crypto.randomUUID() : callId,
@@ -2829,18 +2791,10 @@ async function startOpenAiMedia(
     callId,
   );
   directRef.media = media;
-  const farewell =
-    swap?.mode === "enter"
-      ? undefined
-      : startSpokenFarewell(generation, () => media.playbackActive);
-  directRef.farewell = farewell;
   openAiPeerGeneration += 1;
   openAiMedia = media;
   outgoingSwapMedia = undefined;
-  const cleanup = () => {
-    farewell?.close();
-    return media.close();
-  };
+  const cleanup = () => media.close();
   const onSwapAbort = () => {
     void cleanup().catch(() => {});
   };
@@ -2881,7 +2835,7 @@ async function startOpenAiMedia(
         requestLateOutcome,
       };
     }
-    startOpenAiMeter(media, farewell);
+    startOpenAiMeter(media);
     liveVideoStatsPublisher.onPeerChanged(swap?.generation);
     return media;
   } catch (error) {
@@ -2944,9 +2898,7 @@ const analysisSwapQueue = createAnalysisModeSwapQueue({
     )
       return;
     liveVideoStatsPublisher.beginSwap();
-    // Close farewell and outgoing native WebRTC peer cleanly without touching CallAudio, camera, or UI status.
-    spokenFarewell?.close();
-    spokenFarewell = undefined;
+    // Close the outgoing native WebRTC peer cleanly without touching CallAudio, camera, or UI status.
     liveSpeaking?.close();
     clearInterval(openAiMeterTimer);
     openAiMeterTimer = undefined;
@@ -3094,9 +3046,7 @@ async function startGeminiMedia(
   let nextMeter: AnalyserNode | undefined;
   let nextProcessor: ScriptProcessorNode | undefined;
   let nextHost: AndroidGeminiHost | undefined;
-  let farewell: SpokenFarewell | undefined;
   const cleanup = async () => {
-    farewell?.close();
     nextHost?.close();
     nextHost = undefined;
     nextProcessor?.disconnect();
@@ -3145,12 +3095,11 @@ async function startGeminiMedia(
       voice: current.livePersona.provider === "gemini" ? current.livePersona.voice : "",
       sendControl: sendGeminiControl,
       onProviderEvent: (event) => {
-        if (event.kind === "turn-released")
-          farewell?.completeTurn(event.hangupRequested ? event.turn.input : undefined);
-        if (event.kind === "output-resumed") farewell?.resumeOutput();
-        if (event.kind === "server-content" && event.turnComplete && !event.interrupted)
-          farewell?.completeOutput();
-        if (event.kind === "input-transcript") handleVoiceNativeInput(event.text);
+        if (event.kind === "input-transcript") {
+          // The turn that ended the call has settled, so these words are a change of mind.
+          clearPendingVoiceEnd();
+          handleVoiceNativeInput(event.text);
+        }
         if (
           event.kind === "server-content" &&
           event.turnComplete &&
@@ -3190,28 +3139,20 @@ async function startGeminiMedia(
       onEvent(event) {
         if (!voiceCall.isCurrent(startupGeneration)) return;
         if (event.type === "ready") {
-          farewell = startSpokenFarewell(
-            startupGeneration,
-            () => !!nextHost?.awaitingOutputCompletion || geminiSources.size > 0,
-          );
           setSessionConnection("Connected");
           setActivity("listening");
         } else if (event.type === "reconnecting") {
-          farewell?.close();
           setSessionConnection("Reconnecting");
           setActivity("connecting");
         } else if (event.type === "interrupted") {
-          farewell?.reset();
+          clearPendingVoiceEnd();
           voiceNativePlaybackActive = false;
           voiceNativePlaybackTurn = undefined;
           voiceNativeState = clearVoiceNativeState();
           renderVoiceNativeDraft();
           stopGeminiPlayback();
           setActivity("listening");
-        } else if (event.type === "transcript") {
-          farewell?.hear(event.role, event.text);
         } else if (event.type === "closed") {
-          farewell?.close();
           void stopVoice(false)
             .then(() => showError(new Error(event.reason)))
             .catch(showError);
@@ -3606,8 +3547,6 @@ async function releaseVoice(
   syncVoiceOrb(false);
   screenShare.clear();
   clearPendingVoiceEnd();
-  spokenFarewell?.close();
-  spokenFarewell = undefined;
   callAudio.hideControls();
   void liveCamera.onCallEnded();
   pendingOutcomeSpeech.clear();
@@ -4647,7 +4586,6 @@ taskInput.addEventListener("focus", () => chatDrawerController.open());
 interruptButton.addEventListener("click", () => {
   if (activeProvider === "gemini") geminiHost?.interrupt();
   else {
-    spokenFarewell?.reset();
     void sendOpenAiAppend(
       "instructions",
       liveInterruptInstruction(thread.identity?.persona.language),

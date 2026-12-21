@@ -17,7 +17,9 @@ export type CausalEvent =
   | { type: "decision"; decision: CausalDecision }
   | { type: "request"; request: FunctionCall | VisualQuestion }
   | { type: "delivery"; spokenResponse: string }
-  | { type: "status"; status: "completed" | "interrupted" | "superseded" | "failed" | "swapped" };
+  | { type: "status"; status: "completed" | "interrupted" | "superseded" | "failed" | "swapped" }
+  /** The turn asked for Analysis Mode, so it belongs there and not to the conversation. */
+  | { type: "withdrawn" };
 
 export type CausalSink = (event: CausalEvent) => void;
 export type CausalObserver = (start: {

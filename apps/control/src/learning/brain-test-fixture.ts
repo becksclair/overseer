@@ -86,6 +86,8 @@ export function setup() {
       result?: unknown;
       found?: unknown;
       sequence?: unknown[];
+      /** Arguments for each call, by position. Calls default to `{}`. */
+      args?: unknown[];
       snapshots?: OperatorAvailability[];
       failed?: boolean;
       acceptedOnly?: boolean;
@@ -145,11 +147,10 @@ export function setup() {
         eventId: dispatchId + index,
         payload: { message: name, itemId },
       });
-      const result = await binding.invoke(
-        name,
-        {},
-        { toolCallId: itemId, untrustedSources: options.sources },
-      );
+      const result = await binding.invoke(name, options.args?.[index] ?? {}, {
+        toolCallId: itemId,
+        untrustedSources: options.sources,
+      });
       if (policy) expect(result).toMatchObject({ kind: "result", ok: true });
       else expect(result).toBe(options.sequence?.[index] ?? reply(name));
     }

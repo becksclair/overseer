@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { BrainOperatorManager, FIREWORKS_PROVIDER } from "@overseer/brain-operator";
 import { startCompletionsFixture } from "@overseer/brain-operator/testing/completions";
 import { FIREWORKS_BRAIN_MODEL } from "@overseer/operator-contract";
-import { OpenAiLiveGateway, type TurnIntent } from "@overseer/provider-openai";
+import { OpenAiLiveGateway, type DesktopPhrase, type TurnIntent } from "@overseer/provider-openai";
 import type { DesktopPreviewWindow } from "./desktop-preview.ts";
 import { desktopStatusEvidence, desktopTelemetry } from "./desktop-telemetry.ts";
 import type { FinderScope } from "./finder-files.ts";
@@ -24,6 +24,34 @@ import type {
   SkyOutcome,
   SkyWindow,
 } from "./sky-desktop-native.ts";
+
+const scroll = (direction: "up" | "down", amount: "step" | "half" | "page"): DesktopPhrase => ({
+  kind: "scroll",
+  direction,
+  amount,
+});
+const key = (command: Extract<DesktopPhrase, { kind: "key" }>["command"]): DesktopPhrase => ({
+  kind: "key",
+  command,
+});
+/**
+ * What the turn judge names for each simple request in these tests. The fixture stands in for
+ * the model, which reads the words; the host only runs the structured command it is given.
+ */
+const named: Record<string, DesktopPhrase> = {
+  "Scroll down.": scroll("down", "step"),
+  "Scroll up.": scroll("up", "step"),
+  "Scroll down half a page.": scroll("down", "half"),
+  "Scroll down a page.": scroll("down", "page"),
+  "Kate, scroll up by a page, please.": scroll("up", "page"),
+  "Next tab.": key("next_tab"),
+  "Previous tab.": key("previous_tab"),
+  "Go back.": key("back"),
+  "Forward.": key("forward"),
+  "Reload.": key("reload"),
+  "Again.": { kind: "again" },
+  "Again, please.": { kind: "again" },
+};
 
 const cleanups: (() => unknown)[] = [];
 const previousTrace = process.env.OVERSEER_DESKTOP_EVAL_TRACE;
@@ -192,9 +220,13 @@ async function call({ on = true } = {}) {
     }),
     timing: { userTurnGapMs: 15, orphanDelegationMs: 15, missedDelegationMs: 15, ackWindowMs: 0 },
     workingNudges: "off",
-    classify: async ({ dialogue }) => {
-      judged.push(dialogue.at(-1)!.text);
-      return state.intent;
+    classify: async ({ dialogue, desktopPhrases, onDesktopPhrase }) => {
+      const text = dialogue.at(-1)!.text;
+      judged.push(text);
+      const phrase = named[text];
+      if (!desktopPhrases || !phrase) return state.intent;
+      onDesktopPhrase?.(phrase);
+      return "desktop";
     },
     onTurn: (turn) => runtime.recordVoiceTurn(turn),
     onFunctionCall: () => Promise.reject(new Error("Unexpected ordinary work")),
@@ -337,9 +369,8 @@ async function call({ on = true } = {}) {
 }
 type Call = Awaited<ReturnType<typeof call>>;
 
-/** No model was asked anything, by the voice judge or the Brain. */
-function expectNoModel({ judged, prompts }: Call) {
-  expect(judged).toEqual([]);
+/** Only the turn judge was asked, once per request. The Brain never took a turn. */
+function expectNoBrain({ prompts }: Call) {
   expect(prompts).toEqual([]);
 }
 
@@ -356,13 +387,15 @@ test.each<[string, MacOperation[], string]>([
   ["Go back.", [{ kind: "press_key", key: "Cmd+[" }], "Went back."],
   ["Forward.", [{ kind: "press_key", key: "Cmd+]" }], "Went forward."],
   ["Reload.", [{ kind: "press_key", key: "Cmd+R" }], "I sent the reload."],
-])("%j acts once, without a model", async (text, inputs, answer) => {
+])("%j acts once, without a Brain turn", async (text, inputs, answer) => {
   const c = await call();
   c.mac.onInput = () => void (c.mac.window = { ...c.mac.window, title: "private-next" });
   expect(await c.ask(text)).toBe(answer);
   expect(c.mac.inputs).toEqual(inputs);
-  expectNoModel(c);
-  expect(c.files.opened).toBe(0);
+  expectNoBrain(c);
+  expect(c.judged).toEqual([text]);
+  // The folder is read ahead once while the request is judged; the action itself opens nothing.
+  expect(c.files.opened).toBe(1);
   expect(c.reports()).toHaveLength(1);
   expect(c.reports()[0]!.content).toContain(answer);
 });
@@ -456,7 +489,7 @@ test("a handoff before, during or after the phrase never adds a second action", 
     await Bun.sleep(80);
     expect(c.outcomes()).toEqual(["Scrolled down."]);
     expect(c.mac.inputs).toHaveLength(3);
-    expectNoModel(c);
+    expectNoBrain(c);
   }
 });
 
@@ -497,7 +530,7 @@ test("Stop during a scroll prevents every later step, and a new phrase then work
     return stopped.promise;
   };
   expect(await c.ask("Scroll down a page.")).toBe("cancelled");
-  expect(c.judged).toEqual(["Stop."]);
+  expect(c.judged).toEqual(["Scroll down a page.", "Stop."]);
 
   // The first input has still not returned, so the next request has to wait for it.
   c.mac.onInput = undefined;
@@ -572,12 +605,12 @@ test("again repeats the last scroll while the same window is in front", async ()
   expect(await c.ask("Again.")).toBe("Scrolled down.");
   expect(await c.ask("Again, please.")).toBe("Scrolled down.");
   expect(c.mac.inputs).toEqual(scrolls("down", 12));
-  expectNoModel(c);
+  expectNoBrain(c);
 
   c.mac.window = { ...c.mac.window, windowId: 21 };
   expect(await c.ask("Again.")).toBe("The Brain answered.");
   expect(c.mac.inputs).toHaveLength(12);
-  expect(c.judged).toEqual(["Again."]);
+  expect(c.judged).toEqual(["Scroll down half a page.", "Again.", "Again, please.", "Again."]);
 });
 
 test.each(["Next tab.", "Read me the headline."])("again does not follow %j", async (between) => {
@@ -608,7 +641,7 @@ test("a window that changes after the check sends nothing for again and goes to 
   c.mac.window = { ...c.mac.window, windowId: 21 };
   expect(await c.ask("Again.")).toBe("The Brain answered.");
   expect(c.mac.inputs).toHaveLength(3);
-  expect(c.judged).toEqual([]);
+  expect(c.judged).toEqual(["Scroll down.", "Again."]);
 });
 
 test.each(["Go back.", "Forward.", "Reload.", "Next tab."])(
@@ -630,7 +663,7 @@ test("Finder and Terminal have tabs but no pages", async () => {
     expect(c.mac.inputs).toEqual([{ kind: "press_key", key: "Cmd+Shift+]" }]);
     await c.ask("Go back.");
     expect(c.mac.inputs).toHaveLength(1);
-    expect(c.judged).toEqual(["Go back."]);
+    expect(c.judged).toEqual(["Next tab.", "Go back."]);
   }
 });
 
@@ -670,7 +703,8 @@ test.each<[string, string, (mac: Call["mac"]) => void]>([
   await c.ask(text);
   expect(c.mac.inputs).toEqual([]);
   expect(c.prompts.length).toBeGreaterThan(0);
-  expect(c.files.opened).toBe(1);
+  // Once read ahead while judged, and once more for the Brain's own turn.
+  expect(c.files.opened).toBe(2);
   expect(c.outcomes()).toHaveLength(1);
   expect(c.events().filter(({ type }) => type === "TaskAccepted")).toHaveLength(1);
   const routes = c.rows().filter(({ kind }) => kind === "route");
@@ -695,7 +729,7 @@ test.each<[string, SkyOutcome, string]>([
   expect(await c.ask("Next tab.")).toStartWith("failed: ");
   await Bun.sleep(40);
   expect(c.mac.inputs).toHaveLength(1);
-  expectNoModel(c);
+  expectNoBrain(c);
   expect(c.reports()).toHaveLength(1);
   expect(c.reports()[0]!.content).toContain(words);
 });
@@ -718,7 +752,7 @@ test("a picture that changed by itself does not prove where a key led", async ()
   expect(await c.ask("Go back.")).toBe(unsure);
   c.mac.onInput = () => void (c.mac.elements = tabs(2));
   expect(await c.ask("Next tab.")).toBe("Moved to the next tab.");
-  expectNoModel(c);
+  expectNoBrain(c);
 });
 
 test("reaching the end of a page is reported, not claimed as a scroll", async () => {
@@ -727,10 +761,9 @@ test("reaching the end of a page is reported, not claimed as a scroll", async ()
   expect(await c.ask("Scroll down.")).toBe("It doesn't scroll any further that way.");
   c.mac.onInput = () => ({ kind: "confirmed", codes: [] });
   expect(await c.ask("Scroll down.")).toBe("I sent that, but nothing changed on screen.");
-  expectNoModel(c);
+  expectNoBrain(c);
   // Nothing moved, so there is nothing to repeat.
-  await c.ask("Again.");
-  expect(c.judged).toEqual(["Again."]);
+  expect(await c.ask("Again.")).toBe("The Brain answered.");
 });
 
 /** The Brain replies to its first request, so every picture it got was the host's. */

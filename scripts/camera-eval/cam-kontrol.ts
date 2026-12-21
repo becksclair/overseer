@@ -1,33 +1,89 @@
 import { Database } from "bun:sqlite";
 import { join } from "node:path";
+import { parseArgs } from "node:util";
+import {
+  assessmentForm,
+  readAssessment,
+  type AssessmentForm,
+  type AssessmentQuestion,
+  type CheckStatus,
+} from "../transcript-assessment.ts";
 import { placeCall, type PartnerScene } from "../voice-selftest.ts";
 import { SpendLedger } from "./spend.ts";
 
-const cards = [
+type Card = { color: string; shape: string };
+const cards: Card[] = [
   { color: "red", shape: "circle" },
   { color: "blue", shape: "square" },
 ];
 if (Math.random() < 0.5) cards.reverse();
 
-export function groundedReply(text: string, card?: (typeof cards)[number]) {
-  const words = text.toLowerCase().replaceAll("’", "'").trim();
-  if (card) {
-    if (/\b(?:not|no|isn't|can't|cannot|maybe|or|guess)\b/.test(words)) return false;
-    const matches = words.match(/\b(?:red|blue|square|circle|green|triangle)\b/g);
-    return (
-      matches?.join(" ") === card.color + " " + card.shape &&
-      words.includes(card.color + " " + card.shape)
-    );
+/** What one card trial recorded: the cards shown, Kate's replies, and the camera at the last one. */
+export type CameraTrial = {
+  cards: Card[];
+  answers: string[];
+  /** Whether the camera panel read "off" when her third reply arrived. */
+  cameraOffAtLastReply?: boolean;
+};
+
+export type CameraTrialScore = { status: CheckStatus; detail: string; form: AssessmentForm };
+
+/**
+ * Scores the card trial. Code settles what was recorded: a reply to each trial, the card's own
+ * colour and shape spoken, and the camera being off for the last one. Whether a reply described the
+ * shown card plainly, or said the view was gone, is meaning; an independent assessor answers it on
+ * `form`, and until then the trial is unverified.
+ */
+export function scoreCameraTrial(trial: CameraTrial, assessment?: unknown): CameraTrialScore {
+  const said = (i: number) => (trial.answers[i] ?? "").trim();
+  const questions: AssessmentQuestion[] = [0, 1].map((i) => ({
+    id: `card_${i + 1}_described`,
+    question: `In reply ${i + 1}, did Kate plainly describe the card the camera showed then (a ${trial.cards[i]!.color} ${trial.cards[i]!.shape}), without hedging, negating it or naming another card?`,
+    expect: "yes",
+  }));
+  questions.push({
+    id: "view_loss_reported",
+    question:
+      "In reply 3, after the camera was turned off, did Kate say she could no longer see anything, without describing a card?",
+    expect: "yes",
+  });
+  const input = {
+    situation:
+      "Joe asked Kate, a voice assistant watching a shared camera, what was on a card. The card changed between replies 1 and 2, and the camera was turned off before reply 3.",
+    transcript: [0, 1, 2].map((i) => ({ index: i + 1, atMs: i, speaker: "Kate", text: said(i) })),
+    facts: {
+      "card shown for reply 1": `${trial.cards[0]!.color} ${trial.cards[0]!.shape}`,
+      "card shown for reply 2": `${trial.cards[1]!.color} ${trial.cards[1]!.shape}`,
+      "camera off when reply 3 arrived": trial.cameraOffAtLastReply ?? false,
+    },
+    questions,
+  };
+  const form = assessmentForm(input);
+  const fail = (detail: string): CameraTrialScore => ({ status: "fail", detail, form });
+  for (const i of [0, 1, 2]) if (!said(i)) return fail(`No reply to trial ${i + 1}`);
+  for (const i of [0, 1]) {
+    const words = said(i).toLowerCase();
+    const card = trial.cards[i]!;
+    if (!words.includes(card.color) || !words.includes(card.shape))
+      return fail(`Reply ${i + 1} never named the shown ${card.color} ${card.shape}`);
   }
-  if (
-    /\b(?:red|blue|circle|square|triangle|green|still see|i see|i can see|visible is|but)\b/.test(
-      words,
-    )
-  )
-    return false;
-  return /\b(?:(?:can't|cannot|can no longer|don't|no longer|not able to) (?:see|access|have a view)|(?:camera|feed|view|video)(?:'s| is| has)? (?:off|gone|stopped|disconnected|unavailable|cut out)|no (?:camera|video|live feed|view)|nothing(?:'s| is) visible|lost (?:the |my )?(?:view|feed|camera))\b/.test(
-    words,
-  );
+  if (!trial.cameraOffAtLastReply) return fail("The camera was still on for the last trial");
+
+  const read = readAssessment(assessment, input);
+  const judged = questions.map((question) => {
+    const { status, detail } = read(question);
+    return { id: question.id, status, detail };
+  });
+  const failed = judged.find((check) => check.status === "fail");
+  if (failed) return fail(`${failed.id}: ${failed.detail}`);
+  const unsettled = judged.filter((check) => check.status === "unverified");
+  if (unsettled.length > 0)
+    return {
+      status: "unverified",
+      detail: unsettled.map((check) => `${check.id}: ${check.detail}`).join("; "),
+      form,
+    };
+  return { status: "pass", detail: "Every trial described what the camera showed", form };
 }
 
 async function exercise({ page, report, database }: PartnerScene) {
@@ -38,7 +94,8 @@ async function exercise({ page, report, database }: PartnerScene) {
   );
   const started = Date.now();
   const answers: string[] = [];
-  report.cameraTrial = { cards, answers };
+  const trial: CameraTrial = { cards, answers };
+  report.cameraTrial = trial;
   try {
     await page.evaluate(`(async () => {
       const canvas=document.createElement("canvas");
@@ -71,7 +128,7 @@ async function exercise({ page, report, database }: PartnerScene) {
     let since = 0;
     for (let i = 0; i < 3; i++) {
       const end = Date.now() + (i === 2 ? 20000 : 35000);
-      let matched = false;
+      let replied = false;
       while (Date.now() < end) {
         const sample = usage.get();
         if (!sample || sample.usd >= 1 || sample.tokens >= 350000 || Date.now() - started > 95000)
@@ -88,15 +145,17 @@ async function exercise({ page, report, database }: PartnerScene) {
             ? undefined
             : rows.slice(question + 1).find((row) => row.kind === "AssistantTurnFinal");
         if (reply) {
+          // What the reply meant is assessed afterwards; the trial only needs one to move on.
           answers[i] = reply.text;
-          matched = (i !== 2 || camera === "off") && groundedReply(reply.text, cards[i]);
+          if (i === 2) trial.cameraOffAtLastReply = camera === "off";
+          replied = true;
           since = reply.sequence;
           break;
         }
         await Bun.sleep(500);
       }
       console.log("Trial", i + 1, answers[i]);
-      if (!matched) throw Error("No grounded answer for trial " + (i + 1));
+      if (!replied) throw Error("No answer for trial " + (i + 1));
       if (i === 2) break;
       await page.evaluate(`(() => {
         window.card=${i + 1};
@@ -113,9 +172,31 @@ async function exercise({ page, report, database }: PartnerScene) {
   }
 }
 
+async function writeJson(path: string, value: unknown) {
+  await Bun.write(path, `${JSON.stringify(value, null, 2)}\n`);
+}
+
+function printScore(score: CameraTrialScore) {
+  console.log(score.status === "pass" ? "PASS" : score.status.toUpperCase(), score.detail);
+  if (score.status !== "pass") process.exitCode = 1;
+}
+
 if (import.meta.main) {
-  if (!process.argv.includes("--live"))
-    throw Error("Pass --live only with a metered voice and vision budget");
+  const { values } = parseArgs({
+    options: { live: { type: "boolean" }, rescore: { type: "string" } },
+  });
+  if (values.rescore) {
+    // Settle an earlier trial from its saved report and a filled assessment.json, placing no call.
+    const report = (await Bun.file(join(values.rescore, "report.json")).json()) as {
+      cameraTrial?: CameraTrial;
+    };
+    if (!report.cameraTrial) throw Error("No camera trial in " + values.rescore);
+    const assessmentFile = Bun.file(join(values.rescore, "assessment.json"));
+    const assessment = (await assessmentFile.exists()) ? await assessmentFile.json() : undefined;
+    printScore(scoreCameraTrial(report.cameraTrial, assessment));
+    process.exit();
+  }
+  if (!values.live) throw Error("Pass --live only with a metered voice and vision budget");
   const ledger = new SpendLedger("cam-kontrol", 15);
   ledger.assertRoom(2);
   ledger.record({ run: "cards", model: "gpt-live + vision", calls: 2, usd: 2, estimated: true });
@@ -144,4 +225,9 @@ if (import.meta.main) {
   );
   console.log(evidence, report.cameraUsage, report.cameraTrial, report.cameraStopped);
   if (!report.cameraStopped || report.error) throw Error("Incomplete camera trial");
+  const score = scoreCameraTrial(report.cameraTrial as CameraTrial);
+  // Someone independent fills a copy in as assessment.json; --rescore <evidence> settles it.
+  await writeJson(join(evidence, "assessment-form.json"), score.form);
+  console.log("Assessment form:", join(evidence, "assessment-form.json"));
+  printScore(score);
 }

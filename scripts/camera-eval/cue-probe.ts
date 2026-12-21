@@ -21,7 +21,6 @@ import {
   sentenceParts,
   type CuePrompt,
 } from "./partner-script.ts";
-import { matchQuestion } from "./question-match.ts";
 import { EVAL_DATA, SpendLedger } from "./spend.ts";
 
 const RATE = 24_000;
@@ -255,8 +254,8 @@ function measure(run: Awaited<ReturnType<typeof session>>) {
   const said = sentences(run.spoke);
   return run.results.map((cue) => {
     const after = said.filter((s) => s.at >= cue.sentAt && s.at < cue.endAt);
-    const asked = after.filter((s) => matchQuestion(cue.cue, s.text) === "full");
-    const first = asked[0];
+    // Timing only: the first sentence after the cue. Whether it was the question is read by a person.
+    const first = after[0];
     // The first audible audio of the stretch of speech that holds the question's first word.
     let onset: number | undefined;
     if (first) {
@@ -269,8 +268,7 @@ function measure(run: Awaited<ReturnType<typeof session>>) {
       whileOtherTalks: cue.whileOtherTalks,
       firstWordMs: first ? first.at - cue.sentAt : null,
       audioOnsetMs: onset === undefined ? null : onset - cue.sentAt,
-      asks: asked.length,
-      partial: after.filter((s) => matchQuestion(cue.cue, s.text) === "partial").length,
+      sentences: after.length,
       readAloud: /\[note\]|\bnote\b|in your own words|next line|these words/iu.test(all),
       said: all,
     };

@@ -122,28 +122,6 @@ function skillDirectoryInstructions(pkg: DiscoveredPortablePluginPackage): strin
   return `Plugin "${pkg.name}" skills (call load_plugin_skill or skill("${pkg.name}/<name>") before acting):\n${lines.join("\n")}`;
 }
 
-function pickPrimarySkill(
-  skills: readonly { name: string; description?: string; path: string }[],
-  toolName: string,
-) {
-  const tokens = toolName
-    .toLowerCase()
-    .split(/[^a-z0-9]+/)
-    .filter((t) => t.length >= 3);
-  const scored = skills.map((skill) => {
-    const haystack = `${skill.name} ${skill.description ?? ""}`.toLowerCase();
-    const hits = tokens.reduce((acc, tok) => acc + (haystack.includes(tok) ? 1 : 0), 0);
-    return { skill, hits };
-  });
-  scored.sort(
-    (a, b) =>
-      b.hits - a.hits ||
-      a.skill.name.length - b.skill.name.length ||
-      a.skill.name.localeCompare(b.skill.name, "en"),
-  );
-  return scored[0]!.skill;
-}
-
 function sanitizeEventPayload(value: Record<string, unknown>): Record<string, unknown> {
   const secrets = new Set(environmentSecrets(process.env));
   return sanitize(value, secrets);
@@ -729,16 +707,21 @@ export async function createPluginSubagentRuntime(
               );
             }
 
-            // Safety net: if this plugin has skills and none are loaded yet, auto-load its primary skill.
+            // A plugin's skills come before its tools. One skill is the only choice; with several,
+            // the Brain picks the one that fits the task instead of the host guessing.
             const pkg = bindingForNs.plugin;
+            const skills = pkg.components.skills;
             if (
-              pkg.components.skills.length > 0 &&
-              !pkg.components.skills.some((s) => loadedSkillKeys.has(`${pkg.name}/${s.name}`))
+              skills.length > 0 &&
+              !skills.some((s) => loadedSkillKeys.has(`${pkg.name}/${s.name}`))
             ) {
-              const primary = pickPrimarySkill(pkg.components.skills, matched.name);
+              if (skills.length > 1)
+                throw new Error(
+                  `Load the "${pkg.name}" skill that fits this task before calling its tools, with skill("${pkg.name}/<name>"): ${skills.map((s) => `${s.name} (${s.description ?? "plugin guidance"})`).join("; ")}.`,
+                );
               const loaded = await recordSkillLoad(
                 pkg,
-                primary.name,
+                skills[0]!.name,
                 true,
                 "first_tool_call_safety_net",
                 toolCtx.signal,

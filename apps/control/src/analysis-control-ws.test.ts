@@ -1340,11 +1340,7 @@ describe("Control WebSocket analysis-mode.select fencing and disconnect teardown
             liveContextUsageRatio: 0.4,
             voiceTriggers: {
               assistantName: "Kate",
-              enterPhrases: ["enter analysis mode"],
-              exitPhrases: ["exit analysis mode"],
-              forgetPhrases: ["exit analysis mode and forget"],
-              splitAddressWindowMs: 4000,
-              priorAddressActive: false,
+              decidedBy: "turn_judge" as const,
               recentEvaluations: [],
             },
           };

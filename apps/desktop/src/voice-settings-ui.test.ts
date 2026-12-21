@@ -54,10 +54,6 @@ describe("Voice settings UI", () => {
     expect(desktopSource).toContain("setActiveAssistantName(");
     expect(desktopSource).toContain("questionEyebrow.textContent = `${name} has a question`");
     expect(desktopSource).toContain("liveInterruptInstruction(identity?.persona.language)");
-    expect(desktopSource).toContain("locale: identity?.persona.language");
-    expect(desktopSource).toContain(
-      "assistantNameForPersona(identity?.persona.id, identity?.persona.displayName)",
-    );
 
     expect(androidMain).toContain('labelled("Voice", voiceSelect)');
     expect(androidMain).toContain("voiceField.hidden");
@@ -67,8 +63,6 @@ describe("Voice settings UI", () => {
       "setActiveAssistantName(next.persona.displayName, next.persona.id)",
     );
     expect(androidMain).toContain("liveInterruptInstruction(thread.identity?.persona.language)");
-    expect(androidMain).toContain("locale: thread.identity?.persona.language");
-    expect(androidMain).toContain("thread.identity?.persona.displayName");
   });
 
   test("offers Reply pacing backed by realtime.speech_eagerness on desktop and Android", () => {

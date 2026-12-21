@@ -1,6 +1,7 @@
 import { changeBetween, sharpness } from "./change-filter.ts";
 import type { CameraFrame, LumaPlane, SceneMs } from "./contract.ts";
 import type { FrameBuffer, NormalizedCropRect } from "./frame-buffer.ts";
+import type { RecallMoment, RecallPlan, RecallRegion } from "./recall-plan.ts";
 
 export type { NormalizedCropRect };
 
@@ -23,7 +24,7 @@ export type TemporalAnchorKind =
 
 export type HistoryAvailabilityStatus = "available" | "expired" | "partial";
 
-export interface ParseTemporalAnchorOptions {
+export interface ResolveTemporalAnchorOptions {
   /** Oldest frame timestamp still retained in the in-memory `FrameBuffer`. */
   oldestRetainedAtMs?: number;
   /** Buffer keyframe retention horizon in ms (defaults to 600,000 ms = 10 minutes). */
@@ -42,9 +43,7 @@ export interface TemporalAnchorResult {
   windowEndMs: number;
   /** Primary resolved reference timestamp, when a specific point or discussion was anchored. */
   anchorAtMs?: number;
-  /** Matched phrase extracted from the question. */
-  matchedPhrase?: string;
-  /** Matched transcript entry when `kind` is `transcript_*`. */
+  /** Primary transcript entry when `kind` is `transcript_*`. */
   matchedTranscriptAnchor?: TranscriptAnchor;
   /** Whether the resolved window is retained in RAM or predates the oldest retained frame. */
   historyStatus: HistoryAvailabilityStatus;
@@ -98,7 +97,8 @@ export interface SelectDistinctSharpFramesOptions {
 
 export interface OcrDetailIntent {
   isOcrOrFineDetail: boolean;
-  matchedCue?: string;
+  /** Where the plan placed the detail, when the user said. */
+  region?: RecallRegion;
   preferFullResolution: boolean;
   suggestedCrops: readonly NormalizedCropRect[];
 }
@@ -109,7 +109,8 @@ export type FrameCropper = (
 ) => CameraFrame | Uint8Array | undefined | Promise<CameraFrame | Uint8Array | undefined>;
 
 export interface RecallFromBufferOptions {
-  question: string;
+  /** What the question asks to see, as a model understood it (`planRecall`). */
+  plan: RecallPlan;
   nowMs: SceneMs;
   transcriptAnchors?: readonly TranscriptAnchor[];
   maxFrames?: number;
@@ -150,227 +151,6 @@ const DEFAULT_MIN_VISUAL_DISTANCE = 0.06;
 const TRANSCRIPT_BEFORE_SPAN_MS = 60_000;
 const TRANSCRIPT_AFTER_SPAN_MS = 60_000;
 const TRANSCRIPT_DURING_PAD_MS = 15_000;
-const TRANSCRIPT_CLUSTER_GAP_MS = 90_000;
-
-const WORD_NUMBERS: Record<string, number> = {
-  a: 1,
-  an: 1,
-  one: 1,
-  two: 2,
-  three: 3,
-  four: 4,
-  five: 5,
-  six: 6,
-  seven: 7,
-  eight: 8,
-  nine: 9,
-  ten: 10,
-  eleven: 11,
-  twelve: 12,
-  fifteen: 15,
-  twenty: 20,
-  thirty: 30,
-  forty: 40,
-  fortyfive: 45,
-  fifty: 50,
-  sixty: 60,
-  couple: 2,
-  few: 3,
-  several: 4,
-  half: 0.5,
-  un: 1,
-  una: 1,
-  uno: 1,
-  dos: 2,
-  tres: 3,
-  cuatro: 4,
-  cinco: 5,
-  seis: 6,
-  siete: 7,
-  ocho: 8,
-  nueve: 9,
-  diez: 10,
-  quince: 15,
-  veinte: 20,
-  treinta: 30,
-  par: 2,
-  media: 0.5,
-  medio: 0.5,
-};
-
-const STOPWORDS = new Set([
-  "the",
-  "a",
-  "an",
-  "and",
-  "or",
-  "of",
-  "to",
-  "in",
-  "on",
-  "at",
-  "for",
-  "with",
-  "about",
-  "we",
-  "you",
-  "i",
-  "me",
-  "my",
-  "our",
-  "your",
-  "it",
-  "that",
-  "this",
-  "was",
-  "were",
-  "is",
-  "are",
-  "had",
-  "have",
-  "did",
-  "do",
-  "show",
-  "showed",
-  "shown",
-  "held",
-  "hold",
-  "talk",
-  "talked",
-  "talking",
-  "discuss",
-  "discussed",
-  "discussing",
-  "discussion",
-  "chat",
-  "part",
-  "bit",
-  "section",
-  "thing",
-  "stuff",
-  "moment",
-  "time",
-  "second",
-  "seconds",
-  "sec",
-  "secs",
-  "minute",
-  "minutes",
-  "min",
-  "mins",
-  "hour",
-  "hours",
-  "hr",
-  "hrs",
-  "ago",
-  "earlier",
-  "right",
-  "just",
-  "back",
-  "then",
-  "what",
-  "where",
-  "which",
-  "el",
-  "la",
-  "los",
-  "las",
-  "un",
-  "una",
-  "de",
-  "del",
-  "al",
-  "en",
-  "con",
-  "por",
-  "para",
-  "sobre",
-  "lo",
-  "que",
-  "hablar",
-  "hablamos",
-  "hablando",
-  "parte",
-  "tema",
-  "cosa",
-  "justo",
-  "hace",
-  "segundo",
-  "segundos",
-  "minuto",
-  "minutos",
-  "hora",
-  "horas",
-]);
-
-function stripDiacritics(input: string): string {
-  return input.normalize("NFD").replace(/[\u0300-\u036f]/gu, "");
-}
-
-function tokenizeContent(input: string): string[] {
-  const normalized = stripDiacritics(input).toLowerCase();
-  const rawTokens = normalized.match(/[a-z0-9][a-z0-9._-]*/gu) ?? [];
-  return rawTokens.filter((token) => token.length >= 2 && !STOPWORDS.has(token));
-}
-
-function tokenMatches(queryToken: string, candidateToken: string): boolean {
-  if (queryToken === candidateToken) return true;
-  const shorter = Math.min(queryToken.length, candidateToken.length);
-  if (
-    shorter >= 4 &&
-    (queryToken.startsWith(candidateToken) || candidateToken.startsWith(queryToken))
-  ) {
-    return true;
-  }
-  return false;
-}
-
-const COMPOUND_TENS: Record<string, number> = {
-  twenty: 20,
-  thirty: 30,
-  forty: 40,
-  fifty: 50,
-};
-
-const COMPOUND_ONES: Record<string, number> = {
-  one: 1,
-  two: 2,
-  three: 3,
-  four: 4,
-  five: 5,
-  six: 6,
-  seven: 7,
-  eight: 8,
-  nine: 9,
-};
-
-function parseNumberToken(raw: string | undefined): number | undefined {
-  if (!raw) return undefined;
-  const normalized = stripDiacritics(raw).toLowerCase().trim();
-  const compoundMatch =
-    /^(twenty|thirty|forty|fifty)[\s-]+(one|two|three|four|five|six|seven|eight|nine)$/u.exec(
-      normalized,
-    );
-  if (compoundMatch) {
-    const tens = COMPOUND_TENS[compoundMatch[1]!];
-    const ones = COMPOUND_ONES[compoundMatch[2]!];
-    if (tens !== undefined && ones !== undefined) return tens + ones;
-  }
-  const cleaned = normalized.replace(/[\s-]+/gu, "");
-  if (/^\d+(?:\.\d+)?$/u.test(cleaned)) {
-    const parsed = Number.parseFloat(cleaned);
-    return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
-  }
-  return WORD_NUMBERS[cleaned];
-}
-
-function unitToMs(unitRaw: string): number | undefined {
-  const unit = stripDiacritics(unitRaw).toLowerCase();
-  if (/^(?:s|sec|secs|second|seconds|seg|segs|segundo|segundos)$/u.test(unit)) return 1_000;
-  if (/^(?:m|min|mins|minute|minutes|minuto|minutos)$/u.test(unit)) return 60_000;
-  if (/^(?:h|hr|hrs|hour|hours|hora|horas)$/u.test(unit)) return 3_600_000;
-  return undefined;
-}
 
 function formatRetentionMinutes(retentionMs: number): string {
   const minutes = Math.round(retentionMs / 60_000);
@@ -389,11 +169,11 @@ function evaluateHistoryStatus(
   windowEndMs: number,
   oldestRetainedAtMs: number | undefined,
   retentionMs: number,
-  matchedPhrase?: string,
+  momentLabel?: string,
 ): { historyStatus: HistoryAvailabilityStatus; diagnostic?: string } {
   if (oldestRetainedAtMs === undefined) return { historyStatus: "available" };
   const retentionLabel = formatRetentionMinutes(retentionMs);
-  const label = matchedPhrase ? ` ("${matchedPhrase}")` : "";
+  const label = momentLabel ? ` (${momentLabel})` : "";
 
   if (windowEndMs < oldestRetainedAtMs) {
     return {
@@ -410,243 +190,33 @@ function evaluateHistoryStatus(
   return { historyStatus: "available" };
 }
 
-interface ParsedRelativeTime {
-  offsetMs: number;
-  matchedPhrase: string;
-}
-
-function matchRelativeTimePhrase(question: string): ParsedRelativeTime | undefined {
-  const normalized = stripDiacritics(question).toLowerCase();
-
-  const halfHourMatch =
-    /\b(?:half\s+an?\s+hour\s+(?:ago|back|earlier|before\s+now)|hace\s+media\s+hora)\b/u.exec(
-      normalized,
-    );
-  if (halfHourMatch) {
-    return { offsetMs: 1_800_000, matchedPhrase: halfHourMatch[0] };
+/** A short log label for a planned moment. Never shown as the user's words. */
+function describeMoment(moment: RecallMoment): string {
+  switch (moment.kind) {
+    case "seconds_ago":
+      return `${formatClockSeconds(moment.seconds * 1_000)} ago`;
+    case "conversation":
+      return `${moment.relation} conversation turn${moment.anchors.length === 1 ? "" : "s"} ${moment.anchors.join(", ")}`;
+    case "just_now":
+      return "just now";
+    case "earlier":
+      return "earlier";
+    case "unspecified":
+      return "now";
   }
-
-  const halfMinuteMatch =
-    /\b(?:half\s+a\s+minute\s+(?:ago|back|earlier|before\s+now)|hace\s+medio\s+minuto)\b/u.exec(
-      normalized,
-    );
-  if (halfMinuteMatch) {
-    return { offsetMs: 30_000, matchedPhrase: halfMinuteMatch[0] };
-  }
-
-  const coupleMatch =
-    /\b(?:a\s+(couple|few|pair)\s+(?:of\s+)?(seconds?|secs?|minutes?|mins?|hours?|hrs?)\s+(?:ago|back|earlier)|hace\s+un\s+(par|poco)\s+de\s+(segundos?|minutos?|horas?))\b/u.exec(
-      normalized,
-    );
-  if (coupleMatch) {
-    const qtyWord = coupleMatch[1] ?? coupleMatch[3];
-    const unitWord = coupleMatch[2] ?? coupleMatch[4];
-    const qty = parseNumberToken(qtyWord) ?? 2;
-    const unitMs = unitWord ? unitToMs(unitWord) : undefined;
-    if (unitMs) return { offsetMs: Math.round(qty * unitMs), matchedPhrase: coupleMatch[0] };
-  }
-
-  const compoundWordNumPattern =
-    "(?:twenty|thirty|forty|fifty)[\\s-]+(?:one|two|three|four|five|six|seven|eight|nine)";
-  const wordNumPattern = Object.keys(WORD_NUMBERS).join("|");
-  const enRegex = new RegExp(
-    `\\b(\\d+(?:\\.\\d+)?|${compoundWordNumPattern}|${wordNumPattern})\\s*(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h)\\s+(?:ago|back|earlier|before\\s+now)\\b`,
-    "u",
-  );
-  const enMatch = enRegex.exec(normalized);
-  if (enMatch) {
-    const qty = parseNumberToken(enMatch[1]);
-    const unitMs = unitToMs(enMatch[2]!);
-    if (qty !== undefined && unitMs !== undefined) {
-      return { offsetMs: Math.round(qty * unitMs), matchedPhrase: enMatch[0] };
-    }
-  }
-
-  const esRegex = new RegExp(
-    `\\bhace\\s+(?:unos?\\s+|unas?\\s+)?(\\d+(?:\\.\\d+)?|${wordNumPattern})\\s*(segundos?|segs?|minutos?|mins?|horas?)\\b`,
-    "u",
-  );
-  const esMatch = esRegex.exec(normalized);
-  if (esMatch) {
-    const qty = parseNumberToken(esMatch[1]);
-    const unitMs = unitToMs(esMatch[2]!);
-    if (qty !== undefined && unitMs !== undefined) {
-      return { offsetMs: Math.round(qty * unitMs), matchedPhrase: esMatch[0] };
-    }
-  }
-
-  const esUnosMatch = /\bhace\s+(?:unos|unas)\s+(segundos?|segs?|minutos?|mins?|horas?)\b/u.exec(
-    normalized,
-  );
-  if (esUnosMatch) {
-    const unitMs = unitToMs(esUnosMatch[1]!);
-    if (unitMs !== undefined) {
-      return { offsetMs: 3 * unitMs, matchedPhrase: esUnosMatch[0] };
-    }
-  }
-
-  return undefined;
-}
-
-interface ParsedTranscriptClause {
-  relation: "before" | "during" | "after";
-  clause: string;
-  matchedPhrase: string;
-}
-
-function extractTranscriptClauses(question: string): ParsedTranscriptClause[] {
-  const normalized = stripDiacritics(question).toLowerCase();
-  const clauses: ParsedTranscriptClause[] = [];
-
-  const patterns: Array<{ relation: "before" | "during" | "after"; regex: RegExp }> = [
-    {
-      relation: "before",
-      regex:
-        /\b(?:(?:right|just)\s+before|prior\s+to|before|antes\s+de(?:l|\s+la|\s+los|\s+las|\s+el)?)\s+([^?.!,;]+)/gu,
-    },
-    {
-      relation: "during",
-      regex: /\b(?:during|while|when|around|durante|mientras|cuando)\s+([^?.!,;]+)/gu,
-    },
-    {
-      relation: "after",
-      regex:
-        /\b(?:(?:right|just)\s+after|following|after|despues\s+de(?:l|\s+la|\s+los|\s+las|\s+el)?)\s+([^?.!,;]+)/gu,
-    },
-  ];
-
-  for (const { relation, regex } of patterns) {
-    let match: RegExpExecArray | null;
-    while ((match = regex.exec(normalized)) !== null) {
-      const clause = (match[1] ?? "").trim();
-      if (!clause) continue;
-      clauses.push({ relation, clause, matchedPhrase: match[0].trim() });
-    }
-  }
-  return clauses;
-}
-
-function matchTranscriptAnchor(
-  question: string,
-  transcriptAnchors: readonly TranscriptAnchor[] | undefined,
-):
-  | {
-      relation: "before" | "during" | "after";
-      spanStartMs: number;
-      spanEndMs: number;
-      primaryAnchor: TranscriptAnchor;
-      matchedPhrase: string;
-    }
-  | undefined {
-  if (!transcriptAnchors || transcriptAnchors.length === 0) return undefined;
-  const clauses = extractTranscriptClauses(question);
-  if (clauses.length === 0) return undefined;
-
-  let best:
-    | {
-        score: number;
-        relation: "before" | "during" | "after";
-        primaryAnchor: TranscriptAnchor;
-        matchedAnchors: TranscriptAnchor[];
-        matchedPhrase: string;
-      }
-    | undefined;
-
-  for (const candidate of clauses) {
-    const queryTokens = tokenizeContent(candidate.clause);
-    if (queryTokens.length === 0) continue;
-
-    const scoredAnchors: Array<{ anchor: TranscriptAnchor; score: number }> = [];
-    for (const anchor of transcriptAnchors) {
-      if (!Number.isFinite(anchor.atMs)) continue;
-      const anchorTokens = tokenizeContent(anchor.text);
-      if (anchorTokens.length === 0) continue;
-
-      let matchedWeight = 0;
-      let totalQueryWeight = 0;
-      let matchedCount = 0;
-      for (const qToken of queryTokens) {
-        const weight = Math.min(3, Math.max(1, qToken.length / 4));
-        totalQueryWeight += weight;
-        if (anchorTokens.some((aToken) => tokenMatches(qToken, aToken))) {
-          matchedWeight += weight;
-          matchedCount += 1;
-        }
-      }
-      if (matchedCount === 0) continue;
-      const recall = matchedWeight / totalQueryWeight;
-      if (recall < 0.35) continue;
-      // Favor stronger topic coverage and richer multi-token matches.
-      const score = recall + matchedCount * 0.15;
-      scoredAnchors.push({ anchor, score });
-    }
-
-    if (scoredAnchors.length === 0) continue;
-    scoredAnchors.sort((a, b) => b.score - a.score || b.anchor.atMs - a.anchor.atMs);
-    const top = scoredAnchors[0]!;
-    const cluster = scoredAnchors
-      .filter(
-        (entry) =>
-          entry.score >= top.score * 0.65 &&
-          Math.abs(entry.anchor.atMs - top.anchor.atMs) <= TRANSCRIPT_CLUSTER_GAP_MS,
-      )
-      .map((entry) => entry.anchor);
-
-    if (!best || top.score > best.score) {
-      best = {
-        score: top.score,
-        relation: candidate.relation,
-        primaryAnchor: top.anchor,
-        matchedAnchors: cluster,
-        matchedPhrase: candidate.matchedPhrase,
-      };
-    }
-  }
-
-  if (!best) return undefined;
-  let spanStartMs = best.primaryAnchor.atMs;
-  let spanEndMs = best.primaryAnchor.atMs;
-  let earliestAnchor = best.primaryAnchor;
-  let latestAnchor = best.primaryAnchor;
-  for (const anchor of best.matchedAnchors) {
-    if (anchor.atMs < spanStartMs) {
-      spanStartMs = anchor.atMs;
-      earliestAnchor = anchor;
-    }
-    if (anchor.atMs > spanEndMs) {
-      spanEndMs = anchor.atMs;
-      latestAnchor = anchor;
-    }
-  }
-
-  const primaryAnchor =
-    best.relation === "before"
-      ? earliestAnchor
-      : best.relation === "after"
-        ? latestAnchor
-        : best.primaryAnchor;
-
-  return {
-    relation: best.relation,
-    spanStartMs,
-    spanEndMs,
-    primaryAnchor,
-    matchedPhrase: best.matchedPhrase,
-  };
 }
 
 /**
- * Parses relative temporal cues (`"2 minutes ago"`, `"30 seconds ago"`, `"hace 2 minutos"`,
- * `"just now"`, `"earlier"`) and transcript-anchored phrases (`"before the router discussion"`,
- * `"during the Lisbon hotel part"`, `"after we talked about cloudflared"`) into a target window
- * `[windowStartMs, windowEndMs]`, explicitly flagging expired history when the window predates
- * `oldestRetainedAtMs`.
+ * Turns a planned moment (`RecallPlan.moment`, chosen by a model from the user's question) into a
+ * target window `[windowStartMs, windowEndMs]` in the `nowMs` clock, explicitly flagging expired
+ * history when the window predates `oldestRetainedAtMs`. Conversation moments name entries of
+ * `transcriptAnchors` by index.
  */
-export function parseTemporalAnchor(
-  question: string,
+export function resolveTemporalAnchor(
+  moment: RecallMoment,
   transcriptAnchors: readonly TranscriptAnchor[] | undefined,
   nowMs: number,
-  options: ParseTemporalAnchorOptions = {},
+  options: ResolveTemporalAnchorOptions = {},
 ): TemporalAnchorResult {
   const retentionMs =
     typeof options.retentionMs === "number" &&
@@ -685,125 +255,116 @@ export function parseTemporalAnchor(
     };
   }
 
-  // 1. Explicit relative time phrases ("2 minutes ago", "30 seconds ago", "hace 2 minutos")
-  // Checked before transcript clauses so phrases like "before 2 minutes ago" are never hijacked.
-  const relative = matchRelativeTimePhrase(question);
-  if (relative) {
-    const anchorAtMs = nowMs - relative.offsetMs;
-    const halfWidthMs = Math.min(maxHalf, Math.max(minHalf, Math.round(relative.offsetMs * 0.25)));
-    const windowStartMs = anchorAtMs - halfWidthMs;
-    const windowEndMs = Math.min(nowMs, anchorAtMs + halfWidthMs);
-    const status = evaluateHistoryStatus(
-      windowStartMs,
-      windowEndMs,
-      oldestRetainedAtMs,
-      retentionMs,
-      relative.matchedPhrase,
-    );
-    return {
-      matched: true,
-      kind: "relative_time",
-      windowStartMs,
-      windowEndMs,
-      anchorAtMs,
-      matchedPhrase: relative.matchedPhrase,
-      historyStatus: status.historyStatus,
-      ...(oldestRetainedAtMs !== undefined ? { oldestRetainedAtMs } : {}),
-      ...(status.diagnostic ? { diagnostic: status.diagnostic } : {}),
-    };
-  }
-
-  // 2. Transcript-anchored topic references ("before the router discussion", etc.)
-  const transcriptMatch = matchTranscriptAnchor(question, transcriptAnchors);
-  if (transcriptMatch) {
-    let windowStartMs: number;
-    let windowEndMs: number;
-    let anchorAtMs: number;
-    let kind: TemporalAnchorKind;
-
-    if (transcriptMatch.relation === "before") {
-      kind = "transcript_before";
-      anchorAtMs = transcriptMatch.spanStartMs;
-      windowStartMs = transcriptMatch.spanStartMs - TRANSCRIPT_BEFORE_SPAN_MS;
-      windowEndMs = transcriptMatch.spanStartMs;
-    } else if (transcriptMatch.relation === "after") {
-      kind = "transcript_after";
-      anchorAtMs = transcriptMatch.spanEndMs;
-      windowStartMs = transcriptMatch.spanEndMs;
-      windowEndMs = Math.min(nowMs, transcriptMatch.spanEndMs + TRANSCRIPT_AFTER_SPAN_MS);
-    } else {
-      kind = "transcript_during";
-      anchorAtMs = Math.round((transcriptMatch.spanStartMs + transcriptMatch.spanEndMs) / 2);
-      windowStartMs = transcriptMatch.spanStartMs - TRANSCRIPT_DURING_PAD_MS;
-      windowEndMs = Math.min(nowMs, transcriptMatch.spanEndMs + TRANSCRIPT_DURING_PAD_MS);
-    }
-
-    const status = evaluateHistoryStatus(
-      windowStartMs,
-      windowEndMs,
-      oldestRetainedAtMs,
-      retentionMs,
-      transcriptMatch.matchedPhrase,
-    );
-
-    return {
-      matched: true,
-      kind,
-      windowStartMs,
-      windowEndMs,
-      anchorAtMs,
-      matchedPhrase: transcriptMatch.matchedPhrase,
-      matchedTranscriptAnchor: transcriptMatch.primaryAnchor,
-      historyStatus: status.historyStatus,
-      ...(oldestRetainedAtMs !== undefined ? { oldestRetainedAtMs } : {}),
-      ...(status.diagnostic ? { diagnostic: status.diagnostic } : {}),
-    };
-  }
-
-  const normalized = stripDiacritics(question).toLowerCase();
-
-  // 3. Immediate recency ("just now", "a moment ago", "ahora mismo", "hace un momento")
-  const justNowMatch =
-    /\b(?:just\s+now|right\s+now|a\s+moment\s+ago|just\s+a\s+moment\s+ago|ahora\s+mismo|justo\s+ahora|hace\s+un\s+momento|recien)\b/u.exec(
-      normalized,
-    );
-  if (justNowMatch) {
-    const windowStartMs = Math.max(oldestRetainedAtMs ?? 0, nowMs - 15_000);
-    return {
-      matched: true,
-      kind: "just_now",
-      windowStartMs,
-      windowEndMs: nowMs,
-      anchorAtMs: nowMs,
-      matchedPhrase: justNowMatch[0],
-      historyStatus: "available",
-      ...(oldestRetainedAtMs !== undefined ? { oldestRetainedAtMs } : {}),
-    };
-  }
-
-  // 4. General earlier lookback ("earlier", "before", "a while ago", "antes")
-  const earlierMatch =
-    /\b(?:earlier|previously|a\s+while\s+ago|before|antes|hace\s+un\s+rato)\b/u.exec(normalized);
-  if (earlierMatch) {
-    return {
-      matched: true,
-      kind: "earlier_general",
-      windowStartMs: oldestRetainedAtMs ?? 0,
-      windowEndMs: nowMs,
-      matchedPhrase: earlierMatch[0],
-      historyStatus: "available",
-      ...(oldestRetainedAtMs !== undefined ? { oldestRetainedAtMs } : {}),
-    };
-  }
-
-  return {
+  const unmatched = (diagnostic?: string): TemporalAnchorResult => ({
     matched: false,
     kind: "none",
     windowStartMs: oldestRetainedAtMs ?? 0,
     windowEndMs: nowMs,
     historyStatus: "available",
     ...(oldestRetainedAtMs !== undefined ? { oldestRetainedAtMs } : {}),
+    ...(diagnostic ? { diagnostic } : {}),
+  });
+  const withStatus = (
+    result: Omit<TemporalAnchorResult, "historyStatus" | "oldestRetainedAtMs" | "diagnostic">,
+  ): TemporalAnchorResult => {
+    const status = evaluateHistoryStatus(
+      result.windowStartMs,
+      result.windowEndMs,
+      oldestRetainedAtMs,
+      retentionMs,
+      describeMoment(moment),
+    );
+    return {
+      ...result,
+      historyStatus: status.historyStatus,
+      ...(oldestRetainedAtMs !== undefined ? { oldestRetainedAtMs } : {}),
+      ...(status.diagnostic ? { diagnostic: status.diagnostic } : {}),
+    };
   };
+
+  switch (moment.kind) {
+    case "seconds_ago": {
+      if (!Number.isFinite(moment.seconds) || moment.seconds < 0) return unmatched();
+      const offsetMs = Math.round(moment.seconds * 1_000);
+      const anchorAtMs = nowMs - offsetMs;
+      const halfWidthMs = Math.min(maxHalf, Math.max(minHalf, Math.round(offsetMs * 0.25)));
+      return withStatus({
+        matched: true,
+        kind: "relative_time",
+        windowStartMs: anchorAtMs - halfWidthMs,
+        windowEndMs: Math.min(nowMs, anchorAtMs + halfWidthMs),
+        anchorAtMs,
+      });
+    }
+
+    case "conversation": {
+      const chosen = moment.anchors.flatMap((index) => {
+        const anchor = transcriptAnchors?.[index];
+        return anchor && Number.isFinite(anchor.atMs) ? [anchor] : [];
+      });
+      if (chosen.length === 0) {
+        return unmatched(
+          "The planned conversation moment names no turn in the supplied transcript, so the window was not narrowed.",
+        );
+      }
+      const earliest = chosen.reduce((a, b) => (b.atMs < a.atMs ? b : a));
+      const latest = chosen.reduce((a, b) => (b.atMs > a.atMs ? b : a));
+      const spanStartMs = earliest.atMs;
+      const spanEndMs = latest.atMs;
+      if (moment.relation === "before") {
+        return withStatus({
+          matched: true,
+          kind: "transcript_before",
+          windowStartMs: spanStartMs - TRANSCRIPT_BEFORE_SPAN_MS,
+          windowEndMs: spanStartMs,
+          anchorAtMs: spanStartMs,
+          matchedTranscriptAnchor: earliest,
+        });
+      }
+      if (moment.relation === "after") {
+        return withStatus({
+          matched: true,
+          kind: "transcript_after",
+          windowStartMs: spanEndMs,
+          windowEndMs: Math.min(nowMs, spanEndMs + TRANSCRIPT_AFTER_SPAN_MS),
+          anchorAtMs: spanEndMs,
+          matchedTranscriptAnchor: latest,
+        });
+      }
+      return withStatus({
+        matched: true,
+        kind: "transcript_during",
+        windowStartMs: spanStartMs - TRANSCRIPT_DURING_PAD_MS,
+        windowEndMs: Math.min(nowMs, spanEndMs + TRANSCRIPT_DURING_PAD_MS),
+        anchorAtMs: Math.round((spanStartMs + spanEndMs) / 2),
+        matchedTranscriptAnchor: chosen[0]!,
+      });
+    }
+
+    case "just_now":
+      return {
+        matched: true,
+        kind: "just_now",
+        windowStartMs: Math.max(oldestRetainedAtMs ?? 0, nowMs - 15_000),
+        windowEndMs: nowMs,
+        anchorAtMs: nowMs,
+        historyStatus: "available",
+        ...(oldestRetainedAtMs !== undefined ? { oldestRetainedAtMs } : {}),
+      };
+
+    case "earlier":
+      return {
+        matched: true,
+        kind: "earlier_general",
+        windowStartMs: oldestRetainedAtMs ?? 0,
+        windowEndMs: nowMs,
+        historyStatus: "available",
+        ...(oldestRetainedAtMs !== undefined ? { oldestRetainedAtMs } : {}),
+      };
+
+    case "unspecified":
+      return unmatched();
+  }
 }
 
 function isValidLuma(luma: LumaPlane, exactLength = false): boolean {
@@ -1206,98 +767,34 @@ export function selectDistinctSharpFrames(
     });
 }
 
-const OCR_PATTERNS: Array<{ label: string; regex: RegExp }> = [
-  {
-    label: "serial number",
-    regex: /\b(?:serial\s*(?:number|no\.?|#)?|s\/n|numero\s+de\s+serie)\b/u,
-  },
-  { label: "label", regex: /\b(?:read\s+(?:the\s+)?label|on\s+the\s+label|etiqueta|sticker)\b/u },
-  {
-    label: "error text",
-    regex:
-      /\b(?:what\s+does\s+the\s+error\s+say|error\s+(?:message|code|text)|mensaje\s+de\s+error|codigo\s+de\s+error)\b/u,
-  },
-  { label: "zoom in", regex: /\b(?:zoom\s+in|closer\s+look|acerca(?:r)?\s+la\s+imagen)\b/u },
-  { label: "ocr", regex: /\bocr\b/u },
-  {
-    label: "small text",
-    regex:
-      /\b(?:small\s+text|fine\s+print|tiny\s+(?:text|print|letters)|texto\s+pequeno|letra\s+pequena)\b/u,
-  },
-  {
-    label: "read text",
-    regex:
-      /\b(?:read\s+(?:that|this|it|the\s+\w+)|what\s+does\s+(?:it|that|this|the\s+\w+)\s+say|que\s+(?:pone|dice)|lee(?:me)?\s+(?:eso|esto|la|el))\b/u,
-  },
-  {
-    label: "identifier",
-    regex:
-      /\b(?:part\s+number|model\s+number|mac\s+address|ip\s+address|wi-?fi\s+password|passcode|barcode|qr\s+code|receipt|invoice|ingredients|license\s+plate)\b/u,
-  },
-];
-
-function extractSpatialRegionHint(normalized: string): NormalizedCropRect | undefined {
-  if (/\b(?:top|upper)[\s-]+left|arriba\s+a\s+la\s+izquierda\b/u.test(normalized)) {
-    return { x: 0, y: 0, width: 0.6, height: 0.6, label: "top-left" };
-  }
-  if (/\b(?:top|upper)[\s-]+right|arriba\s+a\s+la\s+derecha\b/u.test(normalized)) {
-    return { x: 0.4, y: 0, width: 0.6, height: 0.6, label: "top-right" };
-  }
-  if (/\b(?:bottom|lower)[\s-]+left|abajo\s+a\s+la\s+izquierda\b/u.test(normalized)) {
-    return { x: 0, y: 0.4, width: 0.6, height: 0.6, label: "bottom-left" };
-  }
-  if (/\b(?:bottom|lower)[\s-]+right|abajo\s+a\s+la\s+derecha\b/u.test(normalized)) {
-    return { x: 0.4, y: 0.4, width: 0.6, height: 0.6, label: "bottom-right" };
-  }
-  if (/\b(?:at\s+the\s+top|top\s+(?:half|edge|part)|upper\s+half|arriba)\b/u.test(normalized)) {
-    return { x: 0, y: 0, width: 1, height: 0.6, label: "top" };
-  }
-  if (
-    /\b(?:at\s+the\s+bottom|bottom\s+(?:half|edge|part)|lower\s+half|abajo)\b/u.test(normalized)
-  ) {
-    return { x: 0, y: 0.4, width: 1, height: 0.6, label: "bottom" };
-  }
-  if (/\b(?:on\s+the\s+left|left\s+(?:side|half)|a\s+la\s+izquierda)\b/u.test(normalized)) {
-    return { x: 0, y: 0, width: 0.6, height: 1, label: "left" };
-  }
-  if (/\b(?:on\s+the\s+right|right\s+(?:side|half)|a\s+la\s+derecha)\b/u.test(normalized)) {
-    return { x: 0.4, y: 0, width: 0.6, height: 1, label: "right" };
-  }
-  return undefined;
-}
+const REGION_RECTS: Record<RecallRegion, NormalizedCropRect> = {
+  "top-left": { x: 0, y: 0, width: 0.6, height: 0.6, label: "top-left" },
+  "top-right": { x: 0.4, y: 0, width: 0.6, height: 0.6, label: "top-right" },
+  "bottom-left": { x: 0, y: 0.4, width: 0.6, height: 0.6, label: "bottom-left" },
+  "bottom-right": { x: 0.4, y: 0.4, width: 0.6, height: 0.6, label: "bottom-right" },
+  top: { x: 0, y: 0, width: 1, height: 0.6, label: "top" },
+  bottom: { x: 0, y: 0.4, width: 1, height: 0.6, label: "bottom" },
+  left: { x: 0, y: 0, width: 0.6, height: 1, label: "left" },
+  right: { x: 0.4, y: 0, width: 0.6, height: 1, label: "right" },
+  center: { x: 0.15, y: 0.15, width: 0.7, height: 0.7, label: "center" },
+};
 
 /**
- * Detects whether a user question asks for fine-detail reading / OCR (`"read the serial number"`,
- * `"read the label"`, `"what does the error say"`, `"zoom in"`, `"OCR"`, etc.) and suggests
- * focused crop regions.
+ * Turns the plan's fine-detail judgment into full-resolution preference and focused crop regions:
+ * the region the user named, then the center.
  */
-export function detectOcrDetailIntent(question: string): OcrDetailIntent {
-  const normalized = stripDiacritics(question).toLowerCase();
-  let matchedCue: string | undefined;
-  for (const pattern of OCR_PATTERNS) {
-    if (pattern.regex.test(normalized)) {
-      matchedCue = pattern.label;
-      break;
-    }
+export function detailIntentFromPlan(
+  plan: Pick<RecallPlan, "fineDetail" | "region">,
+): OcrDetailIntent {
+  if (!plan.fineDetail) {
+    return { isOcrOrFineDetail: false, preferFullResolution: false, suggestedCrops: [] };
   }
-  if (!matchedCue) {
-    return {
-      isOcrOrFineDetail: false,
-      preferFullResolution: false,
-      suggestedCrops: [],
-    };
-  }
-  const hinted = extractSpatialRegionHint(normalized);
-  const center: NormalizedCropRect = {
-    x: 0.15,
-    y: 0.15,
-    width: 0.7,
-    height: 0.7,
-    label: "center",
-  };
+  const center = { ...REGION_RECTS.center };
+  const hinted =
+    plan.region && plan.region !== "center" ? { ...REGION_RECTS[plan.region] } : undefined;
   return {
     isOcrOrFineDetail: true,
-    matchedCue,
+    ...(plan.region ? { region: plan.region } : {}),
     preferFullResolution: true,
     suggestedCrops: hinted ? [hinted, center] : [center],
   };
@@ -1424,11 +921,11 @@ function normalizeRequestedCrops(
 
 /**
  * Purely on-demand historical frame recall from the in-memory `FrameBuffer`:
- * 1. Resolves relative time or transcript-anchored phrases (`parseTemporalAnchor`).
+ * 1. Resolves the planned moment into a time window (`resolveTemporalAnchor`).
  * 2. Explicitly returns `historyStatus: "expired"` with ZERO frames if the target window predates
  *    the oldest retained frame (never silently substituting unrelated recent frames).
  * 3. Ranks candidates by local sharpness + visual distinctiveness (`selectDistinctSharpFrames`).
- * 4. For fine-text / OCR questions, prioritizes full-resolution sharpest frames and optionally
+ * 4. When the plan asks for fine detail, prioritizes full-resolution sharpest frames and optionally
  *    materializes focused region crops via `cropFrame`.
  */
 export async function recallFramesFromBuffer(
@@ -1438,9 +935,9 @@ export async function recallFramesFromBuffer(
   const oldest = buffer.oldest();
   const oldestRetainedAtMs = oldest?.atMs;
   const retentionMs = buffer.retentionMs();
-  const ocrIntent = detectOcrDetailIntent(options.question);
-  const temporalAnchor = parseTemporalAnchor(
-    options.question,
+  const ocrIntent = detailIntentFromPlan(options.plan);
+  const temporalAnchor = resolveTemporalAnchor(
+    options.plan.moment,
     options.transcriptAnchors,
     options.nowMs,
     {
@@ -1624,7 +1121,7 @@ export async function recallFramesFromBuffer(
   }
 
   // Materialize high-resolution focused region crop(s) around the sharpest selected frame when
-  // an OCR/fine-detail question is detected and a cropper is configured.
+  // the plan asks for fine detail and a cropper is configured.
   let materializedCropCount = 0;
   if (reserveCropSlots > 0 && options.cropFrame && sharpestPick) {
     for (const region of cropRegions.slice(0, reserveCropSlots)) {

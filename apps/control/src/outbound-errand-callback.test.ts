@@ -228,6 +228,10 @@ describe("First Acceptance Slice E2E: Repair shop outbound -> callback across si
     const ledger1 = new Ledger(dbPath);
     const control1 = new FakePhoneLineControl();
     const orch1 = new OutboundErrandOrchestrator({
+      judgeErrand: async ({ turns }) => ({
+        verdict: "callback",
+        evidence: turns.findLastIndex((t) => t.speaker === "venue"),
+      }),
       store: ledger1.phoneErrands,
       readSessionThreadGeneration: () => 3,
       getPhoneLineSettings: () => makeSettings(),
@@ -303,6 +307,7 @@ describe("First Acceptance Slice E2E: Repair shop outbound -> callback across si
     cleanups.push(() => ledger2.close());
     const control2 = new FakePhoneLineControl();
     const orch2 = new OutboundErrandOrchestrator({
+      judgeCallback: reviewUpdate,
       store: ledger2.phoneErrands,
       readSessionThreadGeneration: () => 4,
       getPhoneLineSettings: () => makeSettings(),
@@ -443,7 +448,9 @@ describe("First Acceptance Slice E2E: Repair shop outbound -> callback across si
 
     // Bex notified once for initial outbound + once for callback = 2 total messages.
     expect(chats).toHaveLength(2);
-    expect(chats[1]!.text).toContain("Callback update — Taller Ciclos Norte (Confirmed)");
+    expect(chats[1]!.text).toContain(
+      "Callback update — Taller Ciclos Norte (Information received)",
+    );
     expect(chats[1]!.text).toContain("52,50 euros");
     expect(chats[1]!.text).toContain("TK-402");
     expect(retainedMemories).toHaveLength(1);
@@ -478,6 +485,7 @@ describe("Inbound callback edge cases: ambiguous switchboard, unrelated caller, 
     const chats: OwnerChatDeliveryInput[] = [];
     let spoken = "Clínica Centro";
     const orch = new OutboundErrandOrchestrator({
+      judgeCallback: reviewUpdate,
       readSessionEvents: () => [makeTurnEvent("UserTurnFinal", spoken)],
       getPhoneLineSettings: () => makeSettings(),
       phoneLineControl: new FakePhoneLineControl(),
@@ -773,6 +781,7 @@ describe("Inbound callback edge cases: ambiguous switchboard, unrelated caller, 
     const vault = await createIsolatedVault("# Now\n\n## Waiting\n- manual item\n");
     const chats: OwnerChatDeliveryInput[] = [];
     const orch = new OutboundErrandOrchestrator({
+      judgeCallback: reviewUpdate,
       getPhoneLineSettings: () => makeSettings(),
       phoneLineControl: new FakePhoneLineControl(),
       nowFollowup: () => vault.writer,
@@ -1264,6 +1273,10 @@ describe("Autonomous guardrails: business hours, retry cap, alternate venues + s
     const control = new FakePhoneLineControl();
     let now = new Date("2026-12-19T20:30:00.000Z"); // Saturday 20:30 UTC (closed)
     const orch = new OutboundErrandOrchestrator({
+      judgeErrand: async ({ turns }) => ({
+        verdict: "callback",
+        evidence: turns.findLastIndex((t) => t.speaker === "venue"),
+      }),
       getPhoneLineSettings: () => makeSettings(),
       phoneLineControl: control,
       schedulerIntervalMs: 0,
@@ -1345,6 +1358,7 @@ describe("Autonomous guardrails: business hours, retry cap, alternate venues + s
     const control = new FakePhoneLineControl();
     let now = new Date("2026-12-18T16:30:00.000Z"); // Friday 16:30 UTC (open)
     const orch = new OutboundErrandOrchestrator({
+      judgeErrand: async () => ({ verdict: "callback", evidence: 0 }),
       getPhoneLineSettings: () => makeSettings(),
       phoneLineControl: control,
       schedulerIntervalMs: 0,
@@ -1451,7 +1465,9 @@ describe("Autonomous guardrails: business hours, retry cap, alternate venues + s
 
   test("alternate venue triggers ONLY when authorized + primary definitively unavailable + commitment_locked === false", async () => {
     const control = new FakePhoneLineControl();
+    const outcomes: Array<"declined" | "agreed" | "possible"> = ["declined", "agreed", "possible"];
     const orch = new OutboundErrandOrchestrator({
+      judgeErrand: async () => ({ verdict: outcomes.shift()!, evidence: 0 }),
       getPhoneLineSettings: () => makeSettings(),
       phoneLineControl: control,
       now: () => new Date("2026-12-19T11:00:00.000Z"),
@@ -1552,7 +1568,7 @@ describe("Autonomous guardrails: business hours, retry cap, alternate venues + s
     expect(control.placeCalls).toEqual([]);
   });
 
-  test("standing policy auto-authorizes in-policy budgets, fees, substitutions, and preferences without nagging Bex, while out-of-policy creates a decision card", async () => {
+  test("standing policy accepts complete proposals only for transactions and permitted actions", async () => {
     const chats: OwnerChatDeliveryInput[] = [];
     const control = new FakePhoneLineControl();
     const orch = new OutboundErrandOrchestrator({
@@ -1571,61 +1587,68 @@ describe("Autonomous guardrails: business hours, retry cap, alternate venues + s
       venueName: "Taller Norte",
       phoneNumber: REPAIR_SHOP_NUMBER,
       policy: {
+        permittedActions: ["purchase"],
         maxBudgetEur: 70,
         maxFeeEur: 10,
         approvedSubstitutions: ["organic pads"],
-        standingPreferences: ["afternoon pickup"],
       },
     });
     if (dialed.status !== "dialing") throw new Error("Expected dialing");
     expect(dialed.brief.renderedPrompt).not.toContain("70 €");
     expect(dialed.brief.renderedPrompt).not.toContain("organic pads");
 
-    orch.claimPendingOutboundCall({
+    const active = orch.claimPendingOutboundCall({
       phoneSessionId: "phone-policy-1",
       dialedNumber: REPAIR_SHOP_NUMBER,
       callDirection: "outbound",
-    });
+    })!;
+    const setMandate = (action: "information" | "transaction") =>
+      Object.assign(active.brief, { mandate: { action } });
+    const proposal = {
+      action: "purchase" as const,
+      totalEur: 55,
+      fees: [{ description: "Handling", amountEur: 5 }],
+      substitutions: [{ original: "metallic pads", replacement: "organic pads" }],
+      otherTerms: [],
+    };
+    const escalate = (
+      escalationId: string,
+      overrides: Partial<Parameters<typeof orch.handleOwnerEscalation>[0]> = {},
+    ) =>
+      orch.handleOwnerEscalation({
+        escalationId,
+        sessionId: "phone-policy-1",
+        summary: "They can fit organic pads for 55 €, including 5 € handling.",
+        question: "Do you approve?",
+        urgency: "normal",
+        createdAt: "2026-12-19T11:01:00.000Z",
+        ...overrides,
+      });
 
-    // In-policy price (55 € <= 70 €) -> auto-authorized, ZERO chat / decision card!
-    const inBudget = await orch.handleOwnerEscalation({
-      escalationId: "esc-in-budget",
-      sessionId: "phone-policy-1",
-      summary: "Total quote is 55 €.",
-      question: "Approve 55 €?",
-      urgency: "normal",
-      createdAt: "2026-12-19T11:01:00.000Z",
-    });
-    expect(inBudget.channel).toBe("standing_policy");
-    expect(inBudget.delivered).toBe(true);
+    // The wording of the question does not affect the decision.
+    setMandate("transaction");
+    for (const question of ["Approve 55 €?", "Do you approve 55 €?", "¿Te parece bien?"]) {
+      const accepted = await escalate("esc-in-policy", { question, proposal });
+      expect(accepted).toMatchObject({ channel: "standing_policy", delivered: true });
+      expect(accepted.note).not.toContain("organic pads");
+    }
     expect(chats).toHaveLength(0);
     expect(orch.store.getPendingDecisionCardForErrand(dialed.errandId)).toBeUndefined();
 
-    // In-policy substitution -> auto-authorized, ZERO chat / decision card!
-    const inSub = await orch.handleOwnerEscalation({
-      escalationId: "esc-in-sub",
-      sessionId: "phone-policy-1",
-      summary: "Metallic pads are out of stock; they offer organic pads instead.",
-      question: "Substitute with organic pads?",
-      urgency: "normal",
-      createdAt: "2026-12-19T11:02:00.000Z",
-    });
-    expect(inSub.channel).toBe("standing_policy");
-    expect(inSub.note).not.toContain("organic pads");
-    expect(chats).toHaveLength(0);
-
-    // Out-of-policy fee (25 € > 10 € cap) -> escalates to Bex & creates durable decision card!
-    const overFee = await orch.handleOwnerEscalation({
-      escalationId: "esc-over-fee",
-      sessionId: "phone-policy-1",
-      summary: "Shop requires a 25 € express surcharge fee.",
-      question: "Approve 25 € express fee?",
-      urgency: "high",
-      createdAt: "2026-12-19T11:03:00.000Z",
-    });
-    expect(overFee.channel).toBe("overseer_owner_chat");
+    // The same offer on an enquiry goes to the owner.
+    setMandate("information");
+    expect((await escalate("esc-enquiry", { proposal })).channel).toBe("overseer_owner_chat");
     expect(chats).toHaveLength(1);
     expect(orch.store.getPendingDecisionCardForErrand(dialed.errandId)).toBeDefined();
+
+    // Text without a structured proposal grants nothing.
+    setMandate("transaction");
+    const textOnly = await escalate("esc-text-only", {
+      summary: "The price is €20.",
+      question: "Approve €20?",
+    });
+    expect(textOnly.channel).toBe("overseer_owner_chat");
+    expect(chats).toHaveLength(2);
   });
 
   test("daemon crash during active order recovers errand to uncertain + commitmentLocked and forces check-status-first on resume", async () => {
@@ -1677,7 +1700,7 @@ describe("Autonomous guardrails: business hours, retry cap, alternate venues + s
     const resumed = await orch2.resumeErrandWithOwnerAnswer(
       dialed.errandId,
       "Please check whether the order went through.",
-      { source: "owner_chat" },
+      { source: "owner_chat", decision: "status" },
     );
     expect(resumed.action).toBe("dialing");
     const pending = orch2.pendingCalls().find((p) => p.errandId === dialed.errandId)!;
@@ -1895,6 +1918,7 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
     });
 
     const orch1 = new OutboundErrandOrchestrator({
+      judgeCallback: reviewUpdate,
       store: ledger1.phoneErrands,
       getPhoneLineSettings: () => makeSettings(),
       phoneLineControl: new FakePhoneLineControl(),
@@ -1931,6 +1955,7 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
     const ledger2 = new Ledger(dbPath);
     cleanups.push(() => ledger2.close());
     const orch2 = new OutboundErrandOrchestrator({
+      judgeCallback: reviewUpdate,
       store: ledger2.phoneErrands,
       getPhoneLineSettings: () => makeSettings(),
       phoneLineControl: new FakePhoneLineControl(),
@@ -1958,7 +1983,9 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
     await orch2.processScheduledWork(new Date("2026-12-19T11:15:00.000Z"));
     expect(closureCalls).toBe(1);
     expect(ownerDeliveries).toHaveLength(1);
-    expect(ownerDeliveries[0]?.text).toContain("Callback update — Taller Ciclos Norte (Confirmed)");
+    expect(ownerDeliveries[0]?.text).toContain(
+      "Callback update — Taller Ciclos Norte (Information received)",
+    );
     const nowAfterRecovery = vault.readNow();
     expect(nowAfterRecovery).toContain("- [x]");
     expect(
@@ -1974,6 +2001,8 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
     const waiting = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     const orch = new OutboundErrandOrchestrator({
+      judgeCallback: reviewUpdate,
+      judgeErrand: async () => ({ verdict: "callback", evidence: 0 }),
       getPhoneLineSettings: () => makeSettings(),
       phoneLineControl: new FakePhoneLineControl(),
       schedulerIntervalMs: 0,
@@ -1989,6 +2018,7 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
     cleanups.push(() => orch.close());
     const first = await orch.executeOutboundErrand("owner", {
       goal: "Ask for bike brake price ticket BK-4821",
+      mandate: { action: "information", requested: ["price"] },
       venueName: "North Bike",
       phoneNumber: REPAIR_SHOP_NUMBER,
     });
@@ -2025,9 +2055,14 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
     const vault = await createIsolatedVault("# Now\n\n## Waiting\n");
     const errandId = "revision-guard";
     let writes = 0;
+    const resolutionSteps: Array<"callback" | "answered"> = ["callback", "callback", "answered"];
     let excluded = true;
     let retained = 0;
     const orch = new OutboundErrandOrchestrator({
+      judgeCallback: async (input) => ({
+        ...(await reviewUpdate(input)),
+        verdict: resolutionSteps.shift()!,
+      }),
       getPhoneLineSettings: () => makeSettings(),
       schedulerIntervalMs: 0,
       nowFollowup: () => ({
@@ -2080,6 +2115,7 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
     const now = new Date("2026-12-19T14:00:00.000Z");
     let firstScrub = true;
     const orch = new OutboundErrandOrchestrator({
+      judgeCallback: reviewUpdate,
       getPhoneLineSettings: () => makeSettings(),
       phoneLineControl: control,
       schedulerIntervalMs: 0,
@@ -2147,6 +2183,7 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
       return realResolveFollowup(input, isCurrent);
     };
     const orch = new OutboundErrandOrchestrator({
+      judgeCallback: reviewUpdate,
       getPhoneLineSettings: () => makeSettings(),
       phoneLineControl: new FakePhoneLineControl(),
       nowFollowup: () => vault.writer,
@@ -2675,6 +2712,7 @@ describe("Round 1 Review, Security & Crash-Reconciliation Regressions (S1-S18 + 
     // Restart -> recoverOnStartup makes stale idempotent effects reclaimable -> replay completes BOTH once!
     const ledgerA2 = new Ledger(dbPath);
     const orchA2 = new OutboundErrandOrchestrator({
+      judgeCallback: reviewUpdate,
       store: ledgerA2.phoneErrands,
       getPhoneLineSettings: () => makeSettings(),
       nowFollowup: () => vault.writer,
@@ -2734,7 +2772,7 @@ describe("Round 1 Review, Security & Crash-Reconciliation Regressions (S1-S18 + 
     const nowBeforeReplayB = vault.readNow();
     await dedupingDeliverChat({
       sessionId: "owner-1",
-      text: "Callback update — Taller Ciclos Norte (Confirmed)",
+      text: "Callback update — Taller Ciclos Norte (Information received)",
       turnId: "errand-callback:errand_crash_after_fx:phone-cb-crash-b",
     });
     expect(persistedChatMessages).toHaveLength(2);
@@ -2764,6 +2802,7 @@ describe("Round 1 Review, Security & Crash-Reconciliation Regressions (S1-S18 + 
     const ledgerB2 = new Ledger(dbPath);
     cleanups.push(() => ledgerB2.close());
     const orchB2 = new OutboundErrandOrchestrator({
+      judgeCallback: reviewUpdate,
       store: ledgerB2.phoneErrands,
       getPhoneLineSettings: () => makeSettings(),
       nowFollowup: () => vault.writer,
@@ -2850,6 +2889,7 @@ describe("Round 1 Review, Security & Crash-Reconciliation Regressions (S1-S18 + 
   test("S10: concurrent handleInboundCallEnded hooks race synchronously and process the callback exactly once", async () => {
     const chats: OwnerChatDeliveryInput[] = [];
     const orch = new OutboundErrandOrchestrator({
+      judgeCallback: reviewUpdate,
       getPhoneLineSettings: () => makeSettings(),
       phoneLineControl: new FakePhoneLineControl(),
       deliverOwnerChat: async (input) => {
@@ -2901,6 +2941,10 @@ describe("Round 1 Review, Security & Crash-Reconciliation Regressions (S1-S18 + 
     const control = new FakePhoneLineControl();
     const now = new Date("2026-12-19T14:00:00.000Z");
     const orch = new OutboundErrandOrchestrator({
+      judgeErrand: async ({ turns }) => ({
+        verdict: "declined",
+        evidence: turns.findLastIndex((t) => t.speaker === "venue"),
+      }),
       getPhoneLineSettings: () => makeSettings(),
       phoneLineControl: control,
       schedulerIntervalMs: 0,
@@ -3083,3 +3127,14 @@ describe("Round 1 Review, Security & Crash-Reconciliation Regressions (S1-S18 + 
     expect(liveInjections[0]!.brief).toContain("approve 80 EUR");
   });
 });
+
+async function reviewUpdate({
+  turns,
+  prices,
+}: Parameters<import("@overseer/provider-openai").ErrandJudge>[0]) {
+  return {
+    verdict: "answered" as const,
+    evidence: turns.findIndex((t) => t.speaker === "venue"),
+    price: prices?.at(-1),
+  };
+}

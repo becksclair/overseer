@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
+import { PHONE_ERRAND_COMMITMENT_ACTIONS } from "@overseer/protocol";
 import { z } from "zod";
 import { OUTBOUND_OWNER_ESCALATION_TOOL_NAME } from "./external-phone-policy.ts";
 import {
@@ -24,9 +25,52 @@ const boundedText = (max: number) =>
 export const escalateToOwnerUrgencySchema = z.enum(["low", "normal", "high"]);
 export type EscalateToOwnerUrgency = z.infer<typeof escalateToOwnerUrgencySchema>;
 
+/** One complete offer the venue has made. Every field is required so omissions are explicit. */
+export const phoneErrandProposalSchema = z
+  .strictObject({
+    action: z
+      .enum(PHONE_ERRAND_COMMITMENT_ACTIONS)
+      .describe(
+        "What accepting would commit Bex to: purchase (buy goods or a service) or booking (reserve a slot or table).",
+      ),
+    totalEur: z
+      .number()
+      .finite()
+      .nonnegative()
+      .max(1_000_000)
+      .nullable()
+      .describe(
+        "Everything Bex would pay in euros, including all fees. Null if the venue has not given a clear euro total.",
+      ),
+    fees: z
+      .array(
+        z.strictObject({
+          description: boundedText(160),
+          amountEur: z.number().finite().nonnegative().max(1_000_000),
+        }),
+      )
+      .max(16)
+      .describe("Each fee or surcharge already counted in totalEur. Empty if there are none."),
+    substitutions: z
+      .array(z.strictObject({ original: boundedText(160), replacement: boundedText(160) }))
+      .max(24)
+      .describe("Each item the venue would replace. Empty if there are none."),
+    otherTerms: z
+      .array(boundedText(300))
+      .max(24)
+      .describe(
+        "Every other condition, uncertainty or difference from Bex's request, such as a new time, a deposit, a stored card or a fee of unknown size. Empty only if nothing else applies.",
+      ),
+  })
+  .describe(
+    "Include only when the venue has made an offer that Bex's errand may cover. Omit for questions, missing details or any other commitment.",
+  );
+export type PhoneErrandProposal = z.infer<typeof phoneErrandProposalSchema>;
+
 export const escalateToOwnerArgsSchema = z.strictObject({
   summary: boundedText(500),
   question: boundedText(500),
+  proposal: phoneErrandProposalSchema.optional(),
   urgency: escalateToOwnerUrgencySchema.optional(),
 });
 
@@ -35,6 +79,7 @@ export type OwnerPhoneEscalation = Readonly<{
   sessionId: string;
   summary: string;
   question: string;
+  proposal?: PhoneErrandProposal;
   urgency: EscalateToOwnerUrgency;
   createdAt: string;
 }>;
@@ -85,6 +130,28 @@ async function cleanField(
   return asyncScrubbed.replace(/[\r\n\t\p{Cc}]+/gu, " ").trim();
 }
 
+/** Scrubs proposal text. Returns undefined if scrubbing empties a term, so no term is lost. */
+async function cleanProposal(
+  proposal: PhoneErrandProposal,
+  clean: (raw: string) => Promise<string>,
+): Promise<PhoneErrandProposal | undefined> {
+  const cleaned: PhoneErrandProposal = {
+    ...proposal,
+    fees: await Promise.all(
+      proposal.fees.map(async (fee) => ({ ...fee, description: await clean(fee.description) })),
+    ),
+    substitutions: await Promise.all(
+      proposal.substitutions.map(async (item) => ({
+        original: await clean(item.original),
+        replacement: await clean(item.replacement),
+      })),
+    ),
+    otherTerms: await Promise.all(proposal.otherTerms.map(clean)),
+  };
+  const parsed = phoneErrandProposalSchema.safeParse(cleaned);
+  return parsed.success ? parsed.data : undefined;
+}
+
 /**
  * Outbound-errand escalation tool allowing the assistant to ask Bex a bounded question mid-call
  * (for example when a shop/venue asks for an unapproved spend or missing preference).
@@ -104,7 +171,9 @@ export function bindOwnerEscalationTool(
         description:
           "Escalate a concrete decision or missing critical detail to Bex during an outbound errand call " +
           "(for example an unexpected fee, deposit, alternative slot, or missing preference). " +
-          "Provide a concise summary of what happened and the specific question for Bex.",
+          "Provide a concise summary of what happened and the specific question for Bex. " +
+          "When the venue makes an offer, also submit it as a complete structured proposal. Bex's standing " +
+          "policy may authorize it immediately. Bex reads only the summary and question, so state every term there too.",
         inputSchema: escalateToOwnerArgsSchema,
         validateRawArguments: true as const,
       },
@@ -118,6 +187,9 @@ export function bindOwnerEscalationTool(
 
       const summary = await cleanField(parsed.data.summary, options);
       const question = await cleanField(parsed.data.question, options);
+      const proposal =
+        parsed.data.proposal &&
+        (await cleanProposal(parsed.data.proposal, (raw) => cleanField(raw, options)));
       if (!current()) return stale;
       if (!summary || !question) return invalid;
 
@@ -127,6 +199,7 @@ export function bindOwnerEscalationTool(
         sessionId: options.sessionId,
         summary,
         question,
+        ...(proposal ? { proposal } : {}),
         urgency,
         createdAt: now().toISOString(),
       };

@@ -54,6 +54,35 @@ function harness() {
   return { runtime, sockets, control };
 }
 
+/** Connects, lets the model ask to end the call in the caller's turn, and drops the socket. */
+async function endThenDrop(release: boolean) {
+  const h = harness();
+  const connecting = h.runtime.connect();
+  const first = h.sockets[0]!;
+  first.open();
+  first.message({ setupComplete: {} });
+  await connecting;
+  h.runtime.transport.sendAudio("caller", { mimeType: "audio/pcm;rate=16000", data: "AQID" });
+  first.message({
+    toolCall: { functionCalls: [{ id: "end-1", name: "end_voice_call", args: {} }] },
+  });
+  if (release) {
+    first.message({ serverContent: { generationComplete: true, turnComplete: true } });
+    h.runtime.transport.releaseTurn(h.runtime.transport.activeTurn!);
+  }
+  first.message({ sessionResumptionUpdate: { resumable: true, newHandle: "resume-1" } });
+  first.closeFromProvider({ code: 1006 });
+  const reconnecting = h.runtime.reconnect("transport-closed");
+  const second = h.sockets[1]!;
+  second.open();
+  second.message({ setupComplete: {} });
+  await reconnecting;
+  const ends = h.control.filter(
+    (message) => message.type === "gemini.tool.call" && message.name === "end_voice_call",
+  );
+  return { ...h, second, ends };
+}
+
 describe.skipIf(!geminiEnabled(process.env))("GeminiLiveRuntime", () => {
   test("maps only finalized snapshot dialogue into chronological native Gemini roles", () => {
     expect(
@@ -225,7 +254,7 @@ describe.skipIf(!geminiEnabled(process.env))("GeminiLiveRuntime", () => {
     ]);
   });
 
-  test("a model tool call cannot turn a farewell into a hangup", async () => {
+  test("the model's call end reaches the daemon once, after its turn settles", async () => {
     const { runtime, sockets, control } = harness();
     const connecting = runtime.connect();
     const socket = sockets[0]!;
@@ -233,7 +262,7 @@ describe.skipIf(!geminiEnabled(process.env))("GeminiLiveRuntime", () => {
     socket.message({ setupComplete: {} });
     await connecting;
     runtime.transport.sendAudio("caller", { mimeType: "audio/pcm;rate=16000", data: "AQID" });
-    socket.message({ serverContent: { inputTranscription: { text: "Night." } } });
+    socket.message({ serverContent: { inputTranscription: { text: "Night, I'm off." } } });
     socket.message({
       toolCall: { functionCalls: [{ id: "early", name: "end_voice_call", args: {} }] },
     });
@@ -241,6 +270,90 @@ describe.skipIf(!geminiEnabled(process.env))("GeminiLiveRuntime", () => {
     expect(JSON.parse(socket.sent.at(-1)!).toolResponse.functionResponses[0].response.status).toBe(
       "deferred",
     );
+    socket.message({ serverContent: { generationComplete: true, turnComplete: true } });
+    runtime.transport.releaseTurn(runtime.transport.activeTurn!);
+    expect(control.filter((message) => message.type === "gemini.tool.call")).toMatchObject([
+      { providerCallId: "early", name: "end_voice_call", generation: 1 },
+    ]);
+    const sent = socket.sent.length;
+    runtime.acceptControlMessage({
+      schemaVersion: 1,
+      type: "gemini.tool.result",
+      logicalCallId: "live-1",
+      generation: 1,
+      providerCallId: "early",
+      name: "end_voice_call",
+      result: { status: "ending" },
+    });
+    // The provider already has its answer, so the daemon's result is not sent again.
+    expect(socket.sent).toHaveLength(sent);
+    runtime.close();
+  });
+
+  test.each(["interrupted", "withdrawn", "cancelled"])(
+    "a call end the caller %s before the turn settles is never sent",
+    async (how) => {
+      const { runtime, sockets, control } = harness();
+      const connecting = runtime.connect();
+      const socket = sockets[0]!;
+      socket.open();
+      socket.message({ setupComplete: {} });
+      await connecting;
+      runtime.transport.sendAudio("caller", { mimeType: "audio/pcm;rate=16000", data: "AQID" });
+      socket.message({
+        toolCall: { functionCalls: [{ id: "early", name: "end_voice_call", args: {} }] },
+      });
+      if (how === "interrupted") socket.message({ serverContent: { interrupted: true } });
+      if (how === "withdrawn") runtime.withdrawEnd();
+      if (how === "cancelled") socket.message({ toolCallCancellation: { ids: ["early"] } });
+      socket.message({ serverContent: { generationComplete: true, turnComplete: true } });
+      const turn = runtime.transport.activeTurn;
+      if (turn) runtime.transport.releaseTurn(turn);
+      expect(control.some((message) => message.type === "gemini.tool.call")).toBeFalse();
+      runtime.close();
+    },
+  );
+
+  test("a sent call end is announced again in the resumed generation, and its answer is consumed", async () => {
+    const { runtime, second, ends } = await endThenDrop(true);
+    expect(ends).toMatchObject([
+      { providerCallId: "end-1", generation: 1 },
+      { providerCallId: "end-1", generation: 2 },
+    ]);
+    const sent = second.sent.length;
+    runtime.acceptControlMessage({
+      schemaVersion: 1,
+      type: "gemini.tool.result",
+      logicalCallId: "live-1",
+      generation: 2,
+      providerCallId: "end-1",
+      name: "end_voice_call",
+      result: { status: "ending" },
+    });
+    // The model was already answered, and a second answer finds nothing left to settle.
+    expect(second.sent).toHaveLength(sent);
+    expect(() =>
+      runtime.acceptControlMessage({
+        schemaVersion: 1,
+        type: "gemini.tool.result",
+        logicalCallId: "live-1",
+        generation: 2,
+        providerCallId: "end-1",
+        name: "end_voice_call",
+        result: { status: "ending" },
+      }),
+    ).toThrow("not pending");
+    runtime.close();
+  });
+
+  test("a call end still waiting for its turn is dropped by a resumption, so the call carries on", async () => {
+    const { runtime, second, control } = await endThenDrop(false);
+    // Settling the turn on the resumed session never sends the old request.
+    second.message({ serverContent: { generationComplete: true, turnComplete: true } });
+    const turn = runtime.transport.activeTurn;
+    if (turn) runtime.transport.releaseTurn(turn);
+    expect(runtime.generation).toBe(2);
+    expect(control.some((message) => message.type === "gemini.tool.call")).toBeFalse();
     runtime.close();
   });
 

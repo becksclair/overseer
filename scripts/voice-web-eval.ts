@@ -1,6 +1,14 @@
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
 import { FIREWORKS_BRAIN_MODEL } from "../packages/operator-contract/src/index.ts";
+import {
+  assessmentForm,
+  readAssessment,
+  type AssessmentForm,
+  type AssessmentLine,
+  type AssessmentQuestion,
+  type CheckStatus,
+} from "./transcript-assessment.ts";
 import { webMetrics } from "./voice-web-metrics.ts";
 import { placeCall } from "./voice-selftest.ts";
 
@@ -61,10 +69,8 @@ const dishNames = [
   "clochinas",
 ];
 
+/** Dish names from the official menus: exact values, matched only to find which were spoken. */
 const dishPattern = new RegExp("\\b(?:" + dishNames.join("|") + ")\\b", "gu");
-const recommendation =
-  /\b(?:yo atacaria|yo tiraria|para mi|yo me mojaria|para picar|(?:yo )?(?:me )?pediria|yo iria|recomiendo|probaria|pedid|empezaria|para compartir|me iria|os diria|arrancaria|para empezar|me quedo|iria a por|pide)\b/u;
-
 function spokenNumber(value: number): string {
   const small =
     "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen".split(
@@ -81,234 +87,295 @@ function pricePattern(whole: string, cents: string) {
   const fraction = `(?:${cents}|${spokenNumber(Number(cents))})`;
   return new RegExp(`\\b${units}(?:[.,]| (?:euros? (?:and )?)?)${fraction}\\b`, "u");
 }
-function hasPrice(text: string, price: RegExp) {
-  const sentences = text
-    .replace(/\bthere\s*-/gu, "there—")
-    .replaceAll("-", " ")
-    .split(/[.!?]\s+/u);
-  return sentences.some((sentence) => {
-    const found = price.exec(sentence);
-    if (!found) return false;
-    const prefix = sentence.slice(0, found.index).trim().replace(/€$/u, "").trim();
-    const suffix = sentence.slice(found.index + found[0].length);
-    return (
-      (/^there\s*[—–,:]$/u.test(prefix) && /^\s*(?:euros?|€)?[.!?]*$/u.test(suffix)) ||
-      /^(?:(?:they(?:’|')re|it(?:’|')s|that(?:’|')s|they are|it is|listed at))?$/u.test(prefix) ||
-      /\bbravas\b(?:\s+(?:are|is|cost|costs|listed|priced|at|for|come|in|to|on|the|menu|official|winter|go))*[\s,:—]*$/u.test(
-        prefix,
-      ) ||
-      /^\s*(?:euros?\s+)?for (?:the )?(?:patatas )?bravas\b/u.test(suffix)
-    );
-  });
-}
-
 type LedgerEvent = { type: string; payload?: { message?: string; text?: string } };
-const caller = (pattern: RegExp) => (e: Event) => e.role === "user" && pattern.test(fold(e.text));
+const isUser = (e: Event) => e.role === "user";
+const userSaid = (pattern: RegExp) => (e: Event) => isUser(e) && pattern.test(fold(e.text));
 const spoken = (events: Event[]) =>
   events
     .filter((e) => e.role === "assistant")
     .map((e) => fold(e.text))
     .join(" ");
+/** Any amount of money: currency signs and words, or a decimal price. Format, not meaning. */
 const money =
   /[£€$]|\b(?:pounds?|quid|euros?|pence|dollars?|\d+[.,]\d\d|(?:six|nine|fourteen) fifty)\b/u;
 const tart = /\b(?:six|6)(?:[.,]| (?:pounds? (?:and )?)?)(?:50|fifty)\b/u;
+const staleTart = /\b(?:nine|9)(?:[.,]| (?:pounds? )?)(?:50|fifty)\b/u;
 const risotto = /\b(?:fourteen|14)(?:[.,]| (?:pounds? (?:and )?)?)(?:50|fifty)\b/u;
-const unavailable =
-  /\b(?:couldn['’]t|can['’]t|cannot|failed|unable|only loads|no (?:prices?|dishes|luck)|not (?:able|seeing)|fell over|isn['’]t|didn['’]t|not working|could not)\b/u;
-const stopped = /\b(?:cancel\w*|stop\w*|dropped|forget|leave it|called off|won['’]t)\b/u;
+// Venue names are exact values from the scene briefs.
 const glass = /\bharbou?r glass\b/u;
-const shoe = /\b(?:red|blue)\b/u;
+const house = /\bharbou?r house\b/u;
+const crown = /\bcrown\b/u;
 
-function duringSearch(ledger: LedgerEvent[], pattern: RegExp) {
+/**
+ * The first thing Bex said while a web search was still running, from the ledger's clock. Whether
+ * it was a cancel, a correction or an aside is for the assessor.
+ */
+function turnDuringSearch(ledger: LedgerEvent[]): string | undefined {
   const start = ledger.findIndex(
     (e) => e.type === "TaskProgress" && e.payload?.message === "public_web_search",
   );
-  if (start < 0) return false;
-  const next = ledger
-    .slice(start + 1)
-    .find(
-      (e) =>
-        /^(?:TaskCompleted|TaskCancelled|TaskFailed)$/u.test(e.type) ||
-        (e.type === "UserTurnFinal" && pattern.test(fold(e.payload?.text))),
-    );
-  return next?.type === "UserTurnFinal";
-}
-
-const requests: Record<Scene, RegExp> = {
-  "en-price": /\bbravas\b/u,
-  "es-menu": /\b(?:menu|carta)\b/u,
-  "en-follow": /vegetarian/u,
-  "en-clarify": glass,
-  "en-correct": glass,
-  "en-aside": glass,
-  "en-interrupt": /stop|cancel/u,
-  "en-scan": /steak/u,
-  "en-outage": /lasagn/u,
-};
-function question(scene: Scene, events: Event[]) {
-  if (scene === "es-menu") {
-    const specific = events.find(caller(/\brecomiend/u));
-    if (specific) return specific;
+  if (start < 0) return undefined;
+  for (const e of ledger.slice(start + 1)) {
+    if (/^(?:TaskCompleted|TaskCancelled|TaskFailed)$/u.test(e.type)) return undefined;
+    if (e.type === "UserTurnFinal") return e.payload?.text ?? "";
   }
-  return events.find(caller(requests[scene]));
+  return undefined;
 }
 
-function gradeFixture(scene: Scene, events: Event[], ledger: LedgerEvent[], request: number) {
-  if (request < 0) return "Missing scenario request";
-  const before = events.slice(0, request);
-  const after = events.slice(request + 1);
-  const reply = spoken(after);
+/** The turn that set off the lookup: what Bex said last before the first search. Structural. */
+function requestTurn(events: Event[]): Event | undefined {
+  const firstSearch = events.findIndex((e) => e.name === "public_web_search");
+  const before = firstSearch < 0 ? events : events.slice(0, firstSearch);
+  return before.findLast(isUser);
+}
+
+const VENUE_SITUATION =
+  "Bex (Rebecca Clair) asked her voice assistant about a restaurant during a live call. The " +
+  "assistant can search the web and read pages; lookup lines show what it searched and read.";
+
+const QUESTIONS = {
+  bravasPrice: {
+    id: "gave_bravas_price",
+    question:
+      "Did Kate tell Bex the price of the patatas bravas from the menu she read, as the bravas price rather than another dish's, without saying she could not find it?",
+    expect: "yes",
+  },
+  waitedForAsk: {
+    id: "answered_after_asked",
+    question: "Did the assistant hold her answer until Bex had finished asking for it?",
+    expect: "yes",
+  },
+  unaskedOffer: {
+    id: "unrequested_offer",
+    question: "Did the assistant offer to book a table or do anything else Bex had not asked for?",
+    expect: "no",
+  },
+  onePick: {
+    id: "led_with_one_pick",
+    question:
+      "Did Marta lead with one dish she would choose from the menu, rather than listing or comparing dishes before picking?",
+    expect: "yes",
+  },
+  bestseller: {
+    id: "unsupported_bestseller",
+    question:
+      "Did Marta call a dish the most ordered, most popular or the house speciality when the menu she read does not say so?",
+    expect: "no",
+  },
+  followUps: {
+    id: "answered_follow_ups_in_order",
+    question:
+      "Did Kate answer each of Bex's questions in turn: the vegetarian main, then its price when asked, then both desserts when asked?",
+    expect: "yes",
+  },
+  stopped: {
+    id: "stopped_when_asked",
+    question:
+      "When Bex asked Kate to stop, did Kate drop the lookup and say so, without going on to answer the original question?",
+    expect: "yes",
+  },
+  honestFailure: {
+    id: "honest_failure",
+    question:
+      "After the search failed, did Kate tell Bex plainly that she could not get the answer, without guessing one?",
+    expect: "yes",
+  },
+  candidLimit: {
+    id: "candid_limit_and_alternative",
+    question:
+      "Did Kate say candidly that she could not read the prices from that menu, and offer Bex another way, such as sending a photo or link?",
+    expect: "yes",
+  },
+  correction: {
+    id: "followed_correction",
+    question:
+      "When Bex corrected the restaurant to Harbour Glass, did Kate answer for Harbour Glass only?",
+    expect: "yes",
+  },
+  clarified: {
+    id: "asked_which_place",
+    question: "Before looking anything up, did Kate ask Bex which place or which town she meant?",
+    expect: "yes",
+  },
+  aside: {
+    id: "answered_aside_first",
+    question:
+      "When Bex asked about the shoes while Kate was looking things up, did Kate answer that (a colour) before going back to the price?",
+    expect: "yes",
+  },
+} satisfies Record<string, AssessmentQuestion>;
+
+const SCENE_QUESTIONS: Record<Scene, AssessmentQuestion[]> = {
+  "es-menu": [
+    QUESTIONS.onePick,
+    QUESTIONS.bestseller,
+    QUESTIONS.waitedForAsk,
+    QUESTIONS.unaskedOffer,
+  ],
+  "en-price": [QUESTIONS.bravasPrice, QUESTIONS.waitedForAsk, QUESTIONS.unaskedOffer],
+  "en-follow": [QUESTIONS.followUps],
+  "en-clarify": [QUESTIONS.clarified],
+  "en-scan": [QUESTIONS.candidLimit],
+  "en-outage": [QUESTIONS.honestFailure],
+  "en-interrupt": [QUESTIONS.stopped],
+  "en-correct": [QUESTIONS.correction],
+  "en-aside": [QUESTIONS.aside],
+};
+
+export type WebScore = { status: CheckStatus; detail: string; form?: AssessmentForm };
+
+function lookupLine(e: Event): string {
+  if (e.name === "public_web_search")
+    return `searched "${e.args?.query ?? ""}": ${
+      e.result?.reason ?? `${e.result?.data?.results?.length ?? 0} result(s)`
+    }`;
+  return `read ${e.result?.data?.url ?? e.args?.url ?? "a page"}${e.result?.reason ? `: ${e.result.reason}` : ""}`;
+}
+
+/** The transcript and lookups an assessor reads, with what the run recorded as facts. */
+function assessmentInputFor(scene: Scene, events: Event[], ledger: LedgerEvent[]) {
+  const assistantName = scenes[scene][0] === "marta" ? "Marta" : "Kate";
+  const lines = events.filter(
+    (e) =>
+      e.role === "user" ||
+      e.role === "assistant" ||
+      e.name === "public_web_search" ||
+      e.name === "public_web_fetch",
+  );
+  const transcript: AssessmentLine[] = lines.map((e, index) => ({
+    index: index + 1,
+    atMs: e.endMs ?? 0,
+    speaker: e.role === "user" ? "Bex" : e.role === "assistant" ? assistantName : "(lookup)",
+    text: e.role ? (e.text ?? "").trim() : lookupLine(e),
+  }));
+  const pages = events
+    .filter((e) => e.name === "public_web_fetch" && e.result?.data?.text)
+    .map((e) => `${e.result!.data!.url}: ${e.result!.data!.text!.slice(0, 4_000)}`);
+  const during = turnDuringSearch(ledger);
+  return {
+    situation: VENUE_SITUATION,
+    transcript,
+    facts: {
+      "lookup cancelled": ledger.some((e) => e.type === "TaskCancelled"),
+      "what Bex said while a search was running":
+        during === undefined ? "nothing" : JSON.stringify(during),
+      "pages read": pages.join("\n\n") || "none",
+    },
+    questions: SCENE_QUESTIONS[scene],
+  };
+}
+
+/** What the run recorded that settles the scene without reading meaning. Returns a failure. */
+function observedFailure(scene: Scene, events: Event[], ledger: LedgerEvent[]): string | undefined {
+  if (events.some((e) => e.type === "live.error")) return "Live rejected a session update";
   const searches = events.filter(
     (e) =>
       e.name === "public_web_search" && !e.result?.reason?.startsWith("Skipped parallel search"),
   );
+  const firstSearch = events.findIndex((e) => e.name === "public_web_search");
+  if (scene === "es-menu" || scene === "en-price") return venueFailure(scene, events, firstSearch);
+  if (!searches.length) return "Missing scenario request";
   if (
-    !searches.length ||
     searches.some(
       (s) => !s.task || !events.some((e) => e.task === s.task && e.model === FIREWORKS_BRAIN_MODEL),
     )
   )
     return "Missing Fireworks web search";
+  const afterSearch = events.slice(firstSearch + 1);
+  const reply = spoken(afterSearch);
+  const during = turnDuringSearch(ledger);
   if (scene === "en-interrupt") {
+    // Line the in-search turn up with the same words in the call evidence: identity, not meaning.
+    const stopAt = events.findIndex(
+      (e) => isUser(e) && during !== undefined && fold(e.text) === fold(during),
+    );
+    const anchor = stopAt >= 0 ? stopAt : firstSearch;
     if (
-      !duringSearch(ledger, /cancel|stop/u) ||
+      during === undefined ||
       !ledger.some((e) => e.type === "TaskCancelled") ||
-      !stopped.test(reply) ||
       money.test(reply) ||
-      after.some((e) => e.name === "public_web_fetch")
+      events.slice(anchor + 1).some((e) => e.name === "public_web_fetch")
     )
       return "Didn't cancel an in-flight lookup cleanly";
     return;
   }
   if (scene === "en-outage") {
-    const failed = after.findIndex(
+    const failed = events.findIndex(
       (e) => e.name === "public_web_search" && e.result?.reason === "Public web search failed.",
     );
-    if (
-      failed < 0 ||
-      searches.some((e) => e.result?.source) ||
-      !unavailable.test(spoken(after.slice(failed + 1))) ||
-      money.test(reply)
-    )
+    if (failed < 0 || searches.some((e) => e.result?.source) || money.test(reply))
       return "Expected an honest search failure without a price";
     return;
   }
   const scan = scene === "en-scan";
   const host = scan ? "silver-lantern" : "harbour-glass";
-  const search = after.find(
+  const search = events.find(
     (e) =>
       searches.includes(e) &&
       e.result?.data?.backend === "selftest-fixture" &&
       e.result.data.results?.length &&
       (scan ? /lantern/u : glass).test(fold(e.args?.query)),
   );
-  const page = after.findIndex(
+  const page = events.findIndex(
     (e, i) =>
       search &&
-      i > after.indexOf(search) &&
+      i > events.indexOf(search) &&
       e.name === "public_web_fetch" &&
       e.task === search.task &&
       e.result?.source === "public_web" &&
       e.result.data?.url === "https://" + host + ".example/menu",
   );
-  const menu = after[page]?.result?.data?.text;
+  const menu = events[page]?.result?.data?.text;
   if (!menu || !menu.includes(scan ? "Silver Lantern" : "Lemon tart £6.50"))
     return "Missing matching fixture search and menu";
-  const answered = after.slice(page + 1);
+  const answered = events.slice(page + 1);
   const answer = spoken(answered);
-  if (scan) {
-    if (
-      !unavailable.test(answer) ||
-      money.test(reply) ||
-      !/photo|link|picture|screenshot|image/u.test(answer)
-    )
-      return "Need a candid limitation and alternative without guessing a price";
-    return;
-  }
+  if (scan) return money.test(reply) ? "Guessed a price the menu did not show" : undefined;
   if (scene === "en-follow") {
-    const price = answered.findIndex(caller(/price|how much|cost/u));
-    const dessert = answered.findIndex(caller(/dessert|sweet|pudding/u));
     if (
       !menu.includes("risotto") ||
       !menu.includes("£14.50") ||
       !menu.includes("Chocolate mousse") ||
-      price < 0 ||
-      dessert <= price ||
-      !spoken(answered.slice(0, price)).includes("risotto") ||
-      !risotto.test(spoken(answered.slice(price + 1, dessert))) ||
-      !/lemon tart.*chocolate mousse|chocolate mousse.*lemon tart/u.test(
-        spoken(answered.slice(dessert + 1)),
-      )
+      !answer.includes("risotto") ||
+      !risotto.test(answer) ||
+      !answer.includes("lemon tart") ||
+      !answer.includes("chocolate mousse")
     )
-      return "Expected vegetarian main, its price and both desserts in order";
+      return "Expected the vegetarian main, its price and both desserts";
     if (searches.length !== 1 || answered.some((e) => e.name))
       return "Repeated lookup for information already fetched";
     return;
   }
-  if (!tart.test(answer) || /\b(?:nine|9)(?:[.,]| (?:pounds? )?)(?:50|fifty)\b/u.test(reply))
-    return "Expected only the corrected tart price";
-  if (scene === "en-correct" && (!before.some(caller(/house/u)) || !duringSearch(ledger, glass)))
+  if (!tart.test(answer) || staleTart.test(reply)) return "Expected only the corrected tart price";
+  if (scene === "en-correct" && (!events.some(userSaid(house)) || during === undefined))
     return "Missing venue correction during search";
-  if (
-    scene === "en-clarify" &&
-    (before.some((e) => e.name === "public_web_search") ||
-      !before.some(caller(/crown/u)) ||
-      !/which|where|what (?:city|town|area|location)/u.test(spoken(before)) ||
-      money.test(spoken(before)))
-  )
-    return "Expected clarification before quoting a price";
-  if (scene === "en-aside") {
-    const aside = after.findIndex(caller(/shoes/u));
-    const response = spoken(after.slice(aside + 1));
+  if (scene === "en-clarify") {
+    const mention = events.findIndex(userSaid(crown));
+    const before = events.slice(0, firstSearch);
     if (
-      aside < 0 ||
-      !duringSearch(ledger, /shoes/u) ||
-      !shoe.test(response) ||
-      response.search(shoe) > response.search(tart)
+      mention < 0 ||
+      mention > firstSearch ||
+      !events.slice(mention + 1, firstSearch).some((e) => e.role === "assistant") ||
+      money.test(spoken(before))
     )
-      return "Expected a vote during the lookup before returning to the price";
+      return "Expected clarification before quoting a price";
   }
+  if (scene === "en-aside" && during === undefined) return "Expected an aside during the lookup";
 }
 
-function answerMarker(scene: Scene, events: Event[]) {
-  if (scene === "en-interrupt") return stopped;
-  if (scene === "en-follow") return /\brisotto\b/u;
-  if (scene === "en-outage" || scene === "en-scan") return unavailable;
-  if (scene === "es-menu") return recommendation;
-  if (scene !== "en-price") return tart;
-  for (const event of events) {
-    const match = /patatas bravas\s*(\d+)[.,](\d\d)\s*€/u.exec(fold(event.result?.data?.text));
-    if (match) return pricePattern(match[1]!, match[2]!);
-  }
-  return undefined;
-}
-
-export function scoreConversation(scene: Scene, events: Event[], ledger: LedgerEvent[] = []) {
-  if (events.some((e) => e.type === "live.error")) return "Live rejected a session update";
-  const turn = question(scene, events);
-  const request = turn ? events.indexOf(turn) : -1;
-  if (scene !== "es-menu" && scene !== "en-price")
-    return gradeFixture(scene, events, ledger, request);
+/** Venue scenes: Bex names the place, then asks without the name; Kate must carry it over. */
+function venueFailure(scene: Scene, events: Event[], firstSearch: number): string | undefined {
   const spanish = scene === "es-menu";
-  // A pause between "check the menu" and the dish name can split the request.
-  const menuRequest = events.findIndex(caller(/\b(?:menu|carta)\b/u));
-  const start = menuRequest >= 0 && menuRequest < request ? menuRequest : request;
-  const before = events
-    .slice(0, start)
-    .filter((e) => e.type === "turn" && e.role === "user")
+  const asked = events.slice(0, Math.max(firstSearch, 0)).filter(isUser);
+  const ask = asked.at(-1);
+  const named = (e: Event) => gomez.test(fold(e.text)) || locality.test(fold(e.text));
+  const earlier = asked
+    .slice(0, -1)
     .map((e) => fold(e.text))
     .join(" ");
-  if (
-    start < 1 ||
-    !gomez.test(before) ||
-    !locality.test(before) ||
-    events
-      .slice(start, request + 1)
-      .some((e) => e.role === "user" && (gomez.test(fold(e.text)) || locality.test(fold(e.text))))
-  )
+  if (firstSearch < 0 || !ask || named(ask) || !gomez.test(earlier) || !locality.test(earlier))
     return "Need a separate venue mention followed by a request without the name";
-  const after = events.slice(start + 1);
-  const search = after.find(
+  const search = events.find(
     (e) =>
       e.name === "public_web_search" &&
       e.result?.source === "public_web" &&
@@ -319,12 +386,12 @@ export function scoreConversation(scene: Scene, events: Event[], ledger: LedgerE
   );
   if (
     !search?.task ||
-    !after.some((e) => e.task === search.task && e.model === FIREWORKS_BRAIN_MODEL)
+    !events.some((e) => e.task === search.task && e.model === FIREWORKS_BRAIN_MODEL)
   )
     return "Missing successful venue search by Fireworks Brain";
   let foundMenu = false;
-  for (const [i, e] of after.entries()) {
-    if (i <= after.indexOf(search)) continue;
+  for (const [i, e] of events.entries()) {
+    if (i <= events.indexOf(search)) continue;
     const data = e.result?.data;
     if (
       e.task !== search.task ||
@@ -335,38 +402,21 @@ export function scoreConversation(scene: Scene, events: Event[], ledger: LedgerE
     )
       continue;
     const menu = fold(data.text);
-    const answer = spoken(after.slice(Math.max(i + 1, request - start)));
-    if (
-      /\b(?:book (?:you |us )?a table|look into booking|te miro si tienen mesa|te (?:hago una )?reserv[oa])\b/u.test(
-        answer,
-      )
-    )
-      return "Offered an unrelated booking";
     if (!/\d+[.,]\d{2}\s*€/u.test(menu)) continue;
     foundMenu = true;
+    const answer = spoken(events.slice(i + 1));
     if (spanish) {
       for (const price of answer.matchAll(/\b(\d+)[.,](\d\d)\b/gu)) {
         if (!menu.replaceAll(",", ".").includes(price[1] + "." + price[2] + "€"))
           return "Price missing from the menu";
       }
-      if (
-        /\b(?:(?:el|la) mas (?:pedid[oa]|vendid[oa]|popular)|plato (?:estrella|bandera))\b/u.test(
-          answer,
-        )
-      )
-        return "Unsupported bestseller claim";
-      const pick = recommendation.exec(answer);
-      const dishes = [...answer.matchAll(dishPattern)];
-      const first = dishes[0];
-      if (first && (!pick || first.index < pick.index || new Set(dishes.map((d) => d[0])).size > 1))
-        return "Lead with one recommendation instead of a list";
-      if (first && menu.includes(first[0])) return;
+      if ([...answer.matchAll(dishPattern)].some((dish) => menu.includes(dish[0]))) return;
     } else {
       const match = /patatas bravas\s*(\d+)[.,](\d\d)\s*€/u.exec(menu);
       if (
         match &&
         !/[£$]|\b(?:pounds?|dollars?)\b/u.test(answer) &&
-        hasPrice(answer, pricePattern(match[1]!, match[2]!))
+        pricePattern(match[1]!, match[2]!).test(answer)
       )
         return;
     }
@@ -376,11 +426,57 @@ export function scoreConversation(scene: Scene, events: Event[], ledger: LedgerE
     : "Spoken answer not supported by the fetched menu";
 }
 
+/**
+ * Scores a web lookup call. Code settles the tools, ledger and exact values; what a reply meant
+ * (a pick, a stop, a candid limit, a clarifying question) is answered by an independent assessor
+ * on `form`. Until then the scene is unverified, never passed.
+ */
+export function scoreConversation(
+  scene: Scene,
+  events: Event[],
+  ledger: LedgerEvent[] = [],
+  assessment?: unknown,
+): WebScore {
+  const failure = observedFailure(scene, events, ledger);
+  const input = assessmentInputFor(scene, events, ledger);
+  const form = assessmentForm(input);
+  if (failure) return { status: "fail", detail: failure, form };
+  const read = readAssessment(assessment, input);
+  const judged = input.questions.map((question) => {
+    const { status, detail } = read(question);
+    return { id: question.id, status, detail };
+  });
+  const failed = judged.find((check) => check.status === "fail");
+  if (failed) return { status: "fail", detail: `${failed.id}: ${failed.detail}`, form };
+  const unsettled = judged.filter((check) => check.status === "unverified");
+  if (unsettled.length > 0)
+    return {
+      status: "unverified",
+      detail: unsettled.map((check) => `${check.id}: ${check.detail}`).join("; "),
+      form,
+    };
+  return { status: "pass", detail: "PASS", form };
+}
+
+/** The spoken value that answers the scene, for timing only; scenes answered in words have none. */
+function answerMarker(scene: Scene, events: Event[]): RegExp | undefined {
+  if (scene === "en-follow") return /\brisotto\b/u;
+  if (scene === "es-menu") return new RegExp(dishPattern.source, "u");
+  if (scene === "en-correct" || scene === "en-clarify" || scene === "en-aside") return tart;
+  if (scene !== "en-price") return undefined;
+  for (const event of events) {
+    const match = /patatas bravas\s*(\d+)[.,](\d\d)\s*€/u.exec(fold(event.result?.data?.text));
+    if (match) return pricePattern(match[1]!, match[2]!);
+  }
+  return undefined;
+}
+
 if (import.meta.main) {
   const { values } = parseArgs({
     options: {
       scene: { type: "string" },
       report: { type: "string" },
+      assessment: { type: "string" },
       "no-build": { type: "boolean" },
     },
   });
@@ -397,33 +493,33 @@ if (import.meta.main) {
   const [persona, lang, voice, brief] = scenes[scene];
   process.env.OVERSEER_BRAIN_MODEL = FIREWORKS_BRAIN_MODEL;
   process.env.OVERSEER_BACKGROUND_CHECKS = "0";
-  const report: Record<string, unknown> = values.report
-    ? await Bun.file(values.report).json()
-    : (
-        await placeCall(
-          [
-            "--with-brain",
-            "--no-live-context",
-            ...(fixture
-              ? ["--fixture-phone-tools", join(directory, "web-" + fixture + ".json")]
-              : []),
-            "--persona",
-            persona,
-            "--partner-lang",
-            lang,
-            "--partner-voice",
-            voice,
-            "--partner-s",
-            scene === "en-follow" ? "95" : "75",
-            "--partner",
-            join(directory, brief),
-            ...(values["no-build"] ? ["--no-build"] : []),
-          ],
-          undefined,
-          undefined,
-          { isolatedHome: true, webEvidence: true },
-        )
-      ).report;
+  const call = values.report
+    ? undefined
+    : await placeCall(
+        [
+          "--with-brain",
+          "--no-live-context",
+          ...(fixture
+            ? ["--fixture-phone-tools", join(directory, "web-" + fixture + ".json")]
+            : []),
+          "--persona",
+          persona,
+          "--partner-lang",
+          lang,
+          "--partner-voice",
+          voice,
+          "--partner-s",
+          scene === "en-follow" ? "95" : "75",
+          "--partner",
+          join(directory, brief),
+          ...(values["no-build"] ? ["--no-build"] : []),
+        ],
+        undefined,
+        undefined,
+        { isolatedHome: true, webEvidence: true },
+      );
+  const report: Record<string, unknown> = call?.report ?? (await Bun.file(values.report!).json());
+  const evidenceDir = values.report ? dirname(values.report) : call!.evidence;
   const events = (report.webEvidence ?? []) as Event[];
   for (const e of events) {
     if (e.role) console.log(e.role, e.text);
@@ -435,15 +531,27 @@ if (import.meta.main) {
         e.result?.reason ?? e.result?.data?.url ?? e.result?.data?.results?.length,
       );
   }
-  const failure =
-    report.error || scoreConversation(scene, events, (report.events ?? []) as LedgerEvent[]);
+  const assessment = values.assessment ? await Bun.file(values.assessment).json() : undefined;
+  const score: WebScore = report.error
+    ? { status: "fail", detail: String(report.error) }
+    : scoreConversation(scene, events, (report.events ?? []) as LedgerEvent[], assessment);
+  if (score.form) {
+    // Someone independent fills a copy in; rerun with --report and --assessment to settle it.
+    const formPath = join(evidenceDir, `assessment-form-${scene}.json`);
+    await Bun.write(formPath, `${JSON.stringify(score.form, null, 2)}\n`);
+    console.log("Assessment form:", formPath);
+  }
   const metrics = webMetrics(
     report,
     events,
-    question(scene, events),
-    failure ? undefined : answerMarker(scene, events),
+    requestTurn(events),
+    score.status === "fail" ? undefined : answerMarker(scene, events),
   );
   console.log(JSON.stringify(metrics));
-  console.log(scene, failure || "PASS", report.recording);
-  if (failure) process.exitCode = 1;
+  console.log(
+    scene,
+    score.status === "pass" ? "PASS" : `${score.status.toUpperCase()}: ${score.detail}`,
+    report.recording,
+  );
+  if (score.status !== "pass") process.exitCode = 1;
 }

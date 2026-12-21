@@ -1,3 +1,4 @@
+import type { PhoneErrandMandate } from "@overseer/protocol";
 import {
   recallPhoneContext,
   reconcileHindsightWithObsidian,
@@ -10,10 +11,10 @@ import {
   computeFreshness,
   createProvenanceRecord,
   formatIsoDateOnly,
-  inferPreferenceScopes,
   isUntrustedOrDerivedProvenance,
   normalizeObservedAt,
   parseObservedAtMs,
+  preferenceScopesForCategory,
   PROVENANCE_CATEGORY_TTL_DAYS,
   PROVENANCE_CLASSES,
   PROVENANCE_FACT_CATEGORIES,
@@ -128,9 +129,6 @@ export const DEFAULT_PRECALL_HINDSIGHT_VENUE_TIMEOUT_MS = 2_000;
 
 const MAX_SNIPPET_CHARS = 600;
 const MAX_HITS_PER_SOURCE = 12;
-
-const USUAL_REQUEST_RE =
-  /\b(?:the\s+usual|my\s+usual|usual\s+order|same\s+as\s+(?:last\s+time|always|before)|lo\s+de\s+siempre|lo\s+habitual|mi\s+pedido\s+(?:de\s+siempre|habitual)|como\s+siempre)\b/iu;
 
 const PREMIUM_RATE_PREFIXES = [
   "+34803",
@@ -293,7 +291,10 @@ export type PreCallLookupQuery = Readonly<{
   phoneNumber?: string;
   contextNotes?: string;
   preferredTime?: string;
+  /** The mandate asks for the owner's remembered order. */
   referencesTheUsual: boolean;
+  /** The mandate asks for email and WhatsApp receipts. */
+  searchReceipts: boolean;
 }>;
 
 export type PreCallRawHit = {
@@ -381,6 +382,8 @@ export type PreCallResearchInput = {
   confirmedOrderDetails?: string;
   preferredTime?: string;
   category?: PreferenceScope | string;
+  /** The Brain's structured reading of the owner's instruction. */
+  mandate?: PhoneErrandMandate;
   /** Force Stage 1 live lookup even if canonical Obsidian note is fresh and complete. */
   forceFreshLookup?: boolean;
 };
@@ -559,7 +562,6 @@ async function resolveMatchingObsidianContextFromHindsightPointers(
     venueAnchor?: string;
     explicitPhone?: string;
     fallbackCategory?: string;
-    fallbackGoal?: string;
     signal?: AbortSignal;
   },
 ): Promise<BusinessNoteContext | undefined> {
@@ -578,7 +580,6 @@ async function resolveMatchingObsidianContextFromHindsightPointers(
 
     const ctx = await obsidianStore.readBusinessContext(candidatePath, {
       fallbackCategory: options.fallbackCategory,
-      fallbackGoal: options.fallbackGoal,
     });
     if (!ctx) continue;
 
@@ -1124,9 +1125,9 @@ export async function runFastPreCallResearch(
     ? collapseWhitespace(await scrubStrict(input.preferredTime, scrubOpts))
     : undefined;
 
-  const referencesTheUsual = USUAL_REQUEST_RE.test(
-    [scrubbedGoal, scrubbedContextNotes].filter(Boolean).join(" "),
-  );
+  // The Brain reads the owner's wording. Only its structured mandate reaches this pipeline.
+  const referencesTheUsual = input.mandate?.useUsual === true;
+  const searchReceipts = input.mandate?.searchReceipts === true;
 
   if (scrubbedVenueName) {
     buckets.venueNames.push({
@@ -1206,8 +1207,7 @@ export async function runFastPreCallResearch(
         obsidianLookupWasPartialTokenMatch = lookup.matchedBy === "tokens";
         const ctx = await canonicalRead(() =>
           store.readBusinessContext(lookup.entry.path, {
-            fallbackCategory: input.category,
-            fallbackGoal: scrubbedGoal,
+            fallbackCategory: input.mandate?.preferenceScope ?? input.category,
           }),
         );
         const noteNames = ctx
@@ -1230,12 +1230,9 @@ export async function runFastPreCallResearch(
           ingestObsidianBusinessContext(ctx, buckets, ownerPhoneNumbers, now);
         }
       } else {
-        const scopes = inferPreferenceScopes({
-          category: input.category,
-          venueName: scrubbedVenueName,
-          goal: scrubbedGoal,
-          includeStandingInstructions: true,
-        });
+        const scopes = preferenceScopesForCategory(
+          input.mandate?.preferenceScope ?? input.category,
+        );
         const prefs = await canonicalRead(() => store.readScopedPreferences(scopes));
         loadedPreferencePaths = prefs.map((p) => p.path);
         for (const pref of prefs) {
@@ -1276,7 +1273,8 @@ export async function runFastPreCallResearch(
     return Boolean(bestUsual);
   };
 
-  const hasTrustedFreshVenueAndPhone = () => isTrustedFreshEvidenceSatisfied([buckets], false);
+  const canSkipLiveLookups = () =>
+    !input.forceFreshLookup && !searchReceipts && isTrustedFreshEvidenceSatisfied([buckets], false);
 
   const configuredExternalIds = (
     ["hindsight", "places", "public_web", "email", "whatsapp"] as const
@@ -1419,8 +1417,9 @@ export async function runFastPreCallResearch(
     };
   };
 
-  // Stage 0 Short-Circuit: known fresh canonical venue & phone (+ usual if needed) skips all slow lookups!
-  if (businessLookupBlocked || (!input.forceFreshLookup && hasTrustedFreshVenueAndPhone())) {
+  // Stage 0 short-circuit: a known fresh venue and phone (plus the usual order when mandated) skips
+  // slow lookups. Mandated receipts still have to be read.
+  if (businessLookupBlocked || canSkipLiveLookups()) {
     sourcesSkipped.push(...configuredExternalIds);
     return finalize(0, true, [], false);
   }
@@ -1485,8 +1484,7 @@ export async function runFastPreCallResearch(
           {
             venueAnchor: currentVenueAnchor(),
             explicitPhone,
-            fallbackCategory: input.category,
-            fallbackGoal: scrubbedGoal,
+            fallbackCategory: input.mandate?.preferenceScope ?? input.category,
             signal: hsController.signal,
           },
         );
@@ -1523,7 +1521,7 @@ export async function runFastPreCallResearch(
     if (options.sources?.hindsight && !hasInitialVenueTokens && !totalController.signal.aborted) {
       await runHindsightStage(Math.min(hindsightVenueTimeoutMs, remainingMs()));
 
-      if (!input.forceFreshLookup && hasTrustedFreshVenueAndPhone()) {
+      if (canSkipLiveLookups()) {
         for (const id of ["places", "public_web", "email", "whatsapp"] as const) {
           if (options.sources?.[id]) sourcesSkipped.push(id);
         }
@@ -1543,6 +1541,7 @@ export async function runFastPreCallResearch(
       ...(scrubbedContextNotes ? { contextNotes: scrubbedContextNotes } : {}),
       ...(scrubbedPreferredTime ? { preferredTime: scrubbedPreferredTime } : {}),
       referencesTheUsual,
+      searchReceipts,
     };
 
     type Stage1TaskOutcome = {
@@ -1586,8 +1585,7 @@ export async function runFastPreCallResearch(
               {
                 venueAnchor: venueAnchorForMatching,
                 explicitPhone,
-                fallbackCategory: input.category,
-                fallbackGoal: scrubbedGoal,
+                fallbackCategory: input.mandate?.preferenceScope ?? input.category,
                 signal: sig,
               },
             );
@@ -1865,9 +1863,9 @@ export async function runFastPreCallResearch(
     addUntrustedMessagingTask("whatsapp");
 
     const maybeCancelUnverifiedStragglers = () => {
-      // Never early-cancel when `forceFreshLookup` is set, and NEVER early-cancel authoritative
+      // Never early-cancel when `forceFreshLookup` or mandated receipts are set, and NEVER early-cancel authoritative
       // verification sources (`hindsight`, `places`, `public_web`) — only unverified messaging.
-      if (input.forceFreshLookup || !earlyCancelStragglers) return;
+      if (input.forceFreshLookup || searchReceipts || !earlyCancelStragglers) return;
       const allCompletedBuckets = [
         buckets,
         ...[...completedOutcomes.values()].map((outcome) => outcome.buckets),

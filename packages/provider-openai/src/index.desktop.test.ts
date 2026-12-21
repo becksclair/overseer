@@ -52,6 +52,8 @@ async function fixture(
     epoch: 7,
     handler: undefined as Promise<void> | ((question: VisualQuestion) => void) | undefined,
     classify: undefined as TurnClassifier | undefined,
+    /** The judge's raw choice, when it differs from the intent it maps to. */
+    answer: undefined as string | undefined,
     waiting: undefined as "approval" | "question" | undefined,
   };
   const statuses: Parameters<NonNullable<LiveGatewayOptions["onDesktopStatus"]>>[0][] = [];
@@ -115,6 +117,8 @@ async function fixture(
     },
     classify: async (request) => {
       judged.push(request);
+      if (state.answer)
+        request.onAnswer?.({ choice: state.answer, confidence: 1, probabilities: {} });
       return state.classify ? state.classify(request) : state.intent;
     },
   });
@@ -1550,7 +1554,8 @@ test("Joe's two acknowledgments keep the move available for a delegated correcti
   f.speak(finderMove, "move");
   await Bun.sleep(25);
   f.state.activeTask = finderMove;
-  f.state.intent = "unsure";
+  f.state.intent = "desktop_comment";
+  f.state.answer = "acknowledge";
   for (const words of ["Yeah", "Yeah."]) {
     f.speak(words);
     await Bun.sleep(30);
@@ -1558,6 +1563,7 @@ test("Joe's two acknowledgments keep the move available for a delegated correcti
   }
   expect(f.result(f.actions[0]!, "Still in Inbox", true)).toBe(true);
   const correction = "Okay. Actually move it to Ready, not Archive, leave everything else alone";
+  f.state.answer = undefined;
   f.state.intent = "desktop_followup";
   f.speak(correction, "correction");
   await Bun.sleep(30);
@@ -1576,9 +1582,11 @@ test("an acknowledgment after a result preserves one caller reference for reopen
   f.speak(saveDrawing, "save");
   await Bun.sleep(25);
   expect(f.result(f.actions[0]!, "Saved")).toBe(true);
-  f.state.intent = "none";
+  f.state.intent = "desktop_comment";
+  f.state.answer = "acknowledge";
   f.speak("Mm-hmm.");
   await Bun.sleep(35);
+  f.state.answer = undefined;
   f.state.intent = "desktop";
   f.speak(reopenDrawing, "open");
   await Bun.sleep(30);
@@ -2124,10 +2132,13 @@ test("status after a hold uses the final released by the listening turn", async 
   f.state.intent = "desktop";
   f.speak("Open the invoice");
   await Bun.sleep(35);
+  f.state.intent = "desktop_comment";
+  f.state.answer = "acknowledge";
   f.speak("Mm-hmm.");
   expect(f.result(f.actions[0]!, "Invoice opened")).toBe(false);
   await Bun.sleep(35);
   expect(f.sent.at(-1)?.content).toContain("Invoice opened");
+  f.state.answer = undefined;
   f.state.intent = "status";
   f.speak("How did it go?", "status");
   await Bun.sleep(35);
@@ -2150,11 +2161,14 @@ test("listening after a verified correction preserves its receipt for an explici
     true,
   );
   const count = f.sent.length;
+  f.state.intent = "desktop_comment";
+  f.state.answer = "acknowledge";
   for (const words of ["Yeah.", "Mm-hmm."]) {
     f.speak(words);
     await Bun.sleep(35);
   }
   expect(f.sent).toHaveLength(count);
+  f.state.answer = undefined;
   f.state.intent = "status";
   f.speak("So where did it end up?", "check");
   await Bun.sleep(35);
@@ -2514,7 +2528,12 @@ test("off-mode window questions route once with their native handoff and no comp
     apiKey: "fixture",
     fetch: (async (_input, init) => {
       requests.push(JSON.parse(String(init?.body)));
-      return Response.json({ answers: [{ choice: "visual", confidence: 0.93 }] });
+      return Response.json({
+        answers: [
+          { choice: "visual", confidence: 0.93 },
+          { choice: "fresh", confidence: 0.98 },
+        ],
+      });
     }) as typeof fetch,
   });
   const utterances = [
@@ -2527,6 +2546,7 @@ test("off-mode window questions route once with their native handoff and no comp
     await Bun.sleep(30);
     expect(f.reads.at(-1)).toMatchObject({
       question: words,
+      lookupMode: "fresh",
       desktopMode: "read",
       delegationId: "native_" + i,
     });
@@ -2534,7 +2554,8 @@ test("off-mode window questions route once with their native handoff and no comp
   }
   expect(requests).toHaveLength(3);
   for (const { questions } of requests) {
-    expect(questions).toHaveLength(1);
+    expect(questions).toHaveLength(2);
+    expect(questions[1]?.choices.map((c) => c.value)).toEqual(["ordinary", "fresh", "poll"]);
     expect(questions[0]?.instructions).not.toContain("handoff");
     expect(questions[0]?.choices.map((c) => c.value)).not.toContain("delegate");
   }
@@ -3368,6 +3389,8 @@ test.each(["listening sound", "revoked speech"] as const)(
       expect(f.result(f.actions[0]!, "Window opened")).toBe(true);
       spoken("output", "Window opened", 150);
       await Bun.sleep(25);
+      f.state.intent = "desktop_comment";
+      f.state.answer = "acknowledge";
       spoken("input", "Okay.", 200);
     } else {
       spoken("input", "Unfinished request", 200);
@@ -3376,6 +3399,7 @@ test.each(["listening sound", "revoked speech"] as const)(
     await Bun.sleep(35);
     spoken("output", "Anything else?", 250);
     await Bun.sleep(25);
+    f.state.answer = undefined;
     f.state.intent = "none";
     for (const start of [300, 400, 500]) {
       spoken("input", "Unrelated question", start);

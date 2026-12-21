@@ -963,6 +963,7 @@ async function startDaemon(
         | "handleAnalysisSwapCancelled"
         | "handleAnalysisQuestion"
         | "getAnalysisExitTakeaway"
+        | "notifyPhoneWait"
         | "notifyAnalysisReadoutReady"
         | "handleSilentVisualDelegation"
         | "activeOpenAiProviderSessionId"
@@ -1220,6 +1221,9 @@ async function startDaemon(
     getAnalysisExitTakeaway(voiceSessionId) {
       return voice?.getAnalysisExitTakeaway(voiceSessionId);
     },
+    onPhoneWait(sessionId, providerSessionId, quiet) {
+      voice?.notifyPhoneWait(sessionId, providerSessionId, quiet);
+    },
     onAnalysisReadoutReady(ready) {
       try {
         voice?.notifyAnalysisReadoutReady(ready);
@@ -1394,6 +1398,7 @@ async function startDaemon(
     triageWatchEvent: createWatchTriage(decisions),
     judgeWhatsAppReply: createWhatsAppReplyJudge(decisions),
     judgeErrand: createErrandJudge(decisions),
+    judgeCallback: createErrandJudge(decisions),
     hindsight,
     brainRule,
     listLearnedProcedures,

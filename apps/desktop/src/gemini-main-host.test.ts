@@ -153,7 +153,7 @@ describe.skipIf(!geminiEnabled(process.env))("DesktopGeminiHost", () => {
   });
 
   test.each(["early", "late", "cancelled"])(
-    "binds the %s hangup hint to just the matching settled turn",
+    "sends the %s model call end only for the matching settled turn",
     async (order) => {
       const value = fixture(2);
       const socket = await ready(value);
@@ -169,15 +169,18 @@ describe.skipIf(!geminiEnabled(process.env))("DesktopGeminiHost", () => {
       if (order === "cancelled") socket.message({ toolCallCancellation: { ids: ["hint"] } });
       socket.message({ serverContent: { generationComplete: true, turnComplete: true } });
       await Bun.sleep(10);
-      expect(value.events.at(-1)).toEqual({
-        type: "turn-complete",
-        turnNumber: 1,
-        ...(order !== "cancelled" && { hangupInput: "Marta hang up." }),
-      });
+      const ends = () =>
+        value.control.filter(
+          (message: any) =>
+            message.type === "gemini.tool.call" && message.name === "end_voice_call",
+        );
+      expect(value.events.at(-1)).toEqual({ type: "turn-complete", turnNumber: 1 });
+      expect(ends()).toMatchObject(order === "cancelled" ? [] : [{ providerCallId: "hint" }]);
       value.host.sendAudio({ mimeType: "audio/pcm;rate=16000", data: "AQI=" });
       socket.message({ serverContent: { generationComplete: true, turnComplete: true } });
       await Bun.sleep(10);
       expect(value.events.at(-1)).toEqual({ type: "turn-complete", turnNumber: 2 });
+      expect(ends()).toHaveLength(order === "cancelled" ? 0 : 1);
       value.host.close();
     },
   );

@@ -157,6 +157,7 @@ export const phoneDecisionReplyRequestSchema = z
     clientRequestId: boundedSafeString(128),
     singleUseNonce: boundedSafeString(128).optional(),
     selectedOptionId: boundedSafeString(80).optional(),
+    statusOnly: z.literal(true).optional(),
     freeTextReply: boundedSafeString(600).optional(),
   })
   .strict()

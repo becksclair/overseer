@@ -299,3 +299,53 @@ leftovers with `pgrep -fl overseer-voice-selftest` and kill only those pids.
 - macOS only (`say`).
 
 See `features/README.md` for the behaviors worth checking and what proves each one.
+
+## GPT Live conversational evaluations
+
+Every GPT Live conversational evaluation requires independent listening, including
+web lookup, camera, farewell, phone and open-ended partner scenarios. Use the
+original request and authority. Treat recorded actions, authorization, delivery,
+and what the listener heard as separate checks. A transcript can establish
+what was logged. It cannot certify timing, tone, interruptions or a natural ending.
+A missing listener leaves the experience unverified. A failed listening verdict
+fails the experience even if every tool succeeded.
+
+For each recording launch a **fresh, independent gpt-6.3-astra listener at
+Medium or higher** with no parent history. Follow the audio route. Give it
+only the listening rubric, the blank form, local date, original mandate,
+the full recording, and the intended experience of a resourceful assistant
+who listens and can improvise within the owner's authority. Keep the
+counterpart brief, tuning history, transcript, handoff and product verdict
+out of its context. Deliver typed audio in overlapping normal-speed windows
+shorter than 30 seconds so a player boundary cannot mask a syllable. Cover
+the entire original recording and use its digest. If a cutoff is disputed,
+preserve the initial verdict and listen across the boundary in one continuous
+excerpt before attributing the issue to the call. Require confirmation it heard the
+full file, its digest, timestamped observations, concrete improvements and
+a pass, fail or unverified verdict. Preserve this first response.
+
+Only then give that listener the private handoff to assess. Verify the
+actual run identity, model, effort and audio delivery in the orchestrator.
+Compare the listener's account against actual actions
+and owner delivery. Diagnose failures against the original request. After a
+behavior change recheck affected interactions on unseen variations. An old
+recording can diagnose a problem but cannot prove a new voice performance.
+
+### Phone errand harness
+
+Use `bun scripts/phone-price-eval.ts` with the relevant scene or a withheld
+counterpart brief. Keep the original request and limits fixed when changing
+the venue. Do not spend or dial a real number on the strength of this procedure.
+
+Save a separate receipt. In T3 locate the native child with `t3_thread_list`
+(includeSubagents), read its actual selection with `t3_thread_configure` and
+the two verdicts with `t3_thread_read`. Confirm full typed audio delivery and
+that the first verdict predates handoff access. Record runId (unique run or
+stable child thread ID), blindItemId and handoffItemId (the two message IDs),
+observed model and effort, audioSha256, mandateSha256, blindSha256 and
+assessmentSha256. Never infer identity from a name, path or clock. Hash the
+untouched first file before revealing the handoff. Only fill the handoff
+section of a copy. Replay with `--listener-receipt`, `--blind` and `--assessment`. These
+digests bind artifacts, they cannot authenticate a person or a model. Never
+manufacture a receipt for a self-assessment. If the run cannot be verified,
+leave it unverified.

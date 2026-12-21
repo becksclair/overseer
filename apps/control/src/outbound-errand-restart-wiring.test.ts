@@ -390,6 +390,12 @@ describe("Callback recovery through the control runtime", () => {
 
       const operators = new StubOperatorManager();
       const runtime = await createOperatorRuntime({
+        judgeCallback: async ({ turns, prices }) => ({
+          price: prices?.at(-1),
+          verdict: "answered",
+          evidence: turns.findLastIndex((t) => t.speaker === "venue"),
+        }),
+        judgeErrand: async () => ({ verdict: "callback", evidence: 1 }),
         ledger,
         operators,
         openAiRealtime: realtime,
@@ -464,6 +470,7 @@ describe("Callback recovery through the control runtime", () => {
 
       // Place real outbound errand with sensitive policy & private notes.
       const dialed = await stack1.runtime.outboundErrands.executeOutboundErrand(ownerSessionId, {
+        mandate: { action: "information", requested: ["price", "etaOrTime"] },
         goal: "Ask repair shop for brake part price and pickup time for Bex's bike (ticket BK-7741)",
         venueName: "Taller Ciclos Norte",
         phoneNumber: REPAIR_SHOP_NUMBER,
@@ -767,7 +774,12 @@ describe("Callback recovery through the control runtime", () => {
     await expectDenied(appointment, "ready-time-is-not-an-appointment");
     const remaining = await boundTools.invoke(
       matchPendingCallbackToolName,
-      { venueName: "Taller Ciclos Norte", topic: "bicicleta frenos" },
+      {
+        venueName: "Taller Ciclos Norte",
+        topic: "bicicleta frenos",
+        updateStatement:
+          "Hola, llamo de Taller Ciclos Norte por la bicicleta y los frenos. Estará lista mañana a las 18:00. Referencia TK-402.",
+      },
       { toolCallId: "missing-after-pickup" },
     );
     expect(remaining).toMatchObject({
@@ -794,17 +806,11 @@ describe("Callback recovery through the control runtime", () => {
     const cal2 = await boundTools.invoke(paCalendarCreateEventToolName, appointment, {
       toolCallId: "prod-cal-2",
     });
-    expect(calendarPostCount).toBe(1);
-    expect(cal1).toMatchObject({ kind: "untrusted", data: { eventId: "gcal-prod-1" } });
-    expect(cal2).toMatchObject({
-      kind: "untrusted",
-      data: { eventId: "gcal-prod-1", deduplicated: true },
-    });
-    expect(stack2.ledger.phoneErrands.getErrand(dialed.errandId)?.calendarEventId).toBe(
-      "gcal-prod-1",
-    );
-
-    expect(postedAppointment).toEqual(appointment);
+    // The request only authorizes gathering information, even after confirmation.
+    expect(cal1).toMatchObject({ kind: "denied" });
+    expect(cal2).toMatchObject({ kind: "denied" });
+    expect(postedAppointment).toBeUndefined();
+    expect(calendarPostCount).toBe(0);
 
     await finishCallback("phone-prod-in-cb-1");
     const partial = checkOpen();
@@ -866,12 +872,12 @@ describe("Callback recovery through the control runtime", () => {
     expect(finalErrand.state).toBe("confirmed");
     expect(finalErrand.acceptedTerms?.price).toBe("52,50 euros");
     expect(finalErrand.acceptedTerms?.confirmationReference).toBe("TK-402");
-    expect(finalErrand.calendarEventId).toBe("gcal-prod-1");
+    expect(finalErrand.calendarEventId).toBeFalsy();
 
     expect(finalErrand.acceptedTerms?.etaOrTime).toContain("18:00");
     expect(finalErrand.pendingQuestion).toBeFalsy();
     expect(stack2.phoneControl.placeCalls).toHaveLength(0);
-    expect(calendarPostCount).toBe(1);
+    expect(calendarPostCount).toBe(0);
     const finalNowMd = readFileSync(nowMdPath, "utf8");
     expect(finalNowMd.split(`[id:${dialed.errandId}]`)).toHaveLength(2);
     expect(finalNowMd).toBe(nowSnapshotAfterCallback);
@@ -891,7 +897,7 @@ describe("Callback recovery through the control runtime", () => {
     // REAL SQLite `session_events` check: 1 initial outbound + EXACTLY 1 callback notification = 2 total!
     const finalNotifications = readOwnerChatNotifications(stack2.ledger, ownerSessionId);
     const callbackNotifications = finalNotifications.filter((n) =>
-      n.text.includes("Callback update — Taller Ciclos Norte (Confirmed)"),
+      n.text.includes("Callback update — Taller Ciclos Norte (Information received)"),
     );
     expect(finalNotifications).toHaveLength(2);
     expect(callbackNotifications).toHaveLength(1);

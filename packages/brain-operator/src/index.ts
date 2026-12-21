@@ -3357,28 +3357,11 @@ function echoesInput(words: string, value: unknown): boolean {
   );
 }
 
-function publicLookupSubject(request: string): string | undefined {
-  const match =
-    /^(?:(?:what(?:['’]s| is)|check|find|look up) (?:the )?weather (?:in|for)|(?:check|read|find|look up) (?:the )?menu (?:at|for|from)) ([\p{L}\p{M}]+(?:[ ’'-][\p{L}\p{M}]+)*)[?.!]?$/iu.exec(
-      request.trim(),
-    );
-  return match?.[1] && captionWords(match[1]);
-}
-
-function splitActivity(args: unknown, publicSubject?: string, publicField?: string) {
+/** Captions never repeat a tool input, so what was looked up stays off the screen. */
+function splitActivity(args: unknown) {
   if (!isRecord(args)) return { args };
   const { overseer_activity, overseer_review, ...input } = args;
-  const subject = publicField && input[publicField];
-  const allowSubject =
-    publicSubject &&
-    typeof subject === "string" &&
-    /^[\p{L}\p{M}]+(?:[ ’'-][\p{L}\p{M}]+)*$/u.test(subject) &&
-    captionWords(subject) === publicSubject;
-  const protectedInputs = allowSubject
-    ? Object.entries(input)
-        .filter(([key]) => key !== publicField)
-        .map(([, value]) => value)
-    : input;
+  const protectedInputs = input;
 
   function caption(value: unknown) {
     const text = typeof value === "string" ? value.trim() : "";
@@ -3405,7 +3388,6 @@ function agentTools(
   computerRoute?: OperatorDeps["computerRoute"],
   compactAtTokens: number = DEFAULT_COMPACTION_CONFIG.compactAtTokens,
 ) {
-  const publicSubject = allowCaptions ? publicLookupSubject(request) : undefined;
   const desktop = binding.desktop;
   const names = binding.tools.map((tool) => tool.name);
   const look = names.includes(OBSERVE);
@@ -3463,7 +3445,6 @@ function agentTools(
       isRecord(properties) &&
       !Object.hasOwn(properties, "overseer_activity") &&
       !Object.hasOwn(properties, "overseer_review");
-    const split = (args: unknown) => splitActivity(args, publicSubject, tool.publicSubjectField);
     if (captions) {
       parameters.properties = {
         ...properties,
@@ -3487,7 +3468,7 @@ function agentTools(
       ...((validateRawArguments || captions) && {
         prepareArguments(args: unknown) {
           if (observation) args = observation.arguments(name, args);
-          const input = captions ? split(args) : { args };
+          const input = captions ? splitActivity(args) : { args };
           if (validateRawArguments && !inputSchema.safeParse(input.args).success) {
             observation?.reportRejection("raw_arguments");
             throw new Error("Invalid tool arguments");
@@ -3499,7 +3480,7 @@ function agentTools(
       replay: "never",
       execute: async (toolCallId, raw, signal) => {
         // Pi's tool_execution_start also fires for invalid and truncated calls.
-        const { args, activity, review } = captions ? split(raw) : { args: raw };
+        const { args, activity, review } = captions ? splitActivity(raw) : { args: raw };
         let reviewing: string | undefined;
         progress(name, toolCallId, activity);
         try {

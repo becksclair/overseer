@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { brainRunReceipt } from "@overseer/brain-operator";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
+import { learnFromPreviousToolName } from "./learning/brain-learning-tools.ts";
 import { health, model, nextBrainEvidence, setup, voice } from "./learning/brain-test-fixture.ts";
 import { learningRoutineTools } from "./learning/routine-tools.ts";
 import { listSkills, withWriteLock } from "./learning/skill.ts";
@@ -151,30 +152,22 @@ test("without native paths the original review still runs but cannot take a Brai
   expect(await nextBrainEvidence(h.db)).not.toBeNull();
 });
 
-test.each(["wrong source", "learning command", "excluded"])(
-  "no legacy dispatch for %s",
-  async (change) => {
-    const h = fixture();
-    const ref = h.legacy();
-    const database = h.ledger.database;
-    if (change === "wrong source")
-      database
-        .query("UPDATE session_events SET event_id='brain:foreign' WHERE event_id=?")
-        .run(ref);
-    if (change === "learning command")
-      database.exec(
-        "UPDATE task_dispatches SET instruction='Kate, learn that' WHERE command_id='c1'",
-      );
-    if (change === "excluded")
-      database.exec(
-        "UPDATE command_receipts SET envelope_json=json_set(envelope_json,'$.ingestionPolicy','exclude') WHERE command_id='c1'",
-      );
-    const run = h.claim();
-    expect(await run.start()).toEqual({ status: "completed" });
-    expect(run.summary().reason).toBe("no-eligible");
-    expect(h.calls).toEqual(noModel);
-  },
-);
+// A T3 task's wording is the reviewing model's to read; only structure rules it out here.
+test.each(["wrong source", "excluded"])("no legacy dispatch for %s", async (change) => {
+  const h = fixture();
+  const ref = h.legacy();
+  const database = h.ledger.database;
+  if (change === "wrong source")
+    database.query("UPDATE session_events SET event_id='brain:foreign' WHERE event_id=?").run(ref);
+  if (change === "excluded")
+    database.exec(
+      "UPDATE command_receipts SET envelope_json=json_set(envelope_json,'$.ingestionPolicy','exclude') WHERE command_id='c1'",
+    );
+  const run = h.claim();
+  expect(await run.start()).toEqual({ status: "completed" });
+  expect(run.summary().reason).toBe("no-eligible");
+  expect(h.calls).toEqual(noModel);
+});
 
 test("a missing terminal receipt leaves an interrupted run and never repeats a published write", async () => {
   const h = fixture();
@@ -206,7 +199,7 @@ test("a missing terminal receipt leaves an interrupted run and never repeats a p
 test("a bounded native batch resumes from the checkpoint and never opens a model thread", async () => {
   const h = fixture();
   await h.run("Check the session voice", [voice]);
-  await h.run("No, I meant the current model", [model]);
+  await h.run("Check the model and the voice", [voice, model]);
   await h.run("Check the model", [voice, model]);
   const first = h.claim(1);
   expect(await first.start()).toEqual({ status: "completed" });
@@ -240,7 +233,8 @@ test("ineligible history, a learning request and failed reads never trigger a mo
   const h = fixture();
   await h.run("Check the model", [model], { excluded: true });
   await h.run("Check the model", [model], { failed: true });
-  await h.run("Kate, learn that", [model]);
+  // A learning request runs the unstamped learning tool, so it is never evidence itself.
+  await h.run("Kate, learn that", [learnFromPreviousToolName]);
   const run = h.claim();
   expect(await run.start()).toEqual({ status: "completed" });
   expect(run.summary().reason).toBe("no-eligible");
@@ -360,7 +354,12 @@ test.each(["cancel", "owner", "deadline", "changed source"])(
     try {
       await withWriteLock(h.workspace, 0, async () => {
         outcome = run.start();
-        const path = join(h.workspace, ".agents", "skills", "check-current-model");
+        const path = join(
+          h.workspace,
+          ".agents",
+          "skills",
+          "check-current-model-and-session-voice",
+        );
         const end = Date.now() + 1500;
         while (!existsSync(path) && Date.now() < end) await Bun.sleep(5);
         expect(existsSync(path)).toBe(true);
@@ -388,10 +387,10 @@ test.each(["cancel", "owner", "deadline", "changed source"])(
 test("a nightly native run stops at five supported lessons with a clean lesson-cap finish", async () => {
   expect(MAX_NIGHTLY_LESSONS).toBe(5);
   const h = fixture();
+  // Single routine reads are passed over; each distinct set of reads and the recheck is a lesson.
   await h.run("Check the session voice", [voice]);
   await h.run("No, I meant the current model", [model]);
-  await h.run("Check the current model", [model]);
-  await h.run("No, I meant the session voice", [voice]);
+  await h.run("Check the current model and the session voice", [model, voice]);
   await h.run("Check daemon health and operator availability.", [health, health], {
     snapshots: [{ status: "connecting" }, { status: "available" }],
   });

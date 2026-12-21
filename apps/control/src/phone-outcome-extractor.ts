@@ -1,5 +1,6 @@
 import type {
   EventEnvelope,
+  PhoneErrandMandate,
   PhoneErrandAcceptedTerms,
   PhoneErrandOutcomeClassification,
   PhoneErrandState,
@@ -22,6 +23,8 @@ export type PhoneOutcomeExtractionContext = Readonly<{
   venueName: string;
   phoneNumber: string;
   goal: string;
+  mandate?: PhoneErrandMandate;
+  language?: "es-ES" | "en";
   /** null means the post-call review failed. Never infer success in that case. */
   review?: import("@overseer/provider-openai").ErrandReview | null;
   /** Previously accepted answers from this same errand, never from model tool arguments. */
@@ -68,8 +71,7 @@ export type PhoneOutcomeExtraction = Readonly<{
   hasVenueEvidence: boolean;
 }>;
 
-// Derive the checklist from the durable owner goal, not the latest caller's
-// description. Only these fixed labels may cross the public callback boundary.
+// Only fixed field labels can cross the public callback boundary.
 const answerLabels = {
   price: "price",
   etaOrTime: "pickup time",
@@ -78,38 +80,6 @@ const answerLabels = {
   partNumber: "part number",
 } as const;
 type AnswerKey = keyof typeof answerLabels;
-
-function requestedAnswers(goal: string): AnswerKey[] {
-  const fields: AnswerKey[] = [];
-  if (
-    /\b(?:appointment date|date (?:and time )?of (?:the )?(?:appointment|visit)|fecha (?:y hora )?de (?:la )?(?:cita|visita))\b/iu.test(
-      goal,
-    )
-  )
-    fields.push("date");
-  if (
-    /\b(?:price|cost|quote|how much|precio|presupuesto|cu[aá]nto (?:nos )?(?:cuesta|costar[ií]a|sale|saldr[ií]a))\b/iu.test(
-      goal,
-    )
-  )
-    fields.push("price");
-  if (
-    /\b(?:(?:pick[ -]?up|ready|collection)\s+time|when [^?!;.]*(?:ready|pick [^?!;.]*up|collect)|hora de (?:recogida|retiro)|cu[aá]ndo [^?!;.]*(?:list[ao]|recoger))\b/iu.test(
-      goal,
-    )
-  )
-    fields.push("etaOrTime");
-  else if (fields.includes("date") && /\b(?:time|hora)\b/iu.test(goal)) fields.push("etaOrTime");
-  if (
-    /\b(?:reference(?: number)?|ticket number|confirmation (?:code|number)|(?:n[uú]mero de )?referencia|c[oó]digo de confirmaci[oó]n)\b(?!\s*[:#]?\s*[a-z-]*\d)/iu.test(
-      goal,
-    )
-  )
-    fields.push("confirmationReference");
-  if (/\b(?:part number|n[uú]mero de pieza)\b(?!\s*[:#]?\s*[a-z-]*\d)/iu.test(goal))
-    fields.push("partNumber");
-  return fields;
-}
 
 const DEFAULT_CALLBACK_WINDOW_MS = 4 * 60 * 60 * 1000;
 
@@ -287,10 +257,6 @@ function appointmentUpdate(text: string) {
   return facts;
 }
 
-const GENERAL_CLOSURE = /\b(?:closed|cerrad[oa]s?)\s+(?:on|los|el)\s+\p{L}+/giu;
-const TRANSACTION_GOAL =
-  /\b(?:order|book|reserve|purchase|buy|place|encarga[r]?|reserva[r]?|compra[r]?|pide|pedir)\b/iu;
-
 function normalizeQuoteNumbers(text: string) {
   return normalizeSpokenNumbers(text)
     .replace(/(?<!\d)([,.])(?=\d)/gu, "$1 ")
@@ -300,43 +266,6 @@ function normalizeQuoteNumbers(text: string) {
     );
 }
 
-function partySize(goal: string) {
-  const match =
-    /\b(?:para|for) (\d+|two|three|four)\b(?![:/.,-]\d| (?:de|a\.?m\.?|p\.?m\.?|horas?|dias?|minutos?|hours?|days?|minutes?|euros?|dollars?)\b)/u.exec(
-      normalizeQuoteNumbers(goal),
-    );
-  if (!match) return;
-  const count = Number(match[1]) || ["", "", "two", "three", "four"].indexOf(match[1]!);
-  return Number.isSafeInteger(count) && count > 0 ? count : undefined;
-}
-
-export function isPriceEnquiry(goal: string) {
-  return (
-    requestedAnswers(goal).includes("price") &&
-    !!partySize(goal) &&
-    !TRANSACTION_GOAL.test(
-      goal.replace(
-        /\b(?:si hay que|si hace falta|si es necesario) (?:encargar|reservar|pedir)\b/giu,
-        "",
-      ),
-    ) &&
-    !/\b(?:enc[aá]rgala|res[eé]rvame|p[ií]dela|c[oó]mprala)\b/iu.test(goal)
-  );
-}
-
-function acceptedTransaction(text: string) {
-  return text
-    .split(/(?<=[.!?;])\s+/u)
-    .some(
-      (clause) =>
-        !/[?¿]|\b(?:could|might|would|can|if|not|no|maybe|quizás|podríamos|si|sin confirmar)\b/iu.test(
-          clause,
-        ) &&
-        /^(?:(?:yes|sí|perfecto|okay|ok)[,!.]?\s*)?(?:(?:(?:your|the|la|el|su|tu)\s+)?(?:order|table|reservation|booking|appointment|pedido|mesa|reserva|cita)\s+(?:is\s+|está\s+|queda\s+)?(?:confirmed|booked|placed|reserved|confirmad[oa]|reservad[oa]|anotad[oa]|marchando)|we(?:'ve| have) (?:booked|confirmed|reserved|placed)|(?:confirmed|confirmad[oa]|reservad[oa]|todo listo|all set)(?=[.,!]|$))/iu.test(
-          clause.trim(),
-        ),
-    );
-}
 const CONFIRMATION_REF_RE =
   /\b(?:confirmation\s+(?:code|number|ref(?:erence)?|#)|booking\s+(?:ref(?:erence)?|code|number|#)|order\s+(?:number|ref(?:erence)?|#)|reference\s*(?:number|code|#|:)?|confirmaci[oó]n\s*(?:#|:|n[uú]mero|c[oó]digo)|referencia\s*(?:#|:|n[uú]mero|c[oó]digo)?|c[oó]digo\s*(?:de\s+(?:confirmaci[oó]n|reserva|pedido)\s*)?(?:#|:)?|n[uú]mero\s+de\s+(?:pedido|reserva|orden|parte)|pedido\s*(?:#|:|n[uú]mero)|reserva\s*(?:#|:|n[uú]mero))\s*(?:is|es|:|#)?\s*((?=[A-Z0-9-]*\d)[A-Z0-9][A-Z0-9-]{1,20})\b/giu;
 
@@ -354,8 +283,13 @@ const PRICE_RE = new RegExp(
 const unitPrice = / (?:por (?:persona|comensal|cabeza)|per person)$/iu;
 const minimumDiners =
   /\bm[ií]nimo(?: de| son| es de| para)? (\d+|dos|tres|cuatro|cinco|seis)(?: (?:personas?|comensales|raciones)\b|(?=$|[,.:;?!]| (?:y|para|en|de marisco)\b))/iu;
-const advanceNotice =
-  /\b(?:con )?(?:una?|dos|tres|cuatro|media|\d+) (?:horitas?|horas?|minutos?|d[ií]as?)(?: y media)? (?:de (?:antelaci[oó]n|aviso)|antes)\b|\b(?:an?|one|two|three|four|half an|\d+) (?:hours?|minutes?|days?)(?:['’]? (?:of )?(?:advance )?notice| in advance| ahead)\b/iu;
+// These are optional ways of rendering compact units. Every venue clause
+// is independently available to the reviewer, including unrecognized wording.
+const advanceNotice = new RegExp(
+  String.raw`\b(?:con )?(?:una?|media|\d+|(?:${spanishNumbers.concat(tens).join("|")})(?: y (?:${spanishNumbers.concat(tens).join("|")}))?) (?:horitas?|horas?|minutos?|d[ií]as?)(?: y media)? (?:de (?:antelaci[oó]n|aviso)|antes)\b` +
+    String.raw`|\b(?:an?|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|half an|\d+) (?:hours?|minutes?|days?)(?:['’]? (?:of )?(?:advance )?notice| in advance| ahead)\b`,
+  "iu",
+);
 const noNotice =
   /\bno (?:hace falta|es necesario|hay que) (?:encargar(?:la|lo)?|avisar|reservar)(?: con antelaci[oó]n)?\b|\bno (?:advance )?notice(?: (?:is )?(?:needed|required))?\b/iu;
 
@@ -366,21 +300,26 @@ function euroCents(price: string) {
   return Number.isSafeInteger(cents) ? cents : undefined;
 }
 
-const minimumRequested = /\b(?:m[ií]nimo|minimum)\b/iu;
-const noticeRequested = /antelaci[oó]n|avisar|encargarl[ao]|advance|notice/iu;
-
 function groupPriceNotes(
-  goal: string,
+  context: PhoneOutcomeExtractionContext,
   price: string,
   perPerson?: string,
   minimum?: string,
   notice?: string,
 ) {
-  const people = partySize(goal)!;
+  const people = context.mandate?.partySize;
   const min = minimum ? Number(minimumDiners.exec(normalizeQuoteNumbers(minimum))?.[1]) : undefined;
-  const spanish = /\bpara\b/iu.test(goal);
-  const clauses = [price];
-  if (perPerson && ((!minimum && !minimumRequested.test(goal)) || (min && min <= people))) {
+  const spanish = context.language !== "en";
+  const clauses = [
+    people && context.review?.priceBasis === "total"
+      ? price + (spanish ? " en total para " : " total for ") + people
+      : price,
+  ];
+  if (
+    people &&
+    perPerson &&
+    ((!minimum && !context.mandate?.requested?.includes("minimum")) || (min && min <= people))
+  ) {
     const unit = euroCents(perPerson);
     if (unit !== undefined && Number.isSafeInteger(unit * people)) {
       const cents = unit * people;
@@ -393,13 +332,17 @@ function groupPriceNotes(
       }
     }
   }
-  if (minimum) clauses.push(minimum.replace(/^mínimo (?:son|de|es de|para) /iu, "mínimo "));
-  else if (minimumRequested.test(goal))
+  if (minimum && minimum !== notice)
+    clauses.push(minimum.replace(/^mínimo (?:son|de|es de|para) /iu, "mínimo "));
+  else if (!minimum && context.mandate?.requested?.includes("minimum"))
     clauses.push(spanish ? "no pude confirmar el mínimo" : "minimum unconfirmed");
   if (notice) {
     const lead = notice.toLowerCase();
     clauses.push(
-      noNotice.test(notice) || !spanish
+      !advanceNotice.test(notice) ||
+        noNotice.test(notice) ||
+        !spanish ||
+        advanceNotice.exec(notice)?.[0] !== notice
         ? notice
         : lead.endsWith(" de aviso")
           ? lead.replace(/^con /u, "")
@@ -407,16 +350,30 @@ function groupPriceNotes(
             (lead.endsWith(" de antelación") && !lead.startsWith("con ") ? "con " : "") +
             lead,
     );
-  } else if (noticeRequested.test(goal))
-    clauses.push(spanish ? "no pude confirmar la antelación" : "advance notice unconfirmed");
-  return clauses.join(", ") + ".";
+  } else if (context.mandate?.requested?.includes("notice"))
+    clauses.push(
+      context.review?.noticeRequired
+        ? spanish
+          ? "hay que encargarla con antelación, pero no pude confirmar con cuánto tiempo"
+          : "advance ordering required, timing unconfirmed"
+        : spanish
+          ? "no pude confirmar la antelación"
+          : "advance notice unconfirmed",
+    );
+  return clauses.join(", ").replace(/[.;,\s]+$/u, "") + ".";
 }
 
 export function confirmedInterval(lastTurn: string) {
-  const sentence = lastTurn.replace(/^(?:sí|yes)(?:,\s*(?:exacto|correct))?[.!,]\s+/iu, "");
-  return /^(?:(?:cita|reserva|recogida)\s+confirmada|(?:appointment|booking|pickup)\s+(?:is\s+)?confirmed)\s+(?:el\s+|on\s+)?(hoy|today|mañana|tomorrow|\d{4}-\d{2}-\d{2})\s+(?:de|from)\s+(\d{1,2}:\d{2})\s+(?:a|to)\s+(\d{1,2}:\d{2})[.!]?$/iu.exec(
-    sentence,
-  );
+  // The model supplies the explicit affirmation separately. Validate only
+  // a unique date and clock range here, never a particular wording of consent.
+  const ranges = [
+    ...lastTurn.matchAll(
+      /\b(hoy|today|mañana|tomorrow|\d{4}-\d{2}-\d{2})\s+(?:de|from)\s+(\d{1,2}:\d{2})\s+(?:a|to)\s+(\d{1,2}:\d{2})\b/giu,
+    ),
+  ];
+  return ranges.length === 1 && lastTurn.match(/\b\d{1,2}:\d{2}\b/gu)?.length === 2
+    ? ranges[0]
+    : undefined;
 }
 
 const ETA_TIME_RE =
@@ -434,62 +391,10 @@ const ADDRESS_RE =
 const SUBSTITUTION_RE =
   /\b(?:(?:en\s+vez\s+de|en\s+lugar\s+de|cambio\s+por|sustituir\s+por|alternativa\s+(?:de\s+)?|instead\s+of|substitute\s+(?:with|for)?|swap(?:ping)?\s+for)\s+[^.,;?!]{3,90})\b/giu;
 
-const VOICEMAIL_RE =
-  /\b(?:voicemail|leave\s+(?:a\s+)?(?:your\s+)?message|after\s+the\s+(?:tone|beep)|at\s+the\s+(?:tone|beep)|mailbox\s+is\s+full|automated\s+voice\s+message|unable\s+to\s+take\s+your\s+call|not\s+available\s+right\s+now|buz[oó]n\s+de\s+voz|contestador|deje\s+su\s+mensaje|despu[eé]s\s+de\s+la\s+se[nñ]al|tras\s+la\s+se[nñ]al|no\s+podemos\s+atenderle|no\s+puede\s+atender\s+su\s+llamada|el\s+tel[eé]fono\s+m[oó]vil\s+al\s+que\s+llama|el\s+n[uú]mero\s+marcado\s+no\s+responde)\b/iu;
-
-/** Returns true when a transcript contains carrier or handset voicemail greeting phrases. */
-export function isVoicemailTranscript(text: string): boolean {
-  return VOICEMAIL_RE.test(text);
-}
-
-const HOLD_OR_CHECK_RE =
-  /\b(?:d[eé]jame\s+(?:comprobar|ver|mirar|revisar|consultar|preguntar)|un\s+(?:momento|momentito|segundo|segundito)|espera(?:me)?\s+(?:un|que)|voy\s+a\s+(?:comprobar|mirar|ver|revisar|consultar|preguntar)|lo\s+(?:compruebo|miro|consulto|reviso)|que\s+(?:lo\s+)?(?:miro|compruebo|apunto|consulto)|let\s+me\s+(?:check|see|look|ask|verify)|one\s+(?:moment|second|sec)|just\s+a\s+(?:moment|second|sec)|hold\s+on|hang\s+on|bear\s+with\s+me|checking\s+(?:now|availability|that)|i(?:'ll|\s+will)\s+(?:check|look|see|ask))\b/iu;
-
-const TRAILING_CLOSING_COURTESY_QUESTION_RE =
-  /^[¿?]?\s*(?:algo\s+m[aá]s|necesita[ns]?\s+algo\s+m[aá]s|te\s+ayudo\s+con\s+algo\s+m[aá]s|anything\s+else|can\s+i\s+help\s+(?:you\s+)?with\s+anything\s+else)\s*\??$/iu;
-
-const CALLBACK_PROMISE_RE =
-  /\b(?:(?:we(?:'ll|\s+will)|i(?:'ll|\s+will)|let\s+me|let\s+us)\s+(?:[^.?!]{0,60}\s+)?(?:call\s+(?:you\s+)?back|ring\s+(?:you\s+)?back|get\s+back\s+to\s+you|let\s+you\s+know)|call\s+(?:you\s+)?back\s+(?:in|once|when|later|shortly|as\s+soon|this|tomorrow)|ring\s+(?:you\s+)?back|(?:te|le|os)\s+(?:llamamos|llamo|devolvemos\s+la\s+llamada|avisamos|aviso)\b|devolver(?:emos|te|le)?\s+la\s+llamada|cuando\s+lo\s+(?:revisemos|mire|comprobemos)|en\s+cuanto\s+lo\s+(?:revisemos|mire|comprobemos)|pendiente\s+de\s+(?:revisar|confirmar|comprobar)|pending\s+(?:confirmation|check)|once\s+the\s+\w+\s+checks)\b/iu;
-
-const DECLINE_RE =
-  /\b(?:closed|cerrad[oa]s?|sold\s+out|agotad[oa]s?|out\s+of\s+stock|sin\s+stock|no\s+availability|sin\s+disponibilidad|complet[oa]s?|fully\s+booked|cannot\s+(?:complete|place|confirm|book|do|take|accept)|can't\s+(?:complete|place|confirm|book|do|take|accept)|unable\s+to\s+(?:complete|confirm|book|do)|not\s+confirmed|no\s+(?:confirmad[oa]s?|podemos|se\s+pudo\s+confirmar|tenemos\s+(?:disponibilidad|mesas?|hueco|stock|esa\s+pieza)|hacemos|aceptamos)|imposible|declined|refused|cancelled|cancelad[oa]s?|wrong\s+number|n[uú]mero\s+equivocado)\b/iu;
-
-const PARTIAL_CAVEAT_RE =
-  /\b(?:(?:pero|sin\s+embargo|aunque|salvo|excepto)\s+[^.?!]{0,80}\b(?:no\s+(?:tenemos|llega|podemos|garantizamos|est[aá]n?|hay)|agotad[oa]s?|pendiente|falta|tarda|hasta\s+la\s+semana|sin\s+stock)|(?:but|however|though|except)\s+[^.?!]{0,80}\b(?:not\s+(?:available|guaranteed|in\s+stock|confirmed)|can't\s+guarantee|cannot\s+guarantee|out\s+of\s+stock|sold\s+out|missing|pending|delayed|next\s+week|unavailable)|(?:solo\s+tenemos|only\s+have|falta\s+confirmar|still\s+waiting\s+on|parcialmente|partially))\b/iu;
-
-const VENUE_CONFIRMATION_RE =
-  /\b(?:confirmed|confirmado|confirmada|reservation\s+(?:is\s+)?booked|table\s+(?:is\s+)?booked|we(?:'ve|\s+have)\s+(?:booked|confirmed|reserved|got\s+you\s+down|placed)|we\s+have\s+you\s+(?:down|booked)|reservado|reservada|te\s+lo\s+dejo\s+(?:reservado|anotado|preparado)|apuntado|apuntada|anotado|anotada|order\s+(?:is\s+)?(?:placed|confirmed|in)|pedido\s+(?:confirmado|anotado|marchando|listo)|all\s+set|todo\s+listo|on\s+its\s+way|en\s+camino|appointment\s+is\s+(?:set|confirmed|booked)|cita\s+(?:confirmada|reservada|anotada)|ya\s+(?:est[aá]|queda|lo\s+tenemos)\s+(?:listo|lista|confirmado|confirmada|preparado|preparada|revisado|hecho)|est[aá]\s+(?:listo|lista)\s+(?:a\s+las|en|para)|estar[aá]\s+(?:listo|lista)\s+(?:a\s+las|en|para)|ready\s+(?:at|by|in)\s+|it(?:'s|\s+is)\s+ready|booked\s+for)\b/iu;
-
-// Explicit affirmative acknowledgement of an assistant readback (NOT negated).
-// Use Unicode-safe lookahead `(?![\p{L}\p{N}])` instead of `\b` so accented words like `Sí,` match.
-const AFFIRMATIVE_ACK_RE =
-  /^\s*(?:s[ií]|yes|yeah|yep|exacto|correcto|as[ií]\s+es|perfecto|de\s+acuerdo|vale|claro|eso\s+es|todo\s+correcto|confirmado|confirmada|hecho|that(?:'s|\s+is)\s+right|correct|exactly|confirmed|all\s+set|sounds\s+good|agreed|right|you\s+got\s+it|booked)(?![\p{L}\p{N}])/iu;
-
-const NEGATED_ACK_RE =
-  /^\s*(?:no|nope|not|perd[oó]n,?\s+no|perdona,?\s+no|espera,?\s+no|actually\s+no|sorry,?\s+no|lo\s+siento,?\s+no)(?![\p{L}\p{N}])/iu;
-
-const NEGATIVE_REFUSAL_IN_TURN_RE =
-  /\b(?:no\s+(?:es\s+correcto|podemos|est[aá]\s+confirmado|disponemos)|that(?:'s|\s+is)\s+not\s+right|cannot\s+confirm|can't\s+confirm|not\s+available|no\s+disponible)\b/iu;
-
 const CALLBACK_DURATION_RE =
   /\b(?:in|en)\s+(?:(\d{1,2})\s*(min(?:utes?|utos?)?|hours?|horas?)|(a\s+couple\s+of|un\s+par\s+de)\s*(hours?|horas?)|(an?|una)\s*(hour|hora))\b/iu;
 
 const CALLBACK_TOMORROW_RE = /\b(?:tomorrow|ma[nñ]ana)\b/iu;
-
-function isBareQuestion(text: string): boolean {
-  const trimmed = text.trim();
-  if (!trimmed.endsWith("?")) return false;
-  // A turn with a declarative sentence BEFORE a trailing question (e.g. "Confirmado, son 52,50 €. ¿Algo más?")
-  // is NOT a bare question.
-  const withoutTrailingQ = trimmed.replace(/[¿?][^?]*\?$/u, "").trim();
-  if (withoutTrailingQ.length >= 8 && /[.!;]\s*$/u.test(withoutTrailingQ)) {
-    return false;
-  }
-  if (VENUE_CONFIRMATION_RE.test(withoutTrailingQ)) {
-    return false;
-  }
-  return true;
-}
 
 function normalizeUtcIso(iso: string | undefined): string | undefined {
   if (!iso) return undefined;
@@ -550,13 +455,10 @@ function extractMatches(regex: RegExp, text: string, captureGroup = 0): string[]
 
 function extractFactsFromTurn(
   turn: TranscriptTurn,
-  sourceSessionId: string,
   pickupRequired: boolean,
   pickupContext: boolean,
   groupEnquiry: boolean,
-  previousPrice: string | undefined,
-  goal: string,
-): Array<{ field: SpeakerAttributedFactField; value: string }> {
+): Array<{ field: SpeakerAttributedFactField; value: string; selected?: boolean }> {
   const found: Array<{ field: SpeakerAttributedFactField; value: string }> = [];
   const pushAll = (field: SpeakerAttributedFactField, values: string[]) => {
     for (const value of values) {
@@ -567,6 +469,7 @@ function extractFactsFromTurn(
   pushAll("confirmation_ref", jobTickets(turn.text));
   pushAll("confirmation_ref", extractMatches(CONFIRMATION_REF_RE, turn.text, 1));
   pushAll("part_number", extractMatches(PART_NUMBER_RE, turn.text, 1));
+  if (turn.speaker === "assistant") pushAll("price", extractMatches(PRICE_RE, turn.text));
   const statement = groupEnquiry
     ? turn.text.replace(
         /,\s+(?=(?:son|ser[ií]an|cuesta|sino|en realidad|no|m[ií]nimo)\b)|\s+(?:y|and) (?=no\b)/giu,
@@ -581,63 +484,6 @@ function extractFactsFromTurn(
           text,
         ),
     );
-  const prices = affirmativeClauses.filter(
-    (text) =>
-      !/\b(?:deposit|depósito|anticipo|señal|fee|recargo|tip|propina|discount|descuento|paid|pagado|tax alone)\b/iu.test(
-        text,
-      ),
-  );
-  for (const clause of prices) {
-    const text = groupEnquiry ? normalizeQuoteNumbers(clause) : clause;
-    if (groupEnquiry && /\b(?:cien(?:to)?|mil|\w+cient[ao]s)\b/u.test(normalizeFactValue(clause)))
-      continue;
-    let quoted = text;
-    if (
-      groupEnquiry &&
-      turn.speaker === "venue" &&
-      previousPrice &&
-      euroCents(previousPrice) !== undefined &&
-      !/[€£$]|\b(?:eur|euros?|dollars?|pounds?|gbp|usd)\b/iu.test(text)
-    ) {
-      // Speech recognition can render "veinticuatro con cincuenta" as 24,50.
-      const amount = /\b(\d+[,.]\d{2}) por (?:persona|comensal|cabeza)(?=\s*[,.;!]|$)/u.exec(text);
-      if (amount) {
-        const subject = text
-          .slice(0, amount.index)
-          .trim()
-          .replace(/^(?:perdona|perdon|disculpa|en realidad|no),?\s+/u, "")
-          .replace(/(?:^| )(?:son|serian|cuesta|sale a)$/u, "")
-          .replace(/^(?:la|el|las|los) /u, "");
-        const requested = " " + normalizeFactValue(goal).replace(/[^\p{L}]+/gu, " ") + " ";
-        if (
-          !subject ||
-          requested.includes(" " + subject + " ") ||
-          (/^de \p{L}+$/u.test(subject) &&
-            /estaba mirando/iu.test(turn.text) &&
-            !requested.includes(" de "))
-        ) {
-          quoted =
-            text.slice(0, amount.index) +
-            amount[0].replace(" por ", " euros por ") +
-            text.slice(amount.index + amount[0].length);
-        }
-      }
-    }
-    pushAll("price", extractMatches(PRICE_RE, quoted, 0));
-  }
-  if (groupEnquiry && turn.speaker === "venue") {
-    for (const sentence of statement.split(/(?<=[.!?;])\s+|¿|,\s+|\s+(?:pero|but)\s+/iu)) {
-      if (/\?|quiz[aá]s|puede que|no s[eé]|sin confirmar/iu.test(sentence)) continue;
-      const negative = noNotice.exec(sentence);
-      if (negative) pushAll("terms", [negative[0]]);
-      else if (!/\bno\b/iu.test(sentence)) {
-        for (const pattern of [minimumDiners, advanceNotice]) {
-          const term = pattern.exec(sentence.trim());
-          if (term) pushAll("terms", [term[0]]);
-        }
-      }
-    }
-  }
   // Keep the venue's words, including minutes. A change of shop hours alone
   // is not a pickup window, even if it follows a question about collection.
   if (pickupRequired && turn.speaker === "venue") {
@@ -656,11 +502,7 @@ function extractFactsFromTurn(
       const window = interval.exec(clause);
       const continuation = pickupOffered && /\b(?:así que|entonces|o sea)\b/iu.test(clause);
       pickupOffered = !!offer && /\ba partir de las\b/iu.test(clause);
-      if (
-        !window ||
-        /[¿?]|\b(?:mecánico|pago|factura|reparto|quizá|puede que)\b/iu.test(clause) ||
-        CALLBACK_PROMISE_RE.test(clause)
-      )
+      if (!window || /[¿?]|\b(?:mecánico|pago|factura|reparto|quizá|puede que)\b/iu.test(clause))
         continue;
       const before = clause.slice(0, window.index).trim();
       if (
@@ -676,9 +518,8 @@ function extractFactsFromTurn(
     }
   }
   // "We'll call you back in two hours" is a watchdog deadline, not pickup.
-  const schedule = affirmativeClauses.filter(
+  const schedule = (groupEnquiry && !pickupRequired ? [] : affirmativeClauses).filter(
     (sentence) =>
-      !CALLBACK_PROMISE_RE.test(sentence) &&
       !/\b(?:open|opens|close|closed|closes|cerrad[oa]s?|abrimos|cerramos|horario|opening hours|closing time)\b/iu.test(
         sentence,
       ),
@@ -713,47 +554,7 @@ function extractFactsFromTurn(
   pushAll("address", extractMatches(ADDRESS_RE, turn.text, 0));
   pushAll("substitution", extractMatches(SUBSTITUTION_RE, turn.text, 0));
 
-  if (turn.speaker === "venue") {
-    const cbMatch = CALLBACK_PROMISE_RE.exec(turn.text);
-    if (cbMatch) {
-      found.push({
-        field: "callback_promise",
-        value: truncateChars(collapseWhitespace(turn.text), 360),
-      });
-    }
-    const decMatch = DECLINE_RE.exec(turn.text.replace(GENERAL_CLOSURE, ""));
-    if (decMatch && !PARTIAL_CAVEAT_RE.test(turn.text)) {
-      found.push({
-        field: "decline_reason",
-        value: truncateChars(collapseWhitespace(turn.text), 360),
-      });
-    }
-  }
-
-  void sourceSessionId;
   return found;
-}
-
-function isVenueAffirmingPreviousReadback(turn: TranscriptTurn): boolean {
-  if (turn.speaker !== "venue") return false;
-  if (NEGATED_ACK_RE.test(turn.text)) return false;
-  if (NEGATIVE_REFUSAL_IN_TURN_RE.test(turn.text)) return false;
-  if (DECLINE_RE.test(turn.text) && !PARTIAL_CAVEAT_RE.test(turn.text)) return false;
-  if (CALLBACK_PROMISE_RE.test(turn.text)) return false;
-  // Never treat hold/check replies ("Vale, déjame comprobar", "Sí, un momento", "Yes, let me check")
-  // as confirmation of an assistant readback or proposal.
-  if (HOLD_OR_CHECK_RE.test(turn.text)) return false;
-  // Reject bare or substantive questions ("Sí, ¿a nombre de quién?", "Yes, what name?").
-  // Allow only a confirmed declarative statement followed by a pure closing courtesy question ("¿Algo más?").
-  if (/[¿?]/u.test(turn.text)) {
-    if (isBareQuestion(turn.text)) return false;
-    const firstQIdx = turn.text.search(/[¿?]/u);
-    const beforeQ = firstQIdx >= 0 ? turn.text.slice(0, firstQIdx).trim() : "";
-    const questionPart = firstQIdx >= 0 ? turn.text.slice(firstQIdx).trim() : turn.text;
-    if (!TRAILING_CLOSING_COURTESY_QUESTION_RE.test(questionPart)) return false;
-    return AFFIRMATIVE_ACK_RE.test(beforeQ) || VENUE_CONFIRMATION_RE.test(beforeQ);
-  }
-  return AFFIRMATIVE_ACK_RE.test(turn.text) || VENUE_CONFIRMATION_RE.test(turn.text);
 }
 
 /** Converts `EventEnvelope[]` to chronological speaker-attributed turns. */
@@ -776,15 +577,87 @@ export function extractTranscriptTurns(
   return turns;
 }
 
-/**
- * Rigorous speaker-attributed phone outcome extractor:
- * 1. Venue evidence required: accepted terms & `confirmed` require venue turns (or assistant
- *    readback explicitly affirmed in a subsequent venue turn). Assistant-only turns NEVER confirm.
- * 2. Corrections win: chronologically last venue-confirmed value supersedes earlier quotes.
- * 3. Rich classification: `confirmed | partial | pending_callback | uncertain | declined |
- *    unanswered | escalated | failed`.
- * 4. Natural readback summary & safe memory gate with provenance.
- */
+// Enumerate amounts before interpreting any clauses. The reviewer sees the full
+// venue segment, including negations, fees and other alternatives.
+function amountsInSegment(segment: string, previousPrice?: string) {
+  let text = normalizeQuoteNumbers(segment).replace(/\bveintiun(?= euros?\b| €)/gu, "21");
+  // Unsupported hundreds must not turn "ciento cuarenta y cuatro" into €44.
+  text = text.replace(/\b(?:cien(?:to)?|mil|\w+cient[ao]s)\s+\d+(?:[.,]\d+)?\b/gu, " ");
+  if (!/[£$]|\b(?:usd|gbp|pounds?|dollars?)\b/iu.test(text)) {
+    if (/(?:€|\beuros?\b)/iu.test(text)) {
+      text = text.replace(
+        /(?<![€\d.,])\b(\d+(?:[,.]\d{1,2})?) por (persona|comensal|cabeza)\b/giu,
+        "$1 euros por $2",
+      );
+    } else if (previousPrice && euroCents(previousPrice) !== undefined && !/\beur\b/iu.test(text)) {
+      text = text.replace(/\b(\d+[,.]\d{2}) por (persona|comensal|cabeza)\b/giu, "$1 euros por $2");
+    }
+  }
+  const literal = extractMatches(PRICE_RE, segment);
+  return extractMatches(PRICE_RE, text).map(
+    (value) => literal.find((v) => normalizeFactValue(v) === value) ?? value,
+  );
+}
+
+export function quoteCandidates(turns: readonly Pick<TranscriptTurn, "speaker" | "text">[]) {
+  const prices: { turn: number; value: string; segment: string }[] = [];
+  turns.forEach(({ speaker, text }, turn) => {
+    if (speaker !== "venue") return;
+    for (const segment of text.split(/(?<=[.!?;])\s+/u)) {
+      for (const value of amountsInSegment(segment, prices.at(-1)?.value))
+        prices.push({ turn, value, segment });
+    }
+  });
+  return prices;
+}
+
+const conditionKinds = ["minimum", "notice"] as const;
+const conditionPattern = {
+  minimum: minimumDiners,
+  notice: new RegExp(advanceNotice.source + "|" + noNotice.source, "iu"),
+};
+export function conditionCandidates(
+  turns: readonly Pick<TranscriptTurn, "speaker" | "text">[],
+  includeClauses = true,
+  forReview = false,
+) {
+  const conditions: {
+    kind: (typeof conditionKinds)[number];
+    turn: number;
+    value: string;
+    excerpt?: string;
+  }[] = [];
+  turns.forEach(({ speaker, text }, turn) => {
+    if (speaker !== "venue") return;
+    for (const kind of conditionKinds) {
+      if (includeClauses) {
+        const spans = new Set(
+          text
+            .split(/(?<=[.!?;])\s+|,\s+|(?<=[\p{Ll}\d])\s+(?=\p{Lu})/u)
+            .map((part) => part.trim())
+            .filter(Boolean),
+        );
+        // A shorter rendering of one condition is not a competing offer.
+        // Keep distinct candidate terms when the same turn has multiple offers.
+        const single =
+          forReview &&
+          [...spans].every((v) => v.length <= 360) &&
+          [...text.matchAll(new RegExp(conditionPattern[kind].source, "giu"))].length <= 1;
+        for (const value of spans) {
+          if (forReview && value.length > 360) continue;
+          const excerpt = single && kind === "notice" && conditionPattern[kind].exec(value)?.[0];
+          conditions.push({ kind, turn, value, ...(excerpt && excerpt !== value && { excerpt }) });
+        }
+        if (single) continue;
+      }
+      for (const match of text.matchAll(new RegExp(conditionPattern[kind].source, "giu"))) {
+        conditions.push({ kind, turn, value: match[0] });
+      }
+    }
+  });
+  return conditions;
+}
+
 export function extractSpeakerAttributedOutcome(
   events: readonly EventEnvelope[],
   connected: boolean,
@@ -794,45 +667,95 @@ export function extractSpeakerAttributedOutcome(
   const sessionTag = context.phoneSessionId ?? context.errandId;
   const turns = extractTranscriptTurns(events, observedAt);
 
-  const requested = requestedAnswers(context.goal);
+  const fields = context.mandate?.requested ?? [];
+  const requested = fields.filter((key): key is AnswerKey => Object.hasOwn(answerLabels, key));
   const appointment = requested.includes("date");
-  const groupEnquiry = isPriceEnquiry(context.goal);
-  const transactional = !groupEnquiry && TRANSACTION_GOAL.test(context.goal);
+  const transactional = context.mandate?.action === "transaction";
+  const groupEnquiry =
+    !transactional &&
+    (Boolean(context.mandate?.partySize && requested.includes("price")) ||
+      (!context.mandate && context.review?.verdict === "answered"));
   const knownCodes = new Set([
     ...context.goal.toLowerCase().split(/[^a-z0-9-]+/u),
     ...jobTickets(context.goal),
   ]);
+  const selectedPrice = context.review?.price;
+  const reviewed = context.review != null;
+  const candidates = reviewed ? quoteCandidates(turns) : [];
+  const selectedOffer =
+    selectedPrice &&
+    candidates.find(
+      (p) =>
+        p.turn === selectedPrice.turn &&
+        p.value === selectedPrice.value &&
+        (selectedPrice.segment === undefined || p.segment === selectedPrice.segment) &&
+        !(context.review?.priceBasis === "total" && unitPrice.test(p.value)),
+    );
+  const conflictingOffer =
+    Boolean(selectedPrice && !selectedOffer) ||
+    (requested.includes("price") && candidates.length > 0 && !selectedOffer);
   const facts: SpeakerAttributedFact[] = [];
   const lastAcceptedValueByField = new Map<SpeakerAttributedFactField, string>();
-  let pendingAssistantReadbackIndices: number[] = [];
-
-  let isVoicemail = false;
-  let mentionedTicket = false;
-  let lastVenueConfirmationTurn = -1;
-  let lastVenueDeclineTurn = -1;
-  let lastVenueCallbackTurn = -1;
-  let lastVenuePartialTurn = -1;
-  let venueAffirmedReadbackTurn = -1;
-  let latestCallbackText: string | undefined;
-  let latestDeclineText: string | undefined;
-  let latestPartialText: string | undefined;
-
+  const review = context.review;
+  const availableConditions =
+    groupEnquiry || fields.includes("notice") || fields.includes("minimum")
+      ? conditionCandidates(turns, !!review?.conditions)
+      : [];
+  const selectedConditions = conditionKinds.flatMap((kind) => {
+    const choices = availableConditions.filter((c) => c.kind === kind);
+    const chosen = review?.conditions?.[kind];
+    if (chosen !== undefined)
+      return choices.filter((c) => c.turn === chosen?.turn && c.value === chosen.value);
+    return !review?.conditions && choices.length === 1 && !conflictingOffer ? choices : [];
+  });
+  const evidence = review && turns[review.evidence];
+  const verdict =
+    !review || !evidence || (evidence.speaker !== "venue" && review.verdict !== "possible")
+      ? "unverified"
+      : review.verdict === "agreed" && context.mandate && !transactional
+        ? "outside"
+        : review.verdict;
+  const isVoicemail = verdict === "voicemail";
+  const latestCallbackText = verdict === "callback" && evidence ? evidence.text : undefined;
+  const latestDeclineText = verdict === "declined" && evidence ? evidence.text : undefined;
+  const latestPartialText = verdict === "partial" && evidence ? evidence.text : undefined;
+  const lastPositiveVenueTurn =
+    (verdict === "answered" || verdict === "agreed") && evidence ? evidence.turnIndex : -1;
   for (const turn of turns) {
     const prior = turns[turn.turnIndex - 1];
     const rawFacts = extractFactsFromTurn(
       turn,
-      sessionTag,
       !appointment && requested.includes("etaOrTime"),
       lastAcceptedValueByField.has("eta_or_time") ||
         Boolean(context.previousTerms?.etaOrTime) ||
-        Boolean(
-          prior?.speaker === "assistant" && requestedAnswers(prior.text).includes("etaOrTime"),
-        ),
-      groupEnquiry,
-      lastAcceptedValueByField.get("price"),
-      context.goal,
+        Boolean(prior?.speaker === "assistant" && requested.includes("etaOrTime")),
+      groupEnquiry && requested.includes("price"),
     );
+    for (const candidate of candidates) {
+      if (candidate.turn === turn.turnIndex)
+        rawFacts.push({
+          field: "price",
+          value: candidate.value,
+          selected: candidate === selectedOffer,
+        });
+    }
 
+    if (groupEnquiry && turn.speaker === "venue") {
+      // A price alone does not identify which conditions belong to it.
+      // Keep other technical terms (such as VAT) separate from these choices.
+      for (let i = rawFacts.length - 1; i >= 0; i--) {
+        const item = rawFacts[i]!;
+        if (
+          item.field === "terms" &&
+          conditionKinds.some((k) => conditionPattern[k].test(item.value))
+        )
+          rawFacts.splice(i, 1);
+      }
+      for (const condition of selectedConditions) {
+        if (condition.turn === turn.turnIndex)
+          rawFacts.push({ field: "terms", value: condition.value });
+      }
+    }
     if (appointment) {
       for (let i = rawFacts.length - 1; i >= 0; i--) {
         if (["date", "eta_or_time", "confirmation_ref"].includes(rawFacts[i]!.field))
@@ -842,11 +765,8 @@ export function extractSpeakerAttributedOutcome(
     }
 
     if (turn.speaker === "assistant") {
-      // Assistant proposals start unconfirmed (`acceptedByVenue: false`); only a subsequent
-      // affirmative venue turn can promote them.
-      pendingAssistantReadbackIndices = [];
+      // A caller cannot turn its own suggestion into a fact.
       for (const item of rawFacts) {
-        const factIndex = facts.length;
         facts.push({
           field: item.field,
           value: item.value,
@@ -862,144 +782,60 @@ export function extractSpeakerAttributedOutcome(
             confidence: 0.4,
           },
         });
-        pendingAssistantReadbackIndices.push(factIndex);
       }
       continue;
     }
 
-    // Venue turn (`UserTurnFinal`).
-    if (VOICEMAIL_RE.test(turn.text)) {
-      isVoicemail = true;
-    }
-
+    if (verdict === "unverified" || isVoicemail || verdict === "open") continue;
     if (
-      groupEnquiry &&
-      /\bno (?:son|eran|cuesta|serian) (?:€\s*\d+|\d+(?:[.,]\d+)?\s*(?:€|euros?\b|eur\b|por persona\b))/u.test(
-        normalizeQuoteNumbers(turn.text),
-      )
+      turn === evidence &&
+      verdict === "agreed" &&
+      review?.acceptedReadback &&
+      prior?.speaker === "assistant"
     ) {
-      for (const [idx, fact] of facts.entries()) {
-        if (fact.field === "price" && fact.acceptedByVenue)
-          facts[idx] = { ...fact, acceptedByVenue: false };
-      }
-      lastAcceptedValueByField.delete("price");
-    }
-    const turnAffirmsReadback =
-      pendingAssistantReadbackIndices.length > 0 && isVenueAffirmingPreviousReadback(turn);
-
-    // Promote pending assistant readback facts ONLY when this venue turn explicitly affirms them
-    // AND does not immediately override the same field with a corrected value in the same turn.
-    const venueFieldsInThisTurn = new Set(rawFacts.map((item) => item.field));
-    if (turnAffirmsReadback) {
-      if (!transactional) venueAffirmedReadbackTurn = turn.turnIndex;
-      for (const idx of pendingAssistantReadbackIndices) {
-        const existing = facts[idx]!;
-        if (
-          groupEnquiry &&
-          existing.field === "price" &&
-          (lastAcceptedValueByField.has("price") ||
-            !/^(?:s[ií]|eso es|correcto|exact[oa]|as[ií] es|efectivamente|yes|correct|exactly)(?:[.! ,]|$)/iu.test(
-              turn.text,
-            ))
-        )
-          continue;
-        if (venueFieldsInThisTurn.has(existing.field)) {
-          // Venue is supplying a corrected value for this field in the same turn.
-          continue;
+      for (const fact of facts)
+        if (fact.turnIndex === prior.turnIndex && !rawFacts.some((f) => f.field === fact.field)) {
+          fact.acceptedByVenue = true;
+          fact.provenance.verifiedBy = ["venue_turn:" + turn.turnIndex];
         }
-        const prevNorm = lastAcceptedValueByField.get(existing.field);
-        const nextNorm = normalizeFactValue(existing.value);
-        const supersedes = prevNorm !== undefined && prevNorm !== nextNorm;
-        facts[idx] = {
-          ...existing,
-          acceptedByVenue: true,
-          ...(supersedes ? { supersedesPrevious: true } : {}),
-          provenance: {
-            sourceKind: "external_claim",
-            sourceId: `${sessionTag}:turn:${turn.turnIndex}`,
-            sourceLabel: "venue_confirmed_assistant_readback",
-            observedAt: turn.observedAt,
-            verifiedBy: [`assistant_turn:${existing.turnIndex}`, `venue_turn:${turn.turnIndex}`],
-            confidence: 0.9,
-          },
-        };
-        lastAcceptedValueByField.set(existing.field, nextNorm);
-      }
     }
-    pendingAssistantReadbackIndices = [];
-
-    if (rawFacts.some((f) => f.field === "confirmation_ref")) mentionedTicket = true;
-    const bareQuestion = isBareQuestion(turn.text);
-    const hasCallbackPromise = CALLBACK_PROMISE_RE.test(turn.text);
-    const hasPartialCaveat = PARTIAL_CAVEAT_RE.test(turn.text);
-    const hasDecline = DECLINE_RE.test(turn.text.replace(GENERAL_CLOSURE, "")) && !hasPartialCaveat;
-    const hasHoldOrCheck = HOLD_OR_CHECK_RE.test(turn.text);
-    const hasExplicitConfirmation =
-      !bareQuestion &&
-      !hasDecline &&
-      !hasHoldOrCheck &&
-      !/\b(?:not|never|isn['’]t|won['’]t|no está|no estará|sin confirmar)\b/iu.test(turn.text) &&
-      (transactional ? acceptedTransaction(turn.text) : VENUE_CONFIRMATION_RE.test(turn.text));
-
-    // Record venue-spoken facts. Even if the venue ends with "¿le parece bien?", a venue-stated
-    // price/ETA/date/partNumber/ref is still a venue claim (not assistant-invented).
-    const allowVenueFacts =
-      !bareQuestion ||
-      rawFacts.some(
-        (f) =>
-          f.field === "price" ||
-          f.field === "eta_or_time" ||
-          f.field === "confirmation_ref" ||
-          f.field === "part_number",
-      );
-    if (allowVenueFacts) {
-      for (const item of rawFacts) {
-        // A caller repeating the owner's ticket identifies the job; it is not
-        // a new confirmation code and must not replace one given earlier.
-        if (item.field === "confirmation_ref" && knownCodes.has(item.value.toLowerCase())) continue;
-        if (
-          requested.length &&
-          (bareQuestion || hasHoldOrCheck) &&
-          ["price", "eta_or_time", "date", "confirmation_ref", "part_number"].includes(item.field)
-        )
-          continue;
-        const prevNorm = lastAcceptedValueByField.get(item.field);
-        const nextNorm = normalizeFactValue(item.value);
-        const supersedes = prevNorm !== undefined && prevNorm !== nextNorm;
-        facts.push({
-          field: item.field,
-          value: item.value,
-          speaker: "venue",
-          turnIndex: turn.turnIndex,
-          ...(supersedes ? { supersedesPrevious: true } : {}),
-          acceptedByVenue: true,
-          provenance: {
-            sourceKind: "external_claim",
-            sourceId: `${sessionTag}:turn:${turn.turnIndex}`,
-            sourceLabel: "venue_turn",
-            observedAt: turn.observedAt,
-            verifiedBy: [`venue_turn:${turn.turnIndex}`],
-            confidence: 0.95,
-          },
-        });
-        lastAcceptedValueByField.set(item.field, nextNorm);
-      }
-    }
-
-    if (hasCallbackPromise) {
-      lastVenueCallbackTurn = turn.turnIndex;
-      latestCallbackText = turn.text;
-    }
-    if (hasDecline) {
-      lastVenueDeclineTurn = turn.turnIndex;
-      latestDeclineText = turn.text;
-    }
-    if (hasPartialCaveat) {
-      lastVenuePartialTurn = turn.turnIndex;
-      latestPartialText = turn.text;
-    }
-    if (hasExplicitConfirmation) {
-      lastVenueConfirmationTurn = turn.turnIndex;
+    if (turn === evidence && (verdict === "callback" || verdict === "declined"))
+      rawFacts.push({
+        field: verdict === "callback" ? "callback_promise" : "decline_reason",
+        value: truncateChars(turn.text, 360),
+      });
+    for (const item of rawFacts) {
+      // A caller repeating the owner's ticket identifies the job; it is not
+      // a new confirmation code and must not replace one given earlier.
+      if (item.field === "confirmation_ref" && knownCodes.has(item.value.toLowerCase())) continue;
+      const accepted = item.field !== "price" || item.selected === true;
+      const value =
+        item.field === "price" &&
+        accepted &&
+        review?.priceBasis === "each" &&
+        !unitPrice.test(item.value)
+          ? item.value + (context.language === "en" ? " per person" : " por persona")
+          : item.value;
+      const prevNorm = lastAcceptedValueByField.get(item.field);
+      const nextNorm = normalizeFactValue(value);
+      const supersedes = accepted && prevNorm !== undefined && prevNorm !== nextNorm;
+      facts.push({
+        field: item.field,
+        value,
+        speaker: "venue",
+        turnIndex: turn.turnIndex,
+        ...(supersedes ? { supersedesPrevious: true } : {}),
+        acceptedByVenue: accepted,
+        provenance: {
+          sourceKind: "external_claim",
+          sourceId: `${sessionTag}:turn:${turn.turnIndex}`,
+          sourceLabel: "venue_turn",
+          observedAt: turn.observedAt,
+          verifiedBy: [`venue_turn:${turn.turnIndex}`],
+          confidence: 0.95,
+        },
+      });
+      lastAcceptedValueByField.set(item.field, nextNorm);
     }
   }
 
@@ -1022,19 +858,19 @@ export function extractSpeakerAttributedOutcome(
     ? facts.findLast((f) => f.field === "price" && f.acceptedByVenue && unitPrice.test(f.value))
         ?.value
     : undefined;
-  const termsFact = latestAccepted("terms");
-  const lastCondition = (pattern: RegExp) =>
-    groupEnquiry
-      ? facts.findLast(
-          (f) =>
-            f.field === "terms" &&
-            f.acceptedByVenue &&
-            f.speaker === "venue" &&
-            pattern.test(f.value),
-        )?.value
-      : undefined;
-  const minimum = lastCondition(minimumDiners);
-  const notice = lastCondition(new RegExp(advanceNotice.source + "|" + noNotice.source, "iu"));
+  const termsFact = groupEnquiry ? undefined : latestAccepted("terms");
+  const lastCondition = (kind: (typeof conditionKinds)[number]) =>
+    selectedConditions.findLast((c) => c.kind === kind)?.value;
+  const sameQuote =
+    (!priceFact || priceFact.value === context.previousTerms?.price) &&
+    !conflictingOffer &&
+    selectedPrice !== null;
+  const previous = sameQuote ? context.previousTerms : undefined;
+  const minimum =
+    lastCondition("minimum") ??
+    (review?.conditions?.minimum === null ? undefined : previous?.minimum);
+  const notice =
+    lastCondition("notice") ?? (review?.conditions?.notice === null ? undefined : previous?.notice);
   const terms = [...new Set([minimum, notice, termsFact?.value].filter(Boolean))].join(" · ");
   const addressFact = latestAccepted("address");
   const partNumberFact = latestAccepted("part_number");
@@ -1042,10 +878,6 @@ export function extractSpeakerAttributedOutcome(
   const declineFact = latestAccepted("decline_reason");
 
   const venueAcceptedFacts = facts.filter((f) => f.acceptedByVenue);
-  const venueConcreteTermsCount = venueAcceptedFacts.filter(
-    (f) => f.field !== "callback_promise" && f.field !== "decline_reason",
-  ).length;
-
   const answers = {
     date: dateFact?.value,
     price: priceFact?.value,
@@ -1053,7 +885,7 @@ export function extractSpeakerAttributedOutcome(
     confirmationReference: confirmationRefFact?.value,
     partNumber: partNumberFact?.value,
   };
-  const missing = requested
+  const missing: string[] = requested
     .filter((key) => !answers[key] && !context.previousTerms?.[key])
     .map((key) =>
       appointment && key === "etaOrTime"
@@ -1062,100 +894,34 @@ export function extractSpeakerAttributedOutcome(
           ? "confirmation code"
           : answerLabels[key],
     );
-  const suppliedAnswer = requested.some((key) => answers[key]);
-  const lastPositiveVenueTurn = Math.max(lastVenueConfirmationTurn, venueAffirmedReadbackTurn);
-  const hasVenueConfirmation =
-    lastPositiveVenueTurn >= 0 ||
-    (confirmationRefFact !== undefined &&
-      requested.includes("confirmationReference") &&
-      lastVenueDeclineTurn < confirmationRefFact.turnIndex &&
-      lastVenueCallbackTurn < confirmationRefFact.turnIndex) ||
-    // A venue callback / update turn delivering concrete price + time/ready details without
-    // declining or promising yet another callback counts as confirmed terms.
-    (requested.length > 0 &&
-      priceFact !== undefined &&
-      (etaFact !== undefined || dateFact !== undefined) &&
-      lastVenueDeclineTurn < Math.max(priceFact.turnIndex, etaFact?.turnIndex ?? -1) &&
-      lastVenueCallbackTurn < Math.max(priceFact.turnIndex, etaFact?.turnIndex ?? -1));
-
-  const review = context.review;
-  const evidence = review && turns[review.evidence];
-  const verdict =
-    review === undefined
-      ? undefined
-      : !review || !evidence || (evidence.speaker !== "venue" && review.verdict !== "possible")
-        ? "unverified"
-        : review.verdict;
+  if (fields.includes("minimum") && !minimum) missing.push("minimum");
+  if (fields.includes("notice") && !notice) missing.push("advance notice");
   const commitmentRisk = verdict === "outside" || verdict === "possible";
   // Rule 3: Rich classification.
   const classification: PhoneErrandOutcomeClassification =
     ((): PhoneErrandOutcomeClassification => {
       if (turns.length === 0) return connected ? "failed" : "unanswered";
+      if (verdict === "unverified")
+        return context.escalated
+          ? "escalated"
+          : context.isCallback
+            ? "pending_callback"
+            : "uncertain";
       if (isVoicemail) {
         return "unanswered";
       }
       if (commitmentRisk) return "uncertain";
-      if (verdict === "agreed") return missing.length ? "partial" : "confirmed";
+      if (verdict === "agreed") return missing.length || conflictingOffer ? "partial" : "confirmed";
       if (verdict === "changed") return "escalated";
-      if (
-        context.escalated &&
-        !hasVenueConfirmation &&
-        lastVenueDeclineTurn === -1 &&
-        lastVenueCallbackTurn === -1
-      ) {
-        return "escalated";
+      if (verdict === "callback") return "pending_callback";
+      if (verdict === "declined") return "declined";
+      if (verdict === "partial") return "partial";
+      if (verdict === "answered") {
+        if (transactional) return "uncertain";
+        if (missing.length && context.isCallback) return "pending_callback";
+        return missing.length || conflictingOffer ? "partial" : "confirmed";
       }
-      if (
-        lastVenueCallbackTurn >= 0 &&
-        lastVenueCallbackTurn >= lastPositiveVenueTurn &&
-        lastVenueCallbackTurn >= lastVenueDeclineTurn
-      ) {
-        return "pending_callback";
-      }
-      if (
-        lastVenueDeclineTurn >= 0 &&
-        lastVenueDeclineTurn > lastPositiveVenueTurn &&
-        lastVenuePartialTurn < lastVenueDeclineTurn
-      ) {
-        return "declined";
-      }
-      if (
-        missing.length &&
-        (context.isCallback || suppliedAnswer || hasVenueConfirmation || mentionedTicket)
-      ) {
-        return "pending_callback";
-      }
-      if (
-        lastVenuePartialTurn >= 0 &&
-        (hasVenueConfirmation || venueConcreteTermsCount > 0) &&
-        lastPositiveVenueTurn <= lastVenuePartialTurn
-      ) {
-        return "partial";
-      }
-      if (
-        groupEnquiry &&
-        priceFact &&
-        ((!notice && noticeRequested.test(context.goal)) ||
-          (!minimum && minimumRequested.test(context.goal)))
-      )
-        return "partial";
-      if (
-        verdict === "open" ||
-        verdict === "unverified" ||
-        (verdict === "answered" && transactional)
-      )
-        return "uncertain";
-      if (verdict === "answered" && !missing.length) return "confirmed";
-      // Answering an information request is not authority to infer an order.
-      const informationOnly = !transactional;
-      if (
-        lastPositiveVenueTurn >= 0 ||
-        (informationOnly && (hasVenueConfirmation || (suppliedAnswer && !missing.length)))
-      ) {
-        return "confirmed";
-      }
-      if (context.isCallback) return "pending_callback";
-      return "uncertain";
+      return context.escalated ? "escalated" : "uncertain";
     })();
 
   const risk = classification === "uncertain" && (commitmentRisk || verdict === "unverified");
@@ -1293,33 +1059,53 @@ export function extractSpeakerAttributedOutcome(
     risk ||
     verdict === "changed" ||
     verdict === "agreed" ||
-    (verdict === "answered" && !groupEnquiry)
+    (verdict === "answered" && (!groupEnquiry || !priceFact || !context.mandate))
   ) {
     if (risk || verdict === "changed") notesParts.push(openQuestion!);
     if (verdict === "agreed") notesParts.push("The venue confirmed the requested action.");
-    if (verdict === "answered" && !groupEnquiry) {
-      for (const turn of turns)
-        if (turn.speaker === "venue" && turn !== evidence) notesParts.push("Venue: " + turn.text);
+    if (verdict === "answered" && evidence) {
+      const included = new Set([evidence.turnIndex, ...(review?.supportingTurns ?? [])]);
+      for (const t of turns)
+        if (t.speaker === "venue" && included.has(t.turnIndex)) notesParts.push(t.text);
+      notesParts.push(
+        context.language === "es-ES"
+          ? "Solo consulté, sin compromiso."
+          : "Information only. No new commitment.",
+      );
     }
-    if (verdict === "answered") notesParts.push("Information only. No new commitment.");
     if (verdict === "unverified") {
       const lastVenue = turns.findLast((t) => t.speaker === "venue");
       if (lastVenue) notesParts.push("Last venue statement: " + lastVenue.text);
     }
-    if (evidence && verdict !== "unverified") {
+    if (evidence && verdict !== "unverified" && verdict !== "answered") {
       const prior = turns[evidence.turnIndex - 1];
-      if (prior?.speaker === "assistant" && verdict !== "answered" && verdict !== "changed")
+      if (prior?.speaker === "assistant" && verdict !== "changed")
         notesParts.push("Assistant: " + prior.text);
       notesParts.push((evidence.speaker === "venue" ? "Venue: " : "Assistant: ") + evidence.text);
     }
     if (groupEnquiry && priceFact)
-      notesParts.push(groupPriceNotes(context.goal, priceFact.value, perPerson, minimum, notice));
+      notesParts.push(groupPriceNotes(context, priceFact.value, perPerson, minimum, notice));
   } else if (
     groupEnquiry &&
     (classification === "confirmed" || classification === "partial") &&
     priceFact
   ) {
-    notesParts.push(groupPriceNotes(context.goal, priceFact.value, perPerson, minimum, notice));
+    notesParts.push(groupPriceNotes(context, priceFact.value, perPerson, minimum, notice));
+    for (const i of review?.supportingTurns ?? []) {
+      const statement = turns[i];
+      if (statement?.speaker === "venue" && verdict === "answered")
+        notesParts.push(
+          context.language === "en"
+            ? "Venue: “" + statement.text + "”"
+            : "El local dijo: «" + statement.text + "»",
+        );
+    }
+    if (notesParts.length > 1 && verdict === "answered")
+      notesParts.push(
+        context.language === "en"
+          ? "Information only. No new commitment."
+          : "Solo consulté, sin compromiso.",
+      );
   } else if (classification === "failed") {
     notesParts.push(
       "The call connected, but there was no usable transcript to confirm the result.",
@@ -1385,6 +1171,8 @@ export function extractSpeakerAttributedOutcome(
     ...(dateFact ? { date: dateFact.value } : {}),
     ...(priceFact ? { price: priceFact.value } : {}),
     ...(terms ? { terms } : {}),
+    ...(minimum ? { minimum } : {}),
+    ...(notice ? { notice } : {}),
     ...(addressFact ? { address: addressFact.value } : {}),
     ...(partNumberFact ? { partNumber: partNumberFact.value } : {}),
     ...(substitutionFact ? { substitution: substitutionFact.value } : {}),
@@ -1397,7 +1185,9 @@ export function extractSpeakerAttributedOutcome(
     commitmentEvidence:
       classification !== "unanswered" &&
       verdict !== "changed" &&
-      (risk || verdict === "agreed" || lastPositiveVenueTurn >= 0),
+      (risk ||
+        verdict === "agreed" ||
+        (verdict === "callback" && (transactional || !context.mandate))),
     errandState,
     missingAnswers: missing,
     facts,
@@ -1440,7 +1230,16 @@ export function mergeAcceptedTerms(
   const nextFacts = incoming.acceptedTerms.facts ?? [];
   const mergedFacts = [...prevFacts, ...nextFacts].slice(-64);
 
+  const revised = incoming.price && existing?.price && incoming.price !== existing.price;
+  const minimum = incoming.acceptedTerms.minimum ?? (revised ? undefined : existing?.minimum);
+  const notice = incoming.acceptedTerms.notice ?? (revised ? undefined : existing?.notice);
+  const conditions =
+    [minimum, notice].filter(Boolean).join(" · ") ||
+    incoming.terms ||
+    (revised ? undefined : existing?.terms);
   const merged: PhoneErrandAcceptedTerms = {
+    ...(minimum ? { minimum } : {}),
+    ...(notice ? { notice } : {}),
     ...(existing?.confirmationReference || incoming.confirmationReference
       ? { confirmationReference: incoming.confirmationReference ?? existing?.confirmationReference }
       : {}),
@@ -1449,7 +1248,7 @@ export function mergeAcceptedTerms(
       : {}),
     ...(existing?.date || incoming.date ? { date: incoming.date ?? existing?.date } : {}),
     ...(existing?.price || incoming.price ? { price: incoming.price ?? existing?.price } : {}),
-    ...(existing?.terms || incoming.terms ? { terms: incoming.terms ?? existing?.terms } : {}),
+    ...(conditions ? { terms: conditions } : {}),
     ...(existing?.address || incoming.address
       ? { address: incoming.address ?? existing?.address }
       : {}),

@@ -36,13 +36,60 @@ const boundedOptionalCue = (maxChars: number) =>
     )
     .optional();
 
+export const COURIER_PARCEL_CATEGORIES = [
+  "groceries",
+  "books",
+  "electronics",
+  "furniture",
+  "clothing",
+  "pharmacy",
+  "flowers",
+] as const;
+export type CourierParcelCategory = (typeof COURIER_PARCEL_CATEGORIES)[number];
+
+const clockTime = z
+  .string()
+  .regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/u, "Use 24-hour HH:MM")
+  .describe("24-hour local clock time, HH:MM.");
+
+// The model resolves what the caller said ("mañana por la tarde", "between ten and two") into
+// these fields. Code only resolves `day` against the clock and compares intervals.
+const deliveryWindowSchema = z
+  .strictObject({
+    day: z
+      .enum(["today", "tomorrow"])
+      .optional()
+      .describe("The day the caller named, relative to now. Omit when you give `date`."),
+    date: z.iso.date().optional().describe("A calendar date the caller named, YYYY-MM-DD."),
+    partOfDay: z
+      .enum(["morning", "afternoon", "evening"])
+      .optional()
+      .describe("Part of the day the caller named, when they gave no clock time."),
+    from: clockTime.optional().describe("Start of the stated slot, or the single stated time."),
+    to: clockTime.optional().describe("End of the stated slot. Requires `from`."),
+  })
+  .refine((value) => Object.values(value).some((field) => field !== undefined), {
+    message: "Give at least one window field",
+  })
+  .refine((value) => !(value.day && value.date), { message: "Give either day or date" })
+  .refine((value) => !value.to || (value.from !== undefined && value.from <= value.to), {
+    message: "`to` requires an earlier or equal `from`",
+  });
+
+export type CourierDeliveryWindow = z.infer<typeof deliveryWindowSchema>;
+
 export const verifyExpectedDeliveryInputSchema = z.strictObject({
   carrier: boundedOptionalCue(64),
   merchant: boundedOptionalCue(80),
-  itemHint: boundedOptionalCue(80),
+  itemCategory: z
+    .enum(COURIER_PARCEL_CATEGORIES)
+    .optional()
+    .describe("The parcel's category, only when the caller stated what it is."),
   recipientName: boundedOptionalCue(80),
   orderRefHint: boundedOptionalCue(48),
-  deliveryWindowHint: boundedOptionalCue(64),
+  deliveryWindow: deliveryWindowSchema
+    .optional()
+    .describe("The delivery time the caller stated, resolved into structured fields."),
   callerLocationHint: z.enum(["downstairs", "en_route", "scheduling", "unknown"]).optional(),
 });
 
@@ -83,11 +130,12 @@ export type CourierEmailReceiptCandidate = Readonly<{
   /** Optional structured hints extracted by the adapter (scrubbed before matching). */
   carrier?: string;
   merchant?: string;
+  /** Machine-format window only: an ISO date and/or a 24-hour HH:MM slot. */
   deliveryWindow?: string;
   /** Last digits/suffix of order reference ONLY (never returned to the assistant). */
   orderRefSuffix?: string;
   recipientHint?: string;
-  /** Coarse parcel category ONLY (e.g. "package", "books", "groceries") — never sensitive item details. */
+  /** One of `COURIER_PARCEL_CATEGORIES` ONLY — never sensitive item details. */
   categoryHint?: string;
 }>;
 
@@ -110,7 +158,7 @@ export type CourierDeliverySearchQuery = Readonly<{
   merchant?: string;
   orderRefSuffix?: string;
   recipientName?: string;
-  deliveryWindowHint?: string;
+  deliveryWindow?: CourierDeliveryWindow;
 }>;
 
 export type CourierEmailReceiptSearchResult =
@@ -215,27 +263,11 @@ const KNOWN_MERCHANTS: readonly CanonicalEntity[] = [
   { canonical: "Zalando", aliases: ["zalando"] },
 ];
 
-const COARSE_CATEGORIES: readonly CanonicalEntity[] = [
-  {
-    canonical: "groceries",
-    aliases: ["groceries", "supermarket", "compra", "supermercado", "food", "comida"],
-  },
-  { canonical: "books", aliases: ["book", "books", "libro", "libros"] },
-  {
-    canonical: "electronics",
-    aliases: ["electronics", "cable", "charger", "laptop", "phone", "tech", "electrónica"],
-  },
-  {
-    canonical: "furniture",
-    aliases: ["furniture", "mueble", "muebles", "chair", "desk", "table", "silla", "mesa"],
-  },
-  {
-    canonical: "clothing",
-    aliases: ["clothes", "clothing", "shoes", "ropa", "zapatos", "zapatillas"],
-  },
-  { canonical: "pharmacy", aliases: ["pharmacy", "farmacia", "medicine", "medicamento"] },
-  { canonical: "flowers", aliases: ["flowers", "flores", "bouquet", "ramo"] },
-];
+/** An adapter's structured category counts only when it names one of the fixed categories. */
+function structuredCategory(value: string | undefined): CourierParcelCategory | undefined {
+  const normalized = value ? normalizeForMatch(value) : undefined;
+  return COURIER_PARCEL_CATEGORIES.find((category) => category === normalized);
+}
 
 /**
  * Explicit delivery/shipping keywords only (intentionally excludes bare merchant names such as
@@ -347,117 +379,68 @@ function extractOrderRefSuffix(raw: string): string | undefined {
   return normalizeOrderRefSuffix(match[1]);
 }
 
-type ParsedWindowDescriptor = {
-  isoDate?: string;
-  dayKind?: "today" | "tomorrow";
-  partOfDay?: "morning" | "afternoon" | "evening";
-  startMinutes?: number;
-  endMinutes?: number;
-  hasExplicitClock: boolean;
-};
-
 function isoDateFromMs(ms: number): string {
   return new Date(ms).toISOString().slice(0, 10);
 }
 
-/**
- * Parses a delivery window string into structured date, part-of-day, and clock interval fields.
- * Disambiguates Spanish "mañana": "esta mañana" / "por la mañana" / "de la mañana" mean morning
- * (time-of-day), whereas standalone/date-referent "mañana" (e.g. "para mañana", "mañana 10:00",
- * "mañana por la tarde") means tomorrow.
- */
-function parseWindowDescriptor(
-  text: string,
-  nowMs: number,
-  fallbackDate?: string,
-): ParsedWindowDescriptor {
-  const normalized = normalizeForMatch(text);
-  const todayIso = isoDateFromMs(nowMs);
-  const tomorrowIso = isoDateFromMs(nowMs + MS_PER_DAY);
+type WindowDescriptor = {
+  isoDate?: string;
+  partOfDay?: CourierDeliveryWindow["partOfDay"];
+  startMinutes?: number;
+  endMinutes?: number;
+};
 
-  let isoDate = ISO_DATE_RE.exec(text)?.[1] ?? fallbackDate;
-  let dayKind: "today" | "tomorrow" | undefined;
-  let partOfDay: "morning" | "afternoon" | "evening" | undefined;
+const minutesOf = (clock: string) => Number(clock.slice(0, 2)) * 60 + Number(clock.slice(3, 5));
 
-  if (/\besta\s+manana\b/u.test(normalized)) {
-    partOfDay = "morning";
-    dayKind = "today";
-  }
-  if (/\b(?:morning|por\s+la\s+manana|de\s+la\s+manana|en\s+la\s+manana)\b/u.test(normalized)) {
-    partOfDay = "morning";
-  }
-  if (/\besta\s+tarde\b/u.test(normalized)) {
-    partOfDay = "afternoon";
-    dayKind = "today";
-  } else if (/\b(?:afternoon|por\s+la\s+tarde|de\s+la\s+tarde|tarde)\b/u.test(normalized)) {
-    partOfDay = "afternoon";
-  }
-  if (/\besta\s+noche\b/u.test(normalized)) {
-    partOfDay = "evening";
-    dayKind = "today";
-  } else if (/\b(?:evening|por\s+la\s+noche|de\s+la\s+noche|noche)\b/u.test(normalized)) {
-    partOfDay = "evening";
-  }
-
-  // Strip Spanish morning-period phrases BEFORE checking for "manana" (= tomorrow).
-  const withoutMorningPhrases = normalized
-    .replace(/\b(?:esta\s+manana|por\s+la\s+manana|de\s+la\s+manana|en\s+la\s+manana)\b/gu, " ")
-    .replace(/\s+/gu, " ")
-    .trim();
-
-  if (/\b(?:today|hoy|now|ahora)\b/u.test(withoutMorningPhrases)) {
-    dayKind = "today";
-  } else if (/\b(?:tomorrow|manana)\b/u.test(withoutMorningPhrases)) {
-    dayKind = "tomorrow";
-  }
-
-  if (!isoDate && dayKind === "today") isoDate = todayIso;
-  if (!isoDate && dayKind === "tomorrow") isoDate = tomorrowIso;
-
-  let startMinutes: number | undefined;
-  let endMinutes: number | undefined;
-  let hasExplicitClock = false;
-
-  const rangeMatch = TIME_RANGE_RE.exec(text);
-  if (rangeMatch) {
-    const s = Number(rangeMatch[1]) * 60 + Number(rangeMatch[2]);
-    const e = Number(rangeMatch[3]) * 60 + Number(rangeMatch[4]);
-    if (e >= s) {
-      startMinutes = s;
-      endMinutes = e;
-      hasExplicitClock = true;
-    }
-  } else {
-    const singleMatch = SINGLE_TIME_RE.exec(text);
-    if (singleMatch) {
-      const m = Number(singleMatch[1]) * 60 + Number(singleMatch[2]);
-      startMinutes = m;
-      endMinutes = m;
-      hasExplicitClock = true;
-    }
-  }
-
+/** The caller's window arrives structured from the model. Code resolves only `day` against now. */
+function callerWindowDescriptor(window: CourierDeliveryWindow, nowMs: number): WindowDescriptor {
+  const isoDate =
+    window.date ??
+    (window.day === "today"
+      ? isoDateFromMs(nowMs)
+      : window.day === "tomorrow"
+        ? isoDateFromMs(nowMs + MS_PER_DAY)
+        : undefined);
+  const startMinutes = window.from === undefined ? undefined : minutesOf(window.from);
+  const endMinutes = window.to === undefined ? startMinutes : minutesOf(window.to);
   return {
     ...(isoDate ? { isoDate } : {}),
-    ...(dayKind ? { dayKind } : {}),
-    ...(partOfDay ? { partOfDay } : {}),
-    ...(startMinutes !== undefined ? { startMinutes } : {}),
-    ...(endMinutes !== undefined ? { endMinutes } : {}),
-    hasExplicitClock,
+    ...(window.partOfDay ? { partOfDay: window.partOfDay } : {}),
+    ...(startMinutes !== undefined ? { startMinutes, endMinutes } : {}),
   };
 }
 
-function partOfDayBounds(part: "morning" | "afternoon" | "evening"): [number, number] {
+/**
+ * Source text yields only machine formats: an ISO date and a 24-hour clock slot. Relative words
+ * ("hoy", "tomorrow", "por la tarde") are not guessed at; the received date stands in instead.
+ */
+function candidateWindowDescriptor(text: string, fallbackDate?: string): WindowDescriptor {
+  const isoDate = ISO_DATE_RE.exec(text)?.[1] ?? fallbackDate;
+  const range = TIME_RANGE_RE.exec(text);
+  const single = range ? undefined : SINGLE_TIME_RE.exec(text);
+  let startMinutes: number | undefined;
+  let endMinutes: number | undefined;
+  if (range) {
+    const s = Number(range[1]) * 60 + Number(range[2]);
+    const e = Number(range[3]) * 60 + Number(range[4]);
+    if (e >= s) [startMinutes, endMinutes] = [s, e];
+  } else if (single) {
+    startMinutes = endMinutes = Number(single[1]) * 60 + Number(single[2]);
+  }
+  return {
+    ...(isoDate ? { isoDate } : {}),
+    ...(startMinutes !== undefined ? { startMinutes, endMinutes } : {}),
+  };
+}
+
+function partOfDayBounds(part: NonNullable<CourierDeliveryWindow["partOfDay"]>): [number, number] {
   if (part === "morning") return [6 * 60, 12 * 60];
   if (part === "afternoon") return [12 * 60, 18 * 60];
   return [18 * 60, 23 * 60 + 59];
 }
 
-function extractCoarseWindowFromText(
-  text: string,
-  nowMs: number,
-): { window?: string; date?: string } {
-  const parsed = parseWindowDescriptor(text, nowMs);
+function extractCoarseWindowFromText(text: string): { window?: string; date?: string } {
+  const parsed = candidateWindowDescriptor(text);
   const timeRange = TIME_RANGE_RE.exec(text);
   const formattedRange = timeRange
     ? `${timeRange[1]!.padStart(2, "0")}:${timeRange[2]}-${timeRange[3]!.padStart(2, "0")}:${timeRange[4]}`
@@ -466,17 +449,11 @@ function extractCoarseWindowFromText(
   if (parsed.isoDate && formattedRange) {
     return { date: parsed.isoDate, window: `${parsed.isoDate} ${formattedRange}` };
   }
-  if (parsed.isoDate && parsed.partOfDay) {
-    return { date: parsed.isoDate, window: `${parsed.isoDate} ${parsed.partOfDay}` };
-  }
   if (parsed.isoDate) {
     return { date: parsed.isoDate, window: parsed.isoDate };
   }
   if (formattedRange) {
     return { window: formattedRange };
-  }
-  if (parsed.partOfDay) {
-    return { window: parsed.partOfDay };
   }
   return {};
 }
@@ -543,74 +520,49 @@ function sanitizeWindowHint(scrubbed: string, maxLen: number): string | undefine
 }
 
 function windowsAlign(
-  callerWindowHint: string,
+  caller: WindowDescriptor,
   candidateWindow: string,
   candidateDate: string | undefined,
-  nowMs: number,
 ): { aligned: boolean; precisionMatched: boolean } {
-  const caller = parseWindowDescriptor(callerWindowHint, nowMs);
-  const hasAnyCallerStructure =
-    caller.isoDate !== undefined ||
-    caller.dayKind !== undefined ||
-    caller.partOfDay !== undefined ||
-    caller.hasExplicitClock;
-  if (!hasAnyCallerStructure) {
-    return { aligned: false, precisionMatched: false };
-  }
-
-  const cand = parseWindowDescriptor(candidateWindow, nowMs, candidateDate);
+  const cand = candidateWindowDescriptor(candidateWindow, candidateDate);
+  const candHasClock = cand.startMinutes !== undefined && cand.endMinutes !== undefined;
+  const rejected = { aligned: false, precisionMatched: false };
   let matchedDimension = false;
   let dateMatched = false;
   let clockMatched = false;
 
   // Date comparison: reject mismatched dates; require date match if caller specified one.
   if (caller.isoDate !== undefined) {
-    if (cand.isoDate === undefined || caller.isoDate !== cand.isoDate) {
-      return { aligned: false, precisionMatched: false };
-    }
+    if (cand.isoDate === undefined || caller.isoDate !== cand.isoDate) return rejected;
     matchedDimension = true;
     dateMatched = true;
   }
 
-  // Clock / time-of-day comparison.
-  if (
-    caller.hasExplicitClock &&
-    caller.startMinutes !== undefined &&
-    caller.endMinutes !== undefined
-  ) {
-    if (cand.hasExplicitClock && cand.startMinutes !== undefined && cand.endMinutes !== undefined) {
+  // Clock / part-of-day comparison against the candidate's machine-readable slot.
+  if (caller.startMinutes !== undefined && caller.endMinutes !== undefined) {
+    if (candHasClock) {
       const overlaps =
-        caller.startMinutes <= cand.endMinutes && cand.startMinutes <= caller.endMinutes;
-      if (!overlaps) return { aligned: false, precisionMatched: false };
-      matchedDimension = true;
-      clockMatched = true;
-    } else if (cand.partOfDay) {
-      const [pStart, pEnd] = partOfDayBounds(cand.partOfDay);
-      const overlaps = caller.startMinutes <= pEnd && pStart <= caller.endMinutes;
-      if (!overlaps) return { aligned: false, precisionMatched: false };
+        caller.startMinutes <= cand.endMinutes! && cand.startMinutes! <= caller.endMinutes;
+      if (!overlaps) return rejected;
       matchedDimension = true;
       clockMatched = true;
     } else if (!matchedDimension) {
-      return { aligned: false, precisionMatched: false };
+      return rejected;
     }
   } else if (caller.partOfDay) {
     const [pStart, pEnd] = partOfDayBounds(caller.partOfDay);
-    if (cand.hasExplicitClock && cand.startMinutes !== undefined && cand.endMinutes !== undefined) {
-      const overlaps = pStart <= cand.endMinutes && cand.startMinutes <= pEnd;
-      if (!overlaps) return { aligned: false, precisionMatched: false };
+    if (candHasClock) {
+      const overlaps = pStart <= cand.endMinutes! && cand.startMinutes! <= pEnd;
+      if (!overlaps) return rejected;
       matchedDimension = true;
-    } else if (cand.partOfDay) {
-      if (caller.partOfDay !== cand.partOfDay) return { aligned: false, precisionMatched: false };
-      matchedDimension = true;
-      clockMatched = true;
     } else if (!matchedDimension) {
-      return { aligned: false, precisionMatched: false };
+      return rejected;
     }
   }
 
   // Precision check: never disclose a narrower unstated date or clock slot when uncorroborated.
   const dateCovered = cand.isoDate === undefined || dateMatched;
-  const clockCovered = !cand.hasExplicitClock || clockMatched;
+  const clockCovered = !candHasClock || clockMatched;
   return {
     aligned: matchedDimension,
     precisionMatched: matchedDimension && dateCovered && clockCovered,
@@ -887,7 +839,6 @@ export function createCourierDeliveryMatcher(options: CourierDeliveryMatcherOpti
 
   async function normalizeEmailCandidate(
     raw: CourierEmailReceiptCandidate,
-    nowMs: number,
   ): Promise<NormalizedCandidate | undefined> {
     // Extract orderRef suffix before long-token stripping, from sync-scrubbed text so secrets never leak.
     const rawSyncScrubbed = scrubPersonalData(`${raw.subject ?? ""} ${raw.orderRefSuffix ?? ""}`, {
@@ -914,9 +865,6 @@ export function createCourierDeliveryMatcher(options: CourierDeliveryMatcherOpti
     const explicitRecipient = raw.recipientHint
       ? await scrubAndStripExternalText(raw.recipientHint, options)
       : undefined;
-    const explicitCategory = raw.categoryHint
-      ? await scrubAndStripExternalText(raw.categoryHint, options)
-      : undefined;
 
     const carrier =
       matchCatalogEntity(explicitCarrier, KNOWN_CARRIERS) ??
@@ -936,8 +884,8 @@ export function createCourierDeliveryMatcher(options: CourierDeliveryMatcherOpti
     if (!isDeliveryRelated) return undefined;
 
     const windowInfo = explicitWindow
-      ? extractCoarseWindowFromText(explicitWindow, nowMs)
-      : extractCoarseWindowFromText(scrubbedSubject, nowMs);
+      ? extractCoarseWindowFromText(explicitWindow)
+      : extractCoarseWindowFromText(scrubbedSubject);
     const receivedDate = raw.receivedAt ? ISO_DATE_RE.exec(raw.receivedAt)?.[1] : undefined;
     const coarseWindow =
       windowInfo.window ??
@@ -945,9 +893,7 @@ export function createCourierDeliveryMatcher(options: CourierDeliveryMatcherOpti
       receivedDate;
     const windowDate = windowInfo.date ?? receivedDate;
 
-    const categoryHint =
-      matchCatalogEntity(explicitCategory, COARSE_CATEGORIES) ??
-      matchCatalogEntity(scrubbedSubject, COARSE_CATEGORIES);
+    const categoryHint = structuredCategory(raw.categoryHint);
 
     return {
       source: "email",
@@ -977,20 +923,17 @@ export function createCourierDeliveryMatcher(options: CourierDeliveryMatcherOpti
     }
 
     const slot = formatCalendarSlotWindow(raw.start, raw.end, raw.allDay);
-    const categoryHint = matchCatalogEntity(scrubbedTitle, COARSE_CATEGORIES);
     return {
       source: "calendar",
       ...(carrier ? { carrier } : {}),
       ...(merchant ? { merchant } : {}),
       ...(slot.window ? { coarseWindow: slot.window } : {}),
       ...(slot.date ? { windowDate: slot.date } : {}),
-      ...(categoryHint ? { categoryHint } : {}),
     };
   }
 
   async function normalizePointerCandidate(
     raw: CourierMemoryPointerCandidate,
-    nowMs: number,
   ): Promise<NormalizedCandidate | undefined> {
     const rawSyncScrubbed = scrubPersonalData(raw.snippet ?? "", {
       stripForbiddenSections: true,
@@ -1007,8 +950,7 @@ export function createCourierDeliveryMatcher(options: CourierDeliveryMatcherOpti
       return undefined;
     }
 
-    const windowInfo = extractCoarseWindowFromText(scrubbed, nowMs);
-    const categoryHint = matchCatalogEntity(scrubbed, COARSE_CATEGORIES);
+    const windowInfo = extractCoarseWindowFromText(scrubbed);
     return {
       source: raw.source,
       ...(carrier ? { carrier } : {}),
@@ -1016,7 +958,6 @@ export function createCourierDeliveryMatcher(options: CourierDeliveryMatcherOpti
       ...(windowInfo.window ? { coarseWindow: windowInfo.window } : {}),
       ...(windowInfo.date ? { windowDate: windowInfo.date } : {}),
       ...(orderRefSuffix ? { orderRefSuffix } : {}),
-      ...(categoryHint ? { categoryHint } : {}),
     };
   }
 
@@ -1027,7 +968,7 @@ export function createCourierDeliveryMatcher(options: CourierDeliveryMatcherOpti
       itemCategory?: string;
       recipientName?: string;
       orderRefSuffix?: string;
-      deliveryWindowHint?: string;
+      deliveryWindow?: CourierDeliveryWindow;
       callerLocationHint: "downstairs" | "en_route" | "scheduling" | "unknown";
     },
     candidates: readonly NormalizedCandidate[],
@@ -1041,7 +982,7 @@ export function createCourierDeliveryMatcher(options: CourierDeliveryMatcherOpti
       input.carrier ||
       input.merchant ||
       input.orderRefSuffix ||
-      input.deliveryWindowHint ||
+      input.deliveryWindow ||
       input.itemCategory,
     );
     if (!callerProvidedParcelCue) {
@@ -1066,6 +1007,9 @@ export function createCourierDeliveryMatcher(options: CourierDeliveryMatcherOpti
         }),
       };
     }
+
+    const callerWindow =
+      input.deliveryWindow && callerWindowDescriptor(input.deliveryWindow, nowMs);
 
     type ScoredCandidate = {
       candidate: NormalizedCandidate;
@@ -1151,13 +1095,8 @@ export function createCourierDeliveryMatcher(options: CourierDeliveryMatcherOpti
         hasIdentityOrRefAnchor = true;
       }
 
-      if (input.deliveryWindowHint && candidate.coarseWindow) {
-        const alignment = windowsAlign(
-          input.deliveryWindowHint,
-          candidate.coarseWindow,
-          candidate.windowDate,
-          nowMs,
-        );
+      if (callerWindow && candidate.coarseWindow) {
+        const alignment = windowsAlign(callerWindow, candidate.coarseWindow, candidate.windowDate);
         if (!alignment.aligned) {
           continue;
         }
@@ -1374,14 +1313,8 @@ export function createCourierDeliveryMatcher(options: CourierDeliveryMatcherOpti
           const rawMerchant = parsed.data.merchant
             ? await scrubAndStripExternalText(parsed.data.merchant, options)
             : undefined;
-          const rawItemHint = parsed.data.itemHint
-            ? await scrubAndStripExternalText(parsed.data.itemHint, options)
-            : undefined;
           const rawRecipient = parsed.data.recipientName
             ? await scrubAndStripExternalText(parsed.data.recipientName, options)
-            : undefined;
-          const rawWindow = parsed.data.deliveryWindowHint
-            ? await scrubAndStripExternalText(parsed.data.deliveryWindowHint, options)
             : undefined;
           const orderRefSuffix = normalizeOrderRefSuffix(parsed.data.orderRefHint);
           const callerLocationHint = parsed.data.callerLocationHint ?? "unknown";
@@ -1397,10 +1330,10 @@ export function createCourierDeliveryMatcher(options: CourierDeliveryMatcherOpti
             merchant:
               matchCatalogEntity(rawMerchant, KNOWN_MERCHANTS) ??
               (rawMerchant ? safeShortLabel(rawMerchant, 32) : undefined),
-            itemCategory: matchCatalogEntity(rawItemHint, COARSE_CATEGORIES),
+            itemCategory: parsed.data.itemCategory,
             recipientName: rawRecipient ? safeShortLabel(rawRecipient, 48) : undefined,
             orderRefSuffix,
-            deliveryWindowHint: rawWindow ? sanitizeWindowHint(rawWindow, 48) : undefined,
+            deliveryWindow: parsed.data.deliveryWindow,
             callerLocationHint,
           };
 
@@ -1432,8 +1365,8 @@ export function createCourierDeliveryMatcher(options: CourierDeliveryMatcherOpti
             ...(normalizedInput.recipientName
               ? { recipientName: normalizedInput.recipientName }
               : {}),
-            ...(normalizedInput.deliveryWindowHint
-              ? { deliveryWindowHint: normalizedInput.deliveryWindowHint }
+            ...(normalizedInput.deliveryWindow
+              ? { deliveryWindow: normalizedInput.deliveryWindow }
               : {}),
           };
 
@@ -1465,7 +1398,7 @@ export function createCourierDeliveryMatcher(options: CourierDeliveryMatcherOpti
                       succeededCount += 1;
                       sourcesChecked.push("email");
                       for (const item of items.slice(0, MAX_CANDIDATES_PER_SOURCE)) {
-                        const normalized = await normalizeEmailCandidate(item, nowMs);
+                        const normalized = await normalizeEmailCandidate(item);
                         if (normalized) normalizedCandidates.push(normalized);
                       }
                     })
@@ -1502,7 +1435,7 @@ export function createCourierDeliveryMatcher(options: CourierDeliveryMatcherOpti
                       for (const item of items.slice(0, MAX_CANDIDATES_PER_SOURCE)) {
                         if (item.source === "obsidian") sawObsidian = true;
                         if (item.source === "hindsight") sawHindsight = true;
-                        const normalized = await normalizePointerCandidate(item, nowMs);
+                        const normalized = await normalizePointerCandidate(item);
                         if (normalized) normalizedCandidates.push(normalized);
                       }
                       if (sawObsidian) sourcesChecked.push("obsidian");

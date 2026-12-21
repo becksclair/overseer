@@ -134,6 +134,7 @@ import {
   readStatusReplies,
   requestAnswers,
   statusAnswers,
+  statusAssessment,
   type RequestAnswer,
   type StatusAnswer,
 } from "./voice-desktop-harness-status.ts";
@@ -575,10 +576,13 @@ async function main() {
           .map((name) => `${name} (${cuts?.[name].reason ?? "not judged"})`)
           .join(", ")}`,
       );
-    const nothingToSay = statuses?.filter(({ nothing }) => nothing) ?? [];
-    if (finished && selected.live && failure === undefined && nothingToSay.length)
-      failure = new Error(
-        `She said there was nothing to report during Mac work: ${nothingToSay.map(({ label }) => label).join(", ")}`,
+    // Whether she only said "no update" is for an independent assessor: the form goes beside the
+    // evidence, and `voice-desktop-harness-status.ts --rescore` settles it once filled.
+    const statusCheck = statusAssessment(statuses ?? []);
+    if (finished && statusCheck.verdicts.length)
+      writeFileSync(
+        join(selected.evidence, "status-assessment-form.json"),
+        `${JSON.stringify(statusCheck.form, null, 2)}\n`,
       );
     const unanswered = answers?.filter(({ missing, failed }) => missing || failed);
     if (
@@ -604,6 +608,9 @@ async function main() {
       partnerCues: caller,
       interruptions: cuts ?? null,
       statusAnswers: statuses ?? null,
+      statusAssessment: statusCheck.verdicts.length
+        ? { status: "unverified", form: "status-assessment-form.json" }
+        : null,
       requestAnswers: answers ?? null,
       interruptedInputByTranscript: interruptedBoth(caller.lines),
       mediaTiming: mediaTiming(events),

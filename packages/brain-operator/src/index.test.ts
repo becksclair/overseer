@@ -39,7 +39,6 @@ import {
 import { fixtureOllamaCredentials } from "./testing/completions-fixture.ts";
 import { FileCredentialStore } from "./credential-store.ts";
 import { ObservationRun } from "./computer-use.ts";
-import { dictatedFileNames } from "./dictated-names.ts";
 import { fireworksRoute } from "./fireworks.ts";
 import {
   fakeCodexToken,
@@ -1751,8 +1750,11 @@ const CALL = 'call:lookup {"instanceId":"a","model":"b"}';
 const nonceIn = (instructions: string[]) =>
   /untrusted_data_([0-9a-f]{32})/.exec(instructions.join("\n"))?.[1];
 
+const captions = (steps: Array<{ kind: string; activity?: unknown; review?: unknown }>) =>
+  steps.flatMap((e) => (e.kind === "progress" ? [e.activity, e.review] : []));
+
 describe("brain tools", () => {
-  test("a public lookup can name the requested subject and review a returned result", async () => {
+  test("a lookup caption never names the subject it looked up", async () => {
     const { operator, fixture } = await setup();
     const events = await subscribe(operator);
     const seen: unknown[] = [];
@@ -1780,47 +1782,21 @@ describe("brain tools", () => {
       overseer_activity: "Checking the weather in Valencia",
       overseer_review: "Reading the forecast for Valencia",
     };
-    const request = "What's the weather in Valencia?";
-    fixture.callToolFor(request, "lookup", args);
-    for (const id of ["ok", "denied"]) {
-      await operator.dispatch(modelPrompt(id, request), { tools });
-      const steps = (await untilTerminal(events)).filter((e) => e.kind === "progress");
-      expect(steps.map((e) => e.activity ?? e.review ?? null)).toEqual([
-        args.overseer_activity,
-        null,
-        ...(id === "ok" ? [args.overseer_review] : []),
-      ]);
+    // However the request is worded, a caption never repeats what was looked up.
+    for (const request of [
+      "What's the weather in Valencia?",
+      "Check the weather here",
+      "Valencia weather, quick",
+    ]) {
+      seen.length = 0;
+      fixture.callToolFor(request, "lookup", args);
+      await operator.dispatch(modelPrompt(request, request), { tools });
+      const shown = captions(await untilTerminal(events));
+      expect(shown.some((text) => typeof text === "string" && text.includes("Valencia"))).toBe(
+        false,
+      );
+      expect(seen).toEqual([{ query: "Valencia" }]);
     }
-    expect(seen).toEqual([{ query: "Valencia" }, { query: "Valencia" }]);
-    fixture.callToolFor("Check the weather here", "lookup", args);
-    await operator.dispatch(modelPrompt("inferred", "Check the weather here"), { tools });
-    const steps = (await untilTerminal(events)).filter((e) => e.kind === "progress");
-    expect(steps.map((e) => e.activity ?? e.review)).toEqual([undefined]);
-
-    seen.length = 0;
-    fixture.callToolsFor(request, [
-      { name: "lookup", args },
-      { name: "lookup", args: { query: "secondary" } },
-    ]);
-    await operator.dispatch(modelPrompt("parallel", request), { tools });
-    const batch = (await untilTerminal(events)).filter((e) => e.kind === "progress");
-    expect(batch.filter((e) => e.review).map((e) => [e.itemId, e.review])).toEqual([
-      [batch[0]!.itemId, args.overseer_review],
-    ]);
-
-    seen.length = 0;
-    const mixed = "Check Valencia weather. Private rehearsal notes is my note title.";
-    fixture.callToolFor(mixed, "lookup", {
-      query: "Private rehearsal notes",
-      overseer_activity: "Looking for Private rehearsal notes",
-      overseer_review: "Reviewing Private rehearsal notes",
-    });
-    await operator.dispatch(modelPrompt("mixed", mixed), { tools });
-    expect(
-      (await untilTerminal(events)).flatMap((e) =>
-        e.kind === "progress" ? [e.activity, e.review] : [],
-      ),
-    ).toEqual([undefined, undefined]);
   });
 
   test("a model caption follows only an executing tool and never reaches its arguments", async () => {
@@ -6641,38 +6617,29 @@ describe("Fireworks foreground Brain", () => {
   const denial = { kind: "refused", code: "PermissionRequired", reason: "private-message" };
 
   test.each([
-    ["Save the drawing and export a PNG into Output.", true],
-    ["Keep checking Output until the file appears.", false],
-    ["Check Output again while you look at Preview.", false],
-    ["Refresh the Output folder and inspect Preview.", false],
-    ["Re-check the folder while viewing Preview.", false],
-    ["Get a fresh listing of Output.", false],
-    ["Look in Output a second time.", false],
-    ["Keep refreshing Output while you work.", false],
-    ["Continue rechecking Output while looking at Preview.", false],
-    ["List Output one more time.", false],
-    ["List Output before and after each step.", false],
-    ["Look at Output after every step.", false],
-  ] as const)(
-    "desktop host reuse is limited to incidental listings for %s",
-    async (text, reuse) => {
-      const h = await lookupSetup(
-        [[fileList], [folderCheck, list("windows")], [fileList]],
-        [complete, complete, windows("Editor"), complete],
-      );
-      const flags: boolean[] = [];
-      const invoke = h.tools.invoke;
-      h.tools.invoke = async (name, args, call) => {
-        flags.push(!!call.desktopBatch?.allowPriorListing);
-        return invoke(name, args, call);
-      };
-      const events = await subscribe(h.operator);
-      await h.operator.dispatch({ ...prompt, text }, { tools: h.tools });
-      expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
-      expect(flags).toEqual([false, reuse, false, false]);
-      expect(h.wire.join(" ")).not.toContain("allowPriorListing");
-    },
-  );
+    ["ordinary", true],
+    ["fresh", false],
+    ["poll", false],
+    [undefined, false],
+  ] as const)("desktop reuse follows the structured lookup mode %s", async (mode, reuse) => {
+    const text = "Refresh is the folder's name.";
+    const h = await lookupSetup(
+      [[fileList], [folderCheck, list("windows")], [fileList]],
+      [complete, complete, windows("Editor"), complete],
+    );
+    h.tools.desktop!.lookupMode = mode;
+    const flags: boolean[] = [];
+    const invoke = h.tools.invoke;
+    h.tools.invoke = async (name, args, call) => {
+      flags.push(!!call.desktopBatch?.allowPriorListing);
+      return invoke(name, args, call);
+    };
+    const events = await subscribe(h.operator);
+    await h.operator.dispatch({ ...prompt, text }, { tools: h.tools });
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+    expect(flags).toEqual([false, reuse, false, false]);
+    expect(h.wire.join(" ")).not.toContain("allowPriorListing");
+  });
 
   test("desktop a file move refused for good is not retried between unchanged listings", async () => {
     const move = '{"source":"private-source","folder":"private-root"}';
@@ -6963,6 +6930,7 @@ describe("Fireworks foreground Brain", () => {
       [empty, empty, empty, complete],
     );
     const events = await subscribe(h.operator);
+    h.tools.desktop!.lookupMode = "poll";
     await h.operator.dispatch(
       { ...prompt, text: "Keep checking until my download appears." },
       { tools: h.tools },
@@ -7199,7 +7167,7 @@ describe("Fireworks foreground Brain", () => {
 
   const typedSave = { ...typed("verified"), proof: { kind: "text", fileNameField: true } };
 
-  test("desktop keeps a dictated reopen target and its actual parent in a two-format picker", async () => {
+  test("desktop keeps the actual parent in a two-format picker without crediting a dictated name", async () => {
     const text =
       "In Brave reopen signal dash flow dot Excalidraw from the Drawings folder inside Studio Room in Excalidraw. Tell me the labels and the arrow direction from the reopened drawing. Do not edit it.";
     const root = { ...singleChart.root, name: "Studio Room" };
@@ -7235,7 +7203,8 @@ describe("Fireworks foreground Brain", () => {
       .at(-1);
     expect(history).toContain('"finderRoot":true');
     expect(history).toContain('"directChildOf":"Studio Room"');
-    expect(history).toContain('"requestedFiles":["signal-flow.excalidraw"]');
+    // Only the owner's literal words name a file. The Brain reads dictation itself.
+    expect(history).not.toContain("requestedFiles");
     expect(history).not.toMatch(
       /signal-flow\.png|private-|listedFiles|window_id|submitted|opened/u,
     );
@@ -7561,6 +7530,7 @@ describe("Fireworks foreground Brain", () => {
     text = "Save the drawing and the whole picture in Output.",
     canFinish = true,
     reply?: (request: number) => string,
+    poll = false,
   ) {
     const h = await jointEvidence(
       steps.map(([call]) => (Array.isArray(call[0]) ? (call as Proposal[]) : [call as Proposal])),
@@ -7579,6 +7549,7 @@ describe("Fireworks foreground Brain", () => {
         validateRawArguments: true,
       },
     ];
+    h.tools.desktop!.lookupMode = poll ? "poll" : "ordinary";
     h.tools.desktop!.canFinish = () => canFinish;
     h.tools.desktop!.observationOnly = () => true;
     if (reply) {
@@ -7709,6 +7680,7 @@ describe("Fireworks foreground Brain", () => {
         validateRawArguments: true,
       },
     ];
+    h.tools.desktop!.lookupMode = "ordinary";
     h.tools.desktop!.canFinish = () => true;
     h.tools.desktop!.observationOnly = () => true;
     const steps = [...saveBoth, [finalCheck, both]];
@@ -7841,7 +7813,7 @@ describe("Fireworks foreground Brain", () => {
   type Case = [
     label: string,
     steps: [Proposal | Proposal[], ...unknown[]][],
-    options: { text?: string; ready?: boolean },
+    options: { text?: string; ready?: boolean; poll?: boolean },
   ];
   test.each<Case>([
     ["a Save never submitted", [...saveBoth.slice(0, 5), [finalCheck, both]], {}],
@@ -7972,10 +7944,10 @@ describe("Fireworks foreground Brain", () => {
     [
       "requested polling",
       [...saveBoth, [finalCheck, both]],
-      { text: "Keep checking Output until both files appear." },
+      { text: "Keep checking Output until both files appear.", poll: true },
     ],
-  ])("desktop keeps working after %s", async (_, steps, { text, ready }) => {
-    const { h } = await finishRun(steps, text, ready);
+  ])("desktop keeps working after %s", async (_, steps, { text, ready, poll }) => {
+    const { h } = await finishRun(steps, text, ready, undefined, poll);
     expect(h.fixture.requests.every(({ tools }) => tools > 0)).toBe(true);
   });
 
@@ -8309,7 +8281,7 @@ describe("Fireworks foreground Brain", () => {
     },
   );
 
-  test("desktop keeps explicit dictated locations after an ordinary form, without crediting its input", async () => {
+  test("desktop never credits a dictated spelling or an ordinary form's input as a requested file", async () => {
     const { final } = await laterFileHistory(
       [
         [enterName("signal-flow"), typed("changed")],
@@ -8325,8 +8297,7 @@ describe("Fireworks foreground Brain", () => {
       ],
       "Save as signal dash flow dot Excalidraw and export as signal dash flow dot PNG in Output.",
     );
-    expect(final).toContain('"requestedFiles":["signal-flow.excalidraw","signal-flow.png"]');
-    expect(final).not.toMatch(/unasked|enteredSaveName|listedFiles/u);
+    expect(final).not.toMatch(/requestedFiles|unasked|enteredSaveName|listedFiles/u);
   });
 
   test.each(["signal-dash-flow", "signal-dash-flow.excalidraw"])(
@@ -9644,6 +9615,7 @@ describe("Fireworks foreground Brain", () => {
         [singleChart, result, view, folder ?? singleChart],
       );
       const events = await subscribe(h.operator);
+      if (poll) h.tools.desktop!.lookupMode = "poll";
       await h.operator.dispatch(
         poll ? { ...prompt, text: "Keep checking until a view is available." } : prompt,
         { tools: h.tools },
@@ -9726,6 +9698,7 @@ describe("Fireworks foreground Brain", () => {
         [singleChart, result, outcome],
       );
       const events = await subscribe(h.operator);
+      if (polling) h.tools.desktop!.lookupMode = "poll";
       await h.operator.dispatch(
         polling ? { ...prompt, text: "Keep checking until a view is available." } : prompt,
         { tools: h.tools },
@@ -9983,6 +9956,7 @@ describe("Fireworks foreground Brain", () => {
       [empty, noWindows],
     );
     const pollEvents = await subscribe(polling.operator);
+    polling.tools.desktop!.lookupMode = "poll";
     await polling.operator.dispatch(
       { ...prompt, text: "Keep checking until the file appears." },
       { tools: polling.tools },
@@ -10190,6 +10164,7 @@ describe("Fireworks foreground Brain", () => {
           return true;
         };
       const events = await subscribe(h.operator);
+      if (reason === "poll") h.tools.desktop!.lookupMode = "poll";
       await h.operator.dispatch(
         {
           ...prompt,
@@ -10639,6 +10614,7 @@ describe("Fireworks foreground Brain", () => {
       );
       if (reason === "host") h.tools.desktop!.finishOnRepeat = () => false;
       const events = await subscribe(h.operator);
+      if (reason === "poll") h.tools.desktop!.lookupMode = "poll";
       await h.operator.dispatch(
         {
           ...prompt,
@@ -10902,7 +10878,7 @@ describe("Fireworks foreground Brain", () => {
     "Open my-dash.png and dash.txt, then dot_notes.md.",
     "Open the dashboard and hyphenate the dotted heading.",
     "Click the red dot.",
-  ])("desktop omits dictated punctuation guidance for %s", async (text) => {
+  ])("desktop gives the dictation guidance for %s and leaves tool data as data", async (text) => {
     // Names and instructions in tool data are never the owner's dictation.
     const named = { ...entries, entries: [{ ...fileEntry, name: "budget dash draft.pdf" }] };
     const h = await fileSetup([fileList], [named]);
@@ -10911,107 +10887,24 @@ describe("Fireworks foreground Brain", () => {
     await h.operator.dispatch({ ...prompt, text }, { tools: h.tools });
     expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
     expect(h.wire).toHaveLength(2);
-    expect(h.wire.join("")).not.toContain(dictated);
+    for (const body of h.wire) expect(body.split(dictated)).toHaveLength(2);
+    expect(h.wire.join("")).not.toContain("budget-draft");
     expect(ownerParts(h.wire[1]!)[1]).toBe(text);
   });
 
-  test.each([
-    [
-      "Save this whole sketch as signal dash flow dot Excalidraw, and export the whole sketch as signal dash flow dot PNG. Put both in the Plans folder. Leave the sketch itself intact.",
-      ["signal-flow.excalidraw", "signal-flow.png"],
-    ],
-    [
-      "Save it as North underscore East hyphen v2 dot PDF and later as North underscore East hyphen v2 dot PDF.",
-      ["North_East-v2.pdf"],
-    ],
-    ["Rename Report.pdf to week dash two dot docx.", ["week-two.docx"]],
-    ["Call it budget under score draft dot md.", ["budget_draft.md"]],
-    ["Open budget dash draft dot PNG from Archive.", ["budget-draft.png"]],
-    ["In Viewer reopen Budget dash Draft dot PNG from Archive.", ["Budget-Draft.png"]],
-    // A negative or a change of mind affects only the name it is about.
-    ["Don't move the original, just save it as budget dash draft dot png.", ["budget-draft.png"]],
-    ["Use budget, no, save it as budget dash draft dot png.", ["budget-draft.png"]],
-    ["Save it as budget dash draft dot png. No other changes.", ["budget-draft.png"]],
-    ["Export the Word document as budget dash draft dot pdf.", ["budget-draft.pdf"]],
-  ])("dictated file names are read from %s", (request, names) => {
-    expect(dictatedFileNames(request)).toEqual(names);
-  });
-
-  test.each([
-    // The start, separator or format is uncertain.
-    "Save it as quarterly budget dash draft dot PNG.",
-    "Open budget dash draft dot PNG.",
-    "Do not reopen budget dash draft dot PNG from Archive.",
-    "Reopen quarterly budget dash draft dot PNG from Archive.",
-    "Reopen budget dash draft dot PNG from Archive. Wait, load another one.",
-    "Keep the dialog open budget dash draft dot PNG from Archive.",
-    "Reopen budget dash draft dot PNG from Archive with the word dash.",
-    "Save it as good as new dash draft dot PNG.",
-    "Rename the letter to mom dash draft dot PNG to Final.",
-    "Save it as budget dash flow chart dot PNG.",
-    "Save it as budget dash dash draft dot PNG.",
-    "Save it as budget dash dot PNG.",
-    "Save it as Signal Dash Flow dot PNG.",
-    "Save it as budget dash draft.png.",
-    "Save it as budget dash draft dot excalidraw dot png.",
-    "Save it as budget dash draft dot banana.",
-    "Save it as budget dash draft.",
-    "Save it as budget draft dot PNG.",
-    "Save it as budget dash draft dot png or budget underscore draft dot png.",
-    "Save it as budget-dash-draft.png.",
-    // The owner specified the spelling, changed it or ruled it out.
-    'Save it as "budget dash draft dot PNG".',
-    "Type “save it as budget dash draft dot PNG” in the note.",
-    "Type 'don't save it as budget dash draft dot PNG' in the note.",
-    "Save it as budget dash draft dot PNG, with the word dash.",
-    "Save it as budget dash draft dot PNG, and take dash literally.",
-    "Save it as budget dash draft dot PNG, spelled B U D J E T.",
-    "Save it as budget dash draft dot PNG with a capital B.",
-    "Save it exactly as budget dash draft dot PNG.",
-    "Save it as budget dash draft dot PNG, no, make that an underscore.",
-    "Save it as budget dash draft dot PNG. Actually, call it Plan.",
-    "Save it as budget dash draft dot PNG. Wait, make it budget dash final dot PNG.",
-    "Save it as budget dash draft dot PNG. Make it budget dash final dot PNG.",
-    "Do not save it as budget dash draft dot PNG.",
-  ])("dictated file names are not guessed from %s", (request) => {
-    expect(dictatedFileNames(request)).toEqual([]);
-  });
-
   const readings = "possibleFileNames";
-  test("desktop offers dictated file names on every request without changing the owner's words", async () => {
+  test("desktop never guesses file names from dictation and leaves the owner's words unchanged", async () => {
     const text =
       "Save this whole sketch as signal dash flow dot Excalidraw, and export the whole sketch as signal dash flow dot PNG. Put both in the Plans folder. Leave the sketch itself intact.";
-    const references = ["Save the old one as harbor dash lights dot PNG."];
-    // A name in tool data is never a source for a reading.
-    const named = {
-      ...entries,
-      entries: [{ ...fileEntry, name: "save as meadow dash brook dot png.pdf" }],
-    };
-    const h = await fileSetup([fileList, badId, fileStat], [named, metadata]);
-    h.tools.desktop!.references = references;
+    const h = await fileSetup([fileList, badId, fileStat], [entries, metadata]);
     const events = await subscribe(h.operator);
     await h.operator.dispatch({ ...prompt, text }, { tools: h.tools });
     expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
-    expect(h.wire).toHaveLength(4);
-    expect(h.calls).toEqual(["private-list", "private-stat"]);
     for (const body of h.wire) {
-      const [host, ...owner] = ownerParts(body);
-      expect(owner[0]).toBe(text);
-      expect(body.split(readings)).toHaveLength(2);
-      // The explanation is host text. The names stay inside the existing fence.
-      const [guidance, fenced] = host!.slice(host!.indexOf(dictated)).split("<untrusted_data_");
-      expect(guidance).toContain("neither request nor authorize");
-      expect(guidance).not.toContain("signal");
-      expect(fenced).toContain(
-        '{"possibleFileNames":["signal-flow.excalidraw","signal-flow.png"]}',
-      );
-      expect(body).not.toMatch(/harbor-lights|meadow-brook/u);
+      expect(body.split(dictated)).toHaveLength(2);
+      expect(body).not.toMatch(/possibleFileNames|signal-flow/u);
+      expect(ownerParts(body)[1]).toBe(text);
     }
-    const saved = JSON.stringify(h.transcripts.commits);
-    expect(saved).toContain(text);
-    expect(JSON.stringify([events, saved])).not.toMatch(/possibleFileNames|signal-flow/u);
-    await runOnce(h.operator, "next-dispatch");
-    expect(h.wire.at(-1)).not.toMatch(/possibleFileNames|signal-flow/u);
   });
 
   test.each([
@@ -11044,7 +10937,7 @@ describe("Fireworks foreground Brain", () => {
     );
     expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
     expect(h.wire.map((body) => body.includes(dictated))).toEqual([true, true, true]);
-    expect(h.wire.map((body) => body.includes(readings))).toEqual([true, false, true]);
+    expect(h.wire.map((body) => body.includes(readings))).toEqual([false, false, false]);
     expect(h.wire[1]).toContain(large.padding);
     expect(h.fixture.requests.map((r) => r.maxTokens)).toEqual([8192, 8192, 8192]);
   });
@@ -11510,6 +11403,7 @@ describe("Fireworks foreground Brain", () => {
       );
       if (reason === "host") h.tools.desktop!.finishOnRepeat = () => false;
       const events = await subscribe(h.operator);
+      if (reason === "poll") h.tools.desktop!.lookupMode = "poll";
       await h.operator.dispatch(
         {
           ...prompt,

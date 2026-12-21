@@ -3,15 +3,21 @@ import type { CameraFrame, LumaPlane } from "./contract.ts";
 import { FrameBuffer } from "./frame-buffer.ts";
 import {
   computeVisualSignature,
+  detailIntentFromPlan,
   detectHighDetailCropRect,
-  detectOcrDetailIntent,
-  parseTemporalAnchor,
   recallFramesFromBuffer,
+  resolveTemporalAnchor,
   scoreFrameSharpness,
   selectDistinctSharpFrames,
   toPixelCropRect,
   type TranscriptAnchor,
 } from "./visual-recall.ts";
+import type { RecallPlan } from "./recall-plan.ts";
+
+const conversation = (
+  relation: "before" | "during" | "after",
+  ...anchors: number[]
+): RecallPlan["moment"] => ({ kind: "conversation", relation, anchors });
 
 function makeBlurryLuma(base = 100, width = 16, height = 16): LumaPlane {
   const data = new Uint8Array(width * height);
@@ -92,7 +98,7 @@ function makeFrame(
   };
 }
 
-describe("parseTemporalAnchor", () => {
+describe("resolveTemporalAnchor", () => {
   const anchors: TranscriptAnchor[] = [
     { atMs: 60_000, speaker: "user", text: "Let's check the red notebook on my desk." },
     {
@@ -108,13 +114,17 @@ describe("parseTemporalAnchor", () => {
       text: "After that we talked about cloudflared tunnel ingress.",
     },
   ];
+  const retained = { oldestRetainedAtMs: 0 };
 
-  test("parses English and Spanish relative time phrases cleanly", () => {
+  test("turns planned seconds, just now, earlier and unspecified moments into windows", () => {
     const nowMs = 600_000;
 
-    const twoMin = parseTemporalAnchor("What did I hold up 2 minutes ago?", anchors, nowMs, {
-      oldestRetainedAtMs: 0,
-    });
+    const twoMin = resolveTemporalAnchor(
+      { kind: "seconds_ago", seconds: 120 },
+      anchors,
+      nowMs,
+      retained,
+    );
     expect(twoMin.matched).toBe(true);
     expect(twoMin.kind).toBe("relative_time");
     expect(twoMin.anchorAtMs).toBe(480_000);
@@ -122,43 +132,51 @@ describe("parseTemporalAnchor", () => {
     expect(twoMin.windowEndMs).toBe(510_000);
     expect(twoMin.historyStatus).toBe("available");
 
-    const thirtySec = parseTemporalAnchor("Read the label from 30 seconds ago", anchors, nowMs, {
-      oldestRetainedAtMs: 0,
-    });
+    const thirtySec = resolveTemporalAnchor(
+      { kind: "seconds_ago", seconds: 30 },
+      anchors,
+      nowMs,
+      retained,
+    );
     expect(thirtySec.kind).toBe("relative_time");
     expect(thirtySec.anchorAtMs).toBe(570_000);
-    expect(thirtySec.windowStartMs).toBeLessThan(570_000);
-    expect(thirtySec.windowEndMs).toBeGreaterThan(570_000);
+    expect(thirtySec.windowStartMs).toBe(560_000);
+    expect(thirtySec.windowEndMs).toBe(580_000);
 
-    const spanish = parseTemporalAnchor("¿Qué enseñé hace 2 minutos?", anchors, nowMs, {
-      oldestRetainedAtMs: 0,
-    });
-    expect(spanish.matched).toBe(true);
-    expect(spanish.kind).toBe("relative_time");
-    expect(spanish.anchorAtMs).toBe(480_000);
+    const fractional = resolveTemporalAnchor(
+      { kind: "seconds_ago", seconds: 1.5 },
+      anchors,
+      nowMs,
+      retained,
+    );
+    expect(fractional.anchorAtMs).toBe(598_500);
+    expect(fractional.windowEndMs).toBe(600_000);
 
-    const justNow = parseTemporalAnchor("What did I show just now?", anchors, nowMs, {
-      oldestRetainedAtMs: 0,
-    });
+    const justNow = resolveTemporalAnchor({ kind: "just_now" }, anchors, nowMs, retained);
     expect(justNow.kind).toBe("just_now");
     expect(justNow.windowStartMs).toBe(585_000);
     expect(justNow.windowEndMs).toBe(600_000);
 
-    const earlier = parseTemporalAnchor("Where did I put the pen earlier?", anchors, nowMs, {
-      oldestRetainedAtMs: 0,
-    });
+    const earlier = resolveTemporalAnchor({ kind: "earlier" }, anchors, nowMs, retained);
     expect(earlier.kind).toBe("earlier_general");
+    expect(earlier.windowStartMs).toBe(0);
     expect(earlier.historyStatus).toBe("available");
+
+    const unspecified = resolveTemporalAnchor({ kind: "unspecified" }, anchors, nowMs, retained);
+    expect(unspecified.matched).toBe(false);
+    expect(unspecified.kind).toBe("none");
+    expect(unspecified.windowEndMs).toBe(nowMs);
   });
 
-  test("resolves transcript-anchored phrases (before / during / after) to exact windows", () => {
+  test("resolves conversation moments (before / during / after) over every planned turn", () => {
     const nowMs = 600_000;
 
-    const beforeRouter = parseTemporalAnchor(
-      "What did I hold up before the router discussion?",
+    // The router discussion spans turns 1 and 2: "before" starts at its first turn.
+    const beforeRouter = resolveTemporalAnchor(
+      conversation("before", 2, 1),
       anchors,
       nowMs,
-      { oldestRetainedAtMs: 0 },
+      retained,
     );
     expect(beforeRouter.matched).toBe(true);
     expect(beforeRouter.kind).toBe("transcript_before");
@@ -167,27 +185,66 @@ describe("parseTemporalAnchor", () => {
     expect(beforeRouter.windowEndMs).toBe(180_000);
     expect(beforeRouter.matchedTranscriptAnchor?.atMs).toBe(180_000);
 
-    const duringLisbon = parseTemporalAnchor(
-      "What was on screen during the Lisbon hotel part?",
+    // "after" ends at its last turn.
+    const afterRouter = resolveTemporalAnchor(
+      conversation("after", 1, 2),
       anchors,
       nowMs,
-      { oldestRetainedAtMs: 0 },
+      retained,
     );
-    expect(duringLisbon.kind).toBe("transcript_during");
+    expect(afterRouter.kind).toBe("transcript_after");
+    expect(afterRouter.anchorAtMs).toBe(200_000);
+    expect(afterRouter.windowStartMs).toBe(200_000);
+    expect(afterRouter.windowEndMs).toBe(260_000);
+    expect(afterRouter.matchedTranscriptAnchor?.atMs).toBe(200_000);
+
+    const duringRouter = resolveTemporalAnchor(
+      conversation("during", 1, 2),
+      anchors,
+      nowMs,
+      retained,
+    );
+    expect(duringRouter.kind).toBe("transcript_during");
+    expect(duringRouter.anchorAtMs).toBe(190_000);
+    expect(duringRouter.windowStartMs).toBe(165_000);
+    expect(duringRouter.windowEndMs).toBe(215_000);
+
+    const duringLisbon = resolveTemporalAnchor(conversation("during", 3), anchors, nowMs, retained);
     expect(duringLisbon.anchorAtMs).toBe(320_000);
     expect(duringLisbon.windowStartMs).toBe(305_000);
     expect(duringLisbon.windowEndMs).toBe(335_000);
 
-    const afterCloudflared = parseTemporalAnchor(
-      "What serial number did I show after we talked about cloudflared?",
+    // "after" never reaches past the question.
+    const afterCloudflared = resolveTemporalAnchor(
+      conversation("after", 4),
       anchors,
-      nowMs,
-      { oldestRetainedAtMs: 0 },
+      450_000,
+      retained,
     );
-    expect(afterCloudflared.kind).toBe("transcript_after");
-    expect(afterCloudflared.anchorAtMs).toBe(420_000);
     expect(afterCloudflared.windowStartMs).toBe(420_000);
-    expect(afterCloudflared.windowEndMs).toBe(480_000);
+    expect(afterCloudflared.windowEndMs).toBe(450_000);
+  });
+
+  test("leaves the window unnarrowed, with a diagnostic, when the plan names no supplied turn", () => {
+    const missing = resolveTemporalAnchor(conversation("before", 9), anchors, 600_000, retained);
+    expect(missing.matched).toBe(false);
+    expect(missing.kind).toBe("none");
+    expect(missing.windowStartMs).toBe(0);
+    expect(missing.windowEndMs).toBe(600_000);
+    expect(missing.diagnostic).toContain("names no turn");
+
+    const noTranscript = resolveTemporalAnchor(
+      conversation("during", 0),
+      undefined,
+      600_000,
+      retained,
+    );
+    expect(noTranscript.matched).toBe(false);
+
+    // A partly valid plan keeps the turns that exist.
+    const partly = resolveTemporalAnchor(conversation("before", 9, 3), anchors, 600_000, retained);
+    expect(partly.kind).toBe("transcript_before");
+    expect(partly.anchorAtMs).toBe(320_000);
   });
 
   test("explicitly reports historyStatus=expired with oldestRetainedAtMs when window predates retention", () => {
@@ -195,8 +252,8 @@ describe("parseTemporalAnchor", () => {
     const nowMs = 900_000;
     const oldestRetainedAtMs = 300_000;
 
-    const expiredRelative = parseTemporalAnchor(
-      "What did I hold up 12 minutes ago?",
+    const expiredRelative = resolveTemporalAnchor(
+      { kind: "seconds_ago", seconds: 720 },
       anchors,
       nowMs,
       { oldestRetainedAtMs, retentionMs: 600_000 },
@@ -204,17 +261,30 @@ describe("parseTemporalAnchor", () => {
     expect(expiredRelative.historyStatus).toBe("expired");
     expect(expiredRelative.oldestRetainedAtMs).toBe(300_000);
     expect(expiredRelative.diagnostic).toContain("10-minute in-memory frame buffer");
+    expect(expiredRelative.diagnostic).toContain("12:00 ago");
 
-    const expiredTranscript = parseTemporalAnchor(
-      "What did I hold up before the router discussion?",
-      anchors,
-      nowMs,
-      { oldestRetainedAtMs, retentionMs: 600_000 },
-    );
+    const expiredTranscript = resolveTemporalAnchor(conversation("before", 1, 2), anchors, nowMs, {
+      oldestRetainedAtMs,
+      retentionMs: 600_000,
+    });
     // Router discussion started at 180_000 -> before window [120_000, 180_000] < oldestRetainedAtMs (300_000).
     expect(expiredTranscript.historyStatus).toBe("expired");
     expect(expiredTranscript.oldestRetainedAtMs).toBe(300_000);
     expect(expiredTranscript.diagnostic).toContain("predates the 10-minute in-memory frame buffer");
+  });
+
+  test("reports historyStatus=partial whenever windowStartMs < oldestRetainedAtMs <= windowEndMs (including transcript_before)", () => {
+    // With oldestRetainedAtMs = 150_000, anchorAtMs (180_000) >= oldestRetainedAtMs, yet half the window expired!
+    const partialBefore = resolveTemporalAnchor(conversation("before", 1), anchors, 600_000, {
+      oldestRetainedAtMs: 150_000,
+      retentionMs: 600_000,
+    });
+    expect(partialBefore.kind).toBe("transcript_before");
+    expect(partialBefore.anchorAtMs).toBe(180_000);
+    expect(partialBefore.windowStartMs).toBe(120_000);
+    expect(partialBefore.windowEndMs).toBe(180_000);
+    expect(partialBefore.historyStatus).toBe("partial");
+    expect(partialBefore.diagnostic).toContain("starts before");
   });
 });
 
@@ -265,20 +335,30 @@ describe("scoreFrameSharpness & selectDistinctSharpFrames", () => {
 });
 
 describe("OCR detail intent, high-detail crop rects, and recallFramesFromBuffer", () => {
-  test("detects OCR / small-text cues and spatial crop hints", () => {
-    const serial = detectOcrDetailIntent("Can you read the serial number on the bottom right?");
-    expect(serial.isOcrOrFineDetail).toBe(true);
-    expect(serial.preferFullResolution).toBe(true);
-    expect(serial.suggestedCrops[0]?.label).toBe("bottom-right");
+  test("turns the plan's fine-detail judgment and region into full-resolution crops", () => {
+    const bottomRight = detailIntentFromPlan({ fineDetail: true, region: "bottom-right" });
+    expect(bottomRight.isOcrOrFineDetail).toBe(true);
+    expect(bottomRight.preferFullResolution).toBe(true);
+    expect(bottomRight.region).toBe("bottom-right");
+    expect(bottomRight.suggestedCrops.map((crop) => crop.label)).toEqual([
+      "bottom-right",
+      "center",
+    ]);
+    expect(bottomRight.suggestedCrops[0]).toMatchObject({
+      x: 0.4,
+      y: 0.4,
+      width: 0.6,
+      height: 0.6,
+    });
 
-    const errorPrompt = detectOcrDetailIntent("What does the error say? Zoom in if needed.");
-    expect(errorPrompt.isOcrOrFineDetail).toBe(true);
+    const anywhere = detailIntentFromPlan({ fineDetail: true });
+    expect(anywhere.suggestedCrops.map((crop) => crop.label)).toEqual(["center"]);
 
-    const spanishOcr = detectOcrDetailIntent("Lee la etiqueta arriba a la izquierda");
-    expect(spanishOcr.isOcrOrFineDetail).toBe(true);
-    expect(spanishOcr.suggestedCrops[0]?.label).toBe("top-left");
+    const center = detailIntentFromPlan({ fineDetail: true, region: "center" });
+    expect(center.suggestedCrops.map((crop) => crop.label)).toEqual(["center"]);
 
-    const casual = detectOcrDetailIntent("Is the cat still on the couch?");
+    // A region without fine detail asks for no crops.
+    const casual = detailIntentFromPlan({ fineDetail: false, region: "top-left" });
     expect(casual.isOcrOrFineDetail).toBe(false);
     expect(casual.suggestedCrops).toEqual([]);
   });
@@ -327,7 +407,7 @@ describe("OCR detail intent, high-detail crop rects, and recallFramesFromBuffer"
 
     const cropCalls: Array<{ frameId: string; label: string }> = [];
     const recall = await recallFramesFromBuffer(buffer, {
-      question: "Read the serial number I showed before the router discussion",
+      plan: { moment: conversation("before", 0), fineDetail: true },
       nowMs: 460_000,
       transcriptAnchors: anchors,
       focusLuma: sharpLabel,
@@ -349,7 +429,7 @@ describe("OCR detail intent, high-detail crop rects, and recallFramesFromBuffer"
     // Advance buffer past 10 minutes so earlier frames expire, then request an expired window
     addKey("fresh-latest", 900_000, makeSharpPatternLuma("center", 18, 18));
     const expired = await recallFramesFromBuffer(buffer, {
-      question: "What did I hold up before the router discussion?",
+      plan: { moment: conversation("before", 0), fineDetail: false },
       nowMs: 900_000,
       transcriptAnchors: anchors,
     });
@@ -386,7 +466,7 @@ describe("OCR detail intent, high-detail crop rects, and recallFramesFromBuffer"
 
     const croppedRegions: Array<{ frameId: string; x: number; y: number; label: string }> = [];
     const recall = await recallFramesFromBuffer(buffer, {
-      question: "Read the serial number I showed before the router discussion",
+      plan: { moment: conversation("before", 0), fineDetail: true },
       nowMs: 420_000,
       transcriptAnchors: anchors,
       focusLuma: latestBottomRight,
@@ -404,7 +484,7 @@ describe("OCR detail intent, high-detail crop rects, and recallFramesFromBuffer"
 
     // Throwing cropFrame is isolated cleanly and falls back to full sharp frames with materializedCropCount=0.
     const fallbackRecall = await recallFramesFromBuffer(buffer, {
-      question: "Read the serial number I showed before the router discussion",
+      plan: { moment: conversation("before", 0), fineDetail: true },
       nowMs: 420_000,
       transcriptAnchors: anchors,
       cropFrame: () => {
@@ -417,109 +497,8 @@ describe("OCR detail intent, high-detail crop rects, and recallFramesFromBuffer"
   });
 });
 
-describe("parseTemporalAnchor edge cases (Spanish contractions, hyphenated numbers, relative-time priority, partial history)", () => {
-  const anchors: TranscriptAnchor[] = [
-    { atMs: 180_000, speaker: "user", text: "Wait 2 minutes while the router firmware restarts." },
-    { atMs: 320_000, speaker: "user", text: "Reserva del hotel en Lisboa confirmada." },
-  ];
-
-  test("handles Spanish contractions (antes del / después del), hace unos minutos, and hace un momento", () => {
-    const nowMs = 600_000;
-
-    const antesDel = parseTemporalAnchor("¿Qué te enseñé antes del router?", anchors, nowMs, {
-      oldestRetainedAtMs: 0,
-    });
-    expect(antesDel.matched).toBe(true);
-    expect(antesDel.kind).toBe("transcript_before");
-    expect(antesDel.anchorAtMs).toBe(180_000);
-    expect(antesDel.windowStartMs).toBe(120_000);
-    expect(antesDel.windowEndMs).toBe(180_000);
-
-    const despuesDel = parseTemporalAnchor("¿Qué salió después del hotel?", anchors, nowMs, {
-      oldestRetainedAtMs: 0,
-    });
-    expect(despuesDel.matched).toBe(true);
-    expect(despuesDel.kind).toBe("transcript_after");
-    expect(despuesDel.anchorAtMs).toBe(320_000);
-    expect(despuesDel.windowStartMs).toBe(320_000);
-    expect(despuesDel.windowEndMs).toBe(380_000);
-
-    const unosMinutos = parseTemporalAnchor("¿Qué mostré hace unos minutos?", anchors, nowMs, {
-      oldestRetainedAtMs: 0,
-    });
-    expect(unosMinutos.matched).toBe(true);
-    expect(unosMinutos.kind).toBe("relative_time");
-    expect(unosMinutos.anchorAtMs).toBe(420_000);
-
-    const unMomento = parseTemporalAnchor("¿Qué sostuve hace un momento?", anchors, nowMs, {
-      oldestRetainedAtMs: 0,
-    });
-    expect(unMomento.matched).toBe(true);
-    expect(unMomento.kind).toBe("just_now");
-    expect(unMomento.windowStartMs).toBe(585_000);
-    expect(unMomento.windowEndMs).toBe(600_000);
-  });
-
-  test("handles hyphenated word numbers, half a minute ago (30s), and prevents transcript hijacking on 'before 2 minutes ago'", () => {
-    const nowMs = 600_000;
-
-    const fortyFive = parseTemporalAnchor(
-      "What did I hold up forty-five seconds ago?",
-      anchors,
-      nowMs,
-      { oldestRetainedAtMs: 0 },
-    );
-    expect(fortyFive.kind).toBe("relative_time");
-    expect(fortyFive.anchorAtMs).toBe(555_000);
-
-    const halfMinute = parseTemporalAnchor(
-      "What was on screen half a minute ago?",
-      anchors,
-      nowMs,
-      { oldestRetainedAtMs: 0 },
-    );
-    expect(halfMinute.kind).toBe("relative_time");
-    expect(halfMinute.anchorAtMs).toBe(570_000);
-
-    const aSecond = parseTemporalAnchor("What flashed a second ago?", anchors, nowMs, {
-      oldestRetainedAtMs: 0,
-    });
-    expect(aSecond.kind).toBe("relative_time");
-    expect(aSecond.anchorAtMs).toBe(599_000);
-
-    // Must NOT be hijacked by transcript anchor "Wait 2 minutes while the router firmware restarts." at 180_000!
-    const beforeTwoMin = parseTemporalAnchor(
-      "What did I show before 2 minutes ago?",
-      anchors,
-      nowMs,
-      { oldestRetainedAtMs: 0 },
-    );
-    expect(beforeTwoMin.kind).toBe("relative_time");
-    expect(beforeTwoMin.anchorAtMs).toBe(480_000);
-    expect(beforeTwoMin.matchedTranscriptAnchor).toBeUndefined();
-  });
-
-  test("reports historyStatus=partial whenever windowStartMs < oldestRetainedAtMs <= windowEndMs (including transcript_before)", () => {
-    const nowMs = 600_000;
-    // Router discussion at 180_000 -> transcript_before window is [120_000, 180_000].
-    // With oldestRetainedAtMs = 150_000, anchorAtMs (180_000) >= oldestRetainedAtMs, yet half the window expired!
-    const partialBefore = parseTemporalAnchor(
-      "What did I show before the router discussion?",
-      anchors,
-      nowMs,
-      { oldestRetainedAtMs: 150_000, retentionMs: 600_000 },
-    );
-    expect(partialBefore.kind).toBe("transcript_before");
-    expect(partialBefore.anchorAtMs).toBe(180_000);
-    expect(partialBefore.windowStartMs).toBe(120_000);
-    expect(partialBefore.windowEndMs).toBe(180_000);
-    expect(partialBefore.historyStatus).toBe("partial");
-    expect(partialBefore.diagnostic).toContain("starts before");
-  });
-});
-
 describe("non-finite and truncated-buffer defensive guards in visual-recall", () => {
-  test("guards detectHighDetailCropRect, toPixelCropRect, computeVisualSignature, scoreFrameSharpness, selectDistinctSharpFrames, and parseTemporalAnchor", () => {
+  test("guards detectHighDetailCropRect, toPixelCropRect, computeVisualSignature, scoreFrameSharpness, selectDistinctSharpFrames, and resolveTemporalAnchor", () => {
     // Infinity / NaN / 0 / truncated luma must return safe fallback immediately (no infinite loop!)
     for (const badLuma of [
       { width: Number.POSITIVE_INFINITY, height: 18, data: new Uint8Array(64) },
@@ -611,9 +590,9 @@ describe("non-finite and truncated-buffer defensive guards in visual-recall", ()
     expect(pickedIds).not.toContain("bad-inf-time");
     expect(pickedIds).not.toContain("bad-neg-time");
 
-    // parseTemporalAnchor with non-finite nowMs and anchors
-    const badAnchorResult = parseTemporalAnchor(
-      "What did I show 2 minutes ago?",
+    // resolveTemporalAnchor with non-finite nowMs, seconds and anchors
+    const badAnchorResult = resolveTemporalAnchor(
+      { kind: "seconds_ago", seconds: 120 },
       [{ atMs: Number.NaN, text: "router firmware" }],
       Number.NaN,
       { oldestRetainedAtMs: Number.POSITIVE_INFINITY, retentionMs: -100 },
@@ -621,6 +600,20 @@ describe("non-finite and truncated-buffer defensive guards in visual-recall", ()
     expect(badAnchorResult.matched).toBe(false);
     expect(Number.isFinite(badAnchorResult.windowStartMs)).toBe(true);
     expect(Number.isFinite(badAnchorResult.windowEndMs)).toBe(true);
+
+    const badSeconds = resolveTemporalAnchor(
+      { kind: "seconds_ago", seconds: Number.NaN },
+      undefined,
+      600_000,
+    );
+    expect(badSeconds.matched).toBe(false);
+
+    const badTurn = resolveTemporalAnchor(
+      conversation("before", 0),
+      [{ atMs: Number.NaN, text: "router firmware" }],
+      600_000,
+    );
+    expect(badTurn.matched).toBe(false);
   });
 
   test("directional recall expansion never crosses before, after, or just_now temporal anchors", async () => {
@@ -635,7 +628,7 @@ describe("non-finite and truncated-buffer defensive guards in visual-recall", ()
     // 1) "before the router config" with zero frames in [155s, 200s] MUST NOT cross past 200s
     //    and return `after-event` (250s).
     const beforeRecall = await recallFramesFromBuffer(buffer, {
-      question: "What did I show before the router config?",
+      plan: { moment: conversation("before", 0), fineDetail: false },
       nowMs: 300_000,
       transcriptAnchors: anchor,
     });
@@ -647,7 +640,7 @@ describe("non-finite and truncated-buffer defensive guards in visual-recall", ()
     const beforeOnlyBuffer = new FrameBuffer({ denseMs: 600_000, keyMs: 600_000 });
     beforeOnlyBuffer.add(makeFrame("before-event", 180_000));
     const afterRecall = await recallFramesFromBuffer(beforeOnlyBuffer, {
-      question: "What did I show after the router config?",
+      plan: { moment: conversation("after", 0), fineDetail: false },
       nowMs: 300_000,
       transcriptAnchors: anchor,
     });
@@ -658,7 +651,7 @@ describe("non-finite and truncated-buffer defensive guards in visual-recall", ()
     // 3) "just now" at t=300_000 when newest frame is at t=250_000 (50s old) MUST NOT expand 60s
     //    backward and serve stale 50s-old frames as "just now".
     const justNowRecall = await recallFramesFromBuffer(buffer, {
-      question: "What did I hold up just now?",
+      plan: { moment: { kind: "just_now" }, fineDetail: false },
       nowMs: 300_000,
     });
     expect(justNowRecall.temporalAnchor.kind).toBe("just_now");

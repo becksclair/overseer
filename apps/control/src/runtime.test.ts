@@ -4257,6 +4257,101 @@ describe("operator runtime", () => {
     }
   });
 
+  test.each([true, false])(
+    "a spoken visual question gives the vision lane the selection and same-call captures up to the current one (capture ok: %p)",
+    async (captureOk) => {
+      const gateway = new FakeOpenAiRealtime();
+      const snapshots = new SnapshotStore({ maxPerSession: 3 });
+      const inspected: string[][] = [];
+      const runtime = await createT3OperatorRuntime({
+        operators: managerFor(new FakeOperator()),
+        openAiRealtime: gateway,
+        snapshots,
+        visionLane: {
+          model: "test",
+          inspect: async ({ snapshots: images, selectedText }) => {
+            inspected.push(images.map((entry) => entry.window.title).concat(selectedText ?? []));
+            return { ok: true, summary: "Sample answer", model: "test", latencyMs: 0 };
+          },
+        },
+      });
+      const base = `http://127.0.0.1:${runtime.port}`;
+      try {
+        const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+        inbox.socket.send(
+          JSON.stringify({
+            type: "start",
+            sessionId: "voice-1",
+            provider: "openai",
+            owner: "desktop",
+            desktopSnapshotActions: 1,
+          }),
+        );
+        const { connectionEpoch } = await inbox.type("session");
+        const created = await fetch(`${base}/v1/openai/calls`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sessionId: "voice-1", connectionEpoch, sdp: "v=0\r\n" }),
+        });
+        expect(created.status).toBe(200);
+        const capture = (id: number, title: string) =>
+          snapshots.put({
+            sessionId: "voice-1",
+            connectionEpoch,
+            ownerId: "desktop",
+            png: Buffer.from("89504e470d0a1a0a", "hex"),
+            imageWidth: 100,
+            imageHeight: 100,
+            window: { id, title, ownerName: "Fixture", pid: 1 },
+            capturedAt: new Date(id * 1000).toISOString(),
+          });
+        capture(1, "earlier");
+        const current = capture(2, "current");
+        capture(3, "later");
+        // No wording decides what is read: a plain question gets the selection and the capture.
+        const reading = runtime.handleVisualQuestion({
+          voiceSessionId: "voice-1",
+          providerSessionId: "rtc_voice_1",
+          trigger: "voice",
+          turnId: "plain-question",
+          question: "¿Esto está bien?",
+        });
+        const reply = (requestId: string, result: Record<string, unknown>) =>
+          inbox.socket.send(
+            JSON.stringify({
+              type: "phone.result",
+              requestId,
+              connectionEpoch,
+              sessionId: "voice-1",
+              result,
+            }),
+          );
+        const selection = await inbox.type("phone.action");
+        expect(selection.action.kind).toBe("read_selection");
+        reply(selection.requestId, {
+          status: "selected_text",
+          text: "synthetic selection",
+          appName: "Fixture",
+        });
+        const shot = await inbox.type("phone.action");
+        expect(shot.action.kind).toBe("capture_window_snapshot");
+        reply(
+          shot.requestId,
+          captureOk
+            ? { status: "captured", snapshotId: current.snapshotId }
+            : { status: "unavailable", message: "Capture failed." },
+        );
+        await reading;
+        expect(inspected).toEqual([
+          captureOk ? ["earlier", "current", "synthetic selection"] : ["synthetic selection"],
+        ]);
+        inbox.socket.close();
+      } finally {
+        await runtime.close();
+      }
+    },
+  );
+
   test.each(["hangup", "Reset"])(
     "a selected-text result arriving after %s cannot reach the vision lane",
     async (operation) => {
@@ -7544,7 +7639,7 @@ describe("sending work back to the operator", () => {
     }
   });
 
-  test("voice steers update the presentation permission on an existing plugin binding", async () => {
+  test("each voice steer allows one presentation attempt on an existing plugin binding, in any mode", async () => {
     const dir = mkdtempSync(join(tmpdir(), "overseer-voice-present-"));
     const ledger = new Ledger(":memory:");
     ledger.operatorDriver = "brain";
@@ -7579,19 +7674,18 @@ describe("sending work back to the operator", () => {
         instruction,
       });
     try {
-      expect(await present("canvas")).toBeFalse();
+      // The Brain reads what the words ask for. The host only bounds attempts: one per steer.
+      expect(await present("canvas")).toBeTrue();
+      expect(await present("overlay")).toBeFalse();
       await steer("Pon las tarjetas en la tele a pantalla completa");
       expect(await present("canvas")).toBeTrue();
-      await steer("Mejor sobre el reloj");
       expect(await present("canvas")).toBeFalse();
-      await steer("Compártelas en la tele");
+      await steer("Mejor sobre el reloj");
       expect(await present("overlay")).toBeTrue();
-      expect(await present("overlay")).toBeFalse();
-      await steer("¿Qué ha pasado?");
       expect(await present("overlay")).toBeFalse();
       await steer("Show the cards over the movie");
       expect(await present("overlay")).toBeTrue();
-      expect(await present("overlay")).toBeFalse();
+      expect(await present("canvas")).toBeFalse();
     } finally {
       await close();
       await pool.close();
@@ -15070,10 +15164,11 @@ describe("queueing work while T3 is down", () => {
   test("an offer she does not take up is never queued or sent", async () => {
     const voice = await offlineVoiceCall();
     try {
-      // She talks past the offer: it was only for her next turn, and one more to ask again.
+      // The provider judges that the caller has moved to another topic.
       await voice.askWhileDown("ask", "Fix the failing build");
       voice.said("I was thinking about something else", 1_000);
       voice.said("Tell me about your day", 2_000);
+      voice.runtime.offerPassed("voice-1", voice.offerId()!);
       voice.said("Yes, tell me a joke", 3_000);
       await voice.answer("late-yes", "queue_operator_task");
       expect(voice.output("late-yes")).toEqual({ status: "not_queued" });

@@ -81,7 +81,6 @@ async function scene(
       assistantTurnGapMs: 10,
       delegatedTurnGapMs: 5,
       missedDelegationMs: 10,
-      analysisPhraseGapMs: 5,
       analysisQuestionGapMs: 5,
       workingNudgeMs: [],
       ...overrides.timing,
@@ -96,9 +95,13 @@ async function scene(
     judgeRegister: createRegisterJudge(decisions("task", registerConfidence)),
     judgeBackground: createBackgroundJudge(decisions("no", 0.9)),
     onCausalTurn: ({ heardTranscript }) => {
-      const events: CausalEvent[] = [];
-      turns.push({ text: heardTranscript, events });
-      return (event) => events.push(event);
+      const turn = { text: heardTranscript, events: [] as CausalEvent[] };
+      turns.push(turn);
+      // Like the control ledger, forget a turn withdrawn into Analysis Mode.
+      return (event) => {
+        if (event.type !== "withdrawn") turn.events.push(event);
+        else if (turns.includes(turn)) turns.splice(turns.indexOf(turn), 1);
+      };
     },
     onFunctionCall: () => {},
     onAnalysisQuestion: async () => "Private readout",
@@ -318,7 +321,19 @@ for (const [name, ordinary, trigger, question] of [
   ],
 ] as const)
   test(`${name}: voice freeze leaves inspect_turn pointed at the ordinary turn`, async () => {
-    const { gateway, turns, speak } = await scene("none", name, 0.65);
+    // The real classifier, with the Decisions answer the judge gives to each utterance.
+    const classify = createDecisionsClassifier({
+      apiKey: "fixture",
+      fetch: (async (_url: string, init: RequestInit) => {
+        const { input } = JSON.parse(String(init.body)) as {
+          input: Array<{ role: string; content: unknown }>;
+        };
+        const last = JSON.stringify(input.at(-1)?.content);
+        const choice = last.includes(trigger.slice(0, -1)) ? "analysis" : "none";
+        return Response.json({ answers: [{ choice, confidence: 0.9, probabilities: [] }] });
+      }) as unknown as typeof fetch,
+    });
+    const { gateway, turns, speak } = await scene("none", name, 0.65, { classify });
     try {
       speak(name);
       await Bun.sleep(60);

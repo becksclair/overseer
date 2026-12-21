@@ -1,5 +1,5 @@
-import { describe, expect, jest, test } from "bun:test";
-import { geminiEnabled, SpokenFarewell } from "@overseer/protocol";
+import { describe, expect, test } from "bun:test";
+import { geminiEnabled } from "@overseer/protocol";
 import type { GeminiLiveSocket } from "@overseer/provider-gemini";
 import { AndroidGeminiHost } from "./gemini-host.ts";
 
@@ -21,7 +21,12 @@ class FakeSocket implements GeminiLiveSocket {
   }
 }
 
-function fixture(farewell?: SpokenFarewell) {
+const ends = (control: unknown[]) =>
+  control.filter(
+    (message: any) => message.type === "gemini.tool.call" && message.name === "end_voice_call",
+  );
+
+function fixture() {
   const sockets: FakeSocket[] = [];
   const control: unknown[] = [];
   const events: unknown[] = [];
@@ -39,15 +44,7 @@ function fixture(farewell?: SpokenFarewell) {
       return socket;
     },
     sendControl: (message) => control.push(message),
-    onProviderEvent: (event) => {
-      if (event.kind === "turn-released")
-        farewell?.completeTurn(event.hangupRequested ? event.turn.input : undefined);
-      if (event.kind === "server-content" && event.turnComplete && !event.interrupted)
-        farewell?.completeOutput();
-    },
     onEvent: (event) => {
-      if (event.type === "transcript") farewell?.hear(event.role, event.text);
-      if (event.type === "interrupted") farewell?.reset();
       events.push(event);
     },
     settleMs: 2,
@@ -212,65 +209,39 @@ describe.skipIf(!geminiEnabled(process.env))("AndroidGeminiHost", () => {
     value.host.close();
   });
 
-  test.each([
-    ["Marta hang", " up.", 1],
-    ["I'm heading to bed.", " Go ahead and drop the call for me.", 1],
-    ["I'm heading to bed.", " Don't drop the call for me.", 0],
-    ["Marta hang", " up the picture.", 0],
-    ["Me voy ya, Marta", " cuelga.", 1],
-    ["Night", ".", 0],
-  ] as const)(
-    "checks late caller words before ending a Gemini call: %s%s",
-    async (start, end, count) => {
-      let ended = 0;
-      const farewell = new SpokenFarewell(() => ended++, undefined, {
-        locale: "es-ES",
-        assistantName: "Marta",
-      });
-      const value = fixture(farewell);
-      const socket = await ready(value);
-      jest.useFakeTimers();
-      try {
-        value.host.sendAudio("AQI=");
-        socket.message({
-          toolCall: { functionCalls: [{ id: "early", name: "end_voice_call", args: {} }] },
-        });
-        socket.message({ serverContent: { inputTranscription: { text: start } } });
-        socket.message({ serverContent: { outputTranscription: { text: "Goodnight." } } });
-        socket.message({ serverContent: { generationComplete: true, turnComplete: true } });
-        socket.message({ serverContent: { inputTranscription: { text: end } } });
-        jest.advanceTimersByTime(3000);
-        expect(ended).toBe(count);
-        expect(value.control).toHaveLength(1);
-      } finally {
-        value.host.close();
-        farewell.close();
-        jest.useRealTimers();
-      }
-    },
-  );
+  test("sends the model's call end to the daemon once its turn settles", async () => {
+    const value = fixture();
+    const socket = await ready(value);
+    value.host.sendAudio("AQI=");
+    socket.message({
+      toolCall: {
+        functionCalls: [{ id: "early", name: "end_voice_call", args: { reason: "Off to bed" } }],
+      },
+    });
+    socket.message({ serverContent: { inputTranscription: { text: "Night, I'm off to bed." } } });
+    expect(ends(value.control)).toEqual([]);
+    socket.message({ serverContent: { outputTranscription: { text: "Goodnight." } } });
+    socket.message({ serverContent: { generationComplete: true, turnComplete: true } });
+    await Bun.sleep(10);
+    expect(ends(value.control)).toMatchObject([
+      { providerCallId: "early", arguments: { reason: "Off to bed" } },
+    ]);
+    value.host.close();
+  });
 
   test("interrupting before release cancels a deferred hangup", async () => {
-    let ended = 0;
-    const farewell = new SpokenFarewell(() => ended++);
-    const value = fixture(farewell);
+    const value = fixture();
     const socket = await ready(value);
-    jest.useFakeTimers();
-    try {
-      value.host.sendAudio("AQI=");
-      socket.message({
-        toolCall: { functionCalls: [{ id: "early", name: "end_voice_call", args: {} }] },
-      });
-      socket.message({ serverContent: { inputTranscription: { text: "Drop the call." } } });
-      socket.message({ serverContent: { generationComplete: true, turnComplete: true } });
-      value.host.interrupt();
-      jest.advanceTimersByTime(3000);
-      expect(ended).toBe(0);
-    } finally {
-      value.host.close();
-      farewell.close();
-      jest.useRealTimers();
-    }
+    value.host.sendAudio("AQI=");
+    socket.message({
+      toolCall: { functionCalls: [{ id: "early", name: "end_voice_call", args: {} }] },
+    });
+    socket.message({ serverContent: { inputTranscription: { text: "Night." } } });
+    value.host.interrupt();
+    socket.message({ serverContent: { generationComplete: true, turnComplete: true } });
+    await Bun.sleep(10);
+    expect(ends(value.control)).toEqual([]);
+    value.host.close();
   });
 
   test("a deferred hangup leaves the mic open for the caller's answer", async () => {
