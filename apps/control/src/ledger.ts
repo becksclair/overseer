@@ -1695,6 +1695,22 @@ export class Ledger {
     return this.#personas.get(id);
   }
 
+  // Update only the legacy naming line at call time. Keep the saved voice and contract intact.
+  privateLivePrompt(persona: PersonaSnapshot, source: "raw" | "effective" = "raw"): string {
+    const saved = persona[source].live;
+    if (
+      (persona.id === "sky" && persona.revision < 15) ||
+      (persona.id === "marta" && persona.revision < 7)
+    ) {
+      const identity = this.personaPackage(persona.id).raw.live.split("\n", 1)[0]!;
+      return saved.replace(
+        /^(?:You are Kate\. The user's name is Bex\.|Eres Marta\. La usuaria se llama Bex\.)[^\n]*/u,
+        () => identity,
+      );
+    }
+    return saved;
+  }
+
   personaSnapshot(sessionId: string): PersonaSnapshot {
     const row = this.database
       .query<{ snapshot_json: string }, [string]>(
