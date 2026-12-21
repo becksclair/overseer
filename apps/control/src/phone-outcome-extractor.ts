@@ -7,6 +7,7 @@ import type {
   SpeakerAttributedFact,
   SpeakerAttributedFactField,
 } from "@overseer/protocol";
+import { parseLocalizedEurAmount } from "./phone-errand-policy.ts";
 import type { NowFollowupSection } from "./now-followup-tool.ts";
 
 export type TranscriptTurn = Readonly<{
@@ -84,7 +85,11 @@ function requestedAnswers(goal: string): AnswerKey[] {
     )
   )
     fields.push("date");
-  if (/\b(?:price|cost|quote|how much|precio|presupuesto|cu[aá]nto cuesta)\b/iu.test(goal))
+  if (
+    /\b(?:price|cost|quote|how much|precio|presupuesto|cu[aá]nto (?:nos )?(?:cuesta|costar[ií]a|sale|saldr[ií]a))\b/iu.test(
+      goal,
+    )
+  )
     fields.push("price");
   if (
     /\b(?:(?:pick[ -]?up|ready|collection)\s+time|when [^?!;.]*(?:ready|pick [^?!;.]*up|collect)|hora de (?:recogida|retiro)|cu[aá]ndo [^?!;.]*(?:list[ao]|recoger))\b/iu.test(
@@ -143,9 +148,14 @@ const spokenLetters: Record<string, string> = {
   equis: "x",
 };
 
+const tens = ["treinta", "cuarenta", "cincuenta", "sesenta", "setenta", "ochenta", "noventa"];
 function normalizeSpokenNumbers(text: string) {
   return normalizeFactValue(text)
-    .replace(/\btreinta y uno\b/g, "31")
+    .replace(
+      /\b(treinta|cuarenta|cincuenta|sesenta|setenta|ochenta|noventa)(?: y (uno|dos|tres|cuatro|cinco|seis|siete|ocho|nueve))?\b/g,
+      (_, ten: string, unit?: string) =>
+        String((tens.indexOf(ten) + 3) * 10 + (unit ? spanishNumbers.indexOf(unit) : 0)),
+    )
     .replace(/\bdos mil (\w+)\b/g, (all, year: string) =>
       spanishNumbers.includes(year) ? String(2000 + spanishNumbers.indexOf(year)) : all,
     )
@@ -278,6 +288,40 @@ function appointmentUpdate(text: string) {
 const GENERAL_CLOSURE = /\b(?:closed|cerrad[oa]s?)\s+(?:on|los|el)\s+\p{L}+/giu;
 const TRANSACTION_GOAL =
   /\b(?:order|book|reserve|purchase|buy|place|encarga[r]?|reserva[r]?|compra[r]?|pide|pedir)\b/iu;
+
+function normalizeQuoteNumbers(text: string) {
+  return normalizeSpokenNumbers(text)
+    .replace(/(?<!\d)([,.])(?=\d)/gu, "$1 ")
+    .replace(
+      /\b(\d+) (?:euros? )?con (\d{1,2})(?: centimos?| euros?)?(?= por (?:persona|cabeza|comensal)| para (?:los )?\d+| en total|[.,?!]|$)/g,
+      (_, euros: string, cents: string) => euros + "," + cents.padStart(2, "0") + " euros",
+    );
+}
+
+function partySize(goal: string) {
+  const match =
+    /\b(?:para|for) (\d+|two|three|four)(?: (?:personas?|comensales|people|diners))?(?=$|[,.;?!]| (?:y|and|en|at|con|with)\b)/u.exec(
+      normalizeQuoteNumbers(goal),
+    );
+  if (!match) return;
+  const count = Number(match[1]) || ["", "", "two", "three", "four"].indexOf(match[1]!);
+  return Number.isSafeInteger(count) && count > 0 ? count : undefined;
+}
+
+export function isPriceEnquiry(goal: string) {
+  return (
+    requestedAnswers(goal).includes("price") &&
+    !!partySize(goal) &&
+    !TRANSACTION_GOAL.test(
+      goal.replace(
+        /\b(?:si hay que|si hace falta|si es necesario) (?:encargar|reservar|pedir)\b/giu,
+        "",
+      ),
+    ) &&
+    !/\b(?:enc[aá]rgala|res[eé]rvame|p[ií]dela|c[oó]mprala)\b/iu.test(goal)
+  );
+}
+
 function acceptedTransaction(text: string) {
   return text
     .split(/(?<=[.!?;])\s+/u)
@@ -301,9 +345,57 @@ const PRICE_NUM_SRC =
   "(?:\\d{1,3}(?:\\.\\d{3})+(?:,\\d{1,2})?|\\d{1,3}(?:,\\d{3})+(?:\\.\\d{1,2})?|\\d{1,7}(?:[.,]\\d{1,2})?)";
 
 const PRICE_RE = new RegExp(
-  `(?:[€£$]\\s*${PRICE_NUM_SRC}(?![.,]?\\d)|(?<![\\d.,])${PRICE_NUM_SRC}(?![.,]?\\d)\\s*(?:€|£|\\$|euros?|eur\\b|pounds?|gbp\\b|dollars?|usd\\b))`,
+  `(?:[€£$]\\s*${PRICE_NUM_SRC}(?![.,]?\\d)|(?<![\\d.,])${PRICE_NUM_SRC}(?![.,]?\\d)\\s*(?:€|£|\\$|euros?|eur\\b|pounds?|gbp\\b|dollars?|usd\\b))(?:\\s+(?:por (?:persona|comensal|cabeza)|per person))?`,
   "giu",
 );
+
+const unitPrice = / (?:por (?:persona|comensal|cabeza)|per person)$/iu;
+const minimumDiners =
+  /\bm[ií]nimo(?: de| son| es de| para)? (\d+|dos|tres|cuatro|cinco|seis)(?: (?:personas?|comensales|raciones))?(?=$|[,.;?!]| (?:y|para|en|de marisco)\b)/iu;
+const advanceNotice =
+  /\b(?:con )?(?:una?|dos|tres|cuatro|media|\d+) (?:horitas?|horas?|minutos?|d[ií]as?)(?: y media)? (?:de (?:antelaci[oó]n|aviso)|antes)\b/iu;
+const noNotice =
+  /\bno (?:hace falta|es necesario|hay que) (?:encargar(?:la|lo)?|avisar|reservar)(?: con antelaci[oó]n)?\b/iu;
+
+function euroCents(price: string) {
+  const match = /^(?:€\s*([0-9.,]+)|([0-9.,]+)\s*(?:€|euros?|eur))(?= |$)/iu.exec(price);
+  if (!match) return;
+  const cents = Math.round(parseLocalizedEurAmount(match[1] ?? match[2]!) * 100);
+  return Number.isSafeInteger(cents) ? cents : undefined;
+}
+
+const noticeRequested = /antelaci[oó]n|avisar|encargarl[ao]|advance|notice/iu;
+
+function groupPriceNotes(
+  goal: string,
+  price: string,
+  perPerson?: string,
+  minimum?: string,
+  notice?: string,
+) {
+  const people = partySize(goal)!;
+  const min = minimum ? Number(minimumDiners.exec(normalizeQuoteNumbers(minimum))?.[1]) : undefined;
+  const spanish = /\bpara\b/iu.test(goal);
+  const clauses = [price];
+  if (perPerson && (!minimum || (min && min <= people))) {
+    const unit = euroCents(perPerson);
+    if (unit !== undefined && Number.isSafeInteger(unit * people)) {
+      const cents = unit * people;
+      const total = (cents / 100).toLocaleString(spanish ? "es-ES" : "en", {
+        minimumFractionDigits: cents % 100 ? 2 : 0,
+      });
+      if (price === perPerson || (!unitPrice.test(price) && cents === euroCents(price))) {
+        clauses[0] = perPerson;
+        clauses.push(spanish ? total + " € para " + people : "€" + total + " for " + people);
+      }
+    }
+  }
+  if (minimum) clauses.push(minimum.replace(/^mínimo (?:son|de|es de|para) /iu, "mínimo "));
+  if (notice) clauses.push(noNotice.test(notice) ? notice : "hay que avisar " + notice);
+  else if (noticeRequested.test(goal))
+    clauses.push(spanish ? "no pude confirmar la antelación" : "advance notice unconfirmed");
+  return clauses.join(", ") + ".";
+}
 
 export function confirmedInterval(lastTurn: string) {
   const sentence = lastTurn.replace(/^(?:sí|yes)(?:,\s*(?:exacto|correct))?[.!,]\s+/iu, "");
@@ -446,6 +538,7 @@ function extractFactsFromTurn(
   sourceSessionId: string,
   pickupRequired: boolean,
   pickupContext: boolean,
+  groupEnquiry: boolean,
 ): Array<{ field: SpeakerAttributedFactField; value: string }> {
   const found: Array<{ field: SpeakerAttributedFactField; value: string }> = [];
   const pushAll = (field: SpeakerAttributedFactField, values: string[]) => {
@@ -457,7 +550,10 @@ function extractFactsFromTurn(
   pushAll("confirmation_ref", jobTickets(turn.text));
   pushAll("confirmation_ref", extractMatches(CONFIRMATION_REF_RE, turn.text, 1));
   pushAll("part_number", extractMatches(PART_NUMBER_RE, turn.text, 1));
-  const affirmativeClauses = turn.text
+  const statement = groupEnquiry
+    ? turn.text.replace(/,\s+(?=(?:son|ser[ií]an|cuesta|sino|en realidad)\b)/giu, ". ")
+    : turn.text;
+  const affirmativeClauses = statement
     .split(/(?<=[.!?;])\s+|,\s+(?=(?:we|te|le|pero|but)\b)/iu)
     .filter(
       (text) =>
@@ -471,7 +567,25 @@ function extractFactsFromTurn(
         text,
       ),
   );
-  pushAll("price", extractMatches(PRICE_RE, prices.join(" "), 0));
+  for (const clause of prices) {
+    const text = groupEnquiry ? normalizeQuoteNumbers(clause) : clause;
+    if (groupEnquiry && /\b(?:cien(?:to)?|mil|\w+cient[ao]s)\b/u.test(normalizeFactValue(clause)))
+      continue;
+    pushAll("price", extractMatches(PRICE_RE, text, 0));
+  }
+  if (groupEnquiry && turn.speaker === "venue") {
+    for (const sentence of turn.text.split(/(?<=[.!?;])\s+|¿/u)) {
+      if (/\?|quiz[aá]s|puede que|no s[eé]|sin confirmar/iu.test(sentence)) continue;
+      const negative = noNotice.exec(sentence);
+      if (negative) pushAll("terms", [negative[0]]);
+      else if (!/\bno\b/iu.test(sentence)) {
+        for (const pattern of [minimumDiners, advanceNotice]) {
+          const term = pattern.exec(sentence);
+          if (term) pushAll("terms", [term[0]]);
+        }
+      }
+    }
+  }
   // "We'll call you back in two hours" is a watchdog deadline, not pickup.
   const schedule = affirmativeClauses.filter(
     (sentence) =>
@@ -593,7 +707,8 @@ export function extractSpeakerAttributedOutcome(
 
   const requested = requestedAnswers(context.goal);
   const appointment = requested.includes("date");
-  const transactional = TRANSACTION_GOAL.test(context.goal);
+  const groupEnquiry = isPriceEnquiry(context.goal);
+  const transactional = !groupEnquiry && TRANSACTION_GOAL.test(context.goal);
   const knownCodes = new Set([
     ...context.goal.toLowerCase().split(/[^a-z0-9-]+/u),
     ...jobTickets(context.goal),
@@ -624,6 +739,7 @@ export function extractSpeakerAttributedOutcome(
         Boolean(
           prior?.speaker === "assistant" && requestedAnswers(prior.text).includes("etaOrTime"),
         ),
+      groupEnquiry,
     );
 
     if (appointment) {
@@ -665,6 +781,16 @@ export function extractSpeakerAttributedOutcome(
       isVoicemail = true;
     }
 
+    if (
+      groupEnquiry &&
+      /\bno (?:son|eran|cuesta|ser[ií]an) \d+(?:[.,]\d+)?\b/u.test(normalizeQuoteNumbers(turn.text))
+    ) {
+      for (const [idx, fact] of facts.entries()) {
+        if (fact.field === "price" && fact.acceptedByVenue)
+          facts[idx] = { ...fact, acceptedByVenue: false };
+      }
+      lastAcceptedValueByField.delete("price");
+    }
     const turnAffirmsReadback =
       pendingAssistantReadbackIndices.length > 0 && isVenueAffirmingPreviousReadback(turn);
 
@@ -675,6 +801,14 @@ export function extractSpeakerAttributedOutcome(
       if (!transactional) venueAffirmedReadbackTurn = turn.turnIndex;
       for (const idx of pendingAssistantReadbackIndices) {
         const existing = facts[idx]!;
+        if (
+          groupEnquiry &&
+          existing.field === "price" &&
+          !/^(?:s[ií]|eso es|correcto|exact[oa]|as[ií] es|efectivamente|yes|correct|exactly)(?:[.! ,]|$)/iu.test(
+            turn.text,
+          )
+        )
+          continue;
         if (venueFieldsInThisTurn.has(existing.field)) {
           // Venue is supplying a corrected value for this field in the same turn.
           continue;
@@ -790,7 +924,24 @@ export function extractSpeakerAttributedOutcome(
   const etaFact = latestAccepted("eta_or_time");
   const dateFact = latestAccepted("date");
   const priceFact = latestAccepted("price");
+  const perPerson = groupEnquiry
+    ? facts.findLast((f) => f.field === "price" && f.acceptedByVenue && unitPrice.test(f.value))
+        ?.value
+    : undefined;
   const termsFact = latestAccepted("terms");
+  const lastCondition = (pattern: RegExp) =>
+    groupEnquiry
+      ? facts.findLast(
+          (f) =>
+            f.field === "terms" &&
+            f.acceptedByVenue &&
+            f.speaker === "venue" &&
+            pattern.test(f.value),
+        )?.value
+      : undefined;
+  const minimum = lastCondition(minimumDiners);
+  const notice = lastCondition(new RegExp(advanceNotice.source + "|" + noNotice.source, "iu"));
+  const terms = [...new Set([minimum, notice, termsFact?.value].filter(Boolean))].join(" · ");
   const addressFact = latestAccepted("address");
   const partNumberFact = latestAccepted("part_number");
   const substitutionFact = latestAccepted("substitution");
@@ -874,6 +1025,8 @@ export function extractSpeakerAttributedOutcome(
       ) {
         return "partial";
       }
+      if (groupEnquiry && priceFact && !notice && noticeRequested.test(context.goal))
+        return "partial";
       // Answering an information request is not authority to infer an order.
       const informationOnly = !transactional;
       if (
@@ -917,10 +1070,15 @@ export function extractSpeakerAttributedOutcome(
   if (confirmationRefFact) summaryParts.push(`ref ${confirmationRefFact.value}`);
   if (dateFact) summaryParts.push(dateFact.value);
   if (etaFact) summaryParts.push(etaFact.value);
-  if (priceFact) summaryParts.push(`total ${priceFact.value}`);
+  if (priceFact)
+    summaryParts.push(
+      groupEnquiry || unitPrice.test(priceFact.value)
+        ? priceFact.value
+        : "total " + priceFact.value,
+    );
   if (partNumberFact) summaryParts.push(`part ${partNumberFact.value}`);
   if (substitutionFact) summaryParts.push(substitutionFact.value);
-  if (termsFact) summaryParts.push(termsFact.value);
+  if (terms) summaryParts.push(terms);
   const acceptedTermsSummary =
     summaryParts.length > 0 ? truncateChars(summaryParts.join(" · "), 560) : undefined;
 
@@ -1000,7 +1158,13 @@ export function extractSpeakerAttributedOutcome(
   }
 
   const notesParts: string[] = [];
-  if (classification === "unanswered") {
+  if (
+    groupEnquiry &&
+    (classification === "confirmed" || classification === "partial") &&
+    priceFact
+  ) {
+    notesParts.push(groupPriceNotes(context.goal, priceFact.value, perPerson, minimum, notice));
+  } else if (classification === "unanswered") {
     notesParts.push(
       isVoicemail
         ? "Reached voicemail; no live confirmation."
@@ -1060,7 +1224,7 @@ export function extractSpeakerAttributedOutcome(
     ...(etaFact ? { etaOrTime: etaFact.value } : {}),
     ...(dateFact ? { date: dateFact.value } : {}),
     ...(priceFact ? { price: priceFact.value } : {}),
-    ...(termsFact ? { terms: termsFact.value } : {}),
+    ...(terms ? { terms } : {}),
     ...(addressFact ? { address: addressFact.value } : {}),
     ...(partNumberFact ? { partNumber: partNumberFact.value } : {}),
     ...(substitutionFact ? { substitution: substitutionFact.value } : {}),
@@ -1079,7 +1243,7 @@ export function extractSpeakerAttributedOutcome(
     ...(etaFact ? { etaOrTime: etaFact.value } : {}),
     ...(dateFact ? { date: dateFact.value } : {}),
     ...(priceFact ? { price: priceFact.value } : {}),
-    ...(termsFact ? { terms: termsFact.value } : {}),
+    ...(terms ? { terms } : {}),
     ...(addressFact ? { address: addressFact.value } : {}),
     ...(partNumberFact ? { partNumber: partNumberFact.value } : {}),
     ...(substitutionFact ? { substitution: substitutionFact.value } : {}),
@@ -1139,7 +1303,11 @@ export function mergeAcceptedTerms(
     merged.confirmationReference ? `ref ${merged.confirmationReference}` : undefined,
     merged.date,
     merged.etaOrTime,
-    merged.price ? `total ${merged.price}` : undefined,
+    merged.price
+      ? unitPrice.test(merged.price)
+        ? merged.price
+        : "total " + merged.price
+      : undefined,
     merged.partNumber ? `part ${merged.partNumber}` : undefined,
     merged.substitution,
     merged.terms,

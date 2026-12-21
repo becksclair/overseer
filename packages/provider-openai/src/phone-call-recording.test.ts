@@ -40,6 +40,7 @@ type TestCallOptions = {
   recordCalls?: boolean;
   allowPhoneCallRecording?: boolean;
   sessionChannel?: "standard" | "phone_call";
+  callDirection?: "inbound" | "outbound";
   timing?: Partial<NonNullable<GatewayOptions["timing"]>>;
   recordingBytes?: Uint8Array;
   isPhoneAuthLocked?: GatewayOptions["isPhoneAuthLocked"];
@@ -130,6 +131,7 @@ async function setupCall(options: TestCallOptions = {}) {
     voiceSessionId: "sess-phone",
     sdp: "v=0\r\n",
     ...(options.sessionChannel ? { sessionChannel: options.sessionChannel } : {}),
+    ...(options.callDirection ? { callDirection: options.callDirection } : {}),
     persona: {
       effectiveLiveInstructions: "Be concise.",
       voice: "marin",
@@ -711,6 +713,16 @@ describe("direct phone-call function events", () => {
       expect(ctx.functionCalls[0]?.digits).toBeUndefined();
       expect(ctx.functionCalls[0]?.pauseMs).toBeUndefined();
       expect(ctx.errors).toEqual([]);
+    } finally {
+      ctx.gateway.closeAll();
+    }
+  });
+
+  test("waits for the destination to answer on a fresh outbound call", async () => {
+    const ctx = await setupCall({ sessionChannel: "phone_call", callDirection: "outbound" });
+    try {
+      const offer = ctx.requests.find((entry) => entry.url.endsWith("/v1/live/sessions"));
+      expect(offer?.body).toMatchObject({ session: { input: [] } });
     } finally {
       ctx.gateway.closeAll();
     }

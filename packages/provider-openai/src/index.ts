@@ -1478,6 +1478,7 @@ export type OpenAiLiveStartupSessionInput = {
   speechEagerness?: OpenAiSpeechEagerness;
   recordCall?: boolean;
   sessionChannel?: "standard" | "phone_call";
+  callDirection?: "inbound" | "outbound";
   callDevice?: { kind: "desktop" | "phone" | "watch" | "ipad"; name?: string };
   dialogue?: ReadonlyArray<{ role: "user" | "assistant"; text: string }>;
   tasks?: ContextSnapshot["tasks"];
@@ -1485,6 +1486,22 @@ export type OpenAiLiveStartupSessionInput = {
   priorDialogueAgeMs?: number;
   greetingHint?: string;
 };
+
+function connectGreetingMessages(
+  input: Pick<OpenAiLiveStartupSessionInput, "sessionChannel" | "callDirection" | "greetingHint">,
+  prompts: ReturnType<typeof openAiPrompts>,
+  deviceNote: string,
+  reconnected: boolean,
+) {
+  if (!reconnected && input.sessionChannel === "phone_call" && input.callDirection === "outbound")
+    return [];
+  const greeting = reconnected
+    ? prompts.reconnectGreeting
+    : input.sessionChannel === "phone_call"
+      ? prompts.phoneCallConnectGreeting
+      : `${prompts.connectGreeting(pickGreeting(prompts.greetingStyles))}${input.greetingHint?.trim() ? " " + input.greetingHint.trim() : ""}`;
+  return [developerMessage(deviceNote + greeting)];
+}
 
 /**
  * Builds the `gpt-live-1.2` session configuration payload shared by direct calls and
@@ -1523,16 +1540,7 @@ export function buildOpenAiLiveSessionConfig(
       formatLiveDialogueHistory(dialogue, locale),
       !reconnected ? prompts.earlierCallNote(input.priorDialogueAgeMs) : undefined,
     ),
-    developerMessage(
-      deviceNote +
-        (reconnected
-          ? prompts.reconnectGreeting
-          : input.sessionChannel === "phone_call"
-            ? prompts.phoneCallConnectGreeting
-            : `${prompts.connectGreeting(pickGreeting(prompts.greetingStyles))}${
-                input.greetingHint?.trim() ? ` ${input.greetingHint.trim()}` : ""
-              }`),
-    ),
+    ...connectGreetingMessages(input, prompts, deviceNote, reconnected),
   ];
   const effectiveSpeechEagerness =
     input.speechEagerness ?? (input.sessionChannel === "phone_call" ? "low" : undefined);
@@ -1738,6 +1746,7 @@ export class OpenAiLiveGateway {
     dcid?: typeof OPENAI_WEBRTC_DATA_CHANNEL_ID;
     /** Present for SkyPhone calls; forces per-call audio recording off unless explicit selftest opt-in is enabled. */
     sessionChannel?: "standard" | "phone_call";
+    callDirection?: "inbound" | "outbound";
     /** Startup-only GPT-Live reply pacing; defaults to `low` for phone calls and model default otherwise. */
     speechEagerness?: OpenAiSpeechEagerness;
     /** Explicit per-call recording opt-out; `false` always disables OpenAI call audio storage & WAV fetch. */
@@ -1926,16 +1935,7 @@ export class OpenAiLiveGateway {
           history,
           !reconnected ? prompts.earlierCallNote(input.priorDialogueAgeMs) : undefined,
         ),
-        developerMessage(
-          deviceNote +
-            (reconnected
-              ? prompts.reconnectGreeting
-              : input.sessionChannel === "phone_call"
-                ? prompts.phoneCallConnectGreeting
-                : `${prompts.connectGreeting(pickGreeting(prompts.greetingStyles))}${
-                    input.greetingHint?.trim() ? ` ${input.greetingHint.trim()}` : ""
-                  }`),
-        ),
+        ...connectGreetingMessages(input, prompts, deviceNote, reconnected),
       ];
     }
     const generation = this.shutdownGeneration;

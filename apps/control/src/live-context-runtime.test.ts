@@ -1,3 +1,6 @@
+import { eventEnvelopeSchema } from "@overseer/protocol";
+import { PhoneLineControlBridge } from "./phone-line-control.ts";
+import { placeOutboundPhoneErrandToolName } from "./outbound-errand.ts";
 import { describe, expect, test } from "bun:test";
 import type { OperatorAction, OperatorContract, OperatorResult } from "@overseer/operator-contract";
 import { IdleOperatorManager, openSocket } from "./live-context-test-support.ts";
@@ -1162,6 +1165,121 @@ test("a provider context-window drop restores current ambient facts and hot and 
     socket.close();
     await runtime.close();
     gw.closeAll();
+    ledger.close();
+  }
+});
+
+test("speaks a confirmed price once to the originating owner after hanging up", async () => {
+  const ledger = new Ledger(":memory:");
+  const phoneLineControl = new PhoneLineControlBridge();
+  const calls: string[] = [];
+  phoneLineControl.placeCall = async (number) => {
+    calls.push(number);
+    return { ok: true, commandId: "simulated", timestamp: new Date().toISOString() };
+  };
+  const nudges: { voiceSessionId: string; providerSessionId?: string; content: string }[] = [];
+  const runtime = await createOperatorRuntime({
+    ledger,
+    port: 0,
+    operators: new IdleOperatorManager(),
+    phoneLineControl,
+    openAiRealtime: {
+      async createCall({ voiceSessionId }) {
+        return { answerSdp: "v=0\r\nanswer", providerSessionId: "live_" + voiceSessionId };
+      },
+      async waitUntilConnected() {},
+      async sendFunctionOutput() {},
+      closeCall() {},
+      closeAll() {},
+      enqueueIdleNudge(input) {
+        nudges.push(input);
+        return true;
+      },
+    },
+    outboundResearchSources: {
+      places_web: async () => [
+        {
+          source: "places_web",
+          venueName: "La Barraca",
+          phoneNumber: "+34960000000",
+          snippet: "La Barraca Valencia",
+        },
+      ],
+    },
+  });
+  const owners = [];
+  try {
+    for (const sessionId of ["origin", "other"]) {
+      const socket = await openSocket(runtime.port!, {
+        type: "start",
+        sessionId,
+        provider: "openai",
+        owner: "desktop",
+      });
+      owners.push(socket);
+      const response = await fetch("http://127.0.0.1:" + runtime.port + "/v1/openai/calls", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ sessionId, connectionEpoch: socket.epoch, sdp: "v=0\r\n" }),
+      });
+      expect(response.status).toBe(200);
+    }
+    const errands = runtime.outboundErrands;
+    const binding = errands.bindOwnerTool({
+      sessionId: "origin",
+      isCurrent: () => true,
+      getPolicyContext: () => ({ trustTier: "owner" }),
+    });
+    await binding.invoke(
+      placeOutboundPhoneErrandToolName,
+      {
+        venueName: "La Barraca",
+        goal: "Pregunta cuánto cuesta una paella para dos.",
+        targetLanguage: "es-ES",
+      },
+      { toolCallId: "simulation" },
+    );
+    expect(calls).toEqual(["+34960000000"]);
+    const phoneSessionId = "fixture-paella";
+    expect(
+      errands.claimPendingOutboundCall({
+        phoneSessionId,
+        dialedNumber: calls[0]!,
+        callDirection: "outbound",
+      })?.personaId,
+    ).toBe("marta-public");
+    expect(nudges).toHaveLength(0);
+    const end = {
+      phoneSessionId,
+      connected: true,
+      events: [
+        eventEnvelopeSchema.parse({
+          type: "UserTurnFinal",
+          payload: { turnId: "voice:dani", text: "Veintidós euros por persona." },
+          sequence: 1,
+          protocolVersion: 1,
+          sessionId: phoneSessionId,
+          provider: "openai",
+          connectionEpoch: 1,
+          eventId: "event-1",
+          source: "openai",
+          ingestionPolicy: "exclude",
+          createdAt: new Date().toISOString(),
+        }),
+      ],
+    };
+    await errands.handlePhoneCallEnded(end);
+    await errands.handlePhoneCallEnded(end);
+    expect(nudges).toMatchObject([
+      {
+        voiceSessionId: "origin",
+        providerSessionId: "live_origin",
+        content: "La Barraca — 22 euros por persona, 44 € para 2.",
+      },
+    ]);
+  } finally {
+    for (const socket of owners) socket.close();
+    await runtime.close();
     ledger.close();
   }
 });

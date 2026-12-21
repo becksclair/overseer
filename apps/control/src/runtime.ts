@@ -54,6 +54,7 @@ import {
   type OutboundErrandOrchestratorOptions,
   type OutboundResearchSources,
 } from "./outbound-errand.ts";
+import { isPriceEnquiry } from "./phone-outcome-extractor.ts";
 import type { HindsightBackgroundItem, HindsightIntegration } from "./hindsight-capture.ts";
 import {
   buildDeterministicCallEpisode,
@@ -664,6 +665,7 @@ export type OperatorRuntimeOptions = Omit<
       callDevice?: CallDevice;
       /** Present for SkyPhone sessions; ordinary desktop/Android calls omit it. */
       sessionChannel?: SessionChannel;
+      callDirection?: PhoneCallDirection;
       /** Startup-only GPT-Live reply pacing from the session's realtime settings. */
       speechEagerness?: OpenAiSpeechEagerness;
       /** Per-call recording opt-out; always `false` for SkyPhone sessions. */
@@ -7696,6 +7698,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 signal: creation.abort.signal,
                 voiceSessionId: sessionId,
                 sessionChannel: resolvedSessionChannel,
+                ...(resolvedSessionChannel === "phone_call"
+                  ? { callDirection: effectiveCallDirection }
+                  : {}),
                 ...(isOwnerSession && settings.desired.realtime.speech_eagerness
                   ? { speechEagerness: settings.desired.realtime.speech_eagerness }
                   : {}),
@@ -8696,7 +8701,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         }
       },
       onWrapUpComplete: (
-        { errandId, outcome },
+        { errandId, outcome, ownerChatPosted },
         { originatingSessionId: id, originatingGeneration, createdAt },
       ) => {
         try {
@@ -8718,6 +8723,21 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 : "completed",
             createdAt,
           });
+          const conn = openAiConnections.get(id);
+          if (
+            ownerChatPosted &&
+            conn?.state === "ready" &&
+            outcome.status === "confirmed" &&
+            outcome.price &&
+            isPriceEnquiry(outcome.goal)
+          ) {
+            options.openAiRealtime?.enqueueIdleNudge?.({
+              voiceSessionId: id,
+              providerSessionId: conn.providerSessionId,
+              key: "phone-errand:" + errandId,
+              content: outcome.venueName + " — " + outcome.notes,
+            });
+          }
         } catch (error) {
           options.onError?.(error);
         }

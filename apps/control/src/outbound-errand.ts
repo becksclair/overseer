@@ -62,6 +62,7 @@ import type { PhoneLineControlBridge } from "./phone-line-control.ts";
 import type { PhoneLineSettingsRecord } from "./phone-line-settings.ts";
 import {
   extractSpeakerAttributedOutcome,
+  isPriceEnquiry,
   confirmedInterval,
   jobTickets,
   mergeAcceptedTerms,
@@ -1093,11 +1094,19 @@ function renderOutboundBriefPrompt(
   }
 
   const headerLines: string[] = [];
-  if (kind === "errand") {
+  const quoteOnly = kind === "errand" && isPriceEnquiry(brief.goal);
+  if (kind === "errand" && !quoteOnly) {
     headerLines.push(
       isSpanish
         ? `- Nombre de la clienta para esta llamada: usa "${brief.clientNameForExternalParty}"${brief.officialBusiness ? ' (trámite oficial: usa "Rebecca Clari")' : ' (recado cotidiano: usa "Rebecca" o "Rebecca Clair"; usa "Rebecca Clari" SOLO en trámites oficiales: gobierno, administración, médico, legal o contratos formales)'}. NUNCA digas el apodo privado a terceros.`
         : `- Client name for this call: use "${brief.clientNameForExternalParty}"${brief.officialBusiness ? ' (official business: use "Rebecca Clari")' : ' (everyday call: use "Rebecca" or "Rebecca Clair"; use "Rebecca Clari" ONLY for official business: government, administrative, medical, legal, or formal contracts)'}. NEVER use the private nickname with external parties.`,
+    );
+  }
+  if (quoteOnly) {
+    headerLines.push(
+      isSpanish
+        ? "Es una consulta de precio. Espera a que descuelguen y saluda una sola vez. Empieza preguntando solo por el precio. Deja que contesten y pregunta solo lo que falte, una cosa cada vez. Si la cifra es ambigua, aclara si es por persona y el mínimo. Confirma el total para el grupo una sola vez, al final. Si corrigen un precio, usa solo la última cifra. Si ofrecen apuntarla, responde primero que no, que solo estás consultando. No des nombres de clientes ni hagas ningún compromiso. En cuanto tengas la respuesta, da las gracias, despídete y llama a end_phone_call sin esperar otro turno. No recites el informe al local."
+        : "This is a price enquiry. Ask briefly and listen. For an ambiguous quote, clarify the unit, minimum and group total. Decline any offer to book or order. Do not give client names or commit to anything. Thank them, say goodbye and call end_phone_call in that turn without reciting a report.",
     );
   }
   headerLines.push(
@@ -1128,7 +1137,7 @@ function renderOutboundBriefPrompt(
 function buildFallbackConstraints(
   targetLanguage: OutboundTargetLanguage,
   officialBusiness: boolean,
-  options?: { policy?: PhoneErrandPolicy | null; checkStatusFirst?: boolean },
+  options: { goal: string; policy?: PhoneErrandPolicy | null; checkStatusFirst?: boolean },
 ): string[] {
   const nameRule =
     targetLanguage === "es-ES"
@@ -1154,7 +1163,7 @@ function buildFallbackConstraints(
   if (targetLanguage === "es-ES") {
     return [
       ...checkStatusRule,
-      nameRule,
+      ...(isPriceEnquiry(options.goal) ? [] : [nameRule]),
       ...policyRules,
       "Nunca inventes preferencias, direcciones ni autorizaciones de pago no confirmadas.",
       "Si el local pide una alternativa no autorizada, un recargo inesperado o un dato crítico que falta, usa `escalate_to_owner`.",
@@ -1163,7 +1172,7 @@ function buildFallbackConstraints(
   }
   return [
     ...checkStatusRule,
-    nameRule,
+    ...(isPriceEnquiry(options.goal) ? [] : [nameRule]),
     ...policyRules,
     "Never invent unconfirmed preferences, addresses, or payment authorizations.",
     "If the venue asks for an unapproved substitution, unexpected fee, or missing critical detail, call `escalate_to_owner`.",
@@ -1284,6 +1293,14 @@ function formatOwnerSummaryMessage(
   outcome: OutboundCallOutcome,
   options?: { isCallback?: boolean },
 ): string {
+  if (
+    !options?.isCallback &&
+    outcome.status === "confirmed" &&
+    outcome.price &&
+    isPriceEnquiry(outcome.goal)
+  ) {
+    return `${outcome.venueName} — ${outcome.notes}`;
+  }
   const statusLabel: Record<OutboundCallOutcomeStatus, string> = {
     confirmed: "Confirmed",
     partial: "Partially confirmed",
@@ -3647,6 +3664,7 @@ export class OutboundErrandOrchestrator {
       officialBusiness,
       clientNameForExternalParty,
       fallbackConstraints: buildFallbackConstraints(target.targetLanguage, officialBusiness, {
+        goal: scrubbedGoal,
         policy: rawInput.policy,
       }),
       sourcesConsulted,
@@ -5764,6 +5782,7 @@ export class OutboundErrandOrchestrator {
             ? EXTERNAL_OFFICIAL_CLIENT_FULL_NAME
             : EXTERNAL_EVERYDAY_CLIENT_FULL_NAME),
         fallbackConstraints: buildFallbackConstraints(target.targetLanguage, officialBusiness, {
+          goal: errand.goal,
           policy: errand.policy,
           checkStatusFirst: options.checkStatusFirst,
         }),

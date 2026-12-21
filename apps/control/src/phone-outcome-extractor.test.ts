@@ -8,6 +8,7 @@ import {
 import {
   extractSpeakerAttributedOutcome,
   isVoicemailTranscript,
+  isPriceEnquiry,
   jobTickets,
   mergeAcceptedTerms,
   type PhoneOutcomeExtractionContext,
@@ -724,5 +725,117 @@ describe("extractSpeakerAttributedOutcome", () => {
     );
     expect(outcome.classification).toBe("pending_callback");
     expect(outcome.callbackExpectedUntil).toBe("2026-12-19T12:30:00.000Z");
+  });
+});
+
+describe("restaurant price enquiries", () => {
+  const goal =
+    "Pregunta cuánto nos costaría una paella de marisco para dos y si hay que encargarla con antelación.";
+  const quote = (...lines: string[]) =>
+    extractSpeakerAttributedOutcome(
+      lines.map((line) => turn("UserTurnFinal", line)),
+      true,
+      { ...baseContext, goal },
+    );
+  test("keeps the unit, group total and both conditions without ordering", () => {
+    const result = quote(
+      "Son 22 euros por persona, y el mínimo son dos personas. Y sí, hay que encargarla con una horita de antelación. ¿Te la dejo encargada entonces?",
+    );
+    expect(result.classification).toBe("confirmed");
+    expect(quote("Sí ,veintidós euros por persona, y mínimo dos personas").price).toBe(
+      "22 euros por persona",
+    );
+    expect(result.notes).toBe(
+      "22 euros por persona, 44 € para 2, mínimo dos personas, hay que avisar con una horita de antelación.",
+    );
+    expect(result.acceptedTerms.summary).not.toContain("total 22");
+    expect(result.commitmentEvidence).toBe(false);
+  });
+  test("corrects a different dish's price and reconciles the final spoken total", () => {
+    const result = quote(
+      "Son veintidós euros por persona.",
+      "Perdona, que estaba mirando la valenciana. La de marisco son veinticuatro con cincuenta por persona.",
+      "Eso es, cuarenta y nueve euros en total. Y sí, hay que avisar con dos horas de antelación.",
+    );
+    expect(result.price).toBe("49 euros");
+    expect(result.notes).toBe(
+      "24,50 euros por persona, 49 € para 2, hay que avisar con dos horas de antelación.",
+    );
+    expect(result.acceptedTerms.summary).not.toContain("22");
+  });
+  test("won't multiply below a minimum, invent a unit or promote the assistant's guess", () => {
+    expect(quote("Son 23 euros por persona, mínimo cuatro personas.").notes).not.toContain("46");
+    expect(quote("Sale a veintidós.").price).toBeUndefined();
+    expect(quote("Sale a 22 euros.").notes).not.toContain("44");
+    expect(quote("Son ciento cuarenta y cuatro euros en total.").price).toBeUndefined();
+    expect(
+      extractSpeakerAttributedOutcome(
+        [
+          turn("AssistantTurnFinal", "¿Son 22 euros por persona?"),
+          turn("UserTurnFinal", "Un momento."),
+        ],
+        true,
+        { ...baseContext, goal },
+      ).price,
+    ).toBeUndefined();
+  });
+  test("distinguishes no notice from a missing answer", () => {
+    expect(quote("Son 22 euros por persona.").classification).toBe("partial");
+    expect(
+      quote("Son veinticuatro euros con cincuenta por persona. No hace falta encargarla.").notes,
+    ).toContain("No hace falta encargarla");
+    expect(quote("Son veinticuatro euros con cincuenta por persona.").notes).toContain(
+      "no pude confirmar",
+    );
+  });
+});
+describe("price corrections", () => {
+  const goal = "Pregunta cuánto cuesta una paella para dos.";
+  const read = (...events: EventEnvelope[]) =>
+    extractSpeakerAttributedOutcome(events, true, { ...baseContext, goal });
+  test("withdrawn figures cannot survive a correction", () => {
+    const first = turn("UserTurnFinal", "Son veintidós euros por persona.");
+    expect(
+      read(
+        first,
+        turn(
+          "UserTurnFinal",
+          "No son veintidós euros, son veinticuatro con cincuenta por persona.",
+        ),
+      ).notes,
+    ).toContain("49 €");
+    const withdrawn = read(
+      first,
+      turn("UserTurnFinal", "No son veintidós euros, me he equivocado."),
+    );
+    expect(withdrawn.price).toBeUndefined();
+    expect(withdrawn.classification).not.toBe("confirmed");
+  });
+  test("a polite goodbye cannot replace the restaurant quote with a mistaken readback", () => {
+    expect(
+      read(
+        turn("UserTurnFinal", "Son veinticuatro con cincuenta por persona."),
+        turn("AssistantTurnFinal", "Serían cuarenta y cuatro euros para dos."),
+        turn("UserTurnFinal", "Vale, gracias. Hasta luego."),
+      ).notes,
+    ).toContain("49 €");
+  });
+  test("asking about preorders does not authorize an order", () => {
+    const request =
+      "Pregunta cuánto cuesta una paella para dos y si hay que encargar con antelación.";
+    expect(isPriceEnquiry(request)).toBe(true);
+    expect(
+      extractSpeakerAttributedOutcome(
+        [
+          turn(
+            "UserTurnFinal",
+            "Son 22 euros por persona. Hay que avisar con una hora de antelación.",
+          ),
+        ],
+        true,
+        { ...baseContext, goal: request },
+      ).classification,
+    ).toBe("confirmed");
+    expect(isPriceEnquiry("Pregunta el precio para dos y encarga una paella.")).toBe(false);
   });
 });
