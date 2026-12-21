@@ -7674,6 +7674,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const encoded = JSON.stringify(message);
       for (const [socket, data] of clients) {
         if (
+          (message.type === "gemini.standing-instructions" &&
+            data.sessionChannel === "phone_call") ||
           data.sessionId !== sessionId ||
           data.epoch !== connectionEpoch ||
           (socket as any).readyState !== 1

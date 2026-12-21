@@ -2033,6 +2033,7 @@ class BrainOperator implements OperatorContract {
     this.#agent.state.model = this.#defaultModel;
     this.#agent.state.thinkingLevel = this.#defaultEffort;
     const effort = this.#runEffort;
+    const standingInstructions = this.#standingInstructions;
     this.#runEffort = undefined;
     this.#runSkillOverride = undefined;
     this.#readToolSkillOverride = undefined;
@@ -2046,7 +2047,7 @@ class BrainOperator implements OperatorContract {
       this.#agent.clearAllQueues();
       // Steers that missed the last turn go first, at their run's effort; queued prompts follow
       // one run at a time.
-      if (missed.length) this.#queued.unshift({ messages: missed, effort });
+      if (missed.length) this.#queued.unshift({ messages: missed, effort, standingInstructions });
       if (this.#terminal) this.#emit(this.#terminal);
     }
     // Still "running" while the credential is checked, so new prompts queue behind this work.

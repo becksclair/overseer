@@ -12915,7 +12915,11 @@ describe("a run's own effort", () => {
     }) as typeof fetch);
     cleanup.push(() => spy.mockRestore());
     const events = await subscribe(operator);
-    await operator.dispatch({ kind: "prompt", text: "first", commandId: "c1" }, { effort: "high" });
+    let rule = "Use metric";
+    await operator.dispatch(
+      { kind: "prompt", text: "first", commandId: "c1" },
+      { effort: "high", standingInstructions: () => rule },
+    );
     await reached.promise;
     expect(
       await operator.dispatch(
@@ -12923,9 +12927,11 @@ describe("a run's own effort", () => {
         { effort: "low" },
       ),
     ).toMatchObject({ kind: "accepted" });
+    rule = "Use Celsius";
     fail.resolve();
     expect((await untilTerminal(events)).at(-1)?.kind).toBe("failed");
     expect(texts(await untilTerminal(events))).toEqual(["Echo: and also"]);
+    expect(fixture.requests[0]!.instructions.join("\n")).toContain(rule);
     expect(sent(fixture)).toEqual([["and also", "gpt-6.1-terra", "high"]]);
   });
 

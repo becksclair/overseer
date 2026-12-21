@@ -251,6 +251,36 @@ describe("control service", () => {
     }
   });
 
+  geminiTest("a phone channel rejects private Gemini standing instruction refreshes", async () => {
+    const service = createControlService({ authenticate: () => true, geminiEnabled: true });
+    const inbox = await SocketInbox.open("ws://127.0.0.1:" + service.port + "/v1/control");
+    try {
+      const sessionId = "gemini-phone";
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId,
+          owner: "desktop",
+          provider: "gemini",
+          sessionChannel: "phone_call",
+        }),
+      );
+      const session = await inbox.next("session");
+      expect(session.livePersona.systemInstruction).not.toContain(liveStandingGuidance);
+      expect(
+        service.sendGeminiToolResult(sessionId, session.connectionEpoch, {
+          type: "gemini.standing-instructions",
+          logicalCallId: "live-1",
+          generation: 1,
+          instructions: "Use metric.",
+        }),
+      ).toBe(false);
+    } finally {
+      inbox.socket.close();
+      await service.close();
+    }
+  });
+
   test("lists Gemini as a realtime provider when the daemon enables it", async () => {
     const service = createControlService({ authenticate: () => true, geminiEnabled: true });
     try {
