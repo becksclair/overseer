@@ -312,7 +312,7 @@ export class SpokenFarewell {
       const followsReply =
         typeof audioTimeMs === "number" &&
         this.#replyEndMs !== undefined &&
-        audioTimeMs >= this.#replyEndMs;
+        audioTimeMs > this.#replyEndMs;
       // Gemini holds a completed turn briefly for late transcripts. Keep a new
       // caller utterance, but only the next turn can supply its reciprocal goodbye.
       const duringSettle = this.#canStartDuringSettle();

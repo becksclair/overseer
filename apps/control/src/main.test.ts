@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fakeCodexCredentials } from "@overseer/brain-operator/testing";
 import { Ledger } from "./ledger.ts";
 
 const entrypoint = join(import.meta.dir, "main.ts");
@@ -53,6 +54,9 @@ function freePort(): number {
 async function serveDaemon(environment: Record<string, string>) {
   const directory = mkdtempSync(join(tmpdir(), "overseerd-startup-"));
   const inherited: Record<string, string | undefined> = { ...process.env };
+  delete inherited.OVERSEER_BRAIN_CREDENTIALS;
+  delete inherited.OVERSEER_BRAIN_MODEL;
+  delete inherited.OVERSEER_FIREWORKS_KEY_FILE;
   delete inherited.OVERSEER_T3_ORIGIN;
   delete inherited.OVERSEER_T3_PROJECT_ID;
   const port = freePort();
@@ -117,7 +121,7 @@ const unreachableCredential = JSON.stringify({
 
 // Each case boots one or two real daemons, which can outlast the default 5 s on a cold runner.
 describe("overseerd startup without T3 Code", () => {
-  test("serves with a missing credential and says how to fix it, without a stack trace", async () => {
+  test("reports a missing Brain credential without asking for T3 sign-in", async () => {
     const { body, exitCode, stderr } = await serveDaemon({
       OVERSEER_T3_CREDENTIAL: join(tmpdir(), `missing-${crypto.randomUUID()}.json`),
     });
@@ -125,9 +129,7 @@ describe("overseerd startup without T3 Code", () => {
       ok: true,
       operator: { status: "unavailable", reason: "credential-missing" },
     });
-    expect(stderr).toContain("T3 Code is unavailable; overseerd will connect when it is needed.");
-    expect(stderr).toContain("No T3 Code credential at");
-    expect(stderr).toContain("Run `bun run t3:sign-in`");
+    expect(stderr).not.toContain("T3 Code");
     expect(stderr).not.toContain("    at ");
     expect(exitCode).toBe(0);
   }, 30_000);
@@ -136,8 +138,8 @@ describe("overseerd startup without T3 Code", () => {
     for (const contents of ["{", "null"]) {
       using credential = credentialFile(contents);
       const { body, stderr } = await serveDaemon({ OVERSEER_T3_CREDENTIAL: credential.path });
-      expect(body.operator).toEqual({ status: "unavailable", reason: "credential-invalid" });
-      expect(stderr).toContain(`The T3 Code credential at ${credential.path} is malformed.`);
+      expect(body.operator).toEqual({ status: "unavailable", reason: "credential-missing" });
+      expect(stderr).not.toContain(credential.path);
     }
   }, 30_000);
 
@@ -151,9 +153,8 @@ describe("overseerd startup without T3 Code", () => {
         OVERSEER_T3_CREDENTIAL: credential.path,
         ...project,
       });
-      expect(body.operator).toEqual({ status: "unavailable", reason: "unreachable" });
-      expect(stderr).toContain("T3 Code is not reachable at http://127.0.0.1:1");
-      expect(stderr).toContain("Start T3 Code");
+      expect(body.operator).toEqual({ status: "unavailable", reason: "credential-missing" });
+      expect(stderr).not.toContain("T3 Code");
       expect(exitCode).toBe(0);
     }
   }, 30_000);
@@ -187,7 +188,12 @@ function daemonFixture({ omitOpenAiKey = false } = {}) {
       return Response.json({ jsonrpc: "2.0", id, result });
     },
   });
+  const credentials = join(home, "brain.json");
+  writeFileSync(credentials, JSON.stringify(fakeCodexCredentials()), { mode: 0o600 });
   const settings = {
+    OVERSEER_BRAIN_CREDENTIALS: credentials,
+    OVERSEER_BACKGROUND_INSTANCE: "codexo",
+    OVERSEER_OPERATOR_DRIVER: "t3",
     ...(!omitOpenAiKey && { OPENAI_API_KEY: "local-test-key" }),
     OVERSEER_T3_CREDENTIAL: join(home, "t3.json"),
     OVERSEER_T3_PROJECT_ID: "fixture",
@@ -369,9 +375,9 @@ describe("overseerd listener ownership", () => {
         expect(new TextDecoder().decode(first.value)).toContain(
           `overseerd listening on 127.0.0.1:${fixture.port}`,
         );
-        // The owner connects to T3 after it starts serving; count its requests once it has.
-        while ((await operatorStatus(fixture.port)) !== "available") await Bun.sleep(20);
-        const requests = fixture.requests;
+        while ((await operatorStatus(fixture.port)) === "connecting") await Bun.sleep(20);
+        expect(await operatorStatus(fixture.port)).toBe("available");
+        expect(fixture.requests).toBe(0);
         const otherProject = join(fixture.home, "competing-project");
         const contender = fixture.spawn(!desktopOwned, {
           OVERSEER_PROJECT_DIR: otherProject,
@@ -382,7 +388,7 @@ describe("overseerd listener ownership", () => {
         expect(await new Response(contender.stderr).text()).toContain(
           `Port ${fixture.port} is already in use`,
         );
-        expect(fixture.requests).toBe(requests);
+        expect(fixture.requests).toBe(0);
         expect(existsSync(otherProject)).toBe(false);
 
         expect(readFileSync(sharedToken, "utf8")).toBe("default-token\n");
@@ -422,25 +428,24 @@ describe("overseerd listener ownership", () => {
     });
   }
 
-  test("serves while T3 hangs, and desktop parent EOF still releases the bound port", async () => {
+  test("leaves T3 untouched, and desktop parent EOF still releases the bound port", async () => {
     const fixture = daemonFixture();
-    const started = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     try {
       fixture.onRequest(() => {
-        started.resolve();
         return release.promise;
       });
       const child = fixture.spawn(true);
-      await started.promise;
       const reader = child.stdout.getReader();
       expect(new TextDecoder().decode((await reader.read()).value)).toContain(
         "overseerd listening",
       );
+      while ((await operatorStatus(fixture.port)) === "connecting") await Bun.sleep(20);
       expect(await (await fetch(`http://127.0.0.1:${fixture.port}/health`)).json()).toEqual({
         ok: true,
-        operator: { status: "connecting" },
+        operator: { status: "available" },
       });
+      expect(fixture.requests).toBe(0);
       child.stdin.end();
       expect(await child.exited).toBe(0);
       const next = Bun.serve({

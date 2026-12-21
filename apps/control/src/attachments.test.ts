@@ -835,8 +835,7 @@ describe("daemon attachment spool", () => {
   });
 });
 
-const refusal =
-  "Brain can't use attachments. Remove the files to send just the text, or use a T3 session.";
+const refusal = "Brain can't use attachments. Remove the files to send just the text.";
 
 function brainSetup() {
   const root = mkdtempSync(join(tmpdir(), "overseer-attachments-test-"));

@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import type { PhoneAction } from "./phone-mcp.ts";
+import type { PhoneAction } from "./device-tools.ts";
 
 export const HANDOFF_TTL_MS = 10 * 60_000;
 export const PHONE_LINE_WAKE_TTL_SECONDS = 60;

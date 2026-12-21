@@ -88,10 +88,10 @@ afterEach(async () => {
   await rm(directory, { recursive: true, force: true });
 });
 
-test("new project startup installs learning and music skills alongside project instructions", async () => {
+test("new project startup installs learning and music skills without obsolete voice instructions", async () => {
   await createT3OperatorManager({ credentialPath, workspaceRoot: workspace });
   expect(calls).toEqual(["t3_project_list", "t3_project_create"]);
-  expect(await Bun.file(join(workspace, "AGENTS.md")).text()).toContain("# Overseer operator");
+  expect(await Bun.file(join(workspace, "AGENTS.md")).exists()).toBeFalse();
   for (const name of ["kate-learn", "music-playback"])
     expect(await Bun.file(join(workspace, ".agents/skills", name, "SKILL.md")).text()).toContain(
       name,

@@ -1,27 +1,18 @@
 import { describe, expect, test } from "bun:test";
-import { createPhoneMcpHandler, type PhoneAction } from "./phone-mcp.ts";
+import { deviceTools, createDeviceActions, type PhoneAction } from "./device-tools.ts";
 import { googlePlaceSearch, photonPlaceSearch } from "./phone-places.ts";
 
 const session = "caller";
 const coords = { latitude: 40.421, longitude: -3.701 };
-const body = (payload: unknown) =>
-  new Request("http://localhost/mcp", {
-    method: "POST",
-    headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
-    body: JSON.stringify(payload),
-  });
-
 function harness(
   owner: "android" | "desktop" = "android",
-  handoff?: Parameters<typeof createPhoneMcpHandler>[0]["handoff"],
+  handoff?: Parameters<typeof createDeviceActions>[0]["handoff"],
   closestName = "Closest",
-  endVoiceCall?: Parameters<typeof createPhoneMcpHandler>[0]["endVoiceCall"],
 ) {
   const actions: { sessionId: string; action: PhoneAction }[] = [];
   let now = 100;
-  const handler = createPhoneMcpHandler({
+  const handler = createDeviceActions({
     handoff,
-    endVoiceCall,
     now: () => now,
     search: async () => [
       { name: "Far", address: "B", ...coords, latitude: 40.46 },
@@ -47,79 +38,15 @@ function harness(
     caller = session,
     intentActions = false,
   ) {
-    const response = await handler(
-      body({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
-      caller,
-      owner,
-      intentActions,
-    );
-    return (await response.json()).result;
+    return (await handler(caller, owner, intentActions, name, args)) as {
+      isError: boolean;
+      structuredContent: Record<string, any>;
+    };
   }
   return { handler, actions, call, expire: () => (now += 16 * 60_000) };
 }
 
 describe("operator phone tools", () => {
-  test("negotiates Codex discovery fallback and advertises three typed tools", async () => {
-    const { handler } = harness();
-    const discover = body({ jsonrpc: "2.0", id: 7, method: "server/discover" });
-    discover.headers.set("mcp-protocol-version", "2026-07-28");
-    expect(await (await handler(discover, session)).json()).toMatchObject({
-      id: 7,
-      error: { code: -32601 },
-    });
-    const init = await handler(
-      body({
-        jsonrpc: "2.0",
-        id: 8,
-        method: "initialize",
-        params: { protocolVersion: "2025-06-18" },
-      }),
-      session,
-    );
-    expect(await init.json()).toMatchObject({
-      id: 8,
-      result: { protocolVersion: "2025-06-18", capabilities: { tools: {} } },
-    });
-    const ack = await handler(
-      body({ jsonrpc: "2.0", method: "notifications/initialized" }),
-      session,
-    );
-    expect(ack.status).toBe(202);
-    const listed = await handler(body({ jsonrpc: "2.0", id: 9, method: "tools/list" }), session);
-    expect((await listed.json()).result.tools.map((tool: { name: string }) => tool.name)).toEqual([
-      "open_link",
-      "find_nearby_place",
-      "walk_to_place",
-      "end_voice_call",
-    ]);
-    const fromBrowser = body({ jsonrpc: "2.0", id: 9, method: "tools/list" });
-    fromBrowser.headers.set("Origin", "https://unrelated.example");
-    expect((await handler(fromBrowser, session)).status).toBe(403);
-  });
-
-  test("end_voice_call validates optional reason and delegates hangup to the daemon callback", async () => {
-    const ended: Array<{ sessionId: string; reason?: string }> = [];
-    const { call } = harness("android", undefined, "Closest", async (sessionId, reason) => {
-      ended.push({ sessionId, reason });
-      return { ok: true, ending: true, reason };
-    });
-
-    expect((await call("end_voice_call", { reason: "   " })).isError).toBe(true);
-    expect((await call("end_voice_call", { extra: true })).isError).toBe(true);
-    expect(ended).toEqual([]);
-
-    const ok = await call("end_voice_call", { reason: "User asked to hang up" });
-    expect(ok.isError).toBe(false);
-    expect(ok.structuredContent).toMatchObject({
-      status: "ending",
-      reason: "User asked to hang up",
-    });
-    expect(ended).toEqual([{ sessionId: session, reason: "User asked to hang up" }]);
-
-    const unavailable = harness("desktop");
-    expect((await unavailable.call("end_voice_call", {})).isError).toBe(true);
-  });
-
   test("opening a link only dispatches a validated HTTPS URL to the caller", async () => {
     const { call, actions } = harness();
     for (const url of [
@@ -221,16 +148,9 @@ describe("operator phone tools", () => {
   });
 
   test("the Mac opens the same selected business in Google by default or Apple on request", async () => {
-    const { handler, call, actions } = harness("desktop");
-    const listed = await handler(
-      body({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
-      session,
-      "desktop",
-    );
-    const walk = (await listed.json()).result.tools.find(
-      (tool: { name: string }) => tool.name === "walk_to_place",
-    );
-    expect(walk.inputSchema.properties.mapsApp.enum).toEqual(["google", "apple"]);
+    const { call, actions } = harness("desktop");
+    const walk = deviceTools("desktop", false).find((tool) => tool.name === "walk_to_place")!;
+    expect(walk.inputSchema.safeParse({ placeId: "test", mapsApp: "apple" }).success).toBeTrue();
     const { candidates } = (await call("find_nearby_place", { query: "estanco", center: coords }))
       .structuredContent;
     expect(actions).toHaveLength(0);
@@ -285,36 +205,11 @@ describe("operator phone tools", () => {
       handoffs.push({ threadId, action });
       return { status };
     });
-    const list = await handler(
-      body({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
-      session,
-      "desktop",
-    );
-    expect((await list.json()).result.tools).toContainEqual(
-      expect.objectContaining({
-        name: tool,
-        inputSchema: {
-          type: "object",
-          properties: { placeId: { type: "string" } },
-          required: ["placeId"],
-          additionalProperties: false,
-        },
-      }),
-    );
+    expect(deviceTools("desktop", false).map((t) => t.name)).toContain(tool);
     const { candidates } = (await call("find_nearby_place", { query: "shop", center: coords }))
       .structuredContent;
     const { placeId } = candidates[0];
-    const android = await handler(
-      body({
-        jsonrpc: "2.0",
-        id: 2,
-        method: "tools/call",
-        params: { name: tool, arguments: { placeId } },
-      }),
-      session,
-      "android",
-    );
-    expect((await android.json()).error.code).toBe(-32602);
+    expect((await handler(session, "android", false, tool, { placeId })).isError).toBeTrue();
     for (const args of [
       { label: "Other", ...coords },
       { placeId, ...coords },
@@ -397,26 +292,15 @@ describe("operator phone tools", () => {
 
   test("a denied location does not reach the search provider", async () => {
     let searched = false;
-    const handler = createPhoneMcpHandler({
+    const handler = createDeviceActions({
       dispatch: async () => ({ status: "unavailable", message: "Location permission denied." }),
       search: async () => {
         searched = true;
         return [];
       },
     });
-    const res = await handler(
-      body({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "tools/call",
-        params: {
-          name: "find_nearby_place",
-          arguments: { query: "estanco" },
-        },
-      }),
-      session,
-    );
-    expect((await res.json()).result).toMatchObject({
+    const res = await handler(session, "android", false, "find_nearby_place", { query: "estanco" });
+    expect(res).toMatchObject({
       isError: true,
       structuredContent: { message: "Location permission denied." },
     });
@@ -479,46 +363,36 @@ describe("operator phone tools", () => {
 });
 
 describe("nearby lookup cancellation", () => {
-  const requestId = 17;
-  const lookup = (center?: typeof coords) =>
-    body({
-      jsonrpc: "2.0",
-      id: requestId,
-      method: "tools/call",
-      params: {
-        name: "find_nearby_place",
-        arguments: { query: "fixture", ...(center ? { center } : {}) },
+  test("aborting before the fix arrives prevents a provider request", async () => {
+    const started = Promise.withResolvers<void>();
+    const fix = Promise.withResolvers<void>();
+    let providerCalls = 0;
+    const handler = createDeviceActions({
+      dispatch: async () => {
+        started.resolve();
+        await fix.promise;
+        return { status: "location", ...coords };
+      },
+      search: async () => {
+        providerCalls++;
+        return [];
       },
     });
-  const cancel = () =>
-    body({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId } });
-
-  for (const transport of ["HTTP abort", "MCP notification"]) {
-    test(`${transport} before the fix arrives prevents a provider request`, async () => {
-      const started = Promise.withResolvers<void>();
-      const fix = Promise.withResolvers<void>();
-      let providerCalls = 0;
-      const handler = createPhoneMcpHandler({
-        dispatch: async () => {
-          started.resolve();
-          await fix.promise;
-          return { status: "location", ...coords };
-        },
-        search: async () => {
-          providerCalls++;
-          return [];
-        },
-      });
-      const controller = new AbortController();
-      const result = handler(new Request(lookup(), { signal: controller.signal }), session);
-      await started.promise;
-      if (transport === "HTTP abort") controller.abort();
-      else expect((await handler(cancel(), session)).status).toBe(202);
-      fix.resolve();
-      expect((await (await result).json()).result.isError).toBe(true);
-      expect(providerCalls).toBe(0);
-    });
-  }
+    const controller = new AbortController();
+    const result = handler(
+      session,
+      "android",
+      false,
+      "find_nearby_place",
+      { query: "fixture" },
+      controller.signal,
+    );
+    await started.promise;
+    controller.abort();
+    fix.resolve();
+    expect((await result).isError).toBe(true);
+    expect(providerCalls).toBe(0);
+  });
 
   for (const provider of ["Google", "Photon"]) {
     test(`a cancellation aborts the ongoing ${provider} fetch for an explicit center`, async () => {
@@ -532,7 +406,7 @@ describe("nearby lookup cancellation", () => {
         signal.throwIfAborted();
         return Response.json({ places: [], features: [] });
       }) as typeof fetch;
-      const handler = createPhoneMcpHandler({
+      const handler = createDeviceActions({
         dispatch: async () => {
           throw new Error("An explicit center must not request a device fix");
         },
@@ -541,14 +415,21 @@ describe("nearby lookup cancellation", () => {
             ? googlePlaceSearch("fixture", fetcher)
             : photonPlaceSearch(fetcher),
       });
-      const result = handler(lookup(coords), session);
+      const controller = new AbortController();
+      const result = handler(
+        session,
+        "android",
+        false,
+        "find_nearby_place",
+        { query: "fixture", center: coords },
+        controller.signal,
+      );
       const providerSignal = await started.promise;
-      await handler(cancel(), "another-session");
       expect(providerSignal.aborted).toBe(false);
-      await handler(cancel(), session);
+      controller.abort();
       finish.resolve();
       expect(providerSignal.aborted).toBe(true);
-      expect((await (await result).json()).result.isError).toBe(true);
+      expect((await result).isError).toBe(true);
     });
   }
 });

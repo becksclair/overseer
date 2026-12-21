@@ -109,44 +109,23 @@ test("retains only a closed-vocabulary active Android communication route", () =
   ).toBeUndefined();
 });
 
-test("preserves disposable binding evidence until every thread deletion succeeds", async () => {
+test("preserves the disposable ledger if daemon cleanup fails", async () => {
   const attempted: string[] = [];
-  const binding = { opencode_session_id: "session-a", directory: "/project" };
-  let deletionFails = true;
-  const cleanup = () =>
+  const cleanup = (fails: boolean) =>
     cleanupDisposableAcceptanceResources({
       async removeRoute() {
         attempted.push("route");
       },
       async stopDaemon() {
         attempted.push("daemon");
-      },
-      async readBindings() {
-        attempted.push("ledger");
-        return [binding];
-      },
-      async deleteThread(value) {
-        attempted.push(`thread:${value.opencode_session_id}`);
-        if (deletionFails) throw new Error("offline");
+        if (fails) throw new Error("offline");
       },
       async removeTemporary() {
         attempted.push("temporary");
       },
     });
-
-  await expect(cleanup()).rejects.toThrow("Disposable Android acceptance cleanup failed");
-  expect(attempted).toEqual(["route", "daemon", "ledger", "thread:session-a"]);
-  deletionFails = false;
-  await cleanup();
-  expect(attempted).toEqual([
-    "route",
-    "daemon",
-    "ledger",
-    "thread:session-a",
-    "route",
-    "daemon",
-    "ledger",
-    "thread:session-a",
-    "temporary",
-  ]);
+  await expect(cleanup(true)).rejects.toThrow("Disposable Android acceptance cleanup failed");
+  expect(attempted).toEqual(["route", "daemon"]);
+  await cleanup(false);
+  expect(attempted).toEqual(["route", "daemon", "route", "daemon", "temporary"]);
 });

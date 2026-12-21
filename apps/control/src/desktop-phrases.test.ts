@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BrainOperatorManager, FIREWORKS_PROVIDER } from "@overseer/brain-operator";
 import { startCompletionsFixture } from "@overseer/brain-operator/testing/completions";
-import { FIREWORKS_BRAIN_MODEL, OperatorUnavailableError } from "@overseer/operator-contract";
+import { FIREWORKS_BRAIN_MODEL } from "@overseer/operator-contract";
 import { OpenAiLiveGateway, type TurnIntent } from "@overseer/provider-openai";
 import type { DesktopPreviewWindow } from "./desktop-preview.ts";
 import { desktopStatusEvidence, desktopTelemetry } from "./desktop-telemetry.ts";
@@ -128,7 +128,6 @@ function fakeMac() {
   return { mac, native };
 }
 
-const unreachable = () => Promise.reject(new OperatorUnavailableError("unreachable"));
 const authenticate: OperatorRuntimeOptions["authenticate"] = () => ({
   kind: "admin",
   ownedDesktop: true,
@@ -163,14 +162,8 @@ async function call({ on = true } = {}) {
   });
   const operators = new OperatorDrivers(
     {
-      create: unreachable,
-      bind: unreachable,
-      probe: unreachable,
       deleteTarget: async (target) => ({ kind: "verified-absent", target }),
-      discard: async () => {},
-      settleWhenIdle() {},
       catalog: async () => ({ providers: [] }),
-      availability: () => ({ status: "unavailable", reason: "unreachable" }),
     },
     {
       manager,

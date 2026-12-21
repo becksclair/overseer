@@ -360,14 +360,14 @@ export type GenerationDriver = (
   threadGeneration: number,
 ) => OperatorDriver | undefined;
 
-/**
- * Routes each generation to the driver it was pinned to when it was created; threads that belong
- * to no session generation, such as the background lane, run on T3. Once bound, a target's project
- * says which driver it is on. Brain is the default for new generations and Reset, and it sends
- * nothing unless the daemon was given a brain credential.
- */
+/** Only operational integrations and explicit deletion of historical targets can reach T3. */
+type Integrations = Pick<
+  OperatorManagerContract,
+  "close" | "deleteTarget" | "catalog" | "launchProblemReport" | "reportDefaultModel"
+>;
+
 export class OperatorDrivers implements OperatorManagerContract {
-  readonly #t3: OperatorManagerContract;
+  readonly #t3: Integrations;
   readonly #brain: BrainOperatorManager;
   readonly #brainModel: string;
   readonly #brainProvider: string;
@@ -375,7 +375,7 @@ export class OperatorDrivers implements OperatorManagerContract {
   readonly #generationDriver: GenerationDriver;
 
   constructor(
-    t3: OperatorManagerContract,
+    t3: Integrations,
     brain: BrainDriver,
     generationDriver: GenerationDriver,
     private readonly boundProvider?: (sessionId: string, generation: number) => string | undefined,
@@ -402,21 +402,21 @@ export class OperatorDrivers implements OperatorManagerContract {
     options?: { trustTier?: TrustTier },
   ): Promise<OperatorContract> {
     if (this.#generationDriver(voiceSessionId, threadGeneration) !== "brain") {
-      if (options?.trustTier === "external_phone") {
-        return Promise.reject(
-          new OperatorBackendError("external_phone sessions require the Brain operator"),
-        );
-      }
-      return this.#t3.create(voiceSessionId, threadGeneration, model, runtimeMode, options);
+      return Promise.reject(
+        new OperatorBackendError("No active Brain generation for this session"),
+      );
     }
+    const brainModel = this.brainSelection(model);
+    return this.#brain.create(voiceSessionId, threadGeneration, brainModel, runtimeMode, options);
+  }
+
+  brainSelection(model: OperatorModelSelection): OperatorModelSelection {
     const effort = this.#resolveBrainEffort(model.options);
-    const brainModel: OperatorModelSelection = {
+    return {
       instanceId: this.#brainProvider,
       model: this.#brainModel,
       options: effort !== undefined ? [{ id: "reasoningEffort", value: effort }] : [],
     };
-    // Without a credential the thread still opens; each prompt is then rejected as unavailable.
-    return this.#brain.create(voiceSessionId, threadGeneration, brainModel, runtimeMode, options);
   }
 
   #resolveBrainEffort(options: OperatorModelSelection["options"]): string | undefined {
@@ -430,30 +430,28 @@ export class OperatorDrivers implements OperatorManagerContract {
   }
 
   bind(target: OperatorTarget): Promise<OperatorContract> {
-    return this.#for(target).bind(target);
+    if (driverOf(target) !== "brain")
+      return Promise.reject(new OperatorBackendError("Historical T3 threads cannot resume"));
+    return this.#brain.bind(target);
   }
 
   deleteTarget(target: OperatorTarget): Promise<OperatorDeletionResult> {
-    return this.#for(target).deleteTarget(target);
+    return driverOf(target) === "brain"
+      ? this.#brain.deleteTarget(target)
+      : this.#t3.deleteTarget(target);
   }
 
   discard(operator: OperatorContract): Promise<void> {
-    return this.#for(operator.target).discard(operator);
+    return this.#brain.discard(operator);
   }
 
   settleWhenIdle(target: OperatorTarget): void {
-    this.#for(target).settleWhenIdle(target);
+    this.#brain.settleWhenIdle(target);
   }
 
-  /** Settings choose T3 models; the brain's model comes from the daemon's environment. */
+  /** The report picker lists models in the coding project. */
   catalog(search?: string): Promise<OperatorCatalog> {
     return this.#t3.catalog(search);
-  }
-
-  threadModel(threadId: string, choice?: OperatorModelChoice): Promise<OperatorModelChoice> {
-    if (!this.#t3.threadModel)
-      return Promise.reject(new OperatorBackendError("No configurable operator thread"));
-    return this.#t3.threadModel(threadId, choice);
   }
 
   reportDefaultModel(): Promise<OperatorModelChoice> {
@@ -468,46 +466,28 @@ export class OperatorDrivers implements OperatorManagerContract {
     return this.#t3.launchProblemReport(input);
   }
 
-  /** Available while either driver is, so brain work is not held for T3. */
   availability(): OperatorAvailability {
-    return this.#aggregate(this.#t3.availability?.() ?? { status: "available" });
+    return this.#brain.availability();
   }
 
-  availabilitySnapshot(): OperatorAvailability | undefined {
-    const t3 = this.#t3.availabilitySnapshot?.();
-    return t3 && this.#aggregate(t3);
+  availabilitySnapshot(): OperatorAvailability {
+    return this.availability();
   }
 
-  #aggregate(t3: OperatorAvailability): OperatorAvailability {
-    if (t3.status === "available") return t3;
-    const brain = this.#brain.availability();
-    return brain.status === "available" ? brain : t3;
-  }
-
-  /** A held request can only run on the driver that would create its thread. */
   async probeGeneration(voiceSessionId: string, threadGeneration: number): Promise<void> {
-    if (this.#generationDriver(voiceSessionId, threadGeneration) === "brain")
-      return this.#brain.probe(
-        undefined,
-        this.boundProvider?.(voiceSessionId, threadGeneration) ?? this.#brainProvider,
-      );
-    await this.#t3.probe?.();
+    if (this.#generationDriver(voiceSessionId, threadGeneration) !== "brain")
+      throw new OperatorBackendError("No active Brain generation for this session");
+    await this.#brain.probe(
+      undefined,
+      this.boundProvider?.(voiceSessionId, threadGeneration) ?? this.#brainProvider,
+    );
   }
 
   async probe(): Promise<void> {
-    try {
-      await this.#t3.probe?.();
-    } catch (error) {
-      // T3 is down; queued work may still be for the brain.
-      await this.#brain.probe(undefined, this.#brainProvider).catch(() => Promise.reject(error));
-    }
+    await this.#brain.probe(undefined, this.#brainProvider);
   }
 
   async close(): Promise<void> {
     await Promise.all([this.#t3.close?.(), this.#brain.close()]);
-  }
-
-  #for(target: Pick<OperatorTarget, "projectId">): OperatorManagerContract {
-    return driverOf(target) === "brain" ? this.#brain : this.#t3;
   }
 }
