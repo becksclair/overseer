@@ -63,7 +63,7 @@ test("/v1/usage, /v1/sessions/:id/usage, and session-scoped CallCostUpdated WS b
       logicalCallId: "call-a",
       providerSessionId: "live-1",
       activeSeconds: 120,
-      pausedSeconds: 60,
+      pausedSeconds: 24,
       firstSeenAt: "2026-12-10T10:00:00.000Z",
       updatedAt: "2026-12-10T10:03:00.000Z",
     });
@@ -96,6 +96,7 @@ test("/v1/usage, /v1/sessions/:id/usage, and session-scoped CallCostUpdated WS b
     const monthly = monthlyUsageRollupSchema.parse(await monthlyRes.json());
     expect(monthly.month).toBe("2026-12");
     expect(monthly.voiceCostUsd).toBe(0.12);
+    expect(monthly.voicePausedSeconds).toBe(60);
     expect(monthly.surfaces.brain.compactionCostUsd).toBe(0.02175);
     expect(monthly.totalCostUsd).toBe(0.19575);
 

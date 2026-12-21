@@ -326,7 +326,7 @@ describe("Control daemon Instant Connect wiring", () => {
         ledger.usage.upsertVoiceUsage({
           voiceSessionId: sessionId,
           providerSessionId: "warm_leg",
-          pausedSeconds: 30,
+          pausedSeconds: 12,
         });
       expect(await (await end()).json()).toMatchObject({
         closed: true,

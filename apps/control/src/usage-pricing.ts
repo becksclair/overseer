@@ -5,7 +5,7 @@ import {
   FIREWORKS_1017_SERVED_MODEL,
 } from "@overseer/operator-contract";
 
-export const PRICING_VERSION = "2026-12-v4";
+export const PRICING_VERSION = "2026-12-v5";
 
 export const CONTEXT_TIER_272K = 272_000;
 
@@ -687,6 +687,15 @@ function resolveVoicePrice(provider: string, model: string): VoicePriceEntry {
   });
 }
 
+// GPT-Live reports standby in active-rate billable seconds (6 per 15 seconds paused).
+// Only expand the counter when estimating elapsed time.
+export function estimatedStandbySeconds(provider: string, model: string, pausedSeconds: number) {
+  const entry = resolveVoicePrice(provider, model);
+  return entry.standbyPerMinuteUsd > 0
+    ? pausedSeconds * (entry.activePerMinuteUsd / entry.standbyPerMinuteUsd)
+    : pausedSeconds;
+}
+
 export function priceVoiceUsage(input: {
   provider?: string;
   model?: string;
@@ -708,15 +717,14 @@ export function priceVoiceUsage(input: {
       ? Math.max(0, input.videoActiveSeconds)
       : 0;
 
-  const activeCostUsd = roundUsd((activeSeconds * entry.activePerMinuteUsd) / 60);
-  const standbyCostUsd = roundUsd((pausedSeconds * entry.standbyPerMinuteUsd) / 60);
-  const videoCostUsd = roundUsd((videoActiveSeconds * (entry.videoPerMinuteUsd ?? 0)) / 60);
+  const audioUsd = ((activeSeconds + pausedSeconds) * entry.activePerMinuteUsd) / 60;
+  const videoUsd = (videoActiveSeconds * (entry.videoPerMinuteUsd ?? 0)) / 60;
 
   return {
-    costUsd: roundUsd(activeCostUsd + standbyCostUsd + videoCostUsd),
-    activeCostUsd,
-    standbyCostUsd,
-    videoCostUsd,
+    costUsd: roundUsd(audioUsd + videoUsd),
+    activeCostUsd: roundUsd((activeSeconds * entry.activePerMinuteUsd) / 60),
+    standbyCostUsd: roundUsd((pausedSeconds * entry.activePerMinuteUsd) / 60),
+    videoCostUsd: roundUsd(videoUsd),
     pricingVersion: entry.version,
   };
 }

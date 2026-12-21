@@ -22,22 +22,23 @@ function withStore() {
 
 test("prices gpt-live-1.2 voice audio, video surcharge, and standby minutes", () => {
   // Default voice model is gpt-live-1.2: $0.05/min active, $0.02/min standby, +$0.02/min active video.
-  const priced = priceVoiceUsage({ activeSeconds: 60, pausedSeconds: 60 });
+  const priced = priceVoiceUsage({ activeSeconds: 60, pausedSeconds: 24 });
   expect(priced.activeCostUsd).toBe(0.05);
   expect(priced.standbyCostUsd).toBe(0.02);
   expect(priced.videoCostUsd).toBe(0);
+  expect(priceVoiceUsage({ activeSeconds: 1, pausedSeconds: 1 }).costUsd).toBe(0.00166667);
   expect(priced.costUsd).toBe(0.07);
   expect(priced.pricingVersion).toBe(PRICING_VERSION);
 
   // Per-second precision without floating-point noise.
-  expect(priceVoiceUsage({ activeSeconds: 30, pausedSeconds: 15 }).costUsd).toBe(0.03);
+  expect(priceVoiceUsage({ activeSeconds: 30, pausedSeconds: 6 }).costUsd).toBe(0.03);
 
   // Active video adds $0.02/min on top of active audio ($0.05 + $0.02 = $0.07/min combined).
   const video = priceVoiceUsage({
     provider: "openai",
     model: "gpt-live-1.2",
     activeSeconds: 60,
-    pausedSeconds: 60,
+    pausedSeconds: 24,
     videoActiveSeconds: 60,
   });
   expect(video.activeCostUsd).toBe(0.05);
@@ -58,7 +59,7 @@ test("prices gpt-live-1.2 voice audio, video surcharge, and standby minutes", ()
   const standbyOnly = priceVoiceUsage({
     model: "gpt-live-1.2",
     activeSeconds: 0,
-    pausedSeconds: 60,
+    pausedSeconds: 24,
     videoActiveSeconds: 0,
   });
   expect(standbyOnly.costUsd).toBe(0.02);
@@ -69,7 +70,7 @@ test("prices gpt-live-1.2 voice audio, video surcharge, and standby minutes", ()
     priceVoiceUsage({
       model: "gpt-live-1.2",
       activeSeconds: 30,
-      pausedSeconds: 15,
+      pausedSeconds: 6,
       videoActiveSeconds: 30,
     }).costUsd,
   ).toBe(0.04);
@@ -80,13 +81,43 @@ test("keeps historical gpt-live-1.1 active/standby pricing and ignores video sur
     provider: "openai",
     model: "gpt-live-1.1",
     activeSeconds: 60,
-    pausedSeconds: 60,
+    pausedSeconds: 24,
     videoActiveSeconds: 60,
   });
   expect(legacy.activeCostUsd).toBe(0.05);
   expect(legacy.standbyCostUsd).toBe(0.02);
   expect(legacy.videoCostUsd).toBe(0);
   expect(legacy.costUsd).toBe(0.07);
+});
+
+test("GPT-Live standby is already weighted in cumulative usage and expands only for display", () => {
+  using ctx = withStore();
+  const leg = {
+    voiceSessionId: "standby",
+    providerSessionId: "live",
+    firstSeenAt: "2026-12-10T10:00:00.000Z",
+  };
+  ctx.store.upsertVoiceUsage({ ...leg, seconds: 830 });
+  const tick = { ...leg, seconds: 830, activeSeconds: 791, pausedSeconds: 39 };
+  const record = ctx.store.upsertVoiceUsage(tick);
+  expect(record.pausedSeconds).toBe(39);
+  expect(record.costUsd).toBe(0.69166667);
+  ctx.store.upsertVoiceUsage(tick);
+  const call = ctx.store.callRollup(leg.voiceSessionId);
+  expect(call.voice).toMatchObject({
+    activeSeconds: 791,
+    pausedSeconds: 97.5,
+    totalSeconds: 888.5,
+    costUsd: record.costUsd,
+  });
+  expect(call.costBasis.missing).toBe(0);
+  expect(ctx.store.monthlyRollup("2026-12").voicePausedSeconds).toBe(97.5);
+  const later = ctx.store.upsertVoiceUsage({ ...leg, seconds: 845 });
+  expect(later.costUsd).toBe(0.70416667);
+  expect(later.activeSeconds).toBe(791);
+  expect(later.pausedSeconds).toBe(39);
+  ctx.store.upsertVoiceUsage({ ...tick, reportedCostUsd: 0.68 });
+  expect(ctx.store.upsertVoiceUsage(tick).costUsd).toBe(0.68);
 });
 
 test("tracks cumulative voice ticks with MAX and sums replacement engine sessions", () => {
@@ -109,14 +140,14 @@ test("tracks cumulative voice ticks with MAX and sums replacement engine session
   const second = ctx.store.upsertVoiceUsage({
     voiceSessionId: sessionId,
     providerSessionId: "realtime-engine-1",
-    seconds: 60,
+    seconds: 70,
     activeSeconds: 60,
     pausedSeconds: 10,
     updatedAt: "2026-12-10T10:01:00.000Z",
   });
   expect(second.activeSeconds).toBe(60);
   expect(second.pausedSeconds).toBe(10);
-  expect(second.costUsd).toBe(0.05333333);
+  expect(second.costUsd).toBe(0.05833333);
   expect(second.firstSeenAt).toBe("2026-12-10T10:00:00.000Z");
 
   // Out-of-order lower tick is ignored.
@@ -130,7 +161,7 @@ test("tracks cumulative voice ticks with MAX and sums replacement engine session
   });
   expect(stale.activeSeconds).toBe(60);
   expect(stale.pausedSeconds).toBe(10);
-  expect(stale.costUsd).toBe(0.05333333);
+  expect(stale.costUsd).toBe(0.05833333);
   expect(stale.updatedAt).toBe("2026-12-10T10:01:00.000Z");
 
   // Replacement engine with a new providerSessionId sums cleanly with the prior engine.
@@ -147,12 +178,12 @@ test("tracks cumulative voice ticks with MAX and sums replacement engine session
   const rollup = ctx.store.callRollup(sessionId);
   expect(rollup.voice.providerSessionCount).toBe(2);
   expect(rollup.voice.activeSeconds).toBe(120);
-  expect(rollup.voice.pausedSeconds).toBe(10);
+  expect(rollup.voice.pausedSeconds).toBe(25);
   expect(rollup.voice.videoActiveSeconds).toBe(0);
-  expect(rollup.voice.totalSeconds).toBe(120);
-  expect(rollup.voiceCostUsd).toBe(0.10333333);
+  expect(rollup.voice.totalSeconds).toBe(145);
+  expect(rollup.voiceCostUsd).toBe(0.10833333);
   expect(rollup.bySurface.voice.calls).toBe(2);
-  expect(rollup.bySurface.voice.costUsd).toBe(0.10333333);
+  expect(rollup.bySurface.voice.costUsd).toBe(0.10833333);
 });
 
 test("prices Fireworks DeepSeek V4.1 Flash cached vs uncached input and output accurately", () => {
@@ -319,7 +350,7 @@ test("callRollup combines voice, main brain, subagents, and compaction", () => {
     voiceSessionId: sessionId,
     providerSessionId: "engine-1",
     activeSeconds: 120,
-    pausedSeconds: 30,
+    pausedSeconds: 12,
     firstSeenAt: "2026-12-13T09:00:00.000Z",
     updatedAt: "2026-12-13T09:02:00.000Z",
   });
@@ -403,7 +434,7 @@ test("monthlyRollup isolates month boundaries, rolls up surfaces, and survives s
     voiceSessionId: "voice-dec",
     providerSessionId: "engine-1",
     activeSeconds: 60,
-    pausedSeconds: 60,
+    pausedSeconds: 24,
     firstSeenAt: "2026-12-01T00:00:00.000Z",
     updatedAt: "2026-12-01T00:01:00.000Z",
   });
@@ -642,7 +673,7 @@ test("prices seconds-only voice ticks as active seconds and resolves Brain threa
     pausedSeconds: 40,
   });
   expect(corrected.activeSeconds).toBe(30);
-  expect(corrected.costUsd).toBe(0.03833333);
+  expect(corrected.costUsd).toBe(0.05833333);
   ctx.store.upsertVoiceUsage({ ...leg, seconds: 60 });
   expect(ctx.store.callRollup(leg.voiceSessionId).voice.activeSeconds).toBe(30);
 
@@ -975,10 +1006,10 @@ test("logical calls isolate reused conversations, retain each leg's UTC month an
   const final = reopened.callRollup(voiceSessionId, "a");
   expect(final.voice.providerSessionCount).toBe(2);
   expect(final.bySurface.brain.calls).toBe(2);
-  expect(final.totalCostUsd).toBe(0.0065);
+  expect(final.totalCostUsd).toBe(0.007);
   expect(final.costBasis).toEqual({ estimated: 2, reported: 2, missing: 0 });
   expect(reopened.monthlyRollup("2026-12").totalCostUsd).toBe(0.00166667);
-  expect(reopened.monthlyRollup("2027-01").totalCostUsd).toBe(2.05483333);
+  expect(reopened.monthlyRollup("2027-01").totalCostUsd).toBe(2.05533333);
 });
 
 test("schema 68 upgrade preserves legacy attribution, then reconciles explicit call fees across restarts", () => {

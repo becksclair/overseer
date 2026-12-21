@@ -370,7 +370,7 @@ const inspectSubagentsTool = {
 const inspectUsageCostTool = {
   name: "inspect_usage_cost",
   description:
-    "Read the exact current-call and monthly usage and cost ledger breakdown (voice active/standby seconds, API LLM spend, cached/subscription tokens, compaction cost, and per-model totals).",
+    "Read the current-call and monthly usage and cost ledger breakdown (active voice seconds, estimated elapsed standby seconds, API LLM spend, cached/subscription tokens, compaction cost, and per-model totals).",
   inputSchema: usageCostArgs,
   validateRawArguments: true as const,
 };
@@ -2177,10 +2177,7 @@ export function createAnalysisToolBinding(deps: AnalysisToolDeps): OperatorToolB
         return {
           sessionId: deps.sessionId,
           available: true,
-          callDurationFormatted: formatAnalysisDuration(
-            callRollup.voice.activeSeconds,
-            deps.locale,
-          ),
+          callDurationFormatted: formatAnalysisDuration(callRollup.voice.totalSeconds, deps.locale),
           callCostFormatted: formatAnalysisCost(callRollup.totalCostUsd, deps.locale),
           monthlyCostFormatted: formatAnalysisCost(monthlyRollup.totalCostUsd, deps.locale),
           call: callRollup,

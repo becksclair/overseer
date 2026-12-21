@@ -8510,7 +8510,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         cachedInputTokens: callRollup.cachedInputTokens,
         subscriptionTokens: callRollup.subscriptionTokens,
         callCostFormatted: formatAnalysisCost(callRollup.totalCostUsd, locale),
-        callDurationFormatted: formatAnalysisDuration(callRollup.voice.activeSeconds, locale),
+        callDurationFormatted: formatAnalysisDuration(callRollup.voice.totalSeconds, locale),
       },
       availableReplayTools,
       boundSessionTools,
