@@ -140,19 +140,21 @@ export class HindsightIntegration {
   async capture(scope: HindsightScope, read: ReadHindsightCapture, isCurrent: () => boolean) {
     const source = { ...scope };
     const collective = this.memory instanceof CollectiveMemory;
-    const current = () =>
-      !this.#closing && (!collective || this.captureEnabled) && isCurrent() === true;
+    const current = () => this.captureEnabled && isCurrent() === true;
     while (current()) {
       let after = this.receipts.cursor(source);
       const page = read(source, after, 32);
       if (page.length === 0) return;
 
-      for (const { sequence, capture } of page) {
-        if (!current()) return;
-        if (!Number.isSafeInteger(sequence) || sequence <= after)
+      let previous = after;
+      for (const [index, { sequence, capture }] of page.entries()) {
+        if (!Number.isSafeInteger(sequence) || sequence <= previous)
           throw new Error("Hindsight capture feed is out of sequence");
+        previous = sequence;
 
         const content = capture?.text.trim() ? capture.text : undefined;
+        if (!content && index + 1 < page.length) continue;
+        if (!current()) return;
         const request = content
           ? hindsightRetainRequest(
               source,
@@ -306,12 +308,13 @@ export class HindsightIntegration {
   ): Promise<readonly HindsightBackgroundItem[]> {
     const trimmed = query.trim();
     if (this.#closing || !trimmed || options.signal?.aborted) return [];
-    const limit = Math.max(1, Math.min(20, options.limit ?? 10));
+    const limit = Math.max(1, Math.min(20, Math.trunc(options.limit ?? 10)));
     try {
       const reply = await this.memory.recall(
         { query: trimmed.slice(0, 2_000) },
         () => !this.#closing && !options.signal?.aborted,
         options.signal,
+        limit,
       );
       if (this.#closing || options.signal?.aborted || !reply || !Array.isArray(reply.results))
         return [];
@@ -391,10 +394,11 @@ export class HindsightIntegration {
         (error: unknown) => {
           if (error instanceof HindsightMemoryError) {
             if (error.code === "unavailable") return "unavailable";
-            if (!reserved && error.code === "configuration") {
-              // An invalid identity is not a transient outage. Re-enable at a new boundary.
+            if (error.code === "configuration") {
+              // A revoked grant or bank mismatch stops subsequent dispatches.
+              // A write already dispatched must never be replayed.
               this.receipts.disableCapture(request.destination);
-              throw error;
+              if (!reserved) throw error;
             }
           }
           return "retain-unconfirmed";

@@ -25,6 +25,7 @@ type Cursor = {
   snapshot: Snapshot;
   index: number;
   offset: number;
+  reading?: boolean;
 };
 type Fragment = Claim & { result: number; offset: number; more: boolean };
 export type RecallPage = {
@@ -93,14 +94,21 @@ export class RecallPages {
     let offset = 0;
     if (continuation) {
       const cursor = this.#pending.get(continuation);
-      if (!cursor || cursor.query !== query) return;
-      if (
-        this.memory instanceof CollectiveMemory &&
-        (await this.memory.verifyContinuation(signal)) !== cursor.snapshot.privateOnly
-      )
-        return;
-      // Another call can consume this cursor while the grant check is in flight.
-      if (!current() || !this.#pending.delete(continuation)) return;
+      if (!cursor || cursor.reading || cursor.query !== query) return;
+      // Only a local page needs a separate revocation check. Reject duplicate
+      // consumers before that request and let callers retry an interrupted read.
+      cursor.reading = true;
+      try {
+        if (
+          this.memory instanceof CollectiveMemory &&
+          (await this.memory.verifyContinuation(signal)) !== cursor.snapshot.privateOnly
+        )
+          return;
+        if (!current()) return;
+        this.#pending.delete(continuation);
+      } finally {
+        cursor.reading = false;
+      }
       ({ snapshot, index, offset } = cursor);
     } else {
       snapshot = await this.memory.recall({ query }, current, signal);
