@@ -212,8 +212,8 @@ export function createCaptionPresenter(show: (label: string | undefined) => void
       show(next);
     };
     if (!sameTask || !sameSurface || !visible || !next || visible === "Thinking") return commit();
-    if (next === visible) return;
-    const delay = Math.max(next === "Thinking" ? 350 : 0, 600 - (performance.now() - changed));
+    if (next === visible || next === "Thinking") return;
+    const delay = 600 - (performance.now() - changed);
     if (delay > 0) timer = setTimeout(commit, delay);
     else commit();
   };

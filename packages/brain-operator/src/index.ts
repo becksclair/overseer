@@ -1259,7 +1259,7 @@ class BrainOperator implements OperatorContract {
   readonly #sources = new Set<string>();
   #standingInstructions: OperatorDispatchContext["standingInstructions"];
   #transcript: Batch["transcript"];
-  #pendingReview?: { text: string; itemId: string; review: string };
+  readonly #pendingReviews = new Map<string, { text: string; review: string }>();
   #batched = false;
   /**
    * Once a private prompt or connector result enters context, every later answer in this
@@ -1366,17 +1366,24 @@ class BrainOperator implements OperatorContract {
         return { context: { ...turn.context, tools: syncedTools } };
       },
       prepareRequest: async ({ context }, signal) => {
-        const pending = this.#pendingReview;
-        this.#pendingReview = undefined;
-        const last = context.messages.at(-1);
-        if (
-          pending &&
-          last?.role === "toolResult" &&
-          last.toolCallId === pending.itemId &&
-          !last.isError &&
-          !signal?.aborted
-        ) {
-          this.#emit({ kind: "progress", ...this.#ids(), ...pending });
+        if (this.#pendingReviews.size) {
+          if (!signal?.aborted) {
+            for (let i = context.messages.length - 1; i >= 0; i--) {
+              const result = context.messages[i]!;
+              if (result.role !== "toolResult") break;
+              const pending = this.#pendingReviews.get(result.toolCallId);
+              if (!result.isError && pending) {
+                this.#emit({
+                  kind: "progress",
+                  ...this.#ids(),
+                  itemId: result.toolCallId,
+                  ...pending,
+                });
+                break;
+              }
+            }
+          }
+          this.#pendingReviews.clear();
         }
         const override = this.#applyTurnSkillOverride();
         if (this.#observation) {
@@ -1772,7 +1779,7 @@ class BrainOperator implements OperatorContract {
                 usageSurfaceForThread(this.target.threadId) === "brain",
               promptText,
               (text, itemId, activity, review) => {
-                if (review) this.#pendingReview = { text, itemId, review };
+                if (review) this.#pendingReviews.set(itemId, { text, review });
                 this.#emit({
                   kind: "progress",
                   ...this.#ids(),
@@ -1912,7 +1919,7 @@ class BrainOperator implements OperatorContract {
     this.#standingInstructions = standingInstructions;
     this.#transcript = transcript;
     this.#batched = false;
-    this.#pendingReview = undefined;
+    this.#pendingReviews.clear();
     this.#turns = 0;
     this.#turnLimitReached = false;
     this.#turnLimitWarned = false;
@@ -3254,15 +3261,23 @@ function echoesInput(words: string, value: unknown): boolean {
   );
 }
 
-function splitActivity(args: unknown, ownerWords: string, publicField?: string) {
+function publicLookupSubject(request: string): string | undefined {
+  const match =
+    /^(?:(?:what(?:['’]s| is)|check|find|look up) (?:the )?weather (?:in|for)|(?:check|read|find|look up) (?:the )?menu (?:at|for|from)) ([\p{L}\p{M}]+(?:[ ’'-][\p{L}\p{M}]+)*)[?.!]?$/iu.exec(
+      request.trim(),
+    );
+  return match?.[1] && captionWords(match[1]);
+}
+
+function splitActivity(args: unknown, publicSubject?: string, publicField?: string) {
   if (!isRecord(args)) return { args };
   const { overseer_activity, overseer_review, ...input } = args;
   const subject = publicField && input[publicField];
   const allowSubject =
-    publicField &&
+    publicSubject &&
     typeof subject === "string" &&
     /^[\p{L}\p{M}]+(?:[ ’'-][\p{L}\p{M}]+)*$/u.test(subject) &&
-    ownerWords.includes(" " + captionWords(subject) + " ");
+    captionWords(subject) === publicSubject;
   const protectedInputs = allowSubject
     ? Object.entries(input)
         .filter(([key]) => key !== publicField)
@@ -3294,7 +3309,7 @@ function agentTools(
   computerRoute?: OperatorDeps["computerRoute"],
   compactAtTokens: number = DEFAULT_COMPACTION_CONFIG.compactAtTokens,
 ) {
-  const ownerWords = allowCaptions ? " " + captionWords(request) + " " : "";
+  const publicSubject = allowCaptions ? publicLookupSubject(request) : undefined;
   const desktop = binding.desktop;
   const names = binding.tools.map((tool) => tool.name);
   const look = names.includes(OBSERVE);
@@ -3352,7 +3367,7 @@ function agentTools(
       isRecord(properties) &&
       !Object.hasOwn(properties, "overseer_activity") &&
       !Object.hasOwn(properties, "overseer_review");
-    const split = (args: unknown) => splitActivity(args, ownerWords, tool.publicSubjectField);
+    const split = (args: unknown) => splitActivity(args, publicSubject, tool.publicSubjectField);
     if (captions) {
       parameters.properties = {
         ...properties,

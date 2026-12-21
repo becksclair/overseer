@@ -48,7 +48,7 @@ export function startCodexSseFixture() {
   let held: string | undefined;
   let signed = false;
   let answerWith: ((lastUserText: string) => string | undefined) | undefined;
-  const toolCalls = new Map<string, string>();
+  const toolCalls = new Map<string, { name: string; args: string }[]>();
   const started: Array<() => void> = [];
   const refreshes: Array<{ grantType: string | null; refreshToken: string | null }> = [];
 
@@ -122,13 +122,15 @@ export function startCodexSseFixture() {
       const id = `${++responses}`;
       // Pi ends the input with its reasoning settings; the turn is the item before them.
       const last = input.findLast((i) => i.type !== "configuration_update");
-      const call = /^call:(\S+) (.*)$/s.exec(toolCalls.get(lastUserText) ?? lastUserText);
+      const call = /^call:(\S+) (.*)$/s.exec(lastUserText);
+      const calls =
+        toolCalls.get(lastUserText) ?? (call ? [{ name: call[1]!, args: call[2]! }] : []);
       // "(no reply)" ends the response without any output text.
       const events =
         last?.type === "function_call_output"
           ? script(id, `Echo: ${outputText(last)}`)
-          : call && last?.role === "user"
-            ? callScript(id, call[1]!, call[2]!)
+          : calls.length && last?.role === "user"
+            ? callScript(id, calls)
             : script(
                 id,
                 answerWith?.(lastUserText) ??
@@ -199,7 +201,13 @@ export function startCodexSseFixture() {
     },
     /** Request a tool for an exact, application-defined prompt without changing the recorded input. */
     callToolFor(prompt: string, name: string, args: Record<string, unknown> = {}) {
-      toolCalls.set(prompt, `call:${name} ${JSON.stringify(args)}`);
+      toolCalls.set(prompt, [{ name, args: JSON.stringify(args) }]);
+    },
+    callToolsFor(prompt: string, calls: { name: string; args: Record<string, unknown> }[]) {
+      toolCalls.set(
+        prompt,
+        calls.map(({ name, args }) => ({ name, args: JSON.stringify(args) })),
+      );
     },
     /** Answers every request with `status` and `body`, as a provider error would. */
     fail(status: number, body: string) {
@@ -261,14 +269,19 @@ function outputText(item: Item): string {
   return output.map((c: Item) => (typeof c.text === "string" ? c.text : "")).join("");
 }
 
-function callScript(id: string, name: string, args: string): Item[] {
-  const item = { type: "function_call", id: `fc_${id}`, call_id: `call_${id}`, name };
+function callScript(id: string, calls: { name: string; args: string }[]): Item[] {
   return [
     { type: "response.created", response: { id: `resp_${id}` } },
-    { type: "response.output_item.added", output_index: 0, item: { ...item, arguments: "" } },
-    { type: "response.function_call_arguments.delta", output_index: 0, delta: args },
-    { type: "response.function_call_arguments.done", output_index: 0, arguments: args },
-    { type: "response.output_item.done", output_index: 0, item: { ...item, arguments: args } },
+    ...calls.flatMap(({ name, args }, output_index) => {
+      const suffix = output_index ? `${id}_${output_index}` : id;
+      const item = { type: "function_call", id: `fc_${suffix}`, call_id: `call_${suffix}`, name };
+      return [
+        { type: "response.output_item.added", output_index, item: { ...item, arguments: "" } },
+        { type: "response.function_call_arguments.delta", output_index, delta: args },
+        { type: "response.function_call_arguments.done", output_index, arguments: args },
+        { type: "response.output_item.done", output_index, item: { ...item, arguments: args } },
+      ];
+    }),
     {
       type: "response.completed",
       response: {

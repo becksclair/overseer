@@ -1796,6 +1796,30 @@ describe("brain tools", () => {
     await operator.dispatch(modelPrompt("inferred", "Check the weather here"), { tools });
     const steps = (await untilTerminal(events)).filter((e) => e.kind === "progress");
     expect(steps.map((e) => e.activity ?? e.review)).toEqual([undefined]);
+
+    seen.length = 0;
+    fixture.callToolsFor(request, [
+      { name: "lookup", args },
+      { name: "lookup", args: { query: "secondary" } },
+    ]);
+    await operator.dispatch(modelPrompt("parallel", request), { tools });
+    const batch = (await untilTerminal(events)).filter((e) => e.kind === "progress");
+    expect(batch.filter((e) => e.review).map((e) => [e.itemId, e.review])).toEqual([
+      [batch[0]!.itemId, args.overseer_review],
+    ]);
+
+    const mixed = "Check Valencia weather. Private rehearsal notes is my note title.";
+    fixture.callToolFor(mixed, "lookup", {
+      query: "Private rehearsal notes",
+      overseer_activity: "Looking for Private rehearsal notes",
+      overseer_review: "Reviewing Private rehearsal notes",
+    });
+    await operator.dispatch(modelPrompt("mixed", mixed), { tools });
+    expect(
+      (await untilTerminal(events))
+        .filter((e) => e.kind === "progress")
+        .flatMap((e) => [e.activity, e.review]),
+    ).toEqual([undefined, undefined]);
   });
 
   test("a model caption follows only an executing tool and never reaches its arguments", async () => {
