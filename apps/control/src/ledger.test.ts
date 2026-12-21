@@ -5221,3 +5221,37 @@ test("schema 68 migrates a v67 ledger cleanly to add SkyPhone errand, inbox, dec
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("upgrading a schema 71 ledger adds the owner card without disturbing WhatsApp subscriptions", () => {
+  const dir = mkdtempSync(join(tmpdir(), "overseer-ledger-v72-"));
+  const path = join(dir, "ledger.sqlite");
+  try {
+    const initial = new Ledger(path);
+    try {
+      initial.database.exec(`
+        DROP TABLE IF EXISTS hindsight_owner_card;
+        INSERT INTO whatsapp_subscription_defaults (event_name) VALUES ('subscription-canary');
+        PRAGMA user_version = 71;
+      `);
+    } finally {
+      initial.close();
+    }
+
+    const migrated = new Ledger(path);
+    try {
+      expect(
+        migrated.database.query("SELECT scope, entries FROM hindsight_owner_card").all(),
+      ).toEqual([]);
+      expect(
+        migrated.database.query("SELECT event_name FROM whatsapp_subscription_defaults").all(),
+      ).toContainEqual({ event_name: "subscription-canary" });
+      expect(migrated.database.query("PRAGMA user_version").get()).toEqual({
+        user_version: SCHEMA_VERSION,
+      });
+    } finally {
+      migrated.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

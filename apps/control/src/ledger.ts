@@ -1318,6 +1318,17 @@ export class Ledger {
           PRAGMA user_version = 71;
         `);
       });
+    if (version < 72)
+      this.transaction(() => {
+        this.database.exec(`
+          CREATE TABLE IF NOT EXISTS hindsight_owner_card (
+            singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+            scope TEXT NOT NULL,
+            entries TEXT NOT NULL CHECK (json_valid(entries))
+          ) STRICT;
+          PRAGMA user_version = 72;
+        `);
+      });
   }
 
   /** A request held until T3 Code answers waits as `queued`, outside the one-task slot. */
