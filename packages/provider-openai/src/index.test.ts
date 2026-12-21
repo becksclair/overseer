@@ -673,6 +673,12 @@ describe("OpenAiLiveGateway", () => {
           });
         jest.advanceTimersByTime(2000);
         expect(live.sent.filter((event) => event.type === "session.close")).toHaveLength(0);
+        live.push({
+          type: "session.input_transcript.delta",
+          delta: "Yeah, bye.",
+          start_ms: 5100,
+          end_ms: 5600,
+        });
         jest.advanceTimersByTime(2000);
         expect(live.sent.filter((event) => event.type === "session.close")).toHaveLength(
           kind === "watch" ? 1 : 0,
@@ -704,7 +710,13 @@ describe("OpenAiLiveGateway", () => {
       });
       jest.advanceTimersByTime(2400);
       expect(live.sent.some((event) => event.type === "session.close")).toBeFalse();
-      jest.advanceTimersByTime(1000);
+      live.push({
+        type: "session.input_transcript.delta",
+        delta: "Yeah, bye.",
+        start_ms: 12500,
+        end_ms: 13000,
+      });
+      jest.advanceTimersByTime(2000);
       expect(live.sent.filter((event) => event.type === "session.close")).toHaveLength(1);
     } finally {
       live.gateway.closeAll();
@@ -917,19 +929,20 @@ describe("OpenAiLiveGateway", () => {
     },
   );
 
-  test("Decisions hangup verdict emits end_voice_call when camera is on", async () => {
+  test.each([
+    "Night.",
+    "Goodbye!",
+    "Don’t hang up.",
+    "What happens if I hang up?",
+    "I'm super tired, heading off to sleep now, goodnight!",
+  ])("a hangup verdict alone cannot end the call for %s", async (text) => {
     const live = harness({ intent: "hangup" });
     await live.start();
     live.gateway.noteCamera("voice-1", { kind: "on" });
-    live.say("I'm super tired, heading off to sleep now, goodnight!");
+    live.say(text);
     await Bun.sleep(150);
     expect(live.classifiedAllowHangup).toContain(true);
-    expect(live.calls).toContainEqual(
-      expect.objectContaining({
-        voiceSessionId: "voice-1",
-        name: "end_voice_call",
-      }),
-    );
+    expect(live.calls).toHaveLength(0);
     live.gateway.closeCall("voice-1");
   });
 
@@ -3354,7 +3367,7 @@ describe("Decisions judges", () => {
     ).toBe(false);
   });
 
-  test("forwards direct session.function_call end_voice_call to onFunctionCall", async () => {
+  test("an unsolicited end_voice_call cannot bypass caller confirmation", async () => {
     const live = harness();
     const created = await live.start();
     await live.gateway.waitUntilConnected({
@@ -3372,15 +3385,7 @@ describe("Decisions judges", () => {
     });
     await Bun.sleep(10);
 
-    expect(live.calls).toContainEqual(
-      expect.objectContaining({
-        voiceSessionId: "voice-1",
-        providerSessionId: created.providerSessionId,
-        providerCallId: "fc-end-1",
-        name: "end_voice_call",
-        reason: "User said hang up",
-      }),
-    );
+    expect(live.calls).toHaveLength(0);
     live.gateway.closeCall("voice-1");
   });
 

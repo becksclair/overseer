@@ -34,6 +34,7 @@ export {
 import {
   contextSnapshotSchema,
   formatOpenAiLiveVoice,
+  hasHangupCommand,
   isSpokenHangupRequest,
   resolveVoiceLocale,
   SpokenFarewell,
@@ -3351,6 +3352,7 @@ export class OpenAiLiveGateway {
     }
     call.ordinary?.observe(event.error ? "error" : event.type, event.client_event_id);
     if (event.type === "session.input_audio.speech_started") {
+      call.farewell?.speechStarted();
       this.opts.onSceneSpeechStarted?.({
         voiceSessionId: call.voiceSessionId,
         providerSessionId: call.providerSessionId,
@@ -3410,9 +3412,7 @@ export class OpenAiLiveGateway {
       this.delegated(call, event.delegation?.id, event.event_id);
     else if (
       event.type === "session.function_call" &&
-      (event.name === "end_phone_call" ||
-        event.name === "send_dtmf" ||
-        event.name === "end_voice_call")
+      (event.name === "end_phone_call" || event.name === "send_dtmf")
     ) {
       const args =
         typeof event.arguments === "string"
@@ -5196,17 +5196,26 @@ export class OpenAiLiveGateway {
     delegationId: string | undefined,
     folded: string[],
   ) {
+    const judge = async (): Promise<TurnIntent> => {
+      const intent = await this.judge(call, turn, input);
+      if (
+        intent === "hangup" &&
+        !hasHangupCommand(turn.text, { locale: call.locale, assistantName: call.assistantName })
+      )
+        return "none";
+      return intent;
+    };
     const speech = turn.desktopSpeech;
     if (!speech || (call.desktopSpeech !== speech && !speech.judgment))
       return {
-        intent: this.judgedForCamera(call, turn, input, await this.judge(call, turn, input)),
+        intent: this.judgedForCamera(call, turn, input, await judge()),
         delegationId,
       };
     const ids: string[] = [];
     speech.handoff = ids;
     this.noteJudging(call, speech);
     try {
-      const intent = await this.judge(call, turn, input);
+      const intent = await judge();
       speech.judgment?.verdict.resolve(intent);
       delegationId ??= ids.shift();
       folded.push(...ids);

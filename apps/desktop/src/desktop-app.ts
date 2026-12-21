@@ -3550,6 +3550,7 @@ window.overseer.gemini.onEvent((raw) => {
       text?: string;
       reason?: string;
       serverComplete?: boolean;
+      hangupInput?: string;
     };
     if (event.type === "ready") {
       geminiReplyInProgress = false;
@@ -3571,7 +3572,7 @@ window.overseer.gemini.onEvent((raw) => {
     } else if (event.type === "output-resumed") {
       farewell?.resumeOutput();
     } else if (event.type === "output-complete" || event.type === "turn-complete") {
-      if (event.type === "turn-complete") farewell?.completeTurn();
+      if (event.type === "turn-complete") farewell?.completeTurn(event.hangupInput);
       else farewell?.completeOutput();
       geminiReplyInProgress = false;
       if (geminiSources.size === 0) setActivity("listening");
@@ -3613,6 +3614,7 @@ function handleRealtime(raw: string) {
     setActivity("listening");
     drainPendingDesktopOutcomeCommentary();
   }
+  if (event.type === "session.input_audio.speech_started") farewell?.speechStarted();
   if (typeof event.delta === "string" && !analysisMode.getState().active) {
     if (event.type === "session.input_transcript.delta")
       farewell?.hear("user", event.delta, event.start_ms);

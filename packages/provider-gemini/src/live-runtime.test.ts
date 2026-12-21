@@ -197,6 +197,17 @@ describe.skipIf(!geminiEnabled(process.env))("GeminiLiveRuntime", () => {
     ).toThrow("not pending or is mismatched");
     expect(socket.sent).toHaveLength(sentAfterResult);
 
+    testHarness.runtime.transport.sendAudio("caller", {
+      mimeType: "audio/pcm;rate=16000",
+      data: "AQID",
+    });
+    socket.message({
+      serverContent: {
+        inputTranscription: {
+          text: "Alright, I’m heading to bed now, go ahead and drop the call for me",
+        },
+      },
+    });
     socket.message({
       toolCall: {
         functionCalls: [
@@ -208,35 +219,29 @@ describe.skipIf(!geminiEnabled(process.env))("GeminiLiveRuntime", () => {
         ],
       },
     });
-    expect(testHarness.control.at(-1)).toEqual({
-      schemaVersion: 1,
-      type: "gemini.tool.call",
-      logicalCallId: "live-1",
-      generation: 1,
-      providerCallId: "provider-end",
-      name: "end_voice_call",
-      arguments: { reason: "User asked to hang up" },
+    expect(testHarness.runtime.hasPendingToolCalls).toBeFalse();
+    expect(JSON.parse(socket.sent.at(-1)!).toolResponse.functionResponses).toMatchObject([
+      { id: "provider-end", name: "end_voice_call", response: { status: "deferred" } },
+    ]);
+  });
+
+  test("a model tool call cannot turn a farewell into a hangup", async () => {
+    const { runtime, sockets, control } = harness();
+    const connecting = runtime.connect();
+    const socket = sockets[0]!;
+    socket.open();
+    socket.message({ setupComplete: {} });
+    await connecting;
+    runtime.transport.sendAudio("caller", { mimeType: "audio/pcm;rate=16000", data: "AQID" });
+    socket.message({ serverContent: { inputTranscription: { text: "Night." } } });
+    socket.message({
+      toolCall: { functionCalls: [{ id: "early", name: "end_voice_call", args: {} }] },
     });
-    testHarness.runtime.acceptControlMessage({
-      schemaVersion: 1,
-      type: "gemini.tool.result",
-      logicalCallId: "live-1",
-      generation: 1,
-      providerCallId: "provider-end",
-      name: "end_voice_call",
-      result: { status: "ending" },
-    });
-    expect(JSON.parse(socket.sent.at(-1)!)).toEqual({
-      toolResponse: {
-        functionResponses: [
-          {
-            id: "provider-end",
-            name: "end_voice_call",
-            response: { status: "ending" },
-          },
-        ],
-      },
-    });
+    expect(control.some((message) => message.type === "gemini.tool.call")).toBeFalse();
+    expect(JSON.parse(socket.sent.at(-1)!).toolResponse.functionResponses[0].response.status).toBe(
+      "deferred",
+    );
+    runtime.close();
   });
 
   test("increments generation only across a safe provider resumption", async () => {
