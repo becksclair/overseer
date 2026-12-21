@@ -1,6 +1,7 @@
 """Offline checks for authorized target selection, UI input and signed updates."""
 
 import os
+import subprocess
 import unittest
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
@@ -71,6 +72,38 @@ class Targets(unittest.TestCase):
             "TEST",
         ]
         self.assertEqual(android.resolve("phone").transport, "4")
+
+    @patch.object(android, "adb")
+    def test_manual_reconnect_without_route_pin(self, adb):
+        android.save_profile(android.profile("unpinned"), {**PROFILE, "via": None})
+        address = "192.0.2.2:34444"
+        adb.side_effect = [
+            f"{address} device transport_id:4",
+            "TEST",
+        ]
+        self.assertEqual(android.resolve("unpinned").address, address)
+        adb.assert_called_with("-t", "4", "shell", "getprop ro.serialno")
+
+    @patch.object(android, "adb")
+    def test_stale_transports_do_not_mask_verified_target(self, adb):
+        adb.side_effect = [
+            f"{ADDRESS} device transport_id:1\n{HOST}:42222 device transport_id:2\n{HOST}:34444 device transport_id:4",
+            subprocess.TimeoutExpired("adb", 12),
+            "",
+            "TEST",
+        ]
+        self.assertEqual(android.resolve("phone").transport, "4")
+
+    @patch.object(android, "adb")
+    def test_route_pin_excludes_other_attached_hosts(self, adb):
+        adb.side_effect = [
+            "192.0.2.2:34444 device transport_id:4",
+            "",
+            RuntimeError("Connection refused"),
+        ]
+        with self.assertRaisesRegex(RuntimeError, "unavailable"):
+            android.resolve("phone")
+        adb.assert_called_with("connect", ADDRESS, timeout=5)
 
 
 def button(package, label="Update"):

@@ -12,6 +12,8 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
 
+TCP_ADDRESS = re.compile(r"(?:[\w.-]+|\[[^\]\s]+\]):\d+")
+
 
 def adb(*args, timeout=12, binary=False):
     result = subprocess.run(
@@ -191,21 +193,34 @@ def resolve(name):
     serial, address, via = data["serial"], data["address"], data["via"]
     attached = transports()
 
-    def verify(candidate, devices):
-        device = Device(candidate, devices[candidate])
-        return device if device.serial() == serial else None
-
-    if address in attached:
-        device = verify(address, attached)
-        if device:
+    def verify(candidate, *, saved=False):
+        device = Device(candidate, attached[candidate])
+        try:
+            actual_serial = device.serial()
+        except (RuntimeError, subprocess.TimeoutExpired):
+            return None
+        if actual_serial == serial:
             return device
-        raise RuntimeError(f"Hardware serial mismatch for {name}, refusing to continue")
+        if saved:
+            raise RuntimeError(
+                f"Hardware serial mismatch for {name}, refusing to continue"
+            )
+        return None
+
+    if address in attached and (device := verify(address, saved=True)):
+        return device
     for candidate in attached:
+        if candidate == address:
+            continue
         if via:
             matches = candidate.startswith(via + ":")
         else:
-            matches = candidate == serial or candidate.startswith(f"adb-{serial}-")
-        if matches and (device := verify(candidate, attached)):
+            matches = (
+                candidate == serial
+                or candidate.startswith(f"adb-{serial}-")
+                or TCP_ADDRESS.fullmatch(candidate)
+            )
+        if matches and (device := verify(candidate)):
             return device
 
     try:
@@ -213,7 +228,7 @@ def resolve(name):
     except (RuntimeError, subprocess.TimeoutExpired):
         services = ""
     candidates = list(endpoints(services, serial, via))
-    if re.fullmatch(r"[\w.-]+:\d+", address):
+    if TCP_ADDRESS.fullmatch(address):
         candidates.append(address)
     for candidate in dict.fromkeys(candidates):
         if candidate not in attached:
@@ -222,7 +237,9 @@ def resolve(name):
             except (RuntimeError, subprocess.TimeoutExpired):
                 continue
             attached = transports()
-        if candidate in attached and (device := verify(candidate, attached)):
+        if candidate in attached and (
+            device := verify(candidate, saved=candidate == address)
+        ):
             return device
     raise RuntimeError(
         f"{name} unavailable. Check Wireless debugging or reconnect the authorized target."
