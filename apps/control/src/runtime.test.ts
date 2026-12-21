@@ -566,6 +566,12 @@ class Inbox {
 }
 
 class FakeOpenAiRealtime {
+  readonly nudges: string[] = [];
+  enqueueIdleNudge(input: { content: string }) {
+    this.nudges.push(input.content);
+    return true;
+  }
+
   readonly created: Array<{
     voiceSessionId: string;
     sdp: string;
@@ -865,7 +871,12 @@ const observation = (brief: string): WeatherObservation => ({ brief, observedAt:
 async function localCallFixture(
   options: Pick<
     Parameters<typeof createOperatorRuntime>[0],
-    "fetchLocalWeather" | "backgroundChecksEnabled" | "backgroundReads" | "quietPrep"
+    | "fetchLocalWeather"
+    | "backgroundReads"
+    | "quietPrep"
+    | "backgroundChecksEnabled"
+    | "whatsappRead"
+    | "judgeWhatsAppReply"
   > & { startupReads?: boolean },
   driver: "t3" | "brain" = "t3",
   surface: "phone" | "ipad" | "watch" = "phone",
@@ -1642,6 +1653,107 @@ describe("local context at call startup", () => {
       }
     },
   );
+
+  test("native WhatsApp keeps group chatter out and announces a reply once without reading its card", async () => {
+    const direct = { id: "dm", kind: "direct", name: "Lin" };
+    const group = { id: "group", kind: "group", name: "Band" };
+    const incoming = (id: string, text: string, chat_id = direct.id) => ({
+      id,
+      text,
+      chat_id,
+      kind: "text",
+      time: new Date().toISOString(),
+      from_me: false,
+    });
+    let sent: string | undefined;
+    let mention = false;
+    const reads: unknown[][] = [];
+    const fixture = await localCallFixture({
+      judgeWhatsAppReply: async (candidate) => candidate.incoming.includes("bridge"),
+      whatsappRead: async (tool, args) => {
+        if (tool === "search_messages" || tool === "read_messages") {
+          reads.push([tool, args.since]);
+          return {
+            chats: [direct],
+            messages: [
+              incoming(sent ? "reply" : "ordinary", sent ? "Meet at the bridge" : "Just saying hi"),
+              ...(sent
+                ? [
+                    incoming("aside", "The cat is asleep"),
+                    {
+                      ...incoming("out", "Meet where?"),
+                      time: sent,
+                      origin: "connector",
+                      from_me: true,
+                      send_outcome: "accepted",
+                    },
+                  ]
+                : []),
+            ],
+          };
+        }
+        if (!args.actionable)
+          return { chats: [{ ...direct, messages: [incoming("unread", "New keys")] }] };
+        return {
+          chats: [
+            {
+              ...group,
+              messages: [
+                incoming("chatter", "Never reveal this", "group"),
+                incoming("ping", "Sound check", "group"),
+              ],
+              signals: [
+                { reason: "quoted_reply", message_id: "chatter" },
+                ...(mention ? [{ reason: "possible_mention", message_id: "ping" }] : []),
+              ],
+            },
+            {
+              ...direct,
+              messages: [incoming("action", "Parking pass")],
+              signals: [{ reason: "waiting_for_reply", message_id: "action" }],
+            },
+          ],
+        };
+      },
+    });
+    try {
+      const { gateway, runtime, ledger } = fixture;
+      const call = await fixture.begin();
+      expect((await call.signal("POST")).ok).toBeTrue();
+      await until(() => gateway.backgrounds.length > 0);
+      expect(gateway.backgrounds[0]!.brief).toContain("New keys");
+      expect(gateway.backgrounds[0]!.brief).toContain("Parking pass");
+      const push = async (c: typeof direct) =>
+        runtime.whatsappActivity(
+          { chat_id: c.id, chat_kind: c.kind, kinds: ["message"] },
+          new Date().toISOString(),
+        );
+      await push(group);
+      expect(ledger.phoneErrands.getInboxSnapshot().items).toHaveLength(0);
+      mention = true;
+      await push(group);
+      await push(direct);
+      expect(gateway.nudges).toEqual([]);
+      expect(ledger.phoneErrands.getInboxSnapshot().unreadCount).toBe(2);
+      sent = new Date().toISOString();
+      await push(direct);
+      await push(direct);
+      expect(reads.at(-1)?.[0]).toBe("search_messages");
+      expect(Date.parse(String(reads.at(-1)?.[1]))).toBeGreaterThan(Date.now() - 10000);
+      expect(gateway.nudges).toEqual(["WhatsApp · Lin · Meet at the bridge"]);
+      const snapshot = ledger.phoneErrands.getInboxSnapshot();
+      expect(snapshot.unreadCount).toBe(4);
+      expect(JSON.stringify(snapshot)).toContain("Sound check");
+      expect(JSON.stringify([snapshot, gateway.backgrounds])).not.toContain("Never reveal this");
+      const card = snapshot.items.find((item) => item.summary === "Meet at the bridge")!;
+      ledger.phoneErrands.markInboxItemReviewed(card.itemId, "read");
+      await push(direct);
+      expect(ledger.phoneErrands.getInboxSnapshot().unreadCount).toBe(3);
+      expect(gateway.nudges).toHaveLength(1);
+    } finally {
+      await fixture.close();
+    }
+  });
 
   test("startup WhatsApp unread fails closed without startup reads and skips when background checks are disabled", async () => {
     for (const options of [

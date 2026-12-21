@@ -341,6 +341,39 @@ describe("PhoneErrandStore durable operations and v68 schema", () => {
     }
   });
 
+  test("WhatsApp updates need neither a phone errand nor a call session", () => {
+    const ctx = PhoneErrandStore.inMemory();
+    try {
+      ctx.store.upsertInboxItem(
+        makeInboxItem({
+          kind: "whatsapp",
+          errandId: undefined,
+          sessionId: undefined,
+          title: "WhatsApp · Alex",
+          whatsappMessage: { chatId: "chat123", messageId: "abc123" },
+          summary: "Meet at six?",
+          lockScreenSummary: "Private update",
+          actions: [],
+          dedupeKey: "whatsapp:1",
+        }),
+      );
+      expect(ctx.store.getInboxSnapshot(T1)).toMatchObject({
+        items: [
+          {
+            kind: "whatsapp",
+            state: "unread",
+            actions: [],
+            whatsappMessage: { chatId: "chat123", messageId: "abc123" },
+          },
+        ],
+        pendingDecisions: [],
+        unreadCount: 1,
+      });
+    } finally {
+      ctx.close();
+    }
+  });
+
   test("inbox items dedupe, tighten expiry after review, and purge cleanly on expiry", () => {
     const ctx = PhoneErrandStore.inMemory();
     try {
@@ -734,4 +767,40 @@ describe("PhoneErrandStore durable operations and v68 schema", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+});
+
+test("v69 inbox migration preserves reviewed cards and accepts WhatsApp", () => {
+  const dir = mkdtempSync(join(tmpdir(), "overseer-inbox-upgrade-"));
+  const path = join(dir, "ledger.sqlite");
+  try {
+    const old = new Ledger(path);
+    try {
+      const { sql } = old.database
+        .query<{ sql: string }, []>("SELECT sql FROM sqlite_master WHERE name='phone_inbox_items'")
+        .get()!;
+      old.database.exec(`DROP TABLE phone_inbox_items; ${sql.replace(/,\s*'whatsapp'/, "")};
+        DROP TABLE whatsapp_subscription_defaults; PRAGMA user_version=69;`);
+      old.phoneErrands.upsertInboxItem(
+        makeInboxItem({ errandId: undefined, state: "read", reviewedAt: T1 }),
+      );
+    } finally {
+      old.close();
+    }
+    const migrated = new Ledger(path);
+    try {
+      migrated.phoneErrands.upsertInboxItem(
+        makeInboxItem({ itemId: "wa", dedupeKey: "wa", errandId: undefined, kind: "whatsapp" }),
+      );
+      const items = migrated.phoneErrands.getInboxSnapshot(T1).items;
+      expect(items).toHaveLength(2);
+      expect(items.find((i) => i.kind === "callback_update")).toMatchObject({
+        state: "read",
+        reviewedAt: T1,
+      });
+    } finally {
+      migrated.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

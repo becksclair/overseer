@@ -163,6 +163,7 @@ import {
 import {
   PhoneErrandStore,
   migrateSkyPhoneErrands,
+  migrateWhatsAppInbox,
   purgePhoneErrandsForSession,
 } from "./phone-errand-store.ts";
 import { migrateTaskEffortChoices } from "./task-effort-choice.ts";
@@ -1298,6 +1299,24 @@ export class Ledger {
       this.transaction(() => {
         StandingInstructionStore.migrate(this.database);
         this.database.exec("PRAGMA user_version = 70");
+      });
+    if (version < 71)
+      this.transaction(() => {
+        if (version >= 68) migrateWhatsAppInbox(this.database);
+        this.database.exec(`
+          CREATE TABLE IF NOT EXISTS whatsapp_subscription_defaults (
+            event_name TEXT PRIMARY KEY
+          ) STRICT;
+          CREATE TABLE IF NOT EXISTS whatsapp_deliveries (
+            item_id TEXT PRIMARY KEY,
+            chat_key TEXT,
+            message_ms INTEGER,
+            expires_ms INTEGER NOT NULL
+          ) STRICT;
+          CREATE INDEX IF NOT EXISTS whatsapp_deliveries_chat ON whatsapp_deliveries(chat_key, message_ms);
+          CREATE INDEX IF NOT EXISTS whatsapp_deliveries_expiry ON whatsapp_deliveries(expires_ms);
+          PRAGMA user_version = 71;
+        `);
       });
   }
 

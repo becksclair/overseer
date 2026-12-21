@@ -472,8 +472,12 @@ select {
   pointer-events: none;
 }
 #phone-inbox-root:empty,
-.chat-drawer[data-open="false"] #phone-inbox-root {
+.chat-drawer[data-open="false"] #phone-inbox-root:not(:has(.phone-inbox-arrival)) {
   display: none;
+}
+.chat-drawer[data-open="false"] #phone-inbox-root {
+  inset-block: auto calc(100% + 0.6rem);
+  width: auto;
 }
 #phone-inbox-root .phone-inbox-drawer-mount {
   justify-items: end;

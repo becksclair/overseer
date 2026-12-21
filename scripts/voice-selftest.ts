@@ -2130,6 +2130,7 @@ export type GuidedVoiceTurn = {
 };
 
 export type GuidedVoiceCall = {
+  installFixtureUpgrade(source: string): Promise<void>;
   page: PartnerScene["page"];
   report: PartnerScene["report"];
   sessionId: string;
@@ -2208,7 +2209,11 @@ export async function placeCall(
   argv: string[],
   direct?: (scene: PartnerScene) => Promise<void>,
   guide?: (call: GuidedVoiceCall) => Promise<void>,
-  options?: { isolatedHome?: boolean; webEvidence?: boolean },
+  options?: {
+    isolatedHome?: boolean;
+    webEvidence?: boolean;
+    fixturePlugin?: { name: string; setup: (home: string, origin: string) => Promise<void> };
+  },
 ): Promise<{ evidence: string; report: Record<string, unknown> }> {
   const selected = parseVoiceSelftestOptions(argv, Boolean(guide));
   if (
@@ -2329,6 +2334,14 @@ export async function placeCall(
     }
 
     const [controlPort, debugPort] = [await freePort(), await freePort()];
+    if (options?.fixturePlugin) {
+      if (!options.isolatedHome || !guide || selected.seedPluginsFrom || selected.apparitionLab)
+        throw new Error("Fixture plugins require an isolated guided call");
+      const origin = "http://127.0.0.1:" + controlPort;
+      await options.fixturePlugin.setup(scratch, origin);
+      mergedEnv.OVERSEER_EVENTS_ORIGIN = origin;
+      mergedEnv.OVERSEER_EVENTS_ALLOW_LOOPBACK = "1";
+    }
     const token = crypto.randomUUID();
     const daemonPath = join(evidence, "daemon.log");
     const daemonLog = Bun.file(daemonPath);
@@ -2503,7 +2516,7 @@ export async function placeCall(
       };
     }
 
-    if (selected.seedPluginsFrom || selected.apparitionLab) {
+    if (selected.seedPluginsFrom || selected.apparitionLab || options?.fixturePlugin) {
       const headers = controlHeaders;
       const listRes = await fetch(`http://127.0.0.1:${controlPort}/v1/plugins`, { headers });
       if (!listRes.ok) throw new Error(`GET /v1/plugins failed: HTTP ${listRes.status}`);
@@ -2512,11 +2525,13 @@ export async function placeCall(
       };
       if (selected.apparitionLab && !snap.plugins.some((plugin) => plugin.name === "apparition"))
         throw new Error("Lab plugin not discovered");
-      const allowlist = selected.apparitionLab
-        ? new Set(["apparition"])
-        : selected.seedPlugins.length > 0
-          ? new Set(selected.seedPlugins)
-          : undefined;
+      const allowlist = options?.fixturePlugin
+        ? new Set([options.fixturePlugin.name])
+        : selected.apparitionLab
+          ? new Set(["apparition"])
+          : selected.seedPlugins.length > 0
+            ? new Set(selected.seedPlugins)
+            : undefined;
       for (const plugin of snap.plugins) {
         if (allowlist && !allowlist.has(plugin.name)) continue;
         const enableRes = await fetch(`http://127.0.0.1:${controlPort}/v1/plugins/enable`, {
@@ -2560,7 +2575,7 @@ export async function placeCall(
           `--user-data-dir=${join(scratch, "electron")}`,
           `--remote-debugging-port=${debugPort}`,
           "--synthetic-mic",
-          ...(selected.apparitionLab ? ["--offscreen-lab"] : []),
+          ...(selected.apparitionLab || options?.fixturePlugin ? ["--offscreen-lab"] : []),
           "--mute-audio",
         ],
         {
@@ -2766,6 +2781,15 @@ export async function placeCall(
         throw new Error("Guided turns require a connected OpenAI Live session");
       let index = 0;
       await guide({
+        async installFixtureUpgrade(source) {
+          if (!options?.fixturePlugin) throw new Error("Missing isolated plugin fixture");
+          const response = await fetch(`http://127.0.0.1:${controlPort}/v1/plugins/install`, {
+            method: "POST",
+            headers: controlHeaders,
+            body: JSON.stringify({ source, replace: true, enable: true }),
+          });
+          if (!response.ok) throw new Error("Fixture upgrade failed: " + response.status);
+        },
         page,
         report,
         sessionId: connection.sessionId,

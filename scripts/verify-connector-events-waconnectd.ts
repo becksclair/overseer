@@ -9,6 +9,12 @@
  *
  * Usage: bun run scripts/verify-connector-events-waconnectd.ts
  */
+import {
+  recordWhatsApp,
+  whatsappUpdates,
+  whatsappStartup,
+  type WhatsAppRead,
+} from "../apps/control/src/whatsapp-awareness.ts";
 import type {
   OperatorAction,
   OperatorContract,
@@ -1134,6 +1140,49 @@ async function main(): Promise<void> {
       )}`,
     );
 
+    const read: WhatsAppRead = async (tool, args, signal) => {
+      const result = await pool.callReadOnlyTool({ plugin: PLUGIN, server: SERVER }, tool, args, {
+        signal,
+      });
+      invariant(!result.isError, "Native WhatsApp read failed: " + tool);
+      return result.data;
+    };
+    const activity = await whatsappUpdates(
+      read,
+      { chat_id: fixture.chatId, chat_kind: "direct", kinds: ["message"] },
+      new Date().toISOString(),
+      AbortSignal.timeout(10000),
+    );
+    invariant(
+      activity.some((row) => row.summary.includes(SYNTHETIC_TEXT_1)),
+      "Live activity omitted the fixture DM",
+    );
+    const first = activity.find((row) => row.summary.includes(SYNTHETIC_TEXT_1))!;
+    recordWhatsApp(
+      ledger,
+      {
+        ...first,
+        key: "later-observation",
+        time: new Date(Date.parse(first.time) + 60000).toISOString(),
+      },
+      false,
+    );
+    const delayed = await whatsappUpdates(
+      read,
+      { chat_id: fixture.chatId, chat_kind: "direct", kinds: ["message"] },
+      new Date().toISOString(),
+      AbortSignal.timeout(10000),
+      undefined,
+      ledger,
+    );
+    invariant(
+      delayed.some((row) => row.key === first.key),
+      "Out-of-order fixture DM missed behind watermark",
+    );
+    const startup = await whatsappStartup(read, (e) => {
+      throw e;
+    });
+    invariant(startup.includes(SYNTHETIC_TEXT_1), "Ambient omitted the fixture DM");
     const invocation = fakeBrain.invocations[0];
     invariant(invocation, "Hydration subagent recorded no prompt invocation.");
     invariant(

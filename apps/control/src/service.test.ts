@@ -3632,7 +3632,38 @@ describe("control service", () => {
       });
       await deny("get");
       phoneLineControl.configureDevices({ fullLineDeviceId: null });
-      await deny("get");
+      const now = new Date().toISOString();
+      ledger.phoneErrands.upsertInboxItem({
+        itemId: "wa-test",
+        kind: "whatsapp",
+        priority: "normal",
+        state: "unread",
+        title: "WhatsApp",
+        summary: "Dinner confirmed",
+        lockScreenSummary: "Message",
+        actions: [],
+        deepLink: "overseer://phone-inbox/wa-test",
+        createdAt: now,
+        updatedAt: now,
+        expiresAt: new Date(Date.now() + 60000).toISOString(),
+        dedupeKey: "wa-test",
+      });
+      await inbox.next("phone_inbox.changed");
+      expect(await send("get")).toMatchObject({
+        ok: true,
+        snapshot: { items: [{ itemId: "wa-test" }], unreadCount: 1, pendingDecisions: [] },
+      });
+      await deny("reply", {
+        reply: {
+          cardId: card.cardId,
+          revision: card.revision,
+          clientRequestId: "x",
+          selectedOptionId: "yes",
+          singleUseNonce: card.singleUseNonce,
+        },
+      });
+      expect((await send("review", { itemId: "wa-test" })).ok).toBe(true);
+      expect((await send("remove", { itemId: "wa-test" })).ok).toBe(true);
       phoneLineControl.configureDevices({ outboundCompanionDeviceId: deviceId });
       external = true;
       await deny("get");
@@ -3694,7 +3725,12 @@ describe("control service", () => {
         expect(await inbox.next("phone_inbox.invalidated")).toEqual({
           type: "phone_inbox.invalidated",
         });
-        await deny("get");
+        if (full) await deny("get");
+        else {
+          expect((await send("get")).snapshot.items).toEqual([]);
+          await deny("review", { itemId: "alert" });
+          await deny("remove", { itemId: "alert" });
+        }
         await changeRole(null, deviceId);
         expect((await send("get")).ok).toBe(true);
       }

@@ -182,6 +182,48 @@ type PhoneDecisionCardRow = {
   answered_at: string | null;
 };
 
+const phoneInboxSchema = `
+    CREATE TABLE IF NOT EXISTS phone_inbox_items (
+      item_id TEXT PRIMARY KEY,
+      dedupe_key TEXT NOT NULL UNIQUE,
+      kind TEXT NOT NULL CHECK (kind IN (
+        'call_summary',
+        'errand_update',
+        'owner_decision',
+        'callback_update',
+        'device_health',
+        'auth_alert',
+        'whatsapp'
+      )),
+      priority TEXT NOT NULL CHECK (priority IN ('critical', 'high', 'normal', 'quiet')),
+      state TEXT NOT NULL CHECK (state IN ('unread', 'read', 'acted', 'dismissed', 'expired')),
+      errand_id TEXT REFERENCES phone_errands(errand_id) ON DELETE SET NULL,
+      session_id TEXT,
+      payload_json TEXT NOT NULL CHECK (json_valid(payload_json)),
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      reviewed_at TEXT
+    ) STRICT;
+
+    CREATE INDEX IF NOT EXISTS phone_inbox_items_state_updated_idx
+      ON phone_inbox_items (state, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS phone_inbox_items_expires_idx
+      ON phone_inbox_items (expires_at);
+`;
+
+/** Expand the SQLite kind check without losing review state, expiry or errand links. */
+export function migrateWhatsAppInbox(database: Database): void {
+  database.exec(`
+    ALTER TABLE phone_inbox_items RENAME TO old_phone_inbox_items;
+    DROP INDEX IF EXISTS phone_inbox_items_state_updated_idx;
+    DROP INDEX IF EXISTS phone_inbox_items_expires_idx;
+    ${phoneInboxSchema}
+    INSERT INTO phone_inbox_items SELECT * FROM old_phone_inbox_items;
+    DROP TABLE old_phone_inbox_items;
+  `);
+}
+
 /**
  * Schema v68 idempotent migration for SkyPhone durable errands, attempts, idempotent effects,
  * Phone Inbox items, decision cards, and owner auth throttling state.
@@ -311,32 +353,7 @@ export function migrateSkyPhoneErrands(database: Database): void {
     CREATE INDEX IF NOT EXISTS phone_errand_effects_errand_type_idx
       ON phone_errand_effects (errand_id, effect_type);
 
-    CREATE TABLE IF NOT EXISTS phone_inbox_items (
-      item_id TEXT PRIMARY KEY,
-      dedupe_key TEXT NOT NULL UNIQUE,
-      kind TEXT NOT NULL CHECK (kind IN (
-        'call_summary',
-        'errand_update',
-        'owner_decision',
-        'callback_update',
-        'device_health',
-        'auth_alert'
-      )),
-      priority TEXT NOT NULL CHECK (priority IN ('critical', 'high', 'normal', 'quiet')),
-      state TEXT NOT NULL CHECK (state IN ('unread', 'read', 'acted', 'dismissed', 'expired')),
-      errand_id TEXT REFERENCES phone_errands(errand_id) ON DELETE SET NULL,
-      session_id TEXT,
-      payload_json TEXT NOT NULL CHECK (json_valid(payload_json)),
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL,
-      expires_at TEXT NOT NULL,
-      reviewed_at TEXT
-    ) STRICT;
-
-    CREATE INDEX IF NOT EXISTS phone_inbox_items_state_updated_idx
-      ON phone_inbox_items (state, updated_at DESC);
-    CREATE INDEX IF NOT EXISTS phone_inbox_items_expires_idx
-      ON phone_inbox_items (expires_at);
+    ${phoneInboxSchema}
 
     CREATE TABLE IF NOT EXISTS phone_decision_cards (
       card_id TEXT PRIMARY KEY,
@@ -1610,6 +1627,7 @@ export class PhoneErrandStore {
       const payloadJson = JSON.stringify({
         title: effectiveItem.title,
         summary: effectiveItem.summary,
+        whatsappMessage: effectiveItem.whatsappMessage,
         lockScreenSummary: effectiveItem.lockScreenSummary,
         ...(effectiveItem.callSessionId ? { callSessionId: effectiveItem.callSessionId } : {}),
         ...(effectiveItem.agreements ? { agreements: effectiveItem.agreements } : {}),

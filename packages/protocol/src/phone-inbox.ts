@@ -37,6 +37,7 @@ export const PHONE_INBOX_ITEM_KINDS = [
   "callback_update",
   "device_health",
   "auth_alert",
+  "whatsapp",
 ] as const;
 
 export const phoneInboxItemKindSchema = z.enum(PHONE_INBOX_ITEM_KINDS);
@@ -82,6 +83,10 @@ export const phoneInboxItemSchema = z
     sessionId: boundedSafeString(160).optional(),
     title: boundedSafeString(160),
     summary: boundedSafeString(1_200),
+    whatsappMessage: z
+      .object({ chatId: boundedSafeString(256), messageId: boundedSafeString(256) })
+      .strict()
+      .optional(),
     lockScreenSummary: lockScreenSafeString(160),
     agreements: z.array(boundedSafeString(300)).max(16).optional(),
     openItems: z.array(boundedSafeString(300)).max(16).optional(),
