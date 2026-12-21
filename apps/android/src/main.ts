@@ -90,7 +90,7 @@ import {
   type AcceptanceTaskEvent,
 } from "./acceptance-task-events.ts";
 import { mountChatPreferences, mountChatTimeline } from "@overseer/ui/chat";
-import { mountOperatorPicker } from "@overseer/ui/operator-picker";
+import { mountBrainModel } from "@overseer/ui/operator-picker";
 import { mountChatDrawer } from "./chat-drawer.ts";
 import { mountComposerAttachments } from "./composer-attachments.ts";
 import { createChatProjection, createHeldTasks } from "@overseer/ui/chat-events";
@@ -239,9 +239,6 @@ type NativeBridge = {
   resumeReminder(options: { reminderId: string; revision: number }): Promise<unknown>;
   sendProblemReport(report: ProblemReportRequest): Promise<unknown>;
   getOperatorModel(options: { sessionId: string }): Promise<OperatorModelChoice>;
-  setOperatorModel(
-    options: { sessionId: string } & OperatorModelChoice,
-  ): Promise<OperatorModelChoice>;
   getSessionPlan(options: { sessionId: string }): Promise<unknown>;
   replaceSessionPlan(options: { sessionId: string } & Record<string, unknown>): Promise<unknown>;
   patchSessionPlanItem(
@@ -442,7 +439,7 @@ const cancelButton = $("#cancel") as HTMLButtonElement;
 const taskForm = $("#task-form") as HTMLFormElement;
 const taskInput = $("#task") as HTMLTextAreaElement;
 const sendTaskButton = taskForm.querySelector<HTMLButtonElement>('button[type="submit"]')!;
-const pickAttachments = $<HTMLButtonElement>("#pick-attachments");
+
 const composerAttachments = mountComposerAttachments(taskForm, $("#app"), addSelectedFiles);
 const selectedFiles = new Set<File>();
 const pickedFiles = $("#picked-files");
@@ -1398,11 +1395,7 @@ function updateComposer() {
   cancelButton.hidden = !stop;
   cancelButton.disabled = !stop || !thread.ready || stoppingTaskId === stop;
   chatTimeline.setThinking(running && thread.ready && !pendingQuestion && !pendingApproval);
-  operatorPicker.setSession(
-    thread.ready ? thread.identity?.sessionId : undefined,
-    taskInput.disabled || !!voiceCall.ending,
-  );
-  pickAttachments.disabled = taskInput.disabled || selectedFiles.size >= MAX_ATTACHMENT_FILES;
+  brainModel.setSession(thread.ready ? thread.identity?.sessionId : undefined);
   if (!enrolled || activeTaskId || lifecycleBusy) composerAttachments.close();
 }
 /** The task Stop cancels: the running one, otherwise the newest held request. */
@@ -1572,18 +1565,9 @@ mountProblemReporter({
     location.assign(url.href);
   },
 });
-const operatorPicker = mountOperatorPicker($("#operator-picker-root"), {
-  capabilities: (search?: string) =>
-    Native.getSettingsCapabilities({ search, includeFavorites: true }),
-  read: (sessionId) => Native.getOperatorModel({ sessionId }),
-  save: (sessionId, choice) => Native.setOperatorModel({ sessionId, ...choice }),
-  ensureSession: async () => {
-    if (!thread.target) await openThread();
-    if (!thread.ready || !thread.identity)
-      throw new Error("Connect to the thread to choose its operator model");
-    return thread.identity.sessionId;
-  },
-});
+const brainModel = mountBrainModel($("#operator-picker-root"), (sessionId) =>
+  Native.getOperatorModel({ sessionId }),
+);
 
 function retryableDeletion(item: SessionCatalogItem | undefined) {
   const deletion = item?.deletion;

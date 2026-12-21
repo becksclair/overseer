@@ -8,7 +8,7 @@ import {
   type MotionActivity,
   type PhoneAction,
   type PhoneResult,
-} from "./phone-mcp.ts";
+} from "./device-tools.ts";
 
 type WireSocket = Pick<ServerWebSocket, "send">;
 type Pending = {

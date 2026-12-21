@@ -115,7 +115,6 @@ import {
   ollamaCloudFromEnvironment,
 } from "./operator-drivers.ts";
 import { brainPointerIndex } from "./context-pointer-sources.ts";
-import { phoneOperatorAccess } from "./phone-access.ts";
 import { fcmHandoffPush, fcmPhoneLineWakePush } from "./handoff-push.ts";
 import { resolveControlToken } from "./control-token.ts";
 import {
@@ -1288,7 +1287,6 @@ async function startDaemon(
     environmentToken: process.env.OVERSEER_CONTROL_TOKEN,
     port,
   });
-  const phoneAccess = await phoneOperatorAccess(port);
   const issueEnrollmentQr = async (displayName = generatedEnrollmentLabel()) => {
     const issued = ledger.createAndroidEnrollmentTicket(
       enrollmentTicketRequest(await resolveEnrollmentOrigin(), displayName),
@@ -1702,7 +1700,6 @@ async function startDaemon(
     listener,
     hostname,
     port,
-    phoneMcpKey: phoneAccess.key,
     routineExecutors,
     ...(daemonLearning.procedureDiscovery && {
       procedureDiscovery: daemonLearning.procedureDiscovery,
@@ -1809,7 +1806,6 @@ async function startDaemon(
   }
 
   await publishControlToken();
-  await phoneAccess.publish();
   let closing = false;
   const vaultRoot = process.env.OVERSEER_OBSIDIAN_VAULT_ROOT;
   await Promise.all([

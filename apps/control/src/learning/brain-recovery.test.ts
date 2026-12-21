@@ -343,7 +343,7 @@ test("typed learn that saves the previous verified read without a second Pi disp
   await using local = await session(paths, "explicit", "direct");
   const result = await local.ask(healthQuestion);
   expect(result.actions).toEqual([health]);
-  expect(result.stamped).toEqual([health]);
+  expect(result.stamped).toEqual([health + ":ready"]);
   expect(local.requests.length).toBe(2);
   expect(result.checkpoint()).toBe(false);
   const learned = await local.ask("Kate, learn that");

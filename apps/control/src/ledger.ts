@@ -879,7 +879,7 @@ export class SessionAuthorizationError extends Error {}
 
 /** Shown to the client that sent it, which keeps the draft. */
 const BRAIN_ATTACHMENTS_REFUSED =
-  "Brain can't use attachments. Remove the files to send just the text, or use a T3 session.";
+  "Brain can't use attachments. Remove the files to send just the text.";
 
 /** Client commands the runtime hands to the operator under their own command ID. */
 const OPERATOR_BOUND_COMMANDS = new Set<CommandEnvelope["type"]>([
@@ -2919,17 +2919,6 @@ export class Ledger {
       : null;
   }
 
-  /** The active primary operator may act only on the current owner of its session. */
-  operatorActionSession(threadId: string) {
-    const binding = this.database
-      .query<{ voice_session_id: string }, [string]>(`
-        SELECT voice_session_id FROM operator_thread_bindings
-        WHERE opencode_session_id = ? AND status = 'active'
-      `)
-      .get(threadId);
-    return binding ? this.actionSession(binding.voice_session_id) : null;
-  }
-
   operatorBindingOwner(opencodeSessionId: string): string | undefined {
     return this.database
       .query<{ voice_session_id: string }, [string]>(`
@@ -3156,11 +3145,16 @@ export class Ledger {
         string[]
       >(`
       SELECT b.voice_session_id AS session_id, b.context_start_sequence,
-        (SELECT substr(coalesce(nullif(json_extract(e.envelope_json, '$.payload.title'), ''),
+        coalesce((SELECT substr(coalesce(nullif(json_extract(e.envelope_json, '$.payload.title'), ''),
                         json_extract(e.envelope_json, '$.payload.submission.text')), 1, 120)
          FROM session_events e WHERE e.session_id = b.voice_session_id
            AND e.sequence > b.context_start_sequence AND e.event_type = 'TaskAccepted'
-         ORDER BY e.sequence LIMIT 1) AS title,
+         ORDER BY e.sequence LIMIT 1),
+        (SELECT substr(coalesce(nullif(json_extract(e.envelope_json, '$.payload.title'), ''),
+                        json_extract(e.envelope_json, '$.payload.submission.text')), 1, 120)
+         FROM session_events e WHERE e.session_id = b.voice_session_id
+           AND e.sequence > legacy.context_start_sequence AND e.sequence <= b.context_start_sequence AND e.event_type = 'TaskAccepted'
+         ORDER BY e.sequence LIMIT 1)) AS title,
         CASE
            WHEN e.event_type = 'TaskCompleted' THEN 'completed'
            WHEN e.event_type = 'TaskFailed' THEN 'failed'
@@ -3168,6 +3162,9 @@ export class Ledger {
            WHEN e.event_type IS NOT NULL THEN 'working' END AS state,
         json_extract(e.envelope_json, '$.taskId') AS task_id
       FROM operator_thread_bindings b
+      LEFT JOIN operator_thread_bindings legacy ON b.driver = 'brain'
+        AND legacy.voice_session_id = b.voice_session_id AND legacy.driver = 't3'
+        AND legacy.thread_generation = b.thread_generation - 1
       LEFT JOIN session_events e ON e.session_id = b.voice_session_id AND e.sequence = (
         SELECT s.sequence FROM session_events s WHERE s.session_id = b.voice_session_id
           AND s.sequence > b.context_start_sequence AND s.event_type IN

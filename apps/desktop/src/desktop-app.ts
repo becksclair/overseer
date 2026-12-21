@@ -1,4 +1,4 @@
-import { mountOperatorPicker } from "@overseer/ui/operator-picker";
+import { mountBrainModel } from "@overseer/ui/operator-picker";
 import {
   operatorModelChoiceSchema,
   withoutApparition,
@@ -34,7 +34,6 @@ import {
   defaultSettingsRecordSchema,
   dbToLinearGain,
   deletionPreviewResponseSchema,
-  MAX_ATTACHMENT_FILES,
   owningClientSessionSchema,
   pluginsChangedControlMessageSchema,
   resolveVoiceOptionOutputGainDb,
@@ -1640,20 +1639,11 @@ const reminderStrip = mountReminderStrip(element("#reminders-root"), {
     if (!result.available && result.status !== 404) throw new Error(result.reason);
   },
 });
-const operatorPicker = mountOperatorPicker(element("#operator-picker-root"), {
-  ensureSession: async () => (await ensureComposerControl()).sessionId,
-  capabilities: readOperatorCapabilities,
-  read: (sessionId) => composerModel(sessionId),
-  save: (sessionId, choice) => composerModel(sessionId, choice),
-});
-async function composerModel(
-  sessionId: string,
-  choice?: import("@overseer/protocol").OperatorModelChoice,
-) {
-  const result = await window.overseer.settings.operatorModel(sessionId, choice);
+const brainModel = mountBrainModel(element("#operator-picker-root"), async (sessionId) => {
+  const result = await window.overseer.settings.operatorModel(sessionId);
   if (!result.available) throw new Error(result.reason);
   return operatorModelChoiceSchema.parse(result.body);
-}
+});
 chatMic.addEventListener("click", () => startButton.click());
 
 let closedDrawerHeight = 0;
@@ -2474,10 +2464,6 @@ function syncComposerFence() {
 
 function updateComposerAvailability() {
   if (syncComposerFence()) return;
-  const uploading = [...composerAttachments.values()].some((item) => item.state === "uploading");
-  const readyCount = [...composerAttachments.values()].filter(
-    (item) => item.state === "ready",
-  ).length;
   const deleting = Boolean(selectedCatalogItem()?.deletion);
   const canCompose = !activeTaskId && !deleting;
   const btwQuestion = parseBtwCommand(taskInput.value);
@@ -2488,9 +2474,8 @@ function updateComposerAvailability() {
   chatMic.title = chatMic.getAttribute("aria-label")!;
   sendTaskButton.hidden = !!activeTaskId && !canBtw;
   cancelButton.disabled = heldTasks.stopTarget(activeTaskId) === undefined;
-  operatorPicker.setSession(
+  brainModel.setSession(
     sessionSelection.mode === "resume" ? sessionSelection.sessionId : undefined,
-    !canCompose,
   );
   const hasText = taskInput.value.trim().length > 0;
   // `/btw` side questions stay available while a foreground turn is running.
@@ -2499,7 +2484,6 @@ function updateComposerAvailability() {
   computerUse.setSessionBlocked(deleting);
   chooser.current();
   lookPicker.current();
-  addAttachmentButton.disabled = !canCompose || uploading || readyCount >= MAX_ATTACHMENT_FILES;
   const sendBlock = composerSendBlock(composerAttachments.values());
   sendTaskButton.disabled = (!canCompose && !canBtw) || !hasText || (!canBtw && !!sendBlock);
   if (sendBlock) sendTaskButton.title = sendBlock;
@@ -5282,29 +5266,7 @@ taskInput.addEventListener("keydown", (event) => {
 
 jumpLatestButton.addEventListener("click", () => chatTimeline.jumpToLatest());
 
-addAttachmentButton.addEventListener("click", async () => {
-  setChatDrawer(true);
-  try {
-    await ensureComposerControl();
-  } catch (error) {
-    showError(error);
-    return;
-  }
-  const requestId = crypto.randomUUID();
-  const ready = [...composerAttachments.values()].flatMap((item) =>
-    item.state === "ready" && item.attachment ? [item.attachment] : [],
-  );
-  void window.overseer.attachments
-    .pick({
-      requestId,
-      existingCount: ready.length,
-      existingSizeBytes: ready.reduce((total, item) => total + item.sizeBytes, 0),
-    })
-    .then((result) => {
-      if (!result.available) throw new Error(result.reason);
-    })
-    .catch(showError);
-});
+addAttachmentButton.title = "Brain does not accept file attachments";
 
 window.overseer.attachments.onUpdate((update) => {
   if (

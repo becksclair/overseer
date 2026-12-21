@@ -11007,9 +11007,11 @@ test("get_call_weather reads a measurement arriving after the typed Brain reques
     await until(() => fixture.requests.length === 2);
     const [first, second] = fixture.requests;
     expect(first!.tools).toContain("get_call_weather");
-    expect(first!.deviceContext.split("\n")[0]).toBe(
+    expect(first!.deviceContext).toContain(
       "Device context: Overseer conversation device: Mac (macOS).",
     );
+    expect(first!.tools).toContain("find_nearby_place");
+    expect(first!.deviceContext).toContain("find_nearby_place");
     expect(first!.deviceContext).toContain("Test Borough");
     expect(call.gateway.created[0]!.persona.effectiveLiveInstructions).toContain(
       "find_nearby_place",

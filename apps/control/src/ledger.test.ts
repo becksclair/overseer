@@ -2450,6 +2450,37 @@ describe("SQLite ledger", () => {
     ledger.close();
   });
 
+  test("migration keeps the previous task title in the owning library without carrying over the task", () => {
+    const ledger = t3Ledger(":memory:");
+    try {
+      const epoch = startBoundSession(
+        ledger,
+        "phone",
+        "openai",
+        "android",
+        operatorBinding("phone", "thread"),
+        DEFAULT_VOICE_SETTINGS,
+        "my-device",
+      );
+      ledger.appendEvent("phone", epoch, accepted("accepted"));
+      ledger.appendEvent("phone", epoch, {
+        eventId: "done",
+        type: "TaskCompleted",
+        source: "operator",
+        ingestionPolicy: "eligible",
+        taskId: "task-1",
+        payload: { summary: "Finished" },
+      });
+      ledger.retireLegacyOperators();
+      expect(ledger.sessionCatalogSession("my-device", "phone", true)?.library).toEqual({
+        title: "Build",
+        state: "ready",
+      });
+    } finally {
+      ledger.close();
+    }
+  });
+
   test("only the owning Android library includes the current generation's task title and state", () => {
     const ledger = t3Ledger(":memory:");
     const epoch = startBoundSession(

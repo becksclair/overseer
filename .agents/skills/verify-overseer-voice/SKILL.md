@@ -16,7 +16,7 @@ For Android, follow [the emulator voice runbook](../../../docs/testing/android-o
 One command launches everything, drives the call and tears it down:
 
 ```sh
-bun run voice:selftest --say "Which git branch is the overseer project on right now?" \
+bun run voice:selftest --with-brain --say "Which git branch is the overseer project on right now?" \
                        --say "Thanks. What's two plus two?"
 ```
 
@@ -50,7 +50,7 @@ Scripted lines cannot answer her. To talk with her (persona work, a demo, an ope
 that needs an answer), keep the call up and give each line as it is needed:
 
 ```sh
-bun run voice:selftest --converse 8799   # run in the background
+bun run voice:selftest --with-brain --converse 8799   # run in the background
 curl -s -d "Hi, it's me." http://127.0.0.1:8799/say        # speaks; returns what she said back
 curl -s -X POST http://127.0.0.1:8799/listen               # returns what she says next
 curl -s -d /abs/path/bang.wav http://127.0.0.1:8799/play   # plays a sound into the call

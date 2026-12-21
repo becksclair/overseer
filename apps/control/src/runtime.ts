@@ -240,7 +240,7 @@ import {
   type PreparedSession,
   type SessionBootstrap,
 } from "./service.ts";
-import type { CallMotion } from "./phone-mcp.ts";
+import type { CallMotion } from "./device-tools.ts";
 import {
   applicableCandidates,
   chooseTandem,
@@ -580,6 +580,7 @@ export type OperatorRuntimeOptions = Omit<
     /** Multi-driver managers can check the generation's own backend before a queue claim. */
     probeGeneration?(voiceSessionId: string, threadGeneration: number): Promise<void>;
     /** Active Brain provider/model catalog entry for Operator effort settings. */
+    brainSelection?(model: OperatorModelSelection): OperatorModelSelection;
     brainCapabilities?(): import("@overseer/protocol").BrainCapabilities;
   };
   t3Inspector?: T3ThreadWatcherOptions["inspector"];
@@ -6376,9 +6377,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         // A brain generation keeps the model it was created with until the next Reset.
         if (choice && ledger.operatorGeneration(sessionId)?.driver === "brain")
           throw new Error("Reset the session to change the brain's model");
-        // Opening a session reads its model, so only a change creates the thread.
-        if (!binding && !choice)
-          return modelChoice(operatorModel(ledger.sessionSettings(sessionId).desired));
+        if (!binding && !choice) {
+          const selected = operatorModel(ledger.sessionSettings(sessionId).desired);
+          return modelChoice(options.operators.brainSelection?.(selected) ?? selected);
+        }
         const target = binding
           ? targetFromBinding(binding)
           : (await createThread(sessionId)).target;

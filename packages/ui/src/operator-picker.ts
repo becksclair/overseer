@@ -1,15 +1,4 @@
 import type { OperatorModelChoice, SettingsCapabilities } from "@overseer/protocol";
-import { createElement } from "react";
-import { createRoot } from "react-dom/client";
-import { OperatorModelPage } from "./operator-model-page";
-
-type PickerHost = {
-  ensureSession(): Promise<string>;
-  capabilities(search?: string): Promise<SettingsCapabilities>;
-  read(sessionId: string): Promise<OperatorModelChoice>;
-  save(sessionId: string, choice: OperatorModelChoice): Promise<OperatorModelChoice>;
-};
-
 type Providers = SettingsCapabilities["operator"]["providers"];
 
 export async function includeCurrentModel(
@@ -34,113 +23,48 @@ export async function includeCurrentModel(
   return providers;
 }
 
-export function mountOperatorPicker(container: HTMLElement, host: PickerHost) {
+export function mountBrainModel(
+  container: HTMLElement,
+  read: (id: string) => Promise<OperatorModelChoice>,
+) {
   const button = document.createElement("button");
   button.type = "button";
   button.className = "operator-picker-trigger";
-  button.setAttribute("aria-label", "Choose operator model and reasoning");
-  button.setAttribute("aria-haspopup", "dialog");
-  button.title = "Choose operator model and reasoning";
-  const icon = document.createElement("span");
-  icon.className = "chat-provider-icon";
-  icon.setAttribute("aria-hidden", "true");
-  button.append(icon);
-  container.append(button);
-
-  const dialog = document.createElement("dialog");
-  dialog.className = "operator-picker-dialog";
-  dialog.setAttribute("aria-label", "Operator model");
-  dialog.tabIndex = -1;
-  document.body.append(dialog);
-  const root = createRoot(dialog);
+  button.setAttribute("aria-label", "Brain model and reasoning effort");
+  const label = document.createElement("span");
+  label.className = "brain-model-label";
+  button.append(label);
+  const info = document.createElement("div");
+  info.className = "brain-model-info";
+  info.popover = "auto";
+  button.popoverTargetElement = info;
+  container.append(button, info);
 
   let sessionId: string | undefined;
-  let openedFor: string | undefined;
-  let ticket = 0;
-  function display(selection?: OperatorModelChoice) {
-    icon.dataset.provider = selection?.instanceId.toLowerCase() ?? "";
+  function show(selection?: OperatorModelChoice) {
+    label.textContent = selection?.model.toLowerCase().includes("deepseek") ? "DS" : "AI";
     button.title = selection
       ? [selection.model, selection.effort].filter(Boolean).join(" · ")
-      : "Choose operator model and reasoning";
+      : "Brain";
+    info.textContent = button.title.replace(
+      /^accounts\/fireworks\/routers\/deepseek-v4p1-flash-(\d+)-ultrafast/,
+      "DeepSeek V4.1 Flash $1 Ultrafast",
+    );
+    button.hidden = !selection;
   }
-  dialog.addEventListener("close", () => {
-    if (dialog.open) return;
-    ticket++;
-    openedFor = undefined;
-    root.render(null);
-  });
-  async function catalog(search?: string) {
-    const { operator } = await host.capabilities(search);
-    if (!operator.available) throw new Error("Operator model catalog is unavailable.");
-    return operator.providers;
-  }
-  button.addEventListener("click", async () => {
-    const opening = ++ticket;
-    const active = () => ticket === opening && dialog.open;
-    function render(
-      message: string,
-      providers: SettingsCapabilities["operator"]["providers"] = [],
-      current?: OperatorModelChoice,
-    ) {
-      root.render(
-        createElement(OperatorModelPage, {
-          key: opening + (current ? "-ready" : "-loading"),
-          dialog,
-          providers,
-          current,
-          message,
-          searchCatalog: catalog,
-          save: async (choice) => {
-            if (!active() || !openedFor || button.disabled)
-              throw new Error("The current thread changed.");
-            const result = await host.save(openedFor, choice);
-            if (active()) {
-              display(result);
-              dialog.close();
-            }
-          },
-        }),
-      );
-    }
-    dialog.showModal();
-    render("Loading models…");
-    try {
-      const id = sessionId ?? (await host.ensureSession());
-      if (!active()) return;
-      if (button.disabled || (sessionId && id !== sessionId)) {
-        dialog.close();
-        return;
-      }
-      openedFor = id;
-      const [providers, current] = await Promise.all([catalog(), host.read(id)]);
-      if (!active()) return;
-      display(current);
-      if (!providers.some((provider) => provider.models.length || provider.omitted_models))
-        throw new Error("No operator models available.");
-      const complete = await includeCurrentModel(providers, current, catalog);
-      if (active()) render("", complete, current);
-    } catch (error) {
-      if (active()) render(error instanceof Error ? error.message : "Unable to load models.");
-    }
-  });
+  show();
   return {
-    setSession(id: string | undefined, busy: boolean) {
-      if (id !== sessionId) {
-        if (sessionId !== undefined && dialog.open) dialog.close();
-        sessionId = id;
-        display();
-        // A session read started before the page opened must not overwrite a later selection.
-        const reading = ticket;
-        if (id)
-          void host
-            .read(id)
-            .then((value) => {
-              if (id === sessionId && !dialog.open && ticket === reading) display(value);
-            })
-            .catch(() => {});
-      }
-      if (busy && openedFor && dialog.open) dialog.close();
-      button.disabled = busy;
+    setSession(id: string | undefined) {
+      if (id === sessionId) return;
+      sessionId = id;
+      info.hidePopover();
+      show();
+      if (id)
+        void read(id)
+          .then((value) => {
+            if (id === sessionId) show(value);
+          })
+          .catch(() => {});
     },
   };
 }

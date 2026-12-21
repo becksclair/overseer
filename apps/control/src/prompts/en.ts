@@ -1,4 +1,4 @@
-import type { MotionActivity } from "../phone-mcp.ts";
+import type { MotionActivity } from "../device-tools.ts";
 
 export interface ControlPrompts {
   readonly noDeviceBrain: string;

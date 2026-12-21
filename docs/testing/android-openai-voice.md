@@ -124,7 +124,7 @@ bun run android:install
 bun run android:voice:selftest --device "$ANDROID_SERIAL" --driver "$OVERSEER_ANDROID_DRIVER"
 ```
 
-The self-test requires the same live OpenAI credential and Brain configuration as desktop. It runs a
+The self-test requires the same live OpenAI credential and Brain configuration as desktop. Export `OVERSEER_BRAIN_MODEL` and `OVERSEER_FIREWORKS_KEY_FILE` for DeepSeek in the test shell. The disposable daemon does not source the desktop daemon environment. It runs a
 disposable daemon, exchanges a one-time enrollment ticket through debug instrumentation and
 `adb reverse`, arms the audio driver, and accepts the Android microphone prompt on the first call through the Device panel. The
 caller names only the file. The default verdict requires the four words in order in both
@@ -138,8 +138,7 @@ Read `spoken-answer.json` for the verdict, `ledger.json` for the task, and
 `audio/recording.m4a` for the full conversation. Repeat `--say "…"` for custom turns,
 which check for spoken replies without a challenge or paid transcription. Cleanup
 hangs up the call, removes the challenge, clears the QA app data and removes the
-temporary reverse routes, verifies archival of its bound T3 operator thread, and stops
-the disposable daemon. The AVD stays available for the next run.
+temporary reverse routes, stops the disposable daemon, and removes its private Brain ledger. The AVD stays available for the next run.
 
 ### Provider-free audio probe
 

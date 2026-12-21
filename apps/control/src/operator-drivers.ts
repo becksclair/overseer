@@ -406,14 +406,17 @@ export class OperatorDrivers implements OperatorManagerContract {
         new OperatorBackendError("No active Brain generation for this session"),
       );
     }
+    const brainModel = this.brainSelection(model);
+    return this.#brain.create(voiceSessionId, threadGeneration, brainModel, runtimeMode, options);
+  }
+
+  brainSelection(model: OperatorModelSelection): OperatorModelSelection {
     const effort = this.#resolveBrainEffort(model.options);
-    const brainModel: OperatorModelSelection = {
+    return {
       instanceId: this.#brainProvider,
       model: this.#brainModel,
       options: effort !== undefined ? [{ id: "reasoningEffort", value: effort }] : [],
     };
-    // Without a credential the thread still opens; each prompt is then rejected as unavailable.
-    return this.#brain.create(voiceSessionId, threadGeneration, brainModel, runtimeMode, options);
   }
 
   #resolveBrainEffort(options: OperatorModelSelection["options"]): string | undefined {

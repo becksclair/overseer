@@ -105,8 +105,7 @@ import {
 } from "./learning-routine.ts";
 import { routineRunSummary, type RoutineExecutor, type RoutineTandems } from "./routine-runs.ts";
 import type { RoutineOwner } from "./routine-transcripts.ts";
-import { phoneOperatorThread } from "./phone-access.ts";
-import { createPhoneMcpHandler, type CallMotion } from "./phone-mcp.ts";
+import { createDeviceActions, deviceTools, type CallMotion } from "./device-tools.ts";
 import {
   BTW_HTTP_BODY_MAX_BYTES,
   handleBtwHttpRequest,
@@ -604,7 +603,6 @@ export type ControlServiceOptions = {
   authenticate?: AuthPredicate;
   /** Look up the installed client at request time. It can be installed after the Mac app starts. */
   resolveWindowCapture?: () => CaptureWindow | undefined;
-  phoneMcpKey?: string;
   portableRead?: { bind(context: { isCurrent: () => boolean }): PortableReadBinding };
   hindsight?: Pick<HindsightIntegration, "bind" | "beginLiveCapture">;
   obsidianRead?: () => ObsidianReadBinding | undefined;
@@ -1218,9 +1216,7 @@ function describeConversationDevice(
       )
     : "";
   const identity = prompts.conversationDeviceIdentity(surface, detail, delivery, clock);
-  // A connected device can support actions that the Brain cannot call.
-  if (driver === "brain") return identity;
-
+  if (driver === "brain" && !hasMapActions) return identity;
   const directions =
     hasMapActions && owner === "desktop"
       ? prompts.directionsMacMaps
@@ -1588,9 +1584,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
     onSettled: () => routines.drain(),
     onError: options.onError,
   });
-  function actionTarget(threadId: string) {
-    return targetFor(ledger.operatorActionSession(threadId));
-  }
   function targetFor(session: ReturnType<Ledger["actionSession"]>, requireActionProvider = true) {
     if (!session) return;
     for (const [socket, data] of clients) {
@@ -1958,28 +1951,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
       ...(result.motion ? { motion: result.motion } : {}),
     };
   }
-  const phoneMcp = createPhoneMcpHandler({
-    endVoiceCall: async (threadId, reason) => {
-      const target = actionTarget(threadId);
-      if (!target) {
-        return { ok: false, reason: "No active Overseer session found for this operator." };
-      }
-      if (!options.requestVoiceCallEnd) {
-        return { ok: false, reason: "Ending the active voice call is unavailable on this daemon." };
-      }
-      return await options.requestVoiceCallEnd({
-        sessionId: target.session.sessionId,
-        reason: reason ?? "Assistant ended the voice call",
-      });
-    },
-    handoff: async (threadId, action) => {
-      const target = actionTarget(threadId);
+  const deviceAction = createDeviceActions({
+    handoff: async (sessionId, action) => {
+      const target = targetFor(ledger.actionSession(sessionId));
       if (!target?.socket || target.session.owner !== "desktop")
         return { status: "unavailable", message: "A connected Mac must own this conversation." };
       return handoffs.send(action);
     },
-    dispatch: async (threadId, action) => {
-      const target = actionTarget(threadId);
+    dispatch: async (sessionId, action) => {
+      const target = targetFor(ledger.actionSession(sessionId));
       if (!target?.socket)
         return {
           status: "unavailable",
@@ -2001,7 +1981,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         target.session.epoch,
         action,
       );
-      if (actionTarget(threadId)?.socket !== target.socket)
+      if (targetFor(ledger.actionSession(sessionId))?.socket !== target.socket)
         return {
           status: "unavailable",
           message: "The owning connection changed before the action was confirmed.",
@@ -2188,44 +2168,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
         }
         bunServer.timeout(request, 30);
         return await options.connectorEvents.handleWebhook(token, request);
-      }
-      if (url.pathname === "/v1/phone/mcp") {
-        const threadId = options.phoneMcpKey && phoneOperatorThread(request, options.phoneMcpKey);
-        if (!threadId)
-          return errorResponse("unauthorized", "Operator authentication required", 401);
-        const target = actionTarget(threadId);
-        if (!target || (target.session.owner === "desktop" && !target.socket))
-          return errorResponse(
-            "forbidden",
-            "No supported session is active for this operator",
-            403,
-          );
-        const origin = request.headers.get("origin");
-        if (origin !== null && origin !== `http://127.0.0.1:${bunServer.port}`)
-          return errorResponse("forbidden", "Unexpected MCP origin", 403);
-        bunServer.timeout(request, 90);
-        if (request.method !== "POST") return phoneMcp(request, threadId, target.session.owner);
-        let body: string;
-        try {
-          body = await readBoundedRequestBody(request, 64 * 1024);
-        } catch (error) {
-          return errorResponse(
-            "invalid_request",
-            "Invalid MCP body",
-            error instanceof RequestBodyTooLarge ? 413 : 400,
-          );
-        }
-        return phoneMcp(
-          new Request(request.url, {
-            method: "POST",
-            headers: request.headers,
-            body,
-            signal: request.signal,
-          }),
-          threadId,
-          target.session.owner,
-          target.socket?.data.intentActions,
-        );
       }
       const authenticated = principal(await authenticate(request));
       if (!authenticated) return errorResponse("unauthorized", "Unauthorized", 401);
@@ -6866,6 +6808,18 @@ export function createControlService(options: ControlServiceOptions = {}) {
             onEvent: options.onVoiceCallToolEvent,
           })
         : undefined;
+      const device =
+        !lookup &&
+        !ephemeralReplay &&
+        !phoneCallSession &&
+        initialTrustTier === "owner" &&
+        (trigger === "user" || allowVoicePlugins) &&
+        ledger.operatorGeneration(sessionId)?.driver === "brain"
+          ? targetFor(ledger.actionSession(sessionId))
+          : undefined;
+      const actions = device?.socket
+        ? deviceTools(device.session.owner, !!device.socket.data.intentActions)
+        : [];
       const ownerVisuals =
         !!options.apparition &&
         !lookup &&
@@ -7018,6 +6972,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...(moveTool ? [moveTool] : []),
           ...(weather ? [getCallWeather] : []),
           ...(sceneHost?.phoneActive() ? [sceneHostTool] : []),
+          ...actions,
           ...(ownerWeb?.tools ?? []),
           ...(ownerVisuals ? [voicePlaces] : []),
           ...(memory?.tools ?? []),
@@ -7035,6 +6990,25 @@ export function createControlService(options: ControlServiceOptions = {}) {
         async invoke(name, args, call) {
           if (call.signal?.aborted || !isCurrentRun() || !sameOwner()) return denied;
           if (!(await admissionAccepted) || call.signal?.aborted || !isCurrentRun()) return denied;
+          if (device?.socket && actions.some((tool) => tool.name === name)) {
+            const active = () =>
+              isOwnerCurrent() &&
+              !call.signal?.aborted &&
+              targetFor(ledger.actionSession(sessionId))?.socket === device.socket;
+            if (!active()) return denied;
+            const result = await deviceAction(
+              sessionId,
+              device.session.owner,
+              !!device.socket.data.intentActions,
+              name,
+              args,
+              call.signal,
+              JSON.stringify([sessionId, expected.threadGeneration]),
+            );
+            if (!active()) return denied;
+            turnTainted = true;
+            return { kind: "untrusted", source: "device", data: result.structuredContent };
+          }
           if (ownerWeb?.tools.some((tool) => tool.name === name)) {
             if (!isOwnerCurrent()) return denied;
             const result = await ownerWeb.invoke(name, args, call);

@@ -597,7 +597,7 @@ describe("brain driver", () => {
     }
   });
 
-  test("Brain sees the enrolled phone identity without instructions for absent tools", async () => {
+  test("Brain sees the enrolled phone identity and its supported native actions", async () => {
     const deviceId = crypto.randomUUID();
     const { fixture, openLedger, start } = await daemonParts(() => ({ kind: "device", deviceId }));
     const ledger = openLedger("brain");
@@ -613,11 +613,10 @@ describe("brain driver", () => {
       control.send({ ...task("phone", control.epoch, "c1", "Ready?"), source: "android" });
       await until(() => outcomes(ledger, "phone").length === 1);
       const request = fixture.requests[0]!;
-      expect(request.tools).not.toContain("find_android_intents");
-      expect(request.tools).not.toContain("find_nearby_place");
-      expect(request.deviceContext).toBe(
-        "Device context: Overseer conversation device: Android phone.",
-      );
+      expect(request.tools).toContain("find_android_intents");
+      expect(request.tools).toContain("find_nearby_place");
+      expect(request.deviceContext).toContain("Android phone");
+      expect(request.deviceContext).toContain("find_android_intents");
     } finally {
       control.close();
       await runtime.close();
@@ -4016,8 +4015,17 @@ describe("brain driver", () => {
         fwLedger.startSessionConnection(sessionId, "openai", "desktop");
         const socket = await connect(fwRuntime.port!, sessionId);
         fwSockets.push(socket);
+        const modelUrl = `${base}/sessions/${sessionId}/operator-model`;
+        const preview = await (await fetch(modelUrl)).json();
+        expect(preview).toMatchObject({
+          instanceId: FIREWORKS_PROVIDER,
+          model: FIREWORKS_BRAIN_MODEL,
+          effort: effort === "medium" ? "high" : effort,
+        });
+        expect(fwLedger.operatorBinding(sessionId)).toBeUndefined();
         socket.send(task(sessionId, socket.epoch, `fw-${effort}`, `Hello at ${effort}`));
         await until(() => outcomes(fwLedger, sessionId).length === 1);
+        expect(await (await fetch(modelUrl)).json()).toEqual(preview);
       }
       // Supported efforts reach Fireworks verbatim; unsupported "medium" falls back to "high".
       expect(fireworks.requests.map((r) => r.reasoningEffort)).toEqual([
