@@ -673,7 +673,33 @@ test("es-ES closes after multi-clause goodbyes with muchísimas gracias and wrap
 test.each([
   ["Night.", "Bye.", "", 0],
   ["Night.", "Did you say goodnight?", "Yes, bye.", 1],
-  ["I'm super tired, heading off to sleep now, goodnight!", "Goodbye.", "Yeah, bye.", 1],
+  ["Night.", "Did you say goodnight?", "Yes.", 0],
+  ["Night.", "Are you saying goodbye?", "Yep.", 0],
+  ["Bye.", "You can take care of that tomorrow.", "Alright darling.", 0],
+  ["Bye.", "I see you found the file.", "Alright darling.", 0],
+  ["Bye.", "You heading off, Bex?", "Yep.", 1],
+  ["Bye.", "Okay, are you leaving?", "Yep.", 1],
+  ["Bye.", "Did you say you were leaving?", "Yes.", 0],
+  ["Bye.", "Oh, you leaving?", "Yep, talk tomorrow.", 1],
+  ["Bye.", "Oh, you leaving?", "Alright darling.", 0],
+  ["Bye.", "Oh, you leaving?", "Yeah.", 1],
+  ["Bye.", "Are you leaving?", "No, I meant buy.", 0],
+  ["Bye.", "Bye, Bex.", "Yep, talk tomorrow.", 1],
+  ["Bye.", "Goodbye!", "Alright darling.", 1],
+  ["Bye.", "Goodbye!", "Catch you later!", 1],
+  ["Bye.", "Goodbye!", "See you tomorrow.", 1],
+  ["Bye.", "Goodbye!", "See you tomorrow at noon?", 0],
+  ["Bye.", "See you later Bex", "Alright darling.", 1],
+  ["Bye.", "Take care Kate", "Alright darling.", 1],
+  ["Bye.", "Take Care.", "Alright darling.", 1],
+  ["Bye.", "Catch you later Bex.", "Alright darling.", 1],
+  ["Bye.", "Take care of it.", "Alright darling.", 0],
+  ["Bye.", "See you there.", "Alright darling.", 0],
+  ["Bye.", "Goodbye!", "Alright darling, one more thing.", 0],
+  ["Bye.", "Goodbye!", "Yep, talk tomorrow about the budget.", 0],
+  ["Bye.", "Goodbye!", "No, wait. Talk tomorrow.", 0],
+  ["Bye.", "Goodbye!", "Yeah, no.", 0],
+  ["Bye.", "It might rain.", "Alright darling.", 0],
   ["He said, goodbye.", "Goodbye.", "Yeah, bye.", 0],
   ["Bye.", "Goodbye!", "", 0],
   ["That's it.", "Bye!", "", 0],
@@ -786,3 +812,197 @@ test.each([
     expect(ended).toBe(Number(expected));
   },
 );
+
+test.each([
+  ["Oh well, I'm so sleepy. Already tucked in bed. Good night.", "Good night, darling."],
+  ["I'm super tired, heading off to sleep now, goodnight!", "Goodbye."],
+  ["I'm off to bed. Goodnight, Kate.", "Sleep well. Goodnight."],
+  ["I have to go now. Bye.", "Bye!"],
+  ["I have to go. Bye bye.", "Bye!"],
+  ["I'm leaving. Bye for now.", "Take care."],
+  ["I'm heading out. Bye, Kate.", "Take care, okay?"],
+  [
+    "Well, I'm so sleepy. Already tucked in bed. Good night.",
+    "Mm, goodnight, Bex. Sleep well, yeah?",
+  ],
+] as const)("a clear departure needs only a spoken goodbye: %s", (caller, reply) => {
+  let ended = 0;
+  let playing = true;
+  const call = new SpokenFarewell(
+    () => ended++,
+    () => playing,
+  );
+  call.hear("user", caller, 100);
+  jest.advanceTimersByTime(3000);
+  expect(ended).toBe(0);
+  call.hear("assistant", reply, 900);
+  jest.advanceTimersByTime(3000);
+  expect(ended).toBe(0);
+  playing = false;
+  jest.advanceTimersByTime(600);
+  expect(ended).toBe(1);
+});
+
+test.each([
+  ["The forecast is rain. Bye.", "Bye."],
+  ["The baby is tucked in bed. Good night.", "Good night!"],
+  ["I'm not going to bed. Good night.", "Good night!"],
+  ["If I were going to bed, good night.", "Good night!"],
+  ["She said I'm going to bed. Good night.", "Good night."],
+  ["I'm off to bed. Good night.", "Are you heading off?"],
+  ["I'm off to bed. Good night.", "Goodnight. Wait, which day?"],
+  ["I'm off to bed. Good night. Wait, one more thing.", "Good night."],
+  ["Alright darling.", "Bye!"],
+  ["Yep, talk tomorrow.", "Bye!"],
+] as const)("ambiguous signoff stays open: %s / %s", (caller, reply) => {
+  const call = new SpokenFarewell(() => {
+    throw new Error("unexpected hangup");
+  });
+  call.hear("user", caller, 100);
+  call.hear("assistant", reply, 900);
+  jest.advanceTimersByTime(4000);
+});
+
+test.each(["speech", "words"])(
+  "abandoning a bedtime goodbye clears the exchange on %s",
+  (event) => {
+    const call = new SpokenFarewell(() => {
+      throw new Error("stale goodbye");
+    });
+    call.hear("user", "I'm off to bed. Goodnight.", 100);
+    call.hear("assistant", "Goodnight, darling.", 900);
+    jest.advanceTimersByTime(1300);
+    if (event === "speech") call.speechStarted();
+    else call.hear("user", "Wait, one more thing.", 1500);
+    jest.advanceTimersByTime(3000);
+    call.hear("user", "What is nine plus two?", 4500);
+    call.hear("assistant", "Eleven.", 6000);
+    call.hear("user", "Alright darling.", 7100);
+    jest.advanceTimersByTime(3000);
+  },
+);
+
+test("a listening sound in the middle of the caller's sentence preserves the bedtime context", () => {
+  let ended = 0;
+  const call = new SpokenFarewell(() => ended++);
+  call.hear("user", "Well, I'm so", 11200);
+  call.hear("assistant", "Oh.", 11600);
+  jest.advanceTimersByTime(600);
+  call.hear("user", " sleepy Already tucked in bed—good", 12000);
+  call.hear("assistant", "Goodnight", 14400);
+  call.hear("user", "night", 14400);
+  call.hear("assistant", ", Bex. Sleep soft.", 16200);
+  jest.advanceTimersByTime(2000);
+  expect(ended).toBe(1);
+});
+
+test.each([
+  ["Me voy a dormir. Buenas noches.", "Buenas noches, cariño.", "", 1],
+  ["Me tengo que ir. Chao.", "Chao.", "", 1],
+  ["Me voy ya. Adiós.", "Adiós.", "", 1],
+  ["Me voy. Hasta pronto.", "Hasta pronto.", "", 1],
+  ["No me voy. Adiós.", "Adiós.", "", 0],
+  ["Adiós.", "¿Te vas?", "Sí.", 1],
+  ["Adiós.", "¿Te vas, cariño?", "Sí.", 1],
+  ["Adiós.", "¿Vale, te vas?", "Sí.", 1],
+  ["Adiós.", "¿Has dicho adiós?", "Sí.", 0],
+  ["Adiós.", "Adiós.", "Vale, cariño.", 1],
+  ["Adiós.", "Adiós.", "Hablamos mañana.", 1],
+  ["Adiós.", "Adiós.", "Vale, cariño, espera.", 0],
+] as const)("Spanish intent and returned goodbyes: %s / %s / %s", (caller, reply, next, count) => {
+  let ended = 0;
+  const call = new SpokenFarewell(() => ended++, undefined, { locale: "es-ES" });
+  call.hear("user", caller, 10);
+  call.hear("assistant", reply, 800);
+  if (next) call.hear("user", next, 2000);
+  jest.advanceTimersByTime(3000);
+  expect(ended).toBe(count);
+});
+
+test.each([
+  ["I'm off to bed.", "Cozy in there?", "Good night.", 1],
+  ["I'm tucked in bed.", "Is the rain keeping you awake?", "No, wait. Good night.", 0],
+  ["I'm not going to bed.", "Still awake?", "Good night.", 0],
+  ["I'm off to bed.", "Sleepy?", "Wait, can we keep talking?", 0],
+] as const)(
+  "uses only an immediate departure as context for a separate signoff: %s / %s / %s",
+  (first, reply, second, count) => {
+    let ended = 0;
+    const call = new SpokenFarewell(() => ended++);
+    call.hear("user", first, 10);
+    call.hear("assistant", reply, 900);
+    call.hear("user", second, 1500);
+    call.hear("assistant", "Goodnight, darling.", 2500);
+    jest.advanceTimersByTime(3000);
+    expect(ended).toBe(count);
+  },
+);
+
+test("resuming the conversation discards earlier departure context", () => {
+  const call = new SpokenFarewell(() => {
+    throw new Error("stale bedtime");
+  });
+  call.hear("user", "I'm off to bed.", 10);
+  call.hear("assistant", "Sleepy?", 900);
+  call.hear("user", "Actually, what makes a rainbow?", 1500);
+  call.hear("assistant", "Sunlight and rain.", 2500);
+  call.hear("user", "Bye.", 4000);
+  call.hear("assistant", "Bye.", 4900);
+  jest.advanceTimersByTime(3000);
+});
+
+test.each([
+  ["Goodnight, darling.", "", 1],
+  ["Goodnight, darling. Sleep well, yeah?", "", 1],
+  ["Goodnight, darling. Sleep well, yeah?", " Bye.", 1],
+  ["Goodnight, darling.", " Sleep well, yeah?", 1],
+  ["Goodnight, darling. Sleep well,", " yeah?", 1],
+  ["Goodnight, darling. Sleep well, ", "yeah?", 1],
+  ["Goodnight, darling.", " Wait, are you still there?", 0],
+] as const)(
+  "a returned goodbye during bedtime playout replaces the pending close: %s",
+  (reply, tail, expected) => {
+    let ended = 0;
+    const call = new SpokenFarewell(() => ended++);
+    call.hear("user", "I'm off to bed. Goodnight.", 100);
+    call.hear("assistant", reply, 900);
+    jest.advanceTimersByTime(1100);
+    call.speechStarted();
+    jest.advanceTimersByTime(900);
+    expect(ended).toBe(0);
+    call.hear("user", "Catch you later.", 2100);
+    call.hear("assistant", tail, 2300);
+    jest.advanceTimersByTime(2000);
+    expect(ended).toBe(expected);
+  },
+);
+
+test("a fast clarification can start before the transcript of an unexpected bye", () => {
+  let ended = 0;
+  const call = new SpokenFarewell(() => ended++);
+  call.hear("user", "What makes a rainbow?", 14200);
+  call.hear("assistant", "Sunlight and rain.", 25600);
+  jest.advanceTimersByTime(10600);
+  call.hear("assistant", " Oh,", 36000);
+  call.hear("user", " Bye", 36000);
+  call.hear("assistant", " you leaving?", 36400);
+  jest.advanceTimersByTime(6000);
+  expect(ended).toBe(0);
+  call.hear("user", "Yep.", 45000);
+  jest.advanceTimersByTime(2500);
+  expect(ended).toBe(1);
+});
+
+test.each([
+  ["en", "I'm off", "Mm,", " to bed. Goodnight.", "Goodnight."],
+  ["es-ES", "Me tengo", "Ajá.", " que ir. Adiós.", "Adiós."],
+] as const)("a listening cue keeps a %s departure together", (locale, start, cue, rest, reply) => {
+  let ended = 0;
+  const call = new SpokenFarewell(() => ended++, undefined, { locale });
+  call.hear("user", start, 100);
+  call.hear("assistant", cue, 900);
+  call.hear("user", rest, 1000);
+  call.hear("assistant", reply, 1800);
+  jest.advanceTimersByTime(2500);
+  expect(ended).toBe(1);
+});
