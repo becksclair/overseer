@@ -66,6 +66,7 @@ const stale = () => denied("Memory tool binding is no longer active");
 export class HindsightIntegration {
   readonly #pendingRetains = new Set<Promise<RetainResult | undefined>>();
   readonly #live: HindsightLiveQueue;
+  readonly ownerCard;
   #wakeLive?: (scope: HindsightScope) => void;
   #closing: Promise<void> | undefined;
 
@@ -75,6 +76,8 @@ export class HindsightIntegration {
     private readonly onCaptureError?: (message: string) => void,
   ) {
     this.#live = new HindsightLiveQueue(receipts, memory.destination);
+    if (memory instanceof CollectiveMemory)
+      this.ownerCard = memory.ownerCardCache(receipts.database);
   }
 
   get captureEnabled() {

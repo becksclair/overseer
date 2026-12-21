@@ -529,6 +529,25 @@ try {
       await rules.getByText("When drafting together, wait for me to say send.").waitFor();
       await panel.waitFor({ state: "hidden" });
       await page.screenshot({ path: `test-results/standing-${colorScheme}.png` });
+      assert.equal(await rules.getByRole("button", { name: "Refresh instructions" }).count(), 0);
+      await press(rules, "Edit");
+      await rules.getByRole("textbox").fill("My unsaved edit");
+      const endpoint = "http://127.0.0.1:" + port + "/v1/settings/standing-instructions";
+      const headers = { authorization: "Bearer " + token, "content-type": "application/json" };
+      const {
+        instructions: [{ id, revision }],
+      } = await (await fetch(endpoint, { headers })).json();
+      const text = "Wait for my explicit send request.";
+      const saved = await fetch(endpoint, {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({ action: "update", id, revision, text }),
+      });
+      assert.equal(saved.status, 200);
+      await rules.getByText(text).waitFor({ timeout: 8000 });
+      assert.equal(await rules.getByRole("textbox").inputValue(), "My unsaved edit");
+      assert(await rules.getByRole("button", { name: "Save", exact: true }).isDisabled());
+      await press(rules, "Close editor");
       await press(rules, "Delete");
       await press(rules, "Confirm deletion");
       await rules.getByText("No standing instructions yet.").waitFor();

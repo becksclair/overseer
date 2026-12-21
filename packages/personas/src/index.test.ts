@@ -48,13 +48,28 @@ function fixture(overrides: Record<string, unknown> = {}) {
 }
 
 describe("persona packages", () => {
+  test("Kate and Marta leave the vocal register to the selected voice and keep expressive pauses", () => {
+    const personas = loadBundledPersonas();
+    for (const id of ["sky", "marta", "kate-public", "marta-public"]) {
+      expect(personas.get(id).raw.live).not.toMatch(
+        /medium-low|velvet alto|lower chest|speak from your chest|pitch|medio-bajo|alto terciopelo|más grave|resonancia abierta/iu,
+      );
+    }
+    const kate = personas.get("sky").raw.live;
+    expect(kate).toContain("hum a few notes");
+    expect(kate).toContain("a quick inhale");
+    const marta = personas.get("marta").raw.live;
+    expect(marta).toContain("tararear un par de notas");
+    expect(marta).toContain("una inspiración corta");
+  });
+
   test("bundled package hashes stay fixed for a given revision so installed ledgers can reopen", () => {
     const released: Record<string, string> = {
       "base:6": "c66a6694eda01dbf4456613b88334524220319e6d5948f0274eef58be66a61ae",
-      "kate-public:6": "3bc174986e643465def7a7c929b513de81d3a7e3c66136b8d33778d8c9ea5a4e",
-      "marta:6": "cc4f50ed500ba65f3906a0b48eec256ac8e9e9e6d77d3f342ff01c4d6f5a85d4",
-      "marta-public:7": "d178e0695ec516222c17d00a2b0501d063c1bfac303923a75f9789a03757d769",
-      "sky:14": "64eb0500050306fa279d54bc20d0541df122030795792cf40abfd36e0526a512",
+      "kate-public:7": "1113649626465cceec6090f2755140558f8836be30f80fc721252586ab6953b6",
+      "marta:8": "02d4e023802379b4be917ed949875753c670c945ec820d3aac4775d0317f0e41",
+      "marta-public:8": "03513d053316ebb431cd54d99db84d5535831e445ae87470a5166b899d5c15ac",
+      "sky:16": "805f8c7003ec66d9b12e41c92c0576999521db301a1e7c7290803329a34ff148",
     };
     for (const persona of loadBundledPersonas().all()) {
       const key = `${persona.id}:${persona.revision}`;
@@ -76,10 +91,10 @@ describe("persona packages", () => {
         .toSorted((a, b) => a.id.localeCompare(b.id)),
     ).toEqual([
       { id: "base", revision: 6 },
-      { id: "kate-public", revision: 6, audience: "public" },
-      { id: "marta", revision: 6 },
-      { id: "marta-public", revision: 7, audience: "public" },
-      { id: "sky", revision: 14 },
+      { id: "kate-public", revision: 7, audience: "public" },
+      { id: "marta", revision: 8 },
+      { id: "marta-public", revision: 8, audience: "public" },
+      { id: "sky", revision: 16 },
     ]);
     const base = registry.get("base");
     const marta = registry.get("marta");
@@ -112,8 +127,20 @@ describe("persona packages", () => {
       "Madrid Viva",
       "Norte Clara",
     ]);
-    expect(sky.voiceOptions?.openai?.map((v) => v.label)).toEqual(["Velvet Alto", "Marin"]);
-    expect(katePublic.voiceOptions?.openai?.map((v) => v.label)).toEqual(["Velvet Alto", "Marin"]);
+    expect(katePublic.voiceOptions?.openai).toEqual(sky.voiceOptions?.openai);
+    for (const voice of [
+      "gleam",
+      "coral",
+      "sage",
+      "shimmer",
+      "delta",
+      "halo",
+      "willow",
+      "pearl",
+      "quartz",
+    ]) {
+      expect(resolvePersonaVoice(sky, "openai", voice)).toBe(voice);
+    }
     expect(resolvePersonaVoice(martaPublic, "openai")).toBe("senda");
     expect(resolvePersonaVoiceOutputGainDb(marta, "openai")).toBe(3.5);
     expect(resolvePersonaVoiceOutputGainDb(martaPublic, "openai")).toBe(3.5);

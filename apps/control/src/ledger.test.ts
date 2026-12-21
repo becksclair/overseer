@@ -4683,18 +4683,18 @@ describe("SQLite ledger", () => {
       expect.objectContaining({ id: "base", revision: 6 }),
       expect.objectContaining({
         id: "kate-public",
-        revision: 6,
+        revision: 7,
         language: "en",
         audience: "public",
       }),
-      expect.objectContaining({ id: "marta", revision: 6, language: "es-ES" }),
+      expect.objectContaining({ id: "marta", revision: 8, language: "es-ES" }),
       expect.objectContaining({
         id: "marta-public",
-        revision: 7,
+        revision: 8,
         language: "es-ES",
         audience: "public",
       }),
-      expect.objectContaining({ id: "sky", revision: 14 }),
+      expect.objectContaining({ id: "sky", revision: 16 }),
     ]);
     ledger.database.query("DELETE FROM sessions WHERE session_id = ?").run("legacy-persona");
     expect(
@@ -5214,6 +5214,40 @@ test("schema 68 migrates a v67 ledger cleanly to add SkyPhone errand, inbox, dec
         createdAt: "2026-12-19T10:00:00.000Z",
       });
       expect(errand.errandId).toBe("errand_v68_test");
+    } finally {
+      migrated.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("upgrading a schema 71 ledger adds the owner card without disturbing WhatsApp subscriptions", () => {
+  const dir = mkdtempSync(join(tmpdir(), "overseer-ledger-v72-"));
+  const path = join(dir, "ledger.sqlite");
+  try {
+    const initial = new Ledger(path);
+    try {
+      initial.database.exec(`
+        DROP TABLE IF EXISTS hindsight_owner_card;
+        INSERT INTO whatsapp_subscription_defaults (event_name) VALUES ('subscription-canary');
+        PRAGMA user_version = 71;
+      `);
+    } finally {
+      initial.close();
+    }
+
+    const migrated = new Ledger(path);
+    try {
+      expect(
+        migrated.database.query("SELECT scope, entries FROM hindsight_owner_card").all(),
+      ).toEqual([]);
+      expect(
+        migrated.database.query("SELECT event_name FROM whatsapp_subscription_defaults").all(),
+      ).toContainEqual({ event_name: "subscription-canary" });
+      expect(migrated.database.query("PRAGMA user_version").get()).toEqual({
+        user_version: SCHEMA_VERSION,
+      });
     } finally {
       migrated.close();
     }

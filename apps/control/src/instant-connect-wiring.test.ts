@@ -1325,6 +1325,7 @@ describe("Control daemon Instant Connect wiring", () => {
       operators: fakeOperators(),
       instantConnect,
       liveContextFixture: {
+        ownerCard: [{ authority: "operator_policy", text: "SECRET_CARD_FACT" }],
         personalReferenceText: "SECRET_PERSONAL_NOTE: Private medical appointment Tuesday 15:00",
         learnedProcedures: [],
         hindsightStartupMemories: [
@@ -1347,8 +1348,7 @@ describe("Control daemon Instant Connect wiring", () => {
           attachInputs.push({
             providerSessionId: input.providerSessionId,
             warmedBriefing: input.warmedBriefing,
-            currentBriefing:
-              (await input.finishBriefing?.())?.currentBriefing ?? input.currentBriefing,
+            currentBriefing: (await input.finishBriefing?.()) ?? input.currentBriefing,
           });
           return {
             providerSessionId: input.providerSessionId,
@@ -1412,6 +1412,7 @@ describe("Control daemon Instant Connect wiring", () => {
     expect(warmRes.status).toBe(201);
     const { ticketId } = (await warmRes.json()) as { ticketId: string };
     const serializedWarmPayload = JSON.stringify(baseFake.created.at(-1)?.session ?? {});
+    expect(serializedWarmPayload).not.toContain("SECRET_CARD_FACT");
     expect(serializedWarmPayload).not.toContain("SECRET_PERSONAL_NOTE");
     expect(serializedWarmPayload).not.toContain("SECRET_MEMORY_FACT");
     expect(serializedWarmPayload).not.toContain("SECRET_DIALOGUE");
@@ -1452,6 +1453,7 @@ describe("Control daemon Instant Connect wiring", () => {
     expect(attachInputs).toHaveLength(1);
     expect(attachInputs[0]?.warmedBriefing).toBe("");
     const deliveredContext = JSON.stringify(attachInputs[0]?.currentBriefing ?? {});
+    expect(deliveredContext).toContain("SECRET_CARD_FACT");
     expect(deliveredContext).toContain("SECRET_PERSONAL_NOTE");
     expect(deliveredContext).toContain("SECRET_MEMORY_FACT");
     expect(deliveredContext).toContain("SECRET_DIALOGUE");
@@ -1880,6 +1882,10 @@ describe("Control daemon Instant Connect wiring", () => {
       operators: fakeOperators(),
       instantConnect,
       liveContextFixture: {
+        ownerCard: Array.from({ length: 40 }, (_, i) => ({
+          authority: "generated" as const,
+          text: `Card fact ${i} ${"x".repeat(968)} tail-${i}`,
+        })),
         personalReferenceText: bigPersonalRef,
         learnedProcedures: [],
         hindsightStartupMemories: [
@@ -2007,6 +2013,7 @@ describe("Control daemon Instant Connect wiring", () => {
     const thinkingFrames = socketA.sent.filter((e) => e.type === "session.thinking.append");
     expect(thinkingFrames.length).toBeGreaterThan(0);
     const thinkingJoined = thinkingFrames.map((e) => String(e.content ?? "")).join("\n");
+    expect(instrJoined + thinkingJoined).toContain("tail-39");
     expect(thinkingJoined).toContain("LATEST_CANARY");
     expect(thinkingJoined).toContain("[ambient_transcript untrusted=true]");
     expect(instrJoined).not.toContain("LATEST_CANARY");
