@@ -476,5 +476,6 @@ describe("createDecisionsClassifier hangup routing", () => {
     expect(visualChoice?.description).toContain("Excludes live-view questions");
     expect(noneChoice?.description).toContain("live-view question");
     expect(JSON.stringify(body.input)).toContain("sees the live view directly");
+    expect(JSON.stringify(body.input)).toContain("restore the camera require computer work");
   });
 });

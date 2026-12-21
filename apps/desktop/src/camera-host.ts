@@ -4,7 +4,8 @@
  * ends it. It holds the session itself so a hung or reloaded page cannot leave the daemon's copy
  * open.
  */
-import { sharedCamera } from "./cam-kontrol.ts";
+import { cameraStream } from "./cam-kontrol-stream.ts";
+import { activeShare } from "./cam-kontrol.ts";
 import {
   cameraFrameBody,
   cameraFrameHeaders,
@@ -52,6 +53,7 @@ export interface CameraHostPorts {
 }
 
 export interface CameraHost {
+  prepareShared(cameraId: unknown): Promise<boolean>;
   begin(input: unknown): { ok: true } | { ok: false; reason: string };
   frame(input: unknown): Promise<CameraFrameResult>;
   /** Forwards a coarse multi-face owner-identity hint (`faceCount >= 2`) to the daemon. */
@@ -63,11 +65,11 @@ export interface CameraHost {
   /** Ends the session if its control connection is no longer the open one. */
   reconcile(): Promise<void>;
   active(): boolean;
-  sharedView(cameraId: unknown): ReturnType<ReturnType<typeof sharedCamera>>;
+  sharedView(cameraId: unknown): ReturnType<ReturnType<typeof cameraStream>["read"]>;
 }
 
 interface Session {
-  readShared?: ReturnType<typeof sharedCamera>;
+  stream?: ReturnType<typeof cameraStream>;
   cameraId: string;
   connection: CameraConnection;
   sending?: { abort: AbortController; done: Promise<void> };
@@ -96,8 +98,10 @@ function sameConnection(left: CameraConnection | undefined, right: CameraConnect
   );
 }
 
-export function createCameraHost(ports: CameraHostPorts): CameraHost {
+export function createCameraHost(ports: CameraHostPorts, probe = activeShare): CameraHost {
   let session: Session | undefined;
+  let prepared: { cameraId: string; nativeSession: string } | undefined;
+  let preparing = 0;
 
   const close = async (closing: Session) => {
     if (session === closing) {
@@ -105,6 +109,7 @@ export function createCameraHost(ports: CameraHostPorts): CameraHost {
       ports.onActive(false);
     }
     // A frame or identity hint already on its way must not reach the daemon after the DELETE.
+    closing.stream?.close();
     closing.sending?.abort.abort();
     closing.identityHintSending?.abort.abort();
     await Promise.all([closing.sending?.done, closing.identityHintSending?.done]);
@@ -117,6 +122,8 @@ export function createCameraHost(ports: CameraHostPorts): CameraHost {
   };
 
   const stop = async (reason: CameraHostStopReason) => {
+    preparing++;
+    prepared = undefined;
     const current = session;
     if (!current) return;
     // The page lets go of the device first; the DELETE can take a moment.
@@ -125,6 +132,24 @@ export function createCameraHost(ports: CameraHostPorts): CameraHost {
   };
 
   return {
+    async prepareShared(cameraId) {
+      const connection = ports.connection();
+      if (!connection || !ports.canShowCamera() || !isCameraId(cameraId))
+        throw Error("No active camera call.");
+      prepared = undefined;
+      const attempt = ++preparing;
+      const nativeSession = await probe();
+      if (
+        attempt !== preparing ||
+        !sameConnection(ports.connection(), connection) ||
+        !ports.canShowCamera()
+      )
+        throw Error("The camera call has ended.");
+      if (!nativeSession) return false;
+      // Pin the first frame to the native opt-in we just checked. Never pass its ID to the page.
+      prepared = { cameraId, nativeSession };
+      return true;
+    },
     begin(input) {
       const request = input as
         | { shared?: unknown; cameraId?: unknown; sessionId?: unknown; connectionEpoch?: unknown }
@@ -151,11 +176,18 @@ export function createCameraHost(ports: CameraHostPorts): CameraHost {
           reason: "The camera needs the floating voice bubble, which is not available.",
         };
       const previous = session;
+      preparing++;
       session = {
-        readShared: request.shared === true ? sharedCamera() : undefined,
+        stream:
+          request.shared === true
+            ? cameraStream(
+                prepared?.cameraId === request.cameraId ? prepared.nativeSession : undefined,
+              )
+            : undefined,
         cameraId: request.cameraId,
         connection: { ...connection },
       };
+      prepared = undefined;
       if (previous) void close(previous);
       else ports.onActive(true);
       return { ok: true };
@@ -169,8 +201,8 @@ export function createCameraHost(ports: CameraHostPorts): CameraHost {
         current.cameraId === cameraId &&
         ports.canShowCamera() &&
         sameConnection(ports.connection(), current.connection);
-      if (!current?.readShared || !valid()) return "ended";
-      const image = await current.readShared();
+      if (!current?.stream || !valid()) return "ended";
+      const image = await current.stream.read();
       return valid() ? image : "ended";
     },
     async frame(input) {
@@ -184,9 +216,13 @@ export function createCameraHost(ports: CameraHostPorts): CameraHost {
       }
       if (current.sending) return "failed";
       const abort = new AbortController();
+      const share = current.stream?.activeShare();
       const request = ports.post({
         endpoint: sessionEndpoint(current),
-        headers: cameraFrameHeaders(identityOf(current), checked.frame),
+        headers: {
+          ...cameraFrameHeaders(identityOf(current), checked.frame),
+          ...(share ? { "X-Camera-Share": share } : {}),
+        },
         body: cameraFrameBody(checked.frame),
         signal: abort.signal,
       });
@@ -212,7 +248,7 @@ export function createCameraHost(ports: CameraHostPorts): CameraHost {
 
     async identityHint(input) {
       const current = session;
-      if (!current || !input || typeof input !== "object" || Array.isArray(input))
+      if (!current || current.stream || !input || typeof input !== "object" || Array.isArray(input))
         return { accepted: false };
       const payload = input as { cameraId?: unknown; hint?: unknown };
       if (!isCameraId(payload.cameraId) || payload.cameraId !== current.cameraId)

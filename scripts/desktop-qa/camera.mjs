@@ -348,10 +348,21 @@ export async function proveCamera({ app, page, selectQaSession, useTheme }) {
     "No video before a valid frame",
   );
   await page.evaluate(() => {
+    window.previewFrames = 0;
+    const countFrame = () => {
+      window.previewFrames++;
+      if (window.previewFrames < 50)
+        document.querySelector("#camera-preview").requestVideoFrameCallback(countFrame);
+    };
+    document.querySelector("#camera-preview").requestVideoFrameCallback(countFrame);
     window.readyToShare = true;
   });
   await page.waitForFunction(() => document.querySelector("#camera-preview").videoWidth === 640);
-  await delay(800);
+  await delay(1200);
+  const frames = await page.evaluate(() => window.previewFrames);
+  const samples = (await requests()).filter((item) => item.headers["x-camera-move"] === "7").length;
+  console.log("Shared preview presented", frames, "frames with", samples, "analysis samples");
+  assert(frames >= 9 && frames > samples, "Live video must outpace the 4 Hz analysis samples");
   assert(
     await page.evaluate(
       () =>

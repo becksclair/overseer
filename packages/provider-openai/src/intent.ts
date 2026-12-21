@@ -601,7 +601,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
             ? [
                 {
                   role: "developer" as const,
-                  text: "Her live camera video is on and the voice model sees the live view directly. Questions about what is currently visible right now stay none so the voice model answers directly. Choose visual ONLY for historical lookback from earlier in the call, fine-text OCR (tiny labels, receipts, serial numbers, dense text), or outdoor place/landmark lookups.",
+                  text: "Her live camera video is on and the voice model sees the live view directly. Requests to move, zoom, switch tracking or restore the camera require computer work even when paired with a visual question. Questions about what is currently visible right now stay none so the voice model answers directly. Choose visual ONLY for historical lookback from earlier in the call, fine-text OCR (tiny labels, receipts, serial numbers, dense text), or outdoor place/landmark lookups.",
                 },
               ]
             : []),

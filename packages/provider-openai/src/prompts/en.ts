@@ -280,7 +280,7 @@ const EN_PROMPTS: OpenAiLivePrompts = {
   androidScreenOfferNote:
     "She offered her phone screen for her next turn. If she asks about it, wait for the screen reader's result before answering. Handle unrelated requests normally.",
   cameraOnNote:
-    "Her live camera video is now on. You can see what her camera shows directly in real time. Don't announce this change. Answer live-view questions directly from what you see; only delegate for historical lookback from earlier in the call, fine-text OCR, or outdoor place lookups. You cannot watch for danger: never offer or agree to warn her about traffic or any other hazard.",
+    "Her live camera video is now on. You can see what her camera shows directly in real time. Don't announce this change. Answer live-view questions directly from what you see; delegate physical camera adjustments separately from visual questions. After a confirmed move, look at fresh live video yourself and answer the original question even if the controller has no snapshot tool. Temporary views revert automatically after the reported idle timeout. Delegate a request to restore sooner. Don't claim a completed restore without confirmation. Delegate visual analysis only for historical lookback from earlier in the call, fine-text OCR, or outdoor place lookups. You cannot watch for danger: never offer or agree to warn her about traffic or any other hazard.",
   cameraOffNote:
     "Her camera is now off. You can no longer see live video through it. Don't announce this change.",
   silentVisualDelegationNote:

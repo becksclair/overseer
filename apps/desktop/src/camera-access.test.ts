@@ -22,11 +22,74 @@ describe("camera access", () => {
           platform: "darwin",
           preferences: prefs,
           synthetic: false,
-          shared: true,
+          source: "shared",
         }),
-      ).toEqual({ granted: true });
+      ).toEqual({ granted: true, shared: true });
       expect(prefs.asked).toEqual([]);
     }
+  });
+
+  test("Auto prefers a shared local camera without requesting device permission", async () => {
+    const prefs = preferences("not-determined");
+    const options = {
+      platform: "darwin" as const,
+      preferences: prefs,
+      synthetic: false,
+      source: "auto" as const,
+    };
+    expect(await resolveCameraAccess({ ...options, prepareShared: async () => true })).toEqual({
+      granted: true,
+      shared: true,
+    });
+    expect(
+      await resolveCameraAccess({
+        ...options,
+        prepareShared: async () => {
+          throw Error("timeout");
+        },
+      }),
+    ).toMatchObject({ granted: false });
+    expect(prefs.asked).toEqual([]);
+    expect(await resolveCameraAccess({ ...options, prepareShared: async () => false })).toEqual({
+      granted: false,
+      reason: CAMERA_DENIED_REASON,
+    });
+    expect(prefs.asked).toEqual(["camera"]);
+  });
+
+  test("only local Auto probes, never a scripted run, enrollment, or an explicit source", async () => {
+    let calls = 0;
+    const prefs = preferences("not-determined", true);
+    const options = {
+      platform: "darwin" as const,
+      preferences: prefs,
+      synthetic: false,
+      prepareShared: async () => {
+        calls++;
+        return true;
+      },
+    };
+    expect(await resolveCameraAccess({ ...options, source: "auto", synthetic: true })).toEqual({
+      granted: true,
+      synthetic: true,
+    });
+    expect(await resolveCameraAccess({ ...options, source: "shared", synthetic: true })).toEqual({
+      granted: true,
+      synthetic: true,
+      shared: true,
+    });
+    expect(await resolveCameraAccess({ ...options, source: "shared" })).toEqual({
+      granted: true,
+      shared: true,
+    });
+    expect(prefs.asked).toEqual([]);
+    expect(await resolveCameraAccess({ ...options, source: "device" })).toEqual({ granted: true });
+    expect(await resolveCameraAccess(options)).toEqual({ granted: true });
+    expect(
+      await resolveCameraAccess({ ...options, source: "auto", prepareShared: undefined }),
+    ).toEqual({ granted: true });
+    expect(prefs.asked).toHaveLength(3);
+    expect(calls).toBe(0);
   });
 
   test("is granted without asking off macOS", async () => {

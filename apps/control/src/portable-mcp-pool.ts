@@ -11,6 +11,7 @@ import {
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/cfworker";
 import { validateHeaderValue } from "node:http";
 import { z } from "zod";
+import { preferLocalCamKontrol } from "./cam-kontrol-mcp.ts";
 import { protectText } from "./diagnostic-note.ts";
 import {
   containsOnePasswordReference,
@@ -1125,7 +1126,7 @@ export class PortableMcpPool {
         if (target.oauth && authProvider && !(await authProvider.tokens())) {
           throw new PortableMcpAuthRequiredError(id);
         }
-        const baseFetch = this.#fetchFn ?? fetch;
+        const baseFetch = preferLocalCamKontrol(id, target, this.#fetchFn ?? fetch);
         transport = new StreamableHTTPClientTransport(new URL(target.url), {
           requestInit: { headers: resolvedHeaders },
           ...(authProvider && { authProvider }),

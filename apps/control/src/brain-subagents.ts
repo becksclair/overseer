@@ -24,6 +24,7 @@ import {
   createPluginSubagentRuntime,
   resolveScopedPluginSkill,
   type PluginSubagentRuntime,
+  type PluginSubagentRuntimeOptions,
 } from "./plugin-subagent-runtime.ts";
 import { getPortableMcpOAuthStatus, type PortableMcpOAuthStatus } from "./portable-mcp-oauth.ts";
 import type { PortableMcpCallAuthorization, PortableMcpPool } from "./portable-mcp-pool.ts";
@@ -169,6 +170,7 @@ export type BrainSubagentCoordinatorOptions = {
   store: BrainSubagentStore;
   stateStore: PluginStateStore;
   pool: PortableMcpPool;
+  cameraSource?: PluginSubagentRuntimeOptions["cameraSource"];
   stateDirectory: string;
   pluginsRoots?: readonly string[];
   /** Bounded safety TTL for the read-only `listPlugins()` inventory cache (default 5,000 ms). */
@@ -1154,6 +1156,7 @@ export class BrainSubagentCoordinator {
           ...(resolvedPreloadSkills.length > 0 && { preloadSkills: resolvedPreloadSkills }),
           session: sessionContext,
           pool: this.#options.pool,
+          cameraSource: this.#options.cameraSource,
           store: this.#options.store,
           authorize: async (invocation) => {
             const delegate = liveRef?.currentAuthorize ?? authorizePluginCall;
@@ -1540,6 +1543,7 @@ export class BrainSubagentCoordinator {
           plugins: scopedPackages,
           session: sessionContext,
           pool: this.#options.pool,
+          cameraSource: this.#options.cameraSource,
           store: this.#options.store,
           authorize: async (invocation) => {
             const delegate = liveRef?.currentAuthorize ?? authorizePluginCall;

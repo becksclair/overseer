@@ -1,15 +1,14 @@
 import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { MAX_CAMERA_JPEG_BYTES } from "./camera-frame.ts";
 
 export interface SharedView {
   jpeg: Uint8Array<ArrayBuffer>;
   moveId: number;
+  moving?: boolean;
 }
 
-const MAX_BASE64_CHARS = 4 * Math.ceil(MAX_CAMERA_JPEG_BYTES / 3);
-const MAX_RESPONSE_CHARS = MAX_BASE64_CHARS + 4096;
+const MAX_RESPONSE_CHARS = 64 * 1024;
 
 export async function readFrameResponse(chunks: AsyncIterable<string>): Promise<unknown> {
   let line = "";
@@ -21,11 +20,11 @@ export async function readFrameResponse(chunks: AsyncIterable<string>): Promise<
   throw Error("Incomplete camera response");
 }
 
-async function requestFrame(session?: string): Promise<unknown> {
+async function requestCamera(request: { op: "status" }): Promise<unknown> {
   const socket = createConnection(join(homedir(), ".config/cam-kontrol/camera.sock"));
   const timer = setTimeout(() => socket.destroy(), 1500);
   try {
-    socket.write(JSON.stringify({ op: "frame", session }) + "\n");
+    socket.write(JSON.stringify(request) + "\n");
     socket.setEncoding("utf8");
     return await readFrameResponse(socket);
   } finally {
@@ -34,49 +33,19 @@ async function requestFrame(session?: string): Promise<unknown> {
   }
 }
 
-export function sharedCamera(read = requestFrame) {
-  let session: string | undefined;
-  let previous = 0;
-  let pending = false;
-  return async (): Promise<SharedView | "skip" | "ended"> => {
-    if (pending) return "skip";
-    pending = true;
-    try {
-      const raw = await read(session);
-      if (!raw || typeof raw !== "object") return "ended";
-      const r = raw as Record<string, unknown>;
-      if (r.ok === false && (r.error === "frame unavailable" || r.error === "busy")) return "skip";
-      if (
-        r.ok !== true ||
-        typeof r.session !== "string" ||
-        !r.session ||
-        (session && session !== r.session) ||
-        typeof r.seq !== "number" ||
-        !Number.isSafeInteger(r.seq) ||
-        r.seq <= 0 ||
-        typeof r.move_id !== "number" ||
-        !Number.isSafeInteger(r.move_id) ||
-        r.move_id < 0 ||
-        typeof r.age_ms !== "number" ||
-        !Number.isFinite(r.age_ms) ||
-        r.age_ms < 0 ||
-        r.age_ms > 750 ||
-        typeof r.jpeg !== "string" ||
-        !r.jpeg.startsWith("/9j/") ||
-        typeof r.moving !== "boolean"
-      )
-        return "ended";
-      session = r.session;
-      if (r.seq <= previous) return "skip";
-      previous = r.seq;
-      if (r.moving) return "skip";
-      const jpeg = Buffer.from(r.jpeg, "base64");
-      if (jpeg.length >= MAX_CAMERA_JPEG_BYTES) return "ended";
-      return { jpeg: Uint8Array.from(jpeg), moveId: r.move_id };
-    } catch {
-      return "ended";
-    } finally {
-      pending = false;
-    }
-  };
+// Only a definite "off" or an absent service permits Auto to open the device.
+// A busy, malformed or timed out response must not silently change the source.
+export async function activeShare(read = requestCamera): Promise<string | undefined> {
+  const raw = await read({ op: "status" }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT" || error.code === "ECONNREFUSED")
+      return { ok: true, sharing: false };
+    throw error;
+  });
+  const status = raw as { ok?: unknown; sharing?: unknown; session?: unknown } | null;
+  if (status?.ok === true) {
+    if (status.sharing === false) return undefined;
+    if (status.sharing === true && typeof status.session === "string" && status.session)
+      return status.session;
+  }
+  throw Error("Could not verify local camera sharing.");
 }

@@ -829,6 +829,11 @@ async function startDaemon(
     store: ledger.subagents,
     stateStore: ledger.plugins,
     pool: pluginMcpPool,
+    cameraSource: (sessionId) => {
+      if (!camera.isOn(sessionId) && !voice?.activeOpenAiProviderSessionId(sessionId))
+        return undefined;
+      return { share: camera.nativeShare(sessionId) };
+    },
     stateDirectory: pluginStateDir,
     resolveModel: (agentType) =>
       agentType === "plugin" ? defaultPluginModel : defaultGeneralSubagentModel,

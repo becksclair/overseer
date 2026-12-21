@@ -1294,10 +1294,14 @@ function createWindow() {
       offered.available && (offered.body as { available?: unknown } | undefined)?.available === true
     );
   });
-  window.webContents.ipc.handle("camera-access", (event, shared) =>
+  window.webContents.ipc.handle("camera-access", (event, source, cameraId) =>
     fromDesktopPage(event)
       ? resolveCameraAccess({
-          shared: shared === true,
+          source,
+          prepareShared:
+            remoteRoute || unusablePreference
+              ? undefined
+              : () => cameraHost.prepareShared(cameraId),
           platform: process.platform,
           preferences: systemPreferences,
           // The same scripted-run switch as the synthetic microphone, and nothing else.

@@ -23,7 +23,7 @@ function frameFor(cameraId = ID, atMs = 250) {
   };
 }
 
-function fixture() {
+function fixture(probe?: () => Promise<string | undefined>) {
   const log: string[] = [];
   const posts: Array<{
     endpoint: string;
@@ -68,11 +68,40 @@ function fixture() {
       log.push(`stopped ${reason}`);
     },
   };
-  const host = createCameraHost(ports);
+  const host = createCameraHost(ports, probe);
   return { host, log, posts, stopped, state };
 }
 
 describe("camera host", () => {
+  test("Auto only probes in a visible call and discards a late probe after a stop", async () => {
+    let calls = 0;
+    const { host, state } = fixture(async () => {
+      calls++;
+      return "active";
+    });
+    state.canShow = false;
+    await expect(host.prepareShared(ID)).rejects.toThrow();
+    state.canShow = true;
+    await expect(host.prepareShared("bad")).rejects.toThrow();
+    expect(calls).toBe(0);
+    const pending = host.prepareShared(ID);
+    await host.stop("system");
+    await expect(pending).rejects.toThrow();
+    expect(calls).toBe(1);
+    expect(host.active()).toBe(false);
+  });
+
+  test("Auto cannot read before begin or send identity hints from a shared feed", async () => {
+    const { host, posts } = fixture(async () => "active");
+    expect(await host.prepareShared(ID)).toBe(true);
+    expect(await host.sharedView(ID)).toBe("ended");
+    expect(host.begin({ cameraId: ID, ...CONNECTION, shared: true })).toEqual({ ok: true });
+    expect(await host.identityHint({ cameraId: ID, hint: { faceCount: 2 } })).toEqual({
+      accepted: false,
+    });
+    expect(posts).toHaveLength(0);
+  });
+
   test("only the chosen shared camera in a visible, current call may request a view", async () => {
     const { host, state } = fixture();
     const input = { cameraId: ID, sessionId: "s 1", connectionEpoch: 3 };

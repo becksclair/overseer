@@ -231,9 +231,28 @@ function selectSkillInlinedTools(
   return selected;
 }
 
+function requiresCamKontrolView(tool: string, args: unknown) {
+  if (tool === "camera_inspect") {
+    return !(args && typeof args === "object" && "action" in args && args.action === "restore");
+  }
+  return tool === "camera_nudge" || tool === "camera_look_at";
+}
+
+export function bindCameraCommand(tool: string, args: unknown, call?: { share?: string }) {
+  if (!call || !requiresCamKontrolView(tool, args)) return args;
+  if (!call.share)
+    throw Error(
+      "The call is not showing Cam Kontrol. Select Cam Kontrol and wait for live video before steering.",
+    );
+  if (args !== undefined && (args === null || typeof args !== "object" || Array.isArray(args)))
+    throw Error("Invalid camera arguments.");
+  return { ...args, session: call.share };
+}
+
 export type PluginSubagentRuntimeOptions = SessionChannelContext & {
   agentId: string;
   voiceSessionId: string;
+  cameraSource?: (sessionId: string) => { share?: string } | undefined;
   plugins: readonly DiscoveredPortablePluginPackage[];
   pool: PortableMcpPool;
   store: BrainSubagentStore;
@@ -761,10 +780,14 @@ export async function createPluginSubagentRuntime(
 
             let outcome;
             try {
+              const input =
+                pkg.name === "cam-kontrol" && bindingForNs.serverName === "camera"
+                  ? bindCameraCommand(matched.name, args, options.cameraSource?.(voiceSessionId))
+                  : args;
               outcome = await pool.callTool(
                 { plugin: pkg.name, server: bindingForNs.serverName },
                 matched.name,
-                args ?? {},
+                input ?? {},
                 {
                   signal: toolCtx.signal,
                   authorize: wrappedAuthorize,

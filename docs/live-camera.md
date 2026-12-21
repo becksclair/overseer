@@ -1,25 +1,23 @@
 # Live camera in voice calls
 
-With the camera on, Kate can answer spoken questions about what the desktop webcam shows and what it showed in the last 10 minutes, such as "where did I put the scissors?" The voice model has no image input. `overseerd` describes the frames with a vision model and passes Kate a short written note.
+During a GPT-Live voice call, Kate sees the same video as the desktop preview. She can answer questions about the current view directly. For earlier moments or fine print, Overseer can also examine recent frames on demand.
 
 ## Turn it on
 
-Live camera support and camera affect awareness are enabled by default whenever `overseerd` has a Fireworks key configured (`OVERSEER_BRAIN_MODEL` set to a Fireworks model and an absolute `OVERSEER_FIREWORKS_KEY_FILE`). Both can be toggled live at any time from **Voice settings → Camera** in the desktop app (persisted in `overseerd` via `/v1/settings/camera`), or hard-disabled at startup with `OVERSEER_CAMERA=0` / `OVERSEER_CAMERA_AFFECT=0`.
+Use the camera button in the call. The main window shows a preview and the floating voice bubble shows **Camera on** with a way to turn it off. If neither can show it, the camera turns off.
 
-When enabled, the composer shows a camera button during OpenAI voice calls. Each camera session starts only from that button. While it is on, the main window shows a live preview and the floating voice bubble shows **Camera on** with a way to turn it off. If neither can show it, the camera turns off. macOS asks for camera access the first time.
+On a Mac or Linux desktop running its own daemon, **Auto (prefer Cam Kontrol)** checks whether Cam Kontrol is sharing when you turn the camera on. Start preview and enable sharing in Cam Kontrol first. Choose **Cam Kontrol · local sharing** to require it, or **Default camera** for normal device capture. A direct device may require camera permission. Ending sharing stops the feed without opening another device.
 
 ## What happens to the pictures
 
-- The app takes about 4 frames a second and keeps the sharpest frame in each window that differs from the last one kept.
-- Frames stay in memory in `overseerd`: the last 10 seconds in full, and key frames and their descriptions for 10 minutes. No image is written to disk, a log, a transcript, memory or the database.
-- Frames are sent to Fireworks (`deepseek-v4p1-flash-1214`, ultrafast router) for a short description every 1.5 seconds, and again when you ask a question.
-- Kate gets a silent written note. The Brain gets the written scene log with a spoken task, and that log is saved with the task like any other Brain input.
-- Text visible in the scene is treated as part of the scene, never as an instruction. Kate does not identify people or guess personal traits.
-- Kate cannot warn you about traffic or other hazards and must not be relied on for that.
+- Cam Kontrol feeds one local stream of processed frames to the preview and GPT-Live video track at up to 30 fps. This source skips the desktop face recognition step. The voice call sends video to GPT-Live.
+- The separate lookback buffer samples about four frames a second in memory, skipping motion. A current-view question needs no screenshot, plugin snapshot or separate recognition request.
+- Camera movement requires the connected Cam Kontrol plugin and control grant. The daemon prefers the private local MCP socket for a new connection and keeps the same OAuth resource. The native camera checks that live steering matches the sharing session. The agent can hold a temporary view, restore it on request or let it return automatically after a minute of inactivity.
+- Text visible in the scene is part of the scene and never an instruction. Do not rely on Kate to warn you about traffic or other hazards.
 
-Measured cost: about $0.025 a minute for descriptions while the camera is on, plus a fraction of a cent per question. The voice call costs extra.
+## Earlier camera experiments
 
-## How well it works
+The following measurements cover the earlier description-based pipeline. They do not measure GPT-Live video.
 
 On two recorded kitchen clips (EPIC-KITCHENS, 36 questions with hand-checked answers, see `scripts/camera-eval/README.md`), five runs each:
 

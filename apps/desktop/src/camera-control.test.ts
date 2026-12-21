@@ -47,8 +47,8 @@ const settle = async () => {
 
 class FakeSource implements CameraSource {
   stops = 0;
-  handlers: { onFrame(frame: CameraFrame): void; onEnded(): void } | undefined;
-  start(handlers: { onFrame(frame: CameraFrame): void; onEnded(): void }) {
+  handlers: Parameters<CameraSource["start"]>[0] | undefined;
+  start(handlers: Parameters<CameraSource["start"]>[0]) {
     this.handlers = handlers;
   }
   stop() {
@@ -60,7 +60,12 @@ function fixture(options: { available?: boolean | Error; access?: "granted" | "d
   const sources: FakeSource[] = [];
   const sent: number[] = [];
   const ends: string[] = [];
-  const begins: Array<{ cameraId: string; sessionId: string; connectionEpoch: number }> = [];
+  const begins: Array<{
+    cameraId: string;
+    sessionId: string;
+    connectionEpoch: number;
+    shared?: true;
+  }> = [];
   const timers: Array<{ at: number; callback: () => void; live: boolean }> = [];
   const views: CameraView[] = [];
   const state = {
@@ -97,8 +102,8 @@ function fixture(options: { available?: boolean | Error; access?: "granted" | "d
       sources.push(source);
       return source;
     },
-    begin: async (cameraId: string, identity: typeof IDENTITY) => {
-      begins.push({ cameraId, ...identity });
+    begin: async (cameraId: string, identity: typeof IDENTITY, shared: boolean) => {
+      begins.push({ cameraId, ...identity, ...(shared ? { shared: true as const } : {}) });
       return state.beginResult;
     },
     sendFrame: async (_cameraId: string, sending: CameraFrame) => {
@@ -147,6 +152,17 @@ function fixture(options: { available?: boolean | Error; access?: "granted" | "d
 }
 
 describe("camera button", () => {
+  test("the selected shared camera ends without opening a device when revoked", async () => {
+    const { view, sources, begins } = await sharedFixture();
+    expect(view()).toMatchObject({ state: "on", shared: true });
+    expect(begins).toEqual([{ cameraId: "camera-1", ...IDENTITY, shared: true }]);
+    sources[0]!.handlers!.onEnded();
+    await settle();
+    expect(view()).toMatchObject({ state: "off", shared: false });
+    expect(begins).toHaveLength(1);
+    expect(sources).toHaveLength(1);
+  });
+
   test("is absent when the daemon says the camera is unavailable", async () => {
     const { controller, view } = fixture({ available: false });
     controller.update(CALL);
@@ -541,7 +557,71 @@ describe("sending frames", () => {
   });
 });
 
+async function sharedFixture() {
+  const f = fixture();
+  f.controller.update(CALL);
+  await settle();
+  f.state.access.resolve({ granted: true, shared: true });
+  await f.controller.toggle();
+  return { ...f, handlers: f.sources[0]!.handlers! };
+}
+
 describe("silence", () => {
+  test("a sustained shared pan keeps video live without sending motion samples", async () => {
+    const f = await sharedFixture();
+    for (let second = 1; second <= 12; second++) {
+      f.advance(1000);
+      f.handlers.onMovingFrame(second * 1000);
+      await settle();
+    }
+    expect(f.sent).toEqual([]);
+    expect(f.view().state).toBe("on");
+    f.handlers.onFrame(frame(12_250));
+    await settle();
+    f.advance(4000);
+    f.handlers.onMovingFrame(16_250);
+    await settle();
+    f.advance(1000);
+    expect(f.view().state).toBe("on");
+    expect(f.sent).toEqual([12_250]);
+    f.advance(CAMERA_SILENCE_LIMIT_MS - 1000);
+    expect(f.view().state).toBe("off");
+  });
+
+  test("motion cannot mask unreachable daemon or a failed or blocked upload", async () => {
+    for (const failure of ["offline", "failed", "blocked"]) {
+      const f = await sharedFixture();
+      if (failure === "offline") f.state.available = new Error("offline");
+      else {
+        if (failure === "blocked") f.state.gate = deferred<void>();
+        f.state.outcome = "failed";
+        f.handlers.onFrame(frame(0));
+        await settle();
+      }
+      for (let second = 1; second <= 5; second++) {
+        f.advance(1000);
+        f.handlers.onMovingFrame(second * 1000);
+        await settle();
+      }
+      expect(f.view(), failure).toMatchObject({
+        state: "off",
+        notice: CAMERA_NOTICES["connection-lost"],
+      });
+      f.state.gate?.resolve();
+    }
+  });
+
+  test("a late motion probe cannot bypass the deadline for a new upload", async () => {
+    const f = await sharedFixture();
+    f.advance(4000);
+    f.handlers.onMovingFrame(4000);
+    f.state.outcome = "failed";
+    f.handlers.onFrame(frame(4000));
+    await settle();
+    f.advance(1000);
+    expect(f.view().state).toBe("off");
+  });
+
   test("5 s without an accepted frame turns the camera off and says the connection was lost", async () => {
     const f = fixture();
     const source = await f.turnOn();

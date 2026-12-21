@@ -92,6 +92,16 @@ function upload(
 }
 
 describe("CameraSessions ($0-idle ring, unified sender state, metering, swap continuity, OCR recall)", () => {
+  test("a shared feed stays bound to its native session until the camera changes", () => {
+    const cameras = new CameraSessions({ note: () => true });
+    expect(cameras.frame({ ...upload(0), nativeShare: "original" })).toBe(true);
+    expect(cameras.nativeShare("call-1")).toBe("original");
+    expect(cameras.frame({ ...upload(250), nativeShare: "replacement" })).toBe(false);
+    expect(cameras.frame(upload(500))).toBe(false);
+    expect(cameras.frame(upload(0, { cameraId: "hardware" }))).toBe(true);
+    expect(cameras.nativeShare("call-1")).toBeUndefined();
+  });
+
   test("exports CameraSessionManager alias cleanly", () => {
     expect(CameraSessionManager).toBe(CameraSessions);
   });
