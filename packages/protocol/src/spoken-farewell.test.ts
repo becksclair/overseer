@@ -687,6 +687,14 @@ test.each([
   ["Bye.", "Bye, Bex.", "Yep, talk tomorrow.", 1],
   ["Bye.", "Goodbye!", "Alright darling.", 1],
   ["Bye.", "Goodbye!", "Catch you later!", 1],
+  ["Bye.", "Goodbye!", "See you tomorrow.", 1],
+  ["Bye.", "Goodbye!", "See you tomorrow at noon?", 0],
+  ["Bye.", "See you later Bex", "Alright darling.", 1],
+  ["Bye.", "Take care Kate", "Alright darling.", 1],
+  ["Bye.", "Take Care.", "Alright darling.", 1],
+  ["Bye.", "Catch you later Bex.", "Alright darling.", 1],
+  ["Bye.", "Take care of it.", "Alright darling.", 0],
+  ["Bye.", "See you there.", "Alright darling.", 0],
   ["Bye.", "Goodbye!", "Alright darling, one more thing.", 0],
   ["Bye.", "Goodbye!", "Yep, talk tomorrow about the budget.", 0],
   ["Bye.", "Goodbye!", "No, wait. Talk tomorrow.", 0],
@@ -810,6 +818,8 @@ test.each([
   ["I'm super tired, heading off to sleep now, goodnight!", "Goodbye."],
   ["I'm off to bed. Goodnight, Kate.", "Sleep well. Goodnight."],
   ["I have to go now. Bye.", "Bye!"],
+  ["I have to go. Bye bye.", "Bye!"],
+  ["I'm leaving. Bye for now.", "Take care."],
   ["I'm heading out. Bye, Kate.", "Take care, okay?"],
   [
     "Well, I'm so sleepy. Already tucked in bed. Good night.",
@@ -888,6 +898,10 @@ test("a listening sound in the middle of the caller's sentence preserves the bed
 
 test.each([
   ["Me voy a dormir. Buenas noches.", "Buenas noches, cariño.", "", 1],
+  ["Me tengo que ir. Chao.", "Chao.", "", 1],
+  ["Me voy ya. Adiós.", "Adiós.", "", 1],
+  ["Me voy. Hasta pronto.", "Hasta pronto.", "", 1],
+  ["No me voy. Adiós.", "Adiós.", "", 0],
   ["Adiós.", "¿Te vas?", "Sí.", 1],
   ["Adiós.", "¿Te vas, cariño?", "Sí.", 1],
   ["Adiós.", "¿Vale, te vas?", "Sí.", 1],
@@ -937,9 +951,17 @@ test("resuming the conversation discards earlier departure context", () => {
   jest.advanceTimersByTime(3000);
 });
 
-test.each(["Goodnight, darling.", "Goodnight, darling. Sleep well, yeah?"])(
+test.each([
+  ["Goodnight, darling.", "", 1],
+  ["Goodnight, darling. Sleep well, yeah?", "", 1],
+  ["Goodnight, darling. Sleep well, yeah?", " Bye.", 1],
+  ["Goodnight, darling.", " Sleep well, yeah?", 1],
+  ["Goodnight, darling. Sleep well,", " yeah?", 1],
+  ["Goodnight, darling. Sleep well, ", "yeah?", 1],
+  ["Goodnight, darling.", " Wait, are you still there?", 0],
+] as const)(
   "a returned goodbye during bedtime playout replaces the pending close: %s",
-  (reply) => {
+  (reply, tail, expected) => {
     let ended = 0;
     const call = new SpokenFarewell(() => ended++);
     call.hear("user", "I'm off to bed. Goodnight.", 100);
@@ -949,8 +971,9 @@ test.each(["Goodnight, darling.", "Goodnight, darling. Sleep well, yeah?"])(
     jest.advanceTimersByTime(900);
     expect(ended).toBe(0);
     call.hear("user", "Catch you later.", 2100);
+    call.hear("assistant", tail, 2300);
     jest.advanceTimersByTime(2000);
-    expect(ended).toBe(1);
+    expect(ended).toBe(expected);
   },
 );
 
@@ -966,6 +989,20 @@ test("a fast clarification can start before the transcript of an unexpected bye"
   jest.advanceTimersByTime(6000);
   expect(ended).toBe(0);
   call.hear("user", "Yep.", 45000);
+  jest.advanceTimersByTime(2500);
+  expect(ended).toBe(1);
+});
+
+test.each([
+  ["en", "I'm off", "Mm,", " to bed. Goodnight.", "Goodnight."],
+  ["es-ES", "Me tengo", "Ajá.", " que ir. Adiós.", "Adiós."],
+] as const)("a listening cue keeps a %s departure together", (locale, start, cue, rest, reply) => {
+  let ended = 0;
+  const call = new SpokenFarewell(() => ended++, undefined, { locale });
+  call.hear("user", start, 100);
+  call.hear("assistant", cue, 900);
+  call.hear("user", rest, 1000);
+  call.hear("assistant", reply, 1800);
   jest.advanceTimersByTime(2500);
   expect(ended).toBe(1);
 });

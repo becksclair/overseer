@@ -58,6 +58,9 @@ function stripSoundCues(text: string): string {
   );
 }
 
+const farewellClause =
+  /(?:^|[.!;,])\s*(?:take care|(?:see|catch) (?:you|ya)(?: later| soon| tomorrow)?)(?=$|[,!.…])/iu;
+
 const farewellLocalePacks = defineLocaleCatalog<FarewellLocalePack>({
   en: {
     normalize: (text) => text.toLowerCase(),
@@ -81,17 +84,19 @@ const farewellLocalePacks = defineLocaleCatalog<FarewellLocalePack>({
       /^(?:(?:oh|hey|okay|ok|all right|alright|wait|so|hm|hmm) )*(?:(?:are )?you (?:leaving|heading (?:off|out|to bed)|signing off|going to bed|off to bed|ready to (?:go|hang up))|want (?:me )?to (?:hang up|end the call)|you off|heading off|off to bed)(?: now| then)?$/u,
     wordCheck: /\b(?:say|saying|hear) (?:good ?night|night|bye|goodbye)\b/u,
     returnedGoodbye:
-      /^(?:(?:yeah|yes|yep|okay|alright|all right) )?(?:talk (?:to you )?tomorrow|catch you tomorrow)$|^(?:alright|all right|okay) (?:darling|love|babe)$/u,
+      /^(?:(?:yeah|yes|yep|okay|alright|all right) )?(?:talk (?:to you )?tomorrow|(?:catch|see) you tomorrow)$|^(?:alright|all right|okay) (?:darling|love|babe)$/u,
     affirmative: /^(?:yes|yeah|yep|yup|uh huh)(?: please| talk (?:to you )?tomorrow)?$/u,
     goodbyeInReply: (text) =>
-      /(?:^\s*night\b|\b(?:sleep well|sweet dreams|good[ -]?(?:night|bye)|bye|talk (?:to )?you (?:soon|later)|have a (?:good|great|nice) (?:day|night|walk))\b|(?:^|[.!;,])\s*(?:take care|(?:see|catch) (?:you|ya)(?: later| soon| tomorrow)?)(?=$|[,!.…]))/iu.test(
+      /(?:^\s*night\b|\b(?:sleep well|sweet dreams|good[ -]?(?:night|bye)|bye|talk (?:to )?you (?:soon|later)|have a (?:good|great|nice) (?:day|night|walk))\b)/iu.test(
         text,
-      ),
+      ) ||
+      farewellClause.test(text.trimEnd()) ||
+      farewellClause.test(text.trimEnd().replace(/\s+\p{Lu}[\p{L}’'-]+(?=[!.…]*$)/u, "")),
     wrapUp: (reply) => /\banything else\b[^?.!]{0,75}\?\s*$/iu.test(reply),
     trailingThanks: /[.!]\s+(?=(?:(?:uh|um)[, ]+)?thank(?:s| you)\b)/iu,
     compile: (assistant) => ({
       finalGoodbye: new RegExp(
-        `\\b(?:good ?night|good ?bye|bye|see you(?: later)?)(?: (?:${assistant}|darling|love|babe))?$`,
+        `\\b(?:good ?night|good ?bye|bye(?: bye)?(?: for now)?|see you(?: later)?)(?: (?:${assistant}|darling|love|babe))?$`,
         "u",
       ),
       signoff:
@@ -129,7 +134,7 @@ const farewellLocalePacks = defineLocaleCatalog<FarewellLocalePack>({
         normalizeSpanish(text),
       ),
     departure:
-      /^(?:(?:bueno|vale|pues|venga) )*(?:me voy (?:a dormir|a la cama)|ya estoy en la cama|me tengo que ir)(?: ya)?$/u,
+      /^(?:(?:bueno|vale|pues|venga) )*(?:me voy(?: a dormir| a la cama)?|ya estoy en la cama|me tengo que ir)(?: ya)?$/u,
     clarification:
       /^(?:(?:ah|oye|vale|bueno|entonces) )*(?:te vas|te despides|estas despidiendote|quieres (?:que cuelgue|colgar|terminar la llamada)|colgamos)(?: ya)?$/u,
     wordCheck: /\b(?:dicho|dijiste|oido) (?:buenas noches|adios|hasta luego)\b/u,
@@ -147,7 +152,7 @@ const farewellLocalePacks = defineLocaleCatalog<FarewellLocalePack>({
       /[.!]\s+¡?(?=(?:(?:eh|um)[, ]+)?(?:(?:muchas|much[ií]simas|mil)\s+)?gracias\b)/iu,
     compile: (assistant) => ({
       finalGoodbye: new RegExp(
-        `\\b(?:buenas noches|adios|hasta (?:manana|luego))(?: (?:${assistant}|carino|amor))?$`,
+        `\\b(?:buenas noches|adios|hasta (?:manana|luego|pronto)|nos vemos(?: pronto| luego)?|chao|chau)(?: (?:${assistant}|carino|amor))?$`,
         "u",
       ),
       signoff:
@@ -271,6 +276,7 @@ export class SpokenFarewell {
   #closing?: ClosingKind;
   #answeredWrapUp = false;
   #wasLeaving = false;
+  #interruptedGoodbye = "";
   #confirming?: "goodbye" | "question" | "words";
   #timer?: ReturnType<typeof setTimeout>;
   #rules: FarewellRules;
@@ -296,8 +302,11 @@ export class SpokenFarewell {
 
   speechStarted() {
     if (!this.confirmed) return;
-    if (this.#closing === "departure") this.#startTurn();
-    else this.reset();
+    if (this.#closing === "departure") {
+      const goodbye = this.#reply;
+      this.#startTurn();
+      this.#interruptedGoodbye = goodbye.replace(/\?\s*$/u, "");
+    } else this.reset();
   }
 
   completeTurn(hangupInput?: string) {
@@ -384,7 +393,7 @@ export class SpokenFarewell {
           this.#turnPhase === "open" &&
           !this.#closing &&
           now - this.#lastInput <= 1600 &&
-          /^(?:oh|ooh|ah|mm+|hm+|m+[- ]?hm+|uh[- ]?huh)[.!…]*$/iu.test(this.#reply.trim())
+          /^(?:oh+|ooh|ah|aj[aá]|mm+|hm+|m+[- ]?hm+|uh[- ]?huh)[,.!…]*$/iu.test(this.#reply.trim())
         ) {
           this.#reply = "";
           this.#replyEndMs = undefined;
@@ -434,7 +443,7 @@ export class SpokenFarewell {
       pack.quotedSpeech(this.#caller)
     )
       return false;
-    if (pack.hasQuestion(this.#reply)) return false;
+    if (this.#replyHasQuestion()) return false;
     return (
       (this.#closing === "signoff" &&
         closingPhrases(this.#caller, false, this.#rules) === "signoff") ||
@@ -444,16 +453,17 @@ export class SpokenFarewell {
     );
   }
 
+  #replyHasQuestion() {
+    const reply = this.#interruptedGoodbye + this.#reply;
+    return this.#rules.pack.hasQuestion(
+      this.#closing === "departure" || this.#interruptedGoodbye
+        ? reply.replace(/\b(sleep well|sweet dreams|take care),? (?:yeah|okay|ok)\?\s*$/iu, "$1")
+        : reply,
+    );
+  }
+
   #hasGoodbyeReply() {
-    const { pack } = this.#rules;
-    const reply =
-      this.#closing === "departure"
-        ? this.#reply.replace(
-            /\b(sleep well|sweet dreams|take care),? (?:yeah|okay|ok)\?\s*$/iu,
-            "$1",
-          )
-        : this.#reply;
-    return pack.goodbyeInReply(reply) && !pack.hasQuestion(reply);
+    return this.#rules.pack.goodbyeInReply(this.#reply) && !this.#replyHasQuestion();
   }
 
   #canStartDuringSettle() {
@@ -523,6 +533,7 @@ export class SpokenFarewell {
     this.#closing = undefined;
     this.#answeredWrapUp = false;
     this.#wasLeaving = false;
+    this.#interruptedGoodbye = "";
     this.#confirming = undefined;
   }
 
