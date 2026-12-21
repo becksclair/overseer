@@ -1,10 +1,10 @@
 # overseer
 
-`overseer` is the persona-agnostic realtime voice runtime for BexOS. It gives a selected persona a manually started, full-duplex voice presence backed by `overseerd` for control, persistence, and operator execution. Voice sessions start and resume independently of T3 Code. When a session first needs an operator thread, the daemon binds one exclusively to that session for coding tasks and consultation.
+`overseer` is the persona-agnostic realtime voice runtime for BexOS. It gives a selected persona a manually started, full-duplex voice presence backed by `overseerd` for control, persistence, and operator execution. Voice sessions start and resume independently of T3 Code.
 
-> **Accepted architecture roadmap:** Overseer is transitioning `overseerd` from a T3-coupled voice wrapper into an independent, general-purpose personal bot runtime—with its own Pi/Bun-backed brain, durable routines/watch clock, fail-closed subscription + Ollama Cloud routing, Hindsight memory, portable Agent/Cursor/Codex plugins, and T3 Code demoted to a lazy coding arm. See the [ADRs](docs/adr/README.md), [Harness Migration Roadmap](docs/architecture/harness-migration-roadmap.md), and [Spike 0 evidence](docs/spikes/minimal-agent-harness-2026-11-29.md).
+[Brain](#brain-driver) runs every voice and typed session. T3 connects on demand for [coding jobs](#delegate-coding-to-stock-t3), recording and report workflows, thread inspection and historical cleanup.
 
-> **Status:** [Brain](#brain-driver) runs every voice and typed session. T3 remains available for operational work, including [coding jobs](#delegate-coding-to-stock-t3) and problem reports.
+See the [ADRs](docs/adr/README.md), [Harness Migration Roadmap](docs/architecture/harness-migration-roadmap.md), and [Spike 0 evidence](docs/spikes/minimal-agent-harness-2026-11-29.md).
 
 The Gemini checkpoint now also includes a usable typed KDE desktop loop: Electron main owns the credential/runtime/provider socket, the sandboxed renderer owns deterministic PCM capture/playback and orb metering, and only normalized lifecycle/tool traffic reaches the daemon. A controlled credentialed two-utterance run proved capture, provider playback, sanitized transcript-event flow, conservative retained-turn release, same-call checkpoint resumption, explicit close, and complete disposable cleanup. KDE and foreground Android now also consume a daemon-delivered frozen `ContextSnapshot` to perform silent role-preserving reconstruction on each fresh Gemini call. This is never provider-confirmed exact resume: the current Developer API exposes no history-consumed acknowledgement. Audio replay, target-policy ducking, and recovery of an already-live Gemini call across daemon restart remain deferred.
 
@@ -79,7 +79,7 @@ Clients send audio directly to the chosen realtime provider. The two providers s
 | Identity, ordering, replay, correlation, pairing, and history | `overseerd`                                |
 | Durable autobiographical memory                               | Hindsight, reached directly by `overseerd` |
 
-Brain runs the reasoning loop. On a brain generation, `overseerd` runs the reasoning loop and owns approval: daemon-native approval cards confirm one exact effect (removing a watch rule, pausing or creating a reminder) before it runs. Brain recalls memories through the configured Hindsight service. Automatic capture is separately opt-in (see [Using Hindsight memory](#using-hindsight-memory)). Brain can [delegate coding to stock T3](#delegate-coding-to-stock-t3). The ADRs' full tool plane is still in progress—see the [roadmap](docs/architecture/harness-migration-roadmap.md) and [ADR 0001](docs/adr/0001-owned-brain-on-pi-and-bun.md) through [ADR 0004](docs/adr/0004-durable-routines-and-daemon-topology.md).
+Brain runs the reasoning loop inside `overseerd`. Approval cards confirm one exact effect (removing a watch rule, pausing or creating a reminder) before it runs. Brain recalls memories through the configured Hindsight service. Automatic capture is separately opt-in (see [Using Hindsight memory](#using-hindsight-memory)). Brain can [delegate coding to stock T3](#delegate-coding-to-stock-t3). The ADRs' full tool plane is still in progress—see the [roadmap](docs/architecture/harness-migration-roadmap.md) and [ADR 0001](docs/adr/0001-owned-brain-on-pi-and-bun.md) through [ADR 0004](docs/adr/0004-durable-routines-and-daemon-topology.md).
 
 ## Operator configuration
 
@@ -317,12 +317,11 @@ Spike evidence for this backend is in [docs/spikes/t3-operator-2026-11-25.md](do
 
 On upgrade, the daemon preserves old T3 thread references for history and deletion. It starts a fresh Brain context for each active T3 session. Finish or cancel outstanding legacy work before upgrading. Existing Brain bindings keep their models. The obsolete `OVERSEER_OPERATOR_DRIVER` and `OVERSEER_BACKGROUND_INSTANCE` settings have no effect.
 
-| Variable | Effect |
-| -------- | ------ |
-
-| `OVERSEER_BRAIN_CREDENTIALS` | An owner-only Codex credential file. The Codex brain sends nothing without it; with it missing, expired or invalid, each Codex brain prompt is refused as unavailable, and interrupted brain work still ends cleanly. |
-| `OVERSEER_BRAIN_MODEL` | Defaults to `gpt-6.1-terra`. Codex inherits the session's reasoning effort. The Fireworks route below always uses high. |
-| `OVERSEER_FIREWORKS_KEY_FILE` | Absolute path to a separate, owner-only file containing one Fireworks key. Required only for the Fireworks model below. |
+| Variable                      | Effect                                                                                                                                                                                                                |
+| ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `OVERSEER_BRAIN_CREDENTIALS`  | An owner-only Codex credential file. The Codex brain sends nothing without it; with it missing, expired or invalid, each Codex brain prompt is refused as unavailable, and interrupted brain work still ends cleanly. |
+| `OVERSEER_BRAIN_MODEL`        | Defaults to `gpt-6.1-terra`. Codex inherits the session's reasoning effort. The Fireworks route below always uses high.                                                                                               |
+| `OVERSEER_FIREWORKS_KEY_FILE` | Absolute path to a separate, owner-only file containing one Fireworks key. Required only for the Fireworks model below.                                                                                               |
 
 To use [Fireworks DeepSeek V4.1 Flash 1214](https://app.fireworks.ai/models/fireworks/deepseek-v4p1-flash-1214) Ultrafast for foreground Brain work, set the following in the daemon environment and restart the daemon.
 
@@ -637,7 +636,7 @@ Overseer sets speech wake at Live's default threshold of 0.5 when opening the ca
 
 `bun run voice:selftest --say "..."` places a real call with scripted speech and no microphone, and writes the transcript, timings and a recording under `.overseer/voice-selftest/`; `--converse <port>` keeps the call up for a live, turn-by-turn conversation instead, and `--partner <scene.md>` has a second GPT-Live session play a scripted scene with her at natural speed. `bun run voice:transcript` prints a run as a conversation. The `verify-overseer-voice` skill documents all of it, including how persona changes are iterated on scene by scene. Contract findings for the Live API are in [docs/spikes/gpt-live-2026-11-25.md](docs/spikes/gpt-live-2026-11-25.md).
 
-For the Android emulator, `bun run android:voice:selftest` places a GPT-Live call through the debug APK and the emulator's virtual microphone and speaker. Its default verdict checks that the operator and the independently transcribed speaker channel both return the same fresh four-word code. The [Android voice runbook](docs/testing/android-openai-voice.md#emulator-microphone-and-speaker-on-macos) covers Mac setup, the provider-free audio probe, and replaying the recorded T3 demo.
+For the Android emulator, `bun run android:voice:selftest` places a GPT-Live call through the debug APK and the emulator's virtual microphone and speaker. Its default verdict checks that the operator and the independently transcribed speaker channel both return the same fresh four-word code. The [Android voice runbook](docs/testing/android-openai-voice.md#emulator-microphone-and-speaker-on-macos) covers Mac setup, the provider-free audio probe, and replaying the recorded demo.
 
 ### Maps and links for the interactive operator
 

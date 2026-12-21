@@ -13,7 +13,7 @@ Confirmed on 2026-12-01. ADRs 0001 through 0004 were accepted on 2026-12-01. The
 
 ## Migration progress
 
-**Brain runs all voice and typed sessions.** Version 14.2 retires the T3 driver and its background lookup and phone wrappers. Existing Brain bindings retain their model. A legacy T3 session starts a fresh Brain context while keeping the old thread reference for history and deletion. The daemon refuses to replay unresolved legacy work. T3 remains available for coding, reporting and thread inspection. See [Brain configuration](../../README.md#brain-driver).
+**Brain runs all voice and typed sessions.** Version 14.3 retires the T3 driver and its background lookup and phone wrappers. Existing Brain bindings retain their model. A legacy T3 session starts a fresh Brain context while keeping the old thread reference for history and deletion. The daemon refuses to replay unresolved legacy work. T3 remains available for coding, reporting and thread inspection. See [Brain configuration](../../README.md#brain-driver).
 
 ### Stages 1 and 2 passed their exit checks
 
