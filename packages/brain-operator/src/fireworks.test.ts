@@ -289,9 +289,15 @@ test("owner attachments reach only their own DeepSeek request, fenced and outsid
   const records: import("./index.ts").BrainTranscriptRecord[] = [];
   const manager = new BrainOperatorManager({
     systemPrompt: "Synthetic attachment test",
+    compaction: { enabled: false, compactAtTokens: 8000 },
     fireworksKeyFile: key,
     fireworksTestBaseUrl: fixture.baseUrl,
-    transcripts: { load: () => records.slice(), commit: (_, record) => records.push(record) },
+    transcripts: {
+      load: (id) => (id === "files/1" ? records.slice() : []),
+      commit: (id, record) => {
+        if (id === "files/1") records.push(record);
+      },
+    },
   });
   const bodies: string[] = [];
   fixture.answer(() => "Synthetic answer");
@@ -330,6 +336,18 @@ test("owner attachments reach only their own DeepSeek request, fenced and outsid
       expect((await operator.dispatch({ ...invalid, commandId: crypto.randomUUID() })).kind).toBe(
         "rejected",
       );
+    const external = await manager.create("phone", 1, operator.target.model, undefined, {
+      trustTier: "external_phone",
+    });
+    expect((await external.dispatch(prompt)).kind).toBe("rejected");
+    expect(
+      (
+        await operator.dispatch(
+          { ...prompt, commandId: "tools" },
+          { tools: { tools: [], invoke: async () => null } },
+        )
+      ).kind,
+    ).toBe("rejected");
     expect(fixture.requests).toHaveLength(0);
     for (const action of [
       prompt,
@@ -355,6 +373,27 @@ test("owner attachments reach only their own DeepSeek request, fenced and outsid
       expect(stored).not.toContain("private α");
       expect(stored).not.toContain(image);
     }
+    const events = await operator.events();
+    expect(
+      (
+        await operator.dispatch({
+          ...prompt,
+          commandId: "full",
+          text: "x".repeat(12_000),
+          attachments: [textAttachment("a".repeat(6_000))],
+        })
+      ).kind,
+    ).toBe("accepted");
+    for await (const event of events) {
+      if (["completed", "failed", "cancelled"].includes(event.kind)) {
+        expect(event).toMatchObject({
+          kind: "failed",
+          message: expect.stringContaining("context"),
+        });
+        break;
+      }
+    }
+    expect(bodies).toHaveLength(2);
   } finally {
     await manager.close();
     fixture.stop();

@@ -2495,7 +2495,6 @@ describe("SQLite ledger", () => {
         ),
       ).toBeNull();
 
-      // Simulate independent reconciliation of the remote steer and callback.
       ledger.transitionDelegationSteer("steer-1", "dispatching", "completed");
       expect(ledger.retireLegacyOperators()).toEqual([
         { sessionId: "session-1", reason: "by an outstanding delegation callback" },

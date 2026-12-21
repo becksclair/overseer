@@ -1588,7 +1588,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
     };
   }
 
-  // Both updaters use the daemon clock. A long request stays active until its handler settles.
   function lastHttpAtMs(deviceId: string, nowMs: number) {
     const state = deviceHttp.get(deviceId);
     return state?.pending ? nowMs : (state?.lastHttpAtMs ?? null);

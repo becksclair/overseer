@@ -311,7 +311,6 @@ function pick(filePaths) {
   }, filePaths);
 }
 
-// Synthetic files only: two Unicode names, one ASCII name and one NUL-byte file the daemon rejects.
 async function proveCompleteAttachmentSend(page) {
   const files = join(home, "attachments");
   await mkdir(files);
@@ -319,7 +318,6 @@ async function proveCompleteAttachmentSend(page) {
   for (const name of ready) await writeFile(join(files, name), `synthetic ${name}\n`);
   await writeFile(join(files, "binary.txt"), Buffer.from([0, 1, 2, 3]));
   const paths = [...ready.slice(0, 2), "binary.txt", ready[2]].map((name) => join(files, name));
-  // Capture each state in both themes; the hint must use the theme's danger colour.
   const dangerColour = { light: "rgb(157, 23, 77)", dark: "rgb(251, 208, 232)" };
   const shot = async (name) => {
     for (const theme of ["light", "dark"]) {
@@ -348,9 +346,6 @@ async function proveCompleteAttachmentSend(page) {
       ]),
     );
 
-  // Files uploaded on one connection fail once it is gone, here when New drops it. They stay
-  // failed after reselecting the QA session, Remove clears them locally and the draft stays.
-  // Epoch changes, uploading files and late updates are covered by the unit tests.
   await input.fill("Synthetic attachment check");
   await pick([paths[0], paths[3]]);
   await page.locator("#add-attachment").click();
@@ -399,8 +394,6 @@ async function proveCompleteAttachmentSend(page) {
   assert.match(hint, /Remove failed attachments/);
   await shot("attachments-blocked");
 
-  // Neither Enter nor a submit from a stale button may send a partial set. Every event the
-  // daemon publishes advances the replay cursor, so an unchanged cursor means nothing was admitted.
   const before = await cursor();
   await input.focus();
   await page.keyboard.press("Enter");

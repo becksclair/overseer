@@ -133,7 +133,6 @@ export function mountBrainModel(
     }
   }
 
-  // Refresh when opened, including after a missed reply or a change from another client.
   info.addEventListener("toggle", (event) => {
     if (event.newState === "open" && !saving) void load();
   });

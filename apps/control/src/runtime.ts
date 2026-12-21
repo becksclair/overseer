@@ -1078,7 +1078,6 @@ function controlAction(command: CommandEnvelope): OperatorAction | undefined {
 
 export async function fitImageAttachments(attachments: OperatorAttachment[], brain = false) {
   const prepared: OperatorAttachment[] = [];
-  // Decode one file at a time. Five compressed photos must not allocate five full rasters together.
   for (const item of attachments) {
     let bytes: Uint8Array;
     let mime: string;
@@ -6479,7 +6478,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         const binding = ledger.operatorBinding(sessionId);
         const generation = ledger.operatorGeneration(sessionId);
         if (generation?.driver === "brain") {
-          // A bound generation keeps its own provider and model across daemon cutovers.
           const selected = binding
             ? targetFromBinding(binding).model
             : options.operators.brainSelection?.(

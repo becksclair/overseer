@@ -887,8 +887,6 @@ const OPERATOR_BOUND_COMMANDS = new Set<CommandEnvelope["type"]>([
   "QuestionRespond",
 ]);
 
-// Interrupts can outlive their dispatch. The recorded thread still identifies the session
-// when that happens, including after a generation change.
 const INTERRUPT_OWNERS = `
   SELECT i.*, COALESCE(t.session_id, b.voice_session_id) AS session_id
   FROM operator_interrupts i
@@ -2943,7 +2941,6 @@ export class Ledger {
           continue;
         }
 
-        // Preserve the remote settling fence even when a later Brain turn uses the singleton.
         const settling = unowned || settlingOwner === sessionId;
         this.database
           .query(`

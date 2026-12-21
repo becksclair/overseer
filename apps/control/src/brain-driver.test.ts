@@ -4648,7 +4648,6 @@ describe("brain driver", () => {
       expect(t3.actions.filter((action) => action.kind === "prompt")).toHaveLength(0);
       expect(t3.created).toEqual([]);
 
-      // Only the resumed pin uses the edit. Reset uses the snapshot and only T3 migrates high.
       expect(
         fixture.requests.map((request, index) => [
           request.model,

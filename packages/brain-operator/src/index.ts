@@ -1443,8 +1443,6 @@ class BrainOperator implements OperatorContract {
           };
           return this.#observation.stream(ctx, streamOptions);
         }
-        // Only augment the provider request. Pi history, summaries and durable replay never
-        // contain a second copy of the owner's upload. This run cannot call tools or take steers.
         if (this.#attachments) {
           const { blocks, tokens, images } = this.#attachments;
           const context = this.#withDialogue(ctx);
@@ -2363,7 +2361,10 @@ class BrainOperator implements OperatorContract {
           this.#terminal = {
             kind: "failed",
             ...this.#ids(),
-            message: "The brain's provider returned an error",
+            message:
+              this.#attachments && last.errorMessage === ATTACHMENT_OVERFLOW
+                ? ATTACHMENT_OVERFLOW
+                : "The brain's provider returned an error",
           };
         } else if (!this.#hasReply) {
           this.#terminal = {
@@ -3597,7 +3598,6 @@ function attachmentInput(nonce: string, files: OperatorAttachment[], limit: numb
   const images: string[] = [];
   let tokens = 0;
   for (const { filename, mime, dataBase64, sizeBytes } of files) {
-    // Budget the full encoded UTF-8 fence at one token per byte, including escapes.
     if (mime === "text/plain" && sizeBytes > limit - tokens) throw new Error(ATTACHMENT_OVERFLOW);
     const bytes = Buffer.from(dataBase64, "base64");
     if (bytes.length !== sizeBytes || !bytes.length)
@@ -3614,7 +3614,6 @@ function attachmentInput(nonce: string, files: OperatorAttachment[], limit: numb
     blocks.push({ type: "text", text });
     tokens += Buffer.byteLength(text);
     if (image) {
-      // The daemon fits each still to 1568px before dispatch. Reserve a 64 by 64 patch grid.
       tokens += 4096;
       images.push(`data:${mime};base64,${dataBase64}`);
       blocks.push({ type: "image", mimeType: mime, data: dataBase64 });
