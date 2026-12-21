@@ -20,3 +20,15 @@ Coordinate one publisher from version selection through stable verification. Che
 - Keep interactive rendered HTML theme-aware across desktop and Android light and dark modes, including native form controls (use the shared palette in `packages/ui/src/theme.css`).
 
 For interactive macOS desktop QA, run `mise run desktop:qa`. Use the worktree’s sky-box lease for manual checks and recording, then release it after the batch. The fixture uses a temporary session ledger and profile.
+
+## Preserve intelligence by design
+
+Overseer is an intelligent assistant. Give it objectives, context, memory, capabilities and clearly defined authority. Trust it to reason, adapt and choose how to accomplish its goals.
+
+Before adding a behavioral rule, scripted interaction, heuristic, confirmation step or deterministic decision tree, identify why the model cannot reasonably make that decision itself. Prefer improving its information, tools and understanding.
+
+Reserve deterministic enforcement for genuine invariants, explicit user boundaries, privacy, authorization and technical correctness. Do not encode conversational judgment, intent or common sense through phrase matching.
+
+Treat unnecessary restrictions on the assistant's judgment as engineering defects. Require justification for their introduction and remove them when they become redundant.
+
+Evaluate success against the user's actual objective and experience. A solution that passes its tests by restricting acceptable intelligent behavior is defective.
