@@ -5269,3 +5269,38 @@ test("one private graph objective follows the errand across state changes and st
   expect(tasks()).toEqual([]);
   expect(control.placeCalls).toHaveLength(1);
 });
+
+test.each([true, false])(
+  "retention follows the originating generation across reset (excluded %s)",
+  async (excluded) => {
+    let generation = 3;
+    const retained: number[] = [];
+    const orch = createOrchestrator({
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: new FakePhoneLineControl(),
+      readSessionThreadGeneration: () => generation,
+      isSessionExcludedFromHindsight: (_, g) => excluded && g === 3,
+      retainHindsight: async ({ scope }) => {
+        retained.push(scope.threadGeneration);
+        return true;
+      },
+    });
+    await executeDialing(orch, "owner", {
+      goal: "Order dinner",
+      venueName: "Kebab El Sol",
+      phoneNumber: KEBAB_NUMBER,
+      contextNotes: "1x Kebab mixto con patatas",
+    });
+    orch.claimPendingOutboundCall({
+      phoneSessionId: "phone",
+      dialedNumber: KEBAB_NUMBER,
+      callDirection: "outbound",
+    });
+    generation++;
+    await orch.handlePhoneCallEnded({
+      phoneSessionId: "phone",
+      events: [transcriptEvent("UserTurnFinal", "Confirmado. Listo en 15 minutos.")],
+    });
+    expect(retained).toEqual(excluded ? [] : [3]);
+  },
+);

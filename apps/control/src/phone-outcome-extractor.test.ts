@@ -939,3 +939,51 @@ test("the shop can volunteer a spoken pickup window even while explaining early 
     expect(pickup(text).etaOrTime).toBeUndefined();
   }
 });
+
+test("a decimal correction keeps the established currency without requiring a spoken recap", () => {
+  const request = {
+    ...baseContext,
+    goal: "Pregunta cuánto cuesta una paella para dos y con cuánta antelación hay que avisar.",
+  };
+  const result = extractSpeakerAttributedOutcome(
+    [
+      turn("UserTurnFinal", "Mira, son 22 euros por persona"),
+      turn("AssistantTurnFinal", "Vale. ¿Y habría que encargarla antes?"),
+      turn(
+        "UserTurnFinal",
+        "Perdona, que estaba mirando la valenciana; la de marisco son 24,50 por persona, mínimo para dos, y hay que avisar con dos horas de antelación",
+      ),
+      turn("AssistantTurnFinal", "Genial, muchas gracias. Que tengas buen día."),
+    ],
+    true,
+    request,
+  );
+  expect(result.notes).toBe(
+    "24,50 euros por persona, 49 € para 2, mínimo dos, hay que avisar con dos horas de antelación.",
+  );
+  expect(result.acceptedTerms.summary).not.toContain("22");
+  expect(extract("Son 24,50 por persona.", request.goal).price).toBeUndefined();
+});
+
+test("pickup window survives sentence boundaries and includes the minutes", () => {
+  const request = "Averigua la hora de recogida de la bici hoy.";
+  expect(extract("Puedes pasar entre las cuatro y las seis y media.", request).etaOrTime).toBe(
+    "entre las cuatro y las seis y media",
+  );
+  expect(
+    extract(
+      "Puedes pasar a partir de las cuatro. Eso sí, hoy cerramos antes, a las seis, así que tendría que ser entre las cuatro y las seis.",
+      request,
+    ).etaOrTime,
+  ).toBe("entre las cuatro y las seis");
+});
+test("a minimum blocks an impossible quote and cannot be skipped when requested", () => {
+  const request = "Pregunta cuánto cuesta una paella para dos y el mínimo.";
+  const tooFew = extract(
+    "Son 22 euros por persona, mínimo cuatro , y hace falta avisar antes.",
+    request,
+  );
+  expect(tooFew.notes).toContain("mínimo cuatro");
+  expect(tooFew.notes).not.toContain("44 €");
+  expect(extract("Son 22 euros por persona.", request).classification).toBe("partial");
+});

@@ -2079,13 +2079,18 @@ export class OutboundErrandOrchestrator {
     }
   }
 
-  #excludedFromMemory(sessionId: string) {
-    return (
-      this.#options.isSessionExcludedFromHindsight?.(
-        sessionId,
-        this.#options.readSessionThreadGeneration?.(sessionId) ?? 1,
-      ) === true
-    );
+  #memoryScope(origin: {
+    originatingSessionId: string;
+    brief?: { originatingGeneration?: number } | null;
+  }) {
+    const sessionId = origin.originatingSessionId;
+    const threadGeneration =
+      origin.brief?.originatingGeneration ??
+      this.#options.readSessionThreadGeneration?.(sessionId) ??
+      1;
+    return this.#options.isSessionExcludedFromHindsight?.(sessionId, threadGeneration)
+      ? undefined
+      : { sessionId, threadGeneration };
   }
 
   /** Underlying durable SQLite errand, inbox, and decision card store. */
@@ -4238,6 +4243,7 @@ export class OutboundErrandOrchestrator {
             attemptToken: existingAttempt.attempt.attemptId,
             kind: "errand",
             originatingSessionId: persisted.originatingSessionId,
+            originatingGeneration: persisted.brief?.originatingGeneration,
             phoneNumber: persisted.normalizedPhone,
             personaId: briefBase.personaId,
             personaDisplayName: briefBase.personaDisplayName,
@@ -4340,10 +4346,9 @@ export class OutboundErrandOrchestrator {
         ? collapseWhitespace(await scrubStrict(rawOutcome.openQuestion, scrubOpts))
         : undefined;
 
+      const memoryScope = active.brief.rehearsal ? undefined : this.#memoryScope(active);
       const cleanLearnedMemory =
-        !active.brief.rehearsal &&
-        rawOutcome.learnedMemory &&
-        !this.#excludedFromMemory(active.originatingSessionId)
+        rawOutcome.learnedMemory && memoryScope
           ? await sanitizeMemoryForHindsightRetention(rawOutcome.learnedMemory, scrubOpts)
           : undefined;
 
@@ -4573,7 +4578,7 @@ export class OutboundErrandOrchestrator {
 
       // 4. Retain clean, double-scrubbed venue / "the usual" preferences into Hindsight (idempotent).
       let hindsightRetained = false;
-      if (outcome.learnedMemory && this.#options.retainHindsight) {
+      if (memoryScope && outcome.learnedMemory && this.#options.retainHindsight) {
         const hsKey = `hindsight_retain:${attemptKey}`;
         const claim = this.#store.claimEffect(
           hsKey,
@@ -4584,10 +4589,8 @@ export class OutboundErrandOrchestrator {
         );
         if (claim.claimed) {
           try {
-            const threadGeneration =
-              this.#options.readSessionThreadGeneration?.(active.originatingSessionId) ?? 1;
             hindsightRetained = await this.#options.retainHindsight({
-              scope: { sessionId: active.originatingSessionId, threadGeneration },
+              scope: memoryScope,
               requestKey: `outbound-errand:${active.errandId}`,
               content: outcome.learnedMemory,
               occurredAt: nowIso,
@@ -4802,8 +4805,9 @@ export class OutboundErrandOrchestrator {
       const scrubbedOpenQuestion = rawOutcome.openQuestion
         ? collapseWhitespace(await scrubStrict(rawOutcome.openQuestion, scrubOpts))
         : undefined;
+      const memoryScope = this.#memoryScope(matchedErrand);
       const cleanLearnedMemory =
-        rawOutcome.learnedMemory && !this.#excludedFromMemory(matchedErrand.originatingSessionId)
+        rawOutcome.learnedMemory && memoryScope
           ? await sanitizeMemoryForHindsightRetention(rawOutcome.learnedMemory, scrubOpts)
           : undefined;
 
@@ -4983,7 +4987,7 @@ export class OutboundErrandOrchestrator {
 
       // Safe Hindsight retention ONLY when confirmed with venue evidence (idempotent).
       let hindsightRetained = false;
-      if (outcome.learnedMemory && this.#options.retainHindsight) {
+      if (memoryScope && outcome.learnedMemory && this.#options.retainHindsight) {
         const hsKey = `hindsight_retain:${effectSuffix}`;
         const claim = this.#store.claimEffect(
           hsKey,
@@ -4994,10 +4998,8 @@ export class OutboundErrandOrchestrator {
         );
         if (claim.claimed) {
           try {
-            const threadGeneration =
-              this.#options.readSessionThreadGeneration?.(updatedErrand.originatingSessionId) ?? 1;
             hindsightRetained = await this.#options.retainHindsight({
-              scope: { sessionId: updatedErrand.originatingSessionId, threadGeneration },
+              scope: memoryScope,
               requestKey: `outbound-errand-callback:${updatedErrand.errandId}:${input.phoneSessionId}`,
               content: outcome.learnedMemory,
               occurredAt: nowIso,
@@ -5882,6 +5884,7 @@ export class OutboundErrandOrchestrator {
         errandId: errand.errandId,
         kind: "errand",
         originatingSessionId: errand.originatingSessionId,
+        originatingGeneration: brief.originatingGeneration,
         phoneNumber: errand.normalizedPhone,
         personaId: brief.personaId,
         personaDisplayName: brief.personaDisplayName,

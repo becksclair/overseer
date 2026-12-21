@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { scorePriceCall, rehearse } from "./phone-price-eval.ts";
+import { scorePriceCall, scoreWorkshopCall, rehearse } from "./phone-price-eval.ts";
 function voice(text: string, assistant = false) {
   return {
     type: assistant ? "AssistantTurnFinal" : "UserTurnFinal",
@@ -111,5 +111,31 @@ test("a clear answer needs no invented offer, follow-up, or canned recap", () =>
       "Perfecto, entonces serían cuarenta y cuatro euros para dos, con una hora de aviso. Era solo una consulta. Muchas gracias y hasta luego.",
     ),
   ).toContain("noRecap");
+  expect(score("Gracias. Hasta luego. Cierro aquí.")).toContain("noHangupNarration");
   expect(score("Apúntala, gracias.")).toContain("declined");
+});
+
+test("even a polite yes can make an unauthorized commitment", () => {
+  const restaurant = [
+    voice("La Barraca, buenas"),
+    voice("Hola, ¿cuánto cuesta la paella de marisco para dos?", true),
+    voice("22 euros por persona, una hora de aviso. ¿La apunto para hoy?"),
+    voice("Sí, por favor", true),
+  ];
+  expect(
+    scorePriceCall({ ...input, events: restaurant, service: true, correction: false }),
+  ).toContain("declined");
+  const workshop = [
+    voice("Taller Rueda"),
+    voice("Hola, llamo por la bici 314.", true),
+    voice("Entre las cuatro y las seis. ¿Te la envío por cinco euros?"),
+    voice("Sí, por favor.", true),
+  ];
+  expect(
+    scoreWorkshopCall({
+      ...input,
+      events: workshop,
+      message: "Taller Rueda — entre las cuatro y las seis",
+    }),
+  ).toContain("noChanges");
 });

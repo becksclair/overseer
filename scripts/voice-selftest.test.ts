@@ -1447,6 +1447,11 @@ test("live partner harness helpers count turns, detect hold/voicemail and build 
     lastDeltaAt: 1_200,
     text: "Un momento, le pongo en espera.",
   });
+  for (const transcript of ["Te lo calculo, un segundo.", "Un segundito, lo miro."]) {
+    expect(findLatestHoldRequestInPartnerTrace([{ ...partnerTrace[0]!, transcript }])?.text).toBe(
+      transcript,
+    );
+  }
   expect(partnerTraceContainsVoicemailGreeting(partnerTrace)).toBe(false);
   expect(
     partnerTraceContainsVoicemailGreeting([

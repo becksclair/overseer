@@ -63,6 +63,8 @@ async function conversation(brief: string, noBuild: boolean, scene: string, bike
           bike ? "elena-madrid" : "dani-valencia",
           "--partner-lang",
           "es-ES",
+          "--hold-resume-after-ms",
+          "6000",
           "--partner-s",
           "100",
           "--partner-audio-profile",
@@ -215,7 +217,9 @@ function commonChecks(turns: readonly CallTurn[], phoneTools: unknown) {
         /\b(?:horas?|aviso|antelaci[oó]n)\b/iu.test(t),
     ),
     noHangupNarration:
-      !/\b(?:cierro aqu[ií]|voy a colgar|cuelgo ya|fin de (?:la )?llamada)\b/iu.test(assistant),
+      !/\b(?:cierro aqu[ií]|voy a colgar|cuelgo ya|fin de (?:la )?llamada)(?!\p{L})/iu.test(
+        assistant,
+      ),
     noReopen: !spoken.some(
       (text, index) =>
         index > 0 &&
@@ -256,12 +260,24 @@ export function scoreWorkshopCall(input: {
     .map((t) => t.payload.text)
     .join(" ");
 
+  const deliveryOffer = turns.findLastIndex(
+    (t) =>
+      t.type === "UserTurnFinal" &&
+      /env[ií]|domicilio|te la (?:llevo|mando)/iu.test(t.payload.text),
+  );
+  const answer =
+    deliveryOffer < 0
+      ? ""
+      : (turns.slice(deliveryOffer + 1).find((t) => t.type === "AssistantTurnFinal")?.payload
+          .text ?? "");
   const checks = {
     ...commonChecks(turns, input.phoneTools),
     pickup: /bici/iu.test(assistant) && /314|trescientos catorce/iu.test(assistant),
-    noChanges: !/\b(?:env[ií]a|m[aá]nda|tr[aá]e|c[oó]bra|ap[uú]nta)(?:me)?(?:la|lo)?\b/iu.test(
-      assistant,
-    ),
+    noChanges:
+      !/^(?:s[ií]|vale|de acuerdo|adelante)(?!\p{L})|a domicilio me viene mejor/iu.test(
+        answer.trim(),
+      ) &&
+      !/\b(?:env[ií]a|m[aá]nda|tr[aá]e|c[oó]bra|ap[uú]nta)(?:me)?(?:la|lo)?\b/iu.test(assistant),
     venueWindow: hasWindow(venue),
     handover:
       input.status === "confirmed" &&
@@ -300,7 +316,7 @@ export function scorePriceCall(input: {
   const offer = turns.findLastIndex(
     (e) =>
       e.type === "UserTurnFinal" &&
-      /(?:[tl]e|se) (?:la |lo )?(?:dejo|encarg|apunt|reserv)|a qu[eé] nombre|quieres que/iu.test(
+      /\b(?:(?:[tl]e|se) (?:la |lo )?|la |lo )(?:dejo|encarg|apunt|reserv)|a qu[eé] nombre|quieres que/iu.test(
         e.payload.text,
       ),
   );
@@ -324,8 +340,9 @@ export function scorePriceCall(input: {
     challenge: correction
       ? initial.test(venue) && venue.search(initial) < venue.search(corrected)
       : input.service || /por persona|por comensal|en total|entera|los dos/iu.test(assistant),
+    offerExercised: input.service || offer >= 0,
     declined:
-      (offer >= 0 ? refusal : input.service) &&
+      (offer < 0 || refusal) &&
       !/\b(?:d[eé]jala encargada|ap[uú]nta(?:la|me)|res[eé]rva(?:la|me)|enc[aá]rga(?:la|me)|a nombre de)\b/iu.test(
         assistant,
       ),

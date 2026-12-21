@@ -364,6 +364,7 @@ function euroCents(price: string) {
   return Number.isSafeInteger(cents) ? cents : undefined;
 }
 
+const minimumRequested = /\b(?:m[ií]nimo|minimum)\b/iu;
 const noticeRequested = /antelaci[oó]n|avisar|encargarl[ao]|advance|notice/iu;
 
 function groupPriceNotes(
@@ -377,7 +378,7 @@ function groupPriceNotes(
   const min = minimum ? Number(minimumDiners.exec(normalizeQuoteNumbers(minimum))?.[1]) : undefined;
   const spanish = /\bpara\b/iu.test(goal);
   const clauses = [price];
-  if (perPerson && (!minimum || (min && min <= people))) {
+  if (perPerson && ((!minimum && !minimumRequested.test(goal)) || (min && min <= people))) {
     const unit = euroCents(perPerson);
     if (unit !== undefined && Number.isSafeInteger(unit * people)) {
       const cents = unit * people;
@@ -391,6 +392,8 @@ function groupPriceNotes(
     }
   }
   if (minimum) clauses.push(minimum.replace(/^mínimo (?:son|de|es de|para) /iu, "mínimo "));
+  else if (minimumRequested.test(goal))
+    clauses.push(spanish ? "no pude confirmar el mínimo" : "minimum unconfirmed");
   if (notice) {
     const lead = notice.toLowerCase();
     clauses.push(
@@ -549,6 +552,7 @@ function extractFactsFromTurn(
   pickupRequired: boolean,
   pickupContext: boolean,
   groupEnquiry: boolean,
+  previousPrice: string | undefined,
 ): Array<{ field: SpeakerAttributedFactField; value: string }> {
   const found: Array<{ field: SpeakerAttributedFactField; value: string }> = [];
   const pushAll = (field: SpeakerAttributedFactField, values: string[]) => {
@@ -584,7 +588,21 @@ function extractFactsFromTurn(
     const text = groupEnquiry ? normalizeQuoteNumbers(clause) : clause;
     if (groupEnquiry && /\b(?:cien(?:to)?|mil|\w+cient[ao]s)\b/u.test(normalizeFactValue(clause)))
       continue;
-    pushAll("price", extractMatches(PRICE_RE, text, 0));
+    let quoted = text;
+    if (
+      groupEnquiry &&
+      turn.speaker === "venue" &&
+      previousPrice &&
+      euroCents(previousPrice) !== undefined &&
+      !/[€£$]|\b(?:eur|euros?|dollars?|pounds?|gbp|usd)\b/iu.test(text)
+    ) {
+      // Speech recognition can render "veinticuatro con cincuenta" as 24,50.
+      quoted = text.replace(
+        /(?<![\d.,])(\d+[,.]\d{2})(?= por (?:persona|comensal|cabeza)\b)/gu,
+        "$1 euros",
+      );
+    }
+    pushAll("price", extractMatches(PRICE_RE, quoted, 0));
   }
   if (groupEnquiry && turn.speaker === "venue") {
     for (const sentence of statement.split(/(?<=[.!?;])\s+|¿|,\s+|\s+(?:pero|but)\s+/iu)) {
@@ -593,32 +611,43 @@ function extractFactsFromTurn(
       if (negative) pushAll("terms", [negative[0]]);
       else if (!/\bno\b/iu.test(sentence)) {
         for (const pattern of [minimumDiners, advanceNotice]) {
-          const term = pattern.exec(sentence);
+          const term = pattern.exec(sentence.trim());
           if (term) pushAll("terms", [term[0]]);
         }
       }
     }
   }
-  // Keep the venue's spoken pickup window even when a closing-time
-  // aside intervenes. Neither shop hours alone nor a question is a pickup.
+  // Keep the venue's words, including minutes. A change of shop hours alone
+  // is not a pickup window, even if it follows a question about collection.
   if (pickupRequired && turn.speaker === "venue") {
+    const hours = "(?:una|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|once|doce)";
+    const clock = hours + "(?: y (?:cuarto|media)| menos cuarto)?";
+    const interval = new RegExp(
+      "\\bentre las " + clock + " y las " + clock + "\\b(?! (?:y|menos)\\b)",
+      "iu",
+    );
+    let pickupOffered = false;
     for (const clause of affirmativeClauses) {
+      const offer = /\b(?:puedes? pasar|pod[eé]is pasar|recogida|recoger\w*|retirar\w*)\b/iu.exec(
+        clause,
+      );
+      const window = interval.exec(clause);
+      const continuation = pickupOffered && /\b(?:así que|entonces|o sea)\b/iu.test(clause);
+      pickupOffered = !!offer && /\ba partir de las\b/iu.test(clause);
       if (
+        !window ||
         /[¿?]|\b(?:mecánico|pago|factura|reparto|quizá|puede que)\b/iu.test(clause) ||
         CALLBACK_PROMISE_RE.test(clause)
       )
         continue;
-      const window =
-        /\b(?:puedes? pasar|pod[eé]is pasar|recogida|recoger\w*|retirar\w*)\s+(?:a partir de las \w+\s*[.,]\s*[^?!;]*?(?:así que|entonces|o sea),?\s+(?:(?:tendría que )?ser|sería|mejor)?\s*)?(entre las \p{L}+ y las \p{L}+)\b/iu.exec(
-          clause,
-        )?.[1];
+      const before = clause.slice(0, window.index).trim();
       if (
-        window &&
-        /^entre las (?:[1-9]|1\d|2[0-3]) y las (?:[1-9]|1\d|2[0-3])$/u.test(
-          normalizeSpokenNumbers(window),
-        )
-      )
-        pushAll("eta_or_time", [window]);
+        /\b(?:puedes? pasar|pod[eé]is pasar|recogida|recoger\w*|retirar\w*)$/iu.test(before) ||
+        ((continuation || pickupOffered) &&
+          /(?:así que|entonces|o sea),?\s*(?:(?:tendría que )?ser|sería|mejor)?$/iu.test(before))
+      ) {
+        pushAll("eta_or_time", [window[0]]);
+      }
     }
   }
   // "We'll call you back in two hours" is a watchdog deadline, not pickup.
@@ -775,6 +804,7 @@ export function extractSpeakerAttributedOutcome(
           prior?.speaker === "assistant" && requestedAnswers(prior.text).includes("etaOrTime"),
         ),
       groupEnquiry,
+      lastAcceptedValueByField.get("price"),
     );
 
     if (appointment) {
@@ -1064,7 +1094,12 @@ export function extractSpeakerAttributedOutcome(
       ) {
         return "partial";
       }
-      if (groupEnquiry && priceFact && !notice && noticeRequested.test(context.goal))
+      if (
+        groupEnquiry &&
+        priceFact &&
+        ((!notice && noticeRequested.test(context.goal)) ||
+          (!minimum && minimumRequested.test(context.goal)))
+      )
         return "partial";
       // Answering an information request is not authority to infer an order.
       const informationOnly = !transactional;

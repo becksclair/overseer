@@ -229,6 +229,7 @@ describe("First Acceptance Slice E2E: Repair shop outbound -> callback across si
     const control1 = new FakePhoneLineControl();
     const orch1 = new OutboundErrandOrchestrator({
       store: ledger1.phoneErrands,
+      readSessionThreadGeneration: () => 3,
       getPhoneLineSettings: () => makeSettings(),
       phoneLineControl: control1,
       nowFollowup: () => vault.writer,
@@ -303,6 +304,7 @@ describe("First Acceptance Slice E2E: Repair shop outbound -> callback across si
     const control2 = new FakePhoneLineControl();
     const orch2 = new OutboundErrandOrchestrator({
       store: ledger2.phoneErrands,
+      readSessionThreadGeneration: () => 4,
       getPhoneLineSettings: () => makeSettings(),
       phoneLineControl: control2,
       readSessionEvents: () => [
@@ -445,6 +447,7 @@ describe("First Acceptance Slice E2E: Repair shop outbound -> callback across si
     expect(chats[1]!.text).toContain("52,50 euros");
     expect(chats[1]!.text).toContain("TK-402");
     expect(retainedMemories).toHaveLength(1);
+    expect(retainedMemories[0]?.scope.threadGeneration).toBe(3);
 
     // --- Phase 4: Replay `handleInboundCallEnded` twice (zero duplicate side effects!) ---
     const nowSnapshotBeforeReplay = vault.readNow();
@@ -1176,6 +1179,7 @@ describe("Autonomous guardrails: business hours, retry cap, alternate venues + s
       getPhoneLineSettings: () => makeSettings(),
       phoneLineControl: control,
       now: () => now,
+      readSessionThreadGeneration: () => 3,
     });
     cleanups.push(() => orch.close());
 
@@ -1210,6 +1214,7 @@ describe("Autonomous guardrails: business hours, retry cap, alternate venues + s
     expect(openTick.retriedErrandIds).toEqual([scheduled.errandId]);
     expect(control.placeCalls).toEqual([REPAIR_SHOP_NUMBER]);
     expect(orch.getErrand(scheduled.errandId)?.retryCount).toBe(0);
+    expect(orch.pendingCalls()[0]?.originatingGeneration).toBe(3);
 
     // Initial dial goes unanswered -> retryCount (0) < maxRetryAttempts (1) -> schedules retry #1!
     await orch.handlePhoneCallEnded({ errandId: scheduled.errandId, connected: false });
