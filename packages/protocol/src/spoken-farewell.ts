@@ -78,13 +78,13 @@ const farewellLocalePacks = defineLocaleCatalog<FarewellLocalePack>({
     departure:
       /^(?:(?:oh|well|okay|all right|alright|so) )*(?:i (?:m|am) (?:(?:so|really|super) )?(?:sleepy|tired|exhausted) )?(?:(?:i (?:m|am) )?(?:(?:already )?tucked (?:in|into) bed|(?:heading (?:off )?to|going to|off to) (?:bed|sleep))|i (?:have to|need to|gotta) go|i (?:m|am) (?:leaving|heading (?:off|out)))(?: now)?$/u,
     clarification:
-      /\b(?:(?:are )?you (?:leaving|heading (?:off|out|to bed)|signing off|going to bed|off to bed|ready to (?:go|hang up))|want (?:me )?to (?:hang up|end the call)|heading off|off to bed)(?: now| then)?$/u,
+      /^(?:(?:oh|hey|wait|so|hm|hmm) )*(?:(?:are )?you (?:leaving|heading (?:off|out|to bed)|signing off|going to bed|off to bed|ready to (?:go|hang up))|want (?:me )?to (?:hang up|end the call)|you off|heading off|off to bed)(?: now| then)?$/u,
     wordCheck: /\b(?:say|saying|hear) (?:good ?night|night|bye|goodbye)\b/u,
     returnedGoodbye:
       /^(?:(?:yeah|yes|yep|okay|alright|all right) )?(?:talk (?:to you )?tomorrow|catch you tomorrow)$|^(?:alright|all right|okay) (?:darling|love|babe)$/u,
-    affirmative: /^(?:yes|yeah|yep|yup|uh huh)(?: please)?$/u,
+    affirmative: /^(?:yes|yeah|yep|yup|uh huh)(?: please| talk (?:to you )?tomorrow)?$/u,
     goodbyeInReply: (text) =>
-      /(?:^\s*night\b|\b(?:sleep well|sweet dreams|good[ -]?(?:night|bye)|bye|talk (?:to )?you (?:soon|later)|(?:see|catch) (?:you|ya)(?: later| soon)?|take care|have a (?:good|great|nice) (?:day|night|walk))\b)/iu.test(
+      /(?:^\s*night\b|\b(?:sleep well|sweet dreams|good[ -]?(?:night|bye)|bye|talk (?:to )?you (?:soon|later)|have a (?:good|great|nice) (?:day|night|walk))\b|(?:^|[.!;,])\s*(?:take care|(?:see|catch) (?:you|ya)(?: later| soon| tomorrow)?)(?=$|[,!.…]))/iu.test(
         text,
       ),
     wrapUp: (reply) => /\banything else\b[^?.!]{0,75}\?\s*$/iu.test(reply),
@@ -131,7 +131,7 @@ const farewellLocalePacks = defineLocaleCatalog<FarewellLocalePack>({
     departure:
       /^(?:(?:bueno|vale|pues|venga) )*(?:me voy (?:a dormir|a la cama)|ya estoy en la cama|me tengo que ir)(?: ya)?$/u,
     clarification:
-      /\b(?:te vas|te despides|estas despidiendote|quieres (?:que cuelgue|colgar|terminar la llamada)|colgamos)(?: ya)?$/u,
+      /^(?:(?:ah|oye|entonces) )*(?:te vas|te despides|estas despidiendote|quieres (?:que cuelgue|colgar|terminar la llamada)|colgamos)(?: ya)?$/u,
     wordCheck: /\b(?:dicho|dijiste|oido) (?:buenas noches|adios|hasta luego)\b/u,
     returnedGoodbye: /^(?:(?:si|vale) )?hablamos manana$|^vale (?:carino|amor)$/u,
     affirmative: /^(?:si|vale|claro)(?: por favor)?$/u,
@@ -284,7 +284,7 @@ export class SpokenFarewell {
 
   get pending() {
     return (
-      this.#confirmed() ||
+      this.confirmed ||
       this.#closing === "departure" ||
       this.#closing === "signoff" ||
       (this.#closing === "completion" &&
@@ -294,7 +294,9 @@ export class SpokenFarewell {
   }
 
   speechStarted() {
-    if (this.#confirmed()) this.reset();
+    if (!this.confirmed) return;
+    if (this.#closing === "departure") this.#startTurn();
+    else this.reset();
   }
 
   completeTurn(hangupInput?: string) {
@@ -390,19 +392,14 @@ export class SpokenFarewell {
     }
 
     clearTimeout(this.#timer);
-    if (this.#confirmed()) this.#finishWhenQuiet();
+    if (this.confirmed) this.#finishWhenQuiet();
   }
 
-  #confirmed() {
+  get confirmed() {
     if (this.#closing === "hangup") return true;
     const { pack } = this.#rules;
-    if (this.#closing === "departure") {
-      const reply = this.#reply.replace(
-        /\b(sleep well|sweet dreams|take care),? (?:yeah|okay|ok)\?\s*$/iu,
-        "$1",
-      );
-      return pack.goodbyeInReply(reply) && !pack.hasQuestion(reply) && !pack.quotedSpeech(reply);
-    }
+    if (this.#closing === "departure")
+      return this.#hasGoodbyeReply() && !pack.quotedSpeech(this.#reply);
     if (
       !this.#confirming ||
       this.#caller.length > 512 ||
@@ -421,9 +418,15 @@ export class SpokenFarewell {
   }
 
   #hasGoodbyeReply() {
-    return (
-      this.#rules.pack.goodbyeInReply(this.#reply) && !this.#rules.pack.hasQuestion(this.#reply)
-    );
+    const { pack } = this.#rules;
+    const reply =
+      this.#closing === "departure"
+        ? this.#reply.replace(
+            /\b(sleep well|sweet dreams|take care),? (?:yeah|okay|ok)\?\s*$/iu,
+            "$1",
+          )
+        : this.#reply;
+    return pack.goodbyeInReply(reply) && !pack.hasQuestion(reply);
   }
 
   #canStartDuringSettle() {
@@ -450,7 +453,9 @@ export class SpokenFarewell {
       this.#closing === "departure";
     const goodbye = candidate && this.#hasGoodbyeReply() && !pack.quotedSpeech(this.#reply);
     const question =
-      candidate && pack.hasQuestion(this.#reply) && pack.cleanForPhrases(this.#reply);
+      candidate &&
+      pack.hasQuestion(this.#reply) &&
+      pack.cleanForPhrases(this.#reply.replace(/,\s*\p{L}+\?\s*$/u, "?"));
     const leaving =
       !pack.hasQuestion(this.#caller) &&
       !pack.quotedSpeech(this.#caller) &&

@@ -675,6 +675,12 @@ test.each([
   ["Night.", "Did you say goodnight?", "Yes, bye.", 1],
   ["Night.", "Did you say goodnight?", "Yes.", 0],
   ["Night.", "Are you saying goodbye?", "Yep.", 0],
+  ["Bye.", "You can take care of that tomorrow.", "Alright darling.", 0],
+  ["Bye.", "I see you found the file.", "Alright darling.", 0],
+  ["Bye.", "You heading off, Bex?", "Yep.", 1],
+  ["Bye.", "Did you say you were leaving?", "Yes.", 0],
+  ["Bye.", "Oh, you leaving?", "Yep, talk tomorrow.", 1],
+  ["Bye.", "Oh, you leaving?", "Alright darling.", 0],
   ["Bye.", "Oh, you leaving?", "Yeah.", 1],
   ["Bye.", "Are you leaving?", "No, I meant buy.", 0],
   ["Bye.", "Bye, Bex.", "Yep, talk tomorrow.", 1],
@@ -882,6 +888,7 @@ test("a listening sound in the middle of the caller's sentence preserves the bed
 test.each([
   ["Me voy a dormir. Buenas noches.", "Buenas noches, cariño.", "", 1],
   ["Adiós.", "¿Te vas?", "Sí.", 1],
+  ["Adiós.", "¿Te vas, cariño?", "Sí.", 1],
   ["Adiós.", "¿Has dicho adiós?", "Sí.", 0],
   ["Adiós.", "Adiós.", "Vale, cariño.", 1],
   ["Adiós.", "Adiós.", "Hablamos mañana.", 1],
@@ -927,3 +934,20 @@ test("resuming the conversation discards earlier departure context", () => {
   call.hear("assistant", "Bye.", 4900);
   jest.advanceTimersByTime(3000);
 });
+
+test.each(["Goodnight, darling.", "Goodnight, darling. Sleep well, yeah?"])(
+  "a returned goodbye during bedtime playout replaces the pending close: %s",
+  (reply) => {
+    let ended = 0;
+    const call = new SpokenFarewell(() => ended++);
+    call.hear("user", "I'm off to bed. Goodnight.", 100);
+    call.hear("assistant", reply, 900);
+    jest.advanceTimersByTime(1100);
+    call.speechStarted();
+    jest.advanceTimersByTime(900);
+    expect(ended).toBe(0);
+    call.hear("user", "Catch you later.", 2100);
+    jest.advanceTimersByTime(2000);
+    expect(ended).toBe(1);
+  },
+);
