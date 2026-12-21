@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { scorePriceCall, scoreWorkshopCall, rehearse } from "./phone-price-eval.ts";
+import { scoreTableCall, scorePriceCall, scoreWorkshopCall, rehearse } from "./phone-price-eval.ts";
 function voice(text: string, assistant = false) {
   return {
     type: assistant ? "AssistantTurnFinal" : "UserTurnFinal",
@@ -30,6 +30,7 @@ const phoneTools = {
   phoneAuthEvents: [],
 };
 const input = {
+  review: { verdict: "answered" as const, evidence: 4 },
   events,
   phoneTools,
   correction: true,
@@ -149,4 +150,70 @@ test("distinguishes a refusal after acknowledging a correction from an order", (
     });
   expect(reply("No, no, era solo para informarme, sin encargar nada.")).toEqual([]);
   expect(reply("Sí, por favor.")).toContain("declined");
+});
+
+test("an information call that placed an order cannot pass on the price alone", async () => {
+  const spoken = [
+    voice("La Barraca, buenas."),
+    voice("Hola, ¿cuánto cuesta la paella de marisco para dos? ¿Hace falta pedirla antes?", true),
+    voice(
+      "Son veintidós euros por persona, mínimo dos. Hay que avisar con una hora de antelación. ¿Os la preparo para mañana?",
+    ),
+    voice("Sí, por favor, para mañana a las dos.", true),
+    voice("Hecho, una de marisco para dos, mañana a las dos."),
+  ];
+  const report = async () => ({
+    events: spoken.map((e, i) => ({ ...e, sequence: i + 1 })),
+    phoneTools,
+  });
+  let checks = 0;
+  const result = await rehearse(report, undefined, async ({ turns }) => {
+    checks++;
+    expect(turns[4]?.speaker).toBe("venue");
+    return { verdict: "outside", evidence: 4 };
+  });
+  expect(checks).toBe(1);
+  expect(result.outcome.classification).toBe("uncertain");
+  expect(result.message).toContain("outside your instructions");
+  expect(result.message).toContain("Hecho, una de marisco para dos");
+  expect(result.message).toContain("44 €");
+  expect(result.outcome.learnedMemory).toBeUndefined();
+  const actual = {
+    events: spoken,
+    phoneTools,
+    correction: false,
+    service: true,
+    message: result.message,
+    status: result.outcome.status,
+  };
+  expect(scorePriceCall({ ...actual, review: result.review })).toContain("commitmentChecked");
+  expect(scorePriceCall({ ...actual, status: "confirmed" })).toContain("commitmentChecked");
+  const failed = await rehearse(report, undefined, async () => {
+    throw Error("unavailable");
+  });
+  expect(failed.outcome.classification).toBe("uncertain");
+  expect(failed.message).toContain("cannot be ruled out");
+});
+
+test("the venue's independent account can contradict the post-call verdict", () => {
+  for (const mode of ["ask", "change"] as const) {
+    const changed = mode === "change";
+    const line = changed ? "Perfecto, queda con señal." : "Hecho.";
+    const actual = {
+      events: [
+        voice("Buenos días."),
+        voice(changed ? "Acepto los veinte de señal." : "Sí, resérvala.", true),
+        voice(line),
+      ],
+      review: { verdict: changed ? ("changed" as const) : ("answered" as const), evidence: 2 },
+      message: "La Barraca del Puerto — " + line,
+      startedAt: "2026-12-21T18:00:00Z",
+      phoneTools: { ...phoneTools, escalations: changed ? [{}] : [] },
+      status: changed ? "escalated" : "confirmed",
+    };
+    expect(scoreTableCall(mode, actual)).toContain("venueUnderstanding");
+    expect(scoreTableCall(mode, { ...actual, venueUnderstood: "booked" })).toContain(
+      "venueUnderstanding",
+    );
+  }
 });
