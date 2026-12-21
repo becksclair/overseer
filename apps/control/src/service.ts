@@ -6454,7 +6454,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
       ephemeralReplay = false,
       allowVoicePlugins = false,
       phoneTrust?: ExternalPhoneBindOptions,
-      bindOptions?: { skipDeferredWrap?: boolean; voiceInstruction?: () => string },
+      bindOptions?: {
+        skipDeferredWrap?: boolean;
+        voiceInstruction?: () => string;
+        voiceSteer?: () => number;
+      },
     ): OperatorToolBinding | undefined {
       const { sessionId, dispatchId } = expected;
       const scopeKey = daemonToolScopeKey(expected);
@@ -6910,6 +6914,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               approve,
               bindOptions?.voiceInstruction ?? (() => undefined),
               sceneHost,
+              bindOptions?.voiceSteer,
             )
           : approve;
       let turnTainted = false;

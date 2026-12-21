@@ -3159,6 +3159,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             : { status: "unavailable" },
         responseInstructions:
           controlPrompts(sessionLocale(claimed.sessionId)).terminalResultResponseInstructions +
+          (openAi.scenes?.phoneActive()
+            ? " Use only the exact card names reported by the phone. A phone draw does not verify the app underneath or whether the panel is visible. Do not invent actions, addresses or distances."
+            : "") +
           (openAi.scenes?.context()
             ? " For a screen presentation only report the send or the failure. There is no TV visibility or playback evidence in this call. Never say the caller can see the result."
             : ""),
@@ -4177,7 +4180,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 false,
                 allowVoicePlugins,
                 currentPhoneTrust,
-                { voiceInstruction: () => claimed.additions?.at(-1) ?? claimed.instruction },
+                {
+                  voiceInstruction: () => claimed.additions?.at(-1) ?? claimed.instruction,
+                  voiceSteer: () => claimed.additions?.length ?? 0,
+                },
               );
             // A correction of a completed file change has only file tools.
             // Its independent Finder check replaces the window observation.

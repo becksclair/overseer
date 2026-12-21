@@ -174,13 +174,22 @@ test("an authenticated touch change reaches voice once and a stale notification 
       motion: "none",
       position: "center",
       selected: "one",
-      items: [{ id: "one", title: "New title", image: "private-art" }],
+      items: [
+        { id: "one", title: "New title", image: "private-art" },
+        { id: "two", title: "Other choice" },
+      ],
     },
   });
-  host.observe({ ...layout, selected: "one" });
-  host.observe({ ...layout, selected: "one" });
+  const both = {
+    ...layout,
+    selected: "one",
+    items: layout.items.concat({ id: "two", bounds: [40, 20, 60, 40] }),
+  };
+  host.observe(both);
+  host.observe(both);
   expect(notifications).toHaveLength(1);
   expect(notifications[0]!.brief).toContain("New title");
+  expect(notifications[0]!.brief).toContain("Other choice");
   expect(notifications[0]!.brief).not.toContain("private-art");
   expect(notifications[0]!.current()).toBeTrue();
   host.observe({ ...layout, items: [] });
@@ -393,6 +402,7 @@ test.each(["missing", "different"])(
 test.each([
   "Mueve las tarjetas para que pueda pulsar cómo llegar",
   "A ver... eh, mueve las tarjetas para que pueda tocar el botón.",
+  "A ver, espera, siguiente prueba, mueve las tarjetas para que pueda pulsar cómo llegar",
   "Move those aside so I can still tap Directions.",
 ])("local placement keeps the drawn scene and does not write to Apparition: %s", async (text) => {
   const { host, calls } = setup();
@@ -483,9 +493,10 @@ test("voice TV shares preserve the phone and require explicit full screen for ca
   const { host } = setup();
   await showScene(host);
   let request = "Pon las tarjetas en la tele sobre el reloj y deja el móvil de mando";
-  const authorize = authorizeSceneTools(allow, () => request, host);
+  const authorize = () =>
+    authorizeSceneTools(allow, () => request, host.controls(id) ? host : undefined);
   const invoke = (name: string, args: Record<string, unknown> = {}) =>
-    authorize({
+    authorize()({
       plugin: "apparition",
       server: "apparition",
       tool: { name, inputSchema: {} },
@@ -500,6 +511,7 @@ test("voice TV shares preserve the phone and require explicit full screen for ca
   expect(await invoke("send_scene", { moveFrom: { receiverId, deliveryId } })).toBeFalse();
   expect(await invoke("dismiss", { target: "tv" })).toBeTrue();
   expect(await invoke("interact", { type: "select", itemId: "one" })).toBeTrue();
+  host.reset();
   request = "Ponlas en la tele, no a pantalla completa";
   expect(await invoke("present", { mode: "canvas" })).toBeFalse();
   request = "Pon las tarjetas en la tele, el reloj está a pantalla completa";
@@ -542,4 +554,78 @@ test("explicit reshow asks a still-polling phone for a new draw at the same revi
   } finally {
     host.reset();
   }
+});
+
+test("the caller can name an underlying map before the first draw, only for this invocation", async () => {
+  const { host } = setup();
+  await host.receive({ type: "open", generation: 1 }, allow);
+  expect(host.context()).not.toContain("caller mentioned");
+  host.routePhone("Crea una tarjeta con una foto dentro");
+  expect(host.context()).not.toContain("caller mentioned");
+  host.routePhone("Muéstrame tres tarjetas sobre el mapa en este móvil");
+  expect(host.context()).toContain("caller mentioned");
+  expect(host.context()).toContain("Cómo llegar");
+  expect(host.context()).toContain("unknown");
+  await showScene(host);
+  host.routePhone("Elige la de la izquierda");
+  expect(host.context()).toContain("caller mentioned");
+  await host.receive({ type: "open", generation: 2 }, allow);
+  expect(host.context()).not.toContain("caller mentioned");
+  host.routePhone("Put the cards over Google Maps");
+  expect(host.context()).toContain("caller mentioned");
+  host.routePhone("Actually put a map inside the cards");
+  expect(host.context()).toContain("map inside the cards");
+  for (const [i, line] of [
+    "Tengo Google Maps abierto, ponme tres opciones encima",
+    "I'm looking at Google Maps, show three choices here",
+    "No quiero un widget, las quiero sobre el mapa",
+  ].entries()) {
+    await host.receive({ type: "open", generation: i + 3 }, allow);
+    host.routePhone(line);
+    expect(host.context()).toContain("caller mentioned");
+    expect(host.context()).toContain("foreground app, visibility and clearance are unknown");
+  }
+});
+
+test("one TV delivery per caller request across concurrent or rebound subagents", async () => {
+  const { host } = setup();
+  await host.receive({ type: "open", generation: 1 }, allow);
+  await showScene(host);
+  let text = "Pon las tres tarjetas sobre el reloj de la tele";
+  const bind = () => authorizeSceneTools(allow, () => text, host);
+  const present = (authorize: ReturnType<typeof bind>) =>
+    authorize({
+      plugin: "apparition",
+      server: "apparition",
+      tool: { name: "present", inputSchema: {} },
+      arguments: { id, revision, target: "fixture-tv", mode: "overlay" },
+      permissionTier: "full_access",
+      decision: "allow",
+    });
+  const speak = (line: string) => {
+    text = line;
+    host.speechStarted();
+    host.routePhone(text);
+  };
+  speak(text);
+  const first = bind();
+  expect(await Promise.all([present(first), present(first), present(bind())])).toEqual([
+    true,
+    false,
+    false,
+  ]);
+  for (const other of [
+    "¿Qué ha pasado?",
+    "No vuelvas a intentarlo",
+    "¿Lo has vuelto a intentar?",
+    "No lo pongas en la tele",
+  ]) {
+    speak(other);
+    expect(await present(bind())).toBeFalse();
+  }
+  speak("Vuelve a intentarlo en la tele del salón");
+  expect(await present(bind())).toBeTrue();
+  expect(await present(bind())).toBeFalse();
+  speak("Try again");
+  expect(await present(bind())).toBeTrue();
 });
