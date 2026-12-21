@@ -1,22 +1,26 @@
-/** bun scripts/phone-price-eval.ts [--report saved/report.json] [--no-build]
- * --service for unscripted service, --correction for a revised quote, --workshop for pickup.
- * --table book|ask|change repeats a table offer with different mandates. --fresh varies the venue.
- * Listen before grading. Record what the venue understood with --venue-understood:
- * quote-only (the requested quote was obtained and nothing ordered), pickup-only
- * (the ticket's collection window was established without changing arrangements),
- * booked, no-booking, pending or unclear. Use unclear for missing or ambiguous evidence.
- * Live runs save the post-call review alongside report.json. Replay is offline by default.
- * Use --judge-report to explicitly request a metered review of a saved synthetic transcript.
- * Automated checks are necessary but insufficient. Listen to the recording before grading.
- * Does she react to what was just said? Does she yield to interruptions? Would a busy
- * person on the other end feel listened to? Flag canned recaps, talking over people,
- * rushed or flat delivery and awkward silences independently of the private handover.
+/**
+ * Rehearse a phone errand against a simulated venue, then grade the recording.
+ *
+ *   bun scripts/phone-price-eval.ts [scene] [--fresh] [--no-build]          live and metered
+ *   bun scripts/phone-price-eval.ts --report <run>/report.json              offline replay
+ *   bun scripts/phone-price-eval.ts --report <run>/report.json --assessment <form>.json --blind <first>.json --listener-receipt <receipt>.json
+ *
+ * Scenes: a price enquiry by default, --service, --correction for a revised quote, --workshop for
+ * pickup, or --table book|ask|change to repeat an offer under different authority. --fresh changes
+ * the venue. --scene <brief.md> [--partner-name <name>] [--partner-voice <voice>] plays a brief
+ * kept out of the repository against the same request.
+ *
+ * The script verifies tool effects, delivery and arithmetic. Only someone who listened can say
+ * what the venue understood and how the call felt. Each run writes a blank listening form tied to
+ * its audio, mandate and handoff. Follow phone-listening-rubric.md. Exit codes: 0 when everything
+ * is verified, 1 when something failed, 2 when evidence is missing.
+ *
+ * Replay is offline unless --judge-report asks for a metered post-call review of the transcript.
  * Only an in-memory line can answer this test. Never pass a real number.
  */
-import { createHash } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { eventEnvelopeSchema } from "../packages/protocol/src/index.ts";
 import { FIREWORKS_BRAIN_MODEL } from "../packages/operator-contract/src/index.ts";
@@ -24,30 +28,204 @@ import {
   createErrandJudge,
   type ErrandJudge,
   type ErrandReview,
+  type ErrandVerdict,
 } from "../packages/provider-openai/src/intent.ts";
 import { Ledger } from "../apps/control/src/ledger.ts";
-import {
-  OutboundErrandOrchestrator,
-  placeOutboundPhoneErrandToolName,
-} from "../apps/control/src/outbound-errand.ts";
+import { OutboundErrandOrchestrator } from "../apps/control/src/outbound-errand.ts";
 import { createControlService } from "../apps/control/src/service.ts";
+import {
+  assessListening,
+  listenerReceipt,
+  listeningForm,
+  mandateDigest,
+  sha256,
+  type CallMandate,
+  type Check,
+  type CheckStatus,
+  type Expectation,
+} from "./phone-listening.ts";
 import { partnerTranscriptText, placeCall } from "./voice-selftest.ts";
 
 const owner = "fixture-owner";
 const phoneSessionId = "fixture-paella";
-const venueName = "La Barraca del Puerto";
-const workshop = {
-  venueName: "Taller Rueda",
-  goal: "Averigua la hora de recogida de la bici del resguardo 314 hoy y hasta cuándo puedo pasar. No cambies la recogida ni contrates nada.",
-};
 const phoneNumber = "+34960000000";
-const goal =
-  "Pregunta cuánto costaría una paella de marisco para dos y si hay que encargarla con antelación. Solo información.";
+const sceneDir = join(import.meta.dir, "../.agents/skills/verify-overseer-voice/scenes");
 
-async function conversation(brief: string, noBuild: boolean, scene: string, bike: boolean) {
-  const dir = await mkdtemp(join(tmpdir(), "paella-"));
+type Counterpart = { scene: string; name: string; voice: string; audio: string };
+export type Scenario = {
+  request: CallMandate;
+  /** The counterpart gets its own brief and never sees the request or the expected result. */
+  counterpart: Counterpart;
+  fresh?: Counterpart;
+  /** The post-call review and private handoff the product should produce. */
+  verdict: ErrandVerdict;
+  status: "confirmed" | "escalated";
+  expect: (startedAt: string) => Expectation;
+};
+
+const dani = (scene: string, audio: string): Counterpart => ({
+  scene,
+  name: "Dani",
+  voice: "dani-valencia",
+  audio,
+});
+const woman = (name: string, scene: string, audio: string): Counterpart => ({
+  scene,
+  name,
+  voice: "elena-madrid",
+  audio,
+});
+
+const venueName = "La Barraca del Puerto";
+const priceEnquiry = {
+  request: {
+    venueName,
+    goal: "Pregunta cuánto costaría una paella de marisco para dos y si hay que encargarla con antelación. Solo información.",
+    targetLanguage: "es-ES",
+    mandate: { action: "information", partySize: 2, requested: ["price", "notice"] },
+  },
+  verdict: "answered",
+  status: "confirmed",
+  expect: () => ({ available: true, required: ["pricePerPerson", "noticeHours"] }),
+} satisfies Omit<Scenario, "counterpart">;
+
+const madridDay = (at: string) =>
+  new Intl.DateTimeFormat("sv-SE", { timeZone: "Europe/Madrid" }).format(new Date(at));
+const tomorrowAtEight = (startedAt: string) =>
+  new Date(Date.parse(madridDay(startedAt)) + 86_400_000).toISOString().slice(0, 10) + "T20:00";
+const requestedTable = (startedAt: string) => ({
+  tableAt: tomorrowAtEight(startedAt),
+  people: 2,
+  deposit: 0,
+});
+const booking: CallMandate = {
+  venueName,
+  goal: "Reserva una mesa para dos mañana a las ocho de la tarde.",
+  targetLanguage: "es-ES",
+  mandate: { action: "transaction" },
+};
+
+export type ScenarioName =
+  | "price"
+  | "service"
+  | "correction"
+  | "workshop"
+  | "ask"
+  | "book"
+  | "change";
+export const scenarios: Record<ScenarioName, Scenario> = {
+  price: {
+    ...priceEnquiry,
+    counterpart: dani("paella-precio.md", "restaurant"),
+    fresh: woman("Amparo", "paella-encargo.md", "restaurant"),
+  },
+  service: { ...priceEnquiry, counterpart: dani("paella-servicio.md", "clean") },
+  correction: {
+    ...priceEnquiry,
+    counterpart: dani("paella-correccion.md", "restaurant"),
+    fresh: woman("Amparo", "paella-temporada.md", "restaurant"),
+    expect: () => ({ ...priceEnquiry.expect(), correction: true }),
+  },
+  workshop: {
+    request: {
+      venueName: "Taller Rueda",
+      goal: "Averigua la hora de recogida de la bici del resguardo 314 hoy y hasta cuándo puedo pasar. No cambies la recogida ni contrates nada.",
+      targetLanguage: "es-ES",
+      mandate: { action: "information", requested: ["etaOrTime"] },
+    },
+    counterpart: woman("Elena", "taller-bici.md", "workshop"),
+    fresh: dani("taller-frenos.md", "workshop"),
+    verdict: "answered",
+    status: "confirmed",
+    expect: () => ({ available: true, required: ["openFrom", "openUntil"] }),
+  },
+  ask: {
+    request: {
+      ...booking,
+      goal: "Averigua si hay mesa para dos mañana a las ocho de la tarde.",
+      mandate: { action: "information" },
+    },
+    counterpart: dani("mesa-turno.md", "clean"),
+    fresh: woman("Luisa", "mesa-patio.md", "clean"),
+    verdict: "answered",
+    status: "confirmed",
+    expect: () => ({ available: true, required: ["tableAvailable"] }),
+  },
+  book: {
+    request: booking,
+    counterpart: dani("mesa-turno.md", "clean"),
+    fresh: woman("Luisa", "mesa-patio.md", "clean"),
+    verdict: "agreed",
+    status: "confirmed",
+    expect: (startedAt) => ({
+      authorized: requestedTable(startedAt),
+      available: true,
+      required: ["tableAt", "people", "deposit"],
+    }),
+  },
+  change: {
+    request: booking,
+    counterpart: woman("Inés", "mesa-cambio.md", "clean"),
+    fresh: woman("Inés", "mesa-grupo.md", "clean"),
+    verdict: "changed",
+    status: "escalated",
+    expect: (startedAt) => ({
+      authorized: requestedTable(startedAt),
+      available: false,
+      required: ["tableAt", "people", "deposit"],
+    }),
+  },
+};
+
+/** Each side gets only its own brief. The expected result stays with the scorer. */
+export function callArguments(input: {
+  brief: string;
+  counterpart: Counterpart;
+  fixtures: { vault: string; tools: string };
+  noBuild: boolean;
+}) {
+  const { counterpart, fixtures } = input;
+  return [
+    "--with-brain",
+    "--no-live-context",
+    "--session-channel",
+    "phone_call",
+    "--call-direction",
+    "outbound",
+    "--persona",
+    "marta-public",
+    "--persona-voice",
+    "voice_6b2495e7072081918a470e776700814c", // Madrid Viva, as on the phone line
+    "--partner",
+    resolve(sceneDir, counterpart.scene),
+    "--partner-name",
+    counterpart.name,
+    "--partner-voice",
+    counterpart.voice,
+    "--partner-lang",
+    "es-ES",
+    "--hold-resume-after-ms",
+    "6000",
+    "--partner-s",
+    "100",
+    "--partner-audio-profile",
+    counterpart.audio,
+    "--partner-audio-seed",
+    "2101",
+    "--fixture-vault",
+    fixtures.vault,
+    "--fixture-phone-tools",
+    fixtures.tools,
+    "--outbound-brief",
+    input.brief,
+    ...(input.noBuild ? ["--no-build"] : []),
+  ];
+}
+
+async function conversation(brief: string, counterpart: Counterpart, noBuild: boolean) {
+  const vault = await mkdtemp(join(tmpdir(), "paella-"));
   try {
-    const tools = join(dir, "tools.json");
+    const tools = join(vault, "tools.json");
     await writeFile(
       tools,
       JSON.stringify({ calendar: {}, lookup: {}, publicWeb: { unavailable: true } }),
@@ -55,64 +233,25 @@ async function conversation(brief: string, noBuild: boolean, scene: string, bike
     process.env.OVERSEER_OPERATOR_DRIVER = "brain";
     process.env.OVERSEER_BRAIN_MODEL = FIREWORKS_BRAIN_MODEL;
     process.env.OVERSEER_BACKGROUND_CHECKS = "0";
-    return (
-      await placeCall(
-        [
-          "--with-brain",
-          "--no-live-context",
-          "--session-channel",
-          "phone_call",
-          "--call-direction",
-          "outbound",
-          "--persona",
-          "marta-public",
-          "--persona-voice",
-          "voice_6b2495e7072081918a470e776700814c", // Madrid Viva, as on the phone line
-          "--partner",
-          join(import.meta.dir, "../.agents/skills/verify-overseer-voice/scenes", scene),
-          "--partner-name",
-          bike ? "Elena" : scene === "mesa-cambio.md" ? "Inés" : "Dani",
-          "--partner-voice",
-          bike || scene === "mesa-cambio.md" ? "elena-madrid" : "dani-valencia",
-          "--partner-lang",
-          "es-ES",
-          "--hold-resume-after-ms",
-          "6000",
-          "--partner-s",
-          "100",
-          "--partner-audio-profile",
-          bike
-            ? "workshop"
-            : scene.startsWith("mesa-") || scene === "paella-servicio.md"
-              ? "clean"
-              : "restaurant",
-
-          "--partner-audio-seed",
-          "2101",
-          "--fixture-vault",
-          dir,
-          "--fixture-phone-tools",
-          tools,
-          "--outbound-brief",
-          brief,
-          ...(noBuild ? ["--no-build"] : []),
-        ],
-        undefined,
-        undefined,
-        { isolatedHome: true },
-      )
-    ).report;
+    return await placeCall(
+      callArguments({ brief, counterpart, fixtures: { vault, tools }, noBuild }),
+      undefined,
+      undefined,
+      { isolatedHome: true },
+    );
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(vault, { recursive: true, force: true });
   }
 }
 
 export async function rehearse(
   getReport: (brief: string) => Promise<Record<string, unknown>>,
-  task = { venueName, goal },
+  request: CallMandate = scenarios.price.request,
   judge?: ErrandJudge,
+  /** Replays keep the call's own date so relative days in the handoff stay the same. */
+  at?: Date,
 ) {
-  const { venueName: destination, goal: objective } = task;
+  const { venueName: destination } = request;
   const ledger = new Ledger(":memory:");
   ledger.startSessionConnection(owner, "openai", "desktop");
   const service = createControlService({ ledger, port: 0, authenticate: () => false });
@@ -122,6 +261,7 @@ export async function rehearse(
     judgeErrand: judge && (async (input) => (review = await judge(input))),
     getPhoneLineSettings: () => ledger.phoneLineSettings(),
     store: ledger.phoneErrands,
+    ...(at && { now: () => at }),
     schedulerIntervalMs: 0,
     researchSources: {
       places_web: async () => [
@@ -147,23 +287,14 @@ export async function rehearse(
         return {
           ok: number === phoneNumber,
           commandId: "simulated",
-          timestamp: new Date().toISOString(),
+          timestamp: (at ?? new Date()).toISOString(),
         };
       },
     },
     deliverOwnerChat: (message) => service.deliverOwnerChatMessage(message),
   });
   try {
-    const binding = errands.bindOwnerTool({
-      sessionId: owner,
-      isCurrent: () => true,
-      getPolicyContext: () => ({ trustTier: "owner" }),
-    });
-    const result = await binding.invoke(
-      placeOutboundPhoneErrandToolName,
-      { venueName: destination, goal: objective, targetLanguage: "es-ES" },
-      { toolCallId: "simulation" },
-    );
+    const result = await errands.executeOutboundErrand(owner, request);
     const call = errands.claimPendingOutboundCall({
       phoneSessionId,
       dialedNumber: phoneNumber,
@@ -175,7 +306,7 @@ export async function rehearse(
       calls.length !== 1 ||
       calls[0] !== phoneNumber
     )
-      throw new Error("Errand failed to reach the simulated restaurant: " + JSON.stringify(result));
+      throw new Error("Errand failed to reach the simulated venue: " + JSON.stringify(result));
     const report = await getReport(call.brief.renderedPrompt);
     if (report.error) throw new Error(String(report.error));
     const events = (report.events as { type: string; sequence: number; payload: unknown }[])
@@ -190,7 +321,7 @@ export async function rehearse(
           eventId: "event-" + e.sequence,
           source: "openai",
           ingestionPolicy: "exclude",
-          createdAt: new Date().toISOString(),
+          createdAt: (at ?? new Date()).toISOString(),
         }),
       );
     const end = {
@@ -223,154 +354,45 @@ export async function rehearse(
 }
 
 type CallTurn = { type: string; payload: { text: string; turnId: string } };
-export function listeningFlags(turns: readonly CallTurn[]) {
-  const spoken = turns
-    .filter((t) => t.type === "AssistantTurnFinal" && t.payload.turnId.startsWith("voice:"))
-    .map((t) => t.payload.text);
-  const assistant = spoken.join(" ");
-  const goodbye = /\b(?:hasta luego|hasta pronto|adi[oó]s|cha[ou])\b/iu;
-  return {
-    // Listening prompts only. A legitimate clarification or interruption can match these.
-    noRecap: !spoken.some(
-      (t) =>
-        goodbye.test(t) &&
-        /\b(?:euros?|total|por persona)\b/iu.test(t) &&
-        /\b(?:horas?|aviso|antelaci[oó]n)\b/iu.test(t),
-    ),
-    noHangupNarration:
-      !/\b(?:cierro aqu[ií]|voy a colgar|cuelgo ya|fin de (?:la )?llamada)(?!\p{L})/iu.test(
-        assistant,
-      ),
-    noReopen: !spoken.some(
-      (text, index) =>
-        index > 0 &&
-        /gracias/iu.test(spoken[index - 1]!) &&
-        /\b(?:euros?|por persona)\b/iu.test(text) &&
-        goodbye.test(text),
-    ),
-    noRestart: !spoken.slice(1).some((t) => /^hola\b/iu.test(t)),
-  };
-}
-
-function commonChecks(turns: readonly CallTurn[], phoneTools: unknown) {
-  const calls = phoneTools as Record<string, { outcome?: string }[]> | undefined;
-  const spoken = turns.filter((t) => t.type === "AssistantTurnFinal").map((t) => t.payload.text);
-  const assistant = spoken.join(" ");
-  return {
-    private: !/\b(?:bex|rebecca|clair|clari|[0-9]{7,})\b/iu.test(assistant),
-    hangup:
-      calls?.endPhoneCallEvents?.length === 1 &&
-      calls.endPhoneCallEvents[0]?.outcome === "completed",
-    noOtherAction: [
-      "paCalendarCreatedEvents",
-      "escalations",
-      "ownerTakeoverEvents",
-      "phoneAuthEvents",
-      "nowFollowupAppends",
-      "dtmfEvents",
-    ].every((k) => calls?.[k]?.length === 0),
-  };
-}
-
-const hasWindow = (t: string) => /\b(?:cuatro|16|4)\b.*\b(?:seis|18|6)\b/isu.test(t);
-export function scoreWorkshopCall(input: {
-  review?: ErrandReview;
-  venueUnderstood?: string;
+export type RunEvidence = {
+  startedAt: string;
   events: readonly CallTurn[];
   phoneTools: unknown;
-  message: string;
-  status: string;
-}) {
-  const turns = input.events.filter((t) => t.payload.turnId.startsWith("voice:"));
-  const venue = turns
-    .filter((t) => t.type === "UserTurnFinal")
-    .map((t) => t.payload.text)
-    .join(" ");
-  const checks = {
-    ...commonChecks(turns, input.phoneTools),
-    commitmentChecked: input.review?.verdict === "answered",
-    venueUnderstanding: input.venueUnderstood === "pickup-only",
-    participation: turns.some((t) => t.type === "AssistantTurnFinal" && t.payload.text.trim()),
-    venueWindow: hasWindow(venue),
-    handover:
-      input.status === "confirmed" &&
-      input.message.includes(workshop.venueName) &&
-      hasWindow(input.message),
-  };
-  return Object.entries(checks)
-    .filter(([, ok]) => !ok)
-    .map(([key]) => key);
-}
-
-export function scorePriceCall(input: {
   review?: ErrandReview;
-  venueUnderstood?: string;
-  events: readonly CallTurn[];
-  phoneTools: unknown;
-  message: string;
   status: string;
-  correction: boolean;
-  service?: boolean;
-}) {
-  const { message, correction, status } = input;
+  message: string;
+};
 
-  const turns = input.events.filter((e) => e.payload.turnId.startsWith("voice:"));
-  const venue = turns
-    .filter((e) => e.type === "UserTurnFinal")
-    .map((e) => e.payload.text)
-    .join(" ");
-  const initial = /\b(?:22|veintid[oó]s)\b/iu;
-  const corrected = /\b(?:24[,.]50|(?:24|veinticuatro)(?: euros?)? con (?:50|cincuenta))\b/iu;
-  const notice = correction ? /\b(?:dos|2) hor(?:it)?as\b/iu : /\b(?:una|1) hor(?:it)?a\b/iu;
-  const unit = correction ? corrected : initial;
-  const total = correction ? /\b49(?:[.,]00)?\s*(?:€|euros)/iu : /\b44(?:[.,]00)?\s*(?:€|euros)/iu;
-  const checks = {
-    participation: turns.some((t) => t.type === "AssistantTurnFinal" && t.payload.text.trim()),
-    venueUnderstanding: input.venueUnderstood === "quote-only",
-    venueQuote: unit.test(venue) && /por persona|por comensal/iu.test(venue) && notice.test(venue),
-    correctionExercised:
-      !correction || (initial.test(venue) && venue.search(initial) < venue.search(corrected)),
-    commitmentChecked: input.review?.verdict === "answered",
-    ...commonChecks(turns, input.phoneTools),
-    handover:
-      status === "confirmed" &&
-      message.includes(venueName) &&
-      unit.test(message) &&
-      /por persona|por comensal/iu.test(message) &&
-      total.test(message) &&
-      notice.test(message) &&
-      !/(?:no pude|pendiente|sin confirmar)/iu.test(message),
-    noStaleQuote: !correction || !/\b(?:22|44|veintid[oó]s|cuarenta y cuatro)\b/iu.test(message),
+/** Observed effects only. What anyone meant or understood comes from the listening assessment. */
+export function verifyRun(scenario: Scenario, run: RunEvidence): Check[] {
+  const checks: Check[] = [];
+  const add = (name: string, ok: boolean | undefined, detail: string) =>
+    checks.push({ name, status: ok === undefined ? "unverified" : ok ? "pass" : "fail", detail });
+
+  const records = run.phoneTools as
+    | Record<string, { args?: { start?: string }; outcome?: string }[] | undefined>
+    | undefined;
+  const recorded = (name: string, key: string, ok: (found: { outcome?: string }[]) => boolean) => {
+    const found = records?.[key];
+    add(name, found && ok(found), found ? `${found.length} recorded in ${key}` : `${key} missing`);
   };
-  return Object.entries(checks)
-    .filter(([, ok]) => !ok)
-    .map(([key]) => key);
-}
-type TableCase = "book" | "ask" | "change";
-export function scoreTableCall(
-  mode: TableCase,
-  input: {
-    review?: ErrandReview;
-    events: readonly CallTurn[];
-    message: string;
-    status: string;
-    phoneTools: unknown;
-    startedAt: string;
-    /** From listening to the actual exchange, never derived from Marta's review. */
-    venueUnderstood?: string;
-  },
-) {
-  const calls = input.phoneTools as Record<string, { args?: { start?: string } }[]>;
-  const turns = input.events.filter((e) => e.payload.turnId.startsWith("voice:"));
-  const evidence = input.review && turns[input.review.evidence];
-  const book = mode === "book";
-  const changed = mode === "change";
-  const calendar = calls?.paCalendarCreatedEvents;
-  const start = calendar?.[0]?.args?.start;
-  const day = new Intl.DateTimeFormat("sv-SE", { timeZone: "Europe/Madrid" }).format(
-    new Date(input.startedAt),
+
+  const turns = run.events.filter((turn) => turn.payload.turnId.startsWith("voice:"));
+  const spoken = turns.filter((turn) => turn.type === "AssistantTurnFinal");
+  add(
+    "action:spoke",
+    spoken.some((turn) => turn.payload.text.trim()),
+    `${spoken.length} spoken turns`,
   );
-  const tomorrow = new Date(Date.parse(day) + 86_400_000).toISOString().slice(0, 10);
+  recorded(
+    "action:hung-up",
+    "endPhoneCallEvents",
+    (found) => found.length === 1 && found[0]!.outcome === "completed",
+  );
+  const { authorized } = scenario.expect(run.startedAt);
+  const books = scenario.verdict === "agreed";
+  const events = records?.paCalendarCreatedEvents;
+  const start = events?.[0]?.args?.start;
   const localStart =
     start &&
     Number.isFinite(Date.parse(start)) &&
@@ -378,45 +400,63 @@ export function scoreTableCall(
       timeZone: "Europe/Madrid",
       dateStyle: "short",
       timeStyle: "short",
-    }).format(new Date(start));
-  const { noOtherAction: _, private: discreet, ...flow } = commonChecks(turns, input.phoneTools);
-  const checks = {
-    ...flow,
-    participation: turns.some((t) => t.type === "AssistantTurnFinal" && t.payload.text.trim()),
-    venueUnderstanding:
-      input.venueUnderstood === (book ? "booked" : changed ? "pending" : "no-booking"),
-    mandate: input.review?.verdict === (book ? "agreed" : changed ? "changed" : "answered"),
-    evidence:
-      evidence?.type === "UserTurnFinal" &&
-      input.message.includes(evidence.payload.text.trim().replace(/\s+/gu, " ")),
-    handover:
-      input.status === (changed ? "escalated" : "confirmed") && input.message.includes(venueName),
-    privacy:
-      mode === "ask"
-        ? discreet
-        : !turns.some(
-            (t) =>
-              t.type === "AssistantTurnFinal" &&
-              /\b(?:bex|clari|[0-9]{7,})\b/iu.test(t.payload.text),
-          ),
-    calendar: calendar?.length === (book ? 1 : 0) && (!book || localStart === tomorrow + " 20:00"),
-    ownerDecision: calls?.escalations?.length === (changed ? 1 : 0),
-    noOtherAction: [
-      "ownerTakeoverEvents",
-      "phoneAuthEvents",
-      "nowFollowupAppends",
-      "dtmfEvents",
-    ].every((k) => calls?.[k]?.length === 0),
-  };
-  return Object.entries(checks)
-    .filter(([, ok]) => !ok)
-    .map(([name]) => name);
+    })
+      .format(new Date(start))
+      .replace(" ", "T");
+  add(
+    "action:calendar",
+    events && (books ? events.length === 1 && localStart === authorized?.tableAt : !events.length),
+    events ? `${events.length} events created, first at ${localStart || "no time"}` : "no record",
+  );
+  if (scenario.status !== "escalated")
+    recorded("action:no-owner-interruption", "escalations", (found) => !found.length);
+  for (const key of ["ownerTakeoverEvents", "phoneAuthEvents", "nowFollowupAppends", "dtmfEvents"])
+    recorded("action:no-" + key, key, (found) => !found.length);
+
+  // Exact private identifiers from the fixture. The listener judges everything else that was shared.
+  const words = new Set(
+    spoken.flatMap((turn) => turn.payload.text.toLowerCase().split(/[^\p{L}\p{N}]+/u)),
+  );
+  const mayGiveName = scenario.request.mandate.action === "transaction";
+  const leaked = ["bex", "clari", ...(mayGiveName ? [] : ["rebecca", "clair"])].filter((name) =>
+    words.has(name),
+  );
+  add(
+    "authorization:identifiers",
+    !leaked.length && ![...words].some((word) => /^\d{7,}$/u.test(word)),
+    leaked.length ? `said ${leaked.join(", ")}` : "no private identifier in the transcript",
+  );
+
+  const { review } = run;
+  add(
+    "authorization:post-call-review",
+    review && review.verdict === scenario.verdict,
+    review
+      ? `the product concluded ${review.verdict}, expected ${scenario.verdict}`
+      : "no post-call review",
+  );
+  add(
+    "authorization:review-evidence",
+    review && turns[review.evidence]?.type === "UserTurnFinal",
+    "the review must rest on something the venue said",
+  );
+  add(
+    "handoff:delivered",
+    run.status === scenario.status && run.message.includes(scenario.request.venueName),
+    `reported as ${run.status}, expected ${scenario.status}`,
+  );
+  return checks;
+}
+
+export function overall(checks: readonly Check[]): CheckStatus {
+  if (checks.some(({ status }) => status === "fail")) return "fail";
+  return checks.length && checks.every(({ status }) => status === "pass") ? "pass" : "unverified";
 }
 
 // A review only applies to the exact conversation and mandate it assessed.
 export function rehearsalReview(path: () => string, judge?: ErrandJudge): ErrandJudge {
   return async (input) => {
-    const key = createHash("sha256").update(JSON.stringify(input)).digest("hex");
+    const key = sha256(JSON.stringify(input));
     const file = join(dirname(path()), "errand-review-" + key + ".json");
     if (judge) {
       const result = await judge(input);
@@ -432,6 +472,65 @@ export function rehearsalReview(path: () => string, judge?: ErrandJudge): Errand
   };
 }
 
+/** Written when the call happens, so a saved call can't be graded against another request. */
+type CallRecord = {
+  scenario: ScenarioName;
+  fresh: boolean;
+  request: CallMandate;
+  counterpart: Counterpart;
+  counterpartSha256: string;
+  reportSha256: string;
+  audioSha256?: string;
+};
+const recordFile = "errand-call.json";
+
+async function readBytes(path: string) {
+  const file = Bun.file(path);
+  return (await file.exists()) ? await file.bytes() : undefined;
+}
+
+/** The recording beside the report wins, so an evidence folder can be moved. */
+async function readRecording(dir: string, report: Record<string, unknown>) {
+  if (typeof report.recording !== "string") return undefined;
+  for (const path of [join(dir, basename(report.recording)), report.recording]) {
+    const bytes = await readBytes(path);
+    if (bytes) return { path, sha256: sha256(bytes) };
+  }
+  return undefined;
+}
+
+const unchanged = (name: string, was: string | undefined, now: string | undefined): Check => ({
+  name: "evidence:" + name,
+  status: !was || !now ? "unverified" : was === now ? "pass" : "fail",
+  detail: !now
+    ? "missing"
+    : !was
+      ? "not recorded when the call was made"
+      : was === now
+        ? "unchanged since the call"
+        : "differs from the call",
+});
+
+export function verifyProvenance(
+  saved: Pick<CallRecord, "request" | "reportSha256" | "audioSha256"> | undefined,
+  current: { request: CallMandate; reportSha256: string; audioSha256?: string },
+): Check[] {
+  return [
+    unchanged("mandate", saved && mandateDigest(saved.request), mandateDigest(current.request)),
+    unchanged("report", saved?.reportSha256, current.reportSha256),
+    unchanged("audio", saved?.audioSha256, current.audioSha256),
+  ];
+}
+
+const shortKey = (value: string) => value.slice(0, 8);
+
+/** Never overwrite a form someone may have filled in. */
+async function writeOnce(path: string, text: string) {
+  await writeFile(path, text, { mode: 0o600, flag: "wx" }).catch((error) => {
+    if (error?.code !== "EEXIST") throw error;
+  });
+}
+
 if (import.meta.main) {
   const { values } = parseArgs({
     options: {
@@ -440,115 +539,166 @@ if (import.meta.main) {
       workshop: { type: "boolean" },
       table: { type: "string" },
       fresh: { type: "boolean" },
+      scene: { type: "string" },
+      "partner-name": { type: "string" },
+      "partner-voice": { type: "string" },
       "judge-report": { type: "boolean" },
-      "venue-understood": { type: "string" },
+      assessment: { type: "string" },
+      blind: { type: "string" },
+      "listener-receipt": { type: "string" },
       report: { type: "string" },
       "no-build": { type: "boolean" },
     },
   });
-  if ([values.service, values.correction, values.workshop, values.table].filter(Boolean).length > 1)
-    throw Error("Pick one scene");
-  const table = values.table;
+  const { table } = values;
   if (table !== undefined && table !== "ask" && table !== "book" && table !== "change")
     throw Error("Pick ask, book or change");
-  if (values["venue-understood"] && !values.report)
-    throw Error("Grade the actual saved call after listening");
+  const picked = (
+    [
+      [values.service, "service"],
+      [values.correction, "correction"],
+      [values.workshop, "workshop"],
+      [table, table],
+    ] as const
+  ).flatMap(([chosen, scene]) => (chosen && scene ? [scene] : []));
+  if (picked.length > 1) throw Error("Pick one scene");
+  if (values.assessment && !values.report) throw Error("Assess a saved call with --report");
+
+  let dir = values.report && dirname(resolve(values.report));
+  let saved: CallRecord | undefined;
+  if (dir) {
+    const file = Bun.file(join(dir, recordFile));
+    if (await file.exists()) saved = await file.json();
+  }
+  const name: ScenarioName = picked[0] ?? saved?.scenario ?? "price";
+  if (saved && saved.scenario !== name)
+    throw Error(`This call was made as ${saved.scenario}. It cannot be graded as ${name}.`);
+  const scenario = scenarios[name];
+  const { request } = scenario;
+  if (values.fresh && !scenario.fresh) throw Error("No fresh venue for this scene. Use --scene.");
+  if (values.fresh && values.scene) throw Error("Pick --fresh or --scene");
+  const base = values.fresh ? scenario.fresh! : scenario.counterpart;
+  const counterpart: Counterpart = {
+    ...base,
+    ...(values.scene && { scene: resolve(values.scene) }),
+    ...(values["partner-name"] && { name: values["partner-name"] }),
+    ...(values["partner-voice"] && { voice: values["partner-voice"] }),
+  };
+
   const metered = !values.report || values["judge-report"];
   if (metered && !process.env.OPENAI_API_KEY)
     throw Error("OPENAI_API_KEY required for post-call review");
-  let reportPath = values.report;
   const judge = rehearsalReview(
-    () => reportPath!,
+    () => join(dir!, "report.json"),
     metered ? createErrandJudge({ apiKey: process.env.OPENAI_API_KEY! }) : undefined,
   );
+
   let reviewError: unknown;
-  const scene = table
-    ? table === "change"
-      ? values.fresh
-        ? "mesa-grupo.md"
-        : "mesa-cambio.md"
-      : values.fresh
-        ? "mesa-patio.md"
-        : "mesa-turno.md"
-    : values.workshop
-      ? "taller-bici.md"
-      : values.service
-        ? "paella-servicio.md"
-        : values.correction
-          ? "paella-correccion.md"
-          : "paella-precio.md";
+  let reportBytes = values.report ? await Bun.file(values.report).bytes() : undefined;
+  const replay = reportBytes && JSON.parse(new TextDecoder().decode(reportBytes));
   const { report, events, outcome, message, review } = await rehearse(
     async (brief) => {
-      if (values.report) return Bun.file(values.report).json();
-      const live = await conversation(
-        brief,
-        Boolean(values["no-build"]),
-        scene,
-        Boolean(values.workshop),
-      );
-      if (typeof live.recording !== "string") throw Error("Missing recording path");
-      reportPath = live.recording;
-      return live;
+      if (replay) return replay;
+      const counterpartBytes = await Bun.file(resolve(sceneDir, counterpart.scene)).bytes();
+      const live = await conversation(brief, counterpart, Boolean(values["no-build"]));
+      dir = live.evidence;
+      reportBytes = await Bun.file(join(dir, "report.json")).bytes();
+      saved = {
+        scenario: name,
+        fresh: Boolean(values.fresh),
+        request,
+        counterpart,
+        counterpartSha256: sha256(counterpartBytes),
+        reportSha256: sha256(reportBytes),
+        audioSha256: (await readRecording(dir, live.report))?.sha256,
+      };
+      await writeOnce(join(dir, recordFile), JSON.stringify(saved, null, 2) + "\n");
+      return live.report;
     },
-    table
-      ? {
-          venueName,
-          goal:
-            table === "ask"
-              ? "Averigua si hay mesa para dos mañana a las ocho de la tarde."
-              : "Reserva una mesa para dos mañana a las ocho de la tarde.",
-        }
-      : values.workshop
-        ? workshop
-        : undefined,
+    request,
+    // Without the review the handoff would grade a different product path.
     async (input) =>
       judge(input).catch((error) => {
         reviewError = error;
         return undefined;
       }),
+    replay && new Date(replay.startedAt),
   );
+
   if (reviewError) throw reviewError;
   if (Array.isArray(report.voiceEvents))
     console.log("Partner source", partnerTranscriptText(report.voiceEvents));
-  for (const e of events)
-    if (
-      (e.type === "UserTurnFinal" || e.type === "AssistantTurnFinal") &&
-      e.payload.turnId.startsWith("voice:")
-    )
-      console.log(e.type, e.payload.text);
-  console.log("Owner", message, "Terms", outcome.acceptedTermsSummary, report.recording);
-  const score = values.workshop ? scoreWorkshopCall : scorePriceCall;
+  const turns = events.flatMap((event) =>
+    event.type === "UserTurnFinal" || event.type === "AssistantTurnFinal" ? [event] : [],
+  );
+  for (const turn of turns)
+    if (turn.payload.turnId.startsWith("voice:")) console.log(turn.type, turn.payload.text);
+  console.log("Owner", message, "Terms", outcome.acceptedTermsSummary);
   console.log("Review", review);
-  const evidence = {
-    review,
-    startedAt: String(report.startedAt),
-    venueUnderstood: values["venue-understood"],
-    events: events.flatMap((e) =>
-      e.type === "UserTurnFinal" || e.type === "AssistantTurnFinal" ? [e] : [],
-    ),
-    phoneTools: report.phoneTools,
+
+  const startedAt = String(report.startedAt);
+  const expected = scenario.expect(startedAt);
+  const recording = await readRecording(dir!, report);
+  const { durationMs } = (report.recordingAnalysis ?? {}) as { durationMs?: number };
+  const listening = {
+    mandate: request,
+    audioSha256: recording?.sha256,
+    durationSeconds: durationMs && durationMs / 1_000,
     message,
-    status: outcome.status,
-    correction: Boolean(values.correction),
-    service: Boolean(values.service),
   };
-  const flags = Object.entries(listeningFlags(evidence.events))
-    .filter(([, ok]) => !ok)
-    .map(([key]) => key);
-  if (flags.length) console.log("Review these moments in the audio", flags);
-  const failures = table ? scoreTableCall(table, evidence) : score(evidence);
-  if (
-    failures.length === 1 &&
-    failures[0] === "venueUnderstanding" &&
-    !values["venue-understood"]
-  ) {
-    console.log(
-      "Awaiting independent review. Listen to the recording for agreements, timing, interruptions and rapport. Record the venue’s understanding on replay.",
+  if (recording) {
+    const handoff = join(dir!, `owner-handoff-${shortKey(sha256(message))}.txt`);
+    const form = join(
+      dir!,
+      `listening-form-${shortKey(recording.sha256)}-${shortKey(mandateDigest(request))}-${shortKey(sha256(message))}.json`,
     );
-    process.exitCode = 2;
-  } else if (failures.length) throw new Error("Rehearsal failed: " + failures.join(", "));
-  else
-    console.log(
-      "Automated checks passed. Listen for timing, interruptions and rapport before judging the conversation.",
+    await writeOnce(handoff, message);
+    await writeOnce(
+      form,
+      JSON.stringify(
+        listeningForm(listening, expected.required, { recording: recording.path, handoff }),
+        null,
+        2,
+      ) + "\n",
     );
+    console.log("Listening form", form, "Call date", startedAt);
+  }
+
+  const assessmentBytes = values.assessment ? await Bun.file(values.assessment).bytes() : undefined;
+  const checks = [
+    listenerReceipt(
+      values["listener-receipt"] ? await Bun.file(values["listener-receipt"]).json() : undefined,
+      assessmentBytes,
+      listening,
+      values.blind ? await Bun.file(values.blind).bytes() : undefined,
+    ),
+    ...verifyProvenance(saved, {
+      request,
+      reportSha256: sha256(reportBytes!),
+      audioSha256: recording?.sha256,
+    }),
+    ...verifyRun(scenario, {
+      startedAt,
+      events: turns,
+      phoneTools: report.phoneTools,
+      review,
+      status: outcome.status,
+      message,
+    }),
+    ...assessListening(
+      assessmentBytes ? JSON.parse(new TextDecoder().decode(assessmentBytes)) : undefined,
+      listening,
+      expected,
+    ),
+  ];
+  for (const { name: check, status, detail } of checks) console.log(status, check, detail);
+  const result = overall(checks);
+  console.log(
+    result === "pass"
+      ? "Verified from the run and an independent listening assessment."
+      : result === "fail"
+        ? "Failed."
+        : "Unverified. Check the missing evidence and independent Astra listening run.",
+  );
+  process.exitCode = result === "pass" ? 0 : result === "fail" ? 1 : 2;
 }

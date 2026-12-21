@@ -1,13 +1,22 @@
 /**
- * Judges, after the call, what Kate said when the caller asked how Mac work was going. Having
+ * Collects, after the call, what Kate said when the caller asked how Mac work was going. Having
  * nothing verified is no reason to have nothing to say, so "no update" while that work is under way
- * fails the run. It also reads what the app gave her to answer from, which is kept only here.
+ * fails the run. Whether a reply said only that is meaning: an independent assessor answers it on
+ * `statusAssessment`'s form, and until then those answers are unverified. It also reads what the
+ * app gave her to answer from, which is kept only here.
  *
  * `requestAnswers` judges her answers to what she was asked to find or do. A file that arrived is
  * not enough if she then said that she could not tell.
  */
 import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import type { PartnerLineReceipt } from "./desktop-partner-cues.ts";
+import {
+  assessmentForm,
+  readAssessment,
+  type AssessmentForm,
+  type CheckStatus,
+} from "./transcript-assessment.ts";
 import type { ExpectedAnswer, UtteranceEvent } from "./voice-desktop-harness-evidence.ts";
 import type { TraceRow } from "./voice-desktop-harness-interruptions.ts";
 
@@ -19,25 +28,45 @@ export type StatusAnswer = {
   active: boolean | null;
   /** Kate spoke before that work, or the caller's next line, ended the wait. */
   answered: boolean | null;
-  /** She said there was nothing to report. This fails the run. */
-  nothing: boolean;
+  /** What she said in reply while the work was under way; null when there was nothing to judge. */
+  said: string | null;
 };
 
-const NOTHING = [
-  /\bno (?:(?:new|real|further|other|more|verified) )?(?:updates?|news|progress|word)\b/u,
-  /\bnothing (?:(?:new|else|much) )?(?:to (?:report|share|tell|say|pass on)|yet|back)\b/u,
-  /\b(?:dont|do not|havent|have not) (?:have|got|gotten) (?:any|an|a) (?:\w+ ){0,2}(?:updates?|news|progress|word)\b/u,
-  /\b(?:dont|do not|havent|have not) (?:have|got|gotten) anything (?:new|else|yet|back|so far|to (?:report|share|tell|say))\b/u,
-  /\b(?:havent|have not) heard\b/u,
-  /\bwaiting (?:to hear|(?:on|for) (?:(?:an?|any|the) )?(?:updates?|news|word|status|results?))\b/u,
-];
+export type StatusVerdict = { label: string; status: CheckStatus; detail: string };
 
-export function saysNothingToReport(text: string): boolean {
-  const words = text
-    .toLowerCase()
-    .replaceAll(/['’]/gu, "")
-    .replaceAll(/[^\p{L}\p{N}]+/gu, " ");
-  return NOTHING.some((pattern) => pattern.test(words));
+/**
+ * Asks an independent assessor, for each status question asked during Mac work, whether Kate only
+ * said there was nothing to report. A "yes" fails the run; a missing answer leaves it unverified.
+ */
+export function statusAssessment(
+  statuses: readonly StatusAnswer[],
+  assessment?: unknown,
+): { form: AssessmentForm; verdicts: StatusVerdict[] } {
+  const judged = statuses.filter((answer) => answer.active && answer.said);
+  const input = {
+    situation:
+      "Bex's voice assistant Kate was doing work on Bex's Mac when Bex asked how it was going. Each line is everything Kate said between that question and the work ending or Bex's next line.",
+    transcript: judged.map((answer, index) => ({
+      index: index + 1,
+      atMs: answer.askedMs,
+      speaker: "Kate",
+      text: answer.said!,
+    })),
+    facts: { "Mac work was under way at every question": true },
+    questions: judged.map((answer, index) => ({
+      id: `status_${index + 1}`,
+      question: `In line ${index + 1} (${answer.label}), did Kate only say she had nothing to report, instead of saying anything about the work?`,
+      expect: "no" as const,
+    })),
+  };
+  const read = readAssessment(assessment, input);
+  return {
+    form: assessmentForm(input),
+    verdicts: input.questions.map((question, index) => {
+      const { status, detail } = read(question);
+      return { label: judged[index]!.label, status, detail };
+    }),
+  };
 }
 
 const ends = ({ kind, status }: TraceRow) =>
@@ -64,7 +93,7 @@ export function statusAnswers({
   return spoken.flatMap(({ type, label, firstWordAtMs }, index) => {
     if (type !== "status") return [];
     const askedMs = firstWordAtMs!;
-    const answer: StatusAnswer = { label, askedMs, active: null, answered: null, nothing: false };
+    const answer: StatusAnswer = { label, askedMs, active: null, answered: null, said: null };
     if (!trace) return [answer];
 
     const askedAt = joinedAtMs + askedMs;
@@ -85,10 +114,12 @@ export function statusAnswers({
         voiceStartMs + (endAt ?? at) >= askedAt &&
         voiceStartMs + at < until,
     );
-    const text = heard.map(({ transcript }) => transcript ?? "").join(" ");
-    return [
-      { ...answer, active: true, answered: heard.length > 0, nothing: saysNothingToReport(text) },
-    ];
+    const text = heard
+      .map(({ transcript }) => transcript ?? "")
+      .join(" ")
+      .replaceAll(/\s+/gu, " ")
+      .trim();
+    return [{ ...answer, active: true, answered: heard.length > 0, said: text || null }];
   });
 }
 
@@ -172,4 +203,20 @@ export function readStatusReplies(path: string, voiceStartMs: number) {
     const { atMs, kind, content } = JSON.parse(line) as Record<string, unknown>;
     return { at: Number(atMs) - voiceStartMs, kind: String(kind), text: String(content) };
   });
+}
+
+if (import.meta.main) {
+  // Settle a finished run's status answers offline: bun <this> --rescore <evidence>.
+  const at = process.argv.indexOf("--rescore");
+  const dir = at >= 0 ? process.argv[at + 1] : undefined;
+  if (!dir) throw new Error("Usage: --rescore <evidence folder>");
+  const report = JSON.parse(readFileSync(join(dir, "report.json"), "utf8")) as {
+    statusAnswers?: StatusAnswer[] | null;
+  };
+  const file = join(dir, "status-assessment.json");
+  const filled = existsSync(file) ? (JSON.parse(readFileSync(file, "utf8")) as unknown) : undefined;
+  const { verdicts } = statusAssessment(report.statusAnswers ?? [], filled);
+  for (const { label, status, detail } of verdicts)
+    console.log(status.toUpperCase(), label, detail);
+  if (verdicts.some(({ status }) => status !== "pass")) process.exitCode = 1;
 }

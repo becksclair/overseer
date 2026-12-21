@@ -6,6 +6,8 @@
  * Usage: OPENAI_API_KEY=... FIREWORKS_API_KEY=... bun scripts/camera-eval/live-call.ts \
  *          --clip p18-05-kitchen --lane-limit-usd 3 [--questions id,id] [--no-build] [--no-judge]
  *
+ * Offline: bun scripts/camera-eval/live-call.ts --rescore <live.json> --assessment <filled-cue-form.json>
+ *
  * Costs about $0.60 for a four minute call. `live.json` and the recording are in the evidence
  * folder that `voice-selftest.ts` prints. They quote the call, so they stay out of the repository.
  */
@@ -21,7 +23,7 @@ import {
 import { placeCall, until, type PartnerScene } from "../voice-selftest.ts";
 import { prepareWebcamClip } from "./clip-webcam.ts";
 import { createOpenAIJudge, JUDGE_MODEL } from "./judge.ts";
-import { cueEvent, partnerScript } from "./partner-script.ts";
+import { cueAssessment, cueEvent, partnerScript } from "./partner-script.ts";
 import { EVAL_DATA, SpendLedger } from "./spend.ts";
 
 const USD_PER_VOICE_MINUTE = 0.05;
@@ -46,6 +48,11 @@ export interface LiveAnswer {
   expected?: string;
   verdict?: string;
   reason?: string;
+  /**
+   * Whether an independent assessor confirmed Joe's words were this question. Until then the
+   * answer's verdict does not count: it may answer something he never asked.
+   */
+  questionAsked: "pass" | "fail" | "unverified";
 }
 
 /**
@@ -133,6 +140,46 @@ async function main(): Promise<void> {
     const at = args.indexOf(`--${name}`);
     return at < 0 ? undefined : args[at + 1];
   };
+  if (args.includes("--rescore")) {
+    const report = value("rescore");
+    const assessment = value("assessment");
+    if (!report || !assessment)
+      throw Error("Provide --rescore <live.json> and --assessment <filled-cue-form.json>");
+    const saved = (await Bun.file(report).json()) as {
+      receipts: Parameters<typeof cueAssessment>[0];
+      answers: LiveAnswer[];
+      error?: string;
+    };
+    const { verdicts } = cueAssessment(saved.receipts, await Bun.file(assessment).json());
+    const results = verdicts.map(({ id, status, detail }) => {
+      const answer = saved.answers.find((a) => a.questionId === id);
+      return {
+        id,
+        question: status,
+        detail,
+        answer: status === "pass" ? (answer?.verdict ?? "unverified") : "unverified",
+      };
+    });
+    console.log(
+      JSON.stringify(
+        {
+          results,
+          error: saved.error,
+          experience: "Requires separate independent audio assessment",
+        },
+        null,
+        2,
+      ),
+    );
+    process.exitCode =
+      saved.error ||
+      results.some((r) => r.question === "fail" || !["correct", "unverified"].includes(r.answer))
+        ? 1
+        : !results.length || results.some((r) => r.answer === "unverified")
+          ? 2
+          : 0;
+    return;
+  }
   const clipId = value("clip");
   const limit = Number(value("lane-limit-usd"));
   const { OPENAI_API_KEY: openai, FIREWORKS_API_KEY: fireworks } = process.env;
@@ -243,8 +290,14 @@ async function main(): Promise<void> {
   }
 
   const receipts = script.receipts();
+  // Filed by timing: what Joe said after each cue. Whether it was the question is assessed offline.
+  const cueCheck = cueAssessment(receipts);
+  await writeFile(
+    join(evidence, "cue-assessment-form.json"),
+    `${JSON.stringify(cueCheck.form, null, 2)}\n`,
+  );
   const asked = receipts.cues
-    .filter((cue) => cue.status === "asked" || cue.status === "ambiguous")
+    .filter((cue) => cue.type === "question" && cue.status === "spoken")
     .map((cue) => ({ id: cue.id, heard: cue.heard, lastWordAtMs: cue.lastWordAtMs! }))
     .toSorted((a, b) => a.lastWordAtMs - b.lastWordAtMs);
   const judge = args.includes("--no-judge") ? undefined : createOpenAIJudge(openai);
@@ -256,6 +309,7 @@ async function main(): Promise<void> {
       ...answer,
       kind: question.kind,
       asked: asked.find(({ id }) => id === question.id)!.heard,
+      questionAsked: cueCheck.verdicts.find(({ id }) => id === question.id)?.status ?? "unverified",
       ...(truth && { expected: truth.answer }),
     };
     if (truth && judge && answer.said) {
@@ -273,16 +327,20 @@ async function main(): Promise<void> {
   }
   await writeFile(
     join(evidence, "live.json"),
-    `${JSON.stringify({ clipId, answers, receipts, joe, kate, looked, error: report.error }, null, 2)}\n`,
+    `${JSON.stringify({ clipId, answers, receipts, cueVerdicts: cueCheck.verdicts, joe, kate, looked, error: report.error }, null, 2)}\n`,
   );
 
   console.log("\n| Question | Asked | Verdict | Answer after | Kate said |\n|---|---|---|---|---|");
-  for (const { questionId, askedAtMs, verdict, answerMs, said } of answers)
+  for (const { questionId, askedAtMs, verdict, answerMs, said, questionAsked } of answers)
     console.log(
-      `| ${questionId} | ${(askedAtMs / 1_000).toFixed(1)} s | ${verdict ?? "-"} | ${answerMs === null ? "no look" : `${(answerMs / 1_000).toFixed(1)} s`} | ${said.replace(/\s+/gu, " ")} |`,
+      `| ${questionId} | ${(askedAtMs / 1_000).toFixed(1)} s | ${questionAsked === "pass" ? (verdict ?? "-") : `${verdict ?? "-"} (question ${questionAsked})`} | ${answerMs === null ? "no look" : `${(answerMs / 1_000).toFixed(1)} s`} | ${said.replace(/\s+/gu, " ")} |`,
     );
   const missed = receipts.cues.filter(({ status }) => status === "missed").map(({ id }) => id);
   if (missed.length > 0) console.log(`Not asked: ${missed.join(", ")}`);
+  if (cueCheck.verdicts.some(({ status }) => status === "unverified"))
+    console.log(
+      `Questions unverified until someone independent fills cue-assessment-form.json in ${evidence}`,
+    );
   if (report.error) {
     console.error(`The call failed: ${String(report.error)}`);
     process.exitCode = 1;

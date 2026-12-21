@@ -11,7 +11,6 @@ import {
   type AnalysisV2Scene,
   type AnalysisV2Step,
 } from "./analysis-v2-scenes.ts";
-import { evaluateAnalysisModePhrase } from "../packages/provider-openai/src/analysis-phrases.ts";
 
 type TimelineEntry = { label: string; text: string };
 
@@ -249,15 +248,6 @@ describe("scene fixtures", () => {
       const exit = scene.steps.find((step) => step.kind === "analysis-exit");
       expect(enter?.say).toBe(scene.triggers.enter);
       expect(exit?.say).toBe(scene.triggers.exit);
-
-      const enterEval = evaluateAnalysisModePhrase(scene.triggers.enter, scene.persona.displayName);
-      expect(enterEval.matched ? enterEval.phrase : undefined).toEqual({ kind: "enter" });
-
-      const exitEval = evaluateAnalysisModePhrase(scene.triggers.exit, scene.persona.displayName);
-      expect(exitEval.matched ? exitEval.phrase : undefined).toEqual({
-        kind: "exit",
-        forget: scene.variant === "forget",
-      });
 
       expect(scene.triggers.enter.startsWith(scene.persona.displayName)).toBe(true);
       expect(scene.triggers.exit.startsWith(scene.persona.displayName)).toBe(true);

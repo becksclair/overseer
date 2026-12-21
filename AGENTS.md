@@ -32,3 +32,13 @@ Reserve deterministic enforcement for genuine invariants, explicit user boundari
 Treat unnecessary restrictions on the assistant's judgment as engineering defects. Require justification for their introduction and remove them when they become redundant.
 
 Evaluate success against the user's actual objective and experience. A solution that passes its tests by restricting acceptable intelligent behavior is defective.
+
+### Never parse instructions with patterns
+
+Across Overseer, never interpret a natural-language instruction, permission, refusal, correction or change of intent with regular expressions, keywords, phrase lists or equivalent deterministic heuristics. Have the model reason from the actual request, limits, conversation and owner decisions. Carry its interpretation as structured data. Leave genuine ambiguity unresolved.
+
+Enforce authority, privacy, technical formats, arithmetic and observed effects in code. A parsed amount is evidence of an amount. It cannot grant permission to spend. Test paraphrases, negations and changed authority separately from the wording used in a conversation.
+
+### Evaluate GPT Live conversations by listening
+
+For every GPT Live conversational eval, use a fresh independent gpt-6.3-astra listener at Medium effort or higher. Provide the full recording, original objective, authority and intended experience. Withhold the scenario solution, scores, transcript, runtime traces and handoff until the listener records a verdict with timestamped evidence, diagnosis and improvements. Then reconcile it with actual actions, authorization and what reached the owner. Missing audio or independent review leaves the experience unverified. A correct task outcome cannot override a failed listening review.

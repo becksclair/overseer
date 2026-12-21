@@ -41,7 +41,7 @@
  *                          assistant turns (POST /v1/phone-line/active-call/take-over), emit
  *                          `owner_takeover` telemetry and stop the assistant cleanly
  *   --dtmf-partner-bridge  forward `dtmf_sent` telemetry digits to the partner as system cues
- *   --hold-resume-after-ms <ms> wake a silent partner after a hold line once this much time passes
+ *   --hold-resume-after-ms <ms> wake the partner once it has said nothing for this long
  *   --persona <id>         persona to select on the disposable daemon before calling (e.g. marta)
  *   --persona-voice <voice> optional OpenAI voice override for the selected persona
  *   --voice <name|id>      voice for the user's lines: a `say -v` name; a voice identifier for
@@ -268,7 +268,7 @@ export type VoiceSelftestOptions = {
   takeoverAfterAssistantTurns: number | undefined;
   /** Forward phone-tools `dtmf_sent` records to the partner as system cues. */
   dtmfPartnerBridge: boolean;
-  /** Wake a partner that is waiting on hold after this much silence. */
+  /** Wake the partner once it has said nothing for this long, e.g. after putting a call on hold. */
   holdResumeAfterMs: number | undefined;
 };
 
@@ -510,13 +510,6 @@ export function parseVoiceSelftestOptions(argv: string[], guided = false): Voice
 
 export type PartnerTraceEvent = { at: number; type: string; transcript?: string };
 
-function normalizeTraceText(text: string): string {
-  return text
-    .normalize("NFD")
-    .replace(/\p{M}+/gu, "")
-    .toLowerCase();
-}
-
 export const ASSISTANT_TURN_COMPLETE_GAP_MS = 900;
 const ASSISTANT_TURN_DONE_EVENT_TYPES = new Set([
   "session.output_transcript.done",
@@ -584,42 +577,19 @@ export function partnerTranscriptText(trace: readonly PartnerTraceEvent[]): stri
     .trim();
 }
 
-const PARTNER_HOLD_REQUEST_RE =
-  /\b(?:un\s+(?:moment|segund)(?:o|ito)|espere|espera(?:r)?\s+(?:un\s+)?(?:momento|segundo)|(?:le|te)\s+pongo\s+en\s+espera|hold\s+on|one\s+moment|please\s+hold|espere\s+mientras|transfiero)\b/iu;
-
-/** Latest partner turn that asked the assistant to wait on hold (and when it ended). */
-export function findLatestHoldRequestInPartnerTrace(
+/**
+ * When the partner last spoke, if it has been silent for at least `afterMs`. The harness never
+ * reads the partner's words to decide it went on hold: a partner playing a venue that asked her to
+ * wait simply stops talking, and silence is what the resume cue answers.
+ */
+export function partnerSilentSince(
   trace: readonly PartnerTraceEvent[],
-): { lastDeltaAt: number; text: string } | undefined {
-  const deltas = partnerOutputDeltas(trace);
-  type PartnerTurn = { lastAt: number; text: string };
-  const turns: PartnerTurn[] = [];
-  let current: PartnerTurn | undefined;
-  for (const delta of deltas) {
-    if (!current || delta.at - current.lastAt > 2_500) {
-      current = { lastAt: delta.at, text: delta.transcript ?? "" };
-      turns.push(current);
-    } else {
-      current.lastAt = delta.at;
-      current.text += delta.transcript ?? "";
-    }
-  }
-  for (let index = turns.length - 1; index >= 0; index -= 1) {
-    const turn = turns[index]!;
-    if (PARTNER_HOLD_REQUEST_RE.test(normalizeTraceText(turn.text))) {
-      return { lastDeltaAt: turn.lastAt, text: turn.text.trim() };
-    }
-  }
-  return undefined;
-}
-
-export function partnerTraceContainsVoicemailGreeting(
-  trace: readonly PartnerTraceEvent[],
-): boolean {
-  const text = normalizeTraceText(partnerTranscriptText(trace));
-  return /\b(?:buzon\s+de\s+voz|voicemail|deje\s+su\s+mensaje|after\s+the\s+(?:tone|beep)|leave\s+a\s+message)\b/iu.test(
-    text,
-  );
+  nowMs: number,
+  afterMs: number,
+): number | undefined {
+  const lastAt = partnerOutputDeltas(trace).at(-1)?.at;
+  if (lastAt === undefined) return undefined;
+  return nowMs - lastAt >= afterMs ? lastAt : undefined;
 }
 
 export function dtmfPartnerBridgeCue(digits: string, language: "es-ES" | "en" = "es-ES"): string {
@@ -2927,7 +2897,6 @@ export async function placeCall(
         let takeoverTriggered = false;
         let dtmfNotified = 0;
         let holdCueForLastDeltaAt: number | undefined;
-        let voicemailRecorded = false;
         let harnessEventSeq = 0;
         const sendPartnerInstruction = async (content: string, eventId: string) => {
           await page!
@@ -2950,14 +2919,6 @@ export async function placeCall(
           const trace = await page!
             .evaluate<PartnerTraceEvent[]>("window.overseerSyntheticMic?.trace ?? []")
             .catch(() => [] as PartnerTraceEvent[]);
-          if (!voicemailRecorded && partnerTraceContainsVoicemailGreeting(trace)) {
-            voicemailRecorded = true;
-            harnessTelemetry?.record({
-              kind: "voicemail_detected",
-              sessionId: "phone-call",
-              outcome: "detected",
-            });
-          }
           if (selected.dtmfPartnerBridge && phoneToolsLogPath) {
             const raw = await readFile(phoneToolsLogPath, "utf8").catch(() => "");
             const digitsList = parseDtmfDigitsFromTelemetry(raw);
@@ -2970,28 +2931,21 @@ export async function placeCall(
             dtmfNotified = Math.max(dtmfNotified, digitsList.length);
           }
           if (selected.holdResumeAfterMs !== undefined) {
-            const hold = findLatestHoldRequestInPartnerTrace(trace);
-            if (hold) {
-              const lastPartnerDeltaAt = partnerOutputDeltas(trace).at(-1)?.at;
-              if (lastPartnerDeltaAt === hold.lastDeltaAt) {
-                const waitedMs = Date.now() - hold.lastDeltaAt;
-                if (
-                  waitedMs >= selected.holdResumeAfterMs &&
-                  holdCueForLastDeltaAt !== hold.lastDeltaAt
-                ) {
-                  holdCueForLastDeltaAt = hold.lastDeltaAt;
-                  await sendPartnerInstruction(
-                    holdResumeCue(partnerLanguage, waitedMs),
-                    `partner_hold_resume_${harnessEventSeq++}`,
-                  );
-                  harnessTelemetry?.record({
-                    kind: "call_hold",
-                    sessionId: "phone-call",
-                    outcome: "resumed",
-                    data: { waitedMs },
-                  });
-                }
-              }
+            const now = Date.now();
+            const silentSince = partnerSilentSince(trace, now, selected.holdResumeAfterMs);
+            if (silentSince !== undefined && holdCueForLastDeltaAt !== silentSince) {
+              holdCueForLastDeltaAt = silentSince;
+              const waitedMs = now - silentSince;
+              await sendPartnerInstruction(
+                holdResumeCue(partnerLanguage, waitedMs),
+                `partner_hold_resume_${harnessEventSeq++}`,
+              );
+              harnessTelemetry?.record({
+                kind: "call_hold",
+                sessionId: "phone-call",
+                outcome: "resumed",
+                data: { waitedMs },
+              });
             }
           }
           if (selected.takeoverAfterAssistantTurns !== undefined && !takeoverTriggered) {

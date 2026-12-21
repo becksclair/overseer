@@ -1,6 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { clipQuestionsSchema } from "../../packages/camera-vision/src/questions.ts";
-import { cueEvent, partnerScript, type CuePrompt, type ScriptTiming } from "./partner-script.ts";
+import {
+  cueAssessment,
+  cueEvent,
+  partnerScript,
+  type CuePrompt,
+  type ScriptTiming,
+} from "./partner-script.ts";
 
 const PASTA = "Where did I put the pasta?";
 const EGGS = "How many eggs are on the counter?";
@@ -65,13 +71,11 @@ describe("partnerScript", () => {
     const cues = answering(script, 40_000, () => "Hey Kate, where did the pasta go?");
     expect(cues).toEqual([[5_000, "pasta", 1]]);
     expect(receipt(script, "pasta")).toMatchObject({
-      status: "asked",
-      complete: true,
+      status: "spoken",
       promptedAtMs: [5_000],
       firstWordAtMs: 6_000,
       lastWordAtMs: 7_500,
       heard: "Hey Kate, where did the pasta go?",
-      heardAgain: [],
     });
     expect(script.finished).toBe(true);
   });
@@ -84,7 +88,7 @@ describe("partnerScript", () => {
     expect(cues.map(([, id]) => id)).toEqual(["pasta", "eggs"]);
     const lastWord = receipt(script, "pasta").lastWordAtMs!;
     expect(cues[1]![0]).toBeGreaterThanOrEqual(lastWord + 8_000);
-    expect(receipt(script, "eggs").status).toBe("asked");
+    expect(receipt(script, "eggs").status).toBe("spoken");
   });
 
   test("asks the question whose window closes first", () => {
@@ -133,11 +137,14 @@ describe("partnerScript", () => {
   test("keeps a question said after its window as missed, with the late words", () => {
     const script = partnerScript({ questions: [question("pasta", PASTA, 1_000, 10_000)] });
     play(script, 30_000, [[11_000, "Where did I put the pasta?"]]);
-    expect(receipt(script, "pasta")).toMatchObject({
-      status: "missed",
-      firstWordAtMs: null,
-      heardAgain: [{ firstWordAtMs: 11_000, lastWordAtMs: 11_000, text: PASTA }],
-    });
+    expect(receipt(script, "pasta")).toMatchObject({ status: "missed", firstWordAtMs: null });
+    expect(script.receipts().unprompted).toEqual([
+      { firstWordAtMs: 11_000, lastWordAtMs: 11_000, text: PASTA },
+    ]);
+    // Missed is missed: no assessment can turn it into an asked question.
+    expect(cueAssessment(script.receipts()).verdicts).toMatchObject([
+      { id: "pasta", status: "fail" },
+    ]);
   });
 
   test("counts a question begun inside its window that finishes after it", () => {
@@ -147,79 +154,46 @@ describe("partnerScript", () => {
       [10_800, " the pasta?"],
     ]);
     expect(receipt(script, "pasta")).toMatchObject({
-      status: "asked",
+      status: "spoken",
       firstWordAtMs: 9_500,
       lastWordAtMs: 10_800,
     });
   });
 
-  test("says so when what was heard may not be the question, and does not ask again", () => {
-    const script = partnerScript({
-      questions: [question("mug", "Where is the red mug now?", 1_000, 60_000)],
-    });
-    const cues = play(script, 60_000, [[2_000, "Hey, where's my mug?"]]);
-    expect(cues).toHaveLength(1);
-    expect(receipt(script, "mug")).toMatchObject({
-      status: "ambiguous",
-      complete: false,
-      heard: "Hey, where's my mug?",
-      firstWordAtMs: 2_000,
-    });
-  });
-
-  test("takes the full question after a near one", () => {
-    const script = partnerScript({ questions: [question("pasta", PASTA, 1_000, 60_000)] });
-    play(script, 30_000, [
-      [2_000, "Where did it go?"],
-      [6_000, "The pasta, where did I put it?"],
-    ]);
-    expect(receipt(script, "pasta")).toMatchObject({ status: "asked", firstWordAtMs: 6_000 });
-    expect(script.receipts().unprompted).toEqual([
-      { firstWordAtMs: 2_000, lastWordAtMs: 2_000, text: "Where did it go?", matches: "pasta" },
-    ]);
-  });
-
-  test("flags an object named only in the sentence before", () => {
-    const script = partnerScript({ questions: [question("pasta", PASTA, 1_000, 60_000)] });
-    play(script, 30_000, [
-      [2_000, "So, the pasta."],
-      [2_600, " Where did it go?"],
-    ]);
-    expect(receipt(script, "pasta")).toMatchObject({
-      status: "ambiguous",
-      heard: "So, the pasta. Where did it go?",
-      firstWordAtMs: 2_000,
-    });
-  });
-
-  test("keeps small talk out of the question and lists it as unprompted", () => {
+  test("files what came after a cue by timing and leaves whether it was the question to an assessor", () => {
     const script = partnerScript({ questions: [question("pasta", PASTA, 1_000, 60_000)] });
     play(script, 30_000, [
       [2_000, "This pasta smells amazing."],
       [5_000, " How was your day?"],
       [12_000, " Where did I put the pasta?"],
-      [20_000, " Where did I put the pasta?"],
     ]);
+    // The words are never read here: the first sentence after the cue is filed under it.
     expect(receipt(script, "pasta")).toMatchObject({
-      status: "asked",
-      firstWordAtMs: 12_000,
-      heardAgain: [{ firstWordAtMs: 20_000 }],
+      status: "spoken",
+      firstWordAtMs: 2_000,
+      heard: "This pasta smells amazing.",
     });
     expect(script.receipts().unprompted.map(({ text }) => text)).toEqual([
+      "How was your day?",
+      "Where did I put the pasta?",
+    ]);
+
+    const receipts = script.receipts();
+    const { form, verdicts } = cueAssessment(receipts);
+    expect(verdicts).toMatchObject([{ id: "pasta", status: "unverified" }]);
+    expect(JSON.stringify(form)).not.toContain('"expect"');
+    expect(form.transcript.map(({ text }) => text)).toEqual([
       "This pasta smells amazing.",
       "How was your day?",
+      "Where did I put the pasta?",
     ]);
-  });
-
-  test("takes a question asked inside its window before it was given", () => {
-    const script = partnerScript({ questions: [question("pasta", PASTA, 10_000, 60_000)] });
-    const cues = play(script, 30_000, [
-      [5_000, "Where did I put the pasta?"],
-      [9_900, " Where did I put the pasta?"],
-      [10_100, " So where did I put the pasta?"],
-    ]);
-    expect(cues.length).toBeLessThanOrEqual(1);
-    expect(script.receipts().unprompted[0]).toMatchObject({ matches: "pasta" });
+    const filled = (verdict: "yes" | "no") => ({
+      ...form,
+      assessor: { name: "Test listener", method: "read the lines", involvement: "independent" },
+      answers: { asked_pasta: { verdict, note: "Line 1 is a remark, not a question." } },
+    });
+    expect(cueAssessment(receipts, filled("no")).verdicts[0]!.status).toBe("fail");
+    expect(cueAssessment(receipts, filled("yes")).verdicts[0]!.status).toBe("pass");
   });
 
   test("starts small talk only when no question is near, and records it", () => {
@@ -238,7 +212,7 @@ describe("partnerScript", () => {
       status: "spoken",
       heard: "Man, I am starving.",
     });
-    expect(receipt(script, "pasta").status).toBe("asked");
+    expect(receipt(script, "pasta").status).toBe("spoken");
   });
 
   test("leaves no cue without an outcome when the call ends early", () => {

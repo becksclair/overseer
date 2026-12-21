@@ -29,7 +29,6 @@ import {
   DEFAULT_PARTNER_VOICES,
   dtmfPartnerBridgeCue,
   FEMALE_PARTNER_VOICES,
-  findLatestHoldRequestInPartnerTrace,
   fromLocalDriver,
   holdResumeCue,
   loadSelftestBrainEnv,
@@ -38,7 +37,7 @@ import {
   PARTNER_AUDIO_PROFILES,
   parseVoiceSelftestOptions,
   partnerSessionPayload,
-  partnerTraceContainsVoicemailGreeting,
+  partnerSilentSince,
   placeCall,
   pocketVoice,
   readSelftestCheckpoint,
@@ -1443,25 +1442,14 @@ test("live partner harness helpers count turns, detect hold/voicemail and build 
       transcript: "le pongo en espera.",
     },
   ];
-  expect(findLatestHoldRequestInPartnerTrace(partnerTrace)).toEqual({
-    lastDeltaAt: 1_200,
-    text: "Un momento, le pongo en espera.",
-  });
-  for (const transcript of ["Te lo calculo, un segundo.", "Un segundito, lo miro."]) {
-    expect(findLatestHoldRequestInPartnerTrace([{ ...partnerTrace[0]!, transcript }])?.text).toBe(
-      transcript,
-    );
+  // The resume cue answers the partner's silence, whatever its last words were.
+  expect(partnerSilentSince(partnerTrace, 91_200, 90_000)).toBe(1_200);
+  expect(partnerSilentSince(partnerTrace, 60_000, 90_000)).toBeUndefined();
+  for (const transcript of ["Te lo calculo, un segundo.", "Vale, ahora mismo lo miro.", "OK."]) {
+    const said = [{ ...partnerTrace[0]!, transcript }];
+    expect(partnerSilentSince(said, 91_000, 90_000)).toBe(1_000);
   }
-  expect(partnerTraceContainsVoicemailGreeting(partnerTrace)).toBe(false);
-  expect(
-    partnerTraceContainsVoicemailGreeting([
-      {
-        at: 0,
-        type: "partner.session.output_transcript.delta",
-        transcript: "Ha llamado al buzón de voz. Deje su mensaje después de la señal.",
-      },
-    ]),
-  ).toBe(true);
+  expect(partnerSilentSince([], 500_000, 90_000)).toBeUndefined();
 
   expect(dtmfPartnerBridgeCue("501", "es-ES")).toContain("501");
   expect(dtmfPartnerBridgeCue("2", "en")).toContain("pressed the digits 2");
