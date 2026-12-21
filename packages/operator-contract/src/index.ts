@@ -112,6 +112,8 @@ export type OperatorEvent =
       messageID?: string;
       text: string;
       itemId?: string;
+      /** Display-only caption for this tool call. Null ends the caption. */
+      activity?: string | null;
       detail?: { kind: "command" | "diff" | "plan"; text: string };
       /**
        * The backend's item type, its settled status, and a dynamic tool's name. `local` is false

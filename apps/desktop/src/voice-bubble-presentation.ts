@@ -4,6 +4,7 @@ export interface VoiceBubblePresentation {
   epoch: number;
   activity: VoiceOrbActivity;
   text: string;
+  working?: boolean;
   audio: VoiceOrbAudioBands;
   analysisMode?: boolean;
 }
@@ -30,6 +31,7 @@ export function parseVoiceBubblePresentation(
     !activities.has(presentation.activity) ||
     typeof presentation.text !== "string" ||
     presentation.text.length > 2048 ||
+    (presentation.working !== undefined && typeof presentation.working !== "boolean") ||
     (presentation.analysisMode !== undefined && typeof presentation.analysisMode !== "boolean") ||
     !audio ||
     ![audio.low, audio.mid, audio.high, audio.overall].every(

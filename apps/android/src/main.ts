@@ -29,7 +29,6 @@ import {
   settingsCapabilitiesSchema,
   withOperatorOption,
   voiceCallEndedControlMessageSchema,
-  voiceWorkStatusLabel,
   clearVoiceNativeState,
   consumeVoiceNativeConfirmation,
   emptyVoiceNativeState,
@@ -93,7 +92,7 @@ import { mountChatPreferences, mountChatTimeline } from "@overseer/ui/chat";
 import { mountOperatorPicker } from "@overseer/ui/operator-picker";
 import { mountChatDrawer } from "./chat-drawer.ts";
 import { mountComposerAttachments } from "./composer-attachments.ts";
-import { createChatProjection, createHeldTasks } from "@overseer/ui/chat-events";
+import { createChatProjection, createHeldTasks, mountWorkStatus } from "@overseer/ui/chat-events";
 import "@fontsource-variable/dm-sans";
 import "./style.css";
 import "./ambient-app.css";
@@ -428,7 +427,7 @@ const analysisModeForget = $("#analysis-mode-forget") as HTMLButtonElement;
 const analysisModeLive = $("#analysis-mode-live");
 const analysisCompanionRoot = $("#analysis-companion-root");
 const activity = $("#activity");
-const workStatusLabel = $("#work-status");
+const workStatus = mountWorkStatus($("#work-status"));
 const voiceToggle = $("#voice-toggle") as HTMLButtonElement;
 const voiceToggleLabel = voiceToggle.querySelector<HTMLElement>(".voice-toggle__label")!;
 const threadVoiceToggle = $("#thread-voice-toggle") as HTMLButtonElement;
@@ -1047,8 +1046,7 @@ function rejectPendingLateOutcomeRequests(message: string): void {
 
 function clearWorkStatus() {
   deliveryController.reset();
-  workStatusLabel.textContent = voiceWorkStatusLabel(undefined);
-  workStatusLabel.hidden = true;
+  workStatus.clear();
 }
 
 function clearVoiceNative() {
@@ -1217,10 +1215,7 @@ async function requestLateOutcome(): Promise<boolean> {
 const deliveryController = createOwningClientDeliveryController({
   identity: () => thread.identity,
   send: sendDeliveryControl,
-  onStatus: (status) => {
-    workStatusLabel.textContent = voiceWorkStatusLabel(status);
-    workStatusLabel.hidden = status === undefined;
-  },
+  onStatus: workStatus.onStatus,
   // The daemon keeps the voice model aware of long-running work; nothing to say from here.
   onProgress: () => {},
   onContextSnapshot: (delivery) => {
@@ -1396,7 +1391,12 @@ function updateComposer() {
     taskInput.disabled || !instruction || (!!activeTaskId && btwQuestion === null);
   cancelButton.hidden = !stop;
   cancelButton.disabled = !stop || !thread.ready || stoppingTaskId === stop;
-  chatTimeline.setThinking(running && thread.ready && !pendingQuestion && !pendingApproval);
+  const thinking =
+    running && thread.ready && !pendingQuestion && !pendingApproval
+      ? (chatProjection.caption(activeTaskId) ?? "Thinking")
+      : undefined;
+  chatTimeline.setThinking(thinking);
+  workStatus.setTask(activeTaskId, voiceCall.phase === "active" ? thinking : undefined);
   operatorPicker.setSession(
     thread.ready ? thread.identity?.sessionId : undefined,
     taskInput.disabled || !!voiceCall.ending,
@@ -2103,6 +2103,9 @@ function handleEvent(event: EventEnvelope, replay: boolean) {
         !analysisMode.getState().active
       )
         handleVoiceNativeInput(event.payload.text);
+      return;
+    case "TaskProgress":
+      updateComposer();
       return;
     case "TaskAccepted":
       if (!event.payload.queued) acceptedTaskId = activeTaskId = event.taskId;

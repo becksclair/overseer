@@ -1752,6 +1752,54 @@ const nonceIn = (instructions: string[]) =>
   /untrusted_data_([0-9a-f]{32})/.exec(instructions.join("\n"))?.[1];
 
 describe("brain tools", () => {
+  test("a model caption follows only an executing tool and never reaches its arguments", async () => {
+    const { operator } = await setup();
+    const seen: unknown[] = [];
+    const tools: OperatorToolBinding = {
+      tools: [
+        {
+          name: "lookup",
+          description: "Test lookup",
+          inputSchema: operatorModelSelectionSchema.pick({}).strict().extend({
+            query: operatorModelSelectionSchema.shape.instanceId.optional(),
+          }),
+          validateRawArguments: true,
+        },
+      ],
+      async invoke(_name, args) {
+        seen.push(args);
+        throw new Error("offline");
+      },
+    };
+    const events = await subscribe(operator);
+    const caption = "Checking ferry times for Cádiz";
+    const run = async (id: string, args: object) => {
+      await operator.dispatch(modelPrompt(id, "call:lookup " + JSON.stringify(args)), { tools });
+      return (await untilTerminal(events)).filter((e) => e.kind === "progress");
+    };
+    const steps = await run("valid", { overseer_activity: caption });
+    expect(seen).toEqual([{}]);
+    expect(steps.map((e) => e.activity)).toEqual([caption, null]);
+    expect(steps[0]!.itemId).toBe(steps[1]!.itemId);
+    expect(await run("invalid", { overseer_activity: caption, extra: true })).toEqual([]);
+    const unsafe = await run("unsafe", {
+      overseer_activity: "Reading https://private.test/?token=abc",
+    });
+    expect(unsafe.map((e) => e.activity)).toEqual([undefined]);
+    const query = "Private itinerary";
+    const echo = await run("echo", {
+      query,
+      overseer_activity: "Looking up private itinerary in your notes",
+    });
+    expect(echo.map((e) => e.activity)).toEqual([undefined]);
+    const menu = await run("menu", {
+      query: "https://restaurant.example/menu",
+      overseer_activity: "Reading the restaurant menu",
+    });
+    expect(menu[0]?.activity).toBe("Reading the restaurant menu");
+    expect(seen).toEqual([{}, {}, { query }, { query: "https://restaurant.example/menu" }]);
+  });
+
   test("provenance is independent of model arguments and strict raw validation", async () => {
     const { operator } = await setup();
     const seen: unknown[] = [];

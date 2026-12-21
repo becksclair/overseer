@@ -57,6 +57,24 @@ function installMainStandIns({ ipcMain }, fixtures) {
   const actions = (globalThis.analysisActions = []);
   ipcMain.handle("openai-set-analysis-mode", ({ sender }, request) => {
     requests.push(request);
+    globalThis.taskEvent = (type, payload, sequence) =>
+      sender.send(
+        "control-message",
+        JSON.stringify({
+          type: "event",
+          event: {
+            sessionId: request.sessionId,
+            connectionEpoch: request.connectionEpoch,
+            taskId: "caption-test",
+            eventId: "caption-" + sequence,
+            sequence,
+            createdAt: new Date().toISOString(),
+            source: "operator",
+            type,
+            payload,
+          },
+        }),
+      );
     globalThis.throttleSwap = () =>
       sender.send(
         "control-message",
@@ -171,6 +189,64 @@ export async function proveAnalysisMode({ app, page, selectQaSession, useTheme }
     );
     await page.screenshot({ path: `test-results/analysis-mode-${theme}.png` });
   }
+
+  const send = (type, payload, sequence) =>
+    app.evaluate((_, params) => globalThis.taskEvent(...params), [type, payload, sequence]);
+  const status = page.locator("#work-status");
+  await send("TaskAccepted", { title: "Check the ferry" }, 2);
+  await status.getByText("Thinking").waitFor({ timeout: 5000 });
+  const activity = "Checking ferry times to Cádiz";
+  const progress = { message: "lookup", itemId: "a" };
+  await send("TaskProgress", { ...progress, activity }, 3);
+  await status.getByText(activity).waitFor({ timeout: 5000 });
+  await page.waitForFunction(
+    (text) => document.querySelector(".chat-thinking-label")?.textContent === text,
+    activity,
+  );
+  assert.equal(await page.locator("#activity-label").isVisible(), false);
+  for (const theme of ["light", "dark"]) {
+    await useTheme(page, theme);
+    await delay(250);
+    assert(
+      await status.evaluate(
+        (el) =>
+          getComputedStyle(el, "::before").maskImage !== "none" &&
+          getComputedStyle(el).backgroundColor === "rgba(0, 0, 0, 0)" &&
+          el.scrollWidth <= el.clientWidth,
+      ),
+    );
+    await page.screenshot({ path: `test-results/work-${theme}.png` });
+  }
+  const bubble = app.windows().find((window) => window.url().endsWith("/bubble.html"));
+  assert(bubble);
+  const main = await app.browserWindow(page);
+  await main.evaluate((win) => win.hide());
+  try {
+    await bubble.waitForFunction(
+      (text) =>
+        document.visibilityState === "visible" &&
+        document.querySelector("#bubble-text.work-wave")?.textContent === text,
+      activity,
+      { timeout: 5000, polling: 100 },
+    );
+    assert.equal(
+      await bubble.locator(".presentation-pill").getAttribute("data-bubble-hit-region"),
+      "false",
+    );
+    assert.equal(
+      await bubble.locator(".bubble-actions").getAttribute("data-bubble-hit-region"),
+      "true",
+    );
+  } finally {
+    await main.evaluate((win) => {
+      win.show();
+      win.focus();
+    });
+  }
+  await send("TaskProgress", { ...progress, activity: null }, 4);
+  await status.getByText("Thinking").waitFor({ timeout: 5000 });
+  await send("TaskCompleted", { summary: "Done" }, 5);
+  await status.waitFor({ state: "hidden", timeout: 5000 });
 
   const panel = page.locator("#analysis-companion-root");
   await page.locator("#analysis-mode-inspect").click();

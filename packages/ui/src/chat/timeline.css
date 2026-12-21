@@ -681,19 +681,19 @@ dialog.chat-asset-card:modal .chat-block-toolbar {
   font-size: 0.88rem;
 }
 
-.chat-thinking svg {
-  height: 1rem;
-  width: 1rem;
+.chat-thinking-label {
+  overflow-wrap: anywhere;
 }
 
 @media (prefers-reduced-motion: no-preference) {
   .chat-thinking {
     animation: chat-step-in 180ms ease-out;
   }
-  .chat-thinking svg {
+  .chat-thinking::before {
     animation: chat-thinking-pulse 1.6s ease-in-out infinite alternate;
   }
-  .chat-thinking-label {
+  .chat-thinking-label,
+  .work-status.work-wave span {
     color: transparent;
     background-image:
       linear-gradient(to right, transparent, var(--t3-foreground), transparent),
