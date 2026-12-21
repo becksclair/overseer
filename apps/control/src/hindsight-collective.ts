@@ -1,3 +1,4 @@
+import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
@@ -22,6 +23,21 @@ const identity = z.object({
   scope: z.enum(["production", "development"]),
   private_only: z.boolean(),
 });
+const cardPath = "/context/bex";
+export const ownerCardEntries = z.array(
+  z.object({
+    text: z.string().trim().min(1),
+    authority: z.enum(["generated", "source_reported", "operator_policy"]),
+  }),
+);
+const ownerCard = z.object({
+  bank_id: z.string(),
+  observer: z.literal("kate"),
+  subject: z.literal("bex"),
+  entries: ownerCardEntries,
+});
+export type OwnerCardEntries = z.infer<typeof ownerCardEntries>;
+
 const recalled = z.object({
   bank_id: z.string(),
   viewer: z.string(),
@@ -192,11 +208,12 @@ export class CollectiveMemory {
       });
       if (response.status !== (path === "/retain" ? 202 : 200) || !response.body) {
         await response.body?.cancel();
-        if (path === "/identity" && [401, 403].includes(response.status)) throw invalid();
+        if ((path === "/identity" || path === cardPath) && [401, 403].includes(response.status))
+          throw invalid();
         throw unavailable();
       }
       // Native recalls include supporting evidence. Only claims and their validated scope reach Brain.
-      const limit = path === "/recall" ? recallBytes : 64 * 1024;
+      const limit = path === "/recall" || path === cardPath ? recallBytes : 64 * 1024;
       return JSON.parse(await readBoundedText(response.body, limit)) as unknown;
     } catch (error) {
       if (error instanceof HindsightMemoryError) throw error;
@@ -217,6 +234,45 @@ export class CollectiveMemory {
     )
       throw invalid();
     return result;
+  }
+
+  ownerCardCache(database: Database) {
+    if (this.settings.profile !== "production") return;
+    const scope = digest(JSON.stringify([this.destination, this.settings.companion]));
+    const row = database
+      .query<{ entries: string }, [string]>(
+        "SELECT entries FROM hindsight_owner_card WHERE scope = ?",
+      )
+      .get(scope);
+    let entries = row ? (ownerCardEntries.safeParse(JSON.parse(row.entries)).data ?? []) : [];
+    let pending: Promise<void> | undefined;
+    const refresh = async () => {
+      const signal = AbortSignal.any([this.#lifetime.signal, AbortSignal.timeout(4_000)]);
+      let next: OwnerCardEntries;
+      try {
+        await this.#verify("companion", signal);
+        const card = ownerCard.safeParse(await this.#request("companion", cardPath, signal)).data;
+        if (!card || card.bank_id !== this.settings.bank) throw invalid();
+        next = card.entries;
+      } catch (error) {
+        if (!(error instanceof HindsightMemoryError) || error.code !== "configuration") return;
+        next = [];
+      }
+      if (this.#lifetime.signal.aborted) return;
+      entries = next;
+      database
+        .query(
+          `INSERT OR REPLACE INTO hindsight_owner_card (singleton,scope,entries) VALUES (1,?,?)`,
+        )
+        .run(scope, JSON.stringify(next));
+    };
+    return {
+      current: () => entries,
+      refresh: () =>
+        (pending ??= refresh().finally(() => {
+          pending = undefined;
+        })),
+    };
   }
 
   async verifyAccess() {

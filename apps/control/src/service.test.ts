@@ -264,6 +264,52 @@ describe("control service", () => {
     }
   });
 
+  geminiTest("resumed Gemini sessions update only the saved owner naming line", async () => {
+    for (const [id, revision, line] of [
+      ["sky", 15, "You are Kate. The user's name is Bex."],
+      ["marta", 7, "Eres Marta. La usuaria se llama Bex."],
+    ] as const) {
+      const ledger = t3Ledger();
+      const sessionId = `saved-${id}`;
+      startBoundSession(ledger, sessionId, "gemini", "desktop", sessionBinding(sessionId));
+      const snapshot = ledger.personaPackage(id);
+      const saved = {
+        ...snapshot,
+        revision,
+        effective: { ...snapshot.effective, live: line + "\nSaved contract" },
+      };
+      ledger.database
+        .query("UPDATE session_persona_snapshots SET snapshot_json = ? WHERE session_id = ?")
+        .run(JSON.stringify(saved), sessionId);
+      const service = createControlService({
+        ledger,
+        authenticate: () => true,
+        geminiEnabled: true,
+      });
+      const inbox = await SocketInbox.open(`ws://127.0.0.1:${service.port}/v1/control`);
+      try {
+        inbox.socket.send(
+          JSON.stringify({
+            type: "resume",
+            sessionId,
+            provider: "gemini",
+            owner: "desktop",
+            afterSequence: 0,
+          }),
+        );
+        const session = await inbox.next("session");
+        expect(session.livePersona.systemInstruction).toStartWith(
+          snapshot.raw.live.split("\n")[0] + "\nSaved contract",
+        );
+        expect(ledger.personaSnapshot(sessionId).effective.live).toBe(saved.effective.live);
+      } finally {
+        inbox.socket.close();
+        await service.close();
+        ledger.close();
+      }
+    }
+  });
+
   geminiTest("a phone channel rejects private Gemini standing instruction refreshes", async () => {
     const service = createControlService({ authenticate: () => true, geminiEnabled: true });
     const inbox = await SocketInbox.open("ws://127.0.0.1:" + service.port + "/v1/control");
@@ -514,25 +560,35 @@ describe("control service", () => {
       });
       expect(capabilitiesBody.application.new_session).toContain("realtime.speech_eagerness");
       const personaCapabilities = await fetch(`${base}/settings/capabilities`, { headers });
+      const kateVoices = [
+        {
+          id: "voice_6b268b111f54819186c1060a73ff5165",
+          label: "Velvet Alto",
+          outputGainDb: 6,
+        },
+        { id: "marin", label: "Marin" },
+        { id: "gleam", label: "Gleam (North American)" },
+        { id: "coral", label: "Coral (North American)" },
+        { id: "sage", label: "Sage (North American)" },
+        { id: "shimmer", label: "Shimmer (North American)" },
+        { id: "delta", label: "Delta (Southern US)" },
+        { id: "halo", label: "Halo (British)" },
+        { id: "willow", label: "Willow (Irish)" },
+        { id: "pearl", label: "Pearl (Australian)" },
+        { id: "quartz", label: "Quartz (Australian)" },
+      ];
       expect((await personaCapabilities.json()).personas).toEqual([
         expect.objectContaining({ id: "base", revision: 6 }),
         expect.objectContaining({
           id: "kate-public",
-          revision: 6,
+          revision: 7,
           language: "en",
           audience: "public",
-          voices: [
-            {
-              id: "voice_6b268b111f54819186c1060a73ff5165",
-              label: "Velvet Alto",
-              outputGainDb: 6,
-            },
-            { id: "marin", label: "Marin" },
-          ],
+          voices: kateVoices,
         }),
         expect.objectContaining({
           id: "marta",
-          revision: 6,
+          revision: 8,
           language: "es-ES",
           voices: [
             { id: "senda", label: "Senda", outputGainDb: 3.5 },
@@ -550,7 +606,7 @@ describe("control service", () => {
         }),
         expect.objectContaining({
           id: "marta-public",
-          revision: 7,
+          revision: 8,
           language: "es-ES",
           audience: "public",
           voices: [
@@ -569,15 +625,8 @@ describe("control service", () => {
         }),
         expect.objectContaining({
           id: "sky",
-          revision: 14,
-          voices: [
-            {
-              id: "voice_6b268b111f54819186c1060a73ff5165",
-              label: "Velvet Alto",
-              outputGainDb: 6,
-            },
-            { id: "marin", label: "Marin" },
-          ],
+          revision: 16,
+          voices: kateVoices,
         }),
       ]);
       const defaults = await fetch(`${base}/settings/defaults`, { headers });
@@ -2536,7 +2585,7 @@ describe("control service", () => {
           owner: scenario.owner,
           threadGeneration: 1,
           contextEpoch: 1,
-          persona: { id: "sky", revision: 14, displayName: "Kate" },
+          persona: { id: "sky", revision: 16, displayName: "Kate" },
         });
         if (scenario.provider === "gemini") {
           const instructions = session.livePersona.systemInstruction;

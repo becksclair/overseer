@@ -59,17 +59,21 @@ Read the `tag` in Vesper’s stable release record at `https://<vesper-host>/ove
 | Minor | A smaller new feature, such as letting users rename a saved session.                                                      | `0.2.0`                        |
 | Patch | Bug fixes, dependency updates, maintenance, and small tweaks to existing behavior, such as correcting a microphone label. | `0.1.27`                       |
 
+Before every new tag, including a correction, check local and remote release tags, registered releases and any in-flight reservation with the publisher. Use the bump from stable as the minimum. Choose an unused version at least that high and strictly above all published, tagged and reserved versions. Never move a tag.
+
 ## Publish a version
 
 1. Set `version` in the root `package.json` to the chosen `X.Y.Z`. Commit that change and tag the exact commit `vX.Y.Z`. Push the commit and tag to `origin` when `OVERSEER_LINUX_BUILD_SSH_HOST` is configured so the Linux builder can fetch the exact tagged commit. The publisher checks that the tag, HEAD and package version agree and that the checkout is clean.
 2. On the configured Mac the publisher selects the dedicated `Overseer Personal Release` identity in `~/Library/Application Support/Overseer Release Signing/signing.keychain-db`, the owner-only `~/.config/overseer/releases/android-signing.properties`, and (when `OVERSEER_LINUX_BUILD_SSH_HOST` is set) the owner-only Ed25519 key `~/.config/overseer/releases/linux-signing.pem`. Set `OVERSEER_MAC_SIGNING_IDENTITY`, `OVERSEER_ANDROID_SIGNING_PROPERTIES`, or `OVERSEER_LINUX_SIGNING_KEY` to override those defaults. Keep all signing keys on the release Mac. Set `ANDROID_HOME` to the Android SDK and make the repository’s pinned mise tools available.
-3. From the repository root on Svartal, run the publisher with that tag. The configured shell supplies the pinned Bun, and the publisher invokes mise for the Android tools.
+3. Immediately before every publish or retry, reread stable under exclusive publisher ownership. If the intended release is already stable, verify it and stop. Otherwise set `stable_tag` from the refreshed record and `candidate_tag` to the intended tag. Require a newer version and confirm the candidate includes the current stable source with `git merge-base --is-ancestor "$stable_tag" "$candidate_tag"`. If ancestry is missing or uncertain, stop. Rebuild any outstanding correction on top of current stable, choose a fresh version and verify affected behavior. Never just bump an obsolete checkout.
+
+   From the repository root on Svartal, run the publisher with that tag. The configured shell supplies the pinned Bun, and the publisher invokes mise for the Android tools.
 
 ```sh
 bun run release:publish vX.Y.Z
 ```
 
-The command builds macOS and Android locally (and Linux x64 on `OVERSEER_LINUX_BUILD_SSH_HOST` when configured). Before any upload it extracts each desktop archive and starts its bundled `overseerd` twice, each time with a fresh temporary home. Both runs must start and resume a session with T3 offline and exit cleanly. The second selects the Brain and uses loopback Codex and Hindsight fixtures. The helper must return one labeled memory result to the model and cancel the task before any reply needs judging. It also checks the signed APK's package and version. It uploads into a temporary directory, checks all file digests, registers the immutable release and downloads the artifacts and feeds through the tailnet HTTPS endpoint to verify what clients will receive. Once those checks pass, it switches `stable` atomically. A failed transfer leaves the previous stable release available. Rerun the same command to resume. A registered release with matching source is reused. To ship a correction, publish a higher patch version.
+The command builds macOS and Android locally (and Linux x64 on `OVERSEER_LINUX_BUILD_SSH_HOST` when configured). Before any upload it extracts each desktop archive and starts its bundled `overseerd` twice, each time with a fresh temporary home. Both runs must start and resume a session with T3 offline and exit cleanly. The second selects the Brain and uses loopback Codex and Hindsight fixtures. The helper must return one labeled memory result to the model and cancel the task before any reply needs judging. It also checks the signed APK's package and version. It uploads into a temporary directory, checks all file digests, registers the immutable release and downloads the artifacts and feeds through the tailnet HTTPS endpoint to verify what clients will receive. Once those checks pass, it switches `stable` atomically. A failed transfer leaves the previous stable release available. Resume the same tag and source only after repeating step 3. A registered release with matching source is reused. For changed source, start again at **Choose the version**.
 
 ## First installation and verification
 
@@ -77,7 +81,7 @@ Install `dist/releases/vX.Y.Z/mac/Overseer.app` and the signed APK in `dist/rele
 
 On later publishes, let the installed clients discover the new version over Tailscale. End any active call before accepting installation. Verify installed versions, existing enrollment, and microphone access after relaunch. Installing the second version by hand skips the updater and cannot verify the release channel.
 
-On Xiaomi phones, Overseer downloads and verifies the signed APK, then offers **Update**. Confirm in Android’s package installer. On other supported phones, Android can apply a self-update without an extra confirmation.
+On Xiaomi phones, Overseer downloads and verifies the signed APK, then offers **Update**. Confirm in Android’s package installer. On other supported phones, Android can apply a self-update without an extra confirmation. For an authorized test phone, the [Android device harness](android-device.md) can handle both prompts and verify the installed version.
 
 The stable feeds are `stable/mac-arm64.json` on Apple silicon, `stable/linux-x64.json` on Linux x64, and `stable/android.json` on Android. Each download URL contains its immutable version under `releases/vX.Y.Z/`. Vesper remains a read-only HTTPS origin for clients.
 
