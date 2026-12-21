@@ -207,11 +207,17 @@ export function buildExternalPublicPhoneInstructions(input: {
   const resolved = applyPhonePersonaSurname(input.persona, input.phoneLine);
   const blocks = [
     resolved.livePrompt,
-    contracts.openAiLiveCallRules,
+    // The private conversation contract encourages humming during delegated
+    // work. On an errand even hanging up is delegated while the line is live.
     input.callDirection === "outbound"
       ? locale === "es-ES"
-        ? "La despedida es lo último que se oye de ti. Cuelga en silencio con `end_phone_call`, sin anunciar que cortas ni contestar al eco de tu despedida. Si aportan algo nuevo antes, atiéndelo."
-        : "Let your goodbye be your last words. Use `end_phone_call` silently, without narrating the hangup or echoing their goodbye. Listen if they add something new first."
+        ? "Habla en primera persona. Escucha a quien te atiende y dale espacio para terminar, también si te interrumpe. Las gestiones internas son privadas. Nunca menciones herramientas ni delegaciones. Si necesitas comprobar algo, espera el resultado sin inventar datos ni rellenar el silencio."
+        : "Speak in the first person. Listen and give the other person room to finish, including when interrupted. Keep internal work private. Never mention tools or delegation. When checking something, wait for the result without guessing or filling the silence."
+      : contracts.openAiLiveCallRules,
+    input.callDirection === "outbound"
+      ? locale === "es-ES"
+        ? "Después de despedirte, escucha en silencio absoluto, sin tarareos ni sonidos de espera. Cuelga en silencio con `end_phone_call`, sin anunciar que cortas ni contestar al eco de tu despedida. Si aportan algo nuevo antes, atiéndelo."
+        : "Once you say goodbye, listen in complete silence, without humming or making waiting sounds. Use `end_phone_call` silently, without narrating the hangup or echoing their goodbye. Listen if they add something new first."
       : contracts.phoneFarewellRule,
     buildPhoneCallContextBlock({
       callDirection: input.callDirection,

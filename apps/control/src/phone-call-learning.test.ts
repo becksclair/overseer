@@ -1539,3 +1539,23 @@ describe("phone-call learning loop — security & correctness regressions", () =
     ]);
   });
 });
+
+test.each(["en", "es-ES"] as const)(
+  "outbound errands keep private work cues out of the public phone prompt in %s",
+  (locale) => {
+    const { instructions } = buildExternalPublicPhoneInstructions({
+      persona: makePublicPersona(locale),
+      phoneLine: DEFAULT_PHONE_LINE,
+      callDirection: "outbound",
+      allowOwnerEscalation: true,
+      skyphoneSkills: [],
+    });
+    expect(instructions).not.toContain("Un tarareo, un pensamiento");
+    expect(instructions).not.toContain("Silencio al cambiar de modo");
+    expect(instructions).toContain(
+      locale === "en" ? "listen in complete silence" : "escucha en silencio absoluto",
+    );
+    expect(instructions).toContain("end_phone_call");
+    expect(instructions).toContain("escalate_to_owner");
+  },
+);
