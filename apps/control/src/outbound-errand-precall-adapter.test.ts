@@ -18,6 +18,7 @@ function makeQuery() {
     phoneNumber: OWNER_PHONE,
     contextNotes: PRIVATE_CONTEXT,
     preferredTime: "20:30",
+    searchReceipts: false,
     referencesTheUsual: true,
   };
 }
@@ -329,6 +330,7 @@ describe("createDaemonPreCallSources", () => {
       phoneNumber: OWNER_PHONE,
       contextNotes: PRIVATE_CONTEXT,
       preferredTime: "20:30",
+      searchReceipts: false,
       referencesTheUsual: true,
     };
     expect(await sources.hindsight!.recall(PRIVATE_GOAL, signal)).toEqual([]);

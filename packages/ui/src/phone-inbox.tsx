@@ -794,6 +794,7 @@ export function PhoneInboxDrawer({
     cardId: string;
     revision: number;
     optionId: string;
+    statusOnly?: boolean;
     text: string;
   }>();
   const previouslyOpenRef = useRef(false);
@@ -1140,6 +1141,7 @@ export function PhoneInboxDrawer({
                                   cardId: linked.cardId,
                                   revision: linked.revision,
                                   optionId: option.id,
+                                  statusOnly: action.kind === "callback",
                                   text:
                                     action.kind === "callback"
                                       ? "Call back to check status only."

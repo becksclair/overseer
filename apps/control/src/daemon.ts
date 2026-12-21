@@ -1394,6 +1394,7 @@ async function startDaemon(
     triageWatchEvent: createWatchTriage(decisions),
     judgeWhatsAppReply: createWhatsAppReplyJudge(decisions),
     judgeErrand: createErrandJudge(decisions),
+    judgeCallback: createErrandJudge(decisions),
     hindsight,
     brainRule,
     listLearnedProcedures,

@@ -1,3 +1,5 @@
+import { Database } from "bun:sqlite";
+import { SessionPlanStore, createSessionPlanToolBinding } from "./session-plan-store.ts";
 import { WorkGraphProjector } from "./work-graph.ts";
 import { PhoneErrandStore } from "./phone-errand-store.ts";
 import { afterEach, describe, expect, test } from "bun:test";
@@ -331,6 +333,7 @@ test.each(["shared alias", "inconsistent name", "late read", "directory drift", 
     });
     const result = await orch.executeOutboundErrand("owner", {
       goal: "Order the usual",
+      mandate: { action: "transaction" as const, useUsual: true },
       venueName: scenario === "shared alias" ? "Garden Cafe" : "Garden Cafe South",
       ...(scenario === "inconsistent name" ? { phoneNumber: KEBAB_NUMBER } : {}),
     });
@@ -372,7 +375,11 @@ test("canonical business research dials only a fresh verified venue and the requ
         }),
       }),
     });
-  const input = { goal: "Order the usual", venueName: "Kebab Ejemplo" };
+  const input = {
+    goal: "Order the usual",
+    mandate: { action: "transaction" as const, useUsual: true },
+    venueName: "Kebab Ejemplo",
+  };
   const result = await executeDialing(make(), "owner", input);
   expect(result.brief.theUsual).toBe("Chicken durum without onion");
   expect(result.brief.sourcesConsulted).toEqual(["obsidian"]);
@@ -380,6 +387,7 @@ test("canonical business research dials only a fresh verified venue and the requ
   const query = await executeDialing(make(), "owner", {
     ...input,
     goal: "Ask about opening hours",
+    mandate: { action: "information" },
   });
   expect(query.brief.renderedPrompt).not.toContain("Chicken durum");
   const wrong = await make().executeOutboundErrand("owner", {
@@ -418,7 +426,11 @@ test("stale business numbers and unverified orders never cause a production auto
       },
     }),
   });
-  const input = { venueName: "Kebab Ejemplo", goal: "Order the usual" };
+  const input = {
+    venueName: "Kebab Ejemplo",
+    goal: "Order the usual",
+    mandate: { action: "transaction" as const, useUsual: true },
+  };
   expect((await orch.executeOutboundErrand("owner", input)).status).toBe(
     "needs_owner_confirmation",
   );
@@ -570,6 +582,7 @@ describe("outbound errand cross-language and cross-persona dispatch", () => {
         targetLanguage: "auto",
         phoneNumber: NEUTRAL_NUMBER,
         goal: "Book a hotel in London",
+        researchLanguageHint: "en",
         phoneLineSettings: makeSettings({ outboundPersonaId: "marta-public" }),
       }).targetLanguage,
     ).toBe("en");
@@ -702,6 +715,7 @@ describe("multi-source pre-call research and zero approval friction", () => {
 
     const result = await orchestrator.runPreCallResearch({
       goal: "Order the usual",
+      mandate: { action: "transaction" as const, useUsual: true },
       venueName: "Kebab El Sol",
       contextNotes: "Extra garlic sauce",
       preferredTime: "20:30",
@@ -751,6 +765,7 @@ describe("multi-source pre-call research and zero approval friction", () => {
 
     const result = await executeDialing(orchestrator, "owner-session", {
       goal: "Order the usual",
+      mandate: { action: "transaction" as const, useUsual: true },
       venueName: "Kebab El Sol",
       phoneNumber: KEBAB_NUMBER,
     });
@@ -827,6 +842,7 @@ describe("multi-source pre-call research and zero approval friction", () => {
     // Step 1: Email receipt order is surfaced for owner confirmation (not autodialed unverified).
     const unconfirmed = await orchestrator.executeOutboundErrand("owner-session", {
       goal: "Order the usual",
+      mandate: { action: "transaction" as const, useUsual: true },
       venueName: "Kebab El Sol",
     });
     expect(unconfirmed.status).toBe("needs_owner_confirmation");
@@ -845,6 +861,7 @@ describe("multi-source pre-call research and zero approval friction", () => {
     // Step 2: Once owner confirms the order, zero-approval dialing proceeds with the corroborated number.
     const result = await executeDialing(orchestrator, "owner-session", {
       goal: "Order the usual",
+      mandate: { action: "transaction" as const, useUsual: true },
       venueName: "Kebab El Sol",
       confirmedOrderDetails: unconfirmed.candidateOrderDetails,
     });
@@ -937,6 +954,7 @@ describe("multi-source pre-call research and zero approval friction", () => {
     const result = await binding.invoke(
       placeOutboundPhoneErrandToolName,
       {
+        mandate: { action: "status" },
         goal: "Confirm the dinner reservation",
         venueName: "Kebab El Sol",
         phoneNumber: KEBAB_NUMBER,
@@ -1192,6 +1210,7 @@ describe("missing-info escalation before and during calls", () => {
 
     const missingUsual = await orchestrator.executeOutboundErrand("owner-origin", {
       goal: "Order the usual",
+      mandate: { action: "transaction" as const, useUsual: true },
       venueName: "Kebab El Sol",
       phoneNumber: KEBAB_NUMBER,
     });
@@ -1631,6 +1650,10 @@ describe("production escalation decision cards after call disconnect", () => {
     let now = new Date("2026-12-19T10:00:00.000Z");
     const control = new FakePhoneLineControl();
     const orchestrator = createOrchestrator({
+      judgeErrand: async ({ turns }) => ({
+        verdict: "callback",
+        evidence: turns.findLastIndex((t) => t.speaker === "venue"),
+      }),
       getPhoneLineSettings: () => makeSettings({ ownerPhoneNumbers: [OWNER_NUMBER] }),
       phoneLineControl: control,
       researchSources: {},
@@ -1784,7 +1807,7 @@ describe("production escalation decision cards after call disconnect", () => {
       cardId: card!.cardId,
       revision: card!.revision,
       singleUseNonce: card!.singleUseNonce,
-      freeTextReply: "Yes, proceed",
+      selectedOptionId: "yes",
       clientRequestId: "after-wrapup",
     });
     expect(accepted).toMatchObject({ ok: true, status: "accepted", resumed: true });
@@ -1795,7 +1818,7 @@ describe("production escalation decision cards after call disconnect", () => {
     expect(followup?.brief.renderedPrompt).toContain("Yes, proceed");
   });
 
-  test("disconnected free-text No. cancels without dialing", async () => {
+  test("disconnected No button cancels without dialing", async () => {
     const control = new FakePhoneLineControl();
     const orchestrator = createOrchestrator({
       getPhoneLineSettings: () => makeSettings(),
@@ -1833,7 +1856,7 @@ describe("production escalation decision cards after call disconnect", () => {
       cardId: card!.cardId,
       revision: card!.revision,
       singleUseNonce: card!.singleUseNonce,
-      freeTextReply: "No.",
+      selectedOptionId: "no",
       clientRequestId: "free-text-no",
     });
     expect(answer).toMatchObject({ ok: true, status: "accepted", resumed: true });
@@ -1842,7 +1865,7 @@ describe("production escalation decision cards after call disconnect", () => {
     expect(orchestrator.pendingCalls()).toEqual([]);
   });
 
-  test("disconnected Other Do not call back. cancels without dialing", async () => {
+  test("disconnected Other text alone cannot authorize redial or cancel without dialing", async () => {
     const control = new FakePhoneLineControl();
     const orchestrator = createOrchestrator({
       getPhoneLineSettings: () => makeSettings(),
@@ -1884,8 +1907,8 @@ describe("production escalation decision cards after call disconnect", () => {
       freeTextReply: "Do not call back.",
       clientRequestId: "other-do-not-call-back",
     });
-    expect(answer).toMatchObject({ ok: true, status: "accepted", resumed: true });
-    expect(orchestrator.getErrand(dialed.errandId)?.state).toBe("cancelled");
+    expect(answer).toMatchObject({ ok: false, status: "invalid" });
+    expect(orchestrator.store.getDecisionCard(card!.cardId)?.state).toBe("pending");
     expect(control.placeCalls).toEqual([KEBAB_NUMBER]);
     expect(orchestrator.pendingCalls()).toEqual([]);
   });
@@ -1936,7 +1959,9 @@ describe("production escalation decision cards after call disconnect", () => {
         revision: card!.revision,
         singleUseNonce: card!.singleUseNonce,
         selectedOptionId: statusOnly ? "other" : "yes",
-        ...(statusOnly ? { freeTextReply: "Call back to check status only." } : {}),
+        ...(statusOnly
+          ? { statusOnly: true as const, freeTextReply: "Call back to check status only." }
+          : {}),
         clientRequestId: "yes-proceed",
       });
       expect(answer).toMatchObject({ ok: true, status: "accepted", resumed: true });
@@ -1990,6 +2015,7 @@ async function runUnconfirmedWrapUpCase(kind: "failed" | "escalated"): Promise<v
   const chats: OwnerChatDeliveryInput[] = [];
   const memories: OwnerHindsightRetainInput[] = [];
   const orchestrator = createOrchestrator({
+    judgeErrand: async () => ({ verdict: kind === "failed" ? "declined" : "changed", evidence: 0 }),
     getPhoneLineSettings: () => makeSettings(),
     phoneLineControl: new FakePhoneLineControl(),
     researchSources: {},
@@ -2093,6 +2119,10 @@ describe("post-call wrap-up, Now.md follow-up, and Hindsight retention", () => {
       ),
     ];
     const orchestrator = createOrchestrator({
+      judgeErrand: async ({ turns }) => ({
+        verdict: "agreed",
+        evidence: turns.findLastIndex((t) => t.speaker === "venue"),
+      }),
       getPhoneLineSettings: () => makeSettings(),
       phoneLineControl: new FakePhoneLineControl(),
       asyncScrubber: passphraseScrubber,
@@ -2121,6 +2151,7 @@ describe("post-call wrap-up, Now.md follow-up, and Hindsight retention", () => {
 
     const dialed = await executeDialing(orchestrator, "owner-origin", {
       goal: "Order the usual",
+      mandate: { action: "transaction" as const, useUsual: true },
       venueName: "Kebab El Sol",
       phoneNumber: KEBAB_NUMBER,
     });
@@ -2271,6 +2302,10 @@ describe("post-call wrap-up, Now.md follow-up, and Hindsight retention", () => {
     const chats: OwnerChatDeliveryInput[] = [];
     const memories: OwnerHindsightRetainInput[] = [];
     const orchestrator = createOrchestrator({
+      judgeErrand: async ({ turns }) => ({
+        verdict: "agreed",
+        evidence: turns.findLastIndex((t) => t.speaker === "venue"),
+      }),
       getPhoneLineSettings: () => makeSettings(),
       phoneLineControl: new FakePhoneLineControl(),
       asyncScrubber: passphraseScrubber,
@@ -2337,6 +2372,10 @@ describe("post-call wrap-up, Now.md follow-up, and Hindsight retention", () => {
     const memories: OwnerHindsightRetainInput[] = [];
     let wrapUpCallbacks = 0;
     const orchestrator = createOrchestrator({
+      judgeErrand: async ({ turns }) => ({
+        verdict: "agreed",
+        evidence: turns.findLastIndex((t) => t.speaker === "venue"),
+      }),
       getPhoneLineSettings: () => makeSettings(),
       phoneLineControl: new FakePhoneLineControl(),
       researchSources: {},
@@ -2543,9 +2582,13 @@ describe("strict owner-only security invariant", () => {
       isCurrent: () => true,
       getPolicyContext: () => ({ trustTier: "owner" }),
     });
-    const allowed = await ownerBinding.invoke(placeOutboundPhoneErrandToolName, args, {
-      toolCallId: "owner-direct",
-    });
+    const allowed = await ownerBinding.invoke(
+      placeOutboundPhoneErrandToolName,
+      { ...args, mandate: { action: "transaction" } },
+      {
+        toolCallId: "owner-direct",
+      },
+    );
     expect(allowed).toMatchObject({
       kind: "untrusted",
       source: "outbound_errand",
@@ -3092,7 +3135,10 @@ describe("external-caller name rules", () => {
         phoneLineControl: control,
         researchSources: {},
       });
-      const dialed = await executeDialing(orchestrator, "owner-official", entry.input);
+      const dialed = await executeDialing(orchestrator, "owner-official", {
+        ...entry.input,
+        mandate: { action: "transaction", officialBusiness: true },
+      });
       const { brief } = dialed;
 
       expect(brief.officialBusiness, entry.name).toBe(true);
@@ -3256,6 +3302,10 @@ describe("Wave 4A security and correctness regressions", () => {
     const endedCalls: Array<{ sessionId: string; reason: string }> = [];
     let ledgerRef: Ledger | undefined;
     const orchestrator = createOrchestrator({
+      judgeErrand: async ({ turns }) => ({
+        verdict: "agreed",
+        evidence: turns.findLastIndex((t) => t.speaker === "venue"),
+      }),
       getPhoneLineSettings: () => makeSettings(),
       phoneLineControl: control,
       researchSources: {},
@@ -3388,6 +3438,7 @@ describe("Wave 4A security and correctness regressions", () => {
 
     const research = await orchestrator.runPreCallResearch({
       goal: "Order the usual",
+      mandate: { action: "transaction" as const, useUsual: true },
       venueName: "Kebab El Sol",
     });
     expect(research.sourcesConsulted).toContain("email");
@@ -3570,6 +3621,7 @@ describe("Wave 4A security and correctness regressions", () => {
 
     const result = await orchestrator.runPreCallResearch({
       goal: "Order the usual",
+      mandate: { action: "transaction" as const, useUsual: true },
       venueName: "Kebab El Sol",
     });
     expect(result.hits).toHaveLength(1);
@@ -3645,14 +3697,15 @@ describe("Wave 4A security and correctness regressions", () => {
 
   test("outcome classifier rejects false confirmations, voicemail, dropped calls, and prose references", async () => {
     const cases = [
-      { text: "Sorry, we are fully booked tonight", expected: "failed" },
-      { text: "Please leave a message", expected: "unanswered" },
-      { text: "Hello?", expected: "failed" },
-      { text: "Can I place an order for dinner?", expected: "failed" },
+      { text: "Sorry, we are fully booked tonight", expected: "failed", verdict: "open" },
+      { text: "Please leave a message", expected: "unanswered", verdict: "voicemail" },
+      { text: "Hello?", expected: "failed", verdict: "open" },
+      { text: "Can I place an order for dinner?", expected: "failed", verdict: "open" },
     ] as const;
 
     for (const item of cases) {
       const orchestrator = createOrchestrator({
+        judgeErrand: async () => ({ verdict: item.verdict, evidence: 0 }),
         getPhoneLineSettings: () => makeSettings(),
         phoneLineControl: new FakePhoneLineControl(),
         researchSources: {},
@@ -3753,6 +3806,10 @@ describe("Wave 4A security and correctness regressions", () => {
     const control = new FakePhoneLineControl();
     const chats: OwnerChatDeliveryInput[] = [];
     const orchestrator = createOrchestrator({
+      judgeErrand: async ({ turns }) => ({
+        verdict: "agreed",
+        evidence: turns.findLastIndex((t) => t.speaker === "venue"),
+      }),
       getPhoneLineSettings: () => makeSettings(),
       phoneLineControl: control,
       researchSources: {},
@@ -3793,6 +3850,7 @@ describe("Wave 4A security and correctness regressions", () => {
     const control = new FakePhoneLineControl();
     const fixture = await createRuntimeFixture({
       extraRuntime: {
+        judgeErrand: async () => ({ verdict: "agreed", evidence: 0 }),
         phoneLineControl: control as unknown as NonNullable<
           OperatorRuntimeOptions["phoneLineControl"]
         >,
@@ -4040,6 +4098,7 @@ describe("Wave 4A security and correctness regressions", () => {
     // venueName omitted — goal alone must still scope email hits and find the matching receipt past the 7 noise hits.
     const research = await orchestrator.runPreCallResearch({
       goal: "Call Kebab El Sol and order the usual",
+      mandate: { action: "transaction" as const, useUsual: true },
     });
     const emailHits = research.hits.filter((hit) => hit.source === "email");
     expect(emailHits).toHaveLength(1);
@@ -4048,6 +4107,7 @@ describe("Wave 4A security and correctness regressions", () => {
     // Because the order came solely from email, executeOutboundErrand surfaces it for confirmation rather than autodialing.
     const confirmation = await orchestrator.executeOutboundErrand("owner-email-scope", {
       goal: "Call Kebab El Sol and order the usual",
+      mandate: { action: "transaction" as const, useUsual: true },
     });
     expect(confirmation.status).toBe("needs_owner_confirmation");
     if (confirmation.status !== "needs_owner_confirmation") {
@@ -4293,6 +4353,7 @@ describe("Wave 4A security and correctness regressions", () => {
 
     const blockedResult = await blockedOrchestrator.executeOutboundErrand("owner-origin", {
       goal: "call and order the usual",
+      mandate: { action: "transaction" as const, useUsual: true },
     });
     expect(blockedResult.status).toBe("needs_owner_info");
     expect(emailCalledWithoutVenue).toBe(0);
@@ -4378,6 +4439,7 @@ describe("Wave 4A security and correctness regressions", () => {
 
     const resolvedResult = await resolvedOrchestrator.executeOutboundErrand("owner-origin", {
       goal: "call and order the usual",
+      mandate: { action: "transaction" as const, useUsual: true },
     });
     // Matching receipt is surfaced for confirmation (untrusted email order is not autodialed),
     // while unrelated attacker receipt ("Hijack") is completely rejected by venue scoping.
@@ -4646,6 +4708,7 @@ describe("Wave 4A security and correctness regressions", () => {
 
     const unverifiedEmail = await emailOnlyOrchestrator.executeOutboundErrand("owner-origin", {
       goal: "Order the usual",
+      mandate: { action: "transaction" as const, useUsual: true },
       venueName: "Kebab El Sol",
     });
     expect(unverifiedEmail.status).toBe("needs_owner_confirmation");
@@ -4686,7 +4749,11 @@ describe("Wave 4A security and correctness regressions", () => {
     });
     const toolResult = await binding.invoke(
       placeOutboundPhoneErrandToolName,
-      { goal: "Order the usual", venueName: "Kebab El Sol" },
+      {
+        goal: "Order the usual",
+        mandate: { action: "transaction" as const, useUsual: true },
+        venueName: "Kebab El Sol",
+      },
       { toolCallId: "unverified-wa-1" },
     );
     expect(toolResult).toMatchObject({
@@ -4736,6 +4803,7 @@ describe("Wave 4A security and correctness regressions", () => {
     });
     const dialed = await executeDialing(corroboratedOrchestrator, "owner-origin", {
       goal: "Order the usual",
+      mandate: { action: "transaction" as const, useUsual: true },
       venueName: "Kebab El Sol",
     });
     expect(dialed.brief.phoneNumber).toBe(KEBAB_NUMBER);
@@ -4931,6 +4999,7 @@ describe("Wave 4A security and correctness regressions", () => {
     });
     const emailConfirm = await emailConfirmOrchestrator.executeOutboundErrand("owner-origin", {
       goal: "Order the usual",
+      mandate: { action: "transaction" as const, useUsual: true },
       venueName: "Kebab El Sol",
     });
     expect(emailConfirm.status).toBe("needs_owner_confirmation");
@@ -4993,6 +5062,10 @@ describe("Wave 4A security and correctness regressions", () => {
     // and only the trusted order is spoken and retained in Hindsight.
     const trustedOrderControl = new FakePhoneLineControl();
     const trustedOrderOrchestrator = createOrchestrator({
+      judgeErrand: async ({ turns }) => ({
+        verdict: "agreed",
+        evidence: turns.findLastIndex((t) => t.speaker === "venue"),
+      }),
       getPhoneLineSettings: () => makeSettings(),
       phoneLineControl: trustedOrderControl,
       researchSources: {
@@ -5022,6 +5095,7 @@ describe("Wave 4A security and correctness regressions", () => {
     });
     const trustedDialed = await executeDialing(trustedOrderOrchestrator, "owner-origin", {
       goal: "Order the usual",
+      mandate: { action: "transaction" as const, useUsual: true },
       venueName: "Kebab El Sol",
     });
     expect(trustedDialed.brief.theUsual).toBe("1x Falafel wrap");
@@ -5146,6 +5220,7 @@ test("restaurant rehearsal hands over the quote privately without callbacks, cal
   const control = new FakePhoneLineControl();
   const chats: OwnerChatDeliveryInput[] = [];
   const orchestrator = createOrchestrator({
+    judgeErrand: async () => ({ verdict: "answered", evidence: 1 }),
     getPhoneLineSettings: () => makeSettings(),
     phoneLineControl: control,
     deliverOwnerChat: async (input) => {
@@ -5157,6 +5232,7 @@ test("restaurant rehearsal hands over the quote privately without callbacks, cal
     "origin",
     {
       goal: rehearsalGoal,
+      mandate: { action: "information", partySize: 2, requested: ["price", "notice"] },
       venueName: "La Barraca del Puerto (simulación)",
       phoneNumber: KEBAB_NUMBER,
       targetLanguage: "es-ES",
@@ -5167,7 +5243,7 @@ test("restaurant rehearsal hands over the quote privately without callbacks, cal
     { rehearsal: { onDispatch() {} } },
   );
   if (dialed.status !== "dialing") throw Error(dialed.status);
-  expect(dialed.brief.renderedPrompt).toContain("consulta de precio");
+  expect(dialed.brief.renderedPrompt).toContain("Solo información");
   expect(dialed.brief.renderedPrompt).not.toContain("escalate_to_owner");
   const sessionId = "outbound-simulation";
   const active = orchestrator.claimPendingOutboundCall({
@@ -5229,6 +5305,10 @@ test("one private graph objective follows the errand across state changes and st
   });
   const control = new FakePhoneLineControl();
   const orchestrator = createOrchestrator({
+    judgeErrand: async ({ turns }) => ({
+      verdict: "answered",
+      evidence: turns.findLastIndex((t) => t.speaker === "venue"),
+    }),
     getPhoneLineSettings: () => makeSettings(),
     phoneLineControl: control,
     store,
@@ -5281,6 +5361,10 @@ test.each([true, false])(
     let generation = 3;
     const retained: number[] = [];
     const orch = createOrchestrator({
+      judgeErrand: async ({ turns }) => ({
+        verdict: "agreed",
+        evidence: turns.findLastIndex((t) => t.speaker === "venue"),
+      }),
       getPhoneLineSettings: () => makeSettings(),
       phoneLineControl: new FakePhoneLineControl(),
       readSessionThreadGeneration: () => generation,
@@ -5371,3 +5455,164 @@ test("review sees the live owner answer and is not billed again on delivery reco
   expect(replay?.ownerChatPosted).toBe(true);
   expect(checks).toBe(1);
 });
+
+test("linked calls inform the private operator without clearing a comparison or authorizing calendar writes", async () => {
+  const db = new Database(":memory:");
+  registerCleanup(() => db.close());
+  const plans = new SessionPlanStore(db);
+  const key = { voiceSessionId: "owner", threadGeneration: 2 };
+  plans.replacePlan({
+    ...key,
+    expectedRevision: 0,
+    updatedBy: "user",
+    items: [
+      {
+        id: "comparison",
+        text: "Compare the two offers",
+        status: "pending",
+        notes: "Private ceiling",
+      },
+    ],
+  });
+  const control = new FakePhoneLineControl();
+  const seen: unknown[] = [];
+  const orch = createOrchestrator({
+    sessionPlans: plans,
+    readSessionThreadGeneration: () => 2,
+    getPhoneLineSettings: () => makeSettings(),
+    phoneLineControl: control,
+    judgeErrand: async ({ privateObjective, prices }) => {
+      seen.push(privateObjective);
+      return { verdict: "answered", evidence: 0, objectiveResolved: false, price: prices?.at(-1) };
+    },
+  });
+  const owner = orch.bindOwnerTool({
+    sessionId: "owner",
+    isCurrent: () => true,
+    getPolicyContext: () => ({ trustTier: "owner" }),
+  });
+  const next = () =>
+    orch.executeOutboundErrand("owner", {
+      goal: "Check availability",
+      venueName: "Other",
+      phoneNumber: KEBAB_NUMBER,
+      mandate: { action: "information", dependsOn: ["comparison"] },
+    });
+  let writes = 0;
+  for (const [venueName, text] of [
+    ["First", "Son 30 euros."],
+    ["Second", "Son 32 euros. Perdón, son 28 euros."],
+  ] as const) {
+    expect((await next()).status).toBe("unavailable");
+    const res = await owner.invoke(
+      placeOutboundPhoneErrandToolName,
+      {
+        goal: "Ask the price",
+        venueName,
+        phoneNumber: KEBAB_NUMBER,
+        mandate: { action: "information", requested: ["price"], planItemId: "comparison" },
+      },
+      { toolCallId: venueName },
+    );
+    expect(res).toMatchObject({ data: { status: "dialing" } });
+    const active = orch.claimPendingOutboundCall({
+      phoneSessionId: venueName,
+      callDirection: "outbound",
+      dialedNumber: KEBAB_NUMBER,
+    });
+    expect(active?.brief.renderedPrompt).not.toContain("Private ceiling");
+    const calendar = orch.wrapPhoneCalendarBinding(venueName, {
+      tools: [],
+      invoke: async () => {
+        writes++;
+        return { kind: "denied", reason: "unexpected" };
+      },
+    });
+    const create = () => calendar.invoke("pa_calendar_create_event", {}, { toolCallId: "save" });
+    expect(await create()).toMatchObject({ kind: "denied" });
+    const result = await orch.handlePhoneCallEnded({
+      phoneSessionId: venueName,
+      events: [transcriptEvent("UserTurnFinal", text)],
+    });
+    expect(result?.outcome.classification).toBe("confirmed");
+    expect(await create()).toMatchObject({ kind: "denied" });
+  }
+  expect(writes).toBe(0);
+  expect(seen).toHaveLength(2);
+  expect(JSON.stringify(seen[1])).toContain("30 euros");
+  expect((await next()).status).toBe("unavailable");
+  const planner = createSessionPlanToolBinding({ ...key, store: plans });
+  const read = await planner.invoke("session_plan_read", {}, { toolCallId: "read" });
+  expect(JSON.stringify(read)).toContain("28 euros");
+  expect(JSON.stringify(read)).not.toContain("32 euros");
+  const revision = plans.getPlan("owner", 2).revision;
+  await planner.invoke(
+    "session_plan_update",
+    {
+      expectedRevision: revision,
+      ops: [
+        {
+          op: "update",
+          id: "comparison",
+          status: "done",
+          notes: "Second offer is lower. No booking.",
+        },
+      ],
+    },
+    { toolCallId: "compare" },
+  );
+  expect((await next()).status).toBe("dialing");
+  expect(control.placeCalls).toHaveLength(3);
+});
+
+test.each([false, true])(
+  "review completes the exact objective unless edited during the call (edit %s)",
+  async (edit) => {
+    const db = new Database(":memory:");
+    registerCleanup(() => db.close());
+    const plans = new SessionPlanStore(db);
+    const key = { voiceSessionId: "owner", threadGeneration: 2 };
+    plans.replacePlan({
+      ...key,
+      expectedRevision: 0,
+      updatedBy: "user",
+      items: [{ id: "available", text: "Check availability", status: "pending" }],
+    });
+    const current = () => plans.getPlan("owner", 2);
+    const orch = createOrchestrator({
+      sessionPlans: plans,
+      readSessionThreadGeneration: () => 2,
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: new FakePhoneLineControl(),
+      judgeErrand: async ({ privateObjective }) => {
+        expect(privateObjective?.objective).toBe("Check availability");
+        if (edit)
+          plans.patchItem({
+            ...key,
+            expectedRevision: current().revision,
+            itemId: "available",
+            patch: { text: "Check a different time" },
+            updatedBy: "user",
+          });
+        return { verdict: "answered", evidence: 0, objectiveResolved: true };
+      },
+    });
+    await executeDialing(orch, "owner", {
+      goal: "Check availability",
+      venueName: "First",
+      phoneNumber: KEBAB_NUMBER,
+      mandate: { action: "information", planItemId: "available" },
+    });
+    orch.claimPendingOutboundCall({
+      phoneSessionId: "immediate",
+      callDirection: "outbound",
+      dialedNumber: KEBAB_NUMBER,
+    });
+    const result = await orch.handlePhoneCallEnded({
+      phoneSessionId: "immediate",
+      events: [transcriptEvent("UserTurnFinal", "Sí, nos queda una mesa.")],
+    });
+    expect(result?.outcome.classification).toBe("confirmed");
+    expect(current().items[0]?.status).toBe(edit ? "pending" : "done");
+  },
+);

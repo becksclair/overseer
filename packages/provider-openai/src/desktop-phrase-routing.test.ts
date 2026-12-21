@@ -36,10 +36,14 @@ async function call(options: Partial<LiveGatewayOptions> = {}) {
     allowed: true,
     activeTask: undefined as string | undefined,
     intent: "desktop" as TurnIntent | Promise<TurnIntent>,
+    /** The simple command the judge names for the next turns, if any. */
+    phrase: { kind: "scroll", direction: "down", amount: "step" } as DesktopPhrase | undefined,
   };
   const actions: VisualQuestion[] = [];
   const asked: DesktopPhrase[] = [];
   const judged: string[] = [];
+  const offered: boolean[] = [];
+  const context: (string | undefined)[] = [];
   const work: FunctionCall[] = [];
   const routes: DesktopRouteReason[] = [];
   const gateway = new OpenAiLiveGateway({
@@ -70,9 +74,14 @@ async function call(options: Partial<LiveGatewayOptions> = {}) {
       asked.push(phrase);
       return state.allowed;
     },
-    classify: async ({ dialogue }) => {
+    // Stands in for the judge: the test says what it would decide and name for these words.
+    classify: async ({ dialogue, desktopPhrases, onDesktopPhrase, assistantAsked }) => {
       judged.push(dialogue.at(-1)!.text);
-      return state.intent;
+      offered.push(!!desktopPhrases);
+      context.push(assistantAsked);
+      const intent = await state.intent;
+      if (desktopPhrases && state.phrase) onDesktopPhrase?.(state.phrase);
+      return intent;
     },
     ...options,
   });
@@ -95,6 +104,8 @@ async function call(options: Partial<LiveGatewayOptions> = {}) {
     actions,
     asked,
     judged,
+    offered,
+    context,
     work,
     routes,
     sent,
@@ -107,26 +118,50 @@ async function call(options: Partial<LiveGatewayOptions> = {}) {
 
 const down = { kind: "scroll", direction: "down", amount: "step" } as const;
 
-test("a final phrase goes straight to the host, without a judge", async () => {
+test("a desktop verdict that names a simple command goes to the host as that command", async () => {
   const c = await call();
   c.hear("Scroll down.");
   await settle();
+  expect(c.judged).toEqual(["Scroll down."]);
+  expect(c.offered).toEqual([true]);
   expect(c.actions).toHaveLength(1);
   expect(c.actions[0]).toMatchObject({ phrase: down, question: "Scroll down.", desktopMode: "on" });
-  expect(c.judged).toEqual([]);
   expect(c.work).toEqual([]);
   expect(c.routes).toEqual(["instant"]);
 });
 
-test("nothing is matched until the caller has finished speaking", async () => {
+test("a desktop verdict without a named command goes to the Brain", async () => {
   const c = await call();
+  c.state.phrase = undefined;
+  c.hear("Scroll down until you find the invoice.");
+  await settle();
+  expect(c.asked).toEqual([]);
+  expect(c.actions).toHaveLength(1);
+  expect(c.actions[0]).not.toHaveProperty("phrase");
+  expect(c.routes).toEqual(["action"]);
+});
+
+test.each(["none", "visual", "unsure"] as const)(
+  "a named command never acts without a desktop verdict (%s)",
+  async (intent) => {
+    const c = await call();
+    c.state.intent = intent;
+    c.hear("Scroll down.");
+    await settle();
+    expect(c.asked).toEqual([]);
+    expect(c.actions.some((action) => action.phrase)).toBeFalse();
+  },
+);
+
+test("nothing is judged until the caller has finished speaking", async () => {
+  const c = await call();
+  c.state.phrase = undefined;
   c.gateway.desktopSpeechStarted(ids);
   c.hear("Scroll down");
   await settle();
-  expect(c.asked).toEqual([]);
+  expect(c.judged).toEqual([]);
   expect(c.actions).toEqual([]);
 
-  // The rest of the sentence makes it a different request.
   c.hear(" and open the second one");
   c.gateway.desktopSpeechEnded(ids);
   await settle();
@@ -155,7 +190,7 @@ test("the assistant's own words are never a phrase", async () => {
   expect(c.actions).toEqual([]);
 });
 
-test("without the setting, or when the host declines, the judge decides as before", async () => {
+test("without the setting, or when the host declines, the request goes to the Brain", async () => {
   for (const c of [await call({ allowDesktopPhrase: undefined }), await call()]) {
     c.state.allowed = false;
     c.hear("Scroll down.", {});
@@ -176,6 +211,7 @@ test.each(["read", undefined] as const)(
     await settle();
     expect(c.asked).toEqual([]);
     expect(c.actions).toEqual([]);
+    expect(c.offered.every((offered) => !offered)).toBeTrue();
     if (mode) expect(c.routes).toEqual(["disabled"]);
   },
 );
@@ -205,7 +241,7 @@ test.each([
 
   expect(c.actions).toHaveLength(1);
   expect(c.actions[0]).toMatchObject({ phrase: down });
-  expect(c.judged).toEqual([]);
+  expect(c.judged).toEqual(["Scroll down."]);
   expect(c.work).toEqual([]);
   // Each handoff is closed exactly once, so Live does not wait on it.
   for (const id of ["id", "other"])
@@ -222,7 +258,7 @@ test("a handoff that arrives as the turn ends joins the same action", async () =
     setTimeout(() => c.delegate("edge"), late);
     await settle();
     expect(c.actions).toHaveLength(1);
-    expect(c.judged).toEqual([]);
+    expect(c.judged).toEqual(["Scroll down."]);
     expect(c.work).toEqual([]);
   }
 });
@@ -236,7 +272,7 @@ test("turning Computer Use off cannot turn a late handoff into ordinary work", a
   c.delegate("late");
   await settle();
   expect(c.actions).toHaveLength(1);
-  expect(c.judged).toEqual([]);
+  expect(c.judged).toEqual(["Scroll down."]);
   expect(c.work).toEqual([]);
 });
 
@@ -251,13 +287,16 @@ test("a replayed transcript event is not a second request", async () => {
 
 test("a phrase during a running Mac task is left to the correction path", async () => {
   const c = await call();
+  c.state.phrase = undefined;
   c.hear("Open the report.");
   await settle();
   expect(c.actions).toHaveLength(1);
   c.state.intent = "desktop_followup";
+  c.state.phrase = down;
   c.hear("Scroll down.");
   await settle();
   expect(c.asked).toEqual([]);
+  expect(c.offered).toEqual([true, false]);
   expect(c.judged).toEqual(["Open the report.", "Scroll down."]);
   expect(c.actions).toHaveLength(2);
   expect(c.actions[1]).not.toHaveProperty("phrase");
@@ -271,7 +310,8 @@ test("a phrase while a phrase is still running is left to the correction path to
   c.hear("Scroll up.");
   await settle();
   expect(c.asked).toEqual([down]);
-  expect(c.judged).toEqual(["Scroll up."]);
+  expect(c.judged).toEqual(["Scroll down.", "Scroll up."]);
+  expect(c.offered).toEqual([true, false]);
 });
 
 test("a phrase during other operator work is left to the existing judge", async () => {
@@ -281,7 +321,7 @@ test("a phrase during other operator work is left to the existing judge", async 
   c.hear("Scroll down.");
   await settle();
   expect(c.asked).toEqual([]);
-  expect(c.judged).toEqual(["Scroll down."]);
+  expect(c.offered).toEqual([false]);
   expect(c.work.map(({ name }) => name)).toEqual(["steer_operator"]);
 });
 
@@ -292,21 +332,24 @@ test("a phrase cannot answer an open offer to hold other work", async () => {
   c.hear("Scroll down.");
   await settle();
   expect(c.asked).toEqual([]);
-  expect(c.judged).toEqual(["Scroll down."]);
+  expect(c.offered).toEqual([false]);
 });
 
 test("again needs a phrase as the caller's previous turn", async () => {
   const again: DesktopPhrase = { kind: "again" };
   const c = await call();
+  c.state.phrase = again;
   c.hear("Again.");
   await settle();
   expect(c.asked).toEqual([]);
-  expect(c.judged).toEqual(["Again."]);
+  expect(c.actions.at(-1)).not.toHaveProperty("phrase");
   c.finish();
 
+  c.state.phrase = down;
   c.hear("Scroll down.");
   await settle();
   c.finish();
+  c.state.phrase = again;
   for (const _ of [1, 2]) {
     c.hear("Again.");
     await settle();
@@ -319,38 +362,24 @@ test("again needs a phrase as the caller's previous turn", async () => {
   c.hear("That's a nice photo.");
   await settle();
   const asked = c.asked.length;
+  c.state.intent = "desktop";
   c.hear("Again.");
   await settle();
   expect(c.asked).toHaveLength(asked);
   expect(c.judged.at(-1)).toBe("Again.");
 });
 
-test.each(["spoken", "screen answer", "still open"])(
-  "a phrase can be the answer to her question, so the judge decides (%s)",
-  async (kind) => {
-    const c = await call();
-    if (kind === "screen answer") {
-      c.hear("Scroll down.");
-      await settle();
-      c.finish();
-      c.emit({ type: "session.output_transcript.delta", delta: "Should the fox go " });
-    }
-    const asked = c.asked.length;
-    c.emit({ type: "session.output_transcript.delta", delta: "back or forward?" });
-    if (kind !== "still open") await settle();
-    c.hear("Go back.");
-    await settle();
-    expect(c.asked).toHaveLength(asked);
-    expect(c.judged).toEqual(["Go back."]);
-    c.finish();
-
-    c.emit({ type: "session.output_transcript.delta", delta: "Back it goes." });
-    await settle();
-    c.hear("Scroll down.");
-    await settle();
-    expect(c.asked).toHaveLength(asked + 1);
-  },
-);
+test("the judge hears what the assistant just asked before it names a command", async () => {
+  const c = await call();
+  c.state.phrase = undefined;
+  c.emit({ type: "session.output_transcript.delta", delta: "Should the fox go back or forward?" });
+  await settle();
+  c.hear("Go back.");
+  await settle();
+  expect(c.offered).toEqual([true]);
+  expect(c.context).toEqual(["Should the fox go back or forward?"]);
+  expect(c.asked).toEqual([]);
+});
 
 test("a phrase cannot act after the grant was withdrawn and given back", async () => {
   const c = await call();

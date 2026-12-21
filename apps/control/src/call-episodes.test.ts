@@ -11,7 +11,7 @@ import {
 } from "./call-episodes.ts";
 
 describe("call episode summaries", () => {
-  test("builds deterministic baseline, extracts open loops, and ignores redacted or phone-fenced turns", () => {
+  test("builds deterministic baseline, keeps open tasks as loops, and ignores redacted or phone-fenced turns", () => {
     const episode = buildDeterministicCallEpisode({
       voiceSessionId: "sess-1",
       providerSessionId: "live-1",
@@ -35,6 +35,7 @@ describe("call episode summaries", () => {
           title: "Inspect auth middleware",
           summary: "Found duplicate retry path",
         },
+        { status: "waiting_for_approval", title: "Remove the legacy retry shim" },
       ],
     });
 
@@ -42,8 +43,10 @@ describe("call episode summaries", () => {
     expect(episode!.summary).toContain("auth middleware fallback");
     expect(episode!.summary).not.toContain(REDACTED_PASSPHRASE_MARKER);
     expect(episode!.summary).toContain("Found duplicate retry path");
-    expect(episode!.openLoops[0]).toContain("delete the legacy retry shim");
-    expect(episode!.topics).toContain("auth");
+    // Spoken commitments and topics are judgments left to the Brain refiner; the baseline keeps
+    // only open task state.
+    expect(episode!.openLoops).toEqual(["Remove the legacy retry shim (waiting for approval)"]);
+    expect(episode!.topics).toEqual([]);
     expect(episode!.turnCount).toBe(4);
     expect(episode!.source).toBe("deterministic");
   });
@@ -201,7 +204,7 @@ describe("call episode summaries", () => {
     expect(broken).toBeUndefined();
   });
 
-  test("localizes deterministic summaries, Spanish open loops, accented topics, and Marta synthesis prompt for es-ES", async () => {
+  test("localizes deterministic summaries and the Marta synthesis prompt for es-ES", async () => {
     const esEpisode = buildDeterministicCallEpisode({
       voiceSessionId: "s-es",
       providerSessionId: "live-es-1",
@@ -221,12 +224,14 @@ describe("call episode summaries", () => {
           text: "Vale, lo retomamos mañana con café en mano.",
         },
       ],
+      tasks: [{ status: "waiting_for_question", title: "Borrar el retry shim" }],
     });
     expect(esEpisode).toBeDefined();
     expect(esEpisode!.summary).toContain("Bex comentó:");
     expect(esEpisode!.summary).toContain("Marta respondió:");
-    expect(esEpisode!.openLoops[0]).toContain("Mañana tenemos que decidir");
-    expect(esEpisode!.topics).toContain("integración");
+    expect(esEpisode!.summary).toContain("Mañana tenemos que decidir");
+    expect(esEpisode!.openLoops).toEqual(["Borrar el retry shim (esperando respuesta)"]);
+    expect(esEpisode!.topics).toEqual([]);
 
     const lines = formatEpisodesForBriefing(
       [esEpisode!],

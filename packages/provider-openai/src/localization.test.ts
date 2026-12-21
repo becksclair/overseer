@@ -1,9 +1,7 @@
 import { expect, test } from "bun:test";
-import { OpenAiLiveGateway, type LiveTurn, type Register } from "./index.ts";
-import { analysisModePhrase, isAnalysisExitPrefix } from "./analysis-phrases.ts";
-import { desktopPhrase, type DesktopPhrase } from "./desktop-phrases.ts";
+import { OpenAiLiveGateway, type LiveTurn, type Register, type TurnIntent } from "./index.ts";
+import type { TurnIntentRequest } from "./intent.ts";
 import { openAiPrompts } from "./prompts/index.ts";
-import { isOfferBackchannel } from "./intent.ts";
 import {
   ANALYSIS_MODE_ENTER_COMMENTARY,
   analysisVoicePrompts,
@@ -36,6 +34,7 @@ type GatewayOptions = {
   activeTask?: string;
   onAnalysisQuestion?: (question: { text: string }) => Promise<string | undefined>;
   judgeRegister?: () => Promise<{ register: Register; confidence: number }>;
+  intent?: TurnIntent | ((request: TurnIntentRequest) => TurnIntent);
 };
 
 function harness(options: GatewayOptions = {}) {
@@ -54,7 +53,6 @@ function harness(options: GatewayOptions = {}) {
       userTurnGapMs: 20,
       delegatedTurnGapMs: 10,
       assistantTurnGapMs: 20,
-      analysisPhraseGapMs: 20,
       analysisQuestionGapMs: 20,
       missedDelegationMs: 1_000,
       orphanDelegationMs: 1_000,
@@ -83,7 +81,8 @@ function harness(options: GatewayOptions = {}) {
     onTurn: (turn) => turns.push(turn),
     classify: async (request) => {
       classified.push(request);
-      return "none";
+      const { intent = "none" } = options;
+      return typeof intent === "function" ? intent(request) : intent;
     },
     ...(options.activeTask ? { activeTask: () => options.activeTask } : {}),
     ...(options.judgeRegister ? { judgeRegister: options.judgeRegister } : {}),
@@ -212,7 +211,13 @@ test("es-ES call startup uses Spanish greeting, context snapshot header and regi
 
 test("es-ES Analysis Mode commentary, readout and exit prompts follow the call locale", async () => {
   const asked: string[] = [];
+  // The judge's verdicts for this conversation.
+  const verdicts: Record<string, TurnIntent> = {
+    "Marta, entra en modo análisis": "analysis",
+    "Marta, sal del modo análisis y olvida esto.": "analysis_forget",
+  };
   const h = harness({
+    intent: ({ dialogue }) => verdicts[dialogue.at(-1)!.text] ?? "none",
     onAnalysisQuestion: async ({ text }) => {
       asked.push(text);
       return "Hay dos tareas activas.";
@@ -260,73 +265,43 @@ test("es-ES Analysis Mode commentary, readout and exit prompts follow the call l
     expect(h.appends("instructions").map((frame) => frame.content)).toContainEqual(
       expect.stringContaining("Guía de tono, sustituyendo cualquier guía de tono anterior:"),
     );
+    // Spanish requests reach the judge as spoken, with what Analysis Mode allows at that moment.
+    const judged = (h.classified as TurnIntentRequest[]).map(({ analysis, dialogue }) => [
+      analysis,
+      dialogue.at(-1)!.text,
+    ]);
+    expect(judged).toContainEqual(["available", "Marta, entra en modo análisis"]);
+    expect(judged).toContainEqual(["active", "¿Cuántas tareas hay?"]);
+    expect(judged).toContainEqual(["active", "Marta, sal del modo análisis y olvida esto."]);
   } finally {
     h.gateway.closeAll();
   }
 });
 
-test("es-ES spoken hangup requests are intercepted before routing in normal and Analysis Mode", async () => {
-  for (const mode of ["normal", "analysis"] as const) {
-    const asked: string[] = [];
-    const h = harness({
-      onAnalysisQuestion: async ({ text }) => {
-        asked.push(text);
-        return "No debería responder.";
-      },
-    });
-    try {
-      await h.create({ voiceSessionId: "voice-es", assistantName: "Marta", language: "es-ES" });
-      if (mode === "analysis") {
-        h.say("Marta, entra en modo análisis");
-        await waitFor(() =>
-          h
-            .appends("commentary")
-            .some((frame) => String(frame.content).includes("Modo análisis activo.")),
-        );
-      }
-      for (const [index, phrase] of ["Marta, cuelga la llamada.", "Vale, cuelga."].entries()) {
-        const id = `item_hangup_${mode}_${index}`;
-        const sentFrom = h.sent.length;
-        const turnCount = h.turns.length;
-        const classifyCount = h.classified.length;
-        h.say(phrase);
-        h.delegate(id);
-        await waitFor(() =>
-          h
-            .appends("thinking")
-            .some(
-              (frame) =>
-                frame.delegation_id === id &&
-                String(frame.content).includes("Quien llama está terminando esta llamada"),
-            ),
-        );
-        const frames = h.sent.slice(sentFrom);
-        expect(
-          frames.some(
-            (frame) =>
-              frame.type === "session.thinking.append" &&
-              frame.delegation_id === id &&
-              String(frame.content).includes("Quien llama está terminando esta llamada"),
-          ),
-        ).toBe(true);
-        expect(
-          frames.some((frame) =>
-            String(frame.content ?? "").includes("The caller is ending this call"),
-          ),
-        ).toBe(false);
-        expect(frames.some((frame) => frame.type === "session.commentary.append")).toBe(false);
-        expect(asked).toEqual([]);
-        expect(h.classified).toHaveLength(classifyCount);
-        expect(h.turns).toHaveLength(turnCount + 1);
-        expect(h.turns.at(-1)).toMatchObject({
-          role: "user",
-          text: phrase,
-          ...(mode === "analysis" ? { analysis: true } : {}),
-        });
-      }
-    } finally {
-      h.gateway.closeAll();
-    }
+test("an es-ES hangup verdict ends the call with the Spanish ending note", async () => {
+  const h = harness({ intent: "hangup" });
+  try {
+    await h.create({ voiceSessionId: "voice-es", assistantName: "Marta", language: "es-ES" });
+    const id = "item_hangup";
+    h.say("Bueno, me voy a dormir. Hasta mañana, Marta.");
+    h.delegate(id);
+    await waitFor(() =>
+      h
+        .appends("thinking")
+        .some(
+          (frame) =>
+            frame.delegation_id === id &&
+            String(frame.content).includes("Quien llama está terminando esta llamada"),
+        ),
+    );
+    expect(h.classified).toHaveLength(1);
+    expect(
+      h.sent.some((frame) =>
+        String(frame.content ?? "").includes("The caller is ending this call"),
+      ),
+    ).toBe(false);
+  } finally {
+    h.gateway.closeAll();
   }
 });
 
@@ -351,121 +326,7 @@ test("es-ES compaction re-seed prompt uses Spanish state lines", async () => {
   }
 });
 
-const enter = { kind: "enter" as const };
-const exit = { kind: "exit" as const, forget: false };
-const exitAndForget = { kind: "exit" as const, forget: true };
-
-test("Spanish Analysis Mode phrases are accent-folded and support oye/eh, affirmatives and por favor", () => {
-  for (const text of [
-    "Marta, entra en modo análisis",
-    "marta entrar en modo analisis",
-    "Oye Marta, activa el modo análisis",
-    "Eh, Marta, modo análisis",
-    "Marta, activar el modo análisis, por favor",
-    "Sí. Marta, congela todas las funciones motoras",
-    "Vale! Marta, congela todas tus funciones motoras",
-    "Oye, Marta... activa el modo análisis por favor.",
-  ])
-    expect(analysisModePhrase(text, "Marta")).toEqual(enter);
-
-  for (const text of [
-    "Marta, sal del modo análisis",
-    "Marta, salir del modo análisis, por favor",
-    "Marta, desactiva el modo análisis",
-  ])
-    expect(analysisModePhrase(text, "Marta")).toEqual(exit);
-
-  for (const text of [
-    "Marta, sal del modo análisis y olvida esto",
-    "Marta, sal del modo análisis olvida esto",
-    "Marta, desactiva el modo análisis y olvida esto",
-    "Sí. Marta, sal del modo análisis y olvida esto, por favor.",
-  ])
-    expect(analysisModePhrase(text, "Marta")).toEqual(exitAndForget);
-
-  expect(analysisModePhrase("congela todas las funciones motoras", "Marta")).toBeUndefined();
-  expect(analysisModePhrase("Marta, me gusta el modo análisis", "Marta")).toBeUndefined();
-  expect(analysisModePhrase("Marta, no entres en modo análisis", "Marta")).toBeUndefined();
-  expect(analysisModePhrase("Marta, congela todas tus funciones motoras", "Nova")).toBeUndefined();
-});
-
-test("isAnalysisExitPrefix keeps the full pause window for Spanish in-progress exits", () => {
-  for (const text of [
-    "Marta, sal",
-    "Marta, sal del modo análisis",
-    "Marta, sal del modo análisis y",
-    "Marta, sal del modo análisis y olvida",
-    "Marta, desactiva el modo análisis y",
-    "Oye Marta, salir del modo análisis y",
-    "Sí. Marta, sal del modo análisis y",
-  ])
-    expect(isAnalysisExitPrefix(text, "Marta")).toBe(true);
-  expect(isAnalysisExitPrefix("Marta, sal del modo análisis y olvida esto", "Marta")).toBe(false);
-  expect(isAnalysisExitPrefix("Marta, ¿por qué ha fallado?", "Marta")).toBe(false);
-});
-
-const desktopKey = (
-  command: Extract<DesktopPhrase, { kind: "key" }>["command"],
-): DesktopPhrase => ({
-  kind: "key",
-  command,
-});
-const desktopScroll = (
-  direction: "up" | "down",
-  amount: "step" | "half" | "page",
-): DesktopPhrase => ({
-  kind: "scroll",
-  direction,
-  amount,
-});
-
-test("Spanish Desktop instant commands match alongside English", () => {
-  const key = desktopKey;
-  const scroll = desktopScroll;
-  const accepted: [string, DesktopPhrase][] = [
-    ["Marta, siguiente pestaña", key("next_tab")],
-    ["pestaña anterior", key("previous_tab")],
-    ["atrás", key("back")],
-    ["vuelve atrás", key("back")],
-    ["adelante", key("forward")],
-    ["avanza", key("forward")],
-    ["recarga", key("reload")],
-    ["recarga la página", key("reload")],
-    ["otra vez", { kind: "again" }],
-    ["baja", scroll("down", "step")],
-    ["Marta, baja una página, por favor", scroll("down", "page")],
-    ["Marta, baja media página, por favor", scroll("down", "half")],
-    ["desplaza abajo", scroll("down", "step")],
-    ["desplaza abajo una página", scroll("down", "page")],
-    ["desplaza abajo media página", scroll("down", "half")],
-    ["sube", scroll("up", "step")],
-    ["sube una página", scroll("up", "page")],
-    ["sube media página", scroll("up", "half")],
-    ["desplaza arriba", scroll("up", "step")],
-    ["desplaza arriba una página", scroll("up", "page")],
-    ["desplaza arriba media página", scroll("up", "half")],
-    ["Marta, por favor, siguiente pestaña.", key("next_tab")],
-    ["Baja media página, por favor.", scroll("down", "half")],
-    ["por favor, baja", scroll("down", "step")],
-    ["baja, por favor", scroll("down", "step")],
-  ];
-  for (const [text, phrase] of accepted) expect(desktopPhrase(text, "Marta")).toEqual(phrase);
-  for (const text of [
-    "baja un poco",
-    "baja dos páginas",
-    "siguiente pestaña ahora",
-    "abre la siguiente pestaña",
-    "Marta, baja media página, gracias",
-    "por atrás",
-    "por adelante",
-    "baja por",
-    "favor sube",
-  ])
-    expect(desktopPhrase(text, "Marta")).toBeUndefined();
-});
-
-test("Spanish backchannels are offer backchannels and prompt exports keep English aliases", () => {
-  for (const text of ["ajá", "Ajá.", "aja", "¡ajá!"]) expect(isOfferBackchannel(text)).toBe(true);
+test("Spanish prompt exports keep English aliases", () => {
   expect(analysisVoicePrompts("es-ES").enterCommentary).toContain(
     "Di solo «Modo análisis activo. Por privacidad, la llamada terminará al salir.»",
   );

@@ -53,7 +53,6 @@ import {
   sessionPlanSuccessResultSchema,
   operatorReasoningChoice,
   settingsCapabilitiesSchema,
-  SpokenFarewell,
   withOperatorOption,
   voiceCallEndedControlMessageSchema,
   clearVoiceNativeState,
@@ -708,7 +707,6 @@ let lifecycleTask = Promise.resolve();
 let controlCommandTask: Promise<unknown> = Promise.resolve();
 let liveSpeaking: LiveSpeakingState | undefined;
 let liveContext: LiveContextMeter | undefined;
-let farewell: SpokenFarewell | undefined;
 let pendingVoiceEndTimer: number | undefined;
 let voiceNativeState = emptyVoiceNativeState();
 let voiceNativeSpeechEpoch = 0;
@@ -3491,7 +3489,7 @@ window.overseer.control.onMessage((raw) => {
       if (parsed.waitForPlayback && voiceProvider === "gemini") {
         scheduleGeminiVoiceEnd(callGeneration, endedEvent);
       } else {
-        void queueSessionStop(callGeneration, undefined, endedEvent);
+        void queueSessionStop(callGeneration, endedEvent);
       }
     } else if (message.type === "event")
       handleControlEvent(message.event as EventEnvelope, message.replay === true);
@@ -3576,44 +3574,35 @@ window.overseer.gemini.onEvent((raw) => {
       text?: string;
       reason?: string;
       serverComplete?: boolean;
-      hangupInput?: string;
     };
     if (event.type === "ready") {
       geminiReplyInProgress = false;
-      watchForFarewell(() => geminiReplyInProgress || geminiSources.size > 0);
       setVoiceStatus("Voice connected");
       setActivity("listening");
     } else if (event.type === "reconnecting") {
-      closeFarewell();
       setVoiceStatus("Voice reconnecting…");
     } else if (event.type === "audio" && event.data && event.mimeType) {
       playGeminiAudio(event.mimeType, event.data);
     } else if (event.type === "input-transcript" && event.text) {
-      farewell?.hear("user", event.text);
+      // The turn that ended the call has settled, so these words are a change of mind.
+      clearPendingVoiceEnd();
       entry("user", event.text);
     } else if (event.type === "output-transcript" && event.text) {
       if (/[\p{L}\p{N}]/u.test(event.text)) geminiReplyInProgress = !event.serverComplete;
-      farewell?.hear("assistant", event.text);
       entry("assistant", event.text);
-    } else if (event.type === "output-resumed") {
-      farewell?.resumeOutput();
     } else if (event.type === "output-complete" || event.type === "turn-complete") {
-      if (event.type === "turn-complete") farewell?.completeTurn(event.hangupInput);
-      else farewell?.completeOutput();
       geminiReplyInProgress = false;
       if (geminiSources.size === 0) setActivity("listening");
     } else if (event.type === "interrupted") {
       geminiReplyInProgress = false;
-      farewell?.reset();
+      clearPendingVoiceEnd();
       stopGeminiPlayback();
       setActivity("listening");
     } else if (event.type === "closed") {
-      closeFarewell();
       showError(new Error(event.reason ?? "Gemini voice disconnected"));
       queueSessionStop();
     }
   } catch (error) {
-    closeFarewell();
     showError(error instanceof Error ? error : new Error("Received an invalid Gemini host event"));
     queueSessionStop();
   }
@@ -3640,13 +3629,6 @@ function handleRealtime(raw: string) {
     setActivity("listening");
     drainPendingDesktopOutcomeCommentary();
   }
-  if (event.type === "session.input_audio.speech_started") farewell?.speechStarted();
-  if (typeof event.delta === "string" && !analysisMode.getState().active) {
-    if (event.type === "session.input_transcript.delta")
-      farewell?.hear("user", event.delta, event.start_ms);
-    if (event.type === "session.output_transcript.delta")
-      farewell?.hear("assistant", event.delta, event.end_ms);
-  }
   liveSpeaking?.handle(event);
   analysisAudioGate.handleRealtimeEvent(event);
   const compaction = liveContext?.observe(event);
@@ -3656,7 +3638,6 @@ function handleRealtime(raw: string) {
       text: `Context compacted ${percent(compaction.before)} → ${percent(compaction.after)}`,
     });
   }
-  if (event.type === "session.closed") closeFarewell();
   if (event.type === "error") {
     const liveError = event.error as { message?: unknown } | undefined;
     entry(
@@ -3669,8 +3650,8 @@ function handleRealtime(raw: string) {
 }
 
 function interruptSpeech() {
-  farewell?.reset();
   if (voiceProvider === "gemini") {
+    clearPendingVoiceEnd();
     stopGeminiPlayback();
     setActivity("listening");
     return;
@@ -3969,7 +3950,7 @@ async function openMicrophone(
   if (!access.granted) throw new Error(access.reason);
   if (access.synthetic) {
     // Scripted runs speak through this instead of a device (see scripts/voice-selftest.ts).
-    syntheticMicrophone = createSyntheticMicrophone(() => farewell?.confirmed === true);
+    syntheticMicrophone = createSyntheticMicrophone(() => pendingVoiceEndTimer !== undefined);
     (window as Window & { overseerSyntheticMic?: SyntheticMicrophone }).overseerSyntheticMic =
       syntheticMicrophone;
     return syntheticMicrophone.stream;
@@ -4107,7 +4088,6 @@ function handleDesktopPeerDisconnected() {
   activeSwapGeneration = 0;
   liveVideoStats.stop();
   void liveVideo.reset();
-  closeFarewell();
   analysisAudioGate.reset();
   lastAnalysisToneActive = false;
   interruptButton.disabled = true;
@@ -4339,8 +4319,6 @@ const analysisSwapQueue = createAnalysisModeSwapQueue({
         eventChannel = nextEvents;
         liveContext = new LiveContextMeter();
         installLiveSpeaking(nextEvents.channel);
-        if (ctx.mode === "enter") closeFarewell();
-        else watchForFarewell(() => playbackIsAudible?.() ?? true);
         await nextPeer.setRemoteDescription({
           type: "answer",
           sdp: call.answerSdp,
@@ -4560,7 +4538,6 @@ async function startMedia(
       peer = warm.peer;
       eventChannel = warm.events;
       playbackIsAudible = undefined;
-      watchForFarewell(() => playbackIsAudible?.() ?? true);
       liveContext = new LiveContextMeter();
       installLiveSpeaking(warm.events.channel);
       const attachedBufferedTrack = activation.bufferedTrackEvent
@@ -4613,7 +4590,6 @@ async function startMedia(
   peer = currentPeer;
   eventChannel = currentEvents;
   playbackIsAudible = undefined;
-  watchForFarewell(() => playbackIsAudible?.() ?? true);
   liveContext = new LiveContextMeter();
   installLiveSpeaking(currentEvents.channel);
   bindOpenAiPeerHandlers(currentPeer, currentEvents);
@@ -4677,7 +4653,6 @@ async function stopSession() {
   desktopSpeech = undefined;
   startButtonLabel.textContent = "Start voice";
   clearPendingVoiceEnd();
-  closeFarewell();
   liveSpeaking?.close();
   liveSpeaking = undefined;
   analysisAudioGate.reset();
@@ -4764,7 +4739,7 @@ function scheduleGeminiVoiceEnd(call: number, endedEvent: Record<string, unknown
     const now = Date.now();
     const busy = geminiReplyInProgress || geminiSources.size > 0;
     if (now - startedAt >= 8_000) {
-      void queueSessionStop(call, undefined, endedEvent);
+      void queueSessionStop(call, endedEvent);
       return;
     }
     if (busy) {
@@ -4775,7 +4750,7 @@ function scheduleGeminiVoiceEnd(call: number, endedEvent: Record<string, unknown
     }
     if (!sawBusy) {
       if (now - startedAt >= 2_500) {
-        void queueSessionStop(call, undefined, endedEvent);
+        void queueSessionStop(call, endedEvent);
         return;
       }
       pendingVoiceEndTimer = window.setTimeout(check, 100);
@@ -4783,7 +4758,7 @@ function scheduleGeminiVoiceEnd(call: number, endedEvent: Record<string, unknown
     }
     quietSince ??= now;
     if (now - quietSince >= 600) {
-      void queueSessionStop(call, undefined, endedEvent);
+      void queueSessionStop(call, endedEvent);
       return;
     }
     pendingVoiceEndTimer = window.setTimeout(check, 100);
@@ -4791,43 +4766,13 @@ function scheduleGeminiVoiceEnd(call: number, endedEvent: Record<string, unknown
   pendingVoiceEndTimer = window.setTimeout(check, 100);
 }
 
-function closeFarewell() {
-  farewell?.close();
-  farewell = undefined;
-}
-
-function watchForFarewell(isPlaybackActive: () => boolean) {
-  const call = callGeneration;
-  closeFarewell();
-  const detector: SpokenFarewell = new SpokenFarewell(
-    () => void queueSessionStop(call, detector),
-    isPlaybackActive,
-    {
-      locale: identity?.persona.language,
-      assistantName: assistantNameForPersona(identity?.persona.id, identity?.persona.displayName),
-    },
-  );
-  farewell = detector;
-}
-
-function queueSessionStop(
-  call = callGeneration,
-  completedFarewell?: SpokenFarewell,
-  endedEvent?: Record<string, unknown>,
-) {
+function queueSessionStop(call = callGeneration, endedEvent?: Record<string, unknown>) {
   // Interrupt capture now; serialized teardown can otherwise sit behind activation.
-  if (running && call === callGeneration && (!completedFarewell || completedFarewell === farewell))
-    callLifetime.abort();
+  if (running && call === callGeneration) callLifetime.abort();
   lifecycleTask = lifecycleTask
     .then(async () => {
-      if (
-        !running ||
-        call !== callGeneration ||
-        (completedFarewell && completedFarewell !== farewell)
-      )
-        return;
+      if (!running || call !== callGeneration) return;
       await stopSession();
-      if (completedFarewell) syntheticMicrophone?.record({ type: "overseer.farewell.ended" });
       if (endedEvent) syntheticMicrophone?.record(endedEvent);
     })
     .catch(showError);

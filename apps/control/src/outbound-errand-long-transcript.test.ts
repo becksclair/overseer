@@ -164,6 +164,11 @@ async function createLongCallFixture() {
   const ledger = new Ledger(dbPath);
   cleanups.push(() => ledger.close());
   const orchestrator = new OutboundErrandOrchestrator({
+    judgeErrand: async ({ turns, prices }) => ({
+      verdict: "agreed",
+      price: prices?.at(-1),
+      evidence: turns.findLastIndex((t) => t.speaker === "venue"),
+    }),
     store: ledger.phoneErrands,
     getPhoneLineSettings: () => makeSettings(),
     phoneLineControl: new FakePhoneLineControl(),

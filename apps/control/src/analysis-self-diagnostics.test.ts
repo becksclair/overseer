@@ -330,7 +330,6 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
       onFunctionCall: () => {},
       timing: {
         userTurnGapMs: 15,
-        analysisPhraseGapMs: 15,
         analysisQuestionGapMs: 15,
         assistantTurnGapMs: 15,
         reconnectMinMs: 10,
@@ -607,7 +606,6 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
       onFunctionCall: () => {},
       timing: {
         userTurnGapMs: 15,
-        analysisPhraseGapMs: 15,
         analysisQuestionGapMs: 15,
         assistantTurnGapMs: 15,
         reconnectMinMs: 10,
@@ -856,7 +854,6 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
       onFunctionCall: () => {},
       timing: {
         userTurnGapMs: 15,
-        analysisPhraseGapMs: 15,
         analysisQuestionGapMs: 15,
         assistantTurnGapMs: 25,
         reconnectMinMs: 10_000,

@@ -381,11 +381,21 @@ export async function readSkill(
 /** Every project skill's name, description and ownership, to find the closest match. */
 export async function listSkills(
   workspace: string,
-  { localOnly = false } = {},
+  options: { localOnly?: boolean } = {},
 ): Promise<SkillSummary[]> {
+  return (await listSkillContents(workspace, options)).map(
+    ({ content: _content, ...summary }) => summary,
+  );
+}
+
+/** As `listSkills`, with each listed file's content, for code that checks what a skill references. */
+export async function listSkillContents(
+  workspace: string,
+  { localOnly = false } = {},
+): Promise<(SkillSummary & { content: string })[]> {
   const skills = await inspectProjectSubdirectory(workspace, [".agents", "skills"]);
   if (skills.kind !== "ok") return [];
-  const found: SkillSummary[] = [];
+  const found: (SkillSummary & { content: string })[] = [];
   for (const name of (await readdir(skills.directory)).toSorted()) {
     if (!isValidSkillName(name)) continue;
     const directory = join(skills.directory, name);
@@ -414,6 +424,7 @@ export async function listSkills(
         !BUNDLED_SKILL_NAMES.has(name) &&
         fileStats.nlink === 1 &&
         isLearnedSkillContent(content, name),
+      content,
     });
   }
   return found;

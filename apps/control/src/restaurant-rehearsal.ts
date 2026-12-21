@@ -183,6 +183,7 @@ export class RestaurantRehearsal {
         {
           venueName: "La Barraca del Puerto (simulación)",
           goal: rehearsalGoal,
+          mandate: { action: "information", requested: ["price", "notice"], partySize: 2 },
           phoneNumber: destination,
           targetLanguage: "es-ES",
           targetDeviceRole: "outbound_companion",

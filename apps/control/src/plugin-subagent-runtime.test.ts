@@ -72,7 +72,7 @@ function startMockMcpServer() {
   };
 }
 
-test("PluginSubagentRuntime auto-loads single-skill plugins, warms MCP lazily via codemode, enforces safety-net skills, and logs plugin flight-recorder events", async () => {
+test("PluginSubagentRuntime auto-loads single-skill plugins, warms MCP lazily via codemode, requires a chosen skill before multi-skill tools, and logs plugin flight-recorder events", async () => {
   using mock = startMockMcpServer();
   const root = mkdtempSync(join(tmpdir(), "overseer-plugin-rt-"));
   const pluginsRoot = join(root, "plugins");
@@ -190,11 +190,23 @@ test("PluginSubagentRuntime auto-loads single-skill plugins, warms MCP lazily vi
       expect(runtime.loadedSkills()).toEqual(["tidal-connector/tidal-curator"]);
       expect(pool.activeConnectionCount()).toBe(0);
 
-      // Run codemode: lazily discover sky_bifrost API AND invoke now_playing in one script!
+      // A multi-skill plugin's tools wait until the Brain loads the skill it judges fits.
+      const unguided = (await runtime.binding.invoke(
+        "codemode",
+        { code: `return await tools.sky_bifrost.now_playing({ room: "bedroom" });` },
+        { toolCallId: "tc-0" },
+      )) as { kind: string; data: Record<string, unknown> };
+      expect(unguided.data.ok).toBe(false);
+      expect(JSON.stringify(unguided.data)).toContain("bex-tv (Primary TV control guide.)");
+      expect(JSON.stringify(unguided.data)).toContain("bex-tv-sleep (");
+      expect(runtime.loadedSkills()).not.toContain("sky-bifrost-mcp/bex-tv");
+
+      // Run codemode: load the chosen skill, lazily discover sky_bifrost API AND invoke now_playing in one script!
       const run1 = (await runtime.binding.invoke(
         "codemode",
         {
           code: `
+            await skill("bex-tv");
             const decls = await api("sky_bifrost");
             const playing = await tools.sky_bifrost.now_playing({ room: "bedroom" });
             store("lastTitle", playing.title);
@@ -211,8 +223,6 @@ test("PluginSubagentRuntime auto-loads single-skill plugins, warms MCP lazily vi
         hasDecl: true,
         playing: { room: "bedroom", title: "Dune" },
       });
-      // Safety net auto-loaded bex-tv skill on first MCP tool call in multi-skill plugin!
-      expect(Array.isArray(run1.data.autoLoadedSkills)).toBe(true);
       expect(runtime.loadedSkills()).toContain("sky-bifrost-mcp/bex-tv");
 
       // Persistent codeStore + inline skill() global + destructive approval denial

@@ -1,111 +1,80 @@
 import { expect, test } from "bun:test";
-import { desktopPhrase, type DesktopPhrase } from "./desktop-phrases.ts";
+import { DESKTOP_PHRASES, type DesktopPhrase } from "./desktop-phrases.ts";
+import { createDecisionsClassifier } from "./intent.ts";
 
-const scroll = (direction: "up" | "down", amount: "step" | "half" | "page"): DesktopPhrase => ({
-  kind: "scroll",
-  direction,
-  amount,
+const judge = (answers: unknown[]) => {
+  const bodies: Array<{ questions: Array<{ name: string; choices: Array<{ value: string }> }> }> =
+    [];
+  const fetcher = (async (_input: unknown, init?: RequestInit) => {
+    bodies.push(JSON.parse(String(init?.body)));
+    return Response.json({ answers });
+  }) as unknown as typeof fetch;
+  return { bodies, classify: createDecisionsClassifier({ apiKey: "dummy-key", fetch: fetcher }) };
+};
+
+const request = (onDesktopPhrase: (phrase: DesktopPhrase) => void) => ({
+  dialogue: [{ role: "user" as const, text: "Could you take it down a bit?" }],
+  desktopMode: "on" as const,
+  desktopPhrases: true,
+  onDesktopPhrase,
 });
-const key = (command: Extract<DesktopPhrase, { kind: "key" }>["command"]): DesktopPhrase => ({
-  kind: "key",
-  command,
-});
 
-/** Every accepted phrase. Adding one to the matcher has to add it here. */
-const accepted: [string, DesktopPhrase][] = [
-  ...(["up", "down"] as const).flatMap((direction): [string, DesktopPhrase][] => [
-    [`scroll ${direction}`, scroll(direction, "step")],
-    [`scroll ${direction} a page`, scroll(direction, "page")],
-    [`scroll ${direction} one page`, scroll(direction, "page")],
-    [`scroll ${direction} by a page`, scroll(direction, "page")],
-    [`scroll ${direction} by one page`, scroll(direction, "page")],
-    [`scroll ${direction} half a page`, scroll(direction, "half")],
-    [`scroll ${direction} by half a page`, scroll(direction, "half")],
-  ]),
-  ["next tab", key("next_tab")],
-  ["previous tab", key("previous_tab")],
-  ["back", key("back")],
-  ["go back", key("back")],
-  ["forward", key("forward")],
-  ["go forward", key("forward")],
-  ["reload", key("reload")],
-  ["reload the page", key("reload")],
-  ["again", { kind: "again" }],
-];
-
-test.each(accepted)("%j is accepted, however it is addressed", (text, phrase) => {
-  const spoken = text[0]!.toUpperCase() + text.slice(1);
-  for (const said of [
-    text,
-    text.toUpperCase(),
-    `  ${spoken}.  `,
-    `${spoken}!`,
-    `Kate, ${text}.`,
-    `Please ${text}.`,
-    `${spoken}, please.`,
-    `${spoken}, Kate.`,
-    `Kate, please ${text}.`,
-    `${spoken}, please, Kate!`,
-    `Kate… ${text} please`,
-    text.replaceAll(" ", "\n "),
-  ])
-    expect(desktopPhrase(said)).toEqual(phrase);
+test("the turn judge names a simple command in the same request as the intent", async () => {
+  const named: DesktopPhrase[] = [];
+  const { bodies, classify } = judge([
+    { choice: "desktop", confidence: 0.95 },
+    { choice: "scroll_down", confidence: 0.9 },
+  ]);
+  expect(await classify(request((phrase) => named.push(phrase)))).toBe("desktop");
+  expect(bodies).toHaveLength(1);
+  expect(bodies[0]!.questions.map(({ name }) => name)).toEqual(["intent", "instant"]);
+  expect(bodies[0]!.questions[1]!.choices.map(({ value }) => value)).toEqual([
+    "none",
+    ...Object.keys(DESKTOP_PHRASES),
+  ]);
+  expect(named).toEqual([{ kind: "scroll", direction: "down", amount: "step" }]);
 });
 
 test.each([
-  "",
-  "   ",
-  "...",
-  "Kate",
-  "Please, Kate.",
-  // Longer requests still have something to decide.
-  "Go back to the inbox",
-  "Scroll down and open the second one",
-  "Scroll down to the comments",
-  "Scroll down a little",
-  "Scroll down two pages",
-  "Scroll down a page and a half",
-  "Scroll down again",
-  "Scroll down, scroll down",
-  "Scroll",
-  "Scroll left",
-  "Down",
-  "Next",
-  "Tab",
-  "Next tab over",
-  "Open the next tab",
-  "Next tab, then reload",
-  "Previous",
-  "I'm back",
-  "Back up",
-  "Take it back",
-  "Going forward",
-  "Reload the app",
-  "Don't scroll down",
-  "No, back",
-  "Say that again",
-  "Again and again",
-  "Not again",
-  // Anything that clicks, types, closes or submits stays out.
-  "Undo",
-  "Close tab",
-  "New tab",
-  "Click",
-  "Enter",
-  "Submit",
-  // Only an address or a courtesy is dropped, and only at the ends.
-  "Scroll please down",
-  "Scroll Kate down",
-  "Okay, scroll down",
-  "Katie, scroll down",
-  "Joe, scroll down",
-  "toString",
-  "__proto__",
-])("%j goes to the Brain", (text) => {
-  expect(desktopPhrase(text)).toBeUndefined();
+  ["a doubtful command", "desktop", "reload", 0.6],
+  ["no command", "desktop", "none", 0.99],
+  ["a command without a desktop verdict", "visual", "back", 0.99],
+  ["an unknown name", "desktop", "format_disk", 0.99],
+])("%s runs nothing", async (_name, intent, instant, confidence) => {
+  const named: DesktopPhrase[] = [];
+  const { classify } = judge([
+    { choice: intent, confidence: 0.95 },
+    { choice: instant, confidence },
+  ]);
+  await classify(request((phrase) => named.push(phrase)));
+  expect(named).toEqual([]);
 });
 
-test("another assistant answers to their own name", () => {
-  expect(desktopPhrase("Nova, scroll down", "Nova")).toEqual(scroll("down", "step"));
-  expect(desktopPhrase("Kate, scroll down", "Nova")).toBeUndefined();
+test("commands are only asked about when the host can run them", async () => {
+  const { bodies, classify } = judge([{ choice: "desktop", confidence: 0.95 }]);
+  await classify({ dialogue: [{ role: "user", text: "Scroll down." }], desktopMode: "on" });
+  await classify({
+    dialogue: [{ role: "user", text: "Scroll down." }],
+    desktopMode: "read",
+    desktopPhrases: true,
+  });
+  expect(bodies.map(({ questions }) => questions.map(({ name }) => name))).toEqual([
+    ["intent"],
+    ["intent"],
+  ]);
 });
+test.each(["ordinary", "fresh", "poll"] as const)(
+  "the turn classifier supplies desktop lookup mode %s without a second request",
+  async (mode) => {
+    const { bodies, classify } = judge([
+      { choice: "desktop", confidence: 0.99 },
+      { choice: "none", confidence: 1 },
+      { choice: mode, confidence: 0.97 },
+    ]);
+    const modes: string[] = [];
+    await classify({ ...request(() => {}), onLookupMode: (choice) => modes.push(choice) });
+    expect(modes).toEqual([mode]);
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0]?.questions.map((q) => q.name)).toEqual(["intent", "instant", "lookup"]);
+  },
+);

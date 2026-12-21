@@ -603,18 +603,18 @@ export type CreateDecisionCardInput = {
  * Phone Inbox summaries, and single-use owner decision cards.
  */
 export class PhoneErrandStore {
-  readonly #errandListeners = new Set<(sessionId: string) => void>();
+  readonly #errandListeners = new Set<(sessionId: string, errandId: string) => void>();
 
-  onErrandChange(listener: (sessionId: string) => void) {
+  onErrandChange(listener: (sessionId: string, errandId: string) => void) {
     this.#errandListeners.add(listener);
     return () => this.#errandListeners.delete(listener);
   }
 
-  #errandChanged(sessionId: string) {
+  #errandChanged(sessionId: string, errandId: string) {
     // Let nested transactions finish before the graph reads the committed row.
     if (this.#errandListeners.size)
       queueMicrotask(() => {
-        for (const listener of this.#errandListeners) listener(sessionId);
+        for (const listener of this.#errandListeners) listener(sessionId, errandId);
       });
   }
 
@@ -789,7 +789,7 @@ export class PhoneErrandStore {
         validated.completedAt ?? null,
       );
 
-    this.#errandChanged(validated.originatingSessionId);
+    this.#errandChanged(validated.originatingSessionId, validated.errandId);
     return validated;
   }
 
@@ -975,7 +975,7 @@ export class PhoneErrandStore {
           )
           .run(errandId);
       }
-      this.#errandChanged(merged.originatingSessionId);
+      this.#errandChanged(merged.originatingSessionId, merged.errandId);
       return merged;
     });
   }

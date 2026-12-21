@@ -6,7 +6,7 @@ import type { OperatorAction, OperatorContract, OperatorResult } from "@overseer
 import { IdleOperatorManager, openSocket } from "./live-context-test-support.ts";
 import { OpenAiLiveGateway } from "@overseer/provider-openai";
 import { Ledger } from "./ledger.ts";
-import { createOperatorRuntime, isMetaUnavailabilityQuietLine } from "./runtime.ts";
+import { createOperatorRuntime, isQuietNothingRelevant } from "./runtime.ts";
 
 describe("GPT-Live owner context integration", () => {
   test("injects desktop localClock, cross-session call episodes, and mid-call owner_memory recall while isolating external phone calls", async () => {
@@ -66,10 +66,7 @@ describe("GPT-Live owner context integration", () => {
           liveContextUsageRatio: 0.2,
           voiceTriggers: {
             assistantName: "Kate",
-            enterPhrases: [],
-            exitPhrases: [],
-            splitAddressWindowMs: 8000,
-            priorAddressActive: false,
+            decidedBy: "turn_judge" as const,
             recentEvaluations: [],
           },
         };
@@ -412,23 +409,18 @@ describe("GPT-Live owner context integration", () => {
     ]);
   });
 
-  test("filters quiet-lookup meta-unavailability chatter while keeping real background facts", () => {
-    expect(isMetaUnavailabilityQuietLine("Nothing relevant")).toBe(true);
-    expect(isMetaUnavailabilityQuietLine("Nothing relevant — no plugins enabled.")).toBe(true);
-    expect(isMetaUnavailabilityQuietLine("Nada relevante encontrado.")).toBe(true);
+  test("only the exact quiet-lookup sentinel counts as no facts", () => {
+    expect(isQuietNothingRelevant("Nothing relevant")).toBe(true);
+    expect(isQuietNothingRelevant(" Nothing relevant. ")).toBe(true);
+    expect(isQuietNothingRelevant("")).toBe(true);
+    // Any other wording is the model's own report and reaches the live model as background.
     expect(
-      isMetaUnavailabilityQuietLine("No calendar or mail plugins are connected (list_plugins)."),
-    ).toBe(true);
-    expect(isMetaUnavailabilityQuietLine("No tengo acceso a tu calendario ni a tus notas.")).toBe(
-      true,
-    );
-
-    expect(isMetaUnavailabilityQuietLine("- Sara moved to Lisbon last autumn (Collective)")).toBe(
+      isQuietNothingRelevant("Nothing relevant to the trip, but Sara moved (Collective)"),
+    ).toBe(false);
+    expect(isQuietNothingRelevant("No calendar plugins are connected, so ask Bex directly.")).toBe(
       false,
     );
-    expect(isMetaUnavailabilityQuietLine("Brave Architecture Sync at 11:00 (calendar)")).toBe(
-      false,
-    );
+    expect(isQuietNothingRelevant("Brave Architecture Sync at 11:00 (calendar)")).toBe(false);
   });
 
   test("triggers immediate spoken-only onMemoryRecall even when macOS desktopMode provisionalVisual is active", async () => {
@@ -545,10 +537,7 @@ describe("GPT-Live owner context integration", () => {
           liveContextUsageRatio: 0.1,
           voiceTriggers: {
             assistantName: "Kate",
-            enterPhrases: [],
-            exitPhrases: [],
-            splitAddressWindowMs: 8000,
-            priorAddressActive: false,
+            decidedBy: "turn_judge" as const,
             recentEvaluations: [],
           },
         };
@@ -1194,6 +1183,7 @@ test("speaks a confirmed price once to the originating owner after hanging up", 
     port: 0,
     operators: new IdleOperatorManager(),
     phoneLineControl,
+    judgeErrand: async () => ({ verdict: "answered", evidence: 0 }),
     openAiRealtime: {
       async createCall({ voiceSessionId }) {
         return { answerSdp: "v=0\r\nanswer", providerSessionId: "live_" + voiceSessionId };
@@ -1246,6 +1236,7 @@ test("speaks a confirmed price once to the originating owner after hanging up", 
       {
         venueName: "La Barraca",
         goal: "Pregunta cuánto cuesta una paella para dos.",
+        mandate: { action: "information", requested: ["price"], partySize: 2 },
         targetLanguage: "es-ES",
       },
       { toolCallId: "simulation" },

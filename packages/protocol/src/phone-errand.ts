@@ -123,8 +123,18 @@ export const phoneErrandBusinessHoursWindowSchema = z
   );
 export type PhoneErrandBusinessHoursWindow = z.infer<typeof phoneErrandBusinessHoursWindowSchema>;
 
+/** Commitments the owner can pre-authorize on an errand. */
+export const PHONE_ERRAND_COMMITMENT_ACTIONS = ["purchase", "booking"] as const;
+
 export const phoneErrandPolicySchema = z
   .object({
+    permittedActions: z
+      .array(z.enum(PHONE_ERRAND_COMMITMENT_ACTIONS))
+      .max(PHONE_ERRAND_COMMITMENT_ACTIONS.length)
+      .optional()
+      .describe(
+        "Commitments the owner authorized the caller to accept within these limits without asking again. A budget or a request for a price does not authorize one. Omit unless the owner authorized the action.",
+      ),
     maxBudgetEur: z.number().finite().nonnegative().max(100_000).optional(),
     maxFeeEur: z.number().finite().nonnegative().max(10_000).optional(),
     allowSubstitutions: z.boolean().optional(),
@@ -148,6 +158,8 @@ export const phoneErrandAcceptedTermsSchema = z
     date: boundedSafeString(120).optional(),
     price: boundedSafeString(80).optional(),
     terms: boundedSafeString(400).optional(),
+    minimum: boundedSafeString(360).optional(),
+    notice: boundedSafeString(360).optional(),
     address: boundedSafeString(240).optional(),
     partNumber: boundedSafeString(120).optional(),
     substitution: boundedSafeString(240).optional(),
@@ -157,6 +169,39 @@ export const phoneErrandAcceptedTermsSchema = z
   })
   .strict();
 export type PhoneErrandAcceptedTerms = z.infer<typeof phoneErrandAcceptedTermsSchema>;
+
+/** Structured by the private owner-side operator. Never inferred from words in the brief. */
+export const phoneErrandMandateSchema = z.strictObject({
+  action: z.enum(["information", "transaction", "status"]),
+  requested: z
+    .array(
+      z.enum([
+        "price",
+        "etaOrTime",
+        "date",
+        "confirmationReference",
+        "partNumber",
+        "notice",
+        "minimum",
+      ]),
+    )
+    .optional(),
+  partySize: z.number().int().positive().safe().optional(),
+  officialBusiness: z.boolean().optional(),
+  preferenceScope: z
+    .enum([
+      "Food, Dining & Delivery",
+      "Repairs & Services",
+      "Appointments & Clinics",
+      "Couriers & Deliveries",
+    ])
+    .optional(),
+  useUsual: z.boolean().optional(),
+  searchReceipts: z.boolean().optional(),
+  planItemId: boundedSafeString(128).optional(),
+  dependsOn: z.array(boundedSafeString(128)).optional(),
+});
+export type PhoneErrandMandate = z.infer<typeof phoneErrandMandateSchema>;
 
 /** Scrubbed operational brief persisted with an errand; zero secrets, passphrases, or raw audio. */
 export const phoneErrandBriefSnapshotSchema = z
@@ -178,6 +223,8 @@ export const phoneErrandBriefSnapshotSchema = z
     sourcesConsulted: z.array(boundedSafeString(40)).max(8).optional(),
     ownerInstructions: z.array(boundedSafeString(400)).max(16).optional(),
     rehearsal: z.literal(true).optional(),
+    mandate: phoneErrandMandateSchema.optional(),
+    planDigest: z.string().length(64).optional(),
     originatingGeneration: z.number().int().positive().optional(),
     checkStatusFirst: z.boolean().optional(),
     pendingDialReason: z

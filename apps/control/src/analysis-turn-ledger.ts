@@ -257,6 +257,12 @@ export class AnalysisTurnLedger {
     turn.completedAt = new Date(now).toISOString();
     turn.durationMs = now - turn.startedAtMs;
   }
+  /** Forgets a turn that turned out to belong to Analysis Mode. */
+  withdrawTurn(turnId: string) {
+    const entries = this.#ring(turnId.slice(5, turnId.lastIndexOf(":")))?.entries;
+    const index = entries?.findIndex((e) => e.turn.turnId === turnId) ?? -1;
+    if (index >= 0) entries!.splice(index, 1);
+  }
   interruptTurn(id: string) {
     this.completeTurn(id, "interrupted");
   }
@@ -370,6 +376,9 @@ export class AnalysisTurnLedger {
           break;
         case "status":
           this.completeTurn(id, event.status);
+          break;
+        case "withdrawn":
+          this.withdrawTurn(id);
           break;
       }
     };

@@ -13,10 +13,12 @@ import {
   isMotionStable,
   localizedVisionInstructions,
   parseAnswer,
-  parseTemporalAnchor,
+  planRecall,
   questionContext,
   recallFramesFromBuffer,
+  resolveTemporalAnchor,
   sharpness,
+  UNSPECIFIED_RECALL_PLAN,
   type BufferRecallResult,
   type CameraFrame,
   type ChangeFilter,
@@ -27,6 +29,8 @@ import {
   type NormalizedCropRect,
   type OwnerIdentityInput,
   type PoseLocationSource,
+  type RecallMoment,
+  type RecallPlan,
   type SceneClock,
   type TemporalAnchorResult,
   type TranscriptAnchor,
@@ -188,9 +192,9 @@ export type LiveVideoDeliveryDiagnosis =
   | "history_expired";
 
 export interface InspectLiveVideoOptions {
-  /** Optional question being diagnosed (used to resolve temporal or transcript anchors). */
-  question?: string;
-  /** Optional conversation transcript anchors for phrases like `"before the router discussion"`. */
+  /** The moment being diagnosed, as a model understood it. Conversation moments index `transcriptAnchors`. */
+  moment?: RecallMoment;
+  /** Conversation turns a `conversation` moment refers to by index. */
   transcriptAnchors?: readonly TranscriptAnchor[];
   /** Timebase of `transcriptAnchors` (`"auto"` detects Unix wall vs scene clock automatically). */
   anchorTimebase?: "auto" | "scene" | "wall" | "monotonic";
@@ -248,7 +252,12 @@ export interface LiveVideoDiagnosticSnapshot {
 export interface CameraAskOptions {
   usageOwner?: UsageOwner;
   signal?: AbortSignal;
-  /** Optional conversation transcript anchors for phrases like `"before the router discussion"`. */
+  /**
+   * What the question asks to see, when a model already understood it (for example from a tool
+   * call). Without it, the recall planner reads the question.
+   */
+  plan?: RecallPlan;
+  /** Conversation turns the planner can place the question against, by index. */
   transcriptAnchors?: readonly TranscriptAnchor[];
   /** Timebase of `transcriptAnchors` (`"auto"` detects Unix wall vs scene clock automatically). */
   anchorTimebase?: "auto" | "scene" | "wall" | "monotonic";
@@ -261,7 +270,9 @@ export interface CameraAskOptions {
 }
 
 export interface HistoricalRecallOptions {
-  question: string;
+  /** What to recall, as a model understood the question (`planRecall`). */
+  plan: RecallPlan;
+  /** Conversation turns a `conversation` moment refers to by index. */
   transcriptAnchors?: readonly TranscriptAnchor[];
   anchorTimebase?: "auto" | "scene" | "wall" | "monotonic";
   highResCrop?: boolean | NormalizedCropRect | readonly NormalizedCropRect[];
@@ -312,6 +323,11 @@ export interface CameraVideoUsageUpdate {
 export interface CameraSessionsOptions {
   /** Optional on-demand vision client used strictly for post-compaction lookback and fine-OCR. */
   examiner?: VisionClient;
+  /**
+   * Reads each question without images and returns the recall plan: which moment to look at and
+   * whether fine detail matters. Defaults to `examiner`.
+   */
+  recallPlanner?: VisionClient;
   onExaminerUsage?: UsageObserver;
   /** Optional frame cropper used for question-aware high-resolution OCR region crops. */
   cropFrame?: FrameCropper;
@@ -1336,13 +1352,13 @@ export class CameraSessions {
 
     const currentSceneNow = camera ? camera.clock.now() : (newestFrame?.atMs ?? 0);
     let temporalAnchor: TemporalAnchorResult | undefined;
-    if (options.question) {
+    if (options.moment) {
       const normalizedAnchors = this.#normalizeTranscriptAnchors(
         camera,
         options.transcriptAnchors,
         options.anchorTimebase,
       );
-      temporalAnchor = parseTemporalAnchor(options.question, normalizedAnchors, currentSceneNow, {
+      temporalAnchor = resolveTemporalAnchor(options.moment, normalizedAnchors, currentSceneNow, {
         oldestRetainedAtMs: oldestFrame?.atMs,
         retentionMs,
       });
@@ -1752,7 +1768,7 @@ export class CameraSessions {
     if (!camera) {
       const emptyBuffer = new FrameBuffer(this.#options.frameBufferOptions);
       const result = await recallFramesFromBuffer(emptyBuffer, {
-        question: options.question,
+        plan: options.plan,
         nowMs: 0,
         transcriptAnchors: options.transcriptAnchors,
         maxFrames: options.maxFrames,
@@ -1769,7 +1785,7 @@ export class CameraSessions {
       options.anchorTimebase,
     );
     const result = await recallFramesFromBuffer(camera.buffer, {
-      question: options.question,
+      plan: options.plan,
       nowMs: camera.clock.now(),
       transcriptAnchors: normalizedAnchors,
       maxFrames: options.maxFrames ?? MAX_EXAMINE_FRAMES,
@@ -1782,9 +1798,9 @@ export class CameraSessions {
 
   /**
    * On-demand lookback / fine-OCR over the local 10-minute RAM `FrameBuffer` (+ outdoor look-ray).
-   * Supports relative time phrases, transcript-anchored windows, sharpness + distinctiveness
-   * ranking, question-aware high-resolution OCR crops, and honest expired-history diagnostics.
-   * Zero background model calls happen unless this method is explicitly invoked.
+   * A model plans the recall from the question (moment, fine detail, region); code turns that plan
+   * into a time window, sharp distinct frames, high-resolution crops, and honest expired-history
+   * diagnostics. Zero background model calls happen unless this method is explicitly invoked.
    */
   async ask(
     sessionId: string,
@@ -1807,8 +1823,13 @@ export class CameraSessions {
     const startedAt = this.#now();
     const askedAtMs = camera.clock.now();
 
+    const planned = askOptions.plan
+      ? { plan: askOptions.plan }
+      : await this.#planRecall(camera, question, askOptions, examiner, number);
+    if (signal?.aborted || this.#cameras.get(sessionId) !== camera) return fallbacks.wentOff;
+
     const recall = await this.recallHistory(sessionId, {
-      question,
+      plan: planned.plan,
       transcriptAnchors: askOptions.transcriptAnchors,
       anchorTimebase: askOptions.anchorTimebase,
       highResCrop: askOptions.highResCrop,
@@ -1849,6 +1870,13 @@ export class CameraSessions {
 
     const extraNotes: string[] = [];
     if (spatialContext) extraNotes.push(spatialContext);
+    if (planned.unplanned) {
+      extraNotes.push(
+        "Recall note: the frames were not narrowed to a moment the question names. They sample the kept camera history, each labelled with its scene time; use those times if the question is about an earlier moment.",
+      );
+    } else if (recall.temporalAnchor.diagnostic && !recall.temporalAnchor.matched) {
+      extraNotes.push(`Recall note: ${recall.temporalAnchor.diagnostic}`);
+    }
     if (recall.diagnostic && recall.historyStatus === "partial") {
       extraNotes.push(`History note: ${recall.diagnostic}`);
     }
@@ -2397,6 +2425,40 @@ export class CameraSessions {
       estimatedVideoActiveSeconds,
       meteringEstimateLabel: "local_estimated_outbound_video_seconds",
     };
+  }
+
+  /**
+   * Asks the recall planner what the question asks to see. When no planner answers, the recall is
+   * left unnarrowed and the examiner is told so, rather than guessing from the wording.
+   */
+  async #planRecall(
+    camera: Camera,
+    question: string,
+    askOptions: CameraAskOptions,
+    examiner: VisionClient,
+    number: number,
+  ): Promise<{ plan: RecallPlan; unplanned?: true }> {
+    const planner = this.#options.recallPlanner ?? examiner;
+    const result = await planRecall(
+      planner,
+      {
+        question,
+        nowMs: camera.clock.now(),
+        ...(camera.buffer.oldest() ? { oldestRetainedAtMs: camera.buffer.oldest()!.atMs } : {}),
+        transcriptAnchors: this.#normalizeTranscriptAnchors(
+          camera,
+          askOptions.transcriptAnchors,
+          askOptions.anchorTimebase,
+        ),
+      },
+      {
+        onUsage: this.#examinerMeter(planner.model, askOptions.usageOwner),
+        ...(askOptions.signal ? { signal: askOptions.signal } : {}),
+      },
+    );
+    if (result.ok) return { plan: result.plan };
+    this.#options.log?.(`Camera look ${number}: recall not planned (${result.message})`);
+    return { plan: UNSPECIFIED_RECALL_PLAN, unplanned: true };
   }
 
   #normalizeTranscriptAnchors(

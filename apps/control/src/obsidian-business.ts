@@ -341,7 +341,6 @@ export type ReadBusinessContextOptions = {
   includePreferencesScopes?: readonly PreferenceScope[];
   includeStandingInstructionsScope?: boolean;
   fallbackCategory?: string;
-  fallbackGoal?: string;
 };
 
 export type BusinessDetailUpdate = {
@@ -646,66 +645,26 @@ function findSection(
   return sections.find((s) => s.level === level && normalizedTargets.has(s.normalizedTitle));
 }
 
-function inferPreferenceScopeFromText(text: string): PreferenceScope | undefined {
-  const lower = text.toLowerCase();
-  if (
-    /\b(?:kebab|kebap|pizza|sushi|burger|restaurant|restaurante|dining|dinner|lunch|food|delivery|comida|cena|almuerzo|panader|bakery|caf[eé]|takeaway|domicilio|glovo|uber\s*eats|just\s*eat)\b/i.test(
-      lower,
-    )
-  ) {
-    return "Food, Dining & Delivery";
-  }
-  if (
-    /\b(?:taller|repair|reparaci|mechanic|mec[aá]nic|plumber|fontaner|electric|service|servicio|garage|itv|cerrajer)\b/i.test(
-      lower,
-    )
-  ) {
-    return "Repairs & Services";
-  }
-  if (
-    /\b(?:clinic|cl[ií]nica|doctor|m[eé]dic|dentist|dentista|hospital|vet|veterinar|appointment|cita|salon|peluquer|barber|physio|fisio)\b/i.test(
-      lower,
-    )
-  ) {
-    return "Appointments & Clinics";
-  }
-  if (
-    /\b(?:courier|mensajer|paquete|parcel|package|correos|seur|mrw|dhl|ups|fedex|gls|env[ií]o|entrega)\b/i.test(
-      lower,
-    )
-  ) {
-    return "Couriers & Deliveries";
-  }
-  return undefined;
+/** The structured scope a category names exactly. Free-form categories name none and stay unresolved. */
+export function preferenceScopeForCategory(
+  category: string | undefined,
+): PreferenceScope | undefined {
+  if (!category) return undefined;
+  const normalized = normalizeLookupText(category);
+  return PREFERENCE_SCOPES.find((scope) => normalizeLookupText(scope) === normalized);
 }
 
-export function inferPreferenceScopes(input: {
-  category?: string;
-  venueName?: string;
-  goal?: string;
-  includeStandingInstructions?: boolean;
-}): PreferenceScope[] {
-  const scopes = new Set<PreferenceScope>();
-  if (input.category) {
-    const exact = PREFERENCE_SCOPES.find(
-      (scope) => normalizeLookupText(scope) === normalizeLookupText(input.category!),
-    );
-    if (exact) {
-      scopes.add(exact);
-    } else {
-      const inferred = inferPreferenceScopeFromText(input.category);
-      if (inferred) scopes.add(inferred);
-    }
-  }
-  if (scopes.size === 0) {
-    const combined = [input.venueName, input.goal].filter(Boolean).join(" ");
-    const inferred = inferPreferenceScopeFromText(combined);
-    if (inferred) scopes.add(inferred);
-  }
-  if (input.includeStandingInstructions !== false) {
-    scopes.add(DEFAULT_STANDING_INSTRUCTIONS_SCOPE);
-  }
-  return [...scopes];
+export function preferenceScopesForCategory(
+  category: string | undefined,
+  includeStandingInstructions = true,
+): PreferenceScope[] {
+  const scope = preferenceScopeForCategory(category);
+  return [
+    ...new Set<PreferenceScope>([
+      ...(scope ? [scope] : []),
+      ...(includeStandingInstructions ? [DEFAULT_STANDING_INSTRUCTIONS_SCOPE] : []),
+    ]),
+  ];
 }
 
 // ============================================================================
@@ -2336,14 +2295,10 @@ export class ObsidianBusinessStore {
       now: this.#now(),
     });
 
+    const category = preferenceScopeForCategory(parsed.category) ?? options.fallbackCategory;
     const scopes: PreferenceScope[] = options.includePreferencesScopes
       ? [...new Set(options.includePreferencesScopes)]
-      : inferPreferenceScopes({
-          category: parsed.category ?? options.fallbackCategory,
-          venueName: parsed.businessName,
-          goal: options.fallbackGoal,
-          includeStandingInstructions: options.includeStandingInstructionsScope !== false,
-        });
+      : preferenceScopesForCategory(category, options.includeStandingInstructionsScope !== false);
 
     const preferences = await this.readScopedPreferences(scopes);
     return {
@@ -2731,7 +2686,7 @@ export class ObsidianBusinessStore {
           if (!parsed.success) {
             return { kind: "denied", reason: "Invalid Obsidian business context request" };
           }
-          // Public phone sessions strictly infer preference scopes from the business note (never caller-overridden).
+          // Public phone sessions take preference scopes only from the business note category (never caller-overridden).
           const context = await this.readBusinessContext(parsed.data.businessPath);
           if (!current()) return { kind: "denied", reason: "Tool binding is no longer active" };
           if (!context) {

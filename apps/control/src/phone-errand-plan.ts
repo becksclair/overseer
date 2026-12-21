@@ -1,0 +1,188 @@
+import type { PhoneErrandStore } from "./phone-errand-store.ts";
+import { createHash } from "node:crypto";
+import type { PhoneErrandMandate, PhoneErrandRecord, SessionPlanItem } from "@overseer/protocol";
+import type { SessionPlanStore } from "./session-plan-store.ts";
+
+// A plan describes work. It cannot grant an authority absent from the mandate.
+// Keep the private objective and dependency text out of every phone session.
+export function planScope(
+  store: SessionPlanStore | undefined,
+  sessionId: string,
+  generation: number | undefined,
+  mandate?: PhoneErrandMandate,
+) {
+  if (!mandate?.planItemId && !mandate?.dependsOn?.length) return {};
+  if (!store || !generation) return { error: "Cannot verify the private plan." };
+  const items = store.getPlan(sessionId, generation).items;
+  const objective = items.find((i) => i.id === mandate.planItemId);
+  if (
+    mandate.planItemId &&
+    (!objective || objective.status === "done" || objective.status === "blocked")
+  )
+    return { error: "The plan objective is no longer open. Reassess the plan before calling." };
+  const dependencies = mandate.dependsOn?.map((id) => items.find((i) => i.id === id)) ?? [];
+  if (dependencies.some((item) => item?.status !== "done"))
+    return { error: "An errand prerequisite is unresolved. Replan before calling." };
+  const digest = createHash("sha256")
+    .update(
+      JSON.stringify([
+        objective?.id,
+        objective?.text,
+        dependencies.map((item) => [item?.id, item?.text, item?.status]),
+      ]),
+    )
+    .digest("hex");
+  return { digest };
+}
+
+export function remainingFacts(errand: PhoneErrandRecord) {
+  const facts = errand.acceptedTerms;
+  return (errand.brief?.mandate?.requested ?? []).filter((key) => !facts?.[key]);
+}
+
+export function phoneProgress(errand: PhoneErrandRecord) {
+  const waiting =
+    errand.pendingQuestion ||
+    errand.state === "awaiting_venue_callback" ||
+    errand.state === "awaiting_owner_input";
+  const status: SessionPlanItem["status"] =
+    errand.state === "confirmed"
+      ? "done"
+      : waiting
+        ? "blocked"
+        : ["active", "dialing", "pending_dial"].includes(errand.state)
+          ? "in_progress"
+          : errand.state === "scheduled_retry"
+            ? "pending"
+            : "blocked";
+  const open = remainingFacts(errand);
+  const notes = [
+    errand.brief?.mandate?.planItemId && "Objective " + errand.brief.mandate.planItemId,
+    errand.venueName,
+    errand.state.replaceAll("_", " "),
+    errand.acceptedTerms?.summary,
+    errand.pendingQuestion,
+    errand.callbackExpectedUntil && "Callback by " + errand.callbackExpectedUntil,
+    errand.nextRetryAt && "Retry at " + errand.nextRetryAt,
+    status !== "done" && open.length && "Outstanding: " + open.join(", "),
+    errand.brief?.ownerInstructions?.at(-1),
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  return { status, notes };
+}
+
+/** Update only the errand's status. The operator owns the plan's text and ordering. */
+export function projectPhoneProgress(store: SessionPlanStore, errand: PhoneErrandRecord) {
+  const threadGeneration = errand.brief?.originatingGeneration;
+  if (!threadGeneration || !errand.brief?.mandate || errand.brief.rehearsal) return;
+  const voiceSessionId = errand.originatingSessionId;
+  const plan = store.getPlan(voiceSessionId, threadGeneration);
+  const key = {
+    voiceSessionId,
+    threadGeneration,
+    expectedRevision: plan.revision,
+    updatedBy: "kate" as const,
+  };
+  // A call contributes evidence. Only the private planner can decide that
+  // a broader objective (such as comparing several quotes) is satisfied.
+  const id = errand.errandId;
+  if (id === errand.brief.mandate.planItemId) return;
+  const item = plan.items.find((i) => i.id === id);
+  const { status, notes } = phoneProgress(errand);
+  const ops: import("@overseer/protocol").SessionPlanToolOp[] = [];
+  const text = errand.goal.length <= 500 ? errand.goal : errand.venueName;
+  const progress =
+    notes.length <= 1000 ? notes : "See phone inbox for the full update · " + errand.state;
+  if (!item) {
+    ops.push({ op: "add", id, text, status, notes: progress });
+  } else if (
+    item.text === text &&
+    item.status !== "done" &&
+    (item.status !== status || item.notes !== progress)
+  ) {
+    ops.push({ op: "update", id, status, notes: progress });
+  }
+  if (ops.length) store.applyOps({ ...key, ops });
+}
+
+// Only the private reviewer receives the linked objective and earlier evidence.
+// Compare the relevant evidence at commit. A queued update to the current call alone can advance the revision.
+export function privateObjective(
+  records: PhoneErrandStore,
+  store: SessionPlanStore | undefined,
+  errand: PhoneErrandRecord | undefined,
+  generation: number | undefined,
+) {
+  const brief = errand?.brief;
+  const id = brief?.mandate?.planItemId;
+  if (
+    !store ||
+    !errand ||
+    !id ||
+    !generation ||
+    generation !== brief.originatingGeneration ||
+    brief.rehearsal ||
+    !brief.planDigest
+  )
+    return;
+  const sessionId = errand.originatingSessionId;
+  if (planScope(store, sessionId, generation, brief.mandate).digest !== brief.planDigest) return;
+  const plan = store.getPlan(sessionId, generation);
+  const objective = plan.items.find((item) => item.id === id)!;
+  // Read the original links and facts even if a plan note was edited or collapsed.
+  const evidence = records
+    .listWorkItems(sessionId, generation)
+    .filter((row) => row.errandId !== errand.errandId)
+    .map((row) => records.getErrand(row.errandId))
+    .filter(
+      (record): record is PhoneErrandRecord =>
+        record?.brief?.mandate?.planItemId === id && !record.brief.rehearsal,
+    )
+    .map((record) => {
+      const { status, notes } = phoneProgress(record);
+      return { id: record.errandId, text: record.goal, status, notes, state: record.state };
+    });
+  return {
+    id,
+    revision: plan.revision,
+    context: { objective: objective.text, notes: objective.notes, evidence },
+  };
+}
+export function applyObjectiveReview(
+  records: PhoneErrandStore,
+  store: SessionPlanStore | undefined,
+  errand: PhoneErrandRecord,
+  generation: number | undefined,
+  snapshot: ReturnType<typeof privateObjective>,
+  resolved: boolean | undefined,
+) {
+  if (
+    !store ||
+    !generation ||
+    !snapshot ||
+    resolved === undefined ||
+    errand.state !== "confirmed" ||
+    remainingFacts(errand).length
+  )
+    return;
+  const current = privateObjective(records, store, errand, generation);
+  if (
+    !current ||
+    current.id !== snapshot.id ||
+    JSON.stringify(current.context) !== JSON.stringify(snapshot.context)
+  )
+    return;
+  const complete =
+    resolved &&
+    current.context.evidence.every((item) =>
+      ["confirmed", "declined", "failed", "cancelled", "unanswered"].includes(item.state),
+    );
+  store.applyOps({
+    voiceSessionId: errand.originatingSessionId,
+    threadGeneration: generation,
+    expectedRevision: current.revision,
+    updatedBy: "kate",
+    ops: [{ op: "update", id: current.id, status: complete ? "done" : "in_progress" }],
+  });
+}

@@ -20,7 +20,7 @@ export type PhoneDecisionCardProps = {
   stale?: boolean;
   /** Set by the host to hold replies while another operation is pending. */
   disabled?: boolean;
-  draft?: { optionId: string; text: string };
+  draft?: { optionId: string; text: string; statusOnly?: boolean };
   onReply: PhoneDecisionReplyHandler;
 };
 
@@ -229,6 +229,9 @@ export function PhoneDecisionCard({
       revision: card.revision,
       clientRequestId: requestIdRef.current,
       singleUseNonce: card.singleUseNonce,
+      ...(draft?.statusOnly && selectedOptionId === draft.optionId && freeText === draft.text
+        ? { statusOnly: true as const }
+        : {}),
       ...(selectedOptionId ? { selectedOptionId } : {}),
       ...(trimmedFreeText ? { freeTextReply: trimmedFreeText } : {}),
     };

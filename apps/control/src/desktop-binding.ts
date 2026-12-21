@@ -859,6 +859,7 @@ export function bindDesktop(
     current: () => boolean;
     references?: readonly string[];
     /** Read the screen and folder before the first inference, so it doesn't start blind. */
+    lookupMode?: "ordinary" | "fresh" | "poll";
     lookFirst?: boolean;
     /** Results of those reads, if they were started ahead. They serve nothing else. */
     early?: EarlyReads;
@@ -1261,6 +1262,7 @@ export function bindDesktop(
           : tool,
     ),
     desktop: {
+      lookupMode: options.lookupMode,
       ...(!reading && options.references?.length && { references: options.references }),
       ...(options.lookFirst && { openWith }),
       isCurrent: current,

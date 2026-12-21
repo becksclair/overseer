@@ -63,7 +63,6 @@ import {
   type OutboundErrandOrchestratorOptions,
   type OutboundResearchSources,
 } from "./outbound-errand.ts";
-import { isPriceEnquiry } from "./phone-outcome-extractor.ts";
 import type { HindsightBackgroundItem, HindsightIntegration } from "./hindsight-capture.ts";
 import {
   buildDeterministicCallEpisode,
@@ -109,7 +108,6 @@ import {
   INSTANT_CONNECT_BINDING_IGNORE_RULE,
   INSTANT_CONNECT_BINDING_TOKEN_PREFIX,
   InstantConnectBindingError,
-  isOfferBackchannel,
   isValidInstantConnectBindingToken,
   OPENAI_LIVE_MODEL,
   type ComputeBriefingDeltaOptions,
@@ -269,7 +267,7 @@ import {
 } from "./coordinator-worker-report.ts";
 
 import {
-  isLearnThatRequest,
+  type BrainReviewResult,
   reviewBrainTask,
   type NativeReviewPaths,
 } from "./learning/native-review.ts";
@@ -376,31 +374,11 @@ function quietPrepPrompt(conversation: string, locale?: VoiceLocale): string {
   return controlPrompts(locale).quietPrepPrompt(conversation);
 }
 
-export function isMetaUnavailabilityQuietLine(line: string): boolean {
-  const cleaned = line
-    .replace(/^\s*[-*•]\s*/u, "")
-    .replace(/\s*\([^)]{1,48}\)\s*$/u, "")
-    .trim();
-  if (!cleaned) return true;
-  if (
-    /^(?:nothing|nada)\s+relevant[e]?(?:\s+(?:found|to\s+report|turned\s+up|available|aqu[ií]|encontrad[oa]))?(?:\s*[.,;:!?—–-].*)?$/iu.test(
-      cleaned,
-    )
-  )
-    return true;
-  if (
-    /^(?:no\s+relevant\s+(?:facts?|info(?:rmation)?|context|memories|results?)\b|no\s+(?:useful|new)\s+(?:facts?|info(?:rmation)?|context|results?)\b|no\s+hay\s+(?:nada\s+relevante|informaci[oó]n\s+relevante|datos\s+relevantes|plugins?|herramientas?|conectores?)\b)/iu.test(
-      cleaned,
-    )
-  )
-    return true;
-  if (
-    /^(?:no\s+(?:[\w/,\s-]{0,40}\s+)?(?:plugins?|tools?|connectors?|integrations?)\s+(?:are\s+|is\s+)?(?:connected|enabled|configured|available|installed)\b|(?:calendar|email|mail|messaging|obsidian|external)\s+(?:plugins?|tools?|connectors?|integrations?)\s+(?:are\s+|is\s+)?(?:unavailable|disabled|disconnected|not\s+(?:connected|enabled|configured|available))\b|(?:i\s+(?:do\s+not|don't|cannot|can't)\s+(?:have\s+access|access|check)|unable\s+to\s+(?:check|access)|no\s+(?:tengo\s+acceso|puedo\s+(?:comprobar|consultar)))\b)/iu.test(
-      cleaned,
-    )
-  )
-    return true;
-  return false;
+/** The quiet lookup prompts' exact sentinel for "no facts". Everything else is the model's report. */
+export const QUIET_NOTHING_RELEVANT = "Nothing relevant";
+export function isQuietNothingRelevant(line: string): boolean {
+  const trimmed = line.trim();
+  return !trimmed || trimmed === QUIET_NOTHING_RELEVANT || trimmed === `${QUIET_NOTHING_RELEVANT}.`;
 }
 
 /** Only narration came back: that is all there is to say. */
@@ -907,6 +885,7 @@ export type OperatorRuntimeOptions = Omit<
     }>;
   };
   judgeWhatsAppReply?: import("@overseer/provider-openai").WhatsAppReplyJudge;
+  judgeCallback?: import("@overseer/provider-openai").ErrandJudge;
   judgeErrand?: import("@overseer/provider-openai").ErrandJudge;
   whatsappRead?: WhatsAppRead;
   whatsappEnabled?: () => boolean | undefined;
@@ -1178,9 +1157,9 @@ function operatorUnreachable(error: unknown): boolean {
 
 /** The result for a dispatch whose operator could not be resolved, so nothing was sent. */
 const NOT_SENT = { kind: "rejected", reason: "The operator could not be reached" } as const;
-/** A few words, such as "Yes, do that", mean nothing without the question that they answer. */
+/** A reply such as "Yes, do that" means nothing without the question it answers, so the question always travels with it. */
 function spokenInstruction({ question, desktopOffer, desktopRecentAction }: VisualQuestion) {
-  if (!desktopOffer || question.length > 60) return question;
+  if (!desktopOffer) return question;
   const recent = desktopRecentAction
     ? `; previous Mac request: ${JSON.stringify(desktopRecentAction)}`
     : "";
@@ -1798,7 +1777,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
      * A request T3 could not take, offered to be held until it answers: open for her next turn, and
      * one more if she has to be asked again.
      */
-    offer?: { id: string; instruction: string; userTurns: number };
+    offer?: { id: string; instruction: string };
     /** Advances whenever an offer ends, so an offer told late does not reopen over a newer turn. */
     offerRevision?: number;
   };
@@ -3282,7 +3261,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         openAi.state === "ready" &&
         openAi.offerRevision === offerRevision
       )
-        openAi.offer = { id: delegation.commandId, instruction: offered, userTurns: 0 };
+        openAi.offer = { id: delegation.commandId, instruction: offered };
     } catch (error) {
       ledger.markDelegationCallbackIndeterminate(
         claimed.delegationId,
@@ -4138,10 +4117,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       claimed.ingestionPolicy === "eligible" &&
       service.ownsDesktopBrain(owner, true)
     ) {
-      if (isLearnThatRequest(claimed.instruction)) {
-        await learnFromPrevious(claimed, owner, native);
-        return;
-      }
+      // Only this typed, eligible owner dispatch gets the learning tools. The Brain decides
+      // whether her words ask to learn the previous task or correct it.
       claimed.learningOwner = owner;
     }
     if (
@@ -4302,8 +4279,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                     currentPhoneTrust,
                     {
                       geminiVoice: foregroundTools.geminiVoice,
-                      voiceInstruction: () => claimed.additions?.at(-1) ?? claimed.instruction,
                       voiceSteer: () => claimed.additions?.length ?? 0,
+                      ...(claimed.learningOwner && {
+                        learnFromPrevious: () => learnFromPrevious(claimed),
+                      }),
                     },
                   );
             // A correction of a completed file change has only file tools.
@@ -5658,6 +5637,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 readOnly,
                 locale: sessionLocale(sessionId),
                 references: q.desktopReferences,
+                lookupMode: q.lookupMode,
                 files,
                 lookFirst: true,
                 early,
@@ -8778,7 +8758,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const voiceCallControls = {
       endVoiceCallBoundOnOperator: boundSessionTools.includes(endVoiceCallToolName),
       gatewayHangupRoutingEnabled: !isPhoneCallSessionId(sessionId),
-      spokenFarewellClientActive: true,
+      spokenFarewellClientActive: false,
     };
     const startedAt = performance.now();
     const plugins =
@@ -8909,6 +8889,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   outboundErrands =
     options.outboundErrands ??
     new OutboundErrandOrchestrator({
+      sessionPlans: sharedSessionPlans,
+      judgeCallback: options.judgeCallback,
       judgeErrand: options.judgeErrand,
       store: ledger.phoneErrands,
       getPhoneLineSettings: () => ledger.phoneLineSettings(),
@@ -8978,7 +8960,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             conn?.state === "ready" &&
             outcome.status === "confirmed" &&
             outcome.price &&
-            isPriceEnquiry(outcome.goal)
+            outcome.informationOnly
           ) {
             options.openAiRealtime?.enqueueIdleNudge?.({
               voiceSessionId: id,
@@ -9048,13 +9030,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   // reviews can contend for the same source and the second one reports a failed write.
   let lastRecovery: Promise<void> | undefined;
 
-  // A direct owner command reviews only the immediately preceding task. It never
-  // enters a model, and a pending review does not give the operator a live turn.
-  async function learnFromPrevious(
-    task: ActiveTask,
-    owner: DaemonToolScope,
-    native: NonNullable<OperatorRuntimeOptions["nativeLearning"]>,
-  ) {
+  // The Brain's learning tool reviews only the task immediately before this dispatch, and only
+  // while this dispatch still holds the slot and its owner still owns the desktop Brain.
+  async function learnFromPrevious(task: ActiveTask): Promise<BrainReviewResult["status"]> {
+    const native = options.nativeLearning;
+    const owner = task.learningOwner;
+    if (!native || !owner) return "invalidated";
     const current = () =>
       !closing &&
       !native.signal.aborted &&
@@ -9063,6 +9044,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       service.ownsDesktopBrain(owner, true);
     const { sessionId, threadGeneration, ownerId } = owner;
     await lastRecovery;
+    if (!current()) return "invalidated";
     const { status } = await reviewBrainTask(
       native.paths,
       {
@@ -9074,24 +9056,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       },
       current,
     );
-    if (closing || slot.task !== task) return;
-    if (task.cancelledBy) return cancelActive(task, task.cancelledBy);
-    const base = {
-      eventId: `learn:${task.commandId}`,
-      source: "operator" as const,
-      ingestionPolicy: "exclude" as const,
-    };
-    if (!current() || status === "invalidated" || status === "failed") {
-      failTask(task, base, "I couldn't verify and save a procedure from the previous task.");
-      return;
-    }
-    task.replyText = {
-      saved: "I saved that procedure for next time.",
-      updated: "I updated the existing procedure.",
-      unchanged: "I reviewed that task. There’s nothing new to save.",
-      "no-eligible": "I couldn't find a new verified procedure in the previous task.",
-    }[status];
-    completeTask(task, base);
+    return current() ? status : "invalidated";
   }
 
   function reviewRecovery(task: ActiveTask) {
@@ -9996,7 +9961,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const kept: string[] = [];
     for (const rawLine of brief.split(/\r?\n/u)) {
       const line = rawLine.trim();
-      if (!line || isMetaUnavailabilityQuietLine(line)) continue;
+      if (!line || isQuietNothingRelevant(line)) continue;
       const fp = normalizeBriefFingerprint(line);
       if (fp && seen.has(fp)) continue;
       if (fp) {
@@ -10144,7 +10109,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         if (context.callId) lane.completedCallIds.add(context.callId);
       }
       const trimmed = brief?.trim();
-      if (!trimmed || trimmed.split(/\r?\n/u).every((line) => isMetaUnavailabilityQuietLine(line)))
+      if (!trimmed || trimmed.split(/\r?\n/u).every((line) => isQuietNothingRelevant(line)))
         return { completed: true };
       return { completed: true, brief: trimmed };
     } catch (error) {
@@ -11501,14 +11466,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       },
       service.publish,
     );
-    // The offer to hold a request is answered in her next turns, or not at all.
-    if (
-      turn.role === "user" &&
-      connection.offer &&
-      !isOfferBackchannel(text) &&
-      ++connection.offer.userTurns > 2
-    )
-      endOffer(connection);
+    // Only the judge can decide that an intervening turn moved past an offer.
+    // passOffer carries the offer id so an older turn cannot retire a new one.
   };
 
   /** Serializes phone transcript scrubbing & spoken passphrase auth across sync/async voice turns. */
@@ -12288,7 +12247,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       try {
         if (question.camera && options.camera) {
           deliver(
-            await options.camera.ask(question.voiceSessionId, question.question, { usageOwner }),
+            await options.camera.ask(question.voiceSessionId, question.question, {
+              usageOwner,
+              ...(question.transcriptAnchors?.length && {
+                transcriptAnchors: question.transcriptAnchors,
+                anchorTimebase: "wall" as const,
+              }),
+            }),
           );
           return;
         }
@@ -12365,36 +12330,19 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           deliver(visualCopy.visualDesktopChanged);
           return true;
         };
-        const wantsSelection =
-          question.trigger === "voice" &&
-          /\b(?:(?:selected|highlighted)\s+text|(?:text|what)\s+i(?:['’]ve|\s+have)?\s+(?:highlighted|selected)|texto\s+(?:seleccionado|resaltado|subrayado)|lo\s+que\s+(?:he\s+)?(?:seleccionado|resaltado|marcado))\b/iu.test(
-            question.question,
-          );
-        if (wantsSelection) {
+        // The vision lane reads the question. For a spoken question it gets the selection and the
+        // earlier same-call captures as evidence, and decides which of them the question is about.
+        let selectedText: string | undefined;
+        let selectionMessage: string | undefined;
+        if (question.trigger === "voice") {
           const selected = await service.dispatchDesktopSnapshotAction(question.voiceSessionId, {
             kind: "read_selection",
           });
           if (abortIfInvalid()) return;
-          if (selected.status !== "selected_text" || !selected.text) {
-            deliver(selected.message ?? visualCopy.visualNoSelection);
-            return;
-          }
-          const result = await options.visionLane.inspect({
-            usageOwner,
-            question: question.question,
-            snapshots: [],
-            selectedText: selected.text,
-            locale,
-          });
-          if (abortIfInvalid()) return;
-          deliver(result.ok ? result.summary : result.message);
-          return;
+          if (selected.status === "selected_text" && selected.text) selectedText = selected.text;
+          else selectionMessage = selected.message;
         }
 
-        const wantsComparison =
-          /\b(?:better|worse|compare|before|after|diff(?:erence)?|mejor|peor|compara(?:r)?|antes|despu[eé]s|diferencia)\b/iu.test(
-            question.question,
-          );
         const chronologicalSameEpoch = () =>
           snapshots
             .list(question.voiceSessionId)
@@ -12423,25 +12371,29 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             deliver(visualCopy.visualDesktopChanged);
             return;
           }
-          if (captured.status !== "captured" || !captured.snapshotId) {
-            deliver(captured.message ?? visualCopy.visualCaptureFailed);
+          if (captured.status === "captured" && captured.snapshotId)
+            snapshotId = captured.snapshotId;
+          else if (selectedText) snapshotId = undefined;
+          else {
+            deliver(captured.message ?? selectionMessage ?? visualCopy.visualCaptureFailed);
             return;
           }
-          snapshotId = captured.snapshotId;
         }
         const sameEpoch = chronologicalSameEpoch();
-        const targetIndex = sameEpoch.findIndex((entry) => entry.snapshotId === snapshotId);
-        if (targetIndex < 0) {
+        const targetIndex = snapshotId
+          ? sameEpoch.findIndex((entry) => entry.snapshotId === snapshotId)
+          : -1;
+        if (targetIndex < 0 && !selectedText) {
           deliver(visualCopy.visualNoActiveCapture);
           return;
         }
-        const chosen = wantsComparison
-          ? sameEpoch.slice(0, targetIndex + 1)
-          : [sameEpoch[targetIndex]!];
+        // Never a capture taken after the one the question is about.
+        const chosen = targetIndex < 0 ? [] : sameEpoch.slice(0, targetIndex + 1);
         const result = await options.visionLane.inspect({
           usageOwner,
           question: question.question,
           snapshots: chosen,
+          ...(selectedText ? { selectedText } : {}),
           locale,
         });
         if (abortIfInvalid()) return;
@@ -12534,15 +12486,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         providerSessionId: delegation.providerSessionId,
       });
     },
-    phoneSceneCommand(turn: { voiceSessionId: string; providerSessionId: string; text: string }) {
+    /** Marks the caller's turn for the scene host. The model decides what the words ask for. */
+    phoneSceneCommand(turn: { voiceSessionId: string; providerSessionId: string }): undefined {
       const connection = openAiConnections.get(turn.voiceSessionId);
       if (
         connection?.providerSessionId === turn.providerSessionId &&
         connection.owner === "android"
       )
-        return voiceScenes(turn.voiceSessionId, connection.connectionEpoch, "android")?.routePhone(
-          turn.text,
-        );
+        voiceScenes(turn.voiceSessionId, connection.connectionEpoch, "android")?.callerTurn();
     },
     sceneSpeechStarted({
       voiceSessionId,

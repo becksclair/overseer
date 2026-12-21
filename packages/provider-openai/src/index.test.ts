@@ -556,7 +556,8 @@ describe("ordinary Live dialogue settlement", () => {
       r.state.waitingTask = { state: reason, instruction: "Task", offerId: "offer" };
     if (reason === "queued")
       r.state.waitingTask = { state: reason, instruction: "Task", taskId: "held" };
-    if (reason === "steer" || reason === "offer" || reason === "delegate") r.state.intent = reason;
+    if (reason === "steer" || reason === "offer" || reason === "delegate" || reason === "hangup")
+      r.state.intent = reason;
     r.speak("user", 100, 140, reason === "hangup" ? "Hang up." : "Synthetic speech");
     r.push({
       type: "session.output_transcript.delta",
@@ -650,112 +651,22 @@ test("standby outranks transcript tails and their timers until speech resumes", 
 
 describe("OpenAiLiveGateway", () => {
   test.each(["watch", "phone", "desktop"] as const)(
-    "only a watch farewell uses the provider hangup (%s)",
+    "goodbye words never close a %s call without a hangup verdict",
     async (kind) => {
-      const live = harness({ callDevice: { kind } });
+      const live = harness({ callDevice: { kind }, intent: "none" });
       await live.start();
-      jest.useFakeTimers();
       try {
         live.say("Bye, Kate.");
-        jest.advanceTimersByTime(2000);
+        live.reply("Bye, Joe!");
+        live.say("Yeah, bye.");
+        await Bun.sleep(150);
         expect(live.sent.filter((event) => event.type === "session.close")).toHaveLength(0);
-        // Transcript fragments may arrive together ahead of their audio.
-        for (const [index, delta] of [
-          "Go cause ",
-          "some fashionable chaos. ",
-          "Bye, Joe!",
-        ].entries())
-          live.push({
-            type: "session.output_transcript.delta",
-            delta,
-            start_ms: 2000 + index * 1000,
-            end_ms: 3000 + index * 1000,
-          });
-        jest.advanceTimersByTime(2000);
-        expect(live.sent.filter((event) => event.type === "session.close")).toHaveLength(0);
-        live.push({
-          type: "session.input_transcript.delta",
-          delta: "Yeah, bye.",
-          start_ms: 5100,
-          end_ms: 5600,
-        });
-        jest.advanceTimersByTime(2000);
-        expect(live.sent.filter((event) => event.type === "session.close")).toHaveLength(
-          kind === "watch" ? 1 : 0,
-        );
+        expect(live.calls.some((call) => call.name === "end_voice_call")).toBeFalse();
       } finally {
         live.gateway.closeAll();
-        jest.useRealTimers();
       }
     },
   );
-
-  test("a short watch goodbye arriving ahead of its audio waits for the session timeline", async () => {
-    const live = harness({ callDevice: { kind: "watch" } });
-    await live.start();
-    jest.useFakeTimers();
-    try {
-      // The input has already played, but the reply is scheduled two seconds later.
-      live.push({
-        type: "session.input_transcript.delta",
-        delta: "See ya.",
-        start_ms: 9600,
-        end_ms: 10000,
-      });
-      live.push({
-        type: "session.output_transcript.delta",
-        delta: "Bye!",
-        start_ms: 12000,
-        end_ms: 12400,
-      });
-      jest.advanceTimersByTime(2400);
-      expect(live.sent.some((event) => event.type === "session.close")).toBeFalse();
-      live.push({
-        type: "session.input_transcript.delta",
-        delta: "Yeah, bye.",
-        start_ms: 12500,
-        end_ms: 13000,
-      });
-      jest.advanceTimersByTime(2000);
-      expect(live.sent.filter((event) => event.type === "session.close")).toHaveLength(1);
-    } finally {
-      live.gateway.closeAll();
-      jest.useRealTimers();
-    }
-  });
-
-  test("losing the sideband disarms a pending watch farewell", async () => {
-    const live = harness({ callDevice: { kind: "watch" } });
-    await live.start();
-    live.say("Bye.");
-    live.reply("Bye!");
-    live.socket().onclose();
-    try {
-      await live.gateway.waitUntilConnected({
-        voiceSessionId: "voice-1",
-        providerSessionId: "live_1",
-      });
-      await Bun.sleep(2000);
-      expect(live.sent.filter((event) => event.type === "session.close")).toHaveLength(0);
-    } finally {
-      live.gateway.closeAll();
-    }
-  });
-
-  test("a watch farewell cannot close a replacement call on the same thread", async () => {
-    const live = harness({ callDevice: { kind: "watch" } });
-    await live.start();
-    live.say("Bye.");
-    live.reply("Bye!");
-    live.push({ type: "session.closed" });
-    await live.start();
-    try {
-      await Bun.sleep(2000);
-      expect(live.sent.filter((event) => event.type === "session.close")).toHaveLength(0);
-    } finally {
-      live.gateway.closeAll();
-    }
-  });
 
   test.each(["local", "provider"] as const)(
     "final closure reports cumulative usage once after %s hangup",
@@ -888,25 +799,36 @@ describe("OpenAiLiveGateway", () => {
     expect(live.standby).toHaveLength(2);
   });
 
-  test.each([true, false])(
-    "a local hangup emits end_voice_call and starts no operator work (delegated: %s)",
-    async (delegated) => {
-      const live = harness({ intent: "delegate" });
+  test.each(["none", "delegate", "unsure"] as const)(
+    "hang-up wording alone never ends the call (verdict: %s)",
+    async (intent) => {
+      const live = harness({ intent });
       await live.start();
       live.say("Okay, hang up");
-      if (delegated) live.delegate("item_hangup");
-      await Bun.sleep(110);
-      expect(live.calls).toHaveLength(1);
-      expect(live.calls[0]).toMatchObject({
-        voiceSessionId: "voice-1",
-        name: "end_voice_call",
-        reason: "Okay, hang up",
-      });
-      expect(live.turns.some((turn) => turn.text === "Okay, hang up")).toBeTrue();
-      if (delegated) expect(live.appends("thinking").at(-1)?.delegation_id).toBe("item_hangup");
+      live.delegate("item_hangup");
+      await Bun.sleep(150);
+      expect(live.calls.some((call) => call.name === "end_voice_call")).toBeFalse();
       live.gateway.closeCall("voice-1");
     },
   );
+
+  test("a hangup verdict yields to the caller speaking again before it lands", async () => {
+    const live = harness({ intent: "hangup", timing: { missedDelegationMs: 200 } });
+    await live.start();
+    live.say("Right, I'm off to bed.");
+    // The turn has finished and is waiting for its verdict when the caller carries on.
+    await Bun.sleep(80);
+    live.push({
+      type: "session.input_transcript.delta",
+      delta: "Actually, one more thing",
+      start_ms: 9000,
+      end_ms: 9400,
+    });
+    // The first verdict lands after the second turn finished and before that one is judged.
+    await Bun.sleep(200);
+    expect(live.calls.some((call) => call.name === "end_voice_call")).toBeFalse();
+    live.gateway.closeCall("voice-1");
+  });
 
   test.each([true, false])(
     "Decisions hangup verdict emits end_voice_call without delegating to operator (delegated: %s)",
@@ -930,19 +852,18 @@ describe("OpenAiLiveGateway", () => {
   );
 
   test.each([
-    "Night.",
-    "Goodbye!",
-    "Don’t hang up.",
-    "What happens if I hang up?",
-    "I'm super tired, heading off to sleep now, goodnight!",
-  ])("a hangup verdict alone cannot end the call for %s", async (text) => {
-    const live = harness({ intent: "hangup" });
+    ["I'm super tired, heading off to sleep now, goodnight!", "hangup", 1],
+    ["Me voy a dormir, hasta mañana.", "hangup", 1],
+    ["Don’t hang up.", "none", 0],
+    ["What happens if I hang up?", "none", 0],
+  ] as const)("the judge alone decides whether %s ends the call", async (text, intent, ends) => {
+    const live = harness({ intent });
     await live.start();
     live.gateway.noteCamera("voice-1", { kind: "on" });
     live.say(text);
     await Bun.sleep(150);
     expect(live.classifiedAllowHangup).toContain(true);
-    expect(live.calls).toHaveLength(0);
+    expect(live.calls.filter((call) => call.name === "end_voice_call")).toHaveLength(ends);
     live.gateway.closeCall("voice-1");
   });
 
@@ -1680,7 +1601,11 @@ describe("OpenAiLiveGateway", () => {
       providerCallId: "item_1",
       output: { status: "completed", summary },
     });
-    const earlier = live.appends("thinking").slice(before);
+    // The wrap-up guidance goes with every result. It is not part of the result.
+    const earlier = live
+      .appends("thinking")
+      .slice(before)
+      .filter((frame) => !String(frame.content).includes("wrap-up question"));
     const spoken = live.appends("commentary").slice(partial.length);
     expect(spoken).toHaveLength(1);
     expect(spoken[0]?.delegation_id).toBe("item_1");
@@ -2926,8 +2851,8 @@ describe("Decisions judges", () => {
     },
   );
 
-  test("listening sounds leave an offline offer open while full answers are judged", async () => {
-    const verdict = answering([{ choice: "queue", confidence: 1 }]);
+  test("the judge decides whether a listening sound answers an offline offer", async () => {
+    const verdict = answering([{ choice: "unsure", confidence: 0.9 }]);
     const classify = createDecisionsClassifier({ apiKey: "key", fetch: verdict.fetcher });
     const waitingTask = {
       state: "offered",
@@ -2936,10 +2861,11 @@ describe("Decisions judges", () => {
     } as const;
     for (const text of ["Oh.", "Mm-hmm.", "Mhm", "Hmm…"])
       expect(await classify({ waitingTask, dialogue: [{ role: "user", text }] })).toBe("unsure");
-    expect(verdict.bodies).toHaveLength(0);
-    expect(
-      await classify({ waitingTask, dialogue: [{ role: "user", text: "Oh, yes please." }] }),
-    ).toBe("queue");
+    expect(verdict.bodies).toHaveLength(4);
+    expect(verdict.bodies[0].questions[0].choices).toContainEqual({
+      value: "queue",
+      description: expect.stringContaining("A bare listening sound or acknowledgement neither"),
+    });
   });
 
   test("a request that could not start adds the choice to hold it, or to drop it once held", async () => {
@@ -2981,7 +2907,9 @@ describe("Decisions judges", () => {
     expect(delegate(verdict.bodies[2])).toContain("accepts the assistant's offer to do it");
     expect(verdict.bodies[0].questions[0].choices).toContainEqual({
       value: "queue",
-      description: "Clearly accepts the assistant's offer to hold that request and try later",
+      description: expect.stringContaining(
+        "Clearly accepts the assistant's offer to hold that request and try later.",
+      ),
     });
     expect(verdict.bodies[0].input[0].content).toContain(
       'The assistant could not start this request and offered to hold it and try later: "Fix the build"',
@@ -3322,7 +3250,15 @@ describe("Decisions judges", () => {
     });
     await live.gateway.finishPhoneSpeech({ ...target, providerSessionId: "stale" });
     expect(finished).toBe(false);
+    live.push({ type: "session.input_audio.speech_started" });
+    await Bun.sleep(125);
+    expect(finished).toBe(false);
+    live.push({ type: "session.input_audio.speech_stopped" });
+    live.say("Igualmente.");
+    live.reply(" ");
+    const returned = Date.now();
     await pending;
+    expect(Date.now() - returned).toBeLessThan(230);
     expect(live.gateway.isCallActive(target)).toBe(true);
     live.gateway.closeCall(target.voiceSessionId);
   });

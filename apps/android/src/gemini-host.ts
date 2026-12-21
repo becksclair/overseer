@@ -105,6 +105,7 @@ export class AndroidGeminiHost {
     if (this.#closed) return;
     this.#suppressAudio = true;
     this.#interrupted = true;
+    this.#runtime.withdrawEnd();
     this.#onEvent({ type: "interrupted" });
     this.#schedule();
   }

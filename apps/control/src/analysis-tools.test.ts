@@ -723,21 +723,16 @@ test("inspect_session_state exposes voiceTriggers telemetry and scrubs secrets f
         ...snapshot,
         voiceTriggers: {
           assistantName: "Kate",
-          enterPhrases: ["enter analysis mode", "freeze all motor functions"],
-          exitPhrases: ["exit analysis mode", "exit analysis mode and forget this"],
-          splitAddressWindowMs: 8_000,
-          priorAddressActive: false,
+          decidedBy: "turn_judge",
           recentEvaluations: [
             {
               at: "2026-12-18T03:20:00.000Z",
               startMs: 1000,
               endMs: 2500,
               inAnalysisMode: false,
-              matched: false,
-              reason: "extra_trailing_words",
-              detail: `Matched "Kate" + trigger, but extra trailing tokens (${secret}) followed.`,
+              decision: "enter",
+              confidence: 0.91,
               rawText: `Kate, enter analysis mode ${secret}`,
-              cleanedText: `Kate, enter analysis mode ${secret}`,
             },
           ],
         },
@@ -751,11 +746,11 @@ test("inspect_session_state exposes voiceTriggers telemetry and scrubs secrets f
   expect(result).toMatchObject({
     voiceTriggers: {
       assistantName: "Kate",
-      splitAddressWindowMs: 8_000,
+      decidedBy: "turn_judge",
       recentEvaluations: [
         {
-          matched: false,
-          reason: "extra_trailing_words",
+          decision: "enter",
+          confidence: 0.91,
           rawText: "Kate, enter analysis mode [redacted key]",
           localTime: expect.any(String),
         },
@@ -1060,20 +1055,14 @@ test("pathological telemetry still serializes as valid, budgeted JSON with accur
         },
         voiceTriggers: {
           assistantName: "Kate",
-          enterPhrases: ["enter analysis mode"],
-          exitPhrases: ["exit analysis mode"],
-          splitAddressWindowMs: 8_000,
-          priorAddressActive: false,
+          decidedBy: "turn_judge" as const,
           recentEvaluations: Array.from({ length: 30 }, (_, index) => ({
             at: "2026-12-18T03:20:00.000Z",
             startMs: index,
             endMs: index + 1,
             inAnalysisMode: true,
-            matched: true,
-            kind: "enter" as const,
-            via: "direct" as const,
+            decision: "enter" as const,
             rawText: "raw",
-            cleanedText: "cleaned",
           })),
         },
       }),

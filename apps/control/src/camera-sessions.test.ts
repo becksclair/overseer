@@ -4,7 +4,9 @@ import { describe, expect, jest, test } from "bun:test";
 import {
   createFakeVision,
   createChatVision,
+  UNSPECIFIED_RECALL_PLAN,
   type FramePose,
+  type RecallPlan,
   type VisionClient,
   type VisionReply,
   type VisionRequest,
@@ -21,6 +23,32 @@ import {
   type CameraVideoUsageUpdate,
 } from "./camera-sessions.ts";
 import { LookRayPlacesResolver } from "./look-ray-places.ts";
+
+/** A planner that answers each question with a structured plan, as the real model would. */
+function fakePlanner(
+  plans: RecallPlan | ((request: VisionRequest) => RecallPlan),
+  seen: VisionRequest[] = [],
+): VisionClient {
+  return {
+    model: "fake-planner",
+    async look(request) {
+      seen.push(request);
+      const plan = typeof plans === "function" ? plans(request) : plans;
+      return {
+        ok: true,
+        text: JSON.stringify(plan),
+        model: "fake-planner",
+        latencyMs: 1,
+        usage: { inputTokens: 40, cachedInputTokens: 0, outputTokens: 12, costUsd: null },
+      };
+    },
+  };
+}
+
+const beforeTurn = (anchor: number, fineDetail = false): RecallPlan => ({
+  moment: { kind: "conversation", relation: "before", anchors: [anchor] },
+  fineDetail,
+});
 
 function luma(fill: number, width = 16, height = 16) {
   const data = new Uint8Array(width * height).fill(fill);
@@ -124,8 +152,10 @@ describe("CameraSessions ($0-idle ring, unified sender state, metering, swap con
       },
     };
 
+    const planRequests: VisionRequest[] = [];
     const cameras = new CameraSessions({
       examiner,
+      recallPlanner: fakePlanner({ moment: { kind: "earlier" }, fineDetail: false }, planRequests),
       note: (sessionId, note) => {
         notes.push({ sessionId, note });
         return true;
@@ -141,6 +171,7 @@ describe("CameraSessions ($0-idle ring, unified sender state, metering, swap con
     expect(cameras.isOn("call-1", 1)).toBe(true);
     expect(cameras.isOn("call-1", 2)).toBe(false);
     expect(visionRequests).toHaveLength(0);
+    expect(planRequests).toHaveLength(0);
     expect(notes.every((entry) => entry.note.kind === "on")).toBe(true);
     expect(cameras.bufferStats("call-1")?.keyFrames).toBeGreaterThanOrEqual(1);
 
@@ -150,6 +181,11 @@ describe("CameraSessions ($0-idle ring, unified sender state, metering, swap con
     expect(visionRequests).toHaveLength(1);
     expect(visionRequests[0]!.purpose).toBe("examine");
     expect(visionRequests[0]!.frames.length).toBeGreaterThanOrEqual(2);
+    // The planner read the question without images before any frame was chosen.
+    expect(planRequests).toHaveLength(1);
+    expect(planRequests[0]!.purpose).toBe("plan");
+    expect(planRequests[0]!.frames).toEqual([]);
+    expect(planRequests[0]!.context).toContain("Where did I put the mug earlier?");
 
     cameras.stop("call-1", "cam-11111111");
     expect(cameras.isOn("call-1")).toBe(false);
@@ -813,7 +849,7 @@ describe("CameraSessions ($0-idle ring, unified sender state, metering, swap con
     clock = 700_000;
     cameras.frame(upload(700_000, { luma: sharpCheckeredLuma("br") }));
     const expiredPreSwap = cameras.inspectLiveVideo("call-1", {
-      question: "What red pen did I show 11 minutes ago?",
+      moment: { kind: "seconds_ago", seconds: 660 },
     });
     expect(expiredPreSwap.diagnosis).toBe("history_expired");
     expect(expiredPreSwap.historyStatus).toBe("expired");
@@ -923,8 +959,13 @@ describe("CameraSessions ($0-idle ring, unified sender state, metering, swap con
         };
       },
     };
+    const planRequests: VisionRequest[] = [];
     const cameras = new CameraSessions({
       examiner,
+      recallPlanner: fakePlanner(
+        (request) => beforeTurn(0, request.context.includes("serial number")),
+        planRequests,
+      ),
       cropFrame: (frame, region) => ({
         ...frame,
         id: `${frame.id}-crop-${region.label}`,
@@ -976,6 +1017,10 @@ describe("CameraSessions ($0-idle ring, unified sender state, metering, swap con
     expect(reqFrames.some((frame) => frame.atMs >= 146_000 && frame.atMs <= 147_000)).toBe(true);
     expect(reqFrames.some((frame) => frame.id.includes("-crop-"))).toBe(true);
     expect(visionRequests[0]!.context).toContain("Fine-OCR mode");
+    // The planner saw the conversation turns by number, with their age, to place the question.
+    expect(planRequests[0]!.context).toContain(
+      "0. 2:21 ago: Let's debug the router firmware and WAN settings now.",
+    );
 
     // 2) Advance past 10-minute retention (t=900s) so pre-router frames expire -> ask() refuses honestly with ZERO examiner calls!
     feedKey(900_000, sharpCheckeredLuma("tr"));
@@ -983,7 +1028,7 @@ describe("CameraSessions ($0-idle ring, unified sender state, metering, swap con
     cameras.frame(upload(901_000, { luma: sharpCheckeredLuma("tr") }));
 
     const expiredRecall = await cameras.recallHistory("call-1", {
-      question: "What did I hold up before the router discussion?",
+      plan: beforeTurn(0),
       transcriptAnchors,
     });
     expect(expiredRecall.historyStatus).toBe("expired");
@@ -1021,6 +1066,7 @@ describe("CameraSessions ($0-idle ring, unified sender state, metering, swap con
     };
     const cameras = new CameraSessions({
       examiner,
+      recallPlanner: fakePlanner({ moment: { kind: "earlier" }, fineDetail: false }),
       note: () => true,
       now: () => clock,
     });
@@ -1418,6 +1464,81 @@ describe("CameraSessions ($0-idle ring, unified sender state, metering, swap con
     }
   });
 
+  test("an unreadable plan leaves recall unnarrowed and says so; a caller's plan skips the planner", async () => {
+    let clock = 0;
+    const examined: VisionRequest[] = [];
+    const planned: VisionRequest[] = [];
+    const logs: string[] = [];
+    const usage: string[] = [];
+    let plannerText = "I think they mean a while ago.";
+    const cameras = new CameraSessions({
+      examiner: createFakeVision((request) => {
+        examined.push(request);
+        return "SEEN f\nA red pen.";
+      }),
+      recallPlanner: {
+        model: "fake-planner",
+        async look(request) {
+          planned.push(request);
+          request.onUsage?.({ createdAt: "2026-12-21T00:00:00Z", requestId: "plan-1" });
+          return {
+            ok: true,
+            text: plannerText,
+            model: "fake-planner",
+            latencyMs: 1,
+            usage: { inputTokens: 40, cachedInputTokens: 0, outputTokens: 12, costUsd: null },
+          };
+        },
+      },
+      onExaminerUsage: (receipt) => usage.push(receipt.model),
+      log: (message) => logs.push(message),
+      note: () => true,
+      now: () => clock,
+    });
+    for (let i = 0; i < 6; i += 1) {
+      for (const t of [i * 60_000, i * 60_000 + 1_500]) {
+        clock = t;
+        cameras.frame(upload(t, { luma: patternedLuma(i) }));
+      }
+    }
+
+    // The planner's reply is not a plan: no wording is guessed at, the examiner sees the kept
+    // history with scene times and is told the frames were not narrowed.
+    expect(await cameras.ask("call-1", "What pen did I show a few minutes ago?")).toBe(
+      "A red pen.",
+    );
+    expect(planned).toHaveLength(1);
+    expect(usage).toContain("fake-planner");
+    expect(logs.some((line) => line.includes("recall not planned"))).toBe(true);
+    expect(examined[0]!.context).toContain("not narrowed to a moment the question names");
+    expect(examined[0]!.frames.some((frame) => frame.atMs <= 120_000)).toBe(true);
+
+    // A structured plan with three minutes ago narrows the window around 2:00.
+    plannerText =
+      '```json\n{"moment":{"kind":"seconds_ago","seconds":180},"fineDetail":false}\n```';
+    await cameras.ask("call-1", "What pen did I show three minutes ago?");
+    expect(planned).toHaveLength(2);
+    expect(examined[1]!.context).not.toContain("not narrowed");
+    expect(examined[1]!.frames.length).toBeGreaterThan(0);
+    expect(
+      examined[1]!.frames.every((frame) => frame.atMs >= 90_000 && frame.atMs <= 150_000),
+    ).toBe(true);
+
+    // A plan the caller already holds (for example from a tool call) is used as given.
+    await cameras.ask("call-1", "Whatever was said", {
+      plan: { moment: { kind: "just_now" }, fineDetail: true, region: "top-left" },
+    });
+    expect(planned).toHaveLength(2);
+    expect(examined[2]!.frames.every((frame) => frame.atMs >= 286_500)).toBe(true);
+    expect(examined[2]!.context).toContain("Fine-OCR mode");
+
+    // A conversation moment naming a turn that was never supplied is reported, not guessed.
+    const unknownTurn = await cameras.recallHistory("call-1", { plan: beforeTurn(4) });
+    expect(unknownTurn.temporalAnchor.matched).toBe(false);
+    expect(unknownTurn.temporalAnchor.diagnostic).toContain("names no turn");
+    cameras.closeAll();
+  });
+
   test("P1 #4: uses per-frame historical highDetailCropRect, writes honest Fine-OCR prompt text, and survives cropFrame exceptions", async () => {
     let clock = 0;
     const visionRequests: VisionRequest[] = [];
@@ -1437,6 +1558,7 @@ describe("CameraSessions ($0-idle ring, unified sender state, metering, swap con
 
     const cameras = new CameraSessions({
       examiner,
+      recallPlanner: fakePlanner(beforeTurn(0, true)),
       note: () => true,
       now: () => clock,
     });
@@ -1534,7 +1656,7 @@ describe("CameraSessions ($0-idle ring, unified sender state, metering, swap con
 
     // 1) Unix wall-clock anchors (Date.now() >= 1e12) in default "auto" mode -> resolves to scene 180_000!
     const wallRecall = await cameras.recallHistory("call-1", {
-      question: "What did I show before the router discussion?",
+      plan: beforeTurn(0),
       transcriptAnchors: [
         { atMs: baseWallMs + 180_000, text: "Let's check the router firmware settings." },
       ],
@@ -1546,7 +1668,7 @@ describe("CameraSessions ($0-idle ring, unified sender state, metering, swap con
 
     // 2) Monotonic performance.now() anchors with anchorTimebase: "wall" (and "monotonic") -> resolves to scene 180_000!
     const monoExplicit = await cameras.recallHistory("call-1", {
-      question: "What did I show before the router discussion?",
+      plan: beforeTurn(0),
       anchorTimebase: "wall",
       transcriptAnchors: [
         { atMs: 10_000 + 180_000, text: "Let's check the router firmware settings." },
@@ -1557,7 +1679,7 @@ describe("CameraSessions ($0-idle ring, unified sender state, metering, swap con
 
     // 3) Monotonic performance.now() batch in "auto" mode when recent anchor lies past sceneNow in [startedAt, now]
     const monoAuto = await cameras.recallHistory("call-1", {
-      question: "What did I show before the router discussion?",
+      plan: beforeTurn(0),
       transcriptAnchors: [
         { atMs: 10_000 + 180_000, text: "Let's check the router firmware settings." },
         { atMs: 10_000 + 298_000, text: "And we wrapped up the meeting." },
@@ -1606,7 +1728,7 @@ describe("CameraSessions ($0-idle ring, unified sender state, metering, swap con
     expect(postSwapTarget.diagnosis).toBe("never_transmitted");
 
     const postSwapJustNow = cameras.inspectLiveVideo("call-1", {
-      question: "What did I hold up just now?",
+      moment: { kind: "just_now" },
     });
     expect(postSwapJustNow.diagnosis).toBe("never_transmitted");
 
@@ -1810,7 +1932,7 @@ describe("CameraSessions ($0-idle ring, unified sender state, metering, swap con
     cameras.frame(upload(23_000, { luma: sharpCheckeredLuma("br") }));
 
     const sceneRecall = await cameras.recallHistory("call-1", {
-      question: "What did I show before the router config?",
+      plan: beforeTurn(0),
       transcriptAnchors: [{ atMs: 25_000, text: "router config" }],
     });
     expect(sceneRecall.temporalAnchor.anchorAtMs).toBe(25_000);
@@ -1825,6 +1947,7 @@ describe("CameraSessions ($0-idle ring, unified sender state, metering, swap con
         seenContexts.push(req.context);
         return "SEEN: f\nBlue mug.";
       }),
+      recallPlanner: fakePlanner(UNSPECIFIED_RECALL_PLAN),
     });
     cameras2.frame(upload(0, { luma: sharpCheckeredLuma("tl") }));
     clock2 = 700_000;
@@ -2294,7 +2417,11 @@ test("camera receipts include each billed attempt, preserve call ownership and o
     db.usage.upsertVoiceUsage({ ...owner, providerSessionId: "leg", activeSeconds: 15 });
     cameras.frame(upload(0));
     expect(receipts).toHaveLength(0);
-    await cameras.ask("call-1", "private prompt", { usageOwner: owner });
+    // A plan from the caller skips the planner, so only the examiner's two requests are metered.
+    await cameras.ask("call-1", "private prompt", {
+      usageOwner: owner,
+      plan: UNSPECIFIED_RECALL_PLAN,
+    });
     expect(sent).toBe(2);
     expect(receipts).toHaveLength(2);
     expect(db.usage.callRollup("call-1", "origin")).toMatchObject({
@@ -2304,7 +2431,7 @@ test("camera receipts include each billed attempt, preserve call ownership and o
     });
     await cameras.inspectSilentVisual("call-1", undefined, owner);
     expect(db.usage.callRollup("call-1", "origin").costBasis.missing).toBe(1);
-    await cameras.ask("call-1", "private prompt");
+    await cameras.ask("call-1", "private prompt", { plan: UNSPECIFIED_RECALL_PLAN });
     expect(db.usage.callRollup("call-1", "origin").costBasis.missing).toBe(1);
     expect(db.usage.monthlyRollup(new Date().toISOString().slice(0, 7)).costBasis.missing).toBe(2);
     expect(JSON.stringify(receipts)).not.toMatch(/prompt|private|frame|image|fixture|jpeg/);

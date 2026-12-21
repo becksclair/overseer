@@ -962,7 +962,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
     expect(voiceCallControls).toEqual({
       endVoiceCallBoundOnOperator: true,
       gatewayHangupRoutingEnabled: true,
-      spokenFarewellClientActive: true,
+      spokenFarewellClientActive: false,
     });
 
     analysisSocket.emit({
@@ -1279,13 +1279,19 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
       },
       recordCalls: mode === "recorded",
       onDiagnostic: (event) => diagnostics.push(event),
+      // The judge's verdicts for the words these scenes speak. The Analysis Mode and recall
+      // judges hear the caller's private words; the ordinary judge must never see them.
       classify: async (req) => {
-        diagnostics.push(req);
+        if (req.analysis !== "active" && req.analysis !== "recall") diagnostics.push(req);
+        const text = req.dialogue.at(-1)?.text;
+        if (req.analysis === "active" && text === "Kate, exit analysis mode and forget this.")
+          return "analysis_forget";
+        if (req.analysis === "recall" && text === "What labeled findings did we keep?")
+          return "analysis_recall";
         return "none";
       },
       timing: {
         userTurnGapMs: 15,
-        analysisPhraseGapMs: 15,
         analysisQuestionGapMs: 15,
         assistantTurnGapMs: 15,
         callEndPlayoutBufferMs: 1,

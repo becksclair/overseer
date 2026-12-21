@@ -237,6 +237,7 @@ export type OperatorToolBinding = {
   recallVoiceTurns?: () => Promise<VoiceRecall | undefined>;
   /** Live desktop grant for this dispatch only. The host can pause each inference for speech. */
   desktop?: {
+    lookupMode?: "ordinary" | "fresh" | "poll";
     isCurrent: () => boolean;
     beforeSend: () => Promise<boolean>;
     /** Reads to run before the first inference, so it starts from the current screen. They run

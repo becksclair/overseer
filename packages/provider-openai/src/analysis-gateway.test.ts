@@ -6,7 +6,38 @@ import {
   type LiveAnalysisQuestion,
   type LiveTurn,
   type OrdinaryDialogue,
+  type TurnIntent,
 } from "./index.ts";
+import type { TurnIntentRequest } from "./intent.ts";
+
+/**
+ * The turn judge's verdicts for the utterances these scenes speak. Entering is judged on
+ * ordinary turns, leaving on turns inside Analysis Mode. Anything else is a question.
+ */
+const ENTER: TurnIntent = "analysis";
+const VERDICTS: Record<string, { available?: TurnIntent; active?: TurnIntent }> = {
+  "Enter analysis mode": { available: ENTER },
+  "Kate, enter analysis mode": { available: ENTER },
+  "Kate, freeze all motor functions.": { available: ENTER },
+  "Kate, freeze all motor functions": { available: ENTER },
+  "Kate, exit analysis mode": { active: "analysis_exit" },
+  "Kate, exit analysis mode.": { active: "analysis_exit" },
+  "Exit analysis mode": { active: "analysis_exit" },
+  "Kate, exit analysis mode and forget this": { active: "analysis_forget" },
+  "Kate, exit analysis mode and forget this.": { active: "analysis_forget" },
+  "Marta, congela todas las funciones motoras": { available: ENTER },
+  "Marta, activa modo análisis": { available: ENTER, active: ENTER },
+  Kate: { active: "unsure" },
+  Cate: { active: "unsure" },
+};
+
+function judged(request: TurnIntentRequest, extra: typeof VERDICTS = {}): TurnIntent {
+  const text = request.dialogue.at(-1)?.text.trim() ?? "";
+  const verdict = extra[text] ?? VERDICTS[text];
+  if (request.analysis === "available") return verdict?.available ?? "none";
+  if (request.analysis === "active") return verdict?.active ?? "none";
+  return "none";
+}
 
 test("Live Retry-After blocks even a fresh media offer before the cooldown ends", async () => {
   let posts = 0;
@@ -55,6 +86,7 @@ async function setupAnalysisCall(
     assistantName?: string;
     recordCalls?: boolean;
     onAnalysisQuestion?: (q: LiveAnalysisQuestion) => Promise<string | undefined>;
+    verdicts?: typeof VERDICTS;
     timing?: Partial<NonNullable<ConstructorParameters<typeof OpenAiLiveGateway>[0]["timing"]>>;
   } = {},
 ) {
@@ -76,7 +108,7 @@ async function setupAnalysisCall(
       userTurnGapMs: 15,
       assistantTurnGapMs: 15,
       delegatedTurnGapMs: 10,
-      missedDelegationMs: 25,
+      missedDelegationMs: 10,
       idleNudgeQuietMs: 15,
       reconnectMinMs: 10,
       reconnectMaxMs: 20,
@@ -90,7 +122,7 @@ async function setupAnalysisCall(
     },
     classify: async (req) => {
       classifyCalls.push(req);
-      return "none";
+      return judged(req, options.verdicts);
     },
     judgeRegister: async (dialogue) => {
       registerCalls.push(dialogue);
@@ -213,7 +245,7 @@ async function setupAnalysisCall(
 }
 
 describe("OpenAiLiveGateway Analysis Mode", () => {
-  test("enters via exact voice phrase, freezes identity hints/register/watch/Hindsight, routes turns to Analysis Brain, and exits cleanly", async () => {
+  test("enters on the judge's verdict, freezes identity hints/register/watch/Hindsight, routes turns to Analysis Brain, and exits cleanly", async () => {
     const ctx = await setupAnalysisCall();
 
     // Normal pre-analysis turn establishes dialogue and triggers register.
@@ -305,7 +337,13 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
 
     expect(ctx.questions).toHaveLength(1);
     expect(ctx.questions[0]!.text).toBe("What affect probabilities were detected?");
-    expect(ctx.classifyCalls.length).toBe(classifyBefore);
+    // Only the private Analysis Mode judge hears it, without the ordinary conversation.
+    expect(ctx.classifyCalls.slice(classifyBefore)).toEqual([
+      expect.objectContaining({
+        analysis: "active",
+        dialogue: [{ role: "user", text: "What affect probabilities were detected?" }],
+      }),
+    ]);
     expect(ctx.registerCalls.length).toBe(registerBefore);
     expect(ctx.functionCalls).toHaveLength(0);
     expect(ctx.ordinary.length).toBe(ordinaryBefore);
@@ -323,10 +361,10 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
         ),
     ).toBe(true);
 
-    // All Analysis Mode turns passed to onTurn are flagged analysis: true.
+    // All Analysis Mode turns passed to onTurn are flagged analysis: true. The request to
+    // enter was an ordinary turn until the judge decided it.
     const analysisTurns = ctx.turns.filter((t) => t.analysis);
     expect(analysisTurns.map((t) => t.text)).toEqual([
-      "Kate, freeze all motor functions.",
       "What affect probabilities were detected?",
       "Detected tired at 0.72.",
     ]);
@@ -436,7 +474,13 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
     ctx.socket.emit({ type: "session.delegation.created", delegation: { id: "del-late" } });
     await Bun.sleep(185);
     expect(ctx.gateway.callStateSnapshot("sess-analysis")).toBeUndefined();
-    expect(ctx.classifyCalls).toEqual([]);
+    // Only the private question reached the judge. Nothing after the exit did.
+    expect(ctx.classifyCalls).toEqual([
+      expect.objectContaining({
+        analysis: "active",
+        dialogue: [{ role: "user", text: "private-fallback-question" }],
+      }),
+    ]);
     expect(ctx.functionCalls).toEqual([]);
     expect(JSON.stringify(ctx.diagnostics)).not.toContain("private-fallback");
     expect(ctx.turns.filter((turn) => !turn.analysis)).toEqual([]);
@@ -544,110 +588,56 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
     ctx.gateway.closeCall("sess-analysis");
   });
 
-  test("tightens enter-phrase trigger on speech_stopped and flushes immediately on assistant onset without false positives", async () => {
-    // Use realistic slow userTurnGapMs (1600ms) so fast trigger behavior is clearly proven.
+  test("only the judge's verdict enters, never the words alone", async () => {
     const ctx = await setupAnalysisCall({
-      timing: { userTurnGapMs: 1_600, analysisPhraseGapMs: 120, assistantTurnGapMs: 40 },
+      verdicts: {
+        "Kate, three solmotor functions": { available: "analysis" },
+        "Kate, enter analysis mode later.": { available: "none" },
+      },
     });
-
-    // 1. Continuation after enter phrase (" later") cancels the fast timer and never falsely enters.
-    ctx.emitUserDelta("Kate, enter analysis mode");
-    await Bun.sleep(40);
-    ctx.emitUserDelta(" later.");
-    await Bun.sleep(160);
+    // Without a verdict, the exact usual command is just conversation.
+    await ctx.speakUser("Kate, enter analysis mode later.");
     expect(ctx.gateway.isAnalysisMode("sess-analysis")).toBe(false);
+    expect(ctx.classifyCalls.at(-1)).toMatchObject({ analysis: "available" });
+    expect(ctx.gateway.recentDialogue("sess-analysis", 4).map((t) => t.text)).toEqual([
+      "Kate, enter analysis mode later.",
+    ]);
 
-    // Flush the non-matching turn via exit-wait or clear by closing and starting fresh call.
+    // A garbled transcript the judge understands enters, and leaves the conversation.
+    await ctx.speakUser("Kate, three solmotor functions");
+    expect(ctx.gateway.isAnalysisMode("sess-analysis")).toBe(true);
+    expect(ctx.modeChanges.at(-1)).toMatchObject({ active: true, source: "voice" });
+    const snapshot = ctx.gateway.callStateSnapshot("sess-analysis")!.voiceTriggers;
+    expect(snapshot).toMatchObject({ assistantName: "Kate", decidedBy: "turn_judge" });
+    expect(snapshot.recentEvaluations.at(-1)).toMatchObject({
+      inAnalysisMode: false,
+      decision: "enter",
+      rawText: "Kate, three solmotor functions",
+    });
+    expect(JSON.stringify(snapshot)).not.toMatch(/phrase/i);
     ctx.gateway.closeCall("sess-analysis");
-
-    // 2. Exact enter phrase + speech_stopped enters well before userTurnGapMs (<= 150ms vs 1600ms).
-    const ctx2 = await setupAnalysisCall({
-      timing: { userTurnGapMs: 1_600, analysisPhraseGapMs: 250, assistantTurnGapMs: 40 },
-    });
-    ctx2.emitUserDelta("Kate, enter analysis mode");
-    ctx2.emitSpeechStopped();
-    await Bun.sleep(150);
-    expect(ctx2.gateway.isAnalysisMode("sess-analysis")).toBe(true);
-
-    // 3. Plain "Kate, exit analysis mode" does NOT cut off a pause before "and forget this".
-    ctx2.emitUserDelta("Kate, exit analysis mode");
-    await Bun.sleep(300);
-    expect(ctx2.gateway.isAnalysisMode("sess-analysis")).toBe(true);
-    ctx2.emitUserDelta(" and forget this");
-    ctx2.emitSpeechStopped();
-    await Bun.sleep(150);
-    expect(ctx2.gateway.isAnalysisMode("sess-analysis")).toBe(false);
-    expect(ctx2.modeChanges.at(-1)).toMatchObject({ active: false, forget: true, source: "voice" });
-    ctx2.gateway.closeCall("sess-analysis");
-
-    // 4. Assistant onset while open user turn already matches enter phrase flushes synchronously.
-    const ctx3 = await setupAnalysisCall({
-      timing: { userTurnGapMs: 1_600, analysisPhraseGapMs: 400, assistantTurnGapMs: 30 },
-    });
-    ctx3.emitUserDelta("Kate, freeze all motor functions");
-    ctx3.emitAssistantDelta("Mm-hmm.");
-    expect(ctx3.gateway.isAnalysisMode("sess-analysis")).toBe(true);
-    await Bun.sleep(60);
-    const assistantTurn = ctx3.turns.find((t) => t.role === "assistant" && t.text === "Mm-hmm.");
-    expect(assistantTurn?.analysis).toBe(true);
-
-    // 5. Assistant onset during a pause after plain "Kate, exit analysis mode" does NOT flush
-    // prematurely with forget: false before "and forget this" arrives.
-    ctx3.emitUserDelta("Kate, exit analysis mode");
-    ctx3.emitAssistantDelta("Sure.");
-    expect(ctx3.gateway.isAnalysisMode("sess-analysis")).toBe(true);
-    ctx3.emitUserDelta(" and forget this");
-    ctx3.emitSpeechStopped();
-    await Bun.sleep(150);
-    expect(ctx3.gateway.isAnalysisMode("sess-analysis")).toBe(false);
-    expect(ctx3.modeChanges.at(-1)).toMatchObject({ active: false, forget: true, source: "voice" });
-    ctx3.gateway.closeCall("sess-analysis");
-
-    // 6. speech_started mid-sentence cancels the fast 100ms timer so lagged continuation words do not falsely enter.
-    const ctx4 = await setupAnalysisCall({
-      timing: { userTurnGapMs: 600, analysisPhraseGapMs: 120, assistantTurnGapMs: 30 },
-    });
-    ctx4.emitUserDelta("Kate, enter analysis mode");
-    ctx4.emitSpeechStopped();
-    await Bun.sleep(40);
-    ctx4.emitSpeechStarted();
-    await Bun.sleep(140);
-    expect(ctx4.gateway.isAnalysisMode("sess-analysis")).toBe(false);
-    ctx4.emitUserDelta(" tomorrow.");
-    await Bun.sleep(650);
-    expect(ctx4.gateway.isAnalysisMode("sess-analysis")).toBe(false);
-
-    // 7. speech_stopped on a normal turn does NOT extend its already-running userTurnGapMs deadline.
-    const ctx5 = await setupAnalysisCall({
-      timing: { userTurnGapMs: 180, analysisPhraseGapMs: 80, assistantTurnGapMs: 30 },
-    });
-    ctx5.emitUserDelta("Just checking the weather.");
-    await Bun.sleep(100);
-    ctx5.emitSpeechStopped();
-    await Bun.sleep(110);
-    expect(
-      ctx5.turns.some((t) => t.role === "user" && t.text === "Just checking the weather."),
-    ).toBe(true);
-    ctx4.gateway.closeCall("sess-analysis");
-    ctx5.gateway.closeCall("sess-analysis");
   });
 
-  test("dispatches Analysis Mode questions quickly on speech_stopped/delegation without cutting off mid-question pauses or plain exit", async () => {
+  test("an external caller's words are never judged for Analysis Mode", async () => {
+    const ctx = await setupAnalysisCall();
+    const request = (ctx.gateway as any).calls.get("sess-analysis");
+    request.sessionChannel = "phone_call";
+    await ctx.speakUser("Kate, freeze all motor functions.");
+    expect(ctx.gateway.isAnalysisMode("sess-analysis")).toBe(false);
+    expect(ctx.classifyCalls.some((c) => (c as TurnIntentRequest).analysis)).toBe(false);
+    ctx.gateway.closeCall("sess-analysis");
+  });
+
+  test("dispatches Analysis Mode questions quickly on speech_stopped/delegation without cutting off mid-question pauses", async () => {
     const ctx = await setupAnalysisCall({
       timing: {
         userTurnGapMs: 1_200,
-        analysisPhraseGapMs: 120,
         analysisQuestionGapMs: 140,
         delegatedTurnGapMs: 800,
         assistantTurnGapMs: 30,
       },
     });
-
-    // Real ASR garble of "Kate, freeze all motor functions" enters Analysis Mode quickly.
-    ctx.emitUserDelta("Kate, three solmotor functions");
-    ctx.emitSpeechStopped();
-    await Bun.sleep(150);
-    expect(ctx.gateway.isAnalysisMode("sess-analysis")).toBe(true);
+    ctx.gateway.setAnalysisMode("sess-analysis", true, { source: "ui" });
 
     // Diagnostic question + speech_stopped dispatches quickly (well under 1200ms userTurnGapMs).
     const beforeFast = ctx.questions.length;
@@ -685,303 +675,168 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
     expect(ctx.questions.slice(beforePaused).map((q) => q.text)).toEqual([
       "What did the affect judge score just now?",
     ]);
+    ctx.gateway.closeCall("sess-analysis");
+  });
 
-    // Mid-question delegation followed by speech_started + streaming deltas does NOT snap back to 200ms while speaking.
-    const beforeDelegatedPause = ctx.questions.length;
-    ctx.emitUserDelta("Why did the");
-    ctx.socket.emit({
-      type: "session.delegation.created",
-      event_id: "ev-del-mid",
-      delegation: { id: "del-mid-1", type: "delegation", target: "client" },
+  test("an exit waits for the caller to finish, so what they add can make it a forget", async () => {
+    const ctx = await setupAnalysisCall({
+      timing: { userTurnGapMs: 300, analysisQuestionGapMs: 40, assistantTurnGapMs: 30 },
+      verdicts: { "and forget this": { active: "analysis_forget" } },
     });
-    await Bun.sleep(40);
-    ctx.emitSpeechStarted();
-    await Bun.sleep(40);
-    ctx.emitUserDelta(" affect judge");
-    await Bun.sleep(240);
-    expect(ctx.questions.length).toBe(beforeDelegatedPause);
-    ctx.emitUserDelta(" suppress that cue?");
-    ctx.emitSpeechStopped();
-    await Bun.sleep(200);
-    expect(ctx.questions.slice(beforeDelegatedPause).map((q) => q.text)).toEqual([
-      "Why did the affect judge suppress that cue?",
-    ]);
+    ctx.gateway.setAnalysisMode("sess-analysis", true, { source: "ui" });
 
-    // Chunked "Kate, exit analysis mode" + speech_stopped + " and" + delayed " forget this" stays on userTurnGapMs until complete.
     ctx.emitUserDelta("Kate, exit analysis mode");
     ctx.emitSpeechStopped();
-    await Bun.sleep(220);
-    expect(ctx.gateway.isAnalysisMode("sess-analysis")).toBe(true);
-    ctx.emitUserDelta(" and");
-    await Bun.sleep(260);
-    expect(ctx.gateway.isAnalysisMode("sess-analysis")).toBe(true);
-    ctx.emitUserDelta(" forget this");
-    await Bun.sleep(160);
+    await Bun.sleep(120);
+    // The judge said exit, but the caller is still talking.
+    expect(ctx.classifyCalls.at(-1)).toMatchObject({ analysis: "active" });
+    ctx.emitSpeechStarted();
+    ctx.emitUserDelta("and forget this");
+    ctx.emitSpeechStopped();
+    await Bun.sleep(120);
     expect(ctx.gateway.isAnalysisMode("sess-analysis")).toBe(false);
     expect(ctx.modeChanges.at(-1)).toMatchObject({ active: false, forget: true, source: "voice" });
+    // The second judgment saw both utterances. Neither reached the analysis.
+    expect(ctx.classifyCalls.at(-1)).toMatchObject({
+      analysis: "active",
+      dialogue: [
+        { role: "user", text: "Kate, exit analysis mode" },
+        { role: "user", text: "and forget this" },
+      ],
+    });
+    expect(ctx.questions).toEqual([]);
     ctx.gateway.closeCall("sess-analysis");
   });
 
-  test("supports split-address triggers, strips ASR paralinguistic tags, and records full trigger/query telemetry", async () => {
+  test("a plain exit lands once the caller has finished", async () => {
     const ctx = await setupAnalysisCall({
-      timing: {
-        userTurnGapMs: 30,
-        analysisPhraseGapMs: 25,
-        analysisQuestionGapMs: 25,
-        analysisAddressWindowMs: 5_000,
-        assistantTurnGapMs: 20,
-      },
+      timing: { userTurnGapMs: 100, analysisQuestionGapMs: 20 },
     });
-
-    // 1. Near-miss without prior assistant address records structured telemetry in both diagnostics & callStateSnapshot.
-    await ctx.speakUser("Enter analysis mode");
-    expect(ctx.gateway.isAnalysisMode("sess-analysis")).toBe(false);
-    const snap1 = ctx.gateway.callStateSnapshot("sess-analysis");
-    expect(snap1?.voiceTriggers.recentEvaluations).toHaveLength(1);
-    expect(snap1?.voiceTriggers.recentEvaluations[0]).toMatchObject({
-      matched: false,
-      reason: "missing_assistant_name",
-      rawText: "Enter analysis mode",
-      cleanedText: "Enter analysis mode",
-    });
-    expect(
-      ctx.diagnostics.some(
-        (d) =>
-          d.type === "analysis.trigger" &&
-          d.matched === false &&
-          d.reason === "missing_assistant_name",
-      ),
-    ).toBe(true);
-
-    // 2. Bare address turn ("Cate") followed by assistant "Mhm." then "Enter analysis mode" triggers via split_address.
-    await ctx.speakUser("Cate");
-    expect(ctx.gateway.callStateSnapshot("sess-analysis")?.voiceTriggers.priorAddressActive).toBe(
-      true,
-    );
-    await ctx.speakAssistant("Mhm.");
-    await ctx.speakUser("Enter analysis mode");
-    expect(ctx.gateway.isAnalysisMode("sess-analysis")).toBe(true);
-    const snap2 = ctx.gateway.callStateSnapshot("sess-analysis");
-    expect(snap2?.voiceTriggers.recentEvaluations.at(-1)).toMatchObject({
-      matched: true,
-      kind: "enter",
-      via: "split_address",
-      rawText: "Enter analysis mode",
-    });
-
-    // 3. Diagnostic questions about triggers do NOT self-record as negation_or_question misses,
-    //    while non-question in-analysis near-misses record in RAM and redact all prose from diagnostics.
-    const triggerCountBeforeQuestion =
-      ctx.gateway.callStateSnapshot("sess-analysis")?.voiceTriggers.recentEvaluations.length ?? 0;
-    await ctx.speakUser("Why did enter analysis mode miss earlier?");
-    await Bun.sleep(40);
-    expect(
-      ctx.gateway.callStateSnapshot("sess-analysis")?.voiceTriggers.recentEvaluations.length,
-    ).toBe(triggerCountBeforeQuestion);
-    expect(
-      ctx.diagnostics.some(
-        (d) =>
-          d.type === "analysis.query" &&
-          d.stage === "started" &&
-          d.questionLength === "Why did enter analysis mode miss earlier?".length,
-      ),
-    ).toBe(true);
-    expect(
-      ctx.diagnostics.some(
-        (d) =>
-          d.type === "analysis.query" &&
-          d.stage === "completed" &&
-          typeof d.durationMs === "number",
-      ),
-    ).toBe(true);
-
-    const inAnalysisNearMiss = "[sigh ]Kate, exit analysis mode secret-token-99";
-    await ctx.speakUser(inAnalysisNearMiss);
-    await Bun.sleep(40);
-    const inAnalysisTriggerDiag = ctx.diagnostics.find(
-      (d) => d.type === "analysis.trigger" && d.inAnalysisMode === true,
-    );
-    expect(inAnalysisTriggerDiag).toMatchObject({
-      inAnalysisMode: true,
-      matched: false,
-      reason: "extra_trailing_words",
-      rawLength: inAnalysisNearMiss.length,
-    });
-    expect(inAnalysisTriggerDiag?.rawText).toBeUndefined();
-    expect(inAnalysisTriggerDiag?.cleanedText).toBeUndefined();
-    expect(inAnalysisTriggerDiag?.detail).toBeUndefined();
-    expect(inAnalysisTriggerDiag?.strippedTags).toBeUndefined();
-    expect(JSON.stringify(ctx.diagnostics)).not.toContain("secret-token-99");
-
-    // Snapshot cloning: mutating returned evaluations must not mutate gateway state.
-    const cloned = ctx.gateway.callStateSnapshot("sess-analysis")!;
-    cloned.voiceTriggers.recentEvaluations[0]!.rawText = "MUTATED";
-    cloned.voiceTriggers.recentEvaluations.at(-1)?.strippedTags?.push("MUTATED_TAG");
-    const freshSnap = ctx.gateway.callStateSnapshot("sess-analysis")!;
-    expect(freshSnap.voiceTriggers.recentEvaluations[0]!.rawText).toBe("Enter analysis mode");
-    expect(freshSnap.voiceTriggers.recentEvaluations.at(-1)?.strippedTags).toEqual(["[sigh ]"]);
-
-    // 4. Exit with forget clears RAM trigger trace cleanly (and omits text from diagnostics),
-    //    then [sigh ]Cate + please all motor re-enters cleanly.
-    await ctx.speakUser("[clears throat] Kate, exit analysis mode and forget this");
-    expect(ctx.gateway.isAnalysisMode("sess-analysis")).toBe(false);
-    expect(ctx.gateway.callStateSnapshot("sess-analysis")?.voiceTriggers.recentEvaluations).toEqual(
-      [],
-    );
-    const exitTriggerDiag = ctx.diagnostics.find(
-      (d) => d.type === "analysis.trigger" && d.kind === "exit",
-    );
-    expect(exitTriggerDiag).toMatchObject({
-      inAnalysisMode: true,
-      matched: true,
-      kind: "exit",
-      forget: true,
-    });
-    expect(exitTriggerDiag?.rawText).toBeUndefined();
-    expect(exitTriggerDiag?.strippedTags).toBeUndefined();
-
-    ctx.gateway.closeCall("sess-analysis");
-    const fresh = await setupAnalysisCall();
-    await fresh.speakUser("[sigh ]Cate, please, all motor functions");
-    expect(fresh.gateway.isAnalysisMode("sess-analysis")).toBe(true);
-    expect(
-      fresh.gateway.callStateSnapshot("sess-analysis")?.voiceTriggers.recentEvaluations.at(-1),
-    ).toMatchObject({
-      matched: true,
-      kind: "enter",
-      via: "direct",
-      strippedTags: ["[sigh ]"],
-    });
-    fresh.gateway.closeCall("sess-analysis");
-  });
-
-  test("split-address handles assistant onset flush, turn-start window, bare name pause in analysis, expiry, intervening turn, and standby", async () => {
-    const timing = {
-      userTurnGapMs: 260,
-      analysisPhraseGapMs: 25,
-      analysisQuestionGapMs: 25,
-      analysisAddressWindowMs: 140,
-      assistantTurnGapMs: 25,
-    };
-    let ctx = await setupAnalysisCall({ timing });
-
-    // 1. Bare "Cate" followed immediately by assistant "Mhm." before userTurnGapMs elapses flushes
-    //    "Cate" so the next turn does not concatenate into "CateEnter analysis mode".
-    ctx.emitUserDelta("Cate");
-    await Bun.sleep(30);
-    ctx.emitAssistantDelta("Mhm.");
-    await Bun.sleep(40);
-    expect(ctx.gateway.callStateSnapshot("sess-analysis")?.voiceTriggers.priorAddressActive).toBe(
-      true,
-    );
-    ctx.emitUserDelta("Enter analysis mode");
+    ctx.gateway.setAnalysisMode("sess-analysis", true, { source: "ui" });
+    ctx.emitUserDelta("Kate, exit analysis mode.");
+    ctx.emitSpeechStopped();
     await Bun.sleep(60);
     expect(ctx.gateway.isAnalysisMode("sess-analysis")).toBe(true);
-    expect(
-      ctx.gateway.callStateSnapshot("sess-analysis")?.voiceTriggers.recentEvaluations.at(-1),
-    ).toMatchObject({
-      matched: true,
-      kind: "enter",
-      via: "split_address",
-      rawText: "Enter analysis mode",
-    });
-
-    // 2. Inside Analysis Mode, bare "Kate" with speech_stopped waits userTurnGapMs rather than
-    //    fast-dispatching a bogus Analysis Brain query at analysisQuestionGapMs.
-    ctx.emitUserDelta("Kate");
-    ctx.socket.emit({ type: "session.input_audio.speech_stopped" });
-    await Bun.sleep(90);
-    expect(ctx.questions).toHaveLength(0);
-    ctx.emitUserDelta(", exit analysis mode and forget this");
-    ctx.socket.emit({ type: "session.input_audio.speech_stopped" });
-    await Bun.sleep(140);
-    expect(ctx.questions).toHaveLength(0);
+    await Bun.sleep(120);
     expect(ctx.gateway.isAnalysisMode("sess-analysis")).toBe(false);
-
-    ctx.gateway.closeCall("sess-analysis");
-    ctx = await setupAnalysisCall({ timing });
-    // 3. Turn-start window semantics: a split-address exit started inside analysisAddressWindowMs
-    //    remains valid even when userTurnGapMs settle time finishes after the window elapses.
-    ctx.gateway.setAnalysisMode("sess-analysis", true, { source: "ui" });
-    ctx.emitUserDelta("Kate");
-    await Bun.sleep(300); // commits bare "Kate" and opens the 140ms split-address window
-    expect(ctx.gateway.callStateSnapshot("sess-analysis")?.voiceTriggers.priorAddressActive).toBe(
-      true,
-    );
-    await Bun.sleep(70); // turn starts at ~70ms (< 140ms window), settles at ~330ms (> 140ms)
-    ctx.emitUserDelta("Exit analysis mode");
-    await Bun.sleep(310);
-    expect(ctx.gateway.isAnalysisMode("sess-analysis")).toBe(false);
-    expect(
-      ctx.gateway.callStateSnapshot("sess-analysis")?.voiceTriggers.recentEvaluations.at(-1),
-    ).toMatchObject({
-      matched: true,
-      kind: "exit",
-      forget: false,
-      via: "split_address",
-    });
-
-    ctx.gateway.closeCall("sess-analysis");
-    ctx = await setupAnalysisCall({ timing });
-    // 4. True expiry after analysisAddressWindowMs rejects standalone trigger with priorAddressAgeMs.
-    ctx.emitUserDelta("Cate");
-    await Bun.sleep(300);
-    await Bun.sleep(160);
-    expect(ctx.gateway.callStateSnapshot("sess-analysis")?.voiceTriggers.priorAddressActive).toBe(
-      false,
-    );
-    ctx.emitUserDelta("Enter analysis mode");
-    await Bun.sleep(300);
-    expect(ctx.gateway.isAnalysisMode("sess-analysis")).toBe(false);
-    const expiredEval = ctx.gateway
-      .callStateSnapshot("sess-analysis")
-      ?.voiceTriggers.recentEvaluations.at(-1);
-    expect(expiredEval).toMatchObject({
-      matched: false,
-      reason: "missing_assistant_name",
-    });
-    expect(expiredEval?.priorAddressAgeMs).toBeGreaterThanOrEqual(140);
-
-    // 5. An intervening ordinary user turn clears lastAddressOnly.
-    ctx.emitUserDelta("Cate");
-    await Bun.sleep(300);
-    ctx.emitUserDelta("Never mind");
-    await Bun.sleep(300);
-    expect(ctx.gateway.callStateSnapshot("sess-analysis")?.voiceTriggers.priorAddressActive).toBe(
-      false,
-    );
-    ctx.emitUserDelta("Enter analysis mode");
-    await Bun.sleep(300);
-    expect(ctx.gateway.isAnalysisMode("sess-analysis")).toBe(false);
-
-    // 6. Entering standby clears lastAddressOnly.
-    ctx.emitUserDelta("Cate");
-    await Bun.sleep(300);
-    expect(ctx.gateway.callStateSnapshot("sess-analysis")?.voiceTriggers.priorAddressActive).toBe(
-      true,
-    );
-    ctx.socket.emit({ type: "session.paused", event_id: "ev-standby-1" });
-    expect(ctx.gateway.callStateSnapshot("sess-analysis")?.voiceTriggers.priorAddressActive).toBe(
-      false,
-    );
-    ctx.socket.emit({ type: "session.resumed", event_id: "ev-standby-2" });
-    ctx.emitUserDelta("Enter analysis mode");
-    await Bun.sleep(300);
-    expect(ctx.gateway.isAnalysisMode("sess-analysis")).toBe(false);
+    expect(ctx.modeChanges.at(-1)).toMatchObject({ active: false, forget: false, source: "voice" });
     ctx.gateway.closeCall("sess-analysis");
   });
 
-  test("records not_in_analysis_mode, caps trigger trace at 16, resolves punctuation-only names, and logs superseded/failed analysis queries", async () => {
+  test("a bare name in Analysis Mode waits, then reaches the analysis with the question", async () => {
+    const ctx = await setupAnalysisCall();
+    ctx.gateway.setAnalysisMode("sess-analysis", true, { source: "ui" });
+    await ctx.speakUser("Cate");
+    expect(ctx.questions).toEqual([]);
+    await ctx.speakUser("Why did you say that earlier?");
+    expect(ctx.questions.map((q) => q.text)).toEqual(["Cate Why did you say that earlier?"]);
+    ctx.gateway.closeCall("sess-analysis");
+  });
+
+  test("a hangup verdict in Analysis Mode ends the call without its words", async () => {
+    const ctx = await setupAnalysisCall({
+      timing: { userTurnGapMs: 30 },
+      verdicts: { "Hang up on me, private-hangup.": { active: "hangup" } },
+    });
+    ctx.gateway.setAnalysisMode("sess-analysis", true, { source: "ui" });
+    await ctx.speakUser("Hang up on me, private-hangup.");
+    await Bun.sleep(40);
+    expect(ctx.functionCalls).toEqual([
+      expect.objectContaining({
+        name: "end_voice_call",
+        reason: "Caller asked to end the voice call",
+      }),
+    ]);
+    expect(ctx.questions).toEqual([]);
+    expect(JSON.stringify(ctx.diagnostics)).not.toContain("private-hangup");
+    expect(ctx.gateway.callStateSnapshot("sess-analysis")?.voiceTriggers.recentEvaluations).toEqual(
+      [expect.objectContaining({ inAnalysisMode: true, decision: "hangup" })],
+    );
+    ctx.gateway.closeCall("sess-analysis");
+  });
+
+  test("on the owner's phone line, a hangup verdict in Analysis Mode lets the voice model end it", async () => {
+    const ctx = await setupAnalysisCall({
+      timing: { userTurnGapMs: 30, orphanDelegationMs: 30 },
+      verdicts: {
+        "Hang up on me, private-hangup.": { active: "hangup" },
+        "Hang up now, private-late.": { active: "hangup" },
+      },
+    });
+    const gateway = ctx.gateway as any;
+    gateway.calls.get("sess-analysis").sessionChannel = "phone_call";
+    gateway.opts.isExternalPhoneSession = () => false;
+    ctx.gateway.setAnalysisMode("sess-analysis", true, { source: "ui" });
+    const ending = "The caller is ending this call. Say a short goodbye if you haven't already.";
+    const sentBefore = ctx.socket.sent.length;
+
+    // Delegated with the words: the handoff carries the ending note.
+    ctx.emitUserDelta("Hang up on me, private-hangup.");
+    ctx.socket.emit({
+      type: "session.delegation.created",
+      event_id: "ev-del-hangup",
+      delegation: { id: "del-hangup", type: "delegation", target: "client" },
+    });
+    await Bun.sleep(80);
+    const told = (id: string) =>
+      ctx.socket.sent
+        .slice(sentBefore)
+        .filter((m) => m.delegation_id === id)
+        .map((m) => (m as { content?: string; text?: string }).content ?? (m as any).text);
+    expect(told("del-hangup")).toContain(ending);
+
+    // Undelegated words still reach the voice model as the ending note.
+    await ctx.speakUser("Hang up now, private-late.");
+    await Bun.sleep(40);
+    expect(
+      ctx.socket.sent
+        .slice(sentBefore)
+        .filter((m) => m.delegation_id === null && (m as { content?: string }).content === ending),
+    ).toHaveLength(1);
+
+    // A handoff that arrives after the verdict gets the same note.
+    ctx.socket.emit({
+      type: "session.delegation.created",
+      event_id: "ev-del-late",
+      delegation: { id: "del-late-hangup", type: "delegation", target: "client" },
+    });
+    await Bun.sleep(80);
+    expect(told("del-late-hangup")).toContain(ending);
+
+    // The phone line is ended by the voice model's own end_phone_call, never end_voice_call.
+    expect(ctx.functionCalls).toEqual([]);
+    expect(ctx.questions).toEqual([]);
+    expect(JSON.stringify(ctx.diagnostics)).not.toMatch(/private-hangup|private-late/);
+    expect(
+      ctx.gateway
+        .callStateSnapshot("sess-analysis")
+        ?.voiceTriggers.recentEvaluations.map((entry) => entry.decision),
+    ).toEqual(["hangup", "hangup"]);
+    ctx.gateway.closeCall("sess-analysis");
+  });
+
+  test("when the judge fails in Analysis Mode, the words still reach the analysis", async () => {
+    const ctx = await setupAnalysisCall();
+    ctx.gateway.setAnalysisMode("sess-analysis", true, { source: "ui" });
+    const call = (ctx.gateway as any).calls.get("sess-analysis");
+    expect(call).toBeDefined();
+    (ctx.gateway as any).classify = async () => {
+      throw new Error("decisions down");
+    };
+    await ctx.speakUser("What tools do you have?");
+    expect(ctx.questions.map((q) => q.text)).toEqual(["What tools do you have?"]);
+    expect(ctx.gateway.isAnalysisMode("sess-analysis")).toBe(true);
+    ctx.gateway.closeCall("sess-analysis");
+  });
+
+  test("caps the judged trace at 16, keeps private words out of diagnostics, and logs superseded/failed analysis queries", async () => {
     let resolveFirst!: (value: string) => void;
     let callCount = 0;
+    const verdicts: typeof VERDICTS = {};
+    for (let i = 1; i <= 18; i++) verdicts[`Private hangup attempt ${i}`] = { active: "hangup" };
     const ctx = await setupAnalysisCall({
-      assistantName: ",,,",
-      timing: {
-        userTurnGapMs: 25,
-        analysisPhraseGapMs: 20,
-        analysisQuestionGapMs: 20,
-        assistantTurnGapMs: 20,
-      },
+      timing: { userTurnGapMs: 25, analysisQuestionGapMs: 20, assistantTurnGapMs: 20 },
+      verdicts,
       onAnalysisQuestion: async () => {
         callCount++;
         if (callCount === 1) {
@@ -993,44 +848,30 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
       },
     });
 
-    // Punctuation-only assistantName falls back to "Kate" consistently in callStateSnapshot.
-    expect(ctx.gateway.callStateSnapshot("sess-analysis")?.voiceTriggers.assistantName).toBe(
-      "Kate",
-    );
-
-    // Speaking exit while inactive records not_in_analysis_mode.
-    await ctx.speakUser("Kate, exit analysis mode");
-    expect(
-      ctx.gateway.callStateSnapshot("sess-analysis")?.voiceTriggers.recentEvaluations.at(-1),
-    ).toMatchObject({
-      matched: false,
-      kind: "exit",
-      reason: "not_in_analysis_mode",
-    });
-
-    // Ring caps at 16 entries, keeping the newest evaluations.
+    // The daemon ends the call on a hangup. This fixture keeps it open to fill the trace.
+    ctx.gateway.setAnalysisMode("sess-analysis", true, { source: "ui" });
+    // Each waits for the caller to finish, so each needs a pause after it.
     for (let i = 1; i <= 18; i++) {
-      await ctx.speakUser(`Enter analysis mode attempt ${i}`);
+      await ctx.speakUser(`Private hangup attempt ${i}`);
+      await Bun.sleep(30);
     }
     const evals =
       ctx.gateway.callStateSnapshot("sess-analysis")?.voiceTriggers.recentEvaluations ?? [];
     expect(evals).toHaveLength(16);
-    expect(evals[0]?.rawText).toBe("Enter analysis mode attempt 3");
-    expect(evals.at(-1)?.rawText).toBe("Enter analysis mode attempt 18");
+    expect(evals[0]?.rawText).toBe("Private hangup attempt 3");
+    expect(evals.at(-1)?.rawText).toBe("Private hangup attempt 18");
+    const triggers = ctx.diagnostics.filter((d) => d.type === "analysis.trigger");
+    expect(triggers).toHaveLength(18);
+    expect(JSON.stringify(ctx.diagnostics)).not.toContain("Private hangup");
 
     // Overlapping queries record superseded (Q1) and failed (Q2).
-    ctx.gateway.setAnalysisMode("sess-analysis", true, { source: "ui" });
     await ctx.speakUser("First diagnostic question");
     await ctx.speakUser("Second diagnostic question");
     resolveFirst("stale readout");
     await Bun.sleep(40);
     expect(
       ctx.diagnostics.some(
-        (d) =>
-          d.type === "analysis.query" &&
-          d.analysis === true &&
-          d.stage === "superseded" &&
-          d.querySeq === 2,
+        (d) => d.type === "analysis.query" && d.analysis === true && d.stage === "superseded",
       ),
     ).toBe(true);
     expect(
@@ -1047,6 +888,9 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
         (d) => d.type === "told" && d.kind === "commentary" && d.analysis === true,
       ),
     ).toBe(true);
+    expect(
+      JSON.stringify(ctx.diagnostics.filter((d) => d.type === "analysis.verdict")),
+    ).not.toContain("diagnostic question");
     ctx.gateway.closeCall("sess-analysis");
   });
 
@@ -1054,7 +898,6 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
     const ctx = await setupAnalysisCall({
       timing: {
         userTurnGapMs: 30,
-        analysisPhraseGapMs: 25,
         analysisQuestionGapMs: 25,
       },
     });
@@ -1111,7 +954,7 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
 
   test("flushes a pre-Analysis open assistant turn cleanly into dialogue before entering Analysis Mode", async () => {
     const ctx = await setupAnalysisCall({
-      timing: { assistantTurnGapMs: 80, userTurnGapMs: 20, analysisPhraseGapMs: 15 },
+      timing: { assistantTurnGapMs: 80, userTurnGapMs: 20 },
     });
     await ctx.speakUser("Tell me a joke.");
     // Assistant begins replying in normal mode, still open when Analysis Mode starts.
@@ -1182,7 +1025,7 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
         userTurnGapMs: 15,
         assistantTurnGapMs: 15,
         delegatedTurnGapMs: 10,
-        missedDelegationMs: 25,
+        missedDelegationMs: 10,
         orphanDelegationMs: 25,
         idleNudgeQuietMs: 500,
         reconnectMinMs: 10,
@@ -1191,7 +1034,7 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
       cameraOn: () => true,
       classify: async (req) => {
         classifyCalls.push(req);
-        return "none";
+        return judged(req);
       },
       judgeRegister: async () => ({ register: "flirting", confidence: 0.96 }),
       onTurn: (turn) => {
@@ -1263,7 +1106,7 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
     });
     await Bun.sleep(35);
 
-    // Near-miss trigger before enter so we can verify analysisTriggerTrace survives the Enter swap.
+    // A remark about Analysis Mode before entering, which the judge leaves as conversation.
     socket1.emit({
       type: "session.input_transcript.delta",
       event_id: `ev-${++eventSeq}`,
@@ -1362,7 +1205,13 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
     // Trigger trace survived the Enter swap!
     const snapInAnalysis = gateway.callStateSnapshot("sess-swap");
     expect(snapInAnalysis?.analysisMode).toBe(true);
-    expect(snapInAnalysis?.voiceTriggers.recentEvaluations.length).toBeGreaterThanOrEqual(2);
+    // A remark about Analysis Mode is ordinary conversation, so only the entry is traced.
+    expect(snapInAnalysis?.voiceTriggers.recentEvaluations).toEqual([
+      expect.objectContaining({
+        decision: "enter",
+        rawText: "Marta, congela todas las funciones motoras",
+      }),
+    ]);
 
     // Ask a question on the bare Dolores session (socket2).
     const socket2 = sockets[1]!;
@@ -1496,7 +1345,7 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
       onDiagnostic: (ev) => {
         diagnostics.push(ev as unknown as Record<string, unknown>);
       },
-      classify: async () => "none",
+      classify: async (req) => judged(req),
       fetch: async (_url, init) => {
         if (holdNextFetch) {
           const gate = holdNextFetch;
@@ -1673,7 +1522,7 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
         reconnectMaxMs: 20,
         swapParkTimeoutMs: 60,
       },
-      classify: async () => "none",
+      classify: async (req) => judged(req),
       fetch: async (_url, init) => {
         if (holdNextFetch) {
           const gate = holdNextFetch;
@@ -1872,13 +1721,14 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
       timing: {
         userTurnGapMs: 80,
         assistantTurnGapMs: 80,
+        delegatedTurnGapMs: 20,
         orphanDelegationMs: 25,
         idleNudgeQuietMs: 500,
         reconnectMinMs: 10,
         reconnectMaxMs: 20,
         swapParkTimeoutMs: 70,
       },
-      classify: async () => "none",
+      classify: async (req) => judged(req),
       fetch: async () => {
         if (failNextFetchDelayMs !== undefined) {
           const delay = failNextFetchDelayMs;
@@ -2000,11 +1850,10 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
     gateway.closeCall("sess-bb");
   });
 
-  test("sends immediate silent thinking cues on Analysis Mode delegations and pending exit phrases without releasing them or cutting off forget", async () => {
+  test("sends immediate silent thinking cues on Analysis Mode delegations without releasing them or cutting off forget", async () => {
     const ctx = await setupAnalysisCall({
       timing: {
         userTurnGapMs: 400,
-        analysisPhraseGapMs: 80,
         analysisQuestionGapMs: 120,
         assistantTurnGapMs: 30,
       },
@@ -2033,8 +1882,6 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
 
     ctx.socket.sent.length = 0;
     ctx.emitUserDelta("Kate, exit analysis mode");
-    const exitThinking = ctx.socket.sent.filter((msg) => msg.type === "session.thinking.append");
-    expect(exitThinking).toHaveLength(1);
     expect(ctx.gateway.isAnalysisMode("sess-analysis")).toBe(true);
 
     ctx.emitUserDelta(" and forget this");
@@ -2076,12 +1923,11 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
     const gateway = new OpenAiLiveGateway({
       apiKey: "test-key",
       onFunctionCall: () => {},
-      classify: async () => "none",
+      classify: async (req) => judged(req),
       recordCalls: true,
       allowAnalysisRecording: true,
       timing: {
         userTurnGapMs: 80,
-        analysisPhraseGapMs: 30,
         analysisQuestionGapMs: 30,
         assistantTurnGapMs: 20,
         recordingPollMs: 15,
@@ -2307,6 +2153,10 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
   });
 
   const ordinaryRequests = ["work", "cancel", "notes-en", "notes-es", "prefix", "pinned-prefix"];
+  const RECALLED = new Set([
+    "What labeled findings did we keep?",
+    "¿Qué hallazgo etiquetado conservamos? Dame solo la etiqueta y el dato.",
+  ]);
   const providerTransitions = [
     "backchannel",
     "backchannel-closed",
@@ -2341,8 +2191,14 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
           },
           activeTask: () =>
             action === "cancel" || action.endsWith("prefix") ? "existing task" : undefined,
-          classify: async () =>
-            action === "cancel" || action.endsWith("prefix") ? "cancel" : "delegate",
+          // The judge's verdicts: the takeaway questions ask for recall, the freeze enters.
+          classify: async ({ analysis, dialogue }) => {
+            const text = dialogue.at(-1)?.text.trim() ?? "";
+            if (analysis === "recall") return RECALLED.has(text) ? "analysis_recall" : "none";
+            if (analysis === "available" && text === "Kate, freeze all motor functions.")
+              return "analysis";
+            return action === "cancel" || action.endsWith("prefix") ? "cancel" : "delegate";
+          },
           onTurn: (turn) => turns.push(turn),
           onAnalysisModeChanged: (change) => {
             changes.push(change);
@@ -2351,6 +2207,7 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
           timing: {
             userTurnGapMs: 10,
             delegatedTurnGapMs: 10,
+            missedDelegationMs: 10,
             assistantTurnGapMs: 10,
             swapParkTimeoutMs: 100,
             reconnectMinMs: 5,
@@ -2592,6 +2449,7 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
       onTurn: (t) => log.push(t),
       recordCalls: true,
       getAnalysisExitTakeaway: () => "private-swap-canary",
+      classify: async ({ analysis }) => (analysis === "recall" ? "analysis_recall" : "none"),
       onAnalysisModeChanged: (change) => {
         log.push(change);
       },
@@ -2684,7 +2542,6 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
       onFunctionCall: () => {},
       timing: {
         userTurnGapMs: 25,
-        analysisPhraseGapMs: 25,
         analysisQuestionGapMs: 25,
         assistantTurnGapMs: 20,
       },

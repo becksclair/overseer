@@ -190,12 +190,6 @@ export {
   type LocaleCatalog,
   type VoiceLocale,
 } from "./locale.ts";
-export {
-  hasHangupCommand,
-  isSpokenHangupRequest,
-  SpokenFarewell,
-  type SpokenFarewellOptions,
-} from "./spoken-farewell.ts";
 
 /** OpenAI Prompt-to-Voice IDs (`voice_...`) must be sent as `{ id }` in GPT-Live session payloads. */
 export function formatOpenAiLiveVoice(voice: string): string | { id: string } {
@@ -551,6 +545,7 @@ export {
 export type { ClaimSourceKind, ProvenanceFreshness, ProvenanceRecord } from "./provenance.ts";
 
 export {
+  PHONE_ERRAND_COMMITMENT_ACTIONS,
   PHONE_ERRAND_EFFECT_TYPES,
   PHONE_ERRAND_OUTCOME_CLASSIFICATIONS,
   PHONE_ERRAND_STATES,
@@ -565,6 +560,8 @@ export {
   phoneErrandAlternateVenueSchema,
   phoneErrandAttemptSchema,
   phoneErrandBriefSnapshotSchema,
+  phoneErrandMandateSchema,
+  type PhoneErrandMandate,
   phoneErrandBusinessHoursWindowSchema,
   phoneErrandEffectTypeSchema,
   phoneErrandOutcomeClassificationSchema,

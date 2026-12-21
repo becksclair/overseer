@@ -212,6 +212,8 @@ import {
 } from "./daemon-tool-policy.ts";
 import type { callWeatherData } from "./local-weather.ts";
 import { bindBrainEvidence } from "./learning/brain-evidence.ts";
+import { bindBrainLearningTools } from "./learning/brain-learning-tools.ts";
+import type { BrainReviewResult } from "./learning/native-review.ts";
 import {
   findProceduresToolName,
   readProcedureToolName,
@@ -6582,8 +6584,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
       bindOptions?: {
         skipDeferredWrap?: boolean;
         geminiVoice?: boolean;
-        voiceInstruction?: () => string;
         voiceSteer?: () => number;
+        /** Present only for an eligible typed owner dispatch on the local desktop Brain. */
+        learnFromPrevious?: () => Promise<BrainReviewResult["status"]>;
       },
     ): OperatorToolBinding | undefined {
       const { sessionId, dispatchId } = expected;
@@ -6943,6 +6946,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 : undefined,
             options.gmailLabelRead?.bind(expected, desktopBrainCurrent),
             procedures?.bind(localBrainCurrent),
+            procedures && !lookup && !ephemeralReplay && bindOptions?.learnFromPrevious
+              ? bindBrainLearningTools(localBrainCurrent, bindOptions.learnFromPrevious)
+              : undefined,
             ...(!ephemeralReplay && options.onePassword?.hasForegroundToolsConfigured()
               ? [
                   createOnePasswordToolBinding(options.onePassword, {
@@ -7100,13 +7106,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         : undefined;
       const authorizePluginCall =
         ownerVisuals && approve
-          ? authorizeSceneTools(
-              approve,
-              bindOptions?.voiceInstruction ?? (() => undefined),
-              sceneHost,
-              bindOptions?.voiceSteer,
-              expected.taskId,
-            )
+          ? authorizeSceneTools(approve, sceneHost, bindOptions?.voiceSteer, expected.taskId)
           : approve;
       // Plugin subagents bind on typed user turns, live voice calls (explicitly opted in via
       // allowVoicePlugins, never attachment-downgraded turns or generic read-only wakes), and
@@ -7169,12 +7169,16 @@ export function createControlService(options: ControlServiceOptions = {}) {
             })
           : undefined;
       const sessionPlanBinding =
-        !lookup && (trigger === "user" || ephemeralReplay)
+        initialTrustTier === "owner" &&
+        !effectivePhoneTrust &&
+        !options.isPhoneCallSession?.(sessionId) &&
+        !lookup &&
+        (trigger === "user" || ephemeralReplay)
           ? createSessionPlanToolBinding({
               store: sessionPlans,
               voiceSessionId: sessionId,
               threadGeneration: expected.threadGeneration,
-              isCurrent,
+              isCurrent: isOwnerCurrent,
               allowUpdates: !ephemeralReplay,
             })
           : undefined;

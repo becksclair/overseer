@@ -71,9 +71,18 @@ function assertFileDigestSync(path: string, expectedSha256: string, name: string
 
 /** List archived skills under `<workspace>/.overseer-skill-archive/` without mutating disk. */
 export async function listArchivedSkills(workspace: string): Promise<ArchivedSkillSummary[]> {
+  return (await listArchivedSkillContents(workspace)).map(
+    ({ content: _content, ...summary }) => summary,
+  );
+}
+
+/** As `listArchivedSkills`, with each archived file's content. */
+export async function listArchivedSkillContents(
+  workspace: string,
+): Promise<(ArchivedSkillSummary & { content: string })[]> {
   const archive = await inspectProjectSubdirectory(workspace, [ARCHIVE_DIRECTORY]);
   if (archive.kind !== "ok") return [];
-  const found: ArchivedSkillSummary[] = [];
+  const found: (ArchivedSkillSummary & { content: string })[] = [];
   for (const name of (await readdir(archive.directory)).toSorted()) {
     if (!isValidSkillName(name)) continue;
     const directory = join(archive.directory, name);
@@ -90,6 +99,7 @@ export async function listArchivedSkills(workspace: string): Promise<ArchivedSki
       description: parseSkillFrontmatter(content)?.description ?? "",
       sha256: sha256(content),
       learned: !BUNDLED_SKILL_NAMES.has(name) && isLearnedSkillContent(content, name),
+      content,
     });
   }
   return found;

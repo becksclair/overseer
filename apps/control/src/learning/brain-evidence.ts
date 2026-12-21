@@ -6,9 +6,15 @@ import {
 } from "@overseer/operator-contract";
 import { PERSONA_VOICE_PATTERNS } from "@overseer/personas";
 import { providerSchema } from "@overseer/protocol";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { brainThreadId } from "../brain-transcript-store.ts";
 import { daemonToolScopeKey, type DaemonToolScope } from "../daemon-tool-approvals.ts";
+import {
+  correctionInput,
+  correctionRecorded,
+  markCorrectionToolName,
+} from "./brain-learning-tools.ts";
 import { findProceduresToolName } from "./discovery.ts";
 import { sha256 } from "./skill.ts";
 
@@ -526,6 +532,13 @@ function readStamp(
   return name;
 }
 
+/** The Brain's own structured claim that the owner corrected the previous task's read. */
+function correctionStamp(tool: string, args: unknown, result: unknown) {
+  if (tool !== markCorrectionToolName || !isDeepStrictEqual(result, correctionRecorded)) return;
+  const parsed = correctionInput.safeParse(args);
+  return parsed.success ? `${markCorrectionToolName}:${parsed.data.previousRead}` : undefined;
+}
+
 /** An empty search proves nothing, but its stamp keeps it from looking like an unexplained step. */
 const foundNothing = (tool: string, result: unknown) =>
   tool === findProceduresToolName && emptySearch.safeParse(result).success;
@@ -560,7 +573,9 @@ export function bindBrainEvidence(
     async invoke(name, args, call) {
       const result = await binding.invoke(name, args, call);
       try {
-        const stamp = foundNothing(name, result) ? findProceduresToolName : readStamp(name, result);
+        const stamp = foundNothing(name, result)
+          ? findProceduresToolName
+          : (correctionStamp(name, args, result) ?? readStamp(name, result));
         if (
           scope.ownerId &&
           call.toolCallId &&
@@ -602,13 +617,13 @@ export type BrainFilter = {
   recoveryOnly?: boolean;
   /**
    * Pass over single reads that needed no recovery. A scheduled review learns nothing from one,
-   * and it stays unreviewed so the owner can still say "learn that".
+   * and it stays unreviewed so the owner can still ask the Brain to learn it.
    */
   skipRoutineReads?: boolean;
   latestOnly?: boolean;
   /** Report a prior review to the owner without offering it for publication again. */
   reviewedOnly?: boolean;
-  /** When "learn that" was itself accepted, resolve the task immediately before it. */
+  /** When the learning tool runs inside this admitted dispatch, resolve the task before it. */
   beforeDispatchId?: string;
 };
 
@@ -630,11 +645,8 @@ export type BrainEvidence = {
   actions: Action[];
   recovered: boolean;
   retry?: { basis: "operator readiness recheck"; earlier: Action; verified: Action };
-  correction?: {
-    basis: "owner correction" | "requested read after unrelated read";
-    earlier: Action;
-    verified: Action;
-  };
+  /** The Brain marked an owner correction and the record grounds it in the previous task. */
+  correction?: { basis: "owner correction"; earlier: Action; verified: Action };
   context?: EvidenceContext;
   budget?: EvidenceBudgetMetadata;
 };
@@ -723,40 +735,10 @@ export function installBrainHistory(db: Database) {
 const available = (db: Database) =>
   !!db.query("SELECT 1 FROM sqlite_temp_schema WHERE name='brainTasks'").get();
 
-// Only direct diagnostic requests have a representation here. Reject quotations,
-// links and other material instead of trying to redact or summarize free text.
-const requestWords = new Set(
-  "a and are brain can check could current currently daemon effort for get health in is look me model my now of on only our please provider read report requested right saved session show tell the then this up using voice we what which you your".split(
-    " ",
-  ),
-);
-
-function intent(instruction: string) {
-  const text = instruction
-    .trim()
-    .toLowerCase()
-    .replace(/^kate\b[\s,.:!-]*/, "")
-    .replace(/\bwhat['’]s\b/g, "what is")
-    .replace(/[\s,.:?!—-]+/g, " ")
-    .trim();
-  if (
-    /^(?:please )?(?:check|get|read|report|show) (?:the )?daemon health and (?:the )?operator availability$/.test(
-      text,
-    )
-  )
-    return { tools: ["get_daemon_health"] as ReadTool[], correction: false, readiness: true };
-  const request = text.replace(/^(?:no|correction) /, "").replace(/^i (?:meant|asked for) /, "");
-  const words = new Set(request.split(" "));
-  if ([...words].some((word) => !requestWords.has(word))) return;
-  const tools: ReadTool[] = [];
-  if (words.has("health") && words.has("daemon")) tools.push("get_daemon_health");
-  if (words.has("model") || words.has("effort")) tools.push(currentModelToolName);
-  if (words.has("voice")) tools.push("get_session_voice");
-  if (!tools.length) return;
-  return { tools, correction: text !== request };
-}
-
-function actionsFor(db: Database, task: Task): Action[] | undefined {
+function actionsFor(
+  db: Database,
+  task: Task,
+): { actions: Action[]; correctionOf?: ReadTool } | undefined {
   if (reference(task) !== task.sourceRef) return;
   const stamps = db
     .query<
@@ -799,6 +781,7 @@ function actionsFor(db: Database, task: Task): Action[] | undefined {
   if (steps.length !== stamps.length) return;
   const remaining = new Map(stamps.map((stamp) => [stamp.action_id, stamp]));
   const actions: Action[] = [];
+  let correctionOf: ReadTool | undefined;
   for (const step of steps) {
     if (!step.itemId || typeof step.itemId !== "string") return;
     const id = actionId(task.sourceRef, step.itemId);
@@ -812,10 +795,21 @@ function actionsFor(db: Database, task: Task): Action[] | undefined {
       return;
     const readiness =
       stamp.tool === pending ? "pending" : stamp.tool === ready ? "ready" : undefined;
-    const tool = readiness ? "get_daemon_health" : stamp.tool;
+    const marker = markCorrectionToolName + ":";
+    const corrected = stamp.tool.startsWith(marker) ? stamp.tool.slice(marker.length) : undefined;
+    const tool = readiness
+      ? "get_daemon_health"
+      : corrected !== undefined
+        ? markCorrectionToolName
+        : stamp.tool;
     if (tool !== step.tool) return;
     remaining.delete(id);
     if (tool === findProceduresToolName) continue;
+    if (corrected !== undefined) {
+      if (correctionOf || !Object.hasOwn(reads, corrected)) return;
+      correctionOf = corrected as ReadTool;
+      continue;
+    }
     if (!Object.hasOwn(reads, tool)) return;
     actions.push({
       actionId: id,
@@ -825,28 +819,29 @@ function actionsFor(db: Database, task: Task): Action[] | undefined {
       ...(readiness && { readiness }),
     });
   }
-  return actions;
+  return { actions, ...(correctionOf && { correctionOf }) };
 }
 
+// The stamped actions are the evidence. Every step of the task must be a confirmed read, so the
+// reads the Brain chose stand for what was asked; the instruction's wording is never parsed.
 function episode(db: Database, task: Task): BrainEvidence | null {
-  const request = intent(task.instruction);
-  if (!request) return null;
-  const actions = actionsFor(db, task);
-  if (!actions || !request.tools.every((tool) => actions.some((action) => action.tool === tool)))
-    return null;
-
-  const verified = actions.at(-1)!;
-  if (!request.tools.includes(verified.tool)) return null;
-  let retry: BrainEvidence["retry"];
+  const found = actionsFor(db, task);
+  if (!found?.actions.length) return null;
+  const { actions, correctionOf } = found;
+  // A fixed order keeps one procedure name for the same reads, whichever came first.
+  const requestedTools = (Object.keys(reads) as ReadTool[]).filter((tool) =>
+    actions.some((action) => action.tool === tool),
+  );
+  const [earlier, verified] = actions;
+  // A connecting snapshot then an available one is a readiness recheck, shown by the stamps alone.
+  const retry: BrainEvidence["retry"] =
+    actions.length === 2 && earlier!.readiness === "pending" && verified!.readiness === "ready"
+      ? { basis: "operator readiness recheck", earlier: earlier!, verified: verified! }
+      : undefined;
   let correction: BrainEvidence["correction"];
-  if (request.readiness) {
-    if (verified.readiness !== "ready") return null;
-    if (actions.length === 2 && actions[0]!.readiness === "pending") {
-      retry = { basis: "operator readiness recheck", earlier: actions[0]!, verified };
-    } else if (actions.length !== 1) return null;
-  } else if (request.correction) {
-    // Look up the immediately preceding admission before testing eligibility.
-    // Filtering first could misattribute a correction to an older task.
+  if (correctionOf) {
+    // The Brain's marker is a claim. The record must show the previous task made exactly that
+    // read and this one made a different one, or the task is not evidence at all.
     const previous = db
       .query<Task, [string, number]>(`
       SELECT * FROM brainTasks WHERE sessionId = ?1 AND accepted = (
@@ -855,40 +850,38 @@ function episode(db: Database, task: Task): BrainEvidence | null {
         AND completedAt >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-7 days')
     `)
       .get(task.sessionId, task.accepted);
+    const prior =
+      previous &&
+      previous.ownerId === task.ownerId &&
+      previous.connectionEpoch === task.connectionEpoch &&
+      previous.terminal < task.accepted
+        ? actionsFor(db, previous)
+        : undefined;
     if (
-      !previous ||
-      previous.ownerId !== task.ownerId ||
-      previous.connectionEpoch !== task.connectionEpoch ||
-      previous.terminal >= task.accepted ||
-      intent(previous.instruction)?.correction !== false
+      !prior ||
+      prior.correctionOf ||
+      prior.actions.length !== 1 ||
+      prior.actions[0]!.tool !== correctionOf ||
+      actions.length !== 1 ||
+      earlier!.tool === correctionOf
     )
       return null;
-    const prior = actionsFor(db, previous);
-    if (prior?.length !== 1 || actions.length !== 1 || prior[0]!.tool === verified.tool)
-      return null;
-    const earlier = prior[0]!;
-    correction = { basis: "owner correction", earlier, verified };
-  } else if (
-    request.tools.length === 1 &&
-    actions.length === 2 &&
-    actions[0]!.tool !== verified.tool
-  ) {
-    correction = { basis: "requested read after unrelated read", earlier: actions[0]!, verified };
+    correction = { basis: "owner correction", earlier: prior.actions[0]!, verified: earlier! };
   }
   return {
     sourceRef: task.sourceRef,
     threadId: threadRef(task),
     completedAt: task.completedAt,
     status: "completed",
-    request: request.readiness
+    request: retry
       ? "Check daemon health and operator availability"
-      : `Check ${request.tools.map((tool) => reads[tool]).join(" and ")}`,
-    requestedTools: request.tools,
-    outcome: request.readiness
+      : `Check ${requestedTools.map((tool) => reads[tool]).join(" and ")}`,
+    requestedTools,
+    outcome: retry
       ? "Confirmed aggregate operator availability"
-      : `Confirmed read of ${reads[verified.tool]}`,
+      : `Confirmed read of ${requestedTools.map((tool) => reads[tool]).join(" and ")}`,
     actions,
-    recovered: !!correction || !!retry,
+    recovered: !!retry || !!correction,
     ...(retry && { retry }),
     ...(correction && { correction }),
   };
@@ -947,15 +940,6 @@ export function eligibleBrainSource(db: Database, ref: string) {
   return !!task && !!episode(db, task);
 }
 
-/** Match the whole direct request. A quote, a question or a second instruction never qualifies. */
-export function isLearnThatRequest(text: string): boolean {
-  return (
-    typeof text === "string" &&
-    text.length <= 80 &&
-    /^(?:kate[ \t]*[,!:]?[ \t]+)?(?:please[ \t]+)?learn[ \t]+that[.!]?$/i.test(text.trim())
-  );
-}
-
 export function findBrainEvidence(
   db: Database,
   filter: BrainFilter,
@@ -975,16 +959,17 @@ export function findBrainEvidence(
     `)
       .all(sessionId);
     if (beforeDispatchId !== undefined) {
-      // Only a direct learning request may select its immediate predecessor.
+      // Only the learning tool, called inside the latest admitted owner dispatch, may select
+      // the task immediately before it. Its wording is the Brain's to read, not this query's.
       if (accepted[0]?.command_id !== beforeDispatchId) return null;
       const command = db
-        .query<{ instruction: string }, [string, string, number]>(`
-        SELECT instruction FROM brainAdmissions
+        .query<{ dispatchId: string }, [string, string, number]>(`
+        SELECT dispatchId FROM brainAdmissions
         WHERE dispatchId = ? AND sessionId = ? AND threadGeneration = ?
           AND state IN ('pending','dispatching','active','completed')
       `)
         .get(beforeDispatchId, sessionId, threadGeneration);
-      if (!command || !isLearnThatRequest(command.instruction)) return null;
+      if (!command) return null;
     }
     latest = accepted[beforeDispatchId === undefined ? 0 : 1]?.command_id;
     if (!latest || (dispatchId !== undefined && dispatchId !== latest)) return null;

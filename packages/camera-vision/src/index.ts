@@ -8,6 +8,7 @@ export * from "./owner-identity.ts";
 export * from "./pose.ts";
 export * from "./prompts.ts";
 export * from "./questions.ts";
+export * from "./recall-plan.ts";
 export * from "./responses-vision.ts";
 export * from "./results.ts";
 export * from "./vision-stream.ts";

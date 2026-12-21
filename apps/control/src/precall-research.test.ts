@@ -16,6 +16,8 @@ import {
   type PreCallResearchSources,
 } from "./precall-research.ts";
 
+const USUAL = { action: "transaction", useUsual: true } as const;
+
 const tempDirs: string[] = [];
 
 async function makeTempVault(): Promise<string> {
@@ -220,6 +222,7 @@ describe("runFastPreCallResearch", () => {
         {
           goal: "Call Kebab Ejemplo and order the usual",
           venueName: "Kebab Ejemplo",
+          mandate: USUAL,
         },
         {
           obsidianStore: store,
@@ -257,7 +260,7 @@ describe("runFastPreCallResearch", () => {
     // Run 1: all 4 sources ~150ms (places fastest, whatsapp slowest)
     const t0 = performance.now();
     const runA = await runFastPreCallResearch(
-      { goal: "Order the usual from Kebab Ejemplo", venueName: "Kebab Ejemplo" },
+      { goal: "Order the usual from Kebab Ejemplo", venueName: "Kebab Ejemplo", mandate: USUAL },
       {
         sources: buildParallelMockSources({
           places: 150,
@@ -279,7 +282,7 @@ describe("runFastPreCallResearch", () => {
 
     // Run 2: completely reversed completion order (whatsapp fastest -> places slowest)
     const runB = await runFastPreCallResearch(
-      { goal: "Order the usual from Kebab Ejemplo", venueName: "Kebab Ejemplo" },
+      { goal: "Order the usual from Kebab Ejemplo", venueName: "Kebab Ejemplo", mandate: USUAL },
       {
         sources: buildParallelMockSources({
           places: 165,
@@ -324,7 +327,7 @@ describe("runFastPreCallResearch", () => {
     let hungSourceAborted = false;
     const t0 = performance.now();
     const resTimeout = await runFastPreCallResearch(
-      { goal: "Order the usual from Kebab Ejemplo", venueName: "Kebab Ejemplo" },
+      { goal: "Order the usual from Kebab Ejemplo", venueName: "Kebab Ejemplo", mandate: USUAL },
       {
         perSourceTimeoutMs: 120,
         totalTimeoutMs: 400,
@@ -498,7 +501,7 @@ describe("runFastPreCallResearch", () => {
       const receivedSynthPayloads: unknown[] = [];
 
       const res = await runFastPreCallResearch(
-        { goal: "Order the usual from Kebab Ejemplo", venueName: "Kebab Ejemplo" },
+        { goal: "Order the usual from Kebab Ejemplo", venueName: "Kebab Ejemplo", mandate: USUAL },
         {
           obsidianStore: store,
           earlyCancelStragglers: false,
@@ -588,7 +591,7 @@ describe("runFastPreCallResearch", () => {
 
       let placesCalls = 0;
       const res = await runFastPreCallResearch(
-        { goal: "Order the usual" },
+        { goal: "Order the usual", mandate: USUAL },
         {
           obsidianStore: store,
           sources: {
@@ -693,7 +696,7 @@ describe("runFastPreCallResearch", () => {
     let webCalls = 0;
 
     const res = await runFastPreCallResearch(
-      { goal: "Call and order the usual" },
+      { goal: "Call and order the usual", mandate: USUAL },
       {
         sources: {
           public_web: async () => {
@@ -776,7 +779,7 @@ describe("runFastPreCallResearch", () => {
 
     // 2. Late source that ignores AbortSignal and resolves after timeout MUST NOT mutate shared buckets!
     const resLate = await runFastPreCallResearch(
-      { goal: "Order the usual from Kebab Ejemplo", venueName: "Kebab Ejemplo" },
+      { goal: "Order the usual from Kebab Ejemplo", venueName: "Kebab Ejemplo", mandate: USUAL },
       {
         perSourceTimeoutMs: 40,
         totalTimeoutMs: 250,
@@ -813,7 +816,7 @@ describe("runFastPreCallResearch", () => {
     const synthOrderA: string[] = [];
     const synthOrderB: string[] = [];
     await runFastPreCallResearch(
-      { goal: "Order the usual from Kebab Ejemplo", venueName: "Kebab Ejemplo" },
+      { goal: "Order the usual from Kebab Ejemplo", venueName: "Kebab Ejemplo", mandate: USUAL },
       {
         sources: buildSnippetOrderPair(10, 60),
         scopedUnprivilegedSynthesizer: async (payload) => {
@@ -824,7 +827,7 @@ describe("runFastPreCallResearch", () => {
       },
     );
     await runFastPreCallResearch(
-      { goal: "Order the usual from Kebab Ejemplo", venueName: "Kebab Ejemplo" },
+      { goal: "Order the usual from Kebab Ejemplo", venueName: "Kebab Ejemplo", mandate: USUAL },
       {
         sources: buildSnippetOrderPair(60, 10),
         scopedUnprivilegedSynthesizer: async (payload) => {
@@ -877,7 +880,11 @@ describe("runFastPreCallResearch", () => {
       // 1. Bugbot 4989528830 + S12: AGING phone does NOT short-circuit Stage 0, AND missing Category still loads Food, Dining & Delivery!
       let placesCalls = 0;
       const agingRes = await runFastPreCallResearch(
-        { goal: "Call Kebab Ejemplo to order dinner", venueName: "Kebab Ejemplo" },
+        {
+          goal: "Call Kebab Ejemplo to order dinner",
+          venueName: "Kebab Ejemplo",
+          category: "Food, Dining & Delivery",
+        },
         {
           obsidianStore: store,
           ownerPhoneNumbers: ["+34600000999"],
@@ -911,7 +918,7 @@ describe("runFastPreCallResearch", () => {
       expect(agingRes.stageReached).toBe(1);
       expect(agingRes.shortCircuited).toBe(false);
       expect(placesCalls).toBe(1);
-      // S12: fallback goal ("order dinner") loaded Food, Dining & Delivery even though note lacked `- **Category**:`!
+      // S12: the structured fallback category loads its scope when the note has no `- **Category**:`.
       expect(agingRes.loadedPreferencePaths).toContain(
         `${DEFAULT_PREFERENCES_DIR}/Food, Dining & Delivery.md`,
       );
@@ -996,6 +1003,94 @@ describe("runFastPreCallResearch", () => {
       );
       expect(synthNotes).toHaveLength(2);
       expect(JSON.stringify(synthNotes)).not.toContain("sk-live-1234567890abcdef1234");
+    } finally {
+      store![Symbol.dispose]();
+    }
+  });
+
+  test("only the structured mandate asks for the usual order or receipts, whatever the wording", async () => {
+    const vault = await makeTempVault();
+    const fixedNow = new Date("2026-12-19T12:00:00.000Z");
+    const store = await configureObsidianBusinessStore(vault, () => {}, { now: () => fixedNow });
+    try {
+      await store!.upsertBusinessNote({
+        writeAuthority: OBSIDIAN_WRITE_AUTHORITY,
+        businessName: "Kebab Ejemplo",
+        category: "Kebab shop with delivery",
+        verifiedDetails: { phoneNumber: { value: "+34900333444", observedAt: "2026-12-19" } },
+      });
+      await writeFile(
+        join(vault, DEFAULT_PREFERENCES_DIR, "Food, Dining & Delivery.md"),
+        "# Food, Dining & Delivery\n- FOOD_RULE\n",
+      );
+
+      const emailQueries: { referencesTheUsual: boolean; searchReceipts: boolean }[] = [];
+      const run = (
+        goal: string,
+        mandate?: Parameters<typeof runFastPreCallResearch>[0]["mandate"],
+      ) =>
+        runFastPreCallResearch(
+          { goal, venueName: "Kebab Ejemplo", ...(mandate ? { mandate } : {}) },
+          {
+            obsidianStore: store,
+            sources: {
+              email: async ({ referencesTheUsual, searchReceipts }) => {
+                emailQueries.push({ referencesTheUsual, searchReceipts });
+                return [
+                  { title: "Kebab Ejemplo receipt", snippet: "Kebab Ejemplo: 1 durum, 9 EUR" },
+                ];
+              },
+            },
+            now: () => fixedNow,
+          },
+        );
+
+      // Wording that names the usual order without asking for it changes nothing.
+      const negated = await run("No pidas lo de siempre, not the usual. Ask when they close.", {
+        action: "information",
+      });
+      expect(negated.referencesTheUsual).toBe(false);
+      expect(negated.shortCircuited).toBe(true);
+      expect(emailQueries).toEqual([]);
+
+      // A paraphrase with no known phrase still works once the mandate says so.
+      const paraphrased = await run("Get me what I tend to have there", {
+        action: "transaction",
+        useUsual: true,
+      });
+      expect(paraphrased.referencesTheUsual).toBe(true);
+      expect(paraphrased.shortCircuited).toBe(false);
+
+      // Mandated receipts are read even though the venue is already known.
+      const receipts = await run("Check what the last one cost, then ask today's price", {
+        action: "information",
+        searchReceipts: true,
+      });
+      expect(receipts.shortCircuited).toBe(false);
+      expect(receipts.externalClaims.map((claim) => claim.value)).toContain(
+        "Kebab Ejemplo: 1 durum, 9 EUR",
+      );
+      expect(emailQueries).toEqual([
+        { referencesTheUsual: true, searchReceipts: false },
+        { referencesTheUsual: false, searchReceipts: true },
+      ]);
+
+      // A free-form category names no scope: the mandate can select the right preference file.
+      const context = await store!.readBusinessContext(
+        `${DEFAULT_BUSINESSES_DIR}/Kebab Ejemplo.md`,
+      );
+
+      expect(JSON.stringify(context)).not.toContain("FOOD_RULE");
+      const scoped = await store!.readBusinessContext(
+        `${DEFAULT_BUSINESSES_DIR}/Kebab Ejemplo.md`,
+        { fallbackCategory: "Food, Dining & Delivery" },
+      );
+      const actual = await run("Check the hours", {
+        action: "information",
+        preferenceScope: "Food, Dining & Delivery",
+      });
+      expect(JSON.stringify(actual)).toContain("FOOD_RULE");
+      expect(JSON.stringify(scoped)).toContain("FOOD_RULE");
     } finally {
       store![Symbol.dispose]();
     }

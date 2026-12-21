@@ -12,7 +12,6 @@ import {
   eligibleBrainSource,
   findBrainEvidence,
   installBrainHistory,
-  isLearnThatRequest,
 } from "./brain-evidence.ts";
 import { readSkill, sha256, SkillWriteError, withWriteLock, writeSkill } from "./skill.ts";
 
@@ -297,10 +296,8 @@ function contextTurns(db: Database, task: Task, previous?: Task | null): Context
       completedAt: row.completedAt,
       request: row.request,
       outcome: row.outcome,
-      highSignal:
-        status === "failed" ||
-        row.sourceRef === previous?.sourceRef ||
-        /\b(?:no|correction|corrected|meant|retry|again)\b/i.test(row.request),
+      // Structure only. Whether a request was a correction is for the reviewing model to read.
+      highSignal: status === "failed" || row.sourceRef === previous?.sourceRef,
     };
   });
 }
@@ -341,14 +338,13 @@ export async function nextEvidence(
   `);
   for (const task of candidates) {
     if (brain && brain.completedAt <= task.completedAt) return brain;
-    if (isLearnThatRequest(task.request)) continue;
     if (unavailableThreads.has(task.threadId)) continue;
     const prior = db
       .query<Task, [string, number]>(
         "SELECT * FROM recentTasks WHERE threadId = ? AND sequence < ? ORDER BY sequence DESC LIMIT 1",
       )
       .get(task.threadId, task.sequence);
-    const previous = prior && !isLearnThatRequest(prior.request) ? prior : null;
+    const previous = prior ?? null;
     const tasks = previous ? [task, previous] : [task];
     const actions =
       typeof read !== "function"
