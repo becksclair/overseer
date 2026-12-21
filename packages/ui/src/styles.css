@@ -548,12 +548,25 @@
   background: var(--t3-grouped-card);
   transition: background-color 120ms ease;
 }
-.operator-picker-trigger .chat-provider-icon {
+.operator-picker-trigger[hidden] {
+  display: none;
+}
+.brain-model-info {
+  background: var(--t3-grouped-card);
+  color: var(--t3-foreground);
+  border: 1px solid var(--t3-border);
+  border-radius: 0.75rem;
+  padding: 0.9rem;
+  max-width: min(28rem, 80vw);
+  overflow-wrap: anywhere;
+  font-size: 0.875rem;
+}
+.operator-picker-trigger .brain-model-label {
   grid-area: 1 / 1;
   position: relative;
   z-index: 1;
-  width: 1.12rem;
-  height: 1.12rem;
+  font-size: 0.7rem;
+  font-weight: 600;
 }
 .operator-picker-trigger:hover::before {
   background: var(--t3-row-hover);

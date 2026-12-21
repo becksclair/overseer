@@ -229,7 +229,6 @@ test.each([
           OVERSEER_CONTROL_TOKEN: token,
           OVERSEER_T3_ORIGIN: model.url.origin,
           OVERSEER_T3_CREDENTIAL: join(home, "absent-t3.json"),
-          OVERSEER_OPERATOR_DRIVER: "brain",
           OVERSEER_BRAIN_CREDENTIALS: credentials,
           OVERSEER_BRAIN_BASE_URL: `${model.url.origin}/backend-api`,
           ...(configuration !== "unset" &&

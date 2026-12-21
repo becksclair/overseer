@@ -1,9 +1,6 @@
-import { Database } from "bun:sqlite";
-import { createT3OperatorManager } from "../apps/control/src/t3-operator-manager.ts";
-import type { OperatorTarget } from "../packages/operator-contract/src/index.ts";
 import { mkdtemp, rm } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 function secret() {
@@ -42,30 +39,15 @@ async function run(command: string[]) {
   return stdout;
 }
 
-export async function cleanupDisposableAcceptanceResources<Binding>(options: {
+export async function cleanupDisposableAcceptanceResources(options: {
   removeRoute(): Promise<void>;
   stopDaemon(): Promise<void>;
-  readBindings(): Promise<Binding[]>;
-  deleteThread(binding: Binding): Promise<void>;
   removeTemporary(): Promise<void>;
 }) {
   const failures: unknown[] = [];
   for (const operation of [options.removeRoute, options.stopDaemon]) {
     try {
       await operation();
-    } catch (error) {
-      failures.push(error);
-    }
-  }
-  let bindings: Binding[] = [];
-  try {
-    bindings = await options.readBindings();
-  } catch (error) {
-    failures.push(error);
-  }
-  for (const binding of bindings) {
-    try {
-      await options.deleteThread(binding);
     } catch (error) {
       failures.push(error);
     }
@@ -134,10 +116,7 @@ export async function startDisposableAndroidAcceptanceDaemon(
         HOME: temporary,
         OVERSEER_LIVE_CONTEXT_BRIEFING: "0",
       });
-      if (
-        labEnv.OVERSEER_OPERATOR_DRIVER !== "brain" ||
-        !labEnv.OVERSEER_BRAIN_MODEL?.includes("deepseek-v4p1-flash")
-      )
+      if (!labEnv.OVERSEER_BRAIN_MODEL?.includes("deepseek-v4p1-flash"))
         throw new Error("Lab requires a metered Brain");
       await setupApparitionLab(temporary, options.apparitionLab);
     } catch (error) {
@@ -156,13 +135,13 @@ export async function startDisposableAndroidAcceptanceDaemon(
       cwd: normalizedRepositoryRoot,
       env: {
         ...process.env,
-        OVERSEER_OPERATOR_DRIVER: "t3",
         ...labEnv,
+        OVERSEER_WHATSAPP_UNREAD: "0",
+        OVERSEER_WEATHER_SUMMARY: "0",
         OVERSEER_HOST: "127.0.0.1",
         OVERSEER_PORT: String(daemonPort),
         OVERSEER_CONTROL_TOKEN: controlToken,
         OVERSEER_DATABASE: database,
-        OVERSEER_PHONE_MCP_CONFIG: join(temporary, "phone-mcp.json"),
         OVERSEER_PROJECT_DIR: normalizedRepositoryRoot,
         ...(options.emulatorLoopback ? { OVERSEER_BACKGROUND_CHECKS: "0" } : {}),
         OVERSEER_ACCEPTANCE_TRACE_CONTROL: "1",
@@ -209,48 +188,6 @@ export async function startDisposableAndroidAcceptanceDaemon(
       async stopDaemon() {
         if (daemon.exitCode === null) daemon.kill("SIGTERM");
         await daemon.exited;
-      },
-      async readBindings() {
-        if (!(await Bun.file(database).exists())) return [];
-        const ledger = new Database(database, { readonly: true });
-        try {
-          return ledger
-            .query<
-              {
-                projectId: string;
-                threadId: string;
-                instanceId: string;
-                model: string;
-                variant: string;
-              },
-              []
-            >(
-              "SELECT directory AS projectId, opencode_session_id AS threadId, provider_id AS instanceId, model_id AS model, variant FROM operator_thread_bindings WHERE agent = 't3'",
-            )
-            .all();
-        } finally {
-          ledger.close();
-        }
-      },
-      async deleteThread(binding) {
-        const manager = await createT3OperatorManager({
-          credentialPath: process.env.OVERSEER_T3_CREDENTIAL,
-          origin: process.env.OVERSEER_T3_ORIGIN,
-          projectId: binding.projectId,
-          workspaceRoot:
-            process.env.OVERSEER_T3_WORKSPACE ?? join(homedir(), ".overseer", "operator"),
-        });
-        const target: OperatorTarget = {
-          projectId: binding.projectId,
-          threadId: binding.threadId,
-          model: {
-            instanceId: binding.instanceId,
-            model: binding.model,
-            options: JSON.parse(binding.variant),
-          },
-        };
-        const deleted = await manager.deleteTarget(target);
-        if (deleted.kind !== "verified-absent") throw new Error(deleted.reason);
       },
       async removeTemporary() {
         await rm(temporary, { recursive: true, force: true });

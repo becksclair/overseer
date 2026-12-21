@@ -1,41 +1,38 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { join } from "node:path";
+import { Ledger } from "../apps/control/src/ledger.ts";
+import { DaemonToolPolicy } from "../apps/control/src/daemon-tool-policy.ts";
 import {
   createSpokenChallenge,
   extractGuestSpeaker,
   spokenAnswerVerdict,
 } from "./android-voice-selftest.ts";
 
-test("the caller names the fixture without speaking any of its four words", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "overseer-voice-fixture-test-"));
+test("the read-only voice tool returns the four words omitted from the caller prompt", () => {
+  const ledger = new Ledger(":memory:");
   try {
-    const challenge = await createSpokenChallenge(directory);
-    expect(await readFile(challenge.file, "utf8")).toBe(challenge.code + "\n");
-    expect((await stat(challenge.file)).mode & 0o777).toBe(0o600);
-    expect(new Set(challenge.code.split(" ")).size).toBe(4);
-    const locator = basename(challenge.file);
-    expect(locator).toMatch(/^[a-z]+$/);
-    expect(challenge.prompt).toContain(locator);
-    const promptWords = challenge.prompt.toLowerCase().match(/[a-z]+/g) ?? [];
-    for (const word of challenge.code.split(" ")) expect(promptWords).not.toContain(word);
+    const { code, prompt } = createSpokenChallenge(ledger.database);
+    expect(new Set(code.split(" ")).size).toBe(4);
+    const promptWords = prompt.toLowerCase().match(/[a-z]+/g) ?? [];
+    for (const word of code.split(" ")) expect(promptWords).not.toContain(word);
+    const scope = {
+      sessionId: "voice",
+      taskId: "task",
+      dispatchId: "dispatch",
+      threadGeneration: 1,
+      contextEpoch: 1,
+      connectionEpoch: 1,
+      ownerId: "android",
+    };
+    const tools = new DaemonToolPolicy(ledger).bind("read-only", () => scope);
+    expect(tools.invoke("list_watch_rules", {})).toMatchObject({
+      kind: "result",
+      rules: [{ name: code, active: false }],
+    });
   } finally {
-    await rm(directory, { recursive: true, force: true });
-  }
-});
-
-test("concurrent challenges own distinct files and preserve their contents", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "overseer-voice-collision-test-"));
-  try {
-    const challenges = await Promise.all(
-      Array.from({ length: 8 }, () => createSpokenChallenge(directory)),
-    );
-    expect(new Set(challenges.map(({ file }) => file)).size).toBe(8);
-    await expect(createSpokenChallenge(directory)).rejects.toThrow("in use");
-    for (const { file, code } of challenges) expect(await readFile(file, "utf8")).toBe(code + "\n");
-  } finally {
-    await rm(directory, { recursive: true, force: true });
+    ledger.close();
   }
 });
 

@@ -23,8 +23,7 @@ const outcome = (data: unknown, isError = false) => ({
   durationMs: 1,
 });
 const permissions = process.argv.includes("--permissions");
-// Chat attachments are supported only on T3 generations; other QA modes keep the Brain default.
-if (process.argv.includes("--attachments")) ledger.operatorDriver = "t3";
+
 let active: DaemonToolScope | undefined;
 const effects: string[] = [];
 const codingWorkers = permissions
@@ -133,6 +132,11 @@ const service = createControlService({
   hostname: "127.0.0.1",
   port: 0,
   ledger,
+  threadModel: async () => ({
+    instanceId: FIREWORKS_PROVIDER,
+    model: FIREWORKS_BRAIN_MODEL,
+    effort: "high",
+  }),
   brainCapabilities: () => brainCapabilitiesFor(FIREWORKS_PROVIDER, FIREWORKS_BRAIN_MODEL),
   codingWorkers,
   apparition: apparition

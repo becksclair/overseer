@@ -96,7 +96,6 @@ async function probeDevelopmentMemory(
           OPENAI_API_KEY: "offline-smoke-key",
           OVERSEER_PORT: String(port),
           OVERSEER_DATABASE: ledger,
-          OVERSEER_OPERATOR_DRIVER: "brain",
           OVERSEER_BRAIN_CREDENTIALS: credentials,
           OVERSEER_BRAIN_BASE_URL: model.baseUrl,
           OVERSEER_HINDSIGHT_DEV_BASE_URL: environment.OVERSEER_HINDSIGHT_DEV_BASE_URL,
@@ -112,7 +111,7 @@ async function probeDevelopmentMemory(
         check(
           Bun.deepEquals(health, {
             ok: true,
-            operator: { status: "unavailable", reason: "credential-missing" },
+            operator: { status: "available" },
           }),
         );
         const token = await publishedToken(join(home, ".overseer", `control-token-${port}`));

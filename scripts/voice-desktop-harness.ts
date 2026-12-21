@@ -728,7 +728,6 @@ async function main() {
         env: {
           ...environment,
           OPENAI_API_KEY: keys.openai,
-          OVERSEER_OPERATOR_DRIVER: "brain",
           OVERSEER_BRAIN_MODEL: modelId,
           ...(selected.arm && { OVERSEER_DESKTOP_EVAL_ARM: selected.arm }),
           OVERSEER_FIREWORKS_KEY_FILE: keyFile,

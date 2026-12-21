@@ -1,7 +1,7 @@
 import { liveStandingGuidance } from "./standing-instructions.ts";
 import { VoiceScenes } from "./voice-scenes.ts";
 import { Database } from "bun:sqlite";
-import { createHash, createHmac } from "node:crypto";
+import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -115,30 +115,43 @@ const sessionBinding = (sessionId: string) => ({
   variant: "low",
 });
 
-function phoneRpc(base: string, key: string, thread: string, rpc: object, signedAs = thread) {
-  return fetch(`http://${base}/v1/phone/mcp`, {
-    method: "POST",
-    headers: {
-      Authorization: "Bearer " + createHmac("sha256", key).update(signedAs).digest("hex"),
-      "x-overseer-thread-id": thread,
-      "content-type": "application/json",
-      accept: "application/json, text/event-stream",
-    },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, ...rpc }),
-  });
-}
-
-function callOpenLink(base: string, key: string, thread: string, signedAs = thread) {
-  return phoneRpc(
-    base,
-    key,
-    thread,
-    {
-      method: "tools/call",
-      params: { name: "open_link", arguments: { url: "https://example.org/" } },
-    },
-    signedAs,
+const activeDeviceTask = () => ({ taskId: "device-task", dispatchId: "device-dispatch" });
+function deviceBinding(
+  service: ReturnType<typeof createControlService>,
+  sessionId: string,
+  trigger: "user" | "read-only" = "user",
+  voice = false,
+  replay = false,
+) {
+  const context = service.currentDaemonToolContext(sessionId);
+  return (
+    context &&
+    service.bindOperatorTools(
+      { ...context, ...activeDeviceTask() },
+      trigger,
+      Promise.resolve(true),
+      () => true,
+      undefined,
+      undefined,
+      replay,
+      voice,
+    )
   );
+}
+async function invokeDevice(
+  binding: ReturnType<typeof deviceBinding>,
+  name: string,
+  args: unknown,
+) {
+  if (!binding?.tools.some((tool) => tool.name === name)) return undefined;
+  const result = await binding.invoke(name, args, { toolCallId: crypto.randomUUID() });
+  return result &&
+    typeof result === "object" &&
+    "kind" in result &&
+    result.kind === "untrusted" &&
+    "data" in result
+    ? result.data
+    : undefined;
 }
 
 function enrollTestDevice(
@@ -292,7 +305,7 @@ describe("control service", () => {
     }
   });
 
-  test("omits T3 favorite flags by default and includes them when requested", async () => {
+  test("keeps T3 out of ordinary settings and lists favorites for the report picker", async () => {
     const service = createControlService({
       authenticate: () => true,
       operatorCatalog: async () => [
@@ -311,17 +324,8 @@ describe("control service", () => {
     try {
       const defaultRes = await fetch(`http://127.0.0.1:${service.port}/v1/settings/capabilities`);
       const defaultBody = settingsCapabilitiesSchema.parse(await defaultRes.json());
-      expect(defaultBody.operator.available).toBe(true);
-      expect(defaultBody.operator.providers[0]).toEqual({
-        instance_id: "codex",
-        display_name: "Codex",
-        driver_kind: "codex",
-        omitted_models: 4,
-        models: [
-          { id: "gpt-6.2-sol", label: "GPT-6.2 Sol", options: [] },
-          { id: "gpt-6.1-terra", label: "GPT-6.1 Terra", options: [] },
-        ],
-      });
+      expect(defaultBody.operator.available).toBe(false);
+      expect(defaultBody.operator.providers).toEqual([]);
 
       const withFavoritesRes = await fetch(
         `http://127.0.0.1:${service.port}/v1/settings/capabilities?includeFavorites=1`,
@@ -1161,8 +1165,7 @@ describe("control service", () => {
           type: "error",
           commandId: "with-file",
           error: {
-            message:
-              "Brain can't use attachments. Remove the files to send just the text, or use a T3 session.",
+            message: "Brain can't use attachments. Remove the files to send just the text.",
           },
         });
         expect(await inbox.hasQueued("event")).toBeFalse();
@@ -1454,31 +1457,24 @@ describe("control service", () => {
   });
 
   test.each(["android", "desktop"] as const)(
-    "delivers MCP actions only to the current capable %s owner",
+    "delivers Brain actions only to the current capable %s owner",
     async (owner) => {
-      const ledger = t3Ledger();
+      const ledger = new Ledger(":memory:");
       const deviceId = crypto.randomUUID();
-      const key = "test phone operator key";
       const sessionId = "phone-test";
-      const threadId = sessionBinding(sessionId).opencodeSessionId;
       enrollTestDevice(ledger, deviceId, "p".repeat(43), "Test phone");
       const service = createControlService({
         ledger,
-        phoneMcpKey: key,
+        activeToolDispatch: activeDeviceTask,
         authenticate: (request) =>
           request.headers.get("authorization") === "Bearer phone"
             ? { kind: "device", deviceId }
             : request.headers.get("authorization") === "Bearer desktop",
-        prepareSession: async (init) => ({
-          // The session's thread exists, as it does once its first delegation created it.
-          commit() {
-            if (init.mode === "start") ledger.bindOperatorThread(sessionBinding(init.sessionId));
-          },
-          rollback() {},
-        }),
+        prepareSession: async () => ({ commit() {}, rollback() {} }),
       });
       const base = `127.0.0.1:${service.port}`;
-      const call = (thread: string, signedAs = thread) => callOpenLink(base, key, thread, signedAs);
+      const tools = () => deviceBinding(service, sessionId);
+      const call = () => invokeDevice(tools(), "open_link", { url: "https://example.org/" });
       const connect = async (
         session: string,
         type: "start" | "resume",
@@ -1515,15 +1511,22 @@ describe("control service", () => {
           "start",
           owner === "android" ? "desktop" : "android",
         );
-        expect((await call(threadId, "wrong-thread")).status).toBe(401);
-        expect((await call("background-thread")).status).toBe(403);
-
+        expect(
+          deviceBinding(service, sessionId, "read-only")?.tools.some((t) => t.name === "open_link"),
+        ).toBeFalse();
+        expect(
+          deviceBinding(service, sessionId, "user", false, true)?.tools.some(
+            (t) => t.name === "open_link",
+          ),
+        ).toBeFalse();
+        expect(
+          deviceBinding(service, sessionId, "read-only", true)?.tools.some(
+            (t) => t.name === "open_link",
+          ),
+        ).toBeTrue();
         const id = crypto.randomUUID();
         const intentCall = (name: string, args: Record<string, unknown>) =>
-          phoneRpc(base, key, threadId, {
-            method: "tools/call",
-            params: { name, arguments: args },
-          });
+          invokeDevice(tools(), name, args);
         const find = () => intentCall("find_android_intents", { app: "Music" });
         const cancel = () => intentCall("cancel_after_call_playback", {});
         const run = () =>
@@ -1533,9 +1536,8 @@ describe("control service", () => {
             query: "My Mix",
           });
         const intentNames = async () => {
-          const list = await phoneRpc(base, key, threadId, { method: "tools/list" });
-          return (await list.json()).result.tools
-            .map((tool: { name: string }) => tool.name)
+          return tools()!
+            .tools.map((tool: { name: string }) => tool.name)
             .filter(
               (name: string) =>
                 name.includes("android_intent") || name === "cancel_after_call_playback",
@@ -1550,7 +1552,7 @@ describe("control service", () => {
           owner === "android",
         );
         if (owner === "android") {
-          const reply = async (pending: Promise<Response>, action: object, result: object) => {
+          const reply = async (pending: Promise<unknown>, action: object, result: object) => {
             const request = await client.next("phone.action");
             expect(request.action).toEqual(action);
             client.socket.send(
@@ -1562,7 +1564,7 @@ describe("control service", () => {
                 result,
               }),
             );
-            return (await (await pending).json()).result;
+            return pending;
           };
           const discover = { kind: "find_intents", app: "Music" };
           const candidate = {
@@ -1574,10 +1576,7 @@ describe("control service", () => {
           };
           for (const candidates of [[], [candidate]]) {
             const result = { status: "intents", candidates };
-            expect(await reply(find(), discover, result)).toMatchObject({
-              isError: false,
-              structuredContent: result,
-            });
+            expect(await reply(find(), discover, result)).toMatchObject(result);
           }
           for (const candidates of [
             [{ ...candidate, id: "invalid" }],
@@ -1586,8 +1585,7 @@ describe("control service", () => {
             Array.from({ length: 33 }, () => candidate),
           ]) {
             expect(await reply(find(), discover, { status: "intents", candidates })).toMatchObject({
-              isError: true,
-              structuredContent: { status: "unavailable" },
+              status: "unavailable",
             });
           }
           for (const status of [
@@ -1606,25 +1604,23 @@ describe("control service", () => {
             );
             const rejected = status === "playing" || status === "cancelled";
             expect(result).toMatchObject({
-              isError: status === "unavailable" || rejected,
-              structuredContent: { status: rejected ? "unavailable" : status },
+              status: rejected ? "unavailable" : status,
             });
           }
           for (const status of ["cancelled", "unavailable", "after_call", "requested", "opened"]) {
             expect(
               await reply(cancel(), { kind: "cancel_after_call_playback" }, { status }),
             ).toMatchObject({
-              isError: status !== "cancelled",
-              structuredContent: { status: status === "cancelled" ? "cancelled" : "unavailable" },
+              status: status === "cancelled" ? "cancelled" : "unavailable",
             });
           }
         } else {
-          expect((await (await find()).json()).error.code).toBe(-32602);
-          expect((await (await run()).json()).error.code).toBe(-32602);
-          expect((await (await cancel()).json()).error.code).toBe(-32602);
+          expect(await find()).toBeUndefined();
+          expect(await run()).toBeUndefined();
+          expect(await cancel()).toBeUndefined();
         }
 
-        const response = call(threadId);
+        const response = call();
         const action = await client.next("phone.action");
         expect(action).toMatchObject({
           sessionId,
@@ -1643,7 +1639,7 @@ describe("control service", () => {
         other.socket.send("not-json");
         await other.next("error");
         client.socket.send(JSON.stringify({ ...receipt, result: { status: "opened" } }));
-        expect((await (await response).json()).result.structuredContent.status).toBe("opened");
+        expect(await response).toEqual({ status: "opened" });
 
         const locality = service.callLocality(sessionId, 1);
         const request = await client.next("phone.action");
@@ -1669,7 +1665,7 @@ describe("control service", () => {
           weatherCenter: { latitude: 1.2, longitude: 2.3 },
         });
 
-        const interrupted = call(threadId);
+        const interrupted = call();
         await client.next("phone.action");
         expect(service.conversationDeviceContext(sessionId)).toContain(
           owner === "android" ? "Android phone" : "Mac (macOS)",
@@ -1682,25 +1678,21 @@ describe("control service", () => {
         expect(service.conversationDeviceContext(sessionId)).toContain(
           owner === "android" ? "Android phone" : "desktop computer",
         );
-        expect((await (await interrupted).json()).result.structuredContent.status).toBe(
-          "unavailable",
-        );
+        expect(await interrupted).toBeUndefined();
         expect(await service.callLocality(sessionId, 2)).toBeUndefined();
-        const unsupported = await call(threadId);
-        if (owner === "desktop") expect(unsupported.status).toBe(403);
-        else expect((await unsupported.json()).result.structuredContent.status).toBe("unavailable");
+        expect(await call()).toBeUndefined();
         expect(await olderClient.hasQueued("phone.action")).toBe(false);
         if (owner === "android") {
           const previousVersion = await connect(sessionId, "resume", owner, true, false);
           expect(await intentNames()).toEqual([]);
-          expect((await (await find()).json()).error.code).toBe(-32602);
-          expect((await (await run()).json()).error.code).toBe(-32602);
-          expect((await (await cancel()).json()).error.code).toBe(-32602);
+          expect(await find()).toBeUndefined();
+          expect(await run()).toBeUndefined();
+          expect(await cancel()).toBeUndefined();
           expect(await previousVersion.hasQueued("phone.action")).toBe(false);
         }
         for (const nextOwner of ["none", owner === "android" ? "desktop" : "android"] as const) {
           const capable = await connect(sessionId, "resume", owner);
-          const pending = call(threadId);
+          const pending = call();
           const current = await capable.next("phone.action");
           ledger.appendEvent(sessionId, current.connectionEpoch, {
             eventId: `owner-change-${nextOwner}`,
@@ -1717,10 +1709,8 @@ describe("control service", () => {
               result: { status: "opened" },
             }),
           );
-          expect((await (await pending).json()).result.structuredContent.status).toBe(
-            "unavailable",
-          );
-          expect((await call(threadId)).status).toBe(403);
+          expect(await pending).toBeUndefined();
+          expect(await call()).toBeUndefined();
           expect(await capable.hasQueued("phone.action")).toBe(false);
           if (nextOwner === "none")
             expect(service.conversationDeviceContext(sessionId)).toContain(
@@ -1735,17 +1725,15 @@ describe("control service", () => {
   );
 
   test("a delayed resume does not cancel a newer connection’s pending action", async () => {
-    const ledger = t3Ledger();
+    const ledger = new Ledger(":memory:");
     const sessionId = "delayed-resume";
-    const binding = sessionBinding(sessionId);
-    startBoundSession(ledger, sessionId, "openai", "desktop", binding);
+    ledger.startSessionConnection(sessionId, "openai", "desktop");
     const entered = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     let firstResume = true;
-    const key = "test phone operator key";
     const service = createControlService({
       ledger,
-      phoneMcpKey: key,
+      activeToolDispatch: activeDeviceTask,
       prepareSession: async () => ({
         async commit() {
           if (firstResume) {
@@ -1776,7 +1764,9 @@ describe("control service", () => {
       await entered.promise;
       const current = await resume();
       expect((await current.next("session")).connectionEpoch).toBe(3);
-      const response = callOpenLink(base, key, binding.opencodeSessionId);
+      const response = invokeDevice(deviceBinding(service, sessionId), "open_link", {
+        url: "https://example.org/",
+      });
       const action = await current.next("phone.action");
       release.resolve();
       expect((await delayed.next("error")).error.message).toContain("Stale connection epoch 2");
@@ -1789,7 +1779,7 @@ describe("control service", () => {
           result: { status: "opened" },
         }),
       );
-      expect((await (await response).json()).result.structuredContent.status).toBe("opened");
+      expect(await response).toEqual({ status: "opened" });
     } finally {
       release.resolve();
       await service.close();

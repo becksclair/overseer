@@ -2,7 +2,7 @@ import { liveStandingGuidance } from "./standing-instructions.ts";
 import { afterEach, describe, expect, jest, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
-import { rm } from "node:fs/promises";
+import { rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
@@ -19,7 +19,11 @@ import type {
   OperatorToolBinding,
   OperatorTarget,
 } from "@overseer/operator-contract";
-import { OperatorUnavailableError, type OperatorAvailability } from "@overseer/operator-contract";
+import {
+  FIREWORKS_BRAIN_MODEL,
+  OperatorUnavailableError,
+  type OperatorAvailability,
+} from "@overseer/operator-contract";
 import { T3McpError } from "@overseer/t3-operator";
 import {
   loadBundledPersonas,
@@ -52,6 +56,7 @@ import {
   type TandemPicker,
 } from "@overseer/provider-openai";
 import { fetchLocalWeather, type WeatherObservation } from "./local-weather.ts";
+import { brainBackgroundReads } from "./brain-background-reads.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 import { PhoneLineControlBridge } from "./phone-line-control.ts";
 import {
@@ -266,6 +271,26 @@ class FakeOperatorManager implements OperatorManagerContract {
       ],
     };
   }
+}
+
+function fakeBackgroundReads(manager: OperatorManagerContract, startup = false) {
+  const workers = new Map<number, OperatorContract>();
+  return {
+    unread: startup,
+    weather: startup,
+    async open({ sessionId, connectionEpoch }) {
+      const worker =
+        workers.get(connectionEpoch) ??
+        (await manager.create(
+          `${sessionId}:background`,
+          connectionEpoch,
+          { instanceId: "fixture-read", model: "fixture", options: [] },
+          "approval-required",
+        ));
+      workers.set(connectionEpoch, worker);
+      return { operator: worker, async close() {} };
+    },
+  } satisfies NonNullable<Parameters<typeof createOperatorRuntime>[0]["backgroundReads"]>;
 }
 
 const managerFor = (operator: FakeOperator) => new FakeOperatorManager(operator);
@@ -840,8 +865,8 @@ const observation = (brief: string): WeatherObservation => ({ brief, observedAt:
 async function localCallFixture(
   options: Pick<
     Parameters<typeof createOperatorRuntime>[0],
-    "fetchLocalWeather" | "backgroundInstance" | "backgroundChecksEnabled"
-  >,
+    "fetchLocalWeather" | "backgroundChecksEnabled" | "backgroundReads" | "quietPrep"
+  > & { startupReads?: boolean },
   driver: "t3" | "brain" = "t3",
   surface: "phone" | "ipad" | "watch" = "phone",
   behavior: { sessionChannel?: "phone_call" | "standard"; personaId?: string } = {},
@@ -876,6 +901,7 @@ async function localCallFixture(
     ledger,
     operators: manager,
     openAiRealtime: gateway,
+    backgroundReads: fakeBackgroundReads(manager, options.startupReads),
     authenticate: () => ({ kind: "device", deviceId }),
     ...(behavior.sessionChannel === "phone_call"
       ? { phoneLineControl: new PhoneLineControlBridge({ authorizedDeviceId: deviceId }) }
@@ -972,6 +998,92 @@ async function localCallFixture(
   };
 }
 
+test("startup reads use isolated DeepSeek children and one scoped WhatsApp read without an operator thread", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "brain-unread-"));
+  runtimeTemporaryDirectories.push(directory);
+  const key = join(directory, "fireworks.key");
+  await writeFile(key, "fw_synthetic\n", { mode: 0o600 });
+  const provider = startCompletionsFixture();
+  const brain = new BrainOperatorManager({
+    systemPrompt: "Foreground only",
+    fireworksKeyFile: key,
+    fireworksTestBaseUrl: provider.baseUrl,
+  });
+  const model = {
+    instanceId: "fireworks",
+    model: FIREWORKS_BRAIN_MODEL,
+    options: [{ id: "reasoningEffort", value: "high" }],
+  };
+  const seen: string[][] = [];
+  const prompts: string[] = [];
+  const tool = "whatsapp_get_unread_messages";
+  provider.inspect((messages, tools) => {
+    seen.push(tools.map((t) => t.function.name));
+    prompts.push(JSON.stringify(messages));
+    provider.end(seen.length === 1 ? { toolCall: [tool, tool] } : {});
+    provider.answer(() =>
+      seen.length === 1
+        ? ""
+        : seen.length === 2
+          ? "One unread from Sam (WhatsApp)"
+          : "Nothing relevant",
+    );
+  });
+  const calls: unknown[] = [];
+  const reads = brainBackgroundReads(
+    brain,
+    model,
+    {
+      async callReadOnlyTool(server, name, args) {
+        calls.push({ server, name, args });
+        return {
+          data: { sender: "Sam", body: "private fixture" },
+          text: "",
+          durationMs: 1,
+          isError: false,
+          trust: "untrusted",
+        };
+      },
+    },
+    { unread: true, weather: false },
+  );
+  const fixture = await localCallFixture(
+    { backgroundReads: reads, quietPrep: { brain, model } },
+    "brain",
+  );
+  try {
+    const call = await fixture.begin();
+    expect((await call.signal("POST")).ok).toBeTrue();
+    await until(() => fixture.gateway.backgrounds.length === 1);
+    expect(fixture.gateway.backgrounds[0]?.brief).toContain("One unread from Sam");
+    expect(calls).toEqual([
+      {
+        server: { plugin: "whatsapp-mcp", server: "whatsapp" },
+        name: "get_unread_messages",
+        args: {},
+      },
+    ]);
+    expect(prompts[1]).toContain("private fixture");
+    await fixture.runtime.handleOpenAiFunctionCall({
+      voiceSessionId: "voice-1",
+      providerSessionId: "rtc_voice_1",
+      providerCallId: "lookup",
+      name: "prepare_context",
+      instruction: "Her: Check the picnic date.",
+    });
+    await until(() => seen.length === 3);
+    expect(seen).toEqual([[tool], [tool], []]);
+    expect(prompts[2]).not.toContain("private fixture");
+    expect(provider.requests.map((r) => r.model)).toEqual(Array(3).fill(FIREWORKS_BRAIN_MODEL));
+    expect(fixture.manager.created).toEqual([]);
+    expect(fixture.ledger.operatorBinding("voice-1")).toBeUndefined();
+  } finally {
+    await fixture.close();
+    await brain.close();
+    provider.stop();
+  }
+});
+
 describe("local context at call startup", () => {
   test("iPad shares local time and late weather with Live and Brain without Android actions", async () => {
     const fixture = await localCallFixture(
@@ -1020,7 +1132,7 @@ describe("local context at call startup", () => {
 
   test("ready locality reaches the initial instructions and the read-only weather lookup enriches both participants", async () => {
     const fixture = await localCallFixture({
-      backgroundInstance: "codexo",
+      startupReads: true,
       fetchLocalWeather: async (center) => {
         expect(center).toEqual({ latitude: 34.2, longitude: 123.4 });
         return observation("ExampleWeather, 12:00 UTC, clear and 12 °C.");
@@ -1042,7 +1154,7 @@ describe("local context at call startup", () => {
       );
       const worker = [...manager.operators.values()].find((item) => item !== operator)!;
       expect(manager.created.at(-1)).toMatchObject({
-        model: { instanceId: "codexo" },
+        model: { instanceId: "fixture-read" },
         runtimeMode: "approval-required",
       });
       // Startup WhatsApp unread runs first on the read-only lane; weather rewrite runs next.
@@ -1152,7 +1264,7 @@ describe("local context at call startup", () => {
 
   test("ownership transfer during quiet operator setup fences the prompt before dispatch", async () => {
     const fixture = await localCallFixture({
-      backgroundInstance: "codexo",
+      startupReads: true,
       fetchLocalWeather: async () => observation("Clear weather."),
     });
     const create = fixture.manager.create.bind(fixture.manager);
@@ -1192,7 +1304,7 @@ describe("local context at call startup", () => {
 
   test("weather yields immediately to a caller check, coalesces overlapping demand, and allows more than five distinct checks", async () => {
     const fixture = await localCallFixture({
-      backgroundInstance: "codexo",
+      startupReads: true,
       fetchLocalWeather: async () => observation("ExampleWeather measured 15 °C."),
     });
     const { runtime, gateway, manager, operator } = fixture;
@@ -1254,7 +1366,7 @@ describe("local context at call startup", () => {
   test("weather arriving during an ordinary check delivers the source and skips the rewrite", async () => {
     const pending = Promise.withResolvers<WeatherObservation>();
     const fixture = await localCallFixture({
-      backgroundInstance: "codexo",
+      startupReads: true,
       fetchLocalWeather: () => pending.promise,
     });
     const { runtime, gateway, manager, operator } = fixture;
@@ -1293,7 +1405,7 @@ describe("local context at call startup", () => {
 
   test("hanging up retires an ordinary check waiting for the weather operator", async () => {
     const fixture = await localCallFixture({
-      backgroundInstance: "codexo",
+      startupReads: true,
       fetchLocalWeather: async () => observation("Clear weather."),
     });
     const { runtime, gateway, manager, operator } = fixture;
@@ -1441,7 +1553,7 @@ describe("local context at call startup", () => {
     async (driver, surface) => {
       const fixture = await localCallFixture(
         {
-          backgroundInstance: "codexo",
+          startupReads: true,
           fetchLocalWeather: async () => undefined,
         },
         driver,
@@ -1459,7 +1571,7 @@ describe("local context at call startup", () => {
         );
         const worker = [...manager.operators.values()].find((item) => item !== operator)!;
         expect(manager.created.at(-1)).toMatchObject({
-          model: { instanceId: "codexo" },
+          model: { instanceId: "fixture-read" },
           runtimeMode: "approval-required",
         });
         const unreadPrompt = worker.actions[0];
@@ -1531,11 +1643,11 @@ describe("local context at call startup", () => {
     },
   );
 
-  test("startup WhatsApp unread fails closed without backgroundInstance and skips when background checks are disabled", async () => {
+  test("startup WhatsApp unread fails closed without startup reads and skips when background checks are disabled", async () => {
     for (const options of [
       { fetchLocalWeather: async () => undefined },
       {
-        backgroundInstance: "codexo",
+        startupReads: true,
         backgroundChecksEnabled: false,
         fetchLocalWeather: async () => undefined,
       },
@@ -1555,7 +1667,7 @@ describe("local context at call startup", () => {
 
   test("startup WhatsApp unread yields immediately to a caller check and allows more than five distinct checks", async () => {
     const fixture = await localCallFixture({
-      backgroundInstance: "codexo",
+      startupReads: true,
       fetchLocalWeather: async () => undefined,
     });
     const { runtime, gateway, manager, operator } = fixture;
@@ -1601,7 +1713,7 @@ describe("local context at call startup", () => {
 
   test("startup WhatsApp unread is fenced against hangup, ownership transfer, and oversized replies", async () => {
     const fixture = await localCallFixture({
-      backgroundInstance: "codexo",
+      startupReads: true,
       fetchLocalWeather: async () => undefined,
     });
     const { runtime, gateway, manager, operator } = fixture;
@@ -1668,9 +1780,9 @@ describe("local context at call startup", () => {
     }
   });
 
-  test("media recovery re-delivers the captured unread brief without re-running codexo or duplicating operator background", async () => {
+  test("media recovery re-delivers the captured unread brief without re-running fixture-read or duplicating operator background", async () => {
     const fixture = await localCallFixture({
-      backgroundInstance: "codexo",
+      startupReads: true,
       fetchLocalWeather: async () => undefined,
     });
     const { runtime, gateway, manager, operator } = fixture;
@@ -1722,7 +1834,6 @@ describe("local context at call startup", () => {
       expect(gateway.backgrounds[0]!.providerSessionId).toBe("rtc_voice_1");
       expect(gateway.backgrounds[1]!.providerSessionId).toBe("rtc_voice_2");
       expect(gateway.backgrounds[1]!.brief).toBe(gateway.backgrounds[0]!.brief);
-      // No second unread prompt was dispatched to codexo.
       expect(worker.actions.filter((action) => action.kind === "prompt")).toHaveLength(1);
 
       // Operator background only includes the unread brief once.
@@ -1746,7 +1857,7 @@ describe("local context at call startup", () => {
 
   test("mid-flight media recovery aborts the stale unread lookup and runs cleanly on the replacement call", async () => {
     const fixture = await localCallFixture({
-      backgroundInstance: "codexo",
+      startupReads: true,
       fetchLocalWeather: async () => undefined,
     });
     const { runtime, gateway, manager, operator } = fixture;
@@ -1806,7 +1917,7 @@ describe("local context at call startup", () => {
 
   test("media recovery while prepare_context is waiting on startup unread does not wedge the recovered call's background lane", async () => {
     const fixture = await localCallFixture({
-      backgroundInstance: "codexo",
+      startupReads: true,
       fetchLocalWeather: async () => undefined,
     });
     const { runtime, gateway, manager, operator } = fixture;
@@ -1890,7 +2001,7 @@ describe("local context at call startup", () => {
 
   test("ordinary background checks carry startup unread and all collected briefs in order past 2000 characters without mid-line slicing", async () => {
     const fixture = await localCallFixture({
-      backgroundInstance: "codexo",
+      startupReads: true,
       fetchLocalWeather: async () => undefined,
     });
     const { runtime, gateway, manager, operator } = fixture;
@@ -6525,7 +6636,8 @@ describe.skipIf(!GEMINI)("operator runtime with Gemini", () => {
         return super.dispatch(action);
       }
     })();
-    const runtime = await createT3OperatorRuntime({
+    operator.target.projectId = BRAIN_PROJECT_ID;
+    const runtime = await createOperatorRuntime({
       operators: managerFor(operator),
       geminiEnabled: true,
     });
@@ -6538,6 +6650,7 @@ describe.skipIf(!GEMINI)("operator runtime with Gemini", () => {
           sessionId: "gemini-voice",
           provider: "gemini",
           owner: "desktop",
+          desktopMapActions: 1,
         }),
       );
       await inbox.type("session");
@@ -6562,6 +6675,9 @@ describe.skipIf(!GEMINI)("operator runtime with Gemini", () => {
         }),
       );
       await until(() => operator.actions.length === 1);
+      const names = dispatch?.tools?.tools.map(({ name }) => name);
+      expect(names).toContain("open_link");
+      expect(names).not.toContain("list_watch_rules");
       expect(operator.actions[0]).toMatchObject({
         kind: "prompt",
         text: "Inspect the active project",
@@ -6630,6 +6746,11 @@ describe.skipIf(!GEMINI)("operator runtime with Gemini", () => {
       );
       await Bun.sleep(10);
       expect(operator.actions).toHaveLength(1);
+      expect(
+        await dispatch?.tools?.invoke("list_standing_instructions", {}, { toolCallId: "after" }),
+      ).toMatchObject({
+        kind: "denied",
+      });
       inbox.socket.close();
       await Bun.sleep(20);
       operator.emit({
@@ -6913,8 +7034,10 @@ async function voiceTask(
   options: Partial<Parameters<typeof createOperatorRuntime>[0]> = {},
 ) {
   const openAiRealtime = new FakeOpenAiRealtime();
+  const operators = options.operators ?? managerFor(operator);
   const runtime = await createT3OperatorRuntime({
-    operators: managerFor(operator),
+    operators,
+    backgroundReads: fakeBackgroundReads(operators),
     openAiRealtime,
     ...options,
   });
@@ -9908,7 +10031,7 @@ describe("sending work back to the operator", () => {
     const manager = managerFor(operator);
     const { runtime, openAiRealtime, voiceCall, close } = await voiceTask(operator, {
       operators: manager,
-      backgroundInstance: "codexo",
+      backgroundReads: fakeBackgroundReads(manager, true),
     });
     try {
       const prepare = (providerCallId: string) =>
@@ -9924,13 +10047,13 @@ describe("sending work back to the operator", () => {
       const lane = manager.created.find(({ voiceSessionId }) =>
         voiceSessionId.endsWith(":background"),
       )!;
-      expect(lane.model.instanceId).toBe("codexo");
+      expect(lane.model.instanceId).toBe("fixture-read");
       expect(lane.runtimeMode).toBe("approval-required");
       // The operator she talks to keeps its own instance and mode.
       const foreground = manager.created.find(
         ({ voiceSessionId }) => voiceSessionId === "voice-1",
       )!;
-      expect(foreground.model.instanceId).not.toBe("codexo");
+      expect(foreground.model.instanceId).not.toBe("fixture-read");
       expect(foreground.runtimeMode).toBe("full-access");
       await until(() => background.actions.length === 1);
       operatorReply(background, "startup-unread-empty", "Nothing relevant");
@@ -9947,14 +10070,6 @@ describe("sending work back to the operator", () => {
       });
       await until(() => background.actions.some((action) => action.kind === "abort"));
       expect(openAiRealtime.backgrounds).toEqual([]);
-      // The run had already ended, so T3 reports no active run and the adapter queues a cancel.
-      const aborted = background.actions.find((action) => action.kind === "abort")!;
-      background.emit({
-        kind: "cancelled",
-        eventId: `${aborted.commandId}:no-active-run`,
-        threadId: background.target.threadId,
-      });
-      // The lane is free again for the next look-up, which that stale cancel does not end.
       await prepare("prep-2");
       await until(
         () => background.actions.filter((action) => action.kind === "prompt").length === 3,
@@ -9978,7 +10093,11 @@ describe("sending work back to the operator", () => {
     const operator = new FakeOperator();
     const manager = managerFor(operator);
     const openAiRealtime = new FakeOpenAiRealtime();
-    const runtime = await createT3OperatorRuntime({ operators: manager, openAiRealtime });
+    const runtime = await createT3OperatorRuntime({
+      operators: manager,
+      openAiRealtime,
+      backgroundReads: fakeBackgroundReads(manager),
+    });
     const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
     try {
       inbox.socket.send(
@@ -10779,10 +10898,15 @@ test("an authenticated Brain task reads aggregate daemon health with T3 offline"
     expect(probe).not.toHaveBeenCalled();
     expect(connect).not.toHaveBeenCalled();
 
-    // The apps' HTTP poll still refreshes a stale T3 snapshot in the background.
     const health = await fetch(`http://127.0.0.1:${runtime.port}/health`);
     expect(await health.json()).toEqual(current);
-    expect(probe).toHaveBeenCalledTimes(1);
+    const caps = await fetch(
+      `http://127.0.0.1:${runtime.port}/v1/settings/capabilities?includeBrain=1`,
+      { headers: { authorization } },
+    );
+    expect(caps.ok).toBeTrue();
+    expect(probe).not.toHaveBeenCalled();
+    expect(connect).not.toHaveBeenCalled();
   } finally {
     inbox.socket.close();
     await runtime.close();
@@ -10794,7 +10918,7 @@ test("an authenticated Brain task reads aggregate daemon health with T3 offline"
 async function desktopWeatherCall(
   ledger: Ledger,
   operators: OperatorManagerContract,
-  backgroundInstance?: string,
+  startupReads?: string,
 ) {
   ledger.operatorDriver = "brain";
   const gateway = new FakeOpenAiRealtime();
@@ -10805,7 +10929,7 @@ async function desktopWeatherCall(
     ledger,
     operators,
     openAiRealtime: gateway,
-    backgroundInstance,
+    backgroundReads: startupReads ? fakeBackgroundReads(operators, true) : undefined,
     authenticate: () => ({ kind: "admin" }),
     fetchLocalWeather: async () => {
       lookups++;
@@ -10922,9 +11046,11 @@ test("get_call_weather reads a measurement arriving after the typed Brain reques
     await until(() => fixture.requests.length === 2);
     const [first, second] = fixture.requests;
     expect(first!.tools).toContain("get_call_weather");
-    expect(first!.deviceContext.split("\n")[0]).toBe(
+    expect(first!.deviceContext).toContain(
       "Device context: Overseer conversation device: Mac (macOS).",
     );
+    expect(first!.tools).toContain("find_nearby_place");
+    expect(first!.deviceContext).toContain("find_nearby_place");
     expect(first!.deviceContext).toContain("Test Borough");
     expect(call.gateway.created[0]!.persona.effectiveLiveInstructions).toContain(
       "find_nearby_place",
@@ -14021,11 +14147,10 @@ const hangUp = (port: number | undefined, connectionEpoch: number) =>
   });
 
 /** A voice request whose pinned driver is offline. Brain traffic stays on loopback. */
-async function offlineDriverCall(driver: "brain" | "t3") {
+async function offlineDriverCall(recoveryRetryMs = 10) {
   const ledger = new Ledger(":memory:");
-  ledger.operatorDriver = driver;
   const fixture = startCodexSseFixture();
-  const credentials = await fixtureCredentials(driver === "t3");
+  const credentials = await fixtureCredentials(false);
   const brain = brainFromEnvironment(
     { OVERSEER_BRAIN_CREDENTIALS: credentials, OVERSEER_BRAIN_BASE_URL: fixture.baseUrl },
     ledger.brainTranscripts.transcripts,
@@ -14035,7 +14160,7 @@ async function offlineDriverCall(driver: "brain" | "t3") {
   const voice = await offlineVoiceCall({
     ledger,
     operator,
-    recoveryRetryMs: driver === "t3" ? 60_000 : 10,
+    recoveryRetryMs,
     operators: new OperatorDrivers(t3, brain, (id, generation) =>
       ledger.operatorGenerationDriver(id, generation),
     ),
@@ -14170,8 +14295,7 @@ describe("queued ledger contention", () => {
 
 describe("queued driver probes", () => {
   test("a bound Brain request recovers without waiting on T3", async () => {
-    const { ledger, fixture, credentials, brain, t3, voice, close } =
-      await offlineDriverCall("brain");
+    const { ledger, fixture, credentials, brain, t3, voice, close } = await offlineDriverCall();
     const stalled = Promise.withResolvers<void>();
     const t3Probe = spyOn(t3, "probe").mockReturnValue(stalled.promise);
     const brainProbe = spyOn(brain.manager, "probe");
@@ -14210,14 +14334,17 @@ describe("queued driver probes", () => {
   });
 
   test.each(["after the next probe starts", "before the next wake", "during backoff"])(
-    "cancelling the T3 head requires a fresh Brain probe even if T3 answers %s",
+    "cancelling the queue head requires a fresh Brain probe even if the first probe answers %s",
     async (timing) => {
-      const { ledger, fixture, brain, t3, voice, close } = await offlineDriverCall("t3");
+      const { ledger, fixture, credentials, brain, t3, voice, close } =
+        await offlineDriverCall(60_000);
       const first = Promise.withResolvers<void>();
       const second = Promise.withResolvers<void>();
       const t3Probe = spyOn(t3, "probe");
-      if (timing !== "during backoff") t3Probe.mockReturnValue(first.promise);
       const brainProbe = spyOn(brain.manager, "probe").mockReturnValue(second.promise);
+      if (timing === "during backoff")
+        brainProbe.mockRejectedValueOnce(new OperatorUnavailableError("credential-missing"));
+      else brainProbe.mockReturnValueOnce(first.promise);
       const claim = spyOn(ledger, "claimTaskDispatch");
       try {
         await voice.askWhileDown("ask", "Report readiness");
@@ -14233,17 +14360,17 @@ describe("queued driver probes", () => {
           undefined,
           { queued: true },
         );
-        await until(() => t3Probe.mock.calls.length > 0);
-        expect(brainProbe).not.toHaveBeenCalled();
+        await until(() => brainProbe.mock.calls.length > 0);
+        await Bun.write(credentials, Bun.file(await fixtureCredentials()));
         expect(claim).not.toHaveBeenCalled();
         await voice.call("stop", "cancel_operator_task");
         // A late answer may arrive either side of the zero-delay cancellation wake.
         if (timing === "before the next wake") first.resolve();
-        await until(() => brainProbe.mock.calls.length > 0);
+        await until(() => brainProbe.mock.calls.length === 2);
         first.resolve();
         await new Promise<void>((resolve) => setImmediate(resolve));
-        expect(t3Probe).toHaveBeenCalledTimes(1);
-        expect(brainProbe).toHaveBeenCalledTimes(1);
+        expect(t3Probe).not.toHaveBeenCalled();
+        expect(brainProbe).toHaveBeenCalledTimes(2);
         expect(claim).not.toHaveBeenCalled();
         expect(voice.dispatches().map(({ state }) => state)).toEqual([
           "failed",

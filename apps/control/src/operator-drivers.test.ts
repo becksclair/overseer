@@ -218,8 +218,8 @@ describe("operator drivers", () => {
           default: "high",
         },
       });
-      expect((await drivers.create("voice-1", 1, T3_MODEL, "full-access")).target).toEqual(
-        T3_TARGET,
+      await expect(drivers.create("voice-1", 1, T3_MODEL, "full-access")).rejects.toThrow(
+        "No active Brain",
       );
       const thread = await drivers.create("voice-1", 2, T3_MODEL, "full-access");
       expect(thread.target.model).toEqual({
@@ -252,38 +252,30 @@ describe("operator drivers", () => {
         text: "do not send",
       });
       expect(refused.kind).toBe("rejected");
-      expect(t3.calls).toEqual(["create"]);
+      expect(t3.calls).toEqual([]);
       await fallbackDrivers.close();
     } finally {
       await drivers.close();
       await rm(directory, { force: true, recursive: true });
     }
   });
-  test("generations go to the driver they were pinned to, and targets to their project's", async () => {
+  test("unbound background work and legacy targets cannot start a T3 conversation", async () => {
     const t3 = fakeT3();
     const drivers = new OperatorDrivers(t3.manager, await brain(), pinned);
-    expect(driverOf(T3_TARGET)).toBe("t3");
-    expect(driverOf(BRAIN_TARGET)).toBe("brain");
-    await drivers.create("voice-1", 1, T3_MODEL, "full-access");
-    // The background lane and other threads outside a session generation stay on T3.
-    await drivers.create("voice-1:background", 2, T3_MODEL, "full-access");
-    const created = await drivers.create("voice-1", 2, T3_MODEL, "full-access");
-    // The brain keeps only the session's effort; its model comes from the daemon.
-    expect(created.target).toEqual({
-      projectId: BRAIN_PROJECT_ID,
-      threadId: "voice-1/2",
-      model: {
-        instanceId: "openai-codex",
-        model: DEFAULT_BRAIN_MODEL,
-        options: [{ id: "reasoningEffort", value: "low" }],
-      },
-    });
-    await drivers.bind(T3_TARGET);
-    drivers.settleWhenIdle(BRAIN_TARGET);
-    await drivers.deleteTarget(BRAIN_TARGET);
-    expect(t3.calls).toEqual(["create", "create", "bind"]);
-    await drivers.close();
-    expect(t3.calls).toEqual(["create", "create", "bind", "close"]);
+    try {
+      expect(driverOf(T3_TARGET)).toBe("t3");
+      expect(driverOf(BRAIN_TARGET)).toBe("brain");
+      for (const id of ["voice-1", "voice-1:background"])
+        await expect(drivers.create(id, 1, T3_MODEL, "full-access")).rejects.toThrow(
+          "No active Brain",
+        );
+      await expect(drivers.bind(T3_TARGET)).rejects.toThrow("cannot resume");
+      await expect(drivers.probeGeneration("voice-1", 1)).rejects.toThrow("No active Brain");
+      await drivers.deleteTarget(T3_TARGET);
+      expect(t3.calls).toEqual(["delete"]);
+    } finally {
+      await drivers.close();
+    }
   });
 
   test("without a credential a brain generation opens, and its prompts are refused unsent", async () => {
@@ -312,35 +304,15 @@ describe("operator drivers", () => {
     expect((await drivers.catalog()).providers.map((p) => p.instanceId)).toEqual(["codex"]);
   });
 
-  test("probe passes while either enabled driver answers", async () => {
-    const down = fakeT3({
-      probe: () => Promise.reject(new OperatorUnavailableError("unreachable")),
-      availability: () => ({ status: "unavailable", reason: "unreachable" }),
-    });
-    expect(
-      new OperatorDrivers(down.manager, brainFromEnvironment({}, NO_TRANSCRIPTS), pinned).probe(),
-    ).rejects.toThrow("unreachable");
-    const drivers = new OperatorDrivers(down.manager, await brain(), pinned);
-    await drivers.probe();
-    expect(drivers.availability()).toEqual({ status: "available" });
-  });
-
-  test("a generation only probes its pinned driver, even when the other answers", async () => {
-    const down = fakeT3({
-      probe: () => Promise.reject(new OperatorUnavailableError("unreachable")),
-    });
-    const drivers = new OperatorDrivers(down.manager, await brain(), pinned);
-    try {
-      await expect(drivers.probeGeneration("voice-1", 1)).rejects.toMatchObject({
-        reason: "unreachable",
-      });
-      await drivers.probeGeneration("voice-1", 2);
-      await expect(drivers.probeGeneration("voice-2", 2)).rejects.toMatchObject({
-        reason: "unreachable",
-      });
-    } finally {
-      await drivers.close();
-    }
+  test("a healthy T3 connection cannot mask missing Brain credentials", async () => {
+    const drivers = new OperatorDrivers(
+      fakeT3().manager,
+      brainFromEnvironment({}, NO_TRANSCRIPTS),
+      pinned,
+    );
+    await expect(drivers.probe()).rejects.toBeInstanceOf(OperatorUnavailableError);
+    expect(drivers.availability().status).toBe("unavailable");
+    await drivers.close();
   });
 
   test("a held Brain request probes its bound provider even after switching back to Codex", async () => {
@@ -440,8 +412,9 @@ describe("operator drivers", () => {
         model,
         options: [{ id: "reasoningEffort", value: "high" }],
       });
+      ledger.startSessionConnection("voice-fw-low", "openai", "desktop");
       const lowThread = await drivers.create("voice-fw-low", 1, T3_MODEL, "full-access");
-      expect(lowThread.target).toEqual(T3_TARGET);
+      expect(lowThread.target.projectId).toBe(BRAIN_PROJECT_ID);
       ledger.startSessionConnection("voice-fw-max", "openai", "desktop");
       const maxThread = await drivers.create(
         "voice-fw-max",
@@ -454,7 +427,7 @@ describe("operator drivers", () => {
         model,
         options: [{ id: "reasoningEffort", value: "max" }],
       });
-      expect(t3.calls).toEqual(["create"]);
+      expect(t3.calls).toEqual([]);
     } finally {
       await drivers.close();
       ledger.close();
@@ -504,10 +477,10 @@ describe("a brain generation's system prompt", () => {
       await runOnce(restored, "resume");
       expect(fixture.requests[1]!.instructions).toEqual(fixture.requests[0]!.instructions);
       const drivers = new OperatorDrivers(t3.manager, selected, pinned);
-      expect((await drivers.create("voice-1", 3, T3_MODEL, "full-access")).target).toEqual(
-        T3_TARGET,
+      await expect(drivers.create("voice-1", 3, T3_MODEL, "full-access")).rejects.toThrow(
+        "No active Brain",
       );
-      expect(t3.calls).toEqual(["create"]);
+      expect(t3.calls).toEqual([]);
       const target = { ...BRAIN_TARGET, threadId: "voice-1/2" };
       const [a, b] = await Promise.all([drivers.bind(target), drivers.bind(target)]);
       expect(a).toBe(b);

@@ -395,7 +395,6 @@ if (import.meta.main) {
         : "menu";
   const directory = join(import.meta.dir, "../.agents/skills/verify-overseer-voice/scenes");
   const [persona, lang, voice, brief] = scenes[scene];
-  process.env.OVERSEER_OPERATOR_DRIVER = "brain";
   process.env.OVERSEER_BRAIN_MODEL = FIREWORKS_BRAIN_MODEL;
   process.env.OVERSEER_BACKGROUND_CHECKS = "0";
   const report: Record<string, unknown> = values.report

@@ -2450,6 +2450,111 @@ describe("SQLite ledger", () => {
     ledger.close();
   });
 
+  test("legacy migration waits for the final steer and callback even after task completion", () => {
+    const { ledger } = createVoiceLedger();
+    try {
+      const connectionEpoch = startCoordinatorParent(ledger);
+      ledger.commitDelegationSteer({
+        steerId: "steer-1",
+        sessionId: "session-1",
+        delegationId: "delegation-1",
+        taskId: "task-1",
+        providerSessionId: "rtc-coordinator",
+        providerCallId: "steer-call",
+        connectionEpoch,
+        instruction: "Also check the build.",
+      });
+      ledger.claimDelegationSteer("steer-1");
+      ledger.appendTaskEvent("command-1", {
+        eventId: "done",
+        source: "operator",
+        ingestionPolicy: "eligible",
+        type: "TaskCompleted",
+        payload: { summary: "Done" },
+      });
+      const migrate = () => ledger.retireLegacyOperators();
+      expect(migrate).toThrow("outstanding delegation steer");
+      ledger.transitionDelegationSteer("steer-1", "dispatching", "completed");
+      const callback = [
+        "delegation-1",
+        "session-1",
+        "rtc-coordinator",
+        "call-coordinator",
+      ] as const;
+      expect(migrate).toThrow("outstanding delegation callback");
+      ledger.claimDelegationCallback(...callback);
+      expect(migrate).toThrow("outstanding delegation callback");
+      expect(ledger.operatorDriver).toBe("t3");
+      for (const id of ["voice-1", "session-1"])
+        expect(ledger.operatorGeneration(id)).toMatchObject({ driver: "t3", threadGeneration: 1 });
+      ledger.completeDelegationCallback(...callback);
+      migrate();
+      for (const id of ["voice-1", "session-1"])
+        expect(ledger.operatorGeneration(id)).toMatchObject({
+          driver: "brain",
+          threadGeneration: 2,
+        });
+    } finally {
+      ledger.close();
+    }
+  });
+
+  test("legacy migration preserves an interrupted cancellation after its dispatch settled", () => {
+    const { ledger, epoch } = createVoiceLedger();
+    try {
+      const owner = { sessionId: "voice-1", source: "desktop" };
+      ledger.commitCommand(command(epoch, owner), () => [accepted("accepted")]);
+      ledger.transitionTaskDispatch("command-1", "pending", "active");
+      ledger.commitCommand(
+        command(epoch, {
+          ...owner,
+          eventId: "cancel",
+          commandId: "cancel-command",
+          type: "TaskCancel",
+          payload: { reason: "Stop" },
+        }),
+      );
+      ledger.claimOperatorAction("cancel-command");
+      ledger.transitionTaskDispatch("command-1", "active", "cancelled");
+      expect(ledger.recoverOperatorActions()[0]?.state).toBe("indeterminate");
+      expect(() => ledger.retireLegacyOperators()).toThrow("outstanding operator action");
+      expect(ledger.operatorGeneration("voice-1")?.driver).toBe("t3");
+    } finally {
+      ledger.close();
+    }
+  });
+
+  test("migration keeps the previous task title in the owning library without carrying over the task", () => {
+    const ledger = t3Ledger(":memory:");
+    try {
+      const epoch = startBoundSession(
+        ledger,
+        "phone",
+        "openai",
+        "android",
+        operatorBinding("phone", "thread"),
+        DEFAULT_VOICE_SETTINGS,
+        "my-device",
+      );
+      ledger.appendEvent("phone", epoch, accepted("accepted"));
+      ledger.appendEvent("phone", epoch, {
+        eventId: "done",
+        type: "TaskCompleted",
+        source: "operator",
+        ingestionPolicy: "eligible",
+        taskId: "task-1",
+        payload: { summary: "Finished" },
+      });
+      ledger.retireLegacyOperators();
+      expect(ledger.sessionCatalogSession("my-device", "phone", true)?.library).toEqual({
+        title: "Build",
+        state: "ready",
+      });
+    } finally {
+      ledger.close();
+    }
+  });
+
   test("only the owning Android library includes the current generation's task title and state", () => {
     const ledger = t3Ledger(":memory:");
     const epoch = startBoundSession(
@@ -4626,16 +4731,15 @@ describe("SQLite ledger", () => {
       const snapshot = ledger.personaSnapshot("previous");
       ledger.close();
 
-      ledger = t3Ledger(path, settings, bundled);
+      ledger = new Ledger(path, settings, bundled);
+      ledger.retireLegacyOperators();
+      expect(ledger.operatorGeneration("previous")).toMatchObject({
+        driver: "brain",
+        threadGeneration: 2,
+      });
       expect(ledger.personaSnapshot("previous")).toEqual(snapshot);
-      startBoundSession(
-        ledger,
-        "current",
-        "openai",
-        "desktop",
-        operatorBinding("current", "new"),
-        settings,
-      );
+      ledger.startSessionConnection("current", "openai", "desktop", settings);
+      expect(ledger.operatorGeneration("current")?.driver).toBe("brain");
       expect(ledger.personaSnapshot("current").revision).toBeGreaterThan(revision);
       ledger.close();
     },

@@ -4,18 +4,12 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { OperatorModelChoice } from "@overseer/protocol";
 import {
-  OperatorBackendError,
   OperatorUnavailableError,
   operatorUnavailableReason,
   type OperatorAvailability,
-  type OperatorContract,
   type OperatorDeletionResult,
-  type OperatorManagerContract,
-  type OperatorModelSelection,
   type OperatorTarget,
-  type OperatorThreadMode,
   type ProblemReportLaunch,
-  type TrustTier,
 } from "@overseer/operator-contract";
 import {
   T3CredentialError,
@@ -68,7 +62,7 @@ export async function provisionMusicSkill(
 
 /**
  * Connect overseerd to the local T3 Code server as its approved MCP client, and resolve the
- * dedicated operator project (created with its instructions on first use).
+ * dedicated operator project (created on first use).
  */
 export type T3OperatorSettings = {
   credentialPath?: string | undefined;
@@ -137,7 +131,7 @@ export async function createT3OperatorManager(
  * again, resolves the project and installs the skills. Concurrent uses share one attempt, a
  * failed attempt is retried by the next use, and a connected manager is kept.
  */
-export class LazyT3OperatorManager implements OperatorManagerContract {
+export class LazyT3OperatorManager {
   readonly #settings: T3OperatorSettings;
   #availability: OperatorAvailability = { status: "connecting" };
   #manager: T3OperatorManager | undefined;
@@ -217,29 +211,6 @@ export class LazyT3OperatorManager implements OperatorManagerContract {
     this.#availability = { status: "available" };
   }
 
-  async create(
-    voiceSessionId: string,
-    threadGeneration: number,
-    model: OperatorModelSelection,
-    runtimeMode: OperatorThreadMode,
-    options?: { trustTier?: TrustTier },
-  ): Promise<OperatorContract> {
-    if (options?.trustTier === "external_phone") {
-      throw new OperatorBackendError("external_phone sessions cannot create T3 operator threads");
-    }
-    return (await this.connect()).create(
-      voiceSessionId,
-      threadGeneration,
-      model,
-      runtimeMode,
-      options,
-    );
-  }
-
-  async bind(target: OperatorTarget): Promise<OperatorContract> {
-    return (await this.connect()).bind(target);
-  }
-
   async deleteTarget(target: OperatorTarget): Promise<OperatorDeletionResult> {
     let manager: T3OperatorManager;
     try {
@@ -248,10 +219,6 @@ export class LazyT3OperatorManager implements OperatorManagerContract {
       return { kind: "failed", target, phase: "pre-delete", reason: (error as Error).message };
     }
     return manager.deleteTarget(target);
-  }
-
-  async discard(operator: OperatorContract): Promise<void> {
-    return (await this.connect()).discard(operator);
   }
 
   settleWhenIdle(target: OperatorTarget): void {

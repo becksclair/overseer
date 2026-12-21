@@ -320,11 +320,6 @@ function validateAnalysisReport(report: Record<string, unknown>) {
 
 if (import.meta.main) {
   const opts = parseArgs(process.argv.slice(2));
-  if (!process.env.OVERSEER_OPERATOR_DRIVER) {
-    process.env.OVERSEER_OPERATOR_DRIVER = "brain";
-  }
-  // Connector selftests must stay strictly on Brain and never spawn legacy T3 background look-ups.
-  delete process.env.OVERSEER_BACKGROUND_INSTANCE;
   process.env.OVERSEER_BACKGROUND_CHECKS = "0";
 
   let anyFailed = false;
