@@ -149,6 +149,7 @@ export class TaskEffortChoices {
         SELECT c.command_id, d.queued_at FROM task_effort_choices c
         JOIN task_dispatches d ON d.command_id = c.command_id
         WHERE c.state = 'reserved' AND d.state = 'dispatching'
+          AND d.session_id NOT IN (SELECT session_id FROM legacy_operator_quarantine)
       `)
       .all()
       .map((row) => ({ commandId: row.command_id, queued: row.queued_at !== null }));
@@ -159,7 +160,7 @@ export class TaskEffortChoices {
     return this.#database
       .query(`
         UPDATE task_effort_choices SET state = 'none', reason = 'abandoned', settled_at = ?
-        WHERE state = 'reserved'
+        WHERE state = 'reserved' AND session_id NOT IN (SELECT session_id FROM legacy_operator_quarantine)
       `)
       .run(this.#now()).changes;
   }

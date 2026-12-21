@@ -2472,23 +2472,41 @@ describe("SQLite ledger", () => {
         type: "TaskCompleted",
         payload: { summary: "Done" },
       });
-      const migrate = () => ledger.retireLegacyOperators();
-      expect(migrate).toThrow("outstanding delegation steer");
+      expect(ledger.retireLegacyOperators()).toEqual([
+        { sessionId: "session-1", reason: "by an outstanding delegation steer" },
+      ]);
+      expect(ledger.operatorDriver).toBe("brain");
+      expect(ledger.operatorGeneration("voice-1")).toMatchObject({
+        driver: "brain",
+        threadGeneration: 2,
+      });
+      expect(ledger.operatorGeneration("session-1")).toMatchObject({
+        driver: "t3",
+        threadGeneration: 1,
+      });
+      expect(ledger.recoverDelegationSteers()).toEqual([]);
+      expect(ledger.recoverEligibleDelegations()).toEqual([]);
+      expect(
+        ledger.claimDelegationCallback(
+          "delegation-1",
+          "session-1",
+          "rtc-coordinator",
+          "call-coordinator",
+        ),
+      ).toBeNull();
+
+      // Simulate independent reconciliation of the remote steer and callback.
       ledger.transitionDelegationSteer("steer-1", "dispatching", "completed");
-      const callback = [
-        "delegation-1",
-        "session-1",
-        "rtc-coordinator",
-        "call-coordinator",
-      ] as const;
-      expect(migrate).toThrow("outstanding delegation callback");
-      ledger.claimDelegationCallback(...callback);
-      expect(migrate).toThrow("outstanding delegation callback");
-      expect(ledger.operatorDriver).toBe("t3");
-      for (const id of ["voice-1", "session-1"])
-        expect(ledger.operatorGeneration(id)).toMatchObject({ driver: "t3", threadGeneration: 1 });
-      ledger.completeDelegationCallback(...callback);
-      migrate();
+      expect(ledger.retireLegacyOperators()).toEqual([
+        { sessionId: "session-1", reason: "by an outstanding delegation callback" },
+      ]);
+      ledger.database.exec(
+        "UPDATE delegations SET callback_state = 'sent' WHERE delegation_id = 'delegation-1'",
+      );
+      expect(ledger.retireLegacyOperators()).toEqual([]);
+      expect(ledger.resumeSessionConnection("session-1", "openai", "desktop")).toBeGreaterThan(
+        connectionEpoch,
+      );
       for (const id of ["voice-1", "session-1"])
         expect(ledger.operatorGeneration(id)).toMatchObject({
           driver: "brain",
@@ -2516,9 +2534,168 @@ describe("SQLite ledger", () => {
       );
       ledger.claimOperatorAction("cancel-command");
       ledger.transitionTaskDispatch("command-1", "active", "cancelled");
-      expect(ledger.recoverOperatorActions()[0]?.state).toBe("indeterminate");
-      expect(() => ledger.retireLegacyOperators()).toThrow("outstanding operator action");
+      expect(ledger.retireLegacyOperators()).toEqual([
+        { sessionId: "voice-1", reason: "by an outstanding operator action" },
+      ]);
+      expect(ledger.recoverOperatorActions()).toEqual([]);
+      expect(ledger.database.query("SELECT state FROM operator_actions").get()).toEqual({
+        state: "dispatching",
+      });
       expect(ledger.operatorGeneration("voice-1")?.driver).toBe("t3");
+    } finally {
+      ledger.close();
+    }
+  });
+
+  test.each(["pending", "dispatching", "active", "indeterminate"] as const)(
+    "legacy migration preserves dispatch state %s and leaves only one usable slot",
+    (state) => {
+      const ledger = t3Ledger();
+      try {
+        const epoch = ledger.startSessionConnection("session-1", "openai", "desktop");
+        ledger.commitCommand(command(epoch));
+        if (state !== "pending") ledger.claimTaskDispatch("command-1");
+        if (state === "active" || state === "indeterminate")
+          ledger.transitionTaskDispatch("command-1", "dispatching", state);
+        if (state === "active") ledger.recordFollowupSend("command-1", "follow-up");
+        const original = ledger.taskDispatchForCommand("command-1");
+        expect(ledger.retireLegacyOperators()).toHaveLength(1);
+        expect(ledger.recoverTaskDispatches()).toEqual([]);
+        expect(ledger.claimTaskDispatch("command-1")).toBeNull();
+        expect(ledger.taskDispatchForCommand("command-1")).toEqual(original);
+        expect(() => ledger.commitSessionReset(resetCommand(epoch))).toThrow("Start a new session");
+        const next = ledger.startSessionConnection("new", "openai", "desktop");
+        ledger.commitCommand(
+          command(next, { sessionId: "new", eventId: "local", commandId: "local" }),
+        );
+        expect(() =>
+          ledger.commitCommand(
+            command(next, {
+              sessionId: "new",
+              eventId: "second",
+              commandId: "second",
+              taskId: "second",
+            }),
+          ),
+        ).toThrow("UNIQUE");
+        expect(ledger.recoverTaskDispatches().map((task) => task.commandId)).toEqual(["local"]);
+      } finally {
+        ledger.close();
+      }
+    },
+  );
+
+  test("legacy migration isolates an ownerless old settling fence and orphaned interrupt", () => {
+    const { ledger } = createVoiceLedger();
+    try {
+      ledger.recordInterrupt(
+        "missing",
+        "abort",
+        {
+          projectId: "project",
+          threadId: "opencode-1",
+          model: { instanceId: "backend", model: "model", options: [] },
+        },
+        true,
+      );
+      ledger.startSessionConnection("other", "openai", "desktop");
+      ledger.database.exec(
+        "UPDATE operator_runtime_state SET settling = 1, settling_session_id = NULL",
+      );
+      expect(ledger.retireLegacyOperators()).toHaveLength(2);
+      expect(ledger.operatorSettling()).toBeFalse();
+      expect(ledger.unresolvedInterrupts()).toEqual([]);
+      expect(ledger.retireLegacyOperators()).toHaveLength(2);
+      expect(ledger.startSessionConnection("new", "openai", "desktop")).toBe(1);
+    } finally {
+      ledger.close();
+    }
+  });
+
+  test("legacy migration leaves deletion freezes and coordinator reports intact", () => {
+    const { ledger, epoch } = createVoiceLedger();
+    try {
+      const preview = ledger.createDeletionPreview("owner", {
+        scope: { kind: "session", sessionId: "voice-1" },
+      });
+      const { operation } = ledger.prepareDeletion(
+        deletionCommand(epoch, preview.confirmationToken, {
+          sessionId: "voice-1",
+          source: "desktop",
+        }),
+        "owner",
+      );
+      startCoordinatorParent(ledger);
+      const issued = ledger.issueCoordinatorWorkerTask(coordinatorWorkerIssue());
+      const report = ledger.commitCoordinatorWorkerReport(
+        workerReport(issued.reportCapability),
+      ).report;
+      expect(ledger.retireLegacyOperators()).toEqual([
+        { sessionId: "session-1", reason: "by outstanding coordinator child work" },
+      ]);
+      expect(ledger.pendingCoordinatorWorkerReports()).toEqual([]);
+      expect(() => ledger.claimCoordinatorWorkerReportDelivery(report.reportId)).toThrow(
+        "quarantined",
+      );
+      expect(ledger.fenceSupersededCoordinatorReports()).toBe(0);
+      expect(ledger.coordinatorWorkerReports(issued.task.workerTaskId)).toEqual([report]);
+      expect(ledger.operatorBinding("voice-1")?.opencodeSessionId).toBe("opencode-1");
+      expect(() => ledger.resumeSessionConnection("voice-1", "openai", "desktop")).toThrow(
+        "frozen for deletion",
+      );
+      expect(ledger.deletionOperationForRetry(operation.deletionOperationId, "owner")).toEqual(
+        operation,
+      );
+    } finally {
+      ledger.close();
+    }
+  });
+
+  test("legacy settling and interrupts stay isolated across restarts without losing their targets", () => {
+    const path = databasePath();
+    let ledger = t3Ledger(path);
+    try {
+      const epoch = startBoundSession(
+        ledger,
+        "session-1",
+        "openai",
+        "desktop",
+        operatorBinding("session-1", "thread"),
+      );
+      ledger.commitCommand(command(epoch));
+      ledger.transitionTaskDispatch("command-1", "pending", "cancelled");
+      ledger.recordInterrupt(
+        "command-1",
+        "abort",
+        {
+          projectId: "project",
+          threadId: "thread",
+          model: { instanceId: "backend", model: "model", options: [] },
+        },
+        true,
+      );
+      ledger.startSessionConnection("settling", "openai", "desktop");
+      ledger.setOperatorSettling("settling");
+      const blocked = ledger.retireLegacyOperators();
+      expect(blocked).toHaveLength(2);
+      expect(ledger.operatorSettling()).toBeFalse();
+      expect(ledger.sessionCatalogStatus(undefined).hasOutstandingWork).toBeTrue();
+      for (const id of ["session-1", "settling"])
+        expect(ledger.sessionCatalogSession(undefined, id)?.hasOutstandingWork).toBeTrue();
+      expect(ledger.unresolvedInterrupts()).toEqual([]);
+      const next = ledger.startSessionConnection("new", "openai", "desktop");
+      ledger.setOperatorSettling("new");
+      ledger.close();
+      ledger = new Ledger(path);
+      expect(ledger.retireLegacyOperators()).toEqual(blocked);
+      expect(ledger.operatorSettlingSessionId()).toBe("new");
+      expect(ledger.unresolvedInterrupts()).toEqual([]);
+      expect(ledger.database.query("SELECT command_id FROM operator_interrupts").all()).toEqual([
+        { command_id: "abort" },
+      ]);
+      ledger.setOperatorSettling(undefined);
+      ledger.commitCommand(command(next, { commandId: "next", sessionId: "new", eventId: "next" }));
+      expect(ledger.recoverTaskDispatches().map((task) => task.commandId)).toEqual(["next"]);
     } finally {
       ledger.close();
     }
@@ -2944,7 +3121,10 @@ describe("SQLite ledger", () => {
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
     ).toBe(SCHEMA_VERSION);
-    for (const row of before) row.queued_at = null;
+    for (const row of before) {
+      row.queued_at = null;
+      row.quarantined_session_id = null;
+    }
     expect(
       ledger.database.query("SELECT * FROM task_dispatches ORDER BY command_id").all(),
     ).toEqual(before);

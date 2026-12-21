@@ -878,10 +878,6 @@ function truncateUtf8(value: string, maximum: number): string {
 
 export class SessionAuthorizationError extends Error {}
 
-/** Shown to the client that sent it, which keeps the draft. */
-const BRAIN_ATTACHMENTS_REFUSED =
-  "Brain can't use attachments. Remove the files to send just the text.";
-
 /** Client commands the runtime hands to the operator under their own command ID. */
 const OPERATOR_BOUND_COMMANDS = new Set<CommandEnvelope["type"]>([
   "TaskSteer",
@@ -889,6 +885,16 @@ const OPERATOR_BOUND_COMMANDS = new Set<CommandEnvelope["type"]>([
   "ApprovalRespond",
   "QuestionRespond",
 ]);
+
+// Interrupts can outlive their dispatch. The recorded thread still identifies the session
+// when that happens, including after a generation change.
+const INTERRUPT_OWNERS = `
+  SELECT i.*, COALESCE(t.session_id, b.voice_session_id) AS session_id
+  FROM operator_interrupts i
+  LEFT JOIN task_dispatches t ON t.command_id = i.task_command_id
+  LEFT JOIN operator_thread_bindings b ON t.command_id IS NULL
+    AND b.opencode_session_id = json_extract(i.target_json, '$.threadId')
+`;
 
 export class Ledger {
   readonly database: Database;
@@ -1298,6 +1304,32 @@ export class Ledger {
       this.transaction(() => {
         StandingInstructionStore.migrate(this.database);
         this.database.exec("PRAGMA user_version = 70");
+      });
+    if (version < 71)
+      this.transaction(() => {
+        this.database.exec(`
+          CREATE TABLE IF NOT EXISTS legacy_operator_quarantine (
+            session_id TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
+            reason TEXT NOT NULL,
+            settling INTEGER NOT NULL CHECK (settling IN (0, 1))
+          ) STRICT;
+        `);
+        // SQLite partial indexes cannot join the session table. Keep the dispatch and its
+        // original state intact, but release the singleton slot while its session is isolated.
+        const columns = this.database
+          .query<{ name: string }, []>("PRAGMA table_info(task_dispatches)")
+          .all();
+        if (!columns.some((column) => column.name === "quarantined_session_id"))
+          this.database.exec(`
+            ALTER TABLE task_dispatches ADD COLUMN quarantined_session_id TEXT
+              REFERENCES legacy_operator_quarantine(session_id) ON DELETE SET NULL
+              CHECK (quarantined_session_id = session_id);
+            DROP INDEX task_dispatches_one_nonterminal;
+            CREATE UNIQUE INDEX task_dispatches_one_nonterminal ON task_dispatches ((1))
+              WHERE quarantined_session_id IS NULL
+                AND state IN ('pending','dispatching','active','indeterminate');
+          `);
+        this.database.exec("PRAGMA user_version = 71");
       });
   }
 
@@ -2443,7 +2475,10 @@ export class Ledger {
       .query<
         { command_id: string; task_command_id: string; target_json: string; stop_thread: number },
         []
-      >("SELECT * FROM operator_interrupts")
+      >(`
+        SELECT * FROM (${INTERRUPT_OWNERS}) i
+        WHERE NOT EXISTS (SELECT 1 FROM legacy_operator_quarantine q WHERE q.session_id = i.session_id)
+      `)
       .all()
       .map((row) => ({
         commandId: row.command_id,
@@ -2487,6 +2522,7 @@ export class Ledger {
   }
 
   assertCurrentConnection(sessionId: string, provider: Provider, connectionEpoch: number): void {
+    this.assertSessionNotQuarantined(sessionId);
     const session = this.session(sessionId);
     if (session.provider !== provider) throw new Error(`Provider mismatch for ${sessionId}`);
     if (session.connection_epoch !== connectionEpoch) {
@@ -2712,6 +2748,64 @@ export class Ledger {
     });
   }
 
+  /**
+   * Run after legacy retirement, before dispatch recovery. The row is also the migration
+   * receipt, so later choices (including low) win forever. Preserve both the original settings
+   * snapshot and any thread's creation options, even for an already-used successor.
+   */
+  prepareBrainEfforts(): void {
+    this.transaction(() => {
+      this.database.exec(`
+        CREATE TABLE IF NOT EXISTS brain_generation_efforts (
+          session_id TEXT NOT NULL,
+          thread_generation INTEGER NOT NULL,
+          effort TEXT NOT NULL,
+          PRIMARY KEY (session_id, thread_generation),
+          FOREIGN KEY (session_id, thread_generation)
+            REFERENCES operator_thread_bindings (voice_session_id, thread_generation) ON DELETE CASCADE
+        ) STRICT;
+        INSERT INTO brain_generation_efforts (session_id, thread_generation, effort)
+        SELECT b.voice_session_id, b.thread_generation, 'high'
+        FROM operator_thread_bindings b
+        JOIN operator_thread_bindings legacy ON legacy.voice_session_id = b.voice_session_id
+          AND legacy.thread_generation = b.thread_generation - 1
+          AND legacy.driver = 't3' AND legacy.status = 'superseded'
+        WHERE b.driver = 'brain' AND b.status = 'active'
+          AND NOT EXISTS (SELECT 1 FROM deletion_operation_sessions s
+            JOIN deletion_operations o USING (deletion_operation_id)
+            WHERE s.session_id = b.voice_session_id AND o.state <> 'finalized')
+        ON CONFLICT (session_id, thread_generation) DO NOTHING;
+      `);
+    });
+  }
+
+  brainEffort(sessionId: string): string | undefined {
+    return this.database
+      .query<{ effort: string }, [string]>(`
+        SELECT e.effort FROM brain_generation_efforts e
+        JOIN operator_thread_bindings b ON b.voice_session_id = e.session_id
+          AND b.thread_generation = e.thread_generation
+        WHERE e.session_id = ? AND b.status = 'active' AND b.driver = 'brain'
+      `)
+      .get(sessionId)?.effort;
+  }
+
+  setBrainEffort(sessionId: string, generation: number, effort: string): void {
+    this.transaction(() => {
+      this.assertSessionLifecycleIdleInside(sessionId, "Changing effort");
+      const current = this.operatorGeneration(sessionId);
+      if (current?.driver !== "brain" || current.threadGeneration !== generation)
+        throw new Error("Session changed. Reopen the effort picker.");
+      this.database
+        .query(`
+        INSERT INTO brain_generation_efforts (session_id, thread_generation, effort)
+        VALUES (?, ?, ?)
+        ON CONFLICT (session_id, thread_generation) DO UPDATE SET effort = excluded.effort
+      `)
+        .run(sessionId, generation, effort);
+    });
+  }
+
   /** The session's current generation, whether or not its thread exists yet. */
   operatorGeneration(voiceSessionId: string): OperatorGeneration | undefined {
     const row = this.database
@@ -2776,6 +2870,7 @@ export class Ledger {
             WHERE voice_session_id = ? AND thread_generation = ? AND context_epoch = ?
               AND status = 'active' AND opencode_session_id IS NULL
               AND (driver = 'brain') = (? = 'brain')
+              AND voice_session_id NOT IN (SELECT session_id FROM legacy_operator_quarantine)
               AND NOT EXISTS (
                 SELECT 1 FROM deletion_operation_sessions s
                 JOIN deletion_operations o ON o.deletion_operation_id = s.deletion_operation_id
@@ -2801,8 +2896,8 @@ export class Ledger {
 
   /** Preserve old targets for history/deletion and start a fresh local context.
    * Never replay an unresolved remote dispatch on a different backend. */
-  retireLegacyOperators(): void {
-    this.transaction(() => {
+  retireLegacyOperators(): { sessionId: string; reason: string }[] {
+    return this.transaction(() => {
       const legacy = this.database
         .query<{ voice_session_id: string; thread_generation: number; context_epoch: number }, []>(`
         SELECT voice_session_id, thread_generation, context_epoch FROM operator_thread_bindings b
@@ -2812,10 +2907,44 @@ export class Ledger {
             WHERE s.session_id = b.voice_session_id AND o.state <> 'finalized')
       `)
         .all();
-      for (const row of legacy)
-        this.assertSessionLifecycleIdleInside(row.voice_session_id, "Legacy T3 migration");
+      const quarantined: { sessionId: string; reason: string }[] = [];
+      // Before schema 32 the settling fence had no owner. If migration could not recover it
+      // from a cancellation, keep every possible legacy owner isolated, never the Brain slot.
+      const settlingOwner = this.operatorSettlingSessionId();
+      const unowned = this.operatorSettling() && !settlingOwner;
       this.operatorDriver = "brain";
-      for (const row of legacy) this.advanceOperatorGeneration(row.voice_session_id, row);
+      for (const row of legacy) {
+        const sessionId = row.voice_session_id;
+        const reason = this.legacyMigrationBlockerInside(sessionId);
+        if (!reason) {
+          this.database
+            .query("DELETE FROM legacy_operator_quarantine WHERE session_id = ?")
+            .run(sessionId);
+          this.advanceOperatorGeneration(sessionId, row);
+          continue;
+        }
+
+        // Preserve the remote settling fence even when a later Brain turn uses the singleton.
+        const settling = unowned || settlingOwner === sessionId;
+        this.database
+          .query(`
+            INSERT INTO legacy_operator_quarantine (session_id, reason, settling) VALUES (?, ?, ?)
+            ON CONFLICT(session_id) DO UPDATE SET reason = excluded.reason,
+              settling = MAX(settling, excluded.settling)
+          `)
+          .run(sessionId, reason, Number(settling));
+        this.database
+          .query(`
+            UPDATE task_dispatches SET quarantined_session_id = session_id
+            WHERE session_id = ? AND quarantined_session_id IS NULL
+              AND state IN ('queued','pending','dispatching','active','indeterminate')
+          `)
+          .run(sessionId);
+        quarantined.push({ sessionId, reason });
+      }
+      if (quarantined.some(({ sessionId }) => unowned || settlingOwner === sessionId))
+        this.setOperatorSettling(undefined);
+      return quarantined;
     });
   }
 
@@ -2827,6 +2956,7 @@ export class Ledger {
    */
   rotateOperatorThreadOnOwnerUnlock(voiceSessionId: string): boolean {
     return this.transaction(() => {
+      this.assertSessionNotFrozenInside(voiceSessionId);
       const current = this.database
         .query<
           { thread_generation: number; context_epoch: number; opencode_session_id: string | null },
@@ -3082,6 +3212,7 @@ export class Ledger {
             LEFT JOIN coordinator_report_terminal_dispositions d ON d.report_id = r.report_id
             WHERE r.delivery_state = 'pending' AND d.report_id IS NULL
           UNION SELECT session_id FROM voice_session_settings WHERE apply_state = 'pending'
+          UNION SELECT session_id FROM legacy_operator_quarantine
         ) outstanding JOIN visible USING (session_id) LIMIT 1`)
         .get(...scopeParams) !== null;
     if (this.operatorSettling()) {
@@ -3251,8 +3382,9 @@ export class Ledger {
             WHERE r.delivery_state = 'pending' AND d.report_id IS NULL AND t.session_id IN (${placeholders})
           UNION SELECT session_id FROM voice_session_settings
             WHERE apply_state = 'pending' AND session_id IN (${placeholders})
+          UNION SELECT session_id FROM legacy_operator_quarantine WHERE session_id IN (${placeholders})
         `)
-        .all(...Array.from({ length: 7 }, () => ids).flat())
+        .all(...Array.from({ length: 8 }, () => ids).flat())
         .map((row) => row.session_id),
     );
     if (this.operatorSettling()) {
@@ -3961,6 +4093,7 @@ export class Ledger {
       row.session_status !== "active"
     )
       throw new Error("Android session connection is stale or unauthorized");
+    this.assertSessionNotQuarantined(sessionId);
   }
 
   private advanceConnectionInside(sessionId: string, owner: SessionOwner, now: string): number {
@@ -4104,15 +4237,6 @@ export class Ledger {
           `Stale connection epoch ${command.connectionEpoch}; current epoch is ${commandSession.connection_epoch}`,
         );
       }
-      // The Brain cannot read attachments yet. Refused before anything is bound or recorded, so
-      // the client keeps its draft rather than having the task fail after it was accepted.
-      if (
-        command.type === "TaskSteer" &&
-        command.payload.attachmentIds?.length &&
-        this.operatorGeneration(command.sessionId)?.driver === "brain"
-      )
-        throw new Error(BRAIN_ATTACHMENTS_REFUSED);
-
       const transcriptTail =
         frozenTail ??
         (command.type === "TaskSteer" && command.payload.includeTranscriptTail === true
@@ -4270,6 +4394,7 @@ export class Ledger {
    */
   registerAttachment(record: AttachmentRecord, publish?: () => undefined): void {
     this.transaction(() => {
+      this.assertSessionNotFrozenInside(record.sessionId);
       const session = this.session(record.sessionId);
       if (session.connection_epoch !== record.connectionEpoch)
         throw new Error("Attachment connection epoch is stale");
@@ -4384,6 +4509,13 @@ export class Ledger {
         (row.bound_command_id !== null && row.bound_command_id !== commandId)
       )
         throw new Error("Attachment is missing, unauthorized, stale, or already submitted");
+      if (
+        this.operatorGeneration(sessionId)?.driver === "brain" &&
+        (row.mime.startsWith("audio/") || row.mime.startsWith("video/"))
+      )
+        throw new Error(
+          "Brain accepts UTF-8 text, PDFs with text, and still images. Remove audio or video before sending.",
+        );
       return row;
     });
     if (rows.reduce((total, row) => total + row.size_bytes, 0) > MAX_ATTACHMENT_TOTAL_BYTES)
@@ -4430,7 +4562,7 @@ export class Ledger {
       .query<{ command_id: string; queued_at: string | null }, []>(`
         SELECT d.command_id, d.queued_at FROM task_dispatches d
         JOIN operator_thread_bindings b ON b.voice_session_id = d.session_id AND b.status = 'active'
-        WHERE d.state = 'dispatching' AND b.opencode_session_id IS NULL
+        WHERE d.state = 'dispatching' AND d.quarantined_session_id IS NULL AND b.opencode_session_id IS NULL
       `)
       .all();
     for (const { command_id, queued_at } of unsent)
@@ -4458,7 +4590,7 @@ export class Ledger {
       .query<{ command_id: string; action_id: string }, []>(`
         SELECT d.command_id, MIN(a.command_id) AS action_id FROM task_dispatches d
         JOIN operator_actions a ON a.session_id = d.session_id AND a.task_id = d.task_id
-        WHERE d.state IN ('pending','queued') AND a.kind = 'abort'
+        WHERE d.state IN ('pending','queued') AND d.quarantined_session_id IS NULL AND a.kind = 'abort'
           AND a.state IN ('pending','dispatching','indeterminate')
         GROUP BY d.command_id
       `)
@@ -4479,11 +4611,14 @@ export class Ledger {
       this.database
         .query(`
         UPDATE task_dispatches SET state = 'indeterminate', updated_at = ?, last_error = 'Follow-up prompt delivery is unknown'
-        WHERE state = 'active' AND command_id IN (SELECT task_command_id FROM operator_followup_sends)
+        WHERE state = 'active' AND quarantined_session_id IS NULL
+          AND command_id IN (SELECT task_command_id FROM operator_followup_sends)
       `)
         .run(new Date().toISOString());
       const interrupted = this.database
-        .query<TaskDispatchRow, []>("SELECT * FROM task_dispatches WHERE state = 'dispatching'")
+        .query<TaskDispatchRow, []>(
+          "SELECT * FROM task_dispatches WHERE state = 'dispatching' AND quarantined_session_id IS NULL",
+        )
         .all();
       for (const row of interrupted) {
         const dispatch = this.mapDispatch(row);
@@ -4509,7 +4644,8 @@ export class Ledger {
       }
       this.database
         .query(
-          `UPDATE task_dispatches SET state = 'indeterminate', updated_at = ? WHERE state = 'dispatching'`,
+          `UPDATE task_dispatches SET state = 'indeterminate', updated_at = ?
+           WHERE state = 'dispatching' AND quarantined_session_id IS NULL`,
         )
         .run(new Date().toISOString());
       return this.taskDispatchRows();
@@ -4527,11 +4663,12 @@ export class Ledger {
       const row = this.database
         .query<TaskDispatchRow, [string, string]>(`
           UPDATE task_dispatches SET state = 'dispatching', updated_at = ?
-          WHERE command_id = ? AND (
+          WHERE command_id = ? AND quarantined_session_id IS NULL AND (
             state = 'pending' OR (
               state = 'queued' AND NOT EXISTS (
                 SELECT 1 FROM task_dispatches held
-                WHERE held.state IN ('pending','dispatching','active','indeterminate')
+                WHERE held.quarantined_session_id IS NULL
+                  AND held.state IN ('pending','dispatching','active','indeterminate')
               )
             )
           ) RETURNING *
@@ -4547,7 +4684,8 @@ export class Ledger {
       const row = this.database
         .query<TaskDispatchRow, [string, string]>(`
           UPDATE task_dispatches SET state = 'queued', updated_at = ?
-          WHERE command_id = ? AND state = 'dispatching' AND queued_at IS NOT NULL RETURNING *
+          WHERE command_id = ? AND state = 'dispatching'
+            AND quarantined_session_id IS NULL AND queued_at IS NOT NULL RETURNING *
         `)
         .get(new Date().toISOString(), commandId);
       if (!row) throw new Error(`Task dispatch ${commandId} is not a claimed queued task`);
@@ -4559,7 +4697,8 @@ export class Ledger {
   queuedTaskDispatches(): TaskDispatch[] {
     return this.database
       .query<TaskDispatchRow, []>(
-        "SELECT * FROM task_dispatches WHERE state = 'queued' ORDER BY queued_at, rowid",
+        `SELECT * FROM task_dispatches
+         WHERE state = 'queued' AND quarantined_session_id IS NULL ORDER BY queued_at, rowid`,
       )
       .all()
       .map((row) => this.mapDispatch(row));
@@ -4570,7 +4709,7 @@ export class Ledger {
       this.database
         .query(`
           UPDATE operator_actions SET state = 'indeterminate', updated_at = ?
-          WHERE state = 'dispatching'
+          WHERE state = 'dispatching' AND session_id NOT IN (SELECT session_id FROM legacy_operator_quarantine)
         `)
         .run(new Date().toISOString());
       return this.operatorActionRows();
@@ -4582,7 +4721,8 @@ export class Ledger {
       const row = this.database
         .query<OperatorActionRow, [string, string]>(`
           UPDATE operator_actions SET state = 'dispatching', updated_at = ?
-          WHERE command_id = ? AND state = 'pending' RETURNING
+          WHERE command_id = ? AND state = 'pending'
+            AND session_id NOT IN (SELECT session_id FROM legacy_operator_quarantine) RETURNING
             command_id, session_id, task_id, kind, request_id, answers_json, state, last_error
         `)
         .get(new Date().toISOString(), commandId);
@@ -5110,7 +5250,7 @@ export class Ledger {
         .query<DelegationRow, [string, string, string, string, string]>(`
         UPDATE delegations SET callback_state = 'sending', updated_at = ?
         WHERE delegation_id = ? AND session_id = ? AND provider_session_id = ? AND provider_call_id = ?
-          AND callback_state = 'eligible'
+          AND callback_state = 'eligible' AND session_id NOT IN (SELECT session_id FROM legacy_operator_quarantine)
           AND NOT EXISTS (
             SELECT 1 FROM late_outcome_candidates c
             WHERE c.session_id = delegations.session_id
@@ -5158,6 +5298,7 @@ export class Ledger {
       .query<DelegationRow, [string, string]>(`
       SELECT * FROM delegations
       WHERE session_id = ? AND provider_session_id = ? AND callback_state = 'eligible'
+        AND session_id NOT IN (SELECT session_id FROM legacy_operator_quarantine)
         AND NOT EXISTS (
           SELECT 1 FROM late_outcome_candidates c
           WHERE c.session_id = delegations.session_id
@@ -5178,6 +5319,7 @@ export class Ledger {
       .query<DelegationRow, [] | [string, string]>(`
         SELECT * FROM delegations
         WHERE callback_state = 'eligible' AND terminal_event_sequence IS NOT NULL
+          AND session_id NOT IN (SELECT session_id FROM legacy_operator_quarantine)
           ${call ? "AND session_id = ? AND provider_session_id = ?" : ""}
           AND NOT EXISTS (
             SELECT 1 FROM late_outcome_candidates c
@@ -5467,6 +5609,7 @@ export class Ledger {
           AND b.status = 'active'
         LEFT JOIN coordinator_report_terminal_dispositions d ON d.report_id = r.report_id
         WHERE r.delivery_state = 'pending'
+          AND t.session_id NOT IN (SELECT session_id FROM legacy_operator_quarantine)
           AND d.report_id IS NULL
         ORDER BY r.accepted_at, r.worker_task_id, r.sequence
       `)
@@ -5502,6 +5645,9 @@ export class Ledger {
       if (!report) throw new Error(`Unknown coordinator worker report ${reportId}`);
       if (report.delivery_state !== "pending") return false;
       if (this.coordinatorWorkerReportDisposition(reportId)) return false;
+      const task = this.coordinatorWorkerTaskRow(report.worker_task_id);
+      if (!task) return false;
+      this.assertSessionNotFrozenInside(task.session_id);
       return (
         this.database
           .query(`
@@ -5557,12 +5703,13 @@ export class Ledger {
         .query<{ worker_task_id: string; session_id: string; task_id: string }, []>(`
           SELECT t.worker_task_id, t.session_id, t.task_id
           FROM coordinator_worker_tasks t
-          WHERE (t.state = 'active' OR EXISTS (
-            SELECT 1 FROM coordinator_worker_reports r
-            LEFT JOIN coordinator_report_terminal_dispositions d ON d.report_id = r.report_id
-            WHERE r.worker_task_id = t.worker_task_id
-              AND r.delivery_state = 'pending' AND d.report_id IS NULL
-          )) AND NOT EXISTS (
+          WHERE t.session_id NOT IN (SELECT session_id FROM legacy_operator_quarantine)
+            AND (t.state = 'active' OR EXISTS (
+              SELECT 1 FROM coordinator_worker_reports r
+              LEFT JOIN coordinator_report_terminal_dispositions d ON d.report_id = r.report_id
+              WHERE r.worker_task_id = t.worker_task_id
+                AND r.delivery_state = 'pending' AND d.report_id IS NULL
+            )) AND NOT EXISTS (
             SELECT 1 FROM operator_thread_bindings b
             WHERE b.voice_session_id = t.session_id
               AND b.opencode_session_id = t.coordinator_opencode_session_id
@@ -5578,6 +5725,7 @@ export class Ledger {
           JOIN coordinator_worker_tasks t ON t.worker_task_id = r.worker_task_id
           LEFT JOIN coordinator_report_terminal_dispositions d ON d.report_id = r.report_id
           WHERE r.delivery_state = 'pending' AND d.report_id IS NULL
+            AND t.session_id NOT IN (SELECT session_id FROM legacy_operator_quarantine)
             AND NOT EXISTS (
               SELECT 1 FROM operator_thread_bindings b
               WHERE b.voice_session_id = t.session_id
@@ -6075,6 +6223,7 @@ export class Ledger {
         return { duplicate: true, steer: existing };
       }
 
+      this.assertSessionNotFrozenInside(input.sessionId);
       const session = this.session(input.sessionId);
       if (session.connection_epoch !== input.connectionEpoch)
         throw new Error(
@@ -6135,7 +6284,8 @@ export class Ledger {
     return this.transaction(() => {
       this.database
         .query(
-          "UPDATE delegation_steers SET state = 'indeterminate', updated_at = ? WHERE state = 'dispatching'",
+          `UPDATE delegation_steers SET state = 'indeterminate', updated_at = ?
+           WHERE state = 'dispatching' AND session_id NOT IN (SELECT session_id FROM legacy_operator_quarantine)`,
         )
         .run(new Date().toISOString());
       return this.delegationSteerRows();
@@ -6148,6 +6298,7 @@ export class Ledger {
         .query<DelegationSteerRow, [string, string]>(`
           UPDATE delegation_steers SET state = 'dispatching', updated_at = ?
           WHERE steer_id = ? AND state = 'pending'
+            AND session_id NOT IN (SELECT session_id FROM legacy_operator_quarantine)
             AND EXISTS (
               SELECT 1 FROM task_dispatches t
               JOIN delegations d ON d.session_id = t.session_id AND d.task_id = t.task_id
@@ -6536,7 +6687,9 @@ export class Ledger {
   private delegationSteerRows(): DurableDelegationSteer[] {
     return this.database
       .query<DelegationSteerRow, []>(
-        "SELECT * FROM delegation_steers ORDER BY created_at, steer_id",
+        `SELECT * FROM delegation_steers
+         WHERE session_id NOT IN (SELECT session_id FROM legacy_operator_quarantine)
+         ORDER BY created_at, steer_id`,
       )
       .all()
       .map((row) => this.mapDelegationSteer(row));
@@ -6564,7 +6717,8 @@ export class Ledger {
     return this.database
       .query<TaskDispatchRow, []>(`
         SELECT * FROM task_dispatches
-        WHERE state IN ('pending','dispatching','active','indeterminate') ORDER BY created_at
+        WHERE quarantined_session_id IS NULL AND state IN ('pending','dispatching','active','indeterminate')
+        ORDER BY created_at
       `)
       .all()
       .map((row) => this.mapDispatch(row));
@@ -6769,7 +6923,20 @@ export class Ledger {
       );
   }
 
+  assertSessionNotQuarantined(sessionId: string): void {
+    const quarantine = this.database
+      .query<{ reason: string }, [string]>(
+        "SELECT reason FROM legacy_operator_quarantine WHERE session_id = ?",
+      )
+      .get(sessionId);
+    if (quarantine)
+      throw new Error(
+        `Legacy T3 session quarantined. Start a new session. Migration is blocked ${quarantine.reason} (${sessionId}).`,
+      );
+  }
+
   private assertSessionNotFrozenInside(sessionId: string): void {
+    this.assertSessionNotQuarantined(sessionId);
     const frozen = this.database
       .query<{ deletion_operation_id: string }, [string]>(`
         SELECT s.deletion_operation_id
@@ -6812,14 +6979,35 @@ export class Ledger {
 
   private assertSessionLifecycleIdleInside(sessionId: string, action: string): void {
     this.assertSessionNotFrozenInside(sessionId);
+    const reason = this.sessionLifecycleBlockerInside(sessionId);
+    if (reason) throw new Error(`${action} is blocked ${reason}`);
+  }
+
+  private legacyMigrationBlockerInside(sessionId: string): string | undefined {
+    const reason = this.sessionLifecycleBlockerInside(sessionId);
+    if (reason) return reason;
+    if (
+      this.database
+        .query(`SELECT 1 FROM (${INTERRUPT_OWNERS}) WHERE session_id = ? LIMIT 1`)
+        .get(sessionId)
+    )
+      return "by an unresolved operator interrupt";
+    if (
+      this.database
+        .query("SELECT 1 FROM legacy_operator_quarantine WHERE session_id = ? AND settling = 1")
+        .get(sessionId)
+    )
+      return "while the operator is settling";
+  }
+
+  private sessionLifecycleBlockerInside(sessionId: string): string | undefined {
     const activeChildWork = this.database
       .query<{ found: number }, [string]>(`
         SELECT 1 AS found FROM coordinator_worker_tasks
         WHERE session_id = ? AND state = 'active' LIMIT 1
       `)
       .get(sessionId);
-    if (activeChildWork !== null)
-      throw new Error(`${action} is blocked by outstanding coordinator child work`);
+    if (activeChildWork !== null) return "by outstanding coordinator child work";
     const pendingChildReport = this.database
       .query<{ found: number }, [string]>(`
         SELECT 1 AS found
@@ -6830,8 +7018,7 @@ export class Ledger {
           AND d.report_id IS NULL LIMIT 1
       `)
       .get(sessionId);
-    if (pendingChildReport !== null)
-      throw new Error(`${action} is blocked by coordinator report delivery`);
+    if (pendingChildReport !== null) return "by coordinator report delivery";
     const outstanding = (
       table: "task_dispatches" | "operator_actions" | "delegation_steers",
       states: readonly string[],
@@ -6854,11 +7041,11 @@ export class Ledger {
         "indeterminate",
       ])
     )
-      throw new Error(`${action} is blocked by outstanding operator work`);
+      return "by outstanding operator work";
     if (outstanding("operator_actions", ["pending", "dispatching", "indeterminate"]))
-      throw new Error(`${action} is blocked by an outstanding operator action`);
+      return "by an outstanding operator action";
     if (outstanding("delegation_steers", ["pending", "dispatching", "indeterminate"]))
-      throw new Error(`${action} is blocked by an outstanding delegation steer`);
+      return "by an outstanding delegation steer";
     const outstandingCallback = this.database
       .query<{ found: number }, [string]>(`
         SELECT 1 AS found FROM delegations d
@@ -6876,20 +7063,18 @@ export class Ledger {
         ) LIMIT 1
       `)
       .get(sessionId);
-    if (outstandingCallback !== null)
-      throw new Error(`${action} is blocked by an outstanding delegation callback`);
+    if (outstandingCallback !== null) return "by an outstanding delegation callback";
     const pendingSettings = this.database
       .query<{ found: number }, [string]>(`
         SELECT 1 AS found FROM voice_session_settings
         WHERE session_id = ? AND apply_state = 'pending' LIMIT 1
       `)
       .get(sessionId);
-    if (pendingSettings !== null)
-      throw new Error(`${action} is blocked by a pending settings update`);
+    if (pendingSettings !== null) return "by a pending settings update";
     if (this.operatorSettling()) {
       const settlingSessionId = this.operatorSettlingSessionId();
       if (!settlingSessionId || settlingSessionId === sessionId)
-        throw new Error(`${action} is blocked while the operator is settling`);
+        return "while the operator is settling";
     }
   }
 
@@ -6932,6 +7117,7 @@ export class Ledger {
       .query<OperatorActionRow, []>(`
         SELECT command_id, session_id, task_id, kind, request_id, answers_json, state, last_error
         FROM operator_actions WHERE state IN ('pending','dispatching','indeterminate')
+          AND session_id NOT IN (SELECT session_id FROM legacy_operator_quarantine)
         ORDER BY rowid
       `)
       .all()

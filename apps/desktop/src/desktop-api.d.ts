@@ -222,7 +222,7 @@ interface Window {
     settings: {
       operatorModel(
         sessionId: string,
-        choice?: import("@overseer/protocol").OperatorModelChoice,
+        choice?: import("@overseer/protocol").SessionModelUpdate,
       ): Promise<SettingsResponse>;
       capabilities(
         search?: string,

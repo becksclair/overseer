@@ -1345,6 +1345,20 @@ export const operatorModelChoiceSchema = z.strictObject({
 });
 export type OperatorModelChoice = z.infer<typeof operatorModelChoiceSchema>;
 
+/** Generation fencing applies to Brain changes only. Report and T3 choices remain separate. */
+export const sessionModelUpdateSchema = operatorModelChoiceSchema.extend({
+  expectedThreadGeneration: z.number().int().positive().optional(),
+});
+export type SessionModelUpdate = z.infer<typeof sessionModelUpdateSchema>;
+
+export const sessionModelSchema = operatorModelChoiceSchema.extend({
+  modelLabel: brainCapabilitiesSchema.shape.model_label.optional(),
+  threadGeneration: z.number().int().positive().optional(),
+  efforts: z.array(z.string().min(1)).optional(),
+  adaptive: z.boolean().optional(),
+});
+export type SessionModel = z.infer<typeof sessionModelSchema>;
+
 export function isOperatorReasoningOption(id: string) {
   return OPERATOR_REASONING_OPTION_IDS.has(id);
 }

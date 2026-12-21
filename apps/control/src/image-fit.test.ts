@@ -1,3 +1,4 @@
+import { textPdf } from "./pdf-fixture.ts";
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
@@ -301,3 +302,30 @@ describe("image-fit", () => {
     },
   );
 });
+
+test.skipIf(process.platform !== "darwin" && !Bun.which("/usr/bin/pdftotext"))(
+  "Brain extracts PDF text locally and refuses an empty PDF",
+  async () => {
+    const prepare = (text: string) => {
+      const data = Buffer.from(textPdf(text));
+      return fitImageAttachments(
+        [
+          {
+            filename: "menu.pdf",
+            mime: "application/pdf",
+            sizeBytes: data.length,
+            sha256: createHash("sha256").update(data).digest("hex"),
+            dataBase64: data.toString("base64"),
+          },
+        ],
+        true,
+      );
+    };
+    const [file] = await prepare("Bravas 8.50 EUR");
+    expect(file?.mime).toBe("text/plain");
+    const bytes = Buffer.from(file!.dataBase64, "base64");
+    expect(bytes.toString()).toContain("Bravas 8.50 EUR");
+    expect(file?.sha256).toBe(createHash("sha256").update(bytes).digest("hex"));
+    await expect(prepare("")).rejects.toThrow("No readable PDF text");
+  },
+);

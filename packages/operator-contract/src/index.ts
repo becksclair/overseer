@@ -215,6 +215,7 @@ export const requestedModelSchema = z.strictObject({
   ]),
   effort: z.enum(["none", "minimal", "low", "medium", "high", "xhigh", "max", "unspecified"]),
 });
+export const runEffortSchema = requestedModelSchema.shape.effort.exclude(["unspecified"]);
 
 export type OperatorSkillEffort = "off" | "minimal" | "low" | "medium" | "high" | "xhigh";
 
@@ -335,7 +336,7 @@ export type OperatorDispatchContext = {
    * the thread's bound model. A steer that joins a live run keeps that run's effort. A backend
    * without per-run effort ignores it.
    */
-  effort?: "low" | "medium" | "high";
+  effort?: z.infer<typeof runEffortSchema>;
   /**
    * Optional turn-scoped skill override active when this prompt starts (for example a single-skill
    * plugin auto-loaded on subagent init). Always restored to the thread's default when the turn

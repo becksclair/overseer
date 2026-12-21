@@ -127,17 +127,30 @@ if (apparition || process.argv.includes("--phone-inbox")) {
     dedupeKey: "qa-repair",
   });
 }
+const brain = brainCapabilitiesFor(FIREWORKS_PROVIDER, FIREWORKS_BRAIN_MODEL);
+ledger.prepareBrainEfforts();
 const service = createControlService({
   answerPhoneDecision: async (reply) => ledger.phoneErrands.answerDecisionCard(reply),
   hostname: "127.0.0.1",
   port: 0,
   ledger,
-  threadModel: async () => ({
-    instanceId: FIREWORKS_PROVIDER,
-    model: FIREWORKS_BRAIN_MODEL,
-    effort: "high",
-  }),
-  brainCapabilities: () => brainCapabilitiesFor(FIREWORKS_PROVIDER, FIREWORKS_BRAIN_MODEL),
+  threadModel: async (id, change) => {
+    const efforts = brain.effort!.values.map(String);
+    if (change) {
+      if (!change.effort || !efforts.includes(change.effort) || !change.expectedThreadGeneration)
+        throw new Error("Invalid effort choice");
+      ledger.setBrainEffort(id, change.expectedThreadGeneration, change.effort);
+    }
+    return {
+      instanceId: brain.provider,
+      model: brain.model,
+      modelLabel: brain.model_label,
+      threadGeneration: ledger.operatorGeneration(id)?.threadGeneration,
+      efforts,
+      effort: ledger.brainEffort(id) ?? "high",
+    };
+  },
+  brainCapabilities: () => brain,
   codingWorkers,
   apparition: apparition
     ? {

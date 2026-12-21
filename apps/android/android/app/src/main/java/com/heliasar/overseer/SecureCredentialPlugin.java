@@ -1217,6 +1217,7 @@ public class SecureCredentialPlugin extends Plugin {
             selection.put("instanceId", call.getString("instanceId"));
             selection.put("model", call.getString("model"));
             selection.put("effort", call.getString("effort"));
+            selection.put("expectedThreadGeneration", call.getInt("expectedThreadGeneration"));
             runHttp(call, path, "PATCH", selection);
         } catch (JSONException error) {
             call.reject("Invalid operator selection", "INVALID_ARGUMENT", error);

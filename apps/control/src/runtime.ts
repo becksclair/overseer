@@ -138,6 +138,7 @@ import {
   GEMINI_CONTROL_LIMITS,
   PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS,
   REDACTED_PASSPHRASE_MARKER,
+  withOperatorOption,
   type OPENAI_WEBRTC_DATA_CHANNEL_ID,
   type CallConnectLatencySample,
   type CallConnectSurface,
@@ -157,6 +158,7 @@ import {
 } from "@overseer/protocol";
 import type {
   OperatorAction,
+  OperatorAttachment,
   OperatorAssetSource,
   OperatorContract,
   OperatorEvent,
@@ -179,7 +181,7 @@ import {
   localMediaLinks,
   spokenRichReply,
 } from "@overseer/operator-contract/display";
-import { driverOf } from "./operator-drivers.ts";
+import { brainCapabilitiesFor, brainEffortOverride, driverOf } from "./operator-drivers.ts";
 import { isForegroundSelection } from "@overseer/brain-operator";
 import { selectWindow, skyCuaObserveToolName } from "./sky-cua-observation.ts";
 import { googleContactsReadToolName } from "./google-contacts-read.ts";
@@ -296,7 +298,8 @@ import {
   type PhoneCallLearningStore,
 } from "./phone-call-learning.ts";
 import { keypadDocRef, PhoneCallObservation } from "./phone-call-observation.ts";
-import { fitImage } from "./image-fit.ts";
+import { DEFAULT_IMAGE_FIT_MAX_BYTES, fitImage } from "./image-fit.ts";
+import { readPublicPdf } from "./public-web-pdf.ts";
 import type { WorkGraphForegroundTaskInput } from "./work-graph.ts";
 
 type ActiveTask = TaskDispatch & {
@@ -953,11 +956,13 @@ function bindingFromOperator(
   };
 }
 
-function operatorModel(settings: VoiceSettings): OperatorModelSelection {
+function operatorModel(settings: VoiceSettings, effort?: string): OperatorModelSelection {
   return {
     instanceId: settings.operator.provider_instance_id,
     model: settings.operator.model,
-    options: settings.operator.options,
+    options: effort
+      ? withOperatorOption(settings.operator, "reasoningEffort", effort).options
+      : settings.operator.options,
   };
 }
 
@@ -1060,51 +1065,61 @@ function controlAction(command: CommandEnvelope): OperatorAction | undefined {
   }
 }
 
-export async function fitImageAttachments(
-  attachments: Array<{
-    filename: string;
-    mime: string;
-    dataBase64: string;
-    sha256: string;
-    sizeBytes: number;
-  }>,
-) {
-  if (attachments.length === 0) return attachments;
-  return Promise.all(
-    attachments.map(async (item) => {
-      if (!item.mime.toLowerCase().startsWith("image/")) return item;
-      const bytes = Buffer.from(item.dataBase64, "base64");
-      const fitted = await fitImage({ bytes, mimeType: item.mime, purpose: "attachment" });
-      if (
-        fitted.skippedReason !== undefined ||
-        (!fitted.resized &&
-          !fitted.oriented &&
-          fitted.fittedBytes === fitted.originalBytes &&
-          fitted.mimeType === item.mime)
-      ) {
-        return item;
+export async function fitImageAttachments(attachments: OperatorAttachment[], brain = false) {
+  const prepared: OperatorAttachment[] = [];
+  // Decode one file at a time. Five compressed photos must not allocate five full rasters together.
+  for (const item of attachments) {
+    let bytes: Uint8Array;
+    let mime: string;
+    if (brain && item.mime === "application/pdf") {
+      const text = await readPublicPdf(
+        Buffer.from(item.dataBase64, "base64"),
+        AbortSignal.timeout(5000),
+      ).catch(() => "");
+      if (!text)
+        throw new Error(
+          "No readable PDF text. Send the relevant pages as still images or paste their text.",
+        );
+      bytes = Buffer.from("Extracted PDF text only (images omitted):\n" + text);
+      mime = "text/plain";
+    } else if (item.mime.startsWith("image/")) {
+      const fitted = await fitImage({
+        bytes: Buffer.from(item.dataBase64, "base64"),
+        mimeType: item.mime,
+        purpose: brain ? "brain_attachment" : "attachment",
+      });
+      if (brain && (fitted.skippedReason || fitted.fittedBytes > DEFAULT_IMAGE_FIT_MAX_BYTES)) {
+        throw new Error(
+          fitted.skippedReason === "sharp_unavailable"
+            ? "Image processing is unavailable on this host."
+            : "Cannot prepare this image. Try a smaller, readable still image.",
+        );
       }
-      return {
-        ...item,
-        mime: fitted.mimeType,
-        dataBase64: Buffer.from(fitted.bytes).toString("base64"),
-        sizeBytes: fitted.bytes.byteLength,
-        sha256: createHash("sha256").update(fitted.bytes).digest("hex"),
-      };
-    }),
-  );
+      if (fitted.skippedReason) {
+        prepared.push(item);
+        continue;
+      }
+      bytes = fitted.bytes;
+      mime = fitted.mimeType;
+    } else {
+      prepared.push(item);
+      continue;
+    }
+    prepared.push({
+      ...item,
+      mime,
+      dataBase64: Buffer.from(bytes).toString("base64"),
+      sizeBytes: bytes.byteLength,
+      sha256: createHash("sha256").update(bytes).digest("hex"),
+    });
+  }
+  return prepared;
 }
 
 function promptAction(
   dispatch: TaskDispatch,
   deviceContext: string | undefined,
-  attachments: Array<{
-    filename: string;
-    mime: string;
-    dataBase64: string;
-    sha256: string;
-    sizeBytes: number;
-  }> = [],
+  attachments: OperatorAttachment[] = [],
   background?: string,
   brain = false,
 ): OperatorAction {
@@ -1280,6 +1295,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   let recoveredSteers: DurableDelegationSteer[];
   const effortChoices = new TaskEffortChoices(ledger.database);
   try {
+    ledger.prepareBrainEfforts();
     // A choice settles before its task is sent, so a task whose choice a previous process was still
     // making was never sent: it ends as unsent (or waits again, if she held it), never in doubt.
     // Ended first, then abandoned, so a stop between the two repeats only what is left.
@@ -3527,7 +3543,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       const operator = await options.operators.create(
         sessionId,
         generation.threadGeneration,
-        operatorModel(settings),
+        operatorModel(settings, ledger.brainEffort(sessionId)),
         settings.operator.runtime_mode,
         trustTier !== "owner" ? { trustTier } : undefined,
       );
@@ -3561,6 +3577,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
 
   /** The session's thread, created on its first use. */
   const sessionThread = async (sessionId: string): Promise<OperatorContract> => {
+    ledger.assertSessionNotQuarantined(sessionId);
     const binding = ledger.operatorBinding(sessionId);
     if (!binding) return createThread(sessionId);
     if (sessionTrustTier(sessionId) === "external_phone" && binding.agent !== "brain") {
@@ -3676,7 +3693,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   /** The effort the task's stored choice gives a prompt to `operator`, if any. */
   const taskEffort = (task: TaskDispatch, operator: OperatorContract) =>
     driverOf(operator.target) === "brain"
-      ? storedEffort(effortChoices.lookup(task.commandId), operator.target.model)
+      ? (storedEffort(effortChoices.lookup(task.commandId), operator.target.model) ??
+        brainEffortOverride(operator.target.model, ledger.brainEffort(task.sessionId)))
       : undefined;
 
   /**
@@ -3694,7 +3712,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     isCurrent: () => boolean,
   ): Promise<boolean> => {
     const config = options.taskEffort;
-    if (!config || driverOf(operator.target) !== "brain") return true;
+    if (!config || driverOf(operator.target) !== "brain" || ledger.brainEffort(claimed.sessionId))
+      return true;
     const candidates = applicableCandidates(config.selection, operator.target.model);
     if (!candidates) return true;
     const stillWanted = () =>
@@ -4137,10 +4156,22 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         if (!sendable && closing) return;
         if (!sendable) result = { ...NOT_SENT, commandId: claimed.commandId };
       }
+      let preparedAttachments: OperatorAttachment[] = [];
+      if (operator && !result && attachments!.length) {
+        try {
+          preparedAttachments = await fitImageAttachments(
+            attachments!,
+            driverOf(operator.target) === "brain",
+          );
+        } catch (error) {
+          result = {
+            kind: "rejected",
+            commandId: claimed.commandId,
+            reason: error instanceof Error ? error.message : "Could not prepare the attachments.",
+          };
+        }
+      }
       if (operator && !result) {
-        const preparedAttachments = await fitImageAttachments(attachments!).catch(
-          () => attachments!,
-        );
         if (!canStillSend(claimed, operator))
           result = { ...NOT_SENT, commandId: claimed.commandId };
         else {
@@ -4180,30 +4211,32 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             claimed.foregroundToolsVoiceOnly =
               allowVoicePlugins && effectiveTrigger === "read-only";
             const tools =
-              admission &&
-              foregroundTools &&
-              effectiveTrigger &&
-              service.bindOperatorTools(
-                foregroundTools.scope,
-                effectiveTrigger,
-                admission.promise,
-                () =>
-                  !closing &&
-                  slot.task === claimed &&
-                  !claimed.cancelledBy &&
-                  !claimed.foregroundToolsClosed &&
-                  (foregroundTools.isCurrent?.() ?? true),
-                currentTrustTier === "owner" ? callWeather : undefined,
-                currentTrustTier === "owner" ? foregroundTools.lookup : undefined,
-                false,
-                allowVoicePlugins,
-                currentPhoneTrust,
-                {
-                  geminiVoice: foregroundTools.geminiVoice,
-                  voiceInstruction: () => claimed.additions?.at(-1) ?? claimed.instruction,
-                  voiceSteer: () => claimed.additions?.length ?? 0,
-                },
-              );
+              attachments!.length && driverOf(operator.target) === "brain"
+                ? undefined
+                : admission &&
+                  foregroundTools &&
+                  effectiveTrigger &&
+                  service.bindOperatorTools(
+                    foregroundTools.scope,
+                    effectiveTrigger,
+                    admission.promise,
+                    () =>
+                      !closing &&
+                      slot.task === claimed &&
+                      !claimed.cancelledBy &&
+                      !claimed.foregroundToolsClosed &&
+                      (foregroundTools.isCurrent?.() ?? true),
+                    currentTrustTier === "owner" ? callWeather : undefined,
+                    currentTrustTier === "owner" ? foregroundTools.lookup : undefined,
+                    false,
+                    allowVoicePlugins,
+                    currentPhoneTrust,
+                    {
+                      geminiVoice: foregroundTools.geminiVoice,
+                      voiceInstruction: () => claimed.additions?.at(-1) ?? claimed.instruction,
+                      voiceSteer: () => claimed.additions?.length ?? 0,
+                    },
+                  );
             // A correction of a completed file change has only file tools.
             // Its independent Finder check replaces the window observation.
             const requiredTool =
@@ -6431,11 +6464,60 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       reportDefaultModel: options.operators.reportDefaultModel?.bind(options.operators),
       threadModel: async (sessionId, choice) => {
         if (choice && slot.task?.sessionId === sessionId)
-          throw new Error("Wait for the operator to finish before changing models");
+          throw new Error("Wait for the operator to finish before changing models or effort");
         const binding = ledger.operatorBinding(sessionId);
-        // A brain generation keeps the model it was created with until the next Reset.
-        if (choice && ledger.operatorGeneration(sessionId)?.driver === "brain")
-          throw new Error("Reset the session to change the brain's model");
+        const generation = ledger.operatorGeneration(sessionId);
+        if (generation?.driver === "brain") {
+          // A bound generation keeps its own provider and model across daemon cutovers.
+          const selected = binding
+            ? targetFromBinding(binding).model
+            : options.operators.brainSelection?.(
+                operatorModel(ledger.sessionSettings(sessionId).desired),
+              );
+          if (!selected) throw new Error("Brain model selection is unavailable");
+          const current = modelChoice(selected);
+          const capability = brainCapabilitiesFor(current.instanceId, current.model);
+          const efforts = capability.effort?.values.map(String) ?? [];
+          const editable =
+            sessionTrustTier(sessionId) === "owner" && !isPhoneCallSessionId(sessionId);
+          if (choice) {
+            if (!editable) throw new Error("Only the session owner can change Brain effort");
+            if (choice.instanceId !== current.instanceId || choice.model !== current.model)
+              throw new Error("Reset the session to change the brain's model");
+            if (!choice.effort || !efforts.includes(choice.effort))
+              throw new Error("Unsupported effort for this Brain model");
+            if (
+              choice.expectedThreadGeneration !== generation.threadGeneration ||
+              creatingThreads.has(`${sessionId}:${generation.threadGeneration}`)
+            )
+              throw new Error("Session changed. Reopen the effort picker.");
+            ledger.setBrainEffort(sessionId, generation.threadGeneration, choice.effort);
+          }
+          const override = brainEffortOverride(selected, ledger.brainEffort(sessionId), capability);
+          // With no explicit option Pi starts at off, which maps to none on supported models.
+          const effort =
+            override ??
+            (current.effort && current.effort !== "off"
+              ? current.effort
+              : efforts.includes("none")
+                ? "none"
+                : undefined);
+          return {
+            ...current,
+            effort,
+            modelLabel: capability.model_label,
+            threadGeneration: generation.threadGeneration,
+            efforts: editable ? efforts : [],
+            adaptive:
+              !override &&
+              !!options.taskEffort &&
+              editable &&
+              ledger.currentSessionConnection(sessionId)?.owner === "desktop" &&
+              !!applicableCandidates(options.taskEffort.selection, selected),
+          };
+        }
+        if (choice?.expectedThreadGeneration !== undefined)
+          throw new Error("Session changed. Reopen the effort picker.");
         if (!binding && !choice) {
           const selected = operatorModel(ledger.sessionSettings(sessionId).desired);
           return modelChoice(options.operators.brainSelection?.(selected) ?? selected);
