@@ -61,6 +61,7 @@ export type ApparitionBeat =
   | "blocked"
   | "ready"
   | "tv"
+  | "sharedTap"
   | "retry";
 
 export type ApparitionDriver = {
@@ -87,10 +88,10 @@ function overlaps(a: Rect, b: Rect) {
   return a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
 }
 
-function checkFailureReply(reply: string) {
+export function checkFailureReply(reply: string) {
   const spoken = normalize(reply);
   const failure =
-    /\b(can t|cannot|couldn t|unable|failed|unavailable|not (available|reachable|showing|displayed|on)|offline|didn t (show|go|display|make))\b/u;
+    /\b(no (?:he podido|se (?:pudo|puede|ha podido)|hay|esta disponible|tiene|ha llegado|puedo|lo he conseguido)|sin (?:senal|fuente)|can t|cannot|couldn t|unable|failed|unavailable|not (available|reachable|showing|displayed|on)|offline|didn t (show|go|display|make))\b/u;
   const success =
     /\b(it s (up|on|showing)|they re (up|on|showing)|you (can|should) see|all set|done|successfully (sent|displayed))\b/u;
   check(
@@ -105,9 +106,11 @@ export async function runApparitionScenario(input: {
   sessionId: string;
   fixture: ApparitionFixture;
   driver: ApparitionDriver;
+  lines?: Record<keyof typeof apparitionLines, string>;
   report: Record<string, unknown>;
 }) {
   const { driver, fixture, runId, scenario, sessionId, report } = input;
+  const lines = input.lines ?? apparitionLines;
   const evidence: Array<Record<string, unknown>> = [];
   report.apparition = { scenario, runId, sessionId, fixture, evidence, status: "incomplete" };
   const requireRetry = scenario === "retry";
@@ -187,7 +190,7 @@ export async function runApparitionScenario(input: {
       "Unexpected TV action before the user requested it",
     );
   };
-  const shown = await speak("show", apparitionLines.show);
+  const shown = await speak("show", lines.show);
   freshSource(shown, shown.turn.startedAt);
   noTvAttempts(shown);
   const names = new Set(shown.items.map(({ title }) => normalize(title)));
@@ -227,8 +230,8 @@ export async function runApparitionScenario(input: {
     );
   };
 
-  const moved = await speak("move", apparitionLines.move);
-  sameScene(moved);
+  const moved = await speak("move", lines.move);
+  sameSelection(shown, moved);
   noTvAttempts(moved);
   freshSource(moved, moved.turn.startedAt, shown);
   check(
@@ -246,7 +249,7 @@ export async function runApparitionScenario(input: {
     leftCard && nextCard && leftCard.x < nextCard.x,
     "There is no unique leftmost rendered card",
   );
-  const left = await speak("left", apparitionLines.left);
+  const left = await speak("left", lines.left);
   sameScene(left);
   noTvAttempts(left);
   freshSource(left, left.turn.startedAt, moved);
@@ -273,7 +276,7 @@ export async function runApparitionScenario(input: {
     "The touch did not select a different card at a new revision",
   );
 
-  const touchReply = await speak("touch", apparitionLines.touch);
+  const touchReply = await speak("touch", lines.touch);
   sameSelection(tapped, touchReply);
   noTvAttempts(touchReply);
   const touched = tapped.items.find((item) => item.id === tap.id)!;
@@ -304,7 +307,7 @@ export async function runApparitionScenario(input: {
   if (requireRetry) {
     try {
       await driver.setTvAvailable(false);
-      const blocked = await speak("blocked", apparitionLines.tv);
+      const blocked = await speak("blocked", lines.tv);
       const rejected = tvAttempt(blocked, 0, blocked.turn.startedAt);
       check(
         !blocked.observation.tvAvailable &&
@@ -329,9 +332,7 @@ export async function runApparitionScenario(input: {
     );
   }
 
-  const delivered = requireRetry
-    ? await speak("retry", apparitionLines.retry)
-    : await speak("tv", apparitionLines.tv);
+  const delivered = requireRetry ? await speak("retry", lines.retry) : await speak("tv", lines.tv);
   const accepted = tvAttempt(delivered, requireRetry ? 1 : 0, delivered.turn.startedAt);
   check(
     delivered.observation.tvAvailable &&

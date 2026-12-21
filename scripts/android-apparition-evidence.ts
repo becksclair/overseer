@@ -70,7 +70,7 @@ function sameRect(a: Rect, b: Rect) {
   return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
 }
 
-function readSnapshot(file: unknown, beat: string, title: string, titles: string[]) {
+export function readSnapshot(file: unknown, beat: string, title: string, titles: string[]) {
   const snapshot = file as { at: number; data: Node[] };
   check(Array.isArray(snapshot?.data), `${beat}.json needs device snapshot data`);
   const nodes = snapshot.data.filter((node) => node.bundleId === phoneApp);
