@@ -2546,7 +2546,7 @@ describe("SQLite ledger", () => {
     }
   });
 
-  test("upgrade from WhatsApp schema 71 preserves subscriptions and isolates a pending legacy dispatch", () => {
+  test("upgrade from schema 72 preserves the owner card and subscriptions and isolates a pending legacy dispatch", () => {
     const path = databasePath();
     let ledger = t3Ledger(path);
     const epoch = ledger.startSessionConnection("session-1", "openai", "desktop");
@@ -2558,7 +2558,8 @@ describe("SQLite ledger", () => {
       DROP TABLE legacy_operator_quarantine;
       CREATE UNIQUE INDEX task_dispatches_one_nonterminal ON task_dispatches ((1))
         WHERE state IN ('pending','dispatching','active','indeterminate');
-      PRAGMA user_version = 71;
+      INSERT INTO hindsight_owner_card VALUES (1, 'fixture', '[]');
+      PRAGMA user_version = 72;
     `);
     ledger.close();
     ledger = new Ledger(path);
@@ -2567,6 +2568,9 @@ describe("SQLite ledger", () => {
       expect(
         ledger.database.query("SELECT event_name FROM whatsapp_subscription_defaults").all(),
       ).toContainEqual({ event_name: "incoming" });
+      expect(
+        ledger.database.query("SELECT scope, entries FROM hindsight_owner_card").all(),
+      ).toEqual([{ scope: "fixture", entries: "[]" }]);
       expect(ledger.taskDispatchForCommand("command-1")?.state).toBe("pending");
       expect(ledger.recoverTaskDispatches()).toEqual([]);
       const next = ledger.startSessionConnection("healthy", "openai", "desktop");
@@ -4899,14 +4903,14 @@ describe("SQLite ledger", () => {
         language: "en",
         audience: "public",
       }),
-      expect.objectContaining({ id: "marta", revision: 7, language: "es-ES" }),
+      expect.objectContaining({ id: "marta", revision: 8, language: "es-ES" }),
       expect.objectContaining({
         id: "marta-public",
         revision: 8,
         language: "es-ES",
         audience: "public",
       }),
-      expect.objectContaining({ id: "sky", revision: 15 }),
+      expect.objectContaining({ id: "sky", revision: 16 }),
     ]);
     ledger.database.query("DELETE FROM sessions WHERE session_id = ?").run("legacy-persona");
     expect(
@@ -5426,6 +5430,40 @@ test("schema 68 migrates a v67 ledger cleanly to add SkyPhone errand, inbox, dec
         createdAt: "2026-12-19T10:00:00.000Z",
       });
       expect(errand.errandId).toBe("errand_v68_test");
+    } finally {
+      migrated.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("upgrading a schema 71 ledger adds the owner card without disturbing WhatsApp subscriptions", () => {
+  const dir = mkdtempSync(join(tmpdir(), "overseer-ledger-v72-"));
+  const path = join(dir, "ledger.sqlite");
+  try {
+    const initial = new Ledger(path);
+    try {
+      initial.database.exec(`
+        DROP TABLE IF EXISTS hindsight_owner_card;
+        INSERT INTO whatsapp_subscription_defaults (event_name) VALUES ('subscription-canary');
+        PRAGMA user_version = 71;
+      `);
+    } finally {
+      initial.close();
+    }
+
+    const migrated = new Ledger(path);
+    try {
+      expect(
+        migrated.database.query("SELECT scope, entries FROM hindsight_owner_card").all(),
+      ).toEqual([]);
+      expect(
+        migrated.database.query("SELECT event_name FROM whatsapp_subscription_defaults").all(),
+      ).toContainEqual({ event_name: "subscription-canary" });
+      expect(migrated.database.query("PRAGMA user_version").get()).toEqual({
+        user_version: SCHEMA_VERSION,
+      });
     } finally {
       migrated.close();
     }

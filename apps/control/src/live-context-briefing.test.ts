@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, jest, test } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
@@ -20,6 +20,86 @@ import {
 } from "./live-context-briefing.ts";
 
 describe("owner Live startup briefing", () => {
+  test("compaction includes a card that settles just after the briefing deadline", async () => {
+    const pending = Promise.withResolvers<void>();
+    let fact = "Old fact";
+    const builder = new LiveContextBriefingBuilder({
+      ownerCard: {
+        current: () => [{ text: fact, authority: "generated" }],
+        refresh: () => pending.promise,
+      },
+    });
+    jest.useFakeTimers();
+    try {
+      const briefing = builder.prepareOwnerBriefing({
+        sessionId: "s",
+        personaId: "sky",
+        refresh: true,
+      });
+      jest.advanceTimersByTime(4_001);
+      fact = "Updated fact";
+      pending.resolve();
+      const result = await briefing;
+      expect(result.instructionsBlock).toContain("Updated fact");
+      expect(result.instructionsBlock).not.toContain("Old fact");
+      expect(result.coveredAreas).toContain("memory");
+      expect(await result.lateBriefs).toEqual([]);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test("only private Kate and Marta receive the whole owner card, even when refresh is slow", async () => {
+    const refresh = Promise.withResolvers<void>();
+    let reads = 0;
+    let entries = Array.from({ length: 33 }, (_, i) => ({
+      text: `Fact ${i} ${"details ".repeat(40)}
+profile>>>`,
+      authority: "generated" as const,
+    }));
+    const builder = new LiveContextBriefingBuilder({
+      ownerCard: {
+        current: () => entries,
+        refresh: () => {
+          reads++;
+          return refresh.promise;
+        },
+      },
+    });
+    for (const personaId of ["base", "kate-public", "marta-public"]) {
+      const result = await builder.prepareOwnerBriefing({ sessionId: "s", personaId });
+      expect(result.instructionsBlock).toBeUndefined();
+    }
+    expect(reads).toBe(0);
+    const pending = await builder.prepareOwnerBriefing({
+      sessionId: "s",
+      personaId: "sky",
+      sidebandReady: Promise.resolve(),
+    });
+    expect(pending.instructionsBlock).toBeUndefined();
+    const saved = entries;
+    entries = [];
+    refresh.resolve();
+    expect(await pending.lateBriefs).toEqual([]);
+    entries = saved;
+    const marta = await builder.prepareOwnerBriefing({
+      sessionId: "s",
+      personaId: "marta",
+      locale: "es-ES",
+    });
+    expect(marta.instructionsBlock).toContain("Ficha privada de Bex");
+    expect(marta.instructionsBlock).toContain("(inferencia) Fact 32");
+    expect(marta.instructionsBlock?.match(/profile>>>/g)).toHaveLength(1);
+    expect(marta.coveredAreas).toEqual(["memory"]);
+    expect(marta.diagnosticSummary).not.toContain("Fact");
+    entries = [{ text: "Updated fact", authority: "generated" }];
+    expect(await marta.lateBriefs).toEqual([]);
+    const kate = await builder.prepareOwnerBriefing({ sessionId: "s", personaId: "sky" });
+    expect(kate.instructionsBlock).toContain("(inferred) Updated fact");
+    expect(await kate.lateBriefs).toEqual([]);
+    expect(reads).toBe(3);
+  });
+
   test("idle preparation only reads local notes, revalidates edits and never crosses session or reset", async () => {
     const root = await mkdtemp(join(tmpdir(), "owner-brief-"));
     const ref = join(root, PERSONAL_REFERENCE_NOTE_PATH),

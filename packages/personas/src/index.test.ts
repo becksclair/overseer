@@ -67,9 +67,9 @@ describe("persona packages", () => {
     const released: Record<string, string> = {
       "base:6": "c66a6694eda01dbf4456613b88334524220319e6d5948f0274eef58be66a61ae",
       "kate-public:7": "1113649626465cceec6090f2755140558f8836be30f80fc721252586ab6953b6",
-      "marta:7": "924ef0cdc15a4faa01c6f79dbbcc856f8e59cde2ab75f6142a7557a3c1b22508",
+      "marta:8": "02d4e023802379b4be917ed949875753c670c945ec820d3aac4775d0317f0e41",
       "marta-public:8": "03513d053316ebb431cd54d99db84d5535831e445ae87470a5166b899d5c15ac",
-      "sky:15": "b21e82ccb09d567a4a619dc71d24da9f242cd9e365695db6466a4d2a638e106b",
+      "sky:16": "805f8c7003ec66d9b12e41c92c0576999521db301a1e7c7290803329a34ff148",
     };
     for (const persona of loadBundledPersonas().all()) {
       const key = `${persona.id}:${persona.revision}`;
@@ -92,9 +92,9 @@ describe("persona packages", () => {
     ).toEqual([
       { id: "base", revision: 6 },
       { id: "kate-public", revision: 7, audience: "public" },
-      { id: "marta", revision: 7 },
+      { id: "marta", revision: 8 },
       { id: "marta-public", revision: 8, audience: "public" },
-      { id: "sky", revision: 15 },
+      { id: "sky", revision: 16 },
     ]);
     const base = registry.get("base");
     const marta = registry.get("marta");

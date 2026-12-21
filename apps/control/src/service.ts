@@ -5306,16 +5306,17 @@ export function createControlService(options: ControlServiceOptions = {}) {
               }
             })();
             const generation = ledger.operatorGeneration(init.sessionId);
-            const geminiRules =
+            const privateGemini =
               init.provider === "gemini" &&
               init.sessionChannel !== "phone_call" &&
               !options.isPhoneCallSession?.(init.sessionId) &&
-              options.sessionTrustTier?.(init.sessionId) !== "external_phone"
-                ? "\n\n" + liveStandingGuidance + "\n" + ledger.standingInstructions.prompt()
-                : "";
+              options.sessionTrustTier?.(init.sessionId) !== "external_phone";
+            const geminiPrompt = privateGemini
+              ? `${ledger.privateLivePrompt(persona, "effective")}\n\n${liveStandingGuidance}\n${ledger.standingInstructions.prompt()}`
+              : persona.effective.live;
             const geminiInstructions =
               init.provider === "gemini"
-                ? `${persona.effective.live}${geminiRules}\n\n${contracts.spokenFarewellRule}\n\n${describeConversationDevice(data.owner, !!data.actionProvider, data.intentActions, undefined, data.callDevice, locale)}`
+                ? `${geminiPrompt}\n\n${contracts.spokenFarewellRule}\n\n${describeConversationDevice(data.owner, !!data.actionProvider, data.intentActions, undefined, data.callDevice, locale)}`
                 : undefined;
             socket.send(
               JSON.stringify({

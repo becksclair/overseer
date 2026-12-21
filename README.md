@@ -1357,6 +1357,13 @@ Brain offers `memory_recall` on admitted foreground tasks. Results reach the mod
 untrusted data. Automatic capture is a separate opt-in. The daemon talks directly to
 Collective for personal memory. It does not need T3 Code for either operation.
 
+Private Kate and Marta calls share Kate’s Hindsight card about Bex. The installed daemon reads
+`GET /ext/overseer/v1/context/bex` with its production companion grant at startup and refreshes
+it on calls. The ledger caches the last successful response for offline calls, scoped to the
+destination and grant. Empty cards and denied reads clear that copy. The card is private background
+data, separate from the persona’s naming rules. Development grants, idle voice tickets and
+external phone calls do not receive it.
+
 #### Configure Collective
 
 Use the prefix for the profile, followed by each setting below. Keep the two sets of

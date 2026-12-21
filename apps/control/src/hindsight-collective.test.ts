@@ -950,3 +950,74 @@ test("verbatim provenance neither grants access nor consumes an embedded user ma
   expect(await bound.invoke("memory_recall", { query })).toMatchObject({ kind: "unavailable" });
   await memory.close();
 });
+
+test("owner card stays scoped to the production reader, survives offline restarts and clears on revocation", async () => {
+  using source = setup();
+  const entries = [{ text: "Builds telescopes", authority: "generated" as const }];
+  const card = { bank_id: bank, observer: "kate", subject: "bex", entries };
+  let reply: () => Response = () => Response.json(card);
+  const requests: string[] = [];
+  const connect = (env = production) =>
+    configureHindsight(source.ledger.database, env, fail, "production", async (url, init) => {
+      requests.push(new URL(url).pathname);
+      expect(init.method).toBe("GET");
+      expect(new Headers(init.headers).get("authorization")).toBe(
+        "Bearer " + env.OVERSEER_HINDSIGHT_PRODUCTION_COMPANION_TOKEN,
+      );
+      if (url.endsWith("/identity"))
+        return Response.json({
+          peer_id: "kate",
+          bank_id: bank,
+          scope: "production",
+          role: "companion",
+          private_only: false,
+        });
+      return reply();
+    })!;
+  const dev = configureHindsight(source.ledger.database, development, fail, "development")!;
+  expect(dev.ownerCard).toBeUndefined();
+  await dev.close();
+  const first = connect();
+  await Promise.all([first.ownerCard!.refresh(), first.ownerCard!.refresh()]);
+  expect(first.ownerCard!.current()).toEqual(entries);
+  expect(requests).toEqual([
+    "/overseer/ext/overseer/v1/identity",
+    "/overseer/ext/overseer/v1/context/bex",
+  ]);
+  await first.close();
+
+  const other = connect({
+    ...production,
+    OVERSEER_HINDSIGHT_PRODUCTION_COMPANION_TOKEN: "different",
+  });
+  expect(other.ownerCard!.current()).toEqual([]);
+  await other.close();
+  const next = connect();
+  reply = () => {
+    throw new Error("offline");
+  };
+  await next.ownerCard!.refresh();
+  expect(next.ownerCard!.current()).toEqual(entries);
+  for (const invalid of [
+    { subject: "kate" },
+    { observer: "luke" },
+    { bank_id: "other" },
+    { entries: [] },
+  ]) {
+    reply = () => Response.json(card);
+    await next.ownerCard!.refresh();
+    expect(next.ownerCard!.current()).toEqual(entries);
+    reply = () => Response.json({ ...card, ...invalid });
+    await next.ownerCard!.refresh();
+    expect(next.ownerCard!.current()).toEqual([]);
+  }
+  reply = () => Response.json(card);
+  await next.ownerCard!.refresh();
+  reply = () => new Response(null, { status: 403 });
+  await next.ownerCard!.refresh();
+  expect(next.ownerCard!.current()).toEqual([]);
+  await next.close();
+  const reopened = connect();
+  expect(reopened.ownerCard!.current()).toEqual([]);
+  await reopened.close();
+});

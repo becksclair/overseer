@@ -1325,6 +1325,17 @@ export class Ledger {
     if (version < 72)
       this.transaction(() => {
         this.database.exec(`
+          CREATE TABLE IF NOT EXISTS hindsight_owner_card (
+            singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+            scope TEXT NOT NULL,
+            entries TEXT NOT NULL CHECK (json_valid(entries))
+          ) STRICT;
+          PRAGMA user_version = 72;
+        `);
+      });
+    if (version < 73)
+      this.transaction(() => {
+        this.database.exec(`
           CREATE TABLE IF NOT EXISTS legacy_operator_quarantine (
             session_id TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
             reason TEXT NOT NULL,
@@ -1346,7 +1357,7 @@ export class Ledger {
               WHERE quarantined_session_id IS NULL
                 AND state IN ('pending','dispatching','active','indeterminate');
           `);
-        this.database.exec("PRAGMA user_version = 72");
+        this.database.exec("PRAGMA user_version = 73");
       });
   }
 
@@ -1712,6 +1723,22 @@ export class Ledger {
   }
   personaPackage(id: string): PersonaSnapshot {
     return this.#personas.get(id);
+  }
+
+  // Update only the legacy naming line at call time. Keep the saved voice and contract intact.
+  privateLivePrompt(persona: PersonaSnapshot, source: "raw" | "effective" = "raw"): string {
+    const saved = persona[source].live;
+    if (
+      (persona.id === "sky" && persona.revision < 16) ||
+      (persona.id === "marta" && persona.revision < 8)
+    ) {
+      const identity = this.personaPackage(persona.id).raw.live.split("\n", 1)[0]!;
+      return saved.replace(
+        /^(?:You are Kate\. The user's name is Bex\.|Eres Marta\. La usuaria se llama Bex\.)[^\n]*/u,
+        () => identity,
+      );
+    }
+    return saved;
   }
 
   personaSnapshot(sessionId: string): PersonaSnapshot {
