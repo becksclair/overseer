@@ -183,6 +183,24 @@ public final class PhoneLineWebRtcPrewarmTest {
     }
 
     @Test
+    public void dialAcknowledgementCarriesTheCompanionCallId() throws Exception {
+        PhoneLineCallController.CommandOutcome result = PhoneLineCallController.CommandOutcome.success("companion-1");
+        assertEquals("companion-1", PhoneLineDaemonTransport.buildControlAck("dial", "place_call", result).getString("callId"));
+        assertFalse(PhoneLineDaemonTransport.buildControlAck("end", "end_call", result).has("callId"));
+    }
+
+    @Test
+    public void controlStartIdentifiesTheNativeCallBeforeMediaConnects() throws Exception {
+        JSONObject start = PhoneLineNativeWebRtcSession.buildControlStart(
+            "phone-line-native-abc", "in-1", "+34960000000", PhoneLineCallState.DIRECTION_INBOUND
+        );
+        assertEquals("in-1", start.getString("nativePhoneCallId"));
+        assertEquals("inbound", start.getString("callDirection"));
+        assertEquals("phone_call", start.getString("sessionChannel"));
+        assertEquals("+34960000000", start.getString("callerNumber"));
+    }
+
+    @Test
     public void openAiCallCreatePayloadAlwaysEnforcesPhoneCallChannelAndRecordCallsFalse() throws Exception {
         JSONObject payload = PhoneLineNativeWebRtcSession.buildOpenAiCallCreatePayload(
             "phone-line-native-abc",

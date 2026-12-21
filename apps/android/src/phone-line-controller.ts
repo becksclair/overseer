@@ -640,6 +640,9 @@ export class PhoneLineController {
         commandId: command.commandId,
         ok: outcome.ok,
         ...(outcome.error || !outcome.ok ? { error: sanitizeAckError(outcome.error) } : {}),
+        ...(command.type === "place_call" && outcome.ok && outcome.callId
+          ? { callId: outcome.callId }
+          : {}),
         ...(outcome.dtmfDigitsSent ? { dtmfDigitsSent: outcome.dtmfDigitsSent } : {}),
         timestamp: outcome.timestamp ?? this.#now().toISOString(),
       };

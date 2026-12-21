@@ -606,7 +606,7 @@ final class PhoneLineDaemonTransport {
                 case "place_call" -> controller.placeCall(cmd.optString("phoneNumber", ""), false);
                 default -> PhoneLineCallController.CommandOutcome.failure("Unsupported command type: " + type);
             };
-            JSONObject ack = buildAckJson(commandId, outcome.ok(), outcome.error(), null);
+            JSONObject ack = buildControlAck(commandId, type, outcome);
             cacheAndSendAck(commandId, ack);
         });
     }
@@ -642,6 +642,18 @@ final class PhoneLineDaemonTransport {
         }
         String result = cleaned.toString().trim();
         return result.isEmpty() ? "Native phone-line command failed" : result;
+    }
+
+    static JSONObject buildControlAck(String commandId, String type, PhoneLineCallController.CommandOutcome outcome) {
+        JSONObject ack = buildAckJson(commandId, outcome.ok(), outcome.error(), null);
+        if ("place_call".equals(type) && outcome.ok() && outcome.callId() != null) {
+            try {
+                ack.put("callId", outcome.callId());
+            } catch (JSONException impossible) {
+                throw new IllegalStateException(impossible);
+            }
+        }
+        return ack;
     }
 
     private static JSONObject buildAckJson(

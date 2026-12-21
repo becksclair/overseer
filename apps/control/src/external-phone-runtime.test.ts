@@ -1761,6 +1761,131 @@ describe("external phone runtime integration", () => {
       }
     });
 
+    test("one paired restaurant rehearsal stays public and the next owner call is locked", async () => {
+      const bridge = new PhoneLineControlBridge();
+      const dial = spyOn(bridge, "placeCall").mockResolvedValue({
+        ok: true,
+        commandId: "test",
+        callId: "out-1",
+        timestamp: new Date().toISOString(),
+      });
+      let device = "";
+      const fixture = await createRuntimeFixture({
+        phoneLineControl: bridge,
+        authenticate: () => (device ? { kind: "device", deviceId: device } : { kind: "admin" }),
+      });
+      const { runtime, ledger, realtime } = fixture;
+      const base = "http://127.0.0.1:" + runtime.port;
+      const sockets: ControlSocket[] = [];
+      const socket = async () => {
+        const s = await ControlSocket.open("ws://127.0.0.1:" + runtime.port + "/v1/control");
+        sockets.push(s);
+        return s;
+      };
+      try {
+        await putPhoneLineSettings(runtime, {
+          ownerPhoneNumbers: [OWNER_NUMBER],
+          ownerPassphrase: PASSPHRASE,
+          ownerNumberTestBypass: false,
+        });
+        bridge.configureDevices({
+          fullLineDeviceId: "full-line",
+          outboundCompanionDeviceId: "companion",
+        });
+        const destination = "+34960000000";
+        let sequence = 0;
+        const report = (
+          deviceId: string,
+          callId: string | null,
+          direction: "inbound" | "outbound" | null,
+          callerNumber: string | null,
+        ) => {
+          bridge.recordCallState(
+            {
+              callId,
+              state: callId ? "active" : "idle",
+              direction,
+              callerNumber,
+              hasDialerRole: deviceId === "full-line",
+              usbHeadsetConnected: false,
+              nativeAudio: { mode: "shizuku", available: true, active: !!callId },
+              sequence: ++sequence,
+              timestamp: new Date().toISOString(),
+            },
+            deviceId,
+          );
+        };
+        for (const id of ["full-line", "companion"]) {
+          bridge.openCommandStream(id);
+          report(id, null, null, null);
+        }
+        await (await socket()).start("private-origin");
+        const start = () =>
+          fetch(base + "/v1/phone-line/restaurant-rehearsal", {
+            method: "POST",
+            body: JSON.stringify({
+              sessionId: "private-origin",
+              expectedRevision: ledger.phoneLineSettings().revision,
+              destination,
+            }),
+          });
+        device = "full-line";
+        expect((await start()).status).toBe(403);
+        device = "";
+        const response = await start();
+        expect(await response.json()).toMatchObject({ status: "dialing" });
+        expect((await start()).status).toBe(409);
+        expect(dial).toHaveBeenCalledTimes(1);
+        expect(dial).toHaveBeenCalledWith(destination, {
+          targetDeviceRole: "outbound_companion",
+          singleAttempt: true,
+        });
+        report("companion", "out-1", "outbound", destination);
+        report("full-line", "in-1", "inbound", OWNER_NUMBER);
+        device = "companion";
+        const outbound = {
+          sessionChannel: "phone_call",
+          callDirection: "outbound",
+          callerNumber: destination,
+          owner: "android",
+          nativePhoneCallId: "out-1",
+        } as const;
+        const outboundEpoch = await (await socket()).start("caller", outbound);
+        await openCall(runtime, "caller", outboundEpoch, outbound);
+        expect(runtime.sessionAuthState("caller")).toBe("external_public");
+        expect(realtime.created.at(-1)?.persona.effectiveLiveInstructions).toContain(
+          "paella de marisco",
+        );
+        expect(realtime.created.at(-1)?.recordCalls).toBe(false);
+        device = "full-line";
+        async function incoming(sessionId: string, nativePhoneCallId: string) {
+          const extra = {
+            sessionChannel: "phone_call",
+            callDirection: "inbound",
+            callerNumber: OWNER_NUMBER,
+            owner: "android",
+            nativePhoneCallId,
+          } as const;
+          const epoch = await (await socket()).start(sessionId, extra);
+          await openCall(runtime, sessionId, epoch, extra);
+          return runtime.sessionAuthState(sessionId);
+        }
+        expect(await incoming("wrong-native-id", "other")).toBe("owner_locked");
+        expect(await incoming("venue", "in-1")).toBe("external_public");
+        expect(runtime.sessionTrustTier("venue")).toBe("external_phone");
+        expect(realtime.created.at(-1)?.persona.effectiveLiveInstructions).toContain("Eres Dani");
+        expect(realtime.created.at(-1)?.recordCalls).toBe(false);
+        await runtime.phoneTrustGate("venue")!.handleCallerUtterance(PASSPHRASE);
+        expect(runtime.sessionAuthState("venue")).toBe("external_public");
+        expect(await incoming("next-owner", "in-1")).toBe("owner_locked");
+        expect(ledger.phoneLineSettings().ownerNumberTestBypass).toBe(false);
+      } finally {
+        for (const s of sockets) s.close();
+        await fixture.close();
+        bridge.close();
+      }
+    });
+
     test("production phone_call routes enrolled owner caller into owner_locked, respects ownerNumberTestBypass, outbound direction, and missing passphrase fail-closed", async () => {
       const fixture = await createRuntimeFixture({
         phoneCallControl: {

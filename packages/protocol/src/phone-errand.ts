@@ -177,6 +177,7 @@ export const phoneErrandBriefSnapshotSchema = z
     clientNameForExternalParty: boundedSafeString(120),
     sourcesConsulted: z.array(boundedSafeString(40)).max(8).optional(),
     ownerInstructions: z.array(boundedSafeString(400)).max(16).optional(),
+    rehearsal: z.literal(true).optional(),
     checkStatusFirst: z.boolean().optional(),
     pendingDialReason: z
       .enum([

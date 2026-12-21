@@ -787,6 +787,7 @@ export class PhoneLineControlBridge {
     request: PhoneLineCallCommandRequest,
     options: {
       timeoutMs?: number;
+      singleAttempt?: boolean;
       targetDeviceRole?: PhoneLineOutboundDeviceRole;
       targetDeviceId?: string;
     } = {},
@@ -806,7 +807,7 @@ export class PhoneLineControlBridge {
     const reqData = parsedReq.data;
     let subscriber = this.#selectSubscriberForCommand(reqData, options);
     let wokeViaFcm = false;
-    if (!subscriber && reqData.type === "place_call") {
+    if (!subscriber && !options.singleAttempt && reqData.type === "place_call") {
       const wakeCandidates = this.#resolvePlaceCallTargetIds(
         options.targetDeviceRole ?? reqData.targetDeviceRole ?? this.#defaultOutboundDeviceRole,
         options.targetDeviceId,
@@ -840,6 +841,7 @@ export class PhoneLineControlBridge {
     } catch (error) {
       const canRetryStaleSocket =
         reqData.type === "place_call" &&
+        !options.singleAttempt &&
         !wokeViaFcm &&
         !this.#closed &&
         subscriber.deviceId !== "admin" &&
@@ -955,6 +957,7 @@ export class PhoneLineControlBridge {
     phoneNumber: string,
     options: {
       timeoutMs?: number;
+      singleAttempt?: boolean;
       targetDeviceRole?: PhoneLineOutboundDeviceRole;
       targetDeviceId?: string;
     } = {},
@@ -967,6 +970,7 @@ export class PhoneLineControlBridge {
       },
       {
         timeoutMs: options.timeoutMs,
+        singleAttempt: options.singleAttempt,
         targetDeviceRole: options.targetDeviceRole,
         targetDeviceId: options.targetDeviceId,
       },
