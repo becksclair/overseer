@@ -428,13 +428,19 @@ export type OwnerBriefingArea =
   | "t3_threads"
   | "memory";
 
-type LateBrief = { source: AmbientSource; brief: string; trust: "owner_memory" | "untrusted" };
+type LateBrief = {
+  isCurrent?: () => boolean;
+  source: AmbientSource;
+  brief: string;
+  trust: "owner_memory" | "untrusted";
+};
 export type OwnerStartupBriefing = {
   delivery: AmbientDelivery;
   startupSources: AmbientSource[];
   /** Compact fenced briefing to embed in initial `session.instructions`. Undefined if nothing to add. */
   instructionsBlock?: string;
   ownerProfile?: string;
+  isCardCurrent?: () => boolean;
   ambientBlock?: string;
   /** Short situational cue for the initial connect greeting (time-of-day, last call recency, open loops). */
   greetingHint?: string;
@@ -906,6 +912,7 @@ export class LiveContextBriefingBuilder {
 
   async prepareOwnerBriefing(input: {
     sessionId: string;
+    delivery?: AmbientDelivery;
     timeZone?: string;
     locale?: VoiceLocale;
     signal?: AbortSignal;
@@ -989,7 +996,7 @@ export class LiveContextBriefingBuilder {
 
     const privatePersona = input.personaId === "sky" || input.personaId === "marta";
     const card = privatePersona && !fixture ? this.sources.ownerCard : undefined;
-    const delivery = new AmbientDelivery(card ? this.#cardTotals : undefined);
+    const delivery = input.delivery ?? new AmbientDelivery(card ? this.#cardTotals : undefined);
     const cardTask = card?.refresh().catch(() => "unavailable" as const);
     void cardTask?.then((outcome) =>
       delivery.ready("card", outcome || (card?.current().length ? "ready" : "empty")),
@@ -1330,10 +1337,19 @@ export class LiveContextBriefingBuilder {
     };
     if (profile) startupSources.push("card");
     if (card && cardTask && !cardRace?.done)
-      late(
-        "card",
-        cardTask.then(() => formatOwnerCard(card.current(), locale)),
-        "owner_memory",
+      lateBriefs.push(
+        cardTask.then(() => {
+          const entries = card.current();
+          const brief = formatOwnerCard(entries, locale);
+          return brief
+            ? {
+                source: "card",
+                brief,
+                trust: "owner_memory",
+                isCurrent: () => card.current() === entries,
+              }
+            : undefined;
+        }),
       );
     if (!personalRefRace.done)
       late(
@@ -1424,6 +1440,7 @@ export class LiveContextBriefingBuilder {
       delivery,
       startupSources,
       ownerProfile: profile,
+      isCardCurrent: card && profile ? () => card.current() === cardEntries : undefined,
       ambientBlock: wrapped?.instructionsBlock,
       ...(instructionsBlock ? { instructionsBlock } : {}),
       ...(greetingHint ? { greetingHint } : {}),

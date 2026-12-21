@@ -1294,3 +1294,68 @@ test("speaks a confirmed price once to the originating owner after hanging up", 
     ledger.close();
   }
 });
+
+test("Analysis exit keeps the current owner profile and drops it on revocation", async () => {
+  const ledger = new Ledger(":memory:");
+  let entries = [{ text: "Photographs birds", authority: "generated" as const }];
+  const instructions: string[] = [];
+  const runtime = await createOperatorRuntime({
+    ledger,
+    port: 0,
+    operators: new IdleOperatorManager(),
+    openAiRealtime: {
+      async createCall(input) {
+        instructions.push(input.persona.effectiveLiveInstructions);
+        return { answerSdp: "v=0\r\nanswer", providerSessionId: "profile_" + instructions.length };
+      },
+      async waitUntilConnected() {},
+      async sendFunctionOutput() {},
+      closeCall() {},
+      closeAll() {},
+    },
+    hindsight: {
+      bind: () => ({
+        tools: [],
+        invoke: async () => ({ kind: "unavailable" as const, reason: "test" }),
+      }),
+      beginLiveCapture: () => () => {},
+      ownerCard: { refresh: async () => "fresh", current: () => entries },
+    },
+  });
+  const sessionId = "profile-swap";
+  try {
+    const socket = await openSocket(runtime.port!, {
+      type: "start",
+      sessionId,
+      provider: "openai",
+      owner: "desktop",
+    });
+    const call = async (analysisSwap?: "enter" | "exit") => {
+      const response = await fetch("http://127.0.0.1:" + runtime.port + "/v1/openai/calls", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          sessionId,
+          connectionEpoch: socket.epoch,
+          sdp: "v=0\r\n",
+          analysisSwap,
+        }),
+      });
+      expect(response.status).toBe(200);
+      await response.body?.cancel();
+    };
+    await call();
+    expect(instructions.at(-1)).toContain("Photographs birds");
+    await call("enter");
+    await call("exit");
+    expect(instructions.at(-1)).toContain("Photographs birds");
+    await call("enter");
+    entries = [];
+    await call("exit");
+    expect(instructions.at(-1)).not.toContain("Photographs birds");
+    socket.close();
+  } finally {
+    await runtime.close();
+    ledger.close();
+  }
+});

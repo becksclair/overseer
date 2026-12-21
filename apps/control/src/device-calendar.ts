@@ -94,8 +94,12 @@ export function deviceCalendarBrief(
   if (!rows.length) return;
   return [
     es
-      ? "Calendario del dispositivo · hoy " + today + ". Las citas pasadas no confirman asistencia."
-      : "Device calendar · today " + today + ". Past events do not prove attendance.",
+      ? "Calendario del dispositivo · hoy " +
+        today +
+        ". Esta lista sustituye a las anteriores del dispositivo. Las citas pasadas no confirman asistencia."
+      : "Device calendar · today " +
+        today +
+        ". This replaces all prior device calendar entries. Past events do not prove attendance.",
     ...new Set(rows.map((r) => r.line)),
   ].join("\n");
 }

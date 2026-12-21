@@ -155,7 +155,11 @@ async function inbox(
   return updates;
 }
 
-export async function whatsappStartup(read: WhatsAppRead, onError?: (error: unknown) => void) {
+export async function whatsappStartup(
+  read: WhatsAppRead,
+  onError?: (error: unknown) => void,
+  onReady?: (delta: string) => void,
+) {
   const signal = AbortSignal.timeout(20_000);
   const load = async (actionable: boolean) => {
     try {
@@ -166,18 +170,20 @@ export async function whatsappStartup(read: WhatsAppRead, onError?: (error: unkn
       return inbox(read, actionable, signal);
     }
   };
-  const results = await Promise.allSettled([load(false), load(true)]);
   const facts = new Map<string, string>();
-  for (const [index, result] of results.entries()) {
-    if (result.status === "rejected") {
-      onError?.(result.reason);
-      continue;
+  const publish = async (actionable: boolean) => {
+    const updates = await load(actionable);
+    const delta: string[] = [];
+    for (const u of updates) {
+      const line =
+        (actionable ? "May need a reply · " : "") + [u.time, u.title, u.summary].join(" · ");
+      if (!facts.has(u.key)) delta.push(line);
+      if (actionable || !facts.has(u.key)) facts.set(u.key, line);
     }
-    for (const u of result.value) {
-      const line = facts.get(u.key) ?? [u.time, u.title, u.summary].join(" · ");
-      facts.set(u.key, index ? "May need a reply · " + line : line);
-    }
-  }
+    if (delta.length) onReady?.(delta.join("\n"));
+  };
+  const results = await Promise.allSettled([publish(false), publish(true)]);
+  for (const result of results) if (result.status === "rejected") onError?.(result.reason);
   return {
     completed: results.every((r) => r.status === "fulfilled"),
     brief: [...facts.values()].join("\n"),

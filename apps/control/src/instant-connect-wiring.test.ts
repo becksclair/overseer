@@ -189,6 +189,8 @@ describe("Control daemon Instant Connect wiring", () => {
     const delivered: string[] = [];
     const first = Promise.withResolvers<void>();
     const resumed = Promise.withResolvers<void>();
+    const cleared = Promise.withResolvers<void>();
+    const coverage: string[][] = [];
     const runtime = await createOperatorRuntime({
       port: 0,
       ledger,
@@ -198,7 +200,10 @@ describe("Control daemon Instant Connect wiring", () => {
           ? { kind: "device", deviceId: "phone-a" }
           : false,
       openAiRealtime: {
-        createCall: async () => ({ providerSessionId: "live_mobile", answerSdp: "v=0\\r\\n" }),
+        setOwnerBriefingCoverage(_, areas) {
+          coverage.push([...areas]);
+        },
+        createCall: async () => ({ providerSessionId: "live_mobile", answerSdp: "v=0\r\n" }),
         closeCall() {},
         closeAll() {},
         waitUntilConnected: async () => {},
@@ -211,7 +216,8 @@ describe("Control daemon Instant Connect wiring", () => {
           input.onSent?.();
           delivered.push(input.brief);
           if (delivered.length === 1) first.resolve();
-          else resumed.resolve();
+          else if (delivered.length === 2) resumed.resolve();
+          else cleared.resolve();
         },
       },
     });
@@ -253,7 +259,7 @@ describe("Control daemon Instant Connect wiring", () => {
         sessionId,
         connectionEpoch: mobile.epoch,
         voiceCallId,
-        sdp: "v=0\\r\\n",
+        sdp: "v=0\r\n",
       }),
     });
     expect(result.status).toBe(200);
@@ -267,6 +273,19 @@ describe("Control daemon Instant Connect wiring", () => {
     await resumed.promise;
     expect(delivered).toHaveLength(2);
     expect(delivered[1]).toContain("Changed plan");
+    expect(delivered[1]).toContain("replaces");
+    const empty = await connectSession(runtime.port!, { ...settings, resume: true });
+    empty.socket.send(
+      JSON.stringify({
+        type: "call.calendar",
+        sessionId,
+        connectionEpoch: empty.epoch,
+        events: [],
+      }),
+    );
+    await cleared.promise;
+    expect(delivered[2]).toContain("unavailable");
+    expect(coverage.at(-1)).not.toContain("calendar");
     const disabled = await connectSession(runtime.port!, {
       ...settings,
       calendar: false,
