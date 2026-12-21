@@ -300,7 +300,7 @@ function normalizeQuoteNumbers(text: string) {
 
 function partySize(goal: string) {
   const match =
-    /\b(?:para|for) (\d+|two|three|four)(?: (?:personas?|comensales|people|diners))?(?=$|[,.;?!]| (?:y|and|en|at|con|with)\b)/u.exec(
+    /\b(?:para|for) (\d+|two|three|four)\b(?![:/.,-]\d| (?:de|a\.?m\.?|p\.?m\.?|horas?|dias?|minutos?|hours?|days?|minutes?|euros?|dollars?)\b)/u.exec(
       normalizeQuoteNumbers(goal),
     );
   if (!match) return;
@@ -351,11 +351,11 @@ const PRICE_RE = new RegExp(
 
 const unitPrice = / (?:por (?:persona|comensal|cabeza)|per person)$/iu;
 const minimumDiners =
-  /\bm[ií]nimo(?: de| son| es de| para)? (\d+|dos|tres|cuatro|cinco|seis)(?: (?:personas?|comensales|raciones))?(?=$|[,.;?!]| (?:y|para|en|de marisco)\b)/iu;
+  /\bm[ií]nimo(?: de| son| es de| para)? (\d+|dos|tres|cuatro|cinco|seis)(?: (?:personas?|comensales|raciones)\b|(?=$|[,.;?!]| (?:y|para|en|de marisco)\b))/iu;
 const advanceNotice =
-  /\b(?:con )?(?:una?|dos|tres|cuatro|media|\d+) (?:horitas?|horas?|minutos?|d[ií]as?)(?: y media)? (?:de (?:antelaci[oó]n|aviso)|antes)\b/iu;
+  /\b(?:con )?(?:una?|dos|tres|cuatro|media|\d+) (?:horitas?|horas?|minutos?|d[ií]as?)(?: y media)? (?:de (?:antelaci[oó]n|aviso)|antes)\b|\b(?:an?|one|two|three|four|half an|\d+) (?:hours?|minutes?|days?)(?:['’]? (?:of )?(?:advance )?notice| in advance| ahead)\b/iu;
 const noNotice =
-  /\bno (?:hace falta|es necesario|hay que) (?:encargar(?:la|lo)?|avisar|reservar)(?: con antelaci[oó]n)?\b/iu;
+  /\bno (?:hace falta|es necesario|hay que) (?:encargar(?:la|lo)?|avisar|reservar)(?: con antelaci[oó]n)?\b|\bno (?:advance )?notice(?: (?:is )?(?:needed|required))?\b/iu;
 
 function euroCents(price: string) {
   const match = /^(?:€\s*([0-9.,]+)|([0-9.,]+)\s*(?:€|euros?|eur))(?= |$)/iu.exec(price);
@@ -391,7 +391,7 @@ function groupPriceNotes(
     }
   }
   if (minimum) clauses.push(minimum.replace(/^mínimo (?:son|de|es de|para) /iu, "mínimo "));
-  if (notice) clauses.push(noNotice.test(notice) ? notice : "hay que avisar " + notice);
+  if (notice) clauses.push(noNotice.test(notice) || !spanish ? notice : "hay que avisar " + notice);
   else if (noticeRequested.test(goal))
     clauses.push(spanish ? "no pude confirmar la antelación" : "advance notice unconfirmed");
   return clauses.join(", ") + ".";
@@ -551,7 +551,10 @@ function extractFactsFromTurn(
   pushAll("confirmation_ref", extractMatches(CONFIRMATION_REF_RE, turn.text, 1));
   pushAll("part_number", extractMatches(PART_NUMBER_RE, turn.text, 1));
   const statement = groupEnquiry
-    ? turn.text.replace(/,\s+(?=(?:son|ser[ií]an|cuesta|sino|en realidad)\b)/giu, ". ")
+    ? turn.text.replace(
+        /,\s+(?=(?:son|ser[ií]an|cuesta|sino|en realidad|no|m[ií]nimo)\b)|\s+(?:y|and) (?=no\b)/giu,
+        ". ",
+      )
     : turn.text;
   const affirmativeClauses = statement
     .split(/(?<=[.!?;])\s+|,\s+(?=(?:we|te|le|pero|but)\b)/iu)
@@ -574,7 +577,7 @@ function extractFactsFromTurn(
     pushAll("price", extractMatches(PRICE_RE, text, 0));
   }
   if (groupEnquiry && turn.speaker === "venue") {
-    for (const sentence of turn.text.split(/(?<=[.!?;])\s+|¿/u)) {
+    for (const sentence of statement.split(/(?<=[.!?;])\s+|¿|,\s+|\s+(?:pero|but)\s+/iu)) {
       if (/\?|quiz[aá]s|puede que|no s[eé]|sin confirmar/iu.test(sentence)) continue;
       const negative = noNotice.exec(sentence);
       if (negative) pushAll("terms", [negative[0]]);
@@ -783,7 +786,9 @@ export function extractSpeakerAttributedOutcome(
 
     if (
       groupEnquiry &&
-      /\bno (?:son|eran|cuesta|ser[ií]an) \d+(?:[.,]\d+)?\b/u.test(normalizeQuoteNumbers(turn.text))
+      /\bno (?:son|eran|cuesta|serian) (?:€\s*\d+|\d+(?:[.,]\d+)?\s*(?:€|euros?\b|eur\b|por persona\b))/u.test(
+        normalizeQuoteNumbers(turn.text),
+      )
     ) {
       for (const [idx, fact] of facts.entries()) {
         if (fact.field === "price" && fact.acceptedByVenue)
@@ -804,9 +809,10 @@ export function extractSpeakerAttributedOutcome(
         if (
           groupEnquiry &&
           existing.field === "price" &&
-          !/^(?:s[ií]|eso es|correcto|exact[oa]|as[ií] es|efectivamente|yes|correct|exactly)(?:[.! ,]|$)/iu.test(
-            turn.text,
-          )
+          (lastAcceptedValueByField.has("price") ||
+            !/^(?:s[ií]|eso es|correcto|exact[oa]|as[ií] es|efectivamente|yes|correct|exactly)(?:[.! ,]|$)/iu.test(
+              turn.text,
+            ))
         )
           continue;
         if (venueFieldsInThisTurn.has(existing.field)) {

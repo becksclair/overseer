@@ -838,4 +838,65 @@ describe("price corrections", () => {
     ).toBe("confirmed");
     expect(isPriceEnquiry("Pregunta el precio para dos y encarga una paella.")).toBe(false);
   });
+  test("keeps party counts with trailing details and excludes times and dates", () => {
+    expect(
+      isPriceEnquiry(
+        "Pregunta cuánto cuesta una paella para dos personas mañana y si hay que avisar con antelación.",
+      ),
+    ).toBe(true);
+    expect(isPriceEnquiry("How much for two tomorrow night?")).toBe(true);
+    expect(isPriceEnquiry("How much for 2:30?")).toBe(false);
+    expect(isPriceEnquiry("Precio para 2 de enero")).toBe(false);
+  });
+  test("separates minimum and notice from unrelated negatives", () => {
+    const result = read(
+      turn("UserTurnFinal", "Son 22 euros por persona."),
+      turn("UserTurnFinal", "El mínimo son cuatro personas y no hace falta encargarla."),
+    );
+    expect(result.notes).toContain("mínimo cuatro personas");
+    expect(result.notes).not.toContain("44 €");
+    expect(result.notes).toContain("no hace falta encargarla");
+    expect(
+      read(
+        turn("UserTurnFinal", "Son 22 euros por persona."),
+        turn(
+          "UserTurnFinal",
+          "No aceptamos reservas, pero hay que avisar con dos horas de antelación.",
+        ),
+      ).notes,
+    ).toContain("dos horas");
+    expect(
+      read(
+        turn("UserTurnFinal", "Son 22 euros por persona."),
+        turn("UserTurnFinal", "No hay un mínimo de cuatro personas."),
+      ).notes,
+    ).not.toContain("mínimo");
+  });
+  test("a courtesy sí cannot confirm a contradictory readback", () => {
+    expect(
+      read(
+        turn("UserTurnFinal", "Son 24,50 euros por persona."),
+        turn("AssistantTurnFinal", "Entonces son 44 euros para dos."),
+        turn("UserTurnFinal", "Sí, gracias. Hasta luego."),
+      ).notes,
+    ).toContain("49 €");
+  });
+  test("retains prices across unrelated corrections", () => {
+    expect(
+      read(
+        turn("UserTurnFinal", "Son 22 euros por persona."),
+        turn("UserTurnFinal", "No son dos horas, son tres."),
+      ).notes,
+    ).toContain("44 €");
+  });
+  test("understands English notice and no-notice answers", () => {
+    const request = "How much for two, and do they need advance notice?";
+    expect(extract("It is €22 per person. We need two hours' notice.", request)).toMatchObject({
+      classification: "confirmed",
+      notes: "€22 per person, €44 for 2, two hours' notice.",
+    });
+    expect(extract("It is €22 per person. No advance notice needed.", request).classification).toBe(
+      "confirmed",
+    );
+  });
 });
