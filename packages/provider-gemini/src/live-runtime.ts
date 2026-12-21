@@ -48,7 +48,7 @@ export const GEMINI_OPERATOR_TOOLS: JsonValue[] = [
       {
         name: "end_voice_call",
         description:
-          "End the active voice call cleanly once the caller asks to hang up or signs off.",
+          "End the active voice call cleanly only on a direct command to hang up now. Never use for a farewell.",
         parameters: {
           type: "OBJECT",
           properties: {
@@ -118,6 +118,7 @@ export class GeminiLiveRuntime {
   >();
   readonly #queuedResults = new Map<string, GeminiControlServerMessage>();
   readonly #cancelledCalls = new Map<string, GeminiControlServerMessage["name"]>();
+  #hangupHint?: { turn: string; id: string };
   #generation = 1;
   #pendingGeneration?: number;
   #announcedGeneration?: number;
@@ -220,6 +221,19 @@ export class GeminiLiveRuntime {
   }
 
   #handleEvent(event: GeminiLiveEvent): void {
+    if (event.kind === "turn-released") {
+      if (this.#hangupHint?.turn === event.turn.turn && event.turn.input.trim())
+        event = { ...event, hangupRequested: true };
+      this.#hangupHint = undefined;
+    } else if (
+      event.kind === "setup-complete" ||
+      (event.kind === "server-content" && event.interrupted) ||
+      (event.kind === "tool-call-cancellation" &&
+        this.#hangupHint &&
+        event.ids.includes(this.#hangupHint.id))
+    ) {
+      this.#hangupHint = undefined;
+    }
     if (event.kind === "setup-complete") {
       if (event.resumed) {
         if (this.#pendingGeneration !== this.#generation + 1)
@@ -279,22 +293,20 @@ export class GeminiLiveRuntime {
           (call.args === undefined ||
             (typeof call.args === "object" && call.args !== null && !Array.isArray(call.args)))
         ) {
-          const rawReason =
-            call.args && typeof call.args === "object" && !Array.isArray(call.args)
-              ? call.args.reason
-              : undefined;
-          const reason =
-            typeof rawReason === "string" && rawReason.trim()
-              ? rawReason.trim().slice(0, 240)
-              : undefined;
-          const message = parseGeminiControlClientMessage({
-            ...base,
-            name: call.name,
-            arguments: reason ? { reason } : {},
-          });
-          if (message.type !== "gemini.tool.call") throw new Error("Invalid Gemini tool call");
-          this.#pendingCalls.set(call.id, message);
-          this.#sendControl(message);
+          // Gemini can block on a tool result before the caller transcript arrives.
+          // Let the media client check the complete turn against its active persona.
+          const turn = this.transport.activeTurn;
+          if (turn) this.#hangupHint = { turn, id: call.id };
+          this.transport.sendToolResponse([
+            {
+              id: call.id,
+              name: call.name,
+              response: {
+                status: "deferred",
+                reason: "The call client checks the caller’s words. Finish your reply and listen.",
+              },
+            },
+          ]);
         } else if (
           call.name === "submit_task_draft" &&
           typeof call.args === "object" &&

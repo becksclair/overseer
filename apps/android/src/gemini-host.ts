@@ -142,7 +142,11 @@ export class AndroidGeminiHost {
   #accept(event: GeminiLiveEvent) {
     this.#onProviderEvent?.(event);
     if (this.#closed && event.kind !== "closed") return;
-    if (event.kind === "tool-call" && !this.#audioInputPaused) {
+    if (
+      event.kind === "tool-call" &&
+      this.#runtime.hasPendingToolCalls &&
+      !this.#audioInputPaused
+    ) {
       this.#runtime.transport.sendAudioStreamEnd(this.#turnId());
       this.#audioInputPaused = true;
     } else if (event.kind === "tool-call-cancellation" && !this.#runtime.hasPendingToolCalls) {

@@ -188,6 +188,7 @@ describe("phone-call learning loop — positive E2E (Call A -> Owner Validation 
       validatedLessons: getValidatedPhoneCallLessons(store, { direction: "inbound" }),
     });
     expect(callBBeforeApproval.instructions).not.toContain("Owner-Validated Phone Call Playbook");
+    expect(callBBeforeApproval.instructions).not.toContain("Never delegate a farewell");
     expect(callBBeforeApproval.instructions).not.toContain("6-digit booking reference");
     expect(callBBeforeApproval.instructions).not.toContain("billing transfer availability");
     expect(callBBeforeApproval.instructions).not.toContain("phone_calendar_list takes longer");
