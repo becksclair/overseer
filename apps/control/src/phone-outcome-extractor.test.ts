@@ -1490,5 +1490,12 @@ test("spoken veintiún and lead time survive a run-on offer for another day", ()
 test("a split answer can retain the complete duration without a cut-off suffix", () => {
   const text = ", y sí, con seis horas de antelación la podemos";
   const terms = conditionCandidates([{ speaker: "venue", text }], true, true);
-  expect(terms).toContainEqual({ turn: 0, kind: "notice", value: "con seis horas de antelación" });
+  expect(terms.filter((c) => c.kind === "notice" && c.value.includes("horas"))).toEqual([
+    {
+      turn: 0,
+      kind: "notice",
+      value: "con seis horas de antelación la podemos",
+      excerpt: "con seis horas de antelación",
+    },
+  ]);
 });

@@ -208,3 +208,40 @@ test.each(["price_1_each", "price_1_total", "none", "price_1"])(
     } else expect(result?.price ?? null).toBeNull();
   },
 );
+
+test.each([
+  ["shorten", 1, "con cuatro horas de aviso"],
+  ["shorten", 0.4, "con cuatro horas de aviso te la podemos preparar"],
+  ["keep", 1, "con cuatro horas de aviso te la podemos preparar"],
+] as const)(
+  "notice display choice %s at %s cannot invalidate a confirmed term",
+  async (choice, confidence, expected) => {
+    const value = "con cuatro horas de aviso te la podemos preparar";
+    const review = await createErrandJudge({
+      apiKey: "fixture",
+      fetch: (async (_, opts) => {
+        const { questions } = JSON.parse(String(opts?.body));
+        expect(questions.map((q: { name: string }) => q.name)).toEqual([
+          "outcome",
+          "evidence",
+          "notice",
+          "notice_excerpt_0",
+          "objective",
+        ]);
+        return Response.json({
+          answers: ["answered", "turn_0", "term_0", choice, "resolved"].map((item, i) => ({
+            choice: item,
+            confidence: i === 3 ? confidence : 1,
+          })),
+        });
+      }) as typeof fetch,
+    })({
+      goal: "How much notice?",
+      turns: [{ speaker: "venue", text: value }],
+      conditions: [{ turn: 0, kind: "notice", value, excerpt: "con cuatro horas de aviso" }],
+      privateObjective: { objective: "Get the lead time", evidence: [] },
+    });
+    expect(review?.conditions?.notice?.value).toBe(expected);
+    expect(review?.objectiveResolved).toBe(true);
+  },
+);

@@ -621,7 +621,12 @@ export function conditionCandidates(
   includeClauses = true,
   forReview = false,
 ) {
-  const conditions: { kind: (typeof conditionKinds)[number]; turn: number; value: string }[] = [];
+  const conditions: {
+    kind: (typeof conditionKinds)[number];
+    turn: number;
+    value: string;
+    excerpt?: string;
+  }[] = [];
   turns.forEach(({ speaker, text }, turn) => {
     if (speaker !== "venue") return;
     for (const kind of conditionKinds) {
@@ -632,28 +637,18 @@ export function conditionCandidates(
             .map((part) => part.trim())
             .filter(Boolean),
         );
+        // A shorter rendering of one condition is not a competing offer.
+        // Keep distinct candidate terms when the same turn has multiple offers.
+        const single =
+          forReview &&
+          [...spans].every((v) => v.length <= 360) &&
+          [...text.matchAll(new RegExp(conditionPattern[kind].source, "giu"))].length <= 1;
         for (const value of spans) {
           if (forReview && value.length > 360) continue;
-          conditions.push({ kind, turn, value });
+          const excerpt = single && kind === "notice" && conditionPattern[kind].exec(value)?.[0];
+          conditions.push({ kind, turn, value, ...(excerpt && excerpt !== value && { excerpt }) });
         }
-        // Avoid competing choices for the very same statement. Retain
-        // narrow candidates for turns containing several offers.
-        if (
-          forReview &&
-          [...spans].every((v) => {
-            const match = conditionPattern[kind].exec(v);
-            return (
-              v.length <= 360 &&
-              (!match ||
-                !v
-                  .slice(match.index + match[0].length)
-                  .trim()
-                  .replace(/[.!?;]+$/u, ""))
-            );
-          }) &&
-          [...text.matchAll(new RegExp(conditionPattern[kind].source, "giu"))].length <= 1
-        )
-          continue;
+        if (single) continue;
       }
       for (const match of text.matchAll(new RegExp(conditionPattern[kind].source, "giu"))) {
         conditions.push({ kind, turn, value: match[0] });
