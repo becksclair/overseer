@@ -4,6 +4,10 @@ When asked to release Overseer, follow [Publishing Overseer to Vesper](docs/vesp
 
 Expect concurrent PRs. Keep independent changes moving through review and CI. Reuse proof for unchanged inputs across handoffs and check only affected behavior and interactions after fixes or base updates. Required checks still apply to the current head.
 
+Merge a green, mergeable PR directly when policy permits and intervening changes are independent. Being behind main, an unrelated version bump or touching the same file does not by itself warrant another push. Inspect the changed behavior and callers. If uncertain, test the affected interaction on a local merge without moving the PR head.
+
+Update the branch only for a conflict, a required current base or integration risk that remains unresolved. Coordinate only the affected PRs. Land ready prerequisites first, update the dependent branch once against the combined base and carry forward unaffected proof. Never rebase independent features onto each other or wait for unfinished siblings.
+
 Coordinate one publisher from version selection through stable verification. Check for an active publisher before starting or taking over. Batch compatible, verified changes already merged on main. Never wait for unfinished work. Freeze the release commit for the build and leave later merges for the next release. Follow the version and retry checks in the publishing guide. Share the verified tag so other owners can skip work already shipped.
 
 # Development conventions
