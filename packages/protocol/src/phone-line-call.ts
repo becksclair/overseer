@@ -222,6 +222,7 @@ export const phoneLineCallCommandAckSchema = z
       .max(512)
       .refine((value) => !hasControlChars(value), "Error must not contain control characters")
       .optional(),
+    callId: phoneLineIdSchema.optional(),
     dtmfDigitsSent: z.string().regex(PHONE_LINE_DTMF_PATTERN).optional(),
     timestamp: z.iso.datetime({ offset: true }),
   })

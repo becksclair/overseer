@@ -37,6 +37,7 @@ import {
 import { Ledger } from "./ledger.ts";
 import { configureNowFollowupWrite, NOW_FOLLOWUP_NOTE_PATH } from "./now-followup-tool.ts";
 import { PhoneLineControlBridge } from "./phone-line-control.ts";
+import { rehearsalGoal } from "./restaurant-rehearsal.ts";
 import {
   createDaemonOutboundResearchSources,
   createDaemonPreCallSources,
@@ -5131,4 +5132,75 @@ describe("Wave 4A security and correctness regressions", () => {
     await reader.cancel().catch(() => undefined);
     bridge.close();
   });
+});
+
+test("restaurant rehearsal hands over the quote privately without callbacks, calendar writes or venue memory", async () => {
+  const control = new FakePhoneLineControl();
+  const chats: OwnerChatDeliveryInput[] = [];
+  const orchestrator = createOrchestrator({
+    getPhoneLineSettings: () => makeSettings(),
+    phoneLineControl: control,
+    deliverOwnerChat: async (input) => {
+      chats.push(input);
+      return makeChatDelivery({ sessionId: "origin" });
+    },
+  });
+  const dialed = await orchestrator.executeOutboundErrand(
+    "origin",
+    {
+      goal: rehearsalGoal,
+      venueName: "La Barraca del Puerto (simulación)",
+      phoneNumber: KEBAB_NUMBER,
+      targetLanguage: "es-ES",
+      targetDeviceRole: "outbound_companion",
+      policy: { maxRetryAttempts: 0 },
+    },
+    undefined,
+    { rehearsal: { onDispatch() {} } },
+  );
+  if (dialed.status !== "dialing") throw Error(dialed.status);
+  expect(dialed.brief.renderedPrompt).toContain("consulta de precio");
+  expect(dialed.brief.renderedPrompt).not.toContain("escalate_to_owner");
+  const sessionId = "outbound-simulation";
+  const active = orchestrator.claimPendingOutboundCall({
+    phoneSessionId: sessionId,
+    callDirection: "outbound",
+    dialedNumber: KEBAB_NUMBER,
+  });
+  expect(active?.brief.rehearsal).toBe(true);
+  expect(
+    await orchestrator.handleOwnerEscalation(makeEscalation({ sessionId, urgency: "high" })),
+  ).toMatchObject({ delivered: false, channel: "none" });
+  const binding = orchestrator.wrapPhoneCalendarBinding(sessionId, {
+    tools: [],
+    invoke: async () => {
+      throw Error("unexpected calendar write");
+    },
+  });
+  expect(
+    await binding.invoke("pa_calendar_create_event", {}, { toolCallId: "rehearsal" }),
+  ).toMatchObject({ kind: "denied" });
+  const result = await orchestrator.handlePhoneCallEnded({
+    phoneSessionId: sessionId,
+    events: [
+      transcriptEvent("AssistantTurnFinal", "¿Cuánto costaría una paella de marisco para dos?"),
+      transcriptEvent("UserTurnFinal", "Son veintidós euros por persona, mínimo dos."),
+      transcriptEvent("AssistantTurnFinal", "¿Y con cuánta antelación?"),
+      transcriptEvent("UserTurnFinal", "Hay que avisar con una hora de antelación."),
+      transcriptEvent(
+        "AssistantTurnFinal",
+        "Entonces, cuarenta y cuatro euros para dos. Muchas gracias, hasta luego.",
+      ),
+    ],
+  });
+  expect(result).toMatchObject({
+    ownerChatPosted: true,
+    nowFollowupAppended: false,
+    hindsightRetained: false,
+    outcome: { classification: "confirmed" },
+  });
+  expect(chats).toHaveLength(1);
+  for (const term of ["simulación", "22", "44", "mínimo dos", "una hora"])
+    expect(chats[0]?.text).toContain(term);
+  expect(control.placeCalls).toEqual([KEBAB_NUMBER]);
 });

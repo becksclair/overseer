@@ -209,6 +209,7 @@ export type OutboundResearchSources = Partial<
 >;
 
 export type OutboundCallBrief = Readonly<{
+  rehearsal?: true;
   errandId: string;
   goal: string;
   venueName: string;
@@ -1350,6 +1351,7 @@ function briefToSnapshot(
 ): PhoneErrandBriefSnapshot {
   const baseOrderOrDetails = options?.orderOrDetailsOverride ?? brief.orderOrDetails;
   return {
+    ...(brief.rehearsal && { rehearsal: true }),
     goal: truncateChars(brief.goal, 600),
     venueName: truncateChars(brief.venueName, 200),
     phoneNumber: brief.phoneNumber,
@@ -2191,7 +2193,11 @@ export class OutboundErrandOrchestrator {
     live?: { isCurrent: () => boolean; pendingTurns: () => Promise<unknown> | undefined },
   ): OperatorToolBinding {
     const boundCallback = this.#inboundCallbacksBySessionId.get(phoneSessionId);
-    const statusOnly = this.#activeByPhoneSessionId.get(phoneSessionId)?.checkStatusFirst;
+    const statusOnly = () => {
+      const active = this.#activeByPhoneSessionId.get(phoneSessionId);
+      return active?.brief.rehearsal || active?.checkStatusFirst;
+    };
+    const initiallyStatusOnly = statusOnly();
     return {
       get tools() {
         return binding.tools;
@@ -2200,7 +2206,7 @@ export class OutboundErrandOrchestrator {
         if (name !== paCalendarCreateEventToolName) {
           return binding.invoke(name, args, call);
         }
-        if (statusOnly || this.#activeByPhoneSessionId.get(phoneSessionId)?.checkStatusFirst)
+        if (initiallyStatusOnly || statusOnly())
           return { kind: "denied", reason: "A status inquiry cannot create a calendar event." };
         const inbound = this.#inboundCallbacksBySessionId.get(phoneSessionId);
         let errandId: string | undefined;
@@ -3155,13 +3161,14 @@ export class OutboundErrandOrchestrator {
     originatingSessionId: string,
     rawInput: PlaceOutboundPhoneErrandInput,
     signal?: AbortSignal,
-    options?: { canCommit?: () => boolean },
+    options?: { canCommit?: () => boolean; rehearsal?: { onDispatch: () => void } },
   ): Promise<
     | {
         status: "dialing";
         errandId: string;
         brief: OutboundCallBrief;
         commandId?: string;
+        callId?: string;
       }
     | {
         status: "scheduled_retry";
@@ -3283,20 +3290,22 @@ export class OutboundErrandOrchestrator {
       return { status: "aborted", errandId };
     }
 
-    const { hits, sourcesConsulted, referencesTheUsual, facts } = await this.runPreCallResearch(
-      {
-        goal: scrubbedGoal,
-        ...(scrubbedConfirmedOrderDetails
-          ? { confirmedOrderDetails: scrubbedConfirmedOrderDetails }
-          : {}),
-        ...(explicitVenue ? { venueName: explicitVenue } : {}),
-        ...(explicitPhoneNumber ? { phoneNumber: explicitPhoneNumber } : {}),
-        ...(rawInput.targetLanguage ? { targetLanguage: rawInput.targetLanguage } : {}),
-        ...(scrubbedContextNotes ? { contextNotes: scrubbedContextNotes } : {}),
-        ...(scrubbedPreferredTime ? { preferredTime: scrubbedPreferredTime } : {}),
-      },
-      signal,
-    );
+    const { hits, sourcesConsulted, referencesTheUsual, facts } = options?.rehearsal
+      ? { hits: [], sourcesConsulted: [], referencesTheUsual: false, facts: undefined }
+      : await this.runPreCallResearch(
+          {
+            goal: scrubbedGoal,
+            ...(scrubbedConfirmedOrderDetails
+              ? { confirmedOrderDetails: scrubbedConfirmedOrderDetails }
+              : {}),
+            ...(explicitVenue ? { venueName: explicitVenue } : {}),
+            ...(explicitPhoneNumber ? { phoneNumber: explicitPhoneNumber } : {}),
+            ...(rawInput.targetLanguage ? { targetLanguage: rawInput.targetLanguage } : {}),
+            ...(scrubbedContextNotes ? { contextNotes: scrubbedContextNotes } : {}),
+            ...(scrubbedPreferredTime ? { preferredTime: scrubbedPreferredTime } : {}),
+          },
+          signal,
+        );
 
     // Re-check authorization/cancellation after bounded research before any side effects.
     if (!isStillAllowed()) {
@@ -3647,6 +3656,7 @@ export class OutboundErrandOrchestrator {
 
     const briefBase: Omit<OutboundCallBrief, "renderedPrompt"> = {
       errandId,
+      ...(options?.rehearsal && { rehearsal: true }),
       goal: sanitizeClientNameForExternalParty(scrubbedGoal, officialBusiness),
       venueName: sanitizeClientNameForExternalParty(venueName, officialBusiness),
       phoneNumber: resolvedPhoneNumber!,
@@ -3663,10 +3673,12 @@ export class OutboundErrandOrchestrator {
       ...(resolvedAddress ? { venueAddress: resolvedAddress } : {}),
       officialBusiness,
       clientNameForExternalParty,
-      fallbackConstraints: buildFallbackConstraints(target.targetLanguage, officialBusiness, {
-        goal: scrubbedGoal,
-        policy: rawInput.policy,
-      }),
+      fallbackConstraints: options?.rehearsal
+        ? []
+        : buildFallbackConstraints(target.targetLanguage, officialBusiness, {
+            goal: scrubbedGoal,
+            policy: rawInput.policy,
+          }),
       sourcesConsulted,
       evidenceSummary,
     };
@@ -3771,7 +3783,11 @@ export class OutboundErrandOrchestrator {
     try {
       const targetDeviceRole =
         rawInput.targetDeviceRole ?? phoneLineSettings.defaultOutboundDeviceRole;
-      const ack = await control.placeCall(brief.phoneNumber, { targetDeviceRole });
+      options?.rehearsal?.onDispatch();
+      const ack = await control.placeCall(brief.phoneNumber, {
+        targetDeviceRole,
+        ...(options?.rehearsal && { singleAttempt: true }),
+      });
       if (!ack.ok) {
         this.#pendingByErrandId.delete(errandId);
         this.#store.updateErrand(errandId, {
@@ -3797,6 +3813,7 @@ export class OutboundErrandOrchestrator {
         errandId,
         brief,
         commandId: ack.commandId,
+        ...(options?.rehearsal && ack.callId && { callId: ack.callId }),
       };
     } catch (error) {
       const code =
@@ -3867,7 +3884,7 @@ export class OutboundErrandOrchestrator {
       };
     }
 
-    if (activeErrand.checkStatusFirst) {
+    if (activeErrand.brief.rehearsal || activeErrand.checkStatusFirst) {
       return {
         delivered: false,
         status: "recorded",
@@ -4168,6 +4185,7 @@ export class OutboundErrandOrchestrator {
           const officialBusiness = persisted.brief?.officialBusiness ?? false;
           const briefBase: Omit<OutboundCallBrief, "renderedPrompt"> = {
             errandId: persisted.errandId,
+            ...(persisted.brief?.rehearsal && { rehearsal: true }),
             goal: persisted.goal,
             venueName: persisted.venueName,
             phoneNumber: persisted.normalizedPhone,
@@ -4305,7 +4323,9 @@ export class OutboundErrandOrchestrator {
         : undefined;
 
       const cleanLearnedMemory =
-        rawOutcome.learnedMemory && !this.#excludedFromMemory(active.originatingSessionId)
+        !active.brief.rehearsal &&
+        rawOutcome.learnedMemory &&
+        !this.#excludedFromMemory(active.originatingSessionId)
           ? await sanitizeMemoryForHindsightRetention(rawOutcome.learnedMemory, scrubOpts)
           : undefined;
 
@@ -4469,7 +4489,12 @@ export class OutboundErrandOrchestrator {
       // 2. Tracked `00 System/Now.md` upsert (deduplicated by errandId) or exact closure when resolved.
       let nowFollowupAppended = false;
       let nowFollowupSection: NowFollowupSection | undefined;
-      if (outcome.followupNeeded && outcome.followupSection && outcome.followupEntry) {
+      if (
+        !active.brief.rehearsal &&
+        outcome.followupNeeded &&
+        outcome.followupSection &&
+        outcome.followupEntry
+      ) {
         const written = await this.#upsertNowFollowupIdempotent(
           persistedErrand,
           attemptKey,

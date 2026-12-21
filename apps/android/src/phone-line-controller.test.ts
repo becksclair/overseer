@@ -53,7 +53,7 @@ function createMockPlugin(options: MockPluginOptions = {}) {
   const outcomes = {
     answer: { ok: true, callId: "call-1" } as NativePhoneLineCommandOutcome,
     endCall: { ok: true } as NativePhoneLineCommandOutcome,
-    placeCall: { ok: true } as NativePhoneLineCommandOutcome,
+    placeCall: { ok: true, callId: "companion-1" } as NativePhoneLineCommandOutcome,
     sendDtmf: { ok: true, dtmfDigitsSent: "123#" } as NativePhoneLineCommandOutcome,
     routeAudio: { ok: true } as NativePhoneLineCommandOutcome,
     ...options.outcomes,
@@ -326,6 +326,7 @@ describe("PhoneLineController inbound daemon commands", () => {
     expect(mock.callsFor("placeCall")).toEqual([[{ phoneNumber: PHONE_NUMBER }]]);
     expect(mock.postAckCalls.at(-1)).toEqual({
       commandId: "cmd-place",
+      callId: "companion-1",
       ok: true,
       timestamp: TIMESTAMP,
     });

@@ -46,6 +46,10 @@ import { latestSessionOwner } from "./ledger-projections.ts";
 import { Ledger, SessionAuthorizationError, type EventDraft } from "./ledger.ts";
 import type { CameraSettingsRecord } from "./camera-settings.ts";
 import { PhoneLinePassphraseStore, validatePhoneLinePassphrase } from "./phone-line-passphrase.ts";
+import {
+  restaurantRehearsalSchema,
+  type RestaurantRehearsalRequest,
+} from "./restaurant-rehearsal.ts";
 import { PhoneLineControlBridge, handlePhoneLineControlRoute } from "./phone-line-control.ts";
 import {
   placeOutboundPhoneErrandToolName,
@@ -387,6 +391,7 @@ export type SessionBootstrap = {
   provider: Provider;
   owner: SessionOwner;
   afterSequence: number;
+  nativeCall?: { deviceId: string; callId: string };
   sessionChannel?: SessionChannel;
   callerNumber?: string | null;
   callDirection?: PhoneCallDirection;
@@ -646,6 +651,7 @@ export type ControlServiceOptions = {
   connectorEvents?: ConnectorEventManager;
   /** Marks a session as a SkyPhone phone-call session for conditional plugins and controls. */
   isPhoneCallSession?: (sessionId: string) => boolean;
+  phoneControlsOnly?: (sessionId: string) => boolean;
   /** Returns the effective trust tier for a session (used to guard owner chat delivery). */
   sessionTrustTier?: (sessionId: string) => TrustTier;
   /** Whether a phone-call session's call is still active. */
@@ -811,6 +817,9 @@ export type ControlServiceOptions = {
   btw?: BtwEndpoint;
   /** Live SkyPhone call monitor, silent whisper-steer, and one-tap hangup endpoint. */
   phoneLineLive?: PhoneLineLiveEndpoint;
+  startRestaurantRehearsal?: (
+    input: RestaurantRehearsalRequest,
+  ) => Promise<{ status: string; errandId: string }>;
   createGeminiEphemeralToken?: (request: GeminiEphemeralTokenRequest) => Promise<unknown>;
   /** Accept Gemini sessions, tokens and control; off unless the daemon sets the Gemini flag. */
   geminiEnabled?: boolean;
@@ -4031,6 +4040,38 @@ export function createControlService(options: ControlServiceOptions = {}) {
           }
         }
       }
+      if (url.pathname === "/v1/phone-line/restaurant-rehearsal" && request.method === "POST") {
+        const peer = bunServer.requestIP(request)?.address;
+        if (
+          authenticated.kind !== "admin" ||
+          !["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(peer ?? "")
+        )
+          return errorResponse("forbidden", "Local admin access required", 403);
+        if (!options.startRestaurantRehearsal)
+          return errorResponse("unavailable", "Phone rehearsals unavailable", 503);
+        let input: RestaurantRehearsalRequest;
+        try {
+          input = restaurantRehearsalSchema.parse(
+            JSON.parse(await readBoundedRequestBody(request, 2048)),
+          );
+        } catch {
+          return errorResponse("invalid_request", "Invalid rehearsal request", 400);
+        }
+        if (
+          !isEligibleOwnerChatSession(input.sessionId) ||
+          !ledger.currentSessionConnection(input.sessionId)
+        )
+          return errorResponse("invalid_request", "Choose an existing private chat", 400);
+        try {
+          return privateJson(await options.startRestaurantRehearsal(input));
+        } catch (error) {
+          return errorResponse(
+            "unavailable",
+            error instanceof Error ? error.message : "Rehearsal unavailable",
+            409,
+          );
+        }
+      }
       if (url.pathname.startsWith("/v1/phone-line/")) {
         const handled = await handlePhoneLineControlRoute(request, url, phoneLineControl, {
           principal: authenticated,
@@ -5168,6 +5209,19 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 data.principal.kind === "device" ? data.principal.deviceId : undefined,
               );
               ledger.assertSessionNotQuarantined(init.sessionId);
+            }
+            if (
+              init.mode === "start" &&
+              init.provider === "openai" &&
+              init.sessionChannel === "phone_call" &&
+              init.callDirection === "inbound" &&
+              data.principal.kind === "device" &&
+              typeof value.nativePhoneCallId === "string"
+            ) {
+              init.nativeCall = {
+                deviceId: data.principal.deviceId,
+                callId: value.nativePhoneCallId,
+              };
             }
             const prepared = options.prepareSession
               ? await (mark("session-prepare-start"), options.prepareSession(init))
@@ -6547,7 +6601,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
           explicitBindings.some((binding) =>
             binding?.tools.some((tool) => names.includes(tool.name)),
           );
-        const isExternalPublic = initialPhoneContext.authState === "external_public";
+        const isExternalPublic =
+          initialPhoneContext.authState === "external_public" &&
+          !options.phoneControlsOnly?.(sessionId);
         const phoneCallAdapter =
           options.phoneCallControl ?? options.phoneLineControl?.forSession(sessionId);
         const configuredPhoneCall =

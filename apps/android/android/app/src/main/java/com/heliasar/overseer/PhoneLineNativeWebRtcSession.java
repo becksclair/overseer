@@ -1204,6 +1204,22 @@ final class PhoneLineNativeWebRtcSession {
 
     private record SessionAck(String sessionId, int connectionEpoch) {}
 
+    static JSONObject buildControlStart(String allocatedSessionId, String callId, String callerNumber, String callDirection)
+            throws JSONException {
+        JSONObject start = new JSONObject();
+        start.put("type", "start");
+        start.put("sessionId", allocatedSessionId);
+        start.put("provider", "openai");
+        start.put("owner", "android");
+        start.put("sessionChannel", "phone_call");
+        if (callerNumber != null && !callerNumber.isBlank()) {
+            start.put("callerNumber", callerNumber);
+        }
+        start.put("callDirection", callDirection);
+        start.put("nativePhoneCallId", callId);
+        return start;
+    }
+
     private SessionAck openControlSession(SecureCredentialPlugin.DeviceConfig config) throws Exception {
         if (closed.get()) return null;
         String allocatedSessionId = "phone-line-native-" + UUID.randomUUID();
@@ -1232,16 +1248,7 @@ final class PhoneLineNativeWebRtcSession {
                     return;
                 }
                 try {
-                    JSONObject start = new JSONObject();
-                    start.put("type", "start");
-                    start.put("sessionId", allocatedSessionId);
-                    start.put("provider", "openai");
-                    start.put("owner", "android");
-                    start.put("sessionChannel", "phone_call");
-                    if (callerNumber != null && !callerNumber.isBlank()) {
-                        start.put("callerNumber", callerNumber);
-                    }
-                    start.put("callDirection", callDirection);
+                    JSONObject start = buildControlStart(allocatedSessionId, callId, callerNumber, callDirection);
                     ws.send(start.toString());
                 } catch (JSONException err) {
                     errorRef.set("Failed building control start payload");

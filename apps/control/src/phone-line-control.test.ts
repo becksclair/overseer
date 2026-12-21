@@ -1456,3 +1456,31 @@ describe("PhoneLineControlBridge security & revocation hardening", () => {
     await freshStream.sse.cancel();
   });
 });
+
+test("single-attempt dialing never wakes and retries an unacknowledged companion", async () => {
+  const companion = "companion";
+  let wakes = 0;
+  const { bridge } = makeBridge({
+    authorizedDeviceId: undefined,
+    outboundCompanionDeviceId: companion,
+    commandTimeoutMs: 60,
+    wakeDevice: async () => {
+      wakes++;
+      return false;
+    },
+  });
+  const stream = await openStream(bridge, companion);
+  try {
+    await stream.sse.nextEvent();
+    const dial = bridge.placeCall(PHONE_NUMBER, {
+      singleAttempt: true,
+      targetDeviceRole: "outbound_companion",
+    });
+    expect(await readCommandEvent(stream.sse)).toMatchObject({ type: "place_call" });
+    await expect(dial).rejects.toMatchObject({ code: "command_timeout" });
+    expect(wakes).toBe(0);
+  } finally {
+    await stream.sse.cancel();
+    bridge.close();
+  }
+});
