@@ -7063,12 +7063,12 @@ describe("sending work back to the operator", () => {
       brainSubagents,
       apparition: pool,
     });
-    const canvas = () =>
+    const present = (mode: "overlay" | "canvas") =>
       authorize?.({
         plugin: "apparition",
         server: "apparition",
         tool: { name: "present", inputSchema: {} },
-        arguments: { mode: "canvas" },
+        arguments: { mode },
         permissionTier: "full_access",
         decision: "allow",
       });
@@ -7080,11 +7080,19 @@ describe("sending work back to the operator", () => {
         instruction,
       });
     try {
-      expect(await canvas()).toBeFalse();
+      expect(await present("canvas")).toBeFalse();
       await steer("Pon las tarjetas en la tele a pantalla completa");
-      expect(await canvas()).toBeTrue();
+      expect(await present("canvas")).toBeTrue();
       await steer("Mejor sobre el reloj");
-      expect(await canvas()).toBeFalse();
+      expect(await present("canvas")).toBeFalse();
+      await steer("Compártelas en la tele");
+      expect(await present("overlay")).toBeTrue();
+      expect(await present("overlay")).toBeFalse();
+      await steer("¿Qué ha pasado?");
+      expect(await present("overlay")).toBeFalse();
+      await steer("Show the cards over the movie");
+      expect(await present("overlay")).toBeTrue();
+      expect(await present("overlay")).toBeFalse();
     } finally {
       await close();
       await pool.close();

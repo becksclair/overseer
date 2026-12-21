@@ -3159,10 +3159,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             : { status: "unavailable" },
         responseInstructions:
           controlPrompts(sessionLocale(claimed.sessionId)).terminalResultResponseInstructions +
-          (openAi.scenes?.phoneReplyContext() ?? "") +
-          (openAi.scenes?.context()
-            ? " For a screen presentation only report the send or the failure. There is no TV visibility or playback evidence in this call. Never say the caller can see the result."
-            : ""),
+          (openAi.owner === "android"
+            ? (openAi.scenes?.phoneReplyContext(claimed.taskId) ?? "")
+            : openAi.scenes?.context()
+              ? " For a screen presentation only report the send or the failure. There is no TV visibility or playback evidence in this call. Never say the caller can see the result."
+              : ""),
       });
       if (offered === undefined) {
         contextLedger?.delivered(claimed.sessionId, claimed.taskId, event.type);

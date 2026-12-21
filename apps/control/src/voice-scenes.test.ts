@@ -62,7 +62,9 @@ const movedLayout: ApparitionLayout = {
 
 async function showScene(host: VoiceScenes) {
   const controller = new AbortController();
-  const show = host.control({ id, revision, command: "show" }, allow, controller.signal);
+  const show = host.control({ id, revision, command: "show" }, allow, controller.signal, {
+    taskId: "draw-task",
+  });
   try {
     await Bun.sleep(0);
     await host.receive({ type: "layout", layout }, allow);
@@ -572,12 +574,13 @@ test("the caller can name an underlying map before the first draw, only for this
   const receipt = await showScene(host);
   expect(receipt).toContain("Android overlay");
   expect(receipt).toContain("underlying map");
-  expect(host.phoneReplyContext()).toContain("underlying map");
+  expect(host.phoneReplyContext("draw-task")).toContain("underlying map");
+  expect(host.phoneReplyContext("weather-task")).toBe("");
   host.routePhone("Elige la de la izquierda");
   expect(host.context()).toContain("caller mentioned");
   await host.receive({ type: "open", generation: 2 }, allow);
   expect(host.context()).not.toContain("caller mentioned");
-  expect(host.phoneReplyContext()).not.toContain("underlying map");
+  expect(host.phoneReplyContext("draw-task")).toBe("");
   host.routePhone("Put the cards over Google Maps");
   expect(host.context()).toContain("caller mentioned");
   host.routePhone("Actually put a map inside the cards");
@@ -594,21 +597,22 @@ test("the caller can name an underlying map before the first draw, only for this
   }
 });
 
+const present = (authorize: ReturnType<typeof authorizeSceneTools>, target = "fixture-tv") =>
+  authorize({
+    plugin: "apparition",
+    server: "apparition",
+    tool: { name: "present", inputSchema: {} },
+    arguments: { id, revision, target, mode: "overlay" },
+    permissionTier: "full_access",
+    decision: "allow",
+  });
+
 test("one TV delivery per caller request across concurrent or rebound subagents", async () => {
   const { host } = setup();
   await host.receive({ type: "open", generation: 1 }, allow);
   await showScene(host);
   let text = "Pon las tres tarjetas sobre el reloj de la tele";
-  const bind = () => authorizeSceneTools(allow, () => text, host);
-  const present = (authorize: ReturnType<typeof bind>, target = "fixture-tv") =>
-    authorize({
-      plugin: "apparition",
-      server: "apparition",
-      tool: { name: "present", inputSchema: {} },
-      arguments: { id, revision, target, mode: "overlay" },
-      permissionTier: "full_access",
-      decision: "allow",
-    });
+  const bind = () => authorizeSceneTools(allow, () => text, host, undefined, "share-task");
   const speak = (line: string) => {
     text = line;
     host.speechStarted();
@@ -626,8 +630,10 @@ test("one TV delivery per caller request across concurrent or rebound subagents"
     false,
     false,
   ]);
-  expect(host.phoneReplyContext()).toContain("does not detach");
+  expect(host.phoneReplyContext("share-task")).toContain("does not detach");
+  expect(host.phoneReplyContext("other-task")).toBe("");
   speak("Vuelve a intentarlo");
+  expect(host.phoneReplyContext("share-task")).toBe("");
   expect(await present(bind(), "other-tv")).toBeFalse();
   expect(await present(bind())).toBeTrue();
   for (const other of [
@@ -639,6 +645,21 @@ test("one TV delivery per caller request across concurrent or rebound subagents"
     "No vuelvas a intentarlo",
     "¿Lo has vuelto a intentar?",
     "No lo pongas en la tele",
+    "No quiero las tarjetas en la tele",
+    "Kate, no las pongas en la tele",
+    "Quiero saber qué hay en la tele",
+    "Pon la radio",
+    "Pon una película",
+    "Pon una película en la tele",
+    "Pon la radio en la tele",
+    "Muéstrame información sobre la película",
+    "Quiero las tarjetas sobre la película en el móvil",
+    "Show me information about the TV",
+    "Show cards on my phone over the movie",
+    "Quiero ver una película en la tele",
+    "Show me movies on my phone",
+    "Show me the radio schedule",
+    "No las compartas sobre la película",
   ]) {
     speak(other);
     expect(await present(bind()), other).toBeFalse();
@@ -683,4 +704,40 @@ test("one TV delivery per caller request across concurrent or rebound subagents"
   speak("Vuelve a intentarlo en la tele");
   expect(await present(pending)).toBeTrue();
   expect(await present(pending)).toBeFalse();
+});
+
+test.each([
+  "Compártelas en la tele",
+  "Kate, pon estas mismas tres tarjetas sobre el reloj de la tele y deja el móvil de mando",
+  "Kate, vuelve a intentarlo en la tele del salón",
+  "Ponlo sobre la película",
+  "Quiero las tarjetas en la tele",
+  "Ponlas sobre la película",
+  "Compártelas encima de la radio",
+  "Show the cards over the movie",
+  "Put them over the radio",
+  "Share the cards over movies",
+  "¿Puedes compartirlas en la tele?",
+  "Put them on the TV over the movie",
+  "Pon las tarjetas en la tele y déjalas también en el móvil",
+  "Show them on TV but keep them on my phone",
+  "I want those cards on the living-room TV",
+])("explicit screen shares get one attempt on Android and a later steer: %s", async (text) => {
+  const { host } = setup();
+  await host.receive({ type: "open", generation: 1 }, allow);
+  let steer = 0;
+  const desktop = authorizeSceneTools(
+    allow,
+    () => text,
+    undefined,
+    () => steer,
+  );
+  expect(await present(desktop)).toBeTrue();
+  host.routePhone(text);
+  const android = authorizeSceneTools(allow, () => text, host);
+  expect(await present(android)).toBeTrue();
+  expect(await present(android)).toBeFalse();
+  steer++;
+  expect(await present(desktop)).toBeTrue();
+  expect(await present(desktop)).toBeFalse();
 });

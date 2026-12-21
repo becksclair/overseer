@@ -136,19 +136,40 @@ function allowsVoicePresentation(instruction: string, mode: unknown) {
 function presentationRequest(text: string) {
   const request = words(text)
     .replace(
-      /^(?:(?:a ver|si|vale|ok|ahora|please|por favor|yes|now|puedes|podrias|can you|could you) )+/,
+      /^(?:(?:kate|a ver|si|vale|ok|ahora|please|por favor|yes|now|puedes|podrias|can you|could you) )+/,
       "",
     )
     .replace(/ (?:now|ahora|please|por favor)$/, "");
   const retry =
     /^(?:retry|try (?:it )?again|vuelve a (?:intentarlo|probar)|intentalo (?:otra vez|de nuevo)|reintenta(?:lo)?)$/;
   if (retry.test(request)) return "retry";
-  const destination = /\b(?:tele|televisor|television|tv|reloj|clock)\b/.exec(request);
+  const screen = /\b(?:tele|televisor|television|tv|reloj|clock)\b/.exec(request);
+  const destination =
+    screen ??
+    /\b(?:sobre|encima de|over|on top of) (?:la |el |the )?(?:pelis?|peliculas?|movies?|films?|radio)\b/.exec(
+      request,
+    );
   if (!destination) return;
   const before = request.slice(0, destination.index).trim();
-  if (/\b(?:no|not|never|don t|nunca|sin|without)\b/.test(before)) return;
+  if (
+    /\b(?:no|not|never|don t|nunca|sin|without|about|informacion|information)\b/.test(before) ||
+    /\b(?:en|on) (?:el |mi |the |my )?(?:movil|telefono|phone)\b/.test(screen ? before : request) ||
+    /^(?:pon|put|show) (?:una? |la |the |a )?(?:peli|pelicula|movie|film|radio)\b/.test(before)
+  )
+    return;
+  if (
+    !screen &&
+    !/\b(?:\w+l[ao]s?|tarjetas?|opciones|panel|cards?|choices|them|these|those|it)\b/.test(before)
+  )
+    return;
+  if (
+    /^(?:quiero|quisiera|i want|i d like) (?:las? |estas? |esas? |the |those |these |my )?(?:tres |three )?(?:tarjetas?|opciones|panel|cards?|choices|them|these|those)\b/.test(
+      before,
+    )
+  )
+    return "share";
   const verb =
-    /^(?:pon(?:las?|los?)?|poner(?:las?|los?)?|muestra(?:las?|los?)?|ensena(?:las?|los?)?|comparte|manda(?:las?|los?)?|envia(?:las?|los?)?|vuelve a (?:poner|mostrar|enviar)(?:las?|los?)?|try (?:putting|showing|sending)|show|put|display|share|send)\b/;
+    /^(?:pon(?:las?|los?)?|poner(?:las?|los?)?|muestra(?:las?|los?)?|ensena(?:las?|los?)?|compart(?:e|ir)(?:las?|los?)?|manda(?:las?|los?)?|envia(?:las?|los?)?|vuelve a (?:poner|mostrar|enviar)(?:las?|los?)?|try (?:putting|showing|sending)|show|put|display|share|send)\b/;
   if (verb.test(before) || retry.test(before.replace(/ (?:en|on) (?:la|el|the)(?: .+)?$/, "")))
     return "share";
 }
@@ -156,6 +177,7 @@ function presentationRequest(text: string) {
 type PresentationGrant = {
   used: boolean;
   attemptedTarget?: string;
+  replyTaskId?: string;
   retryTarget?: string;
 };
 
@@ -164,6 +186,7 @@ export function authorizeSceneTools(
   instruction: () => string | undefined,
   phone?: VoiceScenes,
   steer = () => 0,
+  taskId?: string,
 ): PortableMcpCallAuthorization {
   let turn = steer();
   let grant = phone?.presentation;
@@ -189,6 +212,7 @@ export function authorizeSceneTools(
         attempted = true;
         if (ticket) {
           ticket.used = true;
+          ticket.replyTaskId = taskId;
           if (typeof args.target === "string") ticket.attemptedTarget = args.target;
         }
         return true;
@@ -375,7 +399,7 @@ export class VoiceScenes {
         { command, id: saved.id, revision: saved.revision },
         this.current,
         undefined,
-        true,
+        { restore: true },
       ).catch(() => "Could not restore the phone view. Do not retry.");
     }
     if (
@@ -393,14 +417,13 @@ export class VoiceScenes {
       : "";
   }
 
-  phoneReplyContext() {
-    if (!this.phoneActive()) return "";
+  phoneReplyContext(taskId: string) {
+    if (!this.phoneActive() || this.grant.replyTaskId !== taskId) return "";
+    if (this.grant.attemptedTarget)
+      return " Report only the TV send or rejection and the confirmed phone selection. A TV presentation does not detach the phone controller. There is no evidence of TV visibility or playback. Do not offer fullscreen, playback changes or other workarounds. Wait for an explicit new request.";
     return (
       " Use only the exact card names reported by the phone. A phone draw does not verify the app underneath or whether the panel is visible. Do not invent actions, addresses or distances. " +
-      this.mapContext() +
-      (this.grant.attemptedTarget
-        ? "Report only the TV send or rejection and the confirmed phone selection. A TV presentation does not detach the phone controller. Do not offer fullscreen, playback changes or other workarounds. Wait for an explicit new request."
-        : "")
+      this.mapContext()
     );
   }
 
@@ -443,9 +466,10 @@ export class VoiceScenes {
     args: { id: string; revision: number; command: "show" | "move" | "leave" },
     valid: () => boolean,
     signal?: AbortSignal,
-    restore = false,
+    { restore, taskId }: { restore?: boolean; taskId?: string } = {},
   ) {
     if (!valid() || !this.current() || this.drawing || this.command) return "Host unavailable";
+    if (taskId && !this.grant.attemptedTarget) this.grant.replyTaskId = taskId;
     const invocation = this.surfaceSignal;
     const redraw = restore && !!this.scene;
     if (args.command === "show" && !redraw) {

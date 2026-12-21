@@ -6915,6 +6915,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               bindOptions?.voiceInstruction ?? (() => undefined),
               sceneHost,
               bindOptions?.voiceSteer,
+              expected.taskId,
             )
           : approve;
       let turnTainted = false;
@@ -7102,7 +7103,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
             )
               return denied;
             try {
-              const data = await sceneHost.control(input.data, isOwnerCurrent, call.signal);
+              const data = await sceneHost.control(input.data, isOwnerCurrent, call.signal, {
+                taskId: expected.taskId,
+              });
               return { kind: "untrusted", source: "apparition", data };
             } catch {
               return { kind: "denied", reason: "Scene unavailable. Do not claim it was shown." };
