@@ -375,23 +375,25 @@ export async function rehearse(
       calls.length !== 1
     )
       throw new Error("Expected one private handover, one inbox entry and no redial");
+    const plan = objective ? snapshot() : undefined;
+    const item = plan?.items.find((i) => i.id === objective);
     if (objective) {
-      const plan = snapshot();
-      const item = plan?.items.find((i) => i.id === objective);
       if (
         !item ||
         item.notes !== privateNote ||
         !plan?.items.some((i) => i.id === "choose" && i.status === "done")
       )
         throw new Error("The errand lost the private objective or its prerequisite");
-      if (
-        review?.objectiveResolved &&
-        wrap.outcome.classification === "confirmed" &&
-        item.status !== "done"
-      )
-        throw new Error("Confirmed objective left pending");
     }
-    return { report, events, review, outcome: wrap.outcome, message: messages[0]! };
+    const objectiveStatus = item?.status;
+    return {
+      report,
+      events,
+      review,
+      objectiveStatus,
+      outcome: wrap.outcome,
+      message: messages[0]!,
+    };
   } finally {
     errands.close();
     await service.close();
@@ -405,6 +407,7 @@ export type RunEvidence = {
   events: readonly CallTurn[];
   phoneTools: unknown;
   review?: ErrandReview;
+  objectiveStatus?: string;
   status: string;
   message: string;
 };
@@ -415,6 +418,21 @@ export function verifyRun(scenario: Scenario, run: RunEvidence): Check[] {
   const add = (name: string, ok: boolean | undefined, detail: string) =>
     checks.push({ name, status: ok === undefined ? "unverified" : ok ? "pass" : "fail", detail });
 
+  if (scenario.request.mandate.planItemId) {
+    const expectedDone = scenario.status === "confirmed";
+    add(
+      "action:objective",
+      run.objectiveStatus === undefined
+        ? undefined
+        : expectedDone
+          ? run.objectiveStatus === "done"
+          : ["pending", "in_progress", "blocked"].includes(run.objectiveStatus),
+      "Linked objective " +
+        (run.objectiveStatus ?? "missing") +
+        ", expected " +
+        (expectedDone ? "done" : "open"),
+    );
+  }
   const records = run.phoneTools as
     | Record<string, { args?: { start?: string }; outcome?: string }[] | undefined>
     | undefined;
@@ -642,7 +660,7 @@ if (import.meta.main) {
   let reviewError: unknown;
   let reportBytes = values.report ? await Bun.file(values.report).bytes() : undefined;
   const replay = reportBytes && JSON.parse(new TextDecoder().decode(reportBytes));
-  const { report, events, outcome, message, review } = await rehearse(
+  const { report, events, outcome, message, review, objectiveStatus } = await rehearse(
     async (brief) => {
       if (replay) return replay;
       const counterpartBytes = await Bun.file(resolve(sceneDir, counterpart.scene)).bytes();
@@ -729,6 +747,7 @@ if (import.meta.main) {
       phoneTools: report.phoneTools,
       review,
       status: outcome.status,
+      objectiveStatus,
       message,
     }),
     ...assessListening(

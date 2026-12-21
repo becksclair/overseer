@@ -278,6 +278,7 @@ const run = (name: ScenarioName, extra: object = {}) => {
     phoneTools: name === "book" ? booked : phoneTools,
     review: { verdict: scenario.verdict, evidence: 2 },
     status: scenario.status,
+    objectiveStatus: "done",
     message: scenario.request.venueName + " — resultado",
     ...extra,
   });
@@ -484,7 +485,7 @@ async function savedCall(folder: string, name: ScenarioName, events: object[], t
       audioSha256: sha256(audio),
     }),
   );
-  const review: ErrandReview = { verdict, evidence: 2 };
+  const review: ErrandReview = { verdict, evidence: 2, objectiveResolved: true };
   const { message } = await rehearse(
     async () => JSON.parse(report),
     request,
@@ -622,4 +623,26 @@ test("the blind listener can reject a fully accurate call", () => {
   expect(
     assess("price", { ...form, overall: { ...form.overall, verdict: "unverified" } }),
   ).toContainEqual(expect.objectContaining({ name: "listener:overall", status: "unverified" }));
+});
+
+test("an identical price handoff cannot mask an unresolved linked objective", async () => {
+  for (const objectiveResolved of [false, true]) {
+    const result = await rehearse(
+      async () => reportOf(priceCall),
+      scenarios.price.request,
+      async ({ prices }) => ({
+        verdict: "answered",
+        evidence: 2,
+        price: prices?.[0],
+        priceBasis: "each",
+        objectiveResolved,
+      }),
+      new Date(startedAt),
+    );
+    expect(result.outcome.status).toBe("confirmed");
+    expect(result.message).toContain("44");
+    expect(
+      failures(run("price", { objectiveStatus: result.objectiveStatus, review: result.review })),
+    ).toEqual(objectiveResolved ? [] : ["action:objective"]);
+  }
 });
