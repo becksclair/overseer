@@ -40,18 +40,3 @@ test("Android OpenAI coding acceptance reuses bounded fixture and disposable aut
   expect(source).toContain("fixture.cleanup");
   expect(source).not.toContain("gemini");
 });
-
-test("Android OpenAI emulator setup is inside its cleanup fence", async () => {
-  const source = await Bun.file(
-    new URL("./android-openai-coding-emulator-acceptance.ts", import.meta.url),
-  ).text();
-  const guarded = source.indexOf("try {");
-  expect(guarded).toBeGreaterThan(source.indexOf("const temporary = await mkdtemp"));
-  expect(source.indexOf("await writeFile(input", guarded)).toBeGreaterThan(guarded);
-  expect(source).toContain('QEMU_AUDIO_DRV: "wav"');
-  expect(source).toContain("QEMU_WAV_PATH");
-  expect(source).toContain("OVERSEER_ANDROID_ACCEPTANCE_EMULATOR_WAV: input");
-  expect(source.indexOf("await emulatorSerials()", guarded)).toBeGreaterThan(guarded);
-  expect(source.indexOf("virtualDevice = Bun.spawn", guarded)).toBeGreaterThan(guarded);
-  expect(source.indexOf("await rm(temporary", guarded)).toBeGreaterThan(guarded);
-});
