@@ -1,5 +1,5 @@
 [tools]
-bun = "1.4.5"
+bun = "1.5.0"
 java = "21.0.13.1"
 
 [tasks.bootstrap]
@@ -32,7 +32,7 @@ mise run env:verify
 description = "Validate pinned tools and required project-local dependencies"
 run = '''
 set -eu
-test "$(bun --version)" = "1.4.5" || { echo "Bun 1.4.5 is required" >&2; exit 1; }
+test "$(bun --version)" = "1.5.0" || { echo "Bun 1.5.0 is required" >&2; exit 1; }
 java -version 2>&1 | grep -q 'version "21\.' || { echo "Java 21 is required" >&2; exit 1; }
 test -d node_modules || { echo "missing project dependencies: run mise run bootstrap" >&2; exit 1; }
 test -x apps/desktop/node_modules/.bin/electron || { echo "missing Electron dependency: run mise run bootstrap" >&2; exit 1; }

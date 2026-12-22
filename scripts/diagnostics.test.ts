@@ -407,5 +407,5 @@ test("the reader picks calls by number, session or file, and says what is missin
   expect(await read(["--session", "a"], root)).not.toContain("Call b");
   expect(await read(["--file", join(root, name), "--all"])).toContain("x".repeat(900));
   expect(await read(["--session", "none"], root)).toContain("No matching call.");
-  expect(read(["--last", "0"], root)).rejects.toThrow("whole number");
+  await expect(read(["--last", "0"], root)).rejects.toThrow("whole number");
 });

@@ -59,7 +59,7 @@
     "spike:android-gemini-emulator": "OVERSEER_ENABLE_GEMINI=1 bun run scripts/android-gemini-emulator-voice-acceptance.ts"
   },
   "devDependencies": {
-    "@types/bun": "1.4.4",
+    "@types/bun": "1.5.0",
     "@types/react": "19.3.0",
     "@types/react-dom": "19.3.0",
     "oxfmt": "0.79.0",
@@ -67,5 +67,5 @@
     "playwright-core": "1.65.1",
     "typescript": "7.0.2"
   },
-  "packageManager": "bun@1.4.5"
+  "packageManager": "bun@1.5.0"
 }

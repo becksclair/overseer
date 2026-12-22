@@ -117,18 +117,33 @@ async function writeIcon(appRoot: string): Promise<void> {
   await rm(iconset, { recursive: true, force: true });
 }
 
+/**
+ * How overseerd is compiled: ahead of time to machine code, so it starts without parsing or warming
+ * up. Loading code from disk stays on for the `sharp` that Sky CUA installs (see image-fit.ts).
+ */
+export const DAEMON_COMPILE_FLAGS = [
+  "--compile",
+  "--aot",
+  "--aot-allow-code-from-disk",
+  "--env=disable",
+  "--no-compile-autoload-dotenv",
+  "--no-compile-autoload-bunfig",
+];
+
 /** Compile overseerd and copy its shipped assets into an app bundle's Contents directory. */
 export async function buildBundledDaemon(contents: string, desktopEval = false): Promise<string> {
+  // Bun versions without ahead-of-time compilation ignore its flags and build something else.
+  const { packageManager } = await Bun.file(join(projectRoot, "package.json")).json();
+  if (packageManager !== `bun@${Bun.version}`)
+    throw new Error(`Build with the pinned ${packageManager}, not ${Bun.version}`);
+
   const executable = join(contents, "Helpers/overseerd");
   await mkdir(dirname(executable), { recursive: true });
   await runAsync([
     process.execPath,
     "--no-env-file",
     "build",
-    "--compile",
-    "--env=disable",
-    "--no-compile-autoload-dotenv",
-    "--no-compile-autoload-bunfig",
+    ...DAEMON_COMPILE_FLAGS,
     ...(desktopEval ? ["--feature", "DESKTOP_COMPARISON"] : []),
     "--root",
     ".",

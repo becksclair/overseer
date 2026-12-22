@@ -418,7 +418,7 @@ describe("quietPrep static fallback", () => {
       discard: async () => {},
       probe: async () => {},
     };
-    expect(
+    await expect(
       run(broken, { brain: scripted({ accepted: "completed" }).brain, claims }),
     ).rejects.toThrow("spawn failed");
     await Bun.sleep(0);

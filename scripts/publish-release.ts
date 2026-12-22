@@ -100,6 +100,11 @@ cleanup() {
 trap cleanup EXIT
 git -C "$repo" worktree add --detach "$wt" "$commit" >&2
 mkdir -p "$out"
+# The tag's pinned Bun compiles the daemon, whichever one this host's login shell finds first.
+bun_version="$(sed -n 's/.*"packageManager": "bun@\\([^"]*\\)".*/\\1/p' "$wt/package.json")"
+mise install "bun@$bun_version" >&2
+PATH="$(mise where "bun@$bun_version")/bin:$PATH"
+export PATH
 (cd "$wt" && bun install --frozen-lockfile >&2 && OVERSEER_UPDATES_ORIGIN="$base_url" OVERSEER_LINUX_SIGNING_PUBLIC_KEY="$linux_signing_public_key" bun run release:linux --publishable --output "$out" >&2)
 printf '${REMOTE_LINUX_OUT_PREFIX}%s\\n' "$out"
 `;

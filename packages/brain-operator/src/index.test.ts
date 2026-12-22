@@ -1087,7 +1087,7 @@ describe("brain operator", () => {
   test("bind resumes only this manager's own targets", async () => {
     const transcripts = memoryTranscripts();
     const { manager } = await setup({ transcripts: transcripts.store });
-    expect(
+    await expect(
       manager.bind({ projectId: "t3-project", threadId: "voice-1/1", model: MODEL }),
     ).rejects.toThrow("not active");
   });
@@ -1123,7 +1123,7 @@ describe("brain operator", () => {
       status: "unavailable",
       reason: "credential-missing",
     });
-    expect(manager.probe()).rejects.toThrow("credential-missing");
+    await expect(manager.probe()).rejects.toThrow("credential-missing");
     expect(fixture.requests).toHaveLength(0);
 
     const credential = {
@@ -1243,11 +1243,11 @@ describe("brain operator", () => {
   test("bind finds live threads only", async () => {
     const { manager, operator } = await setup();
     expect(await manager.bind(operator.target)).toBe(operator);
-    expect(manager.create("voice-1", 1, MODEL, "full-access")).resolves.toBe(operator);
-    expect(manager.bind({ ...operator.target, threadId: "voice-1/9" })).rejects.toThrow(
+    await expect(manager.create("voice-1", 1, MODEL, "full-access")).resolves.toBe(operator);
+    await expect(manager.bind({ ...operator.target, threadId: "voice-1/9" })).rejects.toThrow(
       "not active",
     );
-    expect(
+    await expect(
       manager.create("voice-2", 1, { ...MODEL, instanceId: "codex" }, "full-access"),
     ).rejects.toThrow("cannot run codex models");
   });
@@ -1404,7 +1404,7 @@ describe("brain operator", () => {
       kind: "verified-absent",
       target: operator.target,
     });
-    expect(manager.bind(operator.target)).rejects.toThrow("not active");
+    await expect(manager.bind(operator.target)).rejects.toThrow("not active");
   });
 
   test("discard ignores an operator this manager did not create", async () => {
@@ -1467,7 +1467,7 @@ describe("brain operator", () => {
     expect(
       await operator.dispatch({ kind: "prompt", text: "late", commandId: "c9" }),
     ).toMatchObject({ kind: "rejected", reason: "brain thread is closed" });
-    expect(manager.bind(operator.target)).rejects.toThrow("not active");
+    await expect(manager.bind(operator.target)).rejects.toThrow("not active");
   });
 
   test("settling waits for queued work and leaves the thread usable", async () => {
@@ -1588,7 +1588,7 @@ describe("brain operator", () => {
         kind: "rejected",
         unavailable: "credential-invalid",
       });
-      expect(manager.probe()).rejects.toThrow("credential-invalid");
+      await expect(manager.probe()).rejects.toThrow("credential-invalid");
       expect(fixture.requests).toHaveLength(0);
     },
   );
@@ -1676,7 +1676,7 @@ describe("brain operator", () => {
     await manager.close();
     const tail = await untilTerminal(events);
     expect(tail.at(-1)?.kind).toBe("cancelled");
-    expect(manager.create("voice-3", 1, MODEL, "full-access")).rejects.toThrow("closed");
+    await expect(manager.create("voice-3", 1, MODEL, "full-access")).rejects.toThrow("closed");
   });
 
   test("the catalog lists codex models with provider-catalog reasoning efforts", async () => {
@@ -2418,9 +2418,11 @@ describe("ephemeral children", () => {
   test("a child has its own prompt and no tools, and is never bound, resumed or reused", async () => {
     const { fixture, manager } = await setup();
     const child = await manager.createEphemeral("c-1", MODEL, CHILD_PROMPT);
-    expect(manager.createEphemeral("c-1", MODEL, CHILD_PROMPT)).rejects.toThrow("already exists");
-    expect(manager.createEphemeral("a/b", MODEL, CHILD_PROMPT)).rejects.toThrow("Invalid");
-    expect(manager.bind(child.target)).rejects.toThrow("not bindable");
+    await expect(manager.createEphemeral("c-1", MODEL, CHILD_PROMPT)).rejects.toThrow(
+      "already exists",
+    );
+    await expect(manager.createEphemeral("a/b", MODEL, CHILD_PROMPT)).rejects.toThrow("Invalid");
+    await expect(manager.bind(child.target)).rejects.toThrow("not bindable");
 
     // Tools are refused before admission, even an empty binding, and nothing is sent.
     const withTools = await child.dispatch(
@@ -2469,7 +2471,7 @@ describe("ephemeral children", () => {
       allowTools: true,
     });
     expect(analysis.durableReceipts).toBe(false);
-    expect(manager.bind(analysis.target)).rejects.toThrow("not bindable");
+    await expect(manager.bind(analysis.target)).rejects.toThrow("not bindable");
 
     const invoked: Array<{ name: string; args: unknown }> = [];
     const analysisEvents = await subscribe(analysis);
@@ -2530,7 +2532,7 @@ describe("ephemeral children", () => {
     expect((await untilTerminal(events)).at(-1)?.kind).toBe("cancelled");
     // The setup's foreground thread and the child.
     expect(cleaned).toHaveLength(2);
-    expect(manager.createEphemeral("c-new", MODEL, CHILD_PROMPT)).rejects.toThrow("closed");
+    await expect(manager.createEphemeral("c-new", MODEL, CHILD_PROMPT)).rejects.toThrow("closed");
   });
 
   test("the foreground and a child refresh an expiring credential once, through one store", async () => {

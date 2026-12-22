@@ -407,7 +407,7 @@ description = "Backup quotes"
     const root = mkdtempSync(join(tmpdir(), "overseer-subagents-"));
     try {
       const path = join(root, "subagents.toml");
-      expect(
+      await expect(
         subagentsConfigFromEnvironment({ OVERSEER_SUBAGENTS_CONFIG: path }, read),
       ).rejects.toThrow("cannot be read");
       await Bun.write(path, valid);
