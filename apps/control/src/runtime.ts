@@ -1632,6 +1632,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   };
   const androidCallIntents = new Map<string, AndroidCallIntent>();
   type OpenAiCreation = {
+    localityRequest?: ReturnType<typeof requestLocality>;
     surroundings?: CallSurroundings;
     desktopAttemptId?: string;
     providerSessionId?: string;
@@ -6217,10 +6218,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           return;
         const voice = openAiConnections.get(sessionId);
         const active = voice?.voiceCallId === intent.voiceCallId ? voice : undefined;
+        const creation = creatingOpenAiCalls.get(sessionId);
         if (enabled) {
           if (!intent.locationDisabled) return;
           intent.locationDisabled = false;
           const lookup = (intent.localityRequest = requestLocality(sessionId, connectionEpoch));
+          // A provider handshake may still be awaiting its answer with the revoked lookup.
+          if (creation?.owner.voiceCallId === intent.voiceCallId) creation.localityRequest = lookup;
           if (active?.surroundings)
             void enrichLocalityAndWeather(sessionId, active, active.surroundings, lookup).catch(
               (error: unknown) => options.onError?.(error),
@@ -6232,7 +6236,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           intent.localityRequest.revoked = true;
           intent.localityRequest.ready = { motion: intent.localityRequest.ready?.motion };
         }
-        const creation = creatingOpenAiCalls.get(sessionId);
         for (const facts of [active?.surroundings, creation?.surroundings]) {
           if (!facts) continue;
           if (facts.location) weatherByLocality.delete(weatherKey(facts.location));
@@ -7472,8 +7475,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 ) {
                   applyCallMotionUpdate(sessionId, connection, intent.pendingMotion.motion);
                 }
-                if (lookup) {
-                  void enrichCall(sessionId, connection, surroundings, lookup).catch(
+                const latestLookup = creation.localityRequest ?? lookup;
+                if (latestLookup) {
+                  void enrichCall(sessionId, connection, surroundings, latestLookup).catch(
                     (error: unknown) => options.onError?.(error),
                   );
                 }
@@ -8269,8 +8273,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 ) {
                   applyCallMotionUpdate(sessionId, connection, intent.pendingMotion.motion);
                 }
-                if (lookup) {
-                  void enrichCall(sessionId, connection, surroundings, lookup).catch(
+                const latestLookup = creation.localityRequest ?? lookup;
+                if (latestLookup) {
+                  void enrichCall(sessionId, connection, surroundings, latestLookup).catch(
                     (error: unknown) => options.onError?.(error),
                   );
                 }

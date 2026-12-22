@@ -1919,6 +1919,39 @@ describe("local context at call startup", () => {
     }
   });
 
+  test("re-enabling location during call setup delivers the fresh locality", async () => {
+    const fixture = await localCallFixture({ fetchLocalWeather: async () => undefined });
+    const release = Promise.withResolvers<void>();
+    const create = fixture.gateway.createCall.bind(fixture.gateway);
+    fixture.gateway.createCall = async (input) => {
+      const result = await create(input);
+      await release.promise;
+      return result;
+    };
+    try {
+      const call = await fixture.begin();
+      await call.sharing(false);
+      await call.located();
+      const pending = call.signal("POST");
+      await until(() => fixture.gateway.created.length === 1);
+      await call.sharing(true);
+      await call.replyToRefresh({
+        status: "local_context",
+        locality: "New Borough",
+        observedAt: new Date().toISOString(),
+      });
+      release.resolve();
+      expect((await pending).ok).toBeTrue();
+      await until(() =>
+        fixture.gateway.backgrounds.some((item) => item.brief.includes("New Borough")),
+      );
+      expect(JSON.stringify(fixture.gateway.backgrounds)).not.toContain("Test Borough");
+    } finally {
+      release.resolve();
+      await fixture.close();
+    }
+  });
+
   test("revoking call location removes locality from later tasks and ignores late weather", async () => {
     const weather = Promise.withResolvers<WeatherObservation>();
     const fixture = await localCallFixture({ fetchLocalWeather: () => weather.promise });
