@@ -8,11 +8,18 @@ test("a notify wakes every waiter on its key at once and leaves nothing register
   const other = waiters.wait("b", { timeoutMs: 60_000 });
   expect(waiters.size()).toBe(3);
 
-  const started = performance.now();
+  // Both are woken inside the call, so no timer or poll stands between a decision and its reader.
   waiters.notify("a");
-  expect(await Promise.all([first, second])).toEqual(["notified", "notified"]);
-  expect(performance.now() - started).toBeLessThan(5_000);
   expect(waiters.size()).toBe(1);
+  const order: string[] = [];
+  const nextTimer = new Promise<void>((resolve) => setTimeout(resolve, 0)).then(() => {
+    order.push("timer");
+  });
+  const woken = Promise.all([first, second]).then((outcomes) => {
+    order.push(...outcomes);
+  });
+  await Promise.all([nextTimer, woken]);
+  expect(order).toEqual(["notified", "notified", "timer"]);
 
   // A notify with nobody waiting is not remembered for a later wait.
   waiters.notify("missing");

@@ -101,21 +101,20 @@ export function createCodeModeSandbox(options: CodeModeSandboxOptions = {}): Cod
   /** Includes the workers of finished runs, which exit a moment after their result. */
   let activeWorkers = 0;
   const waiting = new Set<() => void>();
+  const closing = new AbortController();
 
-  /** Whether a worker slot is free, now or once a finished run's worker has exited. */
-  async function slotFreed(deadline: number, signal?: AbortSignal) {
-    if (activeWorkers < maxWorkers) return true;
+  /** Resolves when a worker exits, the wait runs out, or the run is stopped. */
+  async function workerExit(deadline: number, stop: AbortSignal) {
+    if (activeWorkers < maxWorkers || stop.aborted) return;
     const { promise, resolve } = Promise.withResolvers<void>();
     const wake = () => resolve();
     const timer = setTimeout(wake, Math.max(0, deadline - performance.now()));
     waiting.add(wake);
-    signal?.addEventListener("abort", wake, { once: true });
-    if (signal?.aborted) wake();
+    stop.addEventListener("abort", wake, { once: true });
     await promise;
     clearTimeout(timer);
     waiting.delete(wake);
-    signal?.removeEventListener("abort", wake);
-    return activeWorkers < maxWorkers;
+    stop.removeEventListener("abort", wake);
   }
 
   const sandbox = new CodemodeSandbox({
@@ -145,6 +144,8 @@ export function createCodeModeSandbox(options: CodeModeSandboxOptions = {}): Cod
   return {
     async execute(code, executeOptions) {
       const deadline = performance.now() + WORKER_EXIT_WAIT_MS;
+      const signal = executeOptions?.signal;
+      const stop = signal ? AbortSignal.any([signal, closing.signal]) : closing.signal;
       running++;
       try {
         for (;;) {
@@ -152,14 +153,20 @@ export function createCodeModeSandbox(options: CodeModeSandboxOptions = {}): Cod
           const result = await attempts.run(attempt, () => sandbox.execute(code, executeOptions));
           if (!attempt.refused) return result;
           // A refused run started nothing. It is final only while other runs hold every slot.
-          if (running > maxWorkers || !(await slotFreed(deadline, executeOptions?.signal)))
-            return result;
+          if (running > maxWorkers) return result;
+          await workerExit(deadline, stop);
+          if (stop.aborted && !result.ok)
+            return { ...result, error: { kind: "aborted", message: "Execution aborted" } };
+          if (activeWorkers >= maxWorkers) return result;
         }
       } finally {
         running--;
       }
     },
-    close: () => sandbox.close(),
+    close() {
+      closing.abort();
+      return sandbox.close();
+    },
   };
 }
 

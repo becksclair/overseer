@@ -125,7 +125,7 @@ test("earlier voice quotes keep corrections together and stop at a reset", () =>
 });
 
 describe("Speed 1: fastPeekPointers (silent local SQLite peek)", () => {
-  test("scores utterances locally in <5ms, re-warms last_touched_at, and preserves owner capture", () => {
+  test("scores utterances locally in <5ms, re-warms last_touched_at, and preserves owner capture", async () => {
     const db = new Database(":memory:");
     const store = new ContextPointerStore(db);
 
@@ -153,12 +153,14 @@ describe("Speed 1: fastPeekPointers (silent local SQLite peek)", () => {
       now: isoOffset(-20 * 60_000),
     });
 
-    const result = fastPeekPointers({
-      store,
-      parentSessionId: "sess-1",
-      utterance: "Did we finish that Vesper cloudflared tunnel fix?",
-      nowMs: BASE_NOW_MS,
-    });
+    const peek = () =>
+      fastPeekPointers({
+        store,
+        parentSessionId: "sess-1",
+        utterance: "Did we finish that Vesper cloudflared tunnel fix?",
+        nowMs: BASE_NOW_MS,
+      });
+    const result = peek();
 
     expect(result.hits).toHaveLength(1);
     expect(result.hits[0]!.pointer.pointerId).toBe(k8s.pointerId);
@@ -167,12 +169,13 @@ describe("Speed 1: fastPeekPointers (silent local SQLite peek)", () => {
     expect(result.privateContext).toBe(false);
     expect(result.thinkingAppendText).toContain(k8s.pointerId);
     expect(result.thinkingAppendText).toContain("Restart systemd unit on Vesper");
-    expect(result.durationMs).toBeGreaterThanOrEqual(0);
 
     // Re-warmed last_touched_at in SQLite.
     const refreshed = store.getPointer(k8s.pointerId)!;
     expect(Date.parse(refreshed.lastTouchedAt)).toBe(BASE_NOW_MS);
     expect(refreshed.lastTouchedAt).not.toBe(oldTouched);
+
+    expect(await fastestOf(peek)).toBeLessThan(50);
 
     db.close();
   });

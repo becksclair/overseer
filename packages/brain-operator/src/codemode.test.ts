@@ -161,6 +161,25 @@ test("a run gets the slot of a finished one whose worker is still exiting", asyn
   }
 });
 
+test.each(["abort", "close"] as const)(
+  "%s ends a run that is waiting for a worker to exit",
+  async (how) => {
+    const sandbox = createCodeModeSandbox({ maxConcurrentWorkers: 1, timeoutMs: 5_000 });
+    const controller = new AbortController();
+    try {
+      expect(await sandbox.execute("return 1;")).toMatchObject({ ok: true });
+      const waiting = sandbox.execute("return 2;", { signal: controller.signal });
+      // The first run's worker has not exited, so the second one is refused and waits.
+      await new Promise((resolve) => setImmediate(resolve));
+      if (how === "abort") controller.abort();
+      else await sandbox.close();
+      expect(await waiting).toMatchObject({ ok: false, error: { kind: "aborted" } });
+    } finally {
+      await sandbox.close();
+    }
+  },
+);
+
 test("a script that throws the worker limit's own message is not run again", async () => {
   let sends = 0;
   const send: CodeModeTool = {
