@@ -8,14 +8,17 @@ import WebRTC
 
 /// Owns iPadOS `AVCaptureSession` (~15 fps WebRTC H.264 stream + ~4 fps luma-gated scene upload,
 /// front Center Stage / rear wide — no LiDAR/TrueDepth), `CMMotionManager` attitude/gravity/gyroscope,
-/// optional foreground `CLLocationManager`, on-device `CameraFrameFilter`, low-cadence face detection with
+/// optional foreground `CLLocationManager`, on-device `CameraFrameFilter`, ~15 Hz face localization with
 /// `OwnerFaceCounter`, optional local dev trace recording, and single-flight uploads to
 /// `/v1/sessions/:id/camera` with `X-Camera-Pose`.
 final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked Sendable {
   struct Callbacks {
     let onStoppedByServer: (String) -> Void
     let onError: (String) -> Void
-    let onIdentityHint: (([String: Any]) -> Void)?
+    let onIdentityHint: (([String: Any], OwnerTrackGate.Frame, _ faceCount: Int) -> Void)?
+    /// Earlier face locations stop applying as soon as the lens or source changes.
+    var onSourceChanged: ((_ generation: Int64) -> Void)? = nil
+    var onPreviewRotated: (@MainActor () -> Void)? = nil
   }
 
   /// Immutable per-bind sample forwarder so stale buffers from an older camera configuration can
@@ -67,7 +70,7 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
 
   private static let minFrameIntervalMs: Int64 = 230 // ~4 fps scene upload target
   private static let videoFrameIntervalMs: Int64 = 66 // ~15 fps WebRTC H.264 stream target
-  private static let faceCountIntervalMs: Int64 = 500 // ~2 Hz identity hint cadence
+  private static let faceLocalizationIntervalMs: Int64 = 60
   private static let keepaliveIntervalMs: Int64 = 2_000 // Stay below server FROZEN_AFTER_MS (3s)
   private static let maxCachedLocationAgeSec: TimeInterval = 15 * 60
   private static let lumaTargetWidth = 160
@@ -89,7 +92,7 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
   private let sampleQueue = DispatchQueue(label: "com.heliasar.overseer.camera.sample")
   private let faceCountQueue = DispatchQueue(
     label: "com.heliasar.overseer.camera.faces",
-    qos: .utility
+    qos: .userInitiated
   )
   private let motionQueue: OperationQueue = {
     let q = OperationQueue()
@@ -102,6 +105,7 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
   private var frameFilter = CameraFrameFilter<FramePayload>()
   private let geospatialPolicy = GeospatialPoseMath.BurstPolicy()
   private var activeForwarder: SampleForwarder?
+  private var facePlan = FaceLocalizationPlan() // faceCountQueue only
 
   private let stateLock = NSLock()
   private var closed = false
@@ -113,6 +117,7 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
   private var lastVideoMonotonicMs: Int64 = 0
   private var lastFaceCountMonotonicMs: Int64 = 0
   private var faceCountInFlight = false
+  private var identitySequence: Int64 = 0
   private var lastUploadEnqueuedMs: Int64 = -1
   private var pendingUpload: PendingUpload?
   private var uploaderRunning = false
@@ -267,7 +272,10 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
       return
     }
     pendingUpload = nil
+    bindGeneration += 1
+    let retired = bindGeneration
     stateLock.unlock()
+    callbacks.onSourceChanged?(retired)
 
     sessionQueue.async { [weak self] in
       guard let self else {
@@ -415,6 +423,7 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
     lastVideoMonotonicMs = 0
     lastFaceCountMonotonicMs = 0
     stateLock.unlock()
+    callbacks.onSourceChanged?(gen)
 
     // 2. Reconfigure inputs, device-supported preset, output, and initial capture rotation +
     //    unmirrored orientation atomically before any new samples can flow.
@@ -538,6 +547,7 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
       return
     }
     connection.videoRotationAngle = angle
+    callbacks.onPreviewRotated?()
   }
 
   private func applyCaptureRotation(_ angle: CGFloat) {
@@ -920,6 +930,7 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
         self.geospatialPolicy.recordBurstCancelled()
         return
       }
+      self.callbacks.onSourceChanged?(self.stateLock.withLock { self.bindGeneration })
 
       // Pause AVFoundation completely before starting ARSession so both never contend for the lens.
       self.videoOutput.setSampleBufferDelegate(nil, queue: nil)
@@ -1095,7 +1106,7 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
       callbacks.onIdentityHint != nil
       && !faceCountInFlight
       && (lastFaceCountMonotonicMs == 0
-        || nowMs - lastFaceCountMonotonicMs >= Self.faceCountIntervalMs)
+        || nowMs - lastFaceCountMonotonicMs >= Self.faceLocalizationIntervalMs)
     if runFaceCount {
       faceCountInFlight = true
       lastFaceCountMonotonicMs = nowMs
@@ -1138,6 +1149,12 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
     }
 
     if runFaceCount {
+      let capturedAtMs = Self.captureEpochMs(sampleBuffer)
+      let source = OwnerTrackProjection.Source(
+        width: CVPixelBufferGetWidth(pixelBuffer),
+        height: CVPixelBufferGetHeight(pixelBuffer),
+        rotationDeg: Double(connection.videoRotationAngle)
+      )
       faceCountQueue.async { [weak self] in
         guard let self else { return }
         defer {
@@ -1146,9 +1163,15 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
           self.stateLock.unlock()
         }
         guard self.isCurrentGeneration(generation) else { return }
-        guard let hint = OwnerFaceCounter.detect(in: pixelBuffer, atMs: atMs) else { return }
-        guard self.isCurrentGeneration(generation) else { return }
-        self.callbacks.onIdentityHint?(hint.toDictionary(cameraId: self.cameraId))
+        autoreleasepool {
+          self.localizeFaces(
+            in: pixelBuffer,
+            source: source,
+            atMs: atMs,
+            capturedAtMs: capturedAtMs,
+            generation: generation
+          )
+        }
       }
     }
 
@@ -1247,6 +1270,49 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
     if boundFacing == "environment" {
       maybeStartGeospatialBurst(nowMs: nowMs, generation: version)
     }
+  }
+
+  /// Runs on `faceCountQueue`. A busy detector skips frames rather than queueing them.
+  private func localizeFaces(
+    in pixelBuffer: CVPixelBuffer,
+    source: OwnerTrackProjection.Source,
+    atMs: Int64,
+    capturedAtMs: Int64,
+    generation: Int64
+  ) {
+    facePlan.begin(generation: generation)
+    guard let hint = OwnerFaceCounter.detect(
+      in: pixelBuffer,
+      atMs: atMs,
+      needsCrops: { facePlan.needsVerification($0, atMs: atMs) }
+    ) else { return }
+    if hint.faceCount == 0, !facePlan.shouldReportEmpty(atMs: atMs) { return }
+
+    let next = stateLock.withLock { () -> Int64? in
+      guard !closed, !terminalCallbackSent, generation == bindGeneration else { return nil }
+      identitySequence += 1
+      return identitySequence
+    }
+    guard let sequence = next else { return }
+    let stamp = OwnerFaceCounter.FrameStamp(
+      generation: generation, sequence: sequence, capturedAtMs: capturedAtMs
+    )
+    let frame = OwnerTrackGate.Frame(
+      generation: generation, sequence: sequence, capturedAtMs: capturedAtMs, source: source
+    )
+    callbacks.onIdentityHint?(
+      hint.toDictionary(cameraId: cameraId, frame: stamp), frame, hint.faceCount
+    )
+  }
+
+  /// Camera timestamps use the host clock because this session has no audio input.
+  private static func captureEpochMs(_ sampleBuffer: CMSampleBuffer) -> Int64 {
+    let nowMs = Date().timeIntervalSince1970 * 1000.0
+    let captured = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+    guard captured.isValid, captured.isNumeric else { return Int64(nowMs) }
+    let now = CMClockGetTime(CMClockGetHostTimeClock())
+    let ageMs = CMTimeGetSeconds(CMTimeSubtract(now, captured)) * 1000.0
+    return Int64(nowMs - max(0.0, ageMs))
   }
 
   private func dequeueNextUpload() -> PendingUpload? {

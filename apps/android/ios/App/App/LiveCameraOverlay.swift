@@ -30,6 +30,7 @@ import UIKit
 
   private let cardView = UIView()
   private let previewHost = PreviewHostView()
+  let ownerTrack: OwnerTrackOverlayView
   private let badge = UILabel()
   private let callbacks: Callbacks
   private var detachedNotified = false
@@ -43,8 +44,11 @@ import UIKit
 
   var previewLayer: AVCaptureVideoPreviewLayer { previewHost.previewLayer }
 
-  private init(facing: String, recordingTrace: Bool, callbacks: Callbacks) {
+  private init(cameraId: String, facing: String, recordingTrace: Bool, callbacks: Callbacks) {
     self.callbacks = callbacks
+    ownerTrack = OwnerTrackOverlayView(
+      cameraId: cameraId, previewLayer: previewHost.previewLayer
+    )
     super.init(frame: .zero)
     translatesAutoresizingMaskIntoConstraints = false
     accessibilityLabel = "Live camera preview"
@@ -76,6 +80,9 @@ import UIKit
     previewHost.translatesAutoresizingMaskIntoConstraints = false
     previewHost.previewLayer.videoGravity = .resizeAspectFill
     cardView.addSubview(previewHost)
+
+    ownerTrack.translatesAutoresizingMaskIntoConstraints = false
+    cardView.addSubview(ownerTrack)
 
     badge.translatesAutoresizingMaskIntoConstraints = false
     badge.font = .systemFont(ofSize: 11, weight: .semibold)
@@ -122,6 +129,11 @@ import UIKit
       previewHost.trailingAnchor.constraint(equalTo: cardView.trailingAnchor),
       previewHost.bottomAnchor.constraint(equalTo: cardView.bottomAnchor),
 
+      ownerTrack.topAnchor.constraint(equalTo: previewHost.topAnchor),
+      ownerTrack.leadingAnchor.constraint(equalTo: previewHost.leadingAnchor),
+      ownerTrack.trailingAnchor.constraint(equalTo: previewHost.trailingAnchor),
+      ownerTrack.bottomAnchor.constraint(equalTo: previewHost.bottomAnchor),
+
       badge.topAnchor.constraint(equalTo: cardView.topAnchor, constant: 8),
       badge.leadingAnchor.constraint(equalTo: cardView.leadingAnchor, constant: 8),
       badge.heightAnchor.constraint(equalToConstant: 20),
@@ -153,12 +165,14 @@ import UIKit
 
   static func attach(
     to host: UIView,
+    cameraId: String,
     facing: String,
     recordingTrace: Bool,
     callbacks: Callbacks
   ) -> LiveCameraOverlay? {
     guard host.window != nil else { return nil }
     let overlay = LiveCameraOverlay(
+      cameraId: cameraId,
       facing: facing,
       recordingTrace: recordingTrace,
       callbacks: callbacks
@@ -182,6 +196,7 @@ import UIKit
   func detach() {
     detachedNotified = true
     isDragging = false
+    ownerTrack.revoke()
     layer.removeAllAnimations()
     previewHost.previewLayer.session = nil
     removeFromSuperview()
