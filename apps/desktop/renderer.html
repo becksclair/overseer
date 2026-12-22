@@ -40,15 +40,17 @@
 
       <div class="camera-dock">
         <section class="camera-panel" id="camera-panel" aria-label="Camera" hidden>
-          <video
-            id="camera-preview"
-            class="camera-panel__video"
-            muted
-            playsinline
-            autoplay
-            aria-hidden="true"
-            tabindex="-1"
-          ></video>
+          <div class="camera-viewport">
+            <video
+              id="camera-preview"
+              class="camera-panel__video"
+              muted
+              playsinline
+              autoplay
+              aria-hidden="true"
+              tabindex="-1"
+            ></video>
+          </div>
           <div class="camera-panel__bar">
             <span class="camera-panel__dot" aria-hidden="true"></span>
             <strong id="camera-title">Camera on</strong>

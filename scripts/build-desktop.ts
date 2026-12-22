@@ -309,6 +309,20 @@ export async function buildDesktopMainArtifacts(
   ]);
 }
 
+export function cameraWorkerCommand(
+  outputRoot: string,
+  worker: "owner-detection-worker" | "owner-face-worker",
+) {
+  return [
+    "bun",
+    "build",
+    `apps/desktop/src/${worker}.ts`,
+    "--target=browser",
+    worker === "owner-detection-worker" ? "--format=iife" : "--format=esm",
+    `--outdir=${outputRoot}`,
+  ];
+}
+
 export async function buildDesktopRendererArtifacts(
   rendererOutputRootInput: string,
 ): Promise<void> {
@@ -336,17 +350,21 @@ export async function buildDesktopRendererArtifacts(
   for (const filename of ["ort-wasm-simd-threaded.mjs", "ort-wasm-simd-threaded.wasm"]) {
     await copyFile(resolve(onnxPkg, "dist", filename), resolve(onnxOut, filename));
   }
-  await runAsync([
-    "bun",
-    "build",
-    "apps/desktop/src/desktop-app.ts",
-    "apps/desktop/src/desktop-shell.tsx",
-    "apps/desktop/src/bubble-app.ts",
-    "apps/desktop/src/gemini-audio-worklet.ts",
-    "apps/desktop/src/desktop-speech-worklet.ts",
-    "apps/desktop/src/opening-audio-worklet.ts",
-    "--target=browser",
-    `--outdir=${rendererOutputRoot}`,
+  await runAll([
+    runAsync(cameraWorkerCommand(rendererOutputRoot, "owner-detection-worker")),
+    runAsync(cameraWorkerCommand(rendererOutputRoot, "owner-face-worker")),
+    runAsync([
+      "bun",
+      "build",
+      "apps/desktop/src/desktop-app.ts",
+      "apps/desktop/src/desktop-shell.tsx",
+      "apps/desktop/src/bubble-app.ts",
+      "apps/desktop/src/gemini-audio-worklet.ts",
+      "apps/desktop/src/desktop-speech-worklet.ts",
+      "apps/desktop/src/opening-audio-worklet.ts",
+      "--target=browser",
+      `--outdir=${rendererOutputRoot}`,
+    ]),
   ]);
 }
 

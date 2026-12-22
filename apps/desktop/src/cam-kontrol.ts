@@ -3,6 +3,8 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 export interface SharedView {
+  sequence?: number;
+  capturedAtMs?: number;
   jpeg: Uint8Array<ArrayBuffer>;
   moveId: number;
   moving?: boolean;

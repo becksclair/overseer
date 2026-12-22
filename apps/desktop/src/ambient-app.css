@@ -1667,6 +1667,55 @@ select {
   border: 2px solid var(--t3-live);
 }
 
+.camera-viewport {
+  position: relative;
+  overflow: hidden;
+}
+.owner-mark {
+  pointer-events: none;
+  position: absolute;
+  box-sizing: border-box;
+  color: #ffbf47;
+  border: 1px solid currentColor;
+  box-shadow:
+    0 0 1px #201300,
+    inset 0 0 1px #201300;
+}
+.owner-mark span {
+  position: absolute;
+  background: #ffbf47;
+  color: #241903;
+  font:
+    700 8px/10px ui-monospace,
+    monospace;
+  letter-spacing: 0.3px;
+  padding: 0 3px;
+}
+.owner-mark::before,
+.owner-mark::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  background: currentColor;
+  width: 9px;
+  height: 1px;
+}
+.owner-mark::after {
+  width: 1px;
+  height: 9px;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .owner-mark--moving {
+    transition:
+      left 62ms linear,
+      top 62ms linear,
+      width 62ms linear,
+      height 62ms linear;
+  }
+}
+
 .camera-panel__video {
   display: block;
   width: 100%;

@@ -56,7 +56,7 @@ export interface CameraHost {
   prepareShared(cameraId: unknown): Promise<boolean>;
   begin(input: unknown): { ok: true } | { ok: false; reason: string };
   frame(input: unknown): Promise<CameraFrameResult>;
-  /** Forwards a coarse multi-face owner-identity hint (`faceCount >= 2`) to the daemon. */
+  /** Forwards a coarse identity transition to the daemon. */
   identityHint(input: unknown): Promise<{ accepted: boolean }>;
   /** The page ended the session. Does nothing when it already ended. */
   end(cameraId: unknown): Promise<void>;
@@ -98,7 +98,11 @@ function sameConnection(left: CameraConnection | undefined, right: CameraConnect
   );
 }
 
-export function createCameraHost(ports: CameraHostPorts, probe = activeShare): CameraHost {
+export function createCameraHost(
+  ports: CameraHostPorts,
+  probe = activeShare,
+  openStream = cameraStream,
+): CameraHost {
   let session: Session | undefined;
   let prepared: { cameraId: string; nativeSession: string } | undefined;
   let preparing = 0;
@@ -180,7 +184,7 @@ export function createCameraHost(ports: CameraHostPorts, probe = activeShare): C
       session = {
         stream:
           request.shared === true
-            ? cameraStream(
+            ? openStream(
                 prepared?.cameraId === request.cameraId ? prepared.nativeSession : undefined,
               )
             : undefined,
@@ -248,7 +252,14 @@ export function createCameraHost(ports: CameraHostPorts, probe = activeShare): C
 
     async identityHint(input) {
       const current = session;
-      if (!current || current.stream || !input || typeof input !== "object" || Array.isArray(input))
+      if (
+        !current ||
+        !ports.canShowCamera() ||
+        (current.stream && !current.stream.activeShare()) ||
+        !input ||
+        typeof input !== "object" ||
+        Array.isArray(input)
+      )
         return { accepted: false };
       const payload = input as { cameraId?: unknown; hint?: unknown };
       if (!isCameraId(payload.cameraId) || payload.cameraId !== current.cameraId)
@@ -258,7 +269,30 @@ export function createCameraHost(ports: CameraHostPorts, probe = activeShare): C
       if (!sameConnection(ports.connection(), current.connection)) return { accepted: false };
       let body: Uint8Array<ArrayBuffer>;
       try {
-        body = new TextEncoder().encode(JSON.stringify(payload.hint));
+        const { faceCount, atMs, ownerFaceIndex, ownerBox, kind } = payload.hint as Record<
+          string,
+          unknown
+        >;
+        const box = ownerBox as Record<string, unknown> | undefined;
+        if (
+          (kind !== undefined && kind !== "match" && kind !== "lost") ||
+          !Number.isSafeInteger(faceCount) ||
+          !Number.isFinite(atMs) ||
+          (ownerFaceIndex !== undefined && !Number.isSafeInteger(ownerFaceIndex)) ||
+          (box && ![box.xMin, box.yMin, box.xMax, box.yMax].every(Number.isFinite))
+        )
+          return { accepted: false };
+        body = new TextEncoder().encode(
+          JSON.stringify({
+            kind,
+            faceCount,
+            atMs,
+            ownerFaceIndex,
+            ...(box
+              ? { ownerBox: { xMin: box.xMin, yMin: box.yMin, xMax: box.xMax, yMax: box.yMax } }
+              : {}),
+          }),
+        );
       } catch {
         return { accepted: false };
       }

@@ -1,30 +1,22 @@
-/**
- * Minimal multi-face owner-identity hint runtime for desktop live camera sessions.
- *
- * Invariant: completely idle (zero owner-gate embedding work, zero RGBA readback, zero IPC/network
- * traffic) whenever 0 or 1 faces are present. Only when `faceCount >= 2` does it invoke the local
- * owner face gate to locate Bex (left/center/right) and forward a coarse silent hint to the daemon.
- */
 import {
-  ownerFaceLabelFromBox,
-  type OwnerEmbedding,
-  type OwnerFaceBox,
-} from "@overseer/camera-vision";
-import {
-  createOwnerFaceGate,
-  loadOnnxFaceEmbedder,
+  createOwnerTracker,
+  matchAlignedFaceCropsToOwner,
+  extract5KeypointsFromFaceLandmarks,
+  computeSimilarityTransform112,
+  warpFaceCrop112,
+  OWNER_FRAME_TTL_MS,
   type FaceEmbedder,
-  type OwnerFaceGate,
-} from "./camera-affect-owner-gate.ts";
-import {
-  createFaceDetector,
-  loadMediaPipeFaceLandmarker,
-  type FaceDetector,
-  type LandmarkerFrameSource,
-} from "./face-detection.ts";
+  type OwnerEvidence,
+  type OwnerTrackObservation,
+  type OwnerEmbedding,
+} from "@overseer/camera-vision";
+import { createOwnerEmbedder } from "./owner-embedder.ts";
+import { consumeOwnerFrames, readVideoTrack } from "./owner-track-source.ts";
+import type { LandmarkerFrameSource } from "./face-detection.ts";
+import { createOwnerDetector, type OwnerDetector, DETECTOR_LIMIT } from "./owner-detector.ts";
 
-const DEFAULT_POLL_INTERVAL_MS = 500;
-const DEFAULT_HINT_COOLDOWN_MS = 5_000;
+const DEFAULT_POLL_INTERVAL_MS = 1000 / 15;
+const DEFAULT_HINT_COOLDOWN_MS = 15_000;
 const DEFAULT_MIN_HINT_INTERVAL_MS = 2_000;
 const RGBA_CAPTURE_WIDTH = 640;
 
@@ -34,35 +26,32 @@ export interface IdentityModelAssets {
   embedderModelName?: string;
 }
 
-export interface CameraIdentityHintPayload {
-  faceCount: number;
-  ownerFaceIndex?: number;
-  ownerBox?: OwnerFaceBox;
-  atMs: number;
-}
+export type CameraIdentityHintPayload = OwnerEvidence;
 
 export interface IdentityFrameCapture {
   source: LandmarkerFrameSource;
   width: number;
   height: number;
-  /** Lazy RGBA pixel readback: invoked ONLY when `faceCount >= 2` and an owner embedding exists. */
+  /** Lazy RGBA pixel readback: only used during verification. */
   readRgba(): Uint8ClampedArray | Uint8Array | undefined;
 }
 
 export interface CameraIdentityStartInput {
   cameraId: string;
   video: HTMLVideoElement;
-  synthetic?: boolean;
+  track?: MediaStreamTrack;
+  shared?: boolean;
 }
 
 export interface CameraIdentityRuntimePorts {
+  showTrack?(observation: OwnerTrackObservation): void;
   loadModels(): Promise<IdentityModelAssets>;
   loadOwnerProfile(): Promise<OwnerEmbedding | null>;
   sendIdentityHint(input: {
     cameraId: string;
     hint: CameraIdentityHintPayload;
   }): Promise<{ accepted: boolean }>;
-  createDetector?(landmarkerBytes: Uint8Array): Promise<FaceDetector>;
+  createDetector?(landmarkerBytes: Uint8Array): Promise<OwnerDetector>;
   createEmbedder?(
     assets: IdentityModelAssets,
   ): Promise<FaceEmbedder & { close?(): Promise<void> | void }>;
@@ -71,15 +60,13 @@ export interface CameraIdentityRuntimePorts {
   hintCooldownMs?: number;
   minHintIntervalMs?: number;
   now?: () => number;
-  setInterval?: (fn: () => void, ms: number) => ReturnType<typeof setInterval>;
-  clearInterval?: (timer: ReturnType<typeof setInterval>) => void;
 }
 
 export interface CameraIdentityRuntime {
   start(input: CameraIdentityStartInput): void;
   stop(): void;
   active(): boolean;
-  /** Runs one detection + optional multi-face owner-gate pass (exposed for deterministic tests). */
+  decoded(canvas: HTMLCanvasElement, sequence: number, capturedAtMs: number): void;
   step(atMs?: number): Promise<CameraIdentityHintPayload | null>;
 }
 
@@ -87,28 +74,26 @@ function createVideoFrameReader() {
   let canvas: HTMLCanvasElement | undefined;
   let context: CanvasRenderingContext2D | null = null;
 
-  return (video: HTMLVideoElement): IdentityFrameCapture | null => {
-    const rawW = video.videoWidth;
-    const rawH = video.videoHeight;
-    if (!(rawW > 0) || !(rawH > 0) || video.readyState < 2) return null;
+  return (video: VideoFrame | HTMLCanvasElement): IdentityFrameCapture | null => {
+    const rawW = "displayWidth" in video ? video.displayWidth : video.width;
+    const rawH = "displayHeight" in video ? video.displayHeight : video.height;
+    if (!(rawW > 0) || !(rawH > 0)) return null;
     const scale = rawW > RGBA_CAPTURE_WIDTH ? RGBA_CAPTURE_WIDTH / rawW : 1;
     const width = Math.max(1, Math.round(rawW * scale));
     const height = Math.max(1, Math.round(rawH * scale));
+    canvas ??= document.createElement("canvas");
+    if (canvas.width !== width || canvas.height !== height) {
+      canvas.width = width;
+      canvas.height = height;
+    }
+    context ??= canvas.getContext("2d", { willReadFrequently: true });
+    if (!context) return null;
+    context.drawImage(video, 0, 0, width, height);
     return {
-      source: video,
+      source: canvas,
       width,
       height,
-      readRgba() {
-        canvas ??= document.createElement("canvas");
-        if (canvas.width !== width || canvas.height !== height) {
-          canvas.width = width;
-          canvas.height = height;
-          context = canvas.getContext("2d", { willReadFrequently: true });
-        }
-        if (!context) return undefined;
-        context.drawImage(video, 0, 0, width, height);
-        return context.getImageData(0, 0, width, height).data;
-      },
+      readRgba: () => context?.getImageData(0, 0, width, height).data,
     };
   };
 }
@@ -117,44 +102,48 @@ export function createCameraIdentityRuntime(
   ports: CameraIdentityRuntimePorts,
 ): CameraIdentityRuntime {
   const now = ports.now ?? (() => performance.now());
-  const pollIntervalMs = Math.max(100, ports.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS);
+  const pollIntervalMs = Math.max(16, ports.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS);
   const hintCooldownMs = Math.max(0, ports.hintCooldownMs ?? DEFAULT_HINT_COOLDOWN_MS);
   const minHintIntervalMs = Math.max(0, ports.minHintIntervalMs ?? DEFAULT_MIN_HINT_INTERVAL_MS);
-  const scheduleInterval = ports.setInterval ?? ((fn, ms) => setInterval(fn, ms));
-  const cancelInterval = ports.clearInterval ?? ((timer) => clearInterval(timer));
   const defaultReader = createVideoFrameReader();
 
   let runToken = 0;
   let running = false;
-  let activeCameraId: string | undefined;
+
   let activeVideo: HTMLVideoElement | undefined;
-  let startedAtMs = 0;
-  let timer: ReturnType<typeof setInterval> | undefined;
+
+  let stopReader: (() => void) | undefined;
   let inFlight = false;
-  let detector: FaceDetector | undefined;
+  let detector: OwnerDetector | undefined;
+  let detecting = false;
+  let sourceRevision = 0;
   let embedder: (FaceEmbedder & { close?(): Promise<void> | void }) | undefined;
-  let ownerGate: OwnerFaceGate | undefined;
-  let lastSentKey: string | undefined;
-  let lastSentAtMs = Number.NEGATIVE_INFINITY;
+  let profile: OwnerEmbedding | null = null;
+  let tracker: ReturnType<typeof createOwnerTracker> | undefined;
+  let sequence = 0;
+  let lastDecoded = -Infinity;
+  let sessionStarted = 0;
+  let sessionId: string | undefined;
 
   const cleanup = () => {
-    if (timer !== undefined) {
-      cancelInterval(timer);
-      timer = undefined;
-    }
     running = false;
-    activeCameraId = undefined;
+    stopReader?.();
+    stopReader = undefined;
     activeVideo = undefined;
+    detecting = false;
+    sourceRevision++;
     inFlight = false;
-    lastSentKey = undefined;
-    lastSentAtMs = Number.NEGATIVE_INFINITY;
+    tracker?.stop();
+    tracker = undefined;
+    lastDecoded = -Infinity;
+    profile = null;
     try {
       detector?.close();
     } catch {
       // Best-effort cleanup.
     }
     detector = undefined;
-    ownerGate = undefined;
+
     const oldEmbedder = embedder;
     embedder = undefined;
     if (oldEmbedder?.close) {
@@ -166,85 +155,81 @@ export function createCameraIdentityRuntime(
     }
   };
 
-  const evaluateOnce = async (overrideAtMs?: number): Promise<CameraIdentityHintPayload | null> => {
-    if (!running || !detector || !activeCameraId || !activeVideo || inFlight) return null;
+  const evaluateOnce = async (
+    overrideAtMs?: number,
+    decoded?: { source: VideoFrame | HTMLCanvasElement; sequence: number; capturedAtMs: number },
+  ): Promise<CameraIdentityHintPayload | null> => {
+    if (!running || !detector || !activeVideo || !tracker || detecting) return null;
+    const revision = sourceRevision;
     const token = runToken;
-    const cameraId = activeCameraId;
-    const capture = (ports.captureFrame ?? defaultReader)(activeVideo);
+    const local = tracker;
+    const sampled = now();
+    let verifying = false;
+    const capturedAtMs = decoded?.capturedAtMs ?? sampled;
+    const capture = decoded ? defaultReader(decoded.source) : ports.captureFrame?.(activeVideo);
     if (!capture) return null;
-
-    const atMs = overrideAtMs ?? Math.max(0, now() - startedAtMs);
-    const detection = detector.detect({
-      source: capture.source,
-      width: capture.width,
-      height: capture.height,
-      atMs,
-    });
-
-    // Strict invariant: 0 or 1 faces -> completely idle (zero RGBA readback, zero embedder, zero IPC).
-    if (detection.faces.length < 2) return null;
-
-    inFlight = true;
+    const atMs = overrideAtMs ?? Math.max(0, sampled - sessionStarted);
     try {
-      let ownerFaceIndex: number | undefined;
-      let ownerBox: OwnerFaceBox | undefined;
-
-      if (ownerGate) {
-        const faces = detection.faces.map((face) => ({
-          landmarks: face.landmarks,
-          faceBox: face.faceBox,
-        }));
-        const rgba = ownerGate.needsPixels(atMs) ? capture.readRgba() : undefined;
-        let verdict = ownerGate.evaluate({
-          atMs,
-          faces,
-          width: capture.width,
-          height: capture.height,
-          ...(rgba ? { rgba } : {}),
-        });
-        if (verdict.status !== "matched") {
-          await ownerGate.whenIdle();
-          if (token !== runToken || !running) return null;
-          verdict = ownerGate.evaluate({
-            atMs,
-            faces,
-            width: capture.width,
-            height: capture.height,
-          });
-        }
-        if (verdict.status === "matched" && verdict.ownerFaceIndex !== undefined) {
-          const matchedFace = detection.faces[verdict.ownerFaceIndex];
-          if (matchedFace) {
-            ownerFaceIndex = verdict.ownerFaceIndex;
-            ownerBox = matchedFace.faceBox;
-          }
-        }
-      }
-
-      if (token !== runToken || !running) return null;
-
-      const hint: CameraIdentityHintPayload = {
-        faceCount: detection.faces.length,
-        ...(ownerFaceIndex !== undefined ? { ownerFaceIndex } : {}),
-        ...(ownerBox !== undefined ? { ownerBox } : {}),
+      const detection = detector.detect({
+        source: capture.source,
+        width: capture.width,
+        height: capture.height,
         atMs,
+      });
+      detecting = true;
+      const { faces } = detection instanceof Promise ? await detection : detection;
+      if (token !== runToken) return null;
+      detecting = false;
+      if (revision !== sourceRevision) return null;
+      const frame = {
+        generation: token,
+        sequence: decoded?.sequence ?? ++sequence,
+        capturedAtMs,
+        atMs,
+        boxes: faces.length >= DETECTOR_LIMIT ? [] : faces.map((f) => f.faceBox),
       };
-      const label = ownerBox ? ownerFaceLabelFromBox(ownerBox) : undefined;
-      const key = `${hint.faceCount}:${label ?? (ownerFaceIndex !== undefined ? "matched" : "unknown")}`;
-      const currentNow = now();
-      if (currentNow - lastSentAtMs < minHintIntervalMs) {
-        return null;
-      }
-      if (lastSentKey === key && currentNow - lastSentAtMs < hintCooldownMs) {
-        return null;
-      }
-
-      lastSentKey = key;
-      lastSentAtMs = currentNow;
-      await ports.sendIdentityHint({ cameraId, hint }).catch(() => ({ accepted: false }));
-      return hint;
+      if (!local.locate(frame)) return null;
+      if (!profile || !embedder) return local.verified(frame, undefined);
+      if (!local.readyForTracking(frame)) return null;
+      if (inFlight || !local.needsVerification(frame)) return local.track(frame);
+      const rgba = capture.readRgba();
+      if (!rgba) return local.verified(frame, undefined);
+      local.beginVerification(frame);
+      void local.track(frame);
+      verifying = true;
+      inFlight = true;
+      const { width, height } = capture;
+      const normalize = embedder.normalize ?? "raw";
+      const result = await matchAlignedFaceCropsToOwner({
+        atMs,
+        boxes: frame.boxes,
+        embedding: profile,
+        embedder,
+        tensorForFace(index) {
+          if (token !== runToken || now() - capturedAtMs >= OWNER_FRAME_TTL_MS) {
+            throw new Error("Expired face sample");
+          }
+          const face = faces[index]!;
+          const transform =
+            "transform" in face
+              ? face.transform
+              : computeSimilarityTransform112(
+                  extract5KeypointsFromFaceLandmarks(face.landmarks, width, height),
+                );
+          return warpFaceCrop112(rgba, width, height, transform, {
+            layout: "NCHW",
+            normalize,
+          });
+        },
+      });
+      if (token !== runToken) return null;
+      return local.verified(frame, result.ownerFaceIndex);
+    } catch {
+      if (token === runToken && !verifying) detecting = false;
+      local.invalidate();
+      return null;
     } finally {
-      if (token === runToken) inFlight = false;
+      if (verifying && token === runToken) inFlight = false;
     }
   };
 
@@ -253,9 +238,20 @@ export function createCameraIdentityRuntime(
       cleanup();
       const token = ++runToken;
       running = true;
-      activeCameraId = input.cameraId;
+
       activeVideo = input.video;
-      startedAtMs = now();
+      if (sessionId !== input.cameraId) {
+        sessionId = input.cameraId;
+        sessionStarted = now();
+      }
+      tracker = createOwnerTracker({
+        now,
+        hintCooldownMs,
+        minHintIntervalMs,
+        show: (o) => ports.showTrack?.(o),
+        send: async (hint) =>
+          (await ports.sendIdentityHint({ cameraId: input.cameraId, hint })).accepted,
+      });
 
       void (async () => {
         try {
@@ -268,13 +264,7 @@ export function createCameraIdentityRuntime(
 
           const createdDetector = ports.createDetector
             ? await ports.createDetector(models.landmarkerBytes)
-            : createFaceDetector({
-                backend: await loadMediaPipeFaceLandmarker({
-                  modelAssetBuffer: models.landmarkerBytes,
-                  numFaces: 3,
-                }),
-                maxFaces: 3,
-              });
+            : createOwnerDetector(models.landmarkerBytes);
           if (token !== runToken || !running) {
             createdDetector.close();
             return;
@@ -284,28 +274,49 @@ export function createCameraIdentityRuntime(
           if (ownerProfile && models.embedderBytes && models.embedderBytes.byteLength > 0) {
             const createdEmbedder = ports.createEmbedder
               ? await ports.createEmbedder(models)
-              : loadOnnxFaceEmbedder({
-                  modelBytes: models.embedderBytes,
-                  modelName: models.embedderModelName ?? ownerProfile.model,
-                });
+              : createOwnerEmbedder(
+                  models.embedderBytes,
+                  models.embedderModelName ?? ownerProfile.model,
+                );
             if (token !== runToken || !running) {
               void Promise.resolve(createdEmbedder.close?.()).catch(() => {});
               return;
             }
             embedder = createdEmbedder;
-            ownerGate = createOwnerFaceGate({
-              embedding: ownerProfile,
-              embedder: createdEmbedder,
-            });
+            profile = ownerProfile;
           }
 
           if (token !== runToken || !running) return;
-          timer = scheduleInterval(() => {
-            void evaluateOnce();
-          }, pollIntervalMs);
-        } catch {
-          // Non-fatal: camera video works without multi-face identity hints.
-        }
+          const track = input.track;
+          if (!track || input.shared) return;
+          const local = tracker!;
+          const reader = readVideoTrack(track);
+          const invalidate = () => {
+            if (token !== runToken) return;
+            sourceRevision++;
+            local.invalidate();
+          };
+          track.addEventListener("mute", invalidate);
+          stopReader = () => {
+            track.removeEventListener("mute", invalidate);
+            void reader.cancel().catch(() => {});
+          };
+          void consumeOwnerFrames(
+            reader,
+            now,
+            (source, capturedAtMs) => {
+              if (token !== runToken || !running || track.muted || track.readyState === "ended")
+                return;
+              if (detecting || capturedAtMs - lastDecoded < (profile ? pollIntervalMs - 3 : 500))
+                return;
+              lastDecoded = capturedAtMs;
+              void evaluateOnce(undefined, { source, sequence: ++sequence, capturedAtMs }).catch(
+                invalidate,
+              );
+            },
+            invalidate,
+          ).catch(invalidate);
+        } catch {}
       })();
     },
 
@@ -318,16 +329,35 @@ export function createCameraIdentityRuntime(
       return running;
     },
 
+    decoded(canvas, frameNumber, capturedAtMs) {
+      if (detecting || now() - lastDecoded < (profile ? pollIntervalMs : 500) - 2) return;
+      lastDecoded = now();
+      void evaluateOnce(undefined, {
+        source: canvas,
+        sequence: frameNumber,
+        capturedAtMs: capturedAtMs - performance.timeOrigin,
+      });
+    },
     step(atMs) {
       return evaluateOnce(atMs);
     },
   };
 }
 
-export function createBrowserCameraIdentityRuntime(): CameraIdentityRuntime {
+export function createBrowserCameraIdentityRuntime(
+  showTrack: (o: OwnerTrackObservation) => void,
+): CameraIdentityRuntime {
   return createCameraIdentityRuntime({
+    showTrack,
     loadModels: () => window.overseer.camera.identityModels(),
     loadOwnerProfile: () => window.overseer.camera.ownerProfile(),
-    sendIdentityHint: (input) => window.overseer.camera.identityHint(input),
+    sendIdentityHint: (input) =>
+      window.overseer.camera.identityHint({
+        ...input,
+        hint: {
+          ...input.hint,
+          ...(input.hint.ownerFaceIndex !== undefined ? { kind: "match" } : {}),
+        },
+      }),
   });
 }
