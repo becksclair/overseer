@@ -394,7 +394,10 @@ export function createSkyDesktop(
   );
 }
 
-export function skyDesktop(native: SkyNative): SkyDesktop {
+export function skyDesktop(
+  native: SkyNative,
+  { settleAgainMs = SETTLE_AGAIN_MS } = {},
+): SkyDesktop {
   const session = randomUUID().slice(0, 8);
   const ended = new AbortController();
   let sequence = 0;
@@ -910,7 +913,7 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
         last.observed.shot.title !== before.shot.title ||
         sameScreen(before.shot, last.observed.shot))
     ) {
-      await Bun.sleep(SETTLE_AGAIN_MS);
+      await Bun.sleep(settleAgainMs);
       if (isLive(live)) {
         const again = await readBack(before.window, live);
         last.png?.fill(0);

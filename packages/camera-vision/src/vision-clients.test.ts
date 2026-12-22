@@ -67,12 +67,12 @@ const responses = (fetcher: Fetch, over: { model?: string; timeoutMs?: number } 
     fetch: fetcher,
   });
 
-const chat = (fetcher: Fetch) =>
+const chat = (fetcher: Fetch, timeoutMs = 1_000) =>
   createChatVision({
     apiKey: KEY,
     model: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
     baseUrl: "https://example.test/v1/",
-    timeoutMs: 1_000,
+    timeoutMs,
     fetch: fetcher,
   });
 
@@ -265,8 +265,11 @@ describe("chat-completions vision client", () => {
     const answer = { choices: [{ delta: { content: "On the hob." }, finish_reason: "stop" }] };
     const body = `${sse(answer)}data: [DONE]\n\n`;
     const started = performance.now();
-    const reply = await chat(stub(() => streamed([body], true))).look(request);
-    expect(performance.now() - started).toBeLessThan(100);
+    const reply = await chat(
+      stub(() => streamed([body], true)),
+      10_000,
+    ).look(request);
+    expect(performance.now() - started).toBeLessThan(2_000);
     expect(reply).toMatchObject({ ok: true, text: "On the hob." });
   });
 

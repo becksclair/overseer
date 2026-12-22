@@ -9,6 +9,7 @@ import {
 import {
   captureSkyCuaCopy,
   captureSkyCuaDisplay,
+  type SkyCuaCopySteps,
   exchange,
   inspectSkyCuaService,
   removeSkyCuaServiceCopy,
@@ -600,7 +601,11 @@ const oldSnapshot = /^obtain (?:a current macOS AppShot for this session|the lat
 export type SkyNative = ReturnType<typeof skyNative>;
 
 /** `wake` starts the installed service when nothing answers on its socket. */
-export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Promise<void>) {
+export function skyNative(
+  socketPath: string,
+  wake: (signal: AbortSignal) => Promise<void>,
+  copySteps?: SkyCuaCopySteps,
+) {
   const sessionId = `overseer-${randomUUID()}`;
   const nativeWindowIds = new Map<string, string>();
   const nativeAppIds = new Map<string, string>();
@@ -754,6 +759,7 @@ export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Pro
       },
       signal,
       isCurrent,
+      copySteps,
     );
     serviceInspected = true;
     serviceXdgRuntimeDir = xdgRuntimeDir;

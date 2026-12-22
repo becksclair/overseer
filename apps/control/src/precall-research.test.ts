@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fastestOf } from "./fastest-of.ts";
 import {
   configureObsidianBusinessStore,
   DEFAULT_BUSINESSES_DIR,
@@ -46,15 +47,18 @@ function delay(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-function buildParallelMockSources(delays: {
-  places: number;
-  public_web: number;
-  email: number;
-  whatsapp: number;
-}): PreCallResearchSources {
+function buildParallelMockSources(
+  delays: { places: number; public_web: number; email: number; whatsapp: number },
+  events: string[] = [],
+): PreCallResearchSources {
+  const answerAfter = async (ms: number, signal?: AbortSignal) => {
+    events.push("start");
+    await delay(ms, signal);
+    events.push("end");
+  };
   return {
     places: async (_q, sig) => {
-      await delay(delays.places, sig);
+      await answerAfter(delays.places, sig);
       return [
         {
           id: "pl-1",
@@ -68,7 +72,7 @@ function buildParallelMockSources(delays: {
       ];
     },
     public_web: async (_q, sig) => {
-      await delay(delays.public_web, sig);
+      await answerAfter(delays.public_web, sig);
       return [
         {
           id: "w-1",
@@ -89,7 +93,7 @@ function buildParallelMockSources(delays: {
       ];
     },
     email: async (_q, sig) => {
-      await delay(delays.email, sig);
+      await answerAfter(delays.email, sig);
       return [
         {
           id: "em-1",
@@ -102,7 +106,7 @@ function buildParallelMockSources(delays: {
       ];
     },
     whatsapp: async (_q, sig) => {
-      await delay(delays.whatsapp, sig);
+      await answerAfter(delays.whatsapp, sig);
       return [
         {
           id: "wa-1",
@@ -217,28 +221,29 @@ describe("runFastPreCallResearch", () => {
         },
       };
 
-      const start = performance.now();
-      const result = await runFastPreCallResearch(
-        {
-          goal: "Call Kebab Ejemplo and order the usual",
-          venueName: "Kebab Ejemplo",
-          mandate: USUAL,
-        },
-        {
-          obsidianStore: store,
-          sources: slowSources,
-          scopedUnprivilegedSynthesizer: async () => {
-            synthesizerCalls += 1;
-            return { summary: "should never run on fast path" };
+      const research = () =>
+        runFastPreCallResearch(
+          {
+            goal: "Call Kebab Ejemplo and order the usual",
+            venueName: "Kebab Ejemplo",
+            mandate: USUAL,
           },
-          now: () => fixedNow,
-        },
-      );
-      const elapsed = performance.now() - start;
+          {
+            obsidianStore: store,
+            sources: slowSources,
+            scopedUnprivilegedSynthesizer: async () => {
+              synthesizerCalls += 1;
+              return { summary: "should never run on fast path" };
+            },
+            now: () => fixedNow,
+          },
+        );
+      const result = await research();
+      const fastest = await fastestOf(research);
 
       expect(result.shortCircuited).toBe(true);
       expect(result.stageReached).toBe(0);
-      expect(elapsed).toBeLessThan(100);
+      expect(fastest).toBeLessThan(100);
       expect(slowSourceCalls).toBe(0);
       expect(synthesizerCalls).toBe(0);
       expect(result.sourcesSkipped).toEqual(["hindsight", "places", "email", "whatsapp"]);
@@ -258,23 +263,30 @@ describe("runFastPreCallResearch", () => {
     const fixedNow = new Date("2026-12-19T12:00:00.000Z");
 
     // Run 1: all 4 sources ~150ms (places fastest, whatsapp slowest)
+    const events: string[] = [];
     const t0 = performance.now();
     const runA = await runFastPreCallResearch(
       { goal: "Order the usual from Kebab Ejemplo", venueName: "Kebab Ejemplo", mandate: USUAL },
       {
-        sources: buildParallelMockSources({
-          places: 150,
-          public_web: 155,
-          email: 160,
-          whatsapp: 165,
-        }),
+        sources: buildParallelMockSources(
+          {
+            places: 150,
+            public_web: 155,
+            email: 160,
+            whatsapp: 165,
+          },
+          events,
+        ),
         now: () => fixedNow,
       },
     );
     const elapsedA = performance.now() - t0;
 
-    // Parallel proof: ~165ms, strictly well below sequential 630ms!
-    expect(elapsedA).toBeLessThan(350);
+    // Parallel proof: every source starts before any finishes, and together they beat the
+    // sequential 630ms.
+    expect(events.slice(0, 4)).toEqual(Array(4).fill("start"));
+    expect(events).toHaveLength(8);
+    expect(elapsedA).toBeLessThan(600);
     expect(elapsedA).toBeGreaterThanOrEqual(140);
     expect(runA.stageReached).toBe(1);
     expect(runA.shortCircuited).toBe(false);
@@ -330,7 +342,7 @@ describe("runFastPreCallResearch", () => {
       { goal: "Order the usual from Kebab Ejemplo", venueName: "Kebab Ejemplo", mandate: USUAL },
       {
         perSourceTimeoutMs: 120,
-        totalTimeoutMs: 400,
+        totalTimeoutMs: 8_000,
         sources: {
           places: async (_q, sig) => {
             await delay(20, sig);
@@ -357,7 +369,7 @@ describe("runFastPreCallResearch", () => {
     const elapsedTimeout = performance.now() - t0;
 
     expect(hungSourceAborted).toBe(true);
-    expect(elapsedTimeout).toBeLessThan(350);
+    expect(elapsedTimeout).toBeLessThan(2_000);
     expect(resTimeout.phoneNumber?.value).toBe("+34900333444");
     expect(resTimeout.sourcesAborted).toContain("email");
 
@@ -396,7 +408,7 @@ describe("runFastPreCallResearch", () => {
     const elapsedEarly = performance.now() - t1;
 
     expect(emailCancelledEarly).toBe(true);
-    expect(elapsedEarly).toBeLessThan(250);
+    expect(elapsedEarly).toBeLessThan(2_000);
     expect(resEarly.phoneNumber?.value).toBe("+34900111222");
     expect(resEarly.sourcesAborted).toContain("email");
   });

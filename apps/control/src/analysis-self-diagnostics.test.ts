@@ -20,6 +20,14 @@ import { createAnalysisToolBinding } from "./analysis-tools.ts";
 import { Ledger } from "./ledger.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 
+async function until(read: () => boolean) {
+  const deadline = Date.now() + 5_000;
+  while (!read()) {
+    if (Date.now() >= deadline) throw new Error("condition timeout");
+    await Bun.sleep(5);
+  }
+}
+
 const OPERATOR_MODEL: OperatorModelSelection = {
   instanceId: "test",
   model: "test-model",
@@ -499,7 +507,7 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
       delta: "Secret question one with password123",
     });
     analysisSocket.emit({ type: "session.input_audio.speech_stopped" });
-    await Bun.sleep(90);
+    await until(() => readoutSignals.length >= 1);
 
     expect(readoutSignals).toHaveLength(1);
     expect(readoutSignals[0]).toMatchObject({
@@ -528,7 +536,7 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
       delta: "Second question interrupted before audio",
     });
     analysisSocket.emit({ type: "session.input_audio.speech_stopped" });
-    await Bun.sleep(90);
+    await until(() => readoutSignals.length >= 2);
     expect(readoutSignals).toHaveLength(2);
     const q2Seq = Number(readoutSignals[1]?.querySeq);
     expect(q2Seq).toBeGreaterThan(q1Seq);
@@ -541,11 +549,10 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
       delta: "How long did your last answer take?",
     });
     analysisSocket.emit({ type: "session.input_audio.speech_stopped" });
-    await Bun.sleep(100);
-
-    expect(readoutSignals.some((m) => m.querySeq === q2Seq && m.action === "cancel")).toBe(true);
-    expect(readoutSignals.some((m) => Number(m.querySeq) > q2Seq && m.action === "open")).toBe(
-      true,
+    await until(
+      () =>
+        readoutSignals.some((m) => m.querySeq === q2Seq && m.action === "cancel") &&
+        readoutSignals.some((m) => Number(m.querySeq) > q2Seq && m.action === "open"),
     );
 
     const perfSnap = selfDiagnostics.query(sessionId);
@@ -802,7 +809,7 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
       delta: "Check state",
     });
     socket.emit({ type: "session.input_audio.speech_stopped" });
-    await Bun.sleep(180);
+    await until(() => selfDiagnostics.query(sessionId).queries[0]?.stagesMs.brainTotalMs != null);
 
     expect(reselectedState).toMatchObject({ selectedTurnId: "retained" });
     expect(reselectedState).not.toHaveProperty("selectionExpired");
@@ -990,6 +997,10 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
       delta: "First question",
     });
     socket.emit({ type: "session.input_audio.speech_stopped" });
+    const opened = () => readoutSignals.filter(({ action }) => action === "open").length;
+    const statusOf = (querySeq: number) =>
+      selfDiagnostics.query(sessionId).queries.find((query) => query.querySeq === querySeq)?.status;
+    await until(() => opened() === 1);
     await Bun.sleep(60);
     const q1Seq = Number(readoutSignals.at(-1)?.querySeq);
     socket.emit({
@@ -1009,6 +1020,7 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
       delta: "Second question",
     });
     socket.emit({ type: "session.input_audio.speech_stopped" });
+    await until(() => opened() === 2);
     await Bun.sleep(60);
     const q2Seq = Number(readoutSignals.at(-1)?.querySeq);
     socket.emit({
@@ -1030,7 +1042,10 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
       delta: "Third question whose append fails",
     });
     socket.emit({ type: "session.input_audio.speech_stopped" });
-    await Bun.sleep(80);
+    await until(() => {
+      const { action, querySeq } = readoutSignals.at(-1) ?? {};
+      return action === "cancel" && statusOf(Number(querySeq)) === "failed";
+    });
 
     const queries = selfDiagnostics.query(sessionId).queries;
     const q1 = queries.find((q) => q.querySeq === q1Seq);

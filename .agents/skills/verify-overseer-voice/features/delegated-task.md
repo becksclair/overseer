@@ -52,5 +52,5 @@ Use `--converse` for these; a scripted line cannot answer her.
 - **Sent back.** A `TaskProgress` of "The first attempt did not finish; trying again" or "The
   reply covered only part of the request; asking for the rest" marks a quiet second round.
   She must not have announced it, and `TaskCompleted.summary` carries both replies. Neither
-  can be forced from a call; the unit tests in `apps/control/src/runtime.test.ts` ("sending
+  can be forced from a call; the unit tests in `apps/control/src/runtime-tasks.test.ts` ("sending
   work back to the operator") cover the paths.

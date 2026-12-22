@@ -50,7 +50,7 @@ run = "bun run check"
 
 [tasks.test]
 description = "Run the full deterministic test suite"
-run = "bun test"
+run = "bun run test"
 
 [tasks."test:focused"]
 description = "Run selected Bun tests; append paths or filters after --"

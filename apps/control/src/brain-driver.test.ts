@@ -2,21 +2,10 @@
  * The brain as a daemon driver: a real runtime and ledger, the real brain operator over the
  * loopback SSE fixture, and a recording T3 double that is offline unless a test binds to it.
  */
-import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { describe, expect, spyOn, test } from "bun:test";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import {
-  FIREWORKS_1017_MODEL,
-  FIREWORKS_BRAIN_MODEL,
-  type OperatorAction,
-  type OperatorContract,
-  type OperatorEvent,
-  type OperatorManagerContract,
-  type OperatorResult,
-  type OperatorTarget,
-  OperatorUnavailableError,
-} from "@overseer/operator-contract";
+import { FIREWORKS_1017_MODEL, FIREWORKS_BRAIN_MODEL } from "@overseer/operator-contract";
 import { skyDesktopTools } from "./sky-desktop-tools.ts";
 import { desktopFileTools } from "./desktop-files.ts";
 import {
@@ -26,13 +15,10 @@ import {
   DEFAULT_VOICE_SETTINGS,
   TASK_STEER_TRANSCRIPT_TAIL_LIMITS,
   settingsCapabilitiesSchema,
-  type VoiceSettings,
 } from "@overseer/protocol";
-import { OpenAiLiveGateway, type ReplyJudge } from "@overseer/provider-openai";
-import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operator/testing";
+import { OpenAiLiveGateway } from "@overseer/provider-openai";
 import { BrainOperatorManager, FIREWORKS_PROVIDER } from "@overseer/brain-operator";
 import { startCompletionsFixture } from "@overseer/brain-operator/testing/completions";
-import { z } from "zod";
 import {
   command,
   developmentCollective,
@@ -49,276 +35,32 @@ import { skyCuaObserveToolName } from "./sky-cua-observation.ts";
 import { configureGoogleContactsRead, configureGoogleDriveRead } from "./personal-read-startup.ts";
 import { HindsightReceipts, hindsightRequestId } from "./hindsight-receipts.ts";
 import { configureHindsight, startLedgerCapture } from "./hindsight-daemon.ts";
-import { Ledger, type OperatorDriverName } from "./ledger.ts";
+import { Ledger } from "./ledger.ts";
 import { configureObsidianRead, obsidianReadNoteToolName } from "./obsidian-read.ts";
-import {
-  BRAIN_PROJECT_ID,
-  brainFromEnvironment,
-  DEFAULT_BRAIN_MODEL,
-  OperatorDrivers,
-} from "./operator-drivers.ts";
-import { createOperatorRuntime, type OperatorRuntimeOptions } from "./runtime.ts";
+import { BRAIN_PROJECT_ID, DEFAULT_BRAIN_MODEL, OperatorDrivers } from "./operator-drivers.ts";
+import { type OperatorRuntimeOptions } from "./runtime.ts";
 import { startBoundSession } from "./test-support.ts";
 import { TaskEffortChoices } from "./task-effort-choice.ts";
+import {
+  RecordingT3,
+  SETTINGS,
+  captured,
+  collidingPortable,
+  connect,
+  daemonParts,
+  enrollPhone,
+  onCleanup,
+  outcomes,
+  partial,
+  reset,
+  setSnapshotVoices,
+  tandem,
+  until,
+  useBrainDaemon,
+} from "./brain-driver-daemon.ts";
 
-/** The session's own operator setting names a T3 model; the driver comes from the daemon. */
-const SETTINGS: VoiceSettings = {
-  ...DEFAULT_VOICE_SETTINGS,
-  operator: {
-    ...DEFAULT_VOICE_SETTINGS.operator,
-    options: [{ id: "reasoningEffort", value: "low" }],
-  },
-};
+useBrainDaemon();
 
-/** A T3 manager that is offline, except for threads a test bound to it beforehand. */
-class RecordingT3 implements OperatorManagerContract {
-  readonly created: string[] = [];
-  readonly actions: OperatorAction[] = [];
-  readonly #listeners = new Set<(event: OperatorEvent) => void>();
-
-  async create(voiceSessionId: string): Promise<OperatorContract> {
-    this.created.push(voiceSessionId);
-    throw new OperatorUnavailableError("unreachable");
-  }
-
-  async bind(target: OperatorTarget): Promise<OperatorContract> {
-    const listeners = this.#listeners;
-    const actions = this.actions;
-    return {
-      target,
-      async dispatch(action): Promise<OperatorResult> {
-        actions.push(action);
-        if (action.kind === "prompt") {
-          queueMicrotask(() => {
-            for (const emit of listeners) {
-              emit({
-                kind: "assistant-text",
-                threadId: target.threadId,
-                eventId: `t3:${action.commandId}:text`,
-                messageID: "t3-answer",
-                text: "T3 answered",
-                finalized: true,
-              });
-              emit({
-                kind: "completed",
-                threadId: target.threadId,
-                eventId: `t3:${action.commandId}`,
-              });
-            }
-          });
-        }
-        return { kind: "accepted", commandId: action.commandId };
-      },
-      async reconcile() {
-        return undefined;
-      },
-      async events(signal) {
-        const queue: OperatorEvent[] = [];
-        let wake: (() => void) | undefined;
-        const listener = (event: OperatorEvent) => {
-          queue.push(event);
-          wake?.();
-        };
-        listeners.add(listener);
-        signal?.addEventListener("abort", () => wake?.(), { once: true });
-        return (async function* () {
-          try {
-            for (;;) {
-              if (signal?.aborted) return;
-              if (queue.length) yield queue.shift()!;
-              else await new Promise<void>((resolve) => (wake = resolve));
-            }
-          } finally {
-            listeners.delete(listener);
-          }
-        })();
-      },
-    };
-  }
-
-  async deleteTarget(target: OperatorTarget) {
-    return { kind: "verified-absent" as const, target };
-  }
-  async discard() {}
-  settleWhenIdle() {}
-  async catalog() {
-    return { providers: [] };
-  }
-  availability() {
-    return { status: "unavailable" as const, reason: "unreachable" as const };
-  }
-  async probe() {
-    throw new OperatorUnavailableError("unreachable");
-  }
-}
-
-let cleanups: Array<() => unknown> = [];
-afterEach(async () => {
-  for (const cleanup of cleanups.toReversed()) await cleanup();
-  cleanups = [];
-});
-
-async function daemonParts(
-  authenticate?: OperatorRuntimeOptions["authenticate"],
-  fastmail?: OperatorRuntimeOptions["fastmailRead"],
-) {
-  const directory = mkdtempSync(join(tmpdir(), "brain-driver-"));
-  cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
-  const fixture = startCodexSseFixture();
-  cleanups.push(() => fixture.stop());
-  const credentials = await fixtureCredentials();
-  const path = join(directory, "ledger.sqlite");
-  /** Opens the ledger as a daemon started with `OVERSEER_OPERATOR_DRIVER=<driver>` would. */
-  const openLedger = (driver: OperatorDriverName, at = path) => {
-    const ledger = new Ledger(at, SETTINGS);
-    ledger.operatorDriver = driver;
-    return ledger;
-  };
-  const start = async (
-    ledger: Ledger,
-    t3 = new RecordingT3(),
-    brainEnabled = true,
-    judgeReply?: ReplyJudge,
-    wrapBrain?: (manager: OperatorManagerContract) => void,
-    extra: Partial<OperatorRuntimeOptions> = {},
-  ) => {
-    const brain = brainFromEnvironment(
-      {
-        ...(brainEnabled && { OVERSEER_BRAIN_CREDENTIALS: credentials }),
-        OVERSEER_BRAIN_BASE_URL: fixture.baseUrl,
-      },
-      ledger.brainTranscripts.transcripts,
-    );
-    ledger.retireLegacyOperators();
-    wrapBrain?.(brain.manager);
-    const runtime = await createOperatorRuntime({
-      operators: new OperatorDrivers(t3, brain, (voiceSessionId, threadGeneration) =>
-        ledger.operatorGenerationDriver(voiceSessionId, threadGeneration),
-      ),
-      ledger,
-      authenticate,
-      fastmailRead: fastmail,
-      ...(judgeReply && { judgeReply }),
-      ...extra,
-    });
-    return { runtime, t3 };
-  };
-  return { directory, fixture, openLedger, start };
-}
-
-function reset(sessionId: string, connectionEpoch: number, commandId: string, generation: number) {
-  return {
-    ...command(sessionId, connectionEpoch, commandId),
-    type: "SessionReset",
-    payload: { expectedThreadGeneration: generation, expectedContextEpoch: generation },
-  } as const;
-}
-
-async function until(read: () => boolean, timeoutMs = 5_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (!read()) {
-    if (Date.now() >= deadline) throw new Error("condition timeout");
-    await Bun.sleep(10);
-  }
-}
-
-function enrollPhone(ledger: Ledger, deviceId: string) {
-  const enrollment = ledger.createAndroidEnrollmentTicket({
-    origin: "https://fixture.invalid",
-    displayName: "Fixture",
-  });
-  ledger.enrollAndroidDevice({
-    ticket: JSON.parse(enrollment.payload).ticket,
-    deviceId,
-    credential: "a".repeat(43),
-    displayName: "Fixture",
-  });
-}
-
-/** An authenticated control connection for sending commands. */
-async function connect(
-  port: number,
-  sessionId: string,
-  init: Record<string, unknown> = { type: "resume", owner: "desktop" },
-  clientId?: string,
-) {
-  const Socket = WebSocket as unknown as new (
-    url: string,
-    options?: Bun.WebSocketOptions,
-  ) => WebSocket;
-  const socket = new Socket(
-    `ws://127.0.0.1:${port}/v1/control`,
-    clientId ? { headers: { "x-client-id": clientId } } : undefined,
-  );
-  await new Promise<void>((resolve) =>
-    socket.addEventListener("open", () => resolve(), { once: true }),
-  );
-  const errors: string[] = [];
-  const session = Promise.withResolvers<number>();
-  socket.addEventListener("message", ({ data }) => {
-    const message = JSON.parse(String(data));
-    if (message.type === "session") session.resolve(message.connectionEpoch);
-    if (message.type === "error") errors.push(message.error.message);
-  });
-  socket.send(JSON.stringify({ sessionId, provider: "openai", ...init }));
-  const epoch = await session.promise;
-  return {
-    epoch,
-    errors,
-    send: (message: unknown) => socket.send(JSON.stringify(message)),
-    close: () => socket.close(),
-  };
-}
-
-/** A reply judge that always finds part of the request unanswered. */
-const partial: ReplyJudge = async () => "partial";
-
-/** What memory capture may keep from a session's first brain generation. */
-const captured = (ledger: Ledger, voiceSessionId: string) =>
-  ledger.brainTranscripts
-    .readPage({ voiceSessionId, threadGeneration: 1 }, 0, 1_000)
-    .flatMap((row) => (row.capture ? [row.capture] : []));
-
-const outcomes = (ledger: Ledger, sessionId: string) =>
-  ledger
-    .replay(sessionId, 0)
-    .events.filter((event) => event.type === "TaskCompleted" || event.type === "TaskFailed");
-
-/** Rewrites only the voices frozen in a session's persona snapshot. */
-function setSnapshotVoices(ledger: Ledger, sessionId: string, voices: unknown) {
-  const row = ledger.database
-    .query<{ snapshot_json: string }, [string]>(
-      "SELECT snapshot_json FROM session_persona_snapshots WHERE session_id = ?",
-    )
-    .get(sessionId)!;
-  ledger.database
-    .query("UPDATE session_persona_snapshots SET snapshot_json = ? WHERE session_id = ?")
-    .run(JSON.stringify({ ...JSON.parse(row.snapshot_json), voices }), sessionId);
-}
-
-function collidingPortable(name: string) {
-  let invocations = 0;
-  const portableRead: OperatorRuntimeOptions["portableRead"] = {
-    bind: () => ({
-      tools: [{ name, description: "Fixture collision", inputSchema: z.strictObject({}) }],
-      async invoke() {
-        invocations++;
-        throw new Error("Portable read shadowed the reserved tool");
-      },
-    }),
-  };
-  return { portableRead, invocations: () => invocations };
-}
-
-const tandem = (effort: string) => ({
-  name: effort,
-  description: `${effort} effort`,
-  model: {
-    instanceId: "openai-codex",
-    model: DEFAULT_BRAIN_MODEL,
-    options: [{ id: "reasoningEffort", value: effort }],
-  },
-});
 describe("brain driver", () => {
   test("current model reports the typed task's wire effort through history and restart", async () => {
     const { fixture, openLedger, start } = await daemonParts(() => ({ kind: "admin" }));
@@ -1208,7 +950,7 @@ describe("brain driver", () => {
     const ledger = openLedger("brain");
     const t3 = new RecordingT3();
     const fixture = startCompletionsFixture();
-    cleanups.push(() => fixture.stop());
+    onCleanup(() => fixture.stop());
     const keyFile = join(directory, "fixture-key");
     writeFileSync(keyFile, "fw_synthetic\n", { mode: 0o600 });
     const manager = new BrainOperatorManager({
@@ -1878,7 +1620,7 @@ describe("brain driver", () => {
     const obsidian = (await configureObsidianRead(vault, () => {
       throw new Error("The fixture vault must be usable");
     }))!;
-    cleanups.push(() => obsidian[Symbol.dispose]());
+    onCleanup(() => obsidian[Symbol.dispose]());
     const ledger = openLedger("brain");
     const { runtime, t3 } = await start(ledger, new RecordingT3(), true, undefined, undefined, {
       obsidianRead: () => obsidian,
@@ -2173,230 +1915,6 @@ describe("brain driver", () => {
     }
   });
 
-  test("a desktop Brain task creates one reminder only after the owner allows its card, and it fires once", async () => {
-    const authorization = "Bearer synthetic-create-fixture";
-    const { fixture, openLedger, start } = await daemonParts(
-      (request) => request.headers.get("authorization") === authorization,
-    );
-    const ledger = openLedger("brain");
-    const store = ledger.reminders;
-    const { runtime, t3 } = await start(ledger);
-    const connectOwner = async (sessionId: string, capable: boolean) => {
-      const socket = new (WebSocket as unknown as {
-        new (url: string, options: { headers: Record<string, string> }): WebSocket;
-      })(`ws://127.0.0.1:${runtime.port!}/v1/control`, { headers: { authorization } });
-      const messages: Array<Record<string, any>> = [];
-      socket.addEventListener("message", (event) => messages.push(JSON.parse(String(event.data))));
-      await new Promise((resolve) => socket.addEventListener("open", resolve, { once: true }));
-      socket.send(
-        JSON.stringify({
-          type: "start",
-          sessionId,
-          provider: "openai",
-          owner: "desktop",
-          ...(capable ? { reminderCreateCards: 1 } : {}),
-        }),
-      );
-      await until(() => messages.some((message) => message.type === "session"));
-      const { connectionEpoch } = messages.find((message) => message.type === "session")!;
-      return { socket, messages, connectionEpoch };
-    };
-    const items = () => ledger.database.query("SELECT run_id FROM reminder_items").all();
-    try {
-      // A client that doesn't show create cards is never offered the tool or sent a card.
-      const legacy = await connectOwner("create-legacy", false);
-      legacy.socket.send(
-        JSON.stringify(
-          task("create-legacy", legacy.connectionEpoch, "legacy", "call:list_reminders {}"),
-        ),
-      );
-      await until(() => outcomes(ledger, "create-legacy").length === 1);
-      expect(fixture.requests[0]!.tools).toContain("list_reminders");
-      expect(fixture.requests[0]!.tools).not.toContain("create_reminder");
-      expect(legacy.messages.some((message) => message.type === "reminder.create")).toBe(false);
-      legacy.socket.close();
-
-      const owner = await connectOwner("create-owner", true);
-      const sessionId = "create-owner";
-      const cards = () =>
-        owner.messages.filter((m) => m.type === "reminder.create").map((m) => m.create);
-      const before = fixture.requests.length;
-      // Due a few seconds out, so the daemon's own clock delivers it during the test.
-      const dueAt = new Date(Math.ceil((Date.now() + 3_000) / 1000) * 1000).toISOString();
-      const effect = task(
-        sessionId,
-        owner.connectionEpoch,
-        "create",
-        `call:create_reminder ${JSON.stringify({ title: "Synthetic call back", dueAt, timezone: "UTC" })}`,
-      );
-      owner.socket.send(JSON.stringify(effect));
-      await until(() => cards().some((card) => card?.state === "pending"));
-      expect(fixture.requests[before]!.tools).toContain("create_reminder");
-      const card = cards().findLast((create) => create?.state === "pending")!;
-      expect(card).toMatchObject({
-        taskId: effect.taskId,
-        title: "Synthetic call back",
-        dueAt,
-        timezone: "UTC",
-      });
-      expect(card.expiresAt).toBeLessThanOrEqual(Date.parse(dueAt));
-      // Nothing exists until the owner answers the card.
-      expect(store.scheduled()).toEqual([]);
-      owner.socket.send(
-        JSON.stringify({
-          ...command(sessionId, owner.connectionEpoch, "allow-create"),
-          taskId: effect.taskId,
-          type: "ApprovalRespond",
-          payload: { approvalId: card.approvalId, decision: "approve" },
-        }),
-      );
-      await until(() => outcomes(ledger, sessionId).length === 1);
-      expect(store.scheduled()).toMatchObject([
-        { title: "Synthetic call back", kind: "once", dueAt, timezone: "UTC" },
-      ]);
-      const created = { kind: "approval", approvalId: card.approvalId, outcome: "created" };
-      expect(fixture.requests.at(-1)!.toolOutputs.at(-1)).toContain(JSON.stringify(created));
-      expect(cards().at(-1)).toEqual({
-        state: "resolved",
-        approvalId: card.approvalId,
-        outcome: "created",
-      });
-
-      // The re-armed clock delivers it once at its instant, and only once.
-      await until(() => items().length === 1, 10_000);
-      await Bun.sleep(1_500);
-      expect(items()).toHaveLength(1);
-      expect(store.scheduled()).toEqual([]);
-      expect(t3.created).toEqual([]);
-      expect(t3.actions).toEqual([]);
-      owner.socket.close();
-    } finally {
-      await runtime.close();
-      ledger.close();
-    }
-  }, 20_000);
-
-  test("a desktop Brain task moves a one-off reminder only after the owner allows its card, re-arming the clock", async () => {
-    const authorization = "Bearer synthetic-move-fixture";
-    const { fixture, openLedger, start } = await daemonParts(
-      (request) => request.headers.get("authorization") === authorization,
-    );
-    const ledger = openLedger("brain");
-    const store = ledger.reminders;
-    const now = Date.now();
-    const second = (offset: number) => new Date(Math.ceil((now + offset) / 1000) * 1000);
-    // Postponed past the test: the clock is armed for its old instant when the move lands.
-    const postponedFrom = second(12_000).toISOString();
-    const { reminder: postponed } = store.create(
-      { title: "Synthetic postponed", dueAt: postponedFrom, timezone: "UTC" },
-      now,
-    );
-    // Brought forward: the clock would otherwise sleep for a minute.
-    const { reminder: advanced } = store.create(
-      { title: "Synthetic advanced", dueAt: second(60_000).toISOString(), timezone: "UTC" },
-      now,
-    );
-    const { runtime, t3 } = await start(ledger);
-    const connectOwner = async (sessionId: string, cards: Record<string, 1>) => {
-      const socket = new (WebSocket as unknown as {
-        new (url: string, options: { headers: Record<string, string> }): WebSocket;
-      })(`ws://127.0.0.1:${runtime.port!}/v1/control`, { headers: { authorization } });
-      const messages: Array<Record<string, any>> = [];
-      socket.addEventListener("message", (event) => messages.push(JSON.parse(String(event.data))));
-      await new Promise((resolve) => socket.addEventListener("open", resolve, { once: true }));
-      socket.send(
-        JSON.stringify({
-          type: "start",
-          sessionId,
-          provider: "openai",
-          owner: "desktop",
-          ...cards,
-        }),
-      );
-      await until(() => messages.some((message) => message.type === "session"));
-      const { connectionEpoch } = messages.find((message) => message.type === "session")!;
-      return { socket, messages, connectionEpoch };
-    };
-    const fired = () =>
-      ledger.database
-        .query<{ title: string }, []>("SELECT title FROM reminder_items")
-        .all()
-        .map(({ title }) => title);
-    try {
-      // A client that shows create cards but not move cards is never offered the tool.
-      const legacy = await connectOwner("move-legacy", { reminderCreateCards: 1 });
-      legacy.socket.send(
-        JSON.stringify(
-          task("move-legacy", legacy.connectionEpoch, "legacy", "call:list_reminders {}"),
-        ),
-      );
-      await until(() => outcomes(ledger, "move-legacy").length === 1);
-      expect(fixture.requests[0]!.tools).toContain("create_reminder");
-      expect(fixture.requests[0]!.tools).not.toContain("move_reminder");
-      expect(legacy.messages.some((message) => message.type === "reminder.move")).toBe(false);
-      legacy.socket.close();
-
-      const sessionId = "move-owner";
-      const owner = await connectOwner(sessionId, { reminderCreateCards: 1, reminderMoveCards: 1 });
-      const cards = () =>
-        owner.messages.filter((m) => m.type === "reminder.move").map((m) => m.move);
-      const move = async (label: string, reminderId: string, dueAt: string, settled: number) => {
-        const before = fixture.requests.length;
-        const effect = task(
-          sessionId,
-          owner.connectionEpoch,
-          label,
-          `call:move_reminder ${JSON.stringify({ reminderId, dueAt })}`,
-        );
-        owner.socket.send(JSON.stringify(effect));
-        await until(() =>
-          cards().some((card) => card?.state === "pending" && card.taskId === effect.taskId),
-        );
-        expect(fixture.requests[before]!.tools).toContain("move_reminder");
-        const card = cards().findLast((pending) => pending?.taskId === effect.taskId)!;
-        expect(card).toMatchObject({ reminderId, toDueAt: dueAt, timezone: "UTC" });
-        owner.socket.send(
-          JSON.stringify({
-            ...command(sessionId, owner.connectionEpoch, `allow-${label}`),
-            taskId: effect.taskId,
-            type: "ApprovalRespond",
-            payload: { approvalId: card.approvalId, decision: "approve" },
-          }),
-        );
-        await until(() => outcomes(ledger, sessionId).length === settled);
-        const moved = { kind: "approval", approvalId: card.approvalId, outcome: "moved" };
-        expect(fixture.requests.at(-1)!.toolOutputs.at(-1)).toContain(JSON.stringify(moved));
-      };
-
-      const postponedTo = second(120_000).toISOString();
-      await move("postpone", postponed.id, postponedTo, 1);
-      const advancedTo = new Date(Math.ceil((Date.now() + 4_000) / 1000) * 1000).toISOString();
-      await move("advance", advanced.id, advancedTo, 2);
-      expect(store.scheduled()).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({ id: postponed.id, dueAt: postponedTo }),
-          expect.objectContaining({ id: advanced.id, dueAt: advancedTo }),
-        ]),
-      );
-
-      // The re-armed clock delivers the earlier move at its new instant, not a minute later.
-      await until(() => fired().length === 1, 8_000);
-      // Without a re-arm the clock would first wake at the postponed reminder's old instant.
-      expect(Date.now()).toBeLessThan(Date.parse(postponedFrom));
-      expect(fired()).toEqual(["Synthetic advanced"]);
-      // The postponed one stays silent through its old instant.
-      await until(() => Date.now() > Date.parse(postponedFrom) + 1_500, 10_000);
-      expect(fired()).toEqual(["Synthetic advanced"]);
-      expect(store.scheduled()).toMatchObject([{ id: postponed.id, dueAt: postponedTo }]);
-      expect(t3.created).toEqual([]);
-      expect(t3.actions).toEqual([]);
-      owner.socket.close();
-    } finally {
-      await runtime.close();
-      ledger.close();
-    }
-  }, 30_000);
-
   test.each([
     "read",
     "act",
@@ -2457,7 +1975,7 @@ describe("brain driver", () => {
       const stopCapture = memory && startLedgerCapture(ledger, memory, error);
       const t3 = new RecordingT3();
       const fixture = startCompletionsFixture();
-      cleanups.push(() => fixture.stop());
+      onCleanup(() => fixture.stop());
       const keyFile = join(directory, "desktop-key");
       writeFileSync(keyFile, "fw_synthetic\n", { mode: 0o600 });
       const manager = new BrainOperatorManager({
@@ -3366,7 +2884,7 @@ describe("brain driver", () => {
         else if (scenario === "owner") {
           const replacement = await connect(runtime.port!, sessionId);
           epoch = replacement.epoch;
-          cleanups.push(replacement.close);
+          onCleanup(replacement.close);
         } else if (scenario === "disabled") receipts.disableCapture(receipts.captureDestination()!);
         else if (scenario === "reset") {
           owner.send(reset(sessionId, epoch, "reset", 1));
@@ -3569,12 +3087,12 @@ describe("brain driver", () => {
       (request) => request.headers.get("authorization") === authorization,
     );
     const memory = startHindsightStub();
-    cleanups.push(() => memory.stop());
+    onCleanup(() => memory.stop());
     const ledger = openLedger("brain");
     const hindsight = configureHindsight(ledger.database, memory.environment, (message) => {
       throw new Error(message);
     })!;
-    cleanups.push(() => hindsight.close());
+    onCleanup(() => hindsight.close());
 
     // A GPT-Live sideband double: the spoken delegation arrives on it, and the callback leaves on it.
     let push: ((frame: Record<string, unknown>) => void) | undefined;
@@ -4252,7 +3770,7 @@ describe("brain driver", () => {
     const keyFile = join(directory, "fireworks.key");
     writeFileSync(keyFile, "fw_synthetic\n", { mode: 0o600 });
     const fireworks = startCompletionsFixture();
-    cleanups.push(() => fireworks.stop());
+    onCleanup(() => fireworks.stop());
 
     const crash = join(directory, "during-upload.sqlite");
     let incomplete = false;
@@ -4383,7 +3901,7 @@ describe("brain driver", () => {
     const keyFile = join(directory, "fireworks.key");
     writeFileSync(keyFile, "fw_synthetic\n", { mode: 0o600 });
     const fireworks = startCompletionsFixture();
-    cleanups.push(() => fireworks.stop());
+    onCleanup(() => fireworks.stop());
 
     const fwLedger = openLedger("brain");
     const fwManager = new BrainOperatorManager({
@@ -4569,7 +4087,7 @@ describe("brain driver", () => {
   test("a checkpoint cutover keeps bound generations on 1017 and starts new ones on 1214", async () => {
     const { directory, fixture: codex, openLedger, start } = await daemonParts();
     const fixture = startCompletionsFixture();
-    cleanups.push(() => fixture.stop());
+    onCleanup(() => fixture.stop());
     const wire: string[] = [];
     fixture.inspect((messages) => void wire.push(JSON.stringify(messages)));
     const keyFile = join(directory, "fixture-key");

@@ -177,7 +177,8 @@ unixTest("release an abandoned stream even when the camera keeps sending frames"
     let seq = 1;
     const producer = setInterval(() => socket.write(record(++seq)), 45);
     try {
-      await once(socket, "close");
+      // Not events.once, which rejects when a frame written during the hang-up fails first.
+      await new Promise((resolve) => socket.once("close", resolve));
       expect(await source.read()).toBe("ended");
     } finally {
       clearInterval(producer);
