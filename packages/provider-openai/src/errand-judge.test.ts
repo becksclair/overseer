@@ -245,3 +245,41 @@ test.each([
     expect(review?.objectiveResolved).toBe(true);
   },
 );
+
+test("repeated notice in one venue turn gives one choice without conflating different sources", async () => {
+  const turns = [
+    {
+      speaker: "venue" as const,
+      text: "Con cinco horas de antelación, eso, con cinco horas de antelación",
+    },
+    { speaker: "venue" as const, text: "Con cinco horas de antelación" },
+  ];
+  const value = "Con cinco horas de antelación";
+  let ids: string[] = [];
+  const judge = createErrandJudge({
+    apiKey: "fixture",
+    fetch: (async (_, opts) => {
+      const { questions } = JSON.parse(String(opts?.body));
+      ids = questions
+        .find((q: { name: string }) => q.name === "notice")
+        .choices.map((c: { value: string }) => c.value);
+      return Response.json({
+        answers: ["answered", "turn_0", "term_0", "omit", "omit"].map((choice) => ({
+          choice,
+          confidence: 1,
+        })),
+      });
+    }) as typeof fetch,
+  });
+  const result = await judge({
+    goal: "Aviso necesario",
+    turns,
+    conditions: [
+      { turn: 0, kind: "notice", value },
+      { turn: 0, kind: "notice", value: value.toLowerCase() },
+      { turn: 1, kind: "notice", value },
+    ],
+  });
+  expect(ids).toEqual(["none", "required", "term_0", "term_1"]);
+  expect(result?.conditions?.notice).toEqual({ turn: 0, value });
+});

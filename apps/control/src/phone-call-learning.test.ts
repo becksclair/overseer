@@ -1541,19 +1541,22 @@ describe("phone-call learning loop — security & correctness regressions", () =
 });
 
 test.each(["en", "es-ES"] as const)(
-  "outbound errands keep private work cues out of the public phone prompt in %s",
+  "external calls share conversational freedom and protect internal work in %s",
   (locale) => {
-    const { instructions } = buildExternalPublicPhoneInstructions({
-      persona: makePublicPersona(locale),
-      phoneLine: DEFAULT_PHONE_LINE,
-      callDirection: "outbound",
-      allowOwnerEscalation: true,
-      skyphoneSkills: [],
-    });
-    expect(instructions).not.toContain("Un tarareo, un pensamiento");
-    expect(instructions).not.toContain("Silencio al cambiar de modo");
-    expect(instructions).toContain(
-      locale === "en" ? "listen in complete silence" : "escucha en silencio absoluto",
+    const build = (callDirection: "inbound" | "outbound") =>
+      buildExternalPublicPhoneInstructions({
+        persona: makePublicPersona(locale),
+        phoneLine: DEFAULT_PHONE_LINE,
+        callDirection,
+        allowOwnerEscalation: true,
+        skyphoneSkills: [],
+      }).instructions;
+    const instructions = build("outbound");
+    expect(instructions.split("## Phone Call Runtime Context")[0]).toBe(
+      build("inbound").split("## Phone Call Runtime Context")[0],
+    );
+    expect(instructions).not.toMatch(
+      /Silencio al cambiar de modo|silencio absoluto|complete silence|without humming|sin tarareos/,
     );
     expect(instructions).toContain("end_phone_call");
     expect(instructions).toContain("escalate_to_owner");

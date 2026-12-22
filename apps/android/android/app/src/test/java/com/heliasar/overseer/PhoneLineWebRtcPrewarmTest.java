@@ -88,15 +88,6 @@ public final class PhoneLineWebRtcPrewarmTest {
         assertEquals(1L, gate.forwardedCaptureFrames());
         assertEquals(1L, gate.forwardedPlaybackFrames());
 
-        gate.holdAssistantPlayback(true, 13_000L);
-        assertFalse(gate.allowPlaybackToTelephony(13_010L));
-        assertTrue(gate.allowCaptureToModel());
-        assertEquals(1L, gate.forwardedPlaybackFrames());
-        gate.holdAssistantPlayback(false, 13_020L);
-        assertTrue(gate.allowPlaybackToTelephony(13_020L));
-        gate.holdAssistantPlayback(true, 14_000L);
-        assertFalse(gate.allowPlaybackToTelephony(18_999L));
-        assertTrue(gate.allowPlaybackToTelephony(19_000L));
         assertFalse(gate.recordCalls());
     }
 

@@ -316,16 +316,6 @@ final class PhoneLineNativeWebRtcSession {
             }
         }
 
-        private volatile long quietUntilMs;
-
-        void holdAssistantPlayback(boolean quiet, long nowMs) {
-            quietUntilMs = quiet ? nowMs + 5000L : 0L;
-        }
-
-        boolean allowPlaybackToTelephony(long nowMs) {
-            return nowMs >= quietUntilMs && allowPlaybackToTelephony();
-        }
-
         /** Gate for model playback frames going to telephony audio (returns false until ACTIVE). */
         boolean allowPlaybackToTelephony() {
             synchronized (gateLock) {
@@ -1285,14 +1275,6 @@ final class PhoneLineNativeWebRtcSession {
                             : msg.optString("message", "Control rejected phone_call session");
                         errorRef.set(errMsg);
                         ackLatch.countDown();
-                    } else if ("phone_call_wait".equals(type)
-                            && PhoneLineCallState.DIRECTION_OUTBOUND.equals(callDirection)
-                            && allocatedSessionId.equals(msg.optString("sessionId", ""))
-                            && connectionEpoch > 0 && connectionEpoch == msg.optInt("connectionEpoch", -1)) {
-                        // Only suppress new assistant frames. Never flush a queued goodbye
-                        // or stop receiving the other side. Fail open if control disconnects.
-                        mediaGate.holdAssistantPlayback(msg.optBoolean("quiet", false),
-                                android.os.SystemClock.elapsedRealtime());
                     } else if ("phone_call_ended".equals(type)) {
                         stop("daemon_phone_call_ended");
                     }
@@ -1637,7 +1619,7 @@ final class PhoneLineNativeWebRtcSession {
         long absoluteCaptureTimestampMs
     ) {
         if (closed.get()
-                || !mediaGate.allowPlaybackToTelephony(android.os.SystemClock.elapsedRealtime())
+                || !mediaGate.allowPlaybackToTelephony()
                 || txGate.isDtmfActive()
                 || bitsPerSample != 16
                 || numberOfFrames <= 0
