@@ -450,6 +450,42 @@ const browserFocusedApp = (overrides: Record<string, unknown> = {}) => ({
 
 const browserCapabilities = ["appshot_capture.v1", "linux.window_state.v1", "linux.browser_url.v1"];
 
+/** A browser window behind a live observation socket; `snapshot` is read on every state request. */
+async function observedBrowser(options: {
+  deniedDomains: string;
+  capabilities?: readonly string[];
+  snapshot: () => Record<string, unknown>;
+}) {
+  const fixture = setupLinux({
+    env: { OVERSEER_SNAPSHOT_DENIED_DOMAINS: options.deniedDomains },
+    rows: [browserRow()],
+    health: {
+      ok: true,
+      service_socket: join(home, "xdg-runtime", "sky-cua", "service.sock"),
+      capabilities: [...(options.capabilities ?? browserCapabilities)],
+    },
+  });
+  const fake = await startLinuxObservationSocket(fixture.socket, {
+    rows: () => linuxRows,
+    windowState: () => ({ type: "get_app_state_for_window", snapshot: options.snapshot() }),
+  });
+  return { fixture, fake };
+}
+
+async function expectBrowserRefused(fixture: ReturnType<typeof setupLinux>): Promise<void> {
+  let captures = 0;
+  const capture = linuxWindowObservation(fixture.env, home, async () => {
+    captures++;
+    return new Uint8Array([1, 2, 3]);
+  })!;
+  const error = await capture(browserTarget, new AbortController().signal, () => true).catch(
+    (reason: unknown) => reason,
+  );
+  expect(error).toBeInstanceOf(Error);
+  expect((error as Error).message).toBe("Window observation unavailable");
+  expect(captures).toBe(0);
+}
+
 test("linux observation verifies non-denied browser URLs and local schemes over Unix socket", async () => {
   for (const allowedUrl of [
     "https://docs.example.com/guide",
@@ -461,21 +497,9 @@ test("linux observation verifies non-denied browser URLs and local schemes over 
     "edge://settings",
   ]) {
     let currentUrl: string | null | undefined = allowedUrl;
-    const fixture = setupLinux({
-      env: { OVERSEER_SNAPSHOT_DENIED_DOMAINS: "bank.example,secret.test" },
-      rows: [browserRow()],
-      health: {
-        ok: true,
-        service_socket: join(home, "xdg-runtime", "sky-cua", "service.sock"),
-        capabilities: browserCapabilities,
-      },
-    });
-    const fake = await startLinuxObservationSocket(fixture.socket, {
-      rows: () => linuxRows,
-      windowState: () => ({
-        type: "get_app_state_for_window",
-        snapshot: { focused_app: browserFocusedApp(), browser_url: currentUrl },
-      }),
+    const { fixture, fake } = await observedBrowser({
+      deniedDomains: "bank.example,secret.test",
+      snapshot: () => ({ focused_app: browserFocusedApp(), browser_url: currentUrl }),
     });
     try {
       const png = new Uint8Array([7, 8, 9]);
@@ -538,37 +562,15 @@ test.each([
 ] as const)(
   "linux observation rejects browser window with %s fail-closed",
   async (_label, browserUrl) => {
-    const fixture = setupLinux({
-      env: { OVERSEER_SNAPSHOT_DENIED_DOMAINS: "bank.example" },
-      rows: [browserRow()],
-      health: {
-        ok: true,
-        service_socket: join(home, "xdg-runtime", "sky-cua", "service.sock"),
-        capabilities: browserCapabilities,
-      },
-    });
-    const fake = await startLinuxObservationSocket(fixture.socket, {
-      rows: () => linuxRows,
-      windowState: () => ({
-        type: "get_app_state_for_window",
-        snapshot:
-          browserUrl === undefined
-            ? { focused_app: browserFocusedApp() }
-            : { focused_app: browserFocusedApp(), browser_url: browserUrl },
-      }),
+    const { fixture, fake } = await observedBrowser({
+      deniedDomains: "bank.example",
+      snapshot: () =>
+        browserUrl === undefined
+          ? { focused_app: browserFocusedApp() }
+          : { focused_app: browserFocusedApp(), browser_url: browserUrl },
     });
     try {
-      let captures = 0;
-      const capture = linuxWindowObservation(fixture.env, home, async () => {
-        captures++;
-        return new Uint8Array([1, 2, 3]);
-      })!;
-      const error = await capture(browserTarget, new AbortController().signal, () => true).catch(
-        (reason: unknown) => reason,
-      );
-      expect(error).toBeInstanceOf(Error);
-      expect((error as Error).message).toBe("Window observation unavailable");
-      expect(captures).toBe(0);
+      await expectBrowserRefused(fixture);
       expect(fake.requests.filter((req) => req.type === "get_app_state_for_window")).toHaveLength(
         1,
       );
@@ -586,24 +588,12 @@ test.each([
   "linux observation rejects post-capture URL TOCTOU (%s) and zeroes PNG",
   async (_label, postUrl) => {
     let currentUrl: string | undefined = "https://docs.example.com/start";
-    const fixture = setupLinux({
-      env: { OVERSEER_SNAPSHOT_DENIED_DOMAINS: "bank.example" },
-      rows: [browserRow()],
-      health: {
-        ok: true,
-        service_socket: join(home, "xdg-runtime", "sky-cua", "service.sock"),
-        capabilities: browserCapabilities,
-      },
-    });
-    const fake = await startLinuxObservationSocket(fixture.socket, {
-      rows: () => linuxRows,
-      windowState: () => ({
-        type: "get_app_state_for_window",
-        snapshot:
-          currentUrl === undefined
-            ? { focused_app: browserFocusedApp() }
-            : { focused_app: browserFocusedApp(), browser_url: currentUrl },
-      }),
+    const { fixture, fake } = await observedBrowser({
+      deniedDomains: "bank.example",
+      snapshot: () =>
+        currentUrl === undefined
+          ? { focused_app: browserFocusedApp() }
+          : { focused_app: browserFocusedApp(), browser_url: currentUrl },
     });
     try {
       const png = new Uint8Array([9, 8, 7]);
@@ -633,34 +623,16 @@ test.each([
 ] as const)(
   "linux observation stays fail-closed on legacy daemons with %s",
   async (_label, capabilities) => {
-    const fixture = setupLinux({
-      env: { OVERSEER_SNAPSHOT_DENIED_DOMAINS: "bank.example" },
-      rows: [browserRow()],
-      health: {
-        ok: true,
-        service_socket: join(home, "xdg-runtime", "sky-cua", "service.sock"),
-        capabilities: [...capabilities],
-      },
-    });
-    const fake = await startLinuxObservationSocket(fixture.socket, {
-      rows: () => linuxRows,
-      windowState: () => ({
-        type: "get_app_state_for_window",
-        snapshot: { focused_app: browserFocusedApp(), browser_url: "https://docs.example.com" },
+    const { fixture, fake } = await observedBrowser({
+      deniedDomains: "bank.example",
+      capabilities,
+      snapshot: () => ({
+        focused_app: browserFocusedApp(),
+        browser_url: "https://docs.example.com",
       }),
     });
     try {
-      let captures = 0;
-      const capture = linuxWindowObservation(fixture.env, home, async () => {
-        captures++;
-        return new Uint8Array([1, 2, 3]);
-      })!;
-      const error = await capture(browserTarget, new AbortController().signal, () => true).catch(
-        (reason: unknown) => reason,
-      );
-      expect(error).toBeInstanceOf(Error);
-      expect((error as Error).message).toBe("Window observation unavailable");
-      expect(captures).toBe(0);
+      await expectBrowserRefused(fixture);
       expect(fake.requests.filter((req) => req.type === "get_app_state_for_window")).toHaveLength(
         0,
       );
@@ -724,34 +696,12 @@ test.each([
 ] as const)(
   "linux observation canonicalizes denied domains and fails closed (%s)",
   async (_label, deniedDomains, browserUrl) => {
-    const fixture = setupLinux({
-      env: { OVERSEER_SNAPSHOT_DENIED_DOMAINS: deniedDomains },
-      rows: [browserRow()],
-      health: {
-        ok: true,
-        service_socket: join(home, "xdg-runtime", "sky-cua", "service.sock"),
-        capabilities: browserCapabilities,
-      },
-    });
-    const fake = await startLinuxObservationSocket(fixture.socket, {
-      rows: () => linuxRows,
-      windowState: () => ({
-        type: "get_app_state_for_window",
-        snapshot: { focused_app: browserFocusedApp(), browser_url: browserUrl },
-      }),
+    const { fixture, fake } = await observedBrowser({
+      deniedDomains: deniedDomains,
+      snapshot: () => ({ focused_app: browserFocusedApp(), browser_url: browserUrl }),
     });
     try {
-      let captures = 0;
-      const capture = linuxWindowObservation(fixture.env, home, async () => {
-        captures++;
-        return new Uint8Array([1, 2, 3]);
-      })!;
-      const error = await capture(browserTarget, new AbortController().signal, () => true).catch(
-        (reason: unknown) => reason,
-      );
-      expect(error).toBeInstanceOf(Error);
-      expect((error as Error).message).toBe("Window observation unavailable");
-      expect(captures).toBe(0);
+      await expectBrowserRefused(fixture);
     } finally {
       fake.stop();
     }
@@ -767,37 +717,15 @@ test.each([
 ] as const)(
   "linux observation fails closed when get_app_state_for_window has %s",
   async (_label, focusedApp) => {
-    const fixture = setupLinux({
-      env: { OVERSEER_SNAPSHOT_DENIED_DOMAINS: "bank.example" },
-      rows: [browserRow()],
-      health: {
-        ok: true,
-        service_socket: join(home, "xdg-runtime", "sky-cua", "service.sock"),
-        capabilities: browserCapabilities,
-      },
-    });
-    const fake = await startLinuxObservationSocket(fixture.socket, {
-      rows: () => linuxRows,
-      windowState: () => ({
-        type: "get_app_state_for_window",
-        snapshot:
-          focusedApp === undefined
-            ? { browser_url: "https://docs.example.com/guide" }
-            : { focused_app: focusedApp, browser_url: "https://docs.example.com/guide" },
-      }),
+    const { fixture, fake } = await observedBrowser({
+      deniedDomains: "bank.example",
+      snapshot: () =>
+        focusedApp === undefined
+          ? { browser_url: "https://docs.example.com/guide" }
+          : { focused_app: focusedApp, browser_url: "https://docs.example.com/guide" },
     });
     try {
-      let captures = 0;
-      const capture = linuxWindowObservation(fixture.env, home, async () => {
-        captures++;
-        return new Uint8Array([1, 2, 3]);
-      })!;
-      const error = await capture(browserTarget, new AbortController().signal, () => true).catch(
-        (reason: unknown) => reason,
-      );
-      expect(error).toBeInstanceOf(Error);
-      expect((error as Error).message).toBe("Window observation unavailable");
-      expect(captures).toBe(0);
+      await expectBrowserRefused(fixture);
       expect(fake.requests.filter((req) => req.type === "get_app_state_for_window")).toHaveLength(
         1,
       );

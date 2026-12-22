@@ -219,6 +219,62 @@ async function openPhoneSession(
   };
 }
 
+type Wave1Fixture = Awaited<ReturnType<typeof createWave1Fixture>>;
+
+const OWNER_INBOUND_CALL = {
+  sessionChannel: "phone_call",
+  callerNumber: OWNER_NUMBER,
+  callDirection: "inbound",
+} as const;
+
+async function requireOwnerPassphrase(fixture: Wave1Fixture): Promise<void> {
+  await putPhoneLineSettings(fixture.runtime, {
+    ownerPhoneNumbers: [OWNER_NUMBER],
+    ownerNumberTestBypass: false,
+    ownerPassphrase: PASSPHRASE,
+  });
+}
+
+/** The locked ceiling: `end_phone_call` is the only tool, and every other route is denied. */
+async function expectOnlyHangUpAllowed(
+  fixture: Wave1Fixture,
+  session: Awaited<ReturnType<typeof openPhoneSession>>,
+  sessionId: string,
+  lockedTools: OperatorToolBinding,
+): Promise<void> {
+  expect(toolNames(lockedTools)).toEqual(["end_phone_call"]);
+  for (const blocked of [
+    "send_dtmf",
+    readPersonalReferenceToolName,
+    "phone_calendar_list",
+    paCalendarCreateEventToolName,
+    appendNowFollowupToolName,
+    lookupPersonalContextToolName,
+    "public_web_search",
+    "public_web_fetch",
+    "escalate_to_owner",
+    "list_watch_rules",
+    "portable_owner_read",
+    "onepassword_list_items",
+    "spawn_agent",
+    "node_repl",
+    "obsidian_read_note",
+  ]) {
+    expect(toolNames(lockedTools)).not.toContain(blocked);
+    expect(
+      await lockedTools.invoke(blocked, {}, { toolCallId: `locked-${blocked}` }),
+    ).toMatchObject({ kind: "denied" });
+  }
+  expect(
+    await fixture.runtime.invokePhoneCallTool({
+      sessionId,
+      providerSessionId: session.providerSessionId,
+      name: "send_dtmf",
+      arguments: { digits: "1" },
+    }),
+  ).toMatchObject({ kind: "denied" });
+}
+
 function setDefaultPersona(ledger: Ledger, personaId: string): void {
   const current = ledger.defaultSettings();
   ledger.updateDefaultSettings(current.revision, {
@@ -1408,18 +1464,10 @@ describe("Wave 1 phone end-to-end integration", () => {
   test("production gates share the failed-attempt budget across distinct incoming calls", async () => {
     const fixture = await createWave1Fixture({ personaId: "kate-public" });
     try {
-      await putPhoneLineSettings(fixture.runtime, {
-        ownerPhoneNumbers: [OWNER_NUMBER],
-        ownerNumberTestBypass: false,
-        ownerPassphrase: PASSPHRASE,
-      });
+      await requireOwnerPassphrase(fixture);
       for (const [index, attempts] of [3, 2, 0, 0].entries()) {
         const sessionId = `wave1-rolling-${index}`;
-        const session = await openPhoneSession(fixture, sessionId, {
-          sessionChannel: "phone_call",
-          callerNumber: OWNER_NUMBER,
-          callDirection: "inbound",
-        });
+        const session = await openPhoneSession(fixture, sessionId, OWNER_INBOUND_CALL);
         try {
           const gate = fixture.runtime.phoneTrustGate(sessionId)!;
           if (!attempts) {
@@ -1468,16 +1516,8 @@ describe("Wave 1 phone end-to-end integration", () => {
     const fixture = await createWave1Fixture({ personaId: "kate-public" });
     const sessionId = "wave1-lockout";
     try {
-      await putPhoneLineSettings(fixture.runtime, {
-        ownerPhoneNumbers: [OWNER_NUMBER],
-        ownerNumberTestBypass: false,
-        ownerPassphrase: PASSPHRASE,
-      });
-      const session = await openPhoneSession(fixture, sessionId, {
-        sessionChannel: "phone_call",
-        callerNumber: OWNER_NUMBER,
-        callDirection: "inbound",
-      });
+      await requireOwnerPassphrase(fixture);
+      const session = await openPhoneSession(fixture, sessionId, OWNER_INBOUND_CALL);
       try {
         const gate = fixture.runtime.phoneTrustGate(sessionId)!;
         expect(gate).toBeDefined();
@@ -1500,37 +1540,7 @@ describe("Wave 1 phone end-to-end integration", () => {
         // Locked tool ceiling: only end_phone_call is registered/callable; everything else is denied.
         const lockedTools = inspectOperatorBinding(fixture, sessionId, session);
         expect(lockedTools).toBeDefined();
-        expect(toolNames(lockedTools!)).toEqual(["end_phone_call"]);
-        for (const blocked of [
-          "send_dtmf",
-          readPersonalReferenceToolName,
-          "phone_calendar_list",
-          paCalendarCreateEventToolName,
-          appendNowFollowupToolName,
-          lookupPersonalContextToolName,
-          "public_web_search",
-          "public_web_fetch",
-          "escalate_to_owner",
-          "list_watch_rules",
-          "portable_owner_read",
-          "onepassword_list_items",
-          "spawn_agent",
-          "node_repl",
-          "obsidian_read_note",
-        ]) {
-          expect(toolNames(lockedTools!)).not.toContain(blocked);
-          expect(
-            await lockedTools!.invoke(blocked, {}, { toolCallId: `locked-${blocked}` }),
-          ).toMatchObject({ kind: "denied" });
-        }
-        expect(
-          await fixture.runtime.invokePhoneCallTool({
-            sessionId,
-            providerSessionId: session.providerSessionId,
-            name: "send_dtmf",
-            arguments: { digits: "1" },
-          }),
-        ).toMatchObject({ kind: "denied" });
+        await expectOnlyHangUpAllowed(fixture, session, sessionId, lockedTools!);
         await expect(
           fixture.runtime.handleOpenAiFunctionCall(
             callFor(sessionId, session.providerSessionId, "delegate_to_operator", "locked-del", {
@@ -1761,20 +1771,12 @@ describe("Wave 1 phone end-to-end integration", () => {
       const fixture = await createWave1Fixture({ personaId: testCase.publicPersona });
       const sessionId = `wave1-unlock-${testCase.locale}`;
       try {
-        await putPhoneLineSettings(fixture.runtime, {
-          ownerPhoneNumbers: [OWNER_NUMBER],
-          ownerNumberTestBypass: false,
-          ownerPassphrase: PASSPHRASE,
-        });
+        await requireOwnerPassphrase(fixture);
         expect(await fixture.passphraseStore.hasPassphrase()).toBe(true);
         const encrypted = readFileSync(fixture.passphraseStore.encryptedPath, "utf8");
         expect(encrypted).not.toContain(PASSPHRASE);
 
-        const session = await openPhoneSession(fixture, sessionId, {
-          sessionChannel: "phone_call",
-          callerNumber: OWNER_NUMBER,
-          callDirection: "inbound",
-        });
+        const session = await openPhoneSession(fixture, sessionId, OWNER_INBOUND_CALL);
         try {
           const gate = fixture.runtime.phoneTrustGate(sessionId)!;
           expect(gate.authState).toBe("owner_locked");
@@ -1802,37 +1804,7 @@ describe("Wave 1 phone end-to-end integration", () => {
             allowOwnerEscalation: true,
           });
           expect(lockedTools).toBeDefined();
-          expect(toolNames(lockedTools!)).toEqual(["end_phone_call"]);
-          for (const blocked of [
-            "send_dtmf",
-            readPersonalReferenceToolName,
-            "phone_calendar_list",
-            paCalendarCreateEventToolName,
-            appendNowFollowupToolName,
-            lookupPersonalContextToolName,
-            "public_web_search",
-            "public_web_fetch",
-            "escalate_to_owner",
-            "list_watch_rules",
-            "portable_owner_read",
-            "onepassword_list_items",
-            "spawn_agent",
-            "node_repl",
-            "obsidian_read_note",
-          ]) {
-            expect(toolNames(lockedTools!)).not.toContain(blocked);
-            expect(
-              await lockedTools!.invoke(blocked, {}, { toolCallId: `locked-${blocked}` }),
-            ).toMatchObject({ kind: "denied" });
-          }
-          expect(
-            await fixture.runtime.invokePhoneCallTool({
-              sessionId,
-              providerSessionId: session.providerSessionId,
-              name: "send_dtmf",
-              arguments: { digits: "1" },
-            }),
-          ).toMatchObject({ kind: "denied" });
+          await expectOnlyHangUpAllowed(fixture, session, sessionId, lockedTools!);
 
           // Speak/resolve the valid passphrase through the requested transcript path.
           if (testCase.unlockVia === "recordVoiceTurn") {
@@ -2005,16 +1977,8 @@ describe("Wave 1 phone end-to-end integration", () => {
     const fixture = await createWave1Fixture({ personaId: "kate-public" });
     const sessionId = "wave1-close-flush-locked";
     try {
-      await putPhoneLineSettings(fixture.runtime, {
-        ownerPhoneNumbers: [OWNER_NUMBER],
-        ownerNumberTestBypass: false,
-        ownerPassphrase: PASSPHRASE,
-      });
-      const session = await openPhoneSession(fixture, sessionId, {
-        sessionChannel: "phone_call",
-        callerNumber: OWNER_NUMBER,
-        callDirection: "inbound",
-      });
+      await requireOwnerPassphrase(fixture);
+      const session = await openPhoneSession(fixture, sessionId, OWNER_INBOUND_CALL);
       try {
         const gate = fixture.runtime.phoneTrustGate(sessionId)!;
         expect(gate.authState).toBe("owner_locked");
@@ -2129,16 +2093,8 @@ describe("Wave 1 phone end-to-end integration", () => {
     const fixture = await createWave1Fixture({ personaId: "kate-public" });
     const sessionId = "wave1-duplicate-turn";
     try {
-      await putPhoneLineSettings(fixture.runtime, {
-        ownerPhoneNumbers: [OWNER_NUMBER],
-        ownerNumberTestBypass: false,
-        ownerPassphrase: PASSPHRASE,
-      });
-      const session = await openPhoneSession(fixture, sessionId, {
-        sessionChannel: "phone_call",
-        callerNumber: OWNER_NUMBER,
-        callDirection: "inbound",
-      });
+      await requireOwnerPassphrase(fixture);
+      const session = await openPhoneSession(fixture, sessionId, OWNER_INBOUND_CALL);
       try {
         const gate = fixture.runtime.phoneTrustGate(sessionId)!;
         expect(gate.authState).toBe("owner_locked");
@@ -2177,16 +2133,8 @@ describe("Wave 1 phone end-to-end integration", () => {
     const fixture = await createWave1Fixture({ personaId: "kate-public" });
     const sessionId = "wave1-standard-resume-phone";
     try {
-      await putPhoneLineSettings(fixture.runtime, {
-        ownerPhoneNumbers: [OWNER_NUMBER],
-        ownerNumberTestBypass: false,
-        ownerPassphrase: PASSPHRASE,
-      });
-      const session = await openPhoneSession(fixture, sessionId, {
-        sessionChannel: "phone_call",
-        callerNumber: OWNER_NUMBER,
-        callDirection: "inbound",
-      });
+      await requireOwnerPassphrase(fixture);
+      const session = await openPhoneSession(fixture, sessionId, OWNER_INBOUND_CALL);
       try {
         const gate = fixture.runtime.phoneTrustGate(sessionId)!;
         expect(gate.authState).toBe("owner_locked");
@@ -2238,16 +2186,8 @@ describe("Wave 1 phone end-to-end integration", () => {
     const fixture = await createWave1Fixture({ personaId: "kate-public" });
     const sessionId = "wave1-unlock-rotate-thread";
     try {
-      await putPhoneLineSettings(fixture.runtime, {
-        ownerPhoneNumbers: [OWNER_NUMBER],
-        ownerNumberTestBypass: false,
-        ownerPassphrase: PASSPHRASE,
-      });
-      const session = await openPhoneSession(fixture, sessionId, {
-        sessionChannel: "phone_call",
-        callerNumber: OWNER_NUMBER,
-        callDirection: "inbound",
-      });
+      await requireOwnerPassphrase(fixture);
+      const session = await openPhoneSession(fixture, sessionId, OWNER_INBOUND_CALL);
       try {
         const gate = fixture.runtime.phoneTrustGate(sessionId)!;
         const generation = fixture.ledger.operatorGeneration(sessionId)!;

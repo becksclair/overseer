@@ -30,19 +30,50 @@ afterEach(async () => {
     await rm(join(work, name), { recursive: true, force: true });
 });
 
+/** Compiles one smoke entry point with the flags overseerd ships with. */
+function compileSmoke(name: string, entry: string): string {
+  const binary = join(work, name);
+  const compiled = Bun.spawnSync([
+    process.execPath,
+    ...COMPILE_FLAGS,
+    "--outfile",
+    binary,
+    join(import.meta.dir, "testing", entry),
+  ]);
+  expect(compiled.stderr.toString()).not.toContain("error:");
+  expect(compiled.exitCode).toBe(0);
+  return binary;
+}
+
+/** Runs a compiled smoke with only the given environment, and returns its `RESULT` line. */
+async function runSmoke(binary: string, env: Record<string, string>) {
+  const child = Bun.spawn([binary], {
+    cwd: work,
+    env: { PATH: "/usr/bin:/bin", HOME: work, ...env },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const killer = setTimeout(() => child.kill("SIGKILL"), 20_000);
+  const [stdout, stderr, status] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ]);
+  clearTimeout(killer);
+  expect(stderr).toBe("");
+  expect(status).toBe(0);
+  return JSON.parse(
+    stdout
+      .split("\n")
+      .find((l) => l.startsWith("RESULT "))!
+      .slice(7),
+  );
+}
+
 test(
   "the compiled brain refreshes an expired credential once, runs a turn, a steer and an abort on it, then exits",
   async () => {
-    const binary = join(work, "brain-smoke");
-    const compiled = Bun.spawnSync([
-      process.execPath,
-      ...COMPILE_FLAGS,
-      "--outfile",
-      binary,
-      join(import.meta.dir, "testing/compiled-smoke.ts"),
-    ]);
-    expect(compiled.stderr.toString()).not.toContain("error:");
-    expect(compiled.exitCode).toBe(0);
+    const binary = compileSmoke("brain-smoke", "compiled-smoke.ts");
 
     const credentials = await fixtureCredentials(true, { expired: true });
     const fixture = startCodexSseFixture();
@@ -121,41 +152,11 @@ test(
 test(
   "the compiled Ollama Cloud child sends its model, effort and own key, and nothing without it",
   async () => {
-    const binary = join(work, "ollama-smoke");
-    const compiled = Bun.spawnSync([
-      process.execPath,
-      ...COMPILE_FLAGS,
-      "--outfile",
-      binary,
-      join(import.meta.dir, "testing/ollama-compiled-smoke.ts"),
-    ]);
-    expect(compiled.stderr.toString()).not.toContain("error:");
-    expect(compiled.exitCode).toBe(0);
+    const binary = compileSmoke("ollama-smoke", "ollama-compiled-smoke.ts");
 
     const fixture = startCompletionsFixture();
-    const runBinary = async (env: Record<string, string>) => {
-      const child = Bun.spawn([binary], {
-        cwd: work,
-        env: { PATH: "/usr/bin:/bin", HOME: work, OLLAMA_BASE_URL: fixture.baseUrl, ...env },
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      const killer = setTimeout(() => child.kill("SIGKILL"), 20_000);
-      const [stdout, stderr, status] = await Promise.all([
-        new Response(child.stdout).text(),
-        new Response(child.stderr).text(),
-        child.exited,
-      ]);
-      clearTimeout(killer);
-      expect(stderr).toBe("");
-      expect(status).toBe(0);
-      return JSON.parse(
-        stdout
-          .split("\n")
-          .find((l) => l.startsWith("RESULT "))!
-          .slice(7),
-      );
-    };
+    const runBinary = (env: Record<string, string>) =>
+      runSmoke(binary, { OLLAMA_BASE_URL: fixture.baseUrl, ...env });
     const credentials = await fixtureOllamaCredentials();
     try {
       // An ambient key is never used: without its own file the child is refused unsent.
@@ -194,41 +195,11 @@ test(
 test(
   "the compiled Anthropic child sends its model, effort and own key, and nothing without it",
   async () => {
-    const binary = join(work, "anthropic-smoke");
-    const compiled = Bun.spawnSync([
-      process.execPath,
-      ...COMPILE_FLAGS,
-      "--outfile",
-      binary,
-      join(import.meta.dir, "testing/anthropic-compiled-smoke.ts"),
-    ]);
-    expect(compiled.stderr.toString()).not.toContain("error:");
-    expect(compiled.exitCode).toBe(0);
+    const binary = compileSmoke("anthropic-smoke", "anthropic-compiled-smoke.ts");
 
     const fixture = startAnthropicFixture();
-    const runBinary = async (env: Record<string, string>) => {
-      const child = Bun.spawn([binary], {
-        cwd: work,
-        env: { PATH: "/usr/bin:/bin", HOME: work, ANTHROPIC_FIXTURE_URL: fixture.baseUrl, ...env },
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      const killer = setTimeout(() => child.kill("SIGKILL"), 20_000);
-      const [stdout, stderr, status] = await Promise.all([
-        new Response(child.stdout).text(),
-        new Response(child.stderr).text(),
-        child.exited,
-      ]);
-      clearTimeout(killer);
-      expect(stderr).toBe("");
-      expect(status).toBe(0);
-      return JSON.parse(
-        stdout
-          .split("\n")
-          .find((l) => l.startsWith("RESULT "))!
-          .slice(7),
-      );
-    };
+    const runBinary = (env: Record<string, string>) =>
+      runSmoke(binary, { ANTHROPIC_FIXTURE_URL: fixture.baseUrl, ...env });
     const credentials = await fixtureAnthropicCredentials();
     try {
       // Without its own file the child is refused unsent; beside an ambient key or token it is
@@ -291,16 +262,7 @@ test(
 test(
   "the compiled brain sign-in runs Pi's device-code flow, and sends nothing until consent",
   async () => {
-    const binary = join(work, "sign-in-smoke");
-    const compiled = Bun.spawnSync([
-      process.execPath,
-      ...COMPILE_FLAGS,
-      "--outfile",
-      binary,
-      join(import.meta.dir, "testing/sign-in-compiled-smoke.ts"),
-    ]);
-    expect(compiled.stderr.toString()).not.toContain("error:");
-    expect(compiled.exitCode).toBe(0);
+    const binary = compileSmoke("sign-in-smoke", "sign-in-compiled-smoke.ts");
 
     const home = join(work, "home");
     const codex = join(home, ".codex");
@@ -310,35 +272,13 @@ test(
     const codexAuth = join(codex, "auth.json");
     await writeFile(codexAuth, '{"sentinel":true}', { mode: 0o600 });
     const destination = join(home, ".overseer", "brain-credentials.json");
-    const runBinary = async (env: Record<string, string>) => {
-      const child = Bun.spawn([binary], {
-        cwd: work,
-        env: {
-          PATH: "/usr/bin:/bin",
-          HOME: home,
-          SIGN_IN_DESTINATION: destination,
-          SIGN_IN_CODEX: codex,
-          ...env,
-        },
-        stdout: "pipe",
-        stderr: "pipe",
+    const runBinary = (env: Record<string, string>) =>
+      runSmoke(binary, {
+        HOME: home,
+        SIGN_IN_DESTINATION: destination,
+        SIGN_IN_CODEX: codex,
+        ...env,
       });
-      const killer = setTimeout(() => child.kill("SIGKILL"), 20_000);
-      const [stdout, stderr, status] = await Promise.all([
-        new Response(child.stdout).text(),
-        new Response(child.stderr).text(),
-        child.exited,
-      ]);
-      clearTimeout(killer);
-      expect(stderr).toBe("");
-      expect(status).toBe(0);
-      return JSON.parse(
-        stdout
-          .split("\n")
-          .find((l) => l.startsWith("RESULT "))!
-          .slice(7),
-      );
-    };
 
     // Declined: no request at all, and no file.
     expect(await runBinary({ SIGN_IN_ANSWER: "n" })).toMatchObject({
