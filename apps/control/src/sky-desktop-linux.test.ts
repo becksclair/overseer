@@ -37,6 +37,9 @@ const linuxCapabilities = [
   "linux.type_text",
 ];
 
+/** For Linux only: the desktop service of a Mac is a different one. */
+const it = test.skipIf(process.platform !== "linux");
+
 const pixel = new Bun.Image(
   Buffer.from(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
@@ -238,7 +241,7 @@ async function startService(serviceSocket: string, copiesDir: string, runtimeDir
   return fake;
 }
 
-test("linux listWindows maps kwin ids deterministically and strips .desktop app ids", async () => {
+it("linux listWindows maps kwin ids deterministically and strips .desktop app ids", async () => {
   const windows = await native.listWindows(live);
   expect(windows).toHaveLength(2);
   expect(windows[0]).toMatchObject({
@@ -264,7 +267,7 @@ test("linux listWindows maps kwin ids deterministically and strips .desktop app 
   expect(service.requests.map(({ type }) => type)).toEqual(["health", "list_windows"]);
 });
 
-test("linux capture sends appshot_capture with the native id and removes the private copy", async () => {
+it("linux capture sends appshot_capture with the native id and removes the private copy", async () => {
   const [window] = await native.listWindows(live);
   const shot = await native.capture(window!, live);
 
@@ -296,7 +299,7 @@ test("linux capture sends appshot_capture with the native id and removes the pri
   expect(await new Bun.Image(shot.png).metadata()).toEqual({ width: 2, height: 2, format: "png" });
 });
 
-test("linux input translates actions to execute_action and refuses select_text", async () => {
+it("linux input translates actions to execute_action and refuses select_text", async () => {
   const [window] = await native.listWindows(live);
   const shot = await native.capture(window!, live);
   service.requests.length = 0;
@@ -402,7 +405,7 @@ test("linux input translates actions to execute_action and refuses select_text",
   expect(service.requests).toHaveLength(before);
 });
 
-test("linux input destroys socket immediately on abort and removes reported rejection copies", async () => {
+it("linux input destroys socket immediately on abort and removes reported rejection copies", async () => {
   const [window] = await native.listWindows(live);
   const shot = await native.capture(window!, live);
 
@@ -535,7 +538,7 @@ test("linux input destroys socket immediately on abort and removes reported reje
   }
 });
 
-test("linux activate sends activate_window with the native id and pid", async () => {
+it("linux activate sends activate_window with the native id and pid", async () => {
   const [window] = await native.listWindows(live);
   service.requests.length = 0;
   expect(await native.activate(window!, live)).toEqual({ kind: "confirmed", codes: [] });
@@ -667,7 +670,7 @@ test("desktop phrases send Linux keys for Linux browsers and defer Linux termina
   }
 });
 
-test("captureSkyCuaWindow accepts wm_class-only Linux windows with null or empty app_id and rejects foreign app_id", async () => {
+it("captureSkyCuaWindow accepts wm_class-only Linux windows with null or empty app_id and rejects foreign app_id", async () => {
   for (const reportedAppId of [null, ""] as const) {
     const captureSocket = join(runtime, "sky-cua", `cap-${randomUUID()}.sock`);
     const wmWindowId = "kwin:99999999-8888-7777-6666-555555555555";
@@ -750,7 +753,7 @@ test("captureSkyCuaWindow accepts wm_class-only Linux windows with null or empty
   }
 });
 
-test("linux verified input sends linux_action for window_title, value, and selected effects and skips settle sleep", async () => {
+it("linux verified input sends linux_action for window_title, value, and selected effects and skips settle sleep", async () => {
   service.health.capabilities = [...linuxCapabilities, "linux.effect.v1"];
   const [window, wmOnlyWindow] = await native.listWindows(live);
   const shot = await native.capture(window!, live);
@@ -830,7 +833,7 @@ test("linux verified input sends linux_action for window_title, value, and selec
   });
 });
 
-test("linux verified input fails closed on unverified or malformed receipts", async () => {
+it("linux verified input fails closed on unverified or malformed receipts", async () => {
   service.health.capabilities = [...linuxCapabilities, "linux.effect.v1"];
   const [window] = await native.listWindows(live);
   const shot = await native.capture(window!, live);
@@ -977,7 +980,7 @@ test("linux verified input fails closed on unverified or malformed receipts", as
   ).toEqual({ kind: "unknown", code: "SKY_CUA_ACTION_OUTCOME_UNKNOWN" });
 });
 
-test("linux verified input refuses without downgrading when linux.effect.v1 is absent or action is unindexed", async () => {
+it("linux verified input refuses without downgrading when linux.effect.v1 is absent or action is unindexed", async () => {
   const [window] = await native.listWindows(live);
   // Default capabilities lack linux.effect.v1.
   const legacyShot = await native.capture(window!, live);
@@ -1016,7 +1019,7 @@ test("linux verified input refuses without downgrading when linux.effect.v1 is a
   expect(service.requests).toHaveLength(0);
 });
 
-test("linux sequence sends linux_sequence, validates complete/partial/refused receipts, and refuses when unsupported", async () => {
+it("linux sequence sends linux_sequence, validates complete/partial/refused receipts, and refuses when unsupported", async () => {
   const [window] = await native.listWindows(live);
   const steps = [
     { element: 0, name: "North", title: "North" },
@@ -1163,7 +1166,7 @@ test("linux sequence sends linux_sequence, validates complete/partial/refused re
   });
 });
 
-test("skyDesktop negotiates linux.effect.v1 and linux.sequence.v1 end-to-end with real Linux AT-SPI shapes", async () => {
+it("skyDesktop negotiates linux.effect.v1 and linux.sequence.v1 end-to-end with real Linux AT-SPI shapes", async () => {
   service.health.capabilities = [...linuxCapabilities, "linux.effect.v1", "linux.sequence.v1"];
   service.elements = [
     {
@@ -1284,7 +1287,7 @@ test("skyDesktop negotiates linux.effect.v1 and linux.sequence.v1 end-to-end wit
   }
 });
 
-test("skyDesktop runs step-by-step Linux press plans with desktop_logical bounds and rejects zero-sized bounds", async () => {
+it("skyDesktop runs step-by-step Linux press plans with desktop_logical bounds and rejects zero-sized bounds", async () => {
   service.health.capabilities = [...linuxCapabilities, "linux.effect.v1"];
   service.elements = [
     {
@@ -1377,7 +1380,7 @@ test("skyDesktop runs step-by-step Linux press plans with desktop_logical bounds
   }
 });
 
-test("skyDesktop denies Linux plans targeting unsafe AT-SPI states or suppressed content", async () => {
+it("skyDesktop denies Linux plans targeting unsafe AT-SPI states or suppressed content", async () => {
   service.health.capabilities = [
     "appshot_capture.v1",
     "linux.activate_window",
@@ -1465,7 +1468,7 @@ test("skyDesktop denies Linux plans targeting unsafe AT-SPI states or suppressed
   }
 });
 
-test.each(["popup menu", "alert", "file chooser"] as const)(
+it.each(["popup menu", "alert", "file chooser"] as const)(
   "skyDesktop blocks Linux plans when AT-SPI %s overlay is open",
   async (overlayRole) => {
     service.health.capabilities = [

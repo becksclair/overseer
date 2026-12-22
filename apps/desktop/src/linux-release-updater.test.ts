@@ -23,6 +23,9 @@ import {
   validateLinuxTarListing,
 } from "./linux-release-updater.ts";
 
+/** For Linux only: staging an update needs GNU tar. */
+const it = test.skipIf(process.platform !== "linux");
+
 const tempDirs: string[] = [];
 
 afterEach(async () => {
@@ -61,6 +64,7 @@ describe("linux-release-updater", () => {
         size: 1024,
       },
       origin,
+      "x64",
     );
     expect(valid).toEqual({
       version: "10.22.0",
@@ -177,7 +181,7 @@ describe("linux-release-updater", () => {
     }
   });
 
-  test("stages a verified Linux tarball, rejects checksum mismatch, and swaps install dirs atomically", async () => {
+  it("stages a verified Linux tarball, rejects checksum mismatch, and swaps install dirs atomically", async () => {
     const root = await makeTempDir("overseer-linux-updater-");
     const installRoot = join(root, "overseer");
     await mkdir(join(installRoot, "resources/app"), { recursive: true });
@@ -429,7 +433,7 @@ describe("linux-release-updater", () => {
     ).toBe(false);
   });
 
-  test("enforces pinned Ed25519 verification in parseLinuxUpdateFeed, stageLinuxUpdate, and installLinuxReleaseUpdater", async () => {
+  it("enforces pinned Ed25519 verification in parseLinuxUpdateFeed, stageLinuxUpdate, and installLinuxReleaseUpdater", async () => {
     const keypair = generateKeyPairSync("ed25519");
     const otherKeypair = generateKeyPairSync("ed25519");
     const privateKeyPem = keypair.privateKey.export({ format: "pem", type: "pkcs8" }) as string;
@@ -683,7 +687,7 @@ describe("linux-release-updater", () => {
     expect(await readFile(userIconPath, "utf8")).toBe("new-icon-bytes");
   });
 
-  test("runs post-swap desktop refresh before relaunch without blocking or failing relaunch", async () => {
+  it("runs post-swap desktop refresh before relaunch without blocking or failing relaunch", async () => {
     const keypair = generateKeyPairSync("ed25519");
     const privateKeyPem = keypair.privateKey.export({ format: "pem", type: "pkcs8" }) as string;
     const { publicKeyBase64 } = deriveEd25519PublicKeyFromPrivatePem(privateKeyPem);
