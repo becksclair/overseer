@@ -153,12 +153,12 @@ describe("Speed 1: fastPeekPointers (silent local SQLite peek)", () => {
       now: isoOffset(-20 * 60_000),
     });
 
-    const peek = () =>
+    const peek = (nowMs = BASE_NOW_MS) =>
       fastPeekPointers({
         store,
         parentSessionId: "sess-1",
         utterance: "Did we finish that Vesper cloudflared tunnel fix?",
-        nowMs: BASE_NOW_MS,
+        nowMs,
       });
     const result = peek();
 
@@ -175,7 +175,10 @@ describe("Speed 1: fastPeekPointers (silent local SQLite peek)", () => {
     expect(Date.parse(refreshed.lastTouchedAt)).toBe(BASE_NOW_MS);
     expect(refreshed.lastTouchedAt).not.toBe(oldTouched);
 
-    expect(await fastestOf(peek)).toBeLessThan(50);
+    // The clock moves on between runs, so every one re-warms the pointer again.
+    let later = BASE_NOW_MS;
+    expect(await fastestOf(() => peek((later += 1_000)))).toBeLessThan(50);
+    expect(Date.parse(store.getPointer(k8s.pointerId)!.lastTouchedAt)).toBe(later);
 
     db.close();
   });
