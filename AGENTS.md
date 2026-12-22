@@ -29,15 +29,21 @@ Before adding a behavioral rule, scripted interaction, heuristic, confirmation s
 
 Reserve deterministic enforcement for genuine invariants, explicit user boundaries, privacy, authorization and technical correctness. Do not encode conversational judgment, intent or common sense through phrase matching.
 
-Treat unnecessary restrictions on the assistant's judgment as engineering defects. Require justification for their introduction and remove them when they become redundant.
-
-Evaluate success against the user's actual objective and experience. A solution that passes its tests by restricting acceptable intelligent behavior is defective.
+Treat unnecessary restrictions on the assistant's judgment as engineering defects, including those added to pass tests. Require justification for their introduction and remove them when they become redundant.
 
 ### Never parse instructions with patterns
 
 Across Overseer, never interpret a natural-language instruction, permission, refusal, correction or change of intent with regular expressions, keywords, phrase lists or equivalent deterministic heuristics. Have the model reason from the actual request, limits, conversation and owner decisions. Carry its interpretation as structured data. Leave genuine ambiguity unresolved.
 
 Enforce authority, privacy, technical formats, arithmetic and observed effects in code. A parsed amount is evidence of an amount. It cannot grant permission to spend. Test paraphrases, negations and changed authority separately from the wording used in a conversation.
+
+### Preserve personality when building and evaluating conversations
+
+The assistant can finish an errand and still sound robotic. Preserve the full range of her personality, voice, humor and quirks in every scenario. Never script her responses or suppress natural reactions to make her easier to test or grade.
+
+Give evaluators the original request, constraints and full conversation, including the recording for voice. Judge whether she understood, adapted and achieved the goal within her authority. Leave wording, gestures, timing and sequence to her unless the user specifies them.
+
+If a grader rejects a valid response, fix the grader and verify it still catches a real failure. Never weaken a test or replace a difficult scenario to get a pass. A clean call can help diagnose a noisy one. Verify the fix under the original conditions.
 
 ### Evaluate GPT Live conversations by listening
 
