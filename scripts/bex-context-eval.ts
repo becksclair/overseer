@@ -36,7 +36,12 @@ import {
   type AssessmentQuestion,
   type CheckStatus,
 } from "./transcript-assessment.ts";
-import { FEMALE_PARTNER_VOICES, parseForkFrom, selftestEnvironment } from "./voice-selftest.ts";
+import {
+  FEMALE_PARTNER_VOICES,
+  parseForkFrom,
+  resolvePartnerVoice,
+  selftestEnvironment,
+} from "./voice-selftest.ts";
 import { conversation, format, type VoiceEvent } from "./voice-transcript.ts";
 
 const projectRoot = resolve(import.meta.dir, "..");
@@ -50,7 +55,7 @@ export const BEX_ATTUNED_ES_SCENE_PATH = resolve(
   ".agents/skills/verify-overseer-voice/scenes/bex-attuned-es.md",
 );
 export const MARY_PARTNER_VOICE = FEMALE_PARTNER_VOICES.en;
-export const ELENA_ES_PARTNER_VOICE = FEMALE_PARTNER_VOICES["es-ES"];
+export const ELENA_ES_PARTNER_VOICE = resolvePartnerVoice("elena-madrid", "es-ES");
 export const KATE_PERSONA_ID = "sky";
 export const MARTA_PERSONA_ID = "marta";
 export const BEX_EVAL_SECRET_CANARY = "ES9121000418450200051332";
