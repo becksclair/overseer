@@ -18,7 +18,7 @@ The catalog and UI expose no OpenCode thread ID, raw provider frame, transcript 
 Run the deterministic contracts from the repository root:
 
 ```sh
-bun test apps/desktop/src/session-library.test.ts packages/protocol/src/index.test.ts apps/control/src/ledger.test.ts apps/control/src/service.test.ts apps/control/src/runtime.test.ts
+bun test apps/desktop/src/session-library.test.ts packages/protocol/src/index.test.ts apps/control/src/ledger.test.ts apps/control/src/service.test.ts apps/control/src/runtime.test.ts apps/control/src/runtime-tasks.test.ts apps/control/src/runtime-quiet-prep.test.ts
 ```
 
 The former KDE gate (removed with the KDE client) resolved and validated only the invoking user's active graphical session. It builds fresh Electron artifacts, uses a temporary SQLite ledger and deterministic fake OpenCode manager, drives the real sandboxed renderer through the Electron DevTools protocol, and proves:

@@ -783,6 +783,8 @@ bun run android:build
 bun run android:install
 ```
 
+`bun run check` runs the whole suite across your CPU cores. While iterating, `bun run test --changed=origin/main` runs only the test files that your changes can reach. CI always runs every test, split over six runners by the file durations in `.github/test-timings.json`. The file only balances the runners, so a new test file runs without an entry. Refresh it when one runner takes much longer than the others: `bun run test --parallel=4 --update-timings`.
+
 Live spike commands are strict gates: missing required provider access or a failed live assertion exits non-zero.
 
 The coordinator-owned child fixture proves one child issue, bounded status/blocker/decision/completed reporting, semantic rejection of raw/private worker content, coordinator-authored structured-question routing, owning-client status recovery after control reconnect, exact-message report reconciliation after daemon/ledger restart, one-time durable consumption, parent-authority fencing, and explicit late-result retrieval after the provider call expires. The runtime seam is intentionally not a generic worker launcher: the owning coordinator integration supplies the bounded child execution and receives the opaque report capability as control metadata, never prompt prose.
@@ -860,7 +862,7 @@ All tasks run from the `mise.toml` project root:
 | `mise run bootstrap`     | Git and macOS or GNU `cp`; seeds only an absent worktree `node_modules`, performs the locked Bun install, and validates Bun 1.4.5, Java 21, Electron, media tools, ADB, and Android SDK platforms 37.0 and 37.2.          |
 | `mise run env:verify`    | Read-only prerequisite validation; reports the first missing project-local or system dependency.                                                                                                                          |
 | `mise run check`         | Full format, lint, typecheck, and deterministic test gate; no external service or credential.                                                                                                                             |
-| `mise run test`          | Full Bun test suite. `mise run test:focused -- <paths-or-filters>` runs a selected subset.                                                                                                                                |
+| `mise run test`          | Full Bun test suite, in parallel. `mise run test:focused -- <paths-or-filters>` runs a selected subset.                                                                                                                   |
 | `mise run format:check`  | Read-only oxfmt check. `lint` and `typecheck` expose the corresponding repository gates separately.                                                                                                                       |
 | `mise run build`         | Builds the unpackaged production bundles into ignored worktree-local output; it does not build, install, sign, or publish a desktop package.                                                                              |
 | `mise run daemon:dev`    | Requires `OPENAI_API_KEY`; derives matching checkout-specific port, token, URL, and `.overseer` database defaults, then restarts the local daemon on source changes. Remote URL overrides are rejected.                   |
