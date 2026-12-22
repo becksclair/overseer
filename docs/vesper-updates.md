@@ -49,6 +49,16 @@ How `linuxSigner` pinning works:
 - `scripts/release-channel.py` allows an existing unsigned Linux channel (such as `v10.22.0`/`v10.23.0`) to upgrade to a signed release once, and thereafter refuses any release that changes or drops `linuxSigner`.
 - Packaged Linux builds fail closed if `OVERSEER_LINUX_SIGNING_PUBLIC_KEY` is missing or invalid, verify the feed signature before downloading, and re-verify the signature against the actual downloaded bytes' `size` and `sha256` before extracting.
 
+## Recover release signing
+
+The owner’s private 1Password vault holds one recovery copy per platform. Search for `Overseer Release Recovery` and select the Android, Mac or Linux document. Each ZIP contains sensitive material, including any required passwords. Download and extract it only into a new owner-only directory on the replacement release Mac. Preserve any existing files before restoring. Use mode 0700 for directories and 0600 for files.
+
+- **Android** — Restore `vesper-android-release.p12` and `android-signing.properties` together under `~/.config/overseer/releases/`. Check that `storeFile` resolves to the restored keystore. Keep the saved alias and both passwords.
+- **Mac** — Restore `signing.keychain-db`, `unlock` and `overseer-release.cer` together under `~/Library/Application Support/Overseer Release Signing/`. The publisher unlocks this keychain directly. Verify that the `Overseer Personal Release` identity includes its private key and that the certificate matches the last trusted release before signing.
+- **Linux** — Restore `linux-signing.pem` under `~/.config/overseer/releases/`. Compare its derived public key with the key pinned by the existing build.
+
+Before publishing, compare the Mac identity and Android signer against the last trusted release. Stop on a mismatch. Remove the downloaded ZIP and temporary files after verification. Reprovision Apple development certificates separately. Refresh and verify the recovery documents after a signing change.
+
 ## Choose the version
 
 Read the `tag` in Vesper’s stable release record at `https://<vesper-host>/overseer/updates/stable/release.json`. Review changes since that tag, for example with `git log v0.1.26..HEAD` if the record says `v0.1.26`. Both platforms use one version. Choose the highest applicable bump across those changes and reset each component to its right to zero.
@@ -64,7 +74,7 @@ Before every new tag, including a correction, check local and remote release tag
 ## Publish a version
 
 1. Set `version` in the root `package.json` to the chosen `X.Y.Z`. Commit that change and tag the exact commit `vX.Y.Z`. Push the commit and tag to `origin` when `OVERSEER_LINUX_BUILD_SSH_HOST` is configured so the Linux builder can fetch the exact tagged commit. The publisher checks that the tag, HEAD and package version agree and that the checkout is clean.
-2. On the configured Mac the publisher selects the dedicated `Overseer Personal Release` identity in `~/Library/Application Support/Overseer Release Signing/signing.keychain-db`, the owner-only `~/.config/overseer/releases/android-signing.properties`, and (when `OVERSEER_LINUX_BUILD_SSH_HOST` is set) the owner-only Ed25519 key `~/.config/overseer/releases/linux-signing.pem`. Set `OVERSEER_MAC_SIGNING_IDENTITY`, `OVERSEER_ANDROID_SIGNING_PROPERTIES`, or `OVERSEER_LINUX_SIGNING_KEY` to override those defaults. Keep all signing keys on the release Mac. Set `ANDROID_HOME` to the Android SDK and make the repository’s pinned mise tools available.
+2. On the configured Mac the publisher selects the dedicated `Overseer Personal Release` identity in `~/Library/Application Support/Overseer Release Signing/signing.keychain-db`, the owner-only `~/.config/overseer/releases/android-signing.properties`, and (when `OVERSEER_LINUX_BUILD_SSH_HOST` is set) the owner-only Ed25519 key `~/.config/overseer/releases/linux-signing.pem`. Set `OVERSEER_MAC_SIGNING_IDENTITY`, `OVERSEER_ANDROID_SIGNING_PROPERTIES`, or `OVERSEER_LINUX_SIGNING_KEY` to override those defaults. Keep working signing keys on the release Mac. See [Recover release signing](#recover-release-signing) for the private recovery copy. Set `ANDROID_HOME` to the Android SDK and make the repository’s pinned mise tools available.
 3. Immediately before every publish or retry, reread stable under exclusive publisher ownership. If the intended release is already stable, verify it and stop. Otherwise set `stable_tag` from the refreshed record and `candidate_tag` to the intended tag. Require a newer version and confirm the candidate includes the current stable source with `git merge-base --is-ancestor "$stable_tag" "$candidate_tag"`. If ancestry is missing or uncertain, stop. Rebuild any outstanding correction on top of current stable, choose a fresh version and verify affected behavior. Never just bump an obsolete checkout.
 
    From the repository root on Svartal, run the publisher with that tag. The configured shell supplies the pinned Bun, and the publisher invokes mise for the Android tools.
