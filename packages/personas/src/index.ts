@@ -17,6 +17,7 @@ import {
   personaContracts,
   type PersonaContracts,
 } from "./contracts/index.ts";
+import { renderMartaVoice } from "./marta.ts";
 
 export { PERSONA_CONTRACTS_BY_LOCALE, personaContracts, type PersonaContracts };
 
@@ -377,7 +378,11 @@ export const loadPersonaPackage = (
   const manifestText = new TextDecoder("utf-8", { fatal: true }).decode(manifestBytes);
   if (manifestText.includes("\0")) throw new Error("Persona manifest contains NUL");
   const manifest = parseManifest(JSON.parse(manifestText));
-  const live = readPrompt(packageDirectory, manifest.prompts.live);
+  const template = readPrompt(packageDirectory, manifest.prompts.live);
+  const live =
+    manifest.id === "marta" || manifest.id === "marta-public"
+      ? renderMartaVoice(template)
+      : template;
   const operator = readPrompt(packageDirectory, manifest.prompts.operator);
   const contracts = personaContracts(manifest.language ?? DEFAULT_VOICE_LOCALE);
   const effectiveLive = `${live}\n\n${contracts.liveRuntimeContract}`;

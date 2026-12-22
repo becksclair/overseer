@@ -68,7 +68,7 @@ describe("persona packages", () => {
       "base:6": "c66a6694eda01dbf4456613b88334524220319e6d5948f0274eef58be66a61ae",
       "kate-public:7": "1113649626465cceec6090f2755140558f8836be30f80fc721252586ab6953b6",
       "marta:8": "02d4e023802379b4be917ed949875753c670c945ec820d3aac4775d0317f0e41",
-      "marta-public:9": "30983fa3c783d07a60fbd85810042c89eb7a4612c43415df4654839ae7176b25",
+      "marta-public:13": "5fc65b3cc447cee557e0cfd3b48300768049535a22753a1786f1965be47868c1",
       "sky:16": "805f8c7003ec66d9b12e41c92c0576999521db301a1e7c7290803329a34ff148",
     };
     for (const persona of loadBundledPersonas().all()) {
@@ -93,7 +93,7 @@ describe("persona packages", () => {
       { id: "base", revision: 6 },
       { id: "kate-public", revision: 7, audience: "public" },
       { id: "marta", revision: 8 },
-      { id: "marta-public", revision: 9, audience: "public" },
+      { id: "marta-public", revision: 13, audience: "public" },
       { id: "sky", revision: 16 },
     ]);
     const base = registry.get("base");
@@ -122,9 +122,10 @@ describe("persona packages", () => {
       "Norte Clara",
     ]);
     expect(martaPublic.voiceOptions?.openai?.map((v) => v.label)).toEqual([
+      "Elena Madrid",
+      "Madrid Viva",
       "Senda",
       "Valencia Terciopelo",
-      "Madrid Viva",
       "Norte Clara",
     ]);
     expect(katePublic.voiceOptions?.openai).toEqual(sky.voiceOptions?.openai);
@@ -141,9 +142,15 @@ describe("persona packages", () => {
     ]) {
       expect(resolvePersonaVoice(sky, "openai", voice)).toBe(voice);
     }
-    expect(resolvePersonaVoice(martaPublic, "openai")).toBe("senda");
+    expect(resolvePersonaVoice(martaPublic, "openai")).toBe(
+      "voice_6b267cbb89148191be1c6856d634b638",
+    );
+    expect(
+      resolvePersonaVoice(martaPublic, "openai", "voice_6b267cbb89148191be1c6856d634b638"),
+    ).toBe("voice_6b267cbb89148191be1c6856d634b638");
+    expect(resolvePersonaVoiceOutputGainDb(martaPublic, "openai", "senda")).toBe(3.5);
     expect(resolvePersonaVoiceOutputGainDb(marta, "openai")).toBe(3.5);
-    expect(resolvePersonaVoiceOutputGainDb(martaPublic, "openai")).toBe(3.5);
+    expect(resolvePersonaVoiceOutputGainDb(martaPublic, "openai")).toBe(5.5);
     expect(
       resolvePersonaVoiceOutputGainDb(marta, "openai", "voice_6b2692dbdc8c8191b159fadfaa537ca6"),
     ).toBe(0);
@@ -307,39 +314,29 @@ describe("persona packages", () => {
     expect(martaPublic.displayName).toBe("Marta (Public)");
     expect(martaPublic.memoryNamespace).toBe("marta-public");
     expect(martaPublic.raw.live).toContain("Marta Serrano");
-    expect(martaPublic.raw.live).toContain("Cero palabrotas");
-    expect(martaPublic.raw.live).toContain(
-      "No gestionamos esto por teléfono; envíenlo por escrito",
-    );
-    expect(martaPublic.raw.live).toContain("end_phone_call");
-    expect(martaPublic.raw.live).toMatch(/español peninsular/i);
-    expect(martaPublic.raw.live).toMatch(/distinción natural entre la s y la z/i);
-    expect(martaPublic.raw.live).toMatch(/Nunca respondas «Sí»/i);
-    expect(martaPublic.raw.live).toMatch(/títulos de eventos del calendario/i);
-    expect(martaPublic.raw.live).toMatch(/dirección de entrega/i);
-    for (const cue of [
-      "«a ver…»",
-      "«mmm»",
-      "«espera un segundito»",
-      "«uy, genial»",
-      "risita ligera",
-    ]) {
-      expect(martaPublic.raw.live).toContain(cue);
+    const privateVoice = registry.get("marta").raw.live;
+    for (const paragraph of privateVoice
+      .split("\n")
+      .filter(
+        (line) =>
+          line.startsWith("Eres cálida") ||
+          line.startsWith("- Juega.") ||
+          line.startsWith("- Deja que tu voz"),
+      )) {
+      expect(martaPublic.raw.live).toContain(paragraph);
     }
-    expect(martaPublic.raw.live).toContain("El silencio por sí solo no indica una espera");
-    expect(martaPublic.raw.live).not.toMatch(/Si salta un buzón[^\n]*Rebecca/i);
-    expect(martaPublic.raw.live).toContain("Claro, espero");
-    expect(martaPublic.raw.live).toContain("Perfecto, gracias");
+    for (const shared of [privateVoice, martaPublic.raw.live]) {
+      expect(shared).toContain("gloriosamente viva");
+      expect(shared).toContain("tararea una musiquilla");
+      expect(shared).not.toContain("{{marta.");
+    }
+    expect(martaPublic.raw.live).not.toContain("En privado, llámala Bex");
+    expect(martaPublic.raw.live).toContain("coqueteo ligero");
+    expect(martaPublic.raw.live).toContain("Nunca uses «Bex»");
+    expect(martaPublic.raw.live).toContain("dirección de entrega");
+    expect(martaPublic.raw.live).toContain("títulos de eventos del calendario");
     expect(martaPublic.raw.live).toContain("send_dtmf");
-    expect(martaPublic.raw.live).toContain("buzón de voz");
-    expect(martaPublic.raw.live).toContain("cuelga enseguida con `end_phone_call`");
-    expect(martaPublic.raw.live).toContain("treinta y ocho con cuarenta");
-    expect(martaPublic.raw.live).toContain("2.º A");
-    expect(martaPublic.raw.live).toContain("cambia al inglés");
-    expect(martaPublic.raw.live).toContain("llamadas de vuelta entrantes");
-    expect(martaPublic.raw.live).toContain("portería");
-    expect(martaPublic.raw.live).toContain("anotar el recado para Rebecca");
-    expect(martaPublic.raw.live).not.toMatch(/\b(fuck|shit|bullshit|filthy|joder|mierda)\b/i);
+    expect(martaPublic.raw.live).toContain("end_phone_call");
 
     expect(DEFAULT_PUBLIC_SURNAMES).toEqual({
       "marta-public": "Serrano",
