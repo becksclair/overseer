@@ -132,6 +132,11 @@ export const DAEMON_COMPILE_FLAGS = [
 
 /** Compile overseerd and copy its shipped assets into an app bundle's Contents directory. */
 export async function buildBundledDaemon(contents: string, desktopEval = false): Promise<string> {
+  // Bun versions without ahead-of-time compilation ignore its flags and build something else.
+  const { packageManager } = await Bun.file(join(projectRoot, "package.json")).json();
+  if (packageManager !== `bun@${Bun.version}`)
+    throw new Error(`Build with the pinned ${packageManager}, not ${Bun.version}`);
+
   const executable = join(contents, "Helpers/overseerd");
   await mkdir(dirname(executable), { recursive: true });
   await runAsync([
