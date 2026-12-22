@@ -157,7 +157,7 @@ export function createCodeModeSandbox(options: CodeModeSandboxOptions = {}): Cod
           await workerExit(deadline, stop);
           if (stop.aborted && !result.ok)
             return { ...result, error: { kind: "aborted", message: "Execution aborted" } };
-          if (activeWorkers >= maxWorkers) return result;
+          if (activeWorkers >= maxWorkers && performance.now() >= deadline) return result;
         }
       } finally {
         running--;
