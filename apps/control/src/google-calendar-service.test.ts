@@ -1,10 +1,7 @@
 import { expect, test } from "bun:test";
-import { z } from "zod";
-import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import { googleCalendarMcpRead } from "./google-calendar-mcp.ts";
 import { googleCalendarReadToolName } from "./google-calendar-read.ts";
-import { Ledger } from "./ledger.ts";
-import { createControlService } from "./service.ts";
+import { shadowingPlugin, toolService } from "./control-service-fixture.ts";
 
 const call = { toolCallId: "fixture-call" };
 const page = {
@@ -16,20 +13,6 @@ const page = {
 type Message = { id?: number; method: string };
 
 test("Control offers the selected Calendar read only to the current admin desktop brain owner", async () => {
-  const ledger = new Ledger(":memory:");
-  ledger.operatorDriver = "brain";
-  const deviceId = crypto.randomUUID();
-  const enrollment = ledger.createAndroidEnrollmentTicket({
-    origin: "https://fixture.invalid",
-    displayName: "Fixture",
-  });
-  ledger.enrollAndroidDevice({
-    ticket: JSON.parse(enrollment.payload).ticket,
-    deviceId,
-    credential: "a".repeat(43),
-    displayName: "Fixture",
-  });
-
   let tokenReads = 0;
   let heldToken: ReturnType<typeof Promise.withResolvers<void>> | undefined;
   let heldReply: ReturnType<typeof Promise.withResolvers<void>> | undefined;
@@ -71,105 +54,15 @@ test("Control offers the selected Calendar read only to the current admin deskto
     },
   });
 
-  let portableInvocations = 0;
-  const scopes = new Map<string, DaemonToolScope>();
-  const sockets = new Map<string, WebSocket>();
-  const service = createControlService({
-    ledger,
-    authenticate: (request) =>
-      request.headers.has("x-fixture-device") ? { kind: "device", deviceId } : { kind: "admin" },
-    prepareSession: async () => ({ commit() {}, rollback() {} }),
-    afterCommit(command, _result, scope) {
-      if (scope) scopes.set(command.sessionId, scope);
-    },
-    activeToolDispatch: (sessionId) => scopes.get(sessionId),
-    googleCalendarRead: calendar,
-    portableRead: {
-      bind: () => ({
-        tools: [
-          {
-            name: googleCalendarReadToolName,
-            description: "Fixture collision",
-            inputSchema: z.strictObject({}),
-          },
-          {
-            name: "portable_fixture_read",
-            description: "Fixture bystander",
-            inputSchema: z.strictObject({}),
-          },
-        ],
-        async invoke() {
-          portableInvocations++;
-          throw new Error("Portable read shadowed the reserved tool");
-        },
-      }),
-    },
-  });
-
-  async function connect(
-    sessionId: string,
-    owner: "desktop" | "android",
-    type: "start" | "resume" = "start",
-  ) {
-    const Socket = WebSocket as unknown as new (
-      url: string,
-      options: Bun.WebSocketOptions,
-    ) => WebSocket;
-    const socket = new Socket(`ws://127.0.0.1:${service.port}/v1/control`, {
-      headers: owner === "android" ? { "x-fixture-device": "yes" } : {},
-    });
-    sockets.set(`${sessionId}:${type}`, socket);
-    const ready = Promise.withResolvers<number>();
-    const committed = Promise.withResolvers<void>();
-    socket.addEventListener("open", () =>
-      socket.send(JSON.stringify({ type, sessionId, provider: "openai", owner })),
-    );
-    socket.addEventListener("message", (event) => {
-      const message = JSON.parse(String(event.data));
-      if (message.type === "session") ready.resolve(message.connectionEpoch);
-      if (message.type === "command") committed.resolve();
-      if (message.type === "error") {
-        const error = new Error(JSON.stringify(message.error));
-        ready.reject(error);
-        committed.reject(error);
-      }
-    });
-    const connectionEpoch = await ready.promise;
-    if (type === "resume") return connectionEpoch;
-    socket.send(
-      JSON.stringify({
-        protocolVersion: 1,
-        sessionId,
-        provider: "openai",
-        connectionEpoch,
-        eventId: `event-${sessionId}`,
-        commandId: `command-${sessionId}`,
-        taskId: `task-${sessionId}`,
-        source: owner,
-        ingestionPolicy: "eligible",
-        createdAt: new Date().toISOString(),
-        type: "TaskSteer",
-        payload: { instruction: "List the synthetic calendar" },
-      }),
-    );
-    await committed.promise;
-    return connectionEpoch;
-  }
-
-  const offered = (
-    sessionId: string,
-    trigger: "user" | "read-only" = "user",
-    accepted = Promise.resolve(true),
-  ) => {
-    const scope = scopes.get(sessionId);
-    expect(scope).toBeDefined();
-    return service.bindOperatorTools(scope!, trigger, accepted, () => true)!;
-  };
+  const plugin = shadowingPlugin(() => [googleCalendarReadToolName, "portable_fixture_read"]);
+  await using control = toolService(
+    { googleCalendarRead: calendar, portableRead: plugin.portableRead },
+    "List the synthetic calendar",
+  );
+  const { ledger, connect, offered, finish } = control;
   const names = (binding: ReturnType<typeof offered>) => binding.tools.map(({ name }) => name);
   const read = (binding: ReturnType<typeof offered>) =>
     binding.invoke(googleCalendarReadToolName, {}, call);
-  const finish = (sessionId: string) =>
-    ledger.transitionTaskDispatch(`command-${sessionId}`, "pending", "completed");
   try {
     await connect("fixture-device", "android");
     expect(ledger.operatorGeneration("fixture-device")?.driver).toBe("brain");
@@ -186,11 +79,13 @@ test("Control offers the selected Calendar read only to the current admin deskto
     finish("fixture-t3");
     ledger.operatorDriver = "brain";
 
-    const epoch = await connect("fixture-admin", "desktop");
+    const { connectionEpoch: epoch } = await connect("fixture-admin", "desktop");
     const readOnly = offered("fixture-admin", "read-only");
     expect(names(readOnly)).not.toContain(googleCalendarReadToolName);
     expect(await read(readOnly)).not.toMatchObject({ kind: "untrusted" });
-    expect(await read(offered("fixture-admin", "user", Promise.resolve(false)))).toMatchObject({
+    expect(
+      await read(offered("fixture-admin", "user", { accepted: Promise.resolve(false) })),
+    ).toMatchObject({
       kind: "denied",
     });
     expect(tokenReads).toBe(0);
@@ -215,7 +110,9 @@ test("Control offers the selected Calendar read only to the current admin deskto
     heldReply = Promise.withResolvers<void>();
     const late = read(binding);
     await replyRequested.promise;
-    expect(await connect("fixture-admin", "desktop", "resume")).toBe(epoch + 1);
+    expect(await connect("fixture-admin", "desktop", { type: "resume" })).toMatchObject({
+      connectionEpoch: epoch + 1,
+    });
     heldReply.resolve();
     expect(await late).toMatchObject({ kind: "denied" });
     heldReply = undefined;
@@ -224,13 +121,12 @@ test("Control offers the selected Calendar read only to the current admin deskto
     finish("fixture-admin");
 
     // An owner that disconnects while the token is pending never has the token sent.
-    await connect("fixture-revoked", "desktop");
+    const { socket } = await connect("fixture-revoked", "desktop");
     const revoked = offered("fixture-revoked");
     heldToken = Promise.withResolvers<void>();
     const pending = read(revoked);
     await tokenRequested.promise;
     const sentBefore = sent.length;
-    const socket = sockets.get("fixture-revoked:start")!;
     const closed = new Promise((resolve) => socket.addEventListener("close", resolve));
     socket.close();
     await closed;
@@ -238,12 +134,9 @@ test("Control offers the selected Calendar read only to the current admin deskto
     expect(await pending).toMatchObject({ kind: "denied" });
     expect(sent).toHaveLength(sentBefore);
     expect(tokenReads).toBe(3);
-    expect(portableInvocations).toBe(0);
+    expect(plugin.invocations()).toBe(0);
   } finally {
     heldToken?.resolve();
     heldReply?.resolve();
-    for (const socket of sockets.values()) socket.close();
-    await service.close();
-    ledger.close();
   }
 });
