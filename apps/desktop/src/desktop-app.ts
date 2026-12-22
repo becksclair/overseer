@@ -682,7 +682,6 @@ let peer: RTCPeerConnection | undefined;
 let eventChannel: ReturnType<typeof createOpenAiEventChannel> | undefined;
 let swappingOutgoingEvents: ReturnType<typeof createOpenAiEventChannel> | undefined;
 let microphone: MediaStream | undefined;
-let releasePhoneWait: (() => void) | undefined;
 let remoteAudio: HTMLAudioElement | undefined;
 let remoteAudioSource: MediaElementAudioSourceNode | undefined;
 let remoteAudioGateGain: GainNode | undefined;
@@ -3437,29 +3436,6 @@ window.overseer.control.onMessage((raw) => {
         ...(typeof message.personaId === "string" ? { personaId: message.personaId } : {}),
         ...(typeof message.reason === "string" ? { reason: message.reason } : {}),
       });
-    } else if (message.type === "phone_call_wait") {
-      if (
-        !identity ||
-        identity.sessionId !== message.sessionId ||
-        identity.connectionEpoch !== message.connectionEpoch
-      )
-        return;
-      releasePhoneWait?.();
-      const stream = remoteAudio?.srcObject;
-      if (message.quiet === true && stream instanceof MediaStream) {
-        const tracks = stream.getAudioTracks().filter((track) => track.enabled);
-        for (const track of tracks) track.enabled = false;
-        syntheticMicrophone?.record({ type: "overseer.phone_call.quiet" });
-        const release = () => {
-          if (releasePhoneWait !== release) return;
-          clearTimeout(timer);
-          releasePhoneWait = undefined;
-          for (const track of tracks) track.enabled = true;
-          syntheticMicrophone?.record({ type: "overseer.phone_call.resume" });
-        };
-        releasePhoneWait = release;
-        const timer = setTimeout(release, 5000);
-      }
     } else if (message.type === "phone_call_ended") {
       syntheticMicrophone?.record({
         type: "overseer.phone_call.ended",
@@ -4081,7 +4057,6 @@ function disposeRemoteAudio(
   analyser: AnalyserNode | undefined,
   extraNodes: readonly AudioNode[] = [],
 ) {
-  if (audio && audio === remoteAudio) releasePhoneWait?.();
   try {
     source?.disconnect();
   } catch {

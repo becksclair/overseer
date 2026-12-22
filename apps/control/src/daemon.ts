@@ -963,7 +963,6 @@ async function startDaemon(
         | "handleAnalysisSwapCancelled"
         | "handleAnalysisQuestion"
         | "getAnalysisExitTakeaway"
-        | "notifyPhoneWait"
         | "notifyAnalysisReadoutReady"
         | "handleSilentVisualDelegation"
         | "activeOpenAiProviderSessionId"
@@ -1220,9 +1219,6 @@ async function startDaemon(
     },
     getAnalysisExitTakeaway(voiceSessionId) {
       return voice?.getAnalysisExitTakeaway(voiceSessionId);
-    },
-    onPhoneWait(sessionId, providerSessionId, quiet) {
-      voice?.notifyPhoneWait(sessionId, providerSessionId, quiet);
     },
     onAnalysisReadoutReady(ready) {
       try {

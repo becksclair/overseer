@@ -308,7 +308,13 @@ function groupPriceNotes(
   notice?: string,
 ) {
   const people = context.mandate?.partySize;
-  const min = minimum ? Number(minimumDiners.exec(normalizeQuoteNumbers(minimum))?.[1]) : undefined;
+  const minimumText = minimum?.trim().replace(/\s*[.]$/u, "");
+  const normalized = minimumText && normalizeQuoteNumbers(minimumText);
+  const portions =
+    normalized && context.review?.conditions?.minimum?.value === minimum
+      ? /^[^\d.,;:!?]*\bdesde (\d+) raciones[.]?$/u.exec(normalized)?.[1]
+      : undefined;
+  const min = normalized ? Number(portions ?? minimumDiners.exec(normalized)?.[1]) : undefined;
   const spanish = context.language !== "en";
   const clauses = [
     people && context.review?.priceBasis === "total"
@@ -332,8 +338,9 @@ function groupPriceNotes(
       }
     }
   }
-  if (minimum && minimum !== notice)
-    clauses.push(minimum.replace(/^mínimo (?:son|de|es de|para) /iu, "mínimo "));
+  if (portions && spanish) clauses.push("mínimo " + portions + " raciones");
+  else if (minimumText && minimum !== notice)
+    clauses.push(minimumText.replace(/^mínimo (?:son|de|es de|para) /iu, "mínimo "));
   else if (!minimum && context.mandate?.requested?.includes("minimum"))
     clauses.push(spanish ? "no pude confirmar el mínimo" : "minimum unconfirmed");
   if (notice) {
@@ -579,10 +586,15 @@ export function extractTranscriptTurns(
 
 // Enumerate amounts before interpreting any clauses. The reviewer sees the full
 // venue segment, including negations, fees and other alternatives.
-function amountsInSegment(segment: string, previousPrice?: string) {
+function normalizeAmounts(segment: string) {
   let text = normalizeQuoteNumbers(segment).replace(/\bveintiun(?= euros?\b| €)/gu, "21");
   // Unsupported hundreds must not turn "ciento cuarenta y cuatro" into €44.
   text = text.replace(/\b(?:cien(?:to)?|mil|\w+cient[ao]s)\s+\d+(?:[.,]\d+)?\b/gu, " ");
+  return text;
+}
+
+function amountsInSegment(segment: string, previousPrice?: string) {
+  let text = normalizeAmounts(segment);
   if (!/[£$]|\b(?:usd|gbp|pounds?|dollars?)\b/iu.test(text)) {
     if (/(?:€|\beuros?\b)/iu.test(text)) {
       text = text.replace(
@@ -599,13 +611,50 @@ function amountsInSegment(segment: string, previousPrice?: string) {
   );
 }
 
-export function quoteCandidates(turns: readonly Pick<TranscriptTurn, "speaker" | "text">[]) {
-  const prices: { turn: number; value: string; segment: string }[] = [];
+type QuoteCandidate = { turn: number; value: string; segment: string; readbackTurn?: number };
+
+export function quoteCandidates(
+  turns: readonly Pick<TranscriptTurn, "speaker" | "text">[],
+  mandate?: PhoneErrandMandate,
+) {
+  const prices: QuoteCandidate[] = [];
+  const readbacks =
+    mandate?.action === "information" && mandate.requested?.includes("price")
+      ? turns.flatMap(({ speaker, text }, readbackTurn) =>
+          speaker === "assistant"
+            ? extractMatches(PRICE_RE, normalizeAmounts(text)).map((value) => ({
+                value: value.replace(unitPrice, ""),
+                readbackTurn,
+              }))
+            : [],
+        )
+      : [];
   turns.forEach(({ speaker, text }, turn) => {
     if (speaker !== "venue") return;
     for (const segment of text.split(/(?<=[.!?;])\s+/u)) {
-      for (const value of amountsInSegment(segment, prices.at(-1)?.value))
-        prices.push({ turn, value, segment });
+      const explicit = amountsInSegment(
+        segment,
+        prices.findLast((p) => p.readbackTurn === undefined)?.value,
+      );
+      for (const value of explicit) prices.push({ turn, value, segment });
+      if (
+        !readbacks.length ||
+        explicit.length ||
+        /[€£$]|\b(?:eur|usd|gbp|pounds?|dollars?|dólares?)\b/iu.test(segment)
+      )
+        continue;
+      const amounts = new Set(
+        extractMatches(
+          /(?<![\d.,:])\b\d+(?:[.,]\d{1,2})?\b(?![.,:]\d)/gu,
+          normalizeAmounts(segment),
+        ).map((number) => euroCents(number + " euros")),
+      );
+      for (const { value, readbackTurn } of readbacks) {
+        if (readbackTurn <= turn) continue;
+        const cents = euroCents(value);
+        if (cents !== undefined && amounts.has(cents))
+          prices.push({ turn, value, segment, readbackTurn });
+      }
     }
   });
   return prices;
@@ -681,12 +730,17 @@ export function extractSpeakerAttributedOutcome(
   ]);
   const selectedPrice = context.review?.price;
   const reviewed = context.review != null;
-  const candidates = reviewed ? quoteCandidates(turns) : [];
+  const candidates = reviewed ? quoteCandidates(turns, context.mandate) : [];
   const selectedOffer =
     selectedPrice &&
     candidates.find(
       (p) =>
         p.turn === selectedPrice.turn &&
+        p.readbackTurn === selectedPrice.readbackTurn &&
+        (p.readbackTurn === undefined ||
+          ((context.review?.verdict === "answered" || context.review?.verdict === "partial") &&
+            (!context.mandate?.partySize || context.review.priceBasis !== undefined) &&
+            p.segment === selectedPrice.segment)) &&
         p.value === selectedPrice.value &&
         (selectedPrice.segment === undefined || p.segment === selectedPrice.segment) &&
         !(context.review?.priceBasis === "total" && unitPrice.test(p.value)),
@@ -704,8 +758,10 @@ export function extractSpeakerAttributedOutcome(
   const selectedConditions = conditionKinds.flatMap((kind) => {
     const choices = availableConditions.filter((c) => c.kind === kind);
     const chosen = review?.conditions?.[kind];
-    if (chosen !== undefined)
-      return choices.filter((c) => c.turn === chosen?.turn && c.value === chosen.value);
+    if (chosen !== undefined) {
+      const match = choices.find((c) => c.turn === chosen?.turn && c.value === chosen.value);
+      return match ? [match] : [];
+    }
     return !review?.conditions && choices.length === 1 && !conflictingOffer ? choices : [];
   });
   const evidence = review && turns[review.evidence];
@@ -732,7 +788,10 @@ export function extractSpeakerAttributedOutcome(
       groupEnquiry && requested.includes("price"),
     );
     for (const candidate of candidates) {
-      if (candidate.turn === turn.turnIndex)
+      if (
+        candidate.turn === turn.turnIndex &&
+        (candidate.readbackTurn === undefined || candidate === selectedOffer)
+      )
         rawFacts.push({
           field: "price",
           value: candidate.value,
@@ -968,6 +1027,8 @@ export function extractSpeakerAttributedOutcome(
   const acceptedTermsSummary =
     summaryParts.length > 0 ? truncateChars(summaryParts.join(" · "), 560) : undefined;
 
+  const incompleteQuote =
+    groupEnquiry && (verdict === "answered" || verdict === "partial") && !priceFact;
   let openQuestion: string | undefined;
   if (classification === "pending_callback") {
     openQuestion = missing.length
@@ -978,9 +1039,16 @@ export function extractSpeakerAttributedOutcome(
   } else if (classification === "escalated") {
     openQuestion = context.lastEscalationQuestion ?? "Owner decision needed to complete errand";
   } else if (classification === "partial") {
-    openQuestion = latestPartialText
-      ? truncateChars(`Partial confirmation — still open: ${latestPartialText}`, 560)
-      : `Partial confirmation from ${context.venueName}; review remaining details`;
+    if (missing.length && groupEnquiry && (verdict === "answered" || verdict === "partial")) {
+      openQuestion =
+        context.language === "es-ES" && missing.length === 1 && missing[0] === answerLabels.price
+          ? "Falta confirmar el precio para el grupo."
+          : "Still missing: " + missing.join(", ");
+    } else {
+      openQuestion = latestPartialText
+        ? truncateChars(`Partial confirmation — still open: ${latestPartialText}`, 560)
+        : `Partial confirmation from ${context.venueName}; review remaining details`;
+    }
   } else if (classification === "uncertain") {
     openQuestion = `Call with ${context.venueName} ended without clear venue confirmation — verify status before retrying or repeating any order`;
   }
@@ -1059,14 +1127,26 @@ export function extractSpeakerAttributedOutcome(
     risk ||
     verdict === "changed" ||
     verdict === "agreed" ||
-    (verdict === "answered" && (!groupEnquiry || !priceFact || !context.mandate))
+    incompleteQuote ||
+    (verdict === "answered" && (!groupEnquiry || !context.mandate))
   ) {
     if (risk || verdict === "changed") notesParts.push(openQuestion!);
     if (verdict === "agreed") notesParts.push("The venue confirmed the requested action.");
-    if (verdict === "answered" && evidence) {
+    if ((verdict === "answered" || incompleteQuote) && evidence) {
       const included = new Set([evidence.turnIndex, ...(review?.supportingTurns ?? [])]);
-      for (const t of turns)
-        if (t.speaker === "venue" && included.has(t.turnIndex)) notesParts.push(t.text);
+      const statements = turns
+        .filter((t) => t.speaker === "venue" && included.has(t.turnIndex))
+        .map((t) => t.text);
+      if (incompleteQuote) {
+        for (const condition of selectedConditions)
+          if (!included.has(condition.turn)) statements.push(condition.value);
+        const quote = [...new Set(statements)].join(
+          context.language === "es-ES" ? "» · «" : "” · “",
+        );
+        notesParts.push(
+          context.language === "es-ES" ? `El local dijo «${quote}».` : `Venue: “${quote}”.`,
+        );
+      } else notesParts.push(...statements);
       notesParts.push(
         context.language === "es-ES"
           ? "Solo consulté, sin compromiso."
@@ -1077,7 +1157,7 @@ export function extractSpeakerAttributedOutcome(
       const lastVenue = turns.findLast((t) => t.speaker === "venue");
       if (lastVenue) notesParts.push("Last venue statement: " + lastVenue.text);
     }
-    if (evidence && verdict !== "unverified" && verdict !== "answered") {
+    if (evidence && verdict !== "unverified" && verdict !== "answered" && !incompleteQuote) {
       const prior = turns[evidence.turnIndex - 1];
       if (prior?.speaker === "assistant" && verdict !== "changed")
         notesParts.push("Assistant: " + prior.text);

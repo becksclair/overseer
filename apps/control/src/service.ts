@@ -7955,27 +7955,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
         }
       }
     },
-    broadcastPhoneWait(sessionId: string, connectionEpoch: number, quiet: boolean) {
-      const encoded = JSON.stringify({
-        type: "phone_call_wait",
-        sessionId,
-        connectionEpoch,
-        quiet,
-      });
-      for (const [socket, data] of clients) {
-        if (
-          data.sessionId !== sessionId ||
-          data.epoch !== connectionEpoch ||
-          socket.readyState !== 1
-        )
-          continue;
-        try {
-          socket.send(encoded);
-        } catch {
-          /* The peer may have disconnected during hangup. */
-        }
-      }
-    },
     /** Notify connected clients that `end_phone_call` terminated the active phone call. */
     broadcastPhoneCallEnded(sessionId: string, reason: string): void {
       const encoded = JSON.stringify({

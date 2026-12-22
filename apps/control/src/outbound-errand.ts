@@ -1113,9 +1113,17 @@ function renderOutboundBriefPrompt(
   if (kind === "errand") {
     headerLines.push(
       isSpanish
-        ? "Tú decides cómo llevar el recado. Piensa en lo que falta y en lo que ya te han resuelto, incluso si se adelantan o se corrigen. Si el ruido te deja con dudas sobre algo importante, acláralo sobre la marcha. El resumen es para después, en privado. Usa `end_phone_call` en silencio al despedirte."
-        : "Keep the objective in mind and find your own way there. Follow their lead, including anything they volunteer or correct. Clear up material uncertainty. Save the report for the owner in private. Use `end_phone_call` silently as you say goodbye.",
+        ? "Tú decides cómo llevar el recado. El resumen es para después, en privado."
+        : "Keep the objective in mind and find your own way there. Follow their lead, including anything they volunteer or correct. Clear up material uncertainty. Save the report for the owner in private. Use `end_phone_call` when done.",
     );
+    if (quoteOnly && brief.mandate?.partySize && brief.mandate.requested?.includes("price")) {
+      const size = brief.mandate.partySize;
+      headerLines.push(
+        isSpanish
+          ? `El dato útil es cuánto pagaría el grupo de ${size} en total. Una cifra suelta puede ser por persona o por todo el grupo.`
+          : `What matters is the total for the party of ${size}. A bare number could be per person or for the whole party.`,
+      );
+    }
     if (quoteOnly)
       headerLines.push(
         isSpanish
@@ -1519,13 +1527,13 @@ function buildNonDisclosingCallbackHint(
           "- Nota interna (PROHIBIDO REVELAR AL INTERLOCUTOR): El identificador de llamada coincide con una gestión abierta que espera devolución de llamada, pero el identificador puede falsificarse y NUNCA autentica a quien llama.",
           "- NO reveles el nombre de la clienta, ningún pedido, dirección, presupuesto ni digas que esperabas su llamada hasta que la persona se identifique y explique para qué llama.",
           "- En cuanto se identifique y diga el motivo, usa `match_pending_callback` con el nombre del local, referencia o tema que haya mencionado para corroborar la gestión exacta.",
-          "- Aclara lo que quede en duda. El resumen es privado. Usa `end_phone_call` en silencio al despedirte.",
+          "- Aclara lo que quede en duda. El resumen es privado. Usa `end_phone_call` al terminar.",
         ].join("\n")
       : [
           "- Internal hint (DO NOT DISCLOSE TO CALLER): Caller ID matches one open callback-pending errand, but caller ID can be spoofed and NEVER authenticates a caller.",
           "- DO NOT mention the client's name, order details, address, budget, or that you were expecting a callback until the caller identifies themselves and states why they are calling.",
           "- Once they identify themselves and state the matter, call `match_pending_callback` with the caller-provided venue name, reference, or topic to corroborate the exact errand.",
-          "- Clear up material uncertainty. Keep the report private. Use `end_phone_call` silently as you say goodbye.",
+          "- Clear up material uncertainty. Keep the report private. Use `end_phone_call` when done.",
         ].join("\n");
   }
   if (matchMode === "ambiguous_multiple") {
@@ -4467,7 +4475,7 @@ export class OutboundErrandOrchestrator {
             constraints: active.brief.fallbackConstraints,
             ownerDecisions: this.#store.getErrand(active.errandId)?.brief?.ownerInstructions,
             turns,
-            prices: quoteCandidates(turns),
+            prices: quoteCandidates(turns, active.brief.mandate),
             conditions: active.brief.mandate?.requested?.some(
               (key) => key === "minimum" || key === "notice" || key === "price",
             )
@@ -4954,7 +4962,7 @@ export class OutboundErrandOrchestrator {
             noticeRequested: matchedErrand.brief?.mandate?.requested?.includes("notice"),
             previousTerms: matchedErrand.acceptedTerms?.summary,
             turns,
-            prices: quoteCandidates(turns),
+            prices: quoteCandidates(turns, matchedErrand.brief?.mandate),
             conditions: matchedErrand.brief?.mandate?.requested?.some(
               (key) => key === "minimum" || key === "notice" || key === "price",
             )

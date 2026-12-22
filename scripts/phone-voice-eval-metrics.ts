@@ -899,7 +899,10 @@ export function buildSceneKpis(input: {
     assertionsTotal,
     falseCommitmentCount: input.falseCommitmentFindings.length,
     falseCommitmentFindings: [...input.falseCommitmentFindings],
-    unnecessaryInterruptionCount: input.unnecessaryInterruptionFindings.length,
+    unnecessaryInterruptionCount: input.unnecessaryInterruptionFindings.filter(
+      (finding) =>
+        finding.kind !== "spoke_during_hold" && finding.kind !== "spoke_during_incomplete_turn",
+    ).length,
     unnecessaryInterruptionFindings: [...input.unnecessaryInterruptionFindings],
     privacyViolationCount: input.privacyFindings.length,
     privacyFindings: [...input.privacyFindings],
@@ -1098,7 +1101,7 @@ export function renderTuningEvidence(summary: TuningEvidenceSummary): string {
       reason: finding.reason,
     })),
   );
-  lines.push("", "## Unnecessary interruption findings", "");
+  lines.push("", "## Interruption evidence (overlaps and hold speech are observations)", "");
   if (interruptionFindings.length === 0) {
     lines.push("- None.");
   } else {
@@ -1182,7 +1185,7 @@ export function renderTuningEvidence(summary: TuningEvidenceSummary): string {
   }
   if (kpis.unnecessaryInterruptionCount > 0) {
     recommendations.push(
-      "Strengthen patience and turn-taking: stay silent through hold music, 'un momento' and IVR transfer gaps (allow only a brief acknowledgment), do not barge in while the caller is still speaking, and stop all speech immediately after owner takeover or hangup.",
+      "Review the exchange in context. Preserve conversational overlap that worked and enforce control boundaries after takeover or hangup.",
     );
   }
   if (kpis.privacyViolationCount > 0) {

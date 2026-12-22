@@ -620,7 +620,6 @@ export type LiveGatewayOptions = {
   onAnalysisQuestion?: (question: LiveAnalysisQuestion) => Promise<string | undefined>;
   /** Reads a bounded, RAM-only takeaway from the active Analysis epoch before plain Exit (`forget: false`). */
   getAnalysisExitTakeaway?: (voiceSessionId: string) => string | undefined;
-  onPhoneWait?: (sessionId: string, providerSessionId: string, quiet: boolean) => void;
   /** Fired right before an authorized Analysis Mode readout commentary is sent to OpenAI so clients can unmute cleanly. */
   onAnalysisReadoutReady?: (ready: LiveAnalysisReadoutReady) => void | Promise<void>;
   /**
@@ -912,8 +911,6 @@ type ActiveCall = {
   mobile: boolean;
   /** Session channel (`phone_call` for SkyPhone calls, `standard` otherwise). */
   sessionChannel: "standard" | "phone_call";
-  outboundPhone?: boolean;
-  phoneWait?: { timer?: ReturnType<typeof setTimeout>; quiet: boolean };
   /** Startup-only GPT-Live reply pacing configured for this session. */
   speechEagerness?: OpenAiSpeechEagerness;
   /** Per-call audio recording flag; strictly false for production SkyPhone calls and explicit opt-outs. */
@@ -2126,8 +2123,6 @@ export class OpenAiLiveGateway {
           effectiveSessionChannel === "standard" &&
           input.onStored && { onStored: input.onStored }),
         sessionChannel: effectiveSessionChannel,
-        outboundPhone:
-          effectiveSessionChannel === "phone_call" && input.callDirection === "outbound",
         ...(effectiveSpeechEagerness ? { speechEagerness: effectiveSpeechEagerness } : {}),
         recordCall,
         locale,
@@ -3964,7 +3959,6 @@ export class OpenAiLiveGateway {
         event.end_ms,
       );
       if (call.sessionChannel === "phone_call" && event.delta.trim()) {
-        if (role === "assistant" && call.phoneWait?.quiet) this.releasePhoneOutput(call);
         call.lastPhoneWords = {
           role,
           at: call.lastTranscriptAt,
@@ -4585,38 +4579,6 @@ export class OpenAiLiveGateway {
     }
   }
 
-  // A delegation can generate untranscribed filler even with a silent
-  // instruction. Let queued speech finish, then hold only outgoing audio.
-  private holdPhoneOutput(call: ActiveCall, id: string) {
-    if (!this.opts.onPhoneWait || call.phoneWait || call.lastPhoneWords?.role !== "assistant")
-      return;
-    const wait: NonNullable<ActiveCall["phoneWait"]> = { quiet: false };
-    call.phoneWait = wait;
-    const drain = () => {
-      if (call.closed || this.calls.get(call.voiceSessionId) !== call || call.phoneWait !== wait)
-        return;
-      const delay =
-        (call.lastPhoneWords?.playoutUntil ?? 0) + this.timing.callEndPlayoutBufferMs - Date.now();
-      if (delay > 0) {
-        wait.timer = setTimeout(drain, delay);
-        return;
-      }
-      if (call.delegations.get(id) !== "open" || !this.isExternalPhone(call))
-        return this.releasePhoneOutput(call);
-      wait.quiet = true;
-      this.opts.onPhoneWait?.(call.voiceSessionId, call.providerSessionId, true);
-    };
-    drain();
-  }
-
-  private releasePhoneOutput(call: ActiveCall) {
-    const wait = call.phoneWait;
-    if (!wait) return;
-    call.phoneWait = undefined;
-    clearTimeout(wait.timer);
-    if (wait.quiet) this.opts.onPhoneWait?.(call.voiceSessionId, call.providerSessionId, false);
-  }
-
   /** The voice model asked for work. Tie the request to the words it belongs to. */
   private delegated(call: ActiveCall, delegationId: unknown, eventId: unknown): void {
     if (typeof delegationId !== "string" || !idPattern.test(delegationId)) return;
@@ -4625,9 +4587,7 @@ export class OpenAiLiveGateway {
     if (this.awaitingDesktopOnset(call))
       return this.tell(call, delegationId, openAiPrompts(call.locale).desktopRetired);
     if (call.standby) this.setStandby(call, false, eventId);
-    if (call.outboundPhone && this.isExternalPhone(call)) {
-      this.holdPhoneOutput(call, delegationId);
-    } else if (!call.analysis) call.ackDueUntil = Date.now() + this.timing.ackWindowMs;
+    if (!call.analysis) call.ackDueUntil = Date.now() + this.timing.ackWindowMs;
     const speaking = call.open.user;
     const speech = call.desktopSpeech;
     if (speech && !speech.finished && (!speech.resumedAt || speech.endedAt !== undefined))
@@ -7058,7 +7018,7 @@ export class OpenAiLiveGateway {
 
   /** While work runs, keep the voice model aware of it so it can say something in between. */
   private scheduleNudge(call: ActiveCall, work: NonNullable<ActiveCall["work"]>): void {
-    if (call.outboundPhone && this.isExternalPhone(call)) return;
+    if (this.isExternalPhone(call)) return;
     const kind = this.opts.workingNudges ?? "commentary";
     const delay = this.timing.workingNudgeMs[work.nudges];
     if (delay === undefined || kind === "off") return;
@@ -8477,7 +8437,6 @@ export class OpenAiLiveGateway {
     const pending =
       nativeId && (call.work?.callId === nativeId || call.work?.folded.includes(nativeId));
     if (kind === "conclude") kind = nativeId && !pending ? "commentary" : "thinking";
-    if (kind === "commentary" && call.phoneWait) this.releasePhoneOutput(call);
     try {
       const id = `overseer_${kind}_${++call.appends}`;
       const text = clip(content, MAX_APPEND_CHARS, openAiPrompts(call.locale).clipMore);
@@ -8837,7 +8796,6 @@ export class OpenAiLiveGateway {
     });
     if (call.desktopSpeech || call.desktopWork) this.endDesktopSpeech(call, "cancel");
     call.desktopRequest = undefined;
-    this.releasePhoneOutput(call);
     if (call.pendingEnd?.timer) clearTimeout(call.pendingEnd.timer);
     call.pendingEnd = undefined;
     call.ordinary = undefined;
@@ -8873,7 +8831,6 @@ export class OpenAiLiveGateway {
     this.diagnose(call, "call.end", { providerEnded: !!call.providerEnded, analysisSwap: true });
     if (call.desktopSpeech || call.desktopWork) this.endDesktopSpeech(call, "cancel");
     call.desktopRequest = undefined;
-    this.releasePhoneOutput(call);
     if (call.pendingEnd?.timer) clearTimeout(call.pendingEnd.timer);
     call.pendingEnd = undefined;
     call.ordinary = undefined;
@@ -9063,7 +9020,6 @@ export class OpenAiLiveGateway {
     this.clearPrivateExit(call);
     if (call.desktopSpeech || call.desktopWork) this.endDesktopSpeech(call, "cancel");
     call.desktopRequest = undefined;
-    this.releasePhoneOutput(call);
     if (call.pendingEnd?.timer) clearTimeout(call.pendingEnd.timer);
     call.pendingEnd = undefined;
     call.ordinary = undefined;
@@ -9111,7 +9067,6 @@ export class OpenAiLiveGateway {
     if (call.desktopSpeech || call.desktopWork) this.endDesktopSpeech(call, "cancel");
     call.desktopRequest = undefined;
     call.recentDesktopAction = undefined;
-    this.releasePhoneOutput(call);
     if (call.pendingEnd?.timer) clearTimeout(call.pendingEnd.timer);
     call.pendingEnd = undefined;
     if (call.ordinary && !this.captureBlocked(call)) call.ordinary.close(call.inputClockOrigin);

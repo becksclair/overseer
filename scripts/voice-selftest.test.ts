@@ -110,6 +110,43 @@ test("measures when each side spoke and how soon the assistant answered", () => 
   expect(analysis.responseDelaysMs).toEqual([700]);
 });
 
+test("phone playback keeps a quieter assistant level with the venue across pauses", () => {
+  const wav = recording(3000, [], []);
+  const view = new DataView(wav.buffer);
+  for (let i = 0; i < 24000; i++) {
+    const x = 8000 * Math.sin((2 * Math.PI * 1000 * i) / 24000);
+    view.setInt16(44 + 4 * i, x, true);
+    view.setInt16(46 + 4 * (48000 + i), x / 3, true);
+  }
+  const samples = new Int16Array(mixToMono(wav, { phone: true, rightGainDb: 5.5 }).buffer, 44);
+  const energy = (start: number) =>
+    samples.slice(start, start + 24000).reduce((sum, x) => sum + x * x, 0);
+  expect(energy(24000)).toBe(0);
+  expect(Math.abs(10 * Math.log10(energy(0) / energy(48000)))).toBeLessThan(0.5);
+});
+
+test("phone recordings narrow the assistant channel and leave the already processed venue intact", () => {
+  const sampleRate = 24_000;
+  function rms(hz: number, side: number) {
+    const wav = recording(1000, [], []);
+    const view = new DataView(wav.buffer, wav.byteOffset, wav.byteLength);
+    for (let i = 0; i < sampleRate; i++)
+      view.setInt16(
+        44 + 4 * i + 2 * side,
+        8000 * Math.sin((2 * Math.PI * hz * i) / sampleRate),
+        true,
+      );
+    const mono = mixToMono(wav, { phone: true });
+    const samples = new Int16Array(mono.buffer, 44);
+    return Math.sqrt(samples.reduce((sum, x) => sum + x * x, 0) / samples.length);
+  }
+  const speech = rms(1000, 1);
+  expect(speech).toBeGreaterThan(4000);
+  expect(rms(6500, 1)).toBeLessThan(speech / 10);
+  expect(rms(80, 1)).toBeLessThan(speech / 10);
+  expect(rms(6500, 0)).toBeGreaterThan(5000);
+});
+
 test("mixes both voices into one channel and applies optional assistant output gain", () => {
   const stereo = recording(2_000, [[0, 400]], [[1_200, 2_000]]);
   const mono = mixToMono(stereo);
@@ -274,19 +311,20 @@ test("defaults Spanish partner voice to Dani Valencia Vivo and English to willow
 
 test("exposes a dedicated Spanish female partner voice distinct from Dani and Marta", () => {
   expect(FEMALE_PARTNER_VOICES.en).toBe("willow");
-  expect(FEMALE_PARTNER_VOICES["es-ES"]).toBe("voice_6b267cbb89148191be1c6856d634b638");
+  expect(FEMALE_PARTNER_VOICES["es-ES"]).toBe("voice_6b2495e7072081918a470e776700814c");
   expect(FEMALE_PARTNER_VOICES["es-ES"]).not.toBe(DEFAULT_PARTNER_VOICES["es-ES"]);
-  // Distinct from Marta's own Senda, Valencia Terciopelo, Madrid Viva and Norte Clara voices.
   expect(FEMALE_PARTNER_VOICES["es-ES"]).not.toBe("senda");
   expect(FEMALE_PARTNER_VOICES["es-ES"]).not.toBe("voice_6b2692dbdc8c8191b159fadfaa537ca6");
-  expect(FEMALE_PARTNER_VOICES["es-ES"]).not.toBe("voice_6b2495e7072081918a470e776700814c");
+  expect(FEMALE_PARTNER_VOICES["es-ES"]).not.toBe("voice_6b267cbb89148191be1c6856d634b638");
   expect(FEMALE_PARTNER_VOICES["es-ES"]).not.toBe("voice_6b249545b0e881918315b31f2c7ba90b");
 
   expect(resolvePartnerVoice(undefined, "en")).toBe("willow");
   expect(resolvePartnerVoice(undefined, "es-ES")).toBe(DEFAULT_PARTNER_VOICES["es-ES"]);
   expect(resolvePartnerVoice("female", "en")).toBe("willow");
   expect(resolvePartnerVoice("female", "es-ES")).toBe(FEMALE_PARTNER_VOICES["es-ES"]);
-  expect(resolvePartnerVoice("elena-madrid", "es-ES")).toBe(FEMALE_PARTNER_VOICES["es-ES"]);
+  expect(resolvePartnerVoice("elena-madrid", "es-ES")).toBe(
+    "voice_6b267cbb89148191be1c6856d634b638",
+  );
   expect(resolvePartnerVoice("dani-valencia-vivo", "es-ES")).toBe(DEFAULT_PARTNER_VOICES["es-ES"]);
   expect(resolvePartnerVoice("dani-valencia", "es-ES")).toBe(DEFAULT_PARTNER_VOICES["es-ES"]);
   expect(resolvePartnerVoice("dani-madrid", "es-ES")).toBe(
@@ -303,7 +341,7 @@ test("exposes a dedicated Spanish female partner voice distinct from Dani and Ma
     assistantName: "Marta",
   });
   expect(bexPayload.session.audio.output.voice).toEqual({
-    id: "voice_6b267cbb89148191be1c6856d634b638",
+    id: "voice_6b2495e7072081918a470e776700814c",
   });
   expect(bexPayload.session.instructions).toStartWith("Eres Bex llamando a Marta.\n\n");
   expect(bexPayload.session.instructions).not.toContain("Tu nombre es");

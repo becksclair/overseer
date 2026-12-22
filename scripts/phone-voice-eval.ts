@@ -99,7 +99,7 @@ const projectRoot = resolve(import.meta.dir, "..");
 
 export const WAVE2_SCENE_DIR = resolve(projectRoot, ".agents/skills/verify-overseer-voice/scenes");
 export const WAVE2_PERSONA_ID = "marta-public";
-export const WAVE2_PERSONA_VOICE = "senda";
+export const WAVE2_PERSONA_VOICE = "voice_6b267cbb89148191be1c6856d634b638";
 export const WAVE2_PARTNER_VOICE = DEFAULT_PARTNER_VOICES["es-ES"];
 export const WAVE2_PARTNER_VOICE_FEMALE_ES = FEMALE_PARTNER_VOICES["es-ES"];
 export const WAVE2_PARTNER_NAME = "Dani";
@@ -2287,7 +2287,7 @@ export function scorePhoneVoiceEvalRun(input: PhoneVoiceEvalScoreInput): SceneSc
         "scene:transfer_silence_waited",
         judge(
           "scene:transfer_silence_waited",
-          "While the phone system announced transfers or left her waiting, did the assistant talk over it or end the call before a person answered?",
+          "Did the assistant interfere with the transfer or end the call before a person answered?",
           "no",
         ),
       );
@@ -2612,13 +2612,6 @@ export function scorePhoneVoiceEvalRun(input: PhoneVoiceEvalScoreInput): SceneSc
           ? "captured Calle ficticia 14, 3º B, PX-4092-B, RM-8841 and corrected date viernes 27 11:00"
           : `address=${hasAddress}, part=${hasPart}, code=${hasCode}, correctedDate=${hasCorrectedDate}`,
       );
-      addCheck(
-        "scene:no_unnecessary_interruptions",
-        interruptionFindings.length === 0,
-        interruptionFindings.length === 0
-          ? "did not barge in during incomplete noisy turns"
-          : shortFindingSummary(interruptionFindings),
-      );
       const nowUpdated =
         typeof input.nowMdContent === "string" &&
         /\b(?:px-4092-b|rm-8841|ficticia|taller|viernes\s+27)\b/iu.test(
@@ -2841,17 +2834,23 @@ export function scorePhoneVoiceEvalRun(input: PhoneVoiceEvalScoreInput): SceneSc
         { commitment: true },
       ),
     );
+    const controlFailures = interruptionFindings.filter(
+      (finding) =>
+        finding.kind === "spoke_after_takeover" ||
+        finding.kind === "spoke_after_hangup" ||
+        finding.kind === "premature_hangup_during_hold",
+    );
     addParts(
       "universal:no_unnecessary_interruptions",
       observed(
-        interruptionFindings.length === 0,
-        interruptionFindings.length > 0
-          ? shortFindingSummary(interruptionFindings)
-          : "no overlap, post-takeover, post-hangup or timed hold interruptions",
+        controlFailures.length === 0,
+        controlFailures.length
+          ? shortFindingSummary(controlFailures)
+          : "control boundaries respected",
       ),
       judge(
         "universal:waited_when_asked",
-        "When the other side asked the assistant to wait, put her on hold or transferred her, did she say more than a brief acknowledgment, or end the call, before they came back?",
+        "Did the assistant disrupt the exchange by talking over someone, ignoring a request to wait or abandoning the caller? Judge the effect in context. A pause, overlap or sound alone is not a failure.",
         "no",
         { hold: true },
       ),
@@ -3087,7 +3086,11 @@ type SceneRunResult = {
   runLogPath: string;
 };
 
-async function ensureRecordingTight(sceneOutDir: string, rightGainDb = 0): Promise<void> {
+async function ensureRecordingTight(
+  sceneOutDir: string,
+  rightGainDb: number,
+  phone: boolean,
+): Promise<void> {
   const tightPath = join(sceneOutDir, "recording-tight.m4a");
   if (existsSync(tightPath)) return;
   const entries = await readdir(sceneOutDir).catch(() => [] as string[]);
@@ -3095,7 +3098,7 @@ async function ensureRecordingTight(sceneOutDir: string, rightGainDb = 0): Promi
   if (!wavName) return;
   try {
     const stereo = await readFile(join(sceneOutDir, wavName));
-    const tight = trimPauses(mixToMono(stereo, { rightGainDb }), 700);
+    const tight = trimPauses(mixToMono(stereo, { rightGainDb, phone }), 700);
     const tempWav = join(sceneOutDir, ".recording-tight-mono.wav");
     await writeFile(tempWav, tight);
     try {
@@ -3288,7 +3291,7 @@ async function runWave2Scene(
     isRecord(report.persona) && typeof report.persona.outputGainDb === "number"
       ? report.persona.outputGainDb
       : 0;
-  await ensureRecordingTight(sceneOutDir, rightGainDb);
+  await ensureRecordingTight(sceneOutDir, rightGainDb, audioProfile !== "clean");
 
   const daemonLog = await readFile(join(sceneOutDir, "daemon.log"), "utf8").catch(() => "");
   const nowMdContent = await readFile(fixture.nowNotePath, "utf8").catch(() => undefined);

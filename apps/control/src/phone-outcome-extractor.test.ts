@@ -963,6 +963,30 @@ test("the shop can volunteer a spoken pickup window even while explaining early 
   }
 });
 
+test("transcription spacing on the reviewed minimum preserves the total for two", () => {
+  const text = "La de marisco son veinticuatro con cincuenta por persona, mínimo dos .";
+  const result = extractSpeakerAttributedOutcome(
+    [turn("UserTurnFinal", text), turn("UserTurnFinal", "Con dos horas de antelación.")],
+    true,
+    {
+      ...baseContext,
+      goal: "Marisco para dos",
+      mandate: noticeMandate,
+      review: {
+        verdict: "answered",
+        evidence: 0,
+        priceBasis: "each",
+        price: { turn: 0, value: "24,50 euros por persona" },
+        conditions: {
+          minimum: { turn: 0, value: "mínimo dos ." },
+          notice: { turn: 1, value: "Con dos horas de antelación" },
+        },
+      },
+    },
+  );
+  expect(result.notes).toContain("49 € para 2, mínimo dos,");
+});
+
 test("a decimal correction keeps the established currency without requiring a spoken recap", () => {
   const request = {
     ...baseContext,
@@ -1498,4 +1522,177 @@ test("a split answer can retain the complete duration without a cut-off suffix",
       excerpt: "con seis horas de antelación",
     },
   ]);
+});
+
+test.each([
+  ["dos", true],
+  ["cuatro", false],
+] as const)("group quote respects a reviewed minimum of %s portions", (count, fits) => {
+  const minimum = `Y la preparamos desde ${count} raciones.`;
+  const result = extractSpeakerAttributedOutcome(
+    [turn("UserTurnFinal", "Son 23 euros por persona. " + minimum)],
+    true,
+    {
+      ...baseContext,
+      goal: "¿Cuánto cuesta para dos?",
+      language: "es-ES",
+      mandate: priceMandate,
+      review: {
+        verdict: "answered",
+        evidence: 0,
+        price: { turn: 0, value: "23 euros por persona" },
+        priceBasis: "each",
+        conditions: { minimum: { turn: 0, value: minimum } },
+      },
+    },
+  );
+  expect(result.notes?.includes("46 €")).toBe(fits);
+  expect(result.notes).toContain("mínimo ");
+  expect(result.notes).not.toContain("la preparamos");
+});
+
+describe("a venue correction with currency in the readback", () => {
+  const turns = [
+    { speaker: "venue", text: "Para dos son cincuenta" },
+    { speaker: "assistant", text: "Vale, cincuenta euros para dos." },
+    {
+      speaker: "venue",
+      text: "Son cincuenta y ocho, perdona, y hay que pedirla con cinco horas de margen",
+    },
+    { speaker: "assistant", text: "Entonces cincuenta y ocho euros y cinco horas." },
+    { speaker: "venue", text: "Eso es." },
+  ] as const;
+  const events = turns.map(({ speaker, text }) =>
+    turn(speaker === "venue" ? "UserTurnFinal" : "AssistantTurnFinal", text),
+  );
+  const price = { turn: 2, value: "58 euros", segment: turns[2].text, readbackTurn: 3 };
+  const review = {
+    verdict: "answered" as const,
+    evidence: 2,
+    priceBasis: "total" as const,
+    price,
+    conditions: { notice: { turn: 2, value: "y hay que pedirla con cinco horas de margen" } },
+  };
+  const ctx = {
+    ...baseContext,
+    goal: "Cuánto cuesta para dos y con cuánto aviso",
+    mandate: noticeMandate,
+    review,
+  };
+  test("binds the corrected total to both speakers and the selected venue segment", () => {
+    expect(quoteCandidates(turns, noticeMandate)).toContainEqual(price);
+    const result = extractSpeakerAttributedOutcome(events, true, ctx);
+    expect(result.classification).toBe("confirmed");
+    expect(result.notes).toContain("58 euros en total para 2");
+    expect(result.notes).not.toContain("50 euros");
+    expect(result.notes).toContain("cinco horas");
+  });
+  test("a mistaken unit in the readback cannot override the venue's correction", () => {
+    const conversation = [
+      { speaker: "venue", text: "Para dos son cincuenta y ocho" },
+      { speaker: "assistant", text: "¿Cincuenta y ocho euros por persona?" },
+      { speaker: "venue", text: "No, para los dos." },
+    ] as const;
+    const [offer] = quoteCandidates(conversation, noticeMandate);
+    expect(offer?.value).toBe("58 euros");
+    const result = extractSpeakerAttributedOutcome(
+      conversation.map(({ speaker, text }) =>
+        turn(speaker === "venue" ? "UserTurnFinal" : "AssistantTurnFinal", text),
+      ),
+      true,
+      {
+        ...ctx,
+        review: { verdict: "partial", evidence: 2, priceBasis: "total", price: offer },
+      },
+    );
+    expect(result.classification).toBe("partial");
+    expect(result.price).toBe("58 euros");
+    expect(result.missingAnswers).toEqual(["advance notice"]);
+    expect(result.notes).not.toContain("116");
+  });
+  test("a currency-free decimal has to match the readback down to the cent", () => {
+    const readback = {
+      speaker: "assistant",
+      text: "Veinticuatro con cincuenta euros por persona.",
+    } as const;
+    const offers = (text: string) =>
+      quoteCandidates([{ speaker: "venue", text }, readback], noticeMandate);
+    expect(offers("Son 24,50 por persona")).toContainEqual(
+      expect.objectContaining({ value: "24,50 euros", readbackTurn: 1 }),
+    );
+    expect(offers("Son 24,05 por persona")).toEqual([]);
+    expect(offers("Son 24 por persona")).toEqual([]);
+  });
+  test("an unsupported readback, discarded candidate or mismatched source cannot supply the price", () => {
+    for (const changed of [
+      null,
+      { ...price, readbackTurn: 1 },
+      { ...price, turn: 0 },
+      { ...price, value: "50 euros" },
+    ]) {
+      expect(
+        extractSpeakerAttributedOutcome(events, true, {
+          ...ctx,
+          review: { ...review, price: changed },
+        }).price,
+      ).toBeUndefined();
+    }
+    for (const text of [
+      "Son ciento cincuenta y ocho",
+      "Eran 158",
+      "Son 58,50",
+      "Son 58 dólares",
+      "Son sesenta y ocho",
+      "No se oye nada",
+    ]) {
+      const altered = turns.map((t, i) => (i === 2 ? { ...t, text } : t));
+      expect(quoteCandidates(altered, noticeMandate).some((p) => p.value === "58 euros")).toBe(
+        false,
+      );
+    }
+    expect(quoteCandidates(turns, { ...noticeMandate, action: "transaction" })).toEqual([]);
+  });
+});
+
+test.each(["answered", "partial"] as const)(
+  "a lost price basis leaves the total open without losing a later confirmed lead time (%s)",
+  (verdict) => {
+    const notice = "Con cinco horas de antelación";
+    const result = extractSpeakerAttributedOutcome(
+      [
+        turn("UserTurnFinal", "Son cincuenta y ocho euros"),
+        turn("AssistantTurnFinal", "¿Con cuánto aviso?"),
+        turn("UserTurnFinal", notice),
+      ],
+      true,
+      {
+        ...baseContext,
+        language: "es-ES",
+        mandate: noticeMandate,
+        review: {
+          verdict,
+          evidence: 0,
+          price: null,
+          conditions: { notice: { turn: 2, value: notice } },
+        },
+      },
+    );
+    expect(result.classification).toBe("partial");
+    expect(result.price).toBeUndefined();
+    expect(result.notes.split(notice)).toHaveLength(2);
+    expect(result.notes).toContain("Son cincuenta y ocho euros");
+    expect(result.openQuestion).toContain("precio");
+  },
+);
+
+test("a missing lead time does not reopen a previously confirmed group price", () => {
+  const result = extractSpeakerAttributedOutcome([turn("UserTurnFinal", "Lo consulto.")], true, {
+    ...baseContext,
+    language: "es-ES",
+    mandate: noticeMandate,
+    previousTerms: { price: "58 euros" },
+    review: { verdict: "answered", evidence: 0 },
+  });
+  expect(result.missingAnswers).toEqual(["advance notice"]);
+  expect(result.openQuestion).not.toContain("precio");
 });

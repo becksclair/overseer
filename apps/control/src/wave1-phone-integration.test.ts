@@ -1204,6 +1204,7 @@ describe("Wave 1 phone end-to-end integration", () => {
         const created = fixture.realtime.created[0]!;
         expect(created.persona.effectiveLiveInstructions).toContain("Call direction: outbound");
         expect(created.persona.effectiveLiveInstructions).toContain(outboundBrief);
+        expect(created.persona.effectiveLiveInstructions).toContain("end_phone_call");
         expect(created.persona.effectiveLiveInstructions).toContain(
           "`escalate_to_owner` is available",
         );
@@ -1306,10 +1307,10 @@ describe("Wave 1 phone end-to-end integration", () => {
         expect(created.persona.language).toBe("es-ES");
         expect(created.persona.effectiveLiveInstructions).toContain("Marta Navarro");
         expect(created.persona.effectiveLiveInstructions).not.toContain("Marta Serrano");
-        expect(created.persona.effectiveLiveInstructions).toContain("## SkyPhone Call Playbooks");
-        for (const skill of SKYPHONE_SKILLS) {
-          expect(created.persona.effectiveLiveInstructions).toContain(skill);
-        }
+        expect(created.persona.effectiveLiveInstructions).not.toContain(
+          "## SkyPhone Call Playbooks",
+        );
+        expect(created.persona.effectiveLiveInstructions).toContain("gloriosamente viva");
         expect(created.persona.effectiveLiveInstructions).not.toContain(PASSPHRASE);
 
         const snapshot = fixture.runtime.operatorPersonaSnapshot(martaSessionId);
@@ -2742,7 +2743,6 @@ describe("Wave 1 phone end-to-end integration", () => {
         kateSurname: "Vance",
       });
 
-      // Inbound external call with private desktop persona ("sky") must resolve to inboundPersonaId ("marta-public") with +3.5 dB gain.
       const inboundSessionId = "wave1-private-desktop-inbound";
       const inboundSocket = await ControlSocket.open(
         `ws://127.0.0.1:${fixture.runtime.port!}/v1/control`,
@@ -2785,7 +2785,7 @@ describe("Wave 1 phone end-to-end integration", () => {
         expect(inboundRes.status).toBe(200);
         const body = (await inboundRes.json()) as { answerSdp?: string; outputGainDb?: number };
         expect(body.answerSdp).toStartWith("v=0");
-        expect(body.outputGainDb).toBe(3.5);
+        expect(body.outputGainDb).toBe(5.5);
 
         const created = fixture.realtime.created.at(-1)!;
         expect(created.persona.assistantName).toBe("Marta Serrano");
