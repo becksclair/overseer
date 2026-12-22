@@ -1,5 +1,5 @@
 [Unit]
-Description=Back up Overseer and Hindsight data to Restic on Vesper
+Description=Back up Hindsight to Asgard
 Wants=network-online.target
 After=network-online.target
 
@@ -8,12 +8,15 @@ Type=oneshot
 User=bex
 Group=bex
 UMask=0077
-EnvironmentFile=/srv/vesper/overseer-backup/backup.env
-ExecStart=/srv/vesper/overseer-backup/vesper-backup.sh
+ExecStart=/usr/bin/python3 -IB /srv/vesper/overseer-backup/schedule.py vesper
+StateDirectory=overseer-backup
+StateDirectoryMode=0700
+BindReadOnlyPaths=/srv/vesper/collective-v2/live:/run/overseer-collective
+LoadCredential=backend.env:/srv/vesper/collective-v2/backend.env
+TimeoutStartSec=45min
 CacheDirectory=overseer-backup
 Environment=RESTIC_CACHE_DIR=%C/overseer-backup
 PrivateTmp=yes
-# Prefer HINDSIGHT_PG_URL or docker-group access with these hardening flags; if using sudo -n docker exec, disable NoNewPrivileges and RestrictSUIDSGID.
 NoNewPrivileges=yes
 ProtectHome=read-only
 ProtectSystem=full
