@@ -24,6 +24,8 @@ const COMPILE_FLAGS = [
   "--no-env-file",
   "build",
   "--compile",
+  "--aot",
+  "--aot-allow-code-from-disk",
   "--env=disable",
   "--no-compile-autoload-dotenv",
   "--no-compile-autoload-bunfig",
@@ -32,7 +34,7 @@ const EXIT_DEADLINE_MS = 3_000;
 
 const work = await mkdtemp(join(tmpdir(), "brain-compiled-"));
 afterAll(() => rm(work, { recursive: true, force: true }));
-// Each binary is about 90 MB, and CI runs tests on a 256 MB tmpfs: keep only the current test's.
+// Each binary is about 90 MB, and CI runs tests on a small tmpfs: keep only the current test's.
 afterEach(async () => {
   for (const name of await readdir(work))
     await rm(join(work, name), { recursive: true, force: true });
