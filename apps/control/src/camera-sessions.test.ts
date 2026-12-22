@@ -912,6 +912,47 @@ describe("CameraSessions ($0-idle ring, unified sender state, metering, swap con
     }
   });
 
+  test("only delivered evidence or call end cancels a refused loss", async () => {
+    const cases = ["refused", "stop", "disconnect", "call end", "new camera"] as const;
+    const runs = cases.map((action) => {
+      let losses = 0;
+      let acceptMatch = true;
+      const cameras = new CameraSessions({
+        note: (_, note) => {
+          if (note.kind !== "identity") return true;
+          if (note.text.includes("no longer current")) return ++losses > 1;
+          return acceptMatch;
+        },
+      });
+      const first = upload(0);
+      cameras.frame(first);
+      const match = { faceCount: 1, ownerFaceIndex: 0, atMs: 10 };
+      expect(cameras.noteIdentityHint("call-1", match)).toBeTrue();
+      if (action === "refused") {
+        cameras.noteIdentityHint("call-1", {
+          kind: "lost",
+          faceCount: 0,
+          atMs: 11,
+        });
+        acceptMatch = false;
+        expect(cameras.noteIdentityHint("call-1", { ...match, atMs: 12 })).toBeFalse();
+      } else if (action === "disconnect") cameras.closeConnection("call-1", first.connectionEpoch);
+      else if (action === "call end") cameras.closeSession("call-1");
+      else {
+        cameras.stop("call-1", first.cameraId);
+        if (action === "new camera") {
+          cameras.frame({ ...first, cameraId: "cam-22222222" });
+          expect(cameras.noteIdentityHint("call-1", match)).toBeTrue();
+        }
+      }
+      return { cameras, losses: () => losses };
+    });
+    await Bun.sleep(620);
+    const results = runs.map((r) => r.losses());
+    for (const r of runs) r.cameras.closeSession("call-1");
+    expect(results).toEqual([2, 2, 2, 1, 1]);
+  });
+
   test("a loss supersedes late matches and a fresh match bypasses cooldown", () => {
     const notes: CameraNote[] = [];
     const cameras = new CameraSessions({
