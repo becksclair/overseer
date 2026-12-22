@@ -16,6 +16,7 @@
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { DAEMON_COMPILE_FLAGS } from "./build-mac-app.ts";
 
 const projectRoot = resolve(import.meta.dir, "..");
 
@@ -65,10 +66,7 @@ export async function runOnePasswordCompiledSmoke(): Promise<CheckWasmResult> {
         process.execPath,
         "--no-env-file",
         "build",
-        "--compile",
-        "--env=disable",
-        "--no-compile-autoload-dotenv",
-        "--no-compile-autoload-bunfig",
+        ...DAEMON_COMPILE_FLAGS,
         "--root",
         ".",
         "--outfile",

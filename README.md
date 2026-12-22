@@ -772,7 +772,7 @@ For ongoing Android Gemini live-audio regression testing, the private emulator m
 
 ## Spike commands
 
-The workspace pins Bun `1.4.5`, Java `21.0.13.1`, and Capacitor `8.6.2`.
+The workspace pins Bun `1.5.0`, Java `21.0.13.1`, and Capacitor `8.6.2`.
 
 ```bash
 bun install
@@ -859,7 +859,7 @@ All tasks run from the `mise.toml` project root:
 
 | Task                     | Prerequisites and effect                                                                                                                                                                                                  |
 | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `mise run bootstrap`     | Git and macOS or GNU `cp`; seeds only an absent worktree `node_modules`, performs the locked Bun install, and validates Bun 1.4.5, Java 21, Electron, media tools, ADB, and Android SDK platforms 37.0 and 37.2.          |
+| `mise run bootstrap`     | Git and macOS or GNU `cp`; seeds only an absent worktree `node_modules`, performs the locked Bun install, and validates Bun 1.5.0, Java 21, Electron, media tools, ADB, and Android SDK platforms 37.0 and 37.2.          |
 | `mise run env:verify`    | Read-only prerequisite validation; reports the first missing project-local or system dependency.                                                                                                                          |
 | `mise run check`         | Full format, lint, typecheck, and deterministic test gate; no external service or credential.                                                                                                                             |
 | `mise run test`          | Full Bun test suite, in parallel. `mise run test:focused -- <paths-or-filters>` runs a selected subset.                                                                                                                   |

@@ -238,8 +238,8 @@ describe("stopping", () => {
     );
     await page.evaluate("before");
     stop.request("signal");
-    expect(page.click(1, 1)).rejects.toThrow("signal");
-    expect(page.evaluate("after")).rejects.toThrow("signal");
+    await expect(page.click(1, 1)).rejects.toThrow("signal");
+    await expect(page.evaluate("after")).rejects.toThrow("signal");
     expect(done).toEqual(["before"]);
   });
 });

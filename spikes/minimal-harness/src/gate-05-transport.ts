@@ -25,6 +25,7 @@ const COMPILE_FLAGS = [
   "--no-env-file",
   "build",
   "--compile",
+  "--aot",
   "--env=disable",
   "--no-compile-autoload-dotenv",
   "--no-compile-autoload-bunfig",

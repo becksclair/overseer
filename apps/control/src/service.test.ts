@@ -3494,7 +3494,7 @@ describe("control service", () => {
           })
         ).status,
       ).toBe(404);
-      expect(
+      await expect(
         (
           await fetch(`${base}/v1/sessions/status`, { headers: { authorization: "Bearer admin" } })
         ).json(),
