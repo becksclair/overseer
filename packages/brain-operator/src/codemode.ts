@@ -5,6 +5,7 @@
  * inside `@overseer/brain-operator` so `apps/control` depends only on neutral types (ADR 0001).
  */
 import "./assets.d.ts";
+import { AsyncLocalStorage } from "node:async_hooks";
 import {
   CodemodeSandbox,
   findToolNamed,
@@ -48,6 +49,8 @@ export const CODEMODE_COMPILED_WORKER_ENTRYPOINT =
 export const DEFAULT_CODEMODE_TIMEOUT_MS = 60_000;
 export const DEFAULT_CODEMODE_MEMORY_LIMIT_BYTES = 32 * 1024 * 1024;
 export const DEFAULT_CODEMODE_MAX_WORKERS = 4;
+/** How long a run waits for the worker of a finished one to exit. */
+const WORKER_EXIT_WAIT_MS = 5_000;
 
 export type CodeModeJsonSchema = CodemodeJsonSchema;
 export type CodeModeToolContext = CodemodeToolContext;
@@ -92,7 +95,28 @@ export function createCodeModeSandbox(options: CodeModeSandboxOptions = {}): Cod
     rawMax !== undefined && Number.isFinite(rawMax)
       ? Math.max(1, Math.floor(rawMax))
       : DEFAULT_CODEMODE_MAX_WORKERS;
+  /** The attempt that is asking for a worker, so a refusal is told apart from a script's error. */
+  const attempts = new AsyncLocalStorage<{ refused: boolean }>();
+  let running = 0;
+  /** Includes the workers of finished runs, which exit a moment after their result. */
   let activeWorkers = 0;
+  const waiting = new Set<() => void>();
+
+  /** Whether a worker slot is free, now or once a finished run's worker has exited. */
+  async function slotFreed(deadline: number, signal?: AbortSignal) {
+    if (activeWorkers < maxWorkers) return true;
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const wake = () => resolve();
+    const timer = setTimeout(wake, Math.max(0, deadline - performance.now()));
+    waiting.add(wake);
+    signal?.addEventListener("abort", wake, { once: true });
+    if (signal?.aborted) wake();
+    await promise;
+    clearTimeout(timer);
+    waiting.delete(wake);
+    signal?.removeEventListener("abort", wake);
+    return activeWorkers < maxWorkers;
+  }
 
   const sandbox = new CodemodeSandbox({
     tools: options.tools,
@@ -103,6 +127,8 @@ export function createCodeModeSandbox(options: CodeModeSandboxOptions = {}): Cod
     workerUrl: options.workerUrl ?? defaultWorkerUrl(),
     acquireWorker() {
       if (activeWorkers >= maxWorkers) {
+        const attempt = attempts.getStore();
+        if (attempt) attempt.refused = true;
         throw new Error(`Code-mode worker limit reached (${maxWorkers})`);
       }
       activeWorkers += 1;
@@ -111,12 +137,28 @@ export function createCodeModeSandbox(options: CodeModeSandboxOptions = {}): Cod
         if (released) return;
         released = true;
         activeWorkers = Math.max(0, activeWorkers - 1);
+        for (const wake of waiting) wake();
       };
     },
   });
 
   return {
-    execute: (code, executeOptions) => sandbox.execute(code, executeOptions),
+    async execute(code, executeOptions) {
+      const deadline = performance.now() + WORKER_EXIT_WAIT_MS;
+      running++;
+      try {
+        for (;;) {
+          const attempt = { refused: false };
+          const result = await attempts.run(attempt, () => sandbox.execute(code, executeOptions));
+          if (!attempt.refused) return result;
+          // A refused run started nothing. It is final only while other runs hold every slot.
+          if (running > maxWorkers || !(await slotFreed(deadline, executeOptions?.signal)))
+            return result;
+        }
+      } finally {
+        running--;
+      }
+    },
     close: () => sandbox.close(),
   };
 }

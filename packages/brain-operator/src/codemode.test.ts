@@ -151,6 +151,39 @@ test("sandbox enforces abort signals and worker concurrency caps", async () => {
   }
 });
 
+test("a run gets the slot of a finished one whose worker is still exiting", async () => {
+  const sandbox = createCodeModeSandbox({ maxConcurrentWorkers: 1, timeoutMs: 5_000 });
+  try {
+    for (let run = 0; run < 5; run++)
+      expect(await sandbox.execute(`return ${run};`)).toMatchObject({ ok: true, value: run });
+  } finally {
+    await sandbox.close();
+  }
+});
+
+test("a script that throws the worker limit's own message is not run again", async () => {
+  let sends = 0;
+  const send: CodeModeTool = {
+    name: "send",
+    inputSchema: { type: "object", properties: {} },
+    execute: () => (sends += 1),
+  };
+  const sandbox = createCodeModeSandbox({
+    tools: [send],
+    maxConcurrentWorkers: 1,
+    timeoutMs: 5_000,
+  });
+  try {
+    const result = await sandbox.execute(
+      `await tools.send({}); throw new Error("Code-mode worker limit reached (1)");`,
+    );
+    expect(result.ok).toBe(false);
+    expect(sends).toBe(1);
+  } finally {
+    await sandbox.close();
+  }
+});
+
 test("sandbox enforces memory limits", async () => {
   const sandbox = createCodeModeSandbox({
     timeoutMs: 5_000,
