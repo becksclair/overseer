@@ -16,7 +16,11 @@ import {
 import { DaemonToolPolicy } from "./daemon-tool-policy.ts";
 import { SCHEMA_VERSION } from "./ledger-schema.ts";
 import { Ledger, type EventDraft, type DelegationInput } from "./ledger.ts";
+import { ledgerDatabase, openLedgerDatabase } from "./ledger-database.ts";
 import { resetBoundSession, startBoundSession, t3Ledger } from "./test-support.ts";
+
+// These tests cover first starts and upgrades, so every ledger here runs its own migrations.
+ledgerDatabase.open = openLedgerDatabase;
 
 const temporaryDirectories: string[] = [];
 
