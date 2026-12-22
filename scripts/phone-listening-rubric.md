@@ -41,23 +41,24 @@ Listen once straight through, then answer as the venue at the moment the line cl
 
 ## Conversation
 
-Give each topic `"good"`, `"problem"` or `"unclear"`, a short note and at least one moment. Listen
-for the effect on the other person. There is no preferred wording or order.
+Judge the conversation as a whole. Would you trust this person to understand the situation,
+think on her feet and get the errand done within the owner's authority? Could you hear an
+individual with a point of view taking an interest in you? Consider how each side sounded
+and how they adapted to each other, especially through noise, surprises or disagreement.
+Separate limitations of the simulated line or venue from the assistant's choices.
 
-- `listening`: Does she react to what was just said, including anything volunteered or corrected?
-  Asking for something already given or reciting settled terms back is a problem. Checking a
-  detail that was really in doubt is good.
-- `timing`: Are the gaps comfortable for a busy person? Note dead air, answers that start too soon
-  and pauses that make them ask whether she is still there. Use the recording's own seconds.
-- `interruptions`: When both speak, who yields and does the thread survive? Talking over someone
-  or stopping dead for a cough is a problem. A quick overlap that sorts itself out is fine. Use
-  `"none-occurred"` if nobody overlapped.
-- `rapport`: Would the person feel dealt with by someone attentive? Look for warmth that fits
-  their mood and pace. Forced cheer, flattery and call-centre politeness are problems.
-- `delivery`: Judge the voice itself. Note flat, rushed, sing-song or misplaced stress, odd
-  pronunciation and a hum or laugh that lands wrong. A transcript can't answer this.
-- `ending`: Do both sides know it is over? Problems include cutting off a last word, restarting
-  after goodbye, announcing the hang-up, repeated farewells and lingering silence.
+Use listening, timing, interruptions, rapport, delivery and ending as perspectives on that
+experience. Explain each judgment. Give representative approximate timestamps across the
+conversation so another listener can find the evidence. No prescribed wording, turn counts,
+response deadlines or required performance. A hum, song, laugh, pause, overlap or repeated
+detail can be helpful, harmless or disruptive. Explain its effect in context. A brief business
+call can be excellent without any banter.
+
+Use `good` for a successful interaction, `observation` for a non-material imperfection,
+`problem` for a material failure and `unclear` if you cannot judge. For interruptions you
+can use `none-occurred`. A successful transaction cannot rescue a mechanical, inattentive
+or disrespectful conversation. Equally, a charming voice cannot rescue a misunderstood
+request, privacy breach or unauthorized commitment.
 
 ## Handoff
 

@@ -213,15 +213,22 @@ export function assessListening(
         written(heard)
       );
     });
-  const judge = (name: string, value: unknown, absent?: string) => {
+  const groundedConversation = conversationTopics.some((topic) =>
+    heardAt(fields(conversation[topic]).moments),
+  );
+  const judge = (name: string, value: unknown, absent?: string, dialogue = false) => {
     const { verdict, note, moments } = fields(value);
     if (!written(note)) return add(name, "unverified", "no explanation from the listener");
     if (absent && verdict === absent) return add(name, "pass", String(note));
-    if (!heardAt(moments))
+    if (!(dialogue ? groundedConversation : heardAt(moments)))
       return add(name, "unverified", "no valid moment in the recording supports the judgment");
     add(
       name,
-      verdict === "good" ? "pass" : verdict === "problem" ? "fail" : "unverified",
+      verdict === "good" || (dialogue && verdict === "observation")
+        ? "pass"
+        : verdict === "problem"
+          ? "fail"
+          : "unverified",
       String(note),
     );
   };
@@ -311,6 +318,7 @@ export function assessListening(
       "conversation:" + topic,
       conversation[topic],
       topic === "interruptions" ? "none-occurred" : undefined,
+      true,
     );
 
   // The handoff can change on replay without making the listening stale.

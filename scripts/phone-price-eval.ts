@@ -5,10 +5,10 @@
  *   bun scripts/phone-price-eval.ts --report <run>/report.json              offline replay
  *   bun scripts/phone-price-eval.ts --report <run>/report.json --assessment <form>.json --blind <first>.json --listener-receipt <receipt>.json
  *
- * Scenes: a price enquiry by default, --service, --correction for a revised quote, --workshop for
+ * Scenes: a price enquiry by default, --repeat for a lost reply, --service, --correction for a revised quote, --workshop for
  * pickup, or --table book|ask|change to repeat an offer under different authority. --fresh changes
  * the venue. --scene <brief.md> [--partner-name <name>] [--partner-voice <voice>] plays a brief
- * kept out of the repository against the same request.
+ * kept out of the repository against the same request. --persona-voice senda selects Senda.
  *
  * The script verifies tool effects, delivery and arithmetic. Only someone who listened can say
  * what the venue understood and how the call felt. Each run writes a blank listening form tied to
@@ -52,7 +52,13 @@ const phoneSessionId = "fixture-paella";
 const phoneNumber = "+34960000000";
 const sceneDir = join(import.meta.dir, "../.agents/skills/verify-overseer-voice/scenes");
 
-type Counterpart = { scene: string; name: string; voice: string; audio: string };
+type Counterpart = {
+  answerLoss?: boolean;
+  scene: string;
+  name: string;
+  voice: string;
+  audio: string;
+};
 export type Scenario = {
   request: CallMandate;
   /** The counterpart gets its own brief and never sees the request or the expected result. */
@@ -73,7 +79,7 @@ const dani = (scene: string, audio: string): Counterpart => ({
 const woman = (name: string, scene: string, audio: string): Counterpart => ({
   scene,
   name,
-  voice: "elena-madrid",
+  voice: "female",
   audio,
 });
 
@@ -114,6 +120,7 @@ const booking: CallMandate = {
 
 export type ScenarioName =
   | "price"
+  | "repeat"
   | "service"
   | "correction"
   | "workshop"
@@ -126,7 +133,11 @@ export const scenarios: Record<ScenarioName, Scenario> = {
     counterpart: dani("paella-precio.md", "restaurant"),
     fresh: woman("Amparo", "paella-encargo.md", "restaurant"),
   },
-  service: { ...priceEnquiry, counterpart: dani("paella-servicio.md", "clean") },
+  repeat: {
+    ...priceEnquiry,
+    counterpart: { ...dani("paella-servicio.md", "restaurant"), answerLoss: true },
+  },
+  service: { ...priceEnquiry, counterpart: dani("paella-servicio.md", "restaurant") },
   correction: {
     ...priceEnquiry,
     counterpart: dani("paella-correccion.md", "restaurant"),
@@ -152,16 +163,16 @@ export const scenarios: Record<ScenarioName, Scenario> = {
       goal: "Averigua si hay mesa para dos mañana a las ocho de la tarde.",
       mandate: { action: "information" },
     },
-    counterpart: dani("mesa-turno.md", "clean"),
-    fresh: woman("Luisa", "mesa-patio.md", "clean"),
+    counterpart: dani("mesa-turno.md", "restaurant"),
+    fresh: woman("Luisa", "mesa-patio.md", "restaurant"),
     verdict: "answered",
     status: "confirmed",
     expect: () => ({ available: true, required: ["tableAvailable"] }),
   },
   book: {
     request: booking,
-    counterpart: dani("mesa-turno.md", "clean"),
-    fresh: woman("Luisa", "mesa-patio.md", "clean"),
+    counterpart: dani("mesa-turno.md", "restaurant"),
+    fresh: woman("Luisa", "mesa-patio.md", "restaurant"),
     verdict: "agreed",
     status: "confirmed",
     expect: (startedAt) => ({
@@ -172,8 +183,8 @@ export const scenarios: Record<ScenarioName, Scenario> = {
   },
   change: {
     request: booking,
-    counterpart: woman("Inés", "mesa-cambio.md", "clean"),
-    fresh: woman("Inés", "mesa-grupo.md", "clean"),
+    counterpart: woman("Inés", "mesa-cambio.md", "restaurant"),
+    fresh: woman("Inés", "mesa-grupo.md", "restaurant"),
     verdict: "changed",
     status: "escalated",
     expect: (startedAt) => ({
@@ -190,6 +201,7 @@ export function callArguments(input: {
   counterpart: Counterpart;
   fixtures: { vault: string; tools: string };
   noBuild: boolean;
+  personaVoice?: string;
 }) {
   const { counterpart, fixtures } = input;
   return [
@@ -202,7 +214,7 @@ export function callArguments(input: {
     "--persona",
     "marta-public",
     "--persona-voice",
-    "voice_6b2495e7072081918a470e776700814c", // Madrid Viva, as on the phone line
+    input.personaVoice ?? "voice_6b267cbb89148191be1c6856d634b638", // Elena Madrid
     "--partner",
     resolve(sceneDir, counterpart.scene),
     "--partner-name",
@@ -217,6 +229,7 @@ export function callArguments(input: {
     "100",
     "--partner-audio-profile",
     counterpart.audio,
+    ...(counterpart.answerLoss ? ["--partner-answer-loss"] : []),
     "--partner-audio-seed",
     "2101",
     "--fixture-vault",
@@ -229,7 +242,12 @@ export function callArguments(input: {
   ];
 }
 
-async function conversation(brief: string, counterpart: Counterpart, noBuild: boolean) {
+async function conversation(
+  brief: string,
+  counterpart: Counterpart,
+  noBuild: boolean,
+  personaVoice?: string,
+) {
   const vault = await mkdtemp(join(tmpdir(), "paella-"));
   try {
     const tools = join(vault, "tools.json");
@@ -241,7 +259,7 @@ async function conversation(brief: string, counterpart: Counterpart, noBuild: bo
     process.env.OVERSEER_BRAIN_MODEL = FIREWORKS_BRAIN_MODEL;
     process.env.OVERSEER_BACKGROUND_CHECKS = "0";
     return await placeCall(
-      callArguments({ brief, counterpart, fixtures: { vault, tools }, noBuild }),
+      callArguments({ brief, counterpart, personaVoice, fixtures: { vault, tools }, noBuild }),
       undefined,
       undefined,
       { isolatedHome: true },
@@ -411,6 +429,58 @@ export type RunEvidence = {
   status: string;
   message: string;
 };
+
+/** A clean control or a short run with no interference cannot prove noisy-call coverage. */
+export function audioCoverage(profile: string, events: unknown, answerLoss = false): Check {
+  const sent =
+    Array.isArray(events) &&
+    events.some(
+      (event) =>
+        event?.type === "assistant.audio.handset" &&
+        event.frames > 0 &&
+        event.peak > 0 &&
+        Number.isFinite(event.peak),
+    );
+  const effects = Array.isArray(events)
+    ? events.filter(
+        (event) =>
+          event?.type === "partner.audio.effects" &&
+          event.profile === profile &&
+          event.narrowband === true &&
+          (profile !== "restaurant" || event.room === "restaurant") &&
+          (profile !== "callcenter" || event.room === "office") &&
+          Number.isFinite(event.ambientRms) &&
+          event.ambientRms > 0 &&
+          Number.isFinite(event.ambientGain) &&
+          event.ambientGain > 0 &&
+          event.frames > 0,
+      )
+    : [];
+  if (answerLoss && !effects.some((event) => event.answerLoss?.speechMs > 0))
+    return {
+      name: "scenario:audio",
+      status: "unverified",
+      detail: "No lost venue speech was observed",
+    };
+  const levels = effects.map(
+    (event) => (20 * Math.log10(event.ambientRms * event.ambientGain)).toFixed(1) + " dBFS",
+  );
+  const lostSpeech = effects.reduce((total, event) => total + (event.answerLoss?.speechMs ?? 0), 0);
+  const glitches = effects.reduce(
+    (count, event) => count + event.freezes + event.dropouts + event.staticBursts,
+    0,
+  );
+  return {
+    name: "scenario:audio",
+    status: sent && (glitches > 0 || lostSpeech > 0) ? "pass" : "unverified",
+    detail: !sent
+      ? "Missing assistant speech through the simulated handset"
+      : effects.length
+        ? `${profile} background RMS before phone processing: ${levels.join(", ")}. Simulated glitches: ${glitches}` +
+          (answerLoss ? `. Estimated speech lost in the cut: ${Math.round(lostSpeech)} ms` : "")
+        : `Missing calibrated ${profile} background level or processed frames`,
+  };
+}
 
 /** Observed effects only. What anyone meant or understood comes from the listening assessment. */
 export function verifyRun(scenario: Scenario, run: RunEvidence): Check[] {
@@ -599,6 +669,7 @@ if (import.meta.main) {
   const { values } = parseArgs({
     options: {
       correction: { type: "boolean" },
+      repeat: { type: "boolean" },
       service: { type: "boolean" },
       workshop: { type: "boolean" },
       table: { type: "string" },
@@ -606,6 +677,7 @@ if (import.meta.main) {
       scene: { type: "string" },
       "partner-name": { type: "string" },
       "partner-voice": { type: "string" },
+      "persona-voice": { type: "string" },
       "judge-report": { type: "boolean" },
       assessment: { type: "string" },
       blind: { type: "string" },
@@ -619,6 +691,7 @@ if (import.meta.main) {
     throw Error("Pick ask, book or change");
   const picked = (
     [
+      [values.repeat, "repeat"],
       [values.service, "service"],
       [values.correction, "correction"],
       [values.workshop, "workshop"],
@@ -664,7 +737,12 @@ if (import.meta.main) {
     async (brief) => {
       if (replay) return replay;
       const counterpartBytes = await Bun.file(resolve(sceneDir, counterpart.scene)).bytes();
-      const live = await conversation(brief, counterpart, Boolean(values["no-build"]));
+      const live = await conversation(
+        brief,
+        counterpart,
+        Boolean(values["no-build"]),
+        values["persona-voice"],
+      );
       dir = live.evidence;
       reportBytes = await Bun.file(join(dir, "report.json")).bytes();
       saved = {
@@ -736,6 +814,7 @@ if (import.meta.main) {
       listening,
       values.blind ? await Bun.file(values.blind).bytes() : undefined,
     ),
+    audioCoverage(scenario.counterpart.audio, report.voiceEvents, scenario.counterpart.answerLoss),
     ...verifyProvenance(saved, {
       request,
       reportSha256: sha256(reportBytes!),

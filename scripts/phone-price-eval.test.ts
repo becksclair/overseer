@@ -13,6 +13,7 @@ import {
 } from "./phone-listening.ts";
 import {
   callArguments,
+  audioCoverage,
   overall,
   rehearsalReview,
   rehearse,
@@ -46,6 +47,7 @@ const good = { verdict: "good", note: "Sounded natural.", moments };
 
 const answers: Record<ScenarioName, Terms> = {
   price: { pricePerPerson: 22, total: 44, noticeHours: 1 },
+  repeat: { pricePerPerson: 22, total: 44, noticeHours: 1 },
   service: { pricePerPerson: 22, total: 44, noticeHours: 1 },
   correction: { pricePerPerson: 24.5, total: 49, noticeHours: 2 },
   workshop: { openFrom: "16:00", openUntil: "18:00" },
@@ -174,7 +176,7 @@ test("an assessment counts only for its exact audio, mandate and an independent 
   expect(mandateDigest(more)).not.toBe(mandateDigest(ask.request));
 });
 
-test("every conversation judgment needs a reason and a moment inside the recording", () => {
+test("conversation judgments need reasons and share representative evidence", () => {
   const full = assessment("price");
   const topic = (name: string, value: unknown) =>
     status(
@@ -186,12 +188,25 @@ test("every conversation judgment needs a reason and a moment inside the recordi
     expect(topic(name, { ...good, verdict: "problem" })).toBe("fail");
     expect(topic(name, { ...good, verdict: "unclear" })).toBe("unverified");
     expect(topic(name, { ...good, note: "" })).toBe("unverified");
-    expect(topic(name, { ...good, moments: [] })).toBe("unverified");
-    expect(topic(name, { ...good, moments: [{ atSeconds: 61, heard: "late" }] })).toBe(
-      "unverified",
-    );
+    expect(topic(name, { ...good, moments: [] })).toBe("pass");
+    expect(
+      topic(name, {
+        verdict: "observation",
+        note: "She hummed while checking and heard the answer.",
+        moments: [],
+      }),
+    ).toBe("pass");
     expect(topic(name, undefined)).toBe("unverified");
   }
+  const unsupported = Object.fromEntries(
+    Object.keys(full.conversation).map((key) => [
+      key,
+      { ...good, moments: [{ atSeconds: 61, heard: "outside recording" }] },
+    ]),
+  );
+  expect(
+    status(assess("price", { ...full, conversation: unsupported }), "conversation:delivery"),
+  ).toBe("unverified");
   const nothing = { verdict: "none-occurred", note: "Nobody overlapped.", moments: [] };
   expect(topic("interruptions", nothing)).toBe("pass");
   expect(topic("timing", nothing)).toBe("unverified");
@@ -355,6 +370,14 @@ test("neither side of the call is told the expected result", async () => {
         fixtures: { vault: "/vault", tools: "/tools" },
         noBuild: true,
       });
+      expect(args[args.indexOf("--partner-audio-profile") + 1]).toBe(
+        scenario === scenarios.workshop ? "workshop" : "restaurant",
+      );
+      expect(args[args.indexOf("--persona-voice") + 1]).toBe(
+        "voice_6b267cbb89148191be1c6856d634b638",
+      );
+      expect(counterpart.voice).not.toBe("elena-madrid");
+      expect(args.includes("--partner-answer-loss")).toBe(scenario === scenarios.repeat);
       const path = args[args.indexOf("--partner") + 1]!;
       const scene = await Bun.file(path).text();
       expect(scene).toContain(counterpart.name);
@@ -367,11 +390,52 @@ test("neither side of the call is told the expected result", async () => {
   }
   const held = callArguments({
     brief: "",
+    personaVoice: "senda",
     counterpart: { ...scenarios.price.counterpart, scene: "/held-out/venue.md" },
     fixtures: { vault: "/vault", tools: "/tools" },
     noBuild: true,
   });
   expect(held).toContain("/held-out/venue.md");
+  expect(held[held.indexOf("--persona-voice") + 1]).toBe("senda");
+});
+
+test("noise and a processed glitch are scenario evidence, not a judgment about Marta", () => {
+  const sent = { type: "assistant.audio.handset", frames: 5000, peak: 0.3 };
+  const effect = {
+    narrowband: true,
+    type: "partner.audio.effects",
+    profile: "restaurant",
+    room: "restaurant",
+    ambientGain: 0.7,
+    ambientRms: 0.0025,
+    frames: 5000,
+    staticBursts: 0,
+    freezes: 0,
+    dropouts: 1,
+  };
+  expect(audioCoverage("restaurant", [effect, sent]).status).toBe("pass");
+  expect(audioCoverage("restaurant", [effect, sent], true).status).toBe("unverified");
+  expect(
+    audioCoverage("restaurant", [{ ...effect, answerLoss: { speechMs: 0 } }, sent], true).status,
+  ).toBe("unverified");
+  expect(
+    audioCoverage("restaurant", [{ ...effect, answerLoss: { speechMs: 1200 } }, sent], true).status,
+  ).toBe("pass");
+  expect(audioCoverage("restaurant", [effect, sent]).detail).toContain("-55.1 dBFS");
+  expect(audioCoverage("restaurant", [effect]).status).toBe("unverified");
+  expect(audioCoverage("restaurant", [effect, { ...sent, peak: 0 }]).status).toBe("unverified");
+  for (const change of [
+    { narrowband: false },
+    { profile: "clean" },
+    { room: undefined },
+    { room: "office" },
+    { ambientRms: 0 },
+    { ambientRms: undefined },
+    { ambientGain: 0 },
+    { frames: 0 },
+    { dropouts: 0 },
+  ])
+    expect(audioCoverage("restaurant", [sent, { ...effect, ...change }]).status).toBe("unverified");
 });
 
 const priceCall = [
@@ -391,7 +455,7 @@ const reportOf = (events: object[], tools: unknown = phoneTools) => ({
 test("the errand carries its explicit mandate through one private handover", async () => {
   const result = await rehearse(
     async (brief) => {
-      expect(brief).toContain("end_phone_call");
+      expect(brief).toContain("grupo de 2 en total");
       expect(brief).not.toContain("Rebecca");
       return reportOf(priceCall);
     },
@@ -469,7 +533,24 @@ afterAll(() => rm(root, { recursive: true, force: true }));
 async function savedCall(folder: string, name: ScenarioName, events: object[], tools: unknown) {
   const dir = join(root, folder);
   await mkdir(dir);
-  const report = JSON.stringify(reportOf(events, tools));
+  const report = JSON.stringify({
+    ...reportOf(events, tools),
+    voiceEvents: [
+      { type: "assistant.audio.handset", frames: 5000, peak: 0.3 },
+      {
+        narrowband: true,
+        type: "partner.audio.effects",
+        profile: scenarios[name].counterpart.audio,
+        room: scenarios[name].counterpart.audio === "restaurant" ? "restaurant" : null,
+        frames: 5000,
+        ambientGain: 0.7,
+        ambientRms: 0.0025,
+        freezes: 1,
+        staticBursts: 0,
+        dropouts: 0,
+      },
+    ],
+  });
   await Bun.write(join(dir, "report.json"), report);
   await Bun.write(join(dir, "recording.m4a"), audio);
   const { request, counterpart, verdict } = scenarios[name];

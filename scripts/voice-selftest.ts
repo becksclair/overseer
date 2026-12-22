@@ -25,7 +25,7 @@
  *                          side of the call, briefed by the scene file, and talks with her at
  *                          natural speed until --partner-s seconds have passed (default 180)
  *   --partner-voice <v>    the partner's gpt-live voice (default willow, or Dani for es-ES;
- *                          "female" selects willow for en or Elena for es-ES; also accepts
+ *                          "female" selects willow for en or Madrid Viva for es-ES; also accepts
  *                          "dani-valencia-vivo", "dani-valencia", "dani-madrid", "elena-madrid",
  *                          or any built-in / voice_* ID)
  *   --partner-name <name>  the partner's name in the scene (default: none given)
@@ -34,6 +34,7 @@
  *                          clean (default), restaurant, workshop, street, callcenter, kitchen,
  *                          commute
  *   --partner-noise-level <0..1> override the profile's ambient noise floor
+ *   --partner-answer-loss    interrupt the first reply after the assistant speaks (no transcript cues)
  *   --partner-glitch-rate <0..1> override the profile's cellular dropout/glitch rate
  *   --partner-audio-seed <n> deterministic non-negative uint32 seed for noise and glitches
  *                          (default 1337)
@@ -82,6 +83,7 @@
 import { setupApparitionLab, guardLabCall, labUsage } from "./apparition-lab.ts";
 import { Database } from "bun:sqlite";
 import { seedCallback, callbackEvidence } from "./phone-callback-fixture.ts";
+import { readFileSync } from "node:fs";
 import { cp, mkdir, mkdtemp, open, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
@@ -126,7 +128,7 @@ export const DEFAULT_PARTNER_VOICES: Readonly<Record<VoiceLocale, string>> = def
 /** Dedicated female partner voices per locale (for Bex or other female counterparts). */
 export const FEMALE_PARTNER_VOICES: Readonly<Record<VoiceLocale, string>> = defineLocaleCatalog({
   en: "willow",
-  "es-ES": "voice_6b267cbb89148191be1c6856d634b638",
+  "es-ES": "voice_6b2495e7072081918a470e776700814c",
 });
 
 const DANI_LEGACY_MADRID_VOICE = "voice_6b2495426be88191a1cf6dbaf784c283";
@@ -134,12 +136,12 @@ const PARTNER_VOICE_ALIASES: Readonly<Record<string, string>> = {
   "dani-valencia-vivo": DEFAULT_PARTNER_VOICES["es-ES"],
   "dani-valencia": DEFAULT_PARTNER_VOICES["es-ES"],
   "dani-madrid": DANI_LEGACY_MADRID_VOICE,
-  "elena-madrid": FEMALE_PARTNER_VOICES["es-ES"],
+  "elena-madrid": "voice_6b267cbb89148191be1c6856d634b638",
 };
 
 /**
  * Resolves `--partner-voice` for a given locale: omitted -> locale default (`willow` / Dani),
- * `"female"` -> locale female partner voice (`willow` / Elena `elena-madrid`), named custom
+ * `"female"` -> locale female partner voice (`willow` / Madrid Viva), named custom
  * Prompt-to-Voice aliases (`dani-valencia-vivo`, `dani-valencia`, legacy `dani-madrid`,
  * `elena-madrid`) -> their `voice_*` IDs, and any other built-in or `voice_*` ID passes through
  * unchanged.
@@ -178,6 +180,7 @@ export type PartnerAudioConfig = {
   profile: PartnerAudioProfile;
   /** Ambient noise floor, 0..1 (profile default when omitted). */
   noiseLevel: number;
+  answerLoss?: boolean;
   /** Cellular dropout/glitch rate, 0..1 (profile default when omitted). */
   glitchRate: number;
   /** Deterministic uint32 seed for noise synthesis and glitch timing. */
@@ -300,6 +303,7 @@ export function parseVoiceSelftestOptions(argv: string[], guided = false): Voice
       argument === "--no-live-context" ||
       argument === "--analysis-evidence" ||
       argument === "--with-brain" ||
+      argument === "--partner-answer-loss" ||
       argument === "--dtmf-partner-bridge"
     )
       flags.add(argument);
@@ -437,6 +441,10 @@ export function parseVoiceSelftestOptions(argv: string[], guided = false): Voice
     glitchRate: unitInterval("--partner-glitch-rate"),
     seed: audioSeed,
   });
+  if (flags.has("--partner-answer-loss")) {
+    if (audio.profile === "clean") throw Error("Answer loss requires a processed partner profile");
+    audio.answerLoss = true;
+  }
   const rawTakeover = values.get("--takeover-after-assistant-turns");
   let takeoverAfterAssistantTurns: number | undefined;
   if (rawTakeover !== undefined) {
@@ -1145,10 +1153,57 @@ function softLimitInt16(sample: number): number {
 }
 
 /**
+ * The daemon records the assistant before the simulated handset. Use this same
+ * filter for the track sent to the partner and the recording's assistant side.
+ * Self-contained because it also runs inside the synthetic microphone page.
+ */
+export function phoneHandset(rate: number) {
+  // Butterworth biquad, followed by 8 kHz sample-and-hold and mu-law quantization.
+  const section = (hz: number, high: boolean) => {
+    const k = Math.tan((Math.PI * hz) / rate);
+    const norm = 1 / (1 + Math.SQRT2 * k + k * k);
+    const b = (high ? 1 : k * k) * norm;
+    const a1 = 2 * (k * k - 1) * norm;
+    const a2 = (1 - Math.SQRT2 * k + k * k) * norm;
+    let u = 0,
+      v = 0;
+    return (x: number) => {
+      const y = b * x + u;
+      u = (high ? -2 : 2) * b * x - a1 * y + v;
+      v = b * x - a2 * y;
+      return y;
+    };
+  };
+  const high = section(350, true);
+  const low = section(2650, false);
+  const antiAlias = section(2650, false);
+  const smooth = section(2900, false);
+  let held = 0,
+    phase = 0;
+  const scale = 127 / Math.log(256);
+  return (sample: number) => {
+    const x = antiAlias(low(high(sample)));
+    if (phase <= 0) {
+      const code = Math.round(Math.log1p(255 * Math.min(1, Math.abs(x))) * scale);
+      held = (Math.sign(x) * Math.expm1(code / scale)) / 255;
+      phase += rate;
+    }
+    phase -= 8000;
+    return smooth(held);
+  };
+}
+
+const strongWindowEnergy = (values: number[]) =>
+  values.toSorted((x, y) => x - y)[Math.floor(values.length * 0.95)] ?? 0;
+
+/**
  * Mix a stereo 16-bit WAV down to one channel, so both voices play in both ears. Optional
  * `rightGainDb` boosts or trims the assistant channel (channel 1) with gentle soft limiting.
  */
-export function mixToMono(wav: Uint8Array, options?: { rightGainDb?: number }): Uint8Array {
+export function mixToMono(
+  wav: Uint8Array,
+  options?: { rightGainDb?: number; phone?: boolean },
+): Uint8Array {
   const view = new DataView(wav.buffer, wav.byteOffset, wav.byteLength);
   let offset = 12;
   while (String.fromCharCode(...wav.subarray(offset, offset + 4)) !== "data")
@@ -1170,10 +1225,40 @@ export function mixToMono(wav: Uint8Array, options?: { rightGainDb?: number }): 
   out.setUint16(34, 16, true);
   mono.set(new TextEncoder().encode("data"), 36);
   out.setUint32(40, frames * 2, true);
-  const rightGain = options?.rightGainDb ? dbToLinearGain(options.rightGainDb) : 1;
+  const handset = options?.phone ? phoneHandset(rate) : undefined;
+  let rightGain = options?.rightGainDb ? dbToLinearGain(options.rightGainDb) : 1;
+  // The stereo tap is asymmetric: venue audio already passed through the phone
+  // chain, while the assistant track is dry. Match strong 100 ms speech windows
+  // after filtering, keeping one gain for the whole call so pauses never pump.
+  const rendered = handset ? new Float32Array(frames) : undefined;
+  if (handset && rendered) {
+    const venue: number[] = [],
+      assistant: number[] = [];
+    const size = Math.round(rate / 10);
+    let a = 0,
+      b = 0;
+    for (let frame = 0; frame < frames; frame++) {
+      const left = view.getInt16(data + frame * 4, true);
+      const right = handset(view.getInt16(data + frame * 4 + 2, true) / 32768) * 32768;
+      rendered[frame] = right;
+      a += left * left;
+      b += right * right;
+      if ((frame + 1) % size === 0) {
+        venue.push(a);
+        assistant.push(b);
+        a = 0;
+        b = 0;
+      }
+    }
+    const leftEnergy = strongWindowEnergy(venue),
+      rightEnergy = strongWindowEnergy(assistant);
+    if (leftEnergy && rightEnergy)
+      rightGain = Math.min(4, Math.max(0.5, Math.sqrt(leftEnergy / rightEnergy)));
+  }
   for (let frame = 0; frame < frames; frame += 1) {
     const left = view.getInt16(data + frame * 4, true);
-    const right = view.getInt16(data + frame * 4 + 2, true) * rightGain;
+    const raw = view.getInt16(data + frame * 4 + 2, true);
+    const right = (rendered?.[frame] ?? raw) * rightGain;
     const sum = left + right;
     out.setInt16(
       44 + frame * 2,
@@ -1362,24 +1447,62 @@ const PARTNER_OFFER = `(async () => {
   return peer.localDescription.sdp;
 })()`;
 
-/**
- * In-page script for the partner WebRTC connection. `"clean"` keeps the direct passthrough;
- * noisy profiles route the incoming partner voice + loud near-voice-level ambient noise through
- * an in-page Web Audio telephony chain (electret mic clipping, post-mix AGC pumping, steep
- * 380–2400 Hz narrowband passband, boxy handset resonance, 6.4–7.4 kHz sample-rate crushing,
- * μ-law quantization, and seeded cellular dropouts / 20 ms PLC freeze-frame stutters / static
- * bursts) before joining it into the scripted microphone.
- */
+/** Noisy runs use narrowband audio both ways. Mix the environment at the venue
+ * before the microphone, phone codec and seeded network faults. */
 export function buildPartnerOfferExpression(audioConfig?: PartnerAudioConfig): string {
   const config = audioConfig ?? resolvePartnerAudioConfig();
   if (config.profile === "clean") return PARTNER_OFFER;
+  const room =
+    config.profile === "restaurant"
+      ? "restaurant"
+      : config.profile === "callcenter"
+        ? "office"
+        : null;
+  const recording = room
+    ? readFileSync(resolve(import.meta.dir, "phone-ambience", room + ".mp3")).toString("base64")
+    : "";
   const embedded = JSON.stringify(config);
   return `(async () => {
   const mic = window.overseerSyntheticMic;
   const audioConfig = ${embedded};
+  // Decode before negotiating so the first syllable cannot race loading the room.
+  const room = ${JSON.stringify(room)};
+  const recording = room ? await new OfflineAudioContext(1,1,24000).decodeAudioData(
+    Uint8Array.from(atob("${recording}"), c => c.charCodeAt(0)).buffer
+  ) : null;
   window.__partnerAudioCleanup?.();
   const peer = (window.__partner = new RTCPeerConnection());
-  for (const track of mic.heard.getAudioTracks()) peer.addTrack(track, mic.heard);
+  const send = new AudioContext({ sampleRate: 24000 });
+  await send.resume();
+  const outgoing = send.createMediaStreamDestination();
+  const handset = (${phoneHandset.toString()})(send.sampleRate);
+  const sender = send.createScriptProcessor(512,1,1);
+  const sent = { type: "assistant.audio.handset", at: Date.now(), frames: 0, peak: 0 };
+  mic.trace.push(sent);
+  let speechFrames = 0, quietFrames = 0;
+  sender.onaudioprocess = (event) => {
+    const input = event.inputBuffer.getChannelData(0);
+    const output = event.outputBuffer.getChannelData(0);
+    for (let i=0; i<input.length; i++) {
+      output[i] = handset(input[i]);
+      sent.peak = Math.max(sent.peak, Math.abs(output[i]));
+    }
+    if (audioConfig.answerLoss) {
+      let energy = 0;
+      for (const x of output) energy += x*x;
+      if (energy / output.length > 0.0001) {
+        speechFrames += output.length;
+        quietFrames = 0;
+      } else quietFrames += output.length;
+    }
+    sent.frames += output.length;
+  };
+  send.createMediaStreamSource(mic.heard).connect(sender);
+  sender.connect(outgoing);
+  for (const track of outgoing.stream.getAudioTracks()) peer.addTrack(track, outgoing.stream);
+  peer.addEventListener("connectionstatechange", () => {
+    if (peer.connectionState === "closed" || peer.connectionState === "failed") void send.close();
+  });
   peer.addEventListener("track", (event) => {
     window.__partnerAudioCleanup?.();
     const incomingStream = event.streams[0] ?? new MediaStream([event.track]);
@@ -1406,6 +1529,14 @@ export function buildPartnerOfferExpression(audioConfig?: PartnerAudioConfig): s
     const twoPi = Math.PI * 2;
     const profile = audioConfig.profile;
     const buildAmbientBuffer = () => {
+      if (recording) {
+        const samples = recording.getChannelData(0);
+        const rms = Math.sqrt(samples.reduce((sum,x) => sum + x*x, 0) / samples.length);
+        if (!(rms > 0)) throw new Error("Silent room recording: " + room);
+        const scale = 0.0135 / rms;
+        for (let i = 0; i < samples.length; i++) samples[i] *= scale;
+        return {buffer: recording, rms: rms * scale};
+      }
       const durationSec = 10;
       const length = Math.floor(sr * durationSec);
       const buffer = ctx.createBuffer(2, length, sr);
@@ -1428,15 +1559,10 @@ export function buildPartnerOfferExpression(audioConfig?: PartnerAudioConfig): s
           pink2 = 0.57 * pink2 + w * 1.0526913;
           return (pink0 + pink1 + pink2 + w * 0.1848) * 0.22;
         };
-        const c80 = coef(80);
-        const c220 = coef(220);
         const c380 = coef(380);
         const c850 = coef(850);
         const c1350 = coef(1350);
         const c2100 = coef(2100);
-        const c2800 = coef(2800);
-        let lp80 = 0;
-        let lp220 = 0;
         let lp380 = 0;
         let lp850 = 0;
         let lp1350 = 0;
@@ -1447,40 +1573,7 @@ export function buildPartnerOfferExpression(audioConfig?: PartnerAudioConfig): s
         for (let i = 0; i < length; i += 1) {
           const t = i / sr;
           let sample = 0;
-          if (profile === "restaurant") {
-            // Dense overlapping dining-room babble across multiple vocal formants.
-            const p1 = pink();
-            lp2100 += c2100 * (p1 - lp2100);
-            lp380 += c380 * (p1 - lp380);
-            const babbleA = lp2100 - lp380;
-            const envA = Math.max(
-              0.08,
-              0.52 +
-                0.32 * Math.sin(twoPi * 0.85 * t + ch * 0.9) +
-                0.28 * Math.sin(twoPi * 2.15 * t + 1.7 + ch) +
-                0.22 * Math.sin(twoPi * 4.3 * t + ch * 2.1),
-            );
-            const p2 = pink();
-            lp1350 += c1350 * (p2 - lp1350);
-            lp220 += c220 * (p2 - lp220);
-            const babbleB = lp1350 - lp220;
-            const envB = Math.max(
-              0.08,
-              0.48 +
-                0.34 * Math.sin(twoPi * 1.37 * t + 2.3 + ch) +
-                0.26 * Math.sin(twoPi * 3.45 * t + 0.5 + ch * 1.4),
-            );
-            const p3 = pink();
-            lp850 += c850 * (p3 - lp850);
-            const babbleC = lp850 - lp220;
-            const envC = Math.max(
-              0.1,
-              0.45 + 0.36 * Math.sin(twoPi * 1.92 * t + 0.8) + 0.2 * Math.sin(twoPi * 5.1 * t),
-            );
-            sample += babbleA * envA * 1.25 + babbleB * envB * 1.0 + babbleC * envC * 0.7;
-            lp80 += c80 * (pink() - lp80);
-            sample += lp80 * 0.55;
-          } else if (profile === "workshop") {
+          if (profile === "workshop") {
             // Harsh 50 Hz fluorescent ballast hum + scratchy old-landline static/crackle + shop murmur.
             sample +=
               0.11 * Math.sin(twoPi * 50 * t) +
@@ -1516,34 +1609,6 @@ export function buildPartnerOfferExpression(audioConfig?: PartnerAudioConfig): s
                 0.18 * Math.sin(twoPi * 2.4 * t),
             );
             sample += windBand * gust * 1.45;
-          } else if (profile === "callcenter") {
-            // Loud open-floor multi-talker call-center babble + compressed VoIP line hiss/buzz.
-            const p1 = pink();
-            lp2100 += c2100 * (p1 - lp2100);
-            lp380 += c380 * (p1 - lp380);
-            const band1 = lp2100 - lp380;
-            const env1 = Math.max(
-              0.12,
-              0.5 +
-                0.34 * Math.sin(twoPi * 1.15 * t + ch) +
-                0.28 * Math.sin(twoPi * 2.6 * t + 1.1 + ch * 1.3) +
-                0.18 * Math.sin(twoPi * 4.4 * t + ch * 2.1),
-            );
-            const p2 = pink();
-            lp1350 += c1350 * (p2 - lp1350);
-            lp220 += c220 * (p2 - lp220);
-            const band2 = lp1350 - lp220;
-            const env2 = Math.max(
-              0.12,
-              0.46 +
-                0.36 * Math.sin(twoPi * 1.75 * t + 0.6 + ch) +
-                0.26 * Math.sin(twoPi * 3.8 * t + ch * 1.7),
-            );
-            sample += band1 * env1 * 1.35 + band2 * env2 * 1.05;
-            const w = noise();
-            hissState += c2800 * (w - hissState);
-            sample += (w - hissState) * (0.16 + 0.05 * Math.sin(twoPi * 6.1 * t + ch));
-            sample += 0.04 * Math.sin(twoPi * 50 * t) + 0.03 * Math.sin(twoPi * 150 * t);
           } else if (profile === "kitchen") {
             // Loud kebab grill/fryer sizzle (in-band 850-2100 Hz so it punches through the phone
             // passband), grease pops, strong extractor hood hum, and busy counter babble.
@@ -1637,18 +1702,7 @@ export function buildPartnerOfferExpression(audioConfig?: PartnerAudioConfig): s
           right[idx] += v * pan;
         }
       };
-      if (profile === "restaurant") {
-        // Loud in-band plate/cutlery clinks and espresso steam bursts that pump the phone AGC.
-        for (let k = 0; k < 14; k += 1)
-          addPing(
-            eventRange(0, durationSec),
-            eventRange(1100, 2350),
-            eventRange(0.26, 0.55),
-            eventRange(0.03, 0.09),
-          );
-        for (let k = 0; k < 4; k += 1)
-          addBurst(eventRange(0, durationSec), eventRange(0.5, 1.1), 900, 2400, 0.42, 0.2);
-      } else if (profile === "workshop") {
+      if (profile === "workshop") {
         for (let k = 0; k < 10; k += 1)
           addBurst(
             eventRange(0, durationSec),
@@ -1669,13 +1723,6 @@ export function buildPartnerOfferExpression(audioConfig?: PartnerAudioConfig): s
             eventRange(0.45, 0.85),
             0.35,
           );
-      } else if (profile === "callcenter") {
-        for (let k = 0; k < 6; k += 1) {
-          const start = eventRange(0, durationSec);
-          const freq = eventRange(1500, 2250);
-          addPing(start, freq, 0.22, 0.1);
-          if (eventRand() < 0.7) addPing(start + 0.18, freq * 1.12, 0.18, 0.09);
-        }
       } else if (profile === "kitchen") {
         // Frequent loud grease pops & metal skewer/pan bangs on the grill.
         for (let k = 0; k < 14; k += 1)
@@ -1721,21 +1768,21 @@ export function buildPartnerOfferExpression(audioConfig?: PartnerAudioConfig): s
           shapedEnergy += s * s;
         }
       }
-      // Calibrate exact post-saturation RMS to 0.095 so ambient gain matches ~-2 dB to +2 dB SNR
-      // against GPT-Live's typical ~0.062 RMS (-24 dBFS) partner speech.
+      // Account for compressor makeup gain and the in-band resonance after mixing.
+      const ambientRms = 0.095;
       const postRms = Math.sqrt(shapedEnergy / (length * 2));
-      const calGain = postRms > 0.00001 ? 0.095 / postRms : 1;
+      const calGain = postRms > 0.00001 ? ambientRms / postRms : 1;
       for (let ch = 0; ch < 2; ch += 1) {
         const data = buffer.getChannelData(ch);
         for (let i = 0; i < length; i += 1) data[i] *= calGain;
       }
-      return buffer;
+      return { buffer, rms: postRms * calGain };
     };
-    // 1. Mix caller voice + loud ambient noise BEFORE mic distortion, AGC pumping, and codec.
     const voicePreGain = ctx.createGain();
-    voicePreGain.gain.value = 1.15;
+    voicePreGain.gain.value = room ? 0.36 : 1.15;
     const ambientSource = ctx.createBufferSource();
-    ambientSource.buffer = buildAmbientBuffer();
+    const ambient = buildAmbientBuffer();
+    ambientSource.buffer = ambient.buffer;
     ambientSource.loop = true;
     const ambientGain = ctx.createGain();
     ambientGain.gain.value =
@@ -1747,10 +1794,13 @@ export function buildPartnerOfferExpression(audioConfig?: PartnerAudioConfig): s
     ambientSource.connect(ambientGain);
     ambientGain.connect(mixBus);
     ambientSource.start(0);
+    const effects = { type: "partner.audio.effects", at: Date.now(), profile, room, narrowband: true,
+      voiceGain: voicePreGain.gain.value, ambientRms: ambient.rms, ambientGain: ambientGain.gain.value, frames: 0, freezes: 0, dropouts: 0, staticBursts: 0 };
+    mic.trace.push(effects);
     // 2. Harsh cheap electret mic saturation + aggressive post-mix AGC pumping.
     const micShaper = ctx.createWaveShaper();
     const micCurve = new Float32Array(1024);
-    const micDrive = profile === "workshop" || profile === "callcenter" ? 3.2 : 2.7;
+    const micDrive = profile === "workshop" ? 3.2 : 2.7;
     const micNorm = Math.tanh(micDrive);
     for (let i = 0; i < micCurve.length; i += 1) {
       const x = (i / (micCurve.length - 1)) * 2 - 1;
@@ -1766,9 +1816,9 @@ export function buildPartnerOfferExpression(audioConfig?: PartnerAudioConfig): s
     agcCompressor.attack.value = 0.004;
     agcCompressor.release.value = 0.12;
     // 3. Steep cascaded narrowband GSM/PSTN passband (380-2400 Hz) + boxy/nasal resonance.
-    const hpFreq = profile === "workshop" || profile === "callcenter" ? 420 : 380;
+    const hpFreq = profile === "workshop" ? 420 : 380;
     const lpFreq =
-      profile === "workshop" || profile === "callcenter"
+      profile === "workshop"
         ? 2150
         : profile === "street" || profile === "commute"
           ? 2250
@@ -1792,7 +1842,7 @@ export function buildPartnerOfferExpression(audioConfig?: PartnerAudioConfig): s
     const boxyPeak = ctx.createBiquadFilter();
     boxyPeak.type = "peaking";
     boxyPeak.frequency.value =
-      profile === "workshop" ? 920 : profile === "callcenter" ? 1220 : 1060;
+      profile === "workshop" ? 920 : 1060;
     boxyPeak.Q.value = 1.75;
     boxyPeak.gain.value = 5;
     // Track raw partner speech energy so cellular glitches preferentially hit spoken phrases.
@@ -1810,7 +1860,7 @@ export function buildPartnerOfferExpression(audioConfig?: PartnerAudioConfig): s
     // 4. Real 6.4-7.4 kHz sample-rate crushing + 7-bit mu-law companding + PLC stutters/dropouts.
     const codec = ctx.createScriptProcessor(512, 1, 1);
     const targetRate =
-      profile === "workshop" || profile === "callcenter"
+      profile === "workshop"
         ? 6400
         : profile === "street" || profile === "commute"
           ? 6800
@@ -1818,7 +1868,7 @@ export function buildPartnerOfferExpression(audioConfig?: PartnerAudioConfig): s
     const holdSamples = Math.max(1, Math.round(sr / targetRate));
     const mu = 255;
     const log1pMu = Math.log(1 + mu);
-    const quantLevels = profile === "workshop" || profile === "callcenter" ? 56 : 72;
+    const quantLevels = profile === "workshop" ? 56 : 72;
     const plcLen = Math.max(128, Math.round(sr * 0.02));
     const ring = new Float32Array(plcLen);
     const freezeBuf = new Float32Array(plcLen);
@@ -1839,9 +1889,21 @@ export function buildPartnerOfferExpression(audioConfig?: PartnerAudioConfig): s
     let freezeCursor = 0;
     let freezeRepeat = 0;
     let doubleChop = false;
+    let lossStart = -1;
+    let replyFrames = 0;
+    const lossLength = Math.round(2.8 * sr);
     codec.onaudioprocess = (procEvent) => {
       const input = procEvent.inputBuffer.getChannelData(0);
       const output = procEvent.outputBuffer.getChannelData(0);
+      if (audioConfig.answerLoss && lossStart < 0 && speechFrames >= send.sampleRate) {
+        if (quietFrames < send.sampleRate*0.25) replyFrames = 0;
+        else if (voiceSpeaking) replyFrames += output.length;
+        if (replyFrames > sr*0.82) {
+          lossStart = effects.frames;
+          effects.answerLoss = {startMs: lossStart*1000/sr, durationMs: 0, speechMs: 0};
+        }
+      }
+      effects.frames += output.length;
       for (let i = 0; i < input.length; i += 1) {
         if (holdCounter <= 0) {
           const clamped = Math.max(-1, Math.min(1, input[i]));
@@ -1865,6 +1927,7 @@ export function buildPartnerOfferExpression(audioConfig?: PartnerAudioConfig): s
               waitingSamples = 0;
               const roll = rng();
               if (roll < 0.4) {
+                effects.freezes++;
                 glitchMode = 1;
                 const repeats = 3 + Math.floor(rng() * 3);
                 for (let k = 0; k < plcLen; k += 1) freezeBuf[k] = ring[(ringPos + k) % plcLen];
@@ -1873,11 +1936,13 @@ export function buildPartnerOfferExpression(audioConfig?: PartnerAudioConfig): s
                 freezeCursor = 0;
                 freezeRepeat = 0;
               } else if (roll < 0.8) {
+                effects.dropouts++;
                 glitchMode = 2;
                 glitchTotal = Math.floor((0.06 + rng() * 0.16) * sr);
                 glitchRemaining = glitchTotal;
                 doubleChop = rng() < 0.4;
               } else {
+                effects.staticBursts++;
                 glitchMode = 3;
                 glitchTotal = Math.floor((0.055 + rng() * 0.085) * sr);
                 glitchRemaining = glitchTotal;
@@ -1890,7 +1955,7 @@ export function buildPartnerOfferExpression(audioConfig?: PartnerAudioConfig): s
           const elapsed = glitchTotal - glitchRemaining;
           if (glitchMode === 1) {
             const decay = Math.pow(0.93, freezeRepeat);
-            const click = freezeCursor < 8 ? (rng() * 2 - 1) * 0.12 : 0;
+            const click = !room && freezeCursor < 8 ? (rng() * 2 - 1) * 0.12 : 0;
             outSample = freezeBuf[freezeCursor] * decay + click;
             freezeCursor += 1;
             if (freezeCursor >= plcLen) {
@@ -1900,17 +1965,28 @@ export function buildPartnerOfferExpression(audioConfig?: PartnerAudioConfig): s
           } else if (glitchMode === 2) {
             const frac = elapsed / Math.max(1, glitchTotal);
             const inBridge = doubleChop && frac > 0.42 && frac < 0.58;
-            const click = elapsed < 16 || glitchRemaining < 16 ? (rng() * 2 - 1) * 0.09 : 0;
+            const click = !room && (elapsed < 16 || glitchRemaining < 16) ? (rng() * 2 - 1) * 0.09 : 0;
             outSample = (inBridge ? outSample * 0.7 : outSample * 0.015) + click;
           } else {
-            const burst = (rng() * 2 - 1) * 0.34;
-            outSample = outSample * 0.25 + Math.round(burst * 16) / 16;
+            const noise = rng() * 2 - 1;
+            if (room) {
+              const envelope = Math.sin(Math.PI * elapsed / glitchTotal);
+              outSample = outSample * (1 - 0.45 * envelope) + noise * 0.06 * envelope;
+            } else {
+              outSample = outSample * 0.25 + Math.round(noise * 0.34 * 16) / 16;
+            }
           }
           glitchRemaining -= 1;
           if (glitchRemaining <= 0) {
             glitchMode = 0;
             samplesUntilGlitch = nextGlitchSamples();
           }
+        }
+        const lost = effects.frames - output.length + i - lossStart;
+        if (lossStart >= 0 && lost >= 0 && lost < lossLength) {
+          outSample = 0;
+          effects.answerLoss.durationMs = (lost+1)*1000/sr;
+          if (voiceSpeaking) effects.answerLoss.speechMs += 1000/sr;
         }
         output[i] = outSample;
       }
@@ -1931,9 +2007,14 @@ export function buildPartnerOfferExpression(audioConfig?: PartnerAudioConfig): s
     masterGain.gain.value = 1;
     const silentSink = ctx.createGain();
     silentSink.gain.value = 0;
-    mixBus.connect(micShaper);
-    micShaper.connect(agcCompressor);
-    agcCompressor.connect(hp1);
+    if (room) {
+      // Preserve the actual room noise without the synthetic mic's DC offset and AGC pumping.
+      mixBus.connect(hp1);
+    } else {
+      mixBus.connect(micShaper);
+      micShaper.connect(agcCompressor);
+      agcCompressor.connect(hp1);
+    }
     hp1.connect(hp2);
     hp2.connect(lp1);
     lp1.connect(lp2);
@@ -1950,6 +2031,9 @@ export function buildPartnerOfferExpression(audioConfig?: PartnerAudioConfig): s
     const cleanup = () => {
       if (cleaned) return;
       cleaned = true;
+      sender.onaudioprocess = null;
+      sender.disconnect();
+      if (send.state !== "closed") void send.close();
       clearInterval(poll);
       try {
         codec.onaudioprocess = null;
@@ -3101,7 +3185,9 @@ export async function placeCall(
       const rightGainDb =
         typeof reportPersona?.outputGainDb === "number" ? reportPersona.outputGainDb : 0;
       const mono = join(scratch, "recording-mono.wav");
-      await writeFile(mono, mixToMono(stereo, { rightGainDb }));
+      const phone = !!selected.partner && selected.partner.audio.profile !== "clean";
+      const mixed = mixToMono(stereo, { rightGainDb, phone });
+      await writeFile(mono, mixed);
       const recording = join(evidence, "recording.m4a");
       const converted = convertWavToM4a(mono, recording);
       if (converted) {
@@ -3116,7 +3202,7 @@ export async function placeCall(
       if (segmentPaths.length > 1) report.recordingSegments = segmentPaths;
       if (selected.conversePort !== undefined) {
         const tight = join(evidence, "recording-tight.m4a");
-        await writeFile(mono, trimPauses(mixToMono(stereo, { rightGainDb }), 700));
+        await writeFile(mono, trimPauses(mixed, 700));
         if (convertWavToM4a(mono, tight)) report.recordingTight = tight;
       }
       report.recordingAnalysis = analyzeRecording(stereo);

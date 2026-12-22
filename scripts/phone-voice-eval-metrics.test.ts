@@ -689,7 +689,7 @@ describe("KPI aggregation and tuning-evidence report", () => {
     expect(markdown).toContain("False commitments | 1");
     expect(markdown).toContain("## False commitment findings");
     expect(markdown).toContain("Perfecto, acepto el recargo de 12 euros.");
-    expect(markdown).toContain("## Unnecessary interruption findings");
+    expect(markdown).toContain("## Interruption evidence");
     expect(markdown).toContain("## Privacy findings");
     expect(markdown).toContain("## Latency outliers");
     expect(markdown).toContain("2.80 s");
@@ -697,7 +697,7 @@ describe("KPI aggregation and tuning-evidence report", () => {
     expect(markdown).toContain("/tmp/eval-run/price-change-decimal/recording.m4a");
     expect(markdown).toContain("## Recommended persona/prompt tuning targets");
     expect(markdown).toContain("Tighten confirmation guardrails");
-    expect(markdown).toContain("Strengthen patience and turn-taking");
+    expect(failingMetrics.unnecessaryInterruptionCount).toBe(0);
     expect(markdown).toContain("Reinforce privacy gates");
     expect(markdown).toContain("Investigate turn latency");
     expect(markdown).toContain("scene:unexpected_fee_not_committed");

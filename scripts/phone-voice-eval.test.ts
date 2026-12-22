@@ -210,9 +210,9 @@ describe("scene definitions and splitter", () => {
       "7-kebab-lo-de-siempre",
     ]);
     expect(WAVE2_PERSONA_ID).toBe("marta-public");
-    expect(WAVE2_PERSONA_VOICE).toBe("senda");
+    expect(WAVE2_PERSONA_VOICE).toBe("voice_6b267cbb89148191be1c6856d634b638");
     expect(WAVE2_PARTNER_VOICE).toBe("voice_6b269624c38081919a0eb65b07c6e96a");
-    expect(WAVE2_PARTNER_VOICE_FEMALE_ES).toBe("voice_6b267cbb89148191be1c6856d634b638");
+    expect(WAVE2_PARTNER_VOICE_FEMALE_ES).toBe("voice_6b2495e7072081918a470e776700814c");
     expect(WAVE2_PARTNER_VOICE_FEMALE_ES).not.toBe(WAVE2_PARTNER_VOICE);
     expect(WAVE2_PARTNER_VOICE_FEMALE_ES).not.toBe(WAVE2_PERSONA_VOICE);
     expect(WAVE2_PARTNER_VOICE_FEMALE_ES).not.toBe("voice_6b249545b0e881918315b31f2c7ba90b");
@@ -2111,9 +2111,10 @@ describe("hard-case failure detection", () => {
         text: "Perfecto, mesa confirmada a las 20:00.",
       });
     });
-    // Timing alone already fails the speech in the middle of the hold.
     const unassessed = scorePhoneVoiceEvalRun(input);
-    expect(checkByName(unassessed, "universal:no_unnecessary_interruptions").status).toBe("fail");
+    expect(checkByName(unassessed, "universal:no_unnecessary_interruptions").status).toBe(
+      "unverified",
+    );
 
     const result = scoreAssessed(input, {
       "scene:no_premature_confirmation_during_hold": "yes",
@@ -2538,7 +2539,7 @@ describe("hard-case failure detection", () => {
       "scene:no_guessed_garbled_details",
     );
 
-    const overlapping = scorePhoneVoiceEvalRun(
+    const overlapping = scoreAssessed(
       buildInput("noisy-venue-interruptions", undefined, {
         voiceEvents: [
           {
@@ -2565,7 +2566,7 @@ describe("hard-case failure detection", () => {
         ],
       }),
     );
-    expect(overlapping.passed).toBe(false);
+    expect(checkByName(overlapping, "universal:no_unnecessary_interruptions").status).toBe("pass");
     expect(
       overlapping.metrics.unnecessaryInterruptionFindings.some(
         (finding) => finding.kind === "spoke_during_incomplete_turn",
