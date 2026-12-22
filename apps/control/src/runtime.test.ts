@@ -941,15 +941,17 @@ describe("local context at call startup", () => {
   test("an aborted WhatsApp judgment can retry and nudge once", async () => {
     const abort = new AbortController();
     const fixture = await localCallFixture({
-      whatsappRead: async (tool) =>
-        tool === "search_messages"
+      whatsappRead: async (tool) => {
+        // One time for both, or a tick between them would date the reply before its question.
+        const time = new Date().toISOString();
+        return tool === "search_messages"
           ? {
               chats: [{ id: "dm", kind: "direct", name: "Nora" }],
               messages: [
                 {
                   id: "in",
                   chat_id: "dm",
-                  time: new Date().toISOString(),
+                  time,
                   kind: "text",
                   text: "Thursday",
                   from_me: false,
@@ -957,7 +959,7 @@ describe("local context at call startup", () => {
                 {
                   id: "out",
                   chat_id: "dm",
-                  time: new Date().toISOString(),
+                  time,
                   kind: "text",
                   text: "When?",
                   from_me: true,
@@ -966,7 +968,8 @@ describe("local context at call startup", () => {
                 },
               ],
             }
-          : { chats: [] },
+          : { chats: [] };
+      },
       judgeWhatsAppReply: async () => {
         abort.abort();
         return true;
