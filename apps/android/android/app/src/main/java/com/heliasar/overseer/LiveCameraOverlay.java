@@ -39,6 +39,7 @@ final class LiveCameraOverlay {
 
     private final DraggableOverlayCard container;
     private final PreviewView previewView;
+    private final OwnerTrackView trackView;
     private final TextView badge;
     private ViewGroup parent;
     private View.OnLayoutChangeListener parentLayoutListener;
@@ -47,11 +48,13 @@ final class LiveCameraOverlay {
     private LiveCameraOverlay(
         DraggableOverlayCard container,
         PreviewView previewView,
+        OwnerTrackView trackView,
         TextView badge,
         ViewGroup parent
     ) {
         this.container = container;
         this.previewView = previewView;
+        this.trackView = trackView;
         this.badge = badge;
         this.parent = parent;
     }
@@ -82,6 +85,12 @@ final class LiveCameraOverlay {
             ViewGroup.LayoutParams.MATCH_PARENT
         ));
         card.addView(preview);
+
+        OwnerTrackView trackView = new OwnerTrackView(activity, preview::getSensorToViewTransform);
+        card.addView(trackView, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT
+        ));
 
         // Top active indicator pill ("LIVE · Rear" / "LIVE · Front").
         TextView badge = new TextView(activity);
@@ -131,6 +140,9 @@ final class LiveCameraOverlay {
         );
         card.addView(actions, actionsLp);
         card.setControlsContainer(actions);
+        card.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) ->
+            trackView.setSafeInsets(badge.getBottom(), card.getHeight() - actions.getTop())
+        );
 
         ViewGroup.LayoutParams lp;
         if (root instanceof CoordinatorLayout) {
@@ -141,7 +153,7 @@ final class LiveCameraOverlay {
             lp = new FrameLayout.LayoutParams(widthPx, heightPx, Gravity.TOP | Gravity.LEFT);
         }
 
-        LiveCameraOverlay overlay = new LiveCameraOverlay(card, preview, badge, root);
+        LiveCameraOverlay overlay = new LiveCameraOverlay(card, preview, trackView, badge, root);
         overlay.setFacing(initialFacing, false);
         View.OnLayoutChangeListener layoutListener = (v, l, t, r, b, ol, ot, or, ob) -> {
             if (!card.hasPlaced || l != ol || t != ot || r != or || b != ob) {
@@ -196,8 +208,17 @@ final class LiveCameraOverlay {
         badge.setText(recordingTrace ? "● LIVE · " + side + " · Rec" : "● LIVE · " + side);
     }
 
+    void showOwnerTrack(OwnerTrackGate.Decision track) {
+        trackView.show(track.trackId(), track.sensorRect(), track.expiresAtElapsedMs());
+    }
+
+    void clearOwnerTrack() {
+        trackView.clear();
+    }
+
     void detach() {
         detachedNotified = true;
+        clearOwnerTrack();
         container.cancelDrag();
         if (parent != null) {
             if (parentLayoutListener != null) {
