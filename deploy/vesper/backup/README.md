@@ -14,7 +14,7 @@ Keep 14 daily, 8 weekly and 6 monthly snapshots per host and tag group. These ar
 - SQLite opens read-only, snapshots committed WAL data and checks integrity. PostgreSQL uses a consistent logical dump. Each database has its own snapshot time. Configuration files are copied separately. Missing required files fail the job. Cleared settings and absent optional paths are logged and skipped. Learned-skill revisions and archived skills are included when present. Protect restored data as live credentials.
 - Excludes dev ledgers, caches, models, logs, transient control tokens, OS keychains, external vaults and other services. Reinstall software and provision external dependencies such as Fireworks credentials, T3 and the notes vault separately. Some OAuth sessions may need reauthorization. These are online copies on separate machines, without immutability or off-site guarantees.
 
-The [publishing guide](../../../docs/vesper-updates.md) keeps release signing keys on Svartal. This backup excludes `~/.config/overseer/releases/`, `~/.overseer/release.env` and the separate Overseer Release Signing keychain. Restoring application data does not restore release signing authority.
+Working signing keys stay on Svartal. Nightly backups exclude `~/.config/overseer/releases/`, `~/.overseer/release.env` and the Overseer Release Signing keychain. For the separate recovery copy, find the three `Overseer Release Recovery` documents in the owner’s private 1Password vault, restore them on the replacement release Mac and [verify the signers before publishing](../../../docs/vesper-updates.md#recover-release-signing). Reconfigure the release environment separately.
 
 ## Install and monitor
 
