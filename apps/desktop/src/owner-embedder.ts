@@ -11,7 +11,7 @@ export function createOwnerEmbedder(
   const concurrency = Math.min(3, Math.max(1, Math.floor(navigator.hardwareConcurrency / 2)));
   const createWorker = () =>
     createInferenceWorker<readonly number[]>("owner-face-worker", { modelBytes, modelName });
-  const workers = [createWorker()];
+  let workers = [createWorker()];
   let closed = false;
   return {
     model: modelName,
@@ -19,6 +19,7 @@ export function createOwnerEmbedder(
     concurrency,
     embed(tensor) {
       if (closed) throw new Error("Local face worker stopped");
+      workers = workers.filter((w) => !w.closed());
       let worker = workers.find((w) => w.available());
       if (!worker && workers.length < concurrency) {
         worker = createWorker();

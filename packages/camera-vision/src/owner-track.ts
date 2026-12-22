@@ -132,7 +132,7 @@ function associate(
 export function createOwnerTracker(ports: TrackPorts) {
   let latest: OwnerFrame | undefined;
   let previousSample: OwnerFrame | undefined;
-  let attempt: { source: OwnerFrame; atMs: number } | undefined;
+  let attempt: { source: OwnerFrame; atMs: number; renewal: boolean } | undefined;
   let verifying: { source: OwnerFrame; indices: number[] } | undefined;
   let target: { index: number; verifiedAtMs: number } | undefined;
   let trackId = 0;
@@ -326,7 +326,7 @@ export function createOwnerTracker(ports: TrackPorts) {
       );
     },
     beginVerification(frame: OwnerFrame) {
-      attempt = { source: frame, atMs: frame.capturedAtMs };
+      attempt = { source: frame, atMs: frame.capturedAtMs, renewal: !!target };
       verifying = {
         source: frame,
         indices: frame.boxes.map((_, i) => (overlaps(frame.boxes, i) ? -1 : i)),
@@ -358,7 +358,10 @@ export function createOwnerTracker(ports: TrackPorts) {
         verifying = undefined;
       }
       if (!fresh(source)) {
-        if (attempt?.source === source) attempt.atMs = ports.now();
+        if (attempt?.source === source) {
+          if (attempt.renewal) attempt = undefined;
+          else attempt.atMs = ports.now();
+        }
         clear(frame, "staleVerification", source);
         return null;
       }

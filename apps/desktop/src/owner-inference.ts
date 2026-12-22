@@ -36,6 +36,7 @@ export function bindInferenceWorker<Result>(worker: Worker, model: object) {
   });
   worker.postMessage(model, []);
   return {
+    closed: () => closed,
     available: () => !closed && !pending,
     run(message: object, transfer: Transferable[]) {
       if (closed || pending) throw new Error("Local face worker unavailable");
