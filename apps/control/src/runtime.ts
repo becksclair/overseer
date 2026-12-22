@@ -5298,9 +5298,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   payload: { reason: "The owner withdrew the desktop request." },
                 },
               );
-              // An interrupt receipt can precede the end of the actual Brain turn. Only wait
-              // for this grant's own cancelled work. Never release the slot on a timeout.
-              if (outcome === "accepted" && slot.settlingFor === id) {
+              // An interrupt receipt can precede the end of the actual Brain turn, and a Cancel
+              // has no answer yet while the prompt is still on its way. Only wait for this
+              // grant's own cancelled work. Never release the slot on a timeout.
+              const settling = () =>
+                slot.settlingFor === id || (slot.task === task && task.cancelledBy !== undefined);
+              if (outcome !== "indeterminate" && settling()) {
                 const idle = Promise.withResolvers<void>();
                 desktopIdle = idle.resolve;
                 const timer = setTimeout(idle.resolve, 4000);
@@ -5311,10 +5314,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   if (desktopIdle === idle.resolve) desktopIdle = undefined;
                 }
               }
+              const cancelled =
+                !settling() && ledger.taskDispatchForCommand(id)?.state === "cancelled";
               desktopTelemetry({
                 kind: "cancellation",
                 id,
-                status: outcome === "accepted" && slot.settlingFor !== id ? "cancelled" : "failed",
+                status: cancelled ? "cancelled" : "failed",
               });
             } catch {
               desktopTelemetry({ kind: "cancellation", id, status: "failed" });

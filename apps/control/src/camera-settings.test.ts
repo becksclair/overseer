@@ -9,7 +9,7 @@ import { createControlService } from "./service.ts";
 const closers: Array<() => Promise<void> | void> = [];
 
 afterEach(async () => {
-  for (const close of closers.splice(0)) await close();
+  for (const close of closers.splice(0).toReversed()) await close();
 });
 
 function makeTempLedgerPath() {
