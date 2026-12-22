@@ -19,6 +19,9 @@ export type LiveCameraState = {
   error?: string;
 };
 export type NativeIdentityHintEvent = {
+  generation?: number;
+  sequence?: number;
+  capturedAtMs?: number;
   cameraId: string;
   faceCount: number;
   boxes?: readonly OwnerFaceBox[];
@@ -26,6 +29,7 @@ export type NativeIdentityHintEvent = {
   atMs: number;
 };
 export type NativeIdentityHintPost = {
+  kind?: "match" | "lost";
   faceCount: number;
   ownerFaceIndex?: number;
   ownerBox?: OwnerFaceBox;
@@ -44,6 +48,14 @@ export type NativeLiveCamera = {
   loadOwnerProfile(options: {
     cameraId: string;
   }): Promise<{ profile: OwnerEmbedding | null; revision?: string | null }>;
+  showOwnerTrack?(options: {
+    cameraId: string;
+    generation: number;
+    sequence: number;
+    capturedAtMs: number;
+    trackId: number;
+    box?: OwnerFaceBox;
+  }): Promise<void>;
   postIdentityHint(options: {
     cameraId: string;
     hint: NativeIdentityHintPost;
@@ -130,20 +142,35 @@ export function createLiveCameraControls(
       let revision: string | null = null;
       matcher = createMobileOwnerIdentityMatcher({
         loadOwnerProfile: async () => {
-          revision = null;
           const response = await native.loadOwnerProfile({ cameraId });
           if (!canMatch(cameraId)) throw new Error("Camera changed while loading owner profile");
           // Local-only enrollments and daemons without explicit sharing grants are ineligible.
-          if (!response.profile || !response.revision?.trim()) return null;
+          if (!response.profile || !response.revision?.trim()) {
+            revision = null;
+            return null;
+          }
           revision = response.revision;
           return response.profile;
         },
         currentRevision: () => (canMatch(cameraId) ? revision : null),
+        showTrack: ({ generation, sequence, capturedAtMs, trackId, box }) => {
+          if (box && !canMatch(cameraId)) return;
+          void native
+            .showOwnerTrack?.({
+              cameraId,
+              generation,
+              sequence,
+              capturedAtMs,
+              trackId,
+              ...(box ? { box } : {}),
+            })
+            .catch(() => {});
+        },
         sendIdentityHint: async ({ hint }) => {
           if (!canMatch(cameraId)) return { accepted: false };
           return native.postIdentityHint({
             cameraId,
-            hint,
+            hint: hint.ownerFaceIndex === undefined ? hint : { ...hint, kind: "match" },
             ...(hint.ownerFaceIndex !== undefined && revision ? { revision } : {}),
           });
         },

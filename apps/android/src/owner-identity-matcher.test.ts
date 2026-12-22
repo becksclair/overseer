@@ -238,6 +238,25 @@ describe("createMobileOwnerIdentityMatcher", () => {
       now: () => clockMs,
     });
 
+    const firstGroup = await matcher.handleEvent({
+      cameraId: "cam-mobile-1",
+      generation: 0,
+      sequence: 0,
+      capturedAtMs: clockMs,
+      faceCount: 3,
+      atMs: 400,
+      boxes: [LEFT_BOX, CENTER_BOX, RIGHT_BOX],
+      cropsRgb112: [
+        encodeSolidCrop112(10, 0, 0),
+        encodeSolidCrop112(20, 0, 0),
+        encodeSolidCrop112(200, 0, 0),
+      ],
+    });
+    expect(firstGroup).toBeNull();
+    expect(sent).toHaveLength(0);
+    expect(fake.embedCalls()).toBe(0);
+    clockMs += 100;
+
     // Bex is on the right (index 2).
     const first = await matcher.handleEvent({
       cameraId: "cam-mobile-1",
@@ -267,24 +286,36 @@ describe("createMobileOwnerIdentityMatcher", () => {
     expect("cropsRgb112" in sent[0]!.hint).toBe(false);
     expect("boxes" in sent[0]!.hint).toBe(false);
 
-    // 2s min-interval suppression + IoU tracking between ~2 Hz re-verifications (no re-embed at +200ms).
-    clockMs += 200;
+    clockMs += 100;
     const withinMinInterval = await matcher.handleEvent({
       cameraId: "cam-mobile-1",
       faceCount: 3,
       boxes: [LEFT_BOX, CENTER_BOX, RIGHT_BOX],
-      cropsRgb112: [
-        encodeSolidCrop112(10, 0, 0),
-        encodeSolidCrop112(20, 0, 0),
-        encodeSolidCrop112(200, 0, 0),
-      ],
-      atMs: 700,
+      atMs: 600,
     });
     expect(withinMinInterval).toBeNull();
     expect(fake.embedCalls()).toBe(3); // Tracked via box IoU without re-embedding!
     expect(sent).toHaveLength(1);
 
-    clockMs += 2_300;
+    for (let i = 1; i <= 23; i++) {
+      clockMs += 100;
+      await matcher.handleEvent({
+        cameraId: "cam-mobile-1",
+        faceCount: 3,
+        atMs: 600 + i * 100,
+        boxes: [LEFT_BOX, CENTER_BOX, RIGHT_BOX],
+        ...(i % 6 === 0
+          ? {
+              cropsRgb112: [
+                encodeSolidCrop112(10, 0, 0),
+                encodeSolidCrop112(20, 0, 0),
+                encodeSolidCrop112(200, 0, 0),
+              ],
+            }
+          : {}),
+      });
+    }
+    clockMs += 100;
     const sameKeyCooldown = await matcher.handleEvent({
       cameraId: "cam-mobile-1",
       faceCount: 3,
@@ -297,7 +328,7 @@ describe("createMobileOwnerIdentityMatcher", () => {
       atMs: 3_000,
     });
     expect(sameKeyCooldown).toBeNull();
-    expect(fake.embedCalls()).toBe(6); // Re-verified after >= 500ms.
+    expect(fake.embedCalls()).toBe(15); // Four fresh verifications across 2.5 seconds.
     expect(sent).toHaveLength(1);
 
     // Bex moves to the left (index 0) after >= 2s min interval -> key changes -> emits immediately!
@@ -316,7 +347,8 @@ describe("createMobileOwnerIdentityMatcher", () => {
       atMs: 5_100,
     });
     expect(ownerFaceLabelFromBox(movedLeft!.ownerBox)).toBe("left");
-    expect(sent).toHaveLength(2);
+    expect(sent[1]?.hint.kind).toBe("lost");
+    expect(sent).toHaveLength(3);
 
     clockMs += 15_100;
     const afterCooldown = await matcher.handleEvent({
@@ -332,7 +364,8 @@ describe("createMobileOwnerIdentityMatcher", () => {
       ownerBox: LEFT_BOX,
       atMs: 10_200,
     });
-    expect(sent).toHaveLength(3);
+    expect(sent[3]?.hint.kind).toBe("lost");
+    expect(sent).toHaveLength(5);
 
     await matcher.dispose();
     expect(fake.closed()).toBe(true);
@@ -547,6 +580,7 @@ describe("createMobileOwnerIdentityMatcher", () => {
 
       const matcher = createMobileOwnerIdentityMatcher({
         loadOwnerProfile: () => owner,
+        now: () => 0, // Isolate model correctness from host load. Capture deadlines have separate tests.
         loadEmbedderModel: () => ({ embedderBytes }),
         sendIdentityHint: async () => ({ accepted: true }),
         minHintIntervalMs: 0,
@@ -860,4 +894,141 @@ describe("createMobileOwnerIdentityMatcher", () => {
     });
     await matcher.dispose();
   });
+});
+
+test("native geometry follows a match but a new contradicting crop, empty frame or stale capture clears it", async () => {
+  const fake = makeFakeSfaceEmbedder({ 200: [1, 0, 0, 0] });
+  const shown: string[] = [];
+  const posts: string[] = [];
+  const matcher = createMobileOwnerIdentityMatcher({
+    loadOwnerProfile: async () => makeOwnerEmbedding([1, 0, 0, 0]),
+    loadEmbedderModel: async () => ({ embedderBytes: new Uint8Array([1]) }),
+    createEmbedder: async () => fake.embedder,
+    currentRevision: () => "current",
+    showTrack: (o) => shown.push(o.state),
+    sendIdentityHint: async ({ hint }) => {
+      posts.push(hint.kind ?? "match");
+      return { accepted: true };
+    },
+  });
+  const frame = (sequence: number, red?: number, age = 0) =>
+    matcher.handleEvent({
+      cameraId: "cam-mobile-1",
+      generation: 1,
+      sequence,
+      atMs: sequence * 70,
+      capturedAtMs: Date.now() - age,
+      faceCount: 1,
+      boxes: [CENTER_BOX],
+      ...(red !== undefined ? { cropsRgb112: [encodeSolidCrop112(red, 0, 0)] } : {}),
+    });
+  await frame(1, 200);
+  await frame(2);
+  await frame(1, 10);
+  expect(shown).toEqual(["verified", "tracking"]);
+  await frame(3, 10);
+  expect(shown.at(-1)).toBe("ambiguous");
+  await frame(4, 200);
+  await frame(5, 200, 300);
+  expect(shown.at(-1)).toBe("lost");
+  await frame(6, 200);
+  await matcher.handleEvent({
+    cameraId: "cam-mobile-1",
+    generation: 1,
+    sequence: 7,
+    capturedAtMs: Date.now(),
+    atMs: 490,
+    faceCount: 0,
+    boxes: [],
+  });
+  expect(posts).toEqual(["match", "lost", "match", "lost", "match", "lost"]);
+  await matcher.dispose();
+});
+
+test("a continuous track refreshes the same grant ahead of expiry", async () => {
+  let now = 0,
+    loads = 0,
+    losses = 0;
+  const fake = makeFakeSfaceEmbedder({ 200: [1, 0, 0, 0] });
+  const matcher = createMobileOwnerIdentityMatcher({
+    now: () => now,
+    loadOwnerProfile: async () => {
+      loads++;
+      return makeOwnerEmbedding([1, 0, 0, 0]);
+    },
+    createEmbedder: async () => fake.embedder,
+    showTrack: (o) => {
+      if (!o.box) losses++;
+    },
+    sendIdentityHint: async () => ({ accepted: true }),
+  });
+  for (let i = 0; i < 480; i++) {
+    now = Math.round((i * 1000) / 15);
+    await matcher.handleEvent({
+      cameraId: "cam",
+      faceCount: 1,
+      atMs: now,
+      boxes: [CENTER_BOX],
+      ...(i % 8 === 0 ? { cropsRgb112: [encodeSolidCrop112(200, 0, 0)] } : {}),
+    });
+  }
+  expect(loads).toBe(3);
+  expect(losses).toBe(0);
+  await matcher.dispose();
+});
+
+test("a slow background renewal cannot hold a verification past the frame deadline", async () => {
+  for (const outcome of ["same", "revoked", "replaced", "expired"] as const) {
+    let now = 0;
+    let loads = 0;
+    let revision: string | null = "valid";
+    const events: string[] = [];
+    const renewal = Promise.withResolvers<OwnerEmbedding | null>();
+    const owner = makeOwnerEmbedding([1, 0, 0, 0]);
+    const fake = makeFakeSfaceEmbedder({ 200: [1, 0, 0, 0] });
+    const matcher = createMobileOwnerIdentityMatcher({
+      now: () => now,
+      profileFreshnessMs: 4000,
+      loadOwnerProfile: async () => (++loads === 1 ? owner : renewal.promise),
+      createEmbedder: async () => fake.embedder,
+      currentRevision: () => revision,
+      showTrack: (o) => events.push(o.state),
+      sendIdentityHint: async () => ({ accepted: true }),
+    });
+    const frame = (at: number, verify = false) => {
+      now = at;
+      return matcher.handleEvent({
+        cameraId: "mobile",
+        faceCount: 1,
+        atMs: now,
+        boxes: [CENTER_BOX],
+        ...(verify ? { cropsRgb112: [encodeSolidCrop112(200, 0, 0)] } : {}),
+      });
+    };
+    for (let i = 0; i < 30; i++) await frame(i * 100, i % 5 === 0);
+    const verifying = frame(3000, true);
+    await Bun.sleep(0);
+    expect(loads).toBe(2);
+    expect(fake.embedCalls(), outcome).toBe(7);
+    await verifying;
+    for (let i = 31; i <= 36; i++) await frame(i * 100, i % 5 === 0);
+    expect(events).not.toContain("lost");
+    expect(loads).toBe(2);
+    if (outcome === "expired") {
+      for (let i = 37; i <= 40; i++) await frame(i * 100);
+      expect(events.at(-1)).toBe("lost");
+    }
+    if (outcome === "replaced") revision = "other";
+    if (outcome === "revoked") revision = null;
+    renewal.resolve(outcome === "revoked" ? null : owner);
+    await Bun.sleep(0);
+    if (outcome === "same") {
+      await frame(3700);
+      expect(events.at(-1)).toBe("tracking");
+      expect(events).not.toContain("lost");
+    } else {
+      expect(events.at(-1)).toBe("lost");
+    }
+    await matcher.dispose();
+  }
 });
