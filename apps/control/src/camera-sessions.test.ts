@@ -891,6 +891,46 @@ describe("CameraSessions ($0-idle ring, unified sender state, metering, swap con
     cameras.closeSession("call-1");
   });
 
+  test("a refused loss survives matcher disposal, but a new match supersedes it", async () => {
+    for (const rematch of [false, true]) {
+      let lossAttempts = 0;
+      const cameras = new CameraSessions({
+        note: (_, note) => {
+          if (note.kind === "identity" && note.text.includes("no longer current"))
+            return ++lossAttempts > 1;
+          return true;
+        },
+      });
+      cameras.frame(upload(0));
+      const match = { kind: "match" as const, faceCount: 1, ownerFaceIndex: 0, atMs: 10 };
+      expect(cameras.noteIdentityHint("call-1", match)).toBeTrue();
+      cameras.noteIdentityHint("call-1", { kind: "lost", faceCount: 0, atMs: 11 });
+      if (rematch) cameras.noteIdentityHint("call-1", { ...match, atMs: 12 });
+      await Bun.sleep(620);
+      expect(lossAttempts).toBe(rematch ? 1 : 2);
+      cameras.closeAll();
+    }
+  });
+
+  test("a loss supersedes late matches and a fresh match bypasses cooldown", () => {
+    const notes: CameraNote[] = [];
+    const cameras = new CameraSessions({
+      note: (_, note) => {
+        notes.push(note);
+        return true;
+      },
+    });
+    cameras.frame(upload(0));
+    const match = { kind: "match" as const, faceCount: 1, ownerFaceIndex: 0, atMs: 150 };
+    const lost = { kind: "lost" as const, faceCount: 0, atMs: 190 };
+    expect(cameras.noteIdentityHint("call-1", match)).toBeTrue();
+    expect(cameras.noteIdentityHint("call-1", lost)).toBeTrue();
+    expect(cameras.noteIdentityHint("call-1", match)).toBeFalse();
+    expect(cameras.noteIdentityHint("call-1", { ...match, atMs: 200 })).toBeTrue();
+    expect(notes.filter((n) => n.kind === "identity")).toHaveLength(3);
+    cameras.closeAll();
+  });
+
   test("delivers localized multi-face owner identity hints only when faceCount >= 2 with cooldown", () => {
     let clock = 5_000;
     const notes: CameraNote[] = [];

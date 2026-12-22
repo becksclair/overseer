@@ -1,0 +1,397 @@
+import { expect, test } from "bun:test";
+import {
+  createOwnerTracker,
+  type OwnerFrame,
+  type OwnerTrackObservation,
+  type OwnerEvidence,
+} from "./owner-track.ts";
+
+const box = (x: number, w = 0.16) => ({ xMin: x - w / 2, xMax: x + w / 2, yMin: 0.2, yMax: 0.65 });
+function fixture(send?: (hint: OwnerEvidence) => Promise<boolean>) {
+  let time = 0;
+  let sequence = 0;
+  const shown: OwnerTrackObservation[] = [];
+  const posts: OwnerEvidence[] = [];
+  const tracker = createOwnerTracker({
+    now: () => time,
+    show: (o) => shown.push(o),
+    send: async (hint) => {
+      posts.push(hint);
+      return send ? send(hint) : true;
+    },
+  });
+  function frame(boxes: OwnerFrame["boxes"], age = 0, generation = 1) {
+    time += 60;
+    const sample = {
+      sequence: ++sequence,
+      generation,
+      atMs: time,
+      capturedAtMs: time - age,
+      boxes,
+    };
+    tracker.locate(sample);
+    return sample;
+  }
+  return { tracker, frame, shown, posts };
+}
+
+test("a larger crossing distractor never acquires the mark, including detection reordering", async () => {
+  for (const direction of [-1, 1]) {
+    const { tracker, frame, shown, posts } = fixture();
+    const positions = (n: number) => [box(0.5 + direction * n), box(0.5 - direction * n, 0.23)];
+    expect(tracker.readyForTracking(frame(positions(0.31)))).toBeFalse();
+    await tracker.verified(frame(positions(0.31)), 0);
+    const original = shown.at(-1)!.trackId;
+    for (let n = 28; n >= -31; n -= 3) {
+      const boxes = positions(n / 100);
+      const owner = boxes[0]!;
+      if (n % 2) boxes.reverse();
+      const f = frame(boxes);
+      await tracker.track(f);
+      if ((2 * n) / 100 > (0.16 + 0.23) / 2) expect(shown.at(-1)?.box).toBe(owner);
+      else expect(shown.at(-1)?.box).toBeUndefined();
+    }
+    expect(posts.map((p) => p.kind ?? "match")).toEqual(["match", "lost"]);
+    const clear = frame(positions(-0.31));
+    await tracker.verified(clear, 0);
+    expect(shown.at(-1)?.trackId).not.toBe(original);
+    expect(shown.at(-1)?.box).toBe(clear.boxes[0]);
+    tracker.stop();
+    expect(shown.at(-1)?.state).toBe("lost");
+  }
+});
+
+test("inference can follow reordered geometry, never through an occlusion, stale frame or new generation", async () => {
+  for (const reason of ["empty", "old", "switch", "tie", "collision", "jump", "stop", "revoked"]) {
+    const { tracker, frame, shown } = fixture();
+    frame([box(0.2), box(0.7)]);
+    const start = frame([box(0.2), box(0.7)]);
+    tracker.beginVerification(start);
+    const next = frame([box(0.72), box(0.23)]);
+    await tracker.verified(start, 0);
+    expect(shown.at(-1)?.box).toBe(next.boxes[1]);
+    tracker.beginVerification(next);
+    if (reason === "empty") frame([]);
+    if (reason === "old") frame(next.boxes, 251);
+    if (reason === "switch") frame(next.boxes, 0, 2);
+    if (reason === "tie") await tracker.verified(next, undefined);
+    if (reason === "collision") frame([box(0.25), box(0.29)]);
+    if (reason === "jump") frame([box(0.7), box(0.46)]);
+    if (reason === "stop") tracker.stop();
+    if (reason === "revoked") tracker.invalidate();
+    const after = frame(next.boxes, 0, reason === "switch" ? 2 : 1);
+    await tracker.verified(next, 1);
+    await tracker.track(after);
+    expect(shown.at(-1)?.box, reason).toBeUndefined();
+    tracker.stop();
+  }
+});
+
+test("loss overtakes a pending match, late delivery cannot suppress reacquisition", async () => {
+  const deferred = Promise.withResolvers<boolean>();
+  let first = true;
+  const { tracker, frame, posts, shown } = fixture(async () => {
+    if (first) {
+      first = false;
+      return deferred.promise;
+    }
+    return true;
+  });
+  const pending = tracker.verified(frame([box(0.5)]), 0);
+  frame([]);
+  frame([]);
+  expect(posts[1]).toEqual({ kind: "lost", faceCount: 0, atMs: 120 });
+  expect(shown.at(-1)?.box).toBeUndefined();
+  await tracker.verified(frame([box(0.48)]), 0);
+  deferred.resolve(true);
+  expect(await pending).toBeNull();
+  expect(posts.length).toBe(3);
+  tracker.stop();
+});
+
+test("a frozen stream expires from capture even without another callback", async () => {
+  const { tracker, frame, shown, posts } = fixture();
+  await tracker.verified(frame([box(0.3)], 220), 0);
+  expect(shown[0]?.box).toBeDefined();
+  await Bun.sleep(60);
+  expect(shown.at(-1)?.state).toBe("lost");
+  expect(posts.at(-1)?.kind).toBe("lost");
+  tracker.stop();
+});
+
+test("a gap can hide a complete crossing even when both endpoint boxes line up", async () => {
+  for (const direction of [1, -1]) {
+    let now = 0;
+    let visible = false;
+    const tracker = createOwnerTracker({
+      now: () => now,
+      show: (o) => {
+        visible = !!o.box;
+      },
+      send: async () => true,
+    });
+    for (const time of [0, 66, 264, 330]) {
+      now = time;
+      const offset = direction * (time - 165) * 0.0009;
+      const f = {
+        generation: 1,
+        sequence: time + 1,
+        atMs: time,
+        capturedAtMs: time,
+        boxes: [box(0.5 + offset), box(0.5 - offset)],
+      };
+      if (time === 0) tracker.locate({ ...f, sequence: 0, capturedAtMs: time - 66 });
+      tracker.locate(f);
+      if (time === 0) await tracker.verified(f, 0);
+      else await tracker.track(f);
+      expect(visible).toBe(time < 264);
+    }
+    tracker.stop();
+  }
+});
+
+test("stable non-matches are bounded while a scene change gets immediate verification", async () => {
+  const { frame, tracker } = fixture();
+  const first = frame([box(0.25), box(0.75)]);
+  tracker.beginVerification(first);
+  await tracker.verified(first, undefined);
+  expect(tracker.needsVerification(frame([box(0.75), box(0.25)]))).toBeFalse();
+  expect(tracker.needsVerification(frame([box(0.5)]))).toBeTrue();
+  tracker.stop();
+});
+
+test("an undelivered loss bypasses match cooldown even without another camera frame", async () => {
+  let attempts = 0;
+  const { frame, tracker } = fixture(async (h) => h.kind !== "lost" || ++attempts > 1);
+  await tracker.verified(frame([box(0.4)]), 0);
+  frame([]);
+  await Bun.sleep(1100);
+  tracker.stop();
+  expect(attempts).toBe(2);
+});
+
+test("an over-budget verification is discarded without retrying on every localization", async () => {
+  for (const candidate of [undefined, 0]) {
+    const { tracker, frame, shown } = fixture();
+    const boxes = Array.from({ length: 6 }, (_, i) => box(0.1 + 0.15 * i, 0.12));
+    const first = frame(boxes);
+    tracker.beginVerification(first);
+    for (let i = 0; i < 5; i++) frame(boxes);
+    await tracker.verified(first, candidate);
+    expect(shown).toHaveLength(0);
+    expect(tracker.needsVerification(frame(boxes))).toBeFalse();
+    for (let i = 0; i < 8; i++) frame(boxes);
+    expect(tracker.needsVerification(frame(boxes))).toBeTrue();
+    tracker.stop();
+  }
+});
+
+test("jitter around two 15 Hz periods preserves a separated group", async () => {
+  let now = 0;
+  let visible = false;
+  const tracker = createOwnerTracker({
+    now: () => now,
+    send: async () => true,
+    show: (o) => {
+      visible = !!o.box;
+    },
+  });
+  for (const time of [0, 70, 218, 285, 420]) {
+    now = time;
+    const frame = {
+      generation: 1,
+      sequence: time + 1,
+      atMs: time,
+      capturedAtMs: time,
+      boxes: [box(0.2), box(0.5), box(0.8)],
+    };
+    if (!time) tracker.locate({ ...frame, sequence: 0, capturedAtMs: time - 66 });
+    tracker.locate(frame);
+    if (!time) await tracker.verified(frame, 1);
+    else await tracker.track(frame);
+    expect(visible).toBeTrue();
+  }
+  tracker.stop();
+});
+
+test("plausible crossing motion breaks a match even inside the group jitter allowance", async () => {
+  for (const gap of [100, 130, 150, 164]) {
+    for (const direction of [-1, 1]) {
+      let now = 0;
+      let marked = false;
+      const tracker = createOwnerTracker({
+        now: () => now,
+        show: (o) => {
+          marked = !!o.box;
+        },
+        send: async () => true,
+      });
+      for (const t of [0, 30, 30 + gap]) {
+        now = t;
+        const x = (direction * (t - 30 - gap / 2) * 0.17) / gap;
+        const frame = {
+          generation: 1,
+          sequence: t + 1,
+          capturedAtMs: t,
+          atMs: t,
+          boxes: [box(0.5 + x), box(0.5 - x)],
+        };
+        if (t === 0) tracker.locate({ ...frame, sequence: 0, capturedAtMs: t - 30 });
+        if (t === 30) frame.boxes.reverse();
+        tracker.locate(frame);
+        if (t === 0) await tracker.verified(frame, 0);
+        else await tracker.track(frame);
+        expect(marked).toBe(t <= 30);
+      }
+      tracker.stop();
+    }
+  }
+});
+
+test("first-frame and fast-entry swaps cannot inherit an in-flight match", async () => {
+  for (const gap of [50, 67, 100, 130, 134, 150, 166])
+    for (const prior of [true, false]) {
+      let now = 0;
+      let visible = false;
+      const tracker = createOwnerTracker({
+        now: () => now,
+        show: (o) => (visible = !!o.box),
+        send: async () => true,
+      });
+      function observe(t: number) {
+        now = t;
+        const dx = ((t - 67 - gap / 2) * 0.13) / gap;
+        const f = {
+          generation: 1,
+          sequence: t + 1,
+          capturedAtMs: t,
+          atMs: t,
+          boxes: [box(0.5 + dx, 0.12), box(0.5 - dx, 0.12)],
+        };
+        tracker.locate(f);
+        return f;
+      }
+      if (prior) observe(0);
+      const before = observe(67);
+      tracker.beginVerification(before);
+      const after = observe(67 + gap);
+      now = 257;
+      await tracker.verified(before, 0);
+      expect(visible).toBeFalse();
+      await tracker.track(after);
+      expect(visible).toBeFalse();
+      tracker.stop();
+    }
+});
+
+test("a fresh renewal completes before a delayed localization can exhaust the verification deadline", async () => {
+  let now = 0;
+  let losses = 0;
+  const tracker = createOwnerTracker({
+    now: () => now,
+    show: (o) => {
+      if (!o.box) losses++;
+    },
+    send: async () => true,
+  });
+  let pending: OwnerFrame | undefined;
+  const frames = [0, 67, 134, 201, 268, 335, 469, 603, 685, 752, 819];
+  for (const ms of frames) {
+    now = ms + 80;
+    const sample = {
+      generation: 1,
+      sequence: ms + 1,
+      capturedAtMs: ms,
+      atMs: ms,
+      boxes: [box(0.35)],
+    };
+    if (pending && pending.capturedAtMs + 245 <= now) {
+      const late = now;
+      now = pending.capturedAtMs + 245;
+      await tracker.verified(pending, 0);
+      pending = undefined;
+      now = late;
+    }
+    tracker.locate(sample);
+    if (!ms) await tracker.verified(sample, 0);
+    else {
+      if (!pending && tracker.needsVerification(sample)) {
+        pending = sample;
+        tracker.beginVerification(sample);
+      }
+      await tracker.track(sample);
+    }
+  }
+  expect(losses).toBe(0);
+  tracker.stop();
+});
+
+function* crossings() {
+  for (const direction of [1, -1])
+    for (const width of [0.07, 0.1, 0.16, 0.22])
+      for (const ratio of [0.7, 1, 1.35])
+        for (const speed of [0.00035, 0.00065, 0.00095, 0.0012, 0.0016])
+          for (const step of [33, 50, 66, 100])
+            for (const gap of [65, 90, 120, 145, 165])
+              for (const phase of [0.3, 0.4, 0.5, 0.6, 0.7])
+                for (const relativeSpeed of [0.6, 1, 1.5])
+                  yield { direction, width, ratio, speed, step, gap, phase, relativeSpeed };
+}
+
+test("crossing sweep with dropped samples, unequal speeds, sizes and detector reorderings", async () => {
+  let checked = 0;
+  let marked = 0;
+  let wrong = 0;
+  for (const { direction, width, ratio, speed, step, gap, phase, relativeSpeed } of crossings()) {
+    let now = 0;
+    let visible: OwnerTrackObservation["box"];
+    const tracker = createOwnerTracker({
+      now: () => now,
+      show: (o) => {
+        visible = o.box;
+      },
+      send: async () => true,
+    });
+    for (const n of [-2, -1, 0, 1, 2, 3]) {
+      const t = n <= 0 ? n * step : gap + (n - 1) * step;
+      now = t + 250;
+      const x = direction * (t - gap * phase) * speed;
+      const owner = box(0.5 + x, width);
+      const distractor = box(0.5 - relativeSpeed * x, width * ratio);
+      const boxes = n % 2 === 0 ? [owner, distractor] : [distractor, owner];
+      const frame = { generation: 1, sequence: n + 3, atMs: now, capturedAtMs: now - 5, boxes };
+      if (tracker.locate(frame) && tracker.readyForTracking(frame)) {
+        if (tracker.needsVerification(frame)) {
+          tracker.beginVerification(frame);
+          await tracker.verified(frame, boxes.indexOf(owner));
+        } else await tracker.track(frame);
+      }
+      if (visible) {
+        marked++;
+        if (visible !== owner || Math.abs((1 + relativeSpeed) * x) < ((1 + ratio) * width) / 2)
+          wrong++;
+      }
+    }
+    tracker.stop();
+    checked++;
+  }
+  expect(checked).toBe(36000);
+  expect(marked).toBeGreaterThan(checked);
+  expect(wrong).toBe(0);
+});
+
+test("an unresolved overlap stays hidden without repeatedly embedding the same scene", async () => {
+  for (const dx of [0, 0.03, 0.13]) {
+    const { tracker, frame, shown } = fixture();
+    const boxes = [box(0.4), box(0.4 + dx)];
+    frame(boxes);
+    const start = frame(boxes);
+    tracker.beginVerification(start);
+    await tracker.verified(start, 0);
+    expect(shown).toBeEmpty();
+    const next = frame(boxes);
+    expect(tracker.needsVerification(next)).toBeFalse();
+    expect(tracker.needsVerification(frame([box(0.15), box(0.85)]))).toBeTrue();
+    tracker.stop();
+  }
+});

@@ -414,6 +414,8 @@ export function boundingBoxIou(a: OwnerFaceBox, b: OwnerFaceBox): number {
 }
 
 export interface FaceEmbedder {
+  /** Independent inference sessions available for desktop tensors. Native crop storage is serial. */
+  readonly concurrency?: number;
   readonly model?: string;
   /** Input pixel normalization expected by this model (SFace uses `"raw"` 0..255 RGB). */
   readonly normalize?: FaceCropNormalization;
@@ -476,6 +478,8 @@ export function resetAlignedOwnerMatchState(state: AlignedOwnerMatchState): void
 }
 
 export interface MatchAlignedFaceCropsInput {
+  /** Desktop alignment writes an NCHW tensor directly, avoiding a second RGB conversion. */
+  tensorForFace?: (index: number) => Float32Array;
   atMs: SceneMs;
   faceCount?: number;
   boxes: readonly OwnerFaceBox[];
@@ -590,23 +594,41 @@ export async function matchAlignedFaceCropsToOwner(
   if (due && state) resetAlignedOwnerMatchState(state);
   let verification = state?.verification;
 
-  if (due && hasAnyCrop && crops) {
-    const count = Math.min(crops.length, faceCount);
+  if (due && ((hasAnyCrop && crops) || input.tensorForFace)) {
+    const count = Math.min(crops?.length ?? faceCount, faceCount);
     const similarities = Array.from({ length: count }, () => Number.NaN);
-    const verifiedBoxes: OwnerFaceBox[] = [];
-    const reusableTensor = new Float32Array(FACE_CROP_RGB_BYTES);
-
-    for (let index = 0; index < count; index += 1) {
-      const crop = crops[index];
-      const box = input.boxes[index] ?? { xMin: 0, yMin: 0, xMax: 0, yMax: 0 };
-      verifiedBoxes.push(box);
-      if (!crop || crop.length !== FACE_CROP_RGB_BYTES) continue;
-      didEmbed = true;
-      try {
-        const vector = await embedAlignedCrop112(input.embedder, crop, { out: reusableTensor });
-        similarities[index] = similarityAgainstNormalized(vector, embedding.vector);
-      } catch {
-        similarities[index] = -1;
+    const verifiedBoxes = Array.from(
+      { length: count },
+      (_, index) => input.boxes[index] ?? { xMin: 0, yMin: 0, xMax: 0, yMax: 0 },
+    );
+    const embedder = input.embedder;
+    const makeTensor = input.tensorForFace;
+    if (makeTensor) {
+      const capacity = Math.max(1, Math.floor(embedder.concurrency ?? 1));
+      for (let start = 0; start < count; start += capacity) {
+        didEmbed = true;
+        const results = await Promise.allSettled(
+          Array.from({ length: Math.min(count - start, capacity) }, async (_, i) => {
+            const index = start + i;
+            const vector = await embedder.embed(makeTensor(index));
+            similarities[index] = similarityAgainstNormalized(vector, embedding.vector);
+          }),
+        );
+        if (results.some((r) => r.status === "rejected"))
+          return { status: "non_owner", faceCount, didEmbed };
+      }
+    } else {
+      const reusableTensor = new Float32Array(FACE_CROP_RGB_BYTES);
+      for (let index = 0; index < count; index += 1) {
+        const crop = crops?.[index];
+        if (crop?.length !== FACE_CROP_RGB_BYTES) continue;
+        didEmbed = true;
+        try {
+          const vector = await embedAlignedCrop112(embedder, crop, { out: reusableTensor });
+          similarities[index] = similarityAgainstNormalized(vector, embedding.vector);
+        } catch {
+          return { status: "non_owner", faceCount, didEmbed };
+        }
       }
     }
 
@@ -969,11 +991,7 @@ export function createOwnerFaceGate(options: OwnerFaceGateOptions = {}): OwnerFa
       let accepted: { faceIndex: number; similarity: number } | undefined;
       if (top && top.similarity >= threshold) {
         const marginOk = !second || top.similarity - second.similarity >= margin;
-        const stickySame =
-          matchedTrack !== undefined &&
-          matchedTrack.similarity >= threshold &&
-          trackedNow?.index === top.faceIndex;
-        if (marginOk || stickySame) accepted = top;
+        if (marginOk) accepted = top;
       }
 
       const freshVerification =
@@ -982,13 +1000,15 @@ export function createOwnerFaceGate(options: OwnerFaceGateOptions = {}): OwnerFa
         lastAppliedVerifyToken = verification.token;
       }
 
-      if (!accepted && matchedTrack && matchedTrack.similarity >= threshold && trackedNow) {
-        const trackedSimilarity = bestByFace.get(trackedNow.index);
-        const rejectedByVerification =
-          freshVerification && (trackedSimilarity === undefined || trackedSimilarity < threshold);
-        if (!rejectedByVerification) {
-          accepted = { faceIndex: trackedNow.index, similarity: matchedTrack.similarity };
-        }
+      if (
+        !freshVerification &&
+        !accepted &&
+        matchedTrack &&
+        matchedTrack.similarity >= threshold &&
+        trackedNow &&
+        !second
+      ) {
+        accepted = { faceIndex: trackedNow.index, similarity: matchedTrack.similarity };
       }
 
       if (accepted) {

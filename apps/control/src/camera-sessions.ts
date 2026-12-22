@@ -392,6 +392,8 @@ interface Camera {
   lookRayInFlight: boolean;
   lookRayAbort: AbortController;
   lost: Timer;
+  latestIdentityAtMs?: number;
+  pendingLoss?: ReturnType<typeof setTimeout>;
   lastIdentityHintKey?: string;
   lastIdentityHintAt: number;
 }
@@ -1669,18 +1671,37 @@ export class CameraSessions {
     });
     if (!built) return false;
 
+    if (camera.latestIdentityAtMs !== undefined && input.atMs < camera.latestIdentityAtMs)
+      return false;
+    camera.latestIdentityAtMs = input.atMs;
+    clearTimeout(camera.pendingLoss);
     const now = this.#now();
-    if (now - camera.lastIdentityHintAt < IDENTITY_HINT_MIN_INTERVAL_MS) {
-      return false;
-    }
-    const key = `${built.faceCount}:${built.label ?? (built.ownerFaceIndex !== undefined ? "matched" : "unknown")}`;
+    const previous = camera.lastIdentityHintKey;
+    const loss = input.kind === "lost";
+    const key = loss
+      ? "lost"
+      : built.ownerFaceIndex === undefined
+        ? "unknown:" + built.faceCount
+        : "match:" + built.faceCount + ":" + (built.label ?? "solo");
+    if (loss && !previous?.startsWith("match:")) return true;
+    const transition =
+      loss || previous === "lost" || previous?.startsWith("match:") !== key.startsWith("match:");
     if (
-      camera.lastIdentityHintKey === key &&
-      now - camera.lastIdentityHintAt < IDENTITY_HINT_COOLDOWN_MS
-    ) {
+      !transition &&
+      (now - camera.lastIdentityHintAt < IDENTITY_HINT_MIN_INTERVAL_MS ||
+        (previous === key && now - camera.lastIdentityHintAt < IDENTITY_HINT_COOLDOWN_MS))
+    )
+      return false;
+    if (!this.#options.note(sessionId, { kind: "identity", text: built.note })) {
+      // A revoked profile can dispose the matcher while the conversation is busy.
+      if (loss) {
+        camera.pendingLoss = setTimeout(() => {
+          if (this.#cameras.get(sessionId) === camera) this.noteIdentityHint(sessionId, input);
+        }, 500);
+        camera.pendingLoss.unref?.();
+      }
       return false;
     }
-    if (!this.#options.note(sessionId, { kind: "identity", text: built.note })) return false;
     camera.lastIdentityHintKey = key;
     camera.lastIdentityHintAt = now;
     return true;
@@ -2180,6 +2201,14 @@ export class CameraSessions {
 
   #end(camera: Camera, endAtMs = this.#now()): void {
     clearTimeout(camera.lost);
+    if (camera.lastIdentityHintKey?.startsWith("match:")) {
+      this.noteIdentityHint(camera.sessionId, {
+        kind: "lost",
+        faceCount: 0,
+        atMs: (camera.latestIdentityAtMs ?? 0) + 1,
+      });
+    }
+    clearTimeout(camera.pendingLoss);
     camera.lookRayAbort.abort();
     const leg = this.#getActiveLeg(camera.sessionId);
     if (leg && leg.source === "camera" && (!leg.cameraId || leg.cameraId === camera.cameraId)) {

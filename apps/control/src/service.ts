@@ -1005,12 +1005,18 @@ const ownerFaceBoxSchema = z
 
 const cameraIdentityHintSchema = z
   .strictObject({
-    faceCount: z.number().int().min(1).max(32),
+    kind: z.enum(["match", "lost"]).optional(),
+    faceCount: z.number().int().min(0).max(32),
     ownerFaceIndex: z.number().int().min(0).optional(),
     ownerBox: ownerFaceBoxSchema.optional(),
     atMs: z.number().finite().min(0).max(MAX_IDENTITY_HINT_AT_MS),
   })
   .superRefine((hint, ctx) => {
+    if (
+      (hint.kind === "lost") !== (hint.faceCount === 0) ||
+      (hint.kind === "match" && hint.ownerFaceIndex === undefined)
+    )
+      ctx.addIssue({ code: "custom", message: "Invalid identity transition" });
     if (
       (hint.faceCount === 1 && hint.ownerFaceIndex !== 0) ||
       (hint.ownerFaceIndex !== undefined && hint.ownerFaceIndex >= hint.faceCount)
@@ -1034,6 +1040,7 @@ function parseCameraIdentityHintPayload(payload: unknown):
   | {
       ok: true;
       hint: {
+        kind?: "match" | "lost";
         faceCount: number;
         ownerFaceIndex?: number;
         ownerBox?: OwnerFaceBox;
@@ -1052,6 +1059,7 @@ function parseCameraIdentityHintPayload(payload: unknown):
   return {
     ok: true,
     hint: {
+      ...(parsed.data.kind ? { kind: parsed.data.kind } : {}),
       faceCount,
       ...(ownerFaceIndex !== undefined ? { ownerFaceIndex } : {}),
       ...(ownerBox !== undefined ? { ownerBox } : {}),
@@ -2496,12 +2504,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (grant instanceof Response || grant.revision !== revision || !grantCurrent())
             return forbidden();
         }
-        if (!mobile && parsedHint.hint.faceCount === 1)
-          return errorResponse(
-            "invalid_request",
-            "Solo identity hints require a mobile camera",
-            400,
-          );
         const delivered =
           camera.noteIdentityHint?.(
             sessionId,
