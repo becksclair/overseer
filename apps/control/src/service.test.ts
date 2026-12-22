@@ -606,19 +606,24 @@ describe("control service", () => {
         }),
         expect.objectContaining({
           id: "marta-public",
-          revision: 9,
+          revision: 13,
           language: "es-ES",
           audience: "public",
           voices: [
-            { id: "senda", label: "Senda", outputGainDb: 3.5 },
             {
-              id: "voice_6b2692dbdc8c8191b159fadfaa537ca6",
-              label: "Valencia Terciopelo",
+              id: "voice_6b267cbb89148191be1c6856d634b638",
+              label: "Elena Madrid",
+              outputGainDb: 5.5,
             },
             {
               id: "voice_6b2495e7072081918a470e776700814c",
               label: "Madrid Viva",
               outputGainDb: 5.5,
+            },
+            { id: "senda", label: "Senda", outputGainDb: 3.5 },
+            {
+              id: "voice_6b2692dbdc8c8191b159fadfaa537ca6",
+              label: "Valencia Terciopelo",
             },
             { id: "voice_6b249545b0e881918315b31f2c7ba90b", label: "Norte Clara" },
           ],

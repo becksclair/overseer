@@ -4918,7 +4918,7 @@ describe("SQLite ledger", () => {
       expect.objectContaining({ id: "marta", revision: 8, language: "es-ES" }),
       expect.objectContaining({
         id: "marta-public",
-        revision: 9,
+        revision: 13,
         language: "es-ES",
         audience: "public",
       }),
