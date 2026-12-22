@@ -83,3 +83,48 @@ export const VALID_PNG = Buffer.from([
 export const unavailable = async () => {
   throw new Error("Unexpected read");
 };
+
+/** The dispatch a fixed read is bound to. */
+export const FIXED_READ_SCOPE = {
+  sessionId: "voice",
+  taskId: "task",
+  dispatchId: "dispatch",
+  threadGeneration: 1,
+  contextEpoch: 1,
+  connectionEpoch: 1,
+  ownerId: "desktop",
+};
+
+/** `json` padded to `bytes` and streamed under a content-length that understates it. */
+export function paddedJsonResponse(json: string, bytes: number): Response {
+  return new Response(
+    new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(json));
+        controller.enqueue(new Uint8Array(bytes - Buffer.byteLength(json)).fill(32));
+        controller.close();
+      },
+    }),
+    { headers: { "content-type": "application/json", "content-length": "1" } },
+  );
+}
+
+/** A JSON response whose body waits. `reading` resolves only once the reader is waiting on it. */
+export function stalledJsonResponse() {
+  const reading = Promise.withResolvers<ReadableStreamDefaultController<Uint8Array>>();
+  const state = { cancelled: false };
+  const response = new Response(
+    // With no buffer, pull runs only once the read is waiting on the body.
+    new ReadableStream<Uint8Array>(
+      {
+        pull: (source) => reading.resolve(source as ReadableStreamDefaultController<Uint8Array>),
+        cancel() {
+          state.cancelled = true;
+        },
+      },
+      { highWaterMark: 0 },
+    ),
+    { headers: { "content-type": "application/json" } },
+  );
+  return { response, reading: reading.promise, state };
+}

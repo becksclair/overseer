@@ -329,6 +329,41 @@ test("startup reads use isolated DeepSeek children and one scoped WhatsApp read 
   }
 });
 
+type LocalCallFixture = Awaited<ReturnType<typeof localCallFixture>>;
+
+/** Gives each provider call its own id, so a recovered call can be told from the one it replaced. */
+function numberProviderSessions(gateway: LocalCallFixture["gateway"]): void {
+  const baseCreateCall = gateway.createCall.bind(gateway);
+  let providerSeq = 0;
+  gateway.createCall = async (input) => {
+    const created = await baseCreateCall(input);
+    return { ...created, providerSessionId: `rtc_voice_${++providerSeq}` };
+  };
+}
+
+/** Starts an Android call and waits until its unread lookup has been handed to a worker. */
+async function startAndroidUnreadLookup({ runtime, manager, operator }: LocalCallFixture) {
+  const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+  const voiceCallId = crypto.randomUUID();
+  inbox.socket.send(
+    JSON.stringify({
+      type: "start",
+      sessionId: "voice-1",
+      provider: "openai",
+      owner: "android",
+      voiceCallId,
+    }),
+  );
+  const { connectionEpoch } = await inbox.type("session");
+  const { call } = androidCallTransport(runtime);
+  expect((await call("POST", connectionEpoch, voiceCallId)).ok).toBeTrue();
+  await until(() =>
+    [...manager.operators.values()].some((item) => item !== operator && item.actions.length === 1),
+  );
+  const worker = [...manager.operators.values()].find((item) => item !== operator)!;
+  return { inbox, connectionEpoch, voiceCallId, call, worker };
+}
+
 describe("local context at call startup", () => {
   test("iPad shares local time and late weather with Live and Brain without Android actions", async () => {
     const fixture = await localCallFixture(
@@ -1353,13 +1388,8 @@ describe("local context at call startup", () => {
       startupReads: true,
       fetchLocalWeather: async () => undefined,
     });
-    const { runtime, gateway, manager, operator } = fixture;
-    const baseCreateCall = gateway.createCall.bind(gateway);
-    let providerSeq = 0;
-    gateway.createCall = async (input) => {
-      const created = await baseCreateCall(input);
-      return { ...created, providerSessionId: `rtc_voice_${++providerSeq}` };
-    };
+    const { runtime, gateway, operator } = fixture;
+    numberProviderSessions(gateway);
     const spoken = new Set<AmbientDelivery>();
     const original = AmbientDelivery.prototype.firstSpeech;
     const speech = spyOn(AmbientDelivery.prototype, "firstSpeech").mockImplementation(function (
@@ -1369,26 +1399,8 @@ describe("local context at call startup", () => {
       original.call(this);
     });
     try {
-      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
-      const voiceCallId = crypto.randomUUID();
-      inbox.socket.send(
-        JSON.stringify({
-          type: "start",
-          sessionId: "voice-1",
-          provider: "openai",
-          owner: "android",
-          voiceCallId,
-        }),
-      );
-      const { connectionEpoch } = await inbox.type("session");
-      const { call } = androidCallTransport(runtime);
-      expect((await call("POST", connectionEpoch, voiceCallId)).ok).toBeTrue();
-      await until(() =>
-        [...manager.operators.values()].some(
-          (item) => item !== operator && item.actions.length === 1,
-        ),
-      );
-      const worker = [...manager.operators.values()].find((item) => item !== operator)!;
+      const { inbox, connectionEpoch, voiceCallId, call, worker } =
+        await startAndroidUnreadLookup(fixture);
       operatorReply(worker, "unread-1", "Mom (1 unread, 14:55): call me later (WhatsApp)");
       operatorFinish(worker, "unread-1-done");
       await until(() => gateway.backgrounds.length === 1);
@@ -1435,34 +1447,11 @@ describe("local context at call startup", () => {
       startupReads: true,
       fetchLocalWeather: async () => undefined,
     });
-    const { runtime, gateway, manager, operator } = fixture;
-    const baseCreateCall = gateway.createCall.bind(gateway);
-    let providerSeq = 0;
-    gateway.createCall = async (input) => {
-      const created = await baseCreateCall(input);
-      return { ...created, providerSessionId: `rtc_voice_${++providerSeq}` };
-    };
+    const { runtime, gateway } = fixture;
+    numberProviderSessions(gateway);
     try {
-      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
-      const voiceCallId = crypto.randomUUID();
-      inbox.socket.send(
-        JSON.stringify({
-          type: "start",
-          sessionId: "voice-1",
-          provider: "openai",
-          owner: "android",
-          voiceCallId,
-        }),
-      );
-      const { connectionEpoch } = await inbox.type("session");
-      const { call } = androidCallTransport(runtime);
-      expect((await call("POST", connectionEpoch, voiceCallId)).ok).toBeTrue();
-      await until(() =>
-        [...manager.operators.values()].some(
-          (item) => item !== operator && item.actions.length === 1,
-        ),
-      );
-      const worker = [...manager.operators.values()].find((item) => item !== operator)!;
+      const { inbox, connectionEpoch, voiceCallId, call, worker } =
+        await startAndroidUnreadLookup(fixture);
 
       // Media recovery closes rtc_voice_1 before the unread lookup completes.
       const endRes = await openAiCall(runtime, "DELETE", {
@@ -1490,35 +1479,12 @@ describe("local context at call startup", () => {
       startupReads: true,
       fetchLocalWeather: async () => undefined,
     });
-    const { runtime, gateway, manager, operator } = fixture;
-    const baseCreateCall = gateway.createCall.bind(gateway);
-    let providerSeq = 0;
-    gateway.createCall = async (input) => {
-      const created = await baseCreateCall(input);
-      return { ...created, providerSessionId: `rtc_voice_${++providerSeq}` };
-    };
+    const { runtime, gateway } = fixture;
+    numberProviderSessions(gateway);
     const releaseAbort = Promise.withResolvers<void>();
     try {
-      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
-      const voiceCallId = crypto.randomUUID();
-      inbox.socket.send(
-        JSON.stringify({
-          type: "start",
-          sessionId: "voice-1",
-          provider: "openai",
-          owner: "android",
-          voiceCallId,
-        }),
-      );
-      const { connectionEpoch } = await inbox.type("session");
-      const { call } = androidCallTransport(runtime);
-      expect((await call("POST", connectionEpoch, voiceCallId)).ok).toBeTrue();
-      await until(() =>
-        [...manager.operators.values()].some(
-          (item) => item !== operator && item.actions.length === 1,
-        ),
-      );
-      const worker = [...manager.operators.values()].find((item) => item !== operator)!;
+      const { inbox, connectionEpoch, voiceCallId, call, worker } =
+        await startAndroidUnreadLookup(fixture);
       const baseDispatch = worker.dispatch.bind(worker);
       let heldAbort = false;
       worker.dispatch = async (action) => {

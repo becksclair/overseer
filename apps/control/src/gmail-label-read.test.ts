@@ -1,16 +1,12 @@
 import { expect, test } from "bun:test";
 import { gmailLabelRead, gmailLabelReadToolName as name } from "./gmail-label-read.ts";
-import { atDeadline } from "./test-support.ts";
+import {
+  atDeadline,
+  FIXED_READ_SCOPE as scope,
+  paddedJsonResponse,
+  stalledJsonResponse,
+} from "./test-support.ts";
 
-const scope = {
-  sessionId: "voice",
-  taskId: "task",
-  dispatchId: "dispatch",
-  threadGeneration: 1,
-  contextEpoch: 1,
-  connectionEpoch: 1,
-  ownerId: "desktop",
-};
 const selection = { labelId: "Label_7-a", revision: 1 };
 const label = {
   id: selection.labelId,
@@ -179,17 +175,7 @@ test("the reply must be the exact user label with both counts", async () => {
 
 test("sanitizes errors and bounds the decoded response across chunks", async () => {
   const json = JSON.stringify(label);
-  const body = (bytes: number) =>
-    new Response(
-      new ReadableStream({
-        start(controller) {
-          controller.enqueue(new TextEncoder().encode(json));
-          controller.enqueue(new Uint8Array(bytes - Buffer.byteLength(json)).fill(32));
-          controller.close();
-        },
-      }),
-      { headers: { "content-type": "application/json", "content-length": "1" } },
-    );
+  const body = (bytes: number) => paddedJsonResponse(json, bytes);
   expect(await fixture(() => body(4096)).invoke()).toEqual(projected);
   for (const reply of [
     () => body(4097),
@@ -207,24 +193,10 @@ test("sanitizes errors and bounds the decoded response across chunks", async () 
 test("discard a response after revocation or reselection and cancel a stalled body on abort", async () => {
   for (const cause of ["abort", "revocation", "reselection"]) {
     const controller = new AbortController();
-    const stream = Promise.withResolvers<ReadableStreamDefaultController<Uint8Array>>();
-    let cancelled = false;
-    const f = fixture(
-      () =>
-        new Response(
-          new ReadableStream({
-            pull(source) {
-              stream.resolve(source);
-            },
-            cancel() {
-              cancelled = true;
-            },
-          }),
-          { headers: { "content-type": "application/json" } },
-        ),
-    );
+    const stalled = stalledJsonResponse();
+    const f = fixture(() => stalled.response);
     const pending = f.invoke(controller.signal);
-    const source = await stream.promise;
+    const source = await stalled.reading;
     if (cause === "abort") controller.abort();
     else {
       if (cause === "reselection") f.live.selection.revision++;
@@ -233,7 +205,7 @@ test("discard a response after revocation or reselection and cancel a stalled bo
       source.close();
     }
     expect(await pending).toEqual({ kind: "denied", reason: "Gmail read is no longer authorized" });
-    if (cause === "abort") expect(cancelled).toBe(true);
+    if (cause === "abort") expect(stalled.state.cancelled).toBe(true);
   }
 });
 
@@ -243,35 +215,19 @@ test("the deadline applies to a stalled token as well as a stalled body", async 
     tokenSignal.resolve(signal);
     return new Promise(() => {});
   });
-  const reading = Promise.withResolvers<void>();
-  let cancelled = false;
-  const body = fixture(
-    () =>
-      new Response(
-        // With no buffer, pull runs only once the read is waiting on the body.
-        new ReadableStream(
-          {
-            pull: () => reading.resolve(),
-            cancel() {
-              cancelled = true;
-            },
-          },
-          { highWaterMark: 0 },
-        ),
-        { headers: { "content-type": "application/json" } },
-      ),
-  );
+  const stalled = stalledJsonResponse();
+  const body = fixture(() => stalled.response);
   expect(
     await atDeadline(
       5_000,
       () => Promise.all([token.invoke(), body.invoke()]),
       async () => {
-        await reading.promise;
+        await stalled.reading;
         return [await tokenSignal.promise, body.requests[0]![1].signal!];
       },
     ),
   ).toEqual([unavailable, unavailable]);
   expect(token.requests).toEqual([]);
   expect(body.requests).toHaveLength(1);
-  expect(cancelled).toBe(true);
+  expect(stalled.state.cancelled).toBe(true);
 });

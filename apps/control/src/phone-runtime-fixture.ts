@@ -15,7 +15,7 @@ import type {
 import type { TrustTier } from "@overseer/protocol";
 import { BRAIN_PROJECT_ID } from "./operator-drivers.ts";
 import { z } from "zod";
-import { createOperatorRuntime } from "./runtime.ts";
+import { createOperatorRuntime, type OperatorRuntimeOptions } from "./runtime.ts";
 import { Ledger } from "./ledger.ts";
 import { until } from "@overseer/test-support";
 
@@ -134,9 +134,102 @@ export class ControlSocket {
     this.#socket.send(JSON.stringify(message));
   }
 
+  async start(
+    sessionId: string,
+    extra?: {
+      sessionChannel?: "standard" | "phone_call";
+      callerNumber?: string | null;
+      callDirection?: "inbound" | "outbound";
+    },
+  ): Promise<number> {
+    this.send({ type: "start", sessionId, provider: "openai", owner: "desktop", ...extra });
+    await until(
+      () => this.messages.some((message) => message.type === "session"),
+      `session start ${sessionId}`,
+    );
+    const session = this.messages.find((message) => message.type === "session");
+    if (typeof session?.connectionEpoch !== "number")
+      throw new Error(`Missing connection epoch for ${sessionId}`);
+    return session.connectionEpoch;
+  }
+
   close(): void {
     this.#socket.close();
   }
+}
+
+type Realtime = NonNullable<OperatorRuntimeOptions["openAiRealtime"]>;
+
+/** Only what every phone suite needs: a suite that wants an optional hook adds it in a subclass. */
+export class FakePhoneRealtime implements Realtime {
+  readonly created: Array<Parameters<Realtime["createCall"]>[0]> = [];
+  readonly outputs: Array<Parameters<Realtime["sendFunctionOutput"]>[0]> = [];
+  readonly delivered: Array<Parameters<NonNullable<Realtime["deliverVisualAnswer"]>>[0]> = [];
+  readonly backgrounds: Array<Parameters<NonNullable<Realtime["addBackground"]>>[0]> = [];
+
+  readonly active = new Set<string>();
+  analysisModeCalls = 0;
+
+  setAnalysisMode(): boolean {
+    this.analysisModeCalls += 1;
+    return true;
+  }
+
+  async createCall(input: Parameters<Realtime["createCall"]>[0]) {
+    this.created.push(input);
+    this.active.add(input.voiceSessionId);
+    return { answerSdp: "v=0\r\nanswer", providerSessionId: `rtc_${input.voiceSessionId}` };
+  }
+
+  async waitUntilConnected(_input: Parameters<Realtime["waitUntilConnected"]>[0]): Promise<void> {}
+
+  isCallActive(input: Parameters<NonNullable<Realtime["isCallActive"]>>[0]): boolean {
+    return (
+      this.active.has(input.voiceSessionId) &&
+      input.providerSessionId === `rtc_${input.voiceSessionId}`
+    );
+  }
+
+  async sendFunctionOutput(input: Parameters<Realtime["sendFunctionOutput"]>[0]): Promise<void> {
+    this.outputs.push(input);
+  }
+
+  closeCall(voiceSessionId: string): void {
+    this.active.delete(voiceSessionId);
+  }
+
+  closeAll(): void {
+    this.active.clear();
+  }
+
+  deliverVisualAnswer(input: Parameters<NonNullable<Realtime["deliverVisualAnswer"]>>[0]): boolean {
+    this.delivered.push(input);
+    return true;
+  }
+
+  addBackground(input: Parameters<NonNullable<Realtime["addBackground"]>>[0]): void {
+    this.backgrounds.push(input);
+  }
+}
+
+export async function openCall(
+  runtime: Awaited<ReturnType<typeof createOperatorRuntime>>,
+  sessionId: string,
+  connectionEpoch: number,
+  extra?: {
+    sessionChannel?: "standard" | "phone_call";
+    callerNumber?: string | null;
+    callDirection?: "inbound" | "outbound";
+    outboundBrief?: string;
+  },
+): Promise<void> {
+  const response = await fetch(`http://127.0.0.1:${runtime.port!}/v1/openai/calls`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ sessionId, connectionEpoch, sdp: "v=0\r\n", ...extra }),
+  });
+  if (!response.ok)
+    throw new Error(`OpenAI call failed (${response.status}): ${await response.text()}`);
 }
 
 export function toolDefinition(name: string) {

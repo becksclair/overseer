@@ -39,6 +39,9 @@ import {
   toolDefinition,
   putPhoneLineSettings,
   settledTurn,
+  ControlSocket,
+  FakePhoneRealtime,
+  openCall,
 } from "./phone-runtime-fixture.ts";
 import { OPERATOR_MODEL } from "./runtime-fixture.ts";
 import { until } from "@overseer/test-support";
@@ -152,113 +155,10 @@ function taskCommand(
   } as const;
 }
 
-class ControlSocket {
-  readonly messages: Array<Record<string, unknown>> = [];
-  readonly #socket: WebSocket;
-
-  private constructor(socket: WebSocket) {
-    this.#socket = socket;
-    socket.addEventListener("message", (event) => {
-      this.messages.push(JSON.parse(String(event.data)) as Record<string, unknown>);
-    });
-  }
-
-  static async open(url: string): Promise<ControlSocket> {
-    const socket = new WebSocket(url);
-    await new Promise<void>((resolve, reject) => {
-      socket.addEventListener("open", () => resolve(), { once: true });
-      socket.addEventListener("error", () => reject(new Error("control socket error")), {
-        once: true,
-      });
-    });
-    return new ControlSocket(socket);
-  }
-
-  send(message: unknown): void {
-    this.#socket.send(JSON.stringify(message));
-  }
-
-  async start(
-    sessionId: string,
-    extra?: {
-      sessionChannel?: "standard" | "phone_call";
-      callerNumber?: string | null;
-      callDirection?: "inbound" | "outbound";
-    },
-  ): Promise<number> {
-    this.send({ type: "start", sessionId, provider: "openai", owner: "desktop", ...extra });
-    await until(
-      () => this.messages.some((message) => message.type === "session"),
-      `session start ${sessionId}`,
-    );
-    const session = this.messages.find((message) => message.type === "session");
-    if (typeof session?.connectionEpoch !== "number")
-      throw new Error(`Missing connection epoch for ${sessionId}`);
-    return session.connectionEpoch;
-  }
-
-  close(): void {
-    this.#socket.close();
-  }
-}
-
-type Realtime = NonNullable<OperatorRuntimeOptions["openAiRealtime"]>;
-
-class FakeRealtime implements Realtime {
-  readonly created: Array<Parameters<Realtime["createCall"]>[0]> = [];
-  readonly outputs: Array<Parameters<Realtime["sendFunctionOutput"]>[0]> = [];
-  readonly delivered: Array<Parameters<NonNullable<Realtime["deliverVisualAnswer"]>>[0]> = [];
-  readonly backgrounds: Array<Parameters<NonNullable<Realtime["addBackground"]>>[0]> = [];
-
-  readonly active = new Set<string>();
-  analysisModeCalls = 0;
-
-  setAnalysisMode(): boolean {
-    this.analysisModeCalls += 1;
-    return true;
-  }
-
-  async createCall(input: Parameters<Realtime["createCall"]>[0]) {
-    this.created.push(input);
-    this.active.add(input.voiceSessionId);
-    return { answerSdp: "v=0\r\nanswer", providerSessionId: `rtc_${input.voiceSessionId}` };
-  }
-
-  async waitUntilConnected(_input: Parameters<Realtime["waitUntilConnected"]>[0]): Promise<void> {}
-
-  isCallActive(input: Parameters<NonNullable<Realtime["isCallActive"]>>[0]): boolean {
-    return (
-      this.active.has(input.voiceSessionId) &&
-      input.providerSessionId === `rtc_${input.voiceSessionId}`
-    );
-  }
-
-  async sendFunctionOutput(input: Parameters<Realtime["sendFunctionOutput"]>[0]): Promise<void> {
-    this.outputs.push(input);
-  }
-
-  closeCall(voiceSessionId: string): void {
-    this.active.delete(voiceSessionId);
-  }
-
-  closeAll(): void {
-    this.active.clear();
-  }
-
-  deliverVisualAnswer(input: Parameters<NonNullable<Realtime["deliverVisualAnswer"]>>[0]): boolean {
-    this.delivered.push(input);
-    return true;
-  }
-
-  addBackground(input: Parameters<NonNullable<Realtime["addBackground"]>>[0]): void {
-    this.backgrounds.push(input);
-  }
-}
-
 async function createRuntimeFixture(options: Partial<OperatorRuntimeOptions> = {}) {
   const ledger = new Ledger(":memory:");
   const operators = new RecordingOperatorManager();
-  const realtime = new FakeRealtime();
+  const realtime = new FakePhoneRealtime();
   const counters = { ephemeralCreations: 0, visionInspections: 0 };
   const cameraAsks: Array<{ sessionId: string; question: string }> = [];
   const analysisBrain: AnalysisBrainFactory = {
@@ -326,25 +226,6 @@ async function createRuntimeFixture(options: Partial<OperatorRuntimeOptions> = {
       ledger.close();
     },
   };
-}
-
-async function openCall(
-  runtime: Awaited<ReturnType<typeof createOperatorRuntime>>,
-  sessionId: string,
-  connectionEpoch: number,
-  extra?: {
-    sessionChannel?: "standard" | "phone_call";
-    callerNumber?: string | null;
-    callDirection?: "inbound" | "outbound";
-  },
-): Promise<void> {
-  const response = await fetch(`http://127.0.0.1:${runtime.port!}/v1/openai/calls`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ sessionId, connectionEpoch, sdp: "v=0\r\n", ...extra }),
-  });
-  if (!response.ok)
-    throw new Error(`OpenAI call failed (${response.status}): ${await response.text()}`);
 }
 
 async function openExternalSession(
