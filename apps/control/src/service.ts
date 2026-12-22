@@ -578,6 +578,7 @@ export type ControlServiceOptions = {
   /** Holds live camera frames in memory. Left out, the camera cannot be switched on. */
   camera?: Pick<CameraSessions, "frame" | "isOn" | "stop" | "closeConnection" | "closeAll"> & {
     isActiveCamera?: CameraSessions["isActiveCamera"];
+    revokeLocation?: CameraSessions["revokeLocation"];
     noteIdentityHint?: CameraSessions["noteIdentityHint"];
     inspectLiveVideo?: CameraSessions["inspectLiveVideo"];
     getVideoSenderState?: CameraSessions["getVideoSenderState"];
@@ -681,6 +682,7 @@ export type ControlServiceOptions = {
   onVoiceCallToolEvent?: (event: VoiceCallToolEvent) => void;
   onCallCalendar?: (sessionId: string, connectionEpoch: number, snapshot: DeviceCalendar) => void;
   /** Receives validated mid-call motion state reports (or null to clear) from the device. */
+  onCallLocation?: (sessionId: string, connectionEpoch: number, enabled: boolean) => void;
   onCallMotion?: (sessionId: string, connectionEpoch: number, motion: CallMotion | null) => void;
   /** Dual-auth 1Password secret plane (`@1password/sdk@0.6.0`). */
   onePassword?: OnePasswordSecretPlane;
@@ -2512,7 +2514,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         return json({ delivered }, 200);
       }
       const cameraMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/camera$/);
-      if (cameraMatch && (request.method === "POST" || request.method === "DELETE")) {
+      if (cameraMatch && ["POST", "DELETE", "PATCH"].includes(request.method)) {
         if (authenticated.kind !== "admin" && authenticated.kind !== "device")
           return errorResponse("forbidden", "Authorized camera connection required", 403);
         const { camera } = options;
@@ -2552,6 +2554,16 @@ export function createControlService(options: ControlServiceOptions = {}) {
             delete existingVideo.latestFrame;
             if (existingVideo.activeSource === "camera") existingVideo.activeSource = "none";
           }
+          return new Response(null, { status: 204 });
+        }
+
+        const locationGeneration = Number(request.headers.get("x-location-generation") ?? 0);
+        if (!Number.isSafeInteger(locationGeneration) || locationGeneration < 0)
+          return errorResponse("invalid_request", "Invalid location generation", 400);
+        if (request.method === "PATCH") {
+          if (!locationGeneration || authenticated.kind !== "device" || !camera.revokeLocation)
+            return refused();
+          camera.revokeLocation(sessionId, cameraId, epoch, locationGeneration);
           return new Response(null, { status: 204 });
         }
 
@@ -2599,6 +2611,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const moveId = Number(request.headers.get("x-camera-move") ?? NaN);
         const share = expectedOwner === "desktop" ? request.headers.get("x-camera-share") : null;
         const taken = camera.frame({
+          locationGeneration,
           ...(share && /^[a-f0-9-]{36}$/i.test(share) && Number.isSafeInteger(moveId) && moveId >= 0
             ? { nativeShare: share }
             : {}),
@@ -5586,7 +5599,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             }
             return;
           }
-          if (value?.type === "call.motion") {
+          if (value?.type === "call.motion" || value?.type === "call.location") {
             if (
               data.principal.kind !== "device" ||
               !data.callLocality ||
@@ -5596,6 +5609,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
               value.connectionEpoch !== data.epoch
             )
               return;
+            if (value.type === "call.location") {
+              if (typeof value.enabled === "boolean")
+                options.onCallLocation?.(data.sessionId, data.epoch, value.enabled);
+              return;
+            }
             if (value.motion === null) {
               options.onCallMotion?.(data.sessionId, data.epoch, null);
               return;

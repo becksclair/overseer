@@ -897,6 +897,16 @@ public class SecureCredentialPlugin extends Plugin {
             .put("motion", motion != null ? motion : JSONObject.NULL).toString());
     }
 
+    static void locationChanged(boolean enabled) {
+        SecureCredentialPlugin plugin = current;
+        if (plugin == null) return;
+        synchronized (plugin) {
+            ControlResume target = plugin.resume;
+            if (plugin.controlSocket != null && target != null && target.ready)
+                plugin.controlSocket.send(CallLocality.sharingFrame(target.sessionId, target.epoch, enabled).toString());
+        }
+    }
+
     static void motionChanged(JSONObject motion) {
         SecureCredentialPlugin plugin = current;
         if (plugin == null) return;
@@ -2149,6 +2159,9 @@ public class SecureCredentialPlugin extends Plugin {
                                     if (target.ready) {
                                         cancelHandshakeDeadline();
                                         WearPhoneService.selected(getContext(), target.sessionId);
+                                        if (target.voiceCallId != null)
+                                            socket.send(CallLocality.sharingFrame(target.sessionId, target.epoch,
+                                                CallLocality.enabled(getContext())).toString());
                                         sendCallMotion(socket, target, CallMotion.currentSnapshot(getContext()));
                                         sendCallCalendar(socket, generation, target);
                                     }

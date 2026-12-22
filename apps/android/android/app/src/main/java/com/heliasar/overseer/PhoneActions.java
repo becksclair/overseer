@@ -52,9 +52,9 @@ final class PhoneActions {
         this.locality = new CallLocality(activity, main);
     }
 
-    private SharedPreferences preferences() { return activity.getSharedPreferences("phone-location", 0); }
+    private SharedPreferences preferences() { return CallLocality.preferences(activity); }
 
-    private boolean contextEnabled() { return preferences().getBoolean("during-calls", true); }
+    private boolean contextEnabled() { return CallLocality.enabled(activity); }
 
     JSObject locationPreferences() {
         return new JSObject().put("enabled", contextEnabled()).put("permission",
@@ -62,8 +62,14 @@ final class PhoneActions {
     }
 
     JSObject enableCallLocation(boolean enabled) {
-        preferences().edit().putBoolean("during-calls", enabled).apply();
-        if (!enabled) locality.clear();
+        CallLocality.setEnabled(activity, enabled);
+        SecureCredentialPlugin.locationChanged(enabled);
+        WearPhoneService.locationChanged(enabled);
+        AssistantVoice.locationChanged(enabled);
+        if (!enabled) {
+            locality.clear();
+            if (location != null && location.inCall) location.end(unavailable("Call location is off."));
+        }
         return locationPreferences();
     }
 
@@ -118,13 +124,18 @@ final class PhoneActions {
             return;
         }
         String key = sessionId + ":" + action.id();
+        boolean locationAction = "location".equals(action.kind());
+        if (locationAction && voiceCallId != null && !contextEnabled()) {
+            reply.accept(unavailable("Call location is off."));
+            return;
+        }
         JSObject previous = completed.get(key);
         if (previous != null) {
             reply.accept(previous);
             return;
         }
         Consumer<JSObject> finish = result -> {
-            completed.put(key, result);
+            if (!locationAction) completed.put(key, result);
             if (completed.size() > 128) completed.remove(completed.keySet().iterator().next());
             if (current.getAsBoolean()) reply.accept(result);
         };
@@ -175,7 +186,7 @@ final class PhoneActions {
             finish.accept(unavailable("Bring Overseer to the foreground to get your location."));
             return;
         }
-        location = new LocationRequest(key, current, finish);
+        location = new LocationRequest(key, voiceCallId != null, current, finish);
         if (hasLocationPermission()) {
             location.find();
         } else {
@@ -320,6 +331,7 @@ final class PhoneActions {
     void permissionResult() {
         permissionDialog = false;
         permissionReturned = true;
+        CallLocality.notifyChanged();
         resumeLocationIfReady();
         resumeMotionIfReady();
     }
@@ -383,6 +395,7 @@ final class PhoneActions {
 
     private final class LocationRequest {
         final String id;
+        final boolean inCall;
         final BooleanSupplier current;
         final Consumer<JSObject> finish;
         final long deadline = SystemClock.elapsedRealtime() + 30_000;
@@ -394,8 +407,9 @@ final class PhoneActions {
             if (value.hasAccuracy()) result.put("accuracyMeters", (double) value.getAccuracy());
             end(result);
         });
-        LocationRequest(String id, BooleanSupplier current, Consumer<JSObject> finish) {
+        LocationRequest(String id, boolean inCall, BooleanSupplier current, Consumer<JSObject> finish) {
             this.id = id;
+            this.inCall = inCall;
             this.current = current;
             this.finish = finish;
         }

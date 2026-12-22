@@ -195,6 +195,7 @@ import Foundation
       event["sessionId"] as? String == sessionId, event["connectionEpoch"] as? Int == epoch
     {
       ready = true
+      sendLocationSharing()
       established = true
       if calendarRequested {
         calendarRequested = false
@@ -205,6 +206,17 @@ import Foundation
     }
     plugin?.notifyListeners("controlMessage", data: ["message": text])
     if refused { throw DeviceError("Session refused") }
+  }
+
+  func sendLocationSharing() {
+    guard ready, callId != nil, provider == "openai", let socket else { return }
+    let frame: [String: Any] = [
+      "type": "call.location", "sessionId": sessionId, "connectionEpoch": epoch,
+      "enabled": CallLocality.sharingEnabled,
+    ]
+    if let data = try? JSONSerialization.data(withJSONObject: frame) {
+      socket.send(.string(String(decoding: data, as: UTF8.self))) { _ in }
+    }
   }
 
   private func sendCalendar() {

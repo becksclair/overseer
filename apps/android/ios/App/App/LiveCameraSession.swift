@@ -59,6 +59,7 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
   }
 
   private struct PendingUpload {
+    let locationGeneration: Int
     let atMs: Int64
     let payload: FramePayload
     let luma: CameraFrameFilter<FramePayload>.LumaPlane
@@ -98,7 +99,7 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
   }()
   private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
   private let videoOutput = AVCaptureVideoDataOutput()
-  private let frameFilter = CameraFrameFilter<FramePayload>()
+  private var frameFilter = CameraFrameFilter<FramePayload>()
   private let geospatialPolicy = GeospatialPoseMath.BurstPolicy()
   private var activeForwarder: SampleForwarder?
 
@@ -122,6 +123,8 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
   private var desiredFacingDuringBurst: String?
   private var pendingSwitchCompletions: [@MainActor (Result<String, Error>) -> Void] = []
   private var activeBurst: GeospatialBurstLocalizer?
+  private var locationGeneration = 0
+  private var locationUpload: Task<(Data, URLResponse), Error>?
   private var identityTasks: [IdentityEndpoint: Task<IdentityResponse?, Never>] = [:]
 
   // CoreMotion + CoreLocation state protected by `sensorLock`.
@@ -375,7 +378,7 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
     let tracePath = traceRecorder?.closeAndGetPath()
     if notifyServer {
       Task.detached(priority: .utility) { [device, sessionId, connectionEpoch, cameraId] in
-        await Self.sendDeleteToServer(
+        await Self.sendCameraControl(
           device: device,
           sessionId: sessionId,
           connectionEpoch: connectionEpoch,
@@ -464,7 +467,7 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
     // 3. Drain any already-queued samples from the previous lens and reset the filter cleanly
     //    before attaching the new per-bind forwarder. (sampleQueue never syncs to sessionQueue.)
     sampleQueue.sync {
-      self.frameFilter.reset()
+      self.stateLock.withLock { self.frameFilter.reset() }
     }
 
     guard !isClosed() else { return }
@@ -575,13 +578,10 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
   private func startSensorsAndObservers() {
     DispatchQueue.main.async { [weak self] in
       guard let self, !self.isClosed() else { return }
-      let locationStatus = CLLocationManager().authorizationStatus
-      let locationAuthorized = locationStatus == .authorizedWhenInUse || locationStatus == .authorizedAlways
-
-      self.startCoreMotion(allowTrueNorth: locationAuthorized)
-      if locationAuthorized {
-        self.startForegroundLocation()
-      }
+      NotificationCenter.default.addObserver(self, selector: #selector(self.refreshCallLocation),
+        name: CallLocality.changed, object: nil)
+      self.refreshCallLocation()
+      if self.locationManager == nil { self.startCoreMotion(allowTrueNorth: false) }
 
       UIDevice.current.beginGeneratingDeviceOrientationNotifications()
       self.didBeginDeviceOrientation = true
@@ -726,6 +726,42 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
     }
   }
 
+  @MainActor @objc private func refreshCallLocation() {
+    guard !isClosed() else { return }
+    let allowed = CallLocality.sharingEnabled
+      && Self.isLocationAuthorized(CLLocationManager().authorizationStatus)
+    guard allowed != (locationManager != nil) else { return }
+
+    motionManager.stopDeviceMotionUpdates()
+    startCoreMotion(allowTrueNorth: allowed)
+    if allowed {
+      startForegroundLocation()
+      return
+    }
+
+    locationManager?.stopUpdatingLocation()
+    locationManager?.delegate = nil
+    locationManager = nil
+    sensorLock.withLock {
+      lastLocation = nil
+      hasFullLocationAccuracy = false
+    }
+    let generation = stateLock.withLock {
+      locationGeneration += 1
+      frameFilter = CameraFrameFilter<FramePayload>()
+      activeBurst?.cancel()
+      activeBurst = nil
+      geospatialPolicy.clearLock()
+      locationUpload?.cancel()
+      pendingUpload = nil
+      return locationGeneration
+    }
+    Task.detached { [device, sessionId, connectionEpoch, cameraId] in
+      await Self.sendCameraControl(device: device, sessionId: sessionId,
+        connectionEpoch: connectionEpoch, cameraId: cameraId, revokedGeneration: generation)
+    }
+  }
+
   @MainActor
   private func startForegroundLocation() {
     let manager = CLLocationManager()
@@ -734,9 +770,10 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
     manager.distanceFilter = 1.0
     let authorized = Self.isLocationAuthorized(manager.authorizationStatus)
     let fullAccuracy = authorized && manager.accuracyAuthorization == .fullAccuracy
+    let allowCachedFix = stateLock.withLock { locationGeneration == 0 }
     sensorLock.lock()
     hasFullLocationAccuracy = fullAccuracy
-    if authorized,
+    if authorized, allowCachedFix,
       let cached = manager.location,
       cached.horizontalAccuracy >= 0,
       abs(cached.timestamp.timeIntervalSinceNow) <= Self.maxCachedLocationAgeSec
@@ -762,6 +799,7 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
     sensorLock.unlock()
 
     let teardown = {
+      NotificationCenter.default.removeObserver(self)
       self.previewAngleObservation?.invalidate()
       self.captureAngleObservation?.invalidate()
       self.previewAngleObservation = nil
@@ -796,7 +834,7 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
   }
 
   func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-    guard !isClosed() else { return }
+    guard manager === locationManager, !isClosed() else { return }
     let authorized = Self.isLocationAuthorized(manager.authorizationStatus)
     let full = authorized && manager.accuracyAuthorization == .fullAccuracy
     sensorLock.lock()
@@ -810,7 +848,7 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
   }
 
   func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
-    guard !isClosed() else { return }
+    guard manager === locationManager, !isClosed() else { return }
     let authorized = Self.isLocationAuthorized(manager.authorizationStatus)
     let full = authorized && manager.accuracyAuthorization == .fullAccuracy
     sensorLock.lock()
@@ -841,7 +879,7 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
     )?.headingDeg
   }
 
-  private func maybeStartGeospatialBurst(nowMs: Int64) {
+  private func maybeStartGeospatialBurst(nowMs: Int64, generation: Int) {
     guard GeospatialBurstLocalizer.isConfigured else { return }
     let (loc, fullAccuracy) = sensorLock.withLock { (lastLocation, hasFullLocationAccuracy) }
     guard let loc, loc.horizontalAccuracy >= 0 else { return }
@@ -864,7 +902,8 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
       guard let self else { return }
       let burst = GeospatialBurstLocalizer()
       let shouldRun = self.stateLock.withLock { () -> Bool in
-        if self.closed || self.terminalCallbackSent || self.currentFacing != "environment"
+        if self.closed || self.terminalCallbackSent || generation != self.locationGeneration
+          || self.currentFacing != "environment"
           || self.cameraPausedForBurst
         {
           return false
@@ -897,21 +936,17 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
         gpsLonAtStart: gpsLon
       ) { [weak self] outcome in
         guard let self else { return }
-        let wasCurrent = self.stateLock.withLock { () -> Bool in
-          let matches = self.activeBurst === burst
-          if matches { self.activeBurst = nil }
-          return !self.closed && matches
-        }
-        if wasCurrent && !outcome.cancelled, let vpsLock = outcome.lock {
-          self.geospatialPolicy.recordBurstSucceeded(vpsLock)
-        } else if outcome.cancelled || !wasCurrent {
-          self.geospatialPolicy.recordBurstCancelled()
-        } else {
-          let finishMs = Int64(ProcessInfo.processInfo.systemUptime * 1000.0)
-          self.geospatialPolicy.recordBurstFailed(
-            permanent: outcome.permanentFailure,
-            nowMs: finishMs
-          )
+        self.stateLock.withLock {
+          let current = self.activeBurst === burst && !self.closed
+          if current { self.activeBurst = nil }
+          if !current || outcome.cancelled {
+            self.geospatialPolicy.recordBurstCancelled()
+          } else if let vpsLock = outcome.lock {
+            self.geospatialPolicy.recordBurstSucceeded(vpsLock)
+          } else {
+            let finishMs = Int64(ProcessInfo.processInfo.systemUptime * 1000.0)
+            self.geospatialPolicy.recordBurstFailed(permanent: outcome.permanentFailure, nowMs: finishMs)
+          }
         }
 
         self.sessionQueue.async { [weak self] in
@@ -1119,6 +1154,7 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
 
     if !runScene { return }
 
+    let (version, filter) = stateLock.withLock { (locationGeneration, frameFilter) }
     let pose = capturePoseSnapshot(
       facing: boundFacing,
       displayRotationDeg: dispRot,
@@ -1146,14 +1182,17 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
     }
 
     if let traceRecorder, let encoded = ensureEncoded() {
-      traceRecorder.record(
-        atMs: atMs,
-        jpeg: encoded.jpeg,
-        poseTrackJsonLine: CameraPoseMath.toPoseTrackJsonLine(atMs: atMs, pose: pose)
-      )
+      stateLock.withLock {
+        guard version == locationGeneration else { return }
+        traceRecorder.record(
+          atMs: atMs,
+          jpeg: encoded.jpeg,
+          poseTrackJsonLine: CameraPoseMath.toPoseTrackJsonLine(atMs: atMs, pose: pose)
+        )
+      }
     }
 
-    let kept = frameFilter.offer(
+    let kept = filter.offer(
       luma: luma,
       atMs: atMs,
       angularVelDegPerSec: pose.angularVelDegPerSec
@@ -1180,15 +1219,15 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
     }
 
     stateLock.lock()
-    if closed || terminalCallbackSent || generation != bindGeneration {
+    if closed || terminalCallbackSent || generation != bindGeneration || version != locationGeneration {
       stateLock.unlock()
       return
     }
     let upload: PendingUpload?
     if let kept {
-      upload = PendingUpload(atMs: kept.atMs, payload: kept.payload, luma: kept.luma)
+      upload = PendingUpload(locationGeneration: version, atMs: kept.atMs, payload: kept.payload, luma: kept.luma)
     } else if let keepalivePayload {
-      upload = PendingUpload(atMs: atMs, payload: keepalivePayload, luma: luma)
+      upload = PendingUpload(locationGeneration: version, atMs: atMs, payload: keepalivePayload, luma: luma)
     } else {
       upload = nil
     }
@@ -1206,7 +1245,7 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
       drainUploads()
     }
     if boundFacing == "environment" {
-      maybeStartGeospatialBurst(nowMs: nowMs)
+      maybeStartGeospatialBurst(nowMs: nowMs, generation: version)
     }
   }
 
@@ -1460,6 +1499,7 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
       request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
       request.setValue(String(connectionEpoch), forHTTPHeaderField: "X-Connection-Epoch")
       request.setValue(cameraId, forHTTPHeaderField: "X-Camera-Id")
+      request.setValue(String(item.locationGeneration), forHTTPHeaderField: "X-Location-Generation")
       request.setValue(String(item.atMs), forHTTPHeaderField: "X-Frame-At-Ms")
       request.setValue("\(item.payload.width)x\(item.payload.height)", forHTTPHeaderField: "X-Frame-Size")
       request.setValue("\(item.luma.width)x\(item.luma.height)", forHTTPHeaderField: "X-Luma-Size")
@@ -1471,7 +1511,15 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
       body.append(item.payload.jpeg)
       request.httpBody = body
 
-      let (_, response) = try await DeviceAPI.session.data(for: request)
+      let upload = stateLock.withLock { () -> Task<(Data, URLResponse), Error>? in
+        guard item.locationGeneration == locationGeneration, !closed else { return nil }
+        let task = Task { [request] in try await DeviceAPI.session.data(for: request) }
+        if item.payload.pose.location != nil { locationUpload = task }
+        return task
+      }
+      guard let upload else { return !isClosed() }
+      defer { stateLock.withLock { locationUpload = nil } }
+      let (_, response) = try await upload.value
       guard let http = response as? HTTPURLResponse else { return true }
       return handleUploadHttpStatus(http.statusCode)
     } catch {
@@ -1528,16 +1576,20 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
     }
   }
 
-  private static func sendDeleteToServer(
+  private static func sendCameraControl(
     device: Enrollment,
     sessionId: String,
     connectionEpoch: Int,
-    cameraId: String
+    cameraId: String,
+    revokedGeneration: Int? = nil
   ) async {
     do {
       let encodedSession = try DeviceAPI.component(sessionId)
       var request = try device.request("/v1/sessions/\(encodedSession)/camera")
-      request.httpMethod = "DELETE"
+      request.httpMethod = revokedGeneration == nil ? "DELETE" : "PATCH"
+      if let revokedGeneration {
+        request.setValue(String(revokedGeneration), forHTTPHeaderField: "X-Location-Generation")
+      }
       request.timeoutInterval = 5
       request.setValue(String(connectionEpoch), forHTTPHeaderField: "X-Connection-Epoch")
       request.setValue(cameraId, forHTTPHeaderField: "X-Camera-Id")

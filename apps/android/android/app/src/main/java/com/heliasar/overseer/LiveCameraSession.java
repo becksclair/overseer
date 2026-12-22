@@ -19,6 +19,7 @@ import android.hardware.display.DisplayManager;
 import android.location.Location;
 import android.location.LocationListener;
 import android.location.LocationManager;
+import android.location.LocationRequest;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
@@ -109,7 +110,8 @@ final class LiveCameraSession {
         long atMs,
         YuvSnapshot snapshot,
         CameraFrameFilter.LumaPlane luma,
-        CameraPoseMath.FramePoseSnapshot pose
+        CameraPoseMath.FramePoseSnapshot pose,
+        long locationVersion
     ) {}
 
     private final Activity activity;
@@ -198,9 +200,30 @@ final class LiveCameraSession {
         @Override public void onAccuracyChanged(Sensor sensor, int accuracy) {}
     };
 
-    private final LocationListener locationListener = location -> {
-        if (!closed.get() && location != null) lastLocation = location;
-    };
+    private LocationListener locationListener;
+    private final Runnable locationChanged = this::refreshCallLocation;
+    private volatile long locationGeneration;
+    private volatile okhttp3.Call locationUpload;
+
+    private void refreshCallLocation() {
+        if (closed.get()) return;
+        if (CallLocality.enabled(activity)) {
+            if (locationManager == null) startForegroundLocation();
+            return;
+        }
+        if (locationManager == null) return;
+        stopForegroundLocation();
+        cancelActiveBurst(true);
+        synchronized (frameFilter) {
+            locationGeneration++;
+            frameFilter.reset();
+            pendingUpload.set(null);
+        }
+        okhttp3.Call upload = locationUpload;
+        if (upload != null) upload.cancel();
+        long generation = locationGeneration;
+        java.util.concurrent.CompletableFuture.runAsync(() -> sendCameraControl(generation));
+    }
 
     LiveCameraSession(
         Activity activity,
@@ -327,7 +350,7 @@ final class LiveCameraSession {
         }
         String traceDir = traceRecorder != null ? traceRecorder.closeAndGetPath() : null;
         if (notifyServer) {
-            uploadExecutor.execute(this::sendDeleteToServer);
+            uploadExecutor.execute(() -> sendCameraControl(null));
         }
         analysisExecutor.shutdown();
         uploadExecutor.shutdown();
@@ -425,7 +448,8 @@ final class LiveCameraSession {
                 sensorManager.registerListener(sensorListener, gyro, SensorManager.SENSOR_DELAY_GAME);
             }
         }
-        startForegroundLocation();
+        CallLocality.observe(locationChanged);
+        refreshCallLocation();
     }
 
     @SuppressLint("MissingPermission")
@@ -445,9 +469,13 @@ final class LiveCameraSession {
         } else if (locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
             provider = LocationManager.NETWORK_PROVIDER;
         }
-        if (provider == null) return;
+        if (provider == null) { locationManager = null; return; }
         try {
-            Location cached = locationManager.getLastKnownLocation(provider);
+            long generation = locationGeneration;
+            locationListener = location -> {
+                if (!closed.get() && generation == locationGeneration && location != null) lastLocation = location;
+            };
+            Location cached = generation == 0 ? locationManager.getLastKnownLocation(provider) : null;
             if (cached != null) {
                 long cachedAgeMs = Math.max(
                     0L,
@@ -459,8 +487,18 @@ final class LiveCameraSession {
                     lastLocation = cached;
                 }
             }
-            locationManager.requestLocationUpdates(provider, 1_000L, 1.0f, locationListener, Looper.getMainLooper());
-        } catch (SecurityException | IllegalArgumentException ignored) {}
+            if (lastLocation == null && fine && Build.VERSION.SDK_INT >= 31) {
+                // A balanced fused subscription can wait indefinitely without a cached fix.
+                LocationRequest request = new LocationRequest.Builder(1_000L)
+                    .setMinUpdateDistanceMeters(1.0f)
+                    .setQuality(LocationRequest.QUALITY_HIGH_ACCURACY).build();
+                locationManager.requestLocationUpdates(provider, request, activity.getMainExecutor(), locationListener);
+            } else {
+                locationManager.requestLocationUpdates(provider, 1_000L, 1.0f, locationListener, Looper.getMainLooper());
+            }
+        } catch (SecurityException | IllegalArgumentException ignored) {
+            stopForegroundLocation();
+        }
     }
 
     private void stopSensorsAndLocation() {
@@ -472,12 +510,18 @@ final class LiveCameraSession {
             sensorManager.unregisterListener(sensorListener);
             sensorManager = null;
         }
-        if (locationManager != null) {
+        CallLocality.removeObserver(locationChanged);
+        stopForegroundLocation();
+    }
+
+    private void stopForegroundLocation() {
+        if (locationManager != null && locationListener != null) {
             try {
                 locationManager.removeUpdates(locationListener);
             } catch (SecurityException | IllegalArgumentException ignored) {}
-            locationManager = null;
         }
+        locationManager = null;
+        locationListener = null;
         lastLocation = null;
     }
 
@@ -511,6 +555,7 @@ final class LiveCameraSession {
 
             lastSampleElapsedMs = now;
 
+            long locationVersion = locationGeneration;
             CameraPoseMath.FramePoseSnapshot pose = capturePoseSnapshot(boundFacing);
             boolean keepaliveDue = lastUploadEnqueuedMs >= 0
                 && (now - lastUploadEnqueuedMs) >= KEEPALIVE_INTERVAL_MS;
@@ -550,13 +595,17 @@ final class LiveCameraSession {
             if (traceRecorder != null) {
                 preEncoded = encodeJpeg(new YuvSnapshot(nv21, width, height, rotation, pose, null));
                 if (preEncoded != null) {
-                    traceRecorder.record(atMs, preEncoded.bytes, CameraPoseMath.toPoseTrackJsonLine(atMs, pose));
+                    synchronized (frameFilter) {
+                        if (locationVersion != locationGeneration) return;
+                        traceRecorder.record(atMs, preEncoded.bytes, CameraPoseMath.toPoseTrackJsonLine(atMs, pose));
+                    }
                 }
             }
             YuvSnapshot snapshot = new YuvSnapshot(nv21, width, height, rotation, pose, preEncoded);
 
             CameraFrameFilter.Kept<YuvSnapshot> kept;
             synchronized (frameFilter) {
+                if (locationVersion != locationGeneration) return;
                 kept = frameFilter.offer(snapshot, luma, atMs, pose.angularVelDegPerSec());
             }
             if (closed.get() || generation != bindGeneration) return;
@@ -567,17 +616,20 @@ final class LiveCameraSession {
                     kept.atMs(),
                     kept.payload(),
                     kept.luma(),
-                    kept.payload().pose()
+                    kept.payload().pose(), locationVersion
                 );
             } else if (keepaliveDue) {
-                toUpload = new PendingUpload(atMs, snapshot, luma, pose);
+                toUpload = new PendingUpload(atMs, snapshot, luma, pose, locationVersion);
             }
             if (toUpload == null) return;
 
             lastUploadEnqueuedMs = now;
-            pendingUpload.set(toUpload);
+            synchronized (frameFilter) {
+                if (locationVersion != locationGeneration) return;
+                pendingUpload.set(toUpload);
+            }
             scheduleUploadDrain();
-            maybeTriggerGeospatialBurst(boundFacing, now);
+            maybeTriggerGeospatialBurst(boundFacing, now, locationVersion);
         } catch (RuntimeException ignored) {
             // Skip malformed camera buffer without killing the session.
         } finally {
@@ -585,7 +637,8 @@ final class LiveCameraSession {
         }
     }
 
-    private void maybeTriggerGeospatialBurst(String boundFacing, long nowMs) {
+    private void maybeTriggerGeospatialBurst(String boundFacing, long nowMs, long version) {
+        if (version != locationGeneration || lastLocation == null) return;
         if (closed.get() || !"environment".equals(boundFacing) || !BuildConfig.OVERSEER_ARCORE_CONFIGURED) {
             return;
         }
@@ -618,11 +671,16 @@ final class LiveCameraSession {
 
         final double burstLat = gpsLat;
         final double burstLon = gpsLon;
-        activity.runOnUiThread(() -> checkAvailabilityAndStartBurstOnMain(burstLat, burstLon));
+        activity.runOnUiThread(() -> checkAvailabilityAndStartBurstOnMain(burstLat, burstLon, version));
     }
 
-    private void checkAvailabilityAndStartBurstOnMain(double gpsLat, double gpsLon) {
-        if (closed.get() || !"environment".equals(facing) || cameraProvider == null) {
+    private boolean canStartBurst(long version) {
+        return !closed.get() && "environment".equals(facing) && cameraProvider != null
+            && version == locationGeneration && CallLocality.enabled(activity);
+    }
+
+    private void checkAvailabilityAndStartBurstOnMain(double gpsLat, double gpsLon, long version) {
+        if (!canStartBurst(version)) {
             geospatialPolicy.recordBurstCancelled();
             return;
         }
@@ -630,7 +688,7 @@ final class LiveCameraSession {
         // transient UNKNOWN_CHECKING states never freeze the live camera preview.
         GeospatialBurstLocalizer.checkAvailabilityAsync(activity, (supportedInstalled, permanentFailure) ->
             activity.runOnUiThread(() -> {
-                if (closed.get() || !"environment".equals(facing) || cameraProvider == null) {
+                if (!canStartBurst(version)) {
                     geospatialPolicy.recordBurstCancelled();
                     return;
                 }
@@ -644,10 +702,6 @@ final class LiveCameraSession {
     }
 
     private void startGeospatialBurstOnMain(double gpsLat, double gpsLon) {
-        if (closed.get() || !"environment".equals(facing) || cameraProvider == null) {
-            geospatialPolicy.recordBurstCancelled();
-            return;
-        }
         bindGeneration++;
         cameraPausedForBurst = true;
         if (videoSink != null) videoSink.onCameraStopped(this);
@@ -718,7 +772,7 @@ final class LiveCameraSession {
                             ? next.snapshot.preEncoded()
                             : encodeJpeg(next.snapshot);
                         if (encoded == null || closed.get() || terminalCallbackSent.get()) continue;
-                        if (!uploadFrame(next.atMs, encoded, next.luma, next.pose)) {
+                        if (!uploadFrame(next.atMs, encoded, next.luma, next.pose, next.locationVersion)) {
                             pendingUpload.set(null);
                             break;
                         }
@@ -1042,7 +1096,8 @@ final class LiveCameraSession {
         long atMs,
         EncodedJpeg jpeg,
         CameraFrameFilter.LumaPlane luma,
-        CameraPoseMath.FramePoseSnapshot pose
+        CameraPoseMath.FramePoseSnapshot pose,
+        long locationVersion
     ) {
         if (closed.get() || terminalCallbackSent.get()) return false;
         byte[] payload = new byte[luma.data().length + jpeg.bytes.length];
@@ -1056,6 +1111,7 @@ final class LiveCameraSession {
             .header("Authorization", "Bearer " + device.credential())
             .header("X-Connection-Epoch", String.valueOf(connectionEpoch))
             .header("X-Camera-Id", cameraId)
+            .header("X-Location-Generation", String.valueOf(locationVersion))
             .header("X-Frame-At-Ms", String.valueOf(atMs))
             .header("X-Frame-Size", jpeg.width + "x" + jpeg.height)
             .header("X-Luma-Size", luma.width() + "x" + luma.height())
@@ -1066,7 +1122,18 @@ final class LiveCameraSession {
                 req.header("X-Camera-Pose", poseJson.toString());
             }
         }
-        try (Response response = UPLOAD_CLIENT.newCall(req.build()).execute()) {
+        okhttp3.Call call = UPLOAD_CLIENT.newCall(req.build());
+        if (pose != null && pose.location() != null) locationUpload = call;
+        try {
+            if (locationVersion != locationGeneration) return true;
+            return executeUpload(call);
+        } finally {
+            locationUpload = null;
+        }
+    }
+
+    private boolean executeUpload(okhttp3.Call call) {
+        try (Response response = call.execute()) {
             if (closed.get() || terminalCallbackSent.get()) return false;
             int code = response.code();
             if (code >= 200 && code < 300) {
@@ -1219,16 +1286,17 @@ final class LiveCameraSession {
         }
     }
 
-    private void sendDeleteToServer() {
+    private void sendCameraControl(Long revokedGeneration) {
         String url = device.origin().replaceAll("/$", "")
             + "/v1/sessions/" + SecureCredentialPlugin.encodePathComponent(sessionId) + "/camera";
-        Request req = new Request.Builder()
+        Request.Builder builder = new Request.Builder()
             .url(url)
             .header("Authorization", "Bearer " + device.credential())
             .header("X-Connection-Epoch", String.valueOf(connectionEpoch))
-            .header("X-Camera-Id", cameraId)
-            .delete()
-            .build();
+            .header("X-Camera-Id", cameraId);
+        Request req = revokedGeneration == null ? builder.delete().build()
+            : builder.header("X-Location-Generation", revokedGeneration.toString())
+                .patch(RequestBody.create(new byte[0], OCTET_STREAM)).build();
         try (Response ignored = UPLOAD_CLIENT.newCall(req).execute()) {
             // Best-effort stop signal; daemon also closes camera on connection loss or timeout.
         } catch (IOException ignored) {}

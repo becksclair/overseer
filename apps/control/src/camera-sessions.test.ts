@@ -130,6 +130,37 @@ describe("CameraSessions ($0-idle ring, unified sender state, metering, swap con
     expect(cameras.nativeShare("call-1")).toBeUndefined();
   });
 
+  test("revocation outruns uploads and map searches without stopping the camera", async () => {
+    const pose: FramePose = {
+      facing: "environment",
+      headingDeg: 0,
+      pitchDeg: 0,
+      location: { latitude: 40.4168, longitude: -3.7038, accuracyM: 8, ageMs: 100, source: "gps" },
+    };
+    let requests = 0;
+    const lookRayPlaces = new LookRayPlacesResolver({
+      search: async () => {
+        requests++;
+        return [{ name: "Cafe Norte", latitude: 40.417, longitude: -3.7038, address: "" }];
+      },
+    });
+    const cameras = new CameraSessions({ note: () => true, lookRayPlaces });
+    cameras.revokeLocation("call-1", "cam-11111111", 1, 1);
+    cameras.frame(upload(0, { pose: { ...pose } }));
+    expect(cameras.latestPose("call-1")?.location).toBeUndefined();
+    cameras.frame({ ...upload(250, { pose: { ...pose } }), locationGeneration: 1 });
+    cameras.revokeLocation("call-1", "cam-11111111", 1, 2);
+    await Bun.sleep(0);
+    expect(requests).toBe(0);
+    cameras.frame({ ...upload(500, { pose: { ...pose } }), locationGeneration: 2 });
+    await Bun.sleep(0);
+    expect(cameras.recentLog("call-1")).toContain("Cafe Norte");
+    cameras.frame({ ...upload(750, { pose: { facing: "environment" } }), locationGeneration: 3 });
+    expect(lookRayPlaces.peekCached("call-1", pose)).toBeUndefined();
+    expect(cameras.isOn("call-1")).toBe(true);
+    cameras.closeAll();
+  });
+
   test("exports CameraSessionManager alias cleanly", () => {
     expect(CameraSessionManager).toBe(CameraSessions);
   });

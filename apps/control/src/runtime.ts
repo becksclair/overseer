@@ -1600,14 +1600,17 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   function requestLocality(sessionId: string, epoch: number) {
     const request: {
       epoch: number;
+      revoked?: boolean;
       ready?: CallLocalContext;
-      result: Promise<CallLocalContext | undefined>;
+      result: Promise<void>;
     } = {
       epoch,
       // The session-ready event is committed synchronously after the control handshake.
       result: Promise.resolve()
         .then(() => service.callLocality(sessionId, epoch))
-        .then((fix) => (request.ready = fix))
+        .then((fix) => {
+          request.ready = request.revoked ? { motion: fix?.motion } : fix;
+        })
         .catch(() => undefined),
     };
     return request;
@@ -1623,11 +1626,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     connectionEpoch: number;
     ended: boolean;
     localityRequest?: ReturnType<typeof requestLocality>;
+    locationDisabled?: boolean;
     pendingMotion?: PendingMotionUpdate;
     calendar?: DeviceCalendar;
   };
   const androidCallIntents = new Map<string, AndroidCallIntent>();
   type OpenAiCreation = {
+    localityRequest?: ReturnType<typeof requestLocality>;
+    surroundings?: CallSurroundings;
     desktopAttemptId?: string;
     providerSessionId?: string;
     earlySpeech?: string;
@@ -6201,6 +6207,43 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               const connection = openAiConnections.get(sessionId);
               if (connection?.state === "ready") deliverDeviceCalendar(sessionId, connection);
             },
+      onCallLocation(sessionId, connectionEpoch, enabled) {
+        const intent = androidCallIntents.get(sessionId);
+        if (
+          !intent ||
+          intent.ended ||
+          intent.connectionEpoch !== connectionEpoch ||
+          sessionTrustTier(sessionId) !== "owner"
+        )
+          return;
+        const voice = openAiConnections.get(sessionId);
+        const active = voice?.voiceCallId === intent.voiceCallId ? voice : undefined;
+        const creation = creatingOpenAiCalls.get(sessionId);
+        if (enabled) {
+          if (!intent.locationDisabled) return;
+          intent.locationDisabled = false;
+          const lookup = (intent.localityRequest = requestLocality(sessionId, connectionEpoch));
+          // A provider handshake may still be awaiting its answer with the revoked lookup.
+          if (creation?.owner.voiceCallId === intent.voiceCallId) creation.localityRequest = lookup;
+          if (active?.surroundings)
+            void enrichLocalityAndWeather(sessionId, active, active.surroundings, lookup).catch(
+              (error: unknown) => options.onError?.(error),
+            );
+          return;
+        }
+        intent.locationDisabled = true;
+        if (intent.localityRequest) {
+          intent.localityRequest.revoked = true;
+          intent.localityRequest.ready = { motion: intent.localityRequest.ready?.motion };
+        }
+        for (const facts of [active?.surroundings, creation?.surroundings]) {
+          if (!facts) continue;
+          if (facts.location) weatherByLocality.delete(weatherKey(facts.location));
+          delete facts.location;
+          delete facts.weather;
+          delete facts.measured;
+        }
+      },
       onCallMotion(sessionId, connectionEpoch, motion) {
         if (sessionTrustTier(sessionId) !== "owner") return;
         const voice = openAiConnections.get(sessionId);
@@ -7124,6 +7167,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                     ? prefetch
                     : requestLocality(sessionId, connectionEpoch);
                 const surroundings: CallSurroundings = {};
+                creation.surroundings = surroundings;
+                if (intent) intent.localityRequest = lookup;
                 const startupPendingMotion =
                   intent?.connectionEpoch === connectionEpoch ? intent.pendingMotion : undefined;
                 if (lookup?.ready) {
@@ -7430,8 +7475,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 ) {
                   applyCallMotionUpdate(sessionId, connection, intent.pendingMotion.motion);
                 }
-                if (lookup) {
-                  void enrichCall(sessionId, connection, surroundings, lookup.result).catch(
+                const latestLookup = creation.localityRequest ?? lookup;
+                if (latestLookup) {
+                  void enrichCall(sessionId, connection, surroundings, latestLookup).catch(
                     (error: unknown) => options.onError?.(error),
                   );
                 }
@@ -7725,6 +7771,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               const surroundings: CallSurroundings = existingConnection?.surroundings
                 ? { ...existingConnection.surroundings }
                 : {};
+              creation.surroundings = surroundings;
+              if (lookup && intent) intent.localityRequest = lookup;
               const startupPendingMotion =
                 isOwnerSession && intent?.connectionEpoch === connectionEpoch
                   ? intent.pendingMotion
@@ -8225,8 +8273,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 ) {
                   applyCallMotionUpdate(sessionId, connection, intent.pendingMotion.motion);
                 }
-                if (lookup) {
-                  void enrichCall(sessionId, connection, surroundings, lookup.result).catch(
+                const latestLookup = creation.localityRequest ?? lookup;
+                if (latestLookup) {
+                  void enrichCall(sessionId, connection, surroundings, latestLookup).catch(
                     (error: unknown) => options.onError?.(error),
                   );
                 }
@@ -10664,11 +10713,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     sessionId: string,
     connection: OpenAiConnection,
     surroundings: CallSurroundings,
-    lookup: Promise<CallLocalContext | undefined>,
+    lookup: ReturnType<typeof requestLocality>,
   ) {
-    const current = () => currentSurroundings(sessionId) === surroundings;
-    const context = await lookup;
-    if (!context || !current()) return;
+    const current = () => !lookup.revoked && currentSurroundings(sessionId) === surroundings;
+    await lookup.result;
+    const context = lookup.ready;
+    if (!context || currentSurroundings(sessionId) !== surroundings) return;
     const call = { voiceSessionId: sessionId, providerSessionId: connection.providerSessionId };
     const background = (brief: string) =>
       options.openAiRealtime?.addBackground?.({ ...call, brief });
@@ -10687,6 +10737,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       surroundings.motion = context.motion;
       background(motionBrief(context.motion, locale));
     }
+    if (!current()) return;
     const weatherLocation = location ?? surroundings.location;
     if (
       !weatherLocation ||
@@ -10950,7 +11001,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     sessionId: string,
     connection: OpenAiConnection,
     surroundings: CallSurroundings,
-    lookup: Promise<CallLocalContext | undefined>,
+    lookup: ReturnType<typeof requestLocality>,
   ) {
     if (sessionTrustTier(sessionId) !== "owner") return;
     await Promise.all([

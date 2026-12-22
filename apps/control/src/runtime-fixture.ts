@@ -757,6 +757,26 @@ export async function localCallFixture(
         });
         return observedAt;
       },
+      async replyToRefresh(result: Record<string, unknown>) {
+        const refresh = await inbox.type("phone.action");
+        expect(refresh.action.kind).toBe("local_context");
+        inbox.socket.send(
+          JSON.stringify({
+            type: "phone.result",
+            requestId: refresh.requestId,
+            sessionId: "voice-1",
+            connectionEpoch,
+            result,
+          }),
+        );
+      },
+      async sharing(enabled: boolean) {
+        inbox.socket.send(
+          JSON.stringify({ type: "call.location", sessionId: "voice-1", connectionEpoch, enabled }),
+        );
+        inbox.socket.send("not-json");
+        await inbox.type("error");
+      },
       async motion(
         value: unknown,
         envelope: { sessionId?: string; connectionEpoch?: number } = {},

@@ -168,6 +168,7 @@ final class GeospatialBurstLocalizer {
             GLES20.glGenTextures(1, textures, 0);
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, textures[0]);
 
+            if (cancelled.get()) return new BurstOutcome(null, true, false);
             session = new Session(activity);
             if (!session.isGeospatialModeSupported(Config.GeospatialMode.ENABLED)) {
                 return new BurstOutcome(null, cancelled.get(), true);

@@ -108,6 +108,8 @@ final class GeospatialBurstLocalizer: NSObject, @unchecked Sendable {
   func cancel() {
     lock.lock()
     cancelled = true
+    gpsLatAtStart = nil
+    gpsLonAtStart = nil
     lock.unlock()
 
     workQueue.async { [weak self] in
@@ -202,7 +204,7 @@ final class GeospatialBurstLocalizer: NSObject, @unchecked Sendable {
     timeoutWorkItem = timeout
     lock.unlock()
 
-    if let lat = startLat, let lon = startLon {
+    if let lat = startLat, let lon = startLon, !lock.withLock({ cancelled }) {
       let coord = CLLocationCoordinate2D(latitude: lat, longitude: lon)
       if CLLocationCoordinate2DIsValid(coord) {
         let future = gar.checkVPSAvailability(coordinate: coord) { [weak self] availability in
@@ -254,7 +256,9 @@ final class GeospatialBurstLocalizer: NSObject, @unchecked Sendable {
     }
 
     workQueue.asyncAfter(deadline: .now() + Self.burstTimeoutSeconds, execute: timeout)
-    ar.run(arConfig, options: [.resetTracking, .removeExistingAnchors])
+    if !lock.withLock({ cancelled }) {
+      ar.run(arConfig, options: [.resetTracking, .removeExistingAnchors])
+    }
   }
 
   private static func isPermanentGarError(_ error: NSError) -> Bool {
