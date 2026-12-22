@@ -20,5 +20,8 @@
     "@earendil-works/pi-codemode": "1.10.0",
     "@overseer/operator-contract": "workspace:*",
     "quickjs-wasi": "3.6.2"
+  },
+  "devDependencies": {
+    "@overseer/test-support": "workspace:*"
   }
 }

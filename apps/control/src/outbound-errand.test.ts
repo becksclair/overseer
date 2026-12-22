@@ -20,15 +20,11 @@ import {
   type TrustTier,
 } from "@overseer/protocol";
 import type {
-  OperatorAction,
   OperatorAvailability,
   OperatorCatalog,
   OperatorContract,
-  OperatorDispatchContext,
-  OperatorEvent,
   OperatorManagerContract,
   OperatorModelSelection,
-  OperatorResult,
   OperatorTarget,
   OperatorThreadMode,
   OperatorToolBinding,
@@ -70,13 +66,16 @@ import { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
 import type { PhoneLineCallStateListener } from "./phone-line-control.ts";
 import type { PhoneLineSettingsRecord } from "./phone-line-settings.ts";
 import { createOperatorRuntime, type OperatorRuntimeOptions } from "./runtime.ts";
-
 import {
   DEFAULT_BUSINESSES_DIR,
   DEFAULT_PREFERENCES_DIR,
   OBSIDIAN_WRITE_AUTHORITY,
   configureObsidianBusinessStore,
 } from "./obsidian-business.ts";
+import { RecordingOperator, ControlSocket, toolNames } from "./phone-runtime-fixture.ts";
+import { FakeRealtime } from "./outbound-errand-fixture.ts";
+import { until } from "@overseer/test-support";
+
 const OWNER_NUMBER = DEFAULT_OWNER_PHONE_NUMBER;
 const PUBLIC_CALLER_NUMBER = "+34600111222";
 const KEBAB_NUMBER = "+34912345678";
@@ -106,14 +105,6 @@ afterEach(async () => {
 
 function registerCleanup(cleanup: Cleanup): void {
   cleanups.push(cleanup);
-}
-
-async function until(read: () => boolean, what = "condition", timeoutMs = 4_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (!read()) {
-    if (Date.now() >= deadline) throw new Error(`Timed out waiting for ${what}`);
-    await Bun.sleep(5);
-  }
 }
 
 function makeSettings(overrides: Partial<PhoneLineSettingsRecord> = {}): PhoneLineSettingsRecord {
@@ -341,6 +332,14 @@ test.each(["shared alias", "inconsistent name", "late read", "directory drift", 
     expect(control.placeCalls).toEqual([]);
   },
 );
+
+const hasAssistantText = (socket: ControlSocket, text: string) =>
+  socket.messages.some((message) => {
+    if (message.type !== "event") return false;
+    const event = message.event as Record<string, unknown> | undefined;
+    const payload = event?.payload as Record<string, unknown> | undefined;
+    return event?.type === "AssistantTurnFinal" && payload?.text === text;
+  });
 
 test("canonical business research dials only a fresh verified venue and the requested owner-authored usual", async () => {
   const { now, store } = await businessFixture();
@@ -2657,96 +2656,6 @@ describe("strict owner-only security invariant", () => {
 // ---------------------------------------------------------------------------
 
 type Runtime = Awaited<ReturnType<typeof createOperatorRuntime>>;
-type Realtime = NonNullable<OperatorRuntimeOptions["openAiRealtime"]>;
-
-class ControlSocket {
-  readonly messages: Array<Record<string, unknown>> = [];
-  readonly #socket: WebSocket;
-
-  private constructor(socket: WebSocket) {
-    this.#socket = socket;
-    socket.addEventListener("message", (event) => {
-      this.messages.push(JSON.parse(String(event.data)) as Record<string, unknown>);
-    });
-  }
-
-  static async open(url: string): Promise<ControlSocket> {
-    const socket = new WebSocket(url);
-    await new Promise<void>((resolve, reject) => {
-      socket.addEventListener("open", () => resolve(), { once: true });
-      socket.addEventListener("error", () => reject(new Error("control socket error")), {
-        once: true,
-      });
-    });
-    return new ControlSocket(socket);
-  }
-
-  send(message: unknown): void {
-    this.#socket.send(JSON.stringify(message));
-  }
-
-  close(): void {
-    this.#socket.close();
-  }
-}
-
-class FakeRealtime implements Realtime {
-  readonly created: Array<Parameters<Realtime["createCall"]>[0]> = [];
-  readonly #active = new Set<string>();
-
-  async createCall(input: Parameters<Realtime["createCall"]>[0]) {
-    this.created.push(input);
-    this.#active.add(input.voiceSessionId);
-    return { answerSdp: "v=0\r\nanswer", providerSessionId: `rtc_${input.voiceSessionId}` };
-  }
-
-  async waitUntilConnected(_input: Parameters<Realtime["waitUntilConnected"]>[0]): Promise<void> {}
-
-  isCallActive(input: Parameters<NonNullable<Realtime["isCallActive"]>>[0]): boolean {
-    return (
-      this.#active.has(input.voiceSessionId) &&
-      input.providerSessionId === `rtc_${input.voiceSessionId}`
-    );
-  }
-
-  async sendFunctionOutput(_input: Parameters<Realtime["sendFunctionOutput"]>[0]): Promise<void> {}
-
-  closeCall(voiceSessionId: string): void {
-    this.#active.delete(voiceSessionId);
-  }
-
-  closeAll(): void {
-    this.#active.clear();
-  }
-}
-
-class RecordingOperator implements OperatorContract {
-  readonly actions: OperatorAction[] = [];
-  readonly contexts: Array<OperatorDispatchContext | undefined> = [];
-
-  constructor(readonly target: OperatorTarget) {}
-
-  async dispatch(
-    action: OperatorAction,
-    context?: OperatorDispatchContext,
-  ): Promise<OperatorResult> {
-    this.actions.push(action);
-    this.contexts.push(context);
-    return { kind: "accepted", commandId: action.commandId };
-  }
-
-  async reconcile(_commandId: string): Promise<OperatorResult | undefined> {
-    return undefined;
-  }
-
-  async events(
-    _signal?: AbortSignal,
-    _options?: { resume?: boolean },
-  ): Promise<AsyncIterable<OperatorEvent>> {
-    return (async function* () {})();
-  }
-}
-
 class RecordingOperatorManager implements OperatorManagerContract {
   readonly operators: RecordingOperator[] = [];
 
@@ -2941,10 +2850,6 @@ async function createRuntimeFixture(
   };
   registerCleanup(close);
   return { runtime, ledger, operators, realtime, passphraseStore, close };
-}
-
-function toolNames(binding: OperatorToolBinding): string[] {
-  return binding.tools.map((tool) => tool.name);
 }
 
 function inspectBinding(
@@ -3916,13 +3821,6 @@ describe("Wave 4A security and correctness regressions", () => {
     expect(phoneOnly).toMatchObject({ delivered: false, persisted: false, liveClients: 0 });
     expect(phoneOnly.sessionId).toBeUndefined();
     await Bun.sleep(10);
-    const hasAssistantText = (socket: ControlSocket, text: string) =>
-      socket.messages.some((message) => {
-        if (message.type !== "event") return false;
-        const event = message.event as Record<string, unknown> | undefined;
-        const payload = event?.payload as Record<string, unknown> | undefined;
-        return event?.type === "AssistantTurnFinal" && payload?.text === text;
-      });
     expect(hasAssistantText(phoneSession.socket, "must never reach phone caller")).toBe(false);
 
     // 2. Offline originating owner session + another live owner session -> routes to live owner.

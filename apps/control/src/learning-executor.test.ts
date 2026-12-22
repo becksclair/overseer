@@ -15,18 +15,16 @@ import {
   scheduleLearning,
   seedEvidence,
   type LearningPaths,
+  goneOwner,
+  tandem as reviewTandem,
 } from "./learning-executor-fixture.ts";
 import { Ledger } from "./ledger.ts";
 import { createControlService } from "./service.ts";
 import { WatchRulesBroker } from "./watch-rules.ts";
 import { WatchRuleStore } from "./watch-rule-store.ts";
 import type { RoutineExecutor, RoutineTandems } from "./routine-runs.ts";
-import {
-  currentOwner,
-  ownerLost,
-  type RoutineOwner,
-  routineThreadId,
-} from "./routine-transcripts.ts";
+import { currentOwner, ownerLost, routineThreadId } from "./routine-transcripts.ts";
+import { until } from "@overseer/test-support";
 
 let cleanups: Array<() => unknown> = [];
 afterEach(async () => {
@@ -36,7 +34,6 @@ afterEach(async () => {
 
 const NEXT = "call:learning_next_evidence {}";
 
-const reviewTandem = { provider: "openai-codex", model: "gpt-6.2-sol", effort: "high" };
 const configured = new Map([["learning", reviewTandem]]);
 
 async function harness(tandems?: RoutineTandems) {
@@ -112,21 +109,6 @@ function slowStart(executor: RoutineExecutor) {
 const unreadable = (): never => {
   throw new Error("database is locked");
 };
-
-/** A process on this host that has exited. */
-async function goneOwner(self: RoutineOwner): Promise<RoutineOwner> {
-  const exited = Bun.spawn([process.execPath, "--eval", ""]);
-  await exited.exited;
-  return { ...self, instance: "gone", pid: exited.pid, started: "Thu Jan  1 00:00:00 2026" };
-}
-
-async function until(done: () => boolean, timeoutMs = 10_000) {
-  const deadline = Date.now() + timeoutMs;
-  while (!done()) {
-    if (Date.now() > deadline) throw new Error("condition timeout");
-    await Bun.sleep(5);
-  }
-}
 
 const reviewed = (paths: LearningPaths) => {
   const state = new Database(paths.state, { readonly: true });

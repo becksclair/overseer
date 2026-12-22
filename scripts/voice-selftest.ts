@@ -85,7 +85,6 @@ import { Database } from "bun:sqlite";
 import { seedCallback, callbackEvidence } from "./phone-callback-fixture.ts";
 import { readFileSync } from "node:fs";
 import { cp, mkdir, mkdtemp, open, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -117,6 +116,7 @@ import {
 import { sessionChannelSchema, type SessionChannel } from "../apps/control/src/session-channel.ts";
 import { ANALYSIS_V2_SCENES } from "./analysis-v2-scenes.ts";
 import { UsageStore } from "../apps/control/src/usage-store.ts";
+import { freePort } from "../packages/test-support/src/index.ts";
 
 const projectRoot = resolve(import.meta.dir, "..");
 
@@ -899,19 +899,6 @@ export function redactSecretFromReport<T>(value: T, secret: string | undefined):
     return node;
   };
   return walk(value) as T;
-}
-
-export function freePort(): Promise<number> {
-  return new Promise((done, fail) => {
-    const server = createServer();
-    server.once("error", fail);
-    server.listen(0, "127.0.0.1", () => {
-      const address = server.address();
-      server.close(() =>
-        typeof address === "object" && address ? done(address.port) : fail(new Error("no port")),
-      );
-    });
-  });
 }
 
 export async function until<T>(
@@ -2388,7 +2375,7 @@ export async function placeCall(
       await cp(oauthSource, oauthDest, { recursive: true });
     }
 
-    const [controlPort, debugPort] = [await freePort(), await freePort()];
+    const [controlPort, debugPort] = [freePort(), freePort()];
     if (options?.fixturePlugin) {
       if (!options.isolatedHome || !guide || selected.seedPluginsFrom || selected.apparitionLab)
         throw new Error("Fixture plugins require an isolated guided call");

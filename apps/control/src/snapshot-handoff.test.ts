@@ -4,10 +4,7 @@ import type { T3ReadOnlyInspector } from "@overseer/t3-operator";
 import { createOperatorRuntime } from "./runtime.ts";
 import { Ledger } from "./ledger.ts";
 import { SnapshotStore } from "./snapshot-store.ts";
-
-const VALID_PNG = Buffer.from([
-  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
-]);
+import { VALID_PNG } from "./test-support.ts";
 
 describe("Phase 2: Explicit Snapshot-to-T3 handoff and T3 thread co-presence", () => {
   test("promotes ephemeral SnapshotStore entry into AttachmentStore and dispatches to T3 under desktop fence", async () => {

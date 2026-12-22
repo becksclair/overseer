@@ -1,9 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { MAX_SNAPSHOT_AX_CHARS, MAX_SNAPSHOT_BYTES, SnapshotStore } from "./snapshot-store.ts";
-
-const VALID_PNG = Buffer.from([
-  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
-]);
+import { VALID_PNG } from "./test-support.ts";
 
 describe("SnapshotStore", () => {
   test("stores valid PNG snapshots in memory and purges cleanly on Clear, disconnect, TTL, and clearAll", () => {

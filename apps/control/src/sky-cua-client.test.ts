@@ -25,15 +25,10 @@ import {
   SkyCuaCaptureError,
   sweepSkyCuaObservations,
 } from "./sky-cua-client.ts";
+import { pixel, webp } from "./sky-desktop-fixture.ts";
+import { until } from "@overseer/test-support";
 
 const target = { pid: 4242, windowId: 117, bundleId: "com.example.Fixture" };
-const pixel = new Bun.Image(
-  Buffer.from(
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
-    "base64",
-  ),
-);
-const webp = Buffer.from(await pixel.resize(2, 2).webp().bytes());
 const jpeg = Buffer.from(await pixel.resize(2, 2).jpeg().bytes());
 const png = Buffer.from(await pixel.resize(2, 2).png().bytes());
 
@@ -216,11 +211,6 @@ async function expectFailure(result: Promise<unknown>) {
   expect(error).toBeInstanceOf(SkyCuaCaptureError);
   expect((error as Error).message).toBe("The window capture did not complete.");
   expect((error as Error).cause).toBeUndefined();
-}
-
-async function until(condition: () => boolean) {
-  for (let attempt = 0; attempt < 500 && !condition(); attempt++) await Bun.sleep(10);
-  expect(condition()).toBe(true);
 }
 
 test("returns the exact window as PNG and removes the service's copy", async () => {

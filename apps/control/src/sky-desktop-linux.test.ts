@@ -23,6 +23,7 @@ import { overseerLedgerPath } from "./project-directory.ts";
 import { captureSkyCuaWindow } from "./sky-cua-client.ts";
 import { skyNative, type MacOperation, type SkyEffect } from "./sky-desktop-native.ts";
 import { skyDesktop, type SkyDesktopObservation, type SkyDesktopResult } from "./sky-desktop.ts";
+import { owner, webp } from "./sky-desktop-fixture.ts";
 
 type Json = Record<string, any>;
 
@@ -40,13 +41,6 @@ const linuxCapabilities = [
 /** For Linux only: the desktop service of a Mac is a different one. */
 const it = test.skipIf(process.platform !== "linux");
 
-const pixel = new Bun.Image(
-  Buffer.from(
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
-    "base64",
-  ),
-);
-const webp = Buffer.from(await pixel.resize(2, 2).webp().bytes());
 const webpSha = createHash("sha256").update(webp).digest("hex");
 
 let root: string;
@@ -571,14 +565,6 @@ test("overseerLedgerPath uses Linux XDG_DATA_HOME and the default data directory
     rmSync(home, { recursive: true, force: true });
   }
 });
-
-const owner = {
-  sessionId: "session",
-  connectionEpoch: 1,
-  ownerId: "owner",
-  threadGeneration: 1,
-  contextEpoch: 1,
-};
 
 function phraseHarness(appId: string) {
   const calls: { name: string; args: unknown }[] = [];

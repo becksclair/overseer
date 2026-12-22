@@ -23,6 +23,7 @@ import type {
   SkyDesktopProof,
   SkyDesktopResult,
 } from "./sky-desktop.ts";
+import { owner } from "./sky-desktop-fixture.ts";
 
 const cleanups: (() => void | Promise<void>)[] = [];
 const previousTrace = process.env.OVERSEER_DESKTOP_EVAL_TRACE;
@@ -275,14 +276,6 @@ test("resolving an ambiguous app spends no part of the one-image read", async ()
 });
 
 type Action = Extract<SkyDesktopResult, { kind: "action" }>;
-const owner = {
-  sessionId: "session",
-  connectionEpoch: 1,
-  ownerId: "owner",
-  threadGeneration: 1,
-  contextEpoch: 1,
-};
-
 const draft = {
   pid: 1,
   window_id: 7,

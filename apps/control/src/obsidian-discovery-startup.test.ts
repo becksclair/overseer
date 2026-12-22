@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fixtureCredentials } from "@overseer/brain-operator/testing";
 import { obsidianFindNotesToolName, obsidianReadNoteToolName } from "./obsidian-read.ts";
+import { toolNames as allToolNames } from "./personal-read-fixture.ts";
+import { freePort } from "@overseer/test-support";
 
 const query = "orchard visit";
 const notePath = "Plans/October.md";
@@ -13,10 +15,6 @@ const readerLoading = "The fixture reader is loading.";
 
 type Item = { type: string; name?: string; output?: unknown; tools?: { name: string }[] };
 type ModelRequest = { tools?: { name: string }[]; input: Item[] };
-
-function allToolNames({ tools, input }: ModelRequest) {
-  return [...(tools ?? []), ...input.flatMap((item) => item.tools ?? [])].map(({ name }) => name);
-}
 
 function obsidianTools(request: ModelRequest) {
   return allToolNames(request)
@@ -165,13 +163,7 @@ test.each(["exact-only", "invalid-discovery", "discovery"] as const)(
       await writeFile(join(root, ".hidden.md"), query);
       await writeFile(join(home, "Outside.md"), query);
       await symlink(join(home, "Outside.md"), join(root, "Linked.md"));
-      const reservation = Bun.serve({
-        hostname: "127.0.0.1",
-        port: 0,
-        fetch: () => new Response(),
-      });
-      const port = reservation.port!;
-      await reservation.stop(true);
+      const port = freePort();
       const daemon = Bun.spawn(
         [process.execPath, "--no-env-file", join(import.meta.dir, "main.ts")],
         {

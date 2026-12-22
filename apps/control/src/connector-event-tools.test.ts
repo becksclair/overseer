@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import type { ConnectorEventSubscriptionSummary, PluginMcpApproval } from "@overseer/protocol";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
@@ -32,6 +32,7 @@ import {
   type ControlServiceOptions,
 } from "./service.ts";
 import { signStandardWebhook } from "./standard-webhooks.ts";
+import { writeTestPlugin } from "./connector-plugin-fixture.ts";
 
 const WHATSAPP_EVENTS: PortableMcpEventDescriptor[] = [
   {
@@ -198,32 +199,6 @@ function startMockMcpEventsServer(behavior: MockEventsServerBehavior) {
     calls,
     close: () => server.stop(true),
   };
-}
-
-function writeTestPlugin(pluginsRoot: string, name: string, serverName: string, mcpUrl: string) {
-  const dir = join(pluginsRoot, name);
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(
-    join(dir, "plugin.json"),
-    JSON.stringify({
-      $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
-      name,
-      version: "1.0.0",
-      description: `Test plugin ${name}`,
-    }),
-  );
-  writeFileSync(
-    join(dir, "mcp.json"),
-    JSON.stringify({
-      $schema: "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
-      mcpServers: {
-        [serverName]: {
-          type: "streamable-http",
-          url: mcpUrl,
-        },
-      },
-    }),
-  );
 }
 
 type WsFrame = {

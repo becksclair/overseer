@@ -6,6 +6,7 @@ import {
   sceneHostTool,
 } from "./voice-scenes.ts";
 import type { ApparitionLayout } from "@overseer/protocol";
+import { unavailable } from "./test-support.ts";
 
 const id = crypto.randomUUID();
 const receiverId = crypto.randomUUID();
@@ -76,9 +77,6 @@ async function showScene(host: VoiceScenes) {
   return receipt;
 }
 
-const unavailable = async () => {
-  throw new Error("Unexpected read");
-};
 test("spatial observations freeze at speech onset and never survive a changed owner", () => {
   const { host, expire } = setup();
   host.observe(layout);

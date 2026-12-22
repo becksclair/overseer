@@ -3,27 +3,13 @@ import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
-import { z } from "zod";
 import {
   DEFAULT_VOICE_SETTINGS,
   REDACTED_PASSPHRASE_MARKER,
   type PhoneAuthState,
   type TrustTier,
 } from "@overseer/protocol";
-import type {
-  OperatorAction,
-  OperatorAvailability,
-  OperatorCatalog,
-  OperatorContract,
-  OperatorDispatchContext,
-  OperatorEvent,
-  OperatorManagerContract,
-  OperatorModelSelection,
-  OperatorResult,
-  OperatorTarget,
-  OperatorThreadMode,
-  OperatorToolBinding,
-} from "@overseer/operator-contract";
+import type { OperatorToolBinding } from "@overseer/operator-contract";
 import type { FunctionCall } from "@overseer/provider-openai";
 import type { AnalysisBrainFactory } from "./analysis-mode.ts";
 import type { CameraSessions } from "./camera-sessions.ts";
@@ -70,79 +56,25 @@ import {
 import { createPublicWebVerifyBinding } from "./public-web-verify.ts";
 import { createOperatorRuntime, type OperatorRuntimeOptions } from "./runtime.ts";
 import { bundledPortablePluginRoots } from "./portable-plugins.ts";
+import {
+  RecordingOperatorManager,
+  ControlSocket,
+  toolDefinition,
+  putPhoneLineSettings,
+  settledTurn,
+  toolNames,
+  SKYPHONE_SKILLS,
+} from "./phone-runtime-fixture.ts";
+import { OPERATOR_MODEL } from "./runtime-fixture.ts";
+import { until } from "@overseer/test-support";
 
 const OWNER_NUMBER = "+34669910242";
 const PUBLIC_CALLER_NUMBER = "+34600111222";
 const PASSPHRASE = "Correct Horse Battery Staple 42";
 const TEST_IBAN = "ES91 2100 0418 4502 0005 1332";
-const SKYPHONE_SKILLS = [
-  "anti-spam-scam-defense",
-  "booking-etiquette",
-  "courier-verification",
-  "outbound-errand-execution",
-  "retail-parts-calls",
-] as const;
-
-const OPERATOR_MODEL: OperatorModelSelection = {
-  instanceId: DEFAULT_VOICE_SETTINGS.operator.provider_instance_id,
-  model: DEFAULT_VOICE_SETTINGS.operator.model,
-  options: DEFAULT_VOICE_SETTINGS.operator.options,
-};
-
 afterEach(() => {
   clearRuntimeSecrets();
 });
-
-async function until(read: () => boolean, what = "condition"): Promise<void> {
-  const deadline = Date.now() + 4_000;
-  while (!read()) {
-    if (Date.now() >= deadline) throw new Error(`Timed out waiting for ${what}`);
-    await Bun.sleep(10);
-  }
-}
-
-function toolDefinition(name: string) {
-  return {
-    name,
-    description: `Fixture tool ${name}`,
-    inputSchema: z.strictObject({}),
-  };
-}
-
-function toolNames(binding: OperatorToolBinding): string[] {
-  return binding.tools.map((tool) => tool.name);
-}
-
-class ControlSocket {
-  readonly messages: Array<Record<string, unknown>> = [];
-  readonly #socket: WebSocket;
-
-  private constructor(socket: WebSocket) {
-    this.#socket = socket;
-    socket.addEventListener("message", (event) => {
-      this.messages.push(JSON.parse(String(event.data)) as Record<string, unknown>);
-    });
-  }
-
-  static async open(url: string): Promise<ControlSocket> {
-    const socket = new WebSocket(url);
-    await new Promise<void>((resolve, reject) => {
-      socket.addEventListener("open", () => resolve(), { once: true });
-      socket.addEventListener("error", () => reject(new Error("control socket error")), {
-        once: true,
-      });
-    });
-    return new ControlSocket(socket);
-  }
-
-  send(message: unknown): void {
-    this.#socket.send(JSON.stringify(message));
-  }
-
-  close(): void {
-    this.#socket.close();
-  }
-}
 
 type Realtime = NonNullable<OperatorRuntimeOptions["openAiRealtime"]>;
 type SessionInstructionUpdate = {
@@ -226,95 +158,6 @@ class FakeRealtime implements Realtime {
   }
 }
 
-class RecordingOperator implements OperatorContract {
-  readonly actions: OperatorAction[] = [];
-  readonly contexts: Array<OperatorDispatchContext | undefined> = [];
-
-  constructor(readonly target: OperatorTarget) {}
-
-  async dispatch(
-    action: OperatorAction,
-    context?: OperatorDispatchContext,
-  ): Promise<OperatorResult> {
-    this.actions.push(action);
-    this.contexts.push(context);
-    return { kind: "accepted", commandId: action.commandId };
-  }
-
-  async reconcile(_commandId: string): Promise<OperatorResult | undefined> {
-    return undefined;
-  }
-
-  async events(
-    _signal?: AbortSignal,
-    _options?: { resume?: boolean },
-  ): Promise<AsyncIterable<OperatorEvent>> {
-    return (async function* () {})();
-  }
-}
-
-class RecordingOperatorManager implements OperatorManagerContract {
-  readonly created: Array<{
-    voiceSessionId: string;
-    threadGeneration: number;
-    model: OperatorModelSelection;
-    runtimeMode: OperatorThreadMode;
-    options?: { trustTier?: TrustTier };
-  }> = [];
-  readonly operators: RecordingOperator[] = [];
-
-  async create(
-    voiceSessionId: string,
-    threadGeneration: number,
-    model: OperatorModelSelection,
-    runtimeMode: OperatorThreadMode,
-    options?: { trustTier?: TrustTier },
-  ): Promise<OperatorContract> {
-    this.created.push({
-      voiceSessionId,
-      threadGeneration,
-      model,
-      runtimeMode,
-      ...(options ? { options } : {}),
-    });
-    const target: OperatorTarget = {
-      projectId: BRAIN_PROJECT_ID,
-      threadId: `${voiceSessionId}/${threadGeneration}`,
-      model,
-    };
-    const operator = new RecordingOperator(target);
-    this.operators.push(operator);
-    return operator;
-  }
-
-  async bind(target: OperatorTarget): Promise<OperatorContract> {
-    return (
-      this.operators.find((operator) => operator.target.threadId === target.threadId) ??
-      new RecordingOperator(target)
-    );
-  }
-
-  async deleteTarget(target: OperatorTarget) {
-    return { kind: "verified-absent" as const, target };
-  }
-
-  async discard(): Promise<void> {}
-
-  settleWhenIdle(): void {}
-
-  async catalog(): Promise<OperatorCatalog> {
-    return { providers: [] };
-  }
-
-  availability(): OperatorAvailability {
-    return { status: "available" };
-  }
-
-  async probe(): Promise<void> {}
-
-  async close(): Promise<void> {}
-}
-
 async function openCall(
   runtime: Awaited<ReturnType<typeof createOperatorRuntime>>,
   sessionId: string,
@@ -374,50 +217,6 @@ async function openPhoneSession(
     frame,
     providerSessionId: `rtc_${sessionId}`,
   };
-}
-
-async function settledTurn(
-  ledger: Ledger,
-  sessionId: string,
-  turn: {
-    providerSessionId: string;
-    role: "user" | "assistant";
-    startMs: number;
-  },
-) {
-  const turnId = `voice:${turn.providerSessionId}:${turn.role}:${turn.startMs}`;
-  await until(() => ledger.hasEvent(turnId), `turn ${turnId}`);
-  const event = ledger
-    .replay(sessionId, 0)
-    .events.find((candidate) => candidate.eventId === turnId);
-  if (!event) throw new Error(`Missing persisted turn ${turnId}`);
-  return event;
-}
-
-async function putPhoneLineSettings(
-  runtime: Awaited<ReturnType<typeof createOperatorRuntime>>,
-  overrides: Record<string, unknown>,
-): Promise<void> {
-  const currentRes = await fetch(`http://127.0.0.1:${runtime.port!}/v1/settings/phone-line`);
-  if (!currentRes.ok) {
-    throw new Error(`GET /v1/settings/phone-line failed: ${currentRes.status}`);
-  }
-  const current = (await currentRes.json()) as Record<string, unknown>;
-  const { revision, hasOwnerPassphrase: _ignored, updatedAt: _updatedAt, ...rest } = current;
-  const putRes = await fetch(`http://127.0.0.1:${runtime.port!}/v1/settings/phone-line`, {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      ...rest,
-      expectedRevision: revision,
-      ...overrides,
-    }),
-  });
-  if (!putRes.ok) {
-    throw new Error(
-      `PUT /v1/settings/phone-line failed (${putRes.status}): ${await putRes.text()}`,
-    );
-  }
 }
 
 function setDefaultPersona(ledger: Ledger, personaId: string): void {

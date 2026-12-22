@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { googleCalendarReadToolName } from "./google-calendar-read.ts";
 import { configureGoogleCalendarRead } from "./personal-read-startup.ts";
+import { rejectionOf, tokenReply } from "./personal-read-fixture.ts";
 
 const variable = "OVERSEER_GOOGLE_CALENDAR_READ_CONFIG";
 const tokenUrl = "https://oauth2.googleapis.com/token";
@@ -16,6 +17,8 @@ const config = {
   calendarId: "fixture-calendar@example.invalid",
 };
 const accessToken = "ya29.fixture-access-token";
+const rejection = rejectionOf(variable, config);
+const tokenJson = tokenReply(accessToken, scope);
 const call = { toolCallId: "fixture-call" };
 const unavailable = { kind: "unavailable", reason: "The Calendar read was unavailable" } as const;
 const revoked = { kind: "denied", reason: "Calendar read is no longer authorized" } as const;
@@ -32,15 +35,6 @@ afterEach(async () => {
 
 type Message = { id?: number; method: string; params?: { arguments?: unknown } };
 type TokenReply = () => Response | Promise<Response>;
-
-const tokenJson = (body: Record<string, unknown> = {}) =>
-  Response.json({
-    access_token: accessToken,
-    expires_in: 3599,
-    token_type: "Bearer",
-    scope,
-    ...body,
-  });
 
 async function fixture(contents: unknown = config) {
   const directory = await mkdtemp(join(tmpdir(), "overseer-calendar-read-"));
@@ -89,20 +83,6 @@ async function fixture(contents: unknown = config) {
 
 function invoke(read: NonNullable<ReturnType<typeof configureGoogleCalendarRead>>) {
   return read.bind(() => true).invoke(googleCalendarReadToolName, {}, call);
-}
-
-function rejection(configure: () => unknown) {
-  let error: unknown;
-  try {
-    configure();
-  } catch (reason) {
-    error = reason;
-  }
-  expect(error).toBeInstanceOf(Error);
-  const message = (error as Error).message;
-  expect(message).toContain(variable);
-  for (const secret of Object.values(config)) expect(message).not.toContain(secret);
-  return message;
 }
 
 test("nothing is configured or exchanged unless the owner names a config file", async () => {

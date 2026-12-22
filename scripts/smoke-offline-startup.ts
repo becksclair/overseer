@@ -22,18 +22,12 @@ import { get } from "node:http";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { startBrainRecall } from "./smoke-brain-recall.ts";
+import { freePort } from "../packages/test-support/src/index.ts";
 
 const EXPECTED_HEALTH = {
   ok: true,
   operator: { status: "unavailable", reason: "credential-missing" },
 };
-
-export function freePort(): number {
-  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
-  const port = server.port!;
-  server.stop(true);
-  return port;
-}
 
 /** A proxy that accepts nothing: it only counts who tried to connect. */
 function connectionTrap() {

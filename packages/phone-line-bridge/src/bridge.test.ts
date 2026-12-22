@@ -24,6 +24,7 @@ import {
   type CellularCallStateEvent,
   type VocalisConnectionHealth,
 } from "./protocol.ts";
+import { until } from "@overseer/test-support";
 
 const DEVICE_ID = "px8a1-test-device";
 const BEARER_TOKEN = "test-bearer-token";
@@ -77,16 +78,6 @@ afterAll(() => {
 
 async function flush(ms = 40): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-async function waitFor(predicate: () => boolean, label: string, timeoutMs = 4_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (predicate()) return;
-    await flush(10);
-  }
-  if (predicate()) return;
-  throw new Error(`Timed out waiting for ${label}`);
 }
 
 /** Encodes an unmasked (server -> client) RFC 6455 frame. */
@@ -160,7 +151,7 @@ class FakeVocalisGateway {
   }
 
   async waitForConnection(timeoutMs = 4_000): Promise<GatewayConnection> {
-    await waitFor(() => this.connections.length > 0, "Vocalis gateway connection", timeoutMs);
+    await until(() => this.connections.length > 0, "Vocalis gateway connection", { timeoutMs });
     return this.connection;
   }
 
@@ -613,7 +604,7 @@ describe("PhoneLineBridge cell-state gating", () => {
     for (let i = 0; i < 5; i += 1) fixture.gateway.sendBinary(audioFrame(0x11 + i));
 
     // The frames really arrived over the pinned TLS gateway...
-    await waitFor(
+    await until(
       () => fixture.bridge.gateway.health.captureFramesReceived === 5,
       "five Vocalis capture frames",
     );
@@ -656,7 +647,7 @@ describe("PhoneLineBridge cell-state gating", () => {
 
     // Capture audio arriving during ringing MUST be dropped at the media gate.
     fixture.gateway.sendBinary(audioFrame(0x21));
-    await waitFor(
+    await until(
       () => fixture.bridge.gateway.health.captureFramesReceived === 1,
       "one capture frame while ringing",
     );
@@ -837,7 +828,7 @@ describe("PhoneLineBridge cell-state gating", () => {
     const callerFrameB = audioFrame(0x55);
     fixture.gateway.sendBinary(callerFrameA);
     fixture.gateway.sendBinary(callerFrameB);
-    await waitFor(() => peer.callerAudio.length === 2, "two forwarded caller frames");
+    await until(() => peer.callerAudio.length === 2, "two forwarded caller frames");
 
     expect(peer.callerAudio[0]).toEqual(callerFrameA);
     expect(peer.callerAudio[1]).toEqual(callerFrameB);
@@ -850,7 +841,7 @@ describe("PhoneLineBridge cell-state gating", () => {
     for (let i = 0; i < modelAudio.length; i += 1) modelAudio[i] = i % 200;
     peer.emitModelAudio(modelAudio);
 
-    await waitFor(
+    await until(
       () => fixture.gateway.connection.binaryFrames.length === 1,
       "one playback frame at Vocalis",
     );
@@ -863,7 +854,7 @@ describe("PhoneLineBridge cell-state gating", () => {
     await flush(80);
     expect(fixture.gateway.connection.binaryFrames).toHaveLength(1);
     peer.emitModelAudio(new Uint8Array(960));
-    await waitFor(
+    await until(
       () => fixture.gateway.connection.binaryFrames.length === 2,
       "coalesced second playback frame",
     );
@@ -899,7 +890,7 @@ describe("PhoneLineBridge cell-state gating", () => {
 
     // Audio that arrives after hangup is dropped on the floor.
     fixture.gateway.sendBinary(audioFrame(0x66));
-    await waitFor(
+    await until(
       () => fixture.bridge.gateway.health.captureFramesReceived === 1,
       "post-hangup capture frame",
     );
@@ -976,7 +967,7 @@ describe("PhoneLineBridge cell-state gating", () => {
     const peer = fixture.peers[0]!;
 
     fixture.gateway.connection.socket.destroy();
-    await waitFor(() => peer.closed === false && fixture.bridge.currentCall !== null, "call alive");
+    await until(() => peer.closed === false && fixture.bridge.currentCall !== null, "call alive");
     await flush(100);
 
     expect(fixture.bridge.currentCall?.callId).toBe("cell-call-1");
@@ -1612,34 +1603,34 @@ describe("PhoneLineBridge outputGainDb, session release, and shutdown health flu
       // 3. First assistant greeting frame 250ms after ACTIVE -> records activeToFirstGreetingMs = 265 (15ms createCall + 250ms).
       clockMs += 250;
       peers[0]!.emitModelAudio(speechFrame);
-      await waitFor(() => gateway.connection.binaryFrames.length >= 1, "greeting frame");
+      await until(() => gateway.connection.binaryFrames.length >= 1, "greeting frame");
 
       // 4. Caller barges in 100ms into assistant speech, assistant drops to silence 250ms later -> barge-in latency!
       clockMs += 100;
       gateway.sendBinary(speechFrame);
-      await waitFor(() => peers[0]!.callerAudio.length >= 1, "barge-in caller frame");
+      await until(() => peers[0]!.callerAudio.length >= 1, "barge-in caller frame");
       clockMs += 250;
       peers[0]!.emitModelAudio(silenceFrame);
-      await waitFor(() => gateway.connection.binaryFrames.length >= 2, "assistant silence frame");
+      await until(() => gateway.connection.binaryFrames.length >= 2, "assistant silence frame");
 
       // 5. S6: Quiet listening for 5s while caller keeps sending RX frames -> MUST NOT false-fire duplex_tx_stalled!
       clockMs += 250;
       gateway.sendBinary(silenceFrame);
-      await waitFor(() => peers[0]!.callerAudio.length >= 2, "caller silence frame");
+      await until(() => peers[0]!.callerAudio.length >= 2, "caller silence frame");
       clockMs += 320;
       peers[0]!.emitModelAudio(speechFrame);
-      await waitFor(() => gateway.connection.binaryFrames.length >= 3, "assistant reply frame");
+      await until(() => gateway.connection.binaryFrames.length >= 3, "assistant reply frame");
       for (let i = 0; i < 4; i += 1) {
         clockMs += 1_500;
         gateway.sendBinary(silenceFrame);
-        await waitFor(() => peers[0]!.callerAudio.length >= 3 + i, "quiet listening rx frame");
+        await until(() => peers[0]!.callerAudio.length >= 3 + i, "quiet listening rx frame");
       }
       expect(bridge.checkDuplexHealth()).toBeNull();
       expect(stallEvents).toEqual([]);
 
       // 6. Real RX stall (3500ms without capture frames) -> automatic watchdog timer fires duplex_rx_stalled!
       clockMs += 3_500;
-      await waitFor(() => stallEvents.length === 1, "automatic duplex watchdog stall event");
+      await until(() => stallEvents.length === 1, "automatic duplex watchdog stall event");
       expect(stallEvents).toEqual(["duplex_rx_stalled"]);
 
       await bridge.handleCellularCallState({ state: "ended", callId: "prewarm-call-1" });

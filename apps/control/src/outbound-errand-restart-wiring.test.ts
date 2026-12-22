@@ -36,15 +36,15 @@ import { matchPendingCallbackToolName } from "./outbound-errand.ts";
 import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
 import type { PhoneLineCallStateListener } from "./phone-line-control.ts";
 import { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
-import { createOperatorRuntime, type OperatorRuntimeOptions } from "./runtime.ts";
+import { createOperatorRuntime } from "./runtime.ts";
+import { ControlSocket } from "./phone-runtime-fixture.ts";
+import { FakeRealtime, OWNER_SYNTHETIC_NUMBER } from "./outbound-errand-fixture.ts";
+import { until } from "@overseer/test-support";
 
 // Strictly synthetic RFC / fictional phone numbers (zero real user numbers or vaults).
 const REPAIR_SHOP_NUMBER = "+34900111222";
-const OWNER_SYNTHETIC_NUMBER = "+34600000111";
 
 type Runtime = Awaited<ReturnType<typeof createOperatorRuntime>>;
-type Realtime = NonNullable<OperatorRuntimeOptions["openAiRealtime"]>;
-
 const cleanups: Array<() => void | Promise<void>> = [];
 
 afterEach(async () => {
@@ -57,75 +57,6 @@ afterEach(async () => {
     }
   }
 });
-
-async function until(check: () => boolean, label: string, timeoutMs = 4_000): Promise<void> {
-  const deadline = performance.now() + timeoutMs;
-  while (!check()) {
-    if (performance.now() >= deadline) throw new Error(`Timed out waiting for ${label}`);
-    await Bun.sleep(10);
-  }
-}
-
-class ControlSocket {
-  readonly messages: Array<Record<string, unknown>> = [];
-  readonly #socket: WebSocket;
-
-  private constructor(socket: WebSocket) {
-    this.#socket = socket;
-    socket.addEventListener("message", (event) => {
-      this.messages.push(JSON.parse(String(event.data)) as Record<string, unknown>);
-    });
-  }
-
-  static async open(url: string): Promise<ControlSocket> {
-    const socket = new WebSocket(url);
-    await new Promise<void>((resolve, reject) => {
-      socket.addEventListener("open", () => resolve(), { once: true });
-      socket.addEventListener("error", () => reject(new Error("control socket error")), {
-        once: true,
-      });
-    });
-    return new ControlSocket(socket);
-  }
-
-  send(message: unknown): void {
-    this.#socket.send(JSON.stringify(message));
-  }
-
-  close(): void {
-    this.#socket.close();
-  }
-}
-
-class FakeRealtime implements Realtime {
-  readonly created: Array<Parameters<Realtime["createCall"]>[0]> = [];
-  readonly #active = new Set<string>();
-
-  async createCall(input: Parameters<Realtime["createCall"]>[0]) {
-    this.created.push(input);
-    this.#active.add(input.voiceSessionId);
-    return { answerSdp: "v=0\r\nanswer", providerSessionId: `rtc_${input.voiceSessionId}` };
-  }
-
-  async waitUntilConnected(_input: Parameters<Realtime["waitUntilConnected"]>[0]): Promise<void> {}
-
-  isCallActive(input: Parameters<NonNullable<Realtime["isCallActive"]>>[0]): boolean {
-    return (
-      this.#active.has(input.voiceSessionId) &&
-      input.providerSessionId === `rtc_${input.voiceSessionId}`
-    );
-  }
-
-  async sendFunctionOutput(_input: Parameters<Realtime["sendFunctionOutput"]>[0]): Promise<void> {}
-
-  closeCall(voiceSessionId: string): void {
-    this.#active.delete(voiceSessionId);
-  }
-
-  closeAll(): void {
-    this.#active.clear();
-  }
-}
 
 class StubOperator implements OperatorContract {
   constructor(

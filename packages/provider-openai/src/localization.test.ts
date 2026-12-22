@@ -8,6 +8,7 @@ import {
   formatAnalysisReadoutCommentary,
 } from "./analysis-voice.ts";
 import { LIVE_INTERRUPT_INSTRUCTION, liveInterruptInstruction } from "./client.ts";
+import { until } from "@overseer/test-support";
 
 test.each(["en", "es-ES"] as const)(
   "%s greetings and conversation cues leave pitch open",
@@ -136,14 +137,6 @@ function harness(options: GatewayOptions = {}) {
   };
 }
 
-async function waitFor(predicate: () => boolean, timeoutMs = 2_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (!predicate()) {
-    if (Date.now() > deadline) throw new Error("Timed out waiting for condition");
-    await Bun.sleep(5);
-  }
-}
-
 test("OpenAI Prompt-to-Voice custom IDs serialize as { id } while built-in voices stay strings", async () => {
   const h = harness();
   try {
@@ -192,7 +185,7 @@ test("es-ES call startup uses Spanish greeting, context snapshot header and regi
     expect(developer).not.toContain("The call just connected.");
 
     h.say("Me encantas, guapa.");
-    await waitFor(() =>
+    await until(() =>
       h
         .appends("instructions")
         .some((frame) =>
@@ -226,7 +219,7 @@ test("es-ES Analysis Mode commentary, readout and exit prompts follow the call l
   try {
     await h.create({ voiceSessionId: "voice-es", assistantName: "Marta", language: "es-ES" });
     h.say("Marta, entra en modo análisis");
-    await waitFor(() =>
+    await until(() =>
       h
         .appends("commentary")
         .some((frame) => String(frame.content).includes("Modo análisis activo.")),
@@ -241,7 +234,7 @@ test("es-ES Analysis Mode commentary, readout and exit prompts follow the call l
     ).toBe(false);
 
     h.say("¿Cuántas tareas hay?");
-    await waitFor(() =>
+    await until(() =>
       h
         .appends("commentary")
         .some(
@@ -254,7 +247,7 @@ test("es-ES Analysis Mode commentary, readout and exit prompts follow the call l
 
     const commentaryCountBeforeExit = h.appends("commentary").length;
     h.say("Marta, sal del modo análisis y olvida esto.");
-    await waitFor(() =>
+    await until(() =>
       h
         .appends("instructions")
         .some((frame) =>
@@ -285,7 +278,7 @@ test("an es-ES hangup verdict ends the call with the Spanish ending note", async
     const id = "item_hangup";
     h.say("Bueno, me voy a dormir. Hasta mañana, Marta.");
     h.delegate(id);
-    await waitFor(() =>
+    await until(() =>
       h
         .appends("thinking")
         .some(
@@ -311,7 +304,7 @@ test("es-ES compaction re-seed prompt uses Spanish state lines", async () => {
     await h.create({ voiceSessionId: "voice-es", assistantName: "Marta", language: "es-ES" });
     h.push({ type: "session.usage.updated", context_window: { usage_ratio: 0.95 } });
     h.push({ type: "session.usage.updated", context_window: { usage_ratio: 0.3 } });
-    await waitFor(() =>
+    await until(() =>
       h
         .appends("instructions")
         .some((frame) => String(frame.content).includes("La conversación se acaba de compactar.")),

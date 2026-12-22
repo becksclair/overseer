@@ -15,16 +15,8 @@ import {
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import { SCHEMA_VERSION } from "./ledger-schema.ts";
 import { Ledger } from "./ledger.ts";
+import { scope } from "./daemon-tool-fixture.ts";
 
-const scope: DaemonToolScope = {
-  sessionId: "voice",
-  taskId: "task",
-  dispatchId: "dispatch",
-  threadGeneration: 1,
-  contextEpoch: 1,
-  connectionEpoch: 1,
-  ownerId: "owner",
-};
 const current = () => scope;
 const message = {
   recipient: { name: "Fixture Contact", address: "fixture@example.invalid" },
@@ -110,6 +102,11 @@ function proposed(drafts: DaemonDrafts, body = message.body) {
 
 const decision = (drafts: DaemonDrafts, draft: DraftRevision) =>
   drafts.awaitDecision(draft.draftId, { isCurrent: () => true });
+
+const onSecondCheck = (change: () => DaemonToolScope | undefined) => {
+  let checks = 0;
+  return () => (++checks === 2 ? change() : scope);
+};
 
 test("an older ambiguous address is neither displayed, editable nor sent even with its original hash", async () => {
   const { transport, calls } = fixtureTransport();
@@ -288,10 +285,6 @@ test("a claimed send is refused if its content, channel, expiry or owner changed
     }
     await refuses(editedCard("rerouted"), "send-rerouted", { via: rerouted });
 
-    const onSecondCheck = (change: () => DaemonToolScope | undefined) => {
-      let checks = 0;
-      return () => (++checks === 2 ? change() : scope);
-    };
     await refuses(editedCard("handoff"), "send-handoff", {
       scopeNow: onSecondCheck(() => ({ ...scope, ownerId: "other-owner" })),
     });

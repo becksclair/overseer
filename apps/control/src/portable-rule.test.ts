@@ -14,6 +14,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { freePort } from "@overseer/test-support";
 
 const text = "Prefer metric units.\nUse °C.\n";
 const revision = createHash("sha256").update(text).digest("hex");
@@ -61,13 +62,7 @@ async function fixture() {
     install: (target = destination) =>
       cli(["plugins", "rule", "import", source, path, revision, target]),
     startup(value: string) {
-      const reservation = Bun.serve({
-        hostname: "127.0.0.1",
-        port: 0,
-        fetch: () => new Response(),
-      });
-      const port = reservation.port;
-      reservation.stop(true);
+      const port = freePort();
       return cli([], { OVERSEER_PORT: String(port), OVERSEER_BRAIN_RULE: value });
     },
     async [Symbol.asyncDispose]() {

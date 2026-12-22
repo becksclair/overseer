@@ -4,7 +4,8 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
-    "./cli": "./src/cli.ts"
+    "./cli": "./src/cli.ts",
+    "./testing": "./src/fake-gateway-fixture.ts"
   },
   "scripts": {
     "build": "tsc -b",
@@ -18,6 +19,7 @@
     "zod": "4.6.7"
   },
   "devDependencies": {
+    "@overseer/test-support": "workspace:*",
     "@types/ws": "^8.18.2"
   }
 }

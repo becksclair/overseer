@@ -11,5 +11,8 @@
   "dependencies": {
     "@overseer/protocol": "workspace:*",
     "ws": "8.23.0"
+  },
+  "devDependencies": {
+    "@overseer/test-support": "workspace:*"
   }
 }

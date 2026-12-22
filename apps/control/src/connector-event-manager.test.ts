@@ -24,6 +24,8 @@ import { createControlService } from "./service.ts";
 import { generateWebhookSecret, signStandardWebhook } from "./standard-webhooks.ts";
 import { WatchRuleStore } from "./watch-rule-store.ts";
 import { WatchRulesBroker, type WatchEventRecord } from "./watch-rules.ts";
+import { writeTestPlugin } from "./connector-plugin-fixture.ts";
+import { until } from "@overseer/test-support";
 
 const WHATSAPP_EVENTS: PortableMcpEventDescriptor[] = [
   {
@@ -253,32 +255,6 @@ function startMockMcpEventsServer(initial: MockServerBehavior = {}) {
   };
 }
 
-function writeTestPlugin(pluginsRoot: string, name: string, serverName: string, mcpUrl: string) {
-  const dir = join(pluginsRoot, name);
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(
-    join(dir, "plugin.json"),
-    JSON.stringify({
-      $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
-      name,
-      version: "1.0.0",
-      description: `Test plugin ${name}`,
-    }),
-  );
-  writeFileSync(
-    join(dir, "mcp.json"),
-    JSON.stringify({
-      $schema: "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
-      mcpServers: {
-        [serverName]: {
-          type: "streamable-http",
-          url: mcpUrl,
-        },
-      },
-    }),
-  );
-}
-
 async function createTestHarness(
   options: {
     serverBehavior?: MockServerBehavior;
@@ -410,15 +386,6 @@ async function createTestHarness(
       rmSync(root, { recursive: true, force: true });
     },
   };
-}
-
-async function waitFor(predicate: () => boolean, timeoutMs = 2_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (predicate()) return;
-    await Bun.sleep(10);
-  }
-  throw new Error("Timed out waiting for condition.");
 }
 
 afterEach(() => {
@@ -742,7 +709,7 @@ test("webhook ingress enforces HTTP method, 64 KiB body cap, HMAC/timestamp, env
     expect(okRes.status).toBe(200);
     expect(okRes.headers.get("cache-control")).toBe("no-store");
     expect(await okRes.json()).toEqual({ ok: true });
-    await waitFor(() => received.length === 1);
+    await until(() => received.length === 1);
     expect(received[0]!.receipt.eventId).toBe("evt_1");
     expect(received[0]!.receipt.webhookId).toBe("wh_evt_001");
 
@@ -861,7 +828,7 @@ test("secret rotation verifies with new secret, accepts both secrets during over
     // During overlap window: both old and new secrets verify.
     expect((await deliver("evt_new", newSecret)).status).toBe(200);
     expect((await deliver("evt_old", oldSecret)).status).toBe(200);
-    await waitFor(() => received.length === 2);
+    await until(() => received.length === 2);
     expect(received).toEqual(["evt_new", "evt_old"]);
 
     // After overlap window expires: old secret rejected (401), new secret still works, reconcile clears previousSecret.
@@ -962,7 +929,7 @@ test("reconciler recovers stale pending rows and replays pending receipts on sta
         receipt.webhookId,
       );
     });
-    await waitFor(() => replayed.length === 1);
+    await until(() => replayed.length === 1);
     expect(replayed).toEqual(["evt_pending_replay"]);
     expect(harness.ledger.connectorEvents.listPendingReceipts()).toHaveLength(0);
   } finally {
@@ -1091,7 +1058,7 @@ test("reconciler renews dynamically before refreshBeforeMs, backs off, degrades 
     fakeNowMs = expiredBeforeResume + 10_000;
     harness.mockServer.calls.length = 0;
     await harness.manager.updateSubscription(sub.id, { action: "resume" });
-    await waitFor(
+    await until(
       () =>
         harness.mockServer.calls.filter((c) => c.method === "events/subscribe").length === 1 &&
         (harness.ledger.connectorEvents.getSubscription(sub.id)?.refreshBeforeMs ?? 0) >
@@ -1278,7 +1245,7 @@ test("admin REST routes require authentication while signed webhook ingress work
       body: payload,
     });
     expect(signedWebhook.status).toBe(200);
-    await waitFor(() => received.includes("evt_signed_no_bearer"));
+    await until(() => received.includes("evt_signed_no_bearer"));
 
     // Authenticated PATCH /v1/plugins/events/subscriptions/:id
     const patchRes = await fetch(
@@ -1370,7 +1337,7 @@ test("review hardening: clamps oversized catalogs, caps short server leases with
       };
     };
     const firstRotation = harness.manager.rotateSecret(sub.id);
-    await waitFor(() => harness.mockServer.calls.some((c) => c.method === "events/subscribe"));
+    await until(() => harness.mockServer.calls.some((c) => c.method === "events/subscribe"));
     await expect(harness.manager.rotateSecret(sub.id)).rejects.toThrow("in flight");
     releaseFirstRotate();
     await firstRotation;
@@ -1533,7 +1500,7 @@ test("Bugbot & security hardening: sub-60s lease cap, revocation retry/cleanup, 
       server: "connector",
       eventName: "whatsapp.chat_activity",
     });
-    await waitFor(() => harness.mockServer.calls.some((c) => c.method === "events/subscribe"));
+    await until(() => harness.mockServer.calls.some((c) => c.method === "events/subscribe"));
     // Trigger revocation generation bump (simulating concurrent disable/replace/OAuth disconnect)
     // before the in-flight subscribe RPC returns -> must cancel & send compensating unsubscribe.
     await harness.manager.revokeForPlugin("whatsapp");
@@ -1572,7 +1539,7 @@ test("Bugbot & security hardening: sub-60s lease cap, revocation retry/cleanup, 
         () => undefined,
         (error: unknown) => error,
       );
-    await waitFor(() => harness.mockServer.calls.some((c) => c.method === "events/subscribe"));
+    await until(() => harness.mockServer.calls.some((c) => c.method === "events/subscribe"));
     await harness.pluginManager.setEnabled({ plugin: "whatsapp", enabled: false });
     releaseDisableRace();
     expect(await disableRaceOutcome).toBeInstanceOf(Error);
@@ -1613,7 +1580,7 @@ test("Bugbot & security hardening: sub-60s lease cap, revocation retry/cleanup, 
       .finally(() => {
         subscribeSettled = true;
       });
-    await waitFor(() => harness.mockServer.calls.some((c) => c.method === "events/subscribe"));
+    await until(() => harness.mockServer.calls.some((c) => c.method === "events/subscribe"));
 
     const closePromise = harness.manager.close();
     releaseClosingRpc();
@@ -1676,7 +1643,7 @@ test("end-to-end signed webhook flows through ConnectorEventManager -> Connector
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ ok: true });
 
-    await waitFor(
+    await until(
       () =>
         harness.ledger.connectorEvents.listReceiptsForSubscription(sub.id)[0]?.dispatchState ===
         "dispatched",

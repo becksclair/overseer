@@ -1,12 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { Ledger } from "./ledger.ts";
-import { startBoundSession } from "./test-support.ts";
+import { startBoundSession, VALID_PNG } from "./test-support.ts";
 import { createControlService } from "./service.ts";
 import { SnapshotStore } from "./snapshot-store.ts";
-
-const VALID_PNG = Buffer.from([
-  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
-]);
 
 describe("Snapshot HTTP fence and TaskSteer canary exclusion (Phase 1a)", () => {
   test("POST and DELETE /v1/sessions/:id/snapshots enforce desktop connection fence and purge on disconnect", async () => {

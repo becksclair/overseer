@@ -936,3 +936,7 @@ export async function answerTo(inbox: Inbox, commandId: string) {
       return message;
   }
 }
+
+export const settle = async () => {
+  for (let i = 0; i < 5; i++) await Bun.sleep(0);
+};

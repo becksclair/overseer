@@ -2,6 +2,7 @@
  * Spoken phrases through the real gateway, runtime, desktop binding and screen service adapter.
  * Only the Mac service and the model are fixtures. Nothing native is reached.
  */
+
 import { afterEach, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -28,6 +29,7 @@ import type {
   SkyOutcome,
   SkyWindow,
 } from "./sky-desktop-native.ts";
+import { until } from "@overseer/test-support";
 
 const scroll = (direction: "up" | "down", amount: "step" | "half" | "page"): DesktopPhrase => ({
   kind: "scroll",
@@ -64,14 +66,6 @@ afterEach(async () => {
   if (previousTrace === undefined) delete process.env.OVERSEER_DESKTOP_EVAL_TRACE;
   else process.env.OVERSEER_DESKTOP_EVAL_TRACE = previousTrace;
 });
-
-async function until(read: () => boolean, what: string) {
-  const deadline = Date.now() + 4_000;
-  while (!read()) {
-    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
-    await Bun.sleep(5);
-  }
-}
 
 /** A real image, because the Brain re-encodes what it is sent. The digest carries the change. */
 const png = Buffer.from(

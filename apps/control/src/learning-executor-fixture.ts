@@ -2,6 +2,7 @@
  * Test support for scheduled learning runs, shared by the in-process tests and the separate
  * daemon processes they start. The daemon never imports it.
  */
+
 import { BRAIN_PROVIDER } from "@overseer/brain-operator";
 import type { OperatorContract } from "@overseer/operator-contract";
 import type { Ledger } from "./ledger.ts";
@@ -214,3 +215,12 @@ export function learningParts(
   });
   return { manager: brain.manager, executor: learning };
 }
+
+/** A process on this host that has exited. */
+export async function goneOwner(self: RoutineOwner): Promise<RoutineOwner> {
+  const exited = Bun.spawn([process.execPath, "--eval", ""]);
+  await exited.exited;
+  return { ...self, instance: "gone", pid: exited.pid, started: "Thu Jan  1 00:00:00 2026" };
+}
+
+export const tandem = { provider: "openai-codex", model: "gpt-6.2-sol", effort: "high" };

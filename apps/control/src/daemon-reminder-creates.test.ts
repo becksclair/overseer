@@ -8,16 +8,8 @@ import { createReminderTool, DaemonReminderCreates } from "./daemon-reminder-cre
 import { SCHEMA_VERSION } from "./ledger-schema.ts";
 import { Ledger } from "./ledger.ts";
 import { createControlService } from "./service.ts";
+import { scope } from "./daemon-tool-fixture.ts";
 
-const scope: DaemonToolScope = {
-  sessionId: "voice",
-  taskId: "task",
-  dispatchId: "dispatch",
-  threadGeneration: 1,
-  contextEpoch: 1,
-  connectionEpoch: 1,
-  ownerId: "owner",
-};
 const current = () => scope;
 const MINUTE = 60_000;
 /** 14:30 UTC is 09:30 in New York in January. */

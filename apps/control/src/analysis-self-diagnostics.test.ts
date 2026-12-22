@@ -19,14 +19,7 @@ import {
 import { createAnalysisToolBinding } from "./analysis-tools.ts";
 import { Ledger } from "./ledger.ts";
 import { createOperatorRuntime } from "./runtime.ts";
-
-async function until(read: () => boolean) {
-  const deadline = Date.now() + 5_000;
-  while (!read()) {
-    if (Date.now() >= deadline) throw new Error("condition timeout");
-    await Bun.sleep(5);
-  }
-}
+import { until } from "@overseer/test-support";
 
 const OPERATOR_MODEL: OperatorModelSelection = {
   instanceId: "test",

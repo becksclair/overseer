@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { googleContactsReadToolName } from "./google-contacts-read.ts";
 import { configureGoogleContactsRead } from "./personal-read-startup.ts";
+import { scopeOf, rejectionOf, tokenReply } from "./personal-read-fixture.ts";
 
 const variable = "OVERSEER_GOOGLE_CONTACTS_READ_CONFIG";
 const tokenUrl = "https://oauth2.googleapis.com/token";
@@ -15,15 +16,8 @@ const config = {
   groupResourceName: "contactGroups/fixtureGroup",
 };
 const accessToken = "ya29.fixture-contacts-access";
-const scopeOf = (taskId: string) => ({
-  sessionId: "voice",
-  taskId,
-  dispatchId: `dispatch-${taskId}`,
-  threadGeneration: 1,
-  contextEpoch: 1,
-  connectionEpoch: 1,
-  ownerId: "desktop",
-});
+const rejection = rejectionOf(variable, config);
+const tokenJson = tokenReply(accessToken, scope);
 const call = { toolCallId: "fixture-call" };
 const revoked = { kind: "denied", reason: "Contacts read is no longer authorized" };
 const unavailable = { kind: "unavailable", reason: "The Contacts read was unavailable" };
@@ -32,15 +26,6 @@ const directories: string[] = [];
 afterEach(async () => {
   await Promise.all(directories.splice(0).map((path) => rm(path, { recursive: true })));
 });
-
-const tokenJson = (body: Record<string, unknown> = {}) =>
-  Response.json({
-    access_token: accessToken,
-    expires_in: 3599,
-    token_type: "Bearer",
-    scope,
-    ...body,
-  });
 
 async function fixture(contents: unknown = config) {
   const directory = await mkdtemp(join(tmpdir(), "overseer-contacts-read-"));
@@ -84,20 +69,6 @@ async function fixture(contents: unknown = config) {
   const configure = (environment: NodeJS.ProcessEnv = { [variable]: path }) =>
     configureGoogleContactsRead(environment, { fetch, now: () => 0 });
   return { directory, path, state, tokenRequests, people, configure };
-}
-
-function rejection(configure: () => unknown) {
-  let error: unknown;
-  try {
-    configure();
-  } catch (reason) {
-    error = reason;
-  }
-  expect(error).toBeInstanceOf(Error);
-  const message = (error as Error).message;
-  expect(message).toContain(variable);
-  for (const secret of Object.values(config)) expect(message).not.toContain(secret);
-  return message;
 }
 
 test("nothing is configured or exchanged unless the owner names a config file", async () => {

@@ -2,6 +2,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { freePort } from "../packages/test-support/src/index.ts";
 
 function secret() {
   return randomBytes(32).toString("base64url");
@@ -99,9 +100,7 @@ export async function startDisposableAndroidAcceptanceDaemon(
   if (options.apparitionLab && !options.emulatorLoopback)
     throw new Error("Scene lab requires an emulator");
   const normalizedRepositoryRoot = resolve(repositoryRoot);
-  const reservation = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
-  const daemonPort = reservation.port;
-  reservation.stop(true);
+  const daemonPort = freePort();
   const route = options.emulatorLoopback ? undefined : await disposableTailnetRoute();
   const temporary = await mkdtemp(join(tmpdir(), "overseer-android-acceptance-"));
   const database = join(temporary, "overseer.sqlite");
