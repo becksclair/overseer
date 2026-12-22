@@ -135,6 +135,12 @@ public final class WearPhoneService extends WearableListenerService {
         }
     }
 
+    static void locationChanged(boolean enabled) {
+        Bootstrap active = control;
+        if (active != null && active.ready && active.socket != null)
+            active.socket.send(CallLocality.sharingFrame(active.session, active.epoch, enabled).toString());
+    }
+
     static void motionChanged(JSONObject motion) {
         Network.IO.execute(() -> {
             Bootstrap active = control;
@@ -1292,6 +1298,7 @@ public final class WearPhoneService extends WearableListenerService {
                     if (epoch > 0 && session.equals(event.getString("sessionId")) && epoch == event.getInt("connectionEpoch")
                         && "SessionReady".equals(event.optString("type")) && event.getJSONObject("payload").getBoolean("resumed")) {
                         ready = true;
+                        socket.send(CallLocality.sharingFrame(session, epoch, CallLocality.enabled(context)).toString());
                         gate.countDown();
                     }
                 }

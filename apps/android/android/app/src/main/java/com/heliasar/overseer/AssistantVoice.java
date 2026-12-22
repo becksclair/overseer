@@ -234,11 +234,28 @@ final class AssistantVoice {
     static void screenOff() {
         AssistantScenes.screenOff();
         AssistantScreenPlugin.clearCapture(null);
-        if (reused != null) reused.location().screenOff();
+        stopCallLocation();
+        AssistantVoice owner = current;
+        if (owner != null && owner.live == null) owner.finish("Unlock your phone to start Overseer voice.");
+    }
+
+    static void locationChanged(boolean enabled) {
+        if (!enabled && reused != null) reused.location().unavailableNow();
         AssistantVoice owner = current;
         if (owner == null) return;
-        if (owner.live == null) owner.finish("Unlock your phone to start Overseer voice.");
-        else {
+        Binding binding = owner.controlBinding;
+        if (binding != null)
+            owner.control.send(CallLocality.sharingFrame(binding.sessionId(), binding.epoch(), enabled));
+        if (!enabled) {
+            owner.locality.clear();
+            if (owner.placeFix != null) owner.placeFix.unavailable();
+        }
+    }
+
+    private static void stopCallLocation() {
+        if (reused != null) reused.location().screenOff();
+        AssistantVoice owner = current;
+        if (owner != null) {
             owner.locality.clear();
             if (owner.placeFix != null) {
                 owner.placeFix.cancel();
@@ -416,8 +433,7 @@ final class AssistantVoice {
     }
 
     private static boolean allowsLocation(Context app) {
-        return unlocked(app) && app.getSharedPreferences("phone-location", Context.MODE_PRIVATE)
-            .getBoolean("during-calls", true)
+        return unlocked(app) && CallLocality.enabled(app)
             && (app.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
                 || app.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED);
     }

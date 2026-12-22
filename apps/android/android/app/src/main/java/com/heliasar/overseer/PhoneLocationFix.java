@@ -54,6 +54,8 @@ final class PhoneLocationFix {
         complete.accept(fix, error);
     }
 
+    void unavailable() { finish(null, "Call location is off."); }
+
     void cancel() {
         active = false;
         main.removeCallbacks(timeout);

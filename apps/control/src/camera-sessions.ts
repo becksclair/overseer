@@ -299,6 +299,8 @@ export interface CameraUpload {
   moveId?: number;
   nativeShare?: string;
   luma: { width: number; height: number; data: Uint8Array };
+  /** Increments whenever this camera revokes location, including across rapid off/on. */
+  locationGeneration?: number;
   /** Optional mobile spatial pose. Stays in memory only; never logged or persisted. */
   pose?: FramePose;
 }
@@ -382,6 +384,7 @@ interface Camera {
   questions: number;
   failures: number;
   latestLuma?: { width: number; height: number; data: Uint8Array };
+  locationGeneration: number;
   latestPose?: FramePose;
   lastStablePose?: FramePose;
   lastPoseTracedAt: number;
@@ -556,6 +559,11 @@ export class CameraSessions {
   readonly #cameras = new Map<string, Camera>();
   /** Cameras that were stopped. A frame still on its way must not switch one back on. */
   readonly #stopped = new Set<string>();
+  // A revocation can overtake the first frame while the service is reading its body.
+  readonly #pendingRevocations = new Map<
+    string,
+    { cameraId: string; epoch: number; generation: number }
+  >();
   /** Per-provider-leg sender states keyed by `voiceSessionId -> (providerSessionId | PENDING_LEG_KEY)`. */
   readonly #legsBySession = new Map<string, Map<string, InternalVideoSenderLeg>>();
   /** Active leg key (`providerSessionId` or `PENDING_LEG_KEY`) per `voiceSessionId`. */
@@ -574,6 +582,26 @@ export class CameraSessions {
     this.#lostAfterMs = Math.max(10, options.lostAfterMs ?? LOST_AFTER_MS);
   }
 
+  revokeLocation(sessionId: string, cameraId: string, epoch: number, generation: number): void {
+    if (this.#stopped.has(cameraId)) return;
+    const camera = this.#cameras.get(sessionId);
+    if (!camera || camera.cameraId !== cameraId || camera.connectionEpoch !== epoch) {
+      const prior = this.#pendingRevocations.get(sessionId);
+      if (prior?.cameraId !== cameraId || prior.epoch !== epoch || prior.generation < generation)
+        this.#pendingRevocations.set(sessionId, { cameraId, epoch, generation });
+      return;
+    }
+    if (generation <= camera.locationGeneration) return;
+    camera.locationGeneration = generation;
+    if (camera.latestPose) delete camera.latestPose.location;
+    delete camera.lastLocationSource;
+    camera.lookRayAbort.abort();
+    camera.lookRayAbort = new AbortController();
+    camera.lookRayInFlight = false;
+    this.#options.lookRayPlaces?.clearSession(sessionId);
+    this.#options.spatialTrace?.clearSession(sessionId);
+  }
+
   /** Takes a local camera frame into RAM. False means this camera was stopped. */
   frame(upload: CameraUpload): boolean {
     if (this.#stopped.has(upload.cameraId)) return false;
@@ -587,6 +615,17 @@ export class CameraSessions {
     }
     camera ??= this.#start(upload);
     if (camera.nativeShare !== upload.nativeShare) return false;
+
+    const pending = this.#pendingRevocations.get(upload.sessionId);
+    if (pending?.cameraId === upload.cameraId && pending.epoch === upload.connectionEpoch) {
+      camera.locationGeneration = pending.generation;
+      this.#pendingRevocations.delete(upload.sessionId);
+    }
+    // Every frame repeats the revocation in case the immediate PATCH was lost.
+    const generation = upload.locationGeneration ?? 0;
+    if (generation > camera.locationGeneration)
+      this.revokeLocation(upload.sessionId, upload.cameraId, upload.connectionEpoch, generation);
+    if (generation < camera.locationGeneration && upload.pose) delete upload.pose.location;
 
     const arrivedAt = this.#now();
     camera.lastArrivedAt = arrivedAt;
@@ -604,6 +643,9 @@ export class CameraSessions {
     camera.frames += 1;
     camera.latestLuma = upload.luma;
 
+    // Only the live pose needs coordinates. Keep them out of replay frames and examiners.
+    const orientation = upload.pose && { ...upload.pose };
+    if (orientation) delete orientation.location;
     const stable = isMotionStable(upload.pose);
     const frame: CameraFrame = {
       id: `f-${String(camera.frames).padStart(6, "0")}`,
@@ -613,7 +655,7 @@ export class CameraSessions {
       ...(upload.moveId !== undefined ? { moveId: upload.moveId } : {}),
       width: upload.width,
       height: upload.height,
-      ...(upload.pose ? { pose: upload.pose } : {}),
+      ...(orientation ? { pose: orientation } : {}),
     };
 
     let frameSharpness: number | undefined;
@@ -699,7 +741,7 @@ export class CameraSessions {
             turnDescription,
           });
         }
-        camera.lastStablePose = upload.pose;
+        camera.lastStablePose = orientation;
         if (upload.pose.facing === "environment") this.#refreshLookRay(camera, upload.pose);
       }
     }
@@ -1849,10 +1891,11 @@ export class CameraSessions {
 
     let spatialContext: string | undefined;
     if (this.#options.lookRayPlaces && camera.latestPose) {
+      const location = camera.lookRayAbort.signal;
       const pose = camera.latestPose;
       try {
         const resolved = await this.#options.lookRayPlaces.resolve(sessionId, pose, signal);
-        if (!signal?.aborted && this.#cameras.get(sessionId) === camera) {
+        if (!location.aborted && !signal?.aborted && this.#cameras.get(sessionId) === camera) {
           spatialContext = resolved.context;
           const poseSummary = summarizeFramePose(pose, isMotionStable(pose));
           this.#options.spatialTrace?.record(sessionId, {
@@ -1862,7 +1905,8 @@ export class CameraSessions {
           });
         }
       } catch {
-        spatialContext = this.#options.lookRayPlaces.peekCached(sessionId, pose)?.context;
+        if (!location.aborted)
+          spatialContext = this.#options.lookRayPlaces.peekCached(sessionId, pose)?.context;
       }
     }
 
@@ -1986,20 +2030,22 @@ export class CameraSessions {
     const askedAtMs = camera.clock.now();
     let spatialContext: string | undefined;
     if (this.#options.lookRayPlaces && camera.latestPose) {
+      const location = camera.lookRayAbort.signal;
       try {
         const resolved = await this.#options.lookRayPlaces.resolve(
           sessionId,
           camera.latestPose,
           signal,
         );
-        if (!signal?.aborted && this.#cameras.get(sessionId) === camera) {
+        if (!location.aborted && !signal?.aborted && this.#cameras.get(sessionId) === camera) {
           spatialContext = resolved.context;
         }
       } catch {
-        spatialContext = this.#options.lookRayPlaces.peekCached(
-          sessionId,
-          camera.latestPose,
-        )?.context;
+        if (!location.aborted)
+          spatialContext = this.#options.lookRayPlaces.peekCached(
+            sessionId,
+            camera.latestPose,
+          )?.context;
       }
     }
     if (signal?.aborted || this.#cameras.get(sessionId) !== camera) return undefined;
@@ -2038,6 +2084,7 @@ export class CameraSessions {
 
   /** The call ended, or the session was deleted. */
   closeSession(sessionId: string): void {
+    this.#pendingRevocations.delete(sessionId);
     const camera = this.#cameras.get(sessionId);
     if (camera) this.#end(camera);
 
@@ -2071,6 +2118,8 @@ export class CameraSessions {
 
   /** A window disconnected. A camera or video sender from a newer connection stays on. */
   closeConnection(sessionId: string, connectionEpoch: number): void {
+    if (this.#pendingRevocations.get(sessionId)?.epoch === connectionEpoch)
+      this.#pendingRevocations.delete(sessionId);
     const camera = this.#cameras.get(sessionId);
     if (camera?.connectionEpoch === connectionEpoch) this.#end(camera);
     const leg = this.#getActiveLeg(sessionId);
@@ -2084,6 +2133,7 @@ export class CameraSessions {
    * active screen-share senders, and call standby state.
    */
   closeAll(): void {
+    this.#pendingRevocations.clear();
     for (const camera of this.#cameras.values()) this.#end(camera);
     for (const sessionId of this.#activeLegKey.keys()) {
       this.stopVideoSender(sessionId, { source: "camera" });
@@ -2116,6 +2166,7 @@ export class CameraSessions {
       frames: 0,
       questions: 0,
       failures: 0,
+      locationGeneration: 0,
       lastPoseTracedAt: Number.NEGATIVE_INFINITY,
       lookRayInFlight: false,
       lookRayAbort: new AbortController(),
@@ -2171,7 +2222,7 @@ export class CameraSessions {
       })
       .catch(() => {})
       .finally(() => {
-        camera.lookRayInFlight = false;
+        if (!signal.aborted) camera.lookRayInFlight = false;
       });
   }
 

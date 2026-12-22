@@ -21,6 +21,34 @@ import java.util.function.Consumer;
 
 /** Activity-scoped locality cache. A startup warm-up and a concurrent call share one lookup. */
 final class CallLocality {
+    // The preference and its consumers live on the main looper. Permission prompts are
+    // owned by PhoneActions, so a camera also needs the result of an in-call grant.
+    private static final LinkedHashSet<Runnable> observers = new LinkedHashSet<>();
+
+    static android.content.SharedPreferences preferences(Context context) {
+        return context.getSharedPreferences("phone-location", Context.MODE_PRIVATE);
+    }
+
+    static boolean enabled(Context context) {
+        return preferences(context).getBoolean("during-calls", true);
+    }
+
+    static void setEnabled(Context context, boolean enabled) {
+        preferences(context).edit().putBoolean("during-calls", enabled).apply();
+        notifyChanged();
+    }
+
+    static JSObject sharingFrame(String session, int epoch, boolean enabled) {
+        return new JSObject().put("type", "call.location").put("sessionId", session)
+            .put("connectionEpoch", epoch).put("enabled", enabled);
+    }
+
+    static void observe(Runnable listener) { observers.add(listener); }
+    static void removeObserver(Runnable listener) { observers.remove(listener); }
+    static void notifyChanged() {
+        for (Runnable listener : new ArrayList<>(observers)) listener.run();
+    }
+
     private final Context context;
     private final Handler main;
     private final ExecutorService legacyGeocoder = Executors.newSingleThreadExecutor();

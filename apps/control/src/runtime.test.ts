@@ -1897,6 +1897,56 @@ describe("local context at call startup", () => {
     }
   });
 
+  test("revoking call location fences startup and re-enabling requests fresh locality", async () => {
+    const fixture = await localCallFixture({ fetchLocalWeather: async () => undefined });
+    try {
+      const call = await fixture.begin();
+      await call.sharing(false);
+      await call.located();
+      expect((await call.signal("POST")).ok).toBeTrue();
+      expect(JSON.stringify(fixture.gateway.backgrounds)).not.toContain("Test Borough");
+      await call.sharing(true);
+      await call.replyToRefresh({
+        status: "local_context",
+        locality: "New Borough",
+        observedAt: new Date().toISOString(),
+      });
+      await until(() =>
+        fixture.gateway.backgrounds.some((item) => item.brief.includes("New Borough")),
+      );
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test("revoking call location removes locality from later tasks and ignores late weather", async () => {
+    const weather = Promise.withResolvers<WeatherObservation>();
+    const fixture = await localCallFixture({ fetchLocalWeather: () => weather.promise });
+    try {
+      const call = await fixture.begin();
+      await call.located();
+      expect((await call.signal("POST")).ok).toBeTrue();
+      await call.sharing(false);
+      weather.resolve(observation("Synthetic sunshine"));
+      await fixture.runtime.handleOpenAiFunctionCall({
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_1",
+        providerCallId: "location-cleared",
+        name: "delegate_to_operator",
+        instruction: "Check status",
+      });
+      await until(() => fixture.operator.actions.length > 0);
+      const action = fixture.operator.actions[0];
+      if (action?.kind !== "prompt") throw new Error("Missing operator prompt");
+      expect(action.deviceContext).not.toContain("Test Borough");
+      expect(
+        fixture.gateway.backgrounds.some((item) => item.brief.includes("Synthetic sunshine")),
+      ).toBeFalse();
+    } finally {
+      await fixture.close();
+    }
+  });
+
   test("explicit null call.motion clears active motion state and updates background", async () => {
     const fixture = await localCallFixture({
       fetchLocalWeather: async () => undefined,

@@ -166,7 +166,10 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
   }
 
   @objc func callLocation(_ call: CAPPluginCall) {
-    Task { @MainActor in locality.configure(call) }
+    Task { @MainActor in
+      locality.configure(call)
+      if call.getBool("enabled") != nil { control?.sendLocationSharing() }
+    }
   }
 
   @MainActor private var control: Control?

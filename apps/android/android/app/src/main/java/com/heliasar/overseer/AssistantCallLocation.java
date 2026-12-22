@@ -14,6 +14,7 @@ final class AssistantCallLocation {
     private static final class Pending {
         final String id;
         Runnable cancel;
+        Consumer<JSObject> reply;
 
         Pending(String id) { this.id = id; }
     }
@@ -37,11 +38,18 @@ final class AssistantCallLocation {
         }
         Pending request = new Pending(id);
         pending = request;
+        request.reply = reply;
         request.cancel = sample.apply(result -> {
             if (pending != request) return;
             pending = null;
             reply.accept(allowed.getAsBoolean() ? result : unavailable());
         });
+    }
+
+    void unavailableNow() {
+        Pending request = pending;
+        screenOff();
+        if (request != null) request.reply.accept(unavailable());
     }
 
     void release() {

@@ -10,8 +10,10 @@ import UIKit
   private var reply: (([String: Any]) -> Void)?
   private var timeout: Task<Void, Never>?
   private var lookupID: UUID?
-  private let key = "shareCallLocation"
-  private var enabled: Bool { UserDefaults.standard.object(forKey: key) as? Bool ?? true }
+  private static let key = "shareCallLocation"
+  static let changed = Notification.Name("OverseerCallLocationChanged")
+  static var sharingEnabled: Bool { UserDefaults.standard.object(forKey: key) as? Bool ?? true }
+  private var enabled: Bool { Self.sharingEnabled }
   private var allowed: Bool {
     manager.authorizationStatus == .authorizedWhenInUse
       || manager.authorizationStatus == .authorizedAlways
@@ -30,8 +32,9 @@ import UIKit
 
   func configure(_ call: CAPPluginCall) {
     if let value = call.getBool("enabled") {
-      UserDefaults.standard.set(value, forKey: key)
+      UserDefaults.standard.set(value, forKey: Self.key)
       if !value { cancel() }
+      NotificationCenter.default.post(name: Self.changed, object: nil)
     }
     if call.getBool("settings") == true, let url = URL(string: UIApplication.openSettingsURLString)
     {
@@ -48,6 +51,7 @@ import UIKit
 
   func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
     if !allowed { cancel() }
+    NotificationCenter.default.post(name: Self.changed, object: nil)
     guard manager.authorizationStatus != .notDetermined else { return }
     for call in permissionCalls { call.resolve(preferences) }
     permissionCalls.removeAll()

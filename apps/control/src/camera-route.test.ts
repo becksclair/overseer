@@ -607,6 +607,36 @@ describe("camera route", () => {
     const desktopHijack = await uploadFrame(500, "Bearer admin", { "x-client-id": "desktop-1" });
     expect(desktopHijack.status).toBe(403);
 
+    const located = {
+      "x-camera-pose": JSON.stringify({
+        facing: "user",
+        pitchDeg: 8,
+        location: { latitude: 40, longitude: -3, source: "gps" },
+      }),
+    };
+    expect((await uploadFrame(510, "Bearer ipad", located)).status).toBe(204);
+    expect(camera.latestPose("ipad-sess-1")?.location).toBeDefined();
+    const revoke = () =>
+      fetch(`http://127.0.0.1:${runtime.port}/v1/sessions/ipad-sess-1/camera`, {
+        method: "PATCH",
+        headers: {
+          Authorization: "Bearer ipad",
+          "x-connection-epoch": String(epoch),
+          "x-camera-id": "skadi-cam-01",
+          "x-location-generation": "1",
+        },
+      });
+    expect((await revoke()).status).toBe(204);
+    expect(camera.latestPose("ipad-sess-1")?.location).toBeUndefined();
+    expect(camera.latestFrame("ipad-sess-1")?.pose?.location).toBeUndefined();
+    expect((await uploadFrame(520, "Bearer ipad", located)).status).toBe(204);
+    expect(camera.latestPose("ipad-sess-1")).toEqual({ facing: "user", pitchDeg: 8 });
+    expect(
+      (await uploadFrame(530, "Bearer ipad", { ...located, "x-location-generation": "1" })).status,
+    ).toBe(204);
+    expect((await revoke()).status).toBe(204);
+    expect(camera.latestPose("ipad-sess-1")?.location).toBeDefined();
+
     // Ending the mobile voice call closes the camera and returns 503 for subsequent starts.
     const endCall = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
       method: "DELETE",

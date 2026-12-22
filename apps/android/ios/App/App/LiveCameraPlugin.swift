@@ -390,7 +390,7 @@ final class LiveCameraPlugin: CAPPlugin, CAPBridgedPlugin {
 
   @MainActor
   private func needsTemporaryFullAccuracyPrompt() -> Bool {
-    guard GeospatialBurstLocalizer.isConfigured,
+    guard CallLocality.sharingEnabled, GeospatialBurstLocalizer.isConfigured,
       !requestedTempFullAccuracy,
       !awaitingLocationAccuracyPrompt
     else { return false }

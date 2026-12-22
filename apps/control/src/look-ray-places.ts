@@ -202,6 +202,7 @@ export class LookRayPlacesResolver {
     };
 
     const run = async (): Promise<NearbyPlace[] | undefined> => {
+      if (controller.signal.aborted) return undefined;
       let timer: ReturnType<typeof setTimeout> | undefined;
       let timedOut = false;
       try {
