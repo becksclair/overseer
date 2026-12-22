@@ -333,7 +333,8 @@ describe("runPhoneLineBridgeCli", () => {
       recordCalls: false,
     });
 
-    // Audio frames now forward into the WebRTC peer.
+    // Audio frames now forward into the WebRTC peer, once the bridge has applied the answer.
+    await until(() => runner.bridge.mediaGate.mediaGateOpen, "the media gate to open");
     gatewaySocket!.write(encodeUnmaskedServerFrame(0x2, audioFrame));
     await until(() => forwardedCallerFrames.length >= 1);
 
