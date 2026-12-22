@@ -395,3 +395,24 @@ test("an unresolved overlap stays hidden without repeatedly embedding the same s
     tracker.stop();
   }
 });
+
+test("an expired renewal gets one immediate fresh attempt without retrying stale batches continuously", async () => {
+  const { tracker, frame, shown } = fixture();
+  const next = () => frame([box(0.3)]);
+  await tracker.verified(next(), 0);
+  for (let i = 0; i < 5; i++) await tracker.track(next());
+  const renewal = next();
+  expect(tracker.needsVerification(renewal)).toBeTrue();
+  tracker.beginVerification(renewal);
+  for (let i = 0; i < 5; i++) await tracker.track(next());
+  await tracker.verified(renewal, 0);
+  expect(shown.at(-1)?.box).toBeUndefined();
+  const retry = next();
+  expect(tracker.needsVerification(retry)).toBeTrue();
+  tracker.beginVerification(retry);
+  for (let i = 0; i < 5; i++) next();
+  await tracker.verified(retry, 0);
+  expect(shown.at(-1)?.box).toBeUndefined();
+  expect(tracker.needsVerification(next())).toBeFalse();
+  tracker.stop();
+});
