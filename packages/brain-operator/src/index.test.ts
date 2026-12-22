@@ -1201,6 +1201,8 @@ describe("brain operator", () => {
     const events = await subscribe(operator);
     await operator.dispatch({ kind: "prompt", text: "one", commandId: "c1" });
     await untilTerminal(events);
+    // Slow enough that "three" always arrives while "two" is still being answered.
+    fixture.pace(20);
     await operator.dispatch({ kind: "prompt", text: "two", commandId: "c2" });
     await operator.dispatch({ kind: "prompt", text: "three", commandId: "c3", delivery: "steer" });
     const run = await untilTerminal(events);
