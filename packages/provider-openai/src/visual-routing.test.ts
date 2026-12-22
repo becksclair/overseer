@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { until } from "@overseer/test-support";
 import {
   OpenAiLiveGateway,
   type FunctionCall,
@@ -2437,6 +2438,7 @@ describe("OpenAiLiveGateway with the camera on", () => {
         askAloud(socket, words);
         if (handedOff) handOff(socket, "del_1");
         await Bun.sleep(600);
+        await until(() => visualQuestions.length + functionCalls.length > 0, "the routed request");
         if (verdict === "visual") expect(visualQuestions).toMatchObject([{ camera: true }]);
         else expect(functionCalls).toMatchObject([{ name: "delegate_to_operator" }]);
         gateway.closeAll();

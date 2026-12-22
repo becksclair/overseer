@@ -38,6 +38,7 @@ async function launch(runner: (typeof runners)["gemini"], fails = "nothing") {
     "bin/adb": `echo "adb $*" >> "${log}"
       if [ "$1" = devices ]; then
         printf 'emulator-5554\\tdevice\\n'
+        [ "$FAILS" = discovery ] && { echo "adb is broken" >&2; exit 5; }
         [ -f "${pid}" ] && printf 'emulator-5556\\tdevice\\n'
       fi
       case "$*" in
@@ -46,6 +47,7 @@ async function launch(runner: (typeof runners)["gemini"], fails = "nothing") {
       esac
       exit 0`,
     "emulator/emulator": `echo "emulator $1 $QEMU_AUDIO_DRV $(($(wc -c < qemu_in.wav)))" >> "${log}"
+      echo "output $QEMU_WAV_PATH from $PWD" >> "${log}"
       [ "$FAILS" = boot ] && { echo "no such device" >&2; exit 3; }
       echo $$ > "${pid}.new" && mv "${pid}.new" "${pid}"
       exec sleep 30`,
@@ -101,6 +103,8 @@ test.each(Object.values(runners))(
 
     const { calls } = result;
     expect(calls).toContain(`emulator ${runner.avd} wav ${runner.inputBytes}`);
+    // The spoken reply is recorded beside the input, in the folder that is removed afterwards.
+    expect(calls.join("\n")).toMatch(/^output (\S+)\/qemu_out\.wav from \S*\1$/mu);
     const install = calls.indexOf("bun run android:install");
     const acceptance = calls.indexOf(`bun ${runner.acceptance}`);
     expect(install).toBeGreaterThan(calls.indexOf("adb -s emulator-5556 shell input keyevent 82"));
@@ -121,6 +125,7 @@ test.each(Object.values(runners))(
 
 test.each(
   Object.values(runners).flatMap((runner) => [
+    { file: runner.file, runner, fails: "discovery", message: "adb is broken" },
     { file: runner.file, runner, fails: "boot", message: "exited during startup (no such device" },
     { file: runner.file, runner, fails: "install", message: "APK installation failed" },
     { file: runner.file, runner, fails: "acceptance", message: runner.failure },

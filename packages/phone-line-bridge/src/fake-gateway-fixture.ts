@@ -30,7 +30,10 @@ export async function startFakeGateway(name: string) {
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   // `go run` does not pass signals on, so stopping it would leave the gateway running.
   const gateway = join(workDir, "gateway");
-  await run(["go", "build", "-o", gateway, "./cmd/gateway"], SKY_PHONE_REPO);
+  await run(["go", "build", "-o", gateway, "./cmd/gateway"], SKY_PHONE_REPO).catch((error) => {
+    rmSync(workDir, { recursive: true, force: true });
+    throw error;
+  });
   const port = freePort();
   let logs = "";
 

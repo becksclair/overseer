@@ -68,9 +68,34 @@ test("copied ledgers do not share writes, and a reopened one keeps its own", () 
   }
 });
 
-test("tests see no ambient credentials or Overseer settings", () => {
-  const ambient = Object.keys(process.env).filter((name) =>
-    /^(?:ANTHROPIC|OPENAI|FIREWORKS|OVERSEER)_/u.test(name),
+test("tests see no ambient credentials or settings, only what controls the run", async () => {
+  const controls = {
+    OVERSEER_ENABLE_GEMINI: "1",
+    OVERSEER_NODE_REPL_BIN: "/node_repl",
+    OVERSEER_PRINT_TIMELINE: "1",
+    OVERSEER_TEST_HELPER: "/overseerd",
+  };
+  const hidden = {
+    OPENAI_API_KEY: "x",
+    GEMINI_API_KEY: "x",
+    OVERSEER_DATABASE: "/x",
+    OVERSEER_PORT: "1",
+  };
+  const child = Bun.spawn(
+    [
+      process.execPath,
+      "--no-env-file",
+      "--preload",
+      join(import.meta.dir, "test-preload.ts"),
+      "--print",
+      "JSON.stringify(process.env)",
+    ],
+    { env: { PATH: process.env.PATH, ...controls, ...hidden }, stdout: "pipe", stderr: "inherit" },
   );
-  expect(ambient.filter((name) => name !== "OVERSEER_ENABLE_GEMINI")).toEqual([]);
+  const seen = JSON.parse(await new Response(child.stdout).text()) as Record<string, string>;
+  expect(
+    Object.fromEntries(
+      Object.entries(seen).filter(([name]) => /^(?:OPENAI|GEMINI|OVERSEER)_/u.test(name)),
+    ),
+  ).toEqual(controls);
 });
