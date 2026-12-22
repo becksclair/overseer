@@ -3,6 +3,7 @@ from datetime import datetime, timedelta
 import os
 from pathlib import Path
 import shlex
+import signal
 import subprocess
 import sys
 import time
@@ -25,6 +26,22 @@ def record(path, outcome, last_success):
     tmp.replace(path)
 
 
+def run_backup(profile, timeout=40 * 60):
+    with subprocess.Popen([SCRIPT], env={**os.environ, "BACKUP_PROFILE": profile},
+                          start_new_session=True) as job:
+        try:
+            code = job.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(job.pid, signal.SIGTERM)
+            try:
+                job.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                os.killpg(job.pid, signal.SIGKILL)
+            raise
+        if code:
+            raise subprocess.CalledProcessError(code, job.args)
+
+
 def backup(profile, path):
     try:
         last = int(path.read_text().split()[1])
@@ -32,9 +49,9 @@ def backup(profile, path):
         last = 0
     if not due(datetime.now(), 15 if profile == "svartal" else 30, last):
         return
-    record(path, "running", last)
+    record(path, f"running:{os.getpid()}", last)
     try:
-        subprocess.run([SCRIPT], env={**os.environ, "BACKUP_PROFILE": profile}, check=True)
+        run_backup(profile)
     except (OSError, subprocess.SubprocessError):
         record(path, "failed", last)
         raise
@@ -54,14 +71,30 @@ def problem(status, now):
     return None
 
 
-def issues_now():
+def host_status(path):
     try:
-        local = (MAC / "status").read_text()
-    except OSError:
-        local = ""
+        status = path.read_text()
+        outcome, stamp = status.split()
+        if not outcome.startswith("running:"):
+            return status
+        pid = int(outcome.split(":")[1])
+        if pid <= 0:
+            return ""
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return f"failed {stamp}"
+        return f"running {stamp}"
+    except (OSError, ValueError):
+        return ""
+
+
+def issues_now():
+    local = host_status(MAC / "status")
     try:
         remote = subprocess.check_output(
-            ["ssh", "-oBatchMode=yes", "-oConnectTimeout=15", "vesper", "cat", str(VESPER / "status")],
+            ["ssh", "-oBatchMode=yes", "-oConnectTimeout=15", "vesper",
+             "/usr/bin/python3 -IB /srv/vesper/overseer-backup/schedule.py status"],
             text=True, timeout=30,
         )
     except (OSError, subprocess.SubprocessError):
@@ -111,5 +144,7 @@ if __name__ == "__main__":
     action = sys.argv[1]
     if action == "monitor":
         monitor()
+    elif action == "status":
+        print(host_status(VESPER / "status"))
     else:
         backup(action, {"svartal": MAC, "vesper": VESPER}[action] / "status")

@@ -30,11 +30,33 @@ class ScheduleTest(unittest.TestCase):
                 self.assertIn("Svartal failed", run.call_args.args[0][-1])
                 schedule.monitor()
                 self.assertEqual(run.call_count, 2)
-            with patch("subprocess.run") as run:
+            with patch.object(schedule, "run_backup") as run:
                 schedule.backup("svartal", status)
                 schedule.backup("svartal", status)
                 run.assert_called_once()
             self.assertTrue(status.read_text().startswith("ok "))
+
+    def test_killed_scheduler_is_not_a_healthy_running_backup(self):
+        with tempfile.TemporaryDirectory() as d:
+            status = Path(d) / "status"
+            with subprocess.Popen(["sleep", "60"]) as job:
+                try:
+                    schedule.record(status, f"running:{job.pid}", 100)
+                    self.assertIsNone(schedule.problem(schedule.host_status(status), 86500))
+                finally:
+                    job.kill()
+                    job.wait()
+                self.assertEqual(schedule.problem(schedule.host_status(status), 86500), "failed")
+
+    def test_timeout_terminates_stalled_job(self):
+        with tempfile.TemporaryDirectory() as d:
+            script = Path(d) / "stall"
+            script.write_text("#!/bin/sh\necho $$ > \"$0.pid\"\nexec sleep 60\n")
+            script.chmod(0o700)
+            with patch.object(schedule, "SCRIPT", script), self.assertRaises(subprocess.TimeoutExpired):
+                schedule.run_backup("svartal", timeout=1)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(int(Path(d, "stall.pid").read_text()), 0)
 
     def test_wake_rechecks_before_alerting(self):
         with tempfile.TemporaryDirectory() as d, patch.object(schedule, "MAC", Path(d)):
