@@ -2,7 +2,10 @@
   "name": "@overseer/provider-openai",
   "private": true,
   "type": "module",
-  "exports": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./testing": "./src/gateway-fixture.ts"
+  },
   "scripts": {
     "build": "tsc -b",
     "typecheck": "tsc -b",
@@ -11,5 +14,8 @@
   "dependencies": {
     "@overseer/protocol": "workspace:*",
     "ws": "8.23.0"
+  },
+  "devDependencies": {
+    "@overseer/test-support": "workspace:*"
   }
 }

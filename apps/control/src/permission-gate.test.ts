@@ -6,6 +6,7 @@
  * are the real ones. The model, the MCP server and every sink are loopback or in-memory fixtures,
  * and the "instructions" inside their content are inert markers.
  */
+
 import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -31,6 +32,7 @@ import { portableMcpRead } from "./portable-mcp-registry.ts";
 import { PortableMcp } from "./portable-mcp.ts";
 import { createControlService, type ControlServiceOptions } from "./service.ts";
 import { createCodingWorkerLane } from "./worker-lane.ts";
+import { until } from "@overseer/test-support";
 
 const MODEL = { instanceId: BRAIN_PROVIDER, model: "gpt-6.1-terra", options: [] };
 const MARKER = "marker-5e7a";
@@ -55,16 +57,6 @@ const cleanups: Array<() => unknown> = [];
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).toReversed()) await cleanup();
 });
-
-async function until<T>(read: () => T | undefined | false | null): Promise<T> {
-  const deadline = Date.now() + 5_000;
-  for (;;) {
-    const value = read();
-    if (value) return value;
-    if (Date.now() >= deadline) throw new Error("condition timeout");
-    await Bun.sleep(5);
-  }
-}
 
 /** A connector lookup that returns whatever synthetic content the test supplies. */
 function untrustedRead(name: string, source: string, data: () => unknown) {

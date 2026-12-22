@@ -13,12 +13,6 @@ const item = (id: string, dueAt = "2026-12-11T15:00:00.000Z") => ({
 const first = item("0b6c3c56-2f7f-4d3c-9d0f-1f1c2a3b4c5d", "2026-12-11T16:00:00.000Z");
 const second = item("1b6c3c56-2f7f-4d3c-9d0f-1f1c2a3b4c5d");
 
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((done) => (resolve = done));
-  return { promise, resolve };
-}
-
 describe("ReminderFeed", () => {
   test("shows the daemon's items in its order and drops ones cleared elsewhere", async () => {
     let items = [second, first];
@@ -49,7 +43,7 @@ describe("ReminderFeed", () => {
   });
 
   test("polls never stack: refreshes during a request share one follow-up read", async () => {
-    const pending = deferred<unknown>();
+    const pending = Promise.withResolvers<unknown>();
     let loads = 0;
     const feed = new ReminderFeed({
       load: () => {
@@ -67,7 +61,7 @@ describe("ReminderFeed", () => {
   });
 
   test("a refresh after reconnecting is not answered by a read that failed before it", async () => {
-    const offline = deferred<unknown>();
+    const offline = Promise.withResolvers<unknown>();
     const reads: Promise<unknown>[] = [
       Promise.resolve({ reminders: [], items: [first] }),
       offline.promise,
@@ -83,8 +77,8 @@ describe("ReminderFeed", () => {
   });
 
   test("a read in flight during an acknowledgement cannot bring the item back", async () => {
-    const stale = deferred<unknown>();
-    const fresh = deferred<unknown>();
+    const stale = Promise.withResolvers<unknown>();
+    const fresh = Promise.withResolvers<unknown>();
     const reads: Promise<unknown>[] = [
       Promise.resolve({ reminders: [], items: [first] }),
       stale.promise,

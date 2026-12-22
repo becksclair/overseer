@@ -1,5 +1,4 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import type { PhoneLineCallStateEvent } from "@overseer/protocol";
 import {
   PhoneLineControlBridge,
   PhoneLineControlError,
@@ -13,6 +12,7 @@ import {
   sendDtmfToolName,
   type PhoneCallToolEvent,
 } from "./phone-call-tools.ts";
+import { callState } from "@overseer/test-support";
 
 const TIMESTAMP = "2026-12-18T10:00:00.000Z";
 const DEVICE_ID = "device-redmi-1";
@@ -42,20 +42,6 @@ function makeBridge(options: PhoneLineControlBridgeOptions = {}) {
     setNow: (iso: string) => {
       now = new Date(iso);
     },
-  };
-}
-
-function callState(overrides: Partial<PhoneLineCallStateEvent> = {}): PhoneLineCallStateEvent {
-  return {
-    callId: "call-1",
-    state: "active",
-    direction: "inbound",
-    callerNumber: PHONE_NUMBER,
-    audioRoute: "usb_headset",
-    hasDialerRole: true,
-    usbHeadsetConnected: true,
-    timestamp: TIMESTAMP,
-    ...overrides,
   };
 }
 

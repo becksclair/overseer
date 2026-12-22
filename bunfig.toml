@@ -10,3 +10,6 @@ minimumReleaseAgeExcludes = [
   "@earendil-works/pi-telemetry",
   "quickjs-wasi",
 ]
+
+[test]
+preload = ["./scripts/test-preload.ts"]

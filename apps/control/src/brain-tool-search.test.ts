@@ -6,6 +6,7 @@ import {
   DeferredToolRegistry,
   TOOL_SEARCH_TOOL_NAME,
 } from "./brain-tool-search.ts";
+import { toolNames } from "./phone-runtime-fixture.ts";
 
 type ToolSpec = {
   name: string;
@@ -281,10 +282,6 @@ function estimateTokens(tools: OperatorToolBinding["tools"]): number {
     })),
   );
   return Math.ceil(serialized.length / 4);
-}
-
-function toolNames(binding: OperatorToolBinding): string[] {
-  return binding.tools.map((tool) => tool.name);
 }
 
 test("wrapping a 34-tool registry defers schemas and cuts upfront tokens by over 60%", () => {

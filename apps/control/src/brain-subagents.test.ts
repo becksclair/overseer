@@ -23,6 +23,7 @@ import { PortableMcpPool } from "./portable-mcp-pool.ts";
 import { resolvePortableMcpTarget } from "./portable-mcp-target.ts";
 import { reviewProvider } from "./learning-executor-fixture.ts";
 import { createControlService } from "./service.ts";
+import { effectiveRequestEffort } from "./brain-driver-fixture.ts";
 
 /** Lightweight deterministic fake Brain operator for subagent coordinator tests. */
 function makeFakeBrainFactory(
@@ -890,17 +891,6 @@ test("idle, completed and interrupted subagents survive a daemon restart and res
     rmSync(dir, { recursive: true, force: true });
   }
 }, 20_000);
-
-function effectiveRequestEffort(req: Record<string, unknown>): string | undefined {
-  const input = Array.isArray(req.input) ? (req.input as Record<string, unknown>[]) : [];
-  for (let i = input.length - 1; i >= 0; i -= 1) {
-    const item = input[i];
-    if (item?.type === "configuration_update") {
-      return (item.reasoning as { effort?: string } | undefined)?.effort;
-    }
-  }
-  return (req.reasoning as { effort?: string } | undefined)?.effort;
-}
 
 test("plugin subagent applies single-skill and mid-turn load_plugin_skill model/effort overrides and restores defaults on turn end", async () => {
   const dir = mkdtempSync(join(tmpdir(), "overseer-subagent-skill-override-"));

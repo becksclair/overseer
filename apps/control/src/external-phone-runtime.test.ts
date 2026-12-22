@@ -1,30 +1,17 @@
 import { DeferredToolRegistry } from "./brain-tool-search.ts";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import { z } from "zod";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resolveLearningLibrary } from "./learning/library.ts";
 import {
   OperatorBackendError,
-  type OperatorAction,
-  type OperatorAvailability,
-  type OperatorCatalog,
   type OperatorContract,
-  type OperatorDispatchContext,
-  type OperatorEvent,
   type OperatorManagerContract,
   type OperatorModelSelection,
-  type OperatorResult,
-  type OperatorTarget,
-  type OperatorThreadMode,
   type OperatorToolBinding,
 } from "@overseer/operator-contract";
-import {
-  DEFAULT_VOICE_SETTINGS,
-  REDACTED_PASSPHRASE_MARKER,
-  type TrustTier,
-} from "@overseer/protocol";
+import { REDACTED_PASSPHRASE_MARKER } from "@overseer/protocol";
 import { OpenAiLiveGateway, type FunctionCall } from "@overseer/provider-openai";
 import type { AnalysisBrainFactory } from "./analysis-mode.ts";
 import type { CameraSessions } from "./camera-sessions.ts";
@@ -47,6 +34,17 @@ import { createOperatorRuntime, type OperatorRuntimeOptions } from "./runtime.ts
 import { PhoneCallLearningStore } from "./phone-call-learning.ts";
 import { PhoneLineControlBridge } from "./phone-line-control.ts";
 import { createControlService, type ControlServiceOptions } from "./service.ts";
+import {
+  RecordingOperatorManager,
+  toolDefinition,
+  putPhoneLineSettings,
+  settledTurn,
+  ControlSocket,
+  FakePhoneRealtime,
+  openCall,
+} from "./phone-runtime-fixture.ts";
+import { OPERATOR_MODEL } from "./runtime-fixture.ts";
+import { until } from "@overseer/test-support";
 
 const OWNER_NUMBER = "+34669910242";
 const PASSPHRASE = "Correct Horse Battery Staple 42";
@@ -57,25 +55,11 @@ const T3_MODEL: OperatorModelSelection = {
   model: "gpt-5.6-terra",
   options: [{ id: "reasoningEffort", value: "low" }],
 };
-const OPERATOR_MODEL: OperatorModelSelection = {
-  instanceId: DEFAULT_VOICE_SETTINGS.operator.provider_instance_id,
-  model: DEFAULT_VOICE_SETTINGS.operator.model,
-  options: DEFAULT_VOICE_SETTINGS.operator.options,
-};
-
 const NO_TRANSCRIPTS = { load: () => [], commit: () => {} };
 
 afterEach(() => {
   clearRuntimeSecrets();
 });
-
-async function until(read: () => boolean, what = "condition"): Promise<void> {
-  const deadline = Date.now() + 3_000;
-  while (!read()) {
-    if (Date.now() >= deadline) throw new Error(`Timed out waiting for ${what}`);
-    await Bun.sleep(10);
-  }
-}
 
 function makeVerifier(passphrase = PASSPHRASE) {
   const verified: string[] = [];
@@ -122,14 +106,6 @@ async function publicGate(
     verifier,
     now: () => START_MS,
   });
-}
-
-function toolDefinition(name: string) {
-  return {
-    name,
-    description: `Fixture tool ${name}`,
-    inputSchema: z.strictObject({}),
-  };
 }
 
 function toolBinding(toolNames: readonly string[]) {
@@ -179,202 +155,10 @@ function taskCommand(
   } as const;
 }
 
-class ControlSocket {
-  readonly messages: Array<Record<string, unknown>> = [];
-  readonly #socket: WebSocket;
-
-  private constructor(socket: WebSocket) {
-    this.#socket = socket;
-    socket.addEventListener("message", (event) => {
-      this.messages.push(JSON.parse(String(event.data)) as Record<string, unknown>);
-    });
-  }
-
-  static async open(url: string): Promise<ControlSocket> {
-    const socket = new WebSocket(url);
-    await new Promise<void>((resolve, reject) => {
-      socket.addEventListener("open", () => resolve(), { once: true });
-      socket.addEventListener("error", () => reject(new Error("control socket error")), {
-        once: true,
-      });
-    });
-    return new ControlSocket(socket);
-  }
-
-  send(message: unknown): void {
-    this.#socket.send(JSON.stringify(message));
-  }
-
-  async start(
-    sessionId: string,
-    extra?: {
-      sessionChannel?: "standard" | "phone_call";
-      callerNumber?: string | null;
-      callDirection?: "inbound" | "outbound";
-    },
-  ): Promise<number> {
-    this.send({ type: "start", sessionId, provider: "openai", owner: "desktop", ...extra });
-    await until(
-      () => this.messages.some((message) => message.type === "session"),
-      `session start ${sessionId}`,
-    );
-    const session = this.messages.find((message) => message.type === "session");
-    if (typeof session?.connectionEpoch !== "number")
-      throw new Error(`Missing connection epoch for ${sessionId}`);
-    return session.connectionEpoch;
-  }
-
-  close(): void {
-    this.#socket.close();
-  }
-}
-
-type Realtime = NonNullable<OperatorRuntimeOptions["openAiRealtime"]>;
-
-class FakeRealtime implements Realtime {
-  readonly created: Array<Parameters<Realtime["createCall"]>[0]> = [];
-  readonly outputs: Array<Parameters<Realtime["sendFunctionOutput"]>[0]> = [];
-  readonly delivered: Array<Parameters<NonNullable<Realtime["deliverVisualAnswer"]>>[0]> = [];
-  readonly backgrounds: Array<Parameters<NonNullable<Realtime["addBackground"]>>[0]> = [];
-
-  readonly active = new Set<string>();
-  analysisModeCalls = 0;
-
-  setAnalysisMode(): boolean {
-    this.analysisModeCalls += 1;
-    return true;
-  }
-
-  async createCall(input: Parameters<Realtime["createCall"]>[0]) {
-    this.created.push(input);
-    this.active.add(input.voiceSessionId);
-    return { answerSdp: "v=0\r\nanswer", providerSessionId: `rtc_${input.voiceSessionId}` };
-  }
-
-  async waitUntilConnected(_input: Parameters<Realtime["waitUntilConnected"]>[0]): Promise<void> {}
-
-  isCallActive(input: Parameters<NonNullable<Realtime["isCallActive"]>>[0]): boolean {
-    return (
-      this.active.has(input.voiceSessionId) &&
-      input.providerSessionId === `rtc_${input.voiceSessionId}`
-    );
-  }
-
-  async sendFunctionOutput(input: Parameters<Realtime["sendFunctionOutput"]>[0]): Promise<void> {
-    this.outputs.push(input);
-  }
-
-  closeCall(voiceSessionId: string): void {
-    this.active.delete(voiceSessionId);
-  }
-
-  closeAll(): void {
-    this.active.clear();
-  }
-
-  deliverVisualAnswer(input: Parameters<NonNullable<Realtime["deliverVisualAnswer"]>>[0]): boolean {
-    this.delivered.push(input);
-    return true;
-  }
-
-  addBackground(input: Parameters<NonNullable<Realtime["addBackground"]>>[0]): void {
-    this.backgrounds.push(input);
-  }
-}
-
-class RecordingOperator implements OperatorContract {
-  readonly actions: OperatorAction[] = [];
-  readonly contexts: Array<OperatorDispatchContext | undefined> = [];
-
-  constructor(readonly target: OperatorTarget) {}
-
-  async dispatch(
-    action: OperatorAction,
-    context?: OperatorDispatchContext,
-  ): Promise<OperatorResult> {
-    this.actions.push(action);
-    this.contexts.push(context);
-    return { kind: "accepted", commandId: action.commandId };
-  }
-
-  async reconcile(_commandId: string): Promise<OperatorResult | undefined> {
-    return undefined;
-  }
-
-  async events(
-    _signal?: AbortSignal,
-    _options?: { resume?: boolean },
-  ): Promise<AsyncIterable<OperatorEvent>> {
-    return (async function* () {})();
-  }
-}
-
-class RecordingOperatorManager implements OperatorManagerContract {
-  readonly created: Array<{
-    voiceSessionId: string;
-    threadGeneration: number;
-    model: OperatorModelSelection;
-    runtimeMode: OperatorThreadMode;
-    options?: { trustTier?: TrustTier };
-  }> = [];
-  readonly operators: RecordingOperator[] = [];
-
-  async create(
-    voiceSessionId: string,
-    threadGeneration: number,
-    model: OperatorModelSelection,
-    runtimeMode: OperatorThreadMode,
-    options?: { trustTier?: TrustTier },
-  ): Promise<OperatorContract> {
-    this.created.push({
-      voiceSessionId,
-      threadGeneration,
-      model,
-      runtimeMode,
-      ...(options ? { options } : {}),
-    });
-    const target: OperatorTarget = {
-      projectId: BRAIN_PROJECT_ID,
-      threadId: `${voiceSessionId}/${threadGeneration}`,
-      model,
-    };
-    const operator = new RecordingOperator(target);
-    this.operators.push(operator);
-    return operator;
-  }
-
-  async bind(target: OperatorTarget): Promise<OperatorContract> {
-    return (
-      this.operators.find((operator) => operator.target.threadId === target.threadId) ??
-      new RecordingOperator(target)
-    );
-  }
-
-  async deleteTarget(target: OperatorTarget) {
-    return { kind: "verified-absent" as const, target };
-  }
-
-  async discard(): Promise<void> {}
-
-  settleWhenIdle(): void {}
-
-  async catalog(): Promise<OperatorCatalog> {
-    return { providers: [] };
-  }
-
-  availability(): OperatorAvailability {
-    return { status: "available" };
-  }
-
-  async probe(): Promise<void> {}
-
-  async close(): Promise<void> {}
-}
-
 async function createRuntimeFixture(options: Partial<OperatorRuntimeOptions> = {}) {
   const ledger = new Ledger(":memory:");
   const operators = new RecordingOperatorManager();
-  const realtime = new FakeRealtime();
+  const realtime = new FakePhoneRealtime();
   const counters = { ephemeralCreations: 0, visionInspections: 0 };
   const cameraAsks: Array<{ sessionId: string; question: string }> = [];
   const analysisBrain: AnalysisBrainFactory = {
@@ -444,25 +228,6 @@ async function createRuntimeFixture(options: Partial<OperatorRuntimeOptions> = {
   };
 }
 
-async function openCall(
-  runtime: Awaited<ReturnType<typeof createOperatorRuntime>>,
-  sessionId: string,
-  connectionEpoch: number,
-  extra?: {
-    sessionChannel?: "standard" | "phone_call";
-    callerNumber?: string | null;
-    callDirection?: "inbound" | "outbound";
-  },
-): Promise<void> {
-  const response = await fetch(`http://127.0.0.1:${runtime.port!}/v1/openai/calls`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ sessionId, connectionEpoch, sdp: "v=0\r\n", ...extra }),
-  });
-  if (!response.ok)
-    throw new Error(`OpenAI call failed (${response.status}): ${await response.text()}`);
-}
-
 async function openExternalSession(
   fixture: Awaited<ReturnType<typeof createRuntimeFixture>>,
   sessionId: string,
@@ -521,54 +286,10 @@ async function createServiceFixture(
   }
 }
 
-async function settledTurn(
-  ledger: Ledger,
-  sessionId: string,
-  turn: {
-    providerSessionId: string;
-    role: "user" | "assistant";
-    startMs: number;
-  },
-) {
-  const turnId = `voice:${turn.providerSessionId}:${turn.role}:${turn.startMs}`;
-  await until(() => ledger.hasEvent(turnId), `turn ${turnId}`);
-  const event = ledger
-    .replay(sessionId, 0)
-    .events.find((candidate) => candidate.eventId === turnId);
-  if (!event) throw new Error(`Missing persisted turn ${turnId}`);
-  return event;
-}
-
 const toolNames = (binding: OperatorToolBinding) => binding.tools.map((tool) => tool.name);
 
 const pinnedDriver = (voiceSessionId: string, threadGeneration: number) =>
   voiceSessionId === "brain-voice" && threadGeneration === 2 ? "brain" : "t3";
-
-async function putPhoneLineSettings(
-  runtime: Awaited<ReturnType<typeof createOperatorRuntime>>,
-  overrides: Record<string, unknown>,
-): Promise<void> {
-  const currentRes = await fetch(`http://127.0.0.1:${runtime.port!}/v1/settings/phone-line`);
-  if (!currentRes.ok) {
-    throw new Error(`GET /v1/settings/phone-line failed: ${currentRes.status}`);
-  }
-  const current = (await currentRes.json()) as Record<string, unknown>;
-  const { revision, hasOwnerPassphrase: _ignored, updatedAt: _updatedAt, ...rest } = current;
-  const putRes = await fetch(`http://127.0.0.1:${runtime.port!}/v1/settings/phone-line`, {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      ...rest,
-      expectedRevision: revision,
-      ...overrides,
-    }),
-  });
-  if (!putRes.ok) {
-    throw new Error(
-      `PUT /v1/settings/phone-line failed (${putRes.status}): ${await putRes.text()}`,
-    );
-  }
-}
 
 describe("external phone runtime integration", () => {
   describe("OperatorDrivers", () => {

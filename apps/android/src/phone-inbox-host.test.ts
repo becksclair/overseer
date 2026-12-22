@@ -69,16 +69,6 @@ const cardSnapshot: PhoneInboxSnapshot = {
   recordCalls: false,
 };
 
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (reason: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
-
 function makeRoot() {
   const root = {
     hidden: false,
@@ -240,7 +230,7 @@ describe("createAndroidPhoneInboxHost", () => {
     const root = makeRoot();
     const client = makeClient();
     const { mount, mounts } = makeMount({ callGet: true });
-    const getRequest = deferred<typeof snapshot>();
+    const getRequest = Promise.withResolvers<typeof snapshot>();
     client.getSnapshot = mock(() => getRequest.promise);
     const host = createAndroidPhoneInboxHost({
       root,
@@ -322,13 +312,13 @@ describe("createAndroidPhoneInboxHost", () => {
     const root = makeRoot();
     const client = makeClient();
     const { mount } = makeMount();
-    const checks: Array<ReturnType<typeof deferred<boolean>>> = [];
+    const checks: Array<ReturnType<typeof Promise.withResolvers<boolean>>> = [];
     const host = createAndroidPhoneInboxHost({
       root,
       client,
       mount,
       checkEligibility: () => {
-        const next = deferred<boolean>();
+        const next = Promise.withResolvers<boolean>();
         checks.push(next);
         return next.promise;
       },
@@ -475,7 +465,7 @@ describe("createAndroidPhoneInboxHost", () => {
 
     await host.sync();
     expect(notifications.sync).not.toHaveBeenCalled();
-    const snapshotRequest = deferred<PhoneInboxSnapshot>();
+    const snapshotRequest = Promise.withResolvers<PhoneInboxSnapshot>();
     client.getSnapshot = mock(() => snapshotRequest.promise);
     const pending = mounts[0]!.api.getSnapshot();
     expect(notifications.sync).not.toHaveBeenCalled();

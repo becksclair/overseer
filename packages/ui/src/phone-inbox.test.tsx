@@ -6,7 +6,6 @@ import type {
   PhoneInboxSnapshot,
 } from "@overseer/protocol";
 import { describe, expect, mock, test } from "bun:test";
-import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
   PhoneInbox,
@@ -14,6 +13,7 @@ import {
   type PhoneInboxItemCardProps,
   type PhoneInboxProps,
 } from "./phone-inbox.tsx";
+import { mountComponent } from "./component-fixture.ts";
 
 const FUTURE = "2099-01-01T00:00:00.000Z";
 const PAST = "2020-01-01T00:00:00.000Z";
@@ -122,125 +122,22 @@ const renderInbox = (
   overrides: Partial<PhoneInboxProps> = {},
 ) => renderToStaticMarkup(<PhoneInbox snapshot={snapshot} onReply={acceptReply} {...overrides} />);
 
-type NodeProps = Record<string, any>;
-type Node = React.ReactElement<NodeProps>;
-
-const isElement = (value: unknown): value is Node =>
-  typeof value === "object" && value !== null && "type" in value && "props" in value;
-
-function* elements(node: unknown): Generator<Node> {
-  if (Array.isArray(node)) {
-    for (const child of node) yield* elements(child);
-    return;
-  }
-  if (!isElement(node)) return;
-  yield node;
-  yield* elements(node.props.children);
-}
-
-function hasClass(node: Node, className: string): boolean {
-  const value = node.props.className;
-  return typeof value === "string" && value.split(/\s+/).includes(className);
-}
-
-const findElement = (node: unknown, className: string): Node => {
-  for (const element of elements(node)) {
-    if (hasClass(element, className)) return element;
-  }
-  throw new Error(`No element with class ${className}`);
-};
-
-const findElements = (node: unknown, className: string): Node[] => {
-  const found: Node[] = [];
-  for (const element of elements(node)) {
-    if (hasClass(element, className)) found.push(element);
-  }
-  return found;
-};
-
-const reactInternals = (React as unknown as Record<string, { H: unknown }>)[
-  "__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE"
-]!;
-
 function createItemHarness(initialProps: PhoneInboxItemCardProps) {
-  let props = initialProps;
-  const cells: unknown[] = [];
-  let cursor = 0;
-  let tree: React.ReactElement | null = null;
-
-  const dispatcher = {
-    useState<T>(initial: T | (() => T)): [T, (next: T | ((previous: T) => T)) => void] {
-      const slot = cursor++;
-      if (!(slot in cells)) {
-        cells[slot] = typeof initial === "function" ? (initial as () => T)() : initial;
-      }
-      const set = (next: T | ((previous: T) => T)) => {
-        cells[slot] =
-          typeof next === "function" ? (next as (previous: T) => T)(cells[slot] as T) : next;
-      };
-      return [cells[slot] as T, set];
-    },
-    useRef<T>(initial: T) {
-      const slot = cursor++;
-      if (!(slot in cells)) cells[slot] = { current: initial };
-      return cells[slot] as { current: T };
-    },
-    useId() {
-      return "phone-inbox-test";
-    },
-    useEffect() {},
-  };
-
-  const render = () => {
-    cursor = 0;
-    const previous = reactInternals.H;
-    reactInternals.H = dispatcher;
-    try {
-      tree = PhoneInboxItemCard(props) as React.ReactElement | null;
-    } finally {
-      reactInternals.H = previous;
-    }
-  };
-
-  render();
-
-  const harness = {
-    markup: () => (tree ? renderToStaticMarkup(tree) : ""),
-    element: (className: string) => findElement(tree, className),
-    elements: (className: string) => findElements(tree, className),
-    setProps(next: Partial<PhoneInboxItemCardProps>) {
-      props = { ...props, ...next };
-      render();
-    },
+  const card = mountComponent(PhoneInboxItemCard, initialProps);
+  return {
+    ...card,
     pressAction(actionId: string) {
-      const button = harness
+      const button = card
         .elements("phone-inbox__action")
         .find((element) => element.props["data-action-id"] === actionId);
       if (!button) throw new Error(`No action button for ${actionId}`);
-      button.props.onClick();
-      render();
+      card.fire(button, "onClick");
     },
-    pressReview() {
-      harness.element("phone-inbox__review").props.onClick();
-      render();
-    },
-    pressDelete() {
-      harness.element("phone-inbox__delete").props.onClick();
-      render();
-    },
-    pressRetry() {
-      harness.element("phone-inbox__retry").props.onClick();
-      render();
-    },
-    pressLink(className: string) {
-      harness.element(className).props.onClick();
-      render();
-    },
-    settle: () => new Promise<void>((resolve) => setTimeout(resolve, 0)),
-    render,
+    pressReview: () => card.fire("phone-inbox__review", "onClick"),
+    pressDelete: () => card.fire("phone-inbox__delete", "onClick"),
+    pressRetry: () => card.fire("phone-inbox__retry", "onClick"),
+    pressLink: (className: string) => card.fire(className, "onClick"),
   };
-
-  return harness;
 }
 
 describe("PhoneInbox rendering", () => {

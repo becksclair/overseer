@@ -25,6 +25,7 @@ import { listSkillRevisions } from "./maintenance.ts";
 import type { NativeReviewPaths } from "./native-review.ts";
 import { listSkills, readSkill, withWriteLock } from "./skill.ts";
 import { cleanup, project } from "./test-fixture.ts";
+import { until } from "@overseer/test-support";
 
 afterEach(cleanup);
 
@@ -107,14 +108,6 @@ function offlineModel(mode: "discover" | "direct") {
       if (data.operator?.status === "available") return { text: reply };
     }
   });
-}
-
-async function until(ready: () => boolean, label: string) {
-  const deadline = Date.now() + 3500;
-  while (!ready()) {
-    if (Date.now() > deadline) throw new Error("Missing " + label);
-    await Bun.sleep(10);
-  }
 }
 
 // Observe the real checkpoint. Do not initialize, recover or settle it from the test.

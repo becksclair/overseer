@@ -1,8 +1,7 @@
 import type { PhoneInboxItem, PhoneLineTranscriptEntry } from "@overseer/protocol";
 import { describe, expect, test } from "bun:test";
-import * as React from "react";
-import { renderToStaticMarkup } from "react-dom/server";
 import { PhoneInboxItemCard, type PhoneInboxItemCardProps } from "./phone-inbox.tsx";
+import { mountComponent } from "./component-fixture.ts";
 
 const FUTURE = "2099-01-01T00:00:00.000Z";
 
@@ -38,132 +37,13 @@ function makeItem(entries: PhoneLineTranscriptEntry[]): PhoneInboxItem {
   };
 }
 
-type NodeProps = Record<string, any>;
-type Node = React.ReactElement<NodeProps>;
-
-const isElement = (value: unknown): value is Node =>
-  typeof value === "object" && value !== null && "type" in value && "props" in value;
-
-function* elements(node: unknown): Generator<Node> {
-  if (Array.isArray(node)) {
-    for (const child of node) yield* elements(child);
-    return;
-  }
-  if (!isElement(node)) return;
-  yield node;
-  yield* elements(node.props.children);
-}
-
-function hasClass(node: Node, className: string): boolean {
-  const value = node.props.className;
-  return typeof value === "string" && value.split(/\s+/).includes(className);
-}
-
-function findElement(node: unknown, className: string): Node {
-  for (const element of elements(node)) {
-    if (hasClass(element, className)) return element;
-  }
-  throw new Error(`No element with class ${className}`);
-}
-
-function findElements(node: unknown, className: string): Node[] {
-  const found: Node[] = [];
-  for (const element of elements(node)) {
-    if (hasClass(element, className)) found.push(element);
-  }
-  return found;
-}
-
-const reactInternals = (React as unknown as Record<string, { H: unknown }>)[
-  "__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE"
-]!;
-
 function createItemHarness(item: PhoneInboxItem) {
-  let props: PhoneInboxItemCardProps = { item };
-  const cellsByType = new Map<unknown, unknown[]>();
-  let activeCells: unknown[] = [];
-  let cursor = 0;
-  let tree: React.ReactNode = null;
-
-  const dispatcher = {
-    useState<T>(initial: T | (() => T)): [T, (next: T | ((previous: T) => T)) => void] {
-      const cells = activeCells;
-      const slot = cursor++;
-      if (!(slot in cells)) {
-        cells[slot] = typeof initial === "function" ? (initial as () => T)() : initial;
-      }
-      const set = (next: T | ((previous: T) => T)) => {
-        cells[slot] =
-          typeof next === "function" ? (next as (previous: T) => T)(cells[slot] as T) : next;
-      };
-      return [cells[slot] as T, set];
-    },
-    useRef<T>(initial: T) {
-      const cells = activeCells;
-      const slot = cursor++;
-      if (!(slot in cells)) cells[slot] = { current: initial };
-      return cells[slot] as { current: T };
-    },
-    useId() {
-      return "phone-inbox-transcript-test";
-    },
-    useEffect() {},
+  const props: PhoneInboxItemCardProps = { item };
+  const card = mountComponent(PhoneInboxItemCard, props, { nested: true });
+  return {
+    ...card,
+    pressEarlier: () => card.fire("phone-inbox__transcript-earlier", "onClick"),
   };
-
-  const expand = (node: React.ReactNode): React.ReactNode => {
-    if (Array.isArray(node)) return node.map((child) => expand(child));
-    if (!isElement(node)) return node;
-    if (typeof node.type === "function") {
-      const component = node.type as (componentProps: NodeProps) => React.ReactNode;
-      if (!cellsByType.has(component)) cellsByType.set(component, []);
-      const previousCells = activeCells;
-      const previousCursor = cursor;
-      const previousHook = reactInternals.H;
-      activeCells = cellsByType.get(component)!;
-      cursor = 0;
-      reactInternals.H = dispatcher;
-      try {
-        return expand(component(node.props));
-      } finally {
-        reactInternals.H = previousHook;
-        activeCells = previousCells;
-        cursor = previousCursor;
-      }
-    }
-    if ("children" in node.props) {
-      return Array.isArray(node.props.children)
-        ? React.cloneElement(
-            node,
-            {},
-            ...node.props.children.map((child: unknown) => expand(child as React.ReactNode)),
-          )
-        : React.cloneElement(node, {}, expand(node.props.children));
-    }
-    return node;
-  };
-
-  const render = () => {
-    tree = expand(React.createElement(PhoneInboxItemCard, props));
-  };
-
-  render();
-
-  const harness = {
-    markup: () => renderToStaticMarkup(tree),
-    element: (className: string) => findElement(tree, className),
-    elements: (className: string) => findElements(tree, className),
-    pressEarlier() {
-      harness.element("phone-inbox__transcript-earlier").props.onClick();
-      render();
-    },
-    setProps(next: Partial<PhoneInboxItemCardProps>) {
-      props = { ...props, ...next };
-      render();
-    },
-    render,
-  };
-
-  return harness;
 }
 
 describe("phone inbox long transcript reveal", () => {

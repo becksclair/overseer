@@ -4,9 +4,11 @@
  * deltas. It records what each request asked for, including refused ones. Exported as
  * `@overseer/brain-operator/testing/anthropic` for tests only; the daemon never imports it.
  */
+
 import { chmod, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { freshTestDirectory } from "./test-directory.ts";
+import { messageText as text } from "./message-text.ts";
 
 type Message = { role?: string; content?: unknown };
 
@@ -206,12 +208,3 @@ const toolCall: SseEvent[] = [
   ],
   ["content_block_delta", { index: 0, delta: { type: "input_json_delta", partial_json: "{}" } }],
 ];
-
-function text(message: Message | undefined): string {
-  const content = message?.content;
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  return content
-    .map((part: { text?: unknown }) => (typeof part.text === "string" ? part.text : ""))
-    .join("");
-}

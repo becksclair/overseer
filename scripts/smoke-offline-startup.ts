@@ -21,19 +21,14 @@ import { access, mkdir, mkdtemp, readFile, realpath, rm, stat } from "node:fs/pr
 import { get } from "node:http";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+import type { verifyOnePasswordWasmCore } from "../apps/control/src/onepassword-sdk-loader.ts";
 import { startBrainRecall } from "./smoke-brain-recall.ts";
+import { freePort } from "../packages/test-support/src/index.ts";
 
 const EXPECTED_HEALTH = {
   ok: true,
   operator: { status: "unavailable", reason: "credential-missing" },
 };
-
-export function freePort(): number {
-  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
-  const port = server.port!;
-  server.stop(true);
-  return port;
-}
 
 /** A proxy that accepts nothing: it only counts who tried to connect. */
 function connectionTrap() {
@@ -206,6 +201,8 @@ export async function smoke(mode: string, command: string[]): Promise<void> {
   await checkOnePasswordWasm(mode, command);
 }
 
+type OnePasswordCheck = Awaited<ReturnType<typeof verifyOnePasswordWasmCore>>;
+
 async function checkOnePasswordWasm(mode: string, command: string[]): Promise<void> {
   const home = await mkdtemp(join(tmpdir(), "overseerd-op-wasm-"));
   let trap: ReturnType<typeof connectionTrap> | undefined;
@@ -241,15 +238,19 @@ async function checkOnePasswordWasm(mode: string, command: string[]): Promise<vo
     if (exitCode !== 0) {
       throw new Error(`onepassword check-wasm exited with ${exitCode}: ${stderr.trim()}`);
     }
-    const result = JSON.parse(stdout.trim()) as {
-      ok?: boolean;
-      hasDesktopAuth?: boolean;
-      info?: { compiled?: boolean; loadedFromPath?: string | null };
-    };
-    if (!result.ok || !result.hasDesktopAuth) {
+    const { ok, hasDesktopAuth, generatedLength, invalidRefRejected, info } = JSON.parse(
+      stdout.trim(),
+    ) as OnePasswordCheck;
+    if (!ok || !hasDesktopAuth || !invalidRefRejected || generatedLength !== 16) {
       throw new Error(`unexpected onepassword check-wasm output: ${stdout.trim()}`);
     }
-    if (mode !== "source" && !result.info?.loadedFromPath?.startsWith("/$bunfs/")) {
+    // A compiled daemon must load the core it embeds, never one found in a node_modules nearby.
+    const embedded =
+      info.compiled &&
+      info.coreWasmPath.startsWith("/$bunfs/") &&
+      info.loadedFromPath === info.coreWasmPath &&
+      (info.embeddedWasmBytes ?? 0) >= 1_000_000;
+    if (mode !== "source" && !embedded) {
       throw new Error(`compiled helper did not load embedded core_bg.wasm: ${stdout.trim()}`);
     }
     if (trap.attempts > 0) {
@@ -258,7 +259,7 @@ async function checkOnePasswordWasm(mode: string, command: string[]): Promise<vo
       );
     }
     console.log(
-      `${mode}: 1Password WASM core verified offline (${result.info?.loadedFromPath ?? "source"})`,
+      `${mode}: 1Password WASM core verified offline (${info.loadedFromPath ?? "source"})`,
     );
   } finally {
     if (child && child.exitCode === null) child.kill("SIGKILL");

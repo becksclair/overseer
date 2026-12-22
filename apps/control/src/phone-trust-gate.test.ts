@@ -107,16 +107,6 @@ function makeVerifier(options: VerifierOptions = {}) {
   };
 }
 
-const deferred = <T>() => {
-  let resolve!: (value: T) => void;
-  let reject!: (error: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-};
-
 describe("phone trust gate", () => {
   afterEach(() => {
     clearRuntimeSecrets();
@@ -539,7 +529,7 @@ describe("phone trust gate", () => {
 
   test("timeout while async verification is pending fails closed even if verification returns true", async () => {
     let now = START_MS;
-    const pending = deferred<void>();
+    const pending = Promise.withResolvers<void>();
     const fmt = makeVerifier({ onVerify: () => pending.promise });
     const lockouts: PhoneAuthLockoutEvent[] = [];
     const upgrades: PhoneAuthUpgradeEvent[] = [];
@@ -581,7 +571,7 @@ describe("phone trust gate", () => {
   });
 
   test("concurrent utterances are serialized without double-unlock or attempt races", async () => {
-    const gates = deferred<void>();
+    const gates = Promise.withResolvers<void>();
     const fmt = makeVerifier({
       onVerify: async (text) => {
         if (text === PASSPHRASE) await gates.promise;
@@ -623,7 +613,7 @@ describe("phone trust gate", () => {
   });
 
   test("concurrent wrong attempts serialize and lock out without extra verifier calls", async () => {
-    const release = deferred<void>();
+    const release = Promise.withResolvers<void>();
     let calls = 0;
     const fmt = makeVerifier({
       onVerify: async () => {
@@ -1236,7 +1226,7 @@ describe("phone trust gate", () => {
   });
 
   test("concurrent spoken passphrase and enrolled-device unlock serialize without racing or double-unlock", async () => {
-    const release = deferred<void>();
+    const release = Promise.withResolvers<void>();
     const fmt = makeVerifier({
       onVerify: async () => {
         await release.promise;
@@ -1335,7 +1325,7 @@ describe("phone trust gate", () => {
   });
 
   test("concurrent separate PhoneTrustGate instances cannot bypass shared cross-call throttle budget (S4)", async () => {
-    const releaseFirst = deferred<void>();
+    const releaseFirst = Promise.withResolvers<void>();
     let verifyCount = 0;
     const fmt = makeVerifier({
       onVerify: async () => {
@@ -1377,7 +1367,7 @@ describe("phone trust gate", () => {
   });
 
   test("markCallEnded invoked during async scrubPassphrase prevents unlock and preserves throttle state", async () => {
-    const scrubPending = deferred<void>();
+    const scrubPending = Promise.withResolvers<void>();
     const fmt = makeVerifier({
       onScrub: () => scrubPending.promise,
     });
@@ -1425,7 +1415,7 @@ describe("phone trust gate", () => {
 
   test("late wrong guess after timeout or markCallEnded mid-await still consumes cross-call throttle budget", async () => {
     let now = START_MS;
-    const verifyPending = deferred<void>();
+    const verifyPending = Promise.withResolvers<void>();
     const fmt = makeVerifier({
       onVerify: () => verifyPending.promise,
     });
@@ -1467,7 +1457,7 @@ describe("phone trust gate", () => {
     const syntheticOwner = "+34600000111";
 
     // Subcase A: valid passphrase paused in scrubPassphrase while sibling call activates cooldown
-    const scrubPending = deferred<void>();
+    const scrubPending = Promise.withResolvers<void>();
     const fmtA = makeVerifier({ onScrub: () => scrubPending.promise });
     const throttleA = new PhoneAuthThrottle({
       maxFailedAttempts: 2,
@@ -1507,7 +1497,7 @@ describe("phone trust gate", () => {
     expect(throttleA.checkStatus(syntheticOwner).inCooldown).toBe(true);
 
     // Subcase B: wrong passphrase paused in verifySpokenUtterance while sibling call activates cooldown
-    const verifyPending = deferred<void>();
+    const verifyPending = Promise.withResolvers<void>();
     const fmtB = makeVerifier({ onVerify: () => verifyPending.promise });
     const throttleB = new PhoneAuthThrottle({
       maxFailedAttempts: 2,

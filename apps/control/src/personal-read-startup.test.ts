@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fastmailReadToolName } from "./fastmail-read.ts";
 import { configureFastmailRead } from "./personal-read-startup.ts";
+import { rejectionOf } from "./personal-read-fixture.ts";
 
 const core = "urn:ietf:params:jmap:core";
 const mail = "urn:ietf:params:jmap:mail";
@@ -15,6 +16,7 @@ const config = {
   apiUrl: "https://api.fastmail.com/jmap/api/",
   token: "fmu1-synthetic-token",
 };
+const rejection = rejectionOf(variable, config);
 const session = {
   apiUrl: config.apiUrl,
   capabilities: { [core]: {}, [mail]: {} },
@@ -67,20 +69,6 @@ async function fixture(contents: unknown = config, mode = 0o600) {
 
 function invoke(read: NonNullable<ReturnType<typeof configureFastmailRead>>) {
   return read.bind(() => true).invoke(fastmailReadToolName, { subject: "Synthetic" }, call);
-}
-
-function rejection(configure: () => unknown) {
-  let error: unknown;
-  try {
-    configure();
-  } catch (reason) {
-    error = reason;
-  }
-  expect(error).toBeInstanceOf(Error);
-  const message = (error as Error).message;
-  expect(message).toContain(variable);
-  for (const secret of Object.values(config)) expect(message).not.toContain(secret);
-  return message;
 }
 
 test("nothing is configured or read unless the owner names a config file", async () => {

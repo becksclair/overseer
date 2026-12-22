@@ -15,6 +15,8 @@ import {
 } from "./ollama-routine-executor.ts";
 import type { RoutineClaim } from "./routine-runs.ts";
 import { currentOwner, type RoutineOwner, routineThreadId } from "./routine-transcripts.ts";
+import { goneOwner } from "./learning-executor-fixture.ts";
+import { until } from "@overseer/test-support";
 
 const NOW = Date.UTC(2026, 11, 10, 8);
 const MODEL = {
@@ -31,21 +33,6 @@ afterEach(async () => {
   for (const cleanup of cleanups.toReversed()) await cleanup();
   cleanups = [];
 });
-
-async function until(done: () => boolean, timeoutMs = 10_000) {
-  const deadline = Date.now() + timeoutMs;
-  while (!done()) {
-    if (Date.now() > deadline) throw new Error("condition timeout");
-    await Bun.sleep(5);
-  }
-}
-
-/** A process on this host that has exited. */
-async function goneOwner(self: RoutineOwner): Promise<RoutineOwner> {
-  const exited = Bun.spawn([process.execPath, "--eval", ""]);
-  await exited.exited;
-  return { ...self, instance: "gone", pid: exited.pid, started: "Thu Jan  1 00:00:00 2026" };
-}
 
 /** A fresh ledger with one claimed Ollama routine run, as the clock leaves it. */
 async function harness(input: unknown = INPUT) {

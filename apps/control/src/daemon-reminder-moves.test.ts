@@ -10,16 +10,8 @@ import {
   purgeDaemonReminderPauses,
 } from "./daemon-reminder-pauses.ts";
 import { Ledger } from "./ledger.ts";
+import { scope } from "./daemon-tool-fixture.ts";
 
-const scope: DaemonToolScope = {
-  sessionId: "voice",
-  taskId: "task",
-  dispatchId: "dispatch",
-  threadGeneration: 1,
-  contextEpoch: 1,
-  connectionEpoch: 1,
-  ownerId: "owner",
-};
 const current = () => scope;
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -80,6 +72,8 @@ function open(path = ":memory:") {
   };
   return { ledger, moves, pauses, clock, once, row, changes, proposed };
 }
+
+const dispatched = (dispatchId: string) => ({ ...scope, dispatchId });
 
 test("the owner's approval moves exactly the reminder the card showed, once, and it fires once", async () => {
   const { ledger, moves, clock, once, row, proposed } = open();
@@ -419,18 +413,18 @@ test("schema 50 rebuilds a populated schema 49 pause queue in place and a pendin
     const [a, b, c] = [first.once("A"), first.once("B"), first.once("C")] as const;
     const other = { ...scope, sessionId: "other", ownerId: "other-owner", dispatchId: "o" };
     first.ledger.startSessionConnection(other.sessionId, "openai", "desktop");
-    const at = (dispatchId: string) => ({ ...scope, dispatchId });
     const pause = (s: DaemonToolScope, id: string) =>
       (first.pauses.propose(s, id) as { approvalId: string }).approvalId;
-    pause(at("superseded"), a);
-    const pending = pause(at("superseded"), b);
-    const claimed = pause(at("claimed"), c);
+    pause(dispatched("superseded"), a);
+    const pending = pause(dispatched("superseded"), b);
+    const claimed = pause(dispatched("claimed"), c);
     first.ledger.database
       .query("UPDATE daemon_reminder_pauses SET status = 'claimed' WHERE approval_id = ?")
       .run(claimed);
-    const completed = pause(at("completed"), a);
+    const completed = pause(dispatched("completed"), a);
     expect(
-      first.pauses.respond(respond(completed, "done"), () => at("completed")).outcome.status,
+      first.pauses.respond(respond(completed, "done"), () => dispatched("completed")).outcome
+        .status,
     ).toBe("succeeded");
     pause(other, first.once("Other"));
     const before = first.changes();
@@ -471,7 +465,9 @@ test("schema 50 rebuilds a populated schema 49 pause queue in place and a pendin
         { name: "sqlite_autoindex_daemon_reminder_pauses_2" },
       ]);
       // The original answer still replays its receipt, only for its owner.
-      expect(second.pauses.respond(respond(completed, "done"), () => at("completed"))).toEqual({
+      expect(
+        second.pauses.respond(respond(completed, "done"), () => dispatched("completed")),
+      ).toEqual({
         duplicate: true,
         outcome: { status: "succeeded", eventRefs: [] },
       });
@@ -479,23 +475,24 @@ test("schema 50 rebuilds a populated schema 49 pause queue in place and a pendin
         "stale or unavailable",
       );
       // A claimed change leaves its dispatch uncertain; the pending one is still answerable.
-      expect(second.moves.propose(at("claimed"), b, NOW + 3 * HOUR)).toBe("uncertain");
+      expect(second.moves.propose(dispatched("claimed"), b, NOW + 3 * HOUR)).toBe("uncertain");
       expect(() =>
-        second.pauses.respond(respond(pending, "late"), () => at("superseded")),
+        second.pauses.respond(respond(pending, "late"), () => dispatched("superseded")),
       ).not.toThrow();
 
       // A move proposed now survives a restart and is answered once.
-      const move = second.proposed(c, NOW + 3 * HOUR, at("restart"));
+      const move = second.proposed(c, NOW + 3 * HOUR, dispatched("restart"));
       second.ledger.close();
       const third = open(path);
       try {
-        expect(third.moves.currentCard(scope, at("restart"))).toMatchObject({
+        expect(third.moves.currentCard(scope, dispatched("restart"))).toMatchObject({
           state: "pending",
           approvalId: move.approvalId,
         });
         expect(
-          third.moves.respond(respond(move.approvalId, "after-restart"), () => at("restart"))
-            .outcome.status,
+          third.moves.respond(respond(move.approvalId, "after-restart"), () =>
+            dispatched("restart"),
+          ).outcome.status,
         ).toBe("succeeded");
         expect(third.row(c)).toMatchObject({ next_due_at: NOW + 3 * HOUR });
         expect(third.ledger.database.query("PRAGMA integrity_check").get()).toEqual({

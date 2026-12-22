@@ -6,7 +6,6 @@ import type { OperatorAvailability } from "@overseer/operator-contract";
 import {
   notifyDaemonToolApprovalsChanged,
   type DaemonApprovalCommand,
-  type DaemonToolScope,
 } from "./daemon-tool-approvals.ts";
 import {
   DaemonToolPolicy,
@@ -20,16 +19,9 @@ import { createControlService } from "./service.ts";
 import { startBoundSession } from "./test-support.ts";
 import { WatchRulesBroker } from "./watch-rules.ts";
 import { WatchRuleStore } from "./watch-rule-store.ts";
+import { scope as originalScope } from "./daemon-tool-fixture.ts";
 
-const originalScope: DaemonToolScope = {
-  sessionId: "voice",
-  taskId: "task",
-  dispatchId: "dispatch",
-  threadGeneration: 1,
-  contextEpoch: 1,
-  connectionEpoch: 1,
-  ownerId: "owner",
-};
+const ownScope = () => originalScope;
 
 test("the current model read accepts only bounded host metadata and empty arguments", async () => {
   const ledger = new Ledger(":memory:");
@@ -427,11 +419,10 @@ test("a cancelled call withdraws its approval while the task stays current", asy
   const ledger = new Ledger(":memory:");
   try {
     ledger.startSessionConnection(originalScope.sessionId, "openai", "desktop");
-    const currentScope = () => originalScope;
     const broker = new WatchRulesBroker({ store: new WatchRuleStore(ledger.database) });
     const rule = broker.addRule({ name: "Sample rule", action: "badge" });
     const policy = new DaemonToolPolicy(ledger);
-    const user = policy.bind("user", currentScope);
+    const user = policy.bind("user", ownScope);
     const propose = () =>
       approvalFrom(user.invoke("remove_watch_rule", { ruleId: rule.id })).approvalId;
 
@@ -442,21 +433,21 @@ test("a cancelled call withdraws its approval while the task stays current", asy
     controller.abort();
     expect(await waiting).toMatchObject({ kind: "denied" });
     expect(policy.currentCard(originalScope, originalScope)).toBeNull();
-    expect(() => policy.respond(response(cancelled, "too-late"), currentScope)).toThrow(/stale/);
+    expect(() => policy.respond(response(cancelled, "too-late"), ownScope)).toThrow(/stale/);
     expect(broker.listRules()).toEqual([rule]);
 
     // A call cancelled before it starts waiting is withdrawn too, and a new call gets a new card.
     const unawaited = propose();
     expect(unawaited).not.toBe(cancelled);
     await policy.awaitDecision(unawaited, wait);
-    expect(() => policy.respond(response(unawaited, "unawaited"), currentScope)).toThrow(/stale/);
+    expect(() => policy.respond(response(unawaited, "unawaited"), ownScope)).toThrow(/stale/);
 
     // An answer that came first keeps its result and receipt.
     const answered = propose();
     const confirm = response(answered, "in-time");
-    policy.respond(confirm, currentScope);
+    policy.respond(confirm, ownScope);
     expect(await policy.awaitDecision(answered, wait)).toMatchObject({ kind: "denied" });
-    expect(policy.respond(confirm, currentScope)).toMatchObject({
+    expect(policy.respond(confirm, ownScope)).toMatchObject({
       duplicate: true,
       outcome: { status: "succeeded" },
     });
@@ -469,12 +460,11 @@ test("a cancelled call withdraws its approval while the task stays current", asy
 test("a rule that changes or disappears ends the wait without touching a claimed answer", async () => {
   const ledger = new Ledger(":memory:");
   try {
-    const currentScope = () => originalScope;
     const store = new WatchRuleStore(ledger.database);
     const broker = new WatchRulesBroker({ store });
     const now = Date.now();
     const policy = new DaemonToolPolicy(ledger, { now: () => now });
-    const user = policy.bind("user", currentScope);
+    const user = policy.bind("user", ownScope);
     const live = { isCurrent: () => true };
     for (const replaced of [true, false]) {
       const rule = broker.addRule({ name: "Sample rule", action: "badge" });
@@ -491,9 +481,9 @@ test("a rule that changes or disappears ends the wait without touching a claimed
 
       store.removeRule(rule.id);
       store.addRule(rule);
-      expect(() =>
-        policy.respond(response(approvalId, `restored-${replaced}`), currentScope),
-      ).toThrow(/stale/);
+      expect(() => policy.respond(response(approvalId, `restored-${replaced}`), ownScope)).toThrow(
+        /stale/,
+      );
       expect(broker.findRule(rule.id)).toEqual(rule);
     }
 
@@ -502,7 +492,7 @@ test("a rule that changes or disappears ends the wait without touching a claimed
       user.invoke("remove_watch_rule", { ruleId: answeredRule.id }),
     ).approvalId;
     const confirm = response(answered, "answered");
-    policy.respond(confirm, currentScope);
+    policy.respond(confirm, ownScope);
     expect(await policy.awaitDecision(answered, live)).toMatchObject({ outcome: "removed" });
     expect(policy.lookup(confirm, originalScope)).toMatchObject({
       duplicate: true,
@@ -516,10 +506,9 @@ test("a rule that changes or disappears ends the wait without touching a claimed
 test("an idle approval reads nothing while it waits and wakes as soon as the answer commits", async () => {
   const ledger = new Ledger(":memory:");
   try {
-    const currentScope = () => originalScope;
     const broker = new WatchRulesBroker({ store: new WatchRuleStore(ledger.database) });
     const policy = new DaemonToolPolicy(ledger);
-    const user = policy.bind("user", currentScope);
+    const user = policy.bind("user", ownScope);
     const rule = broker.addRule({ name: "Idle rule", action: "badge" });
     const { approvalId } = approvalFrom(user.invoke("remove_watch_rule", { ruleId: rule.id }));
     let resolvedAt = 0;
@@ -549,7 +538,7 @@ test("an idle approval reads nothing while it waits and wakes as soon as the ans
       await Bun.sleep(350);
       expect(reads).toEqual([]);
 
-      policy.respond(response(approvalId, "idle-deny", "deny"), currentScope);
+      policy.respond(response(approvalId, "idle-deny", "deny"), ownScope);
       const committedAt = performance.now();
       reads.length = 0;
       expect(await waiting).toEqual({ kind: "approval", approvalId, outcome: "denied" });
@@ -602,11 +591,10 @@ test("an approval never removes or displays a rule that changed under the same I
   const ledger = new Ledger(":memory:");
   try {
     ledger.startSessionConnection(originalScope.sessionId, "openai", "desktop");
-    const currentScope = () => originalScope;
     const store = new WatchRuleStore(ledger.database);
     const broker = new WatchRulesBroker({ store });
     const policy = new DaemonToolPolicy(ledger);
-    const user = policy.bind("user", currentScope);
+    const user = policy.bind("user", ownScope);
     const rule = broker.addRule({ name: "Sample rule", action: "badge" });
     const replaceRule = (replacement: typeof rule) => {
       store.removeRule(rule.id);
@@ -632,7 +620,7 @@ test("an approval never removes or displays a rule that changed under the same I
       replaceRule(changed);
       expect(policy.currentCard(originalScope, originalScope)).toBeNull();
       const confirm = response(approval.approvalId, `changed-${index}`);
-      expect(policy.respond(confirm, currentScope)).toMatchObject({
+      expect(policy.respond(confirm, ownScope)).toMatchObject({
         duplicate: false,
         outcome: { status: "failed" },
       });
@@ -640,12 +628,12 @@ test("an approval never removes or displays a rule that changed under the same I
 
       // The refused approval stays spent, even once the displayed rule is back.
       replaceRule(rule);
-      expect(policy.respond(confirm, currentScope)).toMatchObject({
+      expect(policy.respond(confirm, ownScope)).toMatchObject({
         duplicate: true,
         outcome: { status: "failed" },
       });
       expect(() =>
-        policy.respond(response(approval.approvalId, `retry-${index}`), currentScope),
+        policy.respond(response(approval.approvalId, `retry-${index}`), ownScope),
       ).toThrow(/consumed/);
       expect(broker.listRules()).toEqual([rule]);
     }
@@ -654,10 +642,8 @@ test("an approval never removes or displays a rule that changed under the same I
     replaceRule({ ...rule, containsText: "different scope" });
     const fresh = propose();
     expect(fresh.approvalId).not.toBe(stale.approvalId);
-    expect(() => policy.respond(response(stale.approvalId, "stale"), currentScope)).toThrow(
-      /stale/,
-    );
-    expect(policy.respond(response(fresh.approvalId, "fresh"), currentScope)).toMatchObject({
+    expect(() => policy.respond(response(stale.approvalId, "stale"), ownScope)).toThrow(/stale/);
+    expect(policy.respond(response(fresh.approvalId, "fresh"), ownScope)).toMatchObject({
       outcome: { status: "succeeded" },
     });
     expect(broker.listRules()).toEqual([]);
@@ -697,16 +683,13 @@ test("upgrading schema 53 keeps old receipts and refuses pending approvals witho
   let ledger = new Ledger(path);
   try {
     ledger.startSessionConnection(originalScope.sessionId, "openai", "desktop");
-    const currentScope = () => originalScope;
     const broker = new WatchRulesBroker({ store: new WatchRuleStore(ledger.database) });
     const rule = broker.addRule({ name: "Sample rule", action: "badge" });
     let policy = new DaemonToolPolicy(ledger);
     const propose = () =>
-      approvalFrom(
-        policy.bind("user", currentScope).invoke("remove_watch_rule", { ruleId: rule.id }),
-      );
+      approvalFrom(policy.bind("user", ownScope).invoke("remove_watch_rule", { ruleId: rule.id }));
     const denied = response(propose().approvalId, "denied-before", "deny");
-    policy.respond(denied, currentScope);
+    policy.respond(denied, ownScope);
     const unbound = propose();
 
     ledger.database.exec(
@@ -725,11 +708,11 @@ test("upgrading schema 53 keeps old receipts and refuses pending approvals witho
       outcome: { status: "succeeded" },
     });
     expect(policy.currentCard(originalScope, originalScope)).toBeNull();
-    expect(policy.respond(response(unbound.approvalId, "unbound"), currentScope)).toMatchObject({
+    expect(policy.respond(response(unbound.approvalId, "unbound"), ownScope)).toMatchObject({
       outcome: { status: "failed" },
     });
     expect(restored.listRules()).toEqual([rule]);
-    expect(policy.respond(response(propose().approvalId, "fresh"), currentScope)).toMatchObject({
+    expect(policy.respond(response(propose().approvalId, "fresh"), ownScope)).toMatchObject({
       outcome: { status: "succeeded" },
     });
     expect(restored.listRules()).toEqual([]);
@@ -791,18 +774,17 @@ test("two ledger connections can use a watch approval only once", () => {
       CREATE TRIGGER count_deletions AFTER DELETE ON watch_rules
         BEGIN UPDATE deletion_count SET n = n + 1; END;
     `);
-    const currentScope = () => originalScope;
     const broker = new WatchRulesBroker({ store: new WatchRuleStore(ledger.database) });
     const rule = broker.addRule({ name: "Sample rule", action: "badge" });
     const firstCaller = new DaemonToolPolicy(ledger);
     const secondCaller = new DaemonToolPolicy(second);
     const approval = approvalFrom(
-      firstCaller.bind("user", currentScope).invoke("remove_watch_rule", { ruleId: rule.id }),
+      firstCaller.bind("user", ownScope).invoke("remove_watch_rule", { ruleId: rule.id }),
     );
     const confirm = response(approval.approvalId, "confirm");
     expect(() => secondCaller.lookup(confirm, originalScope)).toThrow(/no committed receipt/);
     expect(broker.listRules()).toEqual([rule]);
-    expect(secondCaller.respond(confirm, currentScope)).toMatchObject({
+    expect(secondCaller.respond(confirm, ownScope)).toMatchObject({
       duplicate: false,
       outcome: { status: "succeeded" },
     });
@@ -813,9 +795,9 @@ test("two ledger connections can use a watch approval only once", () => {
     expect(() => firstCaller.lookup(confirm, { ...originalScope, ownerId: "other-owner" })).toThrow(
       /stale/,
     );
-    expect(() =>
-      firstCaller.respond(response(approval.approvalId, "duplicate"), currentScope),
-    ).toThrow(/consumed/);
+    expect(() => firstCaller.respond(response(approval.approvalId, "duplicate"), ownScope)).toThrow(
+      /consumed/,
+    );
     expect(ledger.database.query("SELECT n FROM deletion_count").get()).toEqual({ n: 1 });
     expect(broker.listRules()).toEqual([]);
   } finally {
@@ -832,26 +814,25 @@ test("a failed post-effect receipt rolls back the removal and seals the revision
       CREATE TRIGGER fail_removal_receipt BEFORE UPDATE ON daemon_tool_approvals
       WHEN NEW.status = 'removed' BEGIN SELECT RAISE(ABORT, 'fixture failure'); END;
     `);
-    const currentScope = () => originalScope;
     const broker = new WatchRulesBroker({ store: new WatchRuleStore(ledger.database) });
     const rule = broker.addRule({ name: "Sample rule", action: "badge" });
     const policy = new DaemonToolPolicy(ledger);
-    const user = policy.bind("user", currentScope);
+    const user = policy.bind("user", ownScope);
     const approval = approvalFrom(user.invoke("remove_watch_rule", { ruleId: rule.id }));
     const confirm = response(approval.approvalId, "confirm");
-    expect(policy.respond(confirm, currentScope)).toMatchObject({
+    expect(policy.respond(confirm, ownScope)).toMatchObject({
       duplicate: false,
       outcome: { status: "failed" },
     });
     ledger.database.exec("DROP TRIGGER fail_removal_receipt");
-    expect(policy.respond(confirm, currentScope)).toMatchObject({
+    expect(policy.respond(confirm, ownScope)).toMatchObject({
       duplicate: true,
       outcome: { status: "failed" },
     });
     expect(broker.listRules()).toEqual([rule]);
     const fresh = approvalFrom(user.invoke("remove_watch_rule", { ruleId: rule.id }));
     expect(fresh.approvalId).not.toBe(approval.approvalId);
-    expect(policy.respond(response(fresh.approvalId, "fresh"), currentScope)).toMatchObject({
+    expect(policy.respond(response(fresh.approvalId, "fresh"), ownScope)).toMatchObject({
       duplicate: false,
       outcome: { status: "succeeded" },
     });
@@ -872,15 +853,14 @@ test("a commit error reconciles a rolled-back deletion before recording failure"
       CREATE TRIGGER fail_removal_commit AFTER DELETE ON watch_rules
         BEGIN INSERT INTO commit_fixture_child VALUES (1); END;
     `);
-    const currentScope = () => originalScope;
     const broker = new WatchRulesBroker({ store: new WatchRuleStore(ledger.database) });
     const rule = broker.addRule({ name: "Sample rule", action: "badge" });
     const policy = new DaemonToolPolicy(ledger);
     const approval = approvalFrom(
-      policy.bind("user", currentScope).invoke("remove_watch_rule", { ruleId: rule.id }),
+      policy.bind("user", ownScope).invoke("remove_watch_rule", { ruleId: rule.id }),
     );
     const confirm = response(approval.approvalId, "confirm");
-    expect(policy.respond(confirm, currentScope)).toMatchObject({
+    expect(policy.respond(confirm, ownScope)).toMatchObject({
       duplicate: false,
       outcome: { status: "failed" },
     });
@@ -903,15 +883,14 @@ test("an unavailable receipt leaves the attempt indeterminate and lookup never e
       CREATE TRIGGER fail_command_receipt BEFORE UPDATE ON command_receipts
         WHEN NEW.command_id = 'confirm' BEGIN SELECT RAISE(ABORT, 'fixture failure'); END;
     `);
-    const currentScope = () => originalScope;
     const broker = new WatchRulesBroker({ store: new WatchRuleStore(ledger.database) });
     const rule = broker.addRule({ name: "Sample rule", action: "badge" });
     const policy = new DaemonToolPolicy(ledger);
     const approval = approvalFrom(
-      policy.bind("user", currentScope).invoke("remove_watch_rule", { ruleId: rule.id }),
+      policy.bind("user", ownScope).invoke("remove_watch_rule", { ruleId: rule.id }),
     );
     const confirm = response(approval.approvalId, "confirm");
-    expect(policy.respond(confirm, currentScope)).toMatchObject({
+    expect(policy.respond(confirm, ownScope)).toMatchObject({
       duplicate: false,
       outcome: { status: "indeterminate" },
     });
@@ -920,7 +899,7 @@ test("an unavailable receipt leaves the attempt indeterminate and lookup never e
       duplicate: true,
       outcome: { status: "indeterminate" },
     });
-    expect(policy.respond(confirm, currentScope)).toMatchObject({
+    expect(policy.respond(confirm, ownScope)).toMatchObject({
       duplicate: true,
       outcome: { status: "indeterminate" },
     });
@@ -945,10 +924,10 @@ test("an unavailable receipt leaves the attempt indeterminate and lookup never e
       ),
     ).toThrow(/command_id_reuse/);
     expect(() =>
-      policy.respond(response(approval.approvalId, "confirm", "deny"), currentScope),
+      policy.respond(response(approval.approvalId, "confirm", "deny"), ownScope),
     ).toThrow(/command_id_reuse/);
     expect(
-      policy.bind("user", currentScope).invoke("remove_watch_rule", { ruleId: rule.id }),
+      policy.bind("user", ownScope).invoke("remove_watch_rule", { ruleId: rule.id }),
     ).toMatchObject({
       kind: "denied",
       reason: expect.stringContaining("reconciliation"),

@@ -77,22 +77,34 @@ test("reads the APK signing identity from both installed Android SDK output form
 const commit = "b".repeat(40);
 const script = join(import.meta.dir, "release-channel.py");
 
-test("publishes verified pairs atomically, resumes immutable releases and refuses stale releases", async () => {
-  const root = await mkdtemp(join(tmpdir(), "overseer-release-"));
+type StagedRelease = {
+  androidSigner?: string;
+  linuxArch?: string;
+  linuxSigner?: string;
+  includeSigFile?: boolean;
+};
+
+/** A release channel driven through the real script, and a way to stage one release into it. */
+async function releaseChannel(prefix: string) {
+  const root = await mkdtemp(join(tmpdir(), prefix));
   const channel = (command: string, tag: string, ...args: string[]) =>
     Bun.spawnSync({
       cmd: ["python3", script, command, root, tag, commit, "arm64", ...args],
       stdout: "pipe",
       stderr: "pipe",
     });
-  const stage = async (tag: string, androidSigner = "test signer") => {
+  const stage = async (tag: string, options: StagedRelease = {}) => {
+    const { linuxArch, linuxSigner, androidSigner = "test signer" } = options;
     const directory = channel("stage", tag).stdout.toString().trim();
     const version = tag.slice(1);
+    const linuxArchive = `Overseer-${version}-linux-${linuxArch}.tar.gz`;
     const names = [
       `Overseer-${version}-mac-arm64.zip`,
       `Overseer-${version}.apk`,
       "android.json",
       "mac-arm64.json",
+      ...(linuxArch ? [linuxArchive, `linux-${linuxArch}.json`] : []),
+      ...(linuxArch && (options.includeSigFile ?? linuxSigner) ? [`${linuxArchive}.sig`] : []),
     ];
     const files: Record<string, string> = {};
     for (const name of names) {
@@ -106,6 +118,8 @@ test("publishes verified pairs atomically, resumes immutable releases and refuse
         tag,
         commit,
         arch: "arm64",
+        linuxArch,
+        linuxSigner,
         androidSigner,
         macRequirement: "test requirement",
         files,
@@ -113,6 +127,11 @@ test("publishes verified pairs atomically, resumes immutable releases and refuse
     );
     return directory;
   };
+  return { root, channel, stage };
+}
+
+test("publishes verified pairs atomically, resumes immutable releases and refuses stale releases", async () => {
+  const { root, channel, stage } = await releaseChannel("overseer-release-");
   const previous = "v0.1.9";
   const next = "v0.1.10";
   const stable = join(root, "stable");
@@ -124,7 +143,7 @@ test("publishes verified pairs atomically, resumes immutable releases and refuse
     await Bun.write(join(corrupt, "android.json"), "partial transfer");
     expect(channel("register", next, corrupt).stderr.toString()).toContain("checksum mismatch");
     expect(await readlink(stable)).toBe("releases/" + previous);
-    const wrongKey = await stage(next, "other signer");
+    const wrongKey = await stage(next, { androidSigner: "other signer" });
     expect(channel("register", next, wrongKey).stderr.toString()).toContain(
       "androidSigner differs",
     );
@@ -151,51 +170,15 @@ test("publishes verified pairs atomically, resumes immutable releases and refuse
 });
 
 test("upgrades a Mac+Android release channel to include Linux x64 and enforces linuxArch thereafter", async () => {
-  const root = await mkdtemp(join(tmpdir(), "overseer-release-linux-"));
-  const channel = (command: string, tag: string, ...args: string[]) =>
-    Bun.spawnSync({
-      cmd: ["python3", script, command, root, tag, commit, "arm64", ...args],
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-  const stage = async (tag: string, linuxArch?: string) => {
-    const directory = channel("stage", tag).stdout.toString().trim();
-    const version = tag.slice(1);
-    const names = [
-      `Overseer-${version}-mac-arm64.zip`,
-      `Overseer-${version}.apk`,
-      "android.json",
-      "mac-arm64.json",
-      ...(linuxArch
-        ? [`Overseer-${version}-linux-${linuxArch}.tar.gz`, `linux-${linuxArch}.json`]
-        : []),
-    ];
-    const files: Record<string, string> = {};
-    for (const name of names) {
-      const bytes = name + version;
-      await Bun.write(join(directory, name), bytes);
-      files[name] = createHash("sha256").update(bytes).digest("hex");
-    }
-    await Bun.write(
-      join(directory, "release.json"),
-      JSON.stringify({
-        tag,
-        commit,
-        arch: "arm64",
-        ...(linuxArch ? { linuxArch } : {}),
-        androidSigner: "test signer",
-        macRequirement: "test requirement",
-        files,
-      }),
-    );
-    return directory;
-  };
+  const { root, channel, stage } = await releaseChannel("overseer-release-linux-");
   try {
     expect(channel("register", "v10.21.1", await stage("v10.21.1")).exitCode).toBe(0);
     expect(channel("activate", "v10.21.1").exitCode).toBe(0);
 
     // Adding Linux x64 onto an existing Mac+Android stable channel succeeds.
-    expect(channel("register", "v10.22.0", await stage("v10.22.0", "x64")).exitCode).toBe(0);
+    expect(
+      channel("register", "v10.22.0", await stage("v10.22.0", { linuxArch: "x64" })).exitCode,
+    ).toBe(0);
     expect(channel("activate", "v10.22.0").exitCode).toBe(0);
     expect(await readlink(join(root, "stable"))).toBe("releases/v10.22.0");
 
@@ -206,7 +189,7 @@ test("upgrades a Mac+Android release channel to include Linux x64 and enforces l
     );
 
     // Unsupported linuxArch values are rejected.
-    const badArch = await stage("v10.22.2", "riscv64");
+    const badArch = await stage("v10.22.2", { linuxArch: "riscv64" });
     expect(channel("register", "v10.22.2", badArch).stderr.toString()).toContain(
       "unsupported linuxArch",
     );
@@ -216,58 +199,7 @@ test("upgrades a Mac+Android release channel to include Linux x64 and enforces l
 });
 
 test("upgrades an unsigned Linux channel to signed Ed25519 and forbids changing or dropping linuxSigner", async () => {
-  const root = await mkdtemp(join(tmpdir(), "overseer-release-linux-signer-"));
-  const channel = (command: string, tag: string, ...args: string[]) =>
-    Bun.spawnSync({
-      cmd: ["python3", script, command, root, tag, commit, "arm64", ...args],
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-  const stage = async (
-    tag: string,
-    options: {
-      linuxArch?: string;
-      linuxSigner?: string;
-      includeSigFile?: boolean;
-    } = {},
-  ) => {
-    const directory = channel("stage", tag).stdout.toString().trim();
-    const version = tag.slice(1);
-    const includeSig = options.includeSigFile ?? Boolean(options.linuxSigner);
-    const names = [
-      `Overseer-${version}-mac-arm64.zip`,
-      `Overseer-${version}.apk`,
-      "android.json",
-      "mac-arm64.json",
-      ...(options.linuxArch
-        ? [
-            `Overseer-${version}-linux-${options.linuxArch}.tar.gz`,
-            `linux-${options.linuxArch}.json`,
-            ...(includeSig ? [`Overseer-${version}-linux-${options.linuxArch}.tar.gz.sig`] : []),
-          ]
-        : []),
-    ];
-    const files: Record<string, string> = {};
-    for (const name of names) {
-      const bytes = name + version;
-      await Bun.write(join(directory, name), bytes);
-      files[name] = createHash("sha256").update(bytes).digest("hex");
-    }
-    await Bun.write(
-      join(directory, "release.json"),
-      JSON.stringify({
-        tag,
-        commit,
-        arch: "arm64",
-        ...(options.linuxArch ? { linuxArch: options.linuxArch } : {}),
-        ...(options.linuxSigner !== undefined ? { linuxSigner: options.linuxSigner } : {}),
-        androidSigner: "test signer",
-        macRequirement: "test requirement",
-        files,
-      }),
-    );
-    return directory;
-  };
+  const { root, channel, stage } = await releaseChannel("overseer-release-linux-signer-");
   const signerA = "a".repeat(64);
   const signerB = "b".repeat(64);
   try {

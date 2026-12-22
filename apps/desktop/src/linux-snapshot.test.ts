@@ -185,6 +185,37 @@ function focusedResponse(window: Record<string, unknown>) {
   return { type: "focused_window", window };
 }
 
+/** The stub changed a browser window between its two listings: refuse, and wipe the pixels. */
+async function expectRegionOriginChanged(socketPath: string): Promise<void> {
+  const pngCopy = Buffer.from(TINY_PNG);
+  const fullDesktopPng = createTestPng(1920, 1080);
+  const result = await captureLinuxRegionSnapshot({
+    excludePid: 999,
+    rect: { x: 0, y: 0, width: 300, height: 300 },
+    allowMessaging: true,
+    policy: { deniedDomains: ["bank.example"] },
+    runtime: {
+      resolveSocket: () => socketPath,
+      getDisplayLayout: async () => [
+        { bounds: { x: 0, y: 0, width: 1920, height: 1080 }, scaleFactor: 1 },
+      ],
+      execCommand: async (command, args) => {
+        if (command === "grim") throw Object.assign(new Error("missing"), { code: "ENOENT" });
+        const outPath = args[args.length - 1]!;
+        await writeFile(outPath, fullDesktopPng, { mode: 0o600 });
+        return { stdout: "", stderr: "" };
+      },
+      cropPng: async () => pngCopy,
+    },
+  });
+
+  expect(result).toMatchObject({
+    status: "unavailable",
+    reason: "origin_changed_during_capture",
+  });
+  expect(pngCopy.every((byte) => byte === 0)).toBe(true);
+}
+
 describe("listEligibleLinuxWindows", () => {
   test("lists eligible windows from sky-cua socket with Wayland IDs, normalized app IDs, and policy filtering", async () => {
     const dir = await makeTempDir("overseer-sky-list-");
@@ -3324,33 +3355,7 @@ describe("Linux browser URL policy (linux.browser_url.v1 + linux.window_state.v1
       return { type: "unexpected" };
     });
 
-    const pngCopy = Buffer.from(TINY_PNG);
-    const fullDesktopPng = createTestPng(1920, 1080);
-    const result = await captureLinuxRegionSnapshot({
-      excludePid: 999,
-      rect: { x: 0, y: 0, width: 300, height: 300 },
-      allowMessaging: true,
-      policy: { deniedDomains: ["bank.example"] },
-      runtime: {
-        resolveSocket: () => stub.socketPath,
-        getDisplayLayout: async () => [
-          { bounds: { x: 0, y: 0, width: 1920, height: 1080 }, scaleFactor: 1 },
-        ],
-        execCommand: async (command, args) => {
-          if (command === "grim") throw Object.assign(new Error("missing"), { code: "ENOENT" });
-          const outPath = args[args.length - 1]!;
-          await writeFile(outPath, fullDesktopPng, { mode: 0o600 });
-          return { stdout: "", stderr: "" };
-        },
-        cropPng: async () => pngCopy,
-      },
-    });
-
-    expect(result).toMatchObject({
-      status: "unavailable",
-      reason: "origin_changed_during_capture",
-    });
-    expect(pngCopy.every((byte) => byte === 0)).toBe(true);
+    await expectRegionOriginChanged(stub.socketPath);
   });
 
   test("window capture fails closed and zeroes PNG if secondary browser marker drops mid-capture (S2)", async () => {
@@ -3542,33 +3547,7 @@ describe("Linux browser URL policy (linux.browser_url.v1 + linux.window_state.v1
       return { type: "unexpected" };
     });
 
-    const pngCopy = Buffer.from(TINY_PNG);
-    const fullDesktopPng = createTestPng(1920, 1080);
-    const result = await captureLinuxRegionSnapshot({
-      excludePid: 999,
-      rect: { x: 0, y: 0, width: 300, height: 300 },
-      allowMessaging: true,
-      policy: { deniedDomains: ["bank.example"] },
-      runtime: {
-        resolveSocket: () => stub.socketPath,
-        getDisplayLayout: async () => [
-          { bounds: { x: 0, y: 0, width: 1920, height: 1080 }, scaleFactor: 1 },
-        ],
-        execCommand: async (command, args) => {
-          if (command === "grim") throw Object.assign(new Error("missing"), { code: "ENOENT" });
-          const outPath = args[args.length - 1]!;
-          await writeFile(outPath, fullDesktopPng, { mode: 0o600 });
-          return { stdout: "", stderr: "" };
-        },
-        cropPng: async () => pngCopy,
-      },
-    });
-
-    expect(result).toMatchObject({
-      status: "unavailable",
-      reason: "origin_changed_during_capture",
-    });
-    expect(pngCopy.every((byte) => byte === 0)).toBe(true);
+    await expectRegionOriginChanged(stub.socketPath);
   });
 
   test("region capture fails closed and zeroes PNG when a pre-verified browser moves out of rect or closes mid-capture", async () => {
@@ -3621,33 +3600,7 @@ describe("Linux browser URL policy (linux.browser_url.v1 + linux.window_state.v1
         return { type: "unexpected" };
       });
 
-      const pngCopy = Buffer.from(TINY_PNG);
-      const fullDesktopPng = createTestPng(1920, 1080);
-      const result = await captureLinuxRegionSnapshot({
-        excludePid: 999,
-        rect: { x: 0, y: 0, width: 300, height: 300 },
-        allowMessaging: true,
-        policy: { deniedDomains: ["bank.example"] },
-        runtime: {
-          resolveSocket: () => stub.socketPath,
-          getDisplayLayout: async () => [
-            { bounds: { x: 0, y: 0, width: 1920, height: 1080 }, scaleFactor: 1 },
-          ],
-          execCommand: async (command, args) => {
-            if (command === "grim") throw Object.assign(new Error("missing"), { code: "ENOENT" });
-            const outPath = args[args.length - 1]!;
-            await writeFile(outPath, fullDesktopPng, { mode: 0o600 });
-            return { stdout: "", stderr: "" };
-          },
-          cropPng: async () => pngCopy,
-        },
-      });
-
-      expect(result).toMatchObject({
-        status: "unavailable",
-        reason: "origin_changed_during_capture",
-      });
-      expect(pngCopy.every((byte) => byte === 0)).toBe(true);
+      await expectRegionOriginChanged(stub.socketPath);
     }
   });
 });

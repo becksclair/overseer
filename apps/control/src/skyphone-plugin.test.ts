@@ -21,14 +21,7 @@ import {
   discoverPortablePluginPackages,
   readPortablePluginSkillContent,
 } from "./portable-plugins.ts";
-
-const SKILLS = [
-  "anti-spam-scam-defense",
-  "booking-etiquette",
-  "courier-verification",
-  "outbound-errand-execution",
-  "retail-parts-calls",
-] as const;
+import { SKYPHONE_SKILLS as SKILLS } from "./phone-runtime-fixture.ts";
 
 const MODEL: OperatorModelSelection = {
   instanceId: "fireworks",

@@ -2,38 +2,7 @@ import { expect, test } from "bun:test";
 import type { FramePose } from "@overseer/camera-vision";
 import { LookRayPlacesResolver } from "./look-ray-places.ts";
 import type { Coordinates, NearbyPlace, PlaceSearch } from "./phone-places.ts";
-
-const origin = { latitude: 37.7749, longitude: -122.4194 };
-
-// ~11.1 m north, east, south, west of origin.
-const north = { latitude: origin.latitude + 0.0001, longitude: origin.longitude };
-const east = { latitude: origin.latitude, longitude: origin.longitude + 0.0001 };
-const south = { latitude: origin.latitude - 0.0001, longitude: origin.longitude };
-const west = { latitude: origin.latitude, longitude: origin.longitude - 0.0001 };
-
-function place(
-  near: { latitude: number; longitude: number },
-  name: string,
-  address = "",
-): NearbyPlace {
-  return { ...near, name, address };
-}
-
-function pose(overrides: Partial<FramePose> = {}): FramePose {
-  return {
-    facing: "environment",
-    headingDeg: 0,
-    location: {
-      latitude: origin.latitude,
-      longitude: origin.longitude,
-      accuracyM: 8,
-      headingAccuracyDeg: 10,
-      ageMs: 1_000,
-      source: "gps",
-    },
-    ...overrides,
-  };
-}
+import { origin, pose, place, north, east, south, west } from "./look-ray-fixture.ts";
 
 function poseAt(center: Coordinates, headingDeg = 0): FramePose {
   return pose({

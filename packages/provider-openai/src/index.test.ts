@@ -19,6 +19,7 @@ import {
   type TurnIntent,
   type WaitingTask,
 } from "./index.ts";
+import { budget } from "./gateway-fixture.ts";
 
 const SDP = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n";
 const TIMING = {
@@ -39,14 +40,6 @@ const TIMING = {
 
 const firstBusyCue =
   "While you wait for this result, try a little hum or another soft thinking sound, then go quiet.";
-
-const budget = (maxItems: number, maxUtf8Bytes: number, includedItems: number, bytes: number) => ({
-  maxItems,
-  maxUtf8Bytes,
-  includedItems,
-  includedUtf8Bytes: bytes,
-  truncatedItems: 0,
-});
 
 function harness(
   options: {

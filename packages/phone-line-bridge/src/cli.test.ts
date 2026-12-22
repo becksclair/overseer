@@ -16,6 +16,7 @@ import {
   type WebRtcAudioPeer,
   type WebRtcAudioPeerFactory,
 } from "./index.ts";
+import { until } from "@overseer/test-support";
 
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -39,15 +40,6 @@ function encodeUnmaskedServerFrame(opcode: number, payload: Uint8Array): Buffer 
     Buffer.from(payload).copy(out, 10);
   }
   return out;
-}
-
-async function waitFor(check: () => boolean, timeoutMs = 5_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (check()) return;
-    await Bun.sleep(15);
-  }
-  throw new Error(`Timed out after ${timeoutMs}ms`);
 }
 
 function makeSelfSignedCert(): {
@@ -304,14 +296,14 @@ describe("runPhoneLineBridgeCli", () => {
     cleanups.push(() => runner.stop());
 
     // 1. Vocalis USB is active + streaming frames, but cellular state is "idle" -> ZERO Overseer calls!
-    await waitFor(() => pollCount >= 1 && gatewaySocket !== null);
+    await until(() => pollCount >= 1 && gatewaySocket !== null);
     expect(pollAuthHeaders[0]).toBe("Bearer tok-overseer-admin");
     const audioFrame = new Uint8Array(VOCALIS_FRAME_BYTES);
     audioFrame.fill(7);
     for (let i = 0; i < 4; i += 1) {
       gatewaySocket!.write(encodeUnmaskedServerFrame(0x2, audioFrame));
     }
-    await waitFor(() => runner.bridge.gateway.health.captureFramesReceived >= 4);
+    await until(() => runner.bridge.gateway.health.captureFramesReceived >= 4);
     expect(createCallBodies.length).toBe(0);
     expect(forwardedCallerFrames.length).toBe(0);
 
@@ -331,7 +323,7 @@ describe("runPhoneLineBridgeCli", () => {
       },
       updatedAt: "2026-12-18T08:00:05.000Z",
     };
-    await waitFor(() => createCallBodies.length === 1);
+    await until(() => createCallBodies.length === 1);
     expect(createCallBodies[0]).toMatchObject({
       sessionId: "cli-sess-1",
       connectionEpoch: 7,
@@ -341,13 +333,14 @@ describe("runPhoneLineBridgeCli", () => {
       recordCalls: false,
     });
 
-    // Audio frames now forward into the WebRTC peer.
+    // Audio frames now forward into the WebRTC peer, once the bridge has applied the answer.
+    await until(() => runner.bridge.mediaGate.mediaGateOpen, "the media gate to open");
     gatewaySocket!.write(encodeUnmaskedServerFrame(0x2, audioFrame));
-    await waitFor(() => forwardedCallerFrames.length >= 1);
+    await until(() => forwardedCallerFrames.length >= 1);
 
     // 3. Abort cleanly shuts down both the call-state subscriber and PhoneLineBridge!
     abortController.abort();
-    await waitFor(() => peerClosed && endCallBodies.length === 1);
+    await until(() => peerClosed && endCallBodies.length === 1);
     expect(endCallBodies[0]).toEqual({ sessionId: "cli-sess-1", connectionEpoch: 7 });
     expect(runner.bridge.gateway.isConnected).toBe(false);
 

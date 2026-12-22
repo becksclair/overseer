@@ -1,15 +1,4 @@
-import { spawn } from "node:child_process";
-import {
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-} from "node:fs";
-import net from "node:net";
-import { tmpdir } from "node:os";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import tls from "node:tls";
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
@@ -24,215 +13,29 @@ import {
   type WebRtcAudioPeer,
   type WebRtcAudioPeerFactory,
 } from "./index.ts";
+import { freePort, until } from "@overseer/test-support";
+import {
+  CAN_RUN_FAKE_GATEWAY,
+  findPersistedAudioFiles,
+  startFakeGateway,
+} from "./fake-gateway-fixture.ts";
 
-const SKY_PHONE_REPO = process.env.SKY_PHONE_REPO_DIR || "/Users/rclair/projects/sky-phone";
-const HAS_SKY_PHONE_REPO = existsSync(join(SKY_PHONE_REPO, "cmd", "gateway", "main.go"));
-const CAN_RUN_FAKE_GATEWAY_E2E = HAS_SKY_PHONE_REPO && Bun.which("go") !== null;
-
-async function getFreeTcpPort(): Promise<number> {
-  return await new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.once("error", reject);
-    srv.listen(0, "127.0.0.1", () => {
-      const addr = srv.address();
-      if (!addr || typeof addr === "string") {
-        srv.close(() => reject(new Error("Could not allocate free TCP port")));
-        return;
-      }
-      const { port } = addr;
-      srv.close((err) => (err ? reject(err) : resolve(port)));
-    });
-  });
-}
-
-async function waitFor<T>(
-  check: () => T | undefined | null | false | Promise<T | undefined | null | false>,
-  timeoutMs = 15_000,
-  intervalMs = 50,
-): Promise<T> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const val = await check();
-    if (val) return val;
-    await Bun.sleep(intervalMs);
-  }
-  throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`);
-}
-
-async function runCommandCapture(
-  cmd: string,
-  args: string[],
-  cwd: string,
-): Promise<{ stdout: string; stderr: string; code: number }> {
-  return await new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, { cwd, stdio: ["ignore", "pipe", "pipe"] });
-    let stdout = "";
-    let stderr = "";
-    child.stdout?.on("data", (d: Buffer) => {
-      stdout += d.toString("utf8");
-    });
-    child.stderr?.on("data", (d: Buffer) => {
-      stderr += d.toString("utf8");
-    });
-    child.once("error", reject);
-    child.once("close", (code) => resolve({ stdout, stderr, code: code ?? -1 }));
-  });
-}
-
-function listFilesRecursive(dir: string): string[] {
-  if (!existsSync(dir)) return [];
-  const results: string[] = [];
-  for (const entry of readdirSync(dir)) {
-    const full = join(dir, entry);
-    try {
-      const st = lstatSync(full);
-      if (st.isDirectory()) results.push(...listFilesRecursive(full));
-      else results.push(full);
-    } catch {
-      // Ignore transient lock/spool entries removed concurrently.
-    }
-  }
-  return results;
-}
-
-const AUDIO_FILE_EXTENSIONS = new Set([
-  ".wav",
-  ".pcm",
-  ".m4a",
-  ".mp3",
-  ".ogg",
-  ".opus",
-  ".aac",
-  ".flac",
-]);
-
-function findPersistedAudioFiles(dir: string): string[] {
-  return listFilesRecursive(dir).filter((file) => {
-    const lower = file.toLowerCase();
-    for (const ext of AUDIO_FILE_EXTENSIONS) {
-      if (lower.endsWith(ext)) return true;
-    }
-    return false;
-  });
-}
-
-describe.skipIf(!CAN_RUN_FAKE_GATEWAY_E2E)(
+describe.skipIf(!CAN_RUN_FAKE_GATEWAY)(
   "PhoneLineBridge end-to-end against real sky-phone fake gateway (-fake -tls -auth)",
   () => {
-    let workDir: string;
-    let stateDir: string;
-    let adminSock: string;
-    let gatewayPort: number;
-    let gatewayProc: ReturnType<typeof spawn> | null = null;
-    let deviceId = "";
-    let spkiSha256 = "";
-    let bearerToken = "";
-    let gatewayLogs = "";
-
+    let gateway: Awaited<ReturnType<typeof startFakeGateway>>;
     beforeAll(async () => {
-      workDir = mkdtempSync(join(tmpdir(), "overseer-skyphone-e2e-"));
-      stateDir = join(workDir, "state");
-      adminSock = join(workDir, "admin.sock");
-      mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-      gatewayPort = await getFreeTcpPort();
-
-      const proc = spawn(
-        "go",
-        [
-          "run",
-          "./cmd/gateway",
-          "serve",
-          "-addr",
-          `127.0.0.1:${gatewayPort}`,
-          "-fake",
-          "-tls",
-          "-auth",
-          "-state-dir",
-          stateDir,
-          "-admin-sock",
-          adminSock,
-          "-mdns=false",
-        ],
-        {
-          cwd: SKY_PHONE_REPO,
-          stdio: ["ignore", "pipe", "pipe"],
-        },
-      );
-      gatewayProc = proc;
-
-      proc.stdout?.on("data", (chunk: Buffer) => {
-        gatewayLogs += chunk.toString("utf8");
-      });
-      proc.stderr?.on("data", (chunk: Buffer) => {
-        gatewayLogs += chunk.toString("utf8");
-      });
-
-      const identityMatch = await waitFor(() => {
-        if (!existsSync(adminSock)) return false;
-        const m =
-          /Device identity loaded: device_id=([a-zA-Z0-9_-]+) spki_sha256=([0-9a-f]{64})/.exec(
-            gatewayLogs,
-          );
-        return m ? { deviceId: m[1]!, spkiSha256: m[2]! } : false;
-      }, 30_000);
-      deviceId = identityMatch.deviceId;
-      spkiSha256 = identityMatch.spkiSha256;
-
-      const pairOut = await runCommandCapture(
-        "go",
-        ["run", "./cmd/gateway", "pair", "-role", "audio", "-admin-sock", adminSock],
-        SKY_PHONE_REPO,
-      );
-      if (pairOut.code !== 0) {
-        throw new Error(`gateway pair failed (${pairOut.code}): ${pairOut.stderr}`);
-      }
-      const codeMatch = /Pairing Code:\s*(\d{6})/.exec(pairOut.stdout);
-      if (!codeMatch?.[1]) {
-        throw new Error(`Could not parse Pairing Code from output: ${pairOut.stdout}`);
-      }
-
-      const redeem = await pinnedHttpsRequest({
-        host: "127.0.0.1",
-        port: gatewayPort,
-        pinnedSpkiSha256: spkiSha256,
-        sni: "vocalis.local",
-        method: "POST",
-        path: "/api/pair/redeem",
-        body: JSON.stringify({ code: codeMatch[1], name: "overseer-e2e-bridge" }),
-      });
-      if (redeem.status !== 200) {
-        throw new Error(`POST /api/pair/redeem failed (${redeem.status}): ${redeem.body}`);
-      }
-      const redeemed = JSON.parse(redeem.body) as { token?: string };
-      if (!redeemed.token) {
-        throw new Error(`Redeem response missing bearer token: ${redeem.body}`);
-      }
-      bearerToken = redeemed.token;
+      gateway = await startFakeGateway("overseer-skyphone-e2e");
     }, 60_000);
-
-    afterAll(async () => {
-      if (gatewayProc && !gatewayProc.killed) {
-        gatewayProc.kill("SIGTERM");
-        await new Promise<void>((resolve) => {
-          const t = setTimeout(resolve, 3_000);
-          gatewayProc?.once("exit", () => {
-            clearTimeout(t);
-            resolve();
-          });
-        });
-      }
-      if (workDir) {
-        rmSync(workDir, { recursive: true, force: true });
-      }
-    });
+    afterAll(() => gateway?.stop());
 
     it("enforces TLS 1.3 + SNI vocalis.local + pinned SPKI SHA-256 and fails closed with zero application bytes on mismatch", async () => {
       const statusOk = await pinnedHttpsRequest({
         host: "127.0.0.1",
-        port: gatewayPort,
-        pinnedSpkiSha256: spkiSha256,
+        port: gateway.port,
+        pinnedSpkiSha256: gateway.spkiSha256,
         sni: "vocalis.local",
-        bearerToken,
+        bearerToken: gateway.bearerToken,
         method: "GET",
         path: "/api/status",
       });
@@ -242,16 +45,16 @@ describe.skipIf(!CAN_RUN_FAKE_GATEWAY_E2E)(
         spki_fp?: string;
         client_connected?: boolean;
       };
-      expect(statusJson.device_id).toBe(deviceId);
-      expect(statusJson.spki_fp).toBe(spkiSha256);
+      expect(statusJson.device_id).toBe(gateway.deviceId);
+      expect(statusJson.spki_fp).toBe(gateway.spkiSha256);
 
       // Prove LITERALLY ZERO decrypted application bytes are ever sent on SPKI mismatch using
       // the gateway's exact generated TLS 1.3 cert/key in an intercepting TLS listener.
       let decryptedAppBytesOnMismatch = 0;
       const inspectServer = tls.createServer(
         {
-          cert: readFileSync(join(stateDir, "tls.crt")),
-          key: readFileSync(join(stateDir, "tls.key")),
+          cert: readFileSync(join(gateway.stateDir, "tls.crt")),
+          key: readFileSync(join(gateway.stateDir, "tls.key")),
           minVersion: "TLSv1.3",
           maxVersion: "TLSv1.3",
         },
@@ -261,14 +64,14 @@ describe.skipIf(!CAN_RUN_FAKE_GATEWAY_E2E)(
           });
         },
       );
-      const inspectPort = await getFreeTcpPort();
+      const inspectPort = freePort();
       await new Promise<void>((resolve) => inspectServer.listen(inspectPort, "127.0.0.1", resolve));
 
-      const wrongPin = spkiSha256.startsWith("0")
-        ? `1${spkiSha256.slice(1)}`
-        : `0${spkiSha256.slice(1)}`;
+      const wrongPin = gateway.spkiSha256.startsWith("0")
+        ? `1${gateway.spkiSha256.slice(1)}`
+        : `0${gateway.spkiSha256.slice(1)}`;
       const badClient = new VocalisGatewayClient({
-        deviceId,
+        deviceId: gateway.deviceId,
         pinnedSpkiSha256: wrongPin,
         bearerToken: "SHOULD_NEVER_HIT_WIRE_SECRET_TOKEN_".repeat(16),
         autoReconnect: false,
@@ -279,13 +82,13 @@ describe.skipIf(!CAN_RUN_FAKE_GATEWAY_E2E)(
         },
       });
       const badGatewayClient = new VocalisGatewayClient({
-        deviceId,
+        deviceId: gateway.deviceId,
         pinnedSpkiSha256: wrongPin,
         bearerToken: "SHOULD_NEVER_HIT_WIRE_SECRET_TOKEN_".repeat(16),
         autoReconnect: false,
         discovery: {
           async discover(id) {
-            return { deviceId: id, ipv4: "127.0.0.1", port: gatewayPort };
+            return { deviceId: id, ipv4: "127.0.0.1", port: gateway.port };
           },
         },
       });
@@ -313,10 +116,10 @@ describe.skipIf(!CAN_RUN_FAKE_GATEWAY_E2E)(
 
         const postCheck = await pinnedHttpsRequest({
           host: "127.0.0.1",
-          port: gatewayPort,
-          pinnedSpkiSha256: spkiSha256,
+          port: gateway.port,
+          pinnedSpkiSha256: gateway.spkiSha256,
           sni: "vocalis.local",
-          bearerToken,
+          bearerToken: gateway.bearerToken,
           method: "GET",
           path: "/api/status",
         });
@@ -331,25 +134,25 @@ describe.skipIf(!CAN_RUN_FAKE_GATEWAY_E2E)(
     });
 
     it("uses cached IPv4 fast path and transparently falls back to mDNS discovery when cached IP fails", async () => {
-      const deadPort = await getFreeTcpPort();
+      const deadPort = freePort();
       const cache = new Ipv4EndpointCache({
-        cacheFilePath: join(workDir, "ipv4-cache.json"),
+        cacheFilePath: join(gateway.workDir, "ipv4-cache.json"),
         ttlMs: 60_000,
       });
-      cache.set({ deviceId, ipv4: "127.0.0.1", port: deadPort });
+      cache.set({ deviceId: gateway.deviceId, ipv4: "127.0.0.1", port: deadPort });
 
       let discoverCalls = 0;
       const discovery: VocalisDiscoveryAdapter = {
         async discover(id) {
           discoverCalls += 1;
-          return { deviceId: id, ipv4: "127.0.0.1", port: gatewayPort };
+          return { deviceId: id, ipv4: "127.0.0.1", port: gateway.port };
         },
       };
 
       const client1 = new VocalisGatewayClient({
-        deviceId,
-        pinnedSpkiSha256: spkiSha256,
-        bearerToken,
+        deviceId: gateway.deviceId,
+        pinnedSpkiSha256: gateway.spkiSha256,
+        bearerToken: gateway.bearerToken,
         discovery,
         cache,
         autoReconnect: false,
@@ -362,7 +165,7 @@ describe.skipIf(!CAN_RUN_FAKE_GATEWAY_E2E)(
         expect(discoverCalls).toBe(1);
         expect(client1.health.usingCachedIp).toBe(false);
         expect(client1.health.resolvedIp).toBe("127.0.0.1");
-        expect(client1.health.port).toBe(gatewayPort);
+        expect(client1.health.port).toBe(gateway.port);
       } finally {
         client1.close();
       }
@@ -370,9 +173,9 @@ describe.skipIf(!CAN_RUN_FAKE_GATEWAY_E2E)(
       await Bun.sleep(100);
 
       const client2 = new VocalisGatewayClient({
-        deviceId,
-        pinnedSpkiSha256: spkiSha256,
-        bearerToken,
+        deviceId: gateway.deviceId,
+        pinnedSpkiSha256: gateway.spkiSha256,
+        bearerToken: gateway.bearerToken,
         discovery,
         cache,
         autoReconnect: false,
@@ -451,13 +254,13 @@ describe.skipIf(!CAN_RUN_FAKE_GATEWAY_E2E)(
 
       const bridge = new PhoneLineBridge({
         vocalis: {
-          deviceId,
-          pinnedSpkiSha256: spkiSha256,
-          bearerToken,
+          deviceId: gateway.deviceId,
+          pinnedSpkiSha256: gateway.spkiSha256,
+          bearerToken: gateway.bearerToken,
           autoReconnect: false,
           discovery: {
             async discover(id) {
-              return { deviceId: id, ipv4: "127.0.0.1", port: gatewayPort };
+              return { deviceId: id, ipv4: "127.0.0.1", port: gateway.port };
             },
           },
         },
@@ -471,7 +274,9 @@ describe.skipIf(!CAN_RUN_FAKE_GATEWAY_E2E)(
 
         // 1. CRITICAL INVARIANT (#19/#20): -fake gateway immediately streams USB active 440 Hz PCM16.
         // While cellular state is "idle", bridge MUST start ZERO Overseer calls!
-        await waitFor(() => bridge.gateway.health.captureFramesReceived >= 5, 10_000);
+        await until(() => bridge.gateway.health.captureFramesReceived >= 5, "captured audio", {
+          timeoutMs: 10_000,
+        });
         expect(bridge.gateway.health.usbAudioState).toBe("active");
         expect(bridge.currentCellularState).toBe("idle");
         expect(bridge.currentCall).toBeNull();
@@ -508,7 +313,9 @@ describe.skipIf(!CAN_RUN_FAKE_GATEWAY_E2E)(
         });
 
         // 4. Verify real 440 Hz 48 kHz capture frames from Go fake gateway arrive resampled at 24 kHz!
-        await waitFor(() => callerAudioChunks.length >= 5, 10_000);
+        await until(() => callerAudioChunks.length >= 5, "caller audio", {
+          timeoutMs: 10_000,
+        });
         const totalCallerBytes = callerAudioChunks.reduce((acc, c) => acc + c.byteLength, 0);
         expect(totalCallerBytes).toBeGreaterThanOrEqual(5 * 900);
         const sampleChunk = callerAudioChunks[1]!;
@@ -543,10 +350,10 @@ describe.skipIf(!CAN_RUN_FAKE_GATEWAY_E2E)(
 
         const gwStatusResp = await pinnedHttpsRequest({
           host: "127.0.0.1",
-          port: gatewayPort,
-          pinnedSpkiSha256: spkiSha256,
+          port: gateway.port,
+          pinnedSpkiSha256: gateway.spkiSha256,
           sni: "vocalis.local",
-          bearerToken,
+          bearerToken: gateway.bearerToken,
           method: "GET",
           path: "/api/status",
         });
@@ -562,7 +369,7 @@ describe.skipIf(!CAN_RUN_FAKE_GATEWAY_E2E)(
         expect(endCallLog).toEqual([{ sessionId, connectionEpoch }]);
 
         // 7. STRICT ZERO-AUDIO RETENTION AUDIT: zero audio files anywhere on disk!
-        expect(findPersistedAudioFiles(workDir)).toEqual([]);
+        expect(findPersistedAudioFiles(gateway.workDir)).toEqual([]);
       } finally {
         await bridge.stop();
         overseerStub.stop(true);

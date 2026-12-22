@@ -3,27 +3,13 @@ import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
-import { z } from "zod";
 import {
   DEFAULT_VOICE_SETTINGS,
   REDACTED_PASSPHRASE_MARKER,
   type PhoneAuthState,
   type TrustTier,
 } from "@overseer/protocol";
-import type {
-  OperatorAction,
-  OperatorAvailability,
-  OperatorCatalog,
-  OperatorContract,
-  OperatorDispatchContext,
-  OperatorEvent,
-  OperatorManagerContract,
-  OperatorModelSelection,
-  OperatorResult,
-  OperatorTarget,
-  OperatorThreadMode,
-  OperatorToolBinding,
-} from "@overseer/operator-contract";
+import type { OperatorToolBinding } from "@overseer/operator-contract";
 import type { FunctionCall } from "@overseer/provider-openai";
 import type { AnalysisBrainFactory } from "./analysis-mode.ts";
 import type { CameraSessions } from "./camera-sessions.ts";
@@ -70,81 +56,28 @@ import {
 import { createPublicWebVerifyBinding } from "./public-web-verify.ts";
 import { createOperatorRuntime, type OperatorRuntimeOptions } from "./runtime.ts";
 import { bundledPortablePluginRoots } from "./portable-plugins.ts";
+import {
+  RecordingOperatorManager,
+  ControlSocket,
+  FakePhoneRealtime,
+  openCall,
+  toolDefinition,
+  putPhoneLineSettings,
+  settledTurn,
+  toolNames,
+  SKYPHONE_SKILLS,
+} from "./phone-runtime-fixture.ts";
+import { OPERATOR_MODEL } from "./runtime-fixture.ts";
+import { until } from "@overseer/test-support";
 
 const OWNER_NUMBER = "+34669910242";
 const PUBLIC_CALLER_NUMBER = "+34600111222";
 const PASSPHRASE = "Correct Horse Battery Staple 42";
 const TEST_IBAN = "ES91 2100 0418 4502 0005 1332";
-const SKYPHONE_SKILLS = [
-  "anti-spam-scam-defense",
-  "booking-etiquette",
-  "courier-verification",
-  "outbound-errand-execution",
-  "retail-parts-calls",
-] as const;
-
-const OPERATOR_MODEL: OperatorModelSelection = {
-  instanceId: DEFAULT_VOICE_SETTINGS.operator.provider_instance_id,
-  model: DEFAULT_VOICE_SETTINGS.operator.model,
-  options: DEFAULT_VOICE_SETTINGS.operator.options,
-};
-
 afterEach(() => {
   clearRuntimeSecrets();
 });
 
-async function until(read: () => boolean, what = "condition"): Promise<void> {
-  const deadline = Date.now() + 4_000;
-  while (!read()) {
-    if (Date.now() >= deadline) throw new Error(`Timed out waiting for ${what}`);
-    await Bun.sleep(10);
-  }
-}
-
-function toolDefinition(name: string) {
-  return {
-    name,
-    description: `Fixture tool ${name}`,
-    inputSchema: z.strictObject({}),
-  };
-}
-
-function toolNames(binding: OperatorToolBinding): string[] {
-  return binding.tools.map((tool) => tool.name);
-}
-
-class ControlSocket {
-  readonly messages: Array<Record<string, unknown>> = [];
-  readonly #socket: WebSocket;
-
-  private constructor(socket: WebSocket) {
-    this.#socket = socket;
-    socket.addEventListener("message", (event) => {
-      this.messages.push(JSON.parse(String(event.data)) as Record<string, unknown>);
-    });
-  }
-
-  static async open(url: string): Promise<ControlSocket> {
-    const socket = new WebSocket(url);
-    await new Promise<void>((resolve, reject) => {
-      socket.addEventListener("open", () => resolve(), { once: true });
-      socket.addEventListener("error", () => reject(new Error("control socket error")), {
-        once: true,
-      });
-    });
-    return new ControlSocket(socket);
-  }
-
-  send(message: unknown): void {
-    this.#socket.send(JSON.stringify(message));
-  }
-
-  close(): void {
-    this.#socket.close();
-  }
-}
-
-type Realtime = NonNullable<OperatorRuntimeOptions["openAiRealtime"]>;
 type SessionInstructionUpdate = {
   voiceSessionId: string;
   content: string;
@@ -156,56 +89,9 @@ type DialogueScrub = {
   scrubbedText: string;
 };
 
-class FakeRealtime implements Realtime {
-  readonly created: Array<Parameters<Realtime["createCall"]>[0]> = [];
-  readonly outputs: Array<Parameters<Realtime["sendFunctionOutput"]>[0]> = [];
-  readonly delivered: Array<Parameters<NonNullable<Realtime["deliverVisualAnswer"]>>[0]> = [];
-  readonly backgrounds: Array<Parameters<NonNullable<Realtime["addBackground"]>>[0]> = [];
+class FakeRealtime extends FakePhoneRealtime {
   readonly instructions: SessionInstructionUpdate[] = [];
   readonly dialogueScrubs: DialogueScrub[] = [];
-  readonly active = new Set<string>();
-  analysisModeCalls = 0;
-
-  setAnalysisMode(): boolean {
-    this.analysisModeCalls += 1;
-    return true;
-  }
-
-  async createCall(input: Parameters<Realtime["createCall"]>[0]) {
-    this.created.push(input);
-    this.active.add(input.voiceSessionId);
-    return { answerSdp: "v=0\r\nanswer", providerSessionId: `rtc_${input.voiceSessionId}` };
-  }
-
-  async waitUntilConnected(_input: Parameters<Realtime["waitUntilConnected"]>[0]): Promise<void> {}
-
-  isCallActive(input: Parameters<NonNullable<Realtime["isCallActive"]>>[0]): boolean {
-    return (
-      this.active.has(input.voiceSessionId) &&
-      input.providerSessionId === `rtc_${input.voiceSessionId}`
-    );
-  }
-
-  async sendFunctionOutput(input: Parameters<Realtime["sendFunctionOutput"]>[0]): Promise<void> {
-    this.outputs.push(input);
-  }
-
-  closeCall(voiceSessionId: string): void {
-    this.active.delete(voiceSessionId);
-  }
-
-  closeAll(): void {
-    this.active.clear();
-  }
-
-  deliverVisualAnswer(input: Parameters<NonNullable<Realtime["deliverVisualAnswer"]>>[0]): boolean {
-    this.delivered.push(input);
-    return true;
-  }
-
-  addBackground(input: Parameters<NonNullable<Realtime["addBackground"]>>[0]): void {
-    this.backgrounds.push(input);
-  }
 
   updateSessionInstructions(
     voiceSessionId: string,
@@ -224,115 +110,6 @@ class FakeRealtime implements Realtime {
     this.dialogueScrubs.push({ voiceSessionId, startMs, scrubbedText });
     return true;
   }
-}
-
-class RecordingOperator implements OperatorContract {
-  readonly actions: OperatorAction[] = [];
-  readonly contexts: Array<OperatorDispatchContext | undefined> = [];
-
-  constructor(readonly target: OperatorTarget) {}
-
-  async dispatch(
-    action: OperatorAction,
-    context?: OperatorDispatchContext,
-  ): Promise<OperatorResult> {
-    this.actions.push(action);
-    this.contexts.push(context);
-    return { kind: "accepted", commandId: action.commandId };
-  }
-
-  async reconcile(_commandId: string): Promise<OperatorResult | undefined> {
-    return undefined;
-  }
-
-  async events(
-    _signal?: AbortSignal,
-    _options?: { resume?: boolean },
-  ): Promise<AsyncIterable<OperatorEvent>> {
-    return (async function* () {})();
-  }
-}
-
-class RecordingOperatorManager implements OperatorManagerContract {
-  readonly created: Array<{
-    voiceSessionId: string;
-    threadGeneration: number;
-    model: OperatorModelSelection;
-    runtimeMode: OperatorThreadMode;
-    options?: { trustTier?: TrustTier };
-  }> = [];
-  readonly operators: RecordingOperator[] = [];
-
-  async create(
-    voiceSessionId: string,
-    threadGeneration: number,
-    model: OperatorModelSelection,
-    runtimeMode: OperatorThreadMode,
-    options?: { trustTier?: TrustTier },
-  ): Promise<OperatorContract> {
-    this.created.push({
-      voiceSessionId,
-      threadGeneration,
-      model,
-      runtimeMode,
-      ...(options ? { options } : {}),
-    });
-    const target: OperatorTarget = {
-      projectId: BRAIN_PROJECT_ID,
-      threadId: `${voiceSessionId}/${threadGeneration}`,
-      model,
-    };
-    const operator = new RecordingOperator(target);
-    this.operators.push(operator);
-    return operator;
-  }
-
-  async bind(target: OperatorTarget): Promise<OperatorContract> {
-    return (
-      this.operators.find((operator) => operator.target.threadId === target.threadId) ??
-      new RecordingOperator(target)
-    );
-  }
-
-  async deleteTarget(target: OperatorTarget) {
-    return { kind: "verified-absent" as const, target };
-  }
-
-  async discard(): Promise<void> {}
-
-  settleWhenIdle(): void {}
-
-  async catalog(): Promise<OperatorCatalog> {
-    return { providers: [] };
-  }
-
-  availability(): OperatorAvailability {
-    return { status: "available" };
-  }
-
-  async probe(): Promise<void> {}
-
-  async close(): Promise<void> {}
-}
-
-async function openCall(
-  runtime: Awaited<ReturnType<typeof createOperatorRuntime>>,
-  sessionId: string,
-  connectionEpoch: number,
-  extra?: {
-    sessionChannel?: "standard" | "phone_call";
-    callerNumber?: string | null;
-    callDirection?: "inbound" | "outbound";
-    outboundBrief?: string;
-  },
-): Promise<void> {
-  const response = await fetch(`http://127.0.0.1:${runtime.port!}/v1/openai/calls`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ sessionId, connectionEpoch, sdp: "v=0\r\n", ...extra }),
-  });
-  if (!response.ok)
-    throw new Error(`OpenAI call failed (${response.status}): ${await response.text()}`);
 }
 
 async function openPhoneSession(
@@ -376,48 +153,60 @@ async function openPhoneSession(
   };
 }
 
-async function settledTurn(
-  ledger: Ledger,
-  sessionId: string,
-  turn: {
-    providerSessionId: string;
-    role: "user" | "assistant";
-    startMs: number;
-  },
-) {
-  const turnId = `voice:${turn.providerSessionId}:${turn.role}:${turn.startMs}`;
-  await until(() => ledger.hasEvent(turnId), `turn ${turnId}`);
-  const event = ledger
-    .replay(sessionId, 0)
-    .events.find((candidate) => candidate.eventId === turnId);
-  if (!event) throw new Error(`Missing persisted turn ${turnId}`);
-  return event;
+type Wave1Fixture = Awaited<ReturnType<typeof createWave1Fixture>>;
+
+const OWNER_INBOUND_CALL = {
+  sessionChannel: "phone_call",
+  callerNumber: OWNER_NUMBER,
+  callDirection: "inbound",
+} as const;
+
+async function requireOwnerPassphrase(fixture: Wave1Fixture): Promise<void> {
+  await putPhoneLineSettings(fixture.runtime, {
+    ownerPhoneNumbers: [OWNER_NUMBER],
+    ownerNumberTestBypass: false,
+    ownerPassphrase: PASSPHRASE,
+  });
 }
 
-async function putPhoneLineSettings(
-  runtime: Awaited<ReturnType<typeof createOperatorRuntime>>,
-  overrides: Record<string, unknown>,
+/** The locked ceiling: `end_phone_call` is the only tool, and every other route is denied. */
+async function expectOnlyHangUpAllowed(
+  fixture: Wave1Fixture,
+  session: Awaited<ReturnType<typeof openPhoneSession>>,
+  sessionId: string,
+  lockedTools: OperatorToolBinding,
 ): Promise<void> {
-  const currentRes = await fetch(`http://127.0.0.1:${runtime.port!}/v1/settings/phone-line`);
-  if (!currentRes.ok) {
-    throw new Error(`GET /v1/settings/phone-line failed: ${currentRes.status}`);
+  expect(toolNames(lockedTools)).toEqual(["end_phone_call"]);
+  for (const blocked of [
+    "send_dtmf",
+    readPersonalReferenceToolName,
+    "phone_calendar_list",
+    paCalendarCreateEventToolName,
+    appendNowFollowupToolName,
+    lookupPersonalContextToolName,
+    "public_web_search",
+    "public_web_fetch",
+    "escalate_to_owner",
+    "list_watch_rules",
+    "portable_owner_read",
+    "onepassword_list_items",
+    "spawn_agent",
+    "node_repl",
+    "obsidian_read_note",
+  ]) {
+    expect(toolNames(lockedTools)).not.toContain(blocked);
+    expect(
+      await lockedTools.invoke(blocked, {}, { toolCallId: `locked-${blocked}` }),
+    ).toMatchObject({ kind: "denied" });
   }
-  const current = (await currentRes.json()) as Record<string, unknown>;
-  const { revision, hasOwnerPassphrase: _ignored, updatedAt: _updatedAt, ...rest } = current;
-  const putRes = await fetch(`http://127.0.0.1:${runtime.port!}/v1/settings/phone-line`, {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      ...rest,
-      expectedRevision: revision,
-      ...overrides,
+  expect(
+    await fixture.runtime.invokePhoneCallTool({
+      sessionId,
+      providerSessionId: session.providerSessionId,
+      name: "send_dtmf",
+      arguments: { digits: "1" },
     }),
-  });
-  if (!putRes.ok) {
-    throw new Error(
-      `PUT /v1/settings/phone-line failed (${putRes.status}): ${await putRes.text()}`,
-    );
-  }
+  ).toMatchObject({ kind: "denied" });
 }
 
 function setDefaultPersona(ledger: Ledger, personaId: string): void {
@@ -1609,18 +1398,10 @@ describe("Wave 1 phone end-to-end integration", () => {
   test("production gates share the failed-attempt budget across distinct incoming calls", async () => {
     const fixture = await createWave1Fixture({ personaId: "kate-public" });
     try {
-      await putPhoneLineSettings(fixture.runtime, {
-        ownerPhoneNumbers: [OWNER_NUMBER],
-        ownerNumberTestBypass: false,
-        ownerPassphrase: PASSPHRASE,
-      });
+      await requireOwnerPassphrase(fixture);
       for (const [index, attempts] of [3, 2, 0, 0].entries()) {
         const sessionId = `wave1-rolling-${index}`;
-        const session = await openPhoneSession(fixture, sessionId, {
-          sessionChannel: "phone_call",
-          callerNumber: OWNER_NUMBER,
-          callDirection: "inbound",
-        });
+        const session = await openPhoneSession(fixture, sessionId, OWNER_INBOUND_CALL);
         try {
           const gate = fixture.runtime.phoneTrustGate(sessionId)!;
           if (!attempts) {
@@ -1669,16 +1450,8 @@ describe("Wave 1 phone end-to-end integration", () => {
     const fixture = await createWave1Fixture({ personaId: "kate-public" });
     const sessionId = "wave1-lockout";
     try {
-      await putPhoneLineSettings(fixture.runtime, {
-        ownerPhoneNumbers: [OWNER_NUMBER],
-        ownerNumberTestBypass: false,
-        ownerPassphrase: PASSPHRASE,
-      });
-      const session = await openPhoneSession(fixture, sessionId, {
-        sessionChannel: "phone_call",
-        callerNumber: OWNER_NUMBER,
-        callDirection: "inbound",
-      });
+      await requireOwnerPassphrase(fixture);
+      const session = await openPhoneSession(fixture, sessionId, OWNER_INBOUND_CALL);
       try {
         const gate = fixture.runtime.phoneTrustGate(sessionId)!;
         expect(gate).toBeDefined();
@@ -1701,37 +1474,7 @@ describe("Wave 1 phone end-to-end integration", () => {
         // Locked tool ceiling: only end_phone_call is registered/callable; everything else is denied.
         const lockedTools = inspectOperatorBinding(fixture, sessionId, session);
         expect(lockedTools).toBeDefined();
-        expect(toolNames(lockedTools!)).toEqual(["end_phone_call"]);
-        for (const blocked of [
-          "send_dtmf",
-          readPersonalReferenceToolName,
-          "phone_calendar_list",
-          paCalendarCreateEventToolName,
-          appendNowFollowupToolName,
-          lookupPersonalContextToolName,
-          "public_web_search",
-          "public_web_fetch",
-          "escalate_to_owner",
-          "list_watch_rules",
-          "portable_owner_read",
-          "onepassword_list_items",
-          "spawn_agent",
-          "node_repl",
-          "obsidian_read_note",
-        ]) {
-          expect(toolNames(lockedTools!)).not.toContain(blocked);
-          expect(
-            await lockedTools!.invoke(blocked, {}, { toolCallId: `locked-${blocked}` }),
-          ).toMatchObject({ kind: "denied" });
-        }
-        expect(
-          await fixture.runtime.invokePhoneCallTool({
-            sessionId,
-            providerSessionId: session.providerSessionId,
-            name: "send_dtmf",
-            arguments: { digits: "1" },
-          }),
-        ).toMatchObject({ kind: "denied" });
+        await expectOnlyHangUpAllowed(fixture, session, sessionId, lockedTools!);
         await expect(
           fixture.runtime.handleOpenAiFunctionCall(
             callFor(sessionId, session.providerSessionId, "delegate_to_operator", "locked-del", {
@@ -1962,20 +1705,12 @@ describe("Wave 1 phone end-to-end integration", () => {
       const fixture = await createWave1Fixture({ personaId: testCase.publicPersona });
       const sessionId = `wave1-unlock-${testCase.locale}`;
       try {
-        await putPhoneLineSettings(fixture.runtime, {
-          ownerPhoneNumbers: [OWNER_NUMBER],
-          ownerNumberTestBypass: false,
-          ownerPassphrase: PASSPHRASE,
-        });
+        await requireOwnerPassphrase(fixture);
         expect(await fixture.passphraseStore.hasPassphrase()).toBe(true);
         const encrypted = readFileSync(fixture.passphraseStore.encryptedPath, "utf8");
         expect(encrypted).not.toContain(PASSPHRASE);
 
-        const session = await openPhoneSession(fixture, sessionId, {
-          sessionChannel: "phone_call",
-          callerNumber: OWNER_NUMBER,
-          callDirection: "inbound",
-        });
+        const session = await openPhoneSession(fixture, sessionId, OWNER_INBOUND_CALL);
         try {
           const gate = fixture.runtime.phoneTrustGate(sessionId)!;
           expect(gate.authState).toBe("owner_locked");
@@ -2003,37 +1738,7 @@ describe("Wave 1 phone end-to-end integration", () => {
             allowOwnerEscalation: true,
           });
           expect(lockedTools).toBeDefined();
-          expect(toolNames(lockedTools!)).toEqual(["end_phone_call"]);
-          for (const blocked of [
-            "send_dtmf",
-            readPersonalReferenceToolName,
-            "phone_calendar_list",
-            paCalendarCreateEventToolName,
-            appendNowFollowupToolName,
-            lookupPersonalContextToolName,
-            "public_web_search",
-            "public_web_fetch",
-            "escalate_to_owner",
-            "list_watch_rules",
-            "portable_owner_read",
-            "onepassword_list_items",
-            "spawn_agent",
-            "node_repl",
-            "obsidian_read_note",
-          ]) {
-            expect(toolNames(lockedTools!)).not.toContain(blocked);
-            expect(
-              await lockedTools!.invoke(blocked, {}, { toolCallId: `locked-${blocked}` }),
-            ).toMatchObject({ kind: "denied" });
-          }
-          expect(
-            await fixture.runtime.invokePhoneCallTool({
-              sessionId,
-              providerSessionId: session.providerSessionId,
-              name: "send_dtmf",
-              arguments: { digits: "1" },
-            }),
-          ).toMatchObject({ kind: "denied" });
+          await expectOnlyHangUpAllowed(fixture, session, sessionId, lockedTools!);
 
           // Speak/resolve the valid passphrase through the requested transcript path.
           if (testCase.unlockVia === "recordVoiceTurn") {
@@ -2206,16 +1911,8 @@ describe("Wave 1 phone end-to-end integration", () => {
     const fixture = await createWave1Fixture({ personaId: "kate-public" });
     const sessionId = "wave1-close-flush-locked";
     try {
-      await putPhoneLineSettings(fixture.runtime, {
-        ownerPhoneNumbers: [OWNER_NUMBER],
-        ownerNumberTestBypass: false,
-        ownerPassphrase: PASSPHRASE,
-      });
-      const session = await openPhoneSession(fixture, sessionId, {
-        sessionChannel: "phone_call",
-        callerNumber: OWNER_NUMBER,
-        callDirection: "inbound",
-      });
+      await requireOwnerPassphrase(fixture);
+      const session = await openPhoneSession(fixture, sessionId, OWNER_INBOUND_CALL);
       try {
         const gate = fixture.runtime.phoneTrustGate(sessionId)!;
         expect(gate.authState).toBe("owner_locked");
@@ -2330,16 +2027,8 @@ describe("Wave 1 phone end-to-end integration", () => {
     const fixture = await createWave1Fixture({ personaId: "kate-public" });
     const sessionId = "wave1-duplicate-turn";
     try {
-      await putPhoneLineSettings(fixture.runtime, {
-        ownerPhoneNumbers: [OWNER_NUMBER],
-        ownerNumberTestBypass: false,
-        ownerPassphrase: PASSPHRASE,
-      });
-      const session = await openPhoneSession(fixture, sessionId, {
-        sessionChannel: "phone_call",
-        callerNumber: OWNER_NUMBER,
-        callDirection: "inbound",
-      });
+      await requireOwnerPassphrase(fixture);
+      const session = await openPhoneSession(fixture, sessionId, OWNER_INBOUND_CALL);
       try {
         const gate = fixture.runtime.phoneTrustGate(sessionId)!;
         expect(gate.authState).toBe("owner_locked");
@@ -2378,16 +2067,8 @@ describe("Wave 1 phone end-to-end integration", () => {
     const fixture = await createWave1Fixture({ personaId: "kate-public" });
     const sessionId = "wave1-standard-resume-phone";
     try {
-      await putPhoneLineSettings(fixture.runtime, {
-        ownerPhoneNumbers: [OWNER_NUMBER],
-        ownerNumberTestBypass: false,
-        ownerPassphrase: PASSPHRASE,
-      });
-      const session = await openPhoneSession(fixture, sessionId, {
-        sessionChannel: "phone_call",
-        callerNumber: OWNER_NUMBER,
-        callDirection: "inbound",
-      });
+      await requireOwnerPassphrase(fixture);
+      const session = await openPhoneSession(fixture, sessionId, OWNER_INBOUND_CALL);
       try {
         const gate = fixture.runtime.phoneTrustGate(sessionId)!;
         expect(gate.authState).toBe("owner_locked");
@@ -2439,16 +2120,8 @@ describe("Wave 1 phone end-to-end integration", () => {
     const fixture = await createWave1Fixture({ personaId: "kate-public" });
     const sessionId = "wave1-unlock-rotate-thread";
     try {
-      await putPhoneLineSettings(fixture.runtime, {
-        ownerPhoneNumbers: [OWNER_NUMBER],
-        ownerNumberTestBypass: false,
-        ownerPassphrase: PASSPHRASE,
-      });
-      const session = await openPhoneSession(fixture, sessionId, {
-        sessionChannel: "phone_call",
-        callerNumber: OWNER_NUMBER,
-        callDirection: "inbound",
-      });
+      await requireOwnerPassphrase(fixture);
+      const session = await openPhoneSession(fixture, sessionId, OWNER_INBOUND_CALL);
       try {
         const gate = fixture.runtime.phoneTrustGate(sessionId)!;
         const generation = fixture.ledger.operatorGeneration(sessionId)!;

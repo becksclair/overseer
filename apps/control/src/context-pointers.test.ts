@@ -16,29 +16,10 @@ import {
   scrubOwnerPointerText,
   scrubPointerText,
 } from "./context-pointers.ts";
+import { BASE_NOW_MS, hasLoneSurrogate, isoOffset } from "./context-pointer-fixture.ts";
 
 const HOUR_MS = 60 * 60 * 1_000;
 const DAY_MS = 24 * HOUR_MS;
-const BASE_NOW_MS = Date.parse("2026-12-19T18:00:00.000Z");
-
-function isoOffset(deltaMs: number): string {
-  return new Date(BASE_NOW_MS + deltaMs).toISOString();
-}
-
-function hasLoneSurrogate(value: string): boolean {
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i);
-    if (code >= 0xd800 && code <= 0xdbff) {
-      const next = i + 1 < value.length ? value.charCodeAt(i + 1) : 0;
-      if (next < 0xdc00 || next > 0xdfff) return true;
-      i += 1;
-    } else if (code >= 0xdc00 && code <= 0xdfff) {
-      return true;
-    }
-  }
-  return false;
-}
-
 describe("ContextPointerStore", () => {
   test("upserts all 6 kinds without duplicates on (parent_session_id, kind, ref_id) and preserves stable pointerId", () => {
     const db = new Database(":memory:");

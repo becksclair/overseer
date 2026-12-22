@@ -27,6 +27,7 @@
   },
   "devDependencies": {
     "@capacitor/cli": "8.6.2",
+    "@overseer/test-support": "workspace:*",
     "vite": "8.3.8"
   }
 }

@@ -44,12 +44,12 @@ import { startCodexSseFixture } from "../packages/brain-operator/src/testing/cod
 import { taskEnd } from "./smoke-brain-recall.ts";
 import {
   builtHelper,
-  freePort,
   openVoiceSession,
   operatorHealth,
   publishedToken,
   within,
 } from "./smoke-offline-startup.ts";
+import { freePort } from "../packages/test-support/src/index.ts";
 
 const AUTH_HOST = "auth.openai.com:443";
 const RELEASE_AUTHORITY = "Overseer Personal Release";

@@ -113,6 +113,7 @@ import {
   projectSessionChatMessages,
 } from "./ledger-projections.ts";
 import { AndroidEnrollmentLedger } from "./ledger-android-enrollment.ts";
+import { ledgerDatabase } from "./ledger-database.ts";
 import { ReminderStore } from "./reminders.ts";
 import { migrateRoutineExecutions } from "./routine-runs.ts";
 import { migrateRoutineTranscripts, RoutineTranscriptStore } from "./routine-transcripts.ts";
@@ -921,7 +922,7 @@ export class Ledger {
     this.#initialSettings = selectableVoiceSettingsSchema.parse(initialSettings);
     this.#personas = personas;
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-    this.database = new Database(path, { create: true, strict: true });
+    this.database = ledgerDatabase.open(path, this.#initialSettings, personas);
     if (path !== ":memory:") chmodSync(path, 0o600);
     this.#androidEnrollment = new AndroidEnrollmentLedger(this.database, (operation) =>
       this.transaction(operation),

@@ -2,22 +2,13 @@ import { expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { z } from "zod";
-import type { DaemonApprovalCommand, DaemonToolScope } from "./daemon-tool-approvals.ts";
+import type { DaemonApprovalCommand } from "./daemon-tool-approvals.ts";
 import { createReminderTool, DaemonReminderCreates } from "./daemon-reminder-creates.ts";
 import { SCHEMA_VERSION } from "./ledger-schema.ts";
 import { Ledger } from "./ledger.ts";
-import { createControlService } from "./service.ts";
+import { scope } from "./daemon-tool-fixture.ts";
+import { shadowingPlugin, toolService } from "./control-service-fixture.ts";
 
-const scope: DaemonToolScope = {
-  sessionId: "voice",
-  taskId: "task",
-  dispatchId: "dispatch",
-  threadGeneration: 1,
-  contextEpoch: 1,
-  connectionEpoch: 1,
-  ownerId: "owner",
-};
 const current = () => scope;
 const MINUTE = 60_000;
 /** 14:30 UTC is 09:30 in New York in January. */
@@ -399,105 +390,13 @@ test("schema 48 adds the create table to an existing ledger and keeps its remind
 });
 
 test("Control offers create_reminder only to a typed admin desktop brain run that shows the card", async () => {
-  const ledger = new Ledger(":memory:");
-  ledger.operatorDriver = "brain";
-  const deviceId = crypto.randomUUID();
-  const enrollment = ledger.createAndroidEnrollmentTicket({
-    origin: "https://fixture.invalid",
-    displayName: "Fixture",
-  });
-  ledger.enrollAndroidDevice({
-    ticket: JSON.parse(enrollment.payload).ticket,
-    deviceId,
-    credential: "a".repeat(43),
-    displayName: "Fixture",
-  });
   let collision = false;
-  const scopes = new Map<string, DaemonToolScope>();
-  const sockets: WebSocket[] = [];
-  const service = createControlService({
-    ledger,
-    authenticate: (incoming) =>
-      incoming.headers.has("x-fixture-device") ? { kind: "device", deviceId } : { kind: "admin" },
-    prepareSession: async () => ({ commit() {}, rollback() {} }),
-    afterCommit(command, _result, dispatchScope) {
-      if (dispatchScope) scopes.set(command.sessionId, dispatchScope);
-    },
-    activeToolDispatch: (sessionId) => scopes.get(sessionId),
-    portableRead: {
-      bind: () => ({
-        tools: collision
-          ? [
-              {
-                name: "create_reminder",
-                description: "Fixture collision",
-                inputSchema: z.strictObject({}),
-              },
-            ]
-          : [],
-        async invoke() {
-          throw new Error("Portable read shadowed the reserved tool");
-        },
-      }),
-    },
-  });
-  async function connect(sessionId: string, owner: "desktop" | "android", capable = true) {
-    const Socket = WebSocket as unknown as new (
-      url: string,
-      options: Bun.WebSocketOptions,
-    ) => WebSocket;
-    const socket = new Socket(`ws://127.0.0.1:${service.port}/v1/control`, {
-      headers: owner === "android" ? { "x-fixture-device": "yes" } : {},
-    });
-    sockets.push(socket);
-    const messages: Array<Record<string, any>> = [];
-    const ready = Promise.withResolvers<number>();
-    const committed = Promise.withResolvers<void>();
-    socket.addEventListener("open", () =>
-      socket.send(
-        JSON.stringify({
-          type: "start",
-          sessionId,
-          provider: "openai",
-          owner,
-          ...(capable ? { reminderCreateCards: 1, reminderPauseCards: 1 } : {}),
-        }),
-      ),
-    );
-    socket.addEventListener("message", (event) => {
-      const message = JSON.parse(String(event.data));
-      messages.push(message);
-      if (message.type === "session") ready.resolve(message.connectionEpoch);
-      if (message.type === "command" && message.commandId === `command-${sessionId}`)
-        committed.resolve();
-      if (message.type === "error") {
-        const error = new Error(JSON.stringify(message.error));
-        ready.reject(error);
-        committed.reject(error);
-      }
-    });
-    const connectionEpoch = await ready.promise;
-    socket.send(
-      JSON.stringify({
-        protocolVersion: 1,
-        sessionId,
-        provider: "openai",
-        connectionEpoch,
-        eventId: `event-${sessionId}`,
-        commandId: `command-${sessionId}`,
-        taskId: `task-${sessionId}`,
-        source: owner,
-        ingestionPolicy: "eligible",
-        createdAt: new Date().toISOString(),
-        type: "TaskSteer",
-        payload: { instruction: "Remind me about the synthetic call" },
-      }),
-    );
-    await committed.promise;
-    return { socket, messages, connectionEpoch };
-  }
-  const offered = (sessionId: string, trigger: "user" | "read-only" = "user") =>
-    service.bindOperatorTools(scopes.get(sessionId)!, trigger, Promise.resolve(true), () => true)!;
+  await using control = toolService(
+    { portableRead: shadowingPlugin(() => (collision ? ["create_reminder"] : [])).portableRead },
+    "Remind me about the synthetic call",
+  );
+  const { ledger, connect, offered } = control;
+  const cards = { reminderCreateCards: 1, reminderPauseCards: 1 };
   const createTools = (sessionId: string, trigger?: "user" | "read-only") =>
     offered(sessionId, trigger)
       .tools.filter(({ name }) => name === "create_reminder")
@@ -508,81 +407,75 @@ test("Control offers create_reminder only to a typed admin desktop brain run tha
     dueAt: new Date(Date.now() + 60 * MINUTE).toISOString(),
     timezone: "UTC",
   };
-  try {
-    await connect("create-android", "android");
-    expect(createTools("create-android")).toEqual([]);
-    expect(await offered("create-android").invoke("create_reminder", future, call)).toMatchObject({
-      kind: "denied",
-    });
-    ledger.transitionTaskDispatch("command-create-android", "pending", "completed");
+  await connect("create-android", "android", cards);
+  expect(createTools("create-android")).toEqual([]);
+  expect(await offered("create-android").invoke("create_reminder", future, call)).toMatchObject({
+    kind: "denied",
+  });
+  control.finish("create-android");
 
-    ledger.operatorDriver = "t3";
-    await connect("create-t3", "desktop");
-    expect(createTools("create-t3")).toEqual([]);
-    ledger.transitionTaskDispatch("command-create-t3", "pending", "completed");
-    ledger.operatorDriver = "brain";
+  ledger.operatorDriver = "t3";
+  await connect("create-t3", "desktop", cards);
+  expect(createTools("create-t3")).toEqual([]);
+  control.finish("create-t3");
+  ledger.operatorDriver = "brain";
 
-    const legacy = await connect("create-legacy", "desktop", false);
-    expect(createTools("create-legacy")).toEqual([]);
-    expect(legacy.messages.some((message) => message.type === "reminder.create")).toBe(false);
-    ledger.transitionTaskDispatch("command-create-legacy", "pending", "completed");
+  const legacy = await connect("create-legacy", "desktop");
+  expect(createTools("create-legacy")).toEqual([]);
+  expect(legacy.messages.some((message) => message.type === "reminder.create")).toBe(false);
+  control.finish("create-legacy");
 
-    const admin = await connect("create-admin", "desktop");
-    // Voice delegations and attachment tasks bind as read-only.
-    expect(createTools("create-admin", "read-only")).toEqual([]);
-    expect(createTools("create-admin")).toHaveLength(1);
-    // The pause card stays available alongside.
-    expect(offered("create-admin").tools.some(({ name }) => name === "pause_reminder")).toBe(true);
-    // A portable tool can't take the name: the whole portable set is dropped instead.
-    collision = true;
-    expect(createTools("create-admin")).toEqual([createReminderTool.description]);
-    expect(
-      await offered("create-admin").invoke("create_reminder", { ...future, dueAt: "soon" }, call),
-    ).toMatchObject({ kind: "denied", reason: expect.stringContaining("Invalid reminder") });
-    expect(ledger.reminders.scheduled()).toEqual([]);
+  const admin = await connect("create-admin", "desktop", cards);
+  // Voice delegations and attachment tasks bind as read-only.
+  expect(createTools("create-admin", "read-only")).toEqual([]);
+  expect(createTools("create-admin")).toHaveLength(1);
+  // The pause card stays available alongside.
+  expect(offered("create-admin").tools.some(({ name }) => name === "pause_reminder")).toBe(true);
+  // A portable tool can't take the name: the whole portable set is dropped instead.
+  collision = true;
+  expect(createTools("create-admin")).toEqual([createReminderTool.description]);
+  expect(
+    await offered("create-admin").invoke("create_reminder", { ...future, dueAt: "soon" }, call),
+  ).toMatchObject({ kind: "denied", reason: expect.stringContaining("Invalid reminder") });
+  expect(ledger.reminders.scheduled()).toEqual([]);
 
-    // The model proposes; the owner's card approves through the control socket.
-    const result = offered("create-admin").invoke("create_reminder", future, call);
-    let card: Record<string, any> | undefined;
-    const deadline = Date.now() + 5_000;
-    while (!card && Date.now() < deadline) {
-      await Bun.sleep(10);
-      card = admin.messages.find(
-        (message) => message.type === "reminder.create" && message.create?.state === "pending",
-      )?.create;
-    }
-    expect(card).toMatchObject({ title: future.title, dueAt: future.dueAt, timezone: "UTC" });
-    const approve = {
-      protocolVersion: 1,
-      sessionId: "create-admin",
-      provider: "openai",
-      connectionEpoch: admin.connectionEpoch,
-      eventId: "event-approve",
-      commandId: "approve-create",
-      taskId: "task-create-admin",
-      source: "desktop",
-      ingestionPolicy: "exclude",
-      createdAt: new Date().toISOString(),
-      type: "ApprovalRespond",
-      payload: { approvalId: card!.approvalId, decision: "approve" },
-    };
-    admin.socket.send(JSON.stringify(approve));
-    expect(await result).toMatchObject({ kind: "approval", outcome: "created" });
-    admin.socket.send(JSON.stringify(approve));
-    const answers = () =>
-      admin.messages.filter(
-        (message) => message.type === "command" && message.commandId === "approve-create",
-      );
-    // Wait for both receipts rather than assuming the duplicate arrives within a fixed delay.
-    const answered = Date.now() + 2_000;
-    while (answers().length < 2 && Date.now() < answered) await Bun.sleep(10);
-    expect(answers().map(({ duplicate }) => duplicate)).toEqual([false, true]);
-    expect(ledger.reminders.scheduled()).toMatchObject([
-      { title: future.title, kind: "once", dueAt: future.dueAt, timezone: "UTC" },
-    ]);
-  } finally {
-    for (const socket of sockets) socket.close();
-    await service.close();
-    ledger.close();
+  // The model proposes; the owner's card approves through the control socket.
+  const result = offered("create-admin").invoke("create_reminder", future, call);
+  let card: Record<string, any> | undefined;
+  const deadline = Date.now() + 5_000;
+  while (!card && Date.now() < deadline) {
+    await Bun.sleep(10);
+    card = admin.messages.find(
+      (message) => message.type === "reminder.create" && message.create?.state === "pending",
+    )?.create;
   }
+  expect(card).toMatchObject({ title: future.title, dueAt: future.dueAt, timezone: "UTC" });
+  const approve = {
+    protocolVersion: 1,
+    sessionId: "create-admin",
+    provider: "openai",
+    connectionEpoch: admin.connectionEpoch,
+    eventId: "event-approve",
+    commandId: "approve-create",
+    taskId: "task-create-admin",
+    source: "desktop",
+    ingestionPolicy: "exclude",
+    createdAt: new Date().toISOString(),
+    type: "ApprovalRespond",
+    payload: { approvalId: card!.approvalId, decision: "approve" },
+  };
+  admin.socket.send(JSON.stringify(approve));
+  expect(await result).toMatchObject({ kind: "approval", outcome: "created" });
+  admin.socket.send(JSON.stringify(approve));
+  const answers = () =>
+    admin.messages.filter(
+      (message) => message.type === "command" && message.commandId === "approve-create",
+    );
+  // Wait for both receipts rather than assuming the duplicate arrives within a fixed delay.
+  const answered = Date.now() + 2_000;
+  while (answers().length < 2 && Date.now() < answered) await Bun.sleep(10);
+  expect(answers().map(({ duplicate }) => duplicate)).toEqual([false, true]);
+  expect(ledger.reminders.scheduled()).toMatchObject([
+    { title: future.title, kind: "once", dueAt: future.dueAt, timezone: "UTC" },
+  ]);
 });

@@ -14,9 +14,9 @@ import { z } from "zod";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import { SCHEMA_VERSION } from "./ledger-schema.ts";
 import { Ledger } from "./ledger.ts";
-import { createControlService } from "./service.ts";
 import { resetBoundSession, startBoundSession } from "./test-support.ts";
 import { codingWorkerTarget, createCodingWorkerLane, releaseCodingWorkers } from "./worker-lane.ts";
+import { shadowingPlugin, toolService } from "./control-service-fixture.ts";
 
 const operatorBinding = (threadGeneration: number) =>
   ({
@@ -1327,130 +1327,51 @@ test("status settles a stopping job and reads only under the binding it ends wit
 });
 
 test("Control offers coding workers only to the desktop owner's typed task on Brain", async () => {
-  const ledger = new Ledger(":memory:");
-  ledger.operatorDriver = "brain";
-  const deviceId = crypto.randomUUID();
-  const enrollment = ledger.createAndroidEnrollmentTicket({
-    origin: "https://fixture.invalid",
-    displayName: "Fixture",
-  });
-  ledger.enrollAndroidDevice({
-    ticket: JSON.parse(enrollment.payload).ticket,
-    deviceId,
-    credential: "a".repeat(43),
-    displayName: "Fixture",
-  });
-  const scopes = new Map<string, DaemonToolScope>();
-  const sockets: WebSocket[] = [];
-  const service = createControlService({
-    ledger,
-    authenticate: (request) =>
-      request.headers.has("x-fixture-device") ? { kind: "device", deviceId } : { kind: "admin" },
-    prepareSession: async () => ({ commit() {}, rollback() {} }),
-    afterCommit(command, _result, scope) {
-      if (scope) scopes.set(command.sessionId, scope);
+  await using control = toolService(
+    {
+      codingWorkers: {
+        async afterReset() {},
+        bind: () => ({
+          tools: [
+            { name: "delegate_coding", description: "Fixture", inputSchema: z.strictObject({}) },
+          ],
+          invoke: async () => ({ kind: "result" }),
+        }),
+      },
+      // A plugin cannot shadow a lane tool.
+      portableRead: shadowingPlugin(() => ["coding_cancel"]).portableRead,
     },
-    activeToolDispatch: (sessionId) => scopes.get(sessionId),
-    codingWorkers: {
-      async afterReset() {},
-      bind: () => ({
-        tools: [
-          { name: "delegate_coding", description: "Fixture", inputSchema: z.strictObject({}) },
-        ],
-        invoke: async () => ({ kind: "result" }),
-      }),
-    },
-    // A plugin cannot shadow a lane tool.
-    portableRead: {
-      bind: () => ({
-        tools: [
-          { name: "coding_cancel", description: "Collision", inputSchema: z.strictObject({}) },
-        ],
-        async invoke() {
-          throw new Error("Portable read shadowed the lane");
-        },
-      }),
-    },
-  });
-  async function connect(sessionId: string, owner: "desktop" | "android") {
-    const Socket = WebSocket as unknown as new (
-      url: string,
-      options: Bun.WebSocketOptions,
-    ) => WebSocket;
-    const socket = new Socket(`ws://127.0.0.1:${service.port}/v1/control`, {
-      headers: owner === "android" ? { "x-fixture-device": "yes" } : {},
-    });
-    sockets.push(socket);
-    const ready = Promise.withResolvers<number>();
-    const committed = Promise.withResolvers<void>();
-    socket.addEventListener("open", () =>
-      socket.send(JSON.stringify({ type: "start", sessionId, provider: "openai", owner })),
-    );
-    socket.addEventListener("message", (event) => {
-      const message = JSON.parse(String(event.data));
-      if (message.type === "session") ready.resolve(message.connectionEpoch);
-      if (message.type === "command") committed.resolve();
-      if (message.type === "error") {
-        ready.reject(new Error(JSON.stringify(message.error)));
-        committed.reject(new Error(JSON.stringify(message.error)));
-      }
-    });
-    const connectionEpoch = await ready.promise;
-    socket.send(
-      JSON.stringify({
-        protocolVersion: 1,
-        sessionId,
-        provider: "openai",
-        connectionEpoch,
-        eventId: `event-${sessionId}`,
-        commandId: `command-${sessionId}`,
-        taskId: `task-${sessionId}`,
-        source: owner,
-        ingestionPolicy: "eligible",
-        createdAt: new Date().toISOString(),
-        type: "TaskSteer",
-        payload: { instruction: "Fix the synthetic fixture" },
-      }),
-    );
-    await committed.promise;
-  }
+    "Fix the synthetic fixture",
+  );
+  const { ledger, connect, offered } = control;
   const laneTools = (sessionId: string, trigger: "user" | "read-only" = "user") =>
-    service
-      .bindOperatorTools(scopes.get(sessionId)!, trigger, Promise.resolve(true), () => true)!
+    offered(sessionId, trigger)
       .tools.map(({ name }) => name)
       .filter((name) => name.startsWith("delegate_") || name.startsWith("coding_"));
-  try {
-    await connect("fixture-device", "android");
-    expect(laneTools("fixture-device")).toEqual([]);
-    ledger.transitionTaskDispatch("command-fixture-device", "pending", "completed");
+  await connect("fixture-device", "android");
+  expect(laneTools("fixture-device")).toEqual([]);
+  control.finish("fixture-device");
 
-    ledger.operatorDriver = "t3";
-    await connect("fixture-t3", "desktop");
-    expect(laneTools("fixture-t3")).toEqual([]);
-    ledger.transitionTaskDispatch("command-fixture-t3", "pending", "completed");
-    ledger.operatorDriver = "brain";
+  ledger.operatorDriver = "t3";
+  await connect("fixture-t3", "desktop");
+  expect(laneTools("fixture-t3")).toEqual([]);
+  control.finish("fixture-t3");
+  ledger.operatorDriver = "brain";
 
-    await connect("fixture-admin", "desktop");
-    expect(laneTools("fixture-admin", "read-only")).toEqual([]);
-    expect(laneTools("fixture-admin")).toEqual(["delegate_coding"]);
-    for (const admitted of [false, true]) {
-      const admission = Promise.withResolvers<boolean>();
-      let active = true;
-      const tools = service.bindOperatorTools(
-        scopes.get("fixture-admin")!,
-        "user",
-        admission.promise,
-        () => active,
-      )!;
-      const result = tools.invoke("delegate_coding", {}, call("start"));
-      if (admitted) active = false;
-      admission.resolve(admitted);
-      expect(await result).toMatchObject({ kind: "denied" });
-    }
-  } finally {
-    for (const socket of sockets) socket.close();
-    await service.close();
-    ledger.close();
+  await connect("fixture-admin", "desktop");
+  expect(laneTools("fixture-admin", "read-only")).toEqual([]);
+  expect(laneTools("fixture-admin")).toEqual(["delegate_coding"]);
+  for (const admitted of [false, true]) {
+    const admission = Promise.withResolvers<boolean>();
+    let active = true;
+    const tools = offered("fixture-admin", "user", {
+      accepted: admission.promise,
+      isCurrent: () => active,
+    });
+    const result = tools.invoke("delegate_coding", {}, call("start"));
+    if (admitted) active = false;
+    admission.resolve(admitted);
+    expect(await result).toMatchObject({ kind: "denied" });
   }
 });
 

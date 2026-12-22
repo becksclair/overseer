@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import type { ConnectorEventSubscriptionSummary, PluginMcpApproval } from "@overseer/protocol";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
@@ -31,42 +31,12 @@ import {
   reserveControlListener,
   type ControlServiceOptions,
 } from "./service.ts";
-import { signStandardWebhook } from "./standard-webhooks.ts";
-
-const WHATSAPP_EVENTS: PortableMcpEventDescriptor[] = [
-  {
-    name: "whatsapp.chat_activity",
-    title: "Chat activity",
-    description: "New WhatsApp activity in watched chats.",
-    delivery: ["webhook"],
-    inputSchema: {
-      type: "object",
-      additionalProperties: false,
-      properties: {
-        chat_id: { type: "string" },
-        include_groups: { type: "boolean" },
-      },
-    },
-    payloadSchema: {
-      type: "object",
-      required: ["chat_id", "kind"],
-      properties: {
-        chat_id: { type: "string" },
-        kind: { type: "string", enum: ["message", "missed_call"] },
-      },
-    },
-  },
-  {
-    name: "whatsapp.send_failed",
-    description: "A message send failed.",
-    delivery: ["webhook"],
-    inputSchema: {
-      type: "object",
-      additionalProperties: false,
-      properties: {},
-    },
-  },
-];
+import {
+  startMockMcpEventsServer,
+  WHATSAPP_EVENTS,
+  type MockServerBehavior,
+} from "./connector-events-fixture.ts";
+import { writeTestPlugin } from "./connector-plugin-fixture.ts";
 
 const SLACK_EVENTS: PortableMcpEventDescriptor[] = [
   {
@@ -84,148 +54,6 @@ const SLACK_EVENTS: PortableMcpEventDescriptor[] = [
   },
 ];
 
-type MockEventsServerBehavior = {
-  events: PortableMcpEventDescriptor[];
-  onSubscribe?: (
-    params: Record<string, unknown>,
-  ) => Promise<Record<string, unknown>> | Record<string, unknown>;
-};
-
-function startMockMcpEventsServer(behavior: MockEventsServerBehavior) {
-  let subSeq = 0;
-  const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
-  const server = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
-    async fetch(req) {
-      const url = new URL(req.url);
-      if (url.pathname !== "/mcp") return new Response("Not found", { status: 404 });
-      if (req.method === "GET") return new Response("No SSE", { status: 405 });
-      if (req.method === "DELETE") return new Response(null, { status: 204 });
-      if (req.method !== "POST") return new Response("Method not allowed", { status: 405 });
-
-      const sessionId = req.headers.get("mcp-session-id") ?? `sess-${crypto.randomUUID()}`;
-      const body = (await req.json()) as {
-        jsonrpc: "2.0";
-        id?: string | number;
-        method: string;
-        params?: Record<string, unknown>;
-      };
-      if (body.id === undefined) {
-        return new Response(null, { status: 202, headers: { "mcp-session-id": sessionId } });
-      }
-      const reply = (payload: Record<string, unknown>) =>
-        Response.json(payload, { status: 200, headers: { "mcp-session-id": sessionId } });
-
-      if (body.method === "initialize") {
-        return reply({
-          jsonrpc: "2.0",
-          id: body.id,
-          result: {
-            protocolVersion: "2025-11-25",
-            capabilities: { tools: { listChanged: false }, events: {} },
-            serverInfo: { name: "mock-events", version: "1.0.0" },
-          },
-        });
-      }
-      if (body.method === "tools/list") {
-        return reply({ jsonrpc: "2.0", id: body.id, result: { tools: [] } });
-      }
-      if (body.method === "events/list") {
-        calls.push({ method: "events/list", params: body.params ?? {} });
-        return reply({ jsonrpc: "2.0", id: body.id, result: { events: behavior.events } });
-      }
-      if (body.method === "events/subscribe") {
-        const params = body.params ?? {};
-        calls.push({ method: "events/subscribe", params });
-        if (behavior.onSubscribe) {
-          const custom = await behavior.onSubscribe(params);
-          if ("error" in custom) {
-            return reply({ jsonrpc: "2.0", id: body.id, error: custom.error });
-          }
-          return reply({ jsonrpc: "2.0", id: body.id, result: custom });
-        }
-
-        const delivery = params.delivery as { url: string; secret: string };
-        const challenge = `chal_${crypto.randomUUID()}`;
-        const challengeBody = JSON.stringify({ type: "verification", challenge });
-        const headers = signStandardWebhook({
-          id: `msg_verify_${crypto.randomUUID()}`,
-          timestampSec: Math.floor(Date.now() / 1000),
-          body: challengeBody,
-          secrets: [delivery.secret],
-        });
-        const res = await fetch(delivery.url, {
-          method: "POST",
-          headers: { "content-type": "application/json", ...headers },
-          body: challengeBody,
-        });
-        if (!res.ok) {
-          return reply({
-            jsonrpc: "2.0",
-            id: body.id,
-            error: { code: -32002, message: `Verification failed (${res.status})` },
-          });
-        }
-        subSeq += 1;
-        const ttlMs = typeof params.ttlMs === "number" ? params.ttlMs : 3_600_000;
-        return reply({
-          jsonrpc: "2.0",
-          id: body.id,
-          result: {
-            resultType: "complete",
-            id: `remote_sub_${subSeq}`,
-            refreshBefore: new Date(Date.now() + ttlMs).toISOString(),
-            cursor: null,
-            truncated: false,
-          },
-        });
-      }
-      if (body.method === "events/unsubscribe") {
-        calls.push({ method: "events/unsubscribe", params: body.params ?? {} });
-        return reply({ jsonrpc: "2.0", id: body.id, result: {} });
-      }
-      return reply({
-        jsonrpc: "2.0",
-        id: body.id,
-        error: { code: -32601, message: `Unknown method ${body.method}` },
-      });
-    },
-  });
-
-  return {
-    url: `http://127.0.0.1:${server.port}/mcp`,
-    calls,
-    close: () => server.stop(true),
-  };
-}
-
-function writeTestPlugin(pluginsRoot: string, name: string, serverName: string, mcpUrl: string) {
-  const dir = join(pluginsRoot, name);
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(
-    join(dir, "plugin.json"),
-    JSON.stringify({
-      $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
-      name,
-      version: "1.0.0",
-      description: `Test plugin ${name}`,
-    }),
-  );
-  writeFileSync(
-    join(dir, "mcp.json"),
-    JSON.stringify({
-      $schema: "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
-      mcpServers: {
-        [serverName]: {
-          type: "streamable-http",
-          url: mcpUrl,
-        },
-      },
-    }),
-  );
-}
-
 type WsFrame = {
   type: string;
   connectionEpoch?: number;
@@ -238,7 +66,7 @@ async function createServiceHarness(
     configureOrigin?: boolean;
     permissionTier?: PluginPermissionTier;
     pluginApprovalCards?: boolean;
-    onSubscribe?: MockEventsServerBehavior["onSubscribe"];
+    onSubscribe?: MockServerBehavior["onSubscribe"];
     whatsappEvents?: PortableMcpEventDescriptor[];
     portableRead?: ControlServiceOptions["portableRead"];
     hindsight?: HindsightIntegration;

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fakeCodexCredentials } from "@overseer/brain-operator/testing";
 import { Ledger } from "./ledger.ts";
+import { freePort } from "@overseer/test-support";
 
 const entrypoint = join(import.meta.dir, "main.ts");
 
@@ -42,13 +43,6 @@ test("offline grant inspection skips daemon startup, ledger migrations and the M
     rmSync(home, { recursive: true, force: true });
   }
 });
-
-function freePort(): number {
-  const socket = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
-  const port = socket.port!;
-  socket.stop(true);
-  return port;
-}
 
 /** Run the real CLI with only the test's T3 settings, never the developer's live ones. */
 async function serveDaemon(environment: Record<string, string>) {

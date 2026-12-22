@@ -16,7 +16,6 @@ import type {
 import { clearRuntimeSecrets } from "./diagnostic-sanitize.ts";
 import { Ledger } from "./ledger.ts";
 import { PluginManager } from "./plugin-manager.ts";
-import type { PortableMcpEventDescriptor } from "./portable-mcp-events.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import { PortableMcpPool } from "./portable-mcp-pool.ts";
 import { resolvePortableMcpTarget } from "./portable-mcp-target.ts";
@@ -24,40 +23,16 @@ import { createControlService } from "./service.ts";
 import { generateWebhookSecret, signStandardWebhook } from "./standard-webhooks.ts";
 import { WatchRuleStore } from "./watch-rule-store.ts";
 import { WatchRulesBroker, type WatchEventRecord } from "./watch-rules.ts";
+import {
+  startMockMcpEventsServer,
+  WHATSAPP_EVENTS,
+  type MockServerBehavior,
+} from "./connector-events-fixture.ts";
+import { writeTestPlugin } from "./connector-plugin-fixture.ts";
+import { until } from "@overseer/test-support";
 
-const WHATSAPP_EVENTS: PortableMcpEventDescriptor[] = [
-  {
-    name: "whatsapp.chat_activity",
-    title: "Chat activity",
-    description: "New WhatsApp activity in watched chats.",
-    delivery: ["webhook"],
-    inputSchema: {
-      type: "object",
-      additionalProperties: false,
-      properties: {
-        chat_id: { type: "string" },
-        include_groups: { type: "boolean" },
-      },
-    },
-    payloadSchema: {
-      type: "object",
-      required: ["chat_id", "kind"],
-      properties: {
-        chat_id: { type: "string" },
-        kind: { type: "string", enum: ["message", "missed_call"] },
-      },
-    },
-  },
-  {
-    name: "whatsapp.send_failed",
-    description: "A message send failed.",
-    delivery: ["webhook"],
-    inputSchema: {
-      type: "object",
-      additionalProperties: false,
-      properties: {},
-    },
-  },
+const EVENTS_WITH_SSE = [
+  ...WHATSAPP_EVENTS,
   {
     name: "whatsapp.sse_only",
     description: "Non-webhook event.",
@@ -65,219 +40,6 @@ const WHATSAPP_EVENTS: PortableMcpEventDescriptor[] = [
     inputSchema: { type: "object", properties: {} },
   },
 ];
-
-type RpcCall = {
-  method: string;
-  params: Record<string, unknown>;
-};
-
-type MockServerBehavior = {
-  events?: PortableMcpEventDescriptor[];
-  onSubscribe?: (
-    params: Record<string, unknown>,
-  ) => Promise<Record<string, unknown>> | Record<string, unknown>;
-  onUnsubscribe?: (
-    params: Record<string, unknown>,
-  ) => Promise<Record<string, unknown>> | Record<string, unknown>;
-  verifyWebhook?: boolean;
-  nowSec?: () => number;
-};
-
-function startMockMcpEventsServer(initial: MockServerBehavior = {}) {
-  const behavior: MockServerBehavior = {
-    events: WHATSAPP_EVENTS,
-    verifyWebhook: true,
-    ...initial,
-  };
-  const calls: RpcCall[] = [];
-  let subSeq = 0;
-
-  const server = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
-    async fetch(req) {
-      const url = new URL(req.url);
-      if (url.pathname !== "/mcp") return new Response("Not found", { status: 404 });
-      if (req.method === "GET") return new Response("No SSE", { status: 405 });
-      if (req.method === "DELETE") return new Response(null, { status: 204 });
-      if (req.method !== "POST") return new Response("Method not allowed", { status: 405 });
-
-      const sessionId = req.headers.get("mcp-session-id") ?? `sess-${crypto.randomUUID()}`;
-      const body = (await req.json()) as {
-        jsonrpc: "2.0";
-        id?: string | number;
-        method: string;
-        params?: Record<string, unknown>;
-      };
-
-      if (body.id === undefined) {
-        return new Response(null, { status: 202, headers: { "mcp-session-id": sessionId } });
-      }
-
-      const reply = (payload: Record<string, unknown>) =>
-        Response.json(payload, { status: 200, headers: { "mcp-session-id": sessionId } });
-
-      if (body.method === "initialize") {
-        return reply({
-          jsonrpc: "2.0",
-          id: body.id,
-          result: {
-            protocolVersion: "2025-11-25",
-            capabilities: { tools: { listChanged: false }, events: {} },
-            serverInfo: { name: "mock-connector", version: "1.0.0" },
-          },
-        });
-      }
-
-      if (body.method === "tools/list") {
-        return reply({
-          jsonrpc: "2.0",
-          id: body.id,
-          result: {
-            tools: [
-              {
-                name: "list_chats",
-                description: "List chats",
-                inputSchema: { type: "object", properties: {} },
-                annotations: { readOnlyHint: true },
-              },
-            ],
-          },
-        });
-      }
-
-      if (body.method === "events/list") {
-        calls.push({ method: "events/list", params: body.params ?? {} });
-        return reply({
-          jsonrpc: "2.0",
-          id: body.id,
-          result: { events: behavior.events ?? WHATSAPP_EVENTS },
-        });
-      }
-
-      if (body.method === "events/subscribe") {
-        const params = body.params ?? {};
-        calls.push({ method: "events/subscribe", params });
-        if (behavior.onSubscribe) {
-          const custom = await behavior.onSubscribe(params);
-          if ("error" in custom) {
-            return reply({ jsonrpc: "2.0", id: body.id, error: custom.error });
-          }
-          return reply({ jsonrpc: "2.0", id: body.id, result: custom });
-        }
-
-        const delivery = params.delivery as { url: string; secret: string };
-        if (behavior.verifyWebhook !== false) {
-          const challenge = `chal_${crypto.randomUUID()}`;
-          const challengeBody = JSON.stringify({ type: "verification", challenge });
-          const nowSec = behavior.nowSec ? behavior.nowSec() : Math.floor(Date.now() / 1000);
-          const headers = signStandardWebhook({
-            id: `msg_verify_${crypto.randomUUID()}`,
-            timestampSec: nowSec,
-            body: challengeBody,
-            secrets: [delivery.secret],
-          });
-          const res = await fetch(delivery.url, {
-            method: "POST",
-            headers: { "content-type": "application/json", ...headers },
-            body: challengeBody,
-          });
-          if (!res.ok) {
-            return reply({
-              jsonrpc: "2.0",
-              id: body.id,
-              error: {
-                code: -32002,
-                message: `Webhook verification failed with HTTP ${res.status}`,
-                data: { reason: "verification_failed" },
-              },
-            });
-          }
-          const echoed = (await res.json()) as { challenge?: string };
-          if (echoed.challenge !== challenge) {
-            return reply({
-              jsonrpc: "2.0",
-              id: body.id,
-              error: {
-                code: -32002,
-                message: "Webhook verification challenge mismatch",
-                data: { reason: "verification_mismatch" },
-              },
-            });
-          }
-          expect(res.headers.get("cache-control")).toBe("no-store");
-        }
-
-        subSeq += 1;
-        const ttlMs = typeof params.ttlMs === "number" ? params.ttlMs : 3_600_000;
-        const baseNowMs = behavior.nowSec ? behavior.nowSec() * 1000 : Date.now();
-        return reply({
-          jsonrpc: "2.0",
-          id: body.id,
-          result: {
-            resultType: "complete",
-            id: `remote_sub_${subSeq}`,
-            refreshBefore: new Date(baseNowMs + ttlMs).toISOString(),
-            cursor: null,
-            truncated: false,
-          },
-        });
-      }
-
-      if (body.method === "events/unsubscribe") {
-        const params = body.params ?? {};
-        calls.push({ method: "events/unsubscribe", params });
-        if (behavior.onUnsubscribe) {
-          const custom = await behavior.onUnsubscribe(params);
-          if ("error" in custom) {
-            return reply({ jsonrpc: "2.0", id: body.id, error: custom.error });
-          }
-          return reply({ jsonrpc: "2.0", id: body.id, result: custom });
-        }
-        return reply({ jsonrpc: "2.0", id: body.id, result: {} });
-      }
-
-      return reply({
-        jsonrpc: "2.0",
-        id: body.id,
-        error: { code: -32601, message: `Unknown method ${body.method}` },
-      });
-    },
-  });
-
-  return {
-    url: `http://127.0.0.1:${server.port}/mcp`,
-    calls,
-    behavior,
-    close: () => server.stop(true),
-  };
-}
-
-function writeTestPlugin(pluginsRoot: string, name: string, serverName: string, mcpUrl: string) {
-  const dir = join(pluginsRoot, name);
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(
-    join(dir, "plugin.json"),
-    JSON.stringify({
-      $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
-      name,
-      version: "1.0.0",
-      description: `Test plugin ${name}`,
-    }),
-  );
-  writeFileSync(
-    join(dir, "mcp.json"),
-    JSON.stringify({
-      $schema: "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
-      mcpServers: {
-        [serverName]: {
-          type: "streamable-http",
-          url: mcpUrl,
-        },
-      },
-    }),
-  );
-}
 
 async function createTestHarness(
   options: {
@@ -300,6 +62,7 @@ async function createTestHarness(
   const now = options.now ?? Date.now;
 
   const mockServer = startMockMcpEventsServer({
+    events: EVENTS_WITH_SSE,
     nowSec: () => Math.floor(now() / 1000),
     ...options.serverBehavior,
   });
@@ -410,15 +173,6 @@ async function createTestHarness(
       rmSync(root, { recursive: true, force: true });
     },
   };
-}
-
-async function waitFor(predicate: () => boolean, timeoutMs = 2_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (predicate()) return;
-    await Bun.sleep(10);
-  }
-  throw new Error("Timed out waiting for condition.");
 }
 
 afterEach(() => {
@@ -742,7 +496,7 @@ test("webhook ingress enforces HTTP method, 64 KiB body cap, HMAC/timestamp, env
     expect(okRes.status).toBe(200);
     expect(okRes.headers.get("cache-control")).toBe("no-store");
     expect(await okRes.json()).toEqual({ ok: true });
-    await waitFor(() => received.length === 1);
+    await until(() => received.length === 1);
     expect(received[0]!.receipt.eventId).toBe("evt_1");
     expect(received[0]!.receipt.webhookId).toBe("wh_evt_001");
 
@@ -861,7 +615,7 @@ test("secret rotation verifies with new secret, accepts both secrets during over
     // During overlap window: both old and new secrets verify.
     expect((await deliver("evt_new", newSecret)).status).toBe(200);
     expect((await deliver("evt_old", oldSecret)).status).toBe(200);
-    await waitFor(() => received.length === 2);
+    await until(() => received.length === 2);
     expect(received).toEqual(["evt_new", "evt_old"]);
 
     // After overlap window expires: old secret rejected (401), new secret still works, reconcile clears previousSecret.
@@ -962,7 +716,7 @@ test("reconciler recovers stale pending rows and replays pending receipts on sta
         receipt.webhookId,
       );
     });
-    await waitFor(() => replayed.length === 1);
+    await until(() => replayed.length === 1);
     expect(replayed).toEqual(["evt_pending_replay"]);
     expect(harness.ledger.connectorEvents.listPendingReceipts()).toHaveLength(0);
   } finally {
@@ -1091,7 +845,7 @@ test("reconciler renews dynamically before refreshBeforeMs, backs off, degrades 
     fakeNowMs = expiredBeforeResume + 10_000;
     harness.mockServer.calls.length = 0;
     await harness.manager.updateSubscription(sub.id, { action: "resume" });
-    await waitFor(
+    await until(
       () =>
         harness.mockServer.calls.filter((c) => c.method === "events/subscribe").length === 1 &&
         (harness.ledger.connectorEvents.getSubscription(sub.id)?.refreshBeforeMs ?? 0) >
@@ -1278,7 +1032,7 @@ test("admin REST routes require authentication while signed webhook ingress work
       body: payload,
     });
     expect(signedWebhook.status).toBe(200);
-    await waitFor(() => received.includes("evt_signed_no_bearer"));
+    await until(() => received.includes("evt_signed_no_bearer"));
 
     // Authenticated PATCH /v1/plugins/events/subscriptions/:id
     const patchRes = await fetch(
@@ -1370,7 +1124,7 @@ test("review hardening: clamps oversized catalogs, caps short server leases with
       };
     };
     const firstRotation = harness.manager.rotateSecret(sub.id);
-    await waitFor(() => harness.mockServer.calls.some((c) => c.method === "events/subscribe"));
+    await until(() => harness.mockServer.calls.some((c) => c.method === "events/subscribe"));
     await expect(harness.manager.rotateSecret(sub.id)).rejects.toThrow("in flight");
     releaseFirstRotate();
     await firstRotation;
@@ -1533,7 +1287,7 @@ test("Bugbot & security hardening: sub-60s lease cap, revocation retry/cleanup, 
       server: "connector",
       eventName: "whatsapp.chat_activity",
     });
-    await waitFor(() => harness.mockServer.calls.some((c) => c.method === "events/subscribe"));
+    await until(() => harness.mockServer.calls.some((c) => c.method === "events/subscribe"));
     // Trigger revocation generation bump (simulating concurrent disable/replace/OAuth disconnect)
     // before the in-flight subscribe RPC returns -> must cancel & send compensating unsubscribe.
     await harness.manager.revokeForPlugin("whatsapp");
@@ -1572,7 +1326,7 @@ test("Bugbot & security hardening: sub-60s lease cap, revocation retry/cleanup, 
         () => undefined,
         (error: unknown) => error,
       );
-    await waitFor(() => harness.mockServer.calls.some((c) => c.method === "events/subscribe"));
+    await until(() => harness.mockServer.calls.some((c) => c.method === "events/subscribe"));
     await harness.pluginManager.setEnabled({ plugin: "whatsapp", enabled: false });
     releaseDisableRace();
     expect(await disableRaceOutcome).toBeInstanceOf(Error);
@@ -1613,7 +1367,7 @@ test("Bugbot & security hardening: sub-60s lease cap, revocation retry/cleanup, 
       .finally(() => {
         subscribeSettled = true;
       });
-    await waitFor(() => harness.mockServer.calls.some((c) => c.method === "events/subscribe"));
+    await until(() => harness.mockServer.calls.some((c) => c.method === "events/subscribe"));
 
     const closePromise = harness.manager.close();
     releaseClosingRpc();
@@ -1676,7 +1430,7 @@ test("end-to-end signed webhook flows through ConnectorEventManager -> Connector
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ ok: true });
 
-    await waitFor(
+    await until(
       () =>
         harness.ledger.connectorEvents.listReceiptsForSubscription(sub.id)[0]?.dispatchState ===
         "dispatched",

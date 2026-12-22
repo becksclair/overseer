@@ -45,10 +45,9 @@ import {
   fixtureCredentials,
   startCodexSseFixture,
 } from "./testing/codex-sse-fixture.ts";
+import { TERMINAL, untilTerminal } from "./testing/operator-fixture.ts";
 
 const MODEL = { instanceId: BRAIN_PROVIDER, model: "gpt-6.1-terra", options: [] };
-const TERMINAL = new Set(["completed", "failed", "cancelled"]);
-
 type Fixture = ReturnType<typeof startCodexSseFixture>;
 
 /** In-memory transcript that records how many provider requests had arrived at each commit. */
@@ -130,23 +129,6 @@ async function setup(
   );
   const operator = await manager.create("voice-1", 1, MODEL, "full-access");
   return { fixture, credentialsFile, manager, operator };
-}
-
-/** Collects events until the next terminal event. */
-async function untilTerminal(iterator: AsyncIterator<OperatorEvent>, timeoutMs = 5_000) {
-  const events: OperatorEvent[] = [];
-  const deadline = AbortSignal.timeout(timeoutMs);
-  while (true) {
-    const next = await Promise.race([
-      iterator.next(),
-      new Promise<never>((_, reject) =>
-        deadline.addEventListener("abort", () => reject(new Error("no terminal event"))),
-      ),
-    ]);
-    if (next.done) return events;
-    events.push(next.value);
-    if (TERMINAL.has(next.value.kind)) return events;
-  }
 }
 
 async function subscribe(operator: OperatorContract, options?: { resume?: boolean }) {

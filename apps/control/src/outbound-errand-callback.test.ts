@@ -3,7 +3,6 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  DEFAULT_PHONE_LINE_SETTINGS,
   DEFAULT_VOICE_SETTINGS,
   REDACTED_PASSPHRASE_MARKER,
   type EventEnvelope,
@@ -25,9 +24,9 @@ import {
   type OwnerChatDeliveryResult,
   type OwnerHindsightRetainInput,
 } from "./outbound-errand.ts";
-import type { PhoneLineSettingsRecord } from "./phone-line-settings.ts";
 import { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
 import { createOperatorRuntime } from "./runtime.ts";
+import { makeSettings, OWNER_SYNTHETIC_NUMBER } from "./outbound-errand-fixture.ts";
 
 // Strictly synthetic RFC / fictional numbers (zero real phone numbers).
 const REPAIR_SHOP_NUMBER = "+34900111222";
@@ -35,7 +34,6 @@ const REPAIR_SHOP_ALT_LINE = "+34900999777";
 const SWITCHBOARD_NUMBER = "+34900111333";
 const ALT_VENUE_NUMBER = "+34900111444";
 const UNRELATED_CALLER_NUMBER = "+34900555666";
-const OWNER_SYNTHETIC_NUMBER = "+34600000111";
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
@@ -69,29 +67,6 @@ function makeTurnEvent(
       ...(type === "AssistantTurnFinal" ? { displayed: true } : {}),
     },
   } as EventEnvelope;
-}
-
-function makeSettings(overrides: Partial<PhoneLineSettingsRecord> = {}): PhoneLineSettingsRecord {
-  return {
-    revision: 1,
-    inboundPersonaId: DEFAULT_PHONE_LINE_SETTINGS.inboundPersonaId,
-    inboundVoice: DEFAULT_PHONE_LINE_SETTINGS.inboundVoice,
-    outboundPersonaId: DEFAULT_PHONE_LINE_SETTINGS.outboundPersonaId,
-    outboundVoice: DEFAULT_PHONE_LINE_SETTINGS.outboundVoice,
-    martaSurname: DEFAULT_PHONE_LINE_SETTINGS.martaSurname,
-    kateSurname: DEFAULT_PHONE_LINE_SETTINGS.kateSurname,
-    ownerPhoneNumbers: [OWNER_SYNTHETIC_NUMBER],
-    ownerNumberTestBypass: false,
-    paCalendarName: DEFAULT_PHONE_LINE_SETTINGS.paCalendarName,
-    paCalendarId: null,
-    answerRingDelay: DEFAULT_PHONE_LINE_SETTINGS.answerRingDelay,
-    audioBackend: DEFAULT_PHONE_LINE_SETTINGS.audioBackend,
-    fullLineDeviceId: null,
-    outboundCompanionDeviceId: null,
-    defaultOutboundDeviceRole: DEFAULT_PHONE_LINE_SETTINGS.defaultOutboundDeviceRole,
-    allowBluetoothListenIn: false,
-    ...overrides,
-  };
 }
 
 class FakePhoneLineControl {

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { until } from "@overseer/test-support";
 import {
   OpenAiLiveGateway,
   type FunctionCall,
@@ -6,26 +7,7 @@ import {
   type LiveTurn,
   type VisualQuestion,
 } from "./index.ts";
-
-class FakeSocket {
-  readonly sent: Array<Record<string, unknown>> = [];
-  onmessage: ((event: { data: string }) => void) | null = null;
-  onopen: (() => void) | null = null;
-  onerror: (() => void) | null = null;
-  onclose: (() => void) | null = null;
-  readyState = 1;
-
-  send(raw: string): void {
-    this.sent.push(JSON.parse(raw) as Record<string, unknown>);
-  }
-  close(): void {
-    this.readyState = 3;
-    this.onclose?.();
-  }
-  emit(event: Record<string, unknown>): void {
-    this.onmessage?.({ data: JSON.stringify(event) });
-  }
-}
+import { FakeSocket } from "./gateway-fixture.ts";
 
 async function setupCall(
   options: {
@@ -2456,6 +2438,7 @@ describe("OpenAiLiveGateway with the camera on", () => {
         askAloud(socket, words);
         if (handedOff) handOff(socket, "del_1");
         await Bun.sleep(600);
+        await until(() => visualQuestions.length + functionCalls.length > 0, "the routed request");
         if (verdict === "visual") expect(visualQuestions).toMatchObject([{ camera: true }]);
         else expect(functionCalls).toMatchObject([{ name: "delegate_to_operator" }]);
         gateway.closeAll();

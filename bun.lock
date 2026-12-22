@@ -32,6 +32,7 @@
       },
       "devDependencies": {
         "@capacitor/cli": "8.6.2",
+        "@overseer/test-support": "workspace:*",
         "vite": "8.3.8",
       },
     },
@@ -57,6 +58,7 @@
       },
       "devDependencies": {
         "@overseer/phone-line-bridge": "workspace:*",
+        "@overseer/test-support": "workspace:*",
         "@types/qrcode": "1.5.6",
       },
     },
@@ -78,6 +80,7 @@
         "ws": "8.23.0",
       },
       "devDependencies": {
+        "@overseer/test-support": "workspace:*",
         "@types/qrcode": "1.5.6",
         "electron": "45.4.1",
         "vite": "8.3.8",
@@ -91,6 +94,9 @@
         "@earendil-works/pi-codemode": "1.10.0",
         "@overseer/operator-contract": "workspace:*",
         "quickjs-wasi": "3.6.2",
+      },
+      "devDependencies": {
+        "@overseer/test-support": "workspace:*",
       },
     },
     "packages/camera-vision": {
@@ -125,6 +131,7 @@
         "zod": "4.6.7",
       },
       "devDependencies": {
+        "@overseer/test-support": "workspace:*",
         "@types/ws": "^8.18.2",
       },
     },
@@ -146,6 +153,9 @@
         "@overseer/protocol": "workspace:*",
         "ws": "8.23.0",
       },
+      "devDependencies": {
+        "@overseer/test-support": "workspace:*",
+      },
     },
     "packages/session-core": {
       "name": "@overseer/session-core",
@@ -157,6 +167,12 @@
       "name": "@overseer/t3-operator",
       "dependencies": {
         "@overseer/operator-contract": "workspace:*",
+        "@overseer/protocol": "workspace:*",
+      },
+    },
+    "packages/test-support": {
+      "name": "@overseer/test-support",
+      "dependencies": {
         "@overseer/protocol": "workspace:*",
       },
     },
@@ -183,6 +199,7 @@
         "tailwind-merge": "3.7.1",
       },
       "devDependencies": {
+        "@overseer/test-support": "workspace:*",
         "@types/hast": "3.0.5",
         "@types/react": "19.3.0",
         "@types/react-dom": "19.3.0",
@@ -343,6 +360,8 @@
     "@overseer/session-core": ["@overseer/session-core@workspace:packages/session-core"],
 
     "@overseer/t3-operator": ["@overseer/t3-operator@workspace:packages/t3-operator"],
+
+    "@overseer/test-support": ["@overseer/test-support@workspace:packages/test-support"],
 
     "@overseer/ui": ["@overseer/ui@workspace:packages/ui"],
 

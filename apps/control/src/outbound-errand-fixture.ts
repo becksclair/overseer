@@ -1,0 +1,62 @@
+import type { OperatorRuntimeOptions } from "./runtime.ts";
+import { DEFAULT_PHONE_LINE_SETTINGS } from "@overseer/protocol";
+import type { PhoneLineSettingsRecord } from "./phone-line-settings.ts";
+
+export type Realtime = NonNullable<OperatorRuntimeOptions["openAiRealtime"]>;
+
+export class FakeRealtime implements Realtime {
+  readonly created: Array<Parameters<Realtime["createCall"]>[0]> = [];
+  readonly #active = new Set<string>();
+
+  async createCall(input: Parameters<Realtime["createCall"]>[0]) {
+    this.created.push(input);
+    this.#active.add(input.voiceSessionId);
+    return { answerSdp: "v=0\r\nanswer", providerSessionId: `rtc_${input.voiceSessionId}` };
+  }
+
+  async waitUntilConnected(_input: Parameters<Realtime["waitUntilConnected"]>[0]): Promise<void> {}
+
+  isCallActive(input: Parameters<NonNullable<Realtime["isCallActive"]>>[0]): boolean {
+    return (
+      this.#active.has(input.voiceSessionId) &&
+      input.providerSessionId === `rtc_${input.voiceSessionId}`
+    );
+  }
+
+  async sendFunctionOutput(_input: Parameters<Realtime["sendFunctionOutput"]>[0]): Promise<void> {}
+
+  closeCall(voiceSessionId: string): void {
+    this.#active.delete(voiceSessionId);
+  }
+
+  closeAll(): void {
+    this.#active.clear();
+  }
+}
+
+export const OWNER_SYNTHETIC_NUMBER = "+34600000111";
+
+export function makeSettings(
+  overrides: Partial<PhoneLineSettingsRecord> = {},
+): PhoneLineSettingsRecord {
+  return {
+    revision: 1,
+    inboundPersonaId: DEFAULT_PHONE_LINE_SETTINGS.inboundPersonaId,
+    inboundVoice: DEFAULT_PHONE_LINE_SETTINGS.inboundVoice,
+    outboundPersonaId: DEFAULT_PHONE_LINE_SETTINGS.outboundPersonaId,
+    outboundVoice: DEFAULT_PHONE_LINE_SETTINGS.outboundVoice,
+    martaSurname: DEFAULT_PHONE_LINE_SETTINGS.martaSurname,
+    kateSurname: DEFAULT_PHONE_LINE_SETTINGS.kateSurname,
+    ownerPhoneNumbers: [OWNER_SYNTHETIC_NUMBER],
+    ownerNumberTestBypass: false,
+    paCalendarName: DEFAULT_PHONE_LINE_SETTINGS.paCalendarName,
+    paCalendarId: null,
+    answerRingDelay: DEFAULT_PHONE_LINE_SETTINGS.answerRingDelay,
+    audioBackend: DEFAULT_PHONE_LINE_SETTINGS.audioBackend,
+    fullLineDeviceId: null,
+    outboundCompanionDeviceId: null,
+    defaultOutboundDeviceRole: DEFAULT_PHONE_LINE_SETTINGS.defaultOutboundDeviceRole,
+    allowBluetoothListenIn: false,
+    ...overrides,
+  };
+}

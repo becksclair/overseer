@@ -8,23 +8,10 @@ import {
   type NativePhoneLineControlPlugin,
   type PhoneLineBridgeStatus,
 } from "./phone-line-controller.ts";
+import { callState as callStateEvent } from "@overseer/test-support";
 
 const TIMESTAMP = "2026-12-18T10:00:00.000Z";
 const PHONE_NUMBER = "+34669910242";
-
-function callStateEvent(overrides: Partial<PhoneLineCallStateEvent> = {}): PhoneLineCallStateEvent {
-  return {
-    callId: "call-1",
-    state: "active",
-    direction: "inbound",
-    callerNumber: PHONE_NUMBER,
-    audioRoute: "usb_headset",
-    hasDialerRole: true,
-    usbHeadsetConnected: true,
-    timestamp: TIMESTAMP,
-    ...overrides,
-  };
-}
 
 const HELD_DIALER_ROLE: DialerRoleStatus = {
   available: true,

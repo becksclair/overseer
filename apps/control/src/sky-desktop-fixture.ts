@@ -2,6 +2,7 @@
  * The sky-cua service as the desktop driver sees it, over synthetic windows, and the driver on it.
  * Shared by the `sky-desktop*.test.ts` files, which are split so that they can run side by side.
  */
+
 import { afterEach, beforeEach } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
@@ -471,3 +472,13 @@ export async function until(condition: () => boolean) {
   }
   throw new Error("Timed out");
 }
+
+export const owner = {
+  sessionId: "session",
+  connectionEpoch: 1,
+  ownerId: "owner",
+  threadGeneration: 1,
+  contextEpoch: 1,
+};
+
+export const webp = Buffer.from(await pixel.resize(2, 2).webp().bytes());

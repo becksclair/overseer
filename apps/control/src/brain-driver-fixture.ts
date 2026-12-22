@@ -131,3 +131,14 @@ export function developmentCollective() {
     },
   };
 }
+
+export function effectiveRequestEffort(req: Record<string, unknown>): string | undefined {
+  const input = Array.isArray(req.input) ? (req.input as Record<string, unknown>[]) : [];
+  for (let i = input.length - 1; i >= 0; i -= 1) {
+    const item = input[i];
+    if (item?.type === "configuration_update") {
+      return (item.reasoning as { effort?: string } | undefined)?.effort;
+    }
+  }
+  return (req.reasoning as { effort?: string } | undefined)?.effort;
+}

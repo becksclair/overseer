@@ -13,12 +13,12 @@ import {
 import { taskEnd } from "./smoke-brain-recall.ts";
 import {
   builtHelper,
-  freePort,
   openVoiceSession,
   operatorHealth,
   publishedToken,
   within,
 } from "./smoke-offline-startup.ts";
+import { freePort } from "../packages/test-support/src/index.ts";
 
 function check(ok: unknown): asserts ok {
   if (!ok) throw new Error("Hindsight probe failed");

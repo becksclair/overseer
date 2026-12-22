@@ -14,6 +14,7 @@ import {
   type RoutineOutcome,
   type RoutineStart,
 } from "./routine-runs.ts";
+import { settle } from "./runtime-fixture.ts";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
@@ -30,10 +31,6 @@ const HOUR = 60 * 60_000;
 const MADRID = "Europe/Madrid";
 /** 09:00 in Madrid (UTC+1 in December) on the given December 2026 day. */
 const nineInMadrid = (day: number) => Date.UTC(2026, 11, day, 8);
-const settle = async () => {
-  for (let i = 0; i < 5; i++) await Bun.sleep(0);
-};
-
 type Receipt =
   | RoutineOutcome
   | { status: "running" }

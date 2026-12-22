@@ -73,8 +73,11 @@ function createSamplePluginDir(
   return dir;
 }
 
-test("/v1/plugins HTTP API, admin vs device boundary, icon safety, and PluginsChanged WS broadcast", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "overseer-plugin-api-"));
+/** A plugin root, its ledger-backed grants and the MCP pool over them. */
+function pluginWorkspace(
+  dir: string,
+  options: Pick<ConstructorParameters<typeof PortableMcpPool>[0], "secretPlane"> = {},
+) {
   const pluginsRoot = join(dir, "plugins");
   const stateDirectory = join(dir, "plugin-state");
   const ledger = new Ledger(join(dir, "ledger.sqlite"));
@@ -84,7 +87,26 @@ test("/v1/plugins HTTP API, admin vs device boundary, icon safety, and PluginsCh
     stateStore: ledger.plugins,
     stateDirectory,
     roots: [pluginsRoot],
+    ...options,
   });
+  return {
+    dir,
+    pluginsRoot,
+    stateDirectory,
+    ledger,
+    grants,
+    pool,
+    async close() {
+      await pool.close();
+      ledger.close();
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+test("/v1/plugins HTTP API, admin vs device boundary, icon safety, and PluginsChanged WS broadcast", async () => {
+  const workspace = pluginWorkspace(mkdtempSync(join(tmpdir(), "overseer-plugin-api-")));
+  const { dir, pluginsRoot, stateDirectory, ledger, grants, pool } = workspace;
   const invalidated: string[] = [];
   const voiceBriefs: string[] = [];
 
@@ -289,25 +311,14 @@ test("/v1/plugins HTTP API, admin vs device boundary, icon safety, and PluginsCh
     ws.close();
     unsub();
     manager.close();
-    await pool.close();
     await service.close();
-    ledger.close();
-    rmSync(dir, { recursive: true, force: true });
+    await workspace.close();
   }
 });
 
 test("PluginManager startOAuth -> loopback callback -> connected -> disconnect updates state cleanly", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "overseer-plugin-oauth-mgr-"));
-  const pluginsRoot = join(dir, "plugins");
-  const stateDirectory = join(dir, "plugin-state");
-  const ledger = new Ledger(join(dir, "ledger.sqlite"));
-  const grants = new PortableMcpGrants(ledger.database);
-  const pool = new PortableMcpPool({
-    grants,
-    stateStore: ledger.plugins,
-    stateDirectory,
-    roots: [pluginsRoot],
-  });
+  const workspace = pluginWorkspace(mkdtempSync(join(tmpdir(), "overseer-plugin-oauth-mgr-")));
+  const { dir, pluginsRoot, stateDirectory, ledger, grants, pool } = workspace;
 
   // Minimal local mock OAuth + PRM server (RFC 7591 DCR echoes requested redirect_uris).
   const mockOAuthFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -402,24 +413,13 @@ test("PluginManager startOAuth -> loopback callback -> connected -> disconnect u
     expect(disconnectedSnap.plugins[0]?.mcpServers[0]?.oauthStatus).toBe("needs_auth");
   } finally {
     manager.close();
-    await pool.close();
-    ledger.close();
-    rmSync(dir, { recursive: true, force: true });
+    await workspace.close();
   }
 });
 
 test("rejects spoofed PNG icons, clamps oversized fields, and cancels in-flight OAuth token writes on disconnect", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "overseer-plugin-hardening-"));
-  const pluginsRoot = join(dir, "plugins");
-  const stateDirectory = join(dir, "plugin-state");
-  const ledger = new Ledger(join(dir, "ledger.sqlite"));
-  const grants = new PortableMcpGrants(ledger.database);
-  const pool = new PortableMcpPool({
-    grants,
-    stateStore: ledger.plugins,
-    stateDirectory,
-    roots: [pluginsRoot],
-  });
+  const workspace = pluginWorkspace(mkdtempSync(join(tmpdir(), "overseer-plugin-hardening-")));
+  const { dir, pluginsRoot, stateDirectory, ledger, grants, pool } = workspace;
 
   // Spoofed .png with HTML payload must not produce iconDataUrl.
   const spoofDir = createSamplePluginDir(dir, "spoof-plug", {
@@ -530,24 +530,13 @@ test("rejects spoofed PNG icons, clamps oversized fields, and cancels in-flight 
   } finally {
     releaseToken();
     manager.close();
-    await pool.close();
-    ledger.close();
-    rmSync(dir, { recursive: true, force: true });
+    await workspace.close();
   }
 });
 
 test("service routes unauthenticated GET /v1/plugins/oauth/callback to PluginManager and broadcasts completion", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "overseer-plugin-remote-oauth-"));
-  const pluginsRoot = join(dir, "plugins");
-  const stateDirectory = join(dir, "plugin-state");
-  const ledger = new Ledger(join(dir, "ledger.sqlite"));
-  const grants = new PortableMcpGrants(ledger.database);
-  const pool = new PortableMcpPool({
-    grants,
-    stateStore: ledger.plugins,
-    stateDirectory,
-    roots: [pluginsRoot],
-  });
+  const workspace = pluginWorkspace(mkdtempSync(join(tmpdir(), "overseer-plugin-remote-oauth-")));
+  const { dir, pluginsRoot, stateDirectory, ledger, grants, pool } = workspace;
   const plugDir = createSamplePluginDir(dir, "remote-plug");
   let registeredRedirectUris: string[] = [];
 
@@ -676,24 +665,13 @@ test("service routes unauthenticated GET /v1/plugins/oauth/callback to PluginMan
   } finally {
     service.close();
     manager.close();
-    await pool.close();
-    ledger.close();
-    rmSync(dir, { recursive: true, force: true });
+    await workspace.close();
   }
 });
 
 test("PluginManager handles failing/invalid callback origin fallback, superseded origin resolution, and close() callback clearing", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "overseer-plugin-origin-edge-"));
-  const pluginsRoot = join(dir, "plugins");
-  const stateDirectory = join(dir, "plugin-state");
-  const ledger = new Ledger(join(dir, "ledger.sqlite"));
-  const grants = new PortableMcpGrants(ledger.database);
-  const pool = new PortableMcpPool({
-    grants,
-    stateStore: ledger.plugins,
-    stateDirectory,
-    roots: [pluginsRoot],
-  });
+  const workspace = pluginWorkspace(mkdtempSync(join(tmpdir(), "overseer-plugin-origin-edge-")));
+  const { dir, pluginsRoot, stateDirectory, ledger, grants, pool } = workspace;
   const plugDir = createSamplePluginDir(dir, "edge-plug");
 
   const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -792,30 +770,19 @@ test("PluginManager handles failing/invalid callback origin fallback, superseded
   } finally {
     releaseSlowOrigin();
     manager.close();
-    await pool.close();
-    ledger.close();
-    rmSync(dir, { recursive: true, force: true });
+    await workspace.close();
   }
 });
 
 test("POST /v1/plugins/secret-access authorizes and revokes declared op:// refs (admin-only) and cleans up on uninstall", async () => {
   const dir = mkdtempSync(join(tmpdir(), "overseer-plugin-secret-access-"));
-  const pluginsRoot = join(dir, "plugins");
-  const stateDirectory = join(dir, "plugin-state");
-  const ledger = new Ledger(join(dir, "ledger.sqlite"));
-  const grants = new PortableMcpGrants(ledger.database);
   const onePassword = new OnePasswordSecretPlane({
     configPath: join(dir, "onepassword.json"),
     defaultTokenPath: join(dir, "1password-sa.token"),
     platform: "darwin",
   });
-  const pool = new PortableMcpPool({
-    grants,
-    stateStore: ledger.plugins,
-    stateDirectory,
-    secretPlane: onePassword,
-    roots: [pluginsRoot],
-  });
+  const workspace = pluginWorkspace(dir, { secretPlane: onePassword });
+  const { pluginsRoot, stateDirectory, ledger, grants, pool } = workspace;
   const invalidated: string[] = [];
   let settingsChangedCount = 0;
   let changeBroadcasts = 0;
@@ -1054,8 +1021,6 @@ test("POST /v1/plugins/secret-access authorizes and revokes declared op:// refs 
   } finally {
     service.close();
     manager.close();
-    await pool.close();
-    ledger.close();
-    rmSync(dir, { recursive: true, force: true });
+    await workspace.close();
   }
 });

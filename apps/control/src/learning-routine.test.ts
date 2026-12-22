@@ -12,6 +12,7 @@ import {
   type RoutineOutcome,
 } from "./routine-runs.ts";
 import { createControlService } from "./service.ts";
+import { settle } from "./runtime-fixture.ts";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
@@ -482,10 +483,6 @@ describe("learning routine provisioning", () => {
     expect(state()).toEqual(withOther);
   });
 });
-
-const settle = async () => {
-  for (let i = 0; i < 5; i++) await Bun.sleep(0);
-};
 
 /** Starts each claimed run and holds it open until the test settles it. */
 class StubLearning implements RoutineExecutor {

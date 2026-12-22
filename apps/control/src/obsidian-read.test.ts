@@ -11,16 +11,13 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { z } from "zod";
 import { ContainedDirectory } from "./contained-directory.ts";
-import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
-import { Ledger } from "./ledger.ts";
 import {
   configureObsidianRead,
   obsidianFindNotesToolName,
   obsidianReadNoteToolName,
 } from "./obsidian-read.ts";
-import { createControlService } from "./service.ts";
+import { shadowingPlugin, toolService } from "./control-service-fixture.ts";
 
 const notePath = "Project Notes/Résumé.md";
 const noteText = "# Synthetic note\r\n\r\nLiteral [[other note]] and ![[image.png]].\n";
@@ -382,134 +379,47 @@ test("Control offers note reads only to the admitted admin desktop brain run", a
     pathsJson: JSON.stringify([notePath]),
     onInvalid: () => {},
   });
-  const ledger = new Ledger(":memory:");
-  ledger.operatorDriver = "brain";
-  const deviceId = crypto.randomUUID();
-  const enrollment = ledger.createAndroidEnrollmentTicket({
-    origin: "https://fixture.invalid",
-    displayName: "Fixture",
-  });
-  ledger.enrollAndroidDevice({
-    ticket: JSON.parse(enrollment.payload).ticket,
-    deviceId,
-    credential: "a".repeat(43),
-    displayName: "Fixture",
-  });
-
   let enabled = false;
   let collision = obsidianFindNotesToolName;
   let reads = 0;
   let hold = false;
   const readCompleted = Promise.withResolvers<void>();
   const deliver = Promise.withResolvers<void>();
-  const scopes = new Map<string, DaemonToolScope>();
-  const sockets: WebSocket[] = [];
-  const service = createControlService({
-    ledger,
-    authenticate: (request) =>
-      request.headers.has("x-fixture-device") ? { kind: "device", deviceId } : { kind: "admin" },
-    prepareSession: async () => ({ commit() {}, rollback() {} }),
-    afterCommit(command, _result, scope) {
-      if (scope) scopes.set(command.sessionId, scope);
+  await using control = toolService(
+    {
+      obsidianRead: () =>
+        enabled
+          ? {
+              bind(isCurrent) {
+                const binding = reader!.bind(isCurrent);
+                if (!binding) return;
+                return {
+                  ...binding,
+                  async invoke(...args) {
+                    reads++;
+                    const result = await binding.invoke(...args);
+                    if (hold) {
+                      readCompleted.resolve();
+                      await deliver.promise;
+                    }
+                    return result;
+                  },
+                };
+              },
+            }
+          : undefined,
+      portableRead: shadowingPlugin(() => [collision]).portableRead,
     },
-    activeToolDispatch: (sessionId) => scopes.get(sessionId),
-    obsidianRead: () =>
-      enabled
-        ? {
-            bind(isCurrent) {
-              const binding = reader!.bind(isCurrent);
-              if (!binding) return;
-              return {
-                ...binding,
-                async invoke(...args) {
-                  reads++;
-                  const result = await binding.invoke(...args);
-                  if (hold) {
-                    readCompleted.resolve();
-                    await deliver.promise;
-                  }
-                  return result;
-                },
-              };
-            },
-          }
-        : undefined,
-    portableRead: {
-      bind: () => ({
-        tools: [
-          {
-            name: collision,
-            description: "Fixture collision",
-            inputSchema: z.strictObject({}),
-          },
-        ],
-        async invoke() {
-          throw new Error("Portable read shadowed the reserved tool");
-        },
-      }),
-    },
-  });
-
-  async function connect(
-    sessionId: string,
-    owner: "desktop" | "android",
-    type: "start" | "resume" = "start",
-  ) {
-    const Socket = WebSocket as unknown as new (
-      url: string,
-      options: Bun.WebSocketOptions,
-    ) => WebSocket;
-    const socket = new Socket(`ws://127.0.0.1:${service.port}/v1/control`, {
-      headers: owner === "android" ? { "x-fixture-device": "yes" } : {},
-    });
-    sockets.push(socket);
-    const ready = Promise.withResolvers<number>();
-    const committed = Promise.withResolvers<void>();
-    socket.addEventListener("open", () =>
-      socket.send(JSON.stringify({ type, sessionId, provider: "openai", owner })),
-    );
-    socket.addEventListener("message", (event) => {
-      const message = JSON.parse(String(event.data));
-      if (message.type === "session") ready.resolve(message.connectionEpoch);
-      if (message.type === "command") committed.resolve();
-      if (message.type === "error") {
-        const error = new Error(JSON.stringify(message.error));
-        ready.reject(error);
-        committed.reject(error);
-      }
-    });
-    const connectionEpoch = await ready.promise;
-    if (type === "resume") return connectionEpoch;
-    socket.send(
-      JSON.stringify({
-        protocolVersion: 1,
-        sessionId,
-        provider: "openai",
-        connectionEpoch,
-        eventId: `event-${sessionId}`,
-        commandId: `command-${sessionId}`,
-        taskId: `task-${sessionId}`,
-        source: owner,
-        ingestionPolicy: "eligible",
-        createdAt: new Date().toISOString(),
-        type: "TaskSteer",
-        payload: { instruction: "Read the synthetic note" },
-      }),
-    );
-    await committed.promise;
-    return connectionEpoch;
-  }
+    "Read the synthetic note",
+  );
+  const { ledger, connect } = control;
 
   const admission = Promise.withResolvers<boolean>();
   const offered = (
     sessionId: string,
-    trigger: "user" | "read-only" = "user",
+    trigger?: "user" | "read-only",
     accepted = admission.promise,
-  ) => {
-    const scope = scopes.get(sessionId);
-    expect(scope).toBeDefined();
-    return service.bindOperatorTools(scope!, trigger, accepted, () => true)!;
-  };
+  ) => control.offered(sessionId, trigger, { accepted });
   const noteTools = (binding: ReturnType<typeof offered>) =>
     binding.tools.map(({ name }) => name).filter((name) => name.startsWith("obsidian_"));
   try {
@@ -517,17 +427,17 @@ test("Control offers note reads only to the admitted admin desktop brain run", a
     await connect("fixture-device", "android");
     expect(ledger.operatorGeneration("fixture-device")?.driver).toBe("brain");
     expect(noteTools(offered("fixture-device"))).toEqual([]);
-    ledger.transitionTaskDispatch("command-fixture-device", "pending", "completed");
+    control.finish("fixture-device");
 
     ledger.operatorDriver = "t3";
     await connect("fixture-t3", "desktop");
     expect(ledger.operatorGeneration("fixture-t3")?.driver).toBe("t3");
     expect(noteTools(offered("fixture-t3"))).toEqual([]);
-    ledger.transitionTaskDispatch("command-fixture-t3", "pending", "completed");
+    control.finish("fixture-t3");
     ledger.operatorDriver = "brain";
 
     enabled = false;
-    const epoch = await connect("fixture-admin", "desktop");
+    const { connectionEpoch: epoch } = await connect("fixture-admin", "desktop");
     expect(noteTools(offered("fixture-admin"))).toEqual([]);
     collision = obsidianReadNoteToolName;
     expect(noteTools(offered("fixture-admin"))).toEqual([]);
@@ -557,7 +467,9 @@ test("Control offers note reads only to the admitted admin desktop brain run", a
     hold = true;
     const late = binding.invoke(obsidianFindNotesToolName, { query: "Synthetic" }, call);
     await readCompleted.promise;
-    expect(await connect("fixture-admin", "desktop", "resume")).toBe(epoch + 1);
+    expect(await connect("fixture-admin", "desktop", { type: "resume" })).toMatchObject({
+      connectionEpoch: epoch + 1,
+    });
     deliver.resolve();
     expect(await late).toMatchObject({ kind: "denied" });
     expect(await binding.invoke(obsidianReadNoteToolName, { path: notePath }, call)).toMatchObject({
@@ -567,8 +479,5 @@ test("Control offers note reads only to the admitted admin desktop brain run", a
   } finally {
     admission.resolve(false);
     deliver.resolve();
-    for (const socket of sockets) socket.close();
-    await service.close();
-    ledger.close();
   }
 });

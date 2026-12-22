@@ -1,16 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import type {
-  OperatorAction,
-  OperatorCatalog,
-  OperatorContract,
-  OperatorDispatchContext,
-  OperatorEvent,
-  OperatorManagerContract,
-  OperatorModelSelection,
-  OperatorResult,
-  OperatorTarget,
-} from "@overseer/operator-contract";
-import { OpenAiLiveGateway } from "@overseer/provider-openai";
+import type { OperatorContract, OperatorDispatchContext } from "@overseer/operator-contract";
 import { SessionFlightRecorder } from "./analysis-flight-recorder.ts";
 import {
   AnalysisSelfDiagnostics,
@@ -19,81 +8,9 @@ import {
 import { createAnalysisToolBinding } from "./analysis-tools.ts";
 import { Ledger } from "./ledger.ts";
 import { createOperatorRuntime } from "./runtime.ts";
-
-async function until(read: () => boolean) {
-  const deadline = Date.now() + 5_000;
-  while (!read()) {
-    if (Date.now() >= deadline) throw new Error("condition timeout");
-    await Bun.sleep(5);
-  }
-}
-
-const OPERATOR_MODEL: OperatorModelSelection = {
-  instanceId: "test",
-  model: "test-model",
-  options: [],
-};
-
-class FakeSocket {
-  readyState = 1;
-  sent: Array<Record<string, unknown>> = [];
-  onopen: (() => void) | null = null;
-  onmessage: ((event: { data: string }) => void) | null = null;
-  onclose: (() => void) | null = null;
-  onerror: (() => void) | null = null;
-
-  send(data: string) {
-    this.sent.push(JSON.parse(data) as Record<string, unknown>);
-  }
-
-  close() {
-    this.readyState = 3;
-    this.onclose?.();
-  }
-
-  emit(payload: Record<string, unknown>) {
-    this.onmessage?.({ data: JSON.stringify(payload) });
-  }
-}
-
-class FakeMainOperator implements OperatorContract {
-  readonly target = { projectId: "test", threadId: "main-thread", model: OPERATOR_MODEL };
-  async reconcile() {
-    return undefined;
-  }
-  async dispatch(action: OperatorAction): Promise<OperatorResult> {
-    return { kind: "accepted", commandId: action.commandId };
-  }
-  async events() {
-    return (async function* (): AsyncGenerator<OperatorEvent> {})();
-  }
-}
-
-class FakeOperatorManager implements OperatorManagerContract {
-  constructor(private readonly operator: OperatorContract) {}
-  async create() {
-    return this.operator;
-  }
-  async bind() {
-    return this.operator;
-  }
-  async deleteTarget(target: OperatorTarget) {
-    return { kind: "verified-absent" as const, target };
-  }
-  async discard() {}
-  settleWhenIdle() {}
-  async catalog(): Promise<OperatorCatalog> {
-    return {
-      providers: [
-        {
-          instanceId: "test",
-          displayName: "Test",
-          models: [{ id: "test-model", label: "Test Model", options: [] }],
-        },
-      ],
-    };
-  }
-}
+import { until } from "@overseer/test-support";
+import { authenticateDesktop, liveGateway, openDesktop } from "./analysis-runtime-fixture.ts";
+import { FakeOperator, managerFor, OPERATOR_MODEL } from "./runtime-fixture.ts";
 
 describe("AnalysisSelfDiagnostics", () => {
   test("records strictly metadata-only stage timings, p50 summary, tool calls, audio gate events, and honest nulls", () => {
@@ -329,38 +246,18 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
     ledger.operatorDriver = "t3";
     const flightRecorder = new SessionFlightRecorder({ environment: {} });
     const selfDiagnostics = new AnalysisSelfDiagnostics();
-    const sockets: FakeSocket[] = [];
-    let providerSeq = 0;
+
     let runtimeRef: Awaited<ReturnType<typeof createOperatorRuntime>> | undefined;
 
-    const gateway = new OpenAiLiveGateway({
-      apiKey: "test-key",
-      onFunctionCall: () => {},
+    const { gateway, sockets } = liveGateway("live_perf", {
       timing: {
-        userTurnGapMs: 15,
         analysisQuestionGapMs: 15,
-        assistantTurnGapMs: 15,
-        reconnectMinMs: 10,
-        reconnectMaxMs: 20,
       },
       onAnalysisModeChanged: (change) => runtimeRef?.recordVoiceAnalysisMode(change),
       onAnalysisQuestion: async (q) => await runtimeRef?.handleAnalysisQuestion(q),
       getAnalysisExitTakeaway: (sessionId) => runtimeRef?.getAnalysisExitTakeaway(sessionId),
       onAnalysisReadoutReady: (ready) => runtimeRef?.notifyAnalysisReadoutReady(ready),
       onTurn: (turn) => runtimeRef?.recordVoiceTurn(turn),
-      fetch: async () => {
-        const id = `live_perf_${++providerSeq}`;
-        return new Response(
-          JSON.stringify({ session: { id }, transport: { sdp: `v=0\r\ns=${id}\r\n` } }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-      },
-      socketFactory: async () => {
-        const socket = new FakeSocket();
-        sockets.push(socket);
-        setTimeout(() => socket.onopen?.(), 0);
-        return socket;
-      },
     });
 
     let brainTurn = 0;
@@ -398,10 +295,9 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
     const runtime = await createOperatorRuntime({
       port: 0,
       ledger,
-      operators: new FakeOperatorManager(new FakeMainOperator()),
+      operators: managerFor(new FakeOperator()),
       openAiRealtime: gateway,
-      authenticate: (request) =>
-        request.headers.get("authorization") === "Bearer local-token" ? { kind: "admin" } : false,
+      authenticate: authenticateDesktop,
       analysisMode: {
         model: OPERATOR_MODEL,
         flightRecorder,
@@ -420,78 +316,27 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
       ledger.close();
     });
 
-    const ws = new WebSocket(`ws://127.0.0.1:${runtime.port}/v1/control`, {
-      headers: { Authorization: "Bearer local-token", "x-client-id": "desktop-perf" },
-    } as never);
-    closers.push(() => ws.close());
-
-    const sessionReady = Promise.withResolvers<{ sessionId: string; connectionEpoch: number }>();
     const readoutSignals: Array<Record<string, unknown>> = [];
-    ws.addEventListener("message", ({ data }) => {
-      const msg = JSON.parse(String(data)) as Record<string, unknown>;
-      if (msg.type === "session") {
-        sessionReady.resolve({
-          sessionId: String(msg.sessionId),
-          connectionEpoch: Number(msg.connectionEpoch),
-        });
-      } else if (msg.type === "analysis-mode.readout") {
-        readoutSignals.push(msg);
-      }
-    });
-    await new Promise((resolve) => ws.addEventListener("open", resolve, { once: true }));
-    ws.send(
-      JSON.stringify({
-        type: "start",
-        sessionId: "sess-perf-e2e",
-        provider: "openai",
-        owner: "desktop",
-      }),
+    const desktop = await openDesktop(
+      runtime,
+      { sessionId: "sess-perf-e2e", clientId: "desktop-perf" },
+      (msg) => {
+        if (msg.type === "analysis-mode.readout") {
+          readoutSignals.push(msg);
+        }
+      },
     );
-    const { sessionId, connectionEpoch } = await sessionReady.promise;
-    const authHeaders = {
-      Authorization: "Bearer local-token",
-      "Content-Type": "application/json",
-    };
+    closers.push(async () => desktop.socket.close());
+    const { sessionId, connectionEpoch } = desktop;
 
+    expect((await desktop.offerCall({ supportsAnalysisSwap: true })).status).toBe(200);
+    expect((await desktop.setAnalysis({ active: true })).status).toBe(200);
     expect(
       (
-        await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
-          method: "POST",
-          headers: authHeaders,
-          body: JSON.stringify({
-            sessionId,
-            connectionEpoch,
-            sdp: "v=0\r\n",
-            supportsAnalysisSwap: true,
-          }),
-        })
-      ).status,
-    ).toBe(200);
-    expect(
-      (
-        await fetch(
-          `http://127.0.0.1:${runtime.port}/v1/sessions/${encodeURIComponent(sessionId)}/analysis-mode`,
-          {
-            method: "POST",
-            headers: authHeaders,
-            body: JSON.stringify({ connectionEpoch, active: true }),
-          },
-        )
-      ).status,
-    ).toBe(200);
-    expect(
-      (
-        await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
-          method: "POST",
-          headers: authHeaders,
-          body: JSON.stringify({
-            sessionId,
-            connectionEpoch,
-            sdp: "v=0\r\n",
-            supportsAnalysisSwap: true,
-            analysisSwap: "enter",
-            swapGeneration: 1,
-          }),
+        await desktop.offerCall({
+          supportsAnalysisSwap: true,
+          analysisSwap: "enter",
+          swapGeneration: 1,
         })
       ).status,
     ).toBe(200);
@@ -584,18 +429,7 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
       true,
     );
 
-    expect(
-      (
-        await fetch(
-          `http://127.0.0.1:${runtime.port}/v1/sessions/${encodeURIComponent(sessionId)}/analysis-mode`,
-          {
-            method: "POST",
-            headers: authHeaders,
-            body: JSON.stringify({ connectionEpoch, active: false, forget: true }),
-          },
-        )
-      ).status,
-    ).toBe(200);
+    expect((await desktop.setAnalysis({ active: false, forget: true })).status).toBe(200);
     await Bun.sleep(20);
     expect(selfDiagnostics.query(sessionId).retained).toBe(0);
   });
@@ -604,37 +438,17 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
     const ledger = new Ledger(":memory:");
     ledger.operatorDriver = "t3";
     const selfDiagnostics = new AnalysisSelfDiagnostics();
-    const sockets: FakeSocket[] = [];
-    let providerSeq = 0;
+
     let runtimeRef: Awaited<ReturnType<typeof createOperatorRuntime>> | undefined;
 
-    const gateway = new OpenAiLiveGateway({
-      apiKey: "test-key",
-      onFunctionCall: () => {},
+    const { gateway, sockets } = liveGateway("live_s1s6", {
       timing: {
-        userTurnGapMs: 15,
         analysisQuestionGapMs: 15,
-        assistantTurnGapMs: 15,
-        reconnectMinMs: 10,
-        reconnectMaxMs: 20,
       },
       onAnalysisModeChanged: (change) => runtimeRef?.recordVoiceAnalysisMode(change),
       onAnalysisQuestion: async (q) => await runtimeRef?.handleAnalysisQuestion(q),
       onAnalysisReadoutReady: (ready) => runtimeRef?.notifyAnalysisReadoutReady(ready),
       onTurn: (turn) => runtimeRef?.recordVoiceTurn(turn),
-      fetch: async () => {
-        const id = `live_s1s6_${++providerSeq}`;
-        return new Response(
-          JSON.stringify({ session: { id }, transport: { sdp: `v=0\r\ns=${id}\r\n` } }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-      },
-      socketFactory: async () => {
-        const socket = new FakeSocket();
-        sockets.push(socket);
-        setTimeout(() => socket.onopen?.(), 0);
-        return socket;
-      },
     });
 
     let capturedFirstDelta: ((atPerfMs: number) => void) | undefined;
@@ -696,11 +510,10 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
     const runtime = await createOperatorRuntime({
       port: 0,
       ledger,
-      operators: new FakeOperatorManager(new FakeMainOperator()),
+      operators: managerFor(new FakeOperator()),
       openAiRealtime: gateway,
       brainSubagents: fakeSubagents as never,
-      authenticate: (request) =>
-        request.headers.get("authorization") === "Bearer local-token" ? { kind: "admin" } : false,
+      authenticate: authenticateDesktop,
       analysisMode: {
         model: OPERATOR_MODEL,
         selfDiagnostics,
@@ -720,56 +533,15 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
       ledger.close();
     });
 
-    const ws = new WebSocket(`ws://127.0.0.1:${runtime.port}/v1/control`, {
-      headers: { Authorization: "Bearer local-token", "x-client-id": "desktop-s1s6" },
-    } as never);
-    closers.push(() => ws.close());
-    const sessionReady = Promise.withResolvers<{ sessionId: string; connectionEpoch: number }>();
-    ws.addEventListener("message", ({ data }) => {
-      const msg = JSON.parse(String(data)) as Record<string, unknown>;
-      if (msg.type === "session") {
-        sessionReady.resolve({
-          sessionId: String(msg.sessionId),
-          connectionEpoch: Number(msg.connectionEpoch),
-        });
-      }
+    const desktop = await openDesktop(runtime, {
+      sessionId: "sess-s1s6",
+      clientId: "desktop-s1s6",
     });
-    await new Promise((resolve) => ws.addEventListener("open", resolve, { once: true }));
-    ws.send(
-      JSON.stringify({
-        type: "start",
-        sessionId: "sess-s1s6",
-        provider: "openai",
-        owner: "desktop",
-      }),
-    );
-    const { sessionId, connectionEpoch } = await sessionReady.promise;
-    const authHeaders = {
-      Authorization: "Bearer local-token",
-      "Content-Type": "application/json",
-    };
+    closers.push(async () => desktop.socket.close());
+    const { sessionId } = desktop;
 
-    expect(
-      (
-        await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
-          method: "POST",
-          headers: authHeaders,
-          body: JSON.stringify({ sessionId, connectionEpoch, sdp: "v=0\r\n" }),
-        })
-      ).status,
-    ).toBe(200);
-    expect(
-      (
-        await fetch(
-          `http://127.0.0.1:${runtime.port}/v1/sessions/${encodeURIComponent(sessionId)}/analysis-mode`,
-          {
-            method: "POST",
-            headers: authHeaders,
-            body: JSON.stringify({ connectionEpoch, active: true }),
-          },
-        )
-      ).status,
-    ).toBe(200);
+    expect((await desktop.offerCall()).status).toBe(200);
+    expect((await desktop.setAnalysis({ active: true })).status).toBe(200);
     await Bun.sleep(20);
 
     let retained = "old";
@@ -823,18 +595,10 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
     );
     expect(record?.stagesMs.pluginInventoryMs).toBeGreaterThanOrEqual(25);
     const recover = async () => {
-      for (const method of ["DELETE", "POST"]) {
-        const response = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
-          method,
-          headers: authHeaders,
-          body: JSON.stringify({
-            sessionId,
-            connectionEpoch,
-            ...(method === "DELETE" ? { reason: "media-recovery" } : { sdp: "v=0\r\n" }),
-          }),
-        });
-        expect(response.status, await response.text()).toBe(200);
-      }
+      const ended = await desktop.endCall({ reason: "media-recovery" });
+      expect(ended.status, await ended.text()).toBe(200);
+      const offered = await desktop.offerCall();
+      expect(offered.status, await offered.text()).toBe(200);
     };
     const initial = runtime.analysisCompanion.getSelection(sessionId)!;
     gateway.setAnalysisMode(sessionId, false, { source: "ui" });
@@ -851,16 +615,12 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
     const ledger = new Ledger(":memory:");
     ledger.operatorDriver = "t3";
     const selfDiagnostics = new AnalysisSelfDiagnostics();
-    const sockets: FakeSocket[] = [];
-    let providerSeq = 0;
+
     let runtimeRef: Awaited<ReturnType<typeof createOperatorRuntime>> | undefined;
     let disconnectBeforeTurn3 = false;
 
-    const gateway = new OpenAiLiveGateway({
-      apiKey: "test-key",
-      onFunctionCall: () => {},
+    const { gateway, sockets } = liveGateway("live_s3s4", {
       timing: {
-        userTurnGapMs: 15,
         analysisQuestionGapMs: 15,
         assistantTurnGapMs: 25,
         reconnectMinMs: 10_000,
@@ -870,19 +630,6 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
       onAnalysisQuestion: async (q) => await runtimeRef?.handleAnalysisQuestion(q),
       onAnalysisReadoutReady: (ready) => runtimeRef?.notifyAnalysisReadoutReady(ready),
       onTurn: (turn) => runtimeRef?.recordVoiceTurn(turn),
-      fetch: async () => {
-        const id = `live_s3s4_${++providerSeq}`;
-        return new Response(
-          JSON.stringify({ session: { id }, transport: { sdp: `v=0\r\ns=${id}\r\n` } }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-      },
-      socketFactory: async () => {
-        const socket = new FakeSocket();
-        sockets.push(socket);
-        setTimeout(() => socket.onopen?.(), 0);
-        return socket;
-      },
     });
 
     let turnCount = 0;
@@ -912,10 +659,9 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
     const runtime = await createOperatorRuntime({
       port: 0,
       ledger,
-      operators: new FakeOperatorManager(new FakeMainOperator()),
+      operators: managerFor(new FakeOperator()),
       openAiRealtime: gateway,
-      authenticate: (request) =>
-        request.headers.get("authorization") === "Bearer local-token" ? { kind: "admin" } : false,
+      authenticate: authenticateDesktop,
       analysisMode: {
         model: OPERATOR_MODEL,
         selfDiagnostics,
@@ -932,59 +678,21 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
       ledger.close();
     });
 
-    const ws = new WebSocket(`ws://127.0.0.1:${runtime.port}/v1/control`, {
-      headers: { Authorization: "Bearer local-token", "x-client-id": "desktop-s3s4" },
-    } as never);
-    closers.push(() => ws.close());
-    const sessionReady = Promise.withResolvers<{ sessionId: string; connectionEpoch: number }>();
     const readoutSignals: Array<Record<string, unknown>> = [];
-    ws.addEventListener("message", ({ data }) => {
-      const msg = JSON.parse(String(data)) as Record<string, unknown>;
-      if (msg.type === "session") {
-        sessionReady.resolve({
-          sessionId: String(msg.sessionId),
-          connectionEpoch: Number(msg.connectionEpoch),
-        });
-      } else if (msg.type === "analysis-mode.readout") {
-        readoutSignals.push(msg);
-      }
-    });
-    await new Promise((resolve) => ws.addEventListener("open", resolve, { once: true }));
-    ws.send(
-      JSON.stringify({
-        type: "start",
-        sessionId: "sess-s3s4",
-        provider: "openai",
-        owner: "desktop",
-      }),
+    const desktop = await openDesktop(
+      runtime,
+      { sessionId: "sess-s3s4", clientId: "desktop-s3s4" },
+      (msg) => {
+        if (msg.type === "analysis-mode.readout") {
+          readoutSignals.push(msg);
+        }
+      },
     );
-    const { sessionId, connectionEpoch } = await sessionReady.promise;
-    const authHeaders = {
-      Authorization: "Bearer local-token",
-      "Content-Type": "application/json",
-    };
+    closers.push(async () => desktop.socket.close());
+    const { sessionId } = desktop;
 
-    expect(
-      (
-        await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
-          method: "POST",
-          headers: authHeaders,
-          body: JSON.stringify({ sessionId, connectionEpoch, sdp: "v=0\r\n" }),
-        })
-      ).status,
-    ).toBe(200);
-    expect(
-      (
-        await fetch(
-          `http://127.0.0.1:${runtime.port}/v1/sessions/${encodeURIComponent(sessionId)}/analysis-mode`,
-          {
-            method: "POST",
-            headers: authHeaders,
-            body: JSON.stringify({ connectionEpoch, active: true }),
-          },
-        )
-      ).status,
-    ).toBe(200);
+    expect((await desktop.offerCall()).status).toBe(200);
+    expect((await desktop.setAnalysis({ active: true })).status).toBe(200);
     await Bun.sleep(20);
 
     const socket = sockets.at(-1)!;

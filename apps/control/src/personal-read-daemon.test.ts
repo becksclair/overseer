@@ -9,6 +9,8 @@ import { gmailLabelReadToolName } from "./gmail-label-read.ts";
 import { googleCalendarReadToolName } from "./google-calendar-read.ts";
 import { googleContactsReadToolName } from "./google-contacts-read.ts";
 import { googleDriveReadToolName } from "./google-drive-read.ts";
+import { toolNames } from "./personal-read-fixture.ts";
+import { freePort } from "@overseer/test-support";
 
 const token = "fixture-control-token";
 const fastmail = {
@@ -95,10 +97,6 @@ type ModelRequest = {
   tools?: { name: string }[];
   input: { type?: string; name?: string; tools?: { name: string }[] }[];
 };
-
-function toolNames({ tools, input }: ModelRequest) {
-  return [...(tools ?? []), ...input.flatMap((item) => item.tools ?? [])].map(({ name }) => name);
-}
 
 function modelReply(text: string, call?: { name: string; args: object }) {
   const id = call ? `fixture-call-${call.name}` : "fixture-reply";
@@ -210,9 +208,7 @@ test.each([
         return modelReply("Synthetic answer.");
       },
     });
-    const reservation = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
-    const port = reservation.port!;
-    await reservation.stop(true);
+    const port = freePort();
     const daemon = Bun.spawn(
       [process.execPath, "--no-env-file", join(import.meta.dir, "main.ts")],
       {

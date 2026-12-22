@@ -1,0 +1,15 @@
+{
+  "name": "@overseer/test-support",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc -b"
+  },
+  "dependencies": {
+    "@overseer/protocol": "workspace:*"
+  }
+}

@@ -13,6 +13,7 @@ import {
   readProcedureToolName,
 } from "./discovery.ts";
 import { cleanup, learnedSkill, project } from "./test-fixture.ts";
+import { effectiveRequestEffort } from "../brain-driver-fixture.ts";
 
 afterEach(cleanup);
 
@@ -348,17 +349,6 @@ test("a fresh Brain conversation finds a procedure, reads it and answers, withou
     await provider.stop();
   }
 }, 15_000);
-
-function effectiveRequestEffort(req: Record<string, unknown>): string | undefined {
-  const input = Array.isArray(req.input) ? (req.input as Record<string, unknown>[]) : [];
-  for (let i = input.length - 1; i >= 0; i -= 1) {
-    const item = input[i];
-    if (item?.type === "configuration_update") {
-      return (item.reasoning as { effort?: string } | undefined)?.effort;
-    }
-  }
-  return (req.reasoning as { effort?: string } | undefined)?.effort;
-}
 
 test("owner-authored procedure activates turn-scoped model/effort override and restores defaults; learned skills never elevate", async () => {
   const workspace = project();

@@ -35,12 +35,6 @@ function frame(atMs: number): CameraFrame {
   };
 }
 
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((done) => (resolve = done));
-  return { promise, resolve };
-}
-
 const settle = async () => {
   for (let turn = 0; turn < 8; turn += 1) await Promise.resolve();
 };
@@ -71,10 +65,10 @@ function fixture(options: { available?: boolean | Error; access?: "granted" | "d
   const state = {
     now: 0,
     nextId: 0,
-    access: deferred<CameraAccess>(),
-    gate: undefined as ReturnType<typeof deferred<void>> | undefined,
+    access: Promise.withResolvers<CameraAccess>(),
+    gate: undefined as ReturnType<typeof Promise.withResolvers<void>> | undefined,
     outcome: "accepted" as CameraFrameOutcome,
-    openSource: undefined as ReturnType<typeof deferred<FakeSource>> | undefined,
+    openSource: undefined as ReturnType<typeof Promise.withResolvers<FakeSource>> | undefined,
     beginResult: { ok: true } as { ok: true } | { ok: false; reason: string },
     inFlight: 0,
     maxInFlight: 0,
@@ -340,7 +334,7 @@ describe("late answers", () => {
 
   test("a camera that opens after the call ended is stopped and never started", async () => {
     const { controller, state, sources, begins, view } = fixture({ access: "granted" });
-    state.openSource = deferred<FakeSource>();
+    state.openSource = Promise.withResolvers<FakeSource>();
     controller.update(CALL);
     await settle();
     const starting = controller.toggle();
@@ -474,7 +468,7 @@ describe("sending frames", () => {
   test("a frame waiting at stop is never sent", async () => {
     const f = fixture();
     const source = await f.turnOn();
-    f.state.gate = deferred<void>();
+    f.state.gate = Promise.withResolvers<void>();
     source.handlers!.onFrame(frame(0));
     await settle();
     source.handlers!.onFrame(frame(250));
@@ -495,7 +489,7 @@ describe("sending frames", () => {
   test("keeps only the newest waiting frame and sends one at a time", async () => {
     const f = fixture();
     const source = await f.turnOn();
-    f.state.gate = deferred<void>();
+    f.state.gate = Promise.withResolvers<void>();
     source.handlers!.onFrame(frame(0));
     await settle();
     for (const atMs of [250, 500, 750, 1000]) source.handlers!.onFrame(frame(atMs));
@@ -593,7 +587,7 @@ describe("silence", () => {
       const f = await sharedFixture();
       if (failure === "offline") f.state.available = new Error("offline");
       else {
-        if (failure === "blocked") f.state.gate = deferred<void>();
+        if (failure === "blocked") f.state.gate = Promise.withResolvers<void>();
         f.state.outcome = "failed";
         f.handlers.onFrame(frame(0));
         await settle();

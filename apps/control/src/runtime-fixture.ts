@@ -375,6 +375,43 @@ export class Inbox {
   }
 }
 
+type Server = { port?: number };
+
+/** Opens a control socket and starts a desktop OpenAI session, `voice-1` unless told otherwise. */
+export async function startSession(
+  server: Server,
+  start: Record<string, unknown> = {},
+  headers?: Record<string, string>,
+) {
+  const inbox = await Inbox.open(`ws://127.0.0.1:${server.port}/v1/control`, headers);
+  inbox.socket.send(
+    JSON.stringify({
+      type: "start",
+      sessionId: "voice-1",
+      provider: "openai",
+      owner: "desktop",
+      ...start,
+    }),
+  );
+  return { inbox, session: await inbox.type("session") };
+}
+
+/** Starts or ends the OpenAI call of a session, `voice-1` unless told otherwise. */
+export const openAiCall = (
+  server: Server,
+  method: "POST" | "DELETE",
+  call: { connectionEpoch: unknown } & Record<string, unknown>,
+) =>
+  fetch(`http://127.0.0.1:${server.port}/v1/openai/calls`, {
+    method,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      sessionId: "voice-1",
+      ...(method === "POST" ? { sdp: "v=0\r\n" } : {}),
+      ...call,
+    }),
+  });
+
 export class FakeOpenAiRealtime {
   waitForTurnEligibility?: () => Promise<void>;
   readonly nudges: string[] = [];
@@ -936,3 +973,7 @@ export async function answerTo(inbox: Inbox, commandId: string) {
       return message;
   }
 }
+
+export const settle = async () => {
+  for (let i = 0; i < 5; i++) await Bun.sleep(0);
+};

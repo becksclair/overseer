@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { afterAll, afterEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,7 +16,15 @@ import {
 import { DaemonToolPolicy } from "./daemon-tool-policy.ts";
 import { SCHEMA_VERSION } from "./ledger-schema.ts";
 import { Ledger, type EventDraft, type DelegationInput } from "./ledger.ts";
+import { ledgerDatabase, openLedgerDatabase } from "./ledger-database.ts";
 import { resetBoundSession, startBoundSession, t3Ledger } from "./test-support.ts";
+
+// These tests cover first starts and upgrades, so every ledger here runs its own migrations.
+const { open: openCopy } = ledgerDatabase;
+ledgerDatabase.open = openLedgerDatabase;
+afterAll(() => {
+  ledgerDatabase.open = openCopy;
+});
 
 const temporaryDirectories: string[] = [];
 

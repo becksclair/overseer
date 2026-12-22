@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { until } from "@overseer/test-support";
 import {
   createBackgroundJudge,
   createDecisionsClassifier,
@@ -342,7 +343,7 @@ for (const [name, ordinary, trigger, question] of [
       speak(name === "Kate" ? "Four." : "Cuatro.", "output");
       await Bun.sleep(40);
       speak(trigger);
-      await Bun.sleep(50);
+      await until(() => gateway.isAnalysisMode("session"), "analysis mode");
       expect(gateway.isAnalysisMode("session")).toBe(true);
       speak(question);
       await Bun.sleep(50);

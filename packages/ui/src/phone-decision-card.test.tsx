@@ -4,13 +4,13 @@ import type {
   PhoneDecisionReplyResponse,
 } from "@overseer/protocol";
 import { describe, expect, mock, test } from "bun:test";
-import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
   PhoneDecisionCard,
   describePhoneDecisionUrgency,
   type PhoneDecisionCardProps,
 } from "./phone-decision-card.tsx";
+import { mountComponent } from "./component-fixture.ts";
 
 const FUTURE = "2099-01-01T00:00:00.000Z";
 const PAST = "2020-01-01T00:00:00.000Z";
@@ -48,116 +48,21 @@ const renderCard = (
     />,
   );
 
-type NodeProps = Record<string, any>;
-type Node = React.ReactElement<NodeProps>;
-
-const isElement = (value: unknown): value is Node =>
-  typeof value === "object" && value !== null && "type" in value && "props" in value;
-
-function* elements(node: unknown): Generator<Node> {
-  if (Array.isArray(node)) {
-    for (const child of node) yield* elements(child);
-    return;
-  }
-  if (!isElement(node)) return;
-  yield node;
-  yield* elements(node.props.children);
-}
-
-function hasClass(node: Node, className: string): boolean {
-  const value = node.props.className;
-  return typeof value === "string" && value.split(/\s+/).includes(className);
-}
-
-const findElement = (node: unknown, className: string): Node => {
-  for (const element of elements(node)) {
-    if (hasClass(element, className)) return element;
-  }
-  throw new Error(`No element with class ${className}`);
-};
-
-const reactInternals = (React as unknown as Record<string, { H: unknown }>)[
-  "__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE"
-]!;
-
 function createCardHarness(initialProps: PhoneDecisionCardProps) {
-  let props = initialProps;
-  const cells: unknown[] = [];
-  let cursor = 0;
-  let tree: React.ReactElement | null = null;
-
-  const dispatcher = {
-    useState<T>(initial: T | (() => T)): [T, (next: T | ((previous: T) => T)) => void] {
-      const slot = cursor++;
-      if (!(slot in cells)) {
-        cells[slot] = typeof initial === "function" ? (initial as () => T)() : initial;
-      }
-      const set = (next: T | ((previous: T) => T)) => {
-        cells[slot] =
-          typeof next === "function" ? (next as (previous: T) => T)(cells[slot] as T) : next;
-      };
-      return [cells[slot] as T, set];
-    },
-    useRef<T>(initial: T) {
-      const slot = cursor++;
-      if (!(slot in cells)) cells[slot] = { current: initial };
-      return cells[slot] as { current: T };
-    },
-    useId() {
-      return "phone-decision-card-test";
-    },
-    useEffect() {},
-  };
-
-  const render = () => {
-    cursor = 0;
-    const previous = reactInternals.H;
-    reactInternals.H = dispatcher;
-    try {
-      tree = PhoneDecisionCard(props) as React.ReactElement | null;
-    } finally {
-      reactInternals.H = previous;
-    }
-  };
-
-  render();
-
-  const harness = {
-    markup: () => (tree ? renderToStaticMarkup(tree) : ""),
-    element: (className: string) => findElement(tree, className),
-    hasElement: (className: string) => {
-      for (const element of elements(tree)) {
-        if (hasClass(element, className)) return true;
-      }
-      return false;
-    },
-    setProps(next: Partial<PhoneDecisionCardProps>) {
-      props = { ...props, ...next };
-      render();
-    },
+  const card = mountComponent(PhoneDecisionCard, initialProps);
+  return {
+    ...card,
     pressOption(optionId: string) {
-      const radios = [...elements(tree)].filter((element) =>
-        hasClass(element, "phone-decision-card__radio"),
-      );
-      const radio = radios.find((element) => element.props.value === optionId);
+      const radio = card
+        .elements("phone-decision-card__radio")
+        .find((element) => element.props.value === optionId);
       if (!radio) throw new Error(`No radio for ${optionId}`);
-      radio.props.onChange({ target: { value: optionId } });
-      render();
+      card.fire(radio, "onChange", { target: { value: optionId } });
     },
-    typeFreeText(value: string) {
-      harness.element("phone-decision-card__textarea").props.onChange({ target: { value } });
-      render();
-    },
-    pressSubmit() {
-      const form = harness.element("phone-decision-card__form");
-      form.props.onSubmit({ preventDefault() {} });
-      render();
-    },
-    settle: () => new Promise<void>((resolve) => setTimeout(resolve, 0)),
-    render,
+    typeFreeText: (value: string) =>
+      card.fire("phone-decision-card__textarea", "onChange", { target: { value } }),
+    pressSubmit: () => card.fire("phone-decision-card__form", "onSubmit", { preventDefault() {} }),
   };
-
-  return harness;
 }
 
 describe("describePhoneDecisionUrgency", () => {

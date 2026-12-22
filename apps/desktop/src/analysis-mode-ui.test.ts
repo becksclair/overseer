@@ -8,44 +8,7 @@ import {
   type AnalysisModeElements,
   type AnalysisModeShortcutEvent,
 } from "./analysis-mode-ui.ts";
-
-type Listener = (event?: unknown) => void;
-
-class FakeElement {
-  hidden = false;
-  disabled = false;
-  title = "";
-  textContent = "";
-  dataset: Record<string, string | undefined> = {};
-  attributes = new Map<string, string>();
-  listeners = new Map<string, Set<Listener>>();
-
-  setAttribute(name: string, value: string) {
-    this.attributes.set(name, value);
-  }
-
-  getAttribute(name: string) {
-    return this.attributes.get(name) ?? null;
-  }
-
-  removeAttribute(name: string) {
-    this.attributes.delete(name);
-  }
-
-  addEventListener(type: string, listener: Listener) {
-    const existing = this.listeners.get(type) ?? new Set<Listener>();
-    existing.add(listener);
-    this.listeners.set(type, existing);
-  }
-
-  removeEventListener(type: string, listener: Listener) {
-    this.listeners.get(type)?.delete(listener);
-  }
-
-  dispatch(type: string, event?: unknown) {
-    for (const listener of this.listeners.get(type) ?? []) listener(event);
-  }
-}
+import { FakeElement } from "@overseer/test-support";
 
 function createHarness(overrides?: {
   onEnter?: () => Promise<void> | void;

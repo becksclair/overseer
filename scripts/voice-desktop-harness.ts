@@ -144,14 +144,8 @@ import {
   stopFileWatch,
   type HeardAudio,
 } from "./voice-desktop-harness-interruptions.ts";
-import {
-  analyzeRecording,
-  attach,
-  freePort,
-  mixToMono,
-  startPartner,
-  until,
-} from "./voice-selftest.ts";
+import { analyzeRecording, attach, mixToMono, startPartner, until } from "./voice-selftest.ts";
+import { freePort } from "../packages/test-support/src/index.ts";
 
 type Page = Awaited<ReturnType<typeof attach>>;
 
@@ -365,7 +359,7 @@ async function rehearse() {
   // A server that is not there. The app then starts no daemon, and its window opens without one.
   writeConnectionPreference(join(home, ".overseer"), {
     mode: "remote",
-    url: `ws://127.0.0.1:${await freePort()}/v1/control`,
+    url: `ws://127.0.0.1:${freePort()}/v1/control`,
     token: "rehearsal",
   });
 
@@ -377,7 +371,7 @@ async function rehearse() {
     clockUncertaintyMs: null,
   };
   const partial = partialRecording(evidence);
-  const debugPort = await freePort();
+  const debugPort = freePort();
   const app = Bun.spawn(appCommand(bundle, home, debugPort), {
     cwd: home,
     env: appEnvironment(home, temporary),
@@ -729,7 +723,7 @@ async function main() {
       stop.check();
       spending = budget({ trace, ledger: database }, selected.limits, selected.arm);
       await writeFile(keyFile, terra ? keys.openai : keys.fireworks, { mode: 0o600, flag: "wx" });
-      const [controlPort, debugPort] = [await freePort(), await freePort()];
+      const [controlPort, debugPort] = [freePort(), freePort()];
       app = Bun.spawn(appCommand(selected.app, home, debugPort), {
         cwd: home,
         env: {

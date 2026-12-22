@@ -13,15 +13,13 @@ import {
   type LearningExecutorOptions,
   MAX_NIGHTLY_LESSONS,
 } from "./learning-executor.ts";
-import { seedEvidence } from "./learning-executor-fixture.ts";
+import { seedEvidence, tandem } from "./learning-executor-fixture.ts";
 import type { RoutineClaim } from "./routine-runs.ts";
 import { routineThreadId } from "./routine-transcripts.ts";
 
 afterEach(cleanup);
 
 const owner = { host: "fixture", instance: "instance", pid: 1, started: "fixture" };
-const tandem = { provider: "openai-codex", model: "gpt-6.2-sol", effort: "high" };
-
 function fixture() {
   const h = setup();
   const { ledger, paths } = h;

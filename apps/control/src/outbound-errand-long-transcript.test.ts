@@ -3,7 +3,6 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  DEFAULT_PHONE_LINE_SETTINGS,
   PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS,
   PHONE_INBOX_POST_REVIEW_TTL_MS,
   PhoneInboxItemSchema,
@@ -13,10 +12,9 @@ import {
 } from "@overseer/protocol";
 import { Ledger } from "./ledger.ts";
 import { OutboundErrandOrchestrator, type OwnerChatDeliveryResult } from "./outbound-errand.ts";
-import type { PhoneLineSettingsRecord } from "./phone-line-settings.ts";
+import { makeSettings } from "./outbound-errand-fixture.ts";
 
 const REPAIR_SHOP_NUMBER = "+34900111222";
-const OWNER_SYNTHETIC_NUMBER = "+34600000111";
 const SYNTHETIC_IBAN = "ES91 2100 0418 4502 0005 1332";
 const LONG_TURN_ID = "evt-long-turn";
 const NOW = "2026-12-19T10:30:00.000Z";
@@ -38,29 +36,6 @@ afterEach(async () => {
     }
   }
 });
-
-function makeSettings(overrides: Partial<PhoneLineSettingsRecord> = {}): PhoneLineSettingsRecord {
-  return {
-    revision: 1,
-    inboundPersonaId: DEFAULT_PHONE_LINE_SETTINGS.inboundPersonaId,
-    inboundVoice: DEFAULT_PHONE_LINE_SETTINGS.inboundVoice,
-    outboundPersonaId: DEFAULT_PHONE_LINE_SETTINGS.outboundPersonaId,
-    outboundVoice: DEFAULT_PHONE_LINE_SETTINGS.outboundVoice,
-    martaSurname: DEFAULT_PHONE_LINE_SETTINGS.martaSurname,
-    kateSurname: DEFAULT_PHONE_LINE_SETTINGS.kateSurname,
-    ownerPhoneNumbers: [OWNER_SYNTHETIC_NUMBER],
-    ownerNumberTestBypass: false,
-    paCalendarName: DEFAULT_PHONE_LINE_SETTINGS.paCalendarName,
-    paCalendarId: null,
-    answerRingDelay: DEFAULT_PHONE_LINE_SETTINGS.answerRingDelay,
-    audioBackend: DEFAULT_PHONE_LINE_SETTINGS.audioBackend,
-    fullLineDeviceId: null,
-    outboundCompanionDeviceId: null,
-    defaultOutboundDeviceRole: DEFAULT_PHONE_LINE_SETTINGS.defaultOutboundDeviceRole,
-    allowBluetoothListenIn: false,
-    ...overrides,
-  };
-}
 
 class FakePhoneLineControl {
   async placeCall(phoneNumber: string): Promise<PhoneLineCallCommandAck> {

@@ -16,6 +16,7 @@ import {
   geminiEnabled,
   settingsCapabilitiesSchema,
 } from "@overseer/protocol";
+import { unavailable } from "./test-support.ts";
 
 /** Gemini tests run only with OVERSEER_ENABLE_GEMINI=1, the daemon's own switch. */
 const GEMINI = geminiEnabled(process.env);
@@ -168,9 +169,6 @@ function enrollTestDevice(
   ledger.enrollAndroidDevice({ ticket: payload.ticket, deviceId, credential, displayName });
 }
 
-const unavailable = async () => {
-  throw new Error("Unexpected read");
-};
 describe("control service", () => {
   test("turns Gemini off unless the daemon enables it", async () => {
     const ledger = new Ledger(":memory:");

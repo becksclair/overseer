@@ -10,22 +10,10 @@ import {
   VoiceStartupFence,
   writeSessionCursor,
 } from "./control.ts";
+import { MemoryStorage } from "@overseer/test-support";
 
 /** Gemini tests run only with OVERSEER_ENABLE_GEMINI=1, the daemon's own switch. */
 const geminiTest = test.skipIf(!geminiEnabled(process.env));
-
-class MemoryStorage {
-  readonly values = new Map<string, string>();
-  getItem(key: string) {
-    return this.values.get(key) ?? null;
-  }
-  setItem(key: string, value: string) {
-    this.values.set(key, value);
-  }
-  removeItem(key: string) {
-    this.values.delete(key);
-  }
-}
 
 describe("Android control", () => {
   test("builds a fenced Android command without credentials", () => {

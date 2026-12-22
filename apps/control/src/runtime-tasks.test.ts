@@ -14,7 +14,7 @@ import type {
   OperatorToolBinding,
 } from "@overseer/operator-contract";
 import { OperatorUnavailableError } from "@overseer/operator-contract";
-import { type OperatorModelChoice } from "@overseer/protocol";
+import type { OperatorModelChoice } from "@overseer/protocol";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
 import { Ledger } from "./ledger.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
@@ -57,6 +57,8 @@ import {
   GatedCreateManager,
   delegateAnother,
   answerTo,
+  startSession,
+  openAiCall,
 } from "./runtime-fixture.ts";
 
 cleanUpRuntimeDatabases();
@@ -684,15 +686,9 @@ describe("sending work back to the operator", () => {
         }),
       );
       const session = await inbox.type("session");
-      const response = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          sessionId: "voice-1",
-          connectionEpoch: session.connectionEpoch,
-          sessionChannel: "phone_call",
-          sdp: "v=0\r\n",
-        }),
+      const response = await openAiCall(runtime, "POST", {
+        connectionEpoch: session.connectionEpoch,
+        sessionChannel: "phone_call",
       });
       expect(response.ok).toBeTrue();
       // Unauthenticated phone-call sessions fail closed to external_phone / external_public.
@@ -800,22 +796,12 @@ describe("sending work back to the operator", () => {
           runtime.ledger.taskDispatchForCommand(operator.actions[0]!.commandId)?.state ===
           "completed",
       );
-      await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
-        method: "DELETE",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ sessionId: "voice-1", connectionEpoch: session.connectionEpoch }),
-      });
+      await openAiCall(runtime, "DELETE", { connectionEpoch: session.connectionEpoch });
       await runtime.phoneLinePassphrase.setPassphrase("solar copper falcon");
-      const lockedCallRes = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          sessionId: "voice-1",
-          connectionEpoch: session.connectionEpoch,
-          sessionChannel: "phone_call",
-          callerNumber: "+34669910242",
-          sdp: "v=0\r\n",
-        }),
+      const lockedCallRes = await openAiCall(runtime, "POST", {
+        connectionEpoch: session.connectionEpoch,
+        sessionChannel: "phone_call",
+        callerNumber: "+34669910242",
       });
       expect(lockedCallRes.ok).toBeTrue();
       expect(runtime.sessionAuthState("voice-1")).toBe("owner_locked");
@@ -892,15 +878,10 @@ describe("sending work back to the operator", () => {
       );
       const session = await inbox.type("session");
       // A stale/wrong-epoch signaling request carrying sessionChannel must not poison the session.
-      const failed = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          sessionId: "voice-normal",
-          connectionEpoch: session.connectionEpoch + 99,
-          sessionChannel: "phone_call",
-          sdp: "v=0\r\n",
-        }),
+      const failed = await openAiCall(runtime, "POST", {
+        sessionId: "voice-normal",
+        connectionEpoch: session.connectionEpoch + 99,
+        sessionChannel: "phone_call",
       });
       expect(failed.ok).toBeFalse();
       // FakeOpenAiRealtime only accepts the fixed fixture session id, so exercise normal denial
@@ -928,14 +909,8 @@ describe("sending work back to the operator", () => {
           }),
         );
         const standard = await normalInbox.type("session");
-        const response = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            sessionId: "voice-1",
-            connectionEpoch: standard.connectionEpoch,
-            sdp: "v=0\r\n",
-          }),
+        const response = await openAiCall(runtime, "POST", {
+          connectionEpoch: standard.connectionEpoch,
         });
         expect(response.ok).toBeTrue();
         await runtime.handleOpenAiFunctionCall({
@@ -1037,16 +1012,7 @@ describe("sending work back to the operator", () => {
       );
       const session = await inbox.type("session");
       const postCall = (extra: Record<string, unknown> = {}) =>
-        fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            sessionId: "voice-1",
-            connectionEpoch: session.connectionEpoch,
-            sdp: "v=0\r\n",
-            ...extra,
-          }),
-        });
+        openAiCall(runtime, "POST", { connectionEpoch: session.connectionEpoch, ...extra });
       expect((await postCall({ sessionChannel: "phone_call" })).ok).toBeTrue();
       expect(runtime.sessionTrustTier("voice-1")).toBe("external_phone");
       const voiceCall = { voiceSessionId: "voice-1", providerSessionId: "rtc_voice_1" };
@@ -1078,10 +1044,8 @@ describe("sending work back to the operator", () => {
       operatorFinish(operator, "phone-finish");
       const commandId = operator.actions[0]!.commandId;
       await until(() => runtime.ledger.taskDispatchForCommand(commandId)?.state === "completed");
-      const closed = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
-        method: "DELETE",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ sessionId: "voice-1", connectionEpoch: session.connectionEpoch }),
+      const closed = await openAiCall(runtime, "DELETE", {
+        connectionEpoch: session.connectionEpoch,
       });
       expect(closed.ok).toBeTrue();
 
@@ -1177,15 +1141,9 @@ describe("sending work back to the operator", () => {
         }),
       );
       const session = await inbox.type("session");
-      const opened = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          sessionId: "voice-1",
-          connectionEpoch: session.connectionEpoch,
-          sessionChannel: "phone_call",
-          sdp: "v=0\r\n",
-        }),
+      const opened = await openAiCall(runtime, "POST", {
+        connectionEpoch: session.connectionEpoch,
+        sessionChannel: "phone_call",
       });
       expect(opened.ok).toBeTrue();
 
@@ -1210,23 +1168,12 @@ describe("sending work back to the operator", () => {
         }),
       ).toMatchObject({ kind: "denied" });
 
-      const closed = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
-        method: "DELETE",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          sessionId: "voice-1",
-          connectionEpoch: resumedSession.connectionEpoch,
-        }),
+      const closed = await openAiCall(runtime, "DELETE", {
+        connectionEpoch: resumedSession.connectionEpoch,
       });
       expect(closed.ok).toBeTrue();
-      const ordinary = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          sessionId: "voice-1",
-          connectionEpoch: resumedSession.connectionEpoch,
-          sdp: "v=0\r\n",
-        }),
+      const ordinary = await openAiCall(runtime, "POST", {
+        connectionEpoch: resumedSession.connectionEpoch,
       });
       expect(ordinary.ok).toBeTrue();
       await runtime.handleOpenAiFunctionCall({
@@ -1488,15 +1435,7 @@ describe("sending work back to the operator", () => {
         }),
       );
       const session = await inbox.type("session");
-      await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          sessionId: "voice-1",
-          connectionEpoch: session.connectionEpoch,
-          sdp: "v=0\r\n",
-        }),
-      });
+      await openAiCall(runtime, "POST", { connectionEpoch: session.connectionEpoch });
       const voiceCall = { voiceSessionId: "voice-1", providerSessionId: "rtc_voice_1" };
       const delegating = runtime.handleOpenAiFunctionCall({
         ...voiceCall,
@@ -1935,15 +1874,7 @@ describe("sending work back to the operator", () => {
         }),
       );
       const session = await inbox.type("session");
-      await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          sessionId: "voice-1",
-          connectionEpoch: session.connectionEpoch,
-          sdp: "v=0\r\n",
-        }),
-      });
+      await openAiCall(runtime, "POST", { connectionEpoch: session.connectionEpoch });
       await until(() => operator.subscriptions > 1);
       operator.emit(question);
       await Bun.sleep(20);
@@ -3125,15 +3056,7 @@ describe("sending work back to the operator", () => {
         }),
       );
       const session = await inbox.type("session");
-      await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          sessionId: "voice-1",
-          connectionEpoch: session.connectionEpoch,
-          sdp: "v=0\r\n",
-        }),
-      });
+      await openAiCall(runtime, "POST", { connectionEpoch: session.connectionEpoch });
       const voiceCall = { voiceSessionId: "voice-1", providerSessionId: "rtc_voice_1" };
       await runtime.handleOpenAiFunctionCall({
         ...voiceCall,
@@ -3398,16 +3321,7 @@ describe("operator unavailable", () => {
     const operator = new SwitchableOperator();
     const runtime = await createT3OperatorRuntime({ operators: new SwitchableManager(operator) });
     try {
-      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
-      inbox.socket.send(
-        JSON.stringify({
-          type: "start",
-          sessionId: "voice-1",
-          provider: "openai",
-          owner: "desktop",
-        }),
-      );
-      const session = await inbox.type("session");
+      const { inbox, session } = await startSession(runtime);
 
       operator.available = false;
       inbox.socket.send(JSON.stringify(taskCommand("voice-1", session.connectionEpoch, "down")));
@@ -3608,16 +3522,9 @@ describe("operator unavailable", () => {
         const { inbox, session } = await resumeRecovered(runtime.port);
         inbox.socket.send(JSON.stringify(cancelTask(session.connectionEpoch)));
         await until(() => ledger.taskDispatchForCommand("recovered")?.state === "cancelled");
-        const second = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
-        second.socket.send(
-          JSON.stringify({
-            type: "start",
-            sessionId: "voice-2",
-            provider: "openai",
-            owner: "desktop",
-          }),
-        );
-        const secondSession = await second.type("session");
+        const { inbox: second, session: secondSession } = await startSession(runtime, {
+          sessionId: "voice-2",
+        });
         second.socket.send(
           JSON.stringify({
             ...taskCommand("voice-2", secondSession.connectionEpoch, "next"),
@@ -3864,13 +3771,13 @@ async function sendingTask({
 }: { recoveryRetryMs?: number; withAttachment?: boolean } = {}) {
   const operator = new HeldSendOperator();
   const runtime = await createT3OperatorRuntime({ operators: managerFor(operator), ...options });
-  const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`, {
-    "x-client-id": "slot-test",
-  });
-  inbox.socket.send(
-    JSON.stringify({ type: "start", sessionId: "voice-1", provider: "openai", owner: "desktop" }),
+  const { inbox, session } = await startSession(
+    runtime,
+    {},
+    {
+      "x-client-id": "slot-test",
+    },
   );
-  const session = await inbox.type("session");
   const command = taskCommand("voice-1", session.connectionEpoch, "c1");
   const attachment = withAttachment
     ? await runtime.attachments.upload({
@@ -3944,20 +3851,10 @@ describe("operator thread created on first use", () => {
     });
     const bootstrap = { sessionId: "voice-1", provider: "openai", owner: "desktop" };
     try {
-      const first = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
-      first.socket.send(JSON.stringify({ ...bootstrap, type: "start" }));
-      const session = await first.type("session");
+      const { inbox: first, session } = await startSession(runtime, { ...bootstrap });
       expect(session).toMatchObject({ threadGeneration: 1, contextEpoch: 1 });
 
-      const call = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          sessionId: "voice-1",
-          connectionEpoch: session.connectionEpoch,
-          sdp: "v=0\r\n",
-        }),
-      });
+      const call = await openAiCall(runtime, "POST", { connectionEpoch: session.connectionEpoch });
       expect(call.status).toBe(200);
       expect(openAiRealtime.created[0]!.contextSnapshot).toMatchObject({
         voiceSessionId: "voice-1",
@@ -3988,9 +3885,7 @@ describe("operator thread created on first use", () => {
     const runtime = await createT3OperatorRuntime({ operators: manager });
     const bootstrap = { sessionId: "voice-1", provider: "openai", owner: "desktop" };
     try {
-      const first = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
-      first.socket.send(JSON.stringify({ ...bootstrap, type: "start" }));
-      const session = await first.type("session");
+      const { inbox: first, session } = await startSession(runtime, { ...bootstrap });
       first.socket.send(JSON.stringify(taskCommand("voice-1", session.connectionEpoch, "bind")));
       await until(() => operator.actions.length === 1);
       first.socket.close();
@@ -4015,17 +3910,7 @@ describe("operator thread created on first use", () => {
     const binds = spyOn(manager, "bind");
     const runtime = await createT3OperatorRuntime({ operators: manager, ledger });
     try {
-      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
-      inbox.socket.send(
-        JSON.stringify({
-          type: "resume",
-          sessionId: "voice-1",
-          provider: "openai",
-          owner: "desktop",
-          afterSequence: 0,
-        }),
-      );
-      const session = await inbox.type("session");
+      const { inbox, session } = await startSession(runtime, { type: "resume", afterSequence: 0 });
       for (;;) {
         const message = await inbox.type("event");
         if (!message.replay && message.event.type === "SessionReady") break;
@@ -4047,16 +3932,7 @@ describe("operator thread created on first use", () => {
     const manager = new SwitchableManager(operator);
     const runtime = await createT3OperatorRuntime({ operators: manager });
     try {
-      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
-      inbox.socket.send(
-        JSON.stringify({
-          type: "start",
-          sessionId: "voice-1",
-          provider: "openai",
-          owner: "desktop",
-        }),
-      );
-      const session = await inbox.type("session");
+      const { inbox, session } = await startSession(runtime);
       // New sessions would now get other settings; this one keeps what it recorded at start.
       const defaults = runtime.ledger.defaultSettings();
       runtime.ledger.updateDefaultSettings(defaults.revision, {
@@ -4109,16 +3985,7 @@ describe("operator thread created on first use", () => {
     const manager = new SwitchableManager(operator);
     const runtime = await createT3OperatorRuntime({ operators: manager });
     try {
-      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
-      inbox.socket.send(
-        JSON.stringify({
-          type: "start",
-          sessionId: "voice-1",
-          provider: "openai",
-          owner: "desktop",
-        }),
-      );
-      const session = await inbox.type("session");
+      const { inbox, session } = await startSession(runtime);
       await inbox.type("event");
       inbox.socket.send(JSON.stringify(resetCommand("voice-1", session.connectionEpoch)));
       expect((await inbox.type("command")).outcome).toEqual({
@@ -4216,16 +4083,7 @@ describe("operator thread created on first use", () => {
       onError: (error) => errors.push(error),
     });
     try {
-      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
-      inbox.socket.send(
-        JSON.stringify({
-          type: "start",
-          sessionId: "voice-1",
-          provider: "openai",
-          owner: "desktop",
-        }),
-      );
-      const session = await inbox.type("session");
+      const { inbox, session } = await startSession(runtime);
       await inbox.type("event");
       const model = changeModel(runtime.port);
       await until(() => manager.creating === 1);
@@ -4281,16 +4139,7 @@ describe("operator thread created on first use", () => {
     const manager = new GatedCreateManager(operator);
     const runtime = await createT3OperatorRuntime({ operators: manager });
     try {
-      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
-      inbox.socket.send(
-        JSON.stringify({
-          type: "start",
-          sessionId: "voice-1",
-          provider: "openai",
-          owner: "desktop",
-        }),
-      );
-      const session = await inbox.type("session");
+      const { inbox, session } = await startSession(runtime);
       // New sessions would now get another model; this one keeps what it recorded at start.
       const defaults = runtime.ledger.defaultSettings();
       runtime.ledger.updateDefaultSettings(defaults.revision, {
@@ -4359,16 +4208,7 @@ describe("operator thread created on first use", () => {
     const ledger = t3Ledger(":memory:");
     const runtime = await createT3OperatorRuntime({ operators: manager, ledger });
     try {
-      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
-      inbox.socket.send(
-        JSON.stringify({
-          type: "start",
-          sessionId: "voice-1",
-          provider: "openai",
-          owner: "desktop",
-        }),
-      );
-      const session = await inbox.type("session");
+      const { inbox, session } = await startSession(runtime);
       inbox.socket.send(JSON.stringify(taskCommand("voice-1", session.connectionEpoch, "c1")));
       await until(() => manager.creating === 1);
       inbox.socket.close();
@@ -4413,16 +4253,7 @@ describe("operator thread created on first use", () => {
     manager.gate = Promise.withResolvers<void>();
     const runtime = await createT3OperatorRuntime({ operators: manager });
     try {
-      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
-      inbox.socket.send(
-        JSON.stringify({
-          type: "start",
-          sessionId: "voice-1",
-          provider: "openai",
-          owner: "desktop",
-        }),
-      );
-      const session = await inbox.type("session");
+      const { inbox, session } = await startSession(runtime);
       inbox.socket.send(JSON.stringify(taskCommand("voice-1", session.connectionEpoch, "c1")));
       await until(() => manager.creating === 1);
       inbox.socket.send(JSON.stringify(cancelTask(session.connectionEpoch)));
@@ -4635,16 +4466,7 @@ describe("operator thread created on first use", () => {
     const operator = new DeferredAbortOperator();
     const runtime = await createT3OperatorRuntime({ operators: managerFor(operator) });
     try {
-      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
-      inbox.socket.send(
-        JSON.stringify({
-          type: "start",
-          sessionId: "voice-1",
-          provider: "openai",
-          owner: "desktop",
-        }),
-      );
-      const session = await inbox.type("session");
+      const { inbox, session } = await startSession(runtime);
       inbox.socket.send(JSON.stringify(taskCommand("voice-1", session.connectionEpoch, "c1")));
       await until(() => runtime.ledger.taskDispatchForCommand("c1")?.state === "active");
       inbox.socket.send(JSON.stringify(cancelTask(session.connectionEpoch)));
@@ -4836,16 +4658,7 @@ describe("operator thread created on first use", () => {
     const ledger = t3Ledger(":memory:");
     const runtime = await createT3OperatorRuntime({ operators: managerFor(operator), ledger });
     try {
-      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
-      inbox.socket.send(
-        JSON.stringify({
-          type: "start",
-          sessionId: "voice-1",
-          provider: "openai",
-          owner: "desktop",
-        }),
-      );
-      const session = await inbox.type("session");
+      const { inbox, session } = await startSession(runtime);
       inbox.socket.send(JSON.stringify(taskCommand("voice-1", session.connectionEpoch, "c1")));
       await until(() => operator.subscribing === 1);
       inbox.socket.close();
@@ -4903,20 +4716,8 @@ async function offlineVoiceCall(
     recoveryRetryMs: 10,
     ...runtimeOptions,
   });
-  const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
-  inbox.socket.send(
-    JSON.stringify({ type: "start", sessionId: "voice-1", provider: "openai", owner: "desktop" }),
-  );
-  const session = await inbox.type("session");
-  await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      sessionId: "voice-1",
-      connectionEpoch: session.connectionEpoch,
-      sdp: "v=0\r\n",
-    }),
-  });
+  const { inbox, session } = await startSession(runtime);
+  await openAiCall(runtime, "POST", { connectionEpoch: session.connectionEpoch });
   operator.available = false;
   const call = (
     providerCallId: string,

@@ -9,7 +9,7 @@ import type {
   OperatorDispatchContext,
   OperatorToolBinding,
 } from "@overseer/operator-contract";
-import { type OperatorAvailability } from "@overseer/operator-contract";
+import type { OperatorAvailability } from "@overseer/operator-contract";
 import { Ledger } from "./ledger.ts";
 import { createTandemPicker, type TandemPicker } from "@overseer/provider-openai";
 import { createOperatorRuntime } from "./runtime.ts";
@@ -70,6 +70,8 @@ import {
   Inbox,
   FakeOpenAiRealtime,
   taskCommand,
+  startSession,
+  openAiCall,
 } from "./runtime-fixture.ts";
 
 cleanUpRuntimeDatabases();
@@ -267,21 +269,8 @@ async function quietPrepCall(
       backgroundChecksEnabled: options.backgroundChecksEnabled,
     }),
   });
-  const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
-  inbox.socket.send(
-    JSON.stringify({ type: "start", sessionId: "voice-1", provider: "openai", owner: "desktop" }),
-  );
-  const session = await inbox.type("session");
-  const renewCall = () =>
-    fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        sessionId: "voice-1",
-        connectionEpoch: session.connectionEpoch,
-        sdp: "v=0\r\n",
-      }),
-    });
+  const { inbox, session } = await startSession(runtime);
+  const renewCall = () => openAiCall(runtime, "POST", { connectionEpoch: session.connectionEpoch });
   await renewCall();
   let id = 0;
   const prepare = (instruction = CONVERSATION, providerCallId = `prep-${++id}`) =>
@@ -1836,15 +1825,9 @@ describe("end_voice_call across voice surfaces", () => {
         }),
       );
       const session = await inbox.type("session");
-      const startRes = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          sessionId: "voice-1",
-          connectionEpoch: session.connectionEpoch,
-          voiceCallId: callId,
-          sdp: "v=0\r\n",
-        }),
+      const startRes = await openAiCall(runtime, "POST", {
+        connectionEpoch: session.connectionEpoch,
+        voiceCallId: callId,
       });
       expect(startRes.ok).toBeTrue();
 
@@ -1879,25 +1862,15 @@ describe("end_voice_call across voice surfaces", () => {
       expect(
         gateway.isCallActive({ voiceSessionId: "voice-1", providerSessionId: "rtc_voice_1" }),
       ).toBe(false);
-      const cleanupRes = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
-        method: "DELETE",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          sessionId: "voice-1",
-          connectionEpoch: session.connectionEpoch,
-          voiceCallId: callId,
-        }),
+      const cleanupRes = await openAiCall(runtime, "DELETE", {
+        connectionEpoch: session.connectionEpoch,
+        voiceCallId: callId,
       });
       expect(cleanupRes.ok).toBeTrue();
-      const recoveryRes = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
-        method: "DELETE",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          sessionId: "voice-1",
-          connectionEpoch: session.connectionEpoch,
-          voiceCallId: callId,
-          reason: "media-recovery",
-        }),
+      const recoveryRes = await openAiCall(runtime, "DELETE", {
+        connectionEpoch: session.connectionEpoch,
+        voiceCallId: callId,
+        reason: "media-recovery",
       });
       expect(recoveryRes.ok).toBeFalse();
     } finally {
@@ -2060,15 +2033,9 @@ describe("end_voice_call across voice surfaces", () => {
         }),
       );
       const session = await inbox.type("session");
-      const startRes = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          sessionId: "voice-1",
-          connectionEpoch: session.connectionEpoch,
-          voiceCallId: callId,
-          sdp: "v=0\r\n",
-        }),
+      const startRes = await openAiCall(runtime, "POST", {
+        connectionEpoch: session.connectionEpoch,
+        voiceCallId: callId,
       });
       expect(startRes.ok).toBeTrue();
 
@@ -2089,15 +2056,10 @@ describe("end_voice_call across voice surfaces", () => {
         ),
       ).toMatchObject({ ok: true, ending: true });
 
-      const recoveryRes = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
-        method: "DELETE",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          sessionId: "voice-1",
-          connectionEpoch: session.connectionEpoch,
-          voiceCallId: callId,
-          reason: "media-recovery",
-        }),
+      const recoveryRes = await openAiCall(runtime, "DELETE", {
+        connectionEpoch: session.connectionEpoch,
+        voiceCallId: callId,
+        reason: "media-recovery",
       });
       expect(recoveryRes.ok).toBeFalse();
       const endedMsg = await inbox.type("voice_call_ended");

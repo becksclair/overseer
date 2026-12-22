@@ -5,9 +5,11 @@
  * including refused ones. Exported as `@overseer/brain-operator/testing/completions` for tests only;
  * the daemon never imports it.
  */
+
 import { chmod, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { freshTestDirectory } from "./test-directory.ts";
+import { messageText as text } from "./message-text.ts";
 
 type Message = { role?: string; content?: unknown };
 type Tool = { function: { name: string; description: string } };
@@ -223,13 +225,4 @@ export async function fixtureOllamaCredentials(key = "fixture-ollama-key"): Prom
   });
   await chmod(path, 0o600);
   return path;
-}
-
-function text(message: Message | undefined): string {
-  const content = message?.content;
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  return content
-    .map((part: { text?: unknown }) => (typeof part.text === "string" ? part.text : ""))
-    .join("");
 }
