@@ -9,6 +9,7 @@ import {
 } from "./analysis-voice.ts";
 import { LIVE_INTERRUPT_INSTRUCTION, liveInterruptInstruction } from "./client.ts";
 import { until } from "@overseer/test-support";
+import { budget } from "./gateway-fixture.ts";
 
 test.each(["en", "es-ES"] as const)(
   "%s greetings and conversation cues leave pitch open",
@@ -23,14 +24,6 @@ test.each(["en", "es-ES"] as const)(
 );
 
 const SDP = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n";
-const budget = (maxItems: number, maxUtf8Bytes: number, includedItems: number, bytes: number) => ({
-  maxItems,
-  maxUtf8Bytes,
-  includedItems,
-  includedUtf8Bytes: bytes,
-  truncatedItems: 0,
-});
-
 type GatewayOptions = {
   activeTask?: string;
   onAnalysisQuestion?: (question: { text: string }) => Promise<string | undefined>;

@@ -9,6 +9,7 @@ import {
   type TurnIntent,
 } from "./index.ts";
 import type { TurnIntentRequest } from "./intent.ts";
+import { FakeSocket } from "./gateway-fixture.ts";
 
 /**
  * The turn judge's verdicts for the utterances these scenes speak. Entering is judged on
@@ -60,26 +61,6 @@ test("Live Retry-After blocks even a fresh media offer before the cooldown ends"
   expect(posts).toBe(1);
   gateway.closeAll();
 });
-
-class FakeSocket {
-  readonly sent: Array<Record<string, unknown>> = [];
-  onmessage: ((event: { data: string }) => void) | null = null;
-  onopen: (() => void) | null = null;
-  onerror: (() => void) | null = null;
-  onclose: (() => void) | null = null;
-  readyState = 1;
-
-  send(raw: string): void {
-    this.sent.push(JSON.parse(raw) as Record<string, unknown>);
-  }
-  close(): void {
-    this.readyState = 3;
-    this.onclose?.();
-  }
-  emit(event: Record<string, unknown>): void {
-    this.onmessage?.({ data: JSON.stringify(event) });
-  }
-}
 
 async function setupAnalysisCall(
   options: {

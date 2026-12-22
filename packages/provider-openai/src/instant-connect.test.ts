@@ -15,6 +15,7 @@ import {
   sanitizeInstantConnectDetail,
   verifyInstantConnectStartedBinding,
 } from "./instant-connect.ts";
+import { SAMPLE_ANSWER_SDP } from "./gateway-fixture.ts";
 
 const SAMPLE_OFFER_SDP = [
   "v=0",
@@ -26,15 +27,6 @@ const SAMPLE_OFFER_SDP = [
   "a=ice-pwd:supersecreticepassword123456",
   "a=fingerprint:sha-256 AA:BB:CC:DD",
   "a=candidate:1 1 UDP 2122252543 192.168.1.10 50000 typ host",
-].join("\r\n");
-
-const SAMPLE_ANSWER_SDP = [
-  "v=0",
-  "o=- 67890 2 IN IP4 10.0.0.1",
-  "s=-",
-  "t=0 0",
-  "m=audio 9 UDP/TLS/RTP/SAVPF 111",
-  "a=ice-pwd:servericepassword987654",
 ].join("\r\n");
 
 const REPLACEMENT_ANSWER_SDP = [

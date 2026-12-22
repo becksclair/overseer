@@ -1,10 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type {
-  SessionCatalogItem,
-  SessionCatalogPage,
-  SessionCatalogStatus,
-  SessionDeletionStatus,
-} from "@overseer/protocol";
+import type { SessionCatalogItem, SessionCatalogPage } from "@overseer/protocol";
 import {
   appendSessionCatalogPage,
   beginSessionCatalogLoadMore,
@@ -23,62 +18,12 @@ import {
   selectedSessionRecord,
   setSelectedSessionRecord,
 } from "./session-catalog.ts";
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (reason: unknown) => void;
-  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
-    resolve = resolvePromise;
-    reject = rejectPromise;
-  });
-  return { promise, resolve, reject };
-}
-
-const item = (
-  sessionId: string,
-  overrides: Partial<SessionCatalogItem> = {},
-): SessionCatalogItem => ({
-  sessionId,
-  provider: "openai",
-  createdAt: "2026-07-29T00:00:00.000Z",
-  updatedAt: "2026-07-29T00:01:00.000Z",
-  lastSequence: 4,
-  threadGeneration: 1,
-  contextEpoch: 1,
-  contextStartSequence: 0,
-  hasOutstandingWork: false,
-  persona: { id: "base", revision: 1, displayName: "Base" },
-  ...overrides,
-});
-
-const page = (
-  sessions: SessionCatalogItem[],
-  nextCursor: string | null = null,
-  hasMore = nextCursor !== null,
-): SessionCatalogPage => ({ sessions, nextCursor, hasMore });
-
-const status = (overrides: Partial<SessionCatalogStatus> = {}): SessionCatalogStatus => ({
-  hasSessions: true,
-  hasOutstandingWork: false,
-  hasNonFinalizedDeletions: false,
-  deleteAllEligible: true,
-  deleteAllBlockers: [],
-  ...overrides,
-});
-
-const globalDeletion = (state: SessionDeletionStatus["state"]): SessionDeletionStatus => ({
-  deletionOperationId: "delete-all-1",
-  scope: { kind: "all" },
-  state,
-  sessionCount: 1,
-  targetCount: 1,
-  counts: {
-    pending: state === "pending" ? 1 : 0,
-    "verified-absent": 0,
-    failed: 0,
-    indeterminate: 0,
-  },
-});
+import {
+  catalogItem as item,
+  catalogPage as page,
+  catalogStatus as status,
+  globalDeletion,
+} from "@overseer/test-support";
 
 describe("Android session catalog state", () => {
   test("appends in server order and replaces duplicate IDs without reordering", () => {
@@ -155,10 +100,10 @@ describe("Android session catalog state", () => {
   test("discards an older refresh when a newer refresh completes first", async () => {
     let fence = createSessionCatalogRequestFence();
     let visible: SessionCatalogItem[] = [];
-    const olderPage = deferred<SessionCatalogPage>();
+    const olderPage = Promise.withResolvers<SessionCatalogPage>();
     const older = beginSessionCatalogRefresh(fence);
     fence = older.fence;
-    const newerPage = deferred<SessionCatalogPage>();
+    const newerPage = Promise.withResolvers<SessionCatalogPage>();
     const newer = beginSessionCatalogRefresh(fence);
     fence = newer.fence;
 
@@ -177,7 +122,7 @@ describe("Android session catalog state", () => {
     const initial = beginSessionCatalogRefresh(fence);
     fence = initial.fence;
     let visible = resetSessionCatalog(page([item("initial")], "cursor-old"));
-    const oldPage = deferred<SessionCatalogPage>();
+    const oldPage = Promise.withResolvers<SessionCatalogPage>();
     const loadMore = beginSessionCatalogLoadMore(fence);
     fence = loadMore.fence;
     const refreshed = beginSessionCatalogRefresh(fence);
@@ -202,7 +147,7 @@ describe("Android session catalog state", () => {
     const initial = beginSessionCatalogRefresh(fence);
     fence = initial.fence;
     let visible = resetSessionCatalog(page([item("initial")], "cursor-old"));
-    const oldPage = deferred<SessionCatalogPage>();
+    const oldPage = Promise.withResolvers<SessionCatalogPage>();
     const loadMore = beginSessionCatalogLoadMore(fence);
     fence = loadMore.fence;
     visible = { ...visible, loadingMore: true };
@@ -212,7 +157,7 @@ describe("Android session catalog state", () => {
     visible = clearSessionCatalogLoadMore(visible);
     expect(visible.loadingMore).toBeFalse();
 
-    const refreshFailure = deferred<SessionCatalogPage>();
+    const refreshFailure = Promise.withResolvers<SessionCatalogPage>();
     refreshFailure.reject(new Error("refresh failed"));
     await expect(refreshFailure.promise).rejects.toThrow("refresh failed");
 
@@ -232,7 +177,7 @@ describe("Android session catalog state", () => {
     let fence = createSessionCatalogRequestFence();
     const refresh = beginSessionCatalogRefresh(fence);
     fence = refresh.fence;
-    const lookupSuccess = deferred<SessionCatalogItem>();
+    const lookupSuccess = Promise.withResolvers<SessionCatalogItem>();
     const successLookup = beginSessionCatalogLookup(fence);
     fence = successLookup.fence;
     const selectedBeforeSuccess = "old";
@@ -245,7 +190,7 @@ describe("Android session catalog state", () => {
         ? success
         : undefined;
 
-    const lookup404 = deferred<unknown>();
+    const lookup404 = Promise.withResolvers<unknown>();
     const notFoundLookup = beginSessionCatalogLookup(fence);
     fence = notFoundLookup.fence;
     const selectedBefore404 = selected;

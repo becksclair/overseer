@@ -6,26 +6,7 @@ import {
   type LiveTurn,
   type VisualQuestion,
 } from "./index.ts";
-
-class FakeSocket {
-  readonly sent: Array<Record<string, unknown>> = [];
-  onmessage: ((event: { data: string }) => void) | null = null;
-  onopen: (() => void) | null = null;
-  onerror: (() => void) | null = null;
-  onclose: (() => void) | null = null;
-  readyState = 1;
-
-  send(raw: string): void {
-    this.sent.push(JSON.parse(raw) as Record<string, unknown>);
-  }
-  close(): void {
-    this.readyState = 3;
-    this.onclose?.();
-  }
-  emit(event: Record<string, unknown>): void {
-    this.onmessage?.({ data: JSON.stringify(event) });
-  }
-}
+import { FakeSocket } from "./gateway-fixture.ts";
 
 async function setupCall(
   options: {

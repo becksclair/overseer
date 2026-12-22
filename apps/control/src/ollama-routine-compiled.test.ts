@@ -11,18 +11,8 @@ import {
 import { Ledger } from "./ledger.ts";
 import { OLLAMA_ROUTINE_SYSTEM_PROMPT } from "./ollama-routine-executor.ts";
 import { routineThreadId } from "./routine-transcripts.ts";
+import { COMPILE_FLAGS } from "@overseer/brain-operator/testing/compile";
 
-// The flags scripts/build-mac-app.ts compiles overseerd with.
-const COMPILE_FLAGS = [
-  "--no-env-file",
-  "build",
-  "--compile",
-  "--aot",
-  "--aot-allow-code-from-disk",
-  "--env=disable",
-  "--no-compile-autoload-dotenv",
-  "--no-compile-autoload-bunfig",
-];
 const NOW = Date.UTC(2026, 11, 10, 8);
 /** A disposable, synthetic owner-authored prompt. */
 const PROMPT = "List three generic stretching exercises for a desk break.";

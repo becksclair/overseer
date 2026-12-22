@@ -8,7 +8,8 @@
     "./testing": "./src/testing/codex-sse-fixture.ts",
     "./testing/completions": "./src/testing/completions-fixture.ts",
     "./testing/anthropic": "./src/testing/anthropic-fixture.ts",
-    "./testing/credential-reads": "./src/testing/credential-reads.ts"
+    "./testing/credential-reads": "./src/testing/credential-reads.ts",
+    "./testing/compile": "./src/testing/compile.ts"
   },
   "scripts": {
     "build": "tsc -b",

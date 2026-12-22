@@ -1,38 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { createAnalysisModeController, type AnalysisModeElements } from "./analysis-mode-ui.ts";
-
-type Listener = (event?: unknown) => void;
-
-class MockElement {
-  hidden = false;
-  disabled = false;
-  title = "";
-  textContent = "";
-  dataset: Record<string, string | undefined> = {};
-  attributes = new Map<string, string>();
-  listeners = new Map<string, Set<Listener>>();
-
-  setAttribute(name: string, value: string) {
-    this.attributes.set(name, value);
-  }
-  getAttribute(name: string) {
-    return this.attributes.get(name) ?? null;
-  }
-  removeAttribute(name: string) {
-    this.attributes.delete(name);
-  }
-  addEventListener(type: string, listener: Listener) {
-    const existing = this.listeners.get(type) ?? new Set<Listener>();
-    existing.add(listener);
-    this.listeners.set(type, existing);
-  }
-  removeEventListener(type: string, listener: Listener) {
-    this.listeners.get(type)?.delete(listener);
-  }
-  dispatch(type: string, event?: unknown) {
-    for (const listener of this.listeners.get(type) ?? []) listener(event);
-  }
-}
+import { FakeElement as MockElement } from "@overseer/test-support";
 
 describe("createAnalysisModeController inspect toggle integration", () => {
   test("manages inspectButton disabled/aria-expanded state and routes clicks only while active", () => {

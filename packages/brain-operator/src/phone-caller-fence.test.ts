@@ -2,7 +2,6 @@ import { afterEach, describe, expect, test } from "bun:test";
 import {
   operatorModelSelectionSchema,
   type OperatorContract,
-  type OperatorEvent,
   type OperatorToolBinding,
 } from "@overseer/operator-contract";
 import {
@@ -15,10 +14,9 @@ import {
   type BrainTranscripts,
 } from "./index.ts";
 import { fixtureCredentials, startCodexSseFixture } from "./testing/codex-sse-fixture.ts";
+import { untilTerminal } from "./testing/operator-fixture.ts";
 
 const MODEL = { instanceId: BRAIN_PROVIDER, model: "gpt-6.1-terra", options: [] };
-const TERMINAL = new Set(["completed", "failed", "cancelled"]);
-
 type Fixture = ReturnType<typeof startCodexSseFixture>;
 
 function memoryTranscripts() {
@@ -58,22 +56,6 @@ async function setup(options: { fixture?: Fixture } & Partial<BrainOperatorOptio
     () => fixture.stop(),
   );
   return { fixture, manager };
-}
-
-async function untilTerminal(iterator: AsyncIterator<OperatorEvent>, timeoutMs = 5_000) {
-  const events: OperatorEvent[] = [];
-  const deadline = AbortSignal.timeout(timeoutMs);
-  while (true) {
-    const next = await Promise.race([
-      iterator.next(),
-      new Promise<never>((_, reject) =>
-        deadline.addEventListener("abort", () => reject(new Error("no terminal event"))),
-      ),
-    ]);
-    if (next.done) return events;
-    events.push(next.value);
-    if (TERMINAL.has(next.value.kind)) return events;
-  }
 }
 
 async function subscribe(operator: OperatorContract, options?: { resume?: boolean }) {

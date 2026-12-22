@@ -18,18 +18,8 @@ import {
   fixtureAnthropicCredentials,
   startAnthropicFixture,
 } from "./testing/anthropic-fixture.ts";
+import { COMPILE_FLAGS } from "./testing/compile.ts";
 
-// The flags scripts/build-mac-app.ts compiles overseerd with.
-const COMPILE_FLAGS = [
-  "--no-env-file",
-  "build",
-  "--compile",
-  "--aot",
-  "--aot-allow-code-from-disk",
-  "--env=disable",
-  "--no-compile-autoload-dotenv",
-  "--no-compile-autoload-bunfig",
-];
 const EXIT_DEADLINE_MS = 3_000;
 
 const work = await mkdtemp(join(tmpdir(), "brain-compiled-"));

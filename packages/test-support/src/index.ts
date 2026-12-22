@@ -3,6 +3,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+export * from "./browser.ts";
+export * from "./phone-line.ts";
+export * from "./session-catalog.ts";
+
 type WaitOptions = { timeoutMs?: number; intervalMs?: number };
 type Pending = undefined | null | false;
 

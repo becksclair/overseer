@@ -6,49 +6,12 @@ import type {
   PhoneInboxItem,
   PhoneInboxSnapshot,
 } from "@overseer/protocol";
-import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { PhoneInboxDrawerProps } from "./phone-inbox.tsx";
+import { settle, recordRoots } from "./component-fixture.ts";
 
-type RecordedRoot = {
-  nodes: React.ReactElement[];
-  unmounted: boolean;
-  render(node: React.ReactElement): void;
-  unmount(): void;
-};
-
-let recordedRoots: RecordedRoot[] = [];
-
-const lastRoot = () => {
-  const root = recordedRoots.at(-1);
-  if (!root) throw new Error("mountPhoneInbox did not create a root");
-  return root;
-};
-
-type DrawerElement = React.ReactElement<PhoneInboxDrawerProps>;
-
-const lastDrawerProps = (): PhoneInboxDrawerProps => {
-  const element = lastRoot().nodes.at(-1) as DrawerElement | undefined;
-  if (!element) throw new Error("the mounted phone inbox never rendered");
-  return element.props;
-};
-
-mock.module("react-dom/client", () => ({
-  createRoot() {
-    const root: RecordedRoot = {
-      nodes: [],
-      unmounted: false,
-      render(node) {
-        root.nodes.push(node);
-      },
-      unmount() {
-        root.unmounted = true;
-      },
-    };
-    recordedRoots.push(root);
-    return root;
-  },
-}));
+const roots = recordRoots();
+const lastDrawerProps = () => roots.lastElement().props as PhoneInboxDrawerProps;
 
 // Imported after the mock is registered so mountPhoneInbox picks up the fake root.
 const { PhoneInboxDrawer, mountPhoneInbox } = await import("./phone-inbox.tsx");
@@ -114,18 +77,6 @@ const accepted = async (): Promise<PhoneDecisionReplyResponse> => ({
   ok: true,
   status: "accepted",
 });
-
-const flushTicks = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (reason: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
 
 function createMountHarness(initial: PhoneInboxSnapshot = makeSnapshot()) {
   let snapshot = initial;
@@ -323,14 +274,14 @@ describe("mountPhoneInbox controller", () => {
       hasAttachments: () => attached,
     });
     controller.close();
-    await flushTicks();
+    await settle();
     expect(lastDrawerProps().snapshot?.items).toEqual([item]);
     expect(lastDrawerProps().chatOpen).toBe(false);
     expect(lastDrawerProps().onDraftReply!(item)).toBeTruthy();
     lastDrawerProps().onOpenChat!();
     await controller.refresh();
     lastDrawerProps().onToggle(item.itemId);
-    await flushTicks();
+    await settle();
     expect(lastDrawerProps().focusedItemId).toBe(item.itemId);
     expect(lastDrawerProps().focusedCardId).toBeNull();
     expect(lastDrawerProps().historyOpen).toBe(false);
@@ -367,10 +318,10 @@ describe("mountPhoneInbox controller", () => {
   });
 
   test("loads a snapshot on mount and opens focused pending decisions", async () => {
-    recordedRoots = [];
+    roots.reset();
     const harness = createMountHarness();
     const controller = mountPhoneInbox({} as HTMLElement, harness.api);
-    await flushTicks();
+    await settle();
     expect(harness.getSnapshot).toHaveBeenCalledTimes(1);
     expect(lastDrawerProps().snapshot).toEqual(makeSnapshot());
     expect(lastDrawerProps().open).toBe(false);
@@ -379,7 +330,7 @@ describe("mountPhoneInbox controller", () => {
     controller.open();
     expect(lastDrawerProps().open).toBe(true);
     expect(lastDrawerProps().focusedCardId).toBe("card-1");
-    await flushTicks();
+    await settle();
     expect(harness.getSnapshot).toHaveBeenCalledTimes(2);
 
     controller.open({ cardId: "card-1" });
@@ -396,10 +347,10 @@ describe("mountPhoneInbox controller", () => {
   });
 
   test("keeps the last good snapshot on refresh failure and recovers on retry", async () => {
-    recordedRoots = [];
+    roots.reset();
     const harness = createMountHarness();
     const controller = mountPhoneInbox({} as HTMLElement, harness.api);
-    await flushTicks();
+    await settle();
     harness.failNextGet();
     await controller.refresh();
     expect(lastDrawerProps().snapshot).toEqual(makeSnapshot());
@@ -414,25 +365,25 @@ describe("mountPhoneInbox controller", () => {
   });
 
   test("ignores out-of-order refresh responses and closed/reopened races", async () => {
-    recordedRoots = [];
-    const requests: Array<ReturnType<typeof deferred<PhoneInboxSnapshot>>> = [];
+    roots.reset();
+    const requests: Array<ReturnType<typeof Promise.withResolvers<PhoneInboxSnapshot>>> = [];
     const harness = createMountHarness();
     harness.getSnapshot.mockImplementation(() => {
-      const next = deferred<PhoneInboxSnapshot>();
+      const next = Promise.withResolvers<PhoneInboxSnapshot>();
       requests.push(next);
       return next.promise;
     });
     const controller = mountPhoneInbox({} as HTMLElement, harness.api);
-    await flushTicks();
+    await settle();
 
     controller.open();
-    await flushTicks();
+    await settle();
     controller.close();
     expect(lastDrawerProps().open).toBe(false);
     expect(lastDrawerProps().loading).toBe(false);
 
     controller.open({ cardId: "card-1" });
-    await flushTicks();
+    await settle();
     expect(requests).toHaveLength(3);
     const newer = makeSnapshot({
       updatedAt: "2026-12-19T10:05:00.000Z",
@@ -443,27 +394,27 @@ describe("mountPhoneInbox controller", () => {
       pendingDecisions: [{ ...fixtureCard, revision: 1, singleUseNonce: "nonce-rev-1" }],
     });
     requests[2]!.resolve(newer);
-    await flushTicks();
+    await settle();
     expect(lastDrawerProps().snapshot?.pendingDecisions[0]?.revision).toBe(3);
     expect(lastDrawerProps().snapshot?.pendingDecisions[0]?.singleUseNonce).toBe("nonce-rev-3");
 
     requests[1]!.resolve(older);
-    await flushTicks();
+    await settle();
     expect(lastDrawerProps().snapshot?.pendingDecisions[0]?.revision).toBe(3);
     expect(lastDrawerProps().snapshot?.pendingDecisions[0]?.singleUseNonce).toBe("nonce-rev-3");
 
     requests[0]!.resolve(older);
-    await flushTicks();
+    await settle();
     expect(lastDrawerProps().snapshot?.pendingDecisions[0]?.revision).toBe(3);
     expect(lastDrawerProps().snapshot?.pendingDecisions[0]?.singleUseNonce).toBe("nonce-rev-3");
     controller.dispose();
   });
 
   test("forwards replies with exact request and refreshes after accepted or terminal responses", async () => {
-    recordedRoots = [];
+    roots.reset();
     const harness = createMountHarness();
     const controller = mountPhoneInbox({} as HTMLElement, harness.api);
-    await flushTicks();
+    await settle();
     const request: PhoneDecisionReplyRequest = {
       cardId: "card-1",
       revision: 2,
@@ -489,10 +440,10 @@ describe("mountPhoneInbox controller", () => {
   });
 
   test("propagates failures and refreshes only after successful review/remove", async () => {
-    recordedRoots = [];
+    roots.reset();
     const harness = createMountHarness();
     const controller = mountPhoneInbox({} as HTMLElement, harness.api);
-    await flushTicks();
+    await settle();
 
     await lastDrawerProps().onReview(makeItem());
     expect(harness.review).toHaveBeenCalledWith("item-1");
@@ -525,21 +476,21 @@ describe("mountPhoneInbox controller", () => {
   });
 
   test("supports trigger/history toggles and disposes without later updates", async () => {
-    recordedRoots = [];
+    roots.reset();
     const harness = createMountHarness();
     const controller = mountPhoneInbox({} as HTMLElement, harness.api);
-    await flushTicks();
-    const root = lastRoot();
+    await settle();
+    const root = roots.last();
 
     lastDrawerProps().onToggle();
-    await flushTicks();
+    await settle();
     expect(lastDrawerProps().open).toBe(true);
     lastDrawerProps().onToggleHistory();
     expect(lastDrawerProps().historyOpen).toBe(true);
     lastDrawerProps().onClose();
     expect(lastDrawerProps().open).toBe(false);
     lastDrawerProps().onRefresh();
-    await flushTicks();
+    await settle();
 
     controller.dispose();
     expect(root.unmounted).toBe(true);
@@ -551,6 +502,6 @@ describe("mountPhoneInbox controller", () => {
     controller.dispose();
     expect(root.nodes).toHaveLength(rendersAfterDispose);
     expect(harness.getSnapshot).toHaveBeenCalledTimes(callsAfterDispose);
-    expect(recordedRoots).toHaveLength(1);
+    expect(roots.count()).toBe(1);
   });
 });

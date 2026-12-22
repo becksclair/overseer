@@ -172,6 +172,9 @@
     },
     "packages/test-support": {
       "name": "@overseer/test-support",
+      "dependencies": {
+        "@overseer/protocol": "workspace:*",
+      },
     },
     "packages/ui": {
       "name": "@overseer/ui",

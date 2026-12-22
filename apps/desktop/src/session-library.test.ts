@@ -10,19 +10,7 @@ import {
   sessionLifecycleLabel,
   writeSessionCursor,
 } from "./session-library.ts";
-
-class MemoryStore {
-  readonly values = new Map<string, string>();
-  getItem(key: string) {
-    return this.values.get(key) ?? null;
-  }
-  setItem(key: string, value: string) {
-    this.values.set(key, value);
-  }
-  removeItem(key: string) {
-    this.values.delete(key);
-  }
-}
+import { MemoryStorage as MemoryStore } from "@overseer/test-support";
 
 const item = (overrides: Partial<SessionCatalogItem> = {}): SessionCatalogItem => ({
   sessionId: "voice-1",

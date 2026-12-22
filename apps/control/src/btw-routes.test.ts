@@ -8,10 +8,6 @@ afterEach(async () => {
   for (const close of closers.splice(0)) await close();
 });
 
-function deferred<T>() {
-  return Promise.withResolvers<T>();
-}
-
 describe("POST /v1/sessions/:id/btw", () => {
   test("validates, trims, answers, and reports endpoint failures", async () => {
     const received: Array<{ sessionId: string; question: string; requestId: string }> = [];
@@ -107,7 +103,7 @@ describe("Control WebSocket btw.ask / btw.cancel", () => {
   test("streams results, errors, cancellations, and rejects invalid or unavailable requests", async () => {
     const asks: Array<{ sessionId: string; question: string; requestId: string }> = [];
     const cancels: Array<{ sessionId: string; requestId?: string }> = [];
-    const slow = deferred<Awaited<ReturnType<BtwEndpoint["ask"]>>>();
+    const slow = Promise.withResolvers<Awaited<ReturnType<BtwEndpoint["ask"]>>>();
     const btw: BtwEndpoint = {
       ask(request) {
         asks.push(request);
@@ -146,7 +142,7 @@ describe("Control WebSocket btw.ask / btw.cancel", () => {
     closers.push(async () => {
       socket.close();
     });
-    const sessionReady = deferred<void>();
+    const sessionReady = Promise.withResolvers<void>();
     const waiters = new Map<
       string,
       ReturnType<typeof Promise.withResolvers<Record<string, unknown>>>
@@ -269,8 +265,8 @@ describe("Control WebSocket btw.ask / btw.cancel", () => {
     closers.push(async () => {
       unavailable.close();
     });
-    const unavailableReady = deferred<void>();
-    const unavailableReply = deferred<Record<string, unknown>>();
+    const unavailableReady = Promise.withResolvers<void>();
+    const unavailableReply = Promise.withResolvers<Record<string, unknown>>();
     unavailable.addEventListener("message", ({ data }) => {
       const message = JSON.parse(String(data)) as Record<string, unknown>;
       if (message.type === "session") unavailableReady.resolve();
@@ -324,7 +320,7 @@ describe("Control WebSocket btw.ask / btw.cancel", () => {
     closers.push(async () => {
       socket.close();
     });
-    const ready = deferred<void>();
+    const ready = Promise.withResolvers<void>();
     const waiters = new Map<
       string,
       ReturnType<typeof Promise.withResolvers<Record<string, unknown>>>

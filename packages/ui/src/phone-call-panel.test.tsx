@@ -4,54 +4,11 @@ import type {
   PhoneLineHangupResponse,
   PhoneLineWhisperResponse,
 } from "@overseer/protocol";
-import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { PhoneCallPanelApi, PhoneCallPanelProps } from "./phone-call-panel.tsx";
+import { mountComponent, settle, recordRoots } from "./component-fixture.ts";
 
-/**
- * `mountPhoneCallPanel` creates a real react-dom root on the spot, and this package runs without a
- * DOM (the other UI tests render with `react-dom/server`). Recording the root keeps the imperative
- * helper's contract testable: every `render()` call and `unmount()` is observable.
- */
-type RecordedRoot = {
-  nodes: React.ReactElement[];
-  unmounted: boolean;
-  render(node: React.ReactElement): void;
-  unmount(): void;
-};
-
-let recordedRoots: RecordedRoot[] = [];
-
-const lastRoot = () => {
-  const root = recordedRoots.at(-1);
-  if (!root) throw new Error("mountPhoneCallPanel did not create a root");
-  return root;
-};
-
-type PanelElement = React.ReactElement<Record<string, any>>;
-
-const lastPanelElement = (): PanelElement => {
-  const element = lastRoot().nodes.at(-1) as PanelElement | undefined;
-  if (!element) throw new Error("the mounted panel never rendered");
-  return element;
-};
-
-mock.module("react-dom/client", () => ({
-  createRoot() {
-    const root: RecordedRoot = {
-      nodes: [],
-      unmounted: false,
-      render(node) {
-        root.nodes.push(node);
-      },
-      unmount() {
-        root.unmounted = true;
-      },
-    };
-    recordedRoots.push(root);
-    return root;
-  },
-}));
+const roots = recordRoots();
 
 // Imported after the mock is registered so `mountPhoneCallPanel` picks up the fake root.
 const {
@@ -413,102 +370,16 @@ describe("PhoneCallPanel rendering", () => {
  * tests drive the real component through the hooks it uses. Every assertion still reads the
  * component's own state and handlers; only the rendering host is stubbed.
  */
-const isElement = (node: unknown): node is PanelElement =>
-  typeof node === "object" && node !== null && "type" in node && "props" in node;
-
-function* elementTree(node: unknown): Generator<PanelElement> {
-  if (Array.isArray(node)) {
-    for (const child of node) yield* elementTree(child);
-    return;
-  }
-  if (!isElement(node)) return;
-  yield node;
-  yield* elementTree(node.props.children);
-}
-
-const findElement = (node: unknown, className: string): PanelElement => {
-  for (const element of elementTree(node)) {
-    const value = element.props.className;
-    if (typeof value === "string" && value.split(/\s+/).includes(className)) return element;
-  }
-  throw new Error(`No element with class ${className}`);
-};
-
-const reactInternals = (React as unknown as Record<string, { H: unknown }>)[
-  // React 19 keeps the active hook dispatcher here and exposes no public test renderer to borrow.
-  "__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE"
-]!;
-
 function createPanelHarness(initialProps: PhoneCallPanelProps) {
-  let props = initialProps;
-  const cells: unknown[] = [];
-  let cursor = 0;
-  let tree: React.ReactElement | null = null;
-
-  const dispatcher = {
-    useState<T>(initial: T | (() => T)): [T, (next: T | ((previous: T) => T)) => void] {
-      const slot = cursor++;
-      if (!(slot in cells)) {
-        cells[slot] = typeof initial === "function" ? (initial as () => T)() : initial;
-      }
-      const set = (next: T | ((previous: T) => T)) => {
-        cells[slot] =
-          typeof next === "function" ? (next as (previous: T) => T)(cells[slot] as T) : next;
-      };
-      return [cells[slot] as T, set];
-    },
-    useRef<T>(initial: T) {
-      const slot = cursor++;
-      if (!(slot in cells)) cells[slot] = { current: initial };
-      return cells[slot] as { current: T };
-    },
-    useId() {
-      return "phone-call-panel-whisper-input";
-    },
-    useEffect() {
-      // The panel's only effect scrolls the transcript node; there is no DOM node to scroll here.
-    },
+  const panel = mountComponent(PhoneCallPanel, initialProps);
+  return {
+    ...panel,
+    type: (text: string) =>
+      panel.fire("phone-call-panel__whisper-input", "onChange", { target: { value: text } }),
+    pressWhisper: () =>
+      panel.fire("phone-call-panel__whisper-form", "onSubmit", { preventDefault() {} }),
+    pressHangup: () => panel.fire("phone-call-panel__hangup", "onClick"),
   };
-
-  const render = () => {
-    cursor = 0;
-    const previous = reactInternals.H;
-    reactInternals.H = dispatcher;
-    try {
-      tree = PhoneCallPanel(props) as React.ReactElement | null;
-    } finally {
-      reactInternals.H = previous;
-    }
-  };
-
-  render();
-
-  const harness = {
-    markup: () => (tree ? renderToStaticMarkup(tree) : ""),
-    element: (className: string) => findElement(tree, className),
-    setProps(next: PhoneCallPanelProps) {
-      props = next;
-      render();
-    },
-    type(text: string) {
-      harness
-        .element("phone-call-panel__whisper-input")
-        .props.onChange({ target: { value: text } });
-      render();
-    },
-    pressWhisper() {
-      harness.element("phone-call-panel__whisper-form").props.onSubmit({ preventDefault() {} });
-      render();
-    },
-    pressHangup() {
-      harness.element("phone-call-panel__hangup").props.onClick();
-      render();
-    },
-    settle: () => new Promise<void>((resolve) => setTimeout(resolve, 0)),
-    render,
-  };
-
-  return harness;
 }
 
 describe("PhoneCallPanel whisper steering", () => {
@@ -779,57 +650,55 @@ const createMountApi = (initial: ActivePhoneCallSnapshot) => {
   };
 };
 
-const flushTicks = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
-
 describe("mountPhoneCallPanel", () => {
   test("renders the published snapshot and follows setSnapshot", () => {
-    recordedRoots = [];
+    roots.reset();
     const harness = createMountApi(idleCall);
     const controller = mountPhoneCallPanel({} as HTMLElement, harness.api);
-    const root = lastRoot();
+    const root = roots.last();
 
     expect(root.nodes).toHaveLength(1);
     expect(renderToStaticMarkup(root.nodes[0]!)).toBe("");
 
     controller.setSnapshot(liveCall({ callerNumber: "+34 600 999 000" }));
-    expect(renderToStaticMarkup(lastPanelElement())).toContain("+34 600 999 000");
-    expect(renderToStaticMarkup(lastPanelElement())).toContain("Marta Serrano");
+    expect(renderToStaticMarkup(roots.lastElement())).toContain("+34 600 999 000");
+    expect(renderToStaticMarkup(roots.lastElement())).toContain("Marta Serrano");
 
     controller.setSnapshot(null);
-    expect(renderToStaticMarkup(lastPanelElement())).toBe("");
+    expect(renderToStaticMarkup(roots.lastElement())).toBe("");
 
     controller.close();
   });
 
   test("refresh() polls the active call and keeps the last good snapshot on failure", async () => {
-    recordedRoots = [];
+    roots.reset();
     const harness = createMountApi(idleCall);
     const controller = mountPhoneCallPanel({} as HTMLElement, harness.api);
-    const root = lastRoot();
+    const root = roots.last();
 
     await controller.refresh();
     expect(harness.getActiveCall).toHaveBeenCalledTimes(1);
-    expect(renderToStaticMarkup(lastPanelElement())).toBe("");
+    expect(renderToStaticMarkup(roots.lastElement())).toBe("");
 
     harness.set(liveCall());
     await controller.refresh();
-    expect(renderToStaticMarkup(lastPanelElement())).toContain("+34 600 111 222");
+    expect(renderToStaticMarkup(roots.lastElement())).toContain("+34 600 111 222");
 
     harness.failNextGetCall();
     await controller.refresh();
-    expect(renderToStaticMarkup(lastPanelElement())).toContain("+34 600 111 222");
+    expect(renderToStaticMarkup(roots.lastElement())).toContain("+34 600 111 222");
     expect(root.nodes).toHaveLength(3);
 
     controller.close();
   });
 
   test("routes whispers through the api with the session id and refreshes on success", async () => {
-    recordedRoots = [];
+    roots.reset();
     const harness = createMountApi(idleCall);
     const controller = mountPhoneCallPanel({} as HTMLElement, harness.api);
 
     // Before a snapshot arrives there is no session to target.
-    const beforeCall = await lastPanelElement().props.onWhisper("Pre-call note");
+    const beforeCall = await roots.lastElement().props.onWhisper("Pre-call note");
     expect(beforeCall).toEqual({ ok: true, delivered: true });
     expect(harness.whisper).toHaveBeenCalledWith({ instruction: "Pre-call note" });
 
@@ -837,21 +706,21 @@ describe("mountPhoneCallPanel", () => {
     await controller.refresh();
     const pollsBeforeWhisper = harness.getActiveCall.mock.calls.length;
 
-    const result = await lastPanelElement().props.onWhisper("Ask about the late checkout");
+    const result = await roots.lastElement().props.onWhisper("Ask about the late checkout");
     expect(result).toEqual({ ok: true, delivered: true });
     expect(harness.whisper).toHaveBeenLastCalledWith({
       instruction: "Ask about the late checkout",
       sessionId: "session-phone-1",
     });
 
-    await flushTicks();
+    await settle();
     expect(harness.getActiveCall.mock.calls.length).toBe(pollsBeforeWhisper + 1);
 
     controller.close();
   });
 
   test("routes hang up through the api with the session id and refreshes", async () => {
-    recordedRoots = [];
+    roots.reset();
     const harness = createMountApi(idleCall);
     const controller = mountPhoneCallPanel({} as HTMLElement, harness.api);
 
@@ -859,21 +728,21 @@ describe("mountPhoneCallPanel", () => {
     await controller.refresh();
     const refreshCount = harness.getActiveCall.mock.calls.length;
 
-    const result = await lastPanelElement().props.onHangup();
+    const result = await roots.lastElement().props.onHangup();
     expect(result).toEqual({ ok: true, ended: true });
     expect(harness.hangup).toHaveBeenCalledWith({ sessionId: "session-phone-1" });
 
-    await flushTicks();
+    await settle();
     expect(harness.getActiveCall.mock.calls.length).toBeGreaterThan(refreshCount);
 
     controller.close();
   });
 
   test("close() unmounts once and ignores later updates", async () => {
-    recordedRoots = [];
+    roots.reset();
     const harness = createMountApi(idleCall);
     const controller = mountPhoneCallPanel({} as HTMLElement, harness.api);
-    const root = lastRoot();
+    const root = roots.last();
 
     controller.close();
     expect(root.unmounted).toBe(true);
@@ -885,7 +754,7 @@ describe("mountPhoneCallPanel", () => {
 
     expect(root.nodes).toHaveLength(rendersAfterClose);
     expect(harness.getActiveCall).not.toHaveBeenCalled();
-    expect(recordedRoots).toHaveLength(1);
+    expect(roots.count()).toBe(1);
   });
 });
 
