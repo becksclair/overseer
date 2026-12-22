@@ -2,9 +2,9 @@
 Description=Nightly Vesper backup to Restic
 
 [Timer]
-OnCalendar=*-*-* 03:30:00
+OnCalendar=*-*-* *:30:00
 Persistent=true
-RandomizedDelaySec=15m
+OnActiveSec=15s
 Unit=overseer-backup.service
 
 [Install]

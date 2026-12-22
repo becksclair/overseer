@@ -3,6 +3,7 @@ set -euo pipefail
 umask 077
 
 SCRIPT_NAME="vesper-backup"
+STAGE_DIR=""
 DRY_RUN=0
 
 log() {
@@ -18,7 +19,7 @@ usage() {
 	cat <<'EOF'
 Usage: vesper-backup.sh [--dry-run]
 
-Stages consistent SQLite snapshots with VACUUM INTO + PRAGMA integrity_check,
+Stages consistent SQLite snapshots with PRAGMA integrity_check,
 optional Hindsight Postgres dumps, then backs them up to Restic under --host
 and --tag filters and prunes only snapshots matching those filters.
 EOF
@@ -49,6 +50,17 @@ while [[ $# -gt 0 ]]; do
 	esac
 done
 
+if [[ -n "${BACKUP_PROFILE:-}" ]]; then
+	case "$BACKUP_PROFILE" in
+	svartal|vesper) ;;
+	*) die "Unknown backup profile" ;;
+	esac
+	set -a
+	# shellcheck source=/dev/null
+	source "$(dirname "$0")/$BACKUP_PROFILE.env"
+	set +a
+fi
+
 RESTIC_HOST="${RESTIC_HOST:-$(hostname)}"
 RESTIC_TAGS="${RESTIC_TAGS-overseer,vesper}"
 KEEP_DAILY="${KEEP_DAILY:-14}"
@@ -77,21 +89,16 @@ validate_password_file() {
 	[[ -e "$file" ]] || die "RESTIC_PASSWORD_FILE does not exist: $file"
 	[[ ! -L "$file" ]] || die "RESTIC_PASSWORD_FILE must not be a symlink: $file"
 	[[ -f "$file" && -r "$file" ]] || die "RESTIC_PASSWORD_FILE must be a readable regular file: $file"
-	local mode
-	if mode="$(stat -c '%a' "$file" 2>/dev/null)"; then
-		:
+	local mode owner uid
+	if [[ "$(uname)" == Darwin ]]; then
+		mode="$(stat -f '%Lp' "$file")"
+		owner="$(stat -f '%u' "$file")"
 	else
-		mode="$(stat -f '%Lp' "$file" 2>/dev/null)" || die "Could not read RESTIC_PASSWORD_FILE permissions"
+		mode="$(stat -c '%a' "$file")"
+		owner="$(stat -c '%u' "$file")"
 	fi
-	[[ "$mode" =~ ^[0-7]{1,4}$ ]] || die "Could not parse RESTIC_PASSWORD_FILE permissions"
-	local padded
-	printf -v padded '%04d' "$((10#$mode))"
-	local last3="${padded: -3}"
-	if [[ "${last3:1}" != "00" ]]; then
-		die "RESTIC_PASSWORD_FILE must not be group- or world-accessible (mode $last3; use chmod 600)"
-	fi
-	local owner uid
-	owner="$(stat -c '%u' "$file" 2>/dev/null || stat -f '%u' "$file" 2>/dev/null || true)"
+	[[ "$mode" =~ ^[0-7]{1,4}$ && "$mode" == *00 ]] ||
+		die "RESTIC_PASSWORD_FILE must not be group- or world-accessible (mode $mode; use chmod 600)"
 	uid="$(id -u)"
 	if [[ -n "$owner" && "$owner" != "$uid" ]]; then
 		die "RESTIC_PASSWORD_FILE must be owned by the current user"
@@ -196,21 +203,28 @@ stage_sqlite_db() {
 	case "$SQLITE_IMPL" in
 	sqlite3)
 		escaped_dest="$(printf '%s' "$dest" | sed "s/'/''/g")"
-		sqlite3 "$src" "VACUUM INTO '$escaped_dest';" >/dev/null ||
-			die "SQLite VACUUM INTO failed for $src"
+		sqlite3 -readonly -cmd '.timeout 30000' "$src" ".backup '$escaped_dest'" >/dev/null ||
+			die "SQLite backup failed for $src"
+		sqlite3 "$dest" "PRAGMA journal_mode=DELETE" >/dev/null
 		check="$(sqlite3 "$dest" "PRAGMA integrity_check;")" ||
 			die "SQLite integrity_check could not run for $src"
 		[[ "$check" == "ok" ]] || die "SQLite integrity_check failed for $src: $check"
 		;;
 	python3)
-		python3 - "$src" "$dest" <<'PY' || die "SQLite VACUUM INTO or integrity_check failed for $src"
+		python3 - "$src" "$dest" <<'PY' || die "SQLite snapshot or integrity_check failed for $src"
 import sqlite3
 import sys
 
 src, dest = sys.argv[1], sys.argv[2]
-source = sqlite3.connect(src, timeout=30.0)
+from pathlib import Path
+source = sqlite3.connect(Path(src).resolve().as_uri() + "?mode=ro", uri=True, timeout=30.0)
 try:
-    source.execute("VACUUM INTO ?", (dest,))
+    target = sqlite3.connect(dest)
+    try:
+        source.backup(target)
+        target.execute("PRAGMA journal_mode=DELETE")
+    finally:
+        target.close()
 finally:
     source.close()
 
@@ -230,7 +244,7 @@ import { Database } from "bun:sqlite";
 const [src, dest] = process.argv.slice(1);
 let source;
 try {
-  source = new Database(src);
+  source = new Database(src, { readonly: true });
   source.run("VACUUM INTO ?", [dest]);
 } finally {
   source?.close();
@@ -245,7 +259,7 @@ try {
 } finally {
   check.close();
 }
-' "$src" "$dest" || die "SQLite VACUUM INTO or integrity_check failed for $src"
+' "$src" "$dest" || die "SQLite snapshot or integrity_check failed for $src"
 		;;
 	esac
 	chmod 600 "$dest"
@@ -300,6 +314,48 @@ stage_hindsight_postgres() {
 }
 stage_hindsight_postgres
 
+if [[ ${#SQLITE_INPUTS[@]} -eq 0 && ! -s "$STAGE_DIR/hindsight-pg.sql" ]]; then
+	die "No database staged"
+fi
+
+if [[ -n "${OVERSEER_ATTACHMENTS:-}" ]]; then
+	python3 - "$SQLITE_STAGE_DIR/overseer.sqlite" "$OVERSEER_ATTACHMENTS" <<'PY'
+import hashlib
+from pathlib import Path
+import sqlite3
+import sys
+import uuid
+
+ledger, spool = map(Path, sys.argv[1:])
+target = ledger.with_name(ledger.name + ".attachments")
+target.mkdir(mode=0o700)
+with sqlite3.connect(ledger.as_uri() + "?mode=ro", uri=True) as db:
+    for name, digest in db.execute("SELECT id, sha256 FROM attachments"):
+        if str(uuid.UUID(name)) != name or (spool / name).is_symlink():
+            sys.exit("Invalid attachment")
+        data = (spool / name).read_bytes()
+        if hashlib.sha256(data).hexdigest() != digest:
+            sys.exit("Attachment integrity check failed")
+        (target / name).write_bytes(data)
+PY
+fi
+
+stage_files() {
+	[[ -n "$1" ]] || return 0
+	local file
+	while IFS= read -r file; do
+		[[ "$file" == /* && "$file/" != */../* ]] || die "Expected an absolute file path"
+		if [[ "$2" == optional && ! -e "$file" && ! -L "$file" ]]; then
+			log "Optional path absent: $file"
+			continue
+		fi
+		mkdir -p "$STAGE_DIR/files$(dirname "$file")"
+		cp -RP "$file" "$STAGE_DIR/files$file"
+	done <<<"$1"
+}
+stage_files "${BACKUP_FILES:-}" required
+stage_files "${OPTIONAL_FILES:-}" optional
+
 RESTIC_TAG_ARGS=()
 RESTIC_FORGET_TAGS=()
 if [[ -n "${RESTIC_TAGS//[[:space:]]/}" ]]; then
@@ -324,21 +380,32 @@ elif [[ "$DRY_RUN" -eq 0 ]]; then
 	die "RESTIC_TAGS must contain at least one tag to scope restic forget --prune safely"
 fi
 
+run_restic() {
+	if [[ -n "${BACKUP_PROFILE:-}" ]]; then
+		restic -o 'sftp.args=-oBatchMode=yes -oConnectTimeout=20 -oServerAliveInterval=30 -oServerAliveCountMax=3' "$@"
+	else
+		restic "$@"
+	fi
+}
+
 log "Staging directory ready: $STAGE_DIR (mode 700)"
 
 if [[ "$DRY_RUN" -eq 0 ]]; then
+	if [[ -n "${BACKUP_PROFILE:-}" ]]; then
+		run_restic unlock
+	fi
 	backup_cmd=(backup --host "$RESTIC_HOST")
 	if [[ ${#RESTIC_TAG_ARGS[@]} -gt 0 ]]; then
 		backup_cmd+=("${RESTIC_TAG_ARGS[@]}")
 	fi
 	backup_cmd+=(.)
 	log "Running (in $STAGE_DIR): restic ${backup_cmd[*]}"
-	(cd "$STAGE_DIR" && restic "${backup_cmd[@]}")
+	(cd "$STAGE_DIR" && run_restic "${backup_cmd[@]}")
 
 	forget_cmd=(
 		forget
 		--prune
-		--group-by host,tags
+		--group-by "host,tags"
 		--keep-daily "$KEEP_DAILY"
 		--keep-weekly "$KEEP_WEEKLY"
 		--keep-monthly "$KEEP_MONTHLY"
@@ -348,7 +415,7 @@ if [[ "$DRY_RUN" -eq 0 ]]; then
 		forget_cmd+=(--tag "$RESTIC_FORGET_TAG_CSV")
 	fi
 	log "Running: restic ${forget_cmd[*]}"
-	restic "${forget_cmd[@]}"
+	run_restic "${forget_cmd[@]}"
 	log "Backup complete"
 else
 	dry_backup_cmd=(backup --dry-run --host "$RESTIC_HOST")
@@ -360,7 +427,7 @@ else
 		log "RESTIC_REPOSITORY is not configured; would run (in $STAGE_DIR): restic ${dry_backup_cmd[*]}"
 	elif command -v restic >/dev/null 2>&1; then
 		log "Running (in $STAGE_DIR): restic ${dry_backup_cmd[*]}"
-		(cd "$STAGE_DIR" && restic "${dry_backup_cmd[@]}")
+		(cd "$STAGE_DIR" && run_restic "${dry_backup_cmd[@]}")
 	else
 		log "restic is not installed; would run (in $STAGE_DIR): restic ${dry_backup_cmd[*]}"
 	fi

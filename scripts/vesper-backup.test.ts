@@ -1,3 +1,4 @@
+import { createHash, randomUUID } from "node:crypto";
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
 import {
@@ -133,7 +134,7 @@ function stagedMeta(captureDir: string) {
 }
 
 describe("Vesper backup tooling", () => {
-  test("dry-run VACUUM INTO snapshots WAL rows, verifies integrity, runs restic --dry-run and cleans up", async () => {
+  test("dry-run snapshots WAL rows, verifies integrity, runs restic --dry-run and cleans up", async () => {
     const root = tempDir();
     const stagingParent = join(root, "tmp");
     mkdirSync(stagingParent);
@@ -316,6 +317,49 @@ describe("Vesper backup tooling", () => {
     } finally {
       overseerDb.close();
       hindsightDb.close();
+    }
+  });
+
+  test("copies only verified ledger attachments and required settings", async () => {
+    const root = tempDir();
+    const spool = join(root, "overseer.sqlite.attachments");
+    mkdirSync(spool);
+    const id = randomUUID();
+    writeFileSync(join(spool, id), "payload");
+    writeFileSync(join(spool, "unrelated"), "ignore");
+    symlinkSync("original-ledger", join(spool, ".overseer-attachment-spool-v1"));
+    const settings = join(root, "test settings");
+    writeFileSync(settings, "fixture");
+    const { path, db } = walDatabase(root, "overseer.sqlite", "row");
+    const capture = join(root, "capture");
+    executable(join(root, "restic"), resticStub);
+    const env = {
+      PATH: `${root}:${process.env.PATH}`,
+      OVERSEER_SQLITE_DBS: path,
+      OVERSEER_ATTACHMENTS: spool,
+      OPTIONAL_FILES: [settings, join(root, "cleared-setting")].join("\n"),
+      RESTIC_REPOSITORY: "local:/tmp/unused-repo",
+      STUB_RESTIC_LOG: join(root, "restic.log"),
+      STUB_CAPTURE_DIR: capture,
+    };
+    try {
+      db.run("CREATE TABLE attachments (id TEXT PRIMARY KEY, sha256 TEXT)");
+      db.run("INSERT INTO attachments VALUES (?, ?)", [
+        id,
+        createHash("sha256").update("payload").digest("hex"),
+      ]);
+      const result = await runBackup(env);
+      expect([result.code, result.stderr]).toEqual([0, ""]);
+      const staged = join(capture, "staged", "sqlite", "overseer.sqlite.attachments");
+      expect(readdirSync(staged)).toEqual([id]);
+      expect(readFileSync(join(staged, id), "utf8")).toBe("payload");
+      expect(readFileSync(join(capture, "staged", "files", settings), "utf8")).toBe("fixture");
+      expect((await runBackup({ ...env, BACKUP_FILES: join(root, "missing") })).code).not.toBe(0);
+      writeFileSync(join(spool, id), "corrupted");
+      expect((await runBackup(env)).stderr).toContain("Attachment integrity check failed");
+      expect(parseCalls(env.STUB_RESTIC_LOG)).toHaveLength(2);
+    } finally {
+      db.close();
     }
   });
 
@@ -529,7 +573,7 @@ printf '%s\\n' '-- direct postgres dump' 'CREATE TABLE hindsight(id int);'
       writeFileSync(passwordFile, "test-password\n", { mode: 0o600 });
       chmodSync(passwordFile, 0o600);
       const repo = join(root, "repo");
-      const repoEnv = { RESTIC_REPOSITORY: repo, RESTIC_PASSWORD_FILE: passwordFile };
+      const repoEnv = { HOME: root, RESTIC_REPOSITORY: repo, RESTIC_PASSWORD_FILE: passwordFile };
 
       const init = Bun.spawn([resticPath!, "init"], {
         env: { PATH: process.env.PATH ?? "", ...repoEnv },
