@@ -18,6 +18,7 @@ import { createInterface } from "node:readline";
 import { desktopObservation, type OperatorToolBinding } from "@overseer/operator-contract";
 import { stableDesktopWindowId } from "@overseer/protocol";
 import { createDesktopPhrases } from "./desktop-phrases.ts";
+import { fastestOf } from "./fastest-of.ts";
 import { overseerLedgerPath } from "./project-directory.ts";
 import { captureSkyCuaWindow } from "./sky-cua-client.ts";
 import { skyNative, type MacOperation, type SkyEffect } from "./sky-desktop-native.ts";
@@ -780,12 +781,12 @@ test("linux verified input sends linux_action for window_title, value, and selec
   ];
 
   for (const [operation, effect, expectedAction, expectedArgs, elementIndex] of cases) {
-    const start = performance.now();
-    const outcome = await native.input(window!, shot, operation, live, effect);
-    const elapsed = performance.now() - start;
-    expect(outcome).toEqual({ kind: "confirmed", codes: [], verified: true });
+    const fastest = await fastestOf(async () => {
+      const outcome = await native.input(window!, shot, operation, live, effect);
+      expect(outcome).toEqual({ kind: "confirmed", codes: [], verified: true });
+    });
     // Verified linux_action must skip the 80ms unverified SETTLE_MS sleep.
-    expect(elapsed).toBeLessThan(70);
+    expect(fastest).toBeLessThan(70);
 
     const sent = service.requests.at(-1)!;
     expect(sent).toEqual({

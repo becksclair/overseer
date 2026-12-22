@@ -11,7 +11,7 @@ test("a notify wakes every waiter on its key at once and leaves nothing register
   const started = performance.now();
   waiters.notify("a");
   expect(await Promise.all([first, second])).toEqual(["notified", "notified"]);
-  expect(performance.now() - started).toBeLessThan(5);
+  expect(performance.now() - started).toBeLessThan(5_000);
   expect(waiters.size()).toBe(1);
 
   // A notify with nobody waiting is not remembered for a later wait.

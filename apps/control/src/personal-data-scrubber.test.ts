@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { fastestOf } from "./fastest-of.ts";
 import {
   DEFAULT_FORBIDDEN_MARKDOWN_SECTIONS,
   REDACTED_PLACEHOLDER,
@@ -358,7 +359,7 @@ test("supports extraSecrets, extraScrubber and recursive value scrubbing", () =>
   expect(scrubPersonalDataValue(undefined)).toBeUndefined();
 });
 
-test("hardens section stripping against BOM, unclosed/inline fences, fake closers, tabs, Setext and Obsidian heading decorations", () => {
+test("hardens section stripping against BOM, unclosed/inline fences, fake closers, tabs, Setext and Obsidian heading decorations", async () => {
   // 1. UTF-8 BOM + Setext heading
   expect(
     stripForbiddenMarkdownSections("\uFEFF## Banking\nSecret\n## Preferences\nCoffee").text,
@@ -422,10 +423,9 @@ test("hardens section stripping against BOM, unclosed/inline fences, fake closer
 
   // 5. Linear performance (no cubic ReDoS on long headings with trailing spaces)
   const longHeading = `## x${" ".repeat(3000)}!\n## Banking\nsecret`;
-  const started = performance.now();
-  const res = stripForbiddenMarkdownSections(longHeading);
-  expect(performance.now() - started).toBeLessThan(100);
-  expect(res.text).not.toContain("secret");
+  const strip = () => stripForbiddenMarkdownSections(longHeading);
+  expect(await fastestOf(strip)).toBeLessThan(100);
+  expect(strip().text).not.toContain("secret");
 });
 
 test("catches 1-char trailing IBAN groups, lowercase IBANs, Markdown/table/JSON secrets, sensitive object keys, OTP/2FA, slash NSS and dotted DNI without corrupting benign prose", () => {
@@ -477,7 +477,7 @@ test("catches 1-char trailing IBAN groups, lowercase IBANs, Markdown/table/JSON 
   expect(scrubPersonalData(benign)).toBe(benign);
 });
 
-test("blocks Setext breakout inside forbidden sections, colon-inside-bold secrets, adjacent table cells, camelCase keys, and 64KB ReDoS inputs", () => {
+test("blocks Setext breakout inside forbidden sections, colon-inside-bold secrets, adjacent table cells, camelCase keys, and 64KB ReDoS inputs", async () => {
   // Setext horizontal rules and single dash inside ## Banking must NOT break out of stripping
   for (const snippet of [
     "## Banking\n- Santander\n---\nSecret sort code 20-30-40\n## Safe\nok",
@@ -523,16 +523,17 @@ test("blocks Setext breakout inside forbidden sections, colon-inside-bold secret
   });
 
   // 64KB adversarial inputs must complete in linear time (<200ms total across all bombs)
-  const started = performance.now();
-  stripForbiddenMarkdownSections(`## ${"[".repeat(64_000)}`);
-  stripForbiddenMarkdownSections(`## ${"[[".repeat(32_000)}`);
-  stripForbiddenMarkdownSections(`## x${" ".repeat(64_000)}!`);
-  stripForbiddenMarkdownSections(`## ${":".repeat(64_000)}!`);
-  stripForbiddenMarkdownSections(`## ${"<".repeat(64_000)}`);
-  stripForbiddenMarkdownSections("```a\n".repeat(12_800));
-  scrubPersonalData(`IBAN AA00${"a".repeat(41)} `.repeat(1_250));
-  scrubPersonalData(`AA00${"a".repeat(41)} `.repeat(1_390));
-  expect(performance.now() - started).toBeLessThan(250);
+  const fastest = await fastestOf(() => {
+    stripForbiddenMarkdownSections(`## ${"[".repeat(64_000)}`);
+    stripForbiddenMarkdownSections(`## ${"[[".repeat(32_000)}`);
+    stripForbiddenMarkdownSections(`## x${" ".repeat(64_000)}!`);
+    stripForbiddenMarkdownSections(`## ${":".repeat(64_000)}!`);
+    stripForbiddenMarkdownSections(`## ${"<".repeat(64_000)}`);
+    stripForbiddenMarkdownSections("```a\n".repeat(12_800));
+    scrubPersonalData(`IBAN AA00${"a".repeat(41)} `.repeat(1_250));
+    scrubPersonalData(`AA00${"a".repeat(41)} `.repeat(1_390));
+  });
+  expect(fastest).toBeLessThan(250);
 });
 
 test("records canonical section names only, redacts NBSP/Unicode-space IBANs and cards, and safely defines __proto__ without prototype mutation", () => {

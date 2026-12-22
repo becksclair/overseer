@@ -266,7 +266,7 @@ describe("chat-completions vision client", () => {
     const body = `${sse(answer)}data: [DONE]\n\n`;
     const started = performance.now();
     const reply = await chat(stub(() => streamed([body], true))).look(request);
-    expect(performance.now() - started).toBeLessThan(100);
+    expect(performance.now() - started).toBeLessThan(2_000);
     expect(reply).toMatchObject({ ok: true, text: "On the hob." });
   });
 

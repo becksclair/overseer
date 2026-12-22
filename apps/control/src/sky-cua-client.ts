@@ -364,12 +364,17 @@ async function takeDisplayCopy(path: string, xdgRuntimeDir?: string) {
   }
 }
 
+/** The slow parts of a capture. Tests of what is built on captures replace them. */
+export const skyCuaCopySteps = { startCleanup: startSkyCuaCleanup, toPng };
+export type SkyCuaCopySteps = typeof skyCuaCopySteps;
+
 /** Any capture that answers with a private copy. See `captureSkyCuaWindow` for its lifetime. */
 export async function captureSkyCuaCopy<T>(
   socketPath: string,
   spec: SkyCuaCapture<T>,
   signal: AbortSignal,
   isCurrent: () => boolean = () => true,
+  steps: SkyCuaCopySteps = skyCuaCopySteps,
 ) {
   if (!isAbsolute(socketPath) || signal.aborted) throw new SkyCuaCaptureError();
 
@@ -378,7 +383,7 @@ export async function captureSkyCuaCopy<T>(
   const onStop = () => stopped.reject(new SkyCuaCaptureError());
   stop.addEventListener("abort", onStop, { once: true });
   try {
-    return await Promise.race([capture(socketPath, spec, stop, isCurrent), stopped.promise]);
+    return await Promise.race([capture(socketPath, spec, stop, isCurrent, steps), stopped.promise]);
   } finally {
     stop.removeEventListener("abort", onStop);
   }
@@ -426,10 +431,11 @@ async function capture<T>(
   spec: SkyCuaCapture<T>,
   stop: AbortSignal,
   isCurrent: () => boolean,
+  steps: SkyCuaCopySteps,
 ) {
   const { capabilities, xdgRuntimeDir } = await inspectSkyCuaService(socketPath, stop);
   const requestId = `overseer-${randomUUID()}`;
-  const cleanup = await startSkyCuaCleanup(requestId, stop, xdgRuntimeDir);
+  const cleanup = await steps.startCleanup(requestId, stop, xdgRuntimeDir);
 
   let sent = false;
   active.add(requestId);
@@ -462,7 +468,7 @@ async function capture<T>(
 
     const encoded = await takeCopy(image.path, copy, xdgRuntimeDir);
     try {
-      const { png } = await toPng(encoded, image);
+      const { png } = await steps.toPng(encoded, image);
       if (!stop.aborted) return { png, answer, capabilities, xdgRuntimeDir };
       png.fill(0);
       throw new SkyCuaCaptureError();

@@ -3,6 +3,7 @@ import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { expect, test } from "bun:test";
 import { PUBLIC_WEB_UNTRUSTED_SOURCE } from "@overseer/protocol";
+import { fastestOf } from "./fastest-of.ts";
 import {
   PUBLIC_WEB_DEFAULT_MAX_LOOKUPS_PER_CALL,
   PUBLIC_WEB_MAX_EXTRACTED_TEXT_BYTES,
@@ -1112,15 +1113,15 @@ test("public web tools deny mid-body stream errors and mid-body timeouts without
   }
 });
 
-test("extractPlainTextFromHtml handles unclosed 256 KB comments and scripts quickly without leaks", () => {
+test("extractPlainTextFromHtml handles unclosed 256 KB comments and scripts quickly without leaks", async () => {
   const marker = "ADVERSARIAL_SECRET_BODY_TEXT";
   const commentPayload = asciiHtmlPayloadOfBytes("<!--", `hidden ${marker} `);
   const scriptPayload = asciiHtmlPayloadOfBytes("<script>", `stealSecrets("${marker}"); `);
   for (const payload of [commentPayload, scriptPayload]) {
     expect(new TextEncoder().encode(payload).byteLength).toBe(PUBLIC_WEB_MAX_RESPONSE_BYTES);
-    const startedAt = performance.now();
-    const extracted = extractPlainTextFromHtml(payload);
-    expect(performance.now() - startedAt).toBeLessThan(250);
+    const extract = () => extractPlainTextFromHtml(payload);
+    const extracted = extract();
+    expect(await fastestOf(extract)).toBeLessThan(250);
     expect(extracted.text).not.toContain(marker);
     expect(extracted.text).not.toContain("hidden");
     expect(extracted.text).not.toContain("stealSecrets");
