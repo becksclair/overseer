@@ -5303,8 +5303,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               // grant's own cancelled work. Never release the slot on a timeout.
               const settling = () =>
                 slot.settlingFor === id || (slot.task === task && task.cancelledBy !== undefined);
-              const stopped = outcome === "accepted" || (outcome === undefined && settling());
-              if (stopped && settling()) {
+              if (outcome !== "indeterminate" && settling()) {
                 const idle = Promise.withResolvers<void>();
                 desktopIdle = idle.resolve;
                 const timer = setTimeout(idle.resolve, 4000);
@@ -5315,10 +5314,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   if (desktopIdle === idle.resolve) desktopIdle = undefined;
                 }
               }
+              const cancelled =
+                !settling() && ledger.taskDispatchForCommand(id)?.state === "cancelled";
               desktopTelemetry({
                 kind: "cancellation",
                 id,
-                status: stopped && !settling() ? "cancelled" : "failed",
+                status: cancelled ? "cancelled" : "failed",
               });
             } catch {
               desktopTelemetry({ kind: "cancellation", id, status: "failed" });

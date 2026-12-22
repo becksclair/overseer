@@ -8,7 +8,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BrainOperatorManager, FIREWORKS_PROVIDER } from "@overseer/brain-operator";
 import { startCompletionsFixture } from "@overseer/brain-operator/testing/completions";
-import { FIREWORKS_BRAIN_MODEL } from "@overseer/operator-contract";
+import {
+  FIREWORKS_BRAIN_MODEL,
+  type OperatorAction,
+  type OperatorContract,
+} from "@overseer/operator-contract";
 import { OpenAiLiveGateway, type DesktopPhrase, type TurnIntent } from "@overseer/provider-openai";
 import type { DesktopPreviewWindow } from "./desktop-preview.ts";
 import { desktopStatusEvidence, desktopTelemetry } from "./desktop-telemetry.ts";
@@ -161,8 +165,16 @@ const authenticate: OperatorRuntimeOptions["authenticate"] = () => ({
   ownedDesktop: true,
 });
 
-/** `admitted` holds the first prompt's send on its way to the operator. */
-async function call({ on = true, admitted }: { on?: boolean; admitted?: Promise<void> } = {}) {
+type Dispatch = OperatorContract["dispatch"];
+
+/** `onDispatch` stands between the runtime and the operator. */
+async function call({
+  on = true,
+  onDispatch,
+}: {
+  on?: boolean;
+  onDispatch?: (action: OperatorAction, send: () => ReturnType<Dispatch>) => ReturnType<Dispatch>;
+} = {}) {
   const profile = mkdtempSync(join(tmpdir(), "overseer-desktop-eval-"));
   cleanups.push(() => rmSync(profile, { recursive: true, force: true }));
   const trace = join(profile, "trace.jsonl");
@@ -189,16 +201,12 @@ async function call({ on = true, admitted }: { on?: boolean; admitted?: Promise<
     projectId: BRAIN_PROJECT_ID,
     transcripts: ledger.brainTranscripts.transcripts,
   });
-  let sends = 0;
-  if (admitted) {
+  if (onDispatch) {
     const create = manager.create.bind(manager);
     manager.create = async (...args) => {
       const operator = await create(...args);
       const dispatch = operator.dispatch.bind(operator);
-      operator.dispatch = async (action, context) => {
-        if (action.kind === "prompt" && ++sends === 1) await admitted;
-        return dispatch(action, context);
-      };
+      operator.dispatch = (action, context) => onDispatch(action, () => dispatch(action, context));
       return operator;
     };
   }
@@ -367,7 +375,6 @@ async function call({ on = true, admitted }: { on?: boolean; admitted?: Promise<
     ask,
     events,
     outcomes,
-    sends: () => sends,
     computerUse,
     delegate: (id: string) =>
       push!({ type: "session.delegation.created", delegation: { id, type: "delegation" } }),
@@ -614,24 +621,47 @@ test("a phrase during a running Mac task is judged as a correction", async () =>
   expect(c.mac.inputs).toEqual([]);
 });
 
-test("a correction waits for the task it replaces, even while that task is still being sent", async () => {
+/** A correction heard while the first request's prompt is still on its way to the operator. */
+async function correctDuringSend(refuseCancel = false) {
   const admitted = Promise.withResolvers<void>();
-  const c = await call({ admitted: admitted.promise });
+  let prompts = 0;
+  const c = await call({
+    onDispatch: async (action, send) => {
+      if (action.kind === "prompt" && ++prompts === 1) await admitted.promise;
+      if (action.kind === "abort" && refuseCancel)
+        return { kind: "rejected", commandId: action.commandId, reason: "Refused" };
+      return send();
+    },
+  });
+  const rows = (kind: string) => c.rows().filter((row) => row.kind === kind);
   c.hear("Read me the headline.");
-  await until(() => c.sends() === 1, "the first send");
+  await until(() => prompts === 1, "the first send");
   c.state.intent = "desktop_followup";
   c.hear("Scroll down.");
   await until(
-    () => c.rows().filter((row) => row.kind === "request" && row.status === "start").length === 2,
+    () => rows("request").filter(({ status }) => status === "start").length === 2,
     "the correction",
   );
   await Bun.sleep(60);
   expect(c.reports()).toEqual([]);
-
+  expect(rows("cancellation").map(({ status }) => status)).toEqual(["start"]);
   admitted.resolve();
+  await until(() => rows("cancellation").length === 2, "the end of the first task");
+  return { c, cancellation: rows("cancellation")[1]!.status };
+}
+
+test("a correction waits for the task it replaces while that task is still being sent", async () => {
+  const { c, cancellation } = await correctDuringSend();
+  expect(cancellation).toBe("cancelled");
   await until(() => c.outcomes().length === 2, "both outcomes");
   expect(c.outcomes()).toEqual(["cancelled", "The Brain answered."]);
   expect(c.prompts.at(-1)).toContain("Scroll down.");
+});
+
+test("a deferred cancel the operator refuses is not reported as cancelled", async () => {
+  const { c, cancellation } = await correctDuringSend(true);
+  expect(cancellation).toBe("failed");
+  expect(c.outcomes()).not.toContain("cancelled");
 });
 
 test("again repeats the last scroll while the same window is in front", async () => {
