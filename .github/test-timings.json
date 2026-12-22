@@ -426,7 +426,6 @@
     "apps/control/src/project-directory.test.ts": 11,
     "apps/desktop/src/github-preview.test.ts": 11,
     "apps/desktop/src/onnx-assets.test.ts": 11,
-    "scripts/camera-eval/cached-vision.test.ts": 11,
     "scripts/voice-desktop-harness-status.test.ts": 11,
     "apps/desktop/src/call-device.test.ts": 10,
     "apps/desktop/src/mediapipe-assets.test.ts": 10,
