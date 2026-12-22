@@ -161,7 +161,8 @@ const authenticate: OperatorRuntimeOptions["authenticate"] = () => ({
   ownedDesktop: true,
 });
 
-async function call({ on = true } = {}) {
+/** `admitted` holds the first prompt's send on its way to the operator. */
+async function call({ on = true, admitted }: { on?: boolean; admitted?: Promise<void> } = {}) {
   const profile = mkdtempSync(join(tmpdir(), "overseer-desktop-eval-"));
   cleanups.push(() => rmSync(profile, { recursive: true, force: true }));
   const trace = join(profile, "trace.jsonl");
@@ -188,6 +189,19 @@ async function call({ on = true } = {}) {
     projectId: BRAIN_PROJECT_ID,
     transcripts: ledger.brainTranscripts.transcripts,
   });
+  let sends = 0;
+  if (admitted) {
+    const create = manager.create.bind(manager);
+    manager.create = async (...args) => {
+      const operator = await create(...args);
+      const dispatch = operator.dispatch.bind(operator);
+      operator.dispatch = async (action, context) => {
+        if (action.kind === "prompt" && ++sends === 1) await admitted;
+        return dispatch(action, context);
+      };
+      return operator;
+    };
+  }
   const operators = new OperatorDrivers(
     {
       deleteTarget: async (target) => ({ kind: "verified-absent", target }),
@@ -353,6 +367,7 @@ async function call({ on = true } = {}) {
     ask,
     events,
     outcomes,
+    sends: () => sends,
     computerUse,
     delegate: (id: string) =>
       push!({ type: "session.delegation.created", delegation: { id, type: "delegation" } }),
@@ -597,6 +612,26 @@ test("a phrase during a running Mac task is judged as a correction", async () =>
   expect(c.outcomes()[0]).toBe("cancelled");
   expect(c.prompts.at(-1)).toContain("Scroll down.");
   expect(c.mac.inputs).toEqual([]);
+});
+
+test("a correction waits for the task it replaces, even while that task is still being sent", async () => {
+  const admitted = Promise.withResolvers<void>();
+  const c = await call({ admitted: admitted.promise });
+  c.hear("Read me the headline.");
+  await until(() => c.sends() === 1, "the first send");
+  c.state.intent = "desktop_followup";
+  c.hear("Scroll down.");
+  await until(
+    () => c.rows().filter((row) => row.kind === "request" && row.status === "start").length === 2,
+    "the correction",
+  );
+  await Bun.sleep(60);
+  expect(c.reports()).toEqual([]);
+
+  admitted.resolve();
+  await until(() => c.outcomes().length === 2, "both outcomes");
+  expect(c.outcomes()).toEqual(["cancelled", "The Brain answered."]);
+  expect(c.prompts.at(-1)).toContain("Scroll down.");
 });
 
 test("again repeats the last scroll while the same window is in front", async () => {
