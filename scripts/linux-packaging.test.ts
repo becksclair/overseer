@@ -34,6 +34,9 @@ async function makeTempDir(prefix: string): Promise<string> {
   return dir;
 }
 
+/** For Linux only: building a .deb needs GNU ar. */
+const it = test.skipIf(process.platform !== "linux");
+
 async function makeAppDir(root: string): Promise<string> {
   const appDir = join(root, "Overseer");
   await mkdir(join(appDir, "Helpers"), { recursive: true });
@@ -131,7 +134,7 @@ describe("refreshLinuxDesktopIntegration", () => {
 });
 
 describe("buildLinuxDebPackage", () => {
-  test("builds a real .deb with control scripts, app bundle, symlink, icon, and desktop entry", async () => {
+  it("builds a real .deb with control scripts, app bundle, symlink, icon, and desktop entry", async () => {
     const root = await makeTempDir("overseer-deb-test-");
     const appDir = await makeAppDir(root);
     const outputPath = join(root, "out", "overseer_10.23.0_amd64.deb");
@@ -198,7 +201,7 @@ describe("buildLinuxDebPackage", () => {
     expect(desktopEntry).toContain("StartupWMClass=com.heliasar.overseer\n");
   }, 20_000);
 
-  test("maps arm64 and uses the pure tar/ar fallback when dpkg-deb is unavailable", async () => {
+  it("maps arm64 and uses the pure tar/ar fallback when dpkg-deb is unavailable", async () => {
     const root = await makeTempDir("overseer-deb-fallback-");
     const appDir = await makeAppDir(root);
     const outputPath = join(root, "overseer_10.23.0_arm64.deb");
