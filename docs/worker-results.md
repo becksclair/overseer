@@ -1,7 +1,5 @@
 # Worker results and worker models
 
-Prototype. It is not released.
-
 A background worker reads the bulky material and returns a short result. Kate keeps the result, uses
 it as her answer and goes back to the worker for a detail it left out. Settings decide which model
 does which kind of work.
@@ -127,12 +125,14 @@ refused save and a change made on another device.
 
 ## What is not
 
-- **No model has run with this.** Whether workers file good reports, whether Kate uses a valid result
-  every time, and whether she picks the right profile are untested. In the experiment, one valid
-  result was ignored and one empty result left a request unhandled. The wording addresses both cases
-  and the evidence is still to come.
-- **No live call was placed**, so nobody has listened to how she uses a result.
-- **The iPad app was compiled for the simulator**, but nobody has used the page in it.
+- **No model has filed or used a result yet.** Whether workers file good reports, whether Kate uses a
+  valid result every time, and whether she picks the right profile are untested. In the experiment, one
+  valid result was ignored and one empty result left a request unhandled. The wording addresses both
+  cases and the evidence is still to come.
+- **No live call has used a result**, so nobody has listened to how she speaks about one.
+- **No real call to a business has run on the Business calls profile.**
+- **The settings page has not been checked by hand on iPad or Mac.** The iPad app compiles for the
+  simulator.
 - **General workers have no tools for reading.** Kate still has to paste local material into the
   request, so the saving applies to plugin workers and to follow-ups. Giving general workers read
   access widens what they can reach and is a separate decision.
