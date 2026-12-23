@@ -39,7 +39,7 @@ export async function includeCurrentModel(
 const effortLabel = (value: string) =>
   value === "xhigh" ? "Extra High" : value.charAt(0).toUpperCase() + value.slice(1);
 
-function fillSelect(
+export function fillSelect(
   select: HTMLSelectElement,
   entries: ReadonlyArray<{ id: string; label: string }>,
   value: string | undefined,
@@ -61,21 +61,56 @@ const brainBindings = new WeakMap<HTMLSelectElement, AbortController>();
 type BrainDefaultsFields = Record<"model" | "effort", HTMLSelectElement> &
   Record<"modelField" | "note", HTMLElement>;
 
+type BrainCatalog = Pick<SettingsCapabilities, "brain" | "brains" | "operator">;
+
+/** What the Settings fields for the Brain show or pick, apart from everything else saved for it. */
+export type BrainSelection = { model?: string; speed?: string; effort?: string };
+
+export function brainSelection(
+  operator: OperatorSettings,
+  { brain, brains = [], operator: catalog }: BrainCatalog,
+): BrainSelection {
+  const choice = chosenBrain(operator.options, brains);
+  return {
+    model: choice?.model,
+    speed: choice && chosenBrainSpeed(operator.options, choice),
+    effort: operatorReasoningChoice(operator, catalog, choice ?? brain)?.value,
+  };
+}
+
+/** Applies a pick to `operator`, keeping its other options and what each other model remembers. */
+export function withBrainSelection(
+  operator: OperatorSettings,
+  { model, speed, effort }: BrainSelection,
+  { brain, brains = [], operator: catalog }: BrainCatalog,
+): OperatorSettings {
+  const choice = brains.find((entry) => entry.model === model);
+  if (model !== undefined && !choice) return operator;
+
+  const settings = choice ? brainSettingsFor(operator, choice.model, brains) : operator;
+  const reasoning = operatorReasoningChoice(settings, catalog, choice ?? brain);
+  let next = operator;
+  if (choice) {
+    // The model being left keeps its effort for the next time it is picked.
+    const left = chosenBrain(operator.options, brains)!;
+    const kept = operatorReasoningChoice(operator, catalog, left)?.value;
+    if (kept) next = withBrainEffort(next, left.model, kept);
+    next = withBrainChoice(next, choice.model, speed);
+  }
+  return reasoning && effort !== undefined ? withOperatorOption(next, reasoning.id, effort) : next;
+}
+
 /**
  * Fills the Settings fields for the Brain's model and effort, refilling the effort when the model
- * changes. Each speed a model runs at is its own entry. Returns the operator settings to save.
+ * changes. Each speed a model runs at is its own entry. Returns a reader for what they pick.
  */
 export function bindBrainDefaults(
   fields: BrainDefaultsFields,
-  /** The latest saved settings, read again after each save. */
-  saved: () => OperatorSettings,
-  {
-    brain,
-    brains = [],
-    operator: catalog,
-  }: Pick<SettingsCapabilities, "brain" | "brains" | "operator">,
+  /** The latest settings with every pick so far applied, read again on each change. */
+  latest: () => OperatorSettings,
+  { brain, brains = [], operator: catalog }: BrainCatalog,
   changed: () => void = () => {},
-): () => OperatorSettings {
+): () => BrainSelection {
   const entries = brains.flatMap((choice) =>
     (choice.speeds.length ? choice.speeds : [undefined]).map((speed) => ({
       id: [choice.model, speed?.id].filter(Boolean).join(" "),
@@ -86,22 +121,22 @@ export function bindBrainDefaults(
   );
   const picked = () => entries.find(({ id }) => id === fields.model.value);
   let reasoning: ReturnType<typeof operatorReasoningChoice>;
-  // Each model keeps the effort picked for it, saved or not.
-  const unsaved = new Map<string | undefined, string>();
-  let shown: string | undefined;
   const sync = () => {
-    if (reasoning) unsaved.set(shown, fields.effort.value);
     const { choice, speed } = picked() ?? {};
-    shown = choice?.model;
-    const settings = choice ? brainSettingsFor(saved(), choice.model, brains) : saved();
+    const settings = choice ? brainSettingsFor(latest(), choice.model, brains) : latest();
     reasoning = operatorReasoningChoice(settings, catalog, choice ?? brain);
     const efforts = (reasoning?.values ?? []).map((id) => ({ id, label: effortLabel(id) }));
-    fillSelect(fields.effort, efforts, unsaved.get(shown) ?? reasoning?.value);
+    fillSelect(fields.effort, efforts, reasoning?.value);
     fields.effort.disabled = !reasoning;
 
+    // A pick is not in use until it is saved, so only a Brain with no choices is named here.
     const label = (choice ?? brain)?.model_label;
     fields.note.textContent = [
-      label ? `New chats use ${label}.` : "Applies to new sessions.",
+      choice
+        ? "Applies to new chats."
+        : label
+          ? `New chats use ${label}.`
+          : "Applies to new sessions.",
       choice?.note,
       speed?.note,
       speed && "A new speed also applies to open chats on this model.",
@@ -112,13 +147,14 @@ export function bindBrainDefaults(
     changed();
   };
 
-  const current = chosenBrain(saved().options, brains);
-  const speed = current && chosenBrainSpeed(saved().options, current);
+  const current = brainSelection(latest(), { brain, brains, operator: catalog });
   fields.modelField.hidden = !entries.length;
   fillSelect(
     fields.model,
     entries,
-    entries.find((entry) => entry.choice === current && entry.speed?.id === speed)?.id,
+    entries.find(
+      ({ choice, speed }) => choice.model === current.model && speed?.id === current.speed,
+    )?.id,
   );
   entries.forEach((entry, index) => {
     if (entry.speed) fields.model.options[index]!.dataset.speed = entry.speed.id;
@@ -131,15 +167,11 @@ export function bindBrainDefaults(
   sync();
   return () => {
     const entry = picked();
-    let operator = saved();
-    if (entry) {
-      // The model being left keeps its effort for the next time it is picked.
-      const left = chosenBrain(operator.options, brains)!;
-      const effort = operatorReasoningChoice(operator, catalog, left)?.value;
-      if (effort) operator = withBrainEffort(operator, left.model, effort);
-      operator = withBrainChoice(operator, entry.choice.model, entry.speed?.id);
-    }
-    return reasoning ? withOperatorOption(operator, reasoning.id, fields.effort.value) : operator;
+    return {
+      model: entry?.choice.model,
+      speed: entry?.speed?.id,
+      effort: reasoning && fields.effort.value,
+    };
   };
 }
 

@@ -6,7 +6,7 @@ import {
   type SessionModelUpdate,
   type SettingsCapabilities,
 } from "@overseer/protocol";
-import { bindBrainDefaults, mountBrainModel } from "./operator-picker.ts";
+import { bindBrainDefaults, mountBrainModel, withBrainSelection } from "./operator-picker.ts";
 
 class ElementStub extends EventTarget {
   children: ElementStub[] = [];
@@ -164,12 +164,15 @@ test("Settings lists each speed of a model as its own entry and saves the one pi
   const model = new SelectStub();
   const efforts = new SelectStub();
   const note = { textContent: "" };
+  const catalog = { brains, operator: { providers: [] } } as never;
   const bind = () =>
-    bindBrainDefaults({ model, effort: efforts, modelField: {}, note } as never, () => saved, {
-      brains,
-      operator: { providers: [] },
-    } as never);
-  const save = bind();
+    bindBrainDefaults(
+      { model, effort: efforts, modelField: {}, note } as never,
+      () => saved,
+      catalog,
+    );
+  const picked = bind();
+  const save = () => withBrainSelection(saved, picked(), catalog);
   const options = () => Object.fromEntries(save().options.map(({ id, value }) => [id, value]));
 
   expect(model.options.map((option) => [option.textContent, option.dataset.speed])).toEqual([
@@ -180,7 +183,9 @@ test("Settings lists each speed of a model as its own entry and saves the one pi
   ]);
   expect(model.value).toBe("deepseek ultrafast");
 
+  // Each pick is applied as it is made.
   efforts.pick("none");
+  saved = save();
   model.pick("deepseek priority");
   expect(options().reasoningEffort).toBe("none");
   expect(note.textContent).toContain("Half price.");
@@ -212,12 +217,15 @@ test("each model keeps its own effort, starting from its default", () => {
   };
   const model = new SelectStub();
   const efforts = new SelectStub();
+  const catalog = { brains, operator: { providers: [] } } as never;
   const bind = () =>
-    bindBrainDefaults({ model, effort: efforts, modelField: {}, note: {} } as never, () => saved, {
-      brains,
-      operator: { providers: [] },
-    } as never);
-  let save = bind();
+    bindBrainDefaults(
+      { model, effort: efforts, modelField: {}, note: {} } as never,
+      () => saved,
+      catalog,
+    );
+  let picked = bind();
+  const save = () => withBrainSelection(saved, picked(), catalog);
   expect(efforts.value).toBe("low");
 
   model.pick("glm ultrafast");
@@ -226,12 +234,15 @@ test("each model keeps its own effort, starting from its default", () => {
   expect(saved.options).toContainEqual({ id: "reasoningEffort", value: "high" });
 
   // After a reload, the earlier model comes back at the effort it had.
-  save = bind();
+  picked = bind();
   model.pick("deepseek ultrafast");
   expect(efforts.value).toBe("low");
+  saved = save();
   efforts.pick("max");
+  saved = save();
   model.pick("glm ultrafast");
   expect(efforts.value).toBe("high");
+  saved = save();
   model.pick("deepseek ultrafast");
   expect(efforts.value).toBe("max");
   saved = save();

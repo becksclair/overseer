@@ -1,4 +1,6 @@
-import { bindBrainDefaults, mountBrainModel } from "@overseer/ui/operator-picker";
+import { mountBrainModel } from "@overseer/ui/operator-picker";
+import { createVoiceDefaults, settingsScope, settingsScopeFeed } from "@overseer/ui/voice-defaults";
+import { bindVoiceDefaults } from "@overseer/ui/voice-defaults-form";
 import { sessionModelSchema, withoutApparition, apparitionFallback } from "@overseer/protocol";
 import {
   showQuarantinedHistory,
@@ -18,12 +20,7 @@ import "./ambient-app.css";
 import "./analysis-mode-ui.css";
 import "@overseer/ui/glass.css";
 import "@overseer/ui/voice-orb.css";
-import type {
-  EventEnvelope,
-  SessionCatalogStatus,
-  SessionCatalogItem,
-  VoiceSettings,
-} from "@overseer/protocol";
+import type { EventEnvelope, SessionCatalogStatus, SessionCatalogItem } from "@overseer/protocol";
 import {
   actionApprovalControlMessageSchema,
   analysisCompanionControlMessageSchema,
@@ -70,6 +67,7 @@ import type {
   ReminderPauseControlMessage,
   ReminderCreateControlMessage,
   ReminderMoveControlMessage,
+  SettingsCapabilities,
   ClientDeliveryControlClientMessage,
   OwningClientSession,
 } from "@overseer/protocol";
@@ -446,14 +444,6 @@ orbHost.addEventListener("click", (event) => {
 });
 const defaultsForm = element<HTMLFormElement>("#defaults-settings-form");
 const settingsStatus = element<HTMLElement>("#settings-status");
-const personaSelect = element<HTMLSelectElement>("#settings-persona");
-const voiceField = element<HTMLElement>("#settings-voice-field");
-const voiceSelect = element<HTMLSelectElement>("#settings-voice");
-const modelSelect = element<HTMLSelectElement>("#settings-model");
-const speechEagernessSelect = element<HTMLSelectElement>("#settings-speech-eagerness");
-const brainModelSelect = element<HTMLSelectElement>("#settings-brain-model");
-const effortSelect = element<HTMLSelectElement>("#settings-effort");
-let chosenOperatorSettings: (() => VoiceSettings["operator"]) | undefined;
 const cameraSettingsFieldset = element<HTMLFieldSetElement>("#camera-settings-form");
 const cameraEnabledInput = element<HTMLInputElement>("#settings-camera-enabled");
 const cameraFollowInput = element<HTMLInputElement>("#settings-camera-follow");
@@ -711,9 +701,7 @@ let liveContext: LiveContextMeter | undefined;
 let pendingVoiceEndTimer: number | undefined;
 let voiceNativeState = emptyVoiceNativeState();
 let voiceNativeSpeechEpoch = 0;
-let defaultsRevision = 0;
-let defaultsSettings: VoiceSettings | undefined;
-let speechEagernessDefault: VoiceSettings["realtime"]["speech_eagerness"] = "medium";
+let settingsCapabilities: SettingsCapabilities | undefined;
 let settingsPersonas: PhoneLinePersonaOption[] = [];
 let phoneLineOwnerNumbers: string[] = [];
 let phoneLinePaCalendarId: string | null = null;
@@ -939,30 +927,13 @@ function setSettingsStatus(text: string) {
   settingsStatus.textContent = text;
   settingsStatus.hidden = text.length === 0;
 }
-function syncVoiceOptions(personaId: string, preferredVoice?: string) {
-  const persona = settingsPersonas.find((item) => item.id === personaId);
-  const voices = persona?.voices;
-  voiceSelect.replaceChildren();
-  if (voices && voices.length > 1) {
-    for (const voice of voices) option(voiceSelect, voice.id, voice.label);
-    voiceSelect.value =
-      preferredVoice && voices.some((voice) => voice.id === preferredVoice)
-        ? preferredVoice
-        : voices[0]!.id;
-    voiceField.hidden = false;
-    voiceField.style.display = "";
-    refreshEnhancedSelect(voiceSelect);
-  } else {
-    voiceField.hidden = true;
-    voiceField.style.display = "none";
-  }
-}
 function assistantNameForPersona(personaId?: string, displayName?: string): string {
   if (personaId === "base") return "Overseer";
   return displayName?.trim() || "Kate";
 }
 function defaultPersonaName() {
-  const persona = settingsPersonas.find((item) => item.id === defaultsSettings?.persona_id);
+  const personaId = voiceDefaults.view()?.saved.settings.persona_id;
+  const persona = settingsPersonas.find((item) => item.id === personaId);
   return assistantNameForPersona(persona?.id, persona?.displayName);
 }
 function setActiveAssistantName(displayName?: string, personaId?: string) {
@@ -971,6 +942,15 @@ function setActiveAssistantName(displayName?: string, personaId?: string) {
   taskInput.placeholder = `Message ${name}…`;
   taskInput.setAttribute("aria-label", `Message ${name}`);
   questionEyebrow.textContent = `${name} has a question`;
+  publishSettingsScope();
+}
+/** The open or selected conversation, beside the defaults a new one starts with. */
+function publishSettingsScope() {
+  const selected = selectedCatalogItem();
+  const open = identity
+    ? { ...identity, voice: identity.livePersona.voice }
+    : selected && { ...selected, voice: undefined };
+  settingsScopeFeed.set(settingsScope(voiceDefaults.view(), settingsCapabilities, open));
 }
 function syncPhoneLineVoiceSelect(
   personaId: string,
@@ -1262,24 +1242,57 @@ const cameraSettings = cameraSettingsForm({
     camera.setAvailable(setting.camera_capable && setting.camera_enabled);
   },
 });
+const voiceDefaults = createVoiceDefaults({
+  async read() {
+    const result = await window.overseer.settings.defaults();
+    if (!result.available) throw new Error(result.reason);
+    return defaultSettingsRecordSchema.parse(result.body);
+  },
+  async write(request) {
+    const result = await window.overseer.settings.updateDefaults(request);
+    if (result.available)
+      return { kind: "saved", record: defaultSettingsRecordSchema.parse(result.body) };
+    if (result.code === "revision_conflict") {
+      const { current } = (result.body ?? {}) as { current?: unknown };
+      return { kind: "conflict", current: defaultSettingsRecordSchema.safeParse(current).data };
+    }
+    const refused = result.status !== undefined && result.status < 500;
+    return { kind: refused ? "refused" : "unknown", reason: result.reason };
+  },
+  // Picks wait for the first load, which reads the capabilities before the defaults.
+  capabilities: () => settingsCapabilities!,
+  onSaved() {
+    // The daemon drops its warm connections on every settings change.
+    desktopPrewarmer.invalidate();
+    if (!identity && sessionSelection.mode === "new") setActiveAssistantName(defaultPersonaName());
+  },
+});
+const voiceDefaultsForm = bindVoiceDefaults({
+  defaults: voiceDefaults,
+  elements: {
+    persona: element("#settings-persona"),
+    voiceField: element("#settings-voice-field"),
+    voice: element("#settings-voice"),
+    model: element("#settings-model"),
+    pacing: element("#settings-speech-eagerness"),
+    brainModelField: element("#settings-brain-model-field"),
+    brainModel: element("#settings-brain-model"),
+    effort: element("#settings-effort"),
+    note: element("#defaults-settings-form .settings-note"),
+  },
+  personas: privatePersonasForPicker,
+  modelLabel: (model) => `${model.label} (${model.id})`,
+  status: setSettingsStatus,
+  refreshSelect: refreshEnhancedSelect,
+});
+voiceDefaults.subscribe(publishSettingsScope);
 async function loadSettings() {
-  const [capabilitiesResult, defaultsResult] = await Promise.all([
-    window.overseer.settings.capabilities(undefined, false, true),
-    window.overseer.settings.defaults(),
-  ]);
-  if (!capabilitiesResult.available) throw new Error(capabilitiesResult.reason);
-  if (!defaultsResult.available) throw new Error(defaultsResult.reason);
-  const capabilities = settingsCapabilitiesSchema.parse(capabilitiesResult.body);
-  const defaults = defaultSettingsRecordSchema.parse(defaultsResult.body);
-  defaultsRevision = defaults.revision;
-  defaultsSettings = defaults.settings;
+  const result = await window.overseer.settings.capabilities(undefined, false, true);
+  if (!result.available) throw new Error(result.reason);
+  const capabilities = settingsCapabilitiesSchema.parse(result.body);
+  settingsCapabilities = capabilities;
   settingsPersonas = capabilities.personas;
-  personaSelect.replaceChildren();
-  for (const persona of privatePersonasForPicker(
-    capabilities.personas,
-    defaults.settings.persona_id,
-  ))
-    option(personaSelect, persona.id, `${persona.displayName} · r${persona.revision}`);
+  await voiceDefaults.refresh();
   const loadedPhoneLine = phoneLineSettings.current();
   if (loadedPhoneLine) {
     const inboundSelection = resolvePhoneLinePickerSelection(
@@ -1311,41 +1324,10 @@ async function loadSettings() {
       outboundSelection.voice,
     );
   }
-  modelSelect.replaceChildren();
-  for (const model of capabilities.realtime.models.filter((modelEntry) => modelEntry.selectable))
-    option(modelSelect, model.id, `${model.label} (${model.id})`);
-  speechEagernessSelect.replaceChildren();
-  const speechEagerness = capabilities.realtime.speech_eagerness;
-  speechEagernessDefault = speechEagerness.default;
-  for (const pacing of speechEagerness.options)
-    option(
-      speechEagernessSelect,
-      pacing.id,
-      `${pacing.label}${pacing.id === speechEagerness.default ? " (default)" : ""}`,
-    );
-  chosenOperatorSettings = bindBrainDefaults(
-    {
-      model: brainModelSelect,
-      modelField: element("#settings-brain-model-field"),
-      effort: effortSelect,
-      note: element("#defaults-settings-form .settings-note"),
-    },
-    () => (defaultsSettings ?? defaults.settings).operator,
-    capabilities,
-    () => [brainModelSelect, effortSelect].forEach(refreshEnhancedSelect),
-  );
-  modelSelect.value = defaults.settings.realtime.model;
-  speechEagernessSelect.value =
-    defaults.settings.realtime.speech_eagerness ?? speechEagerness.default;
-  personaSelect.value = defaults.settings.persona_id;
-  syncVoiceOptions(defaults.settings.persona_id, defaults.settings.realtime.voice);
-  for (const select of [personaSelect, modelSelect, speechEagernessSelect])
-    refreshEnhancedSelect(select);
+  voiceDefaultsForm.show(capabilities);
   if (!identity && sessionSelection.mode === "new") setActiveAssistantName(defaultPersonaName());
   defaultsForm.hidden = false;
-  setSettingsStatus("");
 }
-personaSelect.addEventListener("change", () => syncVoiceOptions(personaSelect.value));
 phoneInboundPersonaSelect.addEventListener("change", () =>
   syncPhoneLineVoiceSelect(
     phoneInboundPersonaSelect.value,
@@ -2709,6 +2691,7 @@ function renderSessionCatalog(
   let focusedRow: HTMLButtonElement | undefined;
   const selected = selectedCatalogItem();
   updateBrainModel();
+  publishSettingsScope();
   topicPanel.hidden =
     !hasRecordedTopics || running || selected?.provider !== "openai" || !!selected.deletion;
   if (topicPanel.hidden) clearTopics();
@@ -4042,12 +4025,13 @@ function watchDesktopSpeech(source: AudioNode, sink: AudioNode, sessionId: strin
 }
 
 function activeOutputGainDb(): number {
-  const personaId = identity?.persona.id ?? defaultsSettings?.persona_id;
+  const defaults = voiceDefaults.view()?.saved.settings;
+  const personaId = identity?.persona.id ?? defaults?.persona_id;
   if (!personaId) return 0;
   const persona = settingsPersonas.find((item) => item.id === personaId);
   return resolveVoiceOptionOutputGainDb(
     persona?.voices,
-    identity?.livePersona.voice ?? defaultsSettings?.realtime.voice,
+    identity?.livePersona.voice ?? defaults?.realtime.voice,
   );
 }
 
@@ -5362,81 +5346,6 @@ questionForm.addEventListener("submit", (event) => {
   void answerQuestion().catch(showError);
 });
 
-defaultsForm.addEventListener("submit", (event) => {
-  event.preventDefault();
-  if (!defaultsSettings) return;
-  const previousPersonaId = defaultsSettings.persona_id;
-  const previousVoice = defaultsSettings.realtime.voice;
-  const previousSpeechEagerness = defaultsSettings.realtime.speech_eagerness;
-  const {
-    voice: _drop,
-    speech_eagerness: _dropSpeechEagerness,
-    ...restRealtime
-  } = defaultsSettings.realtime;
-  const selectedVoice = !voiceField.hidden && voiceSelect.value ? voiceSelect.value : undefined;
-  const selectedSpeechEagerness =
-    speechEagernessSelect.value && speechEagernessSelect.value !== speechEagernessDefault
-      ? (speechEagernessSelect.value as VoiceSettings["realtime"]["speech_eagerness"])
-      : undefined;
-  const settings: VoiceSettings = {
-    ...defaultsSettings,
-    persona_id: personaSelect.value,
-    realtime: {
-      ...restRealtime,
-      model: modelSelect.value as VoiceSettings["realtime"]["model"],
-      ...(selectedSpeechEagerness ? { speech_eagerness: selectedSpeechEagerness } : {}),
-      ...(selectedVoice ? { voice: selectedVoice } : {}),
-    },
-    operator: chosenOperatorSettings?.() ?? defaultsSettings.operator,
-  };
-  setSettingsStatus("Saving…");
-  void window.overseer.settings
-    .updateDefaults({ expectedRevision: defaultsRevision, settings })
-    .then((result) => {
-      if (!result.available) {
-        setSettingsStatus(
-          result.code === "revision_conflict" ? "Conflict: reload defaults" : result.reason,
-        );
-        return;
-      }
-      const body = defaultSettingsRecordSchema.parse(result.body);
-      defaultsRevision = body.revision;
-      defaultsSettings = body.settings;
-      desktopPrewarmer.invalidate();
-      const personaChanged = body.settings.persona_id !== previousPersonaId;
-      const voiceChanged = body.settings.realtime.voice !== previousVoice;
-      const speechEagernessChanged =
-        body.settings.realtime.speech_eagerness !== previousSpeechEagerness;
-      const activePersonaId = identity?.persona.id ?? selectedCatalogItem()?.persona.id;
-      const usesDifferentPersona =
-        activePersonaId !== undefined && activePersonaId !== body.settings.persona_id;
-      if (
-        (personaChanged || voiceChanged || speechEagernessChanged || usesDifferentPersona) &&
-        !running &&
-        activeTaskId === undefined
-      ) {
-        const name = defaultPersonaName();
-        setSessionSelection(createNewSessionSelection());
-        if (identity) {
-          identity = undefined;
-          void window.overseer.control.disconnect();
-        }
-        clearWorkStatus();
-        setActiveAssistantName(name);
-        clearTimeline(`Message ${name} or start a voice call.`);
-        renderSessionCatalog();
-        setSettingsStatus(`Saved — next call uses ${name}`);
-      } else {
-        setSettingsStatus("Saved");
-      }
-    })
-    .catch((error) => {
-      setSettingsStatus(
-        `Error: ${error instanceof Error ? error.message : "settings update failed"}`,
-      );
-      showError(error);
-    });
-});
 cameraEnabledInput.addEventListener("change", () => {
   desktopPrewarmer.invalidate();
   void cameraSettings.update({ cameraEnabled: cameraEnabledInput.checked }).catch((error) => {

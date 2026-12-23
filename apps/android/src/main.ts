@@ -88,7 +88,9 @@ import {
   type AcceptanceTaskEvent,
 } from "./acceptance-task-events.ts";
 import { showQuarantinedHistory, mountChatPreferences, mountChatTimeline } from "@overseer/ui/chat";
-import { bindBrainDefaults, mountBrainModel } from "@overseer/ui/operator-picker";
+import { mountBrainModel } from "@overseer/ui/operator-picker";
+import { createVoiceDefaults, settingsScope, settingsScopeFeed } from "@overseer/ui/voice-defaults";
+import { bindVoiceDefaults } from "@overseer/ui/voice-defaults-form";
 import { mountChatDrawer } from "./chat-drawer.ts";
 import { mountComposerAttachments } from "./composer-attachments.ts";
 import {
@@ -183,7 +185,7 @@ import { createAnalysisModeAudioGate } from "@overseer/ui/analysis-mode-audio-ga
 import { playAnalysisTransitionTone } from "@overseer/ui/analysis-mode-sound";
 import { createAnalysisModeSwapQueue } from "@overseer/ui/analysis-mode-swap";
 import { createAnalysisModeControl } from "./analysis-mode-control.ts";
-import { enhanceNativeSelects } from "@overseer/ui/select-enhancer";
+import { enhanceNativeSelects, refreshEnhancedSelect } from "@overseer/ui/select-enhancer";
 import "@overseer/ui/voice-orb.css";
 
 type EnrollmentStatus = {
@@ -677,16 +679,15 @@ const prewarm = createMobilePrewarmController({
 });
 const clearPrewarmedOpenAiMedia = prewarm.clear;
 const schedulePrewarmOpenAiMedia = prewarm.schedule;
-let cachedSettingsPersonas: SettingsCapabilities["personas"] = [];
-let cachedDefaultPersonaId: string | undefined;
-let cachedDefaultVoiceId: string | undefined;
+let settingsCapabilities: SettingsCapabilities | undefined;
 
 function activeAndroidOutputGain(session?: OwningClientSession): number {
-  const personaId = session?.persona.id ?? thread.identity?.persona.id ?? cachedDefaultPersonaId;
+  const defaults = voiceDefaults.view()?.saved.settings;
+  const personaId = session?.persona.id ?? thread.identity?.persona.id ?? defaults?.persona_id;
   if (!personaId) return 1;
-  const persona = cachedSettingsPersonas.find((item) => item.id === personaId);
+  const persona = settingsCapabilities?.personas.find((item) => item.id === personaId);
   const voiceId =
-    session?.livePersona.voice ?? thread.identity?.livePersona.voice ?? cachedDefaultVoiceId;
+    session?.livePersona.voice ?? thread.identity?.livePersona.voice ?? defaults?.realtime.voice;
   const gainDb = resolveVoiceOptionOutputGainDb(persona?.voices, voiceId);
   return dbToLinearGain(gainDb);
 }
@@ -1469,6 +1470,19 @@ function setActiveAssistantName(displayName?: string, personaId?: string) {
   chatTimeline.setAssistantName(name);
   taskInput.placeholder = `Message ${name}…`;
   taskInput.setAttribute("aria-label", `Message ${name}`);
+  publishSettingsScope();
+}
+/** The open or selected conversation, beside the defaults a new one starts with. */
+function publishSettingsScope() {
+  const { identity, target } = thread;
+  // Without a target, the next call starts a new chat even if the list still highlights one.
+  const selected =
+    target &&
+    [...catalog, selectedCatalogRecord].find((item) => item?.sessionId === target.sessionId);
+  const open = identity
+    ? { ...identity, voice: identity.livePersona.voice }
+    : selected && { ...selected, voice: undefined };
+  settingsScopeFeed.set(settingsScope(voiceDefaults.view(), settingsCapabilities, open));
 }
 
 const androidPlanApi: PlanChecklistPanelApi = {
@@ -1595,6 +1609,7 @@ function lastResumableThread() {
 }
 
 function renderCatalog() {
+  publishSettingsScope();
   sessionsRoot.replaceChildren();
   for (const item of catalog) {
     const row = document.createElement("article");
@@ -3972,197 +3987,103 @@ function offerProviders(providers: SettingsCapabilities["realtime"]["providers"]
   providerChoice.hidden = newProvider.options.length < 2;
 }
 
+const voiceDefaults = createVoiceDefaults({
+  read: async () => defaultSettingsRecordSchema.parse(await Native.getDefaultSettings()),
+  async write(request) {
+    try {
+      const record = await Native.patchDefaultSettings(request);
+      return { kind: "saved", record: defaultSettingsRecordSchema.parse(record) };
+    } catch (error) {
+      const code = String((error as { code?: unknown } | undefined)?.code);
+      if (code === "HTTP_409") return { kind: "conflict" };
+      // The native bridge passes on the status but not the service's own message.
+      if (/^HTTP_4\d\d$/.test(code))
+        return { kind: "refused", reason: "Overseer did not accept this choice." };
+      return { kind: "unknown", reason: "Could not reach Overseer." };
+    }
+  },
+  // Picks wait for the first load, which reads the capabilities before the defaults.
+  capabilities: () => settingsCapabilities!,
+  onSaved() {
+    // The daemon drops its warm connections on every settings change.
+    if (voiceCall.phase === "idle") clearPrewarmedOpenAiMedia();
+    showDefaultAssistantName();
+  },
+});
+voiceDefaults.subscribe(publishSettingsScope);
+
+/** Names the persona a new chat starts with, unless a chat with its own is open. */
+function showDefaultAssistantName() {
+  const personaId = voiceDefaults.view()?.saved.settings.persona_id;
+  if (!personaId || thread.identity || voiceCall.phase !== "idle") return;
+  const persona = settingsCapabilities?.personas.find((item) => item.id === personaId);
+  setActiveAssistantName(persona?.displayName, personaId);
+}
+
+const settingsSelect = (id: string) => Object.assign(document.createElement("select"), { id });
+let voiceDefaultsForm: ReturnType<typeof bindVoiceDefaults> | undefined;
+function createVoiceDefaultsForm() {
+  const persona = settingsSelect("settings-persona");
+  const voiceSelect = settingsSelect("settings-voice");
+  const model = settingsSelect("settings-model");
+  const speechEagerness = settingsSelect("settings-speech-eagerness");
+  const brainModelSelect = settingsSelect("settings-brain-model");
+  const effort = settingsSelect("settings-effort");
+  const note = document.createElement("small");
+  const voiceField = labelled("Voice", voiceSelect);
+  const brainModelField = labelled("Brain model", brainModelSelect);
+
+  const form = document.createElement("form");
+  form.className = "settings-form";
+  form.append(
+    labelled("Persona", persona),
+    voiceField,
+    labelled("Voice model", model),
+    labelled("Reply pacing", speechEagerness),
+    brainModelField,
+    labelled("Operator effort", effort),
+    note,
+  );
+  $("#settings").replaceChildren(form);
+  enhanceNativeSelects(form);
+  return bindVoiceDefaults({
+    defaults: voiceDefaults,
+    elements: {
+      persona,
+      voiceField,
+      voice: voiceSelect,
+      model,
+      pacing: speechEagerness,
+      brainModelField,
+      brainModel: brainModelSelect,
+      effort,
+      note,
+    },
+    personas: androidPrivatePersonasForPicker,
+    status: (text) => {
+      $("#settings-result").textContent = text;
+    },
+    refreshSelect: refreshEnhancedSelect,
+  });
+}
+// Reread on each opening, so a choice saved on another device is shown.
+new MutationObserver(() => {
+  if (enrolled && voiceDefaultsForm && document.documentElement.dataset.panel === "settings")
+    void voiceDefaults.refresh().catch(() => {
+      $("#settings-result").textContent = "Could not check for newer settings.";
+    });
+}).observe(document.documentElement, { attributeFilter: ["data-panel"] });
+
 async function loadSettings() {
   const capabilities = settingsCapabilitiesSchema.parse(
     await Native.getSettingsCapabilities({ includeBrain: true }),
   );
-  cachedSettingsPersonas = capabilities.personas;
+  settingsCapabilities = capabilities;
   offerProviders(capabilities.realtime.providers);
-  let defaults = defaultSettingsRecordSchema.parse(await Native.getDefaultSettings());
-  cachedDefaultPersonaId = defaults.settings.persona_id;
-  cachedDefaultVoiceId = defaults.settings.realtime.voice;
-  const root = $("#settings");
-  const settingsResult = $("#settings-result");
-  const personaName = (personaId: string) =>
-    assistantNameForPersona(
-      personaId,
-      capabilities.personas.find((item) => item.id === personaId)?.displayName,
-    );
-  const render = () => {
-    root.replaceChildren();
-    const form = document.createElement("form");
-    form.className = "settings-form";
-    const model = document.createElement("select");
-    const persona = document.createElement("select");
-    androidPrivatePersonasForPicker(capabilities.personas, defaults.settings.persona_id).forEach(
-      (item) =>
-        persona.add(
-          new Option(
-            `${item.displayName} · r${item.revision}`,
-            item.id,
-            item.id === defaults.settings.persona_id,
-            item.id === defaults.settings.persona_id,
-          ),
-        ),
-    );
-    const voiceSelect = document.createElement("select");
-    const voiceField = labelled("Voice", voiceSelect);
-    const syncVoices = (preferredVoice?: string) => {
-      const selectedPersona = capabilities.personas.find((item) => item.id === persona.value);
-      const voices = selectedPersona?.voices;
-      voiceSelect.replaceChildren();
-      if (voices && voices.length > 1) {
-        for (const item of voices) voiceSelect.add(new Option(item.label, item.id));
-        voiceSelect.value =
-          preferredVoice && voices.some((item) => item.id === preferredVoice)
-            ? preferredVoice
-            : voices[0]!.id;
-        voiceField.hidden = false;
-      } else {
-        voiceField.hidden = true;
-      }
-    };
-    persona.addEventListener("change", () => {
-      syncVoices();
-      settingsResult.textContent = "";
-    });
-    syncVoices(defaults.settings.realtime.voice);
-    capabilities.realtime.models
-      .filter((item) => item.selectable)
-      .forEach((item) =>
-        model.add(
-          new Option(
-            item.label,
-            item.id,
-            item.id === defaults.settings.realtime.model,
-            item.id === defaults.settings.realtime.model,
-          ),
-        ),
-      );
-    const speechEagerness = document.createElement("select");
-    const speechEagernessCapabilities = capabilities.realtime.speech_eagerness;
-    speechEagernessCapabilities.options.forEach((item) =>
-      speechEagerness.add(
-        new Option(
-          `${item.label}${item.id === speechEagernessCapabilities.default ? " (default)" : ""}`,
-          item.id,
-          item.id ===
-            (defaults.settings.realtime.speech_eagerness ?? speechEagernessCapabilities.default),
-          item.id ===
-            (defaults.settings.realtime.speech_eagerness ?? speechEagernessCapabilities.default),
-        ),
-      ),
-    );
-    const modelChoice = document.createElement("select");
-    const effort = document.createElement("select");
-    const brainNote = document.createElement("small");
-    const brainModelField = labelled("Brain model", modelChoice);
-    const chosenOperatorSettings = bindBrainDefaults(
-      {
-        model: modelChoice,
-        modelField: brainModelField,
-        effort,
-        note: brainNote,
-      },
-      () => defaults.settings.operator,
-      capabilities,
-    );
-    form.append(
-      labelled("Persona", persona),
-      voiceField,
-      labelled("Voice model", model),
-      labelled("Reply pacing", speechEagerness),
-      brainModelField,
-      labelled("Operator effort", effort),
-      brainNote,
-    );
-    const save = document.createElement("button");
-    save.type = "submit";
-    save.textContent = "Save defaults";
-    form.append(save);
-    form.addEventListener("change", () => {
-      settingsResult.textContent = "";
-    });
-    form.addEventListener("submit", async (event) => {
-      event.preventDefault();
-      const previousPersonaId = defaults.settings.persona_id;
-      const previousVoice = defaults.settings.realtime.voice;
-      const previousSpeechEagerness = defaults.settings.realtime.speech_eagerness;
-      const selectedPersona = capabilities.personas.find((item) => item.id === persona.value);
-      const selectedVoices = selectedPersona?.voices;
-      const selectedVoice =
-        selectedVoices && selectedVoices.length > 1 && voiceSelect.value
-          ? voiceSelect.value
-          : undefined;
-      const selectedSpeechEagerness =
-        speechEagerness.value &&
-        speechEagerness.value !== capabilities.realtime.speech_eagerness.default
-          ? (speechEagerness.value as VoiceSettings["realtime"]["speech_eagerness"])
-          : undefined;
-      const {
-        voice: _drop,
-        speech_eagerness: _dropSpeechEagerness,
-        ...restRealtime
-      } = defaults.settings.realtime;
-      defaults = defaultSettingsRecordSchema.parse(
-        await Native.patchDefaultSettings({
-          expectedRevision: defaults.revision,
-          settings: {
-            ...defaults.settings,
-            persona_id: persona.value,
-            realtime: {
-              ...restRealtime,
-              model: model.value as VoiceSettings["realtime"]["model"],
-              ...(selectedSpeechEagerness ? { speech_eagerness: selectedSpeechEagerness } : {}),
-              ...(selectedVoice ? { voice: selectedVoice } : {}),
-            },
-            operator: chosenOperatorSettings(),
-          },
-        }),
-      );
-      const personaChanged = defaults.settings.persona_id !== previousPersonaId;
-      const voiceChanged = defaults.settings.realtime.voice !== previousVoice;
-      const speechEagernessChanged =
-        defaults.settings.realtime.speech_eagerness !== previousSpeechEagerness;
-      cachedDefaultPersonaId = defaults.settings.persona_id;
-      cachedDefaultVoiceId = defaults.settings.realtime.voice;
-      const activePersonaId = thread.identity?.persona.id ?? selectedCatalogRecord?.persona.id;
-      const usesDifferentPersona =
-        activePersonaId !== undefined && activePersonaId !== defaults.settings.persona_id;
-      const nextName = personaName(defaults.settings.persona_id) ?? "Kate";
-      if (
-        (personaChanged || voiceChanged || speechEagernessChanged || usesDifferentPersona) &&
-        voiceCall.phase === "idle" &&
-        activeTaskId === undefined &&
-        !lifecycleBusy
-      ) {
-        thread.forget();
-        clearPrewarmedOpenAiMedia();
-        liveCamera.invalidateOwnerProfile();
-        await Native.disconnectControl().catch(() => ({ closed: false }));
-        selectedSessionId = undefined;
-        selectedCatalogRecord = undefined;
-        localStorage.removeItem("overseer:android:selected-session");
-        stagedGeminiSnapshot = undefined;
-        lastGeminiContextDelivery = undefined;
-        pendingGeminiSessionIdentity = undefined;
-        deliveryController.reset();
-        clearTask();
-        clearChat();
-        clearWorkStatus();
-        setSessionConnection();
-        setActiveAssistantName(nextName);
-        renderCatalog();
-        settingsResult.textContent = `Defaults saved — next call uses ${nextName}`;
-      } else {
-        settingsResult.textContent = "Defaults saved";
-      }
-      render();
-    });
-    enhanceNativeSelects(form);
-    root.append(form);
-  };
-  render();
+  await voiceDefaults.refresh();
+  voiceDefaultsForm ??= createVoiceDefaultsForm();
+  voiceDefaultsForm.show(capabilities);
+  showDefaultAssistantName();
   const phoneLineRoot = $("#phone-line-settings");
   const phoneLineResult = $("#phone-line-settings-result");
   await renderAndroidPhoneLineSettings({
@@ -4203,8 +4124,6 @@ async function loadSettings() {
         ? phoneLineController.configureAllowBluetoothListenIn(allow)
         : Promise.resolve(null),
   });
-  if (!thread.identity && voiceCall.phase === "idle")
-    setActiveAssistantName(personaName(defaults.settings.persona_id));
 }
 function labelled(text: string, control: HTMLElement) {
   const label = document.createElement("label");

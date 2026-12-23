@@ -663,7 +663,6 @@ try {
       const saveBrain = async (name) => {
         await brainModel.click();
         await page.getByRole("option", { name, exact: true }).click();
-        await panel.locator("#save-defaults").click();
         await page.waitForFunction(() =>
           document.querySelector("#settings-status").textContent.startsWith("Saved"),
         );

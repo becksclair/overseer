@@ -216,7 +216,6 @@ SOFTWARE.
 }
 
 :is(.session-library, #sessions-panel) #new-session,
-.settings-panel button#save-defaults,
 .phone-line-panel button#save-phone-line-settings,
 .problem-report-dialog .report-actions .report-send {
   background: var(--glass-rose);
@@ -366,6 +365,26 @@ button[data-glass-host]:focus-visible {
   min-height: 34px;
   font-size: 14px;
 }
+.settings-problem {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  grid-column: 1 / -1;
+  color: var(--halo-red, var(--glass-danger));
+  font-size: 13px;
+  line-height: 1.4;
+}
+.settings-problem[hidden] {
+  display: none;
+}
+.settings-problem span {
+  flex: 1 1 200px;
+}
+.settings-problem div {
+  display: flex;
+  gap: 8px;
+}
 .settings-panel .settings-form .button {
   justify-self: end;
   min-width: 108px;
@@ -412,6 +431,10 @@ button[data-glass-host]:focus-visible {
   padding: 14px;
   background: var(--glass-field);
   margin-bottom: 12px;
+}
+.settings-panel .settings-form .settings-problem .button {
+  min-height: 34px;
+  margin: 0;
 }
 .problem-report-dialog textarea:focus-visible {
   outline: 2px solid var(--t3-focus);
