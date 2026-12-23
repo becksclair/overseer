@@ -4251,7 +4251,7 @@ const calendarPermission = $<HTMLButtonElement>("#calendar-permission");
 const calendarSelection = $<HTMLButtonElement>("#calendar-selection");
 if (isIPad) {
   $("#calendar-help").textContent =
-    "At call start, share event titles and times from calendars you choose for the past two days, today and the next three days. iPadOS requires Full Access to read events. Overseer never edits them.";
+    "During private calls, share event titles and times from calendars you choose for the past two days, today and the next three days, including changes. iPadOS requires Full Access to read events. Overseer never edits them.";
 }
 async function configureCalendar(options: { enabled?: boolean; settings?: boolean } = {}) {
   const value = await Native.callCalendar(options);

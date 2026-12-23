@@ -26,7 +26,7 @@ final class AssistantVoiceControl extends WebSocketListener {
     private final SecureCredentialPlugin.DeviceConfig device;
     private final Handler main;
     private final ControlResume session;
-    private WebSocket socket;
+    private volatile WebSocket socket;
 
     AssistantVoiceControl(AssistantVoice owner, SecureCredentialPlugin.DeviceConfig device,
                           Handler main, String sessionId, String callId) {
@@ -134,9 +134,12 @@ final class AssistantVoiceControl extends WebSocketListener {
         });
     }
 
-    void sendCalendar(String frame) { if (socket != null) socket.send(frame); }
+    boolean send(JSONObject frame) { return send(frame.toString()); }
 
-    boolean send(JSONObject frame) { return socket != null && socket.send(frame.toString()); }
+    boolean send(String frame) {
+        WebSocket open = socket;
+        return open != null && open.send(frame);
+    }
 
     void close() {
         WebSocket closing = socket;

@@ -59,6 +59,7 @@ final class AssistantVoice {
     private boolean offered;
     private boolean focused = true;
     private PhoneLocationFix placeFix;
+    private CallCalendarWatch calendar;
 
     private AssistantVoice(Context app, SecureCredentialPlugin.DeviceConfig device, Consumer<String> status) {
         this.app = app;
@@ -286,9 +287,9 @@ final class AssistantVoice {
         try {
             peer.start(app, this::signal);
             if (calendarRequested) {
-                CallCalendar.snapshot(app, binding.sessionId(), binding.epoch(), text -> MAIN.post(() -> {
-                    if (current == this && controlBinding == binding && unlocked(app)) control.sendCalendar(text);
-                }));
+                // While the phone is locked only a withdrawal may leave it. Unlocking sends the rest.
+                calendar = CallCalendar.watch(app, binding.sessionId(), binding.epoch(), (frame, shared) ->
+                    current == this && (!shared || unlocked(app)) && control.send(frame));
             }
         } catch (RuntimeException | LinkageError unavailable) {
             finish("Unable to start native voice audio.");
@@ -529,6 +530,7 @@ final class AssistantVoice {
         MAIN.removeCallbacks(deadline);
         clearScreenOffer();
         locality.destroy();
+        if (calendar != null) calendar.stop();
         if (placeFix != null) placeFix.cancel();
         if (peer != null) {
             try { peer.dispose(); }
