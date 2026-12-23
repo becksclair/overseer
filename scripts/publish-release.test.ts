@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { createHash, generateKeyPairSync } from "node:crypto";
-import { mkdir, mkdtemp, readlink, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readlink, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -13,6 +13,7 @@ import {
   loadLinuxSigningKey,
   parseRemoteLinuxOut,
   readApkSigner,
+  requestIpadBuild,
   runWithBackgroundTask,
   triggerIpadUpdateAfterPublish,
   verifyPublishedReleaseOverHttps,
@@ -364,14 +365,20 @@ test("verifyPublishedReleaseOverHttps verifies detached .sig and linux feed sign
       androidSigner: "a".repeat(64),
       files,
     };
-    const fetchImpl = (async (url: string | URL) => {
-      const name = String(url).slice(`${baseUrl}/releases/${tag}/`.length);
-      const buf = bodyMap[name];
-      return buf
-        ? new Response(new Uint8Array(buf), { status: 200 })
-        : new Response("missing", { status: 404 });
+    const served = (url: string | URL) =>
+      bodyMap[String(url).slice(`${baseUrl}/releases/${tag}/`.length)];
+    const fetchImpl = (async (url: string | URL, init?: RequestInit) => {
+      const buf = served(url);
+      if (!buf) return new Response("missing", { status: 404 });
+      return new Response(init?.method === "HEAD" ? null : new Uint8Array(buf), {
+        headers: { "content-length": String(buf.byteLength) },
+      });
     }) as unknown as typeof fetch;
-    return { record, fetchImpl };
+    const digestServed = async (url: string) => {
+      const buf = served(url)!;
+      return { sha256: createHash("sha256").update(buf).digest("hex"), size: buf.byteLength };
+    };
+    return { record, fetchImpl, digestServed };
   };
 
   const valid = makeArtifacts();
@@ -381,7 +388,25 @@ test("verifyPublishedReleaseOverHttps verifies detached .sig and linux feed sign
     record: valid.record,
     expectedLinuxPublicKeyBase64: signed.publicKeyBase64,
     fetchImpl: valid.fetchImpl,
+    digestServed: valid.digestServed,
   });
+
+  // Served archives must match both the recorded digest and the size other hosts see.
+  for (const served of [
+    { sha256: "0".repeat(64), size: archiveBytes.byteLength },
+    { sha256: archiveSha, size: archiveBytes.byteLength + 1 },
+  ]) {
+    await expect(
+      verifyPublishedReleaseOverHttps({
+        baseUrl,
+        tag,
+        record: valid.record,
+        expectedLinuxPublicKeyBase64: signed.publicKeyBase64,
+        fetchImpl: valid.fetchImpl,
+        digestServed: async () => served,
+      }),
+    ).rejects.toThrow("HTTPS download failed verification");
+  }
 
   // Tampered detached .sig is rejected even when its SHA-256 matches record.files.
   const wrongSigned = signLinuxReleasePayload(payload, otherPem);
@@ -393,6 +418,7 @@ test("verifyPublishedReleaseOverHttps verifies detached .sig and linux feed sign
       record: badSig.record,
       expectedLinuxPublicKeyBase64: signed.publicKeyBase64,
       fetchImpl: badSig.fetchImpl,
+      digestServed: badSig.digestServed,
     }),
   ).rejects.toThrow("detached Linux signature");
 
@@ -415,6 +441,7 @@ test("verifyPublishedReleaseOverHttps verifies detached .sig and linux feed sign
       record: badFeed.record,
       expectedLinuxPublicKeyBase64: signed.publicKeyBase64,
       fetchImpl: badFeed.fetchImpl,
+      digestServed: badFeed.digestServed,
     }),
   ).rejects.toThrow("Linux feed signature");
 });
@@ -574,4 +601,41 @@ test("triggerIpadUpdateAfterPublish prefers GUI LaunchAgent kickstart on macOS a
     }),
   ).toBe("deferred");
   expect(logs.at(-1)).toContain("deferred");
+});
+
+test("requestIpadBuild leaves a request only when the updater picked it up", async () => {
+  const origin = "https://updates.example.com/overseer/updates";
+  const directory = await mkdtemp(join(tmpdir(), "overseer-ipad-request-"));
+  const requestPath = join(directory, "prepare.json");
+  const identity = { releaseTag: "v10.29.1", sourceCommit: commit };
+  const deps = {
+    platform: "darwin" as const,
+    uid: 501,
+    skip: false,
+    envOrigin: "",
+    configExists: () => true,
+    launchAgentOrigin: () => origin,
+    requestPath,
+  };
+  try {
+    let seen = "";
+    const started = await requestIpadBuild(identity, origin, {
+      ...deps,
+      kickstartLaunchAgent: async () => {
+        seen = await readFile(requestPath, "utf8");
+        return { exitCode: 0 };
+      },
+    });
+    expect(started).toBe(true);
+    expect(JSON.parse(seen)).toEqual({ tag: "v10.29.1", commit });
+
+    const failed = await requestIpadBuild(identity, origin, {
+      ...deps,
+      kickstartLaunchAgent: async () => ({ exitCode: 113 }),
+    });
+    expect(failed).toBe(false);
+    expect(await Bun.file(requestPath).exists()).toBe(false);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });

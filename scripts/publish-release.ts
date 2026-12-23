@@ -1,6 +1,6 @@
 import { $ } from "bun";
 import { createHash } from "node:crypto";
-import { copyFile, mkdir, readdir, readFile, stat } from "node:fs/promises";
+import { copyFile, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { existsSync, readFileSync } from "node:fs";
@@ -15,7 +15,7 @@ import {
   inspectAndroidReleaseIdentity,
   type AndroidReleaseIdentity,
 } from "./android-release-version";
-import { defaultConfigPath, LAUNCH_AGENT_LABEL } from "./ipad-updater";
+import { defaultConfigPath, LAUNCH_AGENT_LABEL, prepareRequestPath } from "./ipad-updater";
 import { readOptionalReleaseConfig, readReleaseConfig, releaseEnvPath } from "./release-config";
 
 const root = resolve(import.meta.dir, "..");
@@ -214,21 +214,39 @@ async function channel(
     .trim();
 }
 
-async function sha256AndSize(stream: ReadableStream<Uint8Array>): Promise<{
-  sha256: string;
-  size: number;
-}> {
-  const hash = createHash("sha256");
-  let size = 0;
-  for await (const chunk of stream) {
-    size += chunk.byteLength;
-    hash.update(chunk);
-  }
-  return { sha256: hash.digest("hex"), size };
+type ServedFile = { sha256: string; size: number };
+
+// The host may not resolve its own tailnet name, so connect to its tailnet address directly.
+const REMOTE_DIGEST_SCRIPT = `
+set -euo pipefail
+address="$(tailscale ip -4 | head -n 1)"
+curl -fsS --proto =https --max-time 300 --resolve "$1:$2:$address" -- "$3" |
+  python3 -c 'import hashlib, sys
+digest, size = hashlib.sha256(), 0
+while chunk := sys.stdin.buffer.read(1 << 20):
+    digest.update(chunk)
+    size += len(chunk)
+print(digest.hexdigest(), size)'
+`;
+
+/** Hash what the release host serves over HTTPS, without pulling it across the slower tailnet. */
+async function digestOnReleaseHost(sshHost: string, url: string): Promise<ServedFile> {
+  const { hostname, port } = new URL(url);
+  const command = `bash -s -- ${[hostname, port || "443", url].map(shellQuote).join(" ")}`;
+  const output = (
+    await $`ssh -o BatchMode=yes -- ${sshHost} ${command} < ${new Response(REMOTE_DIGEST_SCRIPT)}`.quiet()
+  )
+    .text()
+    .trim();
+  const match = /^([a-f0-9]{64}) (\d+)$/.exec(output);
+  if (!match) throw new Error(`Release host returned no digest for ${url}`);
+  return { sha256: match[1]!, size: Number(match[2]) };
 }
 
 async function sha256(stream: ReadableStream<Uint8Array>) {
-  return (await sha256AndSize(stream)).sha256;
+  const hash = createHash("sha256");
+  for await (const chunk of stream) hash.update(chunk);
+  return hash.digest("hex");
 }
 
 /** SDK 37 labels certificates by signature scheme; the same key can occur more than once. */
@@ -272,9 +290,17 @@ export async function verifyPublishedReleaseOverHttps(options: {
   tag: string;
   record: ReleaseRecord;
   expectedLinuxPublicKeyBase64?: string;
+  digestServed: (url: string) => Promise<ServedFile>;
   fetchImpl?: typeof fetch;
 }): Promise<void> {
-  const { baseUrl, tag, record, expectedLinuxPublicKeyBase64, fetchImpl = fetch } = options;
+  const {
+    baseUrl,
+    tag,
+    record,
+    expectedLinuxPublicKeyBase64,
+    digestServed,
+    fetchImpl = fetch,
+  } = options;
   const versionName = tag.slice(1);
   const linuxArch = record.linuxArch;
   const linuxArchiveName = linuxArch
@@ -283,32 +309,39 @@ export async function verifyPublishedReleaseOverHttps(options: {
   const linuxSigName = linuxArchiveName ? `${linuxArchiveName}.sig` : undefined;
   const linuxFeedName = linuxArch ? `linux-${linuxArch}.json` : undefined;
 
-  let linuxArchiveSize: number | undefined;
-  let linuxSigText: string | undefined;
-  let linuxFeedText: string | undefined;
+  const sizes = new Map<string, number>();
+  const texts = new Map<string, string>();
 
-  for (const [name, digest] of Object.entries(record.files)) {
-    const url = `${baseUrl}/releases/${tag}/${name}`;
-    const response = await fetchImpl(url, { redirect: "error", cache: "no-store" });
-    if (response.status !== 200 || !response.body) {
-      throw new Error(`HTTPS download failed verification: ${url}`);
-    }
-    if (name === linuxSigName || name === linuxFeedName) {
-      const bytes = Buffer.from(await response.arrayBuffer());
-      const actualSha = createHash("sha256").update(bytes).digest("hex");
-      if (actualSha !== digest) {
-        throw new Error(`HTTPS download failed verification: ${url}`);
+  await Promise.all(
+    Object.entries(record.files).map(async ([name, digest]) => {
+      const url = `${baseUrl}/releases/${tag}/${name}`;
+      const small = name.endsWith(".json") || name.endsWith(".sig");
+      const response = await fetchImpl(url, {
+        method: small ? "GET" : "HEAD",
+        redirect: "error",
+        cache: "no-store",
+      });
+      if (response.status !== 200) throw new Error(`HTTPS download failed verification: ${url}`);
+
+      let actualSha: string;
+      if (small) {
+        const bytes = Buffer.from(await response.arrayBuffer());
+        actualSha = createHash("sha256").update(bytes).digest("hex");
+        texts.set(name, bytes.toString("utf8"));
+      } else {
+        const served = await digestServed(url);
+        if (Number(response.headers.get("content-length")) !== served.size) {
+          throw new Error(`HTTPS download failed verification: ${url}`);
+        }
+        actualSha = served.sha256;
+        sizes.set(name, served.size);
       }
-      if (name === linuxSigName) linuxSigText = bytes.toString("utf8");
-      else linuxFeedText = bytes.toString("utf8");
-      continue;
-    }
-    const { sha256: actualSha, size } = await sha256AndSize(response.body);
-    if (actualSha !== digest) {
-      throw new Error(`HTTPS download failed verification: ${url}`);
-    }
-    if (name === linuxArchiveName) linuxArchiveSize = size;
-  }
+      if (actualSha !== digest) throw new Error(`HTTPS download failed verification: ${url}`);
+    }),
+  );
+  const linuxArchiveSize = sizes.get(linuxArchiveName ?? "");
+  const linuxSigText = texts.get(linuxSigName ?? "");
+  const linuxFeedText = texts.get(linuxFeedName ?? "");
 
   if (expectedLinuxPublicKeyBase64 !== undefined || record.linuxSigner !== undefined) {
     if (
@@ -530,47 +563,80 @@ export type IpadSyncTriggerDeps = {
 };
 
 /**
- * Triggers an immediate best-effort iPad update after a release activates on Vesper.
- * Prefers `launchctl kickstart` into the macOS GUI LaunchAgent so SSH-triggered publishes
- * run `xcodebuild` / `codesign` inside the Aqua session with login-keychain access instead of
- * failing headless signing, falling back to a direct sync when the LaunchAgent is absent or
- * `OVERSEER_UPDATES_ORIGIN` targets a non-default origin.
+ * Starts the updater inside the macOS GUI session, where `xcodebuild` and `codesign` can reach the
+ * login keychain even for SSH-triggered publishes. A run already in progress is left alone.
+ */
+async function kickstartIpadLaunchAgent(
+  baseUrl: string,
+  deps: IpadSyncTriggerDeps,
+): Promise<boolean> {
+  const platform = deps.platform ?? process.platform;
+  const uid = deps.uid ?? process.getuid?.();
+  const envOrigin = normalizeOrigin(
+    deps.envOrigin !== undefined ? deps.envOrigin : process.env.OVERSEER_UPDATES_ORIGIN,
+  );
+  const launchAgentOrigin = (deps.launchAgentOrigin ?? readLaunchAgentDefaultOrigin)();
+  const originMatchesLaunchAgent =
+    launchAgentOrigin === undefined ? !envOrigin : launchAgentOrigin === normalizeOrigin(baseUrl);
+  if (platform !== "darwin" || uid === undefined || !originMatchesLaunchAgent) return false;
+
+  const kickstart =
+    deps.kickstartLaunchAgent ??
+    (async (target: string) => {
+      const res = await $`launchctl kickstart ${target}`.quiet().nothrow();
+      return { exitCode: res.exitCode };
+    });
+  try {
+    return (await kickstart(`gui/${uid}/${LAUNCH_AGENT_LABEL}`)).exitCode === 0;
+  } catch {
+    return false;
+  }
+}
+
+function ipadUpdateSkipped(deps: IpadSyncTriggerDeps): boolean {
+  const configExists = deps.configExists ?? (() => existsSync(defaultConfigPath()));
+  return (deps.skip ?? process.env.OVERSEER_SKIP_IPAD_UPDATE === "1") || !configExists();
+}
+
+/**
+ * Asks the updater to build the iPad app while the release is still being published. It installs
+ * only once this release is live. The updater removes the request file once it has synced; removing
+ * it earlier withdraws the request.
+ */
+export async function requestIpadBuild(
+  identity: Pick<AndroidReleaseIdentity, "releaseTag" | "sourceCommit">,
+  baseUrl: string,
+  deps: IpadSyncTriggerDeps & { requestPath?: string } = {},
+): Promise<boolean> {
+  if (ipadUpdateSkipped(deps)) return false;
+  const path = deps.requestPath ?? prepareRequestPath();
+  try {
+    const request = { tag: identity.releaseTag, commit: identity.sourceCommit };
+    await writeFile(`${path}.tmp`, `${JSON.stringify(request)}\n`, { mode: 0o600 });
+    await rename(`${path}.tmp`, path);
+    if (await kickstartIpadLaunchAgent(baseUrl, deps)) return true;
+    await rm(path, { force: true });
+  } catch (error) {
+    console.log(`Early iPad build not started: ${(error as Error).message}`);
+  }
+  return false;
+}
+
+/**
+ * Triggers an immediate best-effort iPad update after a release activates on Vesper, falling back
+ * to a direct sync when the LaunchAgent is absent or `OVERSEER_UPDATES_ORIGIN` targets a
+ * non-default origin.
  */
 export async function triggerIpadUpdateAfterPublish(
   tag: string,
   baseUrl: string,
   deps: IpadSyncTriggerDeps = {},
 ): Promise<"skipped" | "kickstarted" | "synced" | "deferred"> {
-  const skip = deps.skip ?? process.env.OVERSEER_SKIP_IPAD_UPDATE === "1";
-  const configExists = deps.configExists ?? (() => existsSync(defaultConfigPath()));
-  if (skip || !configExists()) return "skipped";
-
-  const platform = deps.platform ?? process.platform;
-  const uid = deps.uid ?? process.getuid?.();
+  if (ipadUpdateSkipped(deps)) return "skipped";
   const log = deps.log ?? ((message: string) => console.log(message));
-  const normalizedBaseUrl = normalizeOrigin(baseUrl);
-  const envOrigin = normalizeOrigin(
-    deps.envOrigin !== undefined ? deps.envOrigin : process.env.OVERSEER_UPDATES_ORIGIN,
-  );
-  const launchAgentOrigin = (deps.launchAgentOrigin ?? readLaunchAgentDefaultOrigin)();
-  const originMatchesLaunchAgent =
-    launchAgentOrigin === undefined ? !envOrigin : launchAgentOrigin === normalizedBaseUrl;
-
-  if (platform === "darwin" && uid !== undefined && originMatchesLaunchAgent) {
-    const serviceTarget = `gui/${uid}/${LAUNCH_AGENT_LABEL}`;
-    const kickstart =
-      deps.kickstartLaunchAgent ??
-      (async (target: string) => {
-        const res = await $`launchctl kickstart ${target}`.quiet().nothrow();
-        return { exitCode: res.exitCode };
-      });
-    try {
-      const res = await kickstart(serviceTarget);
-      if (res.exitCode === 0) {
-        log(`Triggered Svartal LaunchAgent (${LAUNCH_AGENT_LABEL}) to sync iPad for ${tag}.`);
-        return "kickstarted";
-      }
-    } catch {}
+  if (await kickstartIpadLaunchAgent(baseUrl, deps)) {
+    log(`Triggered Svartal LaunchAgent (${LAUNCH_AGENT_LABEL}) to sync iPad for ${tag}.`);
+    return "kickstarted";
   }
 
   const runDirectSync =
@@ -625,6 +691,9 @@ async function publish(tag: string) {
   const head = (await $`git rev-parse HEAD`.cwd(root).quiet()).text().trim();
   const args = ["--release-tag", tag, "--source-commit", head];
   const identity = await inspectAndroidReleaseIdentity(args);
+  const started = performance.now();
+  const logStage = (stage: string) =>
+    console.log(`[${((performance.now() - started) / 1000).toFixed(0)}s] ${stage}`);
   let record: ReleaseRecord | null = JSON.parse(await channel(config, "inspect", identity));
   if (record && record.linuxSigner && !config.linuxSigning) {
     throw new Error(
@@ -645,36 +714,45 @@ async function publish(tag: string) {
       );
     }
   }
-  if (!record) {
-    const built = await build(config, identity);
-    await inspectAndroidReleaseIdentity(args);
-    const stage = await channel(config, "stage", identity);
-    if (
-      !stage.startsWith(remoteRoot + "/") ||
-      !/^\.upload-[a-zA-Z0-9_]+$/.test(basename(stage)) ||
-      join(remoteRoot, basename(stage)) !== stage
-    )
-      throw new Error("unexpected remote upload directory");
-    try {
-      const paths = [...Object.keys(built.record.files), "release.json"].map((name) =>
-        join(built.files, name),
-      );
-      await $`rsync -rtp --chmod=F644 -- ${paths} ${`${sshHost}:${stage}/`}`;
-      // mkdtemp creates mode 0700. Make the finished release readable by the static server.
-      await $`ssh -o BatchMode=yes ${sshHost} chmod 755 ${stage}`;
-      record = JSON.parse(await channel(config, "register", identity, stage)) as ReleaseRecord;
-    } finally {
-      await $`ssh -o BatchMode=yes ${sshHost} rm -rf -- ${stage}`.nothrow();
+  const ipadRequested = await requestIpadBuild(identity, baseUrl);
+  try {
+    if (!record) {
+      const built = await build(config, identity);
+      logStage("Built");
+      await inspectAndroidReleaseIdentity(args);
+      const stage = await channel(config, "stage", identity);
+      if (
+        !stage.startsWith(remoteRoot + "/") ||
+        !/^\.upload-[a-zA-Z0-9_]+$/.test(basename(stage)) ||
+        join(remoteRoot, basename(stage)) !== stage
+      )
+        throw new Error("unexpected remote upload directory");
+      try {
+        const paths = [...Object.keys(built.record.files), "release.json"].map((name) =>
+          join(built.files, name),
+        );
+        await $`rsync -rtp --chmod=F644 -- ${paths} ${`${sshHost}:${stage}/`}`;
+        // mkdtemp creates mode 0700. Make the finished release readable by the static server.
+        await $`ssh -o BatchMode=yes ${sshHost} chmod 755 ${stage}`;
+        record = JSON.parse(await channel(config, "register", identity, stage)) as ReleaseRecord;
+      } finally {
+        await $`ssh -o BatchMode=yes ${sshHost} rm -rf -- ${stage}`.nothrow();
+      }
+      logStage("Uploaded");
     }
+    await verifyPublishedReleaseOverHttps({
+      baseUrl,
+      tag,
+      record,
+      expectedLinuxPublicKeyBase64: config.linuxSigning?.publicKeyBase64,
+      digestServed: (url) => digestOnReleaseHost(sshHost, url),
+    });
+    await channel(config, "activate", identity);
+    logStage(`Published ${tag} at ${baseUrl}/stable/`);
+  } catch (error) {
+    if (ipadRequested) await rm(prepareRequestPath(), { force: true });
+    throw error;
   }
-  await verifyPublishedReleaseOverHttps({
-    baseUrl,
-    tag,
-    record,
-    expectedLinuxPublicKeyBase64: config.linuxSigning?.publicKeyBase64,
-  });
-  await channel(config, "activate", identity);
-  console.log(`Published ${tag} at ${baseUrl}/stable/`);
   await triggerIpadUpdateAfterPublish(tag, baseUrl);
 }
 

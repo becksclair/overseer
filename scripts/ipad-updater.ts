@@ -35,6 +35,7 @@ export const ALERT_WINDOW_SEC = DAY_SEC;
 export const ALERT_COOLDOWN_SEC = 6 * 3600;
 export const DEVICE_VERIFY_INTERVAL_SEC = 6 * 3600;
 export const RECENT_ACTIVITY_WINDOW_MS = 60_000;
+const PREPARE_REQUEST_MAX_AGE_MS = 30 * 60_000;
 export const LAUNCH_AGENT_LABEL = "com.heliasar.overseer.ipad-updater";
 export const LEGACY_LAUNCH_AGENT_LABEL = "com.heliasar.overseer.skadi-renew";
 export const DEFAULT_BUNDLE_ID = "com.heliasar.overseer";
@@ -138,6 +139,11 @@ export function legacyStateDir(home = homedir()): string {
 
 export function defaultConfigPath(stateDir = defaultStateDir()): string {
   return join(stateDir, "config.json");
+}
+
+/** The publisher's request to build a release for the iPad while it is still being published. */
+export function prepareRequestPath(stateDir = defaultStateDir()): string {
+  return join(stateDir, "prepare.json");
 }
 
 export function defaultLogsDir(home = homedir()): string {
@@ -500,7 +506,7 @@ export function renderLaunchAgentPlist(options: {
 \t<key>Label</key>
 \t<string>${xmlEscape(label)}</string>
 \t<key>ProcessType</key>
-\t<string>Background</string>
+\t<string>Interactive</string>
 \t<key>Umask</key>
 \t<integer>63</integer>
 \t<key>EnvironmentVariables</key>
@@ -878,6 +884,54 @@ async function fetchStableReleaseFromOrigin(origin: string): Promise<StableRelea
   return parseStableReleaseRecord(JSON.parse(text));
 }
 
+/** Identifies the pending request, or null when there is none or it has expired. */
+async function pendingPrepareRequest(path: string): Promise<number | null> {
+  const info = await stat(path).catch(() => null);
+  return info && Date.now() - info.mtimeMs <= PREPARE_REQUEST_MAX_AGE_MS ? info.mtimeMs : null;
+}
+
+/**
+ * Handles the pending request, then syncs. The publisher's wakeups do nothing while a run is in
+ * progress, so a request that arrived meanwhile gets another round before the updater exits.
+ */
+export async function syncUntilNoRequest(deps: {
+  pendingRequest: () => Promise<number | null>;
+  prepare: (request: number) => Promise<void>;
+  clearRequest: () => Promise<void>;
+  sync: () => Promise<number>;
+}): Promise<number> {
+  for (;;) {
+    const request = await deps.pendingRequest();
+    if (request !== null) await deps.prepare(request);
+    const exitCode = await deps.sync();
+    const latest = await deps.pendingRequest();
+    if (latest === null) return exitCode;
+    if (latest === request) {
+      await deps.clearRequest();
+      return exitCode;
+    }
+  }
+}
+
+/** Wait until a release goes live. Returns false if the publisher gave up first. */
+export async function waitForPublishedRelease(
+  tag: string,
+  deps: {
+    requestPending: () => Promise<boolean>;
+    fetchStableTag: () => Promise<string>;
+    sleep: () => Promise<void>;
+  },
+): Promise<boolean> {
+  for (;;) {
+    // Check the request first, so a release that goes live in between is still noticed.
+    const pending = await deps.requestPending();
+    const stableTag = await deps.fetchStableTag().catch(() => null);
+    if (stableTag === tag) return true;
+    if (!pending) return false;
+    await deps.sleep();
+  }
+}
+
 function provisioningProfilesDir(home = homedir()): string {
   return join(home, "Library", "Developer", "Xcode", "UserData", "Provisioning Profiles");
 }
@@ -1043,6 +1097,19 @@ export async function resolveGitCommitForTarget(
   return commit;
 }
 
+/** Check out a release in a reusable folder, so Bun and Xcode only redo what changed. */
+export async function syncBuildWorkspace(
+  repoPath: string,
+  workspace: string,
+  commit: string,
+): Promise<void> {
+  if (!existsSync(join(workspace, ".git"))) {
+    await $`git clone --quiet --shared --no-checkout ${repoPath} ${workspace}`.quiet();
+  }
+  await $`git -C ${workspace} checkout --quiet --force --detach ${commit}`.quiet();
+  await $`git -C ${workspace} clean -ffdxq -e node_modules`.quiet();
+}
+
 async function verifyBuiltApp(
   appPath: string,
   config: IpadUpdaterConfig,
@@ -1115,32 +1182,29 @@ async function buildCandidateApp(
     plan.targetTag,
     plan.targetCommit,
   );
-  const tempRoot = join(config.stateDir, `build-${Date.now()}-${process.pid}`);
-  await mkdir(tempRoot, { recursive: true, mode: 0o700 });
+  // Xcode ties its build output to absolute paths, so these must stay the same between releases.
+  const workspace = join(config.stateDir, "workspace");
+  const derivedData = join(config.stateDir, "derived");
+  const xcconfigPath = join(config.stateDir, "arcore.xcconfig");
   const heldDir = join(config.stateDir, "held");
   await mkdir(heldDir, { recursive: true, mode: 0o700 });
 
   try {
-    const archivePath = join(tempRoot, "source.tar");
-    await $`git -C ${config.repoPath} archive --format=tar -o ${archivePath} ${commit}`.quiet();
-    await $`tar -xf ${archivePath} -C ${tempRoot}`.quiet();
-    await unlink(archivePath);
+    log(`Building ${plan.targetVersion} for the iPad`);
+    await syncBuildWorkspace(config.repoPath, workspace, commit);
 
-    const pkg = JSON.parse(await readFile(join(tempRoot, "package.json"), "utf8")) as {
+    const pkg = JSON.parse(await readFile(join(workspace, "package.json"), "utf8")) as {
       version: string;
     };
     if (pkg.version !== plan.targetVersion) {
       throw new Error(
-        `Archive package.json version (${pkg.version}) does not match target ${plan.targetVersion}`,
+        `Release package.json version (${pkg.version}) does not match target ${plan.targetVersion}`,
       );
     }
 
-    const repoNodeModules = join(config.repoPath, "node_modules");
-    if (existsSync(repoNodeModules)) {
-      await $`/bin/cp -ac ${repoNodeModules} ${join(tempRoot, "node_modules")}`.quiet().nothrow();
-    }
-    await $`bun install --frozen-lockfile`.cwd(tempRoot).quiet();
-    await $`bun run ios:sync`.cwd(tempRoot).quiet();
+    await $`bun install --frozen-lockfile`.cwd(workspace).quiet();
+    await $`bun run ios:sync`.cwd(workspace).quiet();
+    log("Synced web app, starting Xcode");
 
     // Xcode reuses cached profiles even near expiry, so temporarily hold only the matching Skadi-only Personal Team profile.
     if (existsSync(profilesDir)) {
@@ -1170,11 +1234,12 @@ async function buildCandidateApp(
       }
     }
 
-    const derivedData = join(tempRoot, "derived");
     const configuration = "Release";
+    const builtApp = join(derivedData, `Build/Products/${configuration}-iphoneos/App.app`);
+    // Assemble the bundle from scratch so nothing from an earlier release can remain in it.
+    await rm(builtApp, { recursive: true, force: true });
     const xcconfigArgs: string[] = [];
     if (arcoreIosKey) {
-      const xcconfigPath = join(tempRoot, "arcore.xcconfig");
       await writeFile(xcconfigPath, `OVERSEER_ARCORE_IOS_API_KEY = ${arcoreIosKey}\n`, {
         mode: 0o600,
       });
@@ -1203,7 +1268,7 @@ async function buildCandidateApp(
         `CURRENT_PROJECT_VERSION=${plan.targetBuildNumber}`,
         "build",
       ],
-      { cwd: tempRoot, stdout: "pipe", stderr: "pipe" },
+      { cwd: workspace, stdout: "pipe", stderr: "pipe" },
     );
     const [xcodeStdout, xcodeStderr, xcodeExit] = await Promise.all([
       new Response(xcodeProc.stdout).text(),
@@ -1221,7 +1286,6 @@ async function buildCandidateApp(
       );
     }
 
-    const builtApp = join(derivedData, `Build/Products/${configuration}-iphoneos/App.app`);
     const expiresSec = await verifyBuiltApp(builtApp, config, {
       version: plan.targetVersion,
       buildNumber: plan.targetBuildNumber,
@@ -1267,9 +1331,15 @@ async function buildCandidateApp(
     return { appPath: candidatePath, expiresSec, commit };
   } catch (error) {
     await restoreHeldProfiles(config.stateDir, profilesDir);
+    // A damaged cache must not fail every retry. Account problems have nothing to do with it.
+    if (!isXcodeSigningAccountError((error as Error).message)) {
+      await Promise.all(
+        [workspace, derivedData].map((path) => rm(path, { recursive: true, force: true })),
+      );
+    }
     throw error;
   } finally {
-    await rm(tempRoot, { recursive: true, force: true });
+    await rm(xcconfigPath, { force: true });
   }
 }
 
@@ -1551,25 +1621,62 @@ async function runCli(argv: string[]): Promise<number> {
     },
   };
 
-  try {
-    const res = await runIpadSync(
-      { mode, force, deviceName: config.deviceName, targetOverride },
-      deps,
-    );
-    if (res.outcome !== "skipped" && res.outcome !== "checked") {
-      timestampLog(`Result: ${res.outcome} (${res.reason})`);
+  const sync = async () => {
+    try {
+      const res = await runIpadSync(
+        { mode, force, deviceName: config.deviceName, targetOverride },
+        deps,
+      );
+      if (res.outcome !== "skipped" && res.outcome !== "checked") {
+        timestampLog(`Result: ${res.outcome} (${res.reason})`);
+      }
+      return 0;
+    } catch (error) {
+      const reason = (error as Error).message || String(error);
+      timestampLog(`iPad sync deferred: ${reason}`);
+      const receipt = await deps.readReceipt();
+      if (receipt) {
+        const remainingSec = receipt.expires - Math.floor(Date.now() / 1000);
+        await maybeNotifyExpiring(remainingSec, reason);
+      }
+      return 1;
     }
-    return 0;
-  } catch (error) {
-    const reason = (error as Error).message || String(error);
-    timestampLog(`iPad sync deferred: ${reason}`);
-    const receipt = await deps.readReceipt();
-    if (receipt) {
-      const remainingSec = receipt.expires - Math.floor(Date.now() / 1000);
-      await maybeNotifyExpiring(remainingSec, reason);
-    }
-    return 1;
-  }
+  };
+  if (mode !== "sync" || targetTag) return sync();
+
+  const requestPath = prepareRequestPath(stateDir);
+  const pendingRequest = () => pendingPrepareRequest(requestPath);
+  return syncUntilNoRequest({
+    pendingRequest,
+    prepare: async (request) => {
+      let release: StableReleaseRecord;
+      try {
+        release = parseStableReleaseRecord(JSON.parse(await readFile(requestPath, "utf8")));
+      } catch (error) {
+        timestampLog(`Ignoring unreadable build request: ${(error as Error).message}`);
+        return;
+      }
+
+      try {
+        await runIpadSync(
+          { mode: "prepare", force, deviceName: config.deviceName, targetOverride: release },
+          deps,
+        );
+      } catch (error) {
+        timestampLog(`Early iPad build deferred: ${(error as Error).message}`);
+      }
+
+      // Wait even after a failed build, so the sync that follows sees the new release.
+      const live = await waitForPublishedRelease(release.tag, {
+        requestPending: async () => (await pendingRequest()) === request,
+        fetchStableTag: async () => (await deps.fetchStableRelease()).tag,
+        sleep: () => Bun.sleep(2_000),
+      });
+      timestampLog(`${release.tag} ${live ? "is live" : "was not published"}`);
+    },
+    clearRequest: () => unlink(requestPath).catch(() => {}),
+    sync,
+  });
 }
 
 if (import.meta.main) {

@@ -8,9 +8,10 @@ import sys
 import time
 from urllib.request import urlopen
 
-from android_device import CLI_ERRORS, resolve, select
+from android_device import CLI_ERRORS, FocusChanged, resolve, select
 
 APP = "com.heliasar.overseer"
+RETRY_TAP_SECONDS = 5
 INSTALLERS = {
     "com.google.android.packageinstaller",
     "com.android.packageinstaller",
@@ -67,18 +68,24 @@ def check_stable(version):
             raise RuntimeError("The stable Android feed offers a different release")
 
 
-def verify_installer(device, package, since):
-    # Android stages the APK before confirmation, hiding its origin from the final activity.
+def installer_launches(device, packages, since):
     events = device.shell(
         "logcat", "-b", "system", "-d", "-T", since, "-s", "ActivityTaskManager:I"
     )
-    launches = [
+    return [
         line
         for line in events.splitlines()
         if "ActivityTaskManager: START " in line
-        and f"cmp={package}/" in line
-        and f"callingPackage {package} " not in line
+        and any(
+            f"cmp={package}/" in line and f"callingPackage {package} " not in line
+            for package in packages
+        )
     ]
+
+
+def verify_installer(device, package, since):
+    # Android stages the APK before confirmation, hiding its origin from the final activity.
+    launches = installer_launches(device, [package], since)
     if (
         len(launches) != 1
         or f"callingPackage {APP} " not in launches[0]
@@ -106,41 +113,76 @@ def update(device, version, timeout):
     )
     if not interactive:
         check_stable(version)
-    if device.foreground() != APP:
-        device.open(APP)
 
+    opened = False
     offered = None
-    confirmed = False
+    confirmed_in = None
+    tapped_at = 0.0
     deadline = time.monotonic() + timeout
+
+    def step():
+        nonlocal offered, confirmed_in, tapped_at
+        package = device.foreground()
+        # A dialog can swallow a tap. Tap again only if the same dialog is still waiting.
+        retry = package == (confirmed_in or (APP if offered else None))
+        if confirmed_in and not retry:
+            return
+        if retry and (
+            time.monotonic() - tapped_at < RETRY_TAP_SECONDS
+            or (package == APP and installer_launches(device, INSTALLERS, offered))
+        ):
+            return
+        try:
+            nodes = device.screen()
+        except CLI_ERRORS:
+            # The screen is often unreadable while the installer shows its progress.
+            if confirmed_in:
+                return
+            raise
+        button = next_button(
+            nodes, package, version, None if package == APP else offered
+        )
+        if button is None or button.get("enabled") != "true":
+            return
+        if button.get("text", "").strip().casefold() != "update":
+            if confirmed_in:
+                return
+            raise RuntimeError("Expected an Update button")
+        require_idle(device)
+        if package == APP:
+            since = device.shell("date", "+%s.%3N")
+            if not re.fullmatch(r"\d+\.\d{3}", since):
+                raise RuntimeError("Cannot establish a device timestamp")
+            device.click(button)
+            offered = since
+        else:
+            verify_installer(device, package, offered)
+            device.click(button)
+            confirmed_in = package
+        tapped_at = time.monotonic()
+        print(f"Accepted {version} update in {package}", flush=True)
+
     while time.monotonic() < deadline:
         current = device.version(APP)
-        if current == version:
-            require_idle(device)
-            device.open(APP)
-            if device.foreground() != APP:
-                raise RuntimeError(
-                    "Update installed but Overseer did not return to the foreground"
-                )
-            return f"Verified Overseer {installed} → {version} and relaunched"
-        if current != installed:
-            raise RuntimeError(f"Unexpected installed version {current}")
-        if interactive and not confirmed:
-            package = device.foreground()
-            button = next_button(device.screen(), package, version, offered)
-            if button is not None and button.get("enabled") == "true":
-                label = button.get("text", "").strip().casefold()
-                if label != "update":
-                    raise RuntimeError("Expected an Update button")
+        try:
+            if current == version:
                 require_idle(device)
-                if package == APP:
-                    offered = device.shell("date", "+%s.%3N")
-                    if not re.fullmatch(r"\d+\.\d{3}", offered):
-                        raise RuntimeError("Cannot establish a device timestamp")
-                else:
-                    verify_installer(device, package, offered)
-                    confirmed = True
-                device.click(button)
-                print(f"Accepted {version} update in {package}", flush=True)
+                device.open(APP)
+                if device.foreground() != APP:
+                    raise RuntimeError(
+                        "Update installed but Overseer did not return to the foreground"
+                    )
+                return f"Verified Overseer {installed} → {version} and relaunched"
+            if current != installed:
+                raise RuntimeError(f"Unexpected installed version {current}")
+            if not opened:
+                if device.foreground() != APP:
+                    device.open(APP)
+                opened = True
+            if interactive:
+                step()
+        except FocusChanged:
+            pass
         time.sleep(1)
     raise RuntimeError(
         f"Overseer {version} not verified, last installed version {installed}"
