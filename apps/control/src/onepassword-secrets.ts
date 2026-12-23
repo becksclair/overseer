@@ -300,6 +300,26 @@ export function containsOnePasswordReference(value: string): boolean {
   return OP_PREFIX_BOUNDARY.test(value);
 }
 
+/**
+ * The value with every reference replaced by a marker, for comparing everything around them.
+ * A value whose references cannot be read is returned as it is.
+ */
+export function maskOnePasswordReferences(value: string): string {
+  let references: MatchedOnePasswordReference[];
+  try {
+    references = extractOnePasswordReferences(value);
+  } catch {
+    return value;
+  }
+  let masked = "";
+  let from = 0;
+  for (const { start, end } of references) {
+    masked += `${value.slice(from, start)}op://`;
+    from = end;
+  }
+  return masked + value.slice(from);
+}
+
 export type MatchedOnePasswordReference = {
   raw: string;
   start: number;
@@ -845,15 +865,21 @@ export class OnePasswordSecretPlane {
     });
   }
 
-  /** Remove all authorized `op://` secret references for an uninstalled plugin. */
-  async revokePluginSecrets(plugin: string): Promise<boolean> {
+  /**
+   * Remove a plugin's authorized `op://` secret references, except for the servers in
+   * `keepServers`. Uninstalling keeps none.
+   */
+  async revokePluginSecrets(
+    plugin: string,
+    keepServers: ReadonlySet<string> = new Set(),
+  ): Promise<boolean> {
     return this.#runSerialized(async () => {
       const current = await this.loadConfig();
       const prefix = `${plugin}/`;
       const nextRefs: Record<string, string[]> = {};
       let removed = false;
       for (const [key, refs] of Object.entries(current.allowedPluginSecretRefs)) {
-        if (key.startsWith(prefix)) removed = true;
+        if (key.startsWith(prefix) && !keepServers.has(key.slice(prefix.length))) removed = true;
         else nextRefs[key] = refs;
       }
       if (!removed) return false;

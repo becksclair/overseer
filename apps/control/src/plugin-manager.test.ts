@@ -971,8 +971,7 @@ test("POST /v1/plugins/secret-access authorizes and revokes declared op:// refs 
     expect(invalidated).toContain("secret-plug");
     expect(await onePassword.listAllowedPluginSecretRefs()).toEqual({});
 
-    // Replacing a plugin (install replace: true) MUST purge prior secret approvals so a replaced
-    // package cannot silently inherit previously approved op:// references.
+    // Reinstalling from the same source is an update, so it keeps what the owner approved.
     await manager.setSecretAccess({
       plugin: "secret-plug",
       server: "api",
@@ -986,16 +985,12 @@ test("POST /v1/plugins/secret-access authorizes and revokes declared op:// refs 
       { source: plugDir, replace: true, enable: false },
       { allowLocalPaths: true },
     );
-    expect(replacedSnap.plugins[0]?.mcpServers[0]?.allowedSecretReferences).toBeUndefined();
-    expect(await onePassword.listAllowedPluginSecretRefs()).toEqual({});
-
-    // Re-allow, then uninstall the plugin -> authorized secret binding is automatically purged.
-    await manager.setSecretAccess({
-      plugin: "secret-plug",
-      server: "api",
-      reference: secretRef,
-      allowed: true,
+    expect(replacedSnap.plugins[0]?.mcpServers[0]?.allowedSecretReferences).toEqual([secretRef]);
+    expect(await onePassword.listAllowedPluginSecretRefs()).toEqual({
+      "secret-plug/api": [secretRef],
     });
+
+    // Uninstalling purges the authorized secret binding.
     await manager.uninstall({ plugin: "secret-plug" });
     expect(await onePassword.listAllowedPluginSecretRefs()).toEqual({});
 

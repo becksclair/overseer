@@ -32,6 +32,8 @@ test("schema 58 seeds Heliasar marketplace and protects builtin entry from delet
       builtin: true,
       cachedCatalogJson: null,
       refreshedAt: null,
+      checkedAt: null,
+      checkError: null,
     },
   ]);
 

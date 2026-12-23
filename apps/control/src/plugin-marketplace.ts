@@ -38,7 +38,13 @@ import type { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import { disconnectPortableMcpOAuth } from "./portable-mcp-oauth.ts";
 import { resolvePortableMcpTarget, remoteTarget, fingerprint } from "./portable-mcp-target.ts";
 import { manifestPaths } from "./portable-plugins-schema.ts";
-import { discoverPortablePluginPackages, readPortablePluginManifest } from "./portable-plugins.ts";
+import {
+  discoverPortablePluginPackages,
+  portableMcpServers,
+  readPortablePluginManifest,
+  type DiscoveredPortablePluginPackage,
+  type PortablePluginManifest,
+} from "./portable-plugins.ts";
 
 export class PluginMarketplaceError extends Error {
   constructor(message: string) {
@@ -61,6 +67,12 @@ function isValidGitHubRef(ref: string): boolean {
     return false;
   if (ref.startsWith("/") || ref.endsWith("/")) return false;
   return !ref.split("/").some((part) => part === "" || part === "." || part === "..");
+}
+
+/** A caller's cancellation never replaces the network timeout. */
+function withTimeout(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 
 const marketplacePluginSourceSchema = z.discriminatedUnion("source", [
@@ -364,7 +376,7 @@ async function downloadHttpsArchive(
         ? { authorization: `Bearer ${githubToken}`, "user-agent": "overseer-plugin-installer" }
         : undefined;
     const response = await fetchFn(current.href, {
-      signal: signal ?? AbortSignal.timeout(30_000),
+      signal: withTimeout(signal, 30_000),
       redirect: "manual",
       ...(headers ? { headers } : {}),
     });
@@ -460,7 +472,7 @@ export async function fetchMarketplaceCatalog(
     for (const candidate of candidates) {
       const candidateUrl = new URL(candidate);
       const response = await fetchFn(candidate, {
-        signal: options.signal ?? AbortSignal.timeout(15_000),
+        signal: withTimeout(options.signal, 15_000),
         redirect: "error",
         ...(token ? { headers: githubHeaders(candidateUrl, token) } : {}),
       });
@@ -605,14 +617,64 @@ async function copyDirectoryToStaging(sourceRoot: string, staging: string): Prom
   return files.toSorted();
 }
 
+const BACKUP_PREFIX = ".overseer-backup-";
+
+/** Put back any package whose replacement was cut off before it was saved. */
+export async function recoverInterruptedReplacements(
+  pluginsRoot: string,
+  stateStore: Pick<PluginStateStore, "unfinishedReplacement" | "finishReplacement">,
+): Promise<void> {
+  const entries = await readdir(pluginsRoot).catch(() => []);
+  for (const entry of entries.filter((name) => name.startsWith(BACKUP_PREFIX))) {
+    const backup = join(pluginsRoot, entry);
+    for (const plugin of await readdir(backup)) {
+      if (stateStore.unfinishedReplacement(plugin) !== entry) continue;
+      const destination = join(pluginsRoot, plugin);
+      await rm(destination, { recursive: true, force: true });
+      await rename(join(backup, plugin), destination);
+      stateStore.finishReplacement(plugin);
+    }
+    await rm(backup, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Why a server the installed version has would vanish because the new package describes it badly.
+ * Discovery skips such servers, which is indistinguishable from removing them on purpose.
+ */
+async function unreadableServers(
+  root: string,
+  { format, manifest, file, mcpAuth }: PortablePluginManifest,
+  installed: DiscoveredPortablePluginPackage | undefined,
+): Promise<string | undefined> {
+  const problems: { message: string; server?: string }[] = [];
+  const servers = await portableMcpServers(
+    root,
+    format,
+    manifest,
+    file,
+    (_path, message, server) => problems.push({ message, server }),
+    mcpAuth,
+  );
+  const kept = new Set(servers.map(({ name }) => name));
+  const gone = new Set(
+    installed?.components.mcpServers.map(({ name }) => name).filter((name) => !kept.has(name)),
+  );
+  if (gone.size === 0) return undefined;
+  return problems.find(({ server }) => server === undefined || gone.has(server))?.message;
+}
+
 export type FullPluginInstallOptions = {
   pluginsRoot?: string;
   stateDirectory: string;
   stateStore: PluginStateStore;
   grants: PortableMcpGrants;
+  /** Defaults to the current state when replacing, otherwise to enabled. */
   enable?: boolean;
   permissionTier?: PluginPermissionTier;
   replace?: boolean;
+  /** Only update an installed copy. It must still be there, and the new one must be able to run. */
+  update?: boolean;
   expectedPluginName?: string;
   expectedSha256?: string;
   sourceMetadata?: PluginInstallSource;
@@ -620,7 +682,20 @@ export type FullPluginInstallOptions = {
   treatAsArchive?: boolean;
   fetchFn?: typeof fetch;
   signal?: AbortSignal;
-  onBeforeReplace?: (pluginName: string, unchanged: ReadonlySet<string>) => Promise<void> | void;
+  /** The version its marketplace lists right now. */
+  listedVersion?: string;
+  /** Runs on the validated package before the installed one is touched. Throw to keep the old one. */
+  onBeforeReplace?: (replacement: PluginReplacement) => Promise<void> | void;
+};
+
+export type PluginReplacement = {
+  plugin: string;
+  installed?: DiscoveredPortablePluginPackage;
+  staged: DiscoveredPortablePluginPackage;
+  listedVersion?: string;
+  /** Servers whose address and credentials stay the same. */
+  unchanged: ReadonlySet<string>;
+  source: PluginInstallSource;
 };
 
 export type FullPluginInstallResult = {
@@ -735,9 +810,17 @@ export async function installFullPluginPackage(
     }
 
     const exists = await lstat(destination).catch(() => undefined);
+    if (!exists && options.update) {
+      throw new PluginMarketplaceError(`Plugin "${pluginName}" is no longer installed.`);
+    }
     if (exists && !options.replace) {
       throw new PluginMarketplaceError(`Plugin "${pluginName}" is already installed.`);
     }
+
+    const enable =
+      options.enable ??
+      (exists ? options.stateStore.getInstallation(pluginName)?.enabled : undefined) ??
+      true;
 
     // Validate components inside staging, then swap atomically with rollback backup if replacing.
     const stagingVerifyRoot = await mkdtemp(join(realRoot, ".overseer-verify-"));
@@ -749,9 +832,24 @@ export async function installFullPluginPackage(
       if (!stagedPkg) {
         throw new PluginMarketplaceError(`Staged plugin "${pluginName}" failed validation.`);
       }
+      // Find a missing executable or bad address while the installed version is still running.
+      if (enable || options.update) {
+        for (const { name } of stagedPkg.components.mcpServers)
+          await resolvePortableMcpTarget(
+            { plugin: pluginName, server: name },
+            options.stateDirectory,
+            [stagingVerifyRoot],
+            destination,
+          );
+      }
       if (exists) {
+        const installed = (await discoverPortablePluginPackages([realRoot])).plugins.find(
+          (entry) => entry.name === pluginName,
+        );
+        const lost = await unreadableServers(verifyTarget, manifest, installed);
+        if (lost) throw new PluginMarketplaceError(lost);
         const unchanged = new Set<string>();
-        if (options.enable !== false) {
+        if (enable) {
           for (const { name, declaration } of stagedPkg.components.mcpServers) {
             if (declaration.type !== "streamable-http") continue;
             const grant = options.grants.get({ plugin: pluginName, server: name });
@@ -761,8 +859,16 @@ export async function installFullPluginPackage(
               unchanged.add(name);
           }
         }
-        await options.onBeforeReplace?.(pluginName, unchanged);
-        backupDir = await mkdtemp(join(realRoot, ".overseer-backup-"));
+        await options.onBeforeReplace?.({
+          plugin: pluginName,
+          installed,
+          staged: stagedPkg,
+          listedVersion: options.listedVersion,
+          unchanged,
+          source: sourceMetadata,
+        });
+        backupDir = await mkdtemp(join(realRoot, BACKUP_PREFIX));
+        options.stateStore.startReplacement(pluginName, basename(backupDir));
         await rename(destination, join(backupDir, pluginName));
         backedUpDestination = destination;
       }
@@ -779,7 +885,6 @@ export async function installFullPluginPackage(
       throw new PluginMarketplaceError(`Installed plugin "${pluginName}" failed validation.`);
     }
 
-    const enable = options.enable ?? true;
     const resolvedServers: { name: string; revision: string }[] = [];
     const serverNames: string[] = [];
     for (const server of pkg.components.mcpServers) {
@@ -795,19 +900,22 @@ export async function installFullPluginPackage(
     }
 
     // All async checks passed; update state store, stale cache, and grants cleanly.
-    if (exists) {
-      options.grants.disablePlugin(pluginName);
-      options.stateStore.clearCachedTools(pluginName);
-    }
-    const record = options.stateStore.upsertInstallation({
-      plugin: pluginName,
-      enabled: enable,
-      permissionTier: options.permissionTier,
-      source: sourceMetadata,
+    const record = options.stateStore.atomically(() => {
+      if (exists) {
+        options.grants.disablePlugin(pluginName);
+        options.stateStore.clearCachedTools(pluginName);
+        options.stateStore.finishReplacement(pluginName);
+      }
+      for (const server of resolvedServers) {
+        options.grants.enable({ plugin: pluginName, server: server.name }, server.revision);
+      }
+      return options.stateStore.upsertInstallation({
+        plugin: pluginName,
+        enabled: enable,
+        permissionTier: options.permissionTier,
+        source: sourceMetadata,
+      });
     });
-    for (const server of resolvedServers) {
-      options.grants.enable({ plugin: pluginName, server: server.name }, server.revision);
-    }
 
     if (backupDir) {
       await rm(backupDir, { recursive: true, force: true }).catch(() => undefined);
@@ -898,7 +1006,7 @@ async function trySelectiveGitHubDownload(
     `https://api.github.com/repos/${owner}/${repo}/git/trees/${encodeURIComponent(ref)}?recursive=1`,
   );
   const treeRes = await fetchFn(treeUrl.href, {
-    signal: signal ?? AbortSignal.timeout(15_000),
+    signal: withTimeout(signal, 15_000),
     redirect: "error",
     headers: githubHeaders(treeUrl, token, "application/vnd.github+json"),
   });
@@ -953,7 +1061,7 @@ async function trySelectiveGitHubDownload(
           `https://raw.githubusercontent.com/${owner}/${repo}/${encodeURIComponent(downloadRef)}/${encodedPath}`,
         );
         const res = await fetchFn(rawUrl.href, {
-          signal: signal ?? AbortSignal.timeout(20_000),
+          signal: withTimeout(signal, 20_000),
           redirect: "error",
           headers: githubHeaders(rawUrl, token),
         });
@@ -1102,6 +1210,7 @@ export async function installFromMarketplace(
     ...options,
     expectedPluginName: pluginName,
     sourceMetadata,
+    listedVersion: entry.version,
   };
 
   if (entry.source.source === "archive") {
