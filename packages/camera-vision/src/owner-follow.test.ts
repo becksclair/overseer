@@ -13,6 +13,9 @@ function simulate(options: {
   noise?: number;
   visible?: (seconds: number) => boolean;
   push?: (seconds: number) => number;
+  /** Every look arrives again a moment later, like a track that is verified after it was drawn. */
+  repeatMs?: number;
+  neverBack?: boolean;
 }) {
   const { person, seconds, zoom = 1, faceEveryMs = 67, latencyMs = 90, noise = 0.002 } = options;
   const tau = options.tau ?? 224;
@@ -26,9 +29,11 @@ function simulate(options: {
   const trace: { at: number; x: number; y: number; head: HeadAngles; command: HeadAngles }[] = [];
   const began = 10_000;
   let seen = false;
+  let left = false;
   let seed = 7;
   const random = () => ((seed = (seed * 16807) % 2147483647) / 2147483647 - 0.5) * 2;
   let unexpectedAt: number | undefined;
+  let lostAt: number | undefined;
 
   for (let at = began; at < began + seconds * 1000; at += 1) {
     const time = (at - began) / 1000;
@@ -46,7 +51,9 @@ function simulate(options: {
 
     if (Math.floor(at / faceEveryMs) !== Math.floor((at - 1) / faceEveryMs)) {
       const inPicture = x > 0.05 && x < 0.95 && y > 0.1 && y < 0.9;
-      const visible = inPicture && (options.visible?.(time) ?? true);
+      const visible: boolean =
+        inPicture && (options.visible?.(time) ?? true) && !(options.neverBack && left);
+      left ||= seen && !visible;
       const [cx, cy] = [x + random() * noise, y + random() * noise];
       const box = {
         xMin: Math.max(0, cx - 0.07),
@@ -57,8 +64,13 @@ function simulate(options: {
       pending.push({
         due: at + latencyMs,
         run: () => {
-          if (visible) follow.see(box, at, at + latencyMs, zoom);
-          else if (seen) follow.lost(at + latencyMs);
+          if (visible) {
+            follow.see(box, at, at + latencyMs, zoom);
+            if (options.repeatMs) follow.see(box, at + options.repeatMs, at + latencyMs, zoom);
+          } else if (seen) {
+            follow.lost(at + latencyMs);
+            lostAt ??= trace.length;
+          }
           seen = visible;
         },
       });
@@ -75,7 +87,7 @@ function simulate(options: {
       if (follow.unexpected(at)) unexpectedAt ??= time;
     }
   }
-  return { trace, unexpectedAt };
+  return { trace, unexpectedAt, lostAt };
 }
 
 const between = (from: number, to: number, start: number, seconds: number) => (time: number) => {
@@ -158,6 +170,50 @@ describe("following a person", () => {
     });
     expect(worst(trace.map(({ command }) => command.tilt + 4))).toBeLessThan(50);
     expect(Math.abs(trace.at(-1)!.y - 0.42)).toBeLessThan(0.06);
+  });
+
+  test("moves at most 20 degrees after it loses someone who leaves fast", () => {
+    for (const [rise, seconds] of [
+      [35, 0.4],
+      [50, 0.5],
+      [26, 0.3],
+    ] as const) {
+      const up = between(0, rise, 0.5, seconds);
+      const { trace, lostAt } = simulate({
+        person: (time) => ({ pan: 12, tilt: -4 + up(time) }),
+        seconds: 4,
+        faceEveryMs: 33,
+        // They stay unseen, so all later movement is the coast.
+        neverBack: true,
+      });
+      const from = trace[lostAt!]!.head.tilt;
+      expect(worst(trace.slice(lostAt).map(({ head }) => head.tilt - from))).toBeLessThan(20.5);
+    }
+  });
+
+  test("the same picture reported twice does not look like movement", () => {
+    for (const repeatMs of [0.5, 1, -0.5]) {
+      const { trace } = simulate({
+        person: () => ({ pan: 13, tilt: -4.5 }),
+        seconds: 6,
+        faceEveryMs: 33,
+        noise: 0.004,
+        repeatMs,
+      });
+      expect(worst(trace.map(({ command }) => command.pan - 12))).toBe(0);
+    }
+  });
+
+  test("starts at rest where the head is, even beyond its own limits", () => {
+    const follow = createOwnerFollow({ pan: 148, tilt: -58 });
+    expect(follow.step(1_000)).toEqual({ pan: 148, tilt: -58 });
+    // The face is further out. The head may only come back.
+    follow.see({ xMin: 0.1, xMax: 0.2, yMin: 0.7, yMax: 0.85 }, 1_000, 1_030, 1);
+    expect(follow.step(1_060)).toEqual({ pan: 148, tilt: -58 });
+    follow.see({ xMin: 0.8, xMax: 0.9, yMin: 0.1, yMax: 0.25 }, 1_060, 1_090, 1);
+    for (let at = 1_090; at < 1_300; at += 30) follow.step(at);
+    expect(follow.step(1_300).pan).toBeLessThan(148);
+    expect(follow.step(1_300).tilt).toBeGreaterThan(-58);
   });
 
   test("notices when someone else turns the head", () => {

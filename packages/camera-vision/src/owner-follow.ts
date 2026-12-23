@@ -9,12 +9,14 @@ type AxisName = keyof HeadAngles;
 
 /** How long a face position may steer. After that the head finishes nothing and stays put. */
 const FACE_TTL_MS = 250;
+/** A track is reported again once it is verified. Looks this close together are the same picture. */
+const SAME_PICTURE_MS = 10;
 /** Close enough. The head rests until the face leaves this zone. */
 const DEAD_ZONE = 2;
 const SETTLED = 0.5;
 const MAX_SPEED = 60;
 const MAX_ACCELERATION = 600;
-/** Someone who stands up fast leaves the picture. The head finishes that move, no further. */
+/** Someone who stands up fast leaves the picture. The head finishes that move, at most this far. */
 const COAST_DEGREES = 20;
 const COAST_MS = 900;
 const COAST_MIN_SPEED = 10;
@@ -68,6 +70,13 @@ function createAxis(name: AxisName, start: number) {
     path.reduce((best, step) => (Math.abs(step.at - at) < Math.abs(best.at - at) ? step : best))
       .angle;
 
+  /** The model bridges the gap between the last true angle and the time asked for. */
+  const headAt = (at: number, now: number) =>
+    modelAtTime(at) +
+    (measured && now - measured.at < 200
+      ? clamp(measured.angle - modelAtTime(measured.at), -6, 6)
+      : 0);
+
   return {
     measured(at: number, angle: number) {
       if (!measured || at > measured.at) measured = { at, angle };
@@ -76,14 +85,9 @@ function createAxis(name: AxisName, start: number) {
     see(at: number, now: number, offset: number) {
       coast = undefined;
       advance(now);
-      // The picture is older or newer than the last true angle, so the model bridges the gap.
-      const drift =
-        measured && now - measured.at < 200
-          ? clamp(measured.angle - modelAtTime(measured.at), -6, 6)
-          : 0;
-      const angle = modelAtTime(at) + drift + offset;
+      const angle = headAt(at, now) + offset;
       const elapsed = face ? at - face.at : Infinity;
-      if (elapsed <= 0) return;
+      if (elapsed < SAME_PICTURE_MS) return;
       if (!face || elapsed > 300) face = { at, angle, speed: 0 };
       else {
         const expected = face.angle + (face.speed * elapsed) / 1000;
@@ -97,11 +101,20 @@ function createAxis(name: AxisName, start: number) {
     },
     /** `leaving` is the way a face next to the edge of the picture was going, or 0. */
     lost(now: number, leaving: -1 | 0 | 1) {
-      if (face && leaving && face.speed * leaving > COAST_MIN_SPEED && now - face.at < FACE_TTL_MS)
+      if (
+        face &&
+        leaving &&
+        face.speed * leaving > COAST_MIN_SPEED &&
+        now - face.at < FACE_TTL_MS
+      ) {
+        advance(now);
+        const head = headAt(now, now);
+        const angle = face.angle + face.speed * 0.45;
         coast = {
           until: now + COAST_MS,
-          angle: face.angle + clamp(face.speed * 0.45, -COAST_DEGREES, COAST_DEGREES),
+          angle: clamp(angle, head - COAST_DEGREES, head + COAST_DEGREES),
         };
+      }
       face = undefined;
       moving = false;
     },
@@ -121,7 +134,12 @@ function createAxis(name: AxisName, start: number) {
       }
       const change = MAX_ACCELERATION * seconds;
       rate = wanted ? rate + clamp(wanted - rate, -change, change) : 0;
-      command = clamp(command + rate * seconds, -limit, limit);
+      // A person can leave the head beyond the limits. It stays there until it has to come back.
+      command = clamp(
+        command + rate * seconds,
+        Math.min(-limit, command),
+        Math.max(limit, command),
+      );
       commands.push({ at: now, angle: command });
       if (Math.abs(rate) >= 1) restingSince = undefined;
       else restingSince ??= now;

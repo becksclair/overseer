@@ -28,6 +28,7 @@ function fixture() {
     beginMs: 0,
     refuseBegin: undefined as string | undefined,
     silent: false,
+    stopping: false,
     lose(reason: string) {
       app.lease = undefined;
       app.ended = reason;
@@ -60,6 +61,8 @@ function fixture() {
           inspecting: app.inspecting,
           moving: app.moving,
         };
+      if (app.stopping)
+        return { ok: false, error: "stop not confirmed; retry stop or use local controls" };
       if (body.session !== app.session) return { ok: false, error: "session mismatch" };
       if (body.action === "begin") {
         if (app.beginMs) await sleep(app.beginMs);
@@ -251,6 +254,41 @@ describe("letting go", () => {
     expect(f.states.at(-1)).toBe("paused by hand");
   });
 
+  test("a Stop that Cam Kontrol is still confirming pauses following", async () => {
+    const f = await following();
+    f.app.stopping = true;
+    await f.pass(300, f.at(0.8));
+    f.app.stopping = false;
+    f.app.lose("stopped");
+    await f.pass(5_000, f.at(0.8));
+    expect(f.orders()).toEqual(["begin"]);
+    expect(f.states.at(-1)).toBe("paused by hand");
+  });
+
+  for (const [name, stop] of [
+    ["Follow", (f: ReturnType<typeof fixture>) => f.follow.set(CAMERA, false)],
+    ["the Settings switch", (f: ReturnType<typeof fixture>) => f.follow.enable(false)],
+  ] as const)
+    test(`${name} turned off while the camera changes mode drops that takeover`, async () => {
+      for (const again of [false, true]) {
+        const f = fixture();
+        f.app.beginMs = 800;
+        f.open();
+        await f.pass(400, f.at(0.7));
+        expect(f.orders()).toEqual(["begin"]);
+        void stop(f);
+        if (again) {
+          await f.follow.set(CAMERA, true);
+          await f.follow.enable(true);
+          await f.pass(600);
+          expect(f.states).not.toContain("following");
+        } else void f.follow.close(CAMERA, "call-ended");
+        await f.pass(1_000);
+        expect(f.orders()).toEqual(["begin", "end"]);
+        expect(f.app.mode).toBe("standard");
+      }
+    });
+
   test("a person who takes over while Overseer starts is respected", async () => {
     const f = fixture();
     f.app.refuseBegin = "follow ended: local control";
@@ -284,6 +322,24 @@ describe("letting go", () => {
     await f.pass(2_000, f.at(0.8));
     expect(f.states.at(-1)).toBe("paused");
     expect(f.orders()).toEqual(["begin", "end"]);
+  });
+
+  test("turning the camera off before the owner was seen keeps following off too", async () => {
+    const f = fixture();
+    f.open();
+    await f.follow.close(CAMERA, "user");
+    f.open();
+    await f.pass(2_000, f.at(0.8));
+    expect(f.orders()).toEqual([]);
+    expect(f.states).toEqual(["paused"]);
+
+    const other = fixture();
+    other.app.canFollow = false;
+    other.open();
+    await other.follow.close(CAMERA, "user");
+    other.open();
+    await other.pass(2_000, other.at(0.8));
+    expect(other.states).toEqual(["unavailable"]);
   });
 
   test("only a normal end gives Tracking back", async () => {
@@ -334,6 +390,11 @@ describe("letting go", () => {
     await revoked.pass(11_000, revoked.at(0.5));
     expect(revoked.states.at(-1)).toBe("unavailable");
     expect(revoked.app.lease).toBeUndefined();
+
+    const ended = await following();
+    ended.app.allowed = false;
+    await ended.follow.close(CAMERA, "call-ended");
+    expect(ended.orders()).toEqual(["begin", "end"]);
   });
 
   test("a head moved by something else counts as a takeover", async () => {

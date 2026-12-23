@@ -66,6 +66,8 @@ interface Run {
   freeAt?: number;
   retryAt: number;
   starting?: Promise<void>;
+  /** Turning following off takes this away, so a takeover already on its way is given back. */
+  attempt?: symbol;
   ended?: CameraFollowEnd;
 }
 
@@ -73,7 +75,9 @@ const text = (value: unknown) => (typeof value === "string" ? value : "");
 const finite = (value: unknown): value is number =>
   typeof value === "number" && Number.isFinite(value);
 const endReason = (reply: Reply) => text(reply.error).replace(/^follow ended: /, "");
-const byHand = (reason: string) => reason === "local control" || reason === "stopped";
+/** Cam Kontrol answers the last one while it makes sure the motors have stopped. */
+const byHand = (reason: string) =>
+  reason === "local control" || reason === "stopped" || reason.startsWith("stop not confirmed");
 
 export function createCameraFollow(ports: CameraFollowPorts) {
   let run: Run | undefined;
@@ -98,7 +102,11 @@ export function createCameraFollow(ports: CameraFollowPorts) {
     current.owned = undefined;
     if (!lease) return;
     lease.wake?.();
-    if (current.ended === "call-ended" && mode === "tracking")
+    if (
+      current.ended === "call-ended" &&
+      mode === "tracking" &&
+      (await ports.allowed().catch(() => false))
+    )
       await follow(lease, "tracking", MODE_TIMEOUT_MS);
     else await follow(lease, "end", AIM_TIMEOUT_MS);
   }
@@ -106,12 +114,13 @@ export function createCameraFollow(ports: CameraFollowPorts) {
   function pause(current: Run, takenOver: boolean) {
     pausedCall = current.callId;
     current.suspended = undefined;
+    current.attempt = undefined;
     show(current, "paused", takenOver);
     return release(current, current.lease);
   }
 
-  const active = (current: Run) =>
-    run === current && !current.ended && enabled && pausedCall !== current.callId;
+  const paused = (current: Run) => pausedCall === current.callId;
+  const active = (current: Run) => run === current && !current.ended && enabled && !paused(current);
 
   function retry(current: Run, ms: number) {
     current.freeAt = undefined;
@@ -137,6 +146,7 @@ export function createCameraFollow(ports: CameraFollowPorts) {
       );
       if (byHand(endReason(last))) return void pause(current, true);
     }
+    if (paused(current)) return show(current, "paused");
     if (!active(current)) return;
     show(current, "ready");
     if (status.inspecting === true || status.moving === true) return retry(current, 500);
@@ -146,10 +156,16 @@ export function createCameraFollow(ports: CameraFollowPorts) {
   async function start(current: Run, sighting: OwnerSighting) {
     const share = current.share();
     if (!share) return retry(current, 500);
-    if (current.freeAt === undefined || ports.now() - current.freeAt > CHECK_TTL_MS)
+    if (
+      paused(current) ||
+      current.freeAt === undefined ||
+      ports.now() - current.freeAt > CHECK_TTL_MS
+    )
       return check(current, share);
     if (sighting.verifiedAtMs < current.freeAt) return;
 
+    const attempt = Symbol("takeover");
+    current.attempt = attempt;
     const reply = await ports.request(
       { op: "follow", session: share, action: "begin" },
       MODE_TIMEOUT_MS,
@@ -167,6 +183,10 @@ export function createCameraFollow(ports: CameraFollowPorts) {
     };
     current.suspended = undefined;
     // The call can end, or the owner can stop following, while the camera changes mode.
+    if (current.attempt !== attempt) {
+      await release(current, lease, "");
+      return retry(current, 0);
+    }
     if (!active(current) || !finite(pan) || !finite(tilt)) {
       await release(current, lease, text(reply.mode));
       return retry(current, 5_000);
@@ -249,7 +269,6 @@ export function createCameraFollow(ports: CameraFollowPorts) {
     open(input: { cameraId: string; callId: string; share(): string | undefined }) {
       run = { ...input, retryAt: 0 };
       if (pausedCall !== input.callId) pausedCall = undefined;
-      else show(run, "paused");
     },
 
     /** Null means the match is gone. The head then holds its position. */
@@ -264,7 +283,13 @@ export function createCameraFollow(ports: CameraFollowPorts) {
           lease.control.see(sighting.box, sighting.capturedAtMs, now, lease.magnification);
         lease.fresh = true;
         lease.wake?.();
-      } else if (sighting && active(current) && !current.starting && now >= current.retryAt)
+      } else if (
+        sighting &&
+        enabled &&
+        current.state !== "paused" &&
+        !current.starting &&
+        now >= current.retryAt
+      )
         current.starting = start(current, sighting)
           .catch(() => retry(current, 5_000))
           .finally(() => {
@@ -277,7 +302,7 @@ export function createCameraFollow(ports: CameraFollowPorts) {
       const current = run;
       if (!current || current.cameraId !== cameraId) return;
       if (!on) return pause(current, false);
-      if (pausedCall !== current.callId) return;
+      if (!paused(current)) return;
       pausedCall = undefined;
       retry(current, 0);
       show(current, "ready");
@@ -290,7 +315,8 @@ export function createCameraFollow(ports: CameraFollowPorts) {
       const current = run;
       if (!current) return;
       if (on) return retry(current, 0);
-      show(current, pausedCall === current.callId ? "paused" : "unavailable");
+      current.attempt = undefined;
+      show(current, "unavailable");
       await release(current, current.lease);
     },
 
@@ -298,8 +324,7 @@ export function createCameraFollow(ports: CameraFollowPorts) {
       const current = run;
       if (!current || current.cameraId !== cameraId) return;
       current.ended = end;
-      if (end === "user" && current.state && current.state !== "unavailable")
-        pausedCall = current.callId;
+      if (end === "user") pausedCall = current.callId;
       run = undefined;
       await Promise.all([release(current, current.lease), current.starting]);
     },

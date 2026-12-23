@@ -4306,6 +4306,7 @@ const analysisSwapQueue = createAnalysisModeSwapQueue({
           if (call.rateLimited) {
             videoSwap.abandon();
             entry("error", call.reason);
+            void camera.stop("call-failed");
             void queueSessionStop(callGeneration);
             return;
           }
@@ -4413,6 +4414,7 @@ async function captureOpenAiMicrophone(
   const failed = () => {
     if (signal.aborted) return;
     showError(new Error("Voice capture failed before audio could be delivered"));
+    void camera.stop("call-failed");
     void queueSessionStop();
   };
   capture.addEventListener("processorerror", failed);
