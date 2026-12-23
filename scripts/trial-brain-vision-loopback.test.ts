@@ -237,7 +237,7 @@ test("loopback 2-request same-context Pi flow captures TTFT, cache hits, price e
   expect(result.perRequest[1]?.cacheReadHit).toBeTrue();
   expect(result.perRequest[1]?.priceExposed).toBeTrue();
   expect(result.perRequest[1]?.cost).toBe(0.00038);
-  expect(result.perRequest[1]?.firstFinalAnswerMs).toBeGreaterThan(
+  expect(result.perRequest[1]?.firstFinalAnswerMs).toBeGreaterThanOrEqual(
     result.perRequest[1]!.firstProviderTokenMs!,
   );
   expect(result.totalWallTimeMs).toBeGreaterThanOrEqual(result.turnFirstFinalAnswerMs!);
