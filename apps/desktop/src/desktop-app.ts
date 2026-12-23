@@ -83,6 +83,7 @@ import {
   Plus,
   X,
   callCostReceipt,
+  dismissCallReceipt,
   publishUsageCall,
   createBtwControlClient,
   mountActionApprovalCard,
@@ -4921,6 +4922,7 @@ function queueSessionStop(call = callGeneration, endedEvent?: Record<string, unk
 
 async function startSession() {
   if (running) return;
+  dismissCallReceipt();
   const tapAtMs = performance.now();
   const forkPointerId =
     topicPanel.hidden || topicPicker.hidden ? undefined : topicSelect.value || undefined;

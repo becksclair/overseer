@@ -24,6 +24,7 @@
     "./phone-line-problem": "./src/phone-line-problem.ts",
     "./voice-defaults": "./src/voice-defaults.ts",
     "./voice-defaults-form": "./src/voice-defaults-form.ts",
+    "./call-cost": "./src/call-cost.ts",
     "./chat": "./src/chat/timeline.tsx",
     "./web-link": "./src/chat/web-link.ts",
     "./chat-events": "./src/chat-events.ts"

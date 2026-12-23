@@ -3,6 +3,7 @@
  * and cost, and the movement that carries the portrait between the full and compact layouts.
  */
 import type { CallUsageRollup } from "@overseer/protocol";
+import { formatCallTime, summarizeCallCost } from "@overseer/ui/call-cost";
 
 type MuteButton = Pick<HTMLButtonElement, "hidden" | "title" | "setAttribute" | "addEventListener">;
 
@@ -44,33 +45,6 @@ export function createCallMute(options: {
     get muted() {
       return muted;
     },
-  };
-}
-
-const pad = (value: number) => String(value).padStart(2, "0");
-
-export function formatCallTime(milliseconds: number): string {
-  const seconds = Math.max(0, Math.floor(milliseconds / 1000));
-  const hours = Math.floor(seconds / 3600);
-  const rest = `${pad(Math.floor(seconds / 60) % 60)}:${pad(seconds % 60)}`;
-  return hours ? `${hours}:${rest}` : rest;
-}
-
-const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
-
-/** The running cost in the width of a title bar, and in full for a screen reader and tooltip. */
-export function summarizeCallCost(rollup: Pick<CallUsageRollup, "totalCostUsd" | "costBasis">) {
-  const { totalCostUsd: amount, costBasis: basis } = rollup;
-  if (!Number.isFinite(amount)) return undefined;
-  if (basis?.missing && !basis.reported && !basis.estimated) return undefined;
-
-  const value = amount > 0 && amount < 0.01 ? "< $0.01" : usd.format(amount);
-  const estimated = !basis || basis.estimated > 0;
-  return {
-    short: `${estimated && amount >= 0.01 ? "~" : ""}${value}${basis?.missing ? "+" : ""}`,
-    full: `${estimated ? "Estimated cost" : "Cost"} so far ${value}${
-      basis?.missing ? ", not counting usage without a price" : ""
-    }`,
   };
 }
 

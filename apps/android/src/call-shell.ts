@@ -1,4 +1,10 @@
 import { callUsageRollupSchema } from "@overseer/protocol";
+import {
+  formatCallTime,
+  receiptForCall,
+  summarizeCallCost,
+  type UsageCurrentCall,
+} from "@overseer/ui/call-cost";
 import type { DrawerAttention, DrawerMode } from "./chat-drawer.ts";
 
 export type CallPhase = "idle" | "permission" | "connecting" | "active" | "ending";
@@ -23,33 +29,12 @@ export function resolveCallGeometry(width: number, height: number): CallGeometry
   };
 }
 
-const pad = (value: number) => String(value).padStart(2, "0");
-
-export function formatCallTime(milliseconds: number): string {
-  const total = Math.max(0, Math.floor(milliseconds / 1000));
-  const hours = Math.floor(total / 3600);
-  const clock = `${pad(Math.floor((total % 3600) / 60))}:${pad(total % 60)}`;
-  return hours ? `${hours}:${clock}` : clock;
-}
-
-const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
-
-export type CallCost = { text: string; note?: string };
-
-/** The cost of this call, or nothing while the provider has no usable figure. */
-export function currentCallCost(rollup: unknown, callId: string | undefined): CallCost | undefined {
+/** Ignore cost updates from other sessions and previous calls in this conversation. */
+export function currentCallCost(rollup: unknown, call: UsageCurrentCall | undefined) {
+  if (!call) return;
   const parsed = callUsageRollupSchema.safeParse(rollup);
-  if (!parsed.success || !callId || parsed.data.logicalCallId !== callId) return;
-  const { totalCostUsd: amount, costBasis: basis } = parsed.data;
-  if (!Number.isFinite(amount) || (basis?.missing && !basis.reported && !basis.estimated)) return;
-  const small = amount > 0 && amount < 0.01;
-  const notes = [basis?.estimated && "estimated", basis?.missing && "some usage has no price"];
-  const note = notes.filter(Boolean).join(", ");
-  return {
-    // The header has room for marks, not words. The note carries their meaning.
-    text: `${small ? "< $0.01" : (basis?.estimated ? "~" : "") + usd.format(amount)}${basis?.missing ? "+" : ""}`,
-    ...(note ? { note } : {}),
-  };
+  const own = receiptForCall(parsed.data, call);
+  return own && summarizeCallCost(own);
 }
 
 type Persona = { id?: string; name?: string };
@@ -81,7 +66,7 @@ export function mountCallShell(options: {
   let geometry = resolveCallGeometry(window.innerWidth, window.innerHeight);
   let viewport = { width: window.innerWidth, height: window.innerHeight };
   let drawerOpen = false;
-  let callId: string | undefined;
+  let call: UsageCurrentCall | undefined;
   let startedAt: number | undefined;
   let clock: ReturnType<typeof setInterval> | undefined;
   let attention: DrawerAttention | undefined;
@@ -94,10 +79,10 @@ export function mountCallShell(options: {
     if (startedAt !== undefined) options.time.textContent = formatCallTime(now() - startedAt);
   }
 
-  function setCost(cost?: CallCost) {
-    options.cost.textContent = cost?.text ?? "";
+  function setCost(cost?: ReturnType<typeof summarizeCallCost>) {
+    options.cost.textContent = cost?.short ?? "";
     options.cost.hidden = !cost;
-    options.costNote.textContent = cost?.note ?? "";
+    options.costNote.textContent = cost?.full ?? "";
   }
 
   function renderField() {
@@ -163,7 +148,7 @@ export function mountCallShell(options: {
   document.addEventListener("overseer-usage-updated", (event) => {
     const cost = currentCallCost(
       (event as CustomEvent<{ rollup?: unknown } | undefined>).detail?.rollup,
-      callId,
+      call,
     );
     if (cost) setCost(cost);
   });
@@ -213,7 +198,8 @@ export function mountCallShell(options: {
       }
       if (!inCall() && wasInCall) {
         clearInterval(clock);
-        clock = startedAt = callId = undefined;
+        clock = startedAt = undefined;
+        call = undefined;
         options.meter.hidden = true;
         returnFocus = false;
         setCost();
@@ -221,8 +207,8 @@ export function mountCallShell(options: {
     },
 
     /** Cost updates can arrive while the call is still connecting. */
-    trackCost(id: string) {
-      callId = id;
+    trackCost(identity: UsageCurrentCall) {
+      call = identity;
       setCost();
     },
 

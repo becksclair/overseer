@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { FakeElement } from "@overseer/test-support";
-import { currentCallCost, formatCallTime, mountCallShell, resolveCallGeometry } from "./call-shell";
+import { formatCallTime } from "@overseer/ui/call-cost";
+import { currentCallCost, mountCallShell, resolveCallGeometry } from "./call-shell";
 
 const surface = {
   costUsd: 0,
@@ -67,20 +68,25 @@ test("call time grows an hour only when there is one", () => {
   expect(formatCallTime(3_723_000)).toBe("1:02:03");
 });
 
+const call = { voiceSessionId: "session", logicalCallId: "call-1" };
+
 test("the header cost belongs to this call and says how sure it is", () => {
-  expect(currentCallCost(rollup(), "call-1")).toEqual({ text: "$0.18" });
-  expect(currentCallCost(rollup(), "call-2")).toBeUndefined();
+  expect(currentCallCost(rollup(), call)).toEqual({ short: "$0.18", full: "Cost so far $0.18" });
+  expect(currentCallCost(rollup(), { ...call, logicalCallId: "call-2" })).toBeUndefined();
   expect(currentCallCost(rollup(), undefined)).toBeUndefined();
-  expect(currentCallCost({ totalCostUsd: 1 }, "call-1")).toBeUndefined();
+  expect(currentCallCost({ totalCostUsd: 1 }, call)).toBeUndefined();
   expect(
-    currentCallCost(rollup({ costBasis: { reported: 0, estimated: 2, missing: 1 } }), "call-1"),
-  ).toEqual({ text: "~$0.18+", note: "estimated, some usage has no price" });
-  expect(currentCallCost(rollup({ totalCostUsd: 0.004 }), "call-1")?.text).toBe("< $0.01");
+    currentCallCost(rollup({ costBasis: { reported: 0, estimated: 2, missing: 1 } }), call),
+  ).toEqual({
+    short: "~$0.18+",
+    full: "Estimated cost so far $0.18, not counting usage without a price",
+  });
+  expect(currentCallCost(rollup({ totalCostUsd: 0.004 }), call)?.short).toBe("< $0.01");
   // Nothing priced yet is unknown, not free.
   expect(
     currentCallCost(
       rollup({ totalCostUsd: 0, costBasis: { reported: 0, estimated: 0, missing: 3 } }),
-      "call-1",
+      call,
     ),
   ).toBeUndefined();
 });
@@ -293,17 +299,19 @@ test("the meter shows this call's cost and forgets it afterwards", () => {
   const { shell, document, cost, costNote } = mountFixture();
   const update = (value: unknown) =>
     document.dispatch("overseer-usage-updated", { detail: { rollup: value } });
-  shell.trackCost("call-1");
+  shell.trackCost(call);
   shell.setPhase("active");
   expect(cost.hidden).toBe(true);
 
+  update(rollup({ voiceSessionId: "another-session", totalCostUsd: 99 }));
+  expect(cost.hidden).toBe(true);
   update(rollup({ logicalCallId: "call-0", totalCostUsd: 9 }));
   expect(cost.hidden).toBe(true);
   update(rollup({ costBasis: { reported: 0, estimated: 1, missing: 0 } }));
   expect([cost.hidden, cost.textContent, costNote.textContent]).toEqual([
     false,
     "~$0.18",
-    "estimated",
+    "Estimated cost so far $0.18",
   ]);
 
   shell.setPhase("idle");

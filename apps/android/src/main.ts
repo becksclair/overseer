@@ -162,6 +162,7 @@ import {
 import { decodePcm16, pcm16Base64 } from "./gemini-media.ts";
 import {
   callCostReceipt,
+  dismissCallReceipt,
   publishUsageCall,
   createBtwControlClient,
   isPointInsideOrb,
@@ -3553,6 +3554,7 @@ async function startVoice(options?: { assistant?: boolean; captureId?: string })
     await voiceCall.start(
       () => requestMicrophone(options?.assistant === true),
       async (generation) => {
+        dismissCallReceipt();
         setResult("");
         setActivity("connecting");
         // A fresh epoch includes any intervening typed work in Gemini's startup snapshot.
@@ -3566,7 +3568,7 @@ async function startVoice(options?: { assistant?: boolean; captureId?: string })
         const id = crypto.randomUUID();
         const start = performance.now();
         const callStartedAt = new Date().toISOString();
-        callShell.trackCost(id);
+        callShell.trackCost({ voiceSessionId: destination.sessionId, logicalCallId: id });
         const timings: typeof voiceStartupMs = {};
         voiceStartupMs = timings;
         const [current] = await Promise.all([

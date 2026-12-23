@@ -90,17 +90,6 @@ export function monthOptions(available: string[], selected: string): string[] {
   );
 }
 
-/** A receipt is shown only for the call it names, never under another one. */
-export function receiptForCall(
-  rollup: CallUsageRollup | undefined,
-  call: { voiceSessionId: string; logicalCallId: string },
-): CallUsageRollup | undefined {
-  return rollup?.voiceSessionId === call.voiceSessionId &&
-    rollup.logicalCallId === call.logicalCallId
-    ? rollup
-    : undefined;
-}
-
 function monthStart(month: string): Date {
   return new Date(`${month}-01T00:00:00Z`);
 }

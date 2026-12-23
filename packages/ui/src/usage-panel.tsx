@@ -1,7 +1,7 @@
 import type { CallUsageRollup, MonthlyUsageRollup } from "@overseer/protocol";
 import { ChevronLeft, ChevronRight, RefreshCw, TriangleAlert } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { costSource } from "./call-cost.ts";
+import { costSource, receiptForCall, type UsageCurrentCall } from "./call-cost.ts";
 import { Button } from "./button.tsx";
 import { SelectField } from "./select-field.tsx";
 import {
@@ -12,7 +12,6 @@ import {
   monthLabel,
   monthOptions,
   monthStatement,
-  receiptForCall,
   usageAmount,
   type UsageAmount,
   type UsageRow,
@@ -26,8 +25,6 @@ export type UsagePanelApi = {
   getCall?: (voiceSessionId: string, logicalCallId: string) => Promise<CallUsageRollup | undefined>;
   subscribeUpdated?: (listener: () => void) => () => void;
 };
-
-export type UsageCurrentCall = { voiceSessionId: string; logicalCallId: string };
 
 export type UsageScope = "call" | "month";
 
