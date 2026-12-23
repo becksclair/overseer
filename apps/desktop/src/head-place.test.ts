@@ -8,6 +8,12 @@ const at = (x: number, size = 0.3) => ({
   yMax: 0.5 + size / 2,
 });
 const found = (x: number, size = 0.3, sideOn = false) => ({ faceBox: at(x, size), sideOn });
+/** A face in the middle, this far down. */
+const up = (y: number, size = 0.24) => ({
+  ...at(0.5, size),
+  yMin: y - size / 2,
+  yMax: y + size / 2,
+});
 const middle = (box: { xMin: number; xMax: number } | null) => (box!.xMin + box!.xMax) / 2;
 const height = (box: { yMin: number; yMax: number } | null) => box!.yMax - box!.yMin;
 
@@ -83,6 +89,27 @@ test("does not take a chest for the head once the head has left the picture", ()
   expect(place.see(at(0.75), [], 462).box).toBeNull();
   expect(place.see(at(0.45), [], 495).box).not.toBeNull();
   expect(place.see(at(0.75), [found(0.46)], 528).box).not.toBeNull();
+});
+
+test("someone who shot up out of the picture only comes back with a face, not as their chest", () => {
+  const seen = [0.77, 0.77, 0.77, 0.77, 0.69, 0.59, 0.44, 0.27, 0.12];
+  const place = createHeadPlace(up(0.77), 0);
+  seen.forEach((y, i) => place.see(up(y), [{ faceBox: up(y), sideOn: false }], 33 * (i + 1)));
+  // The follower loses the head, then finds the neck where the head went out, and goes down with it.
+  const chest = [null, null, 0.15, 0.15, 0.15, 0.2, 0.25, 0.3, 0.3, 0.3];
+  chest.forEach((y, i) => {
+    const { box } = place.see(y === null ? null : up(y), [], 33 * (seen.length + 1 + i));
+    expect(box).toBeNull();
+  });
+  const back = { faceBox: up(0.2), sideOn: false };
+  expect(place.see(up(0.2), [back], 700).box).not.toBeNull();
+});
+
+test("someone who drifts slowly and is out of sight for a second comes back without a face", () => {
+  const place = createHeadPlace(at(0.6), 0);
+  for (let i = 1; i < 12; i++) place.see(at(0.6 + i * 0.01), [found(0.6 + i * 0.01)], i * 33);
+  for (let i = 12; i < 72; i++) expect(place.see(null, [], i * 33).box).toBeNull();
+  expect(place.see(at(0.72), [], 72 * 33).box).not.toBeNull();
 });
 
 test("keeps the head of someone whose face the edge of the picture cut off first", () => {

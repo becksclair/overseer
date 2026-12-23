@@ -25,6 +25,8 @@ const BLIND_MS = 1_500;
 /** On the move: this many faces per second, over this time. Swaying in a chair is slower. */
 const MOVING = 1.2;
 const MOVING_MS = 250;
+/** Someone's speed over this time says whether they are out of the picture by now. */
+const LEAVING_MS = 60;
 /** An arm that arrives already pulls at the faces found in this time, so those do not count. */
 const ARRIVING_MS = 120;
 /** How fast a held place goes back to where it was before the arm. */
@@ -75,8 +77,22 @@ export function createHeadPlace(start: FaceBox, startMs: number) {
   let lost = { size: shown[3], ms: startMs };
   /** Out of sight. Without a face, it only comes back where it was. */
   let gone = false;
+  /** It went out of the picture. What is still there is a chest, until a face shows otherwise. */
+  let left = false;
   /** Where the head was when the face got covered, for as long as the place holds still. */
   let held: { head: Place; place: Place; ms: number } | undefined;
+
+  /** Whether someone who kept going like this has their face outside the picture now. */
+  function hasLeft(ms: number) {
+    const last = recent.at(-1)!;
+    const before = recent.findLast((r) => last.ms - r.ms >= LEAVING_MS);
+    if (!before || ms - last.ms > MOVING_MS) return false;
+    const share = (ms - last.ms) / (last.ms - before.ms);
+    return [0, 1].some((i) => {
+      const middle = last.place[i]! + (last.place[i]! - before.place[i]!) * share;
+      return middle < 0 || middle > 1;
+    });
+  }
 
   /** Goes to where it should be, or back to where it was when it holds still. */
   function show(to: Place, ms: number) {
@@ -125,6 +141,7 @@ export function createHeadPlace(start: FaceBox, startMs: number) {
       }
       source = from ? "face" : "head";
       head = next;
+      left = !from && (left || hasLeft(ms));
 
       if (held && !next && ms - held.ms >= BLIND_MS) held = undefined;
       if (held && next) {
@@ -140,7 +157,7 @@ export function createHeadPlace(start: FaceBox, startMs: number) {
       const found = from ?? next;
       const now = held?.place ?? (found && plus(found, rest));
       const largest = lost.size + GROWN + (GROWING * (ms - lost.ms)) / 1000;
-      gone = !now || (!from && !held && (now[3] > largest || (gone && !near(now, shown))));
+      gone = !now || left || (!from && !held && (now[3] > largest || (gone && !near(now, shown))));
       if (!now || gone) {
         atMs = ms;
         return { box: null, covered: false };
