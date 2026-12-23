@@ -21,9 +21,9 @@ async function setup(options: { throws?: boolean } = {}) {
     isPhoneCallSession: () => session.phoneCall,
     sessionTrustTier: () => session.tier,
     onError: (error) => void errors.push(error),
-    onCallCalendar(sessionId, epoch, snapshot, timeZone) {
+    onCallCalendar(sessionId, epoch, snapshot, timeZone, scope) {
       expect(sessionId).toBe(SESSION);
-      received.push({ epoch, snapshot, timeZone, at: performance.now() });
+      received.push({ epoch, snapshot, timeZone, scope, at: performance.now() });
       if (options.throws) throw new Error("delivery failed");
     },
   });
@@ -207,4 +207,37 @@ test.concurrent("a failed delivery is reported and later changes still arrive", 
   await until(2);
   expect(titles()).toEqual(["Lunch", "Dinner"]);
   expect(errors).toHaveLength(2);
+});
+
+test.concurrent("hiding a calendar changes the scope, cancelling an event keeps it", async () => {
+  const { connect, received, titles, until } = await setup();
+  const both = "aaaaaaaaaaaaaaaa";
+  const home = "bbbbbbbbbbbbbbbb";
+  const phone = await connect();
+  phone.send(["Lunch", "Review"], { scope: both });
+  await until(1);
+  phone.send(["Lunch"], { scope: both });
+  await until(2);
+  phone.send(["Lunch"], { scope: home });
+  await until(3);
+  phone.end();
+  await until(4);
+  const next = await connect("resume");
+  next.send(["Lunch"], { scope: home });
+  await until(5);
+  expect(titles()).toEqual(["Lunch,Review", "Lunch", "Lunch", null, "Lunch"]);
+  expect(received.map(({ scope }) => scope)).toEqual([both, both, home, undefined, home]);
+});
+
+test.concurrent("a waiting change keeps its own scope and a bad scope rejects the frame", async () => {
+  const { connect, received, titles, until } = await setup();
+  const phone = await connect();
+  phone.send(["No scope"]);
+  for (const scope of ["", "ABCDEF", "Home", "a".repeat(65), 12, null]) {
+    phone.send(["Dinner"], { scope: "ab12" });
+    phone.send(["Rejected"], { scope });
+  }
+  await until(2);
+  expect(titles()).toEqual(["No scope", "Dinner"]);
+  expect(received.map(({ scope }) => scope)).toEqual([undefined, "ab12"]);
 });

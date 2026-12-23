@@ -7,10 +7,33 @@ import Foundation
 struct CallCalendarTests {
   static func main() async throws {
     try snapshots()
+    scopes()
     await withTaskGroup(of: Void.self) { group in
       for test in WatchTests.all { group.addTask { await test() } }
     }
     print("Call calendar tests passed")
+  }
+
+  static func scopes() {
+    func scope(_ calendars: [String], _ events: [[String: Any]] = []) -> String {
+      CallCalendarSnapshot(calendars: calendars, events: events).scope
+    }
+    // A fixed value, so that a restart or an update cannot change it unnoticed.
+    precondition(scope(["work", "home"]) == "6c6234e0973dfe9c")
+    precondition(scope(["home", "work"]) == scope(["work", "home"]))
+    precondition(scope(["home", "work"], [["title": "Lunch"]]) == scope(["home", "work"]))
+    precondition(scope(["home"]) != scope(["home", "work"]))
+
+    // A calendar that disappears during the read must not leave its scope or its events behind.
+    var sets = [["home", "work"], ["home"], ["home"]]
+    let read = CallCalendarSnapshot.read(
+      { sets.removeFirst() }, id: { $0 }, events: { $0.map { ["title": $0] } })!
+    precondition(sets.isEmpty && read.scope == scope(["home"]))
+    precondition(read.events.map { $0["title"] as? String } == ["home"])
+    let none = CallCalendarSnapshot.read(
+      { [String]() }, id: { $0 },
+      events: { _ in preconditionFailure("read without a calendar") })
+    precondition(none == nil)
   }
 
   static func snapshots() throws {
@@ -44,7 +67,8 @@ struct CallCalendarTests {
 
     func frame(_ events: [[String: Any]]?) throws -> [String: Any] {
       let text = try CallCalendarWindow.frame(
-        sessionId: "thread", epoch: 5, zone: TimeZone(identifier: "Europe/Madrid")!, events: events)
+        sessionId: "thread", epoch: 5, zone: TimeZone(identifier: "Europe/Madrid")!,
+        snapshot: events.map { CallCalendarSnapshot(calendars: ["work", "home"], events: $0) })
       return try JSONSerialization.jsonObject(with: Data(text.utf8)) as! [String: Any]
     }
     var events = Array(repeating: dates, count: 500)
@@ -60,9 +84,11 @@ struct CallCalendarTests {
     let withdrawn = try frame(nil)
     precondition((withdrawn["events"] as? [Any])?.isEmpty == true)
     precondition(withdrawn["shared"] as? Bool == false && withdrawn["timeZone"] == nil)
+    precondition(withdrawn["scope"] == nil)
     events.append(["title": String(repeating: "日", count: 1_400_000)])
     let overflow = try frame(events)
     precondition(overflow["overflow"] as? Bool == true)
+    precondition(overflow["scope"] as? String == snapshot["scope"] as? String)
     precondition((overflow["events"] as? [Any])?.isEmpty == true)
   }
 }
@@ -72,12 +98,13 @@ struct CallCalendarTests {
   static let all: [@Sendable () async -> Void] = [
     { await burst() }, { await limit() }, { await deletion() }, { await changeDuringRead() },
     { await optOut() }, { await noSharing() }, { await unreadable() }, { await rollover() },
-    { await reconnect() },
+    { await reconnect() }, { await deselect() },
   ]
 
   var plans = "Lunch"
   var selection: Set<String> = ["home"]
   var readable = true
+  var scoped = false
   var midnight: Date?
   var readTime = Duration.zero
   var changed: (@MainActor () -> Void)?
@@ -99,7 +126,7 @@ struct CallCalendarTests {
         self.reads += 1
         let plans = self.plans
         try? await Task.sleep(for: self.readTime)
-        return plans
+        return self.scoped ? plans + " " + selected.sorted().joined(separator: ",") : plans
       },
       midnight: { self.midnight })
     let watch = CallCalendarWatch(device) { self.sent.append($0) }
@@ -245,5 +272,22 @@ struct CallCalendarTests {
     await test.wait(900)
     test.expect(["Lunch", "Dinner"])
     second.stop()
+  }
+
+  static func deselect() async {
+    let test = WatchTests()
+    test.selection = ["home", "work"]
+    test.scoped = true
+    let watch = test.watch()
+    await test.wait(100)
+    test.plans = ""
+    test.changed?()
+    await test.wait(900)
+    test.selection = ["home"]
+    watch.update()
+    await test.wait(100)
+    test.expect(["Lunch home,work", " home,work", " home"])
+    precondition(test.registrations == 1)
+    watch.stop()
   }
 }

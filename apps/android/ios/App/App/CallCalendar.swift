@@ -1,4 +1,36 @@
+import CryptoKit
 import Foundation
+
+/// The events of the shared calendars and a fingerprint of which calendars those are. The scope
+/// tells a calendar that is no longer shared from cancelled plans, without naming any calendar.
+struct CallCalendarSnapshot {
+  let scope: String
+  let events: [[String: Any]]
+
+  init(calendars: [String], events: [[String: Any]]) {
+    let digest = SHA256.hash(data: Data(calendars.sorted().joined(separator: "\n").utf8))
+    scope = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+    self.events = events
+  }
+
+  /// The scope must cover exactly the calendars the events came from, so a changed set reads again.
+  static func read<Source>(
+    _ calendars: () -> [Source], id: (Source) -> String, events: ([Source]) -> [[String: Any]]
+  ) -> Self? {
+    var covered = calendars()
+    // Never read events for an empty selection. EventKit would treat it as every calendar.
+    while !covered.isEmpty {
+      let found = events(covered)
+      let now = calendars()
+      let identifiers = now.map(id).sorted()
+      if identifiers == covered.map(id).sorted() {
+        return Self(calendars: identifiers, events: found)
+      }
+      covered = now
+    }
+    return nil
+  }
+}
 
 struct CallCalendarWindow {
   let start: Date
@@ -31,16 +63,21 @@ struct CallCalendarWindow {
 
   static let controlBytes = 4 * 1024 * 1024
 
-  /// Without events, sharing ended or the calendar cannot be read. An empty list means that no
-  /// plans are left. Equal calendars produce equal frames.
-  static func frame(sessionId: String, epoch: Int, zone: TimeZone, events: [[String: Any]]?) throws
-    -> String
-  {
+  /// Without a snapshot, sharing ended or the calendar cannot be read. An empty snapshot means that
+  /// no plans are left. Equal calendars produce equal frames.
+  static func frame(
+    sessionId: String, epoch: Int, zone: TimeZone, snapshot: CallCalendarSnapshot?
+  ) throws -> String {
     var frame: [String: Any] = [
       "type": "call.calendar", "sessionId": sessionId, "connectionEpoch": epoch,
-      "events": events ?? [],
+      "events": snapshot?.events ?? [],
     ]
-    if events == nil { frame["shared"] = false } else { frame["timeZone"] = zone.identifier }
+    if let snapshot {
+      frame["scope"] = snapshot.scope
+      frame["timeZone"] = zone.identifier
+    } else {
+      frame["shared"] = false
+    }
     var data = try JSONSerialization.data(withJSONObject: frame, options: .sortedKeys)
     if data.count > controlBytes {
       frame["events"] = []
@@ -204,7 +241,7 @@ struct CallCalendarWindow {
             let zone = TimeZone.current
             return try? CallCalendarWindow.frame(
               sessionId: sessionId, epoch: epoch, zone: zone,
-              events: current.flatMap { read($0, selected: selected, zone: zone) })
+              snapshot: current.flatMap { read($0, selected: selected, zone: zone) })
           }.value
         },
         midnight: {
@@ -214,16 +251,20 @@ struct CallCalendarWindow {
     }
 
     private static func read(_ store: EKEventStore, selected: Set<String>, zone: TimeZone)
-      -> [[String: Any]]?
+      -> CallCalendarSnapshot?
     {
       guard !selected.isEmpty, allowed,
         let window = CallCalendarWindow(now: Date(), zone: zone)
       else { return nil }
-      let calendars = store.calendars(for: .event).filter {
-        selected.contains($0.calendarIdentifier)
-      }
-      // Never pass a missing or empty selection as an unrestricted EventKit predicate.
-      guard !calendars.isEmpty else { return nil }
+      return CallCalendarSnapshot.read(
+        { store.calendars(for: .event).filter { selected.contains($0.calendarIdentifier) } },
+        id: { $0.calendarIdentifier },
+        events: { events(store, in: $0, window: window) })
+    }
+
+    private static func events(
+      _ store: EKEventStore, in calendars: [EKCalendar], window: CallCalendarWindow
+    ) -> [[String: Any]] {
       let predicate = store.predicateForEvents(
         withStart: window.start, end: window.end, calendars: calendars)
       // EventKit returns no fixed order. The same calendar must not look changed.
