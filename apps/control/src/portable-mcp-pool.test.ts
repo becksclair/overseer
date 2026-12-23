@@ -190,6 +190,19 @@ test("evaluatePluginToolPermission enforces ask, allow_low_risk, and full_access
   expect(evaluatePluginToolPermission("full_access", { destructiveHint: true })).toBe("allow");
 });
 
+test("a tool that acts on the outside world needs approval even when it destroys nothing", () => {
+  const sends = { readOnlyHint: false, destructiveHint: false, openWorldHint: true };
+  expect(evaluatePluginToolPermission("ask", sends)).toBe("require_approval");
+  expect(evaluatePluginToolPermission("allow_low_risk", sends)).toBe("require_approval");
+  expect(evaluatePluginToolPermission("full_access", sends)).toBe("allow");
+
+  // Reading the outside world, and changing only the plugin's own data, stay quiet.
+  const searches = { readOnlyHint: true, openWorldHint: true };
+  const saves = { readOnlyHint: false, destructiveHint: false, openWorldHint: false };
+  expect(evaluatePluginToolPermission("allow_low_risk", searches)).toBe("allow");
+  expect(evaluatePluginToolPermission("allow_low_risk", saves)).toBe("allow");
+});
+
 test("isModelVisibleMcpTool hides app-only tools while preserving model-visible ones", () => {
   expect(
     isModelVisibleMcpTool({
