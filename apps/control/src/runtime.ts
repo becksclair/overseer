@@ -2,12 +2,14 @@ import { deviceCalendarItems, type DeviceCalendar } from "./device-calendar.ts";
 import {
   AmbientSlots,
   type AmbientItem,
+  type AmbientMemory,
   type AmbientSource,
   type AmbientTotals,
 } from "./ambient-context.ts";
 import { liveStandingGuidance } from "./standing-instructions.ts";
 import {
-  whatsappStartup,
+  whatsappItem,
+  whatsappUnread,
   whatsappUpdates,
   whatsappFailure,
   recordWhatsApp,
@@ -89,6 +91,8 @@ import { refreshScopedPointers } from "./context-pointer-sources.ts";
 import {
   briefingSources,
   type BriefingCall,
+  type BriefingSource,
+  isPrivatePersona,
   coveredAreas,
   formatHindsightMemories,
   LiveContextBriefingBuilder,
@@ -1278,7 +1282,18 @@ async function delivered(status: AcknowledgementFailed["status"], tell: () => Pr
 }
 
 /** What a private call knows and what it takes to read it again. */
-type CallAmbient = BriefingCall & { slots: AmbientSlots };
+type CallAmbient = BriefingCall & {
+  slots: AmbientSlots;
+  /** When she was last told the time. */
+  clockAtMs: number;
+  /** When the sources that cannot announce every change were last asked. */
+  askedAtMs: number;
+};
+/** Google Calendar and WhatsApp do not announce edits. While Bex talks, they are asked this often. */
+const ASK_AGAIN_MS = 2 * 60_000;
+/** Midnight falls on such a boundary in nearly every time zone. */
+const clockPeriod = (ms: number) => Math.floor(ms / (30 * 60_000));
+const deviceOf = (device?: CallDevice) => JSON.stringify([device?.kind, device?.name]);
 
 const withoutSpace = (text: string) => text.replace(/\s/gu, "");
 /** Instant Connect may stop short of the whole briefing. Its chunks can split a line anywhere. */
@@ -2105,6 +2120,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   });
 
   const ambientTotals: AmbientTotals = {};
+  /** Her day as the last private call left it, for the next one to compare. Never written to disk. */
+  const lastCall = { day: new Map<AmbientSource, AmbientMemory>(), device: "" };
 
   const saveIndexedEpisode = (episode: CallEpisodeSummary, connection: OpenAiConnection) => {
     callEpisodes.save(episode);
@@ -2643,7 +2660,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       ? ledger.standingInstructions.prompt()
       : undefined;
   const ambientGuidance = (id: string) => {
-    if (options.liveContextEnabled === false || (id !== "sky" && id !== "marta")) return "";
+    if (options.liveContextEnabled === false || !isPrivatePersona(id)) return "";
     return (
       "\n\n" +
       (id === "marta"
@@ -3456,6 +3473,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     for (const sessionId of sessionIds) {
       sessionOperators.delete(sessionId);
       openAiConnections.get(sessionId)?.ambient?.slots.close();
+      lastCall.day.clear();
       openAiConnections.delete(sessionId);
       cancelledDesktopAttempts.delete(sessionId);
       options.camera?.closeSession(sessionId);
@@ -3764,6 +3782,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     // A call that is only replacing its media keeps its camera, but pauses video metering until
     // the replacement provider leg is ready so disconnected seconds are never billed to the old leg.
     if (!recovering) {
+      rememberDay(sessionId, connection);
       connection.ambient?.slots.close();
       finishPhoneObservation(connection, "disconnected");
       activePhoneCalls.delete(sessionId);
@@ -9386,8 +9405,15 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     completedCallIds: Set<string>;
     /** Latest distinct caller context request waiting while another context check runs. */
     pendingContext?: PendingQuietContext;
-    /** Startup WhatsApp unread result for this logical call, reused across media recovery. */
-    unread?: { checked: boolean; items: readonly AmbientItem[]; brief?: string };
+    /** What waits in WhatsApp, as last read. It outlives media recovery. */
+    unread?: {
+      checked: boolean;
+      items: readonly AmbientItem[];
+      heading: string;
+      observedAtMs: number;
+    };
+    /** Messages that came in during the call. They stay facts once she has read them. */
+    arrivals: Map<string, AmbientItem>;
     /** Last conversation key passed to `recallMidCallMemory` so immediate + delayed passes do not duplicate work. */
     lastMemoryRecallKey?: string;
   };
@@ -9399,6 +9425,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (!lane) {
       lane = {
         briefs: [],
+        arrivals: new Map(),
         memoryBriefs: [],
         completedContextKeys: new Set(),
         completedCallIds: new Set(),
@@ -9796,11 +9823,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     device?: CallDevice,
   ): CallAmbient {
     const locale = personaLanguage(persona);
+    const isPrivate = isPrivatePersona(persona.id);
+    const earlier = new Map(isPrivate ? lastCall.day : undefined);
+    if (lastCall.device !== deviceOf(device)) earlier.delete("deviceCalendar");
     const slots: AmbientSlots = new AmbientSlots({
       locale,
       device: device?.kind,
-      totals:
-        ownerCard && (persona.id === "sky" || persona.id === "marta") ? ambientTotals : undefined,
+      totals: ownerCard && isPrivate ? ambientTotals : undefined,
+      earlier,
       send({ isCurrent, restores, ...message }) {
         const connection = openAiConnections.get(sessionId);
         if (connection?.ambient?.slots !== slots) return;
@@ -9837,7 +9867,67 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       },
     });
     slots.hold();
-    return { sessionId, personaId: persona.id, timeZone: device?.timeZone, locale, slots };
+    return {
+      sessionId,
+      personaId: persona.id,
+      timeZone: device?.timeZone,
+      locale,
+      slots,
+      clockAtMs: Date.now(),
+      askedAtMs: Date.now(),
+    };
+  }
+
+  /** What she knew about Bex's day when they hung up, so the next call can tell what changed. */
+  function rememberDay(sessionId: string, { ambient, callDevice }: OpenAiConnection) {
+    if (!ambient || ambient.slots.signal.aborted || !isPrivatePersona(ambient.personaId)) return;
+    const generation = ledger.operatorGeneration(sessionId);
+    if (
+      generation &&
+      options.isSessionExcludedFromHindsight?.(sessionId, generation.threadGeneration)
+    )
+      return;
+    // Another device shows other calendars, and one that stopped sharing leaves nothing behind.
+    lastCall.day.delete("deviceCalendar");
+    lastCall.device = deviceOf(callDevice);
+    for (const [source, memory] of ambient.slots.memory())
+      if (memory) lastCall.day.set(source, memory);
+      else lastCall.day.delete(source);
+  }
+
+  /**
+   * Bex starts to speak, so an answer is due. Her notes are confirmed each time, which costs a few
+   * file stats, and the sources across the network now and then. Nothing runs while nobody talks.
+   */
+  function confirmAmbient(sessionId: string, connection: OpenAiConnection) {
+    const { ambient, providerSessionId, surroundings } = connection;
+    if (!ambient || ambient.slots.held || connection.standby) return;
+    const now = Date.now();
+    ambient.slots.prune();
+    if (clockPeriod(now) !== clockPeriod(ambient.clockAtMs)) {
+      ambient.clockAtMs = now;
+      if (connection.callDevice?.timeZone)
+        options.openAiRealtime?.addBackground?.({
+          voiceSessionId: sessionId,
+          providerSessionId,
+          brief: service.conversationDeviceContext(sessionId, undefined, connection.callDevice),
+          volatile: true,
+          trust: "owner_memory",
+          isCurrent: () =>
+            openAiConnections.get(sessionId) === connection && ambient.clockAtMs === now,
+        });
+      noteDeviceCalendar(ambient);
+    }
+    const sources: BriefingSource[] = ["now", "groceries", "shopping"];
+    if (now - ambient.askedAtMs >= ASK_AGAIN_MS) {
+      ambient.askedAtMs = now;
+      sources.push("calendar");
+      if (surroundings)
+        void enrichWhatsAppUnread(sessionId, connection, surroundings, true).catch(
+          (error: unknown) => options.onError?.(error),
+        );
+    }
+    readAmbient(ambient, { sources });
   }
 
   /** Mid-call lookups skip what she knows or is about to be told. */
@@ -9877,9 +9967,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   }
 
   /** Read again what may have changed. Only differences reach her. */
-  function readAmbient(ambient: CallAmbient, fresh = false) {
+  function readAmbient(
+    ambient: CallAmbient,
+    which?: { fresh?: boolean; sources?: readonly BriefingSource[] },
+  ) {
     if (options.backgroundChecksEnabled === false || options.liveContextEnabled === false) return;
-    ownerBriefingBuilder.read({ ...ambient, signal: ambient.slots.signal, fresh }, (state) =>
+    ownerBriefingBuilder.read({ ...ambient, signal: ambient.slots.signal, ...which }, (state) =>
       ambient.slots.update(state),
     );
   }
@@ -9964,7 +10057,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     connection.briefedFingerprints?.clear();
     ambient.slots.compacted();
     publishCoverage(connection);
-    readAmbient(ambient, true);
+    readAmbient(ambient, { fresh: true });
   };
   function updatePointerIndex(voiceSessionId: string) {
     const connection = openAiConnections.get(voiceSessionId);
@@ -10329,22 +10422,71 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (!fresh.length || delivery === "badge") return;
     const format = (items: typeof fresh) =>
       items.map((u) => u.title + " · " + u.summary).join("\n");
-    const brief = format(fresh);
+    const failed = format(fresh.filter((u) => u.failed));
+    const arrived = fresh.filter((u) => !u.failed).map((u) => whatsappItem(u));
     for (const plan of plans) {
       if (!plan || !plan.stillHere() || sessionTrustTier(plan.call.voiceSessionId) !== "owner")
         continue;
-      plan.lane.briefs.push(brief);
-      options.openAiRealtime?.addBackground?.({ ...plan.call, brief });
+      if (failed) {
+        plan.lane.briefs.push(failed);
+        options.openAiRealtime?.addBackground?.({ ...plan.call, brief: failed });
+      }
+      if (arrived.length) {
+        for (const item of arrived) plan.lane.arrivals.set(item.key, item);
+        noteWhatsApp(plan.call.voiceSessionId, plan.lane, { items: arrived, checked: false });
+      }
       const relevant = delivery === "nudge" ? fresh : fresh.filter((u) => plan.announce.has(u.key));
       if (relevant.length)
         options.openAiRealtime?.enqueueIdleNudge?.({ ...plan.call, content: format(relevant) });
     }
   }
 
+  /** A read that did not finish adds to what is known and takes nothing away. */
+  function noteWhatsApp(
+    sessionId: string,
+    lane: QuietLane,
+    {
+      items,
+      checked,
+      observedAtMs = Date.now(),
+      heading = sessionLocale(sessionId) === "es-ES"
+        ? "WhatsApp · Sin leer o pendientes"
+        : "WhatsApp · Unread or potentially actionable",
+    }: {
+      items: readonly AmbientItem[];
+      checked: boolean;
+      observedAtMs?: number;
+      heading?: string;
+    },
+  ) {
+    if (lane.unread && observedAtMs < lane.unread.observedAtMs) return;
+    const known = checked
+      ? items
+      : [...new Map([...(lane.unread?.items ?? []), ...items].map((item) => [item.key, item]))].map(
+          ([, item]) => item,
+        );
+    lane.unread = {
+      checked: checked || lane.unread?.checked === true,
+      items: known,
+      heading,
+      observedAtMs,
+    };
+    openAiConnections.get(sessionId)?.ambient?.slots.update({
+      source: "whatsapp",
+      outcome: known.length ? "fresh" : checked ? "empty" : "unavailable",
+      items: known,
+      trust: "untrusted",
+      observedAtMs,
+      latencyMs: Date.now() - observedAtMs,
+      isCurrent: whatsappAvailable,
+    });
+  }
+
   async function enrichWhatsAppUnread(
     sessionId: string,
     connection: OpenAiConnection,
     surroundings: CallSurroundings,
+    again = false,
   ) {
     if (!whatsappAvailable()) return;
     const read = options.whatsappRead;
@@ -10365,37 +10507,21 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       stillOwner() &&
       currentSurroundings(sessionId) === surroundings;
     if (!current()) return;
-    const locale = sessionLocale(sessionId);
-    const prefix =
-      (locale === "es-ES"
-        ? "WhatsApp · Sin leer o pendientes"
-        : "WhatsApp · Unread or potentially actionable") + "\n";
-    const startedAt = performance.now();
-    const report = (items: readonly AmbientItem[], checked: boolean, heading = prefix) => {
-      if (!current()) return;
-      const lines = items.map(({ text }) => text).join("\n");
-      lane.unread = { checked, items, ...(lines && { brief: heading + lines }) };
-      connection.ambient?.slots.update({
-        source: "whatsapp",
-        outcome: items.length ? "fresh" : checked ? "empty" : "unavailable",
-        items,
-        trust: "untrusted",
-        observedAtMs: Date.now(),
-        latencyMs: Math.round(performance.now() - startedAt),
-        isCurrent: whatsappAvailable,
-      });
+    const observedAtMs = Date.now();
+    const report = (items: readonly AmbientItem[], checked: boolean, heading?: string) => {
+      if (current()) noteWhatsApp(sessionId, lane, { items, checked, observedAtMs, heading });
     };
-    if (lane.unread?.checked) {
-      report(lane.unread.items, true);
-      return;
-    }
+    // The first read is still on its way, or its answer outlived a media recovery.
+    if (again ? !lane.unread : lane.unread?.checked) return;
     if (read) {
-      const { completed, items } = await whatsappStartup(read, options.onError, (ready) =>
+      const { completed, items } = await whatsappUnread(read, options.onError, (ready) =>
         report(ready, false),
       );
       report(items, completed);
       return;
     }
+    if (again) return;
+    const locale = sessionLocale(sessionId);
     const result = await runQuietLookup(
       call,
       connection.connectionEpoch,
@@ -10449,7 +10575,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
    */
   const backgroundFor = (sessionId: string): string | undefined => {
     const lane = quietLanes.get(sessionId);
-    const unread = lane?.unread?.brief && whatsappAvailable() ? lane.unread.brief : undefined;
+    const messages = new Map(lane?.arrivals);
+    for (const item of lane?.unread?.items ?? []) messages.set(item.key, item);
+    const unread =
+      messages.size && whatsappAvailable()
+        ? [lane?.unread?.heading, ...[...messages.values()].map(({ text }) => text)]
+            .filter(Boolean)
+            .join("\n")
+        : undefined;
     const briefs = lane?.briefs ?? [];
     if (!unread && briefs.length === 0) return undefined;
     const parts: string[] = [];
@@ -11107,8 +11240,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       if (ledger.hasEvent(eventId)) return;
       connection.standby = change.standby;
       options.camera?.setStandby?.(change.voiceSessionId, change.standby);
-      if (!change.standby)
+      if (!change.standby) {
+        confirmAmbient(change.voiceSessionId, connection);
         void handleOpenAiSidebandReconnected(change).catch((error) => options.onError?.(error));
+      }
       ledger.appendEvent(
         change.voiceSessionId,
         connection.connectionEpoch,
@@ -11939,6 +12074,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       const connection = openAiConnections.get(voiceSessionId);
       if (connection?.providerSessionId === providerSessionId) {
         connection.ambient?.slots.firstSpeech();
+        confirmAmbient(voiceSessionId, connection);
         connection.scenes?.speechStarted();
       } else {
         const creating = creatingOpenAiCalls.get(voiceSessionId);

@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { Ledger } from "./ledger.ts";
 import {
   recordWhatsApp,
-  whatsappStartup,
+  whatsappUnread,
   whatsappUpdates,
   whatsappServer,
   startWhatsAppSubscriptions,
@@ -189,10 +189,10 @@ test("an unavailable half of startup is retried and partial results are not cach
     }
     return { chats: [] };
   };
-  expect(await whatsappStartup(read)).toMatchObject({ completed: false });
+  expect(await whatsappUnread(read)).toMatchObject({ completed: false });
   expect(reads).toBeGreaterThan(1);
   offline = false;
-  expect(await whatsappStartup(read)).toEqual({ completed: true, items: [] });
+  expect(await whatsappUnread(read)).toEqual({ completed: true, items: [] });
 });
 
 test.each([true, false])(
@@ -201,7 +201,7 @@ test.each([true, false])(
     const slow = Promise.withResolvers<void>();
     const first = Promise.withResolvers<void>();
     const received: string[][] = [];
-    const request = whatsappStartup(
+    const request = whatsappUnread(
       async (_, args) => {
         if (!!args.actionable !== firstActionable) await slow.promise;
         const message = {

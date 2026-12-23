@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   AmbientSlots,
+  type AmbientMemory,
   type AmbientMessage,
   type AmbientSource,
   type AmbientState,
@@ -8,7 +9,13 @@ import {
 } from "./ambient-context.ts";
 
 /** Stands in for the gateway queue: a message leaves only when the test flushes it. */
-function call(options: { locale?: "en" | "es-ES"; totals?: AmbientTotals } = {}) {
+function call(
+  options: {
+    locale?: "en" | "es-ES";
+    totals?: AmbientTotals;
+    earlier?: ReadonlyMap<AmbientSource, AmbientMemory>;
+  } = {},
+) {
   let now = 0;
   const queue: AmbientMessage[] = [];
   const sent: string[] = [];
@@ -16,6 +23,7 @@ function call(options: { locale?: "en" | "es-ES"; totals?: AmbientTotals } = {})
     locale: options.locale ?? "en",
     device: "phone",
     totals: options.totals,
+    earlier: options.earlier,
     clock: () => now,
     send: (message) => queue.push(message),
   });
@@ -426,4 +434,104 @@ describe("reads that overlap a change", () => {
     });
     expect(totals).toEqual({ phone: { spokenCalls: 1, cardBeforeFirstSpeech: 1 } });
   });
+});
+
+const evening = () => {
+  const { slots, flush } = call();
+  slots.update(google("14:00"));
+  slots.update(phone("14:00"));
+  slots.update(state("groceries", { milk: "Milk", eggs: "Eggs" }));
+  slots.update(state("whatsapp", { nora: "Nora: bring wine" }));
+  flush();
+  return new Map([...slots.memory()].flatMap(([key, held]) => (held ? [[key, held]] : [])));
+};
+const startWith = (
+  { slots }: ReturnType<typeof call>,
+  states: readonly AmbientState[],
+  included = states,
+) => {
+  slots.hold();
+  for (const each of states) slots.update(each);
+  slots.started(new Map(included.map(({ source, items }) => [source, items])));
+};
+
+const dated = (key: string, sinceMs: number) => ({ key, text: key, sinceMs });
+
+describe("between two calls", () => {
+  test("the next call is told once what moved, was cancelled or got done", () => {
+    const next = call({ earlier: evening() });
+    startWith(next, [google("15:00", false), phone("15:00", false)]);
+    next.slots.update(state("groceries", { eggs: "Eggs", bread: "Bread" }));
+    next.flush();
+    const said = next.take();
+    expect(said).toContain("Changed since Bex's last call:");
+    expect(said.match(/Now: 15:00: Lunch \(was: 14:00: Lunch\)/gu)).toHaveLength(1);
+    expect(said.match(/No longer current: 16:00/gu)).toHaveLength(1);
+    expect(said).toContain("Done or removed: Milk");
+    expect(said).toContain("New: Bread");
+    expect(said).not.toContain("Nora");
+
+    next.slots.update({ ...google("15:00", false), observedAtMs: 1 });
+    next.slots.update(state("groceries", { eggs: "Eggs", bread: "Bread" }, { observedAtMs: 1 }));
+    next.flush();
+    expect(next.take()).toBe("");
+  });
+
+  test("a list that is done is reported, and one that never changed says nothing", () => {
+    const next = call({ earlier: evening(), locale: "es-ES" });
+    startWith(next, [google("14:00"), state("groceries", {})], [google("14:00")]);
+    next.flush();
+    const said = next.take();
+    expect(said).toContain("Cambios desde la última llamada con Bex:");
+    expect(said).toContain("Hecho o quitado: Milk");
+    expect(said).not.toContain("Lunch");
+  });
+
+  test("a source that cannot be read claims no change", () => {
+    const next = call({ earlier: evening() });
+    startWith(next, [state("calendar", {}, { outcome: "unavailable" })], []);
+    next.flush();
+    expect(next.take()).toBe("");
+    // The next call after that can still compare with what she knew before.
+    expect(next.slots.memory().has("calendar")).toBe(false);
+  });
+
+  test("an event that came into range is not called new, one that was added is", () => {
+    const first = call();
+    first.slots.update(agenda("calendar", [dated("Standup", 0)]));
+    first.flush();
+    first.take();
+    first.slots.update({
+      ...agenda("calendar", [dated("Standup", 0), dated("Dentist", 0), dated("Friday", 500)]),
+      observedAtMs: 1_000,
+    });
+    first.flush();
+    const said = first.take();
+    expect(said).toContain("- New: Dentist");
+    expect(said).toContain("- Friday");
+  });
+
+  test("withdrawn contents are not kept for the next call", () => {
+    const { slots, flush } = call();
+    slots.update(phone("14:00"));
+    flush();
+    slots.clear("deviceCalendar");
+    const memory = slots.memory();
+    expect(memory.has("deviceCalendar")).toBe(true);
+    expect(memory.get("deviceCalendar")).toBeUndefined();
+  });
+});
+
+test("a source waiting on another goes ahead when that one turns out to have nothing to say", () => {
+  const { slots, flush, take } = call();
+  slots.update(google("14:00"));
+  slots.update(phone("14:00"));
+  flush();
+  take();
+  // Both would announce the new time. Google then takes it back before anything was sent.
+  slots.update({ ...google("15:00"), observedAtMs: 1 });
+  slots.update({ ...phone("15:00"), observedAtMs: 1 });
+  slots.update({ ...google("14:00"), observedAtMs: 2 });
+  flush();
+  expect(take()).toContain("15:00 – ends later · Lunch");
 });

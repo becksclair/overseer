@@ -109,6 +109,7 @@ export function deviceCalendarItems(
       key,
       text: (past ? (es ? "Ya pasó · " : "Past · ") : "") + when + " · " + label,
       version,
+      sinceMs: start - 3 * 86_400_000,
       untilMs: end,
     });
   }

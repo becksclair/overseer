@@ -182,7 +182,14 @@ async function inbox(
   return updates;
 }
 
-export async function whatsappStartup(
+/** A message as the voice model reads it. An edit or a finished transcript changes its version. */
+export const whatsappItem = (u: WhatsAppUpdate, actionable = false): AmbientItem => ({
+  key: u.key,
+  text: (actionable ? "May need a reply · " : "") + [u.time, u.title, u.summary].join(" · "),
+  version: u.key + "\n" + u.summary,
+});
+
+export async function whatsappUnread(
   read: WhatsAppRead,
   onError?: (error: unknown) => void,
   onReady?: (items: AmbientItem[]) => void,
@@ -200,12 +207,8 @@ export async function whatsappStartup(
   const facts = new Map<string, AmbientItem>();
   const publish = async (actionable: boolean) => {
     const updates = await load(actionable);
-    for (const u of updates) {
-      const text =
-        (actionable ? "May need a reply · " : "") + [u.time, u.title, u.summary].join(" · ");
-      // Learning that it needs a reply is worth saying only where the message itself is new.
-      if (actionable || !facts.has(u.key)) facts.set(u.key, { key: u.key, text, version: u.key });
-    }
+    for (const u of updates)
+      if (actionable || !facts.has(u.key)) facts.set(u.key, whatsappItem(u, actionable));
     if (updates.length) onReady?.([...facts.values()]);
   };
   const results = await Promise.allSettled([publish(false), publish(true)]);

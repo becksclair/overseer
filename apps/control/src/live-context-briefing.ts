@@ -51,6 +51,7 @@ const READ_TIMEOUT_MS = 20_000;
 const LOCAL_NOTES_GRACE_MS = 25;
 const FAST_CACHE_TTL_MS = 60_000;
 const DOSSIER_CACHE_TTL_MS = 180_000;
+const CALENDAR_RANGE_MS = 36 * 60 * 60_000;
 
 export const STARTUP_HINDSIGHT_DOSSIER_QUERY =
   "Bex profile identity work projects people relationships preferences shorthand communication style ongoing priorities";
@@ -822,7 +823,7 @@ function calendarItems(
   timeZone: string | undefined,
   locale: VoiceLocale = "en",
 ): AmbientItem[] {
-  const windowEndMs = nowMs + 36 * 60 * 60 * 1_000;
+  const windowEndMs = nowMs + CALENDAR_RANGE_MS;
   const items = new Map<string, AmbientItem>();
   for (const event of events) {
     if (event.status === "cancelled") continue;
@@ -841,7 +842,10 @@ function calendarItems(
       key,
       text: `${when}: ${clean(event.title, 100)}${tentative}`,
       version: eventVersion(event) + tentative,
-      ...(Number.isFinite(effectiveEnd) && { untilMs: effectiveEnd }),
+      ...(Number.isFinite(effectiveEnd) && {
+        sinceMs: startMs - CALENDAR_RANGE_MS,
+        untilMs: effectiveEnd,
+      }),
     });
   }
   const last = events.at(-1);
@@ -992,7 +996,8 @@ type Read = Required<Pick<BriefingCall, "sessionId" | "locale">> & {
   fresh: boolean;
 };
 
-const isPrivate = (personaId?: string) => personaId === "sky" || personaId === "marta";
+export const isPrivatePersona = (personaId?: string) =>
+  personaId === "sky" || personaId === "marta";
 const disabled: Loaded = { outcome: "disabled", items: [] };
 /** Without a lifetime, a copy is only as good as its moment and is read again before it is reused. */
 const found = (items: readonly AmbientItem[], freshUntilMs = 0): Loaded => ({
@@ -1065,7 +1070,7 @@ export class LiveContextBriefingBuilder {
       locale,
       nowMs: this.#now(),
       zone: this.#clock(call).resolvedZone,
-      dashboard: isPrivate(personaId),
+      dashboard: isPrivatePersona(personaId),
       fresh,
       signal: AbortSignal.any([
         this.#invalidation.signal,
@@ -1206,7 +1211,8 @@ export class LiveContextBriefingBuilder {
     const localGrace = () => Promise.race([local, wait(LOCAL_NOTES_GRACE_MS)]);
     if (input.sidebandReady) await input.sidebandReady.then(localGrace);
     else {
-      const hasCard = this.sources.ownerCard && !this.sources.fixture && isPrivate(input.personaId);
+      const hasCard =
+        this.sources.ownerCard && !this.sources.fixture && isPrivatePersona(input.personaId);
       await Promise.race([
         Promise.all(tasks.values()),
         wait(this.sources.preconnectBudgetMs ?? DEFAULT_PRECONNECT_BUDGET_MS),
