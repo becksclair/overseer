@@ -39,7 +39,6 @@ const context = {
   setTransform() {},
 } as unknown as CanvasRenderingContext2D;
 
-/** Matches the class and `aria-hidden` selectors the label renderer uses. */
 function matches(element: FakeElement, selector: string) {
   const hidden = element.attributes.has("aria-hidden");
   if (selector.endsWith(":not([aria-hidden])") && hidden) return false;
@@ -351,7 +350,6 @@ test("the wave draws 24 by 9 dots and its afterglow fades over about 220 ms", ()
   expect(dots).toBe(24 * 9);
   const first = Float32Array.from(trail.afterglow!);
   paint(1 + 0.22);
-  // No dot can fall below what is left of its previous peak.
   for (const [index, peak] of first.entries())
     expect(trail.afterglow![index]!).toBeGreaterThanOrEqual(peak * Math.exp(-1) - 1e-6);
 });

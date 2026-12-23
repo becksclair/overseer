@@ -639,7 +639,6 @@ export function ReviewDialog({
   turnName: (turnId: string | undefined) => string | undefined;
   onJump: (turnId: string) => void;
   onExit?: (options: { forget: boolean }) => void | Promise<void>;
-  /** A refused change to the pins, which the console behind this dialog cannot announce. */
   error?: string | null;
   onClose: () => void;
 }) {

@@ -58,7 +58,6 @@ const initial: VoiceSettings = {
   realtime: { provider: "openai", model: "gpt-live-1.2", voice: "alto" },
 } as VoiceSettings;
 
-/** A service that checks revisions as overseerd does, with replies the test can hold or replace. */
 function service() {
   let record: DefaultSettingsRecord = { revision: 1, settings: initial };
   const requests: { expectedRevision: number; settings: VoiceSettings }[] = [];
@@ -97,7 +96,6 @@ function service() {
     replies,
     savedChanges,
     record: () => record,
-    /** Another client saves these settings. */
     elsewhere(change: (settings: VoiceSettings) => VoiceSettings) {
       record = { revision: record.revision + 1, settings: change(record.settings) };
     },
@@ -109,7 +107,6 @@ function service() {
         hold = undefined;
       };
     },
-    /** Waits until the store has sent a request that is being held. */
     async sent(count: number) {
       while (requests.length < count) await Bun.sleep(0);
     },
@@ -144,7 +141,6 @@ describe("saving a pick", () => {
     expect(api.requests).toEqual([{ expectedRevision: 1, settings: setPacing("high")(initial) }]);
     expect(api.defaults.view()).toMatchObject({ fields: {}, justSaved: true });
 
-    // The provider's own default is stored as no choice, so it follows a later change to it.
     api.defaults.pick("pacing", "medium");
     await api.defaults.settled();
     expect(api.record().settings).toEqual(initial);
@@ -260,7 +256,6 @@ describe("changes from another client", () => {
       picked: { realtime: { speech_eagerness: "high" } },
     });
 
-    // Other fields still save, and carry the other client's value rather than the unsaved one.
     api.defaults.pick("persona", { persona: "sky", voice: "bright" });
     await api.defaults.settled();
     expect(api.record().settings.realtime).toMatchObject({
@@ -354,7 +349,6 @@ describe("failed saves", () => {
       fields: { persona: { state: "failed", reason: "Voice is not available" } },
     });
 
-    // Going back to the saved persona needs no write.
     const sent = api.requests.length;
     api.defaults.pick("persona", { persona: "sky", voice: "alto" });
     await api.defaults.settled();

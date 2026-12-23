@@ -43,7 +43,6 @@ export function readNativeSelectState(select: HTMLSelectElement): SelectState {
 
 function selectLabel(select: HTMLSelectElement): string {
   const label = select.closest("label")?.cloneNode(true) as HTMLLabelElement | undefined;
-  // `.api-term` holds the setting's internal name, which both clients keep out of sight.
   for (const extra of label?.querySelectorAll("select, .ui-select-mount, .api-term") ?? [])
     extra.remove();
   return label?.textContent?.trim() || select.getAttribute("aria-label") || select.id || "Select";

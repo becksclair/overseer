@@ -183,7 +183,6 @@ test("Settings lists each speed of a model as its own entry and saves the one pi
   ]);
   expect(model.value).toBe("deepseek ultrafast");
 
-  // Each pick is applied as it is made.
   efforts.pick("none");
   saved = save();
   model.pick("deepseek priority");

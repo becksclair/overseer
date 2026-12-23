@@ -88,7 +88,6 @@ describe("call cost", () => {
       full: "Estimated cost so far $0.18, not counting usage without a price",
     });
     expect(cost(0.004, 0, 1, 0)?.short).toBe("< $0.01");
-    // A daemon that sends no basis has not said the amount is exact.
     expect(summarizeCallCost({ totalCostUsd: 0.18 })?.short).toBe("~$0.18");
   });
 

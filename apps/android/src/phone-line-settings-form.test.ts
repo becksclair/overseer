@@ -3,7 +3,6 @@ import { DEFAULT_PHONE_LINE_SETTINGS, type PhoneLineSettingsUpdate } from "@over
 import type { CompanionModeStatus, NativeAudioStatus } from "./phone-line-controller.ts";
 import { renderAndroidPhoneLineSettings } from "./phone-line-settings.ts";
 
-/** The parts of the DOM this form uses. Anything else it reaches for fails loudly. */
 class ElementStub extends EventTarget {
   [key: string]: unknown;
   id = "";

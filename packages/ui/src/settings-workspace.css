@@ -1,4 +1,3 @@
-/* Each native shell still owns its title bar and its individual panel lifecycles. */
 :root[data-settings-page] {
   --settings-top: var(--titlebar-height);
   --settings-rail: clamp(212px, 20vw, 292px);
@@ -330,7 +329,6 @@
   button {
   min-height: 44px;
 }
-/* Voice defaults and per-session context */
 :root[data-settings-page]
   :is(.settings-panel, #settings-panel)
   [data-settings-page="voice"]
@@ -619,15 +617,12 @@
   }
 }
 
-/* Secondary pages: the open rows, type and dividers of Voice & replies. */
 :root[data-settings-page]:not([data-settings-page="voice"], [data-settings-page="usage"]) {
-  /* Keep a label within reach of its control on a wide window. */
   --settings-gutter: max(
     var(--settings-pad),
     calc(100vw - var(--settings-rail) - var(--settings-pad) - 760px)
   );
 }
-/* A shrunken column would paint its last controls over the page's bottom inset. */
 :root[data-settings-page] :is(.devices-panel, .plugins-panel) > * {
   flex: none;
 }
@@ -646,7 +641,6 @@
   outline-offset: 2px;
 }
 
-/* Sections */
 :root[data-settings-page]
   :is(
     .phone-line-card,
@@ -720,7 +714,6 @@
   margin: 0 0 8px;
 }
 
-/* Rows */
 :root[data-settings-page] .phone-line-field:not([hidden]),
 :root[data-settings-page] .connection-form > label {
   display: grid;
@@ -817,7 +810,6 @@
   line-height: 1.45;
 }
 
-/* Fields */
 :root[data-settings-page]
   :is(.phone-line-card, .connection-form, .onepassword-card, .plugins-form, .standing-panel)
   :is(input:not([type="checkbox"], [type="radio"]), textarea),
@@ -845,7 +837,6 @@
   border-color: var(--halo-red);
 }
 
-/* One emphasized action per form, beside quiet and destructive ones. */
 :root[data-settings-page]:not([data-settings-page="voice"], [data-settings-page="usage"])
   :is(.devices-panel, .plugins-panel, .standing-panel, .settings-panel, #settings-panel)
   :is(
@@ -915,7 +906,6 @@
   height: 18px;
 }
 
-/* Switches outside the forms that glass.css already covers */
 :root[data-settings-page] :is(.plugin-card__switch, .onepassword-switch, #owner-face-sharing) {
   min-width: 44px;
   min-height: 44px;
@@ -966,7 +956,6 @@
   cursor: not-allowed;
 }
 
-/* Notices and states. Red stays with failures, amber marks what needs attention. */
 :root[data-settings-page]
   :is(
     .plugins-panel__error,
@@ -1048,7 +1037,6 @@
   margin-block: 14px 8px;
 }
 
-/* Phone line: the save result stays in view beside the fields it is about. */
 :root[data-settings-page] .phone-line-actions {
   position: sticky;
   flex-wrap: wrap;
@@ -1073,7 +1061,6 @@
 }
 :root[data-settings-page] #phone-line-settings-result:not(:empty) {
   position: sticky;
-  /* Reach through the page's bottom padding so nothing scrolls past below the message. */
   bottom: calc(-32px - env(safe-area-inset-bottom));
   min-height: 0;
   margin: 0;
@@ -1086,7 +1073,6 @@
   scroll-padding-bottom: 96px;
 }
 
-/* Camera and pairing */
 :root[data-settings-page="camera"] #camera-settings-form:not([hidden]) {
   display: flex;
   flex-direction: column;
@@ -1102,7 +1088,6 @@
   border: 0;
 }
 :root[data-settings-page="camera"] .settings-panel #camera-settings-form label:not(:first-of-type) {
-  /* The live camera note belongs to the switch above the source picker. */
   order: 1;
   border-top: 1px solid var(--halo-line);
 }
@@ -1133,7 +1118,6 @@
   margin: 0 0 18px;
 }
 
-/* Paired devices */
 :root[data-settings-page] .enrollment-card {
   display: grid;
   grid-template: repeat(4, auto) 1fr / minmax(0, 1fr) 240px;
@@ -1190,7 +1174,6 @@
   white-space: normal;
 }
 
-/* Connection */
 :root[data-settings-page] .connection-form {
   display: flex;
   flex-direction: column;
@@ -1233,7 +1216,6 @@
   align-self: start;
 }
 
-/* Instructions */
 :root[data-settings-page] .standing-heading {
   margin-bottom: 10px;
 }
@@ -1278,7 +1260,6 @@
   grid-area: 1 / 2 / span 2 / auto;
 }
 
-/* Plugins and 1Password */
 :root[data-settings-page] .plugins-panel__body {
   gap: 34px;
 }
@@ -1419,7 +1400,6 @@
 }
 
 @media (max-width: 729px) {
-  /* The section picker already names these pages. */
   :root[data-settings-page]
     :is(.devices-panel__heading, .standing-heading):not(.plugins-panel__heading) {
     position: absolute;

@@ -81,7 +81,6 @@ export function VoiceField({
   );
 }
 
-/** Plays the selected voice without opening the picker, and stops when attention moves on. */
 function SelectedVoiceSample({
   clip,
   name,
@@ -291,7 +290,6 @@ function VoiceRow({
   );
 }
 
-/** Up, Down, Home and End walk one column of buttons. Left and Right cross within a row. */
 function moveFocus(event: KeyboardEvent<HTMLDialogElement>) {
   const from = (event.target as Element).closest<HTMLElement>(".ui-voice-play, .ui-voice-choice");
   if (!from) return;
@@ -317,7 +315,6 @@ function moveFocus(event: KeyboardEvent<HTMLDialogElement>) {
   next?.focus();
 }
 
-/** Lines the popover up with the right edge of its field, above it when there is more room. */
 function placePanel(panel: HTMLElement, anchor: HTMLElement) {
   for (const property of ["left", "top", "bottom", "width", "max-height"])
     panel.style.removeProperty(property);

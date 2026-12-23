@@ -42,7 +42,6 @@ export function decodeRadixSelectValue(value: string): string {
 }
 
 export function SelectField({ kind, ...props }: SelectFieldProps & { kind: SelectKind }) {
-  // A picker whose choices were replaced starts over, closed and silent.
   const choices = props.options
     .map((option) => encodeRadixSelectValue(option.value))
     .join("\u0000");
@@ -127,7 +126,6 @@ function ListField({
   );
 }
 
-/** Both clients label a persona "Kate · r16". The list keeps the revision on its second line. */
 function optionText(kind: SelectKind, option: SelectFieldOption) {
   const persona = kind === "persona" ? /^(.+) · r(\d+)$/.exec(option.label) : null;
   if (!persona) return { text: option.label, detail: option.description };

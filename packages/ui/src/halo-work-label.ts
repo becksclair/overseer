@@ -1,17 +1,11 @@
-/**
- * The Halo work label for the call and the text-only timeline: one wave that stays put while the
- * words roll over beneath it. Timing and travel follow the approved interactive design.
- */
 import { createHaloWave, thinkingIndicatorEnabled } from "./halo-wave.ts";
 
 const LEAVE_MS = 210;
 const LEAVE_EASING = "cubic-bezier(.31,.08,.56,.81)";
-/** The next label starts this long after the old one begins to leave. */
 const ENTER_DELAY_MS = 165;
 const ENTER_ACTIVE_MS = 300;
 const ENTER_SETTLED_MS = 235;
 const SETTLE_EASING = "cubic-bezier(.18,.78,.26,1)";
-/** A taller label wrapped, so it travels less. */
 const WRAPPED_HEIGHT = 28;
 
 /** The floating bubble has neither class and keeps its own bars. */
@@ -30,7 +24,6 @@ function canMove(element: HTMLElement) {
 const pose = (y: number, tilt: number) =>
   `perspective(180px) translateY(${y}px) rotateX(${tilt}deg)`;
 
-/** Where and how a caption looks now. One still waiting for its turn is invisible and just goes. */
 function measureLeaving(caption: HTMLElement) {
   const label = caption.querySelector<HTMLElement>(".work-label");
   if (!label) return;
@@ -48,12 +41,9 @@ export function renderHaloWorkLabel(
   wasBusy: boolean,
 ) {
   element.classList.add("halo-work");
-  // A newer label wins over one that is still on its way out.
   element.querySelector(".work-caption[aria-hidden]")?.remove();
 
-  // Questions, failures and completions that do not end running work swap in place.
   const moving = (busy || wasBusy) && (shown?.textContent ?? "") !== text && canMove(element);
-  // Measured before anything below changes the layout.
   const leaving = moving && shown ? measureLeaving(shown) : undefined;
   let wave = element.querySelector<HTMLElement>(".halo-wave");
   const waveBox = moving ? wave?.getBoundingClientRect() : undefined;
@@ -83,7 +73,6 @@ export function renderHaloWorkLabel(
 
   if (leaving) {
     const { caption, label: old, box, opacity, color } = leaving;
-    // Freeze it where it was: the block around it may have just changed shape or color.
     const surface = element.getBoundingClientRect();
     caption.style.left = `${box.left - surface.left}px`;
     caption.style.top = `${box.top - surface.top}px`;

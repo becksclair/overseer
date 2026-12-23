@@ -5,7 +5,6 @@ import { join } from "node:path";
 const desktopRoot = join(import.meta.dir, "..");
 const androidRoot = join(import.meta.dir, "../../android");
 
-/** The options passed to the shared defaults store. */
 const defaultsStore = (source: string) => {
   const start = source.indexOf("createVoiceDefaults({");
   return source.slice(start, source.indexOf("\n});", start));

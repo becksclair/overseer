@@ -1,7 +1,3 @@
-/* The live call. main.ts sets data-call-layout on the root while a call connects, runs or ends:
-   `phone` fills the screen, `wide` puts the conversation beside the call and `stacked` below it.
-   Sizes follow docs/design/halo.md. */
-
 .call-sr-only {
   position: absolute !important;
   width: 1px;
@@ -13,7 +9,6 @@
   white-space: nowrap;
 }
 
-/* Parts that only a call shows. */
 .voice-toggle__end,
 .analysis-mode-toggle__icon,
 .report-problem__icon,
@@ -41,7 +36,6 @@
   display: none;
 }
 
-/* One glow, centered on the orb. It ends before the edge of its box, on the canvas color. */
 .voice-stage .orb::before {
   content: "";
   position: absolute;
@@ -71,7 +65,6 @@
   }
 }
 
-/* The call field stays black in both appearances, so everything on it uses the rose palette. */
 :root[data-call-layout] .voice-stage,
 :root[data-call-layout="phone"] .page-header {
   --halo-bg: #000000;
@@ -168,7 +161,6 @@
   display: none;
 }
 
-/* Time and cost. */
 #call-meter:not([hidden]) {
   display: inline-flex;
   align-items: center;
@@ -213,7 +205,6 @@
   stroke-linejoin: round;
 }
 
-/* Microphone, camera, output and end share one row of round keys. */
 :root[data-call-layout] .voice-controls,
 :root[data-call-layout] #call-audio:not([hidden]) {
   display: flex;
@@ -265,7 +256,6 @@
   color: #ffca89;
   background: #2c2118;
 }
-/* The shared glass renderer clears a button it has painted, and this key is not glass. */
 :root[data-call-layout] .voice-stage #voice-toggle {
   border-color: #a14860 !important;
   color: #ff84a3 !important;
@@ -287,7 +277,6 @@
   outline-offset: 3px;
 }
 
-/* Camera state stays with its flip and off actions. */
 :root[data-call-layout] .live-camera-bar:not([hidden]) {
   grid-area: camera;
   margin: 0;
@@ -308,8 +297,6 @@
 :root[data-call-layout] .live-camera-bar__stop {
   color: #ff84a3;
 }
-
-/* ---------- Phone ---------- */
 
 :root[data-call-layout="phone"] {
   --titlebar-height: calc(50px + env(safe-area-inset-top));
@@ -336,7 +323,6 @@
   display: none;
 }
 
-/* The meter takes the place of the wordmark. The header lets taps through to it. */
 :root[data-call-layout="phone"] .page-header {
   padding-inline: max(0.8rem, env(safe-area-inset-left)) max(0.8rem, env(safe-area-inset-right));
   pointer-events: none;
@@ -455,7 +441,6 @@
 :root[data-call-layout="phone"] .voice-stage :is(.reminder-stack, #phone-call-panel-root) {
   width: calc(100% - 1.4rem);
 }
-/* Report stays in the corner of the grip row, clear of the call controls. */
 :root[data-call-layout="phone"] .voice-stage #report-problem:not([hidden]) {
   position: fixed;
   z-index: 56;
@@ -515,7 +500,6 @@
     --call-key-gap: 16px;
   }
 }
-/* A fired reminder, a phone line or the analysis controls need room above the call controls. */
 :root[data-call-layout="phone"]
   .voice-stage:not([data-halo-layout]):is(
     :has(.reminder-stack > :not([hidden]):not(:empty)),
@@ -526,7 +510,6 @@
   --drop: 0px;
 }
 
-/* Landscape phones set the portrait beside the name and controls. */
 :root[data-call-layout="phone"][data-call-side] .voice-stage:not([data-halo-layout]) {
   --hero: min(36vw, 59dvh, 264px);
   --glow-width: 135%;
@@ -554,7 +537,6 @@
   font-size: 31px;
 }
 
-/* The conversation open under a compact call header. */
 :root[data-call-layout="phone"] .voice-stage[data-halo-layout="compact"] {
   --hero: 68px;
   --glow-width: 148%;
@@ -615,7 +597,6 @@
   }
 }
 
-/* The drawer has two resting places in a call: its labelled grip, or the whole sheet. */
 :root[data-call-layout="phone"] .chat-drawer[data-mode="call"]:not([hidden]) {
   transition:
     height 340ms cubic-bezier(0.23, 0.82, 0.25, 1),
@@ -696,11 +677,9 @@
   outline-color: #f6b6d2;
 }
 
-/* A closed call field has no room at the bottom for cards, notices or arrivals. */
 :root[data-call-layout="phone"][data-drawer="closed"] .action-card {
   display: none;
 }
-/* An open one leaves the grip in reach, so the conversation can still be closed. */
 :root[data-call-layout="phone"] .action-card:not([hidden]) {
   max-height: calc(100dvh - var(--titlebar-height) - var(--call-head) - 2.4rem);
   overflow-y: auto;
@@ -714,8 +693,6 @@
   top: var(--call-notice-top);
   bottom: auto;
 }
-
-/* ---------- Tablet ---------- */
 
 :root:is([data-call-layout="wide"], [data-call-layout="stacked"]) main {
   display: grid;
@@ -805,7 +782,6 @@
   }
 }
 
-/* A portrait tablet lays the call out as a shallow panel above the transcript. */
 :root[data-call-layout="stacked"] .voice-stage {
   --hero: 264px;
   --glow-width: 151%;
@@ -879,7 +855,6 @@
   flex: none;
   margin: 0 1.6rem 0.5rem;
 }
-/* The inbox and plan sit in the heading row, beside the title. */
 :root[data-call-layout]
   .chat-drawer[data-mode="split"]
   :is(#phone-inbox-root, .plan-checklist-host) {
@@ -905,7 +880,6 @@
   --drawer-content-right: max(1.6rem, env(safe-area-inset-right));
   --drawer-content-bottom: max(1.6rem, env(safe-area-inset-bottom));
 }
-/* Questions and approvals belong to the conversation, never over the call controls. */
 :root[data-call-layout="wide"] .action-card:not([hidden]) {
   left: max(19rem, 40%);
   max-height: calc(100dvh - var(--titlebar-height) - 1rem);

@@ -25,7 +25,6 @@ export function phoneLineDraftProblem(error: unknown): string {
   if (!("issues" in error)) return error.message;
   const problems = (error.issues as Issue[]).map(({ path, code, message }) => {
     if (code === "unrecognized_keys") return;
-    // The passphrase is checked on its own, so its issues carry no field name.
     if (!path.length) return FIELD_PROBLEMS[PASSPHRASE];
     return code === "custom" ? `${message}.` : FIELD_PROBLEMS[String(path[0])];
   });

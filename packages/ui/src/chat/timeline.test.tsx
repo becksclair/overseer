@@ -64,7 +64,6 @@ test("a message shows no speaker or time, and keeps its speaker and copy action"
   expect(html).not.toContain("<time");
   expect(html).not.toContain(">You<");
   expect(html).toContain('data-copyable="true"');
-  // The action sits beside the bubble, never inside it.
   expect(html).toContain('</div></div><div class="chat-message-meta"><button');
   expect(message(false)).not.toContain("<button");
   expect(message(false)).not.toContain("chat-message-meta");
@@ -147,7 +146,6 @@ test("dividers mark new days and silences of three hours or more", () => {
     "time:d day",
     "d",
   ]);
-  // A first message from an earlier day says which day it was.
   expect(shape(withTimeDividers([say("old", local(20, 9))], [], today))).toEqual([
     "time:old day",
     "old",
@@ -168,10 +166,8 @@ test("only recorded calls draw a call start, placed by time", () => {
     "after",
     "call:second call",
   ]);
-  // A live row without a timestamp is ordered by when the timeline received it.
   const live = [{ ...say("note"), seenAt: Date.parse(local(28, 9, 6)) }];
   expect(shape(withTimeDividers(live, [calls[1]!], today))).toEqual(["call:first call", "note"]);
-  // The call divider stands in for the gap it follows.
   expect(
     shape(withTimeDividers(history, [{ id: "late", startedAt: local(28, 20) }], today)),
   ).toEqual(["before", "after", "call:late call"]);
@@ -271,7 +267,6 @@ test("the preview follows each chat appearance switch", () => {
   );
   expect(off).not.toContain("Call started");
   expect(off).not.toContain("<button");
-  // Animation off keeps the status in place.
   expect(off).toContain("chat-thinking");
 });
 

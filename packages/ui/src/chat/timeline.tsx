@@ -375,7 +375,6 @@ function Feed({
   const preferences = useChatPreferences();
   const list = useRef<HTMLDivElement>(null);
   const [revealedRowId, setRevealedRowId] = useState<string | null>(null);
-  // Re-renders at midnight so divider days stay current.
   const [, setDayKey] = useState(() => calendarDayIndex(new Date()));
   const dismissActions = useCallback(() => setRevealedRowId(null), []);
 

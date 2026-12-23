@@ -284,7 +284,6 @@ function settingsCard(id: string, title: string, ...content: HTMLElement[]): HTM
   return card;
 }
 
-/** A state shown in words as well as color, updated in place so the draft around it survives. */
 function statusBlock() {
   const box = document.createElement("div");
   box.className = "phone-audio-status";
@@ -341,7 +340,6 @@ export async function renderAndroidPhoneLineSettings(options: {
 
   let ownerNumbers = [...current.ownerPhoneNumbers];
   let busy = false;
-  // Points at the form on screen, since a save can replace it while a native request is open.
   let refreshStatus: () => void;
 
   const setResult = (text: string, isError = false) => {
@@ -462,7 +460,6 @@ export async function renderAndroidPhoneLineSettings(options: {
           const index = ownerNumbers.indexOf(entry);
           ownerNumbers = ownerNumbers.filter((item) => item !== entry);
           renderNumbers();
-          // The pressed button is gone, so keep the keyboard on a neighbour.
           const rest = numbersList.querySelectorAll("button");
           (rest[Math.min(index, rest.length - 1)] ?? addButton).focus();
         });
@@ -512,7 +509,6 @@ export async function renderAndroidPhoneLineSettings(options: {
       renderNumbers();
       setResult("");
     });
-    // Enter adds the typed number. Submitting here would save the form without it.
     numberInput.addEventListener("keydown", (event) => {
       if (event.key !== "Enter") return;
       event.preventDefault();

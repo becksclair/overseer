@@ -3,15 +3,9 @@ import {
   subscribe as subscribeToChatPreferences,
 } from "./chat/preference-store.ts";
 
-/**
- * The Halo work indicator: three irregular dotted swells with a soft afterglow, ported from the
- * approved interactive design. It is a custom element, so leaving the page always stops it.
- */
-
 const TAG = "halo-wave";
 const FRAME_MS = 1000 / 30;
 const AFTERGLOW_SECONDS = 0.22;
-/** The composed still shown with reduced motion. */
 const STILL_SECONDS = 0.72;
 const TAU = Math.PI * 2;
 
@@ -33,7 +27,6 @@ export interface HaloWaveTrail {
 
 const square = (value: number) => value * value;
 
-/** One of the three swells at horizontal position `x`. Drift stays bounded so they keep weaving. */
 function swell(x: number, t: number, k: number, scale: number) {
   const u = t - 0.43 * k;
   const phase = TAU * (1.82 * x - 0.366 * u) + 0.34 * Math.sin(1.33 * u - 4.1 * x + 0.49 * k);
@@ -64,7 +57,6 @@ export function paintHaloWave(
   const dx = width / columns;
   const dy = height / rows;
 
-  // Each dot fades from its recent peak, independent of the display refresh rate.
   if (trail.afterglow?.length !== columns * rows)
     trail.afterglow = new Float32Array(columns * rows);
   const afterglow = trail.afterglow;
@@ -77,7 +69,6 @@ export function paintHaloWave(
   context.clearRect(0, 0, width, height);
   for (let i = 0; i < columns; i++) {
     const x = (i + 0.5) / columns;
-    // A continuous crest across the center, with wider, dimmer traces at the tips.
     const middle = Math.sin(Math.PI * x);
     const taper = middle ** 1.22;
     const edge = 0.14 + 0.86 * middle ** 1.18;
@@ -169,7 +160,6 @@ function defineHaloWave() {
         this.reset();
       };
 
-      /** Restarts at the current size and colors, or stays stopped while nobody can see it. */
       private reset = () => {
         cancelAnimationFrame(this.frame);
         const width = this.clientWidth;
@@ -190,7 +180,6 @@ function defineHaloWave() {
         };
         const still = this.reducedMotion.matches;
         const now = performance.now();
-        // The shared clock keeps the phase when the wave is rebuilt.
         paint(now, still ? STILL_SECONDS : now / 1000);
         if (still) return;
         const loop = (time: number) => {

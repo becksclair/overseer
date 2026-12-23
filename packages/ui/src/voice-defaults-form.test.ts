@@ -204,7 +204,6 @@ test("a new persona offers and saves its own voices, or none when it has no choi
   ui.persona.pick("marta");
   expect(ui.voice.options.map(({ textContent }) => textContent)).toEqual(["Marin", "Cedar"]);
   expect(ui.refreshed).toContain(ui.voice);
-  // Going back before the save finishes brings back the saved voice, not the first in the list.
   ui.persona.pick("sky");
   expect(ui.voice.value).toBe("bright");
   await ui.defaults.settled();

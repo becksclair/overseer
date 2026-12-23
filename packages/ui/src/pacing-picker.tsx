@@ -1,7 +1,6 @@
 import { useId, type KeyboardEvent } from "react";
 import type { SelectFieldOption, SelectFieldProps } from "./select-field.tsx";
 
-/** The pause each pacing leaves in the illustration, in CSS px. A comparison, not a measurement. */
 const PACES: Record<string, { gap: number; description: string }> = {
   low: { gap: 94, description: "Waits longer before replying." },
   medium: { gap: 60, description: "Keeps a natural conversational pace." },
@@ -78,7 +77,6 @@ export function PacingField({
   );
 }
 
-/** Arrow keys, Home and End move the choice, as in any radio group. */
 function moveChoice(event: KeyboardEvent<HTMLDivElement>) {
   const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[event.key];
   if (step === undefined && event.key !== "Home" && event.key !== "End") return;
@@ -99,7 +97,6 @@ function moveChoice(event: KeyboardEvent<HTMLDivElement>) {
 const WAVE_WIDTH = 480;
 const WAVE_HEIGHT = 50;
 
-/** A made-up stretch of speech. It is cropped at the far side, so it always meets the pause. */
 function PacingWave({ phase, align }: { phase: number; align: "xMinYMid" | "xMaxYMid" }) {
   return (
     <svg

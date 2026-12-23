@@ -92,18 +92,13 @@ export type DefaultsView = {
 };
 
 type Edit = {
-  /** The saved value this pick was made against. */
   base: string;
-  /** Picks not saved yet, oldest first. Each builds on the last, and the last one is wanted. */
   values: never[];
-  /** Values sent at the saved revision whose outcome is not known. */
   sent: Set<string>;
-  /** Set once the service refuses the last pick, so a new pick replaces it. */
   refused?: boolean;
   status: DefaultsFieldState;
 };
 
-/** Each conflict means another client made progress, so only a constant stream reaches this. */
 const MAX_CONFLICTS = 5;
 
 /**
@@ -140,7 +135,6 @@ export function createVoiceDefaults(io: {
   const apply = (field: DefaultsField, edit: Edit, settings: VoiceSettings) =>
     edit.values.reduce((next, value) => lens[field].write(next, value), settings);
 
-  /** Takes the service's latest record and settles or flags each pick it affects. */
   function adopt(record: DefaultSettingsRecord) {
     const previous = saved;
     const advanced = record.revision !== previous?.revision;
@@ -300,7 +294,6 @@ export function createVoiceDefaults(io: {
     },
     /** Resolves once every pick made so far is saved or needs attention. Never rejects. */
     async settled(): Promise<void> {
-      // A background refresh alone must never hold up a new call.
       if (flushing) await queue;
     },
   };
@@ -345,7 +338,6 @@ export function settingsScope(
     sessionId: open.sessionId,
     personaId: open.persona.id,
     personaName: open.persona.displayName,
-    // A saved chat may not say which voice it uses, so none is guessed.
     voice: open.voice && voiceLabel(personaOf(open.persona.id), open.voice),
   };
   if (!view || !capabilities) return { session, unsaved: [] };
@@ -375,10 +367,6 @@ export function settingsScope(
   };
 }
 
-/**
- * Holds the current scope for whichever surface draws it. `get` keeps the same object until
- * something changes, so it also works as a `useSyncExternalStore` snapshot.
- */
 function createScopeFeed() {
   let current: SettingsScope = { unsaved: [] };
   const listeners = new Set<() => void>();

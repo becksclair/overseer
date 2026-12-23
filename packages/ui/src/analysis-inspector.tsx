@@ -520,7 +520,6 @@ export function useInspectorSheet(enabled: boolean): InspectorSheet {
     return () => observer.disconnect();
   }, [enabled]);
 
-  // Set through the CSSOM so the height can follow a finger without a render per move.
   useLayoutEffect(() => {
     const body = sheetRef.current?.parentElement;
     if (!body) return;

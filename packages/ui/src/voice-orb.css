@@ -92,7 +92,6 @@
   justify-content: center;
   width: 100%;
 }
-/* Room for the wave and two lines, so words never move the portrait or the controls. */
 .voice-caption[data-live] {
   min-height: calc(
     var(--halo-wave-height) + 2 * var(--halo-wave-space) + var(--halo-wave-gap) + 2.52 *
@@ -171,7 +170,6 @@
   }
 }
 
-/* Halo work label: a dotted wave over the live caption, or beside it in a text-only timeline. */
 .voice-caption {
   --halo-wave-width: 75px;
   --halo-wave-height: 33px;
@@ -217,7 +215,6 @@
   align-items: center;
   gap: var(--halo-wave-gap);
 }
-/* The wave holds its place while a longer caption grows downward. */
 .voice-caption:has(.halo-wave:not([hidden])) {
   justify-content: flex-start;
 }
@@ -271,7 +268,6 @@
   pointer-events: none;
 }
 
-/* Only running work breathes. Questions, failures and completions stay still. */
 @media (prefers-reduced-motion: no-preference) {
   .work-wave .halo-wave:not([hidden]) ~ .work-caption:not([aria-hidden]) .work-label {
     animation: halo-breath 4.2s ease-in-out infinite;
@@ -281,7 +277,6 @@
   .chat-thinking .halo-wave {
     --halo-wave-core: #591537;
   }
-  /* A lighter lift keeps the text readable on ivory. */
   .chat-thinking.halo-work {
     --halo-breath-mix: 91%;
   }
@@ -292,12 +287,7 @@
   }
 }
 
-/*
- * Kate's portrait, feathered into a diffuse live orb. Only the persona ID selects it. Every other
- * persona keeps the plain orb.
- */
 .voice-stage:is([data-persona="sky"], [data-persona="kate-public"]) .voice-orb {
-  /* The stock 1.75 bleed, grown by the design's 5.5% outset on each side. */
   --voice-orb-bleed: 1.94;
   --voice-orb-subdued: 1;
   isolation: isolate;
@@ -332,7 +322,6 @@
   );
   pointer-events: none;
 }
-/* A faint rose wash where the portrait meets the glow. No hard ring. */
 .voice-stage:is([data-persona="sky"], [data-persona="kate-public"]) .voice-orb::before {
   content: "";
   position: absolute;

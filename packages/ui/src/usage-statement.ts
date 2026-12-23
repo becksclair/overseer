@@ -1,7 +1,3 @@
-/**
- * Turns a monthly or per-call usage rollup into what the usage panel shows. Every figure comes
- * from a rollup field. A charge the ledger does not split is shown whole, never apportioned.
- */
 import type {
   CallUsageRollup,
   MonthlyUsageRollup,
@@ -133,7 +129,6 @@ function combine(summaries: SurfaceUsageSummary[]): SurfaceUsageSummary {
   const sum = (pick: (summary: SurfaceUsageSummary) => number) =>
     summaries.reduce((total, summary) => total + pick(summary), 0);
   return {
-    // A surface without a basis says nothing about coverage, so neither does the sum.
     ...(bases.every((basis) => basis !== undefined) && {
       costBasis: {
         reported: bases.reduce((total, basis) => total + basis.reported, 0),
@@ -191,7 +186,6 @@ function modelRow(id: UsageRowId, label: string, summary: SurfaceUsageSummary): 
 
 type Surfaces = CallUsageRollup["bySurface"];
 
-/** Brain charges include compaction and auxiliary requests, which the ledger prices separately. */
 function brainRow(summary: SurfaceUsageSummary, surfaces: Surfaces) {
   const split: UsageLines = { title: "Charges", lines: [] };
   for (const [label, part] of [
@@ -212,7 +206,6 @@ function brainRow(summary: SurfaceUsageSummary, surfaces: Surfaces) {
   };
 }
 
-/** Standby is estimated from pauses, so any amount of it is marked approximate. */
 function standbyDuration(seconds: number): string {
   return `${seconds > 0 ? "~" : ""}${formatDuration(seconds)}`;
 }
@@ -316,7 +309,6 @@ export function callStatement(rollup: CallUsageRollup): UsageStatement {
     videoSeconds: video,
   });
   const rows = [voice, brainRow(brain, bySurface)];
-  // A call rarely starts subagents or routines. Their rows appear once they record anything.
   for (const [id, label, summary] of [
     ["subagents", "Subagents", bySurface.subagent],
     ["routines", "Routines", bySurface.routine],
@@ -350,7 +342,6 @@ export function callStatement(rollup: CallUsageRollup): UsageStatement {
     rows,
     subscriptionTokens: rollup.subscriptionTokens,
     providerModels: rollup.byProviderModel,
-    // With nothing recorded, `updatedAt` is only the time the rollup was built.
     ...(recorded && {
       footer: `Last usage record: ${new Date(rollup.updatedAt).toLocaleString("en-US", {
         dateStyle: "medium",

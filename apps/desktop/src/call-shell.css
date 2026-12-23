@@ -1,8 +1,3 @@
-/* The Halo call shell: the title bar, the call field and its controls, and where the conversation
-   sits beside or below it. Reference: docs/design/halo.md. */
-
-/* The call field is black with a rose glow in both appearances, so everything on it, including the
-   closed drawer, reads the rose palette. The open conversation follows the appearance. */
 .voice-stage,
 .chat-drawer[data-open="false"]:not([data-dragging]) {
   color-scheme: dark;
@@ -68,7 +63,6 @@
   background: transparent;
 }
 
-/* Title bar. It keeps the canvas of the current appearance, which the native window controls match. */
 .shell .topbar {
   grid-template-areas: none;
   grid-template-columns: minmax(0, 1fr) auto;
@@ -150,12 +144,9 @@
   transition: translate 150ms ease;
 }
 
-/* The call field. Free space collects above the portrait, between the words and the controls, and
-   below them, so a changing caption never moves the portrait or the controls. */
 .voice-stage {
   --field-width: 100vw;
   --field-height: calc(100dvh - var(--titlebar-height) - 5.85rem);
-  /* A camera or screen preview lies across the top of the field, and the portrait moves down. */
   --preview-room: calc(
     var(--camera-dock-height, 0px) + min(var(--camera-dock-height, 0px), 0.5rem)
   );
@@ -230,7 +221,6 @@
   filter: none;
   user-select: none;
 }
-/* Closest-side stops keep the light on the portrait and take it all the way to black. */
 #orb-host::before {
   content: "";
   position: absolute;
@@ -277,7 +267,6 @@
 .voice-stage > :is(.halo-name, .voice-caption) {
   translate: 0 var(--stack-drop);
 }
-/* Without a call there is nothing to say under the name, so it settles into the middle. */
 .voice-stage:not([data-call], :has(#work-status:not([hidden]))) > .halo-name {
   translate: 0 calc(var(--stack-drop) + var(--caption-height) * 0.3);
 }
@@ -450,7 +439,6 @@
   background: var(--halo-panel);
 }
 
-/* Reminders and a phone transfer share the field, so the portrait gives them its room. */
 .voice-stage:has(.reminder-stack > :not([hidden]):not(:empty)) {
   --orb-size: min(56vw, calc(var(--field-height) * 0.3), 280px);
   --stack-drop: 0px;
@@ -476,7 +464,6 @@
   max-height: clamp(4rem, calc(100dvh - 40rem), 12rem);
 }
 
-/* Conversation */
 .chat-drawer[data-open="true"] {
   --drawer-handle-height: 2rem;
   border-color: var(--halo-line);
@@ -512,7 +499,6 @@
 .chat-drawer__waiting {
   display: none;
 }
-/* A request left behind a closed drawer keeps asking from its handle. */
 .chat-drawer[data-open="false"]:has(
     :is(.question, .approval)[data-visible="true"],
     :is(
@@ -549,7 +535,6 @@
   line-height: 1;
 }
 
-/* Compact call header above the open conversation. */
 .voice-stage[data-halo-layout="compact"] {
   --orb-size: 68px;
   --name-size: 1.3rem;
@@ -597,7 +582,6 @@
   font-size: 0.92rem;
 }
 
-/* Previews lie down beside their controls, so they stay clear of the portrait. */
 @media (max-width: 1099.9px) {
   .camera-dock {
     right: 0.75rem;
@@ -611,7 +595,6 @@
 }
 
 @media (max-width: 879.9px) {
-  /* A call replaces the wordmark with its time and cost. Losing the service still shows. */
   .topbar:has(.call-meter:not([hidden])) .brand-wordmark,
   .topbar:has(.call-meter:not([hidden])) .status[data-online="true"] {
     display: none;
@@ -666,7 +649,6 @@
   }
 }
 
-/* Call and conversation side by side. */
 @media (min-width: 880px) {
   .shell {
     grid-template-areas: "header header" "voice chat";
@@ -704,7 +686,6 @@
     );
   }
 
-  /* Time and cost sit over the portrait, unless a camera preview needs that corner. */
   .call-meter {
     font-size: 1.06rem;
   }
@@ -770,7 +751,6 @@
     width: calc(40vw - 1.5rem);
   }
 }
-/* Here the preview keeps the corner beside the portrait. */
 @media (min-width: 1100px) {
   .voice-stage {
     --preview-room: 0px;

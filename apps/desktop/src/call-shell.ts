@@ -1,7 +1,3 @@
-/**
- * The pieces of the Halo call shell that hold their own state: the microphone mute, the call time
- * and cost, and the movement that carries the portrait between the full and compact layouts.
- */
 import type { CallUsageRollup } from "@overseer/protocol";
 import { formatCallTime, summarizeCallCost } from "@overseer/ui/call-cost";
 

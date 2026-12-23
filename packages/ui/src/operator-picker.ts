@@ -91,7 +91,6 @@ export function withBrainSelection(
   const reasoning = operatorReasoningChoice(settings, catalog, choice ?? brain);
   let next = operator;
   if (choice) {
-    // The model being left keeps its effort for the next time it is picked.
     const left = chosenBrain(operator.options, brains)!;
     const kept = operatorReasoningChoice(operator, catalog, left)?.value;
     if (kept) next = withBrainEffort(next, left.model, kept);
@@ -129,7 +128,6 @@ export function bindBrainDefaults(
     fillSelect(fields.effort, efforts, reasoning?.value);
     fields.effort.disabled = !reasoning;
 
-    // A pick is not in use until it is saved, so only a Brain with no choices is named here.
     const label = (choice ?? brain)?.model_label;
     fields.note.textContent = [
       choice

@@ -136,7 +136,6 @@ export function groupRows(entries: readonly FeedEntry[]): FeedItem[];
 export function groupRows(entries: readonly FeedEntry[]): FeedItem[] {
   const result: FeedItem[] = [];
   const agentsByTask = new Map<string, AgentGroup>();
-  // A divider waits for the next item that takes a new place in the feed.
   let dividers: TimeDivider[] = [];
   function push(item: FeedItem) {
     result.push(...dividers, item);
@@ -168,7 +167,6 @@ export function groupRows(entries: readonly FeedEntry[]): FeedItem[] {
       previous.rows.push(row);
     else push({ kind: "work", rows: [row], taskId: row.taskId });
   }
-  // A call with nothing said yet still shows that it started.
   result.push(...dividers.filter((divider) => divider.callStarted));
   return result;
 }

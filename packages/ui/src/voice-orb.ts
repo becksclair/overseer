@@ -81,7 +81,6 @@ export function readVoiceOrbBands(analyser: AnalyserNode | undefined): VoiceOrbA
 }
 
 const DEFAULT_MAX_ORB_PIXEL_RATIO = 2;
-/** The subdued glow is blurred, so it needs fewer pixels. */
 const SUBDUED_MAX_ORB_PIXEL_RATIO = 1.5;
 const CORONA_FBO_SIZE = 128;
 const CORONA_SEGMENTS = 16;
@@ -389,7 +388,6 @@ export class VoiceOrb {
   private observingResize = false;
   private needsResize = true;
   private lastDpr = 0;
-  /** Set by the stylesheet through `--voice-orb-subdued`, where a portrait covers the orb. */
   private subdued = false;
   private frame: number | null = null;
   private frameTimer: ReturnType<typeof setTimeout> | null = null;
@@ -863,7 +861,6 @@ export class VoiceOrb {
     }
     this.needsResize = false;
     this.lastDpr = ratio;
-    // A new persona changes the bleed, so its resize brings this up to date.
     this.subdued =
       typeof getComputedStyle === "function" &&
       getComputedStyle(this.element).getPropertyValue("--voice-orb-subdued").trim() === "1";

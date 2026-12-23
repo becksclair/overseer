@@ -976,14 +976,12 @@ function setActiveAssistantName(displayName?: string, personaId?: string) {
   taskInput.setAttribute("aria-label", `Message ${name}`);
   questionEyebrow.textContent = `${name} has a question`;
   activeName.textContent = name;
-  // The portrait follows the persona's ID. A display name or a voice never stands in for it.
   for (const target of [document.documentElement, voiceStage]) {
     if (personaId) target.dataset.persona = personaId;
     else delete target.dataset.persona;
   }
   publishSettingsScope();
 }
-/** The open or selected conversation, beside the defaults a new one starts with. */
 function publishSettingsScope() {
   const selected = selectedCatalogItem();
   const open = identity
@@ -1303,7 +1301,6 @@ const voiceDefaults = createVoiceDefaults({
     const refused = result.status !== undefined && result.status < 500;
     return { kind: refused ? "refused" : "unknown", reason: result.reason };
   },
-  // Picks wait for the first load, which reads the capabilities before the defaults.
   capabilities: () => settingsCapabilities!,
   onSaved() {
     // The daemon drops its warm connections on every settings change.
@@ -1528,7 +1525,6 @@ function syncDesktopOrb(analysisOverride?: boolean) {
   const paused =
     document.hidden ||
     !desktopWindowFocused ||
-    // The compact header shows a live call's orb, but an idle one can rest there.
     (voiceStage.dataset.haloLayout === "compact" && !running) ||
     (desktopOrbStandbyPaused && !running && activity === "idle");
   document.documentElement.dataset.ambientPaused = paused ? "true" : "false";
@@ -1678,7 +1674,6 @@ const callMeter = createCallMeter({
   costLabel: element<HTMLElement>("#call-cost-label"),
 });
 
-/** The start button ends the call while there is one, and the microphone control appears with it. */
 function showCallControls(live: boolean) {
   startButtonLabel.textContent = live ? "End voice" : "Start voice";
   startButton.title = live ? "End voice call" : "";
@@ -1779,7 +1774,6 @@ function measureDrawerBounds() {
   return { closedHeight, openHeight: Math.max(closedHeight, openHeight) };
 }
 
-/** Wide windows keep the call and the conversation side by side, so the drawer never closes there. */
 const splitLayout = window.matchMedia("(min-width: 880px)");
 const topbar = element<HTMLElement>(".topbar");
 const cameraDock = element<HTMLElement>(".camera-dock");
@@ -1790,7 +1784,6 @@ const carryCallLayout = createLayoutCarrier(
 let drawerRequested = false;
 let callHeadHeight = 108;
 
-/** The open drawer starts where the compact call header ends, whatever that header has to hold. */
 function measureCallHead() {
   document.documentElement.style.setProperty(
     "--camera-dock-height",
@@ -1826,7 +1819,6 @@ function setChatDrawer(open: boolean, focus = false) {
 }
 
 splitLayout.addEventListener("change", () => {
-  // Narrowing the window must not hide what the owner is typing or answering.
   setChatDrawer(drawerRequested || chatDrawer.contains(document.activeElement));
 });
 const callHeadObserver = new ResizeObserver(measureCallHead);

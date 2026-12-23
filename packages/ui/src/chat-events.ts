@@ -275,7 +275,6 @@ export function mountWorkStatus(
     const busy = !!label && (!current || pending);
     const text = busy ? label! : voiceWorkStatusLabel(current);
     if (!renderWorkLabel(element, text, busy)) return;
-    // Lets a question or a failure be told apart by color as well as by its words.
     if (!busy && current) element.dataset.kind = current.kind;
     else delete element.dataset.kind;
     element.hidden = !text;

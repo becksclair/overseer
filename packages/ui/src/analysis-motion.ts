@@ -1,11 +1,4 @@
-/**
- * Presentation motion for entering and leaving the Analysis console. Nothing here reads the
- * controller, the call or its audio: the console is already live underneath, and every animation
- * settles on the layout the page has anyway, so cancelling one at any point is always safe.
- */
-
 const DURATION = 1_180;
-/** Portrait edge as a share of the orb on the call, and of the dial in the console. */
 const ORB_FACE = 0.82;
 const DIAL_FACE = 0.742;
 
@@ -33,16 +26,13 @@ const callControls = () =>
   document.querySelector<HTMLElement>("[data-halo-call-controls]") ??
   document.querySelector<HTMLElement>("#call-audio");
 
-/** The user's own words as the open conversation shows them, when they are on screen. */
 function spokenBubble(words: string): HTMLElement | null {
   const bubble = [
     ...document.querySelectorAll<HTMLElement>(".chat-row--user .chat-bubble"),
   ].findLast(({ textContent }) => textContent?.trim() === words);
-  // A closed conversation keeps its bubbles, faded out.
   return bubble?.checkVisibility?.({ opacityProperty: true }) ? bubble : null;
 }
 
-/** An arc between the call's portrait and the dial, sampled because the path is not a CSS curve. */
 function dialFlight(orb: Box, dial: Box): Keyframe[] {
   const size = (orb.width * ORB_FACE) / DIAL_FACE;
   const x = orb.x + orb.width / 2 - size / 2 - dial.x;
@@ -136,7 +126,6 @@ export function playAnalysisEnter(shell: HTMLElement): () => void {
   const orbBox = visibleBox(orb);
   if (dial && dialBox && orbBox) {
     run(dial, 0.045, 0.67, dialFlight(orbBox, dialBox), "linear");
-    // The dial already shows the same face in the same place, so the original can step aside.
     run(orb, 0, 0.08, VANISH, "linear", "forwards");
     run(dial.querySelector(".ac-dial__face"), 0, 0.08, fade, "linear");
   } else {

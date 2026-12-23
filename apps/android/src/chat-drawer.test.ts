@@ -209,7 +209,6 @@ test("a call drag stops under the compact header and settles open or closed", ()
   panel.offsetHeight = 58;
   grip.dispatch("pointerdown", { button: 0, pointerId: 1, clientY: 790 });
   grip.dispatch("pointermove", { pointerId: 1, clientY: 10 });
-  // 800 viewport, less 60 of page header and 108 of call header.
   expect(panel.style.height).toBe("632px");
   grip.dispatch("pointerup", { pointerId: 1, clientY: 10 });
   expect(root.dataset.drawer).toBe("open");
@@ -237,7 +236,6 @@ test("a split keeps the conversation usable and ignores the grip", () => {
   expect(panel.style.height).toBe("");
   expect(root.dataset.drawer).toBe("split");
 
-  // Someone typing when the window narrows keeps the composer on screen.
   document.activeElement = composer;
   drawer.setMode("call");
   expect(root.dataset.drawer).toBe("open");

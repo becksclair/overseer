@@ -21,7 +21,6 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  */
-/* See docs/design/halo.md. The native window uses these same first-paint colors. */
 :root {
   color-scheme: light dark;
   --t3-screen: #fbf6f0;
@@ -48,7 +47,6 @@
   }
 }
 
-/* A diagnostic surface can be open alongside ordinary conversation and settings. */
 .ac-shell,
 #analysis-mode-banner,
 .analysis-mode-pill {
@@ -69,7 +67,6 @@
   --halo-red: #ff5571;
 }
 
-/* Shared primitives, rendered content and the floating call window use these roles. */
 :root,
 .ac-shell,
 #analysis-mode-banner,

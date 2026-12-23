@@ -37,7 +37,6 @@
 .chat-row--assistant {
   padding: 0.25rem 0 0.25rem 0.125rem;
 }
-/* Leave a gutter for the copy action beside a message. */
 .chat-row[data-copyable]:not(.chat-row--user) {
   max-width: min(90%, calc(100% - 2.25rem));
 }
@@ -721,7 +720,6 @@ dialog.chat-asset-card:modal .chat-block-toolbar {
   font-weight: 600;
 }
 
-/* Call starts, new days and long silences. */
 .chat-divider {
   display: flex;
   align-items: center;
@@ -1140,7 +1138,6 @@ summary.chat-agent-heading::-webkit-details-marker {
   font-size: 0.8rem;
 }
 
-/* The live sample beside the chat appearance switches. */
 .chat-sample {
   display: flex;
   flex-direction: column;

@@ -85,7 +85,6 @@ export function bindVoiceDefaults(options: {
     choices: ReadonlyArray<{ id: string; label: string }>,
     value: string | undefined,
   ) => {
-    // An unchanged list keeps its options, so an open menu or a focused control is left alone.
     const listed = Array.from(select.options, (option) => [option.value, option.textContent]);
     const wanted = choices.map(({ id, label }) => [id, label]);
     const sameList = JSON.stringify(listed) === JSON.stringify(wanted);
@@ -104,7 +103,6 @@ export function bindVoiceDefaults(options: {
     const known = voices.some(({ id }) => id === chosen);
     fill(voice, voices, known ? chosen : voices[0]?.id);
     voiceField.hidden = !voices.length;
-    // A host's own `display` rule would otherwise win over the hidden attribute.
     voiceField.style.display = voices.length ? "" : "none";
   };
 
@@ -119,7 +117,6 @@ export function bindVoiceDefaults(options: {
       capabilities,
       () => [brainModel, effort].forEach(options.refreshSelect),
     );
-    // The binding refills the efforts first, so a new model is saved with its own effort.
     brainModel.removeEventListener("change", onBrainPick);
     brainModel.addEventListener("change", onBrainPick);
   };
@@ -138,8 +135,6 @@ export function bindVoiceDefaults(options: {
       element.className = "button";
       element.addEventListener("click", () => {
         run();
-        // The row goes away with the focus on it. An enhanced select also replaces its trigger a
-        // few milliseconds after its value changes, so the focus moves there once that is done.
         setTimeout(() => {
           if (doc.activeElement === doc.body) doc.getElementById(`${control.id}-trigger`)?.focus();
         }, REDRAW_MS);
@@ -213,7 +208,6 @@ export function bindVoiceDefaults(options: {
   persona.addEventListener("change", () => {
     const saved = defaults.view()?.saved.settings;
     if (!saved) return;
-    // Going back to the saved persona brings back its saved voice.
     const next =
       saved.persona_id === persona.value ? saved.realtime.voice : voicesFor(persona.value)[0]?.id;
     defaults.pick("persona", { persona: persona.value, voice: next });

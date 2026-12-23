@@ -82,7 +82,6 @@ test("the header cost belongs to this call and says how sure it is", () => {
     full: "Estimated cost so far $0.18, not counting usage without a price",
   });
   expect(currentCallCost(rollup({ totalCostUsd: 0.004 }), call)?.short).toBe("< $0.01");
-  // Nothing priced yet is unknown, not free.
   expect(
     currentCallCost(
       rollup({ totalCostUsd: 0, costBasis: { reported: 0, estimated: 0, missing: 3 } }),
@@ -284,7 +283,6 @@ test("the keyboard cannot swap a tablet layout while someone types", () => {
   Object.assign(document, { activeElement: composer });
   resize(834, 800);
   expect(root.dataset.callLayout).toBe("stacked");
-  // The suggestion bar goes away while the keyboard stays.
   resize(834, 850);
   expect(root.dataset.callLayout).toBe("stacked");
 

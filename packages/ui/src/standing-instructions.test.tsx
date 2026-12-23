@@ -69,7 +69,6 @@ test("Escape leaves the editor first and settings second", async () => {
 
   press("Add instruction");
   expect(panel.markup()).toContain("New instruction");
-  // Escape that dismisses an input method belongs to the text field.
   expect(escape(true)).toBe(false);
   expect(panel.markup()).toContain("New instruction");
 

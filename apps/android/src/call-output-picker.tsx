@@ -110,7 +110,6 @@ function OutputMenu({
           items[next]?.focus();
         }}
       >
-        {/* The menu stays mounted. An open menu claims Escape, so a closed one must not look open. */}
         <div role={open ? "menu" : undefined} aria-label={open ? "Audio output" : undefined}>
           {state.routes.map((route) => (
             <button

@@ -215,8 +215,6 @@ export function phoneLineSettingsForm(io: {
   }
 
   async function load(): Promise<PhoneLineSettings | undefined> {
-    // Panel navigation refreshes the form. Keep a draft and its original revision
-    // together, even if a refresh was in flight when the user began editing.
     if (saving || edited) return undefined;
     return loadInternal(false);
   }

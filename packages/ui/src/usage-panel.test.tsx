@@ -499,10 +499,8 @@ test("the current call has its own scope, separate from the month", () => {
   expect(html).toContain("$0.18");
   expect(html).toContain("add the two totals");
   expect(html).not.toContain('aria-label="Usage month"');
-  // Month figures never appear under the call.
   expect(html).not.toContain("$42.50");
 
-  // Month stays the default, with the call one tap away.
   const month = renderToStaticMarkup(
     <UsagePanel
       active
@@ -516,7 +514,6 @@ test("the current call has its own scope, separate from the month", () => {
   expect(month).toContain("$42.50");
   expect(month).toContain("Recorded usage from the current call");
 
-  // Without a way to load the receipt there is no call view to offer.
   const unsupported = renderToStaticMarkup(
     <UsagePanel
       active
@@ -598,7 +595,6 @@ test("unpriced and late usage stay visibly incomplete", () => {
   expect(partial.total).toEqual({ value: "~$42.50", partial: true, unavailable: false });
   expect(partial.voice.label).toBe("Voice + video");
   expect(partial.rows[0]!.detail[0]!.lines).toContainEqual(["Camera or screen", "2 min"]);
-  // Every surface stays listed, zero or not.
   expect(monthStatement(emptySnapshot).rows.map((row) => row.amount.value)).toEqual([
     "$0.00",
     "$0.00",

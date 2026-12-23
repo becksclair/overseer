@@ -28,8 +28,6 @@ export type UsagePanelApi = {
 
 export type UsageScope = "call" | "month";
 
-// The app and its chrome are separate renderer bundles on desktop. Keep the
-// call identity in the mounted shell and out of storage and URL parameters.
 const CALL_CHANGED = "overseer-usage-call";
 
 export function publishUsageCall(call?: UsageCurrentCall) {
@@ -70,7 +68,6 @@ export type UsagePanelProps = {
   className?: string;
 };
 
-/** Long figures step down a size instead of breaking mid-number. */
 const isLong = (amount: UsageAmount) => amount.value.length > 10 || undefined;
 
 function Amount({ amount }: { amount: UsageAmount }) {
@@ -106,7 +103,6 @@ function ChargeDetail({
   const share = total > 0 ? (row.costUsd / total) * 100 : 0;
   return (
     <section
-      // Remount on a new selection so the detail arrives with its short slide.
       key={row.id}
       id="usage-charge-detail"
       className="usage-detail"
@@ -380,7 +376,6 @@ export function UsagePanel({
     }
     if (seq !== callSequence.current) return;
     setCallLoading(false);
-    // A failed update keeps the last receipt for this call.
     setCall((previous) => ({
       key: callKey,
       rollup: next ?? (previous.key === callKey ? previous.rollup : undefined),
@@ -448,7 +443,6 @@ export function UsagePanel({
     void refreshUsage(month);
   };
 
-  // Another month's or call's figures never stand in while the chosen one loads.
   const monthRollup = snapshot?.month === selectedMonth ? snapshot : undefined;
   const callRollup = call.key === callKey ? call.rollup : undefined;
   const callError = call.key === callKey ? call.error : undefined;
@@ -555,7 +549,6 @@ export function UsagePanel({
 
         <div
           className="usage-panel__body"
-          // A new period or scope reveals again. Background updates leave it still.
           key={viewingCall ? callKey : selectedMonth}
           aria-busy={busy}
         >

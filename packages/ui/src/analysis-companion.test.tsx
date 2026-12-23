@@ -587,7 +587,6 @@ describe("host integration", () => {
     controller.applyMessage(frame(1, { analysisEpoch: 2 }));
     expect(controller.isExpanded()).toBeTrue();
 
-    // A frame that was already on its way when the owner left must not bring the console back.
     controller.clear();
     controller.applyMessage(frame(2, { analysisEpoch: 2 }));
     expect(controller.isExpanded()).toBeFalse();

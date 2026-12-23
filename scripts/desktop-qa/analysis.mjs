@@ -177,7 +177,6 @@ export async function proveAnalysisMode({ app, page, selectQaSession, useTheme }
   assert.equal(await page.locator("#mute-microphone").getAttribute("aria-pressed"), "false");
   await collapse.click();
   assert(!(await page.locator("main").evaluate((node) => node.inert)));
-  // The compact banner sits above the portrait while the console is collapsed.
   await delay(950);
   for (const theme of ["light", "dark"]) {
     await useTheme(page, theme);
@@ -338,7 +337,6 @@ export async function proveAnalysisMode({ app, page, selectQaSession, useTheme }
   await status.waitFor({ state: "hidden", timeout: 5000 });
 
   await page.locator("#analysis-mode-inspect").click();
-  // The first tap must land, including while the console is animating in.
   await panel.getByRole("tab", { name: /Live/ }).click();
   await panel.getByRole("tabpanel", { name: "Live telemetry" }).waitFor({ timeout: 5000 });
   await panel.getByRole("tab", { name: /Timeline/ }).click();

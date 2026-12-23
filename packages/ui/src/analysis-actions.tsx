@@ -54,7 +54,6 @@ export function TurnActions({
     labelInput.current?.focus();
   }, [draft]);
 
-  // Clear the form only when its own finding arrives, and only if nothing was typed since.
   useEffect(() => {
     const pin = sent.current;
     if (!pin || pinnedHere <= pin.pinned) return;

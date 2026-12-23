@@ -235,7 +235,6 @@ h2 {
   .voice-stage #phone-call-panel-root {
     width: 100%;
   }
-  /* Their own rows, so a caption never pushes the orb and controls apart. */
   .voice-stage :is(.halo-name, .voice-caption) {
     order: 1;
     width: 100%;
@@ -596,8 +595,6 @@ button:active:not(:disabled) {
 #phone-inbox-root .phone-inbox-drawer {
   pointer-events: auto;
 }
-/* The open sheet's grip owns its row. No floating button should cover a message
-   as the feed scrolls past or the phone rotates. */
 .chat-drawer[data-open="true"]:not([data-mode="split"]) .plan-checklist-host {
   top: 4px;
   left: max(0.75rem, env(safe-area-inset-left));

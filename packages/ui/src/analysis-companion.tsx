@@ -223,7 +223,6 @@ function Lenses({
       count: memory ? `${memory.injectedCount}/${memory.hitCount}` : undefined,
     },
     { id: "live", label: "Live", icon: Activity },
-    // Beside the evidence on a wide screen, so it only needs a view of its own on a phone.
     ...(phone
       ? [{ id: "timeline" as const, label: "Timeline", icon: Rows3, count: String(turnCount) }]
       : []),
@@ -402,7 +401,6 @@ function AnalysisConsole({
     };
   }, []);
 
-  // A raised inspector covers the lower part of the page. Keep what it describes above it.
   useLayoutEffect(() => {
     const box = scroller.current;
     const node = box?.querySelector<HTMLElement>('.ac-node[aria-pressed="true"]');
@@ -727,7 +725,6 @@ export function AnalysisCompanion({ snapshot, expanded, ...rest }: AnalysisCompa
   return <AnalysisConsole key={snapshot.sessionId} snapshot={snapshot} {...rest} />;
 }
 
-/** The persona on the call, read from the call screen until the host supplies one. */
 function pageIdentity(): AnalysisCallIdentity | undefined {
   if (typeof document === "undefined") return undefined;
   const stage = document.querySelector<HTMLElement>(".voice-stage[data-persona]");
@@ -753,7 +750,6 @@ export function mountAnalysisCompanion(
   let snapshot: AnalysisCompanionControlMessage | null = null;
   let expanded = false;
   let activeView: AnalysisCompanionView = "inspector";
-  /** Whether anyone has chosen a view since Analysis Mode started. */
   let viewChosen = false;
   let call: AnalysisCallState = {};
   let openedFor: string | null = null;
@@ -823,7 +819,6 @@ export function mountAnalysisCompanion(
       .catch(() => finishAction(id, "Could not send analysis action."));
   };
 
-  /** Analysis Mode starts on its live readings. Open on the evidence until someone picks a view. */
   const viewOf = (message: AnalysisCompanionControlMessage): AnalysisCompanionView | undefined => {
     if ((message.selectionSource ?? "auto") !== "auto") viewChosen = true;
     return message.selectedView === "live" && !viewChosen ? "inspector" : message.selectedView;
@@ -912,7 +907,6 @@ export function mountAnalysisCompanion(
       cancelExitMotion?.();
       cancelExitMotion = undefined;
     } else if (lastNotifiedExpanded) {
-      // Copies outlines only. The record itself goes with the render below.
       const shell = host.querySelector?.<HTMLElement>(".ac-shell");
       if (shell) cancelExitMotion = playAnalysisExit(shell);
     }
@@ -970,7 +964,6 @@ export function mountAnalysisCompanion(
 
   const clear = (options?: { resetConnection?: boolean }) => {
     clearAction();
-    // A reconnect resumes the same analysis, so it may bring back a console that was open.
     if (options?.resetConnection && (expanded || !snapshot)) openedFor = null;
     snapshot = null;
     expanded = false;

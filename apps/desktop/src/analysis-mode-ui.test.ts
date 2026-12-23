@@ -477,7 +477,6 @@ describe("analysis-mode-ui.css theme and accessibility checks", () => {
     expect(css).not.toContain("var(--t3-live)");
     expect(css).not.toContain("var(--t3-primary)");
 
-    // The inactive toggle follows the app. The active mode looks the same in both appearances.
     expect(css).toMatch(/\.analysis-mode-toggle \{[^}]*var\(--t3-card\)/s);
     expect(css).toMatch(/:root\s*\{[^}]*--analysis-mode-accent: #54e4e6/s);
     expect(css).not.toContain("prefers-color-scheme");

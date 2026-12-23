@@ -72,7 +72,6 @@ export function StandingInstructionsPanel({
     };
   }, [api, busy]);
 
-  // Opening an editor removes the button that did it, so put the keyboard back afterwards.
   useEffect(() => {
     if (editor || busy || !opener.current) return;
     const target =
@@ -84,7 +83,6 @@ export function StandingInstructionsPanel({
 
   function onKeyDown(event: KeyboardEvent) {
     if (event.key !== "Escape" || !editor || event.nativeEvent.isComposing) return;
-    // Leave the editor before the settings around it.
     event.preventDefault();
     if (!busy) open();
   }

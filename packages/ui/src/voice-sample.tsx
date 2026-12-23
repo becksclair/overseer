@@ -9,7 +9,6 @@ type VoiceSampleView = {
   progress(played: number): void;
 };
 
-/** The one sample making sound, across every picker on the page. */
 let sounding: { audio: HTMLAudioElement; stop: () => void } | undefined;
 
 /** Plays one picker's samples. Starting any sample stops whichever other one was playing. */

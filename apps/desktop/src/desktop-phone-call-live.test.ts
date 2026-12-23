@@ -113,7 +113,6 @@ describe("Desktop live phone-call UI wiring", () => {
     const ambientCss = readFileSync(resolve(desktopRoot, "src/ambient-app.css"), "utf8");
 
     expect(ambientCss).toContain("#phone-call-panel-root:empty");
-    // Any height the card leaves short scrolls inside the call field, never the window.
     expect(css).toMatch(
       /\.voice-stage\s*\{[^}]*overflow:\s*hidden auto;[^}]*scrollbar-width:\s*none;/s,
     );

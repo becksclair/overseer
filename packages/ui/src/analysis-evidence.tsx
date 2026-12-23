@@ -30,7 +30,6 @@ import {
 } from "lucide-react";
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
-/** `ok` happened, `warn` needs care, `stop` was refused or failed, `skip` never ran or is unknown. */
 type EvidenceTone = "ok" | "warn" | "stop" | "skip";
 
 export const UNKNOWN = "Unknown";
@@ -180,7 +179,6 @@ export function decisionChoices(decision: AnalysisDecisionRecord): Choice[] {
 
 const scored = (decision: AnalysisDecisionRecord) => typeof decision.confidence === "number";
 
-/** The scored decision that opens the trace, chosen the same way the daemon scores a turn. */
 function primaryDecisionIndex(decisions: readonly AnalysisDecisionRecord[]): number {
   const intent = decisions.findIndex((d) => d.kind === "intent" && scored(d));
   if (intent >= 0) return intent;
@@ -495,10 +493,6 @@ export function memoryRecord(
 type Geometry = { width: number; height: number; paths: Record<string, string> };
 const edgeKey = (edge: GraphEdge) => `${edge.from}>${edge.to}`;
 
-/**
- * Connect the nodes where they actually landed, so wrapped labels and larger text keep their paths.
- * Offsets ignore transforms, which keeps the measurement right while the console is still arriving.
- */
 function measureEdges(container: HTMLElement, edges: readonly GraphEdge[]): Geometry {
   const boxes = new Map<string, { left: number; right: number; middle: number }>();
   for (const node of container.querySelectorAll<HTMLElement>("[data-node]")) {
@@ -558,7 +552,6 @@ function GraphLinks({ edges, drawKey }: { edges: readonly GraphEdge[]; drawKey: 
     return () => observer.disconnect();
   }, []);
 
-  // The lit path paints last, over any path it shares a start with.
   const ordered = edges.toSorted((a, b) => Number(a.lit) - Number(b.lit));
   return (
     <svg

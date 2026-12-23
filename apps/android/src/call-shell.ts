@@ -159,7 +159,6 @@ export function mountCallShell(options: {
   document.addEventListener("overseer-panel-change", (event) => {
     if (!returnFocus || (event as CustomEvent<string | undefined>).detail) return;
     returnFocus = false;
-    // The field is hidden behind a panel until the root attribute change is painted.
     requestAnimationFrame(() => {
       if (!options.meter.hidden) options.meter.focus({ preventScroll: true });
     });
@@ -206,7 +205,6 @@ export function mountCallShell(options: {
       }
     },
 
-    /** Cost updates can arrive while the call is still connecting. */
     trackCost(identity: UsageCurrentCall) {
       call = identity;
       setCost();
@@ -225,7 +223,6 @@ export function mountCallShell(options: {
       renderField();
     },
 
-    /** Carry the portrait between the full field and the compact header with the drawer. */
     animateDrawer(apply: () => void) {
       const before = options.orb.getBoundingClientRect();
       apply();

@@ -1,7 +1,6 @@
 import { X } from "lucide-react";
 import { useEffect, useEffectEvent, useRef, type RefObject } from "react";
 
-/** Narrow or short screens show pickers as a bottom sheet instead of an anchored popover. */
 const SHEET_QUERY = "(max-width: 640px), (max-height: 480px)";
 const DISMISS_DRAG_PX = 44;
 
@@ -21,7 +20,6 @@ export function useDismissWhenGone(
   const onGone = useEffectEvent(dismiss);
   useEffect(() => {
     if (!active || !anchor.current) return;
-    // Removing or hiding an element resizes it to nothing, which the observer reports.
     const observer = new ResizeObserver(([entry]) => {
       if (entry!.target.getClientRects().length === 0) onGone();
     });

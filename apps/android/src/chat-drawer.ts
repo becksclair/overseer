@@ -117,7 +117,6 @@ export function mountChatDrawer(
     detent = next;
     if (changed && mode === "call" && options.animateCall) options.animateCall(apply);
     else apply();
-    // The closed call grip hides the composer, so focus must not stay inside it.
     if (hidesFocus) grip.focus({ preventScroll: true });
   }
 

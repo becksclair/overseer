@@ -1,4 +1,3 @@
-/* Themed pickers. Each role falls back to the shared palette where Halo's tokens are not loaded. */
 .ui-select-mount,
 .ui-select-content,
 .ui-voice-dialog {
@@ -15,7 +14,6 @@
   --pick-ease: cubic-bezier(0.21, 0.86, 0.28, 1);
 }
 
-/* Fields. `:where` keeps the row layout a default that any client rule replaces. */
 :where(.ui-select-field:not([hidden])) {
   display: grid;
   grid-template-columns: minmax(6rem, 1fr) minmax(0, auto);
@@ -96,7 +94,6 @@ label.ui-select-field.ui-select-field:has(> .ui-select-mount > .ui-pacing):not([
   content: "";
 }
 
-/* Panels: a popover beside its field or a sheet at the bottom of a narrow screen. */
 .ui-select-content.ui-select-content {
   display: flex;
   flex-direction: column;
@@ -252,7 +249,6 @@ label.ui-select-field.ui-select-field:has(> .ui-select-mount > .ui-pacing):not([
   letter-spacing: -0.025em;
 }
 
-/* Voices */
 .ui-voice-field {
   display: flex;
   align-items: center;
@@ -269,7 +265,6 @@ label.ui-select-field.ui-select-field:has(> .ui-select-mount > .ui-pacing):not([
   display: flex;
   flex: none;
 }
-/* The clients style every bare `button`, so these state each property they set. */
 .ui-voice-play.ui-voice-play,
 .ui-voice-choice.ui-voice-choice,
 .ui-sheet-header.ui-sheet-header button,
@@ -328,7 +323,6 @@ label.ui-select-field.ui-select-field:has(> .ui-select-mount > .ui-pacing):not([
   color: var(--pick-on);
   background: var(--pick-accent);
 }
-/* Without a waveform beside it, the selected voice shows progress as a ring. */
 .ui-voice-selected .ui-voice-play[data-playing="true"]::before {
   position: absolute;
   inset: 2px;
@@ -427,7 +421,6 @@ dialog.ui-voice-dialog {
   letter-spacing: -0.02em;
   text-align: left;
 }
-/* A voice without a recording keeps the same text column as the others. */
 .ui-voice-row > .ui-voice-choice.ui-voice-choice:first-child {
   min-height: 48px;
   padding-left: 52px;
@@ -511,7 +504,6 @@ dialog.ui-voice-dialog {
   text-align: center;
 }
 
-/* Reply pacing */
 .ui-pacing {
   position: relative;
   display: grid;

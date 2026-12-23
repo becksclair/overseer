@@ -288,8 +288,6 @@ export function mountSettingsWorkspace(panel: HTMLElement, isCalling: () => bool
       event.isComposing
     )
       return;
-    // Leave the first Escape to the nested picker, menu or confirmation. The
-    // permanent session list is itself a listbox, even behind the editor.
     if (
       document.querySelector(
         'dialog[open], :popover-open, [role="listbox"][data-state="open"], [role="menu"][data-state="open"], [role="alertdialog"][data-state="open"], [role="dialog"][data-state="open"]',
@@ -299,7 +297,6 @@ export function mountSettingsWorkspace(panel: HTMLElement, isCalling: () => bool
     event.preventDefault();
     rail.querySelector<HTMLButtonElement>("[data-close-panel]")!.click();
   });
-  // Some platform shortcuts and disconnect paths bypass the menu.
   const observer = new MutationObserver(sync);
   observer.observe(host, {
     attributes: true,

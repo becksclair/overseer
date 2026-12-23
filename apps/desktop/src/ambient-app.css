@@ -235,7 +235,6 @@ select {
 }
 .chat-drawer[data-open="true"] {
   --drawer-handle-height: 1.38rem;
-  /* The sheet begins below the compact call header, which renderer code measures. */
   height: calc(100dvh - var(--titlebar-height) - var(--call-head-height, 108px));
 }
 .chat-drawer__toggle {

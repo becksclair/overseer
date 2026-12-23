@@ -67,7 +67,7 @@ uniform highp vec4 u_coronaParams;  // x = energy, y = driftT (unbounded), z = s
 uniform vec3 u_coronaDeep;
 uniform vec3 u_coronaMid;
 uniform vec4 u_stellarMix;
-uniform float u_subdued; // 0 = the stock orb, 1 = the soft glow behind a Halo portrait
+uniform float u_subdued;
 
 const highp float INV_NOISE_SIZE = 1.0 / 128.0;
 const highp float INV_FBM_PERIOD = 1.0 / 16.0;
@@ -250,7 +250,7 @@ uniform highp vec4 u_cumulativeAudio;
 uniform vec4 u_orbGeom;   // x = radius, y = softRimWidth, z = coreOpacity, w = audioEnergy
 uniform vec4 u_orbAnim;
 uniform vec4 u_stellarMix;
-uniform float u_subdued; // 0 = the stock orb, 1 = the soft glow behind a Halo portrait
+uniform float u_subdued;
 uniform vec3 u_mainColor;
 uniform vec3 u_lowColor;
 uniform vec3 u_midColor;

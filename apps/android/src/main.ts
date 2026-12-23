@@ -643,7 +643,6 @@ function renderConnectionBadge() {
     sessionConnectionLabel ??
     (serviceOnline === undefined ? "Checking…" : serviceOnline ? "Online" : "Offline");
   connection.dataset.online = String(!sessionConnectionLabel && serviceOnline === true);
-  // The compact call header only has room for a connection that needs attention.
   connection.dataset.healthy = String(
     sessionConnectionLabel
       ? sessionConnectionLabel === "Connected" || voiceCall?.phase === "connecting"
@@ -804,7 +803,6 @@ const analysisAudioGate = createAnalysisModeAudioGate({
   },
 });
 let voiceCall!: AndroidVoiceLifecycle;
-// Mounted with the drawer below, which reports its first state before the shell exists.
 let callShell!: ReturnType<typeof mountCallShell>;
 
 function syncVoiceOrb(analysisModeOverride?: boolean) {
@@ -1522,10 +1520,8 @@ function setActiveAssistantName(displayName?: string, personaId?: string) {
   callShell.setPersona({ id: personaId, name });
   publishSettingsScope();
 }
-/** The open or selected conversation, beside the defaults a new one starts with. */
 function publishSettingsScope() {
   const { identity, target } = thread;
-  // Without a target, the next call starts a new chat even if the list still highlights one.
   const selected =
     target &&
     [...catalog, selectedCatalogRecord].find((item) => item?.sessionId === target.sessionId);
@@ -1581,7 +1577,6 @@ const chatDrawerController = mountChatDrawer(
   chatThreadFeed,
   $(".page-header"),
   (open) => {
-    // The compact and split call layouts keep the orb in view beside an open conversation.
     voiceOrb.setDrawerOpen(open && !callShell?.inCall);
     callShell?.drawerOpened(open);
     if (!open) composerAttachments.close();
@@ -4108,7 +4103,6 @@ const voiceDefaults = createVoiceDefaults({
       return { kind: "unknown", reason: "Could not reach Overseer." };
     }
   },
-  // Picks wait for the first load, which reads the capabilities before the defaults.
   capabilities: () => settingsCapabilities!,
   onSaved() {
     // The daemon drops its warm connections on every settings change.
@@ -4118,7 +4112,6 @@ const voiceDefaults = createVoiceDefaults({
 });
 voiceDefaults.subscribe(publishSettingsScope);
 
-/** Names the persona a new chat starts with, unless a chat with its own is open. */
 function showDefaultAssistantName() {
   const personaId = voiceDefaults.view()?.saved.settings.persona_id;
   if (!personaId || thread.identity || voiceCall.phase !== "idle") return;
@@ -4172,7 +4165,6 @@ function createVoiceDefaultsForm() {
     refreshSelect: refreshEnhancedSelect,
   });
 }
-// Reread on each opening, so a choice saved on another device is shown.
 new MutationObserver(() => {
   if (enrolled && voiceDefaultsForm && document.documentElement.dataset.panel === "settings")
     void voiceDefaults.refresh().catch(() => {
@@ -4361,7 +4353,6 @@ function showApp() {
 
 const barStyle = (dark: boolean) => (dark ? SystemBarsStyle.Dark : SystemBarsStyle.Default);
 let callField: "dark" | "compact" | undefined;
-/** The phone call field stays black in light appearance, so its bars need light icons. */
 function syncSystemBars(field: typeof callField) {
   const unchanged = field === undefined && callField === undefined;
   callField = field;
@@ -4612,7 +4603,6 @@ voiceToggle.addEventListener("click", toggleVoice);
 threadVoiceToggle.addEventListener("click", toggleVoice);
 const orbElement = $("#orb");
 orbElement.addEventListener("click", (event) => {
-  // The small portrait above an open conversation is too easy to tap while reaching for the grip.
   if (!callShell.compact && isPointInsideOrb(orbElement, event)) toggleVoice();
 });
 taskInput.addEventListener("focus", () => chatDrawerController.open());
