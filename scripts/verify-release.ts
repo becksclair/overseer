@@ -10,6 +10,7 @@ import { readReleaseConfig } from "./release-config.ts";
 import {
   checkCalendarConsent,
   checkReleaseInstall,
+  interruption,
   openEmulator,
   RefusedTarget,
   requireEmulatorSerial,
@@ -78,6 +79,7 @@ async function readMac(host: string | undefined): Promise<string> {
     stdout: "pipe",
     stderr: "ignore",
     timeout: 120_000,
+    signal: interruption.signal,
   });
   const report = await new Response(child.stdout).text();
   if ((await child.exited) === 255) throw new Skipped("the Mac could not be reached over SSH");
@@ -95,6 +97,8 @@ export async function judgeMac(
   const lines = report.split("\n").map((line) => line.split("="));
   const mac = Object.fromEntries(lines.map(([key, ...value]) => [key, value.join("=")]));
   if (mac.installed === undefined) throw new Error("The Mac returned no report");
+  if (mac.installed === "1" && mac.record === undefined && mac.grant !== "unsupported")
+    throw new Error("The Mac did not finish its report");
   if (mac.installed === "0") throw new Error("Overseer is not installed on the Mac");
   if (mac.installed !== "1") throw new Error(`The Mac has ${mac.installed} copies of Overseer`);
   if (mac.version !== release.version)
@@ -118,8 +122,15 @@ export async function judgeMac(
   throw new Skipped("the bundle matches, but this macOS does not report microphone grants");
 }
 
+/** Bun names the host in some of its errors, and the update channel's address is private. */
+async function fetchUpdate(url: string, options: RequestInit) {
+  return await fetch(url, { ...options, signal: interruption.signal }).catch((error) => {
+    throw new Error(`The update channel did not answer (${error.code ?? error.name})`);
+  });
+}
+
 async function download(url: string, path: string, digest: string) {
-  const response = await fetch(url, { redirect: "error" });
+  const response = await fetchUpdate(url, { redirect: "error" });
   if (!response.ok) throw new Error(`Download failed: HTTP ${response.status}`);
   await Bun.write(path, response);
   if ((await sha256(Bun.file(path).stream())) !== digest)
@@ -149,7 +160,7 @@ async function buildDebugApp(commit: string, source: string) {
 }
 
 export async function readStableRelease(origin: string, tag: string): Promise<ReleaseRecord> {
-  const response = await fetch(`${origin}/stable/release.json`, { cache: "no-store" });
+  const response = await fetchUpdate(`${origin}/stable/release.json`, { cache: "no-store" });
   if (!response.ok) throw new Error(`Cannot read the stable release: HTTP ${response.status}`);
   const record = (await response.json()) as ReleaseRecord;
   if (record.tag !== tag) throw new Error(`Stable is ${record.tag}, not ${tag}`);
@@ -167,22 +178,41 @@ async function verify(tag: string, options: { serial?: string; mac?: string }) {
   };
   await mkdir(join(root, "dist"), { recursive: true });
   const work = await mkdtemp(join(root, "dist/verify-release-"));
+  const source = join(work, "source");
+  const cleanUp = async () => {
+    await run(["git", "-C", root, "worktree", "remove", "--force", source], 300_000, {
+      signal: undefined,
+    }).catch(() => undefined);
+    await rm(work, { recursive: true, force: true });
+  };
+  for (const [signal, status] of [
+    ["SIGINT", 130],
+    ["SIGTERM", 143],
+  ] as const)
+    process.once(signal, async () => {
+      interruption.abort();
+      await cleanUp();
+      process.exit(status);
+    });
+
   const fetchFile = (name: string) =>
     download(`${origin}/releases/${tag}/${name}`, join(work, name), record.files[name]!);
 
   const releasedExecutable = async () => {
     const zip = await fetchFile(names.zip);
-    const main = Bun.spawn(["unzip", "-p", zip, "Overseer.app/Contents/MacOS/Overseer"]);
+    const main = Bun.spawn(["unzip", "-p", zip, "Overseer.app/Contents/MacOS/Overseer"], {
+      signal: interruption.signal,
+    });
     const digest = await sha256(main.stdout);
     if ((await main.exited) !== 0) throw new Error("Cannot read the released Mac bundle");
     return digest;
   };
 
-  const source = join(work, "source");
   const started = performance.now();
   const report = async (name: string, body: () => Promise<string>) => {
     const result = await check(name, body);
     const seconds = Math.round((performance.now() - started) / 1000);
+    if (interruption.signal.aborted) return result;
     console.log(`${result.status.toUpperCase().padEnd(8)} ${name}: ${result.detail} [${seconds}s]`);
     return result;
   };
@@ -213,8 +243,7 @@ async function verify(tag: string, options: { serial?: string; mac?: string }) {
 
     return [await mac, install, calendar];
   } finally {
-    await git("worktree", "remove", "--force", source).catch(() => undefined);
-    await rm(work, { recursive: true, force: true });
+    await cleanUp();
   }
 }
 

@@ -1,11 +1,12 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { chmod, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { temporaryDirectories } from "../packages/test-support/src/index.ts";
+import { temporaryDirectories, until } from "../packages/test-support/src/index.ts";
 import {
   calendarState,
   checkReleaseInstall,
+  CommandFailed,
   type Emulator,
   grantedPermissions,
   openEmulator,
@@ -17,7 +18,7 @@ import {
   type Run,
   Skipped,
 } from "./release-emulator.ts";
-import { check, exitStatus, judgeMac, type Result } from "./verify-release.ts";
+import { check, exitStatus, judgeMac, readStableRelease, type Result } from "./verify-release.ts";
 
 const directories = temporaryDirectories("overseer-verify-release-");
 afterEach(directories.clean);
@@ -48,6 +49,7 @@ test("passes a matching Mac app that holds the grant", async () => {
 
 test.each([
   ["no report", "", "no report"],
+  ["an unfinished report", mac().replace(/^(?:grant|record)=.*\n/gm, ""), "did not finish"],
   ["not installed", "installed=0\n", "not installed"],
   ["two copies", "installed=2\n", "2 copies"],
   ["an older version", mac({ version: "1.2.2" }), "runs 1.2.2, not 1.2.3"],
@@ -130,6 +132,57 @@ test("the command refuses a phone before it runs adb, ssh or a build", async () 
   expect(existsSync(log) ? readFileSync(log, "utf8") : "").toBe("");
 });
 
+test("names no host when the update channel cannot be reached", async () => {
+  const failure = readStableRelease("https://private-host.invalid/updates", "v1.2.3");
+  await expect(failure).rejects.toThrow("The update channel did not answer");
+  await expect(failure).rejects.not.toThrow("private-host");
+});
+
+const leftovers = () =>
+  readdirSync(join(import.meta.dir, "../dist")).filter((name) => name.startsWith("verify-"));
+
+test.each([
+  ["SIGINT", 130],
+  ["SIGTERM", 143],
+] as const)("%s stops the checks and leaves nothing behind", async (signal, status) => {
+  const directory = directories.make();
+  const tls = { key: join(directory, "key.pem"), cert: join(directory, "cert.pem") };
+  await Bun.$`openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost -keyout ${tls.key} -out ${tls.cert}`.quiet();
+  const server = Bun.serve({
+    port: 0,
+    tls: { key: Bun.file(tls.key), cert: Bun.file(tls.cert) },
+    fetch: () => Response.json({ tag: "v1.2.3", commit: "0".repeat(40), files: {} }),
+  });
+  const bin = join(directory, "bin");
+  await mkdir(bin);
+  await writeFile(join(bin, "ssh"), `#!/bin/sh\ntouch "${bin}/started"\nexec sleep 60\n`);
+  await chmod(join(bin, "ssh"), 0o755);
+  try {
+    const command = Bun.spawn(
+      [process.execPath, "run", join(import.meta.dir, "verify-release.ts"), "v1.2.3", "--mac=mac"],
+      {
+        env: {
+          ...process.env,
+          PATH: `${bin}:${process.env.PATH}`,
+          NODE_TLS_REJECT_UNAUTHORIZED: "0",
+          OVERSEER_UPDATES_ORIGIN: `https://localhost:${server.port}`,
+        },
+        stdout: "pipe",
+        stderr: "ignore",
+      },
+    );
+    await until(() => existsSync(join(bin, "started")), "the Mac check to start");
+    const during = leftovers();
+    command.kill(signal);
+    expect(await command.exited).toBe(status);
+    expect(await new Response(command.stdout).text()).not.toContain("Mac microphone");
+    expect(during.length).toBeGreaterThan(0);
+    expect(leftovers().filter((name) => during.includes(name)).length).toBeLessThan(during.length);
+  } finally {
+    await server.stop(true);
+  }
+});
+
 /** An emulator console that points at a real details file, as the Android emulator does. */
 async function emulatorWith(details: string) {
   const path = join(directories.make(), "pid_1.ini");
@@ -162,9 +215,13 @@ test("uses only a read-only emulator and notices when another takes its place", 
 
 test("skips the Android checks when the emulator is not running", async () => {
   const offline = openEmulator("emulator-5554", async () => {
-    throw new Error("connection refused");
+    throw new CommandFailed("adb exited 1: device 'emulator-5554' not found");
   });
   await expect(offline).rejects.toEqual(new Skipped("emulator-5554 is not running"));
+  const broken = openEmulator("emulator-5554", async () => {
+    throw new Error("Executable not found in $PATH: adb");
+  });
+  await expect(broken).rejects.not.toBeInstanceOf(Skipped);
 });
 
 const df = (size: number, free: number) =>

@@ -90,8 +90,9 @@ The command builds macOS and Android locally (and Linux x64 on `OVERSEER_LINUX_B
 Do this for every release, once `stable` is live and the Mac app has updated itself. Publishing never waits for it.
 
 ```sh
-~/Android/Sdk/emulator/emulator @Pixel_9a_Overseer_390 -read-only -no-snapshot -no-window
+~/Android/Sdk/emulator/emulator @Pixel_9a_Overseer_390 -read-only -no-snapshot -no-window &
 bun run release:verify vX.Y.Z --serial emulator-5554 --mac <ssh-alias>
+adb -s emulator-5554 emu kill
 ```
 
 The tag must be the current stable release. Run the second command from any checkout on the host that has the emulator, with `OVERSEER_UPDATES_ORIGIN` configured there as above. Leave out `--mac` when that host is the Mac itself. Each check reports `PASSED`, `FAILED` or `SKIPPED` with the reason.

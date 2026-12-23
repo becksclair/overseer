@@ -18,11 +18,22 @@ export class Skipped extends Error {}
 /** The caller asked for a target this command must never touch. */
 export class RefusedTarget extends Error {}
 
-type RunOptions = { cwd?: string; env?: Record<string, string | undefined> };
+/** The command ran and said no, unlike one that is missing or did not answer. */
+export class CommandFailed extends Error {}
+
+/** Ends every command and download, so an interrupted run can clean up. */
+export const interruption = new AbortController();
+
+type RunOptions = {
+  cwd?: string;
+  env?: Record<string, string | undefined>;
+  signal?: AbortSignal;
+};
 export type Run = (command: string[], timeoutMs?: number, options?: RunOptions) => Promise<string>;
 
 export const run: Run = async (command, timeoutMs = 60_000, options = {}) => {
   const child = Bun.spawn(command, {
+    signal: interruption.signal,
     ...options,
     stdout: "pipe",
     stderr: "pipe",
@@ -35,7 +46,9 @@ export const run: Run = async (command, timeoutMs = 60_000, options = {}) => {
   ]);
   if (child.signalCode) throw new Error(`${command[0]} did not answer in ${timeoutMs / 1000}s`);
   if (code !== 0)
-    throw new Error(`${command[0]} exited ${code}: ${`${stdout}${stderr}`.trim().slice(-400)}`);
+    throw new CommandFailed(
+      `${command[0]} exited ${code}: ${`${stdout}${stderr}`.trim().slice(-400)}`,
+    );
   return stdout;
 };
 
@@ -57,8 +70,8 @@ export async function openEmulator(serial: string, exec: Run = run): Promise<Emu
   const adb = ["adb", "-s", requireEmulatorSerial(serial)];
   const console = async () =>
     (await exec([...adb, "emu", "avd", "discoverypath"], 10_000)).split(/\r?\n/)[0]!;
-  const instance = await console().catch(() => {
-    throw new Skipped(`${serial} is not running`);
+  const instance = await console().catch((error) => {
+    throw error instanceof CommandFailed ? new Skipped(`${serial} is not running`) : error;
   });
   const details = await readFile(instance, "utf8").catch(() => "");
   if (!details.split("\n").includes(`port.serial=${serial.slice("emulator-".length)}`))
@@ -190,6 +203,9 @@ function ui(emulator: Emulator) {
 }
 
 async function launch(emulator: Emulator, activity: string) {
+  // The screen can lock while the debug app is built.
+  await emulator.adb(["shell", "input", "keyevent", "KEYCODE_WAKEUP"]);
+  await emulator.adb(["shell", "wm", "dismiss-keyguard"]);
   const main = "-W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n";
   const started = await emulator.adb(["shell", "am", "start", ...main.split(" "), activity]);
   if (!/^Status: ok\r?$/m.test(started)) throw new Error(`Android could not start ${activity}`);
