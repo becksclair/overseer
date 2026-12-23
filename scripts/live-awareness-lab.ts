@@ -594,13 +594,14 @@ export async function openLab(options: {
             shareCalendar = undefined;
             await page.evaluate("window.__partner?.close()");
             const last = await evidenceNow();
+            // The apps close their media first, so the provider can end the call before the daemon does.
+            await page.evaluate(() => window.deviceCall!.close());
             await request(
               "/v1/openai/calls",
               "DELETE",
               { sessionId, connectionEpoch: epoch, voiceCallId, providerSessionId },
               credential,
             );
-            await page.evaluate(() => window.deviceCall!.close());
             socket.close();
             await context.close();
             return last;

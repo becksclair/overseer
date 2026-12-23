@@ -463,6 +463,7 @@ export class FakeOpenAiRealtime {
   }> = [];
   connected = true;
   closed = false;
+  providerSessionId = "rtc_voice_1";
   readonly closedCalls: string[] = [];
   readonly activeSessions = new Set<string>();
   #wake: (() => void) | undefined;
@@ -483,7 +484,7 @@ export class FakeOpenAiRealtime {
     if (this.activeSessions.has(input.voiceSessionId)) throw new Error("call already active");
     this.activeSessions.add(input.voiceSessionId);
     this.created.push(input);
-    return { answerSdp: "v=0\r\nanswer", providerSessionId: "rtc_voice_1" };
+    return { answerSdp: "v=0\r\nanswer", providerSessionId: this.providerSessionId };
   }
 
   async waitUntilConnected(

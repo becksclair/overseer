@@ -1,13 +1,29 @@
 import { expect, test } from "bun:test";
 import { until } from "@overseer/test-support";
-import { OpenAiLiveGateway, type FunctionCall, type TurnIntent } from "./index.ts";
+import {
+  OpenAiLiveGateway,
+  type FunctionCall,
+  type TurnIntent,
+  type WaitingTask,
+} from "./index.ts";
+import type { TurnIntentRequest } from "./intent.ts";
 
 const ASK = "Look up whether the museum is open on Friday. I'm off, bye!";
 
 /** A private call. `judge` settles what each of her turns means. */
 async function call(
-  judge: (text: string) => TurnIntent | Promise<TurnIntent>,
-  { activeTask, turnGapMs = 5_000 }: { activeTask?: string; turnGapMs?: number } = {},
+  judge: (text: string, request: TurnIntentRequest) => TurnIntent | Promise<TurnIntent>,
+  {
+    activeTask,
+    waitingTask,
+    turnGapMs = 5_000,
+    lateHangUpMs = 60_000,
+  }: {
+    activeTask?: string;
+    waitingTask?: WaitingTask;
+    turnGapMs?: number;
+    lateHangUpMs?: number;
+  } = {},
 ) {
   const socket = {
     readyState: 1,
@@ -20,6 +36,7 @@ async function call(
   };
   const requests: FunctionCall[] = [];
   const judged: string[] = [];
+  const dropped: string[] = [];
   const errors: unknown[] = [];
   const gateway = new OpenAiLiveGateway({
     apiKey: "fixture",
@@ -28,6 +45,7 @@ async function call(
       delegatedTurnGapMs: turnGapMs,
       missedDelegationMs: 5_000,
       workingNudgeMs: [],
+      lateHangUpMs,
     },
     fetch: async () =>
       Response.json({ session: { id: "provider" }, transport: { sdp: "v=0\r\n" } }),
@@ -35,12 +53,14 @@ async function call(
       setTimeout(() => socket.onopen?.(), 0);
       return socket;
     },
-    classify: async ({ dialogue }) => {
-      const { text } = dialogue.at(-1)!;
+    classify: async (request) => {
+      const { text } = request.dialogue.at(-1)!;
       judged.push(text);
-      return judge(text);
+      return judge(text, request);
     },
     activeTask: () => activeTask,
+    waitingTask: () => waitingTask,
+    onRequestDropped: ({ text }) => dropped.push(text),
     onFunctionCall: async (request) => void requests.push(request),
     onError: (error) => errors.push(error),
   });
@@ -58,9 +78,11 @@ async function call(
     gateway,
     requests,
     judged,
+    dropped,
     errors,
     say: (text: string) =>
       emit("session.input_transcript.delta", { delta: text, start_ms: 1_000, end_ms: 4_000 }),
+    providerEnds: () => emit("session.closed", { session: { id: "provider" } }),
     handOff: () => emit("session.delegation.created", { delegation: { id: "item_handoff" } }),
     hangUp: () => gateway.closeCall("session", { hungUp: true }),
   };
@@ -148,3 +170,97 @@ test("a call that ends any other way acts on nothing", async () => {
   expect(c.judged).toEqual([]);
   expect(c.requests).toEqual([]);
 });
+
+test("last words survive the provider ending the call before the app reports the hang-up", async () => {
+  const c = await call(() => "delegate");
+  c.say(ASK);
+  c.providerEnds();
+  await Bun.sleep(20);
+  // A lost call alone starts nothing.
+  expect(c.judged).toEqual([]);
+  c.hangUp();
+  await until(() => c.requests.length > 0);
+  c.hangUp();
+  await Bun.sleep(20);
+  expect(c.requests).toMatchObject([
+    { name: "delegate_to_operator", instruction: ASK, afterHangUp: true },
+  ]);
+});
+
+test.each([
+  ["the call was closed for another reason first", 60_000, true],
+  ["the hang-up came too late", 1, false],
+])("the provider ended the call and %s: nothing starts", async (_case, lateHangUpMs, closed) => {
+  const c = await call(() => "delegate", { lateHangUpMs });
+  c.say(ASK);
+  c.providerEnds();
+  await Bun.sleep(20);
+  if (closed) c.gateway.closeCall("session");
+  c.hangUp();
+  await Bun.sleep(20);
+  expect(c.judged).toEqual([]);
+  expect(c.requests).toEqual([]);
+});
+
+test("she can take back or add to what she asked for before anything starts", async () => {
+  const seen: Array<string | undefined> = [];
+  const take = async (last: string, intent: TurnIntent) => {
+    let hungUp = false;
+    const c = await call(
+      (text, { activeTask }) => {
+        // She is gone before the call itself could settle either turn.
+        if (!hungUp) return new Promise(() => {});
+        seen.push(activeTask);
+        return text === ASK ? "delegate" : intent;
+      },
+      { turnGapMs: 1 },
+    );
+    c.say(ASK);
+    c.handOff();
+    await until(() => c.judged.length === 1);
+    c.say(last);
+    hungUp = true;
+    c.hangUp();
+    await until(() => c.judged.length === 3);
+    await Bun.sleep(20);
+    return c.requests.map(({ name, instruction }) => ({ name, instruction }));
+  };
+  expect(await take("Actually, leave it.", "cancel")).toEqual([]);
+  expect(await take("And the ticket price.", "steer")).toEqual([
+    { name: "delegate_to_operator", instruction: `${ASK}\nAnd the ticket price.` },
+  ]);
+  // The second turn is judged against the request that is about to start.
+  expect(seen).toEqual([undefined, ASK, undefined, ASK]);
+});
+
+test.each([
+  [
+    { state: "queued", instruction: "Compare hotels", taskId: "task" },
+    "cancel",
+    { taskId: "task" },
+  ],
+  [{ state: "offered", instruction: "Compare hotels", offerId: "o" }, "cancel", { offerId: "o" }],
+  [{ state: "offered", instruction: "Compare hotels", offerId: "o" }, "queue", { offerId: "o" }],
+] as const)("her last words settle work that was %j: %s", async (waitingTask, intent, target) => {
+  const c = await call((_text, request) => (request.waitingTask ? intent : "none"), {
+    waitingTask,
+  });
+  c.say(ASK);
+  c.hangUp();
+  await until(() => c.requests.length > 0);
+  expect(c.requests).toMatchObject([
+    { name: `${intent}_operator_task`, ...target, afterHangUp: true },
+  ]);
+});
+
+test.each(["desktop", "visual"] as const)(
+  "a last request for her screen, judged %s, is reported instead of started",
+  async (intent) => {
+    const c = await call(() => intent);
+    c.say("Close that window for me. Bye!");
+    c.hangUp();
+    await until(() => c.dropped.length > 0);
+    expect(c.dropped).toEqual(["Close that window for me. Bye!"]);
+    expect(c.requests).toEqual([]);
+  },
+);

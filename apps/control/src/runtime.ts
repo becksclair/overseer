@@ -130,6 +130,7 @@ import {
   OPENAI_LIVE_MODEL,
   type ComputeBriefingDeltaOptions,
   type InstantConnectBriefingInput,
+  type LiveGatewayOptions,
 } from "@overseer/provider-openai";
 import {
   buildInstantConnectSlotKey,
@@ -1291,6 +1292,15 @@ function actionFromDurable(action: DurableOperatorAction): OperatorAction {
     commandId: action.commandId,
   };
 }
+
+/** What was asked for did not happen, or may not have. */
+const NOT_DONE: ReadonlySet<AcknowledgementFailed["status"]> = new Set([
+  "steer_refused",
+  "steer_unconfirmed",
+  "answer_unconfirmed",
+  "not_queued",
+  "cancellation_refused",
+]);
 
 /** Keep the actual dispatch outcome when its voice acknowledgement fails. */
 async function delivered(status: AcknowledgementFailed["status"], tell: () => Promise<void>) {
@@ -3076,20 +3086,31 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     return connection;
   };
 
-  /** Whether she still owns the conversation she hung up. An app that reconnected since is hers. */
-  const resumeHungUpCall = ({ voiceSessionId, providerSessionId }: FunctionCall) => {
-    const connection = openAiConnections.get(voiceSessionId);
+  /** Private calls that just ended, by provider session, while their last words can still arrive. */
+  const hungUpCalls = new Map<string, OpenAiConnection>();
+  const keepHungUpCall = (connection: OpenAiConnection) => {
+    const { providerSessionId } = connection;
+    hungUpCalls.set(providerSessionId, connection);
+    setTimeout(() => hungUpCalls.delete(providerSessionId), 120_000).unref();
+  };
+  /** The call she hung up, if she still owns the conversation. She may have called again since. */
+  const resumeHungUpCall = ({
+    voiceSessionId,
+    providerSessionId,
+  }: Pick<FunctionCall, "voiceSessionId" | "providerSessionId">) => {
+    const connection = hungUpCalls.get(providerSessionId);
     const current = ledger.currentSessionConnection(voiceSessionId);
     if (
       closing ||
       !current ||
-      connection?.providerSessionId !== providerSessionId ||
+      !connection ||
       !isPrivateConversation(voiceSessionId) ||
-      !ownsSessionSince(ledger.database, voiceSessionId, connection.ownerEventId)
+      !ownsSessionSince(ledger.database, voiceSessionId, connection.ownerEventId) ||
+      ledger.actionSession(voiceSessionId) === null
     )
-      return false;
+      return undefined;
     connection.connectionEpoch = current.connectionEpoch;
-    return true;
+    return connection;
   };
 
   const privateVoiceSession = (sessionId: string) =>
@@ -3927,9 +3948,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     // Keep the original epoch for result delivery, and flush speech on the current control epoch.
     connection.connectionEpoch = transcriptEpoch;
     if (recovering) connection.capture = undefined;
-    options.openAiRealtime!.closeCall(sessionId, {
-      hungUp: !recovering && !closing && isPrivateConversation(sessionId),
-    });
+    const hungUp = !recovering && !closing && isPrivateConversation(sessionId);
+    if (hungUp) keepHungUpCall(connection);
+    options.openAiRealtime!.closeCall(sessionId, { hungUp });
     connection.capture = undefined;
     if (wasOwnerStandardCall) {
       recordClosedCallEpisode(sessionId, connection, endingRegister);
@@ -10993,28 +11014,37 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const occupied = () =>
       call.name === "delegate_to_operator" && !closing && !slot.free && Date.now() < end;
     while (occupied()) await Bun.sleep(100);
-    if (!resumeHungUpCall(call)) return;
+    const connection = resumeHungUpCall(call);
+    if (!connection) return;
+    let failure: unknown;
     try {
-      await actOnFunctionCall(call);
+      await actOnFunctionCall(call, connection);
     } catch (error) {
-      if (
-        call.instruction &&
-        !(error instanceof AcknowledgementFailed) &&
-        ![
-          ledger.delegationForProviderCall(...providerCall),
-          ledger.delegationSteerForProviderCall(...providerCall),
-        ].some(Boolean)
-      )
-        jobAlerts.notStarted(call.voiceSessionId, call.instruction, call.providerCallId);
-      throw error;
+      failure = error;
     }
+    // Nobody could be told that it worked, which is fine. That it did not work has to reach her.
+    const untold = failure instanceof AcknowledgementFailed ? failure.status : undefined;
+    const lost = untold
+      ? NOT_DONE.has(untold)
+      : failure !== undefined && !ledger.delegationForProviderCall(...providerCall);
+    if (lost || ledger.delegationSteerForProviderCall(...providerCall)?.state === "failed")
+      jobAlerts.notStarted(call.voiceSessionId, call.instruction ?? "", call.providerCallId);
+    if (failure && !untold) throw failure;
   };
 
-  const handleOpenAiFunctionCall = (call: FunctionCall): Promise<void> =>
-    call.afterHangUp ? handleLastWords(call) : actOnFunctionCall(call);
+  /** She asked for something on her screen as she hung up. That ended with the call. */
+  const handleLastWordsDropped: NonNullable<LiveGatewayOptions["onRequestDropped"]> = (request) => {
+    if (resumeHungUpCall(request))
+      jobAlerts.notStarted(request.voiceSessionId, request.text, request.providerCallId);
+  };
 
-  const actOnFunctionCall = async (call: FunctionCall): Promise<void> => {
-    const connection = assertOpenAiCall(call);
+  const handleOpenAiFunctionCall = async (call: FunctionCall): Promise<void> =>
+    call.afterHangUp ? handleLastWords(call) : actOnFunctionCall(call, assertOpenAiCall(call));
+
+  const actOnFunctionCall = async (
+    call: FunctionCall,
+    connection: OpenAiConnection,
+  ): Promise<void> => {
     const phoneEntry = phoneTrustSessions.get(call.voiceSessionId);
     const externalPhoneSession = sessionTrustTier(call.voiceSessionId) === "external_phone";
     const ownerLockedPhone = sessionAuthState(call.voiceSessionId) === "owner_locked";
@@ -12372,6 +12402,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         .find((report) => report.reportId === committed.report.reportId)!;
     },
     handleOpenAiFunctionCall,
+    handleLastWordsDropped,
     handleOpenAiMemoryRecall,
     handleOpenAiContextCompacted,
     canPeekContext,

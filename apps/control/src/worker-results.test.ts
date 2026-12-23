@@ -324,6 +324,10 @@ describe("the workers of one job", () => {
     await made.call("wait_agent", { targets: [data.agentId] }, 1, "hotels");
     const [result] = found().finished;
     expect(result!.toldAt! >= result!.at).toBeTrue();
+
+    // Compaction makes the thread hear it again. The job received it all the same.
+    made.coordinator.forgetTold(`${SESSION}/1`);
+    expect(found().finished[0]!.toldAt).toBe(result!.toldAt);
   });
 });
 

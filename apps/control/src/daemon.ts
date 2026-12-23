@@ -997,6 +997,7 @@ async function startDaemon(
     | Pick<
         Awaited<ReturnType<typeof createOperatorRuntime>>,
         | "handleOpenAiFunctionCall"
+        | "handleLastWordsDropped"
         | "handleOpenAiMemoryRecall"
         | "handleOpenAiContextCompacted"
         | "handleOpenAiSidebandReconnected"
@@ -1149,6 +1150,7 @@ async function startDaemon(
       if (!voice) throw new Error("Operator runtime is not ready");
       await voice.handleOpenAiFunctionCall(call);
     },
+    onRequestDropped: (request) => voice?.handleLastWordsDropped(request),
     onSidebandReconnected: (call) => voice?.handleOpenAiSidebandReconnected(call),
     desktopMode: (sessionId, providerSessionId) => voice?.desktopMode(sessionId, providerSessionId),
     onSceneSpeechStarted: (edge) => voice?.sceneSpeechStarted(edge),

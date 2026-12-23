@@ -1212,11 +1212,17 @@ export type JobJudge = (
     result: string;
     /** What the assistant said on calls once the result was there. */
     said: readonly string[];
+    /** What the user said on calls after handing over the job. */
+    asked: readonly string[];
     /** The job placed a phone call to someone, which reports its own outcome. */
     callPlaced: boolean;
   },
   owner?: UsageOwner,
-) => Promise<{ told: boolean; stands: "done" | "needs_decision" | "calling" }>;
+) => Promise<{
+  /** The user needs no word of it: they heard it, or already answered what it asks. */
+  told: boolean;
+  stands: "done" | "needs_decision" | "calling";
+}>;
 
 const JOB_TOLD_CHOICES = [
   {
@@ -1228,6 +1234,18 @@ const JOB_TOLD_CHOICES = [
     value: "not_told",
     description:
       "Nothing the assistant said gives the outcome: it only acknowledged the job, said it was working on it, broke off before the result, or spoke about other matters",
+  },
+];
+const JOB_ANSWERED_CHOICES = [
+  {
+    value: "answered",
+    description:
+      "The result asks the user something, and what they said later answers it, drops it or asks for something else in its place",
+  },
+  {
+    value: "open",
+    description:
+      "The result asks nothing, or what the user said later is about other matters, is unclear, or leaves what it asks open",
   },
 ];
 const JOB_STANDS_CHOICES = [
@@ -1251,18 +1269,22 @@ const JOB_CALLING_CHOICE = {
 /**
  * How likely an answer must be to count. In doubt the owner is alerted: hearing of a result twice
  * is better than never. In real and synthetic calls in English and Spanish, outcomes that were told
- * scored 0.88 and more, those that were not 0.58 and less.
+ * scored 0.74 and more, those that were not 0.58 and less.
  */
-const JOB_JUDGE_THRESHOLD = 0.8;
+const JOB_JUDGE_THRESHOLD = 0.7;
+/** Questions that were answered later on the call scored 0.93 and more, plain results up to 0.85. */
+const JOB_ANSWERED_THRESHOLD = 0.9;
+
+const bullets = (turns: readonly string[]) => turns.map((text) => `- ${text}`).join("\n");
 
 /**
  * A job judge backed by the Decisions API. Without a confident answer the user counts as not told,
  * because a second mention costs less than a result nobody hears about.
  */
 export function createJobJudge(options: DecisionsOptions): JobJudge {
-  return async ({ request, result, said, callPlaced }, owner) => {
-    try {
-      const [stands, told] = await decideWithConfidence(
+  return async ({ request, result, said, asked, callPlaced }, owner) => {
+    const ask = (heard: readonly string[], questions: Question[]) =>
+      decideWithConfidence(
         { ...options, owner },
         [
           {
@@ -1272,36 +1294,62 @@ export function createJobJudge(options: DecisionsOptions): JobJudge {
               "A user handed a job to an assistant on a voice call and has hung up since. The user has not seen the written result.",
               `The user's request:\n${request}`,
               `Written result:\n${result}`,
-              ...(said.length
-                ? [
-                    `What the assistant said aloud after the request, in order. It may include other matters, and some of it can come from before the result was ready:\n${said.map((text) => `- ${text}`).join("\n")}`,
-                  ]
-                : []),
+              ...heard,
             ].join("\n\n"),
           },
         ],
-        [
-          {
-            name: "stands",
-            instructions: "How does the written result leave the job?",
-            choices: callPlaced ? [...JOB_STANDS_CHOICES, JOB_CALLING_CHOICE] : JOB_STANDS_CHOICES,
-          },
-          ...(said.length
-            ? [
-                {
-                  name: "told",
-                  instructions:
-                    "Did the user hear this outcome in anything the assistant said aloud?",
-                  choices: JOB_TOLD_CHOICES,
-                },
-              ]
-            : []),
-        ],
+        questions,
       );
-      const likely = (answer: TurnAnswer | undefined, choice: string) =>
-        (answer?.probabilities[choice] ?? 0) >= JOB_JUDGE_THRESHOLD;
+    try {
+      // What the user said is asked about separately, because it made the judge miss what they heard.
+      const [[stands, told], [answered]] = await Promise.all([
+        ask(
+          said.length
+            ? [
+                `What the assistant said aloud after the request, in order. It may include other matters, and some of it can come from before the result was ready:\n${bullets(said)}`,
+              ]
+            : [],
+          [
+            {
+              name: "stands",
+              instructions: "How does the written result leave the job?",
+              choices: callPlaced
+                ? [...JOB_STANDS_CHOICES, JOB_CALLING_CHOICE]
+                : JOB_STANDS_CHOICES,
+            },
+            ...(said.length
+              ? [
+                  {
+                    name: "told",
+                    instructions:
+                      "Did the user hear this outcome in anything the assistant said aloud?",
+                    choices: JOB_TOLD_CHOICES,
+                  },
+                ]
+              : []),
+          ],
+        ),
+        asked.length
+          ? ask(
+              [`What the user said later on the call, in order:\n${bullets(asked)}`],
+              [
+                {
+                  name: "answered",
+                  instructions:
+                    "Did the user settle what the written result asks in what they said later?",
+                  choices: JOB_ANSWERED_CHOICES,
+                },
+              ],
+            )
+          : [],
+      ]);
+      const likely = (
+        answer: TurnAnswer | undefined,
+        choice: string,
+        threshold = JOB_JUDGE_THRESHOLD,
+      ) => (answer?.probabilities[choice] ?? 0) >= threshold;
       return {
-        told: likely(told, "told"),
+        told: likely(told, "told") || likely(answered, "answered", JOB_ANSWERED_THRESHOLD),
         stands: likely(stands, "needs_decision")
           ? "needs_decision"
           : likely(stands, "calling")

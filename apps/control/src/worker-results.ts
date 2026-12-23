@@ -331,8 +331,11 @@ export class WorkerResultStore {
   toldAt(result: WorkerResult): string | undefined {
     return this.#db()
       .query<{ told_at: string }, [string, string]>(
-        `SELECT told_at FROM brain_worker_runs
-         WHERE agent_id = ? AND told_json = ? AND told_at IS NOT NULL`,
+        // After a compaction the thread is told again, but the job had received this one before.
+        `SELECT told_at FROM brain_worker_runs AS told
+         WHERE agent_id = ? AND told_at IS NOT NULL AND (told_json = ? OR (told_json IS NULL AND
+           NOT EXISTS (SELECT 1 FROM brain_worker_runs
+             WHERE agent_id = told.agent_id AND finished_at > told.told_at)))`,
       )
       .get(result.handle, JSON.stringify(workerResultItem(result)))?.told_at;
   }
@@ -356,7 +359,7 @@ export class WorkerResultStore {
     const database = this.#db();
     database.transaction(() => {
       database.run(
-        `UPDATE brain_worker_runs SET told_json = NULL, told_at = NULL
+        `UPDATE brain_worker_runs SET told_json = NULL
          WHERE voice_session_id = ? AND thread_generation = ? AND told_json IS NOT NULL
            AND agent_id NOT IN (SELECT value FROM json_each(?))`,
         [...threadParts(thread), JSON.stringify(items.map(({ key }) => key))],

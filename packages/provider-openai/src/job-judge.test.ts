@@ -5,15 +5,19 @@ const job = {
   request: "Find me a hotel under 100",
   result: "The Alba, 92 EUR a night.",
   said: ["On it.", "The Alba wins, ninety-two a night."],
+  asked: [] as string[],
   callPlaced: false,
 };
 
 function answering(...answers: Record<string, number>[]) {
   const names: string[][] = [];
   const fetcher = (async (_url, init) => {
-    names.push(JSON.parse(String(init?.body)).questions.map(({ name }: { name: string }) => name));
+    const asked = JSON.parse(String(init?.body)).questions.map(
+      ({ name }: { name: string }) => name,
+    );
+    names.push(asked);
     return Response.json({
-      answers: answers.map((odds) => ({
+      answers: answers.splice(0, asked.length).map((odds) => ({
         choice: Object.keys(odds)[0],
         // Lower than the odds, as the API reports it for a clear answer.
         confidence: 0.5,
@@ -25,8 +29,8 @@ function answering(...answers: Record<string, number>[]) {
 }
 
 test.each([
-  [{ done: 0.9 }, { told: 0.83, not_told: 0.17 }, { told: true, stands: "done" }],
-  [{ done: 0.9 }, { told: 0.53, not_told: 0.47 }, { told: false, stands: "done" }],
+  [{ done: 0.9 }, { told: 0.74, not_told: 0.26 }, { told: true, stands: "done" }],
+  [{ done: 0.9 }, { told: 0.58, not_told: 0.42 }, { told: false, stands: "done" }],
   [{ needs_decision: 0.94 }, { not_told: 0.9 }, { told: false, stands: "needs_decision" }],
   [{ needs_decision: 0.6, done: 0.4 }, { not_told: 0.9 }, { told: false, stands: "done" }],
   [{ calling: 0.92 }, { not_told: 0.95 }, { told: false, stands: "calling" }],
@@ -34,6 +38,17 @@ test.each([
   expect(await answering(stands, told).judge({ ...job, callPlaced: "calling" in stands })).toEqual(
     expected,
   );
+});
+
+test.each([
+  [{ needs_decision: 0.9 }, { answered: 0.93 }, true],
+  [{ needs_decision: 0.9 }, { answered: 0.85, open: 0.15 }, false],
+  // Once it was answered, the judge may no longer see a question in the result.
+  [{ done: 0.9 }, { answered: 0.93 }, true],
+] as const)("a result that is %j, with the user's later words %j", async (stands, answer, told) => {
+  const { judge, names } = answering(stands, { not_told: 0.9 }, answer);
+  expect((await judge({ ...job, asked: ["The Alba, please."] })).told).toBe(told);
+  expect(names).toEqual([["stands", "told"], ["answered"]]);
 });
 
 test("asks what she was told only if something was said, and alerts when the judge fails", async () => {

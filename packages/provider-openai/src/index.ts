@@ -496,6 +496,8 @@ export const DEFAULT_TIMING = {
   /** Maximum wait for sideband `session.started` replay to prove ticket-to-session binding. */
   bindingVerifyMs: 5_000,
   closeDrainMs: 5_000,
+  /** How long after the provider ended a call the app's hang-up can still arrive. */
+  lateHangUpMs: 60_000,
   /** Grace window keeping a single-peer outgoing call parked after `session.closed` while awaiting its Analysis Mode swap POST. */
   swapParkTimeoutMs: 15_000,
   /** A clarification may hold the existing run for at most one native frame lifetime. */
@@ -559,6 +561,12 @@ export type LiveGatewayOptions = {
   apiKey: string;
   baseUrl?: string;
   onFunctionCall: (call: FunctionCall) => void | Promise<void>;
+  /** She asked for this as she hung up, and it needs the call. */
+  onRequestDropped?: (
+    request: Pick<FunctionCall, "voiceSessionId" | "providerSessionId" | "providerCallId"> & {
+      text: string;
+    },
+  ) => void;
   onSidebandReconnected?: (call: {
     voiceSessionId: string;
     providerSessionId: string;
@@ -1264,6 +1272,9 @@ const trimmed = (value: unknown) => (typeof value === "string" ? value.trim() : 
 const clip = (text: string, limit: number, more: string) =>
   text.length > limit ? `${text.slice(0, limit).trimEnd()}… ${more}` : text;
 
+/** A request that the voice model did not send itself. */
+const newProviderCallId = () => `overseer_${crypto.randomUUID().replaceAll("-", "")}`;
+
 function isDesktopAction(intent: TurnIntent): boolean {
   return intent === "desktop" || intent === "desktop_followup" || intent === "desktop_correction";
 }
@@ -1594,6 +1605,11 @@ export class OpenAiLiveGateway {
 
   private shutdownGeneration = 0;
   private readonly closeDrains = new Map<Socket, Timer>();
+  /** Last words of calls the provider ended. An app closes its media before it reports the hang-up. */
+  private readonly lastWords = new Map<
+    string,
+    { call: ActiveCall; unrouted: UnroutedTurn[]; timer: Timer }
+  >();
   private readonly pendingHangups = new Map<
     string,
     { voiceSessionId: string; retry(): Promise<void> }
@@ -3411,9 +3427,7 @@ export class OpenAiLiveGateway {
             ? (event.arguments as Record<string, unknown>)
             : {};
       const providerCallId =
-        typeof event.call_id === "string" && event.call_id
-          ? event.call_id
-          : `overseer_${crypto.randomUUID().replaceAll("-", "")}`;
+        typeof event.call_id === "string" && event.call_id ? event.call_id : newProviderCallId();
       void Promise.resolve(
         this.opts.onFunctionCall({
           voiceSessionId: call.voiceSessionId,
@@ -6971,7 +6985,7 @@ export class OpenAiLiveGateway {
     folded: string[] = [],
     target: Pick<FunctionCall, "offerId" | "taskId"> = {},
   ): Promise<void> {
-    const providerCallId = delegationId ?? `overseer_${crypto.randomUUID().replaceAll("-", "")}`;
+    const providerCallId = delegationId ?? newProviderCallId();
     if (name !== "prepare_context") {
       call.ordinary?.discard();
       call.ordinary?.privateContext();
@@ -9092,7 +9106,11 @@ export class OpenAiLiveGateway {
     this.creating.delete(voiceSessionId);
     this.creatingSwaps.delete(voiceSessionId);
     const call = this.calls.get(voiceSessionId);
-    if (!call) return;
+    const ended = this.takeLastWords(voiceSessionId);
+    if (!call) {
+      if (hungUp && ended) void this.routeAfterHangUp(ended.call, ended.unrouted);
+      return;
+    }
     this.calls.delete(voiceSessionId);
     this.clearPrivateExit(call);
     this.closedObserver?.(voiceSessionId, call.providerSessionId);
@@ -9116,8 +9134,22 @@ export class OpenAiLiveGateway {
     if (context && last && last !== previous)
       unrouted.push({ turn: last, context, handedOff: open.delegationId !== undefined });
     this.finishTurn(call, "assistant", "interrupted");
-    if (hungUp && !call.analysis && !call.privateExit && call.sessionChannel !== "phone_call")
-      void this.routeAfterHangUp(call, unrouted);
+    if (
+      unrouted.length &&
+      !call.analysis &&
+      !call.privateExit &&
+      call.sessionChannel !== "phone_call"
+    ) {
+      if (hungUp) void this.routeAfterHangUp(call, unrouted);
+      else if (call.providerEnded) {
+        const timer = setTimeout(
+          () => this.takeLastWords(voiceSessionId),
+          this.timing.lateHangUpMs,
+        );
+        timer.unref?.();
+        this.lastWords.set(voiceSessionId, { call, unrouted, timer });
+      }
+    }
     call.closed = true;
     call.pendingSwap = undefined;
     if (call.pendingSwapTimer) {
@@ -9163,43 +9195,88 @@ export class OpenAiLiveGateway {
     if (call.recordCall) void this.fetchRecording(call);
   }
 
+  private takeLastWords(voiceSessionId: string) {
+    const ended = this.lastWords.get(voiceSessionId);
+    clearTimeout(ended?.timer);
+    this.lastWords.delete(voiceSessionId);
+    return ended;
+  }
+
   /** Acts on requests that the hang-up overtook. Nothing can be said about them any more. */
   private async routeAfterHangUp(call: ActiveCall, unrouted: readonly UnroutedTurn[]) {
-    for (const { turn, context, handedOff } of unrouted) {
-      // Control of the Mac ends with the call.
-      if (turn.analysis || turn.desktopSpeech?.mode === "on") continue;
+    const { voiceSessionId, providerSessionId } = call;
+    const send = async (
+      request: Pick<FunctionCall, "name" | "instruction" | "offerId" | "taskId">,
+    ) => {
+      const providerCallId = newProviderCallId();
+      this.diagnose(call, "request", { name: request.name, providerCallId, afterHangUp: true });
       try {
-        const dialogue = [...context, { role: "user" as const, text: turn.text }];
-        const intent = await this.judge(call, turn, this.inspection(call, turn, dialogue));
-        const working = this.opts.activeTask?.(call.voiceSessionId) !== undefined;
-        // As during the call: a hand-off goes ahead unless the judge is sure that it is not work.
-        const wanted = intent === "delegate" || (intent === "unsure" && handedOff);
-        const name =
-          working && intent === "cancel"
-            ? "cancel_operator_task"
-            : working && (wanted || intent === "steer")
-              ? "steer_operator"
-              : wanted
-                ? "delegate_to_operator"
-                : undefined;
-        if (!name) continue;
-        this.recordRoute(turn, name, "after_hang_up");
-        this.promoteNonVisualTurn(call, turn);
-        const providerCallId = `overseer_${crypto.randomUUID().replaceAll("-", "")}`;
-        this.diagnose(call, "request", { name, providerCallId, afterHangUp: true });
         await this.opts.onFunctionCall({
-          voiceSessionId: call.voiceSessionId,
-          providerSessionId: call.providerSessionId,
+          ...request,
+          voiceSessionId,
+          providerSessionId,
           providerCallId,
-          name,
-          ...(name !== "cancel_operator_task" && { instruction: turn.text }),
           afterHangUp: true,
         });
       } catch (error) {
         // The call is gone, so there is nobody to acknowledge it to.
         if (!(error instanceof AcknowledgementFailed)) this.opts.onError?.(error);
       }
+    };
+    // Starts only after her last turn was judged, because that one can still take it back.
+    let wanted: string | undefined;
+    for (const { turn, context, handedOff } of unrouted) {
+      if (turn.analysis) continue;
+      try {
+        const { text } = turn;
+        const running = this.opts.activeTask?.(voiceSessionId);
+        const { waitingTask } = wanted === undefined ? this.waiting(call) : {};
+        const activeTask = running ?? wanted;
+        const intent = await this.judge(call, turn, {
+          ...this.inspection(call, turn, [...context, { role: "user", text }]),
+          ...(activeTask !== undefined ? { activeTask } : waitingTask && { waitingTask }),
+        });
+        const offered = waitingTask?.state === "offered";
+        const held = offered
+          ? { offerId: waitingTask.offerId }
+          : waitingTask && { taskId: waitingTask.taskId };
+        if (isDesktopAction(intent) || intent === "visual" || intent === "desktop_incomplete") {
+          // Sight and control of the screen end with the call.
+          this.recordRoute(turn, intent, "dropped");
+          const providerCallId = newProviderCallId();
+          this.opts.onRequestDropped?.({ voiceSessionId, providerSessionId, providerCallId, text });
+        } else if (intent === "cancel") {
+          this.recordRoute(turn, "cancel_operator_task", "after_hang_up");
+          const retracted = wanted !== undefined;
+          wanted = undefined;
+          if (running !== undefined || (!retracted && held))
+            await send({ name: "cancel_operator_task", instruction: text, ...held });
+        } else if (intent === "queue" && offered) {
+          this.recordRoute(turn, "queue_operator_task", "after_hang_up");
+          await send({ name: "queue_operator_task", instruction: text, ...held });
+        } else if (
+          intent === "delegate" ||
+          intent === "steer" ||
+          // As during the call: a hand-off goes ahead unless the judge is sure that it is not work,
+          // or it could be an unclear answer to an offer.
+          (intent === "unsure" && handedOff && !offered)
+        ) {
+          this.recordRoute(turn, "delegate_to_operator", "after_hang_up");
+          this.promoteNonVisualTurn(call, turn);
+          wanted = wanted === undefined ? text : `${wanted}\n${text}`;
+        }
+      } catch (error) {
+        this.opts.onError?.(error);
+      }
     }
+    if (wanted !== undefined)
+      await send({
+        name:
+          this.opts.activeTask?.(voiceSessionId) === undefined
+            ? "delegate_to_operator"
+            : "steer_operator",
+        instruction: wanted,
+      });
   }
 
   /** Arm only after successful non-swap activation. Analysis and untrusted background
