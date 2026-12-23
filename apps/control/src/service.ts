@@ -3633,8 +3633,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const { deviceId } = authenticated;
         if (!handoffMatch && request.method === "PUT") {
           let token: unknown;
+          // Older apps register only a phone that can show walking directions.
+          let walkingDirections: unknown;
           try {
-            token = JSON.parse(await readBoundedRequestBody(request, 8192)).token;
+            ({ token, walkingDirections = true } = JSON.parse(
+              await readBoundedRequestBody(request, 8192),
+            ));
           } catch (error) {
             return errorResponse(
               "invalid_request",
@@ -3642,10 +3646,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
               error instanceof RequestBodyTooLarge ? 413 : 400,
             );
           }
-          if (token !== null && (typeof token !== "string" || !/^[!-~]{1,4096}$/.test(token)))
+          if (
+            typeof walkingDirections !== "boolean" ||
+            (token !== null && (typeof token !== "string" || !/^[!-~]{1,4096}$/.test(token)))
+          )
             return errorResponse("invalid_request", "Invalid handoff token");
           const previousToken = handoffs.tokenForDevice(deviceId);
-          if (!handoffs.register(deviceId, token))
+          if (!handoffs.register(deviceId, token, walkingDirections))
             return errorResponse("forbidden", "Active Android device authorization required", 403);
           if (token !== previousToken) inboxDelivery.recipientChanged();
           return new Response(null, { status: 204 });

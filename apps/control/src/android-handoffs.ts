@@ -58,15 +58,18 @@ export class AndroidHandoffs {
     return true;
   }
 
-  register(deviceId: string, token: string | null) {
+  /** Every push needs a token. Only walking directions also need a phone that can show them. */
+  register(deviceId: string, token: string | null, walkingDirections = true) {
     if (!this.active(deviceId)) return false;
     if (token === null)
       this.database.query("DELETE FROM android_handoff_tokens WHERE device_id = ?").run(deviceId);
     else
       // Re-enrollment can rotate the credential while retaining the same FCM installation token.
       this.database
-        .query("INSERT OR REPLACE INTO android_handoff_tokens(device_id, token) VALUES (?, ?)")
-        .run(deviceId, token);
+        .query(
+          "INSERT OR REPLACE INTO android_handoff_tokens(device_id, token, walking_directions) VALUES (?, ?, ?)",
+        )
+        .run(deviceId, token, walkingDirections ? 1 : 0);
     return true;
   }
 
@@ -106,7 +109,7 @@ export class AndroidHandoffs {
     const targets = this.database
       .query<{ device_id: string; token: string }, []>(
         `SELECT device_id, token FROM android_handoff_tokens JOIN android_devices USING (device_id)
-          WHERE status = 'active' LIMIT 2`,
+          WHERE status = 'active' AND walking_directions = 1 LIMIT 2`,
       )
       .all();
     if (targets.length !== 1)

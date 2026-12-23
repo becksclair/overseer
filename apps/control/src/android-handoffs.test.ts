@@ -58,6 +58,66 @@ describe("Android walking directions handoff", () => {
     }
   });
 
+  test("a phone that cannot show directions keeps its token without receiving them", async () => {
+    const ledger = new Ledger(":memory:");
+    const [walker, other] = [enroll(ledger, "Walker"), enroll(ledger, "Other")];
+    const service = createControlService({
+      ledger,
+      authenticate: (request) => ({
+        kind: "device",
+        deviceId: request.headers.get("authorization") ?? "",
+      }),
+    });
+    const register = async (deviceId: string, body: object) =>
+      (
+        await fetch(`http://127.0.0.1:${service.port}/v1/android/devices/self/handoff-token`, {
+          method: "PUT",
+          headers: { authorization: deviceId, "content-type": "application/json" },
+          body: JSON.stringify(body),
+        })
+      ).status;
+    try {
+      const handoffs = new AndroidHandoffs(ledger.database);
+      expect(await register(other, { token: "other", walkingDirections: false })).toBe(204);
+      expect(handoffs.tokenForDevice(other)).toBe("other");
+      expect((await handoffs.send(walk)).status).toBe("unavailable");
+
+      // An app from before this field registers only when it can show directions.
+      expect(await register(walker, { token: "walker" })).toBe(204);
+      expect((await handoffs.send(walk)).status).toBe("queued");
+      expect(handoffs.pending(walker)).toHaveLength(1);
+      expect(handoffs.pending(other)).toEqual([]);
+
+      expect(await register(other, { token: "other", walkingDirections: "no" })).toBe(400);
+      expect(await register(other, { token: "other", walkingDirections: true })).toBe(204);
+      expect((await handoffs.send(walk)).status).toBe("unavailable");
+    } finally {
+      await service.close();
+      ledger.close();
+    }
+  });
+
+  test("tokens registered before the upgrade keep receiving directions", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "overseer-handoffs-"));
+    const file = join(dir, "test.sqlite");
+    let ledger = new Ledger(file);
+    try {
+      const phone = enroll(ledger, "Phone");
+      new AndroidHandoffs(ledger.database).register(phone, "token");
+      ledger.database.exec(
+        "ALTER TABLE android_handoff_tokens DROP COLUMN walking_directions; PRAGMA user_version = 76",
+      );
+      ledger.close();
+      ledger = new Ledger(file);
+      const handoffs = new AndroidHandoffs(ledger.database);
+      expect(handoffs.tokenForDevice(phone)).toBe("token");
+      expect((await handoffs.send(walk)).status).toBe("queued");
+    } finally {
+      ledger.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   test("reports a posted notification only after a matching device acknowledges it", async () => {
     const ledger = new Ledger(":memory:");
     try {
