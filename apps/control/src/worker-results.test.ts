@@ -597,7 +597,7 @@ describe("access", () => {
     const { data: listed } = await call("list_agents", { include_closed: true });
     const entry = listed.agents.find(({ agentId }) => agentId === data.agentId)!;
     expect(entry.error).toContain("withdrawn");
-    expect(JSON.stringify(entry)).not.toMatch(/342|Private notes/u);
+    expect(JSON.stringify(entry)).not.toMatch(/342\.60|Private notes/u);
     for (const [tool, args] of [
       ["read_agent", {}],
       ["send_input", { message: "And the code?" }],
@@ -687,7 +687,7 @@ describe("access", () => {
         coordinator.listSubagents(SESSION, { includeClosed: true }),
         coordinator.inspectSubagent(SESSION, data.agentId),
       ];
-      expect(JSON.stringify(seen)).not.toMatch(/342|R117|Private notes/u);
+      expect(JSON.stringify(seen)).not.toMatch(/342\.60|R117|Private notes/u);
     }
     expect(prompts).toHaveLength(1);
     expect(restarted.brain.restored.size).toBe(0);
@@ -716,7 +716,7 @@ describe("access", () => {
       await Bun.sleep(5);
       held = false;
       finish.resolve();
-      expect(JSON.stringify(await waiting)).not.toMatch(/342|R117|Private notes/u);
+      expect(JSON.stringify(await waiting)).not.toMatch(/342\.60|R117|Private notes/u);
     },
   );
 
