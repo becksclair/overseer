@@ -3,14 +3,16 @@ import { existsSync, readFileSync, realpathSync, readdirSync, statSync } from "n
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  DEFAULT_VOICE_LOCALE,
   MAX_PERSONA_VOICE_OUTPUT_GAIN_DB,
   SUPPORTED_VOICE_LOCALES,
+  VOICE_PROVIDERS,
+  isVoiceProvider,
   resolveVoiceLocale,
   resolveVoiceOptionOutputGainDb,
   type PersonaAudience,
   type PersonaVoiceOption,
   type VoiceLocale,
+  type VoiceProvider,
 } from "@overseer/protocol";
 import {
   PERSONA_CONTRACTS_BY_LOCALE,
@@ -25,17 +27,14 @@ export const PERSONA_SCHEMA_VERSION = 1 as const;
 export const MAX_PERSONA_PROMPT_BYTES = 32 * 1024;
 export const MAX_PERSONA_MANIFEST_BYTES = 16 * 1024;
 /** The bounds a persona manifest places on each voice provider's voice name. */
-export const PERSONA_VOICE_PATTERNS: Readonly<Record<"openai" | "gemini", RegExp>> = Object.freeze({
+export const PERSONA_VOICE_PATTERNS: Readonly<Record<VoiceProvider, RegExp>> = Object.freeze({
   openai: /^[a-z][a-z0-9_-]{0,63}$/,
-  gemini: /^[A-Za-z][A-Za-z0-9_-]{0,63}$/,
 });
 export const RESERVED_PERSONA_DELIMITERS = ["[overseer_context_snapshot"] as const;
 
-export const LIVE_RUNTIME_CONTRACT = PERSONA_CONTRACTS_BY_LOCALE.en.liveRuntimeContract;
 export const SPOKEN_FAREWELL_RULE = PERSONA_CONTRACTS_BY_LOCALE.en.spokenFarewellRule;
 /**
- * The rules of an OpenAI GPT-Live call, used in place of the contract above for those calls. A
- * Live session has no tools: the voice model hands work off by delegating, so these say when to
+ * The rules of an OpenAI GPT-Live call. A Live session has no tools: the voice model hands work off by delegating, so these say when to
  * delegate, and how to sound while work runs and when its result arrives.
  */
 export const OPENAI_LIVE_CALL_RULES = PERSONA_CONTRACTS_BY_LOCALE.en.openAiLiveCallRules;
@@ -45,10 +44,9 @@ export const OPENAI_LIVE_DESKTOP_RULES = PERSONA_CONTRACTS_BY_LOCALE.en.openAiLi
 export const OPERATOR_RUNTIME_CONTRACT =
   "You are Overseer's session-owned OpenCode operator. You may inspect and act only within the authority granted by the user's request and the host's approval boundaries. Be resourceful: use available repository, configuration, runtime, and tool evidence before asking for clarification, and ask only when a genuinely missing decision blocks correct execution. Prefer the smallest complete path and state grounded pushback when the requested approach is materially weaker than an evidence-supported alternative. The persona projection above informs judgment, not identity: never impersonate the voice persona, write dialogue in its voice, or claim to speak as it. Preserve exact user intent, task-level communication preferences, and source provenance. Distinguish confirmed evidence, inference, uncertainty, and recommendation. Never invent or conceal tool results, changed artifacts, verification, completion, cancellation, or approvals. Report the terminal result and every failed or skipped verification exactly enough for the live agent to relay faithfully.";
 
-export type PersonaVoiceOptions = {
-  openai?: PersonaVoiceOption[];
-  gemini?: PersonaVoiceOption[];
-};
+/** Each voice provider names its own voices, so a persona picks one for every provider. */
+export type PersonaVoices = Record<VoiceProvider, string>;
+export type PersonaVoiceOptions = Partial<Record<VoiceProvider, PersonaVoiceOption[]>>;
 
 type PersonaManifest = {
   schemaVersion: 1;
@@ -59,7 +57,7 @@ type PersonaManifest = {
   language?: VoiceLocale;
   audience?: PersonaAudience;
   memoryNamespace: string;
-  voices: { openai: string; gemini: string };
+  voices: PersonaVoices;
   voiceOptions?: PersonaVoiceOptions;
   prompts: { live: string; operator: string };
 };
@@ -73,15 +71,14 @@ export type PersonaSnapshot = {
   language?: VoiceLocale;
   audience?: PersonaAudience;
   memoryNamespace: string;
-  voices: { openai: string; gemini: string };
+  voices: PersonaVoices;
   voiceOptions?: PersonaVoiceOptions;
   raw: { live: string; operator: string };
-  effective: { live: string; operator: string };
+  effective: { operator: string };
   hashes: {
     manifest: string;
     live: string;
     operator: string;
-    effectiveLive: string;
     effectiveOperator: string;
     package: string;
   };
@@ -149,7 +146,7 @@ export function personaLanguage(persona?: Pick<PersonaSnapshot, "language">): Vo
  */
 export function resolvePersonaVoice(
   persona: Pick<PersonaSnapshot, "id" | "voices" | "voiceOptions">,
-  provider: "openai" | "gemini",
+  provider: VoiceProvider,
   requestedVoice?: string,
   { fallbackToDefault = false }: { fallbackToDefault?: boolean } = {},
 ): string {
@@ -166,7 +163,7 @@ export function resolvePersonaVoice(
  */
 export function resolvePersonaVoiceOutputGainDb(
   persona: Pick<PersonaSnapshot, "id" | "voices" | "voiceOptions">,
-  provider: "openai" | "gemini",
+  provider: VoiceProvider,
   requestedVoice?: string,
 ): number {
   const voiceId = resolvePersonaVoice(persona, provider, requestedVoice, {
@@ -209,7 +206,7 @@ const OPTIONAL_MANIFEST_KEYS = new Set(["language", "audience", "voiceOptions"])
 
 function parseVoiceOptionList(
   value: unknown,
-  provider: "openai" | "gemini",
+  provider: VoiceProvider,
   defaultVoice: string,
 ): PersonaVoiceOption[] {
   if (!Array.isArray(value) || value.length === 0 || value.length > 16)
@@ -284,23 +281,21 @@ const parseManifest = (value: unknown): PersonaManifest => {
       throw new Error("Invalid persona audience");
     audience = root.audience;
   }
-  const parsedVoices = {
-    openai: text(voices.openai, "OpenAI voice", PERSONA_VOICE_PATTERNS.openai),
-    gemini: text(voices.gemini, "Gemini voice", PERSONA_VOICE_PATTERNS.gemini),
-  };
+  const parsedVoices = Object.fromEntries(
+    VOICE_PROVIDERS.map((provider) => [
+      provider,
+      text(voices[provider], `${provider} voice`, PERSONA_VOICE_PATTERNS[provider]),
+    ]),
+  ) as PersonaVoices;
   let voiceOptions: PersonaVoiceOptions | undefined;
   if (root.voiceOptions !== undefined) {
     const rawOptions = object(root.voiceOptions, "voiceOptions");
-    for (const key of Object.keys(rawOptions)) {
-      if (key !== "openai" && key !== "gemini")
-        throw new Error("Persona voiceOptions has unknown provider");
-    }
     const parsedOptions: PersonaVoiceOptions = {};
-    if (rawOptions.openai !== undefined)
-      parsedOptions.openai = parseVoiceOptionList(rawOptions.openai, "openai", parsedVoices.openai);
-    if (rawOptions.gemini !== undefined)
-      parsedOptions.gemini = parseVoiceOptionList(rawOptions.gemini, "gemini", parsedVoices.gemini);
-    if (parsedOptions.openai || parsedOptions.gemini) voiceOptions = parsedOptions;
+    for (const [provider, options] of Object.entries(rawOptions)) {
+      if (!isVoiceProvider(provider)) throw new Error("Persona voiceOptions has unknown provider");
+      parsedOptions[provider] = parseVoiceOptionList(options, provider, parsedVoices[provider]);
+    }
+    if (Object.keys(parsedOptions).length > 0) voiceOptions = parsedOptions;
   }
   return {
     schemaVersion: PERSONA_SCHEMA_VERSION,
@@ -384,30 +379,21 @@ export const loadPersonaPackage = (
       ? renderMartaVoice(template)
       : template;
   const operator = readPrompt(packageDirectory, manifest.prompts.operator);
-  const contracts = personaContracts(manifest.language ?? DEFAULT_VOICE_LOCALE);
-  const effectiveLive = `${live}\n\n${contracts.liveRuntimeContract}`;
   const effectiveOperator = `${operator}\n\n${OPERATOR_RUNTIME_CONTRACT}`;
   const hashes = {
     manifest: sha256(stableManifest(manifest)),
     live: sha256(live),
     operator: sha256(operator),
-    effectiveLive: sha256(effectiveLive),
     effectiveOperator: sha256(effectiveOperator),
     package: "",
   };
   hashes.package = sha256(
-    [
-      hashes.manifest,
-      hashes.live,
-      hashes.operator,
-      hashes.effectiveLive,
-      hashes.effectiveOperator,
-    ].join(":"),
+    [hashes.manifest, hashes.live, hashes.operator, hashes.effectiveOperator].join(":"),
   );
   return {
     ...manifest,
     raw: { live, operator },
-    effective: { live: effectiveLive, operator: effectiveOperator },
+    effective: { operator: effectiveOperator },
     hashes,
     createdAt,
   };
