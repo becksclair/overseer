@@ -11,8 +11,8 @@ const RETRY_MAX_MS = 15 * 60_000;
 const MAX_WAKE_TTL_SECONDS = 28 * 24 * 60 * 60;
 
 /**
- * Brings errand results, decisions and due reminders to the owner's phone while Overseer is closed
- * there.
+ * Brings the results of errands and delegated jobs, decisions and due reminders to the owner's phone
+ * while Overseer is closed there.
  * An entry stays pending until the phone reports that it posted the notification. Neither a saved
  * message nor a push that Firebase accepted counts as delivered.
  */
@@ -46,7 +46,7 @@ export class PhoneInboxDelivery {
     const { items, pendingDecisions } = this.options.store.getInboxSnapshot();
     const results = items.filter(
       (item) =>
-        item.errandId &&
+        (item.errandId || item.job) &&
         // The decision card itself is announced.
         !item.decisionCardId &&
         item.state === "unread" &&
@@ -61,9 +61,10 @@ export class PhoneInboxDelivery {
       ],
       items: results
         .filter((item) => !posted.has(itemKey(item)))
-        .map(({ itemId, errandId, state, priority, expiresAt, actions }) => ({
+        .map(({ itemId, errandId, job, state, priority, expiresAt, actions }) => ({
           itemId,
           errandId,
+          job: job?.status,
           state,
           priority,
           expiresAt,

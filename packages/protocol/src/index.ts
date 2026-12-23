@@ -623,6 +623,7 @@ export {
   PHONE_INBOX_POST_REVIEW_TTL_MS,
   PHONE_INBOX_PRIORITIES,
   PHONE_INBOX_RETENTION_POLICY,
+  PHONE_INBOX_SUMMARY_MAX,
   PhoneDecisionCardSchema,
   PhoneDecisionReplyRequestSchema,
   PhoneDecisionReplyResponseSchema,
@@ -1975,7 +1976,11 @@ const commandPayloadSchemas = {
     expectedThreadGeneration: z.number().int().positive(),
     expectedContextEpoch: z.number().int().positive(),
   }),
-  ClientAck: z.object({ throughSequence: z.number().int().nonnegative() }),
+  ClientAck: z.object({
+    throughSequence: z.number().int().nonnegative(),
+    /** The conversation was open in front of the owner. Without it, the event was only received. */
+    seen: z.literal(true).optional(),
+  }),
   OperatorHandoff: z.object({ owner: sessionOwnerSchema }),
   TaskSteer: z
     .object({

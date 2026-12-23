@@ -764,6 +764,8 @@ export type ControlServiceOptions = {
   phoneLineWakePush?: PhoneLineWakePush;
   phoneInboxPush?: PhoneInboxPush;
   decide?: CommandHandler;
+  /** The owner had this conversation open in front of them, up to this event. */
+  onSeen?: (sessionId: string, throughSequence: number) => void;
   afterCommit?: (
     command: CommandEnvelope,
     result: ReturnType<Ledger["commitCommand"]>,
@@ -6514,6 +6516,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               data.sessionId,
               command.payload.throughSequence,
             );
+            if (command.payload.seen) options.onSeen?.(data.sessionId, throughSequence);
             socket.send(JSON.stringify({ type: "ack", throughSequence }));
             return;
           }
@@ -6736,6 +6739,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
       return ledger.appendEvent(sessionId, connectionEpoch, draft, publish);
     },
     publish,
+    /** Whether an app has this conversation open now. */
+    appConnected: (sessionId: string) =>
+      [...clients.values()].some((data) => data.sessionId === sessionId),
     attachments,
     snapshots,
     watchRules,

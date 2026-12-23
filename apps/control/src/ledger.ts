@@ -132,6 +132,7 @@ import {
   writePhoneLineSettings,
 } from "./phone-line-settings.ts";
 import { migrateWatchRules } from "./watch-rule-store.ts";
+import { migrateJobAlerts } from "./job-alerts.ts";
 import { migrateCodingWorkerJobs, migrateStockCodingJobs } from "./worker-jobs.ts";
 import { migratePortableMcpGrants } from "./portable-mcp-grants.ts";
 import { BrainSubagentStore, migrateBrainSubagents } from "./brain-subagent-store.ts";
@@ -168,7 +169,7 @@ import {
 import {
   PhoneErrandStore,
   migrateSkyPhoneErrands,
-  migrateWhatsAppInbox,
+  rebuildPhoneInbox,
   purgePhoneErrandsForSession,
 } from "./phone-errand-store.ts";
 import { migrateTaskEffortChoices } from "./task-effort-choice.ts";
@@ -1302,7 +1303,7 @@ export class Ledger {
       });
     if (version < 71)
       this.transaction(() => {
-        if (version >= 68) migrateWhatsAppInbox(this.database);
+        if (version >= 68) rebuildPhoneInbox(this.database);
         this.database.exec(`
           CREATE TABLE IF NOT EXISTS whatsapp_subscription_defaults (
             event_name TEXT PRIMARY KEY
@@ -1404,6 +1405,12 @@ export class Ledger {
                 CHECK (walking_directions IN (0,1))
           `);
         this.database.exec("PRAGMA user_version = 77");
+      });
+    if (version < 78)
+      this.transaction(() => {
+        if (version >= 68) rebuildPhoneInbox(this.database);
+        migrateJobAlerts(this.database);
+        this.database.exec("PRAGMA user_version = 78");
       });
   }
 
@@ -8124,7 +8131,8 @@ export class Ledger {
     return pending ? { requestId: pending.requestId, kind: pending.kind } : null;
   }
 
-  private projectedTaskRequest(sessionId: string, taskId: string) {
+  /** The question or approval a task still waits on. */
+  projectedTaskRequest(sessionId: string, taskId: string) {
     const request = projectPendingTaskRequest(this.database, sessionId, taskId);
     if (!request) return null;
     const action = this.database

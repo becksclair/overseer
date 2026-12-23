@@ -61,6 +61,7 @@ import {
   workerSourceSchema,
   type WorkerResult,
 } from "./worker-results.ts";
+import type { JobWorkers } from "./job-alerts.ts";
 
 export const LIST_PLUGINS_TOOL_NAME = "list_plugins";
 export const SPAWN_AGENT_TOOL_NAME = "spawn_agent";
@@ -578,6 +579,29 @@ export class BrainSubagentCoordinator {
           !plugins.some((name) => this.#phoneCallOnlyPlugins.has(name)) &&
           !this.#revokedPlugin({ plugins: [...plugins] }),
       );
+  }
+
+  /** What the session's workers have done since a job began, for the owner to read. */
+  jobWorkers(voiceSessionId: string, threadGeneration: number, since: string): JobWorkers {
+    const records = this.#options.store
+      .listForSession(voiceSessionId, { threadGeneration, limit: 100 })
+      .filter(({ updatedAt }) => updatedAt >= since);
+    const results = this.workerResults(voiceSessionId, threadGeneration) ?? [];
+    return {
+      running: records.some(({ status }) => status === "running"),
+      finished: records
+        .flatMap(({ agentId, updatedAt, summary }) => {
+          const result = results.find(({ handle }) => handle === agentId);
+          if (!result || result.outcome === "cancelled") return [];
+          const text = [
+            result.decision ?? (result.outcome === "unfiled" ? summary : undefined),
+            result.uncertain,
+            result.outcome === "failed" && `A part of it failed. ${result.error ?? ""}`.trim(),
+          ];
+          return [{ at: updatedAt, text: text.filter(Boolean).join("\n") }];
+        })
+        .toSorted((a, b) => a.at.localeCompare(b.at)),
+    };
   }
 
   /** What this Brain thread has not been told. Call `accepted` once it has taken the turn. */

@@ -86,6 +86,8 @@ export {
   createWatchTriage,
   createWhatsAppReplyJudge,
   createErrandJudge,
+  createJobJudge,
+  type JobJudge,
   type ErrandCommitment,
   type ErrandJudge,
   type ErrandReview,

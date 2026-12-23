@@ -208,7 +208,8 @@ const phoneInboxSchema = `
         'callback_update',
         'device_health',
         'auth_alert',
-        'whatsapp'
+        'whatsapp',
+        'job_result'
       )),
       priority TEXT NOT NULL CHECK (priority IN ('critical', 'high', 'normal', 'quiet')),
       state TEXT NOT NULL CHECK (state IN ('unread', 'read', 'acted', 'dismissed', 'expired')),
@@ -227,8 +228,8 @@ const phoneInboxSchema = `
       ON phone_inbox_items (expires_at);
 `;
 
-/** Expand the SQLite kind check without losing review state, expiry or errand links. */
-export function migrateWhatsAppInbox(database: Database): void {
+/** Rebuilds the table with the current kinds, keeping review state, expiry and errand links. */
+export function rebuildPhoneInbox(database: Database): void {
   database.exec(`
     ALTER TABLE phone_inbox_items RENAME TO old_phone_inbox_items;
     DROP INDEX IF EXISTS phone_inbox_items_state_updated_idx;
@@ -1765,6 +1766,7 @@ export class PhoneErrandStore {
         summary: effectiveItem.summary,
         whatsappMessage: effectiveItem.whatsappMessage,
         whatsappAudio: effectiveItem.whatsappAudio,
+        ...(effectiveItem.job ? { job: effectiveItem.job } : {}),
         lockScreenSummary: effectiveItem.lockScreenSummary,
         ...(effectiveItem.callSessionId ? { callSessionId: effectiveItem.callSessionId } : {}),
         ...(effectiveItem.agreements ? { agreements: effectiveItem.agreements } : {}),
@@ -1899,14 +1901,14 @@ export class PhoneErrandStore {
       return rows.map(rowToInboxItem);
     }
     const nowIso = toCanonicalUtcIso(options?.nowIso ?? new Date().toISOString());
-    // A busy chat must not push an unread errand result past the limit.
+    // A busy chat must not push the unread result of an errand or a job past the limit.
     const rows = this.#database
       .query<PhoneInboxItemRow, [string, string | null, string | null, number]>(
         `
         SELECT * FROM (
           SELECT * FROM phone_inbox_items
           WHERE state <> 'expired' AND expires_at > ? AND (? IS NULL OR kind=?)
-          ORDER BY errand_id IS NOT NULL AND state = 'unread' DESC, updated_at DESC
+          ORDER BY (errand_id IS NOT NULL OR kind = 'job_result') AND state = 'unread' DESC, updated_at DESC
           LIMIT ?
         ) ORDER BY updated_at DESC
       `,
