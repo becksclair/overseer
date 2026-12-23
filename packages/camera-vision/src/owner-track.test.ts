@@ -20,7 +20,13 @@ function fixture(send?: (hint: OwnerEvidence) => Promise<boolean>) {
       return send ? send(hint) : true;
     },
   });
-  function frame(boxes: OwnerFrame["boxes"], age = 0, generation = 1, head?: OwnerFrame["head"]) {
+  function frame(
+    boxes: OwnerFrame["boxes"],
+    age = 0,
+    generation = 1,
+    head?: OwnerFrame["head"],
+    covered = false,
+  ) {
     time += 60;
     const sample = {
       sequence: ++sequence,
@@ -29,6 +35,7 @@ function fixture(send?: (hint: OwnerEvidence) => Promise<boolean>) {
       capturedAtMs: time - age,
       boxes,
       ...(head === undefined ? {} : { head }),
+      ...(covered ? { covered } : {}),
     };
     tracker.locate(sample);
     return sample;
@@ -492,12 +499,78 @@ describe("a followed head", () => {
       const run = await followed(0.5);
       for (let i = 0; i < 10; i++) await look(run, null);
       const back = await look(run, null, { face: 0.52, match });
-      if (match) expect(run.tracker.headToFollow(back)).toEqual(box(0.52));
-      expect(run.shown.at(-1)!.state).toBe(match ? "verified" : "unsure");
-      for (let i = 0; i < 10; i++) await look(run, null, { face: 0.52, match });
+      expect(run.tracker.headToFollow(back)).toEqual(match ? box(0.52) : undefined);
+      expect(run.shown.at(-1)!.state).toBe(match ? "verified" : "missing");
+      for (let i = 0; i < 15; i++) await look(run, null, { face: 0.52, match });
       expect(run.shown.at(-1)!.box !== undefined).toBe(match);
       run.tracker.stop();
     }
+  });
+
+  test("someone else who sits down there side-on does not take over the mark", async () => {
+    // Also when the follower takes them for the same head.
+    for (const head of [null, 0.52]) {
+      const run = await followed(0.5);
+      for (let i = 0; i < 8; i++) await look(run, null);
+      const from = run.shown.length;
+      let pictures = 0;
+      for (; run.shown.at(-1)!.box && pictures < 100; pictures++) {
+        const f = await look(run, head, { face: 0.52, match: false, sideOn: true });
+        expect(run.tracker.headToFollow(f) ?? undefined).toBeUndefined();
+      }
+      expect(pictures * 60).toBeLessThanOrEqual(3_000);
+      expect(new Set(run.shown.slice(from, -1).map(({ state }) => state))).toEqual(
+        new Set(["missing"]),
+      );
+      run.tracker.stop();
+    }
+  });
+
+  test("half a face at first does not cost the owner the mark when they come back", async () => {
+    const run = await followed(0.5);
+    const { trackId } = run.shown.at(-1)!;
+    for (let i = 0; i < 6; i++) await look(run, null);
+    for (let i = 0; i < 9; i++) await look(run, 0.5, { match: false });
+    expect(run.shown.at(-1)).toMatchObject({ state: "missing", trackId });
+    for (let i = 0; i < 4; i++) await look(run, 0.5);
+    expect(run.shown.at(-1)).toMatchObject({ state: "tracking", trackId });
+    run.tracker.stop();
+  });
+
+  test("a head that was gone for a picture or two goes on without a new match", async () => {
+    const run = await followed(0.5);
+    for (let i = 0; i < 3; i++) await look(run, null);
+    await look(run, 0.5, { match: false, sideOn: true });
+    expect(run.shown.at(-1)!.state).toBe("tracking");
+    run.tracker.stop();
+  });
+
+  test("a covered face keeps the mark and says so", async () => {
+    const run = await followed(0.5);
+    run.frame([], 0, 1, box(0.5), true);
+    expect(run.shown.at(-1)).toMatchObject({ state: "covered", box: box(0.5) });
+    run.tracker.stop();
+  });
+
+  test("a comparison that ends after the head went out of sight does not bring it back", async () => {
+    for (const match of [0, undefined]) {
+      const run = await followed(0.5);
+      let f = run.frame(solo(0.5), 0, 1, box(0.5));
+      while (!run.tracker.needsVerification(f)) f = run.frame(solo(0.5), 0, 1, box(0.5));
+      run.tracker.beginVerification(f);
+      run.frame([], 0, 1, null);
+      await run.tracker.verified(f, match);
+      expect(run.shown.at(-1)!.state).toBe("missing");
+      run.tracker.stop();
+    }
+  });
+
+  test("the search for the head stops once an empty picture ends it", async () => {
+    const run = await followed(0.5);
+    let f = await look(run, null);
+    while (run.shown.at(-1)!.box) f = await look(run, null);
+    expect(run.tracker.headToFollow(f)).toBeNull();
+    run.tracker.stop();
   });
 
   test("hair that looks like two faces does not end it", async () => {

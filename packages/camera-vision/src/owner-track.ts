@@ -24,8 +24,8 @@ const NO_FACE_MS = 10_000;
 const NO_MATCH_MS = 60_000;
 /** Comparisons of a followed head that fail in a row, about half a second apart. */
 const FAILED_CHECKS = 5;
-/** The same for one that was out of sight. The first look often shows half a face. */
-const RETURNED_CHECKS = 2;
+/** One that was out of sight is compared this much more often. The first looks often show half a face. */
+const RETURNED_PACE = 3;
 
 export interface OwnerFrame {
   generation: number;
@@ -38,14 +38,17 @@ export interface OwnerFrame {
    * is out of sight, absent when nothing is followed.
    */
   head?: OwnerFaceBox | null;
+  /** Something hides the face. `head` is where it was before that. */
+  covered?: boolean;
 }
 
-export interface OwnerTrackObservation extends Omit<OwnerFrame, "boxes" | "head"> {
+export interface OwnerTrackObservation extends Omit<OwnerFrame, "boxes" | "head" | "covered"> {
   /**
-   * `unsure`: the same head as before, but its face no longer matches. `missing`: the head is out of
-   * sight, and `box` is where it was.
+   * Only `verified` and `tracking` say where the owner is now. `covered`: the same head, but `box`
+   * is where the face was before something hid it. `unsure`: the same head, but its face no longer
+   * matches. `missing`: the head is out of sight, or somebody is there who has not matched yet.
    */
-  state: "verified" | "tracking" | "unsure" | "missing" | "ambiguous" | "lost";
+  state: "verified" | "tracking" | "covered" | "unsure" | "missing" | "ambiguous" | "lost";
   trackId: number;
   box?: OwnerFaceBox;
   verifiedAtMs?: number;
@@ -170,11 +173,13 @@ export function createOwnerTracker(ports: TrackPorts) {
         verifiedAtMs: number;
         head?: {
           box: OwnerFaceBox;
+          /** When it was last surely in sight. */
           seenAtMs: number;
           faceAtMs: number;
-          /** Since the last match: failed comparisons, and whether it was out of sight. */
+          /** Comparisons that failed since the last match. */
           failed: number;
-          returned: boolean;
+          /** When somebody was seen there again. Until a comparison matches, that can be anyone. */
+          returnedAtMs?: number;
         };
       }
     | undefined;
@@ -317,12 +322,15 @@ export function createOwnerTracker(ports: TrackPorts) {
 
     const now = frame.capturedAtMs;
     const seen = !!frame.head || !!face;
+    const seenAtMs = last?.seenAtMs ?? previous.capturedAtMs;
+    const returned = seen && now - seenAtMs > OWNER_FRAME_TTL_MS;
+    const returnedAtMs = last?.returnedAtMs ?? (returned ? now : undefined);
     const head = {
       box: frame.head ?? face ?? box,
-      seenAtMs: seen ? now : (last?.seenAtMs ?? previous.capturedAtMs),
+      seenAtMs: seen && returnedAtMs === undefined ? now : seenAtMs,
       faceAtMs: face ? now : (last?.faceAtMs ?? now),
-      failed: last?.failed ?? 0,
-      returned: !seen || (last?.returned ?? false),
+      failed: last && last.returnedAtMs === returnedAtMs ? last.failed : 0,
+      ...(returnedAtMs === undefined ? {} : { returnedAtMs }),
     };
     if (
       now - head.seenAtMs > OUT_OF_SIGHT_MS ||
@@ -334,18 +342,21 @@ export function createOwnerTracker(ports: TrackPorts) {
     return true;
   }
 
-  /** An arm that goes past fails a comparison or two of a head that was never out of sight. */
-  const followedState = () => {
-    const { failed = 0, returned } = target?.head ?? {};
-    return failed > (returned ? 0 : 2) ? "unsure" : "tracking";
-  };
+  function followedState(frame: OwnerFrame, verified = false) {
+    const head = target?.head;
+    if (head && (head.returnedAtMs !== undefined || head.seenAtMs < frame.capturedAtMs))
+      return "missing";
+    // An arm that goes past fails a comparison or two.
+    if (head && head.failed > 2) return "unsure";
+    if (frame.covered) return "covered";
+    return verified ? "verified" : "tracking";
+  }
 
   /** The comparison did not match. Says whether a followed head survives that. */
   function doubt(sideOn: boolean) {
     const head = target?.head;
     if (!head) return false;
-    if (!sideOn && ++head.failed >= (head.returned ? RETURNED_CHECKS : FAILED_CHECKS)) return false;
-    return true;
+    return sideOn || ++head.failed < FAILED_CHECKS;
   }
 
   function publish(
@@ -358,11 +369,9 @@ export function createOwnerTracker(ports: TrackPorts) {
     target = {
       verifiedAtMs,
       ...(index === undefined ? {} : { index }),
-      ...(target?.head
-        ? { head: verified ? { ...target.head, failed: 0, returned: false } : target.head }
-        : {}),
+      ...(target?.head ? { head: target.head } : {}),
     };
-    show(frame, verified ? "verified" : followedState());
+    show(frame, followedState(frame, verified));
     expireAfter(frame);
     if ((verifying && !verified) || index === undefined || (target.head && attempt)) return null;
     return report({
@@ -400,7 +409,7 @@ export function createOwnerTracker(ports: TrackPorts) {
       );
       const followed = fresh(frame) && valid && followHead(frame, previous);
       if (followed && target!.index === undefined) {
-        show(frame, target!.head!.seenAtMs === frame.capturedAtMs ? followedState() : "missing");
+        show(frame, followedState(frame));
         expireAfter(frame);
         return false;
       }
@@ -420,7 +429,9 @@ export function createOwnerTracker(ports: TrackPorts) {
       }
       if (target && previous && !followed) {
         const index =
-          previous.generation === frame.generation && frame.capturedAtMs >= previous.capturedAtMs
+          previous.generation === frame.generation &&
+          frame.capturedAtMs >= previous.capturedAtMs &&
+          target.head?.returnedAtMs === undefined
             ? associate(earlier, previous, target.index ?? -1, frame, threshold)
             : -1;
         if (index < 0) clear(frame, "association");
@@ -443,6 +454,8 @@ export function createOwnerTracker(ports: TrackPorts) {
     },
     needsVerification(frame: OwnerFrame) {
       if (target) {
+        if (target.head?.returnedAtMs !== undefined)
+          return !attempt || frame.capturedAtMs - attempt.atMs >= interval / RETURNED_PACE;
         const lead = Math.min(GROUP_GAP_MS, interval / 3);
         if (target.head && attempt) return frame.capturedAtMs - attempt.atMs >= interval - lead;
         return frame.capturedAtMs - target.verifiedAtMs >= interval - lead;
@@ -485,11 +498,16 @@ export function createOwnerTracker(ports: TrackPorts) {
       }
       if (index !== undefined && target?.head) {
         attempt = undefined;
+        // A comparison from before the head went out of sight is too old to get here.
+        const { returnedAtMs: _, ...head } = target.head;
+        const inSight = frame.head || target.index !== undefined;
+        const seenAtMs = Math.max(head.seenAtMs, (inSight ? frame : source).capturedAtMs);
+        target.head = { ...head, failed: 0, seenAtMs };
         return publish(frame, target.index, source.capturedAtMs, true);
       }
       if (index === undefined || !frame.boxes[index] || overlaps(frame.boxes, index)) {
         if (index === undefined && doubt(sideOn)) {
-          show(frame, followedState());
+          show(frame, followedState(frame));
           return null;
         }
         const wasVisible = !!target;
@@ -507,9 +525,11 @@ export function createOwnerTracker(ports: TrackPorts) {
      * nothing when it goes on as it was.
      */
     headToFollow(frame: OwnerFrame): OwnerFaceBox | null | undefined {
-      if (latest !== frame) return undefined;
+      if (latest?.generation !== frame.generation || latest.sequence !== frame.sequence)
+        return undefined;
       if (!target) return frame.head === undefined ? undefined : null;
       if (frame.head || frame.boxes.length !== 1 || target.index !== 0) return undefined;
+      if (target.head?.returnedAtMs !== undefined) return undefined;
       return frame.boxes[0];
     },
     unlocated(hint: OwnerEvidence) {

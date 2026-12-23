@@ -325,6 +325,9 @@ describe("following a person", () => {
       { pan: 50, seconds: 1, tau: 320, delay: 160 },
       { pan: 50, tilt: 25, seconds: 1, tau: 320, delay: 160 },
       { pan: 60, tilt: 40, seconds: 0.8, tau: 120, delay: 50 },
+      // Long enough for the command to get far ahead of the head.
+      { pan: 90, seconds: 2.1, tau: 226, delay: 110 },
+      { pan: 50, seconds: 1.5, tau: 320, delay: 160 },
     ]) {
       const { trace, lostAt } = simulate({
         person: (time) => ({

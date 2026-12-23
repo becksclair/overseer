@@ -101,8 +101,8 @@ export function bindCamera(elements: CameraElements): BoundCameraController {
 
   function reportOwner({ state, box: shown, capturedAtMs, verifiedAtMs }: OwnerTrackObservation) {
     if (!activeRun?.shared) return;
-    // The camera makes its own prediction. It only gets faces that were really seen.
-    const box = state === "missing" ? undefined : shown;
+    // The camera makes its own prediction. It only gets places where the owner was really seen.
+    const box = state === "verified" || state === "tracking" ? shown : undefined;
     const place = box && {
       x: (box.xMin + box.xMax) / 2,
       y: (box.yMin + box.yMax) / 2,

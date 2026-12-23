@@ -13,6 +13,8 @@ interface Localization {
   faces: readonly (FoundFace | DetectedFace)[];
   /** Where the face of the followed head is, null while it is out of sight. */
   head?: FaceBox | null;
+  /** The face is covered, and `head` is where it was before that. */
+  covered?: boolean;
 }
 export interface OwnerDetector {
   detect(input: FaceDetectionInput): Localization | Promise<Localization>;
@@ -59,9 +61,9 @@ export function createOwnerDetector(): OwnerDetector {
       const following = place;
       const [found, followed] = await Promise.all([faces, head]);
       if (!following || followed?.head === undefined) return found;
-      const { box, trusted } = following.see(followed.head, found.faces, input.atMs);
-      if (following === place) near = trusted ? box! : undefined;
-      return { ...found, head: box };
+      const seen = following.see(followed.head, found.faces, input.atMs);
+      if (following === place) near = seen.around;
+      return { ...found, head: seen.box, covered: seen.covered };
     },
     follow(input, face) {
       started = place = near = undefined;

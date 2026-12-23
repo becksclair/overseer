@@ -175,8 +175,10 @@ function createAxis(name: AxisName, start: number) {
       moving = false;
       return { head: headAt(now, now), end: target };
     },
-    finish(now: number, angle: number) {
-      coast = { until: now + COAST_MS, angle };
+    /** The motors are behind the command, so one that is already too far ahead comes back at once. */
+    finish(now: number, head: number, end: number, most: number) {
+      command = head + within(command - head, most);
+      coast = { until: now + COAST_MS, angle: head + within(end - head, most) };
     },
     step(now: number) {
       const seconds = clamp(now - (steppedAt ?? now - 10), 0, 50) / 1000;
@@ -261,8 +263,8 @@ export function createOwnerFollow(start: HeadAngles) {
       const across = pan.lost(now, last.xMin, last.xMax);
       const up = tilt.lost(now, last.yMin, last.yMax);
       last = undefined;
-      pan.finish(now, across.head + within(across.end - across.head, COAST_DEGREES.pan));
-      tilt.finish(now, up.head + within(up.end - up.head, COAST_DEGREES.tilt));
+      pan.finish(now, across.head, across.end, COAST_DEGREES.pan);
+      tilt.finish(now, up.head, up.end, COAST_DEGREES.tilt);
     },
     step: (now: number): HeadAngles => ({ pan: pan.step(now), tilt: tilt.step(now) }),
     unexpected: (now: number) => pan.unexpected(now) || tilt.unexpected(now),

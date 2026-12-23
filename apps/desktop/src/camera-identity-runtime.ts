@@ -179,7 +179,7 @@ export function createCameraIdentityRuntime(
       const picture = { source, width, height, atMs };
       const detection = detector.detect(picture);
       detecting = true;
-      const { faces, head } = detection instanceof Promise ? await detection : detection;
+      const { faces, head, covered } = detection instanceof Promise ? await detection : detection;
       if (token !== runToken) return null;
       detecting = false;
       if (revision !== sourceRevision) return null;
@@ -189,7 +189,7 @@ export function createCameraIdentityRuntime(
         capturedAtMs,
         atMs,
         boxes: faces.length >= DETECTOR_LIMIT ? [] : faces.map((f) => f.faceBox),
-        ...(head === undefined ? {} : { head }),
+        ...(head === undefined ? {} : { head, covered }),
       };
       const located = local.locate(frame);
       const next = local.headToFollow(frame);

@@ -14,22 +14,22 @@ const height = (box: { yMin: number; yMax: number } | null) => box!.yMax - box!.
 test("a hand that pulls the head along does not move the mark off a visible face", () => {
   const place = createHeadPlace(at(0.5), 0);
   for (let i = 1; i < 20; i++) {
-    const { box, trusted } = place.see(at(0.5 - (i % 5) * 0.03, 0.4), [found(0.5)], i * 33);
+    const { box, around } = place.see(at(0.5 - (i % 5) * 0.03, 0.4), [found(0.5)], i * 33);
     expect(middle(box)).toBeCloseTo(0.5);
     expect(height(box)).toBeCloseTo(0.3);
-    expect(trusted).toBeTrue();
+    expect(around).toEqual(box!);
   }
 });
 
 test("a covered face stays where it was, also when the head was off, and comes back in place", () => {
   const place = createHeadPlace(at(0.5), 0);
   place.see(at(0.42, 0.4), [found(0.5)], 33);
-  let { box, trusted } = place.see(at(0.42, 0.4), [], 66);
+  let { box, around } = place.see(at(0.42, 0.4), [], 66);
   expect(middle(box)).toBeCloseTo(0.5);
   expect(height(box)).toBeCloseTo(0.3);
   for (let i = 3; i < 9; i++) ({ box } = place.see(at(0.36, 0.42), [], i * 33));
-  ({ box, trusted } = place.see(at(0.36, 0.42), [found(0.5)], 300));
-  expect(trusted).toBeTrue();
+  ({ box, around } = place.see(at(0.36, 0.42), [found(0.5)], 300));
+  expect(around).toEqual(box!);
   for (let i = 0; i < 40; i++) ({ box } = place.see(at(0.5), [found(0.5)], 333 + i * 33));
   expect(middle(box)).toBeCloseTo(0.5);
 });
@@ -44,17 +44,14 @@ test("an arm in front of the face does not move or resize the mark", () => {
   }
 });
 
-test("an arm that hides the whole head holds the mark for a moment, but not for someone leaving", () => {
-  for (const speed of [0, 0.02]) {
-    const place = createHeadPlace(at(0.3), 0);
-    const now = (i: number) => 0.3 + i * speed;
-    for (let i = 1; i < 12; i++) place.see(at(now(i)), [found(now(i))], i * 33);
-    const { box, trusted } = place.see(null, [], 396);
-    expect(trusted).toBe(!speed);
-    if (speed) expect(box).toBeNull();
-    else expect(middle(box)).toBeCloseTo(0.3);
-    expect(place.see(null, [], 1_900).box).toBeNull();
-  }
+test("a head that nobody can find has no place, but an arm that hid all of it changes nothing", () => {
+  const place = createHeadPlace(at(0.3), 0);
+  for (let i = 1; i < 12; i++) place.see(at(0.3), [found(0.3)], i * 33);
+  for (let i = 12; i < 20; i++) expect(place.see(null, [], i * 33).box).toBeNull();
+  const { box, covered } = place.see(at(0.33, 0.4), [], 660);
+  expect(covered).toBeTrue();
+  expect(middle(box)).toBeCloseTo(0.3);
+  expect(height(box)).toBeCloseTo(0.3);
 });
 
 test("half a face, while the arm arrives, does not make the mark smaller", () => {
@@ -134,13 +131,13 @@ test("without a face it goes with the head, and tells when that is out of sight"
   let box = null;
   for (let i = 1; i < 120; i++) ({ box } = place.see(at(0.3 + i * 0.004), [], i * 33));
   expect(middle(box)).toBeCloseTo(0.3 + 119 * 0.004, 2);
-  expect(place.see(null, [], 4000)).toEqual({ box: null, trusted: false });
+  expect(place.see(null, [], 4000)).toEqual({ box: null, covered: false });
   expect(middle(place.see(null, [found(0.78)], 4033).box)).toBeCloseTo(0.78);
 });
 
 test("only steers by a face of this head that is not turned away", () => {
   for (const faces of [[found(0.5, 0.3, true)], [found(0.9)], [found(0.5, 0.12)]]) {
     const place = createHeadPlace(at(0.5), 0);
-    expect(place.see(at(0.5), faces, 33).trusted).toBeFalse();
+    expect(place.see(at(0.5), faces, 33).around).toBeUndefined();
   }
 });

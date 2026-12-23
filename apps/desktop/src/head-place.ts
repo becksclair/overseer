@@ -89,7 +89,10 @@ export function createHeadPlace(start: FaceBox, startMs: number) {
   }
 
   return {
-    /** `trusted`: the place is a face or held still, so the search for the head can start there. */
+    /**
+     * `box` is null while nobody can see the head. `covered`: the place is held still, which says
+     * nothing about where the head is now. `around` is where to look for the head next, if it is sure.
+     */
     see(
       followed: FaceBox | null,
       faces: readonly { faceBox: FaceBox; sideOn: boolean }[],
@@ -140,12 +143,13 @@ export function createHeadPlace(start: FaceBox, startMs: number) {
       gone = !now || (!from && !held && (now[3] > largest || (gone && !near(now, shown))));
       if (!now || gone) {
         atMs = ms;
-        return { box: null, trusted: false };
+        return { box: null, covered: false };
       }
       show(now, ms);
       recent = recent.filter((r) => ms - r.ms <= MOVING_MS + ARRIVING_MS);
       recent.push({ place: shown, head: next, ms });
-      return { box: boxOf(shown), trusted: !!from || !!held };
+      const box = boxOf(shown);
+      return { box: found ? box : null, covered: !!held, around: from || held ? box : undefined };
     },
   };
 }
