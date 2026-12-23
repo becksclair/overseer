@@ -87,6 +87,7 @@ import {
 } from "./transcript-assessment.ts";
 import {
   convertWavToM4a,
+  isCodexBrainModel,
   parseBrainEffort,
   DEFAULT_PARTNER_VOICES,
   FEMALE_PARTNER_VOICES,
@@ -3033,6 +3034,7 @@ export type Wave2EvalEnvironment = {
  */
 export async function loadWave2EvalEnvironment(
   baseEnv: NodeJS.ProcessEnv = process.env,
+  daemonEnv = join(homedir(), ".overseer", "daemon.env"),
 ): Promise<Wave2EvalEnvironment> {
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(baseEnv)) {
@@ -3068,12 +3070,17 @@ export async function loadWave2EvalEnvironment(
     }
   };
   await applyFile(
-    join(homedir(), ".overseer", "daemon.env"),
+    daemonEnv,
+    ["OPENAI_API_KEY", "OVERSEER_ANTHROPIC_CREDENTIALS", "OVERSEER_BRAIN_MODEL"],
+    "~/.overseer/daemon.env",
+  );
+  // The file may name the model, so which key goes with it is known only now.
+  await applyFile(
+    daemonEnv,
     [
-      "OPENAI_API_KEY",
-      "OVERSEER_ANTHROPIC_CREDENTIALS",
-      "OVERSEER_FIREWORKS_KEY_FILE",
-      "OVERSEER_BRAIN_MODEL",
+      isCodexBrainModel(env.OVERSEER_BRAIN_MODEL)
+        ? "OVERSEER_BRAIN_CREDENTIALS"
+        : "OVERSEER_FIREWORKS_KEY_FILE",
     ],
     "~/.overseer/daemon.env",
   );

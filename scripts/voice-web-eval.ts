@@ -1,5 +1,6 @@
 import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
+import { brainCatalog } from "../packages/brain-operator/src/index.ts";
 import {
   CLAUDE_BRAIN_MODELS,
   FIREWORKS_BRAIN_MODEL,
@@ -71,6 +72,21 @@ const dishNames = [
   "ensaladilla",
   "clochinas",
   "fesols i naps",
+  "arroz meloso marinero",
+  "arroz negro",
+  "verdinas",
+  "lentejas",
+  "canelones",
+  "rabo de toro",
+  "codillo",
+  "carrillera",
+  "cachopo",
+  "entrecote",
+  "solomillo",
+  "pulpo",
+  "boquerones",
+  "torrezno",
+  "huevos rotos",
 ];
 
 /** Dish names from the official menus: exact values, matched only to find which were spoken. */
@@ -270,7 +286,11 @@ function assessmentInputFor(scene: Scene, events: Event[], ledger: LedgerEvent[]
 }
 
 /** Models `--brain-model` can name. */
-const BRAIN_MODELS: readonly string[] = [FIREWORKS_BRAIN_MODEL, ...CLAUDE_BRAIN_MODELS];
+const BRAIN_MODELS: readonly string[] = [
+  FIREWORKS_BRAIN_MODEL,
+  ...CLAUDE_BRAIN_MODELS,
+  ...brainCatalog().providers.flatMap(({ models }) => models.map(({ id }) => id)),
+];
 
 /** Whether the task's requests all went to the model under test, and there was at least one. */
 const ranOnBrain = (events: Event[], task: string, brain: string) => {

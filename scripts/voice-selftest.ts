@@ -89,6 +89,7 @@ import { readFileSync } from "node:fs";
 import { cp, mkdir, mkdtemp, open, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { brainCatalog } from "../packages/brain-operator/src/index.ts";
 import {
   SUPPORTED_VOICE_LOCALES,
   dbToLinearGain,
@@ -698,6 +699,13 @@ export const SELFTEST_BRAIN_ENV_ALLOWLIST = new Set([
   "OVERSEER_ANALYSIS_BRAIN_MODEL",
 ]);
 
+/**
+ * Whether the Brain signs in with ChatGPT for this model, as it does for its default when none is
+ * named. The daemon refuses a Fireworks key then.
+ */
+export const isCodexBrainModel = (model: string | undefined): boolean =>
+  !model || brainCatalog().providers.some(({ models }) => models.some(({ id }) => id === model));
+
 function parseEnvFileLine(rawLine: string): { key: string; value: string } | undefined {
   const line = rawLine.trim();
   if (!line || line.startsWith("#")) return undefined;
@@ -750,6 +758,8 @@ export async function loadSelftestBrainEnv(
     if (typeof existing === "string" && existing.length > 0) continue;
     if (parsed.value.length > 0) loaded[parsed.key] = parsed.value;
   }
+  if (isCodexBrainModel(currentEnv.OVERSEER_BRAIN_MODEL || loaded.OVERSEER_BRAIN_MODEL))
+    delete loaded.OVERSEER_FIREWORKS_KEY_FILE;
   return loaded;
 }
 

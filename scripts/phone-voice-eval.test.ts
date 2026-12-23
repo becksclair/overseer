@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { callbackTasks } from "./phone-callback-fixture.ts";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { phoneToolsFixtureSchema } from "../apps/control/src/phone-selftest-fixture.ts";
@@ -16,6 +16,7 @@ import {
   renderSummaryMarkdown,
   renderWave2ScenePrompt,
   rescorePhoneVoiceEvalScorecard,
+  loadWave2EvalEnvironment,
   resolveWave2OwnerPassphrase,
   resolveWave2OwnerPhoneNumber,
   resolveWave2PartnerVoice,
@@ -3141,4 +3142,26 @@ describe("Round 1 review regression tests", () => {
       expect(heardOne.passed).toBe(false);
     }
   });
+});
+
+test("the key the daemon gets follows the Brain model daemon.env names", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "overseer-phone-eval-env-"));
+  try {
+    const path = join(dir, "daemon.env");
+    const keys = "OVERSEER_BRAIN_CREDENTIALS=/codex.json\nOVERSEER_FIREWORKS_KEY_FILE=/fw.key\n";
+    const chosen = async (model: string) => {
+      await writeFile(path, keys + model);
+      const { env } = await loadWave2EvalEnvironment({ OPENAI_API_KEY: "sk-test" }, path);
+      return [env.OVERSEER_BRAIN_CREDENTIALS, env.OVERSEER_FIREWORKS_KEY_FILE];
+    };
+    expect(await chosen("OVERSEER_BRAIN_MODEL=gpt-6.3-astra")).toEqual(["/codex.json", undefined]);
+    // With no model named the daemon runs its default, which is a GPT model.
+    expect(await chosen("")).toEqual(["/codex.json", undefined]);
+    expect(await chosen("OVERSEER_BRAIN_MODEL=accounts/fireworks/routers/x")).toEqual([
+      undefined,
+      "/fw.key",
+    ]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

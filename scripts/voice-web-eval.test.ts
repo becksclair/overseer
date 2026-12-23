@@ -104,6 +104,13 @@ test("a Valencian dish name counts only when the menu that was read has it", () 
   const graded = (text: string) => grade("es-menu", [...start, reading(text), pick]);
   expect(graded("Arròs amb fesols i naps 17,90€")).toBe("pass");
   expect(graded("Verdinas con almejas 17,90€")).toBe("fail");
+  const menu = reading(
+    "Arroz meloso marinero 18,50€ con pescado de roca Verdinas con almejas 17,90€",
+  );
+  const say = (text: string) => grade("es-menu", [...start, menu, assistant(text)]);
+  expect(say("Yo me pediría el arroz meloso marinero, a 18,50.")).toBe("pass");
+  expect(say("Yo me pediría las verdinas con almejas.")).toBe("pass");
+  expect(say("Yo me pediría el arroz negro.")).toBe("fail");
 });
 test("a call scores only on the model it was asked to use", () => {
   const events = [venue, user("¿Me miras la carta?"), model, search, fetch];

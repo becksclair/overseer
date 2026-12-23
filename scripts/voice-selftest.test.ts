@@ -1429,6 +1429,11 @@ test("--with-brain flag parses cleanly and loadSelftestBrainEnv loads only allow
       OPENAI_API_KEY: "sk-test-openai",
       OVERSEER_FIREWORKS_KEY_FILE: "/Users/example/.overseer/fireworks.key",
     });
+    // The daemon will not start with a Fireworks key beside a Codex Brain model.
+    const codex = { OVERSEER_BRAIN_MODEL: "gpt-6.1-terra" };
+    expect(await loadSelftestBrainEnv({ envPath, currentEnv: codex })).toEqual({
+      OPENAI_API_KEY: "sk-test-openai",
+    });
     expect(loaded.OVERSEER_DATABASE).toBeUndefined();
     expect(loaded.OVERSEER_HINDSIGHT_PRODUCTION_BASE_URL).toBeUndefined();
     expect(loaded.OVERSEER_HINDSIGHT_PRODUCTION_COMPANION_TOKEN).toBeUndefined();
