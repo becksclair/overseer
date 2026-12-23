@@ -231,6 +231,32 @@ describe("following a person", () => {
     }
   });
 
+  test("someone who leans forward and then stands up is caught", () => {
+    // As measured on a real person: down 9 degrees, up 34, unreadable from a third of the way up.
+    const lean = between(0, -9, 0.4, 0.4);
+    for (const unread of [0.35, 0.5, 0.65]) {
+      const { trace } = simulate({
+        person: (time) => ({ pan: 12, tilt: -4 + lean(time) + between(0, 34, 0.8, 0.8)(time) }),
+        seconds: 6,
+        faceEveryMs: 33,
+        visible: (time) => time < 1.12 || time > 1.12 + unread,
+      });
+      expect(Math.abs(trace.at(-1)!.y - 0.42), `${unread}`).toBeLessThan(0.13);
+    }
+  });
+
+  test("someone who sits down stays in the picture and ends up near the middle", () => {
+    for (const seconds of [0.7, 1, 1.5]) {
+      const { trace } = simulate({
+        person: (time) => ({ pan: 12, tilt: -4 + between(0, -25, 0.5, seconds)(time) }),
+        seconds: 6,
+        faceEveryMs: 33,
+      });
+      expect(Math.max(...trace.map(({ y }) => y)), `${seconds}`).toBeLessThan(0.95);
+      expect(Math.abs(trace.at(-1)!.y - 0.42), `${seconds}`).toBeLessThan(0.13);
+    }
+  });
+
   test("someone who jumps up out of the picture is caught, within a bound", () => {
     const { trace } = simulate({
       person: (time) => ({ pan: 12, tilt: -4 + between(0, 26, 0.5, 0.45)(time) }),

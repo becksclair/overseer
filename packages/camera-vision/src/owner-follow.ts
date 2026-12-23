@@ -39,19 +39,24 @@ const LEAVING_SECONDS = 0.25;
 const UNEXPECTED_AFTER_MS = 800;
 const UNEXPECTED_DEGREES = 5;
 
+/** How long after the last fast way down the dip below still applies. */
+const DIP_MS = 500;
+
 /**
  * Measured on a PIXY: the delay and time constant of the motors, the picture's width or height in
- * degrees at 1x zoom, and how close to that edge a face counts as leaving.
+ * degrees at 1x zoom, and how close to that edge a face counts as leaving. `dip` is measured on a
+ * person: they lean forward before they stand up. A head that went down with them would then be too
+ * low to catch them, so it lets a face that goes down fast get this far below the middle.
  */
 const AXES = {
-  pan: { delayMs: 110, tauMs: 226, view: 1280 / 25, limit: 145, low: 0.07, high: 0.93 },
-  tilt: { delayMs: 80, tauMs: 222, view: 720 / 17.9, limit: 55, low: 0.14, high: 0.9 },
+  pan: { delayMs: 110, tauMs: 226, view: 1280 / 25, limit: 145, low: 0.07, high: 0.93, dip: 0 },
+  tilt: { delayMs: 80, tauMs: 222, view: 720 / 17.9, limit: 55, low: 0.14, high: 0.9, dip: 9 },
 } as const;
 
 const clamp = (value: number, low: number, high: number) => Math.min(high, Math.max(low, value));
 
 function createAxis(name: AxisName, start: number) {
-  const { delayMs, tauMs, limit, view, low, high } = AXES[name];
+  const { delayMs, tauMs, limit, view, low, high, dip } = AXES[name];
   /** Where the model says the head was. It covers the time since the last true angle. */
   const path: { at: number; angle: number }[] = [];
   const commands: { at: number; angle: number }[] = [{ at: -Infinity, angle: start }];
@@ -65,6 +70,7 @@ function createAxis(name: AxisName, start: number) {
   let command = start;
   let rate = 0;
   let moving = false;
+  let dippedAt = -Infinity;
   let steppedAt: number | undefined;
   let restingSince: number | undefined;
   let zoom = 1;
@@ -116,6 +122,7 @@ function createAxis(name: AxisName, start: number) {
         const share = Math.max(quickness(speed), elapsed / SWAY_MS);
         const middle = face.middle + (place - face.middle) * share;
         face = { at, angle: place, speed, middle };
+        if (dip && speed * zoom < -5) dippedAt = at;
       }
     },
     /**
@@ -145,14 +152,17 @@ function createAxis(name: AxisName, start: number) {
       let urgency = 1;
       if (face && inSight && now - face.at < FACE_TTL_MS) {
         const lead = (now - face.at + Math.min(200, delayMs + tauMs / 2)) / 1000;
-        const ahead = face.angle + face.speed * lead;
+        let ahead = face.angle + face.speed * lead;
+        const dipping = now - dippedAt < DIP_MS && ahead < command;
+        if (dipping) ahead = Math.min(command, ahead + dip / zoom);
         const distance = Math.abs(ahead - command) * zoom;
         const speed = Math.abs(face.speed) * zoom;
         const quick = quickness(face.speed);
         const zone = DEAD_ZONE + quick * (QUICK_DEAD_ZONE - DEAD_ZONE);
         if (!moving && distance > zone) moving = true;
         urgency = Math.max(quick, clamp((distance - 6) / 6, 0, 1));
-        const error = face.middle + urgency * (ahead - face.middle) - command;
+        const aim = dipping ? ahead : face.middle + urgency * (ahead - face.middle);
+        const error = aim - command;
         if (moving && Math.abs(error) * zoom < SETTLED && speed < SETTLED_SPEED) moving = false;
         const gain = CALM.gain + urgency * (URGENT.gain - CALM.gain);
         if (moving) wanted = clamp(error * gain, -MAX_SPEED, MAX_SPEED);
