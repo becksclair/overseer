@@ -35,6 +35,7 @@ import {
   mixToMono,
   parseDtmfDigitsFromTelemetry,
   PARTNER_AUDIO_PROFILES,
+  modelBrainEffort,
   parseVoiceSelftestOptions,
   partnerSessionPayload,
   partnerSilentSince,
@@ -581,6 +582,26 @@ test("parseVoiceSelftestOptions parses and validates --brain-effort", () => {
   expect(() => parseVoiceSelftestOptions(["--say", "Hello", "--brain-effort", "extreme"])).toThrow(
     'Unsupported --brain-effort "extreme"',
   );
+});
+
+const storedEffort = (value: string) => [{ id: "reasoningEffort", value }];
+
+test("modelBrainEffort refuses an effort the model lacks and reports the one it will use", () => {
+  const brain = {
+    provider: "fireworks",
+    provider_label: "Fireworks",
+    model: "synthetic",
+    model_label: "Synthetic model",
+    effort: { id: "reasoningEffort", values: ["low", "high"], default: "high" },
+  };
+  expect(modelBrainEffort("low", storedEffort("high"), brain)).toBe("low");
+  expect(modelBrainEffort(undefined, storedEffort("low"), brain)).toBe("low");
+  // The daemon falls back to the model's default, so that is what the run used.
+  expect(modelBrainEffort(undefined, storedEffort("medium"), brain)).toBe("high");
+  expect(() => modelBrainEffort("medium", storedEffort("low"), brain)).toThrow(
+    'Synthetic model does not take --brain-effort "medium". It takes: low, high',
+  );
+  expect(() => modelBrainEffort("low", storedEffort("low"), undefined)).toThrow("does not take");
 });
 
 test("parseVoiceSelftestOptions parses partner audio impairment flags", () => {
