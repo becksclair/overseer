@@ -93,22 +93,23 @@ face box and its times. `owner-follow.ts` turns those into motor angles.
 Native Tracking stays on until the match. Cam Kontrol then switches to Standard, confirms the mode and
 gives out the lease.
 
-| What happens                                                                      | The camera                                                                                                          | Following                                                                                 |
-| --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
-| The match is lost                                                                 | Holds its position. If the face was leaving the picture at speed, it first finishes that move: at most 20° in 0.9 s | Continues with the next match                                                             |
-| A temporary inspection                                                            | Belongs to the inspection until it has restored the view                                                            | Continues after a new match                                                               |
-| Quick Stop, manual control, or the head moves unexpectedly                        | Stays as it is                                                                                                      | Off for the rest of the call, also after a camera restart, until the owner presses Follow |
-| The call ends normally                                                            | Returns to Tracking if that was on before, nothing interrupted following and permission still stands                | Ends                                                                                      |
-| The call fails, the share, permission or connection is lost, or the lease expires | Stays in Standard                                                                                                   | Needs a new check and a new match                                                         |
+| What happens                                                                      | The camera                                                                                                                                       | Following                                                                                 |
+| --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------- |
+| The match is lost                                                                 | Holds its position. If the face was leaving the picture at speed, it first finishes that move: at most 12° sideways and 24° up or down, in 0.9 s | Continues with the next match                                                             |
+| A temporary inspection                                                            | Belongs to the inspection until it has restored the view                                                                                         | Continues after a new match                                                               |
+| Quick Stop, manual control, or the head moves unexpectedly                        | Stays as it is                                                                                                                                   | Off for the rest of the call, also after a camera restart, until the owner presses Follow |
+| The call ends normally                                                            | Returns to Tracking if that was on before, nothing interrupted following and permission still stands                                             | Ends                                                                                      |
+| The call fails, the share, permission or connection is lost, or the lease expires | Stays in Standard                                                                                                                                | Needs a new check and a new match                                                         |
 
 It never searches for a lost face and never recenters by itself.
 
 The camera rests while a seated person sways within about 5° and only then brings them back to the
 middle of that sway. Someone who stands up or walks off gets a smaller zone and a faster response.
-Movement blurs a face before it reaches the edge, so a lost face counts as leaving when its speed
-would take it out of the picture within a quarter of a second. A face that flickers
-keeps its speed. People lean forward before they stand up, so the camera lets a face that goes down fast
-get about 9° below the middle before it follows.
+Someone who moves slowly is followed without stops until they are still again. Turning the head does
+not count as moving. Movement blurs a face before it reaches the edge, so a lost face counts as
+leaving when its speed would take it out of the picture within a quarter of a second. A face that
+flickers keeps its speed. People lean forward before they stand up, so the camera lets a face that
+goes down fast get about 9° below the middle before it follows.
 
 Run `bun test packages/camera-vision/src/owner-follow.test.ts apps/desktop/src/camera-follow.test.ts
 apps/desktop/src/camera-host.test.ts`. They use a simulated PIXY with the measured motor response, a

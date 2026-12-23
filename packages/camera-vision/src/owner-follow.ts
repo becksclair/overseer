@@ -21,16 +21,18 @@ const QUICK_DEAD_ZONE = 2;
 /** A calm correction goes to the middle of the sway. This averages the face's recent places. */
 const SWAY_MS = 1500;
 const SETTLED = 1;
-const SETTLED_SPEED = 4;
+/** Someone who moves slowly is followed without stops until they are this close to standing still. */
+const STILL = 2.5;
 const MAX_SPEED = 60;
 /** A small, slow correction eases in. Someone who leaves fast gets the full response. */
 const CALM = { gain: 3, acceleration: 120 };
-const URGENT = { gain: 9, acceleration: 600 };
+const URGENT_ACCELERATION = 800;
 /**
  * Someone who stands up fast leaves the picture. The head finishes that move, at most this far.
- * It has to stay below 20 degrees even when the motors are slower than the model.
+ * It has to stay within 12 degrees sideways and 24 up or down, also when the motors are slower than
+ * the model. Each direction has its own limit, so that a step aside does not use up the way up.
  */
-const COAST_DEGREES = 17;
+const COAST_DEGREES = { pan: 10, tilt: 21 };
 const COAST_MS = 900;
 const COAST_MIN_SPEED = 10;
 /** Movement blurs a face before it reaches the edge. It counts as leaving if it gets there this soon. */
@@ -47,23 +49,51 @@ const DIP_MS = 500;
  * degrees at 1x zoom, and how close to that edge a face counts as leaving. `dip` is measured on a
  * person: they lean forward before they stand up. A head that went down with them would then be too
  * low to catch them, so it lets a face that goes down fast get this far below the middle.
+ *
+ * A jittery face looks fast too, mostly at 30 looks a second. Speed counts only `going` degrees from
+ * where the person has been. That is more sideways, where turning their head moves the face, and
+ * less upwards, where they leave the picture soonest. For the same reason `urgent`, the strongest
+ * response, is gentler sideways. `ramp` is the extra speed over which that response comes in.
  */
 const AXES = {
-  pan: { delayMs: 110, tauMs: 226, view: 1280 / 25, limit: 145, low: 0.07, high: 0.93, dip: 0 },
-  tilt: { delayMs: 80, tauMs: 222, view: 720 / 17.9, limit: 55, low: 0.14, high: 0.9, dip: 9 },
+  pan: {
+    delayMs: 110,
+    tauMs: 226,
+    view: 1280 / 25,
+    limit: 145,
+    low: 0.07,
+    high: 0.93,
+    dip: 0,
+    going: 3,
+    ramp: 10,
+    urgent: 5,
+  },
+  tilt: {
+    delayMs: 80,
+    tauMs: 222,
+    view: 720 / 17.9,
+    limit: 55,
+    low: 0.14,
+    high: 0.9,
+    dip: 9,
+    going: 1,
+    ramp: 5,
+    urgent: 9,
+  },
 } as const;
 
 const clamp = (value: number, low: number, high: number) => Math.min(high, Math.max(low, value));
+const within = (value: number, most: number) => clamp(value, -most, most);
 
 function createAxis(name: AxisName, start: number) {
-  const { delayMs, tauMs, limit, view, low, high, dip } = AXES[name];
+  const { delayMs, tauMs, limit, view, low, high, dip, going, ramp, urgent } = AXES[name];
   /** Where the model says the head was. It covers the time since the last true angle. */
   const path: { at: number; angle: number }[] = [];
   const commands: { at: number; angle: number }[] = [{ at: -Infinity, angle: start }];
   let modelAt: number | undefined;
   let modelled = start;
   let measured: { at: number; angle: number } | undefined;
-  let face: { at: number; angle: number; speed: number; middle: number } | undefined;
+  let face: { at: number; angle: number; speed: number; middle: number; home: number } | undefined;
   /** A face that flickers keeps its speed. Without it the head would not finish their move. */
   let inSight = false;
   let coast: { until: number; angle: number } | undefined;
@@ -75,8 +105,9 @@ function createAxis(name: AxisName, start: number) {
   let restingSince: number | undefined;
   let zoom = 1;
 
-  /** 0 for someone who sways, 1 for someone who is going somewhere. */
-  const quickness = (speed: number) => clamp((Math.abs(speed) * zoom - 5) / 5, 0, 1);
+  /** 0 for someone who sways, 1 for someone who is going somewhere. In degrees at 1x zoom. */
+  const quickness = (speed: number, travelled: number) =>
+    Math.min(clamp((Math.abs(speed) - 5) / ramp, 0, 1), clamp(Math.abs(travelled) - going, 0, 1));
 
   function advance(now: number) {
     modelAt ??= now - 500;
@@ -113,15 +144,17 @@ function createAxis(name: AxisName, start: number) {
       const angle = headAt(at, now) + offset;
       const elapsed = face ? at - face.at : Infinity;
       if (elapsed < SAME_PICTURE_MS) return;
-      if (!face || elapsed > 300) face = { at, angle, speed: 0, middle: angle };
+      if (!face || elapsed > 300) face = { at, angle, speed: 0, middle: angle, home: angle };
       else {
         const expected = face.angle + (face.speed * elapsed) / 1000;
         const error = angle - expected;
         const place = expected + 0.55 * error;
         const speed = clamp(face.speed + (0.25 * error * 1000) / elapsed, -60, 60);
-        const share = Math.max(quickness(speed), elapsed / SWAY_MS);
-        const middle = face.middle + (place - face.middle) * share;
-        face = { at, angle: place, speed, middle };
+        const share = elapsed / SWAY_MS;
+        const home = face.home + (place - face.home) * share;
+        const quick = quickness(speed * zoom, (place - home) * zoom);
+        const middle = face.middle + (place - face.middle) * Math.max(quick, share);
+        face = { at, angle: place, speed, middle, home };
         if (dip && speed * zoom < -5) dippedAt = at;
       }
     },
@@ -152,26 +185,28 @@ function createAxis(name: AxisName, start: number) {
       let urgency = 1;
       if (face && inSight && now - face.at < FACE_TTL_MS) {
         const lead = (now - face.at + Math.min(200, delayMs + tauMs / 2)) / 1000;
-        let ahead = face.angle + face.speed * lead;
+        const travelled = Math.abs(face.angle - face.home) * zoom;
+        const quick = quickness(face.speed * zoom, travelled);
+        let ahead = face.angle + face.speed * lead * Math.max(quick, 0.5);
         const dipping = now - dippedAt < DIP_MS && ahead < command;
         if (dipping) ahead = Math.min(command, ahead + dip / zoom);
         const distance = Math.abs(ahead - command) * zoom;
-        const speed = Math.abs(face.speed) * zoom;
-        const quick = quickness(face.speed);
         const zone = DEAD_ZONE + quick * (QUICK_DEAD_ZONE - DEAD_ZONE);
         if (!moving && distance > zone) moving = true;
         urgency = Math.max(quick, clamp((distance - 6) / 6, 0, 1));
-        const aim = dipping ? ahead : face.middle + urgency * (ahead - face.middle);
+        const along = Math.max(urgency, clamp((travelled - 1) / 2, 0, 1));
+        const aim = dipping ? ahead : face.middle + along * (ahead - face.middle);
         const error = aim - command;
-        if (moving && Math.abs(error) * zoom < SETTLED && speed < SETTLED_SPEED) moving = false;
-        const gain = CALM.gain + urgency * (URGENT.gain - CALM.gain);
+        const settled = Math.abs(error) * zoom < SETTLED && travelled < STILL;
+        if (moving && settled && quick === 0) moving = false;
+        const gain = CALM.gain + urgency * (urgent - CALM.gain);
         if (moving) wanted = clamp(error * gain, -MAX_SPEED, MAX_SPEED);
       } else if (coast) {
         if (now < coast.until) wanted = clamp((coast.angle - command) * 7, -MAX_SPEED, MAX_SPEED);
         else coast = undefined;
       }
       const change =
-        (CALM.acceleration + urgency * (URGENT.acceleration - CALM.acceleration)) * seconds;
+        (CALM.acceleration + urgency * (URGENT_ACCELERATION - CALM.acceleration)) * seconds;
       rate = wanted ? rate + clamp(wanted - rate, -change, change) : 0;
       // A person can leave the head beyond the limits. It stays there until it has to come back.
       command = clamp(
@@ -226,11 +261,8 @@ export function createOwnerFollow(start: HeadAngles) {
       const across = pan.lost(now, last.xMin, last.xMax);
       const up = tilt.lost(now, last.yMin, last.yMax);
       last = undefined;
-      // One limit for the whole turn, in whichever direction.
-      const turn = Math.hypot(across.end - across.head, up.end - up.head);
-      const share = Math.min(1, COAST_DEGREES / turn);
-      pan.finish(now, across.head + (across.end - across.head) * share);
-      tilt.finish(now, up.head + (up.end - up.head) * share);
+      pan.finish(now, across.head + within(across.end - across.head, COAST_DEGREES.pan));
+      tilt.finish(now, up.head + within(up.end - up.head, COAST_DEGREES.tilt));
     },
     step: (now: number): HeadAngles => ({ pan: pan.step(now), tilt: tilt.step(now) }),
     unexpected: (now: number) => pan.unexpected(now) || tilt.unexpected(now),

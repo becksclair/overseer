@@ -96,6 +96,8 @@ const between = (from: number, to: number, start: number, seconds: number) => (t
 };
 const sway = (time: number) =>
   Math.sin(time * 0.9) + 0.6 * Math.sin(time * 2.1) + 0.35 * Math.sin(time * 3.7);
+const glance = (time: number) =>
+  between(0, 2.5, 0, 0.35)(time % 5) - between(0, 2.5, 2, 0.35)(time % 5);
 const worst = (values: number[]) => Math.max(...values.map(Math.abs));
 const turns = (values: number[]) => {
   const steps = values.slice(1).map((value, i) => value - values[i]!);
@@ -123,6 +125,40 @@ describe("following a person", () => {
       });
       expect(worst(trace.map(({ command }) => command.pan - 12))).toBe(0);
       expect(worst(trace.map(({ command }) => command.tilt + 4))).toBe(0);
+    }
+  });
+
+  test("a jittery face does not look like movement, also at 30 looks a second", () => {
+    for (const [name, person] of [
+      ["sits still", () => 0],
+      ["talks", (time: number) => 0.8 * sway(time)],
+      ["turns their head", glance],
+    ] as const) {
+      const { trace } = simulate({
+        person: (time) => ({ pan: 12 + person(time), tilt: -4 }),
+        seconds: 20,
+        faceEveryMs: 33,
+        noise: 0.02,
+      });
+      expect(turns(trace.map(({ command }) => command.pan)), name).toBeLessThan(3);
+      expect(turns(trace.map(({ command }) => command.tilt)), name).toBeLessThan(3);
+    }
+  });
+
+  test("someone who moves over slowly is followed without stops", () => {
+    for (const direction of [-1, 1]) {
+      const { trace } = simulate({
+        person: (time) => ({ pan: 12 + direction * between(0, 20, 1, 6)(time), tilt: -4 }),
+        seconds: 10,
+        faceEveryMs: 33,
+      });
+      const steps = trace.slice(1).map(({ command }, i) => command.pan - trace[i]!.command.pan);
+      const starts = steps.filter((step, i) => step !== 0 && (steps[i - 1] ?? 0) === 0);
+      expect(starts.length).toBe(1);
+      const along = trace.map(({ command }) => direction * command.pan);
+      const back = along.map((angle, i) => Math.max(...along.slice(0, i + 1)) - angle);
+      expect(worst(back)).toBeLessThan(0.5);
+      expect(steps.slice(-30).every((step) => step === 0)).toBe(true);
     }
   });
 
@@ -266,7 +302,21 @@ describe("following a person", () => {
     expect(Math.abs(trace.at(-1)!.y - 0.42)).toBeLessThan(0.06);
   });
 
-  test("moves at most 20 degrees after it loses someone who leaves fast", () => {
+  test("someone who stands up and steps aside at once is caught", () => {
+    const { trace } = simulate({
+      person: (time) => ({
+        pan: 12 - between(0, 24, 1, 0.6)(time),
+        tilt: -4 + between(0, 28, 1, 0.6)(time),
+      }),
+      seconds: 6,
+      faceEveryMs: 33,
+      visible: (time) => time < 1.3 || time > 1.65,
+    });
+    expect(Math.abs(trace.at(-1)!.x - 0.5)).toBeLessThan(0.12);
+    expect(Math.abs(trace.at(-1)!.y - 0.42)).toBeLessThan(0.12);
+  });
+
+  test("moves at most 12 degrees sideways and 24 up after it loses someone who leaves fast", () => {
     for (const { pan = 0, tilt = 0, seconds, ...camera } of [
       { tilt: 35, seconds: 0.4 },
       { tilt: 50, seconds: 0.5 },
@@ -288,10 +338,10 @@ describe("following a person", () => {
         ...camera,
       });
       const from = trace[lostAt!]!.head;
-      const moved = trace
-        .slice(lostAt)
-        .map(({ head }) => Math.hypot(head.pan - from.pan, head.tilt - from.tilt));
-      expect(worst(moved), JSON.stringify({ pan, tilt, ...camera })).toBeLessThan(20);
+      const after = trace.slice(lostAt).map(({ head }) => head);
+      const name = JSON.stringify({ pan, tilt, ...camera });
+      expect(worst(after.map((head) => head.pan - from.pan)), name).toBeLessThan(12);
+      expect(worst(after.map((head) => head.tilt - from.tilt)), name).toBeLessThan(24);
     }
   });
 
