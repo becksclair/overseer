@@ -1081,7 +1081,14 @@ describe("multi-source pre-call research and zero approval friction", () => {
     expect(spanishCall).toBeDefined();
     expect(spanishCall!.persona.language).toBe("es-ES");
     expect(spanishCall!.persona.assistantName).toBe("Marta Serrano");
-    expect(spanishCall!.persona.effectiveLiveInstructions).toContain(spanish.brief.renderedPrompt);
+    // The voice also gets the number in words, because it can garble a block of digits.
+    expect(spanish.brief.renderedPrompt).toContain("(+34912345678)");
+    expect(spanishCall!.persona.effectiveLiveInstructions).toContain(
+      spanish.brief.renderedPrompt.replaceAll(
+        "+34912345678",
+        "+34912345678 (se dice así: más tres cuatro nueve, uno dos tres, cuatro cinco seis, siete ocho)",
+      ),
+    );
     expect(spanishCall!.persona.effectiveLiveInstructions).toContain(
       "`escalate_to_owner` is available",
     );
@@ -1105,7 +1112,13 @@ describe("multi-source pre-call research and zero approval friction", () => {
     expect(englishCall).toBeDefined();
     expect(englishCall!.persona.language).toBe("en");
     expect(englishCall!.persona.assistantName).toBe("Kate Vance");
-    expect(englishCall!.persona.effectiveLiveInstructions).toContain(english.brief.renderedPrompt);
+    expect(english.brief.renderedPrompt).toContain("(+442079460958)");
+    expect(englishCall!.persona.effectiveLiveInstructions).toContain(
+      english.brief.renderedPrompt.replaceAll(
+        "+442079460958",
+        "+442079460958 (say it as: plus four four two, zero seven nine, four six zero, nine five eight)",
+      ),
+    );
     expect(englishCall!.persona.effectiveLiveInstructions).toContain(
       "`escalate_to_owner` is available",
     );

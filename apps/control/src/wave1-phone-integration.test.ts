@@ -992,7 +992,10 @@ describe("Wave 1 phone end-to-end integration", () => {
         expect(fixture.runtime.sessionAuthState(sessionId)).toBe("external_public");
         const created = fixture.realtime.created[0]!;
         expect(created.persona.effectiveLiveInstructions).toContain("Call direction: outbound");
-        expect(created.persona.effectiveLiveInstructions).toContain(outboundBrief);
+        // The voice also gets the number in words, because it can garble a block of digits.
+        expect(created.persona.effectiveLiveInstructions).toContain(
+          "Call Restaurante Menta at +34 910 555 123 (say it as: plus three four, nine one zero, five five five, one two three) to confirm Bex's dinner booking",
+        );
         expect(created.persona.effectiveLiveInstructions).toContain("end_phone_call");
         expect(created.persona.effectiveLiveInstructions).toContain(
           "`escalate_to_owner` is available",

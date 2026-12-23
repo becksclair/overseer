@@ -1101,6 +1101,52 @@ describe("OpenAiLiveGateway", () => {
     }
   });
 
+  test.each([
+    [{ status: "completed", summary: "The part is 00745218." }],
+    [{ status: "failed", message: "Part 00745218 is not listed." }],
+    [{ status: "partial", summary: "The part is 00745218." }],
+    [{ status: "question", prompt: "Is it 00745218?", choices: ["Yes", "No"] }],
+  ])("gives the voice a code from a result in words: %j", async (output) => {
+    const live = harness({ intent: "delegate", timing: { workingNudgeMs: [] } });
+    await live.start();
+    live.say("Which part is it?");
+    live.delegate("item_1");
+    await Bun.sleep(30);
+    await live.gateway.sendFunctionOutput({
+      voiceSessionId: "voice-1",
+      providerSessionId: "live_1",
+      providerCallId: "item_1",
+      output,
+    });
+    expect(live.appends("commentary").at(-1)?.content).toContain(
+      "00745218 (say it as: zero zero seven, four five two, one eight)",
+    );
+  });
+
+  test("a long question with many codes reaches the voice whole", async () => {
+    const live = harness({ intent: "delegate", timing: { workingNudgeMs: [] } });
+    await live.start();
+    live.say("Which part is it?");
+    live.delegate("item_1");
+    await Bun.sleep(30);
+    const codes = Array.from({ length: 24 }, (_, index) => `${10_745_218 + index}`);
+    await live.gateway.sendFunctionOutput({
+      voiceSessionId: "voice-1",
+      providerSessionId: "live_1",
+      providerCallId: "item_1",
+      output: {
+        status: "question",
+        prompt: `Which of these? ${codes.join(". ")}.`,
+        choices: ["The first", "The very last one"],
+      },
+    });
+    const sent = [...live.appends("thinking"), ...live.appends("commentary")];
+    const heard = sent.map(({ content }) => content).join("");
+    for (const code of codes) expect(heard).toContain(`${code} (say it as: `);
+    expect(live.appends("commentary")).toHaveLength(1);
+    expect(live.appends("commentary")[0]?.content).toContain("The very last one");
+  });
+
   test("speaks results as commentary on the delegation and closes delegations folded into it", async () => {
     const live = harness({ intent: "steer" });
     await live.start();
@@ -1395,7 +1441,7 @@ describe("OpenAiLiveGateway", () => {
       voiceSessionId: "voice-1",
       providerSessionId: "live_1",
       providerCallId: "overseer_a",
-      output: { status: "completed", summary: "The branch is main." },
+      output: { status: "completed", summary: "The branch is main. The part is 00745218." },
     });
     live.state.activeTask = "Count the commits";
     const usage = (ratio: number) =>
@@ -1414,6 +1460,9 @@ describe("OpenAiLiveGateway", () => {
     expect(reseed?.content).toContain("just compacted");
     expect(reseed?.content).toContain("Work in progress: Count the commits");
     expect(reseed?.content).toContain("The branch is main.");
+    expect(reseed?.content).toContain(
+      "00745218 (say it as: zero zero seven, four five two, one eight)",
+    );
     usage(0.2);
     expect(live.appends("instructions")).toHaveLength(1);
   });

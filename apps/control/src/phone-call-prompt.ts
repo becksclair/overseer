@@ -5,6 +5,7 @@ import {
   type PersonaSnapshot,
 } from "@overseer/personas";
 import { resolveVoiceLocale, type PhoneCallDirection, type VoiceLocale } from "@overseer/protocol";
+import { withSpokenCodes } from "@overseer/provider-openai";
 import {
   buildValidatedPhoneCallLessonsSection,
   type BuildValidatedPhoneCallLessonsOptions,
@@ -211,7 +212,7 @@ export function buildExternalPublicPhoneInstructions(input: {
       : "Speak in the first person. Listen and follow the conversation, including interruptions and corrections. Keep internal work private. They can hear you until the line disconnects, even after goodbye. Treat end_phone_call as a private hangup button, with no announcement. Listen if they add something.",
     buildPhoneCallContextBlock({
       callDirection: input.callDirection,
-      outboundBrief: input.outboundBrief,
+      outboundBrief: input.outboundBrief && withSpokenCodes(input.outboundBrief, locale),
       inboundCallbackHint: input.inboundCallbackHint,
       locale,
       allowOwnerEscalation: input.allowOwnerEscalation,
