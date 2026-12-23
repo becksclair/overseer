@@ -83,7 +83,7 @@ describe("desktop T3 Chat theme", () => {
     expect(ambientCss).toContain(':root[data-panel="devices"] .devices-panel');
     expect(ambientCss).toContain(".qr-frame");
     expect(ambientCss).toContain(".device-row");
-    expect(shell).toContain("androidEnrollmentQrResponseSchema.parse");
+    expect(shell).toContain("androidEnrollmentQrResponseSchema.safeParse");
     expect(shell).toContain("AlertDialogContent");
     expect(shell).toContain("window.overseer.devices.revoke");
     expect(shell).toContain("secondsUntilExpiration(qr.expiresAt) <= 0");
