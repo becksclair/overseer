@@ -1359,7 +1359,10 @@ function createWindow() {
     if (!fromDesktopPage(event)) return { ok: false };
     const validated = validateOwnerEmbedding(input);
     if (!validated) return { ok: false };
-    return changeEnrollment(() => saveOwnerEmbedding(ownerEmbeddingPath, validated));
+    return changeEnrollment(async () => {
+      await saveOwnerEmbedding(ownerEmbeddingPath, validated);
+      cameraFollow.enrolled();
+    });
   });
   window.webContents.ipc.handle("camera-owner-profile-share", (event, enrolledAt, enabled) => {
     if (!fromDesktopPage(event) || !ownsDaemon || typeof enabled !== "boolean")

@@ -90,6 +90,8 @@ interface Session {
 }
 
 const IDENTITY_HINT_TIMEOUT_MS = 3_000;
+/** The page only sends a hint about a picture younger than 250 ms. The rest is for the way here. */
+const IDENTITY_HINT_AGE_MS = 500;
 
 const followEnd = (reason: unknown): CameraFollowEnd =>
   reason === "call-ended" || reason === "user" ? reason : "interrupted";
@@ -302,7 +304,8 @@ export function createCameraHost(
         !current ||
         !ports.canShowCamera() ||
         (current.stream && !current.stream.activeShare()) ||
-        follow?.searching(current.cameraId) ||
+        // It can be about a picture from a search that has just ended. The page tries again.
+        follow?.held(Date.now() - IDENTITY_HINT_AGE_MS) ||
         !input ||
         typeof input !== "object" ||
         Array.isArray(input)
@@ -405,18 +408,21 @@ export function createCameraHost(
 
     searching() {
       const current = session;
-      if (!current || !follow?.searching(current.cameraId)) return undefined;
-      return ports
-        .post({
+      const looking = () => !!current && !!follow?.searching(current.cameraId);
+      if (!current || !looking()) return undefined;
+      const tell = async () => {
+        // The daemon takes a picture that is still on its way as the end of the search.
+        await current.sending?.done;
+        if (session !== current || !looking()) return session === current;
+        const { ok } = await ports.post({
           endpoint: `${sessionEndpoint(current)}/searching`,
           headers: cameraRequestHeaders(identityOf(current)),
           body: new Uint8Array(),
           signal: new AbortController().signal,
-        })
-        .then(
-          ({ ok }) => ok,
-          () => false,
-        );
+        });
+        return ok;
+      };
+      return tell().catch(() => false);
     },
 
     async followSet(cameraId, on) {

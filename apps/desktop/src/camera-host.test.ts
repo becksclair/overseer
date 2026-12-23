@@ -361,8 +361,9 @@ function shared() {
       see: record("see"),
       look: record("look"),
       searching: () => searching.now,
-      held: (capturedAtMs) => capturedAtMs <= searching.heldUntil,
+      held: (capturedAtMs) => searching.now || capturedAtMs <= searching.heldUntil,
       forget: record("forget"),
+      enrolled: () => {},
       set: record("set"),
       enable: record("enable"),
       close: record("close"),
@@ -437,27 +438,41 @@ describe("following on a shared camera", () => {
     expect(calls).toHaveLength(2);
   });
 
+  test("a picture on its way arrives before the search is reported", async () => {
+    const { host, begin, searching, posts, state } = shared();
+    begin();
+    state.holdPosts = true;
+    const picture = host.frame(frameFor());
+    searching.now = true;
+    const told = host.searching();
+    await Bun.sleep(0);
+    expect(posts).toHaveLength(1);
+    state.holdPosts = false;
+    state.release[0]!();
+    expect([await picture, await told]).toEqual(["accepted", true]);
+    expect(posts[1]!.endpoint).toEndWith("/camera/searching");
+  });
+
   test("nothing from a search gets out, not even afterwards", async () => {
     const { host, begin, searching, posts } = shared();
+    const hint = { cameraId: ID, hint: { faceCount: 1, ownerFaceIndex: 0, atMs: 1_000 } };
     begin();
     searching.now = true;
     // The camera has to stay on, so this is no failure.
     expect(await host.frame(frameFor())).toBe("accepted");
-    expect(
-      await host.identityHint({
-        cameraId: ID,
-        hint: { faceCount: 1, ownerFaceIndex: 0, atMs: 1_000 },
-      }),
-    ).toEqual({ accepted: false });
+    expect(await host.identityHint(hint)).toEqual({ accepted: false });
+    searching.now = false;
+    searching.heldUntil = Date.now();
+    expect(await host.identityHint(hint)).toEqual({ accepted: false });
     expect(posts).toEqual([]);
 
-    searching.now = false;
     searching.heldUntil = 100;
     expect(await host.sharedView(ID)).toMatchObject({ capturedAtMs: 100, held: true });
     searching.heldUntil = 99;
     expect(await host.sharedView(ID)).not.toHaveProperty("held");
     expect(await host.frame(frameFor())).toBe("accepted");
-    expect(posts).toHaveLength(1);
+    expect(await host.identityHint(hint)).toEqual({ accepted: true });
+    expect(posts).toHaveLength(2);
   });
 
   test("an ordinary webcam is never followed", () => {

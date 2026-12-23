@@ -582,6 +582,26 @@ describe("looking for the owner at the start of a call", () => {
     await f.pass(1_000);
     expect(f.places).toEqual([]);
     expect([f.states.at(-1), f.app.lease]).toEqual(["unavailable", undefined]);
+
+    // The page reports matches with the old profile until it has loaded the change.
+    const orders = f.orders();
+    await f.pass(10_000, f.at(0.5), () => 1);
+    expect([f.states.at(-1), f.orders()]).toEqual(["unavailable", orders]);
+    f.follow.enrolled();
+    await f.pass(5_000, f.at(0.5), () => 1);
+    expect(f.states.at(-1)).toBe("following");
+  });
+
+  test("clearing the face profile while a takeover fails does not offer Follow", async () => {
+    const f = fixture();
+    f.app.beginMs = 1_000;
+    f.app.refuseBegin = "camera busy";
+    f.open();
+    await f.pass(2_300, undefined, nobody);
+    expect(f.states.at(-1)).toBe("searching");
+    await f.follow.forget();
+    await f.pass(5_000, undefined, nobody);
+    expect(f.states.at(-1)).toBe("unavailable");
   });
 
   test("a camera that restarts out of sight of the owner still offers Follow", async () => {

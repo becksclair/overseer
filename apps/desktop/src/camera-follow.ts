@@ -104,6 +104,8 @@ interface Run {
   starting?: Promise<void>;
   /** Turning following off takes this away, so a takeover already on its way is given back. */
   attempt?: symbol;
+  /** The face profile is gone. The page can still report matches with it for a moment. */
+  forgotten?: boolean;
   ended?: CameraFollowEnd;
 }
 
@@ -127,6 +129,7 @@ export function createCameraFollow(ports: CameraFollowPorts) {
 
   const show = (current: Run, state: CameraFollowState, takenOver = false) => {
     if (run !== current || current.state === state) return;
+    if (current.forgotten && state !== "unavailable") return;
     if (current.state === "searching") heldUntil = ports.now();
     current.state = state;
     ports.onState(current.cameraId, state, takenOver);
@@ -162,7 +165,8 @@ export function createCameraFollow(ports: CameraFollowPorts) {
   }
 
   const paused = (current: Run) => pausedCall === current.callId;
-  const active = (current: Run) => run === current && !current.ended && enabled && !paused(current);
+  const active = (current: Run) =>
+    run === current && !current.ended && !current.forgotten && enabled && !paused(current);
 
   function retry(current: Run, ms: number) {
     current.freeAt = undefined;
@@ -398,7 +402,7 @@ export function createCameraFollow(ports: CameraFollowPorts) {
     /** Every picture that was checked, with or without a face. */
     look(cameraId: string, { capturedAtMs, faces }: CameraLook) {
       const current = run;
-      if (!current || current.cameraId !== cameraId) return;
+      if (!current || current.cameraId !== cameraId || current.forgotten) return;
       current.lease?.search?.look(capturedAtMs, faces);
       const { waiting } = current;
       const waited = waiting ? capturedAtMs - (waiting.since ??= capturedAtMs) : 0;
@@ -418,7 +422,7 @@ export function createCameraFollow(ports: CameraFollowPorts) {
     /** Null means the match is gone. The head then holds its position. */
     see(cameraId: string, sighting: OwnerSighting | null) {
       const current = run;
-      if (!current || current.cameraId !== cameraId) return;
+      if (!current || current.cameraId !== cameraId || current.forgotten) return;
       const now = ports.now();
       const { lease } = current;
       if (sighting && !lease) settle(current);
@@ -473,10 +477,16 @@ export function createCameraFollow(ports: CameraFollowPorts) {
     async forget() {
       const current = run;
       if (!current) return;
+      current.forgotten = true;
       current.attempt = current.waiting = undefined;
       if (current.lease) current.lease.place = undefined;
       show(current, "unavailable");
       await release(current, current.lease);
+    },
+
+    /** There is a face profile again. */
+    enrolled() {
+      if (run) run.forgotten = false;
     },
 
     async close(cameraId: string, end: CameraFollowEnd) {
