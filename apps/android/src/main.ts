@@ -1,4 +1,11 @@
-import { Capacitor, registerPlugin, type PluginListenerHandle } from "@capacitor/core";
+import {
+  Capacitor,
+  registerPlugin,
+  SystemBars,
+  SystemBarsStyle,
+  SystemBarType,
+  type PluginListenerHandle,
+} from "@capacitor/core";
 import {
   actionApprovalControlMessageSchema,
   analysisCompanionControlMessageSchema,
@@ -91,6 +98,7 @@ import { showQuarantinedHistory, mountChatPreferences, mountChatTimeline } from 
 import { mountBrainModel } from "@overseer/ui/operator-picker";
 import { createVoiceDefaults, settingsScope, settingsScopeFeed } from "@overseer/ui/voice-defaults";
 import { bindVoiceDefaults } from "@overseer/ui/voice-defaults-form";
+import { mountCallShell } from "./call-shell.ts";
 import { mountChatDrawer } from "./chat-drawer.ts";
 import { mountComposerAttachments } from "./composer-attachments.ts";
 import {
@@ -102,6 +110,7 @@ import {
 import "@fontsource-variable/dm-sans";
 import "./style.css";
 import "./ambient-app.css";
+import "./call-shell.css";
 import "./analysis-mode-ui.css";
 import "@overseer/ui/glass.css";
 import "@overseer/ui/settings-workspace.css";
@@ -537,6 +546,7 @@ let serviceOrigin: string | undefined;
 let serviceOnline: boolean | undefined;
 let stopHealthPolling: (() => void) | undefined;
 let sessionConnectionLabel: string | undefined;
+const CONTROL_RECOVERY = "Voice connected · Reconnecting control";
 
 const unlockPhoneButton = $<HTMLButtonElement>("#unlock-phone-call");
 let approvePhoneCall: (() => Promise<void>) | undefined;
@@ -630,6 +640,14 @@ function renderConnectionBadge() {
     sessionConnectionLabel ??
     (serviceOnline === undefined ? "Checking…" : serviceOnline ? "Online" : "Offline");
   connection.dataset.online = String(!sessionConnectionLabel && serviceOnline === true);
+  // The compact call header only has room for a connection that needs attention.
+  connection.dataset.healthy = String(
+    sessionConnectionLabel
+      ? sessionConnectionLabel === "Connected" || voiceCall?.phase === "connecting"
+      : serviceOnline !== false,
+  );
+  connection.dataset.short =
+    sessionConnectionLabel === CONTROL_RECOVERY ? "Reconnecting" : (connection.textContent ?? "");
 }
 
 function syncHealthPolling() {
@@ -783,6 +801,8 @@ const analysisAudioGate = createAnalysisModeAudioGate({
   },
 });
 let voiceCall!: AndroidVoiceLifecycle;
+// Mounted with the drawer below, which reports its first state before the shell exists.
+let callShell!: ReturnType<typeof mountCallShell>;
 
 function syncVoiceOrb(analysisModeOverride?: boolean) {
   const orbActivity: VoiceOrbActivity =
@@ -920,6 +940,10 @@ window.addEventListener("keydown", (event) => {
 });
 
 function onVoicePhaseChanged() {
+  callShell.setPhase(voiceCall.phase);
+  voiceOrb.setDrawerOpen(chatDrawer.dataset.open === "true" && !callShell.inCall);
+  renderActivity();
+  renderConnectionBadge();
   if (voiceCall.phase === "idle") schedulePrewarmOpenAiMedia(thread.identity);
   const running = voiceCall.phase === "active" && activeProvider === "openai" && !mediaRecovery;
   analysisMode.setCallRunning(running);
@@ -1410,11 +1434,10 @@ function stopTarget() {
     acceptedTaskId && acceptedTaskId === activeTaskId ? activeTaskId : undefined,
   );
 }
-function setActivity(value: VoiceOrbActivity | "connecting") {
-  currentActivity = value;
-  document.documentElement.dataset.activity = value;
+function renderActivity() {
+  const value = voiceCall.phase === "ending" ? "ending" : currentActivity;
   // The orb already shows listening and speaking.
-  activity.hidden = value !== "connecting" && value !== "standby";
+  activity.hidden = value !== "connecting" && value !== "standby" && value !== "ending";
   activity.parentElement!.toggleAttribute("data-live", value !== "idle");
   activity.textContent = value === "idle" ? "Ready" : value[0]!.toUpperCase() + value.slice(1);
   voiceToggleLabel.textContent =
@@ -1422,7 +1445,14 @@ function setActivity(value: VoiceOrbActivity | "connecting") {
       ? "End voice"
       : voiceCall.phase === "connecting"
         ? "Connecting…"
-        : "Start voice";
+        : voiceCall.phase === "ending"
+          ? "Ending…"
+          : "Start voice";
+}
+function setActivity(value: VoiceOrbActivity | "connecting") {
+  currentActivity = value;
+  document.documentElement.dataset.activity = value;
+  renderActivity();
   threadVoiceToggle.setAttribute(
     "aria-label",
     voiceCall.phase === "active" ? "End voice call" : "Start voice call",
@@ -1472,6 +1502,7 @@ function setActiveAssistantName(displayName?: string, personaId?: string) {
   chatTimeline.setAssistantName(name);
   taskInput.placeholder = `Message ${name}…`;
   taskInput.setAttribute("aria-label", `Message ${name}`);
+  callShell.setPersona({ id: personaId, name });
   publishSettingsScope();
 }
 /** The open or selected conversation, beside the defaults a new one starts with. */
@@ -1533,11 +1564,57 @@ const chatDrawerController = mountChatDrawer(
   chatThreadFeed,
   $(".page-header"),
   (open) => {
-    voiceOrb.setDrawerOpen(open);
+    // The compact and split call layouts keep the orb in view beside an open conversation.
+    voiceOrb.setDrawerOpen(open && !callShell?.inCall);
+    callShell?.drawerOpened(open);
     if (!open) composerAttachments.close();
     void phoneInboxHost?.onDrawerOpenChange(open);
   },
+  {
+    label: $("#chat-drawer-label"),
+    callHeadHeight: () => callShell?.headHeight() ?? 0,
+    animateCall: (apply) => (callShell ? callShell.animateDrawer(apply) : apply()),
+  },
 );
+callShell = mountCallShell({
+  stage: voice,
+  conversation: chatDrawer,
+  orb: $("#orb"),
+  name: $("#halo-name"),
+  meter: $("#call-meter"),
+  time: $("#call-time"),
+  cost: $("#call-cost"),
+  costNote: $("#call-cost-note"),
+  announcer: $("#call-attention"),
+  attention: [
+    { element: question, kind: "question" },
+    { element: approval, kind: "review" },
+    { element: $("#action-approval-root"), kind: "review" },
+    { element: $("#draft-card-root"), kind: "review" },
+  ],
+  drawer: chatDrawerController,
+  onFieldChange: syncSystemBars,
+});
+matchMedia("(prefers-color-scheme: light)").addEventListener("change", () =>
+  syncSystemBars(callField),
+);
+document.addEventListener("keydown", (event) => {
+  if (
+    event.key !== "Escape" ||
+    event.defaultPrevented ||
+    event.isComposing ||
+    !callShell.compact ||
+    document.documentElement.dataset.panel ||
+    analysisMode.getState().active ||
+    !$("#btw-drawer-root").hidden ||
+    document.querySelector(
+      'dialog[open], :popover-open, [role="listbox"], [role="menu"], [role="alertdialog"]',
+    )
+  )
+    return;
+  event.preventDefault();
+  chatDrawerController.close();
+});
 mountChatPreferences($("#chat-preferences"));
 mountSettingsWorkspace(settingsPanel, () => voiceCall.phase === "active");
 const pausedReminders = mountPausedReminders($("#paused-reminders-root"), {
@@ -1989,7 +2066,7 @@ function clearTask(taskId?: string) {
 }
 
 function renderQuestion(event: Extract<EventEnvelope, { type: "TaskQuestion" }>) {
-  chatDrawerController.open();
+  chatDrawerController.reveal();
   pendingQuestion = event;
   question.hidden = false;
   questionPrompt.textContent = event.payload.prompt;
@@ -2057,7 +2134,7 @@ function showPendingPrompt(
     pendingApproval = { approvalId: event.payload.approvalId, taskId: event.taskId };
     approvalPrompt.textContent = event.payload.prompt;
     approval.hidden = false;
-    chatDrawerController.open();
+    chatDrawerController.reveal();
   }
   updateComposer();
 }
@@ -2185,7 +2262,7 @@ function receiveActionApproval(raw: unknown) {
   )
     return;
   actionApprovalCard.show(card);
-  if (card) chatDrawerController.open();
+  if (card) chatDrawerController.reveal();
 }
 
 const draftCard = mountDraftCard($("#draft-card-root"), {
@@ -2235,7 +2312,7 @@ function receiveDraftCard(raw: unknown) {
   )
     return;
   draftCard.show(draft);
-  if (draft) chatDrawerController.open();
+  if (draft) chatDrawerController.reveal();
 }
 
 async function onControlMessage(raw: string) {
@@ -3370,9 +3447,7 @@ async function connectThread(
     clearPrewarmedOpenAiMedia();
   }
   activeProvider = target.provider;
-  setSessionConnection(
-    openAiMedia?.sessionStarted ? "Voice connected · Reconnecting control" : "Connecting",
-  );
+  setSessionConnection(openAiMedia?.sessionStarted ? CONTROL_RECOVERY : "Connecting");
   commandReceipts.rejectAll("Control connection changed before acknowledgement");
   const session = await thread.connect(
     {
@@ -3475,6 +3550,7 @@ async function startVoice(options?: { assistant?: boolean; captureId?: string })
         const id = crypto.randomUUID();
         const start = performance.now();
         const callStartedAt = new Date().toISOString();
+        callShell.trackCost(id);
         const timings: typeof voiceStartupMs = {};
         voiceStartupMs = timings;
         const [current] = await Promise.all([
@@ -4261,6 +4337,21 @@ function showApp() {
   return Native.status().then(displayApp);
 }
 
+const barStyle = (dark: boolean) => (dark ? SystemBarsStyle.Dark : SystemBarsStyle.Default);
+let callField: "dark" | "compact" | undefined;
+/** The phone call field stays black in light appearance, so its bars need light icons. */
+function syncSystemBars(field: typeof callField) {
+  const unchanged = field === undefined && callField === undefined;
+  callField = field;
+  // Before Android 15 the system paints its own bars and the page does not reach behind them.
+  const behindBars = parseFloat(getComputedStyle($(".page-header")).paddingTop) > 0;
+  if (unchanged || !behindBars || !Capacitor.isNativePlatform()) return;
+  // iOS has one style for both bars, so the status bar goes last.
+  void SystemBars.setStyle({ bar: SystemBarType.NavigationBar, style: barStyle(field === "dark") })
+    .then(() => SystemBars.setStyle({ bar: SystemBarType.StatusBar, style: barStyle(!!field) }))
+    .catch(() => undefined);
+}
+
 function finishInitialScreen() {
   if (!document.documentElement.hasAttribute("data-launch-pending")) return;
   // Let the WebView compositor receive the controls before native uncovers this frame.
@@ -4499,7 +4590,8 @@ voiceToggle.addEventListener("click", toggleVoice);
 threadVoiceToggle.addEventListener("click", toggleVoice);
 const orbElement = $("#orb");
 orbElement.addEventListener("click", (event) => {
-  if (isPointInsideOrb(orbElement, event)) toggleVoice();
+  // The small portrait above an open conversation is too easy to tap while reaching for the grip.
+  if (!callShell.compact && isPointInsideOrb(orbElement, event)) toggleVoice();
 });
 taskInput.addEventListener("focus", () => chatDrawerController.open());
 interruptButton.addEventListener("click", () => {
@@ -4753,11 +4845,7 @@ void Native.addListener("controlStatus", (event) => {
   if (event.state === "connected") {
     if (thread.ready) void phoneInboxHost?.sync().then(consumePendingPhoneInboxAction);
     if (voiceCall.phase === "connecting" || voiceCall.phase === "active")
-      setSessionConnection(
-        openAiMedia?.sessionStarted
-          ? "Voice connected · Reconnecting control"
-          : "Control connected",
-      );
+      setSessionConnection(openAiMedia?.sessionStarted ? CONTROL_RECOVERY : "Control connected");
     return;
   }
   screenShare.clear();
@@ -4795,9 +4883,7 @@ void Native.addListener("controlStatus", (event) => {
     void stopVoice().then(reconnectThread).catch(showError);
   }
   updateComposer();
-  setSessionConnection(
-    openAiMedia?.sessionStarted ? "Voice connected · Reconnecting control" : "Disconnected",
-  );
+  setSessionConnection(openAiMedia?.sessionStarted ? CONTROL_RECOVERY : "Disconnected");
 });
 void Native.addListener("phoneInboxAction", () => {
   void consumePendingPhoneInboxAction();

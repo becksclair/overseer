@@ -133,34 +133,6 @@ summary:focus-visible {
   background: transparent;
   isolation: isolate;
 }
-.orb::before,
-.orb__core {
-  position: absolute;
-  inset: 0;
-  border-radius: 50%;
-  content: "";
-}
-.orb::before {
-  z-index: -2;
-  background: conic-gradient(from 30deg, #9b8cf5, #5f55cc, #df89bb, #9b8cf5);
-  filter: blur(calc(7px + var(--audio-level) * 14px));
-  transform: scale(calc(0.92 + var(--audio-level) * 0.13));
-  animation: orbit 8s linear infinite;
-}
-.orb__core {
-  z-index: -1;
-  inset: 0.45rem;
-  background: radial-gradient(circle at 35% 25%, #b9b2ff, #6f63dd 52%, #443b98);
-  box-shadow:
-    inset 0 1px 14px rgba(255, 255, 255, 0.42),
-    0 18px 40px rgba(68, 55, 148, 0.25);
-}
-:root[data-activity="speaking"] .orb__core {
-  animation: breathe 0.7s ease-in-out infinite alternate;
-}
-:root[data-activity="listening"] .orb::before {
-  animation-duration: 3.5s;
-}
 #activity {
   margin: 0;
   color: var(--t3-foreground-secondary);
@@ -413,16 +385,6 @@ summary {
 }
 [hidden] {
   display: none !important;
-}
-@keyframes orbit {
-  to {
-    transform: rotate(360deg) scale(calc(0.92 + var(--audio-level) * 0.13));
-  }
-}
-@keyframes breathe {
-  to {
-    transform: scale(1.035);
-  }
 }
 @media (max-width: 24rem) {
   main {

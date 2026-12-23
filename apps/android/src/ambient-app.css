@@ -235,61 +235,11 @@ h2 {
   .voice-stage #phone-call-panel-root {
     width: 100%;
   }
-  /* Its own row, so a caption never pushes the orb and controls apart. */
-  .voice-stage .voice-caption {
+  /* Their own rows, so a caption never pushes the orb and controls apart. */
+  .voice-stage :is(.halo-name, .voice-caption) {
     order: 1;
+    width: 100%;
   }
-}
-.voice-stage::before,
-.voice-stage::after {
-  content: "";
-  position: fixed;
-  left: 50%;
-  z-index: -1;
-  border-radius: 50%;
-  opacity: var(--overseer-aurora-opacity);
-  pointer-events: none;
-  will-change: transform;
-}
-.voice-stage::before {
-  top: 48%;
-  width: min(29rem, 118vw);
-  height: 22rem;
-  transform: translate(-52%, -6%);
-  background: radial-gradient(
-    ellipse at center,
-    var(--overseer-aurora-primary) 0%,
-    var(--overseer-aurora-primary-soft) 38%,
-    transparent 72%
-  );
-  animation: overseer-aurora-primary 9s ease-in-out infinite alternate;
-}
-.voice-stage::after {
-  top: 53%;
-  width: min(26rem, 108vw);
-  height: 20rem;
-  transform: translate(-44%, -4%);
-  background: radial-gradient(
-    ellipse at center,
-    var(--overseer-aurora-secondary) 0%,
-    var(--overseer-aurora-secondary-soft) 38%,
-    transparent 72%
-  );
-  animation: overseer-aurora-secondary 11s ease-in-out infinite alternate;
-}
-:root[data-ambient-paused="true"] .voice-stage::before,
-:root[data-ambient-paused="true"] .voice-stage::after {
-  animation-play-state: paused;
-}
-:root:is([data-activity="listening"], [data-activity="thinking"], [data-activity="speaking"])
-  .voice-stage::before {
-  opacity: var(--overseer-aurora-active, 1);
-  animation-duration: 3.8s;
-}
-:root:is([data-activity="listening"], [data-activity="thinking"], [data-activity="speaking"])
-  .voice-stage::after {
-  opacity: var(--overseer-aurora-active, 0.95);
-  animation-duration: 4.6s;
 }
 .voice-stage > :not(.orb) {
   position: relative;
@@ -343,9 +293,6 @@ h2 {
   background: transparent;
   box-shadow: none;
   user-select: none;
-}
-.orb::before {
-  content: none;
 }
 #android-orb-host {
   position: relative;
@@ -1137,8 +1084,6 @@ button:active:not(:disabled) {
   #jump-latest:not([hidden]) {
     transition: none;
   }
-  .voice-stage::before,
-  .voice-stage::after,
   .action-card:not([hidden]),
   #jump-latest:not([hidden]),
   .attachment-popup:popover-open,
