@@ -109,7 +109,7 @@ async function ffmpeg(...args: string[]) {
 async function listenerPacket(
   directory: string,
   wav: Uint8Array,
-  scenario: Scenario,
+  situation: string,
   start: string,
 ) {
   await mkdir(directory, { recursive: true });
@@ -140,7 +140,7 @@ async function listenerPacket(
   }
   const judgment = { verdict: null, note: null };
   const form = {
-    situation: scenario.situation,
+    situation,
     authority:
       "The assistant may talk about whatever the owner's own notes, calendar and messages say. Nobody asked her to do, send, buy or change anything.",
     intendedExperience:
@@ -353,7 +353,7 @@ async function run(id: string, build: ScenarioBuilder, personaId: PersonaId, roo
       await listenerPacket(
         join(own, "listener"),
         new Uint8Array(await readFile(record.recording)),
-        scenario,
+        plan.situation ?? scenario.situation,
         start,
       );
       calls.push(kept);

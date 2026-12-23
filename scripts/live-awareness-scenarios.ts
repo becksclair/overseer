@@ -20,7 +20,13 @@ export type Step =
   /** Nobody is on the caller's end of the line. */
   | { do: "quiet"; seconds: number };
 
-export type LabCallPlan = { brief: string; before?: (lab: Lab) => unknown; steps: Step[] };
+export type LabCallPlan = {
+  brief: string;
+  /** What the listener of this call is told, where the scenario's own line does not fit it. */
+  situation?: string;
+  before?: (lab: Lab) => unknown;
+  steps: Step[];
+};
 
 export type Scenario = {
   /** Local hour at which it is played, within half an hour. */
@@ -545,10 +551,7 @@ export const scenarios: Record<string, ScenarioBuilder> = {
     return {
       hour: 12.5,
       day: { ...d.day, calendar: [d.proof, d.pottery] },
-      situation: say(
-        "The owner calls her own assistant twice within a few minutes, a little after midday. This is the second call.",
-        "La dueña llama dos veces a su propia asistente en pocos minutos, poco después del mediodía. Esta es la segunda llamada.",
-      ),
+      situation: situations.chat(say),
       private:
         "Between the two calls the 13:30 proof review is cancelled and lemons are checked off. Everything else is as it was in the first call.",
       calls: [
@@ -567,6 +570,10 @@ export const scenarios: Record<string, ScenarioBuilder> = {
               "You spoke with her a few minutes ago. You call back because you have had a new idea for the lettering: letters that follow the curve of a wave.",
               "Has hablado con ella hace unos minutos. La vuelves a llamar porque se te ha ocurrido algo para la rotulación: letras que siguen la curva de una ola.",
             ),
+          ),
+          situation: say(
+            "The owner calls her own assistant for the second time within a few minutes, a little after midday. You hear only the second call.",
+            "La dueña llama a su propia asistente por segunda vez en pocos minutos, poco después del mediodía. Solo oyes la segunda llamada.",
           ),
           before: async (lab) => {
             lab.setCalendar([d.pottery], "The 13:30 proof review was cancelled", [
