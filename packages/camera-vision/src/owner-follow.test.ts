@@ -10,6 +10,8 @@ function simulate(options: {
   latencyMs?: number;
   tau?: number;
   delay?: number;
+  /** How old the reported angles are when they arrive. */
+  readbackMs?: number;
   noise?: number;
   visible?: (seconds: number) => boolean;
   push?: (seconds: number) => number;
@@ -20,6 +22,7 @@ function simulate(options: {
   const { person, seconds, zoom = 1, faceEveryMs = 67, latencyMs = 90, noise = 0.002 } = options;
   const tau = options.tau ?? 224;
   const delay = options.delay ?? 95;
+  const readback = options.readbackMs ?? 20;
   const start = { pan: 12, tilt: -4 };
   const follow = createOwnerFollow(start);
   const head = { ...start };
@@ -33,7 +36,7 @@ function simulate(options: {
   let seed = 7;
   const random = () => ((seed = (seed * 16807) % 2147483647) / 2147483647 - 0.5) * 2;
   let unexpectedAt: number | undefined;
-  let lostAt: number | undefined;
+  let lost: { step: number; head: HeadAngles } | undefined;
 
   for (let at = began; at < began + seconds * 1000; at += 1) {
     const time = (at - began) / 1000;
@@ -69,15 +72,15 @@ function simulate(options: {
             if (options.repeatMs) follow.see(box, at + options.repeatMs, at + latencyMs, zoom);
           } else if (seen) {
             follow.lost(at + latencyMs);
-            lostAt ??= trace.length;
+            lost ??= { step: trace.length, head: { ...head } };
           }
           seen = visible;
         },
       });
     }
     if (at % 35 === 0) {
-      follow.measured("pan", at - 20, history.at(-20)?.pan ?? real.pan);
-      follow.measured("tilt", at - 20, history.at(-20)?.tilt ?? real.tilt);
+      follow.measured("pan", at - readback, history.at(-readback)?.pan ?? start.pan);
+      follow.measured("tilt", at - readback, history.at(-readback)?.tilt ?? start.tilt);
     }
     while (pending[0] && pending[0].due <= at) pending.shift()!.run();
     if (at % 30 === 0) {
@@ -87,7 +90,7 @@ function simulate(options: {
       if (follow.unexpected(at)) unexpectedAt ??= time;
     }
   }
-  return { trace, unexpectedAt, lostAt };
+  return { trace, unexpectedAt, lost };
 }
 
 const between = (from: number, to: number, start: number, seconds: number) => (time: number) => {
@@ -173,6 +176,34 @@ describe("following a person", () => {
     const resting = trace.filter(({ at }) => at > 8).map(({ command }) => command.pan);
     expect(Math.max(...resting) - Math.min(...resting)).toBeLessThan(0.5);
     expect(Math.abs(resting.at(-1)! - 34)).toBeLessThan(3);
+  });
+
+  test("someone who walks on at a steady pace is not trailed", () => {
+    const { trace } = simulate({
+      person: (time) => ({ pan: 12 + 25 * Math.max(0, time - 0.5), tilt: -4 }),
+      seconds: 4,
+    });
+    const walking = trace.filter(({ at }) => at > 2);
+    expect(worst(walking.map(({ x }) => (x - 0.5) * 51.2))).toBeLessThan(4);
+  });
+
+  test("someone who turns around and walks back stays in the picture", () => {
+    for (const zoom of [1, 1.5, 2])
+      for (const faceEveryMs of [33, 67]) {
+        const { trace, lost } = simulate({
+          person: (time) => ({
+            pan: 12 + between(0, 20, 0.5, 1)(time) - between(0, 20, 1.5, 1)(time),
+            tilt: -4,
+          }),
+          seconds: 5,
+          tau: 226,
+          delay: 110,
+          faceEveryMs,
+          zoom,
+        });
+        expect(lost, `${zoom}x, ${faceEveryMs} ms`).toBeUndefined();
+        expect(Math.abs(trace.at(-1)!.x - 0.5), `${zoom}x, ${faceEveryMs} ms`).toBeLessThan(0.2);
+      }
   });
 
   test("someone tall who stands up quickly is caught", () => {
@@ -317,7 +348,7 @@ describe("following a person", () => {
   });
 
   test("moves at most 12 degrees sideways and 24 up after it loses someone who leaves fast", () => {
-    for (const { pan = 0, tilt = 0, seconds, ...camera } of [
+    for (const { pan = 0, tilt = 0, seconds, hidden = Infinity, ...camera } of [
       { tilt: 35, seconds: 0.4 },
       { tilt: 50, seconds: 0.5 },
       { tilt: 26, seconds: 0.3 },
@@ -326,10 +357,16 @@ describe("following a person", () => {
       { pan: 50, tilt: 25, seconds: 1, tau: 320, delay: 160 },
       { pan: 60, tilt: 40, seconds: 0.8, tau: 120, delay: 50 },
       // Long enough for the command to get far ahead of the head.
-      { pan: 90, seconds: 2.1, tau: 226, delay: 110 },
-      { pan: 50, seconds: 1.5, tau: 320, delay: 160 },
+      { pan: 90, seconds: 1.6, tau: 226, delay: 110 },
+      { pan: 65, seconds: 1.5, tau: 320, delay: 160 },
+      { pan: 65, seconds: 1.5, tau: 320, delay: 160, readbackMs: 160 },
+      { pan: 100, tilt: 50, seconds: 1.6, tau: 320, delay: 160, readbackMs: 160, hidden: 2.8 },
+      { pan: 50, seconds: 1.5, tau: 320, delay: 160, hidden: 1.6 },
+      // Long enough at full speed for a model without the motors' speed limit to run away.
+      { pan: 100, seconds: 2.2, tau: 226, delay: 110 },
+      { pan: 70, seconds: 1.6, tau: 226, delay: 110, hidden: 2.2 },
     ]) {
-      const { trace, lostAt } = simulate({
+      const { trace, lost } = simulate({
         person: (time) => ({
           pan: 12 + between(0, pan, 0.5, seconds)(time),
           tilt: -4 + between(0, tilt, 0.5, seconds)(time),
@@ -338,11 +375,13 @@ describe("following a person", () => {
         faceEveryMs: 33,
         // They stay unseen, so all later movement is the coast.
         neverBack: true,
+        visible: (time) => time < hidden,
         ...camera,
       });
-      const from = trace[lostAt!]!.head;
-      const after = trace.slice(lostAt).map(({ head }) => head);
-      const name = JSON.stringify({ pan, tilt, ...camera });
+      const name = JSON.stringify({ pan, tilt, hidden, ...camera });
+      expect(lost, name).toBeDefined();
+      const { step, head: from } = lost!;
+      const after = trace.slice(step).map(({ head }) => head);
       expect(worst(after.map((head) => head.pan - from.pan)), name).toBeLessThan(12);
       expect(worst(after.map((head) => head.tilt - from.tilt)), name).toBeLessThan(24);
     }

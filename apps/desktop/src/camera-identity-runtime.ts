@@ -71,6 +71,8 @@ export interface CameraIdentityRuntime {
   decoded(canvas: HTMLCanvasElement, sequence: number, capturedAtMs: number): void;
   /** Checks every frame of a shared camera for this long. */
   lookQuickly(ms: number): void;
+  /** Someone waits for a fresh match, so a followed face is compared at the full pace this long. */
+  compareSoon(ms: number): void;
   step(atMs?: number): Promise<CameraIdentityHintPayload | null>;
 }
 
@@ -127,6 +129,7 @@ export function createCameraIdentityRuntime(
   let sequence = 0;
   let lastDecoded = -Infinity;
   let quickUntil = -Infinity;
+  let soonUntil = -Infinity;
   let sessionStarted = 0;
   let sessionId: string | undefined;
 
@@ -197,7 +200,7 @@ export function createCameraIdentityRuntime(
       if (!located) return null;
       if (!profile || !embedder) return local.verified(frame, undefined);
       if (!local.readyForTracking(frame)) return null;
-      if (inFlight || !local.needsVerification(frame)) return local.track(frame);
+      if (inFlight || !local.needsVerification(frame, now() < soonUntil)) return local.track(frame);
       const rgba = capture.readRgba();
       if (!rgba) return local.verified(frame, undefined);
       local.beginVerification(frame);
@@ -346,6 +349,9 @@ export function createCameraIdentityRuntime(
     },
     lookQuickly(ms) {
       quickUntil = now() + ms;
+    },
+    compareSoon(ms) {
+      soonUntil = now() + ms;
     },
     step(atMs) {
       return evaluateOnce(atMs);

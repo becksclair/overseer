@@ -1,3 +1,4 @@
+import { firstLook, type HeadMotion, nextLook, onward } from "./head-motion.ts";
 import type { OwnerFaceBox } from "./owner-identity.ts";
 
 /** Degrees the motors report and take. A positive pan moves the scene right, a positive tilt moves it down. */
@@ -23,16 +24,19 @@ const SWAY_MS = 1500;
 const SETTLED = 1;
 /** Someone who moves slowly is followed without stops until they are this close to standing still. */
 const STILL = 2.5;
-const MAX_SPEED = 60;
+/** The fastest the motors turn, in degrees a second. Commands may run ahead of them. */
+const MOTOR_SPEED = 60;
+const MAX_SPEED = 100;
 /** A small, slow correction eases in. Someone who leaves fast gets the full response. */
 const CALM = { gain: 3, acceleration: 120 };
 const URGENT_ACCELERATION = 800;
 /**
  * Someone who stands up fast leaves the picture. The head finishes that move, at most this far.
  * It has to stay within 12 degrees sideways and 24 up or down, also when the motors are slower than
- * the model. Each direction has its own limit, so that a step aside does not use up the way up.
+ * the model and their angles arrive late. Each direction has its own limit, so that a step aside
+ * does not use up the way up.
  */
-const COAST_DEGREES = { pan: 10, tilt: 21 };
+const COAST_DEGREES = { pan: 8, tilt: 19.5 };
 const COAST_MS = 900;
 const COAST_MIN_SPEED = 10;
 /** Movement blurs a face before it reaches the edge. It counts as leaving if it gets there this soon. */
@@ -93,7 +97,7 @@ function createAxis(name: AxisName, start: number) {
   let modelAt: number | undefined;
   let modelled = start;
   let measured: { at: number; angle: number } | undefined;
-  let face: { at: number; angle: number; speed: number; middle: number; home: number } | undefined;
+  let face: (HeadMotion & { middle: number; home: number }) | undefined;
   /** A face that flickers keeps its speed. Without it the head would not finish their move. */
   let inSight = false;
   let coast: { until: number; angle: number } | undefined;
@@ -114,7 +118,7 @@ function createAxis(name: AxisName, start: number) {
     while (modelAt + 5 <= now) {
       modelAt += 5;
       const due = commands.findLast(({ at }) => at <= modelAt! - delayMs)!.angle;
-      modelled += ((due - modelled) * 5) / tauMs;
+      modelled += 5 * within((due - modelled) / tauMs, MOTOR_SPEED / 1000);
       path.push({ at: modelAt, angle: modelled });
     }
     path.splice(0, path.length - 200);
@@ -144,17 +148,15 @@ function createAxis(name: AxisName, start: number) {
       const angle = headAt(at, now) + offset;
       const elapsed = face ? at - face.at : Infinity;
       if (elapsed < SAME_PICTURE_MS) return;
-      if (!face || elapsed > 300) face = { at, angle, speed: 0, middle: angle, home: angle };
+      if (!face || elapsed > 300) face = { ...firstLook(at, angle), middle: angle, home: angle };
       else {
-        const expected = face.angle + (face.speed * elapsed) / 1000;
-        const error = angle - expected;
-        const place = expected + 0.55 * error;
-        const speed = clamp(face.speed + (0.25 * error * 1000) / elapsed, -60, 60);
+        const next = nextLook(face, at, angle);
+        const { angle: place, speed } = next;
         const share = elapsed / SWAY_MS;
         const home = face.home + (place - face.home) * share;
         const quick = quickness(speed * zoom, (place - home) * zoom);
         const middle = face.middle + (place - face.middle) * Math.max(quick, share);
-        face = { at, angle: place, speed, middle, home };
+        face = { ...next, middle, home };
         if (dip && speed * zoom < -5) dippedAt = at;
       }
     },
@@ -172,7 +174,6 @@ function createAxis(name: AxisName, start: number) {
         if (leaving) target = face.angle + face.speed * 0.45;
       }
       inSight = false;
-      moving = false;
       return { head: headAt(now, now), end: target };
     },
     /** The motors are behind the command, so one that is already too far ahead comes back at once. */
@@ -186,10 +187,11 @@ function createAxis(name: AxisName, start: number) {
       let wanted = 0;
       let urgency = 1;
       if (face && inSight && now - face.at < FACE_TTL_MS) {
-        const lead = (now - face.at + Math.min(200, delayMs + tauMs / 2)) / 1000;
+        const lead = now - face.at + delayMs + tauMs;
         const travelled = Math.abs(face.angle - face.home) * zoom;
         const quick = quickness(face.speed * zoom, travelled);
-        let ahead = face.angle + face.speed * lead * Math.max(quick, 0.5);
+        const next = onward(face, lead);
+        let ahead = face.angle + next.travel * Math.max(quick, 0.5);
         const dipping = now - dippedAt < DIP_MS && ahead < command;
         if (dipping) ahead = Math.min(command, ahead + dip / zoom);
         const distance = Math.abs(ahead - command) * zoom;
@@ -202,9 +204,12 @@ function createAxis(name: AxisName, start: number) {
         const settled = Math.abs(error) * zoom < SETTLED && travelled < STILL;
         if (moving && settled && quick === 0) moving = false;
         const gain = CALM.gain + urgency * (urgent - CALM.gain);
-        if (moving) wanted = clamp(error * gain, -MAX_SPEED, MAX_SPEED);
+        // Someone who keeps going is matched in speed, or the head would always trail them.
+        const pace = dipping ? 0 : urgency * quick * next.speed;
+        if (moving) wanted = clamp(error * gain + pace, -MAX_SPEED, MAX_SPEED);
       } else if (coast) {
-        if (now < coast.until) wanted = clamp((coast.angle - command) * 7, -MAX_SPEED, MAX_SPEED);
+        if (now < coast.until)
+          wanted = clamp((coast.angle - command) * 7, -MOTOR_SPEED, MOTOR_SPEED);
         else coast = undefined;
       }
       const change =

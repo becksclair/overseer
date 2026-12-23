@@ -22,6 +22,11 @@ const STALL_MS = 1_000;
 const NO_FACE_MS = 10_000;
 /** and this long while its face is turned too far to compare. */
 const NO_MATCH_MS = 60_000;
+/**
+ * Nobody can take the place of a head that is followed from picture to picture, so its face is
+ * compared less often. After anything unusual the normal interval is back.
+ */
+const FOLLOWED_INTERVAL_MS = 2_000;
 /** Comparisons of a followed head that fail in a row, about half a second apart. */
 const FAILED_CHECKS = 5;
 /** One that was out of sight is compared this much more often. The first looks often show half a face. */
@@ -178,6 +183,8 @@ export function createOwnerTracker(ports: TrackPorts) {
           faceAtMs: number;
           /** Comparisons that failed since the last match. */
           failed: number;
+          /** When it or its face was last back in sight, jumped or changed size at once. */
+          brokenAtMs: number;
           /** When somebody was seen there again. Until a comparison matches, that can be anyone. */
           returnedAtMs?: number;
         };
@@ -326,16 +333,19 @@ export function createOwnerTracker(ports: TrackPorts) {
     // After a break, however short, it has to be about where and as big as the owner was.
     const unbroken = !!frame.head && seenAtMs === previous.capturedAtMs;
     const before = last?.box ?? previous.boxes[0]!;
-    const returned =
-      seen &&
-      (now - seenAtMs > OWNER_FRAME_TTL_MS ||
-        (!unbroken && boundingBoxIou(before, frame.head ?? face!) < threshold));
+    const near = seen && boundingBoxIou(before, frame.head ?? face!) >= threshold;
+    const returned = seen && (now - seenAtMs > OWNER_FRAME_TTL_MS || (!unbroken && !near));
+    // The size of `head` is smoothed. Two faces in a row show a sudden change as it is, and one
+    // that is back after a picture without it can be anyone's.
+    const [old, ...others] = previous.boxes;
+    const alike = !face || (!!old && !others.length && boundingBoxIou(old, face) >= threshold);
     const returnedAtMs = last?.returnedAtMs ?? (returned ? now : undefined);
     const head = {
       box: frame.head ?? face ?? box,
       seenAtMs: seen && returnedAtMs === undefined ? now : seenAtMs,
       faceAtMs: face ? now : (last?.faceAtMs ?? now),
       failed: last && last.returnedAtMs === returnedAtMs ? last.failed : 0,
+      brokenAtMs: unbroken && near && alike ? (last?.brokenAtMs ?? -Infinity) : now,
       ...(returnedAtMs === undefined ? {} : { returnedAtMs }),
     };
     if (
@@ -458,13 +468,19 @@ export function createOwnerTracker(ports: TrackPorts) {
         indices: frame.boxes.map((_, i) => (overlaps(frame.boxes, i) ? -1 : i)),
       };
     },
-    needsVerification(frame: OwnerFrame) {
+    /** `soon`: somebody waits for a fresh match. */
+    needsVerification(frame: OwnerFrame, soon = false) {
       if (target) {
-        if (target.head?.returnedAtMs !== undefined)
+        const { head } = target;
+        if (head?.returnedAtMs !== undefined)
           return !attempt || frame.capturedAtMs - attempt.atMs >= interval / RETURNED_PACE;
         const lead = Math.min(GROUP_GAP_MS, interval / 3);
-        if (target.head && attempt) return frame.capturedAtMs - attempt.atMs >= interval - lead;
-        return frame.capturedAtMs - target.verifiedAtMs >= interval - lead;
+        if (head && attempt) return frame.capturedAtMs - attempt.atMs >= interval - lead;
+        const calm = head && !soon && head.brokenAtMs <= target.verifiedAtMs;
+        return (
+          frame.capturedAtMs - target.verifiedAtMs >=
+          (calm ? FOLLOWED_INTERVAL_MS : interval) - lead
+        );
       }
       return !attempt || frame.capturedAtMs - attempt.atMs >= interval;
     },
@@ -504,8 +520,9 @@ export function createOwnerTracker(ports: TrackPorts) {
       }
       if (index !== undefined && target?.head) {
         attempt = undefined;
-        // A comparison from before the head went out of sight is too old to get here.
-        const { returnedAtMs: _, ...head } = target.head;
+        const { returnedAtMs, ...head } = target.head;
+        // That picture was from before somebody came back.
+        if (returnedAtMs !== undefined && source.capturedAtMs < returnedAtMs) return null;
         const inSight = frame.head || target.index !== undefined;
         const seenAtMs = Math.max(head.seenAtMs, (inSight ? frame : source).capturedAtMs);
         target.head = { ...head, failed: 0, seenAtMs };
