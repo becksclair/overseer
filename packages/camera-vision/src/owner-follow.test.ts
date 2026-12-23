@@ -312,6 +312,32 @@ describe("following a person", () => {
     }
   });
 
+  test("someone who leans down, waits a moment and stands up is found again", () => {
+    for (const [down, lean, hold, up, rise] of [
+      [15, 0.3, 0.2, 35, 0.5],
+      [15, 0.5, 0.2, 35, 0.3],
+      [15, 0.5, 0.6, 35, 0.5],
+      [25, 0.5, 0.6, 35, 0.3],
+      [25, 0.8, 0.2, 35, 0.3],
+    ] as const) {
+      const start = 0.6 + lean + hold;
+      const { trace } = simulate({
+        person: (time) => ({
+          pan: 12,
+          tilt: -4 - between(0, down, 0.6, lean)(time) + between(0, up, start, rise)(time),
+        }),
+        seconds: 5,
+        tau: 222,
+        delay: 80,
+        latencyMs: 75,
+        readbackMs: 50,
+        faceEveryMs: 33,
+      });
+      const name = JSON.stringify({ down, lean, hold, up, rise });
+      expect(Math.abs(trace.at(-1)!.y - 0.42), name).toBeLessThan(0.2);
+    }
+  });
+
   test("someone who sits down stays in the picture and ends up near the middle", () => {
     for (const seconds of [0.7, 1, 1.5]) {
       const { trace } = simulate({
@@ -322,6 +348,15 @@ describe("following a person", () => {
       expect(Math.max(...trace.map(({ y }) => y)), `${seconds}`).toBeLessThan(0.95);
       expect(Math.abs(trace.at(-1)!.y - 0.42), `${seconds}`).toBeLessThan(0.13);
     }
+  });
+
+  test("someone who sits down in a zoomed picture is not lost for good", () => {
+    const { trace } = simulate({
+      person: (time) => ({ pan: 12, tilt: -4 + between(0, -30, 0.5, 1)(time) }),
+      seconds: 6,
+      zoom: 2,
+    });
+    expect(Math.abs(trace.at(-1)!.y - 0.42)).toBeLessThan(0.13);
   });
 
   test("someone who jumps up out of the picture is caught, within a bound", () => {

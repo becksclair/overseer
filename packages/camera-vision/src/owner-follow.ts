@@ -47,6 +47,11 @@ const UNEXPECTED_DEGREES = 5;
 
 /** How long after the last fast way down the dip below still applies. */
 const DIP_MS = 500;
+/**
+ * People who go down fast often come up again at once. The look-ahead goes at most this many real
+ * degrees below them, or the way back up would be longer than the head may go after it loses them.
+ */
+const DOWN_AHEAD = 9;
 
 /**
  * Measured on a PIXY: the delay and time constant of the motors, the picture's width or height in
@@ -191,8 +196,10 @@ function createAxis(name: AxisName, start: number) {
         const travelled = Math.abs(face.angle - face.home) * zoom;
         const quick = quickness(face.speed * zoom, travelled);
         const next = onward(face, lead);
-        let ahead = face.angle + next.travel * Math.max(quick, 0.5);
-        const dipping = now - dippedAt < DIP_MS && ahead < command;
+        const travel = next.travel * Math.max(quick, 0.5);
+        const down = now - dippedAt < DIP_MS;
+        let ahead = face.angle + (down ? Math.max(travel, -DOWN_AHEAD) : travel);
+        const dipping = down && ahead < command;
         if (dipping) ahead = Math.min(command, ahead + dip / zoom);
         const distance = Math.abs(ahead - command) * zoom;
         const zone = DEAD_ZONE + quick * (QUICK_DEAD_ZONE - DEAD_ZONE);
