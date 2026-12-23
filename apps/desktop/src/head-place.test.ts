@@ -136,7 +136,7 @@ test("someone who left at the bottom is found again wherever their face comes ba
   const see = (y: number | null, faces: number[] = []) =>
     place.see(
       y === null ? null : up(y),
-      faces.map((at) => ({ faceBox: up(at), sideOn: false })),
+      faces.map((face) => ({ faceBox: up(face), sideOn: false })),
       67 * ++i,
     );
   for (const y of [0.55, 0.55, 0.6, 0.7, 0.88]) see(y, [y]);
