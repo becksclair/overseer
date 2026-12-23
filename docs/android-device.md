@@ -38,6 +38,8 @@ Android allows only one UI automation session at a time. If another tool holds i
 
 ## Verify an Overseer release
 
+This updates a real phone. For the standard check on an emulator, see [Verify the installed release](vesper-updates.md#verify-the-installed-release).
+
 With the phone unlocked and idle, supply the version from the [stable Android feed](vesper-updates.md). For example, to verify 14.5.0 on the named Redmi, run
 
 ```sh

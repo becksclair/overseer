@@ -245,7 +245,7 @@ async function digestOnReleaseHost(sshHost: string, url: string): Promise<Served
   return { sha256: match[1]!, size: Number(match[2]) };
 }
 
-async function sha256(stream: ReadableStream<Uint8Array>) {
+export async function sha256(stream: ReadableStream<Uint8Array>) {
   const hash = createHash("sha256");
   for await (const chunk of stream) hash.update(chunk);
   return hash.digest("hex");
@@ -756,6 +756,7 @@ async function publish(tag: string) {
     throw error;
   }
   await triggerIpadUpdateAfterPublish(tag, baseUrl);
+  console.log(`Installed apps are not verified yet. Next: bun run release:verify ${tag}`);
 }
 
 if (import.meta.main) {

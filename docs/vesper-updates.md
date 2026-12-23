@@ -85,6 +85,26 @@ bun run release:publish vX.Y.Z
 
 The command builds macOS and Android locally (and Linux x64 on `OVERSEER_LINUX_BUILD_SSH_HOST` when configured). Before any upload it extracts each desktop archive and starts its bundled `overseerd` twice, each time with a fresh temporary home. Both runs must start and resume a session with T3 offline and exit cleanly. The second selects the Brain and uses loopback Codex and Hindsight fixtures. The helper must return one labeled memory result to the model and cancel the task before any reply needs judging. It also checks the signed APK's package and version. It uploads into a temporary directory, checks all file digests, registers the immutable release and verifies what clients will receive through the tailnet HTTPS endpoint. The release host downloads and hashes the large archives from its own HTTPS address, because sending them back to the Mac takes minutes. The Mac checks the feeds, the signatures and each archive’s availability and size. Once those checks pass, it switches `stable` atomically. A failed transfer leaves the previous stable release available. Resume the same tag and source only after repeating step 3. A registered release with matching source is reused. For changed source, start again at **Choose the version**.
 
+## Verify the installed release
+
+Do this for every release, once `stable` is live and the Mac app has updated itself. Publishing never waits for it.
+
+```sh
+~/Android/Sdk/emulator/emulator @Pixel_9a_Overseer_390 -read-only -no-snapshot -no-window &
+bun run release:verify vX.Y.Z --serial emulator-5554 --mac <ssh-alias>
+adb -s emulator-5554 emu kill
+```
+
+The tag must be the current stable release. Run the second command from any checkout on the host that has the emulator, with `OVERSEER_UPDATES_ORIGIN` configured there as above. Leave out `--mac` when that host is the Mac itself. Each check reports `PASSED`, `FAILED` or `SKIPPED` with the reason.
+
+- **Mac microphone grant** — The installed app has the released version, signing identity and main executable, its signature is valid, and macOS still grants it the microphone. This only reads. It never prompts, records, or restarts the app.
+- **Android release install** — The emulator has room for the APK, which is checked first. Android then holds the published bytes, and the app reaches its first screen.
+- **Android calendar consent** — Sharing starts off, Android asks only after opting in, denial keeps it off, a retry grants `READ_CALENDAR` and nothing else, the choice survives a relaunch, and opting out leaves Android's permission alone. The signed app cannot be enrolled without a server, so this uses a debug build of the released commit with a made-up offline enrollment.
+
+The exit status is 0 only when all three passed. It is 1 if any failed and 2 if none failed but any was skipped. A skipped check is unverified: say so in the release report, or fix the reason and run the command again.
+
+The command accepts only an `emulator-NNNN` serial, so it can never reach a phone. The emulator must run with `-read-only`, which discards everything the checks install and leaves the AVD as it was. Its changes go to the temporary directory, so keep several gigabytes free there. If `mise` cannot install the pinned Java on the host, set `MISE_JAVA_VERSION` to an installed Java 21.
+
 ## First installation and verification
 
 Install `dist/releases/vX.Y.Z/mac/Overseer.app` and the signed APK in `dist/releases/vX.Y.Z/channel/` once to bootstrap the release clients. On Linux, run `bun run release:linux --publishable --install` (or download `Overseer-X.Y.Z-linux-x64.tar.gz` from `stable/linux-x64.json`, extract `Overseer/` into `~/.local/opt/overseer`, symlink `~/.local/bin/overseer`, and install `com.heliasar.overseer.desktop`). If the artifacts are absent locally, download the Mac ZIP from `releases[0].updateTo.url` in `stable/mac-arm64.json`, the Linux tarball from `url` in `stable/linux-x64.json`, and the APK from `url` in `stable/android.json`. Extract the desktop archive before installing it.
