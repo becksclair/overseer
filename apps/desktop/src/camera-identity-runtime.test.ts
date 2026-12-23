@@ -36,6 +36,11 @@ const flushMicrotasks = async () => {
   await Promise.resolve();
 };
 
+const detectorOf = (options: Parameters<typeof createFaceDetector>[0]) => ({
+  ...createFaceDetector(options),
+  follow: () => {},
+});
+
 describe("createCameraIdentityRuntime", () => {
   test("keeps empty frames idle, matches a solo owner and clears on loss", async () => {
     let facesToReturn: FaceLandmark[][] = [];
@@ -45,7 +50,6 @@ describe("createCameraIdentityRuntime", () => {
 
     const runtime = createCameraIdentityRuntime({
       loadModels: async () => ({
-        landmarkerBytes: new Uint8Array([1, 2, 3]),
         embedderBytes: new Uint8Array([4, 5, 6]),
       }),
       loadOwnerProfile: async () => OWNER_PROFILE,
@@ -54,7 +58,7 @@ describe("createCameraIdentityRuntime", () => {
         return { accepted: true };
       },
       createDetector: async () =>
-        createFaceDetector({
+        detectorOf({
           backend: {
             detectForVideo: () => ({ faceLandmarks: facesToReturn }),
           },
@@ -111,7 +115,6 @@ describe("createCameraIdentityRuntime", () => {
 
     const runtime = createCameraIdentityRuntime({
       loadModels: async () => ({
-        landmarkerBytes: new Uint8Array([1, 2, 3]),
         embedderBytes: new Uint8Array([4, 5, 6]),
       }),
       loadOwnerProfile: async () => OWNER_PROFILE,
@@ -120,7 +123,7 @@ describe("createCameraIdentityRuntime", () => {
         return { accepted: true };
       },
       createDetector: async () =>
-        createFaceDetector({
+        detectorOf({
           backend: {
             detectForVideo: () => ({ faceLandmarks: facesToReturn }),
           },
@@ -189,7 +192,6 @@ describe("createCameraIdentityRuntime", () => {
 
     const runtime = createCameraIdentityRuntime({
       loadModels: async () => ({
-        landmarkerBytes: new Uint8Array([1, 2, 3]),
         embedderBytes: new Uint8Array([4, 5, 6]),
       }),
       loadOwnerProfile: async () => null,
@@ -198,7 +200,7 @@ describe("createCameraIdentityRuntime", () => {
         return { accepted: true };
       },
       createDetector: async () =>
-        createFaceDetector({
+        detectorOf({
           backend: {
             detectForVideo: () => ({
               faceLandmarks: [makeFaceLandmarks(0.25), makeFaceLandmarks(0.75)],
@@ -241,7 +243,7 @@ describe("createCameraIdentityRuntime", () => {
     const deferredSends: Array<() => void> = [];
 
     const runtime = createCameraIdentityRuntime({
-      loadModels: async () => ({ landmarkerBytes: new Uint8Array([1, 2, 3]) }),
+      loadModels: async () => ({}),
       loadOwnerProfile: async () => null,
       sendIdentityHint: async (input) => {
         sent.push(input);
@@ -253,7 +255,7 @@ describe("createCameraIdentityRuntime", () => {
         return { accepted: true };
       },
       createDetector: async () =>
-        createFaceDetector({
+        detectorOf({
           backend: {
             detectForVideo: () => ({
               faceLandmarks: Array.from({ length: faceCount }, (_, i) =>
@@ -373,7 +375,6 @@ test("a slow three-face verification leaves localization and the same verified t
     now: () => now,
     showTrack: (o) => shown.push(o.state),
     loadModels: async () => ({
-      landmarkerBytes: new Uint8Array([1]),
       embedderBytes: new Uint8Array([2]),
     }),
     loadOwnerProfile: async () => OWNER_PROFILE,
@@ -382,7 +383,7 @@ test("a slow three-face verification leaves localization and the same verified t
       return { accepted: true };
     },
     createDetector: async () =>
-      createFaceDetector({ backend: { detectForVideo: () => ({ faceLandmarks: faces }) } }),
+      detectorOf({ backend: { detectForVideo: () => ({ faceLandmarks: faces }) } }),
     createEmbedder: async () => ({
       embed: async () => {
         const i = call++;
@@ -424,7 +425,6 @@ test("a delayed detector cannot reuse pixels, resurrect a stopped run or unblock
   const runtime = createCameraIdentityRuntime({
     now: () => now,
     loadModels: async () => ({
-      landmarkerBytes: new Uint8Array([1]),
       embedderBytes: new Uint8Array([2]),
     }),
     loadOwnerProfile: async () => OWNER_PROFILE,
@@ -442,6 +442,7 @@ test("a delayed detector cannot reuse pixels, resurrect a stopped run or unblock
           await jobs[index]!.promise;
           return detector.detect(input);
         },
+        follow: () => {},
         close: () => detector.close(),
       };
     },

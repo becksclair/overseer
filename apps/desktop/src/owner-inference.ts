@@ -1,12 +1,9 @@
 /** A local session owns at most one sample at a time. Never queue camera frames. */
 export function createInferenceWorker<Result>(
-  name: "owner-face-worker" | "owner-detection-worker",
+  name: "owner-face-worker" | "owner-detection-worker" | "head-following-worker",
   model: object,
 ) {
-  // MediaPipe loads its local WASM factory with importScripts in a classic worker.
-  const worker = new Worker(`./dist/${name}.js`, {
-    type: name === "owner-detection-worker" ? "classic" : "module",
-  });
+  const worker = new Worker(`./dist/${name}.js`, { type: "module" });
   return bindInferenceWorker<Result>(worker, model);
 }
 

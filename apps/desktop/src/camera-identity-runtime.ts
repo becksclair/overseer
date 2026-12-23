@@ -24,7 +24,6 @@ const DEFAULT_MIN_HINT_INTERVAL_MS = 2_000;
 const RGBA_CAPTURE_WIDTH = 640;
 
 export interface IdentityModelAssets {
-  landmarkerBytes?: Uint8Array;
   embedderBytes?: Uint8Array;
   embedderModelName?: string;
 }
@@ -54,7 +53,7 @@ export interface CameraIdentityRuntimePorts {
     cameraId: string;
     hint: CameraIdentityHintPayload;
   }): Promise<{ accepted: boolean }>;
-  createDetector?(landmarkerBytes: Uint8Array): Promise<OwnerDetector>;
+  createDetector?(): Promise<OwnerDetector>;
   createEmbedder?(
     assets: IdentityModelAssets,
   ): Promise<FaceEmbedder & { close?(): Promise<void> | void }>;
@@ -176,14 +175,11 @@ export function createCameraIdentityRuntime(
     if (!capture) return null;
     const atMs = overrideAtMs ?? Math.max(0, sampled - sessionStarted);
     try {
-      const detection = detector.detect({
-        source: capture.source,
-        width: capture.width,
-        height: capture.height,
-        atMs,
-      });
+      const { source, width, height } = capture;
+      const picture = { source, width, height, atMs };
+      const detection = detector.detect(picture);
       detecting = true;
-      const { faces } = detection instanceof Promise ? await detection : detection;
+      const { faces, head } = detection instanceof Promise ? await detection : detection;
       if (token !== runToken) return null;
       detecting = false;
       if (revision !== sourceRevision) return null;
@@ -193,8 +189,12 @@ export function createCameraIdentityRuntime(
         capturedAtMs,
         atMs,
         boxes: faces.length >= DETECTOR_LIMIT ? [] : faces.map((f) => f.faceBox),
+        ...(head === undefined ? {} : { head }),
       };
-      if (!local.locate(frame)) return null;
+      const located = local.locate(frame);
+      const next = local.headToFollow(frame);
+      if (next !== undefined) detector.follow(picture, next);
+      if (!located) return null;
       if (!profile || !embedder) return local.verified(frame, undefined);
       if (!local.readyForTracking(frame)) return null;
       if (inFlight || !local.needsVerification(frame)) return local.track(frame);
@@ -204,7 +204,6 @@ export function createCameraIdentityRuntime(
       void local.track(frame);
       verifying = true;
       inFlight = true;
-      const { width, height } = capture;
       const normalize = embedder.normalize ?? "raw";
       const result = await matchAlignedFaceCropsToOwner({
         atMs,
@@ -229,7 +228,9 @@ export function createCameraIdentityRuntime(
         },
       });
       if (token !== runToken) return null;
-      return local.verified(frame, result.ownerFaceIndex);
+      const [solo, ...others] = faces;
+      const sideOn = !others.length && !!solo && "sideOn" in solo && solo.sideOn;
+      return local.verified(frame, result.ownerFaceIndex, sideOn);
     } catch {
       if (token === runToken && !verifying) detecting = false;
       local.invalidate();
@@ -266,11 +267,9 @@ export function createCameraIdentityRuntime(
             ports.loadOwnerProfile(),
           ]);
           if (token !== runToken || !running) return;
-          if (!models.landmarkerBytes || models.landmarkerBytes.byteLength === 0) return;
-
           const createdDetector = ports.createDetector
-            ? await ports.createDetector(models.landmarkerBytes)
-            : createOwnerDetector(models.landmarkerBytes);
+            ? await ports.createDetector()
+            : createOwnerDetector();
           if (token !== runToken || !running) {
             createdDetector.close();
             return;

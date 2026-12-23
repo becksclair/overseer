@@ -385,11 +385,13 @@ describe("following on a shared camera", () => {
     host.followSighting({ cameraId: ID, sighting });
     begin();
     host.followSighting({ cameraId: ID, sighting: { ...sighting, name: "x" } });
+    const leaving = { ...sighting, box: { ...sighting.box, xMax: 1.2 } };
+    host.followSighting({ cameraId: ID, sighting: leaving });
     host.followSighting({ cameraId: ID, sighting: null });
     for (const bad of [
       { cameraId: OTHER_ID, sighting },
       { cameraId: ID },
-      { cameraId: ID, sighting: { ...sighting, box: { ...sighting.box, xMax: 1.2 } } },
+      { cameraId: ID, sighting: { ...sighting, box: { ...sighting.box, xMax: 2.2 } } },
       { cameraId: ID, sighting: { ...sighting, box: { ...sighting.box, yMin: Number.NaN } } },
       { cameraId: ID, sighting: { ...sighting, capturedAtMs: "10" } },
       null,
@@ -400,6 +402,7 @@ describe("following on a shared camera", () => {
     expect(calls).toEqual([
       ["open", ID, "call"],
       ["see", ID, sighting],
+      ["see", ID, leaving],
       ["see", ID, null],
     ]);
   });

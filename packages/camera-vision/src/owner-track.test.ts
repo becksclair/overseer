@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import {
   createOwnerTracker,
   type OwnerFrame,
@@ -20,7 +20,7 @@ function fixture(send?: (hint: OwnerEvidence) => Promise<boolean>) {
       return send ? send(hint) : true;
     },
   });
-  function frame(boxes: OwnerFrame["boxes"], age = 0, generation = 1) {
+  function frame(boxes: OwnerFrame["boxes"], age = 0, generation = 1, head?: OwnerFrame["head"]) {
     time += 60;
     const sample = {
       sequence: ++sequence,
@@ -28,6 +28,7 @@ function fixture(send?: (hint: OwnerEvidence) => Promise<boolean>) {
       atMs: time,
       capturedAtMs: time - age,
       boxes,
+      ...(head === undefined ? {} : { head }),
     };
     tracker.locate(sample);
     return sample;
@@ -415,4 +416,163 @@ test("an expired renewal gets one immediate fresh attempt without retrying stale
   expect(shown.at(-1)?.box).toBeUndefined();
   expect(tracker.needsVerification(next())).toBeFalse();
   tracker.stop();
+});
+
+const solo = (x: number, w = 0.16) => [box(x, w)];
+type Run = ReturnType<typeof fixture>;
+
+/** Verifies the owner and starts to follow their head. */
+async function followed(x: number) {
+  const run = fixture();
+  const first = run.frame(solo(x));
+  run.tracker.beginVerification(first);
+  await run.tracker.verified(first, 0);
+  const next = run.frame(solo(x));
+  expect(run.tracker.headToFollow(next)).toBe(next.boxes[0]!);
+  await run.tracker.track(next);
+  return run;
+}
+
+/** The next picture, handled the way the runtime does. `match` is what a due comparison says. */
+async function look(
+  { tracker, frame }: Run,
+  head: number | null,
+  {
+    face = head,
+    match = true,
+    sideOn = false,
+  }: { face?: number | null; match?: boolean; sideOn?: boolean } = {},
+) {
+  const f = frame(face === null ? [] : solo(face), 0, 1, head === null ? null : box(head));
+  if (face === null) return f;
+  if (!tracker.needsVerification(f)) await tracker.track(f);
+  else {
+    tracker.beginVerification(f);
+    await tracker.verified(f, match ? 0 : undefined, sideOn);
+  }
+  return f;
+}
+
+const lost = ({ posts }: Run) => posts.some(({ kind }) => kind === "lost");
+
+describe("a followed head", () => {
+  test("keeps the mark through fast moves and with the back turned", async () => {
+    const run = await followed(0.2);
+    const { trackId } = run.shown.at(-1)!;
+    for (let i = 1; i <= 5; i++) await look(run, 0.2 + i * 0.12);
+    for (let i = 1; i <= 80; i++) await look(run, 0.8 - i * 0.005, { face: null });
+    expect(run.shown.at(-1)).toMatchObject({ state: "tracking", trackId, box: box(0.4) });
+    await look(run, 0.4);
+    expect(run.shown.at(-1)).toMatchObject({ state: "verified", trackId });
+    expect(lost(run)).toBeFalse();
+    run.tracker.stop();
+  });
+
+  test("is given up after ten seconds without a face", async () => {
+    const run = await followed(0.5);
+    for (let i = 0; i < 160; i++) await look(run, 0.5, { face: null });
+    expect(run.shown.at(-1)!.box).toBeDefined();
+    for (let i = 0; i < 8; i++) await look(run, 0.5, { face: null });
+    expect(run.shown.at(-1)).toMatchObject({ state: "lost", loss: { reason: "noDetection" } });
+    expect(run.posts.at(-1)?.kind).toBe("lost");
+    run.tracker.stop();
+  });
+
+  test("the mark waits three seconds where the head went out of sight", async () => {
+    const run = await followed(0.5);
+    for (let i = 0; i < 50; i++) await look(run, null);
+    expect(run.shown.at(-1)).toMatchObject({ state: "missing", box: box(0.5) });
+    await look(run, null);
+    expect(run.shown.at(-1)!.box).toBeUndefined();
+    run.tracker.stop();
+  });
+
+  test("a face that comes back to the same place is followed again, but has to match", async () => {
+    for (const match of [true, false]) {
+      const run = await followed(0.5);
+      for (let i = 0; i < 10; i++) await look(run, null);
+      const back = await look(run, null, { face: 0.52, match });
+      if (match) expect(run.tracker.headToFollow(back)).toEqual(box(0.52));
+      expect(run.shown.at(-1)!.state).toBe(match ? "verified" : "unsure");
+      for (let i = 0; i < 10; i++) await look(run, null, { face: 0.52, match });
+      expect(run.shown.at(-1)!.box !== undefined).toBe(match);
+      run.tracker.stop();
+    }
+  });
+
+  test("hair that looks like two faces does not end it", async () => {
+    const run = await followed(0.5);
+    const { trackId } = run.shown.at(-1)!;
+    run.frame([box(0.47, 0.08), box(0.56, 0.08)], 0, 1, box(0.5));
+    expect(run.shown.at(-1)).toMatchObject({ state: "tracking", trackId, box: box(0.5) });
+    run.tracker.stop();
+  });
+
+  test("another face, alone or beside the owner, ends it", async () => {
+    for (const boxes of [solo(0.85), [box(0.5), box(0.85)]]) {
+      const run = await followed(0.5);
+      const f = run.frame(boxes, 0, 1, box(0.5));
+      expect(run.shown.at(-1)!.box).toBeUndefined();
+      expect(run.tracker.headToFollow(f)).toBeNull();
+      run.tracker.stop();
+    }
+  });
+
+  test("a face that keeps failing the comparison is doubted, then dropped", async () => {
+    const run = await followed(0.5);
+    const states = new Set<string>();
+    let pictures = 0;
+    for (; run.shown.at(-1)!.box && pictures < 100; pictures++) {
+      await look(run, 0.5, { match: false });
+      states.add(run.shown.at(-1)!.state);
+    }
+    expect([...states]).toEqual(["tracking", "unsure", "ambiguous"]);
+    expect(pictures * 60).toBeWithin(1_500, 3_500);
+    run.tracker.stop();
+  });
+
+  test("moving does not make the comparisons of a doubted face come faster", async () => {
+    const run = await followed(0.2);
+    let checks = 0;
+    for (let i = 0; i < 25; i++) {
+      const f = run.frame(solo(0.2 + i * 0.02), 0, 1, box(0.2 + i * 0.02));
+      if (!run.tracker.needsVerification(f)) continue;
+      checks++;
+      run.tracker.beginVerification(f);
+      await run.tracker.verified(f, undefined);
+    }
+    expect(checks).toBeLessThanOrEqual(4);
+    run.tracker.stop();
+  });
+
+  test("a turned face keeps the mark for a minute, without new claims about who it is", async () => {
+    const run = await followed(0.5);
+    const claims = run.posts.length;
+    for (let i = 0; i < 990; i++) await look(run, 0.5, { match: false, sideOn: true });
+    expect(run.shown.at(-1)).toMatchObject({ state: "tracking" });
+    for (let i = 0; i < 12; i++) await look(run, 0.5, { match: false, sideOn: true });
+    expect(run.shown.at(-1)!.box).toBeUndefined();
+    expect(run.posts.slice(claims).every(({ kind }) => kind === "lost")).toBeTrue();
+    run.tracker.stop();
+  });
+
+  test("survives a short stall of the pictures", async () => {
+    const run = await followed(0.5);
+    await look(run, 0.5);
+    run.frame(solo(0.5), 700, 1, box(0.5));
+    await Bun.sleep(20);
+    await look(run, 0.52);
+    expect(lost(run)).toBeFalse();
+    run.tracker.stop();
+  });
+
+  test("a picture frozen for a second clears the mark", async () => {
+    const run = await followed(0.5);
+    await look(run, 0.5);
+    run.frame([], 970, 1, box(0.5));
+    expect(run.shown.at(-1)!.box).toBeDefined();
+    await Bun.sleep(60);
+    expect(run.shown.at(-1)!.box).toBeUndefined();
+    run.tracker.stop();
+  });
 });

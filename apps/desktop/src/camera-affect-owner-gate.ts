@@ -995,7 +995,7 @@ export interface OnnxFaceEmbedder extends FaceEmbedder {
   close(): Promise<void>;
 }
 
-const DEFAULT_ONNX_WASM_PATH = "overseer-onnx://wasm/";
+export const DEFAULT_ONNX_WASM_PATH = "overseer-onnx://wasm/";
 
 function defaultModelName(modelUrl: string | undefined): string {
   if (!modelUrl) return "onnx-face-embedding";

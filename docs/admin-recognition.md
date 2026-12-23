@@ -1,7 +1,9 @@
 # ADMIN in a video call
 
 Use Settings → Camera to enroll one owner on the desktop. The existing local model directory is
-`~/.overseer/models` with `face_landmarker.task` and `face_recognition_sface_2021dec.onnx`.
+`~/.overseer/models` with `face_landmarker.task`, which only enrollment uses, and
+`face_recognition_sface_2021dec.onnx`. The desktop app brings its own face finder (YuNet) and head
+follower (ViTTrack) from the OpenCV model zoo in `apps/desktop/assets`, with their licenses.
 Paired Android and iPad calls require the owner's existing opt-in to share the profile with that device.
 Start a call and turn on a camera. On desktop choose Device or share a video feed in Cam Kontrol.
 Only the local preview gets the yellow ADMIN reticle. Its shape is measured from Person of Interest and is the same
@@ -21,6 +23,33 @@ the track clears. A pending match cannot cross a gap with no usable history. On 
 check for a matched face starts up to one group sampling gap before the 500 ms interval ends.
 This keeps a slow renewal from overrunning the previous verification. A non-match retains the
 500 ms interval. Mobile crop scheduling stays native.
+
+## Following one head on the desktop
+
+A matched owner who is alone in the picture is followed by their looks. From the matched picture on,
+ViTTrack finds the same head in every picture, in parallel with the face finder. While a face is
+found on that head, the face sets the position and size, because a hand next to the head can pull
+the head follower along. When the face of someone who sits still gets covered, the mark holds its
+place and size until the head has moved about half a face away. That distance shrinks over time. It
+holds for up to 1.5 s when the arm hides the head too. When someone moves or turns away, the head
+takes over at once. Changes between the two fade in. This keeps the mark through fast moves, with
+the face turned away and with the back turned. Faces are still compared every 500 ms. The rules
+above for groups stay as they are, and Android and iPad do not follow heads.
+
+| What happens                               | The mark                                                       |
+| ------------------------------------------ | -------------------------------------------------------------- |
+| An arm or a hand covers the face           | Holds still                                                    |
+| No face on the head, or one turned too far | Stays, 10 s without a face or 60 s turned                      |
+| Three comparisons in a row fail            | Stays and dims                                                 |
+| Five in a row fail                         | Clears                                                         |
+| The head is out of sight                   | Waits dimmed for 3 s, then clears                              |
+| It comes back in the same place            | Follows it, dims on the first failure and clears on the second |
+| A face shows up that is not on this head   | Clears until a new match                                       |
+| No fresh picture                           | Stays for 1 s, then clears                                     |
+
+The model gets no new claim about who it sees until a comparison matches again. The camera only
+follows a head that is in the picture, so it holds its position while the mark waits. The drawing
+smooths the position and size. The camera gets the values without that smoothing.
 
 ## Synthetic checks
 

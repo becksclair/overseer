@@ -1674,6 +1674,7 @@ select {
   position: absolute;
   top: 0;
   left: 0;
+  transform-origin: 0 0;
 }
 .owner-mark svg {
   display: block;
@@ -1684,6 +1685,13 @@ select {
   stroke: rgb(0 0 0 / 55%);
   stroke-width: 1px;
   paint-order: stroke;
+}
+/* A single missed picture passes before the change shows. */
+.owner-mark {
+  transition: opacity 200ms ease-in;
+}
+.owner-mark--unsure {
+  opacity: 0.45;
 }
 .owner-mark g {
   fill: none;
@@ -1696,7 +1704,9 @@ select {
 }
 @media (prefers-reduced-motion: no-preference) {
   .owner-mark--moving {
-    transition: transform 62ms linear;
+    transition:
+      transform 62ms linear,
+      opacity 200ms ease-in;
   }
 }
 
