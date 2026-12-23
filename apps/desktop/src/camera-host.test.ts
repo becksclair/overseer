@@ -344,7 +344,8 @@ describe("camera host", () => {
 function shared() {
   const f = fixture();
   const calls: unknown[][] = [];
-  const searching = { now: false };
+  const searching = { now: false, heldUntil: 0 };
+  const view = { jpeg: new Uint8Array(3), moveId: 1, capturedAtMs: 100 };
   const record =
     (name: string) =>
     (...args: unknown[]) => {
@@ -354,12 +355,14 @@ function shared() {
   const host = createCameraHost(
     f.ports,
     undefined,
-    () => ({ read: async () => "skip" as const, close: () => {}, activeShare: () => "share" }),
+    () => ({ read: async () => view, close: () => {}, activeShare: () => "share" }),
     {
       open: ({ cameraId, callId }) => void calls.push(["open", cameraId, callId]),
       see: record("see"),
       look: record("look"),
       searching: () => searching.now,
+      held: (capturedAtMs) => capturedAtMs <= searching.heldUntil,
+      forget: record("forget"),
       set: record("set"),
       enable: record("enable"),
       close: record("close"),
@@ -432,6 +435,29 @@ describe("following on a shared camera", () => {
     state.connection = { ...CONNECTION, connectionEpoch: 4 };
     host.followLook({ cameraId: ID, capturedAtMs: 20, faces: 0 });
     expect(calls).toHaveLength(2);
+  });
+
+  test("nothing from a search gets out, not even afterwards", async () => {
+    const { host, begin, searching, posts } = shared();
+    begin();
+    searching.now = true;
+    // The camera has to stay on, so this is no failure.
+    expect(await host.frame(frameFor())).toBe("accepted");
+    expect(
+      await host.identityHint({
+        cameraId: ID,
+        hint: { faceCount: 1, ownerFaceIndex: 0, atMs: 1_000 },
+      }),
+    ).toEqual({ accepted: false });
+    expect(posts).toEqual([]);
+
+    searching.now = false;
+    searching.heldUntil = 100;
+    expect(await host.sharedView(ID)).toMatchObject({ capturedAtMs: 100, held: true });
+    searching.heldUntil = 99;
+    expect(await host.sharedView(ID)).not.toHaveProperty("held");
+    expect(await host.frame(frameFor())).toBe("accepted");
+    expect(posts).toHaveLength(1);
   });
 
   test("an ordinary webcam is never followed", () => {

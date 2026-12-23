@@ -2098,7 +2098,8 @@ export class CameraSessions {
     usageOwner?: UsageOwner,
   ): Promise<string | undefined> {
     const camera = this.#cameras.get(sessionId);
-    if (!camera || this.#now() - camera.lastArrivedAt > FROZEN_AFTER_MS) return undefined;
+    if (!camera || camera.searching || this.#now() - camera.lastArrivedAt > FROZEN_AFTER_MS)
+      return undefined;
     const latest = camera.buffer.latest();
     if (!latest) return undefined;
 
@@ -2127,7 +2128,8 @@ export class CameraSessions {
           )?.context;
       }
     }
-    if (signal?.aborted || this.#cameras.get(sessionId) !== camera) return undefined;
+    if (signal?.aborted || this.#cameras.get(sessionId) !== camera || camera.searching)
+      return undefined;
 
     const reply = await examiner.look({
       onUsage: this.#examinerMeter(examiner, usageOwner),

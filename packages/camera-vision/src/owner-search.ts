@@ -10,9 +10,12 @@ const PAN_STEP = 40;
 const TILT_STEP = 25;
 /** A sitting person's face is in a picture at about this height. */
 const SITTING = { low: -10, high: 10 };
-/** The search turns back after this long, wherever it is, and lets go at the end. */
-const LOOKING_MS = 39_000;
-const TOTAL_MS = 45_000;
+/**
+ * The search turns back after this long, wherever it is, and lets go at the end. At 1x zoom a full
+ * round takes 30 to 45 seconds. The rest is for the faces of other people on the way.
+ */
+const LOOKING_MS = 54_000;
+const TOTAL_MS = 60_000;
 
 /** The head is at rest once its reported angles have not changed for this long. */
 const STILL_MS = 100;
@@ -28,6 +31,8 @@ const EMPTY_MS = 250;
 const FACE_MS = 1_500;
 /** and this long for the second. */
 const MATCHED_MS = 2_500;
+/** Reports closer together than this are about the same comparison. */
+const SAME_MATCH_MS = 100;
 
 const same = (a: HeadAngles, b: HeadAngles) =>
   Math.abs(a.pan - b.pan) < 5 && Math.abs(a.tilt - b.tilt) < 5;
@@ -148,11 +153,11 @@ export function createOwnerSearch(input: {
         : empty >= EMPTY_LOOKS && spent >= EMPTY_MS;
       if (over) next(views.shift());
     },
-    /** The owner matched in a picture from then. One match can be chance, so it takes two. */
-    match(verifiedAtMs: number) {
-      if (home || restingAt === undefined || verifiedAtMs < restingAt) return false;
-      const again = matchedAt !== undefined && verifiedAtMs > matchedAt;
-      matchedAt ??= verifiedAtMs;
+    /** A strong match in a picture from then. One can be chance, so it takes two. */
+    match(strongAtMs: number) {
+      if (home || restingAt === undefined || strongAtMs < restingAt) return false;
+      const again = matchedAt !== undefined && strongAtMs - matchedAt > SAME_MATCH_MS;
+      matchedAt ??= strongAtMs;
       return again;
     },
     step(now: number): HeadAngles {

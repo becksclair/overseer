@@ -163,13 +163,16 @@ the owner presses Follow. The limits are in `owner-search.ts`.
   60° a second. About 20° right behind the camera stay out of sight.
 - It judges only pictures taken after the motors came to rest. An empty view gets about 0.3 s, a face
   1.5 s. It never turns towards a face that has not matched.
-- Two separate matches end the search. Following then goes on with the same lease.
-- One round takes 30 to 40 s in an empty room, and 45 s at most. The camera then returns to where it
-  was, and to Tracking if that was on. A match still starts following after that.
+- Two separate matches end the search, both good enough to give someone the mark. Following then goes
+  on with the same lease.
+- One round takes 30 to 45 s in an empty room, and 60 s at most when other people are in view. The
+  camera then returns to where it was, and to Tracking if that was on. A match still starts following
+  after that. At 2x zoom the time runs out before the higher row is finished.
 - Everything that ends following ends a search too, wherever the camera points.
 
-No picture leaves the computer while it searches: not to the voice model, not to the daemon. The
-preview stands still for the same reason. `POST /v1/sessions/:id/camera/searching` keeps the camera
+No picture leaves the computer while it searches: not to the voice model, not to the daemon. The main
+process marks every picture taken in that time as held, also one that arrives later, and sends no
+identity hints. The preview stands still for the same reason. `POST /v1/sessions/:id/camera/searching` keeps the camera
 session open meanwhile, and the voice model is told that no picture arrives. The last known place is
 two angles in `camera-last-place.json` in the app's data folder. Deleting the face profile deletes it.
 

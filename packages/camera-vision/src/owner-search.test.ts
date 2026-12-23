@@ -12,7 +12,7 @@ interface Person extends HeadAngles {
 /** The measured motors of a PIXY, people at fixed bearings, 15 looks and 2 comparisons a second. */
 function simulate(options: {
   start?: HeadAngles;
-  last?: HeadAngles;
+  last?: HeadAngles | undefined;
   people?: Person[];
   zoom?: number;
   push?: number;
@@ -37,7 +37,7 @@ function simulate(options: {
   let command = start;
   let end: "found" | "over" | "unexpected" | undefined;
   let now = began;
-  for (; !end && now < began + 60_000; now++) {
+  for (; !end && now < began + 70_000; now++) {
     const before = { ...head };
     for (const [axis, delay, tau] of [
       ["pan", 110, 226],
@@ -144,6 +144,29 @@ describe("looking for the owner", () => {
       }
   });
 
+  test("finds them wherever a round looks, from any start", () => {
+    const missed: unknown[] = [];
+    for (const [start, last] of [
+      [{ pan: 0, tilt: 0 }, undefined],
+      [
+        { pan: 145, tilt: 0 },
+        { pan: -60, tilt: 8 },
+      ],
+      [
+        { pan: -145, tilt: 30 },
+        { pan: -30, tilt: 22 },
+      ],
+    ] as const)
+      for (let pan = -160; pan <= 160; pan += 40)
+        for (const tilt of [0, 25]) {
+          const near = Math.abs(pan - start.pan) < 23 && Math.abs(tilt - start.tilt) < 16;
+          const people = [{ pan, tilt, owner: true }];
+          if (!near && simulate({ start, last, people }).end !== "found")
+            missed.push({ start, last, pan, tilt });
+        }
+    expect(missed).toEqual([]);
+  });
+
   test("never turns towards somebody else", () => {
     const empty = simulate({});
     const guest = simulate({ people: [{ pan: 52, tilt: 6, owner: false }] });
@@ -155,6 +178,20 @@ describe("looking for the owner", () => {
   test("one match by chance is not enough", () => {
     const people = [{ pan: 52, tilt: 6, owner: true, matches: 1 }];
     expect(simulate({ people }).end).toBe("over");
+  });
+
+  test("the same picture reported twice is one match", () => {
+    const search = createOwnerSearch({ start: { pan: 0, tilt: 0 }, now: 0, magnification: 1 });
+    let now = 0;
+    for (; now < 2_000; now += 30) {
+      const goal = search.step(now);
+      search.measured("pan", now, goal.pan);
+      search.measured("tilt", now, goal.tilt);
+    }
+    // The page turns its clock into wall time for every report, which is not exact.
+    expect(search.match(now)).toBe(false);
+    expect(search.match(now + 0.4)).toBe(false);
+    expect(search.match(now + 480)).toBe(true);
   });
 
   test("a guest who is seen first does not end it", () => {
@@ -181,7 +218,7 @@ describe("looking for the owner", () => {
   test("a narrow picture runs out of time and still comes back", () => {
     const zoomed = simulate({ zoom: 3 });
     expect(zoomed.end).toBe("over");
-    expect(zoomed.seconds).toBeLessThan(45.1);
+    expect(zoomed.seconds).toBeLessThan(60.1);
     expect(Math.abs(zoomed.head.pan)).toBeLessThan(1);
   });
 });

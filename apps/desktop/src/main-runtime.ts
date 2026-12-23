@@ -1200,13 +1200,18 @@ function createWindow() {
     return deleted;
   };
   const cameraPlacePath = path.join(app.getPath("userData"), "camera-last-place.json");
+  let cameraPlaceSaved = Promise.resolve();
   const cameraFollow = createCameraFollow({
     place: {
       async read() {
         const { pan, tilt } = JSON.parse(await readFile(cameraPlacePath, "utf8"));
         return Number.isFinite(pan) && Number.isFinite(tilt) ? { pan, tilt } : undefined;
       },
-      write: (angles) => void writeFile(cameraPlacePath, JSON.stringify(angles)).catch(() => {}),
+      write(angles) {
+        cameraPlaceSaved = cameraPlaceSaved
+          .then(() => writeFile(cameraPlacePath, JSON.stringify(angles)))
+          .catch(() => {});
+      },
     },
     request: async (body, timeoutMs) =>
       (await requestCamera(body, timeoutMs)) as Record<string, unknown>,
@@ -1219,6 +1224,8 @@ function createWindow() {
       );
     },
     onState: (cameraId, state, takenOver) => {
+      // The daemon hears at once that no picture comes, not only with the next check of the camera.
+      if (state === "searching") void cameraHost.searching();
       if (!window.webContents.isDestroyed())
         window.webContents.send("camera-follow", { cameraId, state, takenOver });
     },
@@ -1369,6 +1376,8 @@ function createWindow() {
     if (!fromDesktopPage(event)) return { ok: false };
     return changeEnrollment(async () => {
       await deleteOwnerEmbedding(ownerEmbeddingPath);
+      await cameraFollow.forget();
+      await cameraPlaceSaved;
       await rm(cameraPlacePath, { force: true });
     });
   });

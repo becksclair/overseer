@@ -506,6 +506,21 @@ test("a weak match keeps the mark but never starts it", async () => {
   run.tracker.stop();
 });
 
+test("says when the last match was good enough to start the mark", async () => {
+  const run = fixture();
+  await compare(run, 0.55);
+  const first = run.shown.at(-1)!;
+  expect(first.strongAtMs).toBe(first.verifiedAtMs!);
+  await compare(run, 0.45);
+  const weak = run.shown.at(-1)!;
+  expect(weak.verifiedAtMs).toBeGreaterThan(first.verifiedAtMs!);
+  expect(weak.strongAtMs).toBe(first.strongAtMs!);
+  await compare(run, 0.55);
+  const again = run.shown.at(-1)!;
+  expect(again.strongAtMs).toBe(again.verifiedAtMs!);
+  run.tracker.stop();
+});
+
 test("a weak match does not move the mark to someone next to the owner", async () => {
   for (const similarity of [0.45, 0.55]) {
     const { tracker, frame, shown } = fixture();

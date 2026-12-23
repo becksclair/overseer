@@ -29,6 +29,8 @@ test("held pictures are checked here and never go out", async () => {
   });
   let sequence = 0;
   let held = false;
+  const sentFrom = new Set<unknown>();
+  const checkedOn = new Set<unknown>();
   const counts = { checked: 0, uploaded: 0, alive: 0 };
   const source = camKontrolSource(
     { play: async () => {} } as unknown as HTMLVideoElement,
@@ -38,9 +40,13 @@ test("held pictures are checked here and never go out", async () => {
       capturedAtMs: sequence,
       moving: false,
       moveId: 1,
+      held,
     }),
-    () => void counts.checked++,
-    () => held,
+    (canvas) => {
+      counts.checked++;
+      if (held) checkedOn.add(canvas);
+      else sentFrom.add(canvas);
+    },
   );
   source.start({
     cameraId: "camera",
@@ -60,6 +66,9 @@ test("held pictures are checked here and never go out", async () => {
   expect(counts.uploaded).toBe(before.uploaded);
   expect(counts.checked).toBeGreaterThan(before.checked);
   expect(counts.alive).toBeGreaterThan(before.alive);
+  // The canvas behind the video never holds such a picture, so a late capture cannot send it either.
+  expect(checkedOn.size).toBe(1);
+  expect([...sentFrom].some((canvas) => checkedOn.has(canvas))).toBe(false);
 
   held = false;
   await Bun.sleep(400);

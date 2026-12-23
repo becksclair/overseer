@@ -469,7 +469,7 @@ function sitting(f: ReturnType<typeof fixture>, bearing: number) {
         compared = looks;
         verified = sighting.capturedAtMs;
       }
-      return verified ? { ...sighting, verifiedAtMs: verified } : undefined;
+      return verified ? { ...sighting, verifiedAtMs: verified, strongAtMs: verified } : undefined;
     },
     faces: () => (near() ? 1 : 0),
   };
@@ -528,6 +528,80 @@ describe("looking for the owner at the start of a call", () => {
     f.open();
     await f.pass(10_000, undefined, nobody);
     expect(f.aims()).toBe(sent);
+  });
+
+  test("weak matches do not end it", async () => {
+    const f = fixture();
+    const owner = sitting(f, 80);
+    f.open();
+    const weak = () => {
+      const sighting = owner.see();
+      return sighting && { ...sighting, strongAtMs: undefined };
+    };
+    await f.pass(60_000, weak, owner.faces);
+    expect(f.states.slice(0, 3)).toEqual(["ready", "searching", "unfound"]);
+  });
+
+  test("whatever ends following in the last moment of a round keeps Tracking off", async () => {
+    for (const [stop, state] of [
+      [(f) => void f.follow.set(CAMERA, false), "paused"],
+      [(f) => void f.follow.enable(false), "unavailable"],
+      [(f) => void f.follow.close(CAMERA, "interrupted"), "searching"],
+      [(f) => f.app.lose("local control"), "paused by hand"],
+    ] as [(f: ReturnType<typeof fixture>) => void, string][]) {
+      const f = await searching();
+      f.app.allowedMs = 5_000;
+      for (let i = 0; i < 60 && Math.abs(f.app.pan) > 0.01; i++)
+        await f.pass(1_000, undefined, nobody);
+      while (f.aims() < 3 || Math.abs(f.app.pan) > 0.01) await f.pass(100, undefined, nobody);
+      await f.pass(500, undefined, nobody);
+      expect(f.states.at(-1)).toBe("searching");
+      stop(f);
+      await f.pass(10_000, undefined, nobody);
+      expect([f.states.at(-1), f.app.mode]).toEqual([state, "standard"]);
+      expect(f.orders()).not.toContain("tracking");
+    }
+  });
+
+  test("a picture taken during a search stays held when it arrives later", async () => {
+    const f = await searching();
+    const now = () => f.at(0.5)().capturedAtMs + 80;
+    const during = now();
+    expect(f.follow.held(during)).toBe(true);
+    await f.follow.set(CAMERA, false);
+    expect(f.follow.held(during)).toBe(true);
+    expect(f.follow.held(now() + 1)).toBe(false);
+  });
+
+  test("clearing the face profile ends it and forgets the place", async () => {
+    const f = fixture();
+    f.open();
+    await f.pass(1_000, f.at(0.5));
+    expect(f.states.at(-1)).toBe("following");
+    await f.follow.forget();
+    await f.pass(1_000);
+    expect(f.places).toEqual([]);
+    expect([f.states.at(-1), f.app.lease]).toEqual(["unavailable", undefined]);
+  });
+
+  test("a camera that restarts out of sight of the owner still offers Follow", async () => {
+    const f = await searching();
+    await f.pass(45_000, undefined, nobody);
+    await f.follow.close(CAMERA, "interrupted");
+    f.states.length = 0;
+    f.open();
+    await f.pass(5_000, undefined, nobody);
+    expect(f.states).toEqual(["ready"]);
+
+    await f.follow.set(CAMERA, false);
+    await f.follow.close(CAMERA, "interrupted");
+    f.states.length = 0;
+    f.open();
+    await f.pass(5_000, undefined, nobody);
+    expect(f.states).toEqual(["paused"]);
+    await f.follow.set(CAMERA, true);
+    await f.pass(4_000, undefined, nobody);
+    expect(f.states).toEqual(["paused", "ready", "searching"]);
   });
 
   test("Follow starts another round, and a match without one still follows", async () => {

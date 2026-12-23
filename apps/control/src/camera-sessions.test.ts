@@ -170,7 +170,9 @@ describe("CameraSessions ($0-idle ring, unified sender state, metering, swap con
     let clock = 1_000;
     let talking = true;
     const notes: CameraNote[] = [];
+    const examiner = createFakeVision(() => "SEEN f-000001\nAn empty room.");
     const cameras = new CameraSessions({
+      examiner,
       lostAfterMs: 60,
       now: () => clock,
       note: (_session, note) => {
@@ -181,6 +183,9 @@ describe("CameraSessions ($0-idle ring, unified sender state, metering, swap con
     });
     expect(cameras.searching("call-1", "cam-11111111", 1)).toBe(false);
     cameras.frame(upload(0));
+    expect(await cameras.inspectSilentVisual("call-1")).toBe("An empty room.");
+    cameras.searching("call-1", "cam-11111111", 1);
+    expect(await cameras.inspectSilentVisual("call-1")).toBeUndefined();
     for (let i = 0; i < 6; i++) {
       await Bun.sleep(20);
       clock += 1_000;

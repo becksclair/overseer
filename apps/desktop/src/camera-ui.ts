@@ -100,7 +100,8 @@ export function bindCamera(elements: CameraElements): BoundCameraController {
   let callId = "";
   let callRunning = false;
 
-  function reportOwner({ state, box: shown, capturedAtMs, verifiedAtMs }: OwnerTrackObservation) {
+  function reportOwner(observation: OwnerTrackObservation) {
+    const { state, box: shown, capturedAtMs, verifiedAtMs, strongAtMs } = observation;
     if (!activeRun?.shared) return;
     // The camera makes its own prediction. It only gets places where the owner was really seen.
     const box = state === "verified" || state === "tracking" ? shown : undefined;
@@ -128,6 +129,7 @@ export function bindCamera(elements: CameraElements): BoundCameraController {
               box,
               capturedAtMs: toWallTime(capturedAtMs),
               verifiedAtMs: toWallTime(verifiedAtMs),
+              ...(strongAtMs === undefined ? {} : { strongAtMs: toWallTime(strongAtMs) }),
             }
           : null,
     });
@@ -169,12 +171,7 @@ export function bindCamera(elements: CameraElements): BoundCameraController {
           ? (window as SyntheticCameraWindow).overseerSyntheticSharedView
           : window.overseer.camera.sharedView;
         if (!read) throw new Error("The scripted run supplied no shared view.");
-        const sharedSource = camKontrolSource(
-          preview,
-          read,
-          identity.decoded,
-          () => following() === "searching",
-        );
+        const sharedSource = camKontrolSource(preview, read, identity.decoded);
         return {
           start(callbacks) {
             if (callbacks.cameraId && !access.synthetic) {

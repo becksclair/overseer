@@ -8,6 +8,8 @@ export interface SharedView {
   jpeg: Uint8Array<ArrayBuffer>;
   moveId: number;
   moving?: boolean;
+  /** Taken while the camera looked for its owner. It must not leave this computer. */
+  held?: boolean;
 }
 
 const MAX_RESPONSE_CHARS = 64 * 1024;

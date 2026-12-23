@@ -67,6 +67,8 @@ export interface OwnerTrackObservation extends Omit<
   trackId: number;
   box?: OwnerFaceBox;
   verifiedAtMs?: number;
+  /** The last match that was good enough to give someone the mark. Later ones may be weaker. */
+  strongAtMs?: number;
   loss?: {
     reason:
       | "association"
@@ -203,6 +205,7 @@ export function createOwnerTracker(ports: TrackPorts) {
       }
     | undefined;
   let trackId = 0;
+  let strongAtMs: number | undefined;
   let expiry: ReturnType<typeof setTimeout> | undefined;
   let retry: ReturnType<typeof setTimeout> | undefined;
   let stopped = false;
@@ -288,6 +291,7 @@ export function createOwnerTracker(ports: TrackPorts) {
         ? {
             box: target.head?.mark ?? frame.boxes[target.index!],
             verifiedAtMs: target.verifiedAtMs,
+            ...(strongAtMs === undefined ? {} : { strongAtMs }),
           }
         : {}),
     });
@@ -302,6 +306,7 @@ export function createOwnerTracker(ports: TrackPorts) {
     clearTimeout(expiry);
     const wasVisible = !!target;
     target = undefined;
+    strongAtMs = undefined;
     if (wasVisible) {
       show(frame, state, {
         reason,
@@ -553,6 +558,7 @@ export function createOwnerTracker(ports: TrackPorts) {
         const inSight = frame.head || target.index !== undefined;
         const seenAtMs = Math.max(head.seenAtMs, (inSight ? frame : source).capturedAtMs);
         target.head = { ...head, failed: 0, seenAtMs };
+        if (similarity >= START_SIMILARITY) strongAtMs = source.capturedAtMs;
         return publish(frame, target.index, source.capturedAtMs, true);
       }
       if (index === undefined || !frame.boxes[index] || overlaps(frame.boxes, index)) {
@@ -568,6 +574,7 @@ export function createOwnerTracker(ports: TrackPorts) {
       }
       attempt = undefined;
       if (target && target.index !== index) clear(frame, "association");
+      if (similarity >= START_SIMILARITY) strongAtMs = source.capturedAtMs;
       return publish(frame, index, source.capturedAtMs, true);
     },
     /**
