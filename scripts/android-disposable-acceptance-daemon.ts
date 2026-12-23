@@ -135,6 +135,7 @@ export async function startDisposableAndroidAcceptanceDaemon(
       env: {
         ...process.env,
         ...labEnv,
+        OVERSEER_FIREWORKS_SERVICE_TIER: process.env.OVERSEER_FIREWORKS_SERVICE_TIER || "priority",
         OVERSEER_WHATSAPP_UNREAD: "0",
         OVERSEER_WEATHER_SUMMARY: "0",
         OVERSEER_HOST: "127.0.0.1",

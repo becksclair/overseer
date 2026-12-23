@@ -2482,7 +2482,10 @@ ipcMain.handle(
     const params = new URLSearchParams();
     if (search) params.set("search", search);
     if (includeFavorites) params.set("includeFavorites", "1");
-    if (includeBrain) params.set("includeBrain", "1");
+    if (includeBrain) {
+      params.set("includeBrain", "1");
+      params.set("brainChoices", "1");
+    }
     const query = params.toString();
     return controlHttpRequest(`/v1/settings/capabilities${query ? `?${query}` : ""}`);
   },

@@ -115,6 +115,7 @@ import {
   anthropicFromEnvironment,
   brainFromEnvironment,
   fireworksKeyFromEnvironment,
+  fireworksServiceTierFromEnvironment,
   OperatorDrivers,
   ollamaCloudFromEnvironment,
 } from "./operator-drivers.ts";
@@ -472,6 +473,7 @@ async function startDaemon(
       provider: event.provider,
       model: event.model,
       servedModel: event.servedModel,
+      serviceTier: event.serviceTier,
       providerSessionId: event.providerSessionId,
       inputTokens: event.inputTokens,
       cachedInputTokens: event.cachedInputTokens,
@@ -750,6 +752,7 @@ async function startDaemon(
         sessionId: string,
       ) => { operatorPromptOverride?: string; extraGuidance?: string } | undefined)
     | undefined;
+  const savedOperatorOptions = () => ledger.defaultSettings().settings.operator.options;
   const brain = brainFromEnvironment(
     process.env,
     ledger.brainTranscripts.transcripts,
@@ -769,6 +772,7 @@ async function startDaemon(
     },
     (sessionId) => resolveExternalPhoneContext?.(sessionId),
     (threadId) => brainPointerIndex(ledger, threadId, (id) => allowPointerIndex?.(id) === true),
+    savedOperatorOptions,
   );
   // Any subagent left running from a prior crashed/restarted daemon is marked interrupted;
   // idle/completed subagents survive restart and rehydrate lazily on send_input.
@@ -937,6 +941,7 @@ async function startDaemon(
       const current = ledger.operatorBinding(id);
       return current?.threadGeneration === generation ? current.providerId : undefined;
     },
+    savedOperatorOptions,
   );
   void operators.probe().catch(() => undefined);
   // The gateway and the runtime need each other; the runtime is bound once it exists.
@@ -1053,6 +1058,7 @@ async function startDaemon(
                 ? [process.env.OVERSEER_BRAIN_CREDENTIALS]
                 : [],
             ),
+            fireworksServiceTierFromEnvironment(process.env),
           ),
         }
       : {}),
@@ -1329,22 +1335,24 @@ async function startDaemon(
       console.error("Phone-call learning unavailable; continuing without lessons");
     }
   }
-  // Computer use checks its images on the Fireworks request, so a Claude Brain runs without it.
-  const computerUse = brain.foreground?.provider === FOREGROUND_PROVIDER;
+  // Computer use checks its images on the Fireworks request, so no other provider runs it.
+  const computerUse = () =>
+    operators.brainChoices().some(({ provider }) => provider === FOREGROUND_PROVIDER);
   const runtime = await createOperatorRuntime({
     phoneCallLearning,
     // A packaged Mac never falls back to the separate snapshot model, even when
     // this configuration or an existing generation cannot use the foreground route.
     desktop: localDesktop
       ? {
-          installed: () => computerUse && existsSync(join(homedir(), ".local/bin/sky-cua-client")),
+          installed: () =>
+            existsSync(join(homedir(), ".local/bin/sky-cua-client")) && computerUse(),
           open: () => createSkyDesktop(process.env),
           files: (run) => openFinderFiles(process.env, run),
           preview: createDesktopPreview(),
         }
       : undefined,
-    resolveWindowCapture:
-      localDesktop && computerUse ? () => desktopWindowObservation(process.env) : undefined,
+    resolveWindowCapture: () =>
+      localDesktop && computerUse() ? desktopWindowObservation(process.env) : undefined,
     operators,
     t3Inspector: t3Operators.readOnlyInspector(),
     openAiRealtime,

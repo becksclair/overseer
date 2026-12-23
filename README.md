@@ -336,9 +336,21 @@ OVERSEER_FIREWORKS_KEY_FILE=/absolute/path/to/fireworks-api.key
 
 Install a build that supports 1214 before changing the router. Overseer 9.0.1 rejects 1214 at startup. On the Mac that runs the daemon, change only `OVERSEER_BRAIN_MODEL` in `~/.overseer/daemon.env` if you already use 1017. Once calls and tasks are idle, quit and reopen Overseer. A value inherited from the launch environment takes precedence over the file.
 
+That model is the default. **Settings → Brain model** offers it with every other model the daemon has credentials for, and new chats use the one you save. Each speed is its own entry. A full bolt is Ultrafast, a half-filled bolt is Priority and no bolt is Standard. The model of an existing chat stays pinned, but a new speed reaches open chats on that model with their next request.
+
+| DeepSeek V4.1 Flash 1214 | [Price per million output tokens](https://docs.fireworks.ai/serverless/pricing) | Trade-off                               |
+| ------------------------ | ------------------------------------------------------------------------------- | --------------------------------------- |
+| Ultrafast (⚡)           | $1.50                                                                           | Writes more than twice as fast          |
+| Priority (half bolt)     | $0.75                                                                           | Served ahead of Standard                |
+| Standard (no bolt)       | $0.60                                                                           | More likely to be refused as overloaded |
+
+GPT-6.1 Terra runs on the Codex plan and needs `OVERSEER_BRAIN_CREDENTIALS`. Terra and the Claude models cannot control the Mac or read attachments.
+
 The first Brain task in a session generation pins its router. Existing bound threads keep that router across restarts. A new session or an unused generation picks up the new setting on its first task. Reset starts an empty generation. To switch new work back to 1017, keep the newer app, set `accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast` and restart. An unavailable router fails without trying another checkpoint. Scheduled learning and T3 coding keep their separate models.
 
-The router ID selects Ultrafast. Overseer requests [the selected reasoning effort and an error on context overflow](https://docs.fireworks.ai/api-reference/post-chatcompletions) and keeps the local 128,000-token context and 8,192-token output limits on both checkpoints. Each streamed chunk must identify the matching base model, such as `accounts/fireworks/models/deepseek-v4p1-flash-1214`. A missing or different model fails the response before answer delivery or tool execution. Sampling and prompt caching use provider defaults. Only desktop requests explicitly enable parallel tool calls, and the host still checks each proposed batch before execution.
+The router ID selects Ultrafast unless Settings chooses another speed. Voice self-tests, evals and the `dev` tasks set `OVERSEER_FIREWORKS_SERVICE_TIER=priority` for their own daemon, which sends the same checkpoint on [Priority at half the price](https://docs.fireworks.ai/serverless/pricing) and writes at roughly a third of the speed. Set it to `ultrafast` when a benchmark's timings must match a live call. It overrides the speed chosen in Settings, so leave it unset in the installed app.
+
+Overseer requests [the selected reasoning effort and an error on context overflow](https://docs.fireworks.ai/api-reference/post-chatcompletions) and keeps the local 128,000-token context and 8,192-token output limits on both checkpoints. Each streamed chunk must identify the matching base model, such as `accounts/fireworks/models/deepseek-v4p1-flash-1214`. A missing or different model fails the response before answer delivery or tool execution. Sampling and prompt caching use provider defaults. Only desktop requests explicitly enable parallel tool calls, and the host still checks each proposed batch before execution.
 
 Fireworks receives the Brain conversation, tool definitions and results, including any personal reads you explicitly enable. The key stays in its file. The route refuses endpoint overrides and never falls back to another provider. If Fireworks refuses a request as overloaded (HTTP 503) before any answer arrives, Overseer sends the same request to the same router up to two more times within about a second. Mac work first checks that the task is still wanted and waits while you speak. Other errors are not resent. After a failed turn, Overseer can send one recovery prompt with the conversation to Fireworks. The recovery prompt can incur charges.
 
@@ -412,7 +424,7 @@ For a paid, synthetic check of this exact route, set `OVERSEER_FIREWORKS_KEY_FIL
 
 Keep the model and key file configured until bound Fireworks sessions are finished.
 
-The brain keeps its full transcript in the ledger (`brain_transcript_entries`), so a restart resumes the same context. Work interrupted mid-run is closed as failed and never re-sent. The runtime's usual recovery then asks for the work to be checked and finished. The brain does not appear in the Settings model catalog yet.
+The brain keeps its full transcript in the ledger (`brain_transcript_entries`), so a restart resumes the same context. Work interrupted mid-run is closed as failed and never re-sent. The runtime's usual recovery then asks for the work to be checked and finished.
 
 #### Signing the brain in
 

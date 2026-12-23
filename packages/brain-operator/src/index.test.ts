@@ -16,6 +16,7 @@ import {
   type OperatorContract,
   type OperatorEvent,
   type OperatorToolBinding,
+  type BrainSpeed,
 } from "@overseer/operator-contract";
 import { createModels, normalizeContext } from "@earendil-works/pi-ai";
 import { registerSessionResourceCleanup } from "@earendil-works/pi-ai/session-resources";
@@ -12845,6 +12846,26 @@ describe("a run's own effort", () => {
       ["signed-1"],
       ["signed-1", "signed-2"],
     ]);
+  });
+
+  test("a chosen speed reaches the next request, and the usual speed names no tier", async () => {
+    for (const [next, tier] of [
+      ["priority", "priority"],
+      ["ultrafast", "ultrafast"],
+      ["standard", undefined],
+    ] as const) {
+      let speed: BrainSpeed | undefined;
+      const { fixture, operator } = await setup({ speed: () => speed });
+      const events = await subscribe(operator);
+      // The choice changes while the first request's tool runs.
+      const tools = modelTools(async () => {
+        speed = next;
+        return "ok";
+      });
+      await operator.dispatch(modelPrompt("tool"), { tools });
+      await untilTerminal(events);
+      expect(fixture.requests.map((r) => r.serviceTier)).toEqual([undefined, tier]);
+    }
   });
 
   test("a steer and a tool call continue at their run's effort; a queued prompt runs at its own", async () => {

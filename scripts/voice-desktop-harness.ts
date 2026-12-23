@@ -732,6 +732,8 @@ async function main() {
           OVERSEER_BRAIN_MODEL: modelId,
           ...(selected.arm && { OVERSEER_DESKTOP_EVAL_ARM: selected.arm }),
           OVERSEER_FIREWORKS_KEY_FILE: keyFile,
+          // A comparison build ignores this and measures the live router.
+          OVERSEER_FIREWORKS_SERVICE_TIER: "priority",
           OVERSEER_PORT: String(controlPort),
           OVERSEER_DATABASE: database,
           OVERSEER_RECORD_CALLS_DIR: recordings,

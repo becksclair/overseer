@@ -1,12 +1,19 @@
 import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { SpeedBolt } from "./speed-bolt.tsx";
 import { Select, SelectContent, SelectItem, SelectTrigger } from "./select.tsx";
 
 const REFRESH_EVENT = "overseer-select-refresh";
 export const EMPTY_SELECT_OPTION_VALUE = "\u0000__overseer_empty_option__";
 let generatedSelectId = 0;
 
-type SelectOption = { value: string; label: string; disabled: boolean };
+type SelectOption = {
+  value: string;
+  label: string;
+  disabled: boolean;
+  /** From `data-speed`, drawn as a lightning bolt after the label. */
+  speed?: string;
+};
 type SelectState = { value?: string; disabled: boolean; options: SelectOption[] };
 
 export function encodeRadixSelectValue(value: string): string {
@@ -22,6 +29,7 @@ export function readNativeSelectState(select: HTMLSelectElement): SelectState {
     value: option.value,
     label: option.label,
     disabled: option.disabled,
+    ...(option.dataset?.speed && { speed: option.dataset.speed }),
   }));
   const hasSelected = options.some((option) => option.value === select.value);
   return {
@@ -64,6 +72,7 @@ function EnhancedSelect({ source, triggerId }: { source: HTMLSelectElement; trig
   const selectedValue = state.options.some((option) => option.value === source.value)
     ? source.value
     : state.value;
+  const current = state.options.find((option) => option.value === selectedValue);
   const radixValue = selectedValue !== undefined ? encodeRadixSelectValue(selectedValue) : "";
 
   useEffect(() => observeNativeSelect(source, setState), [source]);
@@ -80,8 +89,8 @@ function EnhancedSelect({ source, triggerId }: { source: HTMLSelectElement; trig
     >
       <SelectTrigger id={triggerId} aria-label={selectLabel(source)}>
         <span className="ui-select-current">
-          {state.options.find((option) => option.value === selectedValue)?.label ??
-            "Select an option"}
+          {current?.label ?? "Select an option"}
+          <SpeedBolt speed={current?.speed} />
         </span>
       </SelectTrigger>
       <SelectContent>
@@ -90,6 +99,7 @@ function EnhancedSelect({ source, triggerId }: { source: HTMLSelectElement; trig
           return (
             <SelectItem key={itemValue} value={itemValue} disabled={option.disabled}>
               {option.label}
+              <SpeedBolt speed={option.speed} />
             </SelectItem>
           );
         })}

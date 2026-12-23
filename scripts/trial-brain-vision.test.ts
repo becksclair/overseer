@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { crc32, inflateSync } from "node:zlib";
 import { FIREWORKS_BRAIN_MODEL } from "../packages/brain-operator/src/index.ts";
+import { fireworksServedModel } from "../packages/operator-contract/src/index.ts";
 import {
   FIREWORKS_ENDPOINT,
   tapSseTelemetry,
@@ -157,7 +158,8 @@ function fixture() {
       method: "POST",
       redirect: "error",
       body: JSON.stringify({
-        model: FIREWORKS_BRAIN_MODEL,
+        model: fireworksServedModel(FIREWORKS_BRAIN_MODEL),
+        service_tier: "priority",
         reasoning_effort: "high",
         stream: true,
         ...body,

@@ -573,9 +573,9 @@ export type OperatorRuntimeOptions = Omit<
   operators: OperatorManagerContract & {
     /** Multi-driver managers can check the generation's own backend before a queue claim. */
     probeGeneration?(voiceSessionId: string, threadGeneration: number): Promise<void>;
-    /** Active Brain provider/model catalog entry for Operator effort settings. */
     brainSelection?(model: OperatorModelSelection): OperatorModelSelection;
-    brainCapabilities?(): import("@overseer/protocol").BrainCapabilities;
+    /** The models new chats can run, with the daemon's configured one first. */
+    brainChoices?(): import("@overseer/protocol").BrainChoice[];
   };
   t3Inspector?: T3ThreadWatcherOptions["inspector"];
   /** Optional plugin root override for loading bundled `skyphone` phone-call-only skills. */
@@ -5278,13 +5278,18 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   const phrases = createDesktopPhrases();
   /** A withdrawn phrase ends its task at once, while its last input can still be returning. */
   let phraseSettled: Promise<unknown> | undefined;
+  /** The Brain model a chat's first task will run on. */
+  const unboundBrainModel = (sessionId: string) =>
+    options.operators.brainSelection?.(operatorModel(ledger.sessionSettings(sessionId).desired));
   const desktopAccess = options.desktop
     ? new DesktopAccess({
         preview: options.desktop.preview,
         available(sessionId) {
           if (closing || !options.desktop?.installed()) return false;
           const binding = ledger.operatorBinding(sessionId);
-          return !binding || allowsWindowObservation(targetFromBinding(binding));
+          if (binding) return allowsWindowObservation(targetFromBinding(binding));
+          const model = unboundBrainModel(sessionId);
+          return !model || isForegroundSelection(model);
         },
         invalidate(sessionId) {
           options.openAiRealtime?.clearVisualSnapshot?.({
@@ -6610,9 +6615,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         if (generation?.driver === "brain") {
           const selected = binding
             ? targetFromBinding(binding).model
-            : options.operators.brainSelection?.(
-                operatorModel(ledger.sessionSettings(sessionId).desired),
-              );
+            : unboundBrainModel(sessionId);
           if (!selected) throw new Error("Brain model selection is unavailable");
           const current = modelChoice(selected);
           const capability = brainCapabilitiesFor(current.instanceId, current.model);
@@ -6622,7 +6625,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           if (choice) {
             if (!editable) throw new Error("Only the session owner can change Brain effort");
             if (choice.instanceId !== current.instanceId || choice.model !== current.model)
-              throw new Error("Reset the session to change the brain's model");
+              throw new Error("Start a new chat to change the brain's model");
             if (!choice.effort || !efforts.includes(choice.effort))
               throw new Error("Unsupported effort for this Brain model");
             if (
@@ -6676,8 +6679,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           omitted_models: provider.omittedModels,
           models: provider.models,
         })),
-      brainCapabilities:
-        options.brainCapabilities ?? (() => options.operators.brainCapabilities?.()),
+      brainChoices: () => options.operators.brainChoices?.() ?? [],
       handleGeminiMessage: handleGeminiControl,
       createGeminiEphemeralToken: options.createGeminiEphemeralToken,
       geminiEnabled: options.geminiEnabled,

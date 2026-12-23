@@ -5,7 +5,7 @@ import {
   FIREWORKS_1017_SERVED_MODEL,
 } from "@overseer/operator-contract";
 
-export const PRICING_VERSION = "2026-12-v6";
+export const PRICING_VERSION = "2026-12-v7";
 
 export const CONTEXT_TIER_272K = 272_000;
 
@@ -35,6 +35,8 @@ export type TokenPriceEntry = TokenPriceRates & {
   version: string;
   provider: string;
   modelMatch: string;
+  /** Applies only to requests sent on this tier. */
+  serviceTier?: string;
   billingMode: BillingMode;
   tiers?: readonly TokenPriceTier[];
   effectiveFrom: string;
@@ -92,10 +94,12 @@ function fireworksPrice(
   inputPerMillionUsd: number,
   cachedInputPerMillionUsd: number,
   outputPerMillionUsd: number,
+  serviceTier?: string,
 ): TokenPriceEntry {
   return tokenEntry({
     provider: "fireworks",
     modelMatch,
+    ...(serviceTier && { serviceTier }),
     billingMode: "api",
     inputPerMillionUsd,
     cachedInputPerMillionUsd,
@@ -124,6 +128,15 @@ export const TOKEN_PRICES: readonly TokenPriceEntry[] = [
   fireworksPrice(FIREWORKS_1017_MODEL, 1.2, 0.024, 4.8),
   fireworksPrice(FIREWORKS_SERVED_MODEL, 0.15, 0.003, 0.6),
   fireworksPrice(FIREWORKS_1017_SERVED_MODEL, 0.3, 0.006, 1.2),
+  // Other tiers name the served model. Usage may still carry the router they stand in for.
+  ...[FIREWORKS_BRAIN_MODEL, FIREWORKS_SERVED_MODEL].flatMap((model) => [
+    fireworksPrice(model, 0.1875, 0.00375, 0.75, "priority"),
+    fireworksPrice(model, 0.15, 0.003, 0.6, "standard"),
+  ]),
+  ...[FIREWORKS_1017_MODEL, FIREWORKS_1017_SERVED_MODEL].flatMap((model) => [
+    fireworksPrice(model, 0.375, 0.0075, 1.5, "priority"),
+    fireworksPrice(model, 0.3, 0.006, 1.2, "standard"),
+  ]),
   tokenEntry({
     provider: "anthropic",
     modelMatch: "claude-haiku",
@@ -562,6 +575,7 @@ export function resolveTokenPrice(
   provider: string,
   model: string,
   billingModeOverride?: BillingMode,
+  serviceTier?: string,
 ): TokenPriceEntry {
   const normalizedProvider = provider.trim().toLowerCase();
   const normalizedModel = cleanModel(model);
@@ -586,8 +600,9 @@ export function resolveTokenPrice(
       entry.provider === lookupProvider &&
       // A suffix can select a different speed tier. Accept only exact IDs or their short names.
       (lookupProvider === "fireworks"
-        ? entry.modelMatch === normalizedModel ||
-          entry.modelMatch.split("/").at(-1) === normalizedModel
+        ? entry.serviceTier === serviceTier &&
+          (entry.modelMatch === normalizedModel ||
+            entry.modelMatch.split("/").at(-1) === normalizedModel)
         : matchesModel(normalizedModel, entry.modelMatch)),
   );
   if (match) return match;
@@ -636,6 +651,7 @@ export function priceLlmUsage(input: {
   webSearchCalls?: number;
   provider: string;
   model: string;
+  serviceTier?: string | undefined;
   billingMode?: BillingMode;
   inputTokens: number;
   cachedInputTokens?: number;
@@ -648,7 +664,12 @@ export function priceLlmUsage(input: {
   unknownModel: boolean;
   appliedTierAbove: number | null;
 } {
-  const entry = resolveTokenPrice(input.provider, input.model, input.billingMode);
+  const entry = resolveTokenPrice(
+    input.provider,
+    input.model,
+    input.billingMode,
+    input.serviceTier,
+  );
   const billingMode = entry.billingMode ?? input.billingMode ?? "api";
   if (billingMode === "subscription") {
     return {

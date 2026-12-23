@@ -1,13 +1,14 @@
 import { expect, test } from "bun:test";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { BrainOperatorManager } from "./index.ts";
+import { BrainOperatorManager, type BrainUsageEvent } from "./index.ts";
 import {
   FIREWORKS_CONTEXT_WINDOW,
   fireworksRoute,
   foregroundCatalog,
   foregroundEfforts,
 } from "./fireworks.ts";
+import type { BrainSpeed } from "@overseer/operator-contract";
 import { requestedModel } from "./requested-model.ts";
 import { startCompletionsFixture } from "./testing/completions-fixture.ts";
 import { freshTestDirectory } from "./testing/test-directory.ts";
@@ -70,13 +71,13 @@ for (const [id, other, checkpoint] of [
     expect(foregroundEfforts(id)).toEqual(["none", "low", "high", "max"]);
     expect(foregroundCatalog(id).providers[0]?.models[0]).toMatchObject({
       id,
-      label: `DeepSeek V4.1 Flash ${checkpoint} Ultrafast`,
+      label: `DeepSeek V4.1 Flash${id === latest ? "" : " 1017"}`,
       options: [{ id: "reasoningEffort", values: ["none", "low", "high", "max"], default: "high" }],
     });
     expect(route.model).toMatchObject({
       id,
       provider: "fireworks",
-      name: `DeepSeek V4.1 Flash ${checkpoint} Ultrafast`,
+      name: `DeepSeek V4.1 Flash${id === latest ? "" : " 1017"}`,
       input: ["text", "image"],
       contextWindow: 1_048_576,
       maxTokens: 8192,
@@ -156,16 +157,19 @@ test("a plain Brain question survives an overloaded router, and only that refusa
   }
 });
 
-test("production Fireworks requests always set stream_options.include_usage and context_length_exceeded_behavior", async () => {
+test("Fireworks requests ask for usage and overflow errors, and only a chosen tier leaves Ultrafast", async () => {
   const key = join(await freshTestDirectory("fireworks-usage-"), "key");
   await writeFile(key, "fw_synthetic\n", { mode: 0o600 });
   const receivedBodies: Array<Record<string, unknown>> = [];
+  let saved: BrainSpeed | undefined;
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     async fetch(req) {
       const body = (await req.json()) as Record<string, unknown>;
       receivedBodies.push(body);
+      // The owner picks another speed while this request is answered. Its price must not change.
+      saved = saved === "standard" ? "priority" : "standard";
       const text = {
         model: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
         choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }],
@@ -187,27 +191,46 @@ test("production Fireworks requests always set stream_options.include_usage and 
       );
     },
   });
-  const manager = new BrainOperatorManager({
-    systemPrompt: "Synthetic usage test",
-    fireworksKeyFile: key,
-    fireworksTestBaseUrl: `http://127.0.0.1:${server.port}/v1`,
-  });
+  const served = "accounts/fireworks/models/deepseek-v4p1-flash-1214";
   try {
-    const operator = await manager.create("usage-test", 1, {
-      instanceId: "fireworks",
-      model: latest,
-      options: [{ id: "reasoningEffort", value: "high" }],
-    });
-    const events = await operator.events();
-    await operator.dispatch({ kind: "prompt", text: "Hello", commandId: "u1" });
-    for await (const event of events) {
-      if (["completed", "failed", "cancelled"].includes(event.kind)) break;
+    for (const speed of [undefined, "ultrafast", "priority", "standard"] as const) {
+      const tier = speed === "ultrafast" ? undefined : speed;
+      saved = speed;
+      receivedBodies.length = 0;
+      const usage: BrainUsageEvent[] = [];
+      const manager = new BrainOperatorManager({
+        systemPrompt: "Synthetic usage test",
+        fireworksKeyFile: key,
+        fireworksTestBaseUrl: `http://127.0.0.1:${server.port}/v1`,
+        speed: (model) => (model === latest ? saved : undefined),
+        onUsage: (event) => usage.push(event),
+      });
+      try {
+        const operator = await manager.create("usage-test", 1, {
+          instanceId: "fireworks",
+          model: latest,
+          options: [{ id: "reasoningEffort", value: "high" }],
+        });
+        const events = await operator.events();
+        await operator.dispatch({ kind: "prompt", text: "Hello", commandId: "u1" });
+        let last: string | undefined;
+        for await (const event of events) {
+          last = event.kind;
+          if (["completed", "failed", "cancelled"].includes(event.kind)) break;
+        }
+        expect(last).toBe("completed");
+        expect(receivedBodies).toHaveLength(1);
+        expect(receivedBodies[0]?.stream_options).toEqual({ include_usage: true });
+        expect(receivedBodies[0]?.context_length_exceeded_behavior).toBe("error");
+        expect(receivedBodies[0]?.model).toBe(tier ? served : latest);
+        expect(receivedBodies[0]?.service_tier).toBe(tier === "standard" ? undefined : tier);
+        expect(usage).toMatchObject([{ model: latest, servedModel: served }]);
+        expect(usage[0]?.serviceTier).toBe(tier);
+      } finally {
+        await manager.close();
+      }
     }
-    expect(receivedBodies).toHaveLength(1);
-    expect(receivedBodies[0]?.stream_options).toEqual({ include_usage: true });
-    expect(receivedBodies[0]?.context_length_exceeded_behavior).toBe("error");
   } finally {
-    await manager.close();
     server.stop(true);
   }
 });

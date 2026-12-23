@@ -1,5 +1,5 @@
 import { deviceCalendar, type DeviceCalendar } from "./device-calendar.ts";
-import { standingInstructionChangeSchema } from "@overseer/protocol";
+import { chosenBrain, standingInstructionChangeSchema } from "@overseer/protocol";
 import { liveStandingGuidance, bindStandingTools, standingTools } from "./standing-instructions.ts";
 import { PUBLIC_WEB_TOOL_NAMES } from "./public-web-verify.ts";
 import { isCoordinates } from "./phone-places.ts";
@@ -80,7 +80,7 @@ import {
   type ObsidianReadBinding,
 } from "./obsidian-read.ts";
 import type {
-  BrainCapabilities,
+  BrainChoice,
   CameraSettings,
   CameraSettingsUpdate,
   PhoneLineSettings,
@@ -758,8 +758,8 @@ export type ControlServiceOptions = {
   threadModel?: (sessionId: string, choice?: SessionModelUpdate) => Promise<SessionModel>;
   /** Live operator model catalog for the settings capabilities response. */
   operatorCatalog?: (search?: string) => Promise<SettingsCapabilities["operator"]["providers"]>;
-  /** Active Brain provider/model catalog entry for settings capabilities. */
-  brainCapabilities?: () => BrainCapabilities | undefined;
+  /** Brain models new chats can run, with the daemon's configured one first. */
+  brainChoices?: () => BrainChoice[];
   prepareSession?: (session: SessionBootstrap) => Promise<PreparedSession>;
   /** Clears in-process state of the generation a committed Reset superseded. */
   afterReset?: (sessionId: string) => void;
@@ -3778,7 +3778,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
             options.onError?.(error);
           }
         const includeBrain = url.searchParams.get("includeBrain") === "1";
-        const brain = includeBrain ? options.brainCapabilities?.() : undefined;
+        const brains = (includeBrain && options.brainChoices?.()) || [];
+        const chosen = chosenBrain(ledger.defaultSettings().settings.operator.options, brains);
+        // An installed phone app from before model choices refuses fields it does not know.
+        const { speeds: _speeds, note: _note, ...brain } = chosen ?? {};
+        const offered = url.searchParams.get("brainChoices") === "1" && brains.length > 0;
         return json({
           ...SETTINGS_CAPABILITIES_BASE,
           realtime: {
@@ -3787,7 +3791,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
           },
           personas: ledger.personaCatalog(),
           operator,
-          ...(brain && { brain }),
+          ...(chosen && { brain }),
+          ...(offered && { brains }),
         });
       }
       if (url.pathname === "/v1/settings/standing-instructions") {

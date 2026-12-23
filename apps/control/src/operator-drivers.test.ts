@@ -18,7 +18,13 @@ import {
 } from "@overseer/brain-operator/testing/completions";
 import { fixtureAnthropicCredentials } from "@overseer/brain-operator/testing/anthropic";
 import { OPENAI_LIVE_CALL_RULES, OPERATOR_RUNTIME_CONTRACT } from "@overseer/personas";
-import { DEFAULT_VOICE_SETTINGS } from "@overseer/protocol";
+import {
+  chosenBrainSpeed,
+  DEFAULT_OPERATOR_SETTINGS,
+  DEFAULT_VOICE_SETTINGS,
+  type OperatorSettings,
+  withBrainChoice,
+} from "@overseer/protocol";
 import { PROCEDURE_DISCOVERY_PROMPT } from "./learning/discovery.ts";
 import { Ledger } from "./ledger.ts";
 import {
@@ -28,10 +34,12 @@ import {
   brainEffortOverride,
   brainForegroundPrompt,
   brainFromEnvironment,
+  brainSpeedLookup,
   DEFAULT_BRAIN_MODEL,
   driverOf,
   anthropicBrainKeyFromEnvironment,
   fireworksKeyFromEnvironment,
+  fireworksServiceTierFromEnvironment,
   type GenerationDriver,
   ollamaCloudFromEnvironment,
   OperatorDrivers,
@@ -130,6 +138,13 @@ describe("operator drivers", () => {
     ])
       expect(() => fireworksKeyFromEnvironment(invalid)).toThrow("Fireworks");
   });
+  test("only an explicit priority leaves the live Ultrafast router", () => {
+    const name = "OVERSEER_FIREWORKS_SERVICE_TIER";
+    for (const live of [{}, { [name]: "" }, { [name]: "ultrafast" }])
+      expect(fireworksServiceTierFromEnvironment(live)).toBeUndefined();
+    expect(fireworksServiceTierFromEnvironment({ [name]: "priority" })).toBe("priority");
+    expect(() => fireworksServiceTierFromEnvironment({ [name]: "fast" })).toThrow(name);
+  });
   test("a Claude Brain needs its own key file and ignores every other credential", () => {
     const selected = {
       OVERSEER_BRAIN_MODEL: "claude-sonnet-5-6",
@@ -190,7 +205,7 @@ describe("operator drivers", () => {
       );
       expect(configured.foreground).toEqual({ provider: "anthropic", model: model! });
       const drivers = new OperatorDrivers(fakeT3().manager, configured, pinned);
-      expect(drivers.brainCapabilities()).toMatchObject({
+      expect(drivers.brainChoices()[0]).toMatchObject({
         provider: "anthropic",
         model,
         model_label: label,
@@ -267,6 +282,84 @@ describe("operator drivers", () => {
       await rm(directory, { force: true, recursive: true });
     }
   });
+  test("new chats run the model saved in Settings and keep each model's own speed", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "brain-choice-"));
+    const key = join(directory, "api.key");
+    await writeFile(key, "fw_test-only\n", { mode: 0o600 });
+    const environment = {
+      OVERSEER_BRAIN_MODEL: latest,
+      OVERSEER_FIREWORKS_KEY_FILE: key,
+      OVERSEER_BRAIN_CREDENTIALS: await fixtureCredentials(),
+    };
+    // The values an upgraded install already holds. They must not switch its model or speed.
+    let saved: OperatorSettings = {
+      ...DEFAULT_OPERATOR_SETTINGS,
+      provider_instance_id: "codex-overseer",
+    };
+    const configured = brainFromEnvironment(environment, NO_TRANSCRIPTS);
+    const drivers = new OperatorDrivers(
+      fakeT3().manager,
+      configured,
+      pinned,
+      undefined,
+      () => saved.options,
+    );
+    const selected = () => drivers.brainSelection({ ...T3_MODEL, options: saved.options });
+    try {
+      expect(selected()).toMatchObject({ instanceId: "fireworks", model: latest });
+
+      saved = withBrainChoice(saved, "gpt-6.1-terra", "priority");
+      expect(selected()).toEqual({
+        instanceId: "openai-codex",
+        model: "gpt-6.1-terra",
+        options: [{ id: "reasoningEffort", value: "low" }],
+      });
+      expect(
+        (await drivers.create("voice-1", 2, { ...T3_MODEL, options: saved.options }, "full-access"))
+          .target.model,
+      ).toEqual(selected());
+      // Back on DeepSeek, Terra's speed stays with Terra.
+      saved = withBrainChoice(saved, latest, "ultrafast");
+      expect(selected()).toMatchObject({ instanceId: "fireworks", model: latest });
+      const [deepseek, terra] = drivers.brainChoices();
+      expect(chosenBrainSpeed(saved.options, deepseek!)).toBe("ultrafast");
+      expect(chosenBrainSpeed(saved.options, terra!)).toBe("priority");
+
+      saved = withBrainChoice(saved, "claude-sonnet-5-6", undefined);
+      expect(selected()).toMatchObject({ model: latest });
+
+      // Without its credential, Terra is neither offered nor given to a new chat.
+      saved = withBrainChoice(saved, "gpt-6.1-terra", "priority");
+      await writeFile(environment.OVERSEER_BRAIN_CREDENTIALS, "{}");
+      expect(drivers.brainChoices().map((choice) => choice.model)).toEqual([latest]);
+      expect(selected()).toMatchObject({ instanceId: "fireworks", model: latest });
+    } finally {
+      await drivers.close();
+      await rm(directory, { force: true, recursive: true });
+    }
+  });
+  test("the environment's speed wins over the saved one, so tests keep their price", () => {
+    const terra = "gpt-6.1-terra";
+    const cheap = { OVERSEER_FIREWORKS_SERVICE_TIER: "priority" };
+    const live = { OVERSEER_FIREWORKS_SERVICE_TIER: "ultrafast" };
+    const codex = { OVERSEER_BRAIN_SERVICE_TIER: "ultrafast" };
+    for (const [environment, saved, model, expected] of [
+      [{}, undefined, latest, "ultrafast"],
+      [{}, "priority", latest, "priority"],
+      [{}, "standard", latest, "standard"],
+      [{}, undefined, terra, "standard"],
+      [{}, "priority", terra, "priority"],
+      [{}, "ultrafast", terra, "standard"],
+      [cheap, "ultrafast", latest, "priority"],
+      [cheap, undefined, terra, "standard"],
+      [live, "priority", latest, "ultrafast"],
+      [codex, undefined, "gpt-6.2-sol", "ultrafast"],
+      [codex, undefined, terra, "standard"],
+    ] as const) {
+      const { options } = withBrainChoice(DEFAULT_OPERATOR_SETTINGS, model, saved);
+      expect(brainSpeedLookup(environment, () => options)(model)).toBe(expected);
+    }
+  });
   test("Fireworks uses supported session efforts and falls back to high for unsupported ones", async () => {
     const directory = await mkdtemp(join(tmpdir(), "fireworks-driver-"));
     const key = join(directory, "api.key");
@@ -283,11 +376,16 @@ describe("operator drivers", () => {
     );
     const drivers = new OperatorDrivers(t3.manager, configured, pinned);
     try {
-      expect(drivers.brainCapabilities()).toEqual({
+      expect(drivers.brainChoices().map((choice) => choice.model)).toEqual([
+        model,
+        latest,
+        "gpt-6.1-terra",
+      ]);
+      expect(drivers.brainChoices()[0]).toMatchObject({
         provider: FIREWORKS_PROVIDER,
         provider_label: "Fireworks",
         model,
-        model_label: "DeepSeek V4.1 Flash 1017 Ultrafast",
+        model_label: "DeepSeek V4.1 Flash 1017",
         effort: {
           id: "reasoningEffort",
           values: ["none", "low", "high", "max"],
@@ -430,7 +528,7 @@ describe("operator drivers", () => {
       provider: FIREWORKS_PROVIDER,
       provider_label: "Fireworks",
       model: latest,
-      model_label: "DeepSeek V4.1 Flash 1214 Ultrafast",
+      model_label: "DeepSeek V4.1 Flash",
       effort: {
         id: "reasoningEffort",
         values: ["none", "low", "high", "max"],

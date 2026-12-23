@@ -487,7 +487,14 @@ test("only an explicit fork sets the daemon checkpoint and disables instant conn
     OVERSEER_BACKGROUND_INSTANCE: "codexo",
     OVERSEER_WHATSAPP_UNREAD: "1",
   });
-  expect(inherited).toEqual({ OVERSEER_WHATSAPP_UNREAD: "0", OVERSEER_WEATHER_SUMMARY: "0" });
+  expect(inherited).toEqual({
+    OVERSEER_FIREWORKS_SERVICE_TIER: "priority",
+    OVERSEER_WHATSAPP_UNREAD: "0",
+    OVERSEER_WEATHER_SUMMARY: "0",
+  });
+  expect(selftestEnvironment({ OVERSEER_FIREWORKS_SERVICE_TIER: "ultrafast" })).toMatchObject({
+    OVERSEER_FIREWORKS_SERVICE_TIER: "ultrafast",
+  });
   const env = (...args: string[]): NodeJS.ProcessEnv => ({
     ...inherited,
     ...selftestCallEnv(parseVoiceSelftestOptions(["--converse", "8799", ...args]), "/evidence"),

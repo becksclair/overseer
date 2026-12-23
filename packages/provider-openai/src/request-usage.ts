@@ -6,6 +6,7 @@ export type UsageOwner = { voiceSessionId: string } & (
 export type AuxiliaryUsage = {
   provider: string;
   model: string;
+  serviceTier?: string;
   createdAt: string;
   requestId: string;
   inputTokens: number;

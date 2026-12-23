@@ -1218,6 +1218,18 @@ export const brainCapabilitiesSchema = z
   .strict();
 export type BrainCapabilities = z.infer<typeof brainCapabilitiesSchema>;
 
+export const BRAIN_SPEEDS = ["standard", "priority", "ultrafast"] as const;
+export const brainSpeedSchema = z.enum(BRAIN_SPEEDS);
+export type BrainSpeed = z.infer<typeof brainSpeedSchema>;
+/** A Brain model the daemon has credentials for. `speeds` lists the usual speed first. */
+export const brainChoiceSchema = brainCapabilitiesSchema.extend({
+  speeds: z
+    .array(z.strictObject({ id: brainSpeedSchema, note: z.string().min(1).max(256).optional() }))
+    .max(BRAIN_SPEEDS.length),
+  note: z.string().min(1).max(256).optional(),
+});
+export type BrainChoice = z.infer<typeof brainChoiceSchema>;
+
 export const settingsCapabilitiesSchema = z
   .object({
     schema_version: z.literal(SETTINGS_SCHEMA_VERSION),
@@ -1315,6 +1327,8 @@ export const settingsCapabilitiesSchema = z
       .strict(),
     /** Active Brain provider/model catalog entry for Operator effort settings. */
     brain: brainCapabilitiesSchema.optional(),
+    /** Every model new chats can run, the daemon's configured one first. */
+    brains: z.array(brainChoiceSchema).min(1).max(16).optional(),
     application: z
       .object({
         live: z.array(z.string().min(1)),
@@ -1381,6 +1395,39 @@ export function resolveBrainEffort(
       : values[0];
   const value = requested !== undefined && values.includes(requested) ? requested : fallback;
   return { id, values, value, hasOption: raw !== undefined };
+}
+
+const BRAIN_MODEL_OPTION = "brainModel";
+/** Each model keeps its own speed, so switching models never carries a speed across. */
+const brainSpeedOption = (model: string) => `brainSpeed:${model}`;
+
+/**
+ * The Brain model these settings choose, or the daemon's own default, listed first, when they name
+ * none it can run. The older `provider_instance_id` and `model` fields never choose it.
+ */
+export function chosenBrain<T extends { model: string }>(
+  options: OperatorSettings["options"],
+  choices: readonly T[],
+): T | undefined {
+  const model = options.find((option) => option.id === BRAIN_MODEL_OPTION)?.value;
+  return choices.find((choice) => choice.model === model) ?? choices[0];
+}
+
+export function chosenBrainSpeed(
+  options: OperatorSettings["options"],
+  { model, speeds }: Pick<BrainChoice, "model" | "speeds">,
+): BrainSpeed | undefined {
+  const saved = options.find((option) => option.id === brainSpeedOption(model))?.value;
+  return (speeds.find((speed) => speed.id === saved) ?? speeds[0])?.id;
+}
+
+export function withBrainChoice(
+  operator: OperatorSettings,
+  model: string,
+  speed: string | undefined,
+): OperatorSettings {
+  const chosen = withOperatorOption(operator, BRAIN_MODEL_OPTION, model);
+  return speed ? withOperatorOption(chosen, brainSpeedOption(model), speed) : chosen;
 }
 
 /**

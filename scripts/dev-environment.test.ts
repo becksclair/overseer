@@ -57,6 +57,7 @@ describe("development environment", () => {
       OVERSEER_DATABASE: "/tmp/chosen.sqlite",
       OVERSEER_DESKTOP_DEV_PORT: "4568",
       OVERSEER_DESKTOP_DEV_URL: "http://localhost:4568",
+      OVERSEER_FIREWORKS_SERVICE_TIER: "priority",
       OVERSEER_PORT: "4567",
       OVERSEER_PROJECT_DIR: "/worktree",
     });

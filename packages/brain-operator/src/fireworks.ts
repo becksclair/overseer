@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { feature } from "bun:bundle";
 import type { DesktopAdapterRecord } from "./testing/desktop-provider-meter.ts";
 import type { guestExperiment } from "./testing/desktop-experiment.ts";
@@ -13,9 +14,9 @@ import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completio
 import { fireworksProvider } from "@earendil-works/pi-ai/providers/fireworks";
 import {
   FIREWORKS_1017_MODEL,
-  FIREWORKS_1017_SERVED_MODEL,
   FIREWORKS_BRAIN_MODEL,
-  FIREWORKS_SERVED_MODEL,
+  fireworksServedModel,
+  type BrainSpeed,
   type OperatorCatalog,
   type OperatorModelSelection,
 } from "@overseer/operator-contract";
@@ -32,6 +33,13 @@ const evaluation: ReturnType<typeof guestExperiment> = feature("DESKTOP_COMPARIS
   : undefined;
 export const FOREGROUND_PROVIDER = evaluation?.provider ?? FIREWORKS_PROVIDER;
 export const FOREGROUND_MODEL = evaluation?.model ?? FIREWORKS_BRAIN_MODEL;
+
+/** The tier one request is sent and billed on. Set around the request, so both always agree. */
+export const requestTier = new AsyncLocalStorage<BrainSpeed | undefined>();
+/** Unset keeps the Ultrafast router. The comparison arm measures it, so it never leaves it. */
+export function fireworksTier(speed: BrainSpeed | undefined): BrainSpeed | undefined {
+  return evaluation || speed === "ultrafast" ? undefined : speed;
+}
 
 /** Synthetic evaluation permits exactly one arm. Production can also resume the earlier router. */
 export function isForegroundModel(id: string | undefined): boolean {
@@ -100,10 +108,10 @@ function foregroundModel(
   baseUrl = ENDPOINT,
 ): Model<"openai-completions"> {
   if (!isForegroundModel(id)) throw new Error("Unrecognized foreground model");
-  const checkpoint = id === FIREWORKS_1017_MODEL ? "1017" : "1214";
+  const older = id === FIREWORKS_1017_MODEL ? " 1017" : "";
   return {
     id,
-    name: terra ? "GPT-6.1 Terra" : `DeepSeek V4.1 Flash ${checkpoint} Ultrafast`,
+    name: terra ? "GPT-6.1 Terra" : `DeepSeek V4.1 Flash${older}`,
     api: "openai-completions",
     provider: FOREGROUND_PROVIDER,
     baseUrl,
@@ -177,7 +185,8 @@ const fields = new Set([
   "stream",
   "stream_options",
   tokenLimit,
-  ...(terra ? ["service_tier", "store"] : ["context_length_exceeded_behavior"]),
+  "service_tier",
+  terra ? "store" : "context_length_exceeded_behavior",
   "reasoning_effort",
 ]);
 const desktopFields = new Set([...fields, "parallel_tool_calls"]);
@@ -186,8 +195,7 @@ const desktopFields = new Set([...fields, "parallel_tool_calls"]);
 function pinnedApi(id: string): ProviderStreams {
   const api = openAICompletionsApi();
   if (terra) return api;
-  const expected =
-    id === FIREWORKS_1017_MODEL ? FIREWORKS_1017_SERVED_MODEL : FIREWORKS_SERVED_MODEL;
+  const expected = fireworksServedModel(id);
   type Observer = NonNullable<StreamOptions["onProviderStreamEvent"]>;
   const check =
     (next?: Observer): Observer =>
@@ -331,6 +339,11 @@ export function fireworksRoute(
               body.service_tier = "priority";
               body.store = false;
             } else body.context_length_exceeded_behavior = "error";
+            const tier = requestTier.getStore();
+            if (tier) {
+              body.model = fireworksServedModel(id);
+              if (tier !== "standard") body.service_tier = tier;
+            }
           },
         },
         observation?.admit,

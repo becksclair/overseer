@@ -1658,12 +1658,21 @@ export function createPublicWebVerifyBinding(
     return { ok: false, reason: `Too many redirects (max ${hopLimit}).` };
   }
 
-  async function runSearchApi(
+  /** The provider sometimes answers at once with no sources, and the same query then works. */
+  async function runSearchApi(query: string, maxResults: number, signal: AbortSignal) {
+    const first = await searchApiOnce(query, maxResults, signal);
+    if (!("empty" in first) || signal.aborted || lookupsUsed >= maxLookups) return first;
+    lookupsUsed += 1;
+    return searchApiOnce(query, maxResults, signal);
+  }
+
+  async function searchApiOnce(
     query: string,
     maxResults: number,
     signal: AbortSignal,
   ): Promise<
-    { backend: "brave" | "openai"; results: PublicWebSearchResultItem[] } | { denied: string }
+    | { backend: "brave" | "openai"; results: PublicWebSearchResultItem[] }
+    | { denied: string; empty?: true }
   > {
     if (!braveKey && !openAiKey) return { denied: "Public web search is not configured." };
     const createdAt = new Date().toISOString();
@@ -1743,7 +1752,10 @@ export function createPublicWebVerifyBinding(
         const results = openAiResults(payload, maxResults);
         return results.length
           ? { backend: "openai", results }
-          : { denied: "No usable public search results. The search provider may be unavailable." };
+          : {
+              denied: "No usable public search results. The search provider may be unavailable.",
+              empty: true,
+            };
       }
       const parsed = JSON.parse(new TextDecoder().decode(bytes)) as {
         web?: { results?: Array<{ title?: unknown; url?: unknown; description?: unknown }> };

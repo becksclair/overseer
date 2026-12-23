@@ -1662,7 +1662,7 @@ describe("operator reasoning choice", () => {
       provider: "fireworks",
       provider_label: "Fireworks",
       model: "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
-      model_label: "DeepSeek V4.1 Flash 1214 Ultrafast",
+      model_label: "DeepSeek V4.1 Flash",
       effort: {
         id: "reasoningEffort",
         values: ["none", "low", "high", "max"],

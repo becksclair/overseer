@@ -54,6 +54,7 @@ import {
   type OperatorContract,
   type OperatorDeletionResult,
   type OperatorDispatchContext,
+  type BrainSpeed,
   type OperatorEvent,
   type OperatorManagerContract,
   type OperatorModelSelection,
@@ -103,6 +104,8 @@ import {
   FOREGROUND_MODEL,
   FOREGROUND_PROVIDER,
   fireworksRoute,
+  fireworksTier,
+  requestTier,
   isForegroundSelection,
   separateFireworksAnswer,
 } from "./fireworks.ts";
@@ -199,6 +202,8 @@ export type BrainUsageEvent = {
   provider: string;
   model: string;
   servedModel?: string;
+  /** The tier the request paid for, when it was not the model's usual one. */
+  serviceTier?: string;
   providerSessionId: string;
   inputTokens: number;
   cachedInputTokens: number;
@@ -269,6 +274,11 @@ export type BrainOperatorOptions = {
   projectId?: string;
   /** Replaces the provider endpoint, for loopback tests only. */
   baseUrl?: string;
+  /**
+   * The speed chosen for a model, read before each request so a change applies at once. Unset
+   * keeps each provider's usual one. On the Codex models it covers foreground threads only.
+   */
+  speed?: (model: string) => BrainSpeed | undefined;
   /**
    * Durable transcript. With it, every admission, message and reported event is committed before
    * it takes effect, and `bind` resumes a thread from an earlier daemon.
@@ -651,6 +661,14 @@ export class BrainOperatorManager implements OperatorManagerContract {
           ? (claude?.fetchWhile(admit) ?? admittedFetch(admit, keyed?.fetch ?? pinned))
           : (keyed?.fetch ?? pinned),
         ...(keyed && { streamOptions: keyed.streamOptions, efforts: keyed.efforts }),
+        ...(fireworks && { serviceTier: () => fireworksTier(this.#options.speed?.(model.model)) }),
+        ...(model.instanceId === BRAIN_PROVIDER &&
+          usageSurfaceForThread(threadId) === "brain" && {
+            serviceTier: () => {
+              const speed = this.#options.speed?.(model.model);
+              return speed === "standard" ? undefined : speed;
+            },
+          }),
         // Attachments and computer use check their images on the Fireworks request itself.
         ...(fireworks && { computerRoute: tap?.route(fireworks) ?? fireworks }),
         transcripts,
@@ -1193,6 +1211,8 @@ type OperatorDeps = {
   /** An ephemeral child's `EphemeralOptions.admit`, asked after the credential check. */
   admit?: () => boolean;
   fetch: typeof globalThis.fetch | undefined;
+  /** The tier the next request pays for, when it is not the model's usual one. */
+  serviceTier?: () => BrainSpeed | undefined;
   /** Request options fixed by the route, applied over the agent's own. */
   streamOptions?: Record<string, unknown>;
   transcripts: BrainTranscripts | undefined;
@@ -1294,6 +1314,7 @@ class BrainOperator implements OperatorContract {
   readonly #commands = new WeakMap<AgentMessage, string>();
   readonly #usageCalls = new WeakMap<AgentMessage, UsageCall>();
   #reportedCostUsd?: number;
+  #requestTier?: BrainSpeed;
   /** 1-based sequence of each committed message in the thread's full raw history. */
   readonly #messageSequences = new WeakMap<AgentMessage, number>();
   #messageCount = 0;
@@ -1484,88 +1505,102 @@ class BrainOperator implements OperatorContract {
       // SSE until the live WebSocket gate passes.
       streamFn: (m, ctx, options) => {
         if (deps.budget) options?.signal?.throwIfAborted();
-        const streamOptions = {
-          ...options,
-          transport: "sse",
-          ...(deps.fetch && { fetch: deps.fetch }),
-          ...deps.streamOptions,
-          ...deps.budget?.request(m.maxTokens, options?.maxTokens),
-        } as typeof options;
-        this.#reportedCostUsd = undefined;
-        if (streamOptions)
-          observeFee(streamOptions, (usd) => {
-            this.#reportedCostUsd = usd;
-          });
-        if (this.#observation) {
-          if (this.#desktopStart !== undefined)
-            ctx = {
-              ...ctx,
-              messages: ctx.messages.filter((message) => !this.#abandonedDesktop.has(message)),
-            };
-          this.#observation.onUsage = (answer) => {
-            this.#emitUsage(
-              answer,
-              usageSurfaceForThread(this.target.threadId),
-              this.#reportedCostUsd,
-            );
-            this.#reportedCostUsd = undefined;
-          };
-          return this.#observation.stream(ctx, streamOptions);
-        }
-        if (this.#attachments) {
-          const { blocks, tokens, images } = this.#attachments;
-          const context = this.#withDialogue(ctx);
-          const last = context.messages.at(-1);
-          const available = Math.min(
-            this.#compactionThresholds(m).compactAtTokens,
-            m.contextWindow - m.maxTokens,
-          );
-          if (
-            last?.role !== "user" ||
-            !deps.computerRoute ||
-            estimateMessagesTokens(context.messages) + tokens > available
-          ) {
-            throw new Error(ATTACHMENT_OVERFLOW);
-          }
-          const content =
-            typeof last.content === "string"
-              ? [{ type: "text" as const, text: last.content }]
-              : last.content;
-          return deps.models.streamSimple(
-            m,
-            {
-              ...context,
-              messages: [
-                ...context.messages.slice(0, -1),
-                { ...last, content: [...content, ...blocks] },
-              ],
-            },
-            {
-              ...streamOptions,
-              fetch: deps.computerRoute.fetchFor({
-                image: images.length > 0,
-                admit: () => !options?.signal?.aborted,
-                validate(body) {
-                  const messages = body.messages as { role: string; content: unknown }[];
-                  const final = messages.at(-1);
-                  const sent = Array.isArray(final?.content)
-                    ? final.content.filter((part) => part.type === "image_url")
-                    : [];
-                  if (
-                    final?.role !== "user" ||
-                    sent.length !== images.length ||
-                    sent.some((part, i) => part.image_url?.url !== images[i])
-                  )
-                    throw new Error("Unexpected attachment image");
-                },
+        // Read once, so a speed saved while this request streams changes neither it nor its price.
+        const serviceTier = deps.serviceTier?.();
+        this.#requestTier = serviceTier;
+        return requestTier.run(serviceTier, () => {
+          const streamOptions = {
+            ...options,
+            transport: "sse",
+            ...(deps.fetch && { fetch: deps.fetch }),
+            ...deps.streamOptions,
+            // The Fireworks route applies its own tier, together with the model it must name.
+            ...(serviceTier &&
+              this.target.model.instanceId === BRAIN_PROVIDER && {
+                onPayload: async (body: unknown, requested: typeof m) => ({
+                  ...(((await options?.onPayload?.(body, requested)) ?? body) as object),
+                  service_tier: serviceTier,
+                }),
               }),
-            },
-          );
-        }
-        if (deps.budget || !this.#compactionEnabled()) {
-          return deps.models.streamSimple(m, this.#withDialogue(ctx), streamOptions);
-        }
-        return this.#streamWithOverflowRetry(m, ctx, streamOptions);
+            ...deps.budget?.request(m.maxTokens, options?.maxTokens),
+          } as typeof options;
+          this.#reportedCostUsd = undefined;
+          if (streamOptions)
+            observeFee(streamOptions, (usd) => {
+              this.#reportedCostUsd = usd;
+            });
+          if (this.#observation) {
+            if (this.#desktopStart !== undefined)
+              ctx = {
+                ...ctx,
+                messages: ctx.messages.filter((message) => !this.#abandonedDesktop.has(message)),
+              };
+            this.#observation.onUsage = (answer) => {
+              this.#emitUsage(
+                answer,
+                usageSurfaceForThread(this.target.threadId),
+                this.#reportedCostUsd,
+                this.#requestTier,
+              );
+              this.#reportedCostUsd = undefined;
+            };
+            return this.#observation.stream(ctx, streamOptions);
+          }
+          if (this.#attachments) {
+            const { blocks, tokens, images } = this.#attachments;
+            const context = this.#withDialogue(ctx);
+            const last = context.messages.at(-1);
+            const available = Math.min(
+              this.#compactionThresholds(m).compactAtTokens,
+              m.contextWindow - m.maxTokens,
+            );
+            if (
+              last?.role !== "user" ||
+              !deps.computerRoute ||
+              estimateMessagesTokens(context.messages) + tokens > available
+            ) {
+              throw new Error(ATTACHMENT_OVERFLOW);
+            }
+            const content =
+              typeof last.content === "string"
+                ? [{ type: "text" as const, text: last.content }]
+                : last.content;
+            return deps.models.streamSimple(
+              m,
+              {
+                ...context,
+                messages: [
+                  ...context.messages.slice(0, -1),
+                  { ...last, content: [...content, ...blocks] },
+                ],
+              },
+              {
+                ...streamOptions,
+                fetch: deps.computerRoute.fetchFor({
+                  image: images.length > 0,
+                  admit: () => !options?.signal?.aborted,
+                  validate(body) {
+                    const messages = body.messages as { role: string; content: unknown }[];
+                    const final = messages.at(-1);
+                    const sent = Array.isArray(final?.content)
+                      ? final.content.filter((part) => part.type === "image_url")
+                      : [];
+                    if (
+                      final?.role !== "user" ||
+                      sent.length !== images.length ||
+                      sent.some((part, i) => part.image_url?.url !== images[i])
+                    )
+                      throw new Error("Unexpected attachment image");
+                  },
+                }),
+              },
+            );
+          }
+          if (deps.budget || !this.#compactionEnabled()) {
+            return deps.models.streamSimple(m, this.#withDialogue(ctx), streamOptions);
+          }
+          return this.#streamWithOverflowRetry(m, ctx, streamOptions);
+        });
       },
     });
     this.#defaultModel = deps.model;
@@ -2360,6 +2395,7 @@ class BrainOperator implements OperatorContract {
               message,
               usageSurfaceForThread(this.target.threadId),
               this.#reportedCostUsd,
+              this.#requestTier,
             );
         }
         // Every message is kept, aborted ones included; only finalized text is offered for capture.
@@ -2486,7 +2522,8 @@ class BrainOperator implements OperatorContract {
   #emitUsage(
     message: AssistantMessage,
     surface: BrainUsageSurface,
-    reportedCostUsd?: number,
+    reportedCostUsd: number | undefined,
+    serviceTier: BrainSpeed | undefined,
   ): void {
     const sink = this.#deps.onUsage;
     if (!sink) return;
@@ -2500,6 +2537,7 @@ class BrainOperator implements OperatorContract {
       provider: message.provider || this.#deps.model.provider,
       model: message.model || this.#deps.model.id,
       ...(message.responseModel ? { servedModel: message.responseModel } : {}),
+      ...(serviceTier && { serviceTier }),
       providerSessionId: this.#sessionId,
       inputTokens: usage?.input ?? 0,
       cachedInputTokens: usage?.cacheRead ?? 0,
@@ -2667,16 +2705,15 @@ class BrainOperator implements OperatorContract {
       observeFee(summaryOptions, (usd) => {
         fee = usd;
       });
-      const stream = this.#deps.models.streamSimple(
-        this.#deps.model,
-        summaryContext,
-        summaryOptions,
+      const tier = this.#deps.serviceTier?.();
+      const stream = requestTier.run(tier, () =>
+        this.#deps.models.streamSimple(this.#deps.model, summaryContext, summaryOptions),
       );
       const reply = await stream.result();
       if (this.#deps.model.provider === FOREGROUND_PROVIDER) {
         separateFireworksAnswer(reply);
       }
-      this.#emitUsage(reply, "compaction", fee);
+      this.#emitUsage(reply, "compaction", fee, tier);
       if (reply.stopReason !== "error" && reply.stopReason !== "aborted") {
         const text = textOf(reply).trim();
         if (text) return text;

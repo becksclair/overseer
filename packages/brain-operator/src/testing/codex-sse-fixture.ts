@@ -32,6 +32,8 @@ export type FixtureRequest = {
   /** The model and reasoning effort the request asked for. */
   model: string | undefined;
   reasoningEffort: string | undefined;
+  /** The processing tier the request asked for, if any. */
+  serviceTier: string | undefined;
   /** Signed reasoning items replayed in the input, by their encrypted content, oldest first. */
   signedReasoning: string[];
 };
@@ -86,6 +88,7 @@ export function startCodexSseFixture() {
         input?: Item[];
         model?: string;
         prompt_cache_key?: string;
+        service_tier?: string;
         reasoning?: { effort?: string };
         tools?: Item[];
       };
@@ -105,6 +108,7 @@ export function startCodexSseFixture() {
           .map((i) => lastUser([{ ...i, role: "user" }])),
         authorization: req.headers.get("authorization"),
         model: body.model,
+        serviceTier: body.service_tier,
         // Pi sends the chosen effort as a trailing configuration item; `reasoning` is its default.
         reasoningEffort:
           (

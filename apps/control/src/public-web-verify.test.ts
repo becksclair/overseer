@@ -1580,6 +1580,54 @@ test("owner search sends one public query to OpenAI and reads only completed sea
   ]);
 });
 
+test("one empty search is asked again, and a second empty answer is reported", async () => {
+  const found = {
+    type: "web_search_call",
+    status: "completed",
+    action: { sources: [{ type: "url", url: "https://restaurant.example/" }] },
+  };
+  for (const [answers, kind, budget, requests] of [
+    [[[], [found]], "untrusted", 8, 2],
+    [[[], [], [found]], "denied", 8, 2],
+    [[[found]], "untrusted", 8, 1],
+    // The second request counts against the call's lookups, so the last one is not repeated.
+    [[[], [found]], "denied", 1, 1],
+  ] as const) {
+    let sent = 0;
+    let billed = 0;
+    const reader = createPublicWebVerifyBinding({
+      ownerResearch: true,
+      openAiApiKey: "owner-key",
+      maxLookupsPerCall: budget,
+      dnsLookup: publicDns(),
+      onUsage: () => billed++,
+      fetch: (async () => Response.json({ output: answers[sent++] })) as unknown as typeof fetch,
+    });
+    expect(await reader.invoke("public_web_search", { query: "menu" }, call)).toMatchObject({
+      kind,
+    });
+    expect(sent).toBe(requests);
+    expect(billed).toBe(sent);
+  }
+});
+
+test("a failed search is not asked again", async () => {
+  let sent = 0;
+  const reader = createPublicWebVerifyBinding({
+    ownerResearch: true,
+    openAiApiKey: "owner-key",
+    dnsLookup: publicDns(),
+    fetch: (async () => {
+      sent++;
+      return new Response("", { status: 429 });
+    }) as unknown as typeof fetch,
+  });
+  expect(await reader.invoke("public_web_search", { query: "menu" }, call)).toMatchObject({
+    kind: "denied",
+  });
+  expect(sent).toBe(1);
+});
+
 test("incomplete searches and generated prose cannot supply URLs or leak provider errors", async () => {
   const reader = createPublicWebVerifyBinding({
     ownerResearch: true,

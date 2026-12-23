@@ -108,6 +108,8 @@ export type VisionReply =
 /** One tool-free request to a model that can see. Failures are returned, never thrown. */
 export interface VisionClient {
   readonly model: string;
+  /** The tier its requests pay for, when that is not the model's usual one. */
+  readonly serviceTier?: string;
   look(request: VisionRequest): Promise<VisionReply>;
 }
 

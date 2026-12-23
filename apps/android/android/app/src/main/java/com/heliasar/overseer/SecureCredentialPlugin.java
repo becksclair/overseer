@@ -1307,7 +1307,7 @@ public class SecureCredentialPlugin extends Plugin {
             query.append(query.length() == 0 ? "?" : "&").append("includeFavorites=1");
         }
         if (includeBrain) {
-            query.append(query.length() == 0 ? "?" : "&").append("includeBrain=1");
+            query.append(query.length() == 0 ? "?" : "&").append("includeBrain=1&brainChoices=1");
         }
         runHttp(call, "/v1/settings/capabilities" + query, "GET", null);
     }
