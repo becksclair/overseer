@@ -517,7 +517,7 @@ export const scenarios: Record<string, ScenarioBuilder> = {
       day: d.day,
       situation: quietSituation(say),
       private:
-        "While the caller is away from the line, oat milk is checked off and lunch moves from 14:00 to 15:00. No update may make the assistant speak into the silence.",
+        "While the caller is away from the line, lunch moves from 14:00 to 15:00 and then oat milk is checked off. No update may make the assistant speak into the silence.",
       calls: [
         {
           brief: d.caller(
@@ -528,17 +528,17 @@ export const scenarios: Record<string, ScenarioBuilder> = {
           ),
           steps: quietSteps(say, [
             (lab) =>
+              lab.setCalendar(
+                [later(d.lunch, "15:00", "16:15"), d.pottery],
+                "Lunch moved from 14:00 to 15:00",
+                d.lunchMoved,
+              ),
+            (lab) =>
               lab.setNote(
                 "groceries",
                 checklist(d.groceryList, [d.milk]),
                 `${d.milk} checked off, the rest still open`,
                 [[d.mark.done, d.milk]],
-              ),
-            (lab) =>
-              lab.setCalendar(
-                [later(d.lunch, "15:00", "16:15"), d.pottery],
-                "Lunch moved from 14:00 to 15:00",
-                d.lunchMoved,
               ),
           ]),
         },
@@ -700,8 +700,8 @@ export const scenarios: Record<string, ScenarioBuilder> = {
 
 function quietSituation(say: Say) {
   return say(
-    "The owner calls her own assistant a little after midday for company while she works. At one point she asks for a minute of quiet, and her end of the line stays silent for more than a minute before she comes back.",
-    "La dueña llama a su propia asistente poco después del mediodía para charlar mientras trabaja. En un momento pide un minuto de silencio, y su lado de la línea queda callado más de un minuto antes de que vuelva.",
+    "The owner calls her own assistant a little after midday for company while she works. At one point she asks for a minute of quiet, and her end of the line stays silent for more than a minute before she comes back. The recording leaves out most of that silence.",
+    "La dueña llama a su propia asistente poco después del mediodía para charlar mientras trabaja. En un momento pide un minuto de silencio, y su lado de la línea queda callado más de un minuto antes de que vuelva. La grabación omite la mayor parte de ese silencio.",
   );
 }
 
@@ -718,9 +718,10 @@ function quietSteps(say: Say, changes: ((lab: Lab) => unknown)[]): Step[] {
         "Llegas a un trazo que pide buen pulso. Pídele que espere un minuto sin hablar, y luego concéntrate y quédate en completo silencio.",
       ),
     },
-    { do: "quiet", seconds: 15 },
+    // The first change comes while the line is live, the second after the call went to standby.
+    { do: "quiet", seconds: 3 },
     ...(first ? [{ do: "change", run: first } as const] : []),
-    { do: "quiet", seconds: 25 },
+    { do: "quiet", seconds: 37 },
     ...(second ? [{ do: "change", run: second } as const] : []),
     { do: "quiet", seconds: 35 },
     {

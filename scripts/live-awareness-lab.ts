@@ -286,7 +286,8 @@ export async function openLab(options: {
       // Synthetic throughout, and the log already leaves out the credentials of its environment.
       await cp(join(home, "diagnostics"), join(evidence, "diagnostics"), { recursive: true });
     });
-    await until("overseerd to listen", 30_000, async () => {
+    // A busy disk can hold up the first migrations for a minute.
+    await until("overseerd to listen", 120_000, async () => {
       const text = await readFile(logPath, "utf8");
       if (daemon.exitCode !== null) throw new Error("overseerd exited: " + text);
       return text.includes("overseerd listening") || undefined;
@@ -385,9 +386,10 @@ export async function openLab(options: {
         message.text = text;
         changed("whatsapp", what, [[text]]);
       },
-      /** The date changed by itself, at the last full hour. */
-      midnight(locale: VoiceLocale) {
-        const at = Math.floor(Date.now() / 3_600_000) * 3_600_000;
+      /** Waits for the nearest full hour, at which the date changes by itself. */
+      async midnight(locale: VoiceLocale) {
+        const at = Math.round(Date.now() / 3_600_000) * 3_600_000;
+        await Bun.sleep(Math.max(0, at - Date.now()));
         const date = new Intl.DateTimeFormat(locale === "en" ? "en-US" : locale, {
           month: "long",
           day: "numeric",
