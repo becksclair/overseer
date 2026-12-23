@@ -43,17 +43,20 @@ results into the pointers would add a second copy, and that index deliberately c
 
 The Brain gets a result from the tool call that waited for it. If the worker ran in the background,
 the next Brain turn carries it in `background`, which is untrusted and stays out of memory capture.
-It counts as told only after the Brain accepts the turn.
+It is read when the turn is admitted, after the sign-in check, so a result withdrawn during that wait
+stays out. It counts as told only after the Brain accepts the turn, and that survives a restart.
 
 - **Correction.** Only the change is sent. The old result is named by handle and number and its text
   is not repeated.
 - **Newer revision.** `source` binds a job to an exact project and revision. A later job on that
-  project with another revision marks earlier results out of date. Similar names never match.
+  project with another revision marks earlier results out of date. A correction that names no
+  revision still belongs to the one its worker read. Similar names never match.
 - **Compaction.** Both the call and the Brain thread are told again.
 - **Revoked access.** Disabling a plugin withdraws the results of workers that used it, and their
   handles stop opening.
 - **Reopening.** `send_input` resumes the worker with its own history, also after a restart. Access
-  is checked again. An answer to a detail leaves the filed decision unchanged.
+  is checked again. An answer to a detail leaves the filed decision unchanged. In the background each
+  one is announced with its number.
 
 Phone calls, public personas, excluded sessions and anyone but the owner receive none of this. Their
 workers answer in plain text, as they did before.
@@ -76,9 +79,11 @@ worker model runs. The descriptions carry the evidence: in the earlier experimen
 wrong optimum twice and was confident both times. Kate is told to pick the optimizer from the start,
 because a worker cannot be relied on to hand such a job over.
 
-- A profile whose model has no credential is refused before anything is sent. No other model is tried.
+- A worker whose model has no credential, or an expired sign-in, is refused before it starts. No other
+  model is tried.
 - An optional monthly limit covers workers started from a profile on models billed by use. It is
-  checked before each turn, so a running worker can finish over it. The default is no limit.
+  checked before each turn, so a running worker can finish over it. Deleting a conversation does not
+  lower what was spent. The default is no limit.
 - The requested tier and the tier the provider reports are stored separately. Codex can report
   `default` for a priority request that did run faster.
 - A plugin skill that names its own model or effort still overrides the profile for that turn.
@@ -89,11 +94,14 @@ A call that Kate places to a business runs on the Business calls profile. Her ow
 model. The voice on the line is unchanged too: the profile decides which Brain model works for it.
 
 - **Read once.** The model, effort and speed are read just before dialing and kept for that call. A
-  phone that reconnects, a daemon restart or a change in Settings does not move it. A redial is a new
-  call and reads Settings again.
+  phone that reconnects, a daemon restart or a change in Settings does not move it. After a restart
+  while it rings, any outbound call that connects within three minutes takes the model that was
+  dialed. It connects without its brief, as before. A redial is a new call and reads Settings again.
 - **Refused, not replaced.** If the model has no credential, its sign-in has expired or it does not
-  offer the saved effort, nothing is dialed and Kate gets the reason. A call for later is refused the same way, before it is promised, and is checked again when it is due. A refused retry waits for the
-  owner with the reason on the errand and in the phone inbox. An exhausted plan limit is only known
+  offer the saved effort, nothing is dialed and Kate gets the reason. A call for later is refused the
+  same way, before it is promised, also when the owner has just approved it. It is checked again when
+  it is due, and so is the closing time, because a sign-in check can outlast it. A refused retry waits
+  for the owner with the reason on the errand and in the phone inbox. An exhausted plan limit is only known
   once a request is sent, so it can still fail during a call. No other model is tried then either.
 - **No extra context.** The profile names a model and nothing else. The call has the brief it had
   before, and what it may agree to has not changed.
@@ -121,7 +129,9 @@ providers: the model, effort and tier on the request, a change during a call, re
 restart, a refusal before dialing, and Kate's own Brain staying on another model.
 
 The settings page was opened in the Android app on an emulator and in the Mac app in a virtual
-machine, in light and dark, with a save, a refused save and a change made on another device.
+machine, in light and dark, with a save, a refused save and a change made on another device. On an
+iPad simulator it passed in light and dark, with touch, scrolling, saved and refused changes. A
+JavaScript stand-in took the place of the native bridge there.
 
 ## What is not
 
@@ -133,7 +143,9 @@ machine, in light and dark, with a save, a refused save and a change made on ano
   out of output before answering. One run each does not show how often either happens.
 - **No live call has used a result**, so nobody has listened to how she speaks about one.
 - **No real call to a business has run on the Business calls profile.**
-- **The settings page has not been used on iPad.** The app compiles for the simulator.
+- **The iPad app's own request path is unproven.** It compiles, and the page was only used with the
+  stand-in. With the app dark and iPadOS light, the native list of a dropdown stays light on every
+  settings page.
 - **General workers have no tools for reading.** Kate still has to paste local material into the
   request, so the saving applies to plugin workers and to follow-ups. Giving general workers read
   access widens what they can reach and is a separate decision.
