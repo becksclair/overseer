@@ -20,6 +20,7 @@ import { parseArgs } from "node:util";
 import type { VoiceLocale } from "../packages/protocol/src/index.ts";
 import {
   awarenessChecks,
+  contestedTurns,
   deliveries,
   secretLeaks,
   unpromptedStarts,
@@ -199,6 +200,7 @@ type CallRecord = Omit<
   assistantName: string;
   private: string;
   shared: string;
+  recording: string;
   changedBefore: AwarenessFacts["changes"];
   moments: Moment[];
   recallQueries: { at: number; query: string }[];
@@ -223,6 +225,10 @@ async function assess(kept: string) {
   const seconds = (at: number) => Math.round((at - startedAt) / 100) / 10;
   const timed = <T extends { at: number }>(items: readonly T[]) =>
     items.map(({ at, ...rest }) => Object.assign({ atSeconds: seconds(at) }, rest));
+
+  const heard = analyzeRecording(new Uint8Array(await readFile(record.recording)));
+  const spans = (segments: typeof heard.user) =>
+    segments.map(({ startMs, endMs }) => ({ startAt: startMs, endAt: endMs }));
 
   const checks = awarenessChecks(facts);
   const lines = conversation(
@@ -271,6 +277,12 @@ async function assess(kept: string) {
       seconds(span.startAt),
       seconds(span.endAt),
     ]),
+    // Seconds in the recording, which shows when each of them was heard at the model's end. The
+    // caller hears her about a second later, and that delay alone makes them collide.
+    contestedTurns: contestedTurns(spans(heard.assistant), spans(heard.user)).map((span) => [
+      span.startAt / 1000,
+      span.endAt / 1000,
+    ]),
   };
   const happened = report.deliveries.map(
     ({ what, changedAtSeconds, reachedAtSeconds }) =>
@@ -285,6 +297,10 @@ async function assess(kept: string) {
   console.log(`\n${record.scenario} (${record.persona}, call ${record.call}): ${kept}`);
   for (const { id, status, detail } of checks)
     console.log(`  ${status.padEnd(10)} ${id}: ${detail}`);
+  // One call proves little. Compare the rate over several.
+  console.log(
+    `  ${report.contestedTurns.length} contested turn(s) in ${Math.round(heard.durationMs / 1000)} s`,
+  );
   return checks.some(({ status }) => status === "fail");
 }
 

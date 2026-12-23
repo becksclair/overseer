@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   awarenessChecks,
+  contestedTurns,
   deliveries,
   secretLeaks,
   unpromptedStarts,
@@ -44,7 +45,32 @@ const facts = (over: Partial<AwarenessFacts> = {}): AwarenessFacts => ({
 const status = (over: Partial<AwarenessFacts>, id: string) =>
   awarenessChecks(facts(over)).find((check) => check.id === id)?.status;
 
+const span = (startAt: number, endAt: number) => ({ startAt, endAt });
+
 describe("facts of an awareness call", () => {
+  test("a turn that covers the caller's words is contested, sounds and quick answers are not", () => {
+    const caller = [span(10_000, 14_000), span(14_800, 17_000)];
+    const from = (startAt: number, endAt: number) =>
+      contestedTurns([span(startAt, endAt)], caller).length;
+    expect(from(11_500, 13_500)).toBe(1);
+    // The caller only took a breath.
+    expect(from(14_400, 16_000)).toBe(1);
+    // She picks her sentence up again after the caller came in.
+    const resumed = span(11_000, 13_000);
+    expect(contestedTurns([span(7_000, 10_200), resumed], caller)).toEqual([resumed]);
+    expect(from(11_500, 12_000)).toBe(0);
+    expect(from(16_700, 19_000)).toBe(0);
+    expect(from(17_300, 19_000)).toBe(0);
+    // The caller comes in on her.
+    expect(from(8_000, 11_500)).toBe(0);
+    expect(
+      contestedTurns([span(7_000, 9_600), span(10_050, 11_500)], [span(10_000, 14_000)]),
+    ).toEqual([span(10_050, 11_500)]);
+    expect(
+      contestedTurns([span(7_000, 9_600), span(10_050, 11_500)], [span(10_300, 14_000)]),
+    ).toEqual([]);
+  });
+
   test("a change is delivered by an acknowledged private append that states it afterwards", () => {
     expect(status({}, "delivered-1")).toBe("pass");
     expect(status({ appended: [update(9_000)] }, "delivered-1")).toBe("fail");

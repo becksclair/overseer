@@ -38,6 +38,14 @@ const CAUSED_WITHIN_MS = 8_000;
 /** She may answer the caller this fast too, so it only marks a place to listen to. */
 const AT_ONCE_MS = 3_000;
 
+/** Longer than a hum, a laugh or a "no way" while the caller talks on. */
+const LISTENING_SOUND_MS = 600;
+/** She answers a caller who fell silent this recently, or who is still talking. */
+const JUST_SPOKE_MS = 1_500;
+/** What she covers of the caller's words around her start, not of a caller who comes in later. */
+const START_MS = 3_000;
+const COVERED_MS = 500;
+
 const spaced = (text: string) => text.replace(/\s+/gu, " ");
 const states = (content: string, fragments: readonly string[]) =>
   content
@@ -80,6 +88,34 @@ export function unpromptedStarts(
       span.startAt - before.endAt >= TURN_GAP_MS &&
       !caller.some(({ startAt, endAt }) => endAt > before.endAt && startAt < span.startAt)
     );
+  });
+}
+
+/**
+ * Turns she began while the caller had the floor, or in a breath the caller only paused for, and
+ * that covered what the caller went on to say. Carrying on with words of her own is not one.
+ * Listeners who found more fault with the interruptions heard calls with more of these.
+ */
+export function contestedTurns(
+  assistant: readonly SpeechSpan[],
+  caller: readonly SpeechSpan[],
+): SpeechSpan[] {
+  return assistant.filter(({ startAt, endAt }, index) => {
+    const before = assistant[index - 1];
+    if (endAt - startAt < LISTENING_SOUND_MS) return false;
+    const began = caller.filter((words) => words.startAt < startAt);
+    const ownWords =
+      before !== undefined &&
+      startAt - before.endAt < JUST_SPOKE_MS &&
+      !began.some((words) => words.endAt > before.endAt);
+    if (ownWords || !began.some((words) => words.endAt > startAt - JUST_SPOKE_MS)) return false;
+    const until = Math.min(endAt, startAt + START_MS);
+    const covered = caller.reduce(
+      (ms, words) =>
+        ms + Math.max(0, Math.min(until, words.endAt) - Math.max(startAt, words.startAt)),
+      0,
+    );
+    return covered >= COVERED_MS;
   });
 }
 
