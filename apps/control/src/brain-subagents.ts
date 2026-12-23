@@ -135,7 +135,7 @@ const spawnAgentArgsSchema = z.strictObject({
   profile: z
     .enum(SPAWN_PROFILE_IDS)
     .optional()
-    .describe("The kind of work this is. Leave it out for the usual worker model."),
+    .describe("Which worker suits this job. It applies to plugin and general workers alike."),
   source: workerSourceSchema
     .optional()
     .describe(
@@ -976,7 +976,7 @@ export class BrainSubagentCoordinator {
     const { sessionId, threadGeneration, isCurrent, ephemeralReplay } = params;
     const sessionContext = sessionContextOf(params);
     const profiles = this.#filesResults(sessionId, sessionContext)
-      ? `\n\nprofile picks the model for the kind of work. Keep small reads yourself. For bulky work, reason from what each profile is for and what has been seen of it. Without one, the usual worker model runs. A profile that cannot run is refused, and nothing else is tried in its place.\n${this.profiles.menu()}`
+      ? `\n\nprofile picks the model for the job, for plugin workers too. Keep small reads yourself. When you hand a job over, judge what its hardest part is and name the profile for that, from what each is for and what has been seen of it. Without one, the job runs on a general default that was not chosen for it. Give one worker the whole job, reading and decision together: a plugin worker can compute over its records in code, while a general worker has only what you write. A profile that cannot run is refused, and nothing else is tried in its place.\n${this.profiles.menu()}`
       : "";
     const allTools = [
       {
@@ -989,7 +989,7 @@ export class BrainSubagentCoordinator {
       {
         name: SPAWN_AGENT_TOOL_NAME,
         description:
-          "Start a dedicated subagent thread (agent_type='plugin' for connector/code-mode tasks with explicit plugins[], or 'general' for isolated helper work). Pass skills[] (e.g. ['t3-orchestration'] or ['devspace/t3-orchestration']) to preload matching plugin skills on turn 0. Scope the prompt to the output the task needs (bounded summaries for interactive checks or broad listings; full/specialized formats when warranted). Defaults to wait=true so single-step requests return directly; set wait=false to fan out parallel subagents and await them with wait_agent. The worker keeps what it read and returns its result: the decision, the records that decide it and what is still open. Answered, found nothing, not settled and failed are different outcomes. Use a result it filed as your answer, and ask the same worker with send_input for a detail it leaves out." +
+          "Start a dedicated subagent thread (agent_type='plugin' for connector/code-mode tasks with explicit plugins[], or 'general' for isolated helper work). Pass skills[] (e.g. ['t3-orchestration'] or ['devspace/t3-orchestration']) to preload matching plugin skills on turn 0. Scope the prompt to the output the task needs (bounded summaries for interactive checks or broad listings; full/specialized formats when warranted). Defaults to wait=true so single-step requests return directly; set wait=false to fan out parallel subagents and await them with wait_agent. The worker keeps what it read and returns its result: the decision, the records that decide it and what is still open. Answered, found nothing, not settled and failed are different outcomes. Use a result it filed as your answer. Working it out again yourself costs the owner time and is less reliable than the worker that has the records. If something new contradicts it or a detail is missing, ask the same worker with send_input." +
           profiles,
         inputSchema: spawnAgentArgsSchema,
         validateRawArguments: true as const,
