@@ -4,7 +4,8 @@ Use Settings → Camera to enroll one owner on the desktop. The existing local m
 `~/.overseer/models` with `face_landmarker.task` and `face_recognition_sface_2021dec.onnx`.
 Paired Android and iPad calls require the owner's existing opt-in to share the profile with that device.
 Start a call and turn on a camera. On desktop choose Device or share a video feed in Cam Kontrol.
-Only the local preview gets the amber mark. A match is visual context for this frame. It grants no
+Only the local preview gets the yellow ADMIN reticle. Its shape is measured from Person of Interest and is the same
+on desktop, Android and iPad. A match is visual context for this frame. It grants no
 authority, does not identify a speaker and makes no claim about later frames.
 
 The desktop detector reserves one overflow slot above the existing 32-face hint protocol.

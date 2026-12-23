@@ -302,7 +302,6 @@ export async function proveCamera({ app, page, selectQaSession, useTheme }) {
     );
     await mark.waitFor({ state: "visible", timeout: 3000 });
     await shot("admin-group");
-    assert.equal(await mark.innerText(), "ADMIN");
     const alignment = await mark.evaluate((node) => {
       const video = document.querySelector("#camera-preview");
       const view = video.getBoundingClientRect();
@@ -320,8 +319,20 @@ export async function proveCamera({ app, page, selectQaSession, useTheme }) {
         separate: node.parentElement === video.parentElement && !video.contains(node),
         input: window.cameraSender.track === video.srcObject.getVideoTracks()[0],
         error: Math.hypot(dx, dy),
+        label: [...node.querySelectorAll("g path")].map((path) => {
+          const letters = path.getBoundingClientRect();
+          return (
+            letters.width > 0 &&
+            letters.height > 0 &&
+            letters.left >= view.left &&
+            letters.top >= view.top &&
+            letters.right <= view.right &&
+            letters.bottom <= view.bottom
+          );
+        }),
       };
     });
+    assert.deepEqual(alignment.label, [true, true], "the ADMIN label must be inside the preview");
     assert(alignment.separate);
     assert(alignment.input, "the sender must still use the original track");
     assert(alignment.error < 1.5, "ADMIN must align with the verified test face");
