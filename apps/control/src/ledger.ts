@@ -1378,6 +1378,18 @@ export class Ledger {
         migratePluginUpdates(this.database);
         this.database.exec("PRAGMA user_version = 75");
       });
+    if (version < 76)
+      this.transaction(() => {
+        this.database.exec(`
+          CREATE TABLE IF NOT EXISTS phone_inbox_notifications (
+            device_id TEXT NOT NULL REFERENCES android_devices(device_id) ON DELETE CASCADE,
+            entry_key TEXT NOT NULL,
+            posted_at TEXT NOT NULL,
+            PRIMARY KEY (device_id, entry_key)
+          ) STRICT;
+          PRAGMA user_version = 76;
+        `);
+      });
   }
 
   /** A request held until T3 Code answers waits as `queued`, outside the one-task slot. */

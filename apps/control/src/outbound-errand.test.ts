@@ -1702,6 +1702,10 @@ describe("production escalation decision cards after call disconnect", () => {
       state: "awaiting_venue_callback",
       callbackExpectedUntil: "2026-12-19T12:00:00.000Z",
     });
+    // The open decision already notified the owner.
+    expect(
+      orchestrator.store.listInboxItems({ nowIso: now.toISOString(), kind: "call_summary" }),
+    ).toMatchObject([{ priority: "normal" }]);
 
     const answer = await orchestrator.answerDecisionCard({
       cardId: card!.cardId,
@@ -2196,6 +2200,10 @@ describe("post-call wrap-up, Now.md follow-up, and Hindsight retention", () => {
       nowFollowupSection: "Waiting",
       hindsightRetained: true,
     });
+
+    expect(orchestrator.store.listInboxItems({ nowIso: "2026-12-18T10:30:00.000Z" })).toMatchObject(
+      [{ kind: "call_summary", priority: "high" }],
+    );
 
     expect(chats).toHaveLength(1);
     expect(chats[0]!.sessionId).toBe("owner-origin");

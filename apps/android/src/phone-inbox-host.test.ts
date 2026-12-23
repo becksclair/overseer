@@ -1,14 +1,12 @@
 import { describe, expect, it, mock } from "bun:test";
-import type { OwningClientSession, PhoneInboxSnapshot } from "@overseer/protocol";
+import type { PhoneInboxSnapshot } from "@overseer/protocol";
 import type { PhoneInboxApi, PhoneInboxController } from "@overseer/ui";
 import {
   createAndroidPhoneInboxClient,
   type AndroidPhoneInboxClient,
 } from "./phone-inbox-client.ts";
 import {
-  capturePhoneInboxBackgroundSession,
   createAndroidPhoneInboxHost,
-  isVerifiedPhoneInboxBackgroundResume,
   normalizePhoneInboxNotificationTarget,
   phoneInboxNotificationTargetMatches,
 } from "./phone-inbox-host.ts";
@@ -124,103 +122,6 @@ function makeMount(options: { callGet?: boolean } = {}) {
   });
   return { mount, mounts };
 }
-
-function ownerSession(overrides: Partial<OwningClientSession> = {}): OwningClientSession {
-  const provider = overrides.provider ?? "openai";
-  return {
-    type: "session",
-    owner: "android",
-    recipientId: "android:device-1",
-    sessionId: "session-1",
-    connectionEpoch: 1,
-    provider,
-    threadGeneration: 1,
-    contextEpoch: 1,
-    persona: { id: "sky", displayName: "Sky", revision: 1 },
-    livePersona: { provider, voice: "alloy" },
-    ...overrides,
-  };
-}
-
-describe("Android phone inbox background resume verification", () => {
-  it("preserves notification actions only for the same enrolled device, session, and provider", () => {
-    const session = ownerSession();
-    const background = capturePhoneInboxBackgroundSession({
-      identity: session,
-      enrolled: true,
-      isIPad: false,
-      androidDeviceId: "device-1",
-    });
-    expect(background).toEqual({
-      deviceId: "device-1",
-      sessionId: "session-1",
-      provider: "openai",
-      recipientId: "android:device-1",
-    });
-    const verified = (
-      next: OwningClientSession = session,
-      options: { enrolled?: boolean; isIPad?: boolean; androidDeviceId?: string } = {},
-    ) =>
-      isVerifiedPhoneInboxBackgroundResume({
-        background,
-        next,
-        enrolled: options.enrolled ?? true,
-        isIPad: options.isIPad ?? false,
-        androidDeviceId: options.androidDeviceId ?? "device-1",
-      });
-
-    expect(verified()).toBe(true);
-    expect(verified(ownerSession({ connectionEpoch: 2 }))).toBe(true);
-    expect(verified(ownerSession({ sessionId: "session-2" }))).toBe(false);
-    expect(verified(ownerSession({ recipientId: "android:device-2" }))).toBe(false);
-    expect(verified(ownerSession({ owner: "desktop" }))).toBe(false);
-    expect(verified(session, { androidDeviceId: "device-2" })).toBe(false);
-    expect(verified(session, { enrolled: false })).toBe(false);
-    expect(verified(session, { isIPad: true })).toBe(false);
-    expect(
-      isVerifiedPhoneInboxBackgroundResume({
-        background: undefined,
-        next: session,
-        enrolled: true,
-        isIPad: false,
-        androidDeviceId: "device-1",
-      }),
-    ).toBe(false);
-
-    expect(
-      capturePhoneInboxBackgroundSession({
-        identity: undefined,
-        enrolled: true,
-        isIPad: false,
-        androidDeviceId: "device-1",
-      }),
-    ).toBeUndefined();
-    expect(
-      capturePhoneInboxBackgroundSession({
-        identity: session,
-        enrolled: false,
-        isIPad: false,
-        androidDeviceId: "device-1",
-      }),
-    ).toBeUndefined();
-    expect(
-      capturePhoneInboxBackgroundSession({
-        identity: session,
-        enrolled: true,
-        isIPad: true,
-        androidDeviceId: "device-1",
-      }),
-    ).toBeUndefined();
-    expect(
-      capturePhoneInboxBackgroundSession({
-        identity: ownerSession({ recipientId: "android:device-2" }),
-        enrolled: true,
-        isIPad: false,
-        androidDeviceId: "device-1",
-      }),
-    ).toBeUndefined();
-  });
-});
 
 describe("createAndroidPhoneInboxHost", () => {
   it("stays hidden until a snapshot is authorized, refreshes on readiness/open, and never auto-opens", async () => {
@@ -440,7 +341,7 @@ describe("createAndroidPhoneInboxHost", () => {
     expect(root.hidden).toBe(true);
   });
 
-  it("syncs native notifications only after authorized snapshots and clears on invalidation, not background", async () => {
+  it("keeps notifications through every session change and clears them only when told access ended", async () => {
     const root = makeRoot();
     const client = makeClient();
     const notifications = {
@@ -471,23 +372,26 @@ describe("createAndroidPhoneInboxHost", () => {
     expect(notifications.sync).toHaveBeenCalledTimes(1);
     expect(notifications.sync).toHaveBeenCalledWith(itemSnapshot);
 
-    host.deactivate("Control suspended.", { clearNotifications: false });
-    expect(notifications.clear).not.toHaveBeenCalled();
-    expect(host.isMounted()).toBe(false);
-    expect(root.hidden).toBe(true);
-
-    await host.sync();
-    host.deactivate("Control session changed.");
-    expect(notifications.clear).toHaveBeenCalledTimes(1);
-
-    await host.sync();
+    for (const reason of [
+      "Control suspended.",
+      "Control disconnected.",
+      "Control session changed.",
+      "Conversation changed.",
+    ]) {
+      host.deactivate(reason);
+      expect(host.isMounted()).toBe(false);
+      expect(root.hidden).toBe(true);
+      await host.sync();
+    }
     eligible = false;
     await host.sync();
-    expect(notifications.clear).toHaveBeenCalledTimes(2);
-
     eligible = new Error("eligibility lookup failed");
     await host.sync();
-    expect(notifications.clear).toHaveBeenCalledTimes(3);
+    expect(host.isMounted()).toBe(false);
+    expect(notifications.clear).not.toHaveBeenCalled();
+
+    host.deactivate("This phone was revoked.", { clearNotifications: true });
+    expect(notifications.clear).toHaveBeenCalledTimes(1);
   });
 
   it("opens notification targets only after a fresh snapshot confirms item, card, and revision", async () => {
@@ -553,7 +457,8 @@ describe("createAndroidPhoneInboxHost", () => {
 
     eligible = false;
     expect(await host.openNotificationTarget({ action: "open", itemId: "item-1" })).toBe(false);
-    expect(notifications.clear).toHaveBeenCalled();
+    expect(host.isMounted()).toBe(false);
+    expect(notifications.clear).not.toHaveBeenCalled();
     expect(mounts[0]!.controller.open).toHaveBeenCalledTimes(2);
   });
 
@@ -566,7 +471,8 @@ describe("createAndroidPhoneInboxHost", () => {
     };
     const client = createAndroidPhoneInboxClient({
       createId: () => "req-1",
-      onRejected: () => host.deactivate("Phone inbox authorization lost."),
+      onRejected: () =>
+        host.deactivate("Phone inbox authorization lost.", { clearNotifications: true }),
       send: async () => ({ sent: true }),
     });
     const { mount, mounts } = makeMount({ callGet: true });

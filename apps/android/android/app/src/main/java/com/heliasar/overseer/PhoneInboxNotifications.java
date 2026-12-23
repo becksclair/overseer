@@ -29,21 +29,27 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.atomic.AtomicInteger;
 import org.json.JSONArray;
+import org.json.JSONException;
 import org.json.JSONObject;
 
 /**
- * Presents already-validated owner PhoneInbox snapshots as private, generic Android
- * notifications. Intents carry only process-local opaque action tokens; consuming a token never
- * performs the action, it only tells the foreground UI what to focus or confirm.
+ * Presents already-validated owner PhoneInbox entries as private, generic Android notifications.
+ * The open app syncs its full snapshot. While it is closed, {@link HandoffWorker} fetches what the
+ * phone has not shown yet. Intents carry only opaque action tokens; consuming a token never
+ * performs the action, it only tells the foreground UI what to focus or confirm. The tokens and
+ * the opaque IDs they lead to are stored, so a tap still works after the process has ended.
  */
 public final class PhoneInboxNotifications {
-    static final String CHANNEL_ID = "phone-inbox";
+    static final String CHANNEL_ID = "phone-inbox-updates";
+    /** Hid its notifications from the lock screen, which an app cannot change on a channel. */
+    private static final String HIDDEN_CHANNEL_ID = "phone-inbox";
     static final String CHANNEL_NAME = "Private updates";
     static final String CHANNEL_DESCRIPTION = "Private notifications from Overseer";
     static final String NOTIFICATION_TITLE = "Overseer";
     static final String NOTIFICATION_BODY = "Open Overseer to review this update.";
+    static final String ERRAND_BODY = "A phone errand has a result for you.";
+    static final String DECISION_BODY = "A phone errand needs your decision.";
     static final String ACTION_PHONE_INBOX = "com.heliasar.overseer.action.PHONE_INBOX_OPEN";
     static final String EXTRA_ACTION_TOKEN = "com.heliasar.overseer.extra.PHONE_INBOX_ACTION_TOKEN";
     static final int NOTIFICATION_ID = 0x50494e42;
@@ -51,14 +57,15 @@ public final class PhoneInboxNotifications {
     static final int MAX_TRACKED_TARGETS = 1000;
     static final int PENDING_INTENT_FLAGS =
         PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
-    static final int NOTIFICATION_VISIBILITY = NotificationCompat.VISIBILITY_SECRET;
     static final boolean NOTIFICATION_LOCAL_ONLY = true;
     private static final String TAG = "PhoneInboxNotifications";
+    private static final String STORE = "phone-inbox-notifications";
+    private static final String STORED_ENTRIES = "entries";
 
     private static final Object LOCK = new Object();
     private static final Tracker TRACKER = new Tracker();
+    private static boolean restored;
     private static final SecureRandom RANDOM = new SecureRandom();
-    private static final AtomicInteger NEXT_REQUEST_CODE = new AtomicInteger(1);
 
     private PhoneInboxNotifications() {}
 
@@ -67,39 +74,69 @@ public final class PhoneInboxNotifications {
      * high/critical items and pending, unexpired decisions are posted; entries no longer present or
      * eligible are cancelled and forgotten.
      */
-    public static void sync(Activity activity, JSONObject snapshot) {
-        if (activity == null || snapshot == null) return;
+    public static void sync(Context context, JSONObject snapshot) {
+        if (context == null || snapshot == null) return;
         long nowMs = System.currentTimeMillis();
         List<Candidate> desired = select(snapshot, nowMs);
-        NotificationManager manager;
-        Tracker.Plan plan;
         synchronized (LOCK) {
-            plan = TRACKER.plan(desired, nowMs);
-            manager = activity.getSystemService(NotificationManager.class);
+            restore(context);
+            Tracker.Plan plan = TRACKER.plan(desired, nowMs);
+            NotificationManager manager = context.getSystemService(NotificationManager.class);
             if (manager != null) {
                 for (Tracker.Entry retired : plan.retired) {
                     manager.cancel(retired.notificationTag, NOTIFICATION_ID);
                 }
             }
-            if (manager == null || !manager.areNotificationsEnabled()) return;
-            ensureChannel(manager);
-            for (Candidate candidate : plan.fresh) {
-                post(activity, manager, candidate);
+            if (canPost(manager)) {
+                for (Candidate candidate : plan.fresh) post(context, manager, candidate);
             }
+            save(context);
         }
     }
 
-    /** Cancels every notification and token owned by this process. Never requests permissions. */
-    public static void clear(Context context) {
-        if (context == null) return;
+    /**
+     * Posts the entries the daemon says this phone has not shown yet, and leaves all others alone.
+     * Returns the keys of those now posted, so the daemon records a delivery only for them.
+     */
+    static List<String> show(Context context, JSONObject pending) {
+        long nowMs = System.currentTimeMillis();
+        List<Candidate> wanted = select(pending, nowMs);
+        List<String> posted = new ArrayList<>();
         synchronized (LOCK) {
-            List<Tracker.Entry> entries = TRACKER.entriesSnapshot();
-            TRACKER.clear();
+            restore(context);
+            TRACKER.dropExpired(nowMs);
             NotificationManager manager = context.getSystemService(NotificationManager.class);
-            if (manager == null) return;
-            for (Tracker.Entry entry : entries) {
-                manager.cancel(entry.notificationTag, NOTIFICATION_ID);
+            boolean canPost = canPost(manager);
+            for (Candidate candidate : wanted) {
+                if (TRACKER.contains(candidate.key) || canPost && post(context, manager, candidate)) {
+                    posted.add(candidate.key);
+                }
             }
+            save(context);
+        }
+        return posted;
+    }
+
+    /** Cancels every tracked notification and token. Never requests permissions. */
+    public static void clear(Context context) {
+        if (context != null) clear(context, false);
+    }
+
+    /** For a phone that no longer receives errands. It may still show other updates. */
+    static void clearErrands(Context context) {
+        clear(context, true);
+    }
+
+    private static void clear(Context context, boolean errandsOnly) {
+        synchronized (LOCK) {
+            restore(context);
+            NotificationManager manager = context.getSystemService(NotificationManager.class);
+            for (Tracker.Entry entry : TRACKER.entriesSnapshot()) {
+                if (errandsOnly && !entry.errand) continue;
+                TRACKER.remove(entry.key);
+                if (manager != null) manager.cancel(entry.notificationTag, NOTIFICATION_ID);
+            }
+            save(context);
         }
     }
 
@@ -128,27 +165,35 @@ public final class PhoneInboxNotifications {
         boolean interactive = power != null && power.isInteractive();
         Tracker.Target target;
         synchronized (LOCK) {
+            restore(activity);
             target = claim(TRACKER, token, System.currentTimeMillis(), foreground, unlocked, interactive);
             if (target == null) return null;
+            save(activity);
             NotificationManager manager = activity.getSystemService(NotificationManager.class);
             if (manager != null) manager.cancel(target.notificationTag, NOTIFICATION_ID);
             return targetResult(target);
         }
     }
 
-    private static boolean post(Activity activity, NotificationManager manager, Candidate candidate) {
+    private static boolean post(Context context, NotificationManager manager, Candidate candidate) {
         long remaining = candidate.expiresAtMs - System.currentTimeMillis();
         if (remaining <= 0L) return false;
         LinkedHashMap<Action, String> tokens = newTokens(candidate);
         boolean committed = false;
         try {
-            PendingIntent openIntent = actionPendingIntent(activity, tokens.get(Action.OPEN));
+            PendingIntent openIntent = actionPendingIntent(context, tokens.get(Action.OPEN));
 
-            NotificationCompat.Builder builder = new NotificationCompat.Builder(activity, CHANNEL_ID)
+            NotificationCompat.Builder builder = new NotificationCompat.Builder(context, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_voice_call)
                 .setContentTitle(NOTIFICATION_TITLE)
-                .setContentText(NOTIFICATION_BODY)
-                .setVisibility(NOTIFICATION_VISIBILITY)
+                .setContentText(body(candidate))
+                .setVisibility(visibility(candidate))
+                // Shown instead when the owner hides sensitive content on the lock screen.
+                .setPublicVersion(new NotificationCompat.Builder(context, CHANNEL_ID)
+                    .setSmallIcon(R.drawable.ic_voice_call)
+                    .setContentTitle(NOTIFICATION_TITLE)
+                    .setContentText(NOTIFICATION_BODY)
+                    .build())
                 .setLocalOnly(NOTIFICATION_LOCAL_ONLY)
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setCategory(NotificationCompat.CATEGORY_STATUS)
@@ -158,7 +203,7 @@ public final class PhoneInboxNotifications {
                 .setContentIntent(openIntent);
 
             for (Action action : candidate.actions) {
-                PendingIntent pendingIntent = actionPendingIntent(activity, tokens.get(action));
+                PendingIntent pendingIntent = actionPendingIntent(context, tokens.get(action));
                 builder.addAction(new NotificationCompat.Action.Builder(
                     R.drawable.ic_voice_call, actionLabel(action), pendingIntent
                 ).build());
@@ -177,27 +222,65 @@ public final class PhoneInboxNotifications {
         }
     }
 
-    private static PendingIntent actionPendingIntent(Activity activity, String token) {
-        Intent intent = new Intent(activity, MainActivity.class);
+    private static PendingIntent actionPendingIntent(Context context, String token) {
+        Intent intent = new Intent(context, MainActivity.class);
         intent.setAction(ACTION_PHONE_INBOX);
         intent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
         intent.putExtra(EXTRA_ACTION_TOKEN, token);
         return PendingIntent.getActivity(
-            activity,
-            NEXT_REQUEST_CODE.getAndIncrement(),
+            context,
+            // A counter would restart with the process and redirect an older notification's intent.
+            token.hashCode(),
             intent,
             PENDING_INTENT_FLAGS
         );
     }
 
-    private static void ensureChannel(NotificationManager manager) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
+    private static boolean canPost(NotificationManager manager) {
+        if (manager == null || !manager.areNotificationsEnabled()) return false;
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return true;
+        NotificationChannel hidden = manager.getNotificationChannel(HIDDEN_CHANNEL_ID);
         NotificationChannel channel = new NotificationChannel(
-            CHANNEL_ID, CHANNEL_NAME, NotificationManager.IMPORTANCE_HIGH
+            CHANNEL_ID,
+            CHANNEL_NAME,
+            // Someone who silenced the earlier channel chose that for these updates too.
+            hidden == null ? NotificationManager.IMPORTANCE_HIGH : hidden.getImportance()
         );
         channel.setDescription(CHANNEL_DESCRIPTION);
-        channel.setLockscreenVisibility(Notification.VISIBILITY_SECRET);
         manager.createNotificationChannel(channel);
+        if (hidden != null) manager.deleteNotificationChannel(HIDDEN_CHANNEL_ID);
+        return manager.getNotificationChannel(CHANNEL_ID).getImportance()
+            != NotificationManager.IMPORTANCE_NONE;
+    }
+
+    static String body(Candidate candidate) {
+        if (candidate.decision) return DECISION_BODY;
+        return candidate.errand ? ERRAND_BODY : NOTIFICATION_BODY;
+    }
+
+    /** Errands wait for the owner. Everything else stays off the lock screen, as before. */
+    static int visibility(Candidate candidate) {
+        return candidate.decision || candidate.errand
+            ? NotificationCompat.VISIBILITY_PRIVATE
+            : NotificationCompat.VISIBILITY_SECRET;
+    }
+
+    private static void restore(Context context) {
+        if (restored) return;
+        restored = true;
+        String stored = context.getSharedPreferences(STORE, Context.MODE_PRIVATE)
+            .getString(STORED_ENTRIES, null);
+        if (stored == null) return;
+        try {
+            TRACKER.restore(new JSONArray(stored));
+        } catch (JSONException unreadable) {
+            TRACKER.clear();
+        }
+    }
+
+    private static void save(Context context) {
+        context.getSharedPreferences(STORE, Context.MODE_PRIVATE).edit()
+            .putString(STORED_ENTRIES, TRACKER.stored().toString()).commit();
     }
 
     private static String actionLabel(Action action) {
@@ -261,7 +344,7 @@ public final class PhoneInboxNotifications {
                 String key = "item:" + itemId;
                 if (selected.containsKey(key) || selected.size() >= MAX_TRACKED_ENTRIES) continue;
                 selected.put(key, new Candidate(
-                    key, false, itemId, null, 0, expiresAtMs,
+                    key, false, !item.optString("errandId").isEmpty(), itemId, null, 0, expiresAtMs,
                     actionKinds(item.optJSONArray("actions"))
                 ));
             }
@@ -281,7 +364,7 @@ public final class PhoneInboxNotifications {
                 String key = "card:" + cardId + ":" + revision;
                 if (selected.containsKey(key) || selected.size() >= MAX_TRACKED_ENTRIES) continue;
                 selected.put(key, new Candidate(
-                    key, true, null, cardId, revision, expiresAtMs,
+                    key, true, true, null, cardId, revision, expiresAtMs,
                     actionKinds(card.optJSONArray("options"))
                 ));
             }
@@ -372,6 +455,7 @@ public final class PhoneInboxNotifications {
         final String key;
         final String notificationTag;
         final boolean decision;
+        final boolean errand;
         final String itemId;
         final String cardId;
         final int revision;
@@ -381,6 +465,7 @@ public final class PhoneInboxNotifications {
         Candidate(
             String key,
             boolean decision,
+            boolean errand,
             String itemId,
             String cardId,
             int revision,
@@ -390,6 +475,7 @@ public final class PhoneInboxNotifications {
             this.key = key;
             this.notificationTag = tagFor(key);
             this.decision = decision;
+            this.errand = errand;
             this.itemId = itemId;
             this.cardId = cardId;
             this.revision = revision;
@@ -398,12 +484,12 @@ public final class PhoneInboxNotifications {
         }
     }
 
-    /** Process-local identity and token store. It is bounded and drops retired entries on sync. */
+    /** Identity and token store. It is bounded and drops retired entries on sync. */
     static final class Tracker {
         static final class Entry {
             final String key;
             final String notificationTag;
-            final boolean decision;
+            final boolean errand;
             final String itemId;
             final String cardId;
             final int revision;
@@ -413,7 +499,7 @@ public final class PhoneInboxNotifications {
             Entry(Candidate candidate) {
                 key = candidate.key;
                 notificationTag = candidate.notificationTag;
-                decision = candidate.decision;
+                errand = candidate.errand;
                 itemId = candidate.itemId;
                 cardId = candidate.cardId;
                 revision = candidate.revision;
@@ -531,6 +617,75 @@ public final class PhoneInboxNotifications {
             }
             targets.remove(token);
             return target;
+        }
+
+        synchronized boolean contains(String key) {
+            return entries.containsKey(key);
+        }
+
+        synchronized void dropExpired(long nowMs) {
+            for (Entry entry : entriesSnapshot()) {
+                if (entry.expiresAtMs <= nowMs) remove(entry.key);
+            }
+        }
+
+        /** Opaque IDs, tokens and times only. There is no private text here to store. */
+        synchronized JSONArray stored() {
+            JSONArray stored = new JSONArray();
+            try {
+                for (Entry entry : entries.values()) {
+                    JSONArray actions = new JSONArray();
+                    for (Action action : entry.actions) actions.put(action.name());
+                    JSONObject tokens = new JSONObject();
+                    for (Map.Entry<String, Target> target : targets.entrySet()) {
+                        if (target.getValue().entryKey.equals(entry.key)) {
+                            tokens.put(target.getKey(), target.getValue().action.name());
+                        }
+                    }
+                    stored.put(new JSONObject()
+                        .put("key", entry.key)
+                        .put("errand", entry.errand)
+                        .put("itemId", entry.itemId)
+                        .put("cardId", entry.cardId)
+                        .put("revision", entry.revision)
+                        .put("expiresAtMs", entry.expiresAtMs)
+                        .put("actions", actions)
+                        .put("tokens", tokens));
+                }
+            } catch (JSONException impossible) {
+                throw new IllegalStateException(impossible);
+            }
+            return stored;
+        }
+
+        synchronized void restore(JSONArray stored) throws JSONException {
+            clear();
+            for (int index = 0; index < stored.length(); index++) {
+                JSONObject value = stored.getJSONObject(index);
+                List<Action> actions = new ArrayList<>();
+                JSONArray names = value.getJSONArray("actions");
+                for (int name = 0; name < names.length(); name++) actions.add(action(names.getString(name)));
+                String itemId = value.has("itemId") ? value.getString("itemId") : null;
+                String cardId = value.has("cardId") ? value.getString("cardId") : null;
+                Entry entry = new Entry(new Candidate(
+                    value.getString("key"), cardId != null, value.getBoolean("errand"), itemId, cardId,
+                    value.getInt("revision"), value.getLong("expiresAtMs"), actions
+                ));
+                entries.put(entry.key, entry);
+                JSONObject tokens = value.getJSONObject("tokens");
+                for (Iterator<String> keys = tokens.keys(); keys.hasNext();) {
+                    String token = keys.next();
+                    targets.put(token, new Target(entry, action(tokens.getString(token))));
+                }
+            }
+        }
+
+        private static Action action(String name) throws JSONException {
+            try {
+                return Action.valueOf(name);
+            } catch (IllegalArgumentException unknown) {
+                throw new JSONException("Unknown notification action");
+            }
         }
 
         synchronized void remove(String key) {

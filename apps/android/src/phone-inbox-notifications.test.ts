@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 
 const source = (path: string) => Bun.file(new URL(path, import.meta.url)).text();
 
-test("Android notification bridge syncs authorized snapshots and clears in memory only", async () => {
+test("Android notification bridge syncs authorized snapshots and clears only when access ends", async () => {
   const plugin = await source(
     "../android/app/src/main/java/com/heliasar/overseer/SecureCredentialPlugin.java",
   );
@@ -13,7 +13,7 @@ test("Android notification bridge syncs authorized snapshots and clears in memor
   )?.[1];
   expect(syncMethod).toBeDefined();
   expect(syncMethod).toContain("new JSONObject(snapshot.toString())");
-  expect(syncMethod).toContain("PhoneInboxNotifications.sync(activity, value)");
+  expect(syncMethod).toContain("PhoneInboxNotifications.sync(getContext(), value)");
   expect(syncMethod).not.toContain("SharedPreferences");
   expect(syncMethod).not.toContain("File");
 
@@ -34,10 +34,16 @@ test("Android notification bridge syncs authorized snapshots and clears in memor
   expect(main).toContain("await Native.consumePhoneInboxAction()");
   expect(main).toContain("phoneInboxHost.openNotificationTarget(target)");
   expect(main).toContain('addListener("phoneInboxAction"');
-  expect(main).toContain(
-    'deactivatePhoneInbox("Control suspended.", { clearNotifications: false })',
-  );
-  expect(main).toContain('deactivatePhoneInbox("Device resumed.", { clearNotifications: false })');
+  const clearing = [...main.matchAll(/deactivatePhoneInbox\("([^"]+)", \{ clearNotifications/gu)];
+  expect(clearing.map(([, reason]) => reason)).toEqual([
+    "Phone inbox authorization lost.",
+    "Phone inbox unavailable.",
+    "This phone was revoked.",
+  ]);
+  // Closing the app must not take a waiting result off the lock screen.
+  const destroyed = plugin.match(/void handleOnDestroy\(\) \{([\s\S]*?)\n    \}/)?.[1];
+  expect(destroyed).toBeDefined();
+  expect(destroyed).not.toContain("PhoneInboxNotifications");
 });
 
 test("ACTION_PHONE_INBOX is consumed once from a resumed activity without direct actions", async () => {
@@ -77,4 +83,14 @@ test("ACTION_PHONE_INBOX is consumed once from a resumed activity without direct
   expect(consumeMethod).toBeDefined();
   expect(consumeMethod).toContain("activity.consumePhoneInboxAction()");
   expect(consumeMethod).not.toContain("PhoneInboxNotifications.consume");
+});
+
+test("a tapped notification connects a cold app without taking over another conversation", async () => {
+  const main = await source("./main.ts");
+  const open = main.match(/async function openPhoneInboxAction\(\)[^{]*\{([\s\S]*?)\n\}/)?.[1];
+  expect(open).toContain("(await Native.hasPhoneInboxAction()).pending) await openThread();");
+  expect(open).not.toContain("lastResumableThread()");
+  expect(main).toMatch(
+    /discardCapture: discardScreen,\n  \}\);\n  await openPhoneInboxAction\(\);/u,
+  );
 });

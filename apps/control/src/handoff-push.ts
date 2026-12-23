@@ -1,5 +1,6 @@
 import { GoogleAuth } from "google-auth-library";
 import type { HandoffPush, PhoneLineWakePush } from "./android-handoffs.ts";
+import type { PhoneInboxPush } from "./phone-inbox-delivery.ts";
 
 export function fcmHandoffPush(projectId: string): HandoffPush {
   const auth = new GoogleAuth({
@@ -60,5 +61,37 @@ export function fcmPhoneLineWakePush(projectId: string): PhoneLineWakePush {
     );
     await response.body?.cancel();
     if (!response.ok) throw new Error(`FCM phone-line wake failed (HTTP ${response.status})`);
+  };
+}
+
+/**
+ * Wakes a locked phone to fetch its private inbox notifications. The message holds only an opaque
+ * ID. While the phone is offline Firebase keeps the newest one until `ttlSeconds` passes.
+ */
+export function fcmPhoneInboxPush(projectId: string): PhoneInboxPush {
+  const auth = new GoogleAuth({
+    projectId,
+    scopes: ["https://www.googleapis.com/auth/firebase.messaging"],
+  });
+  return async (token, wakeId, ttlSeconds) => {
+    const accessToken = await auth.getAccessToken();
+    if (!accessToken) throw new Error("FCM phone inbox wake unavailable");
+    const response = await fetch(
+      `https://fcm.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/messages:send`,
+      {
+        method: "POST",
+        headers: { authorization: `Bearer ${accessToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          message: {
+            token,
+            data: { phoneInbox: wakeId },
+            android: { priority: "HIGH", ttl: `${ttlSeconds}s`, collapse_key: "phone-inbox" },
+          },
+        }),
+        signal: AbortSignal.timeout(8_000),
+      },
+    );
+    await response.body?.cancel();
+    if (!response.ok) throw new Error(`FCM phone inbox wake failed (HTTP ${response.status})`);
   };
 }

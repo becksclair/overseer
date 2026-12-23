@@ -1,0 +1,310 @@
+import { afterEach, describe, expect, jest, spyOn, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { PhoneInboxItem } from "@overseer/protocol";
+import { GoogleAuth } from "google-auth-library";
+import { fcmPhoneInboxPush } from "./handoff-push.ts";
+import { Ledger } from "./ledger.ts";
+import { PhoneInboxDelivery, type PhoneInboxPush } from "./phone-inbox-delivery.ts";
+import { createControlService } from "./service.ts";
+
+const cleanups: Array<() => unknown> = [];
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).toReversed()) await cleanup();
+});
+
+const PRIVATE = "PRIVATE venue, price and question";
+const HOUR = 60 * 60_000;
+const inHours = (hours: number) => new Date(Date.now() + hours * HOUR).toISOString();
+
+function result(itemId: string, overrides: Partial<PhoneInboxItem> = {}): PhoneInboxItem {
+  return {
+    itemId,
+    kind: "call_summary",
+    priority: "high",
+    state: "unread",
+    errandId: "errand-1",
+    sessionId: "owner-1",
+    title: PRIVATE,
+    summary: PRIVATE,
+    lockScreenSummary: PRIVATE,
+    agreements: [PRIVATE],
+    openItems: [],
+    actions: [{ id: "open", label: PRIVATE, kind: "open" }],
+    deepLink: `overseer://phone-inbox/${itemId}`,
+    createdAt: inHours(0),
+    updatedAt: inHours(0),
+    expiresAt: inHours(72),
+    dedupeKey: itemId,
+    ...overrides,
+  } as PhoneInboxItem;
+}
+
+function errand(ledger: Ledger) {
+  if (!ledger.phoneErrands.getErrand("errand-1"))
+    ledger.phoneErrands.createErrand({
+      errandId: "errand-1",
+      originatingSessionId: "owner-1",
+      venueName: PRIVATE,
+      normalizedPhone: "+34900111222",
+      goal: PRIVATE,
+      state: "active",
+    });
+  return ledger.phoneErrands;
+}
+
+function decision(ledger: Ledger) {
+  return errand(ledger).createDecisionCard({
+    errandId: "errand-1",
+    sessionId: "owner-1",
+    title: PRIVATE,
+    question: PRIVATE,
+    lockScreenPrompt: PRIVATE,
+    allowFreeText: false,
+    urgency: "high",
+    options: [{ id: "yes", label: PRIVATE, kind: "yes" }],
+  });
+}
+
+function phone(ledger: Ledger, displayName: string) {
+  const deviceId = crypto.randomUUID();
+  const { payload } = ledger.createAndroidEnrollmentTicket({
+    displayName,
+    origin: "https://example.test",
+  });
+  ledger.enrollAndroidDevice({
+    deviceId,
+    displayName,
+    credential: crypto.randomUUID(),
+    ticket: JSON.parse(payload).ticket,
+  });
+  return deviceId;
+}
+
+function openLedger(path = ":memory:") {
+  const ledger = new Ledger(path);
+  cleanups.push(() => ledger.close());
+  return ledger;
+}
+
+function delivery(ledger: Ledger, push: PhoneInboxPush, deviceId = "phone-1") {
+  const recipient = { deviceId, token: "token-1" as string | null };
+  const inbox = new PhoneInboxDelivery({
+    database: ledger.database,
+    store: ledger.phoneErrands,
+    recipient: () => recipient,
+    push,
+  });
+  cleanups.push(() => inbox.close());
+  return { inbox, recipient };
+}
+
+/** Runs pending promise callbacks while timers are faked. */
+async function settle() {
+  for (let turn = 0; turn < 5; turn++) await Promise.resolve();
+}
+
+const itemIds = (pending: ReturnType<PhoneInboxDelivery["pending"]>) =>
+  pending.items.map(({ itemId }) => itemId);
+
+describe("phone inbox delivery to a closed app", () => {
+  test("offers unshown results and decisions without private text, and nothing else", () => {
+    const ledger = openLedger();
+    const { inbox } = delivery(ledger, async () => {});
+    const card = decision(ledger);
+    for (const item of [
+      result("finished"),
+      result("progress", { priority: "normal" }),
+      result("reviewed", { state: "read" }),
+      result("chat", { errandId: undefined }),
+      result("card-copy", { decisionCardId: card.cardId }),
+    ])
+      errand(ledger).upsertInboxItem(item);
+
+    const pending = inbox.pending("phone-1");
+    expect(itemIds(pending)).toEqual(["finished"]);
+    expect(pending.pendingDecisions).toMatchObject([
+      { cardId: card.cardId, revision: card.revision, state: "pending" },
+    ]);
+    expect(JSON.stringify(pending)).not.toContain("PRIVATE");
+  });
+
+  test("an accepted push is not a delivery: only the phone's receipt is, and it survives a restart", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "overseer-inbox-delivery-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const path = join(dir, "ledger.sqlite");
+    let ledger = new Ledger(path);
+    const pushes: string[] = [];
+    const push: PhoneInboxPush = async (token) => void pushes.push(token);
+    const mine = phone(ledger, "Phone");
+    const other = phone(ledger, "Other");
+    let { inbox } = delivery(ledger, push, mine);
+    errand(ledger).upsertInboxItem(result("one"));
+    const card = decision(ledger);
+    inbox.wake();
+    inbox.wake();
+    await Bun.sleep(0);
+    expect(pushes).toEqual(["token-1"]);
+    expect(itemIds(inbox.pending(mine))).toEqual(["one"]);
+
+    const cardKey = `card:${card.cardId}:${card.revision}`;
+    expect(inbox.acknowledge(mine, ["item:one", "item:one", "item:unknown"])).toBe(1);
+    expect(inbox.acknowledge(mine, ["item:one"])).toBe(0);
+    ledger.close();
+
+    ledger = openLedger(path);
+    ({ inbox } = delivery(ledger, push, mine));
+    expect(itemIds(inbox.pending(mine))).toEqual([]);
+    expect(inbox.pending(mine).pendingDecisions).toHaveLength(1);
+    // Another phone has not shown it.
+    expect(itemIds(inbox.pending(other))).toEqual(["one"]);
+    inbox.wake();
+    expect(pushes).toHaveLength(2);
+    expect(inbox.acknowledge(mine, [cardKey])).toBe(1);
+    inbox.recipientChanged();
+    expect(pushes).toHaveLength(2);
+  });
+
+  test("retries a failed push until one is accepted", async () => {
+    jest.useFakeTimers();
+    cleanups.push(() => jest.useRealTimers());
+    const ledger = openLedger();
+    let failures = 2;
+    let attempts = 0;
+    const { inbox } = delivery(ledger, async () => {
+      attempts++;
+      if (failures-- > 0) throw new Error("FCM offline");
+    });
+    errand(ledger).upsertInboxItem(result("one"));
+    inbox.wake();
+    await settle();
+    expect(attempts).toBe(1);
+    jest.advanceTimersByTime(15_000);
+    await settle();
+    expect(attempts).toBe(2);
+    jest.advanceTimersByTime(29_999);
+    await settle();
+    expect(attempts).toBe(2);
+    jest.advanceTimersByTime(1);
+    await settle();
+    expect(attempts).toBe(3);
+    jest.advanceTimersByTime(HOUR);
+    await settle();
+    expect(attempts).toBe(3);
+  });
+
+  test("a new push token or phone is woken for what it has not shown", async () => {
+    const ledger = openLedger();
+    const pushes: string[] = [];
+    const { inbox, recipient } = delivery(ledger, async (token) => void pushes.push(token));
+    recipient.token = null;
+    errand(ledger).upsertInboxItem(result("one"));
+    inbox.wake();
+    expect(pushes).toEqual([]);
+    recipient.token = "token-2";
+    inbox.recipientChanged();
+    expect(pushes).toEqual(["token-2"]);
+  });
+});
+
+function start() {
+  const ledger = openLedger();
+  const device = phone(ledger, "Phone");
+  const other = phone(ledger, "Other");
+  const pushes: string[] = [];
+  const service = createControlService({
+    ledger,
+    phoneInboxPush: async (token) => void pushes.push(token),
+    authenticate(request) {
+      const identity = request.headers.get("authorization");
+      if (identity === "admin") return true;
+      if (identity === device || identity === other) return { kind: "device", deviceId: identity };
+      return false;
+    },
+  });
+  cleanups.push(() => service.close());
+  const call = (identity: string, path: string, method = "GET", body?: object) =>
+    fetch(`http://127.0.0.1:${service.port}${path}`, {
+      method,
+      headers: { authorization: identity, "content-type": "application/json" },
+      body: body && JSON.stringify(body),
+    });
+  const setCompanion = async (outboundCompanionDeviceId: string | null) => {
+    const current = await (await call("admin", "/v1/settings/phone-line")).json();
+    const { revision, hasOwnerPassphrase: _p, updatedAt: _u, ...rest } = current;
+    const response = await call("admin", "/v1/settings/phone-line", "PUT", {
+      ...rest,
+      expectedRevision: revision,
+      outboundCompanionDeviceId,
+    });
+    expect(response.status).toBe(200);
+  };
+  return { ledger, device, other, pushes, call, setCompanion };
+}
+
+describe("phone inbox notification requests", () => {
+  const NOTIFICATIONS = "/v1/android/devices/self/inbox-notifications";
+  const TOKEN = "/v1/android/devices/self/handoff-token";
+
+  test("a saved result wakes the companion phone, which fetches and reports it", async () => {
+    const { ledger, device, other, pushes, call, setCompanion } = start();
+    errand(ledger).upsertInboxItem(result("before"));
+    await call(device, TOKEN, "PUT", { token: "token-1" });
+    expect(pushes).toEqual([]);
+    await setCompanion(device);
+    expect(pushes).toEqual(["token-1"]);
+
+    errand(ledger).upsertInboxItem(result("after"));
+    await Bun.sleep(0);
+    expect(pushes).toEqual(["token-1", "token-1"]);
+    // Registering the same token again, as each app start does, is not news.
+    await call(device, TOKEN, "PUT", { token: "token-1" });
+    expect(pushes).toHaveLength(2);
+
+    for (const identity of [other, "admin"]) {
+      expect((await call(identity, NOTIFICATIONS)).status).toBe(403);
+      expect(
+        (await call(identity, `${NOTIFICATIONS}/ack`, "POST", { keys: ["item:after"] })).status,
+      ).toBe(403);
+    }
+    expect((await call("stranger", NOTIFICATIONS)).status).toBe(401);
+
+    const pending = await (await call(device, NOTIFICATIONS)).json();
+    expect(itemIds(pending).toSorted()).toEqual(["after", "before"]);
+    for (const body of [{}, { keys: [] }, { keys: ["item:after"], delivered: true }])
+      expect((await call(device, `${NOTIFICATIONS}/ack`, "POST", body)).status).toBe(400);
+    expect(
+      (await call(device, `${NOTIFICATIONS}/ack`, "POST", { keys: ["item:after"] })).status,
+    ).toBe(204);
+    expect(itemIds(await (await call(device, NOTIFICATIONS)).json())).toEqual(["before"]);
+  });
+
+  test("a phone that stops being the companion loses access at once", async () => {
+    const { device, call, setCompanion } = start();
+    await setCompanion(device);
+    expect((await call(device, NOTIFICATIONS)).status).toBe(200);
+    await setCompanion(null);
+    expect((await call(device, NOTIFICATIONS)).status).toBe(403);
+  });
+});
+
+test("the push holds an opaque ID only, wakes the phone and replaces an unread one", async () => {
+  const auth = spyOn(GoogleAuth.prototype, "getAccessToken").mockResolvedValue("access");
+  const transport = spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ name: "sent" }));
+  cleanups.push(
+    () => auth.mockRestore(),
+    () => transport.mockRestore(),
+  );
+  const push = fcmPhoneInboxPush("test-project");
+  await push("test-token", "opaque-id", 3600);
+  const [url, init] = transport.mock.calls[0]!;
+  expect(url).toBe("https://fcm.googleapis.com/v1/projects/test-project/messages:send");
+  expect(JSON.parse(String(init?.body)).message).toEqual({
+    token: "test-token",
+    data: { phoneInbox: "opaque-id" },
+    android: { priority: "HIGH", ttl: "3600s", collapse_key: "phone-inbox" },
+  });
+  transport.mockResolvedValue(new Response(null, { status: 503 }));
+  await expect(push("test-token", "opaque-id", 3600)).rejects.toThrow("HTTP 503");
+});

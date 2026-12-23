@@ -4899,10 +4899,14 @@ export class OutboundErrandOrchestrator {
       const agreed = agreedTerms(outcome);
       const inboxResult = await this.#upsertInboxItemIdempotent(persistedErrand, attemptKey, {
         kind: outcome.classification === "escalated" ? "owner_decision" : "call_summary",
+        // A high priority notifies the owner. Skip that while the errand carries on by itself, or
+        // when an open decision already did.
         priority:
-          outcome.classification === "escalated" || outcome.classification === "uncertain"
-            ? "high"
-            : "normal",
+          ["scheduled_retry", "awaiting_venue_callback", "dialing"].includes(
+            persistedErrand.state,
+          ) || this.#store.getPendingDecisionCardForErrand(active.errandId)
+            ? "normal"
+            : "high",
         callSessionId: active.phoneSessionId,
         title: truncateChars(`${outcome.venueName} — ${outcome.classification}`, 160),
         summary: truncateChars(
@@ -5311,7 +5315,7 @@ export class OutboundErrandOrchestrator {
       const agreed = agreedTerms(outcome);
       const inboxRes = await this.#upsertInboxItemIdempotent(updatedErrand, effectSuffix, {
         kind: "callback_update",
-        priority: isResolved ? "normal" : "high",
+        priority: "high",
         callSessionId: input.phoneSessionId,
         title: truncateChars(`${updatedErrand.venueName} called back`, 160),
         summary: truncateChars(
@@ -5672,6 +5676,18 @@ export class OutboundErrandOrchestrator {
           "Needs review",
           `${errand.venueName}: Retry limit reached — goal: ${errand.goal}`,
         );
+        await this.#upsertInboxItemIdempotent(exhausted, `retry-exhausted:${errand.errandId}`, {
+          kind: "errand_update",
+          priority: "high",
+          title: truncateChars(`${errand.venueName} — Nobody answered`, 160),
+          summary: truncateChars(
+            `No answer from ${errand.venueName} after ${maxRetries} retries. Goal: ${errand.goal}`,
+            1_100,
+          ),
+          lockScreenSummary: "Phone errand update ready",
+          agreements: [],
+          openItems: [truncateChars(errand.goal, 280)],
+        });
         escalatedErrandIds.push(errand.errandId);
         continue;
       }

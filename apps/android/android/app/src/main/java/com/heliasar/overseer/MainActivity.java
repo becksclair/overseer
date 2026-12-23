@@ -39,7 +39,7 @@ public class MainActivity extends BridgeActivity {
     private final AssistantLaunchState assistantLaunch = new AssistantLaunchState();
     private String assistantTicket;
     private long acceptedScreenLaunchId;
-    private Intent pendingPhoneInboxAction;
+    private volatile Intent pendingPhoneInboxAction;
     private final ActivityResultLauncher<Intent> screenAccess = registerForActivityResult(
         new ActivityResultContracts.StartActivityForResult(), result -> AssistantScreenPlugin.changed());
     private final ActivityResultLauncher<Intent> updateInstaller = registerForActivityResult(
@@ -238,6 +238,10 @@ public class MainActivity extends BridgeActivity {
                 || isDestroyed()) return null;
         pendingPhoneInboxAction = null;
         return PhoneInboxNotifications.consume(this, intent);
+    }
+
+    boolean hasPendingPhoneInboxAction() {
+        return pendingPhoneInboxAction != null;
     }
 
     void clearPendingPhoneInboxAction() {

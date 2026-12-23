@@ -1,5 +1,5 @@
 import type { PhoneInboxApi, PhoneInboxController } from "@overseer/ui";
-import type { OwningClientSession, PhoneInboxSnapshot } from "@overseer/protocol";
+import type { PhoneInboxSnapshot } from "@overseer/protocol";
 import type { AndroidPhoneInboxClient } from "./phone-inbox-client.ts";
 
 export type AndroidPhoneInboxNotificationTarget = {
@@ -25,53 +25,12 @@ export type AndroidPhoneInboxHostOptions = {
 };
 
 export type AndroidPhoneInboxDeactivateOptions = {
-  /** Background suspension clears private DOM content but keeps posted notifications. */
+  /**
+   * Only when this phone may no longer see the inbox. A dropped or changed session removes the
+   * private DOM content, while posted notifications wait for the owner.
+   */
   clearNotifications?: boolean;
 };
-
-export type AndroidPhoneInboxBackgroundSession = {
-  deviceId: string;
-  sessionId: string;
-  provider: OwningClientSession["provider"];
-  recipientId: string;
-};
-
-export function capturePhoneInboxBackgroundSession(options: {
-  identity?: OwningClientSession;
-  enrolled: boolean;
-  isIPad: boolean;
-  androidDeviceId?: string;
-}): AndroidPhoneInboxBackgroundSession | undefined {
-  const { identity, enrolled, isIPad, androidDeviceId } = options;
-  if (!enrolled || isIPad || !identity || !androidDeviceId) return undefined;
-  if (identity.owner !== "android" || identity.recipientId !== `android:${androidDeviceId}`)
-    return undefined;
-  return {
-    deviceId: androidDeviceId,
-    sessionId: identity.sessionId,
-    provider: identity.provider,
-    recipientId: identity.recipientId,
-  };
-}
-
-export function isVerifiedPhoneInboxBackgroundResume(options: {
-  background?: AndroidPhoneInboxBackgroundSession;
-  next: OwningClientSession;
-  enrolled: boolean;
-  isIPad: boolean;
-  androidDeviceId?: string;
-}): boolean {
-  const { background, next, enrolled, isIPad, androidDeviceId } = options;
-  if (!background || !enrolled || isIPad || !androidDeviceId) return false;
-  if (androidDeviceId !== background.deviceId) return false;
-  return (
-    next.owner === "android" &&
-    next.sessionId === background.sessionId &&
-    next.provider === background.provider &&
-    next.recipientId === background.recipientId &&
-    next.recipientId === `android:${androidDeviceId}`
-  );
-}
 
 export type AndroidPhoneInboxHost = {
   /** Re-check eligibility, then mount/refresh or tear down and clear cached content. */
@@ -86,7 +45,6 @@ export type AndroidPhoneInboxHost = {
 };
 
 const DEFAULT_DEACTIVATE_REASON = "Phone inbox is unavailable.";
-const BACKGROUND_DEACTIVATE_REASONS = new Set(["Control suspended.", "Device resumed."]);
 const NOTIFICATION_ACTIONS = new Set(["open", "yes", "no", "other"]);
 const TARGET_ID_MAX = 128;
 
@@ -212,11 +170,7 @@ export function createAndroidPhoneInboxHost(
     }
     options.root.hidden = true;
     options.root.replaceChildren();
-    const preserveNotifications =
-      deactivateOptions.clearNotifications === false ||
-      (deactivateOptions.clearNotifications === undefined &&
-        BACKGROUND_DEACTIVATE_REASONS.has(reason));
-    if (!preserveNotifications) clearNotifications();
+    if (deactivateOptions.clearNotifications) clearNotifications();
   };
 
   const sync = async (): Promise<void> => {

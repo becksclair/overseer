@@ -22,9 +22,11 @@ import com.google.android.gms.tasks.Tasks;
 import com.google.firebase.FirebaseApp;
 import com.google.firebase.messaging.FirebaseMessaging;
 import java.io.IOException;
+import java.util.List;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Function;
 import java.util.function.Predicate;
 import okhttp3.OkHttpClient;
 import org.json.JSONArray;
@@ -36,6 +38,10 @@ public final class HandoffWorker extends Worker {
     private static final String CHANNEL = "walking_directions";
     private static final String LIST = "list";
     private static final String TOKEN = "token";
+    private static final String INBOX = "inbox";
+    private static final String INBOX_NOTIFICATIONS = DEVICE + "/inbox-notifications";
+    /** With exponential backoff from 30 seconds, about four hours of a network that cannot reach Overseer. */
+    private static final int INBOX_ATTEMPTS = 10;
     // Scheduling a handoff should not initialize TLS on the Activity's main thread.
     private static final class Network {
         static final OkHttpClient HTTP = new OkHttpClient.Builder().followRedirects(false)
@@ -48,6 +54,7 @@ public final class HandoffWorker extends Worker {
 
     static void sync(Context context) {
         enqueue(context, LIST, false, ExistingWorkPolicy.REPLACE);
+        fetchInbox(context, false);
         if (!FirebaseApp.getApps(context).isEmpty()) refreshToken(context);
     }
 
@@ -57,6 +64,11 @@ public final class HandoffWorker extends Worker {
 
     static void fetch(Context context, String id, boolean urgent) {
         if (PhoneAction.validId(id)) enqueue(context, id, urgent, ExistingWorkPolicy.KEEP);
+    }
+
+    /** Each wake restarts the fetch, so it never waits for an earlier attempt's backoff. */
+    static void fetchInbox(Context context, boolean urgent) {
+        enqueue(context, INBOX, urgent, ExistingWorkPolicy.REPLACE);
     }
 
     private static void enqueue(Context context, String operation, boolean urgent, ExistingWorkPolicy policy) {
@@ -74,6 +86,10 @@ public final class HandoffWorker extends Worker {
         String operation = getInputData().getString("operation");
         try {
             SecureCredentialPlugin.DeviceConfig device = SecureCredentialPlugin.config(context);
+            if (INBOX.equals(operation)) {
+                deliverInbox(Network.HTTP, device, pending -> PhoneInboxNotifications.show(context, pending));
+                return Result.success();
+            }
             boolean enabled = notificationsEnabled(context);
             if (TOKEN.equals(operation)) {
                 Object token = JSONObject.NULL;
@@ -94,6 +110,10 @@ public final class HandoffWorker extends Worker {
             }
             return Result.success();
         } catch (SecureCredentialPlugin.HttpStatusException status) {
+            // This phone no longer receives errands, so what it still shows is not for it either.
+            if (INBOX.equals(operation) && (status.code == 401 || status.code == 403)) {
+                PhoneInboxNotifications.clearErrands(context);
+            }
             // Includes revoked enrollment (401), expired/acknowledged handoffs (404) and older servers.
             return status.code >= 500 || status.code == 429 ? retryTransient() : Result.success();
         } catch (IOException | ExecutionException | TimeoutException temporary) {
@@ -117,8 +137,18 @@ public final class HandoffWorker extends Worker {
         }
     }
 
+    /** Reports only the notifications this phone posted. Anything else stays pending at the daemon. */
+    static void deliverInbox(OkHttpClient client, SecureCredentialPlugin.DeviceConfig device,
+            Function<JSONObject, List<String>> show) throws Exception {
+        List<String> posted = show.apply(request(client, device, INBOX_NOTIFICATIONS, "GET", null));
+        if (posted.isEmpty()) return;
+        request(client, device, INBOX_NOTIFICATIONS + "/ack", "POST",
+            new JSONObject().put("keys", new JSONArray(posted)));
+    }
+
     private Result retryTransient() {
-        return getRunAttemptCount() < 4 ? Result.retry() : Result.failure();
+        int attempts = INBOX.equals(getInputData().getString("operation")) ? INBOX_ATTEMPTS : 4;
+        return getRunAttemptCount() < attempts ? Result.retry() : Result.failure();
     }
 
     private static JSONObject request(OkHttpClient client, SecureCredentialPlugin.DeviceConfig device,

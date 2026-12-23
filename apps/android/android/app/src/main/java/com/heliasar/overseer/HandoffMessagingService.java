@@ -8,6 +8,7 @@ import java.util.Map;
 public final class HandoffMessagingService extends FirebaseMessagingService {
     static final String KEY_HANDOFF_ID = "handoffId";
     static final String KEY_PHONE_LINE_WAKE = "phoneLineWake";
+    static final String KEY_PHONE_INBOX = "phoneInbox";
 
     /**
      * Strict zero-PII gate for phone-line Doze wake pushes:
@@ -28,8 +29,9 @@ public final class HandoffMessagingService extends FirebaseMessagingService {
             }
             return;
         }
-        HandoffWorker.fetch(this, data.get(KEY_HANDOFF_ID),
-            message.getPriority() == RemoteMessage.PRIORITY_HIGH);
+        boolean urgent = message.getPriority() == RemoteMessage.PRIORITY_HIGH;
+        if (data.containsKey(KEY_PHONE_INBOX)) HandoffWorker.fetchInbox(this, urgent);
+        else HandoffWorker.fetch(this, data.get(KEY_HANDOFF_ID), urgent);
     }
 
     @Override public void onNewToken(@NonNull String token) {
