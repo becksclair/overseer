@@ -47,7 +47,10 @@ function start(
       reviewed.push(input);
       return options.review?.();
     },
-    judgeCallback: async () => options.review?.(),
+    judgeCallback: async (input) => {
+      reviewed.push(input);
+      return options.review?.();
+    },
     ...(options.prepare && { businessCallModel: options.prepare }),
     deliverOwnerChat: async ({ text, turnId }) => {
       if (!turnId?.startsWith("escalation:")) chats.push(text);
@@ -84,10 +87,10 @@ function start(
     if (placed.status !== "dialing") throw new Error(JSON.stringify(placed));
     return placed.errandId;
   };
-  const answerCall = (phoneSessionId: string) =>
+  const answerCall = (phoneSessionId: string, dialedNumber = phoneNumber) =>
     errands.claimPendingOutboundCall({
       phoneSessionId,
-      dialedNumber: phoneNumber,
+      dialedNumber,
       callDirection: "outbound",
     });
   const askOwner = (phoneSessionId: string, question = "¿Aceptas la mesa de las 21:15?") =>
@@ -120,16 +123,17 @@ function start(
     errands.matchInboundCallbackContext({ ...call, locale: "es-ES" });
     return errands.handleInboundCallEnded({ ...call, events: turns(phoneSessionId, lines) });
   };
-  const sayYes = async (errandId: string) => {
+  const answer = async (errandId: string, reply: object) => {
     const card = ledger.phoneErrands.getPendingDecisionCardForErrand(errandId)!;
     return errands.answerDecisionCard({
       cardId: card.cardId,
       revision: card.revision,
       singleUseNonce: card.singleUseNonce,
-      selectedOptionId: "yes",
-      clientRequestId: `yes-${card.cardId}`,
+      clientRequestId: `answer-${card.cardId}`,
+      ...reply,
     });
   };
+  const sayYes = (errandId: string) => answer(errandId, { selectedOptionId: "yes" });
   const followUp = () => errands.pendingCalls().at(-1)!;
   const saveEvent = (phoneSessionId: string, kind: "saved" | "refused") =>
     errands
@@ -155,6 +159,7 @@ function start(
     askOwner,
     hangUp,
     ringBack,
+    answer,
     sayYes,
     followUp,
     saveEvent,
@@ -334,8 +339,8 @@ describe("a Yes to the question a call left behind", () => {
     expect(line.followUp().brief.renderedPrompt).toContain(askEarlierFirst);
   });
 
-  test("can still book after a status check for a callback that never came", async () => {
-    let review: ErrandReview = { verdict: "callback", evidence: 0, commitment: "none" };
+  test("can still book after a missed callback, and still asks about the first call", async () => {
+    let review: ErrandReview = { verdict: "callback", evidence: 0, commitment: "possible" };
     const line = start({ review: () => review });
     const errandId = await line.place();
     line.answerCall("first");
@@ -353,6 +358,108 @@ describe("a Yes to the question a call left behind", () => {
       checkStatusFirst: false,
       brief: { mandate: { action: "transaction", partySize: 2 } },
     });
+    // The status check heard a new offer, which says nothing about the earlier table.
+    expect(line.followUp().brief.renderedPrompt).toContain(askEarlierFirst);
+  });
+
+  test("a callback after the owner asked only for the status cannot book", async () => {
+    let review: ErrandReview | undefined = doubtful();
+    const line = start({ review: () => review });
+    const errandId = await line.place();
+    line.answerCall("first");
+    await line.askOwner("first");
+    await line.hangUp("first", ...offer);
+    await line.answer(errandId, {
+      selectedOptionId: "other",
+      freeTextReply: "Solo pregunta cómo está.",
+      statusOnly: true,
+    });
+    review = { verdict: "callback", evidence: 0, commitment: "none" };
+    line.answerCall("second");
+    await line.hangUp("second", "V Lo miro y ahora os llamo.", "A Vale.");
+    expect(line.errands.getErrand(errandId)?.state).toBe("awaiting_venue_callback");
+
+    await line.ringBack(
+      "back",
+      "V Llamo de Taberna del Mar por la reserva de mesa para dos de mañana.",
+    );
+    expect(line.reviewed.map(({ authority }) => authority)).toEqual([
+      "transaction",
+      "status",
+      "status",
+    ]);
+  });
+
+  test("forgets the accepted offer when another venue is called instead", async () => {
+    let review: ErrandReview = noCommitment();
+    const line = start({ review: () => review });
+    const errandId = await line.place({
+      allowAlternateVenues: true,
+      alternateVenues: [{ venueName: "Casa Norte", phoneNumber: "+34960000001", priority: 1 }],
+    });
+    line.answerCall("first");
+    await line.askOwner("first");
+    await line.hangUp("first", ...offer);
+    await line.sayYes(errandId);
+    review = { verdict: "declined", evidence: 0, commitment: "none" };
+    line.answerCall("second");
+    await line.hangUp("second", "V Ya no queda nada.", "A Gracias.");
+    expect(line.dialed.at(-1)).toBe("+34960000001");
+    expect(line.followUp().brief.renderedPrompt).not.toContain("21:15");
+
+    review = { verdict: "agreed", evidence: 0 };
+    line.answerCall("third", "+34960000001");
+    await line.hangUp("third", "V Apuntada a las ocho.", "A Gracias.");
+    expect(line.chats.at(-1)).toContain("Casa Norte");
+    expect(line.chats.at(-1)).not.toContain("You said yes to");
+  });
+
+  test("reports the condition the owner added to a Yes", async () => {
+    const line = start({ review: noCommitment });
+    const errandId = await line.place();
+    line.answerCall("first");
+    await line.askOwner("first");
+    await line.answer(errandId, {
+      selectedOptionId: "yes",
+      freeTextReply: "Solo si no piden señal.",
+    });
+    await line.hangUp("first", "V Hecho, apuntada.", "A Gracias.");
+    expect(line.chats.at(-1)).toContain(
+      "You said yes to: ¿Aceptas la mesa de las 21:15? (you added: Solo si no piden señal.)",
+    );
+  });
+
+  test("still calls when the venue's time zone is not a real one", async () => {
+    const line = start({ review: noCommitment });
+    const errandId = await line.place({
+      businessHoursWindow: { openMinuteOfDay: 0, closeMinuteOfDay: 1440, timezone: "Madrid" },
+    });
+    line.answerCall("first");
+    await line.askOwner("first");
+    await line.hangUp("first", ...offer);
+    await line.sayYes(errandId);
+    expect(line.dialed).toHaveLength(2);
+  });
+
+  test("dates an offer by the venue's calendar", async () => {
+    const line = start({ review: noCommitment });
+    // Four in the afternoon on the 23rd in Honolulu is already the 24th for the daemon.
+    line.clock.now = "2026-12-24T02:00:00.000Z";
+    const errandId = await line.place({
+      businessHoursWindow: {
+        openMinuteOfDay: 540,
+        closeMinuteOfDay: 1435,
+        timezone: "Pacific/Honolulu",
+      },
+    });
+    line.answerCall("first");
+    await line.askOwner("first");
+    await line.hangUp("first", ...offer);
+    line.clock.now = "2026-12-24T20:00:00.000Z";
+    await line.sayYes(errandId);
+    expect(line.followUp().brief.renderedPrompt).toContain(
+      "que ella aceptó es del miércoles, 23 de diciembre de 2026",
+    );
   });
 
   test("stops asking about the earlier call once the venue has cleared it up", async () => {

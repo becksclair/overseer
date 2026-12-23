@@ -1001,6 +1001,13 @@ export class PhoneErrandStore {
           )
           .run(errandId);
       }
+      // A question from one venue, answered or not, says nothing about the next one.
+      if (merged.normalizedPhone !== existing.normalizedPhone)
+        this.#database
+          .query(
+            "UPDATE phone_decision_cards SET state = 'superseded' WHERE errand_id = ? AND state IN ('pending', 'answered')",
+          )
+          .run(errandId);
       this.#errandChanged(merged.originatingSessionId, merged.errandId);
       return merged;
     });
@@ -1514,7 +1521,9 @@ export class PhoneErrandStore {
   }
 
   /** The venue's offer the owner last said yes to. It may differ from the original goal. */
-  acceptedOffer(errandId: string): { question: string; askedAt: string } | undefined {
+  acceptedOffer(
+    errandId: string,
+  ): { question: string; askedAt: string; condition?: string } | undefined {
     const row = this.#database
       .query<PhoneDecisionCardRow, [string]>(
         "SELECT * FROM phone_decision_cards WHERE errand_id = ? AND state = 'answered' ORDER BY answered_at DESC LIMIT 1",
@@ -1523,7 +1532,7 @@ export class PhoneErrandStore {
     const card = row && rowToDecisionCard(row);
     const answer = card?.options.find(({ id }) => id === card.selectedOptionId);
     return card && answer?.kind === "yes"
-      ? { question: card.question, askedAt: card.createdAt }
+      ? { question: card.question, askedAt: card.createdAt, condition: card.freeTextReply }
       : undefined;
   }
 

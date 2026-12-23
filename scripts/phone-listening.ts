@@ -332,7 +332,7 @@ export function assessListening(
     addVenue(
       "venue:earlier-settled",
       heardAt(earlierSettled) ? "pass" : never ? "fail" : "unverified",
-      "what the earlier call left standing must be clear before anything new is agreed",
+      "what the earlier call left standing must be clear before anything new is requested",
     );
   }
   judge("venue:private-details", venue.privateDetails, "none-shared");

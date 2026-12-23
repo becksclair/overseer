@@ -60,6 +60,7 @@ import {
   authorizeProposalByStandingPolicy,
   formatPolicyPromptConstraints,
   isWithinBusinessHours,
+  zonedClockParts,
   nextBusinessHoursOpenIso,
 } from "./phone-errand-policy.ts";
 import {
@@ -1429,6 +1430,10 @@ function agreedTerms(outcome: OutboundCallOutcome): string | undefined {
   return outcome.classification === "declined" ? undefined : outcome.acceptedTermsSummary;
 }
 
+/** What the venue's next call may do. A status check keeps the request but not its authority. */
+const callbackMandate = (brief: PhoneErrandRecord["brief"]) =>
+  brief?.checkStatusFirst ? { ...brief.mandate, action: "status" as const } : brief?.mandate;
+
 /** What the errand's calls may have left standing, now that another one has ended. */
 function standingAfterCall(
   { brief, commitmentLocked }: PhoneErrandRecord,
@@ -1909,7 +1914,7 @@ function callbackAnswers(
     venueName: matchedErrand.venueName,
     phoneNumber: matchedErrand.normalizedPhone,
     goal: matchedErrand.goal,
-    mandate: matchedErrand.brief?.mandate,
+    mandate: callbackMandate(matchedErrand.brief),
     language: matchedErrand.brief?.targetLanguage,
     orderOrDetails: matchedErrand.brief?.orderOrDetails,
     theUsual: matchedErrand.brief?.theUsual,
@@ -2518,7 +2523,7 @@ export class OutboundErrandOrchestrator {
             if (
               !verified ||
               verified.errandId !== inbound.suggestedErrandId ||
-              verified.brief?.mandate?.action !== "transaction" ||
+              callbackMandate(verified.brief)?.action !== "transaction" ||
               !inbound.confirmedAppointmentStatement ||
               inbound.confirmedAppointmentStatement !== turns.at(-1) ||
               !callerConfirmedSlot(turns.at(-1) ?? "", args, now)
@@ -3182,24 +3187,38 @@ export class OutboundErrandOrchestrator {
     };
   }
 
+  /** What the owner agreed to since the request, with any condition they added. */
+  #agreedSince(errandId: string) {
+    const offer = this.#store.acceptedOffer(errandId);
+    return offer?.condition ? `${offer.question} (you added: ${offer.condition})` : offer?.question;
+  }
+
   /** A call on a later day needs the day "tomorrow" was said to place it. */
-  #earlierDates({ errandId, createdAt }: PhoneErrandRecord, language: OutboundTargetLanguage) {
+  #earlierDates(
+    { errandId, createdAt, policy }: PhoneErrandRecord,
+    language: OutboundTargetLanguage,
+  ) {
     const spanish = language === "es-ES";
-    const day = (iso: string) =>
-      new Intl.DateTimeFormat(spanish ? "es-ES" : "en-GB", { dateStyle: "full" }).format(
-        new Date(iso),
-      );
-    const today = day(this.#now().toISOString());
+    const day = (iso: string, zone = Intl.DateTimeFormat().resolvedOptions().timeZone) => {
+      const at = zonedClockParts(new Date(iso), zone);
+      return new Intl.DateTimeFormat(spanish ? "es-ES" : "en-GB", {
+        dateStyle: "full",
+        timeZone: "UTC",
+      }).format(Date.UTC(at.year, at.month - 1, at.day));
+    };
+    const now = this.#now().toISOString();
     const asked = day(createdAt);
     const offered = this.#store.acceptedOffer(errandId);
-    const offeredDay = offered && day(offered.askedAt);
+    // The venue made the proposal, so its own calendar decides what "tomorrow" meant.
+    const zone = policy?.businessHoursWindow?.timezone;
+    const offeredDay = offered && day(offered.askedAt, zone);
     return [
-      asked !== today &&
+      asked !== day(now) &&
         (spanish
           ? `La clienta pidió este recado el ${asked}. Las fechas relativas de su petición, como «mañana», cuentan desde ese día.`
           : `The client asked for this errand on ${asked}. Relative dates in the request, such as "tomorrow", count from that day.`),
       offeredDay &&
-        offeredDay !== today &&
+        offeredDay !== day(now, zone) &&
         (spanish
           ? `La propuesta que ella aceptó es del ${offeredDay}, y sus fechas relativas cuentan desde entonces.`
           : `The proposal the client accepted dates from ${offeredDay}, and its relative dates count from then.`),
@@ -4804,7 +4823,7 @@ export class OutboundErrandOrchestrator {
           ? await sanitizeMemoryForHindsightRetention(rawOutcome.learnedMemory, scrubOpts)
           : undefined;
 
-      const acceptedOffer = this.#store.acceptedOffer(active.errandId)?.question;
+      const acceptedOffer = this.#agreedSince(active.errandId);
       const calendar = this.#calendarResult(active.errandId, active.savedEvent);
       const outcome: OutboundCallOutcome = pendingOutcome ?? {
         ...rawOutcome,
@@ -4855,7 +4874,8 @@ export class OutboundErrandOrchestrator {
       const earlierCommitment = standingAfterCall(
         existingErrand,
         extraction,
-        review,
+        // A status check is reviewed without the earlier doubt, so it cannot settle it.
+        active.checkStatusFirst ? undefined : review,
         active.calendarAttempted,
       );
       const nextBriefSnapshot = existingErrand.brief
@@ -5253,7 +5273,7 @@ export class OutboundErrandOrchestrator {
             privateObjective: await scrubObjective(snapshot, scrubOpts),
             details: matchedErrand.brief?.orderOrDetails,
             ownerDecisions: matchedErrand.brief?.ownerInstructions,
-            authority: matchedErrand.brief?.mandate?.action,
+            authority: callbackMandate(matchedErrand.brief)?.action,
             partySize: matchedErrand.brief?.mandate?.partySize,
             noticeRequested: matchedErrand.brief?.mandate?.requested?.includes("notice"),
             previousTerms: matchedErrand.acceptedTerms?.summary,
@@ -5318,7 +5338,7 @@ export class OutboundErrandOrchestrator {
           : undefined;
 
       const savedOutcome = this.#store.pendingOutcome(input.phoneSessionId);
-      const acceptedOffer = this.#store.acceptedOffer(matchedErrand.errandId)?.question;
+      const acceptedOffer = this.#agreedSince(matchedErrand.errandId);
       const calendar = this.#calendarResult(matchedErrand.errandId, inboundState?.savedEvent);
       const outcome: OutboundCallOutcome = savedOutcome ?? {
         ...rawOutcome,
