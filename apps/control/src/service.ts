@@ -87,7 +87,6 @@ import type {
   CommandEnvelope,
   ClientDeliveryEnqueue,
   EventEnvelope,
-  Provider,
   SessionOwner,
   TrustTier,
   VoiceProvider,
@@ -227,8 +226,6 @@ import {
   androidEnrollmentTicketRequestSchema,
   androidDeviceListResponseSchema,
   isVoiceProvider,
-  providerSchema,
-  RETIRED_VOICE_PROVIDER_MESSAGE,
   SESSION_CATALOG_DEFAULT_LIMIT,
   SESSION_CATALOG_MAX_LIMIT,
   SESSION_CHAT_MESSAGES_DEFAULT_LIMIT,
@@ -364,7 +361,7 @@ type SocketData = {
   useOpenAiNegotiatedChannel: boolean;
   clientId: string;
   principal: AuthPrincipal;
-  actionProvider?: Provider;
+  actionProvider?: VoiceProvider;
   callLocality?: boolean;
   callCalendar?: boolean;
   intentActions?: boolean;
@@ -834,7 +831,7 @@ export type ControlServiceOptions = {
     phoneLineDeviceId?: string;
     outboundBrief?: string;
     sessionId: string;
-    provider: Provider;
+    provider: VoiceProvider;
     owner: SessionOwner;
     connectionEpoch: number;
   }) => void;
@@ -1317,12 +1314,7 @@ function bootstrap(input: unknown): SessionBootstrap {
     typeof value.provider !== "string"
   )
     throw new Error("First message must start or resume a session");
-  if (!isVoiceProvider(value.provider))
-    throw new Error(
-      providerSchema.safeParse(value.provider).success
-        ? RETIRED_VOICE_PROVIDER_MESSAGE
-        : "Unknown voice provider",
-    );
+  if (!isVoiceProvider(value.provider)) throw new Error("Unknown voice provider");
   const payload =
     value.payload && typeof value.payload === "object"
       ? (value.payload as Record<string, unknown>)

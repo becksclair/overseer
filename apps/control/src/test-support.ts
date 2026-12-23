@@ -1,5 +1,5 @@
 import { expect, jest } from "bun:test";
-import type { Provider, SessionOwner, VoiceSettings } from "@overseer/protocol";
+import type { VoiceProvider, SessionOwner, VoiceSettings } from "@overseer/protocol";
 import { Ledger, type OperatorBinding } from "./ledger.ts";
 
 /** Opens a ledger pinned to T3 for tests that exercise T3-specific bindings or flows. */
@@ -16,7 +16,7 @@ export function t3Ledger(
 export function startBoundSession(
   ledger: Ledger,
   sessionId: string,
-  provider: Provider,
+  provider: VoiceProvider,
   owner: SessionOwner,
   binding: OperatorBinding,
   settings?: VoiceSettings,
