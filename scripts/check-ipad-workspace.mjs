@@ -171,6 +171,17 @@ try {
   await voices.tap();
   assert.equal(await waveform.count(), 0);
   assert.deepEqual(previews, []);
+  await page.evaluate(
+    () =>
+      new Promise((done, reject) => {
+        const reset = indexedDB.deleteDatabase("overseer-voice-previews");
+        reset.addEventListener("blocked", () =>
+          reject(new Error("Picker held the preview cache open")),
+        );
+        reset.addEventListener("error", () => reject(reset.error));
+        reset.addEventListener("success", () => done());
+      }),
+  );
   await button("Play Gleam sample").tap();
   await page.waitForFunction(
     () =>

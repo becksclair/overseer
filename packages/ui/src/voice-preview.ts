@@ -21,7 +21,16 @@ function localSamples(): Storage {
     (connection ??= new Promise<IDBDatabase>((resolve, reject) => {
       const request = indexedDB.open("overseer-voice-previews", 1);
       request.addEventListener("upgradeneeded", () => request.result.createObjectStore("samples"));
-      request.addEventListener("success", () => resolve(request.result));
+      request.addEventListener("success", () => {
+        const db = request.result;
+        const release = () => {
+          connection = undefined;
+          db.close();
+        };
+        db.addEventListener("close", release);
+        db.addEventListener("versionchange", release);
+        resolve(db);
+      });
       request.addEventListener("error", () => {
         connection = undefined;
         reject(request.error);
