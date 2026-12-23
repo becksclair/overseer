@@ -397,6 +397,8 @@ describe("following a person", () => {
       { pan: 65, seconds: 1.5, tau: 320, delay: 160, readbackMs: 160 },
       { pan: 100, tilt: 50, seconds: 1.6, tau: 320, delay: 160, readbackMs: 160, hidden: 2.8 },
       { pan: 50, seconds: 1.5, tau: 320, delay: 160, hidden: 1.6 },
+      // The last angle is more than 200 ms old when they are lost.
+      { pan: 100, seconds: 3, tau: 320, delay: 160, readbackMs: 170, hidden: 2.5 },
       // Long enough at full speed for a model without the motors' speed limit to run away.
       { pan: 100, seconds: 2.2, tau: 226, delay: 110 },
       { pan: 70, seconds: 1.6, tau: 226, delay: 110, hidden: 2.2 },
