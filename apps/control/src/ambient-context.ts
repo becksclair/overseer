@@ -891,14 +891,15 @@ export class AmbientSlots implements AmbientContext {
   /**
    * Facts another source stands behind, so that one of two calendars alone does not cancel an
    * event. A source that has not reported in this call still stands behind what it said last time.
+   * A worker's result is an answer about something, never proof that it still exists.
    */
   #vouched(slot: Slot) {
     const facts = new Set<string>();
     const { earlier } = this.options;
     for (const source of new Set([...this.#slots.keys(), ...(earlier?.keys() ?? [])])) {
       const other = this.#slots.get(source);
-      if (other === slot || source === slot.source || other?.state?.isCurrent?.() === false)
-        continue;
+      if (other === slot || source === slot.source || source === "results") continue;
+      if (other?.state?.isCurrent?.() === false) continue;
       const contents = other?.state
         ? byKey(other.state.items)
         : other?.delivered.size
