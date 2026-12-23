@@ -120,19 +120,20 @@ the limit and both tiers. Business calls run through the real runtime and Brain 
 providers: the model, effort and tier on the request, a change during a call, reconnecting, a
 restart, a refusal before dialing, and Kate's own Brain staying on another model.
 
-The settings page was opened in the Android app on an emulator, in light and dark, with a save, a
-refused save and a change made on another device.
+The settings page was opened in the Android app on an emulator and in the Mac app in a virtual
+machine, in light and dark, with a save, a refused save and a change made on another device.
 
 ## What is not
 
-- **No model has filed or used a result yet.** Whether workers file good reports, whether Kate uses a
-  valid result every time, and whether she picks the right profile are untested. In the experiment, one
-  valid result was ignored and one empty result left a request unhandled. The wording addresses both
-  cases and the evidence is still to come.
+- **The model evidence is small.** Five synthetic typed requests ran once each with the present
+  wording. Every worker filed a result and Kate used it. The answers matched the known solutions. She
+  named a profile for four of the five jobs, and gave one optimization to Investigations, which
+  reported that the records held two mandates and solved both. With the earlier wording she named a
+  profile once in six jobs. In that job she had the right result, worked it out again herself and ran
+  out of output before answering. One run each does not show how often either happens.
 - **No live call has used a result**, so nobody has listened to how she speaks about one.
 - **No real call to a business has run on the Business calls profile.**
-- **The settings page has not been checked by hand on iPad or Mac.** The iPad app compiles for the
-  simulator.
+- **The settings page has not been used on iPad.** The app compiles for the simulator.
 - **General workers have no tools for reading.** Kate still has to paste local material into the
   request, so the saving applies to plugin workers and to follow-ups. Giving general workers read
   access widens what they can reach and is a separate decision.
