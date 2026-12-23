@@ -155,9 +155,6 @@ function randomDay(seed: number) {
   const truth = [...new Set([...shared.values()].flat())].toSorted().join();
   const heard = [...believed.keys()].toSorted().join();
   if (heard !== truth) problems.push(`believes ${heard}, but ${truth} is true`);
-  const calendars = [shared.get("calendar"), shared.get("deviceCalendar")].flatMap((x) => x ?? []);
-  const plans = slots.plans().current.toSorted().join();
-  if (plans !== [...new Set(calendars)].toSorted().join()) problems.push(`passes on ${plans}`);
   if (known !== JSON.stringify(slots.knowledge())) problems.push(`the turn check has ${known}`);
   return problems.length ? [...log, ...problems].join("\n") : undefined;
 }

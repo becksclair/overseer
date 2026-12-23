@@ -338,7 +338,7 @@ type Rendered = {
   brief?: string;
   /** What it states as current, and what it says is gone or was replaced. */
   told: readonly AmbientItem[];
-  gone: AmbientItem[];
+  gone: string[];
   /** It takes the place of everything earlier from its source. */
   replaces: boolean;
   shared: number;
@@ -356,7 +356,7 @@ export class AmbientSlots implements AmbientContext {
   readonly #startedAt: number;
   readonly #ended = new AbortController();
   /** Facts one source reported gone or changed, so another does not report it again. */
-  readonly #gone = new Map<string, { source: AmbientSource; text: string }>();
+  readonly #gone = new Map<string, AmbientSource>();
   /** The same for what changed between the previous call and this one. */
   readonly #since = new Set<string>();
   /** What the model held when that was last passed on. */
@@ -526,17 +526,6 @@ export class AmbientSlots implements AmbientContext {
       (coverage === "complete" ? complete : partial).push(slot.source);
     }
     return { complete, partial };
-  }
-
-  /** Her plans as the model holds them, and those it was told are cancelled or moved. */
-  plans() {
-    const current = new Map<string, string>();
-    for (const { source, delivered } of this.#slots.values())
-      if (calendars.has(source))
-        for (const item of delivered.values())
-          if (!this.#gone.has(version(item))) current.set(version(item), item.text);
-    const gone = [...this.#gone.values()].filter(({ source }) => calendars.has(source));
-    return { current: [...current.values()], gone: gone.map(({ text }) => text) };
   }
 
   #coverage(slot: Slot) {
@@ -795,14 +784,13 @@ export class AmbientSlots implements AmbientContext {
         ? this.#render(slot, state, contents, { restate, hidden, since })
         : nothing;
     const told = message.told.map(version);
-    const gone = message.gone.map(version);
     const vouched = this.#vouched(slot);
     const canWait = !hidden && !withdrawn.has(state.outcome);
     return {
       brief: message.brief,
       texts: message.told.map(({ text }) => text),
       contents,
-      news: new Set([...since.versions, ...told, ...gone]),
+      news: new Set([...since.versions, ...told, ...message.gone]),
       canWait,
       settle: () => {
         const known = versions(slot.delivered);
@@ -820,12 +808,14 @@ export class AmbientSlots implements AmbientContext {
         for (const value of since.versions) this.#since.add(value);
         slot.metrics.itemsDelivered = overflow ? 0 : contents.size;
         slot.metrics.itemsShared += message.shared;
-        // Disregarding a source includes what it said was gone.
-        if (!canWait) this.#gone.clear();
-        for (const item of message.gone)
-          this.#gone.set(version(item), { source: slot.source, text: item.text });
-        for (const { stated } of this.#slots.values())
-          for (const value of gone) stated.delete(value);
+        // Disregarding a source includes what it said was gone, but not what another one said.
+        if (!canWait)
+          for (const [value, source] of this.#gone)
+            if (source === slot.source) this.#gone.delete(value);
+        for (const value of message.gone) {
+          this.#gone.set(value, slot.source);
+          for (const { stated } of this.#slots.values()) stated.delete(value);
+        }
         // What only one of two calendars has moved so far is still gone.
         const current = versions(contents);
         for (const value of current) if (!known.has(value)) this.#gone.delete(value);
@@ -1029,8 +1019,8 @@ export class AmbientSlots implements AmbientContext {
       told: news.map(({ item }) => item),
       replaces: lines.length > 0 && isEmpty,
       gone: [
-        ...news.flatMap(({ before }) => (before ? [before] : [])),
-        ...dropped.map(({ item }) => item),
+        ...news.flatMap(({ before }) => (before ? [version(before)] : [])),
+        ...dropped.map(({ item }) => version(item)),
       ],
       shared: changed.length - news.length,
     };

@@ -152,7 +152,6 @@ import type {
   LiveStandbyChange,
   NarrationJudge,
   OrdinaryDialogue,
-  OwnerPlans,
   ReplyJudge,
   DesktopHostLabel,
   DesktopHostScope,
@@ -767,11 +766,7 @@ export type OperatorRuntimeOptions = Omit<
       role?: "user" | "assistant",
     ): boolean;
     waitForTurnEligibility?(call: CallIdentity, signal: AbortSignal): Promise<void>;
-    setOwnerBriefingCoverage?(
-      call: CallIdentity,
-      areas: readonly OwnerBriefingArea[],
-      plans: () => OwnerPlans,
-    ): void;
+    setOwnerBriefingCoverage?(call: CallIdentity, areas: readonly OwnerBriefingArea[]): void;
     /** Silent background for the voice model; see `prepare_context`. */
     addBackground?(input: {
       volatile?: boolean;
@@ -1304,8 +1299,8 @@ type CallAmbient = BriefingCall & {
 };
 /** Google Calendar and WhatsApp do not announce edits. While Bex talks, they are asked this often. */
 const ASK_AGAIN_MS = 2 * 60_000;
-/** She has no clock, so she is told the time this often too. Midnight falls on such a boundary. */
-const clockPeriod = (ms: number) => Math.floor(ms / ASK_AGAIN_MS);
+const localDay = (ms: number, timeZone?: string) =>
+  new Date(ms).toLocaleDateString("en", { timeZone });
 const deviceOf = (device?: CallDevice) => JSON.stringify([device?.kind, device?.name]);
 
 /** Instant Connect may stop short of the whole briefing. Its chunks can split a line anywhere. */
@@ -9985,9 +9980,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (!ownsSessionSince(ledger.database, sessionId, connection.ownerEventId)) return;
     const now = Date.now();
     ambient.slots.prune();
-    if (clockPeriod(now) !== clockPeriod(ambient.clockAtMs)) {
+    const timeZone = connection.callDevice?.timeZone;
+    // She has no clock, so she is told the time as often, and at once when a new day began.
+    if (
+      now - ambient.clockAtMs >= ASK_AGAIN_MS ||
+      localDay(now, timeZone) !== localDay(ambient.clockAtMs, timeZone)
+    ) {
       ambient.clockAtMs = now;
-      const timeZone = connection.callDevice?.timeZone;
       const locale = resolveSessionLocale(sessionId);
       if (timeZone)
         options.openAiRealtime?.addBackground?.({
@@ -10027,7 +10026,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       options.openAiRealtime?.setOwnerBriefingCoverage?.(
         { voiceSessionId: ambient.sessionId, providerSessionId },
         currentCoverage(connection)!,
-        () => ambient.slots.plans(),
       );
   }
 

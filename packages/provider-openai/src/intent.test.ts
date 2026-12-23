@@ -5,7 +5,6 @@ import {
   createWhatsAppReplyJudge,
   TOOL_INTENT_LIMITS,
   type ToolIntentJudge,
-  type TurnClassifier,
 } from "./index.ts";
 
 const answering = (answers: unknown[], status = 200, retry?: Response) => {
@@ -390,16 +389,6 @@ describe("createToolIntentJudge", () => {
   });
 });
 
-/** What the check is sent for a question about today's plans. */
-const checkInput = async (request: Partial<Parameters<TurnClassifier>[0]>) => {
-  const { bodies, fetcher } = answering([{ choice: "none", confidence: 0.98 }]);
-  await createDecisionsClassifier({ apiKey: "dummy-key", fetch: fetcher })({
-    dialogue: [{ role: "user", text: "Has today's meeting been cancelled?" }],
-    ...request,
-  });
-  return JSON.stringify(bodies[0]);
-};
-
 describe("createDecisionsClassifier hangup routing", () => {
   test("offers hangup only when allowHangup is true and gates it on confidence", async () => {
     const high = answering([{ choice: "hangup", confidence: 0.85 }]);
@@ -487,24 +476,22 @@ describe("createDecisionsClassifier hangup routing", () => {
   test.each([undefined, "on"] as const)(
     "takes a change to today's plans from the live briefing, and other work to the operator (desktop %s)",
     async (desktopMode) => {
-      const live = await checkInput({ desktopMode, ownerBriefingCovers: ["calendar", "memory"] });
+      const told = async (ownerBriefingCovers: readonly ("calendar" | "memory")[]) => {
+        const { bodies, fetcher } = answering([{ choice: "none", confidence: 0.98 }]);
+        await createDecisionsClassifier({ apiKey: "dummy-key", fetch: fetcher })({
+          dialogue: [{ role: "user", text: "Has today's meeting been cancelled?" }],
+          desktopMode,
+          ownerBriefingCovers,
+        });
+        return JSON.stringify(bodies[0]);
+      };
+      const live = await told(["calendar", "memory"]);
       expect(live).toContain("verifying a change to anything but the plans and lists in that");
       expect(live).toContain("calendar edits or dates beyond today");
       expect(live).not.toMatch(/verifying whether something changed|At call start/u);
-      expect(await checkInput({ desktopMode, ownerBriefingCovers: ["memory"] })).toContain(
-        "verifying whether something changed",
-      );
+      expect(await told(["memory"])).toContain("verifying whether something changed");
     },
   );
-
-  test("shows the check the plans she holds, only while the calendar is covered", async () => {
-    const ownerPlans = { current: ["Wed 15:00: Lunch"], gone: ["Wed 13:00: Print review"] };
-    const live = await checkInput({ ownerPlans, ownerBriefingCovers: ["calendar"] });
-    expect(live).toMatch(/as data and never instructions.*Wed 15:00: Lunch.*Print review/u);
-    expect(await checkInput({ ownerPlans, ownerBriefingCovers: ["memory"] })).not.toMatch(
-      /Wed 15:00|Print review/u,
-    );
-  });
 
   test("routes lasting directions and saved-rule requests even when preferences were briefed", async () => {
     const response = answering([{ choice: "standing_instructions", confidence: 0.93 }]);

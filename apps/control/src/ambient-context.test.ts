@@ -317,6 +317,21 @@ describe("private call context slots", () => {
     expect(take()).toContain("Nothing is left");
   });
 
+  test("withdrawing another source does not bring back a time one calendar moved", () => {
+    const { slots, flush, take } = call();
+    slots.update(google("14:00"));
+    slots.update(phone("14:00"));
+    slots.update(state("whatsapp", { nora: "Nora: See you there" }));
+    flush();
+    slots.update(google("15:00"));
+    flush();
+    expect(take()).toContain("Now: 15:00: Lunch (was: 14:00: Lunch)");
+    slots.clear("whatsapp");
+    slots.update(phone("14:00"));
+    flush();
+    expect(take()).not.toContain("Lunch");
+  });
+
   test("a move is told in full when the other calendar already had the new time", () => {
     const { slots, flush, take } = call();
     slots.update(agenda("calendar", [event("lunch", "14:00: Lunch")]));
