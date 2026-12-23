@@ -36,6 +36,7 @@ test("says what it saved in the owner's own time", () => {
     saved: true,
     title: "Call the vet",
     due: "Thursday, 3 January 2030 at 18:00",
+    minutesFromNow: 40,
     zone: "Europe/Madrid",
   });
   expect(clock.list().reminders).toMatchObject([

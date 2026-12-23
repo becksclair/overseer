@@ -1222,12 +1222,12 @@ const JOB_TOLD_CHOICES = [
   {
     value: "told",
     description:
-      "The assistant told the user the outcome on the call: the main result, that it could not be done, or the question it raises. Leaving out side details still counts as told",
+      "At least one thing the assistant said gives the outcome: the main result, that it could not be done, or the question it raises. Other wording, missing side details and talk about other matters do not change that",
   },
   {
     value: "not_told",
     description:
-      "The assistant did not get to the outcome: it spoke about something else, only announced it, or was cut off before the result itself",
+      "Nothing the assistant said gives the outcome: it only acknowledged the job, said it was working on it, broke off before the result, or spoke about other matters",
   },
 ];
 const JOB_STANDS_CHOICES = [
@@ -1249,22 +1249,36 @@ const JOB_CALLING_CHOICE = {
 };
 
 /**
+ * How likely an answer must be to count. In doubt the owner is alerted: hearing of a result twice
+ * is better than never. In real and synthetic calls in English and Spanish, outcomes that were told
+ * scored 0.88 and more, those that were not 0.58 and less.
+ */
+const JOB_JUDGE_THRESHOLD = 0.8;
+
+/**
  * A job judge backed by the Decisions API. Without a confident answer the user counts as not told,
  * because a second mention costs less than a result nobody hears about.
  */
 export function createJobJudge(options: DecisionsOptions): JobJudge {
   return async ({ request, result, said, callPlaced }, owner) => {
     try {
-      const [stands, told] = await decide(
+      const [stands, told] = await decideWithConfidence(
         { ...options, owner },
         [
           {
+            // One block: as a dialogue, small talk after the result made the judge miss it.
             role: "developer",
-            text: "On a voice call a user handed a job to the assistant. The user's request comes first, then the written result of the job, which the user has not seen. If the assistant said anything aloud on a call after it was asked, that follows, in order. Part of that can come from before the result was ready. The user has hung up since.",
+            text: [
+              "A user handed a job to an assistant on a voice call and has hung up since. The user has not seen the written result.",
+              `The user's request:\n${request}`,
+              `Written result:\n${result}`,
+              ...(said.length
+                ? [
+                    `What the assistant said aloud after the request, in order. It may include other matters, and some of it can come from before the result was ready:\n${said.map((text) => `- ${text}`).join("\n")}`,
+                  ]
+                : []),
+            ].join("\n\n"),
           },
-          { role: "user", text: request },
-          { role: "developer", text: `Written result:\n${result}` },
-          ...said.map((text) => ({ role: "assistant" as const, text })),
         ],
         [
           {
@@ -1276,16 +1290,23 @@ export function createJobJudge(options: DecisionsOptions): JobJudge {
             ? [
                 {
                   name: "told",
-                  instructions: "Did the assistant tell the user this outcome aloud?",
+                  instructions:
+                    "Did the user hear this outcome in anything the assistant said aloud?",
                   choices: JOB_TOLD_CHOICES,
                 },
               ]
             : []),
         ],
       );
+      const likely = (answer: TurnAnswer | undefined, choice: string) =>
+        (answer?.probabilities[choice] ?? 0) >= JOB_JUDGE_THRESHOLD;
       return {
-        told: told === "told",
-        stands: stands === "needs_decision" || stands === "calling" ? stands : "done",
+        told: likely(told, "told"),
+        stands: likely(stands, "needs_decision")
+          ? "needs_decision"
+          : likely(stands, "calling")
+            ? "calling"
+            : "done",
       };
     } catch (error) {
       options.onError?.(error);
