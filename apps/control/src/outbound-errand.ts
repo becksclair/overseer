@@ -2297,7 +2297,24 @@ export class OutboundErrandOrchestrator {
 
   /** Recovers interrupted `dialing`/`active` errands safely to `uncertain` on startup. */
   recoverOnStartup(): StartupRecoveryResult {
-    return this.#store.recoverOnStartup(this.#now().toISOString());
+    const recovery = this.#store.recoverOnStartup(this.#now().toISOString());
+    // The inbox already has these. Like any other result, they also go to the owner's chat.
+    for (const errand of recovery.recoveredUncertainErrands)
+      this.#options
+        .deliverOwnerChat?.({
+          sessionId: errand.originatingSessionId,
+          text: [
+            `Call cut off — ${errand.venueName} (Outcome unknown)`,
+            `- Goal: ${errand.goal}`,
+            `- Number: ${errand.normalizedPhone}`,
+            "- Notes: Overseer restarted before this call was finished. The venue may have acted on it, so check with them before repeating the errand.",
+          ].join("\n"),
+          turnId: `errand-interrupted:${errand.errandId}:${errand.updatedAt}`,
+          urgency: "high",
+          result: true,
+        })
+        .catch((error: unknown) => this.#options.onError?.(error));
+    return recovery;
   }
 
   getErrand(errandId: string): PhoneErrandRecord | undefined {

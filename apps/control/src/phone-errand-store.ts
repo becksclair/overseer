@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import {
   PHONE_DECISION_CARD_DEFAULT_TTL_MS,
+  PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS,
   PHONE_INBOX_POST_REVIEW_TTL_MS,
   phoneDecisionCardSchema,
   phoneDecisionReplyRequestSchema,
@@ -88,6 +89,17 @@ export function toCanonicalUtcIso(value: string): string {
 function toOptionalCanonicalUtcIso(value: string | null | undefined): string | null {
   if (!value) return null;
   return toCanonicalUtcIso(value);
+}
+
+/** Nobody reviewed the interrupted call, so anything it settled is in doubt. */
+function interruptedBrief({ brief, commitmentLocked }: PhoneErrandRecord) {
+  if (!brief) return null;
+  const earlier = brief.earlierCommitment ?? (commitmentLocked ? "made" : undefined);
+  return {
+    ...brief,
+    checkStatusFirst: true,
+    earlierCommitment: earlier === "made" ? ("made" as const) : ("possible" as const),
+  };
 }
 
 export type StartupRecoveryResult = {
@@ -1675,6 +1687,35 @@ export class PhoneErrandStore {
     });
   }
 
+  /** An interrupted errand has no wrap-up to tell the owner how it ended. */
+  #reportInterrupted(errand: PhoneErrandRecord, key: string, interrupted: "call" | "dial"): void {
+    const itemId = `inbox_${randomUUID()}`;
+    this.upsertInboxItem({
+      itemId,
+      kind: "errand_update",
+      priority: "high",
+      state: "unread",
+      errandId: errand.errandId,
+      sessionId: errand.originatingSessionId,
+      title: `${errand.venueName.slice(0, 140)} — Call cut off`,
+      summary:
+        interrupted === "call"
+          ? "Overseer restarted during this call, so its outcome is unknown. The venue may have acted on it. Check with them before repeating the errand."
+          : "Overseer restarted while placing this call, so it is unknown whether the venue was reached. Check with them before repeating the errand.",
+      lockScreenSummary: "Phone errand was cut off",
+      agreements: [],
+      openItems: [errand.goal.slice(0, 280)],
+      actions: [{ id: "open", label: "Open", kind: "open" }],
+      deepLink: `overseer://phone-inbox/${itemId}`,
+      createdAt: errand.updatedAt,
+      updatedAt: errand.updatedAt,
+      expiresAt: new Date(
+        Date.parse(errand.updatedAt) + PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS,
+      ).toISOString(),
+      dedupeKey: `phone-inbox:interrupted:${key}`,
+    });
+  }
+
   upsertInboxItem(rawItem: PhoneInboxItem): PhoneInboxItem {
     const item = phoneInboxItemSchema.parse({
       ...rawItem,
@@ -1956,6 +1997,7 @@ export class PhoneErrandStore {
    *   `checkStatusFirst = true`.
    * - `awaiting_venue_callback`, `awaiting_owner_input`, and `scheduled_retry` errands are
    *   preserved intact across restarts.
+   * - Each interruption is reported in the inbox in the same transaction, so it is told exactly once.
    */
   recoverOnStartup(nowIso = new Date().toISOString()): StartupRecoveryResult {
     const canonicalNow = toCanonicalUtcIso(nowIso);
@@ -1970,9 +2012,6 @@ export class PhoneErrandStore {
       for (const row of staleRows) {
         const existing = rowToErrand(row);
         const lockCommitment = existing.commitmentLocked || existing.state === "active";
-        const nextBrief = existing.brief
-          ? { ...existing.brief, checkStatusFirst: true }
-          : existing.brief;
         const pendingQuestion =
           existing.pendingQuestion ??
           "Daemon restarted while call was in progress; verify current status with the venue before taking any action — DO NOT place a duplicate order.";
@@ -1981,11 +2020,13 @@ export class PhoneErrandStore {
           outcomeClassification: "uncertain",
           activePhoneSessionId: null,
           commitmentLocked: lockCommitment,
-          brief: nextBrief ?? null,
+          brief: interruptedBrief(existing),
           pendingQuestion,
           updatedAt: canonicalNow,
         });
-        if (updated) recoveredById.set(updated.errandId, updated);
+        if (!updated) continue;
+        recoveredById.set(updated.errandId, updated);
+        this.#reportInterrupted(updated, `${existing.errandId}:${existing.updatedAt}`, "call");
       }
 
       const staleEffects = this.#database
@@ -2009,21 +2050,29 @@ export class PhoneErrandStore {
         } else {
           // Non-idempotent dial/commitment effect: leave quarantined (`claimed`), NEVER blind-retry!
           quarantinedCommitmentEffects.push(effect.effect_key);
+          // The effect stays claimed for good, so only its first restart is an interruption.
+          const seen = `interruption_seen:${effect.effect_key}:${effect.created_at}`;
+          const notCalled = this.getEffect(`inbox_upsert:not-called:${effect.effect_key}`);
+          if (
+            !this.claimEffect(seen, effect.errand_id, "inbox_upsert", "", canonicalNow).claimed ||
+            (notCalled?.status === "completed" && notCalled.createdAt >= effect.created_at)
+          )
+            continue;
+          this.completeEffect(seen, undefined, canonicalNow);
           const errand = this.getErrand(effect.errand_id);
           if (errand && errand.state !== "confirmed" && errand.state !== "cancelled") {
-            const nextBrief = errand.brief
-              ? { ...errand.brief, checkStatusFirst: true }
-              : errand.brief;
             const updated = this.updateErrand(errand.errandId, {
               state: "uncertain",
               outcomeClassification: "uncertain",
               activePhoneSessionId: null,
               commitmentLocked: true,
-              brief: nextBrief ?? null,
+              brief: interruptedBrief(errand),
               pendingQuestion:
                 "Previous dial or commitment was interrupted before completion; CHECK STATUS FIRST — DO NOT PLACE A DUPLICATE ORDER.",
               updatedAt: canonicalNow,
             });
+            if (updated && !recoveredById.has(updated.errandId))
+              this.#reportInterrupted(updated, `${errand.errandId}:${effect.created_at}`, "dial");
             if (updated) recoveredById.set(updated.errandId, updated);
           }
         }
