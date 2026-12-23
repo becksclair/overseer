@@ -10,12 +10,14 @@ Only the local preview gets the yellow ADMIN reticle. Its shape is measured from
 on desktop, Android and iPad. A match is visual context for this frame. It grants no
 authority, does not identify a speaker and makes no claim about later frames.
 
-The desktop detector reserves one overflow slot above the existing 32-face hint protocol.
-The mobile detectors preserve the observed count. Above the protocol limit the preview clears
-rather than choosing among a truncated list. Fresh, separated SFace scores must meet the existing
-0.42 threshold and 0.05 margin. Any overlap involving the target, discontinuity, camera change,
-revoked grant or 250 ms without a fresh frame clears the mark. A fresh verification can reacquire.
-The drawing never feeds the video sender, frame sampler or inspection path.
+The desktop detector reserves one overflow slot above the existing 32-face hint protocol. The mobile
+detectors preserve the observed count. Above the protocol limit the preview clears rather than
+choosing among a truncated list. Fresh, separated SFace scores must meet the existing 0.42 threshold
+and 0.05 margin. On desktop a mark that starts, or goes on after the head was out of sight, needs
+0.50. When the owner is there, they match better than anyone else. When they are not, only the
+threshold keeps a guest from getting the mark. Any overlap involving the target, discontinuity,
+camera change, revoked grant or 250 ms without a fresh frame clears the mark. A fresh verification
+can reacquire. The drawing never feeds the video sender, frame sampler or inspection path.
 
 Groups need two consecutive localizations before a match can be carried forward. The earlier frame
 supplies motion history. If continuing that motion and comparing overlap point to different faces,

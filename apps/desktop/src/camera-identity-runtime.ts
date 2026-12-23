@@ -233,7 +233,7 @@ export function createCameraIdentityRuntime(
       if (token !== runToken) return null;
       const [solo, ...others] = faces;
       const sideOn = !others.length && !!solo && "sideOn" in solo && solo.sideOn;
-      return local.verified(frame, result.ownerFaceIndex, sideOn);
+      return local.verified(frame, result.ownerFaceIndex, sideOn, result.similarity);
     } catch {
       if (token === runToken && !verifying) detecting = false;
       local.invalidate();

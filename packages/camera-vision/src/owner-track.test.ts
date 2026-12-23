@@ -475,6 +475,32 @@ async function comparisons(run: Run, places: number[], soon = false) {
   return at;
 }
 
+/** The next picture of someone alone, compared at once. Says whether they have the mark now. */
+async function compare({ tracker, frame, shown }: Run, similarity: number) {
+  const f = frame(solo(0.5), 0, 1, null);
+  tracker.beginVerification(f);
+  await tracker.verified(f, 0, false, similarity);
+  return shown.at(-1)?.state === "verified";
+}
+
+test("a weak match keeps the mark but never starts it", async () => {
+  const run = fixture();
+  expect(await compare(run, 0.45)).toBeFalse();
+  expect(run.posts).toEqual([]);
+  expect(await compare(run, 0.55)).toBeTrue();
+  expect(await compare(run, 0.45)).toBeTrue();
+  run.tracker.stop();
+});
+
+test("the owner who leaves takes the mark along, and a guest with a weak match does not get it", async () => {
+  const run = await followed(0.5);
+  for (let i = 0; i < 10; i++) await look(run, null);
+  for (let i = 0; i < 60; i++) expect(await compare(run, 0.45)).toBeFalse();
+  expect(run.shown.at(-1)!.box).toBeUndefined();
+  expect(await compare(run, 0.55)).toBeTrue();
+  run.tracker.stop();
+});
+
 const lost = ({ posts }: Run) => posts.some(({ kind }) => kind === "lost");
 
 describe("a followed head", () => {

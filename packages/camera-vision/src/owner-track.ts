@@ -31,6 +31,11 @@ const FOLLOWED_INTERVAL_MS = 2_000;
 const FAILED_CHECKS = 5;
 /** One that was out of sight is compared this much more often. The first looks often show half a face. */
 const RETURNED_PACE = 3;
+/**
+ * Who has the mark already keeps it with an ordinary match. To get it, a face has to match better,
+ * or someone else could get it when the owner is not there to match better still.
+ */
+const START_SIMILARITY = 0.5;
 
 export interface OwnerFrame {
   generation: number;
@@ -496,8 +501,10 @@ export function createOwnerTracker(ports: TrackPorts) {
       return publish(frame, target.index, target.verifiedAtMs, false);
     },
     /** `sideOn`: the face was turned too far for the comparison to mean anything. */
-    verified(source: OwnerFrame, index: number | undefined, sideOn = false) {
+    verified(source: OwnerFrame, index: number | undefined, sideOn = false, similarity = 1) {
       if (stopped || !latest || (latest !== source && verifying?.source !== source)) return null;
+      const starts = !target || target.head?.returnedAtMs !== undefined;
+      if (starts && similarity < START_SIMILARITY) index = undefined;
       const frame = latest;
       if (verifying?.source === source) {
         // The head was followed all the way from the compared picture to this one.
