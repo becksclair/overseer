@@ -14,10 +14,12 @@ type Place = readonly [x: number, y: number, width: number, height: number];
 /** How fast the difference between the sources fades. A face is hidden only briefly by a hand. */
 const FADE_MS = { face: 250, head: 800 } as const;
 /**
- * How fast the place goes to a face that is turned away. The box around such a face jitters, so it
- * only corrects a followed head, which can hold on to a neck.
+ * How fast the mark goes to a face that is turned away. The box around such a face jitters, and it
+ * can be a guest's, so it only shifts the mark and says nothing about where the head is.
  */
 const TURNED_MS = 250;
+/** How far it goes sideways, in faces. A neck is below the face, somebody else is next to it. */
+const SIDEWAYS = 0.25;
 /** How far a face may be from where it is expected, in faces, and how much its size may differ. */
 const NEAR = 0.6;
 const SIZE = Math.log(1.45);
@@ -76,6 +78,8 @@ export function createHeadPlace(start: FaceBox, startMs: number) {
   let rest = NONE;
   /** How far below the followed head the face is. A place that held still never changes it. */
   let offset = 0;
+  /** How far the mark is from the shown place, towards a face that is turned away. */
+  let shift = NONE;
   let atMs = startMs;
   let recent: { place: Place; head?: Place; ms: number }[] = [{ place: shown, ms: startMs }];
   /** The size of the last whole face, and when it was gone. */
@@ -104,6 +108,8 @@ export function createHeadPlace(start: FaceBox, startMs: number) {
     /**
      * `box` is null while nobody can see the head. `covered`: the place is held still, which says
      * nothing about where the head is now. `around` is where to look for the head next, if it is sure.
+     * `mark` is only for the mark and the camera: the followed head can hold on to a neck, and a
+     * single face that is turned away shows where the face is.
      */
     see(
       followed: FaceBox | null,
@@ -111,15 +117,17 @@ export function createHeadPlace(start: FaceBox, startMs: number) {
       ms: number,
     ) {
       let next = followed ? placeOf(followed) : undefined;
-      const ofHead = (found: Place) =>
-        near(found, shown) || (!!next && (near(found, next) || near(found, plus(next, rest))));
       const [face, ...others] = faces
         .filter(({ sideOn }) => !sideOn)
         .map(({ faceBox }) => placeOf(faceBox))
-        .filter((found) => left || ofHead(found));
+        .filter(
+          (found) =>
+            left ||
+            near(found, shown) ||
+            (!!next && (near(found, next) || near(found, plus(next, rest)))),
+        );
       const from = others.length ? undefined : face;
-      const passed = ms - atMs;
-      const fade = Math.exp(-passed / FADE_MS[source]);
+      const fade = Math.exp(-(ms - atMs) / FADE_MS[source]);
       rest = plus(NONE, rest, fade);
       offset *= fade;
       if (from && left) {
@@ -158,15 +166,6 @@ export function createHeadPlace(start: FaceBox, startMs: number) {
         }
       }
 
-      const [only, ...more] = faces;
-      const turned = only?.sideOn && !more.length ? placeOf(only.faceBox) : undefined;
-      if (turned && next && !held && !left && ofHead(turned)) {
-        const share = 1 - Math.exp(-passed / TURNED_MS);
-        const still = plus(plus(turned, next, -1), rest, -1);
-        rest = plus(rest, still, share);
-        offset += share * (turned[1] - next[1] - offset);
-      }
-
       const found = from ?? next;
       const now = held?.place ?? (found && plus(found, rest));
       const largest = lost.size + GROWN + (GROWING * (ms - lost.ms)) / 1000;
@@ -174,13 +173,31 @@ export function createHeadPlace(start: FaceBox, startMs: number) {
       gone = !now || left || (!from && !held && (now[3] > largest || (gone && !near(now, shown))));
       if (!now || gone) {
         atMs = ms;
+        shift = NONE;
         return { box: null, covered: false };
       }
+      const passed = ms - atMs;
       show(now, ms);
       recent = recent.filter((r) => ms - r.ms <= MOVING_MS + ARRIVING_MS);
       recent.push({ place: shown, head: next, ms });
+
+      const [only, ...more] = faces;
+      const turned = only?.sideOn && !more.length && !held ? placeOf(only.faceBox) : undefined;
+      const to = turned && near(turned, shown) ? turned : undefined;
+      const most = SIDEWAYS * Math.exp(shown[2]);
+      const wanted: Place = to
+        ? [Math.min(most, Math.max(-most, to[0] - shown[0])), to[1] - shown[1], 0, 0]
+        : NONE;
+      const kept = Math.exp(-passed / (to ? TURNED_MS : FADE_MS[source]));
+      shift = plus(wanted, plus(shift, wanted, -1), kept);
+
       const box = boxOf(shown);
-      return { box: found ? box : null, covered: !!held, around: from || held ? box : undefined };
+      return {
+        box: found ? box : null,
+        covered: !!held,
+        around: from || held ? box : undefined,
+        mark: boxOf(plus(shown, shift)),
+      };
     },
   };
 }

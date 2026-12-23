@@ -50,9 +50,14 @@ export interface OwnerFrame {
   head?: OwnerFaceBox | null;
   /** Something hides the face. `head` is where it was before that. */
   covered?: boolean;
+  /** Where to show that head. Who it is, and whether it is still the same one, goes by `head`. */
+  mark?: OwnerFaceBox;
 }
 
-export interface OwnerTrackObservation extends Omit<OwnerFrame, "boxes" | "head" | "covered"> {
+export interface OwnerTrackObservation extends Omit<
+  OwnerFrame,
+  "boxes" | "head" | "covered" | "mark"
+> {
   /**
    * Only `verified` and `tracking` say where the owner is now. `covered`: the same head, but `box`
    * is where the face was before something hid it. `unsure`: the same head, but its face no longer
@@ -269,6 +274,7 @@ export function createOwnerTracker(ports: TrackPorts) {
     loss?: OwnerTrackObservation["loss"],
   ) {
     const { generation, sequence, capturedAtMs, atMs } = frame;
+    const head = target?.head && ((frame.head && frame.mark) || target.head.box);
     ports.show({
       generation,
       sequence,
@@ -278,7 +284,7 @@ export function createOwnerTracker(ports: TrackPorts) {
       state,
       ...(loss ? { loss } : {}),
       ...(target
-        ? { box: target.head?.box ?? frame.boxes[target.index!], verifiedAtMs: target.verifiedAtMs }
+        ? { box: head ?? frame.boxes[target.index!], verifiedAtMs: target.verifiedAtMs }
         : {}),
     });
   }
