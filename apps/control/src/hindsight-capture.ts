@@ -69,6 +69,12 @@ export class HindsightIntegration {
   readonly ownerCard;
   /** Memories saved since the daemon started, so that no earlier lookup hides a new one. */
   savedMemories = 0;
+
+  /** Changes when the service refuses this daemon, so nothing recalled before is used again. */
+  get recallGrant() {
+    return this.memory instanceof CollectiveMemory ? this.memory.rejections : 0;
+  }
+
   #wakeLive?: (scope: HindsightScope) => void;
   #closing: Promise<void> | undefined;
 

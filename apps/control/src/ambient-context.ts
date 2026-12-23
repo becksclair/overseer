@@ -67,6 +67,8 @@ export type AmbientItem = {
   sinceMs?: number;
   /** From here the item lapses on its own, so its absence is not news. */
   untilMs?: number;
+  /** Where it comes in the order of its source, for a read that stops partway. */
+  order?: string;
   /** Waits on the owner, so it leads the briefing. */
   waiting?: boolean;
 };
@@ -86,6 +88,10 @@ export type AmbientState = {
    * announce their own changes.
    */
   freshUntilMs?: number;
+  /** What the owner shares of the source. With another scope, what is missing may only be hidden. */
+  scope?: string;
+  /** The read stopped here in the order of the source. It says nothing about later items. */
+  reaches?: string;
   /** False once a newer read, a revocation or a permission change supersedes this state. */
   isCurrent?: () => boolean;
 };
@@ -103,7 +109,10 @@ export interface AmbientContext {
    * `speaking` when the first speech came before this could be reported.
    */
   started(included: ReadonlyMap<AmbientSource, readonly AmbientItem[]>, speaking?: boolean): void;
-  /** The session cannot take context, as in Analysis. Updates are kept until `started`. */
+  /**
+   * The session cannot take context, as in Analysis. Updates are kept until `started`. What was read
+   * before counts again only while it is fresh or once it is read again.
+   */
   hold(): void;
   /**
    * Live compacted the conversation. Each source that still holds a fresh copy goes back at once,
@@ -180,18 +189,21 @@ export type AmbientMessage = {
 
 type Contents = ReadonlyMap<string, AmbientItem>;
 /** What the model held about one source, and when that was last confirmed. */
-export type AmbientMemory = { contents: Contents; confirmedAtMs: number };
+export type AmbientMemory = { contents: Contents; confirmedAtMs: number; scope?: string };
 type Slot = {
   source: AmbientSource;
   state?: AmbientState;
   /** What the model holds, by item key. */
   delivered: Contents;
-  /** When a read last confirmed what the model holds. */
+  /** When a read last confirmed what the model holds, and what was shared then. */
   confirmedAtMs?: number;
+  scope?: string;
+  /** Read since the last hold. */
+  confirmed: boolean;
   /** What the previous call ended with, until this one has been told what changed since. */
   earlier?: AmbientMemory;
-  /** `since` holds the versions in what it says about the time between the two calls. */
-  pending?: { contents: Contents; since: ReadonlySet<string> };
+  /** `news` holds the versions of what it reports gone, or changed between the two calls. */
+  pending?: { contents: Contents; news: ReadonlySet<string> };
   /** Part of an abandoned message is out, so the next one has to state everything. */
   partial: boolean;
   /** The session instructions carry a copy, which outlives compaction. */
@@ -253,6 +265,7 @@ const remembered = new Set<AmbientSource>([
   "shopping",
 ]);
 const errands = new Set<AmbientSource>(["now", "groceries", "shopping", "reminders"]);
+const calendars = new Set<AmbientSource>(["calendar", "deviceCalendar"]);
 
 const wording = {
   en: {
@@ -267,6 +280,7 @@ const wording = {
     was: "was",
     removed: "No longer current: ",
     done: "Done or removed: ",
+    cancelled: "Cancelled or taken off the calendar: ",
     handled: "Read, answered or deleted: ",
   },
   "es-ES": {
@@ -281,12 +295,16 @@ const wording = {
     was: "antes",
     removed: "Ya no aplica: ",
     done: "Hecho o quitado: ",
+    cancelled: "Cancelado o quitado del calendario: ",
     handled: "Leído, contestado o borrado: ",
   },
 } satisfies Record<VoiceLocale, unknown>;
 
 const version = (item: AmbientItem) => item.version ?? item.text;
 const versions = (contents: Contents) => new Set([...contents.values()].map(version));
+/** Items a read that stopped partway did not get to. */
+const unread = ({ reaches }: AmbientState, { order }: AmbientItem) =>
+  reaches !== undefined && order !== undefined && order >= reaches;
 const byKey = (items: readonly AmbientItem[]): Contents =>
   new Map(items.map((item) => [item.key, item]));
 /** How many of `items` the others lack, or hold in another version. */
@@ -294,13 +312,11 @@ const missing = (items: Contents, others: Contents) => {
   const held = versions(others);
   return [...versions(items)].filter((value) => !held.has(value)).length;
 };
-const none: ReadonlySet<string> = new Set();
 const whole = (brief: string, texts: string[] = []) => ({
   brief,
   texts,
-  gone: [],
+  gone: [] as string[],
   shared: 0,
-  since: none,
 });
 const same = (a: Contents, b: Contents) => {
   const other = versions(b);
@@ -354,9 +370,20 @@ export class AmbientSlots implements AmbientContext {
     const matches =
       state.outcome === "fresh" && slot.state && same(byKey(slot.state.items), byKey(state.items));
     metrics.outcome = matches ? "unchanged" : state.outcome;
-    metrics.itemsAvailable = state.items.length;
-    slot.state = state;
+    const items = [...state.items];
+    if (state.reaches !== undefined) {
+      const current = byKey(items);
+      const now = this.#clock();
+      for (const item of slot.state?.items ?? [])
+        if (unread(state, item) && !current.has(item.key) && now < (item.untilMs ?? Infinity))
+          items.push(item);
+    }
+    metrics.itemsAvailable = items.length;
+    slot.state = { ...state, items };
+    slot.confirmed = true;
     this.#flush(slot);
+    // One refused grant can stand behind several sources.
+    if (state.outcome === "cleared") this.prune();
   }
 
   clear(source: AmbientSource) {
@@ -394,6 +421,7 @@ export class AmbientSlots implements AmbientContext {
       slot.lost = false;
       slot.delivered = byKey(items);
       slot.confirmedAtMs = items.length ? slot.state?.observedAtMs : undefined;
+      slot.scope = slot.state?.scope;
       slot.instructed = items.length > 0;
       if (items.length)
         this.#record(
@@ -404,12 +432,17 @@ export class AmbientSlots implements AmbientContext {
       slot.metrics.itemsDelivered = items.length;
     }
     if (speaking) this.firstSpeech();
-    for (const slot of this.#slots.values()) this.#flush(slot);
+    for (const slot of this.#slots.values())
+      if (this.#usable(slot)) this.#flush(slot);
+      else if (slot.state) slot.metrics.outcome = "stale";
   }
 
   hold() {
     this.#held = true;
-    for (const slot of this.#slots.values()) this.#abandon(slot);
+    for (const slot of this.#slots.values()) {
+      this.#abandon(slot);
+      slot.confirmed = false;
+    }
   }
 
   compacted() {
@@ -424,18 +457,19 @@ export class AmbientSlots implements AmbientContext {
     }
     this.#gone.clear();
     for (const slot of this.#slots.values()) {
-      const { state } = slot;
-      if (!state) continue;
-      if (state.freshUntilMs === undefined || this.#clock() < state.freshUntilMs) this.#flush(slot);
+      if (!slot.state) continue;
+      if (this.#fresh(slot.state)) this.#flush(slot);
       else slot.metrics.outcome = "stale";
     }
   }
 
   /** The latest usable contents of each source, for a session that starts from its instructions. */
   states() {
-    return [...this.#slots.values()].flatMap(({ state }) =>
-      state?.items.length && state.isCurrent?.() !== false ? [state] : [],
-    );
+    return [...this.#slots.values()].flatMap((slot) => {
+      const { state } = slot;
+      if (!state?.items.length || state.isCurrent?.() === false) return [];
+      return this.#usable(slot) ? [state] : [];
+    });
   }
 
   /** What the model may still use: the sources it knows in full, and those with more to come. */
@@ -451,15 +485,17 @@ export class AmbientSlots implements AmbientContext {
     return { complete, partial };
   }
 
-  /** What the model holds about her day, for the next call to compare. `undefined` was withdrawn. */
+  /**
+   * What the model holds about her day, for the next call to compare. `undefined` was withdrawn.
+   * Hanging up ends what this call may still send, but not what it knew.
+   */
   memory() {
     const memory = new Map<AmbientSource, AmbientMemory | undefined>();
-    for (const { source, state, delivered, confirmedAtMs } of this.#slots.values()) {
+    for (const { source, state, delivered, confirmedAtMs, scope } of this.#slots.values()) {
       if (!remembered.has(source)) continue;
-      if (state && (withdrawn.has(state.outcome) || state.isCurrent?.() === false))
-        memory.set(source, undefined);
+      if (state && withdrawn.has(state.outcome)) memory.set(source, undefined);
       else if (confirmedAtMs !== undefined)
-        memory.set(source, { contents: delivered, confirmedAtMs });
+        memory.set(source, { contents: delivered, confirmedAtMs, scope });
     }
     return memory;
   }
@@ -527,6 +563,7 @@ export class AmbientSlots implements AmbientContext {
         source,
         earlier: this.options.earlier?.get(source),
         delivered: new Map(),
+        confirmed: false,
         partial: false,
         instructed: false,
         lost: false,
@@ -547,6 +584,14 @@ export class AmbientSlots implements AmbientContext {
       this.#slots.set(source, slot);
     }
     return slot;
+  }
+
+  #fresh({ freshUntilMs }: AmbientState) {
+    return freshUntilMs === undefined || this.#clock() < freshUntilMs;
+  }
+
+  #usable({ state, confirmed }: Slot) {
+    return state !== undefined && (confirmed || this.#fresh(state));
   }
 
   #abandon(slot: Slot) {
@@ -577,30 +622,36 @@ export class AmbientSlots implements AmbientContext {
     if (slot.pending && same(slot.pending.contents, contents)) return;
     const abandoned = slot.pending !== undefined;
     this.#abandon(slot);
-    const { observedAtMs } = state;
+    const { observedAtMs, scope } = state;
     const since = this.#sinceLastCall(slot, state, contents);
-    const restate = slot.partial || (slot.lost && (slot.instructed || !contents.size));
+    const hidden = scope !== slot.scope && missing(slot.delivered, contents) > 0;
+    const restate = slot.partial || hidden || (slot.lost && (slot.instructed || !contents.size));
     if (!restate && !since.lines.length && same(slot.delivered, contents)) {
       slot.confirmedAtMs = observedAtMs;
+      slot.scope = scope;
       slot.earlier = undefined;
       if (abandoned) this.#resume();
       return;
     }
-    slot.waiting = !restate && this.#queuedElsewhere(slot, contents, since.versions);
+    slot.waiting =
+      !hidden &&
+      !withdrawn.has(state.outcome) &&
+      this.#queuedElsewhere(slot, contents, since.versions);
     if (slot.waiting) return;
 
-    const message = this.#render(slot, state, contents, restate, since);
+    const message = this.#render(slot, state, contents, { restate, hidden, since });
     const settle = () => {
       slot.partial = false;
       slot.lost = false;
       slot.earlier = undefined;
       slot.delivered = contents;
       slot.confirmedAtMs = observedAtMs;
-      for (const value of message.since) this.#since.add(value);
+      slot.scope = scope;
+      for (const value of since.versions) this.#since.add(value);
       slot.metrics.itemsDelivered = overflow ? 0 : contents.size;
       slot.metrics.itemsShared += message.shared;
-      for (const item of message.gone) this.#gone.add(version(item));
-      for (const item of contents.values()) this.#gone.delete(version(item));
+      for (const value of message.gone) this.#gone.add(value);
+      for (const value of versions(contents)) this.#gone.delete(value);
     };
     if (!message.brief) {
       settle();
@@ -609,7 +660,7 @@ export class AmbientSlots implements AmbientContext {
       return;
     }
     const { brief, texts } = message;
-    const pending = { contents, since: message.since };
+    const pending = { contents, news: new Set([...since.versions, ...message.gone]) };
     slot.pending = pending;
     this.options.send({
       source: slot.source,
@@ -662,10 +713,13 @@ export class AmbientSlots implements AmbientContext {
     }
   }
 
+  /** Another source is about to say part of what this one would, or to report the same item gone. */
   #queuedElsewhere(slot: Slot, contents: Contents, since: ReadonlySet<string>) {
     const known = versions(slot.delivered);
+    const current = versions(contents);
     const wanted = new Set([
-      ...[...versions(contents)].filter((value) => !known.has(value)),
+      ...[...current].filter((value) => !known.has(value)),
+      ...[...known].filter((value) => !current.has(value)),
       ...since,
     ]);
     return [...this.#slots.values()].some(
@@ -673,7 +727,7 @@ export class AmbientSlots implements AmbientContext {
         other !== slot &&
         other.pending &&
         other.state?.isCurrent?.() !== false &&
-        [...versions(other.pending.contents), ...other.pending.since].some((value) =>
+        [...versions(other.pending.contents), ...other.pending.news].some((value) =>
           wanted.has(value),
         ),
     );
@@ -688,8 +742,29 @@ export class AmbientSlots implements AmbientContext {
     return facts;
   }
 
-  /** How each item of `to` reads to someone who knows `from`, and what is gone from it. */
-  #difference(source: AmbientSource, from: AmbientMemory, to: Contents) {
+  /**
+   * Facts another source stands behind, so that one of two calendars alone does not cancel an
+   * event. A source that has not reported in this call still stands behind what it said last time.
+   */
+  #vouched(slot: Slot) {
+    const facts = new Set<string>();
+    const { earlier } = this.options;
+    for (const source of new Set([...this.#slots.keys(), ...(earlier?.keys() ?? [])])) {
+      const other = this.#slots.get(source);
+      if (other === slot || source === slot.source || other?.state?.isCurrent?.() === false)
+        continue;
+      const contents = other?.state
+        ? byKey(other.state.items)
+        : other?.delivered.size
+          ? other.delivered
+          : earlier?.get(source)?.contents;
+      for (const item of contents?.values() ?? []) facts.add(version(item));
+    }
+    return facts;
+  }
+
+  /** How each item of `to` reads to someone who knows `from`, and what is missing from it. */
+  #difference(source: AmbientSource, from: AmbientMemory, to: Contents, scope?: string) {
     const words = wording[this.options.locale];
     const known = versions(from.contents);
     const current = versions(to);
@@ -699,7 +774,8 @@ export class AmbientSlots implements AmbientContext {
     for (const item of to.values()) {
       if (known.has(version(item))) continue;
       const before = gone.get(item.key);
-      const news = item.sinceMs === undefined || item.sinceMs <= from.confirmedAtMs;
+      const news =
+        from.scope === scope && (item.sinceMs === undefined || item.sinceMs <= from.confirmedAtMs);
       const line = before
         ? `- ${words.now}${item.text} (${words.was}: ${before.text})`
         : `- ${news ? words.added : ""}${item.text}`;
@@ -708,32 +784,37 @@ export class AmbientSlots implements AmbientContext {
     const replaced = new Set(changed.map(({ before }) => before?.key));
     const label = errands.has(source)
       ? words.done
-      : source === "whatsapp"
-        ? words.handled
-        : words.removed;
+      : calendars.has(source)
+        ? words.cancelled
+        : source === "whatsapp"
+          ? words.handled
+          : words.removed;
     const removed = [...gone.values()]
       .filter(({ key, untilMs }) => !replaced.has(key) && (untilMs === undefined || now < untilMs))
       .map((item) => ({ item, line: `- ${label}${item.text}` }));
-    return { changed, removed, gone: [...gone.values()] };
+    return { changed, removed };
   }
 
   /** What moved on between the previous call and this one, unless another source has said it. */
-  #sinceLastCall(slot: Slot, { outcome }: AmbientState, contents: Contents) {
+  #sinceLastCall({ source, earlier }: Slot, state: AmbientState, contents: Contents) {
     const lines: string[] = [];
     const since = new Set<string>();
-    if (slot.earlier && outcome !== "overflow" && !withdrawn.has(outcome)) {
-      const { changed, removed } = this.#difference(slot.source, slot.earlier, contents);
-      for (const { item, before, line } of changed) {
-        const news = [item, ...(before ? [before] : [])].map(version);
-        if (news.some((value) => this.#since.has(value))) continue;
-        lines.push(line);
-        for (const value of news) since.add(value);
-      }
-      for (const { item, line } of removed) {
-        if (this.#since.has(version(item))) continue;
-        lines.push(line);
-        since.add(version(item));
-      }
+    const { outcome, scope } = state;
+    if (!earlier || earlier.scope !== scope || outcome === "overflow" || withdrawn.has(outcome))
+      return { lines, versions: since };
+    const { changed, removed } = this.#difference(source, earlier, contents, scope);
+    for (const { item, before, line } of changed) {
+      const news = [item, ...(before ? [before] : [])].map(version);
+      if (news.some((value) => this.#since.has(value))) continue;
+      lines.push(line);
+      for (const value of news) since.add(value);
+    }
+    const vouched = this.#vouched(this.#slot(source));
+    for (const { item, line } of removed) {
+      const value = version(item);
+      if (this.#since.has(value) || vouched.has(value) || unread(state, item)) continue;
+      lines.push(line);
+      since.add(value);
     }
     return { lines, versions: since };
   }
@@ -746,41 +827,51 @@ export class AmbientSlots implements AmbientContext {
     slot: Slot,
     state: AmbientState,
     contents: Contents,
-    restate: boolean,
-    since: { lines: readonly string[]; versions: ReadonlySet<string> },
-  ) {
+    how: { restate: boolean; hidden: boolean; since: { lines: readonly string[] } },
+  ): { brief?: string; texts: string[]; gone: string[]; shared: number } {
     const words = wording[this.options.locale];
     const title = titles[this.options.locale][slot.source];
-    if (withdrawn.has(state.outcome)) return whole(`${title}. ${words.withdrawn}`);
+    if (withdrawn.has(state.outcome) || (how.hidden && !contents.size))
+      return whole(`${title}. ${words.withdrawn}`);
     if (state.outcome === "overflow") return whole(`${title}. ${words.overflow}`);
-    const sinceLines = since.lines.length ? [words.since, ...since.lines] : [];
-    if (restate || !contents.size) {
-      const texts = [...contents.values()].map(({ text }) => text);
-      const lead = contents.size
-        ? `${title}. ${words.replaces}`
-        : slot.delivered.size || restate
-          ? `${title}. ${words.empty}`
-          : `${title}.`;
+
+    const { delivered, confirmedAtMs = 0, scope } = slot;
+    const sinceLines = how.since.lines.length ? [words.since, ...how.since.lines] : [];
+    const elsewhere = this.#elsewhere(slot);
+    const vouched = this.#vouched(slot);
+    const stands = (item: AmbientItem) => vouched.has(version(item));
+    if (how.restate) {
+      const items = [...contents.values()];
+      const untold = items.filter((item) => !elsewhere.has(version(item)));
+      const texts = (untold.length ? untold : items).map(({ text }) => text);
+      const lead = `${title}. ${contents.size ? words.replaces : words.empty}`;
       return {
         ...whole([lead, ...texts.map((text) => "- " + text), ...sinceLines].join("\n"), texts),
-        gone: contents.size ? [] : [...slot.delivered.values()],
-        since: since.versions,
+        gone: contents.size ? [] : [...versions(delivered)].filter((value) => !vouched.has(value)),
+        shared: items.length - texts.length,
       };
     }
 
-    const elsewhere = this.#elsewhere(slot);
-    const { delivered, confirmedAtMs = 0 } = slot;
-    const { changed, removed, gone } = this.#difference(
+    const { changed, removed } = this.#difference(
       slot.source,
-      { contents: delivered, confirmedAtMs },
+      { contents: delivered, confirmedAtMs, scope },
       contents,
+      state.scope,
     );
-    const news = changed.filter(({ item }) => !elsewhere.has(version(item)));
+    const over = (item?: AmbientItem) =>
+      item !== undefined && !stands(item) && !this.#gone.has(version(item));
+    const news = changed.filter(
+      ({ item, before }) => !elsewhere.has(version(item)) || over(before),
+    );
+    const dropped = removed.filter(({ item }) => over(item));
     const lines = [
       ...news.map(({ item, line }) => (delivered.size ? line : "- " + item.text)),
-      ...removed.filter(({ item }) => !this.#gone.has(version(item))).map(({ line }) => line),
+      ...dropped.map(({ line }) => line),
     ];
-    const lead = delivered.size ? `${title}. ${words.changed}` : `${title}:`;
+    const isEmpty = !contents.size && ![...delivered.values()].some(stands);
+    const lead = delivered.size
+      ? `${title}. ${isEmpty ? words.empty : words.changed}`
+      : `${title}:`;
     const parts = [
       ...(lines.length ? [lead, ...lines] : sinceLines.length ? [`${title}.`] : []),
       ...sinceLines,
@@ -788,9 +879,11 @@ export class AmbientSlots implements AmbientContext {
     return {
       brief: parts.length ? parts.join("\n") : undefined,
       texts: news.map(({ item }) => item.text),
-      gone,
+      gone: [
+        ...news.flatMap(({ before }) => (before ? [version(before)] : [])),
+        ...dropped.map(({ item }) => version(item)),
+      ],
       shared: changed.length - news.length,
-      since: since.versions,
     };
   }
 }

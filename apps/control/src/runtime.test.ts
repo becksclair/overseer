@@ -1405,7 +1405,11 @@ describe("local context at call startup", () => {
       operatorFinish(worker, "unread-1-done");
       await until(() => gateway.backgrounds.length === 1);
 
-      runtime.sceneSpeechStarted({ voiceSessionId: "voice-1", providerSessionId: "rtc_voice_1" });
+      runtime.sceneSpeechStarted({
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_1",
+        basis: "voice",
+      });
       // Simulate Android media-recovery hangup + replacement SDP POST on the same logical call.
       const endRes = await openAiCall(runtime, "DELETE", {
         connectionEpoch,
@@ -1414,7 +1418,11 @@ describe("local context at call startup", () => {
       });
       expect(endRes.ok).toBeTrue();
       expect((await call("POST", connectionEpoch, voiceCallId)).ok).toBeTrue();
-      runtime.sceneSpeechStarted({ voiceSessionId: "voice-1", providerSessionId: "rtc_voice_2" });
+      runtime.sceneSpeechStarted({
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_2",
+        basis: "voice",
+      });
       expect(spoken.size).toBe(1);
       expect(gateway.backgrounds[0]!.providerSessionId).toBe("rtc_voice_1");
       // The new session opens with it, so it does not follow again.

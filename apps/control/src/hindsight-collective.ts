@@ -182,6 +182,8 @@ export class CollectiveMemory {
   readonly #lifetime = new AbortController();
   #captureReady?: Promise<z.infer<typeof identity>>;
   #revokeCard?: () => void;
+  /** How often the service refused the grant behind recall and the owner card. */
+  rejections = 0;
   readonly destination: string;
   readonly documentId = (id: string) => "collective-" + digest(JSON.stringify(["overseer", id]));
 
@@ -212,7 +214,10 @@ export class CollectiveMemory {
       if (response.status !== (path === "/retain" ? 202 : 200) || !response.body) {
         await response.body?.cancel().catch(() => undefined);
         if ([401, 403].includes(response.status)) {
-          if (role === "companion" && path !== cardPath) this.#revokeCard?.();
+          if (role === "companion") {
+            this.rejections++;
+            if (path !== cardPath) this.#revokeCard?.();
+          }
           throw invalid();
         }
         if (path === cardPath && response.status === 200) throw invalid();

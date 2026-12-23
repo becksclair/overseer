@@ -1078,8 +1078,9 @@ profile opens the call at once while Hindsight refreshes it, and only what chang
 Her day stays current while you talk. Each time you start to speak the daemon confirms the notes,
 and asks Google Calendar and WhatsApp again if two minutes have passed. New messages and changes
 on a shared device calendar arrive as they happen. She receives only the difference, in silence:
-a moved event replaces the old time, and an item you check off or remove is marked as done.
-Nothing runs while nobody speaks, and nothing is written to disk.
+a moved event replaces the old time, and an item you check off or remove is marked as done. The
+plans of a calendar you stop sharing are withdrawn and not called cancelled. Nothing runs while
+nobody speaks, and nothing is written to disk. The public personas receive none of this.
 
 The next private call also learns what changed since the last one in the calendars and the open
 items of the notes. Kate and Marta share this memory. It lives in the daemon and is forgotten

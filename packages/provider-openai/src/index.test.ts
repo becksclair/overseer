@@ -45,6 +45,7 @@ function harness(
   options: {
     language?: "en" | "es-ES";
     onPhoneSceneCommand?: LiveGatewayOptions["onPhoneSceneCommand"];
+    onSceneSpeechStarted?: LiveGatewayOptions["onSceneSpeechStarted"];
     recordCalls?: boolean;
     sessionChannel?: "standard" | "phone_call";
     callDirection?: "outbound" | "inbound";
@@ -101,6 +102,7 @@ function harness(
   const gateway = new OpenAiLiveGateway({
     apiKey: "key",
     onPhoneSceneCommand: options.onPhoneSceneCommand,
+    onSceneSpeechStarted: options.onSceneSpeechStarted,
     timing: { ...TIMING, ...options.timing },
     ...(options.recordCalls ? { recordCalls: true } : {}),
     ...(options.audioControlFlags ? { audioControlFlags: options.audioControlFlags } : {}),
@@ -266,6 +268,26 @@ function dialogueHarness(options: Parameters<typeof harness>[0] = {}) {
   }
   return { ...live, settled, speak, pair };
 }
+
+test("each caller turn starts with its first words when Live announces no voice", async () => {
+  const starts: string[] = [];
+  const live = harness({
+    timing: { userTurnGapMs: 20 },
+    onSceneSpeechStarted: ({ basis }) => starts.push(basis),
+  });
+  await live.start();
+  live.say(" ");
+  expect(starts).toEqual([]);
+  live.say("Are we");
+  live.say(" still on for lunch?");
+  live.reply("We are.");
+  expect(starts).toEqual(["first_words"]);
+  await Bun.sleep(60);
+  live.say("And after?");
+  expect(starts).toEqual(["first_words", "first_words"]);
+  live.push({ type: "session.input_audio.speech_started" });
+  expect(starts.at(-1)).toBe("voice");
+});
 
 describe("ordinary Live dialogue settlement", () => {
   test.each([

@@ -562,7 +562,11 @@ export type LiveGatewayOptions = {
   onVisualQuestion?: (question: VisualQuestion) => void | Promise<void>;
   /** Only the foreground Brain on a local Mac call can opt in. */
   desktopMode?: (voiceSessionId: string, providerSessionId: string) => DesktopMode | undefined;
-  onSceneSpeechStarted?: (event: SessionIds) => void;
+  /**
+   * The caller starts to speak. Live does not always announce her voice, so the first words of each
+   * turn count too.
+   */
+  onSceneSpeechStarted?: (event: SessionIds & { basis: "voice" | "first_words" }) => void;
   /** A local command claims its turn synchronously, then waits for a native receipt. */
   onPhoneSceneCommand?: (event: SessionIds & { text: string }) => Promise<string> | undefined;
   onDesktopSpeech?: (event: SessionIds & { phase: DesktopPhase; turnId?: string }) => void;
@@ -3330,6 +3334,7 @@ export class OpenAiLiveGateway {
       this.opts.onSceneSpeechStarted?.({
         voiceSessionId: call.voiceSessionId,
         providerSessionId: call.providerSessionId,
+        basis: "voice",
       });
       call.userSpeechStopped = false;
       if (call.analysis && call.activeSpokenAnalysisReadout) {
@@ -3935,14 +3940,18 @@ export class OpenAiLiveGateway {
       call.ordinary?.discard();
       return;
     }
+    const startsTurn = role === "user" && event.delta.trim() && !call.open.user?.text.trim();
     // Take the hold before waking Live can flush a pending desktop result.
-    const speech =
-      role === "user" && event.delta.trim() && !call.open.user?.text.trim()
-        ? this.beginDesktopSpeech(call)
-        : undefined;
+    const speech = startsTurn ? this.beginDesktopSpeech(call) : undefined;
     // A reattach can miss session.resumed. New speech or a new handoff proves Live is awake.
     if (call.standby && role === "user" && event.delta.trim())
       this.setStandby(call, false, event.event_id);
+    if (startsTurn)
+      this.opts.onSceneSpeechStarted?.({
+        voiceSessionId: call.voiceSessionId,
+        providerSessionId: call.providerSessionId,
+        basis: "first_words",
+      });
     call.lastTranscriptAt = Date.now();
     if (call.connected) {
       // A caller's audio has already happened when its transcript arrives. Anchor the

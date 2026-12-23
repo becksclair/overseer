@@ -423,6 +423,8 @@ export type OwnerBriefingSources = {
   ) => Promise<readonly HindsightBackgroundItem[]>;
   /** Changes whenever this daemon saves a memory, so an earlier answer is not reused. */
   recallRevision?: () => number;
+  /** Changes when the memory service turns this daemon away, which withdraws what it had recalled. */
+  recallGrant?: () => number;
   personalReference?: () => PersonalReferenceReadBinding | undefined;
   obsidianRead?: () => ObsidianReadBinding | undefined;
   dashboardRead?: () => ObsidianReadBinding | undefined;
@@ -487,6 +489,8 @@ export type OwnerBriefing = {
   greetingHint?: string;
   /** The items in `instructionsBlock`. The rest of what a source holds follows on its own. */
   included: ReadonlyMap<AmbientSource, readonly AmbientItem[]>;
+  /** The same for `ambientBlock` cut off after `length` characters, not counting whitespace. */
+  includedWithin: (length: number) => OwnerBriefing["included"];
   /** Areas the block answers in full (used by Decisions to avoid false delegations). */
   coveredAreas: OwnerBriefingArea[];
   /** Non-secret diagnostic summary of what was attached (byte count & area counts). */
@@ -522,6 +526,8 @@ export function normalizeBriefFingerprint(text: string): string {
     .trim()
     .slice(0, 160);
 }
+
+export const withoutSpace = (text: string) => text.replace(/\s/gu, "");
 
 type BriefingLine = {
   text: string;
@@ -816,6 +822,26 @@ function formatEventTime(
   }
 }
 
+/** The weekday that opens a formatted time. */
+const weekday = (when: string) => when.slice(0, when.indexOf(" ") + 1);
+
+function formatEventSpan(
+  { start, endExclusive, allDay }: LiveContextCalendarEvent,
+  timeZone: string | undefined,
+  locale: VoiceLocale,
+): string {
+  const from = formatEventTime(start, allDay, timeZone, locale);
+  const startMs = Date.parse(start);
+  const endMs = Date.parse(endExclusive ?? "");
+  if (!(endMs > startMs)) return from;
+  // An all-day event ends on the day before its exclusive end.
+  const last = allDay ? new Date(endMs - 1).toISOString() : endExclusive!;
+  const until = formatEventTime(last, allDay, timeZone, locale);
+  if (until === from) return from;
+  const isSameDay = !allDay && endMs - startMs < 86_400_000 && weekday(until) === weekday(from);
+  return `${from} – ${isSameDay ? until.slice(weekday(until).length) : until}`;
+}
+
 function calendarItems(
   events: readonly LiveContextCalendarEvent[],
   hasMore: boolean,
@@ -832,7 +858,7 @@ function calendarItems(
     const effectiveEnd = Number.isFinite(endMs) ? Math.max(startMs, endMs) : startMs;
     if (Number.isFinite(startMs) && (effectiveEnd < nowMs - 15 * 60_000 || startMs > windowEndMs))
       continue;
-    const when = formatEventTime(event.start, event.allDay, timeZone, locale);
+    const when = formatEventSpan(event, timeZone, locale);
     const isTentative = event.status === "tentative";
     const tentative = isTentative ? (locale === "es-ES" ? " (tentativo)" : " (tentative)") : "";
     // A moved event keeps its title and day. A second one that day with that title needs its time.
@@ -842,6 +868,7 @@ function calendarItems(
       key,
       text: `${when}: ${clean(event.title, 100)}${tentative}`,
       version: eventVersion(event) + tentative,
+      order: event.start,
       ...(Number.isFinite(effectiveEnd) && {
         sinceMs: startMs - CALENDAR_RANGE_MS,
         untilMs: effectiveEnd,
@@ -985,7 +1012,10 @@ export type BriefingSource = (typeof briefingSources)[number];
 const remoteSources = new Set<AmbientSource>(["card", "recall", "calendar", "threads"]);
 
 type CacheEntry<T> = { value: T; fetchedAt: number };
-type Loaded = Pick<AmbientState, "outcome" | "items" | "freshUntilMs" | "isCurrent">;
+type Loaded = Pick<AmbientState, "outcome" | "items" | "freshUntilMs" | "reaches" | "isCurrent">;
+/** A read that took longer than a later one must not replace its answer. */
+const latest = <T extends CacheEntry<unknown>>(cached: T | undefined, next: T) =>
+  cached && cached.fetchedAt > next.fetchedAt ? cached : next;
 type Read = Required<Pick<BriefingCall, "sessionId" | "locale">> & {
   nowMs: number;
   zone?: string;
@@ -1042,7 +1072,10 @@ export class LiveContextBriefingBuilder {
     CacheEntry<readonly AmbientItem[]> & { sessionId: string; revision: string }
   >();
   #invalidation = new AbortController();
-  #recallCache?: CacheEntry<readonly HindsightBackgroundItem[]> & { revision?: number };
+  #recallCache?: CacheEntry<readonly HindsightBackgroundItem[]> & {
+    revision?: number;
+    grant?: number;
+  };
   #calendarCache?: CacheEntry<{ events: readonly LiveContextCalendarEvent[]; hasMore: boolean }>;
   #t3Cache?: CacheEntry<readonly LiveContextT3Thread[]>;
 
@@ -1314,24 +1347,34 @@ export class LiveContextBriefingBuilder {
     const instructionsBlock =
       [ownerProfile, wrapped?.instructionsBlock].filter(Boolean).join("\n\n") || undefined;
 
-    const included = new Map<AmbientSource, AmbientItem[]>();
-    if (ownerProfile) included.set("card", [...of("card")]);
-    for (const { source, items } of wrapped?.keptEntries ?? [])
-      if (source && items) {
+    const includedWithin = (length: number) => {
+      const included = new Map<AmbientSource, AmbientItem[]>();
+      // The profile travels with the persona instructions, which arrive whole or fail the call.
+      if (ownerProfile) included.set("card", [...of("card")]);
+      let end = wrapped?.leadLength ?? 0;
+      for (const { text, source, items } of wrapped?.keptEntries ?? []) {
+        end += withoutSpace(text).length;
+        if (end > length) break;
+        if (!source || !items) continue;
         if (!included.has(source)) included.set(source, []);
         included.get(source)!.push(...items);
       }
+      return included;
+    };
+    const included = includedWithin(Infinity);
+    // An event that both calendars show is written once and known from either.
     const told = new Set(included.get("calendar")?.map(({ version }) => version));
-    const shared = of("deviceCalendar").filter(({ version }) => told.has(version));
-    if (shared.length)
-      included.set("deviceCalendar", [...(included.get("deviceCalendar") ?? []), ...shared]);
-    const partial = [...known.keys()].filter(
-      (source) => (included.get(source)?.length ?? 0) < of(source).length,
-    );
-    const covered = coveredAreas({
-      complete: [...included.keys()].filter((source) => !partial.includes(source)),
-      partial,
-    });
+    const isKnown = (source: AmbientSource) => {
+      const written = new Set(included.get(source)?.map(({ key }) => key));
+      return of(source).every(
+        ({ key, version }) =>
+          written.has(key) || (source === "deviceCalendar" && told.has(version)),
+      );
+    };
+    const [complete, partial] = [true, false].map((all) =>
+      [...known.keys()].filter((source) => isKnown(source) === all),
+    ) as [AmbientSource[], AmbientSource[]];
+    const covered = coveredAreas({ complete, partial });
     const counts = [...known].map(
       ([source, items]) => `${source}=${included.get(source)?.length ?? 0}/${items.length}`,
     );
@@ -1339,6 +1382,7 @@ export class LiveContextBriefingBuilder {
     const greetingHint = this.#greeting(call, sections.length > 0);
     return {
       included,
+      includedWithin,
       coveredAreas: covered,
       hasUntrustedExternal: [...included.keys()].some((source) => !trusted.has(source)),
       ...(instructionsBlock && {
@@ -1486,28 +1530,43 @@ export class LiveContextBriefingBuilder {
     if (typeof text !== "string") throw new Error("The note has no text");
     const items = summarize(text);
     if (revision)
-      this.#localNotes.set(kind, { sessionId, revision, value: items, fetchedAt: nowMs });
+      this.#localNotes.set(
+        kind,
+        latest(cached, { sessionId, revision, value: items, fetchedAt: nowMs }),
+      );
     return found(items);
   }
 
   async #recall({ nowMs, signal, locale, fresh }: Read): Promise<Loaded> {
-    const { fixture, recallHindsight, recallRevision } = this.sources;
+    const { fixture, recallHindsight, recallRevision, recallGrant } = this.sources;
     const items = (memories: readonly HindsightBackgroundItem[]) =>
       asItems(formatHindsightMemories(memories, { maxItems: 12, maxBytes: Infinity, locale }));
     if (fixture) return found(items(fixture.hindsightStartupMemories));
     if (!recallHindsight) return disabled;
     const revision = recallRevision?.();
+    const grant = recallGrant?.();
+    const isCurrent = () => recallGrant?.() === grant;
+    if (this.#recallCache?.grant !== grant) this.#recallCache = undefined;
     const cached = fresh ? undefined : this.#recallCache;
     if (cached && cached.revision === revision) {
       // A memory saved elsewhere is not announced, so an empty answer is trusted for less time.
       const until =
         cached.fetchedAt + (cached.value.length ? DOSSIER_CACHE_TTL_MS : FAST_CACHE_TTL_MS);
-      if (nowMs < until) return reused(found(items(cached.value), until));
+      if (nowMs < until) return { ...reused(found(items(cached.value), until)), isCurrent };
     }
-    const value = await recallHindsight(STARTUP_HINDSIGHT_DOSSIER_QUERY, { limit: 12, signal });
+    let value: readonly HindsightBackgroundItem[];
+    try {
+      value = await recallHindsight(STARTUP_HINDSIGHT_DOSSIER_QUERY, { limit: 12, signal });
+    } catch (error) {
+      if (isCurrent()) throw error;
+      return { outcome: "cleared", items: [] };
+    }
     signal.throwIfAborted();
-    this.#recallCache = { value, fetchedAt: nowMs, revision };
-    return found(items(value), nowMs + (value.length ? DOSSIER_CACHE_TTL_MS : FAST_CACHE_TTL_MS));
+    if (!isCurrent()) return { outcome: "cleared", items: [] };
+    const next = { value, fetchedAt: nowMs, revision, grant };
+    this.#recallCache = latest(this.#recallCache, next);
+    const until = nowMs + (value.length ? DOSSIER_CACHE_TTL_MS : FAST_CACHE_TTL_MS);
+    return { ...found(items(value), until), isCurrent };
   }
 
   async #calendar({ nowMs, zone, signal, locale, fresh }: Read): Promise<Loaded> {
@@ -1515,11 +1574,13 @@ export class LiveContextBriefingBuilder {
     const load = (
       { events, hasMore }: { events: readonly LiveContextCalendarEvent[]; hasMore: boolean },
       fetchedAt?: number,
-    ) =>
-      found(
+    ) => ({
+      ...found(
         calendarItems(events, hasMore, nowMs, zone, locale),
         fetchedAt === undefined ? undefined : fetchedAt + FAST_CACHE_TTL_MS,
-      );
+      ),
+      ...(hasMore && { reaches: events.at(-1)?.start ?? "" }),
+    });
     if (fixture) return load({ events: fixture.calendarEvents, hasMore: false });
     const cached = fresh ? undefined : this.#calendarCache;
     if (cached && nowMs - cached.fetchedAt < FAST_CACHE_TTL_MS)
@@ -1551,7 +1612,7 @@ export class LiveContextBriefingBuilder {
     }
     signal.throwIfAborted();
     const value = { events, hasMore: data.hasMore === true || data.truncated === true };
-    this.#calendarCache = { value, fetchedAt: nowMs };
+    this.#calendarCache = latest(this.#calendarCache, { value, fetchedAt: nowMs });
     return load(value, nowMs);
   }
 
@@ -1578,7 +1639,7 @@ export class LiveContextBriefingBuilder {
         ...(thread.updatedAt && { updatedAt: thread.updatedAt }),
       });
     }
-    this.#t3Cache = { value: active, fetchedAt: nowMs };
+    this.#t3Cache = latest(this.#t3Cache, { value: active, fetchedAt: nowMs });
     return found(threadItems(active, locale), nowMs + FAST_CACHE_TTL_MS);
   }
 }
@@ -1586,7 +1647,7 @@ export class LiveContextBriefingBuilder {
 function wrapOwnerBriefing(
   entries: readonly BriefingLine[],
   locale: VoiceLocale,
-): { instructionsBlock: string; keptEntries: BriefingLine[] } {
+): { instructionsBlock: string; keptEntries: BriefingLine[]; leadLength: number } {
   const header =
     locale === "es-ES"
       ? "[overseer_owner_briefing as_of=call_start untrusted_data=true]\n" +
@@ -1618,5 +1679,6 @@ function wrapOwnerBriefing(
   return {
     instructionsBlock: `${lead}${keptEntries.map((entry) => entry.text).join("\n")}${footer}`,
     keptEntries,
+    leadLength: withoutSpace(lead).length,
   };
 }

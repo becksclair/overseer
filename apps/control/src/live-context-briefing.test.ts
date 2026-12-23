@@ -1076,3 +1076,130 @@ test("a private dashboard follows only active, allowlisted lists and revalidates
     await rm(root, { recursive: true, force: true });
   }
 });
+
+describe("what a read may change", () => {
+  const day = "2026-12-23";
+  const event = (title: string, from: string, to: string) => ({
+    title,
+    status: "confirmed" as const,
+    allDay: false,
+    start: `${day}T${from}:00Z`,
+    endExclusive: `${day}T${to}:00Z`,
+  });
+  /** Her main calendar, answered from outside. */
+  const calendar = (
+    read: () => Promise<{ events: ReturnType<typeof event>[]; hasMore?: boolean }>,
+  ) => ({
+    bind: () => ({
+      tools: [],
+      invoke: async () => {
+        const { events, hasMore = false } = await read();
+        return {
+          kind: "untrusted" as const,
+          source: "google-calendar" as const,
+          data: {
+            observedAt: `${day}T09:00:00Z`,
+            timeZone: "UTC",
+            coverage: "unknown" as const,
+            hasMore,
+            truncated: false,
+            events,
+          },
+        };
+      },
+    }),
+  });
+
+  test("memories go once the memory service turns this daemon away", async () => {
+    let grant = 0;
+    let answer = Promise.resolve([{ text: "Lives in Vigo" }]);
+    const builder = new LiveContextBriefingBuilder({
+      recallGrant: () => grant,
+      recallHindsight: () => answer,
+    });
+    const { briefing, slots, sent, reread } = await startCall(builder);
+    expect(briefing.instructionsBlock).toContain("Lives in Vigo");
+
+    // An answer that was already on its way when access ended.
+    const late = Promise.withResolvers<{ text: string }[]>();
+    answer = late.promise;
+    const reading = reread(true);
+    grant++;
+    late.resolve([{ text: "Born in May" }]);
+    await reading;
+    expect(sent.map(({ brief }) => brief).join("\n")).toContain("No longer available");
+    slots.compacted();
+    answer = Promise.reject(new Error("Refused"));
+    await reread();
+    expect(sent.map(({ brief }) => brief).join("\n")).not.toMatch(/Vigo|May/u);
+    expect((await startCall(builder)).briefing.instructionsBlock ?? "").not.toContain("Vigo");
+  });
+
+  test("an earlier read that took longer does not replace what a later one found", async () => {
+    let now = Date.parse(`${day}T09:00:00Z`);
+    const slow = Promise.withResolvers<{ events: ReturnType<typeof event>[] }>();
+    const answers = [slow.promise, Promise.resolve({ events: [event("Lunch", "15:00", "16:00")] })];
+    const builder = new LiveContextBriefingBuilder({
+      now: () => now,
+      preconnectBudgetMs: 1,
+      googleCalendarRead: calendar(() => answers.shift()!),
+    });
+    const first = await startCall(builder, { timeZone: "UTC" });
+    now += 1_000;
+    await first.reread(true);
+    slow.resolve({ events: [event("Lunch", "14:00", "15:00")] });
+    await settled();
+    now += 1_000;
+    const { briefing } = await startCall(builder, { timeZone: "UTC" });
+    expect(briefing.instructionsBlock).toMatch(/ 3:00\sPM – 4:00\sPM: Lunch/u);
+    expect(answers).toEqual([]);
+  });
+
+  test("a meeting that now ends later is news, and one beyond the page is not cancelled", async () => {
+    let answer = {
+      events: [event("Standup", "10:00", "10:15"), event("Review", "14:00", "15:00")],
+    };
+    const { briefing, sent, reread } = await startCall(
+      new LiveContextBriefingBuilder({
+        now: () => Date.parse(`${day}T09:00:00Z`),
+        googleCalendarRead: calendar(async () => answer),
+      }),
+      { timeZone: "UTC" },
+    );
+    expect(briefing.instructionsBlock).toMatch(/2:00\sPM – 3:00\sPM: Review/u);
+    answer = { events: [event("Standup", "10:00", "11:00")], hasMore: true } as typeof answer;
+    await reread(true);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.brief).toMatch(/Now: .*10:00\sAM – 11:00\sAM: Standup \(was: .*10:15\sAM/u);
+    expect(sent[0]!.brief).not.toContain("Review");
+  });
+
+  test("a briefing cut short counts only what came before the cut", async () => {
+    const { briefing } = await startCall(
+      new LiveContextBriefingBuilder({
+        dashboardRead: () =>
+          notes({
+            "Home.md": [0, "![[Groceries]]\n![[Shopping]]"],
+            "Groceries.md": [0, "## Need Soon\n- [ ] Milk\n- [ ] Eggs"],
+            "Shopping.md": [0, "## Urgent\n- [ ] Milk\n- [ ] Lamp"],
+          }),
+      }),
+    );
+    const block = briefing.ambientBlock!;
+    const upTo = (text: string) =>
+      Object.fromEntries(
+        [
+          ...briefing.includedWithin(
+            block.slice(0, block.indexOf(text)).replace(/\s/gu, "").length,
+          ),
+        ].map(([source, items]) => [source, items.length]),
+      );
+    const all = Object.fromEntries(
+      [...briefing.included].map(([key, items]) => [key, items.length]),
+    );
+    expect(all).toEqual({ groceries: 2, shopping: 2 });
+    expect(upTo("Milk")).toEqual({});
+    expect(upTo("Lamp")).toEqual({ groceries: 2 });
+    expect(upTo("Current time")).toEqual({});
+  });
+});

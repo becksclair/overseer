@@ -43,7 +43,7 @@ const ticket = (id: string): ManagedInstantConnectTicket => ({
 
 async function startDay(
   options: {
-    persona?: "sky" | "marta";
+    persona?: "sky" | "marta" | "kate-public";
     connect?: "direct" | "instant";
     card?: OwnerCardEntries;
     refresh?: () => Promise<OwnerCardRefresh>;
@@ -75,8 +75,11 @@ async function startDay(
     ],
     chats: [] as Chat[],
     whatsappEnabled: true,
+    /** Holds an answer back until it settles. */
+    hold: {} as { google?: Promise<void>; whatsapp?: Promise<void> },
+    memories: [] as string[],
     card: options.card ?? [],
-    reads: { google: 0, whatsapp: 0, card: 0, recall: 0 },
+    reads: { google: 0, whatsapp: 0, card: 0, recall: 0, refused: 0 },
   };
   let refresh = options.refresh ?? (async () => "unchanged" as const);
 
@@ -85,11 +88,14 @@ async function startDay(
   const warmed: string[] = [];
   const gateway = new OpenAiLiveGateway({
     apiKey: "fixture",
+    // Her turn ends soon after her words, so that the next ones start another.
+    timing: { userTurnGapMs: 20 },
     onFunctionCall() {},
     onError() {},
     onContextCompacted: (event) => runtime.handleOpenAiContextCompacted(event),
     onSceneSpeechStarted: (edge) => runtime.sceneSpeechStarted(edge),
-    fetch: async (_url, init) => {
+    fetch: async (url, init) => {
+      if (!String(url).includes("/live/")) return new Response(null, { status: 503 });
       const body = init?.body;
       const session = body instanceof FormData ? String(body.get("session")) : String(body);
       legs.push({
@@ -154,6 +160,8 @@ async function startDay(
         async invoke(name) {
           expect(name).toBe(googleCalendarReadToolName);
           world.reads.google++;
+          const events = world.google;
+          await world.hold.google;
           return {
             kind: "untrusted",
             source: "google-calendar",
@@ -163,10 +171,12 @@ async function startDay(
               coverage: "unknown",
               hasMore: false,
               truncated: false,
-              events: world.google.map((event) => ({
+              events: events.map(({ title, start, endExclusive }) => ({
                 status: "confirmed" as const,
                 allDay: false,
-                ...event,
+                title,
+                start,
+                endExclusive,
               })),
             },
           };
@@ -184,6 +194,7 @@ async function startDay(
         kind: "text",
         from_me: false,
       }));
+      if (!("chat_id" in args)) await world.hold.whatsapp;
       const chat = { id: "nora", kind: "direct", name: "Nora" };
       if (tool === "search_messages") return { chats: [chat], messages };
       return { chats: args.actionable || !messages.length ? [] : [{ ...chat, messages }] };
@@ -202,9 +213,12 @@ async function startDay(
       }),
       beginLiveCapture: () => () => {},
       savedMemories: 0,
+      get recallGrant() {
+        return world.reads.refused;
+      },
       recallBackground: async () => {
         world.reads.recall++;
-        return [];
+        return world.memories.map((text) => ({ text }));
       },
       ownerCard: {
         current: () => world.card,
@@ -229,11 +243,12 @@ async function startDay(
     });
   let socket: Awaited<ReturnType<typeof openSocket>> | undefined;
   let voiceCallId = "";
-  const shareCalendar = (events: typeof world.google) =>
+  const shareCalendar = (events: typeof world.google, scope?: string) =>
     socket!.send({
       type: "call.calendar",
       sessionId,
       connectionEpoch: socket!.epoch,
+      ...(scope && { scope }),
       events: events.map((event) => ({ allDay: false, ...event })),
     });
   const stopSharing = () =>
@@ -268,6 +283,19 @@ async function startDay(
     expect(await response.json()).not.toHaveProperty("fallbackReason");
   };
   const leg = () => legs.at(-1)!;
+  const open = async () => {
+    socket = await openSocket(runtime.port!, {
+      type: legs.length ? "resume" : "start",
+      ...(legs.length && { afterSequence: 0 }),
+      sessionId,
+      provider: "openai",
+      owner: "android",
+      voiceCallId,
+      clientId: "phone",
+      callDevice: { kind: "phone", name: "Pixel", timeZone: zone },
+      ...(calendarShared && { callCalendar: 1 }),
+    });
+  };
   return {
     world,
     write,
@@ -279,20 +307,25 @@ async function startDay(
     connectCall,
     async call() {
       voiceCallId = crypto.randomUUID();
-      socket = await openSocket(runtime.port!, {
-        type: legs.length ? "resume" : "start",
-        ...(legs.length && { afterSequence: 0 }),
-        sessionId,
-        provider: "openai",
-        owner: "android",
-        voiceCallId,
-        clientId: "phone",
-        callDevice: { kind: "phone", name: "Pixel", timeZone: zone },
-        ...(calendarShared && { callCalendar: 1 }),
-      });
+      await open();
       if (calendarShared) shareCalendar(world.google);
       await Bun.sleep(10);
       await connectCall();
+    },
+    /** The network drops for a moment and the phone picks the same call up again. */
+    async reconnect() {
+      socket!.close();
+      await open();
+    },
+    /** Someone else takes the session, or gives it back. */
+    handOver(owner: "operator" | "android") {
+      runtime.appendEvent(sessionId, socket!.epoch, {
+        eventId: crypto.randomUUID(),
+        source: "system",
+        ingestionPolicy: "eligible",
+        type: "SessionOwnerChanged",
+        payload: { owner },
+      });
     },
     async hangUp(reason?: "media-recovery") {
       const response = await http(
@@ -308,10 +341,14 @@ async function startDay(
       expect(response.status).toBe(200);
       if (!reason) socket!.close();
     },
-    /** She starts to speak and stops again, which is when an answer is due. */
+    /** She starts to speak, which is when an answer is due. Live sends words, not a voice event. */
     async speak() {
-      leg().receive({ type: "session.input_audio.speech_started" });
-      leg().receive({ type: "session.input_audio.speech_stopped" });
+      leg().receive({
+        type: "session.input_transcript.delta",
+        delta: "So",
+        start_ms: 0,
+        end_ms: 200,
+      });
       await Bun.sleep(60);
     },
     compact() {
@@ -375,17 +412,23 @@ describe.each([
     await day.message("m1", "Running late, see you at three");
     await settled();
     await day.speak();
+    // The phone sends its calendar at most once a second.
+    await until(() => (day.given().match(/Budget review/gu) ?? []).length > 0);
 
     const frames = day.take();
     expect(new Set(frames.map(({ type }) => type))).toEqual(new Set(["session.thinking.append"]));
     const update = words(frames);
     expect(update.match(/^- .*Lunch with Nora/gmu)).toEqual([
       expect.stringMatching(
-        es ? /Ahora: .*15:00: Lunch.*antes: .*14:00/u : /Now: .*3:00\sPM: Lunch.*was: .*2:00\sPM/u,
+        es
+          ? /Ahora: .*15:00 – 16:00: Lunch.*antes: .*14:00/u
+          : /Now: .*3:00\sPM – 4:00\sPM: Lunch.*was: .*2:00\sPM/u,
       ),
     ]);
     expect(update.match(/^- .*Budget review/gmu)).toEqual([
-      expect.stringContaining(es ? "Ya no aplica" : "No longer current"),
+      expect.stringContaining(
+        es ? "Cancelado o quitado del calendario" : "Cancelled or taken off the calendar",
+      ),
     ]);
     expect(update).toContain(es ? "Hecho o quitado: [Groceries" : "Done or removed: [Groceries");
     expect(update).toContain("Running late, see you at three");
@@ -443,7 +486,7 @@ test("the next call starts from the day as it is and is told what changed since"
   const changes = words(later);
   expect(changes).toContain("Changed since Bex's last call:");
   expect(changes.match(/Now: .*Lunch with Nora/gu)).toHaveLength(1);
-  expect(changes.match(/No longer current: .*Budget review/gu)).toHaveLength(1);
+  expect(changes.match(/Cancelled or taken off the calendar: .*Budget review/gu)).toHaveLength(1);
   expect(changes).toContain("Done or removed: [Groceries · Need Soon] Oat milk");
   expect(changes).not.toContain("Desk lamp");
 
@@ -625,9 +668,169 @@ test.each(["direct", "instant"] as const)(
     const back = day.given();
     for (const known of ["Photographs birds", "Running late", "Eggs", "Desk lamp"])
       expect(back).toContain(known);
-    expect(back).toMatch(/3:00\sPM: Lunch with Nora/u);
+    expect(back).toMatch(/3:00\sPM – 4:00\sPM: Lunch with Nora/u);
     day.take();
     await day.speak();
     expect(day.take()).toEqual([]);
   },
 );
+
+describe.each(["direct", "instant"] as const)("who hears about it (%s)", (connect) => {
+  test("a public persona learns nothing private", async () => {
+    const day = await startDay({
+      persona: "kate-public",
+      connect,
+      card: [fact("Photographs birds")],
+    });
+    day.world.memories = ["Lives in Vigo"];
+    day.world.chats = [{ id: "a", text: "Lunch at two?", at: new Date().toISOString() }];
+    await day.call();
+    await settled();
+    await day.message("m1", "Running late");
+    day.shareCalendar([]);
+    setSystemTime(morning + 10 * 60_000);
+    await day.speak();
+    day.compact();
+    await settled();
+    expect(day.given()).not.toMatch(
+      /Photographs|Vigo|Lunch|Budget|Oat milk|Desk lamp|telescope|Running late/u,
+    );
+    // The message itself was read for her other devices.
+    expect(day.world.reads).toEqual({ google: 0, whatsapp: 1, card: 0, recall: 0, refused: 0 });
+  });
+
+  test("a late answer still reaches a phone that reconnected", async () => {
+    const answer = Promise.withResolvers<void>();
+    const day = await startDay({ connect, calendarShared: false });
+    await day.call();
+    await settled();
+    day.take();
+    setSystemTime(morning + 10 * 60_000);
+    day.world.hold.google = answer.promise;
+    day.world.google = [];
+    await day.speak();
+    await day.reconnect();
+    answer.resolve();
+    await settled();
+    expect(words(day.take())).toMatch(/Cancelled or taken off the calendar: .*Lunch with Nora/u);
+    day.compact();
+    await settled();
+    expect(words(day.take())).toContain("Desk lamp");
+  });
+
+  test("a late answer does not reach whoever took the session over", async () => {
+    const answer = Promise.withResolvers<void>();
+    const day = await startDay({ connect, calendarShared: false });
+    await day.call();
+    await settled();
+    day.take();
+    setSystemTime(morning + 10 * 60_000);
+    day.world.hold.google = answer.promise;
+    day.world.google = [];
+    await day.speak();
+    day.handOver("operator");
+    day.handOver("android");
+    answer.resolve();
+    await settled();
+    await day.message("m1", "Running late");
+    day.compact();
+    await day.speak();
+    expect(words(day.take())).not.toMatch(/Lunch|Running late|Desk lamp/u);
+  });
+});
+
+test("memories go when the memory service turns this daemon away", async () => {
+  const day = await startDay({ calendarShared: false });
+  day.world.memories = ["Lives in Vigo"];
+  await day.call();
+  await settled();
+  expect(day.given()).toContain("Lives in Vigo");
+  day.take();
+  day.world.reads.refused++;
+  day.world.memories = [];
+  await day.speak();
+  day.compact();
+  await settled();
+  const after = words(day.take());
+  expect(after).toContain("Desk lamp");
+  expect(after).not.toContain("Vigo");
+});
+
+test("a calendar that is no longer chosen is dropped without quoting it", async () => {
+  const day = await startDay();
+  day.world.google = [];
+  await day.call();
+  const pottery = { title: "Pottery class", start: at("18:00"), endExclusive: at("19:00") };
+  const choir = { title: "Choir", start: at("20:00"), endExclusive: at("21:00") };
+  const drinks = { title: "Drinks", start: at("22:00"), endExclusive: at("23:00") };
+  const [both, one] = ["0123456789abcdef", "fedcba9876543210"];
+  day.shareCalendar([pottery, choir, drinks], both);
+  await until(() => day.given().includes("Pottery class"));
+  day.take();
+  day.shareCalendar([choir, drinks], one);
+  await until(() => day.given().includes("This replaces everything earlier"));
+  expect(words(day.take())).not.toMatch(/Pottery|Cancelled/u);
+  // The same calendars again, with one plan less.
+  day.shareCalendar([choir], one);
+  await until(() => day.given().includes("Drinks"));
+  expect(words(day.take())).toMatch(/Cancelled or taken off the calendar: .*Drinks/u);
+});
+
+test("a message that comes in during an unfinished read is kept, and a deleted one is not", async () => {
+  const day = await startDay({ calendarShared: false });
+  day.world.chats = [{ id: "a", text: "Bring the blue scarf", at: new Date().toISOString() }];
+  await day.call();
+  await settled();
+  day.take();
+  const answer = Promise.withResolvers<void>();
+  day.world.hold.whatsapp = answer.promise;
+  setSystemTime(morning + 10 * 60_000);
+  await day.speak();
+  day.world.chats = [];
+  setSystemTime(morning + 10 * 60_000 + 1_000);
+  await day.message("m1", "Running late");
+  expect(words(day.take())).toContain("Running late");
+  answer.resolve();
+  await settled();
+  expect(words(day.take())).not.toContain("Running late");
+
+  // Nora deletes it, which only the next look can tell.
+  day.world.hold = {};
+  day.world.chats = [];
+  setSystemTime(morning + 20 * 60_000);
+  await day.speak();
+  expect(words(day.take())).toMatch(/Read, answered or deleted: .*Running late/u);
+  day.compact();
+  await settled();
+  expect(words(day.take())).not.toMatch(/Running late|scarf/u);
+  await day.hangUp("media-recovery");
+  await day.connectCall("recovery");
+  await settled();
+  expect(words(day.take())).not.toMatch(/Running late|scarf/u);
+});
+
+test("a list taken off Home while she is in Analysis is gone when she is back", async () => {
+  const day = await startDay();
+  await day.call();
+  await settled();
+  await day.connectCall("enter");
+  await settled();
+  day.take();
+  day.write("Home.md", "# Home\n![[Shopping]]\n");
+  await day.connectCall("exit");
+  await settled();
+  expect(day.given()).toContain("Desk lamp");
+  expect(day.given()).not.toMatch(/Oat milk|Eggs/u);
+});
+
+test("what her phone showed last is what the next call is compared with", async () => {
+  const day = await startDay();
+  day.world.google = [];
+  await day.call();
+  day.shareCalendar([{ title: "Pottery class", start: at("18:00"), endExclusive: at("19:00") }]);
+  await until(() => day.given().includes("Pottery class"));
+  await day.hangUp();
+  await day.call();
+  await settled();
+  expect(words(day.take())).toMatch(/Cancelled or taken off the calendar: .*Pottery class/u);
+});

@@ -274,7 +274,7 @@ describe("Control daemon Instant Connect wiring", () => {
     await resumed.promise;
     expect(delivered).toHaveLength(1);
     expect(delivered[0]).toMatch(
-      /New: .*Changed plan\n- No longer current: .*Lunch with a friend/u,
+      /New: .*Changed plan\n- Cancelled or taken off the calendar: .*Lunch with a friend/u,
     );
     const empty = await connectSession(runtime.port!, { ...settings, resume: true });
     empty.socket.send(

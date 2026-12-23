@@ -482,12 +482,16 @@ export class AnalysisContextLedger {
     return session;
   }
 
-  /** The provider detected the caller's voice. Words confirm it later, or it was only noise. */
-  speechStarted(id: string) {
+  /**
+   * The provider detected the caller's voice. Words confirm it later, or it was only noise. Without
+   * that, her first words mark the start.
+   */
+  speechStarted(id: string, basis: SpeechStart["basis"] = "voice") {
     const live = this.#closed ? undefined : this.sample(id);
     if (!live || live.analysis) return;
     const session = this.#session(id);
-    session.onset = this.#speech(session, live, "voice");
+    if (basis === "first_words" && session.onset) return;
+    session.onset = this.#speech(session, live, basis);
   }
 
   #speech(session: Session, live: LiveContext, basis: SpeechStart["basis"]): SpeechStart {
