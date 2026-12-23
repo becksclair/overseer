@@ -302,3 +302,98 @@ describe("a Yes to the question a call left behind", () => {
     expect(line.followUp().brief.renderedPrompt).toContain(askEarlierFirst);
   });
 });
+
+const reports = (line: ReturnType<typeof start>) =>
+  line.inbox().filter(({ title }) => title.includes("Call cut off"));
+
+describe("an errand cut off by a restart", () => {
+  test.each(["dialing", "active"])("is reported once while %s", async (state) => {
+    const file = savedLedger();
+    const before = start({ file });
+    const errandId = await before.place();
+    if (state === "active") before.answerCall("first");
+    expect(before.errands.getErrand(errandId)?.state).toBe(state as "dialing" | "active");
+    before.stop();
+
+    const after = start({ file });
+    expect(reports(after)).toMatchObject([
+      { errandId, kind: "errand_update", priority: "high", state: "unread" },
+    ]);
+    expect(reports(after)[0]?.summary).toContain("outcome is unknown");
+    expect(after.chats).toHaveLength(1);
+    expect(after.chats[0]).toContain("Outcome unknown");
+    after.stop();
+
+    const again = start({ file });
+    expect(reports(again)).toHaveLength(1);
+    expect(again.chats).toEqual([]);
+    expect(again.dialed).toEqual([]);
+  });
+
+  test("is reported again if a later call is cut off too", async () => {
+    const file = savedLedger();
+    const first = start({ file });
+    const errandId = await first.place();
+    first.answerCall("first");
+    await first.askOwner("first");
+    first.stop();
+    const second = start({ file });
+    second.clock.now = "2026-12-23T18:30:00.000Z";
+    await second.sayYes(errandId);
+    second.answerCall("second");
+    second.stop();
+
+    const third = start({ file });
+    expect(reports(third)).toHaveLength(2);
+    expect(third.chats).toHaveLength(1);
+    third.stop();
+    expect(reports(start({ file }))).toHaveLength(2);
+  });
+
+  test("is reported once if the follow-up call was still being prepared", async () => {
+    const file = savedLedger();
+    const first = start({ file, review: noCommitment });
+    const errandId = await first.place();
+    first.answerCall("first");
+    await first.askOwner("first");
+    await first.hangUp("first", ...offer);
+    first.stop();
+
+    const stuck = Promise.withResolvers<never>();
+    const second = start({ file, prepare: () => stuck.promise });
+    void second.sayYes(errandId);
+    await Bun.sleep(20);
+    expect(second.dialed).toEqual([]);
+    second.stop();
+
+    const third = start({ file });
+    expect(reports(third)).toHaveLength(1);
+    expect(reports(third)[0]?.summary).toContain("unknown whether the venue was reached");
+    third.stop();
+    expect(reports(start({ file }))).toHaveLength(1);
+  });
+
+  test("is not reported again if its lost dial was already reported", async () => {
+    const file = savedLedger();
+    const first = start({
+      file,
+      review: () => ({ verdict: "changed", evidence: 0, commitment: "none" }),
+      placeCall: async () => {
+        if (first.dialed.length > 1) throw new Error("lost acknowledgement");
+        return { ok: true, commandId: "sim", timestamp: first.clock.now };
+      },
+    });
+    const errandId = await first.place();
+    first.answerCall("first");
+    await first.askOwner("first");
+    await first.hangUp("first", ...offer);
+    await first.sayYes(errandId);
+    expect(first.inbox().map(({ title }) => title)).toContain(
+      "Taberna del Mar — Call not confirmed",
+    );
+    first.stop();
+    const second = start({ file });
+    expect(reports(second)).toEqual([]);
+    expect(second.chats).toEqual([]);
+  });
+});
