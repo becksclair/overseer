@@ -1519,7 +1519,9 @@ function setActivity(next: VoiceOrbActivity) {
   desktopOrbPhase = "active";
   activity = next;
   if (running || next !== "idle") desktopOrbStandbyPaused = false;
-  activityLabel.hidden = !running || next === "idle";
+  // The orb already shows listening and speaking.
+  activityLabel.hidden = !running || next !== "standby";
+  activityLabel.parentElement!.toggleAttribute("data-live", running && next !== "idle");
   activityLabel.textContent = running ? next : "Ready";
   syncDesktopOrb();
   void bubbleClient.setActivity(next).catch(reportBubblePresentationError);
@@ -3551,7 +3553,7 @@ window.overseer.control.onStatus(() => {
     identity = undefined;
     void startControl({ reconnect: true })
       .then(() => {
-        if (running && call === callGeneration) setVoiceStatus("Voice connected");
+        if (running && call === callGeneration) setActivity(activity);
       })
       .catch((error) => {
         if (!running || call !== callGeneration) return;
@@ -3577,7 +3579,6 @@ window.overseer.gemini.onEvent((raw) => {
     };
     if (event.type === "ready") {
       geminiReplyInProgress = false;
-      setVoiceStatus("Voice connected");
       setActivity("listening");
     } else if (event.type === "reconnecting") {
       setVoiceStatus("Voice reconnecting…");
@@ -3625,7 +3626,6 @@ function handleRealtime(raw: string) {
     armDesktopCallLatencyMonitor(activeCallLatency, peer);
     eventChannel?.markSessionStarted();
     interruptButton.disabled = false;
-    setVoiceStatus("Voice connected");
     setActivity("listening");
     drainPendingDesktopOutcomeCommentary();
   }

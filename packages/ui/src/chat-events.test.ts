@@ -219,7 +219,7 @@ test("brief gaps and bursts coalesce, but clearing or switching tasks is immedia
   show("first", "Looking up fares");
   show("first", "Reading departures");
   expect(seen).toEqual(["Checking dates"]);
-  await Bun.sleep(680);
+  await Bun.sleep(980);
   expect(seen).toEqual(["Checking dates", "Reading departures"]);
   await Bun.sleep(260);
   show("first", "Thinking");
@@ -229,6 +229,6 @@ test("brief gaps and bursts coalesce, but clearing or switching tasks is immedia
   show("second", "Checking dates");
   show("second", undefined);
   expect(seen.slice(2)).toEqual(["Reviewing events", undefined]);
-  await Bun.sleep(680);
+  await Bun.sleep(980);
   expect(seen.slice(2)).toEqual(["Reviewing events", undefined]);
 });

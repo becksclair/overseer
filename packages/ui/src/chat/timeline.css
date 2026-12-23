@@ -618,7 +618,6 @@ dialog.chat-asset-card:modal .chat-block-toolbar {
 }
 
 .chat-message-meta,
-.chat-thinking,
 .chat-agent-metadata {
   display: flex;
   gap: 0.4rem;
@@ -677,12 +676,10 @@ dialog.chat-asset-card:modal .chat-block-toolbar {
 }
 
 .chat-thinking {
-  padding: 0.2rem 0.3rem;
+  position: relative;
+  margin: 0.2rem 0.3rem;
+  color: var(--t3-foreground-secondary);
   font-size: 0.88rem;
-}
-
-.chat-thinking-label {
-  overflow-wrap: anywhere;
 }
 
 @media (prefers-reduced-motion: no-preference) {

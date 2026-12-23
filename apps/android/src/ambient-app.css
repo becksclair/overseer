@@ -235,6 +235,9 @@ h2 {
   .voice-stage #phone-call-panel-root {
     width: 100%;
   }
+  .voice-stage .voice-caption:not(:has(> :not([hidden]))) {
+    display: none;
+  }
 }
 .voice-stage::before,
 .voice-stage::after {
@@ -397,9 +400,6 @@ h2 {
 #clear-screen {
   min-height: 2.25rem;
   border-radius: 999px;
-}
-.work-status[hidden] {
-  display: none;
 }
 #resume-last-thread {
   display: inline-flex;

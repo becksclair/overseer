@@ -137,7 +137,7 @@ export function installVoiceBubble(options: {
   let presentationEpoch = 0;
   let presentation: Omit<VoiceBubblePresentation, "epoch"> = {
     activity: "idle",
-    text: "Listening…",
+    text: "",
     audio: { low: 0, mid: 0, high: 0, overall: 0 },
   };
   let snapshotState: BubbleSnapshotState = { active: false };

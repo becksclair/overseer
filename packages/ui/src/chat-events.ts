@@ -191,6 +191,9 @@ export function createChatProjection() {
   };
 }
 
+/** Long enough to read a caption once it has faded in. */
+const CAPTION_HOLD_MS = 900;
+
 export function createCaptionPresenter(show: (label: string | undefined) => void) {
   let voice = false;
   let task: string | undefined;
@@ -213,36 +216,46 @@ export function createCaptionPresenter(show: (label: string | undefined) => void
     };
     if (!sameTask || !sameSurface || !visible || !next || visible === "Thinking") return commit();
     if (next === visible || next === "Thinking") return;
-    const delay = 600 - (performance.now() - changed);
+    const delay = CAPTION_HOLD_MS - (performance.now() - changed);
     if (delay > 0) timer = setTimeout(commit, delay);
     else commit();
   };
 }
 
+/** Matches the fade-out in voice-orb.css. */
+const CAPTION_LEAVE_MS = 180;
+
+/** A caption fades away before its replacement appears. Text that isn't work changes at once. */
 export function renderWorkLabel(element: HTMLElement, text: string, busy: boolean) {
-  if (element.textContent === text && element.classList.contains("work-wave") === busy)
-    return false;
+  const shown = element.querySelector<HTMLElement>(".work-caption:not([aria-hidden])");
+  const wasBusy = element.classList.contains("work-wave");
+  if ((shown?.textContent ?? "") === text && wasBusy === busy) return false;
   element.classList.toggle("work-wave", busy);
-  if (!busy) {
-    element.textContent = text;
-    return true;
-  }
-  if (!element.firstElementChild?.classList.contains("work-bars")) {
+
+  if (shown && (busy || wasBusy)) {
+    shown.setAttribute("aria-hidden", "true");
+    setTimeout(() => shown.remove(), CAPTION_LEAVE_MS);
+  } else shown?.remove();
+  if (!text) return true;
+
+  const caption = document.createElement("span");
+  caption.className = "work-caption";
+  if (busy) {
     const bars = document.createElement("span");
     bars.className = "work-bars";
     bars.setAttribute("aria-hidden", "true");
     for (let i = 0; i < 5; i++) bars.append(document.createElement("i"));
-    element.replaceChildren(bars);
+    caption.append(bars);
   }
   const label = document.createElement("span");
   label.className = "work-label";
   label.textContent = text;
-  element.querySelector(".work-label")?.remove();
-  element.append(label);
+  caption.append(label);
+  element.append(caption);
   return true;
 }
 
-/** The task stream carries captions. Voice delivery can also report a question or outcome. */
+/** The task stream carries captions. Voice delivery can also report a question or failure. */
 export function mountWorkStatus(
   element: HTMLElement,
   onChange?: (text: string, busy: boolean) => void,
@@ -255,7 +268,7 @@ export function mountWorkStatus(
     const current = !task || status?.taskId === task ? status : undefined;
     const pending = current?.kind === "accepted" || current?.kind === "progress";
     const busy = !!label && (!current || pending);
-    const text = busy ? label! : pending ? "" : voiceWorkStatusLabel(current);
+    const text = busy ? label! : voiceWorkStatusLabel(current);
     if (!renderWorkLabel(element, text, busy)) return;
     element.hidden = !text;
     onChange?.(text, busy);

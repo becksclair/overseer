@@ -3037,20 +3037,13 @@ export function consumedVoiceProgressUpdates(
   return updates;
 }
 
+/** Only states that need the user get a label. Live captions describe work in progress. */
 export function voiceWorkStatusLabel(status: VoiceWorkStatus | undefined): string {
   switch (status?.kind) {
-    case "accepted":
-      return "Accepted";
-    case "progress":
-      return "Working";
     case "waiting_for_question":
       return "Waiting for your answer";
-    case "completed":
-      return "Completed";
     case "failed":
       return "Failed";
-    case "cancelled":
-      return "Cancelled";
     default:
       return "";
   }

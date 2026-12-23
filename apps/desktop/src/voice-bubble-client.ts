@@ -31,7 +31,7 @@ export function createVoiceBubbleClient(options: {
 }) {
   let active = false;
   let activity: VoiceOrbActivity = "idle";
-  let text = "Listening…";
+  let text = "";
   let work: string | undefined;
   let audio: VoiceOrbAudioBands = { low: 0, mid: 0, high: 0, overall: 0 };
   let analysisMode = false;
@@ -108,7 +108,7 @@ export function createVoiceBubbleClient(options: {
       audio = next;
       return publish();
     },
-    resetText(next = "Listening…") {
+    resetText(next = "") {
       work = undefined;
       text = next;
       return publish();

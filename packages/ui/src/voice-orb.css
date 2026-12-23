@@ -72,30 +72,86 @@
   height: 46%;
   animation-delay: -0.52s;
 }
-.voice-stage .work-status:not([hidden]) {
+.work-caption {
   display: flex;
   align-items: center;
+  gap: 0.5em;
+  overflow-wrap: anywhere;
+}
+.work-caption[aria-hidden] {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+}
+
+/* One slot under the orb. It keeps its height for the whole call, so captions never move the orb. */
+.voice-caption {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
   justify-content: center;
-  gap: 0.6em;
-  max-width: min(100%, 30ch);
+  width: min(100%, 24rem);
+}
+.voice-caption[data-live] {
+  min-height: 2.9rem;
+}
+.voice-stage:has(#phone-call-panel-root:not(:empty)) .voice-caption[data-live] {
+  min-height: 1.5rem;
+}
+.voice-caption:not([data-live], :has(> :not([hidden]))) {
+  display: none;
+}
+.voice-caption .work-status {
+  position: relative;
+  width: 100%;
   margin: 0;
   color: var(--t3-foreground-secondary);
   font-size: 1.05rem;
   font-weight: 600;
   letter-spacing: -0.02em;
-  text-align: start;
-  text-wrap: pretty;
-  overflow-wrap: anywhere;
+  line-height: 1.35;
 }
-.voice-stage:has(.work-status.work-wave) :is(#activity, #activity-label) {
+/* A caption that is fading out outlasts its container's hidden attribute. */
+.voice-caption .work-status:has(.work-caption) {
+  display: block !important;
+}
+.voice-caption .work-status:not(:has(.work-caption)),
+.voice-caption:has(.work-wave) :is(#activity, #activity-label) {
   display: none;
 }
+/* The bars hang outside the first line, which leaves the words centered under the orb. */
+.voice-caption .work-caption {
+  display: block;
+  padding-inline: 1.9em;
+  text-align: center;
+  text-wrap: balance;
+}
+.voice-caption .work-caption[aria-hidden] {
+  inset: 50% 0 auto;
+  translate: 0 -50%;
+}
+.voice-caption .work-bars {
+  margin: -0.3em 0.5em -0.3em -1.85em;
+  vertical-align: middle;
+}
+
 @media (prefers-reduced-motion: no-preference) {
   .work-bars i {
     animation: work-bar-pulse 1.35s ease-in-out infinite;
   }
-  .work-label {
-    animation: work-status-in 160ms ease-out;
+  .work-wave .work-caption {
+    transition: opacity 280ms ease-out 140ms;
+    @starting-style {
+      opacity: 0;
+    }
+  }
+  .work-caption[aria-hidden] {
+    transition: opacity 180ms ease-in;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .work-caption[aria-hidden] {
+    display: none;
   }
 }
 @keyframes work-bar-pulse {
@@ -108,10 +164,5 @@
   }
   75% {
     transform: scaleY(0.82);
-  }
-}
-@keyframes work-status-in {
-  from {
-    opacity: 0.55;
   }
 }

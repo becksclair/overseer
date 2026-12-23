@@ -57,7 +57,7 @@ describe("voice bubble renderer client", () => {
     expect(client.active()).toBe(true);
     expect(calls).toMatchObject([
       ["enter", 1],
-      ["present", { epoch: 1, text: "Listening…" }],
+      ["present", { epoch: 1, text: "" }],
     ]);
   });
 

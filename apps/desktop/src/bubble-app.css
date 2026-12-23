@@ -72,6 +72,7 @@ body,
 }
 
 #bubble-text {
+  position: relative;
   min-width: 0;
   flex: 1;
   margin: 0;
@@ -317,7 +318,7 @@ body,
   }
 }
 
-.presentation-pill:has(#bubble-text.work-wave) {
+.presentation-pill:has(#bubble-text:is(.work-wave, :empty)) {
   border-color: transparent;
   background: transparent;
   box-shadow: none;
@@ -325,11 +326,6 @@ body,
 }
 
 #bubble-text.work-wave {
-  position: relative;
-  padding-left: 1.85em;
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
   font-size: 15px;
   font-weight: 600;
   white-space: normal;
@@ -340,14 +336,18 @@ body,
     0 0 8px var(--t3-screen);
 }
 
-#bubble-text .work-bars {
-  position: absolute;
-  left: 0;
-  top: 50%;
-  transform: translateY(-50%);
+#bubble-text:not(.work-wave) .work-caption:not([aria-hidden]) {
+  display: contents;
 }
 
-.presentation-pill:has(.work-wave) .bubble-actions {
+#bubble-text.work-wave .work-label {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+
+.presentation-pill:has(#bubble-text:is(.work-wave, :empty)) .bubble-actions {
   background: var(--t3-composer-surface);
   border-radius: 999px;
 }
