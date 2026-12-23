@@ -1,12 +1,8 @@
-import { mkdir, writeFile, cp } from "node:fs/promises";
-import { join } from "node:path";
-import { signStandardWebhook } from "../apps/control/src/standard-webhooks.ts";
 import { FIREWORKS_BRAIN_MODEL } from "../packages/operator-contract/src/index.ts";
+import { syntheticWhatsApp } from "./synthetic-whatsapp.ts";
 import { placeCall, until } from "./voice-selftest.ts";
 
 const now = () => new Date().toISOString();
-const activityName = "whatsapp.chat_activity";
-const plugin = "whatsapp-mcp";
 const direct = { id: "direct", kind: "direct", name: "Nora" };
 const group = { id: "group", kind: "group", name: "Neighbours" };
 const message = (chat_id: string, text: string) => ({
@@ -17,13 +13,8 @@ const message = (chat_id: string, text: string) => ({
   time: now(),
   kind: "text",
 });
-type Delivery = { url: string; secret: string };
 
 function fixture() {
-  let origin: string;
-  let replacement: string;
-  let subscriptions = 0;
-  let delivery: Delivery | undefined;
   // This unread predates the subscription even with WhatsApp's whole-second timestamps.
   const startup = {
     ...message("direct", "The courier left the parcel at the blue gate."),
@@ -33,146 +24,27 @@ function fixture() {
   const ping = message("group", "@1234 The lift is fixed.");
   let mention = false;
   let messages: unknown[] = [];
-  async function post(target: Delivery, body: string) {
-    if (new URL(target.url).origin !== origin) throw new Error("Unexpected callback origin");
-    const headers = signStandardWebhook({
-      id: crypto.randomUUID(),
-      timestampSec: Math.floor(Date.now() / 1000),
-      body,
-      secrets: [target.secret],
-    });
-    const response = await fetch(target.url, { method: "POST", headers, body, redirect: "error" });
-    if (!response.ok) throw new Error("Webhook failed: " + response.status);
-    return response.json();
-  }
-  const server = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
-    async fetch(req) {
-      if (req.method !== "POST") return new Response(null, { status: 405 });
-      const { id, method, params } = (await req.json()) as {
-        id?: number;
-        method: string;
-        params: { name: string; delivery: Delivery; arguments: Record<string, unknown> };
-      };
-      if (id === undefined) return new Response(null, { status: 202 });
-      const ok = (result: unknown) => Response.json({ jsonrpc: "2.0", id, result });
-      if (method === "initialize")
-        return ok({
-          protocolVersion: "2025-11-25",
-          capabilities: { events: {}, tools: {} },
-          serverInfo: { name: "synthetic", version: "1.0.0" },
-        });
-      if (method === "tools/list")
-        return ok({
-          tools: ["search_messages", "get_unread_messages"].map((name) => ({
-            name,
-            inputSchema: { type: "object" },
-            annotations: { readOnlyHint: true },
-          })),
-        });
-      if (method === "events/list")
-        return ok({
-          events: [activityName, "whatsapp.send_failed"].map((name) => ({
-            name,
-            delivery: ["webhook"],
-            inputSchema: { type: "object" },
-            payloadSchema: { type: "object" },
-          })),
-        });
-      if (method === "events/subscribe") {
-        const challenge = crypto.randomUUID();
-        const echo = (await post(
-          params.delivery,
-          JSON.stringify({ type: "verification", challenge }),
-        )) as { challenge: string };
-        if (echo.challenge !== challenge) throw new Error("Verification failed");
-        if (params.name === activityName && params.arguments.include_groups === true) {
-          delivery = params.delivery;
-          subscriptions++;
-        }
-        return ok({
-          resultType: "complete",
-          id: crypto.randomUUID(),
-          refreshBefore: new Date(Date.now() + 3600000).toISOString(),
-          cursor: null,
-          truncated: false,
-        });
-      }
-      if (method === "events/unsubscribe") return ok({ resultType: "complete" });
-      if (method === "tools/call") {
-        const data =
-          params.name === "search_messages"
-            ? { chats: [direct], messages }
-            : params.arguments.actionable
-              ? {
-                  chats: [
-                    {
-                      ...group,
-                      messages: [noise, ping],
-                      signals: mention ? [{ reason: "possible_mention", message_id: ping.id }] : [],
-                    },
-                  ],
-                }
-              : { chats: [{ ...direct, messages: [startup] }] };
-        return ok({
-          structuredContent: data,
-          content: [{ type: "text", text: JSON.stringify(data) }],
-        });
-      }
-      return Response.json({
-        jsonrpc: "2.0",
-        id,
-        error: { code: -32601, message: "Unknown method" },
-      });
-    },
+  const connector = syntheticWhatsApp((tool, args) => {
+    if (tool === "search_messages") return { chats: [direct], messages };
+    if (!args.actionable) return { chats: [{ ...direct, messages: [startup] }] };
+    const signals = mention ? [{ reason: "possible_mention", message_id: ping.id }] : [];
+    return { chats: [{ ...group, messages: [noise, ping], signals }] };
   });
   return {
-    stop: () => server.stop(true),
-    plugin: {
-      name: plugin,
-      async setup(home: string, control: string) {
-        origin = control;
-        const dir = join(home, ".overseer", "plugins", plugin);
-        await mkdir(dir, { recursive: true });
-        await writeFile(
-          join(dir, ".mcp.json"),
-          JSON.stringify({
-            mcpServers: { whatsapp: { type: "streamable-http", url: server.url.href + "mcp" } },
-          }),
-        );
-        await mkdir(join(dir, ".claude-plugin"));
-        await writeFile(
-          join(dir, ".claude-plugin", "plugin.json"),
-          JSON.stringify({
-            name: plugin,
-            version: "1.0.0",
-            description: "Synthetic WhatsApp inbox",
-          }),
-        );
-        replacement = join(home, "upgrade", plugin);
-        await cp(dir, replacement, { recursive: true });
-        await writeFile(
-          join(replacement, ".claude-plugin", "plugin.json"),
-          JSON.stringify({
-            name: plugin,
-            version: "2.0.0",
-            description: "Updated synthetic WhatsApp inbox",
-          }),
-        );
-      },
-    },
+    stop: connector.stop,
+    plugin: connector.plugin,
     async upgrade(install: (source: string) => Promise<void>) {
-      const previous = delivery;
-      await install(replacement);
+      const previous = connector.delivery();
+      await install(connector.replacement());
       await until("renewed subscription after upgrade", 70000, () =>
-        delivery !== previous ? true : undefined,
+        connector.delivery() !== previous ? true : undefined,
       );
-      if (subscriptions !== 2) throw new Error("Unexpected number of WhatsApp subscriptions");
+      if (connector.subscriptions() !== 2)
+        throw new Error("Unexpected number of WhatsApp subscriptions");
     },
     async push(kind: "aside" | "noise" | "mention" | "reply" | "retry") {
       const chat = kind === "noise" || kind === "mention" ? group : direct;
-      const target = await until("WhatsApp subscription", 70000, async () => delivery);
+      await until("WhatsApp subscription", 70000, connector.delivery);
       if (kind === "mention") {
         mention = true;
         ping.time = now();
@@ -189,15 +61,7 @@ function fixture() {
       if (kind === "reply") {
         messages = [message(chat.id, "The survey moved to Thursday at the glass studio.")];
       }
-      await post(
-        target,
-        JSON.stringify({
-          eventId: crypto.randomUUID(),
-          name: activityName,
-          timestamp: now(),
-          data: { chat_id: chat.id, chat_kind: chat.kind, kinds: ["message"] },
-        }),
-      );
+      await connector.announce(chat);
     },
   };
 }
