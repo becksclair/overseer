@@ -87,6 +87,12 @@ function isDark() {
   return choice ? choice === "dark" : systemDark.matches;
 }
 
+// The iPad keyboard shortens the page, and WebKit leaves the field being edited below the fold.
+addEventListener("resize", () => {
+  const field = document.activeElement;
+  if (field?.matches(".panel :is(input, textarea)")) field.scrollIntoView({ block: "nearest" });
+});
+
 function setPanel(panel?: Panel) {
   if (panel) document.documentElement.dataset.panel = panel;
   else delete document.documentElement.dataset.panel;

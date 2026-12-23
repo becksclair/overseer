@@ -98,9 +98,17 @@ export function WorkerProfilesPanel({
       try {
         const latest = workerProfilesSchema.parse(await api.read());
         if (latest.revision === revision) {
-          // Keeps the edits, and marks a model that the daemon can no longer reach.
+          // Keeps the edits, and names a model that the daemon can no longer reach. The mobile apps
+          // pass on no reason of the daemon's, so it is read from the choices that are left.
           setSaved(latest);
-          setError("Couldn’t save. Nothing changed.");
+          const reachable = new Set([...latest.choices, ...latest.profiles].map(modelKey));
+          const lost = profiles.filter((profile) => !reachable.has(modelKey(profile)));
+          const models = [...new Set(lost.map(({ model }) => model))].join(", ");
+          setError(
+            models
+              ? `Couldn’t save, because Overseer has no access to ${models} now. Nothing changed.`
+              : "Couldn’t save. Nothing changed.",
+          );
         } else {
           show(latest);
           setError("The settings changed since you opened them. This is the saved version.");

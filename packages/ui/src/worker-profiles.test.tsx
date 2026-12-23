@@ -161,10 +161,14 @@ test("a model the daemon lost is marked once a save is refused, and the edits st
   expect(panel.markup()).toContain("Sonnet · Anthropic API key, billed by use");
   panel.fire(find("select"), "onChange", { target: { value: "anthropic claude-sonnet-5-6" } });
   panel.render();
-  latest = { ...saved, choices: saved.choices.slice(0, 2) };
+  // Another profile was saved with a model that is gone too. That one was not refused.
+  latest = structuredClone({ ...saved, choices: saved.choices.slice(0, 2) });
+  latest.profiles[2]!.model = "claude-opus-5-6";
   await submit();
   const [everyday] = panel.markup().split("Investigations");
   expect(everyday).toContain("claude-sonnet-5-6 (not available)");
   // Beside the button, because a phone shows only the end of the page there.
-  expect(panel.markup()).toMatch(/Save<\/button><\/div><p role="alert">[^<]*Nothing changed\./u);
+  expect(panel.markup()).toMatch(
+    /Save<\/button><\/div><p role="alert">[^<]*no access to claude-sonnet-5-6 now\. Nothing changed\./u,
+  );
 });
