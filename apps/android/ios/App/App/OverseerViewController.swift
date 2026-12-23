@@ -150,7 +150,7 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
     "ackReminderItem", "resumeReminder", "createOpenAiCall", "endOpenAiCall",
     "warmOpenAiConnection", "activateOpenAiConnection", "revokeOpenAiConnection",
     "reportCallLatency",
-    "createGeminiEphemeralToken", "uploadChatAttachment",
+    "uploadChatAttachment",
     "listPlugins", "listPluginEvents", "refreshPluginEvents", "updatePluginEventSubscription",
     "unsubscribePluginEvent", "installPlugin", "uninstallPlugin", "setPluginEnabled",
     "setPluginPermission", "startPluginOAuth", "disconnectPluginOAuth", "upsertPluginMarketplace",
@@ -316,8 +316,7 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
           throw DeviceError("Open Overseer to prepare voice")
         }
         if [
-          "createOpenAiCall", "activateOpenAiConnection", "createGeminiEphemeralToken",
-          "uploadChatAttachment",
+          "createOpenAiCall", "activateOpenAiConnection", "uploadChatAttachment",
         ].contains(call.methodName),
           control?.owns(call) != true
         {
@@ -369,7 +368,6 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
   @objc func revokeOpenAiConnection(_ call: CAPPluginCall) { execute(call) }
   @objc func reportCallLatency(_ call: CAPPluginCall) { execute(call) }
 
-  @objc func createGeminiEphemeralToken(_ call: CAPPluginCall) { execute(call) }
   @objc func uploadChatAttachment(_ call: CAPPluginCall) { execute(call) }
   @objc func listPlugins(_ call: CAPPluginCall) { execute(call) }
   @objc func listPluginEvents(_ call: CAPPluginCall) { execute(call) }

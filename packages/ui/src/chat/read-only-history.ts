@@ -1,11 +1,25 @@
-import { sessionChatMessagesPageSchema, type SessionCatalogItem } from "@overseer/protocol";
+import {
+  isVoiceProvider,
+  RETIRED_VOICE_PROVIDER_MESSAGE,
+  sessionChatMessagesPageSchema,
+  type SessionCatalogItem,
+} from "@overseer/protocol";
 
-export function showQuarantinedHistory(
+/** Why a saved conversation can be read but not continued. */
+export function readOnlyReason(
+  item: Pick<SessionCatalogItem, "provider" | "quarantineReason">,
+): string | undefined {
+  if (item.quarantineReason)
+    return `Migration is blocked ${item.quarantineReason}. Start a new chat to continue.`;
+  if (!isVoiceProvider(item.provider)) return RETIRED_VOICE_PROVIDER_MESSAGE;
+}
+
+export function showReadOnlyHistory(
   item: SessionCatalogItem,
   read: (beforeSequence?: number) => Promise<unknown>,
 ) {
   const dialog = document.createElement("dialog");
-  dialog.className = "quarantined-history";
+  dialog.className = "read-only-history";
   dialog.setAttribute("aria-label", "Read-only chat history");
   const heading = document.createElement("strong");
   heading.textContent = "Read-only history";
@@ -14,7 +28,7 @@ export function showQuarantinedHistory(
   close.textContent = "Close";
   close.addEventListener("click", () => dialog.close());
   const note = document.createElement("p");
-  note.textContent = `Migration is blocked ${item.quarantineReason}. Start a new chat to continue.`;
+  note.textContent = readOnlyReason(item) ?? "";
   const transcript = document.createElement("section");
   const earlier = document.createElement("button");
   earlier.type = "button";

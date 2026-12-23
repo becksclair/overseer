@@ -9,7 +9,6 @@ final class ControlResume {
     final String sessionId;
     final String provider;
     String voiceCallId;
-    int geminiGeneration;
     int sequence;
     int epoch;
     boolean established;
@@ -48,7 +47,6 @@ final class ControlResume {
         );
         if (voiceCallId != null && "openai".equals(provider)) message.put("callCalendar", 1);
         if (voiceCallId != null) message.put("voiceCallId", voiceCallId);
-        else if ("gemini".equals(provider)) message.put("voiceCallId", JSONObject.NULL);
         return message;
     }
 

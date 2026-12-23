@@ -134,7 +134,7 @@ flowchart LR
     U["User"]
     D["macOS Desktop<br/>(close-to-tray / remote toggle)"]
     A["Android / Wear<br/>(Tailnet)"]
-    V["GPT-Live-1.1 / Gemini Live<br/>(direct media, API key)"]
+    V["GPT-Live<br/>(direct media, API key)"]
 
     subgraph OVR["overseerd (Bun 1.4.5+ compiled binary)"]
         C["Control, Auth, Ledger<br/>(Zod-validated boundaries)"]

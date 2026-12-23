@@ -1745,8 +1745,8 @@ export class Ledger {
   }
 
   // Update only the legacy naming line at call time. Keep the saved voice and contract intact.
-  privateLivePrompt(persona: PersonaSnapshot, source: "raw" | "effective" = "raw"): string {
-    const saved = persona[source].live;
+  privateLivePrompt(persona: PersonaSnapshot): string {
+    const saved = persona.raw.live;
     if (
       (persona.id === "sky" && persona.revision < 16) ||
       (persona.id === "marta" && persona.revision < 8)
@@ -8050,15 +8050,6 @@ export class Ledger {
     request: ClientDeliveryEnqueue,
     binding: OperatorGeneration,
   ): void {
-    if (request.payload.kind === "context_snapshot") {
-      const snapshot = request.payload.snapshot;
-      if (
-        snapshot.voiceSessionId !== request.voiceSessionId ||
-        snapshot.threadGeneration !== binding.threadGeneration ||
-        snapshot.contextEpoch !== binding.contextEpoch
-      )
-        throw new Error("Context snapshot does not match the client delivery fence");
-    }
     if (request.payload.kind === "voice_update_batch") {
       const batch = request.payload.batch;
       if (

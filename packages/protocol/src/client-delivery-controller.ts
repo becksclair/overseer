@@ -5,28 +5,17 @@ import {
   parseClientDeliveryControlServerMessage,
   type ClientDelivery,
   type ClientDeliveryControlClientMessage,
-  type ClientDeliveryReceipt,
   type OwningClientSession,
   type VoiceWorkStatus,
   consumedVoiceProgressUpdates,
   type VoiceUpdate,
 } from "./index.ts";
 
-export type ClientDeliveryContextDecision = "acknowledge" | "defer";
-
-export type ClientDeliveryContextResult = {
-  decision: ClientDeliveryContextDecision;
-  afterAcknowledgement?: () => void | Promise<void>;
-};
-
 export type ClientDeliveryLateOutcomeResult = {
   requestId?: string;
   afterAcknowledgement?: () => void | Promise<void>;
 };
 
-type ContextSnapshotDelivery = ClientDelivery & {
-  payload: Extract<ClientDelivery["payload"], { kind: "context_snapshot" }>;
-};
 type LateOutcomeDelivery = ClientDelivery & {
   payload: Extract<ClientDelivery["payload"], { kind: "late_outcome" }>;
 };
@@ -36,16 +25,9 @@ export type OwningClientDeliveryControllerOptions = {
   send: (message: ClientDeliveryControlClientMessage) => Promise<void>;
   onStatus: (status: VoiceWorkStatus | undefined) => void;
   onProgress?: (update: VoiceUpdate) => void;
-  onContextSnapshot?: (
-    delivery: ContextSnapshotDelivery,
-  ) =>
-    | ClientDeliveryContextDecision
-    | ClientDeliveryContextResult
-    | Promise<ClientDeliveryContextDecision | ClientDeliveryContextResult>;
   onLateOutcome?: (
     delivery: LateOutcomeDelivery,
   ) => ClientDeliveryLateOutcomeResult | Promise<ClientDeliveryLateOutcomeResult>;
-  onReceipt?: (receipt: ClientDeliveryReceipt) => void | Promise<void>;
   onPresentationError?: (error: Error) => void;
   createRequestId?: () => string;
 };
@@ -110,7 +92,6 @@ export function createOwningClientDeliveryController(
     const message = parseClientDeliveryControlServerMessage(input);
     if (message.type === "client.delivery.receipt") {
       assertOwningClientDeliveryFence(identity, message.receipt);
-      await options.onReceipt?.(message.receipt);
       acknowledgedCursor = Math.max(acknowledgedCursor, message.receipt.throughCursor);
       return;
     }
@@ -141,19 +122,7 @@ export function createOwningClientDeliveryController(
         blocked = true;
         break;
       }
-      if (delivery.payload.kind === "context_snapshot") {
-        const contextResult = await options.onContextSnapshot?.(
-          delivery as ContextSnapshotDelivery,
-        );
-        const decision =
-          typeof contextResult === "string" ? contextResult : contextResult?.decision;
-        if (decision === "defer") {
-          blocked = true;
-          break;
-        }
-        if (typeof contextResult === "object" && contextResult.afterAcknowledgement)
-          afterAcknowledgement.push(contextResult.afterAcknowledgement);
-      } else if (delivery.payload.kind === "late_outcome") {
+      if (delivery.payload.kind === "late_outcome") {
         const result = await options.onLateOutcome?.(delivery as LateOutcomeDelivery);
         const requestId =
           result?.requestId ?? delivery.deliveryId.replace(/^late-outcome-recovery:/, "");

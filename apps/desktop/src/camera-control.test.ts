@@ -17,7 +17,6 @@ import {
 const IDENTITY = { sessionId: "session-1", connectionEpoch: 2 };
 const CALL: CameraCall = {
   running: true,
-  provider: "openai",
   identity: IDENTITY,
   standby: false,
   indicator: true,
@@ -181,9 +180,6 @@ describe("camera button", () => {
   test("shows only on a running OpenAI call", async () => {
     const { controller, view } = fixture();
     controller.update({ ...CALL, running: false });
-    await settle();
-    expect(view().visible).toBe(false);
-    controller.update({ ...CALL, provider: "gemini" });
     await settle();
     expect(view().visible).toBe(false);
     controller.update(CALL);

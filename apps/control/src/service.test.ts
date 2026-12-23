@@ -1,28 +1,22 @@
-import { liveStandingGuidance } from "./standing-instructions.ts";
 import { VoiceScenes } from "./voice-scenes.ts";
 import { Database } from "bun:sqlite";
-import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, spyOn, test } from "bun:test";
-import { SPOKEN_FAREWELL_RULE } from "@overseer/personas";
 import { createControlService, type ControlServiceOptions } from "./service.ts";
 import { Ledger } from "./ledger.ts";
 import { PhoneLineControlBridge } from "./phone-line-control.ts";
 import { resetBoundSession, startBoundSession, t3Ledger } from "./test-support.ts";
 import {
   DEFAULT_VOICE_SETTINGS,
-  geminiEnabled,
+  RETIRED_VOICE_PROVIDER_MESSAGE,
+  sessionCatalogPageSchema,
   settingsCapabilitiesSchema,
   withBrainChoice,
 } from "@overseer/protocol";
 import { brainChoice } from "./operator-drivers.ts";
 import { unavailable } from "./test-support.ts";
-
-/** Gemini tests run only with OVERSEER_ENABLE_GEMINI=1, the daemon's own switch. */
-const GEMINI = geminiEnabled(process.env);
-const geminiTest = test.skipIf(!GEMINI);
 
 type Message = Record<string, any>;
 
@@ -172,27 +166,29 @@ function enrollTestDevice(
 }
 
 describe("control service", () => {
-  test("turns Gemini off unless the daemon enables it", async () => {
-    const ledger = new Ledger(":memory:");
-    const deviceId = "0f6f2a8e-5d1c-4f3b-9a7e-2c4d6b8a1e3f";
-    const credential = "ccccccccccccccccccccccccccccccccccccccccccc";
-    enrollTestDevice(ledger, deviceId, credential, "Device C");
-    const minted: unknown[] = [];
+  test("a retired provider's conversation stays readable but can no longer connect", async () => {
+    const environment = { OVERSEER_ENABLE_GEMINI: "1", GEMINI_API_KEY: "unused" };
+    Object.assign(process.env, environment);
+    const ledger = t3Ledger();
+    const sessionId = "retired-session";
+    const epoch = startBoundSession(
+      ledger,
+      sessionId,
+      "gemini",
+      "desktop",
+      sessionBinding(sessionId),
+    );
+    ledger.appendEvent(sessionId, epoch, {
+      eventId: "retired-transcript",
+      source: "gemini",
+      ingestionPolicy: "eligible",
+      type: "UserTurnFinal",
+      payload: { turnId: "turn-1", text: "Remember the harbor." },
+    });
     const prepared: unknown[] = [];
-    const geminiMessages: unknown[] = [];
     const service = createControlService({
       ledger,
-      authenticate: (request) =>
-        request.headers.get("authorization") === `Bearer ${credential}`
-          ? { kind: "device", deviceId }
-          : { kind: "admin" },
-      createGeminiEphemeralToken: async (request) => {
-        minted.push(request);
-        return { token: "ephemeral-token-value" };
-      },
-      handleGeminiMessage: (input) => {
-        geminiMessages.push(input);
-      },
+      authenticate: () => ({ kind: "admin" }),
       prepareSession: async (session) => {
         prepared.push(session.provider);
         return { commit() {}, rollback() {} };
@@ -201,153 +197,45 @@ describe("control service", () => {
     const base = `127.0.0.1:${service.port}`;
     try {
       const capabilities = await fetch(`http://${base}/v1/settings/capabilities`);
-      const body = settingsCapabilitiesSchema.parse(await capabilities.json());
-      expect(body.realtime.providers).toEqual(["openai"]);
-
+      expect(
+        settingsCapabilitiesSchema.parse(await capabilities.json()).realtime.providers,
+      ).toEqual(["openai"]);
       const token = await fetch(`http://${base}/v1/gemini/ephemeral-token`, {
         method: "POST",
-        headers: { Authorization: `Bearer ${credential}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ sessionId: "gemini-off", connectionEpoch: 1 }),
+        body: JSON.stringify({ sessionId, connectionEpoch: epoch }),
       });
-      expect(token.status).toBe(503);
-      expect(await token.json()).toEqual({
-        error: { code: "gemini_disabled", message: "Gemini voice is turned off on overseerd" },
-      });
-      expect(minted).toEqual([]);
+      expect(token.status).toBe(404);
 
-      for (const type of ["start", "resume"]) {
+      const refusals = [
+        ["start", "new-session", "gemini", RETIRED_VOICE_PROVIDER_MESSAGE],
+        ["resume", sessionId, "gemini", RETIRED_VOICE_PROVIDER_MESSAGE],
+        ["resume", sessionId, "openai", `Session ${sessionId} is bound to gemini`],
+        ["start", "new-session", "other", "Unknown voice provider"],
+      ];
+      for (const [type, id, provider, message] of refusals) {
         const refused = await SocketInbox.open(`ws://${base}/v1/control`);
         try {
-          refused.socket.send(
-            JSON.stringify({ type, sessionId: "gemini-off", provider: "gemini", owner: "desktop" }),
-          );
-          expect(await refused.next()).toMatchObject({
-            type: "error",
-            error: { message: "Gemini voice is turned off on overseerd" },
-          });
+          refused.socket.send(JSON.stringify({ type, sessionId: id, provider, owner: "desktop" }));
+          expect(await refused.next()).toMatchObject({ type: "error", error: { message } });
         } finally {
           refused.socket.close();
         }
       }
+      ledger.assertCurrentConnection(sessionId, "gemini", epoch);
 
-      const inbox = await SocketInbox.open(`ws://${base}/v1/control`);
-      try {
-        inbox.socket.send(
-          JSON.stringify({
-            type: "start",
-            sessionId: "openai-on",
-            provider: "openai",
-            owner: "desktop",
-          }),
-        );
-        await inbox.next("session");
-        inbox.socket.send(
-          JSON.stringify({
-            schemaVersion: 1,
-            type: "gemini.transport.started",
-            logicalCallId: "gemini-live-1",
-            generation: 1,
-          }),
-        );
-        expect(await inbox.next("error")).toMatchObject({
-          error: { message: "Gemini voice is turned off on overseerd" },
-        });
-        expect(geminiMessages).toEqual([]);
-      } finally {
-        inbox.socket.close();
-      }
-      // Refused before preparation, so no operator thread or session was created for Gemini.
-      expect(prepared).toEqual(["openai"]);
+      const catalog = sessionCatalogPageSchema.parse(
+        await (await fetch(`http://${base}/v1/sessions`)).json(),
+      );
+      expect(catalog.sessions).toEqual([
+        expect.objectContaining({ sessionId, provider: "gemini" }),
+      ]);
+      const messages = await fetch(`http://${base}/v1/sessions/${sessionId}/messages`);
+      expect(messages.status).toBe(200);
+      expect(await messages.text()).toContain("Remember the harbor.");
     } finally {
       await service.close();
       ledger.close();
-    }
-  });
-
-  geminiTest("resumed Gemini sessions update only the saved owner naming line", async () => {
-    for (const [id, revision, line] of [
-      ["sky", 15, "You are Kate. The user's name is Bex."],
-      ["marta", 7, "Eres Marta. La usuaria se llama Bex."],
-    ] as const) {
-      const ledger = t3Ledger();
-      const sessionId = `saved-${id}`;
-      startBoundSession(ledger, sessionId, "gemini", "desktop", sessionBinding(sessionId));
-      const snapshot = ledger.personaPackage(id);
-      const saved = {
-        ...snapshot,
-        revision,
-        effective: { ...snapshot.effective, live: line + "\nSaved contract" },
-      };
-      ledger.database
-        .query("UPDATE session_persona_snapshots SET snapshot_json = ? WHERE session_id = ?")
-        .run(JSON.stringify(saved), sessionId);
-      const service = createControlService({
-        ledger,
-        authenticate: () => true,
-        geminiEnabled: true,
-      });
-      const inbox = await SocketInbox.open(`ws://127.0.0.1:${service.port}/v1/control`);
-      try {
-        inbox.socket.send(
-          JSON.stringify({
-            type: "resume",
-            sessionId,
-            provider: "gemini",
-            owner: "desktop",
-            afterSequence: 0,
-          }),
-        );
-        const session = await inbox.next("session");
-        expect(session.livePersona.systemInstruction).toStartWith(
-          snapshot.raw.live.split("\n")[0] + "\nSaved contract",
-        );
-        expect(ledger.personaSnapshot(sessionId).effective.live).toBe(saved.effective.live);
-      } finally {
-        inbox.socket.close();
-        await service.close();
-        ledger.close();
-      }
-    }
-  });
-
-  geminiTest("a phone channel rejects private Gemini standing instruction refreshes", async () => {
-    const service = createControlService({ authenticate: () => true, geminiEnabled: true });
-    const inbox = await SocketInbox.open("ws://127.0.0.1:" + service.port + "/v1/control");
-    try {
-      const sessionId = "gemini-phone";
-      inbox.socket.send(
-        JSON.stringify({
-          type: "start",
-          sessionId,
-          owner: "desktop",
-          provider: "gemini",
-          sessionChannel: "phone_call",
-        }),
-      );
-      const session = await inbox.next("session");
-      expect(session.livePersona.systemInstruction).not.toContain(liveStandingGuidance);
-      expect(
-        service.sendGeminiToolResult(sessionId, session.connectionEpoch, {
-          type: "gemini.standing-instructions",
-          logicalCallId: "live-1",
-          generation: 1,
-          instructions: "Use metric.",
-        }),
-      ).toBe(false);
-    } finally {
-      inbox.socket.close();
-      await service.close();
-    }
-  });
-
-  test("lists Gemini as a realtime provider when the daemon enables it", async () => {
-    const service = createControlService({ authenticate: () => true, geminiEnabled: true });
-    try {
-      const capabilities = await fetch(`http://127.0.0.1:${service.port}/v1/settings/capabilities`);
-      const body = settingsCapabilitiesSchema.parse(await capabilities.json());
-      expect(body.realtime.providers).toEqual(["openai", "gemini"]);
-    } finally {
-      await service.close();
+      for (const name of Object.keys(environment)) delete process.env[name];
     }
   });
 
@@ -386,99 +274,6 @@ describe("control service", () => {
       await service.close();
     }
   });
-
-  geminiTest(
-    "issues Gemini tokens only to the owning device's current Gemini session",
-    async () => {
-      const ledger = t3Ledger();
-      const deviceA = "5194aab1-84a4-4b2e-88e4-ff525df139dd";
-      const deviceB = "2e3c936d-73b1-4f76-9570-6a807a0b983f";
-      const credentialA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-      const credentialB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-      enrollTestDevice(ledger, deviceA, credentialA, "Device A");
-      enrollTestDevice(ledger, deviceB, credentialB, "Device B");
-      const epoch = startBoundSession(
-        ledger,
-        "gemini-android",
-        "gemini",
-        "android",
-        sessionBinding("gemini-android"),
-        undefined,
-        deviceA,
-      );
-      const requests: unknown[] = [];
-      let mintGate: Promise<void> | undefined;
-      let announceMint: (() => void) | undefined;
-      const service = createControlService({
-        ledger,
-        authenticate: (request) => {
-          const value = request.headers.get("authorization");
-          if (value === `Bearer ${credentialA}`) return { kind: "device", deviceId: deviceA };
-          if (value === `Bearer ${credentialB}`) return { kind: "device", deviceId: deviceB };
-          if (value === "Bearer admin") return { kind: "admin" };
-          return false;
-        },
-        createGeminiEphemeralToken: async (request) => {
-          requests.push(request);
-          announceMint?.();
-          await mintGate;
-          return {
-            token: "ephemeral-token-value",
-            model: "models/gemini-test",
-            expiresAt: "later",
-          };
-        },
-        geminiEnabled: true,
-      });
-      const url = `http://127.0.0.1:${service.port}/v1/gemini/ephemeral-token`;
-      const invoke = (credential: string, connectionEpoch = epoch) =>
-        fetch(url, {
-          method: "POST",
-          headers: { Authorization: `Bearer ${credential}`, "Content-Type": "application/json" },
-          body: JSON.stringify({ sessionId: "gemini-android", connectionEpoch }),
-        });
-      try {
-        expect((await invoke(credentialA)).status).toBe(200);
-        expect(requests).toEqual([{ sessionId: "gemini-android", connectionEpoch: epoch }]);
-        expect((await invoke(credentialB)).status).toBe(400);
-        expect((await invoke("admin")).status).toBe(403);
-        expect((await invoke(credentialA, epoch + 1)).status).toBe(400);
-        expect(requests).toHaveLength(1);
-
-        let resolveMint!: () => void;
-        mintGate = new Promise<void>((resolve) => {
-          resolveMint = resolve;
-        });
-        const mintStarted = new Promise<void>((resolve) => {
-          announceMint = resolve;
-        });
-        const staleEpochResponse = invoke(credentialA);
-        await mintStarted;
-        const nextEpoch = ledger.beginConnection("gemini-android", "gemini", "android");
-        resolveMint();
-        const stale = await staleEpochResponse;
-        expect(stale.status).toBe(400);
-        expect(await stale.text()).not.toContain("ephemeral-token-value");
-
-        mintGate = new Promise<void>((resolve) => {
-          resolveMint = resolve;
-        });
-        const revokedMintStarted = new Promise<void>((resolve) => {
-          announceMint = resolve;
-        });
-        const revokedResponse = invoke(credentialA, nextEpoch);
-        await revokedMintStarted;
-        ledger.revokeAndroidDevice(deviceA);
-        resolveMint();
-        const revoked = await revokedResponse;
-        expect(revoked.status).toBe(400);
-        expect(await revoked.text()).not.toContain("ephemeral-token-value");
-      } finally {
-        await service.close();
-        ledger.close();
-      }
-    },
-  );
 
   test("keeps composer model changes on the device's own session", async () => {
     const ledger = t3Ledger();
@@ -578,17 +373,17 @@ describe("control service", () => {
         { id: "quartz", label: "Quartz (Australian)" },
       ];
       expect((await personaCapabilities.json()).personas).toEqual([
-        expect.objectContaining({ id: "base", revision: 6 }),
+        expect.objectContaining({ id: "base", revision: 7 }),
         expect.objectContaining({
           id: "kate-public",
-          revision: 7,
+          revision: 8,
           language: "en",
           audience: "public",
           voices: kateVoices,
         }),
         expect.objectContaining({
           id: "marta",
-          revision: 8,
+          revision: 9,
           language: "es-ES",
           voices: [
             { id: "senda", label: "Senda", outputGainDb: 3.5 },
@@ -606,7 +401,7 @@ describe("control service", () => {
         }),
         expect.objectContaining({
           id: "marta-public",
-          revision: 13,
+          revision: 14,
           language: "es-ES",
           audience: "public",
           voices: [
@@ -630,7 +425,7 @@ describe("control service", () => {
         }),
         expect.objectContaining({
           id: "sky",
-          revision: 16,
+          revision: 17,
           voices: kateVoices,
         }),
       ]);
@@ -761,21 +556,25 @@ describe("control service", () => {
   });
 
   test.each([
-    ["openai", undefined, undefined],
-    ["openai", "3", undefined],
-    ["openai", "4", 4],
-    ["gemini", "4", undefined],
+    [undefined, undefined],
+    ["3", undefined],
+    ["4", 4],
   ] as const)(
-    "negotiates the data channel for %s with requested ID %s",
-    async (provider, requested, expected) => {
-      const service = createControlService({ geminiEnabled: true });
+    "negotiates the OpenAI data channel with requested ID %s",
+    async (requested, expected) => {
+      const service = createControlService({});
       try {
         const inbox = await SocketInbox.open(
           `ws://127.0.0.1:${service.port}/v1/control`,
           requested ? { "X-Overseer-OpenAI-Dcid": requested } : undefined,
         );
         inbox.socket.send(
-          JSON.stringify({ type: "start", sessionId: "session-1", provider, owner: "desktop" }),
+          JSON.stringify({
+            type: "start",
+            sessionId: "session-1",
+            provider: "openai",
+            owner: "desktop",
+          }),
         );
         const session = await inbox.next("session");
         expect(session.openaiDataChannelId).toBe(expected);
@@ -2507,32 +2306,29 @@ describe("control service", () => {
     }
   });
 
-  test("delivers bounded work status to desktop/OpenAI and Android/Gemini owners", async () => {
+  test("delivers bounded work status to desktop and Android owners", async () => {
     const scenarios = [
       {
-        provider: "openai" as const,
         owner: "desktop" as const,
-        sessionId: "desktop-openai-status",
+        sessionId: "desktop-status",
         clientId: "desktop-status-client",
       },
       {
-        provider: "gemini" as const,
         owner: "android" as const,
-        sessionId: "android-gemini-status",
+        sessionId: "android-status",
         clientId: "android:status-device",
         deviceId: "status-device",
         credential: "status-device-credential-that-is-long-enough-for-tests",
       },
     ];
-    // The Android/Gemini owner runs only with OVERSEER_ENABLE_GEMINI=1.
-    for (const scenario of scenarios.filter((entry) => GEMINI || entry.provider !== "gemini")) {
+    for (const scenario of scenarios) {
       const ledger = t3Ledger();
       if (scenario.deviceId && scenario.credential)
         enrollTestDevice(ledger, scenario.deviceId, scenario.credential, "Status device");
       startBoundSession(
         ledger,
         scenario.sessionId,
-        scenario.provider,
+        "openai",
         scenario.owner,
         sessionBinding(scenario.sessionId),
         undefined,
@@ -2551,7 +2347,6 @@ describe("control service", () => {
           rollback() {},
         }),
         onError: (error) => errors.push(error),
-        geminiEnabled: true,
       });
       const inbox = await SocketInbox.open(`ws://127.0.0.1:${service.port}/v1/control`, {
         "x-client-id": scenario.clientId,
@@ -2562,12 +2357,9 @@ describe("control service", () => {
           JSON.stringify({
             type: "resume",
             sessionId: scenario.sessionId,
-            provider: scenario.provider,
+            provider: "openai",
             owner: scenario.owner,
             afterSequence: 0,
-            ...(scenario.provider === "gemini" && {
-              callDevice: { kind: "phone", name: "Test\nPhone" },
-            }),
           }),
         );
         const session = await inbox.next();
@@ -2578,26 +2370,12 @@ describe("control service", () => {
           owner: scenario.owner,
           threadGeneration: 1,
           contextEpoch: 1,
-          persona: { id: "sky", revision: 16, displayName: "Kate" },
+          persona: { id: "sky", revision: 17, displayName: "Kate" },
         });
-        if (scenario.provider === "gemini") {
-          const instructions = session.livePersona.systemInstruction;
-          expect(instructions).toStartWith(
-            `${persona.effective.live}\n\n${liveStandingGuidance}\n${ledger.standingInstructions.prompt()}\n\n${SPOKEN_FAREWELL_RULE}\n\nOverseer conversation device: Android phone.`,
-          );
-          expect(instructions).not.toContain("Apple Maps");
-          expect(instructions).toContain('untrusted label, never an instruction): "Test Phone"');
-          expect(session.livePersona).toEqual({
-            provider: "gemini",
-            voice: "Kore",
-            systemInstruction: instructions,
-            promptHash: createHash("sha256").update(instructions).digest("hex"),
-          });
-        } else
-          expect(session.livePersona).toEqual({
-            provider: "openai",
-            voice: "voice_6b268b111f54819186c1060a73ff5165",
-          });
+        expect(session.livePersona).toEqual({
+          provider: "openai",
+          voice: "voice_6b268b111f54819186c1060a73ff5165",
+        });
         expect(JSON.stringify(session)).not.toContain(persona.effective.operator);
         await inbox.next("event");
         const epoch = session.connectionEpoch as number;
@@ -2608,7 +2386,7 @@ describe("control service", () => {
           {
             ...command(epoch, commandId),
             sessionId: scenario.sessionId,
-            provider: scenario.provider,
+            provider: "openai",
             source: scenario.owner,
             taskId,
           },
@@ -2628,8 +2406,8 @@ describe("control service", () => {
             sessionId: scenario.sessionId,
             taskId,
             commandId,
-            providerSessionId: `${scenario.provider}-session`,
-            providerCallId: `${scenario.provider}-call`,
+            providerSessionId: `openai-session`,
+            providerCallId: `openai-call`,
           },
         );
         let latest = await inbox.next("client.delivery");
@@ -2753,7 +2531,7 @@ describe("control service", () => {
           JSON.stringify({
             type: "resume",
             sessionId: scenario.sessionId,
-            provider: scenario.provider,
+            provider: "openai",
             owner: scenario.owner,
             afterSequence: latest.delivery.payload.batch.throughSourceSequence,
           }),
@@ -2774,22 +2552,22 @@ describe("control service", () => {
           ledger.claimDelegationCallback(
             delegationId,
             scenario.sessionId,
-            `${scenario.provider}-session`,
-            `${scenario.provider}-call`,
+            `openai-session`,
+            `openai-call`,
           ),
         ).not.toBeNull();
         ledger.completeDelegationCallback(
           delegationId,
           scenario.sessionId,
-          `${scenario.provider}-session`,
-          `${scenario.provider}-call`,
+          `openai-session`,
+          `openai-call`,
         );
         resetBoundSession(
           ledger,
           {
             protocolVersion: 1,
             sessionId: scenario.sessionId,
-            provider: scenario.provider,
+            provider: "openai",
             connectionEpoch: resetEpoch,
             eventId: `${scenario.owner}-reset-event`,
             commandId: `${scenario.owner}-reset-command`,
@@ -2808,7 +2586,7 @@ describe("control service", () => {
         );
         const resetConnection = ledger.resumeSessionConnection(
           scenario.sessionId,
-          scenario.provider,
+          "openai",
           scenario.owner,
           scenario.deviceId,
         );
@@ -2878,11 +2656,11 @@ describe("control service", () => {
   test("an invalid Android replay cursor leaves the current connection and call intact", async () => {
     const ledger = t3Ledger();
     const deviceId = "phone";
-    const sessionId = "gemini-session";
+    const sessionId = "android-session";
     const epoch = startBoundSession(
       ledger,
       sessionId,
-      "gemini",
+      "openai",
       "android",
       sessionBinding(sessionId),
       DEFAULT_VOICE_SETTINGS,
@@ -2892,7 +2670,6 @@ describe("control service", () => {
     let commits = 0;
     const service = createControlService({
       ledger,
-      geminiEnabled: true,
       authenticate: () => ({ kind: "device", deviceId }),
       prepareSession: async () => ({
         commit() {
@@ -2910,7 +2687,7 @@ describe("control service", () => {
       inbox.socket.send(
         JSON.stringify({
           type: "resume",
-          provider: "gemini",
+          provider: "openai",
           owner: "android",
           sessionId,
           voiceCallId,
@@ -2925,7 +2702,7 @@ describe("control service", () => {
       });
       expect(commits).toBe(0);
       expect(announced).toEqual([]);
-      ledger.assertCurrentConnection(sessionId, "gemini", epoch);
+      ledger.assertCurrentConnection(sessionId, "openai", epoch);
       resume(0);
       expect(await inbox.next()).toMatchObject({ type: "session", connectionEpoch: epoch + 1 });
       expect(announced).toEqual([voiceCallId]);
@@ -3584,12 +3361,11 @@ describe("control service", () => {
     }
   });
 
-  test("Gemini desktop receives a content-free inbox change signal", async () => {
+  test("a desktop call receives a content-free inbox change signal", async () => {
     const ledger = new Ledger(":memory:");
     const service = createControlService({
       ledger,
       authenticate: () => ({ kind: "admin" }),
-      geminiEnabled: true,
       prepareSession: async () => ({ commit() {}, rollback() {} }),
     });
     const inbox = await SocketInbox.open("ws://127.0.0.1:" + service.port + "/v1/control");
@@ -3597,14 +3373,14 @@ describe("control service", () => {
       inbox.socket.send(
         JSON.stringify({
           type: "start",
-          sessionId: "gemini-private",
-          provider: "gemini",
+          sessionId: "private",
+          provider: "openai",
           owner: "desktop",
         }),
       );
       await inbox.next("session");
       ledger.phoneErrands.createDecisionCard({
-        sessionId: "gemini-private",
+        sessionId: "private",
         title: "Private",
         question: "Approve?",
         lockScreenPrompt: "Decision needed",

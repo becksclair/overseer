@@ -70,14 +70,12 @@ test("copied ledgers do not share writes, and a reopened one keeps its own", () 
 
 test("tests see no ambient credentials or settings, only what controls the run", async () => {
   const controls = {
-    OVERSEER_ENABLE_GEMINI: "1",
     OVERSEER_NODE_REPL_BIN: "/node_repl",
     OVERSEER_PRINT_TIMELINE: "1",
     OVERSEER_TEST_HELPER: "/overseerd",
   };
   const hidden = {
     OPENAI_API_KEY: "x",
-    GEMINI_API_KEY: "x",
     OVERSEER_DATABASE: "/x",
     OVERSEER_PORT: "1",
   };
@@ -95,7 +93,7 @@ test("tests see no ambient credentials or settings, only what controls the run",
   const seen = JSON.parse(await new Response(child.stdout).text()) as Record<string, string>;
   expect(
     Object.fromEntries(
-      Object.entries(seen).filter(([name]) => /^(?:OPENAI|GEMINI|OVERSEER)_/u.test(name)),
+      Object.entries(seen).filter(([name]) => /^(?:OPENAI|OVERSEER)_/u.test(name)),
     ),
   ).toEqual(controls);
 });

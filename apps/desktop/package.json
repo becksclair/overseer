@@ -15,7 +15,6 @@
     "@mediapipe/tasks-vision": "1.3.0",
     "@overseer/camera-vision": "workspace:*",
     "@overseer/protocol": "workspace:*",
-    "@overseer/provider-gemini": "workspace:*",
     "@overseer/provider-openai": "workspace:*",
     "@overseer/ui": "workspace:*",
     "electron-wayland-clickthrough": "workspace:*",

@@ -13,8 +13,6 @@ export class AndroidThreadConnection {
   #pending?: {
     resolve(session: OwningClientSession): void;
     reject(error: Error): void;
-    replayed: boolean;
-    contextReady: boolean;
   };
 
   get opening() {
@@ -36,7 +34,6 @@ export class AndroidThreadConnection {
   async connect(
     request: Bootstrap,
     connectNative: (request: Bootstrap) => Promise<unknown>,
-    requireGeminiContext = false,
   ): Promise<OwningClientSession> {
     this.disconnect();
     if (request.sessionId !== this.target?.sessionId) this.#epoch = 0;
@@ -46,8 +43,6 @@ export class AndroidThreadConnection {
       this.#pending = {
         resolve,
         reject,
-        replayed: false,
-        contextReady: !requireGeminiContext || request.provider !== "gemini",
       };
     });
     const pending = this.#pending!;
@@ -88,23 +83,11 @@ export class AndroidThreadConnection {
       event.type === "SessionReady" &&
       event.connectionEpoch === this.identity.connectionEpoch
     ) {
-      this.#pending.replayed = true;
-      this.#finish();
+      this.ready = true;
+      this.#pending.resolve(this.identity);
+      this.#pending = undefined;
     }
     return true;
-  }
-
-  acceptGeminiContext(session: OwningClientSession) {
-    if (!this.#pending || session !== this.identity) return;
-    this.#pending.contextReady = true;
-    this.#finish();
-  }
-
-  #finish() {
-    if (!this.#pending?.replayed || !this.#pending.contextReady || !this.identity) return;
-    this.ready = true;
-    this.#pending.resolve(this.identity);
-    this.#pending = undefined;
   }
 
   disconnect(message = "Control connection was replaced") {

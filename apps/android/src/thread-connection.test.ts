@@ -1,12 +1,12 @@
 import { expect, test } from "bun:test";
-import type { EventEnvelope, OwningClientSession, Provider } from "@overseer/protocol";
+import type { EventEnvelope, OwningClientSession, VoiceProvider } from "@overseer/protocol";
 import { AndroidThreadConnection } from "./thread-connection.ts";
 import { AndroidVoiceLifecycle } from "./voice-lifecycle.ts";
 
 function owner(
   sessionId: string,
   connectionEpoch: number,
-  provider: Provider = "openai",
+  provider: VoiceProvider = "openai",
 ): OwningClientSession {
   return {
     type: "session",
@@ -18,10 +18,7 @@ function owner(
     threadGeneration: 1,
     contextEpoch: 1,
     persona: { id: "sky", displayName: "Sky", revision: 1 },
-    livePersona:
-      provider === "openai"
-        ? { provider, voice: "alloy" }
-        : { provider, voice: "Kore", systemInstruction: "Test", promptHash: "a".repeat(64) },
+    livePersona: { provider, voice: "alloy" },
   };
 }
 function readyEvent(session: OwningClientSession, sequence: number): EventEnvelope {
@@ -81,23 +78,6 @@ test("a silent thread waits for replay and resumes without projecting the same i
   thread.acceptEvent(readyEvent(next, 3), false);
   await expect(resumed).resolves.toEqual(next);
   expect(thread.sequence).toBe(3);
-});
-
-test("only a fresh Gemini voice epoch waits for its matching context", async () => {
-  const thread = new AndroidThreadConnection();
-  const text = owner("two", 1, "gemini");
-  const voice = owner("two", 2, "gemini");
-  const silent = thread.connect({ ...text, mode: "start", afterSequence: 0 }, noop);
-  thread.acceptSession(text);
-  thread.acceptEvent(readyEvent(text, 1), false);
-  await expect(silent).resolves.toEqual(text);
-  const media = thread.connect({ ...voice, mode: "resume", afterSequence: 1 }, noop, true);
-  thread.acceptSession(voice);
-  thread.acceptEvent(readyEvent(voice, 2), false);
-  thread.acceptGeminiContext(text);
-  expect(thread.ready).toBeFalse();
-  thread.acceptGeminiContext(voice);
-  await expect(media).resolves.toEqual(voice);
 });
 
 test("switching threads rejects a pending handshake and ignores its late events", async () => {

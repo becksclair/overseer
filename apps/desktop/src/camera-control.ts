@@ -38,7 +38,6 @@ export interface CameraIdentity {
 /** The call as the page sees it. */
 export interface CameraCall {
   running: boolean;
-  provider: "openai" | "gemini";
   /** Absent until the control connection has said which session this is. */
   identity: CameraIdentity | undefined;
   standby: boolean;
@@ -136,7 +135,6 @@ export function cameraFrameFromCandidate(candidate: FrameCandidate): CameraFrame
 export function createCameraController(ports: CameraPorts, onView: (view: CameraView) => void) {
   let call: CameraCall = {
     running: false,
-    provider: "openai",
     identity: undefined,
     standby: false,
     indicator: false,
@@ -149,7 +147,7 @@ export function createCameraController(ports: CameraPorts, onView: (view: Camera
   let announcement = "";
 
   const ready = () => call.identity !== undefined && !call.standby && call.indicator;
-  const eligible = () => call.running && call.provider === "openai";
+  const eligible = () => call.running;
 
   const view = (): CameraView => {
     const visible = eligible() && availability === true;
@@ -316,7 +314,7 @@ export function createCameraController(ports: CameraPorts, onView: (view: Camera
         availability = undefined;
       }
       if (current) {
-        if (!next.running || next.provider !== "openai") void stop("call-ended");
+        if (!next.running) void stop("call-ended");
         else if (next.standby) void stop("standby");
         else if (!sameIdentity(current.identity, next.identity)) void stop("connection-changed");
       }

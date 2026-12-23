@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import {
+  RETIRED_VOICE_PROVIDERS,
+  isVoiceProvider,
+  providerSchema,
   applyVoiceWorkStatusDelivery,
   androidDeviceListResponseSchema,
   androidEnrollmentQrResponseSchema,
@@ -11,15 +14,12 @@ import {
   LEGACY_OPENAI_REALTIME_MODELS,
   OPENAI_SPEECH_EAGERNESS,
   SETTINGS_CAPABILITIES_BASE,
-  geminiEnabled,
   operatorReasoningChoice,
   contextSnapshotRequestSchema,
   contextSnapshotSchema,
   defaultSettingsRecordSchema,
   parseCommandEnvelope,
   parseEventEnvelope,
-  parseGeminiControlClientMessage,
-  parseGeminiControlServerMessage,
   selectableVoiceSettingsSchema,
   settingsCapabilitiesSchema,
   sessionCatalogPageSchema,
@@ -426,80 +426,24 @@ describe("session catalog contract", () => {
   });
 });
 
-test("turns Gemini on only for OVERSEER_ENABLE_GEMINI=1", () => {
-  expect(geminiEnabled({})).toBe(false);
-  expect(geminiEnabled({ OVERSEER_ENABLE_GEMINI: "0" })).toBe(false);
-  expect(geminiEnabled({ OVERSEER_ENABLE_GEMINI: "true" })).toBe(false);
-  expect(geminiEnabled({ OVERSEER_ENABLE_GEMINI: "1" })).toBe(true);
-});
-
-describe.skipIf(!geminiEnabled(process.env))("Gemini normalized control contract", () => {
-  test("accepts bounded lifecycle/tool messages and rejects provider payload leakage", () => {
-    expect(
-      parseGeminiControlClientMessage({
-        schemaVersion: 1,
-        type: "gemini.tool.call",
-        logicalCallId: "live-1",
-        generation: 2,
-        providerCallId: "call-1",
-        name: "delegate_to_operator",
-        arguments: { instruction: "Inspect the repository" },
-      }),
-    ).toMatchObject({ name: "delegate_to_operator", generation: 2 });
-    expect(() =>
-      parseGeminiControlClientMessage({
-        schemaVersion: 1,
-        type: "gemini.transport.started",
-        logicalCallId: "live-1",
-        generation: 1,
-        rawFrame: { setupComplete: {} },
-      }),
-    ).toThrow();
-    expect(
-      parseGeminiControlServerMessage({
-        schemaVersion: 1,
-        type: "gemini.tool.result",
-        logicalCallId: "live-1",
-        generation: 1,
-        providerCallId: "call-1",
-        name: "delegate_to_operator",
-        result: { status: "completed", summary: "Done" },
-      }),
-    ).toMatchObject({ result: { status: "completed" } });
-    expect(() =>
-      parseGeminiControlServerMessage({
-        schemaVersion: 1,
-        type: "gemini.tool.result",
-        logicalCallId: "live-1",
-        generation: 1,
-        providerCallId: "call-1",
-        name: "cancel_operator_task",
-        result: { status: "completed", summary: "wrong contract" },
-      }),
-    ).toThrow();
-    expect(
-      parseGeminiControlClientMessage({
-        schemaVersion: 1,
-        type: "gemini.tool.call",
-        logicalCallId: "live-1",
-        generation: 1,
-        providerCallId: "call-end",
-        name: "end_voice_call",
-        arguments: { reason: "User asked to hang up" },
-      }),
-    ).toMatchObject({ name: "end_voice_call", arguments: { reason: "User asked to hang up" } });
-    expect(
-      parseGeminiControlServerMessage({
-        schemaVersion: 1,
-        type: "gemini.tool.result",
-        logicalCallId: "live-1",
-        generation: 1,
-        providerCallId: "call-end",
-        name: "end_voice_call",
-        result: { status: "ending" },
-      }),
-    ).toMatchObject({ name: "end_voice_call", result: { status: "ending" } });
-  });
+test("a retired provider stays readable in history but cannot run a call", () => {
+  const call = {
+    type: "session",
+    sessionId: "session-1",
+    connectionEpoch: 1,
+    recipientId: "desktop",
+    owner: "desktop",
+    threadGeneration: 1,
+    contextEpoch: 1,
+    persona: { id: "sky", revision: 1, displayName: "Kate" },
+    livePersona: { provider: "openai", voice: "marin" },
+  };
+  expect(owningClientSessionSchema.parse({ ...call, provider: "openai" }).provider).toBe("openai");
+  for (const provider of RETIRED_VOICE_PROVIDERS) {
+    expect(providerSchema.parse(provider)).toBe(provider);
+    expect(isVoiceProvider(provider)).toBe(false);
+    expect(owningClientSessionSchema.safeParse({ ...call, provider }).success).toBe(false);
+  }
 });
 
 function transcriptTailMetrics(includedItems: number, includedUtf8Bytes: number) {

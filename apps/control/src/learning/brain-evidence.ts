@@ -5,7 +5,7 @@ import {
   type OperatorToolBinding,
 } from "@overseer/operator-contract";
 import { PERSONA_VOICE_PATTERNS } from "@overseer/personas";
-import { providerSchema } from "@overseer/protocol";
+import { voiceProviderSchema } from "@overseer/protocol";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { brainThreadId } from "../brain-transcript-store.ts";
@@ -42,7 +42,7 @@ const confirmedReads = {
     kind: z.literal("untrusted"),
     source: z.literal("session-voice"),
     data: z
-      .strictObject({ provider: providerSchema, voice: z.string() })
+      .strictObject({ provider: voiceProviderSchema, voice: z.string() })
       .refine((value) => PERSONA_VOICE_PATTERNS[value.provider].test(value.voice)),
   }),
 } satisfies Record<ReadTool, z.ZodType>;

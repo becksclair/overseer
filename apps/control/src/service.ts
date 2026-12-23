@@ -1,6 +1,6 @@
 import { deviceCalendar, type DeviceCalendar } from "./device-calendar.ts";
 import { chosenBrain, standingInstructionChangeSchema } from "@overseer/protocol";
-import { liveStandingGuidance, bindStandingTools, standingTools } from "./standing-instructions.ts";
+import { bindStandingTools, standingTools } from "./standing-instructions.ts";
 import { PUBLIC_WEB_TOOL_NAMES } from "./public-web-verify.ts";
 import { isCoordinates } from "./phone-places.ts";
 import { voicePlaces, resolveArea, voicePlaceChoices } from "./voice-places.ts";
@@ -11,7 +11,7 @@ import {
   type VoiceScenes,
 } from "./voice-scenes.ts";
 import { z } from "zod";
-import { personaContracts, personaLanguage, resolvePersonaVoice } from "@overseer/personas";
+import { personaLanguage, resolvePersonaVoice } from "@overseer/personas";
 import {
   apparitionRequestSchema,
   apparitionStateSchema,
@@ -42,7 +42,6 @@ import { controlPrompts } from "./prompts/index.ts";
 import { formatSpokenLocalDateTime } from "./spoken-clock.ts";
 import type { DesktopAccess, DesktopOwner } from "./desktop-access.ts";
 import { note, protectText } from "./diagnostic-note.ts";
-import { createHash } from "node:crypto";
 import { latestSessionOwner } from "./ledger-projections.ts";
 import { Ledger, SessionAuthorizationError, type EventDraft } from "./ledger.ts";
 import type { CameraSettingsRecord } from "./camera-settings.ts";
@@ -88,12 +87,10 @@ import type {
   CommandEnvelope,
   ClientDeliveryEnqueue,
   EventEnvelope,
-  GeminiControlClientMessage,
-  GeminiControlServerMessage,
-  GeminiStandingInstructions,
   Provider,
   SessionOwner,
   TrustTier,
+  VoiceProvider,
 } from "@overseer/protocol";
 import type { ServerWebSocket } from "bun";
 import { SQLiteError } from "bun:sqlite";
@@ -229,6 +226,9 @@ import {
   androidEnrollmentQrResponseSchema,
   androidEnrollmentTicketRequestSchema,
   androidDeviceListResponseSchema,
+  isVoiceProvider,
+  providerSchema,
+  RETIRED_VOICE_PROVIDER_MESSAGE,
   SESSION_CATALOG_DEFAULT_LIMIT,
   SESSION_CATALOG_MAX_LIMIT,
   SESSION_CHAT_MESSAGES_DEFAULT_LIMIT,
@@ -240,7 +240,6 @@ import {
   parseCommandEnvelope,
   parseClientDeliveryControlClientMessage,
   parseClientDeliveryControlServerMessage,
-  parseGeminiControlClientMessage,
   sessionDeletionStatusSchema,
   OPENAI_WEBRTC_DATA_CHANNEL_ID,
   OPERATOR_RUNTIME_MODES,
@@ -393,7 +392,7 @@ export type AuthPredicate = (
 export type SessionBootstrap = {
   mode: "start" | "resume";
   sessionId: string;
-  provider: Provider;
+  provider: VoiceProvider;
   owner: SessionOwner;
   afterSequence: number;
   nativeCall?: { deviceId: string; callId: string };
@@ -440,10 +439,6 @@ export type OpenAiCallEndRequest = {
   sessionId: string;
   connectionEpoch: number;
   reason?: "media-recovery";
-};
-export type GeminiEphemeralTokenRequest = {
-  sessionId: string;
-  connectionEpoch: number;
 };
 export type OwningClientDeliveryRequest = Omit<ClientDeliveryEnqueue, "recipientId" | "owner">;
 class SnapshotBindingRefused extends Error {}
@@ -673,7 +668,7 @@ export type ControlServiceOptions = {
   phoneCallBinding?: (sessionId: string) => OperatorToolBinding | undefined;
   /** Receives structured phone-call control events for logging/telemetry. */
   onPhoneCallToolEvent?: (event: PhoneCallToolEvent) => void;
-  /** Whether a standard Overseer voice call (OpenAI or Gemini) is active for this session. */
+  /** Whether a standard Overseer voice call is active for this session. */
   isVoiceCallActive?: (sessionId: string) => boolean;
   /** Schedules a graceful end for an active standard Overseer voice call. */
   requestVoiceCallEnd?: (
@@ -830,12 +825,9 @@ export type ControlServiceOptions = {
   startRestaurantRehearsal?: (
     input: RestaurantRehearsalRequest,
   ) => Promise<{ status: string; errandId: string }>;
-  createGeminiEphemeralToken?: (request: GeminiEphemeralTokenRequest) => Promise<unknown>;
-  /** Accept Gemini sessions, tokens and control; off unless the daemon sets the Gemini flag. */
-  geminiEnabled?: boolean;
   onSession?: (session: {
     callDevice?: CallDevice;
-    voiceCallId?: string | null;
+    voiceCallId?: string;
     sessionChannel?: SessionChannel;
     callerNumber?: string | null;
     callDirection?: PhoneCallDirection;
@@ -877,13 +869,6 @@ export type ControlServiceOptions = {
     snapshotId: string;
     appName: string;
   }>;
-  handleGeminiMessage?: (input: {
-    sessionId: string;
-    connectionEpoch: number;
-    owner: SessionOwner;
-    message: GeminiControlClientMessage;
-    toolContext?: OpenAiCallRequest["toolContext"];
-  }) => void | Promise<void>;
   exchangeAndroidEnrollment?: (
     request: ReturnType<typeof androidEnrollmentExchangeSchema.parse>,
   ) => unknown;
@@ -929,7 +914,6 @@ function splitInboxSnapshot(
 
 const privateJson = (value: unknown) =>
   Response.json(value, { headers: { "cache-control": "private, no-store" } });
-const GEMINI_DISABLED_MESSAGE = "Gemini voice is turned off on overseerd";
 const draftMessageToolName = "draft_message";
 const errorResponse = (code: string, message: string, status = 400) =>
   json({ error: { code, message } }, status);
@@ -1330,9 +1314,15 @@ function bootstrap(input: unknown): SessionBootstrap {
     !mode ||
     typeof value.sessionId !== "string" ||
     !value.sessionId ||
-    (value.provider !== "openai" && value.provider !== "gemini")
+    typeof value.provider !== "string"
   )
     throw new Error("First message must start or resume a session");
+  if (!isVoiceProvider(value.provider))
+    throw new Error(
+      providerSchema.safeParse(value.provider).success
+        ? RETIRED_VOICE_PROVIDER_MESSAGE
+        : "Unknown voice provider",
+    );
   const payload =
     value.payload && typeof value.payload === "object"
       ? (value.payload as Record<string, unknown>)
@@ -3817,10 +3807,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const offered = url.searchParams.get("brainChoices") === "1" && brains.length > 0;
         return json({
           ...SETTINGS_CAPABILITIES_BASE,
-          realtime: {
-            ...SETTINGS_CAPABILITIES_BASE.realtime,
-            providers: options.geminiEnabled ? ["openai", "gemini"] : ["openai"],
-          },
           personas: ledger.personaCatalog(),
           operator,
           ...(chosen && { brain }),
@@ -5145,44 +5131,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return requestFailure(error, "invalid_request");
         }
       }
-      if (url.pathname === "/v1/gemini/ephemeral-token" && request.method === "POST") {
-        if (!options.geminiEnabled)
-          return errorResponse("gemini_disabled", GEMINI_DISABLED_MESSAGE, 503);
-        if (authenticated.kind !== "device")
-          return errorResponse("forbidden", "Gemini device tokens require an enrolled device", 403);
-        if (!options.createGeminiEphemeralToken)
-          return errorResponse("unavailable", "Gemini token provisioning is unavailable", 503);
-        try {
-          const body = (await request.json()) as Record<string, unknown>;
-          if (
-            typeof body.sessionId !== "string" ||
-            !body.sessionId ||
-            !Number.isInteger(body.connectionEpoch) ||
-            Number(body.connectionEpoch) < 1
-          )
-            throw new Error("Invalid Gemini token request");
-          const tokenRequest = {
-            sessionId: body.sessionId,
-            connectionEpoch: Number(body.connectionEpoch),
-          };
-          ledger.assertCurrentAndroidSessionConnection(
-            tokenRequest.sessionId,
-            "gemini",
-            tokenRequest.connectionEpoch,
-            authenticated.deviceId,
-          );
-          const token = await options.createGeminiEphemeralToken(tokenRequest);
-          ledger.assertCurrentAndroidSessionConnection(
-            tokenRequest.sessionId,
-            "gemini",
-            tokenRequest.connectionEpoch,
-            authenticated.deviceId,
-          );
-          return json(token);
-        } catch (error) {
-          return requestFailure(error, "invalid_request");
-        }
-      }
       if (url.pathname !== "/v1/control") return errorResponse("not_found", "Not found", 404);
       const clientId =
         authenticated.kind === "device"
@@ -5245,14 +5193,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           const data = socket.data;
           if (!data.sessionId) {
             const init = bootstrap(value);
-            const voiceCallId =
-              init.provider === "gemini" &&
-              data.principal.kind === "device" &&
-              value.voiceCallId === null
-                ? null // A modern Android client explicitly resumed without a voice service.
-                : androidVoiceCallId(value.voiceCallId, data.principal);
-            if (init.provider === "gemini" && !options.geminiEnabled)
-              throw new Error(GEMINI_DISABLED_MESSAGE);
+            const voiceCallId = androidVoiceCallId(value.voiceCallId, data.principal);
             mark("start-frame-accepted");
             if (data.principal.kind === "device" && init.owner !== "android")
               throw new Error("Enrolled Android devices must use the Android owner");
@@ -5419,8 +5360,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (snapshots.clear(init.sessionId)) options.onSnapshotCleared?.(init.sessionId);
             notifyDecisionWaiters();
             const persona = ledger.personaSnapshot(init.sessionId);
-            const locale = personaLanguage(persona);
-            const contracts = personaContracts(locale);
             const openAiVoice = (() => {
               try {
                 const sessionSettings = ledger.sessionSettings(init.sessionId);
@@ -5448,18 +5387,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
               (persona.id === "sky" || persona.id === "marta") &&
               !options.isPhoneCallSession?.(init.sessionId) &&
               options.sessionTrustTier?.(init.sessionId) === "owner";
-            const privateGemini =
-              init.provider === "gemini" &&
-              init.sessionChannel !== "phone_call" &&
-              !options.isPhoneCallSession?.(init.sessionId) &&
-              options.sessionTrustTier?.(init.sessionId) !== "external_phone";
-            const geminiPrompt = privateGemini
-              ? `${ledger.privateLivePrompt(persona, "effective")}\n\n${liveStandingGuidance}\n${ledger.standingInstructions.prompt()}`
-              : persona.effective.live;
-            const geminiInstructions =
-              init.provider === "gemini"
-                ? `${geminiPrompt}\n\n${contracts.spokenFarewellRule}\n\n${describeConversationDevice(data.owner, !!data.actionProvider, data.intentActions, undefined, data.callDevice, locale)}`
-                : undefined;
             socket.send(
               JSON.stringify({
                 type: "session",
@@ -5487,15 +5414,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 ...(init.provider === "openai" && data.useOpenAiNegotiatedChannel
                   ? { openaiDataChannelId: OPENAI_WEBRTC_DATA_CHANNEL_ID }
                   : {}),
-                livePersona:
-                  geminiInstructions !== undefined
-                    ? {
-                        provider: "gemini",
-                        voice: persona.voices.gemini,
-                        systemInstruction: geminiInstructions,
-                        promptHash: createHash("sha256").update(geminiInstructions).digest("hex"),
-                      }
-                    : { provider: "openai", voice: openAiVoice },
+                livePersona: { provider: "openai", voice: openAiVoice },
               }),
             );
             if (generation)
@@ -6205,28 +6124,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
             handleClientDeliveryMessage(ledger, socket, data, value);
             return;
           }
-          if (
-            typeof value === "object" &&
-            value !== null &&
-            typeof (value as { type?: unknown }).type === "string" &&
-            (value as { type: string }).type.startsWith("gemini.")
-          ) {
-            if (!options.geminiEnabled) throw new Error(GEMINI_DISABLED_MESSAGE);
-            if (!data.epoch || !data.owner) throw new Error("Control session is incomplete");
-            if (!options.handleGeminiMessage) throw new Error("Gemini control is unavailable");
-            const message = parseGeminiControlClientMessage(value);
-            await options.handleGeminiMessage({
-              sessionId: data.sessionId,
-              connectionEpoch: data.epoch,
-              owner: data.owner,
-              toolContext:
-                data.sessionChannel !== "phone_call"
-                  ? daemonToolContext(data.sessionId, socket)
-                  : undefined,
-              message,
-            });
-            return;
-          }
           // A resumed client can look up the original envelope without dispatching it again.
           const lookup = value?.type === "client.command.lookup";
           const command = parseCommandEnvelope(lookup ? value.command : value);
@@ -6678,7 +6575,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
       phoneTrust?: ExternalPhoneBindOptions,
       bindOptions?: {
         skipDeferredWrap?: boolean;
-        geminiVoice?: boolean;
         voiceSteer?: () => number;
         /** Present only for an eligible typed owner dispatch on the local desktop Brain. */
         learnFromPrevious?: () => Promise<BrainReviewResult["status"]>;
@@ -6868,7 +6764,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         !ephemeralReplay &&
         !options.isPhoneCallSession?.(sessionId) &&
         initialTrustTier === "owner" &&
-        (trigger === "user" || allowVoicePlugins || bindOptions?.geminiVoice);
+        (trigger === "user" || allowVoicePlugins);
       const runStandingTool = bindStandingTools(ledger.standingInstructions, standingChanged);
       const standing: OperatorToolBinding = {
         tools: ownerToolsAllowed ? standingTools : [],
@@ -6923,7 +6819,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return { kind: "untrusted", source: "device", data: result.structuredContent };
         },
       };
-      if (bindOptions?.geminiVoice) return combineOperatorToolBindings([standing, actions]);
       // Neither desktop lane has coding, memory or connector tools.
       if (lookup?.kind === "desktop") {
         if (!options.desktopAccess?.mode(expected) || !hasDesktopBrainOwner(sessionId, true))
@@ -7871,36 +7766,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
         );
       return result;
     },
-    hasGeminiRecipient(sessionId: string, connectionEpoch: number): boolean {
-      for (const [socket, data] of clients)
-        if (
-          data.sessionId === sessionId &&
-          data.epoch === connectionEpoch &&
-          (socket as any).readyState === 1
-        )
-          return true;
-      return false;
-    },
-    sendGeminiToolResult(
-      sessionId: string,
-      connectionEpoch: number,
-      message: GeminiControlServerMessage | GeminiStandingInstructions,
-    ): boolean {
-      const encoded = JSON.stringify(message);
-      for (const [socket, data] of clients) {
-        if (
-          (message.type === "gemini.standing-instructions" &&
-            data.sessionChannel === "phone_call") ||
-          data.sessionId !== sessionId ||
-          data.epoch !== connectionEpoch ||
-          (socket as any).readyState !== 1
-        )
-          continue;
-        (socket as any).send(encoded);
-        return true;
-      }
-      return false;
-    },
     broadcastPluginsChanged(fingerprint: string): void {
       const encoded = JSON.stringify({
         type: "PluginsChanged",
@@ -8202,14 +8067,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
     /** Notify connected clients that `end_voice_call` ended the active Overseer voice call. */
     broadcastVoiceCallEnded(
       sessionId: string,
-      input: { connectionEpoch?: number; reason?: string; waitForPlayback?: boolean } = {},
+      input: { connectionEpoch?: number; reason?: string } = {},
     ): void {
       const message: VoiceCallEndedControlMessage = {
         type: "voice_call_ended",
         sessionId,
         ...(input.connectionEpoch !== undefined ? { connectionEpoch: input.connectionEpoch } : {}),
         ...(input.reason ? { reason: input.reason } : {}),
-        ...(input.waitForPlayback ? { waitForPlayback: true } : {}),
         endedAt: new Date().toISOString(),
       };
       const encoded = JSON.stringify(message);
@@ -8278,19 +8142,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
           // A socket closing concurrently must not interrupt remaining broadcasts.
         }
       }
-    },
-    sendVoiceNativeDraft(sessionId: string, connectionEpoch: number, draft: unknown): boolean {
-      for (const [socket, data] of clients) {
-        if (
-          data.sessionId !== sessionId ||
-          data.epoch !== connectionEpoch ||
-          (socket as any).readyState !== 1
-        )
-          continue;
-        (socket as any).send(JSON.stringify({ type: "voice.draft", draft }));
-        return true;
-      }
-      return false;
     },
     resetLiveVideoSwapGeneration(sessionId: string): void {
       const entry = liveVideoTelemetry.get(sessionId);

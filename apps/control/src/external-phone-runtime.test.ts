@@ -736,14 +736,6 @@ describe("external phone runtime integration", () => {
 
         await expect(
           fixture.runtime.handleOpenAiFunctionCall(
-            lockedCall("submit_task_draft", "draft-locked", {
-              draft: { requestId: "draft-1", kind: "question", answers: [["yes"]] },
-            }),
-          ),
-        ).rejects.toThrow("Task drafts are blocked in external_phone sessions");
-
-        await expect(
-          fixture.runtime.handleOpenAiFunctionCall(
             lockedCall("steer_operator", "steer-locked", { instruction: "Change the plan" }),
           ),
         ).rejects.toThrow(
@@ -779,14 +771,6 @@ describe("external phone runtime integration", () => {
         );
         await Bun.sleep(20);
         expect(fixture.realtime.backgrounds).toEqual([]);
-
-        await expect(
-          fixture.runtime.handleOpenAiFunctionCall(
-            publicCall("submit_task_draft", "draft-public", {
-              draft: { requestId: "draft-2", kind: "approval", decision: "approve" },
-            }),
-          ),
-        ).rejects.toThrow("Task drafts are blocked in external_phone sessions");
 
         const rawInstruction = `Please check the ${PASSPHRASE} status`;
         const scrubbedInstruction = `Please check the ${REDACTED_PASSPHRASE_MARKER} status`;

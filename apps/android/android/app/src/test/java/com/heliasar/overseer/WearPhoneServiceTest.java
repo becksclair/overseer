@@ -19,7 +19,7 @@ public class WearPhoneServiceTest {
         JSONObject second = new JSONObject().put("sessionId", "two").put("provider", "openai").put("persona", persona);
         JSONArray result = WearPhoneService.threadRows(new JSONArray()
             .put(first).put(new JSONObject(first.toString()).put("deletion", new JSONObject()))
-            .put(new JSONObject(second.toString()).put("provider", "gemini")).put(second));
+            .put(new JSONObject(second.toString()).put("provider", "other")).put(second));
         assertEquals(2, result.length());
         assertEquals(2, result.getJSONObject(0).length());
         assertEquals("one", result.getJSONObject(0).getString("id"));

@@ -3694,7 +3694,7 @@ describe("SQLite ledger", () => {
   test("all-history deletion fences every existing session but allows a new identity", () => {
     const ledger = new Ledger(":memory:");
     const epoch1 = ledger.beginConnection("session-1", "openai", "android");
-    ledger.beginConnection("session-2", "gemini", "desktop");
+    ledger.beginConnection("session-2", "openai", "desktop");
     const preview = ledger.createDeletionPreview("actor-1", { scope: { kind: "all" } });
     const deletion = command(epoch1, {
       eventId: "delete-all-request",
@@ -3706,7 +3706,7 @@ describe("SQLite ledger", () => {
     const prepared = ledger.prepareDeletion(deletion, "actor-1");
     const result = ledger.finalizeDeletion(prepared.operation.deletionOperationId);
     expect(result.outcome.deletionEvents).toHaveLength(2);
-    expect(() => ledger.beginConnection("session-2", "gemini", "desktop")).toThrow(
+    expect(() => ledger.beginConnection("session-2", "openai", "desktop")).toThrow(
       "cannot be reused",
     );
     expect(ledger.beginConnection("session-3", "openai", "android")).toBe(1);
@@ -4794,7 +4794,7 @@ describe("SQLite ledger", () => {
     const epoch = startBoundSession(
       ledger,
       "android-session",
-      "gemini",
+      "openai",
       "android",
       operatorBinding("android-session", "opencode-android-delivery"),
       DEFAULT_VOICE_SETTINGS,
@@ -4910,27 +4910,27 @@ describe("SQLite ledger", () => {
     expect(ledger.personaSnapshot("legacy-persona")).toMatchObject({
       id: "base",
       revision: 1,
-      voices: { openai: "marin", gemini: "Kore" },
+      voices: { openai: "marin" },
       hashes: {
         package: "76aefe63f1fa13ad2db6c25e910097050d7be944682be9b1860799b8836ff684",
       },
     });
     expect(ledger.personaCatalog()).toEqual([
-      expect.objectContaining({ id: "base", revision: 6 }),
+      expect.objectContaining({ id: "base", revision: 7 }),
       expect.objectContaining({
         id: "kate-public",
-        revision: 7,
+        revision: 8,
         language: "en",
         audience: "public",
       }),
-      expect.objectContaining({ id: "marta", revision: 8, language: "es-ES" }),
+      expect.objectContaining({ id: "marta", revision: 9, language: "es-ES" }),
       expect.objectContaining({
         id: "marta-public",
-        revision: 13,
+        revision: 14,
         language: "es-ES",
         audience: "public",
       }),
-      expect.objectContaining({ id: "sky", revision: 16 }),
+      expect.objectContaining({ id: "sky", revision: 17 }),
     ]);
     ledger.database.query("DELETE FROM sessions WHERE session_id = ?").run("legacy-persona");
     expect(
@@ -5083,7 +5083,7 @@ describe("SQLite ledger", () => {
     );
     expect(ledger.personaSnapshot("persona-old")).toEqual(oldSnapshot);
     expect(ledger.personaSnapshot("persona-new")).toMatchObject({
-      revision: 6,
+      revision: 7,
       hashes: { package: bundled.get("base").hashes.package },
     });
     ledger.close();
