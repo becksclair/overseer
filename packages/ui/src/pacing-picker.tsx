@@ -73,7 +73,6 @@ export function PacingField({
       )}
       <p id={captionId} className="ui-pacing-caption">
         {current?.description ?? pace?.description ?? "Choose a pace."}
-        {current?.label.endsWith(DEFAULT_SUFFIX) && " Default."}
       </p>
     </div>
   );

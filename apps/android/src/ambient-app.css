@@ -1202,15 +1202,6 @@ button:active:not(:disabled) {
 #sessions-panel #delete-all-sessions {
   float: right;
 }
-#settings-panel #settings form {
-  gap: 10px;
-}
-#settings-panel #settings button[type="submit"] {
-  justify-self: end;
-  color: var(--glass-accent);
-  background: var(--glass-rose);
-}
-
 :root[data-platform="ipad"] .task-form textarea {
   font-size: 1rem;
 }

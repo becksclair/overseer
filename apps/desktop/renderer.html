@@ -2,9 +2,10 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
+    <!-- Inline hashes cover the glass animation, Radix scroll lock and select viewport. -->
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' overseer-mediapipe://wasm/ overseer-onnx://wasm/; style-src 'self' 'sha256-WP7qEDPMIxTkvrE6rPwrTgl5mDVytHOdUGrtSUVS6iA='; connect-src 'self' overseer-mediapipe://wasm/ overseer-onnx://wasm/; media-src 'self' blob: https: overseer-asset:; img-src 'self' data: blob: https: overseer-asset:; frame-src overseer-asset:; object-src 'none'; base-uri 'none'"
+      content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' overseer-mediapipe://wasm/ overseer-onnx://wasm/; style-src 'self' 'sha256-WP7qEDPMIxTkvrE6rPwrTgl5mDVytHOdUGrtSUVS6iA=' 'sha256-nzTgYzXYDNe6BAHiiI7NNlfK8n/auuOAhh2t92YvuXo=' 'sha256-441zG27rExd4/il+NvIqyL8zFx5XmyNQtE381kSkUJk='; connect-src 'self' overseer-mediapipe://wasm/ overseer-onnx://wasm/; media-src 'self' blob: https: overseer-asset:; font-src 'self' data:; img-src 'self' data: blob: https: overseer-asset:; frame-src overseer-asset:; object-src 'none'; base-uri 'none'"
     />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Overseer</title>
@@ -190,6 +191,9 @@
           <button class="panel-close" data-close-panel type="button" aria-label="Close">×</button>
         </div>
 
+        <p class="settings-note" id="settings-phone-line-summary">
+          Paired phones, call personas, and audio routing
+        </p>
         <div id="settings-phone-line-error-banner" class="phone-line-banner" role="alert" hidden>
           <p id="settings-phone-line-error-text"></p>
           <button id="retry-phone-line-settings" class="button" type="button">Retry</button>
@@ -547,49 +551,56 @@
             </button>
           </div>
 
-          <section class="settings-panel" aria-label="Voice settings">
-            <div class="settings-heading">
-              <div>
-                <h2>Voice settings</h2>
-              </div>
-              <span class="settings-status" id="settings-status">Loading…</span>
-              <button class="panel-close" data-close-panel type="button" aria-label="Close">
-                ×
-              </button>
+          <section class="settings-panel" aria-labelledby="settings-section-title" tabindex="-1">
+            <div class="halo-section-heading">
+              <h2 id="settings-section-title">Voice &amp; replies</h2>
+              <span id="settings-scope">New sessions</span>
+              <output class="settings-status" id="settings-status">Loading…</output>
             </div>
-            <form id="defaults-settings-form" class="settings-form" hidden>
-              <label
-                >Persona <span class="api-term">persona_id</span
-                ><select id="settings-persona"></select
-              ></label>
-              <label id="settings-voice-field" hidden
-                >Voice <span class="api-term">realtime.voice</span
-                ><select id="settings-voice"></select
-              ></label>
-              <label
-                >Voice model <span class="api-term">realtime.model</span
-                ><select id="settings-model"></select
-              ></label>
-              <label
-                >Reply pacing <span class="api-term">realtime.speech_eagerness</span
-                ><select id="settings-speech-eagerness"></select
-              ></label>
-              <label id="settings-brain-model-field"
-                >Brain model<select id="settings-brain-model"></select
-              ></label>
-              <label
-                >Operator effort <span class="api-term">operator.options</span
-                ><select id="settings-effort"></select
-              ></label>
-              <div class="settings-note">Applies to new sessions.</div>
-            </form>
-            <section class="learning-status" aria-labelledby="learning-status-title">
+            <div data-settings-page="voice">
+              <form id="defaults-settings-form" class="settings-form" hidden>
+                <label
+                  >Persona <span class="api-term">persona_id</span
+                  ><select id="settings-persona"></select
+                ></label>
+                <label id="settings-voice-field" hidden
+                  >Voice <span class="api-term">realtime.voice</span
+                  ><select id="settings-voice"></select
+                ></label>
+                <label
+                  >Voice model <span class="api-term">realtime.model</span
+                  ><select id="settings-model"></select
+                ></label>
+                <label
+                  >Reply pacing <span class="api-term">realtime.speech_eagerness</span
+                  ><select id="settings-speech-eagerness"></select
+                ></label>
+                <label id="settings-brain-model-field"
+                  >Brain model<select id="settings-brain-model"></select
+                ></label>
+                <label
+                  >Operator effort <span class="api-term">operator.options</span
+                  ><select id="settings-effort"></select
+                ></label>
+                <div class="settings-note">Applies to new sessions.</div>
+              </form>
+            </div>
+            <section
+              data-settings-page="system"
+              class="learning-status"
+              aria-labelledby="learning-status-title"
+            >
               <h3 id="learning-status-title">Daemon learning review</h3>
               <ul class="settings-note" id="learning-status" aria-live="polite">
                 <li>Loading…</li>
               </ul>
             </section>
-            <fieldset id="camera-settings-form" class="chat-preferences" hidden>
+            <fieldset
+              id="camera-settings-form"
+              data-settings-page="camera"
+              class="chat-preferences"
+              hidden
+            >
               <legend>Camera</legend>
               <label>
                 <span>Live camera in voice calls</span>
@@ -629,6 +640,7 @@
             </fieldset>
             <section
               id="owner-face-section"
+              data-settings-page="camera"
               class="owner-face-section"
               aria-labelledby="owner-face-title"
             >
@@ -669,66 +681,15 @@
                 </button>
               </div>
             </section>
-            <div id="chat-preferences"></div>
-            <div class="settings-links">
-              <button
-                class="settings-link"
-                id="open-phone-line-settings"
-                data-open-phone-line
-                type="button"
-              >
-                <span>
-                  <strong>Phone Line</strong>
-                  <small id="settings-phone-line-summary"
-                    >Paired phones, call personas, and audio routing</small
-                  >
-                </span>
-                <span aria-hidden="true">›</span>
-              </button>
-              <button class="settings-link" data-open-plugins type="button">
-                <span>
-                  <strong>Plugins</strong>
-                  <small>Install connectors, sign in, and set permissions</small>
-                </span>
-                <span aria-hidden="true">›</span>
-              </button>
-              <button class="settings-link" data-open-onepassword type="button">
-                <span>
-                  <strong>1Password</strong>
-                  <small>Configure Service Account and Desktop App vaults</small>
-                </span>
-                <span aria-hidden="true">›</span>
-              </button>
-              <button class="settings-link" data-open-standing type="button">
-                <span
-                  ><strong>Standing instructions</strong
-                  ><small>Manage rules for private conversations</small></span
-                >
-                <span aria-hidden="true">›</span>
-              </button>
-              <button class="settings-link" data-open-usage type="button">
-                <span>
-                  <strong>Usage &amp; Cost</strong>
-                  <small>Monthly voice and model spend by surface</small>
-                </span>
-                <span aria-hidden="true">›</span>
-              </button>
-              <button class="settings-link" data-open-devices type="button">
-                <span>
-                  <strong>Manage devices</strong>
-                  <small>Enroll or remove Android devices</small>
-                </span>
-                <span aria-hidden="true">›</span>
-              </button>
-              <button class="settings-link" data-open-connection type="button">
-                <span>
-                  <strong>Service connection</strong>
-                  <small>Use the bundled service or a remote overseerd</small>
-                </span>
-                <span aria-hidden="true">›</span>
-              </button>
-            </div>
-            <button id="release-update" class="button" type="button" hidden>
+            <div id="chat-preferences" data-settings-page="chat"></div>
+            <div id="settings-summary" data-settings-page="voice"></div>
+            <button
+              id="release-update"
+              data-settings-page="system"
+              class="button"
+              type="button"
+              hidden
+            >
               Check for updates
             </button>
           </section>
@@ -1146,6 +1107,40 @@
       </dialog>
     </main>
     <div id="problem-report-root"></div>
+    <nav id="settings-rail" aria-label="Settings sections" hidden>
+      <div class="settings-rail-title">
+        Settings<button
+          class="panel-close"
+          aria-label="Close settings"
+          data-close-panel
+          type="button"
+        >
+          ×
+        </button>
+      </div>
+      <h3>Assistant</h3>
+      <button type="button" data-section="voice">Voice &amp; replies</button>
+      <button type="button" data-section="standing" data-open-standing>Instructions</button>
+      <h3>This device</h3>
+      <button type="button" data-section="chat">Chat appearance</button>
+      <button type="button" data-section="camera">Camera</button>
+      <button type="button" data-section="devices" data-open-devices>Paired devices</button>
+      <h3>Service</h3>
+      <button
+        type="button"
+        data-section="phone-line"
+        data-open-phone-line
+        id="open-phone-line-settings"
+      >
+        Phone line
+      </button>
+      <button type="button" data-section="plugins" data-open-plugins>Plugins</button>
+      <button type="button" data-section="onepassword" data-open-onepassword>1Password</button>
+      <button type="button" data-section="usage" data-open-usage>Usage &amp; cost</button>
+      <button type="button" data-section="connection" data-open-connection>Connection</button>
+      <button type="button" data-section="system">System</button>
+    </nav>
+    <div id="settings-switcher"></div>
     <div id="analysis-companion-root" hidden></div>
     <script type="module" src="./dist/desktop-shell.js"></script>
     <script type="module" src="./dist/desktop-app.js"></script>

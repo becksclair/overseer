@@ -366,120 +366,155 @@
         <form id="question-form"></form>
       </section>
 
-      <section id="settings-panel" class="panel" hidden>
-        <div class="section-heading">
-          <h2>Settings</h2>
-          <button class="panel-close" data-close-panel type="button" aria-label="Close">×</button>
+      <section
+        id="settings-panel"
+        class="panel"
+        hidden
+        tabindex="-1"
+        aria-labelledby="settings-section-title"
+      >
+        <div class="halo-section-heading">
+          <h2 id="settings-section-title">Voice &amp; replies</h2>
+          <span id="settings-scope">New sessions</span>
+          <output id="settings-result"></output>
         </div>
-        <div id="chat-preferences"></div>
-        <label id="provider-choice" for="new-provider" hidden>
-          New session provider
-          <select id="new-provider">
-            <option value="openai">OpenAI GPT-Live</option>
-          </select>
-        </label>
-        <div class="call-location-setting" id="call-location-setting">
-          <label
-            ><input id="call-location-enabled" type="checkbox" /> Use my location during
-            calls</label
-          >
-          <button type="button" id="location-permission">Android location permission</button>
+        <div id="chat-preferences" data-settings-page="chat"></div>
+        <div data-settings-page="voice">
+          <label id="provider-choice" for="new-provider" hidden>
+            New session provider
+            <select id="new-provider">
+              <option value="openai">OpenAI GPT-Live</option>
+            </select>
+          </label>
+          <div id="settings"></div>
         </div>
-        <div class="call-location-setting" id="call-calendar-setting">
-          <label
-            ><input id="call-calendar-enabled" type="checkbox" aria-describedby="calendar-help" />
-            Share calendar in private OpenAI calls</label
-          >
-          <small id="calendar-help"
-            >At call start, share event titles and times from visible calendars for the past two
-            days, today and the next three days. Overseer only reads events.</small
-          >
-          <button type="button" id="calendar-selection" hidden>Choose calendars</button>
-          <button type="button" id="calendar-permission">Calendar permission</button>
+        <div data-settings-page="access">
+          <div class="call-location-setting" id="call-location-setting">
+            <label
+              ><input id="call-location-enabled" type="checkbox" /> Use my location during
+              calls</label
+            >
+            <button type="button" id="location-permission">Android location permission</button>
+          </div>
+          <div class="call-location-setting" id="call-calendar-setting">
+            <label
+              ><input id="call-calendar-enabled" type="checkbox" aria-describedby="calendar-help" />
+              Share calendar in private OpenAI calls</label
+            >
+            <small id="calendar-help"
+              >At call start, share event titles and times from visible calendars for the past two
+              days, today and the next three days. Overseer only reads events.</small
+            >
+            <button type="button" id="calendar-selection" hidden>Choose calendars</button>
+            <button type="button" id="calendar-permission">Calendar permission</button>
+          </div>
+          <div class="call-location-setting" id="call-motion-setting">
+            <label
+              ><input id="call-motion-enabled" type="checkbox" /> Share walking &amp; transit state
+              during calls</label
+            >
+            <button type="button" id="motion-permission">Android activity permission</button>
+          </div>
+          <div class="call-location-setting" id="camera-trace-setting">
+            <label for="camera-trace-enabled"
+              ><input id="camera-trace-enabled" type="checkbox" /> Record local walk trace when
+              camera is on (dev)</label
+            >
+            <small
+              >Saves local frames and pose telemetry on this device for offline Mac replay tuning.
+              Off by default.</small
+            >
+          </div>
+          <div class="call-location-setting">
+            <button type="button" id="music-playback-access" aria-describedby="music-playback-help">
+              Hands-free music playback
+            </button>
+            <small id="music-playback-help"
+              >Android grants notification access for this feature. Overseer uses it only to control
+              playback in the music app you choose.</small
+            >
+          </div>
+          <div class="call-location-setting" id="default-assistant-setting">
+            <button
+              type="button"
+              id="default-assistant-access"
+              aria-describedby="default-assistant-help"
+            >
+              Default digital assistant
+            </button>
+            <small id="default-assistant-help"
+              >Choose Overseer in Android’s digital assistant settings to start voice from your
+              power button or assistant gesture. On Samsung devices, also map Side button long-press
+              to Digital assistant.</small
+            >
+          </div>
+          <div class="call-location-setting">
+            <label for="screen-enabled"
+              ><input id="screen-enabled" type="checkbox" /> Share screen text when I invoke
+              Overseer</label
+            >
+            <small id="screen-help"
+              >Shares text from the current app for a single OpenAI voice turn.</small
+            >
+            <small id="screen-reselect-help" hidden
+              >Android kept your previous assistant selection. Choose None, then choose Overseer
+              again to enable screen sharing.</small
+            >
+            <button
+              type="button"
+              id="screen-access"
+              aria-describedby="screen-help screen-reselect-help"
+            >
+              Android screen access
+            </button>
+          </div>
         </div>
-        <div class="call-location-setting" id="call-motion-setting">
-          <label
-            ><input id="call-motion-enabled" type="checkbox" /> Share walking &amp; transit state
-            during calls</label
-          >
-          <button type="button" id="motion-permission">Android activity permission</button>
+        <div data-settings-page="phone-line">
+          <div id="phone-line-settings"></div>
+          <output id="phone-line-settings-result"></output>
         </div>
-        <div class="call-location-setting" id="camera-trace-setting">
-          <label for="camera-trace-enabled"
-            ><input id="camera-trace-enabled" type="checkbox" /> Record local walk trace when camera
-            is on (dev)</label
-          >
-          <small
-            >Saves local frames and pose telemetry on this device for offline Mac replay tuning. Off
-            by default.</small
-          >
+        <div data-settings-page="pairing">
+          <p class="settings-note">
+            Revoking this device ends its access to Overseer. To reconnect, pair it again from the
+            desktop app.
+          </p>
+          <button id="revoke" class="danger" type="button">Revoke this phone</button>
         </div>
-        <div class="call-location-setting">
-          <button type="button" id="music-playback-access" aria-describedby="music-playback-help">
-            Hands-free music playback
-          </button>
-          <small id="music-playback-help"
-            >Android grants notification access for this feature. Overseer uses it only to control
-            playback in the music app you choose.</small
-          >
-        </div>
-        <div class="call-location-setting" id="default-assistant-setting">
-          <button
-            type="button"
-            id="default-assistant-access"
-            aria-describedby="default-assistant-help"
-          >
-            Default digital assistant
-          </button>
-          <small id="default-assistant-help"
-            >Choose Overseer in Android’s digital assistant settings to start voice from your power
-            button or assistant gesture. On Samsung devices, also map Side button long-press to
-            Digital assistant.</small
-          >
-        </div>
-        <div class="call-location-setting">
-          <label for="screen-enabled"
-            ><input id="screen-enabled" type="checkbox" /> Share screen text when I invoke
-            Overseer</label
-          >
-          <small id="screen-help"
-            >Shares text from the current app for a single OpenAI voice turn.</small
-          >
-          <small id="screen-reselect-help" hidden
-            >Android kept your previous assistant selection. Choose None, then choose Overseer again
-            to enable screen sharing.</small
-          >
-          <button
-            type="button"
-            id="screen-access"
-            aria-describedby="screen-help screen-reselect-help"
-          >
-            Android screen access
-          </button>
-        </div>
-        <div class="plugins-setting" id="plugins-setting">
-          <button type="button" data-open-plugins>Plugins</button>
-          <small>Install connectors, check sign-in status, and set permission tiers.</small>
-        </div>
-        <div class="plugins-setting">
-          <button type="button" data-open-standing>Standing instructions</button>
-          <small>Manage rules for private conversations.</small>
-        </div>
-        <div class="plugins-setting" id="usage-setting">
-          <button type="button" data-open-usage>Usage &amp; Cost</button>
-          <small>View monthly voice and model spend by surface.</small>
-        </div>
-        <div id="settings"></div>
-        <output id="settings-result"></output>
-        <div id="phone-line-settings"></div>
-        <output id="phone-line-settings-result"></output>
-        <button id="revoke" class="danger" type="button">Revoke this phone</button>
+        <div id="settings-summary" data-settings-page="voice"></div>
       </section>
       <div id="feedback" hidden>
         <span id="result" role="status" aria-live="polite"></span>
         <button id="dismiss-result" type="button" aria-label="Dismiss message">×</button>
       </div>
     </main>
+    <nav id="settings-rail" aria-label="Settings sections" hidden>
+      <div class="settings-rail-title">
+        Settings<button
+          class="panel-close"
+          aria-label="Close settings"
+          data-close-panel
+          type="button"
+        >
+          ×
+        </button>
+      </div>
+      <h3>Assistant</h3>
+      <button type="button" data-section="voice">Voice &amp; replies</button>
+      <button type="button" data-section="standing" data-open-standing>Instructions</button>
+      <h3>This device</h3>
+      <button type="button" data-section="chat">Chat appearance</button>
+      <button type="button" data-section="access">During calls</button>
+      <button type="button" data-section="pairing">Pairing</button>
+      <h3>Service</h3>
+      <button type="button" data-section="phone-line">Phone line</button>
+      <button type="button" data-section="plugins" data-open-plugins id="plugins-setting">
+        Plugins
+      </button>
+      <button type="button" data-section="usage" data-open-usage id="usage-setting">
+        Usage &amp; cost
+      </button>
+    </nav>
+    <div id="settings-switcher"></div>
     <div id="problem-reporter"></div>
     <div id="btw-drawer-root" hidden></div>
     <div id="analysis-companion-root" hidden></div>

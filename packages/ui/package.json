@@ -4,6 +4,8 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./settings-workspace": "./src/settings-workspace.tsx",
+    "./settings-workspace.css": "./src/settings-workspace.css",
     "./select": "./src/select.tsx",
     "./select-enhancer": "./src/select-enhancer.tsx",
     "./theme.css": "./src/theme.css",

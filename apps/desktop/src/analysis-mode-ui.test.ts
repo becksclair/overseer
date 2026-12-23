@@ -480,7 +480,8 @@ describe("analysis-mode-ui.css theme and accessibility checks", () => {
     // Light and dark rules both reference theme tokens.
     expect(css).toMatch(/:root\s*\{[^}]*var\(--t3-/s);
     expect(css).toMatch(/@media \(prefers-color-scheme: dark\)\s*\{\s*:root\s*\{[^}]*var\(--t3-/s);
-    expect(theme.match(/--t3-audio-accent:/g)).toHaveLength(2);
+    expect(theme).toContain("--t3-audio-accent: var(--halo-blue);");
+    expect(theme).toContain("--halo-blue: light-dark(");
 
     // Every theme variable used exists in packages/ui/src/theme.css.
     const themeTokens = new Set(theme.match(/--t3-[a-z0-9-]+/g) ?? []);

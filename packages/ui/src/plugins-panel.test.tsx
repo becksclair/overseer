@@ -75,7 +75,7 @@ test("PluginsPanel renders accessible structure and theme-aware CSS across light
   const androidHtml = await Bun.file(
     new URL("../../../apps/android/index.html", import.meta.url),
   ).text();
-  expect(androidHtml).toContain('class="plugins-setting" id="plugins-setting"');
+  expect(androidHtml).toContain('data-section="plugins"');
   expect(androidHtml).toContain("data-open-plugins");
 });
 

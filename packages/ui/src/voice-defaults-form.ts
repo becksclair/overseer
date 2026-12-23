@@ -196,6 +196,14 @@ export function bindVoiceDefaults(options: {
       })),
       picked.realtime.speech_eagerness ?? speech.default,
     );
+    const speaker = capabilities.personas.find((item) => item.id === picked.persona_id);
+    pacing.dataset.speaker =
+      speaker?.id === "base" ? "Overseer" : (speaker?.displayName ?? "Reply");
+    for (const [index, option] of Array.from(pacing.options).entries()) {
+      const description = speech.options[index]?.description;
+      if (description && option.dataset.description !== description)
+        option.dataset.description = description;
+    }
     const brain = JSON.stringify(brainSelection(picked.operator, capabilities));
     if (!pickedBrain || JSON.stringify(pickedBrain()) !== brain) showBrain(view);
     showProblems(view.fields);

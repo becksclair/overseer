@@ -3,7 +3,7 @@ import { ChevronLeft, ChevronRight, RefreshCw, TriangleAlert } from "lucide-reac
 import { useCallback, useEffect, useRef, useState } from "react";
 import { costSource } from "./call-cost.ts";
 import { Button } from "./button.tsx";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./select.tsx";
+import { SelectField } from "./select-field.tsx";
 import {
   callStatement,
   currentMonth,
@@ -499,22 +499,20 @@ export function UsagePanel({
               >
                 <ChevronLeft aria-hidden="true" />
               </button>
-              <Select
-                value={selectedMonth}
-                disabled={loading && !snapshot}
-                onValueChange={chooseMonth}
-              >
-                <SelectTrigger aria-label="Usage month">
-                  <SelectValue>{monthLabel(selectedMonth, { year: true })}</SelectValue>
-                </SelectTrigger>
-                <SelectContent>
-                  {months.map((month) => (
-                    <SelectItem key={month} value={month}>
-                      {monthLabel(month, { year: true })}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+              <span className="ui-select-mount">
+                <SelectField
+                  kind="list"
+                  label="Usage month"
+                  value={selectedMonth}
+                  disabled={loading && !snapshot}
+                  onSelect={chooseMonth}
+                  options={months.map((month) => ({
+                    value: month,
+                    label: monthLabel(month, { year: true }),
+                    disabled: false,
+                  }))}
+                />
+              </span>
               <button
                 type="button"
                 className="usage-months__step"

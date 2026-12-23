@@ -104,6 +104,8 @@ import "./style.css";
 import "./ambient-app.css";
 import "./analysis-mode-ui.css";
 import "@overseer/ui/glass.css";
+import "@overseer/ui/settings-workspace.css";
+import { mountSettingsWorkspace } from "@overseer/ui/settings-workspace";
 import {
   type ClientDelivery,
   type ClientDeliveryControlClientMessage,
@@ -1537,6 +1539,7 @@ const chatDrawerController = mountChatDrawer(
   },
 );
 mountChatPreferences($("#chat-preferences"));
+mountSettingsWorkspace(settingsPanel, () => voiceCall.phase === "active");
 const pausedReminders = mountPausedReminders($("#paused-reminders-root"), {
   resume: (reminderId, revision) =>
     resumeThroughBridge(
@@ -3398,7 +3401,8 @@ async function openThread(item?: AndroidThread) {
   renderCatalog();
   try {
     if (!item || item.sessionId !== thread.identity?.sessionId || !thread.ready)
-      await connectThread(item ? "resume" : "start", item ?? newThread());
+      if (!item) await voiceDefaults.settled();
+    await connectThread(item ? "resume" : "start", item ?? newThread());
     delete document.documentElement.dataset.panel;
     chatDrawerController.open();
     void refreshCatalog().catch(showError);
@@ -3461,6 +3465,10 @@ async function startVoice(options?: { assistant?: boolean; captureId?: string })
         setResult("");
         setActivity("connecting");
         // A fresh epoch includes any intervening typed work in Gemini's startup snapshot.
+        if (!target) {
+          await voiceDefaults.settled();
+          voiceCall.assertCurrent(generation);
+        }
         const destination = target ?? newThread();
         if (options?.captureId && destination.provider !== "openai") screenShare.clear();
         if (destination.provider !== "openai") clearPrewarmedOpenAiMedia();
@@ -4088,6 +4096,7 @@ async function loadSettings() {
   const phoneLineResult = $("#phone-line-settings-result");
   await renderAndroidPhoneLineSettings({
     root: phoneLineRoot,
+    enhance: enhanceNativeSelects,
     resultOutput: phoneLineResult,
     personas: capabilities.personas,
     get: async () => {

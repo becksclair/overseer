@@ -106,7 +106,7 @@ describe("Android T3 Chat theme", () => {
   test("keeps the new-session provider picker in Settings", async () => {
     const html = await Bun.file(new URL("../index.html", import.meta.url)).text();
     const source = await Bun.file(new URL("./main.ts", import.meta.url)).text();
-    expect(html.match(/<section id="settings-panel"[\s\S]*?<\/section>/)?.[0]).toContain(
+    expect(html.match(/<section\s+id="settings-panel"[\s\S]*?<\/section>/)?.[0]).toContain(
       '<select id="new-provider">',
     );
     expect(html.match(/<section id="voice"[\s\S]*?<\/section>/)?.[0]).not.toContain("new-provider");
@@ -176,14 +176,19 @@ test("scanner retries update only the label inside the glass button", async () =
   expect(source).not.toContain("scanButton.textContent");
 });
 
-test("bounds Settings and sibling panels with a centered max-width and outside-tap backdrop", async () => {
+test("keeps a dismissible sessions backdrop and gives Settings a full-height workspace", async () => {
   const ambientCss = await Bun.file(new URL("./ambient-app.css", import.meta.url)).text();
   const shell = await Bun.file(new URL("./android-shell.tsx", import.meta.url)).text();
 
   expect(ambientCss).toMatch(/\.panel-backdrop\s*\{[^}]*position:\s*fixed;[^}]*z-index:\s*69;/s);
   expect(ambientCss).toMatch(
-    /:root\[data-panel="settings"\]\s+#settings-panel:not\(\[hidden\]\)[\s\S]*?max-width:\s*34rem;[\s\S]*?margin-inline:\s*auto;[\s\S]*?z-index:\s*70;/,
+    /:root\[data-panel="sessions"\]\s+#sessions-panel:not\(\[hidden\]\)[\s\S]*?max-width:\s*34rem;[\s\S]*?margin-inline:\s*auto;[\s\S]*?z-index:\s*70;/,
   );
+  const settings = await Bun.file(
+    new URL("../../../packages/ui/src/settings-workspace.css", import.meta.url),
+  ).text();
+  expect(settings).toContain("inset: var(--settings-top) 0 0 var(--settings-rail)");
+  expect(settings).toContain("--settings-rail: 0px");
   expect(shell).toContain('<div className="panel-backdrop"');
   expect(shell).toContain("onClick={() => setPanel()}");
   expect(shell).toContain('event.key !== "Escape"');

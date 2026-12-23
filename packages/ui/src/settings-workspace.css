@@ -1,0 +1,620 @@
+/* Each native shell still owns its title bar and its individual panel lifecycles. */
+:root[data-settings-page] {
+  --settings-top: var(--titlebar-height);
+  --settings-rail: clamp(212px, 20vw, 292px);
+  --settings-side: 0px;
+  --settings-pad: clamp(20px, 2.38vw, 36px);
+  --settings-type: 17px;
+  --settings-row: 60px;
+}
+
+:root[data-settings-page] :is(#conversation-panel, #chat-drawer, #analysis-companion-root) {
+  visibility: hidden;
+  pointer-events: none;
+}
+:root[data-settings-page] :is(.page-header, .topbar) {
+  background: var(--halo-bg);
+  color: var(--halo-ink);
+  border-bottom: 1px solid var(--halo-line);
+}
+:root[data-settings-page] :is(#app-chrome-root, .topbar, .page-header) {
+  app-region: no-drag;
+}
+:root[data-settings-page] .topbar {
+  app-region: drag;
+}
+:root[data-settings-page] .panel-scrollbar {
+  z-index: 74;
+}
+:root[data-settings-page] .panel-backdrop {
+  background: var(--halo-bg);
+  top: var(--settings-top);
+}
+:root[data-settings-page] .settings-panel,
+:root[data-settings-page] .devices-panel,
+:root[data-settings-page]
+  :is(#settings-panel, .plugins-panel, .usage-panel, .standing-panel):not([hidden]) {
+  position: fixed;
+  inset: var(--settings-top) 0 0 var(--settings-rail);
+  z-index: 70;
+  margin: 0;
+  width: auto;
+  max-width: none;
+  height: auto;
+  max-height: none;
+  min-width: 0;
+  padding: 22px max(var(--settings-pad), env(safe-area-inset-right))
+    calc(32px + env(safe-area-inset-bottom)) max(var(--settings-pad), env(safe-area-inset-left));
+  overflow: auto;
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+  color: var(--halo-ink);
+  background: var(--halo-bg);
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+  backdrop-filter: none;
+  transition: none;
+  transform: none;
+  text-align: left;
+  font: 400 16px/1.45 var(--t3-font-sans);
+  user-select: text;
+}
+:root[data-settings-page][data-panel="settings"]
+  :is(.settings-panel, #settings-panel):not([hidden]) {
+  display: block;
+  right: var(--settings-side);
+  outline: none;
+}
+:root[data-settings-page] [data-settings-page][data-inactive] {
+  display: none;
+}
+
+#settings-rail:not([hidden]) {
+  position: fixed;
+  z-index: 71;
+  inset: var(--settings-top) auto 0 0;
+  width: var(--settings-rail);
+  display: flex;
+  flex-direction: column;
+  padding: 17px 12px calc(24px + env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+  background: var(--halo-panel);
+  border-right: 1px solid var(--halo-line);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.settings-rail-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-left: 12px;
+  font-size: 27px;
+  font-weight: 650;
+  letter-spacing: -0.04em;
+}
+#settings-rail h3,
+.settings-kicker,
+#settings-scope {
+  color: var(--halo-muted);
+  font: 500 13px/1.35 var(--t3-font-mono);
+  text-transform: uppercase;
+  letter-spacing: 0.055em;
+}
+#settings-rail h3 {
+  margin: 24px 12px 9px;
+}
+#settings-rail button,
+#settings-switcher button {
+  display: flex;
+  flex: none;
+  gap: 10px;
+  align-items: center;
+  min-height: 45px;
+  min-width: 44px;
+  padding: 9px 10px;
+  text-align: left;
+  color: var(--halo-soft);
+  background: none;
+  border: none;
+  box-shadow: none;
+  border-radius: 8px;
+  font: 450 16px/1.3 var(--t3-font-sans);
+  letter-spacing: -0.01em;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+#settings-rail .panel-close {
+  justify-content: center;
+  color: var(--halo-muted);
+  font-size: 23px;
+}
+#settings-rail button[data-section] {
+  margin-bottom: 3px;
+}
+#settings-rail svg {
+  order: -1;
+}
+:is(#settings-rail, #settings-switcher, .settings-section-list) svg {
+  flex: none;
+  stroke-width: 1.55;
+}
+#settings-rail button:hover,
+#settings-switcher button:hover {
+  background: var(--t3-row-hover);
+}
+#settings-rail button[aria-current],
+.settings-section-list .ui-menu-item[aria-current] {
+  background: var(--halo-mist);
+  color: var(--halo-accent);
+  font-weight: 600;
+}
+:root[data-settings-page]
+  :is(#settings-rail, #settings-switcher, .settings-panel, #settings-panel)
+  :focus-visible {
+  outline: 2px solid var(--halo-accent);
+  outline-offset: 2px;
+}
+#settings-switcher {
+  display: none;
+}
+.settings-section-list.ui-menu-content {
+  width: var(--radix-dropdown-menu-trigger-width);
+  max-width: var(--radix-dropdown-menu-content-available-width);
+  max-height: var(--radix-dropdown-menu-content-available-height);
+  overscroll-behavior: contain;
+  overflow-y: auto;
+  background: var(--halo-panel);
+  border-radius: 0 0 18px 18px;
+  border: 1px solid var(--halo-line);
+  padding: 6px;
+}
+.settings-section-list .ui-menu-item {
+  min-height: 46px;
+  padding: 10px;
+  font-size: 16px;
+  gap: 12px;
+}
+.settings-section-list .ui-menu-item svg:nth-child(2) {
+  margin-left: auto;
+}
+.settings-section-list .ui-menu-item[data-highlighted] {
+  box-shadow: inset 0 0 0 2px var(--halo-accent);
+}
+
+.halo-section-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  margin-bottom: 13px;
+}
+:root[data-settings-page]
+  :is(.devices-panel, .plugins-panel, .onepassword-panel, .standing-panel)
+  h2,
+:root[data-settings-page] #settings-section-title {
+  margin: 0;
+  color: var(--halo-ink);
+  font-size: clamp(25px, 2.6vw, 32px);
+  font-weight: 650;
+  line-height: 1.22;
+  letter-spacing: -0.035em;
+}
+#settings-scope {
+  color: var(--halo-accent);
+}
+:root:not([data-settings-page="voice"]) .halo-section-heading output,
+:root[data-settings-page="voice"] .halo-section-heading:has(output:not(:empty)) #settings-scope,
+.halo-section-heading output:empty {
+  display: none;
+}
+:root[data-settings-page]
+  :is(.devices-panel, .plugins-panel, .standing-panel, .onepassword-panel, .usage-panel)
+  .eyebrow {
+  display: none;
+}
+:root[data-settings-page]
+  :is(.settings-panel, #settings-panel)
+  :is(.settings-note, .settings-status, small, output) {
+  color: var(--halo-muted);
+  font-size: 14px;
+  line-height: 1.45;
+  letter-spacing: 0;
+}
+:root[data-settings-page]
+  :is(.settings-panel, #settings-panel)
+  output:not(:empty, [hidden], .halo-section-heading output) {
+  display: block;
+  margin-block: 8px;
+}
+:root[data-settings-page]
+  :is(.settings-panel, #settings-panel)
+  :is([data-error="true"], [role="alert"]) {
+  color: var(--halo-red);
+}
+:root[data-settings-page]
+  :is(.settings-panel, #settings-panel)
+  :is(.chat-preferences, .learning-status) {
+  border: none;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
+:root[data-settings-page]
+  :is(.settings-panel, #settings-panel)
+  :is(.chat-preferences legend, .learning-status h3, .owner-face-section h3) {
+  font-size: 20px;
+  font-weight: 600;
+  color: var(--halo-ink);
+}
+:root[data-settings-page] #chat-preferences .chat-preferences legend {
+  display: none;
+}
+:root[data-settings-page]
+  :is(.settings-panel, #settings-panel)
+  :is(.chat-preferences label, .call-location-setting) {
+  padding: 12px 0;
+  min-height: 52px;
+  margin: 0;
+  border-top: none;
+  border-bottom: 1px solid var(--halo-line);
+  font-size: 16px;
+}
+:root[data-settings-page] .call-location-setting button {
+  color: var(--halo-accent);
+}
+:root[data-settings-page] #revoke {
+  display: block;
+  min-height: 46px;
+  padding: 10px 16px;
+  border: 1px solid var(--t3-danger-border);
+  border-radius: 12px;
+  background: var(--t3-danger);
+  color: var(--halo-red);
+}
+:root[data-settings-page]
+  :is(
+    .devices-panel,
+    .plugins-panel,
+    .usage-panel,
+    .standing-panel,
+    #settings-panel,
+    .settings-panel
+  )
+  :is(.button, .ui-button, .panel-close) {
+  min-width: 44px;
+  min-height: 44px;
+  font-size: 15px;
+}
+
+.settings-problem {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  grid-column: 1 / -1;
+  color: var(--halo-red, var(--glass-danger));
+  font-size: 13px;
+  line-height: 1.4;
+}
+.settings-problem[hidden] {
+  display: none;
+}
+.settings-problem span {
+  flex: 1 1 200px;
+}
+.settings-problem div {
+  display: flex;
+  gap: 8px;
+}
+
+:root[data-settings-page]
+  :is(.devices-panel, .standing-panel, .usage-panel, .plugins-panel)
+  :is(
+    .panel-close,
+    button[aria-label="Back to settings"],
+    button[aria-label="Back to voice settings"]
+  ) {
+  display: none;
+}
+:root[data-settings-page] .page-header {
+  padding-inline: max(20px, env(safe-area-inset-left)) max(20px, env(safe-area-inset-right));
+}
+:root[data-settings-page] .usage-months .ui-select-mount {
+  --ui-select-justify: center;
+}
+:root[data-settings-page]
+  :is(.settings-panel, #settings-panel)
+  .ui-pacing
+  .ui-pacing-choices
+  button {
+  min-height: 44px;
+}
+/* Voice defaults and per-session context */
+:root[data-settings-page]
+  :is(.settings-panel, #settings-panel)
+  [data-settings-page="voice"]
+  .settings-form:not([hidden]) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  margin: 0;
+  padding: 0;
+  border: none;
+  gap: 0;
+}
+:root[data-settings-page]
+  [data-settings-page="voice"]
+  :is(.settings-form > label, :where(#provider-choice)):not([hidden]) {
+  display: grid;
+  align-items: center;
+  gap: 6px;
+  grid-template-columns: minmax(0, auto) minmax(0, 1fr);
+  min-height: var(--settings-row);
+  --ui-select-size: var(--settings-type);
+  padding-block: 4px;
+  margin: 0;
+  border-bottom: 1px solid var(--halo-line);
+  font-size: var(--settings-type);
+  font-weight: 450;
+  color: var(--halo-ink);
+  letter-spacing: -0.01em;
+}
+:root[data-settings-page] [data-settings-page="voice"] .ui-select-mount {
+  min-width: 0;
+  justify-self: stretch;
+}
+:root[data-settings-page] [data-settings-page="voice"] .ui-select-trigger {
+  height: auto;
+  min-height: 44px;
+  padding: 6px 2px;
+  gap: 10px;
+  display: flex;
+  justify-content: end;
+  background: none;
+  color: var(--halo-accent);
+  font-size: var(--settings-type);
+  font-weight: 600;
+  text-align: right;
+  border: 0;
+  box-shadow: none;
+  backdrop-filter: none;
+}
+@media (hover: hover) {
+  :root[data-settings-page] [data-settings-page="voice"] .ui-select-trigger:hover {
+    background: var(--t3-row-hover);
+  }
+}
+:root[data-settings-page] [data-settings-page="voice"] .ui-select-trigger :first-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+:root[data-settings-page] [data-settings-page="voice"] .settings-form :is(.settings-note, small) {
+  display: block;
+  padding-block: 12px;
+  grid-column: 1 / -1;
+}
+:root[data-settings-page] [data-settings-page="voice"] label:has(#settings-speech-eagerness) {
+  display: block;
+  line-height: 1.35;
+  padding-block: 20px;
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+}
+.settings-summary {
+  margin: 16px calc(-1 * var(--settings-pad)) 0;
+  background: linear-gradient(155deg, var(--halo-panel), var(--halo-bg));
+  padding: 24px var(--settings-pad);
+  border-top: 1px solid var(--halo-line);
+  color: var(--halo-soft);
+  overflow-wrap: anywhere;
+}
+.settings-person {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  padding-bottom: 22px;
+}
+.settings-portrait {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 76px;
+  aspect-ratio: 1;
+  background: var(--halo-mist);
+  border: 1px solid var(--halo-edge);
+  border-radius: 50%;
+  color: var(--halo-accent);
+}
+.settings-portrait:is([data-persona="sky"], [data-persona="kate-public"]) {
+  background: var(--halo-kate) center/cover;
+}
+.settings-person h3 {
+  margin: 6px 0;
+  color: var(--halo-ink);
+  letter-spacing: -0.035em;
+  line-height: 1.1;
+  font-size: 28px;
+  font-weight: 650;
+}
+.settings-person .settings-kicker {
+  color: var(--halo-accent);
+}
+.settings-person p,
+.settings-summary p {
+  margin: 0;
+  color: var(--halo-soft);
+  font-size: 16px;
+}
+.settings-next {
+  padding: 22px 0;
+  border-top: 1px solid var(--halo-line);
+}
+.settings-next dl {
+  margin: 16px 0 0;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 14px 12px;
+  font-size: 16px;
+}
+.settings-next dt {
+  color: var(--halo-muted);
+}
+.settings-next dd {
+  text-align: right;
+  margin: 0;
+  color: var(--halo-ink);
+  font-weight: 600;
+}
+.settings-summary .settings-resume {
+  border-top: 1px solid var(--halo-line);
+  color: var(--halo-muted);
+  display: flex;
+  gap: 9px;
+  padding-top: 18px;
+  font-size: 15px;
+}
+.settings-resume svg {
+  flex: none;
+  margin-top: 3px;
+}
+
+@media (min-width: 1020px) {
+  :root[data-settings-page="voice"] {
+    --settings-side: clamp(265px, 27vw, 400px);
+  }
+  .settings-summary {
+    position: fixed;
+    inset: var(--settings-top) 0 0 auto;
+    margin: 0;
+    width: var(--settings-side);
+    padding: 24px max(22px, env(safe-area-inset-right)) calc(32px + env(safe-area-inset-bottom))
+      22px;
+    border: none;
+    border-left: 1px solid var(--halo-line);
+    overflow: auto;
+    overscroll-behavior: contain;
+  }
+  .settings-person {
+    flex-direction: column;
+    align-items: start;
+    padding-bottom: 32px;
+  }
+  .settings-portrait {
+    width: 92px;
+  }
+}
+@media (max-width: 729px) {
+  :root[data-settings-page] {
+    --settings-rail: 0px;
+    --settings-pad: 18px;
+    --settings-type: 16px;
+    --settings-row: 57px;
+    --settings-switcher-height: 56px;
+    --settings-top: calc(var(--titlebar-height) + var(--settings-switcher-height));
+  }
+  :root[data-settings-page]:has(#settings-panel) {
+    --settings-top: calc(50px + env(safe-area-inset-top) + var(--settings-switcher-height));
+  }
+  #settings-rail:not([hidden]) {
+    display: none;
+  }
+  :root[data-settings-page] #settings-switcher {
+    position: fixed;
+    display: block;
+    z-index: 72;
+    top: var(--titlebar-height);
+    left: 0;
+    right: 0;
+    color: var(--halo-ink);
+    background: var(--halo-panel);
+    border-bottom: 1px solid var(--halo-line);
+  }
+  :root[data-settings-page]:has(#settings-panel) #settings-switcher {
+    top: 0;
+  }
+  .settings-mobile-heading {
+    display: grid;
+    grid-template-columns: 1fr auto 1fr;
+    align-items: center;
+    padding: env(safe-area-inset-top) max(6px, env(safe-area-inset-right)) 0
+      max(6px, env(safe-area-inset-left));
+    height: calc(50px + env(safe-area-inset-top));
+    background: light-dark(var(--halo-bg), black);
+  }
+  .settings-mobile-heading button {
+    justify-self: start;
+  }
+  #settings-switcher button {
+    color: var(--halo-accent);
+    font-weight: 600;
+  }
+  .settings-picker {
+    display: flex;
+    align-items: center;
+    height: var(--settings-switcher-height);
+    padding-inline: max(8px, env(safe-area-inset-left)) max(8px, env(safe-area-inset-right));
+  }
+  #settings-switcher .settings-picker-trigger {
+    flex: 1;
+    gap: 13px;
+  }
+  .settings-picker-trigger svg:last-child {
+    margin-left: auto;
+  }
+  #settings-switcher .settings-picker-trigger[data-state="open"] svg:last-child {
+    transform: rotate(180deg);
+  }
+  :root[data-settings-page] #settings-section-title {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  #settings-scope {
+    font-size: 12px;
+  }
+  .halo-section-heading {
+    margin: 0 0 5px;
+  }
+  :root[data-settings-page] :is(#settings-panel, .settings-panel):not([hidden]) {
+    padding-top: 16px;
+  }
+  :root[data-settings-page] [data-settings-page="voice"] label:has(#settings-speech-eagerness) {
+    font-size: 19px;
+  }
+}
+@media (max-height: 480px) {
+  :root[data-settings-page] {
+    --settings-switcher-height: 46px;
+    --settings-row: 48px;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  #settings-rail button,
+  .settings-picker-trigger svg:last-child {
+    transition:
+      background 160ms ease,
+      color 160ms ease,
+      transform 180ms ease;
+  }
+  #settings-rail:not([hidden]),
+  #settings-switcher:not(:empty),
+  :root[data-settings-page] [data-settings-page]:not([data-inactive]) {
+    animation: settings-reveal 220ms var(--t3-ease-drawer);
+  }
+  @keyframes settings-reveal {
+    from {
+      opacity: 0;
+    }
+  }
+}
+@media (forced-colors: active) {
+  #settings-rail button[aria-current],
+  .settings-section-list .ui-menu-item[aria-current] {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+}

@@ -266,6 +266,7 @@ export async function renderAndroidPhoneLineSettings(options: {
   resultOutput: HTMLElement;
   personas: readonly AndroidPhoneLinePersonaOption[];
   currentDeviceId?: string;
+  enhance?(form: HTMLFormElement): void;
   get(): Promise<unknown>;
   put(body: PhoneLineSettingsUpdate): Promise<unknown>;
   getNativeAudioStatus?: () => Promise<NativeAudioStatus | null>;
@@ -339,7 +340,9 @@ export async function renderAndroidPhoneLineSettings(options: {
       if (choices.length === 0) {
         personaSelect.add(new Option(selectedPersonaId, selectedPersonaId, true, true));
       }
+      personaSelect.dataset.selectKind = "persona";
       const voiceSelect = document.createElement("select");
+      voiceSelect.dataset.selectKind = "voice";
       const voiceField = labelledControl(voiceLabel, voiceSelect);
       const syncVoices = (preferred?: string | null) => {
         const persona = personas.find((item) => item.id === personaSelect.value);
@@ -762,6 +765,7 @@ export async function renderAndroidPhoneLineSettings(options: {
     );
     section.append(form);
     root.append(section);
+    options.enhance?.(form);
   };
 
   render();

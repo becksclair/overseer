@@ -126,10 +126,9 @@ SOFTWARE.
   :is(
     .button,
     .ui-button,
-    .ui-select-trigger,
     .panel-close,
     .session-actions button,
-    :where(#new-session, #delete-all-sessions, #revoke, #settings button)
+    :where(#new-session, #delete-all-sessions, #revoke)
   ),
 .problem-report-dialog :is(header, .report-actions) > .ui-button {
   min-height: 32px;
@@ -258,17 +257,7 @@ button[data-glass-host]:focus-visible {
   visibility: hidden;
 }
 
-:is(
-  .session-library,
-  .settings-panel,
-  .devices-panel,
-  .plugins-panel,
-  .onepassword-panel,
-  .usage-panel,
-  #sessions-panel,
-  #settings-panel,
-  .problem-report-dialog
-) {
+:is(.session-library, #sessions-panel, .problem-report-dialog) {
   border: 1px solid var(--glass-edge);
   border-radius: 18px;
   padding: 16px 20px 20px;
@@ -284,18 +273,7 @@ button[data-glass-host]:focus-visible {
   --t3-foreground-muted: var(--glass-secondary);
   --t3-primary-text: var(--glass-accent);
 }
-:is(
-    .session-library,
-    .settings-panel,
-    .devices-panel,
-    .plugins-panel,
-    .onepassword-panel,
-    .usage-panel,
-    #sessions-panel,
-    .problem-report-dialog
-  )
-  h2,
-#settings-panel h2 {
+:is(.session-library, #sessions-panel, .problem-report-dialog) h2 {
   margin: 0;
   color: var(--glass-ink);
   font-size: 19px;
@@ -303,13 +281,8 @@ button[data-glass-host]:focus-visible {
   line-height: 34px;
   letter-spacing: -0.03em;
 }
-.session-library .session-library__heading,
-.settings-panel .settings-heading {
+.session-library .session-library__heading {
   align-items: center;
-}
-.settings-panel {
-  align-content: start;
-  gap: 14px;
 }
 :is(
     .settings-panel,
@@ -326,72 +299,6 @@ button[data-glass-host]:focus-visible {
   background: transparent;
   box-shadow: none;
   color: var(--glass-secondary);
-}
-.settings-panel :is(.settings-form, .learning-status) {
-  padding-bottom: 16px;
-  border-bottom: 1px solid var(--glass-edge);
-}
-.settings-panel :is(.learning-status h3, .chat-preferences legend) {
-  color: var(--glass-ink);
-  font-size: 14px;
-  font-weight: 600;
-}
-:is(.settings-panel, #settings-panel) .chat-preferences label {
-  font-size: 14px;
-}
-.settings-panel .chat-preferences {
-  margin: 0;
-  padding: 0;
-}
-.settings-panel .settings-form .ui-select-trigger,
-.phone-line-panel .ui-select-trigger {
-  background: var(--glass-field);
-  font-weight: 500;
-  height: 34px;
-}
-.settings-panel .settings-form .settings-note {
-  line-height: 1.45;
-  text-wrap: pretty;
-}
-.settings-panel .settings-form {
-  margin-top: 0;
-  gap: 8px;
-}
-.settings-panel .settings-form label {
-  display: grid;
-  align-items: center;
-  grid-template-columns: minmax(0, 1fr) minmax(140px, 62%);
-  gap: 12px;
-  min-height: 34px;
-  font-size: 14px;
-}
-.settings-problem {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px 8px;
-  grid-column: 1 / -1;
-  color: var(--halo-red, var(--glass-danger));
-  font-size: 13px;
-  line-height: 1.4;
-}
-.settings-problem[hidden] {
-  display: none;
-}
-.settings-problem span {
-  flex: 1 1 200px;
-}
-.settings-problem div {
-  display: flex;
-  gap: 8px;
-}
-.settings-panel .settings-form .button {
-  justify-self: end;
-  min-width: 108px;
-}
-.settings-panel .settings-link {
-  margin: 0;
-  background: var(--glass-clear);
 }
 .session-library .session-card,
 #sessions-panel .session-item {
@@ -413,8 +320,7 @@ button[data-glass-host]:focus-visible {
   font-size: 15px;
   font-weight: 600;
 }
-.session-library :is(.session-card__meta, .session-card__state, .session-library__status),
-.settings-panel :is(.settings-status, .settings-note) {
+.session-library :is(.session-card__meta, .session-card__state, .session-library__status) {
   font-size: 13px;
 }
 .problem-report-dialog .report-composer {
@@ -432,73 +338,27 @@ button[data-glass-host]:focus-visible {
   background: var(--glass-field);
   margin-bottom: 12px;
 }
-.settings-panel .settings-form .settings-problem .button {
-  min-height: 34px;
-  margin: 0;
-}
 .problem-report-dialog textarea:focus-visible {
   outline: 2px solid var(--t3-focus);
 }
 .problem-report-dialog .report-composer textarea::placeholder {
   color: var(--glass-secondary);
 }
-@media (min-width: 421px) {
-  .settings-panel .settings-form {
-    grid-template-columns: minmax(0, 1fr) auto;
-    align-items: center;
-    column-gap: 16px;
-  }
-  .settings-panel .settings-form label {
-    grid-column: 1 / -1;
-  }
-}
-@media (max-width: 420px) {
-  .settings-panel .settings-form label {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 6px;
-  }
-}
 @media (pointer: coarse) {
-  :is(
-      #sessions-panel,
-      #settings-panel,
-      .plugins-panel,
-      .onepassword-panel,
-      .usage-panel,
-      .problem-report-dialog,
-      .page-header,
-      .voice-stage
-    )
+  :is(#sessions-panel, .problem-report-dialog, .page-header, .voice-stage)
     button:not(.voice-toggle),
   .voice-stage button#report-problem {
     min-height: 34px;
     /* Expand the tap area without painting an oversized control. */
     position: relative;
   }
-  :is(
-      #sessions-panel,
-      #settings-panel,
-      .plugins-panel,
-      .onepassword-panel,
-      .usage-panel,
-      .problem-report-dialog,
-      .page-header,
-      .voice-stage
-    )
+  :is(#sessions-panel, .problem-report-dialog, .page-header, .voice-stage)
     button:not(:disabled, .session-row, .voice-toggle)::before {
     content: "";
     position: absolute;
     inset: -5px 0;
   }
-  :is(
-      #sessions-panel,
-      #settings-panel,
-      .plugins-panel,
-      .onepassword-panel,
-      .usage-panel,
-      .problem-report-dialog,
-      .page-header
-    )
+  :is(#sessions-panel, .problem-report-dialog, .page-header)
     :is(.panel-close, .ui-button--icon)::before {
     inset-inline: -5px;
   }

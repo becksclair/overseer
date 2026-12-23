@@ -139,7 +139,8 @@ describe("camera packaging and page", () => {
     const theme = await Bun.file(
       new URL("../../../packages/ui/src/theme.css", import.meta.url),
     ).text();
-    expect(theme.match(/--t3-live:/g)).toHaveLength(2);
+    expect(theme).toContain("--t3-live: var(--halo-red);");
+    expect(theme).toContain("--halo-red: light-dark(");
   });
 
   test("MediaPipe and ONNX identity WASM run strictly offline on isolated schemes and CSP", async () => {

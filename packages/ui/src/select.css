@@ -26,9 +26,7 @@ label.ui-select-field.ui-select-field:has(> .ui-select-mount > .ui-pacing):not([
   display: block;
 }
 
-/* `#_` matches nothing. It only lends the weight of an ID, to outrank glass.css's bordered control.
-   Clients adjust a field through `--ui-select-size` and `--ui-select-justify`. */
-:is(#_, .ui-select-mount) .ui-select-trigger.ui-select-trigger {
+.ui-select-mount .ui-select-trigger.ui-select-trigger {
   display: flex;
   align-items: center;
   justify-content: var(--ui-select-justify, flex-end);
@@ -262,7 +260,7 @@ label.ui-select-field.ui-select-field:has(> .ui-select-mount > .ui-pacing):not([
   gap: 5px;
   min-width: 0;
 }
-:is(#_, .ui-select-mount) .ui-voice-field .ui-select-trigger.ui-select-trigger {
+.ui-select-mount .ui-voice-field .ui-select-trigger.ui-select-trigger {
   flex: 0 1 auto;
   width: auto;
 }
@@ -525,7 +523,7 @@ dialog.ui-voice-dialog {
 .ui-pacing-note {
   position: absolute;
   right: 0;
-  bottom: calc(100% + 16px);
+  bottom: calc(100% + 19px);
   color: var(--pick-muted);
   font:
     12px/1.6 ui-monospace,

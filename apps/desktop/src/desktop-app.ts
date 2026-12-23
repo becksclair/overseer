@@ -19,6 +19,8 @@ import "./desktop-app.css";
 import "./ambient-app.css";
 import "./analysis-mode-ui.css";
 import "@overseer/ui/glass.css";
+import "@overseer/ui/settings-workspace.css";
+import { mountSettingsWorkspace } from "@overseer/ui/settings-workspace";
 import "@overseer/ui/voice-orb.css";
 import type { EventEnvelope, SessionCatalogStatus, SessionCatalogItem } from "@overseer/protocol";
 import {
@@ -1093,7 +1095,7 @@ function updatePhoneLineSummary(
   error?: string,
 ) {
   if (error) {
-    phoneLineSummary.textContent = "Unavailable — open to retry";
+    phoneLineSummary.textContent = "Phone line unavailable";
     return;
   }
   if (!setting) {
@@ -1281,7 +1283,6 @@ const voiceDefaultsForm = bindVoiceDefaults({
     note: element("#defaults-settings-form .settings-note"),
   },
   personas: privatePersonasForPicker,
-  modelLabel: (model) => `${model.label} (${model.id})`,
   status: setSettingsStatus,
   refreshSelect: refreshEnhancedSelect,
 });
@@ -1596,6 +1597,7 @@ mountIcon("#jump-latest-icon", ArrowDown);
 mountIcon("#cancel-task-icon", Square, 14);
 const chatMic = element<HTMLButtonElement>("#chat-mic");
 mountChatPreferences(element("#chat-preferences"));
+mountSettingsWorkspace(settingsPanel, () => running);
 async function readOperatorCapabilities(search?: string) {
   const result = await window.overseer.settings.capabilities(search, true);
   if (!result.available) throw new Error(result.reason);
@@ -3681,6 +3683,10 @@ async function startControl(options: { reconnect?: boolean; replayAll?: boolean 
   if (!sessionId) throw new Error("No session is selected for control connection");
   const afterSequence =
     mode === "resume" && !options.replayAll ? readSessionCursor(localStorage, sessionId) : 0;
+  if (mode === "start") {
+    await voiceDefaults.settled();
+    if (sessionSelection.sessionId !== sessionId) throw new Error("Selected conversation changed");
+  }
   const result = await window.overseer.control.connect({
     mode,
     sessionId,

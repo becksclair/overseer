@@ -471,3 +471,20 @@ describe("In this call and Next session", () => {
     stop();
   });
 });
+
+test("an unrelated settings refresh cannot delay starting a new session", async () => {
+  const pending = Promise.withResolvers<DefaultSettingsRecord>();
+  const defaults = createVoiceDefaults({
+    read: () => pending.promise,
+    write: () => {
+      throw new Error("unexpected write");
+    },
+    capabilities: () => capabilities,
+  });
+  const refresh = defaults.refresh();
+  await defaults.settled();
+  expect(defaults.view()).toBeUndefined();
+  pending.resolve({ revision: 1, settings: initial });
+  await refresh;
+  expect(defaults.view()?.saved.settings).toEqual(initial);
+});

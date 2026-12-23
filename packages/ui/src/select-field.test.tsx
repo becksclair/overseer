@@ -54,7 +54,7 @@ test("presents reply pacing as a radio group with the chosen pause", () => {
   expect(html).toContain('aria-label="Balanced (default)"');
   expect(html).toContain("width:60px");
   expect(html).toContain("<span>Marta</span>");
-  expect(html).toContain("Keeps a natural conversational pace. Default.");
+  expect(html).toContain("Keeps a natural conversational pace.");
 
   const described = PACING.map((option) => ({ ...option, description: "From the service." }));
   expect(markup("pacing", { options: described, value: "low" })).toContain("From the service.");

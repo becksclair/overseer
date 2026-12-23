@@ -48,6 +48,7 @@ import {
 import { installPanelScrollbar } from "./panel-scrollbar.ts";
 import QRCode from "qrcode";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { createRoot } from "react-dom/client";
 import {
   activeDevices,
@@ -723,17 +724,22 @@ function DesktopShell() {
   const standing = usePanelActive("standing");
   return (
     <>
-      <DeviceManagementPanel />
-      <ConnectionPanel />
-      <DesktopPluginsPanel />
-      <DesktopOnePasswordPanel />
-      <DesktopUsagePanel />
-      {standing && (
-        <StandingInstructionsPanel
-          api={standingApi}
-          className="devices-panel"
-          onBack={() => setPanel("settings")}
-        />
+      {createPortal(
+        <>
+          <DeviceManagementPanel />
+          <ConnectionPanel />
+          <DesktopPluginsPanel />
+          <DesktopOnePasswordPanel />
+          <DesktopUsagePanel />
+          {standing && (
+            <StandingInstructionsPanel
+              api={standingApi}
+              className="devices-panel"
+              onBack={() => setPanel("settings")}
+            />
+          )}
+        </>,
+        document.body,
       )}
       <nav className="app-chrome" aria-label="Application navigation">
         <DropdownMenu>

@@ -300,7 +300,8 @@ export function createVoiceDefaults(io: {
     },
     /** Resolves once every pick made so far is saved or needs attention. Never rejects. */
     async settled(): Promise<void> {
-      await queue;
+      // A background refresh alone must never hold up a new call.
+      if (flushing) await queue;
     },
   };
 }
