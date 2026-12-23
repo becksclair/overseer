@@ -427,11 +427,14 @@ test("a call that starts during the download still stops the swap", async () => 
 });
 
 /** An MCP server with one `send` tool. */
-function toolServer(): string {
+/** Serves the tools it is told to. Undefined means it is down. */
+function toolServer(tools: () => string[] | undefined = () => ["send"]): string {
   const server = Bun.serve({
     port: 0,
     hostname: "127.0.0.1",
     async fetch(request) {
+      const names = tools();
+      if (!names) return new Response(null, { status: 503 });
       if (request.method !== "POST") return new Response(null, { status: 405 });
       const body = (await request.json()) as { id?: number; method: string };
       if (body.id === undefined) return new Response(null, { status: 202 });
@@ -443,7 +446,7 @@ function toolServer(): string {
               serverInfo: { name: "test", version: "1" },
             }
           : body.method === "tools/list"
-            ? { tools: [{ name: "send", inputSchema: { type: "object" } }] }
+            ? { tools: names.map((name) => ({ name, inputSchema: { type: "object" } })) }
             : { content: [{ type: "text", text: "sent" }] };
       return Response.json({ jsonrpc: "2.0", id: body.id, result });
     },
@@ -451,6 +454,96 @@ function toolServer(): string {
   cleanups.push(() => server.stop(true));
   return `http://127.0.0.1:${server.port}/mcp`;
 }
+
+const savedTools = (w: ReturnType<typeof workspace>, plugin: string) =>
+  w.pool.getCachedTools({ plugin, server: "api" })?.map(({ name }) => name);
+
+test("a version that adds and removes tools replaces the old list", async () => {
+  const w = workspace();
+  const before = http(toolServer(() => ["archive", "send"]));
+  await w.install("mail", { version: "1.0.0", servers: before });
+  await w.pool.listTools({ plugin: "mail", server: "api" });
+  expect(savedTools(w, "mail")).toEqual(["archive", "send"]);
+
+  const after = http(toolServer(() => ["schedule", "send"]));
+  w.publish("mail", { version: "1.1.0", servers: after });
+  await w.run();
+  expect(savedTools(w, "mail")).toEqual(["schedule", "send"]);
+  expect((await w.summary("mail")).mcpServers[0]!.cachedTools).toEqual(["schedule", "send"]);
+});
+
+test("notices changed tools without a new version and keeps the last list of a server that is down", async () => {
+  const tools: Record<string, string[] | undefined> = {
+    mail: ["send"],
+    notes: ["write"],
+    quiet: ["read"],
+  };
+  const snapshots: PluginsSnapshot[] = [];
+  const w = workspace({ onChange: (snapshot) => void snapshots.push(snapshot) });
+  for (const name of Object.keys(tools)) {
+    await w.install(name, { version: "1.0.0", servers: http(toolServer(() => tools[name])) });
+    if (name !== "quiet") await w.pool.listTools({ plugin: name, server: "api" });
+  }
+  await w.run();
+  const grant = w.grants.get({ plugin: "mail", server: "api" });
+  const checksOnly = snapshots.length;
+
+  // Nothing changed, so only the marketplace check is announced.
+  await w.run();
+  expect(snapshots.length).toBe(checksOnly + 1);
+
+  tools.mail = ["reply", "send"];
+  tools.notes = undefined;
+  await w.run();
+  expect(savedTools(w, "mail")).toEqual(["reply", "send"]);
+  expect(savedTools(w, "notes")).toEqual(["write"]);
+  expect(snapshots.at(-1)!.plugins[0]!.mcpServers[0]!.cachedTools).toEqual(["reply", "send"]);
+  // Same grant and nothing torn down, so subagents and subscriptions carry on.
+  expect(w.grants.get({ plugin: "mail", server: "api" })?.id).toBe(grant!.id);
+  expect(w.invalidated).toEqual([]);
+  // A server nobody has used yet is left alone.
+  expect(savedTools(w, "quiet")).toBeUndefined();
+
+  tools.notes = ["erase"];
+  await w.run();
+  expect(savedTools(w, "notes")).toEqual(["erase"]);
+});
+
+test("checking for changed tools leaves a running subagent's connection alone", async () => {
+  let running = true;
+  let tools = ["send"];
+  const w = workspace({ busyReason: () => (running ? "Running." : undefined) });
+  await w.install("mail", { version: "1.0.0", servers: http(toolServer(() => tools)) });
+  await w.pool.listTools({ plugin: "mail", server: "api" });
+  tools = ["reply", "send"];
+  await w.run();
+  expect(w.pool.activeConnectionCount()).toBe(1);
+  expect(savedTools(w, "mail")).toEqual(["send"]);
+  running = false;
+  await w.run(MINUTE);
+  expect(savedTools(w, "mail")).toEqual(["reply", "send"]);
+});
+
+test("checking for changed tools waits for a tool call, even one waiting for approval", async () => {
+  let tools = ["send"];
+  const w = workspace();
+  await w.install("mail", { version: "1.0.0", servers: http(toolServer(() => tools)) });
+  await w.pool.listTools({ plugin: "mail", server: "api" });
+  const approval = Promise.withResolvers<boolean>();
+  const call = w.pool.callTool(
+    { plugin: "mail", server: "api" },
+    "send",
+    {},
+    { authorize: () => approval.promise },
+  );
+  tools = ["reply", "send"];
+  await w.run();
+  expect(savedTools(w, "mail")).toEqual(["send"]);
+  approval.resolve(true);
+  expect((await call).text).toBe("sent");
+  await w.run(MINUTE);
+  expect(savedTools(w, "mail")).toEqual(["reply", "send"]);
+});
 
 test("does not interrupt a tool call, including one waiting for approval", async () => {
   const url = toolServer();
@@ -798,6 +891,7 @@ test("does not ask an unreachable marketplace again to install what it listed be
         attempts.push(now / MINUTE);
         return "waiting" as const;
       },
+      refreshTools: async () => [],
     },
     now: () => now,
   });
@@ -828,6 +922,7 @@ test("backs off while a marketplace is unreachable and recovers on its own", asy
       },
       availableUpdates: async () => [],
       autoUpdate: async () => "current" as const,
+      refreshTools: async () => [],
     },
     now: () => now,
   });

@@ -13,19 +13,24 @@ function retryDelayMs(failures: number): number {
 type Attempt = { failures: number; nextAtMs: number };
 
 /**
- * Keeps marketplace catalogs fresh and installed plugins current. Marketplaces and plugins each
+ * Keeps marketplace catalogs, installed plugins and the tools their servers offer current. Marketplaces and plugins each
  * carry their own schedule, so one failure never holds up the rest.
  */
 export class PluginAutoUpdater {
   readonly #marketplaces = new Map<string, Attempt>();
   readonly #plugins = new Map<string, Attempt & { version: string }>();
+  #toolsDueAtMs = 0;
+  #busyWithTools: ReadonlySet<string> = new Set();
   #timer?: ReturnType<typeof setInterval>;
   #running?: Promise<void>;
   readonly #abort = new AbortController();
 
   constructor(
     private readonly options: {
-      manager: Pick<PluginManager, "refreshMarketplace" | "availableUpdates" | "autoUpdate">;
+      manager: Pick<
+        PluginManager,
+        "refreshMarketplace" | "availableUpdates" | "autoUpdate" | "refreshTools"
+      >;
       stateStore: Pick<PluginStateStore, "listMarketplaces">;
       now?: () => number;
       onError?: (error: unknown) => void;
@@ -91,6 +96,14 @@ export class PluginAutoUpdater {
             : PLUGIN_UPDATE_CHECK_MS;
       this.#plugins.set(plugin, { version, failures, nextAtMs: now() + delayMs });
     }
+    if (signal.aborted) return;
+
+    // Plugins that were busy are asked again every minute, the rest every hour.
+    const due = now() >= this.#toolsDueAtMs;
+    if (!due && this.#busyWithTools.size === 0) return;
+    if (due) this.#toolsDueAtMs = now() + PLUGIN_UPDATE_CHECK_MS;
+    const only = due ? undefined : this.#busyWithTools;
+    this.#busyWithTools = new Set(await manager.refreshTools({ only, signal }));
   }
 
   /** Cancels downloads. A swap that already started finishes first. */

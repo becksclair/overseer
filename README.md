@@ -968,6 +968,11 @@ Updates wait while a call, a task or one of the plugin's own tool calls is runni
 leaves the old version in place and never affects other plugins. A plugin is skipped if its
 marketplace entry has no version or it was installed from somewhere else.
 
+A remote server can change its tools without a new plugin version. The hourly check refetches the
+tools of every enabled remote server that has been used, whichever marketplace it came from. It
+skips a plugin while it is in use and tries again a minute later. If a server is down or signed out,
+its last known tools stay.
+
 Uninstalling a plugin, or replacing it from a different source, removes its approved secrets.
 Updating a plugin from another marketplace removes them only for servers whose address or command
 changed.
