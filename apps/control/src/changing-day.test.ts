@@ -555,6 +555,19 @@ test("midnight brings the new day into range and tells her the time", async () =
   expect(update).not.toContain("Late film");
 });
 
+test("the time she would give is never more than about two minutes old", async () => {
+  const day = await startDay();
+  await day.call();
+  await settled();
+  day.take();
+  setSystemTime(Date.parse(at("09:03")));
+  await day.speak();
+  await day.speak();
+  const [clock, ...more] = day.take();
+  expect(clock?.content).toMatch(/^Local date and time now: Wednesday.* 9:03/u);
+  expect(more).toEqual([]);
+});
+
 test("messages that were edited, answered or deleted stop being pending", async () => {
   const day = await startDay({ calendarShared: false });
   day.world.chats = [

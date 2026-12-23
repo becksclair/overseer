@@ -222,8 +222,6 @@ type Slot = {
   unsupported: boolean;
   /** She was told that nothing is left. */
   knownEmpty: boolean;
-  /** What was last reported to `onDelivered`. */
-  coverage?: "complete" | "partial";
   withdrawnAtMs?: number;
   /** The session instructions carry a copy, which outlives compaction. */
   instructed: boolean;
@@ -361,6 +359,8 @@ export class AmbientSlots implements AmbientContext {
   readonly #gone = new Set<string>();
   /** The same for what changed between the previous call and this one. */
   readonly #since = new Set<string>();
+  /** What the model held when that was last passed on. */
+  #reported?: string;
   #firstSpeechMs?: number;
   #held = false;
   #closed = false;
@@ -371,7 +371,7 @@ export class AmbientSlots implements AmbientContext {
       device?: CallDevice["kind"];
       totals?: AmbientTotals;
       send: (message: AmbientMessage) => void;
-      /** What the model holds changed. Recompute anything derived from it, such as coverage. */
+      /** What `knowledge` returns changed. Also look after `started` and `compacted`. */
       onDelivered?: () => void;
       /** What the previous call ended with. */
       earlier?: ReadonlyMap<AmbientSource, AmbientMemory>;
@@ -476,6 +476,7 @@ export class AmbientSlots implements AmbientContext {
     }
     if (speaking) this.firstSpeech();
     for (const slot of this.#slots.values()) this.#flush(slot);
+    this.#reported = this.#coverages();
   }
 
   hold() {
@@ -501,6 +502,7 @@ export class AmbientSlots implements AmbientContext {
     }
     this.#gone.clear();
     for (const slot of this.#slots.values()) this.#flush(slot);
+    this.#reported = this.#coverages();
   }
 
   /** The latest usable contents of each source, for a session that starts from its instructions. */
@@ -535,11 +537,15 @@ export class AmbientSlots implements AmbientContext {
       : "partial";
   }
 
+  #coverages() {
+    return [...this.#slots.values()].map((slot) => `${slot.source} ${this.#coverage(slot)}`).join();
+  }
+
   /** What the model holds may have changed. An unchanged look costs nothing more. */
-  #report(slot: Slot) {
-    const coverage = this.#coverage(slot);
-    if (slot.coverage === coverage) return;
-    slot.coverage = coverage;
+  #report() {
+    const coverages = this.#coverages();
+    if (this.#reported === coverages) return;
+    this.#reported = coverages;
     this.options.onDelivered?.();
   }
 
@@ -715,7 +721,7 @@ export class AmbientSlots implements AmbientContext {
     const { brief, texts, settle } = next;
     if (brief === undefined) {
       settle();
-      this.#report(slot);
+      this.#report();
       this.#resume();
       return;
     }
@@ -741,7 +747,7 @@ export class AmbientSlots implements AmbientContext {
         slot.pending = undefined;
         pending.settle();
         this.#record(slot, texts, path, Buffer.byteLength(brief));
-        this.#report(slot);
+        this.#report();
         this.#resume();
       },
     });

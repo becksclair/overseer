@@ -18,6 +18,7 @@ import {
   type WhatsAppRead,
   type WhatsAppUpdate,
 } from "./whatsapp-awareness.ts";
+import { formatSpokenLocalDateTime } from "./spoken-clock.ts";
 import { VoiceScenes } from "./voice-scenes.ts";
 import { SQLiteError } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
@@ -775,7 +776,7 @@ export type OperatorRuntimeOptions = Omit<
       voiceSessionId: string;
       providerSessionId: string;
       brief: string;
-      trust?: "untrusted" | "owner_memory";
+      trust?: "untrusted" | "owner_memory" | "daemon";
     }): void;
     /** Silent owner whisper-steer injected into an active SkyPhone call. */
     deliverPhoneWhisper?(input: {
@@ -1298,8 +1299,8 @@ type CallAmbient = BriefingCall & {
 };
 /** Google Calendar and WhatsApp do not announce edits. While Bex talks, they are asked this often. */
 const ASK_AGAIN_MS = 2 * 60_000;
-/** Midnight falls on such a boundary in nearly every time zone. */
-const clockPeriod = (ms: number) => Math.floor(ms / (30 * 60_000));
+/** She has no clock, so she is told the time this often too. Midnight falls on such a boundary. */
+const clockPeriod = (ms: number) => Math.floor(ms / ASK_AGAIN_MS);
 const deviceOf = (device?: CallDevice) => JSON.stringify([device?.kind, device?.name]);
 
 /** Instant Connect may stop short of the whole briefing. Its chunks can split a line anywhere. */
@@ -9981,13 +9982,17 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     ambient.slots.prune();
     if (clockPeriod(now) !== clockPeriod(ambient.clockAtMs)) {
       ambient.clockAtMs = now;
-      if (connection.callDevice?.timeZone)
+      const timeZone = connection.callDevice?.timeZone;
+      const locale = resolveSessionLocale(sessionId);
+      if (timeZone)
         options.openAiRealtime?.addBackground?.({
           voiceSessionId: sessionId,
           providerSessionId,
-          brief: service.conversationDeviceContext(sessionId, undefined, connection.callDevice),
+          brief: controlPrompts(locale).clockNow(
+            formatSpokenLocalDateTime(now, { timeZone, locale, includeYear: true }).formatted,
+          ),
           volatile: true,
-          trust: "owner_memory",
+          trust: "daemon",
           isCurrent: () =>
             openAiConnections.get(sessionId) === connection && ambient.clockAtMs === now,
         });

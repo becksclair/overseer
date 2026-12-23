@@ -25,7 +25,7 @@ describe("GPT-Live owner context integration", () => {
       voiceSessionId: string;
       providerSessionId: string;
       brief: string;
-      trust?: "untrusted" | "owner_memory";
+      trust?: "untrusted" | "owner_memory" | "daemon";
     }> = [];
     let callCounter = 0;
 
@@ -77,7 +77,7 @@ describe("GPT-Live owner context integration", () => {
         voiceSessionId: string;
         providerSessionId: string;
         brief: string;
-        trust?: "untrusted" | "owner_memory";
+        trust?: "untrusted" | "owner_memory" | "daemon";
       }) {
         backgrounds.push(input);
       },
@@ -486,7 +486,7 @@ describe("GPT-Live owner context integration", () => {
       voiceSessionId: string;
       providerSessionId: string;
       brief: string;
-      trust?: "untrusted" | "owner_memory";
+      trust?: "untrusted" | "owner_memory" | "daemon";
     }> = [];
     const dispatchedPrompts: string[] = [];
     let liveRecallHits = 0;
@@ -548,7 +548,7 @@ describe("GPT-Live owner context integration", () => {
         voiceSessionId: string;
         providerSessionId: string;
         brief: string;
-        trust?: "untrusted" | "owner_memory";
+        trust?: "untrusted" | "owner_memory" | "daemon";
       }) {
         backgrounds.push(input);
       },
@@ -902,7 +902,7 @@ describe("GPT-Live owner context integration", () => {
       const ledger = new Ledger(":memory:");
       type Background = {
         brief: string;
-        trust?: "untrusted" | "owner_memory";
+        trust?: "untrusted" | "owner_memory" | "daemon";
         volatile?: boolean;
         isCurrent?: () => boolean;
         onSent?: () => void;
@@ -1279,7 +1279,7 @@ test("speaks a confirmed price once to the originating owner after hanging up", 
     calls.push(number);
     return { ok: true, commandId: "simulated", timestamp: new Date().toISOString() };
   };
-  const nudges: { voiceSessionId: string; content?: string }[] = [];
+  const nudges: object[] = [];
   const runtime = await createOperatorRuntime({
     ledger,
     port: 0,
@@ -1298,8 +1298,8 @@ test("speaks a confirmed price once to the originating owner after hanging up", 
       async sendFunctionOutput() {},
       closeCall() {},
       closeAll() {},
-      enqueueIdleNudge({ voiceSessionId, content }) {
-        nudges.push({ voiceSessionId, content: typeof content === "string" ? content : content() });
+      enqueueIdleNudge({ content, ...nudge }) {
+        nudges.push({ ...nudge, content: typeof content === "string" ? content : content() });
         return true;
       },
     },

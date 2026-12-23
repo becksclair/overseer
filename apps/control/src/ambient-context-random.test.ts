@@ -75,9 +75,13 @@ function randomDay(seed: number) {
       }
     }
   };
-  const slots = new AmbientSlots({
+  /** What the turn check was last told that she knows. */
+  let known = "";
+  const note = () => (known = JSON.stringify(slots.knowledge()));
+  const slots: AmbientSlots = new AmbientSlots({
     locale: "en",
     clock: () => now,
+    onDelivered: note,
     send: (message) => void queue.push({ message, lines: message.brief.split("\n") }),
   });
 
@@ -110,6 +114,7 @@ function randomDay(seed: number) {
     instructed = copy(believed);
     log.push(`${now} start ${[...believed.keys()].join()}`);
     slots.started(included);
+    note();
   };
 
   slots.hold();
@@ -132,6 +137,7 @@ function randomDay(seed: number) {
       log.push(`${now} compacted`);
       believed = copy(instructed);
       slots.compacted();
+      note();
     } else if (action < 0.76) {
       if (slots.held) start();
       else slots.hold();
@@ -149,6 +155,7 @@ function randomDay(seed: number) {
   const truth = [...new Set([...shared.values()].flat())].toSorted().join();
   const heard = [...believed.keys()].toSorted().join();
   if (heard !== truth) problems.push(`believes ${heard}, but ${truth} is true`);
+  if (known !== JSON.stringify(slots.knowledge())) problems.push(`the turn check has ${known}`);
   return problems.length ? [...log, ...problems].join("\n") : undefined;
 }
 

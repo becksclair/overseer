@@ -6717,23 +6717,28 @@ export class OpenAiLiveGateway {
      * `"untrusted"` (default) marks the call as having received private/third-party external data
      * so subsequent assistant replies are excluded from automatic Hindsight capture.
      * `"owner_memory"` is reserved for facts already in the owner's own memory/dossier.
+     * `"daemon"` is the daemon's own wording, such as the time, and needs no fence around it.
      */
-    trust?: "untrusted" | "owner_memory";
+    trust?: "untrusted" | "owner_memory" | "daemon";
   }): void {
     const call = this.calls.get(input.voiceSessionId);
     if (!call || call.closed || call.providerSessionId !== input.providerSessionId) return;
     const brief = trimmed(input.brief);
     if (!brief) return;
-    if (input.trust !== "owner_memory") {
+    const preserveCapture = input.trust === "owner_memory" || input.trust === "daemon";
+    if (!preserveCapture) {
       delete call.onStored;
       call.ordinary?.privateContext();
     }
     // Bound each complete, independently fenced append. Queue every part for
     // this same call so a broken socket never drops the end of a finding.
     const prompts = openAiPrompts(call.locale);
-    const preserveCapture = input.trust === "owner_memory";
-    const header = preserveCapture ? prompts.addMemoryHeader : prompts.addBackgroundHeader;
-    const end = preserveCapture ? prompts.addMemoryFooter : prompts.addBackgroundFooter;
+    const [header, end] =
+      input.trust === "daemon"
+        ? ["", ""]
+        : preserveCapture
+          ? [prompts.addMemoryHeader, prompts.addMemoryFooter]
+          : [prompts.addBackgroundHeader, prompts.addBackgroundFooter];
     const room = MAX_APPEND_CHARS - byteLength(header + end);
     // Pointer payloads have already been scrubbed and nonce-fenced. Escape
     // the outer wrapper only, not the inner opening and closing delimiters.
