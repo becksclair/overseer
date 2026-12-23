@@ -275,8 +275,12 @@ export type PendingOutboundCallContext = Readonly<{
   callModel?: OperatorModelSelection;
 }>;
 
+/** The slot as the calendar returned it after saving, never as the caller requested it. */
+type SavedCalendarEvent = Readonly<{ start?: string; end?: string }>;
+
 export type ActiveOutboundErrandSession = PendingOutboundCallContext & {
   phoneSessionId: string;
+  savedEvent?: SavedCalendarEvent;
   connectedAt: string;
   ending?: boolean;
   escalated: boolean;
@@ -298,6 +302,9 @@ export type OutboundCallOutcome = Readonly<{
   etaOrTime?: string;
   date?: string;
   informationOnly?: boolean;
+  agreement?: PhoneOutcomeExtraction["agreement"];
+  /** What the calendar save actually did. Absent when none was attempted. */
+  calendar?: SavedCalendarEvent & { status: "saved" | "earlier" | "failed" | "unknown" };
   price?: string;
   terms?: string;
   partNumber?: string;
@@ -1272,6 +1279,7 @@ function buildOutcomeFromExtraction(
     status: classificationToLegacyStatus(extraction.classification),
     classification: extraction.classification,
     errandState: extraction.errandState,
+    ...(extraction.agreement ? { agreement: extraction.agreement } : {}),
     venueName: errandMeta.venueName,
     phoneNumber: errandMeta.phoneNumber,
     goal: errandMeta.goal,
@@ -1350,6 +1358,67 @@ function extractStructuredOutcomeFromTranscript(
   };
 }
 
+/** The reviewer needs the day of the call to check "tomorrow" against a stated date. */
+function callDate(iso: string): string {
+  return new Intl.DateTimeFormat("en-GB", { dateStyle: "full", timeStyle: "short" }).format(
+    new Date(iso),
+  );
+}
+
+function calendarParts(value?: string) {
+  // Show the clock time saved with its offset, wherever this host runs.
+  const local = value && /^\d{4}-\d\d-\d\dT\d\d:\d\d/u.test(value) && !value.endsWith("Z");
+  const at = new Date(local ? `${value.slice(0, 16)}Z` : (value ?? ""));
+  if (Number.isNaN(at.getTime())) return undefined;
+  const format = (options: Intl.DateTimeFormatOptions) =>
+    new Intl.DateTimeFormat("en-GB", { ...options, ...(local && { timeZone: "UTC" }) }).format(at);
+  return { day: format({ dateStyle: "full" }), time: format({ timeStyle: "short" }) };
+}
+
+function formatCalendarLine({
+  calendar,
+  classification,
+  agreement,
+}: OutboundCallOutcome): string | undefined {
+  if (!calendar) return undefined;
+  if (calendar.status === "failed") return "- Calendar: The event could not be saved.";
+  if (calendar.status === "unknown")
+    return "- Calendar: A save was started, but its result is unknown. Check the calendar.";
+  const start = calendarParts(calendar.start);
+  const end = calendarParts(calendar.end);
+  const until = end && (end.day === start?.day ? end.time : `${end.day}, ${end.time}`);
+  const slot = start ? ` for ${start.day}, ${start.time}${until ? `–${until}` : ""}` : "";
+  const agreed =
+    classification === "confirmed" || classification === "partial" || agreement === "unchecked";
+  const earlier = calendar.status === "earlier";
+  return [
+    earlier
+      ? "- Calendar: An event was already saved for this errand."
+      : `- Calendar: Event saved${slot}.`,
+    !agreed
+      ? "The booking itself is not confirmed, so check whether the event should stay."
+      : earlier
+        ? "Check that its time still matches."
+        : undefined,
+  ]
+    .filter(Boolean)
+    .join(" ");
+}
+
+/** Dates and prices heard in a refusal are not the terms of anything. */
+function agreedTerms(outcome: OutboundCallOutcome): string | undefined {
+  return outcome.classification === "declined" ? undefined : outcome.acceptedTermsSummary;
+}
+
+/** The inbox shows one text, so what is still open and what was saved belong in it. */
+function inboxDetail(outcome: OutboundCallOutcome): string {
+  const { classification, openQuestion, notes } = outcome;
+  const open = classification === "uncertain" || classification === "escalated";
+  return [open ? openQuestion : undefined, formatCalendarLine(outcome)?.slice(2), notes]
+    .filter(Boolean)
+    .join(" ");
+}
+
 function formatOwnerSummaryMessage(
   outcome: OutboundCallOutcome,
   options?: { isCallback?: boolean },
@@ -1365,29 +1434,44 @@ function formatOwnerSummaryMessage(
     escalated: "Needs your input",
     failed: "Failed",
   };
+  const label =
+    outcome.classification === "uncertain"
+      ? outcome.agreement === "none"
+        ? "Still open"
+        : outcome.agreement === "unchecked"
+          ? "Agreed, details unchecked"
+          : "Needs verification"
+      : outcome.classification === "declined"
+        ? "Declined"
+        : statusLabel[outcome.status];
+  const calendarLine = formatCalendarLine(outcome);
   const prefix = options?.isCallback ? "Callback update" : "Outbound call summary";
   const lines = [
-    `${prefix} — ${outcome.venueName} (${outcome.classification === "uncertain" ? "Needs verification" : statusLabel[outcome.status]})`,
+    `${prefix} — ${outcome.venueName} (${label})`,
     `- Goal: ${outcome.goal}`,
     `- Number: ${outcome.phoneNumber}`,
   ];
-  if (outcome.confirmationReference) {
-    lines.push(`- Reference: ${outcome.confirmationReference}`);
+  const summary = agreedTerms(outcome);
+  // A callback's summary already joins these terms in one line.
+  const terms: Partial<OutboundCallOutcome> =
+    outcome.classification === "declined" || (options?.isCallback && summary) ? {} : outcome;
+  if (terms.confirmationReference) {
+    lines.push(`- Reference: ${terms.confirmationReference}`);
   }
-  if (outcome.date) {
-    lines.push(`- Date: ${outcome.date}`);
+  if (terms.date) {
+    lines.push(`- Date: ${terms.date}`);
   }
-  if (outcome.etaOrTime) {
-    lines.push(`- ETA / Time: ${outcome.etaOrTime}`);
+  if (terms.etaOrTime) {
+    lines.push(`- ETA / Time: ${terms.etaOrTime}`);
   }
-  if (outcome.price) {
-    lines.push(`- Price: ${outcome.price}`);
+  if (terms.price) {
+    lines.push(`- Price: ${terms.price}`);
   }
-  if (options?.isCallback && outcome.acceptedTermsSummary)
-    lines.push("- " + outcome.acceptedTermsSummary);
+  if (options?.isCallback && summary) lines.push("- " + summary);
   if (outcome.callbackWindowText) {
     lines.push(`- Callback window: ${outcome.callbackWindowText}`);
   }
+  if (calendarLine) lines.push(calendarLine);
   if (outcome.openQuestion) {
     lines.push(`- Open: ${outcome.openQuestion}`);
   }
@@ -2059,6 +2143,7 @@ type InboundCallbackSessionState = {
   confirmedAppointmentStatement?: string;
   attemptedMatch?: boolean;
   startedAt: string;
+  savedEvent?: SavedCalendarEvent;
 };
 
 /**
@@ -2439,6 +2524,13 @@ export class OutboundErrandOrchestrator {
           if (createdEventId) {
             const completedAt = this.#now().toISOString();
             this.#store.completeEffect(effectKey, createdEventId, completedAt);
+            const { start, end } = (result as { data: { start?: unknown; end?: unknown } }).data;
+            const session = inbound ?? boundActive;
+            if (session)
+              session.savedEvent = {
+                ...(typeof start === "string" ? { start } : {}),
+                ...(typeof end === "string" ? { end } : {}),
+              };
             this.#store.updateErrand(errandId, {
               calendarEventId: createdEventId,
               updatedAt: completedAt,
@@ -2453,6 +2545,15 @@ export class OutboundErrandOrchestrator {
         }
       },
     };
+  }
+
+  #calendarResult(errandId: string, event?: SavedCalendarEvent): OutboundCallOutcome["calendar"] {
+    const effect = this.#store.getEffect(`calendar_upsert:${errandId}`);
+    if (!effect) return undefined;
+    // Only one event is created per errand, so a later call may find an earlier one.
+    if (effect.status === "completed")
+      return event ? { status: "saved", ...event } : { status: "earlier" };
+    return { status: effect.status === "failed" ? "failed" : "unknown" };
   }
 
   /** Queued owner callbacks waiting for an active cellular call to hang up before dialing Bex. */
@@ -4534,6 +4635,7 @@ export class OutboundErrandOrchestrator {
         );
         review =
           (await judge({
+            callDate: callDate(active.connectedAt),
             goal: active.brief.goal,
             authority: active.brief.mandate?.action,
             partySize: active.brief.mandate?.partySize,
@@ -4592,8 +4694,10 @@ export class OutboundErrandOrchestrator {
           ? await sanitizeMemoryForHindsightRetention(rawOutcome.learnedMemory, scrubOpts)
           : undefined;
 
+      const calendar = this.#calendarResult(active.errandId, active.savedEvent);
       const outcome: OutboundCallOutcome = pendingOutcome ?? {
         ...rawOutcome,
+        ...(calendar ? { calendar } : {}),
         ...(scrubbedConfirmationRef ? { confirmationReference: scrubbedConfirmationRef } : {}),
         ...(scrubbedEta ? { etaOrTime: scrubbedEta } : {}),
         ...(scrubbedDate ? { date: scrubbedDate } : {}),
@@ -4792,6 +4896,7 @@ export class OutboundErrandOrchestrator {
           }),
         nowIso,
       );
+      const agreed = agreedTerms(outcome);
       const inboxResult = await this.#upsertInboxItemIdempotent(persistedErrand, attemptKey, {
         kind: outcome.classification === "escalated" ? "owner_decision" : "call_summary",
         priority:
@@ -4801,9 +4906,7 @@ export class OutboundErrandOrchestrator {
         callSessionId: active.phoneSessionId,
         title: truncateChars(`${outcome.venueName} — ${outcome.classification}`, 160),
         summary: truncateChars(
-          outcome.acceptedTermsSummary
-            ? `${outcome.acceptedTermsSummary} (${outcome.notes})`
-            : outcome.notes,
+          agreed ? `${agreed} (${inboxDetail(outcome)})` : inboxDetail(outcome),
           1_100,
         ),
         lockScreenSummary:
@@ -4812,7 +4915,7 @@ export class OutboundErrandOrchestrator {
             : outcome.classification === "confirmed"
               ? "Phone errand confirmed"
               : "Phone errand update ready",
-        agreements: outcome.acceptedTermsSummary ? [outcome.acceptedTermsSummary] : [],
+        agreements: agreed ? [agreed] : [],
         openItems: outcome.openQuestion ? [outcome.openQuestion] : [],
         scrubbedTranscript,
       });
@@ -5021,6 +5124,7 @@ export class OutboundErrandOrchestrator {
         );
         if (turns.length)
           review = await judge({
+            callDate: callDate(inboundState?.startedAt ?? nowIso),
             goal: matchedErrand.goal,
             privateObjective: await scrubObjective(snapshot, scrubOpts),
             details: matchedErrand.brief?.orderOrDetails,
@@ -5090,8 +5194,10 @@ export class OutboundErrandOrchestrator {
           : undefined;
 
       const savedOutcome = this.#store.pendingOutcome(input.phoneSessionId);
+      const calendar = this.#calendarResult(matchedErrand.errandId, inboundState?.savedEvent);
       const outcome: OutboundCallOutcome = savedOutcome ?? {
         ...rawOutcome,
+        ...(calendar ? { calendar } : {}),
         informationOnly:
           matchedErrand.brief?.mandate?.action === "information" || review?.verdict === "answered",
         ...(scrubbedConfirmationRef ? { confirmationReference: scrubbedConfirmationRef } : {}),
@@ -5202,22 +5308,21 @@ export class OutboundErrandOrchestrator {
           }),
         nowIso,
       );
+      const agreed = agreedTerms(outcome);
       const inboxRes = await this.#upsertInboxItemIdempotent(updatedErrand, effectSuffix, {
         kind: "callback_update",
         priority: isResolved ? "normal" : "high",
         callSessionId: input.phoneSessionId,
         title: truncateChars(`${updatedErrand.venueName} called back`, 160),
         summary: truncateChars(
-          outcome.acceptedTermsSummary
-            ? `${outcome.acceptedTermsSummary} — ${outcome.notes}`
-            : outcome.notes,
+          agreed ? `${agreed} — ${inboxDetail(outcome)}` : inboxDetail(outcome),
           1_100,
         ),
         lockScreenSummary:
           outcome.classification === "confirmed"
             ? "Callback received — errand confirmed"
             : "Callback update received",
-        agreements: outcome.acceptedTermsSummary ? [outcome.acceptedTermsSummary] : [],
+        agreements: agreed ? [agreed] : [],
         openItems: isResolved ? [] : outcome.openQuestion ? [outcome.openQuestion] : [],
         scrubbedTranscript,
       });
