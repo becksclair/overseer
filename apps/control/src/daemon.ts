@@ -115,6 +115,7 @@ import {
   anthropicFromEnvironment,
   brainFromEnvironment,
   fireworksKeyFromEnvironment,
+  fireworksServiceTierFromEnvironment,
   OperatorDrivers,
   ollamaCloudFromEnvironment,
 } from "./operator-drivers.ts";
@@ -472,6 +473,7 @@ async function startDaemon(
       provider: event.provider,
       model: event.model,
       servedModel: event.servedModel,
+      serviceTier: event.serviceTier,
       providerSessionId: event.providerSessionId,
       inputTokens: event.inputTokens,
       cachedInputTokens: event.cachedInputTokens,
@@ -1053,6 +1055,7 @@ async function startDaemon(
                 ? [process.env.OVERSEER_BRAIN_CREDENTIALS]
                 : [],
             ),
+            fireworksServiceTierFromEnvironment(process.env),
           ),
         }
       : {}),

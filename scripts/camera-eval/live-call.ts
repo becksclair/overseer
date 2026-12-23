@@ -281,7 +281,7 @@ async function main(): Promise<void> {
       ledger.record({ run, model: "gpt-live-1.2", calls: 2, usd, estimated: true });
       ledger.record({
         run,
-        model: "deepseek-v4p1-flash-1214-ultrafast",
+        model: "deepseek-v4p1-flash-1214",
         calls: 1,
         usd: minutes * USD_PER_CAMERA_MINUTE,
         estimated: true,

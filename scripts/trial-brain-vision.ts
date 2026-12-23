@@ -16,6 +16,7 @@ import {
 } from "../packages/brain-operator/src/index.ts";
 import {
   computerObservation,
+  fireworksServedModel,
   skyCuaObserveTool,
   type OperatorToolBinding,
 } from "../packages/operator-contract/src/index.ts";
@@ -376,6 +377,7 @@ export function visionTrial(
       );
       const body = JSON.parse(init.body) as {
         model?: unknown;
+        service_tier?: unknown;
         reasoning_effort?: unknown;
         stream?: unknown;
         messages?: Msg[];
@@ -383,7 +385,8 @@ export function visionTrial(
         tool_choice?: unknown;
       };
       check(
-        body.model === FIREWORKS_BRAIN_MODEL &&
+        body.model === fireworksServedModel(FIREWORKS_BRAIN_MODEL) &&
+          body.service_tier === "priority" &&
           body.reasoning_effort === "high" &&
           body.stream === true &&
           Array.isArray(body.messages),
@@ -603,6 +606,7 @@ export async function runVisionTrial(options: {
   const records: BrainTranscriptRecord[] = [];
   const managerOptions = {
     fireworksKeyFile: options.fireworksKeyFile,
+    fireworksServiceTier: "priority" as const,
     ...(options.fireworksTestBaseUrl && { fireworksTestBaseUrl: options.fireworksTestBaseUrl }),
     systemPrompt: challenge.systemPrompt,
     transcripts: {

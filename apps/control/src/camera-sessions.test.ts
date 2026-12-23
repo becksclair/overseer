@@ -17,6 +17,7 @@ import {
   CAMERA_LOG_HEADER,
   CameraSessionManager,
   CameraSessions,
+  createCameraExaminer,
   lookTwice,
   type CameraNote,
   type CameraUpload,
@@ -2467,6 +2468,39 @@ describe("CameraSessions ($0-idle ring, unified sender state, metering, swap con
 
     cameras.closeSession("call-1");
   });
+});
+
+test("the camera examiner stays on Ultrafast unless a cheaper tier is chosen", async () => {
+  const served = "accounts/fireworks/models/deepseek-v4p1-flash-1214";
+  const router = "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast";
+  for (const [tier, model] of [
+    [undefined, router],
+    ["priority", served],
+  ] as const) {
+    const bodies: Array<Record<string, unknown>> = [];
+    const receipts: AuxiliaryUsage[] = [];
+    const examiner = createCameraExaminer(async () => "fw_fixture", tier, (async (_url, init) => {
+      bodies.push(JSON.parse(String(init?.body)));
+      const choice = { delta: { content: "a cup" }, finish_reason: "stop" };
+      const usage = { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 };
+      return new Response(
+        `data: ${JSON.stringify({ id: "look", choices: [choice], usage })}\n\ndata: [DONE]\n\n`,
+      );
+    }) as typeof fetch);
+    const cameras = new CameraSessions({
+      note: () => true,
+      examiner,
+      onExaminerUsage: (usage) => receipts.push(usage),
+    });
+    try {
+      cameras.frame(upload(0));
+      await cameras.ask("call-1", "What is it?", { plan: UNSPECIFIED_RECALL_PLAN });
+    } finally {
+      cameras.closeSession("call-1");
+    }
+    expect(bodies.map((body) => [body.model, body.service_tier])).toEqual([[model, tier]]);
+    expect(receipts).toMatchObject([{ model, ...(tier && { serviceTier: tier }) }]);
+  }
 });
 
 test("camera receipts include each billed attempt, preserve call ownership and omit visual content", async () => {

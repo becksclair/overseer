@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { FIREWORKS_BRAIN_MODEL } from "../packages/brain-operator/src/index.ts";
+import { fireworksServedModel } from "../packages/operator-contract/src/index.ts";
 import { USAGE, visionChallenge, visionTrial } from "./trial-brain-vision.ts";
 
 const cleanup: Array<() => Promise<void> | void> = [];
@@ -137,7 +138,8 @@ test("loopback 2-request same-context Pi flow captures TTFT, cache hits, price e
     method: "POST",
     redirect: "error",
     body: JSON.stringify({
-      model: FIREWORKS_BRAIN_MODEL,
+      model: fireworksServedModel(FIREWORKS_BRAIN_MODEL),
+      service_tier: "priority",
       reasoning_effort: "high",
       stream: true,
       tools,
@@ -161,7 +163,8 @@ test("loopback 2-request same-context Pi flow captures TTFT, cache hits, price e
     method: "POST",
     redirect: "error",
     body: JSON.stringify({
-      model: FIREWORKS_BRAIN_MODEL,
+      model: fireworksServedModel(FIREWORKS_BRAIN_MODEL),
+      service_tier: "priority",
       reasoning_effort: "high",
       stream: true,
       tools,

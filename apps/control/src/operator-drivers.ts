@@ -6,8 +6,10 @@ import {
   AnthropicChildManager,
   anthropicAmbientSettings,
   BRAIN_PROVIDER,
+  BRAIN_SERVICE_TIERS,
   brainCatalog,
   claudeBrainCatalog,
+  type FireworksServiceTier,
   FOREGROUND_PROVIDER,
   foregroundCatalog,
   isClaudeBrainModel,
@@ -199,6 +201,20 @@ export type BrainDriver = {
   };
 };
 
+/**
+ * Tests, evals and development ask for `priority`, which costs half of the live router's Ultrafast.
+ * `ultrafast` names the live default, for a benchmark whose timings must match a real call.
+ */
+export function fireworksServiceTierFromEnvironment(
+  environment: NodeJS.ProcessEnv,
+): FireworksServiceTier | undefined {
+  const tier = environment.OVERSEER_FIREWORKS_SERVICE_TIER;
+  if (tier === "priority") return tier;
+  if (tier && tier !== "ultrafast")
+    throw new Error("OVERSEER_FIREWORKS_SERVICE_TIER must be priority or ultrafast");
+  return undefined;
+}
+
 /** Validate the pair before opening the ledger. A stray key never switches providers. */
 export function fireworksKeyFromEnvironment(
   environment: NodeJS.ProcessEnv,
@@ -297,6 +313,10 @@ export function brainFromEnvironment(
   const fireworksKeyFile = fireworksKeyFromEnvironment(environment, allowFireworksPluginRoute);
   const anthropicKeyFile = anthropicBrainKeyFromEnvironment(environment);
   const selected = environment.OVERSEER_BRAIN_MODEL;
+  const fireworksServiceTier = fireworksServiceTierFromEnvironment(environment);
+  const serviceTier = BRAIN_SERVICE_TIERS.find(
+    (tier) => tier === environment.OVERSEER_BRAIN_SERVICE_TIER,
+  );
   const manager = new BrainOperatorManager({
     ...(fireworksKeyFile && { fireworksKeyFile }),
     ...(anthropicKeyFile && { anthropicKeyFile }),
@@ -334,6 +354,8 @@ export function brainFromEnvironment(
     ...(onUsage && { onUsage }),
     ...(resolveTrustTier && { resolveTrustTier }),
     ...(environment.OVERSEER_BRAIN_BASE_URL && { baseUrl: environment.OVERSEER_BRAIN_BASE_URL }),
+    ...(serviceTier && { serviceTier }),
+    ...(fireworksServiceTier && { fireworksServiceTier }),
   });
   if (isClaudeBrainModel(selected))
     return {

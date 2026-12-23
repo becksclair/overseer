@@ -38,6 +38,8 @@ import {
   type VisionReply,
   type VisionRequest,
 } from "@overseer/camera-vision";
+import type { FireworksServiceTier } from "@overseer/brain-operator";
+import { FIREWORKS_BRAIN_MODEL, fireworksServedModel } from "@overseer/operator-contract";
 import { defineLocaleCatalog, forLocale, type VoiceLocale } from "@overseer/protocol";
 import {
   summarizeFramePose,
@@ -47,7 +49,6 @@ import {
 import type { LookRayPlacesResolver } from "./look-ray-places.ts";
 
 const FIREWORKS_URL = "https://api.fireworks.ai/inference/v1";
-const CAMERA_MODEL = "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast";
 /** A slower look than this no longer fits a spoken conversation. */
 const LOOK_TIMEOUT_MS = 8_000;
 /** Nearly every look is done by now. Past it, a second request usually beats a stalled first. */
@@ -444,9 +445,15 @@ const directFetch = ((url: string, init?: RequestInit) =>
  * `readKey` runs for every look, so removing the key file stops access at once.
  * Zero background calls are ever made while idle.
  */
-export function createCameraExaminer(readKey: () => Promise<string | undefined>): VisionClient {
+export function createCameraExaminer(
+  readKey: () => Promise<string | undefined>,
+  serviceTier?: FireworksServiceTier,
+  send: typeof fetch = directFetch,
+): VisionClient {
+  const model = serviceTier ? fireworksServedModel(FIREWORKS_BRAIN_MODEL) : FIREWORKS_BRAIN_MODEL;
   return {
-    model: CAMERA_MODEL,
+    model,
+    ...(serviceTier && { serviceTier }),
     async look(request) {
       const apiKey = await readKey().catch(() => undefined);
       if (!apiKey)
@@ -454,17 +461,18 @@ export function createCameraExaminer(readKey: () => Promise<string | undefined>)
           ok: false,
           reason: "refused",
           message: "No usable Fireworks key",
-          model: CAMERA_MODEL,
+          model,
           latencyMs: 0,
         };
       const client = createChatVision({
         apiKey,
-        model: CAMERA_MODEL,
+        model,
         baseUrl: FIREWORKS_URL,
+        ...(serviceTier && { serviceTier }),
         reasoningEffort: "none",
         temperature: 0,
         timeoutMs: LOOK_TIMEOUT_MS,
-        fetch: directFetch,
+        fetch: send,
       });
       return lookTwice(client, request, SECOND_LOOK_AFTER_MS);
     },
@@ -1990,7 +1998,7 @@ export class CameraSessions {
       (recall.temporalAnchor.kind === "earlier_general" && camera.buffer.hasExpiredKeyWindow);
 
     const reply = await examiner.look({
-      onUsage: this.#examinerMeter(examiner.model, askOptions.usageOwner),
+      onUsage: this.#examinerMeter(examiner, askOptions.usageOwner),
       purpose: "examine",
       instructions: localizedVisionInstructions(ON_DEMAND_EXAMINE_INSTRUCTIONS, locale),
       context: questionContext(
@@ -2023,7 +2031,7 @@ export class CameraSessions {
     return text || fallbacks.failed;
   }
 
-  #examinerMeter(model: string, owner?: UsageOwner): VisionRequest["onUsage"] {
+  #examinerMeter(client: VisionClient, owner?: UsageOwner): VisionRequest["onUsage"] {
     const observe = this.#options.onExaminerUsage;
     if (!observe) return;
     return ({ createdAt, requestId, usage }) => {
@@ -2036,7 +2044,8 @@ export class CameraSessions {
       observe(
         {
           provider: "fireworks",
-          model,
+          model: client.model,
+          serviceTier: client.serviceTier,
           createdAt,
           requestId,
           inputTokens: valid ? prompt - cached : 0,
@@ -2093,7 +2102,7 @@ export class CameraSessions {
     if (signal?.aborted || this.#cameras.get(sessionId) !== camera) return undefined;
 
     const reply = await examiner.look({
-      onUsage: this.#examinerMeter(examiner.model, usageOwner),
+      onUsage: this.#examinerMeter(examiner, usageOwner),
       purpose: "examine",
       instructions: localizedVisionInstructions(ON_DEMAND_EXAMINE_INSTRUCTIONS, locale),
       context: questionContext(
@@ -2553,7 +2562,7 @@ export class CameraSessions {
         ),
       },
       {
-        onUsage: this.#examinerMeter(planner.model, askOptions.usageOwner),
+        onUsage: this.#examinerMeter(planner, askOptions.usageOwner),
         ...(askOptions.signal ? { signal: askOptions.signal } : {}),
       },
     );

@@ -13,9 +13,8 @@ import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completio
 import { fireworksProvider } from "@earendil-works/pi-ai/providers/fireworks";
 import {
   FIREWORKS_1017_MODEL,
-  FIREWORKS_1017_SERVED_MODEL,
   FIREWORKS_BRAIN_MODEL,
-  FIREWORKS_SERVED_MODEL,
+  fireworksServedModel,
   type OperatorCatalog,
   type OperatorModelSelection,
 } from "@overseer/operator-contract";
@@ -30,6 +29,8 @@ const FIREWORKS_KEY = /^fw_[A-Za-z0-9._~+/-]+=*$/u;
 const evaluation: ReturnType<typeof guestExperiment> = feature("DESKTOP_COMPARISON")
   ? require("./testing/desktop-experiment.ts").guestExperiment()
   : undefined;
+/** Half the Ultrafast price for about a third of the writing speed. Unset keeps Ultrafast. */
+export type FireworksServiceTier = "priority";
 export const FOREGROUND_PROVIDER = evaluation?.provider ?? FIREWORKS_PROVIDER;
 export const FOREGROUND_MODEL = evaluation?.model ?? FIREWORKS_BRAIN_MODEL;
 
@@ -177,7 +178,8 @@ const fields = new Set([
   "stream",
   "stream_options",
   tokenLimit,
-  ...(terra ? ["service_tier", "store"] : ["context_length_exceeded_behavior"]),
+  "service_tier",
+  terra ? "store" : "context_length_exceeded_behavior",
   "reasoning_effort",
 ]);
 const desktopFields = new Set([...fields, "parallel_tool_calls"]);
@@ -186,8 +188,7 @@ const desktopFields = new Set([...fields, "parallel_tool_calls"]);
 function pinnedApi(id: string): ProviderStreams {
   const api = openAICompletionsApi();
   if (terra) return api;
-  const expected =
-    id === FIREWORKS_1017_MODEL ? FIREWORKS_1017_SERVED_MODEL : FIREWORKS_SERVED_MODEL;
+  const expected = fireworksServedModel(id);
   type Observer = NonNullable<StreamOptions["onProviderStreamEvent"]>;
   const check =
     (next?: Observer): Observer =>
@@ -236,8 +237,11 @@ export function fireworksRoute(
   excluded: string[],
   baseUrl = ENDPOINT,
   id: string = FOREGROUND_MODEL,
+  serviceTier?: FireworksServiceTier,
 ) {
   const model = foregroundModel(id, baseUrl);
+  // The comparison arm measures the live router, so it never takes the cheaper tier.
+  const tier = evaluation ? undefined : serviceTier;
   const allowedEfforts = new Set(providerModelEfforts(model));
   const models = createModels(
     keyFile
@@ -331,6 +335,10 @@ export function fireworksRoute(
               body.service_tier = "priority";
               body.store = false;
             } else body.context_length_exceeded_behavior = "error";
+            if (tier) {
+              body.model = fireworksServedModel(id);
+              body.service_tier = tier;
+            }
           },
         },
         observation?.admit,
@@ -349,6 +357,7 @@ export function fireworksRoute(
   return {
     models,
     model,
+    ...(tier && { serviceTier: tier }),
     fetch: fetchFor(),
     fetchFor,
     streamOptions: { maxTokens: MAX_OUTPUT, maxRetries: 0 },

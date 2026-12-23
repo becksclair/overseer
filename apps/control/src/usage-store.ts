@@ -61,6 +61,7 @@ export type RecordLlmUsageInput = {
   provider: string;
   model: string;
   servedModel?: string | null;
+  serviceTier?: string | undefined;
   providerSessionId?: string | null;
   billingMode?: BillingMode;
   inputTokens: number;
@@ -484,6 +485,7 @@ export class UsageStore {
       webSearchCalls: input.webSearchCalls,
       provider: input.provider,
       model: input.model,
+      serviceTier: input.serviceTier,
       billingMode: input.billingMode,
       inputTokens,
       cachedInputTokens,

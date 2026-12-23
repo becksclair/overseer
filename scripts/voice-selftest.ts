@@ -2240,6 +2240,8 @@ export function selftestEnvironment(inherited: NodeJS.ProcessEnv) {
   }
   delete env.OVERSEER_OPERATOR_DRIVER;
   delete env.OVERSEER_BACKGROUND_INSTANCE;
+  // Half the live price. Set `ultrafast` for a benchmark whose timings must match a real call.
+  env.OVERSEER_FIREWORKS_SERVICE_TIER ||= "priority";
   env.OVERSEER_WHATSAPP_UNREAD = "0";
   env.OVERSEER_WEATHER_SUMMARY = "0";
   delete env.OVERSEER_INSTANT_CONNECT;

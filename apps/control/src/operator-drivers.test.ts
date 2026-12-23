@@ -32,6 +32,7 @@ import {
   driverOf,
   anthropicBrainKeyFromEnvironment,
   fireworksKeyFromEnvironment,
+  fireworksServiceTierFromEnvironment,
   type GenerationDriver,
   ollamaCloudFromEnvironment,
   OperatorDrivers,
@@ -129,6 +130,13 @@ describe("operator drivers", () => {
       { ...selected, OVERSEER_BRAIN_BASE_URL: "http://127.0.0.1:8081" },
     ])
       expect(() => fireworksKeyFromEnvironment(invalid)).toThrow("Fireworks");
+  });
+  test("only an explicit priority leaves the live Ultrafast router", () => {
+    const name = "OVERSEER_FIREWORKS_SERVICE_TIER";
+    for (const live of [{}, { [name]: "" }, { [name]: "ultrafast" }])
+      expect(fireworksServiceTierFromEnvironment(live)).toBeUndefined();
+    expect(fireworksServiceTierFromEnvironment({ [name]: "priority" })).toBe("priority");
+    expect(() => fireworksServiceTierFromEnvironment({ [name]: "fast" })).toThrow(name);
   });
   test("a Claude Brain needs its own key file and ignores every other credential", () => {
     const selected = {

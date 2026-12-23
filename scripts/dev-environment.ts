@@ -24,6 +24,7 @@ export interface DevelopmentEnvironment {
   OVERSEER_DATABASE: string;
   OVERSEER_DESKTOP_DEV_PORT: string;
   OVERSEER_DESKTOP_DEV_URL: string;
+  OVERSEER_FIREWORKS_SERVICE_TIER: string;
   OVERSEER_PORT: string;
   OVERSEER_PROJECT_DIR: string;
 }
@@ -80,6 +81,7 @@ export function resolveDevelopmentEnvironment(
     OVERSEER_DESKTOP_DEV_PORT: desktopPort,
     OVERSEER_DESKTOP_DEV_URL:
       environment.OVERSEER_DESKTOP_DEV_URL ?? `http://127.0.0.1:${desktopPort}`,
+    OVERSEER_FIREWORKS_SERVICE_TIER: environment.OVERSEER_FIREWORKS_SERVICE_TIER || "priority",
     OVERSEER_PORT: port,
     OVERSEER_PROJECT_DIR: root,
   };

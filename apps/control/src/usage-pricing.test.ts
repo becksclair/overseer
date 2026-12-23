@@ -381,3 +381,14 @@ test("prices cached, uncached and generated tokens on the 1214 Ultra-fast route"
   });
   expect(receipt.costUsd).toBeCloseTo(0.18491883, 8);
 });
+
+test("a Fireworks priority request costs half its Ultrafast price under either model name", () => {
+  const usage = { inputTokens: 1_000_000, cachedInputTokens: 1_000_000, outputTokens: 1_000_000 };
+  const price = (model: string, serviceTier?: string) =>
+    priceLlmUsage({ provider: "fireworks", model, ...usage, ...(serviceTier && { serviceTier }) });
+  const router = "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast";
+  for (const model of [router, "accounts/fireworks/models/deepseek-v4p1-flash-1214"])
+    expect(price(model, "priority").costUsd).toBeCloseTo(0.1875 + 0.00375 + 0.75, 8);
+  expect(price(router).costUsd).toBeCloseTo(2 * price(router, "priority").costUsd, 8);
+  expect(price(router, "flex").unknownModel).toBe(true);
+});

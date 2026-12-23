@@ -21,6 +21,7 @@ import { createModels, normalizeContext } from "@earendil-works/pi-ai";
 import { registerSessionResourceCleanup } from "@earendil-works/pi-ai/session-resources";
 import {
   BRAIN_PROVIDER,
+  BRAIN_SERVICE_TIERS,
   DEFAULT_BRAIN_MAX_TURNS,
   DEFAULT_COMPACTION_CONFIG,
   DEFAULT_SUBAGENT_MAX_TURNS,
@@ -12845,6 +12846,16 @@ describe("a run's own effort", () => {
       ["signed-1"],
       ["signed-1", "signed-2"],
     ]);
+  });
+
+  test("a chosen service tier reaches every request, and none is sent by default", async () => {
+    for (const serviceTier of [...BRAIN_SERVICE_TIERS, undefined]) {
+      const { fixture, operator } = await setup(serviceTier && { serviceTier });
+      const events = await subscribe(operator);
+      await operator.dispatch(modelPrompt("tool"), { tools: modelTools(async () => "ok") });
+      await untilTerminal(events);
+      expect(fixture.requests.map((r) => r.serviceTier)).toEqual([serviceTier, serviceTier]);
+    }
   });
 
   test("a steer and a tool call continue at their run's effort; a queued prompt runs at its own", async () => {
