@@ -304,7 +304,7 @@ export type OutboundCallOutcome = Readonly<{
   informationOnly?: boolean;
   agreement?: PhoneOutcomeExtraction["agreement"];
   /** What the calendar save actually did. Absent when none was attempted. */
-  calendar?: SavedCalendarEvent & { status: "saved" | "failed" | "unknown" };
+  calendar?: SavedCalendarEvent & { status: "saved" | "earlier" | "failed" | "unknown" };
   price?: string;
   terms?: string;
   partNumber?: string;
@@ -1390,14 +1390,31 @@ function formatCalendarLine({
   const slot = start ? ` for ${start.day}, ${start.time}${until ? `–${until}` : ""}` : "";
   const agreed =
     classification === "confirmed" || classification === "partial" || agreement === "unchecked";
-  return `- Calendar: Event saved${slot}.${agreed ? "" : " The booking itself is not confirmed, so check whether the event should stay."}`;
+  const earlier = calendar.status === "earlier";
+  return [
+    earlier
+      ? "- Calendar: An event was already saved for this errand."
+      : `- Calendar: Event saved${slot}.`,
+    !agreed
+      ? "The booking itself is not confirmed, so check whether the event should stay."
+      : earlier
+        ? "Check that its time still matches."
+        : undefined,
+  ]
+    .filter(Boolean)
+    .join(" ");
+}
+
+/** Dates and prices heard in a refusal are not the terms of anything. */
+function agreedTerms(outcome: OutboundCallOutcome): string | undefined {
+  return outcome.classification === "declined" ? undefined : outcome.acceptedTermsSummary;
 }
 
 /** The inbox shows one text, so what is still open and what was saved belong in it. */
 function inboxDetail(outcome: OutboundCallOutcome): string {
   const { classification, openQuestion, notes } = outcome;
   const open = classification === "uncertain" || classification === "escalated";
-  return [open ? openQuestion : undefined, notes, formatCalendarLine(outcome)?.slice(2)]
+  return [open ? openQuestion : undefined, formatCalendarLine(outcome)?.slice(2), notes]
     .filter(Boolean)
     .join(" ");
 }
@@ -1434,8 +1451,10 @@ function formatOwnerSummaryMessage(
     `- Goal: ${outcome.goal}`,
     `- Number: ${outcome.phoneNumber}`,
   ];
-  // Dates and prices heard in a refusal are not the terms of anything.
-  const terms: Partial<OutboundCallOutcome> = outcome.classification === "declined" ? {} : outcome;
+  const summary = agreedTerms(outcome);
+  // A callback's summary already joins these terms in one line.
+  const terms: Partial<OutboundCallOutcome> =
+    outcome.classification === "declined" || (options?.isCallback && summary) ? {} : outcome;
   if (terms.confirmationReference) {
     lines.push(`- Reference: ${terms.confirmationReference}`);
   }
@@ -1448,8 +1467,7 @@ function formatOwnerSummaryMessage(
   if (terms.price) {
     lines.push(`- Price: ${terms.price}`);
   }
-  if (options?.isCallback && outcome.acceptedTermsSummary)
-    lines.push("- " + outcome.acceptedTermsSummary);
+  if (options?.isCallback && summary) lines.push("- " + summary);
   if (outcome.callbackWindowText) {
     lines.push(`- Callback window: ${outcome.callbackWindowText}`);
   }
@@ -2532,7 +2550,9 @@ export class OutboundErrandOrchestrator {
   #calendarResult(errandId: string, event?: SavedCalendarEvent): OutboundCallOutcome["calendar"] {
     const effect = this.#store.getEffect(`calendar_upsert:${errandId}`);
     if (!effect) return undefined;
-    if (effect.status === "completed") return { status: "saved", ...event };
+    // Only one event is created per errand, so a later call may find an earlier one.
+    if (effect.status === "completed")
+      return event ? { status: "saved", ...event } : { status: "earlier" };
     return { status: effect.status === "failed" ? "failed" : "unknown" };
   }
 
@@ -4876,8 +4896,7 @@ export class OutboundErrandOrchestrator {
           }),
         nowIso,
       );
-      const agreedTerms =
-        outcome.classification === "declined" ? undefined : outcome.acceptedTermsSummary;
+      const agreed = agreedTerms(outcome);
       const inboxResult = await this.#upsertInboxItemIdempotent(persistedErrand, attemptKey, {
         kind: outcome.classification === "escalated" ? "owner_decision" : "call_summary",
         priority:
@@ -4887,7 +4906,7 @@ export class OutboundErrandOrchestrator {
         callSessionId: active.phoneSessionId,
         title: truncateChars(`${outcome.venueName} — ${outcome.classification}`, 160),
         summary: truncateChars(
-          agreedTerms ? `${agreedTerms} (${inboxDetail(outcome)})` : inboxDetail(outcome),
+          agreed ? `${agreed} (${inboxDetail(outcome)})` : inboxDetail(outcome),
           1_100,
         ),
         lockScreenSummary:
@@ -4896,7 +4915,7 @@ export class OutboundErrandOrchestrator {
             : outcome.classification === "confirmed"
               ? "Phone errand confirmed"
               : "Phone errand update ready",
-        agreements: agreedTerms ? [agreedTerms] : [],
+        agreements: agreed ? [agreed] : [],
         openItems: outcome.openQuestion ? [outcome.openQuestion] : [],
         scrubbedTranscript,
       });
@@ -5289,22 +5308,21 @@ export class OutboundErrandOrchestrator {
           }),
         nowIso,
       );
+      const agreed = agreedTerms(outcome);
       const inboxRes = await this.#upsertInboxItemIdempotent(updatedErrand, effectSuffix, {
         kind: "callback_update",
         priority: isResolved ? "normal" : "high",
         callSessionId: input.phoneSessionId,
         title: truncateChars(`${updatedErrand.venueName} called back`, 160),
         summary: truncateChars(
-          outcome.acceptedTermsSummary
-            ? `${outcome.acceptedTermsSummary} — ${inboxDetail(outcome)}`
-            : inboxDetail(outcome),
+          agreed ? `${agreed} — ${inboxDetail(outcome)}` : inboxDetail(outcome),
           1_100,
         ),
         lockScreenSummary:
           outcome.classification === "confirmed"
             ? "Callback received — errand confirmed"
             : "Callback update received",
-        agreements: outcome.acceptedTermsSummary ? [outcome.acceptedTermsSummary] : [],
+        agreements: agreed ? [agreed] : [],
         openItems: isResolved ? [] : outcome.openQuestion ? [outcome.openQuestion] : [],
         scrubbedTranscript,
       });

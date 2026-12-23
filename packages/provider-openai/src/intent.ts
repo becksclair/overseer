@@ -1987,21 +1987,23 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
       const objective = privateObjective ? extra.shift() : undefined;
       const included = extra.splice(0, handoffTurns.length);
       const standing = extra.shift();
-      // Only a confident "none" clears the call. Doubt about it is not evidence of a commitment.
-      const commitment: ErrandCommitment | undefined =
-        !standing || (standing.choice === "none" && standing.confidence < 0.75)
-          ? undefined
-          : standing.choice === "none"
-            ? "none"
-            : standing.choice === "made" && standing.confidence >= 0.75
-              ? "made"
-              : "possible";
       if (!verdict) return undefined;
       const evidence = source && source.choice !== "none" ? Number(source.choice.slice(5)) : -1;
       const grounded =
         verdict.confidence >= 0.75 &&
         turns[evidence] &&
         (turns[evidence].speaker === "venue" || verdict.choice === "possible");
+      // Only a confident "none" clears the call. Any other doubtful answer is a sign
+      // of a commitment, but too weak to overturn an outcome that passed its checks.
+      const certain = standing && standing.confidence >= 0.75;
+      const commitment: ErrandCommitment | undefined =
+        !standing || (!certain && (grounded || standing.choice === "none"))
+          ? undefined
+          : standing.choice === "none"
+            ? "none"
+            : standing.choice === "made" && certain
+              ? "made"
+              : "possible";
       const answers = verdict.choice === "answered" || verdict.choice === "partial";
       const supportingTurns = handoffTurns.filter((_, i) => {
         const turn = included[i];

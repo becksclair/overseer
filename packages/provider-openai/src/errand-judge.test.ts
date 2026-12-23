@@ -361,4 +361,14 @@ test("a commitment is judged apart from an outcome that could not be verified", 
     commitment: "made",
     evidence: 1,
   });
+  // A doubtful answer cannot overturn an outcome that passed its checks.
+  for (const [choice, confidence] of [
+    ["unclear", 0.35],
+    ["made", 0.6],
+  ] as const) {
+    const review = await reviewBooking(["declined", 0.99], [choice, confidence]);
+    expect(review?.verdict).toBe("declined");
+    expect(review?.commitment).toBeUndefined();
+  }
+  expect((await reviewBooking(["declined", 0.99], ["unclear", 0.8]))?.commitment).toBe("possible");
 });

@@ -769,6 +769,7 @@ export function extractSpeakerAttributedOutcome(
   });
   const evidence = review?.verdict === "unverified" ? undefined : review && turns[review.evidence];
   const commitment = review?.commitment;
+  const authorized = transactional || !context.mandate;
   const verdict = (() => {
     if (
       !review ||
@@ -777,21 +778,30 @@ export function extractSpeakerAttributedOutcome(
       (evidence.speaker !== "venue" && review.verdict !== "possible")
     )
       return "unverified";
-    if (review.verdict === "agreed" && context.mandate && !transactional) return "outside";
+    if (review.verdict === "agreed" && !authorized) return "outside";
     // The outcome and the commitment are judged separately. If they contradict
     // each other, neither a clean result nor a confirmation is safe to report.
-    const settled = review.verdict === "agreed";
-    const open = ["answered", "declined", "open"].includes(review.verdict);
-    if ((settled && commitment === "none") || (open && commitment && commitment !== "none"))
+    if (review.verdict === "agreed") return commitment === "none" ? "possible" : "agreed";
+    if (!commitment || commitment === "none") return review.verdict;
+    const unfinished = review.verdict === "partial" || review.verdict === "callback";
+    if (unfinished && commitment === "made" && !authorized) return "outside";
+    if (
+      ["answered", "declined", "open"].includes(review.verdict) ||
+      (review.verdict === "partial" && !authorized)
+    )
       return "possible";
     return review.verdict;
   })();
   /** Something in the call indicates a commitment. Failing to verify the call is not such a sign. */
   const concern = (() => {
     if (verdict === "outside" || verdict === "possible") return verdict;
-    if (verdict !== "unverified" || context.isCallback) return undefined;
-    if (!commitment || commitment === "none") return undefined;
-    return commitment !== "possible" && context.mandate && !transactional ? "outside" : commitment;
+    // The venue acted on terms that still needed a decision.
+    if (verdict === "changed" && commitment === "made") return "beyond";
+    if (verdict !== "unverified" || !commitment || commitment === "none") return undefined;
+    // An open question or a promised callback already keeps a merely possible commitment in view.
+    if (commitment === "possible")
+      return context.isCallback || context.escalated ? undefined : commitment;
+    return authorized ? commitment : "outside";
   })();
   const nothingAgreed = commitment === "none" && !concern && verdict !== "agreed";
   const isVoicemail = verdict === "voicemail";
@@ -982,8 +992,9 @@ export function extractSpeakerAttributedOutcome(
   const classification: PhoneErrandOutcomeClassification =
     ((): PhoneErrandOutcomeClassification => {
       if (turns.length === 0) return connected ? "failed" : "unanswered";
+      if (concern) return "uncertain";
       if (verdict === "unverified")
-        return context.escalated && !concern
+        return context.escalated
           ? "escalated"
           : context.isCallback
             ? "pending_callback"
@@ -991,7 +1002,6 @@ export function extractSpeakerAttributedOutcome(
       if (isVoicemail) {
         return "unanswered";
       }
-      if (concern) return "uncertain";
       if (verdict === "agreed") return missing.length || conflictingOffer ? "partial" : "confirmed";
       if (verdict === "changed") return "escalated";
       if (verdict === "callback") return "pending_callback";
@@ -1074,8 +1084,8 @@ export function extractSpeakerAttributedOutcome(
   } else if (classification === "uncertain") {
     openQuestion = nothingAgreed
       ? missing.length
-        ? `Nothing was agreed, booked or ordered. Still missing: ${missing.join(" and ")}. Decide whether to call again.`
-        : "Nothing was agreed, booked or ordered, so the request is still open. Decide whether to call again."
+        ? `Nothing was agreed, booked or ordered on this call. Still missing: ${missing.join(" and ")}. Decide whether to call again.`
+        : "Nothing was agreed, booked or ordered on this call. Decide whether to call again."
       : verdict === "unverified"
         ? "The result could not be checked, so it is unknown whether anything was settled. Ask the venue before repeating the errand."
         : `Call with ${context.venueName} ended without clear venue confirmation — verify status before retrying or repeating any order`;
@@ -1087,14 +1097,17 @@ export function extractSpeakerAttributedOutcome(
     openQuestion =
       concern === "outside"
         ? "The venue believes a commitment was made outside your instructions. Check before taking further action."
-        : verdict === "changed"
-          ? (context.lastEscalationQuestion ??
-            "New terms require your decision. No agreement confirmed.")
-          : concern === "beyond"
-            ? "The venue says this went ahead, possibly on terms you did not ask for. Check the details below before taking further action."
+        : concern === "beyond"
+          ? "The venue says this went ahead, possibly on terms you did not ask for. Check the details below before taking further action."
+          : verdict === "changed"
+            ? (context.lastEscalationQuestion ??
+              "New terms require your decision. No agreement confirmed.")
             : concern === "made"
               ? "The venue says this went ahead, but it could not be checked against your request. Compare the details before relying on it or repeating the errand."
               : "A commitment cannot be ruled out. Verify with the venue before repeating the errand.";
+
+  if (concern && context.escalated && context.lastEscalationQuestion)
+    openQuestion += ` The question from the call is still open: ${context.lastEscalationQuestion}`;
 
   // Follow-up routing for `00 System/Now.md`.
   let followupNeeded = false;
@@ -1160,7 +1173,7 @@ export function extractSpeakerAttributedOutcome(
 
   // The open question has its own line in every summary, so notes never repeat it.
   const notesParts: string[] = [];
-  const venueQuotes = () => {
+  const venueQuotes = (label = "Venue") => {
     const chosen = new Set(review?.supportingTurns ?? []);
     if (evidence?.speaker === "venue") chosen.add(evidence.turnIndex);
     const venue = turns.filter((t) => t.speaker === "venue");
@@ -1169,7 +1182,7 @@ export function extractSpeakerAttributedOutcome(
       // Live transcription can start a turn with the punctuation of the previous one.
       (t) => t.text.replace(/^[\s.,;…]+/u, ""),
     );
-    return quotes.length ? `Venue: “${quotes.join("” · “")}”` : undefined;
+    return quotes.length ? `${label}: “${quotes.join("” · “")}”` : undefined;
   };
   if (
     concern ||
@@ -1247,8 +1260,8 @@ export function extractSpeakerAttributedOutcome(
   } else if (classification === "pending_callback" && latestCallbackText) {
     notesParts.push(truncateChars(`Venue promised callback: ${latestCallbackText}`, 320));
   } else if (classification === "declined" && latestDeclineText) {
-    notesParts.push(truncateChars(`Venue declined: ${latestDeclineText}`, 320));
-    if (nothingAgreed) notesParts.push("Nothing was agreed, booked or ordered.");
+    notesParts.push(venueQuotes("Venue declined")!);
+    if (nothingAgreed) notesParts.push("Nothing was agreed, booked or ordered on this call.");
   } else if (turns.length > 0) {
     const tail = turns
       .slice(-3)
@@ -1311,11 +1324,10 @@ export function extractSpeakerAttributedOutcome(
     classification,
     commitmentEvidence:
       classification !== "unanswered" &&
-      verdict !== "changed" &&
       (Boolean(concern) ||
         unchecked ||
         verdict === "agreed" ||
-        (verdict === "callback" && (transactional || !context.mandate))),
+        (verdict === "callback" && authorized)),
     ...(nothingAgreed
       ? { agreement: "none" as const }
       : concern === "made"

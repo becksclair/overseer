@@ -24,6 +24,10 @@ async function finish(call: {
   turns: readonly string[];
   review: ErrandReview | undefined;
   calendar?: "saved" | "failed" | "pending";
+  /** A question the assistant left with the owner during the call. */
+  asked?: string;
+  /** The venue rings back about the same errand. */
+  callback?: { turns: readonly string[]; review: ErrandReview | undefined };
 }) {
   const ledger = new Ledger(":memory:");
   const messages: string[] = [];
@@ -40,8 +44,10 @@ async function finish(call: {
       asked.push(input);
       return call.review;
     },
-    deliverOwnerChat: async ({ text }) => {
-      messages.push(text);
+    judgeCallback: async () => call.callback?.review,
+    deliverOwnerChat: async ({ text, turnId }) => {
+      // A question asked during the call is delivered on its own, before the summary.
+      if (/^errand-(summary|callback):/u.test(turnId ?? "")) messages.push(text);
       return { delivered: true, persisted: true, liveClients: 1, pushSent: false };
     },
     phoneLineControl: {
@@ -72,6 +78,16 @@ async function finish(call: {
     callDirection: "outbound",
   });
 
+  if (call.asked)
+    await errands.handleOwnerEscalation({
+      escalationId: "ask-1",
+      sessionId: phoneSessionId,
+      summary: call.asked,
+      question: call.asked,
+      urgency: "high",
+      createdAt: now,
+    });
+
   let saves = 0;
   if (call.calendar) {
     const calendar = errands.wrapPhoneCalendarBinding(phoneSessionId, {
@@ -98,26 +114,37 @@ async function finish(call: {
     if (call.calendar === "saved") await save();
   }
 
-  const events = call.turns.map(
-    (line, sequence) =>
-      ({
-        eventId: "event-" + sequence,
-        type: line.startsWith("V") ? "UserTurnFinal" : "AssistantTurnFinal",
-        payload: { text: line.slice(2), turnId: "voice:" + sequence },
-        createdAt: now,
-      }) as unknown as EventEnvelope,
-  );
-  const end = { phoneSessionId, connected: true, events };
+  const spoken = (turns: readonly string[]) =>
+    turns.map(
+      (line, sequence) =>
+        ({
+          eventId: "event-" + sequence,
+          type: line.startsWith("V") ? "UserTurnFinal" : "AssistantTurnFinal",
+          payload: { text: line.slice(2), turnId: "voice:" + sequence },
+          createdAt: now,
+        }) as unknown as EventEnvelope,
+    );
+  const end = { phoneSessionId, connected: true, events: spoken(call.turns) };
   await errands.handlePhoneCallEnded(end);
   await errands.handlePhoneCallEnded(end);
   expect(messages).toHaveLength(1);
   expect(dialed).toEqual([phoneNumber]);
   // The review needs the day of the call to check "mañana" against a date.
   expect(asked[0]?.callDate).toContain("Wednesday, 23 December 2026");
-  const [inbox] = ledger.phoneErrands.listInboxItems();
+  if (call.callback) {
+    const settled = await errands.handleInboundCallEnded({
+      phoneSessionId: "phone-callback",
+      callerNumber: phoneNumber,
+      events: spoken(call.callback.turns),
+    });
+    expect(settled?.errandId).toBe(placed.errandId);
+  }
+  const items = ledger.phoneErrands.listInboxItems();
+  const inbox = items.find((item) => !call.callback || item.kind === "callback_update")!;
   return {
-    message: messages[0]!,
-    inbox: inbox!.summary,
+    message: messages.at(call.callback ? 1 : 0) ?? "",
+    inbox: inbox.summary,
+    agreements: inbox.agreements,
     saves,
     errand: errands.getErrand(placed.errandId)!,
   };
@@ -145,12 +172,12 @@ test("an unanswered enquiry says what is missing and raises no commitment warnin
       "Outbound call summary — Taberna del Mar (Still open)",
       "- Goal: " + enquiry,
       "- Number: " + phoneNumber,
-      "- Open: Nothing was agreed, booked or ordered. Still missing: price and part number. Decide whether to call again.",
+      "- Open: Nothing was agreed, booked or ordered on this call. Still missing: price and part number. Decide whether to call again.",
       "- Notes: Venue: “Tengo una de 45 por 29 euros.”",
     ),
   );
   expect(inbox).toBe(
-    "Nothing was agreed, booked or ordered. Still missing: price and part number. Decide whether to call again. Venue: “Tengo una de 45 por 29 euros.”",
+    "Nothing was agreed, booked or ordered on this call. Still missing: price and part number. Decide whether to call again. Venue: “Tengo una de 45 por 29 euros.”",
   );
   // An unverified price is quoted as heard, never recorded as an accepted term.
   expect(errand.acceptedTerms?.price).toBeUndefined();
@@ -175,7 +202,7 @@ test("a refusal is reported as a refusal, verified or not", async () => {
       "Outbound call summary — Taberna del Mar (Declined)",
       "- Goal: " + booking,
       "- Number: " + phoneNumber,
-      "- Notes: Venue declined: Mañana no puedo guardaros la mesa. Tendréis que llamar más tarde. Nothing was agreed, booked or ordered.",
+      "- Notes: Venue declined: “Mañana no puedo guardaros la mesa. Tendréis que llamar más tarde.” Nothing was agreed, booked or ordered on this call.",
     ),
   );
   const unsure = await finish({
@@ -189,7 +216,7 @@ test("a refusal is reported as a refusal, verified or not", async () => {
       "Outbound call summary — Taberna del Mar (Still open)",
       "- Goal: " + booking,
       "- Number: " + phoneNumber,
-      "- Open: Nothing was agreed, booked or ordered, so the request is still open. Decide whether to call again.",
+      "- Open: Nothing was agreed, booked or ordered on this call. Decide whether to call again.",
       "- Notes: Venue: “No puedo guardaros la mesa. Tendréis que llamar más tarde.”",
     ),
   );
@@ -324,4 +351,140 @@ test("a review that never answered is unknown, not a suspected commitment", asyn
     expect(message).toContain("Venue: “Pues mira, te digo.”");
     expect(errand.commitmentLocked).toBe(true);
   }
+});
+
+test("a commitment on a call that also left something open is never dropped", async () => {
+  const elsewhere = await finish({
+    goal: booking,
+    mandate: transaction,
+    turns: ["A ¿Hay mesa a las ocho?", "V A las ocho no, os he dejado reservada la de las 21:15."],
+    review: { verdict: "changed", evidence: 1, commitment: "made" },
+  });
+  expect(elsewhere.message).toContain("possibly on terms you did not ask for");
+  expect(elsewhere.message).toContain("os he dejado reservada la de las 21:15");
+  expect(elsewhere.message).not.toContain("No agreement confirmed");
+  expect(elsewhere.errand.commitmentLocked).toBe(true);
+
+  for (const verdict of ["partial", "callback"] as const) {
+    const { message, errand } = await finish({
+      goal: enquiry,
+      mandate: { action: "information" },
+      turns: ["A ¿Tenéis la bandeja?", "V Os la he apartado. El precio os lo digo luego."],
+      review: { verdict, evidence: 1, commitment: "made" },
+    });
+    expect(message).toContain("made outside your instructions");
+    expect(message).toContain("Os la he apartado.");
+    expect(message).not.toContain("sin compromiso");
+    expect(errand.commitmentLocked).toBe(true);
+  }
+
+  // An offer the owner still has to weigh is a decision, not a commitment.
+  const offer = await finish({
+    goal: booking,
+    mandate: transaction,
+    turns: ["A ¿Hay mesa a las ocho?", "V Solo a las diez, con diez euros de señal."],
+    review: { verdict: "changed", evidence: 1, commitment: "possible" },
+  });
+  expect(offer.message).toContain("(Needs your input)");
+  expect(offer.message).toContain("New terms require your decision");
+});
+
+test("a question left with the owner survives an unverified review", async () => {
+  const asked = "¿Aceptas la mesa de las 21:15?";
+  const call = {
+    goal: booking,
+    mandate: transaction,
+    asked,
+    turns: ["V Podría ser a las 21:15.", "A Lo consulto y os digo."],
+  } as const;
+  const open = await finish({ ...call, review: { verdict: "unverified", commitment: "possible" } });
+  expect(open.message).toContain("(Needs your input)");
+  expect(open.message).toContain("- Open: " + asked);
+  expect(open.errand).toMatchObject({ state: "awaiting_owner_input", pendingQuestion: asked });
+  expect(open.errand.brief?.checkStatusFirst).toBeUndefined();
+
+  const made = await finish({ ...call, review: { verdict: "unverified", commitment: "made" } });
+  expect(made.message).toContain("could not be checked against your request");
+  expect(made.message.split(asked)).toHaveLength(2);
+  expect(made.errand.commitmentLocked).toBe(true);
+});
+
+test("a refusal keeps the alternative the venue offered", async () => {
+  const { message, inbox } = await finish({
+    goal: booking,
+    mandate: transaction,
+    turns: [
+      "A ¿Hay mesa a las nueve?",
+      "V A las nueve estamos completos.",
+      "A Vaya.",
+      "V Solo me queda a las 21:45 en la barra.",
+    ],
+    review: { verdict: "declined", evidence: 1, commitment: "none", supportingTurns: [1, 3] },
+  });
+  for (const text of [message, inbox]) {
+    expect(text).toContain("A las nueve estamos completos.");
+    expect(text).toContain("Solo me queda a las 21:45 en la barra.");
+    expect(text).toContain("Nothing was agreed, booked or ordered on this call.");
+  }
+});
+
+const ringBack = {
+  goal: booking,
+  mandate: transaction,
+  turns: ["A ¿Hay mesa a las 21:30?", "V Os llamo luego. Puede que a las 21:30."],
+  review: { verdict: "callback", evidence: 1, commitment: "none" },
+} as const;
+
+test("a callback that declines does not repeat earlier terms as agreed", async () => {
+  const { message, inbox, agreements } = await finish({
+    ...ringBack,
+    callback: {
+      turns: ["V Hola, de Taberna del Mar, por la reserva de la mesa para dos: no va a poder ser."],
+      review: { verdict: "declined", evidence: 0, commitment: "none" },
+    },
+  });
+  expect(message).toContain("(Declined)");
+  expect(message).toContain("no va a poder ser");
+  expect(message).not.toContain("21:30");
+  expect(inbox).not.toContain("21:30");
+  expect(agreements).toEqual([]);
+});
+
+test("a callback that could not be verified still reports what the venue did", async () => {
+  const taken =
+    "V Hola, de Taberna del Mar, por la reserva de la mesa para dos: apuntada a las 21:15 con 20 euros de señal.";
+  const beyond = await finish({
+    ...ringBack,
+    callback: { turns: [taken], review: { verdict: "unverified", commitment: "beyond" } },
+  });
+  expect(beyond.message).toContain("possibly on terms you did not ask for");
+  expect(beyond.message).toContain("20 euros de señal");
+  expect(beyond.errand).toMatchObject({ state: "uncertain", commitmentLocked: true });
+
+  // Without such a sign the errand keeps waiting for the venue, as before.
+  const quiet = await finish({
+    ...ringBack,
+    callback: { turns: [taken], review: { verdict: "unverified" } },
+  });
+  expect(quiet.message).toBe("");
+  expect(quiet.errand.state).toBe("awaiting_venue_callback");
+});
+
+test("a callback never claims an earlier calendar event as its own", async () => {
+  const { message, saves } = await finish({
+    ...ringBack,
+    calendar: "saved",
+    callback: {
+      turns: [
+        "V Hola, de Taberna del Mar, por la reserva de la mesa para dos: queda confirmada a las 22:15.",
+      ],
+      review: { verdict: "agreed", evidence: 0, commitment: "made" },
+    },
+  });
+  expect(saves).toBe(1);
+  expect(message).toContain("(Confirmed)");
+  expect(message).toContain("22:15");
+  expect(message).toContain(
+    "- Calendar: An event was already saved for this errand. Check that its time still matches.",
+  );
 });
