@@ -45,6 +45,7 @@ import {
   createDecisionsClassifier,
   type BackgroundJudge,
   type OwnerBriefingArea,
+  type OwnerPlans,
   type Register,
   type RegisterJudge,
   type TurnAnswer,
@@ -104,6 +105,7 @@ export {
   type WaitingTask,
   type WatchDelivery,
   type WatchTriage,
+  type OwnerPlans,
 } from "./intent.ts";
 import { LiveContextMeter } from "./client.ts";
 import {
@@ -919,6 +921,8 @@ type ActiveCall = {
   callDevice?: { kind: "desktop" | "phone" | "watch" | "ipad"; name?: string };
   initialTasks?: ContextSnapshot["tasks"];
   ownerBriefingCovers?: readonly OwnerBriefingArea[];
+  /** Read for each turn check, so it is as current as what the voice model was told. */
+  ownerPlans?: () => OwnerPlans;
   priorDialogueAgeMs?: number;
   supportsAnalysisSwap?: boolean;
   analysisSwapGeneration?: number;
@@ -4886,7 +4890,12 @@ export class OpenAiLiveGateway {
       allowVisual: turn.provisionalVisual === true,
       ...(call.sessionChannel !== "phone_call" ? { allowHangup: true } : {}),
       ...(call.ownerBriefingCovers?.length && !call.analysis && !this.isExternalPhone(call)
-        ? { ownerBriefingCovers: call.ownerBriefingCovers }
+        ? {
+            ownerBriefingCovers: call.ownerBriefingCovers,
+            ...(call.ownerBriefingCovers.includes("calendar") && {
+              ownerPlans: call.ownerPlans?.(),
+            }),
+          }
         : {}),
       ...(turn.camera ? { cameraOn: true } : {}),
       ...(turn.androidScreen ? { screenOffered: true } : {}),
@@ -6691,9 +6700,11 @@ export class OpenAiLiveGateway {
   setOwnerBriefingCoverage(
     identity: { voiceSessionId: string; providerSessionId: string },
     areas: readonly OwnerBriefingArea[],
+    plans?: () => OwnerPlans,
   ): void {
     const call = this.calls.get(identity.voiceSessionId);
     if (!call || call.closed || call.providerSessionId !== identity.providerSessionId) return;
+    call.ownerPlans = plans;
     if (areas.length) call.ownerBriefingCovers = [...areas];
     else delete call.ownerBriefingCovers;
   }

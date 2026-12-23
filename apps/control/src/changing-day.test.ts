@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DEFAULT_VOICE_SETTINGS } from "@overseer/protocol";
-import { OpenAiLiveGateway } from "@overseer/provider-openai";
+import { OpenAiLiveGateway, type OwnerPlans } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { googleCalendarReadToolName } from "./google-calendar-read.ts";
 import type { OwnerCardEntries, OwnerCardRefresh } from "./hindsight-collective.ts";
@@ -88,6 +88,8 @@ async function startDay(
   const ledger = new Ledger(":memory:", { ...DEFAULT_VOICE_SETTINGS, persona_id: persona });
   const legs: { id: string; frames: Frame[]; receive: (event: object) => void }[] = [];
   const warmed: string[] = [];
+  /** The plans that each turn check received. */
+  const judged: Array<OwnerPlans | undefined> = [];
   const asked: string[] = [];
   const operators = new (class extends IdleOperatorManager {
     override availability() {
@@ -112,6 +114,10 @@ async function startDay(
     onContextCompacted: (event) => runtime.handleOpenAiContextCompacted(event),
     onSceneSpeechStarted: (edge) => runtime.sceneSpeechStarted(edge),
     onMemoryRecall: (turn) => runtime.handleOpenAiMemoryRecall(turn),
+    async classify({ ownerPlans }) {
+      judged.push(ownerPlans);
+      return "none";
+    },
     fetch: async (url, init) => {
       if (!String(url).includes("/live/")) return new Response(null, { status: 503 });
       const body = init?.body;
@@ -149,9 +155,9 @@ async function startDay(
   /** Each time the turn check was told what she already knows. */
   const covered: Array<readonly string[] | undefined> = [];
   const setCoverage = gateway.setOwnerBriefingCoverage.bind(gateway);
-  gateway.setOwnerBriefingCoverage = (call, areas) => {
+  gateway.setOwnerBriefingCoverage = (call, areas, plans) => {
     covered.push(areas);
-    setCoverage(call, areas);
+    setCoverage(call, areas, plans);
   };
   const runtime = await createOperatorRuntime({
     ledger,
@@ -324,6 +330,7 @@ async function startDay(
   return {
     world,
     covered,
+    judged,
     write,
     ledger,
     runtime,
@@ -643,6 +650,38 @@ test("a page that stops early does not vouch for what comes after it", async () 
   expect(update).toContain("Not everything else was checked again.");
   expect(update).not.toContain("The rest still holds.");
   expect(day.covered.at(-1)).not.toContain("calendar");
+});
+
+test("the turn check sees the plans she was told, and none once they are withdrawn", async () => {
+  const day = await startDay();
+  await day.call();
+  await settled();
+  const [lunch] = day.world.google;
+  day.world.google = [{ ...lunch!, start: at("15:00"), endExclusive: at("16:00") }];
+  setSystemTime(morning + 5 * 60_000);
+  day.shareCalendar(day.world.google);
+  await until(() => day.given().includes("Cancelled"));
+  await settled();
+  day.judged.length = 0;
+  await day.speak();
+  await until(() => day.judged.length > 0);
+  expect(day.judged.at(-1)).toEqual({
+    current: [expect.stringMatching(/3:00.*Lunch with Nora/u)],
+    gone: [
+      expect.stringMatching(/14:00.*Lunch with Nora/u),
+      expect.stringMatching(/4:00.*Budget review/u),
+    ],
+  });
+
+  // Google no longer answers, and the phone stops sharing.
+  day.world.google = [];
+  day.stopSharing();
+  await until(() => day.given().includes("No longer available"));
+  await settled();
+  day.judged.length = 0;
+  await day.speak();
+  await until(() => day.judged.length > 0);
+  expect(JSON.stringify(day.judged)).not.toMatch(/Budget review/u);
 });
 
 test("a look that finds nothing new publishes nothing", async () => {

@@ -1118,8 +1118,10 @@ access. Android uses visible calendars. On iPad use **Choose calendars** to sele
 calendars to share. Each supported private mobile connection sends a snapshot with titles
 and times from two days ago through three days ahead, including all-day dates. While that
 call is live, an edited, moved or deleted event sends a fresh snapshot within about two
-seconds. The device neither reads nor watches the calendar outside these calls and never
-polls it. Turn sharing off at any time, also during a call, to withdraw what was shared.
+seconds. While no work is running, the check that decides whether a spoken turn needs the
+computer (OpenAI's Decisions API) also receives the events she currently holds, so that she
+answers from them herself. The device neither reads nor watches the calendar outside these calls
+and never polls it. Turn sharing off at any time, also during a call, to withdraw what was shared.
 
 Ask in Analysis mode what she knew at any earlier turn. `inspect_context_at_turn` keeps a record
 for each answer that later deliveries never change:

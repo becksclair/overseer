@@ -152,6 +152,7 @@ import type {
   LiveStandbyChange,
   NarrationJudge,
   OrdinaryDialogue,
+  OwnerPlans,
   ReplyJudge,
   DesktopHostLabel,
   DesktopHostScope,
@@ -766,7 +767,11 @@ export type OperatorRuntimeOptions = Omit<
       role?: "user" | "assistant",
     ): boolean;
     waitForTurnEligibility?(call: CallIdentity, signal: AbortSignal): Promise<void>;
-    setOwnerBriefingCoverage?(call: CallIdentity, areas: readonly OwnerBriefingArea[]): void;
+    setOwnerBriefingCoverage?(
+      call: CallIdentity,
+      areas: readonly OwnerBriefingArea[],
+      plans: () => OwnerPlans,
+    ): void;
     /** Silent background for the voice model; see `prepare_context`. */
     addBackground?(input: {
       volatile?: boolean;
@@ -10022,6 +10027,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       options.openAiRealtime?.setOwnerBriefingCoverage?.(
         { voiceSessionId: ambient.sessionId, providerSessionId },
         currentCoverage(connection)!,
+        () => ambient.slots.plans(),
       );
   }
 
