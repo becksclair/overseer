@@ -130,6 +130,23 @@ test("someone who goes up fast and stops at the edge keeps the mark while the he
   for (let i = 8; i < 40; i++) expect(place.see(up(0.15), [], 67 * i).box).not.toBeNull();
 });
 
+test("someone who left at the bottom is found again wherever their face comes back", () => {
+  const place = createHeadPlace(up(0.55), 0);
+  let i = 0;
+  const see = (y: number | null, faces: number[] = []) =>
+    place.see(
+      y === null ? null : up(y),
+      faces.map((at) => ({ faceBox: up(at), sideOn: false })),
+      67 * ++i,
+    );
+  for (const y of [0.55, 0.55, 0.6, 0.7, 0.88]) see(y, [y]);
+  for (let n = 0; n < 4; n++) expect(see(null).box).toBeNull();
+  // Two faces say nothing about who came back.
+  expect(see(0.9, [0.2, 0.5]).box).toBeNull();
+  const back = see(0.9, [0.45]).box!;
+  expect((back.yMin + back.yMax) / 2).toBeCloseTo(0.45);
+});
+
 test("someone who slowly drifts halfway out of the picture comes back without a face", () => {
   const place = createHeadPlace(up(0.1), 0);
   for (let i = 1; i < 25; i++) place.see(up(0.1 - i * 0.005), [], i * 33);

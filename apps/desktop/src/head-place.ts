@@ -127,11 +127,20 @@ export function createHeadPlace(start: FaceBox, startMs: number) {
         .map(({ faceBox }) => placeOf(faceBox))
         .filter(
           (found) =>
-            near(found, shown) || (!!next && (near(found, next) || near(found, plus(next, rest)))),
+            left ||
+            near(found, shown) ||
+            (!!next && (near(found, next) || near(found, plus(next, rest)))),
         );
       const from = others.length ? undefined : face;
       rest = plus(NONE, rest, Math.exp(-(ms - atMs) / FADE_MS[source]));
-      if (from) {
+      if (from && left) {
+        // Who left can come back anywhere, so nothing from before counts.
+        shown = from;
+        rest = NONE;
+        path = [];
+        recent = [];
+        held = undefined;
+      } else if (from) {
         if (source === "head") rest = next ? plus(shown, from, -1) : NONE;
         held = undefined;
       } else if (source === "face") {
