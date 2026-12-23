@@ -1080,10 +1080,19 @@ call is live, an edited, moved or deleted event sends a fresh snapshot within ab
 seconds. The device neither reads nor watches the calendar outside these calls and never
 polls it. Turn sharing off at any time, also during a call, to withdraw what was shared.
 
-Analysis mode can inspect source readiness, delivery path, elapsed milliseconds and whether
-the card arrived before the first detected speech with `inspect_context_at_turn`. Its running
-count covers spoken calls with a configured card since daemon startup. Measurements exclude
-note text, event titles, messages and card contents.
+Ask in Analysis mode what she knew at any earlier turn. `inspect_context_at_turn` keeps a record
+for each answer that later deliveries never change:
+
+- How each source ended. An empty, disabled, failed, slow, outdated, oversized or unfinished
+  source stays distinct, as does a copy used from cache or after a failed refresh.
+- What she held when you began speaking, what reached her before the answer and what was late.
+- Items and bytes available, sent and repeated, read times and replaced updates.
+- Memory and background lookups made during the call, including how many failed.
+
+It also counts spoken calls per device since the daemon started, and how many had the owner card
+before the first word. The count covers calls with a configured card. A media reconnect or a visit
+to Analysis mode does not count again. Records stay in daemon memory for 30 minutes at most and
+end with the call. They hold no note text, event titles, messages, names or IDs from a source.
 
 ### Read an exact Obsidian note
 

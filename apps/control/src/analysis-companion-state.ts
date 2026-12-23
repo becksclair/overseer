@@ -551,6 +551,21 @@ function projection(unknowns: string[], retrieveWith: string) {
   return { bounded, omissions };
 }
 
+/** The view accepts 24. The count of the rest stays visible. */
+function withinLimit(omissions: AnalysisOmission[]): AnalysisOmission[] {
+  if (omissions.length <= 24) return omissions;
+  return [
+    ...omissions.slice(0, 23),
+    {
+      field: "omissions",
+      reason: "budget",
+      omittedCount: omissions.length - 23,
+      totalCount: omissions.length,
+      retrieveWith: "inspect_context_at_turn",
+    },
+  ];
+}
+
 export function createLedgerCompanionProviders(deps: {
   getSessionState: (
     sessionId: string,
@@ -686,7 +701,36 @@ export function createLedgerCompanionProviders(deps: {
       const c = deps.contextLedger?.inspect(sessionId, { turnId, compareWithNow: false }).atTurn;
       if (!c) return null;
       const { bounded, omissions } = projection(c.unknowns, "inspect_context_at_turn");
-      const { visual, memory, toolsAvailable } = c;
+      const { visual, toolsAvailable } = c;
+      const states = [
+        ...Object.entries(c.ambient?.sources ?? {}).map(([source, state]) => ({
+          source,
+          state: state.outcome,
+          available: state.itemsAvailable,
+          held: state.itemsHeldAtAnswer,
+          late: state.delivery === "late",
+        })),
+        ...Object.entries(c.lookups).map(([source, lookup]) => ({
+          source: `${source}_lookup`,
+          state: lookup.latest,
+          available: lookup.itemsFound - lookup.itemsFiltered,
+          held: lookup.itemsHeldAtAnswer,
+          late: lookup.itemsFound - lookup.itemsFiltered > lookup.itemsSent,
+        })),
+      ];
+      const found = states.filter(({ available, held }) => available || held);
+      const others = new Map<string, string[]>();
+      for (const { source, state, available, held } of states)
+        if (!available && !held && state !== "not_run")
+          others.set(state, [...(others.get(state) ?? []), source]);
+      const refs = bounded("memory.refs", found, 24).map(
+        ({ source, state, available, held, late }) => ({
+          refId: source,
+          source,
+          injected: held > 0,
+          label: `${source}: ${state}, ${held} held of ${available}${late ? ", update late" : ""}`,
+        }),
+      );
       if (toolsAvailable.omittedToolCount)
         omissions.push({
           field: "boundTools",
@@ -696,18 +740,20 @@ export function createLedgerCompanionProviders(deps: {
         });
       return {
         turnId: c.turnId,
+        // One reference per source. Its contents never reach this view.
         memory: {
-          hitCount: memory.retrievedCount,
-          injectedCount: memory.injectedCount,
-          refs: bounded("memory.refs", memory.entries, 24).map((m) => ({
-            refId: m.refId,
-            source: m.source,
-            injected: m.injected,
-            score: m.relevanceScore,
-            label: m.category ?? undefined,
-          })),
-          provenance: memory.retrievalStatus === "unavailable" ? "unknown" : "observed",
-          note: memory.retrievalStatus,
+          hitCount: found.length,
+          injectedCount: found.filter(({ held }) => held > 0).length,
+          refs,
+          provenance: c.ambient || found.length ? "observed" : "unknown",
+          note: others.size
+            ? clampText(
+                [...others]
+                  .map(([state, sources]) => `${state}: ${sources.join(", ")}`)
+                  .join(" · "),
+                300,
+              )
+            : undefined,
         },
         visual: {
           source: visual.activeSource,
@@ -734,7 +780,7 @@ export function createLedgerCompanionProviders(deps: {
         )[c.evidenceGrounding],
         groundingNote: `${toolsAvailable.boundCount} tools bound · desktop ${toolsAvailable.desktopAccessMode}`,
         provenance: "observed",
-        omissions,
+        omissions: withinLimit(omissions),
       };
     },
   };

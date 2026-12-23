@@ -1,5 +1,11 @@
 import { afterEach, expect, test } from "bun:test";
-import { AmbientSlots, type AmbientMessage, type AmbientTotals } from "./ambient-context.ts";
+import {
+  AmbientSlots,
+  type AmbientMessage,
+  type AmbientOutcome,
+  type AmbientSource,
+  type AmbientTotals,
+} from "./ambient-context.ts";
 import { AnalysisContextLedger } from "./analysis-context-ledger.ts";
 import { AnalysisTurnLedger } from "./analysis-turn-ledger.ts";
 import { note, protectText } from "./diagnostic-note.ts";
@@ -10,7 +16,7 @@ const live = {
   standby: false,
   analysis: false,
   usageRatio: 0.34,
-  tools: ["look"],
+  tools: () => ["look"],
   desktopAccessMode: "read" as const,
   recallAvailable: true,
   video: { activeSource: "none" as const, cameraActive: false },
@@ -89,15 +95,16 @@ test("grounding distinguishes missing evidence from incomplete observation at sp
   ledger.capture("s");
   expect(ledger.inspect("s").atTurn?.evidenceGrounding).toBe("observed_evidence");
   hasFrame = false;
+  // Switched off is a known state. A failed lookup is not.
   state.recallAvailable = false;
   ledger.capture("s");
-  expect(ledger.inspect("s").atTurn?.evidenceGrounding).toBe("unknown");
-  ledger.retrieval("s", "background_lookup", 1)?.();
-  ledger.capture("s");
-  expect(ledger.inspect("s").atTurn?.evidenceGrounding).toBe("partial_evidence");
-  state.recallAvailable = true;
+  expect(ledger.inspect("s").atTurn?.evidenceGrounding).toBe("no_supporting_evidence");
+  ledger.lookup("s", "background_lookup", { status: "found", selected: 1 })?.();
   ledger.capture("s");
   expect(ledger.inspect("s").atTurn?.evidenceGrounding).toBe("observed_evidence");
+  ledger.lookup("s", "hindsight", { status: "failed" });
+  ledger.capture("s");
+  expect(ledger.inspect("s").atTurn?.evidenceGrounding).toBe("partial_evidence");
 });
 
 test("omitting late results never turns unsupported speech into supported speech", () => {
@@ -150,7 +157,7 @@ test("project only metadata, detach copies, scrub protected values retroactively
   const state = {
     ...live,
     ...privateFields,
-    tools: [secret, protectedText, "safe"],
+    tools: () => [secret, protectedText, "safe"],
     video: {
       activeSource: "camera" as const,
       cameraActive: true,
@@ -158,7 +165,7 @@ test("project only metadata, detach copies, scrub protected values retroactively
     },
   };
   ledger = new AnalysisContextLedger(() => state);
-  ledger.retrieval("s", "hindsight", 1)?.();
+  ledger.lookup("s", "hindsight", { status: "found", selected: 1 })?.();
   for (const role of ["user", "assistant"])
     note("turn.start", { session: "s", role, ...privateFields });
   const first = ledger.inspect("s").atTurn!;
@@ -168,7 +175,7 @@ test("project only metadata, detach copies, scrub protected values retroactively
   ledger.capture("s");
   for (const turnSeq of [1, 2]) {
     const result = ledger.inspect("s", { turnSeq });
-    expect(result.atTurn?.memory.injectedCount).toBe(1);
+    expect(result.atTurn?.lookups.hindsight?.itemsHeldAtAnswer).toBe(1);
     for (const forbidden of [...Object.values(privateFields), protectedText, secret, "mutation"])
       expect(JSON.stringify(result)).not.toContain(String(forbidden));
   }
@@ -273,52 +280,372 @@ test("bindTurnId aligns context captures to canonical AnalysisTurnLedger turnIds
   }
 });
 
-test("Analysis freezes delivery before first speech and counts each spoken call once", () => {
-  const totals: AmbientTotals = {};
+/** One call with real slots, whose messages reach the model only on `flush`. */
+function ambientCall(options: { totals?: AmbientTotals; device?: "desktop" | "phone" } = {}) {
+  let now = 1_000;
   const queue: AmbientMessage[] = [];
-  const begin = () =>
-    new AmbientSlots({
-      locale: "en",
-      device: "phone",
-      totals,
-      send: (message) => queue.push(message),
-    });
-  const card = {
-    source: "card",
-    outcome: "cached",
-    items: [{ key: "fact", text: "Photographs birds" }],
+  const slots = new AmbientSlots({
+    locale: "en",
+    device: options.device ?? "phone",
+    totals: options.totals,
+    send: (message) => queue.push(message),
+    clock: () => now,
+  });
+  ledger?.close();
+  ledger = new AnalysisContextLedger(
+    () => ({
+      ...live,
+      ambient: slots.snapshot(),
+      bytesAvailable: Object.fromEntries(
+        slots
+          .states()
+          .map(({ source, items }) => [source, items.map(({ text }) => text).join("\n").length]),
+      ),
+      complete: slots.knowledge().complete,
+      expected: ["card", "recall"],
+    }),
+    () => now,
+  );
+  return {
+    slots,
+    wait: (ms: number) => (now += ms),
+    flush() {
+      for (const message of queue.splice(0)) if (message.isCurrent()) message.onSent();
+    },
+    update(source: AmbientSource, outcome: AmbientOutcome, texts: string[] = [], latencyMs = 5) {
+      slots.update({
+        source,
+        outcome,
+        latencyMs,
+        items: texts.map((text, index) => ({ key: String(index), text })),
+        trust: "untrusted",
+        observedAtMs: now,
+      });
+    },
+    speak() {
+      slots.firstSpeech();
+      ledger.speechStarted("s");
+      start("user");
+    },
+    /** The sources as they stood when the latest answer started. */
+    answer() {
+      start("assistant");
+      return ledger.inspect("s").atTurn!.ambient!.sources;
+    },
+  };
+}
+
+test("every outcome of a source stays apart from the others", () => {
+  const { slots, update, flush, speak, answer } = ambientCall();
+  update("card", "cached", ["CANARY card"]);
+  update("reference", "fresh", ["CANARY note"]);
+  update("rules", "fresh", ["CANARY rule"]);
+  update("episodes", "fresh", ["CANARY call"]);
+  update("reminders", "fresh", ["CANARY reminder"]);
+  update("now", "empty");
+  update("groceries", "disabled");
+  update("shopping", "timeout");
+  update("calendar", "unavailable");
+  update("threads", "cancelled");
+  flush();
+  update("reference", "fresh", ["CANARY note"]);
+  update("rules", "timeout");
+  slots.clear("episodes");
+  flush();
+  update("reminders", "overflow", ["CANARY reminder", "CANARY too much"]);
+  update("whatsapp", "fresh", ["CANARY message"]);
+  speak();
+  const sources = answer();
+  const summary = Object.fromEntries(
+    Object.entries(sources).map(([source, { outcome, delivery, itemsHeldAtAnswer }]) => [
+      source,
+      [outcome, delivery, itemsHeldAtAnswer],
+    ]),
+  );
+  expect(summary).toEqual({
+    card: ["cached", "before_speech", 1],
+    reference: ["unchanged", "before_speech", 1],
+    rules: ["offline", "before_speech", 1],
+    episodes: ["cleared", "nothing", 0],
+    reminders: ["overflow", "before_speech", 1],
+    now: ["empty", "nothing", 0],
+    groceries: ["disabled", "nothing", 0],
+    shopping: ["timeout", "nothing", 0],
+    calendar: ["unavailable", "nothing", 0],
+    threads: ["cancelled", "nothing", 0],
+    whatsapp: ["fresh", "late", 0],
+    recall: ["not_ready", "nothing", 0],
+  });
+  const { unknowns, evidenceGrounding } = ledger.inspect("s").atTurn!;
+  // Only what cannot be known. Empty, disabled, withdrawn and late are all known.
+  expect(unknowns.toSorted()).toEqual([
+    "calendar:unavailable",
+    "recall:not_ready",
+    "rules:offline",
+    "shopping:timeout",
+    "threads:cancelled",
+  ]);
+  expect(evidenceGrounding).toBe("partial_evidence");
+  expect(JSON.stringify(ledger.inspect("s"))).not.toContain("CANARY");
+});
+
+test("a copy too old to restore after compaction is stale, not late", () => {
+  const { slots, wait, flush, speak, answer } = ambientCall();
+  slots.update({
+    source: "recall",
+    outcome: "fresh",
+    items: [{ key: "a", text: "CANARY" }],
     trust: "owner_memory",
-    observedAtMs: 0,
-  } as const;
-  const slots = begin();
-  ledger = new AnalysisContextLedger(() => ({ ...live, ambient: slots.snapshot() }));
-  slots.update(card);
-  slots.firstSpeech();
-  ledger.capture("s");
-  queue.shift()!.onSent();
-  slots.firstSpeech();
-  ledger.capture("s");
-  const earlier = ledger.inspect("s", { turnSeq: 1 }).atTurn?.ambient;
-  expect(earlier?.sources.card).toMatchObject({
-    outcome: "cached",
+    observedAtMs: 1_000,
+    freshUntilMs: 1_100,
+  });
+  flush();
+  wait(200);
+  slots.compacted();
+  speak();
+  expect(answer().recall).toMatchObject({
+    outcome: "stale",
+    delivery: "nothing",
     itemsAvailable: 1,
-    itemsDelivered: 0,
-    sentBeforeFirstSpeech: false,
+    itemsHeldAtAnswer: 0,
   });
-  expect(earlier?.sources.card?.path).toBeUndefined();
-  expect(ledger.inspect("s").atTurn?.ambient?.sources.card).toMatchObject({
-    path: "late",
-    itemsDelivered: 1,
-    sentBeforeFirstSpeech: false,
+  expect(ledger.inspect("s").atTurn?.unknowns).toContain("recall:stale");
+});
+
+test("two sources with opposite results are both reported, whichever came last", () => {
+  for (const order of [
+    ["calendar", "recall"],
+    ["recall", "calendar"],
+  ] as const) {
+    const { update, flush, speak, answer } = ambientCall();
+    for (const source of order)
+      if (source === "calendar") update(source, "fresh", ["Lunch"], 40);
+      else update(source, "unavailable", [], 900);
+    flush();
+    speak();
+    expect(answer()).toMatchObject({
+      calendar: { outcome: "fresh", delivery: "before_speech", latencyMs: 40 },
+      recall: { outcome: "unavailable", delivery: "nothing", latencyMs: 900 },
+    });
+  }
+});
+
+test("a turn keeps what she had, whatever arrives later", () => {
+  const { slots, update, flush, speak, answer, wait } = ambientCall();
+  update("groceries", "fresh", ["Milk"]);
+  flush();
+  wait(100);
+  speak();
+  wait(100);
+  update("calendar", "fresh", ["Lunch at 14:00"], 200);
+  flush();
+  wait(100);
+  update("groceries", "fresh", ["Milk", "Eggs"]);
+  wait(100);
+  answer();
+  const recorded = () => ledger.inspect("s", { turnSeq: 1, compareWithNow: false }).atTurn;
+  const first = structuredClone(recorded()!);
+  expect(first).toMatchObject({
+    speech: { startedAtMs: 1_100, basis: "voice" },
+    capturedAtMs: 1_400,
+    ambient: {
+      firstSpeechMs: 100,
+      sources: {
+        groceries: {
+          delivery: "late",
+          itemsAvailable: 2,
+          bytesAvailable: 9,
+          itemsHeldAtSpeech: 1,
+          itemsHeldAtAnswer: 1,
+        },
+        calendar: {
+          outcome: "fresh",
+          outcomeAtSpeech: "not_ready",
+          delivery: "during_turn",
+          itemsHeldAtSpeech: 0,
+          itemsHeldAtAnswer: 1,
+          sentMs: 200,
+          latencyMs: 200,
+          sentBeforeFirstSpeech: false,
+        },
+      },
+    },
   });
-  const next = begin();
-  next.started(new Map([["card", card.items]]));
-  next.firstSpeech();
-  expect(next.snapshot().sinceDaemonStart).toEqual({
-    phone: { spokenCalls: 2, cardBeforeFirstSpeech: 1 },
+
+  wait(100);
+  flush();
+  expect(ledger.inspect("s", { turnSeq: 1 }).deliveredLater).toMatchObject([
+    { source: "groceries", deliveries: 1 },
+  ]);
+  speak();
+  expect(answer()).toMatchObject({
+    groceries: { delivery: "before_speech", itemsHeldAtSpeech: 2, deliveries: 2 },
+    calendar: { delivery: "before_speech" },
   });
-  expect(JSON.stringify(ledger.inspect("s"))).not.toContain("Photographs");
-  expect(earlier?.sinceDaemonStart).toEqual({
-    phone: { spokenCalls: 1, cardBeforeFirstSpeech: 0 },
+  slots.clear("groceries");
+  slots.compacted();
+  flush();
+  expect(recorded()).toEqual(first);
+});
+
+test("repeated, shared and superseded context is counted per source and for the call", () => {
+  const { slots, update, flush, speak, answer } = ambientCall();
+  update("groceries", "fresh", ["Milk"]);
+  update("groceries", "fresh", ["Oat milk"]);
+  flush();
+  update("shopping", "fresh", ["Oat milk"]);
+  flush();
+  slots.compacted();
+  flush();
+  speak();
+  const { groceries, shopping } = answer();
+  expect(groceries).toMatchObject({
+    path: "compaction",
+    deliveries: 2,
+    itemsRepeated: 1,
+    bytesRepeated: 8,
+    superseded: 1,
+  });
+  expect(shopping).toMatchObject({ delivery: "before_speech", itemsShared: 2 });
+  expect(shopping).not.toHaveProperty("bytesSent");
+  expect(ledger.inspect("s").atTurn?.ambient?.sent).toEqual({
+    bytes: groceries!.bytesSent!,
+    bytesRepeated: 8,
+    itemsRepeated: 1,
+    superseded: 1,
+  });
+});
+
+test("the first turn uses the detected voice even when only its words were seen here", () => {
+  const { slots, update, flush, answer, wait } = ambientCall();
+  update("card", "cached", ["Hikes"]);
+  flush();
+  slots.firstSpeech();
+  wait(50);
+  update("calendar", "fresh", ["Lunch"]);
+  flush();
+  start("user");
+  expect(answer()).toMatchObject({
+    card: { delivery: "before_speech", itemsHeldAtSpeech: 1 },
+    calendar: { delivery: "during_turn", itemsHeldAtSpeech: 0 },
+  });
+});
+
+test("noise before the caller speaks does not count as the start of the turn", () => {
+  const { update, flush, answer, wait } = ambientCall();
+  ledger.speechStarted("s");
+  wait(5_000);
+  update("calendar", "fresh", ["Lunch"]);
+  flush();
+  wait(10);
+  ledger.speechStarted("s");
+  start("user");
+  expect(answer().calendar?.delivery).toBe("before_speech");
+  expect(ledger.inspect("s").atTurn?.speech).toEqual({ startedAtMs: 6_010, basis: "voice" });
+});
+
+test("a readout nobody asked for has no start of speech", () => {
+  const { update, flush, speak, answer } = ambientCall();
+  speak();
+  answer();
+  update("calendar", "fresh", ["Lunch"]);
+  flush();
+  ledger.delivered("s", "task", "TaskCompleted");
+  expect(answer().calendar).toMatchObject({ delivery: "before_answer", itemsHeldAtAnswer: 1 });
+  expect(answer().calendar).not.toHaveProperty("itemsHeldAtSpeech");
+  expect(ledger.inspect("s").atTurn?.speech).toBeNull();
+});
+
+test("counts of what differs decide late, and times place the turn within the call", () => {
+  const { slots, update, flush, wait } = ambientCall();
+  update("calendar", "fresh", ["Lunch at 14:00"]);
+  flush();
+  let differs = { itemsUnsent: 1, itemsOutdated: 1, lastReadyMs: 60, partlySent: true };
+  ledger.close();
+  ledger = new AnalysisContextLedger(
+    () => ({
+      ...live,
+      ambient: {
+        ...slots.snapshot(),
+        startedAtMs: 1_000,
+        sources: { calendar: { ...slots.snapshot().sources.calendar!, ...differs } },
+      },
+    }),
+    () => wait(0),
+  );
+  wait(100);
+  start("user");
+  wait(100);
+  start("assistant");
+  expect(ledger.inspect("s").atTurn).toMatchObject({
+    evidenceGrounding: "partial_evidence",
+    ambient: {
+      speechMs: 100,
+      answerMs: 200,
+      sources: { calendar: { delivery: "late", ...differs } },
+    },
+  });
+  differs = { ...differs, itemsUnsent: 0, itemsOutdated: 0, partlySent: false };
+  wait(50);
+  slots.clear("calendar");
+  flush();
+  expect(ledger.inspect("s")).toMatchObject({
+    now: { ambient: { sources: { calendar: { delivery: "nothing" } } } },
+    deliveredLater: [{ source: "calendar", deliveries: 1, latestAfterMs: 50 }],
+  });
+});
+
+test("only known fields leave the slots", () => {
+  const { slots } = ambientCall();
+  const snapshot = () => ({
+    ...slots.snapshot(),
+    sources: {
+      card: { ...slots.snapshot().sources.card!, title: "CANARY title", itemsDelivered: 1 },
+    },
+    note: "CANARY note",
+  });
+  slots.started(new Map([["card", [{ key: "CANARY key", text: "CANARY text" }]]]));
+  ledger.close();
+  ledger = new AnalysisContextLedger(() => ({ ...live, ambient: snapshot() }));
+  ledger.capture("s");
+  const result = ledger.inspect("s");
+  expect(result.atTurn?.ambient?.sources.card?.itemsHeldAtAnswer).toBe(1);
+  expect(JSON.stringify(result)).not.toContain("CANARY");
+});
+
+test("the card before the first word is counted once per spoken call and per device", () => {
+  const totals: AmbientTotals = {};
+  const early = ambientCall({ totals, device: "desktop" });
+  early.update("card", "cached", ["Photographs birds"]);
+  early.flush();
+  early.speak();
+  early.answer();
+  // Analysis and the return from it keep the same slots.
+  early.slots.hold();
+  early.slots.started(new Map(early.slots.states().map(({ source, items }) => [source, items])));
+  early.speak();
+  early.answer();
+  expect(ledger.inspect("s").atTurn?.ambient).toMatchObject({
+    device: "desktop",
+    sinceDaemonStart: { desktop: { spokenCalls: 1, cardBeforeFirstSpeech: 1 } },
+  });
+
+  const late = ambientCall({ totals });
+  late.update("card", "cached", ["Photographs birds"]);
+  late.speak();
+  late.answer();
+  late.flush();
+  expect(ledger.inspect("s")).toMatchObject({
+    atTurn: {
+      ambient: {
+        sources: { card: { outcome: "cached", delivery: "late", itemsHeldAtAnswer: 0 } },
+        sinceDaemonStart: {
+          desktop: { spokenCalls: 1, cardBeforeFirstSpeech: 1 },
+          phone: { spokenCalls: 1, cardBeforeFirstSpeech: 0 },
+        },
+      },
+    },
+    now: { ambient: { sources: { card: { path: "late", sentBeforeFirstSpeech: false } } } },
+    deliveredLater: [{ source: "card", deliveries: 1 }],
   });
 });

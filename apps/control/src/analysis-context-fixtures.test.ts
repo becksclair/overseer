@@ -10,7 +10,7 @@ const base = {
   standby: false,
   analysis: false,
   usageRatio: 0.28,
-  tools: ["end_voice_call"],
+  tools: () => ["end_voice_call"],
   desktopAccessMode: "off" as const,
   recallAvailable: true,
   video: { activeSource: "none" as const, cameraActive: false },
@@ -18,68 +18,77 @@ const base = {
 let ledger: AnalysisContextLedger;
 afterEach(() => ledger.close());
 
-test("startup coverage, retrieval miss, delivery vs filtering, failure and unavailable are distinct", () => {
-  let available = false;
-  ledger = new AnalysisContextLedger(() => ({
-    ...base,
-    recallAvailable: available,
-    briefing: available ? ["calendar", "episodes"] : undefined,
-  }));
+test("lookups keep a miss, a failure, filtering, sending and being switched off apart", () => {
+  const live = { ...base, recallAvailable: false, providerSessionId: "first" };
+  ledger = new AnalysisContextLedger(() => live);
+  const lookups = () => ledger.inspect(id).now!.lookups;
   ledger.capture(id);
-  expect(ledger.inspect(id).atTurn?.memory).toMatchObject({
-    retrievalAttempted: false,
-    retrievalStatus: "unavailable",
+  expect(lookups().hindsight?.latest).toBe("disabled");
+  expect(ledger.inspect(id).atTurn?.unknowns).toEqual([]);
+
+  live.recallAvailable = true;
+  expect(lookups().hindsight?.latest).toBe("not_run");
+  ledger.lookup(id, "hindsight", { status: "timeout" });
+  ledger.lookup(id, "hindsight", { status: "failed" });
+  ledger.lookup(id, "hindsight", { status: "empty" });
+  ledger.lookup(id, "background_lookup", { status: "empty" });
+  expect(lookups()).toMatchObject({
+    hindsight: { latest: "empty", failed: 1, timeout: 1, empty: 1, found: 0 },
+    background_lookup: { latest: "empty", failed: 0, empty: 1 },
   });
-  available = true;
-  ledger.retrieval(id, "hindsight", 0);
-  ledger.capture(id);
-  expect(ledger.inspect(id).atTurn?.memory).toMatchObject({
-    retrievalAttempted: true,
-    retrievalStatus: "empty",
-    injectedCount: 2,
+  // A later answer does not hide that an earlier lookup failed.
+  expect(ledger.inspect(id).now?.unknowns).toEqual(["hindsight:lookup_failed"]);
+
+  const sent = ledger.lookup(id, "hindsight", {
+    status: "found",
+    selected: 2,
+    filtered: 3,
+    bytes: 40,
+    providerSessionId: "first",
   });
-  const sent = ledger.retrieval(id, "hindsight", 2, 3);
   ledger.capture(id);
   sent?.();
-  ledger.retrieval(id, "background_lookup", 1)?.();
+  sent?.();
   const result = ledger.inspect(id);
-  expect(result.atTurn?.memory).toMatchObject({
-    retrievalStatus: "hit",
-    retrievedCount: 7,
-    injectedCount: 2,
-    filteredCount: 3,
+  expect(result.atTurn?.lookups.hindsight).toMatchObject({
+    itemsFound: 5,
+    itemsFiltered: 3,
+    itemsSent: 0,
+    itemsHeldAtAnswer: 0,
   });
-  expect(result.now?.memory.injectedCount).toBe(5);
-  expect(result.now?.instructionCategories).toEqual([
-    "persona:kate",
-    "register:friendly",
-    "owner_briefing:calendar",
-    "owner_briefing:episodes",
-    "background_brief",
+  expect(result.now?.lookups.hindsight).toMatchObject({
+    itemsSent: 2,
+    bytesSent: 40,
+    itemsHeldAtAnswer: 2,
+  });
+  expect(result.deliveredLater).toEqual([
+    { source: "hindsight", deliveries: 2, latestAfterMs: expect.any(Number) },
   ]);
-  expect(result.now?.memory.entries.every((e) => /^[a-f0-9]{64}$/u.test(e.refId))).toBeTrue();
-  ledger.retrieval(id, "hindsight", 0, 0, "failed");
-  expect(ledger.inspect(id).now?.unknowns).toContain("retrieval_failed");
+  expect(result.diffFromNow?.contextChanged).toBeTrue();
+  expect(result.now?.instructionCategories).toContain("background_brief");
 });
 
-test("Analysis compares ordinary memory even when delivery changes only the injected count", () => {
-  const live = { ...base, briefing: ["calendar"] as const };
+test("what a lookup found is held until compaction or a new provider session", () => {
+  const live = { ...base, providerSessionId: "first" };
   ledger = new AnalysisContextLedger(() => live);
-  const sent = ledger.retrieval(id, "hindsight", 1, 2);
-  ledger.capture(id);
-  live.analysis = true;
-  expect(ledger.inspect(id).diffFromNow?.memoryStatusChanged).toBeFalse();
-  sent?.();
-  const result = ledger.inspect(id);
-  expect(result.atTurn?.memory.injectedCount).toBe(1);
-  expect(result.now?.memory).toMatchObject({
-    retrievalStatus: "hit",
-    sourcesQueried: ["owner_briefing:calendar", "hindsight"],
-    retrievedCount: 4,
-    filteredCount: 2,
-    injectedCount: 2,
-  });
-  expect(result.diffFromNow?.memoryStatusChanged).toBeTrue();
+  const find = (providerSessionId: string) =>
+    ledger.lookup(id, "hindsight", { status: "found", selected: 1, providerSessionId })?.();
+  const held = () => {
+    ledger.capture(id);
+    return ledger.inspect(id).atTurn?.lookups.hindsight;
+  };
+  find("first");
+  expect(held()).toMatchObject({ itemsSent: 1, itemsHeldAtAnswer: 1 });
+  note("call.compacted", { session: id, before: 0.9, after: 0.2 });
+  expect(held()).toMatchObject({ itemsSent: 1, itemsHeldAtAnswer: 0 });
+  find("first");
+  live.providerSessionId = "second";
+  expect(held()).toMatchObject({ itemsSent: 2, itemsHeldAtAnswer: 0 });
+  find("second");
+  expect(held()).toMatchObject({ itemsSent: 3, itemsHeldAtAnswer: 1 });
+  // Analysis runs in its own session and reports on the call it interrupted.
+  Object.assign(live, { analysis: true, providerSessionId: "analysis" });
+  expect(ledger.inspect(id).diffFromNow?.contextChanged).toBeFalse();
 });
 
 test("freeze frame age and compaction ratios at speech; compare even tools outside the displayed list", () => {
@@ -92,7 +101,7 @@ test("freeze frame age and compaction ratios at speech; compare even tools outsi
   };
   let mode: "read" | "on" = "read";
   ledger = new AnalysisContextLedger(
-    () => ({ ...base, tools, video, desktopAccessMode: mode }),
+    () => ({ ...base, tools: () => tools, video, desktopAccessMode: mode }),
     () => now,
   );
   ledger.delivered(id, "first", "TaskCompleted");
@@ -104,12 +113,12 @@ test("freeze frame age and compaction ratios at speech; compare even tools outsi
     toolsChanged: false,
     compactionSinceTurn: false,
     newTaskResultsArrived: false,
-    memoryStatusChanged: false,
+    contextChanged: false,
     desktopAccessChanged: false,
   });
   now += 200;
   ledger.delivered(id, "second", "TaskFailed");
-  ledger.retrieval(id, "hindsight", 1)?.();
+  ledger.lookup(id, "hindsight", { status: "found", selected: 1 })?.();
   video.activeSource = "screen";
   video.latestFrame = { timestampMs: now - 300, width: 1600, height: 900 };
   note("call.compacted", { session: id, before: 0.98, after: 0.24 });
@@ -141,7 +150,7 @@ test("freeze frame age and compaction ratios at speech; compare even tools outsi
     toolsChanged: true,
     compactionSinceTurn: true,
     newTaskResultsArrived: true,
-    memoryStatusChanged: true,
+    contextChanged: true,
     desktopAccessChanged: true,
   });
   video.latestFrame = null;
@@ -178,7 +187,6 @@ for (const scenario of [
     const live = {
       ...base,
       personaId: scenario.personaId,
-      briefing: ["t3_threads"] as const,
       recallAvailable: false,
     };
     ledger = new AnalysisContextLedger(() => live);
@@ -207,14 +215,15 @@ for (const scenario of [
         turnSeq: 1,
         localTime: expect.any(String),
         visual: { activeSource: "none", frameAvailableAtTurn: false },
-        memory: { injectedCount: 1 },
+        speech: { basis: "first_words", localTime: expect.any(String) },
+        lookups: { hindsight: { latest: "disabled" } },
         toolsAvailable: { desktopAccessMode: "off" },
       },
       now: {
         instructionCategories: ["analysis"],
-        memory: { retrievalStatus: "hit", injectedCount: 1 },
+        speech: null,
       },
-      diffFromNow: { memoryStatusChanged: false },
+      diffFromNow: { contextChanged: false },
     });
     for (const line of scenario.lines) expect(JSON.stringify(result)).not.toContain(line);
     expect(await invoke({ compareWithNow: false })).not.toHaveProperty("now");
