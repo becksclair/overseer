@@ -99,8 +99,8 @@ def select(nodes, package, **attrs):
     return matches[0] if matches else None
 
 
-class NoFocus(RuntimeError):
-    """Nothing has focus, which is normal for a moment while Android switches windows."""
+class FocusChanged(RuntimeError):
+    """Focus is moving, which is normal for a moment while Android switches windows."""
 
 
 @dataclass(frozen=True)
@@ -124,7 +124,7 @@ class Device:
         windows = self.shell("dumpsys", "window", "displays")
         match = re.search(r"mCurrentFocus=Window\{[^}\n]*?\s([\w.]+)/", windows)
         if not match:
-            raise NoFocus("No focused Android app")
+            raise FocusChanged("No focused Android app")
         return match[1]
 
     def version(self, package):
@@ -157,7 +157,7 @@ class Device:
 
     def gesture(self, package, *args):
         if self.foreground() != package:
-            raise RuntimeError(f"Focus changed, refusing input outside {package}")
+            raise FocusChanged(f"Focus changed, refusing input outside {package}")
         self.shell("input", *args)
 
     def click(self, node):

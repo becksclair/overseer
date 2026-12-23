@@ -234,7 +234,7 @@ class Release(unittest.TestCase):
             [APP, INSTALLER],
         )
 
-    def run_prompted_update(self, screens, launches):
+    def run_prompted_update(self, screens, launches, confirmations=1):
         """Drive the prompts on a fake clock that advances one second per sleep."""
         clock, state = [0.0], {"screen": 0}
         device = Mock()
@@ -250,17 +250,19 @@ class Release(unittest.TestCase):
             package = screens[min(state["screen"], len(screens) - 1)][0]
             if package is None:
                 state["screen"] += 1
-                raise android.NoFocus("No focused Android app")
+                raise android.FocusChanged("No focused Android app")
             return package
 
         def screen():
             nodes = screens[min(state["screen"], len(screens) - 1)][1]
             state["screen"] += 1
+            if isinstance(nodes, Exception):
+                raise nodes
             return nodes
 
         def version(_):
             taps = [c.args[0].get("package") for c in device.click.call_args_list]
-            return "1.2.3" if INSTALLER in taps else "1.2.2"
+            return "1.2.3" if taps.count(INSTALLER) >= confirmations else "1.2.2"
 
         device.shell.side_effect = shell
         device.foreground.side_effect = foreground
@@ -294,9 +296,43 @@ class Release(unittest.TestCase):
         self.assertIn("not verified", result)
         self.assertEqual(taps, [APP])
 
+    def test_late_installer_after_prompt_closed_is_accepted(self):
+        history = iter(["", LAUNCH])
+        result, taps = self.run_prompted_update(
+            [(APP, prompt()), (APP, []), (INSTALLER, confirm()), (APP, [])],
+            lambda: next(history),
+        )
+        self.assertIn("relaunched", result)
+        self.assertEqual(taps, [APP, INSTALLER])
+
+    def test_lost_installer_tap_is_retried(self):
+        waiting = (INSTALLER, confirm())
+        result, taps = self.run_prompted_update(
+            [(APP, prompt()), waiting, waiting, (APP, [])], LAUNCH, confirmations=2
+        )
+        self.assertIn("relaunched", result)
+        self.assertEqual(taps, [APP, INSTALLER, INSTALLER])
+
+    def test_running_installer_is_left_alone(self):
+        for after in [
+            (INSTALLER, RuntimeError("No accessible Android UI hierarchy")),
+            (INSTALLER, [button(INSTALLER, "Done")]),
+            (INSTALLER, confirm()[:1] + [button(INSTALLER, "Open")]),
+            ("launcher", []),
+            (APP, prompt()),
+        ]:
+            result, taps = self.run_prompted_update(
+                [(APP, prompt()), (INSTALLER, confirm()), after],
+                LAUNCH,
+                confirmations=2,
+            )
+            self.assertIn("not verified", result)
+            self.assertEqual(taps, [APP, INSTALLER])
+
     def test_window_switch_without_focus(self):
         result, taps = self.run_prompted_update(
             [
+                (None, []),
                 (APP, prompt()),
                 (None, []),
                 (INSTALLER, confirm()),
