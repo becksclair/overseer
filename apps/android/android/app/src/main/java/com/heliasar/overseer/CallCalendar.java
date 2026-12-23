@@ -1,24 +1,42 @@
 package com.heliasar.overseer;
 
 import android.Manifest;
+import android.content.BroadcastReceiver;
 import android.content.ContentUris;
 import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.PackageManager;
+import android.database.ContentObserver;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.os.SystemClock;
+import android.provider.CalendarContract;
 import android.provider.CalendarContract.Attendees;
 import android.provider.CalendarContract.Instances;
+import android.util.Log;
+import androidx.core.content.ContextCompat;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
-import java.util.function.Consumer;
+import java.time.ZonedDateTime;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
-/** One read of expanded occurrences. No observer, cache or access to event descriptions. */
+/** Reads expanded occurrences during private calls. No cache or access to event descriptions. */
 final class CallCalendar {
     private static final String PREFERENCES = "call-calendar";
+    private static final Set<CallCalendarWatch> LIVE = ConcurrentHashMap.newKeySet();
+
+    // Ties need a fixed order, or the same calendar would look changed.
+    private static final String ORDER = Instances.BEGIN + " ASC, " + Instances.END + " ASC, " +
+        Instances.ALL_DAY + " ASC, " + Instances.TITLE + " ASC";
 
     static boolean permitted(Context app) {
         return app.checkSelfPermission(Manifest.permission.READ_CALENDAR) == PackageManager.PERMISSION_GRANTED;
@@ -30,6 +48,7 @@ final class CallCalendar {
 
     static void enable(Context app, boolean enabled) {
         app.getSharedPreferences(PREFERENCES, 0).edit().putBoolean("enabled", enabled && permitted(app)).apply();
+        for (CallCalendarWatch watch : LIVE) watch.update();
     }
 
     // CalendarContract stores all-day dates at midnight UTC, independent of the device zone.
@@ -59,7 +78,7 @@ final class CallCalendar {
         }
     }
 
-    private static JSONArray read(Context app) throws JSONException {
+    private static JSONObject read(Context app) throws JSONException {
         ZoneId zone = ZoneId.systemDefault();
         Window window = Window.around(LocalDate.now(zone), zone);
         var uri = Instances.CONTENT_URI.buildUpon();
@@ -69,37 +88,113 @@ final class CallCalendar {
             Instances.STATUS, Instances.SELF_ATTENDEE_STATUS};
         JSONArray events = new JSONArray();
         try (var rows = app.getContentResolver().query(uri.build(), columns,
-                Instances.VISIBLE + " = 1", null, Instances.BEGIN + " ASC")) {
-            while (rows != null && rows.moveToNext()) {
+                Instances.VISIBLE + " = 1", null, ORDER)) {
+            if (rows == null) throw new IllegalStateException("Calendar provider is unavailable");
+            while (rows.moveToNext()) {
                 JSONObject event = window.event(rows.getString(0), rows.getLong(1), rows.getLong(2),
                     rows.getInt(3) != 0, rows.getInt(4), rows.getInt(5));
                 if (event != null) events.put(event);
             }
         }
-        return events;
+        return calendar(zone, events);
     }
 
-    static String frame(String sessionId, int epoch, JSONArray events) throws JSONException {
-        JSONObject frame = new JSONObject().put("type", "call.calendar").put("sessionId", sessionId)
-            .put("connectionEpoch", epoch).put("events", events);
-        String text = frame.toString();
-        if (text.getBytes(StandardCharsets.UTF_8).length <= SecureCredentialPlugin.MAX_CONTROL_BYTES) return text;
-        return frame.put("events", new JSONArray()).put("overflow", true).toString();
+    static JSONObject calendar(ZoneId zone, JSONArray events) throws JSONException {
+        return new JSONObject().put("timeZone", zone.getId()).put("events", events);
     }
 
-    static void snapshot(Context app, String sessionId, int epoch, Consumer<String> send) {
-        new Thread(() -> {
-            JSONArray events = new JSONArray();
+    /** Sharing ended or the calendar cannot be read. An empty event list alone means no plans are left. */
+    static JSONObject withdrawn() {
+        try {
+            return new JSONObject().put("shared", false).put("events", new JSONArray());
+        } catch (JSONException impossible) {
+            throw new AssertionError(impossible);
+        }
+    }
+
+    static String frame(String sessionId, int epoch, JSONObject calendar) {
+        try {
+            JSONObject frame = calendar.put("type", "call.calendar").put("sessionId", sessionId)
+                .put("connectionEpoch", epoch);
+            String text = frame.toString();
+            if (text.getBytes(StandardCharsets.UTF_8).length <= SecureCredentialPlugin.MAX_CONTROL_BYTES) return text;
+            return frame.put("events", new JSONArray()).put("overflow", true).toString();
+        } catch (JSONException impossible) {
+            throw new AssertionError(impossible);
+        }
+    }
+
+    /** Runs until stopped. */
+    static CallCalendarWatch watch(Context app, String sessionId, int epoch, CallCalendarWatch.Sender sender) {
+        ProviderDevice device = new ProviderDevice(app);
+        CallCalendarWatch watch = new CallCalendarWatch(device, sessionId, epoch, sender);
+        device.closed = () -> LIVE.remove(watch);
+        LIVE.add(watch);
+        watch.update();
+        return watch;
+    }
+
+    private static final class ProviderDevice implements CallCalendarWatch.Device {
+        private final Context app;
+        private final HandlerThread thread = new HandlerThread("call-calendar");
+        private final Handler handler;
+        private ContentObserver events;
+        private BroadcastReceiver clock;
+        private Runnable closed;
+
+        ProviderDevice(Context app) {
+            this.app = app;
+            thread.start();
+            handler = new Handler(thread.getLooper());
+        }
+
+        @Override public void schedule(Runnable task, long delayMillis) {
+            handler.removeCallbacks(task);
+            handler.postDelayed(task, delayMillis);
+        }
+
+        @Override public void cancel(Runnable task) { handler.removeCallbacks(task); }
+
+        @Override public long elapsedMillis() { return SystemClock.elapsedRealtime(); }
+
+        @Override public long millisToMidnight() {
+            ZonedDateTime now = ZonedDateTime.now();
+            return Duration.between(now, now.toLocalDate().plusDays(1).atStartOfDay(now.getZone())).toMillis() + 1;
+        }
+
+        @Override public boolean sharing() { return enabled(app); }
+
+        @Override public void observe(Runnable changed) {
+            events = new ContentObserver(handler) {
+                @Override public void onChange(boolean self) { changed.run(); }
+            };
+            app.getContentResolver().registerContentObserver(CalendarContract.CONTENT_URI, true, events);
+            clock = new BroadcastReceiver() {
+                @Override public void onReceive(Context context, Intent intent) { changed.run(); }
+            };
+            IntentFilter filter = new IntentFilter(Intent.ACTION_TIMEZONE_CHANGED);
+            filter.addAction(Intent.ACTION_TIME_CHANGED);
+            filter.addAction(Intent.ACTION_USER_PRESENT); // Assistant calls send nothing while locked.
+            ContextCompat.registerReceiver(app, clock, filter, null, handler, ContextCompat.RECEIVER_NOT_EXPORTED);
+        }
+
+        @Override public void ignore() {
+            app.getContentResolver().unregisterContentObserver(events);
+            app.unregisterReceiver(clock);
+        }
+
+        @Override public JSONObject read() {
             try {
-                if (enabled(app)) events = read(app);
+                return CallCalendar.read(app);
             } catch (RuntimeException | JSONException unavailable) {
-                // Permission or the provider can disappear during the query. Clear the snapshot.
+                Log.w("CallCalendar", "Calendar unavailable: " + unavailable.getClass().getSimpleName());
+                return null;
             }
-            try {
-                String text = frame(sessionId, epoch, events);
-                send.accept(events.length() > 0 && !enabled(app) ? frame(sessionId, epoch, new JSONArray()) : text);
-            } catch (JSONException ignored) {
-            }
-        }, "call-calendar").start();
+        }
+
+        @Override public void close() {
+            closed.run();
+            thread.quit();
+        }
     }
 }

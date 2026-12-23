@@ -28,6 +28,8 @@ import Foundation
   private var ready = false
   private var receivedSession = false
   private var calendarRequested = false
+  private var calendar: CallCalendarWatch?
+  private var calendarSelection: NSObjectProtocol?
   private var refused = false
 
   init(_ plugin: DevicePlugin, _ device: Enrollment, _ call: CAPPluginCall) throws {
@@ -57,6 +59,7 @@ import Foundation
   func releaseVoice() -> Bool {
     guard established, runner != nil else { return false }
     callId = nil
+    stopCalendar()
     plugin?.locality.cancel()
     return true
   }
@@ -66,6 +69,7 @@ import Foundation
     runner = nil
     socket?.cancel(with: .normalClosure, reason: nil)
     socket = nil
+    stopCalendar()
     plugin?.locality.cancel()
     ready = false
   }
@@ -133,6 +137,7 @@ import Foundation
         watchdog.cancel()
         guard !Task.isCancelled else { return }
         socket = nil
+        stopCalendar()
         plugin?.locality.cancel()
         let status = (current.response as? HTTPURLResponse)?.statusCode ?? 0
         let code = current.closeCode.rawValue
@@ -185,6 +190,7 @@ import Foundation
       }
       calendarRequested = provider == "openai" && callId != nil && value["callCalendar"] as? Int == 1
         && value["recipientId"] as? String == request.value(forHTTPHeaderField: "X-Client-Id")
+      stopCalendar()
       epoch = next
       receivedSession = true
     } else if type == "event", let event = value["event"] as? [String: Any],
@@ -196,7 +202,7 @@ import Foundation
       established = true
       if calendarRequested {
         calendarRequested = false
-        sendCalendar()
+        watchCalendar()
       }
     } else if type == "error" && !ready {
       refused = true
@@ -216,25 +222,27 @@ import Foundation
     }
   }
 
-  private func sendCalendar() {
+  private func watchCalendar() {
     guard let socket, let callId, !callId.isEmpty else { return }
-    Task { [weak self, epoch, sessionId] in
-      guard self?.socket === socket, self?.callId == callId, self?.epoch == epoch else { return }
-      let selected = CallCalendar.selection
-      let text = await Task.detached(priority: .utility) {
-        try? CallCalendar.snapshot(sessionId: sessionId, epoch: epoch, selected: selected)
-      }.value
+    let watch = CallCalendarWatch(CallCalendar.device(sessionId: sessionId, epoch: epoch)) {
+      [weak self, epoch] frame in
       guard let self, self.socket === socket, self.ready, self.epoch == epoch,
-        self.callId == callId, let text
+        self.callId == callId
       else { return }
-      if selected == CallCalendar.selection {
-        socket.send(.string(text)) { _ in }
-      } else if let clear = try? CallCalendarWindow.frame(
-        sessionId: sessionId, epoch: epoch, events: [])
-      {
-        socket.send(.string(clear)) { _ in }
-      }
+      socket.send(.string(frame)) { _ in }
     }
+    calendar = watch
+    calendarSelection = NotificationCenter.default.addObserver(
+      forName: CallCalendar.selectionChanged, object: nil, queue: .main
+    ) { [weak watch] _ in MainActor.assumeIsolated { watch?.update() } }
+    watch.update()
+  }
+
+  private func stopCalendar() {
+    calendar?.stop()
+    calendar = nil
+    calendarSelection.map(NotificationCenter.default.removeObserver)
+    calendarSelection = nil
   }
 
   func send(_ text: String) async throws {

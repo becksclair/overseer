@@ -5774,7 +5774,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         options.backgroundChecksEnabled === false ||
         options.liveContextFixture
           ? undefined
-          : (sessionId, epoch, snapshot) => {
+          : (sessionId, epoch, snapshot, timeZone) => {
               const intent = androidCallIntents.get(sessionId);
               if (
                 !intent ||
@@ -5784,9 +5784,18 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 isPhoneCallSessionId(sessionId)
               )
                 return;
-              intent.calendar = snapshot;
+              intent.calendar = snapshot ?? undefined;
               const connection = openAiConnections.get(sessionId);
-              if (connection?.ambient) noteDeviceCalendar(connection.ambient);
+              const ambient = creatingOpenAiCalls.get(sessionId)?.ambient ?? connection?.ambient;
+              if (!ambient) return;
+              if (timeZone && timeZone !== ambient.timeZone) {
+                ambient.timeZone = timeZone;
+                ambient.clockAtMs = 0;
+                if (connection?.callDevice)
+                  connection.callDevice = { ...connection.callDevice, timeZone };
+              }
+              if (snapshot) noteDeviceCalendar(ambient);
+              else ambient.slots.clear("deviceCalendar");
             },
       onCallLocation(sessionId, connectionEpoch, enabled) {
         const intent = androidCallIntents.get(sessionId);

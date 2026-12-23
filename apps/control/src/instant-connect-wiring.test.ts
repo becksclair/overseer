@@ -253,7 +253,6 @@ describe("Control daemon Instant Connect wiring", () => {
       );
     send(mobile.socket, mobile.epoch + 1, "Wrong epoch");
     send(mobile.socket, mobile.epoch, "Lunch with a friend");
-    send(mobile.socket, mobile.epoch, "Replayed");
     const result = await fetch("http://127.0.0.1:" + runtime.port + "/v1/openai/calls", {
       method: "POST",
       headers: { authorization: "Bearer phone", "content-type": "application/json" },

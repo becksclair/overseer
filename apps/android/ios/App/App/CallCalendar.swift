@@ -31,17 +31,125 @@ struct CallCalendarWindow {
 
   static let controlBytes = 4 * 1024 * 1024
 
-  static func frame(sessionId: String, epoch: Int, events: [[String: Any]]) throws -> String {
+  /// Without events, sharing ended or the calendar cannot be read. An empty list means that no
+  /// plans are left. Equal calendars produce equal frames.
+  static func frame(sessionId: String, epoch: Int, zone: TimeZone, events: [[String: Any]]?) throws
+    -> String
+  {
     var frame: [String: Any] = [
-      "type": "call.calendar", "sessionId": sessionId, "connectionEpoch": epoch, "events": events,
+      "type": "call.calendar", "sessionId": sessionId, "connectionEpoch": epoch,
+      "events": events ?? [],
     ]
-    var data = try JSONSerialization.data(withJSONObject: frame)
+    if events == nil { frame["shared"] = false } else { frame["timeZone"] = zone.identifier }
+    var data = try JSONSerialization.data(withJSONObject: frame, options: .sortedKeys)
     if data.count > controlBytes {
       frame["events"] = []
       frame["overflow"] = true
-      data = try JSONSerialization.data(withJSONObject: frame)
+      data = try JSONSerialization.data(withJSONObject: frame, options: .sortedKeys)
     }
     return String(decoding: data, as: UTF8.self)
+  }
+}
+
+/// Keeps one private call's calendar current. Sends it at call start and again after a change.
+@MainActor final class CallCalendarWatch {
+  struct Device {
+    /// The chosen calendars. None means that sharing is off.
+    var selection: @MainActor () -> Set<String>
+    /// Reports calendar, clock and time zone changes until the returned closure runs.
+    var observe: @MainActor (_ changed: @escaping @MainActor () -> Void) -> @MainActor () -> Void
+    /// The current frame, or a withdrawal when there is no selection or the calendar cannot be read.
+    var frame: @MainActor (Set<String>) async -> String?
+    var midnight: @MainActor () -> Date?
+  }
+
+  // A calendar sync reports many changes. Wait for it to settle, but never longer than the limit.
+  static let settle = Duration.milliseconds(500)
+  static let limit = Duration.seconds(2)
+
+  private let device: Device
+  private let send: @MainActor (String) -> Void
+  private var stopObserving: (@MainActor () -> Void)?
+  private var pending: Task<Void, Never>?
+  private var midnight: Task<Void, Never>?
+  private var firstChange: ContinuousClock.Instant?
+  private var reading = false
+  private var stale = false
+  private var stopped = false
+  private var sent: String?
+
+  init(_ device: Device, send: @escaping @MainActor (String) -> Void) {
+    self.device = device
+    self.send = send
+  }
+
+  /// Also applies a change of the chosen calendars at once.
+  func update() { schedule(after: .zero) }
+
+  func stop() {
+    stopped = true
+    pending?.cancel()
+    ignore()
+  }
+
+  private func changed() {
+    let now = ContinuousClock.now
+    let first = firstChange ?? now
+    firstChange = first
+    schedule(after: min(Self.settle, max(.zero, now.duration(to: first + Self.limit))))
+  }
+
+  private func schedule(after delay: Duration) {
+    guard !stopped else { return }
+    pending?.cancel()
+    pending = Task { [weak self] in
+      if delay > .zero { try? await Task.sleep(for: delay) }
+      guard !Task.isCancelled else { return }
+      await self?.refresh()
+    }
+  }
+
+  private func refresh() async {
+    guard !stopped else { return }
+    firstChange = nil
+    // Reads never overlap, so an older state cannot arrive after a newer one.
+    guard !reading else {
+      stale = true
+      return
+    }
+    reading = true
+    repeat {
+      stale = false
+      let selection = device.selection()
+      // Observe before the read, so that a change during it is not missed.
+      if selection.isEmpty { ignore() } else { observe() }
+      let frame = await device.frame(selection)
+      if stopped { break }
+      if selection != device.selection() {
+        stale = true
+      } else if let frame, frame != sent {
+        sent = frame
+        send(frame)
+      }
+    } while stale
+    reading = false
+  }
+
+  private func observe() {
+    if stopObserving == nil { stopObserving = device.observe { [weak self] in self?.changed() } }
+    midnight?.cancel()
+    midnight = Task { [weak self, next = device.midnight()] in
+      guard let next else { return }
+      try? await Task.sleep(for: .seconds(max(1, next.timeIntervalSinceNow)))
+      if !Task.isCancelled { self?.changed() }
+    }
+  }
+
+  private func ignore() {
+    midnight?.cancel()
+    midnight = nil
+    stopObserving?()
+    stopObserving = nil
   }
 }
 
@@ -61,32 +169,78 @@ struct CallCalendarWindow {
       return Set(UserDefaults.standard.stringArray(forKey: key) ?? [])
     }
 
-    static func snapshot(sessionId: String, epoch: Int, selected: Set<String>) throws -> String {
-      var events: [[String: Any]] = []
-      if !selected.isEmpty, selected == selection,
-        let window = CallCalendarWindow(now: Date(), zone: .current)
-      {
-        let store = EKEventStore()
-        let calendars = store.calendars(for: .event).filter {
-          selected.contains($0.calendarIdentifier)
-        }
-        // Never pass a missing or empty selection as an unrestricted EventKit predicate.
-        if !calendars.isEmpty {
-          let predicate = store.predicateForEvents(
-            withStart: window.start, end: window.end, calendars: calendars)
-          events = store.events(matching: predicate).compactMap { event in
-            guard let begin = event.startDate, let finish = event.endDate else { return nil }
-            let declined =
-              event.attendees?.contains {
-                $0.isCurrentUser && $0.participantStatus == .declined
-              } == true
-            return window.event(
-              title: event.title, begin: begin, finish: finish, allDay: event.isAllDay,
-              canceled: event.status == .canceled, declined: declined)
+    static let selectionChanged = Notification.Name("CallCalendarSelectionChanged")
+
+    static func select(_ identifiers: [String]) {
+      UserDefaults.standard.set(identifiers, forKey: key)
+      NotificationCenter.default.post(name: selectionChanged, object: nil)
+    }
+
+    @MainActor static func device(sessionId: String, epoch: Int) -> CallCalendarWatch.Device {
+      // One store for the call. EventKit reports a store's changes only while it exists.
+      var store: EKEventStore?
+      return .init(
+        selection: { selection },
+        observe: { changed in
+          let current = EKEventStore()
+          store = current
+          let center = NotificationCenter.default
+          let observers = [
+            (Notification.Name.EKEventStoreChanged, current as AnyObject?),
+            (.NSSystemTimeZoneDidChange, nil), (.NSSystemClockDidChange, nil),
+          ].map { name, object in
+            center.addObserver(forName: name, object: object, queue: .main) { _ in
+              MainActor.assumeIsolated { changed() }
+            }
           }
-        }
+          return {
+            observers.forEach(center.removeObserver)
+            store = nil
+          }
+        },
+        frame: { selected in
+          let current = store
+          return await Task.detached(priority: .utility) {
+            let zone = TimeZone.current
+            return try? CallCalendarWindow.frame(
+              sessionId: sessionId, epoch: epoch, zone: zone,
+              events: current.flatMap { read($0, selected: selected, zone: zone) })
+          }.value
+        },
+        midnight: {
+          Calendar.current.nextDate(
+            after: Date(), matching: DateComponents(hour: 0), matchingPolicy: .nextTime)
+        })
+    }
+
+    private static func read(_ store: EKEventStore, selected: Set<String>, zone: TimeZone)
+      -> [[String: Any]]?
+    {
+      guard !selected.isEmpty, allowed,
+        let window = CallCalendarWindow(now: Date(), zone: zone)
+      else { return nil }
+      let calendars = store.calendars(for: .event).filter {
+        selected.contains($0.calendarIdentifier)
       }
-      return try CallCalendarWindow.frame(sessionId: sessionId, epoch: epoch, events: events)
+      // Never pass a missing or empty selection as an unrestricted EventKit predicate.
+      guard !calendars.isEmpty else { return nil }
+      let predicate = store.predicateForEvents(
+        withStart: window.start, end: window.end, calendars: calendars)
+      // EventKit returns no fixed order. The same calendar must not look changed.
+      let events = store.events(matching: predicate).sorted {
+        ($0.startDate, $0.endDate, $0.isAllDay ? 1 : 0, $0.title ?? "")
+          < ($1.startDate, $1.endDate, $1.isAllDay ? 1 : 0, $1.title ?? "")
+      }
+      return events.compactMap { event in
+        guard let begin = event.startDate, let finish = event.endDate else { return nil }
+        let declined =
+          event.attendees?.contains {
+            $0.isCurrentUser && $0.participantStatus == .declined
+          } == true
+        return window.event(
+          title: event.title, begin: begin, finish: finish, allDay: event.isAllDay,
+          canceled: event.status == .canceled, declined: declined)
+      }
     }
   }
 
@@ -117,7 +271,7 @@ struct CallCalendarWindow {
         return
       }
       guard enabled else {
-        UserDefaults.standard.removeObject(forKey: CallCalendar.key)
+        CallCalendar.select([])
         call.resolve(preferences)
         return
       }
@@ -159,8 +313,7 @@ struct CallCalendarWindow {
     }
 
     func calendarChooserDidFinish(_ chooser: EKCalendarChooser) {
-      UserDefaults.standard.set(
-        chooser.selectedCalendars.map(\.calendarIdentifier), forKey: CallCalendar.key)
+      CallCalendar.select(chooser.selectedCalendars.map(\.calendarIdentifier))
       finish(chooser)
     }
 

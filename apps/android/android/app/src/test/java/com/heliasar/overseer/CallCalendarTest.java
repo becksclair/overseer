@@ -46,14 +46,14 @@ public class CallCalendarTest {
         var events = new JSONArray();
         for (int i = 0; i < 500; ++i)
             events.put(WINDOW.event("event " + i, WINDOW.start(), WINDOW.end(), false, 0, 0));
-        var frame = new JSONObject(CallCalendar.frame("thread", 3, events));
+        var frame = new JSONObject(CallCalendar.frame("thread", 3, CallCalendar.calendar(ZoneId.of("Europe/Madrid"), events)));
         assertEquals("call.calendar", frame.getString("type"));
         assertEquals("thread", frame.getString("sessionId"));
         assertEquals(3, frame.getInt("connectionEpoch"));
         assertEquals(500, frame.getJSONArray("events").length());
         assertFalse(frame.has("overflow"));
         events.put(WINDOW.event("日".repeat(90_000), WINDOW.start(), WINDOW.end(), false, 0, 0));
-        frame = new JSONObject(CallCalendar.frame("thread", 3, events));
+        frame = new JSONObject(CallCalendar.frame("thread", 3, CallCalendar.calendar(ZoneId.of("Europe/Madrid"), events)));
         assertTrue(frame.getBoolean("overflow"));
         assertEquals(0, frame.getJSONArray("events").length());
     }
