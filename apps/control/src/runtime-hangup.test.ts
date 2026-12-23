@@ -18,7 +18,7 @@ import {
 } from "./runtime-fixture.ts";
 
 /** A job the owner delegated by voice, with the tools it was given and the call still up. */
-async function delegatedJob() {
+async function delegatedJob(options: { opened?: Promise<void> } = {}) {
   let tools: OperatorToolBinding | undefined;
   const operator = new (class extends FakeOperator {
     override async dispatch(action: OperatorAction, context?: OperatorDispatchContext) {
@@ -27,11 +27,17 @@ async function delegatedJob() {
     }
   })();
   operator.target.projectId = BRAIN_PROJECT_ID;
+  const operators = managerFor(operator);
+  const create = operators.create.bind(operators);
+  operators.create = async (...args) => {
+    await options.opened;
+    return create(...args);
+  };
   const ledger = new Ledger(":memory:");
   ledger.operatorDriver = "brain";
   const runtime = await createOperatorRuntime({
     ledger,
-    operators: managerFor(operator),
+    operators,
     openAiRealtime: new FakeOpenAiRealtime(),
     authenticate: () => ({ kind: "admin" }),
   });
@@ -53,14 +59,20 @@ async function delegatedJob() {
   };
   const { inbox, connectionEpoch } = await connect();
   expect((await openAiCall(runtime, "POST", { connectionEpoch })).ok).toBeTrue();
-  await runtime.handleOpenAiFunctionCall({
+  const delegation = runtime.handleOpenAiFunctionCall({
     voiceSessionId: "voice-1",
     providerSessionId: "rtc_voice_1",
     providerCallId: "delegation",
     name: "delegate_to_operator",
     instruction: "Compare three hotels, then remind me tomorrow to book one",
   });
-  await until(() => tools !== undefined);
+  const given = async () => {
+    await delegation;
+    await until(() => tools !== undefined);
+  };
+  if (options.opened)
+    await until(() => ledger.replay("voice-1", 0).events.some((e) => e.type === "TaskAccepted"));
+  else await given();
   const invoke = (name: string, args: unknown) =>
     tools!.invoke(name, args, { toolCallId: crypto.randomUUID() });
   return {
@@ -69,6 +81,7 @@ async function delegatedJob() {
     inbox,
     connect,
     connectionEpoch,
+    given,
     recall: () => invoke("search_pointers", { query: "hotel" }),
     remind: (title: string) =>
       invoke("save_reminder", {
@@ -114,6 +127,18 @@ test("what needs a card, a screen or the call itself ends with the call", async 
   expect(usable.toSorted()).toEqual(["peek_context", "save_reminder", "search_pointers"]);
   expect(job.offered()).toContain("end_voice_call");
   expect(job.offered()).toContain("add_standing_instruction");
+});
+
+test("hanging up before the job has started leaves it the same tools", async () => {
+  const { promise: opened, resolve: open } = Promise.withResolvers<void>();
+  await using job = await delegatedJob({ opened });
+  await job.hangUp();
+  job.inbox.socket.close();
+  await Bun.sleep(20);
+  open();
+  await job.given();
+  expect(await job.remind("Book the hotel")).toMatchObject({ saved: true });
+  expect(await job.invoke("end_voice_call", {})).toMatchObject({ kind: "denied" });
 });
 
 test("cancelling the job ends its tools", async () => {

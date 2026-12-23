@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import type { PhoneInboxItem } from "@overseer/protocol";
+import { PHONE_INBOX_SUMMARY_MAX, type PhoneInboxItem } from "@overseer/protocol";
 import type { JobJudge } from "@overseer/provider-openai";
 import { JobAlerts, type JobWorkers } from "./job-alerts.ts";
 import { Ledger } from "./ledger.ts";
@@ -70,14 +70,17 @@ async function delegated(verdict: (input: Judged) => Partial<Verdict> = () => ({
       operatorFinish(operator, "done");
       await until(() => job.types().includes("TaskCompleted"));
     },
-    ack: (seen?: true) =>
+    ack: (
+      seen?: true,
+      throughSequence = runtime.ledger.replay("voice-1", 0).events.at(-1)!.sequence,
+    ) =>
       inbox.socket.send(
         JSON.stringify({
           ...taskCommand("voice-1", session.connectionEpoch, crypto.randomUUID()),
           taskId: undefined,
           type: "ClientAck",
           payload: {
-            throughSequence: runtime.ledger.replay("voice-1", 0).events.at(-1)!.sequence,
+            throughSequence,
             ...(seen && { seen }),
           },
         }),
@@ -148,6 +151,72 @@ describe("a delegated job", () => {
     await until(() => jobs(received.runtime.ledger)[0]!.state === "read");
   });
 
+  test("alerts when the app has received the result but still shows an earlier part", async () => {
+    const job = await delegated();
+    await job.hangUp();
+    await job.finish();
+    job.ack();
+    job.ack(true, 2);
+    await job.settled();
+    expect(jobs(job.runtime.ledger)).toMatchObject([{ state: "unread" }]);
+  });
+
+  test("stays quiet if they read it while it was still being judged", async () => {
+    const judging = Promise.withResolvers<void>();
+    const verdict = Promise.withResolvers<Verdict>();
+    const operator = new FakeOperator();
+    const job = await voiceTask(operator, {
+      judgeJob: () => {
+        judging.resolve();
+        return verdict.promise;
+      },
+      jobAlertTiming: { seenWaitMs: 0, startDelayMs: 0 },
+    });
+    cleanups.push(job.close);
+    const { ledger } = job.runtime;
+    await openAiCall(job.runtime, "DELETE", { connectionEpoch: job.session.connectionEpoch });
+    operatorReply(operator, "reply", RESULT);
+    operatorFinish(operator, "done");
+    await judging.promise;
+    job.inbox.socket.send(
+      JSON.stringify({
+        ...taskCommand("voice-1", job.session.connectionEpoch, "ack"),
+        taskId: undefined,
+        type: "ClientAck",
+        payload: {
+          throughSequence: ledger.replay("voice-1", 0).events.at(-1)!.sequence,
+          seen: true,
+        },
+      }),
+    );
+    await job.inbox.type("ack");
+    verdict.resolve({ told: false, stands: "done" });
+    await until(() => open(ledger) === 0);
+    expect(jobs(ledger)).toEqual([]);
+  });
+
+  test("the judge also gets what she already told them before the job ended", async () => {
+    const job = await delegated(({ said }) => ({ told: said.includes(RESULT) }));
+    job.says(RESULT);
+    await job.finish();
+    await job.hangUp();
+    await job.settled();
+    expect(job.judged).toMatchObject([{ said: [RESULT] }]);
+    expect(jobs(job.runtime.ledger)).toEqual([]);
+  });
+
+  test("keeps the tables and code that she cannot say aloud", async () => {
+    const job = await delegated();
+    // Only a Brain reply is rewritten for speech.
+    job.runtime.ledger.database.run("UPDATE operator_thread_bindings SET driver = 'brain'");
+    const table = "Here are the options.\n\n| Hotel | Price |\n| --- | --- |\n| Sol | 90 |";
+    await job.hangUp();
+    operatorReply(job.operator, "reply", table);
+    operatorFinish(job.operator, "done");
+    await job.settled();
+    expect(jobs(job.runtime.ledger)[0]!.summary).toBe(table);
+  });
+
   test("tells a failure and a result that needs the owner apart, and drops a cancelled job", async () => {
     const failed = await delegated();
     await failed.hangUp();
@@ -182,6 +251,19 @@ describe("a delegated job", () => {
     );
     await cancelled.settled();
     expect(jobs(cancelled.runtime.ledger)).toEqual([]);
+  });
+
+  test("a retry that succeeds after the hang-up is one finished job", async () => {
+    const job = await delegated();
+    await job.hangUp();
+    operatorFail(job.operator, "broken", "The booking site did not answer.");
+    await until(() => job.operator.actions.length === 2);
+    expect(jobs(job.runtime.ledger)).toEqual([]);
+    await job.finish();
+    await job.settled();
+    expect(jobs(job.runtime.ledger)).toMatchObject([
+      { summary: RESULT, job: { status: "finished" } },
+    ]);
   });
 
   test("leaves a call it placed to the errand's own report", async () => {
@@ -233,6 +315,16 @@ describe("a delegated job", () => {
         job: { status: "needs_decision" },
       },
     ]);
+    job.inbox.socket.send(
+      JSON.stringify({
+        ...taskCommand("voice-1", job.session.connectionEpoch, "answer"),
+        taskId: job.taskId,
+        type: "QuestionRespond",
+        payload: { questionId: "request-1", answers: [["Next weekend"]] },
+      }),
+    );
+    await until(() => job.operator.actions.at(-1)?.kind === "question");
+    await until(() => jobs(job.runtime.ledger)[0]!.state === "acted");
     await job.finish();
     await job.settled();
     expect(
@@ -328,8 +420,9 @@ describe("a job that left work to background workers", () => {
 
     workers.running = false;
     workers.finished = [
-      { at: "2020-01-01T00:00:00.000Z", text: "Already in her answer." },
-      { at: later(1), text: "Hotel Luna has no rooms." },
+      { at: later(-9), toldAt: later(-9), text: "Already in her answer." },
+      // Done before the job ended, but too late for its answer.
+      { at: later(-8), text: "Hotel Luna has no rooms." },
     ];
     alerts.changed("voice-1");
     alerts.changed("voice-1");
@@ -344,11 +437,11 @@ describe("a job that left work to background workers", () => {
   test("says so when a long result had to be cut", async () => {
     const { ledger, workers, alerts } = await handedOn();
     workers.running = false;
-    workers.finished = [{ at: later(1), text: "🏨".repeat(6_000) }];
+    workers.finished = [{ at: later(1), text: "🏨".repeat(30_000) }];
     alerts.changed("voice-1");
     await until(() => open(ledger) === 0);
     const [item] = jobs(ledger);
-    expect(item!.summary.length).toBeLessThanOrEqual(10_000);
-    expect(item!.summary).toEndWith("Open the conversation for the rest.");
+    expect(item!.summary.length).toBeLessThanOrEqual(PHONE_INBOX_SUMMARY_MAX);
+    expect(item!.summary).toEndWith("The rest is in the conversation.");
   });
 });

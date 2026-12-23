@@ -122,11 +122,12 @@ function workers(
   });
 
   let calls = 0;
-  const call = (name: string, args: Record<string, unknown>, generation = 1) =>
+  const call = (name: string, args: Record<string, unknown>, generation = 1, taskId?: string) =>
     coordinator
       .bind({
         sessionId: SESSION,
         threadGeneration: generation,
+        taskId,
         isCurrent: options.isCurrent ?? (() => true),
       })
       .invoke(name, args, { toolCallId: `call-${++calls}` }) as Promise<Reply>;
@@ -283,6 +284,46 @@ describe("what a worker delivers", () => {
     expect(ledger.subagents.get(data.agentId)?.status).toBe("completed");
     const reopened = await call("send_input", { target: data.agentId, message: "a detail" });
     expect(reopened.data.reply).toBe("W747");
+  });
+});
+
+/** Starts a background worker for one job. */
+const hand = (made: ReturnType<typeof background>, taskId: string, message: string) =>
+  made.call("spawn_agent", { task_name: message, message, wait: false }, 1, taskId);
+
+describe("the workers of one job", () => {
+  test("are kept apart from those of another job on the same call", async () => {
+    const made = background();
+    await hand(made, "hotels", "Compare hotels");
+    await hand(made, "trains", "Compare trains");
+    await until(() => made.turns.length === 2);
+    const job = (taskId: string) => made.coordinator.jobWorkers(SESSION, 1, taskId);
+    expect([job("hotels").running, job("trains").running]).toEqual([true, true]);
+
+    // This one resolves once no worker is running.
+    const first = made.turns[0]!({ ...answered, decision: "Hotel Sol" });
+    await until(() => !job("hotels").running);
+    expect(job("hotels").finished).toMatchObject([{ text: "Hotel Sol" }]);
+    expect(job("trains")).toEqual({ running: true, finished: [] });
+
+    await Promise.all([first, made.turns[1]!({ ...answered, decision: "The 9:40" })]);
+    await until(() => !job("trains").running);
+    expect(job("trains").finished.map(({ text }) => text)).toEqual(["The 9:40"]);
+    expect(job("hotels").finished.map(({ text }) => text)).toEqual(["Hotel Sol"]);
+  });
+
+  test("say when the job itself was given what they found, not only when they finished", async () => {
+    const made = background();
+    const { data } = await hand(made, "hotels", "Compare hotels");
+    await until(() => made.turns.length === 1);
+    await made.turns[0]!(answered);
+    const found = () => made.coordinator.jobWorkers(SESSION, 1, "hotels");
+    await until(() => !found().running);
+    expect(found().finished).toMatchObject([{ toldAt: undefined }]);
+
+    await made.call("wait_agent", { targets: [data.agentId] }, 1, "hotels");
+    const [result] = found().finished;
+    expect(result!.toldAt! >= result!.at).toBeTrue();
   });
 });
 

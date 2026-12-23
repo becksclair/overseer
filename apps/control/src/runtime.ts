@@ -3809,7 +3809,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           return options.judgeJob!(input, dispatch ? taskUsageCall(dispatch) : undefined);
         }
       : undefined,
-    readable: (sessionId, reply) => voiceSummary(ledger, sessionId, reply),
     callActive: (sessionId) => {
       const connection = openAiConnections.get(sessionId);
       const creating = creatingOpenAiCalls.get(sessionId);
@@ -3820,10 +3819,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       );
     },
     appConnected: (sessionId) => service.appConnected(sessionId),
-    workers: (sessionId, since) => {
+    workers: (sessionId, jobId) => {
       const generation = ledger.operatorGeneration(sessionId)?.threadGeneration;
       return generation !== undefined && options.brainSubagents
-        ? options.brainSubagents.jobWorkers(sessionId, generation, since)
+        ? options.brainSubagents.jobWorkers(sessionId, generation, jobId)
         : { running: false, finished: [] };
     },
     onError: options.onError,
@@ -4579,7 +4578,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         return;
       }
     }
-    return controlTask(claimed, task);
+    const outcome = await controlTask(claimed, task);
+    // An answered question no longer waits on the phone.
+    if (outcome === "accepted") jobAlerts.changed(claimed.sessionId, claimed.taskId);
+    return outcome;
   };
 
   /** Sends a claimed control action for the task holding the operator, and records its answer. */

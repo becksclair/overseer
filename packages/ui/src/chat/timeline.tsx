@@ -49,7 +49,7 @@ const LONG_PRESS_CLICK_SUPPRESS_MS = 400;
 
 const RichText = lazy(async () => ({ default: (await import("./markdown.tsx")).ChatMarkdown }));
 
-class ChatMarkdown extends Component<ComponentProps<typeof RichText>, { failed: boolean }> {
+export class ChatMarkdown extends Component<ComponentProps<typeof RichText>, { failed: boolean }> {
   state = { failed: false };
 
   static getDerivedStateFromError() {
@@ -683,6 +683,8 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
       setPinned(true);
       render();
     },
+    /** Whether the newest row is in view. */
+    atLatest: () => pinned,
     jumpToLatest: jump,
     destroy() {
       disposed = true;

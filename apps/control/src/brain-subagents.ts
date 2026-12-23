@@ -581,24 +581,30 @@ export class BrainSubagentCoordinator {
       );
   }
 
-  /** What the session's workers have done since a job began, for the owner to read. */
-  jobWorkers(voiceSessionId: string, threadGeneration: number, since: string): JobWorkers {
-    const records = this.#options.store
-      .listForSession(voiceSessionId, { threadGeneration, limit: 100 })
-      .filter(({ updatedAt }) => updatedAt >= since);
+  /** What the workers of one job have done, for the owner to read. */
+  jobWorkers(voiceSessionId: string, threadGeneration: number, taskId: string): JobWorkers {
+    const workers = this.results.forJob(voiceSessionId, threadGeneration, taskId);
     const results = this.workerResults(voiceSessionId, threadGeneration) ?? [];
     return {
-      running: records.some(({ status }) => status === "running"),
-      finished: records
-        .flatMap(({ agentId, updatedAt, summary }) => {
+      running: workers.some(({ running }) => running),
+      finished: workers
+        .flatMap(({ agentId }) => {
           const result = results.find(({ handle }) => handle === agentId);
-          if (!result || result.outcome === "cancelled") return [];
+          const record = this.#options.store.get(agentId);
+          if (!result || !record || result.outcome === "cancelled") return [];
+          const { updatedAt, summary } = record;
           const text = [
             result.decision ?? (result.outcome === "unfiled" ? summary : undefined),
             result.uncertain,
             result.outcome === "failed" && `A part of it failed. ${result.error ?? ""}`.trim(),
           ];
-          return [{ at: updatedAt, text: text.filter(Boolean).join("\n") }];
+          return [
+            {
+              at: updatedAt,
+              toldAt: this.results.toldAt(result),
+              text: text.filter(Boolean).join("\n"),
+            },
+          ];
         })
         .toSorted((a, b) => a.at.localeCompare(b.at)),
     };
@@ -1016,6 +1022,8 @@ export class BrainSubagentCoordinator {
     params: {
       sessionId: string;
       threadGeneration: number;
+      /** The task that these tools were given to. */
+      taskId?: string;
       isCurrent: () => boolean;
       ephemeralReplay?: boolean;
       trustTier?: TrustTier;
@@ -1232,6 +1240,7 @@ export class BrainSubagentCoordinator {
             params.authorizePluginCall,
             call.signal,
             sessionContext,
+            params.taskId,
             call.ownerAdded,
           );
         }
@@ -1255,6 +1264,7 @@ export class BrainSubagentCoordinator {
             params.authorizePluginCall,
             call.signal,
             sessionContext,
+            params.taskId,
             call.ownerAdded,
           );
         }
@@ -1294,6 +1304,7 @@ export class BrainSubagentCoordinator {
     authorizePluginCall: PortableMcpCallAuthorization | undefined,
     parentSignal: AbortSignal | undefined,
     sessionContext: SessionChannelContext,
+    taskId: string | undefined,
     ownerAdded?: () => boolean,
   ) {
     const activeCount = [...this.#live.values()].filter(
@@ -1507,6 +1518,7 @@ export class BrainSubagentCoordinator {
         source: input.source,
         profile: chosen?.profile,
         requestedTier: chosen?.requestedTier,
+        taskId,
       });
       if (input.wait === false) {
         const record = this.#options.store.get(agentId);
@@ -1562,6 +1574,7 @@ export class BrainSubagentCoordinator {
     authorizePluginCall: PortableMcpCallAuthorization | undefined,
     parentSignal: AbortSignal | undefined,
     sessionContext: SessionChannelContext,
+    taskId: string | undefined,
     ownerAdded?: () => boolean,
   ) {
     const known = this.#options.store.get(input.target);
@@ -1664,6 +1677,7 @@ export class BrainSubagentCoordinator {
           input.source_revision && { source: { project, revision: input.source_revision } }),
         profile: last?.profile ?? undefined,
         requestedTier: last?.requestedTier ?? undefined,
+        taskId,
       });
     } finally {
       release.resolve();

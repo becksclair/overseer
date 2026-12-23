@@ -20,30 +20,41 @@ export function migrateJobAlerts(database: Database): void {
       task_id TEXT PRIMARY KEY,
       session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
       asked_sequence INTEGER NOT NULL DEFAULT 0,
+      seen_sequence INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL
     ) STRICT;
   `);
 }
 
-type JobRow = { task_id: string; session_id: string; asked_sequence: number; created_at: string };
+type JobRow = {
+  task_id: string;
+  session_id: string;
+  asked_sequence: number;
+  /** The last event that the owner had in front of them. */
+  seen_sequence: number;
+  created_at: string;
+};
 
-/** What the background workers of a session have done since a job began. */
+/** What the background workers of a job have done. */
 export type JobWorkers = {
   running: boolean;
   /** Oldest first. Workers that were stopped on purpose are left out. */
-  finished: ReadonlyArray<{ at: string; text: string }>;
+  finished: ReadonlyArray<{
+    at: string;
+    /** When the job itself received this result, if it did. */
+    toldAt?: string;
+    text: string;
+  }>;
 };
 
 type JobAlertsOptions = {
   ledger: Ledger;
   judge?: (input: Parameters<JobJudge>[0], commandId: string) => ReturnType<JobJudge>;
-  /** A reply as text to read, without what only the conversation can display. */
-  readable?: (sessionId: string, reply: string) => string;
   /** Whether a call of this conversation is up, starting or reconnecting. */
   callActive: (sessionId: string) => boolean;
   /** Whether an app has this conversation open now. */
   appConnected: (sessionId: string) => boolean;
-  workers: (sessionId: string, since: string) => JobWorkers;
+  workers: (sessionId: string, taskId: string) => JobWorkers;
   onError?: (error: unknown) => void;
   seenWaitMs?: number;
   startDelayMs?: number;
@@ -57,7 +68,6 @@ type JobAlertsOptions = {
  */
 export class JobAlerts {
   readonly #database: Database;
-  readonly #seen = new Map<string, number>();
   readonly #seenWaiters = new Set<() => void>();
   readonly #checks = new Map<string, { again: boolean }>();
   #start: ReturnType<typeof setTimeout> | undefined;
@@ -97,8 +107,10 @@ export class JobAlerts {
 
   /** The owner had this conversation open in front of them, up to this event. */
   seen(sessionId: string, throughSequence: number): void {
-    if (throughSequence <= (this.#seen.get(sessionId) ?? 0)) return;
-    this.#seen.set(sessionId, throughSequence);
+    this.#database.run(
+      "UPDATE job_alerts SET seen_sequence = MAX(seen_sequence, ?) WHERE session_id = ?",
+      [throughSequence, sessionId],
+    );
     for (const wake of this.#seenWaiters) wake();
     for (const item of this.#unread(sessionId))
       if (item.job?.eventSequence && item.job.eventSequence <= throughSequence)
@@ -154,7 +166,7 @@ export class JobAlerts {
     if (!terminalSequence) {
       if (!request || request.event.sequence <= row.asked_sequence) return;
       // The question may have been heard on the call, but the job still waits for the answer.
-      const seen = await this.#wasSeen(sessionId, request.event.sequence);
+      const seen = await this.#wasSeen(row, request.event.sequence);
       if (this.#closed || callActive(sessionId)) return;
       const still = ledger.projectedTaskRequest(sessionId, taskId);
       if (still?.event.sequence !== request.event.sequence) return;
@@ -177,24 +189,21 @@ export class JobAlerts {
       })();
     if (terminal?.type !== "TaskCompleted" && terminal?.type !== "TaskFailed") return settle();
 
-    const workers = this.options.workers(sessionId, since);
+    const workers = this.options.workers(sessionId, taskId);
     // The answer is not complete while they work, and their end brings this back here.
     if (workers.running) return;
-    // What finished before the job ended went into its own answer.
-    const later = workers.finished.filter(({ at }) => at > terminal.createdAt);
-    const summary = terminal.type === "TaskCompleted" ? terminal.payload.summary : undefined;
+    // The answer can only cover what the job had received by then.
+    const later = workers.finished.filter(({ toldAt }) => !toldAt || toldAt > terminal.createdAt);
     const answer =
-      terminal.type === "TaskFailed"
-        ? terminal.payload.message
-        : summary && (this.options.readable?.(sessionId, summary) ?? summary);
+      terminal.type === "TaskFailed" ? terminal.payload.message : terminal.payload.summary;
     const result = [answer, ...later.map(({ text }) => text)].filter(Boolean).join("\n\n");
 
-    if (!later.length && (await this.#wasSeen(sessionId, terminalSequence))) return settle();
+    if (!later.length && (await this.#wasSeen(row, terminalSequence))) return settle();
     const verdict = await this.options.judge?.(
       {
         request: this.#request(row),
         result,
-        said: this.#saidSince(sessionId, terminal.createdAt),
+        said: this.#saidSince(sessionId, since),
         callPlaced: ledger.phoneErrands
           .listErrands({ sessionId })
           .some(({ createdAt }) => createdAt >= since),
@@ -205,6 +214,8 @@ export class JobAlerts {
     if (this.#closed || callActive(sessionId)) return;
     // An errand reports its own outcome.
     if (verdict?.told || verdict?.stands === "calling") return settle();
+    // They may have read it meanwhile.
+    if (!later.length && this.#seenThrough(taskId) >= terminalSequence) return settle();
     const status =
       verdict?.stands === "needs_decision"
         ? "needs_decision"
@@ -240,7 +251,7 @@ export class JobAlerts {
       summary: shorten(
         text,
         PHONE_INBOX_SUMMARY_MAX,
-        "…\n\nThis is only the beginning. Open the conversation for the rest.",
+        "…\n\nThis is only the beginning. The rest is in the conversation.",
       ),
       job: { status, ...(eventSequence && { eventSequence }) },
       lockScreenSummary:
@@ -291,11 +302,21 @@ export class JobAlerts {
       .map(({ text }) => text);
   }
 
+  #seenThrough(taskId: string): number {
+    return (
+      this.#database
+        .query<{ seen_sequence: number }, [string]>(
+          "SELECT seen_sequence FROM job_alerts WHERE task_id = ?",
+        )
+        .get(taskId)?.seen_sequence ?? 0
+    );
+  }
+
   /** Whether the owner had this event in front of them. An open app gets a moment to say so. */
-  async #wasSeen(sessionId: string, sequence: number): Promise<boolean> {
-    const seen = () => (this.#seen.get(sessionId) ?? 0) >= sequence;
+  async #wasSeen({ task_id, session_id }: JobRow, sequence: number): Promise<boolean> {
+    const seen = () => this.#seenThrough(task_id) >= sequence;
     const deadline = Date.now() + (this.options.seenWaitMs ?? SEEN_WAIT_MS);
-    while (!seen() && !this.#closed && this.options.appConnected(sessionId)) {
+    while (!seen() && !this.#closed && this.options.appConnected(session_id)) {
       const left = deadline - Date.now();
       if (left <= 0) break;
       const { promise, resolve } = Promise.withResolvers<void>();

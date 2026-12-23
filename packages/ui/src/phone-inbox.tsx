@@ -32,11 +32,13 @@ import {
   useEffect,
   useId,
   useRef,
+  useMemo,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { Button } from "./button.tsx";
+import { ChatMarkdown } from "./chat/timeline.tsx";
 import { WhatsAppAudioPlayer, WhatsAppClips, type LoadWhatsAppClip } from "./whatsapp-audio.tsx";
 import { PhoneDecisionCard, type PhoneDecisionReplyHandler } from "./phone-decision-card.tsx";
 
@@ -72,6 +74,8 @@ export type PhoneInboxItemCardProps = {
   onOpenDecisionCard?: PhoneInboxLinkHandler;
   /** Opens the conversation that a job belongs to. */
   onOpenConversation?: PhoneInboxLinkHandler;
+  hasConversation?: (sessionId: string) => boolean;
+  openLink?: (url: string) => void;
   onDraftReply?: DraftWhatsAppReply;
   onLoadAudio?: LoadWhatsAppClip;
 };
@@ -295,6 +299,16 @@ function PhoneInboxTranscript({ entries }: { entries: readonly PhoneLineTranscri
   );
 }
 
+/** What a job wrote, with its tables and code, as the conversation shows it. */
+function JobResult({ text, openLink }: { text: string; openLink?: (url: string) => void }) {
+  const options = useMemo(() => ({ openLink }), [openLink]);
+  return (
+    <div className="phone-inbox__result chat-prose" dir="auto">
+      <ChatMarkdown row={{ role: "assistant", text }} options={options} />
+    </div>
+  );
+}
+
 export function PhoneInboxItemCard({
   item,
   focused = false,
@@ -306,9 +320,13 @@ export function PhoneInboxItemCard({
   onOpenNowFollowup,
   onOpenDecisionCard,
   onOpenConversation,
+  hasConversation,
+  openLink,
   onDraftReply,
   onLoadAudio,
 }: PhoneInboxItemCardProps) {
+  const canOpenConversation =
+    item.job && item.sessionId && onOpenConversation && (hasConversation?.(item.sessionId) ?? true);
   const [busyOperation, setBusyOperation] = useState<"action" | "review" | "delete" | null>(null);
   const [busyActionId, setBusyActionId] = useState<string | null>(null);
   const [error, setError] = useState<ItemError | null>(null);
@@ -458,9 +476,13 @@ export function PhoneInboxItemCard({
       <h3 className="phone-inbox__item-title" dir="auto">
         {item.title}
       </h3>
-      <p className="phone-inbox__summary" dir="auto">
-        {item.summary}
-      </p>
+      {item.job ? (
+        <JobResult text={item.summary} openLink={openLink} />
+      ) : (
+        <p className="phone-inbox__summary" dir="auto">
+          {item.summary}
+        </p>
+      )}
       {item.whatsappAudio && (
         <WhatsAppAudioPlayer item={item} audio={item.whatsappAudio} onLoad={onLoadAudio} />
       )}
@@ -504,16 +526,16 @@ export function PhoneInboxItemCard({
       {((item.linkedCalendarEventId && onOpenCalendarEvent) ||
         (item.linkedNowFollowupId && onOpenNowFollowup) ||
         (item.decisionCardId && onOpenDecisionCard) ||
-        (item.job && item.sessionId && onOpenConversation)) && (
+        canOpenConversation) && (
         <div className="phone-inbox__links">
-          {item.job && item.sessionId && onOpenConversation && (
+          {canOpenConversation && (
             <Button
               type="button"
               variant="outline"
               size="sm"
               className="phone-inbox__link"
               disabled={busy}
-              onClick={() => onOpenConversation(item, item.sessionId!)}
+              onClick={() => onOpenConversation!(item, item.sessionId!)}
             >
               <MessageSquare size={14} aria-hidden="true" />
               <span>Open conversation</span>
@@ -792,6 +814,8 @@ export type PhoneInboxDrawerProps = {
   onDelete: PhoneInboxItemHandler;
   onOpenDecisionCard: PhoneInboxLinkHandler;
   onOpenConversation?: PhoneInboxLinkHandler;
+  hasConversation?: (sessionId: string) => boolean;
+  openLink?: (url: string) => void;
   chatOpen?: boolean;
   onOpenChat?: () => void;
   onDraftReply?: DraftWhatsAppReply;
@@ -820,6 +844,8 @@ export function PhoneInboxDrawer({
   onDelete,
   onOpenDecisionCard,
   onOpenConversation,
+  hasConversation,
+  openLink,
   chatOpen = true,
   onOpenChat,
   onDraftReply,
@@ -1167,6 +1193,8 @@ export function PhoneInboxDrawer({
                               onLoadAudio={onLoadAudio}
                               onOpenDecisionCard={linked ? onOpenDecisionCard : undefined}
                               onOpenConversation={onOpenConversation}
+                              hasConversation={hasConversation}
+                              openLink={openLink}
                               onAction={async (_, action) => {
                                 const kind = action.kind === "cancel" ? "no" : "other";
                                 const option = linked?.options.find(
@@ -1267,6 +1295,9 @@ type InboxChat = {
   hasAttachments(): boolean;
   /** Opens another conversation, if this app can from here. */
   openConversation?(sessionId: string): void;
+  /** Whether this app knows that conversation. A job from another device can belong to one it lacks. */
+  hasConversation?(sessionId: string): boolean;
+  openLink?(url: string): void;
 };
 
 export function mountPhoneInbox(
@@ -1318,6 +1349,8 @@ export function mountPhoneInbox(
         onReview={handleReview}
         onDelete={handleRemove}
         onOpenDecisionCard={handleOpenDecisionCard}
+        openLink={chat?.openLink}
+        hasConversation={chat?.hasConversation}
         onOpenConversation={
           chat?.openConversation &&
           ((_item, sessionId) => {

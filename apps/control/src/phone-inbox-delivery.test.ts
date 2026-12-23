@@ -213,7 +213,7 @@ describe("phone inbox delivery to a closed app", () => {
     expect(itemIds(inbox.pending(mine))).toEqual(["one"]);
 
     const cardKey = `card:${card.cardId}:${card.revision}`;
-    expect(inbox.acknowledge(mine, ["item:one", "item:one", "item:unknown"])).toBe(1);
+    expect(inbox.acknowledge(mine, ["item:one", "item:one"])).toBe(1);
     expect(inbox.acknowledge(mine, ["item:one"])).toBe(0);
     ledger.close();
 
@@ -506,6 +506,52 @@ describe("phone inbox notification requests", () => {
     expect(pushes).toHaveLength(2);
     expect((await (await call(device, NOTIFICATIONS)).json()).current).toEqual([]);
     expect(ledger.reminders.unacknowledged()).toEqual([]);
+  });
+
+  test("takes down a reminder that was marked done while the phone was posting it", async () => {
+    const { device, pushes, call, setCompanion } = start();
+    await call(device, TOKEN, "PUT", { token: "token-1" });
+    await setCompanion(device);
+    await call("admin", "/v1/reminders", "POST", {
+      title: "Call the vet",
+      dueAt: new Date(Date.now() + 100).toISOString(),
+      timezone: "Europe/Madrid",
+      clientRequestId: "vet",
+    });
+    for (let tries = 0; !pushes.length && tries < 100; tries++) await Bun.sleep(10);
+    const [{ id }] = (await (await call(device, NOTIFICATIONS)).json()).reminders;
+    expect((await call("admin", `/v1/reminder-items/${id}/ack`, "POST")).status).toBe(204);
+    expect(pushes).toHaveLength(1);
+    await call(device, `${NOTIFICATIONS}/ack`, "POST", { keys: [`reminder:${id}`] });
+    expect(pushes).toHaveLength(2);
+    expect((await (await call(device, NOTIFICATIONS)).json()).current).toEqual([]);
+    // Nothing is left to take down.
+    await call(device, `${NOTIFICATIONS}/ack`, "POST", { keys: [] });
+    expect(pushes).toHaveLength(2);
+  });
+
+  test("the phone that carries the assistant's line cannot read or clear a reminder", async () => {
+    const { ledger, device, call } = start();
+    await call("admin", "/v1/reminders", "POST", {
+      title: "Call the vet",
+      dueAt: new Date(Date.now() + 60_000).toISOString(),
+      timezone: "Europe/Madrid",
+      clientRequestId: "vet",
+    });
+    expect((await call(device, "/v1/reminders")).status).toBe(200);
+    const settings = await (await call("admin", "/v1/settings/phone-line")).json();
+    const { revision, hasOwnerPassphrase: _, updatedAt: __, ...rest } = settings;
+    const saved = await call("admin", "/v1/settings/phone-line", "PUT", {
+      ...rest,
+      expectedRevision: revision,
+      fullLineDeviceId: device,
+    });
+    expect(saved.status).toBe(200);
+    const refused = await call(device, "/v1/reminders");
+    expect(refused.status).toBe(403);
+    expect(await refused.text()).not.toContain("vet");
+    const { id } = ledger.reminders.scheduled()[0]!;
+    expect((await call(device, `/v1/reminder-items/${id}/ack`, "POST")).status).toBe(403);
   });
 
   test("a phone that stops being the companion loses access at once", async () => {
