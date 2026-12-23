@@ -699,9 +699,12 @@ export const SELFTEST_BRAIN_ENV_ALLOWLIST = new Set([
   "OVERSEER_ANALYSIS_BRAIN_MODEL",
 ]);
 
-/** Whether the Brain signs in with ChatGPT for this model. The daemon refuses a Fireworks key then. */
+/**
+ * Whether the Brain signs in with ChatGPT for this model, as it does for its default when none is
+ * named. The daemon refuses a Fireworks key then.
+ */
 export const isCodexBrainModel = (model: string | undefined): boolean =>
-  brainCatalog().providers.some(({ models }) => models.some(({ id }) => id === model));
+  !model || brainCatalog().providers.some(({ models }) => models.some(({ id }) => id === model));
 
 function parseEnvFileLine(rawLine: string): { key: string; value: string } | undefined {
   const line = rawLine.trim();
