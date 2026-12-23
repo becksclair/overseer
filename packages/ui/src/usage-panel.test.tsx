@@ -2,11 +2,19 @@ import { expect, test } from "bun:test";
 import {
   callCostUpdatedControlMessageSchema,
   monthlyUsageRollupSchema,
+  type CallUsageRollup,
   type MonthlyUsageRollup,
 } from "@overseer/protocol";
 import { renderToStaticMarkup } from "react-dom/server";
 import { formatCallCost, formatCost } from "./call-cost.ts";
 import { UsagePanel, type UsagePanelApi } from "./usage-panel.tsx";
+import {
+  callStatement,
+  formatDuration,
+  monthOptions,
+  monthStatement,
+  receiptForCall,
+} from "./usage-statement.ts";
 
 type SurfaceSummary = MonthlyUsageRollup["surfaces"]["voice"];
 
@@ -149,10 +157,13 @@ test("UsagePanel renders accessible empty/loading state and month picker", () =>
     <UsagePanel active={true} onBack={() => {}} api={noopApi} className="devices-panel" />,
   );
   expect(html).toContain('aria-labelledby="usage-panel-title"');
-  expect(html).toContain("Usage &amp; Cost");
+  expect(html).toContain("Usage &amp; cost");
   expect(html).toContain('aria-label="Usage month"');
+  expect(html).toContain('aria-label="Previous month"');
+  expect(html).toContain('aria-label="Back to settings"');
   expect(html).toContain("No usage data yet.");
-  expect(html).not.toContain("Surface Breakdown");
+  expect(html).not.toContain("Spend by surface");
+  expect(html).not.toContain("This call");
 
   const hiddenHtml = renderToStaticMarkup(
     <UsagePanel active={false} onBack={() => {}} api={noopApi} />,
@@ -169,50 +180,51 @@ test("UsagePanel renders populated monthly snapshot with surfaces and provider b
       initialSnapshot={populatedSnapshot}
     />,
   );
-  expect(html).toContain("2026-12");
-  expect(html).toContain("2026-11");
-  expect(html).toContain("Total Monthly Spend");
+  expect(html).toContain("December 2026");
+  expect(html).toMatch(/December (to date|2026)/);
   expect(html).toContain("$42.50");
   expect(html).toContain("$30.70");
   expect(html).toContain("$11.80");
-  expect(html).toContain("Voice");
   expect(html).toContain("12 min active");
   expect(html).toContain("~3 min standby");
-  expect(html).toContain("API LLM");
+  expect(html).toContain("API models");
   expect(html).toContain("$6.25");
-  expect(html).toContain("Subscription Tokens");
-  expect(html).toContain("78,000 tokens");
+  expect(html).toContain("Subscription · 78,000 tokens");
   expect(html).toContain("$0.00 cash");
-  expect(html).toContain("Surface Breakdown");
+  expect(html).toContain("Spend by surface");
   expect(html).toContain("3 calls · 12 min active · ~3 min standby");
   expect(html).not.toContain("4 calls · 0 tokens");
   expect(html).toContain("Brain");
   expect(html).toContain("Includes $2.10 compaction");
   expect(html).toContain("Subagents");
   expect(html).toContain("Routines");
-  expect(html).toContain('role="progressbar"');
-  expect(html).toContain("Provider &amp; Model Breakdown");
+  expect(html).toContain(
+    'aria-label="Share of metered charges: Voice 69%, Brain 23%, Subagents 3%, Routines 5%"',
+  );
+  expect(html).toContain("Charge detail");
+  expect(html).toContain("Provider sessions");
+  expect(html.match(/aria-pressed="true"/g)).toHaveLength(1);
+  expect(html).toContain("Providers &amp; models");
   expect(html).toContain("openai");
   expect(html).toContain("gpt-5");
   expect(html).toContain("anthropic");
   expect(html).toContain("claude-sonnet");
-  expect(html).toContain("Subscription");
-  expect(html).toContain("$0.00 (Sub)");
+  expect(html).toContain('data-billing="subscription">Subscription');
   expect(html).toContain("Pricing version: 2026.12-a");
 });
 
 test("usage-panel.css uses theme tokens with zero hardcoded colors across light and dark modes", async () => {
   const css = await Bun.file(new URL("./usage-panel.css", import.meta.url)).text();
   expect(css).toContain("color-scheme: light dark");
-  expect(css).toContain("var(--t3-foreground)");
-  expect(css).toContain("var(--t3-grouped-card)");
-  expect(css).toContain("var(--t3-input)");
-  expect(css).toContain("var(--t3-border)");
+  expect(css).toContain("var(--halo-ink, var(--t3-foreground))");
+  expect(css).toContain("var(--halo-panel, var(--t3-grouped-card))");
+  expect(css).toContain("var(--halo-line, var(--t3-border))");
   expect(css).toContain("white-space: normal");
-  expect(css).toContain(".usage-table .usage-table__num");
+  expect(css).toContain("@container usage (min-width: 40rem)");
+  expect(css).toContain("@media (prefers-reduced-motion: reduce)");
   expect(css).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
   expect(css).not.toMatch(/\brgba?\(/);
-  expect(css).not.toMatch(/var\(--(?!t3-)/);
+  expect(css).not.toMatch(/var\(--(?!t3-|halo-|usage-)/);
   expect(css).not.toContain("oklch(");
 
   const stylesCss = await Bun.file(new URL("./styles.css", import.meta.url)).text();
@@ -419,4 +431,198 @@ test("the call receipt separates estimated media and missing or reported backend
       llmCostUsd: 0.22,
     }),
   ).toEqual(["Call cost · ~$1.12", "Voice + video ~$0.90", "Brain & tools $0.22"]);
+});
+
+const currentCall = { voiceSessionId: "vs_1", logicalCallId: "call_1" };
+
+const callRollup: CallUsageRollup = {
+  ...currentCall,
+  totalCostUsd: 0.18,
+  costBasis: { estimated: 4, reported: 0, missing: 0 },
+  voiceCostUsd: 0.14,
+  llmCostUsd: 0.04,
+  voice: {
+    activeSeconds: 374,
+    pausedSeconds: 0,
+    totalSeconds: 374,
+    costUsd: 0.14,
+    providerSessionCount: 1,
+  },
+  bySurface: {
+    ...emptySnapshot.detailedSurfaces,
+    voice: surface({
+      costUsd: 0.14,
+      calls: 1,
+      costBasis: { estimated: 1, reported: 0, missing: 0 },
+    }),
+    brain: surface({
+      costUsd: 0.02,
+      calls: 2,
+      inputTokens: 1_000,
+      cachedInputTokens: 3_000,
+      outputTokens: 400,
+      reasoningTokens: 100,
+      totalTokens: 4_400,
+      costBasis: { estimated: 2, reported: 0, missing: 0 },
+    }),
+    compaction: surface({
+      costUsd: 0.015,
+      calls: 1,
+      totalTokens: 10,
+      costBasis: { estimated: 1, reported: 0, missing: 0 },
+    }),
+    ephemeral: surface({
+      costUsd: 0.005,
+      calls: 1,
+      totalTokens: 5,
+      costBasis: { estimated: 0, reported: 1, missing: 0 },
+    }),
+  },
+  byProviderModel: [],
+  totalTokens: 4_415,
+  cachedInputTokens: 3_000,
+  subscriptionTokens: 0,
+  updatedAt: "2026-12-17T12:00:00.000Z",
+};
+
+test("the current call has its own scope, separate from the month", () => {
+  const callApi: UsagePanelApi = { ...noopApi, getCall: async () => callRollup };
+  const html = renderToStaticMarkup(
+    <UsagePanel
+      active
+      onBack={() => {}}
+      api={callApi}
+      currentCall={currentCall}
+      initialScope="call"
+      initialCall={callRollup}
+      initialSnapshot={populatedSnapshot}
+    />,
+  );
+  expect(html).toContain("This call");
+  expect(html).toContain("Current call");
+  expect(html).toContain("Call receipt");
+  expect(html).toContain("Brain &amp; tools");
+  expect(html).toContain("$0.18");
+  expect(html).toContain("add the two totals");
+  expect(html).not.toContain('aria-label="Usage month"');
+  // Month figures never appear under the call.
+  expect(html).not.toContain("$42.50");
+
+  // Month stays the default, with the call one tap away.
+  const month = renderToStaticMarkup(
+    <UsagePanel
+      active
+      onBack={() => {}}
+      api={callApi}
+      currentCall={currentCall}
+      initialSnapshot={populatedSnapshot}
+    />,
+  );
+  expect(month).toContain('aria-label="Usage period"');
+  expect(month).toContain("$42.50");
+  expect(month).toContain("Recorded usage from the current call");
+
+  // Without a way to load the receipt there is no call view to offer.
+  const unsupported = renderToStaticMarkup(
+    <UsagePanel
+      active
+      onBack={() => {}}
+      api={noopApi}
+      currentCall={currentCall}
+      initialScope="call"
+      initialSnapshot={populatedSnapshot}
+    />,
+  );
+  expect(unsupported).not.toContain("This call");
+  expect(unsupported).toContain("$42.50");
+});
+
+test("a receipt is accepted only for the call it names", () => {
+  expect(receiptForCall(callRollup, currentCall)).toBe(callRollup);
+  expect(receiptForCall(callRollup, { ...currentCall, logicalCallId: "call_2" })).toBeUndefined();
+  expect(receiptForCall(callRollup, { ...currentCall, voiceSessionId: "vs_2" })).toBeUndefined();
+  expect(receiptForCall({ ...callRollup, logicalCallId: undefined }, currentCall)).toBeUndefined();
+  expect(receiptForCall(undefined, currentCall)).toBeUndefined();
+});
+
+test("the call receipt folds compaction and auxiliary requests into Brain and splits their cost", () => {
+  const statement = callStatement(callRollup);
+  expect(statement.rows.map((row) => row.id)).toEqual(["voice", "brain"]);
+  expect(statement.rows.reduce((sum, row) => sum + row.costUsd, 0)).toBeCloseTo(0.18, 10);
+  const brain = statement.rows[1]!;
+  expect(brain.meta).toBe("4 model calls · 4,415 tokens");
+  expect(brain.detail).toEqual([
+    {
+      title: "Charges",
+      lines: [
+        ["Conversation and tools", "~$0.02"],
+        ["Compaction", "~$0.02"],
+        ["Auxiliary requests", "< $0.01"],
+      ],
+    },
+    {
+      title: "Tokens",
+      lines: [
+        ["Model calls", "4"],
+        ["Uncached input", "1,000 tokens"],
+        ["Cached input", "3,000 tokens"],
+        ["Output", "400 tokens"],
+        ["Reasoning, within output", "100 tokens"],
+        ["Total", "4,415 tokens"],
+        ["Cache hit rate", "75%"],
+      ],
+    },
+  ]);
+  expect(statement.models.meta).toBe("4,415 tokens · 75% cache");
+  expect(statement.footer).toStartWith("Last usage record: ");
+
+  const withRoutine = callStatement({
+    ...callRollup,
+    bySurface: { ...callRollup.bySurface, routine: surface({ calls: 1, totalTokens: 7 }) },
+  });
+  expect(withRoutine.rows.map((row) => row.id)).toEqual(["voice", "brain", "routines"]);
+});
+
+test("unpriced and late usage stay visibly incomplete", () => {
+  const pending = callStatement({
+    ...callRollup,
+    totalCostUsd: 0,
+    voiceCostUsd: 0,
+    llmCostUsd: 0,
+    costBasis: { estimated: 0, reported: 0, missing: 2 },
+    voice: { ...callRollup.voice, providerSessionCount: 0 },
+  });
+  expect(pending.total).toEqual({ value: "Unavailable", partial: false, unavailable: true });
+  expect(pending.coverage).toContain("incomplete");
+  expect(pending.footer).toBeUndefined();
+
+  const partial = monthStatement({
+    ...populatedSnapshot,
+    costBasis: { estimated: 2, reported: 0, missing: 1 },
+    voiceVideoActiveSeconds: 90,
+  });
+  expect(partial.total).toEqual({ value: "~$42.50", partial: true, unavailable: false });
+  expect(partial.voice.label).toBe("Voice + video");
+  expect(partial.rows[0]!.detail[0]!.lines).toContainEqual(["Camera or screen", "2 min"]);
+  // Every surface stays listed, zero or not.
+  expect(monthStatement(emptySnapshot).rows.map((row) => row.amount.value)).toEqual([
+    "$0.00",
+    "$0.00",
+    "$0.00",
+    "$0.00",
+  ]);
+});
+
+test("month navigation keeps every recorded month, newest first, and long durations in hours", () => {
+  const current = new Date().toISOString().slice(0, 7);
+  expect(monthOptions([], "2025-03")).toEqual(["2025-03"]);
+  expect(monthOptions(["2025-01", "2025-05"], "2025-03")).toEqual([
+    current,
+    "2025-05",
+    "2025-03",
+    "2025-01",
+  ]);
+  expect(formatDuration(45)).toBe("45 sec");
+  expect(formatDuration(15_120)).toBe("4 h 12 min");
+  expect(formatDuration(7_200)).toBe("2 h");
 });
