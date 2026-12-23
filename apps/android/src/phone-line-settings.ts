@@ -549,7 +549,7 @@ export async function renderAndroidPhoneLineSettings(options: {
 
     const paCalendarName = document.createElement("input");
     paCalendarName.type = "text";
-    paCalendarName.maxLength = 128;
+    paCalendarName.maxLength = 120;
     paCalendarName.required = true;
     paCalendarName.value = current.paCalendarName;
 
@@ -668,7 +668,7 @@ export async function renderAndroidPhoneLineSettings(options: {
     const saveButton = document.createElement("button");
     saveButton.type = "submit";
     saveButton.className = "button--primary";
-    saveButton.textContent = "Save phone line";
+    saveButton.textContent = "Apply phone line";
 
     const readDraft = (): AndroidPhoneLineDraft => {
       const parsedDelay = Number.parseInt(ringDelay.value, 10);

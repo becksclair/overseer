@@ -184,11 +184,13 @@ export function phoneLineSettingsForm(io: {
 }) {
   let current: PhoneLineSettings | undefined;
   let saving = false;
+  let edited = false;
   let epoch = 0;
 
   const show = (body: unknown, busy = false): PhoneLineSettings => {
     const setting = readPhoneLineSettings(body);
     current = setting;
+    edited = false;
     io.render(phoneLineSettingsView(setting, busy));
     return setting;
   };
@@ -213,7 +215,9 @@ export function phoneLineSettingsForm(io: {
   }
 
   async function load(): Promise<PhoneLineSettings | undefined> {
-    if (saving) return undefined;
+    // Panel navigation refreshes the form. Keep a draft and its original revision
+    // together, even if a refresh was in flight when the user began editing.
+    if (saving || edited) return undefined;
     return loadInternal(false);
   }
 
@@ -264,6 +268,19 @@ export function phoneLineSettingsForm(io: {
 
   return {
     current: () => current,
+    edit() {
+      if (!current || saving || edited) return false;
+      epoch++;
+      edited = true;
+      return true;
+    },
+    discard() {
+      if (!current || saving) return;
+      edited = false;
+      io.render(phoneLineSettingsView(current, false));
+      io.clearPassphraseInput();
+      io.note("", false);
+    },
     load,
     save: (draft: PhoneLineDraft) => submitUpdate(draft),
     clearPassphrase: (draft: PhoneLineDraft) => submitUpdate(draft, { clearPassphrase: true }),

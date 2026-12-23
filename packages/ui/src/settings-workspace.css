@@ -1048,22 +1048,18 @@
   margin-block: 14px 8px;
 }
 
-/* The shared glass layer clears its host's paint. This form's save matches the other pages. */
-:root[data-settings-page] #save-phone-line-settings {
-  background: var(--halo-accent) !important;
-}
-#save-phone-line-settings > canvas {
-  display: none;
-}
-
 /* Phone line: the save result stays in view beside the fields it is about. */
 :root[data-settings-page] .phone-line-actions {
   position: sticky;
+  flex-wrap: wrap;
   bottom: calc(-32px - env(safe-area-inset-bottom));
   z-index: 1;
   padding-block: 14px calc(14px + env(safe-area-inset-bottom));
   background: var(--halo-bg);
   border-top: 1px solid var(--halo-line);
+}
+:root[data-settings-page] .phone-line-actions .phone-line-section__note:not(:empty) {
+  flex-basis: 12em;
 }
 :root[data-settings-page] .phone-line-card:has(+ .phone-line-actions) {
   padding-bottom: 0;

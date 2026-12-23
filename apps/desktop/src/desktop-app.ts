@@ -495,6 +495,7 @@ const phoneMartaSurnameInput = element<HTMLInputElement>("#settings-phone-marta-
 const phoneKateSurnameInput = element<HTMLInputElement>("#settings-phone-kate-surname");
 const phoneOwnerNumbersList = element<HTMLUListElement>("#settings-phone-owner-numbers");
 const phoneOwnerNumberInput = element<HTMLInputElement>("#settings-phone-owner-number-input");
+const phoneNumberProblem = element<HTMLElement>("#settings-phone-number-problem");
 const phoneOwnerNumberAddButton = element<HTMLButtonElement>("#settings-phone-owner-number-add");
 const phonePassphraseInput = element<HTMLInputElement>("#settings-phone-passphrase");
 const phonePassphraseClearButton = element<HTMLButtonElement>("#settings-phone-passphrase-clear");
@@ -514,6 +515,7 @@ const phoneAllowBluetoothListenInInput = element<HTMLInputElement>(
 );
 const phoneLineNote = element<HTMLElement>("#settings-phone-line-note");
 const phoneLineSaveButton = element<HTMLButtonElement>("#save-phone-line-settings");
+const phoneLineDiscard = element<HTMLButtonElement>("#discard-phone-line-settings");
 const learningStatus = element<HTMLUListElement>("#learning-status");
 enhanceNativeSelects(document);
 const sessionList = element<HTMLElement>("#session-list");
@@ -1047,7 +1049,9 @@ function renderPhoneLineOwnerNumbers(disabled = false) {
     remove.setAttribute("aria-label", `Remove ${number}`);
     remove.addEventListener("click", () => {
       phoneLineOwnerNumbers = phoneLineOwnerNumbers.filter((phoneNumber) => phoneNumber !== number);
+      markPhoneLineDraft();
       renderPhoneLineOwnerNumbers(false);
+      phoneOwnerNumberInput.focus();
     });
     item.append(code, remove);
     phoneOwnerNumbersList.append(item);
@@ -1190,6 +1194,7 @@ function setPhoneLineBusy(busy: boolean) {
     phoneDefaultOutboundRoleSelect,
     phoneAllowBluetoothListenInInput,
     phoneLineSaveButton,
+    phoneLineDiscard,
   ]) {
     control.disabled = busy;
   }
@@ -1212,6 +1217,8 @@ const phoneLineSettings = phoneLineSettingsForm({
   put: (body) => window.overseer.settings.updatePhoneLine(body),
   render: (view) => {
     const { setting, busy } = view;
+    phoneLineDiscard.hidden = true;
+    showPhoneNumberProblem();
     phoneLineOwnerNumbers = [...setting.ownerPhoneNumbers];
     phoneLinePaCalendarId = setting.paCalendarId;
     populatePhoneLinePersonaSelect(phoneInboundPersonaSelect, setting.inboundPersonaId);
@@ -1384,16 +1391,42 @@ phoneOutboundCompanionDeviceSelect.addEventListener("change", syncPhoneLineDevic
 phoneLineRetryButton.addEventListener("click", () => {
   void refreshPhoneLineSettings();
 });
+function markPhoneLineDraft() {
+  if (!phoneLineSettings.edit()) return;
+  phoneLineDiscard.hidden = false;
+  setPhoneLineNote("Unapplied changes");
+}
+function showPhoneNumberProblem(message = "") {
+  phoneNumberProblem.textContent = message;
+  phoneNumberProblem.hidden = !message;
+  if (message) phoneOwnerNumberInput.setAttribute("aria-invalid", "true");
+  else phoneOwnerNumberInput.removeAttribute("aria-invalid");
+}
+phoneOwnerNumberInput.addEventListener("input", () => showPhoneNumberProblem());
+for (const event of ["input", "change"]) {
+  phoneLineForm.addEventListener(event, ({ target }) => {
+    if (target !== phoneOwnerNumberInput) markPhoneLineDraft();
+  });
+}
+phoneLineDiscard.addEventListener("click", () => {
+  phoneOwnerNumberInput.value = "";
+  phoneLineSettings.discard();
+  phoneLineSaveButton.focus();
+  void refreshPhoneLineSettings();
+});
 phoneOwnerNumberAddButton.addEventListener("click", () => {
   const checked = validateNewOwnerPhoneNumber(phoneOwnerNumberInput.value, phoneLineOwnerNumbers);
   if (!checked.ok) {
-    setPhoneLineNote(checked.reason, true);
+    showPhoneNumberProblem(checked.reason);
+    phoneOwnerNumberInput.focus();
     return;
   }
   phoneLineOwnerNumbers = checked.next;
   phoneOwnerNumberInput.value = "";
+  showPhoneNumberProblem();
   renderPhoneLineOwnerNumbers(false);
-  setPhoneLineNote("", false);
+  markPhoneLineDraft();
+  phoneOwnerNumberInput.focus();
 });
 phoneOwnerNumberInput.addEventListener("keydown", (event) => {
   if (event.key !== "Enter") return;
@@ -5541,6 +5574,10 @@ const refreshLearningStatus = learningStatusRefresher({
 // Reread on each opening, so a choice saved elsewhere or a failed first load is not kept.
 document.addEventListener("overseer-panel-change", (event) => {
   const detail = (event as CustomEvent<string>).detail;
+  if (detail !== "phone-line" && phonePassphraseInput.value) {
+    phonePassphraseInput.value = "";
+    setPhoneLineNote("Re-enter the passphrase to change it.");
+  }
   if (detail === "phone-line") {
     if (settingsPersonas.length === 0) void refreshDefaultsSettings();
     void refreshPhoneLineSettings();
