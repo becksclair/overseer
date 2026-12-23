@@ -18,7 +18,7 @@ import {
 } from "./runtime-fixture.ts";
 
 /** A job the owner delegated by voice, with the tools it was given and the call still up. */
-async function delegatedJob(options: { opened?: Promise<void> } = {}) {
+async function delegatedJob(options: { opened?: Promise<void>; lastWordsWaitMs?: number } = {}) {
   let tools: OperatorToolBinding | undefined;
   const operator = new (class extends FakeOperator {
     override async dispatch(action: OperatorAction, context?: OperatorDispatchContext) {
@@ -40,8 +40,10 @@ async function delegatedJob(options: { opened?: Promise<void> } = {}) {
     operators,
     openAiRealtime: new FakeOpenAiRealtime(),
     authenticate: () => ({ kind: "admin" }),
+    lastWordsWaitMs: options.lastWordsWaitMs,
   });
   const inboxes: Inbox[] = [];
+  const finished: string[] = [];
   const connect = async (start: Record<string, unknown> = {}) => {
     const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
     inboxes.push(inbox);
@@ -91,6 +93,34 @@ async function delegatedJob(options: { opened?: Promise<void> } = {}) {
       }),
     invoke,
     offered: () => tools!.tools.map(({ name }) => name),
+    /** One request is worked on at a time. */
+    async finish() {
+      await until(() => operator.actions.length > finished.length);
+      const { threadId } = operator.target;
+      const lastPromptId = operator.actions.at(-1)!.commandId;
+      const messageID = `answer-${lastPromptId}`;
+      finished.push(lastPromptId);
+      operator.emit({
+        kind: "assistant-text",
+        eventId: crypto.randomUUID(),
+        threadId,
+        messageID,
+        text: "Done.",
+        finalized: true,
+      });
+      operator.emit({
+        kind: "completed",
+        eventId: crypto.randomUUID(),
+        threadId,
+        messageID,
+        lastPromptId,
+      });
+      await until(
+        () =>
+          ledger.replay("voice-1", 0).events.filter((e) => e.type === "TaskCompleted").length ===
+          finished.length,
+      );
+    },
     hangUp: () => openAiCall(runtime, "DELETE", { connectionEpoch }),
     reminders: () => ledger.reminders.scheduled().map(({ title }) => title),
     async [Symbol.asyncDispose]() {
@@ -163,4 +193,64 @@ test("reconnecting keeps them, and handing the conversation to another owner end
   await job.connect({ type: "resume", lastEventSequence: 0, owner: "android" });
   expect(await job.remind("Cancel the hotel")).toMatchObject({ kind: "denied" });
   expect(job.reminders()).toEqual(["Book the hotel"]);
+});
+
+test("what she asked for as she hung up reaches her phone if it cannot start", async () => {
+  await using job = await delegatedJob({ lastWordsWaitMs: 20 });
+  await job.hangUp();
+  const asked = job.runtime.handleOpenAiFunctionCall({
+    voiceSessionId: "voice-1",
+    providerSessionId: "rtc_voice_1",
+    providerCallId: "last-words",
+    name: "delegate_to_operator",
+    instruction: "Look up the museum's hours",
+    afterHangUp: true,
+  });
+  await expect(asked).rejects.toThrow("already handling");
+  expect(job.ledger.phoneErrands.listInboxItems({ kind: "job_result" })).toMatchObject([
+    { title: "Look up the museum's hours", job: { status: "failed" }, state: "unread" },
+  ]);
+});
+
+test("what she asked for just before hanging up starts afterwards, for the same owner only", async () => {
+  await using job = await delegatedJob();
+  const accepted = () =>
+    job.ledger.replay("voice-1", 0).events.filter(({ type }) => type === "TaskAccepted");
+  const lastWords = (instruction: string) =>
+    job.runtime.handleOpenAiFunctionCall({
+      voiceSessionId: "voice-1",
+      providerSessionId: "rtc_voice_1",
+      providerCallId: crypto.randomUUID(),
+      name: "delegate_to_operator",
+      instruction,
+      afterHangUp: true,
+    });
+  await job.hangUp();
+  await job.finish();
+  job.inbox.socket.close();
+  await Bun.sleep(20);
+  await lastWords("Look up the museum's hours");
+  expect(accepted()).toHaveLength(2);
+  expect(
+    job.ledger.database
+      .query("SELECT task_id FROM job_alerts WHERE task_id = ?")
+      .get(accepted().at(-1)!.taskId!),
+  ).not.toBeNull();
+
+  await job.finish();
+  await job.connect({ type: "resume", lastEventSequence: 0 });
+  await lastWords("Look up the ticket price");
+  expect(accepted()).toHaveLength(3);
+
+  await job.finish();
+  const { connectionEpoch } = await job.connect({ type: "resume", lastEventSequence: 0 });
+  job.ledger.appendEvent("voice-1", connectionEpoch, {
+    eventId: crypto.randomUUID(),
+    source: "system",
+    ingestionPolicy: "eligible",
+    type: "SessionOwnerChanged",
+    payload: { owner: "none" },
+  });
+  await lastWords("Look up the way there");
+  expect(accepted()).toHaveLength(3);
 });

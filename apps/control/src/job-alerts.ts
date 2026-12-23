@@ -96,6 +96,15 @@ export class JobAlerts {
     );
   }
 
+  /** What the owner asked for as they hung up could not start, and nobody could say so. */
+  notStarted(sessionId: string, request: string, requestId: string): void {
+    this.#save(
+      { sessionId, key: requestId, title: request },
+      "failed",
+      "You asked for this as you hung up, and it could not be started. Ask again when you want it done.",
+    );
+  }
+
   /** A call ended, a job or a worker finished, or a job asked something. */
   changed(sessionId: string, taskId?: string): void {
     if (this.#closed) return;
@@ -176,7 +185,12 @@ export class JobAlerts {
           taskId,
         ]);
         if (!seen)
-          this.#save(row, "needs_decision", questionText(request.event), request.event.sequence);
+          this.#save(
+            this.#subject(row),
+            "needs_decision",
+            questionText(request.event),
+            request.event.sequence,
+          );
       })();
       return;
     }
@@ -224,7 +238,7 @@ export class JobAlerts {
           : "finished";
     settle(() =>
       this.#save(
-        row,
+        this.#subject(row),
         status,
         result || "The job finished without a written result.",
         later.length ? undefined : terminalSequence,
@@ -232,8 +246,12 @@ export class JobAlerts {
     );
   }
 
+  #subject(row: JobRow) {
+    return { sessionId: row.session_id, key: row.task_id, title: this.#request(row) };
+  }
+
   #save(
-    row: JobRow,
+    { sessionId, key, title }: { sessionId: string; key: string; title: string },
     status: NonNullable<PhoneInboxItem["job"]>["status"],
     text: string,
     eventSequence?: number,
@@ -246,8 +264,8 @@ export class JobAlerts {
       kind: "job_result",
       priority: "high",
       state: "unread",
-      sessionId: row.session_id,
-      title: shorten(this.#request(row), 160, "…"),
+      sessionId,
+      title: shorten(title, 160, "…"),
       summary: shorten(
         text,
         PHONE_INBOX_SUMMARY_MAX,
@@ -265,7 +283,7 @@ export class JobAlerts {
       createdAt: at,
       updatedAt: at,
       expiresAt: new Date(now + PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS).toISOString(),
-      dedupeKey: `job:${row.task_id}:${eventSequence ?? "workers"}`,
+      dedupeKey: `job:${key}:${eventSequence ?? "workers"}`,
     });
   }
 

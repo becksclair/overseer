@@ -299,6 +299,8 @@ export type FunctionCall = {
   offerId?: string;
   /** For a `cancel_operator_task` of the held request: the task she was judged to cancel. */
   taskId?: string;
+  /** She asked for it just before she hung up, and the call was over before it was routed. */
+  afterHangUp?: true;
 };
 
 /** A finished spoken turn. Times are milliseconds into the Live session. */
@@ -893,6 +895,7 @@ type OpenTurn = {
 };
 /** A finished user turn with the conversation that led up to it. */
 type Request = { turn: DialogueTurn; context: Dialogue; activeHandoff?: string[] };
+type UnroutedTurn = { turn: DialogueTurn; context: Dialogue; handedOff: boolean };
 
 type PreAnalysisSnapshot = {
   dialogue: Dialogue;
@@ -1021,6 +1024,8 @@ type ActiveCall = {
   /** Finished user turns that no delegation has claimed yet, oldest first. `settle` ends their routing. */
   unclaimed?: Array<{ request: Request; timer: Timer; settle(): void; recover(): void }>;
   lateRequest?: Request;
+  /** User turns whose words have not been acted on or let go yet. */
+  unrouted?: Map<DialogueTurn, UnroutedTurn>;
   /** A delegation whose words have not arrived yet. */
   orphan?: {
     delegationId: string;
@@ -5212,6 +5217,11 @@ export class OpenAiLiveGateway {
     }
     const trace = this.causal.get(request.turn);
     const attempt = trace && ++trace.attempt;
+    (call.unrouted ??= new Map()).set(request.turn, {
+      turn: request.turn,
+      context: request.context,
+      handedOff: delegationId !== undefined,
+    });
     try {
       if (delegationId !== undefined) call.claimed.add(request.turn);
       // Without a delegation of its own, stop if a late one acted on her words meanwhile.
@@ -5504,6 +5514,7 @@ export class OpenAiLiveGateway {
       this.opts.onError?.(error);
     } finally {
       const { turn } = request;
+      call.unrouted?.delete(turn);
       if (eligibility && this.eligibility.get(turn) === eligibility) {
         const late =
           turn.camera && !call.claimed.has(turn)
@@ -5632,6 +5643,7 @@ export class OpenAiLiveGateway {
     if (intent === "hangup") this.routeHangup(call, turn, delegationId, folded);
     else if (intent === "analysis") this.enterAnalysis(call, turn, delegationId, folded);
     else return false;
+    call.unrouted?.delete(turn);
     return true;
   }
 
@@ -6992,6 +7004,7 @@ export class OpenAiLiveGateway {
               ? "cancel_requested"
               : "queue_requested",
       );
+    if (source) call.unrouted?.delete(source);
     const sent = (async () => this.opts.onFunctionCall(request))();
     if (name === "delegate_to_operator") call.starting = sent.then(noop, noop);
     try {
@@ -9070,7 +9083,11 @@ export class OpenAiLiveGateway {
     call.connected = false;
   }
 
-  closeCall(voiceSessionId: string): void {
+  /**
+   * `hungUp`: the owner ended her private call. What she asked for in her last words still counts,
+   * even if the call was over before it was routed.
+   */
+  closeCall(voiceSessionId: string, { hungUp = false }: { hungUp?: boolean } = {}): void {
     this.creating.get(voiceSessionId)?.abort(new Error("Live call creation was cancelled"));
     this.creating.delete(voiceSessionId);
     this.creatingSwaps.delete(voiceSessionId);
@@ -9088,9 +9105,19 @@ export class OpenAiLiveGateway {
     if (call.ordinary && !this.captureBlocked(call)) call.ordinary.close(call.inputClockOrigin);
     call.ordinary = undefined;
     call.reflectedAudio.clear();
-    // Keep what was said up to the hang-up, without acting on it.
+    // Keep what was said up to the hang-up.
+    const unrouted = [...(call.unrouted?.values() ?? [])];
+    const open = call.open.user;
+    const context = open && this.contextOf(call, open);
+    const lastTurn = () => call.dialogue.findLast(({ role }) => role === "user");
+    const previous = lastTurn();
     this.finishTurn(call, "user", "interrupted");
+    const last = lastTurn();
+    if (context && last && last !== previous)
+      unrouted.push({ turn: last, context, handedOff: open.delegationId !== undefined });
     this.finishTurn(call, "assistant", "interrupted");
+    if (hungUp && !call.analysis && !call.privateExit && call.sessionChannel !== "phone_call")
+      void this.routeAfterHangUp(call, unrouted);
     call.closed = true;
     call.pendingSwap = undefined;
     if (call.pendingSwapTimer) {
@@ -9134,6 +9161,45 @@ export class OpenAiLiveGateway {
       }
     }
     if (call.recordCall) void this.fetchRecording(call);
+  }
+
+  /** Acts on requests that the hang-up overtook. Nothing can be said about them any more. */
+  private async routeAfterHangUp(call: ActiveCall, unrouted: readonly UnroutedTurn[]) {
+    for (const { turn, context, handedOff } of unrouted) {
+      // Control of the Mac ends with the call.
+      if (turn.analysis || turn.desktopSpeech?.mode === "on") continue;
+      try {
+        const dialogue = [...context, { role: "user" as const, text: turn.text }];
+        const intent = await this.judge(call, turn, this.inspection(call, turn, dialogue));
+        const working = this.opts.activeTask?.(call.voiceSessionId) !== undefined;
+        // As during the call: a hand-off goes ahead unless the judge is sure that it is not work.
+        const wanted = intent === "delegate" || (intent === "unsure" && handedOff);
+        const name =
+          working && intent === "cancel"
+            ? "cancel_operator_task"
+            : working && (wanted || intent === "steer")
+              ? "steer_operator"
+              : wanted
+                ? "delegate_to_operator"
+                : undefined;
+        if (!name) continue;
+        this.recordRoute(turn, name, "after_hang_up");
+        this.promoteNonVisualTurn(call, turn);
+        const providerCallId = `overseer_${crypto.randomUUID().replaceAll("-", "")}`;
+        this.diagnose(call, "request", { name, providerCallId, afterHangUp: true });
+        await this.opts.onFunctionCall({
+          voiceSessionId: call.voiceSessionId,
+          providerSessionId: call.providerSessionId,
+          providerCallId,
+          name,
+          ...(name !== "cancel_operator_task" && { instruction: turn.text }),
+          afterHangUp: true,
+        });
+      } catch (error) {
+        // The call is gone, so there is nobody to acknowledge it to.
+        if (!(error instanceof AcknowledgementFailed)) this.opts.onError?.(error);
+      }
+    }
   }
 
   /** Arm only after successful non-swap activation. Analysis and untrusted background

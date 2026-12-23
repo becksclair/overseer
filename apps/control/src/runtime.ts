@@ -746,7 +746,7 @@ export type OperatorRuntimeOptions = Omit<
       createResponse?: boolean;
       responseInstructions?: string;
     }): Promise<void>;
-    closeCall(voiceSessionId: string): void;
+    closeCall(voiceSessionId: string, options?: { hungUp?: boolean }): void;
     requestCallEnd?(
       target: { voiceSessionId: string; providerSessionId?: string },
       options?: {
@@ -869,6 +869,8 @@ export type OperatorRuntimeOptions = Omit<
   /** Tells whether a finished job was already told on the call and whether it needs the owner. */
   judgeJob?: JobJudge;
   /** Timing of job alerts, shortened in tests. */
+  /** How long work that she asked for as she hung up waits for earlier work to finish. */
+  lastWordsWaitMs?: number;
   jobAlertTiming?: { seenWaitMs?: number; startDelayMs?: number };
   /** How long a reply waits for the work to finish before it is spoken as a partial result. */
   partialReplyDelayMs?: number;
@@ -3074,6 +3076,22 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     return connection;
   };
 
+  /** Whether she still owns the conversation she hung up. An app that reconnected since is hers. */
+  const resumeHungUpCall = ({ voiceSessionId, providerSessionId }: FunctionCall) => {
+    const connection = openAiConnections.get(voiceSessionId);
+    const current = ledger.currentSessionConnection(voiceSessionId);
+    if (
+      closing ||
+      !current ||
+      connection?.providerSessionId !== providerSessionId ||
+      !isPrivateConversation(voiceSessionId) ||
+      !ownsSessionSince(ledger.database, voiceSessionId, connection.ownerEventId)
+    )
+      return false;
+    connection.connectionEpoch = current.connectionEpoch;
+    return true;
+  };
+
   const privateVoiceSession = (sessionId: string) =>
     Boolean(
       options.openAiRealtime?.isAnalysisMode?.(sessionId) ||
@@ -3909,7 +3927,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     // Keep the original epoch for result delivery, and flush speech on the current control epoch.
     connection.connectionEpoch = transcriptEpoch;
     if (recovering) connection.capture = undefined;
-    options.openAiRealtime!.closeCall(sessionId);
+    options.openAiRealtime!.closeCall(sessionId, {
+      hungUp: !recovering && !closing && isPrivateConversation(sessionId),
+    });
     connection.capture = undefined;
     if (wasOwnerStandardCall) {
       recordClosedCallEpisode(sessionId, connection, endingRegister);
@@ -10961,7 +10981,39 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     drainSoon();
   };
 
-  const handleOpenAiFunctionCall = async (call: FunctionCall): Promise<void> => {
+  /** Her last words. Nobody is on the call to hear that they could not be acted on. */
+  const handleLastWords = async (call: FunctionCall): Promise<void> => {
+    const providerCall = [
+      call.voiceSessionId,
+      call.providerSessionId,
+      call.providerCallId,
+    ] as const;
+    // Earlier work can take a moment to let go of the operator.
+    const end = Date.now() + (options.lastWordsWaitMs ?? 30_000);
+    const occupied = () =>
+      call.name === "delegate_to_operator" && !closing && !slot.free && Date.now() < end;
+    while (occupied()) await Bun.sleep(100);
+    if (!resumeHungUpCall(call)) return;
+    try {
+      await actOnFunctionCall(call);
+    } catch (error) {
+      if (
+        call.instruction &&
+        !(error instanceof AcknowledgementFailed) &&
+        ![
+          ledger.delegationForProviderCall(...providerCall),
+          ledger.delegationSteerForProviderCall(...providerCall),
+        ].some(Boolean)
+      )
+        jobAlerts.notStarted(call.voiceSessionId, call.instruction, call.providerCallId);
+      throw error;
+    }
+  };
+
+  const handleOpenAiFunctionCall = (call: FunctionCall): Promise<void> =>
+    call.afterHangUp ? handleLastWords(call) : actOnFunctionCall(call);
+
+  const actOnFunctionCall = async (call: FunctionCall): Promise<void> => {
     const connection = assertOpenAiCall(call);
     const phoneEntry = phoneTrustSessions.get(call.voiceSessionId);
     const externalPhoneSession = sessionTrustTier(call.voiceSessionId) === "external_phone";
@@ -11273,7 +11325,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             .filter(Boolean)
             .join("\n") || undefined,
       foregroundTools:
-        toolContext && isCurrentCall()
+        toolContext && (isCurrentCall() || (call.afterHangUp && ownerHolds()))
           ? {
               scope: { ...toolContext, taskId: delegatedTaskId, dispatchId: commandId },
               trigger: "read-only",
