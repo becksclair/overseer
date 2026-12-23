@@ -269,6 +269,7 @@ interface Window {
       ): Promise<SettingsResponse>;
       review(itemId: string): Promise<SettingsResponse>;
       remove(itemId: string): Promise<SettingsResponse>;
+      audio(itemId: string): Promise<SettingsResponse>;
     };
     devices: {
       issueEnrollment(): Promise<SettingsResponse>;

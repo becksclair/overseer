@@ -252,6 +252,7 @@ import {
   phoneLineSettingsSchema,
   phoneDecisionReplyRequestSchema,
   phoneInboxWsRequestSchema,
+  type PhoneInboxSnapshot,
   type PhoneInboxWsResponse,
   phoneDecisionReplyResponseSchema,
   type PhoneDecisionReplyRequest,
@@ -715,6 +716,8 @@ export type ControlServiceOptions = {
     reply: PhoneDecisionReplyRequest,
     isCurrent?: () => boolean,
   ) => Promise<PhoneDecisionReplyResponse>;
+  /** Original audio of a current WhatsApp inbox item. Rejects with a reason the owner can read. */
+  readWhatsAppAudio?: (itemId: string) => Promise<Buffer>;
   /** Safe inbound callback corroboration tool (`match_pending_callback`), bound only when open callbacks exist. */
   phoneCallbackMatchTool?: (
     sessionId: string,
@@ -895,6 +898,35 @@ export type ControlServiceOptions = {
 };
 
 const json = (value: unknown, status = 200) => Response.json(value, { status });
+/** Stays under Android's 256 KiB control frame limit once base64-encoded. */
+const WHATSAPP_AUDIO_PART_BYTES = 150_000;
+/** Leaves room in the last part for pending decisions. */
+const INBOX_PART_BYTES = 100_000;
+
+function splitInboxSnapshot(
+  snapshot: PhoneInboxSnapshot,
+): { snapshot: PhoneInboxSnapshot; more?: true }[] {
+  const parts: PhoneInboxSnapshot["items"][] = [[]];
+  let size = 0;
+  for (const item of snapshot.items) {
+    const bytes = Buffer.byteLength(JSON.stringify(item));
+    if (size && size + bytes > INBOX_PART_BYTES) {
+      parts.push([]);
+      size = 0;
+    }
+    parts.at(-1)!.push(item);
+    size += bytes;
+  }
+  const last = parts.pop()!;
+  return [
+    ...parts.map((items) => ({
+      snapshot: { ...snapshot, items, pendingDecisions: [] },
+      more: true as const,
+    })),
+    { snapshot: { ...snapshot, items: last } },
+  ];
+}
+
 const privateJson = (value: unknown) =>
   Response.json(value, { headers: { "cache-control": "private, no-store" } });
 const GEMINI_DISABLED_MESSAGE = "Gemini voice is turned off on overseerd";
@@ -3925,12 +3957,23 @@ export function createControlService(options: ControlServiceOptions = {}) {
         }
         if (
           url.pathname === "/v1/phone-inbox/review" ||
-          url.pathname === "/v1/phone-inbox/remove"
+          url.pathname === "/v1/phone-inbox/remove" ||
+          url.pathname === "/v1/phone-inbox/audio"
         ) {
           const parsed = z
             .strictObject({ itemId: z.string().trim().min(1).max(128) })
             .safeParse(body);
           if (!parsed.success) return errorResponse("invalid_request", "Invalid inbox item");
+          if (url.pathname.endsWith("/audio")) {
+            if (!options.readWhatsAppAudio)
+              return errorResponse("unavailable", "WhatsApp audio unavailable", 503);
+            try {
+              const audio = await options.readWhatsAppAudio(parsed.data.itemId);
+              return privateJson({ data: audio.toString("base64") });
+            } catch (error) {
+              return errorResponse("unavailable", safeMessage(error), 503);
+            }
+          }
           if (url.pathname.endsWith("/remove")) store.removeInboxItem(parsed.data.itemId);
           else if (!store.markInboxItemReviewed(parsed.data.itemId, "read"))
             return errorResponse("not_found", "Inbox item is no longer available", 404);
@@ -6009,16 +6052,16 @@ export function createControlService(options: ControlServiceOptions = {}) {
               const { action } = command;
               if (access === "whatsapp") {
                 if (action === "get") {
-                  send({
-                    ...envelope,
-                    ok: true,
-                    action,
-                    snapshot: store.getInboxSnapshot(undefined, "whatsapp"),
-                  });
+                  for (const part of splitInboxSnapshot(
+                    store.getInboxSnapshot(undefined, "whatsapp"),
+                  ))
+                    send({ ...envelope, ok: true, action, ...part });
                   return;
                 }
-                if (action !== "review" && action !== "remove") return deny();
-                if (!store.hasCurrentWhatsAppItem(command.itemId)) return deny();
+                if (action !== "review" && action !== "remove" && action !== "audio") return deny();
+                // Missing audio gets a reason below. Denying it would end the phone's inbox access.
+                if (action !== "audio" && !store.hasCurrentWhatsAppItem(command.itemId))
+                  return deny();
               }
               if (action === "get") {
                 delete data.phoneUnlock;
@@ -6033,15 +6076,16 @@ export function createControlService(options: ControlServiceOptions = {}) {
                     data.phoneUnlock === challenge,
                 );
                 if (challenge) data.phoneUnlock = challenge;
-                send({
-                  ...envelope,
-                  ok: true,
-                  action,
-                  snapshot: store.getInboxSnapshot(),
-                  ...(challenge
-                    ? { unlock: { nonce: challenge.nonce, expiresAt: challenge.expiresAt } }
-                    : {}),
-                });
+                for (const part of splitInboxSnapshot(store.getInboxSnapshot()))
+                  send({
+                    ...envelope,
+                    ok: true,
+                    action,
+                    ...part,
+                    ...(challenge && !part.more
+                      ? { unlock: { nonce: challenge.nonce, expiresAt: challenge.expiresAt } }
+                      : {}),
+                  });
               } else if (action === "unlock") {
                 const challenge = data.phoneUnlock;
                 if (!challenge || challenge.nonce !== command.nonce) return deny();
@@ -6060,6 +6104,23 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 const result = await options.answerPhoneDecision(reply, isCurrent);
                 if (!isCurrent()) return deny();
                 send({ ...envelope, ok: true, action, result });
+              } else if (action === "audio") {
+                // A rejected request ends the phone's inbox access, so a failed download is a result.
+                const audio = await (
+                  options.readWhatsAppAudio?.(command.itemId) ??
+                  Promise.reject(new Error("WhatsApp audio unavailable"))
+                ).then(
+                  (bytes) => {
+                    const end = command.offset + WHATSAPP_AUDIO_PART_BYTES;
+                    return {
+                      data: bytes.subarray(command.offset, end).toString("base64"),
+                      ...(end < bytes.length && { nextOffset: end }),
+                    };
+                  },
+                  (error: unknown) => ({ reason: safeMessage(error).slice(0, 300) }),
+                );
+                if (!isCurrent()) return deny();
+                send({ ...envelope, ok: true, action, audio });
               } else {
                 if (action === "remove") store.removeInboxItem(command.itemId);
                 else if (!store.markInboxItemReviewed(command.itemId, "read")) return deny();

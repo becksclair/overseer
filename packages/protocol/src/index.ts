@@ -621,6 +621,7 @@ export {
   phoneInboxSnapshotSchema,
   phoneInboxWsRequestSchema,
   phoneInboxWsResponseSchema,
+  whatsappAudioSchema,
   type PhoneInboxWsRequest,
   type PhoneInboxWsResponse,
 } from "./phone-inbox.ts";
@@ -639,6 +640,7 @@ export type {
   PhoneInboxItemState,
   PhoneInboxPriority,
   PhoneInboxSnapshot,
+  WhatsAppAudio,
 } from "./phone-inbox.ts";
 
 export {

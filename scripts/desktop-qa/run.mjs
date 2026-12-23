@@ -1014,9 +1014,36 @@ try {
       draft.includes("Draft a reply") && !draft.includes("Nora") && !draft.includes("Thursday"),
     );
     await preview.locator(".phone-inbox-preview__detail").click();
-    await page.locator("article[data-kind=whatsapp] .phone-inbox__review").click();
+    const voice = page.locator("article[data-item-id=qa-voice]");
+    await voice
+      .getByText("The survey moved to Thursday", { exact: false })
+      .waitFor({ timeout: 15000 });
+    await voice.scrollIntoViewIfNeeded();
+    // A flat waveform means the recording never reached the decoder.
+    await page.waitForFunction(() => {
+      const path = document.querySelector("[data-item-id=qa-voice] .ui-voice-bars path");
+      return new Set(path?.getAttribute("d")?.match(/v[\d.]+/g)).size > 5;
+    });
+    await voice.getByRole("button", { name: /^Play audio/ }).click();
+    const player = voice.locator(".whatsapp-audio__player");
+    await page.waitForFunction(
+      () =>
+        parseFloat(
+          document
+            .querySelector("[data-item-id=qa-voice] .whatsapp-audio__player")
+            ?.style.getPropertyValue("--played"),
+        ) > 15,
+    );
+    for (const theme of ["light", "dark"]) {
+      await useTheme(page, theme);
+      await page.screenshot({ path: `test-results/whatsapp-voice-${theme}.png` });
+    }
+    await voice.getByRole("button", { name: /^Stop audio/ }).click();
+    assert.equal(await player.getAttribute("data-playing"), "false");
+    const reply = page.locator("article[data-item-id=qa-reply]");
+    await reply.locator(".phone-inbox__review").click();
     await page
-      .locator("article[data-kind=whatsapp][data-unread=true]")
+      .locator("article[data-item-id=qa-reply][data-unread=true]")
       .waitFor({ state: "hidden", timeout: 6000 });
     await closeApp();
   } else if (phoneInbox) {

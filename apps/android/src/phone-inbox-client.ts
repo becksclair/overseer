@@ -29,6 +29,8 @@ export type AndroidPhoneInboxClient = PhoneInboxApi & {
 type PendingRequest = {
   action: PhoneInboxWsRequest["action"];
   timer: ReturnType<typeof setTimeout>;
+  /** Items from earlier parts of a snapshot. */
+  items: PhoneInboxSnapshot["items"];
   resolve: (response: PhoneInboxWsResponse) => void;
 };
 
@@ -40,6 +42,8 @@ export class PhoneInboxRequestRejectedError extends Error {
 }
 
 const DEFAULT_TIMEOUT_MS = 10_000;
+/** The daemon may first have to download the audio from WhatsApp. */
+const AUDIO_TIMEOUT_MS = 60_000;
 const phoneInboxItemIdSchema = phoneInboxSnapshotSchema.shape.items.element.shape.itemId;
 
 const rejection = (requestId: string, reason: string): PhoneInboxWsResponse => ({
@@ -79,6 +83,7 @@ export function createAndroidPhoneInboxClient(
   const request = (
     action: PendingRequest["action"],
     buildCommand: (requestId: string) => PhoneInboxWsRequest,
+    waitMs = timeoutMs,
   ): Promise<PhoneInboxWsResponse> => {
     const requestId = createId();
     let command: PhoneInboxWsRequest;
@@ -95,8 +100,8 @@ export function createAndroidPhoneInboxClient(
       const timer = setTimeout(() => {
         const entry = settle(requestId);
         entry?.resolve(rejection(requestId, "Phone inbox request timed out."));
-      }, timeoutMs);
-      pending.set(requestId, { action, timer, resolve });
+      }, waitMs);
+      pending.set(requestId, { action, timer, items: [], resolve });
     });
 
     let sending: Promise<{ sent: boolean; reason?: string }>;
@@ -204,6 +209,34 @@ export function createAndroidPhoneInboxClient(
       if (response.action !== "remove") throw new Error("Invalid phone inbox remove response.");
     },
 
+    async audio(itemId) {
+      const parsedId = phoneInboxItemIdSchema.safeParse(itemId);
+      if (!parsedId.success) throw new Error("Invalid phone inbox item id.");
+      const parts: Uint8Array<ArrayBuffer>[] = [];
+      let offset: number | undefined = 0;
+      while (offset !== undefined) {
+        const from: number = offset;
+        const response = await request(
+          "audio",
+          (requestId) => ({
+            type: "phone_inbox.request",
+            requestId,
+            action: "audio",
+            itemId: parsedId.data,
+            offset: from,
+          }),
+          AUDIO_TIMEOUT_MS,
+        );
+        if (!response.ok) throw new PhoneInboxRequestRejectedError(response.reason);
+        if (response.action !== "audio") throw new Error("Invalid phone inbox audio response.");
+        if ("reason" in response.audio) throw new Error(response.audio.reason);
+        parts.push(Uint8Array.from(atob(response.audio.data), (char) => char.charCodeAt(0)));
+        offset = response.audio.nextOffset;
+        if (offset !== undefined && offset <= from) throw new Error("Invalid audio response.");
+      }
+      return new Uint8Array(await new Blob(parts).arrayBuffer());
+    },
+
     handleMessage(message): boolean {
       if (typeof message !== "object" || message === null) return false;
       if ((message as { type?: unknown }).type === "phone_inbox.invalidated") {
@@ -218,6 +251,11 @@ export function createAndroidPhoneInboxClient(
       const entry = pending.get(response.requestId);
       if (!entry) return true;
       if (response.ok && response.action !== entry.action) return true;
+      if (response.ok && response.action === "get") {
+        entry.items.push(...response.snapshot.items);
+        if (response.more) return true;
+        response.snapshot.items = entry.items;
+      }
       settle(response.requestId)?.resolve(response);
       if (!response.ok) {
         try {

@@ -1,6 +1,7 @@
 .ui-select-mount,
 .ui-select-content,
-.ui-voice-dialog {
+.ui-voice-dialog,
+.whatsapp-audio {
   --pick-panel: var(--halo-panel, var(--t3-card));
   --pick-lift: var(--halo-lift, var(--t3-row-hover));
   --pick-ink: var(--halo-ink, var(--t3-foreground));

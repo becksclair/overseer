@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import { PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS } from "@overseer/protocol";
+import { PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS, type WhatsAppAudio } from "@overseer/protocol";
 import type { Ledger } from "./ledger.ts";
 import { ledgerHint } from "./ledger-hint.ts";
 
@@ -13,7 +13,7 @@ export type WhatsAppRead = (
 
 const id = z.string().min(1);
 const time = z.iso.datetime({ offset: true });
-const message = z.object({
+export const whatsappMessageSchema = z.object({
   id,
   chat_id: id,
   time,
@@ -32,20 +32,28 @@ const message = z.object({
   deleted: z.boolean().optional(),
   text: z.string().nullish(),
   kind: z.string(),
+  attachment: z
+    .object({
+      id: id.optional(),
+      duration_seconds: z.number().nonnegative().optional(),
+      voice_note: z.boolean().optional(),
+    })
+    .optional(),
   transcript: z.object({ text: z.string().optional(), status: z.string() }).optional(),
 });
+type Message = z.infer<typeof whatsappMessageSchema>;
 const chat = z.object({
   id,
   kind: z.string(),
   name: z.string(),
   is_self_chat: z.boolean().optional(),
-  messages: z.array(message).nullish(),
+  messages: z.array(whatsappMessageSchema).nullish(),
   signals: z.array(z.object({ reason: z.string(), message_id: id.optional() })).nullish(),
   missed_calls: z.array(z.object({ call_id: id, time, media: z.string() })).nullish(),
 });
 const page = z.object({
   chats: z.array(chat).nullable(),
-  messages: z.array(message).nullish(),
+  messages: z.array(whatsappMessageSchema).nullish(),
   next_cursor: id.nullish(),
 });
 const activity = z.object({
@@ -57,6 +65,7 @@ const activity = z.object({
 export type WhatsAppUpdate = {
   key: string;
   whatsappMessage?: { chatId: string; messageId: string };
+  whatsappAudio?: WhatsAppAudio;
   sentText?: string;
   quoted?: boolean;
   chatKey?: string;
@@ -75,13 +84,30 @@ function oneLine(text: string) {
   return text.replace(/[\p{Cc}\p{Cf}]+/gu, " ").trim();
 }
 
-function describe(c: z.infer<typeof chat>, m: z.infer<typeof message>): WhatsAppUpdate {
+/** The playable audio on a message. Its transcript is filled in after the item is saved. */
+export function messageAudio(m: Message): WhatsAppAudio | undefined {
+  const file = m.attachment;
+  if (m.kind !== "audio" || !file?.id) return undefined;
+  return {
+    attachmentId: file.id,
+    ...(file.duration_seconds !== undefined && { seconds: file.duration_seconds }),
+    ...(file.voice_note && { transcript: { status: "pending" as const } }),
+  };
+}
+
+export function messageLabel(m: Message): string {
+  if (m.kind !== "audio") return m.kind;
+  return m.attachment?.voice_note ? "Voice note" : "Audio";
+}
+
+function describe(c: z.infer<typeof chat>, m: Message): WhatsAppUpdate {
   const name = oneLine(c.name) || "WhatsApp contact";
   const sender = c.kind === "group" ? oneLine(m.sender_name ?? "") : "";
-  const text = oneLine(m.text || m.transcript?.text || m.kind) || "Message";
+  const text = oneLine(m.text || m.transcript?.text || messageLabel(m)) || "Message";
   return {
     key: key(c.id, "message", m.id),
     whatsappMessage: { chatId: c.id, messageId: m.id },
+    whatsappAudio: messageAudio(m),
     time: m.time,
     title: "WhatsApp · " + name,
     summary: sender ? sender + " · " + text : text,
@@ -225,7 +251,7 @@ export async function whatsappUpdates(
       )
       .get(chatKey)?.last;
     const since = new Date(Math.max(start, (previous ?? 0) - 1000)).toISOString();
-    const messages: z.infer<typeof message>[] = [];
+    const messages: Message[] = [];
     let direct: z.infer<typeof chat> | undefined;
     const collect = async (range: Record<string, string>) => {
       for await (const p of pages(read, "search_messages", { chat_id: chatId, ...range }, signal)) {
@@ -252,7 +278,7 @@ export async function whatsappUpdates(
       );
       if (!hasNew) await collect({ since: new Date(start).toISOString(), until: since });
       else {
-        const earlier: z.infer<typeof message>[] = [];
+        const earlier: Message[] = [];
         for await (const p of pages(
           read,
           "get_unread_messages",
@@ -344,6 +370,7 @@ export function recordWhatsApp(ledger: Ledger, update: WhatsAppUpdate, priority:
         itemId,
         kind: "whatsapp",
         whatsappMessage: update.whatsappMessage,
+        whatsappAudio: update.whatsappAudio,
         priority: priority ? "high" : "normal",
         state: "unread",
         title: title.slice(0, 160).replace(/\p{Surrogate}/gu, "�"),

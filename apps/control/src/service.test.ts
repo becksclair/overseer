@@ -3639,6 +3639,7 @@ describe("control service", () => {
       allowFreeText: false,
     });
     let external = false;
+    let recording: Buffer<ArrayBuffer> | undefined = Buffer.alloc(200_000, "voice");
     const phoneLineControl = new PhoneLineControlBridge({});
     const service = createControlService({
       ledger,
@@ -3648,6 +3649,10 @@ describe("control service", () => {
       prepareSession: async () => ({ commit() {}, rollback() {} }),
       sessionTrustTier: () => (external ? "external_phone" : "owner"),
       answerPhoneDecision: async (reply) => ledger.phoneErrands.answerDecisionCard(reply),
+      readWhatsAppAudio: async () => {
+        if (!recording) throw new Error("WhatsApp is offline.");
+        return recording;
+      },
     });
     const inbox = await SocketInbox.open(`ws://127.0.0.1:${service.port}/v1/control`);
     try {
@@ -3714,8 +3719,42 @@ describe("control service", () => {
           singleUseNonce: card.singleUseNonce,
         },
       });
+      const first = await send("audio", { itemId: "wa-test", offset: 0 });
+      expect(JSON.stringify(first).length).toBeLessThan(256 * 1024);
+      const rest = await send("audio", { itemId: "wa-test", offset: first.audio.nextOffset });
+      expect(rest.audio.nextOffset).toBeUndefined();
+      expect(
+        Buffer.concat([first, rest].map((part) => Buffer.from(part.audio.data, "base64"))),
+      ).toEqual(recording);
+      recording = undefined;
+      expect(await send("audio", { itemId: "wa-test", offset: 0 })).toMatchObject({
+        ok: true,
+        audio: { reason: "WhatsApp is offline." },
+      });
       expect((await send("review", { itemId: "wa-test" })).ok).toBe(true);
       expect((await send("remove", { itemId: "wa-test" })).ok).toBe(true);
+      expect(await send("audio", { itemId: "wa-test", offset: 0 })).toMatchObject({ ok: true });
+      // Long transcripts must not push a frame past Android's 256 KiB limit.
+      for (let index = 0; index < 40; index++)
+        ledger.phoneErrands.upsertInboxItem({
+          ...original!,
+          itemId: "voice-" + index,
+          dedupeKey: "voice-" + index,
+          whatsappAudio: {
+            attachmentId: "att_" + index,
+            transcript: { status: "complete", text: "voice ".repeat(1_300) },
+          },
+        });
+      let part = await send("get");
+      const received: string[] = [];
+      for (;;) {
+        expect(JSON.stringify(part).length).toBeLessThan(256 * 1024);
+        received.push(...part.snapshot.items.map((entry: { itemId: string }) => entry.itemId));
+        if (!part.more) break;
+        part = await inbox.next("phone_inbox.response");
+      }
+      expect(new Set(received).size).toBe(40);
+      for (const itemId of received) ledger.phoneErrands.removeInboxItem(itemId);
       phoneLineControl.configureDevices({ outboundCompanionDeviceId: deviceId });
       external = true;
       await deny("get");

@@ -1,4 +1,5 @@
 import { whatsappServer, startWhatsAppSubscriptions } from "./whatsapp-awareness.ts";
+import { WhatsAppAudioReader } from "./whatsapp-audio.ts";
 import { existsSync, readdirSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { parseEnv } from "node:util";
@@ -1338,6 +1339,13 @@ async function startDaemon(
   // Computer use checks its images on the Fireworks request, so no other provider runs it.
   const computerUse = () =>
     operators.brainChoices().some(({ provider }) => provider === FOREGROUND_PROVIDER);
+  const whatsappAudio = new WhatsAppAudioReader({
+    ledger,
+    call: (tool, args, signal) =>
+      pluginMcpPool.callReadOnlyTool(whatsappServer, tool, args, { signal, includeFile: true }),
+    enabled: () => ledger.plugins.getInstallation(whatsappServer.plugin)?.enabled === true,
+    onError: (error) => console.error("WhatsApp audio read failed:", errorMessage(error)),
+  });
   const runtime = await createOperatorRuntime({
     phoneCallLearning,
     // A packaged Mac never falls back to the separate snapshot model, even when
@@ -1445,6 +1453,7 @@ async function startDaemon(
       if (result.isError) throw new Error("WhatsApp read failed");
       return result.data;
     },
+    readWhatsAppAudio: (itemId) => whatsappAudio.read(itemId),
     connectorEvents,
     onePassword,
     phoneLinePassphrase,
@@ -1836,6 +1845,7 @@ async function startDaemon(
   );
   connectorEvents.start();
   const stopWhatsApp = startWhatsAppSubscriptions(ledger, connectorEvents, pluginManager);
+  whatsappAudio.start();
 
   if (enrollmentQr) {
     const origin = enrollmentQr.origin
@@ -1915,6 +1925,7 @@ async function startDaemon(
     closing = true;
     shutdown.abort();
     stopWhatsApp();
+    whatsappAudio.close();
     businesses?.[Symbol.dispose]();
     obsidian?.[Symbol.dispose]();
     dashboard?.[Symbol.dispose]();

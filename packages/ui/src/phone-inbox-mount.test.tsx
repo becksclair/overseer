@@ -91,7 +91,8 @@ function createMountHarness(initial: PhoneInboxSnapshot = makeSnapshot()) {
   const reply = mock(async (_request: PhoneDecisionReplyRequest) => accepted());
   const review = mock(async (_itemId: string) => {});
   const remove = mock(async (_itemId: string) => {});
-  const api = { getSnapshot, reply, review, remove };
+  const audio = mock(async (_itemId: string) => new Uint8Array());
+  const api = { getSnapshot, reply, review, remove, audio };
   return {
     api,
     getSnapshot,

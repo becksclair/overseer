@@ -1553,6 +1553,22 @@ function createWindow() {
       body: JSON.stringify(request),
     });
   });
+  window.webContents.ipc.handle("phone-inbox-audio", (event, body) => {
+    if (!fromDesktopPage(event)) {
+      return {
+        available: false,
+        reason: "WhatsApp audio is only available from the desktop window.",
+      };
+    }
+    const request = parsePhoneInboxItemRequest(body);
+    if (!request) return { available: false, reason: "Invalid phone inbox item request." };
+    return controlHttpRequest("/v1/phone-inbox/audio", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(request),
+      signal: AbortSignal.timeout(60_000),
+    });
+  });
   window.webContents.ipc.handle("phone-inbox-remove", (event, body) => {
     if (!fromDesktopPage(event)) {
       return {
