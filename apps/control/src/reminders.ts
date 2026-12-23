@@ -957,6 +957,22 @@ export class ReminderStore {
     return { status: "created", reminderId };
   }
 
+  /** Saves the one-off reminder an owner asked for, once: asking for the same one again is a repeat. */
+  saveOnce(
+    reminder: { title: string; runAt: number; timezone: string; requestId: string },
+    now: number,
+  ): "created" | "elapsed" | "collision" {
+    return this.#transaction(() => {
+      const existing = this.#database
+        .query(
+          `SELECT 1 FROM routines
+            WHERE kind = 'once' AND action IS NULL AND title = ? AND next_due_at = ?`,
+        )
+        .get(reminder.title, reminder.runAt);
+      return existing ? "created" : this.createBound(reminder, now).status;
+    });
+  }
+
   /**
    * Pauses the reminder only if it is still exactly as a card showed it: the same revision, the
    * same next slot, and that slot still ahead. Runs inside the caller's transaction, which holds
@@ -1428,6 +1444,14 @@ export class ReminderClock {
     const result = this.#store.create(input, this.#now());
     this.#tick(true);
     return result;
+  }
+
+  /** Saves what `ReminderStore.saveOnce` does, on this clock. */
+  saveOnce(reminder: Parameters<ReminderStore["saveOnce"]>[0]) {
+    const now = this.#now();
+    const status = this.#store.saveOnce(reminder, now);
+    this.#tick(true);
+    return { status, now };
   }
 
   /**

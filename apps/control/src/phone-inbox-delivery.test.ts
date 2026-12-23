@@ -67,6 +67,14 @@ function decision(ledger: Ledger) {
   });
 }
 
+/** A reminder that came due just now. Returns the ID of what it delivered. */
+function dueReminder(ledger: Ledger, title: string) {
+  const runAt = Date.now() + 1;
+  const request = { title, runAt, timezone: "Europe/Madrid", requestId: title };
+  expect(ledger.reminders.saveOnce(request, runAt - 1)).toBe("created");
+  return ledger.reminders.fireDue(runAt, runAt)[0]!.id;
+}
+
 function phone(ledger: Ledger, displayName: string) {
   const deviceId = crypto.randomUUID();
   const { payload } = ledger.createAndroidEnrollmentTicket({
@@ -93,6 +101,7 @@ function delivery(ledger: Ledger, push: PhoneInboxPush, deviceId = "phone-1") {
   const inbox = new PhoneInboxDelivery({
     database: ledger.database,
     store: ledger.phoneErrands,
+    dueReminders: () => ledger.reminders.unacknowledged(),
     recipient: () => recipient,
     push,
   });
@@ -158,6 +167,7 @@ describe("phone inbox delivery to a closed app", () => {
       current: ["item:one", cardKey],
       items: [],
       pendingDecisions: [],
+      reminders: [],
     });
     ledger.phoneErrands.markInboxItemReviewed("one", "read");
     const next = decision(ledger);
@@ -226,6 +236,56 @@ describe("phone inbox delivery to a closed app", () => {
     jest.advanceTimersByTime(HOUR);
     await settle();
     expect(attempts).toBe(3);
+  });
+
+  test("a due reminder waits for the phone's receipt, however long that takes", () => {
+    const ledger = openLedger();
+    const mine = phone(ledger, "Phone");
+    const pushes: number[] = [];
+    const { inbox } = delivery(ledger, async (_t, _id, ttl) => void pushes.push(ttl), mine);
+    const id = dueReminder(ledger, "Call the vet");
+    inbox.wake();
+    inbox.wake();
+    // As long as Firebase holds a message for a phone that is off.
+    expect(pushes).toEqual([28 * 24 * 60 * 60]);
+    expect(inbox.fetch(mine)).toEqual({
+      current: [`reminder:${id}`],
+      items: [],
+      pendingDecisions: [],
+      reminders: [{ id, title: "Call the vet" }],
+    });
+
+    expect(inbox.acknowledge(mine, [`reminder:${id}`], new Date(inHours(-24 * 30)))).toBe(1);
+    // A receipt does not lapse while the reminder is still open.
+    dueReminder(ledger, "Water the plants");
+    expect(inbox.acknowledge(mine, ["reminder:unknown"])).toBe(0);
+    expect(inbox.fetch(mine).reminders.map(({ title }) => title)).toEqual(["Water the plants"]);
+    expect(inbox.fetch(mine).current).toHaveLength(2);
+  });
+
+  test("wakes the phone once to take down what was settled elsewhere", () => {
+    const ledger = openLedger();
+    const mine = phone(ledger, "Phone");
+    const pushes: string[] = [];
+    const { inbox } = delivery(ledger, async (token) => void pushes.push(token), mine);
+    const id = dueReminder(ledger, "Call the vet");
+    errand(ledger).upsertInboxItem(result("one"));
+    inbox.wake();
+    inbox.acknowledge(mine, [`reminder:${id}`, "item:one"]);
+    inbox.wake();
+    expect(pushes).toHaveLength(1);
+
+    ledger.reminders.acknowledge(id, Date.now());
+    inbox.wake();
+    inbox.wake();
+    expect(pushes).toHaveLength(2);
+    expect(inbox.fetch(mine)).toMatchObject({ current: ["item:one"], reminders: [] });
+    ledger.phoneErrands.markInboxItemReviewed("one", "read");
+    inbox.wake();
+    expect(pushes).toHaveLength(3);
+    expect(inbox.fetch(mine).current).toEqual([]);
+    inbox.wake();
+    expect(pushes).toHaveLength(3);
   });
 
   test("a new push token or phone is woken for what it has not shown", async () => {
@@ -400,6 +460,32 @@ describe("phone inbox notification requests", () => {
       (await call(device, `${NOTIFICATIONS}/ack`, "POST", { keys: ["item:after"] })).status,
     ).toBe(204);
     expect(itemIds(await (await call(device, NOTIFICATIONS)).json())).toEqual(["before"]);
+  });
+
+  test("a reminder wakes the companion phone when it is due and again once it is done", async () => {
+    const { ledger, device, pushes, call, setCompanion } = start();
+    await call(device, TOKEN, "PUT", { token: "token-1" });
+    await setCompanion(device);
+    const created = await call("admin", "/v1/reminders", "POST", {
+      title: "Call the vet",
+      dueAt: new Date(Date.now() + 400).toISOString(),
+      timezone: "Europe/Madrid",
+      clientRequestId: "vet",
+    });
+    expect(created.status).toBe(201);
+    expect(pushes).toEqual([]);
+    for (let tries = 0; !pushes.length && tries < 100; tries++) await Bun.sleep(10);
+    expect(pushes).toEqual(["token-1"]);
+    const { reminders } = await (await call(device, NOTIFICATIONS)).json();
+    expect(reminders).toEqual([{ id: expect.any(String), title: "Call the vet" }]);
+    const [{ id }] = reminders;
+    await call(device, `${NOTIFICATIONS}/ack`, "POST", { keys: [`reminder:${id}`] });
+    expect((await (await call(device, NOTIFICATIONS)).json()).reminders).toEqual([]);
+
+    expect((await call("admin", `/v1/reminder-items/${id}/ack`, "POST")).status).toBe(204);
+    expect(pushes).toHaveLength(2);
+    expect((await (await call(device, NOTIFICATIONS)).json()).current).toEqual([]);
+    expect(ledger.reminders.unacknowledged()).toEqual([]);
   });
 
   test("a phone that stops being the companion loses access at once", async () => {

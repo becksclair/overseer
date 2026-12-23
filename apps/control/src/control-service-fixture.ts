@@ -121,7 +121,9 @@ export function toolService(options: ControlServiceOptions, instruction: string)
 
   return {
     ledger,
+    service,
     connect,
+    scope: (sessionId: string) => scopes.get(sessionId)!,
     /** The tools a run of this session's current task would be given. */
     offered(
       sessionId: string,

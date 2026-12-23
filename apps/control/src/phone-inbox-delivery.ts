@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS } from "@overseer/protocol";
+import { PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS, type ReminderItem } from "@overseer/protocol";
 import type { PhoneErrandStore } from "./phone-errand-store.ts";
 
 /** Wakes the phone. It carries an opaque ID only: the phone fetches what to show. */
@@ -7,9 +7,12 @@ export type PhoneInboxPush = (token: string, wakeId: string, ttlSeconds: number)
 
 const RETRY_MIN_MS = 15_000;
 const RETRY_MAX_MS = 15 * 60_000;
+/** The longest Firebase holds a wake for a phone that is offline. */
+const MAX_WAKE_TTL_SECONDS = 28 * 24 * 60 * 60;
 
 /**
- * Brings errand results and decisions to the owner's phone while Overseer is closed there.
+ * Brings errand results, decisions and due reminders to the owner's phone while Overseer is closed
+ * there.
  * An entry stays pending until the phone reports that it posted the notification. Neither a saved
  * message nor a push that Firebase accepted counts as delivered.
  */
@@ -24,6 +27,8 @@ export class PhoneInboxDelivery {
     private readonly options: {
       database: Database;
       store: PhoneErrandStore;
+      /** Due reminders that no client has marked done. */
+      dueReminders?: () => readonly ReminderItem[];
       /** The enrolled phone that may read the owner's errands, with its push token if it has one. */
       recipient: () => { deviceId: string; token: string | null } | undefined;
       push?: PhoneInboxPush;
@@ -31,16 +36,13 @@ export class PhoneInboxDelivery {
     },
   ) {}
 
-  /** What the phone still has to show, without any private text. */
+  /**
+   * What the phone still has to show. The title of a reminder is the only private text: the phone
+   * shows it on the lock screen only if the owner lets it show private content there.
+   */
   pending(deviceId: string) {
-    const posted = new Set(
-      this.options.database
-        .query<{ entry_key: string }, [string]>(
-          "SELECT entry_key FROM phone_inbox_notifications WHERE device_id = ?",
-        )
-        .all(deviceId)
-        .map((row) => row.entry_key),
-    );
+    const posted = this.#posted(deviceId);
+    const reminders = this.options.dueReminders?.() ?? [];
     const { items, pendingDecisions } = this.options.store.getInboxSnapshot();
     const results = items.filter(
       (item) =>
@@ -51,8 +53,12 @@ export class PhoneInboxDelivery {
         (item.priority === "high" || item.priority === "critical"),
     );
     return {
-      /** The phone takes down any errand notification that is not listed here. */
-      current: [...results.map(itemKey), ...pendingDecisions.map(cardKey)],
+      /** The phone takes down any of these notifications that is not listed here. */
+      current: [
+        ...results.map(itemKey),
+        ...pendingDecisions.map(cardKey),
+        ...reminders.map(reminderKey),
+      ],
       items: results
         .filter((item) => !posted.has(itemKey(item)))
         .map(({ itemId, errandId, state, priority, expiresAt, actions }) => ({
@@ -72,7 +78,22 @@ export class PhoneInboxDelivery {
           expiresAt,
           options: options.map(({ kind }) => ({ kind })),
         })),
+      reminders: reminders
+        .filter((reminder) => !posted.has(reminderKey(reminder)))
+        .map(({ id, title }) => ({ id, title })),
     };
+  }
+
+  /** Answers the phone's own request. It takes down what is no longer current, so that is forgotten. */
+  fetch(deviceId: string) {
+    const pending = this.pending(deviceId);
+    for (const key of this.#settled(deviceId, pending.current)) {
+      this.#woken.delete(settledKey(key));
+      this.options.database
+        .query("DELETE FROM phone_inbox_notifications WHERE device_id = ? AND entry_key = ?")
+        .run(deviceId, key);
+    }
+    return pending;
   }
 
   /** Records the notifications this phone reports as posted. Returns how many were new. */
@@ -81,9 +102,6 @@ export class PhoneInboxDelivery {
     const posted = keys.filter((key) => pending.delete(key));
     const { database } = this.options;
     database.transaction(() => {
-      database
-        .query("DELETE FROM phone_inbox_notifications WHERE posted_at < ?")
-        .run(new Date(now.getTime() - 2 * PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS).toISOString());
       for (const key of posted)
         database
           .query(
@@ -94,16 +112,28 @@ export class PhoneInboxDelivery {
     return posted.length;
   }
 
-  /** Wakes the phone if it has something new to show. */
+  /** Wakes the phone if it has something new to show, or shows something that is settled. */
   wake(): void {
     const recipient = this.options.recipient();
     if (this.#closed || !this.options.push || !recipient?.token) return;
-    const entries = this.#entries(recipient.deviceId);
+    const entries = [
+      ...this.#entries(recipient.deviceId),
+      ...this.#settled(recipient.deviceId).map((key) => ({
+        key: settledKey(key),
+        expiresAt: new Date(Date.now() + PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS).toISOString(),
+      })),
+    ];
     const fresh = entries.filter(({ key }) => !this.#woken.has(key));
     if (!fresh.length) return;
     for (const { key } of fresh) this.#woken.add(key);
-    const lastExpiry = Math.max(...entries.map(({ expiresAt }) => Date.parse(expiresAt)));
-    const ttlSeconds = Math.max(60, Math.floor((lastExpiry - Date.now()) / 1000));
+    // A reminder has no expiry: it waits until it is marked done.
+    const lastExpiry = Math.max(
+      ...entries.map(({ expiresAt }) => (expiresAt ? Date.parse(expiresAt) : Infinity)),
+    );
+    const ttlSeconds = Math.min(
+      MAX_WAKE_TTL_SECONDS,
+      Math.max(60, Math.floor((lastExpiry - Date.now()) / 1000)),
+    );
     this.options.push(recipient.token, crypto.randomUUID(), ttlSeconds).then(
       () => {
         this.#failures = 0;
@@ -131,11 +161,29 @@ export class PhoneInboxDelivery {
     clearTimeout(this.#retry);
   }
 
-  #entries(deviceId: string) {
-    const { items, pendingDecisions } = this.pending(deviceId);
+  #posted(deviceId: string) {
+    return new Set(
+      this.options.database
+        .query<{ entry_key: string }, [string]>(
+          "SELECT entry_key FROM phone_inbox_notifications WHERE device_id = ?",
+        )
+        .all(deviceId)
+        .map((row) => row.entry_key),
+    );
+  }
+
+  /** What this phone posted that was since answered, read or marked done elsewhere. */
+  #settled(deviceId: string, current: readonly string[] = this.pending(deviceId).current) {
+    const wanted = new Set(current);
+    return [...this.#posted(deviceId)].filter((key) => !wanted.has(key));
+  }
+
+  #entries(deviceId: string): Array<{ key: string; expiresAt?: string }> {
+    const { items, pendingDecisions, reminders } = this.pending(deviceId);
     return [
       ...items.map((item) => ({ key: itemKey(item), expiresAt: item.expiresAt })),
       ...pendingDecisions.map((card) => ({ key: cardKey(card), expiresAt: card.expiresAt })),
+      ...reminders.map((reminder) => ({ key: reminderKey(reminder) })),
     ];
   }
 }
@@ -144,3 +192,6 @@ export class PhoneInboxDelivery {
 const itemKey = ({ itemId }: { itemId: string }) => `item:${itemId}`;
 const cardKey = ({ cardId, revision }: { cardId: string; revision: number }) =>
   `card:${cardId}:${revision}`;
+const reminderKey = ({ id }: { id: string }) => `reminder:${id}`;
+/** Not sent to the phone: it only tells a wake that takes something down from one that adds it. */
+const settledKey = (key: string) => `settled:${key}`;

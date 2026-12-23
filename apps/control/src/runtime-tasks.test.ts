@@ -604,8 +604,13 @@ describe("sending work back to the operator", () => {
             ]),
           },
         });
+        // Another drop leaves the running job its tools. Losing the phone's access does not.
         await control("resume", id);
-        expect(await tools!.invoke("list_plugins", {}, { toolCallId: "stale" })).toMatchObject({
+        expect(await tools!.invoke("list_plugins", {}, { toolCallId: "resumed" })).toMatchObject({
+          kind: "untrusted",
+        });
+        ledger.revokeAndroidDevice("phone");
+        expect(await tools!.invoke("list_plugins", {}, { toolCallId: "revoked" })).toMatchObject({
           kind: "denied",
         });
       } finally {

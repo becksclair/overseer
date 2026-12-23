@@ -442,6 +442,13 @@ What the brain offers to memory capture (Hindsight) is narrower than its transcr
 
 ### Manage reminders
 
+On your own voice call in the desktop or Android app, ask for a reminder, such as
+"remind me at six to call the vet". A one-off reminder is saved at once, without a
+card, and you hear what was saved (`save_reminder`). Phone-line calls can't create one.
+When it is due, the phone enrolled as the outbound companion shows a notification, also
+while it is locked. The title appears on the lock screen only if Android is set to show
+sensitive notifications there.
+
 On a typed task in the desktop app, the brain can propose a reminder change. Nothing
 changes until you approve the card in the chat drawer. These tools are unavailable to
 T3, Android, voice and untrusted triggers. They exclude routines that run an action,

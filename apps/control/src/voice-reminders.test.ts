@@ -1,0 +1,176 @@
+import { afterEach, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { toolService } from "./control-service-fixture.ts";
+import { Ledger } from "./ledger.ts";
+import { ReminderClock } from "./reminders.ts";
+import { saveReminder, saveReminderTool } from "./voice-reminders.ts";
+
+const cleanups: Array<() => unknown> = [];
+afterEach(() => {
+  for (const cleanup of cleanups.splice(0).toReversed()) cleanup();
+});
+
+/** 17:20 in Madrid. */
+const NOW = Date.parse("2030-01-03T16:20:00.000Z");
+const vet = {
+  title: "Call the vet",
+  dueAt: "2030-01-03T18:00:00+01:00",
+  timezone: "Europe/Madrid",
+};
+
+function open(path = ":memory:") {
+  const time = { now: NOW };
+  const ledger = new Ledger(path);
+  cleanups.push(() => ledger.close());
+  const clock = new ReminderClock(ledger.reminders, { now: () => time.now });
+  cleanups.push(() => clock.stop());
+  const save = (args: unknown, requestId = "voice:1") => saveReminder(clock, args, requestId);
+  return { ledger, clock, time, save };
+}
+
+test("says what it saved in the owner's own time", () => {
+  const { clock, save } = open();
+  expect(save(vet)).toEqual({
+    saved: true,
+    title: "Call the vet",
+    due: "Thursday, 3 January 2030 at 18:00",
+    zone: "Europe/Madrid",
+  });
+  expect(clock.list().reminders).toMatchObject([
+    { title: "Call the vet", kind: "once", dueAt: "2030-01-03T17:00:00.000Z" },
+  ]);
+});
+
+test("a retry of the same request saves one reminder", () => {
+  const { clock, save } = open();
+  expect(save(vet)).toMatchObject({ saved: true });
+  expect(save(vet)).toMatchObject({ saved: true });
+  expect(save(vet, "voice:2")).toMatchObject({ saved: true });
+  expect(clock.list().reminders).toHaveLength(1);
+  // Another time, or another thing at the same time, is another reminder.
+  expect(save({ ...vet, dueAt: "2030-01-03T19:00:00+01:00" }, "voice:3")).toMatchObject({
+    saved: true,
+  });
+  expect(save({ ...vet, title: "Feed the cat" }, "voice:4")).toMatchObject({ saved: true });
+  expect(clock.list().reminders).toHaveLength(3);
+});
+
+test("a paused twin does not count as saved", () => {
+  const { clock, save } = open();
+  save(vet);
+  const [paused] = clock.list().reminders;
+  clock.update(paused!.id, { revision: paused!.revision, enabled: false });
+  expect(clock.list().reminders).toEqual([]);
+  expect(save(vet, "voice:2")).toMatchObject({ saved: true });
+  expect(clock.list().reminders).toMatchObject([{ title: "Call the vet" }]);
+});
+
+test.each([
+  ["a time that has passed", { dueAt: "2030-01-03T17:00:00+01:00" }, "It is now"],
+  ["this very moment", { dueAt: "2030-01-03T17:20:00+01:00" }, "already passed"],
+  // Summer time starts on 31 March 2030, when 02:30 does not exist.
+  ["the offset of the other season", { dueAt: "2030-07-01T18:00:00+01:00" }, "T19:00:00"],
+  ["an hour the clocks skip", { dueAt: "2030-03-31T02:30:00+01:00" }, "T03:30:00"],
+  ["UTC written for a local time", { dueAt: "2030-01-03T18:00:00Z" }, "T19:00:00"],
+  ["no offset", { dueAt: "2030-01-03T18:00:00" }, "Nothing was saved"],
+  ["a zone that is only an offset", { timezone: "+01:00" }, "named IANA time zone"],
+  ["a repeat", { cron: "0 18 * * *" }, "cron"],
+  ["no title", { title: " " }, "Nothing was saved"],
+])("saves nothing for %s and says why", (_name, change, reason) => {
+  const { clock, save } = open();
+  const result = save({ ...vet, ...change });
+  expect(result).toMatchObject({ kind: "denied" });
+  expect("reason" in result && result.reason).toStartWith("Nothing was saved.");
+  expect("reason" in result && result.reason).toContain(reason);
+  expect(clock.list().reminders).toEqual([]);
+});
+
+test("either side of a repeated hour is a real time", () => {
+  const { clock, save } = open();
+  for (const [index, offset] of ["+02:00", "+01:00"].entries())
+    expect(save({ ...vet, dueAt: `2030-10-27T02:30:00${offset}` }, `voice:${index}`)).toMatchObject(
+      { saved: true },
+    );
+  expect(
+    clock
+      .list()
+      .reminders.map(({ dueAt }) => dueAt)
+      .toSorted(),
+  ).toEqual(["2030-10-27T00:30:00.000Z", "2030-10-27T01:30:00.000Z"]);
+});
+
+test("comes due once at the saved instant, after a restart and in another time zone", () => {
+  const dir = mkdtempSync(join(tmpdir(), "overseer-voice-reminder-"));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "ledger.sqlite");
+  const first = open(path);
+  expect(first.save(vet)).toMatchObject({ saved: true });
+  first.clock.stop();
+  first.ledger.close();
+
+  const zone = process.env.TZ;
+  process.env.TZ = "America/New_York";
+  cleanups.push(() => {
+    if (zone === undefined) delete process.env.TZ;
+    else process.env.TZ = zone;
+  });
+  const { clock, time, ledger } = open(path);
+  time.now = Date.parse("2030-01-03T16:59:59.999Z");
+  clock.start();
+  expect(clock.list().items).toEqual([]);
+  time.now = Date.parse("2030-01-03T17:00:00.000Z");
+  clock.changed();
+  clock.changed();
+  expect(clock.list().items).toMatchObject([
+    { title: "Call the vet", dueAt: "2030-01-03T17:00:00.000Z", timezone: "Europe/Madrid" },
+  ]);
+  expect(ledger.reminders.scheduled()).toEqual([]);
+});
+
+test.each(["desktop", "android"] as const)(
+  "only the owner's own voice call on %s is offered it, and it needs no card",
+  async (owner) => {
+    const phoneCalls = new Set<string>();
+    await using fixture = toolService(
+      { isPhoneCallSession: (sessionId) => phoneCalls.has(sessionId) },
+      "Remind me tomorrow to call the vet",
+    );
+    const { ledger, service } = fixture;
+    await fixture.connect("owner", owner);
+    const bind = (trigger: "user" | "read-only", voice: boolean, outside = false) =>
+      service.bindOperatorTools(
+        fixture.scope("owner"),
+        trigger,
+        Promise.resolve(true),
+        () => true,
+        undefined,
+        undefined,
+        false,
+        voice,
+        outside ? { trustTier: "external_phone", authState: "external_public" } : undefined,
+      )!;
+    const dueAt = `${new Date(Date.now() + 86_400_000).toISOString().slice(0, 19)}Z`;
+    const args = { title: "Call the vet", dueAt, timezone: "UTC" };
+    const tryIt = async (tools: ReturnType<typeof bind>) => ({
+      offered: tools.tools.some(({ name }) => name === saveReminderTool.name),
+      result: await tools.invoke(saveReminderTool.name, args, { toolCallId: "save" }),
+    });
+
+    // A typed request keeps its card. A wake, an outside caller and a phone line get nothing.
+    const refused = [bind("user", false), bind("read-only", false), bind("read-only", true, true)];
+    phoneCalls.add("owner");
+    refused.push(bind("read-only", true));
+    phoneCalls.clear();
+    for (const tools of refused)
+      expect(await tryIt(tools)).toMatchObject({ offered: false, result: { kind: "denied" } });
+    expect(ledger.reminders.scheduled()).toEqual([]);
+
+    expect(await tryIt(bind("read-only", true))).toMatchObject({
+      offered: true,
+      result: { saved: true, title: "Call the vet" },
+    });
+    expect(ledger.reminders.scheduled()).toHaveLength(1);
+  },
+);
