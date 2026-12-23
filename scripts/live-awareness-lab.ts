@@ -14,7 +14,8 @@
  *   daemon's own checks apply. The profile card needs the production scope of the installed Mac app
  *   and cannot be served here.
  *
- * Nothing is simulated inside the daemon, and no fixture replaces a live source.
+ * Nothing is simulated inside the daemon, and no fixture replaces a live source. A preload
+ * (`live-awareness-tap.ts`) only copies out what it sends to the live session.
  */
 import { Database } from "bun:sqlite";
 import { cp, mkdir, open, readFile, rename, rm, writeFile } from "node:fs/promises";
@@ -26,6 +27,7 @@ import { PERSONAL_REFERENCE_NOTE_PATH } from "../apps/control/src/personal-refer
 import type { VoiceLocale } from "../packages/protocol/src/index.ts";
 import { freePort } from "../packages/test-support/src/index.ts";
 import type { DeviceCallEvidence } from "./live-awareness-page.ts";
+import type { Appended } from "./live-awareness-tap.ts";
 import { syntheticWhatsApp, type SyntheticChat } from "./synthetic-whatsapp.ts";
 import {
   loadSelftestBrainEnv,
@@ -58,8 +60,11 @@ export type LabDay = {
   memories: readonly LabMemory[];
 };
 
-/** `text` is set where the words themselves must reach her, as in a message. */
-export type LabChange = { at: number; source: string; what: string; text?: string };
+/**
+ * `reaches` is how the daemon words the change for her: for each fact, the fragments that one line
+ * of an append must hold.
+ */
+export type LabChange = { at: number; source: string; what: string; reaches: string[][] };
 
 /**
  * A zone where it is now about `hour` o'clock, so that a story about lunch can be told at any time.
@@ -201,8 +206,8 @@ export async function openLab(options: {
       await Promise.resolve(end()).catch((error: unknown) => console.error("Cleanup:", error));
   };
   /** Noted before it happens, so that nothing can seem to arrive ahead of its cause. */
-  const changed = (source: string, what: string, text?: string) => {
-    changes.push({ at: Date.now(), source, what, ...(text && { text }) });
+  const changed = (source: string, what: string, reaches: string[][], at = Date.now()) => {
+    changes.push({ at, source, what, reaches });
   };
 
   try {
@@ -249,7 +254,10 @@ export async function openLab(options: {
     const logPath = join(evidence, "daemon.log");
     const log = await open(logPath, "w", 0o600);
     closers.push(() => log.close());
-    const daemon = Bun.spawn(["bun", "--no-env-file", "run", "apps/control/src/main.ts"], {
+    const tap = join(evidence, "appended.jsonl");
+    const preload = join(import.meta.dir, "live-awareness-tap.ts");
+    const command = ["bun", "--no-env-file", "--preload", preload, "apps/control/src/main.ts"];
+    const daemon = Bun.spawn(command, {
       cwd: projectRoot,
       env: {
         ...environment,
@@ -260,6 +268,7 @@ export async function openLab(options: {
         OVERSEER_PORT: String(port),
         OVERSEER_DATABASE: database,
         OVERSEER_CONTROL_TOKEN: token,
+        OVERSEER_AWARENESS_TAP: tap,
         OVERSEER_DIAGNOSTICS: "1",
         OVERSEER_RECORD_CALLS_DIR: evidence,
         OVERSEER_AMBIENT_VAULT_ROOT: vault,
@@ -353,29 +362,38 @@ export async function openLab(options: {
       recallQueries: memory.queries,
       close,
 
-      async setNote(note: Note, text: string, what: string) {
-        changed(note, what);
+      async setNote(note: Note, text: string, what: string, reaches: string[][]) {
+        changed(note, what, reaches);
         await writeNote(note, text);
       },
       /** The phone reads its calendar again and shares the whole of it, as on every change. */
-      setCalendar(events: readonly LabEvent[], what: string) {
-        changed("deviceCalendar", what);
+      setCalendar(events: readonly LabEvent[], what: string, reaches: string[][]) {
+        changed("deviceCalendar", what, reaches);
         calendar = events;
         shareCalendar?.();
       },
       async receive(chat: string, text: string, what: string) {
         const time = new Date().toISOString();
         messages.push({ id: crypto.randomUUID(), chat, text, unread: true, time });
-        changed("whatsapp", what, text);
+        changed("whatsapp", what, [[text]]);
         await whatsapp.announce(day.chats.find(({ id }) => id === chat)!);
       },
-      /** The sender edits a message that was already delivered. */
-      async correct(chat: string, text: string, what: string) {
+      /** The sender edits a message that was already delivered. The connector does not announce it. */
+      correct(chat: string, text: string, what: string) {
         const message = messages.findLast((m) => m.chat === chat);
         if (!message) throw new Error("There is no message to correct in " + chat);
         message.text = text;
-        changed("whatsapp", what, text);
-        await whatsapp.announce(day.chats.find(({ id }) => id === chat)!);
+        changed("whatsapp", what, [[text]]);
+      },
+      /** The date changed by itself, at the last full hour. */
+      midnight(locale: VoiceLocale) {
+        const at = Math.floor(Date.now() / 3_600_000) * 3_600_000;
+        const date = new Intl.DateTimeFormat(locale === "en" ? "en-US" : locale, {
+          month: "long",
+          day: "numeric",
+          timeZone: zone,
+        }).format(at);
+        changed("clock", "The date changed", [[date]], at);
       },
       /** Notes that no longer hold what the lab wrote, so something else changed them. */
       async foreignEdits() {
@@ -385,6 +403,12 @@ export async function openLab(options: {
           if (now !== text) edited.push(NOTES[note as Note]);
         }
         return edited;
+      },
+      /** Every append the daemon sent to a live session since a moment, whole. */
+      async appended(since: number): Promise<Appended[]> {
+        const text = await readFile(tap, "utf8").catch(() => "");
+        const lines = text.split("\n").filter(Boolean);
+        return lines.map((line) => JSON.parse(line) as Appended).filter(({ at }) => at >= since);
       },
       ledgerEvents(sessionId: string) {
         using ledger = new Database(database, { readonly: true });
@@ -404,6 +428,7 @@ export async function openLab(options: {
       async call(caller: LabCaller) {
         const sessionId: string = crypto.randomUUID();
         const voiceCallId: string = crypto.randomUUID();
+        const dialedAt = Date.now();
         const context = await browser.newContext();
         const page: Page = await context.newPage();
         const pageErrors: string[] = [];
@@ -503,6 +528,7 @@ export async function openLab(options: {
         return {
           sessionId,
           providerSessionId,
+          dialedAt,
           startedAt,
           assistantName,
           control,

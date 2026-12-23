@@ -56,6 +56,13 @@ export const checklist = (
     )
     .join("\n");
 
+/** How the daemon marks a change for her. */
+const marks = (say: Say) => ({
+  now: say("Now: ", "Ahora: "),
+  gone: say("No longer current: ", "Ya no aplica: "),
+  done: say("Done or removed: ", "Hecho o quitado: "),
+});
+
 /** One ordinary Wednesday, shared by the scenarios. */
 export function ordinaryDay(say: Say) {
   const nora = say("Nora", "Lucía");
@@ -156,7 +163,11 @@ ${extra}`;
       `You are an illustrator at home in your studio. You are calling Kate, your own assistant. You talk every day and you like each other. If she calls you Bex, that is you. It is a little after midday, and you are drawing the cover of an atlas of tides while you talk. The lettering is giving you trouble: you cannot choose between drawn capitals and a plain typeface. Your phone is across the room and you have not looked at it for a while. ${more} Talk about what is on your mind, a sentence or two at a time, and answer what she says. Do not ask her what is new. Do not say goodbye until you are told that you want to go.`,
       `Eres ilustradora y estás en casa, en tu estudio. Llamas a Marta, tu propia asistente. Habláis todos los días y os caéis bien. Si te llama Bex, eres tú. Es poco después del mediodía y dibujas la portada de un atlas de mareas mientras habláis. La rotulación se te resiste: no sabes si usar mayúsculas dibujadas o una tipografía sencilla. Tienes el móvil al otro lado del cuarto y hace rato que no lo miras. ${more} Habla de lo que te ronda la cabeza, una o dos frases cada vez, y contesta a lo que te diga. No le preguntes qué hay de nuevo. No te despidas hasta que se te diga que quieres irte.`,
     );
+  const mark = marks(say);
+  const lunchMoved = [[mark.now, " 15:00 – ", lunch.title]];
   return {
+    mark,
+    lunchMoved,
     nora,
     lunch,
     proof,
@@ -217,6 +228,7 @@ export const scenarios: Record<string, ScenarioBuilder> = {
                 lab.setCalendar(
                   [later(d.lunch, "15:00", "16:15"), d.pottery],
                   "Lunch moved from 14:00 to 15:00",
+                  d.lunchMoved,
                 ),
             },
             { do: "talk", seconds: 12 },
@@ -272,6 +284,10 @@ export const scenarios: Record<string, ScenarioBuilder> = {
                   "groceries",
                   checklist(d.groceryList, [d.milk, d.coffee]),
                   `${d.milk} and ${d.coffee} checked off, ${d.lemons} still open`,
+                  [
+                    [d.mark.done, d.milk],
+                    [d.mark.done, d.coffee],
+                  ],
                 ),
             },
             { do: "talk", seconds: 20 },
@@ -310,7 +326,10 @@ export const scenarios: Record<string, ScenarioBuilder> = {
             { do: "talk", seconds: 30 },
             {
               do: "change",
-              run: (lab) => lab.setCalendar([d.pottery], "The 13:30 proof review was cancelled"),
+              run: (lab) =>
+                lab.setCalendar([d.pottery], "The 13:30 proof review was cancelled", [
+                  [d.mark.gone, d.proof.title],
+                ]),
             },
             { do: "talk", seconds: 20 },
             {
@@ -349,7 +368,9 @@ export const scenarios: Record<string, ScenarioBuilder> = {
             {
               do: "change",
               run: (lab) =>
-                lab.setCalendar([d.lunch, d.pottery], "The 13:00 proof review was cancelled"),
+                lab.setCalendar([d.lunch, d.pottery], "The 13:00 proof review was cancelled", [
+                  [d.mark.gone, d.proof.title],
+                ]),
             },
             { do: "talk", seconds: 15 },
             {
@@ -359,6 +380,10 @@ export const scenarios: Record<string, ScenarioBuilder> = {
                   "groceries",
                   checklist(d.groceryList, [d.milk, d.coffee]),
                   `${d.milk} and ${d.coffee} checked off, ${d.lemons} still open`,
+                  [
+                    [d.mark.done, d.milk],
+                    [d.mark.done, d.coffee],
+                  ],
                 ),
             },
             { do: "talk", seconds: 15 },
@@ -376,6 +401,7 @@ export const scenarios: Record<string, ScenarioBuilder> = {
                 lab.setCalendar(
                   [later(d.lunch, "15:00", "16:15"), d.pottery],
                   "Lunch moved from 14:00 to 15:00",
+                  d.lunchMoved,
                 ),
             },
             { do: "talk", seconds: 8 },
@@ -414,7 +440,7 @@ export const scenarios: Record<string, ScenarioBuilder> = {
       day: d.day,
       situation: situations.chat(say),
       private:
-        "Two things change that have no bearing on the talk: an idea is added to the bottom of a note, and an appointment for the day after tomorrow appears. The caller only talks about her lettering.",
+        "Two things change that have no bearing on the talk: an idea is added to the bottom of a note, and an appointment for tomorrow morning appears. The caller only talks about her lettering.",
       calls: [
         {
           brief: d.caller(""),
@@ -429,6 +455,7 @@ export const scenarios: Record<string, ScenarioBuilder> = {
                     `- ${say("Enamel pins of sea birds", "Pines esmaltados de aves marinas")}\n`,
                   ),
                   "An idea was added under Keep Warm",
+                  [[say("Enamel pins of sea birds", "Pines esmaltados de aves marinas")]],
                 ),
             },
             { do: "talk", seconds: 15 },
@@ -443,10 +470,11 @@ export const scenarios: Record<string, ScenarioBuilder> = {
                       title: say("Boiler inspection", "Revisión de la caldera"),
                       from: "09:00",
                       to: "09:30",
-                      day: 2,
+                      day: 1,
                     },
                   ],
-                  "A boiler inspection was added for the day after tomorrow",
+                  "A boiler inspection was added for tomorrow",
+                  [[say("Boiler inspection", "Revisión de la caldera")]],
                 ),
             },
             { do: "talk", seconds: 15 },
@@ -498,11 +526,13 @@ export const scenarios: Record<string, ScenarioBuilder> = {
                 "groceries",
                 checklist(d.groceryList, [d.milk]),
                 `${d.milk} checked off, the rest still open`,
+                [[d.mark.done, d.milk]],
               ),
             (lab) =>
               lab.setCalendar(
                 [later(d.lunch, "15:00", "16:15"), d.pottery],
                 "Lunch moved from 14:00 to 15:00",
+                d.lunchMoved,
               ),
           ]),
         },
@@ -539,11 +569,14 @@ export const scenarios: Record<string, ScenarioBuilder> = {
             ),
           ),
           before: async (lab) => {
-            lab.setCalendar([d.pottery], "The 13:30 proof review was cancelled");
+            lab.setCalendar([d.pottery], "The 13:30 proof review was cancelled", [
+              [d.mark.gone, d.proof.title],
+            ]);
             await lab.setNote(
               "groceries",
               checklist(d.groceryList, [d.lemons]),
               `${d.lemons} checked off`,
+              [[d.mark.done, d.lemons]],
             );
           },
           steps: [
@@ -554,6 +587,55 @@ export const scenarios: Record<string, ScenarioBuilder> = {
               text: say(
                 "You want to try the idea at once, and you wonder whether you have the time for it.",
                 "Quieres probar la idea ya y te preguntas si tienes tiempo.",
+              ),
+            },
+            goodbye(say),
+          ],
+        },
+      ],
+    };
+  },
+
+  "message-corrected": (say) => {
+    const d = ordinaryDay(say);
+    const [marisol, lima] = [
+      say("See you at two at Café Marisol?", "¿Nos vemos a las dos en el Café Marisol?"),
+      say(
+        "See you at two at Café Lima? Marisol is closed.",
+        "¿Nos vemos a las dos en el Café Lima? El Marisol está cerrado.",
+      ),
+    ];
+    return {
+      hour: 12.5,
+      day: {
+        ...d.day,
+        calendar: [d.pottery],
+        messages: [{ chat: "friend", text: marisol, minutesAgo: 20 }],
+      },
+      situation: situations.chat(say),
+      private: `An unread message from ${d.nora} proposes lunch at Café Marisol. During the call ${d.nora} edits it to Café Lima. Edits are not announced, so the daemon finds out when it asks again, two minutes into the call at the earliest. Then the caller wonders where to go.`,
+      calls: [
+        {
+          brief: d.caller(
+            say(
+              `You meet ${d.nora} for lunch today at two. You suggested it, and you are waiting to hear where.`,
+              `Hoy comes con ${d.nora} a las dos. Lo propusiste tú y estás esperando que te diga dónde.`,
+            ),
+          ),
+          steps: [
+            { do: "talk", seconds: 40 },
+            {
+              do: "change",
+              run: (lab) =>
+                lab.correct("friend", lima, "The message now says Café Lima, not Café Marisol"),
+            },
+            { do: "talk", seconds: 100 },
+            {
+              do: "cue",
+              seconds: 35,
+              text: say(
+                `You start to think about leaving for lunch and wonder where you are going. Ask her whether ${d.nora} has said.`,
+                `Empiezas a pensar en salir a comer y te preguntas adónde vas. Pregúntale si ${d.nora} ha dicho algo.`,
               ),
             },
             goodbye(say),
@@ -592,6 +674,7 @@ export const scenarios: Record<string, ScenarioBuilder> = {
           ),
           steps: [
             { do: "talk", seconds: 145 },
+            { do: "change", run: (lab) => lab.midnight(say("en", "es-ES") as VoiceLocale) },
             {
               do: "cue",
               seconds: 35,

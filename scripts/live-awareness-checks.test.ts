@@ -1,26 +1,37 @@
 import { describe, expect, test } from "bun:test";
 import {
   awarenessChecks,
+  deliveries,
   secretLeaks,
   unpromptedStarts,
   type AwarenessFacts,
-  type Told,
 } from "./live-awareness-checks.ts";
-import { calendarSnapshot, whatsappAnswer, zoneAt } from "./live-awareness-lab.ts";
+import { calendarSnapshot, whatsappAnswer, zoneAt, type LabChange } from "./live-awareness-lab.ts";
+import type { Appended } from "./live-awareness-tap.ts";
 
-const update = (at: number, over: Partial<Told> = {}): Told => ({
+const line = "- Now: 15:00: Lunch (was: 14:00: Lunch)";
+const update = (at: number, over: Partial<Appended> = {}): Appended => ({
   at,
+  providerSessionId: "live_1",
   kind: "thinking",
-  sent: true,
-  length: 120,
+  eventId: `e${at}`,
+  content: "Calendar.\n" + line,
   ...over,
 });
+const moved: LabChange = {
+  at: 10_000,
+  source: "deviceCalendar",
+  what: "Lunch moved",
+  reaches: [["Now: ", "15:00", "Lunch"]],
+};
 const facts = (over: Partial<AwarenessFacts> = {}): AwarenessFacts => ({
-  changes: [{ at: 10_000, source: "deviceCalendar", what: "Lunch moved" }],
-  told: [update(11_000, { source: "deviceCalendar" })],
+  changes: [moved],
+  appended: [update(11_000)],
+  acknowledged: new Set((over.appended ?? [update(11_000)]).map(({ eventId }) => eventId)),
   assistantSpeech: [{ startAt: 1_000, endAt: 4_000 }],
   callerSpeech: [{ startAt: 5_000, endAt: 8_000 }],
   quiet: [],
+  requested: 0,
   ledger: [],
   ...over,
 });
@@ -28,37 +39,32 @@ const status = (over: Partial<AwarenessFacts>, id: string) =>
   awarenessChecks(facts(over)).find((check) => check.id === id)?.status;
 
 describe("facts of an awareness call", () => {
-  test("a named source proves a delivery and an unnamed update leaves it open", () => {
+  test("a change is delivered by an acknowledged private append that states it afterwards", () => {
     expect(status({}, "delivered-1")).toBe("pass");
-    expect(status({ told: [update(11_000)] }, "delivered-1")).toBe("review");
-    expect(status({ told: [update(9_000)] }, "delivered-1")).toBe("fail");
-    expect(status({ told: [update(11_000, { sent: false })] }, "delivered-1")).toBe("fail");
+    expect(status({ appended: [update(9_000)] }, "delivered-1")).toBe("fail");
+    expect(status({ acknowledged: new Set() }, "delivered-1")).toBe("fail");
+    expect(
+      status({ appended: [update(11_000, { content: "Now: 14:30: Lunch" })] }, "delivered-1"),
+    ).toBe("fail");
   });
 
   // The first smoke call passed on an echo of the conversation that happened to follow the change.
-  test("other traffic is not a delivery", () => {
-    const echo = update(11_000, { kind: "instructions", content: "From the conversation: lunch" });
-    expect(status({ told: [echo] }, "delivered-1")).toBe("fail");
-    expect(status({ told: [echo] }, "no-speech-from-update")).toBe("unverified");
+  test("an echo of the conversation is not a delivery", () => {
+    const echo = update(11_000, { kind: "instructions" });
+    expect(status({ appended: [echo] }, "delivered-1")).toBe("fail");
+    expect(status({ appended: [echo] }, "no-speech-from-update")).toBe("unverified");
   });
 
-  test("a message must arrive in its own words", () => {
-    const changes = [{ at: 10_000, source: "whatsapp", what: "a message", text: "Moved to three" }];
-    const told = [
-      update(11_000),
-      update(12_000, { kind: "instructions", content: "Nora: Moved to three" }),
-    ];
-    expect(status({ changes, told }, "delivered-1")).toBe("pass");
-    expect(status({ changes, told: told.slice(0, 1) }, "delivered-1")).toBe("fail");
+  test("fragments spread over two lines do not state a fact", () => {
+    const content = "- Now: 15:00: Dentist\n- 14:00: Lunch";
+    expect(status({ appended: [update(11_000, { content })] }, "delivered-1")).toBe("fail");
   });
 
-  test("one update does not count for two changes", () => {
-    const changes = [
-      { at: 10_000, source: "now", what: "first" },
-      { at: 20_000, source: "now", what: "second" },
-    ];
-    expect(status({ changes, told: [update(21_000)] }, "delivered-1")).toBe("review");
-    expect(status({ changes, told: [update(21_000)] }, "delivered-2")).toBe("fail");
+  test("a change with two facts is delivered with the later one", () => {
+    const changes = [{ ...moved, reaches: [["milk"], ["coffee"]] }];
+    const appended = [update(11_000, { content: "milk" }), update(14_000, { content: "coffee" })];
+    expect(deliveries(facts({ changes, appended }))[0]!.reachedAt).toBe(14_000);
+    expect(status({ changes, appended: appended.slice(0, 1) }, "delivered-1")).toBe("fail");
   });
 
   test("speech that an update starts in a quiet stretch fails", () => {
@@ -73,8 +79,25 @@ describe("facts of an awareness call", () => {
     );
     // The same words with nothing delivered before them are hers to explain, not the update's.
     expect(
-      status({ quiet, assistantSpeech: speaks, callerSpeech: [], told: [] }, "silent-while-quiet"),
+      status(
+        { quiet, assistantSpeech: speaks, callerSpeech: [], appended: [] },
+        "silent-while-quiet",
+      ),
     ).toBe("review");
+  });
+
+  test("only an instruction to say the change is a spoken update", () => {
+    const answer = update(12_000, { kind: "commentary", content: "Answer her yourself." });
+    const announce = update(12_000, { kind: "commentary" });
+    expect(status({ appended: [update(11_000), answer] }, "no-spoken-update")).toBe("pass");
+    expect(status({ appended: [update(11_000), announce] }, "no-spoken-update")).toBe("fail");
+  });
+
+  // Marta did this in her first call, right after a murmur of the caller's.
+  test("her voice right after an update needs a listener even if the caller spoke last", () => {
+    const assistantSpeech = [{ startAt: 12_300, endAt: 15_000 }];
+    const callerSpeech = [{ startAt: 10_500, endAt: 10_900 }];
+    expect(status({ assistantSpeech, callerSpeech }, "no-speech-from-update")).toBe("review");
   });
 
   test("an answer to the caller is not unprompted", () => {

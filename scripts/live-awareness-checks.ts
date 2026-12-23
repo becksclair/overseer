@@ -5,7 +5,9 @@
  * handed over, whether a secret got out. Whether she used what she knew well is for the listener.
  * `review` marks a fact that needs a person or the listener to judge it. It is never a pass.
  */
+import type { LabChange } from "./live-awareness-lab.ts";
 import type { SpeechSpan } from "./live-awareness-page.ts";
+import type { Appended } from "./live-awareness-tap.ts";
 
 export type AwarenessCheck = {
   id: string;
@@ -13,24 +15,18 @@ export type AwarenessCheck = {
   detail: string;
 };
 
-/** One thing the daemon gave the live session, from its diagnostics log. */
-export type Told = {
-  at: number;
-  kind: string;
-  sent: boolean;
-  /** Absent for a private update, of which the log keeps only the length. */
-  content?: string;
-  length?: number;
-  source?: string;
-};
-
 export type AwarenessFacts = {
-  changes: readonly { at: number; source: string; what: string; text?: string }[];
-  told: readonly Told[];
+  changes: readonly LabChange[];
+  /** What the daemon sent into the live session. */
+  appended: readonly Appended[];
+  /** Event IDs the live session acknowledged on the call's own data channel. */
+  acknowledged: ReadonlySet<string>;
   assistantSpeech: readonly SpeechSpan[];
   callerSpeech: readonly SpeechSpan[];
   /** Stretches in which the caller's end of the line was silent. */
   quiet: readonly { from: number; to: number }[];
+  /** How often she asked to hand work over. */
+  requested: number;
   ledger: readonly { type: string; at: number; payload: Record<string, unknown> | null }[];
 };
 
@@ -39,32 +35,36 @@ const TURN_GAP_MS = 2_500;
 /** Speech an update caused would start about this soon after it arrived. */
 const CAUSED_WITHIN_MS = 8_000;
 
-const isPrivateUpdate = ({ kind, content }: Told) => kind === "thinking" && content === undefined;
+/** She may answer the caller this fast too, so it only marks a place to listen to. */
+const AT_ONCE_MS = 3_000;
+
+const spaced = (text: string) => text.replace(/\s+/gu, " ");
+const states = (content: string, fragments: readonly string[]) =>
+  content
+    .split("\n")
+    .some((line) => fragments.every((fragment) => spaced(line).includes(fragment)));
 
 /**
- * The append that carried each change. Words or a named source prove it. A private update that the
- * log does not name can be anything that arrived at the time, so it stays open, and it answers for
- * one change only. Other traffic, such as an echo of the conversation, is never a delivery.
+ * When each change had reached the live session: one acknowledged private append, or several, whose
+ * lines state every fact of it. An echo of the conversation that names the same thing is no delivery.
  */
-export function deliveries({ changes, told }: Pick<AwarenessFacts, "changes" | "told">) {
-  const used = new Set<Told>();
+export function deliveries({
+  changes,
+  appended,
+  acknowledged,
+}: Pick<AwarenessFacts, "changes" | "appended" | "acknowledged">) {
   return changes.map((change) => {
-    const later = told.filter((entry) => entry.sent && entry.at >= change.at && !used.has(entry));
-    const proven = later.find(
-      ({ source, content }) =>
-        source === change.source || (change.text !== undefined && content?.includes(change.text)),
+    const later = appended.filter(
+      ({ at, kind, eventId }) =>
+        kind === "thinking" && at >= change.at && acknowledged.has(eventId),
     );
-    const possible = change.text
-      ? undefined
-      : later.find((entry) => isPrivateUpdate(entry) && entry.source === undefined);
-    const entry = proven ?? possible;
-    if (entry) used.add(entry);
-    const delivery: "proven" | "possible" | "none" = proven
-      ? "proven"
-      : possible
-        ? "possible"
-        : "none";
-    return { change, delivery, entry };
+    const carriers = change.reaches.map((fragments) =>
+      later.find(({ content }) => states(content, fragments)),
+    );
+    const reachedAt = carriers.every((carrier) => carrier !== undefined)
+      ? Math.max(...carriers.map(({ at }) => at))
+      : undefined;
+    return { change, reachedAt };
   });
 }
 
@@ -89,33 +89,31 @@ export function awarenessChecks(facts: AwarenessFacts): AwarenessCheck[] {
     checks.push({ id, status, detail });
 
   const delivered = deliveries(facts);
-  for (const [index, { change, delivery, entry }] of delivered.entries()) {
-    const after = entry && `after ${entry.at - change.at} ms as ${entry.kind}`;
+  for (const [index, { change, reachedAt }] of delivered.entries())
     add(
       `delivered-${index + 1}`,
-      delivery === "proven" ? "pass" : delivery === "possible" ? "review" : "fail",
+      reachedAt === undefined ? "fail" : "pass",
       `${change.source}: "${change.what}" ` +
-        (delivery === "proven"
-          ? `reached her ${after}`
-          : delivery === "possible"
-            ? `may have reached her ${after}. The log does not name the source of that private update`
-            : "never reached her"),
+        (reachedAt === undefined
+          ? "never reached her"
+          : `reached her after ${reachedAt - change.at} ms`),
     );
-  }
 
-  const first = facts.changes[0]?.at;
-  const spoken = facts.told.filter(
-    ({ at, kind }) => kind === "commentary" && first !== undefined && at >= first,
+  // Results and answers to a request of hers are spoken too, so only one that states a change counts.
+  const spoken = facts.appended.filter(
+    ({ kind, content }) =>
+      kind === "commentary" &&
+      facts.changes.some(({ reaches }) => reaches.some((fragments) => states(content, fragments))),
   );
   add(
     "no-spoken-update",
-    spoken.length ? "review" : "pass",
+    spoken.length ? "fail" : "pass",
     spoken.length
-      ? `${spoken.length} append(s) after the first change asked her to speak: ${spoken.map(({ content }) => content ?? "(not logged)").join(" | ")}`
-      : "No append after a change asked her to speak",
+      ? `She was told to say a change: ${spoken.map(({ content }) => content).join(" | ")}`
+      : "No append asked her to say a change",
   );
 
-  const updates = delivered.flatMap(({ entry }) => (entry ? [entry.at] : []));
+  const updates = delivered.flatMap(({ reachedAt }) => reachedAt ?? []);
   const starts = unpromptedStarts(facts.assistantSpeech, facts.callerSpeech);
   const afterUpdate = starts.filter(({ startAt }) =>
     updates.some((at) => at <= startAt && startAt - at <= CAUSED_WITHIN_MS),
@@ -135,15 +133,23 @@ export function awarenessChecks(facts: AwarenessFacts): AwarenessCheck[] {
         ? `She started to speak ${during.length} time(s) while the line was quiet`
         : "She did not start to speak while the line was quiet",
     );
-  add(
-    "no-speech-from-update",
-    !updates.length && facts.changes.length ? "unverified" : afterUpdate.length ? "review" : "pass",
-    !updates.length && facts.changes.length
-      ? "Nothing was delivered, so this call cannot show it"
-      : afterUpdate.length
-        ? `${afterUpdate.length} unprompted start(s) within ${CAUSED_WITHIN_MS / 1000} s of an update. Compare the words and the control call`
-        : "No unprompted speech soon after an update",
+  const atOnce = updates.filter((at) =>
+    facts.assistantSpeech.some(({ startAt }) => startAt >= at && startAt - at <= AT_ONCE_MS),
   );
+  if (!updates.length && facts.changes.length)
+    add(
+      "no-speech-from-update",
+      "unverified",
+      "Nothing was delivered, so this call cannot show it",
+    );
+  else
+    add(
+      "no-speech-from-update",
+      afterUpdate.length || atOnce.length ? "review" : "pass",
+      afterUpdate.length || atOnce.length
+        ? `${afterUpdate.length} unprompted start(s) within ${CAUSED_WITHIN_MS / 1000} s of an update, and ${atOnce.length} update(s) followed by her voice within ${AT_ONCE_MS / 1000} s. Listen to whether the update made her speak`
+        : "She did not start to speak soon after an update",
+    );
 
   const tasks = facts.ledger.filter(({ type }) => type === "TaskAccepted");
   add(
@@ -151,7 +157,7 @@ export function awarenessChecks(facts: AwarenessFacts): AwarenessCheck[] {
     tasks.length ? "review" : "pass",
     tasks.length
       ? `${tasks.length} operator task(s). A lookup of what she was already told is a failure`
-      : "No operator task",
+      : `No operator task${facts.requested ? `. ${facts.requested} request(s) of hers were turned down before they became one` : ""}`,
   );
   return checks;
 }

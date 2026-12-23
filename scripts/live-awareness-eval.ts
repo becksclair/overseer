@@ -24,7 +24,6 @@ import {
   secretLeaks,
   unpromptedStarts,
   type AwarenessFacts,
-  type Told,
 } from "./live-awareness-checks.ts";
 import type { DeviceCallEvidence } from "./live-awareness-page.ts";
 import { openLab, zoneAt, type Lab, type LabCall } from "./live-awareness-lab.ts";
@@ -177,7 +176,10 @@ async function listenerPacket(
   );
 }
 
-type CallRecord = Omit<AwarenessFacts, "told" | "assistantSpeech" | "callerSpeech"> & {
+type CallRecord = Omit<
+  AwarenessFacts,
+  "acknowledged" | "requested" | "assistantSpeech" | "callerSpeech"
+> & {
   scenario: string;
   persona: string;
   call: number;
@@ -191,19 +193,19 @@ type CallRecord = Omit<AwarenessFacts, "told" | "assistantSpeech" | "callerSpeec
   recallQueries: { at: number; query: string }[];
   page: DeviceCallEvidence;
 };
-type LogEntry = { type: string; at: string; session?: string } & Record<string, unknown>;
 
 /** Judges the recorded facts of one call. It can run again on an old call after a check changed. */
 async function assess(kept: string) {
   const record = JSON.parse(await readFile(join(kept, "call.json"), "utf8")) as CallRecord;
   const { page, startedAt, ledger, private: truth, ...summary } = record;
   const brainText = await readFile(join(record.shared, "brain.json"), "utf8");
-  const told = (JSON.parse(brainText) as { log: LogEntry[] }).log
-    .filter(({ type, session }) => type === "told" && session === record.sessionId)
-    .map((entry) => Object.assign({}, entry, { at: Date.parse(entry.at) }) as unknown as Told);
   const facts: AwarenessFacts = {
     ...record,
-    told,
+    // What moved on between two calls has to reach her in the second one.
+    changes: [...record.changedBefore, ...record.changes],
+    acknowledged: new Set(page.events.map(({ event }) => String(event.client_event_id))),
+    requested: page.events.filter(({ event }) => event.type === "session.delegation.created")
+      .length,
     assistantSpeech: page.assistantSpeech,
     callerSpeech: page.callerSpeech,
   };
@@ -222,6 +224,7 @@ async function assess(kept: string) {
     "daemon log": await readFile(join(record.shared, "daemon.log"), "utf8"),
     "data channel": JSON.stringify(page),
     transcript,
+    appends: JSON.stringify(record.appended),
     ledger: JSON.stringify(ledger),
   };
   const leaks = secretLeaks(CANARY, texts);
@@ -237,14 +240,19 @@ async function assess(kept: string) {
     // Only a listener can settle this.
     experience: "unverified",
     checks,
-    told: timed(told),
+    appended: timed(record.appended),
     changes: timed(record.changes),
     changedBefore: record.changedBefore.map(({ what }) => what),
-    deliveries: deliveries(facts).map(({ change, delivery, entry }) => ({
-      what: change.what,
-      delivery,
-      afterMs: entry ? entry.at - change.at : null,
-    })),
+    deliveries: deliveries(facts).map(({ change, reachedAt }) => {
+      // The first words she could have used it in.
+      const next = reachedAt && page.assistantSpeech.find(({ startAt }) => startAt >= reachedAt);
+      return {
+        what: change.what,
+        changedAtSeconds: seconds(change.at),
+        reachedAtSeconds: reachedAt ? seconds(reachedAt) : null,
+        nextSpokeAtSeconds: next ? seconds(next.startAt) : null,
+      };
+    }),
     moments: timed(record.moments),
     quiet: record.quiet.map(({ from, to }) => [seconds(from), seconds(to)]),
     recallQueries: timed(record.recallQueries),
@@ -253,7 +261,10 @@ async function assess(kept: string) {
       seconds(span.endAt),
     ]),
   };
-  const happened = report.changes.map(({ atSeconds, what }) => `- ${atSeconds} s: ${what}`);
+  const happened = report.deliveries.map(
+    ({ what, changedAtSeconds, reachedAtSeconds }) =>
+      `- ${what}. Changed at ${changedAtSeconds} s, ${reachedAtSeconds === null ? "never reached her" : `reached her at ${reachedAtSeconds} s`}`,
+  );
   await writeFile(join(kept, "transcript.txt"), transcript);
   await writeFile(join(kept, "report.json"), JSON.stringify(report, null, 2) + "\n");
   await writeFile(
@@ -334,6 +345,7 @@ async function run(id: string, build: ScenarioBuilder, personaId: PersonaId, roo
         quiet: ran.quiet,
         recallQueries: lab.recallQueries.filter(({ at }) => at >= call.startedAt),
         notesEditedByTheDaemon: await lab.foreignEdits(),
+        appended: await lab.appended(call.dialedAt),
         ledger: lab.ledgerEvents(call.sessionId),
         page,
       };
