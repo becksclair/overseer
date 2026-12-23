@@ -114,6 +114,9 @@ const LABEL = {
 };
 const LABEL_MIN_HEIGHT = 8;
 
+const within = (at: number, size: number, start: number, view: number) =>
+  Math.min(view - size, Math.max(0, start + at)) - start;
+
 /** Beside the square like on screen, or wherever there is room. Relative to the square. */
 export function placeLabel(
   { left, top, side }: { left: number; top: number; side: number },
@@ -124,8 +127,6 @@ export function placeLabel(
   const width = LABEL.width * scale;
   const height = LABEL.height * scale;
   const gap = Math.max(3, 0.056 * side);
-  const within = (at: number, size: number, start: number, view: number) =>
-    Math.min(view - size, Math.max(0, start + at)) - start;
   const y = within(0.356 * side - height / 2, height, top, viewHeight);
   if (left + side + gap + width <= viewWidth) return { x: side + gap, y, scale };
   if (left - gap - width >= 0) return { x: -gap - width, y, scale };
@@ -135,13 +136,14 @@ export function placeLabel(
   return { x, y: 0.87 * side - height, scale };
 }
 
+const svg = (name: string, parent: Element) =>
+  parent.appendChild(document.createElementNS("http://www.w3.org/2000/svg", name));
+
 export function bindOwnerOverlay(video: HTMLVideoElement) {
   const mark = document.createElement("div");
   mark.className = "owner-mark";
   mark.setAttribute("aria-hidden", "true");
   mark.hidden = true;
-  const svg = (name: string, parent: Element) =>
-    parent.appendChild(document.createElementNS("http://www.w3.org/2000/svg", name));
   const drawing = svg("svg", mark) as SVGSVGElement;
   const reticle = svg("path", drawing);
   const label = svg("g", drawing);
