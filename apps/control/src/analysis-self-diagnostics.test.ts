@@ -462,6 +462,12 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
       listSubagents() {
         return [];
       },
+      workerResults() {
+        return undefined;
+      },
+      nextResults() {
+        return undefined;
+      },
       inspectSubagent() {
         return undefined;
       },
