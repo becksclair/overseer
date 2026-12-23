@@ -879,6 +879,9 @@ function calendarItems(
   if (hasMore && last && !(Date.parse(last.start) > windowEndMs))
     items.set("more", {
       key: "more",
+      // It comes and goes with the page, which is not news.
+      sinceMs: Infinity,
+      untilMs: 0,
       text:
         locale === "es-ES"
           ? "Hay más citas después de estas. Delega para verlas."
@@ -1532,7 +1535,12 @@ export class LiveContextBriefingBuilder {
     if (revision)
       this.#localNotes.set(
         kind,
-        latest(cached, { sessionId, revision, value: items, fetchedAt: nowMs }),
+        latest(this.#localNotes.get(kind), {
+          sessionId,
+          revision,
+          value: items,
+          fetchedAt: nowMs,
+        }),
       );
     return found(items);
   }

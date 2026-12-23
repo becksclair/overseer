@@ -76,7 +76,7 @@ async function startDay(
     chats: [] as Chat[],
     whatsappEnabled: true,
     /** Holds an answer back until it settles. */
-    hold: {} as { google?: Promise<void>; whatsapp?: Promise<void> },
+    hold: {} as { google?: Promise<void>; whatsapp?: Promise<void>; chat?: Promise<void> },
     memories: [] as string[],
     card: options.card ?? [],
     reads: { google: 0, whatsapp: 0, card: 0, recall: 0, refused: 0 },
@@ -89,11 +89,12 @@ async function startDay(
   const gateway = new OpenAiLiveGateway({
     apiKey: "fixture",
     // Her turn ends soon after her words, so that the next ones start another.
-    timing: { userTurnGapMs: 20 },
+    timing: { userTurnGapMs: 20, idleNudgeQuietMs: 60 },
     onFunctionCall() {},
     onError() {},
     onContextCompacted: (event) => runtime.handleOpenAiContextCompacted(event),
     onSceneSpeechStarted: (edge) => runtime.sceneSpeechStarted(edge),
+    onMemoryRecall: (turn) => runtime.handleOpenAiMemoryRecall(turn),
     fetch: async (url, init) => {
       if (!String(url).includes("/live/")) return new Response(null, { status: 503 });
       const body = init?.body;
@@ -194,7 +195,7 @@ async function startDay(
         kind: "text",
         from_me: false,
       }));
-      if (!("chat_id" in args)) await world.hold.whatsapp;
+      await ("chat_id" in args ? world.hold.chat : world.hold.whatsapp);
       const chat = { id: "nora", kind: "direct", name: "Nora" };
       if (tool === "search_messages") return { chats: [chat], messages };
       return { chats: args.actionable || !messages.length ? [] : [{ ...chat, messages }] };
@@ -359,11 +360,12 @@ async function startDay(
           context_window: { usage_ratio },
         });
     },
-    async message(id: string, text: string) {
+    async message(id: string, text: string, delivery?: "nudge") {
       world.chats.push({ id, text, at: new Date().toISOString() });
       await runtime.whatsappActivity(
         { chat_id: "nora", chat_kind: "direct", kinds: ["message"] },
         new Date().toISOString(),
+        delivery,
       );
     },
     /** Everything the voice model was given so far on this leg. */
@@ -728,14 +730,40 @@ describe.each(["direct", "instant"] as const)("who hears about it (%s)", (connec
     day.world.hold.google = answer.promise;
     day.world.google = [];
     await day.speak();
+    await day.message("m1", "Bring the blue scarf", "nudge");
+    const { recall } = day.world.reads;
     day.handOver("operator");
     day.handOver("android");
     answer.resolve();
     await settled();
-    await day.message("m1", "Running late");
+    day.world.memories = ["Lives in Vigo"];
+    await day.message("m2", "Running late");
     day.compact();
     await day.speak();
-    expect(words(day.take())).not.toMatch(/Lunch|Running late|Desk lamp/u);
+    await settled();
+    const heard = day.take().filter(({ content }) => !content?.includes("blue scarf"));
+    expect(words(heard)).not.toMatch(/Lunch|Running late|Desk lamp|Vigo/u);
+    expect(day.world.reads.recall).toBe(recall);
+  });
+
+  test("a message waiting for a quiet moment is only read out to whoever it was for", async () => {
+    const day = await startDay({ connect, calendarShared: false });
+    await day.call();
+    await settled();
+    const aloud = () =>
+      words(day.take().filter(({ type }) => type === "session.commentary.append"));
+    await day.message("m1", "Running late", "nudge");
+    expect(aloud()).toBe("");
+    setSystemTime(morning + 1_000);
+    await Bun.sleep(150);
+    expect(aloud()).toContain("Running late");
+
+    await day.message("m2", "Bring the blue scarf", "nudge");
+    day.handOver("operator");
+    day.handOver("android");
+    setSystemTime(morning + 2_000);
+    await Bun.sleep(150);
+    expect(aloud()).toBe("");
   });
 });
 
@@ -807,6 +835,66 @@ test("a message that comes in during an unfinished read is kept, and a deleted o
   await day.connectCall("recovery");
   await settled();
   expect(words(day.take())).not.toMatch(/Running late|scarf/u);
+});
+
+test("a message that was deleted while it was being looked up stays deleted", async () => {
+  const day = await startDay({ calendarShared: false });
+  await day.call();
+  await settled();
+  day.take();
+  setSystemTime(morning + 10 * 60_000);
+  const chat = Promise.withResolvers<void>();
+  day.world.hold.chat = chat.promise;
+  const message = day.message("m1", "Running late");
+  await Bun.sleep(5);
+  day.world.chats = [];
+  setSystemTime(morning + 10 * 60_000 + 1_000);
+  await day.speak();
+  chat.resolve();
+  await message;
+  expect(words(day.take())).not.toContain("Running late");
+});
+
+test("a new message brings back none that were withdrawn or are out of date", async () => {
+  const day = await startDay({ calendarShared: false });
+  await day.call();
+  await settled();
+  await day.message("m1", "Bring the blue scarf");
+  day.world.whatsappEnabled = false;
+  await day.speak();
+  expect(words(day.take())).toContain("No longer available");
+  day.world.whatsappEnabled = true;
+  setSystemTime(morning + 1_000);
+  await day.message("m2", "Running late");
+  const update = words(day.take());
+  expect(update).toContain("Running late");
+  expect(update).not.toContain("blue scarf");
+
+  // The first look after the compaction fails, and a message comes in.
+  const inbox = Promise.withResolvers<void>();
+  day.world.hold.whatsapp = inbox.promise;
+  setSystemTime(morning + 10 * 60_000);
+  day.compact();
+  await day.message("m3", "Parking now");
+  const later = words(day.take());
+  expect(later).toContain("Parking now");
+  expect(later).not.toContain("Running late");
+});
+
+test("messages are looked up again when Analysis cut the first look short", async () => {
+  const day = await startDay({ calendarShared: false });
+  day.world.chats = [{ id: "a", text: "Bring the blue scarf", at: new Date().toISOString() }];
+  const inbox = Promise.withResolvers<void>();
+  day.world.hold.whatsapp = inbox.promise;
+  await day.call();
+  await day.connectCall("enter");
+  await day.connectCall("exit");
+  await settled();
+  expect(day.given()).not.toContain("blue scarf");
+  day.world.hold = {};
+  setSystemTime(morning + 10 * 60_000);
+  await day.speak();
+  expect(day.given()).toContain("blue scarf");
 });
 
 test("a list taken off Home while she is in Analysis is gone when she is back", async () => {

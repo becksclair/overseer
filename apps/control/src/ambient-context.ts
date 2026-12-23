@@ -69,6 +69,8 @@ export type AmbientItem = {
   untilMs?: number;
   /** Where it comes in the order of its source, for a read that stops partway. */
   order?: string;
+  /** The same as for the state, when this item was last seen in another read. */
+  freshUntilMs?: number;
   /** Waits on the owner, so it leads the briefing. */
   waiting?: boolean;
 };
@@ -198,12 +200,21 @@ type Slot = {
   /** When a read last confirmed what the model holds, and what was shared then. */
   confirmedAtMs?: number;
   scope?: string;
-  /** Read since the last hold. */
+  /** What the instructions of the session that is starting were composed from. */
+  composed?: AmbientState;
+  /** Read since the last hold or compaction. */
   confirmed: boolean;
   /** What the previous call ended with, until this one has been told what changed since. */
   earlier?: AmbientMemory;
   /** `news` holds the versions of what it reports gone, or changed between the two calls. */
-  pending?: { contents: Contents; news: ReadonlySet<string> };
+  pending?: {
+    brief: string;
+    contents: Contents;
+    news: ReadonlySet<string>;
+    settle: () => void;
+    /** Part of it is out. */
+    partly?: boolean;
+  };
   /** Part of an abandoned message is out, so the next one has to state everything. */
   partial: boolean;
   /** The session instructions carry a copy, which outlives compaction. */
@@ -272,6 +283,7 @@ const wording = {
     changed: "Changed since you were last told. The rest still holds.",
     since: "Changed since Bex's last call:",
     replaces: "This replaces everything earlier from this source.",
+    shared: "Everything it lists is already stated by another source.",
     withdrawn: "No longer available. Disregard everything earlier from this source.",
     empty: "Nothing is left. Everything earlier from this source is done or gone.",
     overflow: "Too much to include here. Nothing earlier from this source still holds.",
@@ -287,6 +299,7 @@ const wording = {
     changed: "Ha cambiado desde la última vez. Lo demás sigue igual.",
     since: "Cambios desde la última llamada con Bex:",
     replaces: "Sustituye a todo lo anterior de esta fuente.",
+    shared: "Todo lo que incluye ya lo ha dado otra fuente.",
     withdrawn: "Ya no está disponible. Descarta todo lo anterior de esta fuente.",
     empty: "No queda nada. Todo lo anterior de esta fuente está hecho o ya no está.",
     overflow: "Hay demasiado para incluirlo aquí. Lo anterior de esta fuente ya no vale.",
@@ -371,17 +384,20 @@ export class AmbientSlots implements AmbientContext {
       state.outcome === "fresh" && slot.state && same(byKey(slot.state.items), byKey(state.items));
     metrics.outcome = matches ? "unchanged" : state.outcome;
     const items = [...state.items];
-    if (state.reaches !== undefined) {
+    const { state: earlier } = slot;
+    if (earlier && state.reaches !== undefined) {
       const current = byKey(items);
       const now = this.#clock();
-      for (const item of slot.state?.items ?? [])
+      for (const item of earlier.items)
         if (unread(state, item) && !current.has(item.key) && now < (item.untilMs ?? Infinity))
-          items.push(item);
+          items.push({ ...item, freshUntilMs: item.freshUntilMs ?? earlier.freshUntilMs });
     }
     metrics.itemsAvailable = items.length;
     slot.state = { ...state, items };
     slot.confirmed = true;
     this.#flush(slot);
+    // What waits to be said may rest on what this source has just said.
+    for (const other of this.#slots.values()) if (other.pending) this.#flush(other);
     // One refused grant can stand behind several sources.
     if (state.outcome === "cleared") this.prune();
   }
@@ -391,6 +407,12 @@ export class AmbientSlots implements AmbientContext {
     if (!slot) return;
     const trust = slot.state?.trust ?? "untrusted";
     this.update({ source, outcome: "cleared", items: [], trust, observedAtMs: this.#clock() });
+  }
+
+  /** Its permission or opt-in ended, and nothing has been read since. */
+  isWithdrawn(source: AmbientSource) {
+    const outcome = this.#slots.get(source)?.state?.outcome;
+    return outcome !== undefined && withdrawn.has(outcome);
   }
 
   prune() {
@@ -416,12 +438,14 @@ export class AmbientSlots implements AmbientContext {
     for (const source of included.keys()) this.#slot(source);
     for (const slot of this.#slots.values()) {
       const items = included.get(slot.source) ?? [];
+      const { composed = slot.state } = slot;
+      slot.composed = undefined;
       this.#abandon(slot);
       slot.partial = false;
       slot.lost = false;
       slot.delivered = byKey(items);
-      slot.confirmedAtMs = items.length ? slot.state?.observedAtMs : undefined;
-      slot.scope = slot.state?.scope;
+      slot.confirmedAtMs = items.length ? composed?.observedAtMs : undefined;
+      slot.scope = composed?.scope;
       slot.instructed = items.length > 0;
       if (items.length)
         this.#record(
@@ -432,9 +456,7 @@ export class AmbientSlots implements AmbientContext {
       slot.metrics.itemsDelivered = items.length;
     }
     if (speaking) this.firstSpeech();
-    for (const slot of this.#slots.values())
-      if (this.#usable(slot)) this.#flush(slot);
-      else if (slot.state) slot.metrics.outcome = "stale";
+    for (const slot of this.#slots.values()) this.#flush(slot);
   }
 
   hold() {
@@ -451,24 +473,22 @@ export class AmbientSlots implements AmbientContext {
       this.#abandon(slot);
       slot.delivered = new Map();
       slot.confirmedAtMs = undefined;
+      slot.confirmed = false;
       slot.partial = false;
       slot.lost = slot.sentTexts.size > 0;
       slot.metrics.itemsDelivered = 0;
     }
     this.#gone.clear();
-    for (const slot of this.#slots.values()) {
-      if (!slot.state) continue;
-      if (this.#fresh(slot.state)) this.#flush(slot);
-      else slot.metrics.outcome = "stale";
-    }
+    for (const slot of this.#slots.values()) this.#flush(slot);
   }
 
   /** The latest usable contents of each source, for a session that starts from its instructions. */
   states() {
     return [...this.#slots.values()].flatMap((slot) => {
       const { state } = slot;
-      if (!state?.items.length || state.isCurrent?.() === false) return [];
-      return this.#usable(slot) ? [state] : [];
+      slot.composed = state;
+      const items = state?.items.filter((item) => this.#usable(slot, item));
+      return items?.length && state?.isCurrent?.() !== false ? [{ ...state!, items }] : [];
     });
   }
 
@@ -528,7 +548,7 @@ export class AmbientSlots implements AmbientContext {
           itemsUnsent: missing(current, delivered),
           itemsOutdated: missing(delivered, current),
         }),
-        ...(slot.partial && { partlySent: true }),
+        ...((slot.partial || slot.pending?.partly) && { partlySent: true }),
         ...(firstSpeechMs !== undefined && { sentBeforeFirstSpeech: slot.sentBeforeFirstSpeech }),
       };
     }
@@ -586,16 +606,15 @@ export class AmbientSlots implements AmbientContext {
     return slot;
   }
 
-  #fresh({ freshUntilMs }: AmbientState) {
-    return freshUntilMs === undefined || this.#clock() < freshUntilMs;
-  }
-
-  #usable({ state, confirmed }: Slot) {
-    return state !== undefined && (confirmed || this.#fresh(state));
+  /** Whether it can be told as current: read since the last hold or compaction, or still fresh. */
+  #usable({ state, confirmed }: Slot, item?: AmbientItem) {
+    if (confirmed && item?.freshUntilMs === undefined) return true;
+    return this.#clock() < (item?.freshUntilMs ?? state?.freshUntilMs ?? Infinity);
   }
 
   #abandon(slot: Slot) {
     if (!slot.pending) return;
+    if (slot.pending.partly) slot.partial = true;
     slot.pending = undefined;
     slot.metrics.superseded++;
   }
@@ -608,64 +627,39 @@ export class AmbientSlots implements AmbientContext {
       }
   }
 
+  /** Sends what differs from what the model holds. What waits is replaced once it would read differently. */
   #flush(slot: Slot) {
-    const { state } = slot;
-    if (!state || this.#held) return;
-    const overflow = state.outcome === "overflow";
-    const contents = byKey(
-      overflow
-        ? [{ key: "overflow", text: wording[this.options.locale].overflow }]
-        : withdrawn.has(state.outcome)
-          ? []
-          : state.items,
-    );
-    if (slot.pending && same(slot.pending.contents, contents)) return;
-    const abandoned = slot.pending !== undefined;
-    this.#abandon(slot);
-    const { observedAtMs, scope } = state;
-    const since = this.#sinceLastCall(slot, state, contents);
-    const hidden = scope !== slot.scope && missing(slot.delivered, contents) > 0;
-    const restate = slot.partial || hidden || (slot.lost && (slot.instructed || !contents.size));
-    if (!restate && !since.lines.length && same(slot.delivered, contents)) {
-      slot.confirmedAtMs = observedAtMs;
-      slot.scope = scope;
-      slot.earlier = undefined;
-      if (abandoned) this.#resume();
+    if (!slot.state || this.#held) return;
+    let next = this.#next(slot);
+    if (!next) {
+      if (!slot.pending) slot.metrics.outcome = "stale";
       return;
     }
-    slot.waiting =
-      !hidden &&
-      !withdrawn.has(state.outcome) &&
-      this.#queuedElsewhere(slot, contents, since.versions);
+    if (slot.pending) {
+      if (next.brief === slot.pending.brief) {
+        Object.assign(slot.pending, next);
+        return;
+      }
+      this.#abandon(slot);
+      // If part of it is out, everything has to be stated again.
+      next = this.#next(slot)!;
+    }
+    slot.waiting = next.canWait && this.#queuedElsewhere(slot, next.contents, next.news);
     if (slot.waiting) return;
 
-    const message = this.#render(slot, state, contents, { restate, hidden, since });
-    const settle = () => {
-      slot.partial = false;
-      slot.lost = false;
-      slot.earlier = undefined;
-      slot.delivered = contents;
-      slot.confirmedAtMs = observedAtMs;
-      slot.scope = scope;
-      for (const value of since.versions) this.#since.add(value);
-      slot.metrics.itemsDelivered = overflow ? 0 : contents.size;
-      slot.metrics.itemsShared += message.shared;
-      for (const value of message.gone) this.#gone.add(value);
-      for (const value of versions(contents)) this.#gone.delete(value);
-    };
-    if (!message.brief) {
+    const { brief, texts, settle } = next;
+    if (brief === undefined) {
       settle();
       this.options.onDelivered?.();
       this.#resume();
       return;
     }
-    const { brief, texts } = message;
-    const pending = { contents, news: new Set([...since.versions, ...message.gone]) };
+    const pending: NonNullable<Slot["pending"]> = { ...next, brief };
     slot.pending = pending;
     this.options.send({
       source: slot.source,
       brief,
-      trust: state.trust,
+      trust: slot.state.trust,
       texts,
       restores: slot.lost,
       isCurrent: () =>
@@ -674,18 +668,64 @@ export class AmbientSlots implements AmbientContext {
         slot.pending === pending &&
         slot.state?.isCurrent?.() !== false,
       onPartial: () => {
-        if (slot.pending === pending) slot.partial = true;
+        pending.partly = true;
       },
       onSent: () => {
         if (slot.pending !== pending) return;
         const path = slot.lost ? "compaction" : slot.metrics.deliveries ? "update" : "late";
         slot.pending = undefined;
-        settle();
+        pending.settle();
         this.#record(slot, texts, path, Buffer.byteLength(brief));
         this.options.onDelivered?.();
         this.#resume();
       },
     });
+  }
+
+  /** What the model is told next about a source. Nothing if what is held about it is outdated. */
+  #next(slot: Slot) {
+    const state = slot.state!;
+    const { observedAtMs, scope } = state;
+    const items = state.items.filter(
+      (item) => slot.delivered.has(item.key) || this.#usable(slot, item),
+    );
+    if (state.items.length ? !items.length : !this.#usable(slot)) return;
+
+    const overflow = state.outcome === "overflow";
+    const contents = byKey(
+      overflow
+        ? [{ key: "overflow", text: wording[this.options.locale].overflow }]
+        : withdrawn.has(state.outcome)
+          ? []
+          : items,
+    );
+    const since = this.#sinceLastCall(slot, state, contents);
+    const hidden = scope !== slot.scope && missing(slot.delivered, contents) > 0;
+    const restate = slot.partial || hidden || (slot.lost && (slot.instructed || !contents.size));
+    const message =
+      restate || since.lines.length || !same(slot.delivered, contents)
+        ? this.#render(slot, state, contents, { restate, hidden, since })
+        : { brief: undefined, texts: [], gone: [], shared: 0 };
+    return {
+      brief: message.brief,
+      texts: message.texts,
+      contents,
+      news: new Set([...since.versions, ...message.gone]),
+      canWait: !hidden && !withdrawn.has(state.outcome),
+      settle: () => {
+        slot.partial = false;
+        slot.lost = false;
+        slot.earlier = undefined;
+        slot.delivered = contents;
+        slot.confirmedAtMs = observedAtMs;
+        slot.scope = scope;
+        for (const value of since.versions) this.#since.add(value);
+        slot.metrics.itemsDelivered = overflow ? 0 : contents.size;
+        slot.metrics.itemsShared += message.shared;
+        for (const value of message.gone) this.#gone.add(value);
+        for (const value of versions(contents)) this.#gone.delete(value);
+      },
+    };
   }
 
   #record(
@@ -843,8 +883,11 @@ export class AmbientSlots implements AmbientContext {
     if (how.restate) {
       const items = [...contents.values()];
       const untold = items.filter((item) => !elsewhere.has(version(item)));
-      const texts = (untold.length ? untold : items).map(({ text }) => text);
-      const lead = `${title}. ${contents.size ? words.replaces : words.empty}`;
+      const texts = untold.map(({ text }) => text);
+      const lead = [
+        `${title}. ${contents.size ? words.replaces : words.empty}`,
+        ...(items.length && !untold.length ? [words.shared] : []),
+      ].join(" ");
       return {
         ...whole([lead, ...texts.map((text) => "- " + text), ...sinceLines].join("\n"), texts),
         gone: contents.size ? [] : [...versions(delivered)].filter((value) => !vouched.has(value)),

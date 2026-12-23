@@ -831,6 +831,7 @@ export type OperatorRuntimeOptions = Omit<
       providerSessionId?: string;
       content: string;
       key?: string;
+      isCurrent?: () => boolean;
     }): boolean;
     isAnalysisMode?(voiceSessionId: string): boolean;
     hasPendingAnalysisSwap?(voiceSessionId: string): boolean;
@@ -5340,15 +5341,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         let queuedOnCall = false;
         for (const [voiceSessionId, conn] of openAiConnections) {
           if (conn.state !== "ready" || sessionTrustTier(voiceSessionId) !== "owner") continue;
-          if (
-            options.openAiRealtime?.enqueueIdleNudge?.({
-              voiceSessionId,
-              providerSessionId: conn.providerSessionId,
-              content,
-              key,
-            })
-          )
-            queuedOnCall = true;
+          if (nudgeOwner(voiceSessionId, conn, { content, key })) queuedOnCall = true;
         }
         return queuedOnCall;
       },
@@ -8519,9 +8512,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             outcome.price &&
             outcome.informationOnly
           ) {
-            options.openAiRealtime?.enqueueIdleNudge?.({
-              voiceSessionId: id,
-              providerSessionId: conn.providerSessionId,
+            nudgeOwner(id, conn, {
               key: "phone-errand:" + errandId,
               content: outcome.venueName + " — " + outcome.notes,
             });
@@ -9440,6 +9431,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     completedCallIds: Set<string>;
     /** Latest distinct caller context request waiting while another context check runs. */
     pendingContext?: PendingQuietContext;
+    /** The provider session a WhatsApp read is running for. */
+    asking?: string;
     /** What waits in WhatsApp. It outlives media recovery. */
     unread?: {
       /** When the last read that finished began. Nothing older adds to it. */
@@ -9474,10 +9467,24 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     callId?: string;
   };
 
+  /** It waits for a quiet moment. By then the session can have changed hands. */
+  function nudgeOwner(
+    voiceSessionId: string,
+    { providerSessionId, ownerEventId }: OpenAiConnection,
+    nudge: { content: string; key?: string },
+    isAllowed = () => true,
+  ) {
+    return options.openAiRealtime?.enqueueIdleNudge?.({
+      ...nudge,
+      voiceSessionId,
+      providerSessionId,
+      isCurrent: () =>
+        !closing && ownsSessionSince(ledger.database, voiceSessionId, ownerEventId) && isAllowed(),
+    });
+  }
+
   const quietCallCurrent = (call: CallIdentity, lane: QuietLane): (() => boolean) => {
     const connection = openAiConnections.get(call.voiceSessionId);
-    // The owner event, not just its value: handing the call away and back is a new owner.
-    const ownerEvent = latestSessionOwnerEventId(ledger.database, call.voiceSessionId);
     // Shutdown ends every lane: no new look-up starts and none still running delivers.
     return () =>
       !closing &&
@@ -9486,7 +9493,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       openAiConnections.get(call.voiceSessionId) === connection &&
       quietLanes.get(call.voiceSessionId) === lane &&
       latestSessionOwner(ledger.database, call.voiceSessionId) === connection.owner &&
-      ownsSessionSince(ledger.database, call.voiceSessionId, ownerEvent);
+      // Handing the call away and back is a new owner.
+      ownsSessionSince(ledger.database, call.voiceSessionId, connection.ownerEventId);
   };
 
   const isCompletedQuietContext = (lane: QuietLane, contextKey: string, callId?: string): boolean =>
@@ -9563,6 +9571,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       voiceSessionId: call.voiceSessionId,
       providerSessionId: call.providerSessionId,
       brief: filteredBrief,
+      isCurrent: current,
       onSent,
     });
   };
@@ -10166,7 +10175,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     providerSessionId: string;
     conversation: string;
   }): void => {
-    if (closing || sessionTrustTier(input.voiceSessionId) !== "owner") return;
+    if (closing || !isPrivateConversation(input.voiceSessionId)) return;
     if (options.backgroundChecksEnabled === false || options.liveContextEnabled === false) return;
     const connection = openAiConnections.get(input.voiceSessionId);
     if (
@@ -10392,6 +10401,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     subscribedAt?: string,
   ) {
     if (!options.whatsappRead || closing || !whatsappAvailable()) return;
+    const observedAtMs = Date.now();
     const calls = [...openAiConnections].filter(
       ([session, conn]) => conn.state === "ready" && isPrivateConversation(session),
     );
@@ -10465,7 +10475,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             if (answer ?? candidate.quoted) announce.add(candidate.key);
           }
         }
-        return { call, lane, stillHere, announce };
+        return { call, conn, lane, stillHere, announce };
       }),
     );
     signal.throwIfAborted();
@@ -10483,13 +10493,26 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         continue;
       if (failed) {
         plan.lane.briefs.push(failed);
-        options.openAiRealtime?.addBackground?.({ ...plan.call, brief: failed });
+        options.openAiRealtime?.addBackground?.({
+          ...plan.call,
+          brief: failed,
+          isCurrent: plan.stillHere,
+        });
       }
       if (arrived.length)
-        noteWhatsApp(plan.call.voiceSessionId, plan.lane, { items: arrived, complete: false });
+        noteWhatsApp(plan.call.voiceSessionId, plan.lane, {
+          items: arrived,
+          complete: false,
+          observedAtMs,
+        });
       const relevant = delivery === "nudge" ? fresh : fresh.filter((u) => plan.announce.has(u.key));
       if (relevant.length)
-        options.openAiRealtime?.enqueueIdleNudge?.({ ...plan.call, content: format(relevant) });
+        nudgeOwner(
+          plan.call.voiceSessionId,
+          plan.conn,
+          { content: format(relevant) },
+          () => whatsappAvailable() && isPrivateConversation(plan.call.voiceSessionId),
+        );
     }
   }
 
@@ -10511,8 +10534,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       heading?: string;
     },
   ) {
+    const slots = openAiConnections.get(sessionId)?.ambient?.slots;
     const unread: NonNullable<QuietLane["unread"]> = (lane.unread ??= { messages: new Map() });
     if (observedAtMs < (unread.checkedAtMs ?? 0)) return;
+    if (slots?.isWithdrawn("whatsapp")) unread.messages.clear();
     const { messages } = unread;
     unread.heading = heading;
     if (complete) {
@@ -10521,21 +10546,22 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       for (const [key, known] of messages)
         if (known.observedAtMs < observedAtMs) messages.delete(key);
     }
+    // A brief without this heading says when it was checked and cannot be asked for again.
+    const freshUntilMs = heading ? observedAtMs + ASK_AGAIN_MS : undefined;
     for (const item of items)
       if ((messages.get(item.key)?.observedAtMs ?? 0) <= observedAtMs)
-        messages.set(item.key, { item, observedAtMs });
+        messages.set(item.key, { item: { ...item, freshUntilMs }, observedAtMs });
 
     const known = [...messages.values()];
     const observed = [observedAtMs, ...known.map((message) => message.observedAtMs)];
-    openAiConnections.get(sessionId)?.ambient?.slots.update({
+    slots?.update({
       source: "whatsapp",
       outcome: known.length ? "fresh" : "empty",
       items: known.map(({ item }) => item),
       trust: "untrusted",
       observedAtMs: Math.max(...observed),
       latencyMs: Date.now() - observedAtMs,
-      // A brief without this heading says when it was checked and cannot be asked for again.
-      ...(heading && { freshUntilMs: Math.min(...observed) + ASK_AGAIN_MS }),
+      freshUntilMs,
       isCurrent: whatsappAvailable,
     });
   }
@@ -10578,7 +10604,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     /** What is known stays, but it was not confirmed. */
     const fail = () => {
       if (!current()) return;
-      lane.unread ??= { messages: new Map() };
       openAiConnections.get(sessionId)?.ambient?.slots.update({
         source: "whatsapp",
         outcome: "unavailable",
@@ -10588,15 +10613,19 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         latencyMs: Date.now() - observedAtMs,
       });
     };
-    // The first read is still on its way, or its answer outlived a media recovery.
+    // The answer outlived a media recovery.
     const { checkedAtMs } = lane.unread ?? {};
     const isKnown =
       checkedAtMs !== undefined && (!read || observedAtMs - checkedAtMs < ASK_AGAIN_MS);
-    if (again ? !lane.unread : isKnown) return;
+    if (!again && isKnown) return;
     if (read) {
+      // An answer for an earlier connection is not used, so only its own read counts.
+      if (lane.asking === call.providerSessionId) return;
+      lane.asking = call.providerSessionId;
       const { completed, items } = await whatsappUnread(read, options.onError, (ready) =>
         report(ready, false),
       );
+      if (lane.asking === call.providerSessionId) delete lane.asking;
       if (completed) report(items, true);
       else fail();
       return;
@@ -10658,8 +10687,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   const backgroundFor = (sessionId: string): string | undefined => {
     const lane = quietLanes.get(sessionId);
     const { heading, messages } = lane?.unread ?? {};
+    const isWithdrawn = openAiConnections.get(sessionId)?.ambient?.slots.isWithdrawn("whatsapp");
     const unread =
-      messages?.size && whatsappAvailable()
+      messages?.size && whatsappAvailable() && !isWithdrawn
         ? [heading, ...[...messages.values()].map(({ item }) => item.text)]
             .filter(Boolean)
             .join("\n")

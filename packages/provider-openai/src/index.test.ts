@@ -1606,6 +1606,36 @@ describe("OpenAiLiveGateway", () => {
     expect(spoken[1]).toContain("CI is green.");
   });
 
+  test("what no longer holds when its turn comes is neither spoken nor given to her", async () => {
+    const live = harness();
+    await live.start();
+    const call = { voiceSessionId: "voice-1", providerSessionId: "live_1" };
+    let isCurrent = true;
+    live.state.activeTask = "Busy";
+    live.push({ type: "session.output_transcript.delta", delta: "Well", start_ms: 0, end_ms: 100 });
+    for (const [text, holds] of [
+      ["Old news", () => isCurrent],
+      ["Good news", () => true],
+    ] as const) {
+      expect(
+        live.gateway.enqueueIdleNudge({ ...call, content: text, isCurrent: holds }),
+      ).toBeTrue();
+      live.gateway.addBackground({ ...call, brief: text, isCurrent: holds });
+    }
+    isCurrent = false;
+    live.state.activeTask = undefined;
+    await Bun.sleep(200);
+    for (const kind of ["commentary", "instructions"] as const) {
+      const given = live.appends(kind).map((frame) => String(frame.content));
+      expect(given.filter((content) => content.includes("news"))).toEqual([
+        expect.stringContaining("Good news"),
+      ]);
+    }
+    expect(
+      live.gateway.enqueueIdleNudge({ ...call, content: "Old news", isCurrent: () => isCurrent }),
+    ).toBeFalse();
+  });
+
   test("state restated after a compaction is read when it is sent, not when it was queued", async () => {
     const live = harness();
     await live.start();

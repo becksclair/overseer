@@ -1,4 +1,4 @@
-import { describe, expect, jest, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, jest, setSystemTime, test } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
@@ -1079,6 +1079,8 @@ test("a private dashboard follows only active, allowlisted lists and revalidates
 
 describe("what a read may change", () => {
   const day = "2026-12-23";
+  beforeEach(() => void setSystemTime(Date.parse(`${day}T09:00:00Z`)));
+  afterEach(() => void setSystemTime());
   const event = (title: string, from: string, to: string) => ({
     title,
     status: "confirmed" as const,
@@ -1172,6 +1174,46 @@ describe("what a read may change", () => {
     expect(sent).toHaveLength(1);
     expect(sent[0]!.brief).toMatch(/Now: .*10:00\sAM – 11:00\sAM: Standup \(was: .*10:15\sAM/u);
     expect(sent[0]!.brief).not.toContain("Review");
+    expect(sent[0]!.brief).toMatch(/^- More events follow these/mu);
+    answer = {
+      events: [event("Standup", "10:00", "11:00"), event("Review", "14:00", "15:00")],
+    };
+    await reread(true);
+    expect(sent.slice(1).map(({ brief }) => brief)).toEqual([]);
+  });
+
+  test("a slow read of a note does not replace a newer copy", async () => {
+    let now = Date.parse(`${day}T09:00:00Z`);
+    let revision = "1";
+    let reads = 0;
+    const slow = Promise.withResolvers<void>();
+    const vault = {
+      briefingRevision: async () => revision,
+      bind: () => ({
+        async invoke() {
+          reads++;
+          const text = `## Focus\n- [ ] Pack ${revision}`;
+          if (revision === "1") await slow.promise;
+          return { kind: "untrusted", data: { text } };
+        },
+      }),
+    } as never;
+    const builder = new LiveContextBriefingBuilder({
+      now: () => now,
+      preconnectBudgetMs: 1,
+      obsidianRead: () => vault,
+    });
+    const { reread, sent } = await startCall(builder);
+    revision = "2";
+    now += 1_000;
+    await reread();
+    slow.resolve();
+    await settled();
+    const before = reads;
+    now += 1_000;
+    await reread();
+    expect(reads).toBe(before);
+    expect(sent.map(({ brief }) => brief).join("\n")).not.toContain("Pack 1");
   });
 
   test("a briefing cut short counts only what came before the cut", async () => {

@@ -407,6 +407,76 @@ describe("private call context slots", () => {
     expect(said).toContain("Dentist");
   });
 
+  test("compaction names nothing twice when another source has already put it back", () => {
+    const { slots, flush, take } = call();
+    slots.hold();
+    slots.update(phone("14:00"));
+    slots.update(google("14:00"));
+    slots.started(new Map(slots.states().map(({ source, items }) => [source, items])));
+    slots.compacted();
+    flush();
+    const said = take();
+    expect(said.match(/Lunch/gu)).toHaveLength(1);
+    expect(said.match(/Review/gu)).toHaveLength(1);
+    expect(said).toContain("Everything it lists is already stated by another source.");
+  });
+
+  test("a cancellation still waiting is dropped when another calendar lists the event", () => {
+    const { slots, flush, take } = call();
+    slots.update(google("14:00"));
+    flush();
+    slots.update(google("14:00", false));
+    slots.update(phone("14:00"));
+    flush();
+    expect(take()).not.toContain("Cancelled");
+    slots.update(phone("14:00", false));
+    flush();
+    expect(take()).toMatch(/Cancelled or taken off the calendar: .*Review/u);
+  });
+
+  test("a cancellation still waiting is dropped when its calendar is no longer shared", () => {
+    const { slots, flush, take } = call();
+    slots.update(state("deviceCalendar", { pottery: "Pottery at 18:00" }));
+    flush();
+    take();
+    slots.update(state("deviceCalendar", {}));
+    slots.clear("deviceCalendar");
+    flush();
+    const said = take();
+    expect(said).toContain("No longer available");
+    expect(said).not.toContain("Pottery");
+  });
+
+  test("a choice of calendars that changes while a session starts names no dropped event", () => {
+    const { slots, flush, take } = call();
+    slots.hold();
+    slots.update(state("deviceCalendar", { pottery: "Pottery at 18:00" }, { scope: "a" }));
+    const composed = new Map(slots.states().map(({ source, items }) => [source, items]));
+    slots.update(state("deviceCalendar", { choir: "Choir at 20:00" }, { scope: "b" }));
+    slots.started(composed);
+    flush();
+    const said = take();
+    expect(said).toContain("Choir");
+    expect(said).not.toMatch(/Pottery|New: /u);
+  });
+
+  test("what a partial read could not confirm is not told as current once it is out of date", () => {
+    const { slots, flush, take, at } = call();
+    const lunch = { ...event("lunch", "14:00: Lunch"), order: "14:00" };
+    const gym = { ...event("gym", "18:00: Gym"), order: "18:00" };
+    slots.update({ ...agenda("calendar", [lunch, gym]), freshUntilMs: 100 });
+    flush();
+    expect(take()).toContain("Gym");
+    at(200);
+    slots.compacted();
+    slots.update({ ...agenda("calendar", [lunch]), reaches: "15:00", freshUntilMs: 300 });
+    flush();
+    const said = take();
+    expect(said).toContain("Lunch");
+    expect(said).not.toContain("Gym");
+    expect(slots.knowledge().partial).toEqual(["calendar"]);
+  });
+
   test("a source waiting on another's message goes ahead when that message is dropped", () => {
     const { slots, flush, take } = call();
     slots.update(agenda("calendar", [event("lunch", "14:00: Lunch")]));
