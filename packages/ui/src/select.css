@@ -74,6 +74,29 @@ label.ui-select-field.ui-select-field:has(> .ui-select-mount > .ui-pacing):not([
   overflow-wrap: anywhere;
 }
 
+.ui-effort {
+  display: inline-flex;
+  align-items: end;
+  gap: 3px;
+  height: 17px;
+  color: var(--pick-accent);
+}
+.ui-effort span {
+  width: 4px;
+  height: 100%;
+  border-radius: 1px;
+  background: currentColor;
+}
+.ui-effort span:first-child {
+  height: 40%;
+}
+.ui-effort span:nth-child(2) {
+  height: 70%;
+}
+.ui-effort span[data-filled="false"] {
+  opacity: 0.3;
+}
+
 .ui-persona-face {
   position: relative;
   display: grid;

@@ -25,7 +25,6 @@ export type UsageRow = {
   costUsd: number;
   amount: UsageAmount;
   meta: string;
-  note?: string;
   source: string;
   detail: UsageLines[];
 };
@@ -49,6 +48,10 @@ export type UsageStatement = {
 
 const PARTIAL_SUFFIX = " · partial";
 const numberFormatter = new Intl.NumberFormat("en-US");
+const compactFormatter = new Intl.NumberFormat("en-US", {
+  notation: "compact",
+  maximumSignificantDigits: 3,
+});
 
 export function formatCount(value: number): string {
   return numberFormatter.format(Number.isFinite(value) ? value : 0);
@@ -56,6 +59,11 @@ export function formatCount(value: number): string {
 
 export function formatTokens(value: number): string {
   return `${formatCount(value)} tokens`;
+}
+
+/** For summaries. The charge detail and model list give the exact counts. */
+export function compactTokens(value: number): string {
+  return `${compactFormatter.format(Number.isFinite(value) ? value : 0)} tokens`;
 }
 
 export function usageAmount(costUsd: number, basis?: Basis): UsageAmount {
@@ -115,7 +123,8 @@ function cacheHitRate(uncached: number, cached: number): number | undefined {
 }
 
 function tokenMeta(totalTokens: number, uncached: number, cached: number): string {
-  return `${formatTokens(totalTokens)} · ${cacheHitRate(uncached, cached) ?? 0}% cache`;
+  const hit = cacheHitRate(uncached, cached);
+  return `${compactTokens(totalTokens)}${hit === undefined ? "" : ` · ${hit}% cached`}`;
 }
 
 function coverageNote(basis: Basis): string | undefined {
@@ -169,16 +178,18 @@ function tokenLines(summary: SurfaceUsageSummary): UsageLines {
 }
 
 function modelRow(id: UsageRowId, label: string, summary: SurfaceUsageSummary): UsageRow {
-  const subscription =
-    summary.subscriptionTokens > 0
-      ? ` · ${formatTokens(summary.subscriptionTokens)} subscription`
-      : "";
+  const meta = [compactTokens(summary.totalTokens)];
+  const hit = cacheHitRate(summary.inputTokens, summary.cachedInputTokens);
+  if (id === "brain" && hit !== undefined) meta.push(`${hit}% cached`);
+  else meta.push(counted(summary.calls, "model call"));
+  if (summary.subscriptionTokens > 0)
+    meta.push(`${compactTokens(summary.subscriptionTokens)} on subscription`);
   return {
     id,
     label,
     costUsd: summary.costUsd,
     amount: usageAmount(summary.costUsd, summary.costBasis),
-    meta: `${counted(summary.calls, "model call")} · ${formatTokens(summary.totalTokens)}${subscription}`,
+    meta: meta.join(" · "),
     source: costSource(summary.costBasis),
     detail: [tokenLines(summary)],
   };
@@ -197,13 +208,7 @@ function brainRow(summary: SurfaceUsageSummary, surfaces: Surfaces) {
       split.lines.push([label, formatCost(part.costUsd, part.costBasis)]);
   }
   const row = modelRow("brain", "Brain", summary);
-  return {
-    ...row,
-    ...(surfaces.compaction.costUsd > 0 && {
-      note: `Includes ${formatCost(surfaces.compaction.costUsd)} compaction`,
-    }),
-    detail: split.lines.length ? [split, ...row.detail] : row.detail,
-  };
+  return split.lines.length ? { ...row, detail: [split, ...row.detail] } : row;
 }
 
 function standbyDuration(seconds: number): string {
@@ -247,7 +252,7 @@ export function monthStatement(rollup: MonthlyUsageRollup): UsageStatement {
   const voice = voiceRow({
     costUsd: surfaces.voice.costUsd,
     basis: surfaces.voice.costBasis,
-    meta: `${counted(rollup.callCount, "call")} · ${voiceTime(rollup.voiceActiveSeconds, rollup.voicePausedSeconds, video)}`,
+    meta: `${formatDuration(rollup.voiceActiveSeconds)} active · ${counted(rollup.callCount, "call")}`,
     lines: [
       ["Calls", formatCount(rollup.callCount)],
       ["Provider sessions", formatCount(surfaces.voice.calls)],

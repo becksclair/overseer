@@ -4,33 +4,106 @@ const DIAL_FACE = 0.742;
 
 const LAND = "cubic-bezier(0.33, 1, 0.68, 1)";
 const GLIDE = "cubic-bezier(0.37, 0, 0.63, 1)";
+const SETTLE = "cubic-bezier(0.2, 0.8, 0.23, 1)";
 
 const VANISH: Keyframe[] = [{ opacity: 1 }, { opacity: 0 }];
+const HIDDEN = { opacity: 0, visibility: "hidden" };
+const FADE: Keyframe[] = [HIDDEN, { opacity: 1, visibility: "visible" }];
+const KEYS_LANDED = 0.54;
+const FACE_LANDED = 0.955;
+
+const SELECTION = "analysis-selection";
 
 type Box = { x: number; y: number; width: number; height: number };
 
-const reducedMotion = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+const calm = () => window.matchMedia("(prefers-reduced-motion: reduce)");
+const still = (element: Element) => calm().matches || !element.animate;
 const easeOut = (t: number) => 1 - (1 - t) ** 3;
 
-function visibleBox(element: Element | null | undefined): Box | null {
-  if (!element) return null;
-  if (element.checkVisibility?.({ visibilityProperty: true }) === false) return null;
+function boxOf(element: Element): Box {
   const { x, y, width, height } = element.getBoundingClientRect();
-  const onScreen =
-    width > 0 && height > 0 && x < innerWidth && y < innerHeight && x + width > 0 && y + height > 0;
-  return onScreen ? { x, y, width, height } : null;
+  return { x, y, width, height };
+}
+
+const within = (from: number, to: number, start: number, end: number) =>
+  [Math.max(from, start), Math.min(to, end)] as const;
+
+function visiblePart(element: Element): Box | null {
+  if (element.checkVisibility?.({ visibilityProperty: true }) === false) return null;
+  const box = boxOf(element);
+  let [left, top, right, bottom] = [0, 0, innerWidth, innerHeight];
+  for (
+    let parent = element.parentElement;
+    parent && parent !== document.body;
+    parent = parent.parentElement
+  ) {
+    const { overflowX, overflowY } = getComputedStyle(parent);
+    if (overflowX === "visible" && overflowY === "visible") continue;
+    const clip = boxOf(parent);
+    if (overflowX !== "visible") [left, right] = within(left, right, clip.x, clip.x + clip.width);
+    if (overflowY !== "visible") [top, bottom] = within(top, bottom, clip.y, clip.y + clip.height);
+  }
+  [left, right] = within(left, right, box.x, box.x + box.width);
+  [top, bottom] = within(top, bottom, box.y, box.y + box.height);
+  return right > left && bottom > top
+    ? { x: left, y: top, width: right - left, height: bottom - top }
+    : null;
+}
+
+function visibleBox(element: Element | null | undefined): Box | null {
+  const part = element && visiblePart(element);
+  if (!part) return null;
+  const box = boxOf(element);
+  return part.width * part.height >= (box.width * box.height) / 2 ? box : null;
 }
 
 const callOrb = () => document.querySelector<HTMLElement>(".voice-stage .voice-orb");
-const callControls = () =>
-  document.querySelector<HTMLElement>("[data-halo-call-controls]") ??
-  document.querySelector<HTMLElement>("#call-audio");
 
-function spokenBubble(words: string): HTMLElement | null {
-  const bubble = [
-    ...document.querySelectorAll<HTMLElement>(".chat-row--user .chat-bubble"),
-  ].findLast(({ textContent }) => textContent?.trim() === words);
-  return bubble?.checkVisibility?.({ opacityProperty: true }) ? bubble : null;
+function pairCallKeys(shell: HTMLElement) {
+  const round = [
+    ...document.querySelectorAll<HTMLElement>(
+      ".voice-stage :is(.voice-controls, .halo-controls) button",
+    ),
+  ].flatMap((element) => {
+    const box = visibleBox(element);
+    return box && Math.abs(box.width - box.height) < 2 ? [{ element, box }] : [];
+  });
+  const keys = [...shell.querySelectorAll<HTMLElement>(".ac-key")];
+  return keys.flatMap((key, index) => {
+    const box = visibleBox(key);
+    const call =
+      index === keys.length - 1 ? round.at(-1) : index < round.length - 1 ? round[index] : null;
+    return box ? [{ key, box, call }] : [];
+  });
+}
+
+const tint = (element: Element): Keyframe => {
+  const { color, borderColor, backgroundColor } = getComputedStyle(element);
+  return { color, borderColor, backgroundColor };
+};
+
+const callPage = () =>
+  [
+    [".page-header", -6],
+    [".voice-stage #call-meter", -6],
+    [".voice-stage .halo-name", 15],
+    [".voice-stage .voice-caption", 15],
+    [".thread-feed", 15],
+  ].flatMap(([selector, y]) => {
+    const element = document.querySelector<HTMLElement>(String(selector));
+    return element ? [{ element, away: { ...HIDDEN, translate: `0px ${y}px` } }] : [];
+  });
+
+const oneLine = (text: string | null) => text?.replace(/\s+/g, " ").trim();
+
+function spokenBubble(words: HTMLElement): HTMLElement | undefined {
+  const text = oneLine(words.textContent);
+  return [...document.querySelectorAll<HTMLElement>(".chat-row--user .chat-bubble")].findLast(
+    (bubble) =>
+      oneLine(bubble.textContent) === text &&
+      bubble.checkVisibility?.({ opacityProperty: true }) &&
+      visibleBox(bubble),
+  );
 }
 
 function dialFlight(orb: Box, dial: Box): Keyframe[] {
@@ -51,15 +124,21 @@ function dialFlight(orb: Box, dial: Box): Keyframe[] {
   });
 }
 
-function shift(from: Box, to: Box): string {
-  return `translate(${from.x - to.x}px, ${from.y - to.y}px) scale(${from.width / to.width})`;
-}
+const travel = (from: Box, to: Box): Keyframe[] => [
+  {
+    transformOrigin: "0 0",
+    transform: `translate(${from.x - to.x}px, ${from.y - to.y}px) scale(${from.width / to.width})`,
+  },
+  { transformOrigin: "0 0", transform: "none" },
+];
 
-function timeline() {
-  const running: Animation[] = [];
+function timeline(host: HTMLElement) {
+  const clock = host.animate(null, DURATION);
+  const running = [clock];
+  const cleanup: Array<() => void> = [];
   let ended = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const cleanup: Array<() => void> = [];
+
   const end = () => {
     if (ended) return;
     ended = true;
@@ -67,13 +146,33 @@ function timeline() {
     for (const animation of running) animation.cancel();
     for (const undo of cleanup) undo();
   };
+  const listen = (target: EventTarget, type: string, listener: EventListener, capture = true) => {
+    target.addEventListener(type, listener, capture);
+    cleanup.push(() => target.removeEventListener(type, listener, capture));
+  };
+  // Hold a pressed control where it is until its click has been delivered. A browser picks the
+  // click's target after pointerup, so settling any sooner can send it to a different element.
+  const hold = (event: Event) => {
+    clearTimeout(timer);
+    // WebKit's compositor can be ahead of currentTime, and pause() takes effect
+    // next frame. Pin the actual transform without capturing a drag away.
+    const key = event.target instanceof Element ? event.target.closest(".ac-key") : null;
+    if (key) {
+      const { transform } = getComputedStyle(key);
+      if (transform !== "none")
+        running.push(key.animate([{ transform }, { transform }], { fill: "both" }));
+    }
+    for (const animation of running) animation.pause();
+  };
+  const finishAfterInput = (delay = 0) => {
+    clearTimeout(timer);
+    timer = setTimeout(end, delay);
+  };
+
   return {
     end,
-    pause: () => {
-      clearTimeout(timer);
-      for (const animation of running) animation.pause();
-    },
     onEnd: (undo: () => void) => cleanup.push(undo),
+    progress: () => (ended ? 1 : Number(clock.currentTime ?? 0) / DURATION),
     run(
       target: Element | null | undefined,
       from: number,
@@ -92,33 +191,61 @@ function timeline() {
         }),
       );
     },
-    start(until: number) {
-      timer = setTimeout(end, until * DURATION);
-      window.addEventListener("resize", end);
-      cleanup.push(() => window.removeEventListener("resize", end));
+    start(at: number) {
+      for (const animation of running) animation.currentTime = at * DURATION;
+      clock.onfinish = end;
+      listen(window, "pointerdown", hold);
+      listen(window, "pointerup", () => finishAfterInput(300));
+      listen(window, "click", () => finishAfterInput());
+      listen(window, "pointercancel", end);
+      listen(window, "keydown", () => finishAfterInput());
+      listen(window, "resize", end);
+      // Capturing would also hear the console lose focus as it closes.
+      listen(window, "blur", end, false);
+      listen(calm(), "change", end);
     },
   };
 }
 
 const appear = (dx = 0, dy = 0): Keyframe[] => [
-  { opacity: 0, transform: `translate(${dx}px, ${dy}px)` },
+  { ...HIDDEN, transform: `translate(${dx}px, ${dy}px)` },
   { opacity: 1, transform: "none" },
 ];
 
-/** Carry the portrait, the spoken words and the call controls into the console as it draws. */
-export function playAnalysisEnter(shell: HTMLElement): () => void {
-  if (reducedMotion() || !shell.animate) return () => {};
-  const { run, start, pause, end, onEnd } = timeline();
+const entries = new WeakMap<HTMLElement, ReturnType<typeof timeline>>();
+
+/**
+ * Carry the portrait, the spoken words and the call controls into the console as it draws. Pass how
+ * far in to start when this reverses an exit that was still on its way out.
+ */
+export function playAnalysisEnter(shell: HTMLElement, from = 0): () => void {
+  if (still(shell)) return () => {};
+  const entry = timeline(shell);
+  const { run, start, end, onEnd } = entry;
   const one = (selector: string) => shell.querySelector<HTMLElement>(selector);
   const all = (selector: string) => [...shell.querySelectorAll<HTMLElement>(selector)];
-  const fade: Keyframe[] = [{ opacity: 0 }, { opacity: 1 }];
 
+  const spoken = one(".ac-spoken");
+  const words = one(".ac-spoken__words");
+  const bubble =
+    spoken && words && spoken.scrollHeight <= spoken.clientHeight + 1
+      ? spokenBubble(words)
+      : undefined;
+
+  entries.set(shell, entry);
   shell.dataset.motion = "enter";
-  onEnd(() => delete shell.dataset.motion);
+  if (bubble) shell.dataset.carry = "";
+  onEnd(() => {
+    entries.delete(shell);
+    delete shell.dataset.motion;
+    delete shell.dataset.carry;
+  });
 
-  run(one(".ac-veil"), 0.06, 0.4, fade, GLIDE);
-  run(one(".ac-bar"), 0.08, 0.42, fade, GLIDE);
+  run(one(".ac-veil"), 0.06, 0.4, FADE, GLIDE);
+  run(one(".ac-bar"), 0.08, 0.42, FADE, GLIDE);
   run(one(".ac-stats"), 0.08, 0.42, [{ borderColor: "transparent" }, {}], GLIDE);
+  for (const { element, away } of callPage())
+    run(element, 0.01, 0.28, [{}, away], GLIDE, "forwards");
 
   const dial = one(".ac-stats .ac-dial");
   const dialBox = visibleBox(dial);
@@ -126,10 +253,12 @@ export function playAnalysisEnter(shell: HTMLElement): () => void {
   const orbBox = visibleBox(orb);
   if (dial && dialBox && orbBox) {
     run(dial, 0.045, 0.67, dialFlight(orbBox, dialBox), "linear");
-    run(orb, 0, 0.08, VANISH, "linear", "forwards");
-    run(dial.querySelector(".ac-dial__face"), 0, 0.08, fade, "linear");
+    // The orb itself transitions opacity when its audio mode changes. Fade its
+    // host instead so WebKit doesn't composite two portraits during the flight.
+    run(orb?.parentElement, 0, 0.08, VANISH, "linear", "forwards");
+    run(dial.querySelector(".ac-dial__face"), 0, 0.08, FADE, "linear");
   } else {
-    run(dial, 0.3, 0.6, fade);
+    run(dial, 0.3, 0.6, FADE);
   }
   run(one(".ac-stats .ac-dial__ring"), 0.26, 0.67, [
     { opacity: 0, transform: "rotate(60deg)" },
@@ -141,22 +270,21 @@ export function playAnalysisEnter(shell: HTMLElement): () => void {
     run(metric, 0.3 + 0.037 * index, 0.56 + 0.037 * index, appear(18)),
   );
 
-  run(one(".ac-rail"), 0.35, 0.64, fade);
-  all(".ac-turn").forEach((turn, index) => {
-    const wait = 0.024 * Math.min(index, 8);
-    run(turn, 0.35 + wait, 0.61 + wait, appear(-24));
-  });
+  run(one(".ac-rail"), 0.35, 0.64, FADE);
+  all(".ac-turn")
+    .filter(visiblePart)
+    .forEach((turn, index) => {
+      const wait = 0.024 * Math.min(index, 8);
+      run(turn, 0.35 + wait, 0.61 + wait, appear(-24));
+    });
 
-  const words = one(".ac-spoken__words");
-  const wordsBox = visibleBox(words);
-  const bubble =
-    shell.dataset.layout !== "phone" && wordsBox && spokenBubble(words!.textContent!.trim());
-  const bubbleBox = bubble ? visibleBox(bubble) : null;
-  if (bubble && bubbleBox && wordsBox) {
-    const from = getComputedStyle(bubble);
-    const x = bubbleBox.x + parseFloat(from.paddingLeft) - wordsBox.x;
-    const y = bubbleBox.y + parseFloat(from.paddingTop) - wordsBox.y;
-    const zoom = parseFloat(from.fontSize) / parseFloat(getComputedStyle(words!).fontSize);
+  const wordsBox = words && boxOf(words);
+  if (bubble && wordsBox) {
+    const style = getComputedStyle(bubble);
+    const bubbleBox = boxOf(bubble);
+    const x = bubbleBox.x + parseFloat(style.paddingLeft) - wordsBox.x;
+    const y = bubbleBox.y + parseFloat(style.paddingTop) - wordsBox.y;
+    const zoom = parseFloat(style.fontSize) / parseFloat(getComputedStyle(words).fontSize);
     run(
       words,
       0.09,
@@ -165,7 +293,7 @@ export function playAnalysisEnter(shell: HTMLElement): () => void {
         {
           transformOrigin: "0 0",
           transform: `translate(${x}px, ${y}px) scale(${zoom})`,
-          color: from.color,
+          color: style.color,
         },
         { transformOrigin: "0 0", transform: "none" },
       ],
@@ -173,16 +301,16 @@ export function playAnalysisEnter(shell: HTMLElement): () => void {
     );
     run(bubble, 0, 0.08, VANISH, "linear", "forwards");
   } else {
-    run(words, 0.52, 0.71, fade, GLIDE);
+    run(words, 0.52, 0.71, FADE, GLIDE);
   }
-  for (const label of all(".ac-spoken > .ac-eyebrow")) run(label, 0.5, 0.75, fade);
+  for (const label of all(".ac-spoken > .ac-eyebrow")) run(label, 0.5, 0.75, FADE);
   run(one(".ac-spoken__reply"), 0.5, 0.75, appear(0, 9));
-  run(one(".ac-lenses"), 0.5, 0.75, fade);
+  run(one(".ac-lenses"), 0.5, 0.75, FADE);
 
-  run(one(".ac-panel"), 0.45, 0.72, fade);
+  run(one(".ac-panel"), 0.45, 0.72, FADE);
   all(".ac-col").forEach((column, index) =>
     run(column, 0.55 + 0.094 * index, 0.77 + 0.094 * index, [
-      { opacity: 0, transform: "translateX(-12px) scale(0.96)" },
+      { ...HIDDEN, transform: "translateX(-12px) scale(0.96)" },
       { opacity: 1, transform: "none" },
     ]),
   );
@@ -198,55 +326,54 @@ export function playAnalysisEnter(shell: HTMLElement): () => void {
   run(one(".ac-inspector"), 0.72, 1, shell.dataset.layout === "phone" ? appear(0, 35) : appear(35));
 
   run(one(".ac-dock"), 0.3, 0.6, [{ borderColor: "transparent" }, {}], GLIDE);
-  for (const side of all(".ac-dock__side")) run(side, 0.3, 0.6, fade);
-  const keys = one(".ac-keys");
-  const keysBox = visibleBox(keys);
-  const controls = callControls();
-  const controlsBox = visibleBox(controls);
-  if (keys && keysBox && controlsBox) {
-    run(
-      keys,
-      0.08,
-      0.56,
-      [
-        { transformOrigin: "0 0", transform: shift(controlsBox, keysBox) },
-        { transformOrigin: "0 0", transform: "none" },
-      ],
-      GLIDE,
-    );
-    run(controls, 0, 0.08, VANISH, "linear", "forwards");
+  for (const side of all(".ac-dock__side")) run(side, 0.3, 0.6, FADE);
+  for (const { key, box, call } of pairCallKeys(shell)) {
+    if (!call) {
+      run(key, 0.3, 0.6, FADE);
+      continue;
+    }
+    run(key, 0.08, 0.56, travel(call.box, box), GLIDE);
+    run(key, 0.26, 0.54, [tint(call.element), {}], GLIDE);
+    run(call.element, 0, 0.08, VANISH, "linear", "forwards");
   }
 
-  start(1);
-  // Keep the pressed target under the pointer. Settling on pointerdown can move a
-  // button before pointerup, so the browser sends its click to a different element.
-  const hold = () => {
-    pause();
-    window.addEventListener("pointerup", end, true);
-    window.addEventListener("pointercancel", end, true);
-    window.addEventListener("blur", end);
-  };
-  shell.addEventListener("pointerdown", hold, { capture: true });
-  shell.addEventListener("keydown", end, { capture: true });
-  onEnd(() => {
-    shell.removeEventListener("pointerdown", hold, { capture: true });
-    window.removeEventListener("pointerup", end, true);
-    window.removeEventListener("pointercancel", end, true);
-    window.removeEventListener("blur", end);
-    shell.removeEventListener("keydown", end, { capture: true });
-  });
+  start(from);
   return end;
 }
 
-const FRAMES = ".ac-metric, .ac-turn, .ac-node, .ac-inspector, .ac-plot, .ac-strip";
+type Fold = [selector: string, from: number, to: number, away: string, step?: number];
+
+const COLUMN = "translateX(-12px) scale(0.96)";
+
+const FOLDS: Fold[] = [
+  ['.ac-shell[data-layout="phone"] .ac-inspector', 0, 0.28, "translateY(35px)"],
+  ['.ac-shell:not([data-layout="phone"]) .ac-inspector', 0, 0.28, "translateX(35px)"],
+  [".ac-strip", 0, 0.28, "translateY(8px)"],
+  ['.ac-col[data-col="outcomes"] .ac-node', 0.04, 0.26, COLUMN],
+  ['.ac-col[data-col="calls"] .ac-node', 0.13, 0.35, COLUMN],
+  ['.ac-col:is([data-col="route"], [data-col="memory"]) .ac-node', 0.23, 0.45, COLUMN],
+  [".ac-plot", 0.28, 0.55, "none"],
+  [".ac-turn", 0.39, 0.65, "translateX(-17px)", 0.024],
+  [".ac-metric", 0.44, 0.7, "translateX(18px)", 0.037],
+];
 
 /**
  * Fold the console back into the call. The private record leaves the page before this starts, so
  * what moves is an empty instrument: outlines, the dial and the control icons, with no text in it.
+ * Cancelling returns how far into an entrance the console should resume.
  */
-export function playAnalysisExit(shell: HTMLElement): () => void {
-  if (reducedMotion() || !shell.animate) return () => {};
-  const { run, start, end, onEnd } = timeline();
+export function playAnalysisExit(shell: HTMLElement): () => number {
+  if (still(shell)) return () => 0;
+  const entry = entries.get(shell);
+  const from = entry ? 1 - entry.progress() : 0;
+  entry?.end();
+
+  const ghost = document.createElement("div");
+  ghost.className = "ac-ghost";
+  ghost.setAttribute("aria-hidden", "true");
+  const { run, start, end, onEnd, progress } = timeline(ghost);
+  onEnd(() => ghost.remove());
+
   const add = (className: string, box?: Box) => {
     const element = document.createElement("div");
     element.className = className;
@@ -261,34 +388,34 @@ export function playAnalysisExit(shell: HTMLElement): () => void {
   };
   const carry = (source: Element, box: Box) => {
     const holder = add("ac-ghost__part", box);
+    holder.inert = true;
     const copy = source.cloneNode(true) as Element;
     for (const text of copy.querySelectorAll("text")) text.remove();
-    for (const element of [copy, ...copy.querySelectorAll("*")])
+    for (const element of [copy, ...copy.querySelectorAll("*")]) {
       for (const name of ["aria-label", "title", "id"]) element.removeAttribute(name);
+      element.replaceChildren(...element.children);
+    }
     holder.append(copy);
     return holder;
   };
 
-  const ghost = document.createElement("div");
-  ghost.className = "ac-ghost";
-  ghost.setAttribute("aria-hidden", "true");
-  ghost.inert = true;
-  onEnd(() => ghost.remove());
-
-  run(add("ac-veil"), 0.08, 0.46, VANISH, GLIDE, "both");
-  for (const element of [...shell.querySelectorAll(FRAMES)].slice(0, 48)) {
-    const box = visibleBox(element);
-    if (!box) continue;
-    const early = 0.16 * (1 - Math.min(1, box.x / innerWidth));
-    run(
-      add("ac-ghost__frame", box),
-      early,
-      early + 0.22,
-      [{ opacity: 0.8 }, { opacity: 0, transform: "translateX(14px)" }],
-      GLIDE,
-      "both",
-    );
-  }
+  run(ghost, 0, KEYS_LANDED, [{ pointerEvents: "auto" }, { pointerEvents: "auto" }]);
+  run(add("ac-veil"), 0.3, 0.76, VANISH, GLIDE, "both");
+  for (const [selector, begin, finish, transform, step = 0] of FOLDS)
+    [...shell.querySelectorAll(selector)]
+      .flatMap((element) => visiblePart(element) ?? [])
+      .slice(0, 9)
+      .forEach((box, index) =>
+        run(
+          add("ac-ghost__frame", box),
+          begin - step * index,
+          finish - step * index,
+          [{ opacity: 0.8 }, { opacity: 0, transform }],
+          GLIDE,
+          "both",
+        ),
+      );
+  for (const { element, away } of callPage()) run(element, 0.56, 0.86, [away, {}], GLIDE);
 
   const dial = shell.querySelector(".ac-stats .ac-dial");
   const dialBox = visibleBox(dial);
@@ -297,16 +424,16 @@ export function playAnalysisExit(shell: HTMLElement): () => void {
   if (dial && dialBox) {
     const copy = carry(dial, dialBox);
     if (orb && orbBox) {
-      run(copy, 0.06, 0.68, dialFlight(orbBox, dialBox).toReversed(), "linear", "both");
-      run(copy.querySelector(".ac-dial__face"), 0.68, 0.82, VANISH, GLIDE, "both");
-      run(orb, 0, 0.8, [{ opacity: 0 }, { opacity: 0, offset: 0.8 }, { opacity: 1 }], "linear");
+      run(copy, 0.33, FACE_LANDED, dialFlight(orbBox, dialBox).toReversed(), "linear", "both");
+      run(copy.querySelector(".ac-dial__face"), FACE_LANDED, 1, VANISH, GLIDE, "both");
+      run(orb.closest("#orb, #orb-host"), FACE_LANDED, 1, FADE, "linear");
     } else {
       run(copy, 0, 0.3, VANISH, GLIDE, "both");
     }
     run(
       copy.querySelector(".ac-dial__ring"),
-      0.3,
-      0.6,
+      0.33,
+      0.74,
       [
         { opacity: 1, transform: "none" },
         { opacity: 0, transform: "rotate(60deg)" },
@@ -316,36 +443,151 @@ export function playAnalysisExit(shell: HTMLElement): () => void {
     );
   }
 
-  const keys = shell.querySelector(".ac-keys");
-  const keysBox = visibleBox(keys);
-  const controls = callControls();
-  const controlsBox = visibleBox(controls);
-  if (keys && keysBox) {
-    const copy = carry(keys, keysBox);
-    if (controlsBox) {
-      run(
-        copy,
-        0.06,
-        0.54,
-        [
-          { transformOrigin: "0 0", transform: "none" },
-          { transformOrigin: "0 0", transform: shift(controlsBox, keysBox) },
-        ],
-        GLIDE,
-        "both",
-      );
-      run(
-        controls,
-        0,
-        0.62,
-        [{ opacity: 0 }, { opacity: 0, offset: 0.86 }, { opacity: 1 }],
-        "linear",
-      );
+  for (const { key, box, call } of pairCallKeys(shell)) {
+    const copy = carry(key, box);
+    if (!call) {
+      run(copy, 0, 0.2, VANISH, GLIDE, "both");
+      continue;
     }
-    run(copy.firstElementChild, 0.4, 0.62, VANISH, GLIDE, "both");
+    run(copy, 0.06, KEYS_LANDED, travel(call.box, box).toReversed(), GLIDE, "both");
+    run(copy.firstElementChild, 0.26, KEYS_LANDED, [{}, tint(call.element)], GLIDE, "both");
+    run(copy.firstElementChild, 0.76, 0.84, VANISH, GLIDE, "both");
+    run(call.element, 0, KEYS_LANDED, [{ opacity: 0 }, { opacity: 0 }]);
   }
 
   document.body.append(ghost);
-  start(0.84);
-  return end;
+  start(from);
+  return () => {
+    const reached = progress();
+    end();
+    return 1 - reached;
+  };
+}
+
+function settle(
+  element: Element | null | undefined,
+  frames: Keyframe[],
+  duration: number,
+  options?: KeyframeAnimationOptions,
+) {
+  if (!element || still(element)) return;
+  return element.animate(frames, { id: SELECTION, duration, easing: SETTLE, ...options });
+}
+
+/** Draw the recorded path between pieces of evidence. */
+export function drawEvidence(links: Element) {
+  for (const path of links.querySelectorAll("path[pathLength]"))
+    settle(
+      path,
+      [
+        { strokeDasharray: "1", strokeDashoffset: "1" },
+        { strokeDasharray: "1", strokeDashoffset: "0" },
+      ],
+      270,
+    );
+}
+
+/** What the console shows. A turn or a record that is still loading is null. */
+export type AnalysisSelection = {
+  turn: string | null;
+  lens: string;
+  record: string | null;
+};
+
+/**
+ * Move the lens underline and reveal what a new selection brought in. Every committed render reports
+ * here, and one that leaves the selection alone, such as a telemetry refresh, plays nothing.
+ */
+export function followAnalysisSelection(shell: HTMLElement) {
+  type Mark = { left: number; width: number };
+  let shown: AnalysisSelection | undefined;
+  let mark: Mark | undefined;
+  let slide: { from: Mark; animation: Animation } | undefined;
+
+  const one = (selector: string) => shell.querySelector<HTMLElement>(selector);
+  const reveal = (selector: string, x: number, y: number) =>
+    settle(
+      one(selector),
+      [
+        { opacity: 0.35, translate: `${x}px ${y}px` },
+        { opacity: 1, translate: "0px 0px" },
+      ],
+      205,
+    );
+  const stop = () => {
+    for (const animation of shell.getAnimations?.({ subtree: true }) ?? [])
+      if (animation.id === SELECTION) animation.cancel();
+  };
+  const drawnMark = () => {
+    if (!slide || !mark) return mark;
+    const progress = slide.animation.effect?.getComputedTiming().progress ?? 1;
+    const between = (a: number, b: number) => a + (b - a) * progress;
+    return {
+      left: between(slide.from.left, mark.left),
+      width: between(slide.from.width, mark.width),
+    };
+  };
+
+  const motion = calm();
+  motion.addEventListener("change", stop);
+
+  return {
+    update(next: AnalysisSelection) {
+      const previous = shown;
+      const from = drawnMark();
+      const tab = one('.ac-tab[aria-selected="true"]');
+      const to = tab ? { left: tab.offsetLeft, width: tab.offsetWidth } : undefined;
+      shown = next;
+      mark = to;
+      if (!previous) return;
+
+      const lens = next.lens !== previous.lens;
+      const turn = next.turn !== null && next.turn !== previous.turn;
+      const record = next.record !== null && next.record !== previous.record;
+      if (!lens && !turn && !record) return;
+
+      const entry = entries.get(shell);
+      const joining = !!entry && !lens && previous.turn === null;
+      if (!joining) entry?.end();
+
+      if (lens) {
+        slide = undefined;
+        const animation =
+          from &&
+          to &&
+          settle(
+            tab,
+            [
+              {
+                transformOrigin: "left",
+                transform: `translateX(${from.left - to.left}px) scaleX(${from.width / to.width})`,
+                opacity: 0.95,
+              },
+              { transformOrigin: "left", transform: "none", opacity: 1 },
+            ],
+            195,
+            { pseudoElement: "::after" },
+          );
+        if (animation) slide = { from, animation };
+      }
+      if (turn) {
+        reveal(".ac-spoken", 0, 4);
+        reveal(".ac-strip", 0, 4);
+      }
+      if (lens) reveal(".ac-panel > *", 6, 0);
+      else if (turn) reveal(".ac-plot", 6, 0);
+
+      if (joining) return;
+      if (shell.dataset.layout === "phone") {
+        reveal(".ac-grip__text", 0, 3);
+        reveal(".ac-inspector__content", 0, 3);
+      } else {
+        reveal(".ac-inspector", 7, 0);
+      }
+    },
+    stop() {
+      motion.removeEventListener("change", stop);
+      stop();
+    },
+  };
 }

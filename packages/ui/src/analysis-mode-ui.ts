@@ -61,6 +61,8 @@ export interface AnalysisModeElements {
   root: HTMLElement; // e.g. document.documentElement (sets data-analysis-mode)
   pill: HTMLElement; // active ANALYSIS MODE status banner/pill
   toggleButton: HTMLButtonElement; // toggle enter/exit button
+  /** A persistent navigation control can show the unavailable state between calls. */
+  showWhenIdle?: boolean;
   inspectButton?: HTMLButtonElement; // optional expand/collapse button for visual companion
   exitButton?: HTMLButtonElement; // explicit Exit button inside pill
   forgetButton?: HTMLButtonElement; // explicit Exit & forget button inside pill
@@ -114,11 +116,15 @@ export function createAnalysisModeController(
 
     pill.hidden = !active;
 
-    toggleButton.hidden = !callRunning;
+    toggleButton.hidden = !callRunning && !elements.showWhenIdle;
     toggleButton.disabled = !callRunning || busy;
     toggleButton.setAttribute("aria-pressed", String(active));
     toggleButton.setAttribute("aria-label", active ? "Exit analysis" : "Analysis");
-    toggleButton.title = active ? "Exit Analysis Mode" : "Enter Analysis Mode";
+    toggleButton.title = !callRunning
+      ? "Analysis is available during a supported voice call"
+      : active
+        ? "Exit Analysis Mode"
+        : "Enter Analysis Mode";
     toggleButton.dataset.state = active ? "active" : "inactive";
     if (busy) toggleButton.setAttribute("aria-busy", "true");
     else toggleButton.removeAttribute("aria-busy");

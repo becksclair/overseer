@@ -20,6 +20,16 @@ function markup(kind: SelectKind, props: Partial<SelectFieldProps>) {
   );
 }
 
+test("the effort meter supplements the selected label and leaves unknown levels ungraded", () => {
+  const choices = options(["low", "Low"], ["high", "High"], ["adaptive", "Adaptive"]);
+  const effort = (value: string) => markup("effort", { options: choices, value });
+  expect(effort("low")).toContain("Low");
+  expect(effort("low").match(/data-filled="true"/g)).toHaveLength(1);
+  expect(effort("high").match(/data-filled="true"/g)).toHaveLength(3);
+  expect(effort("adaptive")).not.toContain("ui-effort");
+  expect(effort("adaptive")).toContain("Adaptive");
+});
+
 test("offers a sample of the selected voice only when that voice was recorded", () => {
   const voices = options(["marin", "Marin"], ["coral", "Coral"]);
   const marin = markup("voice", { options: voices, value: "marin" });
