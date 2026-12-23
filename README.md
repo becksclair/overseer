@@ -1072,6 +1072,19 @@ sections of `00 System/Now.md` and open items in `Groceries.md` and `Shopping.md
 they are embedded in `Home.md`. Other links stay private. This setting grants no general
 note tool or phone-line access. Remove the setting and restart to disable it.
 
+Each source reaches the call by itself, so a slow one never holds back the others. A saved
+profile opens the call at once while Hindsight refreshes it, and only what changed follows.
+
+Her day stays current while you talk. Each time you start to speak the daemon confirms the notes,
+and asks Google Calendar and WhatsApp again if two minutes have passed. New messages and changes
+on a shared device calendar arrive as they happen. She receives only the difference, in silence:
+a moved event replaces the old time, and an item you check off or remove is marked as done.
+Nothing runs while nobody speaks, and nothing is written to disk.
+
+The next private call also learns what changed since the last one in the calendars and the open
+items of the notes. Kate and Marta share this memory. It lives in the daemon and is forgotten
+when the daemon restarts or you delete a session.
+
 On Android and iPad enable **Share calendar in private OpenAI calls** and grant calendar
 access. Android uses visible calendars. On iPad use **Choose calendars** to select the
 calendars to share. Each supported private mobile connection sends a snapshot with titles

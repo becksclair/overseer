@@ -191,7 +191,9 @@ describe("private call context slots", () => {
     slots.update(state("now", { a: "Call the garage", b: "Return the book" }));
     queue[0]!.onPartial();
     slots.update(state("now", { b: "Return the book" }));
+    expect(slots.snapshot().sources.now).toMatchObject({ partlySent: true, itemsUnsent: 1 });
     flush();
+    expect(slots.snapshot().sources.now).not.toHaveProperty("partlySent");
     const update = take();
     expect(update).toContain("replaces everything earlier");
     expect(update).not.toContain("Call the garage");

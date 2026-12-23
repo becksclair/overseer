@@ -2064,15 +2064,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           tools: () => (ctx ? inspectNormalSessionToolNames(sessionId, connection) : undefined),
           desktopAccessMode: (ctx && desktopAccess?.mode(ctx)) ?? "off",
           ambient: connection.ambient?.slots.snapshot(),
-          bytesAvailable: Object.fromEntries(
-            connection.ambient?.slots
-              .states()
-              .map(({ source, items }) => [
-                source,
-                Buffer.byteLength(items.map(({ text }) => text).join("\n")),
-              ]) ?? [],
-          ),
-          complete: connection.ambient?.slots.knowledge().complete,
           expected: options.liveContextEnabled === false ? [] : briefingSources,
           providerSessionId: connection.providerSessionId,
           recallAvailable:
@@ -9925,6 +9916,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   function confirmAmbient(sessionId: string, connection: OpenAiConnection) {
     const { ambient, providerSessionId, surroundings } = connection;
     if (!ambient || ambient.slots.held || connection.standby) return;
+    if (options.backgroundChecksEnabled === false) return;
     const now = Date.now();
     ambient.slots.prune();
     if (clockPeriod(now) !== clockPeriod(ambient.clockAtMs)) {
@@ -12093,6 +12085,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       const connection = openAiConnections.get(voiceSessionId);
       if (connection?.providerSessionId === providerSessionId) {
         connection.ambient?.slots.firstSpeech();
+        contextLedger?.speechStarted(voiceSessionId);
         confirmAmbient(voiceSessionId, connection);
         connection.scenes?.speechStarted();
       } else {

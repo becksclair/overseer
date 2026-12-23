@@ -9,16 +9,12 @@ import type {
   AmbientSourceMetrics,
 } from "./ambient-context.ts";
 
-type AmbientSnapshot = ReturnType<AmbientSlots["snapshot"]> & { startedAtMs?: number };
-type SourceMetrics = AmbientSourceMetrics & {
-  lastReadyMs?: number;
-  itemsUnsent?: number;
-  itemsOutdated?: number;
-  partlySent?: boolean;
-};
+type AmbientSnapshot = ReturnType<AmbientSlots["snapshot"]>;
 
 /** One source of the call's context, as it stood when an answer started. */
-export type AnalysisSourceAtTurn = Partial<Omit<SourceMetrics, "outcome" | "itemsDelivered">> & {
+export type AnalysisSourceAtTurn = Partial<
+  Omit<AmbientSourceMetrics, "outcome" | "itemsDelivered">
+> & {
   /** How its latest read ended. `not_ready` when no read had finished. */
   outcome: AmbientOutcome | "not_ready";
   /** Only when it differs from `outcome`. */
@@ -142,10 +138,6 @@ type LiveContext = {
   desktopAccessMode: "on" | "read" | "off";
   video: LiveVideoInspectionSnapshot;
   ambient?: AmbientSnapshot;
-  /** Size of each source's usable contents. */
-  bytesAvailable?: Partial<Record<AmbientSource, number>>;
-  /** Sources the model holds in full. */
-  complete?: readonly AmbientSource[];
   /** Sources read for every call. One that has not reported is `not_ready`. */
   expected?: readonly AmbientSource[];
   providerSessionId?: string;
@@ -275,13 +267,11 @@ const withoutContents = new Set<AnalysisSourceAtTurn["outcome"]>([
 
 function sourceAt(
   source: AmbientSource,
-  metrics: SourceMetrics | undefined,
-  { complete = [], bytesAvailable = {} }: LiveContext,
+  metrics: AmbientSourceMetrics | undefined,
   speech: SpeechStart | undefined,
 ): AnalysisSourceAtTurn {
   const outcome = metrics?.outcome ?? "not_ready";
   const held = metrics?.itemsDelivered ?? 0;
-  const { itemsUnsent, itemsOutdated } = metrics ?? {};
   const itemsAvailable = withoutContents.has(outcome) ? 0 : (metrics?.itemsAvailable ?? 0);
   // These say nothing about whether what she holds still matches the source.
   const comparable =
@@ -290,13 +280,7 @@ function sourceAt(
     outcome !== "unavailable" &&
     outcome !== "timeout" &&
     outcome !== "stale";
-  const behind =
-    comparable &&
-    (itemsUnsent !== undefined && itemsOutdated !== undefined
-      ? itemsUnsent + itemsOutdated > 0
-      : itemsAvailable
-        ? !complete.includes(source)
-        : held > 0);
+  const behind = comparable && (metrics?.itemsUnsent ?? 0) + (metrics?.itemsOutdated ?? 0) > 0;
   const before = speech?.sources.get(source);
   const heldAtSpeech = speech && (before?.held ?? 0);
   const outcomeAtSpeech = speech && (before?.outcome ?? "not_ready");
@@ -308,7 +292,7 @@ function sourceAt(
     ...(metrics?.deliveries && metrics.sentBeforeFirstSpeech !== undefined
       ? [["sentBeforeFirstSpeech", metrics.sentBeforeFirstSpeech]]
       : []),
-  ]) as Partial<SourceMetrics>;
+  ]) as Partial<AmbientSourceMetrics>;
   return {
     ...recorded,
     outcome,
@@ -323,7 +307,7 @@ function sourceAt(
             ? "during_turn"
             : "before_speech",
     itemsAvailable,
-    bytesAvailable: itemsAvailable ? (bytesAvailable[source] ?? 0) : 0,
+    bytesAvailable: itemsAvailable ? (metrics?.bytesAvailable ?? 0) : 0,
     ...(heldAtSpeech !== undefined && { itemsHeldAtSpeech: heldAtSpeech }),
     itemsHeldAtAnswer: held,
   };
@@ -342,7 +326,7 @@ function ambientAt(
   const sent = { bytes: 0, bytesRepeated: 0, itemsRepeated: 0, superseded: 0 };
   for (const source of new Set([...expected, ...reported])) {
     const metrics = ambient.sources[source];
-    sources[source] = sourceAt(source, metrics, live, speech);
+    sources[source] = sourceAt(source, metrics, speech);
     sent.bytes += metrics?.bytesSent ?? 0;
     sent.bytesRepeated += metrics?.bytesRepeated ?? 0;
     sent.itemsRepeated += metrics?.itemsRepeated ?? 0;
@@ -351,10 +335,8 @@ function ambientAt(
   return {
     device,
     firstSpeechMs,
-    ...(startedAtMs !== undefined && {
-      ...(speech && { speechMs: speech.at - startedAtMs }),
-      answerMs: at - startedAtMs,
-    }),
+    ...(speech && { speechMs: speech.at - startedAtMs }),
+    answerMs: at - startedAtMs,
     sinceDaemonStart,
     sent,
     sources,

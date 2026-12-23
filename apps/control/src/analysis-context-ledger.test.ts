@@ -296,12 +296,6 @@ function ambientCall(options: { totals?: AmbientTotals; device?: "desktop" | "ph
     () => ({
       ...live,
       ambient: slots.snapshot(),
-      bytesAvailable: Object.fromEntries(
-        slots
-          .states()
-          .map(({ source, items }) => [source, items.map(({ text }) => text).join("\n").length]),
-      ),
-      complete: slots.knowledge().complete,
       expected: ["card", "recall"],
     }),
     () => now,
@@ -557,24 +551,12 @@ test("a readout nobody asked for has no start of speech", () => {
 });
 
 test("counts of what differs decide late, and times place the turn within the call", () => {
-  const { slots, update, flush, wait } = ambientCall();
+  const { update, flush, wait } = ambientCall();
   update("calendar", "fresh", ["Lunch at 14:00"]);
   flush();
-  let differs = { itemsUnsent: 1, itemsOutdated: 1, lastReadyMs: 60, partlySent: true };
-  ledger.close();
-  ledger = new AnalysisContextLedger(
-    () => ({
-      ...live,
-      ambient: {
-        ...slots.snapshot(),
-        startedAtMs: 1_000,
-        sources: { calendar: { ...slots.snapshot().sources.calendar!, ...differs } },
-      },
-    }),
-    () => wait(0),
-  );
   wait(100);
   start("user");
+  update("calendar", "fresh", ["Lunch at 15:00"]);
   wait(100);
   start("assistant");
   expect(ledger.inspect("s").atTurn).toMatchObject({
@@ -582,15 +564,15 @@ test("counts of what differs decide late, and times place the turn within the ca
     ambient: {
       speechMs: 100,
       answerMs: 200,
-      sources: { calendar: { delivery: "late", ...differs } },
+      sources: {
+        calendar: { delivery: "late", itemsUnsent: 1, itemsOutdated: 1, lastReadyMs: 100 },
+      },
     },
   });
-  differs = { ...differs, itemsUnsent: 0, itemsOutdated: 0, partlySent: false };
   wait(50);
-  slots.clear("calendar");
   flush();
   expect(ledger.inspect("s")).toMatchObject({
-    now: { ambient: { sources: { calendar: { delivery: "nothing" } } } },
+    now: { ambient: { sources: { calendar: { itemsHeldAtAnswer: 1 } } } },
     deliveredLater: [{ source: "calendar", deliveries: 1, latestAfterMs: 50 }],
   });
 });

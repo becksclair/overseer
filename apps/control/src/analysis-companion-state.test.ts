@@ -662,14 +662,14 @@ describe("AnalysisCompanionStateManager", () => {
       recallAvailable: true,
       video: { activeSource: "camera", cameraActive: true },
       expected: briefingSources,
-      complete: ["groceries"],
       ambient: {
+        startedAtMs: 0,
         device: "watch",
         firstSpeechMs: undefined,
         sinceDaemonStart: undefined,
         sources: {
           groceries: { ...metrics, outcome: "offline", itemsAvailable: 2, itemsDelivered: 2 },
-          whatsapp: { ...metrics, outcome: "fresh", itemsAvailable: 1 },
+          whatsapp: { ...metrics, outcome: "fresh", itemsAvailable: 1, itemsUnsent: 1 },
           deviceCalendar: { ...metrics, outcome: "timeout" },
           shopping: { ...metrics, outcome: "empty" },
           card: { ...metrics, outcome: "disabled" },

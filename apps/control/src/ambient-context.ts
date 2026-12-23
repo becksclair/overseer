@@ -124,10 +124,11 @@ export interface AmbientContext {
 
 /** Counts, sizes and timings only. No content, titles, names or IDs. */
 export type AmbientSourceMetrics = {
-  /** Absent until the source reports for the first time. */
+  /** Absent until the source reports, and again after a recheck until it has. */
   outcome?: AmbientOutcome;
-  /** From call start. */
+  /** First and latest report, from call start. */
   readyMs?: number;
+  lastReadyMs?: number;
   /** First and latest time the contents reached the provider socket, from call start. */
   sentMs?: number;
   lastSentMs?: number;
@@ -138,8 +139,14 @@ export type AmbientSourceMetrics = {
   /** Absent until the first speech. */
   sentBeforeFirstSpeech?: boolean;
   itemsAvailable: number;
+  bytesAvailable?: number;
   /** Items in what the model currently holds. */
   itemsDelivered: number;
+  /** Current items the model lacks, and items it holds that are no longer current. */
+  itemsUnsent?: number;
+  itemsOutdated?: number;
+  /** Part of an unfinished message is out. */
+  partlySent?: boolean;
   deliveries: number;
   bytesSent: number;
   /** Items and bytes sent before in this call and sent again, as after compaction. */
@@ -282,6 +289,11 @@ const version = (item: AmbientItem) => item.version ?? item.text;
 const versions = (contents: Contents) => new Set([...contents.values()].map(version));
 const byKey = (items: readonly AmbientItem[]): Contents =>
   new Map(items.map((item) => [item.key, item]));
+/** How many of `items` the others lack, or hold in another version. */
+const missing = (items: Contents, others: Contents) => {
+  const held = versions(others);
+  return [...versions(items)].filter((value) => !held.has(value)).length;
+};
 const none: ReadonlySet<string> = new Set();
 const whole = (brief: string, texts: string[] = []) => ({
   brief,
@@ -331,7 +343,8 @@ export class AmbientSlots implements AmbientContext {
     // An earlier read that took longer says nothing new.
     if (slot.state && state.observedAtMs < slot.state.observedAtMs) return;
     const { metrics } = slot;
-    metrics.readyMs ??= this.#elapsed();
+    metrics.lastReadyMs = this.#elapsed();
+    metrics.readyMs ??= metrics.lastReadyMs;
     if (state.latencyMs !== undefined) metrics.latencyMs = state.latencyMs;
     if (inconclusive.has(state.outcome)) {
       const failed = state.outcome === "unavailable" || state.outcome === "timeout";
@@ -364,6 +377,8 @@ export class AmbientSlots implements AmbientContext {
       if (!slot) continue;
       this.#abandon(slot);
       slot.state = undefined;
+      slot.metrics.outcome = undefined;
+      slot.metrics.itemsAvailable = 0;
     }
     this.#resume();
   }
@@ -467,12 +482,22 @@ export class AmbientSlots implements AmbientContext {
   snapshot() {
     const firstSpeechMs = this.#firstSpeechMs;
     const sources: Partial<Record<AmbientSource, AmbientSourceMetrics>> = {};
-    for (const { source, metrics, sentBeforeFirstSpeech } of this.#slots.values())
-      sources[source] = {
-        ...metrics,
-        ...(firstSpeechMs !== undefined && { sentBeforeFirstSpeech }),
+    for (const slot of this.#slots.values()) {
+      const { state, delivered } = slot;
+      const current = byKey(state?.items ?? []);
+      sources[slot.source] = {
+        ...slot.metrics,
+        ...(state && {
+          bytesAvailable: Buffer.byteLength(state.items.map(({ text }) => text).join("\n")),
+          itemsUnsent: missing(current, delivered),
+          itemsOutdated: missing(delivered, current),
+        }),
+        ...(slot.partial && { partlySent: true }),
+        ...(firstSpeechMs !== undefined && { sentBeforeFirstSpeech: slot.sentBeforeFirstSpeech }),
       };
+    }
     return {
+      startedAtMs: this.#startedAt,
       device: this.options.device,
       firstSpeechMs,
       sinceDaemonStart: structuredClone(this.options.totals),
