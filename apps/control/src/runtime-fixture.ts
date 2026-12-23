@@ -654,6 +654,7 @@ export async function localCallFixture(
     | "whatsappRead"
     | "whatsappEnabled"
     | "judgeWhatsAppReply"
+    | "liveContextEnabled"
     | "liveContextPreconnectBudgetMs"
     | "hindsight"
   > & { startupReads?: boolean },

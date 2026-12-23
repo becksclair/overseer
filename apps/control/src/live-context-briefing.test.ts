@@ -8,6 +8,8 @@ import {
   PERSONAL_REFERENCE_NOTE_PATH,
 } from "./personal-reference-tool.ts";
 import { NOW_FOLLOWUP_NOTE_PATH } from "./now-followup-tool.ts";
+import { AmbientSlots, type AmbientMessage } from "./ambient-context.ts";
+import type { OwnerCardEntries, OwnerCardRefresh } from "./hindsight-collective.ts";
 import {
   formatHindsightMemories,
   LiveContextBriefingBuilder,
@@ -17,42 +19,226 @@ import {
   summarizeNowFollowups,
   summarizePersonalReference,
   type LiveContextFixture,
+  type OwnerBriefingSources,
 } from "./live-context-briefing.ts";
 
-describe("owner Live startup briefing", () => {
-  test("compaction includes a card that settles just after the briefing deadline", async () => {
-    const pending = Promise.withResolvers<void>();
-    let fact = "Old fact";
-    const builder = new LiveContextBriefingBuilder({
-      ownerCard: {
-        current: () => [{ text: fact, authority: "generated" }],
-        refresh: () => pending.promise,
+type CallInput = Parameters<LiveContextBriefingBuilder["prepareOwnerBriefing"]>[0];
+/** Start a call whose messages reach the model at once. `sent` is what followed its instructions. */
+async function startCall(builder: LiveContextBriefingBuilder, input: Partial<CallInput> = {}) {
+  const sent: AmbientMessage[] = [];
+  const slots = new AmbientSlots({
+    locale: input.locale ?? "en",
+    send(message) {
+      if (!message.isCurrent()) return;
+      sent.push(message);
+      message.onSent();
+    },
+  });
+  const call = { sessionId: "s", personaId: "sky", ...input, slots };
+  const briefing = await builder.prepareOwnerBriefing(call);
+  slots.started(briefing.included);
+  const reread = (fresh = false) =>
+    Promise.all(builder.read({ ...call, fresh }, (state) => slots.update(state)).values());
+  return { briefing, slots, sent, reread };
+}
+const generated = (...facts: string[]): OwnerCardEntries =>
+  facts.map((text) => ({ text, authority: "generated" }));
+/** The profile store hands out the same entries until they change. */
+const profile = (refresh: () => Promise<OwnerCardRefresh>, ...facts: string[]) => {
+  const entries = generated(...facts);
+  return { current: () => entries, refresh };
+};
+const settled = () => new Promise((resolve) => setTimeout(resolve, 0));
+const after = <T>(ms: number, value: T) =>
+  new Promise<T>((resolve) => {
+    setTimeout(resolve, ms, value);
+  });
+/** Notes by path, each with its own delay. */
+const notes = (files: Record<string, [ms: number, text: string]>) =>
+  ({
+    bind: () => ({
+      invoke: async (_: string, { path }: { path: string }) => {
+        const [ms, text] = files[path] ?? [0, ""];
+        return after(ms, { kind: "untrusted", data: { text } });
+      },
+    }),
+  }) as never;
+
+/** When each text reaches the call, on a clock that moves 1 ms at a time. */
+async function arrivals(sources: OwnerBriefingSources, texts: string[], compactedAt?: number) {
+  jest.useFakeTimers();
+  try {
+    let now = 0;
+    let seen: Record<string, number> = {};
+    const mark = (brief = "") => {
+      for (const text of texts) if (brief.includes(text)) seen[text] ??= now;
+    };
+    const slots = new AmbientSlots({
+      locale: "en",
+      send(message) {
+        if (!message.isCurrent()) return;
+        mark(message.brief);
+        message.onSent();
       },
     });
-    jest.useFakeTimers();
-    try {
-      const briefing = builder.prepareOwnerBriefing({
-        sessionId: "s",
-        personaId: "sky",
-        refresh: true,
-      });
-      jest.advanceTimersByTime(4_001);
-      fact = "Updated fact";
-      pending.resolve();
-      const result = await briefing;
-      expect(result.instructionsBlock).toContain("Updated fact");
-      expect(result.instructionsBlock).not.toContain("Old fact");
-      expect(result.coveredAreas).toContain("memory");
-      expect((await Promise.all(result.lateBriefs)).filter((item) => item !== undefined)).toEqual(
-        [],
-      );
-    } finally {
-      jest.useRealTimers();
+    const builder = new LiveContextBriefingBuilder(sources);
+    const call = { sessionId: "s", personaId: "sky", slots };
+    void builder.prepareOwnerBriefing(call).then((briefing) => {
+      seen.started = now;
+      mark(briefing.instructionsBlock);
+      slots.started(briefing.included);
+    });
+    for (; now < 1_200 + (compactedAt ?? 0); now++) {
+      for (let i = 0; i < 60; i++) await Promise.resolve();
+      if (now === compactedAt) {
+        seen = {};
+        slots.compacted();
+        builder.read({ ...call, fresh: true }, (state) => slots.update(state));
+      }
+      jest.advanceTimersByTime(1);
     }
+    return seen;
+  } finally {
+    jest.useRealTimers();
+  }
+}
+
+describe("no source waits for another", () => {
+  test("a cached card opens the call while its unchanged refresh takes 950 ms", async () => {
+    const seen = await arrivals(
+      {
+        ownerCard: profile(() => after(950, "unchanged" as const), "CARD"),
+      },
+      ["CARD"],
+    );
+    expect(seen.started).toBeLessThan(5);
+    expect(seen.CARD).toBe(seen.started!);
   });
 
-  test("only private Kate and Marta receive the whole owner card, even when refresh is slow", async () => {
-    const refresh = Promise.withResolvers<void>();
+  test("after compaction the card does not wait for a slow recall", async () => {
+    let reads = 0;
+    const seen = await arrivals(
+      {
+        ownerCard: profile(() => after(12, "fresh" as const), "CARD"),
+        recallHindsight: () => after(350, [{ text: `RECALL ${++reads}` }]),
+      },
+      ["CARD", "RECALL 1", "RECALL 2"],
+      1_000,
+    );
+    expect(seen.CARD! - 1_000).toBeLessThan(15);
+    // The copy still held goes back at once, and its new version follows.
+    expect(seen["RECALL 1"]! - 1_000).toBeLessThan(5);
+    expect(seen["RECALL 2"]! - 1_000).toBeWithin(350, 360);
+  });
+
+  test("groceries do not wait for the shopping list", async () => {
+    const seen = await arrivals(
+      {
+        dashboardRead: () =>
+          notes({
+            "Home.md": [0, "![[Groceries]]\n![[Shopping]]"],
+            "Groceries.md": [10, "## Need Soon\n- [ ] MILK"],
+            "Shopping.md": [310, "## Urgent\n- [ ] LAMP"],
+          }),
+      },
+      ["MILK", "LAMP"],
+    );
+    // Without a profile to open with, startup may use its whole budget.
+    expect(seen.started).toBeWithin(310, 320);
+    const withCard = await arrivals(
+      {
+        ownerCard: profile(() => after(5, "fresh" as const), "CARD"),
+        dashboardRead: () =>
+          notes({
+            "Home.md": [0, "![[Groceries]]\n![[Shopping]]"],
+            "Groceries.md": [10, "## Need Soon\n- [ ] MILK"],
+            "Shopping.md": [310, "## Urgent\n- [ ] LAMP"],
+          }),
+      },
+      ["MILK", "LAMP"],
+    );
+    expect(withCard.started).toBeLessThan(35);
+    expect(withCard.MILK).toBeLessThan(35);
+    expect(withCard.LAMP).toBeWithin(310, 320);
+  });
+});
+
+describe("what a refresh of the profile adds", () => {
+  const cases: [string, OwnerCardRefresh, string[], RegExp[]][] = [
+    ["nothing when it is unchanged", "unchanged", ["Hikes", "Paints"], []],
+    ["nothing when it fails offline", "offline", ["Hikes", "Paints"], []],
+    [
+      "only the difference",
+      "fresh",
+      ["Hikes", "Dives"],
+      [/New: \(inferred\) Dives[\s\S]*No longer current: \(inferred\) Paints/],
+    ],
+    ["a withdrawal that repeats nothing", "cleared", [], [/Disregard everything earlier/]],
+  ];
+  test.each(cases)("%s", async (_, outcome, next, expected) => {
+    const refresh = Promise.withResolvers<OwnerCardRefresh>();
+    let entries = generated("Hikes", "Paints");
+    const { briefing, sent, slots } = await startCall(
+      new LiveContextBriefingBuilder({
+        ownerCard: { current: () => entries, refresh: () => refresh.promise },
+      }),
+    );
+    expect(briefing.instructionsBlock).toContain("Hikes");
+    expect(slots.snapshot().sources.card).toMatchObject({ outcome: "cached", path: "startup" });
+    if (outcome === "fresh" || outcome === "cleared") entries = generated(...next);
+    refresh.resolve(outcome);
+    await settled();
+    expect(sent.map(({ brief }) => brief)).toEqual(
+      expected.map((text) => expect.stringMatching(text)),
+    );
+    expect(sent.some(({ brief }) => brief.includes("Hikes"))).toBeFalse();
+    expect(slots.snapshot().sources.card?.outcome).toBe(outcome);
+  });
+});
+
+describe("a repeated recall", () => {
+  test("keeps an empty answer briefly, never a failure, and sees a memory saved meanwhile", async () => {
+    let now = Date.parse("2026-12-23T10:00:00Z");
+    let calls = 0;
+    let saved = 0;
+    let answer: { text: string }[] | undefined = [];
+    const builder = new LiveContextBriefingBuilder({
+      now: () => now,
+      recallRevision: () => saved,
+      async recallHindsight() {
+        calls++;
+        if (!answer) throw new Error("offline");
+        return answer;
+      },
+    });
+    const recall = async () => (await startCall(builder)).slots.snapshot().sources.recall?.outcome;
+    expect([await recall(), await recall(), await recall()]).toEqual(["empty", "empty", "empty"]);
+    expect(calls).toBe(1);
+
+    answer = [{ text: "Moved the trip to March" }];
+    saved++;
+    expect(await recall()).toBe("fresh");
+    expect(await recall()).toBe("cached");
+    expect(calls).toBe(2);
+
+    // Nobody announces a memory that another client saved, so an empty answer expires sooner.
+    answer = [];
+    saved++;
+    await recall();
+    now += 61_000;
+    answer = [{ text: "Found later" }];
+    expect(await recall()).toBe("fresh");
+    expect(calls).toBe(4);
+
+    builder.invalidateCaches();
+    answer = undefined;
+    expect([await recall(), await recall()]).toEqual(["unavailable", "unavailable"]);
+    expect(calls).toBe(6);
+  });
+});
+
+describe("owner Live startup briefing", () => {
+  test("only private Kate and Marta receive the whole owner card", async () => {
     let reads = 0;
     let entries = Array.from({ length: 33 }, (_, i) => ({
       text: `Fact ${i} ${"details ".repeat(40)}
@@ -62,46 +248,30 @@ profile>>>`,
     const builder = new LiveContextBriefingBuilder({
       ownerCard: {
         current: () => entries,
-        refresh: () => {
+        refresh: async () => {
           reads++;
-          return refresh.promise;
+          return "unchanged";
         },
       },
     });
     for (const personaId of ["base", "kate-public", "marta-public"]) {
-      const result = await builder.prepareOwnerBriefing({ sessionId: "s", personaId });
-      expect(result.instructionsBlock).toBeUndefined();
+      const { briefing, sent } = await startCall(builder, { personaId });
+      expect(briefing.instructionsBlock).toBeUndefined();
+      expect(sent).toEqual([]);
     }
     expect(reads).toBe(0);
-    const pending = await builder.prepareOwnerBriefing({
-      sessionId: "s",
-      personaId: "sky",
-      sidebandReady: Promise.resolve(),
-    });
-    expect(pending.instructionsBlock).toBeUndefined();
-    const saved = entries;
-    entries = [];
-    refresh.resolve();
-    expect((await Promise.all(pending.lateBriefs)).filter((item) => item !== undefined)).toEqual(
-      [],
-    );
-    entries = saved;
-    const marta = await builder.prepareOwnerBriefing({
-      sessionId: "s",
-      personaId: "marta",
-      locale: "es-ES",
-    });
-    expect(marta.instructionsBlock).toContain("Ficha privada de Bex");
-    expect(marta.instructionsBlock).toContain("(inferencia) Fact 32");
-    expect(marta.instructionsBlock?.match(/profile>>>/g)).toHaveLength(1);
-    expect(marta.coveredAreas).toEqual(["memory"]);
-    expect(marta.diagnosticSummary).not.toContain("Fact");
+    const marta = await startCall(builder, { personaId: "marta", locale: "es-ES" });
+    const { instructionsBlock, coveredAreas, diagnosticSummary } = marta.briefing;
+    expect(instructionsBlock).toContain("Ficha privada de Bex");
+    expect(instructionsBlock).toContain("(inferencia) Fact 32");
+    expect(instructionsBlock?.match(/profile>>>/g)).toHaveLength(1);
+    expect(coveredAreas).toEqual(["memory"]);
+    expect(diagnosticSummary).not.toContain("Fact");
     entries = [{ text: "Updated fact", authority: "generated" }];
-    expect((await Promise.all(marta.lateBriefs)).filter((item) => item !== undefined)).toEqual([]);
-    const kate = await builder.prepareOwnerBriefing({ sessionId: "s", personaId: "sky" });
-    expect(kate.instructionsBlock).toContain("(inferred) Updated fact");
-    expect((await Promise.all(kate.lateBriefs)).filter((item) => item !== undefined)).toEqual([]);
-    expect(reads).toBe(3);
+    const kate = await startCall(builder, { sidebandReady: Promise.resolve() });
+    expect(kate.briefing.instructionsBlock).toContain("(inferred) Updated fact");
+    expect([...marta.sent, ...kate.sent]).toEqual([]);
+    expect(reads).toBe(2);
   });
 
   test("idle preparation only reads local notes, revalidates edits and never crosses session or reset", async () => {
@@ -161,17 +331,13 @@ profile>>>`,
       brainRule: "Use the owner's active project.",
       recallHindsight: () => memory.promise,
     });
-    const pending = builder.prepareOwnerBriefing({
-      sessionId: "one",
-      sidebandReady: ready.promise,
-    });
+    const pending = startCall(builder, { sidebandReady: ready.promise });
     ready.resolve();
-    const startup = await pending;
-    expect(startup.instructionsBlock).toContain("active project");
+    const { briefing, sent } = await pending;
+    expect(briefing.instructionsBlock).toContain("active project");
     memory.resolve([{ text: "The project is a garden renovation.", domain: "shared" }]);
-    expect(
-      (await Promise.all(startup.lateBriefs)).filter((item) => item !== undefined),
-    ).toMatchObject([
+    await settled();
+    expect(sent).toMatchObject([
       { trust: "owner_memory", brief: expect.stringContaining("garden renovation") },
     ]);
   });
@@ -366,10 +532,9 @@ profile>>>`,
       listLearnedProcedures: () => ["release-vesper", "check-pr-ci"],
     });
 
-    const briefing = await builder.prepareOwnerBriefing({
-      sessionId: "s-live",
+    const { briefing, sent } = await startCall(builder, {
+      personaId: undefined,
       timeZone: "Europe/Madrid",
-      locale: "en",
     });
 
     expect(briefing.instructionsBlock).toBeDefined();
@@ -413,33 +578,24 @@ profile>>>`,
     expect(briefing.greetingHint).toContain("morning");
     expect(briefing.greetingHint).toContain("stressed or drained");
     expect(briefing.greetingHint).toContain("delete the legacy retry shim");
-    expect((await Promise.all(briefing.lateBriefs)).filter((item) => item !== undefined)).toEqual(
-      [],
-    );
+    expect(sent).toEqual([]);
   });
 
-  test("does not block startup on slow async sources and delivers them via lateBriefs with owner_memory trust", async () => {
+  test("does not block startup on slow async sources and delivers them later with owner_memory trust", async () => {
+    const recall = Promise.withResolvers<[{ text: string; domain: string }]>();
     const builder = new LiveContextBriefingBuilder({
       preconnectBudgetMs: 25,
-      recallHindsight: async () => {
-        await Bun.sleep(60);
-        return [{ text: "Bex loves oat-milk cortados at Toma Cafe.", domain: "private:kate" }];
-      },
+      recallHindsight: () => recall.promise,
     });
-
-    const started = Date.now();
-    const briefing = await builder.prepareOwnerBriefing({
-      sessionId: "s-slow",
-      timeZone: "Europe/Madrid",
-    });
-    expect(Date.now() - started).toBeLessThan(150);
+    const { briefing, sent } = await startCall(builder, { timeZone: "Europe/Madrid" });
     expect(briefing.instructionsBlock).toBeUndefined();
     expect(briefing.hasUntrustedExternal).toBe(false);
 
-    const late = (await Promise.all(briefing.lateBriefs)).filter((item) => item !== undefined);
-    expect(late).toHaveLength(1);
-    expect(late[0]!.trust).toBe("owner_memory");
-    expect(late[0]!.brief).toContain("Toma Cafe");
+    recall.resolve([{ text: "Bex loves oat-milk cortados at Toma Cafe.", domain: "private:kate" }]);
+    await settled();
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.trust).toBe("owner_memory");
+    expect(sent[0]!.brief).toContain("Toma Cafe");
   });
 
   test("returns undefined briefing when no owner context sources have content", async () => {
@@ -572,15 +728,13 @@ profile>>>`,
     expect(briefing.greetingHint).toContain("hace 10 h");
     expect(briefing.greetingHint).toContain("sonaba cansada o agobiada");
 
-    const refresh = await builder.prepareOwnerBriefing({
-      sessionId: "s-es",
-      locale: "es-ES",
-      refresh: true,
-    });
-    expect(refresh.instructionsBlock).toContain("Contexto actualizado");
-    expect(refresh.instructionsBlock).toContain("Decidir si borrar el retry shim");
-    expect(refresh.instructionsBlock).not.toContain("al empezar la llamada");
-    expect(refresh.greetingHint).toBeUndefined();
+    const call = await startCall(builder, { timeZone: "Europe/Madrid", locale: "es-ES" });
+    call.slots.compacted();
+    await call.reread(true);
+    const restored = call.sent.map(({ brief }) => brief).join("\n");
+    expect(restored).toContain("Sustituye a todo lo anterior de esta fuente.");
+    expect(restored).toContain("Decidir si borrar el retry shim");
+    expect(restored).toContain("Contestar a Marco sobre el domingo");
 
     // Accent-insensitive Spanish recall + Spanish stop-word filtering
     expect(matchFixtureHindsightRecall(fixture, "Me escribio Sara por el finde")).toHaveLength(1);
@@ -595,7 +749,7 @@ profile>>>`,
     ).toEqual([]);
   });
 
-  test("marks Obsidian/Now.md/T3 as untrusted in startup and lateBriefs, splits coveredAreas, and isolates empty fixture arrays from live backends", async () => {
+  test("marks Obsidian/Now.md/T3 as untrusted at startup and later, splits coveredAreas, and isolates empty fixture arrays from live backends", async () => {
     let liveHindsightCalled = false;
     let liveT3Called = false;
     let liveCalendarCalled = false;
@@ -691,13 +845,13 @@ profile>>>`,
         },
       },
     });
-    const slowBriefing = await slowPersonal.prepareOwnerBriefing({ sessionId: "s-slow-personal" });
-    const late = (await Promise.all(slowBriefing.lateBriefs)).filter((item) => item !== undefined);
-    expect(late).toHaveLength(2);
-    expect(late.every((entry) => entry.trust === "untrusted")).toBe(true);
+    const { sent } = await startCall(slowPersonal, { personaId: undefined });
+    await Bun.sleep(80);
+    expect(sent.map(({ source }) => source).toSorted()).toEqual(["now", "threads"]);
+    expect(sent.every(({ trust }) => trust === "untrusted")).toBe(true);
   });
 
-  test("computes coveredAreas, includedFingerprints, and hasUntrustedExternal strictly from surviving lines and separates workGraph from t3_threads", async () => {
+  test("computes coveredAreas, included items, and hasUntrustedExternal strictly from surviving lines, sends the rest later, and separates workGraph from t3_threads", async () => {
     const nowMs = Date.parse("2026-12-19T08:45:00.000Z");
 
     // 1. WorkGraph / SessionPlan alone must taint capture (hasUntrustedExternal = true)
@@ -723,7 +877,7 @@ profile>>>`,
     expect(planOnly.hasUntrustedExternal).toBe(true);
 
     // 2. When a large briefing hits section / MAX_OWNER_BRIEFING_BYTES caps, clipped facts
-    //    must NOT pollute includedFingerprints and clipped areas must NOT appear in coveredAreas.
+    //    must NOT count as included and clipped areas must NOT appear in coveredAreas.
     const longMemories = Array.from({ length: 10 }, (_, i) => ({
       text: `Memory item ${i} ${"x".repeat(165)}`,
       domain: "relationship:kate",
@@ -782,36 +936,48 @@ profile>>>`,
         seededEpisodes: longEpisodes,
       },
     });
-    const clipped = await clippedBuilder.prepareOwnerBriefing({
-      sessionId: "s-clipped",
-      timeZone: "Europe/Madrid",
-      locale: "en",
-    });
+    const {
+      briefing: clipped,
+      sent: rest,
+      slots,
+    } = await startCall(clippedBuilder, { personaId: undefined, timeZone: "Europe/Madrid" });
+    const isIncluded = (text: string) =>
+      [...clipped.included.values()].flat().some((item) => item.text.includes(text));
     const block = clipped.instructionsBlock!;
     expect(Buffer.byteLength(block, "utf8")).toBeLessThanOrEqual(MAX_OWNER_BRIEFING_BYTES);
     // Clipped later reminders did not survive into instructionsBlock -> must not be marked covered!
     expect(block).not.toContain("Clipped evening coffee beans reminder");
     expect(clipped.coveredAreas).not.toContain("reminders");
-    // Clipped memories must NOT be fingerprinted.
+    // Clipped memories must NOT count as included.
     let droppedMemories = 0;
     for (const mem of longMemories) {
-      const fp = normalizeBriefFingerprint(mem.text);
       if (!block.includes(mem.text.slice(0, 40))) {
         droppedMemories += 1;
-        expect(clipped.includedFingerprints.has(fp)).toBe(false);
+        expect(isIncluded(mem.text.slice(0, 40))).toBe(false);
       }
     }
     expect(droppedMemories).toBeGreaterThan(0);
-    // Clipped calendar events must NOT be fingerprinted, and if all calendar lines drop, calendar is uncovered.
+    // Clipped calendar events must NOT count as included, and if all calendar lines drop, calendar is uncovered.
     if (!block.includes("Clipped Afternoon Architecture Review 0")) {
       expect(clipped.coveredAreas).not.toContain("calendar");
     }
     for (let i = 0; i < 6; i += 1) {
-      const title = `Clipped Afternoon Architecture Review ${i} ${"c".repeat(60)}`;
-      if (!block.includes(`Clipped Afternoon Architecture Review ${i} `)) {
-        expect(clipped.includedFingerprints.has(normalizeBriefFingerprint(title))).toBe(false);
-      }
+      const title = `Clipped Afternoon Architecture Review ${i} `;
+      if (!block.includes(title)) expect(isIncluded(title)).toBe(false);
     }
+    // Nothing is lost: what did not fit follows as soon as the call is up.
+    const everything = block + rest.map(({ brief }) => brief).join("\n");
+    for (let i = 0; i < 10; i++) {
+      expect(everything).toContain(`Memory item ${i} `);
+      expect(everything).toContain(`Waiting item ${i} `);
+    }
+    for (let i = 0; i < 6; i++) {
+      expect(everything).toContain(`Rule ${i} `);
+      expect(everything).toContain(`Architecture Review ${i} `);
+      expect(everything).toContain(`Waiting T3 thread ${i} `);
+    }
+    expect(everything).toContain("Clipped evening coffee beans reminder");
+    expect(slots.knowledge().partial).toEqual([]);
   });
 });
 
@@ -820,10 +986,7 @@ test("a fast private card releases startup and another late source can arrive du
   const file = Promise.withResolvers<string>();
   const builder = new LiveContextBriefingBuilder({
     preconnectBudgetMs: 60_000,
-    ownerCard: {
-      current: () => [{ authority: "generated", text: "Enjoys hiking." }],
-      refresh: async () => "fresh",
-    },
+    ownerCard: profile(async () => "fresh", "Enjoys hiking."),
     recallHindsight: () => recall.promise,
     personalReference: () => ({
       briefingRevision: () => file.promise,
@@ -833,39 +996,37 @@ test("a fast private card releases startup and another late source can arrive du
         }) as never,
     }),
   });
-  const result = await builder.prepareOwnerBriefing({ sessionId: "kate", personaId: "sky" });
-  expect(result.instructionsBlock).toContain("Enjoys hiking.");
-  expect(result.startupSources).toContain("card");
+  const { briefing, sent, slots } = await startCall(builder);
+  expect(briefing.instructionsBlock).toContain("Enjoys hiking.");
+  expect(briefing.included.has("card")).toBeTrue();
   file.resolve("updated");
-  const ready = Promise.withResolvers<string>();
-  for (const task of result.lateBriefs)
-    void task.then((item) => {
-      if (item) ready.resolve(item.brief);
-    });
-  expect(await ready.promise).toContain("summer walks");
+  await settled();
+  expect(sent.map(({ brief }) => brief)).toEqual([expect.stringContaining("summer walks")]);
   recall.resolve([]);
-  expect(result.delivery.snapshot().sources.card?.outcome).toBe("fresh");
+  await settled();
+  // The refresh reported in the same millisecond as the cached copy.
+  expect(slots.snapshot().sources).toMatchObject({
+    card: { outcome: "unchanged", sentOutcome: "fresh" },
+    recall: { outcome: "empty" },
+  });
 });
 
-test("a ready memory releases startup during a slow card refresh", async () => {
-  const request = Promise.withResolvers<void>();
+test("without a cached card, a ready memory releases startup during a slow refresh", async () => {
+  const request = Promise.withResolvers<OwnerCardRefresh>();
+  let entries: OwnerCardEntries = [];
   const builder = new LiveContextBriefingBuilder({
     preconnectBudgetMs: 60_000,
-    ownerCard: {
-      current: () => [{ authority: "generated", text: "Likes hiking." }],
-      refresh: () => request.promise,
-    },
+    ownerCard: { current: () => entries, refresh: () => request.promise },
     recallHindsight: async () => [
       { text: "She is planning a cottage renovation.", domain: "shared" },
     ],
   });
-  const result = await builder.prepareOwnerBriefing({ sessionId: "kate", personaId: "marta" });
-  expect(result.instructionsBlock).toContain("cottage renovation");
-  expect(result.instructionsBlock).not.toContain("Likes hiking");
-  request.resolve();
-  expect(
-    (await Promise.all(result.lateBriefs)).some((item) => item?.brief.includes("Likes hiking")),
-  ).toBeTrue();
+  const { briefing, sent } = await startCall(builder, { personaId: "marta" });
+  expect(briefing.instructionsBlock).toContain("cottage renovation");
+  entries = generated("Likes hiking.");
+  request.resolve("fresh");
+  await settled();
+  expect(sent.map(({ brief }) => brief)).toEqual([expect.stringContaining("Likes hiking")]);
 });
 
 test("a private dashboard follows only active, allowlisted lists and revalidates completion", async () => {
@@ -893,7 +1054,7 @@ test("a private dashboard follows only active, allowlisted lists and revalidates
     expect((await prepare("base")).instructionsBlock).toBeUndefined();
     const first = await prepare("sky");
     expect(first.hasUntrustedExternal).toBeTrue();
-    expect(first.startupSources).toContain("errands");
+    expect([...first.included.keys()]).toEqual(["groceries", "shopping", "now"]);
     expect(first.instructionsBlock).toContain("Follow lunch plan");
     expect(first.instructionsBlock).toContain("Return the book");
     expect(first.instructionsBlock).toContain("Lamp");

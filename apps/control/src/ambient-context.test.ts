@@ -25,7 +25,7 @@ function call(options: { locale?: "en" | "es-ES"; totals?: AmbientTotals } = {})
     queue,
     at: (ms: number) => (now = ms),
     flush() {
-      for (const message of queue.splice(0)) {
+      for (let message = queue.shift(); message; message = queue.shift()) {
         if (!message.isCurrent()) continue;
         sent.push(message.brief);
         message.onSent();
@@ -47,6 +47,26 @@ const state = (
   ...extra,
 });
 
+const event = (
+  key: string,
+  text: string,
+  version = text,
+  untilMs?: number,
+): AmbientState["items"][number] => ({ key, text, version, untilMs });
+const agenda = (source: AmbientSource, items: AmbientState["items"]) =>
+  state(source, {}, { outcome: "fresh", items });
+
+const google = (lunch: string, review = true) =>
+  agenda("calendar", [
+    event("lunch", `${lunch}: Lunch`, `lunch@${lunch}`),
+    ...(review ? [event("review", "16:00: Review", "review@16")] : []),
+  ]);
+const phone = (lunch: string, review = true) =>
+  agenda("deviceCalendar", [
+    event("lunch", `${lunch} – ends later · Lunch`, `lunch@${lunch}`),
+    ...(review ? [event("review", "16:00 – 17:00 · Review", "review@16")] : []),
+  ]);
+
 describe("private call context slots", () => {
   test("each source goes out alone and an unchanged refresh sends nothing", () => {
     const { slots, flush, take } = call();
@@ -58,7 +78,12 @@ describe("private call context slots", () => {
     slots.update(state("groceries", { milk: "Milk" }));
     flush();
     expect(take()).toBe("");
-    expect(slots.snapshot().sources.card).toMatchObject({ outcome: "unchanged", deliveries: 1 });
+    expect(slots.snapshot().sources.card).toMatchObject({
+      outcome: "unchanged",
+      sentOutcome: "cached",
+      deliveries: 1,
+    });
+    expect(slots.snapshot().sources.groceries?.outcome).toBe("unchanged");
   });
 
   test("a moved, added and removed item reads as exactly that", () => {
@@ -126,7 +151,7 @@ describe("private call context slots", () => {
     const withdrawal = take();
     expect(withdrawal).toContain("Ya no está disponible");
     expect(withdrawal).not.toMatch(/aves|setas/u);
-    expect(slots.held()).toEqual([]);
+    expect(slots.knowledge().complete).toEqual([]);
   });
 
   test("a source known only from the instructions can still be withdrawn", () => {
@@ -147,9 +172,9 @@ describe("private call context slots", () => {
     valid = true;
     slots.update(state("card", { a: "Paints birds" }, { isCurrent: () => valid }));
     flush();
-    expect(slots.held()).toEqual(["card"]);
+    expect(slots.knowledge().complete).toEqual(["card"]);
     valid = false;
-    expect(slots.held()).toEqual([]);
+    expect(slots.knowledge().complete).toEqual([]);
     expect(slots.states()).toEqual([]);
   });
 
@@ -168,7 +193,9 @@ describe("private call context slots", () => {
     const { slots, flush, take } = call();
     slots.started(new Map([["now", [{ key: "a", text: "Call the garage" }]]]));
     slots.update(state("now", { a: "Call the garage", b: "Return the book" }));
+    expect(slots.knowledge()).toEqual({ complete: [], partial: ["now"] });
     flush();
+    expect(slots.knowledge()).toEqual({ complete: ["now"], partial: [] });
     const rest = take();
     expect(rest).toContain("Return the book");
     expect(rest).not.toContain("Call the garage");
@@ -184,7 +211,7 @@ describe("private call context slots", () => {
     slots.compacted();
     flush();
     expect(take()).toContain("Lunch at 15:00");
-    expect(slots.held()).toEqual(["deviceCalendar"]);
+    expect(slots.knowledge().complete).toEqual(["deviceCalendar"]);
     expect(slots.snapshot().sources.recall?.outcome).toBe("stale");
     slots.update(state("recall", { a: "Planning a cottage" }, { freshUntilMs: 300 }));
     flush();
@@ -212,6 +239,115 @@ describe("private call context slots", () => {
     expect(slots.snapshot().sources.groceries?.itemsDelivered).toBe(1);
   });
 
+  test("a meeting in two calendars is told, moved and cancelled once", () => {
+    const { slots, flush, take } = call();
+    slots.update(google("14:00"));
+    slots.update(phone("14:00"));
+    flush();
+    expect(take()).not.toContain("Device calendar");
+    expect(slots.knowledge().complete).toEqual(["calendar", "deviceCalendar"]);
+    expect(slots.snapshot().sources.deviceCalendar).toMatchObject({
+      itemsShared: 2,
+      deliveries: 0,
+    });
+
+    slots.update(phone("15:00", false));
+    flush();
+    const moved = take();
+    expect(moved).toContain("Now: 15:00 – ends later · Lunch (was: 14:00");
+    expect(moved).toContain("No longer current: 16:00 – 17:00 · Review");
+    slots.update(google("15:00", false));
+    flush();
+    expect(take()).toBe("");
+    expect(slots.knowledge().complete).toEqual(["calendar", "deviceCalendar"]);
+    slots.compacted();
+    flush();
+    expect(take().split("\n---\n")).toHaveLength(1);
+  });
+
+  test("a source waiting on another's message goes ahead when that message is dropped", () => {
+    const { slots, flush, take } = call();
+    slots.update(agenda("calendar", [event("lunch", "14:00: Lunch")]));
+    slots.update(agenda("deviceCalendar", [event("lunch", "14:00: Lunch")]));
+    slots.recheck(["calendar"]);
+    flush();
+    expect(take()).toContain("Device calendar");
+  });
+
+  test("an event that ended is dropped without being called cancelled", () => {
+    const { slots, flush, take, at } = call();
+    const standup = event("a", "09:00: Standup", undefined, 100);
+    slots.update(agenda("calendar", [standup, event("b", "14:00: Lunch")]));
+    flush();
+    take();
+    at(200);
+    slots.update(agenda("calendar", [event("b", "14:00: Lunch")]));
+    flush();
+    expect(take()).toBe("");
+    // The text of a past event may change while the event stays the same.
+    slots.update(agenda("calendar", [event("b", "Past · 14:00: Lunch", "14:00: Lunch")]));
+    flush();
+    expect(take()).toBe("");
+  });
+
+  test("a restored source replaces the copy that instructions still carry", () => {
+    const { slots, flush, take } = call();
+    slots.started(
+      new Map([
+        ["calendar", [{ key: "lunch", text: "Lunch at 14:00" }]],
+        ["groceries", [{ key: "milk", text: "Milk" }]],
+      ]),
+    );
+    slots.update(state("calendar", { lunch: "Lunch at 15:00" }));
+    slots.update(state("groceries", {}));
+    slots.update(state("shopping", {}));
+    flush();
+    take();
+    slots.compacted();
+    flush();
+    const restored = take().split("\n---\n");
+    expect(restored).toHaveLength(2);
+    expect(restored[0]).toContain("replaces everything earlier");
+    expect(restored[0]).toContain("Lunch at 15:00");
+    expect(restored[0]).not.toContain("14:00");
+    expect(restored[1]).toContain("Nothing is left");
+  });
+
+  test("a recheck holds a source back until a new read confirms it", () => {
+    const { slots, flush, take } = call();
+    slots.update(state("groceries", { milk: "Milk" }));
+    slots.update(state("shopping", { lamp: "Lamp" }));
+    flush();
+    take();
+    slots.update(state("groceries", { milk: "Milk", tea: "Tea" }));
+    slots.recheck(["groceries", "shopping"]);
+    flush();
+    expect(take()).toBe("");
+    expect(slots.knowledge().complete).toEqual([]);
+    expect(slots.states()).toEqual([]);
+    slots.update(state("groceries", { milk: "Milk" }));
+    slots.update(state("shopping", {}, { outcome: "disabled" }));
+    flush();
+    expect(take()).toContain("Open shopping. No longer available");
+    expect(slots.knowledge().complete).toEqual(["groceries"]);
+  });
+
+  test("an overflow is said once and never passes for knowledge", () => {
+    const { slots, flush, take } = call();
+    const overflow = state("deviceCalendar", {}, { outcome: "overflow" });
+    slots.update(overflow);
+    slots.update(overflow);
+    flush();
+    slots.update(overflow);
+    flush();
+    expect(take().split("\n---\n")).toHaveLength(1);
+    expect(slots.knowledge()).toEqual({ complete: [], partial: ["deviceCalendar"] });
+    expect(slots.snapshot().sources.deviceCalendar).toMatchObject({
+      outcome: "overflow",
+      itemsDelivered: 0,
+    });
+  });
+
   test("the card counts for a device only when it was sent before the first word", () => {
     const totals: AmbientTotals = {};
     const early = call({ totals });
@@ -231,5 +367,63 @@ describe("private call context slots", () => {
       sentBeforeFirstSpeech: false,
     });
     expect(JSON.stringify(late.slots.snapshot())).not.toContain("birds");
+  });
+});
+
+describe("reads that overlap a change", () => {
+  test("an earlier read that took longer never replaces a later one", () => {
+    const { slots, flush, take } = call();
+    slots.update(state("recall", { sara: "Sara lives in Porto" }, { observedAtMs: 20 }));
+    slots.update(state("recall", { sara: "Sara moved to Lisbon" }, { observedAtMs: 10 }));
+    flush();
+    expect(take()).toContain("Porto");
+    slots.update(state("recall", { sara: "Sara moved to Lisbon" }, { observedAtMs: 10 }));
+    flush();
+    expect(take()).toBe("");
+  });
+
+  test("a revoked source is withdrawn without repeating it, and the others stay", () => {
+    const { slots, flush, take } = call();
+    let granted = true;
+    slots.update(state("card", { a: "Photographs birds" }, { isCurrent: () => granted }));
+    slots.update(state("groceries", { milk: "Milk" }));
+    flush();
+    take();
+    slots.prune();
+    flush();
+    expect(take()).toBe("");
+    granted = false;
+    slots.prune();
+    flush();
+    const withdrawal = take();
+    expect(withdrawal).toContain("Disregard everything earlier from this source");
+    expect(withdrawal).not.toContain("birds");
+    expect(slots.states().map(({ source }) => source)).toEqual(["groceries"]);
+  });
+
+  test("only what compaction dropped is marked as restored", () => {
+    const { slots, queue, flush } = call();
+    slots.update(state("groceries", { milk: "Milk" }));
+    expect(queue.at(-1)?.restores).toBeFalse();
+    flush();
+    slots.compacted();
+    expect(queue.at(-1)?.restores).toBeTrue();
+    flush();
+    slots.update(state("groceries", { milk: "Milk", bread: "Bread" }));
+    expect(queue.at(-1)?.restores).toBeFalse();
+  });
+
+  test("speech that came before the call was reported still counts what opened the call", () => {
+    const totals: AmbientTotals = {};
+    const { slots, flush } = call({ totals });
+    slots.hold();
+    slots.update(state("groceries", { milk: "Milk" }));
+    slots.started(new Map([["card", [{ key: "a", text: "Photographs birds" }]]]), true);
+    flush();
+    expect(slots.snapshot().sources).toMatchObject({
+      card: { sentBeforeFirstSpeech: true },
+      groceries: { sentBeforeFirstSpeech: false, path: "late" },
+    });
+    expect(totals).toEqual({ phone: { spokenCalls: 1, cardBeforeFirstSpeech: 1 } });
   });
 });

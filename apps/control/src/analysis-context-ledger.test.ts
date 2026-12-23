@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { AmbientDelivery } from "./ambient-delivery.ts";
+import { AmbientSlots, type AmbientMessage, type AmbientTotals } from "./ambient-context.ts";
 import { AnalysisContextLedger } from "./analysis-context-ledger.ts";
 import { AnalysisTurnLedger } from "./analysis-turn-ledger.ts";
 import { note, protectText } from "./diagnostic-note.ts";
@@ -274,22 +274,51 @@ test("bindTurnId aligns context captures to canonical AnalysisTurnLedger turnIds
 });
 
 test("Analysis freezes delivery before first speech and counts each spoken call once", () => {
-  const totals = { spokenCalls: 0, cardBeforeFirstSpeech: 0 };
-  const delivery = new AmbientDelivery(totals);
-  ledger = new AnalysisContextLedger(() => ({ ...live, ambient: delivery.snapshot() }));
-  delivery.ready("card", "unchanged");
-  delivery.firstSpeech();
+  const totals: AmbientTotals = {};
+  const queue: AmbientMessage[] = [];
+  const begin = () =>
+    new AmbientSlots({
+      locale: "en",
+      device: "phone",
+      totals,
+      send: (message) => queue.push(message),
+    });
+  const card = {
+    source: "card",
+    outcome: "cached",
+    items: [{ key: "fact", text: "Photographs birds" }],
+    trust: "owner_memory",
+    observedAtMs: 0,
+  } as const;
+  const slots = begin();
+  ledger = new AnalysisContextLedger(() => ({ ...live, ambient: slots.snapshot() }));
+  slots.update(card);
+  slots.firstSpeech();
   ledger.capture("s");
-  delivery.sent("card", "late");
-  delivery.firstSpeech();
+  queue.shift()!.onSent();
+  slots.firstSpeech();
   ledger.capture("s");
   const earlier = ledger.inspect("s", { turnSeq: 1 }).atTurn?.ambient;
-  expect(earlier?.cardBeforeFirstSpeech).toBeFalse();
+  expect(earlier?.sources.card).toMatchObject({
+    outcome: "cached",
+    itemsAvailable: 1,
+    itemsDelivered: 0,
+    sentBeforeFirstSpeech: false,
+  });
   expect(earlier?.sources.card?.path).toBeUndefined();
-  expect(ledger.inspect("s").atTurn?.ambient?.sources.card?.path).toBe("late");
-  const next = new AmbientDelivery(totals);
-  next.sent("card", "startup");
+  expect(ledger.inspect("s").atTurn?.ambient?.sources.card).toMatchObject({
+    path: "late",
+    itemsDelivered: 1,
+    sentBeforeFirstSpeech: false,
+  });
+  const next = begin();
+  next.started(new Map([["card", card.items]]));
   next.firstSpeech();
-  expect(next.snapshot().sinceDaemonStart).toEqual({ spokenCalls: 2, cardBeforeFirstSpeech: 1 });
-  expect(earlier?.sinceDaemonStart).toEqual({ spokenCalls: 1, cardBeforeFirstSpeech: 0 });
+  expect(next.snapshot().sinceDaemonStart).toEqual({
+    phone: { spokenCalls: 2, cardBeforeFirstSpeech: 1 },
+  });
+  expect(JSON.stringify(ledger.inspect("s"))).not.toContain("Photographs");
+  expect(earlier?.sinceDaemonStart).toEqual({
+    phone: { spokenCalls: 1, cardBeforeFirstSpeech: 0 },
+  });
 });

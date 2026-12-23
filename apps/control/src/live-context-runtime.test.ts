@@ -229,15 +229,15 @@ describe("GPT-Live owner context integration", () => {
         providerSessionId: "live_2",
       });
       await Bun.sleep(20);
-      const refreshed = backgrounds
-        .slice(before)
-        .filter((entry) => entry.brief.includes("Bex builds Overseer"));
-      expect(refreshed).toHaveLength(1);
-      expect(refreshed[0]).toMatchObject({ trust: "untrusted", volatile: true });
-      expect(refreshed[0]!.brief).toContain("delete the legacy retry shim");
-      expect(refreshed[0]!.brief).toContain("Auth middleware cleanup");
-      expect(refreshed[0]!.brief).not.toContain("stressed or drained");
-      expect(refreshed[0]!.brief).not.toContain("at call start");
+      const restored = (text: string) =>
+        backgrounds.slice(before).filter((entry) => entry.brief.includes(text));
+      for (const [text, trust] of [
+        ["Bex builds Overseer", "untrusted"],
+        ["delete the legacy retry shim", "owner_memory"],
+        ["Auth middleware cleanup", "untrusted"],
+      ] as const)
+        expect(restored(text)).toMatchObject([{ trust, volatile: true }]);
+      expect(restored("stressed or drained")).toEqual([]);
       s2.close();
 
       // 3. External phone call MUST NOT receive owner briefing or episodes.
@@ -746,10 +746,13 @@ describe("GPT-Live owner context integration", () => {
       runtime.handleOpenAiContextCompacted({ ...peek, providerSessionId: "live_edge_1" });
       expect(backgrounds).toHaveLength(beforeCompaction);
       runtime.handleOpenAiContextCompacted(peek);
-      expect(backgrounds).toHaveLength(beforeCompaction + 1);
-      expect(backgrounds.at(-1)?.brief).toContain(indexed[0]!.pointerId);
+      const restored = (text: string) =>
+        backgrounds.slice(beforeCompaction).filter(({ brief }) => brief.includes(text));
+      expect(restored(indexed[0]!.pointerId)).toHaveLength(1);
+      await Bun.sleep(20);
+      expect(restored("Bex loves dry humor.")).toHaveLength(1);
       runtime.handleOpenAiMemoryRecall({ ...peek, conversation: peek.instruction });
-      expect(backgrounds).toHaveLength(beforeCompaction + 2);
+      expect(restored(indexed[0]!.pointerId)).toHaveLength(2);
 
       for (const analysisSwap of ["enter", "exit"]) {
         const response = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
@@ -765,13 +768,15 @@ describe("GPT-Live owner context integration", () => {
         expect(response.ok).toBe(true);
       }
       await Bun.sleep(20);
+      // Leaving Analysis opens a session that already has it, so it does not follow again.
+      expect(createdCalls[5]!.instructions).toContain("Bex loves dry humor.");
       expect(
         backgrounds.filter(
           (entry) =>
             entry.providerSessionId === "live_edge_6" &&
             entry.brief.includes("Bex loves dry humor."),
         ),
-      ).toHaveLength(1);
+      ).toEqual([]);
       expect(backgrounds.some((entry) => entry.providerSessionId === "live_edge_5")).toBe(false);
       s1.close();
 
@@ -887,7 +892,7 @@ describe("GPT-Live owner context integration", () => {
   });
 
   test.each(["normal", "pending", "queued"])(
-    "lateBriefs deduplicate recall and expire at compaction (%s)",
+    "late memory deduplicates recall and an older read never replaces a newer one (%s)",
     async (phase) => {
       const startup = Promise.withResolvers<void>();
       const refreshed = Promise.withResolvers<void>();
@@ -912,10 +917,7 @@ describe("GPT-Live owner context integration", () => {
         addBackground(input: Background) {
           backgrounds.push(input);
           if (input.brief.includes("Sara moved")) queued.resolve();
-          if (input.brief.includes("as_of=refresh")) {
-            input.onSent?.();
-            refreshed.resolve();
-          }
+          if (input.brief.includes("Porto")) refreshed.resolve();
         },
       };
       let callNum = 0;
@@ -969,12 +971,13 @@ describe("GPT-Live owner context integration", () => {
           startup.resolve();
           await new Promise<void>((resolve) => setImmediate(resolve));
           const late = backgrounds.filter((item) => item.brief.includes("Sara moved"));
-          if (phase === "pending") expect(late).toHaveLength(0);
-          else {
-            expect(late[0]?.volatile).toBe(true);
-            expect(late[0]?.isCurrent?.()).toBe(false);
-          }
-          expect(backgrounds.some((item) => item.brief.includes("Porto"))).toBe(true);
+          expect(late.length > 0).toBe(phase === "queued");
+          expect(late.some((item) => item.isCurrent?.())).toBe(false);
+          expect(backgrounds.at(-1)).toMatchObject({
+            brief: expect.stringContaining("Porto"),
+            volatile: true,
+          });
+          expect(backgrounds.at(-1)!.isCurrent?.()).toBe(true);
           sock.close();
           return;
         }

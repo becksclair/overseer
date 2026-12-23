@@ -6707,6 +6707,8 @@ export class OpenAiLiveGateway {
     isCurrent?: () => boolean;
     /** Fired after the final queued part actually reaches the socket. */
     onSent?: () => void;
+    /** Fired after an earlier part does, so its sender knows that the rest may never follow. */
+    onPartial?: () => void;
     voiceSessionId: string;
     providerSessionId: string;
     brief: string;
@@ -6747,7 +6749,7 @@ export class OpenAiLiveGateway {
           isCurrent: input.isCurrent,
         }),
         preserveCapture,
-        ...(index === parts.length - 1 && input.onSent && { onSent: input.onSent }),
+        onSent: index === parts.length - 1 ? input.onSent : input.onPartial,
       });
     }
     this.flushBackground(call);

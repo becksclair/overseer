@@ -758,10 +758,10 @@ test("background reads request only the needed results with a direct companion g
     { domain: own.domain, text: "Two" },
   ]);
   response.bank_id = "other";
-  expect(await memory.recallBackground(query)).toEqual([]);
+  await expect(memory.recallBackground(query)).rejects.toThrow();
   response.bank_id = bank;
   response.viewer = "kate";
-  expect(await memory.recallBackground(query)).toEqual([]);
+  await expect(memory.recallBackground(query)).rejects.toThrow();
   expect(requests).toEqual(
     Array.from({ length: 3 }, () => ({
       path: "/overseer/ext/overseer/v1/recall",
@@ -1068,7 +1068,7 @@ test("revoked companion access during recall clears both cached and in-flight ca
   )!;
   expect(await memory.ownerCard!.refresh()).toBe("fresh");
   const late = memory.ownerCard!.refresh();
-  expect(await memory.recallBackground(query)).toEqual([]);
+  await expect(memory.recallBackground(query)).rejects.toThrow();
   expect(memory.ownerCard!.current()).toEqual([]);
   pending.resolve(Response.json(card));
   expect(await late).toBe("cleared");

@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { VoiceLocale } from "@overseer/protocol";
+import type { AmbientItem } from "./ambient-context.ts";
 
 const dayNumber = (s: string) => Date.parse(s) / 86_400_000;
 const day = z.iso.date();
@@ -25,13 +26,31 @@ export const deviceCalendar = z
   .refine((value) => !value.overflow || value.events.length === 0);
 export type DeviceCalendar = z.infer<typeof deviceCalendar>;
 
+const cleanTitle = (value: string) =>
+  value
+    .replace(/[\p{C}\s]+/gu, " ")
+    .replace(/[<>]{3,}/gu, " ")
+    .trim();
+export const foldTitle = (value: string) => cleanTitle(value).toLowerCase();
+
+/** The same for one event in every calendar that shows it, and different once it is edited. */
+export function eventVersion(event: {
+  title: string;
+  start: string;
+  endExclusive?: string;
+  allDay?: boolean;
+}) {
+  const at = (value?: string) => (event.allDay || !value ? value : Date.parse(value));
+  return ["event", at(event.start), at(event.endExclusive), foldTitle(event.title)].join("\n");
+}
+
 /** Keep all-day dates in the device calendar's date domain, including across DST. */
-export function deviceCalendarBrief(
+export function deviceCalendarItems(
   snapshot: DeviceCalendar,
   locale: VoiceLocale,
   timeZone?: string,
   now = Date.now(),
-) {
+): AmbientItem[] {
   const es = locale === "es-ES";
   if (timeZone) {
     try {
@@ -70,36 +89,28 @@ export function deviceCalendarBrief(
           ? first
           : first + " – " + last
         : format(event.start) + " – " + format(event.endExclusive);
-      const label = event.title
-        .replace(/[\p{C}\s]+/gu, " ")
-        .replace(/[<>]{3,}/gu, " ")
-        .trim();
-
-      return [
-        {
-          past,
-          start,
-          line:
-            "- " +
-            (past ? (es ? "Ya pasó · " : "Past · ") : "") +
-            when +
-            " · " +
-            (label || (es ? "Sin título" : "Untitled")),
-        },
-      ];
+      return [{ past, start, end, first, when, event }];
     })
     .toSorted((a, b) =>
       a.past === b.past ? (a.past ? b.start - a.start : a.start - b.start) : a.past ? 1 : -1,
     );
-  if (!rows.length) return;
-  return [
-    es
-      ? "Calendario del dispositivo · hoy " +
-        today +
-        ". Esta lista sustituye a las anteriores del dispositivo. Las citas pasadas no confirman asistencia."
-      : "Device calendar · today " +
-        today +
-        ". This replaces all prior device calendar entries. Past events do not prove attendance.",
-    ...new Set(rows.map((r) => r.line)),
-  ].join("\n");
+
+  const items = new Map<string, AmbientItem>();
+  const versions = new Set<string>();
+  for (const { past, start, end, first, when, event } of rows) {
+    const version = eventVersion(event);
+    if (versions.has(version)) continue;
+    versions.add(version);
+    // A moved event keeps its title and day. A second one that day with that title needs its time.
+    const name = first + "\n" + foldTitle(event.title);
+    const key = items.has(name) ? name + "\n" + start : name;
+    const label = cleanTitle(event.title) || (es ? "Sin título" : "Untitled");
+    items.set(key, {
+      key,
+      text: (past ? (es ? "Ya pasó · " : "Past · ") : "") + when + " · " + label,
+      version,
+      untilMs: end,
+    });
+  }
+  return [...items.values()];
 }
