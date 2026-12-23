@@ -12310,16 +12310,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         [...openAiConnections.values()].some((connection) => connection.state === "ready")
       );
     },
+    activeOpenAiProviderSessionId(sessionId: string): string | undefined {
+      const voice = openAiConnections.get(sessionId);
+      return voice?.state === "ready" ? voice.providerSessionId : undefined;
+    },
     /** Whether this session may hold what its background workers found. */
     canHoldWorkerResults: canPeekContext,
     /** A worker finished, was corrected or lost access to what it read. */
     workerResultsChanged(sessionId: string) {
       const ambient = openAiConnections.get(sessionId)?.ambient;
       if (ambient) noteWorkerResults(ambient);
-    },
-    activeOpenAiProviderSessionId(sessionId: string): string | undefined {
-      const voice = openAiConnections.get(sessionId);
-      return voice?.state === "ready" ? voice.providerSessionId : undefined;
     },
     handleOpenAiSidebandReconnected,
     broadcastCallCostUpdated: service.broadcastCallCostUpdated,
