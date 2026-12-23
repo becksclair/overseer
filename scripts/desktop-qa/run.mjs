@@ -319,7 +319,7 @@ async function proveCompleteAttachmentSend(page) {
   for (const name of ready) await writeFile(join(files, name), `synthetic ${name}\n`);
   await writeFile(join(files, "binary.txt"), Buffer.from([0, 1, 2, 3]));
   const paths = [...ready.slice(0, 2), "binary.txt", ready[2]].map((name) => join(files, name));
-  const dangerColour = { light: "rgb(157, 23, 77)", dark: "rgb(251, 208, 232)" };
+  const dangerColour = { light: "rgb(174, 52, 82)", dark: "rgb(255, 132, 163)" };
   const shot = async (name) => {
     for (const theme of ["light", "dark"]) {
       await useTheme(page, theme);

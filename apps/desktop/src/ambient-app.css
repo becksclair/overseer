@@ -331,12 +331,6 @@ select {
 }
 .chat-drawer .plan-checklist[data-collapsed] {
   max-width: calc(100% - 12rem);
-  padding-block: 0.35rem;
-}
-.chat-drawer .plan-checklist[data-collapsed] .plan-checklist__heading {
-  flex-direction: row;
-  align-items: center;
-  gap: 0.5rem;
 }
 @media (min-width: 760px) {
   .chat-drawer:has(.plan-checklist:not([data-collapsed])) .conversation {

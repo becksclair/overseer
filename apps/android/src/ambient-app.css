@@ -528,7 +528,7 @@ button:active:not(:disabled) {
   transition: none;
 }
 .chat-drawer[data-open="true"] {
-  --grip-height: 2.75rem;
+  --grip-height: 52px;
 }
 .chat-drawer[data-detent="open"] {
   height: 76dvh;
@@ -549,8 +549,7 @@ button:active:not(:disabled) {
   user-select: none;
 }
 .chat-drawer__grip {
-  align-self: start;
-  margin-top: 0.45rem;
+  align-self: center;
   width: 2.4rem;
   height: 0.25rem;
   border-radius: 999px;
@@ -596,6 +595,40 @@ button:active:not(:disabled) {
 #phone-inbox-root .phone-inbox-drawer__trigger,
 #phone-inbox-root .phone-inbox-drawer {
   pointer-events: auto;
+}
+/* The open sheet's grip owns its row. No floating button should cover a message
+   as the feed scrolls past or the phone rotates. */
+.chat-drawer[data-open="true"]:not([data-mode="split"]) .plan-checklist-host {
+  top: 4px;
+  left: max(0.75rem, env(safe-area-inset-left));
+  right: auto;
+  max-height: calc(100% - 8px);
+  overflow: auto;
+  scrollbar-width: none;
+}
+.chat-drawer:not([data-mode="split"]) .plan-checklist[data-collapsed] {
+  max-width: calc(50vw - 3.25rem);
+}
+.chat-drawer[data-open="true"]:not([data-mode="split"]) #unlock-phone-call {
+  position: static;
+  flex: none;
+  align-self: flex-start;
+  margin: 0 var(--drawer-content-left) 0.35rem;
+}
+.chat-drawer[data-open="true"]:not([data-mode="split"]):not(:has(.phone-inbox-preview))
+  #phone-inbox-root {
+  top: 4px;
+}
+#phone-inbox-root .phone-inbox-drawer__trigger {
+  min-width: 44px;
+  min-height: 44px;
+  justify-content: center;
+}
+@media (max-width: 380px) {
+  #phone-inbox-root .phone-inbox-drawer__trigger-label {
+    position: absolute;
+    clip-path: inset(50%);
+  }
 }
 .chat-drawer__content {
   --drawer-content-left: max(0.7rem, env(safe-area-inset-left));

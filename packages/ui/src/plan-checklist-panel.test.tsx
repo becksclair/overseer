@@ -42,6 +42,8 @@ test("renders collapsible plan checklist header, progress, revision, items and a
   expect(html).toContain('aria-expanded="true"');
   expect(html).toContain('aria-label="Mark &quot;Write tests&quot; as pending"');
   expect(html).toContain('aria-label="Edit plan item Ship build"');
+  expect(html).toContain('aria-label="Status for Ship build"');
+  expect(html).toContain('role="combobox"');
   expect(html).toContain('aria-label="Delete plan item Ship build"');
   expect(html).toContain('aria-label="New plan item"');
   expect(html).toContain(">Add item</button>");
@@ -58,6 +60,8 @@ test("supports default collapsed state and renders conflict refresh notice forma
     />,
   );
   expect(html).toContain('aria-label="Expand plan"');
+  expect(html).toContain("1/2");
+  expect(html).not.toContain("Rev 4");
   expect(html).toContain('aria-expanded="false"');
   expect(html).not.toContain("Write tests");
   expect(formatPlanConflictNotice(7)).toBe(
@@ -86,7 +90,8 @@ test("does not render when no session is active and handles empty plans", () => 
     />,
   );
   expect(emptyHtml).toContain("Plan");
-  expect(emptyHtml).toContain("0/0");
+  expect(emptyHtml).not.toContain("0/0");
+  expect(emptyHtml).not.toContain("Rev 0");
   expect(emptyHtml).toContain("No plan items yet.");
 });
 

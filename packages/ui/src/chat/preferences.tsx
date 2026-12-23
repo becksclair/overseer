@@ -3,53 +3,22 @@ import { createRoot } from "react-dom/client";
 import { CopyButton } from "./copy-button.tsx";
 import { TimeDividerRow, WorkStatus } from "./parts.tsx";
 
-const key = "overseer.chatPreferences";
+import {
+  key,
+  parse,
+  read,
+  subscribe,
+  type Preferences,
+  type Preference,
+} from "./preference-store.ts";
+export { readChatPreferences } from "./preference-store.ts";
+
 const labels = {
   copy: "Message copy buttons",
   timestamps: "Call and gap timestamps",
   thinking: "Thinking animation",
-} as const;
+} satisfies Record<Preference, string>;
 const sampleText = "Find me a ferry to Cádiz tomorrow.";
-type Preference = keyof typeof labels;
-type Preferences = Record<Preference, boolean>;
-
-function read(): string | null {
-  return window.localStorage.getItem(key);
-}
-
-function subscribe(notify: () => void) {
-  const onStorage = (event: StorageEvent) => {
-    if (event.key === key || event.key === null) notify();
-  };
-  window.addEventListener("storage", onStorage);
-  window.addEventListener(key, notify);
-  return () => {
-    window.removeEventListener("storage", onStorage);
-    window.removeEventListener(key, notify);
-  };
-}
-
-function parse(raw: string | null): Preferences {
-  let value;
-  try {
-    value = JSON.parse(raw ?? "{}");
-  } catch {
-    value = {};
-  }
-  return {
-    copy: value?.copy !== false,
-    timestamps: value?.timestamps !== false,
-    thinking: value?.thinking !== false,
-  };
-}
-
-/**
- * The stored choices, for surfaces outside the timeline such as the call stage. Changes fire an
- * `overseer.chatPreferences` event on `window`, and `storage` in other windows.
- */
-export function readChatPreferences(): Preferences {
-  return parse(read());
-}
 
 export function useChatPreferences() {
   const raw = useSyncExternalStore(subscribe, read, () => null);

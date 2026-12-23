@@ -1,3 +1,8 @@
+import {
+  readChatPreferences,
+  subscribe as subscribeToChatPreferences,
+} from "./chat/preference-store.ts";
+
 /**
  * The Halo work indicator: three irregular dotted swells with a soft afterglow, ported from the
  * approved interactive design. It is a custom element, so leaving the page always stops it.
@@ -10,18 +15,8 @@ const AFTERGLOW_SECONDS = 0.22;
 const STILL_SECONDS = 0.72;
 const TAU = Math.PI * 2;
 
-/** Written by Chat appearance in chat/preferences.tsx. */
-const CHAT_PREFERENCES_KEY = "overseer.chatPreferences";
-
-/** The "Thinking indicator" chat preference, on unless it was turned off. */
 export function thinkingIndicatorEnabled(): boolean {
-  try {
-    return (
-      JSON.parse(window.localStorage.getItem(CHAT_PREFERENCES_KEY) ?? "{}")?.thinking !== false
-    );
-  } catch {
-    return true;
-  }
+  return readChatPreferences().thinking;
 }
 
 export interface HaloWaveFrame {
@@ -145,14 +140,14 @@ function defineHaloWave() {
       private trail: HaloWaveTrail = {};
       private frame = 0;
       private painted = 0;
+      private unsubscribe?: () => void;
 
       connectedCallback() {
         if (!this.canvas.parentNode) this.append(this.canvas);
         this.reducedMotion.addEventListener("change", this.reset);
         this.scheme.addEventListener("change", this.reset);
         document.addEventListener("visibilitychange", this.reset);
-        window.addEventListener(CHAT_PREFERENCES_KEY, this.applyPreference);
-        window.addEventListener("storage", this.applyPreference);
+        this.unsubscribe = subscribeToChatPreferences(this.applyPreference);
         this.observer.observe(this);
         this.hidden = !thinkingIndicatorEnabled();
         this.reset();
@@ -162,8 +157,7 @@ function defineHaloWave() {
         this.reducedMotion.removeEventListener("change", this.reset);
         this.scheme.removeEventListener("change", this.reset);
         document.removeEventListener("visibilitychange", this.reset);
-        window.removeEventListener(CHAT_PREFERENCES_KEY, this.applyPreference);
-        window.removeEventListener("storage", this.applyPreference);
+        this.unsubscribe?.();
         this.observer.disconnect();
         cancelAnimationFrame(this.frame);
       }
