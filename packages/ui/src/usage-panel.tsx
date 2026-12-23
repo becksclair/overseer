@@ -70,7 +70,6 @@ export type UsagePanelProps = {
 
 const MONTH_PICKER_ID = "usage-month-picker";
 
-/** Names the year only when it isn't this one. */
 const nameMonth = (month: string) =>
   monthLabel(month, { year: month.slice(0, 4) !== currentMonth().slice(0, 4) });
 
@@ -449,7 +448,6 @@ export function UsagePanel({
     void refreshUsage(month);
   };
 
-  // The month button becomes the picker once chosen, so focus moves with it.
   const focusPicker = useRef(false);
   useEffect(() => {
     if (viewingCall || !focusPicker.current) return;

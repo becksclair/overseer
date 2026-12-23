@@ -250,8 +250,6 @@ const standingApi: StandingInstructionsApi = {
   change: (request) => NativePlugins.changeStandingInstruction(request),
 };
 
-/** Only owner-driven navigation and palette changes should move the workspace.
- * The call can update many times per second while a panel is open. */
 function useWorkspaceMotion(current: Panel | undefined, dark: boolean) {
   const previous = useRef({ current, dark });
   useLayoutEffect(() => {
@@ -272,7 +270,6 @@ function useWorkspaceMotion(current: Panel | undefined, dark: boolean) {
             ? "#sessions-panel"
             : "#conversation-panel, #voice";
       for (const pane of document.querySelectorAll(panels)) {
-        // The call field stays black in either appearance.
         if (pane.id === "voice" && root.dataset.callLayout) continue;
         if (pane.checkVisibility({ visibilityProperty: true }))
           animatePane(pane, [{ opacity: 0.6 }, { opacity: 1 }], { duration: 175 });

@@ -77,7 +77,6 @@ export function useValueChange(value: string | undefined, play: () => void) {
     const previous = shown.current;
     shown.current = value;
     if (previous !== undefined && value !== undefined && previous !== value) play();
-    // Only the value decides when to play.
   }, [value]);
 }
 

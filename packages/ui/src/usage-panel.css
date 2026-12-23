@@ -462,7 +462,6 @@
   margin: 1.125rem 0 0.4rem;
 }
 
-/* A lone group needs no visible title. It still names the list for a screen reader. */
 .usage-panel .usage-detail h4[data-only] {
   position: absolute;
   width: 1px;
@@ -612,7 +611,6 @@
   }
 }
 
-/* The wide layout follows docs/design/halo/cost-tablet.png. */
 @container usage (min-width: 40rem) {
   .usage-panel #usage-panel-title {
     font-size: 1.9375rem;

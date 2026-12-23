@@ -191,7 +191,6 @@ function SectionSwitcher({
 }
 
 const COMPACT = "(max-width: 729px)";
-// Usage draws its own entrance.
 const EXTERNAL_PANELS = ".devices-panel, .plugins-panel, .standing-panel";
 const SURFACES = `#settings-rail, #settings-switcher, #settings-panel, .settings-panel, .usage-panel, ${EXTERNAL_PANELS}`;
 const SETTINGS_BUTTON =
@@ -230,7 +229,6 @@ export function mountSettingsWorkspace(panel: HTMLElement, isCalling: () => bool
   let clicked: Element | undefined;
   let frame = 0;
 
-  // Move the contents, never the panel, which scrolls and holds the sticky summary.
   function reveal(selected: Section, last: Section | undefined) {
     const small = matchMedia(COMPACT).matches;
     const step = last && sections.indexOf(selected) < sections.indexOf(last) ? -1 : 1;
@@ -251,7 +249,6 @@ export function mountSettingsWorkspace(panel: HTMLElement, isCalling: () => bool
     }
   }
 
-  /** Return focus that closing would lose, unless the user chose another destination. */
   function restoreFocus() {
     const focused = document.activeElement;
     if (clicked && !clicked.closest(SURFACES)) return;
@@ -309,7 +306,6 @@ export function mountSettingsWorkspace(panel: HTMLElement, isCalling: () => bool
       if (!previous && location === "settings") panel.focus({ preventScroll: true });
       previous = selected;
       if (markFrom !== undefined) moveSelection(selected.button, markFrom);
-      // Panels owned by the shells render after this, but before the next frame.
       cancelAnimationFrame(frame);
       frame = requestAnimationFrame(() => reveal(selected, last));
     }

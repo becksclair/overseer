@@ -90,7 +90,6 @@ describe("followAnalysisSelection", () => {
     at(0.5);
     open(LIVE);
     motion.update({ ...FIRST, lens: "live" });
-    // Halfway from 0..60 to 90..210 is 45..135.
     expect(take()[0]!.frames[0]!.transform).toBe("translateX(-195px) scaleX(1.5)");
   });
 

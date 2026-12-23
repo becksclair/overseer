@@ -478,8 +478,6 @@ export class VoiceOrb {
 
   setState(next: VoiceOrbState) {
     const analysisMode = next.analysisMode === true;
-    // Work can continue while the microphone is listening. Reflect it visually
-    // without changing the live session's audio state.
     const activity = next.workPending && next.activity === "listening" ? "thinking" : next.activity;
     this.state = {
       phase: next.phase,

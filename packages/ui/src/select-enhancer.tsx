@@ -95,7 +95,6 @@ function EnhancedSelect({
     : state.value;
 
   useEffect(() => observeNativeSelect(source, setState), [source]);
-  // The field may remount for new options, so find what it shows now.
   useValueChange(selectedValue, () => {
     revealPane(
       mount.querySelector(".ui-select-current, .ui-select-static, .ui-pacing-caption"),

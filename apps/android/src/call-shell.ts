@@ -96,8 +96,6 @@ export function mountCallShell(options: {
   }
 
   function renderLayout(startCall = false) {
-    // A tablet is a two-pane workspace even between calls. Only the phone
-    // switches between a composer sheet and a full-screen call.
     const split = (enrolled || inCall()) && geometry.layout !== "phone";
     if (inCall()) root.dataset.call = phase;
     else delete root.dataset.call;

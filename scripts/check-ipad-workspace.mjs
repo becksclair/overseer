@@ -1,5 +1,3 @@
-// Run after building apps/android. Exercise the shipped renderer without a
-// device, a daemon or a real conversation. Only the Capacitor bridge is faked.
 import assert from "node:assert/strict";
 import { mkdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -165,8 +163,6 @@ try {
   assert((await box("#conversation-panel")).y >= (await box("#voice")).height);
   await shot("portrait");
 
-  // Observe actual frames. A finished screenshot can't distinguish an animated
-  // return to the conversation from an instantaneous visibility change.
   await page.evaluate(() => {
     const moves = (window.moves = []);
     function watch() {

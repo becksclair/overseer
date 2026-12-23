@@ -863,7 +863,6 @@
     min-width: 170px;
     margin: 0;
     color: var(--halo-on);
-    /* The glass layer makes its host transparent when its canvas is ready. */
     background: var(--halo-accent) !important;
     border: 0;
     font-size: 17px;

@@ -402,7 +402,6 @@ function AnalysisConsole({
             before.focus({ preventScroll: true });
         });
     };
-    // The entrance plays once. Later renders must not restart it or take focus back.
   }, []);
 
   const selection = useRef<ReturnType<typeof followAnalysisSelection>>(null);
@@ -930,8 +929,6 @@ export function mountAnalysisCompanion(
     const source = snapshot;
     const visible = expanded && snapshot?.active === true;
     const leaving = !visible && lastNotifiedExpanded;
-    // Let the call reclaim its space (including the collapsed banner) before
-    // measuring where the portrait and controls will land.
     notifyExpanded();
     if (visible) {
       if (cancelExitMotion) enterFrom = cancelExitMotion();
@@ -942,7 +939,6 @@ export function mountAnalysisCompanion(
       try {
         if (shell) cancelExitMotion = playAnalysisExit(shell);
       } catch (error) {
-        // The private record still has to leave the page.
         console.error("Analysis exit motion failed", error);
       }
     }

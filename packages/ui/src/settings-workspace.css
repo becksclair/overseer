@@ -503,7 +503,6 @@
     column-gap: var(--settings-pad);
     padding-block: 0;
     padding-inline-end: 0;
-    /* The summary reaches this edge and enters from beyond it. */
     overflow-x: hidden;
   }
   :root[data-settings-page="voice"] :is(.settings-panel, #settings-panel):has(.settings-summary) {

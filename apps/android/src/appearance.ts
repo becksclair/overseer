@@ -16,8 +16,6 @@ export function chooseAppearance(next: Appearance) {
   document.documentElement.dataset.appearance = next;
   try {
     localStorage.setItem(preferenceKey, next);
-  } catch {
-    // The selection still applies to this window.
-  }
+  } catch {}
   document.dispatchEvent(new Event("overseer-appearance-change"));
 }

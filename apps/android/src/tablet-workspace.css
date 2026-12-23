@@ -1,4 +1,3 @@
-/* Keep the saved device appearance in effect in portalled menus as well. */
 :root[data-appearance="dark"] {
   color-scheme: dark;
   --t3-screen: #12111a;
@@ -232,7 +231,6 @@
   }
 }
 
-/* History replaces the conversation without covering the live call controls. */
 :root[data-drawer="split"][data-panel="sessions"] {
   .voice-stage {
     visibility: visible;

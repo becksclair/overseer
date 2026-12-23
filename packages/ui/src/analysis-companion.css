@@ -79,7 +79,6 @@
   outline-offset: 2px;
 }
 
-/* The collapsed controls must not displace the portrait while the console opens. */
 main[inert] .voice-stage #analysis-mode-banner {
   display: none;
 }
@@ -1716,7 +1715,6 @@ main[inert] .voice-stage #analysis-mode-banner {
   padding: 15px 13px 8px;
   overflow: visible;
 }
-/* Hold the lens tabs near their place until the next turn's words arrive. */
 .ac-shell[data-layout="phone"] .ac-spoken[data-loading] {
   min-height: 118px;
 }
@@ -2009,7 +2007,6 @@ main[inert] .voice-stage #analysis-mode-banner {
   }
 }
 
-/* The dial, the spoken words and the call controls cross other panels on their way in. */
 .ac-shell[data-motion] :is(.ac-stats, .ac-spoken, .ac-dock) {
   position: relative;
   z-index: 2;

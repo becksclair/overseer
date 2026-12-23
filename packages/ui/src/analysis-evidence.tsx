@@ -552,7 +552,6 @@ function GraphLinks({ edges, drawKey }: { edges: readonly GraphEdge[]; drawKey: 
     observer.observe(container);
     return () => observer.disconnect();
   }, []);
-  // The paths exist only once they are measured. A refresh of the same evidence redraws nothing.
   const measured = geometry !== null;
   useLayoutEffect(() => {
     if (measured && svg.current) drawEvidence(svg.current);

@@ -7,13 +7,11 @@ const GLIDE = "cubic-bezier(0.37, 0, 0.63, 1)";
 const SETTLE = "cubic-bezier(0.2, 0.8, 0.23, 1)";
 
 const VANISH: Keyframe[] = [{ opacity: 1 }, { opacity: 0 }];
-// A delayed fade must not leave an invisible button live during its delay.
 const HIDDEN = { opacity: 0, visibility: "hidden" };
 const FADE: Keyframe[] = [HIDDEN, { opacity: 1, visibility: "visible" }];
 const KEYS_LANDED = 0.54;
 const FACE_LANDED = 0.955;
 
-/** Marks the short selection animations, so a change of motion preference can stop them. */
 const SELECTION = "analysis-selection";
 
 type Box = { x: number; y: number; width: number; height: number };
@@ -30,7 +28,6 @@ function boxOf(element: Element): Box {
 const within = (from: number, to: number, start: number, end: number) =>
   [Math.max(from, start), Math.min(to, end)] as const;
 
-/** The part of an element that its scrolling and clipping ancestors leave on screen. */
 function visiblePart(element: Element): Box | null {
   if (element.checkVisibility?.({ visibilityProperty: true }) === false) return null;
   const box = boxOf(element);
@@ -53,7 +50,6 @@ function visiblePart(element: Element): Box | null {
     : null;
 }
 
-/** An element's whole box, when at least half of it can be seen. */
 function visibleBox(element: Element | null | undefined): Box | null {
   const part = element && visiblePart(element);
   if (!part) return null;
@@ -63,10 +59,6 @@ function visibleBox(element: Element | null | undefined): Box | null {
 
 const callOrb = () => document.querySelector<HTMLElement>(".voice-stage .voice-orb");
 
-/**
- * Match each console control to the one it mirrors in the call. Both rows start with the microphone
- * and finish with End call. Either row can hold a control the other lacks, which has no partner.
- */
 function pairCallKeys(shell: HTMLElement) {
   const round = [
     ...document.querySelectorAll<HTMLElement>(
@@ -90,7 +82,6 @@ const tint = (element: Element): Keyframe => {
   return { color, borderColor, backgroundColor };
 };
 
-/** Parts of the call that step aside. The orb and the controls travel instead. */
 const callPage = () =>
   [
     [".page-header", -6],
@@ -141,7 +132,6 @@ const travel = (from: Box, to: Box): Keyframe[] => [
   { transformOrigin: "0 0", transform: "none" },
 ];
 
-/** One transition, timed by its first frame, so a slow start cannot cut the end short. */
 function timeline(host: HTMLElement) {
   const clock = host.animate(null, DURATION);
   const running = [clock];
@@ -182,7 +172,6 @@ function timeline(host: HTMLElement) {
   return {
     end,
     onEnd: (undo: () => void) => cleanup.push(undo),
-    /** How far the transition got, from 0 to 1. A finished one reports 1. */
     progress: () => (ended ? 1 : Number(clock.currentTime ?? 0) / DURATION),
     run(
       target: Element | null | undefined,
@@ -207,8 +196,6 @@ function timeline(host: HTMLElement) {
       clock.onfinish = end;
       listen(window, "pointerdown", hold);
       listen(window, "pointerup", () => finishAfterInput(300));
-      // Collapse and Escape may reverse this flight. Give the handler the
-      // current position before discarding the animation.
       listen(window, "click", () => finishAfterInput());
       listen(window, "pointercancel", end);
       listen(window, "keydown", () => finishAfterInput());
@@ -238,7 +225,6 @@ export function playAnalysisEnter(shell: HTMLElement, from = 0): () => void {
   const one = (selector: string) => shell.querySelector<HTMLElement>(selector);
   const all = (selector: string) => [...shell.querySelectorAll<HTMLElement>(selector)];
 
-  // The words can only leave their panel while all of them fit in it.
   const spoken = one(".ac-spoken");
   const words = one(".ac-spoken__words");
   const bubble =
@@ -285,7 +271,6 @@ export function playAnalysisEnter(shell: HTMLElement, from = 0): () => void {
   );
 
   run(one(".ac-rail"), 0.35, 0.64, FADE);
-  // A long call opens scrolled to its latest turn, so count from the first turn on screen.
   all(".ac-turn")
     .filter(visiblePart)
     .forEach((turn, index) => {
@@ -360,7 +345,6 @@ type Fold = [selector: string, from: number, to: number, away: string, step?: nu
 
 const COLUMN = "translateX(-12px) scale(0.96)";
 
-/** Each outline retraces its own entrance, so the inspector goes first and the metrics last. */
 const FOLDS: Fold[] = [
   ['.ac-shell[data-layout="phone"] .ac-inspector', 0, 0.28, "translateY(35px)"],
   ['.ac-shell:not([data-layout="phone"]) .ac-inspector', 0, 0.28, "translateX(35px)"],
@@ -380,7 +364,6 @@ const FOLDS: Fold[] = [
  */
 export function playAnalysisExit(shell: HTMLElement): () => number {
   if (still(shell)) return () => 0;
-  // Settle an entrance that is still running, then measure the console at rest.
   const entry = entries.get(shell);
   const from = entry ? 1 - entry.progress() : 0;
   entry?.end();
@@ -416,8 +399,6 @@ export function playAnalysisExit(shell: HTMLElement): () => number {
     return holder;
   };
 
-  // A tap on the closing console can finish the motion, but must never reach
-  // the camera or hang-up button before the call controls are visible.
   run(ghost, 0, KEYS_LANDED, [{ pointerEvents: "auto" }, { pointerEvents: "auto" }]);
   run(add("ac-veil"), 0.3, 0.76, VANISH, GLIDE, "both");
   for (const [selector, begin, finish, transform, step = 0] of FOLDS)
@@ -445,7 +426,6 @@ export function playAnalysisExit(shell: HTMLElement): () => number {
     if (orb && orbBox) {
       run(copy, 0.33, FACE_LANDED, dialFlight(orbBox, dialBox).toReversed(), "linear", "both");
       run(copy.querySelector(".ac-dial__face"), FACE_LANDED, 1, VANISH, GLIDE, "both");
-      // The whole portrait is a call button, including the space around the image.
       run(orb.closest("#orb, #orb-host"), FACE_LANDED, 1, FADE, "linear");
     } else {
       run(copy, 0, 0.3, VANISH, GLIDE, "both");
@@ -463,7 +443,6 @@ export function playAnalysisExit(shell: HTMLElement): () => number {
     );
   }
 
-  // The controls go home ahead of the portrait, so they are back in place while the call returns.
   for (const { key, box, call } of pairCallKeys(shell)) {
     const copy = carry(key, box);
     if (!call) {
@@ -497,7 +476,6 @@ function settle(
 
 /** Draw the recorded path between pieces of evidence. */
 export function drawEvidence(links: Element) {
-  // Each solid line declares a length of 1, so the draw fits it wherever the layout puts it.
   for (const path of links.querySelectorAll("path[pathLength]"))
     settle(
       path,
@@ -540,7 +518,6 @@ export function followAnalysisSelection(shell: HTMLElement) {
     for (const animation of shell.getAnimations?.({ subtree: true }) ?? [])
       if (animation.id === SELECTION) animation.cancel();
   };
-  /** Where the underline is drawn now, including partway through a move. */
   const drawnMark = () => {
     if (!slide || !mark) return mark;
     const progress = slide.animation.effect?.getComputedTiming().progress ?? 1;
@@ -558,7 +535,6 @@ export function followAnalysisSelection(shell: HTMLElement) {
     update(next: AnalysisSelection) {
       const previous = shown;
       const from = drawnMark();
-      // Opening another tab can resize its neighbours, so remember where this one is now.
       const tab = one('.ac-tab[aria-selected="true"]');
       const to = tab ? { left: tab.offsetLeft, width: tab.offsetWidth } : undefined;
       shown = next;
@@ -570,7 +546,6 @@ export function followAnalysisSelection(shell: HTMLElement) {
       const record = next.record !== null && next.record !== previous.record;
       if (!lens && !turn && !record) return;
 
-      // A first turn that loads during the entrance joins it. Anything else replaces it.
       const entry = entries.get(shell);
       const joining = !!entry && !lens && previous.turn === null;
       if (!joining) entry?.end();

@@ -195,8 +195,6 @@ export async function proveAnalysisMode({ app, page, selectQaSession, useTheme }
       const { x, y, width, height } = element.getBoundingClientRect();
       return node.ownerDocument.elementFromPoint(x + width / 2, y + height / 2);
     };
-    // Sample the covered phase, then the interval when the controls have
-    // landed but the portrait can still start or end a call if tapped.
     for (const animation of animations) animation.currentTime = 100;
     const covered = node.contains(hit(mute));
     for (const animation of animations) animation.currentTime = 760;
