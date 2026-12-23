@@ -2,6 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { createAnalysisModeController, type AnalysisModeElements } from "./analysis-mode-ui.ts";
 import { FakeElement as MockElement } from "@overseer/test-support";
 
+const make = () => new MockElement() as unknown as HTMLButtonElement;
+
 describe("createAnalysisModeController inspect toggle integration", () => {
   test("manages inspectButton disabled/aria-expanded state and routes clicks only while active", () => {
     const root = new MockElement();
@@ -56,5 +58,32 @@ describe("createAnalysisModeController inspect toggle integration", () => {
     controller.dispose();
     inspectButton.dispatch("click");
     expect(inspectClicks).toBe(1);
+  });
+
+  test("exits for another control, and reports a refusal instead of leaving", async () => {
+    const exits: boolean[] = [];
+    let refuse = true;
+    const controller = createAnalysisModeController(
+      { root: make(), pill: make(), toggleButton: make() },
+      {
+        onEnter: () => {},
+        onExit: ({ forget }) => {
+          exits.push(forget);
+          if (refuse) throw new Error("refused");
+        },
+      },
+    );
+    await controller.exit({ forget: true });
+    expect(exits).toEqual([]);
+
+    controller.setCallRunning(true);
+    controller.setActive(true);
+    expect(controller.exit({ forget: true })).rejects.toThrow("refused");
+    await Promise.resolve();
+    expect(controller.getState().active).toBeTrue();
+    refuse = false;
+    await controller.exit({ forget: false });
+    expect(exits).toEqual([true, false]);
+    expect(controller.getState().active).toBeFalse();
   });
 });

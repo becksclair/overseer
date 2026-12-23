@@ -1,22 +1,13 @@
 /* ANALYSIS MODE indicator badge/pill, header toggle, and floating bubble pill.
-   Theme-aware through packages/ui/src/theme.css tokens in light and dark modes. */
+   What marks the active mode uses the Analysis palette in light and dark, like the console it
+   opens. The inactive toggle follows the app through packages/ui/src/theme.css. */
 
 :root {
-  --analysis-mode-accent: var(--t3-audio-accent);
-  --analysis-mode-accent-foreground: #ffffff;
-  --analysis-mode-surface: color-mix(in srgb, var(--t3-audio-accent) 10%, var(--t3-card-alt));
-  --analysis-mode-border: color-mix(in srgb, var(--t3-audio-accent) 54%, var(--t3-border));
-  --analysis-mode-glow: color-mix(in srgb, var(--t3-audio-accent) 26%, transparent);
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --analysis-mode-accent: var(--t3-audio-accent);
-    --analysis-mode-accent-foreground: #171018;
-    --analysis-mode-surface: color-mix(in srgb, var(--t3-audio-accent) 18%, var(--t3-card-alt));
-    --analysis-mode-border: color-mix(in srgb, var(--t3-audio-accent) 64%, var(--t3-border));
-    --analysis-mode-glow: color-mix(in srgb, var(--t3-audio-accent) 34%, transparent);
-  }
+  --analysis-mode-accent: #54e4e6;
+  --analysis-mode-accent-foreground: #001315;
+  --analysis-mode-surface: #050a0d;
+  --analysis-mode-border: #25949c;
+  --analysis-mode-glow: color-mix(in srgb, var(--analysis-mode-accent) 24%, transparent);
 }
 
 /* Subtle top hairline while Analysis Mode is active; scoped to main desktop shell (not bubble). */
@@ -39,19 +30,24 @@
 #analysis-mode-banner,
 .analysis-mode-pill,
 .analysis-pill {
+  --t3-foreground: #f2f7fa;
+  --t3-audio-accent: var(--analysis-mode-accent);
+  --t3-input-border: #41606c;
+  --t3-row-hover: #0c1a20;
+  --t3-danger: #310611;
+  --t3-danger-border: #8b2b41;
+  --t3-danger-foreground: #ff8194;
+  --t3-focus: #a3f6f7;
+  color-scheme: dark;
   display: inline-flex;
   align-items: center;
   gap: 0.45rem;
   min-height: 2rem;
   border: 1px solid var(--analysis-mode-border);
-  border-radius: 999px;
+  border-radius: 4px;
   padding: 0.2rem 0.35rem 0.2rem 0.65rem;
   color: var(--t3-foreground);
   background: var(--analysis-mode-surface);
-  box-shadow:
-    0 2px 10px var(--t3-drawer-shadow),
-    0 0 0 1px var(--analysis-mode-glow);
-  backdrop-filter: blur(16px);
 }
 
 #analysis-mode-banner[hidden],
@@ -100,7 +96,7 @@
   min-width: 44px;
   height: 24px;
   border: 1px solid var(--t3-input-border);
-  border-radius: 999px;
+  border-radius: 3px;
   padding: 0 10px;
   color: var(--t3-foreground);
   background: transparent;
@@ -157,7 +153,6 @@
   border-radius: 18px 0 0 18px;
   background: var(--analysis-mode-surface);
   box-shadow: 0 2px 10px var(--t3-drawer-shadow);
-  backdrop-filter: blur(16px);
   pointer-events: auto;
 }
 
