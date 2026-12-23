@@ -440,6 +440,15 @@ What the brain offers to memory capture (Hindsight) is narrower than its transcr
 - Reset starts a clean context, and its eligible answers are offered again.
 - Blank text is never offered.
 
+### Hear when a job is done
+
+Hand over a job on your own voice call, hang up and lock the phone. When the job finishes, fails or
+needs a decision, the phone enrolled as the outbound companion shows one notification. The lock
+screen says only whether a job is done, failed or needs you, unless Android is set to show sensitive
+notifications there. Tapping it opens the result in the phone inbox, and **Open conversation** leads to the whole
+exchange. A result that you were given on the call or already had on screen does not alert you.
+Phone errands keep their own notifications.
+
 ### Manage reminders
 
 On your own voice call in the desktop or Android app, ask for a reminder, such as

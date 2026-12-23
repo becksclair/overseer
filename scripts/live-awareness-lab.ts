@@ -446,6 +446,19 @@ export async function openLab(options: {
         }
         return { appended, received };
       },
+      /** Her saved reminders, the phone inbox and the jobs whose outcome she has not been given. */
+      leftForHer() {
+        using ledger = new Database(database, { readonly: true });
+        ledger.run("PRAGMA busy_timeout = 5000");
+        const all = (sql: string) => ledger.query<Record<string, unknown>, []>(sql).all();
+        return {
+          reminders: all("SELECT * FROM routines"),
+          inbox: all("SELECT payload_json FROM phone_inbox_items").map(
+            ({ payload_json }) => JSON.parse(String(payload_json)) as Record<string, unknown>,
+          ),
+          openJobs: all("SELECT * FROM job_alerts"),
+        };
+      },
       ledgerEvents(sessionId: string) {
         using ledger = new Database(database, { readonly: true });
         // The daemon still writes. A locked ledger must not cost the evidence of a paid call.
