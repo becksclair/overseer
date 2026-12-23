@@ -56,6 +56,15 @@ run([
   "--outfile",
   resolve(output, "admin.js"),
 ]);
+run([
+  "bun",
+  "build",
+  "scripts/camera-sim/enroll.mjs",
+  "--target=browser",
+  "--format=iife",
+  "--outfile",
+  resolve(output, "sim-enroll.js"),
+]);
 for (const model of ["face_landmarker.task", "face_recognition_sface_2021dec.onnx"]) {
   const source = resolve(process.env.HOME!, ".overseer/models", model);
   if (existsSync(source)) await copyFile(source, resolve(output, model));
