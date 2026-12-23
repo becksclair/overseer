@@ -424,7 +424,7 @@ For a paid, synthetic check of this exact route, set `OVERSEER_FIREWORKS_KEY_FIL
 
 Keep the model and key file configured until bound Fireworks sessions are finished.
 
-The brain keeps its full transcript in the ledger (`brain_transcript_entries`), so a restart resumes the same context. Work interrupted mid-run is closed as failed and never re-sent. The runtime's usual recovery then asks for the work to be checked and finished. The brain does not appear in the Settings model catalog yet.
+The brain keeps its full transcript in the ledger (`brain_transcript_entries`), so a restart resumes the same context. Work interrupted mid-run is closed as failed and never re-sent. The runtime's usual recovery then asks for the work to be checked and finished.
 
 #### Signing the brain in
 
