@@ -659,7 +659,8 @@ function nowItems(rawMarkdown: string): AmbientItem[] {
       [...labels].map((label) => ({
         heading,
         label,
-        waiting: /^(?:Waiting|Needs review)$/iu.test(heading),
+        // Under Waiting she may be the one who waits, which only the entry itself says.
+        waiting: /^Needs review$/iu.test(heading),
       })),
     ),
   );

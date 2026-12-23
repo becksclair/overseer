@@ -18,6 +18,7 @@ import {
   normalizeBriefFingerprint,
   summarizeNowFollowups,
   summarizePersonalReference,
+  liveContextFixtureSchema,
   type LiveContextFixture,
   type OwnerBriefingSources,
 } from "./live-context-briefing.ts";
@@ -579,6 +580,20 @@ profile>>>`,
     expect(briefing.greetingHint).toContain("stressed or drained");
     expect(briefing.greetingHint).toContain("delete the legacy retry shim");
     expect(sent).toEqual([]);
+  });
+
+  test("what Bex waits for is not presented as waiting on her", async () => {
+    const fixture = liveContextFixtureSchema.parse({
+      nowIso: "2026-12-19T08:45:00.000Z",
+      nowMdText:
+        "## Needs review\n- Check the release notes\n## Waiting\n- The framer, to name a pickup day",
+    });
+    const builder = new LiveContextBriefingBuilder({ fixture });
+    const { instructionsBlock } = await builder.prepareOwnerBriefing({ sessionId: "waiting" });
+    const lines = instructionsBlock!.split("\n");
+    const over = (text: string) => lines[lines.indexOf(text) - 1];
+    expect(over("- [Needs review] Check the release notes")).toStartWith("Waiting on Bex");
+    expect(over("- [Waiting] The framer, to name a pickup day")).toBe("Active work in flight:");
   });
 
   test("does not block startup on slow async sources and delivers them later with owner_memory trust", async () => {
