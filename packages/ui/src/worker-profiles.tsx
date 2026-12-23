@@ -91,8 +91,11 @@ export function WorkerProfilesPanel({
     } catch {
       try {
         const latest = workerProfilesSchema.parse(await api.read());
-        if (latest.revision === revision) setError("Couldn’t save. Nothing changed.");
-        else {
+        if (latest.revision === revision) {
+          // Keeps the edits, and marks a model that the daemon can no longer reach.
+          setSaved(latest);
+          setError("Couldn’t save. Nothing changed.");
+        } else {
           show(latest);
           setError("The settings changed since you opened them. This is the saved version.");
         }
