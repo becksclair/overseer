@@ -135,6 +135,13 @@ afterEach(() => {
   originalMutationObserver = undefined;
 });
 
+const kindOf = (id: string, declared?: string) => {
+  const select = new FakeSelect();
+  select.id = id;
+  if (declared) select.dataset.selectKind = declared;
+  return selectKind(select as unknown as HTMLSelectElement);
+};
+
 describe("native select enhancement", () => {
   test("hides the source, mounts one root, and associates its label with the trigger", () => {
     const document = new FakeDocument();
@@ -160,13 +167,6 @@ describe("native select enhancement", () => {
   });
 
   test("chooses a presentation from the settings ID, unless the select names its own", () => {
-    const kindOf = (id: string, declared?: string) => {
-      const select = new FakeSelect();
-      select.id = id;
-      if (declared) select.dataset.selectKind = declared;
-      return selectKind(select as unknown as HTMLSelectElement);
-    };
-
     expect(kindOf("settings-voice")).toBe("voice");
     expect(kindOf("settings-phone-outbound-voice")).toBe("voice");
     expect(kindOf("settings-phone-inbound-persona")).toBe("persona");
