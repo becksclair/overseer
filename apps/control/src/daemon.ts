@@ -881,7 +881,7 @@ async function startDaemon(
     ({ instanceId, model }) =>
       brain.manager
         .unavailable(instanceId, model, AbortSignal.timeout(10_000))
-        .catch(() => "unreachable"),
+        .catch(() => "unreachable" as const),
   );
   const hostname = listener.hostname!;
   const port = listener.port!;

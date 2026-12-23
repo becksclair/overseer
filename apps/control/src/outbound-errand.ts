@@ -3843,6 +3843,12 @@ export class OutboundErrandOrchestrator {
       renderedPrompt,
     };
 
+    // Asked before a later call is promised too. That call reads the setting again when it is due.
+    // It can wait on the provider, so the last checks below come after it.
+    const chosen = await this.#options.businessCallModel?.();
+    if (chosen && "refused" in chosen)
+      return { status: "unavailable", errandId, reason: chosen.refused, brief };
+
     // Final TOCTOU check immediately before committing irreversible PSTN dialing.
     if (!isStillAllowed()) {
       return { status: "aborted", errandId };
@@ -3912,9 +3918,6 @@ export class OutboundErrandOrchestrator {
         brief,
       };
     }
-    const chosen = await this.#options.businessCallModel?.();
-    if (chosen && "refused" in chosen)
-      return { status: "unavailable", errandId, reason: chosen.refused, brief };
     this.#pruneExpiredPending();
     if (
       this.#dialInFlight ||

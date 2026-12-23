@@ -70,8 +70,8 @@ export type ResolvedProfile = {
 /** The model for one call to a business, or why that call is not placed. */
 export type BusinessCallChoice = { model: OperatorModelSelection } | { refused: string };
 
-export const notPlaced = (reason: string) =>
-  `No call was placed, because the model for business calls cannot run. ${reason} The owner can choose another in Settings, under Worker models.`;
+export const notPlaced = (reason: string, fix = "") =>
+  `No call was placed, because the model for business calls cannot run. ${reason} ${fix}The owner can choose another model in Settings, under Worker models.`;
 
 function modelChoice({ provider, model, model_label, effort, speeds }: BrainChoice) {
   return {

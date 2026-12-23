@@ -94,7 +94,7 @@ model. The voice on the line is unchanged too: the profile decides which Brain m
   phone that reconnects, a daemon restart or a change in Settings does not move it. A redial is a new
   call and reads Settings again.
 - **Refused, not replaced.** If the model has no credential, its sign-in has expired or it does not
-  offer the saved effort, nothing is dialed and Kate gets the reason. A refused retry waits for the
+  offer the saved effort, nothing is dialed and Kate gets the reason. A call for later is refused the same way, before it is promised, and is checked again when it is due. A refused retry waits for the
   owner with the reason on the errand and in the phone inbox. An exhausted plan limit is only known
   once a request is sent, so it can still fail during a call. No other model is tried then either.
 - **No extra context.** The profile names a model and nothing else. The call has the brief it had

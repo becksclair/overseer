@@ -7,7 +7,7 @@ import {
 } from "@overseer/brain-operator";
 import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operator/testing";
 import { startCompletionsFixture } from "@overseer/brain-operator/testing/completions";
-import { FIREWORKS_BRAIN_MODEL } from "@overseer/operator-contract";
+import { FIREWORKS_BRAIN_MODEL, type OperatorUnavailableReason } from "@overseer/operator-contract";
 import { DEFAULT_VOICE_SETTINGS, type WorkerProfile } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -52,7 +52,7 @@ async function boot(directory = mkdtempSync(join(tmpdir(), "overseer-business-ca
   });
   ledger.operatorDriver = "brain";
   const usage: BrainUsageEvent[] = [];
-  const state: { terra: boolean; unavailable?: string; now: Date } = {
+  const state: { terra: boolean; unavailable?: OperatorUnavailableReason; now: Date } = {
     terra: true,
     now: new Date("2026-12-23T10:00:00Z"),
   };
@@ -216,6 +216,8 @@ test("a call runs on the model it was placed with, and a change reaches only the
   // Changed while it rings, so before the phone session exists.
   t.save({ effort: "high" });
   const phone = await t.connect("phone-1", t.outbound);
+  // Nothing counts as reported until the provider has named it.
+  expect(t.calls.record("phone-1")?.reported).toEqual({ models: [], efforts: [], tiers: [] });
   await t.work("phone-1", "first");
   t.save({ effort: "medium", fast: false });
   await t.work("phone-1", "second");
@@ -310,16 +312,24 @@ test("a call whose model cannot run is refused before anything is dialed", async
   t.ledger.startSessionConnection(OWNER, "openai", "desktop");
   for (const [change, reason] of [
     [{ terra: false }, "no access to gpt-6.1-terra"],
-    [{ unavailable: "credential-invalid" }, "credential-invalid"],
+    [{ unavailable: "credential-invalid" }, "Signing in to its provider again"],
   ] as const) {
     Object.assign(t.state, { terra: true, unavailable: undefined }, change);
     const refused = await t.dial();
     expect(refused).toMatchObject({ status: "unavailable" });
     expect((refused as { reason: string }).reason).toContain(reason);
     expect((refused as { reason: string }).reason).toContain("No call was placed");
+    // A call for later is refused as well, before anyone is told that it will happen.
+    const closed = { timezone: "UTC", openMinuteOfDay: 0, closeMinuteOfDay: 1, daysOfWeek: [1] };
+    expect(
+      await t.runtime.outboundErrands.executeOutboundErrand(OWNER, {
+        ...errand,
+        policy: { businessHoursWindow: closed },
+      }),
+    ).toMatchObject({ status: "unavailable" });
     // A simulated call has only its brief and is held to the same rule.
     await expect(
-      t.connect(`phone-${reason}`, { ...t.outbound, outboundBrief: "Ask for the price." }),
+      t.connect(`phone-${reason.length}`, { ...t.outbound, outboundBrief: "Ask for the price." }),
     ).rejects.toThrow("No call was placed");
   }
   expect(t.placed).toEqual([]);

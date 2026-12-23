@@ -1,11 +1,22 @@
 import type { Database } from "bun:sqlite";
 import type { BrainUsageEvent } from "@overseer/brain-operator";
-import type { OperatorModelSelection } from "@overseer/operator-contract";
+import type {
+  OperatorModelSelection,
+  OperatorUnavailableReason,
+} from "@overseer/operator-contract";
 import {
   notPlaced,
   type BusinessCallChoice,
   type WorkerProfileSettingsStore,
 } from "./worker-profiles.ts";
+
+const signIn = "Signing in to its provider again, or replacing its key, would fix it. ";
+const fixes: Record<OperatorUnavailableReason, string> = {
+  "credential-missing": signIn,
+  "credential-expired": signIn,
+  "credential-invalid": signIn,
+  unreachable: "The provider did not answer, so trying again later may work. ",
+};
 
 export type BusinessCallRecord = {
   errandId: string | null;
@@ -71,7 +82,7 @@ export class BusinessCallModels {
     /** Why the model's provider would take no request now, such as an expired sign-in. */
     private readonly unavailable: (
       model: OperatorModelSelection,
-    ) => Promise<string | undefined> = async () => undefined,
+    ) => Promise<OperatorUnavailableReason | undefined> = async () => undefined,
   ) {}
 
   /** Created on first use, so an earlier build can still open the ledger. */
@@ -105,7 +116,7 @@ export class BusinessCallModels {
     if ("refused" in chosen) return chosen;
     const reason = await this.unavailable(chosen.model);
     return reason
-      ? { refused: notPlaced(`${chosen.model.model} is unavailable (${reason}).`) }
+      ? { refused: notPlaced(`${chosen.model.model} is unavailable (${reason}).`, fixes[reason]) }
       : chosen;
   }
 

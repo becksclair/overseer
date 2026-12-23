@@ -1244,6 +1244,66 @@ describe("Autonomous guardrails: business hours, retry cap, alternate venues + s
     expect(orch.getErrand(zeroRetry.errandId)?.state).toBe("unanswered");
   });
 
+  test("a call cancelled while its model is being checked is never dialed", async () => {
+    const control = new FakePhoneLineControl();
+    const checking = Promise.withResolvers<void>();
+    const checked = Promise.withResolvers<void>();
+    const orch = new OutboundErrandOrchestrator({
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: control,
+      schedulerIntervalMs: 0,
+      businessCallModel: async () => {
+        checking.resolve();
+        await checked.promise;
+        return { model: { instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] } };
+      },
+    });
+    cleanups.push(() => orch.close());
+    const cancel = new AbortController();
+    const placing = orch.executeOutboundErrand(
+      "owner-1",
+      { goal: "Order bike tube", venueName: "Taller Norte", phoneNumber: REPAIR_SHOP_NUMBER },
+      cancel.signal,
+    );
+    await checking.promise;
+    cancel.abort();
+    checked.resolve();
+    expect((await placing).status).toBe("aborted");
+    expect(control.placeCalls).toEqual([]);
+  });
+
+  test("a redial of the same errand reads the setting again", async () => {
+    const control = new FakePhoneLineControl();
+    let now = new Date("2026-12-21T09:05:00.000Z");
+    const [first, second] = ["first", "second"].map((model) => ({
+      instanceId: "openai-codex",
+      model,
+      options: [],
+    }));
+    let model = first!;
+    const orch = new OutboundErrandOrchestrator({
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: control,
+      businessCallModel: async () => ({ model }),
+      schedulerIntervalMs: 0,
+      now: () => now,
+    });
+    cleanups.push(() => orch.close());
+    const { errandId } = await orch.executeOutboundErrand("owner-1", {
+      goal: "Order bike tube",
+      venueName: "Taller Norte",
+      phoneNumber: REPAIR_SHOP_NUMBER,
+      policy: { maxRetryAttempts: 2 },
+    });
+    model = second!;
+    expect(orch.pendingCalls()[0]?.callModel).toEqual(first);
+    await orch.handlePhoneCallEnded({ errandId, connected: false });
+    now = new Date("2026-12-21T09:25:00.000Z");
+    await orch.processScheduledWork(now);
+    expect(control.placeCalls).toHaveLength(2);
+    expect(orch.pendingCalls()[0]?.callModel).toEqual(second);
+  });
+
   test("a scheduled call whose model cannot run is not dialed and tells the owner why", async () => {
     const control = new FakePhoneLineControl();
     const refused = "No call was placed. Synthetic reason.";
