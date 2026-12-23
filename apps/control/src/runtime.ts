@@ -6223,7 +6223,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 isPhoneCallSessionId(sessionId)
               )
                 return;
-              intent.calendar = snapshot;
+              intent.calendar = snapshot ?? { events: [] };
               const connection = openAiConnections.get(sessionId);
               if (connection?.state === "ready") deliverDeviceCalendar(sessionId, connection);
             },

@@ -45,6 +45,7 @@ import { note, protectText } from "./diagnostic-note.ts";
 import { createHash } from "node:crypto";
 import { latestSessionOwner } from "./ledger-projections.ts";
 import { Ledger, SessionAuthorizationError, type EventDraft } from "./ledger.ts";
+import { CallCalendarInbox } from "./call-calendar-inbox.ts";
 import type { CameraSettingsRecord } from "./camera-settings.ts";
 import { PhoneLinePassphraseStore, validatePhoneLinePassphrase } from "./phone-line-passphrase.ts";
 import {
@@ -367,7 +368,7 @@ type SocketData = {
   principal: AuthPrincipal;
   actionProvider?: Provider;
   callLocality?: boolean;
-  callCalendar?: boolean;
+  callCalendar?: CallCalendarInbox;
   intentActions?: boolean;
   desktopSnapshotActions?: boolean;
   actionApprovalCards?: boolean;
@@ -681,7 +682,13 @@ export type ControlServiceOptions = {
   ) => VoiceCallEndOutcome | Promise<VoiceCallEndOutcome>;
   /** Receives structured voice-call hangup tool events for logging/telemetry. */
   onVoiceCallToolEvent?: (event: VoiceCallToolEvent) => void;
-  onCallCalendar?: (sessionId: string, connectionEpoch: number, snapshot: DeviceCalendar) => void;
+  /** Receives the complete shared calendar on each change, or null when the device stops sharing. */
+  onCallCalendar?: (
+    sessionId: string,
+    connectionEpoch: number,
+    snapshot: DeviceCalendar | null,
+    timeZone?: string,
+  ) => void;
   /** Receives validated mid-call motion state reports (or null to clear) from the device. */
   onCallLocation?: (sessionId: string, connectionEpoch: number, enabled: boolean) => void;
   onCallMotion?: (sessionId: string, connectionEpoch: number, motion: CallMotion | null) => void;
@@ -1232,16 +1239,19 @@ function readCallDevice(
     .slice(0, 96)
     .join("");
   const device: CallDevice = name ? { kind, name } : { kind };
-  if ("timeZone" in value && typeof value.timeZone === "string" && value.timeZone.length <= 64) {
-    try {
-      device.timeZone = new Intl.DateTimeFormat("en-US", {
-        timeZone: value.timeZone,
-      }).resolvedOptions().timeZone;
-    } catch {
-      // An unknown device time zone must not prevent a call.
-    }
-  }
+  const timeZone = "timeZone" in value ? readTimeZone(value.timeZone) : undefined;
+  if (timeZone) device.timeZone = timeZone;
   return device;
+}
+
+/** An unknown device time zone must not prevent a call. */
+function readTimeZone(value: unknown): string | undefined {
+  if (typeof value !== "string" || value.length > 64) return;
+  try {
+    return new Intl.DateTimeFormat("en-US", { timeZone: value }).resolvedOptions().timeZone;
+  } catch {
+    return;
+  }
 }
 
 function describeConversationDevice(
@@ -1824,6 +1834,16 @@ export function createControlService(options: ControlServiceOptions = {}) {
     } catch {
       return false;
     }
+  }
+
+  /** The session can become a phone call or change owner while its control socket stays open. */
+  function ownsCallCalendar(data: SocketData): boolean {
+    return (
+      !!data.sessionId &&
+      !options.isPhoneCallSession?.(data.sessionId) &&
+      options.sessionTrustTier?.(data.sessionId) === "owner" &&
+      ownsCompanion(data)
+    );
   }
 
   function localDesktopOwner(socket: ServerWebSocket<SocketData>) {
@@ -5225,6 +5245,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         }
         phoneActions.disconnect(socket);
         closedData.androidScreen?.finish();
+        closedData.callCalendar?.close();
         if (
           closedData.sessionId &&
           closedData.epoch &&
@@ -5437,7 +5458,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               }
             })();
             const generation = ledger.operatorGeneration(init.sessionId);
-            data.callCalendar =
+            const acceptsCalendar =
               value.callCalendar === 1 &&
               !!voiceCallId &&
               !!options.onCallCalendar &&
@@ -5448,6 +5469,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
               (persona.id === "sky" || persona.id === "marta") &&
               !options.isPhoneCallSession?.(init.sessionId) &&
               options.sessionTrustTier?.(init.sessionId) === "owner";
+            if (acceptsCalendar)
+              data.callCalendar = new CallCalendarInbox(({ snapshot, timeZone }) => {
+                if (!data.sessionId || !data.epoch || !ownsCallCalendar(data)) return;
+                try {
+                  options.onCallCalendar?.(data.sessionId, data.epoch, snapshot, timeZone);
+                } catch (error) {
+                  options.onError?.(error);
+                }
+              });
             const privateGemini =
               init.provider === "gemini" &&
               init.sessionChannel !== "phone_call" &&
@@ -5642,20 +5672,21 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (value?.type === "call.calendar") {
             if (
               !data.callCalendar ||
-              !data.sessionId ||
-              !data.epoch ||
               value.sessionId !== data.sessionId ||
               value.connectionEpoch !== data.epoch ||
-              options.isPhoneCallSession?.(data.sessionId) ||
-              options.sessionTrustTier?.(data.sessionId) !== "owner" ||
-              !ownsCompanion(data)
+              !ownsCallCalendar(data)
             )
               return;
-            const snapshot = deviceCalendar.safeParse(value);
-            if (snapshot.success) {
-              data.callCalendar = false;
-              options.onCallCalendar?.(data.sessionId, data.epoch, snapshot.data);
+            if (value.shared === false) {
+              data.callCalendar.receive({ snapshot: null });
+              return;
             }
+            const snapshot = deviceCalendar.safeParse(value);
+            if (snapshot.success)
+              data.callCalendar.receive({
+                snapshot: snapshot.data,
+                timeZone: readTimeZone(value.timeZone),
+              });
             return;
           }
           if (value?.type === "call.motion" || value?.type === "call.location") {
@@ -8400,7 +8431,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
       reminders.stop();
       await routines.stop();
       options.t3Watcher?.stop();
-      for (const data of clients.values()) data.androidScreen?.finish();
+      for (const data of clients.values()) {
+        data.androidScreen?.finish();
+        data.callCalendar?.close();
+      }
       snapshots.clearAll();
       snapshotFence.clear();
       bookmarks.clearAll();

@@ -1092,9 +1092,11 @@ note tool or phone-line access. Remove the setting and restart to disable it.
 
 On Android and iPad enable **Share calendar in private OpenAI calls** and grant calendar
 access. Android uses visible calendars. On iPad use **Choose calendars** to select the
-calendars to share. Each supported private mobile connection sends one snapshot with titles
-and times from two days ago through three days ahead, including all-day dates. There is
-no calendar polling. Turn sharing off before the next call to stop sending snapshots.
+calendars to share. Each supported private mobile connection sends a snapshot with titles
+and times from two days ago through three days ahead, including all-day dates. While that
+call is live, an edited, moved or deleted event sends a fresh snapshot within about two
+seconds. The device neither reads nor watches the calendar outside these calls and never
+polls it. Turn sharing off at any time, also during a call, to withdraw what was shared.
 
 Analysis mode can inspect source readiness, delivery path, elapsed milliseconds and whether
 the card arrived before the first detected speech with `inspect_context_at_turn`. Its running
