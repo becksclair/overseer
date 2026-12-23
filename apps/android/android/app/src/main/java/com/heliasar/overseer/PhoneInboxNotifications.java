@@ -95,7 +95,8 @@ public final class PhoneInboxNotifications {
     }
 
     /**
-     * Posts the entries the daemon says this phone has not shown yet, and leaves all others alone.
+     * Posts the entries the daemon says this phone has not shown yet. Takes down errands that were
+     * since answered, replaced or read elsewhere, and leaves other updates alone.
      * Returns the keys of those now posted, so the daemon records a delivery only for them.
      */
     static List<String> show(Context context, JSONObject pending) {
@@ -107,6 +108,9 @@ public final class PhoneInboxNotifications {
             TRACKER.dropExpired(nowMs);
             NotificationManager manager = context.getSystemService(NotificationManager.class);
             boolean canPost = canPost(manager);
+            for (Tracker.Entry retired : TRACKER.retireErrands(pending.optJSONArray("current"))) {
+                if (manager != null) manager.cancel(retired.notificationTag, NOTIFICATION_ID);
+            }
             for (Candidate candidate : wanted) {
                 if (TRACKER.contains(candidate.key) || canPost && post(context, manager, candidate)) {
                     posted.add(candidate.key);
@@ -115,6 +119,34 @@ public final class PhoneInboxNotifications {
             save(context);
         }
         return posted;
+    }
+
+    /**
+     * Android removes every notification on a reboot or app update. This puts back the ones the
+     * owner has neither opened nor dismissed, because the daemon counts them as shown.
+     */
+    static void repost(Context context) {
+        synchronized (LOCK) {
+            restore(context);
+            TRACKER.dropExpired(System.currentTimeMillis());
+            NotificationManager manager = context.getSystemService(NotificationManager.class);
+            if (canPost(manager)) {
+                for (Tracker.Entry entry : TRACKER.entriesSnapshot()) {
+                    if (entry.closed) continue;
+                    TRACKER.remove(entry.key);
+                    post(context, manager, entry.candidate());
+                }
+            }
+            save(context);
+        }
+    }
+
+    static void dismissed(Context context, String key) {
+        synchronized (LOCK) {
+            restore(context);
+            TRACKER.close(key);
+            save(context);
+        }
     }
 
     /** Cancels every tracked notification and token. Never requests permissions. */
@@ -200,7 +232,14 @@ public final class PhoneInboxNotifications {
                 .setOnlyAlertOnce(true)
                 .setAutoCancel(true)
                 .setTimeoutAfter(remaining)
-                .setContentIntent(openIntent);
+                .setContentIntent(openIntent)
+                .setDeleteIntent(PendingIntent.getBroadcast(
+                    context,
+                    candidate.key.hashCode(),
+                    new Intent(context, PhoneInboxDismissReceiver.class)
+                        .putExtra(PhoneInboxDismissReceiver.EXTRA_KEY, candidate.key),
+                    PENDING_INTENT_FLAGS
+                ));
 
             for (Action action : candidate.actions) {
                 PendingIntent pendingIntent = actionPendingIntent(context, tokens.get(action));
@@ -495,6 +534,8 @@ public final class PhoneInboxNotifications {
             final int revision;
             final HashSet<Action> actions = new HashSet<>();
             long expiresAtMs;
+            /** The owner opened or dismissed it. */
+            boolean closed;
 
             Entry(Candidate candidate) {
                 key = candidate.key;
@@ -505,6 +546,11 @@ public final class PhoneInboxNotifications {
                 revision = candidate.revision;
                 expiresAtMs = candidate.expiresAtMs;
                 actions.addAll(candidate.actions);
+            }
+
+            Candidate candidate() {
+                return new Candidate(key, cardId != null, errand, itemId, cardId, revision,
+                    expiresAtMs, List.copyOf(actions));
             }
         }
 
@@ -616,11 +662,30 @@ public final class PhoneInboxNotifications {
                 return null;
             }
             targets.remove(token);
+            entry.closed = true;
             return target;
+        }
+
+        synchronized void close(String key) {
+            Entry entry = entries.get(key);
+            if (entry != null) entry.closed = true;
         }
 
         synchronized boolean contains(String key) {
             return entries.containsKey(key);
+        }
+
+        synchronized List<Entry> retireErrands(JSONArray current) {
+            if (current == null) return List.of();
+            HashSet<String> keys = new HashSet<>();
+            for (int index = 0; index < current.length(); index++) keys.add(current.optString(index));
+            List<Entry> retired = new ArrayList<>();
+            for (Entry entry : entriesSnapshot()) {
+                if (!entry.errand || keys.contains(entry.key)) continue;
+                remove(entry.key);
+                retired.add(entry);
+            }
+            return retired;
         }
 
         synchronized void dropExpired(long nowMs) {
@@ -645,6 +710,7 @@ public final class PhoneInboxNotifications {
                     stored.put(new JSONObject()
                         .put("key", entry.key)
                         .put("errand", entry.errand)
+                        .put("closed", entry.closed)
                         .put("itemId", entry.itemId)
                         .put("cardId", entry.cardId)
                         .put("revision", entry.revision)
@@ -671,6 +737,7 @@ public final class PhoneInboxNotifications {
                     value.getString("key"), cardId != null, value.getBoolean("errand"), itemId, cardId,
                     value.getInt("revision"), value.getLong("expiresAtMs"), actions
                 ));
+                entry.closed = value.getBoolean("closed");
                 entries.put(entry.key, entry);
                 JSONObject tokens = value.getJSONObject("tokens");
                 for (Iterator<String> keys = tokens.keys(); keys.hasNext();) {

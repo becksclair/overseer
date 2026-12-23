@@ -507,8 +507,9 @@ describe("Android private phone inbox wiring", () => {
     );
     expect(beforeNotification).not.toContain("getPhoneLineSettings");
     expect(beforeNotification).toContain("open: () => chatDrawerController.open()");
+    // The tapped target is forgotten only once the inbox was checked for it.
     expect(setup).toMatch(
-      /if \(target && \(await phoneInboxHost\.openNotificationTarget\(target\)\)\)\s+chatDrawerController\.open\(\)/u,
+      /await phoneInboxHost\.openNotificationTarget\(phoneInboxTarget\);\s+phoneInboxTarget = null;\s+if \(opened\) chatDrawerController\.open\(\)/u,
     );
   });
 

@@ -456,10 +456,39 @@ describe("createAndroidPhoneInboxHost", () => {
     expect(mounts[0]!.controller.open).toHaveBeenCalledTimes(2);
 
     eligible = false;
-    expect(await host.openNotificationTarget({ action: "open", itemId: "item-1" })).toBe(false);
+    await expect(host.openNotificationTarget({ action: "open", itemId: "item-1" })).rejects.toThrow(
+      "unavailable",
+    );
     expect(host.isMounted()).toBe(false);
     expect(notifications.clear).not.toHaveBeenCalled();
     expect(mounts[0]!.controller.open).toHaveBeenCalledTimes(2);
+  });
+
+  it("tells a target it could not check apart from one that is gone", async () => {
+    const client = makeClient();
+    client.getSnapshot = mock().mockRejectedValue(new Error("timed out"));
+    const { mount, mounts } = makeMount();
+    const host = createAndroidPhoneInboxHost({
+      root: makeRoot(),
+      client,
+      mount,
+      checkEligibility: () => true,
+    });
+    const target = { action: "open", itemId: "item-1" };
+    await expect(host.openNotificationTarget(target)).rejects.toThrow("timed out");
+
+    client.getSnapshot = mock(async () => {
+      host.deactivate("Control disconnected.");
+      return itemSnapshot;
+    });
+    await expect(host.openNotificationTarget(target)).rejects.toThrow("changed");
+
+    client.getSnapshot = mock(async () => itemSnapshot);
+    expect(await host.openNotificationTarget(target)).toBe(true);
+    expect(mounts.at(-1)!.controller.open).toHaveBeenCalledWith({ itemId: "item-1" });
+
+    client.getSnapshot = mock(async () => snapshot);
+    expect(await host.openNotificationTarget(target)).toBe(false);
   });
 
   it("drops pending targets and clears notifications when the daemon invalidates the inbox", async () => {
