@@ -1586,16 +1586,19 @@ test("one empty search is asked again, and a second empty answer is reported", a
     status: "completed",
     action: { sources: [{ type: "url", url: "https://restaurant.example/" }] },
   };
-  for (const [answers, kind] of [
-    [[[], [found]], "untrusted"],
-    [[[], [], [found]], "denied"],
-    [[[found]], "untrusted"],
+  for (const [answers, kind, budget, requests] of [
+    [[[], [found]], "untrusted", 8, 2],
+    [[[], [], [found]], "denied", 8, 2],
+    [[[found]], "untrusted", 8, 1],
+    // The second request counts against the call's lookups, so the last one is not repeated.
+    [[[], [found]], "denied", 1, 1],
   ] as const) {
     let sent = 0;
     let billed = 0;
     const reader = createPublicWebVerifyBinding({
       ownerResearch: true,
       openAiApiKey: "owner-key",
+      maxLookupsPerCall: budget,
       dnsLookup: publicDns(),
       onUsage: () => billed++,
       fetch: (async () => Response.json({ output: answers[sent++] })) as unknown as typeof fetch,
@@ -1603,7 +1606,7 @@ test("one empty search is asked again, and a second empty answer is reported", a
     expect(await reader.invoke("public_web_search", { query: "menu" }, call)).toMatchObject({
       kind,
     });
-    expect(sent).toBe(Math.min(answers.length, 2));
+    expect(sent).toBe(requests);
     expect(billed).toBe(sent);
   }
 });

@@ -1661,7 +1661,9 @@ export function createPublicWebVerifyBinding(
   /** The provider sometimes answers at once with no sources, and the same query then works. */
   async function runSearchApi(query: string, maxResults: number, signal: AbortSignal) {
     const first = await searchApiOnce(query, maxResults, signal);
-    return "empty" in first && !signal.aborted ? searchApiOnce(query, maxResults, signal) : first;
+    if (!("empty" in first) || signal.aborted || lookupsUsed >= maxLookups) return first;
+    lookupsUsed += 1;
+    return searchApiOnce(query, maxResults, signal);
   }
 
   async function searchApiOnce(

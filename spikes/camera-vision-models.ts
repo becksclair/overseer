@@ -417,7 +417,10 @@ if (import.meta.main) {
   else if (argv[0] === "--report" && argv[1]) report(argv.slice(1));
   else if (argv.includes("--live")) {
     const wanted = option("--configs")?.split(",");
-    const configs = wanted ? CONFIGS.filter((config) => wanted.includes(config.id)) : CONFIGS;
+    // Ultrafast costs the most, so it runs only when named.
+    const configs = CONFIGS.filter(({ id, model }) =>
+      wanted ? wanted.includes(id) : model !== ultrafast.model,
+    );
     if (!configs.length) throw new Error("No such config");
     await live(option("--run") ?? "models", configs, Number(option("--reps") ?? 1));
   } else {
