@@ -1,6 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import {
   type AssistantMessage,
+  type AssistantMessageEvent,
   createAssistantMessageEventStream,
   createModels,
   type Model,
@@ -156,6 +157,8 @@ export function claudeRequestEffort(messages: readonly unknown[]): unknown {
   return last?.role === "system" ? last.output_config?.effort : undefined;
 }
 
+const DECLINED = "Anthropic declined to answer (refusal)";
+
 /** Every way Anthropic ends an answer that this route knows; any other fails it, unrepeated. */
 const STOP_REASONS = new Set<unknown>([
   "end_turn",
@@ -234,12 +237,21 @@ function pinnedApi(id: string): ProviderStreams {
             refuse("Unexpected Anthropic stop reason");
           stopped = stop;
         }
+        // Pi would otherwise wait for the connection to close before failing.
+        if (event?.type === "message_stop" && stopped === "refusal") refuse(DECLINED);
         return options?.onProviderStreamEvent?.(...args);
       },
     } as T);
     const outer = createAssistantMessageEventStream();
     void (async () => {
+      let held: AssistantMessageEvent | undefined;
       for await (const event of inner) {
+        // Pi reports a start before Anthropic has sent anything. Held until something follows, it
+        // does not hide a prompt that was too long from the caller's compaction and retry.
+        if (event.type === "start") {
+          held = event;
+          continue;
+        }
         if (event.type === "error") {
           connection.abort();
           // Before a response the error is this route's own, or an error body it already replaced.
@@ -249,6 +261,8 @@ function pinnedApi(id: string): ProviderStreams {
                 ? "Request was aborted"
                 : (refusal ?? streamFailure(event.error));
         }
+        if (held && event.type !== "error") outer.push(held);
+        held = undefined;
         outer.push(event);
       }
       outer.end();
@@ -266,7 +280,7 @@ function pinnedApi(id: string): ProviderStreams {
 /** Why a stream that had begun failed, without the text Anthropic sent, which can echo the request. */
 function streamFailure({ errorMessage, rawStopReason }: AssistantMessage): string {
   if (isContextOverflowError(errorMessage)) return "Anthropic context_length_exceeded";
-  if (rawStopReason === "refusal") return "Anthropic declined to answer (refusal)";
+  if (rawStopReason === "refusal") return DECLINED;
   let type: unknown;
   try {
     type = (JSON.parse(errorMessage ?? "") as { error?: { type?: unknown } } | null)?.error?.type;

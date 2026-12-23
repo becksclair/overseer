@@ -6,7 +6,7 @@ import {
   type OperatorToolBinding,
 } from "@overseer/operator-contract";
 import { claudeBrainRoute } from "./anthropic-foreground.ts";
-import { BrainOperatorManager } from "./index.ts";
+import { BrainOperatorManager, type BrainOperatorOptions } from "./index.ts";
 import { requestedModel } from "./requested-model.ts";
 import {
   FIXTURE_ANTHROPIC_KEY,
@@ -38,7 +38,7 @@ afterEach(async () => {
   cleanup = [];
 });
 
-async function setup() {
+async function setup(options: Partial<BrainOperatorOptions> = {}) {
   const fixture = startAnthropicFixture();
   const diagnostics: Record<string, unknown>[] = [];
   const manager = new BrainOperatorManager({
@@ -46,6 +46,7 @@ async function setup() {
     anthropicKeyFile: await fixtureAnthropicCredentials(),
     anthropicTestBaseUrl: fixture.baseUrl,
     onDiagnostic: (event) => void diagnostics.push(event),
+    ...options,
   });
   // The key in the test environment, if any, would stop the route.
   const ambient = process.env.ANTHROPIC_API_KEY;
@@ -200,6 +201,37 @@ test("no unknown or changed stop reason is repeated, and a refusal stays one", a
     expect((await run(operator, "Question")).at(-1)?.kind).toBe("failed");
   }
   expect(JSON.stringify(diagnostics)).not.toContain("private echo");
+});
+
+test("a refusal ends the run without waiting for the connection to close", async () => {
+  const { fixture, manager } = await setup();
+  fixture.holdOpen();
+  fixture.editStream((events) => [events[0]!, stopping("refusal"), ["message_stop", {}]]);
+  const operator = await manager.create("voice", 1, selection());
+  expect((await run(operator, "Question")).at(-1)?.kind).toBe("failed");
+  while (fixture.cancelled === 0) await Bun.sleep(5);
+});
+
+test("a prompt refused as too long inside the stream is compacted and sent once more", async () => {
+  const { fixture, manager } = await setup({
+    compaction: { compactAtTokens: 400_000, summarize: async () => "Synthetic summary." },
+  });
+  const operator = await manager.create("voice", 1, selection());
+  const ask = async (text: string) => {
+    const events = (await operator.events())[Symbol.asyncIterator]();
+    await operator.dispatch({ kind: "prompt", text, commandId: text });
+    return (await untilTerminal(events)).at(-1)?.kind;
+  };
+  expect(await ask("first")).toBe("completed");
+  expect(await ask("second")).toBe("completed");
+  let overflows = 1;
+  fixture.editStream((events) =>
+    overflows-- > 0
+      ? [["error", { error: { type: "invalid_request_error", message: "prompt is too long" } }]]
+      : events,
+  );
+  expect(await ask("third")).toBe("completed");
+  expect(fixture.requests).toHaveLength(4);
 });
 
 test("an error that arrives as the run is cancelled is not repeated either", async () => {
