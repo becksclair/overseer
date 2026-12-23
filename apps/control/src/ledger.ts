@@ -4133,6 +4133,16 @@ export class Ledger {
     });
   }
 
+  /** The enrolled phone a session belongs to, if any. */
+  sessionDeviceId(sessionId: string): string | null {
+    const row = this.database
+      .query<SessionAuthorizationRow, [string]>(
+        "SELECT android_device_id FROM sessions WHERE session_id = ?",
+      )
+      .get(sessionId);
+    return row?.android_device_id ?? null;
+  }
+
   assertSessionAuthorized(sessionId: string, androidDeviceId?: string): void {
     const row = this.database
       .query<SessionAuthorizationRow, [string]>(
