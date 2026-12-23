@@ -130,6 +130,40 @@ describe("phone inbox delivery to a closed app", () => {
     expect(JSON.stringify(pending)).not.toContain("PRIVATE");
   });
 
+  test("a busy chat cannot push an unread result out of the inbox", () => {
+    const ledger = openLedger();
+    const { inbox } = delivery(ledger, async () => {});
+    errand(ledger).upsertInboxItem(result("finished", { updatedAt: inHours(-1) }));
+    for (let index = 0; index < 220; index++)
+      errand(ledger).upsertInboxItem(
+        result(`chat-${index}`, { kind: "whatsapp", errandId: undefined, priority: "normal" }),
+      );
+    expect(itemIds(inbox.pending("phone-1"))).toEqual(["finished"]);
+    const { items } = ledger.phoneErrands.getInboxSnapshot();
+    expect(items).toHaveLength(200);
+    // Still the oldest of them: only the selection changed, not the order.
+    expect(items.at(-1)!.itemId).toBe("finished");
+  });
+
+  test("lists what may stay on the phone, so a replaced or answered entry is taken down", () => {
+    const ledger = openLedger();
+    const mine = phone(ledger, "Phone");
+    const { inbox } = delivery(ledger, async () => {}, mine);
+    const card = decision(ledger);
+    errand(ledger).upsertInboxItem(result("one"));
+    const cardKey = `card:${card.cardId}:${card.revision}`;
+    expect(inbox.pending(mine).current).toEqual(["item:one", cardKey]);
+    inbox.acknowledge(mine, ["item:one", cardKey]);
+    expect(inbox.pending(mine)).toEqual({
+      current: ["item:one", cardKey],
+      items: [],
+      pendingDecisions: [],
+    });
+    ledger.phoneErrands.markInboxItemReviewed("one", "read");
+    const next = decision(ledger);
+    expect(inbox.pending(mine).current).toEqual([`card:${next.cardId}:${next.revision}`]);
+  });
+
   test("an accepted push is not a delivery: only the phone's receipt is, and it survives a restart", async () => {
     const dir = await mkdtemp(join(tmpdir(), "overseer-inbox-delivery-"));
     cleanups.push(() => rm(dir, { recursive: true, force: true }));

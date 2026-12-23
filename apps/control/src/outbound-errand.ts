@@ -1410,6 +1410,16 @@ function agreedTerms(outcome: OutboundCallOutcome): string | undefined {
   return outcome.classification === "declined" ? undefined : outcome.acceptedTermsSummary;
 }
 
+/** A high priority notifies the owner. Skip that while the errand carries on by itself. */
+const resultPriority = ({ state }: PhoneErrandRecord) =>
+  state === "scheduled_retry" || state === "awaiting_venue_callback" || state === "dialing"
+    ? "normal"
+    : "high";
+
+/** Splits at spaces, because the inbox bounds each entry but not what a venue can ask. */
+const inboxEntries = (texts: string[]) =>
+  texts.flatMap((text) => text.match(/\S(?:[\s\S]{0,298}\S)?(?=\s|$)|\S{1,300}/g) ?? []);
+
 /** The inbox shows one text, so what is still open and what was saved belong in it. */
 function inboxDetail(outcome: OutboundCallOutcome): string {
   const { classification, openQuestion, notes } = outcome;
@@ -4775,6 +4785,7 @@ export class OutboundErrandOrchestrator {
       const maxRetries = policy?.maxRetryAttempts ?? DEFAULT_MAX_RETRY_ATTEMPTS;
       let scheduledRetryAt: string | undefined;
       let alternateVenueDialed: string | undefined;
+      let alternateReported = false;
 
       if (attemptRecord.created) {
         if (
@@ -4806,6 +4817,7 @@ export class OutboundErrandOrchestrator {
               persistedErrand.retryCount >= maxRetries))
         ) {
           const alt = await this.#trySwitchToAlternateVenue(persistedErrand, nowDate);
+          alternateReported = !!alt && alt.errand.state !== persistedErrand.state;
           if (alt?.dialed) {
             alternateVenueDialed = alt.phoneNumber;
             persistedErrand = alt.errand;
@@ -4899,14 +4911,11 @@ export class OutboundErrandOrchestrator {
       const agreed = agreedTerms(outcome);
       const inboxResult = await this.#upsertInboxItemIdempotent(persistedErrand, attemptKey, {
         kind: outcome.classification === "escalated" ? "owner_decision" : "call_summary",
-        // A high priority notifies the owner. Skip that while the errand carries on by itself, or
-        // when an open decision already did.
+        // An open decision or a failed alternate call has already notified the owner.
         priority:
-          ["scheduled_retry", "awaiting_venue_callback", "dialing"].includes(
-            persistedErrand.state,
-          ) || this.#store.getPendingDecisionCardForErrand(active.errandId)
+          alternateReported || this.#store.getPendingDecisionCardForErrand(active.errandId)
             ? "normal"
-            : "high",
+            : resultPriority(persistedErrand),
         callSessionId: active.phoneSessionId,
         title: truncateChars(`${outcome.venueName} — ${outcome.classification}`, 160),
         summary: truncateChars(
@@ -5315,7 +5324,7 @@ export class OutboundErrandOrchestrator {
       const agreed = agreedTerms(outcome);
       const inboxRes = await this.#upsertInboxItemIdempotent(updatedErrand, effectSuffix, {
         kind: "callback_update",
-        priority: "high",
+        priority: resultPriority(updatedErrand),
         callSessionId: input.phoneSessionId,
         title: truncateChars(`${updatedErrand.venueName} called back`, 160),
         summary: truncateChars(
@@ -5567,6 +5576,7 @@ export class OutboundErrandOrchestrator {
       }
 
       // Retries exhausted, phone control unconfigured, or dial rejected -> escalate cleanly ONCE.
+      const dialReported = this.#store.getErrand(errand.errandId)?.state === "failed";
       const escalated = this.#store.updateErrand(errand.errandId, {
         state: "uncertain",
         outcomeClassification: "uncertain",
@@ -5582,7 +5592,7 @@ export class OutboundErrandOrchestrator {
       );
       await this.#upsertInboxItemIdempotent(escalated, `missed-callback:${errand.errandId}`, {
         kind: "errand_update",
-        priority: "high",
+        priority: dialReported ? "normal" : "high",
         title: `${errand.venueName} — Missed callback`,
         summary: `${errand.venueName} did not call back within the expected window for "${errand.goal}". Needs review.`,
         lockScreenSummary: "Venue missed callback deadline",
@@ -5650,8 +5660,10 @@ export class OutboundErrandOrchestrator {
       }
 
       if (!isNonRetryDial && errand.retryCount >= maxRetries) {
+        let alternateReported = false;
         if (errand.policy?.allowAlternateVenues === true && !errand.commitmentLocked) {
           const alt = await this.#trySwitchToAlternateVenue(errand, nowDate);
+          alternateReported = !!alt && alt.errand.state !== errand.state;
           if (alt?.dialed) {
             retriedErrandIds.push(errand.errandId);
             continue;
@@ -5678,7 +5690,7 @@ export class OutboundErrandOrchestrator {
         );
         await this.#upsertInboxItemIdempotent(exhausted, `retry-exhausted:${errand.errandId}`, {
           kind: "errand_update",
-          priority: "high",
+          priority: alternateReported ? "normal" : "high",
           title: truncateChars(`${errand.venueName} — Nobody answered`, 160),
           summary: truncateChars(
             `No answer from ${errand.venueName} after ${maxRetries} retries. Goal: ${errand.goal}`,
@@ -6122,8 +6134,8 @@ export class OutboundErrandOrchestrator {
         title: truncateChars(input.title, 160),
         summary: truncateChars(input.summary, 1_200),
         lockScreenSummary: truncateChars(collapseWhitespace(input.lockScreenSummary), 160),
-        ...(input.agreements ? { agreements: input.agreements } : {}),
-        ...(input.openItems ? { openItems: input.openItems } : {}),
+        ...(input.agreements ? { agreements: inboxEntries(input.agreements) } : {}),
+        ...(input.openItems ? { openItems: inboxEntries(input.openItems) } : {}),
         ...(input.scrubbedTranscript ? { scrubbedTranscript: input.scrubbedTranscript } : {}),
         ...(errand.calendarEventId ? { linkedCalendarEventId: errand.calendarEventId } : {}),
         ...(errand.nowFollowupId ? { linkedNowFollowupId: errand.nowFollowupId } : {}),
@@ -6301,14 +6313,16 @@ export class OutboundErrandOrchestrator {
         scope.digest !== errand.brief?.planDigest ||
         (scope.digest && generation !== errand.brief?.originatingGeneration)
       ) {
+        const pendingQuestion =
+          "The plan changed. Reassess the objective and dependencies before calling again.";
         this.#store.failEffect(options.effectKey);
         this.#store.updateErrand(errand.errandId, {
           state: "awaiting_owner_input",
           nextRetryAt: null,
-          pendingQuestion:
-            "The plan changed. Reassess the objective and dependencies before calling again.",
+          pendingQuestion,
           updatedAt: nowIso,
         });
+        await this.#reportNotCalled(errand, options.effectKey, pendingQuestion);
         return "superseded";
       }
       if (chosen && "refused" in chosen) {
@@ -6319,15 +6333,7 @@ export class OutboundErrandOrchestrator {
           pendingQuestion: chosen.refused,
           updatedAt: nowIso,
         });
-        await this.#upsertInboxItemIdempotent(errand, `call-model:${options.effectKey}`, {
-          kind: "errand_update",
-          priority: "high",
-          title: truncateChars(`${errand.venueName} — Not called`, 160),
-          summary: truncateChars(chosen.refused, 1_100),
-          lockScreenSummary: "Phone errand was not called",
-          agreements: [],
-          openItems: [truncateChars(errand.goal, 280)],
-        });
+        await this.#reportNotCalled(errand, options.effectKey, chosen.refused);
         return "superseded";
       }
       // Asking the provider can take until after closing time.
@@ -6393,12 +6399,18 @@ export class OutboundErrandOrchestrator {
       if (!ack.ok) {
         this.#dropDial(errand.errandId);
         this.#store.failEffect(options.effectKey);
-        if (this.#store.getErrand(errand.errandId)?.state === "dialing")
+        if (this.#store.getErrand(errand.errandId)?.state === "dialing") {
           this.#store.updateErrand(errand.errandId, {
             state: "failed",
             outcomeClassification: "failed",
             updatedAt: nowIso,
           });
+          await this.#reportNotCalled(
+            errand,
+            options.effectKey,
+            ["The phone could not place the call.", ack.error].filter(Boolean).join(" "),
+          );
+        }
         return "failed";
       }
       this.#store.completeEffect(options.effectKey, ack.commandId, nowIso);
@@ -6416,24 +6428,54 @@ export class OutboundErrandOrchestrator {
             pendingQuestion: "Dial acknowledgement lost; check call status before retrying.",
             updatedAt: nowIso,
           });
+          await this.#reportNotCalled(
+            errand,
+            options.effectKey,
+            "The phone never confirmed this call, so it may have been placed. Check before calling again.",
+            "Call not confirmed",
+          );
         }
         this.#options.onError?.(error);
         return "uncertain";
       }
       this.#dropDial(errand.errandId);
       const reached = this.#store.getErrand(errand.errandId)?.state;
-      if (reached === "scheduled_retry" || reached === "dialing")
+      this.#store.failEffect(options.effectKey);
+      this.#options.onError?.(error);
+      if (reached === "scheduled_retry" || reached === "dialing") {
         this.#store.updateErrand(errand.errandId, {
           state: "failed",
           nextRetryAt: null,
           updatedAt: nowIso,
         });
-      this.#store.failEffect(options.effectKey);
-      this.#options.onError?.(error);
+        await this.#reportNotCalled(
+          errand,
+          options.effectKey,
+          "Preparing the call failed, so it was not placed.",
+        );
+      }
       return "failed";
     } finally {
       this.#dialInFlight = false;
     }
+  }
+
+  /** A follow-up that ends without a call has no wrap-up to tell the owner. */
+  async #reportNotCalled(
+    errand: PhoneErrandRecord,
+    effectKey: string,
+    reason: string,
+    title = "Not called",
+  ): Promise<void> {
+    await this.#upsertInboxItemIdempotent(errand, `not-called:${effectKey}`, {
+      kind: "errand_update",
+      priority: "high",
+      title: truncateChars(`${errand.venueName} — ${title}`, 160),
+      summary: truncateChars(reason, 1_100),
+      lockScreenSummary: "Phone errand was not called",
+      agreements: [],
+      openItems: [truncateChars(errand.goal, 280)],
+    });
   }
 
   async #trySwitchToAlternateVenue(

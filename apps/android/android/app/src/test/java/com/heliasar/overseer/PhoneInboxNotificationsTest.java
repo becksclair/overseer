@@ -313,6 +313,10 @@ public class PhoneInboxNotificationsTest {
 
         PhoneInboxNotifications.Tracker started = new PhoneInboxNotifications.Tracker();
         started.restore(new JSONArray(stored));
+        assertEquals(List.of(false, false),
+            started.entriesSnapshot().stream().map(entry -> entry.closed).toList());
+        assertEquals(List.of("item:item-1", "card:card-1:2"),
+            started.entriesSnapshot().stream().map(entry -> entry.candidate().key).toList());
         assertTrue(started.contains("item:item-1"));
         assertEquals(List.of(false, true),
             started.entriesSnapshot().stream().map(entry -> entry.errand).toList());
@@ -325,9 +329,34 @@ public class PhoneInboxNotificationsTest {
         assertEquals(PhoneInboxNotifications.Action.NO, decision.action);
         assertNull(started.consume(no, NOW));
 
+        // An opened one does not return after an app update.
+        assertEquals(List.of(true, true),
+            started.entriesSnapshot().stream().map(entry -> entry.closed).toList());
         started.dropExpired(Instant.parse(FUTURE).toEpochMilli());
         assertEquals(0, started.entryCount());
         assertEquals(0, started.targetCount());
+    }
+
+    @Test
+    public void takesDownOnlyErrandsTheDaemonNoLongerLists() throws Exception {
+        List<PhoneInboxNotifications.Candidate> selected = PhoneInboxNotifications.select(snapshot(
+            new JSONArray()
+                .put(item("read", "high", "unread", FUTURE, kinds()).put("errandId", "errand-1"))
+                .put(item("message", "high", "unread", FUTURE, kinds())),
+            new JSONArray().put(card("card-1", 1, "pending", "high", FUTURE, kinds("yes")))
+        ), NOW);
+        PhoneInboxNotifications.Tracker tracker = new PhoneInboxNotifications.Tracker();
+        for (PhoneInboxNotifications.Candidate candidate : selected) commit(tracker, candidate);
+
+        // A daemon that does not list them says nothing about them.
+        assertTrue(tracker.retireErrands(null).isEmpty());
+        assertEquals(List.of("item:read"),
+            tracker.retireErrands(new JSONArray().put("card:card-1:1").put("card:card-2:1"))
+                .stream().map(entry -> entry.key).toList());
+        assertEquals(List.of("card:card-1:1"),
+            tracker.retireErrands(new JSONArray().put("card:card-1:2"))
+                .stream().map(entry -> entry.key).toList());
+        assertTrue(tracker.contains("item:message"));
     }
 
     @Test

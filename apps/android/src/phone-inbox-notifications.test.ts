@@ -32,7 +32,7 @@ test("Android notification bridge syncs authorized snapshots and clears only whe
   expect(main).toContain("Native.syncPhoneInboxNotifications({ snapshot })");
   expect(main).toContain("await Native.clearPhoneInboxNotifications()");
   expect(main).toContain("await Native.consumePhoneInboxAction()");
-  expect(main).toContain("phoneInboxHost.openNotificationTarget(target)");
+  expect(main).toContain("phoneInboxHost.openNotificationTarget(phoneInboxTarget)");
   expect(main).toContain('addListener("phoneInboxAction"');
   const clearing = [...main.matchAll(/deactivatePhoneInbox\("([^"]+)", \{ clearNotifications/gu)];
   expect(clearing.map(([, reason]) => reason)).toEqual([

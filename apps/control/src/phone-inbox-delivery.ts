@@ -42,17 +42,19 @@ export class PhoneInboxDelivery {
         .map((row) => row.entry_key),
     );
     const { items, pendingDecisions } = this.options.store.getInboxSnapshot();
+    const results = items.filter(
+      (item) =>
+        item.errandId &&
+        // The decision card itself is announced.
+        !item.decisionCardId &&
+        item.state === "unread" &&
+        (item.priority === "high" || item.priority === "critical"),
+    );
     return {
-      items: items
-        .filter(
-          (item) =>
-            item.errandId &&
-            // The decision card itself is announced.
-            !item.decisionCardId &&
-            item.state === "unread" &&
-            (item.priority === "high" || item.priority === "critical") &&
-            !posted.has(itemKey(item)),
-        )
+      /** The phone takes down any errand notification that is not listed here. */
+      current: [...results.map(itemKey), ...pendingDecisions.map(cardKey)],
+      items: results
+        .filter((item) => !posted.has(itemKey(item)))
         .map(({ itemId, errandId, state, priority, expiresAt, actions }) => ({
           itemId,
           errandId,

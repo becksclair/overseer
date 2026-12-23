@@ -1,0 +1,183 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import type { EventEnvelope, PhoneLineCallCommandAck } from "@overseer/protocol";
+import { makeSettings } from "./outbound-errand-fixture.ts";
+import {
+  OutboundErrandOrchestrator,
+  type OutboundErrandOrchestratorOptions,
+} from "./outbound-errand.ts";
+
+/** A high priority is what notifies the owner's phone, so each errand should end with one. */
+
+const VENUE = "+34900111222";
+const ALTERNATE = "+34900111444";
+const cleanups: Array<() => unknown> = [];
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).toReversed()) await cleanup();
+});
+
+function setup(options: Partial<OutboundErrandOrchestratorOptions> = {}) {
+  const line = {
+    dialed: [] as string[],
+    answer: async (): Promise<Partial<PhoneLineCallCommandAck>> => ({ ok: true }),
+    async placeCall(phoneNumber: string) {
+      line.dialed.push(phoneNumber);
+      return { commandId: crypto.randomUUID(), ...(await line.answer()) } as never;
+    },
+    snapshot: () => ({ connected: true, deviceId: "line", callState: null, updatedAt: null }),
+    isCellularCallInProgress: () => false,
+    onCallStateChange: () => () => {},
+  };
+  const clock = { now: new Date("2026-12-21T09:05:00.000Z") };
+  const errands = new OutboundErrandOrchestrator({
+    getPhoneLineSettings: () => makeSettings(),
+    phoneLineControl: line,
+    schedulerIntervalMs: 0,
+    now: () => clock.now,
+    ...options,
+  });
+  cleanups.push(() => errands.close());
+  const notified = () =>
+    errands.store
+      .listInboxItems({ nowIso: clock.now.toISOString() })
+      .filter(({ priority }) => priority === "high")
+      .map(({ title }) => title);
+  return { errands, line, clock, notified };
+}
+
+let sequence = 0;
+const venueSays = (text: string) =>
+  ({
+    protocolVersion: 1,
+    sessionId: "phone-session",
+    provider: "openai",
+    connectionEpoch: 1,
+    sequence: ++sequence,
+    eventId: `event-${sequence}`,
+    source: "openai",
+    ingestionPolicy: "exclude",
+    createdAt: "2026-12-21T09:05:00.000Z",
+    type: "UserTurnFinal",
+    payload: { turnId: `turn-${sequence}`, text },
+  }) as EventEnvelope;
+
+async function call(
+  { errands }: ReturnType<typeof setup>,
+  policy: object,
+  events: EventEnvelope[] | undefined,
+) {
+  const dialed = await errands.executeOutboundErrand("owner-1", {
+    goal: "Book a table",
+    venueName: "Restaurante A",
+    phoneNumber: VENUE,
+    policy,
+  });
+  if (dialed.status !== "dialing") throw new Error(`Expected a call, got ${dialed.status}`);
+  if (!events) {
+    await errands.handlePhoneCallEnded({ errandId: dialed.errandId, connected: false });
+    return dialed.errandId;
+  }
+  errands.claimPendingOutboundCall({
+    phoneSessionId: "first-call",
+    dialedNumber: VENUE,
+    callDirection: "outbound",
+  });
+  await errands.handlePhoneCallEnded({ phoneSessionId: "first-call", connected: true, events });
+  return dialed.errandId;
+}
+
+describe("errand notifications", () => {
+  test.each([
+    ["is refused", async () => ({ ok: false, error: "Not ready" }), "Not called", "failed"],
+    [
+      "is never confirmed",
+      async () => {
+        throw new Error("command_timeout");
+      },
+      "Call not confirmed",
+      "uncertain",
+    ],
+  ] as const)("a retry whose dial %s tells the owner once", async (_name, answer, title, state) => {
+    const lab = setup();
+    const errandId = await call(lab, { maxRetryAttempts: 2 }, undefined);
+    expect(lab.notified()).toEqual([]);
+    lab.line.answer = answer;
+    lab.clock.now = new Date("2026-12-21T09:25:00.000Z");
+    await lab.errands.processScheduledWork(lab.clock.now);
+    lab.clock.now = new Date("2026-12-21T10:25:00.000Z");
+    await lab.errands.processScheduledWork(lab.clock.now);
+    expect(lab.errands.getErrand(errandId)?.state).toBe(state);
+    expect(lab.notified()).toEqual([`Restaurante A — ${title}`]);
+  });
+
+  test.each([true, false])(
+    "a declined venue and its alternate notify once (alternate can be called: %p)",
+    async (callable) => {
+      const model = { instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] };
+      let checks = 0;
+      const lab = setup({
+        businessCallModel: async () =>
+          ++checks === 1 || callable ? { model } : { refused: "Synthetic reason." },
+        judgeErrand: async ({ turns }) => ({
+          verdict: "declined",
+          evidence: turns.findLastIndex(({ speaker }) => speaker === "venue"),
+        }),
+      });
+      const alternateVenues = [{ venueName: "Restaurante B", phoneNumber: ALTERNATE, priority: 1 }];
+      await call(lab, { allowAlternateVenues: true, alternateVenues }, [
+        venueSays("Lo siento, estamos completamente cerrados hoy."),
+      ]);
+      expect(lab.line.dialed).toEqual(callable ? [VENUE, ALTERNATE] : [VENUE]);
+      expect(lab.notified()).toEqual(callable ? [] : ["Restaurante B — Not called"]);
+    },
+  );
+
+  test("callbacks that promise more stay quiet until one brings the answer", async () => {
+    let verdict: "callback" | "agreed" = "callback";
+    const lab = setup({
+      judgeCallback: async ({ turns }) =>
+        ({
+          verdict,
+          evidence: turns.findLastIndex(({ speaker }) => speaker === "venue"),
+        }) as never,
+    });
+    lab.errands.store.createErrand({
+      errandId: "errand-callback",
+      originatingSessionId: "owner-1",
+      venueName: "Taller Ciclos Norte",
+      normalizedPhone: VENUE,
+      goal: "Bike brake repair quote",
+      state: "awaiting_venue_callback",
+      createdAt: "2026-12-21T09:00:00.000Z",
+    });
+    const back = (phoneSessionId: string, text: string) =>
+      lab.errands.handleInboundCallEnded({
+        phoneSessionId,
+        callerNumber: VENUE,
+        events: [venueSays(`Hola, de Taller Ciclos Norte sobre los frenos: ${text}`)],
+      });
+    for (const id of ["one", "two"]) {
+      await back(id, "seguimos mirando, te llamamos en una hora.");
+      expect(lab.errands.getErrand("errand-callback")?.state).toBe("awaiting_venue_callback");
+    }
+    expect(lab.notified()).toEqual([]);
+    verdict = "agreed";
+    await back("three", "52,50 € confirmado hoy a las 18:00.");
+    expect(lab.notified()).toEqual(["Taller Ciclos Norte called back"]);
+  });
+
+  test("a long open question is kept whole instead of losing the result", async () => {
+    const lab = setup({
+      judgeErrand: async ({ turns }) => ({
+        verdict: "partial",
+        evidence: turns.findLastIndex(({ speaker }) => speaker === "venue"),
+      }),
+    });
+    const options = Array.from({ length: 16 }, (_, index) => `opción ${index + 1} en terraza`);
+    const said = `Podemos daros mesa, pero hay que elegir entre ${options.join(", ")}.`;
+    await call(lab, {}, [venueSays(said)]);
+    expect(lab.notified()).toHaveLength(1);
+    const [item] = lab.errands.store.listInboxItems({ nowIso: lab.clock.now.toISOString() });
+    expect(item!.openItems!.length).toBeGreaterThan(1);
+    expect(item!.openItems!.join(" ")).toContain(said);
+  });
+});

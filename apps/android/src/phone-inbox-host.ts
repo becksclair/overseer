@@ -37,7 +37,10 @@ export type AndroidPhoneInboxHost = {
   sync(): Promise<void>;
   /** Drawer opening refreshes; closing collapses the private panel without auto-opening it. */
   onDrawerOpenChange(open: boolean): Promise<void>;
-  /** Focus an item/card only after a fresh authorized snapshot confirms its current identity. */
+  /**
+   * Focus an item/card only after a fresh authorized snapshot confirms its current identity.
+   * Resolves to false when it is no longer current, and rejects when that could not be checked.
+   */
   openNotificationTarget(target: unknown): Promise<boolean>;
   /** Reject pending requests, dispose React state, hide, and clear cached private content. */
   deactivate(reason?: string, options?: AndroidPhoneInboxDeactivateOptions): void;
@@ -45,6 +48,7 @@ export type AndroidPhoneInboxHost = {
 };
 
 const DEFAULT_DEACTIVATE_REASON = "Phone inbox is unavailable.";
+const INTERRUPTED = "The phone inbox connection changed.";
 const NOTIFICATION_ACTIONS = new Set(["open", "yes", "no", "other"]);
 const TARGET_ID_MAX = 128;
 
@@ -213,32 +217,27 @@ export function createAndroidPhoneInboxHost(
     } catch {
       eligible = false;
     }
-    if (mountToken !== tokenBefore) return false;
+    if (mountToken !== tokenBefore) throw new Error(INTERRUPTED);
     if (!eligible) {
       deactivate(DEFAULT_DEACTIVATE_REASON);
-      return false;
+      throw new Error(DEFAULT_DEACTIVATE_REASON);
     }
     if (!controller) {
       options.root.hidden = true;
       mountToken += 1;
       try {
         controller = options.mount(options.root, api);
-      } catch {
+      } catch (error) {
         deactivate(DEFAULT_DEACTIVATE_REASON);
-        return false;
+        throw error;
       }
     }
     const token = mountToken;
-    let snapshot: PhoneInboxSnapshot;
-    try {
-      snapshot = await options.client.getSnapshot();
-    } catch {
-      return false;
-    }
-    if (controller === null || token !== mountToken) return false;
+    const snapshot = await options.client.getSnapshot();
+    if (controller === null || token !== mountToken) throw new Error(INTERRUPTED);
     options.root.hidden = false;
     await syncNotifications(snapshot);
-    if (controller === null || token !== mountToken) return false;
+    if (controller === null || token !== mountToken) throw new Error(INTERRUPTED);
     if (!phoneInboxNotificationTargetMatches(snapshot, target)) return false;
     controller.open(
       target.itemId !== undefined ? { itemId: target.itemId } : { cardId: target.cardId },

@@ -544,8 +544,11 @@ unlockPhoneButton.addEventListener("click", () => {
     void approve().catch(showError);
 });
 let phoneInboxHost: AndroidPhoneInboxHost | undefined;
+/** What a tapped notification leads to, until the inbox could be checked for it. */
+let phoneInboxTarget: AndroidPhoneInboxNotificationTarget | null = null;
 function deactivatePhoneInbox(reason?: string, options?: AndroidPhoneInboxDeactivateOptions): void {
   phoneInboxHost?.deactivate(reason, options);
+  if (options?.clearNotifications) phoneInboxTarget = null;
 }
 const phoneInboxClient = createAndroidPhoneInboxClient({
   onUnlockOffer: (approve) => {
@@ -605,10 +608,13 @@ async function consumePendingPhoneInboxAction(): Promise<void> {
     return;
   phoneInboxActionBusy = true;
   try {
-    const { target } = await Native.consumePhoneInboxAction();
-    if (target && (await phoneInboxHost.openNotificationTarget(target)))
-      chatDrawerController.open();
+    phoneInboxTarget = (await Native.consumePhoneInboxAction()).target ?? phoneInboxTarget;
+    if (!phoneInboxTarget) return;
+    const opened = await phoneInboxHost.openNotificationTarget(phoneInboxTarget);
+    phoneInboxTarget = null;
+    if (opened) chatDrawerController.open();
   } catch {
+    // The next connection tries again.
   } finally {
     phoneInboxActionBusy = false;
   }
@@ -646,7 +652,11 @@ function syncHealthPolling() {
   } else if (!stopHealthPolling) {
     stopHealthPolling = watchServiceHealth(serviceOrigin, (online) => {
       // Reconcile reminders acknowledged elsewhere while this phone could not reach the daemon.
-      if (online && serviceOnline !== true) reminderStrip.refresh();
+      if (online && serviceOnline !== true) {
+        reminderStrip.refresh();
+        // A notification tapped while offline is still waiting to open.
+        void openPhoneInboxAction().catch(showError);
+      }
       serviceOnline = online;
       renderConnectionBadge();
     });

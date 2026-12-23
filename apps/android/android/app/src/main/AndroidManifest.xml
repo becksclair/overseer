@@ -102,6 +102,10 @@
             android:exported="false" />
 
         <receiver
+            android:name=".PhoneInboxDismissReceiver"
+            android:exported="false" />
+
+        <receiver
             android:name=".CallMotionBootReceiver"
             android:exported="true">
             <intent-filter>
