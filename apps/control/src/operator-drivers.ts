@@ -449,12 +449,10 @@ function brainAlternatives(
   };
   return [
     // A synthetic evaluation replaces the foreground provider and runs only its own model.
-    ...(isForegroundModel(FIREWORKS_BRAIN_MODEL) &&
-    holdsCredential(fireworksKeyFile, FOREGROUND_PROVIDER)
-      ? [FIREWORKS_BRAIN_MODEL, FIREWORKS_GLM_MODEL].map((model) => ({
-          provider: FOREGROUND_PROVIDER,
-          model,
-        }))
+    ...(holdsCredential(fireworksKeyFile, FOREGROUND_PROVIDER)
+      ? [FIREWORKS_BRAIN_MODEL, FIREWORKS_GLM_MODEL]
+          .filter(isForegroundModel)
+          .map((model) => ({ provider: FOREGROUND_PROVIDER, model }))
       : []),
     ...(holdsCredential(environment.OVERSEER_BRAIN_CREDENTIALS, BRAIN_PROVIDER)
       ? [{ provider: BRAIN_PROVIDER, model: DEFAULT_BRAIN_MODEL }]
