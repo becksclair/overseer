@@ -86,7 +86,9 @@ if [ "$resolved" != "$commit" ]; then
   echo "Remote tag $tag resolved to $resolved, expected $commit" >&2
   exit 1
 fi
-work="$(mktemp -d "\${TMPDIR:-/tmp}/overseer-linux-release-XXXXXX")"
+# /tmp is often a RAM disk that fills up, so the whole build uses temporary space on disk.
+export TMPDIR="\${TMPDIR:-/var/tmp}"
+work="$(mktemp -d "$TMPDIR/overseer-linux-release-XXXXXX")"
 wt="$work/repo"
 out="$work/out"
 cleanup() {
