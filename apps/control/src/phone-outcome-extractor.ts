@@ -43,7 +43,10 @@ export type PhoneOutcomeExtractionContext = Readonly<{
 
 export type PhoneOutcomeExtraction = Readonly<{
   classification: PhoneErrandOutcomeClassification;
+  /** Keeps a repeat of the errand to a status check, including when nothing could be verified. */
   commitmentEvidence: boolean;
+  /** Set when the review is confident either way, even if it could not verify the outcome. */
+  agreement?: "none" | "unchecked";
   errandState: PhoneErrandState;
   facts: readonly SpeakerAttributedFact[];
   missingAnswers: readonly string[];
@@ -764,13 +767,33 @@ export function extractSpeakerAttributedOutcome(
     }
     return !review?.conditions && choices.length === 1 && !conflictingOffer ? choices : [];
   });
-  const evidence = review && turns[review.evidence];
-  const verdict =
-    !review || !evidence || (evidence.speaker !== "venue" && review.verdict !== "possible")
-      ? "unverified"
-      : review.verdict === "agreed" && context.mandate && !transactional
-        ? "outside"
-        : review.verdict;
+  const evidence = review?.verdict === "unverified" ? undefined : review && turns[review.evidence];
+  const commitment = review?.commitment;
+  const verdict = (() => {
+    if (
+      !review ||
+      review.verdict === "unverified" ||
+      !evidence ||
+      (evidence.speaker !== "venue" && review.verdict !== "possible")
+    )
+      return "unverified";
+    if (review.verdict === "agreed" && context.mandate && !transactional) return "outside";
+    // The outcome and the commitment are judged separately. If they contradict
+    // each other, neither a clean result nor a confirmation is safe to report.
+    const settled = review.verdict === "agreed";
+    const open = ["answered", "declined", "open"].includes(review.verdict);
+    if ((settled && commitment === "none") || (open && commitment && commitment !== "none"))
+      return "possible";
+    return review.verdict;
+  })();
+  /** Something in the call indicates a commitment. Failing to verify the call is not such a sign. */
+  const concern = (() => {
+    if (verdict === "outside" || verdict === "possible") return verdict;
+    if (verdict !== "unverified" || context.isCallback) return undefined;
+    if (!commitment || commitment === "none") return undefined;
+    return commitment !== "possible" && context.mandate && !transactional ? "outside" : commitment;
+  })();
+  const nothingAgreed = commitment === "none" && !concern && verdict !== "agreed";
   const isVoicemail = verdict === "voicemail";
   const latestCallbackText = verdict === "callback" && evidence ? evidence.text : undefined;
   const latestDeclineText = verdict === "declined" && evidence ? evidence.text : undefined;
@@ -955,13 +978,12 @@ export function extractSpeakerAttributedOutcome(
     );
   if (fields.includes("minimum") && !minimum) missing.push("minimum");
   if (fields.includes("notice") && !notice) missing.push("advance notice");
-  const commitmentRisk = verdict === "outside" || verdict === "possible";
   // Rule 3: Rich classification.
   const classification: PhoneErrandOutcomeClassification =
     ((): PhoneErrandOutcomeClassification => {
       if (turns.length === 0) return connected ? "failed" : "unanswered";
       if (verdict === "unverified")
-        return context.escalated
+        return context.escalated && !concern
           ? "escalated"
           : context.isCallback
             ? "pending_callback"
@@ -969,7 +991,7 @@ export function extractSpeakerAttributedOutcome(
       if (isVoicemail) {
         return "unanswered";
       }
-      if (commitmentRisk) return "uncertain";
+      if (concern) return "uncertain";
       if (verdict === "agreed") return missing.length || conflictingOffer ? "partial" : "confirmed";
       if (verdict === "changed") return "escalated";
       if (verdict === "callback") return "pending_callback";
@@ -983,7 +1005,7 @@ export function extractSpeakerAttributedOutcome(
       return context.escalated ? "escalated" : "uncertain";
     })();
 
-  const risk = classification === "uncertain" && (commitmentRisk || verdict === "unverified");
+  const unchecked = classification === "uncertain" && verdict === "unverified";
   const errandState: PhoneErrandState = (() => {
     switch (classification) {
       case "confirmed":
@@ -1050,19 +1072,29 @@ export function extractSpeakerAttributedOutcome(
         : `Partial confirmation from ${context.venueName}; review remaining details`;
     }
   } else if (classification === "uncertain") {
-    openQuestion = `Call with ${context.venueName} ended without clear venue confirmation — verify status before retrying or repeating any order`;
+    openQuestion = nothingAgreed
+      ? missing.length
+        ? `Nothing was agreed, booked or ordered. Still missing: ${missing.join(" and ")}. Decide whether to call again.`
+        : "Nothing was agreed, booked or ordered, so the request is still open. Decide whether to call again."
+      : verdict === "unverified"
+        ? "The result could not be checked, so it is unknown whether anything was settled. Ask the venue before repeating the errand."
+        : `Call with ${context.venueName} ended without clear venue confirmation — verify status before retrying or repeating any order`;
   }
 
   if (verdict === "agreed" && missing.length)
     openQuestion = "Action agreed, still missing " + missing.join(" and ");
-  if (risk || verdict === "changed")
+  if (concern || verdict === "changed")
     openQuestion =
-      verdict === "outside"
+      concern === "outside"
         ? "The venue believes a commitment was made outside your instructions. Check before taking further action."
         : verdict === "changed"
           ? (context.lastEscalationQuestion ??
             "New terms require your decision. No agreement confirmed.")
-          : "A commitment cannot be ruled out. Verify with the venue before repeating the errand.";
+          : concern === "beyond"
+            ? "The venue says this went ahead, possibly on terms you did not ask for. Check the details below before taking further action."
+            : concern === "made"
+              ? "The venue says this went ahead, but it could not be checked against your request. Compare the details before relying on it or repeating the errand."
+              : "A commitment cannot be ruled out. Verify with the venue before repeating the errand.";
 
   // Follow-up routing for `00 System/Now.md`.
   let followupNeeded = false;
@@ -1102,7 +1134,11 @@ export function extractSpeakerAttributedOutcome(
           ? `Escalated mid-call (${context.lastEscalationQuestion ?? "owner input needed"})`
           : classification === "partial"
             ? `Partially confirmed (${acceptedTermsSummary ?? "review pending details"})`
-            : "Call could not be confirmed";
+            : classification === "declined"
+              ? "Venue declined"
+              : nothingAgreed
+                ? "Left open, nothing agreed"
+                : "Call could not be confirmed";
     followupEntry = `${context.venueName}: ${reasonLabel} — goal: ${context.goal}`;
   } else if (
     classification === "confirmed" &&
@@ -1122,15 +1158,27 @@ export function extractSpeakerAttributedOutcome(
       .join(" · ");
   }
 
+  // The open question has its own line in every summary, so notes never repeat it.
   const notesParts: string[] = [];
+  const venueQuotes = () => {
+    const chosen = new Set(review?.supportingTurns ?? []);
+    if (evidence?.speaker === "venue") chosen.add(evidence.turnIndex);
+    const venue = turns.filter((t) => t.speaker === "venue");
+    const material = venue.filter((t) => chosen.has(t.turnIndex));
+    const quotes = (material.length ? material : venue.slice(-1)).map(
+      // Live transcription can start a turn with the punctuation of the previous one.
+      (t) => t.text.replace(/^[\s.,;…]+/u, ""),
+    );
+    return quotes.length ? `Venue: “${quotes.join("” · “")}”` : undefined;
+  };
   if (
-    risk ||
+    concern ||
+    unchecked ||
     verdict === "changed" ||
     verdict === "agreed" ||
     incompleteQuote ||
     (verdict === "answered" && (!groupEnquiry || !context.mandate))
   ) {
-    if (risk || verdict === "changed") notesParts.push(openQuestion!);
     if (verdict === "agreed") notesParts.push("The venue confirmed the requested action.");
     if ((verdict === "answered" || incompleteQuote) && evidence) {
       const included = new Set([evidence.turnIndex, ...(review?.supportingTurns ?? [])]);
@@ -1147,20 +1195,18 @@ export function extractSpeakerAttributedOutcome(
           context.language === "es-ES" ? `El local dijo «${quote}».` : `Venue: “${quote}”.`,
         );
       } else notesParts.push(...statements);
-      notesParts.push(
-        context.language === "es-ES"
-          ? "Solo consulté, sin compromiso."
-          : "Information only. No new commitment.",
-      );
+      if (classification !== "uncertain")
+        notesParts.push(
+          context.language === "es-ES"
+            ? "Solo consulté, sin compromiso."
+            : "Information only. No new commitment.",
+        );
     }
-    if (verdict === "unverified") {
-      const lastVenue = turns.findLast((t) => t.speaker === "venue");
-      if (lastVenue) notesParts.push("Last venue statement: " + lastVenue.text);
-    }
-    if (evidence && verdict !== "unverified" && verdict !== "answered" && !incompleteQuote) {
+    if (verdict === "unverified" || verdict === "changed") {
+      notesParts.push(venueQuotes() ?? "Nothing the venue said was transcribed.");
+    } else if (evidence && verdict !== "answered" && !incompleteQuote) {
       const prior = turns[evidence.turnIndex - 1];
-      if (prior?.speaker === "assistant" && verdict !== "changed")
-        notesParts.push("Assistant: " + prior.text);
+      if (prior?.speaker === "assistant") notesParts.push("Assistant: " + prior.text);
       notesParts.push((evidence.speaker === "venue" ? "Venue: " : "Assistant: ") + evidence.text);
     }
     if (groupEnquiry && priceFact)
@@ -1196,12 +1242,13 @@ export function extractSpeakerAttributedOutcome(
         ? "Reached voicemail; no live confirmation."
         : "The call did not connect or went unanswered.",
     );
-  } else if (classification === "escalated" && context.lastEscalationQuestion) {
-    notesParts.push(`Pending owner decision: ${context.lastEscalationQuestion}`);
+  } else if (classification === "escalated" || (classification === "uncertain" && evidence)) {
+    notesParts.push(venueQuotes() ?? "The call ended while waiting for your decision.");
   } else if (classification === "pending_callback" && latestCallbackText) {
     notesParts.push(truncateChars(`Venue promised callback: ${latestCallbackText}`, 320));
   } else if (classification === "declined" && latestDeclineText) {
     notesParts.push(truncateChars(`Venue declined: ${latestDeclineText}`, 320));
+    if (nothingAgreed) notesParts.push("Nothing was agreed, booked or ordered.");
   } else if (turns.length > 0) {
     const tail = turns
       .slice(-3)
@@ -1265,9 +1312,15 @@ export function extractSpeakerAttributedOutcome(
     commitmentEvidence:
       classification !== "unanswered" &&
       verdict !== "changed" &&
-      (risk ||
+      (Boolean(concern) ||
+        unchecked ||
         verdict === "agreed" ||
         (verdict === "callback" && (transactional || !context.mandate))),
+    ...(nothingAgreed
+      ? { agreement: "none" as const }
+      : concern === "made"
+        ? { agreement: "unchecked" as const }
+        : {}),
     errandState,
     missingAnswers: missing,
     facts,

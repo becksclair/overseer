@@ -1739,7 +1739,7 @@ describe("production escalation decision cards after call disconnect", () => {
       markAnswerScrubStarted = resolve;
     });
     const asyncScrubber = async (text: string): Promise<string> => {
-      if (text.includes("Pending owner decision:")) {
+      if (text.includes("¿Quieren añadir bebida a la mesa?")) {
         markWrapUpScrubStarted();
         await wrapUpScrubGate;
       }
@@ -2085,7 +2085,7 @@ async function runUnconfirmedWrapUpCase(kind: "failed" | "escalated"): Promise<v
   expect(summary).toBeDefined();
   expect(summary!.text).toContain(
     kind === "failed"
-      ? "Outbound call summary — Kebab El Sol (Failed)"
+      ? "Outbound call summary — Kebab El Sol (Declined)"
       : "Outbound call summary — Kebab El Sol (Needs your input)",
   );
   const nowText = readFileSync(join(vault, NOW_FOLLOWUP_NOTE_PATH), "utf8");
@@ -2095,7 +2095,7 @@ async function runUnconfirmedWrapUpCase(kind: "failed" | "escalated"): Promise<v
   );
   expect(needsReview).toContain(
     kind === "failed"
-      ? "Call could not be confirmed — goal: Order dinner"
+      ? "Venue declined — goal: Order dinner"
       : "Escalated mid-call (Should we add drinks?) — goal: Order dinner",
   );
 }

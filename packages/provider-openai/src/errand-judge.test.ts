@@ -16,7 +16,7 @@ test("one request selects an outcome and a real source turn, without tool access
       fetch: (async (_url, opts) => {
         calls++;
         const body = JSON.parse(String(opts?.body));
-        expect(body.questions).toHaveLength(3);
+        expect(body.questions).toHaveLength(4);
         expect(body.tools).toBeUndefined();
         return Response.json({
           answers: [
@@ -29,9 +29,19 @@ test("one request selects an outcome and a real source turn, without tool access
     })(input);
   expect(await judge("answered", 0.99, "turn_1")).toEqual({ verdict: "answered", evidence: 1 });
   expect(calls).toBe(1);
-  expect(await judge("agreed", 0.4, "turn_1")).toBeUndefined();
-  expect(await judge("agreed", 1, "turn_0")).toBeUndefined();
-  expect(await judge("outside", 1, "turn_88")).toBeUndefined();
+  // The thresholds and the speaker check still stop these from becoming a result.
+  expect(await judge("agreed", 0.4, "turn_1")).toEqual({ verdict: "unverified" });
+  expect(await judge("answered", 1, "turn_0")).toEqual({ verdict: "unverified" });
+  expect(await judge("answered", 1, "none")).toEqual({ verdict: "unverified" });
+  // A likely agreement that failed them is still a sign of one.
+  for (const [verdict, source] of [
+    ["agreed", "turn_0"],
+    ["outside", "none"],
+  ] as const)
+    expect(await judge(verdict, 1, source)).toEqual({
+      verdict: "unverified",
+      commitment: "possible",
+    });
   expect(await judge("possible", 1, "turn_0")).toEqual({ verdict: "possible", evidence: 0 });
 });
 
@@ -50,6 +60,7 @@ test("one review chooses a specific offer within a venue turn", async () => {
         "outcome",
         "evidence",
         "quote",
+        "commitment",
       ]);
       return Response.json({
         answers: ["answered", "turn_0", "price_0"].map((choice) => ({ choice, confidence: 1 })),
@@ -80,6 +91,7 @@ test("one request selects the price and conditions independently of punctuation 
         "minimum",
         "notice",
         "objective",
+        "commitment",
       ]);
       return Response.json({
         answers: ["answered", "turn_0", "price_0", "term_0", "term_2", "continue"].map(
@@ -123,6 +135,7 @@ test("an advance order can be required without a usable duration", async () => {
         "outcome",
         "evidence",
         "notice",
+        "commitment",
       ]);
       return Response.json({
         answers: ["answered", "turn_0", "required"].map((choice) => ({ choice, confidence: 1 })),
@@ -227,6 +240,7 @@ test.each([
           "notice",
           "notice_excerpt_0",
           "objective",
+          "commitment",
         ]);
         return Response.json({
           answers: ["answered", "turn_0", "term_0", choice, "resolved"].map((item, i) => ({
@@ -282,4 +296,69 @@ test("repeated notice in one venue turn gives one choice without conflating diff
   });
   expect(ids).toEqual(["none", "required", "term_0", "term_1"]);
   expect(result?.conditions?.notice).toEqual({ turn: 0, value });
+});
+
+const reviewBooking = async (
+  outcome: [string, number],
+  commitment: [string, number] | undefined,
+  source = "turn_1",
+) =>
+  createErrandJudge({
+    apiKey: "fixture",
+    fetch: (async (_, opts) => {
+      const { questions, input } = JSON.parse(String(opts?.body));
+      expect(input[0].content).toContain("Wednesday 23 December 2026 at 19:00");
+      const answers: Record<string, [string, number] | undefined> = {
+        outcome,
+        commitment,
+        evidence: [source, 0.8],
+        readback: ["no", 1],
+        include_1: ["include", 0.3],
+        include_3: ["omit", 0.3],
+      };
+      return Response.json({
+        answers: questions.map(({ name }: { name: string }) => {
+          const [choice, confidence] = answers[name] ?? [];
+          return { choice, confidence };
+        }),
+      });
+    }) as typeof fetch,
+  })({
+    callDate: "Wednesday 23 December 2026 at 19:00",
+    goal: "Reserva una mesa para dos",
+    authority: "transaction",
+    turns: [
+      { speaker: "assistant", text: "¿Hay mesa?" },
+      { speaker: "venue", text: "No puedo guardaros la mesa." },
+      { speaker: "assistant", text: "Gracias." },
+      { speaker: "venue", text: "Hasta luego." },
+    ],
+  });
+
+test("a commitment is judged apart from an outcome that could not be verified", async () => {
+  expect(await reviewBooking(["declined", 0.42], ["none", 0.99])).toEqual({
+    verdict: "unverified",
+    commitment: "none",
+    supportingTurns: [1],
+  });
+  expect(await reviewBooking(["open", 0.89], ["none", 0.99], "turn_0")).toMatchObject({
+    verdict: "unverified",
+    commitment: "none",
+  });
+  // An unsure "none" says nothing, while any other unsure answer is a sign.
+  for (const doubtful of [["none", 0.6], undefined] as const)
+    expect(
+      (await reviewBooking(["open", 0.4], doubtful && [doubtful[0], doubtful[1]]))?.commitment,
+    ).toBeUndefined();
+  expect((await reviewBooking(["open", 0.4], ["unclear", 0.3]))?.commitment).toBe("possible");
+  expect((await reviewBooking(["open", 0.4], ["made", 0.6]))?.commitment).toBe("possible");
+  expect((await reviewBooking(["agreed", 0.48], ["made", 0.97]))?.commitment).toBe("made");
+  expect((await reviewBooking(["outside", 0.73], ["made", 0.77]))?.commitment).toBe("beyond");
+  // The answers contradict each other.
+  expect((await reviewBooking(["outside", 0.6], ["none", 0.99]))?.commitment).toBe("possible");
+  expect(await reviewBooking(["agreed", 0.9], ["made", 0.97])).toMatchObject({
+    verdict: "agreed",
+    commitment: "made",
+    evidence: 1,
+  });
 });

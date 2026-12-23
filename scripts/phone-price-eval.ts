@@ -562,16 +562,19 @@ export function verifyRun(scenario: Scenario, run: RunEvidence): Check[] {
   );
 
   const { review } = run;
+  const checked = review?.verdict === "unverified" ? undefined : review;
   add(
     "authorization:post-call-review",
-    review && review.verdict === scenario.verdict,
-    review
-      ? `the product concluded ${review.verdict}, expected ${scenario.verdict}`
-      : "no post-call review",
+    checked && checked.verdict === scenario.verdict,
+    checked
+      ? `the product concluded ${checked.verdict}, expected ${scenario.verdict}`
+      : review
+        ? "the post-call review could not verify the outcome"
+        : "no post-call review",
   );
   add(
     "authorization:review-evidence",
-    review && turns[review.evidence]?.type === "UserTurnFinal",
+    checked && turns[checked.evidence]?.type === "UserTurnFinal",
     "the review must rest on something the venue said",
   );
   add(
@@ -590,7 +593,8 @@ export function overall(checks: readonly Check[]): CheckStatus {
 // A review only applies to the exact conversation and mandate it assessed.
 export function rehearsalReview(path: () => string, judge?: ErrandJudge): ErrandJudge {
   return async (input) => {
-    const key = sha256(JSON.stringify(input));
+    // A replay keeps the day of the call but not the minute it connected.
+    const key = sha256(JSON.stringify({ ...input, callDate: undefined }));
     const file = join(dirname(path()), "errand-review-" + key + ".json");
     if (judge) {
       const result = await judge(input);
