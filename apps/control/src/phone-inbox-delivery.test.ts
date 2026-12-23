@@ -118,6 +118,26 @@ const itemIds = (pending: ReturnType<PhoneInboxDelivery["pending"]>) =>
   pending.items.map(({ itemId }) => itemId);
 
 describe("phone inbox delivery to a closed app", () => {
+  test("offers a job's result with how it stands, and without private text", () => {
+    const ledger = openLedger();
+    const deviceId = phone(ledger, "Phone");
+    const { inbox } = delivery(ledger, async () => {}, deviceId);
+    const statuses = ["finished", "failed", "needs_decision"] as const;
+    for (const status of statuses)
+      ledger.phoneErrands.upsertInboxItem(
+        result(status, { kind: "job_result", errandId: undefined, job: { status } }),
+      );
+    const pending = inbox.pending(deviceId);
+    expect(pending.items.map(({ itemId, job }) => [itemId, job]).toSorted()).toEqual(
+      statuses.map((status) => [status, status]).toSorted(),
+    );
+    expect(JSON.stringify(pending)).not.toContain(PRIVATE);
+
+    inbox.acknowledge(deviceId, ["item:finished"]);
+    ledger.phoneErrands.markInboxItemReviewed("failed", "read");
+    expect(itemIds(inbox.pending(deviceId))).toEqual(["needs_decision"]);
+  });
+
   test("offers unshown results and decisions without private text, and nothing else", () => {
     const ledger = openLedger();
     const { inbox } = delivery(ledger, async () => {});

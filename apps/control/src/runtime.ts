@@ -151,6 +151,7 @@ import type {
   LiveAnalysisTelemetryEvent,
   LiveCallStateSnapshot,
   LiveStandbyChange,
+  JobJudge,
   NarrationJudge,
   OrdinaryDialogue,
   ReplyJudge,
@@ -231,6 +232,7 @@ import { SnapshotStore } from "./snapshot-store.ts";
 import { T3ThreadWatcher, type T3ThreadWatcherOptions } from "./t3-thread-watcher.ts";
 import { WatchRulesBroker, type AmbiguousEventTriager } from "./watch-rules.ts";
 import { WatchRuleStore } from "./watch-rule-store.ts";
+import { JobAlerts } from "./job-alerts.ts";
 import { workerResultState } from "./worker-results.ts";
 import { PlaceBookmarkStore } from "./place-bookmarks.ts";
 import type { createVisionLane } from "./vision-lane.ts";
@@ -864,6 +866,10 @@ export type OperatorRuntimeOptions = Omit<
    * one unless more was sent to the operator.
    */
   judgeNarration?: NarrationJudge;
+  /** Tells whether a finished job was already told on the call and whether it needs the owner. */
+  judgeJob?: JobJudge;
+  /** Timing of job alerts, shortened in tests. */
+  jobAlertTiming?: { seenWaitMs?: number; startDelayMs?: number };
   /** How long a reply waits for the work to finish before it is spoken as a partial result. */
   partialReplyDelayMs?: number;
   /**
@@ -3304,12 +3310,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           run.finish({ verified, pending });
         }
       }
-      void deliverTerminalCallback(committed);
+      // A result too long for a later call must not stop the job from settling.
+      deliverTerminalCallback(committed).catch((error: unknown) => options.onError?.(error));
       void options.nodeRepl?.endTurn(task.sessionId, task.commandId).catch(() => undefined);
       options.workGraph?.markDirty(task.sessionId);
       // The operator is free once the caller has let go of the task.
       drainSoon();
     }
+    jobAlerts.changed(task.sessionId, task.taskId);
     return committed;
   };
 
@@ -3793,8 +3801,39 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     });
 
   /** Hang-up (call end or release): optionally settle the session's T3 thread once idle. */
+  const jobAlerts = new JobAlerts({
+    ledger,
+    judge: options.judgeJob
+      ? (input, commandId) => {
+          const dispatch = ledger.taskDispatchForCommand(commandId);
+          return options.judgeJob!(input, dispatch ? taskUsageCall(dispatch) : undefined);
+        }
+      : undefined,
+    readable: (sessionId, reply) => voiceSummary(ledger, sessionId, reply),
+    callActive: (sessionId) => {
+      const connection = openAiConnections.get(sessionId);
+      const creating = creatingOpenAiCalls.get(sessionId);
+      return Boolean(
+        connection?.state === "ready" ||
+        connection?.pendingMediaReplacement ||
+        (creating && !creating.ended),
+      );
+    },
+    appConnected: (sessionId) => service.appConnected(sessionId),
+    workers: (sessionId, since) => {
+      const generation = ledger.operatorGeneration(sessionId)?.threadGeneration;
+      return generation !== undefined && options.brainSubagents
+        ? options.brainSubagents.jobWorkers(sessionId, generation, since)
+        : { running: false, finished: [] };
+    },
+    onError: options.onError,
+    ...options.jobAlertTiming,
+  });
+
   const settleOnHangup = (sessionId: string) => {
     closeQuietLane(sessionId);
+    // The caller finishes closing first, so the call no longer counts as up.
+    queueMicrotask(() => jobAlerts.changed(sessionId));
     const connection = openAiConnections.get(sessionId);
     if (connection) delete connection.surroundings;
     try {
@@ -3938,7 +3977,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       const terminal = ledger
         .replay(sessionId, eligible.terminalEventSequence - 1)
         .events.find((event) => event.sequence === eligible.terminalEventSequence);
-      if (terminal) void deliverTerminalCallback(terminal);
+      if (terminal)
+        deliverTerminalCallback(terminal).catch((error: unknown) => options.onError?.(error));
     }
     return true;
   };
@@ -5671,6 +5711,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     service = createControlService({
       ...options,
       ledger,
+      onSeen: (sessionId, throughSequence) => jobAlerts.seen(sessionId, throughSequence),
       onStandingInstructionsChanged() {
         for (const [id, connection] of openAiConnections) {
           if (
@@ -9454,8 +9495,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const terminal = ledger
       .replay(delegation.sessionId, delegation.terminalEventSequence - 1)
       .events.find((event) => event.sequence === delegation.terminalEventSequence);
-    if (terminal) void deliverTerminalCallback(terminal);
+    if (terminal)
+      deliverTerminalCallback(terminal).catch((error: unknown) => options.onError?.(error));
   }
+  jobAlerts.start();
 
   /** Commit and dispatch a control command the user gave by voice for the active task. */
   const commitVoiceControl = async (
@@ -10909,6 +10952,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         ...(offered.transcriptTail ? { transcriptTail: offered.transcriptTail } : {}),
       },
     );
+    if (isPrivateConversation(call.voiceSessionId))
+      jobAlerts.track(call.voiceSessionId, delegatedTaskId);
     turnLedger?.linkRequest(call, delegatedTaskId, commandId);
     // Once the operator answers, send it even if the call never heard it was held.
     drainSoon();
@@ -11213,6 +11258,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       providerSessionId: call.providerSessionId,
       providerCallId: call.providerCallId,
     });
+    if (isPrivateConversation(voiceSessionId)) jobAlerts.track(voiceSessionId, delegatedTaskId);
     turnLedger?.linkRequest(call, delegatedTaskId, commandId);
     const pending = ledger.taskDispatchForCommand(commandId);
     if (!pending) throw new Error(`Missing task dispatch ${commandId}`);
@@ -12364,6 +12410,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       const calls = [openAiConnections.get(sessionId), creatingOpenAiCalls.get(sessionId)];
       for (const ambient of new Set(calls.map((call) => call?.ambient)))
         if (ambient) noteWorkerResults(ambient);
+      jobAlerts.changed(sessionId);
     },
     handleOpenAiSidebandReconnected,
     broadcastCallCostUpdated: service.broadcastCallCostUpdated,
@@ -12379,6 +12426,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     analysisSelfDiagnostics,
     async close() {
       closing = true;
+      jobAlerts.close();
       episodeRefinerAbort.abort();
       await Promise.allSettled(pendingEpisodeRefines.keys());
       rehearsal.close();

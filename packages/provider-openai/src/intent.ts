@@ -1205,6 +1205,95 @@ export function createNarrationJudge(options: DecisionsOptions): NarrationJudge 
   };
 }
 
+/** What became of a job the user handed over on a call that has ended since. */
+export type JobJudge = (
+  input: {
+    request: string;
+    result: string;
+    /** What the assistant said on calls once the result was there. */
+    said: readonly string[];
+    /** The job placed a phone call to someone, which reports its own outcome. */
+    callPlaced: boolean;
+  },
+  owner?: UsageOwner,
+) => Promise<{ told: boolean; stands: "done" | "needs_decision" | "calling" }>;
+
+const JOB_TOLD_CHOICES = [
+  {
+    value: "told",
+    description:
+      "The assistant told the user the outcome on the call: the main result, that it could not be done, or the question it raises. Leaving out side details still counts as told",
+  },
+  {
+    value: "not_told",
+    description:
+      "The assistant did not get to the outcome: it spoke about something else, only announced it, or was cut off before the result itself",
+  },
+];
+const JOB_STANDS_CHOICES = [
+  {
+    value: "done",
+    description:
+      "The result can stand as it is: something found, done, or that could not be done. An optional offer to do more is still done",
+  },
+  {
+    value: "needs_decision",
+    description:
+      "The job the user asked for cannot be completed until the user answers a question, chooses, approves or does something",
+  },
+];
+const JOB_CALLING_CHOICE = {
+  value: "calling",
+  description:
+    "The result only says that a phone call to someone is being made or is planned, and holds nothing else the user asked for",
+};
+
+/**
+ * A job judge backed by the Decisions API. Without a confident answer the user counts as not told,
+ * because a second mention costs less than a result nobody hears about.
+ */
+export function createJobJudge(options: DecisionsOptions): JobJudge {
+  return async ({ request, result, said, callPlaced }, owner) => {
+    try {
+      const [stands, told] = await decide(
+        { ...options, owner },
+        [
+          {
+            role: "developer",
+            text: "On a voice call a user handed a job to the assistant. The user's request comes first, then the written result of the job, which the user has not seen. If the assistant said anything aloud on a call once the result was there, that follows, in order. The user has hung up since.",
+          },
+          { role: "user", text: request },
+          { role: "developer", text: `Written result:\n${result}` },
+          ...said.map((text) => ({ role: "assistant" as const, text })),
+        ],
+        [
+          {
+            name: "stands",
+            instructions: "How does the written result leave the job?",
+            choices: callPlaced ? [...JOB_STANDS_CHOICES, JOB_CALLING_CHOICE] : JOB_STANDS_CHOICES,
+          },
+          ...(said.length
+            ? [
+                {
+                  name: "told",
+                  instructions: "Did the assistant tell the user this outcome aloud?",
+                  choices: JOB_TOLD_CHOICES,
+                },
+              ]
+            : []),
+        ],
+      );
+      return {
+        told: told === "told",
+        stands: stands === "needs_decision" || stands === "calling" ? stands : "done",
+      };
+    } catch (error) {
+      options.onError?.(error);
+      return { told: false, stands: "done" };
+    }
+  };
+}
+
 /** Whether a background check on what she just said would help the conversation. */
 export type BackgroundJudge = (
   dialogue: ReadonlyArray<{ role: "user" | "assistant"; text: string }>,

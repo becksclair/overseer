@@ -5915,6 +5915,7 @@ test.each(["connected", "count-only", "standby", "sideband-timeout", "ambiguous-
         "add_standing_instruction",
         "update_standing_instruction",
         "delete_standing_instruction",
+        "save_reminder",
         "end_voice_call",
         "peek_context",
         "search_pointers",
@@ -5935,9 +5936,10 @@ test.each(["connected", "count-only", "standby", "sideband-timeout", "ambiguous-
       expect(
         await foreground.invoke("list_watch_rules", {}, { toolCallId: "after-disconnect" }),
       ).toMatchObject({ kind: "denied" });
+      // The job goes on without the call, so it can still look up its own context.
       expect(
-        await foreground.invoke("search_pointers", { query: "watch" }, { toolCallId: "stale" }),
-      ).toMatchObject({ kind: "denied" });
+        await foreground.invoke("search_pointers", { query: "watch" }, { toolCallId: "ongoing" }),
+      ).toMatchObject({ kind: "ok" });
       replacement.socket.send(JSON.stringify({ type: "resume", ...session }));
       const resumed = await replacement.type("session");
       expect(resumed.connectionEpoch).toBeGreaterThan(connectionEpoch);

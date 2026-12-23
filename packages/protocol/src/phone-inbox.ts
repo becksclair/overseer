@@ -38,7 +38,14 @@ export const PHONE_INBOX_ITEM_KINDS = [
   "device_health",
   "auth_alert",
   "whatsapp",
+  "job_result",
 ] as const;
+
+/** How a job that the owner delegated by voice stands. */
+export const PHONE_INBOX_JOB_STATUSES = ["finished", "failed", "needs_decision"] as const;
+export type PhoneInboxJobStatus = (typeof PHONE_INBOX_JOB_STATUSES)[number];
+/** A longer result is cut where the item says so. The conversation keeps all of it. */
+export const PHONE_INBOX_SUMMARY_MAX = 10_000;
 
 export const phoneInboxItemKindSchema = z.enum(PHONE_INBOX_ITEM_KINDS);
 export type PhoneInboxItemKind = z.infer<typeof phoneInboxItemKindSchema>;
@@ -98,12 +105,19 @@ export const phoneInboxItemSchema = z
     callSessionId: boundedSafeString(160).optional(),
     sessionId: boundedSafeString(160).optional(),
     title: boundedSafeString(160),
-    summary: boundedSafeString(1_200),
+    summary: boundedSafeString(PHONE_INBOX_SUMMARY_MAX),
     whatsappMessage: z
       .object({ chatId: boundedSafeString(256), messageId: boundedSafeString(256) })
       .strict()
       .optional(),
     whatsappAudio: whatsappAudioSchema.optional(),
+    /** The event is the one in the conversation that the item tells about, if there is one. */
+    job: z
+      .strictObject({
+        status: z.enum(PHONE_INBOX_JOB_STATUSES),
+        eventSequence: z.number().int().positive().optional(),
+      })
+      .optional(),
     lockScreenSummary: lockScreenSafeString(160),
     agreements: z.array(boundedSafeString(300)).max(16).optional(),
     openItems: z.array(boundedSafeString(300)).max(16).optional(),
