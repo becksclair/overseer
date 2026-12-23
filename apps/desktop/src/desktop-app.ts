@@ -237,8 +237,12 @@ const analysisModeForget = element<HTMLButtonElement>("#analysis-mode-forget");
 const analysisModeLive = element<HTMLElement>("#analysis-mode-live");
 const analysisCompanionRoot = element<HTMLElement>("#analysis-companion-root");
 const activityLabel = element<HTMLElement>("#activity-label");
+let workPending = false;
 const workStatus = mountWorkStatus(element<HTMLElement>("#work-status"), (text, busy) => {
   void bubbleClient.setWork(text, busy).catch(reportBubblePresentationError);
+  if (workPending === busy) return;
+  workPending = busy;
+  syncDesktopOrb();
 });
 const timeline = element<HTMLElement>("#timeline");
 const taskForm = element<HTMLFormElement>("#task-form");
@@ -383,7 +387,10 @@ const analysisCompanion = mountAnalysisCompanion(analysisCompanionRoot, {
     }
   },
   onExpandedChange: (expanded) => {
-    document.querySelector<HTMLElement>("main")!.inert = expanded;
+    for (const layer of document.querySelectorAll<HTMLElement>(
+      "main, #settings-rail, #settings-switcher",
+    ))
+      layer.inert = expanded;
     analysisMode.setCompanionExpanded(expanded);
   },
 });
@@ -1418,6 +1425,7 @@ function syncDesktopOrb(analysisOverride?: boolean) {
   orb.setState({
     phase: desktopOrbPhase,
     activity: running || desktopOrbPhase === "starting" ? activity : "idle",
+    workPending,
     analysisMode: analysisOverride ?? analysisMode.getState().active,
     ...(paused ? { reduceMotion: true } : {}),
   });
@@ -1432,6 +1440,9 @@ function wakeDesktopOrbStandby() {
   else scheduleDesktopOrbStandbyPause();
 }
 
+window
+  .matchMedia("(prefers-reduced-motion: reduce)")
+  .addEventListener("change", () => syncDesktopOrb());
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) desktopOrbStandbyPaused = false;
   syncDesktopOrb();

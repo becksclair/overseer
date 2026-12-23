@@ -278,6 +278,38 @@ test("the persona marks the root and the stage, and leaves when it is unknown", 
   expect([root.dataset.persona, stage.dataset.persona]).toEqual([undefined, undefined]);
 });
 
+test("a paired tablet keeps the conversation beside the call field before and after a call", () => {
+  const { shell, root, modes, meter, resize } = mountFixture(1158, 756);
+  resize(1194, 834);
+  expect(root.dataset.callLayout).toBeUndefined();
+  shell.setEnrolled(true);
+  expect(root.dataset.callLayout).toBe("wide");
+  expect(root.dataset.call).toBeUndefined();
+  expect(modes.at(-1)).toEqual(["split", false]);
+  expect(meter.hidden).toBe(true);
+
+  shell.setPhase("active");
+  expect(root.dataset.call).toBe("active");
+  expect(meter.hidden).toBe(false);
+  shell.setPhase("ending");
+  shell.setPhase("idle");
+  expect(root.dataset.call).toBeUndefined();
+  expect(root.dataset.callLayout).toBe("wide");
+  expect(modes.at(-1)).toEqual(["split", false]);
+  expect(meter.hidden).toBe(true);
+
+  resize(834, 1194);
+  expect(root.dataset.callLayout).toBe("stacked");
+  resize(393, 852);
+  expect(root.dataset.callLayout).toBeUndefined();
+  expect(modes.at(-1)).toEqual(["sheet", false]);
+  resize(1158, 756);
+  expect(root.dataset.callLayout).toBe("wide");
+  shell.setEnrolled(false);
+  expect(root.dataset.callLayout).toBeUndefined();
+  expect(modes.at(-1)).toEqual(["sheet", false]);
+});
+
 test("the keyboard cannot swap a tablet layout while someone types", () => {
   const { shell, root, document, composer, resize } = mountFixture(834, 1194);
   shell.setPhase("active");

@@ -5,6 +5,32 @@ import { FakeElement as MockElement } from "@overseer/test-support";
 const make = () => new MockElement() as unknown as HTMLButtonElement;
 
 describe("createAnalysisModeController inspect toggle integration", () => {
+  test("a persistent toggle stays visible without allowing analysis between calls", async () => {
+    const toggleButton = make();
+    let entries = 0;
+    const controller = createAnalysisModeController(
+      { root: make(), pill: make(), toggleButton, showWhenIdle: true },
+      {
+        onEnter: () => {
+          entries++;
+        },
+        onExit: () => {},
+      },
+    );
+    expect(toggleButton.hidden).toBe(false);
+    expect(toggleButton.disabled).toBe(true);
+    await controller.toggle();
+    expect(entries).toBe(0);
+    controller.setCallRunning(true);
+    expect(toggleButton.disabled).toBe(false);
+    await controller.toggle();
+    expect(entries).toBe(1);
+    controller.setCallRunning(false);
+    expect(toggleButton.hidden).toBe(false);
+    expect(toggleButton.disabled).toBe(true);
+    controller.dispose();
+  });
+
   test("manages inspectButton disabled/aria-expanded state and routes clicks only while active", () => {
     const root = new MockElement();
     const pill = new MockElement();

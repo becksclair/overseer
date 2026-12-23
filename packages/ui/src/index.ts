@@ -24,6 +24,7 @@ export {
   DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from "./dropdown-menu.tsx";
+export { animatePane, revealPane } from "./workspace-motion.ts";
 export {
   VoiceOrb,
   isPointInsideOrb,
@@ -41,6 +42,9 @@ export {
   ChevronDown,
   FileText,
   History,
+  Moon,
+  ScanEye,
+  Sun,
   RefreshCw,
   Smartphone,
   Trash2,

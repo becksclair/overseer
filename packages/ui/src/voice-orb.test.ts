@@ -631,6 +631,19 @@ describe("VoiceOrb", () => {
     );
   });
 
+  test("a work caption changes the listening halo without masking speech or standby", () => {
+    installDomHarness({ reduceMotion: true });
+    const orb = new VoiceOrb();
+    orb.setState({ phase: "active", activity: "listening", workPending: true });
+    expect(orb.element.dataset.activity).toBe("thinking");
+    for (const activity of ["speaking", "standby", "idle"] as const) {
+      orb.setState({ phase: "active", activity, workPending: true });
+      expect(orb.element.dataset.activity).toBe(activity);
+    }
+    orb.setState({ phase: "active", activity: "listening", workPending: false });
+    expect(orb.element.dataset.activity).toBe("listening");
+  });
+
   test("honors the system reduce-motion preference without scheduling animation", () => {
     const harness = installDomHarness({ reduceMotion: true });
     const orb = new VoiceOrb();

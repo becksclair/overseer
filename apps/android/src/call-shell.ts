@@ -64,6 +64,7 @@ export function mountCallShell(options: {
   const root = document.documentElement;
   const now = options.now ?? (() => performance.now());
   let phase: CallPhase = "idle";
+  let enrolled = false;
   let geometry = resolveCallGeometry(window.innerWidth, window.innerHeight);
   let viewport = { width: window.innerWidth, height: window.innerHeight };
   let drawerOpen = false;
@@ -95,23 +96,24 @@ export function mountCallShell(options: {
   }
 
   function renderLayout(startCall = false) {
-    if (inCall()) {
-      root.dataset.call = phase;
+    // A tablet is a two-pane workspace even between calls. Only the phone
+    // switches between a composer sheet and a full-screen call.
+    const split = (enrolled || inCall()) && geometry.layout !== "phone";
+    if (inCall()) root.dataset.call = phase;
+    else delete root.dataset.call;
+
+    if (inCall() || split) {
       root.dataset.callLayout = geometry.layout;
       root.toggleAttribute("data-call-side", geometry.side);
       root.toggleAttribute("data-call-tight", geometry.tight);
       root.style.setProperty("--call-head", geometry.head + "px");
     } else {
-      delete root.dataset.call;
       delete root.dataset.callLayout;
       root.toggleAttribute("data-call-side", false);
       root.toggleAttribute("data-call-tight", false);
       root.style.removeProperty("--call-head");
     }
-    options.drawer.setMode(
-      !inCall() ? "sheet" : geometry.layout === "phone" ? "call" : "split",
-      startCall,
-    );
+    options.drawer.setMode(split ? "split" : inCall() ? "call" : "sheet", startCall);
     renderField();
   }
 
@@ -129,7 +131,7 @@ export function mountCallShell(options: {
     const measured = resolveCallGeometry(next.width, next.height);
     geometry = keyboard ? { ...measured, layout: geometry.layout } : measured;
     if (geometry.layout !== "phone") geometry = { ...geometry, side: false, tight: false };
-    if (inCall()) renderLayout();
+    if (enrolled || inCall()) renderLayout();
   }
 
   function renderAttention() {
@@ -176,6 +178,12 @@ export function mountCallShell(options: {
       return compact();
     },
     headHeight: () => geometry.head,
+
+    setEnrolled(next: boolean) {
+      if (enrolled === next) return;
+      enrolled = next;
+      renderLayout();
+    },
 
     setPhase(next: CallPhase) {
       const wasInCall = inCall();

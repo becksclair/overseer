@@ -20,6 +20,7 @@ export type VoiceOrbActivity = "idle" | "listening" | "thinking" | "speaking" | 
 export interface VoiceOrbState {
   phase: VoiceOrbPhase;
   activity: VoiceOrbActivity;
+  workPending?: boolean;
   audioLevel?: number;
   reduceMotion?: boolean;
   analysisMode?: boolean;
@@ -394,7 +395,9 @@ export class VoiceOrb {
   private lastTime = 0;
   private lastRenderMs = -Infinity;
   private elapsed = 0.75;
-  private state: Required<Omit<VoiceOrbState, "previewTimeMs">> & { previewTimeMs?: number } = {
+  private state: Required<Omit<VoiceOrbState, "previewTimeMs" | "workPending">> & {
+    previewTimeMs?: number;
+  } = {
     phase: "inactive",
     activity: "idle",
     audioLevel: 0,
@@ -475,9 +478,12 @@ export class VoiceOrb {
 
   setState(next: VoiceOrbState) {
     const analysisMode = next.analysisMode === true;
+    // Work can continue while the microphone is listening. Reflect it visually
+    // without changing the live session's audio state.
+    const activity = next.workPending && next.activity === "listening" ? "thinking" : next.activity;
     this.state = {
       phase: next.phase,
-      activity: next.activity,
+      activity,
       audioLevel: next.audioLevel ?? 0,
       reduceMotion:
         next.reduceMotion ?? window.matchMedia("(prefers-reduced-motion: reduce)").matches,
@@ -485,11 +491,11 @@ export class VoiceOrb {
       ...(next.previewTimeMs === undefined ? {} : { previewTimeMs: next.previewTimeMs }),
     };
     this.element.dataset.phase = next.phase;
-    this.element.dataset.activity = next.activity;
+    this.element.dataset.activity = activity;
     if (analysisMode) this.element.dataset.analysisMode = "true";
     else delete this.element.dataset.analysisMode;
     if (!this.hasState) {
-      const target = resolveVoiceOrbState(next.phase, next.activity);
+      const target = resolveVoiceOrbState(next.phase, activity);
       this.listen = target.listen;
       this.think = target.think;
       this.speak = target.speak;
