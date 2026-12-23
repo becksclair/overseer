@@ -250,6 +250,7 @@ function start() {
   const service = createControlService({
     ledger,
     phoneInboxPush: async (token) => void pushes.push(token),
+    prepareSession: async () => ({ commit() {}, rollback() {} }),
     authenticate(request) {
       const identity = request.headers.get("authorization");
       if (identity === "admin") return true;
@@ -264,18 +265,103 @@ function start() {
       headers: { authorization: identity, "content-type": "application/json" },
       body: body && JSON.stringify(body),
     });
-  const setCompanion = async (outboundCompanionDeviceId: string | null) => {
+  const setPhones = async (phones: {
+    fullLineDeviceId?: string | null;
+    outboundCompanionDeviceId?: string | null;
+  }) => {
     const current = await (await call("admin", "/v1/settings/phone-line")).json();
     const { revision, hasOwnerPassphrase: _p, updatedAt: _u, ...rest } = current;
     const response = await call("admin", "/v1/settings/phone-line", "PUT", {
       ...rest,
       expectedRevision: revision,
-      outboundCompanionDeviceId,
+      ...phones,
     });
     expect(response.status).toBe(200);
   };
-  return { ledger, device, other, pushes, call, setCompanion };
+  const setCompanion = (outboundCompanionDeviceId: string | null) =>
+    setPhones({ outboundCompanionDeviceId });
+  /** Opens an owner chat and leaves it connected. */
+  const openChat = async (identity: string, sessionId: string) => {
+    const socket = new WebSocket(`ws://127.0.0.1:${service.port}/v1/control`, {
+      headers: { authorization: identity },
+    } as unknown as string[]);
+    cleanups.push(() => socket.close());
+    const ready = Promise.withResolvers<void>();
+    socket.addEventListener("message", ({ data }) => {
+      const { type } = JSON.parse(String(data));
+      if (type === "session") ready.resolve();
+      if (type === "error") ready.reject(new Error(String(data)));
+    });
+    socket.addEventListener("open", () =>
+      socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId,
+          provider: "openai",
+          owner: identity === "admin" ? "desktop" : "android",
+          sessionChannel: "standard",
+        }),
+      ),
+    );
+    await ready.promise;
+    return socket;
+  };
+  return { ledger, service, device, other, pushes, call, setCompanion, setPhones, openChat };
 }
+
+const texts = (ledger: Ledger, sessionId: string) =>
+  ledger
+    .replay(sessionId, 0)
+    .events.flatMap((event) => (event.type === "AssistantTurnFinal" ? [event.payload.text] : []));
+
+describe("errand results in the owner's chats", () => {
+  test("stay in the inbox when only the full-line phone has a chat open", async () => {
+    const { ledger, service, device, other, pushes, call, setPhones, openChat } = start();
+    await setPhones({ fullLineDeviceId: other, outboundCompanionDeviceId: device });
+    await call(device, "/v1/android/devices/self/handoff-token", "PUT", { token: "companion" });
+    await openChat(other, "line-chat");
+
+    errand(ledger).upsertInboxItem(result("summary"));
+    for (const sessionId of ["line-chat", "unknown-origin"])
+      expect(
+        await service.deliverOwnerChatMessage({
+          sessionId,
+          text: PRIVATE,
+          turnId: `errand-summary:${sessionId}`,
+          result: true,
+        }),
+      ).toEqual({
+        delivered: false,
+        persisted: false,
+        inboxOnly: true,
+        liveClients: 0,
+        pushSent: false,
+      });
+    expect(texts(ledger, "line-chat")).toEqual([]);
+    // The companion phone is told instead.
+    await Bun.sleep(0);
+    expect(pushes).toEqual(["companion"]);
+    expect(ledger.phoneErrands.listInboxItems()).toHaveLength(1);
+  });
+
+  test("still fall back to another connected chat, such as the Mac's", async () => {
+    const { ledger, service, other, setPhones, openChat } = start();
+    await setPhones({ fullLineDeviceId: other });
+    await openChat(other, "line-chat");
+    await openChat("admin", "mac-chat");
+    const deliver = (turnId: string, options: { result?: true } = {}) =>
+      service.deliverOwnerChatMessage({ sessionId: "line-chat", text: turnId, turnId, ...options });
+
+    expect(await deliver("result", { result: true })).toMatchObject({
+      delivered: true,
+      sessionId: "mac-chat",
+    });
+    expect(texts(ledger, "line-chat")).toEqual([]);
+    expect(texts(ledger, "mac-chat")).toEqual(["result"]);
+    // A question asked during a call still goes to the chat it came from.
+    expect(await deliver("question")).toMatchObject({ delivered: true, sessionId: "line-chat" });
+  });
+});
 
 describe("phone inbox notification requests", () => {
   const NOTIFICATIONS = "/v1/android/devices/self/inbox-notifications";

@@ -345,11 +345,15 @@ export type OwnerChatDeliveryInput = {
   text: string;
   turnId?: string;
   urgency?: "low" | "normal" | "high";
+  /** How an errand ended, which stays out of chats on the full-line phone. */
+  result?: true;
 };
 
 export type OwnerChatDeliveryResult = {
   delivered: boolean;
   persisted: boolean;
+  /** Only the full-line phone's chat could take this result, so it stays in the inbox. */
+  inboxOnly?: true;
   sessionId?: string;
   liveClients: number;
   pushSent: boolean;
@@ -4849,9 +4853,10 @@ export class OutboundErrandOrchestrator {
               text: chatPayload,
               turnId: `errand-summary:${active.errandId}:${active.phoneSessionId}`,
               urgency: outcome.status === "escalated" ? "high" : "normal",
+              result: true,
             });
             ownerChatPosted = delivery.persisted || delivery.delivered;
-            if (ownerChatPosted) {
+            if (ownerChatPosted || delivery.inboxOnly) {
               this.#store.completeEffect(chatKey, delivery.sessionId, nowIso);
             } else {
               this.#store.failEffect(chatKey);
@@ -5367,9 +5372,10 @@ export class OutboundErrandOrchestrator {
                   ? `errand-callback:${updatedErrand.errandId}:resolved`
                   : `errand-callback:${updatedErrand.errandId}:${input.phoneSessionId}`,
               urgency: isResolved ? "normal" : "high",
+              result: true,
             });
             ownerChatPosted = delivery.persisted || delivery.delivered;
-            if (ownerChatPosted) {
+            if (ownerChatPosted || delivery.inboxOnly) {
               this.#store.completeEffect(chatKey, delivery.sessionId, nowIso);
             } else {
               this.#store.failEffect(chatKey);
@@ -5621,8 +5627,9 @@ export class OutboundErrandOrchestrator {
               text,
               turnId: `errand-missed-callback:${errand.errandId}`,
               urgency: "high",
+              result: true,
             });
-            if (delivery.persisted || delivery.delivered) {
+            if (delivery.persisted || delivery.delivered || delivery.inboxOnly) {
               this.#store.completeEffect(chatKey, delivery.sessionId, nowIso);
             } else {
               this.#store.failEffect(chatKey);

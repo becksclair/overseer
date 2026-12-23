@@ -8088,10 +8088,19 @@ export function createControlService(options: ControlServiceOptions = {}) {
     /**
      * Delivers a real, visible owner chat message (`AssistantTurnFinal`) to the target owner
      * session (preferring any live connected non-phone owner session over an offline session).
+     * Errand results skip sessions on the full-line phone: the inbox announces those.
      * Never leaks to `phone_call` / `external_phone` sockets and reports `delivered: true` ONLY
      * when the event is persisted AND at least one live owner WebSocket is attached.
      */
     async deliverOwnerChatMessage(input: OwnerChatDeliveryInput): Promise<OwnerChatDeliveryResult> {
+      let inboxOnly: true | undefined;
+      const mayReceive = (sessionId: string): boolean => {
+        if (!isEligibleOwnerChatSession(sessionId)) return false;
+        const deviceId = input.result && ledger.sessionDeviceId(sessionId);
+        if (!deviceId || phoneLineControl.deviceRole(deviceId) !== "full_line") return true;
+        inboxOnly = true;
+        return false;
+      };
       const findTargetSession = ():
         | { sessionId: string; connectionEpoch: number; liveClients: number }
         | undefined => {
@@ -8099,7 +8108,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           | { sessionId: string; connectionEpoch: number; liveClients: number }
           | undefined;
 
-        if (input.sessionId && isEligibleOwnerChatSession(input.sessionId)) {
+        if (input.sessionId && mayReceive(input.sessionId)) {
           const current = ledger.currentSessionConnection(input.sessionId);
           if (current) {
             const live = countLiveOwnerChatClients(input.sessionId, current.connectionEpoch);
@@ -8125,7 +8134,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             (socket as any).readyState !== 1 ||
             !data.sessionId ||
             data.sessionChannel === "phone_call" ||
-            !isEligibleOwnerChatSession(data.sessionId)
+            !mayReceive(data.sessionId)
           ) {
             continue;
           }
@@ -8212,6 +8221,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         delivered: persisted && liveClients > 0,
         persisted,
         ...(target ? { sessionId: target.sessionId } : {}),
+        ...(!target && inboxOnly ? { inboxOnly } : {}),
         liveClients,
         pushSent: false,
       };
