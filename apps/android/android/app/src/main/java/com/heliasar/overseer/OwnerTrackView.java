@@ -29,6 +29,9 @@ final class OwnerTrackView extends View {
     private final float density;
     /** The size the reticle is drawn at. Following a face only moves the finished drawing. */
     private float side;
+    private int labelSpot;
+    private final float[] square = new float[3];
+    private final float[] place = new float[2];
     private String shownTrackId;
     private int safeTop;
     private int safeBottomInset;
@@ -52,7 +55,10 @@ final class OwnerTrackView extends View {
 
     void show(String trackId, float[] sensorRect, long expiresAtElapsedMs) {
         long now = SystemClock.elapsedRealtime();
-        if (!trackId.equals(shownTrackId)) side = 0f;
+        if (!trackId.equals(shownTrackId)) {
+            side = 0f;
+            labelSpot = OwnerReticle.NOWHERE;
+        }
         shownTrackId = trackId;
         motion.show(trackId, sensorRect, expiresAtElapsedMs, now, ValueAnimator.areAnimatorsEnabled());
         removeCallbacks(expire);
@@ -81,7 +87,9 @@ final class OwnerTrackView extends View {
         if (transform == null) return;
         transform.getValues(matrixValues);
         float[] face = OwnerTrackProjection.mapRect(matrixValues, pose.rect());
-        if (!(face[2] > 0f && face[3] > 0f && face[0] < getWidth() && face[1] < getHeight())) return;
+        float middleX = (face[0] + face[2]) / 2f;
+        float middleY = (face[1] + face[3]) / 2f;
+        if (!(middleX >= 0f && middleY >= 0f && middleX <= getWidth() && middleY <= getHeight())) return;
 
         canvas.save();
         canvas.clipRect(0, 0, getWidth(), getHeight());
@@ -94,13 +102,13 @@ final class OwnerTrackView extends View {
         for (int i = 0; i < face.length; i++) face[i] /= density;
         float width = getWidth() / density;
         float height = getHeight() / density;
-        float[] square = OwnerReticle.square(face, width, height, side);
+        OwnerReticle.square(face, width, height, side, square);
         if (square[2] != side) {
             side = square[2];
             OwnerReticle.draw(reticle, side);
         }
-        float[] place = OwnerReticle.label(
-            square, width, safeTop / density, height - safeBottomInset / density
+        labelSpot = OwnerReticle.label(
+            square, width, safeTop / density, height - safeBottomInset / density, labelSpot, place
         );
         float scale = OwnerReticle.labelScale(side);
 

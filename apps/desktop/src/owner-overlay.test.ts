@@ -23,7 +23,7 @@ test("the reticle follows centered cover cropping at every preview size", () => 
   }
 });
 
-test("the square surrounds the face, stays in the preview and ignores small changes in size", () => {
+test("the square surrounds the face, stays centered on it and ignores small changes in size", () => {
   const face = { left: 70, top: 30, width: 30, height: 40 };
   const square = reticleSquare(face, 184, 103.5);
   expect(square.side).toBeCloseTo(53.2);
@@ -32,10 +32,33 @@ test("the square surrounds the face, stays in the preview and ignores small chan
   expect(reticleSquare({ ...face, height: 41 }, 184, 103.5, 53.2).side).toBe(53.2);
   expect(reticleSquare({ ...face, height: 46 }, 184, 103.5, 53.2).side).toBeCloseTo(61.18);
   expect(reticleSquare({ ...face, left: -20, top: -10 }, 184, 103.5)).toMatchObject({
-    left: 0,
-    top: 0,
+    left: -31.6,
+    top: -16.6,
   });
   expect(reticleSquare({ ...face, height: 103 }, 184, 103.5).side).toBe(103.5);
+});
+
+type Face = ReturnType<typeof projectOwnerBox>;
+
+test("the square of a mostly cropped face stays off the face next to it", () => {
+  const [owner, other] = [
+    { xMin: 0.4, yMin: 0.21, xMax: 0.6, yMax: 0.35 },
+    { xMin: 0.42, yMin: 0.36, xMax: 0.58, yMax: 0.49 },
+  ].map((box) => projectOwnerBox(box, 720, 1280, 180, 101)) as [Face, Face];
+  const square = reticleSquare(owner, 180, 101);
+  expect(square.top + square.side / 2).toBeCloseTo(owner.top + owner.height / 2);
+  expect(square.top + square.side).toBeLessThan(other.top + other.height / 2);
+});
+
+const spotAt = (left: number, shown?: "left" | "right") =>
+  placeLabel({ left, top: 20, side: 50 }, 184, 103.5, shown).spot;
+
+test("a face at the limit does not flip the label back and forth", () => {
+  const limit = 184 - 50 - 3 - (102.5 * 8) / 23;
+  expect(spotAt(limit - 0.5)).toBe("right");
+  expect(spotAt(limit + 0.5, "right")).toBe("left");
+  expect(spotAt(limit - 0.5, "left")).toBe("left");
+  expect(spotAt(limit - 7, "left")).toBe("right");
 });
 
 test("the label is beside the square and always inside the preview", () => {
@@ -47,8 +70,8 @@ test("the label is beside the square and always inside the preview", () => {
     [640, 360],
   ] as const)
     for (let side = 16; side <= Math.min(vw, vh); side += 9)
-      for (let left = 0; left <= vw - side; left += 7)
-        for (let top = 0; top <= vh - side; top += 7) {
+      for (let left = -side / 2; left <= vw - side / 2; left += 7)
+        for (let top = -side / 2; top <= vh - side / 2; top += 7) {
           const { x, y, scale } = placeLabel({ left, top, side }, vw, vh);
           expect(left + x).toBeGreaterThanOrEqual(-0.01);
           expect(top + y).toBeGreaterThanOrEqual(-0.01);

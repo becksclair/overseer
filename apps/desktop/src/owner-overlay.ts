@@ -19,7 +19,10 @@ export function projectOwnerBox(
   };
 }
 
-/** The square around a face, kept inside the preview. A small change in size keeps the old one. */
+/**
+ * The square centered on a face. The preview cuts off what is outside it, because moving the square
+ * inside could put it on someone else. A small change in size keeps the old one.
+ */
 export function reticleSquare(
   face: { left: number; top: number; width: number; height: number },
   viewWidth: number,
@@ -29,11 +32,9 @@ export function reticleSquare(
   let side = 1.33 * Math.max(face.width, face.height);
   if (shown && Math.abs(side - shown) < 0.04 * shown) side = shown;
   side = Math.min(side, viewWidth, viewHeight);
-  const place = (start: number, length: number, view: number) =>
-    Math.min(view - side, Math.max(0, start + (length - side) / 2));
   return {
-    left: place(face.left, face.width, viewWidth),
-    top: place(face.top, face.height, viewHeight),
+    left: face.left + (face.width - side) / 2,
+    top: face.top + (face.height - side) / 2,
     side,
   };
 }
@@ -113,6 +114,10 @@ const LABEL = {
   height: 23,
 };
 const LABEL_MIN_HEIGHT = 8;
+/** Extra room a new spot needs, so a face at the limit cannot flip the label back and forth. */
+const LABEL_SLACK = 6;
+
+type LabelSpot = "right" | "left" | "below" | "above" | "inside";
 
 const within = (at: number, size: number, start: number, view: number) =>
   Math.min(view - size, Math.max(0, start + at)) - start;
@@ -122,18 +127,28 @@ export function placeLabel(
   { left, top, side }: { left: number; top: number; side: number },
   viewWidth: number,
   viewHeight: number,
-) {
+  shown?: LabelSpot,
+): { x: number; y: number; scale: number; spot: LabelSpot } {
   const scale = Math.max(side / 500, LABEL_MIN_HEIGHT / LABEL.height);
   const width = LABEL.width * scale;
   const height = LABEL.height * scale;
   const gap = Math.max(3, 0.056 * side);
   const y = within(0.356 * side - height / 2, height, top, viewHeight);
-  if (left + side + gap + width <= viewWidth) return { x: side + gap, y, scale };
-  if (left - gap - width >= 0) return { x: -gap - width, y, scale };
+  const fits = (spot: LabelSpot, room: number) =>
+    room >= (shown && shown !== spot ? LABEL_SLACK : 0);
+  if (fits("right", viewWidth - (left + side + gap + width)))
+    return { x: side + gap, y, scale, spot: "right" };
+  if (fits("left", left - gap - width)) return { x: -gap - width, y, scale, spot: "left" };
   const x = within((side - width) / 2, width, left, viewWidth);
-  if (top + side + gap + height <= viewHeight) return { x, y: side + gap, scale };
-  if (top - gap - height >= 0) return { x, y: -gap - height, scale };
-  return { x, y: 0.87 * side - height, scale };
+  if (fits("below", viewHeight - (top + side + gap + height)))
+    return { x, y: side + gap, scale, spot: "below" };
+  if (fits("above", top - gap - height)) return { x, y: -gap - height, scale, spot: "above" };
+  return {
+    x,
+    y: within(0.87 * side - height, height, top, viewHeight),
+    scale,
+    spot: "inside",
+  };
 }
 
 const svg = (name: string, parent: Element) =>
@@ -153,19 +168,18 @@ export function bindOwnerOverlay(video: HTMLVideoElement) {
 
   let current: OwnerTrackObservation | undefined;
   let side: number | undefined;
+  let spot: LabelSpot | undefined;
   let labelled = "";
-  function paint() {
+  function paint(continuous: boolean) {
     const { videoWidth: w, videoHeight: h, clientWidth: vw, clientHeight: vh } = video;
     if (!current?.box || !w || !h || !vw || !vh) {
       mark.hidden = true;
       return;
     }
     const face = projectOwnerBox(current.box, w, h, vw, vh);
-    mark.hidden =
-      face.left + face.width <= 0 ||
-      face.top + face.height <= 0 ||
-      face.left >= vw ||
-      face.top >= vh;
+    const middleX = face.left + face.width / 2;
+    const middleY = face.top + face.height / 2;
+    mark.hidden = middleX < 0 || middleY < 0 || middleX > vw || middleY > vh;
     if (mark.hidden) return;
     const square = reticleSquare(face, vw, vh, side);
     // Following a face only moves the finished drawing. It is drawn again when its size changes.
@@ -174,13 +188,18 @@ export function bindOwnerOverlay(video: HTMLVideoElement) {
       drawing.style.width = drawing.style.height = `${side}px`;
       reticle.setAttribute("d", reticlePath(side));
     }
-    const { x, y, scale } = placeLabel(square, vw, vh);
+    const placement = placeLabel(square, vw, vh, spot);
+    // The label changes sides at once, so the square must not still be easing towards its place.
+    mark.classList.toggle("owner-mark--moving", continuous && placement.spot === spot);
+    spot = placement.spot;
+    const { x, y, scale } = placement;
     const placed = `translate(${x.toFixed(1)} ${y.toFixed(1)}) scale(${scale.toFixed(3)})`;
     if (placed !== labelled) label.setAttribute("transform", (labelled = placed));
     mark.style.transform = `translate(${square.left}px, ${square.top}px)`;
   }
-  new ResizeObserver(paint).observe(video);
-  video.addEventListener("resize", paint);
+  const redraw = () => paint(false);
+  new ResizeObserver(redraw).observe(video);
+  video.addEventListener("resize", redraw);
   return (observation: OwnerTrackObservation) => {
     const continuous =
       current?.box &&
@@ -188,9 +207,8 @@ export function bindOwnerOverlay(video: HTMLVideoElement) {
       current.generation === observation.generation &&
       current.trackId === observation.trackId;
     current = observation;
-    if (!continuous) side = undefined;
-    mark.classList.toggle("owner-mark--moving", !!continuous);
-    paint();
+    if (!continuous) side = spot = undefined;
+    paint(!!continuous);
     if (!continuous && !mark.hidden && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
       drawing.getAnimations().forEach((animation) => animation.cancel());
       drawing.animate([{ transform: "scale(1.07)" }, { transform: "scale(1)" }], {

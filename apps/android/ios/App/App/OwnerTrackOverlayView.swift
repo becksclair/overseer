@@ -18,6 +18,7 @@ import UIKit
   private let reticle = CAShapeLayer()
   private let label = CALayer()
   private var side: CGFloat = 0
+  private var labelSpot: OwnerTrackLayout.LabelSpot?
   private let preview: (CGSize) -> OwnerTrackProjection.Preview?
 
   private var gate: OwnerTrackGate
@@ -137,7 +138,8 @@ import UIKit
 
   private func draw(_ track: OwnerTrackGate.Track, continues: Bool, animated: Bool) {
     guard let geometry = preview(bounds.size),
-      let face = OwnerTrackProjection.rect(for: track.box, from: track.source, in: geometry)
+      let face = OwnerTrackProjection.rect(for: track.box, from: track.source, in: geometry),
+      bounds.contains(CGPoint(x: face.midX, y: face.midY))
     else {
       removeAnimations()
       withoutActions { content.isHidden = true }
@@ -151,8 +153,11 @@ import UIKit
 
     let square = OwnerTrackLayout.square(around: face, in: bounds.size, shown: tracking ? side : 0)
     let beside = OwnerTrackLayout.labelFrame(
-      beside: square, in: bounds.size, top: Self.badgeClearance, bottom: Self.controlsClearance
+      beside: square, in: bounds.size, top: Self.badgeClearance, bottom: Self.controlsClearance,
+      shown: tracking ? labelSpot : nil
     )
+    let labelStays = beside.spot == labelSpot
+    labelSpot = beside.spot
     withoutActions {
       content.isHidden = false
       if square.width != side {
@@ -165,19 +170,16 @@ import UIKit
         label.transform = CATransform3DMakeScale(scale, scale, 1)
       }
       reticle.position = CGPoint(x: square.midX, y: square.midY)
-      label.position = beside.origin
+      label.position = beside.frame.origin
     }
     guard animated else { return }
 
     let reduceMotion = UIAccessibility.isReduceMotionEnabled
     if tracking {
       guard !reduceMotion else { return }
-      for (layer, from) in [(reticle, fromReticle), (label, fromLabel)] {
-        animate(
-          layer, "position", from: NSValue(cgPoint: from), duration: Self.trackingDuration,
-          timing: .linear
-        )
-      }
+      ease(reticle, from: fromReticle)
+      // A label that changes sides must not slide across the face.
+      if labelStays { ease(label, from: fromLabel) } else { label.removeAllAnimations() }
     } else {
       animate(content.layer, "opacity", from: 0, duration: Self.acquisitionDuration, timing: .easeOut)
       guard !reduceMotion else { return }
@@ -185,6 +187,13 @@ import UIKit
         reticle, "transform.scale", from: 1.1, duration: Self.acquisitionDuration, timing: .easeOut
       )
     }
+  }
+
+  private func ease(_ layer: CALayer, from: CGPoint) {
+    animate(
+      layer, "position", from: NSValue(cgPoint: from), duration: Self.trackingDuration,
+      timing: .linear
+    )
   }
 
   private func animate(

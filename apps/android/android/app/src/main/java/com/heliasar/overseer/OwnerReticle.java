@@ -11,6 +11,14 @@ final class OwnerReticle {
     static final float LABEL_WIDTH = 102.5f;
     static final float LABEL_HEIGHT = 23f;
     private static final float LABEL_MIN_HEIGHT = 8f;
+    /** Extra room a new spot needs, so a face at the limit cannot flip the label back and forth. */
+    private static final float LABEL_SLACK = 6f;
+    static final int NOWHERE = 0;
+    static final int RIGHT = 1;
+    static final int LEFT = 2;
+    static final int BELOW = 3;
+    static final int ABOVE = 4;
+    static final int INSIDE = 5;
     private static final float[][] LABEL_STROKES = {
         { 2.3f, 23, 2.3f, 7.5f, 7.5f, 2.3f, 12, 2.3f, 17.4f, 7.5f, 17.4f, 23 },
         { 2.3f, 13.5f, 17.4f, 13.5f },
@@ -26,41 +34,53 @@ final class OwnerReticle {
 
     private OwnerReticle() {}
 
-    /** Left, top and side. A small change in size keeps the shown one, so the drawing is reused. */
-    static float[] square(float[] face, float viewWidth, float viewHeight, float shown) {
+    /**
+     * Writes left, top and side of the square centered on a face. The view cuts off what is outside
+     * it, because moving the square inside could put it on someone else. A small change in size
+     * keeps the shown one, so the drawing is reused.
+     */
+    static void square(float[] face, float viewWidth, float viewHeight, float shown, float[] out) {
         float side = 1.33f * Math.max(face[2] - face[0], face[3] - face[1]);
         if (Math.abs(side - shown) < 0.04f * shown) side = shown;
         side = Math.min(side, Math.min(viewWidth, viewHeight));
-        return new float[] {
-            clamp((face[0] + face[2] - side) / 2f, 0f, viewWidth - side),
-            clamp((face[1] + face[3] - side) / 2f, 0f, viewHeight - side),
-            side,
-        };
+        out[0] = (face[0] + face[2] - side) / 2f;
+        out[1] = (face[1] + face[3] - side) / 2f;
+        out[2] = side;
     }
 
     static float labelScale(float side) {
         return Math.max(side / 500f, LABEL_MIN_HEIGHT / LABEL_HEIGHT);
     }
 
-    /** Left and top of the label: beside the square like on screen, or wherever there is room. */
-    static float[] label(float[] square, float viewWidth, float safeTop, float safeBottom) {
+    /**
+     * Writes left and top of the label: beside the square like on screen, or wherever there is room.
+     * Returns the spot it chose, to pass back as the shown one.
+     */
+    static int label(
+        float[] square, float viewWidth, float safeTop, float safeBottom, int shown, float[] out
+    ) {
         float left = square[0];
         float top = square[1];
         float side = square[2];
         float width = LABEL_WIDTH * labelScale(side);
         float height = LABEL_HEIGHT * labelScale(side);
         float gap = Math.max(3f, 0.056f * side);
-        float y = clamp(top + 0.356f * side - height / 2f, safeTop, safeBottom - height);
-        if (left + side + gap + width <= viewWidth) return new float[] { left + side + gap, y };
-        if (left - gap - width >= 0f) return new float[] { left - gap - width, y };
-        float x = clamp(left + (side - width) / 2f, 0f, viewWidth - width);
-        if (top + side + gap >= safeTop && top + side + gap + height <= safeBottom) {
-            return new float[] { x, top + side + gap };
-        }
-        if (top - gap - height >= safeTop && top - gap <= safeBottom) {
-            return new float[] { x, top - gap - height };
-        }
-        return new float[] { x, clamp(top + 0.87f * side - height, safeTop, safeBottom - height) };
+        out[1] = clamp(top + 0.356f * side - height / 2f, safeTop, safeBottom - height);
+        out[0] = left + side + gap;
+        if (fits(RIGHT, shown, viewWidth - out[0] - width)) return RIGHT;
+        out[0] = left - gap - width;
+        if (fits(LEFT, shown, out[0])) return LEFT;
+        out[0] = clamp(left + (side - width) / 2f, 0f, viewWidth - width);
+        out[1] = top + side + gap;
+        if (fits(BELOW, shown, Math.min(out[1] - safeTop, safeBottom - out[1] - height))) return BELOW;
+        out[1] = top - gap - height;
+        if (fits(ABOVE, shown, Math.min(out[1] - safeTop, safeBottom - out[1] - height))) return ABOVE;
+        out[1] = clamp(top + 0.87f * side - height, safeTop, safeBottom - height);
+        return INSIDE;
+    }
+
+    private static boolean fits(int spot, int shown, float room) {
+        return room >= (shown == NOWHERE || shown == spot ? 0f : LABEL_SLACK);
     }
 
     static Path labelPath() {

@@ -67,17 +67,19 @@ enum OwnerTrackLayout {
   /// "ADMIN" in strokes 4.6 wide, on a square of 500.
   static let label = CGSize(width: 102.5, height: 23)
   private static let labelMinHeight: CGFloat = 8
+  /// Extra room a new spot needs, so a face at the limit cannot flip the label back and forth.
+  private static let labelSlack: CGFloat = 6
 
-  /// The square around a face, kept inside the preview. A small change in size keeps the shown one,
-  /// so the drawing is reused.
+  enum LabelSpot { case right, left, below, above, inside }
+
+  /// The square centered on a face. The preview cuts off what is outside it, because moving the
+  /// square inside could put it on someone else. A small change in size keeps the shown one, so the
+  /// drawing is reused.
   static func square(around face: CGRect, in size: CGSize, shown: CGFloat) -> CGRect {
     var side = 1.33 * max(face.width, face.height)
     if abs(side - shown) < 0.04 * shown { side = shown }
     side = min(side, size.width, size.height)
-    return CGRect(
-      x: max(0, min(face.midX - side / 2, size.width - side)),
-      y: max(0, min(face.midY - side / 2, size.height - side)), width: side, height: side
-    )
+    return CGRect(x: face.midX - side / 2, y: face.midY - side / 2, width: side, height: side)
   }
 
   static func labelScale(side: CGFloat) -> CGFloat {
@@ -86,22 +88,31 @@ enum OwnerTrackLayout {
 
   /// Beside the square like on screen, or wherever there is room.
   static func labelFrame(
-    beside square: CGRect, in size: CGSize, top: CGFloat, bottom: CGFloat
-  ) -> CGRect {
+    beside square: CGRect, in size: CGSize, top: CGFloat, bottom: CGFloat, shown: LabelSpot? = nil
+  ) -> (frame: CGRect, spot: LabelSpot) {
     let scale = labelScale(side: square.width)
     let (width, height) = (label.width * scale, label.height * scale)
     let gap = max(3, 0.056 * square.width)
     let lowest = size.height - bottom - height
     let within = { (y: CGFloat) in max(top, min(y, lowest)) }
-    let frame = { (x: CGFloat, y: CGFloat) in CGRect(x: x, y: y, width: width, height: height) }
-    let y = within(square.minY + 0.356 * square.width - height / 2)
-    if square.maxX + gap + width <= size.width { return frame(square.maxX + gap, y) }
-    if square.minX - gap - width >= 0 { return frame(square.minX - gap - width, y) }
-    let x = max(0, min(square.midX - width / 2, size.width - width))
-    for y in [square.maxY + gap, square.minY - gap - height] where y >= top && y <= lowest {
-      return frame(x, y)
+    let place = { (x: CGFloat, y: CGFloat, spot: LabelSpot) in
+      (frame: CGRect(x: x, y: y, width: width, height: height), spot: spot)
     }
-    return frame(x, within(square.minY + 0.87 * square.width - height))
+    let fits = { (spot: LabelSpot, room: CGFloat) in
+      room >= (shown == nil || shown == spot ? 0 : labelSlack)
+    }
+    let y = within(square.minY + 0.356 * square.width - height / 2)
+    if fits(.right, size.width - (square.maxX + gap + width)) {
+      return place(square.maxX + gap, y, .right)
+    }
+    if fits(.left, square.minX - gap - width) { return place(square.minX - gap - width, y, .left) }
+    let x = max(0, min(square.midX - width / 2, size.width - width))
+    for (y, spot) in [
+      (square.maxY + gap, LabelSpot.below), (square.minY - gap - height, .above),
+    ] where fits(spot, min(y - top, lowest - y)) {
+      return place(x, y, spot)
+    }
+    return place(x, within(square.minY + 0.87 * square.width - height), .inside)
   }
 }
 

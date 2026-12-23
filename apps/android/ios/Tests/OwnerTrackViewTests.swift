@@ -21,14 +21,14 @@ final class OwnerTrackViewTests: XCTestCase {
     let reticle = try XCTUnwrap(content.layer.sublayers?.first as? CAShapeLayer)
     let drawn = try XCTUnwrap(reticle.path)
     XCTAssertEqual(drawn.boundingBox.width, 212.8, accuracy: 0.01)
-    XCTAssertEqual(reticle.frame.minX, 0, accuracy: 0.01)
+    XCTAssertEqual(reticle.frame.midX, 60, accuracy: 0.01)
     XCTAssertEqual(reticle.frame.midY, 160, accuracy: 0.01)
     let label = try XCTUnwrap(content.layer.sublayers?.last)
     XCTAssertEqual(label.sublayers?.count, 2)
     XCTAssertTrue(view.bounds.contains(label.frame))
     mirrored = true
     view.redraw()
-    XCTAssertEqual(reticle.frame.maxX, 240, accuracy: 0.01)
+    XCTAssertEqual(reticle.frame.midX, 180, accuracy: 0.01)
     XCTAssertTrue(reticle.path === drawn, "a move reuses the drawing")
 
     view.revoke()

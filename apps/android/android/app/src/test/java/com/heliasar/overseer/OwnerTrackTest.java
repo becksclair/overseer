@@ -200,38 +200,59 @@ public final class OwnerTrackTest {
         assertTrue(motion.isSettled(50));
     }
 
-    @Test public void reticleSquareStaysInTheCardAndKeepsItsSizeForSmallChanges() {
+    private static float[] square(float[] face, float shown) {
+        float[] out = new float[3];
+        OwnerReticle.square(face, 132, 176, shown, out);
+        return out;
+    }
+
+    private static float[] label(float... square) {
+        float[] out = new float[2];
+        OwnerReticle.label(square, 132, 20, 146, OwnerReticle.NOWHERE, out);
+        return out;
+    }
+
+    @Test public void reticleSquareStaysOnTheFaceAndKeepsItsSizeForSmallChanges() {
         assertArrayEquals(
-            new float[] { 16.75f, 26.75f, 66.5f },
-            OwnerReticle.square(new float[] { 30, 35, 70, 85 }, 132, 176, 0), 0.01f
+            new float[] { 16.75f, 26.75f, 66.5f }, square(new float[] { 30, 35, 70, 85 }, 0), 0.01f
         );
-        assertEquals(66.5f, OwnerReticle.square(new float[] { 30, 35, 70, 86 }, 132, 176, 66.5f)[2], 0f);
-        assertEquals(79.8f, OwnerReticle.square(new float[] { 30, 35, 70, 95 }, 132, 176, 66.5f)[2], 0.01f);
+        assertEquals(66.5f, square(new float[] { 30, 35, 70, 86 }, 66.5f)[2], 0f);
+        assertEquals(79.8f, square(new float[] { 30, 35, 70, 95 }, 66.5f)[2], 0.01f);
         assertArrayEquals(
-            new float[] { 0, 0, 53.2f },
-            OwnerReticle.square(new float[] { -30, -20, 10, 20 }, 132, 176, 0), 0.01f
+            "a face at the edge keeps its own square",
+            new float[] { -36.6f, -26.6f, 53.2f }, square(new float[] { -30, -20, 10, 20 }, 0), 0.01f
         );
-        assertEquals(132f, OwnerReticle.square(new float[] { 0, 0, 132, 176 }, 132, 176, 0)[2], 0f);
+        assertEquals(132f, square(new float[] { 0, 0, 132, 176 }, 0)[2], 0f);
     }
 
     @Test public void adminLabelSitsBesideTheSquareAndClearOfTheControls() {
         float width = OwnerReticle.LABEL_WIDTH * OwnerReticle.labelScale(50);
         float height = OwnerReticle.LABEL_HEIGHT * OwnerReticle.labelScale(50);
         assertEquals(8f, height, 0.01f);
-        assertArrayEquals(new float[] { 73, 73.8f }, OwnerReticle.label(new float[] { 20, 60, 50 }, 132, 20, 146), 0.01f);
-        assertEquals(77f - width, OwnerReticle.label(new float[] { 80, 60, 50 }, 132, 20, 146)[0], 0.01f);
-        assertEquals(135.04f, OwnerReticle.label(new float[] { 16, 40, 90 }, 132, 20, 146)[1], 0.01f);
-        for (float left = 0; left <= 132; left += 11) {
-            for (float top = 0; top <= 176; top += 11) {
+        assertArrayEquals(new float[] { 73, 73.8f }, label(20, 60, 50), 0.01f);
+        assertEquals(77f - width, label(80, 60, 50)[0], 0.01f);
+        assertEquals(135.04f, label(16, 40, 90)[1], 0.01f);
+        for (float x = 0; x <= 132; x += 11) {
+            for (float y = 0; y <= 176; y += 11) {
                 for (float side = 20; side <= 132; side += 14) {
-                    float[] square = { Math.min(left, 132 - side), Math.min(top, 176 - side), side };
-                    float[] at = OwnerReticle.label(square, 132, 20, 146);
+                    float[] at = label(x - side / 2, y - side / 2, side);
                     float scale = OwnerReticle.labelScale(side);
                     assertTrue(at[0] >= 0 && at[0] + OwnerReticle.LABEL_WIDTH * scale <= 132.01f);
                     assertTrue(at[1] >= 20 && at[1] + OwnerReticle.LABEL_HEIGHT * scale <= 146.01f);
                 }
             }
         }
+    }
+
+    @Test public void adminLabelDoesNotFlipBackAndForthAtTheLimit() {
+        float limit = 132 - 40 - 3 - OwnerReticle.LABEL_WIDTH * OwnerReticle.labelScale(40);
+        float[] out = new float[2];
+        int right = OwnerReticle.RIGHT;
+        int left = OwnerReticle.LEFT;
+        assertEquals(right, OwnerReticle.label(new float[] { limit - 0.5f, 60, 40 }, 132, 20, 146, 0, out));
+        assertEquals(left, OwnerReticle.label(new float[] { limit + 0.5f, 60, 40 }, 132, 20, 146, left, out));
+        assertEquals(left, OwnerReticle.label(new float[] { limit - 0.5f, 60, 40 }, 132, 20, 146, left, out));
+        assertEquals(right, OwnerReticle.label(new float[] { limit - 7, 60, 40 }, 132, 20, 146, left, out));
     }
 
     @Test public void hintEventsCarryCaptureIdentityAndOmitCropsForGeometry() throws Exception {

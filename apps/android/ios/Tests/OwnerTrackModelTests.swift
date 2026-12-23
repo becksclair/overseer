@@ -179,12 +179,13 @@ private func testReticleStaysInTheCardAndKeepsItsSize() {
   let wider = CGRect(x: 30, y: 35, width: 40, height: 51)
   check(OwnerTrackLayout.square(around: wider, in: size, shown: 66.5).width == 66.5, "keeps its size")
   let edge = CGRect(x: -30, y: -20, width: 40, height: 40)
-  check(OwnerTrackLayout.square(around: edge, in: size, shown: 0).origin == .zero, "stays in the card")
+  let square = OwnerTrackLayout.square(around: edge, in: size, shown: 0)
+  check(square.midX == -10 && square.midY == 0, "a face at the edge keeps its own square")
 }
 
 private func testLabelStaysReadable() {
   let place = { (square: CGRect) in
-    OwnerTrackLayout.labelFrame(beside: square, in: card, top: 30, bottom: 38)
+    OwnerTrackLayout.labelFrame(beside: square, in: card, top: 30, bottom: 38).frame
   }
   let clear = CGRect(x: 0, y: 30, width: card.width, height: card.height - 68)
     .insetBy(dx: -0.01, dy: -0.01)
@@ -193,13 +194,27 @@ private func testLabelStaysReadable() {
   let right = CGRect(x: card.width - 52, y: 70, width: 50, height: 50)
   check(place(right).maxX <= right.minX, "moves to the left when the right is full")
   for side in stride(from: 20.0, through: card.width, by: 14) {
-    for x in stride(from: 0.0, through: card.width - side, by: 11) {
-      for y in stride(from: 0.0, through: card.height - side, by: 11) {
+    for x in stride(from: -side / 2, through: card.width - side / 2, by: 11) {
+      for y in stride(from: -side / 2, through: card.height - side / 2, by: 11) {
         let square = CGRect(x: x, y: y, width: side, height: side)
         check(clear.contains(place(square)), "label for \(square) avoids the card edges and controls")
       }
     }
   }
+}
+
+private func testLabelDoesNotFlipBackAndForth() {
+  let spot = { (x: CGFloat, shown: OwnerTrackLayout.LabelSpot?) in
+    OwnerTrackLayout.labelFrame(
+      beside: CGRect(x: x, y: 70, width: 50, height: 50), in: card, top: 30, bottom: 38,
+      shown: shown
+    ).spot
+  }
+  let limit = card.width - 50 - 3 - OwnerTrackLayout.label.width * 8 / 23
+  check(spot(limit - 0.5, nil) == .right, "right while it fits")
+  check(spot(limit + 0.5, .right) == .left, "left once the right is full")
+  check(spot(limit - 0.5, .left) == .left, "a small wobble keeps it on the left")
+  check(spot(limit - 7, .left) == .right, "back to the right with clear room")
 }
 
 private let source = Projection.Source(width: 480, height: 640, rotationDeg: 90)
@@ -386,6 +401,7 @@ enum OwnerTrackModelTestsMain {
     testProjectionEdges()
     testReticleStaysInTheCardAndKeepsItsSize()
   testLabelStaysReadable()
+  testLabelDoesNotFlipBackAndForth()
     testGateRejectsWrongOrOldFrames()
     testTrackContinuity()
     testExpiryCountsFromCapture()
