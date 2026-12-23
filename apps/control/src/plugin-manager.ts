@@ -894,6 +894,38 @@ export class PluginManager {
         : this.options.busyReason?.(plugin);
   }
 
+  /**
+   * Refetch the saved tools of remote servers, which can change without a new plugin version.
+   * Servers without a saved list load it on first use. Returns the plugins that were busy.
+   */
+  async refreshTools(
+    options: { only?: ReadonlySet<string>; signal?: AbortSignal } = {},
+  ): Promise<string[]> {
+    this.#assertOpen();
+    const { pool } = this.options;
+    const { plugins } = await discoverPortablePluginPackages(this.#rootsForDiscovery());
+    const busy: string[] = [];
+    let changed = false;
+    await Promise.all(
+      plugins.map(async ({ name: plugin, components }) => {
+        if (options.only && !options.only.has(plugin)) return;
+        for (const { name: server, declaration } of components.mcpServers) {
+          const id = { plugin, server };
+          if (declaration.type !== "streamable-http" || !pool.getCachedTools(id)) continue;
+          try {
+            const result = await pool.refreshIdleTools(id, { signal: options.signal });
+            if (!result) return void busy.push(plugin);
+            changed ||= result.changed;
+          } catch {
+            // The server is down or signed out. Its last good list stays until the next check.
+          }
+        }
+      }),
+    );
+    if (changed && !this.#closed) await this.#emitChange();
+    return busy;
+  }
+
   /** Replacing a package drops its cached tool catalog. Refill it so nothing waits for first use. */
   async #warmTools(plugin: string): Promise<void> {
     if (!this.options.stateStore.getInstallation(plugin)?.enabled) return;

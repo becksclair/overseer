@@ -428,6 +428,25 @@ export class PortableMcpPool {
     });
   }
 
+  /**
+   * Ask a server what tools it has now. This replaces its connection, so it only runs while the
+   * plugin is idle. A failure keeps the saved list. Undefined means the plugin was busy.
+   */
+  async refreshIdleTools(
+    id: PortableMcpServerId,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<{ changed: boolean } | undefined> {
+    if (this.hasActiveWork(id.plugin) || this.#replacements.has(id.plugin)) return undefined;
+    return this.#trackWork(id.plugin, async () => {
+      const before = this.#grants.get(id)?.toolsRevision;
+      const { toolsRevision } = await this.#ensureConnected(id, {
+        forceRefreshCatalog: true,
+        signal: options.signal,
+      });
+      return { changed: toolsRevision !== before };
+    });
+  }
+
   /** Read cached event descriptors for an enabled server without opening a connection. */
   getCachedEvents(
     id: PortableMcpServerId,
