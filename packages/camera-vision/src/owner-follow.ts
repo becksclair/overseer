@@ -11,11 +11,21 @@ type AxisName = keyof HeadAngles;
 const FACE_TTL_MS = 250;
 /** A track is reported again once it is verified. Looks this close together are the same picture. */
 const SAME_PICTURE_MS = 10;
-/** Close enough. The head rests until the face leaves this zone. */
-const DEAD_ZONE = 2;
-const SETTLED = 0.5;
+/**
+ * People sway while they sit and talk. The head rests until the face leaves this zone, then brings
+ * it back near the middle and rests again. In degrees at 1x zoom, where the picture is 51 wide.
+ */
+const DEAD_ZONE = 5;
+/** Someone who stands up or walks off is no longer swaying. The head reacts to them sooner. */
+const QUICK_DEAD_ZONE = 2;
+/** A calm correction goes to the middle of the sway. This averages the face's recent places. */
+const SWAY_MS = 1500;
+const SETTLED = 1;
+const SETTLED_SPEED = 4;
 const MAX_SPEED = 60;
-const MAX_ACCELERATION = 600;
+/** A small, slow correction eases in. Someone who leaves fast gets the full response. */
+const CALM = { gain: 3, acceleration: 120 };
+const URGENT = { gain: 9, acceleration: 600 };
 /**
  * Someone who stands up fast leaves the picture. The head finishes that move, at most this far.
  * It has to stay below 20 degrees even when the motors are slower than the model.
@@ -23,6 +33,8 @@ const MAX_ACCELERATION = 600;
 const COAST_DEGREES = 17;
 const COAST_MS = 900;
 const COAST_MIN_SPEED = 10;
+/** Movement blurs a face before it reaches the edge. It counts as leaving if it gets there this soon. */
+const LEAVING_SECONDS = 0.25;
 /** The command rests this long before a difference counts as someone else moving the head. */
 const UNEXPECTED_AFTER_MS = 800;
 const UNEXPECTED_DEGREES = 5;
@@ -38,25 +50,25 @@ const AXES = {
 
 const clamp = (value: number, low: number, high: number) => Math.min(high, Math.max(low, value));
 
-/** Which way the head has to go to catch a face leaving by the near edge of the picture. */
-const edge = (start: number, end: number, axis: { low: number; high: number }) =>
-  start < axis.low ? 1 : end > axis.high ? -1 : 0;
-
 function createAxis(name: AxisName, start: number) {
-  const { delayMs, tauMs, limit } = AXES[name];
+  const { delayMs, tauMs, limit, view, low, high } = AXES[name];
   /** Where the model says the head was. It covers the time since the last true angle. */
   const path: { at: number; angle: number }[] = [];
   const commands: { at: number; angle: number }[] = [{ at: -Infinity, angle: start }];
   let modelAt: number | undefined;
   let modelled = start;
   let measured: { at: number; angle: number } | undefined;
-  let face: { at: number; angle: number; speed: number } | undefined;
+  let face: { at: number; angle: number; speed: number; middle: number } | undefined;
   let coast: { until: number; angle: number } | undefined;
   let command = start;
   let rate = 0;
   let moving = false;
   let steppedAt: number | undefined;
   let restingSince: number | undefined;
+  let zoom = 1;
+
+  /** 0 for someone who sways, 1 for someone who is going somewhere. */
+  const quickness = (speed: number) => clamp((Math.abs(speed) * zoom - 5) / 5, 0, 1);
 
   function advance(now: number) {
     modelAt ??= now - 500;
@@ -85,35 +97,40 @@ function createAxis(name: AxisName, start: number) {
       if (!measured || at > measured.at) measured = { at, angle };
     },
     /** `offset` is how far the face is from its place in the picture, in degrees. */
-    see(at: number, now: number, offset: number) {
+    see(at: number, now: number, offset: number, magnification: number) {
+      zoom = magnification;
       coast = undefined;
       advance(now);
       const angle = headAt(at, now) + offset;
       const elapsed = face ? at - face.at : Infinity;
       if (elapsed < SAME_PICTURE_MS) return;
-      if (!face || elapsed > 300) face = { at, angle, speed: 0 };
+      if (!face || elapsed > 300) face = { at, angle, speed: 0, middle: angle };
       else {
         const expected = face.angle + (face.speed * elapsed) / 1000;
         const error = angle - expected;
-        face = {
-          at,
-          angle: expected + 0.55 * error,
-          speed: clamp(face.speed + (0.16 * error * 1000) / elapsed, -60, 60),
-        };
+        const place = expected + 0.55 * error;
+        const speed = clamp(face.speed + (0.25 * error * 1000) / elapsed, -60, 60);
+        const share = Math.max(quickness(speed), elapsed / SWAY_MS);
+        const middle = face.middle + (place - face.middle) * share;
+        face = { at, angle: place, speed, middle };
       }
     },
     /**
-     * Where the head is and where it is still going. `leaving` is the way a face next to the edge
-     * of the picture was going, or 0.
+     * Where the head is and where it is still going. `from` and `to` are the sides of the face
+     * when it was last seen, in the picture.
      */
-    lost(now: number, leaving: -1 | 0 | 1) {
+    lost(now: number, from: number, to: number) {
       advance(now);
-      const catching =
-        face && leaving && face.speed * leaving > COAST_MIN_SPEED && now - face.at < FACE_TTL_MS;
-      const end = catching ? face!.angle + face!.speed * 0.45 : command;
+      let target = command;
+      if (face && Math.abs(face.speed) > COAST_MIN_SPEED && now - face.at < FACE_TTL_MS) {
+        // A positive speed goes towards the start of the picture.
+        const ahead = (face.speed * LEAVING_SECONDS * zoom) / view;
+        const leaving = face.speed > 0 ? from - ahead < low : to - ahead > high;
+        if (leaving) target = face.angle + face.speed * 0.45;
+      }
       face = undefined;
       moving = false;
-      return { head: headAt(now, now), end };
+      return { head: headAt(now, now), end: target };
     },
     finish(now: number, angle: number) {
       coast = { until: now + COAST_MS, angle };
@@ -122,17 +139,26 @@ function createAxis(name: AxisName, start: number) {
       const seconds = clamp(now - (steppedAt ?? now - 10), 0, 50) / 1000;
       steppedAt = now;
       let wanted = 0;
+      let urgency = 1;
       if (face && now - face.at < FACE_TTL_MS) {
         const lead = (now - face.at + Math.min(200, delayMs + tauMs / 2)) / 1000;
-        const error = face.angle + face.speed * lead - command;
-        if (!moving && Math.abs(error) > DEAD_ZONE) moving = true;
-        if (moving && Math.abs(error) < SETTLED && Math.abs(face.speed) < 2.5) moving = false;
-        if (moving) wanted = clamp(error * 9, -MAX_SPEED, MAX_SPEED);
+        const ahead = face.angle + face.speed * lead;
+        const distance = Math.abs(ahead - command) * zoom;
+        const speed = Math.abs(face.speed) * zoom;
+        const quick = quickness(face.speed);
+        const zone = DEAD_ZONE + quick * (QUICK_DEAD_ZONE - DEAD_ZONE);
+        if (!moving && distance > zone) moving = true;
+        urgency = Math.max(quick, clamp((distance - 6) / 6, 0, 1));
+        const error = face.middle + urgency * (ahead - face.middle) - command;
+        if (moving && Math.abs(error) * zoom < SETTLED && speed < SETTLED_SPEED) moving = false;
+        const gain = CALM.gain + urgency * (URGENT.gain - CALM.gain);
+        if (moving) wanted = clamp(error * gain, -MAX_SPEED, MAX_SPEED);
       } else if (coast) {
         if (now < coast.until) wanted = clamp((coast.angle - command) * 7, -MAX_SPEED, MAX_SPEED);
         else coast = undefined;
       }
-      const change = MAX_ACCELERATION * seconds;
+      const change =
+        (CALM.acceleration + urgency * (URGENT.acceleration - CALM.acceleration)) * seconds;
       rate = wanted ? rate + clamp(wanted - rate, -change, change) : 0;
       // A person can leave the head beyond the limits. It stays there until it has to come back.
       command = clamp(
@@ -178,14 +204,14 @@ export function createOwnerFollow(start: HeadAngles) {
       const y = (box.yMin + box.yMax) / 2;
       height ??= clamp(y, 0.35, 0.5);
       last = box;
-      pan.see(at, now, ((0.5 - x) * AXES.pan.view) / magnification);
-      tilt.see(at, now, ((height - y) * AXES.tilt.view) / magnification);
+      pan.see(at, now, ((0.5 - x) * AXES.pan.view) / magnification, magnification);
+      tilt.see(at, now, ((height - y) * AXES.tilt.view) / magnification, magnification);
     },
     /** The match is gone. At most this finishes a move the person had already started. */
     lost(now: number) {
       if (!last) return;
-      const across = pan.lost(now, edge(last.xMin, last.xMax, AXES.pan));
-      const up = tilt.lost(now, edge(last.yMin, last.yMax, AXES.tilt));
+      const across = pan.lost(now, last.xMin, last.xMax);
+      const up = tilt.lost(now, last.yMin, last.yMax);
       last = undefined;
       // One limit for the whole turn, in whichever direction.
       const turn = Math.hypot(across.end - across.head, up.end - up.head);

@@ -103,6 +103,11 @@ gives out the lease.
 
 It never searches for a lost face and never recenters by itself.
 
+The camera rests while a seated person sways within about 5° and only then brings them back to the
+middle of that sway. Someone who stands up or walks off gets a smaller zone and a faster response.
+Movement blurs a face before it reaches the edge, so a lost face counts as leaving when its speed
+would take it out of the picture within a quarter of a second.
+
 Run `bun test packages/camera-vision/src/owner-follow.test.ts apps/desktop/src/camera-follow.test.ts
 apps/desktop/src/camera-host.test.ts`. They use a simulated PIXY with the measured motor response, a
 simulated person and a stand-in for Cam Kontrol. No hardware moves.
