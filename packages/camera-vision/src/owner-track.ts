@@ -500,16 +500,25 @@ export function createOwnerTracker(ports: TrackPorts) {
       }
       return publish(frame, target.index, target.verifiedAtMs, false);
     },
-    /** `sideOn`: the face was turned too far for the comparison to mean anything. */
+    /**
+     * `sideOn`: the face was turned too far for the comparison to mean anything. Without a
+     * `similarity` every match can start the mark.
+     */
     verified(source: OwnerFrame, index: number | undefined, sideOn = false, similarity = 1) {
       if (stopped || !latest || (latest !== source && verifying?.source !== source)) return null;
-      const starts = !target || target.head?.returnedAtMs !== undefined;
-      if (starts && similarity < START_SIMILARITY) index = undefined;
       const frame = latest;
       if (verifying?.source === source) {
         // The head was followed all the way from the compared picture to this one.
         if (index !== undefined && !target?.head) index = verifying.indices[index];
         verifying = undefined;
+      }
+      const marked = target?.head
+        ? target.head.returnedAtMs === undefined
+        : target?.index === index;
+      if (index !== undefined && !marked && similarity < START_SIMILARITY) {
+        index = undefined;
+        // It may well be the owner. The next look can tell.
+        sideOn = true;
       }
       if (!fresh(source, OWNER_FRAME_TTL_MS)) {
         if (attempt?.source === source) {
