@@ -49,8 +49,8 @@ function summarizeArgs(args: Record<string, unknown>): string {
 }
 
 /**
- * Bubbles approval-gated plugin MCP calls (under `ask` or destructive calls under `allow_low_risk`)
- * from a plugin subagent up to the owning session's native ActionApproval card.
+ * Bubbles approval-gated plugin MCP calls (every write under `ask`, or destructive and outside-world
+ * calls under `allow_low_risk`) from a plugin subagent up to the owning session's native ActionApproval card.
  */
 export class PluginApprovals {
   readonly #pending = new Map<string, Pending>();

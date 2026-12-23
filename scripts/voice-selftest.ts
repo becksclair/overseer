@@ -2696,7 +2696,11 @@ export async function placeCall(
         const permRes = await fetch(`http://127.0.0.1:${controlPort}/v1/plugins/permission`, {
           method: "POST",
           headers,
-          body: JSON.stringify({ plugin: plugin.name, permissionTier: "allow_low_risk" }),
+          body: JSON.stringify({
+            plugin: plugin.name,
+            // Apparition labels its own screens as the outside world, so a lower tier asks per scene.
+            permissionTier: plugin.name === "apparition" ? "full_access" : "allow_low_risk",
+          }),
         });
         if (!permRes.ok) {
           throw new Error(

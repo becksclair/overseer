@@ -260,7 +260,8 @@ export async function startDisposableAndroidAcceptanceDaemon(
       }
       for (const [operation, fields] of [
         ["enable", { enabled: true }],
-        ["permission", { permissionTier: "allow_low_risk" }],
+        // Apparition labels its own screens as the outside world, so a lower tier asks per scene.
+        ["permission", { permissionTier: "full_access" }],
       ] as const) {
         const response = await fetch(new URL("/v1/plugins/" + operation, base), {
           method: "POST",
