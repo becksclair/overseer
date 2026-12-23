@@ -1318,6 +1318,14 @@ public class SecureCredentialPlugin extends Plugin {
         runHttp(call, "/v1/settings/capabilities" + query, "GET", null);
     }
     @PluginMethod public void getDefaultSettings(PluginCall call) { runHttp(call, "/v1/settings/defaults", "GET", null); }
+    @PluginMethod public void getWorkerProfiles(PluginCall call) {
+        runHttp(call, "/v1/settings/worker-profiles", "GET", null);
+    }
+
+    @PluginMethod public void putWorkerProfiles(PluginCall call) {
+        runHttp(call, "/v1/settings/worker-profiles", "PUT", call.getData());
+    }
+
     @PluginMethod public void getStandingInstructions(PluginCall call) {
         runHttp(call, "/v1/settings/standing-instructions", "GET", null);
     }

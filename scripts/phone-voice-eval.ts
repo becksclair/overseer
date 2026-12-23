@@ -3074,13 +3074,13 @@ export async function loadWave2EvalEnvironment(
     ["OPENAI_API_KEY", "OVERSEER_ANTHROPIC_CREDENTIALS", "OVERSEER_BRAIN_MODEL"],
     "~/.overseer/daemon.env",
   );
-  // The file may name the model, so which key goes with it is known only now.
+  // The business-call profile may need the ChatGPT sign-in whatever Kate's own Brain runs on. The
+  // file may name that Brain's model, so whether the daemon takes a Fireworks key is known only now.
   await applyFile(
     daemonEnv,
     [
-      isCodexBrainModel(env.OVERSEER_BRAIN_MODEL)
-        ? "OVERSEER_BRAIN_CREDENTIALS"
-        : "OVERSEER_FIREWORKS_KEY_FILE",
+      "OVERSEER_BRAIN_CREDENTIALS",
+      ...(isCodexBrainModel(env.OVERSEER_BRAIN_MODEL) ? [] : ["OVERSEER_FIREWORKS_KEY_FILE"]),
     ],
     "~/.overseer/daemon.env",
   );

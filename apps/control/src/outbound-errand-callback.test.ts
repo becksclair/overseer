@@ -34,6 +34,7 @@ const REPAIR_SHOP_ALT_LINE = "+34900999777";
 const SWITCHBOARD_NUMBER = "+34900111333";
 const ALT_VENUE_NUMBER = "+34900111444";
 const UNRELATED_CALLER_NUMBER = "+34900555666";
+const OFFICE_HOURS = { timezone: "UTC", openMinuteOfDay: 9 * 60, closeMinuteOfDay: 18 * 60 };
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
@@ -1242,6 +1243,199 @@ describe("Autonomous guardrails: business hours, retry cap, alternate venues + s
     expect(control.placeCalls).toEqual([REPAIR_SHOP_NUMBER, REPAIR_SHOP_NUMBER, ALT_VENUE_NUMBER]);
     await orch.handlePhoneCallEnded({ errandId: zeroRetry.errandId, connected: false });
     expect(orch.getErrand(zeroRetry.errandId)?.state).toBe("unanswered");
+  });
+
+  test("a call cancelled while its model is being checked is never dialed", async () => {
+    const control = new FakePhoneLineControl();
+    const checking = Promise.withResolvers<void>();
+    const checked = Promise.withResolvers<void>();
+    const orch = new OutboundErrandOrchestrator({
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: control,
+      schedulerIntervalMs: 0,
+      businessCallModel: async () => {
+        checking.resolve();
+        await checked.promise;
+        return { model: { instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] } };
+      },
+    });
+    cleanups.push(() => orch.close());
+    const cancel = new AbortController();
+    const placing = orch.executeOutboundErrand(
+      "owner-1",
+      { goal: "Order bike tube", venueName: "Taller Norte", phoneNumber: REPAIR_SHOP_NUMBER },
+      cancel.signal,
+    );
+    await checking.promise;
+    cancel.abort();
+    checked.resolve();
+    expect((await placing).status).toBe("aborted");
+    expect(control.placeCalls).toEqual([]);
+  });
+
+  test("a redial of the same errand reads the setting again", async () => {
+    const control = new FakePhoneLineControl();
+    let now = new Date("2026-12-21T09:05:00.000Z");
+    const [first, second] = ["first", "second"].map((model) => ({
+      instanceId: "openai-codex",
+      model,
+      options: [],
+    }));
+    let model = first!;
+    const orch = new OutboundErrandOrchestrator({
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: control,
+      businessCallModel: async () => ({ model }),
+      schedulerIntervalMs: 0,
+      now: () => now,
+    });
+    cleanups.push(() => orch.close());
+    const { errandId } = await orch.executeOutboundErrand("owner-1", {
+      goal: "Order bike tube",
+      venueName: "Taller Norte",
+      phoneNumber: REPAIR_SHOP_NUMBER,
+      policy: { maxRetryAttempts: 2 },
+    });
+    model = second!;
+    expect(orch.pendingCalls()[0]?.callModel).toEqual(first);
+    await orch.handlePhoneCallEnded({ errandId, connected: false });
+    now = new Date("2026-12-21T09:25:00.000Z");
+    await orch.processScheduledWork(now);
+    expect(control.placeCalls).toHaveLength(2);
+    expect(orch.pendingCalls()[0]?.callModel).toEqual(second);
+  });
+
+  test("a sign-in check that ends after closing time moves the call to the next opening", async () => {
+    const control = new FakePhoneLineControl();
+    let now = new Date("2026-12-23T08:00:00.000Z");
+    let checks = 0;
+    const orch = new OutboundErrandOrchestrator({
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: control,
+      schedulerIntervalMs: 0,
+      now: () => now,
+      businessCallModel: async () => {
+        if (++checks === 2) now = new Date("2026-12-23T18:00:01.000Z");
+        return { model: { instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] } };
+      },
+    });
+    cleanups.push(() => orch.close());
+    const { errandId } = await orch.executeOutboundErrand("owner-1", {
+      goal: "Order bike tube",
+      venueName: "Taller Norte",
+      phoneNumber: REPAIR_SHOP_NUMBER,
+      policy: { businessHoursWindow: OFFICE_HOURS, maxRetryAttempts: 1 },
+    });
+    now = new Date("2026-12-23T17:59:58.000Z");
+    expect((await orch.processScheduledWork(now)).retriedErrandIds).toEqual([]);
+    expect(control.placeCalls).toEqual([]);
+    expect(orch.pendingCalls()).toEqual([]);
+    expect(orch.getErrand(errandId)).toMatchObject({
+      state: "scheduled_retry",
+      nextRetryAt: "2026-12-24T09:00:00.000Z",
+      retryCount: 0,
+    });
+
+    now = new Date("2026-12-24T09:00:00.000Z");
+    expect((await orch.processScheduledWork(now)).retriedErrandIds).toEqual([errandId]);
+    expect(control.placeCalls).toEqual([REPAIR_SHOP_NUMBER]);
+  });
+
+  test.each(["outside hours", "busy line"])(
+    "an approval promises no call whose model cannot run (%s)",
+    async (when) => {
+      const control = new FakePhoneLineControl();
+      control.inProgress = when === "busy line";
+      const now = new Date(when === "busy line" ? "2026-12-23T11:00:00Z" : "2026-12-23T08:00:00Z");
+      const refused = "No call was placed. Synthetic reason.";
+      const orch = new OutboundErrandOrchestrator({
+        getPhoneLineSettings: () => makeSettings(),
+        phoneLineControl: control,
+        schedulerIntervalMs: 0,
+        now: () => now,
+        businessCallModel: async () => ({ refused }),
+      });
+      cleanups.push(() => orch.close());
+      orch.store.createErrand({
+        errandId: "quote",
+        originatingSessionId: "owner-1",
+        venueName: "Taller Norte",
+        normalizedPhone: REPAIR_SHOP_NUMBER,
+        goal: "Get a quote",
+        policy: { businessHoursWindow: OFFICE_HOURS },
+        state: "awaiting_owner_input",
+        createdAt: now.toISOString(),
+      });
+      const card = orch.store.createDecisionCard({
+        errandId: "quote",
+        sessionId: "owner-1",
+        title: "Quote",
+        question: "Shall I call back?",
+        lockScreenPrompt: "Review",
+        urgency: "normal",
+        options: [{ id: "yes", label: "Yes", kind: "yes" }],
+        allowFreeText: false,
+        createdAt: now.toISOString(),
+      });
+      const answer = await orch.answerDecisionCard({
+        cardId: card.cardId,
+        revision: card.revision,
+        singleUseNonce: card.singleUseNonce,
+        selectedOptionId: "yes",
+        clientRequestId: "answer-1",
+      });
+      expect(answer).toMatchObject({ status: "accepted", resumed: false, note: refused });
+      expect(orch.getErrand("quote")).toMatchObject({
+        state: "awaiting_owner_input",
+        nextRetryAt: null,
+        pendingQuestion: refused,
+      });
+    },
+  );
+
+  test("a scheduled call whose model cannot run is not dialed and tells the owner why", async () => {
+    const control = new FakePhoneLineControl();
+    const refused = "No call was placed. Synthetic reason.";
+    const model = { instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] };
+    let choice: { model: typeof model } | { refused: string } = { model };
+    let now = new Date("2026-12-21T09:05:00.000Z");
+    const orch = new OutboundErrandOrchestrator({
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: control,
+      businessCallModel: async () => choice,
+      schedulerIntervalMs: 0,
+      now: () => now,
+    });
+    cleanups.push(() => orch.close());
+    const first = await orch.executeOutboundErrand("owner-1", {
+      goal: "Order bike tube",
+      venueName: "Taller Norte",
+      phoneNumber: REPAIR_SHOP_NUMBER,
+      policy: { maxRetryAttempts: 2 },
+    });
+    expect(orch.pendingCalls()[0]?.callModel).toEqual(model);
+    await orch.handlePhoneCallEnded({ errandId: first.errandId, connected: false });
+    expect(orch.getErrand(first.errandId)?.state).toBe("scheduled_retry");
+
+    choice = { refused };
+    now = new Date("2026-12-21T09:25:00.000Z");
+    expect((await orch.processScheduledWork(now)).retriedErrandIds).toEqual([]);
+    expect(control.placeCalls).toEqual([REPAIR_SHOP_NUMBER]);
+    expect(orch.pendingCalls()).toEqual([]);
+    expect(orch.getErrand(first.errandId)).toMatchObject({
+      state: "awaiting_owner_input",
+      pendingQuestion: refused,
+      nextRetryAt: null,
+      retryCount: 0,
+    });
+    expect(orch.store.listInboxItems({ nowIso: now.toISOString() })).toContainEqual(
+      expect.objectContaining({ title: "Taller Norte — Not called", summary: refused }),
+    );
+    // It waits for the owner and does not dial by itself once the model is back.
+    choice = { model };
+    now = new Date("2026-12-21T10:00:00.000Z");
+    await orch.processScheduledWork(now);
+    expect(control.placeCalls).toHaveLength(1);
   });
 
   test("delayed business-hours first dial records command_timeout after dispatch without redialing across three scheduler ticks and keeps late-pickup correlation", async () => {

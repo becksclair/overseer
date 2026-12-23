@@ -1,5 +1,6 @@
 import { z } from "zod";
 export * from "./standing-instructions.ts";
+export * from "./worker-profiles.ts";
 import { draftEditPayloadSchema, draftRespondPayloadSchema } from "./draft-card.ts";
 export {
   apparitionMarker,

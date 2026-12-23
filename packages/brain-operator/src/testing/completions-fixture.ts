@@ -120,7 +120,7 @@ export function startCompletionsFixture() {
         })),
       };
       const served = body.model?.match(
-        /^accounts\/fireworks\/routers\/(deepseek-v4p1-flash-(?:1017|1214))-ultrafast$/u,
+        /^accounts\/fireworks\/(?:routers|models)\/(deepseek-v4p1-flash-(?:1017|1214))(?:-ultrafast)?$/u,
       );
       const chunk = (delta: Record<string, unknown>, reason: string | null) => ({
         id: "chatcmpl-fixture",

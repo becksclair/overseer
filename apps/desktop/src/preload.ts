@@ -216,6 +216,8 @@ if (regionOverlay) {
       standingInstructions: () => ipcRenderer.invoke("settings-standing-get"),
       changeStandingInstruction: (body: unknown) =>
         ipcRenderer.invoke("settings-standing-put", body),
+      workerProfiles: () => ipcRenderer.invoke("settings-workers-get"),
+      saveWorkerProfiles: (body: unknown) => ipcRenderer.invoke("settings-workers-put", body),
       phoneLine: () => ipcRenderer.invoke("settings-phone-line-get"),
       updatePhoneLine: (body: unknown) => ipcRenderer.invoke("settings-phone-line-put", body),
     },

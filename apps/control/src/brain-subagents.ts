@@ -1,10 +1,12 @@
 import type { BrainOperatorManager } from "@overseer/brain-operator";
 import type {
+  BrainSpeed,
   OperatorContract,
   OperatorModelSelection,
   OperatorToolBinding,
   TrustTier,
 } from "@overseer/operator-contract";
+import type { BrainChoice } from "@overseer/protocol";
 import { randomUUID } from "node:crypto";
 import { lstat, readdir, realpath } from "node:fs/promises";
 import { join, resolve as resolvePath } from "node:path";
@@ -43,6 +45,22 @@ import {
   type SessionChannel,
   type SessionChannelContext,
 } from "./session-channel.ts";
+import {
+  modelUnavailable,
+  SPAWN_PROFILE_IDS,
+  WorkerProfileSettingsStore,
+  type ModelAvailability,
+  type ResolvedProfile,
+} from "./worker-profiles.ts";
+import {
+  WORKER_REPORT_RULE,
+  WorkerResultFeed,
+  WorkerResultStore,
+  withReportTool,
+  workerResultText,
+  workerSourceSchema,
+  type WorkerResult,
+} from "./worker-results.ts";
 
 export const LIST_PLUGINS_TOOL_NAME = "list_plugins";
 export const SPAWN_AGENT_TOOL_NAME = "spawn_agent";
@@ -116,6 +134,15 @@ const spawnAgentArgsSchema = z.strictObject({
   agent_type: z.enum(["plugin", "general"]).optional(),
   plugins: z.array(z.string().trim().min(1).max(128)).max(6).optional(),
   skills: z.array(z.string().trim().min(1).max(256)).max(8).optional(),
+  profile: z
+    .enum(SPAWN_PROFILE_IDS)
+    .optional()
+    .describe("Which worker suits this job. It applies to plugin and general workers alike."),
+  source: workerSourceSchema
+    .optional()
+    .describe(
+      "The material this job is about. It binds the result to that project, and a later revision marks earlier results out of date.",
+    ),
   wait: z.boolean().optional(),
   timeout_ms: z.number().int().min(1_000).max(MAX_WAIT_TIMEOUT_MS).optional(),
 });
@@ -124,6 +151,9 @@ const sendInputArgsSchema = z.strictObject({
   target: z.string().trim().min(1).max(128),
   message: z.string().trim().min(1).max(16_000),
   interrupt: z.boolean().optional(),
+  source_revision: workerSourceSchema.shape.revision.describe(
+    "Set this when the material changed since the worker last read it.",
+  ),
   wait: z.boolean().optional(),
   timeout_ms: z.number().int().min(1_000).max(MAX_WAIT_TIMEOUT_MS).optional(),
 });
@@ -183,6 +213,16 @@ export type BrainSubagentCoordinatorOptions = {
   resolveModel: (agentType: BrainSubagentType) => OperatorModelSelection;
   onPluginsStateChanged?: () => void;
   onChanged?: (voiceSessionId: string) => void;
+  /**
+   * Whether this session may hold results its workers filed. Phone calls, public personas and
+   * anyone but the owner may not, and their workers answer in plain text as before.
+   */
+  allowResults?: (voiceSessionId: string) => boolean;
+  /** The models this daemon has credentials for. Without it no profile can run. */
+  brainChoices?: () => readonly BrainChoice[];
+  unavailable?: ModelAvailability;
+  /** The speed the owner's own chats on a model ask for now. */
+  brainSpeed?: (model: string) => BrainSpeed | undefined;
 };
 
 type CachedPluginInventoryEntry = {
@@ -304,6 +344,8 @@ type LiveSubagent = {
   currentAuthorize?: PortableMcpCallAuthorization;
   activeRun?: Promise<void>;
   activeAbort?: AbortController;
+  /** Its results go through `report_result`. */
+  files: boolean;
   turnLock: Promise<void>;
   closing: boolean;
   closingPromise?: Promise<void>;
@@ -363,7 +405,14 @@ function summarizeOAuthStatus(statuses: readonly PortableMcpOAuthStatus[]): Port
   return "none";
 }
 
-function summarizeAgent(record: BrainSubagentRecord) {
+const notRun = (reason: string) => ({
+  kind: "denied" as const,
+  reason: `${reason} Nothing was sent, and no other model was tried.`,
+});
+
+/** A filed result takes the place of the worker's whole answer, which `read_agent` still returns. */
+function summarizeAgent(record: BrainSubagentRecord, result?: WorkerResult) {
+  const replaced = !!result?.decision;
   return {
     agentId: record.agentId,
     taskName: record.taskName,
@@ -371,7 +420,12 @@ function summarizeAgent(record: BrainSubagentRecord) {
     plugins: record.plugins,
     status: record.status,
     loadedSkills: record.loadedSkills,
-    summary: record.summary,
+    ...(result && result.outcome !== "unfiled" && { result: workerResultText(result) }),
+    // A follow-up that filed nothing new answered a detail, and this is that answer.
+    ...(replaced
+      ? result.followUp?.state === "unfiled" &&
+        record.status !== "running" && { reply: record.summary }
+      : { summary: record.summary }),
     ...(record.lastError && { error: record.lastError }),
     updatedAt: record.updatedAt,
   };
@@ -403,6 +457,9 @@ export class BrainSubagentCoordinator {
   #pluginInventoryInflight?: { epoch: number; promise: Promise<CachedPluginInventory> };
   #pluginInventoryEpoch = 0;
   #closed = false;
+  readonly results: WorkerResultStore;
+  readonly profiles: WorkerProfileSettingsStore;
+  readonly #feed: WorkerResultFeed;
 
   #rememberPhoneCallOnlyPlugins(plugins: readonly DiscoveredPortablePluginPackage[]) {
     for (const pkg of plugins) {
@@ -448,6 +505,86 @@ export class BrainSubagentCoordinator {
 
   constructor(options: BrainSubagentCoordinatorOptions) {
     this.#options = options;
+    this.results = new WorkerResultStore(options.store.database);
+    this.#feed = new WorkerResultFeed(this.results);
+    this.profiles = new WorkerProfileSettingsStore(
+      options.store.database,
+      this.results,
+      options.brainChoices ?? (() => []),
+      options.brainSpeed,
+    );
+  }
+
+  /** Asked before a worker starts, so Kate hears it at once and not from a worker that failed. */
+  async #unavailable(model: OperatorModelSelection): Promise<string | undefined> {
+    const reason = await this.#options.unavailable?.(model);
+    return reason && modelUnavailable(model, reason);
+  }
+
+  #filesResults(voiceSessionId: string, context: SessionChannelContext) {
+    return !isPhoneCallSession(context) && this.#options.allowResults?.(voiceSessionId) === true;
+  }
+
+  /** The name of a plugin the worker read that is no longer installed and enabled. */
+  #revokedPlugin({ plugins }: Pick<BrainSubagentRecord, "plugins">): string | undefined {
+    return plugins.find((name) => !this.#options.stateStore.getInstallation(name)?.enabled);
+  }
+
+  /**
+   * Why a worker that files results may not be read or resumed now. Closing it stays possible.
+   * A worker started where results are not allowed never filed any, and is not affected.
+   */
+  #withheld(record: BrainSubagentRecord, context: SessionChannelContext): string | undefined {
+    if (!this.results.has(record.agentId)) return;
+    if (!this.#filesResults(record.voiceSessionId, context))
+      return `Subagent "${record.agentId}" holds private results that this session may not open.`;
+    const plugin = this.#revokedPlugin(record);
+    if (plugin)
+      return `Subagent "${record.agentId}" read plugin "${plugin}", which is no longer enabled. Its result is withdrawn.`;
+  }
+
+  /**
+   * What the session's workers have finished, as Kate may see it now. A worker whose plugin was
+   * disabled is left out. `undefined` means that the session may hold no results at all.
+   */
+  workerResults(voiceSessionId: string, threadGeneration: number): WorkerResult[] | undefined {
+    if (!this.#filesResults(voiceSessionId, {})) return;
+    return this.results
+      .list(voiceSessionId, threadGeneration)
+      .filter(
+        ({ handle, plugins }) =>
+          !this.#isLivePhoneCallOnly(handle) &&
+          !plugins.some((name) => this.#phoneCallOnlyPlugins.has(name)) &&
+          !this.#revokedPlugin({ plugins: [...plugins] }),
+      );
+  }
+
+  /** What this Brain thread has not been told. Call `accepted` once it has taken the turn. */
+  nextResults(voiceSessionId: string, threadGeneration: number) {
+    return this.#feed.next(
+      `${voiceSessionId}/${threadGeneration}`,
+      this.workerResults(voiceSessionId, threadGeneration),
+    );
+  }
+
+  /** The Brain compacted this thread, so it is told again. */
+  forgetTold(threadId: string) {
+    this.#feed.forget(threadId);
+  }
+
+  /**
+   * What a tool call returns for one worker. It also counts as telling Kate its result, unless the
+   * reply never reaches her thread: an Analysis replay asked, or the call was aborted.
+   */
+  #summary(record: BrainSubagentRecord, sessionContext: SessionChannelContext, unheard = false) {
+    const withheld = this.#withheld(record, sessionContext);
+    if (withheld) {
+      const { agentId, taskName, status } = record;
+      return { agentId, taskName, status, error: withheld };
+    }
+    const result = this.results.get(record);
+    if (result && !unheard) this.#feed.told(result);
+    return summarizeAgent(record, result);
   }
 
   #notifyChanged(voiceSessionId: string): void {
@@ -705,7 +842,8 @@ export class BrainSubagentCoordinator {
       record.voiceSessionId !== voiceSessionId ||
       (options.threadGeneration !== undefined &&
         record.threadGeneration !== options.threadGeneration) ||
-      (!isPhoneCallSession(options) && this.#syncRecordIsPhoneCallOnly(record))
+      (!isPhoneCallSession(options) && this.#syncRecordIsPhoneCallOnly(record)) ||
+      this.#withheld(record, options)
     ) {
       return undefined;
     }
@@ -730,7 +868,11 @@ export class BrainSubagentCoordinator {
   ): BrainSubagentRecord[] {
     return this.#options.store
       .listForSession(voiceSessionId, options)
-      .filter((record) => isPhoneCallSession(options) || !this.#syncRecordIsPhoneCallOnly(record));
+      .filter((record) => isPhoneCallSession(options) || !this.#syncRecordIsPhoneCallOnly(record))
+      .map((record) => {
+        const withheld = this.#withheld(record, options);
+        return withheld ? Object.assign(record, { summary: null, lastError: withheld }) : record;
+      });
   }
 
   /** Abort any currently running subagent turns for one session without closing the subagents. */
@@ -806,6 +948,7 @@ export class BrainSubagentCoordinator {
     this.#pluginCloseEpoch.set(pluginName, (this.#pluginCloseEpoch.get(pluginName) ?? 0) + 1);
     const matching = [...this.#live.values()].filter((entry) => entry.plugins.includes(pluginName));
     await Promise.all(matching.map((entry) => this.#closeLive(entry)));
+    for (const session of this.results.sessionsWithPlugin(pluginName)) this.#notifyChanged(session);
   }
 
   async closeAllPluginSubagents(): Promise<void> {
@@ -813,6 +956,7 @@ export class BrainSubagentCoordinator {
     this.#allPluginsCloseEpoch += 1;
     const matching = [...this.#live.values()].filter((entry) => entry.plugins.length > 0);
     await Promise.all(matching.map((entry) => this.#closeLive(entry)));
+    for (const session of this.results.sessionsWithPlugin()) this.#notifyChanged(session);
   }
 
   async close(): Promise<void> {
@@ -820,7 +964,8 @@ export class BrainSubagentCoordinator {
     this.#closed = true;
     this.invalidatePluginInventory();
     const all = [...this.#live.values()];
-    await Promise.all(all.map((entry) => this.#closeLive(entry)));
+    // The daemon stops, not the workers' jobs. After a restart their handles open again.
+    await Promise.all(all.map((entry) => this.#closeLive(entry, true)));
   }
 
   /** Bind the Codex-style subagent tools + `list_plugins` to one Brain dispatch turn. */
@@ -845,6 +990,9 @@ export class BrainSubagentCoordinator {
     }
     const { sessionId, threadGeneration, isCurrent, ephemeralReplay } = params;
     const sessionContext = sessionContextOf(params);
+    const profiles = this.#filesResults(sessionId, sessionContext)
+      ? `\n\nprofile picks the model for the job, for plugin workers too. Keep small reads yourself. When you hand a job over, judge what its hardest part is and name the profile for that, from what each is for and what has been seen of it. Without one, the job runs on a general default that was not chosen for it. Give one worker the whole job, reading and decision together: a plugin worker can compute over its records in code, while a general worker has only what you write. A profile that cannot run is refused, and nothing else is tried in its place.\n${this.profiles.menu()}`
+      : "";
     const allTools = [
       {
         name: LIST_PLUGINS_TOOL_NAME,
@@ -856,7 +1004,8 @@ export class BrainSubagentCoordinator {
       {
         name: SPAWN_AGENT_TOOL_NAME,
         description:
-          "Start a dedicated subagent thread (agent_type='plugin' for connector/code-mode tasks with explicit plugins[], or 'general' for isolated helper work). Pass skills[] (e.g. ['t3-orchestration'] or ['devspace/t3-orchestration']) to preload matching plugin skills on turn 0. Scope the prompt to the output the task needs (bounded summaries for interactive checks or broad listings; full/specialized formats when warranted). Defaults to wait=true so single-step requests return directly; set wait=false to fan out parallel subagents and await them with wait_agent.",
+          "Start a dedicated subagent thread (agent_type='plugin' for connector/code-mode tasks with explicit plugins[], or 'general' for isolated helper work). Pass skills[] (e.g. ['t3-orchestration'] or ['devspace/t3-orchestration']) to preload matching plugin skills on turn 0. Scope the prompt to the output the task needs (bounded summaries for interactive checks or broad listings; full/specialized formats when warranted). Defaults to wait=true so single-step requests return directly; set wait=false to fan out parallel subagents and await them with wait_agent. The worker keeps what it read and returns its result: the decision, the records that decide it and what is still open. Answered, found nothing, not settled and failed are different outcomes. Use a result it filed as your answer. Working it out again yourself costs the owner time and is less reliable than the worker that has the records. If something new contradicts it or a detail is missing, ask the same worker with send_input." +
+          profiles,
         inputSchema: spawnAgentArgsSchema,
         validateRawArguments: true as const,
       },
@@ -901,7 +1050,7 @@ export class BrainSubagentCoordinator {
       ? allTools.filter((tool) => !mutatingSubagentToolNames.has(tool.name))
       : allTools;
 
-    return {
+    const binding: OperatorToolBinding = {
       tools,
       invoke: async (name, rawArgs, call) => {
         if (this.#closed || call.signal?.aborted || !isCurrent()) {
@@ -949,7 +1098,11 @@ export class BrainSubagentCoordinator {
           return {
             kind: "untrusted",
             source: "portable-mcp",
-            data: { agents: records.map(summarizeAgent) },
+            data: {
+              agents: records.map((record) =>
+                this.#summary(record, sessionContext, ephemeralReplay || call.signal?.aborted),
+              ),
+            },
           };
         }
 
@@ -966,6 +1119,9 @@ export class BrainSubagentCoordinator {
           ) {
             return this.#phoneCallOnlyDenied(parsed.data.target);
           }
+          const withheld =
+            record?.voiceSessionId === sessionId && this.#withheld(record, sessionContext);
+          if (withheld) return { kind: "denied", reason: withheld };
           const inspected = this.inspectSubagent(sessionId, parsed.data.target, {
             threadGeneration,
             includeTranscript: parsed.data.include_transcript ?? true,
@@ -1073,6 +1229,16 @@ export class BrainSubagentCoordinator {
         return { kind: "denied", reason: `Unknown subagent tool "${name}".` };
       },
     };
+    return {
+      tools,
+      invoke: async (name, rawArgs, call) => {
+        const reply = await binding.invoke(name, rawArgs, call);
+        if (isCurrent() || name === CLOSE_AGENT_TOOL_NAME) return reply;
+        // The session changed hands while a worker ran, so this reply is not for whoever has it now.
+        if (!ephemeralReplay) this.forgetTold(`${sessionId}/${threadGeneration}`);
+        return { kind: "denied", reason: "Subagent tool binding is no longer active." };
+      },
+    };
   }
 
   async #handleSpawn(
@@ -1092,6 +1258,15 @@ export class BrainSubagentCoordinator {
         kind: "denied" as const,
         reason: `Active subagent limit (${MAX_ACTIVE_AGENTS_PER_SESSION}) reached for this session. Close an existing agent with close_agent or reuse one with send_input.`,
       };
+    }
+
+    let chosen: ResolvedProfile | undefined;
+    if (input.profile) {
+      const resolved = this.#filesResults(sessionId, sessionContext)
+        ? this.profiles.resolve(input.profile)
+        : { refused: "Worker profiles are not available in this session." };
+      if ("refused" in resolved) return notRun(resolved.refused);
+      chosen = resolved;
     }
 
     const requestedPlugins = [...new Set(input.plugins ?? [])];
@@ -1142,6 +1317,12 @@ export class BrainSubagentCoordinator {
     };
 
     try {
+      const model = chosen?.model ?? this.#options.resolveModel(agentType);
+      const unavailable = await this.#unavailable(model);
+      if (unavailable) return notRun(unavailable);
+      if (isSpawnInvalidated())
+        return { kind: "denied" as const, reason: "Subagent spawn was cancelled." };
+
       const scopedPackages: DiscoveredPortablePluginPackage[] = [];
       const resolvedPreloadSkills: string[] = [];
       if (agentType === "plugin") {
@@ -1183,7 +1364,6 @@ export class BrainSubagentCoordinator {
       }
 
       agentId = `ag_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
-      const model = this.#options.resolveModel(agentType);
       this.#options.store.create({
         agentId,
         voiceSessionId: sessionId,
@@ -1220,6 +1400,8 @@ export class BrainSubagentCoordinator {
         }
         systemPrompt = pluginRuntime.systemPrompt;
       }
+      const files = this.#filesResults(sessionId, sessionContext);
+      if (files) systemPrompt += "\n\n" + WORKER_REPORT_RULE;
 
       operator = await this.#options.brain.createSubagent(agentId, model, systemPrompt, {
         transcripts: this.#options.store.transcripts,
@@ -1251,6 +1433,7 @@ export class BrainSubagentCoordinator {
         operator,
         pluginRuntime,
         currentAuthorize: authorizePluginCall,
+        files,
         turnLock: Promise.resolve(),
         closing: false,
         commandSeq: 0,
@@ -1276,7 +1459,11 @@ export class BrainSubagentCoordinator {
         model: `${model.instanceId}/${model.model}`,
       });
 
-      const runPromise = this.#startTurn(live, input.message);
+      const runPromise = this.#startTurn(live, input.message, {
+        source: input.source,
+        profile: chosen?.profile,
+        requestedTier: chosen?.requestedTier,
+      });
       if (input.wait === false) {
         const record = this.#options.store.get(agentId);
         if (!record)
@@ -1284,7 +1471,7 @@ export class BrainSubagentCoordinator {
         return {
           kind: "untrusted" as const,
           source: "portable-mcp",
-          data: summarizeAgent(record),
+          data: this.#summary(record, sessionContext, parentSignal?.aborted),
         };
       }
 
@@ -1296,7 +1483,7 @@ export class BrainSubagentCoordinator {
       return {
         kind: "untrusted" as const,
         source: "portable-mcp",
-        data: summarizeAgent(record),
+        data: this.#summary(record, sessionContext, parentSignal?.aborted),
       };
     } catch (error) {
       await pluginRuntime?.close().catch(() => undefined);
@@ -1332,6 +1519,10 @@ export class BrainSubagentCoordinator {
     parentSignal: AbortSignal | undefined,
     sessionContext: SessionChannelContext,
   ) {
+    const known = this.#options.store.get(input.target);
+    const withheld = known?.voiceSessionId === sessionId && this.#withheld(known, sessionContext);
+    if (withheld) return { kind: "denied" as const, reason: withheld };
+
     let live = this.#live.get(input.target);
     if (!live) {
       const resumed = await this.#rehydrate(
@@ -1362,6 +1553,12 @@ export class BrainSubagentCoordinator {
         reason: `Plugin "${plugin}" is only available in phone-call sessions.`,
       };
     }
+
+    const last = this.results.tiers(live.agentId).at(-1);
+    const refused =
+      (last?.profile && this.profiles.refuses(live.operator.target.model)) ||
+      (await this.#unavailable(live.operator.target.model));
+    if (refused) return notRun(refused);
 
     // Serialize interrupt/start transitions per live subagent so concurrent send_input calls cannot race.
     const previousLock = live.turnLock;
@@ -1420,7 +1617,13 @@ export class BrainSubagentCoordinator {
         messagePreview: sanitizeText(input.message.slice(0, 240)),
       });
 
-      runPromise = this.#startTurn(live, input.message);
+      const project = this.results.project(live.agentId);
+      runPromise = this.#startTurn(live, input.message, {
+        ...(project &&
+          input.source_revision && { source: { project, revision: input.source_revision } }),
+        profile: last?.profile ?? undefined,
+        requestedTier: last?.requestedTier ?? undefined,
+      });
     } finally {
       release.resolve();
     }
@@ -1432,7 +1635,7 @@ export class BrainSubagentCoordinator {
       return {
         kind: "untrusted" as const,
         source: "portable-mcp",
-        data: summarizeAgent(record),
+        data: this.#summary(record, sessionContext, parentSignal?.aborted),
       };
     }
 
@@ -1444,7 +1647,7 @@ export class BrainSubagentCoordinator {
     return {
       kind: "untrusted" as const,
       source: "portable-mcp",
-      data: summarizeAgent(record),
+      data: this.#summary(record, sessionContext, parentSignal?.aborted),
     };
   }
 
@@ -1607,6 +1810,8 @@ export class BrainSubagentCoordinator {
         }
         systemPrompt = pluginRuntime.systemPrompt;
       }
+      const files = this.#filesResults(sessionId, sessionContext);
+      if (files) systemPrompt += "\n\n" + WORKER_REPORT_RULE;
 
       // Pi restores the subagent's whole transcript from brain_subagent_entries.
       operator = await this.#options.brain.createSubagent(agentId, record.model, systemPrompt, {
@@ -1633,6 +1838,7 @@ export class BrainSubagentCoordinator {
         operator,
         pluginRuntime,
         currentAuthorize: authorizePluginCall,
+        files,
         turnLock: Promise.resolve(),
         closing: false,
         commandSeq: 0,
@@ -1685,6 +1891,8 @@ export class BrainSubagentCoordinator {
       if (!isPhoneCallSession(sessionContext) && (await this.#recordIsPhoneCallOnly(record))) {
         return this.#phoneCallOnlyDenied(id);
       }
+      const withheld = this.#withheld(record, sessionContext);
+      if (withheld) return { kind: "denied" as const, reason: withheld };
       validIds.push(id);
     }
 
@@ -1728,7 +1936,7 @@ export class BrainSubagentCoordinator {
     const agents = validIds
       .map((id) => this.#options.store.get(id))
       .filter((rec): rec is BrainSubagentRecord => rec !== undefined)
-      .map(summarizeAgent);
+      .map((record) => this.#summary(record, sessionContext, parentSignal?.aborted));
     return {
       kind: "untrusted" as const,
       source: "portable-mcp",
@@ -1736,9 +1944,38 @@ export class BrainSubagentCoordinator {
     };
   }
 
-  #startTurn(live: LiveSubagent, message: string): Promise<void> {
+  /** Ends the turn's row. A result the worker filed stands, even when the turn then broke off. */
+  #settleRun(agentId: string, run: number) {
+    const record = this.#options.store.get(agentId);
+    if (!record) return;
+    const { status, lastError } = record;
+    const state = status === "completed" ? "unfiled" : status === "failed" ? "failed" : "cancelled";
+    const settled = this.results.settle(run, state, lastError ?? undefined);
+    if (!settled && status === "failed")
+      this.#options.store.updateStatus(agentId, "completed", { lastError: null });
+  }
+
+  #startTurn(
+    live: LiveSubagent,
+    request: string,
+    details: Parameters<WorkerResultStore["begin"]>[1] = {},
+  ): Promise<void> {
+    const { source } = details;
     const abort = new AbortController();
     live.activeAbort = abort;
+    const message =
+      live.files && source
+        ? `Project: ${source.project}\nRevision: ${source.revision ?? "not stated"}\n\n${request}`
+        : request;
+    const runId = live.files ? this.results.begin(live, details) : undefined;
+    const tools =
+      runId === undefined
+        ? live.pluginRuntime?.binding
+        : withReportTool(live.pluginRuntime?.binding, (report) =>
+            live.activeAbort === abort && !live.closing
+              ? this.results.file(runId, report)
+              : "This turn is over.",
+          );
     this.#options.store.updateStatus(live.agentId, "running", { lastError: null });
     this.#notifyChanged(live.voiceSessionId);
 
@@ -1758,9 +1995,9 @@ export class BrainSubagentCoordinator {
             commandId,
             ingestionPolicy: "exclude",
           },
-          live.pluginRuntime
+          tools
             ? {
-                tools: live.pluginRuntime.binding,
+                tools,
                 ...(initialSkillOverride && { skillOverride: initialSkillOverride }),
               }
             : undefined,
@@ -1848,6 +2085,7 @@ export class BrainSubagentCoordinator {
       } finally {
         live.pluginRuntime?.resetTurnSkillOverride();
         await iterator?.return?.(undefined).catch(() => undefined);
+        if (runId !== undefined) this.#settleRun(live.agentId, runId);
         if (live.activeRun === run) live.activeRun = undefined;
         if (live.activeAbort === abort) live.activeAbort = undefined;
         this.#notifyChanged(live.voiceSessionId);
@@ -1890,9 +2128,10 @@ export class BrainSubagentCoordinator {
     }
   }
 
-  async #closeLive(live: LiveSubagent): Promise<void> {
+  async #closeLive(live: LiveSubagent, resumable = false): Promise<void> {
     if (live.closingPromise) return live.closingPromise;
     live.closing = true;
+    const stopped = resumable && live.activeRun;
     live.closingPromise = (async () => {
       try {
         await live.operator
@@ -1905,7 +2144,16 @@ export class BrainSubagentCoordinator {
         await live.activeRun?.catch(() => undefined);
         await live.pluginRuntime?.close().catch(() => undefined);
         await this.#options.brain.discard(live.operator).catch(() => undefined);
-        if (this.#options.store.get(live.agentId)) {
+        // However the turn broke off, only the daemon stopped it, so its worker can go on.
+        const status = this.#options.store.get(live.agentId)?.status;
+        if (stopped && (status === "failed" || status === "cancelled")) {
+          const lastError = "Daemon stopped while subagent was running.";
+          this.#options.store.updateStatus(live.agentId, "interrupted", { lastError });
+          this.#options.store.appendEvent(live.agentId, live.voiceSessionId, "interrupted", {
+            reason: "daemon_stop",
+          });
+        }
+        if (!resumable && status) {
           this.#options.store.updateStatus(live.agentId, "closed");
           this.#options.store.appendEvent(live.agentId, live.voiceSessionId, "closed", {});
           this.#notifyChanged(live.voiceSessionId);

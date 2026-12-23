@@ -397,8 +397,8 @@ export function migrateSkyPhoneErrands(database: Database): void {
 }
 
 /**
- * Removes session-owned phone errand, inbox, decision card, and attempt rows on confirmed history
- * deletion. Deleting a transient phone call session deletes its attempt and clears
+ * Removes session-owned phone errand, dial, inbox, decision card, and attempt rows on confirmed
+ * history deletion. Deleting a transient phone call session deletes its attempt and clears
  * `active_phone_session_id` without destroying the owner's durable errand row.
  */
 export function purgePhoneErrandsForSession(database: Database, sessionId: string): void {
@@ -410,6 +410,18 @@ export function purgePhoneErrandsForSession(database: Database, sessionId: strin
       "UPDATE phone_errands SET active_phone_session_id = NULL WHERE active_phone_session_id = ?",
     )
     .run(sessionId);
+  // `BusinessCallModels` creates this table with the first call it places.
+  if (
+    database
+      .query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'business_call_dials'")
+      .get()
+  )
+    database
+      .query(
+        `DELETE FROM business_call_dials WHERE errand_id IN
+           (SELECT errand_id FROM phone_errands WHERE originating_session_id = ?)`,
+      )
+      .run(sessionId);
   database.query("DELETE FROM phone_errands WHERE originating_session_id = ?").run(sessionId);
 }
 

@@ -13,6 +13,8 @@ import { brainChoice } from "../../apps/control/src/operator-drivers";
 import { createControlService } from "../../apps/control/src/service";
 import type { DaemonToolScope } from "../../apps/control/src/daemon-tool-approvals";
 import { createCodingWorkerLane } from "../../apps/control/src/worker-lane";
+import type { BrainSubagentCoordinator } from "../../apps/control/src/brain-subagents";
+import { WorkerProfileSettingsStore } from "../../apps/control/src/worker-profiles";
 import { WhatsAppAudioReader } from "../../apps/control/src/whatsapp-audio";
 import voiceNote from "./voice-note.ogg" with { type: "file" };
 
@@ -227,6 +229,14 @@ const brains = [
 ].map(brainChoice);
 const brain = brains[0]!;
 ledger.prepareBrainEfforts();
+const workerModels = [...brains];
+const profiles = new WorkerProfileSettingsStore(
+  ledger.database,
+  { spentUsd: () => 1.84 },
+  () => workerModels,
+);
+// The daemon loses its Claude key while the settings page is open.
+process.on("SIGUSR2", () => void workerModels.pop());
 const service = createControlService({
   generateVoicePreview: async () => {
     const tone = Int16Array.from({ length: 48_000 }, (_, i) => 800 * Math.sin(i / 10));
@@ -254,6 +264,9 @@ const service = createControlService({
     };
   },
   brainChoices: () => brains,
+  brainSubagents: process.argv.includes("--workers")
+    ? ({ profiles } as BrainSubagentCoordinator)
+    : undefined,
   codingWorkers,
   apparition: apparition
     ? {

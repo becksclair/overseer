@@ -5,9 +5,10 @@ import {
   projectPhoneProgress,
   remainingFacts,
 } from "./phone-errand-plan.ts";
+import type { BusinessCallChoice } from "./worker-profiles.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { DEFAULT_PUBLIC_SURNAMES } from "@overseer/personas";
-import type { OperatorToolBinding } from "@overseer/operator-contract";
+import type { OperatorModelSelection, OperatorToolBinding } from "@overseer/operator-contract";
 import {
   DEFAULT_OWNER_PHONE_NUMBER,
   PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS,
@@ -122,7 +123,7 @@ export const EXTERNAL_EVERYDAY_CLIENT_FIRST_NAME = "Rebecca" as const;
 export const EXTERNAL_EVERYDAY_CLIENT_FULL_NAME = "Rebecca Clair" as const;
 export const EXTERNAL_OFFICIAL_CLIENT_FULL_NAME = "Rebecca Clari" as const;
 
-const DEFAULT_PENDING_CALL_TTL_MS = 3 * 60_000;
+export const DEFAULT_PENDING_CALL_TTL_MS = 3 * 60_000;
 const COMMAND_TIMEOUT_PENDING_TTL_MS = 30_000;
 const DEFAULT_RESEARCH_SOURCE_TIMEOUT_MS = 8_000;
 const DEFAULT_RESEARCH_TOTAL_TIMEOUT_MS = 25_000;
@@ -270,6 +271,8 @@ export type PendingOutboundCallContext = Readonly<{
   parentErrandId?: string;
   policy?: PhoneErrandPolicy;
   checkStatusFirst?: boolean;
+  /** The model this call was placed with, read from Settings before dialing. */
+  callModel?: OperatorModelSelection;
 }>;
 
 export type ActiveOutboundErrandSession = PendingOutboundCallContext & {
@@ -368,6 +371,16 @@ export type OutboundErrandOrchestratorOptions = {
   sessionPlans?: import("./session-plan-store.ts").SessionPlanStore;
   judgeCallback?: import("@overseer/provider-openai").ErrandJudge;
   judgeErrand?: import("@overseer/provider-openai").ErrandJudge;
+  /** The model for a call placed now, or why it may not be placed. The owner callback never asks. */
+  businessCallModel?: () => Promise<BusinessCallChoice>;
+  /** Saves the model a call is about to be dialed with. If it throws, nothing is dialed. */
+  onBusinessCallDial?: (call: {
+    errandId: string;
+    phoneNumber: string;
+    callModel: OperatorModelSelection;
+  }) => void;
+  /** That dial failed, was cancelled or its call has ended, so nothing may connect on it. */
+  onBusinessCallDialOver?: (errandId: string) => void;
   getPhoneLineSettings: () => PhoneLineSettingsRecord;
   phoneLineControl?: Pick<
     PhoneLineControlBridge,
@@ -2206,7 +2219,7 @@ export class OutboundErrandOrchestrator {
     }
     for (const [errandId, pending] of Array.from(this.#pendingByErrandId.entries())) {
       if (pending.originatingSessionId === sessionId) {
-        this.#pendingByErrandId.delete(errandId);
+        this.#dropDial(errandId);
       }
     }
     const waiters = this.#replyWaitersBySessionId.get(sessionId);
@@ -2903,6 +2916,8 @@ export class OutboundErrandOrchestrator {
       updatedErrand.policy?.businessHoursWindow &&
       !isWithinBusinessHours(nowDate, updatedErrand.policy.businessHoursWindow)
     ) {
+      const withheld = await this.#withholdFollowup(updatedErrand);
+      if (withheld) return withheld;
       const nextRetryAt = nextBusinessHoursOpenIso(
         nowDate,
         updatedErrand.policy.businessHoursWindow,
@@ -2929,6 +2944,7 @@ export class OutboundErrandOrchestrator {
     const dialStatus = await this.#dialFollowupForErrand(updatedErrand, {
       effectKey: `retry_dial:${errandId}:owner-resume:${decisionKey}`,
       effectType: "retry_dial",
+      dialReason: "owner_resume",
       checkStatusFirst: mustCheckStatusFirst,
       incrementRetryCount: false,
     });
@@ -2940,8 +2956,27 @@ export class OutboundErrandOrchestrator {
       };
     }
 
-    if (dialStatus !== "busy")
-      return { resumed: false, action: "ignored", note: "Check call status before retrying." };
+    if (dialStatus === "closed") {
+      const nextRetryAt = this.#store.getErrand(errandId)?.nextRetryAt ?? undefined;
+      return {
+        resumed: true,
+        action: "scheduled_retry",
+        nextRetryAt,
+        note: `Owner decision saved; venue is outside business hours so follow-up is scheduled for ${nextRetryAt}.`,
+      };
+    }
+
+    if (dialStatus !== "busy") {
+      const now = this.#store.getErrand(errandId);
+      const waiting = now?.state === "awaiting_owner_input" ? now.pendingQuestion : null;
+      return {
+        resumed: false,
+        action: "ignored",
+        note: waiting ?? "Check call status before retrying.",
+      };
+    }
+    const withheld = await this.#withholdFollowup(updatedErrand);
+    if (withheld) return withheld;
     // Phone line currently busy or disconnected -> schedule retry so next idle/scheduler tick picks it up cleanly.
     const nextRetryAt = new Date(nowDate.getTime() + 15_000).toISOString();
     this.#store.updateErrand(errandId, {
@@ -2963,6 +2998,22 @@ export class OutboundErrandOrchestrator {
     };
   }
 
+  /** Before a later call is promised to the owner: says why not when its model cannot run. */
+  async #withholdFollowup({ errandId, state, updatedAt }: PhoneErrandRecord) {
+    const chosen = await this.#options.businessCallModel?.();
+    const current = this.#store.getErrand(errandId);
+    if (current?.state !== state || current.updatedAt !== updatedAt)
+      return { resumed: false, action: "ignored" as const, note: "The errand changed meanwhile." };
+    if (!chosen || !("refused" in chosen)) return;
+    this.#store.updateErrand(errandId, {
+      state: "awaiting_owner_input",
+      nextRetryAt: null,
+      pendingQuestion: chosen.refused,
+      updatedAt: this.#now().toISOString(),
+    });
+    return { resumed: false, action: "ignored" as const, note: chosen.refused };
+  }
+
   /**
    * Registers a pending outbound call context before dialing so `runtime.ts` automatically binds
    * the exact `OutboundCallBrief`, public persona (`marta-public`/`kate-public`), and voice when
@@ -2982,11 +3033,19 @@ export class OutboundErrandOrchestrator {
       createdAt: nowDate.toISOString(),
       expiresAtMs: nowDate.getTime() + ttlMs,
     };
+    const { errandId, phoneNumber, callModel } = record;
+    if (callModel) this.#options.onBusinessCallDial?.({ errandId, phoneNumber, callModel });
     this.#pendingByErrandId.set(record.errandId, record);
     if (record.kind === "errand") {
       this.#ensureErrandPersisted(record, "dialing");
     }
     return record;
+  }
+
+  /** Forgets a dial that will not connect. One that only expired may still ring, so it stays saved. */
+  #dropDial(errandId: string) {
+    this.#pendingByErrandId.delete(errandId);
+    this.#options.onBusinessCallDialOver?.(errandId);
   }
 
   /**
@@ -3831,6 +3890,12 @@ export class OutboundErrandOrchestrator {
       renderedPrompt,
     };
 
+    // Asked before a later call is promised too. That call reads the setting again when it is due.
+    // It can wait on the provider, so the last checks below come after it.
+    const chosen = await this.#options.businessCallModel?.();
+    if (chosen && "refused" in chosen)
+      return { status: "unavailable", errandId, reason: chosen.refused, brief };
+
     // Final TOCTOU check immediately before committing irreversible PSTN dialing.
     if (!isStillAllowed()) {
       return { status: "aborted", errandId };
@@ -3914,10 +3979,10 @@ export class OutboundErrandOrchestrator {
       };
     }
 
-    this.#dialInFlight = true;
     this.registerPendingOutboundCall({
       errandId,
       kind: "errand",
+      ...(chosen && { callModel: chosen.model }),
       originatingSessionId,
       originatingGeneration,
       phoneNumber: brief.phoneNumber,
@@ -3929,6 +3994,7 @@ export class OutboundErrandOrchestrator {
       ...(rawInput.policy ? { policy: rawInput.policy } : {}),
     });
 
+    this.#dialInFlight = true;
     try {
       const targetDeviceRole =
         rawInput.targetDeviceRole ?? phoneLineSettings.defaultOutboundDeviceRole;
@@ -3938,7 +4004,7 @@ export class OutboundErrandOrchestrator {
         ...(options?.rehearsal && { singleAttempt: true }),
       });
       if (!ack.ok) {
-        this.#pendingByErrandId.delete(errandId);
+        this.#dropDial(errandId);
         this.#store.updateErrand(errandId, {
           state: "failed",
           outcomeClassification: "failed",
@@ -3983,7 +4049,7 @@ export class OutboundErrandOrchestrator {
           });
         }
       } else {
-        this.#pendingByErrandId.delete(errandId);
+        this.#dropDial(errandId);
         this.#store.updateErrand(errandId, {
           state: "failed",
           outcomeClassification: "failed",
@@ -4314,6 +4380,8 @@ export class OutboundErrandOrchestrator {
         };
       }
     }
+
+    if (active) this.#options.onBusinessCallDialOver?.(active.errandId);
 
     // Crash-reconciliation recovery: if the daemon restarted mid-wrap-up (after recording the
     // attempt with wrapup_completed = 0 and before completing all side effects), reconstruct the
@@ -5364,6 +5432,7 @@ export class OutboundErrandOrchestrator {
         const dialStatus = await this.#dialFollowupForErrand(errand, {
           effectKey: `retry_dial:${errand.errandId}:missed-callback-${errand.retryCount + 1}`,
           effectType: "retry_dial",
+          dialReason: "missed_callback",
           checkStatusFirst: true,
           incrementRetryCount: true,
           extraInstruction:
@@ -5373,6 +5442,10 @@ export class OutboundErrandOrchestrator {
         });
         if (dialStatus === "dialed") {
           retriedErrandIds.push(errand.errandId);
+          continue;
+        }
+        if (dialStatus === "closed") {
+          rescheduledErrandIds.push(errand.errandId);
           continue;
         }
         if (dialStatus === "superseded" || dialStatus === "uncertain") continue;
@@ -5478,6 +5551,8 @@ export class OutboundErrandOrchestrator {
             rescheduledErrandIds.push(errand.errandId);
             continue;
           }
+          // The dial was withheld and already says why, so it is not reported as unanswered.
+          if (this.#store.getErrand(errand.errandId)?.state === "awaiting_owner_input") continue;
         }
         const exhausted = this.#store.updateErrand(errand.errandId, {
           state: "unanswered",
@@ -5510,6 +5585,7 @@ export class OutboundErrandOrchestrator {
       const dialStatus = await this.#dialFollowupForErrand(errand, {
         effectKey,
         effectType,
+        dialReason,
         checkStatusFirst:
           dialReason === "missed_callback" ||
           errand.commitmentLocked ||
@@ -5518,7 +5594,7 @@ export class OutboundErrandOrchestrator {
       });
       if (dialStatus === "dialed") {
         retriedErrandIds.push(errand.errandId);
-      } else if (dialStatus === "busy") {
+      } else if (dialStatus === "busy" || dialStatus === "closed") {
         rescheduledErrandIds.push(errand.errandId);
       }
     }
@@ -5952,11 +6028,13 @@ export class OutboundErrandOrchestrator {
     options: {
       effectKey: string;
       effectType: "retry_dial" | "alternate_venue_dial";
+      /** Kept with the errand when the call has to wait for opening time after all. */
+      dialReason: NonNullable<PhoneErrandBriefSnapshot["pendingDialReason"]>;
       checkStatusFirst: boolean;
       incrementRetryCount: boolean;
       extraInstruction?: string;
     },
-  ): Promise<"dialed" | "busy" | "failed" | "uncertain" | "superseded"> {
+  ): Promise<"dialed" | "busy" | "closed" | "failed" | "uncertain" | "superseded"> {
     const control = this.#options.phoneLineControl;
     if (!control || this.#closed) return "failed";
     if (!control.snapshot().connected) return "busy";
@@ -6077,6 +6155,7 @@ export class OutboundErrandOrchestrator {
         ),
       };
 
+      const chosen = await this.#options.businessCallModel?.();
       const current = this.#store.getErrand(errand.errandId);
       if (
         this.#closed ||
@@ -6111,6 +6190,47 @@ export class OutboundErrandOrchestrator {
         });
         return "superseded";
       }
+      if (chosen && "refused" in chosen) {
+        this.#store.failEffect(options.effectKey);
+        this.#store.updateErrand(errand.errandId, {
+          state: "awaiting_owner_input",
+          nextRetryAt: null,
+          pendingQuestion: chosen.refused,
+          updatedAt: nowIso,
+        });
+        await this.#upsertInboxItemIdempotent(errand, `call-model:${options.effectKey}`, {
+          kind: "errand_update",
+          priority: "high",
+          title: truncateChars(`${errand.venueName} — Not called`, 160),
+          summary: truncateChars(chosen.refused, 1_100),
+          lockScreenSummary: "Phone errand was not called",
+          agreements: [],
+          openItems: [truncateChars(errand.goal, 280)],
+        });
+        return "superseded";
+      }
+      // Asking the provider can take until after closing time.
+      const dialAt = this.#now();
+      const hours = errand.policy?.businessHoursWindow;
+      if (hours && !isWithinBusinessHours(dialAt, hours)) {
+        this.#store.failEffect(options.effectKey);
+        this.#store.updateErrand(errand.errandId, {
+          state: "scheduled_retry",
+          nextRetryAt: nextBusinessHoursOpenIso(dialAt, hours),
+          pendingQuestion: null,
+          completedAt: null,
+          outcomeClassification: null,
+          brief: errand.brief
+            ? {
+                ...errand.brief,
+                pendingDialReason: options.dialReason,
+                ...(options.checkStatusFirst && { checkStatusFirst: true }),
+              }
+            : null,
+          updatedAt: nowIso,
+        });
+        return "closed";
+      }
       this.#store.updateErrand(errand.errandId, {
         state: "dialing",
         outcomeClassification: null,
@@ -6132,6 +6252,7 @@ export class OutboundErrandOrchestrator {
         dialEffectKey: options.effectKey,
         errandId: errand.errandId,
         kind: "errand",
+        ...(chosen && { callModel: chosen.model }),
         originatingSessionId: errand.originatingSessionId,
         originatingGeneration: brief.originatingGeneration,
         phoneNumber: errand.normalizedPhone,
@@ -6149,7 +6270,7 @@ export class OutboundErrandOrchestrator {
         targetDeviceRole: settings.defaultOutboundDeviceRole,
       });
       if (!ack.ok) {
-        this.#pendingByErrandId.delete(errand.errandId);
+        this.#dropDial(errand.errandId);
         this.#store.failEffect(options.effectKey);
         if (this.#store.getErrand(errand.errandId)?.state === "dialing")
           this.#store.updateErrand(errand.errandId, {
@@ -6178,8 +6299,9 @@ export class OutboundErrandOrchestrator {
         this.#options.onError?.(error);
         return "uncertain";
       }
-      this.#pendingByErrandId.delete(errand.errandId);
-      if (this.#store.getErrand(errand.errandId)?.state === "scheduled_retry")
+      this.#dropDial(errand.errandId);
+      const reached = this.#store.getErrand(errand.errandId)?.state;
+      if (reached === "scheduled_retry" || reached === "dialing")
         this.#store.updateErrand(errand.errandId, {
           state: "failed",
           nextRetryAt: null,
@@ -6276,6 +6398,7 @@ export class OutboundErrandOrchestrator {
     const dialStatus = await this.#dialFollowupForErrand(updatedErrand, {
       effectKey: `alternate_venue_dial:${updatedErrand.errandId}:${altPhone}`,
       effectType: "alternate_venue_dial",
+      dialReason: "alternate_venue",
       checkStatusFirst: false,
       incrementRetryCount: false,
     });
@@ -6304,9 +6427,11 @@ export class OutboundErrandOrchestrator {
       return { dialed: false, scheduledRetryAt, errand: scheduled };
     }
 
+    const now = this.#store.getErrand(updatedErrand.errandId) ?? updatedErrand;
     return {
       dialed: false,
-      errand: this.#store.getErrand(updatedErrand.errandId) ?? updatedErrand,
+      ...(dialStatus === "closed" && { scheduledRetryAt: now.nextRetryAt ?? undefined }),
+      errand: now,
     };
   }
 

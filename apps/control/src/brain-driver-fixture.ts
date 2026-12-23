@@ -1,3 +1,5 @@
+import type { Ledger } from "./ledger.ts";
+
 export function command(sessionId: string, connectionEpoch: number, commandId: string) {
   return {
     protocolVersion: 1,
@@ -10,6 +12,22 @@ export function command(sessionId: string, connectionEpoch: number, commandId: s
     ingestionPolicy: "eligible",
     createdAt: "2026-12-11T08:00:00.000Z",
   } as const;
+}
+
+/** Deletes one conversation's history, confirmed as the desktop app does. */
+export function deleteSession(ledger: Ledger, sessionId: string, connectionEpoch: number) {
+  const { confirmationToken } = ledger.createDeletionPreview("desktop", {
+    scope: { kind: "session", sessionId },
+  });
+  const { operation } = ledger.prepareDeletion(
+    {
+      ...command(sessionId, connectionEpoch, "delete"),
+      type: "HistoryDeleteSession",
+      payload: { targetSessionId: sessionId, confirmationToken },
+    },
+    "desktop",
+  );
+  ledger.finalizeDeletion(operation.deletionOperationId);
 }
 
 export function task(

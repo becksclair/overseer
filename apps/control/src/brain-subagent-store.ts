@@ -268,7 +268,7 @@ function parseSubagentThreadId(threadId: string): string {
 export class BrainSubagentStore {
   #schemaChecked = false;
 
-  constructor(private readonly database: Database) {}
+  constructor(readonly database: Database) {}
 
   /**
    * Upgrades a schema 59 table on first use. The store is built before the ledger migrates, and a

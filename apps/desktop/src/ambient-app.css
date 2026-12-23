@@ -715,6 +715,7 @@ select {
 :root[data-panel="plugins"] .plugins-panel,
 :root[data-panel="onepassword"] .onepassword-panel,
 :root[data-panel="standing"] .standing-panel,
+:root[data-panel="workers"] .worker-panel,
 :root[data-panel="usage"] .usage-panel {
   transform: translateX(0);
   visibility: visible;

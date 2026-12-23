@@ -1,0 +1,152 @@
+# Worker results and worker models
+
+A background worker reads the bulky material and returns a short result. Kate keeps the result, uses
+it as her answer and goes back to the worker for a detail it left out. Settings decide which model
+does which kind of work.
+
+## What Kate receives
+
+A worker files its result with `report_result`. Every path delivers the same line:
+
+```text
+[ag_7c1f4e0a52d1] Ochre East hire balance. Answered: Open hire is €301.20 before the bank charge and
+€308.20 with it, so it fits the €350 ceiling. Decided by: R212 and R189 net hire less the early
+rebate, plus VAT. R135, R185 and R111 completed payments of €450. R220 the €7 charge. The duplicate,
+the declined payment and the bond do not count. No open points reported. From ochre-east at
+export-2026-12-23. Worker profile: investigator.
+```
+
+The synthetic file behind it has 120 records and 18,351 bytes. The line has 448 bytes.
+
+| Outcome     | Set by | Meaning                                                                                                                                                                            |
+| ----------- | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `answered`  | worker | The evidence supports a decision. The deciding records are required.                                                                                                               |
+| `empty`     | worker | It looked in the right place and nothing is there.                                                                                                                                 |
+| `unknown`   | worker | The evidence does not settle it. What is missing is required.                                                                                                                      |
+| `failed`    | code   | The worker broke off. This says nothing about the answer.                                                                                                                          |
+| `cancelled` | code   | It was stopped before it had an answer.                                                                                                                                            |
+| `unfiled`   | code   | It finished without filing. A tool that waited gets its plain text. In the background Kate is told that it finished and reads the text through the handle, because it can be long. |
+
+A result filed before a turn breaks off stands. A report that is too long, or that names another
+project, is refused with the reason, so the worker can correct it. Nothing is cut silently.
+
+## Who holds what
+
+| Part                             | Job                                                                      |
+| -------------------------------- | ------------------------------------------------------------------------ |
+| `WorkerResultStore`              | The facts: one row for each worker turn, keyed by the worker's `agentId` |
+| `AmbientSlots`, source `results` | Delivery to a live call, and working out what changed for a Brain turn   |
+| `contextPointers`                | Unchanged: an index of what exists, without content                      |
+
+There is one copy of each result, so a correction or a withdrawal has one place to happen. Copying
+results into the pointers would add a second copy, and that index deliberately carries no content.
+
+The Brain gets a result from the tool call that waited for it. If the worker ran in the background,
+the next Brain turn carries it in `background`, which is untrusted and stays out of memory capture.
+It is read when the turn is admitted, after the sign-in check, so a result withdrawn during that wait
+stays out. It counts as told only after the Brain accepts the turn, and that survives a restart.
+
+- **Correction.** Only the change is sent. The old result is named by handle and number and its text
+  is not repeated.
+- **Newer revision.** `source` binds a job to an exact project and revision. A later job on that
+  project with another revision marks earlier results out of date. A correction that names no
+  revision still belongs to the one its worker read. Similar names never match.
+- **Compaction.** Both the call and the Brain thread are told again.
+- **Revoked access.** Disabling a plugin withdraws the results of workers that used it, and their
+  handles stop opening.
+- **Reopening.** `send_input` resumes the worker with its own history, also after a restart. Access
+  is checked again. An answer to a detail leaves the filed decision unchanged. In the background each
+  one is announced with its number.
+
+Phone calls, public personas, excluded sessions and anyone but the owner receive none of this. Their
+workers answer in plain text, as they did before.
+
+## Which model does what
+
+Settings → Worker models, shared by Mac, iPad and Android through
+`GET` and `PUT /v1/settings/worker-profiles`.
+
+| Profile              | Default                               | Billing                          |
+| -------------------- | ------------------------------------- | -------------------------------- |
+| Everyday work        | DeepSeek V4.1 Flash, Low              | By use                           |
+| Investigations       | GPT-6.1 Terra, Medium, Fast requested | ChatGPT plan                     |
+| Complex optimization | Claude Sonnet 5.6, Medium             | By use, on the Anthropic API key |
+| Business calls       | GPT-6.1 Terra, Low, Fast requested    | ChatGPT plan                     |
+
+Kate reads each description with its model, effort and billing, and chooses with
+`spawn_agent({ profile })`. No code looks at the wording of a request. Without a profile, the usual
+worker model runs. The descriptions carry the evidence: in the earlier experiment Terra gave the same
+wrong optimum twice and was confident both times. Kate is told to pick the optimizer from the start,
+because a worker cannot be relied on to hand such a job over.
+
+- A worker whose model has no credential, or an expired sign-in, is refused before it starts. No other
+  model is tried.
+- An optional monthly limit covers workers started from a profile on models billed by use. It is
+  checked before each turn, so a running worker can finish over it. Deleting a conversation does not
+  lower what was spent. The default is no limit.
+- The requested tier and the tier the provider reports are stored separately. Codex can report
+  `default` for a priority request that did run faster.
+- A plugin skill that names its own model or effort still overrides the profile for that turn.
+
+## Business calls
+
+A call that Kate places to a business runs on the Business calls profile. Her own Brain keeps its
+model. The voice on the line is unchanged too: the profile decides which Brain model works for it.
+
+- **Read once.** The model, effort and speed are read just before dialing and kept for that call. A
+  phone that reconnects, a daemon restart or a change in Settings does not move it. After a restart
+  while it rings, any outbound call that connects within three minutes takes the model that was
+  dialed. It connects without its brief, as before. A redial is a new call and reads Settings again.
+- **Refused, not replaced.** If the model has no credential, its sign-in has expired or it does not
+  offer the saved effort, nothing is dialed and Kate gets the reason. A call for later is refused the
+  same way, before it is promised, also when the owner has just approved it. It is checked again when
+  it is due, and so is the closing time, because a sign-in check can outlast it. A refused retry waits
+  for the owner with the reason on the errand and in the phone inbox. An exhausted plan limit is only known
+  once a request is sent, so it can still fail during a call. No other model is tried then either.
+- **No extra context.** The profile names a model and nothing else. The call has the brief it had
+  before, and what it may agree to has not changed.
+- **No monthly limit.** The limit covers workers. It never stops a call.
+
+These stay on Kate's own model, as before: inbound calls, including a business calling back, the
+callback that brings the owner a question, a call Kate did not place, and a call already in progress
+when a version with this change starts.
+
+`business_call_models` in the ledger has one row for each such call: the errand, the provider, model,
+effort and tier that were requested, and the models, efforts and tiers the provider named. A
+simulated call copies the same record to `businessCalls` in its `report.json`. It has no transcript
+and no key. `usage_events` has the tokens of each request, and `phone_errands` with
+`phone_inbox_items` has the outcome and what stayed open.
+
+Codex can name another effort than the one requested, because it reports the thread's default while
+the chosen effort travels with each turn.
+
+## What is proven
+
+Tests with synthetic workers and a loopback provider cover delivery by all three paths, every
+outcome, correction, staleness, compaction, revoked access, reopening after a restart, the settings,
+the limit and both tiers. Business calls run through the real runtime and Brain against loopback
+providers: the model, effort and tier on the request, a change during a call, reconnecting, a
+restart, a refusal before dialing, and Kate's own Brain staying on another model.
+
+The settings page was opened in the Android app on an emulator and in the Mac app in a virtual
+machine, in light and dark, with a save, a refused save and a change made on another device. On an
+iPad simulator it passed in light and dark, with touch, scrolling, saved and refused changes. A
+JavaScript stand-in took the place of the native bridge there.
+
+## What is not
+
+- **The model evidence is small.** Five synthetic typed requests ran once each with the present
+  wording. Every worker filed a result and Kate used it. The answers matched the known solutions. She
+  named a profile for four of the five jobs, and gave one optimization to Investigations, which
+  reported that the records held two mandates and solved both. With the earlier wording she named a
+  profile once in six jobs. In that job she had the right result, worked it out again herself and ran
+  out of output before answering. One run each does not show how often either happens.
+- **No live call has used a result**, so nobody has listened to how she speaks about one.
+- **No real call to a business has run on the Business calls profile.**
+- **The iPad app's own request path is unproven.** It compiles, and the page was only used with the
+  stand-in. With the app dark and iPadOS light, the native list of a dropdown stays light on every
+  settings page.
+- **General workers have no tools for reading.** Kate still has to paste local material into the
+  request, so the saving applies to plugin workers and to follow-ups. Giving general workers read
+  access widens what they can reach and is a separate decision.
+- Staleness is known only within one session, and only when a job names its project and revision.

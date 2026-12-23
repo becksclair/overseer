@@ -453,6 +453,27 @@ describe("brain operator", () => {
       ]);
     });
 
+    test("late background is read once the credential check is over", async () => {
+      const { operator, fixture } = await setup();
+      let late: string | undefined = "Withdrawn during the check";
+      const hold = holdCredentialRead(BRAIN_PROVIDER, 1);
+      cleanup.push(hold.restore);
+      const sent = fixture.nextRequest();
+      const dispatched = operator.dispatch(
+        { kind: "prompt", commandId: "late", text: "Can I pay it?", background },
+        { background: () => late },
+      );
+      await hold.reached;
+      late = "Still allowed";
+      hold.release();
+      expect((await dispatched).kind).toBe("accepted");
+      await sent;
+      expect(fixture.requests.at(-1)!.userBlocks).toEqual([
+        "Can I pay it?",
+        `${background}\n\nStill allowed`,
+      ]);
+    });
+
     test("recognises only a complete background fence that an earlier runtime appended", () => {
       expect(legacyBackground(legacyDelegation())).toBe(true);
       expect(
@@ -12866,6 +12887,56 @@ describe("a run's own effort", () => {
       await untilTerminal(events);
       expect(fixture.requests.map((r) => r.serviceTier)).toEqual([undefined, tier]);
     }
+  });
+
+  test("a worker asks for its own tier, and the tier the provider reports is kept apart", async () => {
+    const usage: BrainUsageEvent[] = [];
+    const { fixture, manager } = await setup({
+      onUsage: (event) => void usage.push(event),
+      // The owner's speed for chats must not reach a worker.
+      speed: () => "ultrafast",
+    });
+    fixture.reportTier("default");
+    const fast = [...MODEL.options, { id: "serviceTier", value: "priority" }];
+    await runOnce(await manager.createSubagent("fast", { ...MODEL, options: fast }, "Work"), "a");
+    await runOnce(await manager.createSubagent("usual", MODEL, "Work"), "b");
+
+    expect(fixture.requests.map((r) => r.serviceTier)).toEqual(["priority", undefined]);
+    expect(
+      usage.map(({ serviceTier, reportedServiceTier }) => [serviceTier, reportedServiceTier]),
+    ).toEqual([
+      ["priority", "default"],
+      [undefined, "default"],
+    ]);
+  });
+
+  test("a thread with its own speed keeps it, and reports what the provider named", async () => {
+    const usage: BrainUsageEvent[] = [];
+    let saved: BrainSpeed = "ultrafast";
+    const { fixture, manager } = await setup({
+      onUsage: (event) => void usage.push(event),
+      speed: () => saved,
+    });
+    fixture.reportTier("default", "medium", "served-model");
+    for (const [index, own] of (["priority", "standard"] as const).entries()) {
+      const options = [
+        { id: "reasoningEffort", value: "low" },
+        { id: "serviceTier", value: own },
+      ];
+      const operator = await manager.create(`call-${index}`, 1, { ...MODEL, options });
+      await runOnce(operator, `a-${index}`);
+      saved = "priority";
+      await runOnce(operator, `b-${index}`);
+    }
+    expect(fixture.requests.map((r) => [r.serviceTier, r.reasoningEffort])).toEqual([
+      ["priority", "low"],
+      ["priority", "low"],
+      [undefined, "low"],
+      [undefined, "low"],
+    ]);
+    expect(
+      usage.map((event) => [event.reportedModel, event.reportedServiceTier, event.reportedEffort]),
+    ).toEqual(Array.from({ length: 4 }, () => ["served-model", "default", "medium"]));
   });
 
   test("a steer and a tool call continue at their run's effort; a queued prompt runs at its own", async () => {

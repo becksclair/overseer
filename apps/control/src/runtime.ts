@@ -40,6 +40,7 @@ import { openingReads, readAhead, type EarlyReads } from "./desktop-ahead.ts";
 import { bindDesktop } from "./desktop-binding.ts";
 import type { DesktopFiles } from "./desktop-files.ts";
 import { createDesktopPhrases } from "./desktop-phrases.ts";
+import type { BusinessCallModels } from "./business-calls.ts";
 import type { CameraSessions } from "./camera-sessions.ts";
 import { summarizeFramePose, type SpatialTraceRing } from "./analysis-spatial-trace.ts";
 import { LiveForkRegistry } from "./live-fork-registry.ts";
@@ -230,6 +231,7 @@ import { SnapshotStore } from "./snapshot-store.ts";
 import { T3ThreadWatcher, type T3ThreadWatcherOptions } from "./t3-thread-watcher.ts";
 import { WatchRulesBroker, type AmbiguousEventTriager } from "./watch-rules.ts";
 import { WatchRuleStore } from "./watch-rule-store.ts";
+import { workerResultState } from "./worker-results.ts";
 import { PlaceBookmarkStore } from "./place-bookmarks.ts";
 import type { createVisionLane } from "./vision-lane.ts";
 import { OperatorSlot } from "./operator-slot.ts";
@@ -911,6 +913,8 @@ export type OperatorRuntimeOptions = Omit<
    * every later prompt of that task reuses the stored choice.
    */
   taskEffort?: TaskEffortOptions;
+  /** The model each call that Kate places to a business is held to. */
+  businessCalls?: BusinessCallModels;
   fetchLocalWeather?: typeof fetchLocalWeather;
 };
 
@@ -3559,12 +3563,15 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const creation = (async () => {
       const settings = ledger.sessionSettings(sessionId).desired;
       const trustTier = sessionTrustTier(sessionId);
+      const callModel = options.businessCalls?.model(sessionId);
       const operator = await options.operators.create(
         sessionId,
         generation.threadGeneration,
-        operatorModel(settings, ledger.brainEffort(sessionId)),
+        callModel ?? operatorModel(settings, ledger.brainEffort(sessionId)),
         settings.operator.runtime_mode,
-        trustTier !== "owner" ? { trustTier } : undefined,
+        trustTier !== "owner" || callModel
+          ? { ...(trustTier !== "owner" && { trustTier }), ...(callModel && { exact: true }) }
+          : undefined,
       );
       const discard = () =>
         options.operators.discard(operator).catch((error) => options.onError?.(error));
@@ -3711,7 +3718,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
 
   /** The effort the task's stored choice gives a prompt to `operator`, if any. */
   const taskEffort = (task: TaskDispatch, operator: OperatorContract) =>
-    driverOf(operator.target) === "brain"
+    driverOf(operator.target) === "brain" && !options.businessCalls?.model(task.sessionId)
       ? (storedEffort(effortChoices.lookup(task.commandId), operator.target.model) ??
         brainEffortOverride(operator.target.model, ledger.brainEffort(task.sessionId)))
       : undefined;
@@ -3731,7 +3738,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     isCurrent: () => boolean,
   ): Promise<boolean> => {
     const config = options.taskEffort;
-    if (!config || driverOf(operator.target) !== "brain" || ledger.brainEffort(claimed.sessionId))
+    if (
+      !config ||
+      driverOf(operator.target) !== "brain" ||
+      ledger.brainEffort(claimed.sessionId) ||
+      options.businessCalls?.model(claimed.sessionId)
+    )
       return true;
     const candidates = applicableCandidates(config.selection, operator.target.model);
     if (!candidates) return true;
@@ -4211,10 +4223,23 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   `${claimed.sessionId}/${foregroundTools.scope.threadGeneration}`,
                 )
               : undefined;
-          const action =
+          const cued =
             pluginDeltaCue && baseAction.kind === "prompt"
               ? { ...baseAction, text: `${baseAction.text}\n\n${pluginDeltaCue}` }
               : baseAction;
+          // Outside `background`, whose presence also decides how the task is prepared above.
+          const generation = ledger.operatorGeneration(claimed.sessionId)?.threadGeneration;
+          let workerResults: ReturnType<NonNullable<typeof options.brainSubagents>["nextResults"]>;
+          const readResults =
+            driverOf(operator.target) === "brain" && foregroundTools && !lookup && generation
+              ? () => {
+                  workerResults = options.brainSubagents?.nextResults(
+                    claimed.sessionId,
+                    generation,
+                  );
+                  return workerResults?.text;
+                }
+              : undefined;
           try {
             const effectiveTrigger: DaemonToolTrigger | undefined = foregroundTools
               ? attachments!.length
@@ -4288,8 +4313,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               )
                 claimed.voiceTools = binding;
               result =
-                usageCall || tools || effort || currentTrustTier === "external_phone"
-                  ? await operator.dispatch(action, {
+                usageCall || tools || effort || readResults || currentTrustTier === "external_phone"
+                  ? await operator.dispatch(cued, {
+                      ...(readResults && { background: readResults }),
                       ...(usageCall && { usageCall }),
                       ...(currentTrustTier === "owner" &&
                         foregroundTools &&
@@ -4300,7 +4326,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                         ? { trustTier: "external_phone" as const }
                         : {}),
                     })
-                  : await operator.dispatch(action);
+                  : await operator.dispatch(cued);
+              if (result.kind === "accepted") workerResults?.accepted();
             }
           } catch (error) {
             note("dispatch.failed", { task: claimed.commandId, error });
@@ -4898,6 +4925,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   let phraseSettled: Promise<unknown> | undefined;
   /** The Brain model a chat's first task will run on. */
   const unboundBrainModel = (sessionId: string) =>
+    options.businessCalls?.model(sessionId) ??
     options.operators.brainSelection?.(operatorModel(ledger.sessionSettings(sessionId).desired));
   const desktopAccess = options.desktop
     ? new DesktopAccess({
@@ -7279,6 +7307,33 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                         }
                       : {}),
                   });
+                  // A call that Kate places runs on the model it was placed with. A simulated call
+                  // brings only a brief, so its model is read here. A call whose thread was already
+                  // created stays on that thread's model.
+                  const { businessCalls } = options;
+                  const toBusiness =
+                    !claimedErrand &&
+                    effectiveInitDirection === "outbound" &&
+                    sessionTrustTier(sessionId) !== "owner";
+                  // A restart while it rang lost the claim, but not the model it was dialed with.
+                  const dialed = toBusiness
+                    ? businessCalls?.dialed(callerNumber ?? existingMeta?.callerNumber ?? undefined)
+                    : undefined;
+                  if (
+                    businessCalls &&
+                    (claimedErrand?.kind === "errand" || dialed || (toBusiness && outboundBrief)) &&
+                    !businessCalls.model(sessionId) &&
+                    !ledger.operatorBinding(sessionId)
+                  ) {
+                    const model = claimedErrand?.callModel ?? dialed?.model;
+                    const chosen = model ? { model } : await businessCalls.resolve();
+                    if ("refused" in chosen) throw new Error(chosen.refused);
+                    businessCalls.start(
+                      sessionId,
+                      chosen.model,
+                      claimedErrand?.errandId ?? dialed?.errandId,
+                    );
+                  }
                   if (
                     sessionTrustTier(sessionId) !== "owner" &&
                     !phoneCallMeta.get(sessionId)?.personaIdOverride &&
@@ -8448,6 +8503,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       sessionPlans: sharedSessionPlans,
       judgeCallback: options.judgeCallback,
       judgeErrand: options.judgeErrand,
+      ...(options.businessCalls && {
+        businessCallModel: () => options.businessCalls!.resolve(),
+        onBusinessCallDial: ({ errandId, phoneNumber, callModel }) =>
+          options.businessCalls!.dialing(errandId, phoneNumber, callModel),
+        onBusinessCallDialOver: (errandId) => options.businessCalls!.dialOver(errandId),
+      }),
       store: ledger.phoneErrands,
       getPhoneLineSettings: () => ledger.phoneLineSettings(),
       phoneLineControl: options.phoneLineControl ?? service.phoneLineControl,
@@ -9941,7 +10002,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       },
     });
     slots.hold();
-    return {
+    const ambient = {
       sessionId,
       personaId: persona.id,
       timeZone: device?.timeZone,
@@ -9950,6 +10011,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       clockAtMs: Date.now(),
       askedAtMs: Date.now(),
     };
+    noteWorkerResults(ambient);
+    return ambient;
   }
 
   /** What she knew about Bex's day when they hung up, so the next call can tell what changed. */
@@ -10067,6 +10130,20 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       ambient.slots.recheck(briefingSources);
       readAmbient(ambient);
     }
+  }
+
+  /** Results of background workers. Only what changed since the last look reaches her. */
+  function noteWorkerResults({ sessionId, locale, slots }: CallAmbient) {
+    const workers = options.brainSubagents;
+    const generation = ledger.operatorGeneration(sessionId)?.threadGeneration;
+    if (!workers || !generation) return;
+    const results = workers.workerResults(sessionId, generation);
+    slots.update(
+      workerResultState(results, {
+        locale,
+        ...(results && { isCurrent: () => canPeekContext(sessionId) }),
+      }),
+    );
   }
 
   /** A phone or iPad shares its calendar for the call it is on. */
@@ -12247,6 +12324,15 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     activeOpenAiProviderSessionId(sessionId: string): string | undefined {
       const voice = openAiConnections.get(sessionId);
       return voice?.state === "ready" ? voice.providerSessionId : undefined;
+    },
+    /** Whether this session may hold what its background workers found. */
+    canHoldWorkerResults: canPeekContext,
+    /** A worker finished, was corrected or lost access to what it read. */
+    workerResultsChanged(sessionId: string) {
+      // A call that is still starting holds it and says it once she can be told.
+      const calls = [openAiConnections.get(sessionId), creatingOpenAiCalls.get(sessionId)];
+      for (const ambient of new Set(calls.map((call) => call?.ambient)))
+        if (ambient) noteWorkerResults(ambient);
     },
     handleOpenAiSidebandReconnected,
     broadcastCallCostUpdated: service.broadcastCallCostUpdated,

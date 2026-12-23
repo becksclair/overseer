@@ -37,6 +37,8 @@ import projectPackage from "../../../package.json";
 import { Ledger } from "./ledger.ts";
 import { resolveUsageVoiceSessionId } from "./usage-store.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
+import { BusinessCallModels } from "./business-calls.ts";
+import type { ModelAvailability } from "./worker-profiles.ts";
 import { DeferredToolRegistry } from "./brain-tool-search.ts";
 import { NodeReplWorkerPool } from "./node-repl-worker.ts";
 import { WorkGraphProjector, type WorkGraphCodingThreadStatus } from "./work-graph.ts";
@@ -488,7 +490,11 @@ async function startDaemon(
       failed: event.failed,
       createdAt: event.timestamp,
     });
+    const worker = event.surface === "subagent" && event.threadId.slice("subagent:".length);
+    if (worker && event.reportedServiceTier)
+      brainSubagents.results.noteTier(worker, event.reportedServiceTier);
     if (voiceSessionId) {
+      businessCalls.note(voiceSessionId, event);
       voice?.broadcastCallCostUpdated(voiceSessionId, event.usageCall?.logicalCallId);
     }
   };
@@ -773,7 +779,17 @@ async function startDaemon(
       return resolveSessionTrustTier?.(sessionId);
     },
     (sessionId) => resolveExternalPhoneContext?.(sessionId),
-    (threadId) => brainPointerIndex(ledger, threadId, (id) => allowPointerIndex?.(id) === true),
+    (threadId) => {
+      const index = brainPointerIndex(ledger, threadId, (id) => allowPointerIndex?.(id) === true);
+      return {
+        ...index,
+        // Compaction drops worker results together with the pointers, so both are told again.
+        reset() {
+          index.reset();
+          brainSubagents.forgetTold(threadId);
+        },
+      };
+    },
     savedOperatorOptions,
   );
   // Any subagent left running from a prior crashed/restarted daemon is marked interrupted;
@@ -839,6 +855,10 @@ async function startDaemon(
         options: [{ id: "reasoningEffort", value: "high" }],
       }
     : { instanceId: BRAIN_PROVIDER, model: brain.model, options: [] };
+  const unavailable: ModelAvailability = ({ instanceId, model }) =>
+    brain.manager
+      .unavailable(instanceId, model, AbortSignal.timeout(10_000))
+      .catch(() => "unreachable" as const);
   const brainSubagents = new BrainSubagentCoordinator({
     brain: brain.manager,
     store: ledger.subagents,
@@ -852,8 +872,20 @@ async function startDaemon(
     stateDirectory: pluginStateDir,
     resolveModel: (agentType) =>
       agentType === "plugin" ? defaultPluginModel : defaultGeneralSubagentModel,
-    onChanged: (voiceSessionId) => workGraph.markDirty(voiceSessionId),
+    onChanged: (voiceSessionId) => {
+      workGraph.markDirty(voiceSessionId);
+      voice?.workerResultsChanged(voiceSessionId);
+    },
+    brainChoices: () => operators.brainChoices(),
+    unavailable,
+    ...(brain.speed && { brainSpeed: brain.speed }),
+    allowResults: (voiceSessionId) => voice?.canHoldWorkerResults(voiceSessionId) === true,
   });
+  const businessCalls = new BusinessCallModels(
+    ledger.database,
+    brainSubagents.profiles,
+    unavailable,
+  );
   const hostname = listener.hostname!;
   const port = listener.port!;
   let cachedEnrollmentOrigin: string | undefined;
@@ -953,7 +985,8 @@ async function startDaemon(
       ledger.operatorGenerationDriver(voiceSessionId, threadGeneration),
     (id, generation) => {
       const current = ledger.operatorBinding(id);
-      return current?.threadGeneration === generation ? current.providerId : undefined;
+      if (current?.threadGeneration === generation) return current.providerId;
+      return businessCalls.model(id)?.instanceId;
     },
     savedOperatorOptions,
   );
@@ -999,6 +1032,8 @@ async function startDaemon(
         | "sessionAuthState"
         | "phoneTrustGate"
         | "outboundErrands"
+        | "canHoldWorkerResults"
+        | "workerResultsChanged"
       >
     | undefined;
   const recordingsDirectory = process.env.OVERSEER_RECORD_CALLS_DIR;
@@ -1457,6 +1492,7 @@ async function startDaemon(
     gmailLabelRead,
     codingWorkers,
     brainSubagents,
+    businessCalls,
     nodeRepl,
     deferredTools,
     workGraph,

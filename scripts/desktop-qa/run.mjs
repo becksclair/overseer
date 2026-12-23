@@ -26,6 +26,7 @@ const glass = process.argv.includes("--glass");
 const camera = process.argv.includes("--camera");
 const simulate = process.argv.includes("--camera-sim");
 const analysis = process.argv.includes("--analysis");
+const workers = process.argv.includes("--workers");
 const waylandBubble = process.argv.includes("--wayland-bubble");
 process.env.PLAYWRIGHT_BROWSERS_PATH = join(build, "media");
 const require = createRequire(import.meta.url);
@@ -45,6 +46,7 @@ const fixture = spawn(
     ...(glass ? ["--glass"] : []),
     ...(phoneInbox ? ["--phone-inbox"] : []),
     ...(whatsapp ? ["--whatsapp"] : []),
+    ...(workers ? ["--workers"] : []),
   ],
   {
     cwd: home,
@@ -295,6 +297,94 @@ async function proveWindowSelection() {
     "test-results/look.json",
     JSON.stringify({ marker, confirmed: sent.length, cancel: true, refresh: true }),
   );
+}
+
+async function openSection(page, id) {
+  const railItem = page.locator(`#settings-rail [data-section="${id}"]`);
+  if (await railItem.isVisible()) await railItem.click();
+  else {
+    const name = (await railItem.textContent()).trim();
+    await page.locator(".settings-picker-trigger").click();
+    await page.getByRole("menuitem", { name, exact: true }).click();
+  }
+  await page.locator(`html[data-settings-page="${id}"]`).waitFor();
+}
+
+// The real page, preload, main process and settings store. Only the list of models is synthetic.
+async function proveWorkerModels(page, port) {
+  await mkdir("test-results", { recursive: true });
+  const endpoint = `http://127.0.0.1:${port}/v1/settings/worker-profiles`;
+  const headers = { authorization: `Bearer ${token}`, "content-type": "application/json" };
+  const stored = async () => (await fetch(endpoint, { headers })).json();
+  const panel = page.locator(".worker-panel");
+  const save = panel.getByRole("button", { name: "Save", exact: true });
+  const profile = (id) => panel.locator(`fieldset[data-profile="${id}"]`);
+  const shot = async (name) => {
+    for (const theme of ["light", "dark"]) {
+      await useTheme(page, theme);
+      assert(await panel.evaluate((node) => node.scrollWidth <= node.clientWidth + 1));
+      await delay(300);
+      await page.screenshot({ path: `test-results/${name}-${theme}.png` });
+    }
+  };
+  const open = async () => {
+    await page.getByRole("button", { name: "Open voice settings" }).click();
+    await openSection(page, "workers");
+    await profile("business-calls").waitFor();
+  };
+
+  await open();
+  assert.match(await profile("business-calls").innerText(), /A change applies to the next call/);
+  await shot("workers");
+  await profile("business-calls").scrollIntoViewIfNeeded();
+  await shot("workers-business-calls");
+
+  await profile("everyday").getByLabel("Effort").selectOption("high");
+  await save.click();
+  await panel.getByText("Saved. New workers use these models.").waitFor();
+  const saved = await stored();
+  assert.deepEqual([saved.revision, saved.profiles[0].effort], [1, "high"]);
+  await save.scrollIntoViewIfNeeded();
+  await shot("workers-saved");
+
+  // Another device saves while this page is open.
+  const { revision, profiles } = saved;
+  const other = await fetch(endpoint, {
+    method: "PUT",
+    headers,
+    body: JSON.stringify({ revision, profiles, monthlyLimitUsd: 25 }),
+  });
+  assert.equal(other.status, 200);
+  await profile("everyday").getByLabel("Effort").selectOption("low");
+  await save.click();
+  await panel.getByRole("alert").getByText("The settings changed since you opened them").waitFor();
+  assert.equal(await panel.getByLabel(/Monthly limit/).inputValue(), "25");
+  assert.equal(await profile("everyday").getByLabel("Effort").inputValue(), "high");
+  await panel.getByRole("alert").scrollIntoViewIfNeeded();
+  await shot("workers-changed-elsewhere");
+
+  // The daemon loses access to a model that this page still offers.
+  fixture.kill("SIGUSR2");
+  const deadline = Date.now() + 5000;
+  while ((await stored()).choices.length !== 3) {
+    assert(Date.now() < deadline, "The fixture kept its Claude model");
+    await delay(50);
+  }
+  const claude = await profile("everyday")
+    .locator("option", { hasText: /Claude/ })
+    .getAttribute("value");
+  await profile("everyday").getByLabel("Model").selectOption(claude);
+  await save.click();
+  await panel.getByRole("alert").getByText("Couldn’t save. Nothing changed.").waitFor();
+  assert.match(
+    await profile("everyday").locator("option:checked").first().innerText(),
+    /not available/,
+  );
+  const after = await stored();
+  assert.deepEqual([after.revision, after.profiles[0]], [2, profiles[0]]);
+  await panel.getByRole("alert").scrollIntoViewIfNeeded();
+  await shot("workers-refused");
+  await writeFile("test-results/workers.json", JSON.stringify({ marker, saved, after }));
 }
 
 async function useTheme(page, theme) {
@@ -559,16 +649,7 @@ try {
     const closeSettings = page.locator(
       "#settings-rail [data-close-panel]:visible, #settings-switcher [data-close-panel]:visible",
     );
-    const chooseSection = async (id) => {
-      const railItem = page.locator(`#settings-rail [data-section="${id}"]`);
-      if (await railItem.isVisible()) await railItem.click();
-      else {
-        const name = (await railItem.textContent()).trim();
-        await page.locator(".settings-picker-trigger").click();
-        await page.getByRole("menuitem", { name, exact: true }).click();
-      }
-      await page.locator(`html[data-settings-page="${id}"]`).waitFor();
-    };
+    const chooseSection = (id) => openSection(page, id);
     for (const colorScheme of ["light", "dark"]) {
       await page.emulateMedia({ colorScheme });
       await voice.hover();
@@ -891,6 +972,15 @@ try {
         halo: await orb.isVisible(),
       }),
     );
+  }
+  if (workers) {
+    await proveWorkerModels(page, port);
+    await page
+      .locator(
+        "#settings-rail [data-close-panel]:visible, #settings-switcher [data-close-panel]:visible",
+      )
+      .click();
+    await delay(300);
   }
   await browse.click();
   const card = page.locator(`[role="option"][data-session-id="${marker}"]`);

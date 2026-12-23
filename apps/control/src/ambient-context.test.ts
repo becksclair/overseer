@@ -332,6 +332,17 @@ describe("private call context slots", () => {
     expect(take()).not.toContain("Lunch");
   });
 
+  test("a worker result never vouches for a calendar event", () => {
+    const { slots, flush, take } = call();
+    slots.update(google("14:00"));
+    flush();
+    take();
+    slots.update(agenda("results", [event("lunch", "14:00 – ends later · Lunch")]));
+    slots.update(agenda("calendar", []));
+    flush();
+    expect(take()).toContain("Nothing is left");
+  });
+
   test("a move is told in full when the other calendar already had the new time", () => {
     const { slots, flush, take } = call();
     slots.update(agenda("calendar", [event("lunch", "14:00: Lunch")]));

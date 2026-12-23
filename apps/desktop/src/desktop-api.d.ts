@@ -236,6 +236,10 @@ interface Window {
       changeStandingInstruction(
         body: import("@overseer/protocol").StandingInstructionChange,
       ): Promise<SettingsResponse>;
+      workerProfiles(): Promise<SettingsResponse>;
+      saveWorkerProfiles(
+        body: import("@overseer/protocol").WorkerProfileSettings,
+      ): Promise<SettingsResponse>;
       phoneLine(): Promise<SettingsResponse>;
       updatePhoneLine(body: unknown): Promise<SettingsResponse>;
     };

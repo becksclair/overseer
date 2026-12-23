@@ -957,6 +957,8 @@ export class PluginManager {
             onBeforeDelete: async (pluginName) => {
               await this.options.connectorEvents?.revokeForPlugin(pluginName);
               this.options.connectorEvents?.clearCachedEventsForPlugin(pluginName);
+              if (this.options.stateStore.getInstallation(pluginName))
+                this.options.stateStore.setEnabled(pluginName, false);
               await this.#invalidatePluginRuntime(pluginName);
             },
           });
@@ -998,9 +1000,10 @@ export class PluginManager {
         this.#cancelPendingOAuthForPlugin(pkg.name);
         await this.#withConnectorRevocation(pkg.name, async () => {
           await this.options.connectorEvents?.revokeForPlugin(pkg.name);
-          await this.#invalidatePluginRuntime(pkg.name);
+          // Saved first, so whoever is told that the plugin stopped already finds it disabled.
           this.options.grants.disablePlugin(pkg.name);
           this.options.stateStore.setEnabled(pkg.name, false);
+          await this.#invalidatePluginRuntime(pkg.name);
         });
       }
       return this.#emitChange();

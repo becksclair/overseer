@@ -3158,7 +3158,8 @@ test("the key the daemon gets follows the Brain model daemon.env names", async (
     // With no model named the daemon runs its default, which is a GPT model.
     expect(await chosen("")).toEqual(["/codex.json", undefined]);
     expect(await chosen("OVERSEER_BRAIN_MODEL=accounts/fireworks/routers/x")).toEqual([
-      undefined,
+      // The business-call profile signs in with ChatGPT whatever Kate's own Brain runs on.
+      "/codex.json",
       "/fw.key",
     ]);
   } finally {

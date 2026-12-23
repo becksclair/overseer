@@ -49,6 +49,7 @@ export function startCodexSseFixture() {
   let failure: { status: number; body: string } | undefined;
   let held: string | undefined;
   let signed = false;
+  let reported: Item | undefined;
   let answerWith: ((lastUserText: string) => string | undefined) | undefined;
   const toolCalls = new Map<string, { name: string; args: string }[]>();
   const started: Array<() => void> = [];
@@ -149,6 +150,8 @@ export function startCodexSseFixture() {
         async start(controller) {
           try {
             for (const event of events) {
+              if (reported && event.type === "response.completed")
+                Object.assign(event.response as Item, reported);
               sent++;
               controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`));
               if (sent === events.length) completed++;
@@ -227,6 +230,14 @@ export function startCodexSseFixture() {
     /** Leads each answer with a signed reasoning item, `signed-<response number>`. */
     sign() {
       signed = true;
+    },
+    /** Names a processing tier in each answer, and more if given, whatever the request asked for. */
+    reportTier(tier: string, effort?: string, model?: string) {
+      reported = {
+        service_tier: tier,
+        ...(effort && { reasoning: { effort } }),
+        ...(model && { model }),
+      };
     },
     /** Milliseconds between streamed events. */
     pace(ms: number) {

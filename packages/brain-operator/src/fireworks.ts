@@ -17,6 +17,7 @@ import {
   FIREWORKS_BRAIN_MODEL,
   FIREWORKS_GLM_MODEL,
   fireworksServedModel,
+  isBrainSpeed,
   type BrainSpeed,
   type OperatorCatalog,
   type OperatorModelSelection,
@@ -70,16 +71,18 @@ export function fireworksKeyReader(
   };
 }
 
+/** An effort, and for a thread that keeps its own speed also that. */
 export function isForegroundSelection(selection: OperatorModelSelection): boolean {
-  if (
-    selection.instanceId !== FOREGROUND_PROVIDER ||
-    !isForegroundModel(selection.model) ||
-    selection.options.length !== 1 ||
-    selection.options[0]?.id !== "reasoningEffort" ||
-    typeof selection.options[0].value !== "string"
-  )
-    return false;
-  return foregroundEfforts(selection.model).includes(selection.options[0].value);
+  const [effort, speed, ...others] = selection.options;
+  return (
+    selection.instanceId === FOREGROUND_PROVIDER &&
+    isForegroundModel(selection.model) &&
+    others.length === 0 &&
+    effort?.id === "reasoningEffort" &&
+    typeof effort.value === "string" &&
+    foregroundEfforts(selection.model).includes(effort.value) &&
+    (!speed || (speed.id === "serviceTier" && isBrainSpeed(speed.value)))
+  );
 }
 
 const terra = evaluation?.arm === "terra";

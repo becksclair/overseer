@@ -28,6 +28,8 @@ import {
   Trash2,
   StandingInstructionsPanel,
   type StandingInstructionsApi,
+  WorkerProfilesPanel,
+  type WorkerProfilesApi,
   UsagePanel,
   useUsageCall,
   type OnePasswordPanelApi,
@@ -68,6 +70,7 @@ type Panel =
   | "plugins"
   | "onepassword"
   | "standing"
+  | "workers"
   | "usage";
 
 function setPanel(panel?: Panel) {
@@ -740,7 +743,14 @@ const standingApi: StandingInstructionsApi = {
     unwrapPluginResult(window.overseer.settings.changeStandingInstruction(request), (body) => body),
 };
 
+const workersApi: WorkerProfilesApi = {
+  read: () => unwrapPluginResult(window.overseer.settings.workerProfiles(), (body) => body),
+  save: (settings) =>
+    unwrapPluginResult(window.overseer.settings.saveWorkerProfiles(settings), (body) => body),
+};
+
 function DesktopShell() {
+  const workers = usePanelActive("workers");
   const standing = usePanelActive("standing");
   return (
     <>
@@ -754,6 +764,13 @@ function DesktopShell() {
           {standing && (
             <StandingInstructionsPanel
               api={standingApi}
+              className="devices-panel"
+              onBack={() => setPanel("settings")}
+            />
+          )}
+          {workers && (
+            <WorkerProfilesPanel
+              api={workersApi}
               className="devices-panel"
               onBack={() => setPanel("settings")}
             />
@@ -821,5 +838,6 @@ document.addEventListener("click", (event) => {
   else if (target.closest("[data-open-plugins]")) setPanel("plugins");
   else if (target.closest("[data-open-onepassword]")) setPanel("onepassword");
   else if (target.closest("[data-open-standing]")) setPanel("standing");
+  else if (target.closest("[data-open-workers]")) setPanel("workers");
   else if (target.closest("[data-open-usage]")) setPanel("usage");
 });
