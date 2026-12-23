@@ -83,6 +83,8 @@ export type WorkerResult = {
   uncertain?: string;
   error?: string;
   source?: WorkerSource;
+  /** The profile Kate chose, which says how far to trust it. */
+  profile?: string;
   /** The project has moved to this revision since. */
   supersededBy?: string;
   /** How a later run ended that filed nothing new. */
@@ -100,9 +102,17 @@ type RunRow = {
   reference: string | null;
   uncertain: string | null;
   error: string | null;
+  profile: string | null;
   task_name: string;
   plugins_json: string;
   status: BrainSubagentStatus;
+};
+
+export type WorkerRunTiers = {
+  profile: string | null;
+  requestedTier: string | null;
+  /** What the provider last said it used. Codex can report `default` for a priority request. */
+  reportedTier: string | null;
 };
 
 const clean = (text?: string) => (text ? scrubOwnerPointerText(text) : null);
@@ -142,6 +152,9 @@ export class WorkerResultStore {
           reference TEXT,
           uncertain TEXT,
           error TEXT,
+          profile TEXT,
+          requested_tier TEXT,
+          reported_tier TEXT,
           started_at TEXT NOT NULL,
           finished_at TEXT
         ) STRICT;
@@ -168,19 +181,23 @@ export class WorkerResultStore {
   /** Opens the row of a new turn. A new revision makes earlier results on that project stale. */
   begin(
     worker: Pick<BrainSubagentRecord, "agentId" | "voiceSessionId" | "threadGeneration">,
-    source?: WorkerSource,
+    options: { source?: WorkerSource; profile?: string; requestedTier?: string } = {},
   ): number {
     const { agentId, voiceSessionId, threadGeneration } = worker;
+    const { source, profile, requestedTier } = options;
     const { lastInsertRowid } = this.#db().run(
       `INSERT INTO brain_worker_runs
-       (agent_id, voice_session_id, thread_generation, state, project, asked_revision, started_at)
-       VALUES (?, ?, ?, 'running', ?, ?, ?)`,
+       (agent_id, voice_session_id, thread_generation, state, project, asked_revision, profile,
+        requested_tier, started_at)
+       VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?)`,
       [
         agentId,
         voiceSessionId,
         threadGeneration,
         source?.project ?? this.project(agentId) ?? null,
         source?.revision ?? null,
+        profile ?? null,
+        requestedTier ?? null,
         new Date().toISOString(),
       ],
     );
@@ -221,6 +238,35 @@ export class WorkerResultStore {
       [state, clean(error), new Date().toISOString(), seq],
     );
     return changes === 1;
+  }
+
+  /** The tier the provider named while the worker's latest turn ran. */
+  noteTier(agentId: string, reportedTier: string) {
+    this.#db().run(
+      `UPDATE brain_worker_runs SET reported_tier = ?
+       WHERE seq = (SELECT MAX(seq) FROM brain_worker_runs WHERE agent_id = ?)`,
+      [reportedTier, agentId],
+    );
+  }
+
+  tiers(agentId: string): WorkerRunTiers[] {
+    return this.#db()
+      .query<WorkerRunTiers, [string]>(
+        `SELECT profile, requested_tier AS requestedTier, reported_tier AS reportedTier
+         FROM brain_worker_runs WHERE agent_id = ? ORDER BY seq`,
+      )
+      .all(agentId);
+  }
+
+  /** This UTC month's metered cost of every worker that was started from a profile. */
+  spentUsd(): number {
+    return this.#db()
+      .query<{ usd: number }, [string]>(
+        `SELECT COALESCE(SUM(cost_usd), 0) AS usd FROM usage_events
+         WHERE billing_mode = 'api' AND created_at >= ? AND thread_id IN
+           (SELECT 'subagent:' || agent_id FROM brain_worker_runs WHERE profile IS NOT NULL)`,
+      )
+      .get(new Date().toISOString().slice(0, 7))!.usd;
   }
 
   sessionsWithPlugin(plugin?: string): string[] {
@@ -274,6 +320,7 @@ export class WorkerResultStore {
         ...(run.reference && { reference: run.reference }),
         ...(run.uncertain && { uncertain: run.uncertain }),
         ...(outcome === "failed" && error && { error }),
+        ...(run.profile && { profile: run.profile }),
         ...(run.project && {
           source: {
             project: run.project,
@@ -319,6 +366,7 @@ const words = {
       cancelled: "A later follow-up was stopped, so this is the last result it filed.",
     },
     result: "result",
+    profile: "Worker profile: ",
   },
   "es-ES": {
     answered: "Resuelto: ",
@@ -340,6 +388,7 @@ const words = {
       cancelled: "Una consulta posterior se paró. Este es el último resultado entregado.",
     },
     result: "resultado",
+    profile: "Perfil: ",
   },
 } satisfies Record<VoiceLocale, unknown>;
 
@@ -360,6 +409,7 @@ export function workerResultText(result: WorkerResult, locale: VoiceLocale = "en
     else if (outcome === "answered") body.push(w.certain);
   }
   if (source) body.push(w.source(source.project, source.revision));
+  if (result.profile) body.push(w.profile + sentence(result.profile));
   if (result.followUp) body.push(w.followUp[result.followUp]);
   return `[${result.handle}] ${result.taskName}. ${body.join(" ").trim()}`;
 }

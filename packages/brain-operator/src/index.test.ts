@@ -12868,6 +12868,27 @@ describe("a run's own effort", () => {
     }
   });
 
+  test("a worker asks for its own tier, and the tier the provider reports is kept apart", async () => {
+    const usage: BrainUsageEvent[] = [];
+    const { fixture, manager } = await setup({
+      onUsage: (event) => void usage.push(event),
+      // The owner's speed for chats must not reach a worker.
+      speed: () => "ultrafast",
+    });
+    fixture.reportTier("default");
+    const fast = [...MODEL.options, { id: "serviceTier", value: "priority" }];
+    await runOnce(await manager.createSubagent("fast", { ...MODEL, options: fast }, "Work"), "a");
+    await runOnce(await manager.createSubagent("usual", MODEL, "Work"), "b");
+
+    expect(fixture.requests.map((r) => r.serviceTier)).toEqual(["priority", undefined]);
+    expect(
+      usage.map(({ serviceTier, reportedServiceTier }) => [serviceTier, reportedServiceTier]),
+    ).toEqual([
+      ["priority", "default"],
+      [undefined, "default"],
+    ]);
+  });
+
   test("a steer and a tool call continue at their run's effort; a queued prompt runs at its own", async () => {
     const { fixture, operator } = await effortSetup();
     // The first run's request waits until the steer and both queued prompts are accepted.

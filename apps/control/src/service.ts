@@ -1,5 +1,9 @@
 import { deviceCalendar, type DeviceCalendar } from "./device-calendar.ts";
-import { chosenBrain, standingInstructionChangeSchema } from "@overseer/protocol";
+import {
+  chosenBrain,
+  standingInstructionChangeSchema,
+  workerProfileSettingsSchema,
+} from "@overseer/protocol";
 import { bindStandingTools, standingTools } from "./standing-instructions.ts";
 import { PUBLIC_WEB_TOOL_NAMES } from "./public-web-verify.ts";
 import { isCoordinates } from "./phone-places.ts";
@@ -3883,6 +3887,29 @@ export function createControlService(options: ControlServiceOptions = {}) {
               429,
             );
           return errorResponse("unavailable", "Could not generate voice preview", 502);
+        }
+      }
+      if (url.pathname === "/v1/settings/worker-profiles") {
+        const store = options.brainSubagents?.profiles;
+        if (!store) return errorResponse("not_found", "No worker profiles here", 404);
+        if (request.method === "GET") return privateJson(store.snapshot());
+        if (request.method !== "PUT")
+          return errorResponse("method_not_allowed", "Use GET or PUT", 405);
+        try {
+          const body = JSON.parse(await readBoundedRequestBody(request, 65536));
+          return privateJson(store.change(workerProfileSettingsSchema.parse(body)));
+        } catch (error) {
+          if (busy(error)) return ledgerBusy();
+          if (error instanceof RequestBodyTooLarge)
+            return errorResponse("invalid_request", "Worker profiles are too long", 413);
+          if (errorCode(error) === "revision_conflict")
+            return errorResponse("revision_conflict", safeMessage(error), 409);
+          const malformed = error instanceof z.ZodError || error instanceof SyntaxError;
+          return errorResponse(
+            "invalid_request",
+            malformed ? "Invalid worker profiles" : safeMessage(error),
+            400,
+          );
         }
       }
       if (url.pathname === "/v1/settings/defaults" && request.method === "GET")

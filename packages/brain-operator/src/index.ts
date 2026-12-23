@@ -183,10 +183,20 @@ type UsageCall = OperatorDispatchContext["usageCall"];
 const usageCall = new AsyncLocalStorage<UsageCall>();
 
 // Pi populates usage.cost from its own rate table. Only an explicit provider fee is reported.
-function observeFee(options: SimpleStreamOptions, record: (usd: number) => void) {
+function observeFee(
+  options: SimpleStreamOptions,
+  record: (usd: number) => void,
+  recordTier?: (tier: string) => void,
+) {
   const previous = options.onProviderStreamEvent;
   options.onProviderStreamEvent = (event, model) => {
-    const data = event as { cost_usd?: unknown; usage?: { cost_usd?: unknown } } | null;
+    const data = event as {
+      cost_usd?: unknown;
+      usage?: { cost_usd?: unknown };
+      response?: { service_tier?: unknown };
+    } | null;
+    const tier = data?.response?.service_tier;
+    if (typeof tier === "string") recordTier?.(tier.slice(0, 32));
     const usd = data?.usage?.cost_usd ?? data?.cost_usd;
     if (typeof usd === "number" && Number.isFinite(usd) && usd >= 0) record(usd);
     return previous?.(event, model);
@@ -204,6 +214,8 @@ export type BrainUsageEvent = {
   servedModel?: string;
   /** The tier the request paid for, when it was not the model's usual one. */
   serviceTier?: string;
+  /** The tier the provider named in its answer. It can differ from the one requested. */
+  reportedServiceTier?: string;
   providerSessionId: string;
   inputTokens: number;
   cachedInputTokens: number;
@@ -668,6 +680,12 @@ export class BrainOperatorManager implements OperatorManagerContract {
               const speed = this.#options.speed?.(model.model);
               return speed === "standard" ? undefined : speed;
             },
+          }),
+        // A worker carries its own request, so the owner's speed for chats does not reach it.
+        ...(model.instanceId === BRAIN_PROVIDER &&
+          usageSurfaceForThread(threadId) === "subagent" &&
+          model.options.some(({ id, value }) => id === "serviceTier" && value === "priority") && {
+            serviceTier: () => "priority" as const,
           }),
         // Attachments and computer use check their images on the Fireworks request itself.
         ...(fireworks && { computerRoute: tap?.route(fireworks) ?? fireworks }),
@@ -1314,6 +1332,7 @@ class BrainOperator implements OperatorContract {
   readonly #commands = new WeakMap<AgentMessage, string>();
   readonly #usageCalls = new WeakMap<AgentMessage, UsageCall>();
   #reportedCostUsd?: number;
+  #reportedTier: string | undefined;
   #requestTier?: BrainSpeed;
   /** 1-based sequence of each committed message in the thread's full raw history. */
   readonly #messageSequences = new WeakMap<AgentMessage, number>();
@@ -1525,10 +1544,17 @@ class BrainOperator implements OperatorContract {
             ...deps.budget?.request(m.maxTokens, options?.maxTokens),
           } as typeof options;
           this.#reportedCostUsd = undefined;
+          this.#reportedTier = undefined;
           if (streamOptions)
-            observeFee(streamOptions, (usd) => {
-              this.#reportedCostUsd = usd;
-            });
+            observeFee(
+              streamOptions,
+              (usd) => {
+                this.#reportedCostUsd = usd;
+              },
+              (tier) => {
+                this.#reportedTier = tier;
+              },
+            );
           if (this.#observation) {
             if (this.#desktopStart !== undefined)
               ctx = {
@@ -2538,6 +2564,8 @@ class BrainOperator implements OperatorContract {
       model: message.model || this.#deps.model.id,
       ...(message.responseModel ? { servedModel: message.responseModel } : {}),
       ...(serviceTier && { serviceTier }),
+      ...(surface !== "compaction" &&
+        this.#reportedTier && { reportedServiceTier: this.#reportedTier }),
       providerSessionId: this.#sessionId,
       inputTokens: usage?.input ?? 0,
       cachedInputTokens: usage?.cacheRead ?? 0,

@@ -12,6 +12,7 @@ import {
   LockKeyhole,
   MessagesSquare,
   MonitorSmartphone,
+  Users,
   Phone,
   Radio,
   Server,
@@ -105,6 +106,7 @@ export function SessionSummary({ active, session, next }: SettingsScope & { acti
 const icons: Record<string, LucideIcon> = {
   voice: AudioLines,
   standing: BookOpenText,
+  workers: Users,
   chat: MessagesSquare,
   pairing: Smartphone,
   camera: Camera,

@@ -142,6 +142,9 @@ enum DeviceAPI {
     case "getStandingInstructions", "changeStandingInstruction":
       path = "/v1/settings/standing-instructions"
       if call.methodName == "changeStandingInstruction" { method = "PUT" }
+    case "getWorkerProfiles", "putWorkerProfiles":
+      path = "/v1/settings/worker-profiles"
+      if call.methodName == "putWorkerProfiles" { method = "PUT" }
     case "getPhoneLineSettings", "putPhoneLineSettings":
       path = "/v1/settings/phone-line"
       if call.methodName == "putPhoneLineSettings" { method = "PUT" }

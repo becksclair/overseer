@@ -1402,6 +1402,20 @@ function createWindow() {
         })
       : { available: false, reason: "Open standing instructions from the desktop window." },
   );
+  window.webContents.ipc.handle("settings-workers-get", (event) =>
+    fromDesktopPage(event)
+      ? controlHttpRequest("/v1/settings/worker-profiles")
+      : { available: false, reason: "Open worker models from the desktop window." },
+  );
+  window.webContents.ipc.handle("settings-workers-put", (event, body) =>
+    fromDesktopPage(event)
+      ? controlHttpRequest("/v1/settings/worker-profiles", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        })
+      : { available: false, reason: "Open worker models from the desktop window." },
+  );
   window.webContents.ipc.handle("settings-phone-line-get", (event) =>
     fromDesktopPage(event)
       ? controlHttpRequest("/v1/settings/phone-line")

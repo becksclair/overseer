@@ -488,6 +488,9 @@ async function startDaemon(
       failed: event.failed,
       createdAt: event.timestamp,
     });
+    const worker = event.surface === "subagent" && event.threadId.slice("subagent:".length);
+    if (worker && event.reportedServiceTier)
+      brainSubagents.results.noteTier(worker, event.reportedServiceTier);
     if (voiceSessionId) {
       voice?.broadcastCallCostUpdated(voiceSessionId, event.usageCall?.logicalCallId);
     }
@@ -866,6 +869,7 @@ async function startDaemon(
       workGraph.markDirty(voiceSessionId);
       voice?.workerResultsChanged(voiceSessionId);
     },
+    brainChoices: () => operators.brainChoices(),
     allowResults: (voiceSessionId) => voice?.canHoldWorkerResults(voiceSessionId) === true,
   });
   const hostname = listener.hostname!;

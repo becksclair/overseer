@@ -35,6 +35,8 @@ import {
   StandingInstructionsPanel,
   Sun,
   type StandingInstructionsApi,
+  WorkerProfilesPanel,
+  type WorkerProfilesApi,
   UsagePanel,
   useUsageCall,
   type PluginsPanelApi,
@@ -47,7 +49,7 @@ import { createPortal } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { chooseAppearance, initialAppearance } from "./appearance.ts";
 
-type Panel = "sessions" | "settings" | "plugins" | "standing" | "usage";
+type Panel = "sessions" | "settings" | "plugins" | "standing" | "workers" | "usage";
 
 type PluginsNativeBridge = {
   listPlugins(): Promise<unknown>;
@@ -71,6 +73,8 @@ type PluginsNativeBridge = {
   changeStandingInstruction(
     options: import("@overseer/protocol").StandingInstructionChange,
   ): Promise<unknown>;
+  getWorkerProfiles(): Promise<unknown>;
+  putWorkerProfiles(options: import("@overseer/protocol").WorkerProfileSettings): Promise<unknown>;
   getUsage(options?: { month?: string } | { sessionId: string; callId: string }): Promise<unknown>;
 };
 
@@ -95,6 +99,7 @@ function readActivePanel(): Panel | undefined {
     value === "settings" ||
     value === "plugins" ||
     value === "standing" ||
+    value === "workers" ||
     value === "usage"
     ? value
     : undefined;
@@ -250,6 +255,11 @@ const standingApi: StandingInstructionsApi = {
   change: (request) => NativePlugins.changeStandingInstruction(request),
 };
 
+const workersApi: WorkerProfilesApi = {
+  read: () => NativePlugins.getWorkerProfiles(),
+  save: (settings) => NativePlugins.putWorkerProfiles(settings),
+};
+
 function useWorkspaceMotion(current: Panel | undefined, dark: boolean) {
   const previous = useRef({ current, dark });
   useLayoutEffect(() => {
@@ -365,6 +375,15 @@ function AndroidShell() {
           />,
           document.querySelector("#app") ?? document.body,
         )}
+      {current === "workers" &&
+        createPortal(
+          <WorkerProfilesPanel
+            api={workersApi}
+            className="panel"
+            onBack={() => setPanel("settings")}
+          />,
+          document.querySelector("#app") ?? document.body,
+        )}
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
           <Button
@@ -409,5 +428,6 @@ document.addEventListener("click", (event) => {
   if (target.closest("[data-close-panel]")) setPanel();
   else if (target.closest("[data-open-plugins]")) setPanel("plugins");
   else if (target.closest("[data-open-standing]")) setPanel("standing");
+  else if (target.closest("[data-open-workers]")) setPanel("workers");
   else if (target.closest("[data-open-usage]")) setPanel("usage");
 });
