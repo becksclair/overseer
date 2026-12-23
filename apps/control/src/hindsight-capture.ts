@@ -67,6 +67,14 @@ export class HindsightIntegration {
   readonly #pendingRetains = new Set<Promise<RetainResult | undefined>>();
   readonly #live: HindsightLiveQueue;
   readonly ownerCard;
+  /** Memories saved since the daemon started, so that no earlier lookup hides a new one. */
+  savedMemories = 0;
+
+  /** Changes when the service refuses this daemon, so nothing recalled before is used again. */
+  get recallGrant() {
+    return this.memory instanceof CollectiveMemory ? this.memory.rejections : 0;
+  }
+
   #wakeLive?: (scope: HindsightScope) => void;
   #closing: Promise<void> | undefined;
 
@@ -300,48 +308,46 @@ export class HindsightIntegration {
 
   /**
    * Bounded read-only recall for Live startup dossiers and mid-call quiet lookups.
-   * Never mutates receipts, cursors, or capture state, and always fails soft to `[]`.
+   * Never mutates receipts, cursors, or capture state. An empty answer means that nothing was
+   * found, because a lookup that failed rejects.
    */
   async recallBackground(
     query: string,
     options: { limit?: number; signal?: AbortSignal } = {},
   ): Promise<readonly HindsightBackgroundItem[]> {
     const trimmed = query.trim();
-    if (this.#closing || !trimmed || options.signal?.aborted) return [];
+    const assertOpen = () => {
+      options.signal?.throwIfAborted();
+      if (this.#closing) throw new Error("Memory is closing");
+    };
+    assertOpen();
+    if (!trimmed) return [];
     const limit = Math.max(1, Math.min(20, Math.trunc(options.limit ?? 10)));
-    try {
-      const reply = await this.memory.recall(
-        { query: trimmed.slice(0, 2_000) },
-        () => !this.#closing && !options.signal?.aborted,
-        options.signal,
-        limit,
-      );
-      if (this.#closing || options.signal?.aborted || !reply || !Array.isArray(reply.results))
-        return [];
-      const items: HindsightBackgroundItem[] = [];
-      for (const entry of reply.results) {
-        if (!entry || typeof entry.text !== "string") continue;
-        const text = entry.text.trim();
-        if (!text) continue;
-        items.push({
-          text,
-          ...("domain" in entry && typeof entry.domain === "string"
-            ? { domain: entry.domain }
-            : {}),
-          ...("sourceRole" in entry &&
-          (entry.sourceRole === "user" || entry.sourceRole === "assistant")
-            ? { sourceRole: entry.sourceRole }
-            : {}),
-          ...("eventTime" in entry && typeof entry.eventTime === "string"
-            ? { eventTime: entry.eventTime }
-            : {}),
-        });
-        if (items.length >= limit) break;
-      }
-      return items;
-    } catch {
-      return [];
+    const { results } = await this.memory.recall(
+      { query: trimmed.slice(0, 2_000) },
+      () => !this.#closing && !options.signal?.aborted,
+      options.signal,
+      limit,
+    );
+    assertOpen();
+    const items: HindsightBackgroundItem[] = [];
+    for (const entry of results) {
+      const text = entry.text.trim();
+      if (!text) continue;
+      items.push({
+        text,
+        ...("domain" in entry && typeof entry.domain === "string" ? { domain: entry.domain } : {}),
+        ...("sourceRole" in entry &&
+        (entry.sourceRole === "user" || entry.sourceRole === "assistant")
+          ? { sourceRole: entry.sourceRole }
+          : {}),
+        ...("eventTime" in entry && typeof entry.eventTime === "string"
+          ? { eventTime: entry.eventTime }
+          : {}),
+      });
+      if (items.length >= limit) break;
     }
+    return items;
   }
 
   close() {
@@ -407,6 +413,7 @@ export class HindsightIntegration {
       .then((status): RetainResult | undefined => {
         if (!reserved) return;
         this.receipts.settle(request.id, status);
+        this.savedMemories++;
         return { kind: "retain", documentId: request.documentId, status };
       });
     this.#pendingRetains.add(pending);

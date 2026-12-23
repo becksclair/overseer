@@ -1,3 +1,4 @@
+import { until } from "@overseer/test-support";
 import { afterEach, describe, expect, test } from "bun:test";
 import type { OperatorContract, OperatorManagerContract } from "@overseer/operator-contract";
 import { loadBundledPersonas, PersonaRegistry } from "@overseer/personas";
@@ -187,10 +188,10 @@ describe("Control daemon Instant Connect wiring", () => {
   test("negotiated calendar follows only the matching private device call and epoch", async () => {
     const ledger = new Ledger(":memory:");
     const delivered: string[] = [];
-    const first = Promise.withResolvers<void>();
     const resumed = Promise.withResolvers<void>();
     const cleared = Promise.withResolvers<void>();
     const coverage: string[][] = [];
+    let instructions = "";
     const runtime = await createOperatorRuntime({
       port: 0,
       ledger,
@@ -203,7 +204,10 @@ describe("Control daemon Instant Connect wiring", () => {
         setOwnerBriefingCoverage(_, areas) {
           coverage.push([...areas]);
         },
-        createCall: async () => ({ providerSessionId: "live_mobile", answerSdp: "v=0\r\n" }),
+        async createCall({ persona }) {
+          instructions = persona.effectiveLiveInstructions;
+          return { providerSessionId: "live_mobile", answerSdp: "v=0\r\n" };
+        },
         closeCall() {},
         closeAll() {},
         waitUntilConnected: async () => {},
@@ -215,8 +219,7 @@ describe("Control daemon Instant Connect wiring", () => {
           expect(input.isCurrent?.()).toBeTrue();
           input.onSent?.();
           delivered.push(input.brief);
-          if (delivered.length === 1) first.resolve();
-          else if (delivered.length === 2) resumed.resolve();
+          if (delivered.length === 1) resumed.resolve();
           else cleared.resolve();
         },
       },
@@ -251,7 +254,6 @@ describe("Control daemon Instant Connect wiring", () => {
       );
     send(mobile.socket, mobile.epoch + 1, "Wrong epoch");
     send(mobile.socket, mobile.epoch, "Lunch with a friend");
-    send(mobile.socket, mobile.epoch, "Replayed");
     const result = await fetch("http://127.0.0.1:" + runtime.port + "/v1/openai/calls", {
       method: "POST",
       headers: { authorization: "Bearer phone", "content-type": "application/json" },
@@ -264,16 +266,17 @@ describe("Control daemon Instant Connect wiring", () => {
     });
     expect(result.status).toBe(200);
     await result.body?.cancel();
-    await first.promise;
-    expect(delivered[0]).toContain("Lunch with a friend");
+    expect(instructions).toContain("Lunch with a friend");
+    expect(coverage.at(-1)).toContain("calendar");
     const next = await connectSession(runtime.port!, { ...settings, resume: true });
     expect(next.calendar).toBeTrue();
     send(next.socket, mobile.epoch, "Replaced connection");
     send(next.socket, next.epoch, "Changed plan");
     await resumed.promise;
-    expect(delivered).toHaveLength(2);
-    expect(delivered[1]).toContain("Changed plan");
-    expect(delivered[1]).toContain("replaces");
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0]).toMatch(
+      /New: .*Changed plan\n- Cancelled or taken off the calendar: .*Lunch with a friend/u,
+    );
     const empty = await connectSession(runtime.port!, { ...settings, resume: true });
     empty.socket.send(
       JSON.stringify({
@@ -284,14 +287,16 @@ describe("Control daemon Instant Connect wiring", () => {
       }),
     );
     await cleared.promise;
-    expect(delivered[2]).toContain("unavailable");
-    expect(coverage.at(-1)).not.toContain("calendar");
+    expect(delivered[1]).toContain("Nothing is left");
+    // She knows that it is empty, until it is no longer shared.
+    expect(coverage.at(-1)).toContain("calendar");
     const disabled = await connectSession(runtime.port!, {
       ...settings,
       calendar: false,
       resume: true,
     });
     expect(disabled.calendar).toBeFalse();
+    await until(() => !coverage.at(-1)?.includes("calendar"));
     const noCall = await connectSession(runtime.port!, {
       ...settings,
       sessionId: "control-only",
@@ -2180,6 +2185,10 @@ describe("Control daemon Instant Connect wiring", () => {
       .join("\n");
     expect(sentThinkingB).toContain("Dialogue padding #3");
     expect(sentThinkingB).not.toContain("TRUNCATED_MEMORY_CANARY");
+    // The rest follows by itself, and waits in the queue while the sideband cannot take it.
+    const followed = () =>
+      backgroundAdds.filter(({ brief }) => brief.includes("TRUNCATED_MEMORY_CANARY")).length;
+    expect(followed()).toBe(1);
 
     // Positive control on desktopA (full delivery): DELIVERED_MEMORY_CANARY WAS sent in
     // deliveredThinkingTexts, so mid-call recall deduplicates it via briefedFingerprints.
@@ -2194,8 +2203,8 @@ describe("Control daemon Instant Connect wiring", () => {
     await Bun.sleep(40);
     expect(backgroundAdds.some((b) => b.brief.includes("DELIVERED_MEMORY_CANARY"))).toBe(false);
 
-    // On desktopB (partial send): TRUNCATED_MEMORY_CANARY was NOT sent, so its fingerprint
-    // was NOT marked delivered and mid-call recall MUST still deliver it via addBackground!
+    // On desktopB (partial send): TRUNCATED_MEMORY_CANARY is still queued. Mid-call recall leaves
+    // it at that, and it arrives once the sideband works again.
     backgroundAdds.length = 0;
     await runtime.handleOpenAiFunctionCall({
       voiceSessionId: "desktop-partial-fp",
@@ -2205,7 +2214,16 @@ describe("Control daemon Instant Connect wiring", () => {
       instruction: "Bex: remind me about the garage keypad truncated code",
     });
     await Bun.sleep(40);
-    expect(backgroundAdds.some((b) => b.brief.includes("TRUNCATED_MEMORY_CANARY"))).toBe(true);
+    expect(followed()).toBe(0);
+    gateway.addBackground({
+      voiceSessionId: "desktop-partial-fp",
+      providerSessionId: "sess_partial_fp_b",
+      brief: "Another finding",
+    });
+    const arrived = socketB.sent.filter((e) =>
+      String(e.content ?? "").includes("TRUNCATED_MEMORY_CANARY"),
+    );
+    expect(arrived.map((e) => e.type)).toEqual(["session.thinking.append"]);
 
     const headers = {
       Authorization: "Bearer admin",

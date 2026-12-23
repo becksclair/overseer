@@ -68,7 +68,7 @@ async function openDesktopWs(port: number, sessionId: string, clientId: string) 
 
 describe("Phase 3 watch rules, idle nudges, connector fail-closed, and place bookmarks", () => {
   test("watch rules route T3 & build events to idle nudges on-call and badges off-call, while connectors fail closed without backgroundInstance", async () => {
-    const nudges: Array<{ voiceSessionId: string; content: string }> = [];
+    const nudges: Array<{ voiceSessionId: string; content?: string }> = [];
     const watches: Array<{ voiceSessionId: string; key: string; brief: string }> = [];
     const inspector: T3ReadOnlyInspector = {
       listThreads: async () => ({
@@ -104,7 +104,10 @@ describe("Phase 3 watch rules, idle nudges, connector fail-closed, and place boo
           return true;
         },
         enqueueIdleNudge: ({ voiceSessionId, content }) => {
-          nudges.push({ voiceSessionId, content });
+          nudges.push({
+            voiceSessionId,
+            content: typeof content === "string" ? content : content(),
+          });
           return true;
         },
       },

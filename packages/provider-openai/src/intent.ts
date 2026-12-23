@@ -509,9 +509,9 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       briefedExamples.push("'did we decide about that thing?'");
     }
     if (briefedAreas?.has("calendar")) {
-      briefedParts.push("today's upcoming calendar events");
-      briefedExclusions.push("today's meetings");
-      briefedExamples.push("'any meetings today?'");
+      briefedParts.push("today's upcoming calendar events, including moves and cancellations");
+      briefedExclusions.push("today's meetings and whether one moved or was cancelled");
+      briefedExamples.push("'any meetings today?', 'so the one at two is off?'");
     }
     if (briefedAreas?.has("reminders")) {
       briefedParts.push("due and upcoming reminders");
@@ -535,17 +535,22 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       briefedExclusions.length > 0 ? ` (such as ${briefedExclusions.join(", ")})` : "";
     const briefedExampleClause =
       briefedExamples.length > 0 ? ` — e.g. ${briefedExamples.join(", ")}` : "";
+    // Plans and lists stay current during the call. The rest is as it was when the call began.
+    const verifying =
+      hasBriefedCalendar || briefedAreas?.has("now_md")
+        ? "verifying a change to anything but the plans and lists in that briefing"
+        : "verifying whether something changed";
     const effectiveNewWork = briefedSummary
       ? (hasBriefedCalendar
           ? NEW_WORK.replace(
               "anything outside this conversation: her files, projects, repositories, builds, apps, mail, calendar,",
-              "live mutable state outside this conversation and the call-start briefing: her files, git repositories/branches, builds, PR diffs, apps, mail, calendar changes or dates beyond today,",
+              "live mutable state outside this conversation and the live call briefing: her files, git repositories/branches, builds, PR diffs, apps, mail, calendar edits or dates beyond today,",
             )
           : NEW_WORK.replace(
               "anything outside this conversation:",
-              "live mutable state outside this conversation and the call-start briefing:",
+              "live mutable state outside this conversation and the live call briefing:",
             )) +
-        `. Excludes conversational questions already answered by the call-start briefing${briefedExclusionClause} unless she asks for live git/repo/branch/file/PR/code state, running a command, checking email/messages, verifying a live change, or taking an action`
+        `. Excludes conversational questions already answered by the live call briefing${briefedExclusionClause} unless she asks for live git/repo/branch/file/PR/code state, running a command, checking email/messages, ${verifying}, or taking an action`
       : NEW_WORK;
     const idleChoices = [
       ...IDLE_CHOICES.flatMap((choice) => {
@@ -565,7 +570,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
           return [
             {
               value: "none",
-              description: `${choice.description}, or a conversational question about items already briefed at call start (${briefedSummary}${briefedExampleClause})`,
+              description: `${choice.description}, or a conversational question about items in the live call briefing (${briefedSummary}${briefedExampleClause})`,
             },
           ];
         }
@@ -651,11 +656,11 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
           value: "other_work",
           description:
             (briefedSummary && hasBriefedCalendar
-              ? "Requests other live work such as mail (including moving messages), calendar changes or dates beyond today, web research, news, weather, coding, git repositories/branches, builds or scripts in a project, answers a question about that work, accepts an offer to do it, or follows up on it."
+              ? "Requests other live work such as mail (including moving messages), calendar edits or dates beyond today, web research, news, weather, coding, git repositories/branches, builds or scripts in a project, answers a question about that work, accepts an offer to do it, or follows up on it."
               : "Requests other work such as mail (including moving messages), calendar, web research, news, weather, coding, repositories, builds or scripts in a project, answers a question about that work, accepts an offer to do it, or follows up on it.") +
             " Excludes desktop actions, commands for a terminal window, local file management, drawing and screen inspection." +
             (briefedSummary
-              ? ` Also excludes conversational questions already answered by the call-start briefing${briefedExclusionClause} unless she asks for live verification, repo/git/branch/file/PR/code state, email/messages, commands, or an action.`
+              ? ` Also excludes conversational questions already answered by the live call briefing${briefedExclusionClause} unless she asks for ${verifying}, repo/git/branch/file/PR/code state, email/messages, commands, or an action.`
               : ""),
         },
       );
@@ -696,7 +701,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         value: "none",
         description:
           "Conversation only, including how-to questions asking for instructions, reassurance, a mention without asking, filler or an aside. Asking what we already know or remember from the conversation" +
-          (briefedSummary ? ` or from the call-start briefing (${briefedSummary})` : "") +
+          (briefedSummary ? ` or from the live call briefing (${briefedSummary})` : "") +
           " is conversation too. No instruction, correction, progress request or stop.",
       });
       if (desktopReference && !desktopActive)
@@ -769,12 +774,12 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
                 {
                   role: "developer" as const,
                   text:
-                    `At call start, the assistant was already briefed on: ${briefedSummary}. ` +
+                    `The assistant has a live call briefing on: ${briefedSummary}. ` +
                     (briefedAreas?.has("episodes")
                       ? "Choose episode_detail for a request to recover a precise detail from an earlier conversation, even alongside a decision or pending task. The summary may omit it. "
                       : "") +
-                    `A conversational question asking about only those already-briefed items${briefedExclusionClause} should be classified as none (or offer if she mentions something new she might want help checking later, without asking). ` +
-                    "Still choose delegate whenever she asks for live git/repo/branch/file/PR/code state, running a command, checking or sending email/messages, looking up anything not in the briefed list above, verifying whether something changed, or taking an action.",
+                    `A conversational question asking about only those briefed items${briefedExclusionClause} should be classified as none (or offer if she mentions something new she might want help checking later, without asking). ` +
+                    `Still choose delegate whenever she asks for live git/repo/branch/file/PR/code state, running a command, checking or sending email/messages, looking up anything not in the briefed list above, ${verifying}, or taking an action.`,
                 },
               ]
             : []),

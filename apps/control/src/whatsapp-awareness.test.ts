@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { Ledger } from "./ledger.ts";
 import {
   recordWhatsApp,
-  whatsappStartup,
+  whatsappUnread,
   whatsappUpdates,
   whatsappServer,
   startWhatsAppSubscriptions,
@@ -189,10 +189,10 @@ test("an unavailable half of startup is retried and partial results are not cach
     }
     return { chats: [] };
   };
-  expect(await whatsappStartup(read)).toMatchObject({ completed: false });
+  expect(await whatsappUnread(read)).toMatchObject({ completed: false });
   expect(reads).toBeGreaterThan(1);
   offline = false;
-  expect(await whatsappStartup(read)).toMatchObject({ completed: true, brief: "" });
+  expect(await whatsappUnread(read)).toEqual({ completed: true, items: [] });
 });
 
 test.each([true, false])(
@@ -200,8 +200,8 @@ test.each([true, false])(
   async (firstActionable) => {
     const slow = Promise.withResolvers<void>();
     const first = Promise.withResolvers<void>();
-    const received: string[] = [];
-    const request = whatsappStartup(
+    const received: string[][] = [];
+    const request = whatsappUnread(
       async (_, args) => {
         if (!!args.actionable !== firstActionable) await slow.promise;
         const message = {
@@ -226,17 +226,18 @@ test.each([true, false])(
         };
       },
       undefined,
-      (delta) => {
-        received.push(delta);
+      (items) => {
+        received.push(items.map(({ text }) => text));
         first.resolve();
       },
     );
     await first.promise;
-    expect(received[0]).toContain("Lunch?");
+    expect(received[0]!.join("\n")).toContain("Lunch?");
     slow.resolve();
-    const result = await request;
-    expect(received.join("\n").match(/Lunch\?/gu)).toHaveLength(1);
-    expect(received.join("\n")).toContain("At two?");
-    expect(result.brief).toContain("May need a reply");
+    const { items } = await request;
+    expect(received.at(-1)).toEqual(items.map(({ text }) => text));
+    expect(items).toHaveLength(2);
+    expect(items[0]!.text).toMatch(/^May need a reply .*Lunch\?$/u);
+    expect(items[1]!.text).toContain("At two?");
   },
 );

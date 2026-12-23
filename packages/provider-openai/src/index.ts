@@ -562,7 +562,11 @@ export type LiveGatewayOptions = {
   onVisualQuestion?: (question: VisualQuestion) => void | Promise<void>;
   /** Only the foreground Brain on a local Mac call can opt in. */
   desktopMode?: (voiceSessionId: string, providerSessionId: string) => DesktopMode | undefined;
-  onSceneSpeechStarted?: (event: SessionIds) => void;
+  /**
+   * The caller starts to speak. Live does not always announce her voice, so the first words of each
+   * turn count too.
+   */
+  onSceneSpeechStarted?: (event: SessionIds & { basis: "voice" | "first_words" }) => void;
   /** A local command claims its turn synchronously, then waits for a native receipt. */
   onPhoneSceneCommand?: (event: SessionIds & { text: string }) => Promise<string> | undefined;
   onDesktopSpeech?: (event: SessionIds & { phase: DesktopPhase; turnId?: string }) => void;
@@ -1096,7 +1100,7 @@ type ActiveCall = {
   /** Last time any transcript delta arrived, used to gate idle-beat nudges. */
   lastTranscriptAt: number;
   /** Unsolicited watch nudges queued until the call is quiet and idle. */
-  idleNudges: Array<{ key?: string; text: string }>;
+  idleNudges: Array<{ key?: string; text: () => string | undefined }>;
   idleNudgeTimer?: Timer;
   /** What the voice model was last told about the camera. `ending` still has to be said. */
   camera?: "on" | "ending";
@@ -3330,6 +3334,7 @@ export class OpenAiLiveGateway {
       this.opts.onSceneSpeechStarted?.({
         voiceSessionId: call.voiceSessionId,
         providerSessionId: call.providerSessionId,
+        basis: "voice",
       });
       call.userSpeechStopped = false;
       if (call.analysis && call.activeSpokenAnalysisReadout) {
@@ -3935,14 +3940,18 @@ export class OpenAiLiveGateway {
       call.ordinary?.discard();
       return;
     }
+    const startsTurn = role === "user" && event.delta.trim() && !call.open.user?.text.trim();
     // Take the hold before waking Live can flush a pending desktop result.
-    const speech =
-      role === "user" && event.delta.trim() && !call.open.user?.text.trim()
-        ? this.beginDesktopSpeech(call)
-        : undefined;
+    const speech = startsTurn ? this.beginDesktopSpeech(call) : undefined;
     // A reattach can miss session.resumed. New speech or a new handoff proves Live is awake.
     if (call.standby && role === "user" && event.delta.trim())
       this.setStandby(call, false, event.event_id);
+    if (startsTurn)
+      this.opts.onSceneSpeechStarted?.({
+        voiceSessionId: call.voiceSessionId,
+        providerSessionId: call.providerSessionId,
+        basis: "first_words",
+      });
     call.lastTranscriptAt = Date.now();
     if (call.connected) {
       // A caller's audio has already happened when its transcript arrives. Anchor the
@@ -6699,6 +6708,8 @@ export class OpenAiLiveGateway {
     isCurrent?: () => boolean;
     /** Fired after the final queued part actually reaches the socket. */
     onSent?: () => void;
+    /** Fired after an earlier part does, so its sender knows that the rest may never follow. */
+    onPartial?: () => void;
     voiceSessionId: string;
     providerSessionId: string;
     brief: string;
@@ -6706,23 +6717,28 @@ export class OpenAiLiveGateway {
      * `"untrusted"` (default) marks the call as having received private/third-party external data
      * so subsequent assistant replies are excluded from automatic Hindsight capture.
      * `"owner_memory"` is reserved for facts already in the owner's own memory/dossier.
+     * `"daemon"` is the daemon's own wording, such as the time, and needs no fence around it.
      */
-    trust?: "untrusted" | "owner_memory";
+    trust?: "untrusted" | "owner_memory" | "daemon";
   }): void {
     const call = this.calls.get(input.voiceSessionId);
     if (!call || call.closed || call.providerSessionId !== input.providerSessionId) return;
     const brief = trimmed(input.brief);
     if (!brief) return;
-    if (input.trust !== "owner_memory") {
+    const preserveCapture = input.trust === "owner_memory" || input.trust === "daemon";
+    if (!preserveCapture) {
       delete call.onStored;
       call.ordinary?.privateContext();
     }
     // Bound each complete, independently fenced append. Queue every part for
     // this same call so a broken socket never drops the end of a finding.
     const prompts = openAiPrompts(call.locale);
-    const preserveCapture = input.trust === "owner_memory";
-    const header = preserveCapture ? prompts.addMemoryHeader : prompts.addBackgroundHeader;
-    const end = preserveCapture ? prompts.addMemoryFooter : prompts.addBackgroundFooter;
+    const [header, end] =
+      input.trust === "daemon"
+        ? ["", ""]
+        : preserveCapture
+          ? [prompts.addMemoryHeader, prompts.addMemoryFooter]
+          : [prompts.addBackgroundHeader, prompts.addBackgroundFooter];
     const room = MAX_APPEND_CHARS - byteLength(header + end);
     // Pointer payloads have already been scrubbed and nonce-fenced. Escape
     // the outer wrapper only, not the inner opening and closing delimiters.
@@ -6733,13 +6749,10 @@ export class OpenAiLiveGateway {
     for (const [index, part] of parts.entries()) {
       call.background.push({
         content: header + part + end,
-        ...(input.volatile && {
-          volatile: true,
-          redactDiagnostic: true,
-          isCurrent: input.isCurrent,
-        }),
+        isCurrent: input.isCurrent,
+        ...(input.volatile && { volatile: true, redactDiagnostic: true }),
         preserveCapture,
-        ...(index === parts.length - 1 && input.onSent && { onSent: input.onSent }),
+        onSent: index === parts.length - 1 ? input.onSent : input.onPartial,
       });
     }
     this.flushBackground(call);
@@ -8275,24 +8288,27 @@ export class OpenAiLiveGateway {
   enqueueIdleNudge(input: {
     voiceSessionId: string;
     providerSessionId?: string;
-    content: string;
+    /** A function is asked again when it is about to be spoken, which can be much later. */
+    content: string | (() => string | undefined);
     /** The watched thing it is about: a newer update replaces one still waiting to be spoken. */
     key?: string;
   }): boolean {
     const call = this.calls.get(input.voiceSessionId);
     if (!call || call.closed) return false;
     if (input.providerSessionId && call.providerSessionId !== input.providerSessionId) return false;
-    const text = trimmed(input.content).slice(0, 800);
-    if (!text) return false;
+    const { content } = input;
+    const { watchIdleNudgeHeader: header, watchFooter: footer } = openAiPrompts(call.locale);
+    const text = () => {
+      const latest = trimmed(typeof content === "string" ? content : content()).slice(0, 800);
+      return latest && header + latest.replace(/>{3,}/gu, ">") + footer;
+    };
+    if (!text()) return false;
     const key = trimmed(input.key).slice(0, MAX_WATCH_KEY_CHARS) || undefined;
     if (key) this.supersedeWatch(call, key);
     // Standby and analysis mode suppress proactive nudges, while still superseding older updates.
     if (call.standby || call.analysis) return false;
     while (call.idleNudges.length >= 8) call.idleNudges.shift();
-    call.idleNudges.push({
-      ...(key ? { key } : {}),
-      text: `${openAiPrompts(call.locale).watchIdleNudgeHeader}${text.replace(/>{3,}/gu, ">")}${openAiPrompts(call.locale).watchFooter}`,
-    });
+    call.idleNudges.push({ key, text });
     this.scheduleIdleNudge(call);
     return true;
   }
@@ -8350,7 +8366,10 @@ export class OpenAiLiveGateway {
       this.scheduleIdleNudge(call);
       return;
     }
-    if (!this.append(call, "commentary", undefined, call.idleNudges[0]!.text)) {
+    let text: string | undefined;
+    while (call.idleNudges.length && !(text = call.idleNudges[0]!.text())) call.idleNudges.shift();
+    if (!text) return;
+    if (!this.append(call, "commentary", undefined, text)) {
       // Back off instead of retrying a failing sideband in a zero-delay loop.
       this.scheduleIdleNudge(call, this.timing.idleNudgeQuietMs);
       return;

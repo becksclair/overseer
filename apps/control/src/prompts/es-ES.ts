@@ -20,6 +20,7 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
     timeZone
       ? ` Fecha y hora local cuando se preparó este contexto (${timeZone}): ${formatted}.`
       : ` Fecha y hora local cuando se preparó este contexto: ${formatted}.`,
+  clockNow: (formatted) => `Fecha y hora local ahora: ${formatted}. Es solo para que lo sepas.`,
   conversationDeviceIdentity: (surface, detail, delivery, clock) =>
     `Dispositivo de conversación de Overseer: ${surface}.${detail}${delivery}${clock}`,
   directionsMacMaps:

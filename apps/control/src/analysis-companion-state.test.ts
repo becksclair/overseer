@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  analysisContextAtTurnRecordSchema,
   analysisSelectResultControlMessageSchema,
   emptyAnalysisCompanionLiveSnapshot,
   type AnalysisContextAtTurnRecord,
@@ -11,6 +12,7 @@ import {
   createLedgerCompanionProviders,
 } from "./analysis-companion-state.ts";
 import { AnalysisContextLedger } from "./analysis-context-ledger.ts";
+import { briefingSources } from "./live-context-briefing.ts";
 import { AnalysisTurnLedger } from "./analysis-turn-ledger.ts";
 
 const sampleSummary: AnalysisTurnSummary = {
@@ -529,7 +531,7 @@ describe("AnalysisCompanionStateManager", () => {
       analysis: false,
       register: "focused",
       usageRatio: 0.34,
-      tools: ["desktop_observe"],
+      tools: () => ["desktop_observe"],
       desktopAccessMode: "read",
       recallAvailable: true,
       video: { activeSource: "none", cameraActive: false },
@@ -637,6 +639,72 @@ describe("AnalysisCompanionStateManager", () => {
       expect(manager.getSelection(session)).toBeFalsy();
     } finally {
       ledger.close();
+      contextLedger.close();
+    }
+  });
+
+  test("the client accepts a turn with every source, and each keeps its own state", async () => {
+    const metrics = {
+      itemsAvailable: 0,
+      itemsDelivered: 0,
+      deliveries: 0,
+      bytesSent: 0,
+      itemsRepeated: 0,
+      bytesRepeated: 0,
+      itemsShared: 0,
+      superseded: 0,
+    };
+    const contextLedger = new AnalysisContextLedger(() => ({
+      personaId: "kate",
+      standby: false,
+      analysis: false,
+      desktopAccessMode: "off",
+      recallAvailable: true,
+      video: { activeSource: "camera", cameraActive: true },
+      expected: briefingSources,
+      ambient: {
+        startedAtMs: 0,
+        device: "watch",
+        firstSpeechMs: undefined,
+        sinceDaemonStart: undefined,
+        sources: {
+          groceries: { ...metrics, outcome: "offline", itemsAvailable: 2, itemsDelivered: 2 },
+          whatsapp: { ...metrics, outcome: "fresh", itemsAvailable: 1, itemsUnsent: 1 },
+          deviceCalendar: { ...metrics, outcome: "timeout" },
+          shopping: { ...metrics, outcome: "empty" },
+          card: { ...metrics, outcome: "disabled" },
+        },
+      },
+    }));
+    try {
+      contextLedger.lookup("s", "hindsight", { status: "failed" });
+      for (let i = 0; i < 20; i++) contextLedger.delivered("s", `task-${i}`, "TaskCompleted");
+      const turnId = contextLedger.capture("s")!;
+      const context = await createLedgerCompanionProviders({
+        getSessionState: () => {
+          throw new Error("Not used");
+        },
+        contextLedger,
+      }).getContextAtTurn("s", turnId);
+      expect(analysisContextAtTurnRecordSchema.parse(context)).toEqual(context!);
+      expect(context?.memory).toMatchObject({
+        hitCount: 2,
+        injectedCount: 1,
+        refs: [
+          { source: "groceries", injected: true, label: "groceries: offline, 2 held of 2" },
+          {
+            source: "whatsapp",
+            injected: false,
+            label: "whatsapp: fresh, 0 held of 1, update late",
+          },
+        ],
+      });
+      const note = context?.memory?.note;
+      expect(note).toContain("disabled: card");
+      expect(note).toContain("empty: shopping");
+      expect(note).toContain("timeout: deviceCalendar");
+      expect(note).toContain("failed: hindsight_lookup");
+    } finally {
       contextLedger.close();
     }
   });

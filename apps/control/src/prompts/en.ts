@@ -13,6 +13,7 @@ export interface ControlPrompts {
   readonly deviceDetail: (label: string) => string;
   readonly wristDelivery: string;
   readonly localClock: (formatted: string, timeZone?: string) => string;
+  readonly clockNow: (formatted: string) => string;
   readonly conversationDeviceIdentity: (
     surface: string,
     detail: string,
@@ -73,6 +74,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     timeZone
       ? ` Local date and time when this context was prepared (${timeZone}): ${formatted}.`
       : ` Local date and time when this context was prepared: ${formatted}.`,
+  clockNow: (formatted) => `Local date and time now: ${formatted}. This is only for you to know.`,
   conversationDeviceIdentity: (surface, detail, delivery, clock) =>
     `Overseer conversation device: ${surface}.${detail}${delivery}${clock}`,
   directionsMacMaps:

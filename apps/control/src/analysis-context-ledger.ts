@@ -1,27 +1,71 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { addDiagnosticSink, type DiagnosticFields } from "./diagnostic-note.ts";
 import { environmentSecrets, registerRuntimeSecret, sanitize } from "./diagnostic-sanitize.ts";
 import type { LiveVideoInspectionSnapshot } from "./analysis-tools.ts";
-import type { AmbientDelivery } from "./ambient-delivery.ts";
-import type { OwnerBriefingArea } from "./live-context-briefing.ts";
+import type {
+  AmbientOutcome,
+  AmbientSlots,
+  AmbientSource,
+  AmbientSourceMetrics,
+} from "./ambient-context.ts";
 
-export type AnalysisMemoryProvenanceEntry = {
-  refId: string;
-  source: string;
-  category?: string | null;
-  relevanceScore?: number | null;
-  injected: boolean;
-  reason?: string | null;
-  ageMs?: number | null;
+type AmbientSnapshot = ReturnType<AmbientSlots["snapshot"]>;
+
+/** One source of the call's context, as it stood when an answer started. */
+export type AnalysisSourceAtTurn = Partial<
+  Omit<AmbientSourceMetrics, "outcome" | "itemsDelivered">
+> & {
+  /** How its latest read ended. `not_ready` when no read had finished. */
+  outcome: AmbientOutcome | "not_ready";
+  /** Only when it differs from `outcome`. */
+  outcomeAtSpeech?: AmbientOutcome | "not_ready";
+  /**
+   * When what she held had reached her. `late` when current contents, or a withdrawal, had not.
+   * `before_answer` when the start of the caller's speech is unknown.
+   */
+  delivery: "nothing" | "before_speech" | "during_turn" | "before_answer" | "late";
+  itemsAvailable: number;
+  bytesAvailable: number;
+  /** Absent when the start of the caller's speech is unknown. */
+  itemsHeldAtSpeech?: number;
+  itemsHeldAtAnswer: number;
 };
-export type AnalysisMemoryProvenance = {
-  retrievalAttempted: boolean;
-  retrievalStatus: "hit" | "empty" | "skipped" | "failed" | "unavailable";
-  sourcesQueried: string[];
-  retrievedCount: number;
-  injectedCount: number;
-  filteredCount: number;
-  entries: AnalysisMemoryProvenanceEntry[];
+/** Times are milliseconds from the start of the call. */
+export type AnalysisAmbientAtTurn = Pick<
+  AmbientSnapshot,
+  "device" | "firstSpeechMs" | "sinceDaemonStart"
+> & {
+  speechMs?: number;
+  answerMs?: number;
+  /** Everything the sources sent in this call, up to this answer. */
+  sent: { bytes: number; bytesRepeated: number; itemsRepeated: number; superseded: number };
+  sources: Partial<Record<AmbientSource, AnalysisSourceAtTurn>>;
+};
+
+export type AnalysisLookupSource = "hindsight" | "background_lookup";
+type LookupStatus = "found" | "empty" | "failed" | "timeout";
+/** Lookups prompted by the conversation, counted over the call up to this answer. */
+export type AnalysisLookupsAtTurn = Record<LookupStatus, number> & {
+  /** How the latest one ended. `disabled` when none can run, `not_run` when none was needed yet. */
+  latest: LookupStatus | "disabled" | "not_run";
+  itemsFound: number;
+  /** Already known, irrelevant or over the limit, so never meant for her. */
+  itemsFiltered: number;
+  itemsSent: number;
+  bytesSent: number;
+  /** Sent to the current provider session since its last compaction. */
+  itemsHeldAtSpeech?: number;
+  itemsHeldAtAnswer: number;
+  lastAtMs?: number;
+  lastSentAtMs?: number;
+};
+/** Something that reached her only after the answer had started. */
+export type AnalysisLaterDelivery = {
+  source: AmbientSource | AnalysisLookupSource;
+  /** How many messages, or items for a lookup. */
+  deliveries: number;
+  /** From the start of the answer to the latest of them. */
+  latestAfterMs?: number;
 };
 export type AnalysisVisualContextAtTurn = {
   activeSource: "none" | "camera" | "screen";
@@ -45,8 +89,13 @@ export type AnalysisContextAtTurnRecord = {
   sessionId: string;
   capturedAt: string;
   capturedAtMs: number;
-  memory: AnalysisMemoryProvenance;
-  ambient?: ReturnType<AmbientDelivery["snapshot"]>;
+  /**
+   * When the caller began speaking. `voice` is the detected onset. `first_words` is the first
+   * transcript, which comes a little later. Null when the answer followed no observed speech.
+   */
+  speech: { startedAtMs: number; basis: "voice" | "first_words" } | null;
+  ambient?: AnalysisAmbientAtTurn;
+  lookups: Partial<Record<AnalysisLookupSource, AnalysisLookupsAtTurn>>;
   toolsAvailable: {
     boundCount: number;
     boundTools: string[];
@@ -84,31 +133,55 @@ type LiveContext = {
   standby: boolean;
   analysis: boolean;
   usageRatio?: number | null;
-  tools?: string[];
+  /** Called only for an answer, since listing them takes work. */
+  tools?: () => string[] | undefined;
   desktopAccessMode: "on" | "read" | "off";
   video: LiveVideoInspectionSnapshot;
-  briefing?: readonly OwnerBriefingArea[];
-  ambient?: AnalysisContextAtTurnRecord["ambient"];
+  ambient?: AmbientSnapshot;
+  /** Sources read for every call. One that has not reported is `not_ready`. */
+  expected?: readonly AmbientSource[];
+  providerSessionId?: string;
   recallAvailable: boolean;
 };
-type Source = "hindsight" | "background_lookup" | "late_briefing";
-type Retrieval = {
-  source: Source;
-  status: AnalysisMemoryProvenance["retrievalStatus"];
-  entries: AnalysisMemoryProvenanceEntry[];
-  selected: number;
-  filtered: number;
-  sent: boolean;
+type Lookup = {
+  status: LookupStatus;
+  selected?: number;
+  filtered?: number;
+  bytes?: number;
+  providerSessionId?: string;
+};
+type LookupTally = Omit<
+  AnalysisLookupsAtTurn,
+  "latest" | "itemsHeldAtSpeech" | "itemsHeldAtAnswer"
+> & {
+  latest: LookupStatus;
+  held: { providerSessionId?: string; items: number };
+};
+/** What had reached her when the caller began to speak. */
+type SpeechStart = {
   at: number;
+  basis: "voice" | "first_words";
+  replyId?: number;
+  used?: boolean;
+  sources: ReadonlyMap<
+    string,
+    Pick<AmbientSourceMetrics, "outcome" | "deliveries"> & { held: number }
+  >;
+  lookups: ReadonlyMap<AnalysisLookupSource, number>;
 };
 type ContextSnapshot = Omit<AnalysisContextAtTurnRecord, "turnId" | "turnSeq">;
+type Captured = { snapshot: ContextSnapshot; toolHash: string; callStartedAtMs?: number };
+type Turn = Omit<Captured, "snapshot"> & { record: AnalysisContextAtTurnRecord; replyId?: number };
 type Session = {
   seq: number;
   pendingResponse: boolean;
-  provisional?: { replyId: number; snapshot: ContextSnapshot; toolHash: string };
-  turns: { record: AnalysisContextAtTurnRecord; toolHash: string; replyId?: number }[];
+  /** The latest detected voice, until words confirm that the caller is speaking. */
+  onset?: SpeechStart;
+  speech?: SpeechStart;
+  provisional?: Captured & { replyId: number };
+  turns: Turn[];
   replyTurns: Map<number, string>;
-  retrievals: Retrieval[];
+  lookups: Map<AnalysisLookupSource, LookupTally>;
   results: Delivery[];
   compaction?: {
     lastCompactionAtMs: number;
@@ -129,30 +202,216 @@ function timing({ taskId, status, at }: Delivery, start: number): AnalysisTaskRe
   };
 }
 
+/** Whether she had anything to answer from. Holding something does not prove that she used it. */
 function grounding({
-  memory,
+  ambient,
+  lookups,
   visual,
   taskResultsTiming,
   unknowns,
 }: Pick<
   ContextSnapshot,
-  "memory" | "visual" | "taskResultsTiming" | "unknowns"
+  "ambient" | "lookups" | "visual" | "taskResultsTiming" | "unknowns"
 >): ContextSnapshot["evidenceGrounding"] {
-  if (
-    memory.injectedCount > 0 ||
+  const sources = Object.values(ambient?.sources ?? {});
+  const held =
     visual.frameAvailableAtTurn ||
-    taskResultsTiming.some((r) => r.arrivedBeforeSpeech)
-  )
-    return unknowns.length ? "partial_evidence" : "observed_evidence";
-  return unknowns.length ? "unknown" : "no_supporting_evidence";
+    taskResultsTiming.some((r) => r.arrivedBeforeSpeech) ||
+    [...sources, ...Object.values(lookups)].some((source) => source.itemsHeldAtAnswer > 0);
+  if (!held) return unknowns.length ? "unknown" : "no_supporting_evidence";
+  const incomplete = sources.some(
+    ({ outcome, delivery, partlySent }) =>
+      delivery === "late" || outcome === "overflow" || partlySent,
+  );
+  return unknowns.length || incomplete ? "partial_evidence" : "observed_evidence";
 }
 
+/** Outcomes that leave the present contents of a source unknown. The others are answers. */
+const unread = new Set<AnalysisSourceAtTurn["outcome"]>([
+  "not_ready",
+  "unavailable",
+  "timeout",
+  "offline",
+  "stale",
+  "cancelled",
+]);
+/** Nothing outside these fields leaves the slots. A counter at zero is left out. */
+const counters = [
+  "itemsUnsent",
+  "itemsOutdated",
+  "deliveries",
+  "bytesSent",
+  "itemsRepeated",
+  "bytesRepeated",
+  "itemsShared",
+  "superseded",
+] as const;
+const details = [
+  "readyMs",
+  "lastReadyMs",
+  "latencyMs",
+  "sentMs",
+  "lastSentMs",
+  "path",
+  "sentOutcome",
+] as const;
+/** By definition there is nothing usable, whatever an earlier read had found. */
+const withoutContents = new Set<AnalysisSourceAtTurn["outcome"]>([
+  "not_ready",
+  "unavailable",
+  "timeout",
+  "empty",
+  "cleared",
+  "disabled",
+]);
+
+function sourceAt(
+  source: AmbientSource,
+  metrics: AmbientSourceMetrics | undefined,
+  speech: SpeechStart | undefined,
+): AnalysisSourceAtTurn {
+  const outcome = metrics?.outcome ?? "not_ready";
+  const held = metrics?.itemsDelivered ?? 0;
+  const itemsAvailable = withoutContents.has(outcome) ? 0 : (metrics?.itemsAvailable ?? 0);
+  // These say nothing about whether what she holds still matches the source.
+  const comparable =
+    outcome !== "overflow" &&
+    outcome !== "not_ready" &&
+    outcome !== "unavailable" &&
+    outcome !== "timeout" &&
+    outcome !== "stale";
+  const behind = comparable && (metrics?.itemsUnsent ?? 0) + (metrics?.itemsOutdated ?? 0) > 0;
+  const before = speech?.sources.get(source);
+  const heldAtSpeech = speech && (before?.held ?? 0);
+  const outcomeAtSpeech = speech && (before?.outcome ?? "not_ready");
+  const reached = metrics?.deliveries !== (before?.deliveries ?? 0) || heldAtSpeech !== held;
+  const recorded = Object.fromEntries([
+    ...counters.flatMap((key) => (metrics?.[key] ? [[key, metrics[key]]] : [])),
+    ...details.flatMap((key) => (metrics?.[key] === undefined ? [] : [[key, metrics[key]]])),
+    ...(metrics?.partlySent ? [["partlySent", true]] : []),
+    ...(metrics?.deliveries && metrics.sentBeforeFirstSpeech !== undefined
+      ? [["sentBeforeFirstSpeech", metrics.sentBeforeFirstSpeech]]
+      : []),
+  ]) as Partial<AmbientSourceMetrics>;
+  return {
+    ...recorded,
+    outcome,
+    ...(outcomeAtSpeech && outcomeAtSpeech !== outcome && { outcomeAtSpeech }),
+    delivery: behind
+      ? "late"
+      : !held
+        ? "nothing"
+        : !speech
+          ? "before_answer"
+          : reached
+            ? "during_turn"
+            : "before_speech",
+    itemsAvailable,
+    bytesAvailable: itemsAvailable ? (metrics?.bytesAvailable ?? 0) : 0,
+    ...(heldAtSpeech !== undefined && { itemsHeldAtSpeech: heldAtSpeech }),
+    itemsHeldAtAnswer: held,
+  };
+}
+
+function ambientAt(
+  live: LiveContext,
+  at: number,
+  speech: SpeechStart | undefined,
+): AnalysisAmbientAtTurn | undefined {
+  const { ambient, expected = [] } = live;
+  if (!ambient) return;
+  const { device, firstSpeechMs, sinceDaemonStart, startedAtMs } = ambient;
+  const reported = Object.keys(ambient.sources) as AmbientSource[];
+  const sources: AnalysisAmbientAtTurn["sources"] = {};
+  const sent = { bytes: 0, bytesRepeated: 0, itemsRepeated: 0, superseded: 0 };
+  for (const source of new Set([...expected, ...reported])) {
+    const metrics = ambient.sources[source];
+    sources[source] = sourceAt(source, metrics, speech);
+    sent.bytes += metrics?.bytesSent ?? 0;
+    sent.bytesRepeated += metrics?.bytesRepeated ?? 0;
+    sent.itemsRepeated += metrics?.itemsRepeated ?? 0;
+    sent.superseded += metrics?.superseded ?? 0;
+  }
+  return {
+    device,
+    firstSpeechMs,
+    ...(speech && { speechMs: speech.at - startedAtMs }),
+    answerMs: at - startedAtMs,
+    sinceDaemonStart,
+    sent,
+    sources,
+  };
+}
+
+/** What later turns can add to. The start of speech is left out, as it belongs to its own turn. */
+const contextState = ({ ambient, lookups }: ContextSnapshot) =>
+  JSON.stringify([
+    Object.entries(ambient?.sources ?? {}).map(([source, state]) => [
+      source,
+      state.outcome,
+      state.itemsAvailable,
+      state.itemsHeldAtAnswer,
+      state.deliveries,
+    ]),
+    Object.entries(lookups).map(([source, state]) => [
+      source,
+      state.latest,
+      state.lastAtMs,
+      state.itemsSent,
+      state.itemsHeldAtAnswer,
+    ]),
+  ]);
+
+function deliveredAfter(turn: ContextSnapshot, now: ContextSnapshot): AnalysisLaterDelivery[] {
+  const later: AnalysisLaterDelivery[] = [];
+  const sources = Object.entries(now.ambient?.sources ?? {}) as [
+    AmbientSource,
+    AnalysisSourceAtTurn,
+  ][];
+  const answerMs = turn.ambient?.answerMs;
+  for (const [source, { deliveries = 0, lastSentMs }] of sources) {
+    const added = deliveries - (turn.ambient?.sources[source]?.deliveries ?? 0);
+    if (added > 0)
+      later.push({
+        source,
+        deliveries: added,
+        ...(answerMs !== undefined &&
+          lastSentMs !== undefined && { latestAfterMs: lastSentMs - answerMs }),
+      });
+  }
+  const lookups = Object.entries(now.lookups) as [AnalysisLookupSource, AnalysisLookupsAtTurn][];
+  for (const [source, { itemsSent, lastSentAtMs }] of lookups) {
+    const added = itemsSent - (turn.lookups[source]?.itemsSent ?? 0);
+    if (added > 0)
+      later.push({
+        source,
+        deliveries: added,
+        ...(lastSentAtMs !== undefined && { latestAfterMs: lastSentAtMs - turn.capturedAtMs }),
+      });
+  }
+  return later;
+}
+
+const noLookups = {
+  found: 0,
+  empty: 0,
+  failed: 0,
+  timeout: 0,
+  itemsFound: 0,
+  itemsFiltered: 0,
+  itemsSent: 0,
+  bytesSent: 0,
+};
 const retentionMs = 30 * 60_000;
 const maxItems = 64;
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 const identifier = (value: string) => (/^[\w:.-]{1,128}$/u.test(value) ? value : "unknown");
 const ratio = (value: unknown) =>
   typeof value === "number" && value >= 0 && value <= 1 ? value : null;
+
+/** A new provider session starts without what an earlier one was told. Analysis borrows the call. */
+const heldItems = ({ held }: LookupTally, live: LiveContext) =>
+  live.analysis || held.providerSessionId === live.providerSessionId ? held.items : 0;
 
 function visualAt(video: LiveVideoInspectionSnapshot, at: number): AnalysisVisualContextAtTurn {
   const { activeSource, cameraActive, latestFrame } = video;
@@ -173,7 +432,6 @@ function visualAt(video: LiveVideoInspectionSnapshot, at: number): AnalysisVisua
 /** Only metadata crosses this boundary. No event payload, tool arguments, frame, or instructions are copied. */
 export class AnalysisContextLedger {
   readonly #sessions = new Map<string, Session>();
-  readonly #salt = randomUUID();
   readonly #detach: () => void;
   #closed = false;
 
@@ -206,7 +464,7 @@ export class AnalysisContextLedger {
         pendingResponse: false,
         turns: [],
         replyTurns: new Map(),
-        retrievals: [],
+        lookups: new Map(),
         results: [],
         truncated: false,
       };
@@ -217,15 +475,48 @@ export class AnalysisContextLedger {
     this.#sessions.set(key, session);
     const cutoff = this.clock() - retentionMs;
     session.turns = session.turns.filter((t) => t.record.capturedAtMs >= cutoff);
-    if (
-      (session.results[0]?.at ?? Infinity) < cutoff ||
-      (session.retrievals[0]?.at ?? Infinity) < cutoff
-    ) {
+    if ((session.results[0]?.at ?? Infinity) < cutoff) {
       session.truncated = true;
       session.results = session.results.filter((r) => r.at >= cutoff);
-      session.retrievals = session.retrievals.filter((r) => r.at >= cutoff);
     }
     return session;
+  }
+
+  /**
+   * The provider detected the caller's voice. Words confirm it later, or it was only noise. Without
+   * that, her first words mark the start.
+   */
+  speechStarted(id: string, basis: SpeechStart["basis"] = "voice") {
+    const live = this.#closed ? undefined : this.sample(id);
+    if (!live || live.analysis) return;
+    const session = this.#session(id);
+    if (basis === "first_words" && session.onset) return;
+    session.onset = this.#speech(session, live, basis);
+  }
+
+  #speech(session: Session, live: LiveContext, basis: SpeechStart["basis"]): SpeechStart {
+    const { ambient } = live;
+    const { firstSpeechMs, startedAtMs } = ambient ?? {};
+    // The slots saw the first voice of the call, even when it came before the call was ready.
+    const first = basis === "first_words" && !session.speech && firstSpeechMs !== undefined;
+    const known = first && startedAtMs !== undefined;
+    return {
+      at: known ? startedAtMs + firstSpeechMs : this.clock(),
+      basis: known ? "voice" : basis,
+      sources: new Map(
+        Object.entries(ambient?.sources ?? {}).map(([source, metrics]) => {
+          const { outcome, deliveries, itemsDelivered, sentBeforeFirstSpeech } = metrics;
+          const later = first && deliveries > 0 && !sentBeforeFirstSpeech;
+          return [
+            source,
+            { outcome, deliveries: later ? 0 : deliveries, held: later ? 0 : itemsDelivered },
+          ];
+        }),
+      ),
+      lookups: new Map(
+        [...session.lookups].map(([source, tally]) => [source, heldItems(tally, live)]),
+      ),
+    };
   }
 
   // Gateway start_ms is relative to a replaceable provider leg. Use the daemon clock at the
@@ -243,9 +534,23 @@ export class AnalysisContextLedger {
     )
       return;
     const session = this.#session(id);
+    const replyId =
+      typeof fields.replyId === "number" && Number.isSafeInteger(fields.replyId)
+        ? fields.replyId
+        : undefined;
     if (type === "turn.discard" || type === "call.analysis" || fields.role === "user") {
       session.provisional = undefined;
       session.pendingResponse = type === "turn.start" && fields.role === "user";
+      if (session.pendingResponse) {
+        const live = session.onset ? undefined : this.sample(id);
+        const speech = session.onset ?? (live && this.#speech(session, live, "first_words"));
+        session.speech = speech && { ...speech, replyId };
+        session.onset = undefined;
+      } else if (type === "call.analysis" && session.speech) {
+        session.speech.used = true;
+        session.speech.replyId = undefined;
+        session.onset = undefined;
+      }
       return;
     }
     if (type === "call.compacted") {
@@ -254,14 +559,12 @@ export class AnalysisContextLedger {
         beforeRatio: ratio(fields.before),
         afterRatio: ratio(fields.after),
       };
+      // The sources send theirs again. Nothing repeats a lookup.
+      for (const tally of session.lookups.values()) tally.held.items = 0;
     } else if (fields.role === "assistant" && session.pendingResponse) {
       session.pendingResponse = false;
-      const replyId =
-        typeof fields.replyId === "number" && Number.isSafeInteger(fields.replyId)
-          ? fields.replyId
-          : undefined;
       if (fields.provisional) {
-        const current = this.#snapshot(id, session);
+        const current = this.#snapshot(id, session, this.#speechFor(session, replyId));
         if (
           replyId !== undefined &&
           current &&
@@ -281,14 +584,11 @@ export class AnalysisContextLedger {
     const seq = Number(turnId.split(":").at(-1));
     if (!Number.isSafeInteger(seq) || seq < 1 || turnId !== `turn:${id}:${seq}`) return;
     const session = this.#session(id);
-    const held = session.provisional;
-    if (held?.replyId === replyId) {
+    const { provisional } = session;
+    if (provisional?.replyId === replyId) {
+      const { snapshot, ...captured } = provisional;
       session.provisional = undefined;
-      session.turns.push({
-        replyId,
-        toolHash: held.toolHash,
-        record: { ...held.snapshot, turnId, turnSeq: seq },
-      });
+      session.turns.push({ ...captured, record: { ...snapshot, turnId, turnSeq: seq } });
       if (session.turns.length > maxItems) session.turns.shift();
     }
     session.replyTurns.delete(replyId);
@@ -304,35 +604,32 @@ export class AnalysisContextLedger {
     }
   }
 
-  /** The callback marks only a successful instructions append, not queue admission. */
-  retrieval(
-    id: string,
-    source: Source,
-    selected: number,
-    filtered = 0,
-    status: Retrieval["status"] = selected + filtered ? "hit" : "empty",
-  ) {
+  /** Counts one lookup. The callback marks a successful send, not admission to the queue. */
+  lookup(id: string, source: AnalysisLookupSource, lookup: Lookup) {
     if (this.#closed) return;
+    const { status, selected = 0, filtered = 0, bytes = 0, providerSessionId } = lookup;
     const session = this.#session(id);
-    const entries = Array.from({ length: Math.min(maxItems, selected + filtered) }, (_, i) => ({
-      refId: hash(randomUUID()),
-      source,
-      injected: false,
-      reason: i < selected ? "pending_delivery" : "filtered",
-    }));
-    const batch = { source, status, entries, at: this.clock(), selected, filtered, sent: false };
-    session.retrievals.push(batch);
-    if (session.retrievals.length > maxItems) {
-      session.retrievals.shift();
-      session.truncated = true;
-    }
+    const tally: LookupTally = session.lookups.get(source) ?? {
+      ...noLookups,
+      latest: status,
+      held: { items: 0 },
+    };
+    session.lookups.set(source, tally);
+    tally.latest = status;
+    tally[status]++;
+    tally.itemsFound += selected + filtered;
+    tally.itemsFiltered += filtered;
+    tally.lastAtMs = this.clock();
+    let sent = false;
     return () => {
-      batch.sent = true;
-      for (const entry of entries)
-        if (entry.reason === "pending_delivery") {
-          entry.injected = true;
-          entry.reason = "injected";
-        }
+      if (sent) return;
+      sent = true;
+      tally.itemsSent += selected;
+      tally.bytesSent += bytes;
+      tally.lastSentAtMs = this.clock();
+      if (tally.held.providerSessionId !== providerSessionId)
+        tally.held = { providerSessionId, items: 0 };
+      tally.held.items += selected;
     };
   }
 
@@ -363,73 +660,66 @@ export class AnalysisContextLedger {
     }
   }
 
-  #memory(id: string, session: Session, live: LiveContext): AnalysisMemoryProvenance {
-    const startup = (live.briefing ?? []).map((area) => {
-      const source = `owner_briefing:${area}`;
-      return {
-        refId: hash(`${this.#salt}:${id}:${source}`),
-        source,
-        injected: true,
-        reason: "injected",
-      };
-    });
-    const { retrievals } = session;
-    // Bound item detail independently of totals. Preserve startup coverage and newest references.
-    const entries = [...startup, ...retrievals.flatMap((r) => r.entries).slice(-maxItems)];
-    let retrievedCount = startup.length;
-    let injectedCount = startup.length;
-    let filteredCount = 0;
-    for (const batch of retrievals) {
-      retrievedCount += batch.selected + batch.filtered;
-      filteredCount += batch.filtered;
-      if (batch.sent) injectedCount += batch.selected;
-    }
-    let retrievalStatus: AnalysisMemoryProvenance["retrievalStatus"] = "skipped";
-    if (startup.length) retrievalStatus = "hit";
-    else if (!live.recallAvailable) retrievalStatus = "unavailable";
-    else if (live.briefing) retrievalStatus = "empty";
-    return {
-      retrievalAttempted: !!(retrievals.length || live.briefing),
-      retrievalStatus: retrievals.at(-1)?.status ?? retrievalStatus,
-      sourcesQueried: [
-        ...new Set([...startup.map((e) => e.source), ...retrievals.map((r) => r.source)]),
-      ],
-      retrievedCount,
-      injectedCount,
-      filteredCount,
-      entries,
-    };
+  /** The speech an answer responds to. A later readout without new speech has none. */
+  #speechFor({ speech }: Session, replyId?: number) {
+    if (!speech || (speech.used && (replyId === undefined || speech.replyId !== replyId))) return;
+    if (replyId !== undefined && speech.replyId !== undefined && speech.replyId !== replyId) return;
+    speech.used = true;
+    return speech;
   }
 
-  #snapshot(id: string, session: Session) {
+  #lookups({ lookups }: Session, live: LiveContext, speech?: SpeechStart) {
+    const result: AnalysisContextAtTurnRecord["lookups"] = {};
+    for (const [source, tally] of lookups) {
+      const { held: _, ...counts } = tally;
+      result[source] = {
+        ...counts,
+        ...(speech && { itemsHeldAtSpeech: speech.lookups.get(source) ?? 0 }),
+        itemsHeldAtAnswer: heldItems(tally, live),
+      };
+    }
+    result.hindsight ??= {
+      ...noLookups,
+      latest: live.recallAvailable ? "not_run" : "disabled",
+      itemsHeldAtAnswer: 0,
+    };
+    return result;
+  }
+
+  #snapshot(id: string, session: Session, speech?: SpeechStart): Captured | undefined {
     const at = this.clock();
     const live = this.sample(id);
     if (!live) return;
-    const tools = [...new Set(live.tools?.map(identifier))].toSorted();
-    const memory = this.#memory(id, session, live);
+    const boundTools = live.tools?.();
+    const tools = [...new Set(boundTools?.map(identifier))].toSorted();
+    const ambient = ambientAt(live, at, speech);
+    const lookups = this.#lookups(session, live, speech);
     const visual = visualAt(live.video, at);
     const unknowns: string[] = [];
-    if (!live.tools) unknowns.push("tool_binding_unavailable");
+    if (!boundTools) unknowns.push("tool_binding_unavailable");
     if (!live.register) unknowns.push("register_unobserved");
     if (live.usageRatio == null) unknowns.push("live_context_usage_unobserved");
-    if (!live.recallAvailable) unknowns.push("hindsight_unavailable");
-    if (memory.retrievalStatus === "failed") unknowns.push("retrieval_failed");
-    if (memory.entries.length < memory.retrievedCount) unknowns.push("memory_references_omitted");
-    if (memory.retrievedCount > memory.injectedCount + memory.filteredCount)
-      unknowns.push("delivery_pending");
+    for (const [source, { outcome }] of Object.entries(ambient?.sources ?? {}))
+      if (unread.has(outcome)) unknowns.push(`${source}:${outcome}`);
+    for (const [source, { failed, timeout }] of Object.entries(lookups))
+      if (failed + timeout) unknowns.push(`${source}:lookup_failed`);
     if (visual.stale) unknowns.push("fresh_frame_unavailable");
     if (session.truncated) unknowns.push("history_incomplete");
     const evidence = {
-      memory,
+      ...(ambient && { ambient }),
+      lookups,
       visual,
       unknowns,
       taskResultsTiming: session.results.map((result) => timing(result, at)),
     };
+    const held = Object.entries(ambient?.sources ?? {}).filter(
+      ([, { itemsHeldAtAnswer }]) => itemsHeldAtAnswer > 0,
+    );
     const snapshot: ContextSnapshot = {
       sessionId: identifier(id),
       capturedAt: new Date(at).toISOString(),
       capturedAtMs: at,
-      ...(live.ambient && { ambient: live.ambient }),
+      speech: speech ? { startedAtMs: speech.at, basis: speech.basis } : null,
       ...evidence,
       evidenceGrounding: grounding(evidence),
       toolsAvailable: {
@@ -444,8 +734,8 @@ export class AnalysisContextLedger {
           : [
               `persona:${identifier(live.personaId)}`,
               `register:${identifier(live.register ?? "unknown")}`,
-              ...memory.sourcesQueried.filter((s) => s.startsWith("owner_briefing:")),
-              ...(session.retrievals.some((r) => r.sent && r.selected > 0)
+              ...held.map(([source]) => `owner_briefing:${source}`),
+              ...(Object.values(lookups).some((lookup) => lookup.itemsHeldAtAnswer > 0)
                 ? ["background_brief"]
                 : []),
             ]),
@@ -458,13 +748,17 @@ export class AnalysisContextLedger {
         liveContextUsageRatio: ratio(live.usageRatio),
       },
     };
-    return { snapshot: this.#safe(snapshot), toolHash: hash(JSON.stringify(tools)) };
+    return {
+      snapshot: this.#safe(snapshot),
+      toolHash: hash(JSON.stringify(tools)),
+      callStartedAtMs: live.ambient?.startedAtMs,
+    };
   }
 
   capture(id: string, turnId?: string, options?: { replyId?: number; allowFollowUp?: boolean }) {
     if (this.#closed) return;
     const session = this.#session(id);
-    const current = this.#snapshot(id, session);
+    const current = this.#snapshot(id, session, this.#speechFor(session, options?.replyId));
     if (!current || current.snapshot.instructionCategories.includes("analysis")) return;
     const seq = turnId === undefined ? session.seq + 1 : Number(turnId.split(":").at(-1));
     const allowSame = options?.allowFollowUp === true && turnId !== undefined && seq >= 1;
@@ -476,14 +770,11 @@ export class AnalysisContextLedger {
     )
       return;
     if (seq > session.seq) session.seq = seq;
-    const record = {
-      ...current.snapshot,
-      turnSeq: seq,
-      turnId: `turn:${current.snapshot.sessionId}:${seq}`,
-    };
+    const { snapshot, ...captured } = current;
+    const record = { ...snapshot, turnSeq: seq, turnId: `turn:${snapshot.sessionId}:${seq}` };
     session.turns.push({
+      ...captured,
       record,
-      toolHash: current.toolHash,
       ...(options?.replyId !== undefined ? { replyId: options.replyId } : {}),
     });
     if (session.turns.length > maxItems) session.turns.shift();
@@ -498,6 +789,8 @@ export class AnalysisContextLedger {
     atTurn: AnalysisContextAtTurnRecord | null;
     now?: ContextSnapshot;
     diffFromNow?: Record<string, boolean>;
+    /** Too late for this answer. Kept apart, so the turn itself never changes. */
+    deliveredLater?: AnalysisLaterDelivery[];
     unknowns: string[];
   } {
     const session = !this.#closed && this.#sessions.has(hash(id)) ? this.#session(id) : undefined;
@@ -523,9 +816,11 @@ export class AnalysisContextLedger {
       atTurn.visual.cameraActive !== now.visual.cameraActive ||
       atTurn.visual.lastFrameTimestampMs !== now.visual.lastFrameTimestampMs ||
       atTurn.visual.stale !== now.visual.stale;
+    const sameCall = current.callStartedAtMs === turn.callStartedAtMs;
     return this.#safe({
       ...result,
       now,
+      ...(sameCall && { deliveredLater: deliveredAfter(atTurn, now) }),
       diffFromNow: {
         visualChanged,
         toolsChanged: current.toolHash !== turn.toolHash,
@@ -533,11 +828,7 @@ export class AnalysisContextLedger {
         newTaskResultsArrived:
           atTurn.unknowns.includes("later_results_omitted") ||
           atTurn.taskResultsTiming.some((r) => !r.arrivedBeforeSpeech),
-        memoryStatusChanged:
-          atTurn.memory.retrievalStatus !== now.memory.retrievalStatus ||
-          atTurn.memory.retrievedCount !== now.memory.retrievedCount ||
-          atTurn.memory.injectedCount !== now.memory.injectedCount ||
-          atTurn.memory.filteredCount !== now.memory.filteredCount,
+        contextChanged: contextState(atTurn) !== contextState(now),
         desktopAccessChanged:
           atTurn.toolsAvailable.desktopAccessMode !== now.toolsAvailable.desktopAccessMode,
       },

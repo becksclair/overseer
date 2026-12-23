@@ -1098,16 +1098,42 @@ sections of `00 System/Now.md` and open items in `Groceries.md` and `Shopping.md
 they are embedded in `Home.md`. Other links stay private. This setting grants no general
 note tool or phone-line access. Remove the setting and restart to disable it.
 
+Each source reaches the call by itself, so a slow one never holds back the others. A saved
+profile opens the call at once while Hindsight refreshes it, and only what changed follows.
+
+Her day stays current while you talk. Each time you start to speak the daemon confirms the notes.
+If two minutes have passed, it also asks Google Calendar and WhatsApp again and tells her the
+time. New messages and changes on a shared device calendar arrive as they happen. She receives
+only the difference, in silence: a moved event replaces the old time, and an item you check off
+or remove is marked as done. The plans of a calendar you stop sharing are withdrawn and not
+called cancelled. Nothing runs while nobody speaks, and nothing is written to disk. The public
+personas receive none of this.
+
+The next private call also learns what changed since the last one in the calendars and the open
+items of the notes. Kate and Marta share this memory. It lives in the daemon and is forgotten
+when the daemon restarts or you delete a session.
+
 On Android and iPad enable **Share calendar in private OpenAI calls** and grant calendar
 access. Android uses visible calendars. On iPad use **Choose calendars** to select the
-calendars to share. Each supported private mobile connection sends one snapshot with titles
-and times from two days ago through three days ahead, including all-day dates. There is
-no calendar polling. Turn sharing off before the next call to stop sending snapshots.
+calendars to share. Each supported private mobile connection sends a snapshot with titles
+and times from two days ago through three days ahead, including all-day dates. While that
+call is live, an edited, moved or deleted event sends a fresh snapshot within about two
+seconds. The device neither reads nor watches the calendar outside these calls and never
+polls it. Turn sharing off at any time, also during a call, to withdraw what was shared.
 
-Analysis mode can inspect source readiness, delivery path, elapsed milliseconds and whether
-the card arrived before the first detected speech with `inspect_context_at_turn`. Its running
-count covers spoken calls with a configured card since daemon startup. Measurements exclude
-note text, event titles, messages and card contents.
+Ask in Analysis mode what she knew at any earlier turn. `inspect_context_at_turn` keeps a record
+for each answer that later deliveries never change:
+
+- How each source ended. An empty, disabled, failed, slow, outdated, oversized or unfinished
+  source stays distinct, as does a copy used from cache or after a failed refresh.
+- What she held when you began speaking, what reached her before the answer and what was late.
+- Items and bytes available, sent and repeated, read times and replaced updates.
+- Memory and background lookups made during the call, including how many failed.
+
+It also counts spoken calls per device since the daemon started, and how many had the owner card
+before the first word. The count covers calls with a configured card. A media reconnect or a visit
+to Analysis mode does not count again. Records stay in daemon memory for 30 minutes at most and
+end with the call. They hold no note text, event titles, messages, names or IDs from a source.
 
 ### Read an exact Obsidian note
 

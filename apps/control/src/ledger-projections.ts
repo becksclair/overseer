@@ -43,6 +43,31 @@ export function latestSessionOwnerEventId(database: Database, sessionId: string)
   return latestEvent(database, sessionId)?.eventId ?? null;
 }
 
+/**
+ * Whether the owner set by that event still holds the session. A client that reconnects reports
+ * ready again, which changes nothing. Handing the session away and back is a new owner.
+ */
+export function ownsSessionSince(
+  database: Database,
+  sessionId: string,
+  ownerEventId: string | null,
+): boolean {
+  if (ownerEventId === null) return latestSessionOwnerEventId(database, sessionId) === null;
+  return (
+    database
+      .query<{ held: number }, [string, string]>(
+        `SELECT 1 AS held FROM session_events AS taken
+        WHERE taken.event_id = ?2 AND taken.session_id = ?1 AND NOT EXISTS (
+          SELECT 1 FROM session_events INDEXED BY session_events_type
+          WHERE session_id = ?1 AND event_type IN ('SessionReady', 'SessionOwnerChanged')
+            AND sequence > taken.sequence
+            AND envelope_json ->> '$.payload.owner' IS NOT taken.envelope_json ->> '$.payload.owner'
+        )`,
+      )
+      .get(sessionId, ownerEventId) !== null
+  );
+}
+
 export function latestSessionOwner(database: Database, sessionId: string): SessionOwner | null {
   const event = latestEvent(database, sessionId);
   if (!event || (event.type !== "SessionReady" && event.type !== "SessionOwnerChanged"))

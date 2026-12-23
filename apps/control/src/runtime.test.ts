@@ -1,4 +1,4 @@
-import { AmbientDelivery } from "./ambient-delivery.ts";
+import { AmbientSlots } from "./ambient-context.ts";
 import { liveStandingGuidance } from "./standing-instructions.ts";
 import { describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
@@ -822,14 +822,16 @@ describe("local context at call startup", () => {
   });
 
   test.each([
-    ["t3", "phone"],
-    ["brain", "phone"],
-    ["brain", "ipad"],
+    ["t3", "phone", true],
+    ["brain", "phone", true],
+    ["brain", "ipad", true],
+    ["brain", "phone", false],
   ] as const)(
-    "startup WhatsApp unread enriches Kate and the foreground operator without requiring locality (%s, %s)",
-    async (driver, surface) => {
+    "startup WhatsApp unread enriches Kate and the foreground operator without requiring locality (%s, %s, live context %p)",
+    async (driver, surface, liveContextEnabled) => {
       const fixture = await localCallFixture(
         {
+          liveContextEnabled,
           startupReads: true,
           fetchLocalWeather: async () => undefined,
         },
@@ -1349,7 +1351,7 @@ describe("local context at call startup", () => {
 
   test("queued late profile is withdrawn after a companion rejection", async () => {
     const delayed = Promise.withResolvers<"fresh">();
-    let entries = [{ text: "Photographs birds", authority: "generated" as const }];
+    let entries: { text: string; authority: "generated" }[] = [];
     const fixture = await localCallFixture({
       liveContextPreconnectBudgetMs: 5,
       hindsight: {
@@ -1364,6 +1366,7 @@ describe("local context at call startup", () => {
     try {
       const call = await fixture.begin();
       expect((await call.signal("POST")).ok).toBeTrue();
+      entries = [{ text: "Photographs birds", authority: "generated" }];
       delayed.resolve("fresh");
       await until(() =>
         fixture.gateway.backgrounds.some((item) => item.brief.includes("Photographs birds")),
@@ -1387,10 +1390,10 @@ describe("local context at call startup", () => {
     });
     const { runtime, gateway, operator } = fixture;
     numberProviderSessions(gateway);
-    const spoken = new Set<AmbientDelivery>();
-    const original = AmbientDelivery.prototype.firstSpeech;
-    const speech = spyOn(AmbientDelivery.prototype, "firstSpeech").mockImplementation(function (
-      this: AmbientDelivery,
+    const spoken = new Set<AmbientSlots>();
+    const original = AmbientSlots.prototype.firstSpeech;
+    const speech = spyOn(AmbientSlots.prototype, "firstSpeech").mockImplementation(function (
+      this: AmbientSlots,
     ) {
       spoken.add(this);
       original.call(this);
@@ -1402,7 +1405,11 @@ describe("local context at call startup", () => {
       operatorFinish(worker, "unread-1-done");
       await until(() => gateway.backgrounds.length === 1);
 
-      runtime.sceneSpeechStarted({ voiceSessionId: "voice-1", providerSessionId: "rtc_voice_1" });
+      runtime.sceneSpeechStarted({
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_1",
+        basis: "voice",
+      });
       // Simulate Android media-recovery hangup + replacement SDP POST on the same logical call.
       const endRes = await openAiCall(runtime, "DELETE", {
         connectionEpoch,
@@ -1411,18 +1418,24 @@ describe("local context at call startup", () => {
       });
       expect(endRes.ok).toBeTrue();
       expect((await call("POST", connectionEpoch, voiceCallId)).ok).toBeTrue();
-      await until(() => gateway.backgrounds.length === 2);
-      runtime.sceneSpeechStarted({ voiceSessionId: "voice-1", providerSessionId: "rtc_voice_2" });
+      runtime.sceneSpeechStarted({
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_2",
+        basis: "voice",
+      });
       expect(spoken.size).toBe(1);
       expect(gateway.backgrounds[0]!.providerSessionId).toBe("rtc_voice_1");
-      expect(gateway.backgrounds[1]!.providerSessionId).toBe("rtc_voice_2");
-      expect(gateway.backgrounds[1]!.brief).toBe(gateway.backgrounds[0]!.brief);
+      // The new session opens with it, so it does not follow again.
+      expect(gateway.created.at(-1)!.persona.effectiveLiveInstructions).toContain(
+        "Mom (1 unread, 14:55): call me later",
+      );
+      expect(gateway.backgrounds).toHaveLength(1);
       expect(worker.actions.filter((action) => action.kind === "prompt")).toHaveLength(1);
 
       // Operator background only includes the unread brief once.
       await runtime.handleOpenAiFunctionCall({
         voiceSessionId: "voice-1",
-        providerSessionId: gateway.backgrounds[1]!.providerSessionId,
+        providerSessionId: "rtc_voice_2",
         providerCallId: "after-recovery",
         name: "delegate_to_operator",
         instruction: "Check what Mom said",
@@ -1622,7 +1635,7 @@ describe("local context at call startup", () => {
         voiceSessionId: "voice-1",
         providerSessionId: "rtc_voice_1",
       });
-      await until(() => gateway.backgrounds.some((item) => item.brief.includes("as_of=refresh")));
+      await until(() => gateway.backgrounds.some((item) => item.brief.includes("walking")));
       const pending = gateway.backgrounds.slice();
       const deliverable = () =>
         pending

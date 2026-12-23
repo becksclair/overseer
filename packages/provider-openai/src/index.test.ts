@@ -45,6 +45,7 @@ function harness(
   options: {
     language?: "en" | "es-ES";
     onPhoneSceneCommand?: LiveGatewayOptions["onPhoneSceneCommand"];
+    onSceneSpeechStarted?: LiveGatewayOptions["onSceneSpeechStarted"];
     recordCalls?: boolean;
     sessionChannel?: "standard" | "phone_call";
     callDirection?: "outbound" | "inbound";
@@ -101,6 +102,7 @@ function harness(
   const gateway = new OpenAiLiveGateway({
     apiKey: "key",
     onPhoneSceneCommand: options.onPhoneSceneCommand,
+    onSceneSpeechStarted: options.onSceneSpeechStarted,
     timing: { ...TIMING, ...options.timing },
     ...(options.recordCalls ? { recordCalls: true } : {}),
     ...(options.audioControlFlags ? { audioControlFlags: options.audioControlFlags } : {}),
@@ -266,6 +268,26 @@ function dialogueHarness(options: Parameters<typeof harness>[0] = {}) {
   }
   return { ...live, settled, speak, pair };
 }
+
+test("each caller turn starts with its first words when Live announces no voice", async () => {
+  const starts: string[] = [];
+  const live = harness({
+    timing: { userTurnGapMs: 20 },
+    onSceneSpeechStarted: ({ basis }) => starts.push(basis),
+  });
+  await live.start();
+  live.say(" ");
+  expect(starts).toEqual([]);
+  live.say("Are we");
+  live.say(" still on for lunch?");
+  live.reply("We are.");
+  expect(starts).toEqual(["first_words"]);
+  await Bun.sleep(60);
+  live.say("And after?");
+  expect(starts).toEqual(["first_words", "first_words"]);
+  live.push({ type: "session.input_audio.speech_started" });
+  expect(starts.at(-1)).toBe("voice");
+});
 
 describe("ordinary Live dialogue settlement", () => {
   test.each([
@@ -1582,6 +1604,34 @@ describe("OpenAiLiveGateway", () => {
     expect(spoken[0]).toContain("Fix finished its run.");
     expect(spoken.join("\n")).not.toContain("waiting on your approval");
     expect(spoken[1]).toContain("CI is green.");
+  });
+
+  test("what no longer holds when its turn comes is neither spoken nor given to her", async () => {
+    const live = harness();
+    await live.start();
+    const call = { voiceSessionId: "voice-1", providerSessionId: "live_1" };
+    let isCurrent = true;
+    live.state.activeTask = "Busy";
+    live.push({ type: "session.output_transcript.delta", delta: "Well", start_ms: 0, end_ms: 100 });
+    for (const [text, holds] of [
+      ["Old news", () => isCurrent],
+      ["Good news", () => true],
+    ] as const) {
+      expect(
+        live.gateway.enqueueIdleNudge({ ...call, content: () => (holds() ? text : "") }),
+      ).toBeTrue();
+      live.gateway.addBackground({ ...call, brief: text, isCurrent: holds });
+    }
+    isCurrent = false;
+    live.state.activeTask = undefined;
+    await Bun.sleep(200);
+    for (const kind of ["commentary", "instructions"] as const) {
+      const given = live.appends(kind).map((frame) => String(frame.content));
+      expect(given.filter((content) => content.includes("news"))).toEqual([
+        expect.stringContaining("Good news"),
+      ]);
+    }
+    expect(live.gateway.enqueueIdleNudge({ ...call, content: () => "" })).toBeFalse();
   });
 
   test("state restated after a compaction is read when it is sent, not when it was queued", async () => {

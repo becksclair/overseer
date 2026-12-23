@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { AmbientItem } from "./ambient-context.ts";
 import { z } from "zod";
 import { PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS, type WhatsAppAudio } from "@overseer/protocol";
 import type { Ledger } from "./ledger.ts";
@@ -181,10 +182,19 @@ async function inbox(
   return updates;
 }
 
-export async function whatsappStartup(
+/** A message as the voice model reads it. An edit or a finished transcript changes its version. */
+export const whatsappText = (u: WhatsAppUpdate) => u.title + " · " + u.summary;
+
+export const whatsappItem = (u: WhatsAppUpdate, actionable = false): AmbientItem => ({
+  key: u.key,
+  text: (actionable ? "May need a reply · " : "") + [u.time, u.title, u.summary].join(" · "),
+  version: u.key + "\n" + u.summary,
+});
+
+export async function whatsappUnread(
   read: WhatsAppRead,
   onError?: (error: unknown) => void,
-  onReady?: (delta: string) => void,
+  onReady?: (items: AmbientItem[]) => void,
 ) {
   const signal = AbortSignal.timeout(20_000);
   const load = async (actionable: boolean) => {
@@ -196,23 +206,18 @@ export async function whatsappStartup(
       return inbox(read, actionable, signal);
     }
   };
-  const facts = new Map<string, string>();
+  const facts = new Map<string, AmbientItem>();
   const publish = async (actionable: boolean) => {
     const updates = await load(actionable);
-    const delta: string[] = [];
-    for (const u of updates) {
-      const line =
-        (actionable ? "May need a reply · " : "") + [u.time, u.title, u.summary].join(" · ");
-      if (!facts.has(u.key)) delta.push(line);
-      if (actionable || !facts.has(u.key)) facts.set(u.key, line);
-    }
-    if (delta.length) onReady?.(delta.join("\n"));
+    for (const u of updates)
+      if (actionable || !facts.has(u.key)) facts.set(u.key, whatsappItem(u, actionable));
+    if (updates.length) onReady?.([...facts.values()]);
   };
   const results = await Promise.allSettled([publish(false), publish(true)]);
   for (const result of results) if (result.status === "rejected") onError?.(result.reason);
   return {
     completed: results.every((r) => r.status === "fulfilled"),
-    brief: [...facts.values()].join("\n"),
+    items: [...facts.values()],
   };
 }
 

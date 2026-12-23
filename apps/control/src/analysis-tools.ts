@@ -311,8 +311,13 @@ const contextArgs = z.strictObject({
 });
 const inspectContextTool = {
   name: "inspect_context_at_turn",
-  description:
-    "What was available when an ordinary spoken answer started? Use at most one selector (default selected companion turn, otherwise latest). Compare with now by default. Tools are normal operator bindings, not proof of use. Memory counts retained briefing areas/items; status is latest lookup. Ambient timings are milliseconds since briefing preparation. Compare source ready times to successful sends and cardBeforeFirstSpeech. An absent speech marker is unknown. Positive task deltas are later deliveries, not evidence for that answer.",
+  description: [
+    "What did she have when the caller began speaking, and when her answer started? Use at most one selector (default selected companion turn, otherwise latest). Compares with now by default. A recorded turn never changes. deliveredLater lists what came too late for it.",
+    "Source outcomes: fresh, unchanged or cached have contents. empty was read and has none. cleared was withdrawn. disabled is off, not a failure. unavailable failed. timeout was too slow. offline failed but an earlier copy is in use. stale is too old to call current. overflow was too big to send. cancelled was overtaken by a change. not_ready had not finished. A source not listed never reported.",
+    "delivery says when what she held reached her: before_speech, during_turn (before the answer), before_answer (start of speech unknown), late if newer contents or a withdrawal had not reached her, or nothing. A first_words speech basis runs slightly after the real onset.",
+    "latencyMs is a duration. Other source times count from call start. Bytes sent include repeats. Shared items came from another source. Superseded updates were never sent. Counts of zero are left out.",
+    "lookups are searches prompted by the conversation. sinceDaemonStart counts spoken calls per device with the owner card before the first word. Holding something or having a tool does not prove use.",
+  ].join(" "),
   inputSchema: contextArgs,
   validateRawArguments: true as const,
 };
@@ -1979,6 +1984,10 @@ export function createAnalysisToolBinding(deps: AnalysisToolDeps): OperatorToolB
         const enrich = (record: Omit<typeof inspected.atTurn, "turnId" | "turnSeq">) => ({
           ...record,
           localTime: local(record.capturedAtMs),
+          speech: record.speech && {
+            ...record.speech,
+            localTime: local(record.speech.startedAtMs),
+          },
           visual: {
             ...record.visual,
             lastFrameLocalTime: local(record.visual.lastFrameTimestampMs),

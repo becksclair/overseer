@@ -2430,6 +2430,7 @@ describe("sending work back to the operator", () => {
         voiceSessionId: "voice-1",
         providerSessionId: "rtc_voice_1",
         brief: "Inma's birthday is Saturday 29 November (calendar)",
+        isCurrent: expect.any(Function),
       });
       expect(background.actions).toHaveLength(1);
       // The main work and the record are untouched.

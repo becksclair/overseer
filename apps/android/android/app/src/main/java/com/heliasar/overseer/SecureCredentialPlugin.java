@@ -129,6 +129,7 @@ public class SecureCredentialPlugin extends Plugin {
     private Runnable retry;
     private Runnable handshakeDeadline;
     private volatile WebSocket controlSocket;
+    private CallCalendarWatch callCalendar;
     private final ConnectivityManager.NetworkCallback networkChanges = new ConnectivityManager.NetworkCallback() {
         @Override public void onAvailable(@NonNull Network network) {
             synchronized (SecureCredentialPlugin.this) {
@@ -391,6 +392,7 @@ public class SecureCredentialPlugin extends Plugin {
         if (!callbackState.finishControl(generation)) return false;
         if (controlSocket != null && controlSocket != socket) return false;
         controlSocket = null;
+        stopCallCalendar();
         withdrawScreen();
         return true;
     }
@@ -867,16 +869,22 @@ public class SecureCredentialPlugin extends Plugin {
             .put("permission", CallCalendar.permitted(getContext()) ? "allowed" : "off"));
     }
 
-    private void sendCallCalendar(WebSocket socket, long generation, ControlResume target) {
+    private void watchCallCalendar(WebSocket socket, long generation, ControlResume target) {
         if (!target.takeCalendarRequest()) return;
         int epoch = target.epoch;
         String callId = target.voiceCallId;
-        CallCalendar.snapshot(getContext().getApplicationContext(), target.sessionId, epoch, text -> {
+        stopCallCalendar();
+        callCalendar = CallCalendar.watch(getContext().getApplicationContext(), target.sessionId, epoch, (frame, shared) -> {
             synchronized (this) {
-                if (currentPhoneAction(socket, generation, target, epoch) && callId.equals(target.voiceCallId))
-                    socket.send(text);
+                return currentPhoneAction(socket, generation, target, epoch) && callId.equals(target.voiceCallId)
+                    && socket.send(frame);
             }
         });
+    }
+
+    private void stopCallCalendar() {
+        if (callCalendar != null) callCalendar.stop();
+        callCalendar = null;
     }
 
     private boolean hasActiveOpenAiCall(ControlResume target) {
@@ -2096,6 +2104,7 @@ public class SecureCredentialPlugin extends Plugin {
                             }
                             if ("session".equals(type) && target.session(value,
                                 socket.request().header("X-Client-Id"))) {
+                                stopCallCalendar();
                                 callbackState.advanceActiveCallEpoch(target.sessionId, target.epoch);
                             } else if ("event".equals(type)) {
                                 JSONObject event = value.optJSONObject("event");
@@ -2109,7 +2118,7 @@ public class SecureCredentialPlugin extends Plugin {
                                             socket.send(CallLocality.sharingFrame(target.sessionId, target.epoch,
                                                 CallLocality.enabled(getContext())).toString());
                                         sendCallMotion(socket, target, CallMotion.currentSnapshot(getContext()));
-                                        sendCallCalendar(socket, generation, target);
+                                        watchCallCalendar(socket, generation, target);
                                     }
                                 }
                             } else if ("error".equals(type) && !target.ready) {
@@ -2325,6 +2334,7 @@ public class SecureCredentialPlugin extends Plugin {
     }
 
     private synchronized void releaseVoiceOwnership() {
+        stopCallCalendar();
         withdrawScreen();
         if (resume != null) resume.voiceCallId = null;
     }
@@ -2340,6 +2350,7 @@ public class SecureCredentialPlugin extends Plugin {
         WebSocket socket;
         PluginCall pending;
         synchronized (this) {
+            stopCallCalendar();
             withdrawScreen();
             cancelRetry();
             cancelHandshakeDeadline();

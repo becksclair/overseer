@@ -12,7 +12,7 @@
 import {
   recordWhatsApp,
   whatsappUpdates,
-  whatsappStartup,
+  whatsappUnread,
   type WhatsAppRead,
 } from "../apps/control/src/whatsapp-awareness.ts";
 import type {
@@ -1179,11 +1179,11 @@ async function main(): Promise<void> {
       delayed.some((row) => row.key === first.key),
       "Out-of-order fixture DM missed behind watermark",
     );
-    const startup = await whatsappStartup(read, (e) => {
+    const startup = await whatsappUnread(read, (e) => {
       throw e;
     });
     invariant(
-      startup.completed && startup.brief.includes(SYNTHETIC_TEXT_1),
+      startup.completed && startup.items.some(({ text }) => text.includes(SYNTHETIC_TEXT_1)),
       "Ambient omitted the fixture DM",
     );
     const invocation = fakeBrain.invocations[0];
