@@ -35,6 +35,7 @@ import { skyCuaObserveToolName } from "./sky-cua-observation.ts";
 import { configureGoogleContactsRead, configureGoogleDriveRead } from "./personal-read-startup.ts";
 import { HindsightReceipts, hindsightRequestId } from "./hindsight-receipts.ts";
 import { configureHindsight, startLedgerCapture } from "./hindsight-daemon.ts";
+import { FakePhoneRealtime, openCall, toolDefinition } from "./phone-runtime-fixture.ts";
 import { Ledger } from "./ledger.ts";
 import { configureObsidianRead, obsidianReadNoteToolName } from "./obsidian-read.ts";
 import { BRAIN_PROJECT_ID, DEFAULT_BRAIN_MODEL, OperatorDrivers } from "./operator-drivers.ts";
@@ -2944,6 +2945,116 @@ describe("brain driver", () => {
       }
     },
     10_000,
+  );
+
+  test.each(["owner", "external_phone", "cancel", "mid-run", "missed", "rest", "retry"] as const)(
+    "a voice addition at the Brain run boundary uses only the active task's tools (%s)",
+    async (scenario) => {
+      const { fixture, openLedger, start } = await daemonParts(() => ({ kind: "admin" }));
+      const ledger = openLedger("brain");
+      const sessionId = "late-addition";
+      const call = { voiceSessionId: sessionId, providerSessionId: `rtc_${sessionId}` };
+      const external = scenario === "external_phone";
+      const sessionChannel = external ? "phone_call" : "standard";
+      const judging = Promise.withResolvers<void>();
+      const verdict = Promise.withResolvers<"complete">();
+      const sendBack = scenario === "rest" || scenario === "retry";
+      const inFlight = scenario === "mid-run" || scenario === "missed" || sendBack;
+      const heldRequest = sendBack ? 2 : 1;
+      const release = Promise.withResolvers<void>();
+      if (inFlight) {
+        const realFetch = globalThis.fetch;
+        let requests = 0;
+        const spy = spyOn(globalThis, "fetch").mockImplementation((async (input, init) => {
+          const url = String(input instanceof Request ? input.url : input);
+          const response = await realFetch(input, init);
+          if (url.endsWith("/codex/responses") && ++requests === heldRequest) {
+            await release.promise;
+            if (scenario === "missed") throw new TypeError("fetch failed");
+          }
+          return response;
+        }) as typeof fetch);
+        onCleanup(() => spy.mockRestore());
+      }
+      const realtime = new FakePhoneRealtime();
+      const { runtime } = await start(ledger, undefined, true, undefined, undefined, {
+        openAiRealtime: realtime,
+        judgeReply: async () => {
+          if (scenario === "rest") return "partial";
+          judging.resolve();
+          return verdict.promise;
+        },
+        publicWebVerify: {
+          tools: [toolDefinition("public_web_search")],
+          invoke: async () => ({ kind: "result" }),
+        },
+      });
+      const owner = await connect(runtime.port!, sessionId, {
+        type: "start",
+        owner: "desktop",
+        sessionChannel,
+        ...(external && { callerNumber: "+34600111222", callDirection: "inbound" }),
+      });
+      try {
+        await openCall(runtime, sessionId, owner.epoch, { sessionChannel });
+        await runtime.handleOpenAiFunctionCall({
+          ...call,
+          providerCallId: "first",
+          name: "delegate_to_operator",
+          instruction: scenario === "retry" ? "(no reply)" : "Report readiness",
+        });
+        if (inFlight) await until(() => fixture.requests.length === heldRequest);
+        else await judging.promise;
+        const instruction = "Also check the watch rules";
+        if (scenario === "cancel") fixture.holdUntilDisconnect(instruction);
+        else fixture.callToolFor(instruction, "list_watch_rules");
+        await runtime.handleOpenAiFunctionCall({
+          ...call,
+          providerCallId: "addition",
+          name: "steer_operator",
+          instruction,
+        });
+        release.resolve();
+        await until(() => fixture.requests.length >= 2);
+        if (scenario === "cancel") {
+          await runtime.handleOpenAiFunctionCall({
+            ...call,
+            providerCallId: "stop",
+            name: "cancel_operator_task",
+          });
+          await fixture.firstCancellation;
+          expect(
+            ledger.replay(sessionId, 0).events.filter((e) => e.type === "TaskCancelled"),
+          ).toHaveLength(1);
+          expect(fixture.requests).toHaveLength(2);
+          return;
+        }
+        verdict.resolve("complete");
+        await until(() => outcomes(ledger, sessionId).length === 1);
+        if (sendBack) expect(fixture.requests[1]!.tools).toEqual([]);
+        const [addition, answer] = fixture.requests.slice(heldRequest);
+        expect(addition!.tools).toEqual(fixture.requests[0]!.tools);
+        if (external) {
+          expect(addition!.tools).toContain("public_web_search");
+          expect(addition!.tools).not.toContain("list_watch_rules");
+          expect(addition!.lastUserText).toContain('source="phone_caller"');
+          expect(captured(ledger, sessionId)).toEqual([]);
+        } else {
+          expect(fixture.requests).toHaveLength(heldRequest + 2);
+          expect(answer!.toolOutputs).toEqual([expect.stringContaining('"rules":[]')]);
+          expect(outcomes(ledger, sessionId)[0]).toMatchObject({
+            type: "TaskCompleted",
+            payload: { summary: expect.stringContaining('"rules":[]') },
+          });
+        }
+      } finally {
+        release.resolve();
+        verdict.resolve("complete");
+        owner.close();
+        await runtime.close();
+        ledger.close();
+      }
+    },
   );
 
   test("voice recall supplies missing owner evidence on the first Brain request only", async () => {

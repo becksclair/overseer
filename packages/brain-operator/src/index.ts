@@ -1264,7 +1264,8 @@ class BrainOperator implements OperatorContract {
   /** Work waiting for the current run, FIFO. Each batch becomes its own run. */
   #queued: Batch[] = [];
   /** Steers handed to Pi during the current run. Any that missed its last turn run next. */
-  #steered: AgentMessage[] = [];
+  readonly #steered = new Map<AgentMessage, Batch["tools"]>();
+  #lastPromptId?: string;
   /** The generation's model, which every run restores after any turn-scoped skill override. */
   readonly #defaultModel: Model<any>;
   /** The generation's effort, which every run without its own returns to. */
@@ -1286,7 +1287,7 @@ class BrainOperator implements OperatorContract {
   #desktopStart?: number;
   #desktopBatchSize = 0;
   #observationStarted = false;
-  #terminal: OperatorEvent | undefined;
+  #terminal: Extract<OperatorEvent, { kind: "completed" | "failed" | "cancelled" }> | undefined;
   #idle: Array<() => void> = [];
   #closing: Promise<void> | undefined;
   /** The command that admitted each user message, so the transcript records what it consumed. */
@@ -1619,7 +1620,7 @@ class BrainOperator implements OperatorContract {
       // One action at a time, so two prompts cannot both find the agent idle.
       const epoch = this.#aborts;
       // Read now: a caller that reuses or changes the context later cannot change this dispatch.
-      const { tools, effort, trustTier, standingInstructions } = context ?? {};
+      const { tools, voiceSteerTools, effort, trustTier, standingInstructions } = context ?? {};
       const attribution =
         context?.usageCall ??
         (this.target.threadId.startsWith("subagent:") ? usageCall.getStore() : undefined);
@@ -1634,6 +1635,7 @@ class BrainOperator implements OperatorContract {
           trustTier,
           attribution,
           standingInstructions,
+          voiceSteerTools,
         ),
       );
       this.#dispatching = result.catch(() => undefined);
@@ -1747,7 +1749,7 @@ class BrainOperator implements OperatorContract {
     this.#preparedCompaction = undefined;
     this.#pendingCompactedMessages = undefined;
     this.#queued = [];
-    this.#steered = [];
+    this.#steered.clear();
     this.#agent.clearAllQueues();
     try {
       if (this.#running) {
@@ -1782,12 +1784,13 @@ class BrainOperator implements OperatorContract {
     dispatchTrustTier?: TrustTier,
     attribution?: UsageCall,
     standingInstructions?: OperatorDispatchContext["standingInstructions"],
+    voiceSteerTools?: OperatorToolBinding,
   ): Promise<OperatorResult> {
     const { commandId } = action;
     if (this.#closed) return { kind: "rejected", commandId, reason: "brain thread is closed" };
     switch (action.kind) {
       case "prompt": {
-        if (tools && this.#deps.toolless) {
+        if ((tools || voiceSteerTools) && this.#deps.toolless) {
           return { kind: "rejected", commandId, reason: "this brain thread takes no tools" };
         }
         // Checked before anything is recorded: only the bound model's own efforts, never another model.
@@ -1900,14 +1903,17 @@ class BrainOperator implements OperatorContract {
           }
         }
         // Converted before admission, so a binding Pi cannot take is refused with nothing recorded.
-        // A steer joins a run that already has its tools, so only a prompt that starts one brings any.
         let runTools: Batch["tools"];
-        if (tools?.desktop && (action.delivery === "steer" || !this.#nonce))
+        if (
+          voiceSteerTools?.desktop ||
+          (tools?.desktop && (action.delivery === "steer" || !this.#nonce))
+        )
           return { kind: "rejected", commandId, reason: "desktop tools require their own run" };
-        if (tools && action.delivery !== "steer" && this.#nonce) {
+        const binding = action.delivery === "steer" ? voiceSteerTools : tools;
+        if (binding && this.#nonce) {
           try {
             runTools = agentTools(
-              tools,
+              binding,
               this.#nonce,
               () => this.#untrustedSources(),
               !ROUTINE_THREAD.test(this.target.threadId),
@@ -1996,12 +2002,18 @@ class BrainOperator implements OperatorContract {
           ...(tail && { transcript: { message, text: tail, recall } }),
         };
         if (idle) this.#begin(batch);
-        else if (action.delivery === "steer" && this.#piRun && !this.#attachments) {
+        else if (
+          action.delivery === "steer" &&
+          this.#piRun &&
+          !this.#attachments &&
+          // A toolless send-back must finish without taking the new request.
+          (!voiceSteerTools || this.#agent.state.tools.length > 0)
+        ) {
           // From here on the run's answers may draw on this prompt.
           if (batch.transcript) this.#transcript = batch.transcript;
           if (batch.transcript || this.#shapesAnswers(message)) this.#excluded = true;
           this.#agent.steer(message);
-          this.#steered.push(message);
+          this.#steered.set(message, runTools);
         } else this.#queued.push(batch);
         return { kind: "accepted", commandId };
       }
@@ -2022,7 +2034,7 @@ class BrainOperator implements OperatorContract {
         }
         this.#aborts++;
         this.#queued = [];
-        this.#steered = [];
+        this.#steered.clear();
         this.#agent.clearAllQueues();
         if (cancelled) this.#publish(cancelled, { boundary: true });
         else this.#agent.abort();
@@ -2090,10 +2102,11 @@ class BrainOperator implements OperatorContract {
     this.#piRun = true;
     if (transcript || messages.some((m) => this.#shapesAnswers(m))) this.#excluded = true;
     this.#hasReply = false;
-    this.#steered = [];
+    this.#steered.clear();
     this.#terminal = undefined;
     const { tap } = this.#deps;
     const [commandId, ...joined] = this.#commandIds({ messages });
+    this.#lastPromptId = joined.at(-1) ?? commandId;
     tap?.begin(commandId, {
       joined,
       tools: tools?.definitions.map(({ name }) => name) ?? [],
@@ -2225,13 +2238,24 @@ class BrainOperator implements OperatorContract {
     this.#loggedIgnoredOverrides.clear();
     if (!this.#storageLost) {
       const transcript = new Set(this.#agent.state.messages);
-      const missed = this.#steered.filter((m) => !transcript.has(m));
-      this.#steered = [];
+      const missed = [...this.#steered.keys()].filter((message) => !transcript.has(message));
       this.#agent.clearAllQueues();
       // Steers that missed the last turn go first, at their run's effort; queued prompts follow
       // one run at a time.
-      if (missed.length) this.#queued.unshift({ messages: missed, effort, standingInstructions });
-      if (this.#terminal) this.#emit(this.#terminal);
+      if (missed.length)
+        this.#queued.unshift({
+          messages: missed,
+          tools: this.#steered.get(missed.at(-1)!),
+          effort,
+          standingInstructions,
+        });
+      this.#steered.clear();
+      if (this.#terminal)
+        this.#emit(
+          this.#terminal.kind === "cancelled"
+            ? this.#terminal
+            : { ...this.#terminal, lastPromptId: this.#lastPromptId },
+        );
     }
     // Still "running" while the credential is checked, so new prompts queue behind this work.
     while (this.#queued.length && !this.#closed && !this.#storageLost) {
@@ -2251,7 +2275,7 @@ class BrainOperator implements OperatorContract {
     if (this.#storageLost) {
       // As after a restart: the committed records decide what happened and what is reported.
       this.#queued = [];
-      this.#steered = [];
+      this.#steered.clear();
       this.#agent.clearAllQueues();
       if (!this.#reload()) this.#retryRecovery();
     } else if (!this.#closed) {
@@ -2368,10 +2392,7 @@ class BrainOperator implements OperatorContract {
           throw error;
         }
         this.#trackMessage(message);
-        if (this.#steered.length) {
-          const deliveredIndex = this.#steered.indexOf(message);
-          if (deliveredIndex >= 0) this.#steered.splice(deliveredIndex, 1);
-        }
+        if (this.#steered.delete(message)) this.#lastPromptId = commandId;
         if ((message.role === "user" && this.#shapesAnswers(message)) || personalRead(message))
           this.#excluded = true;
         if (message.role === "user" && commandId && this.#background.has(commandId))

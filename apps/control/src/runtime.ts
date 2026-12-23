@@ -321,8 +321,8 @@ type ActiveTask = TaskDispatch & {
   latestAcceptedFollowup?: string;
   /** The initial run ended or handed over to another turn of this task. */
   foregroundToolsClosed?: boolean;
-  /** True only for live voice delegations (no untrusted attachments) bound with voice plugin tools. */
-  foregroundToolsVoiceOnly?: boolean;
+  /** The original live call's binding, including its approval state and phone access ceiling. */
+  voiceTools?: OperatorToolBinding;
   /** The operator's reply so far. */
   replyText?: string;
   /** Media already published for this task, including rows replayed after a restart. */
@@ -4260,8 +4260,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               foregroundTools?.allowVoicePlugins &&
               !attachments!.length,
             );
-            claimed.foregroundToolsVoiceOnly =
-              allowVoicePlugins && effectiveTrigger === "read-only";
             const tools =
               attachments!.length && driverOf(operator.target) === "brain"
                 ? undefined
@@ -4277,6 +4275,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                       slot.task === claimed &&
                       !claimed.cancelledBy &&
                       !claimed.foregroundToolsClosed &&
+                      sessionTrustTier(claimed.sessionId) === currentTrustTier &&
                       (foregroundTools.isCurrent?.() ?? true),
                     currentTrustTier === "owner" ? callWeather : undefined,
                     currentTrustTier === "owner" ? foregroundTools.lookup : undefined,
@@ -4314,6 +4313,15 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             } else {
               const effort = taskEffort(claimed, operator);
               const usageCall = taskUsageCall(claimed);
+              const binding = withToolDiagnostics(tools, claimed);
+              if (
+                driverOf(operator.target) === "brain" &&
+                effectiveTrigger === "read-only" &&
+                !attachments!.length &&
+                !lookup &&
+                foregroundTools?.isCurrent
+              )
+                claimed.voiceTools = binding;
               result =
                 usageCall || tools || effort || currentTrustTier === "external_phone"
                   ? await operator.dispatch(action, {
@@ -4321,7 +4329,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                       ...(currentTrustTier === "owner" &&
                         foregroundTools &&
                         !lookup && { standingInstructions: () => ownerRules(claimed.sessionId) }),
-                      ...(tools ? { tools: withToolDiagnostics(tools, claimed) } : {}),
+                      ...(binding && { tools: binding }),
                       ...(effort ? { effort } : {}),
                       ...(currentTrustTier === "external_phone"
                         ? { trustTier: "external_phone" as const }
@@ -4680,11 +4688,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   ): Promise<OperatorResult> => {
     ledger.recordFollowupSend(task.commandId, action.commandId);
     const answered = slot.beginSend(task);
-    // Keep live voice read-only/plugin tools open across a mid-turn voice steer so in-flight
-    // subagent/tool results are not discarded; close tools on privileged, attachment, or queued turns.
-    if (action.delivery !== "steer" || !task.foregroundToolsVoiceOnly) {
-      task.foregroundToolsClosed = true;
-    }
+    const voiceSteerTools = action.delivery === "steer" ? task.voiceTools : undefined;
+    if (!voiceSteerTools) task.foregroundToolsClosed = true;
     try {
       let result: OperatorResult;
       try {
@@ -4703,8 +4708,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               : action;
           const usageCall = taskUsageCall(task);
           result =
-            usageCall || effort || followupTrustTier === "external_phone"
+            voiceSteerTools || usageCall || effort || followupTrustTier === "external_phone"
               ? await operator.dispatch(safeAction, {
+                  ...(voiceSteerTools && { voiceSteerTools }),
+                  ...(voiceSteerTools &&
+                    followupTrustTier === "owner" && {
+                      standingInstructions: () => ownerRules(task.sessionId),
+                    }),
                   ...(usageCall && { usageCall }),
                   ...(effort ? { effort } : {}),
                   ...(followupTrustTier === "external_phone"
@@ -4739,7 +4749,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         });
       } else {
         ledger.clearFollowupSend(action.commandId);
-        if (result.kind === "accepted") task.latestAcceptedFollowup = action.commandId;
+        if (result.kind === "accepted") {
+          task.latestAcceptedFollowup = action.commandId;
+          if (voiceSteerTools) task.foregroundToolsClosed = false;
+        }
       }
       return result;
     } finally {
@@ -9467,7 +9480,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const alreadyRecorded = ledger.hasEvent(eventId);
     const terminal =
       event.kind === "completed" || event.kind === "cancelled" || event.kind === "failed";
-    if (terminal && !alreadyRecorded) task.foregroundToolsClosed = true;
+    if (terminal && !alreadyRecorded && !task.voiceTools) task.foregroundToolsClosed = true;
     if (event.kind === "completed" && task.cancelledBy)
       (task.completionsDuringCancel ??= new Set()).add(eventId);
     if (slot.state === "sending" && terminal) {
@@ -9480,6 +9493,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       return;
     }
     if (task.state === "indeterminate") return;
+    // Pi may finish while checking a steer's credentials, or before consuming it.
+    if (
+      task.voiceTools &&
+      (event.kind === "completed" || event.kind === "failed") &&
+      event.lastPromptId &&
+      task.latestAcceptedFollowup &&
+      event.lastPromptId !== task.latestAcceptedFollowup
+    )
+      return;
+    if (terminal && !alreadyRecorded && task.voiceTools) task.foregroundToolsClosed = true;
     if (event.kind === "display") {
       for (const source of event.assets)
         if (source.type === "path" && source.generated)
