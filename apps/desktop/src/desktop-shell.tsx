@@ -29,6 +29,7 @@ import {
   StandingInstructionsPanel,
   type StandingInstructionsApi,
   UsagePanel,
+  useUsageCall,
   type OnePasswordPanelApi,
   type PluginsPanelApi,
   type UsagePanelApi,
@@ -37,6 +38,7 @@ import {
   androidEnrollmentQrResponseSchema,
   connectorEventSubscriptionSummarySchema,
   connectorEventsSnapshotSchema,
+  callUsageRollupSchema,
   monthlyUsageRollupSchema,
   onePasswordSettingsSnapshotSchema,
   onePasswordTestResponseSchema,
@@ -691,6 +693,14 @@ function DesktopOnePasswordPanel() {
 }
 
 const desktopUsageApi: UsagePanelApi = {
+  async getCall(sessionId, callId) {
+    const result = await window.overseer.usage.call(sessionId, callId);
+    if (!result.available) {
+      if (result.status === 404) return undefined;
+      throw new Error(result.reason);
+    }
+    return callUsageRollupSchema.parse(result.body);
+  },
   getMonthly: (month) =>
     unwrapPluginResult(window.overseer.usage.monthly(month), (body) =>
       monthlyUsageRollupSchema.parse(body),
@@ -704,8 +714,10 @@ const desktopUsageApi: UsagePanelApi = {
 
 function DesktopUsagePanel() {
   const active = usePanelActive("usage");
+  const usage = useUsageCall();
   return (
     <UsagePanel
+      {...usage}
       active={active}
       onBack={() => setPanel("settings")}
       api={desktopUsageApi}

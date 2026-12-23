@@ -27,7 +27,7 @@
 
 .ac-shell {
   position: fixed;
-  z-index: 64;
+  z-index: 100;
   inset: 0;
   box-sizing: border-box;
   overflow: hidden;
@@ -2014,7 +2014,7 @@
 .ac-ghost {
   position: fixed;
   inset: 0;
-  z-index: 64;
+  z-index: 100;
   overflow: hidden;
   color: var(--halo-ink);
   pointer-events: none;

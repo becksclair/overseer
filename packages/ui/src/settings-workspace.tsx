@@ -280,7 +280,14 @@ export function mountSettingsWorkspace(panel: HTMLElement, isCalling: () => bool
     });
   }
   document.addEventListener("keydown", (event) => {
-    if (!previous || event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
+    if (
+      !previous ||
+      document.querySelector("#analysis-companion-root:not([hidden])") ||
+      event.key !== "Escape" ||
+      event.defaultPrevented ||
+      event.isComposing
+    )
+      return;
     // Leave the first Escape to the nested picker, menu or confirmation. The
     // permanent session list is itself a listbox, even behind the editor.
     if (

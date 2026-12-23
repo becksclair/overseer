@@ -83,8 +83,10 @@ import {
   Plus,
   X,
   callCostReceipt,
+  publishUsageCall,
   createBtwControlClient,
   mountActionApprovalCard,
+  analysisRequestElements,
   mountAnalysisCompanion,
   mountBtwDrawer,
   mountDraftCard,
@@ -353,6 +355,19 @@ const draftCard = mountDraftCard(draftCardRoot, {
 const orb = new VoiceOrb({ size: 248, label: "Overseer voice activity" }).mount(orbHost);
 const analysisCompanion = mountAnalysisCompanion(analysisCompanionRoot, {
   surface: "desktop",
+  autoExpand: true,
+  onExit: (options) => analysisMode.exit(options),
+  callControls: {
+    microphone: element<HTMLButtonElement>("#mute-microphone"),
+    camera: element<HTMLButtonElement>("#camera-toggle"),
+    screen: element<HTMLButtonElement>("#screen-share-toggle"),
+    end: startButton,
+    elapsed: element("#call-time"),
+    cost: element("#call-cost"),
+    requests: analysisRequestElements(document),
+    running: () => running && !!identity,
+    onAttention: () => setChatDrawer(true),
+  },
   onAction: async (request) => {
     if (
       !running ||
@@ -377,6 +392,7 @@ const analysisCompanion = mountAnalysisCompanion(analysisCompanionRoot, {
     }
   },
   onExpandedChange: (expanded) => {
+    document.querySelector<HTMLElement>("main")!.inert = expanded;
     analysisMode.setCompanionExpanded(expanded);
   },
 });
@@ -420,11 +436,11 @@ const analysisMode = createAnalysisModeController(
       void bubbleClient.setAnalysisMode(true).catch(reportBubblePresentationError);
     },
     async onExit({ forget }) {
-      analysisCompanion.clear();
       if (!identity) throw new Error("No active voice session.");
+      const { sessionId, connectionEpoch } = identity;
       const result = await window.overseer.setAnalysisMode({
-        sessionId: identity.sessionId,
-        connectionEpoch: identity.connectionEpoch,
+        sessionId,
+        connectionEpoch,
         active: false,
         forget,
       });
@@ -435,6 +451,13 @@ const analysisMode = createAnalysisModeController(
         showError(error);
         throw error;
       }
+      if (
+        !running ||
+        identity?.sessionId !== sessionId ||
+        identity.connectionEpoch !== connectionEpoch
+      )
+        throw new Error("Voice session changed before Analysis Mode exited.");
+      analysisCompanion.clear();
       syncDesktopOrb(false);
       void bubbleClient.setAnalysisMode(false).catch(reportBubblePresentationError);
     },
@@ -1627,7 +1650,10 @@ function showCallControls(live: boolean) {
   startButton.title = live ? "End voice call" : "";
   voiceStage.toggleAttribute("data-call", live);
   callMute.setLive(live);
-  if (!live) callMeter.stop();
+  if (!live) {
+    callMeter.stop();
+    publishUsageCall();
+  }
 }
 
 function renderCallState() {
@@ -4913,6 +4939,8 @@ async function startSession() {
       id: attemptId ?? crypto.randomUUID(),
       startedAt: callStartedAt,
     });
+    if (attemptId)
+      publishUsageCall({ voiceSessionId: currentIdentity.sessionId, logicalCallId: attemptId });
     finishCostReceipt = callCostReceipt(
       currentIdentity.sessionId,
       attemptId,

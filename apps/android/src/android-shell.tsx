@@ -2,6 +2,7 @@ import { registerPlugin } from "@capacitor/core";
 import {
   connectorEventSubscriptionSummarySchema,
   connectorEventsSnapshotSchema,
+  callUsageRollupSchema,
   monthlyUsageRollupSchema,
   pluginOAuthStartResponseSchema,
   pluginsSnapshotSchema,
@@ -32,6 +33,7 @@ import {
   StandingInstructionsPanel,
   type StandingInstructionsApi,
   UsagePanel,
+  useUsageCall,
   type PluginsPanelApi,
   type UsagePanelApi,
 } from "@overseer/ui";
@@ -63,7 +65,7 @@ type PluginsNativeBridge = {
   changeStandingInstruction(
     options: import("@overseer/protocol").StandingInstructionChange,
   ): Promise<unknown>;
-  getUsage(options?: { month?: string }): Promise<unknown>;
+  getUsage(options?: { month?: string } | { sessionId: string; callId: string }): Promise<unknown>;
 };
 
 const NativePlugins = registerPlugin<PluginsNativeBridge>("SecureCredential");
@@ -203,6 +205,8 @@ function AndroidPluginsPanel() {
 }
 
 const androidUsageApi: UsagePanelApi = {
+  getCall: async (sessionId, callId) =>
+    callUsageRollupSchema.parse(await NativePlugins.getUsage({ sessionId, callId })),
   getMonthly: async (month) =>
     monthlyUsageRollupSchema.parse(await NativePlugins.getUsage(month ? { month } : {})),
   subscribeUpdated: (listener) => {
@@ -214,9 +218,11 @@ const androidUsageApi: UsagePanelApi = {
 
 function AndroidUsagePanel() {
   const active = usePanelActive("usage");
+  const usage = useUsageCall();
   const host = document.querySelector("#app") ?? document.body;
   return createPortal(
     <UsagePanel
+      {...usage}
       active={active}
       onBack={() => setPanel("settings")}
       api={androidUsageApi}

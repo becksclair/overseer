@@ -1,3 +1,9 @@
+import {
+  actOnCall,
+  readAnalysisCall,
+  watchAnalysisCall,
+  type AnalysisCallControls,
+} from "./analysis-call-controls.ts";
 import type {
   AnalysisActionClientMessage,
   AnalysisCompanionControlMessage,
@@ -85,6 +91,8 @@ export type AnalysisCompanionActions = {
   surface?: AnalysisCompanionSurface;
   /** Open the console when Analysis Mode starts, once for each time it starts. */
   autoExpand?: boolean;
+  /** Share the active call’s existing controls and its clock. */
+  callControls?: AnalysisCallControls;
   /** Leave Analysis Mode. Without it the console can only be hidden. */
   onExit?: (options: { forget: boolean }) => void | Promise<void>;
   /** Use a call control from the console. Offered for the controls passed to `setCall`. */
@@ -751,6 +759,11 @@ export function mountAnalysisCompanion(
   let openedFor: string | null = null;
   let cancelExitMotion: (() => void) | undefined;
   let lastNotifiedExpanded = false;
+  let stopWatchingCall: (() => void) | undefined;
+  const { callControls } = actions;
+  const onCallAction = callControls
+    ? (action: AnalysisCallAction) => actOnCall(callControls, action)
+    : actions.onCallAction;
   let watermark: { analysisEpoch: number; revision: number } | null = null;
   let lastAssistantHighlightKey: string | null = null;
   let pendingSelection: {
@@ -832,6 +845,15 @@ export function mountAnalysisCompanion(
     const visible = expanded && snapshot?.active === true;
     if (visible !== lastNotifiedExpanded) {
       lastNotifiedExpanded = visible;
+      stopWatchingCall?.();
+      stopWatchingCall = undefined;
+      if (visible && callControls) {
+        call = readAnalysisCall(callControls);
+        stopWatchingCall = watchAnalysisCall(callControls, () => {
+          call = readAnalysisCall(callControls);
+          render();
+        });
+      }
       actions.onExpandedChange?.(visible);
     }
   };
@@ -914,7 +936,7 @@ export function mountAnalysisCompanion(
               : undefined
           }
           call={{ ...call, identity: call.identity ?? pageIdentity() }}
-          onCallAction={actions.onCallAction}
+          onCallAction={onCallAction}
           onExit={actions.onExit}
           onSelectTurn={(turnId, view) => {
             const previousView = activeView;
@@ -1080,6 +1102,7 @@ export function mountAnalysisCompanion(
       selectionError = null;
       watermark = null;
       lastAssistantHighlightKey = null;
+      notifyExpanded();
       root.unmount();
       host.hidden = true;
     },

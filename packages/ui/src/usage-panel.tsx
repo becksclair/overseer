@@ -31,6 +31,36 @@ export type UsageCurrentCall = { voiceSessionId: string; logicalCallId: string }
 
 export type UsageScope = "call" | "month";
 
+// The app and its chrome are separate renderer bundles on desktop. Keep the
+// call identity in the mounted shell and out of storage and URL parameters.
+const CALL_CHANGED = "overseer-usage-call";
+
+export function publishUsageCall(call?: UsageCurrentCall) {
+  document.dispatchEvent(new CustomEvent(CALL_CHANGED, { detail: call ?? null }));
+}
+
+export function useUsageCall() {
+  const [currentCall, setCurrentCall] = useState<UsageCurrentCall>();
+  const [initialScope, setInitialScope] = useState<UsageScope>("month");
+  useEffect(() => {
+    const changed = (event: Event) => {
+      const call = (event as CustomEvent<UsageCurrentCall | null>).detail;
+      setCurrentCall(call ?? undefined);
+    };
+    const opening = ({ target }: MouseEvent) => {
+      const button = target instanceof Element && target.closest("[data-open-usage]");
+      if (button) setInitialScope(button.id === "call-meter" ? "call" : "month");
+    };
+    document.addEventListener(CALL_CHANGED, changed);
+    document.addEventListener("click", opening, true);
+    return () => {
+      document.removeEventListener(CALL_CHANGED, changed);
+      document.removeEventListener("click", opening, true);
+    };
+  }, []);
+  return { currentCall, initialScope };
+}
+
 export type UsagePanelProps = {
   active: boolean;
   onBack: () => void;

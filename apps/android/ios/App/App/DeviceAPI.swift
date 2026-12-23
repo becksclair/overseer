@@ -164,7 +164,9 @@ enum DeviceAPI {
       method = "DELETE"
       body = [:]
     case "getUsage":
-      if let month = call.getString("month"), !month.isEmpty {
+      if call.getString("sessionId") != nil || call.getString("callId") != nil {
+        path = try thread() + "/usage?callId=" + key("callId")
+      } else if let month = call.getString("month"), !month.isEmpty {
         guard month.range(of: "\\A\\d{4}-(0[1-9]|1[0-2])\\z", options: .regularExpression) != nil
         else {
           throw DeviceError("Invalid usage month")

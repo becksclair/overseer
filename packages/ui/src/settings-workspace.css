@@ -8,7 +8,7 @@
   --settings-row: 60px;
 }
 
-:root[data-settings-page] :is(#conversation-panel, #chat-drawer, #analysis-companion-root) {
+:root[data-settings-page] :is(#conversation-panel, #chat-drawer, .voice-stage, .camera-dock) {
   visibility: hidden;
   pointer-events: none;
 }

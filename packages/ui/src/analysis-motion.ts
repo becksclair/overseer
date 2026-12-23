@@ -79,6 +79,10 @@ function timeline() {
   };
   return {
     end,
+    pause: () => {
+      clearTimeout(timer);
+      for (const animation of running) animation.pause();
+    },
     onEnd: (undo: () => void) => cleanup.push(undo),
     run(
       target: Element | null | undefined,
@@ -114,7 +118,7 @@ const appear = (dx = 0, dy = 0): Keyframe[] => [
 /** Carry the portrait, the spoken words and the call controls into the console as it draws. */
 export function playAnalysisEnter(shell: HTMLElement): () => void {
   if (reducedMotion() || !shell.animate) return () => {};
-  const { run, start, end, onEnd } = timeline();
+  const { run, start, pause, end, onEnd } = timeline();
   const one = (selector: string) => shell.querySelector<HTMLElement>(selector);
   const all = (selector: string) => [...shell.querySelectorAll<HTMLElement>(selector)];
   const fade: Keyframe[] = [{ opacity: 0 }, { opacity: 1 }];
@@ -225,11 +229,21 @@ export function playAnalysisEnter(shell: HTMLElement): () => void {
   }
 
   start(1);
-  // Any deliberate input wins over the arrival.
-  shell.addEventListener("pointerdown", end, { capture: true });
+  // Keep the pressed target under the pointer. Settling on pointerdown can move a
+  // button before pointerup, so the browser sends its click to a different element.
+  const hold = () => {
+    pause();
+    window.addEventListener("pointerup", end, true);
+    window.addEventListener("pointercancel", end, true);
+    window.addEventListener("blur", end);
+  };
+  shell.addEventListener("pointerdown", hold, { capture: true });
   shell.addEventListener("keydown", end, { capture: true });
   onEnd(() => {
-    shell.removeEventListener("pointerdown", end, { capture: true });
+    shell.removeEventListener("pointerdown", hold, { capture: true });
+    window.removeEventListener("pointerup", end, true);
+    window.removeEventListener("pointercancel", end, true);
+    window.removeEventListener("blur", end);
     shell.removeEventListener("keydown", end, { capture: true });
   });
   return end;

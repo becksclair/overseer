@@ -162,9 +162,11 @@ import {
 import { decodePcm16, pcm16Base64 } from "./gemini-media.ts";
 import {
   callCostReceipt,
+  publishUsageCall,
   createBtwControlClient,
   isPointInsideOrb,
   mountActionApprovalCard,
+  analysisRequestElements,
   mountAnalysisCompanion,
   mountBtwDrawer,
   mountDraftCard,
@@ -817,6 +819,18 @@ function syncVoiceOrb(analysisModeOverride?: boolean) {
 
 const analysisCompanion = mountAnalysisCompanion(analysisCompanionRoot, {
   surface: "mobile",
+  autoExpand: true,
+  onExit: (options) => analysisMode.exit(options),
+  callControls: {
+    microphone: $<HTMLButtonElement>("#mute-microphone"),
+    camera: $<HTMLButtonElement>("#live-camera-toggle"),
+    end: voiceToggle,
+    elapsed: $("#call-time"),
+    cost: $("#call-cost"),
+    requests: analysisRequestElements(document),
+    running: () => voiceCall.phase === "active" && !mediaRecovery,
+    onAttention: () => chatDrawerController.open(),
+  },
   onAction: async (request) => {
     if (
       voiceCall.phase !== "active" ||
@@ -848,6 +862,7 @@ const analysisCompanion = mountAnalysisCompanion(analysisCompanionRoot, {
     });
   },
   onExpandedChange: (expanded) => {
+    document.querySelector<HTMLElement>("main")!.inert = expanded;
     analysisMode.setCompanionExpanded(expanded);
   },
 });
@@ -900,7 +915,6 @@ const analysisMode = createAnalysisModeController(
       }
     },
     async onExit({ forget }) {
-      analysisCompanion.clear();
       if (
         voiceCall.phase !== "active" ||
         activeProvider !== "openai" ||
@@ -926,6 +940,7 @@ const analysisMode = createAnalysisModeController(
           throw new Error("Voice session changed.");
         }
         if (response.active) throw new Error("Analysis mode did not exit.");
+        analysisCompanion.clear();
         syncVoiceOrb(false);
       } catch (error) {
         if (voiceCall.isCurrent(generation) && voiceCall.phase === "active" && !mediaRecovery)
@@ -941,6 +956,7 @@ window.addEventListener("keydown", (event) => {
 
 function onVoicePhaseChanged() {
   callShell.setPhase(voiceCall.phase);
+  if (voiceCall.phase === "ending" || voiceCall.phase === "idle") publishUsageCall();
   voiceOrb.setDrawerOpen(chatDrawer.dataset.open === "true" && !callShell.inCall);
   renderActivity();
   renderConnectionBadge();
@@ -3584,10 +3600,12 @@ async function startVoice(options?: { assistant?: boolean; captureId?: string })
         }
         voiceCall.assertCurrent(generation);
         chatTimeline.recordCallStart({ id, startedAt: callStartedAt });
+        if (current.provider === "openai")
+          publishUsageCall({ voiceSessionId: current.sessionId, logicalCallId: id });
         finishCostReceipt = callCostReceipt(
           current.sessionId,
           id,
-          current.provider === "openai" && !isIPad
+          current.provider === "openai"
             ? () => Native.getUsage({ sessionId: current.sessionId, callId: id })
             : undefined,
         );
