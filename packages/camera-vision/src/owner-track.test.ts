@@ -475,6 +475,56 @@ async function comparisons(run: Run, places: number[], soon = false) {
   return at;
 }
 
+/** The next picture of someone alone, compared at once. Says whether they have the mark now. */
+async function compare({ tracker, frame, shown }: Run, similarity: number) {
+  const f = frame(solo(0.5), 0, 1, null);
+  tracker.beginVerification(f);
+  await tracker.verified(f, 0, false, similarity);
+  return shown.at(-1)?.state === "verified";
+}
+
+test("a weak match keeps the mark but never starts it", async () => {
+  const run = fixture();
+  expect(await compare(run, 0.45)).toBeFalse();
+  expect(run.posts).toEqual([]);
+  expect(await compare(run, 0.55)).toBeTrue();
+  expect(await compare(run, 0.45)).toBeTrue();
+  run.tracker.stop();
+});
+
+test("a weak match does not move the mark to someone next to the owner", async () => {
+  for (const similarity of [0.45, 0.55]) {
+    const { tracker, frame, shown } = fixture();
+    const pair = [box(0.25), box(0.75)];
+    frame(pair);
+    await tracker.verified(frame(pair), 0, false, 0.6);
+    await tracker.verified(frame(pair), 0, false, 0.45);
+    expect(shown.at(-1)!.box).toEqual(pair[0]!);
+    await tracker.verified(frame(pair), 1, false, similarity);
+    expect(shown.at(-1)!.box).toEqual(similarity < 0.5 ? undefined : pair[1]!);
+    tracker.stop();
+  }
+});
+
+test("weak matches do not end the wait for the owner who comes back", async () => {
+  const run = await followed(0.5);
+  for (let i = 0; i < 10; i++) await look(run, null);
+  for (let i = 0; i < 8; i++) expect(await compare(run, 0.45)).toBeFalse();
+  expect(run.shown.at(-1)!.state).toBe("missing");
+  expect(await compare(run, 0.6)).toBeTrue();
+  expect(lost(run)).toBeFalse();
+  run.tracker.stop();
+});
+
+test("the owner who leaves takes the mark along, and a guest with a weak match does not get it", async () => {
+  const run = await followed(0.5);
+  for (let i = 0; i < 10; i++) await look(run, null);
+  for (let i = 0; i < 60; i++) expect(await compare(run, 0.45)).toBeFalse();
+  expect(run.shown.at(-1)!.box).toBeUndefined();
+  expect(await compare(run, 0.55)).toBeTrue();
+  run.tracker.stop();
+});
+
 const lost = ({ posts }: Run) => posts.some(({ kind }) => kind === "lost");
 
 describe("a followed head", () => {
