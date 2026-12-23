@@ -40,6 +40,8 @@ import org.json.JSONObject;
  * phone has not shown yet. Intents carry only opaque action tokens; consuming a token never
  * performs the action, it only tells the foreground UI what to focus or confirm. The tokens and
  * the opaque IDs they lead to are stored, so a tap still works after the process has ended.
+ * The title of a due reminder is the only private text here. Android shows it on the lock screen
+ * only if the owner allows sensitive content there.
  */
 public final class PhoneInboxNotifications {
     static final String CHANNEL_ID = "phone-inbox-updates";
@@ -49,11 +51,12 @@ public final class PhoneInboxNotifications {
     static final String CHANNEL_DESCRIPTION = "Private notifications from Overseer";
     static final String NOTIFICATION_TITLE = "Overseer";
     static final String NOTIFICATION_BODY = "Open Overseer to review this update.";
-    static final String ERRAND_BODY = "A phone errand has a result for you.";
-    static final String DECISION_BODY = "A phone errand needs your decision.";
     static final String ACTION_PHONE_INBOX = "com.heliasar.overseer.action.PHONE_INBOX_OPEN";
     static final String EXTRA_ACTION_TOKEN = "com.heliasar.overseer.extra.PHONE_INBOX_ACTION_TOKEN";
     static final int NOTIFICATION_ID = 0x50494e42;
+    static final String REMINDER_KEY = "reminder:";
+    /** A reminder waits until it is marked done. */
+    static final long NEVER = Long.MAX_VALUE;
     static final int MAX_TRACKED_ENTRIES = 250;
     static final int MAX_TRACKED_TARGETS = 1000;
     static final int PENDING_INTENT_FLAGS =
@@ -107,8 +110,8 @@ public final class PhoneInboxNotifications {
     }
 
     /**
-     * Posts the entries the daemon says this phone has not shown yet. Takes down errands that were
-     * since answered, replaced or read elsewhere, and leaves other updates alone.
+     * Posts the entries the daemon says this phone has not shown yet. Takes down what was since
+     * answered, replaced, read or marked done elsewhere, and leaves other updates alone.
      * Returns the keys of those now posted, so the daemon records a delivery only for them, or null
      * if the entries have to be requested again.
      */
@@ -122,7 +125,7 @@ public final class PhoneInboxNotifications {
             TRACKER.dropExpired(nowMs);
             NotificationManager manager = context.getSystemService(NotificationManager.class);
             boolean canPost = canPost(manager);
-            for (Tracker.Entry retired : TRACKER.retireErrands(pending.optJSONArray("current"))) {
+            for (Tracker.Entry retired : TRACKER.retireSettled(pending.optJSONArray("current"))) {
                 if (manager != null) manager.cancel(retired.notificationTag, NOTIFICATION_ID);
             }
             for (Candidate candidate : wanted) {
@@ -137,8 +140,9 @@ public final class PhoneInboxNotifications {
 
     /**
      * Android removes every notification on a reboot or app update. This puts back the ones the
-     * owner has neither opened nor dismissed, because the daemon counts them as shown. Errands wait
-     * for {@link #restoreErrands}, as they may have been answered elsewhere in the meantime.
+     * owner has neither opened nor dismissed, because the daemon counts them as shown. Those the
+     * daemon follows wait for {@link #restoreFollowed}, as they may have been settled elsewhere in
+     * the meantime.
      */
     static void repost(Context context) {
         synchronized (LOCK) {
@@ -147,8 +151,8 @@ public final class PhoneInboxNotifications {
         }
     }
 
-    /** Puts errands back once {@link HandoffWorker} has checked them, or could not reach the daemon. */
-    static void restoreErrands(Context context) {
+    /** Puts the rest back once {@link HandoffWorker} has checked them, or could not reach the daemon. */
+    static void restoreFollowed(Context context) {
         synchronized (LOCK) {
             if (!store(context).getBoolean(STORED_RESTORE, false)) return;
             repost(context, true);
@@ -156,13 +160,13 @@ public final class PhoneInboxNotifications {
         }
     }
 
-    private static void repost(Context context, boolean errands) {
+    private static void repost(Context context, boolean followed) {
         restore(context);
         TRACKER.dropExpired(System.currentTimeMillis());
         NotificationManager manager = context.getSystemService(NotificationManager.class);
         if (canPost(manager)) {
             for (Tracker.Entry entry : TRACKER.entriesSnapshot()) {
-                if (entry.closed || entry.errand != errands) continue;
+                if (entry.closed || entry.kind.followed() != followed) continue;
                 TRACKER.remove(entry.key);
                 post(context, manager, entry.candidate());
             }
@@ -183,18 +187,29 @@ public final class PhoneInboxNotifications {
         if (context != null) clear(context, false);
     }
 
-    /** For a phone that no longer receives errands. It may still show other updates. */
-    static void clearErrands(Context context) {
+    /** Takes down one notification whose entry was settled in the open app. */
+    static void settle(Context context, String key) {
+        synchronized (LOCK) {
+            restore(context);
+            NotificationManager manager = context.getSystemService(NotificationManager.class);
+            if (manager != null && TRACKER.contains(key)) manager.cancel(tagFor(key), NOTIFICATION_ID);
+            TRACKER.close(key);
+            save(context);
+        }
+    }
+
+    /** For a phone that no longer receives the owner's results. It may still show other updates. */
+    static void clearFollowed(Context context) {
         clear(context, true);
     }
 
-    private static void clear(Context context, boolean errandsOnly) {
+    private static void clear(Context context, boolean followedOnly) {
         synchronized (LOCK) {
             TRACKER.apply(TRACKER.beginRead());
             restore(context);
             NotificationManager manager = context.getSystemService(NotificationManager.class);
             for (Tracker.Entry entry : TRACKER.entriesSnapshot()) {
-                if (errandsOnly && !entry.errand) continue;
+                if (followedOnly && !entry.kind.followed()) continue;
                 TRACKER.remove(entry.key);
                 if (manager != null) manager.cancel(entry.notificationTag, NOTIFICATION_ID);
             }
@@ -247,8 +262,9 @@ public final class PhoneInboxNotifications {
 
             NotificationCompat.Builder builder = new NotificationCompat.Builder(context, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_voice_call)
-                .setContentTitle(NOTIFICATION_TITLE)
+                .setContentTitle(candidate.title == null ? NOTIFICATION_TITLE : candidate.kind.body)
                 .setContentText(body(candidate))
+                .setStyle(new NotificationCompat.BigTextStyle().bigText(body(candidate)))
                 .setVisibility(visibility(candidate))
                 // Shown instead when the owner hides sensitive content on the lock screen.
                 .setPublicVersion(new NotificationCompat.Builder(context, CHANNEL_ID)
@@ -258,10 +274,11 @@ public final class PhoneInboxNotifications {
                     .build())
                 .setLocalOnly(NOTIFICATION_LOCAL_ONLY)
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
-                .setCategory(NotificationCompat.CATEGORY_STATUS)
+                .setCategory(candidate.kind == Kind.REMINDER
+                    ? NotificationCompat.CATEGORY_REMINDER
+                    : NotificationCompat.CATEGORY_STATUS)
                 .setOnlyAlertOnce(true)
                 .setAutoCancel(true)
-                .setTimeoutAfter(remaining)
                 .setContentIntent(openIntent)
                 .setDeleteIntent(PendingIntent.getBroadcast(
                     context,
@@ -271,6 +288,7 @@ public final class PhoneInboxNotifications {
                     PENDING_INTENT_FLAGS
                 ));
 
+            if (candidate.expiresAtMs != NEVER) builder.setTimeoutAfter(remaining);
             for (Action action : candidate.actions) {
                 PendingIntent pendingIntent = actionPendingIntent(context, tokens.get(action));
                 builder.addAction(new NotificationCompat.Action.Builder(
@@ -323,13 +341,12 @@ public final class PhoneInboxNotifications {
     }
 
     static String body(Candidate candidate) {
-        if (candidate.decision) return DECISION_BODY;
-        return candidate.errand ? ERRAND_BODY : NOTIFICATION_BODY;
+        return candidate.title == null ? candidate.kind.body : candidate.title;
     }
 
-    /** Errands wait for the owner. Everything else stays off the lock screen, as before. */
+    /** What waits for the owner is announced. Everything else stays off the lock screen, as before. */
     static int visibility(Candidate candidate) {
-        return candidate.decision || candidate.errand
+        return candidate.kind.followed()
             ? NotificationCompat.VISIBILITY_PRIVATE
             : NotificationCompat.VISIBILITY_SECRET;
     }
@@ -387,7 +404,9 @@ public final class PhoneInboxNotifications {
         if (target == null) return null;
         JSObject result = new JSObject();
         result.put("action", target.action.wireName);
-        if (target.itemId != null) result.put("itemId", target.itemId);
+        if (target.itemId != null) {
+            result.put(target.kind == Kind.REMINDER ? "reminderId" : "itemId", target.itemId);
+        }
         if (target.cardId != null) {
             result.put("cardId", target.cardId);
             result.put("revision", target.revision);
@@ -415,7 +434,7 @@ public final class PhoneInboxNotifications {
                 String key = "item:" + itemId;
                 if (selected.containsKey(key) || selected.size() >= MAX_TRACKED_ENTRIES) continue;
                 selected.put(key, new Candidate(
-                    key, false, !item.optString("errandId").isEmpty(), itemId, null, 0, expiresAtMs,
+                    key, itemKind(item), null, itemId, null, 0, expiresAtMs,
                     actionKinds(item.optJSONArray("actions"))
                 ));
             }
@@ -435,12 +454,40 @@ public final class PhoneInboxNotifications {
                 String key = "card:" + cardId + ":" + revision;
                 if (selected.containsKey(key) || selected.size() >= MAX_TRACKED_ENTRIES) continue;
                 selected.put(key, new Candidate(
-                    key, true, true, null, cardId, revision, expiresAtMs,
+                    key, Kind.DECISION, null, null, cardId, revision, expiresAtMs,
                     actionKinds(card.optJSONArray("options"))
                 ));
             }
         }
+
+        // Only the daemon's answer to the worker lists these: the open app shows them by itself.
+        JSONArray reminders = snapshot.optJSONArray("reminders");
+        if (reminders != null) {
+            for (int index = 0; index < reminders.length(); index++) {
+                JSONObject reminder = reminders.optJSONObject(index);
+                if (reminder == null) continue;
+                String id = reminder.optString("id");
+                String title = reminder.optString("title");
+                if (id.isEmpty() || title.isEmpty()) continue;
+                String key = REMINDER_KEY + id;
+                if (selected.containsKey(key) || selected.size() >= MAX_TRACKED_ENTRIES) continue;
+                selected.put(key,
+                    new Candidate(key, Kind.REMINDER, title, id, null, 0, NEVER, List.of()));
+            }
+        }
         return List.copyOf(selected.values());
+    }
+
+    /** The open app has the whole item, and the worker only how the job stands. */
+    private static Kind itemKind(JSONObject item) {
+        JSONObject job = item.optJSONObject("job");
+        String status = job == null ? item.optString("job") : job.optString("status");
+        return switch (status) {
+            case "finished" -> Kind.JOB_FINISHED;
+            case "failed" -> Kind.JOB_FAILED;
+            case "needs_decision" -> Kind.JOB_DECISION;
+            default -> item.optString("errandId").isEmpty() ? Kind.UPDATE : Kind.ERRAND;
+        };
     }
 
     private static long expiresAt(String value) {
@@ -522,11 +569,35 @@ public final class PhoneInboxNotifications {
         }
     }
 
+    /** What a notification announces, in words that give nothing away. */
+    enum Kind {
+        UPDATE(NOTIFICATION_BODY),
+        ERRAND("A phone errand has a result for you."),
+        DECISION("A phone errand needs your decision."),
+        JOB_FINISHED("A job you handed over is finished."),
+        JOB_FAILED("A job you handed over could not be finished."),
+        JOB_DECISION("A job you handed over needs your decision."),
+        REMINDER("Reminder");
+
+        final String body;
+
+        Kind(String body) {
+            this.body = body;
+        }
+
+        /** The daemon tells this phone when it is settled. Until then it waits for the owner. */
+        boolean followed() {
+            return this != UPDATE;
+        }
+    }
+
     static final class Candidate {
         final String key;
         final String notificationTag;
-        final boolean decision;
-        final boolean errand;
+        final Kind kind;
+        /** Private text to show, or null for the generic words of its kind. */
+        final String title;
+        /** An inbox item, or a reminder. */
         final String itemId;
         final String cardId;
         final int revision;
@@ -535,8 +606,8 @@ public final class PhoneInboxNotifications {
 
         Candidate(
             String key,
-            boolean decision,
-            boolean errand,
+            Kind kind,
+            String title,
             String itemId,
             String cardId,
             int revision,
@@ -545,8 +616,8 @@ public final class PhoneInboxNotifications {
         ) {
             this.key = key;
             this.notificationTag = tagFor(key);
-            this.decision = decision;
-            this.errand = errand;
+            this.kind = kind;
+            this.title = title;
             this.itemId = itemId;
             this.cardId = cardId;
             this.revision = revision;
@@ -560,7 +631,8 @@ public final class PhoneInboxNotifications {
         static final class Entry {
             final String key;
             final String notificationTag;
-            final boolean errand;
+            final Kind kind;
+            final String title;
             final String itemId;
             final String cardId;
             final int revision;
@@ -572,7 +644,8 @@ public final class PhoneInboxNotifications {
             Entry(Candidate candidate) {
                 key = candidate.key;
                 notificationTag = candidate.notificationTag;
-                errand = candidate.errand;
+                kind = candidate.kind;
+                title = candidate.title;
                 itemId = candidate.itemId;
                 cardId = candidate.cardId;
                 revision = candidate.revision;
@@ -581,7 +654,7 @@ public final class PhoneInboxNotifications {
             }
 
             Candidate candidate() {
-                return new Candidate(key, cardId != null, errand, itemId, cardId, revision,
+                return new Candidate(key, kind, title, itemId, cardId, revision,
                     expiresAtMs, List.copyOf(actions));
             }
         }
@@ -590,6 +663,7 @@ public final class PhoneInboxNotifications {
             final String entryKey;
             final String notificationTag;
             final Action action;
+            final Kind kind;
             final String itemId;
             final String cardId;
             final int revision;
@@ -598,6 +672,7 @@ public final class PhoneInboxNotifications {
                 entryKey = entry.key;
                 notificationTag = entry.notificationTag;
                 this.action = action;
+                kind = entry.kind;
                 itemId = entry.itemId;
                 cardId = entry.cardId;
                 revision = entry.revision;
@@ -645,6 +720,8 @@ public final class PhoneInboxNotifications {
             while (iterator.hasNext()) {
                 Map.Entry<String, Entry> current = iterator.next();
                 Entry entry = current.getValue();
+                // The open app's inbox does not list reminders, which says nothing about them.
+                if (entry.kind == Kind.REMINDER) continue;
                 Candidate wanted = desiredByKey.get(current.getKey());
                 if (wanted == null || entry.expiresAtMs <= nowMs) {
                     retired.add(entry);
@@ -719,13 +796,13 @@ public final class PhoneInboxNotifications {
             return entries.containsKey(key);
         }
 
-        synchronized List<Entry> retireErrands(JSONArray current) {
+        synchronized List<Entry> retireSettled(JSONArray current) {
             if (current == null) return List.of();
             HashSet<String> keys = new HashSet<>();
             for (int index = 0; index < current.length(); index++) keys.add(current.optString(index));
             List<Entry> retired = new ArrayList<>();
             for (Entry entry : entriesSnapshot()) {
-                if (!entry.errand || keys.contains(entry.key)) continue;
+                if (!entry.kind.followed() || keys.contains(entry.key)) continue;
                 remove(entry.key);
                 retired.add(entry);
             }
@@ -738,7 +815,7 @@ public final class PhoneInboxNotifications {
             }
         }
 
-        /** Opaque IDs, tokens and times only. There is no private text here to store. */
+        /** Opaque IDs, tokens and times, and the title of a reminder, to show it again after a reboot. */
         synchronized JSONArray stored() {
             JSONArray stored = new JSONArray();
             try {
@@ -753,7 +830,8 @@ public final class PhoneInboxNotifications {
                     }
                     stored.put(new JSONObject()
                         .put("key", entry.key)
-                        .put("errand", entry.errand)
+                        .put("kind", entry.kind.name())
+                        .put("title", entry.title)
                         .put("closed", entry.closed)
                         .put("itemId", entry.itemId)
                         .put("cardId", entry.cardId)
@@ -778,7 +856,8 @@ public final class PhoneInboxNotifications {
                 String itemId = value.has("itemId") ? value.getString("itemId") : null;
                 String cardId = value.has("cardId") ? value.getString("cardId") : null;
                 Entry entry = new Entry(new Candidate(
-                    value.getString("key"), cardId != null, value.getBoolean("errand"), itemId, cardId,
+                    value.getString("key"), kind(value, cardId != null),
+                    value.has("title") ? value.getString("title") : null, itemId, cardId,
                     value.getInt("revision"), value.getLong("expiresAtMs"), actions
                 ));
                 entry.closed = value.getBoolean("closed");
@@ -788,6 +867,19 @@ public final class PhoneInboxNotifications {
                     String token = keys.next();
                     targets.put(token, new Target(entry, action(tokens.getString(token))));
                 }
+            }
+        }
+
+        /** Before 15.8 only whether it was an errand was stored. */
+        private static Kind kind(JSONObject value, boolean decision) throws JSONException {
+            if (!value.has("kind")) {
+                if (decision) return Kind.DECISION;
+                return value.getBoolean("errand") ? Kind.ERRAND : Kind.UPDATE;
+            }
+            try {
+                return Kind.valueOf(value.getString("kind"));
+            } catch (IllegalArgumentException unknown) {
+                throw new JSONException("Unknown notification kind");
             }
         }
 

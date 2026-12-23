@@ -215,7 +215,6 @@ type NativeBridge = {
     read: number;
   }): Promise<{ synced: boolean }>;
   clearPhoneInboxNotifications(): Promise<void>;
-  hasPhoneInboxAction(): Promise<{ pending: boolean }>;
   consumePhoneInboxAction(): Promise<{ target: AndroidPhoneInboxNotificationTarget | null }>;
   callLocation(options: {
     enabled?: boolean;
@@ -477,6 +476,8 @@ let catalogLoadingMore = false;
 let selectedCatalogRecord: SessionCatalogItem | undefined;
 let catalogRequestFence = createSessionCatalogRequestFence();
 const thread = new AndroidThreadConnection();
+/** The newest event of the open thread. */
+let received: { sessionId: string; sequence: number } | undefined;
 const btwClient = createBtwControlClient({
   send: async (message) => {
     const { sent } = await Native.sendControl({ message: JSON.stringify(message) });
@@ -589,6 +590,7 @@ phoneInboxHost = createAndroidPhoneInboxHost({
       open: () => chatDrawerController.open(),
       input: taskInput,
       hasAttachments: () => selectedFiles.size > 0,
+      openConversation: (sessionId) => void openConversation(sessionId).catch(showError),
     }),
   checkEligibility: phoneInboxEligible,
   ...(phoneInboxNotifications ? { notifications: phoneInboxNotifications } : {}),
@@ -602,6 +604,11 @@ const phoneInboxOpener = createPhoneInboxTargetOpener({
     Boolean(enrolled && !suspended && thread.ready && thread.identity) &&
     Boolean(phoneInboxHost?.isMounted()),
   consume: async () => (await Native.consumePhoneInboxAction()).target,
+  showReminder: (reminderId) => {
+    delete document.documentElement.dataset.panel;
+    chatDrawerController.close();
+    reminderStrip.show(reminderId);
+  },
   open: async (target) => (await phoneInboxHost?.openNotificationTarget(target)) ?? false,
   onOpened: () => chatDrawerController.open(),
 });
@@ -611,7 +618,7 @@ async function openPhoneInboxAction(): Promise<void> {
   if (thread.target || isIPad || !enrolled || Capacitor.getPlatform() !== "android")
     return phoneInboxOpener.run();
   // A new thread, because resuming the last one would take it from the Mac it may be live on.
-  if ((await Native.hasPhoneInboxAction()).pending) await openThread();
+  if (await phoneInboxOpener.take()) await openThread();
 }
 
 function renderConnectionBadge() {
@@ -1308,6 +1315,7 @@ const chatDrawerController = mountChatDrawer(
     callShell?.drawerOpened(open);
     if (!open) composerAttachments.close();
     void phoneInboxHost?.onDrawerOpenChange(open);
+    if (open) acknowledgeReceived();
   },
   {
     label: $("#chat-drawer-label"),
@@ -1433,6 +1441,24 @@ function lastResumableThread() {
   return resumeCandidate(catalog, selected);
 }
 
+async function openCatalogItem(item: SessionCatalogItem) {
+  if (!readOnlyReason(item)) return openThread(item);
+  showReadOnlyHistory(item, (beforeSequence) =>
+    Native.getSessionMessages({ sessionId: item.sessionId, beforeSequence }),
+  );
+}
+
+/** Opens the conversation a job belongs to. */
+async function openConversation(sessionId: string) {
+  if (thread.identity?.sessionId === sessionId) return chatDrawerController.open();
+  if (voiceCall.phase !== "idle") throw new Error("End the call to open another conversation.");
+  const known = () => catalog.find((item) => item.sessionId === sessionId);
+  if (!known()) await refreshCatalog();
+  const item = known();
+  if (!item) throw new Error("This conversation is further back. Find it under Conversations.");
+  await openCatalogItem(item);
+}
+
 function renderCatalog() {
   publishSettingsScope();
   sessionsRoot.replaceChildren();
@@ -1451,15 +1477,7 @@ function renderCatalog() {
     state.textContent = readOnlyReason(item) ? "Read-only history" : label.detail;
     resume.append(title, state);
     resume.disabled = voiceCall.phase !== "idle" || lifecycleBusy || item.deletion !== undefined;
-    resume.addEventListener("click", () => {
-      if (readOnlyReason(item)) {
-        showReadOnlyHistory(item, (beforeSequence) =>
-          Native.getSessionMessages({ sessionId: item.sessionId, beforeSequence }),
-        );
-        return;
-      }
-      void openThread(item).catch(showError);
-    });
+    resume.addEventListener("click", () => void openCatalogItem(item).catch(showError));
     const actions = document.createElement("div");
     actions.className = "session-actions";
     const checkResults = document.createElement("button");
@@ -1846,13 +1864,24 @@ function showPendingPrompt(
   updateComposer();
 }
 
+/** Tells the daemon what arrived, and whether the conversation is open in front of the owner. */
+function acknowledgeReceived() {
+  if (!received || received.sessionId !== thread.identity?.sessionId) return;
+  const seen = document.visibilityState === "visible" && chatDrawer.dataset.open === "true";
+  void sendCommand("ClientAck", {
+    throughSequence: received.sequence,
+    ...(seen && { seen }),
+  }).catch(() => undefined);
+}
+
 function handleEvent(event: EventEnvelope, replay: boolean) {
   if (import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1") {
     acceptanceTaskEvents.record(event);
     if (acceptanceDurableEvents.length < 128) acceptanceDurableEvents.push(event.type);
   }
   writeSessionCursor(localStorage, event.sessionId, event.sequence);
-  void sendCommand("ClientAck", { throughSequence: event.sequence }).catch(() => undefined);
+  received = { sessionId: event.sessionId, sequence: event.sequence };
+  acknowledgeReceived();
   for (const row of chatProjection.rows(event)) chatTimeline.append(row);
   const started = heldTasks.apply(event);
   if (started) {

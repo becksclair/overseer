@@ -7,6 +7,8 @@ export type AndroidPhoneInboxNotificationTarget = {
   itemId?: string;
   cardId?: string;
   revision?: number;
+  /** A due reminder, which is not in the inbox. */
+  reminderId?: string;
 };
 
 export type AndroidPhoneInboxNotificationBridge = {
@@ -72,9 +74,13 @@ export function normalizePhoneInboxNotificationTarget(
   const value = raw as Record<string, unknown>;
   if (typeof value.action !== "string" || !NOTIFICATION_ACTIONS.has(value.action)) return null;
   const action = value.action as AndroidPhoneInboxNotificationTarget["action"];
-  const itemId = value.itemId;
+  const { itemId, reminderId } = value;
   const cardId = value.cardId;
   const revision = value.revision;
+  if (reminderId !== undefined)
+    return validTargetId(reminderId) && itemId === undefined && cardId === undefined
+      ? { action, reminderId }
+      : null;
   if (validTargetId(itemId) && cardId === undefined && revision === undefined) {
     return { action, itemId };
   }
@@ -97,7 +103,12 @@ export function phoneInboxNotificationTargetMatches(
 ): boolean {
   if (!snapshot || !target) return false;
   if (target.itemId !== undefined) {
-    return snapshot.items.some((item) => item.itemId === target.itemId && item.state === "unread");
+    return snapshot.items.some(
+      (item) =>
+        item.itemId === target.itemId &&
+        // Reconnecting to its conversation marks a job's result read before the tap is handled.
+        (item.state === "unread" || (item.job && item.state === "read")),
+    );
   }
   if (target.cardId !== undefined) {
     return snapshot.pendingDecisions.some(
@@ -279,6 +290,8 @@ export type PhoneInboxTargetOpenerOptions = {
   /** See `AndroidPhoneInboxHost.openNotificationTarget`. */
   open(target: AndroidPhoneInboxNotificationTarget): Promise<boolean>;
   onOpened(): void;
+  /** Reminders are shown outside the inbox and need no conversation. */
+  showReminder(reminderId: string): void;
 };
 
 /** Keeps what a tapped notification leads to until the inbox could be checked for it. */
@@ -286,6 +299,14 @@ export function createPhoneInboxTargetOpener(options: PhoneInboxTargetOpenerOpti
   let target: AndroidPhoneInboxNotificationTarget | null = null;
   let busy = false;
   let again = false;
+
+  /** Takes a newly tapped notification. Returns whether the inbox is needed to open one. */
+  const take = async (): Promise<boolean> => {
+    const tapped = await options.consume();
+    if (tapped?.reminderId) options.showReminder(tapped.reminderId);
+    else target = tapped ?? target;
+    return target !== null;
+  };
 
   const run = async (): Promise<void> => {
     if (busy) {
@@ -296,8 +317,7 @@ export function createPhoneInboxTargetOpener(options: PhoneInboxTargetOpenerOpti
     busy = true;
     again = false;
     try {
-      target = (await options.consume()) ?? target;
-      if (target) {
+      if ((await take()) && target) {
         const opened = await options.open(target);
         target = null;
         if (opened) options.onOpened();
@@ -313,6 +333,7 @@ export function createPhoneInboxTargetOpener(options: PhoneInboxTargetOpenerOpti
 
   return {
     run,
+    take,
     async refreshed(): Promise<void> {
       if (target) await run();
     },

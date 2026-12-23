@@ -124,6 +124,8 @@ function makeMount(options: { callGet?: boolean } = {}) {
   return { mount, mounts };
 }
 
+const itemTarget = { action: "open", itemId: "item-1" } as const;
+
 describe("createAndroidPhoneInboxHost", () => {
   it("stays hidden until a snapshot is authorized, refreshes on readiness/open, and never auto-opens", async () => {
     const root = makeRoot();
@@ -542,6 +544,7 @@ describe("createAndroidPhoneInboxHost", () => {
       consume: async () => tapped.shift() ?? null,
       open,
       onOpened,
+      showReminder: () => {},
     });
     const running = opener.run();
     await Bun.sleep(0);
@@ -556,6 +559,25 @@ describe("createAndroidPhoneInboxHost", () => {
     expect(onOpened).toHaveBeenCalledTimes(1);
     await opener.refreshed();
     expect(open).toHaveBeenCalledTimes(3);
+  });
+
+  it("shows a tapped reminder without the inbox, and says when a tap needs it", async () => {
+    const tapped = [{ action: "open", reminderId: "vet" } as const, itemTarget];
+    const showReminder = mock((_id: string) => {});
+    const open = mock(async (_target: unknown) => true);
+    const opener = createPhoneInboxTargetOpener({
+      // No conversation is open yet.
+      ready: () => false,
+      consume: async () => tapped.shift() ?? null,
+      open,
+      onOpened: () => {},
+      showReminder,
+    });
+    expect(await opener.take()).toBe(false);
+    expect(showReminder).toHaveBeenCalledWith("vet");
+    expect(await opener.take()).toBe(true);
+    await opener.run();
+    expect(open).not.toHaveBeenCalled();
   });
 
   it("drops pending targets and clears notifications when the daemon invalidates the inbox", async () => {
@@ -614,8 +636,29 @@ describe("createAndroidPhoneInboxHost", () => {
       normalizePhoneInboxNotificationTarget({ action: "other", cardId: "card-1", revision: 2 }),
     ).toEqual({ action: "other", cardId: "card-1", revision: 2 });
 
+    expect(normalizePhoneInboxNotificationTarget({ action: "open", reminderId: "vet" })).toEqual({
+      action: "open",
+      reminderId: "vet",
+    });
+    expect(
+      normalizePhoneInboxNotificationTarget({
+        action: "open",
+        reminderId: "vet",
+        itemId: "item-1",
+      }),
+    ).toBeNull();
+
     expect(
       phoneInboxNotificationTargetMatches(itemSnapshot, { action: "open", itemId: "item-1" }),
+    ).toBe(true);
+    expect(
+      phoneInboxNotificationTargetMatches(
+        {
+          ...itemSnapshot,
+          items: [{ ...itemSnapshot.items[0]!, job: { status: "finished" }, state: "read" }],
+        },
+        itemTarget,
+      ),
     ).toBe(true);
     expect(
       phoneInboxNotificationTargetMatches(

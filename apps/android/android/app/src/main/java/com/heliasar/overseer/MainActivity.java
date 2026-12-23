@@ -240,10 +240,6 @@ public class MainActivity extends BridgeActivity {
         return PhoneInboxNotifications.consume(this, intent);
     }
 
-    boolean hasPendingPhoneInboxAction() {
-        return pendingPhoneInboxAction != null;
-    }
-
     void clearPendingPhoneInboxAction() {
         pendingPhoneInboxAction = null;
     }

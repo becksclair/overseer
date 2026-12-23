@@ -140,6 +140,9 @@ function createItemHarness(initialProps: PhoneInboxItemCardProps) {
   };
 }
 
+const job = (status: "finished" | "failed" | "needs_decision") =>
+  makeItem({ kind: "job_result", errandId: undefined, job: { status }, actions: [] });
+
 describe("PhoneInbox rendering", () => {
   test("renders nothing without a snapshot", () => {
     expect(renderInbox(null)).toBe("");
@@ -436,6 +439,20 @@ describe("PhoneInboxItemCard interactions", () => {
     expect(decision).toHaveBeenCalledWith(makeItem(), "card-fixture-1");
     expect(card.markup()).not.toContain("href=");
     expect(card.markup()).not.toContain("overseer://");
+  });
+
+  test("says how a job stands and opens its conversation", async () => {
+    const opened = mock((_item: PhoneInboxItem, _sessionId: string) => {});
+    for (const [status, label] of [
+      ["finished", "Job finished"],
+      ["failed", "Job not finished"],
+      ["needs_decision", "Job needs you"],
+    ] as const)
+      expect(renderToStaticMarkup(<PhoneInboxItemCard item={job(status)} />)).toContain(label);
+
+    const card = createItemHarness({ item: job("finished"), onOpenConversation: opened });
+    card.elements("phone-inbox__link").at(-1)!.props.onClick();
+    expect(opened).toHaveBeenCalledWith(job("finished"), "session-fixture-1");
   });
 
   test("shows failure alerts and retries the failed action with fresh state", async () => {

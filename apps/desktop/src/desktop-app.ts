@@ -1391,6 +1391,8 @@ async function refreshServiceStatus() {
 
 const DESKTOP_ORB_STANDBY_PAUSE_MS = 45_000;
 let desktopWindowFocused = document.hasFocus();
+/** The newest event of the open conversation. */
+let received: { sessionId: string; sequence: number } | undefined;
 let desktopOrbPhase: VoiceOrbPhase = "active";
 let desktopOrbStandbyPaused = false;
 let desktopOrbIdleTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1462,6 +1464,7 @@ window.addEventListener("focus", () => {
   desktopWindowFocused = true;
   desktopOrbStandbyPaused = false;
   syncDesktopOrb();
+  acknowledgeReceived();
 });
 for (const eventName of ["pointerdown", "keydown"] as const) {
   window.addEventListener(eventName, wakeDesktopOrbStandby, { passive: true });
@@ -1716,6 +1719,7 @@ function setChatDrawer(open: boolean, focus = false) {
   conversationContainer.setAttribute("aria-hidden", String(!shown));
   if (shown) {
     void phoneInbox.refresh();
+    acknowledgeReceived();
   } else {
     phoneInbox.close();
   }
@@ -3198,13 +3202,24 @@ function clearTaskState(taskId: string | undefined) {
   updateComposerAvailability();
 }
 
+/** Tells the daemon what arrived, and whether the conversation is open in front of the owner. */
+function acknowledgeReceived() {
+  if (!received || received.sessionId !== identity?.sessionId) return;
+  const seen = desktopWindowFocused && !document.hidden && chatDrawer.dataset.open === "true";
+  void sendCommand("ClientAck", {
+    throughSequence: received.sequence,
+    ...(seen && { seen }),
+  }).catch(() => {});
+}
+
 function handleControlEvent(event: EventEnvelope, replay = false) {
   if (identity && event.sessionId !== identity.sessionId) return;
   if (event.type === "SessionOwnerChanged" && commandDialog.open) chooser.cancel();
   if (event.type === "SessionOwnerChanged" && lookDialog.open) lookPicker.cancel();
   if (event.type === "SessionOwnerChanged") computerUse.reset(true);
   writeSessionCursor(localStorage, event.sessionId, event.sequence);
-  void sendCommand("ClientAck", { throughSequence: event.sequence }).catch(() => {});
+  received = { sessionId: event.sessionId, sequence: event.sequence };
+  acknowledgeReceived();
   const selected = selectedCatalogItem();
   if (
     selected?.sessionId === event.sessionId &&

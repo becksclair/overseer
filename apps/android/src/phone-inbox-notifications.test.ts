@@ -89,7 +89,7 @@ test("ACTION_PHONE_INBOX is consumed once from a resumed activity without direct
 test("a tapped notification connects a cold app without taking over another conversation", async () => {
   const main = await source("./main.ts");
   const open = main.match(/async function openPhoneInboxAction\(\)[^{]*\{([\s\S]*?)\n\}/)?.[1];
-  expect(open).toContain("(await Native.hasPhoneInboxAction()).pending) await openThread();");
+  expect(open).toContain("if (await phoneInboxOpener.take()) await openThread();");
   expect(open).not.toContain("lastResumableThread()");
   expect(main).toMatch(
     /discardCapture: discardScreen,\n  \}\);\n  await openPhoneInboxAction\(\);/u,

@@ -962,15 +962,6 @@ public class SecureCredentialPlugin extends Plugin {
         });
     }
 
-    /** True while a tapped notification waits for the app to connect. */
-    @PluginMethod
-    public void hasPhoneInboxAction(PluginCall call) {
-        call.resolve(new JSObject().put(
-            "pending",
-            getActivity() instanceof MainActivity activity && activity.hasPendingPhoneInboxAction()
-        ));
-    }
-
     @PluginMethod
     public void consumePhoneInboxAction(PluginCall call) {
         controlTimer.post(() -> {
@@ -1181,12 +1172,17 @@ public class SecureCredentialPlugin extends Plugin {
 
     @PluginMethod
     public void ackReminderItem(PluginCall call) {
-        String path = reminderAckPath(call.getString("itemId"));
+        String itemId = call.getString("itemId");
+        String path = reminderAckPath(itemId);
         if (path == null) {
             call.reject("Reminder item ID is required", "INVALID_ARGUMENT");
             return;
         }
-        runHttp(call, reminderIo, () -> execute(config(), path, "POST", new JSONObject()));
+        runHttp(call, reminderIo, () -> {
+            JSONObject done = execute(config(), path, "POST", new JSONObject());
+            PhoneInboxNotifications.settle(getContext(), PhoneInboxNotifications.REMINDER_KEY + itemId);
+            return done;
+        });
     }
 
     @PluginMethod public void getOperatorModel(PluginCall call) { operatorModel(call, false); }
