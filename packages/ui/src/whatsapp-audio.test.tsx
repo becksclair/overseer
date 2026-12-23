@@ -1,10 +1,10 @@
 import { afterEach, expect, mock, test } from "bun:test";
-import type { PhoneInboxItem, WhatsAppAudio } from "@overseer/protocol";
+import { loudnessLevels, type PhoneInboxItem, type WhatsAppAudio } from "@overseer/protocol";
 import { renderToStaticMarkup } from "react-dom/server";
 import { PhoneInboxItemCard } from "./phone-inbox.tsx";
 import type { AudioClip } from "./voice-clips.ts";
 import { mountComponent, settle } from "./component-fixture.ts";
-import { AudioPlayer, clockTime, loudnessLevels, WhatsAppClips } from "./whatsapp-audio.tsx";
+import { AudioPlayer, clockTime, WhatsAppClips } from "./whatsapp-audio.tsx";
 
 const item = (transcript?: WhatsAppAudio["transcript"]): PhoneInboxItem => ({
   itemId: "wa-1",

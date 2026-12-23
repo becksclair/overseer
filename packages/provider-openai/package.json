@@ -4,6 +4,7 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./voice-preview": "./src/voice-preview.ts",
     "./testing": "./src/gateway-fixture.ts"
   },
   "scripts": {

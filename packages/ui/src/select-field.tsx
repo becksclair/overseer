@@ -27,6 +27,7 @@ export type SelectFieldProps = {
   describedBy?: string;
   /** Whose voice IDs a voice field holds. */
   provider?: string;
+  personaId?: string;
   /** Who replies in the pacing illustration. */
   speaker?: string;
   onSelect: (value: string) => void;
@@ -45,7 +46,10 @@ export function SelectField({ kind, ...props }: SelectFieldProps & { kind: Selec
   const choices = props.options
     .map((option) => encodeRadixSelectValue(option.value))
     .join("\u0000");
-  if (kind === "voice") return <VoiceField key={choices} {...props} />;
+  if (kind === "voice")
+    return (
+      <VoiceField key={JSON.stringify([props.provider, props.personaId, choices])} {...props} />
+    );
   if (kind === "pacing" && supportsPacing(props.options)) return <PacingField {...props} />;
   if (kind === "model" && props.options.length === 1 && props.options[0]!.value === props.value) {
     return (

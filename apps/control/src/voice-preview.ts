@@ -1,0 +1,63 @@
+import { Mp3Encoder } from "@breezystack/lamejs";
+import type { PersonaCatalogItem } from "@overseer/personas";
+import {
+  dbToLinearGain,
+  loudnessLevels,
+  resolveVoiceLocale,
+  voicePreviewSchema,
+  type VoiceLocale,
+  type VoicePreview,
+  type VoicePreviewRequest,
+} from "@overseer/protocol";
+
+type Audio = Pick<VoicePreview, "audioBase64" | "seconds" | "levels">;
+export type GenerateVoicePreview = (voice: string, language: VoiceLocale) => Promise<Uint8Array>;
+
+const RATE = 24_000;
+const ENCODE_CHUNK = 10 * 1152;
+
+async function encode(bytes: Uint8Array, gainDb: number): Promise<Audio> {
+  if (!bytes.length || bytes.length % 2 || bytes.length > 15 * RATE * 2)
+    throw new Error("Invalid voice preview");
+  const pcm = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const samples = new Int16Array(bytes.length / 2);
+  const gain = dbToLinearGain(gainDb);
+  for (let i = 0; i < samples.length; i++) {
+    const level = Math.round(pcm.readInt16LE(i * 2) * gain);
+    samples[i] = Math.max(-32768, Math.min(32767, level));
+  }
+  const levels = loudnessLevels(samples);
+  if (!levels.some(Boolean)) throw new Error("Silent voice preview");
+  const encoder = new Mp3Encoder(1, RATE, 96);
+  const chunks: Uint8Array[] = [];
+  for (let i = 0; i < samples.length; i += ENCODE_CHUNK) {
+    chunks.push(new Uint8Array(encoder.encodeBuffer(samples.subarray(i, i + ENCODE_CHUNK))));
+    await Bun.sleep(0);
+  }
+  chunks.push(new Uint8Array(encoder.flush()));
+  return {
+    audioBase64: Buffer.concat(chunks).toString("base64"),
+    seconds: samples.length / RATE,
+    levels,
+  };
+}
+
+export function createVoicePreviewer(generate: GenerateVoicePreview) {
+  const samples = new Map<string, Promise<Audio>>();
+  return (input: VoicePreviewRequest, personas: readonly PersonaCatalogItem[]) => {
+    const persona = personas.find((p) => p.id === input.personaId);
+    const option = persona?.voices?.find((v) => v.id === input.voice);
+    if (!persona || !option) return;
+
+    const language = resolveVoiceLocale(persona.language);
+    const gain = option.outputGainDb ?? 0;
+    const key = JSON.stringify([input.provider, language, input.voice, gain]);
+    let sample = samples.get(key);
+    if (!sample) {
+      sample = generate(input.voice, language).then((pcm) => encode(pcm, gain));
+      samples.set(key, sample);
+      sample.catch(() => samples.delete(key));
+    }
+    return sample.then((audio) => voicePreviewSchema.parse({ ...input, ...audio }));
+  };
+}

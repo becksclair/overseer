@@ -131,6 +131,14 @@ enum DeviceAPI {
     case "getDefaultSettings", "patchDefaultSettings":
       path = "/v1/settings/defaults"
       if call.methodName == "patchDefaultSettings" { method = "PATCH" }
+    case "previewVoice":
+      path = "/v1/settings/voice-preview"
+      method = "POST"
+      body = [
+        "provider": try call.required("provider"),
+        "personaId": try call.required("personaId"),
+        "voice": try call.required("voice"),
+      ]
     case "getStandingInstructions", "changeStandingInstruction":
       path = "/v1/settings/standing-instructions"
       if call.methodName == "changeStandingInstruction" { method = "PUT" }
@@ -303,6 +311,7 @@ enum DeviceAPI {
     }
     var request = try device.request(path)
     request.httpMethod = method
+    if call.methodName == "previewVoice" { request.timeoutInterval = 20 }
     if method != "GET" {
       request.setValue("application/json", forHTTPHeaderField: "Content-Type")
       request.httpBody = try JSONSerialization.data(withJSONObject: body)

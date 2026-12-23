@@ -79,6 +79,9 @@ export function mountComponent<P extends object>(
     },
     useId: () => "component-under-test",
     useEffectEvent: <T>(handler: T) => handler,
+    useLayoutEffect(run: () => unknown, deps?: unknown[]) {
+      dispatcher.useEffect(run, deps);
+    },
     useEffect(run: () => unknown, deps?: unknown[]) {
       if (!effects) return;
       const previous = cells[cursor] as unknown[] | undefined;

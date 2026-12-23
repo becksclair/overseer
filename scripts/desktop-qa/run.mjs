@@ -690,6 +690,38 @@ try {
       await page.keyboard.press("Escape");
       await page.waitForFunction(() => document.activeElement?.id === "settings-persona-trigger");
       assert(await panel.isVisible(), "Escape should close the picker and keep settings open");
+      const voices = panel.locator("#settings-voice-trigger");
+      const selectedVoice = await voices.innerText();
+      await voices.click();
+      const picker = page.locator(".ui-voice-dialog");
+      const choices = picker.locator(".ui-voice-choice");
+      assert.equal(await picker.locator(".ui-voice-play").count(), await choices.count());
+      await picker.getByRole("button", { name: /^Play Gleam/ }).click();
+      await picker
+        .locator('.ui-voice-row[data-playing="true"] .ui-voice-bars path')
+        .first()
+        .waitFor();
+      await page.waitForFunction(() => {
+        const track = document.querySelector(".ui-voice-panel");
+        return parseFloat(track.style.getPropertyValue("--played")) > 0;
+      });
+      await page.keyboard.press("Escape");
+      assert.equal(await voices.innerText(), selectedVoice);
+      await chooseSection("usage");
+      const rows = page.locator(".usage-bill .usage-row");
+      await rows.first().waitFor();
+      const surfaces = await rows.count();
+      assert(surfaces >= 3);
+      for (let selected = 0; selected < surfaces; selected++) {
+        await rows.nth(selected).click();
+        const borders = await rows.evaluateAll((items) =>
+          items.map((button) => getComputedStyle(button.parentElement).borderBottomColor),
+        );
+        for (const [index, color] of borders.entries()) {
+          assert.equal(color === "rgba(0, 0, 0, 0)", index === selected || index === selected - 1);
+        }
+      }
+      await chooseSection("voice");
       const brainModel = panel.getByRole("combobox", { name: "Brain model" });
       const saveBrain = async (name) => {
         await brainModel.click();

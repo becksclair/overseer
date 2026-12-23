@@ -1,15 +1,19 @@
-import type { PhoneInboxItem, WhatsAppAudio } from "@overseer/protocol";
+import {
+  loudnessLevels,
+  WAVEFORM_SLICES,
+  type PhoneInboxItem,
+  type WhatsAppAudio,
+} from "@overseer/protocol";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 import type { AudioClip } from "./voice-clips.ts";
 import { useVoiceSample, VoiceSampleGlyph, VoiceWaveform } from "./voice-sample.tsx";
 
 export type LoadWhatsAppClip = (item: PhoneInboxItem) => Promise<AudioClip>;
 
-const SLICES = 320;
 const DECODE_RATE = 8_000;
 /** The last play request in any player, so a slow load cannot interrupt a newer one. */
 let lastRequest = 0;
-const SILENT: readonly number[] = Array.from({ length: SLICES }, () => 0);
+const SILENT: readonly number[] = Array.from({ length: WAVEFORM_SLICES }, () => 0);
 
 /** Recordings already fetched for this inbox, so reopening it does not download them again. */
 export class WhatsAppClips {
@@ -63,19 +67,6 @@ async function createClip(bytes: Uint8Array<ArrayBuffer>, seconds = 0): Promise<
     // The player may still handle a file that cannot be drawn.
     return { source, seconds, levels: SILENT };
   }
-}
-
-/** Loudness (RMS) of 320 equal slices, scaled so the loudest is 255. */
-export function loudnessLevels(samples: Float32Array): number[] {
-  const slices = Array.from({ length: SLICES }, (_, index) => {
-    const from = Math.floor((index * samples.length) / SLICES);
-    const to = Math.floor(((index + 1) * samples.length) / SLICES);
-    let sum = 0;
-    for (let at = from; at < to; at += 1) sum += samples[at]! ** 2;
-    return Math.sqrt(sum / Math.max(1, to - from));
-  });
-  const loudest = Math.max(...slices) || 1;
-  return slices.map((level) => Math.round((255 * level) / loudest));
 }
 
 export function clockTime(seconds: number): string {

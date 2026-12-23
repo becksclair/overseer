@@ -68,6 +68,7 @@ export function observeNativeSelect(
       "data-speed",
       "data-description",
       "data-provider",
+      "data-persona-id",
       "data-speaker",
     ],
   });
@@ -118,6 +119,7 @@ function EnhancedSelect({
       triggerId={triggerId}
       describedBy={source.getAttribute("aria-describedby") ?? undefined}
       provider={source.dataset.provider}
+      personaId={source.dataset.personaId}
       speaker={source.dataset.speaker}
       onSelect={(nextValue) => {
         source.value = nextValue;

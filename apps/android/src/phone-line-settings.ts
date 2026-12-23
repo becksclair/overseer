@@ -382,6 +382,7 @@ export async function renderAndroidPhoneLineSettings(options: {
       const syncVoices = (preferred?: string | null) => {
         const persona = personas.find((item) => item.id === personaSelect.value);
         const voices = persona?.voices;
+        voiceSelect.dataset.personaId = personaSelect.value;
         voiceSelect.replaceChildren();
         if (voices && voices.length > 1) {
           for (const voice of voices) voiceSelect.add(new Option(voice.label, voice.id));
