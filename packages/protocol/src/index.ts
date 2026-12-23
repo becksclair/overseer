@@ -180,6 +180,8 @@ export type { ReminderCreateCard, ReminderCreateControlMessage } from "./reminde
 export { reminderMoveControlMessageSchema } from "./reminder-move.ts";
 export type { ReminderMoveCard, ReminderMoveControlMessage } from "./reminder-move.ts";
 import { voiceLocaleSchema } from "./locale.ts";
+import { WAVEFORM_SLICES } from "./waveform.ts";
+export { loudnessLevels, WAVEFORM_SLICES } from "./waveform.ts";
 export {
   DEFAULT_VOICE_LOCALE,
   SUPPORTED_VOICE_LOCALES,
@@ -211,6 +213,20 @@ export const personaVoiceOptionSchema = z
   })
   .strict();
 export type PersonaVoiceOption = z.infer<typeof personaVoiceOptionSchema>;
+
+export const voicePreviewRequestSchema = z.strictObject({
+  provider: z.literal("openai"),
+  personaId: z.string().regex(/^[a-z][a-z0-9-]{0,63}$/),
+  voice: personaVoiceOptionSchema.shape.id,
+});
+export type VoicePreviewRequest = z.infer<typeof voicePreviewRequestSchema>;
+
+export const voicePreviewSchema = voicePreviewRequestSchema.extend({
+  audioBase64: z.base64().min(4).max(256_000),
+  seconds: z.number().positive().max(15),
+  levels: z.array(z.number().int().min(0).max(255)).length(WAVEFORM_SLICES),
+});
+export type VoicePreview = z.infer<typeof voicePreviewSchema>;
 
 /** Resolves the configured playback gain in dB for a voice option (defaults to 0 dB). */
 export function resolveVoiceOptionOutputGainDb(

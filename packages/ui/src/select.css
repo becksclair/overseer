@@ -347,6 +347,27 @@ label.ui-select-field.ui-select-field:has(> .ui-select-mount > .ui-pacing):not([
   color: var(--pick-on);
   background: var(--pick-accent);
 }
+.ui-voice-play[aria-busy="true"] .ui-voice-play-face {
+  position: relative;
+}
+.ui-voice-play[aria-busy="true"] .ui-voice-play-face::after {
+  position: absolute;
+  inset: -1px;
+  border: 2px solid transparent;
+  border-top-color: var(--pick-accent);
+  border-radius: 50%;
+  content: "";
+}
+@media (prefers-reduced-motion: no-preference) {
+  .ui-voice-play[aria-busy="true"] .ui-voice-play-face::after {
+    animation: voice-loading 1.15s linear infinite;
+  }
+}
+@keyframes voice-loading {
+  to {
+    transform: rotate(1turn);
+  }
+}
 .ui-voice-selected .ui-voice-play[data-playing="true"]::before {
   position: absolute;
   inset: 2px;
@@ -473,6 +494,13 @@ dialog.ui-voice-dialog {
   gap: 10px;
   height: 18px;
   color: var(--pick-muted);
+}
+.ui-voice-hint {
+  color: var(--pick-muted);
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 450;
+  letter-spacing: 0;
 }
 .ui-voice-strip small {
   flex: none;

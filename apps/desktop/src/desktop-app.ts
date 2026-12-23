@@ -95,6 +95,7 @@ import {
   mountReminderCreateCard,
   mountReminderMoveCard,
   mountPausedReminders,
+  configureVoicePreview,
   mountPhoneCallPanel,
   mountPhoneInbox,
   mountPlanChecklistPanel,
@@ -891,6 +892,7 @@ function syncPhoneLineVoiceSelect(
 ) {
   const persona = settingsPersonas.find((item) => item.id === personaId);
   const voices = persona?.voices;
+  voiceSelectElement.dataset.personaId = personaId;
   voiceSelectElement.replaceChildren();
   if (voices && voices.length > 1) {
     for (const voice of voices) option(voiceSelectElement, voice.id, voice.label);
@@ -1221,6 +1223,11 @@ const voiceDefaultsForm = bindVoiceDefaults({
   refreshSelect: refreshEnhancedSelect,
 });
 voiceDefaults.subscribe(publishSettingsScope);
+configureVoicePreview(async (input) => {
+  const result = await window.overseer.settings.previewVoice(input);
+  if (!result.available) throw new Error(result.reason);
+  return result.body;
+});
 async function loadSettings() {
   const result = await window.overseer.settings.capabilities(undefined, false, true);
   if (!result.available) throw new Error(result.reason);

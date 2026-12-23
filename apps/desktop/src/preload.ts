@@ -208,6 +208,7 @@ if (regionOverlay) {
         ipcRenderer.invoke("settings-capabilities", search, includeFavorites, includeBrain),
       defaults: () => ipcRenderer.invoke("settings-defaults-get"),
       updateDefaults: (body: unknown) => ipcRenderer.invoke("settings-defaults-patch", body),
+      previewVoice: (options: unknown) => ipcRenderer.invoke("settings-voice-preview", options),
       learningStatus: () => ipcRenderer.invoke("learning-status"),
       camera: () => ipcRenderer.invoke("settings-camera-get"),
       updateCamera: (body: unknown) => ipcRenderer.invoke("settings-camera-put", body),

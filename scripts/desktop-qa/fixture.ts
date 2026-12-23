@@ -228,6 +228,10 @@ const brains = [
 const brain = brains[0]!;
 ledger.prepareBrainEfforts();
 const service = createControlService({
+  generateVoicePreview: async () => {
+    const tone = Int16Array.from({ length: 48_000 }, (_, i) => 800 * Math.sin(i / 10));
+    return new Uint8Array(tone.buffer);
+  },
   readWhatsAppAudio: (itemId) => whatsappAudio.read(itemId),
   answerPhoneDecision: async (reply) => ledger.phoneErrands.answerDecisionCard(reply),
   hostname: "127.0.0.1",

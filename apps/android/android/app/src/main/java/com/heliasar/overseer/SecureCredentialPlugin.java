@@ -103,6 +103,8 @@ public class SecureCredentialPlugin extends Plugin {
         static final OkHttpClient CATALOG = REQUEST.newBuilder().retryOnConnectionFailure(true).build();
         static final OkHttpClient CONTROL = REQUEST.newBuilder().pingInterval(5, TimeUnit.SECONDS).build();
         static final OkHttpClient REPORT = REQUEST.newBuilder().readTimeout(2, TimeUnit.MINUTES).build();
+        static final OkHttpClient PREVIEW = REQUEST.newBuilder()
+            .readTimeout(20, TimeUnit.SECONDS).callTimeout(20, TimeUnit.SECONDS).build();
     }
 
     private final ExecutorService io = Executors.newSingleThreadExecutor();
@@ -113,6 +115,7 @@ public class SecureCredentialPlugin extends Plugin {
     private final ExecutorService reminderIo = Executors.newSingleThreadExecutor();
     // Plugin installs and marketplace refreshes can take up to a minute and must not block voice signaling.
     private final ExecutorService pluginIo = Executors.newSingleThreadExecutor();
+    private final ExecutorService previewIo = Executors.newCachedThreadPool();
     private final NativeCallbackState<PluginCall> callbackState = new NativeCallbackState<>();
     private boolean choosingSaveLocation;
     private final Handler controlTimer = new Handler(Looper.getMainLooper());
@@ -1358,6 +1361,25 @@ public class SecureCredentialPlugin extends Plugin {
         }
     }
 
+    @PluginMethod
+    public void previewVoice(PluginCall call) {
+        String provider = call.getString("provider");
+        String personaId = call.getString("personaId");
+        String voice = call.getString("voice");
+        if (provider == null || personaId == null || voice == null) {
+            call.reject("provider, personaId and voice are required", "INVALID_ARGUMENT");
+            return;
+        }
+        runHttp(call, previewIo, () -> {
+            if (!foreground) throw new IllegalStateException("Android voice is foreground-only");
+            JSONObject body = new JSONObject()
+                .put("provider", provider)
+                .put("personaId", personaId)
+                .put("voice", voice);
+            return executeRequest(Clients.PREVIEW, config(), "/v1/settings/voice-preview", "POST", body, null);
+        });
+    }
+
     private void runPluginHttp(PluginCall call, String path, String method, JSONObject body) {
         runHttp(call, pluginIo, () -> executeRequest(Clients.REPORT, config(), path, method, body, null));
     }
@@ -2370,6 +2392,7 @@ public class SecureCredentialPlugin extends Plugin {
         phoneSettingsIo.shutdown(); // drain saves queued behind inbox eligibility reads
         reminderIo.shutdownNow();
         pluginIo.shutdownNow();
+        previewIo.shutdownNow();
         if (current == this) current = null;
     }
 }

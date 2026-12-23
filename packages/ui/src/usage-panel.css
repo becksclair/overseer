@@ -344,6 +344,10 @@
   border-bottom: 1px solid var(--usage-line);
 }
 
+.usage-bill li:has(> .usage-row[aria-pressed="true"], + li > .usage-row[aria-pressed="true"]) {
+  border-bottom-color: transparent;
+}
+
 .usage-row {
   position: relative;
   display: flex;

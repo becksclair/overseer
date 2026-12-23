@@ -37,6 +37,7 @@ import {
   type CallConnectLatencySample,
   type CallConnectSurface,
   type DefaultSettingsRecord,
+  type VoicePreviewRequest,
   type DeletionPreviewResponse,
   type EventEnvelope,
   MAX_ATTACHMENT_BYTES,
@@ -169,6 +170,7 @@ import {
   mountPlanChecklistPanel,
   mountProblemReporter,
   mountPausedReminders,
+  configureVoicePreview,
   mountReminderStrip,
   parseBtwCommand,
   type PlanChecklistPanelApi,
@@ -264,6 +266,7 @@ type NativeBridge = {
     expectedRevision: number;
     settings: VoiceSettings;
   }): Promise<DefaultSettingsRecord>;
+  previewVoice(options: VoicePreviewRequest): Promise<unknown>;
   getPhoneLineSettings(): Promise<PhoneLineSettings>;
   putPhoneLineSettings(options: PhoneLineSettingsUpdate): Promise<PhoneLineSettings>;
   connectControl(options: {
@@ -3271,6 +3274,7 @@ const voiceDefaults = createVoiceDefaults({
   },
 });
 voiceDefaults.subscribe(publishSettingsScope);
+configureVoicePreview((input) => Native.previewVoice(input));
 
 function showDefaultAssistantName() {
   const personaId = voiceDefaults.view()?.saved.settings.persona_id;

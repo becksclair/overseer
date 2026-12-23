@@ -1,4 +1,5 @@
 export { Button, type ButtonProps } from "./button.tsx";
+export { configureVoicePreview } from "./voice-preview.ts";
 export {
   AlertDialog,
   AlertDialogAction,
