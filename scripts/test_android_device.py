@@ -226,7 +226,7 @@ class Release(unittest.TestCase):
         device = Mock()
         device.shell.side_effect = ["Xiaomi", "100.010", LAUNCH]
         device.version.side_effect = ["1.2.2"] * 4 + ["1.2.3"]
-        device.foreground.side_effect = [APP, APP, INSTALLER, APP]
+        device.foreground.side_effect = ["launcher", APP, APP, INSTALLER, APP]
         device.screen.side_effect = [prompt(), confirm()]
         self.assertIn("relaunched", update(device, "1.2.3", 60))
         self.assertEqual(
@@ -280,7 +280,16 @@ class Release(unittest.TestCase):
                 result = update(device, "1.2.3", 30)
             except RuntimeError as error:
                 result = str(error)
+        self.opened = device.open.call_count
         return result, [c.args[0].get("package") for c in device.click.call_args_list]
+
+    def test_open_app_is_reopened_only_without_a_prompt(self):
+        update_flow = [(APP, prompt()), (INSTALLER, confirm()), (APP, [])]
+        for screens, opened in [(update_flow, 1), ([(APP, [])] + update_flow, 2)]:
+            result, taps = self.run_prompted_update(screens, LAUNCH)
+            self.assertIn("relaunched", result)
+            self.assertEqual(taps, [APP, INSTALLER])
+            self.assertEqual(self.opened, opened)  # The last one is the relaunch.
 
     def test_lost_tap_is_retried(self):
         history = iter(["", LAUNCH])
