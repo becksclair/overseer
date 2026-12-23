@@ -41,8 +41,9 @@ A single retired session cannot be reset or deleted on its own, because both nee
 connection. Delete all history from another conversation removes it too.
 
 Gemini Live was retired in December 2026
-([#388](https://github.com/becksclair/overseer/issues/388)). `OVERSEER_ENABLE_GEMINI` and
-`GEMINI_API_KEY` no longer do anything in the daemon. Old database migrations still name Gemini
+([#388](https://github.com/becksclair/overseer/issues/388)). `OVERSEER_ENABLE_GEMINI`,
+`OVERSEER_VOICE_PROVIDER`, `OVERSEER_GEMINI_MODEL` and `GEMINI_API_KEY` no longer do anything in the
+daemon or the apps. Old database migrations still name Gemini
 because released migrations do not change.
 
 To retire another provider, move its name from `VOICE_PROVIDERS` to `RETIRED_VOICE_PROVIDERS` and

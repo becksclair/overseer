@@ -372,7 +372,6 @@
     "spikes/desktop-coding-acceptance.test.ts": 47,
     "packages/brain-operator/src/sign-in.test.ts": 45,
     "packages/protocol/src/phone-line-call.test.ts": 39,
-    "packages/protocol/src/voice-native.test.ts": 39,
     "packages/protocol/src/btw.test.ts": 38,
     "packages/protocol/src/phone-line.test.ts": 38,
     "packages/protocol/src/connector-events.test.ts": 37,
