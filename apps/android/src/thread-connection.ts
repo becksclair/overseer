@@ -25,6 +25,14 @@ export class AndroidThreadConnection {
     return this.#epoch > 0 ? this.target?.sessionId : undefined;
   }
 
+  async resumeIfNeeded(
+    item: AndroidThread,
+    connect: (mode: "resume", target: AndroidThread) => Promise<unknown>,
+  ) {
+    if (this.ready && this.identity?.sessionId === item.sessionId) return;
+    await connect("resume", item);
+  }
+
   async connect(
     request: Bootstrap,
     connectNative: (request: Bootstrap) => Promise<unknown>,

@@ -7,7 +7,7 @@
       content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content"
     />
     <meta name="color-scheme" content="light dark" />
-    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f6f6f8" />
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#fbf6f0" />
     <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#000000" />
     <meta
       http-equiv="Content-Security-Policy"
@@ -36,6 +36,11 @@
             title="Enter Analysis Mode"
             hidden
           >
+            <svg class="analysis-mode-toggle__icon" viewBox="0 0 24 24" aria-hidden="true">
+              <path
+                d="M3 7V5a2 2 0 0 1 2-2h2m10 0h2a2 2 0 0 1 2 2v2m0 10v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2"
+              />
+            </svg>
             <span class="analysis-mode-toggle__dot" aria-hidden="true"></span>
             <span class="analysis-mode-toggle__text">Analysis</span>
           </button>
@@ -57,6 +62,17 @@
       </section>
 
       <section id="voice" class="voice-stage" hidden aria-label="Voice controls">
+        <button id="call-meter" class="call-meter" type="button" data-open-usage hidden>
+          <span class="call-meter__dot" aria-hidden="true"></span>
+          <span class="call-sr-only">Usage and cost. Call time</span>
+          <span id="call-time" class="call-meter__time"></span>
+          <strong id="call-cost" class="call-meter__cost" aria-hidden="true" hidden></strong>
+          <span id="call-cost-note" class="call-sr-only"></span>
+          <svg class="call-meter__chevron" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="m9 18 6-6-6-6" />
+          </svg>
+        </button>
+        <span id="call-attention" class="call-sr-only" role="status"></span>
         <div class="reminder-stack">
           <div id="reminders-root"></div>
           <div id="paused-reminders-root" hidden></div>
@@ -103,63 +119,75 @@
           aria-live="polite"
           aria-atomic="true"
         ></span>
+        <p id="halo-name" class="halo-name"></p>
         <div class="voice-caption">
           <p id="activity" aria-live="polite" hidden>Ready</p>
           <p id="work-status" class="work-status" aria-live="polite" hidden></p>
         </div>
-        <button
-          id="voice-toggle"
-          class="button--primary voice-toggle"
-          data-glass-host="berry"
-          type="button"
-        >
-          <svg
-            class="voice-toggle__icon"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2.2"
-            stroke-linecap="round"
-            aria-hidden="true"
-          >
-            <path d="M12 4v16M8 8v8M16 8v8M4 11v2M20 11v2" />
-          </svg>
-          <span class="voice-toggle__label">Start voice</span>
-        </button>
-        <button id="report-problem" data-glass-host="clear" type="button" aria-haspopup="dialog">
-          Report problem
-        </button>
-        <div id="call-audio" hidden>
+        <div class="voice-controls">
+          <div id="call-audio" hidden>
+            <button
+              id="mute-microphone"
+              class="call-audio-button"
+              type="button"
+              aria-label="Mute microphone"
+              aria-pressed="false"
+            >
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <rect x="9" y="2" width="6" height="13" rx="3" />
+                <path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3m-3 0h6" />
+                <path class="mic-slash" d="M3 3l18 18" />
+              </svg>
+            </button>
+            <button
+              id="live-camera-toggle"
+              class="call-audio-button"
+              type="button"
+              aria-label="Toggle live camera"
+              aria-pressed="false"
+              hidden
+            >
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <rect x="2" y="6" width="14" height="12" rx="2" />
+                <path d="m16 13 5.2 3.5a.5.5 0 0 0 .8-.4V7.9a.5.5 0 0 0-.8-.4L16 10.5" />
+              </svg>
+            </button>
+            <div id="call-output-picker"></div>
+          </div>
           <button
-            id="mute-microphone"
-            class="call-audio-button"
+            id="voice-toggle"
+            class="button--primary voice-toggle"
+            data-glass-host="berry"
             type="button"
-            aria-label="Mute microphone"
-            aria-pressed="false"
           >
-            <svg viewBox="0 0 24 24" aria-hidden="true">
-              <rect x="9" y="2" width="6" height="13" rx="3" />
-              <path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3m-3 0h6" />
-              <path class="mic-slash" d="M3 3l18 18" />
+            <svg
+              class="voice-toggle__icon"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2.2"
+              stroke-linecap="round"
+              aria-hidden="true"
+            >
+              <path d="M12 4v16M8 8v8M16 8v8M4 11v2M20 11v2" />
             </svg>
-          </button>
-          <button
-            id="live-camera-toggle"
-            class="call-audio-button"
-            type="button"
-            aria-label="Toggle live camera"
-            aria-pressed="false"
-            hidden
-          >
-            <svg viewBox="0 0 24 24" aria-hidden="true">
+            <svg class="voice-toggle__end" viewBox="0 0 24 24" aria-hidden="true">
               <path
-                d="M3 8a2 2 0 0 1 2-2h2.4l1.4-2h6.4l1.4 2H19a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"
+                d="M10.68 13.31a16 16 0 0 0 3.41 2.6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7 2 2 0 0 1 1.72 2v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.42 19.42 0 0 1-3.33-2.67m-2.67-3.34a19.79 19.79 0 0 1-3.07-8.63A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91"
               />
-              <circle cx="12" cy="12.5" r="3.2" />
+              <path d="M22 2 2 22" />
             </svg>
+            <span class="voice-toggle__label">Start voice</span>
           </button>
-          <div id="call-output-picker"></div>
         </div>
+        <button id="report-problem" data-glass-host="clear" type="button" aria-haspopup="dialog">
+          <svg class="report-problem__icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path
+              d="M4 22V4a1 1 0 0 1 .4-.8A6 6 0 0 1 8 2c3 0 5 2 7.333 2q2 0 3.067-.8A1 1 0 0 1 20 4v10a1 1 0 0 1-.4.8A6 6 0 0 1 16 16c-3 0-5-2-8-2a6 6 0 0 0-4 1.528"
+            />
+          </svg>
+          <span class="report-problem__label">Report problem</span>
+        </button>
         <div id="live-camera-bar" class="live-camera-bar" hidden>
           <span class="live-camera-bar__dot" aria-hidden="true"></span>
           <span id="live-camera-indicator" role="status" hidden>Camera on</span>
@@ -227,7 +255,12 @@
           aria-label="Open chat"
         >
           <span class="chat-drawer__grip" aria-hidden="true"></span>
+          <span class="chat-drawer__reopen">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 15 6-6 6 6" /></svg>
+            <span id="chat-drawer-label">Conversation</span>
+          </span>
         </button>
+        <h2 class="chat-drawer__heading">Conversation</h2>
         <button id="unlock-phone-call" type="button" hidden>Verify my call</button>
         <div id="phone-inbox-root" hidden></div>
         <div id="chat-drawer-content" class="chat-drawer__content">
@@ -366,120 +399,155 @@
         <form id="question-form"></form>
       </section>
 
-      <section id="settings-panel" class="panel" hidden>
-        <div class="section-heading">
-          <h2>Settings</h2>
-          <button class="panel-close" data-close-panel type="button" aria-label="Close">×</button>
+      <section
+        id="settings-panel"
+        class="panel"
+        hidden
+        tabindex="-1"
+        aria-labelledby="settings-section-title"
+      >
+        <div class="halo-section-heading">
+          <h2 id="settings-section-title">Voice &amp; replies</h2>
+          <span id="settings-scope">New sessions</span>
+          <output id="settings-result"></output>
         </div>
-        <div id="chat-preferences"></div>
-        <label id="provider-choice" for="new-provider" hidden>
-          New session provider
-          <select id="new-provider">
-            <option value="openai">OpenAI GPT-Live</option>
-          </select>
-        </label>
-        <div class="call-location-setting" id="call-location-setting">
-          <label
-            ><input id="call-location-enabled" type="checkbox" /> Use my location during
-            calls</label
-          >
-          <button type="button" id="location-permission">Android location permission</button>
+        <div id="chat-preferences" data-settings-page="chat"></div>
+        <div data-settings-page="voice">
+          <label id="provider-choice" for="new-provider" hidden>
+            New session provider
+            <select id="new-provider">
+              <option value="openai">OpenAI GPT-Live</option>
+            </select>
+          </label>
+          <div id="settings"></div>
         </div>
-        <div class="call-location-setting" id="call-calendar-setting">
-          <label
-            ><input id="call-calendar-enabled" type="checkbox" aria-describedby="calendar-help" />
-            Share calendar in private OpenAI calls</label
-          >
-          <small id="calendar-help"
-            >At call start, share event titles and times from visible calendars for the past two
-            days, today and the next three days. Overseer only reads events.</small
-          >
-          <button type="button" id="calendar-selection" hidden>Choose calendars</button>
-          <button type="button" id="calendar-permission">Calendar permission</button>
+        <div data-settings-page="access">
+          <div class="call-location-setting" id="call-location-setting">
+            <label
+              ><input id="call-location-enabled" type="checkbox" /> Use my location during
+              calls</label
+            >
+            <button type="button" id="location-permission">Android location permission</button>
+          </div>
+          <div class="call-location-setting" id="call-calendar-setting">
+            <label
+              ><input id="call-calendar-enabled" type="checkbox" aria-describedby="calendar-help" />
+              Share calendar in private OpenAI calls</label
+            >
+            <small id="calendar-help"
+              >At call start, share event titles and times from visible calendars for the past two
+              days, today and the next three days. Overseer only reads events.</small
+            >
+            <button type="button" id="calendar-selection" hidden>Choose calendars</button>
+            <button type="button" id="calendar-permission">Calendar permission</button>
+          </div>
+          <div class="call-location-setting" id="call-motion-setting">
+            <label
+              ><input id="call-motion-enabled" type="checkbox" /> Share walking &amp; transit state
+              during calls</label
+            >
+            <button type="button" id="motion-permission">Android activity permission</button>
+          </div>
+          <div class="call-location-setting" id="camera-trace-setting">
+            <label for="camera-trace-enabled"
+              ><input id="camera-trace-enabled" type="checkbox" /> Record local walk trace when
+              camera is on (dev)</label
+            >
+            <small
+              >Saves local frames and pose telemetry on this device for offline Mac replay tuning.
+              Off by default.</small
+            >
+          </div>
+          <div class="call-location-setting">
+            <button type="button" id="music-playback-access" aria-describedby="music-playback-help">
+              Hands-free music playback
+            </button>
+            <small id="music-playback-help"
+              >Android grants notification access for this feature. Overseer uses it only to control
+              playback in the music app you choose.</small
+            >
+          </div>
+          <div class="call-location-setting" id="default-assistant-setting">
+            <button
+              type="button"
+              id="default-assistant-access"
+              aria-describedby="default-assistant-help"
+            >
+              Default digital assistant
+            </button>
+            <small id="default-assistant-help"
+              >Choose Overseer in Android’s digital assistant settings to start voice from your
+              power button or assistant gesture. On Samsung devices, also map Side button long-press
+              to Digital assistant.</small
+            >
+          </div>
+          <div class="call-location-setting">
+            <label for="screen-enabled"
+              ><input id="screen-enabled" type="checkbox" /> Share screen text when I invoke
+              Overseer</label
+            >
+            <small id="screen-help"
+              >Shares text from the current app for a single OpenAI voice turn.</small
+            >
+            <small id="screen-reselect-help" hidden
+              >Android kept your previous assistant selection. Choose None, then choose Overseer
+              again to enable screen sharing.</small
+            >
+            <button
+              type="button"
+              id="screen-access"
+              aria-describedby="screen-help screen-reselect-help"
+            >
+              Android screen access
+            </button>
+          </div>
         </div>
-        <div class="call-location-setting" id="call-motion-setting">
-          <label
-            ><input id="call-motion-enabled" type="checkbox" /> Share walking &amp; transit state
-            during calls</label
-          >
-          <button type="button" id="motion-permission">Android activity permission</button>
+        <div data-settings-page="phone-line">
+          <div id="phone-line-settings"></div>
+          <output id="phone-line-settings-result"></output>
         </div>
-        <div class="call-location-setting" id="camera-trace-setting">
-          <label for="camera-trace-enabled"
-            ><input id="camera-trace-enabled" type="checkbox" /> Record local walk trace when camera
-            is on (dev)</label
-          >
-          <small
-            >Saves local frames and pose telemetry on this device for offline Mac replay tuning. Off
-            by default.</small
-          >
+        <div data-settings-page="pairing">
+          <p class="settings-note">
+            Revoking this device ends its access to Overseer. To reconnect, pair it again from the
+            desktop app.
+          </p>
+          <button id="revoke" class="danger" type="button">Revoke this phone</button>
         </div>
-        <div class="call-location-setting">
-          <button type="button" id="music-playback-access" aria-describedby="music-playback-help">
-            Hands-free music playback
-          </button>
-          <small id="music-playback-help"
-            >Android grants notification access for this feature. Overseer uses it only to control
-            playback in the music app you choose.</small
-          >
-        </div>
-        <div class="call-location-setting" id="default-assistant-setting">
-          <button
-            type="button"
-            id="default-assistant-access"
-            aria-describedby="default-assistant-help"
-          >
-            Default digital assistant
-          </button>
-          <small id="default-assistant-help"
-            >Choose Overseer in Android’s digital assistant settings to start voice from your power
-            button or assistant gesture. On Samsung devices, also map Side button long-press to
-            Digital assistant.</small
-          >
-        </div>
-        <div class="call-location-setting">
-          <label for="screen-enabled"
-            ><input id="screen-enabled" type="checkbox" /> Share screen text when I invoke
-            Overseer</label
-          >
-          <small id="screen-help"
-            >Shares text from the current app for a single OpenAI voice turn.</small
-          >
-          <small id="screen-reselect-help" hidden
-            >Android kept your previous assistant selection. Choose None, then choose Overseer again
-            to enable screen sharing.</small
-          >
-          <button
-            type="button"
-            id="screen-access"
-            aria-describedby="screen-help screen-reselect-help"
-          >
-            Android screen access
-          </button>
-        </div>
-        <div class="plugins-setting" id="plugins-setting">
-          <button type="button" data-open-plugins>Plugins</button>
-          <small>Install connectors, check sign-in status, and set permission tiers.</small>
-        </div>
-        <div class="plugins-setting">
-          <button type="button" data-open-standing>Standing instructions</button>
-          <small>Manage rules for private conversations.</small>
-        </div>
-        <div class="plugins-setting" id="usage-setting">
-          <button type="button" data-open-usage>Usage &amp; Cost</button>
-          <small>View monthly voice and model spend by surface.</small>
-        </div>
-        <div id="settings"></div>
-        <output id="settings-result"></output>
-        <div id="phone-line-settings"></div>
-        <output id="phone-line-settings-result"></output>
-        <button id="revoke" class="danger" type="button">Revoke this phone</button>
+        <div id="settings-summary" data-settings-page="voice"></div>
       </section>
       <div id="feedback" hidden>
         <span id="result" role="status" aria-live="polite"></span>
         <button id="dismiss-result" type="button" aria-label="Dismiss message">×</button>
       </div>
     </main>
+    <nav id="settings-rail" aria-label="Settings sections" hidden>
+      <div class="settings-rail-title">
+        Settings<button
+          class="panel-close"
+          aria-label="Close settings"
+          data-close-panel
+          type="button"
+        >
+          ×
+        </button>
+      </div>
+      <h3>Assistant</h3>
+      <button type="button" data-section="voice">Voice &amp; replies</button>
+      <button type="button" data-section="standing" data-open-standing>Instructions</button>
+      <h3>This device</h3>
+      <button type="button" data-section="chat">Chat appearance</button>
+      <button type="button" data-section="access">During calls</button>
+      <button type="button" data-section="pairing">Pairing</button>
+      <h3>Service</h3>
+      <button type="button" data-section="phone-line">Phone line</button>
+      <button type="button" data-section="plugins" data-open-plugins id="plugins-setting">
+        Plugins
+      </button>
+      <button type="button" data-section="usage" data-open-usage id="usage-setting">
+        Usage &amp; cost
+      </button>
+    </nav>
+    <div id="settings-switcher"></div>
     <div id="problem-reporter"></div>
     <div id="btw-drawer-root" hidden></div>
     <div id="analysis-companion-root" hidden></div>

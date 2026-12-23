@@ -81,6 +81,7 @@ export function readVoiceOrbBands(analyser: AnalyserNode | undefined): VoiceOrbA
 }
 
 const DEFAULT_MAX_ORB_PIXEL_RATIO = 2;
+const SUBDUED_MAX_ORB_PIXEL_RATIO = 1.5;
 const CORONA_FBO_SIZE = 128;
 const CORONA_SEGMENTS = 16;
 const ORB_SEGMENTS = 24;
@@ -336,6 +337,7 @@ interface CoronaUniforms {
   coronaParams: WebGLUniformLocation | null;
   coronaDeep: WebGLUniformLocation | null;
   coronaMid: WebGLUniformLocation | null;
+  subdued: WebGLUniformLocation | null;
 }
 
 interface BlitUniforms {
@@ -358,6 +360,7 @@ interface OrbUniforms {
   lowColor: WebGLUniformLocation | null;
   midColor: WebGLUniformLocation | null;
   highColor: WebGLUniformLocation | null;
+  subdued: WebGLUniformLocation | null;
 }
 
 interface WebGlPipeline {
@@ -385,6 +388,7 @@ export class VoiceOrb {
   private observingResize = false;
   private needsResize = true;
   private lastDpr = 0;
+  private subdued = false;
   private frame: number | null = null;
   private frameTimer: ReturnType<typeof setTimeout> | null = null;
   private lastTime = 0;
@@ -737,6 +741,7 @@ export class VoiceOrb {
       gl.uniform4f(pipe.coronaUniforms.coronaParams, energy, driftT, slowDriftX, slowDriftY);
       gl.uniform3f(pipe.coronaUniforms.coronaDeep, coronaDeepR, coronaDeepG, coronaDeepB);
       gl.uniform3f(pipe.coronaUniforms.coronaMid, coronaMidR, coronaMidG, coronaMidB);
+      gl.uniform1f(pipe.coronaUniforms.subdued, this.subdued ? 1 : 0);
       gl.drawArrays(gl.TRIANGLES, 0, CORONA_VERTEX_COUNT);
 
       // --- Pass 2a: Blit corona FBO onto main canvas with hardware GL_LINEAR upsampling ---
@@ -777,6 +782,7 @@ export class VoiceOrb {
     gl.uniform3f(pipe.orbUniforms.lowColor, lowR, lowG, lowB);
     gl.uniform3f(pipe.orbUniforms.midColor, midR, midG, midB);
     gl.uniform3f(pipe.orbUniforms.highColor, highR, highG, highB);
+    gl.uniform1f(pipe.orbUniforms.subdued, this.subdued ? 1 : 0);
     gl.drawArrays(gl.TRIANGLES, CORONA_VERTEX_COUNT, ORB_VERTEX_COUNT);
   }
 
@@ -855,8 +861,12 @@ export class VoiceOrb {
     }
     this.needsResize = false;
     this.lastDpr = ratio;
-    const width = Math.max(1, Math.round(this.canvas.clientWidth * ratio));
-    const height = Math.max(1, Math.round(this.canvas.clientHeight * ratio));
+    this.subdued =
+      typeof getComputedStyle === "function" &&
+      getComputedStyle(this.element).getPropertyValue("--voice-orb-subdued").trim() === "1";
+    const pixels = this.subdued ? Math.min(ratio, SUBDUED_MAX_ORB_PIXEL_RATIO) : ratio;
+    const width = Math.max(1, Math.round(this.canvas.clientWidth * pixels));
+    const height = Math.max(1, Math.round(this.canvas.clientHeight * pixels));
     if (this.canvas.width !== width) this.canvas.width = width;
     if (this.canvas.height !== height) this.canvas.height = height;
     if (!this.pipeline) {
@@ -1025,6 +1035,7 @@ export class VoiceOrb {
       coronaParams: gl.getUniformLocation(coronaProgram, "u_coronaParams"),
       coronaDeep: gl.getUniformLocation(coronaProgram, "u_coronaDeep"),
       coronaMid: gl.getUniformLocation(coronaProgram, "u_coronaMid"),
+      subdued: gl.getUniformLocation(coronaProgram, "u_subdued"),
     };
     const setStellarMix = (program: WebGLProgram) => {
       gl.uniform4f(gl.getUniformLocation(program, "u_stellarMix"), 0.55, 0.24, 0.21, 0.75);
@@ -1056,6 +1067,7 @@ export class VoiceOrb {
       lowColor: gl.getUniformLocation(orbProgram, "u_lowColor"),
       midColor: gl.getUniformLocation(orbProgram, "u_midColor"),
       highColor: gl.getUniformLocation(orbProgram, "u_highColor"),
+      subdued: gl.getUniformLocation(orbProgram, "u_subdued"),
     };
     gl.useProgram(orbProgram);
     setStellarMix(orbProgram);

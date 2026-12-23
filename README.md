@@ -4,7 +4,7 @@
 
 [Brain](#brain-driver) runs every voice and typed session. T3 connects on demand for [coding jobs](#delegate-coding-to-stock-t3), recording and report workflows, thread inspection and historical cleanup.
 
-See the [ADRs](docs/adr/README.md), [Harness Migration Roadmap](docs/architecture/harness-migration-roadmap.md), and [Spike 0 evidence](docs/spikes/minimal-agent-harness-2026-11-29.md).
+See the [Halo design reference](docs/design/halo.md), [ADRs](docs/adr/README.md), [Harness Migration Roadmap](docs/architecture/harness-migration-roadmap.md), and [Spike 0 evidence](docs/spikes/minimal-agent-harness-2026-11-29.md).
 
 The Gemini checkpoint now also includes a usable typed KDE desktop loop: Electron main owns the credential/runtime/provider socket, the sandboxed renderer owns deterministic PCM capture/playback and orb metering, and only normalized lifecycle/tool traffic reaches the daemon. A controlled credentialed two-utterance run proved capture, provider playback, sanitized transcript-event flow, conservative retained-turn release, same-call checkpoint resumption, explicit close, and complete disposable cleanup. KDE and foreground Android now also consume a daemon-delivered frozen `ContextSnapshot` to perform silent role-preserving reconstruction on each fresh Gemini call. This is never provider-confirmed exact resume: the current Developer API exposes no history-consumed acknowledgement. Audio replay, target-policy ducking, and recovery of an already-live Gemini call across daemon restart remain deferred.
 

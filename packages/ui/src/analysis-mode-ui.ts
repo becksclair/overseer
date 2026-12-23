@@ -79,6 +79,8 @@ export interface AnalysisModeController {
   setCallRunning(running: boolean): void;
   setCompanionExpanded(expanded: boolean): void;
   toggle(): Promise<void>;
+  /** Leave Analysis Mode from another control. Rejects when the call refuses the change. */
+  exit(options: { forget: boolean }): Promise<void>;
   handleKeydown(event: AnalysisModeShortcutEvent & { preventDefault?: () => void }): boolean;
   dispose(): void;
 }
@@ -239,6 +241,7 @@ export function createAnalysisModeController(
     setCallRunning,
     setCompanionExpanded,
     toggle,
+    exit: ({ forget }) => exitWith(forget),
     handleKeydown,
     dispose() {
       toggleButton.removeEventListener("click", handleToggleClick);

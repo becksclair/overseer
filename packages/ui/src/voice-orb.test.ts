@@ -455,6 +455,7 @@ const installedGlobalNames = [
   "clearTimeout",
   "performance",
   "ResizeObserver",
+  "getComputedStyle",
 ] as const;
 
 function installDomHarness(
@@ -697,6 +698,32 @@ describe("VoiceOrb", () => {
     const desktopOrb = new VoiceOrb();
     desktopOrb.setState({ phase: "active", activity: "idle", previewTimeMs: 750 });
     expect(harness.createdCanvases[3]!.width).toBe(480);
+  });
+
+  test("softens the glow and saves pixels only where the stylesheet covers the orb", () => {
+    const webgl = new FakeWebGl();
+    const harness = installDomHarness({ webgl, devicePixelRatio: 2 });
+    let subdued = "";
+    runtime.getComputedStyle = () => ({ getPropertyValue: () => subdued });
+    const orb = new VoiceOrb({ size: 240 });
+    const canvas = harness.createdCanvases[1]!;
+    const draw = () => {
+      webgl.calls.length = 0;
+      orb.setState({ phase: "active", activity: "idle", previewTimeMs: 750 });
+      return {
+        width: canvas.width,
+        uniforms: webgl.calls
+          .filter(
+            ({ name, values }) =>
+              name === "uniform1f" && (values[0] as { name?: string })?.name === "u_subdued",
+          )
+          .map(({ values }) => values[1]),
+      };
+    };
+
+    expect(draw()).toEqual({ width: 480, uniforms: [0, 0] });
+    subdued = " 1";
+    expect(draw()).toEqual({ width: 360, uniforms: [1, 1] });
   });
 
   test("falls back to 2D on the effect canvas and releases partial WebGL objects when setup fails", () => {

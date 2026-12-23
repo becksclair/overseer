@@ -215,191 +215,9 @@ select {
   display: none;
 }
 
-.voice-stage {
-  position: relative;
-  isolation: isolate;
-  grid-area: voice;
-  display: grid;
-  align-content: safe center;
-  justify-items: center;
-  width: 100%;
-  min-width: 0;
-  gap: 0.55rem;
-  min-height: 0;
-  padding: 1rem 0 7rem;
-}
-
-/* Keep the live call card anchored cleanly below the header buttons and compact the stage so the
-   card, orb, and voice controls fit within one viewport without outer scrolling. */
-.voice-stage:has(#phone-call-panel-root:not(:empty)) {
-  align-content: start;
-  gap: 0.4rem;
-  overflow-x: hidden;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  scrollbar-width: none;
-  width: auto;
-  margin-inline: calc(50% - 50vw);
-  padding: 0.4rem max(0.75rem, calc(50vw - 50%)) 5.25rem;
-}
-
-.voice-stage:has(#phone-call-panel-root:not(:empty))::-webkit-scrollbar {
-  display: none;
-}
-
-.voice-stage:has(#phone-call-panel-root:not(:empty)) .phone-call-panel {
-  gap: 0.48rem;
-  padding: 0.7rem 0.9rem;
-}
-
-.voice-stage:has(#phone-call-panel-root:not(:empty)) .phone-call-panel__transcript {
-  max-height: clamp(4.25rem, calc(100vh - 40.75rem), 10.5rem);
-}
-
-.voice-stage:has(#phone-call-panel-root:not(:empty)) #orb-host,
-.voice-stage:has(#phone-call-panel-root:not(:empty)) #orb-host .voice-orb {
-  width: 144px !important;
-  height: 144px !important;
-  min-height: 0;
-}
-
-.voice-stage:has(#phone-call-panel-root:not(:empty)) #orb-host .voice-orb {
-  --voice-orb-size: 144px !important;
-}
-
-.voice-stage:has(#phone-call-panel-root:not(:empty)) .activity-label {
-  margin-top: -0.1rem;
-  font-size: 0.96rem;
-}
-
-.voice-stage:has(#phone-call-panel-root:not(:empty)) button.voice-toggle[data-glass-host] {
-  margin-top: 0.15rem;
-  min-height: 2.55rem;
-  padding: 0.45rem 1.15rem;
-}
-
-.voice-stage:has(#phone-call-panel-root:not(:empty)) #report-problem {
-  margin-top: 0;
-  min-height: 2rem;
-  padding: 0.3rem 0.85rem;
-  font-size: 0.78rem;
-}
-
-@media (min-height: 820px) {
-  .voice-stage:has(#phone-call-panel-root:not(:empty)) .phone-call-panel__transcript {
-    max-height: clamp(5.5rem, calc(100vh - 43rem), 12rem);
-  }
-
-  .voice-stage:has(#phone-call-panel-root:not(:empty)) #orb-host,
-  .voice-stage:has(#phone-call-panel-root:not(:empty)) #orb-host .voice-orb {
-    width: 176px !important;
-    height: 176px !important;
-  }
-
-  .voice-stage:has(#phone-call-panel-root:not(:empty)) #orb-host .voice-orb {
-    --voice-orb-size: 176px !important;
-  }
-}
-
-@media (max-height: 710px) {
-  .voice-stage:has(#phone-call-panel-root:not(:empty)) {
-    gap: 0.3rem;
-    padding-top: 0.25rem;
-    padding-bottom: 5.05rem;
-  }
-
-  .voice-stage:has(#phone-call-panel-root:not(:empty)) .phone-call-panel {
-    gap: 0.38rem;
-    padding: 0.55rem 0.75rem;
-  }
-
-  .voice-stage:has(#phone-call-panel-root:not(:empty)) .phone-call-panel__transcript {
-    max-height: clamp(3.75rem, calc(100vh - 36rem), 9rem);
-  }
-
-  .voice-stage:has(#phone-call-panel-root:not(:empty)) #orb-host,
-  .voice-stage:has(#phone-call-panel-root:not(:empty)) #orb-host .voice-orb {
-    width: 96px !important;
-    height: 96px !important;
-  }
-
-  .voice-stage:has(#phone-call-panel-root:not(:empty)) #orb-host .voice-orb {
-    --voice-orb-size: 96px !important;
-  }
-}
-
-.voice-stage::before,
-.voice-stage::after {
-  content: "";
-  position: fixed;
-  left: 50%;
-  z-index: -1;
-  border-radius: 50%;
-  opacity: var(--overseer-aurora-opacity);
-  pointer-events: none;
-  will-change: transform;
-}
-.voice-stage::before {
-  top: 48%;
-  width: min(34rem, 108vw);
-  height: 25rem;
-  transform: translate(-52%, -6%);
-  background: radial-gradient(
-    ellipse at center,
-    var(--overseer-aurora-primary) 0%,
-    var(--overseer-aurora-primary-soft) 38%,
-    transparent 72%
-  );
-  animation: overseer-aurora-primary 9s ease-in-out infinite alternate;
-}
-.voice-stage::after {
-  top: 53%;
-  width: min(30rem, 98vw);
-  height: 22rem;
-  transform: translate(-44%, -4%);
-  background: radial-gradient(
-    ellipse at center,
-    var(--overseer-aurora-secondary) 0%,
-    var(--overseer-aurora-secondary-soft) 38%,
-    transparent 72%
-  );
-  animation: overseer-aurora-secondary 11s ease-in-out infinite alternate;
-}
-:root[data-ambient-paused="true"] .voice-stage::before,
-:root[data-ambient-paused="true"] .voice-stage::after {
-  animation-play-state: paused;
-}
-.voice-stage > :not(#orb-host) {
-  position: relative;
-  z-index: 1;
-}
-
-#orb-host {
-  position: relative;
-  display: grid;
-  place-items: center;
-  justify-self: center;
-  width: 260px;
-  height: 260px;
-  overflow: visible;
-  margin-inline: auto;
-  min-height: 0;
-  filter: none;
-  user-select: none;
-}
-#orb-host .voice-orb {
-  --voice-orb-size: 260px !important;
-}
-.activity-label {
-  margin-top: -0.2rem;
-  color: var(--t3-foreground-secondary);
-  font-size: 1.12rem;
-  font-weight: 600;
-  letter-spacing: -0.02em;
-}
 .chat-drawer {
   --drawer-handle-height: 1.25rem;
-  --drawer-closed-height: 4.95rem;
+  --drawer-closed-height: 5.85rem;
   position: fixed;
   right: 0;
   bottom: 0;
@@ -408,17 +226,16 @@ select {
   display: flex;
   flex-direction: column;
   height: var(--drawer-closed-height);
-  max-height: min(72vh, 620px);
   border: 1px solid var(--overseer-sheet-border);
   border-bottom: 0;
   border-radius: 1.5rem 1.5rem 0 0;
   background: var(--t3-thread-canvas);
   box-shadow: 0 -14px 48px var(--t3-drawer-shadow);
-  transition: height 260ms var(--t3-ease-drawer);
+  transition: height 360ms cubic-bezier(0.2, 0.85, 0.2, 1);
 }
 .chat-drawer[data-open="true"] {
   --drawer-handle-height: 1.38rem;
-  height: min(72vh, 620px);
+  height: calc(100dvh - var(--titlebar-height) - var(--call-head-height, 108px));
 }
 .chat-drawer__toggle {
   position: relative;
@@ -497,9 +314,6 @@ select {
 .chat-drawer__content > .composer {
   grid-area: 1 / 1;
 }
-.chat-drawer[data-open="true"] .conversation {
-  margin-top: 3rem;
-}
 .chat-drawer .composer {
   anchor-name: --drawer-composer;
 }
@@ -511,27 +325,9 @@ select {
   max-height: calc(100% - 3rem);
   overflow: auto;
 }
-.chat-drawer .plan-checklist[data-collapsed] {
-  max-width: calc(100% - 12rem);
-  padding-block: 0.35rem;
-}
-.chat-drawer .plan-checklist[data-collapsed] .plan-checklist__heading {
-  flex-direction: row;
-  align-items: center;
-  gap: 0.5rem;
-}
-@media (min-width: 760px) {
+@media (min-width: 760px) and (width < 880px) {
   .chat-drawer:has(.plan-checklist:not([data-collapsed])) .conversation {
     margin-right: max(0px, 25rem - (100vw - 100%) / 2);
-  }
-}
-@media (max-width: 384px) {
-  .chat-drawer .plan-checklist[data-collapsed] {
-    margin-top: 3rem;
-    max-width: 100%;
-  }
-  .chat-drawer[data-open="true"] .conversation {
-    margin-top: 6rem;
   }
 }
 .chat-drawer:not([data-dragging]) .conversation[aria-hidden="true"] {
@@ -1292,33 +1088,6 @@ select {
     grid-area: chrome;
   }
 
-  .voice-stage {
-    gap: 0.75rem;
-    padding: 0 0 7.25rem;
-  }
-
-  #orb-host,
-  #orb-host .voice-orb {
-    width: 248px !important;
-    height: 248px !important;
-    min-height: 0;
-  }
-
-  #orb-host .voice-orb {
-    --voice-orb-size: 248px !important;
-  }
-
-  .activity-label {
-    margin-top: 0;
-    font-size: 1.05rem;
-  }
-
-  .chat-drawer {
-    max-height: 78vh;
-  }
-  .chat-drawer[data-open="true"] {
-    height: 78vh;
-  }
   .chat-drawer__toggle,
   .chat-drawer__content {
     width: calc(100% - 1.5rem);
@@ -1355,14 +1124,11 @@ select {
   .settings-panel,
   .devices-panel,
   .chat-drawer,
-  .button.voice-toggle,
   .jump-latest,
   .task-form,
   .icon-button {
     transition: none;
   }
-  .voice-stage::before,
-  .voice-stage::after,
   .jump-latest:not([hidden]),
   .attachment-chip[data-entering="true"],
   .approval,
@@ -1625,7 +1391,6 @@ select {
 /* Camera and view-only live screen share. Both buttons reuse the Computer Use icon-button
    chrome; while active, their preview panel stays in the window corner whichever panel or
    drawer is open. */
-.icon-button--camera[aria-pressed="true"]::after,
 .icon-button--screen-share[aria-pressed="true"]::after {
   background: var(--t3-live);
 }

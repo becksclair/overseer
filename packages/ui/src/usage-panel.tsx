@@ -1,60 +1,317 @@
-import type { MonthlyUsageRollup } from "@overseer/protocol";
-import { ChevronLeft, RefreshCw } from "lucide-react";
+import type { CallUsageRollup, MonthlyUsageRollup } from "@overseer/protocol";
+import { ChevronLeft, ChevronRight, RefreshCw, TriangleAlert } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { backendCostBasis, costSource, formatCost as formatUsd } from "./call-cost.ts";
+import { costSource, receiptForCall, type UsageCurrentCall } from "./call-cost.ts";
 import { Button } from "./button.tsx";
+import { SelectField } from "./select-field.tsx";
+import {
+  callStatement,
+  currentMonth,
+  formatCount,
+  formatTokens,
+  monthLabel,
+  monthOptions,
+  monthStatement,
+  usageAmount,
+  type UsageAmount,
+  type UsageRow,
+  type UsageRowId,
+  type UsageStatement,
+} from "./usage-statement.ts";
 
 export type UsagePanelApi = {
   getMonthly(month?: string): Promise<MonthlyUsageRollup>;
+  /** Resolves undefined when the control service has no receipt for the call. */
+  getCall?: (voiceSessionId: string, logicalCallId: string) => Promise<CallUsageRollup | undefined>;
   subscribeUpdated?: (listener: () => void) => () => void;
 };
+
+export type UsageScope = "call" | "month";
+
+const CALL_CHANGED = "overseer-usage-call";
+
+export function publishUsageCall(call?: UsageCurrentCall) {
+  document.dispatchEvent(new CustomEvent(CALL_CHANGED, { detail: call ?? null }));
+}
+
+export function useUsageCall() {
+  const [currentCall, setCurrentCall] = useState<UsageCurrentCall>();
+  const [initialScope, setInitialScope] = useState<UsageScope>("month");
+  useEffect(() => {
+    const changed = (event: Event) => {
+      const call = (event as CustomEvent<UsageCurrentCall | null>).detail;
+      setCurrentCall(call ?? undefined);
+    };
+    const opening = ({ target }: MouseEvent) => {
+      const button = target instanceof Element && target.closest("[data-open-usage]");
+      if (button) setInitialScope(button.id === "call-meter" ? "call" : "month");
+    };
+    document.addEventListener(CALL_CHANGED, changed);
+    document.addEventListener("click", opening, true);
+    return () => {
+      document.removeEventListener(CALL_CHANGED, changed);
+      document.removeEventListener("click", opening, true);
+    };
+  }, []);
+  return { currentCall, initialScope };
+}
 
 export type UsagePanelProps = {
   active: boolean;
   onBack: () => void;
   api: UsagePanelApi;
+  /** The call in progress. With `api.getCall`, it adds a "This call" view. */
+  currentCall?: UsageCurrentCall;
+  initialScope?: UsageScope;
   initialSnapshot?: MonthlyUsageRollup;
+  initialCall?: CallUsageRollup;
   className?: string;
 };
 
-const tokenFormatter = new Intl.NumberFormat("en-US");
+const isLong = (amount: UsageAmount) => amount.value.length > 10 || undefined;
 
-function monthRange(month: string) {
-  const start = new Date(`${month}-01T00:00:00Z`);
-  const end = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + 1, 0));
+function Amount({ amount }: { amount: UsageAmount }) {
   return (
-    new Intl.DateTimeFormat("en-US", { dateStyle: "medium", timeZone: "UTC" }).formatRange(
-      start,
-      end,
-    ) + " UTC"
+    <>
+      {amount.value}
+      {amount.partial ? <small className="usage-partial"> · partial</small> : null}
+    </>
   );
 }
 
-function formatTokens(value: number): string {
-  return `${tokenFormatter.format(Number.isFinite(value) ? value : 0)} tokens`;
+function LoadError({ message, onRetry }: { message: string; onRetry: () => void }) {
+  return (
+    <div className="usage-panel__error" role="alert">
+      <TriangleAlert aria-hidden="true" />
+      <span>{message}</span>
+      <button type="button" className="usage-link" onClick={onRetry}>
+        Retry
+      </button>
+    </div>
+  );
 }
 
-function formatMinutes(seconds: number): string {
-  const safe = Number.isFinite(seconds) && seconds > 0 ? seconds : 0;
-  if (safe > 0 && safe < 60) return `${Math.ceil(safe)} sec`;
-  return `${Math.round(safe / 60)} min`;
+function ChargeDetail({
+  row,
+  total,
+  note,
+}: {
+  row: UsageRow;
+  total: number;
+  note: string | undefined;
+}) {
+  const share = total > 0 ? (row.costUsd / total) * 100 : 0;
+  return (
+    <section
+      key={row.id}
+      id="usage-charge-detail"
+      className="usage-detail"
+      data-surface={row.id}
+      aria-labelledby="usage-charge-detail-title"
+    >
+      <p className="usage-eyebrow">Charge detail</p>
+      <h3 id="usage-charge-detail-title">{row.label}</h3>
+      <p className="usage-detail__cost" data-long={isLong(row.amount)}>
+        <Amount amount={row.amount} />
+      </p>
+      <p className="usage-muted">{row.source}</p>
+      {share > 0 ? (
+        <p className="usage-muted">
+          {share < 1 ? "Under 1" : Math.round(share)}% of metered charges
+        </p>
+      ) : null}
+      {row.detail.map((group) => (
+        <div key={group.title}>
+          <h4 className="usage-eyebrow">{group.title}</h4>
+          <dl>
+            {group.lines.map(([label, value]) => (
+              <div key={label}>
+                <dt>{label}</dt>
+                <dd>{value}</dd>
+              </div>
+            ))}
+          </dl>
+        </div>
+      ))}
+      {note ? <p className="usage-muted usage-detail__note">{note}</p> : null}
+    </section>
+  );
 }
 
-function currentMonth(): string {
-  return new Date().toISOString().slice(0, 7);
+function ShareStrip({ rows }: { rows: UsageRow[] }) {
+  const charged = rows.filter((row) => row.costUsd > 0);
+  const total = charged.reduce((sum, row) => sum + row.costUsd, 0);
+  if (!total) return <p className="usage-muted">No metered charges to compare.</p>;
+  const label = charged
+    .map((row) => {
+      const share = (row.costUsd / total) * 100;
+      return `${row.label} ${share < 1 ? "under 1" : Math.round(share)}%`;
+    })
+    .join(", ");
+  return (
+    <div className="usage-strip" role="img" aria-label={`Share of metered charges: ${label}`}>
+      {charged.map((row) => (
+        <span key={row.id} data-surface={row.id} style={{ flexGrow: row.costUsd / total }} />
+      ))}
+    </div>
+  );
 }
 
-function cacheHitRate(uncachedInputTokens: number, cachedInputTokens: number): string {
-  const uncached =
-    Number.isFinite(uncachedInputTokens) && uncachedInputTokens > 0 ? uncachedInputTokens : 0;
-  const cached =
-    Number.isFinite(cachedInputTokens) && cachedInputTokens > 0 ? cachedInputTokens : 0;
-  const totalPromptTokens = uncached + cached;
-  if (totalPromptTokens <= 0) return "0% cache";
-  return `${Math.round((cached / totalPromptTokens) * 100)}% cache`;
+function ModelList({ rows }: { rows: UsageStatement["providerModels"] }) {
+  return (
+    <section className="usage-models" aria-labelledby="usage-models-title">
+      <h3 id="usage-models-title">Providers &amp; models</h3>
+      {rows.length === 0 ? (
+        <p className="usage-empty">No provider or model usage recorded.</p>
+      ) : (
+        <ul>
+          {rows.map((row) => (
+            <li
+              key={`${row.provider}:${row.model}:${row.billingMode}`}
+              data-provider={row.provider}
+              data-model={row.model}
+            >
+              <div className="usage-model__name">
+                <strong>{row.model}</strong>
+                <span>{row.provider}</span>
+                <span className="usage-pill" data-billing={row.billingMode}>
+                  {row.billingMode === "subscription" ? "Subscription" : costSource(row.costBasis)}
+                </span>
+              </div>
+              <strong className="usage-model__cost">
+                <Amount
+                  amount={
+                    row.billingMode === "subscription"
+                      ? usageAmount(0)
+                      : usageAmount(row.costUsd, row.costBasis)
+                  }
+                />
+              </strong>
+              <dl>
+                {(
+                  [
+                    ["Calls", row.calls],
+                    ["Input", row.inputTokens],
+                    ["Cached", row.cachedInputTokens],
+                    ["Output", row.outputTokens],
+                    ["Total", row.totalTokens],
+                  ] as const
+                ).map(([label, value]) => (
+                  <div key={label}>
+                    <dt>{label}</dt>
+                    <dd>{formatCount(value)}</dd>
+                  </div>
+                ))}
+              </dl>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
 }
 
-export function UsagePanel({ active, onBack, api, initialSnapshot, className }: UsagePanelProps) {
+function Statement({
+  statement,
+  selected,
+  onSelect,
+  note,
+}: {
+  statement: UsageStatement;
+  selected: UsageRowId;
+  onSelect: (id: UsageRowId) => void;
+  note: string | undefined;
+}) {
+  const row = statement.rows.find((item) => item.id === selected) ?? statement.rows[0]!;
+  const rowTotal = statement.rows.reduce((sum, item) => sum + item.costUsd, 0);
+  return (
+    <>
+      <div className="usage-overview">
+        <div className="usage-total">
+          <p className="usage-eyebrow usage-eyebrow--accent">{statement.eyebrow}</p>
+          <p className="usage-total__amount" data-long={isLong(statement.total)}>
+            <span>{statement.total.value}</span>
+            {statement.total.unavailable ? null : <small>USD</small>}
+            {statement.total.partial ? <small className="usage-partial">· partial</small> : null}
+          </p>
+          <p className="usage-muted">{statement.source}</p>
+          {statement.period ? <p className="usage-muted">{statement.period}</p> : null}
+        </div>
+        {[statement.voice, statement.models].map((subtotal) => (
+          <div className="usage-subtotal" key={subtotal.label}>
+            <p className="usage-eyebrow">{subtotal.label}</p>
+            <p className="usage-subtotal__amount" data-long={isLong(subtotal.amount)}>
+              <Amount amount={subtotal.amount} />
+            </p>
+            <p className="usage-muted">{subtotal.meta}</p>
+          </div>
+        ))}
+      </div>
+
+      {statement.coverage ? (
+        <p className="usage-coverage">
+          <TriangleAlert aria-hidden="true" />
+          {statement.coverage}
+        </p>
+      ) : null}
+
+      <ShareStrip rows={statement.rows} />
+
+      <div className="usage-bill">
+        <section aria-labelledby="usage-rows-title">
+          <h3 id="usage-rows-title">{statement.rowsHeading}</h3>
+          <ul>
+            {statement.rows.map((item) => (
+              <li key={item.id}>
+                <button
+                  type="button"
+                  className="usage-row"
+                  data-surface={item.id}
+                  aria-pressed={item.id === row.id}
+                  aria-controls="usage-charge-detail"
+                  onClick={() => onSelect(item.id)}
+                >
+                  <i aria-hidden="true" />
+                  <span className="usage-row__name">
+                    <strong>{item.label}</strong>
+                    <small>{item.meta}</small>
+                    {item.note ? <small>{item.note}</small> : null}
+                  </span>
+                  <span className="usage-row__amount">
+                    <Amount amount={item.amount} />
+                  </span>
+                  <ChevronRight aria-hidden="true" />
+                </button>
+              </li>
+            ))}
+          </ul>
+          <p className="usage-subscription">
+            <span>Subscription · {formatTokens(statement.subscriptionTokens)}</span>
+            <strong>$0.00 cash</strong>
+          </p>
+        </section>
+        <ChargeDetail row={row} total={rowTotal} note={note} />
+      </div>
+
+      <ModelList rows={statement.providerModels} />
+
+      {statement.footer ? (
+        <footer className="usage-panel__footer">{statement.footer}</footer>
+      ) : null}
+    </>
+  );
+}
+
+export function UsagePanel({
+  active,
+  onBack,
+  api,
+  currentCall,
+  initialScope = "month",
+  initialSnapshot,
+  initialCall,
+  className,
+}: UsagePanelProps) {
   const [snapshot, setSnapshot] = useState<MonthlyUsageRollup | undefined>(initialSnapshot);
   const [selectedMonth, setSelectedMonth] = useState<string>(
     initialSnapshot?.month ?? currentMonth(),
@@ -65,6 +322,30 @@ export function UsagePanel({ active, onBack, api, initialSnapshot, className }: 
   const loadSequence = useRef(0);
   const activeRef = useRef(active);
   activeRef.current = active;
+
+  const [scope, setScope] = useState<UsageScope>(initialScope);
+  const initialScopeRef = useRef(initialScope);
+  initialScopeRef.current = initialScope;
+  const [selected, setSelected] = useState<UsageRowId>("voice");
+
+  const [openReceipt, setOpenReceipt] = useState<UsageCurrentCall>();
+  useEffect(() => {
+    if (!active) setOpenReceipt(undefined);
+    else if (currentCall) setOpenReceipt(scope === "call" ? currentCall : undefined);
+  }, [active, currentCall, scope]);
+  const receipt = currentCall ?? (active ? openReceipt : undefined);
+  const sessionId = receipt?.voiceSessionId;
+  const callId = receipt?.logicalCallId;
+  const callKey = api.getCall && sessionId && callId ? JSON.stringify([sessionId, callId]) : "";
+  const viewingCall = scope === "call" && callKey !== "";
+  const [call, setCall] = useState<{ key: string; rollup?: CallUsageRollup; error?: string }>(
+    () => ({
+      key: callKey,
+      rollup: initialCall,
+    }),
+  );
+  const [callLoading, setCallLoading] = useState(false);
+  const callSequence = useRef(0);
 
   const refreshUsage = useCallback(
     async (month?: string, options?: { background?: boolean }) => {
@@ -86,6 +367,28 @@ export function UsagePanel({ active, onBack, api, initialSnapshot, className }: 
     [api],
   );
 
+  const refreshCall = useCallback(async () => {
+    if (!callKey || !sessionId || !callId) return;
+    const seq = ++callSequence.current;
+    setCallLoading(true);
+    let next: CallUsageRollup | undefined;
+    let error: string | undefined;
+    try {
+      const received = await api.getCall?.(sessionId, callId);
+      next = receiptForCall(received, { voiceSessionId: sessionId, logicalCallId: callId });
+      if (!next) error = "Cost for this call isn't available yet.";
+    } catch (cause) {
+      error = cause instanceof Error ? cause.message : "Could not load this call's cost.";
+    }
+    if (seq !== callSequence.current) return;
+    setCallLoading(false);
+    setCall((previous) => ({
+      key: callKey,
+      rollup: next ?? (previous.key === callKey ? previous.rollup : undefined),
+      error,
+    }));
+  }, [api, callKey, sessionId, callId]);
+
   useEffect(() => {
     if (!active) {
       loadSequence.current += 1;
@@ -94,10 +397,20 @@ export function UsagePanel({ active, onBack, api, initialSnapshot, className }: 
       return;
     }
     followCurrent.current = true;
+    setScope(initialScopeRef.current);
     const month = currentMonth();
     setSelectedMonth(month);
     void refreshUsage(month);
   }, [active, refreshUsage]);
+
+  useEffect(() => {
+    if (!active || !viewingCall) return;
+    void refreshCall();
+    return () => {
+      callSequence.current += 1;
+      setCallLoading(false);
+    };
+  }, [active, viewingCall, refreshCall]);
 
   useEffect(() => {
     if (!active) return;
@@ -107,6 +420,7 @@ export function UsagePanel({ active, onBack, api, initialSnapshot, className }: 
       if (document.hidden) return;
       const month = followCurrent.current ? currentMonth() : selectedMonth;
       void refreshUsage(month, { background: true });
+      if (viewingCall) void refreshCall();
     };
     const timer = setInterval(refresh, 15000);
     document.addEventListener("visibilitychange", refresh);
@@ -124,304 +438,150 @@ export function UsagePanel({ active, onBack, api, initialSnapshot, className }: 
       document.removeEventListener("visibilitychange", refresh);
       unsubscribe?.();
     };
-  }, [active, api, refreshUsage, selectedMonth]);
+  }, [active, api, refreshUsage, refreshCall, selectedMonth, viewingCall]);
 
-  const voiceTime = snapshot
-    ? `${formatMinutes(snapshot.voiceActiveSeconds)} active · ${snapshot.voicePausedSeconds > 0 ? "~" : ""}${formatMinutes(snapshot.voicePausedSeconds)} standby`
-    : "";
-  const apiBasis = backendCostBasis(snapshot?.costBasis, snapshot?.surfaces.voice.costBasis);
-  const availableMonths = snapshot?.availableMonths ?? [];
-  const months =
-    availableMonths.length > 0
-      ? Array.from(new Set([currentMonth(), selectedMonth, ...availableMonths])).toSorted((a, b) =>
-          b.localeCompare(a),
-        )
-      : [selectedMonth];
+  const months = monthOptions(snapshot?.availableMonths ?? [], selectedMonth);
+  const position = months.indexOf(selectedMonth);
+  const chooseMonth = (month: string) => {
+    followCurrent.current = month === currentMonth();
+    setSelectedMonth(month);
+    setLoadError(undefined);
+    void refreshUsage(month);
+  };
+
+  const monthRollup = snapshot?.month === selectedMonth ? snapshot : undefined;
+  const callRollup = call.key === callKey ? call.rollup : undefined;
+  const callError = call.key === callKey ? call.error : undefined;
+  const statement = viewingCall
+    ? callRollup && callStatement(callRollup, currentCall ? "current" : "ended")
+    : monthRollup && monthStatement(monthRollup);
+  const error = viewingCall ? callError : loadError;
+  const busy = viewingCall ? callLoading : loading;
+  const retry = () => {
+    if (viewingCall) void refreshCall();
+    else {
+      setLoadError(undefined);
+      void refreshUsage(selectedMonth || undefined);
+    }
+  };
+  const note =
+    !currentCall && callKey
+      ? "This call has ended. Late charges can still change its receipt and the monthly total."
+      : viewingCall
+        ? "This is an estimate so far, and the final receipt can change after hangup. Recorded call usage also counts toward its month, so don't add the two totals."
+        : callKey
+          ? "Recorded usage from the current call counts toward the month it happened in."
+          : undefined;
 
   return (
     <aside
       className={className ? `${className} usage-panel` : "usage-panel"}
+      data-scope={viewingCall ? "call" : "month"}
       aria-labelledby="usage-panel-title"
       hidden={!active}
     >
-      <div className="usage-panel__heading">
-        <Button variant="ghost" size="icon" aria-label="Back to settings" onClick={onBack}>
-          <ChevronLeft aria-hidden="true" />
-        </Button>
-        <div>
-          <span className="eyebrow">App settings</span>
-          <h2 id="usage-panel-title">Usage &amp; Cost</h2>
-        </div>
-        <Button
-          variant="ghost"
-          size="icon"
-          aria-label="Refresh usage"
-          disabled={loading}
-          onClick={() => {
-            setLoadError(undefined);
-            void refreshUsage(selectedMonth || undefined);
-          }}
-        >
-          <RefreshCw aria-hidden="true" />
-        </Button>
-        <button className="panel-close" data-close-panel type="button" aria-label="Close">
-          ×
-        </button>
-      </div>
-
-      <div className="usage-panel__controls">
-        <label className="usage-month">
-          <span>Month</span>
-          <select
-            aria-label="Usage month"
-            value={selectedMonth}
-            disabled={loading && !snapshot}
-            onChange={(event) => {
-              const month = event.target.value;
-              followCurrent.current = month === currentMonth();
-              setSelectedMonth(month);
-              setLoadError(undefined);
-              void refreshUsage(month);
-            }}
+      <div className="usage-panel__frame">
+        <div className="usage-panel__heading" id="usage-panel-heading">
+          <Button variant="ghost" size="icon" aria-label="Back to settings" onClick={onBack}>
+            <ChevronLeft aria-hidden="true" />
+          </Button>
+          <h2 id="usage-panel-title">Usage &amp; cost</h2>
+          <Button
+            variant="ghost"
+            size="icon"
+            aria-label="Refresh usage"
+            disabled={busy}
+            onClick={retry}
           >
-            {months.map((month) => (
-              <option key={month} value={month}>
-                {month}
-              </option>
-            ))}
-          </select>
-        </label>
-      </div>
+            <RefreshCw aria-hidden="true" />
+          </Button>
+          <button className="panel-close" data-close-panel type="button" aria-label="Close">
+            ×
+          </button>
+        </div>
 
-      <div className="usage-panel__body">
-        {loadError ? (
-          <p className="usage-panel__error" role="alert">
-            {loadError}
-          </p>
-        ) : null}
-
-        {!snapshot ? (
-          <p className="usage-empty">
-            {loading
-              ? "Loading usage and cost…"
-              : "No usage data yet. Refresh to load your monthly usage and cost."}
-          </p>
-        ) : (
-          <>
-            <section className="usage-section" aria-labelledby="usage-summary-heading">
-              <div className="usage-section__header">
-                <div>
-                  <h3 id="usage-summary-heading">Summary</h3>
-                  <p className="usage-section__sub">{monthRange(snapshot.month)}</p>
-                  <p className="usage-section__sub">{costSource(snapshot.costBasis)}</p>
-                </div>
-              </div>
-
-              <div className="usage-summary-grid">
-                <article className="usage-summary-card" data-summary="total">
-                  <span className="usage-summary-card__label">Total Monthly Spend</span>
-                  <strong className="usage-summary-card__value">
-                    {formatUsd(snapshot.totalCostUsd, snapshot.costBasis)}
-                  </strong>
-                  <span className="usage-summary-card__sub">USD · metered charges</span>
-                </article>
-
-                <article className="usage-summary-card" data-summary="voice">
-                  <span className="usage-summary-card__label">Voice</span>
-                  <strong className="usage-summary-card__value">
-                    {formatUsd(snapshot.voiceCostUsd, snapshot.surfaces.voice.costBasis)}
-                  </strong>
-                  <span className="usage-summary-card__sub">
-                    {voiceTime} · {snapshot.callCount} {snapshot.callCount === 1 ? "call" : "calls"}
-                  </span>
-                </article>
-
-                <article className="usage-summary-card" data-summary="llm">
-                  <span className="usage-summary-card__label">API LLM</span>
-                  <strong className="usage-summary-card__value">
-                    {formatUsd(snapshot.llmCostUsd, apiBasis)}
-                  </strong>
-                  <span className="usage-summary-card__sub">
-                    {formatTokens(snapshot.totalTokens)} ·{" "}
-                    {cacheHitRate(
-                      snapshot.surfaces.brain.inputTokens +
-                        snapshot.surfaces.subagents.inputTokens +
-                        snapshot.surfaces.routines.inputTokens,
-                      snapshot.cachedInputTokens,
-                    )}
-                  </span>
-                </article>
-
-                <article className="usage-summary-card" data-summary="subscription">
-                  <span className="usage-summary-card__label">Subscription Tokens</span>
-                  <strong className="usage-summary-card__value">
-                    {formatTokens(snapshot.subscriptionTokens)}
-                  </strong>
-                  <span className="usage-summary-card__sub">$0.00 cash</span>
-                </article>
-              </div>
-            </section>
-
-            <section className="usage-section" aria-labelledby="usage-surfaces-heading">
-              <div className="usage-section__header">
-                <div>
-                  <h3 id="usage-surfaces-heading">Surface Breakdown</h3>
-                  <p className="usage-section__sub">Spend by execution surface</p>
-                </div>
-              </div>
-
-              <ul className="usage-surface-list">
-                {(
-                  [
-                    { id: "voice", label: "Voice", summary: snapshot.surfaces.voice },
-                    {
-                      id: "brain",
-                      label: "Brain",
-                      summary: snapshot.surfaces.brain,
-                      note:
-                        snapshot.surfaces.brain.compactionCostUsd > 0
-                          ? `Includes ${formatUsd(snapshot.surfaces.brain.compactionCostUsd)} compaction`
-                          : undefined,
-                    },
-                    { id: "subagents", label: "Subagents", summary: snapshot.surfaces.subagents },
-                    { id: "routines", label: "Routines", summary: snapshot.surfaces.routines },
-                  ] as const
-                ).map((row) => {
-                  const maxCost = Math.max(
-                    snapshot.surfaces.voice.costUsd,
-                    snapshot.surfaces.brain.costUsd,
-                    snapshot.surfaces.subagents.costUsd,
-                    snapshot.surfaces.routines.costUsd,
-                    0,
-                  );
-                  const width =
-                    maxCost > 0
-                      ? Math.min(100, Math.max(0, (row.summary.costUsd / maxCost) * 100))
-                      : 0;
-                  return (
-                    <li className="usage-surface" data-surface={row.id} key={row.id}>
-                      <div className="usage-surface__top">
-                        <div className="usage-surface__title">
-                          <strong>{row.label}</strong>
-                          {"note" in row && row.note ? (
-                            <span className="usage-surface__note">{row.note}</span>
-                          ) : null}
-                        </div>
-                        <strong className="usage-surface__cost">
-                          {formatUsd(row.summary.costUsd, row.summary.costBasis)}
-                        </strong>
-                      </div>
-                      <div className="usage-surface__meta">
-                        {row.id === "voice" ? (
-                          <>
-                            {snapshot.callCount} {snapshot.callCount === 1 ? "call" : "calls"} ·{" "}
-                            {voiceTime}
-                          </>
-                        ) : (
-                          <>
-                            {row.summary.calls} {row.summary.calls === 1 ? "call" : "calls"} ·{" "}
-                            {formatTokens(row.summary.totalTokens)}
-                            {row.summary.subscriptionTokens > 0
-                              ? ` · ${formatTokens(row.summary.subscriptionTokens)} subscription`
-                              : ""}
-                          </>
-                        )}
-                      </div>
-                      <div
-                        className="usage-meter"
-                        role="progressbar"
-                        aria-label={`${row.label} share of monthly cost`}
-                        aria-valuemin={0}
-                        aria-valuemax={100}
-                        aria-valuenow={Math.round(width)}
-                      >
-                        <span className="usage-meter__fill" style={{ width: `${width}%` }} />
-                      </div>
-                    </li>
-                  );
+        <div className="usage-toolbar">
+          {callKey ? (
+            <div
+              className="usage-scope"
+              role="group"
+              aria-label="Usage period"
+              data-scope={viewingCall ? "call" : "month"}
+            >
+              <span className="usage-scope__mark" aria-hidden="true" />
+              <button type="button" aria-pressed={viewingCall} onClick={() => setScope("call")}>
+                This call
+              </button>
+              <button type="button" aria-pressed={!viewingCall} onClick={() => setScope("month")}>
+                {monthLabel(selectedMonth, {
+                  year: selectedMonth.slice(0, 4) !== currentMonth().slice(0, 4),
                 })}
-              </ul>
-            </section>
+              </button>
+            </div>
+          ) : null}
+          {viewingCall ? null : (
+            <div className="usage-months">
+              <button
+                type="button"
+                className="usage-months__step"
+                aria-label="Previous month"
+                disabled={position < 0 || position >= months.length - 1}
+                onClick={() => chooseMonth(months[position + 1]!)}
+              >
+                <ChevronLeft aria-hidden="true" />
+              </button>
+              <span className="ui-select-mount">
+                <SelectField
+                  kind="list"
+                  label="Usage month"
+                  value={selectedMonth}
+                  disabled={loading && !snapshot}
+                  onSelect={chooseMonth}
+                  options={months.map((month) => ({
+                    value: month,
+                    label: monthLabel(month, { year: true }),
+                    disabled: false,
+                  }))}
+                />
+              </span>
+              <button
+                type="button"
+                className="usage-months__step"
+                aria-label="Next month"
+                disabled={position <= 0}
+                onClick={() => chooseMonth(months[position - 1]!)}
+              >
+                <ChevronRight aria-hidden="true" />
+              </button>
+            </div>
+          )}
+        </div>
 
-            <section className="usage-section" aria-labelledby="usage-providers-heading">
-              <div className="usage-section__header">
-                <div>
-                  <h3 id="usage-providers-heading">Provider &amp; Model Breakdown</h3>
-                  <p className="usage-section__sub">Tokens and spend by provider model</p>
-                </div>
-              </div>
-
-              {snapshot.byProviderModel.length === 0 ? (
-                <p className="usage-empty">No provider or model usage recorded for this month.</p>
-              ) : (
-                <div className="usage-table-wrap">
-                  <table className="usage-table">
-                    <thead>
-                      <tr>
-                        <th scope="col">Provider</th>
-                        <th scope="col">Model</th>
-                        <th scope="col">Billing</th>
-                        <th scope="col" className="usage-table__num">
-                          Calls
-                        </th>
-                        <th scope="col" className="usage-table__num">
-                          Input
-                        </th>
-                        <th scope="col" className="usage-table__num">
-                          Cached
-                        </th>
-                        <th scope="col" className="usage-table__num">
-                          Output
-                        </th>
-                        <th scope="col" className="usage-table__num">
-                          Cost
-                        </th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {snapshot.byProviderModel.map((row) => (
-                        <tr
-                          key={`${row.provider}:${row.model}:${row.billingMode}`}
-                          data-provider={row.provider}
-                          data-model={row.model}
-                        >
-                          <td>{row.provider}</td>
-                          <td>{row.model}</td>
-                          <td>
-                            <span className={`usage-pill usage-pill--${row.billingMode}`}>
-                              {row.billingMode === "subscription"
-                                ? "Subscription"
-                                : costSource(row.costBasis)}
-                            </span>
-                          </td>
-                          <td className="usage-table__num">{tokenFormatter.format(row.calls)}</td>
-                          <td className="usage-table__num">
-                            {tokenFormatter.format(row.inputTokens)}
-                          </td>
-                          <td className="usage-table__num">
-                            {tokenFormatter.format(row.cachedInputTokens)}
-                          </td>
-                          <td className="usage-table__num">
-                            {tokenFormatter.format(row.outputTokens)}
-                          </td>
-                          <td className="usage-table__num">
-                            {row.billingMode === "subscription"
-                              ? "$0.00 (Sub)"
-                              : formatUsd(row.costUsd, row.costBasis)}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </section>
-
-            <footer className="usage-panel__footer">
-              Pricing version: {snapshot.pricingVersion}
-            </footer>
-          </>
-        )}
+        <div
+          className="usage-panel__body"
+          key={viewingCall ? callKey : selectedMonth}
+          aria-busy={busy}
+        >
+          {error ? <LoadError message={error} onRetry={retry} /> : null}
+          {statement ? (
+            <Statement
+              statement={statement}
+              selected={selected}
+              onSelect={setSelected}
+              note={note}
+            />
+          ) : (
+            <p className="usage-empty" role="status">
+              {busy
+                ? viewingCall
+                  ? "Loading this call's cost…"
+                  : "Loading usage and cost…"
+                : viewingCall
+                  ? "No cost recorded for this call yet. Refresh to check again."
+                  : "No usage data yet. Refresh to load your monthly usage and cost."}
+            </p>
+          )}
+        </div>
       </div>
     </aside>
   );

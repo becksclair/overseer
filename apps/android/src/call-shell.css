@@ -1,0 +1,911 @@
+.call-sr-only {
+  position: absolute !important;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.voice-toggle__end,
+.analysis-mode-toggle__icon,
+.report-problem__icon,
+.chat-drawer__reopen,
+.chat-drawer__heading {
+  display: none;
+}
+.voice-controls {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+.halo-name {
+  margin: 0;
+  color: var(--t3-foreground);
+  font-size: 1.75rem;
+  font-weight: 650;
+  letter-spacing: -0.036em;
+  line-height: 1.1;
+  text-align: center;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
+}
+.halo-name:empty {
+  display: none;
+}
+
+.voice-stage .orb::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  top: 50%;
+  left: 50%;
+  width: var(--glow-width, auto);
+  height: var(--glow-height, 148%);
+  aspect-ratio: 1.1;
+  translate: -50% -50%;
+  background: var(
+    --glow,
+    radial-gradient(ellipse closest-side, #e6a9c4 0%, rgb(230 169 196 / 48%) 45%, transparent 100%)
+  );
+  pointer-events: none;
+}
+@media (prefers-color-scheme: dark) {
+  .voice-stage {
+    --glow: radial-gradient(
+      ellipse closest-side,
+      #844668 0%,
+      #592e49 40%,
+      #321a2d 62%,
+      #120811 82%,
+      transparent 100%
+    );
+  }
+}
+
+:root[data-call-layout] .voice-stage,
+:root[data-call-layout="phone"] .page-header {
+  --halo-bg: #000000;
+  --halo-panel: #1b1924;
+  --halo-lift: #272230;
+  --halo-ink: #f9f8fb;
+  --halo-soft: #e2dbe4;
+  --halo-muted: #b8aab9;
+  --halo-line: #3a3341;
+  --halo-edge: #796073;
+  --halo-accent: #f6b6d2;
+  --halo-on: #271320;
+  --halo-mist: #3e293a;
+  --halo-blue: #abd4ff;
+  --halo-amber: #ffca89;
+  --halo-red: #ff84a3;
+  --t3-screen: #000000;
+  --t3-sheet-solid: #1b1924;
+  --t3-card: #1b1924;
+  --t3-card-alt: #272230;
+  --t3-card-translucent: rgb(27 25 36 / 80%);
+  --t3-grouped-card: #272230;
+  --t3-foreground: #f9f8fb;
+  --t3-foreground-secondary: #e2dbe4;
+  --t3-foreground-muted: #b8aab9;
+  --t3-border: #3a3341;
+  --t3-input-border: #796073;
+  --t3-row-hover: #3e293a;
+  --t3-focus: #f6b6d2;
+  --t3-primary-text: #f6b6d2;
+  --t3-audio-accent: #f6b6d2;
+  --t3-live: #ff84a3;
+  --t3-danger: #331a2b;
+  --t3-danger-border: rgb(255 132 163 / 45%);
+  --t3-danger-foreground: #ff84a3;
+
+  color-scheme: dark;
+  color: #f9f8fb;
+}
+:root[data-call-layout] .voice-stage {
+  --glow: radial-gradient(
+    ellipse closest-side,
+    #7d4266 0%,
+    #56304a 31%,
+    #392034 53%,
+    #211220 71%,
+    #0c060b 88%,
+    transparent 100%
+  );
+  --call-key: 58px;
+  --call-key-gap: 20px;
+
+  display: grid;
+  gap: 0;
+  justify-items: center;
+  align-items: center;
+  align-content: stretch;
+  min-height: min-content;
+  padding: 0;
+  background: #000000;
+}
+:root[data-call-layout] .voice-stage .orb {
+  grid-area: orb;
+  flex: none;
+  width: var(--hero);
+  height: var(--hero);
+  min-height: 0;
+  max-height: none;
+}
+:root[data-call-layout] .halo-name {
+  grid-area: name;
+  align-self: end;
+  max-width: 92%;
+  color: #ffffff;
+}
+:root[data-call-layout] .voice-caption {
+  grid-area: status;
+  align-self: start;
+  max-width: 96%;
+}
+:root[data-call-layout] .voice-controls {
+  grid-area: controls;
+}
+:root[data-call-layout] .reminder-stack {
+  grid-area: reminders;
+}
+:root[data-call-layout] #phone-call-panel-root {
+  grid-area: line;
+}
+:root[data-call-layout] #analysis-mode-banner {
+  grid-area: mode;
+}
+:root[data-call-layout] :is(#resume-last-thread, #thread-voice-toggle) {
+  display: none;
+}
+
+#call-meter:not([hidden]) {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 14px;
+  color: inherit;
+  background: transparent;
+  font-size: 15px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.call-meter > * {
+  pointer-events: none;
+}
+.call-meter__dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--halo-accent);
+}
+.call-meter__cost {
+  padding-inline-start: 10px;
+  border-inline-start: 1px solid #584350;
+  font-size: 17px;
+  font-weight: 650;
+  line-height: 1;
+}
+.call-meter__chevron {
+  flex: none;
+  width: 17px;
+  height: 17px;
+  margin-inline-start: -4px;
+  fill: none;
+  stroke: var(--halo-accent);
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+:root[data-call-layout] .voice-controls,
+:root[data-call-layout] #call-audio:not([hidden]) {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  gap: var(--call-key-gap);
+  margin: 0;
+}
+:root[data-call-layout] .voice-stage :is(#call-audio .call-audio-button, .voice-toggle) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  box-sizing: border-box;
+  inline-size: var(--call-key);
+  block-size: var(--call-key);
+  min-width: 0;
+  min-height: 44px;
+  margin: 0;
+  padding: 0;
+  border: 1px solid #51475a;
+  border-radius: 50%;
+  color: #f9f8fb;
+  background: #0f0d14;
+  box-shadow: none;
+  backdrop-filter: none;
+}
+:root[data-call-layout] .voice-stage #call-audio .call-audio-button[hidden] {
+  display: none;
+}
+:root[data-call-layout] .voice-stage #call-audio .call-audio-button > svg,
+.voice-toggle__end {
+  width: calc(var(--call-key) * 0.41);
+  height: calc(var(--call-key) * 0.41);
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+:root[data-call-layout] .voice-stage #call-audio #live-camera-toggle[aria-pressed="true"] {
+  border-color: #f6b6d2;
+  color: #f6b6d2;
+  background: #3e293a;
+}
+:root[data-call-layout] .voice-stage #call-audio #mute-microphone[aria-pressed="true"] {
+  border-color: #ffca89;
+  color: #ffca89;
+  background: #2c2118;
+}
+:root[data-call-layout] .voice-stage #voice-toggle {
+  border-color: #a14860 !important;
+  color: #ff84a3 !important;
+  background: #2a0f18 !important;
+  box-shadow: none !important;
+}
+:root[data-call-layout] .voice-toggle > :is(canvas, .voice-toggle__icon, .voice-toggle__label) {
+  position: absolute;
+  width: 1px !important;
+  height: 1px !important;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+:root[data-call-layout] .voice-toggle .voice-toggle__end {
+  display: block;
+}
+:root[data-call-layout] .voice-stage button:focus-visible {
+  outline: 3px solid #f6b6d2;
+  outline-offset: 3px;
+}
+
+:root[data-call-layout] .live-camera-bar:not([hidden]) {
+  grid-area: camera;
+  margin: 0;
+  padding: 0 4px 0 12px;
+  border-color: transparent;
+  color: #e2dbe4;
+  background: transparent;
+  font-size: 14px;
+}
+:root[data-call-layout] .voice-stage #live-camera-bar .live-camera-bar__action {
+  min-width: 44px;
+  min-height: 44px;
+  border: 0;
+  color: #f6b6d2;
+  background: transparent;
+  font-size: 14px;
+}
+:root[data-call-layout] .live-camera-bar__stop {
+  color: #ff84a3;
+}
+
+:root[data-call-layout="phone"] {
+  --titlebar-height: calc(50px + env(safe-area-inset-top));
+  --call-notice-top: calc(var(--titlebar-height) + 0.25rem);
+}
+:root[data-call-layout="phone"][data-call-tight] {
+  --titlebar-height: env(safe-area-inset-top);
+}
+:root[data-call-layout="phone"]:has(#screen-chip:not([hidden])) {
+  --call-notice-top: calc(var(--titlebar-height) + 3rem);
+}
+:root[data-call-layout="phone"] body {
+  background: #000000;
+}
+:root[data-call-layout="phone"] main {
+  --grip-height: calc(58px + env(safe-area-inset-bottom));
+  --drawer-closed-height: var(--grip-height);
+}
+:root[data-call-layout="phone"][data-call-side] main {
+  --grip-height: calc(47px + env(safe-area-inset-bottom));
+}
+:root[data-call-layout="phone"][data-call-tight] .page-header,
+:root[data-call-layout="phone"][data-call-tight] #call-meter {
+  display: none;
+}
+
+:root[data-call-layout="phone"] .page-header {
+  padding-inline: max(0.8rem, env(safe-area-inset-left)) max(0.8rem, env(safe-area-inset-right));
+  pointer-events: none;
+}
+:root[data-call-layout="phone"] .page-header > div:first-child {
+  display: none;
+}
+:root[data-call-layout="phone"] .page-header__actions {
+  margin-inline-start: auto;
+  gap: 4px;
+  pointer-events: auto;
+}
+:root[data-call-layout="phone"] .page-header #connection {
+  max-width: 6.5rem;
+  color: #ffca89;
+  font-size: 0;
+}
+:root[data-call-layout="phone"] .page-header #connection[data-healthy="true"] {
+  display: none;
+}
+:root[data-call-layout="phone"] .page-header #connection::after {
+  content: attr(data-short) / "";
+  overflow: hidden;
+  font-size: 13px;
+  text-overflow: ellipsis;
+}
+:root[data-call-layout="phone"] .page-header__actions .analysis-mode-toggle:not([hidden]) {
+  justify-content: center;
+  inline-size: 44px;
+  block-size: 44px;
+  padding: 0;
+  border-radius: 50%;
+}
+:root[data-call-layout="phone"] .page-header .analysis-mode-toggle[aria-pressed="false"] {
+  border-color: transparent;
+  color: #f9e9f1;
+  background: transparent;
+  backdrop-filter: none;
+}
+:root[data-call-layout="phone"]
+  .analysis-mode-toggle
+  :is(.analysis-mode-toggle__dot, .analysis-mode-toggle__text) {
+  display: none;
+}
+:root[data-call-layout="phone"] .analysis-mode-toggle__icon {
+  display: block;
+  width: 21px;
+  height: 21px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+:root[data-call-layout="phone"] .voice-stage #call-meter {
+  position: fixed;
+  z-index: 2;
+  top: env(safe-area-inset-top);
+  left: max(0.7rem, env(safe-area-inset-left));
+  min-height: 50px;
+}
+@media (max-width: 22.4rem) {
+  :root[data-call-layout="phone"] .voice-stage #call-meter {
+    gap: 7px;
+  }
+  :root[data-call-layout="phone"]:has(#connection:not([hidden], [data-healthy="true"]))
+    .call-meter__cost {
+    display: none;
+  }
+}
+
+:root[data-call-layout="phone"] .voice-stage {
+  --hero: min(80vw, 40dvh, 360px);
+  --glow-width: 102vw;
+  --glow: radial-gradient(
+    ellipse closest-side,
+    #844668 0%,
+    #592e49 40%,
+    #321a2d 62%,
+    #120811 82%,
+    transparent 100%
+  );
+  --call-key: 60px;
+  --call-key-gap: 24px;
+  --drop: calc(clamp(0px, 10dvh - 50px, 36px) + clamp(0px, 3dvh - 15px, 6px));
+
+  grid-template:
+    "camera" auto
+    "reminders" auto
+    "line" auto
+    "." minmax(0, 1.1fr)
+    "orb" var(--hero)
+    "name" 58px
+    "status" minmax(76px, auto)
+    "mode" auto
+    "." minmax(0, 1fr)
+    "controls" 68px
+    "." minmax(8px, 0.39fr)
+    / minmax(0, 1fr);
+}
+:root[data-call-layout="phone"]:has(#screen-chip:not([hidden])) .voice-stage {
+  padding-top: 3rem;
+}
+:root[data-call-layout="phone"] .halo-name {
+  margin-bottom: 4px;
+  font-size: 40px;
+}
+:root[data-call-layout="phone"]
+  .voice-stage:not([data-halo-layout])
+  :is(.halo-name, .voice-caption) {
+  top: var(--drop);
+}
+:root[data-call-layout="phone"] .voice-stage .voice-caption {
+  min-height: 76px;
+}
+:root[data-call-layout="phone"] .voice-stage :is(.reminder-stack, #phone-call-panel-root) {
+  width: calc(100% - 1.4rem);
+}
+:root[data-call-layout="phone"] .voice-stage #report-problem:not([hidden]) {
+  position: fixed;
+  z-index: 56;
+  right: max(0.7rem, env(safe-area-inset-right));
+  bottom: calc(env(safe-area-inset-bottom) + 7px);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  min-height: 44px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  color: #b8aab9;
+  background: transparent;
+  box-shadow: none;
+  backdrop-filter: none;
+}
+:root[data-call-layout="phone"] #report-problem > :is(canvas, .report-problem__label) {
+  position: absolute;
+  width: 1px !important;
+  height: 1px !important;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+:root[data-call-layout="phone"] .report-problem__icon {
+  display: block;
+  width: 19px;
+  height: 19px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+@media (max-height: 725px) {
+  :root[data-call-layout="phone"] .voice-stage {
+    --hero: min(76vw, 39dvh, 360px);
+    --call-key: 53px;
+
+    grid-template-rows:
+      auto auto auto minmax(0, 1fr) var(--hero) 49px minmax(76px, auto) auto
+      minmax(0, 1fr) 58px minmax(4px, 0.24fr);
+  }
+  :root[data-call-layout="phone"] .halo-name {
+    font-size: 34px;
+  }
+}
+@media (max-height: 585px) {
+  :root[data-call-layout="phone"] .voice-stage {
+    --hero: min(59vw, 34dvh);
+  }
+}
+@media (max-width: 22.4rem) {
+  :root[data-call-layout="phone"] .voice-stage {
+    --call-key-gap: 16px;
+  }
+}
+:root[data-call-layout="phone"]
+  .voice-stage:not([data-halo-layout]):is(
+    :has(.reminder-stack > :not([hidden]):not(:empty)),
+    :has(#phone-call-panel-root:not(:empty)),
+    :has(#analysis-mode-banner:not([hidden]))
+  ) {
+  --hero: min(56vw, 27dvh, 280px);
+  --drop: 0px;
+}
+
+:root[data-call-layout="phone"][data-call-side] .voice-stage:not([data-halo-layout]) {
+  --hero: min(36vw, 59dvh, 264px);
+  --glow-width: 135%;
+  --glow-height: 127%;
+  --call-key: 53px;
+  --call-key-gap: 15px;
+  --drop: clamp(0px, 6dvh - 18px, 12px);
+
+  grid-template:
+    "camera camera" auto
+    "reminders reminders" auto
+    "line line" auto
+    "orb ." minmax(0, 1fr)
+    "orb name" auto
+    "orb status" minmax(76px, auto)
+    "orb mode" auto
+    "orb ." minmax(6px, 0.22fr)
+    "orb controls" 56px
+    "orb ." minmax(0, 1fr)
+    / 46% 54%;
+  padding-inline: env(safe-area-inset-left) env(safe-area-inset-right);
+}
+:root[data-call-layout="phone"][data-call-side] .voice-stage:not([data-halo-layout]) .halo-name {
+  margin: 0;
+  font-size: 31px;
+}
+
+:root[data-call-layout="phone"] .voice-stage[data-halo-layout="compact"] {
+  --hero: 68px;
+  --glow-width: 148%;
+  --glow-height: 123%;
+  --call-key: 44px;
+  --call-key-gap: 7px;
+
+  grid-template:
+    "orb name controls" 28px
+    "orb status controls" 68px
+    / 62px minmax(0, 1fr) auto;
+  gap: 0 7px;
+  align-content: start;
+  height: var(--call-head);
+  min-height: 0;
+  padding: 4px max(12px, env(safe-area-inset-right)) 8px max(12px, env(safe-area-inset-left));
+}
+:root[data-call-layout="phone"] .voice-stage[data-halo-layout="compact"] .orb {
+  margin-inline-start: -4px;
+}
+:root[data-call-layout="phone"] .voice-stage[data-halo-layout="compact"] .halo-name {
+  max-width: 100%;
+  margin: 0;
+  overflow: hidden;
+  font-size: 21px;
+  text-overflow: ellipsis;
+  text-wrap: nowrap;
+}
+:root[data-call-layout="phone"] .voice-stage[data-halo-layout="compact"] .voice-caption {
+  min-height: 0;
+  height: 68px;
+}
+:root[data-call-layout="phone"]
+  .voice-stage[data-halo-layout="compact"]
+  :is(
+    .reminder-stack,
+    #phone-call-panel-root,
+    #analysis-mode-banner,
+    #live-camera-bar,
+    #report-problem,
+    #call-output-picker,
+    #live-camera-toggle[aria-pressed="false"]
+  ) {
+  display: none;
+}
+@media (max-height: 424.9px) {
+  :root[data-call-layout="phone"] .voice-stage[data-halo-layout="compact"] {
+    --hero: 58px;
+
+    grid-template-rows: 23px 55px;
+    padding-block: 0 4px;
+  }
+  :root[data-call-layout="phone"] .voice-stage[data-halo-layout="compact"] .halo-name {
+    font-size: 18px;
+  }
+  :root[data-call-layout="phone"] .voice-stage[data-halo-layout="compact"] .voice-caption {
+    height: 55px;
+  }
+}
+
+:root[data-call-layout="phone"] .chat-drawer[data-mode="call"]:not([hidden]) {
+  transition:
+    height 340ms cubic-bezier(0.23, 0.82, 0.25, 1),
+    background-color 200ms ease,
+    border-color 200ms ease;
+}
+:root[data-call-layout="phone"] .chat-drawer[data-mode="call"][data-dragging] {
+  transition: none;
+}
+:root[data-call-layout="phone"] .chat-drawer[data-mode="call"][data-detent="open"] {
+  height: calc(100dvh - var(--header-bottom) - var(--call-head));
+}
+:root[data-call-layout="phone"]
+  .chat-drawer[data-mode="call"][data-open="false"]:not([data-dragging]) {
+  border-color: transparent;
+  background: transparent;
+  box-shadow: none;
+  pointer-events: none;
+}
+:root[data-call-layout="phone"]
+  .chat-drawer[data-mode="call"][data-open="false"]:not([data-dragging])
+  .chat-drawer__content {
+  visibility: hidden;
+  transition: visibility 0s linear 280ms;
+}
+:root[data-call-layout="phone"]
+  .chat-drawer[data-mode="call"]:not([data-dragging])
+  .thread-feed[aria-hidden="true"] {
+  visibility: inherit;
+}
+:root[data-call-layout="phone"]
+  .chat-drawer[data-mode="call"][data-open="false"]:not([data-dragging])
+  .chat-drawer__toggle {
+  align-self: center;
+  width: calc(100% - 7.5rem - env(safe-area-inset-left) - env(safe-area-inset-right));
+  padding-bottom: env(safe-area-inset-bottom);
+  color: #ebc8d9;
+  pointer-events: auto;
+}
+:root[data-call-layout="phone"]
+  .chat-drawer[data-mode="call"][data-open="false"]:not([data-dragging])
+  .chat-drawer__grip {
+  display: none;
+}
+:root[data-call-layout="phone"]
+  .chat-drawer[data-mode="call"][data-open="false"]:not([data-dragging])
+  .chat-drawer__reopen {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 15px;
+  font-weight: 510;
+  line-height: 1.2;
+}
+.chat-drawer__reopen svg {
+  width: 17px;
+  height: 17px;
+  fill: none;
+  stroke: #e6a1c0;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+:root[data-call-layout="phone"] .chat-drawer[data-attention] .chat-drawer__reopen {
+  color: #ffca89;
+}
+:root[data-call-layout="phone"] .chat-drawer[data-attention] .chat-drawer__reopen svg {
+  stroke: #ffca89;
+}
+:root[data-call-layout="phone"] .chat-drawer__toggle:focus-visible {
+  outline: 3px solid var(--t3-focus);
+  outline-offset: -4px;
+  border-radius: 16px;
+}
+:root[data-call-layout="phone"]
+  .chat-drawer[data-mode="call"][data-open="false"]
+  .chat-drawer__toggle:focus-visible {
+  outline-color: #f6b6d2;
+}
+
+:root[data-call-layout="phone"][data-drawer="closed"] .action-card {
+  display: none;
+}
+:root[data-call-layout="phone"] .action-card:not([hidden]) {
+  max-height: calc(100dvh - var(--titlebar-height) - var(--call-head) - 2.4rem);
+  overflow-y: auto;
+}
+:root[data-call-layout="phone"][data-drawer="closed"] #feedback {
+  top: var(--call-notice-top);
+  bottom: auto;
+}
+:root[data-call-layout="phone"] .chat-drawer[data-open="false"] #phone-inbox-root {
+  position: fixed;
+  top: var(--call-notice-top);
+  bottom: auto;
+}
+
+:root:is([data-call-layout="wide"], [data-call-layout="stacked"]) main {
+  display: grid;
+  padding: var(--titlebar-height) 0 0;
+  overflow: hidden;
+}
+:root[data-call-layout="wide"] main {
+  grid-template: minmax(0, 1fr) / max(19rem, 40%) minmax(0, 1fr);
+}
+:root[data-call-layout="stacked"] main {
+  grid-template: auto minmax(0, 1fr) / minmax(0, 1fr);
+}
+:root:is([data-call-layout="wide"], [data-call-layout="stacked"]) .page-header {
+  padding-inline: max(1.25rem, env(safe-area-inset-left)) max(1.25rem, env(safe-area-inset-right));
+  border-bottom: 1px solid var(--t3-border);
+}
+:root:is([data-call-layout="wide"], [data-call-layout="stacked"]) .voice-stage {
+  overflow: hidden auto;
+}
+:root[data-call-layout="wide"] .voice-stage {
+  --hero: clamp(112px, min(100dvh - 33rem, 34vw), 306px);
+  --glow-width: max(19rem, 40vw);
+  --glow-height: min(183%, 65dvh);
+
+  grid-template:
+    "meter" 72px
+    "reminders" auto
+    "line" auto
+    "." minmax(0, 0.4fr)
+    "orb" var(--hero)
+    "name" 64px
+    "status" minmax(82px, auto)
+    "mode" auto
+    "controls" 88px
+    "camera" minmax(44px, auto)
+    "report" auto
+    "." minmax(0, 1fr)
+    / minmax(0, 1fr);
+  padding-inline-start: env(safe-area-inset-left);
+}
+:root:is([data-call-layout="wide"], [data-call-layout="stacked"]) .voice-stage #call-meter {
+  grid-area: meter;
+  align-self: end;
+  min-height: 44px;
+  font-size: 17px;
+}
+:root:is([data-call-layout="wide"], [data-call-layout="stacked"]) .call-meter__cost {
+  font-size: 23px;
+}
+:root[data-call-layout="wide"] .voice-stage .halo-name {
+  top: 15px;
+  font-size: 43px;
+}
+:root[data-call-layout="wide"] .voice-stage .voice-caption {
+  top: 15px;
+  min-height: 82px;
+}
+:root[data-call-layout="wide"] .voice-stage .voice-controls {
+  align-self: end;
+}
+:root:is([data-call-layout="wide"], [data-call-layout="stacked"]) .voice-stage #report-problem {
+  grid-area: report;
+  min-height: 44px;
+  margin: 4px 0 12px;
+}
+@media (max-height: 640px) {
+  :root[data-call-layout="wide"] .voice-stage {
+    --call-key: 48px;
+
+    grid-template-rows:
+      48px auto auto minmax(0, 0.4fr) var(--hero) 42px minmax(70px, auto) auto
+      60px minmax(44px, auto) auto minmax(0, 1fr);
+  }
+  :root[data-call-layout="wide"] .voice-stage .halo-name {
+    top: 4px;
+    font-size: 30px;
+  }
+  :root[data-call-layout="wide"] .voice-stage .voice-caption {
+    top: 4px;
+    min-height: 70px;
+  }
+}
+@media (max-width: 860px) {
+  :root[data-call-layout="wide"] .voice-stage {
+    --call-key: 52px;
+    --call-key-gap: 14px;
+  }
+}
+
+:root[data-call-layout="stacked"] .voice-stage {
+  --hero: 264px;
+  --glow-width: 151%;
+  --glow-height: 128%;
+
+  grid-template:
+    "reminders reminders" auto
+    "line line" auto
+    "orb meter" minmax(48px, 1fr)
+    "orb name" 54px
+    "orb status" minmax(90px, auto)
+    "orb mode" auto
+    "orb controls" 72px
+    "orb camera" minmax(44px, auto)
+    "orb report" minmax(0, auto)
+    / minmax(290px, 320px) minmax(0, 380px);
+  column-gap: clamp(0.5rem, 4vw, 2.5rem);
+  justify-content: center;
+  height: auto;
+  min-height: min(33dvh, 376px);
+  max-height: 62dvh;
+  padding-block: 10px;
+  border-bottom: 1px solid var(--t3-border);
+}
+:root[data-call-layout="stacked"] .halo-name {
+  top: 9px;
+  font-size: 40px;
+}
+:root[data-call-layout="stacked"] .voice-stage .voice-caption {
+  top: 9px;
+  min-height: 90px;
+}
+
+:root[data-call-layout] .chat-drawer[data-mode="split"]:not([hidden]) {
+  --grip-height: 70px;
+
+  position: relative;
+  inset: auto;
+  z-index: auto;
+  width: auto;
+  height: auto;
+  min-width: 0;
+  min-height: 0;
+  max-height: none;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  transition: none;
+}
+:root[data-call-layout="wide"] .chat-drawer[data-mode="split"] {
+  border-inline-start: 1px solid var(--t3-border);
+}
+:root[data-call-layout] .chat-drawer[data-mode="split"] .chat-drawer__toggle {
+  display: none;
+}
+:root[data-call-layout] .chat-drawer[data-mode="split"] .chat-drawer__heading {
+  display: block;
+  flex: none;
+  margin: 0;
+  padding-inline: 1.6rem;
+  color: var(--t3-foreground);
+  font-size: 28px;
+  font-weight: 650;
+  line-height: 70px;
+  letter-spacing: -0.03em;
+}
+:root[data-call-layout] .chat-drawer[data-mode="split"] #unlock-phone-call {
+  position: static;
+  align-self: flex-start;
+  flex: none;
+  margin: 0 1.6rem 0.5rem;
+}
+:root[data-call-layout]
+  .chat-drawer[data-mode="split"]
+  :is(#phone-inbox-root, .plan-checklist-host) {
+  top: 1rem;
+  right: max(1.6rem, env(safe-area-inset-right));
+}
+:root[data-call-layout] .chat-drawer[data-mode="split"] .plan-checklist[data-collapsed] {
+  margin-inline-start: auto;
+}
+:root[data-call-layout]
+  .chat-drawer[data-mode="split"]:has(#phone-inbox-root:not([hidden]) .phone-inbox-drawer__trigger)
+  .plan-checklist[data-collapsed] {
+  margin-inline-end: 8.75rem;
+  max-width: min(9rem, 23vw);
+}
+:root[data-call-layout]
+  .chat-drawer[data-mode="split"]:has(.phone-inbox-preview)
+  #phone-inbox-root {
+  top: var(--grip-height);
+}
+:root[data-call-layout] .chat-drawer[data-mode="split"] .chat-drawer__content {
+  --drawer-content-left: 1.6rem;
+  --drawer-content-right: max(1.6rem, env(safe-area-inset-right));
+  --drawer-content-bottom: max(1.6rem, env(safe-area-inset-bottom));
+}
+:root[data-call-layout="wide"] .action-card:not([hidden]) {
+  left: max(19rem, 40%);
+  max-height: calc(100dvh - var(--titlebar-height) - 1rem);
+  overflow-y: auto;
+}
+:root[data-call-layout="stacked"] .action-card:not([hidden]) {
+  max-height: 60dvh;
+  overflow-y: auto;
+}
+:root[data-call-layout="wide"] #feedback {
+  margin-inline-start: calc(max(19rem, 40%) + 0.6rem);
+  max-width: calc(60% - 3rem);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root[data-call-layout="phone"] .chat-drawer[data-mode="call"]:not([hidden]),
+  :root[data-call-layout="phone"] .chat-drawer[data-mode="call"] .chat-drawer__content {
+    transition: none !important;
+  }
+}
+@media (forced-colors: active) {
+  :root[data-call-layout] .voice-stage :is(.call-audio-button, .voice-toggle) {
+    border-color: ButtonText;
+  }
+  :root[data-call-layout] .voice-stage .call-audio-button[aria-pressed="true"] {
+    border-color: Highlight;
+    outline: 2px solid Highlight;
+  }
+}

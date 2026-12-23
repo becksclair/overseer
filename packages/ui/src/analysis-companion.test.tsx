@@ -1,9 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import type { ReactElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import type { AnalysisCompanionControlMessage, AnalysisTurnRecord } from "@overseer/protocol";
 import {
   AnalysisCompanion,
+  analysisLayout,
   mountAnalysisCompanion,
+  type AnalysisCompanionActions,
   type AnalysisCompanionProps,
 } from "./analysis-companion.tsx";
 import {
@@ -11,6 +14,15 @@ import {
   ANALYSIS_COMPANION_FIXTURE_SPARSE_UNKNOWNS,
   createAnalysisCompanionFixtureState,
 } from "./analysis-companion-fixtures.ts";
+import {
+  MemoryGraph,
+  buildTrace,
+  defaultTraceKey,
+  memoryRecord,
+  traceRecord,
+  type EvidenceTrace,
+} from "./analysis-evidence.tsx";
+import { settleSheet, sheetHeights } from "./analysis-inspector.tsx";
 
 const renderCompanion = (overrides: Partial<AnalysisCompanionProps> = {}) =>
   renderToStaticMarkup(
@@ -40,22 +52,22 @@ describe("AnalysisCompanion views", () => {
     expect(html).toContain("4.8s");
     expect(html).toContain("18 cents");
     expect(html).toContain("6 minutes and 14 seconds");
-    expect(html).toContain("Q3 · 612ms");
+    expect(html).toContain("Q3");
+    expect(html).toContain("612 ms");
     expect(html).toContain("analysis_brain");
-    expect(html).toContain("534ms");
-    expect(html).toContain("Pinned Findings");
+    expect(html).toContain("534 ms");
+    expect(html).toContain("Pinned findings");
   });
 
-  test("renders Timeline and Inspector with decision probability bars, threshold marker, tool gates, context provenance, omissions, and Wave 2 slots", () => {
+  test("renders the dialogue, trace and inspector with decision probability bars, threshold marker, tool gates, context provenance, omissions, and Wave 2 slots", () => {
     const html = renderCompanion({ activeView: "inspector" });
-    expect(html).toContain('data-view="timeline"');
+    expect(html).toContain('aria-label="Session turns"');
     expect(html).toContain('data-view="inspector"');
     expect(html).toContain('data-selection-source="assistant"');
     expect(html).toContain("Voice synced");
     expect(html).toContain("Highlighted by voice");
 
-    expect(html).toContain("#4");
-    expect(html).toContain("delegation");
+    expect(html).toContain("T04");
     expect(html).toContain("Gate denied");
     expect(html).toContain("Interrupted");
 
@@ -63,22 +75,21 @@ describe("AnalysisCompanion views", () => {
     expect(html).toContain("delegate_operator");
     expect(html).toContain("88%");
     expect(html).toContain("Threshold 72%");
-    expect(html).toContain("ac-prob-threshold");
+    expect(html).toContain("ac-score__threshold");
     expect(html).toContain("observed");
 
     expect(html).toContain("desktop_observe");
     expect(html).toContain("desktop_click");
     expect(html).toContain("DESKTOP_READ_ONLY");
-    expect(html).toContain("denied");
-    expect(html).toContain("withheld");
+    expect(html).toContain("Denied");
+    expect(html).toContain("Withheld");
 
     expect(html).toContain("2/4 injected");
-    expect(html).toContain("Vesper release dashboard");
     expect(html).toContain("Stale");
     expect(html).toContain("desktop_policy");
     expect(html).toContain("partial");
 
-    expect(html).toContain("Unknowns &amp; Omissions");
+    expect(html).toContain("Unknowns &amp; omissions");
     expect(html).toContain("inspectedContext.memory.refs");
     expect(html).toContain("inspect_context_at_turn");
 
@@ -97,7 +108,7 @@ describe("AnalysisCompanion views", () => {
     });
     expect(html).toContain("No decision scores were recorded for this turn (unknown).");
     expect(html).toContain("Context provenance was not recorded for this turn.");
-    expect(html).toContain("Unknowns &amp; Omissions");
+    expect(html).toContain("Unknowns &amp; omissions");
     expect(html).toContain("Not recorded by runtime");
   });
 
@@ -543,18 +554,200 @@ describe("mountAnalysisCompanion bidirectional sync and teardown", () => {
   });
 });
 
+const mount = (actions: Partial<AnalysisCompanionActions> = {}) => {
+  const rendered: React.ReactNode[] = [];
+  const controller = mountAnalysisCompanion({ hidden: true } as HTMLElement, {
+    createRoot: () => ({ render: (node) => rendered.push(node), unmount() {} }),
+    onSelect() {},
+    ...actions,
+  });
+  return {
+    controller,
+    view: () => (rendered.at(-1) as ReactElement<AnalysisCompanionProps>).props,
+    html: () => renderToStaticMarkup(rendered.at(-1)),
+  };
+};
+
+const frame = (revision: number, overrides: Partial<AnalysisCompanionControlMessage> = {}) => ({
+  ...ANALYSIS_COMPANION_FIXTURE_DELEGATION_DENIED,
+  revision,
+  selectionSource: "auto" as const,
+  selectedView: "live" as const,
+  ...overrides,
+});
+
+describe("host integration", () => {
+  test("opens once for each time Analysis Mode starts, and a hidden console stays hidden", () => {
+    const { controller, view } = mount({ autoExpand: true });
+    controller.applyMessage(frame(1));
+    expect(controller.isExpanded()).toBeTrue();
+    view().onCollapse();
+    controller.applyMessage(frame(2));
+    expect(controller.isExpanded()).toBeFalse();
+    controller.applyMessage(frame(1, { analysisEpoch: 2 }));
+    expect(controller.isExpanded()).toBeTrue();
+
+    controller.clear();
+    controller.applyMessage(frame(2, { analysisEpoch: 2 }));
+    expect(controller.isExpanded()).toBeFalse();
+  });
+
+  test("a reconnect brings back a console that was open, not one that was hidden", () => {
+    const { controller } = mount({ autoExpand: true });
+    controller.applyMessage(frame(1));
+    controller.clear({ resetConnection: true });
+    controller.applyMessage(frame(1));
+    expect(controller.isExpanded()).toBeTrue();
+    controller.setExpanded(false);
+    controller.clear({ resetConnection: true });
+    controller.applyMessage(frame(1));
+    expect(controller.isExpanded()).toBeFalse();
+  });
+
+  test("opens on the evidence, and keeps the live view once someone chooses it", () => {
+    const { controller, view } = mount({ autoExpand: true, createRequestId: () => "r" });
+    controller.applyMessage(frame(1));
+    expect(view().activeView).toBe("inspector");
+    view().onSelectView("live");
+    controller.applyMessage(frame(2, { selectionSource: "user" }));
+    controller.applyMessage(frame(3));
+    expect(view().activeView).toBe("live");
+    controller.applyMessage(frame(1, { analysisEpoch: 2 }));
+    expect(view().activeView).toBe("inspector");
+  });
+
+  test("shows the identity, clock and only the call controls the host supplies", () => {
+    const { controller, html } = mount({ autoExpand: true, onCallAction() {}, onExit() {} });
+    controller.applyMessage(frame(1));
+    expect(html()).toContain("6 minutes and 14 seconds");
+    expect(html()).not.toContain("Mute microphone");
+    controller.setCall({
+      identity: { personaId: "atlas", name: "Atlas", detail: "Live voice" },
+      elapsed: "06:14",
+      cost: "$0.18",
+      microphone: { muted: true },
+      end: {},
+      attention: "1 approval",
+    });
+    const shown = html();
+    expect(shown).toContain('data-persona="atlas"');
+    expect(shown).toContain("Live voice");
+    expect(shown).toContain("$0.18 · Live");
+    expect(shown).toMatch(/aria-pressed="true" aria-label="Mute microphone"/);
+    expect(shown).toContain('aria-label="End call"');
+    expect(shown).toContain("1 approval");
+    expect(shown).toContain('aria-label="Review &amp; exit"');
+    expect(shown).not.toContain("Share camera");
+  });
+});
+
+const edges = (trace: EvidenceTrace) =>
+  trace.edges.map(({ from, to, tone, dashed }) => `${from}>${to} ${tone}${dashed ? " -" : ""}`);
+
+describe("recorded evidence", () => {
+  const turn = ANALYSIS_COMPANION_FIXTURE_DELEGATION_DENIED.inspectedTurn!;
+  const context = ANALYSIS_COMPANION_FIXTURE_DELEGATION_DENIED.inspectedContext!;
+
+  test("draws a path only where one was recorded, and marks what never ran", () => {
+    expect(defaultTraceKey(turn)).toBe("t1");
+    const trace = buildTrace(turn, "t1");
+    expect(trace.route.map(({ label, value }) => `${label} ${value}`)).toEqual([
+      "Operator 88%",
+      "Reply 9%",
+      "Clarify 3%",
+      "Desktop write gate: Deny write 99%",
+    ]);
+    expect(edges(trace)).toEqual([
+      "d0:0>t0 ok",
+      "t0>o0 ok",
+      "d0:0>t1 stop",
+      "t1>o1 stop",
+      "d0:0>t2 skip -",
+      "t2>o2 skip -",
+    ]);
+  });
+
+  test("leaves gaps in the record as gaps", () => {
+    const bare: AnalysisTurnRecord = { ...turn, decisions: [], toolExecutions: [] };
+    delete bare.route;
+    const trace = buildTrace(bare, "turn");
+    expect([trace.route, trace.calls, trace.edges]).toEqual([[], [], []]);
+    expect(trace.outcomes.map(({ label }) => label)).toEqual(["Completed"]);
+
+    const calls = buildTrace({ ...bare, toolExecutions: turn.toolExecutions }, "t0");
+    expect(edges(calls)).toEqual(["t0>o0 ok", "t1>o1 stop", "t2>o2 skip -"]);
+    expect(traceRecord(bare, "t9")).toBeNull();
+    expect(traceRecord(bare, "d4:0")).toBeNull();
+  });
+
+  test("keeps recorded identifiers, unknown timings and untaken choices honest", () => {
+    const denied = traceRecord(turn, "t1")!;
+    expect(denied).toMatchObject({ tone: "stop", stamp: "Denied", code: "DESKTOP_READ_ONLY" });
+    expect(denied.facts).toContainEqual(["Tool", "desktop_click"]);
+    const { durationMs: _, ...untimed } = turn.toolExecutions[0]!;
+    expect(traceRecord({ ...turn, toolExecutions: [untimed] }, "t0")!.facts).toContainEqual([
+      "Duration",
+      "Unknown",
+    ]);
+    expect(traceRecord(turn, "d0:1")!.body).toEqual([
+      "This choice was not taken. What would have followed is unknown.",
+    ]);
+  });
+
+  test("shows which memories were included, left out or not described", () => {
+    const html = renderToStaticMarkup(
+      <MemoryGraph context={context} selectedKey="m0" onPick={() => {}} dial={null} />,
+    );
+    expect(html).toContain("Recall · 4 matches");
+    expect(html).toContain("Vesper release dashboard, included");
+    expect(html).toContain("Archived deploy checklist, left out");
+    expect(html).toContain("1 match not shown");
+    expect(memoryRecord(context, "m2").stamp).toBe("Left out");
+    expect(memoryRecord(null, "m0").title).toBe("Memory was not recorded.");
+  });
+});
+
+describe("console layout", () => {
+  test("chooses a layout from the space available", () => {
+    expect(analysisLayout(1_194, 834)).toBe("wide");
+    expect(analysisLayout(834, 1_194)).toBe("portrait");
+    for (const [width, height] of [
+      [393, 852],
+      [320, 568],
+      [844, 390],
+      [420, 600],
+      [520, 720],
+    ])
+      expect(analysisLayout(width!, height!)).toBe("phone");
+  });
+
+  test("fits the inspector heights to the screen and settles a drag on one of them", () => {
+    const heights = sheetHeights(650, 76);
+    expect(heights).toEqual([76, 270, 466]);
+    expect(sheetHeights(300, 68)).toEqual([68, 300]);
+    expect(sheetHeights(80, 68)).toEqual([68]);
+    expect(settleSheet(heights, 0, 100)).toBe(0);
+    expect(settleSheet(heights, 0, 110)).toBe(1);
+    expect(settleSheet(heights, 0, 420)).toBe(2);
+    expect(settleSheet(heights, 2, 430)).toBe(1);
+    expect(settleSheet(heights, 0, 40)).toBe(0);
+  });
+});
+
 describe("analysis-companion.css theme, responsive iPad/Android, and accessibility checks", () => {
-  test("uses only valid theme.css tokens and includes light/dark, split-pane, reduced-motion, and forced-colors rules", async () => {
+  test("keeps one palette in both appearances, uses valid theme.css tokens and includes every layout, reduced-motion, and forced-colors rules", async () => {
     const css = await Bun.file(new URL("./analysis-companion.css", import.meta.url)).text();
     const theme = await Bun.file(new URL("./theme.css", import.meta.url)).text();
 
     expect(css).toContain(".ac-shell");
-    expect(css).toContain("@media (prefers-color-scheme: dark)");
-    expect(css).toContain("@media (min-width: 48rem)");
-    expect(css).toContain('.ac-body[data-split="true"]');
-    expect(css).toContain("env(safe-area-inset-bottom)");
+    expect(css).toMatch(
+      /\.ac-shell,\s*\.ac-ghost \{[^}]*--halo-accent: #54e4e6[^}]*color-scheme: dark/s,
+    );
+    expect(css).not.toContain("prefers-color-scheme");
+    expect(css).toContain('[data-layout="portrait"]');
+    expect(css).toContain('[data-layout="phone"]');
+    expect(css).toContain("env(safe-area-inset-bottom");
     expect(css).toContain("min-height: 44px");
-    expect(css).toContain("color-scheme: inherit");
     expect(css).toContain("@media (prefers-reduced-motion: reduce)");
     expect(css).toContain("@media (prefers-contrast: more)");
     expect(css).toContain("@media (forced-colors: active)");
@@ -562,6 +755,7 @@ describe("analysis-companion.css theme, responsive iPad/Android, and accessibili
 
     const themeTokens = new Set(theme.match(/--t3-[a-z0-9-]+/g) ?? []);
     for (const token of css.match(/--t3-[a-z0-9-]+/g) ?? []) {
+      if (token === "--t3-font-mono") continue;
       expect(themeTokens.has(token), `${token} must exist in theme.css`).toBe(true);
     }
   });

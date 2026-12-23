@@ -6,9 +6,10 @@ import type {
   SessionPlanMutationResult,
   SessionPlanReplaceRequest,
 } from "@overseer/protocol";
-import { ChevronDown, ChevronRight, Trash2 } from "lucide-react";
+import { ChevronDown, ListChecks, Trash2 } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { createRoot } from "react-dom/client";
+import { SelectField } from "./select-field.tsx";
 
 export type PlanChecklistPanelApi = {
   getPlan(sessionId: string): Promise<SessionPlan>;
@@ -207,27 +208,46 @@ export function PlanChecklistPanel({
           className="plan-checklist__toggle"
           aria-expanded={!collapsed}
           aria-label={toggleLabel}
-          title={toggleLabel}
+          aria-description={
+            collapsed && progress.total
+              ? `${headerTitle}, ${progress.done} of ${progress.total} done`
+              : undefined
+          }
+          title={collapsed ? headerTitle : toggleLabel}
           onClick={() => setCollapsed((value) => !value)}
         >
           {collapsed ? (
-            <ChevronRight aria-hidden="true" size={16} />
+            <>
+              <ListChecks aria-hidden="true" size={18} />
+              <span className="plan-checklist__label">{headerTitle}</span>
+              {progress.total > 0 && (
+                <span className="plan-checklist__count">
+                  {progress.done}/{progress.total}
+                </span>
+              )}
+            </>
           ) : (
-            <ChevronDown aria-hidden="true" size={16} />
+            <ChevronDown aria-hidden="true" size={20} />
           )}
         </button>
-        <div className="plan-checklist__heading">
-          <strong>{headerTitle}</strong>
-          <span className="plan-checklist__meta">
-            <span
-              className="plan-checklist__progress"
-              aria-label={`${progress.done} of ${progress.total} done`}
-            >
-              {progress.done}/{progress.total}
+        {!collapsed && (
+          <div className="plan-checklist__heading">
+            <strong>{headerTitle}</strong>
+            <span className="plan-checklist__meta">
+              {progress.total > 0 && (
+                <span
+                  className="plan-checklist__progress"
+                  aria-label={`${progress.done} of ${progress.total} done`}
+                >
+                  {progress.done}/{progress.total}
+                </span>
+              )}
+              {headerRevision > 0 && (
+                <span className="plan-checklist__revision">Rev {headerRevision}</span>
+              )}
             </span>
-            <span className="plan-checklist__revision">Rev {headerRevision}</span>
-          </span>
-        </div>
+          </div>
+        )}
       </header>
 
       {!collapsed && (
@@ -262,20 +282,22 @@ export function PlanChecklistPanel({
                     data-status={item.status}
                     data-done={done || undefined}
                   >
-                    <input
-                      type="checkbox"
-                      checked={done}
-                      disabled={busy}
-                      aria-label={`Mark "${item.text}" as ${done ? "pending" : "done"}`}
-                      onChange={() =>
-                        void mutate(() =>
-                          api.patchItem(sessionId, item.id, {
-                            expectedRevision: plan.revision,
-                            status: nextStatusForToggle(item.status),
-                          }),
-                        )
-                      }
-                    />
+                    <label className="plan-checklist__check">
+                      <input
+                        type="checkbox"
+                        checked={done}
+                        disabled={busy}
+                        aria-label={`Mark "${item.text}" as ${done ? "pending" : "done"}`}
+                        onChange={() =>
+                          void mutate(() =>
+                            api.patchItem(sessionId, item.id, {
+                              expectedRevision: plan.revision,
+                              status: nextStatusForToggle(item.status),
+                            }),
+                          )
+                        }
+                      />
+                    </label>
                     <input
                       type="text"
                       className="plan-checklist__text"
@@ -317,26 +339,25 @@ export function PlanChecklistPanel({
                         );
                       }}
                     />
-                    <select
-                      className="plan-checklist__status"
+                    <SelectField
+                      kind="list"
                       value={item.status}
                       disabled={busy}
-                      aria-label={`Status for ${item.text}`}
-                      onChange={(event) =>
+                      label={`Status for ${item.text}`}
+                      options={Object.entries(STATUS_LABELS).map(([value, label]) => ({
+                        value,
+                        label,
+                        disabled: false,
+                      }))}
+                      onSelect={(status) =>
                         void mutate(() =>
                           api.patchItem(sessionId, item.id, {
                             expectedRevision: plan.revision,
-                            status: event.target.value as SessionPlanItemStatus,
+                            status: status as SessionPlanItemStatus,
                           }),
                         )
                       }
-                    >
-                      {(Object.keys(STATUS_LABELS) as SessionPlanItemStatus[]).map((status) => (
-                        <option key={status} value={status}>
-                          {STATUS_LABELS[status]}
-                        </option>
-                      ))}
-                    </select>
+                    />
                     <button
                       type="button"
                       className="plan-checklist__delete"

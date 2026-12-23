@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { setOutputMenuOpen, type CallAudioState } from "./call-audio.ts";
 
@@ -11,6 +11,7 @@ function OutputMenu({
 }) {
   const trigger = useRef<HTMLButtonElement>(null);
   const popup = useRef<HTMLDialogElement>(null);
+  const [open, setOpen] = useState(false);
   const selected = state.routes.find((route) => route.id === state.selection);
   useEffect(() => {
     const menu = popup.current!;
@@ -61,12 +62,12 @@ function OutputMenu({
         onClick={() => {
           const menu = popup.current!;
           menu.showModal();
-          trigger.current?.setAttribute("aria-expanded", "true");
+          setOpen(true);
           void setOutputMenuOpen(state.id, true);
           menu.querySelector<HTMLButtonElement>('button[aria-checked="true"]')?.focus();
         }}
         aria-haspopup="menu"
-        aria-expanded="false"
+        aria-expanded={open}
         aria-label={selected ? `Audio output, ${selected.label}` : "Audio output"}
         disabled={!state.routes.length}
       >
@@ -78,7 +79,7 @@ function OutputMenu({
         id="call-output-menu"
         ref={popup}
         onClose={() => {
-          trigger.current?.setAttribute("aria-expanded", "false");
+          setOpen(false);
           void setOutputMenuOpen(state.id, false);
         }}
         onClick={(event) => {
@@ -109,7 +110,7 @@ function OutputMenu({
           items[next]?.focus();
         }}
       >
-        <div role="menu" aria-label="Audio output">
+        <div role={open ? "menu" : undefined} aria-label={open ? "Audio output" : undefined}>
           {state.routes.map((route) => (
             <button
               key={route.id}

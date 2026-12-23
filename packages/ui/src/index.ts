@@ -72,6 +72,7 @@ export {
   type OnePasswordPanelApi,
   type OnePasswordPanelProps,
 } from "./onepassword-panel.tsx";
+export { analysisRequestElements } from "./analysis-call-controls.ts";
 export {
   AnalysisCompanion,
   mountAnalysisCompanion,
@@ -110,8 +111,14 @@ export {
   type PlanChecklistPanelApi,
   type PlanChecklistPanelProps,
 } from "./plan-checklist-panel.tsx";
-export { callCostReceipt } from "./call-cost.ts";
-export { UsagePanel, type UsagePanelApi, type UsagePanelProps } from "./usage-panel.tsx";
+export { callCostReceipt, dismissCallReceipt } from "./call-cost.ts";
+export {
+  UsagePanel,
+  publishUsageCall,
+  useUsageCall,
+  type UsagePanelApi,
+  type UsagePanelProps,
+} from "./usage-panel.tsx";
 export {
   describePhoneCallStatus,
   describePhoneLineAudioTransport,

@@ -732,7 +732,7 @@ function parsePhoneInboxItemRequest(body: unknown) {
 
 // Match the renderer canvas while its stylesheet loads.
 function canvasColor() {
-  return nativeTheme.shouldUseDarkColors ? "#171018" : "#f2e1f4";
+  return nativeTheme.shouldUseDarkColors ? "#12111a" : "#fbf6f0";
 }
 
 function windowControls() {

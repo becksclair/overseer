@@ -29,6 +29,7 @@ import {
   StandingInstructionsPanel,
   type StandingInstructionsApi,
   UsagePanel,
+  useUsageCall,
   type OnePasswordPanelApi,
   type PluginsPanelApi,
   type UsagePanelApi,
@@ -37,6 +38,7 @@ import {
   androidEnrollmentQrResponseSchema,
   connectorEventSubscriptionSummarySchema,
   connectorEventsSnapshotSchema,
+  callUsageRollupSchema,
   monthlyUsageRollupSchema,
   onePasswordSettingsSnapshotSchema,
   onePasswordTestResponseSchema,
@@ -48,6 +50,7 @@ import {
 import { installPanelScrollbar } from "./panel-scrollbar.ts";
 import QRCode from "qrcode";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { createRoot } from "react-dom/client";
 import {
   activeDevices,
@@ -169,7 +172,9 @@ function DeviceManagementPanel() {
     try {
       const result = await window.overseer.devices.issueEnrollment();
       if (!result.available) throw new Error(result.reason);
-      const issued = androidEnrollmentQrResponseSchema.parse(result.body).qr;
+      const code = androidEnrollmentQrResponseSchema.safeParse(result.body);
+      if (!code.success) throw new Error("The enrollment code was invalid. Generate a new code.");
+      const issued = code.data.qr;
       const dataUrl = await QRCode.toDataURL(JSON.stringify(issued), {
         errorCorrectionLevel: "M",
         width: 320,
@@ -277,22 +282,26 @@ function DeviceManagementPanel() {
         </button>
       </div>
 
-      <section className="enrollment-card" aria-live="polite">
+      <section className="enrollment-card">
         <div className="enrollment-card__copy">
           <h3>Enroll an Android device</h3>
           <p>Open Overseer on Android and scan this one-time code.</p>
         </div>
-        {loadingQr ? <div className="qr-placeholder">Generating code…</div> : null}
+        {loadingQr ? (
+          <div className="qr-placeholder" role="status">
+            Generating code…
+          </div>
+        ) : null}
         {qrDataUrl && qr ? (
           <div className="qr-frame" data-expired={expired}>
             <img src={qrDataUrl} alt={`Enrollment QR for ${qr.displayName}`} />
-            {expired ? <span>Expired</span> : null}
+            {expired ? <span aria-hidden="true">Expired</span> : null}
           </div>
         ) : null}
         {qr ? (
           <div className="qr-meta">
             <strong>{qr.displayName}</strong>
-            <span>
+            <span role={expired ? "status" : "timer"}>
               {expired
                 ? "Code expired"
                 : `Expires in ${Math.floor(secondsLeft / 60)}:${String(secondsLeft % 60).padStart(2, "0")}`}
@@ -300,7 +309,9 @@ function DeviceManagementPanel() {
           </div>
         ) : null}
         {enrolledLabel ? (
-          <p className="device-success">{enrolledLabel} enrolled successfully.</p>
+          <p className="device-success" role="status">
+            {enrolledLabel} enrolled successfully.
+          </p>
         ) : null}
         {error ? (
           <p className="devices-error" role="alert">
@@ -690,6 +701,14 @@ function DesktopOnePasswordPanel() {
 }
 
 const desktopUsageApi: UsagePanelApi = {
+  async getCall(sessionId, callId) {
+    const result = await window.overseer.usage.call(sessionId, callId);
+    if (!result.available) {
+      if (result.status === 404) return undefined;
+      throw new Error(result.reason);
+    }
+    return callUsageRollupSchema.parse(result.body);
+  },
   getMonthly: (month) =>
     unwrapPluginResult(window.overseer.usage.monthly(month), (body) =>
       monthlyUsageRollupSchema.parse(body),
@@ -703,8 +722,10 @@ const desktopUsageApi: UsagePanelApi = {
 
 function DesktopUsagePanel() {
   const active = usePanelActive("usage");
+  const usage = useUsageCall();
   return (
     <UsagePanel
+      {...usage}
       active={active}
       onBack={() => setPanel("settings")}
       api={desktopUsageApi}
@@ -723,17 +744,22 @@ function DesktopShell() {
   const standing = usePanelActive("standing");
   return (
     <>
-      <DeviceManagementPanel />
-      <ConnectionPanel />
-      <DesktopPluginsPanel />
-      <DesktopOnePasswordPanel />
-      <DesktopUsagePanel />
-      {standing && (
-        <StandingInstructionsPanel
-          api={standingApi}
-          className="devices-panel"
-          onBack={() => setPanel("settings")}
-        />
+      {createPortal(
+        <>
+          <DeviceManagementPanel />
+          <ConnectionPanel />
+          <DesktopPluginsPanel />
+          <DesktopOnePasswordPanel />
+          <DesktopUsagePanel />
+          {standing && (
+            <StandingInstructionsPanel
+              api={standingApi}
+              className="devices-panel"
+              onBack={() => setPanel("settings")}
+            />
+          )}
+        </>,
+        document.body,
       )}
       <nav className="app-chrome" aria-label="Application navigation">
         <DropdownMenu>

@@ -203,6 +203,11 @@ export async function proveCamera({ app, page, selectQaSession, useTheme }) {
   // Available: the button appears, off, with a name that says so.
   await daemon({ available: true });
   await startCall();
+  assert.equal(
+    await page.locator(".call-cost-toast").count(),
+    0,
+    "Previous call receipt over new controls",
+  );
   await button.waitFor({ state: "visible", timeout: 10000 });
   assert.equal(await button.getAttribute("aria-pressed"), "false");
   assert.equal(await button.getAttribute("aria-label"), "Camera: Off");

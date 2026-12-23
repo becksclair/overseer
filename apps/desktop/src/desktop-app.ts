@@ -1,4 +1,6 @@
-import { bindBrainDefaults, mountBrainModel } from "@overseer/ui/operator-picker";
+import { mountBrainModel } from "@overseer/ui/operator-picker";
+import { createVoiceDefaults, settingsScope, settingsScopeFeed } from "@overseer/ui/voice-defaults";
+import { bindVoiceDefaults } from "@overseer/ui/voice-defaults-form";
 import { sessionModelSchema, withoutApparition, apparitionFallback } from "@overseer/protocol";
 import {
   showQuarantinedHistory,
@@ -17,13 +19,11 @@ import "./desktop-app.css";
 import "./ambient-app.css";
 import "./analysis-mode-ui.css";
 import "@overseer/ui/glass.css";
+import "@overseer/ui/settings-workspace.css";
+import { mountSettingsWorkspace } from "@overseer/ui/settings-workspace";
 import "@overseer/ui/voice-orb.css";
-import type {
-  EventEnvelope,
-  SessionCatalogStatus,
-  SessionCatalogItem,
-  VoiceSettings,
-} from "@overseer/protocol";
+import "./call-shell.css";
+import type { EventEnvelope, SessionCatalogStatus, SessionCatalogItem } from "@overseer/protocol";
 import {
   actionApprovalControlMessageSchema,
   analysisCompanionControlMessageSchema,
@@ -70,6 +70,7 @@ import type {
   ReminderPauseControlMessage,
   ReminderCreateControlMessage,
   ReminderMoveControlMessage,
+  SettingsCapabilities,
   ClientDeliveryControlClientMessage,
   OwningClientSession,
 } from "@overseer/protocol";
@@ -82,8 +83,11 @@ import {
   Plus,
   X,
   callCostReceipt,
+  dismissCallReceipt,
+  publishUsageCall,
   createBtwControlClient,
   mountActionApprovalCard,
+  analysisRequestElements,
   mountAnalysisCompanion,
   mountBtwDrawer,
   mountDraftCard,
@@ -115,6 +119,7 @@ import {
 } from "./desktop-phone-call-live.ts";
 import { createDesktopPhoneInboxApi } from "./desktop-phone-inbox.ts";
 import { createDesktopCommand, type ControlIdentity } from "./desktop-state.ts";
+import { createCallMeter, createCallMute, createLayoutCarrier } from "./call-shell.ts";
 import { desktopLookup, desktopWindowLookup, lookupCommand } from "./personal-lookup.ts";
 import {
   VoiceOrb,
@@ -227,6 +232,9 @@ function element<T extends Element>(selector: string): T {
 const startButton = element<HTMLButtonElement>("#start-session");
 const startButtonLabel = element<HTMLElement>("#start-session .voice-toggle__label");
 const orbHost = element<HTMLElement>("#orb-host");
+const voiceStage = element<HTMLElement>(".voice-stage");
+const activeName = element<HTMLElement>("#halo-name");
+const callState = element<HTMLElement>("#halo-state");
 const interruptButton = element<HTMLButtonElement>("#interrupt-speech");
 const cancelButton = element<HTMLButtonElement>("#cancel-task");
 const statusLabel = element<HTMLElement>("#connection-status");
@@ -348,6 +356,19 @@ const draftCard = mountDraftCard(draftCardRoot, {
 const orb = new VoiceOrb({ size: 248, label: "Overseer voice activity" }).mount(orbHost);
 const analysisCompanion = mountAnalysisCompanion(analysisCompanionRoot, {
   surface: "desktop",
+  autoExpand: true,
+  onExit: (options) => analysisMode.exit(options),
+  callControls: {
+    microphone: element<HTMLButtonElement>("#mute-microphone"),
+    camera: element<HTMLButtonElement>("#camera-toggle"),
+    screen: element<HTMLButtonElement>("#screen-share-toggle"),
+    end: startButton,
+    elapsed: element("#call-time"),
+    cost: element("#call-cost"),
+    requests: analysisRequestElements(document),
+    running: () => running && !!identity,
+    onAttention: () => setChatDrawer(true),
+  },
   onAction: async (request) => {
     if (
       !running ||
@@ -372,6 +393,7 @@ const analysisCompanion = mountAnalysisCompanion(analysisCompanionRoot, {
     }
   },
   onExpandedChange: (expanded) => {
+    document.querySelector<HTMLElement>("main")!.inert = expanded;
     analysisMode.setCompanionExpanded(expanded);
   },
 });
@@ -415,11 +437,11 @@ const analysisMode = createAnalysisModeController(
       void bubbleClient.setAnalysisMode(true).catch(reportBubblePresentationError);
     },
     async onExit({ forget }) {
-      analysisCompanion.clear();
       if (!identity) throw new Error("No active voice session.");
+      const { sessionId, connectionEpoch } = identity;
       const result = await window.overseer.setAnalysisMode({
-        sessionId: identity.sessionId,
-        connectionEpoch: identity.connectionEpoch,
+        sessionId,
+        connectionEpoch,
         active: false,
         forget,
       });
@@ -430,6 +452,13 @@ const analysisMode = createAnalysisModeController(
         showError(error);
         throw error;
       }
+      if (
+        !running ||
+        identity?.sessionId !== sessionId ||
+        identity.connectionEpoch !== connectionEpoch
+      )
+        throw new Error("Voice session changed before Analysis Mode exited.");
+      analysisCompanion.clear();
       syncDesktopOrb(false);
       void bubbleClient.setAnalysisMode(false).catch(reportBubblePresentationError);
     },
@@ -446,14 +475,6 @@ orbHost.addEventListener("click", (event) => {
 });
 const defaultsForm = element<HTMLFormElement>("#defaults-settings-form");
 const settingsStatus = element<HTMLElement>("#settings-status");
-const personaSelect = element<HTMLSelectElement>("#settings-persona");
-const voiceField = element<HTMLElement>("#settings-voice-field");
-const voiceSelect = element<HTMLSelectElement>("#settings-voice");
-const modelSelect = element<HTMLSelectElement>("#settings-model");
-const speechEagernessSelect = element<HTMLSelectElement>("#settings-speech-eagerness");
-const brainModelSelect = element<HTMLSelectElement>("#settings-brain-model");
-const effortSelect = element<HTMLSelectElement>("#settings-effort");
-let chosenOperatorSettings: (() => VoiceSettings["operator"]) | undefined;
 const cameraSettingsFieldset = element<HTMLFieldSetElement>("#camera-settings-form");
 const cameraEnabledInput = element<HTMLInputElement>("#settings-camera-enabled");
 const cameraFollowInput = element<HTMLInputElement>("#settings-camera-follow");
@@ -475,6 +496,7 @@ const phoneMartaSurnameInput = element<HTMLInputElement>("#settings-phone-marta-
 const phoneKateSurnameInput = element<HTMLInputElement>("#settings-phone-kate-surname");
 const phoneOwnerNumbersList = element<HTMLUListElement>("#settings-phone-owner-numbers");
 const phoneOwnerNumberInput = element<HTMLInputElement>("#settings-phone-owner-number-input");
+const phoneNumberProblem = element<HTMLElement>("#settings-phone-number-problem");
 const phoneOwnerNumberAddButton = element<HTMLButtonElement>("#settings-phone-owner-number-add");
 const phonePassphraseInput = element<HTMLInputElement>("#settings-phone-passphrase");
 const phonePassphraseClearButton = element<HTMLButtonElement>("#settings-phone-passphrase-clear");
@@ -494,6 +516,7 @@ const phoneAllowBluetoothListenInInput = element<HTMLInputElement>(
 );
 const phoneLineNote = element<HTMLElement>("#settings-phone-line-note");
 const phoneLineSaveButton = element<HTMLButtonElement>("#save-phone-line-settings");
+const phoneLineDiscard = element<HTMLButtonElement>("#discard-phone-line-settings");
 const learningStatus = element<HTMLUListElement>("#learning-status");
 enhanceNativeSelects(document);
 const sessionList = element<HTMLElement>("#session-list");
@@ -711,9 +734,7 @@ let liveContext: LiveContextMeter | undefined;
 let pendingVoiceEndTimer: number | undefined;
 let voiceNativeState = emptyVoiceNativeState();
 let voiceNativeSpeechEpoch = 0;
-let defaultsRevision = 0;
-let defaultsSettings: VoiceSettings | undefined;
-let speechEagernessDefault: VoiceSettings["realtime"]["speech_eagerness"] = "medium";
+let settingsCapabilities: SettingsCapabilities | undefined;
 let settingsPersonas: PhoneLinePersonaOption[] = [];
 let phoneLineOwnerNumbers: string[] = [];
 let phoneLinePaCalendarId: string | null = null;
@@ -939,30 +960,13 @@ function setSettingsStatus(text: string) {
   settingsStatus.textContent = text;
   settingsStatus.hidden = text.length === 0;
 }
-function syncVoiceOptions(personaId: string, preferredVoice?: string) {
-  const persona = settingsPersonas.find((item) => item.id === personaId);
-  const voices = persona?.voices;
-  voiceSelect.replaceChildren();
-  if (voices && voices.length > 1) {
-    for (const voice of voices) option(voiceSelect, voice.id, voice.label);
-    voiceSelect.value =
-      preferredVoice && voices.some((voice) => voice.id === preferredVoice)
-        ? preferredVoice
-        : voices[0]!.id;
-    voiceField.hidden = false;
-    voiceField.style.display = "";
-    refreshEnhancedSelect(voiceSelect);
-  } else {
-    voiceField.hidden = true;
-    voiceField.style.display = "none";
-  }
-}
 function assistantNameForPersona(personaId?: string, displayName?: string): string {
   if (personaId === "base") return "Overseer";
   return displayName?.trim() || "Kate";
 }
 function defaultPersonaName() {
-  const persona = settingsPersonas.find((item) => item.id === defaultsSettings?.persona_id);
+  const personaId = voiceDefaults.view()?.saved.settings.persona_id;
+  const persona = settingsPersonas.find((item) => item.id === personaId);
   return assistantNameForPersona(persona?.id, persona?.displayName);
 }
 function setActiveAssistantName(displayName?: string, personaId?: string) {
@@ -971,6 +975,19 @@ function setActiveAssistantName(displayName?: string, personaId?: string) {
   taskInput.placeholder = `Message ${name}…`;
   taskInput.setAttribute("aria-label", `Message ${name}`);
   questionEyebrow.textContent = `${name} has a question`;
+  activeName.textContent = name;
+  for (const target of [document.documentElement, voiceStage]) {
+    if (personaId) target.dataset.persona = personaId;
+    else delete target.dataset.persona;
+  }
+  publishSettingsScope();
+}
+function publishSettingsScope() {
+  const selected = selectedCatalogItem();
+  const open = identity
+    ? { ...identity, voice: identity.livePersona.voice }
+    : selected && { ...selected, voice: undefined };
+  settingsScopeFeed.set(settingsScope(voiceDefaults.view(), settingsCapabilities, open));
 }
 function syncPhoneLineVoiceSelect(
   personaId: string,
@@ -1031,7 +1048,9 @@ function renderPhoneLineOwnerNumbers(disabled = false) {
     remove.setAttribute("aria-label", `Remove ${number}`);
     remove.addEventListener("click", () => {
       phoneLineOwnerNumbers = phoneLineOwnerNumbers.filter((phoneNumber) => phoneNumber !== number);
+      markPhoneLineDraft();
       renderPhoneLineOwnerNumbers(false);
+      phoneOwnerNumberInput.focus();
     });
     item.append(code, remove);
     phoneOwnerNumbersList.append(item);
@@ -1113,7 +1132,7 @@ function updatePhoneLineSummary(
   error?: string,
 ) {
   if (error) {
-    phoneLineSummary.textContent = "Unavailable — open to retry";
+    phoneLineSummary.textContent = "Phone line unavailable";
     return;
   }
   if (!setting) {
@@ -1174,6 +1193,7 @@ function setPhoneLineBusy(busy: boolean) {
     phoneDefaultOutboundRoleSelect,
     phoneAllowBluetoothListenInInput,
     phoneLineSaveButton,
+    phoneLineDiscard,
   ]) {
     control.disabled = busy;
   }
@@ -1196,6 +1216,8 @@ const phoneLineSettings = phoneLineSettingsForm({
   put: (body) => window.overseer.settings.updatePhoneLine(body),
   render: (view) => {
     const { setting, busy } = view;
+    phoneLineDiscard.hidden = true;
+    showPhoneNumberProblem();
     phoneLineOwnerNumbers = [...setting.ownerPhoneNumbers];
     phoneLinePaCalendarId = setting.paCalendarId;
     populatePhoneLinePersonaSelect(phoneInboundPersonaSelect, setting.inboundPersonaId);
@@ -1262,24 +1284,56 @@ const cameraSettings = cameraSettingsForm({
     camera.setAvailable(setting.camera_capable && setting.camera_enabled);
   },
 });
+const voiceDefaults = createVoiceDefaults({
+  async read() {
+    const result = await window.overseer.settings.defaults();
+    if (!result.available) throw new Error(result.reason);
+    return defaultSettingsRecordSchema.parse(result.body);
+  },
+  async write(request) {
+    const result = await window.overseer.settings.updateDefaults(request);
+    if (result.available)
+      return { kind: "saved", record: defaultSettingsRecordSchema.parse(result.body) };
+    if (result.code === "revision_conflict") {
+      const { current } = (result.body ?? {}) as { current?: unknown };
+      return { kind: "conflict", current: defaultSettingsRecordSchema.safeParse(current).data };
+    }
+    const refused = result.status !== undefined && result.status < 500;
+    return { kind: refused ? "refused" : "unknown", reason: result.reason };
+  },
+  capabilities: () => settingsCapabilities!,
+  onSaved() {
+    // The daemon drops its warm connections on every settings change.
+    desktopPrewarmer.invalidate();
+    if (!identity && sessionSelection.mode === "new")
+      setActiveAssistantName(defaultPersonaName(), voiceDefaults.view()?.saved.settings.persona_id);
+  },
+});
+const voiceDefaultsForm = bindVoiceDefaults({
+  defaults: voiceDefaults,
+  elements: {
+    persona: element("#settings-persona"),
+    voiceField: element("#settings-voice-field"),
+    voice: element("#settings-voice"),
+    model: element("#settings-model"),
+    pacing: element("#settings-speech-eagerness"),
+    brainModelField: element("#settings-brain-model-field"),
+    brainModel: element("#settings-brain-model"),
+    effort: element("#settings-effort"),
+    note: element("#defaults-settings-form .settings-note"),
+  },
+  personas: privatePersonasForPicker,
+  status: setSettingsStatus,
+  refreshSelect: refreshEnhancedSelect,
+});
+voiceDefaults.subscribe(publishSettingsScope);
 async function loadSettings() {
-  const [capabilitiesResult, defaultsResult] = await Promise.all([
-    window.overseer.settings.capabilities(undefined, false, true),
-    window.overseer.settings.defaults(),
-  ]);
-  if (!capabilitiesResult.available) throw new Error(capabilitiesResult.reason);
-  if (!defaultsResult.available) throw new Error(defaultsResult.reason);
-  const capabilities = settingsCapabilitiesSchema.parse(capabilitiesResult.body);
-  const defaults = defaultSettingsRecordSchema.parse(defaultsResult.body);
-  defaultsRevision = defaults.revision;
-  defaultsSettings = defaults.settings;
+  const result = await window.overseer.settings.capabilities(undefined, false, true);
+  if (!result.available) throw new Error(result.reason);
+  const capabilities = settingsCapabilitiesSchema.parse(result.body);
+  settingsCapabilities = capabilities;
   settingsPersonas = capabilities.personas;
-  personaSelect.replaceChildren();
-  for (const persona of privatePersonasForPicker(
-    capabilities.personas,
-    defaults.settings.persona_id,
-  ))
-    option(personaSelect, persona.id, `${persona.displayName} · r${persona.revision}`);
+  await voiceDefaults.refresh();
   const loadedPhoneLine = phoneLineSettings.current();
   if (loadedPhoneLine) {
     const inboundSelection = resolvePhoneLinePickerSelection(
@@ -1311,41 +1365,11 @@ async function loadSettings() {
       outboundSelection.voice,
     );
   }
-  modelSelect.replaceChildren();
-  for (const model of capabilities.realtime.models.filter((modelEntry) => modelEntry.selectable))
-    option(modelSelect, model.id, `${model.label} (${model.id})`);
-  speechEagernessSelect.replaceChildren();
-  const speechEagerness = capabilities.realtime.speech_eagerness;
-  speechEagernessDefault = speechEagerness.default;
-  for (const pacing of speechEagerness.options)
-    option(
-      speechEagernessSelect,
-      pacing.id,
-      `${pacing.label}${pacing.id === speechEagerness.default ? " (default)" : ""}`,
-    );
-  chosenOperatorSettings = bindBrainDefaults(
-    {
-      model: brainModelSelect,
-      modelField: element("#settings-brain-model-field"),
-      effort: effortSelect,
-      note: element("#defaults-settings-form .settings-note"),
-    },
-    () => (defaultsSettings ?? defaults.settings).operator,
-    capabilities,
-    () => [brainModelSelect, effortSelect].forEach(refreshEnhancedSelect),
-  );
-  modelSelect.value = defaults.settings.realtime.model;
-  speechEagernessSelect.value =
-    defaults.settings.realtime.speech_eagerness ?? speechEagerness.default;
-  personaSelect.value = defaults.settings.persona_id;
-  syncVoiceOptions(defaults.settings.persona_id, defaults.settings.realtime.voice);
-  for (const select of [personaSelect, modelSelect, speechEagernessSelect])
-    refreshEnhancedSelect(select);
-  if (!identity && sessionSelection.mode === "new") setActiveAssistantName(defaultPersonaName());
+  voiceDefaultsForm.show(capabilities);
+  if (!identity && sessionSelection.mode === "new")
+    setActiveAssistantName(defaultPersonaName(), voiceDefaults.view()?.saved.settings.persona_id);
   defaultsForm.hidden = false;
-  setSettingsStatus("");
 }
-personaSelect.addEventListener("change", () => syncVoiceOptions(personaSelect.value));
 phoneInboundPersonaSelect.addEventListener("change", () =>
   syncPhoneLineVoiceSelect(
     phoneInboundPersonaSelect.value,
@@ -1365,16 +1389,42 @@ phoneOutboundCompanionDeviceSelect.addEventListener("change", syncPhoneLineDevic
 phoneLineRetryButton.addEventListener("click", () => {
   void refreshPhoneLineSettings();
 });
+function markPhoneLineDraft() {
+  if (!phoneLineSettings.edit()) return;
+  phoneLineDiscard.hidden = false;
+  setPhoneLineNote("Unapplied changes");
+}
+function showPhoneNumberProblem(message = "") {
+  phoneNumberProblem.textContent = message;
+  phoneNumberProblem.hidden = !message;
+  if (message) phoneOwnerNumberInput.setAttribute("aria-invalid", "true");
+  else phoneOwnerNumberInput.removeAttribute("aria-invalid");
+}
+phoneOwnerNumberInput.addEventListener("input", () => showPhoneNumberProblem());
+for (const event of ["input", "change"]) {
+  phoneLineForm.addEventListener(event, ({ target }) => {
+    if (target !== phoneOwnerNumberInput) markPhoneLineDraft();
+  });
+}
+phoneLineDiscard.addEventListener("click", () => {
+  phoneOwnerNumberInput.value = "";
+  phoneLineSettings.discard();
+  phoneLineSaveButton.focus();
+  void refreshPhoneLineSettings();
+});
 phoneOwnerNumberAddButton.addEventListener("click", () => {
   const checked = validateNewOwnerPhoneNumber(phoneOwnerNumberInput.value, phoneLineOwnerNumbers);
   if (!checked.ok) {
-    setPhoneLineNote(checked.reason, true);
+    showPhoneNumberProblem(checked.reason);
+    phoneOwnerNumberInput.focus();
     return;
   }
   phoneLineOwnerNumbers = checked.next;
   phoneOwnerNumberInput.value = "";
+  showPhoneNumberProblem();
   renderPhoneLineOwnerNumbers(false);
-  setPhoneLineNote("", false);
+  markPhoneLineDraft();
+  phoneOwnerNumberInput.focus();
 });
 phoneOwnerNumberInput.addEventListener("keydown", (event) => {
   if (event.key !== "Enter") return;
@@ -1458,7 +1508,7 @@ function scheduleDesktopOrbStandbyPause() {
     activity !== "idle" ||
     document.hidden ||
     !desktopWindowFocused ||
-    chatDrawer.dataset.open === "true"
+    voiceStage.dataset.haloLayout === "compact"
   ) {
     return;
   }
@@ -1472,11 +1522,10 @@ function scheduleDesktopOrbStandbyPause() {
 }
 
 function syncDesktopOrb(analysisOverride?: boolean) {
-  const drawerOpen = chatDrawer.dataset.open === "true";
   const paused =
     document.hidden ||
     !desktopWindowFocused ||
-    drawerOpen ||
+    (voiceStage.dataset.haloLayout === "compact" && !running) ||
     (desktopOrbStandbyPaused && !running && activity === "idle");
   document.documentElement.dataset.ambientPaused = paused ? "true" : "false";
   orb.setState({
@@ -1529,7 +1578,7 @@ function setActivity(next: VoiceOrbActivity) {
 
 const chatProjection = createChatProjection();
 const presentCaption = createCaptionPresenter((label) => {
-  chatTimeline.setThinking(label);
+  chatTimeline.setThinking(label, { onStage: running });
   workStatus.setTask(activeTaskId, running ? label : undefined);
 });
 const assetUrl = (id: string) =>
@@ -1613,7 +1662,40 @@ mountIcon("#send-task-icon", ArrowUp, 16);
 mountIcon("#jump-latest-icon", ArrowDown);
 mountIcon("#cancel-task-icon", Square, 14);
 const chatMic = element<HTMLButtonElement>("#chat-mic");
+const callMute = createCallMute({
+  button: element<HTMLButtonElement>("#mute-microphone"),
+  microphone: () => microphone,
+  onChange: renderCallState,
+});
+const callMeter = createCallMeter({
+  root: element<HTMLElement>("#call-meter"),
+  time: element<HTMLElement>("#call-time"),
+  cost: element<HTMLElement>("#call-cost"),
+  costLabel: element<HTMLElement>("#call-cost-label"),
+});
+
+function showCallControls(live: boolean) {
+  startButtonLabel.textContent = live ? "End voice" : "Start voice";
+  startButton.title = live ? "End voice call" : "";
+  voiceStage.toggleAttribute("data-call", live);
+  callMute.setLive(live);
+  if (!live) {
+    callMeter.stop();
+    publishUsageCall();
+  }
+}
+
+function renderCallState() {
+  const states = [
+    callMute.muted && "Microphone muted",
+    cameraPanel.dataset.state === "on" && "Camera on",
+    screenSharePanel.dataset.state === "on" && "Sharing screen",
+  ].filter(Boolean);
+  callState.textContent = states.join(" · ");
+  callState.hidden = states.length === 0;
+}
 mountChatPreferences(element("#chat-preferences"));
+mountSettingsWorkspace(settingsPanel, () => running);
 async function readOperatorCapabilities(search?: string) {
   const result = await window.overseer.settings.capabilities(search, true);
   if (!result.available) throw new Error(result.reason);
@@ -1688,19 +1770,46 @@ function measureDrawerBounds() {
           chatDrawerToggle.offsetHeight,
           chatDrawerToggle.offsetHeight + taskForm.offsetHeight + 12,
         );
-  const openHeight =
-    window.innerWidth <= 620
-      ? Math.round(window.innerHeight * 0.78)
-      : Math.min(Math.round(window.innerHeight * 0.72), 620);
+  const openHeight = window.innerHeight - topbar.offsetHeight - callHeadHeight;
   return { closedHeight, openHeight: Math.max(closedHeight, openHeight) };
 }
 
+const splitLayout = window.matchMedia("(min-width: 880px)");
+const topbar = element<HTMLElement>(".topbar");
+const cameraDock = element<HTMLElement>(".camera-dock");
+const carryCallLayout = createLayoutCarrier(
+  [orbHost, activeName, element<HTMLElement>(".voice-caption"), element(".halo-controls")],
+  { reduceMotion: () => window.matchMedia("(prefers-reduced-motion: reduce)").matches },
+);
+let drawerRequested = false;
+let callHeadHeight = 108;
+
+function measureCallHead() {
+  document.documentElement.style.setProperty(
+    "--camera-dock-height",
+    `${cameraDock.offsetHeight}px`,
+  );
+  if (voiceStage.dataset.haloLayout !== "compact") return;
+  callHeadHeight = voiceStage.offsetHeight;
+  document.documentElement.style.setProperty("--call-head-height", `${callHeadHeight}px`);
+}
+
 function setChatDrawer(open: boolean, focus = false) {
-  chatDrawer.dataset.open = String(open);
-  chatDrawerToggle.setAttribute("aria-expanded", String(open));
-  conversationContainer.inert = !open;
-  conversationContainer.setAttribute("aria-hidden", String(!open));
-  if (open) {
+  drawerRequested = open;
+  const shown = open || splitLayout.matches;
+  const layout = splitLayout.matches ? "split" : shown ? "compact" : "full";
+  const applyLayout = () => {
+    voiceStage.dataset.haloLayout = layout;
+    chatDrawer.dataset.open = String(shown);
+    measureCallHead();
+  };
+  if (voiceStage.dataset.haloLayout === layout) applyLayout();
+  else carryCallLayout(applyLayout);
+
+  chatDrawerToggle.setAttribute("aria-expanded", String(shown));
+  conversationContainer.inert = !shown;
+  conversationContainer.setAttribute("aria-hidden", String(!shown));
+  if (shown) {
     void phoneInbox.refresh();
   } else {
     phoneInbox.close();
@@ -1709,6 +1818,12 @@ function setChatDrawer(open: boolean, focus = false) {
   if (open && focus) requestAnimationFrame(() => taskInput.focus());
 }
 
+splitLayout.addEventListener("change", () => {
+  setChatDrawer(drawerRequested || chatDrawer.contains(document.activeElement));
+});
+const callHeadObserver = new ResizeObserver(measureCallHead);
+callHeadObserver.observe(voiceStage);
+callHeadObserver.observe(cameraDock);
 setChatDrawer(false);
 new ResizeObserver(syncClosedDrawerHeight).observe(chatDrawer, { box: "border-box" });
 chatDrawer.addEventListener("transitionend", syncClosedDrawerHeight);
@@ -2105,6 +2220,7 @@ function renderLiveVideo(state: LiveVideoViewState = liveVideo.state()) {
   screenShareToggle.dataset.state = phase;
   screenSharePanel.hidden = phase === "off";
   screenSharePanel.dataset.state = phase;
+  renderCallState();
   screenSharePanel.setAttribute("aria-label", badge.panelAriaLabel);
   screenShareTitle.textContent = badge.panelTitle;
   screenShareSource.textContent = badge.sourceLabel ?? "";
@@ -2232,6 +2348,7 @@ cameraPreview.addEventListener("loadedmetadata", () => {
 
 new MutationObserver(() => {
   syncCameraTrackToLiveVideo();
+  renderCallState();
 }).observe(cameraPanel, { attributes: true, attributeFilter: ["data-state"] });
 
 screenShareToggle.addEventListener("click", () => {
@@ -2709,6 +2826,7 @@ function renderSessionCatalog(
   let focusedRow: HTMLButtonElement | undefined;
   const selected = selectedCatalogItem();
   updateBrainModel();
+  publishSettingsScope();
   topicPanel.hidden =
     !hasRecordedTopics || running || selected?.provider !== "openai" || !!selected.deletion;
   if (topicPanel.hidden) clearTopics();
@@ -3430,6 +3548,12 @@ window.overseer.control.onMessage((raw) => {
     } else if (message.type === "CallCostUpdated") {
       const parsed = callCostUpdatedControlMessageSchema.parse(message);
       document.dispatchEvent(new CustomEvent("overseer-usage-updated", { detail: parsed }));
+      if (
+        parsed.voiceSessionId === identity?.sessionId &&
+        openAiHangup &&
+        parsed.rollup.logicalCallId === openAiHangup.desktopAttemptId
+      )
+        callMeter.setCost(parsed.rollup);
     } else if (message.type === "phone_auth_unlocked" || message.type === "phone_auth_locked_out") {
       syntheticMicrophone?.record({
         type: `overseer.${message.type}`,
@@ -3698,6 +3822,10 @@ async function startControl(options: { reconnect?: boolean; replayAll?: boolean 
   if (!sessionId) throw new Error("No session is selected for control connection");
   const afterSequence =
     mode === "resume" && !options.replayAll ? readSessionCursor(localStorage, sessionId) : 0;
+  if (mode === "start") {
+    await voiceDefaults.settled();
+    if (sessionSelection.sessionId !== sessionId) throw new Error("Selected conversation changed");
+  }
   const result = await window.overseer.control.connect({
     mode,
     sessionId,
@@ -3969,6 +4097,7 @@ async function startGeminiMedia(
 ) {
   const captureGeneration = geminiAudioGate.rotate();
   microphone = await openMicrophone();
+  callMute.apply();
   audioContext = new AudioContext();
   await audioContext.resume();
   const workletUrl =
@@ -4042,12 +4171,13 @@ function watchDesktopSpeech(source: AudioNode, sink: AudioNode, sessionId: strin
 }
 
 function activeOutputGainDb(): number {
-  const personaId = identity?.persona.id ?? defaultsSettings?.persona_id;
+  const defaults = voiceDefaults.view()?.saved.settings;
+  const personaId = identity?.persona.id ?? defaults?.persona_id;
   if (!personaId) return 0;
   const persona = settingsPersonas.find((item) => item.id === personaId);
   return resolveVoiceOptionOutputGainDb(
     persona?.voices,
-    identity?.livePersona.voice ?? defaultsSettings?.realtime.voice,
+    identity?.livePersona.voice ?? defaults?.realtime.voice,
   );
 }
 
@@ -4391,6 +4521,7 @@ async function captureOpenAiMicrophone(
   ]);
   signal.throwIfAborted();
   microphone = stream;
+  callMute.apply();
   micAnalyser = context.createAnalyser();
   micAnalyser.fftSize = 512;
   const mutedMonitor = context.createGain();
@@ -4653,7 +4784,7 @@ async function stopSession() {
   await liveVideo.reset();
   desktopSpeech?.close();
   desktopSpeech = undefined;
-  startButtonLabel.textContent = "Start voice";
+  showCallControls(false);
   clearPendingVoiceEnd();
   liveSpeaking?.close();
   liveSpeaking = undefined;
@@ -4783,6 +4914,7 @@ function queueSessionStop(call = callGeneration, endedEvent?: Record<string, unk
 
 async function startSession() {
   if (running) return;
+  dismissCallReceipt();
   const tapAtMs = performance.now();
   const forkPointerId =
     topicPanel.hidden || topicPicker.hidden ? undefined : topicSelect.value || undefined;
@@ -4792,7 +4924,7 @@ async function startSession() {
   renderUpdateButton();
   updateComposerAvailability();
   renderSessionCatalog();
-  startButtonLabel.textContent = "End voice";
+  showCallControls(true);
   setVoiceStatus("Connecting…");
   desktopOrbPhase = "starting";
   activity = "thinking";
@@ -4818,6 +4950,7 @@ async function startSession() {
     if (resumeExisting && !connected) clearTimeline("Replaying session history…");
     const currentIdentity = connected ?? (await startControl({ replayAll: resumeExisting }));
     callLifetime.signal.throwIfAborted();
+    const callStartedAt = new Date().toISOString();
     if (!capture) {
       interruptButton.disabled = false;
       await startGeminiMedia(currentIdentity);
@@ -4826,7 +4959,15 @@ async function startSession() {
       callLifetime.signal.throwIfAborted();
       analysisMode.setCallRunning(true);
     }
+    callLifetime.signal.throwIfAborted();
+    callMeter.start();
     const attemptId = openAiHangup?.desktopAttemptId;
+    chatTimeline.recordCallStart({
+      id: attemptId ?? crypto.randomUUID(),
+      startedAt: callStartedAt,
+    });
+    if (attemptId)
+      publishUsageCall({ voiceSessionId: currentIdentity.sessionId, logicalCallId: attemptId });
     finishCostReceipt = callCostReceipt(
       currentIdentity.sessionId,
       attemptId,
@@ -4900,7 +5041,7 @@ newSessionButton.addEventListener("click", () => {
     identity = undefined;
     void window.overseer.control.disconnect();
   }
-  setActiveAssistantName(name);
+  setActiveAssistantName(name, voiceDefaults.view()?.saved.settings.persona_id);
   clearTimeline(`Message ${name} or start a voice call.`);
   renderSessionCatalog();
   startButton.focus();
@@ -5356,81 +5497,6 @@ questionForm.addEventListener("submit", (event) => {
   void answerQuestion().catch(showError);
 });
 
-defaultsForm.addEventListener("submit", (event) => {
-  event.preventDefault();
-  if (!defaultsSettings) return;
-  const previousPersonaId = defaultsSettings.persona_id;
-  const previousVoice = defaultsSettings.realtime.voice;
-  const previousSpeechEagerness = defaultsSettings.realtime.speech_eagerness;
-  const {
-    voice: _drop,
-    speech_eagerness: _dropSpeechEagerness,
-    ...restRealtime
-  } = defaultsSettings.realtime;
-  const selectedVoice = !voiceField.hidden && voiceSelect.value ? voiceSelect.value : undefined;
-  const selectedSpeechEagerness =
-    speechEagernessSelect.value && speechEagernessSelect.value !== speechEagernessDefault
-      ? (speechEagernessSelect.value as VoiceSettings["realtime"]["speech_eagerness"])
-      : undefined;
-  const settings: VoiceSettings = {
-    ...defaultsSettings,
-    persona_id: personaSelect.value,
-    realtime: {
-      ...restRealtime,
-      model: modelSelect.value as VoiceSettings["realtime"]["model"],
-      ...(selectedSpeechEagerness ? { speech_eagerness: selectedSpeechEagerness } : {}),
-      ...(selectedVoice ? { voice: selectedVoice } : {}),
-    },
-    operator: chosenOperatorSettings?.() ?? defaultsSettings.operator,
-  };
-  setSettingsStatus("Saving…");
-  void window.overseer.settings
-    .updateDefaults({ expectedRevision: defaultsRevision, settings })
-    .then((result) => {
-      if (!result.available) {
-        setSettingsStatus(
-          result.code === "revision_conflict" ? "Conflict: reload defaults" : result.reason,
-        );
-        return;
-      }
-      const body = defaultSettingsRecordSchema.parse(result.body);
-      defaultsRevision = body.revision;
-      defaultsSettings = body.settings;
-      desktopPrewarmer.invalidate();
-      const personaChanged = body.settings.persona_id !== previousPersonaId;
-      const voiceChanged = body.settings.realtime.voice !== previousVoice;
-      const speechEagernessChanged =
-        body.settings.realtime.speech_eagerness !== previousSpeechEagerness;
-      const activePersonaId = identity?.persona.id ?? selectedCatalogItem()?.persona.id;
-      const usesDifferentPersona =
-        activePersonaId !== undefined && activePersonaId !== body.settings.persona_id;
-      if (
-        (personaChanged || voiceChanged || speechEagernessChanged || usesDifferentPersona) &&
-        !running &&
-        activeTaskId === undefined
-      ) {
-        const name = defaultPersonaName();
-        setSessionSelection(createNewSessionSelection());
-        if (identity) {
-          identity = undefined;
-          void window.overseer.control.disconnect();
-        }
-        clearWorkStatus();
-        setActiveAssistantName(name);
-        clearTimeline(`Message ${name} or start a voice call.`);
-        renderSessionCatalog();
-        setSettingsStatus(`Saved — next call uses ${name}`);
-      } else {
-        setSettingsStatus("Saved");
-      }
-    })
-    .catch((error) => {
-      setSettingsStatus(
-        `Error: ${error instanceof Error ? error.message : "settings update failed"}`,
-      );
-      showError(error);
-    });
-});
 cameraEnabledInput.addEventListener("change", () => {
   desktopPrewarmer.invalidate();
   void cameraSettings.update({ cameraEnabled: cameraEnabledInput.checked }).catch((error) => {
@@ -5502,6 +5568,10 @@ const refreshLearningStatus = learningStatusRefresher({
 // Reread on each opening, so a choice saved elsewhere or a failed first load is not kept.
 document.addEventListener("overseer-panel-change", (event) => {
   const detail = (event as CustomEvent<string>).detail;
+  if (detail !== "phone-line" && phonePassphraseInput.value) {
+    phonePassphraseInput.value = "";
+    setPhoneLineNote("Re-enter the passphrase to change it.");
+  }
   if (detail === "phone-line") {
     if (settingsPersonas.length === 0) void refreshDefaultsSettings();
     void refreshPhoneLineSettings();

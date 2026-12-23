@@ -1,5 +1,6 @@
 import { voiceWorkStatusLabel, type VoiceWorkStatus, type EventEnvelope } from "@overseer/protocol";
 import { activeSubagent, type ChatTimelineRow } from "./chat/model";
+import { renderHaloWorkLabel, usesHaloWorkLabel } from "./halo-work-label.ts";
 
 /**
  * The task this event gives the operator to: work accepted to run now, or a held request once it
@@ -231,6 +232,10 @@ export function renderWorkLabel(element: HTMLElement, text: string, busy: boolea
   const wasBusy = element.classList.contains("work-wave");
   if ((shown?.textContent ?? "") === text && wasBusy === busy) return false;
   element.classList.toggle("work-wave", busy);
+  if (usesHaloWorkLabel(element)) {
+    renderHaloWorkLabel(element, shown, text, busy, wasBusy);
+    return true;
+  }
 
   if (shown && (busy || (wasBusy && !text))) {
     shown.setAttribute("aria-hidden", "true");
@@ -270,6 +275,8 @@ export function mountWorkStatus(
     const busy = !!label && (!current || pending);
     const text = busy ? label! : voiceWorkStatusLabel(current);
     if (!renderWorkLabel(element, text, busy)) return;
+    if (!busy && current) element.dataset.kind = current.kind;
+    else delete element.dataset.kind;
     element.hidden = !text;
     onChange?.(text, busy);
   }

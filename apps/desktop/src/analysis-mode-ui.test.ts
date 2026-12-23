@@ -458,7 +458,7 @@ describe("createAnalysisModeController", () => {
 });
 
 describe("analysis-mode-ui.css theme and accessibility checks", () => {
-  test("defines banner, pill, toggle, and root active cue in light and dark themes", async () => {
+  test("defines banner, pill, toggle, and root active cue for both appearances", async () => {
     const css = await Bun.file(new URL("./analysis-mode-ui.css", import.meta.url)).text();
     const theme = await Bun.file(
       new URL("../../../packages/ui/src/theme.css", import.meta.url),
@@ -477,10 +477,11 @@ describe("analysis-mode-ui.css theme and accessibility checks", () => {
     expect(css).not.toContain("var(--t3-live)");
     expect(css).not.toContain("var(--t3-primary)");
 
-    // Light and dark rules both reference theme tokens.
-    expect(css).toMatch(/:root\s*\{[^}]*var\(--t3-/s);
-    expect(css).toMatch(/@media \(prefers-color-scheme: dark\)\s*\{\s*:root\s*\{[^}]*var\(--t3-/s);
-    expect(theme.match(/--t3-audio-accent:/g)).toHaveLength(2);
+    expect(css).toMatch(/\.analysis-mode-toggle \{[^}]*var\(--t3-card\)/s);
+    expect(css).toMatch(/:root\s*\{[^}]*--analysis-mode-accent: #54e4e6/s);
+    expect(css).not.toContain("prefers-color-scheme");
+    expect(theme).toContain("--t3-audio-accent: var(--halo-blue);");
+    expect(theme).toContain("--halo-blue: light-dark(");
 
     // Every theme variable used exists in packages/ui/src/theme.css.
     const themeTokens = new Set(theme.match(/--t3-[a-z0-9-]+/g) ?? []);

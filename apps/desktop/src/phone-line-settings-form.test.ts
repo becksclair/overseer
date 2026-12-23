@@ -199,6 +199,56 @@ describe("buildPhoneLineUpdatePayload", () => {
 });
 
 describe("phoneLineSettingsForm", () => {
+  test("navigation and a late refresh preserve a draft and its revision until discard", async () => {
+    let revision = 1;
+    const renders: number[] = [];
+    const form = phoneLineSettingsForm({
+      get: async () => ({ available: true, body: baseSetting({ revision }) }),
+      put: async () => {
+        throw new Error("Unrequested phone line change");
+      },
+      render: ({ setting }) => renders.push(setting.revision),
+      note() {},
+      clearPassphraseInput() {},
+    });
+    await form.load();
+    revision = 2;
+    const late = form.load();
+    expect(form.edit()).toBeTrue();
+    expect(form.edit()).toBeFalse();
+    await late;
+    await form.load();
+    expect(renders).toEqual([1]);
+    expect(form.current()?.revision).toBe(1);
+    form.discard();
+    await form.load();
+    expect(renders).toEqual([1, 1, 2]);
+  });
+
+  test("explains a refused draft in a sentence and sends nothing", async () => {
+    const notes: Array<{ text: string; isError?: boolean }> = [];
+    let puts = 0;
+    const form = phoneLineSettingsForm({
+      get: async () => ({ available: true, body: baseSetting() }),
+      put: async () => {
+        puts++;
+        return { available: true, body: baseSetting() };
+      },
+      render: () => {},
+      note: (text, isError) => notes.push({ text, isError }),
+      clearPassphraseInput: () => {},
+    });
+    await form.load();
+    await form.save(baseDraft({ kateSurname: " " }));
+    expect(notes.at(-1)).toEqual({
+      text: "Enter Kate's surname, up to 64 characters.",
+      isError: true,
+    });
+    await form.save(baseDraft({ passphraseInput: "!!!!" }));
+    expect(notes.at(-1)?.text).toStartWith("Use at least 4 letters or numbers");
+    expect(puts).toBe(0);
+  });
+
   test("loads, saves, keeps, clears, and reloads on revision conflict", async () => {
     const views: PhoneLineSettingsView[] = [];
     const notes: Array<{ text: string; isError?: boolean }> = [];

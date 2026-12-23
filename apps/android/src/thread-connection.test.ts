@@ -41,6 +41,25 @@ function readyEvent(session: OwningClientSession, sequence: number): EventEnvelo
 }
 
 const noop = async () => {};
+test("reopening a ready conversation preserves its control connection", async () => {
+  const thread = new AndroidThreadConnection();
+  const session = owner("one", 1);
+  const opened = thread.connect({ ...session, mode: "resume", afterSequence: 0 }, noop);
+  thread.acceptSession(session);
+  thread.acceptEvent(readyEvent(session, 1), false);
+  await opened;
+
+  const resumed: string[] = [];
+  const connect = async (mode: "resume", target: { sessionId: string }) =>
+    resumed.push(`${mode} ${target.sessionId}`);
+  await thread.resumeIfNeeded(session, connect);
+  expect(resumed).toEqual([]);
+  await thread.resumeIfNeeded(owner("two", 1), connect);
+  thread.disconnect();
+  await thread.resumeIfNeeded(session, connect);
+  expect(resumed).toEqual(["resume two", "resume one"]);
+});
+
 test("a silent thread waits for replay and resumes without projecting the same item twice", async () => {
   const thread = new AndroidThreadConnection();
   const original = owner("one", 1);

@@ -323,7 +323,7 @@ describe("phone line Android and iOS wiring", () => {
     expect(source).toContain('const phoneLineResult = $("#phone-line-settings-result")');
     expect(source).toContain("renderAndroidPhoneLineSettings({");
     expect(source).toContain("personas: capabilities.personas");
-    expect(source).toContain("androidPrivatePersonasForPicker(");
+    expect(source).toContain("personas: androidPrivatePersonasForPicker");
   });
 
   test("SecureCredentialPlugin.java exposes GET and PUT phone line routes", async () => {

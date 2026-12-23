@@ -27,6 +27,12 @@ const newer = {
 };
 
 describe("desktop device management", () => {
+  test("invalid device data gives a recovery action without exposing the response", () => {
+    expect(() => activeDevices({ devices: [{ displayName: "Unvalidated device" }] })).toThrow(
+      "Overseer couldn't read the device list. Try refreshing.",
+    );
+  });
+
   test("shows only active devices and detects a newly enrolled identity", () => {
     expect(activeDevices({ devices: [active, revoked, newer] })).toEqual([newer, active]);
     expect(newlyEnrolledDevice([active], new Set())).toEqual(active);

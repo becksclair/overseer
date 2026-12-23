@@ -3,7 +3,6 @@ import {
   E164_PHONE_NUMBER_PATTERN,
   PHONE_LINE_MAX_OWNER_NUMBERS,
   phoneLinePassphraseInputSchema,
-  phoneLineSettingsSchema,
   phoneLineSettingsUpdateSchema,
   type PhoneLineAudioBackend,
   type PhoneLineDeviceRole,
@@ -11,6 +10,7 @@ import {
   type PhoneLineSettings,
   type PhoneLineSettingsUpdate,
 } from "@overseer/protocol";
+import { phoneLineDraftProblem, readPhoneLineSettings } from "@overseer/ui/phone-line-problem";
 import type { CompanionModeStatus, NativeAudioStatus } from "./phone-line-controller.ts";
 
 export const PHONE_LINE_AUDIO_BACKEND_OPTIONS: ReadonlyArray<{
@@ -256,9 +256,51 @@ export function isPhoneLineConflictError(error: unknown): boolean {
 
 function labelledControl(text: string, control: HTMLElement): HTMLLabelElement {
   const label = document.createElement("label");
+  label.className = "phone-line-field";
   label.textContent = text;
   label.append(control);
   return label;
+}
+
+function toggleRow(text: string, input: HTMLInputElement): HTMLLabelElement {
+  const label = document.createElement("label");
+  label.className = "phone-line-toggle";
+  const copy = document.createElement("span");
+  copy.textContent = text;
+  input.type = "checkbox";
+  input.setAttribute("role", "switch");
+  label.append(copy, input);
+  return label;
+}
+
+function settingsCard(id: string, title: string, ...content: HTMLElement[]): HTMLElement {
+  const card = document.createElement("section");
+  card.className = "phone-line-card";
+  card.setAttribute("aria-labelledby", id);
+  const heading = document.createElement("h3");
+  heading.id = id;
+  heading.textContent = title;
+  card.append(heading, ...content);
+  return card;
+}
+
+function statusBlock() {
+  const box = document.createElement("div");
+  box.className = "phone-audio-status";
+  box.setAttribute("role", "status");
+  const title = document.createElement("strong");
+  title.className = "phone-audio-status__title";
+  const detail = document.createElement("p");
+  detail.className = "phone-audio-status__detail";
+  box.append(title, detail);
+  return {
+    box,
+    show(state: { title: string; detail: string }, tone: AndroidNativeAudioPresentation["tone"]) {
+      box.dataset.tone = tone;
+      title.textContent = state.title;
+      detail.textContent = state.detail;
+    },
+  };
 }
 
 export async function renderAndroidPhoneLineSettings(options: {
@@ -266,6 +308,7 @@ export async function renderAndroidPhoneLineSettings(options: {
   resultOutput: HTMLElement;
   personas: readonly AndroidPhoneLinePersonaOption[];
   currentDeviceId?: string;
+  enhance?(form: HTMLFormElement): void;
   get(): Promise<unknown>;
   put(body: PhoneLineSettingsUpdate): Promise<unknown>;
   getNativeAudioStatus?: () => Promise<NativeAudioStatus | null>;
@@ -279,7 +322,7 @@ export async function renderAndroidPhoneLineSettings(options: {
   let nativeAudioStatus: NativeAudioStatus | null = null;
   let companionStatus: CompanionModeStatus | null = null;
   try {
-    current = phoneLineSettingsSchema.parse(await options.get());
+    current = readPhoneLineSettings(await options.get());
   } catch (error) {
     root.replaceChildren();
     resultOutput.textContent =
@@ -297,6 +340,7 @@ export async function renderAndroidPhoneLineSettings(options: {
 
   let ownerNumbers = [...current.ownerPhoneNumbers];
   let busy = false;
+  let refreshStatus: () => void;
 
   const setResult = (text: string, isError = false) => {
     resultOutput.textContent = text;
@@ -305,18 +349,10 @@ export async function renderAndroidPhoneLineSettings(options: {
 
   const render = () => {
     root.replaceChildren();
-    const section = document.createElement("section");
-    section.className = "phone-line-card";
-    section.setAttribute("aria-labelledby", "android-phone-line-title");
-
-    const heading = document.createElement("h3");
-    heading.id = "android-phone-line-title";
-    heading.textContent = "Phone Line";
-    section.append(heading);
-
     const form = document.createElement("form");
     form.id = "android-phone-line-form";
-    form.className = "settings-form";
+    form.className = "phone-line-form";
+    form.setAttribute("aria-label", "Phone line");
 
     const buildPersonaAndVoice = (
       personaLabel: string,
@@ -339,7 +375,9 @@ export async function renderAndroidPhoneLineSettings(options: {
       if (choices.length === 0) {
         personaSelect.add(new Option(selectedPersonaId, selectedPersonaId, true, true));
       }
+      personaSelect.dataset.selectKind = "persona";
       const voiceSelect = document.createElement("select");
+      voiceSelect.dataset.selectKind = "voice";
       const voiceField = labelledControl(voiceLabel, voiceSelect);
       const syncVoices = (preferred?: string | null) => {
         const persona = personas.find((item) => item.id === personaSelect.value);
@@ -416,16 +454,19 @@ export async function renderAndroidPhoneLineSettings(options: {
         const remove = document.createElement("button");
         remove.type = "button";
         remove.textContent = "Remove";
+        remove.setAttribute("aria-label", `Remove ${entry}`);
         remove.disabled = busy;
         remove.addEventListener("click", () => {
+          const index = ownerNumbers.indexOf(entry);
           ownerNumbers = ownerNumbers.filter((item) => item !== entry);
           renderNumbers();
+          const rest = numbersList.querySelectorAll("button");
+          (rest[Math.min(index, rest.length - 1)] ?? addButton).focus();
         });
         li.append(code, remove);
         numbersList.append(li);
       }
     };
-    renderNumbers();
 
     const addRow = document.createElement("div");
     addRow.className = "phone-number-add";
@@ -434,26 +475,53 @@ export async function renderAndroidPhoneLineSettings(options: {
     numberInput.inputMode = "tel";
     numberInput.placeholder = "+34669910242";
     numberInput.autocomplete = "off";
+    numberInput.setAttribute("aria-label", "Add owner phone number");
+    const numberProblem = document.createElement("p");
+    numberProblem.id = "android-phone-number-problem";
+    numberProblem.className = "phone-line-problem";
+    numberProblem.setAttribute("role", "alert");
+    numberProblem.hidden = true;
+    const showNumberProblem = (text: string) => {
+      numberProblem.textContent = text;
+      numberProblem.hidden = !text;
+      if (text) {
+        numberInput.setAttribute("aria-invalid", "true");
+        numberInput.setAttribute("aria-describedby", numberProblem.id);
+      } else {
+        numberInput.removeAttribute("aria-invalid");
+        numberInput.removeAttribute("aria-describedby");
+      }
+    };
+    numberInput.addEventListener("input", () => showNumberProblem(""));
     const addButton = document.createElement("button");
     addButton.type = "button";
     addButton.textContent = "Add";
     addButton.addEventListener("click", () => {
       const checked = validateAndroidOwnerPhoneNumber(numberInput.value, ownerNumbers);
       if (!checked.ok) {
-        setResult(checked.reason, true);
+        showNumberProblem(checked.reason);
+        numberInput.focus();
         return;
       }
       ownerNumbers = checked.next;
       numberInput.value = "";
+      showNumberProblem("");
       renderNumbers();
       setResult("");
     });
+    numberInput.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter") return;
+      event.preventDefault();
+      addButton.click();
+    });
+    renderNumbers();
     addRow.append(numberInput, addButton);
-    numbersGroup.append(numbersLabel, numbersList, addRow);
+    numbersGroup.append(numbersLabel, numbersList, addRow, numberProblem);
 
     const passphraseGroup = document.createElement("div");
     passphraseGroup.className = "phone-line-field-group";
     const passphraseLabel = document.createElement("label");
+    passphraseLabel.className = "phone-line-field-label";
     passphraseLabel.htmlFor = "android-phone-passphrase";
     passphraseLabel.textContent = "Owner spoken passphrase";
     const passphraseRow = document.createElement("div");
@@ -472,18 +540,12 @@ export async function renderAndroidPhoneLineSettings(options: {
     passphraseRow.append(passphraseInput, clearButton);
     passphraseGroup.append(passphraseLabel, passphraseRow);
 
-    const bypassLabel = document.createElement("label");
-    bypassLabel.className = "phone-line-toggle";
-    const bypassText = document.createElement("span");
-    bypassText.textContent = "Treat owner number as external caller (test mode)";
     const bypassInput = document.createElement("input");
-    bypassInput.type = "checkbox";
     bypassInput.checked = current.ownerNumberTestBypass;
-    bypassLabel.append(bypassText, bypassInput);
 
     const paCalendarName = document.createElement("input");
     paCalendarName.type = "text";
-    paCalendarName.maxLength = 128;
+    paCalendarName.maxLength = 120;
     paCalendarName.required = true;
     paCalendarName.value = current.paCalendarName;
 
@@ -495,41 +557,27 @@ export async function renderAndroidPhoneLineSettings(options: {
     ringDelay.required = true;
     ringDelay.value = String(current.answerRingDelay);
 
-    const deviceModeBox = document.createElement("div");
-    deviceModeBox.className = "phone-audio-status";
-    const deviceMode = describeAndroidPhoneLineDeviceMode({
-      companionStatus,
-      currentDeviceId: options.currentDeviceId,
-      settings: current,
-    });
-    deviceModeBox.dataset.role = deviceMode.role;
-    deviceModeBox.dataset.tone = deviceMode.role === "disabled" ? "fallback" : "ready";
-    const deviceModeHeading = document.createElement("span");
-    deviceModeHeading.className = "phone-line-field-label";
-    deviceModeHeading.textContent = "Device Mode";
-    const deviceModeTitle = document.createElement("strong");
-    deviceModeTitle.className = "phone-audio-status__title";
-    deviceModeTitle.textContent = deviceMode.title;
-    const deviceModeDetail = document.createElement("p");
-    deviceModeDetail.className = "phone-audio-status__detail";
-    deviceModeDetail.textContent = deviceMode.detail;
-    deviceModeBox.append(deviceModeHeading, deviceModeTitle, deviceModeDetail);
-
-    const companionToggleLabel = document.createElement("label");
-    companionToggleLabel.className = "phone-line-toggle";
-    const companionToggleText = document.createElement("span");
-    companionToggleText.textContent = "Outbound-Only Companion (Shizuku / Root)";
-    const companionToggleInput = document.createElement("input");
-    companionToggleInput.id = "android-phone-companion-mode";
-    companionToggleInput.type = "checkbox";
-    companionToggleInput.checked = deviceMode.companionEnabled;
-    companionToggleInput.disabled =
-      deviceMode.role === "full_line" || !options.configureCompanionMode;
-    companionToggleLabel.hidden = !options.configureCompanionMode;
-    companionToggleInput.addEventListener("change", () => {
+    const deviceStatus = statusBlock();
+    const companionInput = document.createElement("input");
+    companionInput.id = "android-phone-companion-mode";
+    const companionToggle = toggleRow("Outbound-Only Companion (Shizuku / Root)", companionInput);
+    companionToggle.hidden = !options.configureCompanionMode;
+    const showDeviceMode = () => {
+      const mode = describeAndroidPhoneLineDeviceMode({
+        companionStatus,
+        currentDeviceId: options.currentDeviceId,
+        settings: current,
+      });
+      deviceStatus.show(mode, mode.role === "disabled" ? "fallback" : "ready");
+      companionInput.checked = mode.companionEnabled;
+      companionInput.disabled =
+        busy || mode.role === "full_line" || !options.configureCompanionMode;
+    };
+    showDeviceMode();
+    companionInput.addEventListener("change", () => {
       if (!options.configureCompanionMode || busy) return;
-      const nextEnabled = companionToggleInput.checked;
-      companionToggleInput.disabled = true;
+      const nextEnabled = companionInput.checked;
+      companionInput.disabled = true;
       void options
         .configureCompanionMode(nextEnabled)
         .then((nextStatus) => {
@@ -539,40 +587,33 @@ export async function renderAndroidPhoneLineSettings(options: {
               ? "Outbound-Only Companion mode enabled (stock dialer untouched)."
               : "Outbound-Only Companion mode disabled.",
           );
-          render();
         })
         .catch((error) => {
-          companionToggleInput.checked = !nextEnabled;
-          companionToggleInput.disabled = false;
           setResult(
             error instanceof Error ? error.message : "Could not update companion mode.",
             true,
           );
-        });
+        })
+        .finally(() => refreshStatus());
     });
-    companionToggleLabel.append(companionToggleText, companionToggleInput);
-    deviceModeBox.append(companionToggleLabel);
 
-    const audioStatusBox = document.createElement("div");
-    audioStatusBox.className = "phone-audio-status";
-    const presentation = describeAndroidNativeAudioStatus(nativeAudioStatus);
-    audioStatusBox.dataset.tone = presentation.tone;
-    const audioStatusHeading = document.createElement("span");
-    audioStatusHeading.className = "phone-line-field-label";
-    audioStatusHeading.textContent = "Call Audio";
-    const audioStatusTitle = document.createElement("strong");
-    audioStatusTitle.className = "phone-audio-status__title";
-    audioStatusTitle.textContent = presentation.title;
-    const audioStatusDetail = document.createElement("p");
-    audioStatusDetail.className = "phone-audio-status__detail";
-    audioStatusDetail.textContent = presentation.detail;
-    audioStatusBox.append(audioStatusHeading, audioStatusTitle, audioStatusDetail);
-
+    const audioStatus = statusBlock();
     const grantShizukuButton = document.createElement("button");
     grantShizukuButton.type = "button";
     grantShizukuButton.className = "phone-audio-status__action";
     grantShizukuButton.textContent = "Grant Shizuku Permission";
-    grantShizukuButton.hidden = !presentation.showGrantShizuku || !options.requestShizukuPermission;
+    const showAudioStatus = () => {
+      const presentation = describeAndroidNativeAudioStatus(nativeAudioStatus);
+      audioStatus.show(presentation, presentation.tone);
+      grantShizukuButton.hidden =
+        !presentation.showGrantShizuku || !options.requestShizukuPermission;
+      grantShizukuButton.disabled = busy;
+    };
+    showAudioStatus();
+    refreshStatus = () => {
+      showDeviceMode();
+      showAudioStatus();
+    };
     grantShizukuButton.addEventListener("click", () => {
       if (!options.requestShizukuPermission || busy) return;
       grantShizukuButton.disabled = true;
@@ -580,13 +621,16 @@ export async function renderAndroidPhoneLineSettings(options: {
         .requestShizukuPermission()
         .then((nextStatus) => {
           nativeAudioStatus = nextStatus;
-          render();
+          setResult("");
         })
-        .catch(() => {
-          grantShizukuButton.disabled = false;
-        });
+        .catch((error) => {
+          setResult(
+            error instanceof Error ? error.message : "Could not request Shizuku permission.",
+            true,
+          );
+        })
+        .finally(() => refreshStatus());
     });
-    audioStatusBox.append(grantShizukuButton);
 
     const audioBackendSelect = document.createElement("select");
     audioBackendSelect.id = "android-phone-audio-backend";
@@ -601,23 +645,26 @@ export async function renderAndroidPhoneLineSettings(options: {
       );
     }
 
-    const bluetoothListenInLabel = document.createElement("label");
-    bluetoothListenInLabel.className = "phone-line-toggle";
-    const bluetoothListenInText = document.createElement("span");
-    bluetoothListenInText.textContent = "Allow Bluetooth listen-in";
     const bluetoothListenInInput = document.createElement("input");
     bluetoothListenInInput.id = "android-phone-allow-bluetooth-listen-in";
-    bluetoothListenInInput.type = "checkbox";
     bluetoothListenInInput.checked = current.allowBluetoothListenIn;
-    bluetoothListenInLabel.append(bluetoothListenInText, bluetoothListenInInput);
-    const bluetoothListenInHint = document.createElement("p");
-    bluetoothListenInHint.className = "phone-audio-status__detail";
+    const bluetoothListenIn = document.createElement("div");
+    bluetoothListenIn.className = "phone-line-toggle-group";
+    const bluetoothListenInHint = document.createElement("small");
+    bluetoothListenInHint.id = "android-phone-bluetooth-hint";
+    bluetoothListenInHint.className = "settings-note";
     bluetoothListenInHint.textContent =
       "Off (default) keeps assistant calls off Bluetooth so earbuds and watch stay free. Turn on to passively listen in while your mic stays muted.";
+    bluetoothListenInInput.setAttribute("aria-describedby", bluetoothListenInHint.id);
+    bluetoothListenIn.append(
+      toggleRow("Allow Bluetooth listen-in", bluetoothListenInInput),
+      bluetoothListenInHint,
+    );
 
     const saveButton = document.createElement("button");
     saveButton.type = "submit";
-    saveButton.textContent = "Save phone line";
+    saveButton.className = "button--primary";
+    saveButton.textContent = "Apply phone line";
 
     const readDraft = (): AndroidPhoneLineDraft => {
       const parsedDelay = Number.parseInt(ringDelay.value, 10);
@@ -665,13 +712,11 @@ export async function renderAndroidPhoneLineSettings(options: {
         ringDelay,
         audioBackendSelect,
         bluetoothListenInInput,
-        grantShizukuButton,
         saveButton,
       ]) {
         control.disabled = disabled;
       }
-      companionToggleInput.disabled =
-        disabled || deviceMode.role === "full_line" || !options.configureCompanionMode;
+      refreshStatus();
       for (const removeButton of numbersList.querySelectorAll("button")) {
         removeButton.disabled = disabled;
       }
@@ -683,18 +728,16 @@ export async function renderAndroidPhoneLineSettings(options: {
       try {
         payload = buildAndroidPhoneLineUpdate(current.revision, readDraft(), { clearPassphrase });
       } catch (error) {
-        setResult(
-          error instanceof Error ? error.message : "Check Phone Line settings and try again.",
-          true,
-        );
+        setResult(phoneLineDraftProblem(error), true);
         return;
       }
+      const hadFocus = form.contains(document.activeElement);
       busy = true;
       setControlsDisabled(true);
       setResult(clearPassphrase ? "Clearing passphrase…" : "Saving…");
       let shouldRerender = false;
       try {
-        current = phoneLineSettingsSchema.parse(await options.put(payload));
+        current = readPhoneLineSettings(await options.put(payload));
         if (options.configureAllowBluetoothListenIn) {
           void options
             .configureAllowBluetoothListenIn(current.allowBluetoothListenIn)
@@ -713,7 +756,7 @@ export async function renderAndroidPhoneLineSettings(options: {
         const message = error instanceof Error ? error.message : "Phone line update failed.";
         if (isPhoneLineConflictError(error)) {
           try {
-            current = phoneLineSettingsSchema.parse(await options.get());
+            current = readPhoneLineSettings(await options.get());
             ownerNumbers = [...current.ownerPhoneNumbers];
             shouldRerender = true;
           } catch {
@@ -730,6 +773,9 @@ export async function renderAndroidPhoneLineSettings(options: {
         } else {
           setControlsDisabled(false);
         }
+        // Disabling or replacing the pressed button drops keyboard focus to the page.
+        if (hadFocus && document.activeElement === document.body)
+          root.querySelector<HTMLElement>("button[type=submit]")?.focus({ preventScroll: true });
       }
     };
 
@@ -742,26 +788,42 @@ export async function renderAndroidPhoneLineSettings(options: {
     });
 
     form.append(
-      deviceModeBox,
-      audioStatusBox,
-      labelledControl("Call audio backend", audioBackendSelect),
-      bluetoothListenInLabel,
-      bluetoothListenInHint,
-      inbound.personaField,
-      inbound.voiceField,
-      outbound.personaField,
-      outbound.voiceField,
-      labelledControl("Marta surname", martaSurname),
-      labelledControl("Kate surname", kateSurname),
-      numbersGroup,
-      passphraseGroup,
-      bypassLabel,
-      labelledControl("PA Calendar name", paCalendarName),
-      labelledControl("Answer ring delay (rings)", ringDelay),
+      settingsCard("android-phone-device-title", "This phone", deviceStatus.box, companionToggle),
+      settingsCard(
+        "android-phone-audio-title",
+        "Call audio",
+        audioStatus.box,
+        grantShizukuButton,
+        labelledControl("Call audio backend", audioBackendSelect),
+        bluetoothListenIn,
+      ),
+      settingsCard(
+        "android-phone-personas-title",
+        "Personas & identity",
+        inbound.personaField,
+        inbound.voiceField,
+        outbound.personaField,
+        outbound.voiceField,
+        labelledControl("Marta surname", martaSurname),
+        labelledControl("Kate surname", kateSurname),
+      ),
+      settingsCard(
+        "android-phone-security-title",
+        "Owner verification & testing",
+        numbersGroup,
+        passphraseGroup,
+        toggleRow("Treat owner number as external caller (test mode)", bypassInput),
+      ),
+      settingsCard(
+        "android-phone-answering-title",
+        "Answering & calendar",
+        labelledControl("Answer ring delay (rings)", ringDelay),
+        labelledControl("PA Calendar name", paCalendarName),
+      ),
       saveButton,
     );
-    section.append(form);
-    root.append(section);
+    root.append(form);
+    options.enhance?.(form);
   };
 
   render();

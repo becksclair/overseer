@@ -42,17 +42,19 @@ const reactInternals = (React as unknown as Record<string, { H: unknown }>)[
 
 /**
  * Run a component's own state and handlers without a DOM. Only the rendering host is stubbed:
- * effects do not run. With `nested`, components inside it keep state too, one set per type.
+ * effects run only with `effects`, and never clean up. With `nested`, components inside it keep
+ * state too, one set per type.
  */
 export function mountComponent<P extends object>(
   component: (props: P) => React.ReactNode,
   initialProps: P,
-  { nested = false } = {},
+  { nested = false, effects = false } = {},
 ) {
   let props = initialProps;
   let tree: React.ReactNode = null;
   let cells: unknown[] = [];
   let cursor = 0;
+  let pending: (() => unknown)[] = [];
   const cellsByType = new Map<unknown, unknown[]>();
 
   const dispatcher = {
@@ -76,7 +78,14 @@ export function mountComponent<P extends object>(
       return cells[slot] as { current: T };
     },
     useId: () => "component-under-test",
-    useEffect() {},
+    useEffect(run: () => unknown, deps?: unknown[]) {
+      if (!effects) return;
+      const previous = cells[cursor] as unknown[] | undefined;
+      cells[cursor++] = deps;
+      if (!deps || !previous || deps.some((value, index) => !Object.is(value, previous[index]))) {
+        pending.push(run);
+      }
+    },
   };
 
   const call = <Q>(type: (props: Q) => React.ReactNode, ownProps: Q): React.ReactNode => {
@@ -109,6 +118,9 @@ export function mountComponent<P extends object>(
 
   const render = () => {
     tree = call(component, props);
+    const due = pending;
+    pending = [];
+    for (const run of due) run();
   };
   render();
 

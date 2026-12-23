@@ -130,10 +130,10 @@ describe("Android / iPadOS Analysis Mode UI wiring and CSS invariants", () => {
     expect(main).toContain("if (analysisAudioGate.isMuted()) await media.setOutputEnabled(false);");
     expect(main).toContain("openAiMedia !== outgoingSwapMedia");
 
-    // CSS uses theme tokens in light & dark mode, top hairline, reduced motion, high contrast, forced colors
     expect(css).toContain(':root[data-analysis-mode="true"] #app::after');
     expect(css).toContain("var(--t3-audio-accent)");
-    expect(css).toContain("@media (prefers-color-scheme: dark)");
+    expect(css).toContain("--analysis-mode-accent: #54e4e6");
+    expect(css).not.toContain("prefers-color-scheme");
     expect(css).toContain("@media (max-width: 24rem)");
     expect(css).toContain("@media (prefers-reduced-motion: reduce)");
     expect(css).toContain("@media (prefers-contrast: more)");

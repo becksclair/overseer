@@ -1,9 +1,10 @@
 import { androidDeviceListResponseSchema, type EnrolledAndroidDevice } from "@overseer/protocol";
 
 export function activeDevices(body: unknown): EnrolledAndroidDevice[] {
-  return androidDeviceListResponseSchema
-    .parse(body)
-    .devices.filter((device) => device.status === "active")
+  const result = androidDeviceListResponseSchema.safeParse(body);
+  if (!result.success) throw new Error("Overseer couldn't read the device list. Try refreshing.");
+  return result.data.devices
+    .filter((device) => device.status === "active")
     .toSorted(
       (left, right) =>
         Date.parse(right.createdAt) - Date.parse(left.createdAt) ||

@@ -2,9 +2,10 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
+    <!-- Inline hashes cover the glass animation, Radix scroll lock and select viewport. -->
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' overseer-mediapipe://wasm/ overseer-onnx://wasm/; style-src 'self' 'sha256-WP7qEDPMIxTkvrE6rPwrTgl5mDVytHOdUGrtSUVS6iA='; connect-src 'self' overseer-mediapipe://wasm/ overseer-onnx://wasm/; media-src 'self' blob: https: overseer-asset:; img-src 'self' data: blob: https: overseer-asset:; frame-src overseer-asset:; object-src 'none'; base-uri 'none'"
+      content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' overseer-mediapipe://wasm/ overseer-onnx://wasm/; style-src 'self' 'sha256-WP7qEDPMIxTkvrE6rPwrTgl5mDVytHOdUGrtSUVS6iA=' 'sha256-nzTgYzXYDNe6BAHiiI7NNlfK8n/auuOAhh2t92YvuXo=' 'sha256-441zG27rExd4/il+NvIqyL8zFx5XmyNQtE381kSkUJk='; connect-src 'self' overseer-mediapipe://wasm/ overseer-onnx://wasm/; media-src 'self' blob: https: overseer-asset:; font-src 'self' data:; img-src 'self' data: blob: https: overseer-asset:; frame-src overseer-asset:; object-src 'none'; base-uri 'none'"
     />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Overseer</title>
@@ -21,6 +22,28 @@
           </div>
           <span class="status" id="connection-status">Offline</span>
         </div>
+        <button id="call-meter" class="call-meter" data-open-usage type="button" hidden>
+          <span class="call-meter__dot" aria-hidden="true"></span>
+          <span class="computer-use-sr-only">Call time</span>
+          <span class="call-meter__time" id="call-time">00:00</span>
+          <span class="call-meter__cost" id="call-cost" aria-hidden="true" hidden></span>
+          <span class="computer-use-sr-only">
+            <span id="call-cost-label"></span>
+            Open usage and cost
+          </span>
+          <svg
+            class="call-meter__chevron"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="m9 18 6-6-6-6" />
+          </svg>
+        </button>
         <div class="topbar__actions">
           <button
             id="analysis-mode-toggle"
@@ -30,6 +53,11 @@
             title="Enter Analysis Mode (Cmd+Shift+A)"
             hidden
           >
+            <svg class="analysis-mode-toggle__icon" viewBox="0 0 24 24" aria-hidden="true">
+              <path
+                d="M3 7V5a2 2 0 0 1 2-2h2m10 0h2a2 2 0 0 1 2 2v2m0 10v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2"
+              />
+            </svg>
             <span class="analysis-mode-toggle__dot" aria-hidden="true"></span>
             <span class="analysis-mode-toggle__label">Analysis</span>
           </button>
@@ -190,6 +218,9 @@
           <button class="panel-close" data-close-panel type="button" aria-label="Close">×</button>
         </div>
 
+        <p class="settings-note" id="settings-phone-line-summary">
+          Paired phones, call personas, and audio routing
+        </p>
         <div id="settings-phone-line-error-banner" class="phone-line-banner" role="alert" hidden>
           <p id="settings-phone-line-error-text"></p>
           <button id="retry-phone-line-settings" class="button" type="button">Retry</button>
@@ -345,6 +376,7 @@
               <div class="phone-number-add">
                 <input
                   id="settings-phone-owner-number-input"
+                  aria-describedby="settings-phone-number-problem"
                   type="tel"
                   inputmode="tel"
                   placeholder="+34669910242"
@@ -355,6 +387,12 @@
                   Add
                 </button>
               </div>
+              <p
+                id="settings-phone-number-problem"
+                class="phone-line-problem"
+                role="alert"
+                hidden
+              ></p>
             </div>
             <div class="phone-line-field-group">
               <label class="phone-line-field-label" for="settings-phone-passphrase"
@@ -415,7 +453,7 @@
                 <input
                   id="settings-phone-pa-calendar-name"
                   type="text"
-                  maxlength="128"
+                  maxlength="120"
                   autocomplete="off"
                   required
                 />
@@ -430,19 +468,17 @@
               role="status"
               aria-live="polite"
             ></div>
-            <button
-              class="button button--primary"
-              id="save-phone-line-settings"
-              data-glass-host="rose"
-              type="submit"
-            >
-              Save phone line
+            <button type="button" class="button" id="discard-phone-line-settings" hidden>
+              Discard
+            </button>
+            <button class="button button--primary" id="save-phone-line-settings" type="submit">
+              Apply phone line
             </button>
           </div>
         </form>
       </aside>
 
-      <section class="voice-stage" aria-label="Voice session">
+      <section class="voice-stage" data-halo-layout="full" aria-label="Voice session">
         <span
           id="analysis-mode-live"
           class="computer-use-sr-only"
@@ -486,38 +522,93 @@
             </button>
           </div>
         </div>
+        <h1 class="halo-name" id="halo-name">Overseer</h1>
         <div class="voice-caption">
           <div class="activity-label" id="activity-label" hidden>Ready</div>
           <p class="work-status" id="work-status" aria-live="polite" hidden></p>
         </div>
-        <button
-          class="button button--primary voice-toggle"
-          id="start-session"
-          data-glass-host="berry"
-          type="button"
-        >
-          <svg
-            class="voice-toggle__icon"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2.2"
-            stroke-linecap="round"
-            aria-hidden="true"
+        <div class="halo-controls" role="group" aria-label="Call controls">
+          <button
+            id="mute-microphone"
+            class="halo-key"
+            type="button"
+            aria-label="Mute microphone"
+            aria-pressed="false"
+            title="Mute microphone"
+            hidden
           >
-            <path d="M12 4v16M8 8v8M16 8v8M4 11v2M20 11v2" />
-          </svg>
-          <span class="voice-toggle__label">Start voice</span>
-        </button>
-        <button
-          class="button report-problem"
-          id="report-problem"
-          data-glass-host="clear"
-          type="button"
-          aria-haspopup="dialog"
-        >
-          Report problem
-        </button>
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <rect x="9" y="2" width="6" height="13" rx="3" />
+              <path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3m-3 0h6" />
+              <path class="halo-key__slash" d="M3 3l18 18" />
+            </svg>
+          </button>
+          <button
+            id="camera-toggle"
+            class="halo-key halo-key--camera"
+            type="button"
+            aria-label="Camera: Off"
+            aria-pressed="false"
+            title="Turn the camera on"
+            hidden
+            disabled
+          >
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M15 10.5 21 7v10l-6-3.5" />
+              <rect x="2" y="6" width="13" height="12" rx="2" />
+            </svg>
+          </button>
+          <button class="voice-toggle" id="start-session" type="button">
+            <svg
+              class="voice-toggle__icon"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2.2"
+              stroke-linecap="round"
+              aria-hidden="true"
+            >
+              <path d="M12 4v16M8 8v8M16 8v8M4 11v2M20 11v2" />
+            </svg>
+            <svg
+              class="voice-toggle__end"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path
+                d="M10.68 13.31a16 16 0 0 0 3.41 2.6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7 2 2 0 0 1 1.72 2v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.42 19.42 0 0 1-3.33-2.67m-2.67-3.34a19.79 19.79 0 0 1-3.07-8.63A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91M22 2 2 22"
+              />
+            </svg>
+            <span class="voice-toggle__label">Start voice</span>
+          </button>
+        </div>
+        <div class="halo-foot">
+          <span class="halo-state" id="halo-state" hidden></span>
+          <button class="report-problem" id="report-problem" type="button" aria-haspopup="dialog">
+            Report problem
+          </button>
+        </div>
       </section>
 
       <section class="chat-drawer" id="chat-drawer" data-open="false" aria-label="Text chat">
@@ -529,7 +620,23 @@
           aria-expanded="false"
         >
           <span class="chat-drawer__grip" aria-hidden="true"></span>
+          <span class="chat-drawer__prompt">
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="m18 15-6-6-6 6" />
+            </svg>
+            <span class="chat-drawer__usual">Conversation</span>
+            <span class="chat-drawer__waiting">Your answer is needed</span>
+          </span>
         </button>
+        <h2 class="halo-conversation-heading">Conversation</h2>
         <div id="phone-inbox-root"></div>
         <div class="chat-drawer__content" id="chat-drawer-content">
           <div class="conversation" aria-hidden="true">
@@ -547,57 +654,56 @@
             </button>
           </div>
 
-          <section class="settings-panel" aria-label="Voice settings">
-            <div class="settings-heading">
-              <div>
-                <h2>Voice settings</h2>
-              </div>
-              <span class="settings-status" id="settings-status">Loading…</span>
-              <button class="panel-close" data-close-panel type="button" aria-label="Close">
-                ×
-              </button>
+          <section class="settings-panel" aria-labelledby="settings-section-title" tabindex="-1">
+            <div class="halo-section-heading">
+              <h2 id="settings-section-title">Voice &amp; replies</h2>
+              <span id="settings-scope">New sessions</span>
+              <output class="settings-status" id="settings-status">Loading…</output>
             </div>
-            <form id="defaults-settings-form" class="settings-form" hidden>
-              <label
-                >Persona <span class="api-term">persona_id</span
-                ><select id="settings-persona"></select
-              ></label>
-              <label id="settings-voice-field" hidden
-                >Voice <span class="api-term">realtime.voice</span
-                ><select id="settings-voice"></select
-              ></label>
-              <label
-                >Voice model <span class="api-term">realtime.model</span
-                ><select id="settings-model"></select
-              ></label>
-              <label
-                >Reply pacing <span class="api-term">realtime.speech_eagerness</span
-                ><select id="settings-speech-eagerness"></select
-              ></label>
-              <label id="settings-brain-model-field"
-                >Brain model<select id="settings-brain-model"></select
-              ></label>
-              <label
-                >Operator effort <span class="api-term">operator.options</span
-                ><select id="settings-effort"></select
-              ></label>
-              <div class="settings-note">Applies to new sessions.</div>
-              <button
-                class="button button--primary"
-                id="save-defaults"
-                data-glass-host="rose"
-                type="submit"
-              >
-                Save defaults
-              </button>
-            </form>
-            <section class="learning-status" aria-labelledby="learning-status-title">
+            <div data-settings-page="voice">
+              <form id="defaults-settings-form" class="settings-form" hidden>
+                <label
+                  >Persona <span class="api-term">persona_id</span
+                  ><select id="settings-persona"></select
+                ></label>
+                <label id="settings-voice-field" hidden
+                  >Voice <span class="api-term">realtime.voice</span
+                  ><select id="settings-voice"></select
+                ></label>
+                <label
+                  >Voice model <span class="api-term">realtime.model</span
+                  ><select id="settings-model"></select
+                ></label>
+                <label
+                  >Reply pacing <span class="api-term">realtime.speech_eagerness</span
+                  ><select id="settings-speech-eagerness"></select
+                ></label>
+                <label id="settings-brain-model-field"
+                  >Brain model<select id="settings-brain-model"></select
+                ></label>
+                <label
+                  >Operator effort <span class="api-term">operator.options</span
+                  ><select id="settings-effort"></select
+                ></label>
+                <div class="settings-note">Applies to new sessions.</div>
+              </form>
+            </div>
+            <section
+              data-settings-page="system"
+              class="learning-status"
+              aria-labelledby="learning-status-title"
+            >
               <h3 id="learning-status-title">Daemon learning review</h3>
               <ul class="settings-note" id="learning-status" aria-live="polite">
                 <li>Loading…</li>
               </ul>
             </section>
-            <fieldset id="camera-settings-form" class="chat-preferences" hidden>
+            <fieldset
+              id="camera-settings-form"
+              data-settings-page="camera"
+              class="chat-preferences"
+              hidden
+            >
               <legend>Camera</legend>
               <label>
                 <span>Live camera in voice calls</span>
@@ -637,6 +743,7 @@
             </fieldset>
             <section
               id="owner-face-section"
+              data-settings-page="camera"
               class="owner-face-section"
               aria-labelledby="owner-face-title"
             >
@@ -677,66 +784,15 @@
                 </button>
               </div>
             </section>
-            <div id="chat-preferences"></div>
-            <div class="settings-links">
-              <button
-                class="settings-link"
-                id="open-phone-line-settings"
-                data-open-phone-line
-                type="button"
-              >
-                <span>
-                  <strong>Phone Line</strong>
-                  <small id="settings-phone-line-summary"
-                    >Paired phones, call personas, and audio routing</small
-                  >
-                </span>
-                <span aria-hidden="true">›</span>
-              </button>
-              <button class="settings-link" data-open-plugins type="button">
-                <span>
-                  <strong>Plugins</strong>
-                  <small>Install connectors, sign in, and set permissions</small>
-                </span>
-                <span aria-hidden="true">›</span>
-              </button>
-              <button class="settings-link" data-open-onepassword type="button">
-                <span>
-                  <strong>1Password</strong>
-                  <small>Configure Service Account and Desktop App vaults</small>
-                </span>
-                <span aria-hidden="true">›</span>
-              </button>
-              <button class="settings-link" data-open-standing type="button">
-                <span
-                  ><strong>Standing instructions</strong
-                  ><small>Manage rules for private conversations</small></span
-                >
-                <span aria-hidden="true">›</span>
-              </button>
-              <button class="settings-link" data-open-usage type="button">
-                <span>
-                  <strong>Usage &amp; Cost</strong>
-                  <small>Monthly voice and model spend by surface</small>
-                </span>
-                <span aria-hidden="true">›</span>
-              </button>
-              <button class="settings-link" data-open-devices type="button">
-                <span>
-                  <strong>Manage devices</strong>
-                  <small>Enroll or remove Android devices</small>
-                </span>
-                <span aria-hidden="true">›</span>
-              </button>
-              <button class="settings-link" data-open-connection type="button">
-                <span>
-                  <strong>Service connection</strong>
-                  <small>Use the bundled service or a remote overseerd</small>
-                </span>
-                <span aria-hidden="true">›</span>
-              </button>
-            </div>
-            <button id="release-update" class="button" type="button" hidden>
+            <div id="chat-preferences" data-settings-page="chat"></div>
+            <div id="settings-summary" data-settings-page="voice"></div>
+            <button
+              id="release-update"
+              data-settings-page="system"
+              class="button"
+              type="button"
+              hidden
+            >
               Check for updates
             </button>
           </section>
@@ -830,31 +886,6 @@
                     <rect x="2" y="3" width="20" height="14" rx="2" />
                     <path d="M8 21h8M12 17v4" />
                     <path d="M10 7.5l5.5 3-2.6.8-.9 2.7z" />
-                  </svg>
-                </button>
-                <button
-                  id="camera-toggle"
-                  class="icon-button icon-button--computer-use icon-button--camera"
-                  type="button"
-                  aria-label="Camera: Off"
-                  aria-pressed="false"
-                  title="Turn the camera on"
-                  hidden
-                  disabled
-                >
-                  <svg
-                    width="16"
-                    height="16"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="2"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                    aria-hidden="true"
-                  >
-                    <path d="M15 10.5 21 7v10l-6-3.5" />
-                    <rect x="2" y="6" width="13" height="12" rx="2" />
                   </svg>
                 </button>
                 <button
@@ -1154,6 +1185,40 @@
       </dialog>
     </main>
     <div id="problem-report-root"></div>
+    <nav id="settings-rail" aria-label="Settings sections" hidden>
+      <div class="settings-rail-title">
+        Settings<button
+          class="panel-close"
+          aria-label="Close settings"
+          data-close-panel
+          type="button"
+        >
+          ×
+        </button>
+      </div>
+      <h3>Assistant</h3>
+      <button type="button" data-section="voice">Voice &amp; replies</button>
+      <button type="button" data-section="standing" data-open-standing>Instructions</button>
+      <h3>This device</h3>
+      <button type="button" data-section="chat">Chat appearance</button>
+      <button type="button" data-section="camera">Camera</button>
+      <button type="button" data-section="devices" data-open-devices>Paired devices</button>
+      <h3>Service</h3>
+      <button
+        type="button"
+        data-section="phone-line"
+        data-open-phone-line
+        id="open-phone-line-settings"
+      >
+        Phone line
+      </button>
+      <button type="button" data-section="plugins" data-open-plugins>Plugins</button>
+      <button type="button" data-section="onepassword" data-open-onepassword>1Password</button>
+      <button type="button" data-section="usage" data-open-usage>Usage &amp; cost</button>
+      <button type="button" data-section="connection" data-open-connection>Connection</button>
+      <button type="button" data-section="system">System</button>
+    </nav>
+    <div id="settings-switcher"></div>
     <div id="analysis-companion-root" hidden></div>
     <script type="module" src="./dist/desktop-shell.js"></script>
     <script type="module" src="./dist/desktop-app.js"></script>

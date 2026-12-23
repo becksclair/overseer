@@ -4,6 +4,8 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./settings-workspace": "./src/settings-workspace.tsx",
+    "./settings-workspace.css": "./src/settings-workspace.css",
     "./select": "./src/select.tsx",
     "./select-enhancer": "./src/select-enhancer.tsx",
     "./theme.css": "./src/theme.css",
@@ -19,6 +21,10 @@
     "./analysis-mode-sound": "./src/analysis-mode-sound.ts",
     "./analysis-mode-audio-gate": "./src/analysis-mode-audio-gate.ts",
     "./operator-picker": "./src/operator-picker.ts",
+    "./phone-line-problem": "./src/phone-line-problem.ts",
+    "./voice-defaults": "./src/voice-defaults.ts",
+    "./voice-defaults-form": "./src/voice-defaults-form.ts",
+    "./call-cost": "./src/call-cost.ts",
     "./chat": "./src/chat/timeline.tsx",
     "./web-link": "./src/chat/web-link.ts",
     "./chat-events": "./src/chat-events.ts"
