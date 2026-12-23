@@ -186,6 +186,7 @@ export function createAndroidPhoneInboxHost(
     },
     reply: (request) => options.client.reply(request),
     review: (itemId) => options.client.review(itemId),
+    audio: (itemId) => options.client.audio(itemId),
     remove: (itemId) => options.client.remove(itemId),
   };
 

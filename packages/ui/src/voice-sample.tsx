@@ -1,10 +1,13 @@
 import { Play, Square } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
-import { voiceClipUrl, type VoiceClip } from "./voice-clips.ts";
+import { voiceClipUrl, type AudioClip, type VoiceClip } from "./voice-clips.ts";
 
-export type VoiceSampleState = { playing?: VoiceClip; failed?: VoiceClip };
-type VoiceSampleView = {
-  state(next: VoiceSampleState): void;
+export type VoiceSampleState<Clip extends AudioClip = VoiceClip> = {
+  playing?: Clip;
+  failed?: Clip;
+};
+type VoiceSampleView<Clip extends AudioClip> = {
+  state(next: VoiceSampleState<Clip>): void;
   /** How much of the recording has played, from 0 to 1. */
   progress(played: number): void;
 };
@@ -12,16 +15,16 @@ type VoiceSampleView = {
 let sounding: { audio: HTMLAudioElement; stop: () => void } | undefined;
 
 /** Plays one picker's samples. Starting any sample stops whichever other one was playing. */
-export class VoiceSamplePlayer {
-  #view: VoiceSampleView;
+export class VoiceSamplePlayer<Clip extends AudioClip = VoiceClip> {
+  #view: VoiceSampleView<Clip>;
   #audio: HTMLAudioElement | undefined;
-  #clip: VoiceClip | undefined;
+  #clip: Clip | undefined;
 
-  constructor(view: VoiceSampleView) {
+  constructor(view: VoiceSampleView<Clip>) {
     this.#view = view;
   }
 
-  toggle(clip: VoiceClip) {
+  toggle(clip: Clip) {
     const stopping = this.#clip === clip;
     sounding?.stop();
     if (stopping) return;
@@ -67,11 +70,13 @@ export class VoiceSamplePlayer {
 }
 
 /** One picker's sample. Progress goes to `--played` on `track`, so a frame never re-renders. */
-export function useVoiceSample(track: RefObject<HTMLElement | null>) {
-  const [state, setState] = useState<VoiceSampleState>({});
+export function useVoiceSample<Clip extends AudioClip = VoiceClip>(
+  track: RefObject<HTMLElement | null>,
+) {
+  const [state, setState] = useState<VoiceSampleState<Clip>>({});
   const [player] = useState(
     () =>
-      new VoiceSamplePlayer({
+      new VoiceSamplePlayer<Clip>({
         state: setState,
         progress: (played) => track.current?.style.setProperty("--played", `${100 * played}%`),
       }),
@@ -105,7 +110,7 @@ export function VoiceSampleGlyph({ playing }: { playing: boolean }) {
 }
 
 /** The recording's own waveform. The copy on top is clipped to `--played` while it plays. */
-export function VoiceWaveform({ clip }: { clip: VoiceClip }) {
+export function VoiceWaveform({ clip }: { clip: AudioClip }) {
   const host = useRef<HTMLSpanElement>(null);
   const [count, setCount] = useState(42);
 
@@ -136,7 +141,7 @@ export function VoiceWaveform({ clip }: { clip: VoiceClip }) {
   );
 }
 
-function waveformBarCount(clip: VoiceClip, width: number): number {
+function waveformBarCount(clip: AudioClip, width: number): number {
   return Math.min(clip.levels.length, Math.max(1, Math.round(width / 4)));
 }
 

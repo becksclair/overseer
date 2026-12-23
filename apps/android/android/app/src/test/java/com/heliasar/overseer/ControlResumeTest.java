@@ -16,7 +16,7 @@ public class ControlResumeTest {
         assertEquals(1, coPresence.getInt("pluginApprovalCards"));
         assertEquals(1, coPresence.getInt("draftCards"));
 
-        for (String provider : new String[]{"openai", "gemini"}) {
+        for (String provider : new String[]{"openai", "other"}) {
             var phone = new ControlResume("thread", provider, "new-call", 8).bootstrap("resume", "My Galaxy", wrist);
             assertEquals("new-call", phone.getString("voiceCallId"));
             assertEquals("phone", phone.getJSONObject("callDevice").getString("kind"));
@@ -28,7 +28,7 @@ public class ControlResumeTest {
         assertFalse(call.canResume(true, true));
         assertFalse(call.session("elsewhere", "android", "openai", 1));
         assertFalse(call.session("thread", "desktop", "openai", 1));
-        assertFalse(call.session("thread", "android", "gemini", 1));
+        assertFalse(call.session("thread", "android", "other", 1));
         assertTrue(call.session("thread", "android", "openai", 1));
         call.ready("thread", 1, true);
         assertFalse(call.canResume(false, true));

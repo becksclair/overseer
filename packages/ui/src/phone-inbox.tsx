@@ -37,6 +37,7 @@ import {
 } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { Button } from "./button.tsx";
+import { WhatsAppAudioPlayer, WhatsAppClips, type LoadWhatsAppClip } from "./whatsapp-audio.tsx";
 import { PhoneDecisionCard, type PhoneDecisionReplyHandler } from "./phone-decision-card.tsx";
 
 export type PhoneInboxActionResult = {
@@ -70,6 +71,7 @@ export type PhoneInboxItemCardProps = {
   onOpenNowFollowup?: PhoneInboxLinkHandler;
   onOpenDecisionCard?: PhoneInboxLinkHandler;
   onDraftReply?: DraftWhatsAppReply;
+  onLoadAudio?: LoadWhatsAppClip;
 };
 
 export type PhoneInboxProps = {
@@ -164,6 +166,11 @@ function incomingWhatsApp(item: PhoneInboxItem) {
 
 function unreadWhatsAppUpdate(item: PhoneInboxItem) {
   return item.kind === "whatsapp" && item.state === "unread" && !isPast(item.expiresAt);
+}
+
+function previewText(item: PhoneInboxItem) {
+  const transcript = item.whatsappAudio?.transcript;
+  return transcript?.status === "complete" ? `${item.summary}: ${transcript.text}` : item.summary;
 }
 
 function WhatsAppReply({
@@ -290,6 +297,7 @@ export function PhoneInboxItemCard({
   onOpenNowFollowup,
   onOpenDecisionCard,
   onDraftReply,
+  onLoadAudio,
 }: PhoneInboxItemCardProps) {
   const [busyOperation, setBusyOperation] = useState<"action" | "review" | "delete" | null>(null);
   const [busyActionId, setBusyActionId] = useState<string | null>(null);
@@ -443,6 +451,9 @@ export function PhoneInboxItemCard({
       <p className="phone-inbox__summary" dir="auto">
         {item.summary}
       </p>
+      {item.whatsappAudio && (
+        <WhatsAppAudioPlayer item={item} audio={item.whatsappAudio} onLoad={onLoadAudio} />
+      )}
 
       {item.agreements && item.agreements.length > 0 && (
         <section className="phone-inbox__detail-section" aria-label="Agreements">
@@ -723,6 +734,8 @@ export type PhoneInboxApi = {
   reply(request: PhoneDecisionReplyRequest): Promise<PhoneDecisionReplyResponse>;
   review(itemId: string): Promise<void>;
   remove(itemId: string): Promise<void>;
+  /** The original recording of a WhatsApp audio message. */
+  audio(itemId: string): Promise<Uint8Array<ArrayBuffer>>;
 };
 
 export type PhoneInboxTarget = {
@@ -757,6 +770,7 @@ export type PhoneInboxDrawerProps = {
   chatOpen?: boolean;
   onOpenChat?: () => void;
   onDraftReply?: DraftWhatsAppReply;
+  onLoadAudio?: LoadWhatsAppClip;
 };
 
 function describeDrawerFailure(failure: unknown, fallback: string): string {
@@ -783,6 +797,7 @@ export function PhoneInboxDrawer({
   chatOpen = true,
   onOpenChat,
   onDraftReply,
+  onLoadAudio,
 }: PhoneInboxDrawerProps) {
   const headingId = useId();
   const panelId = useId();
@@ -919,7 +934,7 @@ export function PhoneInboxDrawer({
             aria-controls={panelId}
           >
             <strong dir="auto">{preview.title}</strong>
-            <span dir="auto">{preview.summary}</span>
+            <span dir="auto">{previewText(preview)}</span>
           </button>
           <WhatsAppReply
             key={preview.itemId}
@@ -1071,6 +1086,7 @@ export function PhoneInboxDrawer({
                       focused={focusedItemId === item.itemId}
                       stale={stale}
                       onDraftReply={onDraftReply}
+                      onLoadAudio={onLoadAudio}
                       onReview={onReview}
                       onDelete={onDelete}
                     />
@@ -1122,6 +1138,7 @@ export function PhoneInboxDrawer({
                               onReview={onReview}
                               onDelete={onDelete}
                               onDraftReply={onDraftReply}
+                              onLoadAudio={onLoadAudio}
                               onOpenDecisionCard={linked ? onOpenDecisionCard : undefined}
                               onAction={async (_, action) => {
                                 const kind = action.kind === "cancel" ? "no" : "other";
@@ -1231,6 +1248,7 @@ export function mountPhoneInbox(
   let disposed = false;
   let rootInstance: Root | null = createRoot(root);
   let requestSeq = 0;
+  const clips = new WhatsAppClips((itemId) => api.audio(itemId));
   let state: DrawerState = {
     snapshot: null,
     loading: false,
@@ -1274,6 +1292,7 @@ export function mountPhoneInbox(
         chatOpen={chat?.isOpen()}
         onOpenChat={chat?.open}
         onDraftReply={chat ? handleDraftReply : undefined}
+        onLoadAudio={clips.load}
       />,
     );
   };
@@ -1286,6 +1305,7 @@ export function mountPhoneInbox(
     try {
       const next = await api.getSnapshot();
       if (disposed || seq !== requestSeq) return;
+      clips.keep(new Set(next.items.map((item) => item.itemId)));
       const focus = reconcileDrawerFocus(next, state.focusedCardId, state.focusedItemId);
       state = {
         ...state,
@@ -1380,6 +1400,7 @@ export function mountPhoneInbox(
     disposed = true;
     requestSeq += 1;
     rootInstance?.unmount();
+    clips.keep(new Set());
     rootInstance = null;
   };
 

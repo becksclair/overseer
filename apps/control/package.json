@@ -21,7 +21,6 @@
     "@overseer/operator-contract": "workspace:*",
     "@overseer/personas": "workspace:*",
     "@overseer/protocol": "workspace:*",
-    "@overseer/provider-gemini": "workspace:*",
     "@overseer/provider-openai": "workspace:*",
     "@overseer/session-core": "workspace:*",
     "@overseer/t3-operator": "workspace:*",

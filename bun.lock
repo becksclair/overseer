@@ -23,7 +23,6 @@
         "@fontsource-variable/dm-sans": "5.3.0",
         "@overseer/camera-vision": "workspace:*",
         "@overseer/protocol": "workspace:*",
-        "@overseer/provider-gemini": "workspace:*",
         "@overseer/provider-openai": "workspace:*",
         "@overseer/ui": "workspace:*",
         "onnxruntime-web": "1.31.1",
@@ -48,7 +47,6 @@
         "@overseer/operator-contract": "workspace:*",
         "@overseer/personas": "workspace:*",
         "@overseer/protocol": "workspace:*",
-        "@overseer/provider-gemini": "workspace:*",
         "@overseer/provider-openai": "workspace:*",
         "@overseer/session-core": "workspace:*",
         "@overseer/t3-operator": "workspace:*",
@@ -69,7 +67,6 @@
         "@mediapipe/tasks-vision": "1.3.0",
         "@overseer/camera-vision": "workspace:*",
         "@overseer/protocol": "workspace:*",
-        "@overseer/provider-gemini": "workspace:*",
         "@overseer/provider-openai": "workspace:*",
         "@overseer/ui": "workspace:*",
         "electron-wayland-clickthrough": "workspace:*",
@@ -139,12 +136,6 @@
       "name": "@overseer/protocol",
       "dependencies": {
         "zod": "4.6.7",
-      },
-    },
-    "packages/provider-gemini": {
-      "name": "@overseer/provider-gemini",
-      "dependencies": {
-        "@overseer/protocol": "workspace:*",
       },
     },
     "packages/provider-openai": {
@@ -352,8 +343,6 @@
     "@overseer/phone-line-bridge": ["@overseer/phone-line-bridge@workspace:packages/phone-line-bridge"],
 
     "@overseer/protocol": ["@overseer/protocol@workspace:packages/protocol"],
-
-    "@overseer/provider-gemini": ["@overseer/provider-gemini@workspace:packages/provider-gemini"],
 
     "@overseer/provider-openai": ["@overseer/provider-openai@workspace:packages/provider-openai"],
 

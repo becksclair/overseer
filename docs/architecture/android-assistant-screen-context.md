@@ -24,4 +24,4 @@ Each message carries the current `sessionId`, `connectionEpoch` and opaque `capt
 
 Only the tool-free reader receives screen text, as untrusted external data. Only its answer returns to the matching voice turn. A failed screen read cannot fall through to an operator with the capture. Clear, expiry, disconnect, call end and supersession invalidate pending use. The transient frames do not participate in command replay, SQLite history, context reconstruction or telemetry. Completed spoken questions and answers retain the existing transcript policy, which excludes visual turns from later ingestion. Clear cannot retract audio already delivered.
 
-The contract adds no permissions to desktop snapshot or attachment endpoints. Gemini direct-media calls and clients without the feature continue their existing voice behavior. Operator attachments still require a separate user action.
+The contract adds no permissions to desktop snapshot or attachment endpoints. Clients without the feature continue their existing voice behavior. Operator attachments still require a separate user action.

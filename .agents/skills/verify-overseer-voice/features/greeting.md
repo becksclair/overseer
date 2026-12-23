@@ -21,4 +21,3 @@ It should hold exactly one `Voice` entry of a sentence or two.
 - A resumed session is welcomed back instead of greeted afresh.
 - The greeting is asked for through the Live session's initial input; its wording is the
   model's, and the API does not guarantee one.
-- Only OpenAI calls greet. Gemini calls do not yet.

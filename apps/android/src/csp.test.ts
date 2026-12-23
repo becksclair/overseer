@@ -15,17 +15,14 @@ function directives(value: string) {
 }
 
 describe("Android renderer CSP", () => {
-  test("restricts scripts and allows only the direct Gemini WebSocket", () => {
+  test("restricts scripts and allows no remote connections", () => {
     expect(content).toBeDefined();
     const policy = directives(content!);
     expect(policy["default-src"]).toEqual(["'self'"]);
     expect(policy["script-src"]).toEqual(["'self'", "'wasm-unsafe-eval'"]);
     expect(policy["script-src"]).not.toContain("'unsafe-eval'");
     expect(policy["script-src"]).not.toContain("'unsafe-inline'");
-    expect(policy["connect-src"]).toEqual([
-      "'self'",
-      "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained",
-    ]);
+    expect(policy["connect-src"]).toEqual(["'self'"]);
     expect(policy["frame-src"]).toEqual([
       "https://overseer-assets.invalid",
       "overseer-asset://chat",

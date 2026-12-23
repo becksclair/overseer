@@ -278,7 +278,7 @@ export async function startDisposableAndroidAcceptanceDaemon(
       },
       body: JSON.stringify({
         origin,
-        displayName: options.displayName ?? "Gemini physical acceptance",
+        displayName: options.displayName ?? "Android acceptance",
       }),
     });
     if (!ticket.ok) throw new Error("Disposable enrollment artifact issuance failed");

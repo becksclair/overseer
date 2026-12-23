@@ -262,8 +262,8 @@ public final class CallAudioPlugin extends Plugin {
         JSObject result = new JSObject();
         result.put("id", endedId);
         notifyListeners("ended", result);
-        // release() closes native OpenAI media. A frozen renderer can still own Gemini capture.
-        // Finishing the Activity releases that WebView if the renderer never acknowledges stop().
+        // release() closes the native media. Finish the Activity if a frozen renderer never
+        // acknowledges stop().
         main.postDelayed(() -> {
             if (endedId.equals(awaitingRendererStop)) getActivity().finish();
         }, 3000);

@@ -265,7 +265,6 @@ test("established media carries events and interrupts through control loss and f
   expect(media.signalingIdentity).toEqual({ sessionId: "thread", connectionEpoch: 7 });
 
   media.resumeControl({ ...session, sessionId: "other", connectionEpoch: 10 });
-  media.resumeControl({ ...session, provider: "gemini", connectionEpoch: 12 });
   expect(media.signalingIdentity.connectionEpoch).toBe(7);
   control.session = { ...session, connectionEpoch: 9 };
   media.resumeControl(control.session);

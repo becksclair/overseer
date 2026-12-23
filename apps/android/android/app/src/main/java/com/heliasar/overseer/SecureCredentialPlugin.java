@@ -5,7 +5,6 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
-import android.media.AudioAttributes;
 import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
 import android.media.AudioRecordingConfiguration;
@@ -17,12 +16,9 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
-import android.os.Bundle;
 import android.provider.Settings;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
-import android.speech.tts.TextToSpeech;
-import android.speech.tts.UtteranceProgressListener;
 import android.util.Base64;
 import androidx.annotation.NonNull;
 import androidx.activity.result.ActivityResult;
@@ -96,8 +92,7 @@ public class SecureCredentialPlugin extends Plugin {
         "analysis-mode.set", "analysis-mode.select", "analysis-mode.action", "phone_inbox.request",
         "btw.ask", "btw.cancel",
         "client.delivery.read", "client.delivery.ack", "client.late_outcome.retrieve", "client.command.lookup",
-        "client.live_video.stats",
-        "gemini.transport.started", "gemini.transport.ended", "gemini.tool.call"
+        "client.live_video.stats"
     );
     private static volatile SecureCredentialPlugin current;
 
@@ -1866,84 +1861,13 @@ public class SecureCredentialPlugin extends Plugin {
     }
 
     @PluginMethod
-    public void createGeminiEphemeralToken(PluginCall call) {
-        String sessionId = call.getString("sessionId");
-        Integer epoch = call.getInt("connectionEpoch");
-        if (sessionId == null || epoch == null || epoch < 1 || !foreground) {
-            call.reject("Invalid Gemini token request", "INVALID_ARGUMENT");
-            return;
-        }
-        io.execute(() -> {
-            try {
-                JSONObject body = new JSONObject();
-                body.put("sessionId", sessionId);
-                body.put("connectionEpoch", epoch);
-                call.resolve(JSObject.fromJSONObject(
-                    execute(config(), "/v1/gemini/ephemeral-token", "POST", body)
-                ));
-            } catch (Exception error) {
-                call.reject("Gemini session authorization failed", safeCode(error), error);
-            }
-        });
-    }
-
-    @PluginMethod
-    public void speakGeminiAcceptanceFixture(PluginCall call) {
-        String fixture = call.getString("fixture");
-        if (!BuildConfig.DEBUG || !foreground ||
-            !("turn-one".equals(fixture) || "turn-two".equals(fixture))) {
-            call.reject("Invalid Gemini acceptance fixture", "INVALID_ARGUMENT");
-            return;
-        }
-        final String text = "turn-one".equals(fixture)
-            ? "Hello Gemini. Please answer me now by saying hello and briefly identifying yourself."
-            : "Hello Gemini. This is my second request. Please say goodbye in one short sentence.";
-        getActivity().runOnUiThread(() -> {
-            final TextToSpeech[] holder = new TextToSpeech[1];
-            holder[0] = new TextToSpeech(getContext(), status -> {
-                TextToSpeech speech = holder[0];
-                if (speech == null || status != TextToSpeech.SUCCESS) {
-                    if (speech != null) speech.shutdown();
-                    call.reject("Android acceptance speech is unavailable", "TTS_UNAVAILABLE");
-                    return;
-                }
-                String utteranceId = UUID.randomUUID().toString();
-                speech.setAudioAttributes(new AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build());
-                speech.setOnUtteranceProgressListener(new UtteranceProgressListener() {
-                    @Override public void onStart(String ignored) {}
-                    @Override public void onDone(String completedId) {
-                        speech.shutdown();
-                        JSObject result = new JSObject();
-                        result.put("spoken", completedId.equals(utteranceId));
-                        call.resolve(result);
-                    }
-                    @Override public void onError(String ignored) {
-                        speech.shutdown();
-                        call.reject("Android acceptance speech failed", "TTS_FAILED");
-                    }
-                });
-                Bundle parameters = new Bundle();
-                parameters.putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f);
-                if (speech.speak(text, TextToSpeech.QUEUE_FLUSH, parameters, utteranceId) !=
-                    TextToSpeech.SUCCESS) {
-                    speech.shutdown();
-                    call.reject("Android acceptance speech failed", "TTS_FAILED");
-                }
-            });
-        });
-    }
-
-    @PluginMethod
     public synchronized void connectControl(PluginCall call) {
         String mode = call.getString("mode");
         String sessionId = call.getString("sessionId");
         String provider = call.getString("provider", "openai");
         Integer afterSequence = call.getInt("afterSequence", 0);
         if (!("start".equals(mode) || "resume".equals(mode)) || sessionId == null ||
-            !("openai".equals(provider) || "gemini".equals(provider)) ||
+            !"openai".equals(provider) ||
             afterSequence == null || afterSequence < 0) {
             call.reject("Invalid control connection", "INVALID_ARGUMENT");
             return;
@@ -2355,10 +2279,6 @@ public class SecureCredentialPlugin extends Plugin {
                 if (payload != null)
                     resume.acknowledge(value.optString("sessionId"), value.optInt("connectionEpoch"), payload.optInt("throughSequence"));
             }
-            if (sent && resume.voiceCallId != null && resume.voiceCallId.equals(value.optString("logicalCallId"))) {
-                if ("gemini.transport.started".equals(type)) resume.geminiGeneration = value.optInt("generation");
-                if ("gemini.transport.ended".equals(type) && !value.optBoolean("reconnectable")) resume.geminiGeneration = 0;
-            }
             JSObject result = new JSObject();
             result.put("sent", sent);
             call.resolve(result);
@@ -2382,20 +2302,9 @@ public class SecureCredentialPlugin extends Plugin {
         call.resolve(result);
     }
 
-    // End the exact announced Gemini transport before losing the socket. If offline,
-    // the next authenticated bootstrap reconciles the logical call on the daemon.
     private synchronized void releaseVoiceOwnership() {
         withdrawScreen();
-        if (resume == null || resume.voiceCallId == null) return;
-        if (resume.geminiGeneration > 0 && controlSocket != null) {
-            JSObject ended = new JSObject().put("schemaVersion", 1).put("type", "gemini.transport.ended")
-                .put("logicalCallId", resume.voiceCallId).put("generation", resume.geminiGeneration)
-                .put("kind", "closed").put("reconnectable", false);
-            if (!resume.acceptsCommands() || !controlSocket.send(ended.toString()))
-                controlSocket.cancel(); // The next bootstrap must advertise a silent thread.
-        }
-        resume.geminiGeneration = 0;
-        resume.voiceCallId = null;
+        if (resume != null) resume.voiceCallId = null;
     }
 
     private synchronized void suspendControl() {

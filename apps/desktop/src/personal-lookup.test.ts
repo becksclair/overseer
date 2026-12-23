@@ -17,10 +17,10 @@ test("only /contact opens a local selection, never an inline name or a file", ()
 });
 
 test("only the separate field supplies an exact one-use prefix for the original connection", () => {
-  const owner = { sessionId: "fixture", connectionEpoch: 1 };
+  const owner = { sessionId: "fixture", connectionEpoch: 1, provider: "openai" as const };
   const select = desktopLookup(owner, "/contact");
-  expect(() => select("  ", owner, "task", "openai")).toThrow("prefix");
-  const command = select("Áda", owner, "task", "openai");
+  expect(() => select("  ", owner, "task")).toThrow("prefix");
+  const command = select("Áda", owner, "task");
   expect(parseCommandEnvelope(command)).toMatchObject({
     source: "desktop",
     type: "TaskSteer",
@@ -28,15 +28,13 @@ test("only the separate field supplies an exact one-use prefix for the original 
     payload: { instruction: CONTACT_LOOKUP_INSTRUCTION, contactNamePrefix: "Áda" },
   });
   expect(CONTACT_LOOKUP_INSTRUCTION).not.toContain("Áda");
-  expect(() => select("Grace", owner, "task", "openai")).toThrow("changed");
+  expect(() => select("Grace", owner, "task")).toThrow("changed");
   for (const changed of [
     undefined,
-    { ...owner, connectionEpoch: 2 },
+    { ...owner, connectionEpoch: 2, provider: "openai" as const },
     { ...owner, sessionId: "other" },
   ])
-    expect(() => desktopLookup(owner, "/contact")("Ada", changed, "task", "openai")).toThrow(
-      "changed",
-    );
+    expect(() => desktopLookup(owner, "/contact")("Ada", changed, "task")).toThrow("changed");
 });
 
 test("only /drive opens a local confirmation, with no inline file or name", () => {
@@ -49,23 +47,23 @@ test("only /drive opens a local confirmation, with no inline file or name", () =
 });
 
 test("Drive confirmation sends only the fixed prompt and flag, once on this connection", () => {
-  const owner = { sessionId: "fixture", connectionEpoch: 1 };
+  const owner = { sessionId: "fixture", connectionEpoch: 1, provider: "openai" as const };
   const select = desktopLookup(owner, "/drive");
-  const parsed = parseCommandEnvelope(select("ignored", owner, "task", "openai"));
+  const parsed = parseCommandEnvelope(select("ignored", owner, "task"));
   expect(parsed).toMatchObject({
     type: "TaskSteer",
     source: "desktop",
     ingestionPolicy: "exclude",
   });
   expect(parsed.payload).toEqual({ instruction: DRIVE_LOOKUP_INSTRUCTION, driveLookup: true });
-  expect(() => select("", owner, "task", "openai")).toThrow("changed");
+  expect(() => select("", owner, "task")).toThrow("changed");
   for (const changed of [
     undefined,
     { ...owner },
     { ...owner, sessionId: "other" },
-    { ...owner, connectionEpoch: 2 },
+    { ...owner, connectionEpoch: 2, provider: "openai" as const },
   ])
-    expect(() => desktopLookup(owner, "/drive")("", changed, "task", "openai")).toThrow("changed");
+    expect(() => desktopLookup(owner, "/drive")("", changed, "task")).toThrow("changed");
 });
 
 test("only /look opens a local window picker, with no inline arguments or attachments", () => {
@@ -85,14 +83,14 @@ test("only /look opens a local window picker, with no inline arguments or attach
 });
 
 test("window lookup confirmation sends fixed instruction and strict target without title, once on this connection", () => {
-  const owner = { sessionId: "fixture", connectionEpoch: 1 };
+  const owner = { sessionId: "fixture", connectionEpoch: 1, provider: "openai" as const };
   const target = { pid: 512, windowId: 4096, bundleId: "com.apple.TextEdit" };
   const select = desktopWindowLookup(owner);
-  expect(() => select(undefined, owner, "task", "openai")).toThrow("eligible window");
+  expect(() => select(undefined, owner, "task")).toThrow("eligible window");
   expect(() =>
-    select({ ...target, title: "Secret" } as unknown as typeof target, owner, "task", "openai"),
+    select({ ...target, title: "Secret" } as unknown as typeof target, owner, "task"),
   ).toThrow("eligible window");
-  const parsed = parseCommandEnvelope(select(target, owner, "task", "openai"));
+  const parsed = parseCommandEnvelope(select(target, owner, "task"));
   expect(parsed).toMatchObject({
     type: "TaskSteer",
     source: "desktop",
@@ -106,12 +104,12 @@ test("window lookup confirmation sends fixed instruction and strict target witho
   if (parsed.type === "TaskSteer") {
     expect("title" in (parsed.payload.windowLookup ?? {})).toBe(false);
   }
-  expect(() => select(target, owner, "task", "openai")).toThrow("changed");
+  expect(() => select(target, owner, "task")).toThrow("changed");
   for (const changed of [
     undefined,
     { ...owner },
     { ...owner, sessionId: "other" },
-    { ...owner, connectionEpoch: 2 },
+    { ...owner, connectionEpoch: 2, provider: "openai" as const },
   ])
-    expect(() => desktopWindowLookup(owner)(target, changed, "task", "openai")).toThrow("changed");
+    expect(() => desktopWindowLookup(owner)(target, changed, "task")).toThrow("changed");
 });

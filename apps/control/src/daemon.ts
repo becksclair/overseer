@@ -1,4 +1,5 @@
 import { whatsappServer, startWhatsAppSubscriptions } from "./whatsapp-awareness.ts";
+import { WhatsAppAudioReader } from "./whatsapp-audio.ts";
 import { existsSync, readdirSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { parseEnv } from "node:util";
@@ -9,7 +10,6 @@ import { personaLanguage } from "@overseer/personas";
 import {
   DEFAULT_VOICE_LOCALE,
   androidEnrollmentQrSchema,
-  geminiEnabled,
   normalizeConnectorEventsOrigin,
   type VoiceLocale,
 } from "@overseer/protocol";
@@ -106,7 +106,6 @@ import { openDiagnostics } from "./diagnostics.ts";
 import { desktopWindowObservation } from "./mac-window-observation.ts";
 import { sweepSkyCuaObservations } from "./sky-cua-client.ts";
 import { codingWorkerTarget, createCodingWorkerLane, releaseCodingWorkers } from "./worker-lane.ts";
-import { createGeminiEphemeralTokenIssuer } from "./gemini-ephemeral-token.ts";
 import { controlListener, phoneErrandVault, StartupError } from "./daemon-config.ts";
 import { overseerLedgerPath } from "./project-directory.ts";
 import { LazyT3OperatorManager } from "./t3-operator-manager.ts";
@@ -1297,12 +1296,6 @@ async function startDaemon(
         },
       })
     : undefined;
-  // Gemini is switched off unless OVERSEER_ENABLE_GEMINI=1; off, no token issuer is created.
-  const gemini = geminiEnabled(process.env);
-  const createGeminiEphemeralToken =
-    gemini && process.env.GEMINI_API_KEY
-      ? createGeminiEphemeralTokenIssuer({ apiKey: process.env.GEMINI_API_KEY })
-      : undefined;
   const { token, publish: publishControlToken } = await resolveControlToken({
     environmentToken: process.env.OVERSEER_CONTROL_TOKEN,
     port,
@@ -1338,6 +1331,13 @@ async function startDaemon(
   // Computer use checks its images on the Fireworks request, so no other provider runs it.
   const computerUse = () =>
     operators.brainChoices().some(({ provider }) => provider === FOREGROUND_PROVIDER);
+  const whatsappAudio = new WhatsAppAudioReader({
+    ledger,
+    call: (tool, args, signal) =>
+      pluginMcpPool.callReadOnlyTool(whatsappServer, tool, args, { signal, includeFile: true }),
+    enabled: () => ledger.plugins.getInstallation(whatsappServer.plugin)?.enabled === true,
+    onError: (error) => console.error("WhatsApp audio read failed:", errorMessage(error)),
+  });
   const runtime = await createOperatorRuntime({
     phoneCallLearning,
     // A packaged Mac never falls back to the separate snapshot model, even when
@@ -1445,6 +1445,7 @@ async function startDaemon(
       if (result.isError) throw new Error("WhatsApp read failed");
       return result.data;
     },
+    readWhatsAppAudio: (itemId) => whatsappAudio.read(itemId),
     connectorEvents,
     onePassword,
     phoneLinePassphrase,
@@ -1769,8 +1770,6 @@ async function startDaemon(
     exchangeAndroidEnrollment: (request) => ledger.enrollAndroidDevice(request),
     listAndroidDevices: () => ledger.androidDevices(),
     revokeAndroidDevice: (deviceId) => ledger.revokeAndroidDevice(deviceId),
-    createGeminiEphemeralToken,
-    geminiEnabled: gemini,
     backgroundChecksEnabled: process.env.OVERSEER_BACKGROUND_CHECKS !== "0",
     backgroundReads: brainBackgroundReads(
       brain.manager,
@@ -1836,6 +1835,7 @@ async function startDaemon(
   );
   connectorEvents.start();
   const stopWhatsApp = startWhatsAppSubscriptions(ledger, connectorEvents, pluginManager);
+  whatsappAudio.start();
 
   if (enrollmentQr) {
     const origin = enrollmentQr.origin
@@ -1915,6 +1915,7 @@ async function startDaemon(
     closing = true;
     shutdown.abort();
     stopWhatsApp();
+    whatsappAudio.close();
     businesses?.[Symbol.dispose]();
     obsidian?.[Symbol.dispose]();
     dashboard?.[Symbol.dispose]();

@@ -28,7 +28,7 @@ import { useChatPreferences } from "./preferences.tsx";
 import { SubagentRow } from "./subagent.tsx";
 import "./timeline.css";
 
-export { showQuarantinedHistory } from "./quarantined-history.ts";
+export { readOnlyReason, showReadOnlyHistory } from "./read-only-history.ts";
 export { mountChatPreferences, readChatPreferences } from "./preferences.tsx";
 
 export type {

@@ -67,7 +67,7 @@ test("matches a recording only by exact provider and voice ID", () => {
   }
   expect(new Set(RECORDED.map((id) => clip(id).source)).size).toBe(6);
 
-  expect(voiceClip("gemini", "marin")).toBeUndefined();
+  expect(voiceClip("other", "marin")).toBeUndefined();
   expect(voiceClip("openai", "Marin")).toBeUndefined();
   expect(voiceClip("openai", "Velvet Alto")).toBeUndefined();
   expect(voiceClip("openai", "coral")).toBeUndefined();

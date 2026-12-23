@@ -49,6 +49,7 @@ function bridge(overrides: Partial<DesktopPhoneInboxBridge> = {}): DesktopPhoneI
     }),
     review: async () => ({ available: true, body: { ok: true } }),
     remove: async () => ({ available: true, body: { ok: true } }),
+    audio: async () => ({ available: true, body: { data: "T2dnUw==" } }),
     ...overrides,
   };
 }
@@ -69,6 +70,16 @@ describe("createDesktopPhoneInboxApi", () => {
         bridge({ getSnapshot: async () => ({ available: true, body: { items: [] } }) }),
       ).getSnapshot(),
     ).rejects.toThrow("Invalid phone inbox snapshot from daemon.");
+  });
+
+  it("decodes audio and surfaces the daemon's reason when it cannot load", async () => {
+    const api = createDesktopPhoneInboxApi(bridge());
+    expect(new TextDecoder().decode(await api.audio("inbox_1"))).toBe("OggS");
+    await expect(
+      createDesktopPhoneInboxApi(
+        bridge({ audio: async () => ({ available: false, reason: "WhatsApp is offline." }) }),
+      ).audio("inbox_1"),
+    ).rejects.toThrow("WhatsApp is offline.");
   });
 
   it("requires a single-use nonce and validates reply requests before calling the bridge", async () => {

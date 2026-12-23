@@ -4,9 +4,9 @@
 
 Overseer bundles two repository-owned persona packages under `packages/personas/personas`: neutral
 Base and personal Sky. Each package contains a strict `persona.json`, `live.md`, and `operator.md`.
-The current selectable packages are revision 3. Both use OpenAI voice `marin` and Gemini voice
-`Kore`; voice selection remains package metadata so later revisions may diverge without changing the
-wire schema.
+The current selectable packages are revision 3. Each names one voice
+per [voice provider](voice-providers.md); voice selection remains package metadata so later revisions
+may diverge without changing the wire schema.
 
 The daemon loads packages once at startup. It rejects invalid UTF-8, NULs, missing or oversized
 prompts, invalid IDs or voices, duplicate IDs, path traversal, reserved Overseer context delimiters,
@@ -48,9 +48,7 @@ Persona-authored projections are composed with immutable code-owned contracts:
 `ContextSnapshot` is a separate, bounded, tagged background plane appended only after the effective
 live instructions. It never becomes part of a persona package or operator prompt.
 
-OpenAI call creation uses the snapshotted effective live prompt and OpenAI voice. Gemini's owning
-client receives the effective live prompt and Gemini voice and applies them through
-`systemInstruction` and `generationConfig.speechConfig`. Every OpenCode `promptAsync` path—initial
+OpenAI call creation uses the snapshotted effective live prompt and OpenAI voice. Every OpenCode `promptAsync` path—initial
 delegation, active steer, and coordinator report—uses the snapshotted effective operator prompt as
 its `system` value. OpenCode session metadata records persona ID, revision, and prompt hash; a binding
 whose metadata conflicts with the ledger snapshot fails closed.

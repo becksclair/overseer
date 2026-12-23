@@ -100,6 +100,58 @@ describe("createAndroidPhoneInboxClient", () => {
     expect(sent.map((v) => v.action)).toEqual(["get", "get", "unlock"]);
     expect(sent[2]).toMatchObject({ nonce });
   });
+  it("joins a snapshot sent in parts", async () => {
+    const second = { ...snapshot.items[0]!, itemId: "inbox_2", dedupeKey: "call:2" };
+    const client = createAndroidPhoneInboxClient({
+      send: async ({ requestId }) => {
+        const part = { type: "phone_inbox.response", requestId, ok: true, action: "get" };
+        client.handleMessage({
+          ...part,
+          snapshot: { ...snapshot, pendingDecisions: [] },
+          more: true,
+        });
+        client.handleMessage({ ...part, snapshot: { ...snapshot, items: [second] } });
+        return { sent: true };
+      },
+    });
+    expect(await client.getSnapshot()).toEqual({
+      ...snapshot,
+      items: [snapshot.items[0]!, second],
+    });
+  });
+  it("joins audio sent in parts and reports a failed download without a rejection", async () => {
+    const recording = new TextEncoder().encode("OggS voice note");
+    const offsets: number[] = [];
+    let rejected = false;
+    const client = createAndroidPhoneInboxClient({
+      onRejected: () => {
+        rejected = true;
+      },
+      send: async (message) => {
+        if (message.action !== "audio") throw new Error("Unexpected request");
+        offsets.push(message.offset);
+        const end = message.offset + 6;
+        client.handleMessage({
+          type: "phone_inbox.response",
+          requestId: message.requestId,
+          ok: true,
+          action: "audio",
+          audio:
+            message.itemId === "missing"
+              ? { reason: "WhatsApp is offline." }
+              : {
+                  data: btoa(String.fromCharCode(...recording.subarray(message.offset, end))),
+                  ...(end < recording.length && { nextOffset: end }),
+                },
+        });
+        return { sent: true };
+      },
+    });
+    expect(await client.audio("inbox_1")).toEqual(recording);
+    expect(offsets).toEqual([0, 6, 12]);
+    await expect(client.audio("missing")).rejects.toThrow("WhatsApp is offline.");
+    expect(rejected).toBe(false);
+  });
   it("validates and routes get, reply, review, and remove through private WS frames", async () => {
     const sent: PhoneInboxWsRequest[] = [];
     let nextId = 1;

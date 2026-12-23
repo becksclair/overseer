@@ -1,5 +1,5 @@
 // The desktop app's Electron main process: the window, the authenticated control-socket bridge to
-// overseerd, the Gemini host, and the IPC the renderer calls.
+// overseerd and the IPC the renderer calls.
 import {
   app,
   BrowserWindow,
@@ -41,17 +41,10 @@ import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import WebSocketClient from "ws";
-import { createBoundedGeminiSocket } from "./gemini-main-host.ts";
-import {
-  DesktopGeminiCoordinator,
-  GeminiContextSnapshotStage,
-  type DesktopControlIdentity,
-} from "./gemini-main-coordinator.ts";
 import {
   installDesktopDisplayMediaHandler,
   isCurrentControlRecord,
   permitsDesktopMedia,
-  requireDaemonGemini,
 } from "./desktop-host-policy.ts";
 import { createMainDisplayMediaCoordinator } from "./display-media-picker.ts";
 import {
@@ -64,7 +57,6 @@ import {
   type BubbleSnapshotState,
   type VoiceBubbleController,
 } from "./voice-bubble-main.ts";
-import { desktopDeliveryRoute, forwardStagedDesktopDelivery } from "./desktop-delivery-router.ts";
 import {
   developmentRendererPage,
   permitsDevelopmentNavigation,
@@ -133,12 +125,10 @@ import {
   PhoneInboxSnapshotSchema,
   problemReportRequestSchema,
   problemReportResultSchema,
-  parseClientDeliveryControlServerMessage,
+  providerSchema,
   reminderAckPath,
   reminderResumeRequest,
-  type ClientDelivery,
-  type ClientDeliveryReceipt,
-  type GeminiControlClientMessage,
+  type OwningClientSession,
 } from "@overseer/protocol";
 
 type ControlSendResult = {
@@ -159,9 +149,8 @@ type ControlSocketRecord = {
   clientId: string;
   ownedDesktop: boolean;
   pending: Map<string, PendingControlCommand>;
-  identity?: DesktopControlIdentity;
+  identity?: Pick<OwningClientSession, "sessionId" | "connectionEpoch">;
   openaiDataChannelId?: number;
-  pendingGeminiSessionRaw: string | undefined;
 };
 
 type ControlHttpResult =
@@ -324,7 +313,6 @@ let displayedSessionId: string | undefined;
 let activeRegionCaptureHandler:
   | (() => Promise<{ available: boolean; reason?: string }>)
   | undefined;
-const geminiContextStage = new GeminiContextSnapshotStage();
 
 function settlePending(record: ControlSocketRecord, result: ControlSendResult) {
   for (const pending of record.pending.values()) {
@@ -527,7 +515,6 @@ async function captureConversationDesignQa(window: BrowserWindow) {
 }
 
 function closeControl(webContentsId: number) {
-  geminiContextStage.clear(webContentsId);
   // The camera belongs to the connection it began on.
   void cameraByWindow.get(webContentsId)?.stop("connection-changed");
   const record = controlSockets.get(webContentsId);
@@ -543,41 +530,6 @@ function closeControl(webContentsId: number) {
   snapshotUiByWindow.get(webContentsId)?.reset();
   bubbleByWindow.get(webContentsId)?.setCompact(false);
 }
-
-function closeGemini(webContentsId: number) {
-  geminiCoordinator.close(webContentsId);
-}
-
-function sendGeminiControl(webContentsId: number, message: GeminiControlClientMessage) {
-  const record = controlSockets.get(webContentsId);
-  if (!record || record.socket.readyState !== WebSocketClient.OPEN || !record.identity)
-    return false;
-  const payload = JSON.stringify(message);
-  if (payload.length > 256 * 1024) return false;
-  try {
-    record.socket.send(payload);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-const geminiCoordinator = new DesktopGeminiCoordinator({
-  environment: process.env,
-  socketFactory: (url) =>
-    createBoundedGeminiSocket(
-      new WebSocketClient(url, {
-        handshakeTimeout: 8_000,
-        maxPayload: 1024 * 1024,
-      }),
-    ),
-  currentControlIdentity: (webContentsId) => controlSockets.get(webContentsId)?.identity,
-  sendControl: sendGeminiControl,
-  createLogicalCallId: () => crypto.randomUUID(),
-  consumeStagedContextSnapshot: (webContentsId, identity) =>
-    geminiContextStage.consume(webContentsId, identity),
-  clearStagedContextSnapshot: (webContentsId) => geminiContextStage.clear(webContentsId),
-});
 
 function controlRoute() {
   if (remoteRoute) return remoteRoute;
@@ -1553,6 +1505,22 @@ function createWindow() {
       body: JSON.stringify(request),
     });
   });
+  window.webContents.ipc.handle("phone-inbox-audio", (event, body) => {
+    if (!fromDesktopPage(event)) {
+      return {
+        available: false,
+        reason: "WhatsApp audio is only available from the desktop window.",
+      };
+    }
+    const request = parsePhoneInboxItemRequest(body);
+    if (!request) return { available: false, reason: "Invalid phone inbox item request." };
+    return controlHttpRequest("/v1/phone-inbox/audio", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(request),
+      signal: AbortSignal.timeout(60_000),
+    });
+  });
   window.webContents.ipc.handle("phone-inbox-remove", (event, body) => {
     if (!fromDesktopPage(event)) {
       return {
@@ -1600,14 +1568,12 @@ function createWindow() {
       if (snapshotClearTimer) clearTimeout(snapshotClearTimer);
       displayMediaCoordinator.clearActiveSource();
       void cameraHost.stop("window-closed");
-      closeGemini(ownerWebContentsId);
       closeControl(ownerWebContentsId);
     },
     onOwnerRendererGone: () => {
       if (snapshotClearTimer) clearTimeout(snapshotClearTimer);
       displayMediaCoordinator.clearActiveSource();
       void cameraHost.stop("window-closed");
-      closeGemini(ownerWebContentsId);
       closeControl(ownerWebContentsId);
     },
   });
@@ -1664,7 +1630,7 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
     (bootstrap.mode !== "start" && bootstrap.mode !== "resume") ||
     typeof bootstrap.sessionId !== "string" ||
     !bootstrap.sessionId ||
-    (bootstrap.provider !== "openai" && bootstrap.provider !== "gemini") ||
+    !providerSchema.safeParse(bootstrap.provider).success ||
     typeof bootstrap.clientId !== "string" ||
     !bootstrap.clientId ||
     !Number.isInteger(bootstrap.afterSequence) ||
@@ -1672,8 +1638,6 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
   )
     return { available: false, reason: "invalid control bootstrap" };
 
-  if (geminiCoordinator.hasDifferentSession(event.sender.id, bootstrap.sessionId))
-    closeGemini(event.sender.id);
   closeControl(event.sender.id);
   const ownedDesktop = Boolean(
     ownsDaemon &&
@@ -1709,7 +1673,6 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
     clientId: bootstrap.clientId,
     ownedDesktop,
     pending: new Map(),
-    pendingGeminiSessionRaw: undefined,
   };
   const callDevice = desktopCallDevice();
   controlSockets.set(event.sender.id, record);
@@ -1865,68 +1828,6 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
       }
       return;
     }
-    // Main consumes private Gemini snapshots; sanitized work projections continue to the renderer.
-    try {
-      const deliveryMessage = parseClientDeliveryControlServerMessage(message);
-      const deliveries: ClientDelivery[] =
-        deliveryMessage.type === "client.delivery"
-          ? [deliveryMessage.delivery]
-          : deliveryMessage.type === "client.delivery.batch"
-            ? deliveryMessage.batch.deliveries
-            : [];
-      if (deliveries.length) {
-        const identity = record.identity;
-        if (!identity)
-          throw new Error("Gemini context delivery arrived before control authentication");
-        let contextStaged = false;
-        for (const delivery of deliveries) {
-          if (desktopDeliveryRoute(delivery) === "context") {
-            geminiContextStage.stage(event.sender.id, delivery, identity, record.clientId);
-            contextStaged = true;
-          }
-        }
-        if (!event.sender.isDestroyed())
-          forwardStagedDesktopDelivery({
-            deliveryRaw: raw,
-            contextStaged,
-            pendingGeminiSessionRaw: record.pendingGeminiSessionRaw,
-            send: (outgoingRaw) => event.sender.send("control-message", outgoingRaw),
-            clearPendingGeminiSession: () => {
-              record.pendingGeminiSessionRaw = undefined;
-            },
-          });
-        return;
-      }
-      if (deliveryMessage.type === "client.delivery.receipt") {
-        const receipt: ClientDeliveryReceipt = deliveryMessage.receipt;
-        if (
-          receipt.owner !== "desktop" ||
-          receipt.recipientId !== record.clientId ||
-          !record.identity ||
-          receipt.voiceSessionId !== record.identity.sessionId ||
-          receipt.connectionEpoch !== record.identity.connectionEpoch
-        )
-          throw new Error("Gemini context delivery receipt is stale or mismatched");
-        try {
-          geminiContextStage.validateReceipt(event.sender.id, receipt);
-        } catch {
-          // A receipt may acknowledge renderer-owned work-status delivery without a context snapshot.
-        }
-        if (!event.sender.isDestroyed()) event.sender.send("control-message", raw);
-        return;
-      }
-    } catch (error) {
-      if (
-        message?.type === "client.delivery" ||
-        message?.type === "client.delivery.batch" ||
-        message?.type === "client.delivery.receipt"
-      ) {
-        console.warn(
-          `Ignoring invalid Gemini client delivery: ${error instanceof Error ? error.message : String(error)}`,
-        );
-        return;
-      }
-    }
     if (
       message?.type === "session" &&
       typeof message.sessionId === "string" &&
@@ -1936,20 +1837,10 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
       record.identity = {
         sessionId: message.sessionId,
         connectionEpoch: message.connectionEpoch,
-        livePersona: message.livePersona,
       };
       record.openaiDataChannelId = message.openaiDataChannelId;
       void cameraByWindow.get(event.sender.id)?.reconcile();
       bubbleByWindow.get(event.sender.id)?.setCompact(false);
-      geminiCoordinator.controlConnected(
-        event.sender.id,
-        message.sessionId,
-        message.connectionEpoch,
-      );
-      if (message.provider === "gemini") {
-        record.pendingGeminiSessionRaw = raw;
-        return;
-      }
     }
     if (message?.type === "computer-use.state") {
       const compact = resolveBubbleCompactFromControlMessage(message, {
@@ -1965,13 +1856,6 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
       message.event?.sessionId === record.identity?.sessionId
     ) {
       bubbleByWindow.get(event.sender.id)?.setCompact(false);
-    }
-    if (
-      message?.type === "gemini.tool.result" ||
-      message?.type === "gemini.standing-instructions"
-    ) {
-      geminiCoordinator.acceptControlMessage(event.sender, message);
-      return;
     }
     if (message?.type === "command" && typeof message.commandId === "string") {
       const pending = record.pending.get(message.commandId);
@@ -2015,8 +1899,6 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
       void cameraByWindow.get(event.sender.id)?.stop("connection-changed");
       snapshotUiByWindow.get(event.sender.id)?.reset();
       bubbleByWindow.get(event.sender.id)?.setCompact(false);
-      if (record.identity)
-        geminiCoordinator.controlDisconnected(event.sender.id, record.identity.connectionEpoch);
       if (!event.sender.isDestroyed())
         event.sender.send(
           "control-status",
@@ -2167,7 +2049,6 @@ ipcMain.handle("control-send", (event, message) => {
 });
 
 ipcMain.handle("control-disconnect", (event) => {
-  closeGemini(event.sender.id);
   closeControl(event.sender.id);
   return { disconnected: true };
 });
@@ -2178,11 +2059,6 @@ ipcMain.handle("microphone-access", () =>
     ? { granted: true, synthetic: true }
     : resolveMicrophoneAccess(process.platform, systemPreferences),
 );
-ipcMain.handle("voice-provider", async () => {
-  const configuration = geminiCoordinator.publicConfiguration();
-  if (configuration.provider !== "gemini" || !configuration.available) return configuration;
-  return requireDaemonGemini(configuration, await controlHttpRequest("/v1/settings/capabilities"));
-});
 ipcMain.handle("service-health", () => controlHealth());
 
 ipcMain.handle("open-chat-link", (event, value) => {
@@ -2449,19 +2325,6 @@ ipcMain.handle("bookmarks-clear", (event) => {
       },
     },
   );
-});
-
-ipcMain.handle("gemini-start", async (event, identity) => {
-  return geminiCoordinator.start(event.sender, identity);
-});
-
-ipcMain.handle("gemini-send-audio", (event, audio) => {
-  return geminiCoordinator.sendAudio(event.sender.id, audio);
-});
-
-ipcMain.handle("gemini-close", (event) => {
-  closeGemini(event.sender.id);
-  return { closed: true };
 });
 
 ipcMain.handle("session-operator-model", (_event, sessionId: string, choice?: unknown) =>

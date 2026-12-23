@@ -56,9 +56,6 @@ jobs:
       - run: bun run test --shard=${{ matrix.shard }}/6
         env:
           TMPDIR: ${{ runner.temp }}/overseer-tests
-          # Gemini stays off by default; CI turns it on so the opt-in Gemini tests run too.
-          # They use synthetic fixtures only, and no Gemini credential is set.
-          OVERSEER_ENABLE_GEMINI: "1"
 
   proofs:
     name: Dispatch, startup and transport

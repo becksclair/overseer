@@ -153,7 +153,6 @@ import type {
 } from "@overseer/provider-openai";
 import {
   DEFAULT_TRUST_TIER,
-  GEMINI_CONTROL_LIMITS,
   PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS,
   REDACTED_PASSPHRASE_MARKER,
   withOperatorOption,
@@ -165,8 +164,6 @@ import {
   type ContextSnapshot,
   type EventEnvelope,
   type DisplayAsset,
-  type GeminiControlClientMessage,
-  type GeminiControlServerMessage,
   type OpenAiSpeechEagerness,
   type PhoneAuthState,
   type PhoneCallDirection,
@@ -508,32 +505,10 @@ const SEND_BACK = {
     voice: "finishing",
   },
 } as const;
-type GeminiToolName = GeminiControlServerMessage["name"];
-type GeminiMessageFor<N extends GeminiToolName> = Extract<GeminiControlServerMessage, { name: N }>;
-type GeminiTerminalResult = GeminiMessageFor<"delegate_to_operator">["result"];
-type GeminiConnection = {
-  connectionEpoch: number;
-  logicalCallId: string;
-  generation: number;
-  state: "ready" | "reconnectable" | "closed";
-  /** Immutable session-event cursor captured when the transport became terminally closed. */
-  closedAtEventSequence?: number;
-  pendingEnd?: {
-    reason: string;
-    waitingForResult: boolean;
-    due?: boolean;
-    timer?: ReturnType<typeof setTimeout>;
-  };
-  calls: Map<
-    string,
-    {
-      generation: number;
-      name: GeminiControlServerMessage["name"];
-      instruction?: string;
-      result?: GeminiControlServerMessage["result"];
-    }
-  >;
-};
+type TerminalOutput =
+  | { status: "completed"; summary?: string }
+  | { status: "failed"; code: string; message: string; retryable: boolean }
+  | { status: "cancelled"; reason?: string };
 
 export type OperatorRuntimeOptions = Omit<
   ControlServiceOptions,
@@ -904,6 +879,7 @@ export type OperatorRuntimeOptions = Omit<
   judgeErrand?: import("@overseer/provider-openai").ErrandJudge;
   whatsappRead?: WhatsAppRead;
   whatsappEnabled?: () => boolean | undefined;
+  readWhatsAppAudio?: (itemId: string) => Promise<Buffer>;
   backgroundChecksEnabled?: boolean;
   /** How long one background check may take before it is aborted. */
   quietPrepTimeoutMs?: number;
@@ -1245,7 +1221,7 @@ function voiceSummary(ledger: Ledger, sessionId: string, text: string): string {
   }
 }
 
-function normalizedTerminalOutput(ledger: Ledger, event: EventEnvelope): GeminiTerminalResult {
+function normalizedTerminalOutput(ledger: Ledger, event: EventEnvelope): TerminalOutput {
   switch (event.type) {
     case "TaskCompleted":
       return {
@@ -2461,7 +2437,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     string,
     { connectionEpoch: number; originEventSequence: number; recoveryIntent?: AndroidCallIntent }
   >();
-  const geminiConnections = new Map<string, GeminiConnection>();
   type RegisteredPhoneTrustSession = {
     gate: PhoneTrustGate;
     phoneBindings?: readonly (OperatorToolBinding | undefined)[];
@@ -3083,10 +3058,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const delegation = ledger.delegationForTask(event.sessionId, event.taskId);
     const binding = ledger.operatorGeneration(event.sessionId);
     if (!delegation?.terminalEventSequence || !binding) return;
-    const activeGemini = geminiConnections.get(event.sessionId);
-    const closedGemini =
-      activeGemini?.state === "closed" &&
-      activeGemini.logicalCallId === delegation.providerSessionId;
     const closedCall = closedOpenAiCalls.get(delegation.providerSessionId);
     ledger.createLateOutcomeCandidate({
       candidateId: `late-outcome:${delegation.delegationId}:${delegation.terminalEventSequence}`,
@@ -3102,19 +3073,15 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       originCallExpired: true,
       originEventSequence:
         originEventSequence ??
-        (closedGemini ? activeGemini.closedAtEventSequence : undefined) ??
         closedCall?.originEventSequence ??
         Math.max(1, delegation.terminalEventSequence - 1),
     });
     // A provider call may expire while the owning control client remains on the
     // exact active session/binding. Claim and deliver only under that fence;
     // otherwise the hidden candidate remains available to explicit retrieval.
-    const recipientEpoch = closedGemini
-      ? activeGemini.connectionEpoch
-      : (closedCall?.recoveryIntent ?? closedCall)?.connectionEpoch;
+    const recipientEpoch = (closedCall?.recoveryIntent ?? closedCall)?.connectionEpoch;
     const recoveryIntent = closedCall?.recoveryIntent;
     const sameCallRecovery =
-      !closedGemini &&
       recoveryIntent !== undefined &&
       !recoveryIntent.ended &&
       androidCallIntents.get(event.sessionId) === recoveryIntent;
@@ -3143,63 +3110,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       return;
     const delegation = ledger.delegationForTask(event.sessionId, event.taskId);
     if (!delegation || delegation.callbackState !== "eligible") return;
-    const gemini = geminiConnections.get(event.sessionId);
-    if (gemini && gemini.logicalCallId === delegation.providerSessionId) {
-      if (gemini.state === "reconnectable") return;
-      if (gemini.state === "closed") {
-        materializeExpiredTerminal(event);
-        return;
-      }
-      if (!service.hasGeminiRecipient(event.sessionId, gemini.connectionEpoch)) return;
-      const message: GeminiControlServerMessage = {
-        schemaVersion: 1,
-        type: "gemini.tool.result",
-        logicalCallId: gemini.logicalCallId,
-        generation: gemini.generation,
-        providerCallId: delegation.providerCallId,
-        name: "delegate_to_operator",
-        result: normalizedTerminalOutput(ledger, event),
-      };
-      const call = gemini.calls.get(delegation.providerCallId);
-      if (call && call.name === "delegate_to_operator") call.result = message.result;
-      const claimed = ledger.claimDelegationCallback(
-        delegation.delegationId,
-        delegation.sessionId,
-        delegation.providerSessionId,
-        delegation.providerCallId,
-      );
-      if (!claimed) return;
-      try {
-        if (!service.sendGeminiToolResult(event.sessionId, gemini.connectionEpoch, message)) {
-          throw new Error("Gemini control recipient is unavailable");
-        }
-        ledger.completeDelegationCallback(
-          claimed.delegationId,
-          claimed.sessionId,
-          claimed.providerSessionId,
-          claimed.providerCallId,
-        );
-        if (gemini.pendingEnd?.waitingForResult) {
-          const { reason, timer } = gemini.pendingEnd;
-          if (timer) clearTimeout(timer);
-          gemini.pendingEnd = undefined;
-          service.broadcastVoiceCallEnded(event.sessionId, {
-            connectionEpoch: gemini.connectionEpoch,
-            reason,
-            waitForPlayback: true,
-          });
-        }
-      } catch (error) {
-        ledger.markDelegationCallbackIndeterminate(
-          claimed.delegationId,
-          claimed.sessionId,
-          claimed.providerSessionId,
-          claimed.providerCallId,
-        );
-        options.onError?.(error);
-      }
-      return;
-    }
     const openAi = openAiConnections.get(event.sessionId);
     if (!openAi || openAi.providerSessionId !== delegation.providerSessionId) {
       materializeExpiredTerminal(event);
@@ -4073,7 +3983,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         scope: DaemonToolScope;
         trigger: DaemonToolTrigger;
         allowVoicePlugins?: boolean;
-        geminiVoice?: boolean;
         lookup?: DesktopLookup;
         isCurrent?: () => boolean;
         /** Takes the task without the operator. False only when nothing was sent. */
@@ -4299,7 +4208,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                     allowVoicePlugins,
                     currentPhoneTrust,
                     {
-                      geminiVoice: foregroundTools.geminiVoice,
                       voiceSteer: () => claimed.additions?.length ?? 0,
                       ...(claimed.learningOwner && {
                         learnFromPrevious: () => learnFromPrevious(claimed),
@@ -4907,353 +4815,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     // The operator is answering more now, so a finished round's replies are parts again.
     if (slot.task === task) task.finishing = false;
     await notify("steered");
-  };
-
-  const sendGeminiResult = <N extends GeminiToolName>(
-    sessionId: string,
-    connection: GeminiConnection,
-    providerCallId: string,
-    name: N,
-    result: GeminiMessageFor<N>["result"],
-  ) => {
-    const message = {
-      schemaVersion: 1,
-      type: "gemini.tool.result",
-      logicalCallId: connection.logicalCallId,
-      generation: connection.generation,
-      providerCallId,
-      name,
-      result,
-    } as GeminiMessageFor<N>;
-    const sent = service.sendGeminiToolResult(
-      sessionId,
-      connection.connectionEpoch,
-      message as GeminiControlServerMessage,
-    );
-    if (!sent) throw new Error("Gemini control recipient is unavailable");
-  };
-
-  const closeGeminiCall = (sessionId: string, current: GeminiConnection) => {
-    if (current.pendingEnd?.timer) clearTimeout(current.pendingEnd.timer);
-    current.pendingEnd = undefined;
-    current.state = "closed";
-    // Capture the causal anchor exactly once at terminal close. Control reconnects
-    // must not move this origin into a later session-event tail.
-    current.closedAtEventSequence = ledger.sessionEventSequence(sessionId);
-    settleOnHangup(sessionId);
-    const eligible = ledger.eligibleDelegation(sessionId, current.logicalCallId);
-    if (eligible?.terminalEventSequence) {
-      const terminal = ledger
-        .replay(sessionId, eligible.terminalEventSequence - 1)
-        .events.find((event) => event.sequence === eligible.terminalEventSequence);
-      if (terminal) void deliverTerminalCallback(terminal);
-    }
-  };
-
-  const refreshGeminiRules = (sessionId: string, call: GeminiConnection) => {
-    if (call.state !== "ready") return;
-    const instructions = ownerRules(sessionId);
-    if (instructions)
-      service.sendGeminiToolResult(sessionId, call.connectionEpoch, {
-        type: "gemini.standing-instructions",
-        logicalCallId: call.logicalCallId,
-        generation: call.generation,
-        instructions,
-      });
-  };
-  const handleGeminiControl = async (input: {
-    toolContext?: Omit<DaemonToolScope, "taskId" | "dispatchId">;
-    sessionId: string;
-    connectionEpoch: number;
-    owner: "desktop" | "android" | "none" | "operator";
-    message: GeminiControlClientMessage;
-  }): Promise<void> => {
-    ledger.assertCurrentConnection(input.sessionId, "gemini", input.connectionEpoch);
-    const message = input.message;
-    const current = geminiConnections.get(input.sessionId);
-    if (message.type === "gemini.transport.started") {
-      if (!current || current.state === "closed") {
-        if (message.generation !== 1)
-          throw new Error("A new Gemini logical call must start at generation 1");
-        geminiConnections.set(input.sessionId, {
-          connectionEpoch: input.connectionEpoch,
-          logicalCallId: message.logicalCallId,
-          generation: 1,
-          state: "ready",
-          calls: new Map(),
-        });
-      } else if (
-        current.state === "reconnectable" &&
-        current.logicalCallId === message.logicalCallId &&
-        message.generation === current.generation + 1
-      ) {
-        current.connectionEpoch = input.connectionEpoch;
-        current.generation = message.generation;
-        current.state = "ready";
-      } else if (
-        current.state === "ready" &&
-        current.logicalCallId === message.logicalCallId &&
-        current.generation === message.generation
-      ) {
-        return;
-      } else {
-        throw new Error("Gemini transport start is stale or mismatched");
-      }
-      if (input.toolContext)
-        refreshGeminiRules(input.sessionId, geminiConnections.get(input.sessionId)!);
-      const eligible = ledger.eligibleDelegation(input.sessionId, message.logicalCallId);
-      if (eligible?.terminalEventSequence) {
-        const terminal = ledger
-          .replay(input.sessionId, eligible.terminalEventSequence - 1)
-          .events.find((event) => event.sequence === eligible.terminalEventSequence);
-        if (terminal) void deliverTerminalCallback(terminal);
-      }
-      if (current?.state === "ready" && current.pendingEnd?.due) {
-        const { reason, timer } = current.pendingEnd;
-        if (timer) clearTimeout(timer);
-        current.pendingEnd = undefined;
-        service.broadcastVoiceCallEnded(input.sessionId, {
-          connectionEpoch: current.connectionEpoch,
-          reason,
-          waitForPlayback: true,
-        });
-      }
-      return;
-    }
-    if (
-      !current ||
-      current.logicalCallId !== message.logicalCallId ||
-      current.generation !== message.generation
-    )
-      throw new Error("Gemini message is stale or mismatched");
-    if (message.type === "gemini.transport.ended") {
-      if (
-        current.state !== "ready" &&
-        !(current.state === "reconnectable" && !message.reconnectable)
-      ) {
-        if (current.state === (message.reconnectable ? "reconnectable" : "closed")) return;
-        throw new Error("Gemini transport end is stale or mismatched");
-      }
-      if (message.reconnectable) current.state = "reconnectable";
-      else closeGeminiCall(input.sessionId, current);
-      return;
-    }
-    if (current.state !== "ready") throw new Error("Gemini transport is not ready");
-    const seen = current.calls.get(message.providerCallId);
-    if (seen) {
-      const instruction =
-        message.name === "cancel_operator_task" || message.name === "submit_task_draft"
-          ? undefined
-          : message.name === "end_voice_call"
-            ? message.arguments.reason
-            : message.arguments.instruction;
-      if (
-        seen.name !== message.name ||
-        seen.instruction !== instruction ||
-        seen.generation >= message.generation
-      )
-        throw new Error("Duplicate or mismatched Gemini tool call");
-      seen.generation = message.generation;
-      if (seen.result)
-        sendGeminiResult(input.sessionId, current, message.providerCallId, seen.name, seen.result);
-      return;
-    }
-    if (current.calls.size >= GEMINI_CONTROL_LIMITS.retainedCallReceipts)
-      throw new Error("Gemini tool-call receipt capacity is exhausted");
-    current.calls.set(message.providerCallId, {
-      generation: message.generation,
-      name: message.name,
-      ...(message.name === "cancel_operator_task" || message.name === "submit_task_draft"
-        ? {}
-        : message.name === "end_voice_call"
-          ? message.arguments.reason !== undefined
-            ? { instruction: message.arguments.reason }
-            : {}
-          : { instruction: message.arguments.instruction }),
-    });
-
-    if (message.name === "end_voice_call") {
-      const result = { status: "ending" } as const;
-      current.calls.get(message.providerCallId)!.result = result;
-      sendGeminiResult(input.sessionId, current, message.providerCallId, message.name, result);
-      const reason = message.arguments.reason ?? "Assistant ended the voice call";
-      const outcome = requestVoiceCallEnd({
-        sessionId: input.sessionId,
-        reason,
-        waitForResult: false,
-      });
-      note("voice_call.tool", {
-        session: input.sessionId,
-        name: endVoiceCallToolName,
-        sessionId: input.sessionId,
-        at: new Date().toISOString(),
-        outcome: outcome.ok ? "completed" : "denied",
-        reason,
-        ...(outcome.ok ? {} : { detail: outcome.reason }),
-      });
-      return;
-    }
-
-    if (message.name === "submit_task_draft") {
-      // Drafts are deliberately acknowledged without entering the command ledger.
-      // The owning client must independently render and arm the exact pending request.
-      const result = { status: "draft_received" } as const;
-      const binding = ledger.operatorGeneration(input.sessionId);
-      const pending = slot.task
-        ? ledger.pendingTaskRequest(input.sessionId, slot.task.taskId)
-        : null;
-      if (
-        !slot.task ||
-        !binding ||
-        !pending ||
-        pending.requestId !== message.arguments.request_id ||
-        pending.kind !== message.arguments.kind
-      )
-        throw new Error("Task draft does not match the daemon-authoritative pending request");
-      if (slot.task && binding)
-        service.sendVoiceNativeDraft(input.sessionId, input.connectionEpoch, {
-          kind: message.arguments.kind,
-          fence: {
-            requestId: message.arguments.request_id,
-            taskId: slot.task.taskId,
-            sessionId: input.sessionId,
-            connectionEpoch: input.connectionEpoch,
-            providerGeneration: message.generation,
-            threadGeneration: binding.threadGeneration,
-            contextEpoch: binding.contextEpoch,
-            owner: input.owner === "android" ? "android" : "desktop",
-          },
-          draft:
-            message.arguments.kind === "question"
-              ? { kind: "question", answers: message.arguments.answers ?? [] }
-              : {
-                  kind: "approval",
-                  decision: message.arguments.decision ?? "deny",
-                  response: message.arguments.response,
-                },
-        });
-      current.calls.get(message.providerCallId)!.result = result;
-      sendGeminiResult(input.sessionId, current, message.providerCallId, message.name, result);
-      return;
-    }
-
-    if (message.name === "steer_operator") {
-      const task = slot.task;
-      if (!task || task.state !== "active" || task.sessionId !== input.sessionId)
-        throw new Error("No matching active task to steer");
-      const delegation = ledger.delegationForTask(task.sessionId, task.taskId);
-      if (
-        !delegation ||
-        delegation.callbackState !== "waiting_terminal" ||
-        delegation.providerSessionId !== message.logicalCallId
-      )
-        throw new Error("No matching active delegation to steer");
-      const committed = ledger.commitDelegationSteer({
-        steerId: crypto.randomUUID(),
-        sessionId: task.sessionId,
-        delegationId: delegation.delegationId,
-        taskId: task.taskId,
-        providerSessionId: message.logicalCallId,
-        providerCallId: message.providerCallId,
-        connectionEpoch: input.connectionEpoch,
-        instruction: message.arguments.instruction,
-      });
-      if (committed.duplicate) throw new Error("Duplicate Gemini steer call");
-      await dispatchSteer(committed.steer, false);
-      if (
-        ledger.delegationSteerForProviderCall(
-          input.sessionId,
-          message.logicalCallId,
-          message.providerCallId,
-        )?.state !== "completed"
-      )
-        throw new Error("Gemini steer did not complete");
-      const result = { status: "steered" } as const;
-      current.calls.get(message.providerCallId)!.result = result;
-      sendGeminiResult(input.sessionId, current, message.providerCallId, message.name, result);
-      return;
-    }
-    if (message.name === "cancel_operator_task") {
-      const task = slot.task;
-      if (!task || task.sessionId !== input.sessionId)
-        throw new Error("No matching active task to cancel");
-      const commandId = crypto.randomUUID();
-      const command: CommandEnvelope = {
-        protocolVersion: 1,
-        sessionId: input.sessionId,
-        provider: "gemini",
-        connectionEpoch: input.connectionEpoch,
-        eventId: crypto.randomUUID(),
-        commandId,
-        taskId: task.taskId,
-        source: "gemini",
-        ingestionPolicy: "eligible",
-        createdAt: new Date().toISOString(),
-        type: "TaskCancel",
-        payload: { reason: "User explicitly requested cancellation by voice" },
-      };
-      ledger.commitCommand(command, decide, service.publish);
-      const pending = ledger.pendingOperatorAction(commandId);
-      if (!pending) throw new Error(`Missing operator action ${commandId}`);
-      await dispatchControl(pending);
-      const result = { status: "cancellation_requested" } as const;
-      current.calls.get(message.providerCallId)!.result = result;
-      sendGeminiResult(input.sessionId, current, message.providerCallId, message.name, result);
-      return;
-    }
-    if (
-      ledger.delegationForProviderCall(
-        input.sessionId,
-        message.logicalCallId,
-        message.providerCallId,
-      )
-    )
-      throw new Error("Duplicate Gemini delegation call");
-    const delegationId = crypto.randomUUID();
-    const delegatedTaskId = crypto.randomUUID();
-    const commandId = crypto.randomUUID();
-    const command: CommandEnvelope = {
-      protocolVersion: 1,
-      sessionId: input.sessionId,
-      provider: "gemini",
-      connectionEpoch: input.connectionEpoch,
-      eventId: crypto.randomUUID(),
-      commandId,
-      taskId: delegatedTaskId,
-      source: "gemini",
-      ingestionPolicy: "eligible",
-      createdAt: new Date().toISOString(),
-      type: "TaskSteer",
-      payload: { instruction: message.arguments.instruction },
-    };
-    ledger.commitCommand(command, decide, service.publish, {
-      delegationId,
-      sessionId: input.sessionId,
-      taskId: delegatedTaskId,
-      commandId,
-      providerSessionId: message.logicalCallId,
-      providerCallId: message.providerCallId,
-    });
-    const pending = ledger.taskDispatchForCommand(commandId);
-    if (!pending) throw new Error(`Missing task dispatch ${commandId}`);
-    const toolContext = input.toolContext;
-    const isCurrentCall = () =>
-      geminiConnections.get(input.sessionId) === current &&
-      current.state === "ready" &&
-      current.generation === message.generation &&
-      current.connectionEpoch === input.connectionEpoch &&
-      current.connectionEpoch === toolContext?.connectionEpoch;
-    await dispatchPending(pending, {
-      foregroundTools:
-        toolContext && isCurrentCall()
-          ? {
-              scope: { ...toolContext, taskId: delegatedTaskId, dispatchId: commandId },
-              trigger: "read-only",
-              geminiVoice: true,
-              isCurrent: isCurrentCall,
-            }
-          : undefined,
-    });
   };
 
   const snapshots = options.snapshots ?? new SnapshotStore({ maxPerSession: 3 });
@@ -5936,17 +5497,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   const isVoiceCallActive = (sessionId: string): boolean => {
     if (isPhoneCallSessionId(sessionId)) return false;
     const openAi = openAiConnections.get(sessionId);
-    if (
+    return (
       openAi?.state === "ready" &&
       (options.openAiRealtime?.isCallActive?.({
         voiceSessionId: sessionId,
         providerSessionId: openAi.providerSessionId,
       }) ??
         true)
-    ) {
-      return true;
-    }
-    return geminiConnections.get(sessionId)?.state === "ready";
+    );
   };
   const requestVoiceCallEnd = (input: VoiceCallEndRequest): VoiceCallEndOutcome => {
     const { sessionId } = input;
@@ -5989,36 +5547,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       } else {
         openAi.endingReason = reason;
         finalizeOpenAiEnd();
-      }
-      return { ok: true, ending: true, reason };
-    }
-    const gemini = geminiConnections.get(sessionId);
-    if (gemini?.state === "ready") {
-      const finalizeGeminiEnd = () => {
-        if (geminiConnections.get(sessionId) !== gemini) return;
-        if (gemini.pendingEnd?.timer) clearTimeout(gemini.pendingEnd.timer);
-        if (gemini.state === "reconnectable") {
-          gemini.pendingEnd = { reason, waitingForResult: false, due: true };
-          return;
-        }
-        gemini.pendingEnd = undefined;
-        if (gemini.state !== "ready") return;
-        service.broadcastVoiceCallEnded(sessionId, {
-          connectionEpoch: gemini.connectionEpoch,
-          reason,
-          waitForPlayback: true,
-        });
-      };
-      if (waitForResult && !gemini.pendingEnd?.due) {
-        if (!gemini.pendingEnd) {
-          gemini.pendingEnd = {
-            reason,
-            waitingForResult: true,
-            timer: setTimeout(finalizeGeminiEnd, 8_000),
-          };
-        }
-      } else {
-        finalizeGeminiEnd();
       }
       return { ok: true, ending: true, reason };
     }
@@ -6074,7 +5602,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       ...options,
       ledger,
       onStandingInstructionsChanged() {
-        for (const [id, call] of geminiConnections) refreshGeminiRules(id, call);
         for (const [id, connection] of openAiConnections) {
           if (
             connection.state === "closed" ||
@@ -6149,6 +5676,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           },
         };
       },
+      readWhatsAppAudio: options.readWhatsAppAudio,
       answerPhoneDecision: async (reply, isCurrent) => {
         if (!outboundErrands) throw new Error("Phone decision coordinator is not initialized");
         return outboundErrands.answerDecisionCard(reply, isCurrent);
@@ -6696,9 +6224,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           models: provider.models,
         })),
       brainChoices: () => options.operators.brainChoices?.() ?? [],
-      handleGeminiMessage: handleGeminiControl,
-      createGeminiEphemeralToken: options.createGeminiEphemeralToken,
-      geminiEnabled: options.geminiEnabled,
       recordCallConnectLatency: (sample: CallConnectLatencySample) =>
         callConnectLatency.record(sample),
       getCallConnectLatency: (surface?: CallConnectSurface) => ({
@@ -8649,50 +8174,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               activateAnalysisCompanion(session.sessionId, session.connectionEpoch, epoch);
             }
           }
-        }
-        if (session.provider === "gemini") {
-          const connection = geminiConnections.get(session.sessionId);
-          // A notification hangup may have happened while offline. Only a client explicitly
-          // declaring its current call can retire the previous one on this enrolled thread.
-          if (
-            connection &&
-            connection.state !== "closed" &&
-            session.voiceCallId !== undefined &&
-            session.voiceCallId !== connection.logicalCallId
-          )
-            closeGeminiCall(session.sessionId, connection);
-          // A terminal Gemini call is immutable. A control reconnect receives a new
-          // service epoch, but must not rebase the closed call or replay its callback.
-          if (connection && connection.state !== "closed") {
-            connection.connectionEpoch = session.connectionEpoch;
-            const eligible = ledger.eligibleDelegation(session.sessionId, connection.logicalCallId);
-            if (eligible?.terminalEventSequence) {
-              const terminal = ledger
-                .replay(session.sessionId, eligible.terminalEventSequence - 1)
-                .events.find((event) => event.sequence === eligible.terminalEventSequence);
-              if (terminal) void deliverTerminalCallback(terminal);
-            }
-          }
-          const binding = ledger.operatorGeneration(session.sessionId);
-          if (!binding)
-            throw new Error(`Voice session ${session.sessionId} has no active operator binding`);
-          const snapshotRequest = {
-            snapshotId: `gemini-reconstruction:${crypto.randomUUID()}`,
-            voiceSessionId: session.sessionId,
-            connectionEpoch: session.connectionEpoch,
-            expectedThreadGeneration: binding.threadGeneration,
-            expectedContextEpoch: binding.contextEpoch,
-          };
-          const snapshot = ledger.captureContextSnapshot(snapshotRequest).snapshot;
-          ledger.restoreContextSnapshot(snapshotRequest);
-          service.enqueueOwningClientDelivery({
-            deliveryId: `gemini-reconstruction:${crypto.randomUUID()}`,
-            voiceSessionId: session.sessionId,
-            connectionEpoch: session.connectionEpoch,
-            expectedThreadGeneration: binding.threadGeneration,
-            expectedContextEpoch: binding.contextEpoch,
-            payload: { kind: "context_snapshot", snapshot },
-          });
         }
       },
       afterCommit: async (command, commit, foregroundToolScope) => {
@@ -11124,53 +10605,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       }
       return;
     }
-    if (call.name === "submit_task_draft") {
-      if (externalPhoneSession) {
-        throw new Error("Task drafts are blocked in external_phone sessions");
-      }
-      if (!call.draft || call.draft.requestId.length === 0)
-        throw new Error("Task draft is missing");
-      const task = slot.task;
-      const binding = ledger.operatorGeneration(call.voiceSessionId);
-      if (!task || task.sessionId !== call.voiceSessionId || !binding)
-        throw new Error("No matching active task for draft");
-      const pending = ledger.pendingTaskRequest(call.voiceSessionId, task.taskId);
-      if (
-        !pending ||
-        pending.requestId !== call.draft.requestId ||
-        pending.kind !== call.draft.kind
-      )
-        throw new Error("Task draft does not match the daemon-authoritative pending request");
-      service.sendVoiceNativeDraft(call.voiceSessionId, connection.connectionEpoch, {
-        kind: call.draft.kind,
-        fence: {
-          requestId: call.draft.requestId,
-          taskId: task.taskId,
-          sessionId: call.voiceSessionId,
-          connectionEpoch: connection.connectionEpoch,
-          providerGeneration: 1,
-          threadGeneration: binding.threadGeneration,
-          contextEpoch: binding.contextEpoch,
-          owner: connection.owner,
-        },
-        draft:
-          call.draft.kind === "question"
-            ? { kind: "question", answers: call.draft.answers ?? [] }
-            : {
-                kind: "approval",
-                decision: call.draft.decision ?? "deny",
-                response: call.draft.response,
-              },
-      });
-      // No command is created: provider drafts are non-authoritative by contract.
-      await options.openAiRealtime!.sendFunctionOutput({
-        voiceSessionId: call.voiceSessionId,
-        providerSessionId: call.providerSessionId,
-        providerCallId: call.providerCallId,
-        output: { status: "draft_received" },
-      });
-      return;
-    }
     if (call.name === "steer_operator") {
       if (ownerLockedPhone) {
         throw new Error("Operator steering is blocked while owner phone authentication is locked");
@@ -12567,11 +12001,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       await options.instantConnect?.dispose().catch((error: unknown) => options.onError?.(error));
       openAiConnections.clear();
       androidCallIntents.clear();
-      for (const gemini of geminiConnections.values()) {
-        if (gemini.pendingEnd?.timer) clearTimeout(gemini.pendingEnd.timer);
-        gemini.pendingEnd = undefined;
-      }
-      geminiConnections.clear();
       phoneTrustSessions.clear();
       phoneCallMeta.clear();
       phoneTurnQueues.clear();

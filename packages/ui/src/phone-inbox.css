@@ -834,3 +834,39 @@
     outline: 2px solid Highlight;
   }
 }
+
+.whatsapp-audio {
+  display: grid;
+  gap: 0.4rem;
+  min-width: 0;
+}
+
+.whatsapp-audio__player.whatsapp-audio__player {
+  gap: 0.5rem;
+  padding: 0;
+}
+
+.whatsapp-audio__player .ui-voice-strip {
+  flex: 1;
+  min-width: 0;
+}
+
+.whatsapp-audio__player .ui-voice-play:disabled {
+  cursor: progress;
+  opacity: 0.6;
+}
+
+.whatsapp-audio__transcript,
+.whatsapp-audio__note {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.whatsapp-audio__transcript {
+  white-space: pre-wrap;
+}
+
+.whatsapp-audio__note {
+  color: var(--t3-foreground-muted);
+  font-size: 0.78rem;
+}

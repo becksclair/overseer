@@ -83,7 +83,7 @@ public class CallCalendarTest {
         assertFalse(call.takeCalendarRequest());
 
         for (var other : new ControlResume[] {new ControlResume("thread", "openai", null, 0),
-                new ControlResume("thread", "gemini", "voice", 0)}) {
+                new ControlResume("thread", "other", "voice", 0)}) {
             assertFalse(other.bootstrap("resume", "phone", null).has("callCalendar"));
             assertTrue(other.session(session.put("provider", other.provider), "android:owner"));
             other.ready("thread", 3, false);

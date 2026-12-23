@@ -34,14 +34,6 @@ import {
   problemReportResultSchema,
   settingsCapabilitiesSchema,
   voiceCallEndedControlMessageSchema,
-  clearVoiceNativeState,
-  consumeVoiceNativeConfirmation,
-  emptyVoiceNativeState,
-  markVoiceNativePlaybackEnded,
-  markVoiceNativeSpeechEpoch,
-  receiveVoiceNativePending,
-  voiceNativeCommand,
-  voiceNativeDraftSchema,
   type CallConnectLatencySample,
   type CallConnectSurface,
   type DefaultSettingsRecord,
@@ -59,16 +51,15 @@ import {
   type SessionCatalogStatus,
   type SessionDeletionStatus,
   type SettingsCapabilities,
+  type VoiceProvider,
   type VoiceSettings,
 } from "@overseer/protocol";
 import {
   createAndroidCommand,
   AndroidCommandReceipts,
   clearSessionCursor,
-  geminiDeliveryReadRequest,
   PendingCleanup,
   writeSessionCursor,
-  type AndroidControlIdentity,
 } from "./control.ts";
 import {
   appendSessionCatalogPage,
@@ -94,7 +85,12 @@ import {
   AcceptanceTaskEventProjection,
   type AcceptanceTaskEvent,
 } from "./acceptance-task-events.ts";
-import { showQuarantinedHistory, mountChatPreferences, mountChatTimeline } from "@overseer/ui/chat";
+import {
+  mountChatPreferences,
+  mountChatTimeline,
+  readOnlyReason,
+  showReadOnlyHistory,
+} from "@overseer/ui/chat";
 import { mountBrainModel } from "@overseer/ui/operator-picker";
 import { createVoiceDefaults, settingsScope, settingsScopeFeed } from "@overseer/ui/voice-defaults";
 import { bindVoiceDefaults } from "@overseer/ui/voice-defaults-form";
@@ -116,18 +112,18 @@ import "@overseer/ui/glass.css";
 import "@overseer/ui/settings-workspace.css";
 import { mountSettingsWorkspace } from "@overseer/ui/settings-workspace";
 import {
-  type ClientDelivery,
+  DEFAULT_VOICE_PROVIDER,
+  isVoiceProvider,
+  RETIRED_VOICE_PROVIDER_MESSAGE,
   type ClientDeliveryControlClientMessage,
   type PhoneLineSettings,
   type PhoneLineSettingsUpdate,
-  type Provider,
 } from "@overseer/protocol";
 import {
   androidPrivatePersonasForPicker,
   renderAndroidPhoneLineSettings,
 } from "./phone-line-settings.ts";
 import { PhoneLineController } from "./phone-line-controller.ts";
-import { contextSnapshotToGeminiTurns } from "@overseer/provider-gemini";
 import { AndroidVoiceLifecycle } from "./voice-lifecycle.ts";
 import {
   coordinateStartupAssistantLaunch,
@@ -142,7 +138,6 @@ import { createCallAudioControls } from "./call-audio.ts";
 import { createLiveCameraControls } from "./live-camera.ts";
 import { createMobileLiveVideoStatsPublisher } from "./live-video-stats.ts";
 import { mountCallOutputPicker } from "./call-output-picker.tsx";
-import { AndroidGeminiHost } from "./gemini-host.ts";
 import {
   liveInterruptInstruction,
   LiveSpeakingState,
@@ -159,7 +154,6 @@ import {
   createSafeNativeInstantConnectHooks,
   type NativeMediaStats,
 } from "./native-openai-media.ts";
-import { decodePcm16, pcm16Base64 } from "./gemini-media.ts";
 import {
   callCostReceipt,
   dismissCallReceipt,
@@ -178,7 +172,6 @@ import {
   mountPausedReminders,
   mountReminderStrip,
   parseBtwCommand,
-  readVoiceOrbBands,
   type PlanChecklistPanelApi,
   type VoiceOrbActivity,
 } from "@overseer/ui";
@@ -278,7 +271,7 @@ type NativeBridge = {
     mode: "start" | "resume";
     sessionId: string;
     afterSequence: number;
-    provider: Provider;
+    provider: VoiceProvider;
     voiceCallId?: string;
     captureId?: string;
   }): Promise<{ state: string }>;
@@ -369,13 +362,6 @@ type NativeBridge = {
     voiceCallId?: string;
     reason?: "media-recovery";
   }): Promise<{ closed: boolean }>;
-  createGeminiEphemeralToken(options: {
-    sessionId: string;
-    connectionEpoch: number;
-  }): Promise<{ token: string; model: string; expiresAt: string }>;
-  speakGeminiAcceptanceFixture(options: {
-    fixture: "turn-one" | "turn-two";
-  }): Promise<{ spoken: boolean }>;
   addListener(
     eventName: "controlMessage",
     listener: (event: { message: string }) => void,
@@ -387,7 +373,7 @@ type NativeBridge = {
       code?: number;
       terminal?: boolean;
       sessionId?: string;
-      provider?: Provider;
+      provider?: VoiceProvider;
       afterSequence?: number;
     }) => void,
   ): Promise<PluginListenerHandle>;
@@ -456,7 +442,7 @@ const threadVoiceToggle = $("#thread-voice-toggle") as HTMLButtonElement;
 const chatDrawer = $("#conversation-panel");
 const chatDrawerToggle = $("#chat-drawer-toggle") as HTMLButtonElement;
 const chatThreadFeed = $(".thread-feed");
-const voiceOrb = createAndroidVoiceOrb($("#android-orb-host"), syncGeminiMeter);
+const voiceOrb = createAndroidVoiceOrb($("#android-orb-host"));
 const interruptButton = $("#interrupt") as HTMLButtonElement;
 const cancelButton = $("#cancel") as HTMLButtonElement;
 const taskForm = $("#task-form") as HTMLFormElement;
@@ -469,14 +455,10 @@ const selectedFiles = new Set<File>();
 const pickedFiles = $("#picked-files");
 const approval = $("#approval");
 const approvalPrompt = $("#approval-prompt");
-const voiceNativeDraft = $("#voice-native-draft");
-const voiceNativeDraftQuestion = $("#voice-native-draft-question");
 const question = $("#question");
 const questionPrompt = $("#question-prompt");
 const questionForm = $("#question-form") as HTMLFormElement;
 const result = $("#result");
-const providerChoice = $("#provider-choice");
-const newProvider = $("#new-provider") as HTMLSelectElement;
 enhanceNativeSelects(document);
 
 let catalog: SessionCatalogItem[] = [];
@@ -530,14 +512,6 @@ window.setInterval(() => {
   });
 }, 2_000);
 let androidDeviceId: string | undefined;
-let stagedGeminiSnapshot:
-  | {
-      delivery: ClientDelivery;
-      history: ReturnType<typeof contextSnapshotToGeminiTurns>;
-    }
-  | undefined;
-let lastGeminiContextDelivery: ClientDelivery | undefined;
-let pendingGeminiSessionIdentity: OwningClientSession | undefined;
 let selectedSessionId: string | undefined =
   localStorage.getItem("overseer:android:selected-session") ?? undefined;
 let lifecycleBusy = false;
@@ -728,35 +702,6 @@ type MediaRecovery = {
 };
 let mediaRecovery: MediaRecovery | undefined;
 let openAiMeterTimer: number | undefined;
-let microphone: MediaStream | undefined;
-let microphoneInput: MediaStreamAudioSourceNode | undefined;
-let focusChange = 0;
-let audioContext: AudioContext | undefined;
-let analyser: AnalyserNode | undefined;
-let playbackAnalyser: AnalyserNode | undefined;
-let analyserFrame: number | undefined;
-let geminiHost: AndroidGeminiHost | undefined;
-let geminiProcessor: ScriptProcessorNode | undefined;
-let geminiPlaybackAt = 0;
-const geminiSources = new Set<AudioBufferSourceNode>();
-let activeProvider: Provider = "openai";
-let acceptanceInjecting = false;
-let acceptanceCaptureTimer: number | undefined;
-let acceptanceFixtureSpeaking = false;
-const acceptanceCaptureCounts = {
-  nativeCallbacks: 0,
-  continuousAttempts: 0,
-  continuousForwarded: 0,
-  continuousBlocked: 0,
-  fixtureForwarded: 0,
-  fixtureBlocked: 0,
-  microphoneForwarded: 0,
-  microphoneBlocked: 0,
-  forwardFailures: 0,
-  maxAmplitude: 0,
-};
-const geminiControlQueue: string[] = [];
-let flushingGeminiControl = false;
 const acceptanceProviderEvents: string[] = [];
 const acceptanceDurableEvents: string[] = [];
 const acceptanceTaskEvents = new AcceptanceTaskEventProjection();
@@ -771,7 +716,6 @@ const acceptanceOpenAiOracle = {
   terminalResultSpoken: false,
 };
 let liveSpeaking: LiveSpeakingState | undefined;
-let pendingVoiceEndTimer: number | undefined;
 let activeTaskId: string | undefined;
 let acceptedTaskId: string | undefined;
 /** Requests held until T3 Code answers: they leave the composer free, and Stop can end each. */
@@ -779,10 +723,6 @@ const heldTasks = createHeldTasks();
 let stoppingTaskId: string | undefined;
 let pendingApproval: { approvalId: string; taskId: string } | undefined;
 let pendingQuestion: Extract<EventEnvelope, { type: "TaskQuestion" }> | undefined;
-let voiceNativeState = emptyVoiceNativeState();
-let voiceNativeSpeechEpoch = 0;
-let voiceNativePlaybackActive = false;
-let voiceNativePlaybackTurn: string | undefined;
 let controlSerial: Promise<unknown> = Promise.resolve();
 const commandReceipts = new AndroidCommandReceipts();
 const awaitingReceipts = new Map<string, ReturnType<typeof createAndroidCommand>>();
@@ -833,7 +773,6 @@ const analysisCompanion = mountAnalysisCompanion(analysisCompanionRoot, {
   onAction: async (request) => {
     if (
       voiceCall.phase !== "active" ||
-      activeProvider !== "openai" ||
       mediaRecovery ||
       !thread.ready ||
       thread.identity?.sessionId !== request.sessionId ||
@@ -846,7 +785,6 @@ const analysisCompanion = mountAnalysisCompanion(analysisCompanionRoot, {
   onSelect: async ({ requestId, analysisEpoch, turnId, view }) => {
     if (
       voiceCall.phase !== "active" ||
-      activeProvider !== "openai" ||
       mediaRecovery !== undefined ||
       !thread.ready ||
       !thread.identity
@@ -883,7 +821,6 @@ const analysisMode = createAnalysisModeController(
     async onEnter() {
       if (
         voiceCall.phase !== "active" ||
-        activeProvider !== "openai" ||
         mediaRecovery !== undefined ||
         !thread.ready ||
         !thread.identity
@@ -899,7 +836,6 @@ const analysisMode = createAnalysisModeController(
         if (
           !voiceCall.isCurrent(generation) ||
           voiceCall.phase !== "active" ||
-          activeProvider !== "openai" ||
           mediaRecovery !== undefined ||
           thread.identity?.sessionId !== sessionId
         ) {
@@ -916,7 +852,6 @@ const analysisMode = createAnalysisModeController(
     async onExit({ forget }) {
       if (
         voiceCall.phase !== "active" ||
-        activeProvider !== "openai" ||
         mediaRecovery !== undefined ||
         !thread.ready ||
         !thread.identity
@@ -932,7 +867,6 @@ const analysisMode = createAnalysisModeController(
         if (
           !voiceCall.isCurrent(generation) ||
           voiceCall.phase !== "active" ||
-          activeProvider !== "openai" ||
           mediaRecovery !== undefined ||
           thread.identity?.sessionId !== sessionId
         ) {
@@ -959,7 +893,7 @@ function onVoicePhaseChanged() {
   renderActivity();
   renderConnectionBadge();
   if (voiceCall.phase === "idle") schedulePrewarmOpenAiMedia(thread.identity);
-  const running = voiceCall.phase === "active" && activeProvider === "openai" && !mediaRecovery;
+  const running = voiceCall.phase === "active" && !mediaRecovery;
   analysisMode.setCallRunning(running);
   if (!running) {
     analysisCompanion.clear({ resetConnection: true });
@@ -1008,7 +942,6 @@ const callAudio = createCallAudioControls({
   renderOutput: mountCallOutputPicker($("#call-output-picker"), (route) =>
     callAudio.selectRoute(route),
   ),
-  microphone: () => microphone,
   async setNativeInputEnabled(enabled) {
     if (analysisSwapQueue.isSwapping()) return;
     const media = openAiMedia;
@@ -1026,13 +959,6 @@ const callAudio = createCallAudioControls({
       await stopVoice();
       throw error;
     }
-  },
-  playbackInterrupted: (held) => {
-    if (held) clearPendingVoiceEnd();
-    if (activeProvider !== "gemini") return;
-    const change = ++focusChange;
-    if (audioContext) void (held ? audioContext.suspend() : audioContext.resume()).catch(showError);
-    if (!held) void restoreMicrophone(change).catch(showError);
   },
   ended: () => void stopVoice(false, true).catch(showError),
   error: showError,
@@ -1088,88 +1014,6 @@ function clearWorkStatus() {
   workStatus.clear();
 }
 
-function clearVoiceNative() {
-  voiceNativeState = clearVoiceNativeState();
-  voiceNativeSpeechEpoch = 0;
-  voiceNativePlaybackActive = false;
-  voiceNativePlaybackTurn = undefined;
-  voiceNativeDraft.hidden = true;
-  voiceNativeDraftQuestion.hidden = true;
-  voiceNativeDraft.textContent = "";
-  voiceNativeDraftQuestion.textContent = "";
-}
-
-function voiceNativeFenceMatches(fence: {
-  sessionId: string;
-  connectionEpoch: number;
-  threadGeneration: number;
-  contextEpoch: number;
-  owner: string;
-  providerGeneration: number;
-}) {
-  return (
-    !!thread.identity &&
-    fence.sessionId === thread.identity.sessionId &&
-    fence.connectionEpoch === thread.identity.connectionEpoch &&
-    fence.threadGeneration === thread.identity.threadGeneration &&
-    fence.contextEpoch === thread.identity.contextEpoch &&
-    fence.owner === "android" &&
-    fence.providerGeneration >= 1
-  );
-}
-
-function renderVoiceNativeDraft() {
-  const pending = voiceNativeState.pending;
-  const targets = [voiceNativeDraft, voiceNativeDraftQuestion];
-  if (!pending) {
-    for (const target of targets) {
-      target.hidden = true;
-      target.textContent = "";
-    }
-    return;
-  }
-  const text =
-    pending.draft.kind === "question"
-      ? pending.draft.answers
-          .map((answer, index) => `Answer ${index + 1}: ${answer.join(", ")}`)
-          .join(" · ")
-      : `${pending.draft.decision === "approve" ? "Approve" : "Deny"}${pending.draft.response ? `: ${pending.draft.response}` : ""}`;
-  const rendered = `Voice draft: ${text}. Say “confirm ${pending.kind === "question" ? "answer" : "approval"}”, “change answer”, or “cancel” after playback.`;
-  const target = pending.kind === "question" ? voiceNativeDraftQuestion : voiceNativeDraft;
-  target.textContent = rendered;
-  target.hidden = false;
-}
-
-function receiveVoiceNativeDraft(input: unknown) {
-  if (!thread.identity) return;
-  let parsed;
-  try {
-    parsed = voiceNativeDraftSchema.parse(input);
-  } catch {
-    return;
-  }
-  if (!voiceNativeFenceMatches(parsed.fence)) return;
-  const localTaskId =
-    parsed.kind === "question" ? pendingQuestion?.taskId : pendingApproval?.taskId;
-  const localRequestId =
-    parsed.kind === "question" ? pendingQuestion?.payload.questionId : pendingApproval?.approvalId;
-  if (localTaskId !== parsed.fence.taskId || localRequestId !== parsed.fence.requestId) return;
-  voiceNativeState = receiveVoiceNativePending(voiceNativeState, parsed);
-  renderVoiceNativeDraft();
-  voiceNativePlaybackActive = true;
-  voiceNativePlaybackTurn = undefined;
-  const draft = voiceNativeState.pending?.draft;
-  const spoken =
-    draft?.kind === "question"
-      ? draft.answers.map((answer) => answer.join(", ")).join(". ")
-      : `${draft?.kind === "approval" && draft.decision === "approve" ? "Approve" : "Deny"}. ${draft?.kind === "approval" ? (draft.response ?? "") : ""}`;
-  if (activeProvider === "gemini")
-    voiceNativePlaybackTurn = geminiHost?.sendText(
-      `Draft: ${spoken}. Say confirm ${parsed.kind === "question" ? "answer" : "approval"}, change answer, or cancel.`,
-    );
-  else void sendOpenAiAppend("commentary", `Read this draft aloud: ${spoken}`).catch(showError);
-}
-
 async function sendOpenAiAppend(kind: "commentary" | "instructions", content: string) {
   return openAiMedia?.send(liveAppendEvent(kind, content)) ?? false;
 }
@@ -1190,29 +1034,6 @@ function speakPendingOpenAiResults() {
   return drain;
 }
 
-function handleVoiceNativeInput(text: string) {
-  if (!thread.identity || !voiceNativeState.pending) return;
-  const fence = voiceNativeState.pending.fence;
-  voiceNativeSpeechEpoch += 1;
-  voiceNativeState = markVoiceNativeSpeechEpoch(voiceNativeState, voiceNativeSpeechEpoch);
-  const confirmationResult = consumeVoiceNativeConfirmation(voiceNativeState, fence, text);
-  const command = confirmationResult.confirmation
-    ? voiceNativeCommand(voiceNativeState, confirmationResult.confirmation)
-    : undefined;
-  voiceNativeState = confirmationResult.state;
-  if (!command) return;
-  void sendCommand(command.type, command.payload, fence.taskId)
-    .then(() => {
-      if (
-        pendingQuestion?.payload.questionId === fence.requestId ||
-        pendingApproval?.approvalId === fence.requestId
-      )
-        showPendingPrompt(null);
-      renderVoiceNativeDraft();
-    })
-    .catch(showError);
-}
-
 async function sendDeliveryControl(message: ClientDeliveryControlClientMessage) {
   const normalized =
     message.type === "client.late_outcome.retrieve"
@@ -1226,27 +1047,6 @@ async function readWorkStatus() {
   await deliveryController.read();
 }
 
-async function readGeminiStartupContext(session: OwningClientSession) {
-  if (!androidDeviceId) throw new Error("Device identity is unavailable");
-  const deadline = Date.now() + 7_500;
-  while (
-    Date.now() < deadline &&
-    thread.identity?.sessionId === session.sessionId &&
-    thread.identity.connectionEpoch === session.connectionEpoch &&
-    pendingGeminiSessionIdentity?.sessionId === session.sessionId &&
-    pendingGeminiSessionIdentity.connectionEpoch === session.connectionEpoch
-  ) {
-    if (acceptanceStartupEvents.length < 64) acceptanceStartupEvents.push("context-read");
-    await Native.sendControl({
-      message: JSON.stringify({
-        type: "client.delivery.read",
-        request: geminiDeliveryReadRequest(session, androidDeviceId, deliveryController.cursor()),
-      }),
-    });
-    await new Promise((resolve) => setTimeout(resolve, 100));
-  }
-}
-
 async function requestLateOutcome(): Promise<boolean> {
   return deliveryController.requestLateOutcome();
 }
@@ -1257,64 +1057,6 @@ const deliveryController = createOwningClientDeliveryController({
   onStatus: workStatus.onStatus,
   // The daemon keeps the voice model aware of long-running work; nothing to say from here.
   onProgress: () => {},
-  onContextSnapshot: (delivery) => {
-    if (acceptanceStartupEvents.length < 64) acceptanceStartupEvents.push("context-delivery");
-    if (
-      !thread.identity ||
-      thread.identity.provider !== "gemini" ||
-      !androidDeviceId ||
-      delivery.owner !== "android" ||
-      delivery.recipientId !== `android:${androidDeviceId}` ||
-      delivery.voiceSessionId !== thread.identity.sessionId ||
-      delivery.connectionEpoch !== thread.identity.connectionEpoch ||
-      delivery.cursor <= deliveryController.cursor()
-    )
-      return "defer";
-    const snapshot = delivery.payload.snapshot;
-    if (
-      snapshot.voiceSessionId !== delivery.voiceSessionId ||
-      snapshot.threadGeneration !== delivery.threadGeneration ||
-      snapshot.contextEpoch !== delivery.contextEpoch
-    )
-      return "defer";
-    try {
-      stagedGeminiSnapshot = {
-        delivery,
-        history: contextSnapshotToGeminiTurns(snapshot),
-      };
-      lastGeminiContextDelivery = delivery;
-      const pendingIdentity = pendingGeminiSessionIdentity;
-      return {
-        decision: "acknowledge" as const,
-        afterAcknowledgement: () => {
-          if (
-            pendingIdentity?.sessionId !== delivery.voiceSessionId ||
-            pendingIdentity.connectionEpoch !== delivery.connectionEpoch
-          )
-            return;
-          if (acceptanceStartupEvents.length < 64) acceptanceStartupEvents.push("context-ready");
-          thread.acceptGeminiContext(pendingIdentity);
-          pendingGeminiSessionIdentity = undefined;
-        },
-      };
-    } catch {
-      return "defer";
-    }
-  },
-  onReceipt: (receipt) => {
-    const delivery = lastGeminiContextDelivery;
-    if (
-      delivery &&
-      (receipt.voiceSessionId !== delivery.voiceSessionId ||
-        receipt.recipientId !== delivery.recipientId ||
-        receipt.owner !== delivery.owner ||
-        receipt.connectionEpoch !== delivery.connectionEpoch ||
-        receipt.expectedThreadGeneration !== delivery.threadGeneration ||
-        receipt.expectedContextEpoch !== delivery.contextEpoch ||
-        receipt.throughCursor < delivery.cursor)
-    )
-      throw new Error("Gemini context delivery receipt is stale or mismatched");
-  },
   onPresentationError: showError,
   onLateOutcome: (delivery) => {
     const information = delivery.payload.outcome.information;
@@ -1352,42 +1094,11 @@ const deliveryController = createOwningClientDeliveryController({
 
 declare global {
   interface Window {
-    overseerAndroidAcceptance?: {
-      persona: {
-        id: string;
-        revision: number;
-        displayName: string;
-        provider: "gemini";
-        voice: string;
-        promptHash: string;
-      };
-      injectCapturePcm16(
-        chunks: string[],
-        inputRate: number,
-        intervalMs?: number,
-      ): Promise<{ chunks: number }>;
-      states: string[];
-      providerEvents: string[];
-      durableEvents: string[];
-      captureReady(): {
-        trackLive: boolean;
-        contextRunning: boolean;
-        processorAttached: boolean;
-      };
-      captureCounts(): typeof acceptanceCaptureCounts;
-      startContinuousCapture(inputRate: number): void;
-      simulateTransportDrop(): void;
-      hasSafeCheckpoint(): boolean;
-      finishFixture(): void;
-    };
     overseerAndroidAcceptanceTeardown?: {
       hookRemoved: boolean;
       timerStopped: boolean;
       trackEnded: boolean;
-      contextClosed: boolean;
-      providerClosed: boolean;
       openAiProviderClosed: boolean;
-      controlQueueDrained: boolean;
       controlDisconnected: boolean;
     };
     overseerAndroidOpenAiAcceptance?: {
@@ -1473,8 +1184,6 @@ function setActivity(value: VoiceOrbActivity | "connecting") {
   );
   threadVoiceToggle.setAttribute("aria-pressed", String(voiceCall.phase === "active"));
   syncVoiceOrb();
-  const states = window.overseerAndroidAcceptance?.states;
-  if (states && states.at(-1) !== value && states.length < 64) states.push(value);
 }
 const chatProjection = createChatProjection();
 const presentCaption = createCaptionPresenter((label) => {
@@ -1715,12 +1424,12 @@ function renderCatalog() {
     const title = document.createElement("strong");
     title.textContent = label.title;
     const state = document.createElement("span");
-    state.textContent = item.quarantineReason ? "Read-only history" : label.detail;
+    state.textContent = readOnlyReason(item) ? "Read-only history" : label.detail;
     resume.append(title, state);
     resume.disabled = voiceCall.phase !== "idle" || lifecycleBusy || item.deletion !== undefined;
     resume.addEventListener("click", () => {
-      if (item.quarantineReason) {
-        showQuarantinedHistory(item, (beforeSequence) =>
+      if (readOnlyReason(item)) {
+        showReadOnlyHistory(item, (beforeSequence) =>
           Native.getSessionMessages({ sessionId: item.sessionId, beforeSequence }),
         );
         return;
@@ -1733,7 +1442,7 @@ function renderCatalog() {
     checkResults.type = "button";
     checkResults.textContent = "Check results";
     checkResults.disabled =
-      !!item.quarantineReason ||
+      !!readOnlyReason(item) ||
       voiceCall.phase !== "idle" ||
       lifecycleBusy ||
       item.deletion !== undefined;
@@ -2010,43 +1719,6 @@ async function reconcileCommandReceipts(session: OwningClientSession) {
   }
 }
 
-function sendGeminiControl(message: unknown) {
-  if (geminiControlQueue.length >= 256) {
-    void stopVoice().catch(() => undefined);
-    throw new Error("Gemini control queue exceeded its bound");
-  }
-  geminiControlQueue.push(JSON.stringify(message));
-  void flushGeminiControl();
-}
-
-async function flushGeminiControl() {
-  if (flushingGeminiControl || !thread.identity || thread.identity.provider !== "gemini") return;
-  flushingGeminiControl = true;
-  try {
-    while (geminiControlQueue.length) {
-      if (thread.identity?.provider !== "gemini") break;
-      const message = geminiControlQueue[0]!;
-      try {
-        const sent = await Native.sendControl({ message });
-        if (!sent.sent) break;
-        geminiControlQueue.shift();
-      } catch {
-        break;
-      }
-    }
-  } finally {
-    flushingGeminiControl = false;
-  }
-}
-
-async function waitForGeminiControlDrain(timeoutMs = 2_000) {
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    if (!flushingGeminiControl && geminiControlQueue.length === 0) return;
-    if (Date.now() >= deadline) throw new Error("Gemini control teardown timed out");
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
-}
 function sendCommand(
   type: Parameters<typeof createAndroidCommand>[1],
   payload: unknown,
@@ -2066,7 +1738,6 @@ function clearTask(taskId?: string) {
   draftCard.clearPending(taskId);
   if (!taskId) heldTasks.clear();
   if (taskId && activeTaskId !== taskId) return;
-  if (!taskId || voiceNativeState.pending?.fence.taskId === taskId) clearVoiceNative();
   activeTaskId = undefined;
   acceptedTaskId = undefined;
   stoppingTaskId = undefined;
@@ -2168,7 +1839,6 @@ function handleEvent(event: EventEnvelope, replay: boolean) {
     case "VoiceAnalysisModeChanged": {
       if (
         voiceCall.phase !== "active" ||
-        activeProvider !== "openai" ||
         mediaRecovery !== undefined ||
         !thread.identity ||
         event.sessionId !== thread.identity.sessionId ||
@@ -2189,7 +1859,7 @@ function handleEvent(event: EventEnvelope, replay: boolean) {
         lastAnalysisToneActive = nextActive;
       } else if (nextActive !== lastAnalysisToneActive) {
         lastAnalysisToneActive = nextActive;
-        playAnalysisTransitionTone(nextActive ? "enter" : "exit", { audioContext });
+        playAnalysisTransitionTone(nextActive ? "enter" : "exit");
       }
       if (event.payload.swap && event.payload.swapGeneration !== undefined) {
         if (replay) {
@@ -2212,15 +1882,6 @@ function handleEvent(event: EventEnvelope, replay: boolean) {
       analysisAudioGate.setActive(nextActive);
       return;
     }
-    case "UserTurnFinal":
-      if (
-        !replay &&
-        voiceCall.phase === "active" &&
-        event.source === "openai" &&
-        !analysisMode.getState().active
-      )
-        handleVoiceNativeInput(event.payload.text);
-      return;
     case "TaskProgress":
       updateComposer();
       return;
@@ -2358,10 +2019,6 @@ async function onControlMessage(raw: string) {
     return;
   }
   if (analysisModeControl.handleResult(message)) return;
-  if (message.type === "gemini.tool.result" || message.type === "gemini.standing-instructions") {
-    geminiHost?.acceptControl(message);
-    return;
-  }
   if (message.type === "camera.owner_profile.changed") {
     liveCamera.invalidateOwnerProfile();
     return;
@@ -2384,7 +2041,6 @@ async function onControlMessage(raw: string) {
     prewarm.resumeControl(next);
     if (
       openAiSignalingIdentity &&
-      next.provider === "openai" &&
       next.sessionId === openAiSignalingIdentity.sessionId &&
       next.connectionEpoch > openAiSignalingIdentity.connectionEpoch
     ) {
@@ -2393,10 +2049,6 @@ async function onControlMessage(raw: string) {
         connectionEpoch: next.connectionEpoch,
       };
     }
-    stagedGeminiSnapshot = undefined;
-    lastGeminiContextDelivery = undefined;
-    pendingGeminiSessionIdentity = undefined;
-    clearVoiceNative();
     clearWorkStatus();
     void readWorkStatus().catch(showError);
     deactivatePhoneInbox("Control session changed.", {
@@ -2404,19 +2056,6 @@ async function onControlMessage(raw: string) {
     });
     if (thread.ready) void phoneInboxHost?.sync().then(consumePendingPhoneInboxAction);
     void phoneCallPanel.refresh();
-    void flushGeminiControl();
-    if (next.provider === "gemini" && voiceCall.phase === "connecting") {
-      pendingGeminiSessionIdentity = next;
-      void readGeminiStartupContext(next).catch((error) => {
-        if (
-          pendingGeminiSessionIdentity?.sessionId === next.sessionId &&
-          pendingGeminiSessionIdentity.connectionEpoch === next.connectionEpoch
-        ) {
-          thread.disconnect(error instanceof Error ? error.message : "Context read failed");
-          deactivatePhoneInbox("Control disconnected.");
-        }
-      });
-    }
     return;
   }
   if (message.type === "action.approval") {
@@ -2425,10 +2064,6 @@ async function onControlMessage(raw: string) {
   }
   if (message.type === "draft.card") {
     receiveDraftCard(message);
-    return;
-  }
-  if (message.type === "voice.draft") {
-    receiveVoiceNativeDraft(message.draft);
     return;
   }
   if (message.type === "standing_instructions.changed") {
@@ -2472,7 +2107,6 @@ async function onControlMessage(raw: string) {
     const parsed = analysisCompanionControlMessageSchema.parse(message);
     if (
       voiceCall.phase === "active" &&
-      activeProvider === "openai" &&
       mediaRecovery === undefined &&
       thread.identity &&
       parsed.sessionId === thread.identity.sessionId &&
@@ -2494,11 +2128,7 @@ async function onControlMessage(raw: string) {
     )
       return;
     if (voiceCall.phase !== "active" && voiceCall.phase !== "connecting") return;
-    if (parsed.waitForPlayback && activeProvider === "gemini") {
-      scheduleGeminiVoiceEnd(voiceCall.generation);
-    } else {
-      void finishConversation().catch(showError);
-    }
+    void finishConversation().catch(showError);
     return;
   }
   if (message.type === "event") {
@@ -2552,21 +2182,6 @@ async function onControlMessage(raw: string) {
   }
 }
 
-function updateMeter() {
-  const speaking = document.documentElement.dataset.activity === "speaking";
-  voiceOrb.setAudioBands(readVoiceOrbBands(speaking ? playbackAnalyser : analyser));
-  analyserFrame = requestAnimationFrame(updateMeter);
-}
-
-function syncGeminiMeter() {
-  if (voiceOrb.visible && geminiHost) {
-    analyserFrame ??= requestAnimationFrame(updateMeter);
-  } else if (analyserFrame !== undefined) {
-    cancelAnimationFrame(analyserFrame);
-    analyserFrame = undefined;
-  }
-}
-
 function startOpenAiMeter(media: AndroidOpenAiMedia) {
   let reading = false;
   openAiMeterTimer = window.setInterval(async () => {
@@ -2587,45 +2202,6 @@ function startOpenAiMeter(media: AndroidOpenAiMedia) {
   }, 250);
 }
 
-function captureMicrophone() {
-  return navigator.mediaDevices.getUserMedia({
-    audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-  });
-}
-
-async function restoreMicrophone(change: number) {
-  const previous = microphone;
-  const context = audioContext;
-  const meter = analyser;
-  if (voiceCall.phase === "ending" || voiceCall.phase === "idle" || !previous || !context || !meter)
-    return;
-  const current = () => focusChange === change && microphone === previous;
-
-  // Android can restore focus while the original WebView capture stays silent.
-  previous.getTracks().forEach((track) => track.stop());
-  let fresh: MediaStream | undefined;
-  try {
-    fresh = await captureMicrophone();
-    if (!current()) return;
-    const [track] = fresh.getAudioTracks();
-    if (!track) throw new Error("Android did not return a microphone track");
-    track.enabled = false;
-    microphoneInput?.disconnect();
-    microphoneInput = context.createMediaStreamSource(fresh);
-    microphoneInput.connect(meter);
-    if (geminiProcessor) microphoneInput.connect(geminiProcessor);
-    microphone = fresh;
-    fresh = undefined;
-    callAudio.applyMute();
-  } catch (error) {
-    if (focusChange !== change) return;
-    await stopVoice();
-    throw error;
-  } finally {
-    fresh?.getTracks().forEach((track) => track.stop());
-  }
-}
-
 type OpenAiMediaStage = {
   stage: string;
   trackReadyState: MediaStreamTrackState;
@@ -2634,51 +2210,6 @@ type OpenAiMediaStage = {
   localAudioDirection: string | null;
   remoteAudioDirection: string | null;
 };
-
-function clearPendingVoiceEnd() {
-  if (pendingVoiceEndTimer !== undefined) {
-    clearTimeout(pendingVoiceEndTimer);
-    pendingVoiceEndTimer = undefined;
-  }
-}
-
-function scheduleGeminiVoiceEnd(generation: number) {
-  clearPendingVoiceEnd();
-  const startedAt = Date.now();
-  let sawBusy = false;
-  let quietSince: number | undefined;
-  const check = () => {
-    pendingVoiceEndTimer = undefined;
-    if (!voiceCall.isCurrent(generation) || activeProvider !== "gemini") return;
-    const now = Date.now();
-    const busy = Boolean(geminiHost?.awaitingOutputCompletion) || geminiSources.size > 0;
-    if (now - startedAt >= 8_000) {
-      void finishConversation().catch(showError);
-      return;
-    }
-    if (busy) {
-      sawBusy = true;
-      quietSince = undefined;
-      pendingVoiceEndTimer = window.setTimeout(check, 100);
-      return;
-    }
-    if (!sawBusy) {
-      if (now - startedAt >= 2_500) {
-        void finishConversation().catch(showError);
-        return;
-      }
-      pendingVoiceEndTimer = window.setTimeout(check, 100);
-      return;
-    }
-    quietSince ??= now;
-    if (now - quietSince >= 600) {
-      void finishConversation().catch(showError);
-      return;
-    }
-    pendingVoiceEndTimer = window.setTimeout(check, 100);
-  };
-  pendingVoiceEndTimer = window.setTimeout(check, 100);
-}
 
 async function startOpenAiMedia(
   current: OwningClientSession,
@@ -2960,7 +2491,6 @@ function armMediaRecoveryAfterSwap(generation: number, callId: string): boolean 
   if (
     !sessionId ||
     voiceCall.phase !== "active" ||
-    activeProvider !== "openai" ||
     mediaRecovery !== undefined ||
     !voiceCall.isCurrent(generation)
   )
@@ -2996,7 +2526,6 @@ const analysisSwapQueue = createAnalysisModeSwapQueue({
     const generation = activeOpenAiGeneration;
     if (
       voiceCall.phase !== "active" ||
-      activeProvider !== "openai" ||
       mediaRecovery !== undefined ||
       !thread.ready ||
       !session ||
@@ -3108,7 +2637,7 @@ async function recoverOpenAiMedia() {
     if (repair !== mediaRecovery) return;
     if (!replacement.sessionStarted) throw new Error("Replacement voice peer disconnected");
     mediaRecovery = undefined;
-    if (voiceCall.phase === "active" && activeProvider === "openai") {
+    if (voiceCall.phase === "active") {
       analysisMode.setCallRunning(true);
     }
     void liveCamera.syncAvailability();
@@ -3135,308 +2664,12 @@ async function recoverOpenAiMedia() {
   }
 }
 
-async function startGeminiMedia(
-  current: AndroidControlIdentity & Pick<OwningClientSession, "livePersona">,
-  startupGeneration: number,
-  logicalCallId: string,
-) {
-  const reconstruction = stagedGeminiSnapshot;
-  if (
-    !reconstruction ||
-    reconstruction.delivery.voiceSessionId !== current.sessionId ||
-    reconstruction.delivery.connectionEpoch !== current.connectionEpoch
-  )
-    throw new Error("Gemini context snapshot is required for a fresh call");
-  stagedGeminiSnapshot = undefined;
-  let nextStream: MediaStream | undefined;
-  let nextContext: AudioContext | undefined;
-  let nextMeter: AnalyserNode | undefined;
-  let nextProcessor: ScriptProcessorNode | undefined;
-  let nextHost: AndroidGeminiHost | undefined;
-  const cleanup = async () => {
-    nextHost?.close();
-    nextHost = undefined;
-    nextProcessor?.disconnect();
-    nextProcessor = undefined;
-    nextStream?.getTracks().forEach((track) => track.stop());
-    nextStream = undefined;
-    const context = nextContext;
-    nextContext = undefined;
-    nextMeter = undefined;
-    await context?.close().catch(() => undefined);
-  };
-  pendingMedia.install(cleanup);
-  try {
-    nextStream = await captureMicrophone();
-    voiceCall.assertCurrent(startupGeneration);
-    nextContext = new AudioContext();
-    await nextContext.resume();
-    voiceCall.assertCurrent(startupGeneration);
-    const input = nextContext.createMediaStreamSource(nextStream);
-    nextMeter = nextContext.createAnalyser();
-    nextMeter.fftSize = 512;
-    input.connect(nextMeter);
-    const outputMeter = nextContext.createAnalyser();
-    outputMeter.fftSize = 512;
-    outputMeter.connect(nextContext.destination);
-    nextProcessor = nextContext.createScriptProcessor(4096, 1, 1);
-    const silent = nextContext.createGain();
-    silent.gain.value = 0;
-    input.connect(nextProcessor);
-    nextProcessor.connect(silent).connect(nextContext.destination);
-    const authorization = await Native.createGeminiEphemeralToken(current);
-    voiceCall.assertCurrent(startupGeneration);
-    acceptanceProviderEvents.length = 0;
-    acceptanceDurableEvents.length = 0;
-    nextHost = new AndroidGeminiHost({
-      token: authorization.token,
-      model: authorization.model,
-      logicalCallId,
-      initialHistory: reconstruction.history,
-      systemInstruction:
-        current.livePersona.provider === "gemini"
-          ? current.livePersona.systemInstruction
-          : (() => {
-              throw new Error("Gemini persona configuration is unavailable");
-            })(),
-      voice: current.livePersona.provider === "gemini" ? current.livePersona.voice : "",
-      sendControl: sendGeminiControl,
-      onProviderEvent: (event) => {
-        if (event.kind === "input-transcript") {
-          // The turn that ended the call has settled, so these words are a change of mind.
-          clearPendingVoiceEnd();
-          handleVoiceNativeInput(event.text);
-        }
-        if (
-          event.kind === "server-content" &&
-          event.turnComplete &&
-          !event.interrupted &&
-          voiceNativePlaybackActive &&
-          event.turn.turn === voiceNativePlaybackTurn
-        ) {
-          voiceNativePlaybackActive = false;
-          voiceNativeState = markVoiceNativePlaybackEnded(
-            voiceNativeState,
-            ++voiceNativeSpeechEpoch,
-          );
-          renderVoiceNativeDraft();
-        }
-        if (event.kind === "error" || event.kind === "closed") {
-          voiceNativePlaybackActive = false;
-          voiceNativePlaybackTurn = undefined;
-          voiceNativeState = clearVoiceNativeState();
-          renderVoiceNativeDraft();
-        }
-        if (import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1") {
-          const label =
-            event.kind === "closed"
-              ? `closed:${event.code ?? "none"}`
-              : event.kind === "error"
-                ? `error:${event.code}`
-                : event.kind === "server-content" && event.turnComplete
-                  ? "server-content:turn-complete"
-                  : event.kind === "server-content" && event.generationComplete
-                    ? "server-content:generation-complete"
-                    : event.kind === "server-content" && event.audio.length > 0
-                      ? "server-content:audio"
-                      : event.kind;
-          if (acceptanceProviderEvents.length < 256) acceptanceProviderEvents.push(label);
-        }
-      },
-      onEvent(event) {
-        if (!voiceCall.isCurrent(startupGeneration)) return;
-        if (event.type === "ready") {
-          setSessionConnection("Connected");
-          setActivity("listening");
-        } else if (event.type === "reconnecting") {
-          setSessionConnection("Reconnecting");
-          setActivity("connecting");
-        } else if (event.type === "interrupted") {
-          clearPendingVoiceEnd();
-          voiceNativePlaybackActive = false;
-          voiceNativePlaybackTurn = undefined;
-          voiceNativeState = clearVoiceNativeState();
-          renderVoiceNativeDraft();
-          stopGeminiPlayback();
-          setActivity("listening");
-        } else if (event.type === "closed") {
-          void stopVoice(false)
-            .then(() => showError(new Error(event.reason)))
-            .catch(showError);
-        } else if (event.type === "audio") playGeminiAudio(event.data, outputMeter);
-      },
-    });
-    nextProcessor.onaudioprocess = (event) => {
-      if (import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1") {
-        acceptanceCaptureCounts.nativeCallbacks += 1;
-        const samples = event.inputBuffer.getChannelData(0);
-        for (const sample of samples)
-          acceptanceCaptureCounts.maxAmplitude = Math.max(
-            acceptanceCaptureCounts.maxAmplitude,
-            Math.abs(sample),
-          );
-      }
-      if (geminiHost !== nextHost || acceptanceInjecting) return;
-      try {
-        const forwarded = forwardGeminiCapture(
-          nextHost,
-          event.inputBuffer.getChannelData(0),
-          nextContext!.sampleRate,
-        );
-        if (import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1") {
-          if (forwarded) acceptanceCaptureCounts.microphoneForwarded += 1;
-          else acceptanceCaptureCounts.microphoneBlocked += 1;
-        }
-      } catch (error) {
-        showError(error);
-      }
-    };
-    await nextHost.start();
-    voiceCall.assertCurrent(startupGeneration);
-    pendingMedia.clear(cleanup);
-    microphone = nextStream;
-    microphoneInput = input;
-    audioContext = nextContext;
-    analyser = nextMeter;
-    playbackAnalyser = outputMeter;
-    geminiProcessor = nextProcessor;
-    geminiHost = nextHost;
-    geminiPlaybackAt = nextContext.currentTime;
-    if (import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1") {
-      const host = nextHost;
-      delete window.overseerAndroidAcceptanceTeardown;
-      for (const key of Object.keys(acceptanceCaptureCounts) as Array<
-        keyof typeof acceptanceCaptureCounts
-      >)
-        acceptanceCaptureCounts[key] = 0;
-      window.overseerAndroidAcceptance = {
-        persona:
-          current.livePersona.provider === "gemini"
-            ? {
-                id: thread.identity!.persona.id,
-                revision: thread.identity!.persona.revision,
-                displayName: thread.identity!.persona.displayName,
-                provider: "gemini",
-                voice: current.livePersona.voice,
-                promptHash: current.livePersona.promptHash,
-              }
-            : (() => {
-                throw new Error("Gemini persona acceptance configuration is unavailable");
-              })(),
-        states: ["listening"],
-        providerEvents: acceptanceProviderEvents,
-        durableEvents: acceptanceDurableEvents,
-        captureReady: () => ({
-          trackLive:
-            microphone?.getAudioTracks().some((track) => track.readyState === "live") ?? false,
-          contextRunning: nextContext?.state === "running",
-          processorAttached: typeof nextProcessor?.onaudioprocess === "function",
-        }),
-        captureCounts: () => ({ ...acceptanceCaptureCounts }),
-        startContinuousCapture: (inputRate) => {
-          if (!Number.isInteger(inputRate) || inputRate < 16_000 || inputRate > 96_000)
-            throw new Error("Invalid fixture sample rate");
-          if (acceptanceCaptureTimer !== undefined)
-            throw new Error("Continuous fixture capture is already running");
-          acceptanceInjecting = true;
-          const silence = new Float32Array(inputRate / 10);
-          acceptanceCaptureTimer = window.setInterval(() => {
-            if (acceptanceFixtureSpeaking || geminiHost !== host) return;
-            acceptanceCaptureCounts.continuousAttempts += 1;
-            try {
-              if (forwardGeminiCapture(host, silence, inputRate))
-                acceptanceCaptureCounts.continuousForwarded += 1;
-              else acceptanceCaptureCounts.continuousBlocked += 1;
-            } catch {
-              acceptanceCaptureCounts.forwardFailures += 1;
-              // The real capture callback also survives transient transport unavailability.
-            }
-          }, 100);
-        },
-        simulateTransportDrop: () => host.simulateTransportDropForAcceptance(),
-        hasSafeCheckpoint: () => host.hasSafeCheckpointForAcceptance(),
-        finishFixture: () => {
-          if (acceptanceCaptureTimer !== undefined) clearInterval(acceptanceCaptureTimer);
-          acceptanceCaptureTimer = undefined;
-          acceptanceFixtureSpeaking = false;
-          acceptanceInjecting = false;
-        },
-        async injectCapturePcm16(chunks, inputRate, intervalMs = 100) {
-          if (chunks.length === 0 || chunks.length > 600) throw new Error("Invalid fixture chunks");
-          if (!Number.isInteger(inputRate) || inputRate < 16_000 || inputRate > 96_000)
-            throw new Error("Invalid fixture sample rate");
-          if (acceptanceCaptureTimer === undefined)
-            throw new Error("Continuous fixture capture is not running");
-          acceptanceFixtureSpeaking = true;
-          const silence = btoa("\0".repeat((inputRate / 10) * 2));
-          try {
-            for (const chunk of [...chunks, ...Array<string>(20).fill(silence)]) {
-              if (geminiHost !== host) throw new Error("Acceptance host is no longer current");
-              if (forwardGeminiCapture(host, decodePcm16(chunk), inputRate))
-                acceptanceCaptureCounts.fixtureForwarded += 1;
-              else acceptanceCaptureCounts.fixtureBlocked += 1;
-              await new Promise((resolve) => setTimeout(resolve, intervalMs));
-            }
-          } finally {
-            acceptanceFixtureSpeaking = false;
-          }
-          return { chunks: chunks.length };
-        },
-      };
-    }
-    syncGeminiMeter();
-  } catch (error) {
-    pendingMedia.clear(cleanup);
-    await cleanup();
-    throw error;
-  }
-}
-
-function forwardGeminiCapture(
-  host: AndroidGeminiHost | undefined,
-  samples: Float32Array,
-  inputRate: number,
-) {
-  return host?.sendAudio(pcm16Base64(samples, inputRate)) ?? false;
-}
-
-function playGeminiAudio(data: string, outputMeter: AnalyserNode) {
-  const context = outputMeter.context;
-  const samples = decodePcm16(data);
-  const buffer = context.createBuffer(1, samples.length, 24_000);
-  buffer.copyToChannel(new Float32Array(samples), 0);
-  const source = context.createBufferSource();
-  source.buffer = buffer;
-  source.connect(outputMeter);
-  geminiPlaybackAt = Math.max(geminiPlaybackAt, context.currentTime);
-  source.start(geminiPlaybackAt);
-  geminiPlaybackAt += buffer.duration;
-  geminiSources.add(source);
-  setActivity("speaking");
-  source.addEventListener("ended", () => {
-    geminiSources.delete(source);
-    if (!geminiSources.size && geminiHost) setActivity("listening");
-  });
-}
-function stopGeminiPlayback() {
-  for (const source of geminiSources) {
-    try {
-      source.stop();
-    } catch {}
-  }
-  geminiSources.clear();
-  geminiPlaybackAt = audioContext?.currentTime ?? 0;
-}
-
 function newThread(): AndroidThread {
-  const provider = newProvider.value;
-  if (provider !== "openai" && provider !== "gemini") throw new Error("Invalid provider");
-  return { sessionId: crypto.randomUUID(), provider };
+  return { sessionId: crypto.randomUUID(), provider: DEFAULT_VOICE_PROVIDER };
 }
 
 function connectedVoiceLabel() {
-  if (voiceCall.phase === "active" && (activeProvider === "gemini" || openAiMedia?.sessionStarted))
-    return "Connected";
+  if (voiceCall.phase === "active" && openAiMedia?.sessionStarted) return "Connected";
 }
 
 async function connectThread(
@@ -3445,6 +2678,8 @@ async function connectThread(
   voiceCallId?: string,
   captureId?: string,
 ) {
+  const { provider } = target;
+  if (!isVoiceProvider(provider)) throw new Error(RETIRED_VOICE_PROVIDER_MESSAGE);
   const forVoice = voiceCallId !== undefined;
   const sameThread = thread.target?.sessionId === target.sessionId;
   if (!sameThread) {
@@ -3455,26 +2690,22 @@ async function connectThread(
     clearWorkStatus();
     if (import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1")
       acceptanceTaskEvents.clearForNewVoiceSession();
-  } else if (target.provider !== "openai") {
-    clearPrewarmedOpenAiMedia();
   }
-  activeProvider = target.provider;
   setSessionConnection(openAiMedia?.sessionStarted ? CONTROL_RECOVERY : "Connecting");
   commandReceipts.rejectAll("Control connection changed before acknowledgement");
   const session = await thread.connect(
     {
       sessionId: target.sessionId,
-      provider: target.provider,
+      provider,
       mode,
       afterSequence: sameThread ? thread.sequence : 0,
     },
-    (request) => Native.connectControl({ ...request, voiceCallId, captureId }),
-    forVoice,
+    (request) => Native.connectControl({ ...request, provider, voiceCallId, captureId }),
   );
   selectedSessionId = target.sessionId;
   localStorage.setItem("overseer:android:selected-session", target.sessionId);
   setSessionConnection(forVoice ? "Connecting voice" : connectedVoiceLabel());
-  if (!forVoice && session.provider === "openai" && voiceCall.phase === "idle") {
+  if (!forVoice && voiceCall.phase === "idle") {
     schedulePrewarmOpenAiMedia(session);
   }
   void phoneInboxHost?.sync().then(consumePendingPhoneInboxAction);
@@ -3555,14 +2786,11 @@ async function startVoice(options?: { assistant?: boolean; captureId?: string })
         dismissCallReceipt();
         setResult("");
         setActivity("connecting");
-        // A fresh epoch includes any intervening typed work in Gemini's startup snapshot.
         if (!target) {
           await voiceDefaults.settled();
           voiceCall.assertCurrent(generation);
         }
         const destination = target ?? newThread();
-        if (options?.captureId && destination.provider !== "openai") screenShare.clear();
-        if (destination.provider !== "openai") clearPrewarmedOpenAiMedia();
         const id = crypto.randomUUID();
         const start = performance.now();
         const callStartedAt = new Date().toISOString();
@@ -3576,44 +2804,31 @@ async function startVoice(options?: { assistant?: boolean; captureId?: string })
               return session;
             },
           ),
-          destination.provider === "openai" &&
-            callAudio.start(id).then(() => {
-              timings.callAudioReady = Math.round(performance.now() - start);
-            }),
+          callAudio.start(id).then(() => {
+            timings.callAudioReady = Math.round(performance.now() - start);
+          }),
         ]);
         voiceCall.assertCurrent(generation);
-        if (current.provider === "openai") {
-          if (thread.identity !== current) throw new Error("Voice control connection was replaced");
-          voiceCallMinEpoch = current.connectionEpoch;
-          voiceCallMinSequence = thread.sequence;
-          if (options?.captureId)
-            screenShare.bind(options.captureId, {
-              sessionId: current.sessionId,
-              connectionEpoch: current.connectionEpoch,
-              voiceCallId: id,
-            });
-          await startOpenAiMedia(current, generation, id);
-        } else {
-          await startGeminiMedia(current, generation, id);
-          voiceCall.assertCurrent(generation);
-          await callAudio.start(id);
-        }
+        if (thread.identity !== current) throw new Error("Voice control connection was replaced");
+        voiceCallMinEpoch = current.connectionEpoch;
+        voiceCallMinSequence = thread.sequence;
+        if (options?.captureId)
+          screenShare.bind(options.captureId, {
+            sessionId: current.sessionId,
+            connectionEpoch: current.connectionEpoch,
+            voiceCallId: id,
+          });
+        await startOpenAiMedia(current, generation, id);
         voiceCall.assertCurrent(generation);
         chatTimeline.recordCallStart({ id, startedAt: callStartedAt });
-        if (current.provider === "openai")
-          publishUsageCall({ voiceSessionId: current.sessionId, logicalCallId: id });
-        finishCostReceipt = callCostReceipt(
-          current.sessionId,
-          id,
-          current.provider === "openai"
-            ? () => Native.getUsage({ sessionId: current.sessionId, callId: id })
-            : undefined,
+        publishUsageCall({ voiceSessionId: current.sessionId, logicalCallId: id });
+        finishCostReceipt = callCostReceipt(current.sessionId, id, () =>
+          Native.getUsage({ sessionId: current.sessionId, callId: id }),
         );
         callAudio.showControls(options?.assistant === true);
         void liveCamera.syncAvailability();
         interruptButton.disabled =
-          current.provider === "openai" &&
-          (!openAiMedia?.sessionStarted || liveSpeaking?.activity === "standby");
+          !openAiMedia?.sessionStarted || liveSpeaking?.activity === "standby";
       },
       () => releaseVoice(true, false),
     );
@@ -3665,34 +2880,20 @@ async function releaseVoice(
   analysisMode.setCallRunning(false);
   syncVoiceOrb(false);
   screenShare.clear();
-  clearPendingVoiceEnd();
   callAudio.hideControls();
   void liveCamera.onCallEnded();
   pendingOutcomeSpeech.clear();
   const repair = mediaRecovery;
   clearTimeout(repair?.retry);
   mediaRecovery = undefined;
-  ++focusChange;
-  microphoneInput?.disconnect();
-  microphoneInput = undefined;
-  stagedGeminiSnapshot = undefined;
-  lastGeminiContextDelivery = undefined;
-  pendingGeminiSessionIdentity = undefined;
-  clearVoiceNative();
   const endingMedia = openAiMedia;
   let endError: unknown;
   await pendingMedia.cancel().catch((error) => {
     endError = error;
   });
-  const endingMicrophone = microphone;
-  const endingAudioContext = audioContext;
   const acceptanceEnabled = import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1";
-  let controlQueueDrained = activeProvider !== "gemini";
-  let controlDrainError: unknown;
   liveSpeaking?.close();
   liveSpeaking = undefined;
-  if (analyserFrame !== undefined) cancelAnimationFrame(analyserFrame);
-  analyserFrame = undefined;
   if (openAiMeterTimer !== undefined) clearInterval(openAiMeterTimer);
   openAiMeterTimer = undefined;
   let nativeReleased = false;
@@ -3704,46 +2905,11 @@ async function releaseVoice(
       endError ??= error;
     }
   }
-  const endingGeminiHost = geminiHost;
-  geminiHost = undefined;
-  if (geminiProcessor) geminiProcessor.onaudioprocess = null;
-  geminiProcessor?.disconnect();
-  endingGeminiHost?.close();
-  if (acceptanceCaptureTimer !== undefined) clearInterval(acceptanceCaptureTimer);
-  acceptanceCaptureTimer = undefined;
-  if (activeProvider === "gemini") {
-    try {
-      await waitForGeminiControlDrain();
-      controlQueueDrained = true;
-    } catch (error) {
-      if (nativeBackgroundFence) {
-        // Native closes the authenticated socket before publishing foregroundLost.
-        // That close is the background fence; its final local transport marker can
-        // no longer be delivered and must not survive into a later connection.
-        geminiControlQueue.length = 0;
-        controlQueueDrained = true;
-      } else controlDrainError = error;
-    }
-  }
-  stopGeminiPlayback();
-  microphone?.getTracks().forEach((track) => track.stop());
   const play = await callAudio.stop(playAfterCall && !endError).catch((error: unknown) => {
     endError ??= error;
   });
-  await audioContext?.close().catch((error: unknown) => {
-    endError ??= error;
-  });
   const playbackAfterRelease = endError ? undefined : play;
-  endError ??= controlDrainError;
-  microphone = undefined;
-  audioContext = undefined;
-  analyser = undefined;
-  playbackAnalyser = undefined;
   voiceOrb.setAudioBands(null);
-  geminiProcessor = undefined;
-  acceptanceFixtureSpeaking = false;
-  acceptanceInjecting = false;
-  delete window.overseerAndroidAcceptance;
   delete window.overseerAndroidOpenAiAcceptance;
   // Keep observing confirmed control epochs until the authenticated hangup is dispatched.
   openAiMedia = undefined;
@@ -3776,19 +2942,12 @@ async function releaseVoice(
   }
   if (acceptanceEnabled)
     window.overseerAndroidAcceptanceTeardown = {
-      hookRemoved: !window.overseerAndroidAcceptance && !window.overseerAndroidOpenAiAcceptance,
-      timerStopped: acceptanceCaptureTimer === undefined && openAiMeterTimer === undefined,
-      trackEnded: endingMedia
-        ? nativeReleased
-        : !endingMicrophone ||
-          endingMicrophone.getTracks().every((track) => track.readyState === "ended"),
-      contextClosed: !endingAudioContext || endingAudioContext.state === "closed",
-      providerClosed: acceptanceProviderEvents.some((event) => event === "closed:1000"),
-      openAiProviderClosed: endingMedia ? nativeReleased : activeProvider !== "openai",
-      controlQueueDrained,
+      hookRemoved: !window.overseerAndroidOpenAiAcceptance,
+      timerStopped: openAiMeterTimer === undefined,
+      trackEnded: !endingMedia || nativeReleased,
+      openAiProviderClosed: !endingMedia || nativeReleased,
       controlDisconnected: !thread.ready,
     };
-  geminiControlQueue.length = 0;
   interruptButton.disabled = true;
   if (thread.ready || sessionConnectionLabel !== "Disconnected") setSessionConnection();
   if (!nativeBackgroundFence && thread.ready) chatDrawerController.open();
@@ -3842,11 +3001,7 @@ async function withLifecycleControl<T>(
       thread.forget();
       clearTask();
       clearChat();
-      stagedGeminiSnapshot = undefined;
-      lastGeminiContextDelivery = undefined;
-      pendingGeminiSessionIdentity = undefined;
       deliveryController.reset();
-      activeProvider = "openai";
       setSessionConnection();
     }
     lifecycleBusy = false;
@@ -3906,9 +3061,6 @@ async function resetSession(item: SessionCatalogItem) {
     throw new Error("Reset generation was not published to the session catalog");
   clearSessionCursor(localStorage, item.sessionId);
   if (selectedSessionId === item.sessionId) {
-    stagedGeminiSnapshot = undefined;
-    lastGeminiContextDelivery = undefined;
-    pendingGeminiSessionIdentity = undefined;
     deliveryController.reset();
   }
   clearWorkStatus();
@@ -4076,18 +3228,6 @@ function showError(error: unknown) {
   setResult(feedbackMessage(error));
 }
 
-/** Offers Gemini Live for new sessions only when overseerd lists it as a realtime provider. */
-function offerProviders(providers: SettingsCapabilities["realtime"]["providers"]) {
-  const gemini = newProvider.querySelector('option[value="gemini"]');
-  if (providers.some((name) => name === "gemini")) {
-    if (!gemini) newProvider.add(new Option("Gemini Live", "gemini"));
-  } else {
-    gemini?.remove();
-    newProvider.value = "openai";
-  }
-  providerChoice.hidden = newProvider.options.length < 2;
-}
-
 const voiceDefaults = createVoiceDefaults({
   read: async () => defaultSettingsRecordSchema.parse(await Native.getDefaultSettings()),
   async write(request) {
@@ -4177,7 +3317,6 @@ async function loadSettings() {
     await Native.getSettingsCapabilities({ includeBrain: true }),
   );
   settingsCapabilities = capabilities;
-  offerProviders(capabilities.realtime.providers);
   await voiceDefaults.refresh();
   voiceDefaultsForm ??= createVoiceDefaultsForm();
   voiceDefaultsForm.show(capabilities);
@@ -4378,11 +3517,11 @@ function finishInitialScreen() {
 
 function syncVoiceUiAfterAction() {
   renderCatalog();
-  if (voiceCall.phase === "active" && activeProvider === "openai") {
+  if (voiceCall.phase === "active") {
     setActivity(
       openAiMedia?.sessionStarted ? (liveSpeaking?.activity ?? "listening") : "connecting",
     );
-  } else setActivity(voiceCall.phase === "active" ? "listening" : "idle");
+  } else setActivity("idle");
 }
 
 function assistantStarter(refreshCatalogOnError = false) {
@@ -4607,13 +3746,10 @@ orbElement.addEventListener("click", (event) => {
 });
 taskInput.addEventListener("focus", () => chatDrawerController.open());
 interruptButton.addEventListener("click", () => {
-  if (activeProvider === "gemini") geminiHost?.interrupt();
-  else {
-    void sendOpenAiAppend(
-      "instructions",
-      liveInterruptInstruction(thread.identity?.persona.language),
-    ).catch(showError);
-  }
+  void sendOpenAiAppend(
+    "instructions",
+    liveInterruptInstruction(thread.identity?.persona.language),
+  ).catch(showError);
 });
 cancelButton.addEventListener("click", () => {
   const taskId = stopTarget();
@@ -4835,12 +3971,7 @@ void Native.addListener("controlStatus", (event) => {
         void reconcileCommandReceipts(session).catch(showError);
         void speakPendingOpenAiResults().catch(showError);
         void recoverOpenAiMedia().catch(showError);
-        if (
-          !mediaRecovery &&
-          pendingReplayAnalysisSwap &&
-          voiceCall.phase === "active" &&
-          activeProvider === "openai"
-        ) {
+        if (!mediaRecovery && pendingReplayAnalysisSwap && voiceCall.phase === "active") {
           const replaySwap = pendingReplayAnalysisSwap;
           pendingReplayAnalysisSwap = undefined;
           outgoingSwapMedia = openAiMedia;

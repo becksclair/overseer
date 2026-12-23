@@ -1,15 +1,12 @@
 import { contextBridge, ipcRenderer } from "electron";
-import type { OwningClientSession, ProblemReportRequest } from "@overseer/protocol";
+import type { OwningClientSession, ProblemReportRequest, Provider } from "@overseer/protocol";
 
 type Listener = (message: string) => void;
 type Identity = { sessionId: string; connectionEpoch: number };
-type GeminiIdentity = Identity & {
-  livePersona: { provider: "gemini"; voice: string; systemInstruction: string; promptHash: string };
-};
 type ControlBootstrap = {
   mode: "start" | "resume";
   sessionId: string;
-  provider: "openai" | "gemini";
+  provider: Provider;
   clientId: string;
   afterSequence: number;
 };
@@ -91,7 +88,6 @@ if (regionOverlay) {
       forget?: boolean;
     }) => ipcRenderer.invoke("openai-set-analysis-mode", request),
     voice: {
-      provider: () => ipcRenderer.invoke("voice-provider"),
       microphoneAccess: () => ipcRenderer.invoke("microphone-access"),
     },
     camera: {
@@ -205,17 +201,6 @@ if (regionOverlay) {
         return () => ipcRenderer.removeListener("voice-bubble-end-request", handler);
       },
     },
-    gemini: {
-      start: (identity: GeminiIdentity) => ipcRenderer.invoke("gemini-start", identity),
-      sendAudio: (audio: { mimeType: string; data: string }) =>
-        ipcRenderer.invoke("gemini-send-audio", audio),
-      close: () => ipcRenderer.invoke("gemini-close"),
-      onEvent: (listener: Listener) => {
-        const handler = (_event: Electron.IpcRendererEvent, message: string) => listener(message);
-        ipcRenderer.on("gemini-event", handler);
-        return () => ipcRenderer.removeListener("gemini-event", handler);
-      },
-    },
     settings: {
       operatorModel: (sessionId: string, choice?: unknown) =>
         ipcRenderer.invoke("session-operator-model", sessionId, choice),
@@ -243,6 +228,7 @@ if (regionOverlay) {
       reply: (body: unknown) => ipcRenderer.invoke("phone-inbox-reply", body),
       review: (itemId: string) => ipcRenderer.invoke("phone-inbox-review", { itemId }),
       remove: (itemId: string) => ipcRenderer.invoke("phone-inbox-remove", { itemId }),
+      audio: (itemId: string) => ipcRenderer.invoke("phone-inbox-audio", { itemId }),
     },
     devices: {
       issueEnrollment: () => ipcRenderer.invoke("devices-enrollment-qr"),

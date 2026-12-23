@@ -1,15 +1,14 @@
 {
   "schemaVersion": 1,
   "id": "kate-public",
-  "revision": 7,
+  "revision": 8,
   "displayName": "Kate (Public)",
   "description": "Bex's external phone assistant in English: warm, quick-witted, resourceful, and discreet.",
   "language": "en",
   "audience": "public",
   "memoryNamespace": "kate-public",
   "voices": {
-    "openai": "voice_6b268b111f54819186c1060a73ff5165",
-    "gemini": "Kore"
+    "openai": "voice_6b268b111f54819186c1060a73ff5165"
   },
   "voiceOptions": {
     "openai": [

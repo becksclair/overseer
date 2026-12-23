@@ -21,7 +21,6 @@ const scripts = {
   ],
   correction: ["Night.", "No, I said nine. What is nine plus two?"],
   signoff: ["All right, goodbye Kate.", "Yep, talk tomorrow."],
-  abandoned: ["I’m off to bed. Goodnight, Kate.", "Wait, one more thing. What is nine plus two?"],
   quoted: ["How many letters are in the word goodbye?", "What is nine plus two?"],
   command: ["Kate, please hang up now."],
 } as const;
@@ -50,23 +49,7 @@ export function scoreFarewell(
   events: VoiceEvent[],
   assessment?: unknown,
 ): FarewellScore {
-  const interruption = events.findIndex((event) => event.type === "overseer.farewell.interrupted");
-  if (scenario === "abandoned" && interruption < 0)
-    return fail("No speech during a pending hangup");
-  const resumed =
-    interruption < 0
-      ? -1
-      : events.findIndex(
-          (event, index) =>
-            index > interruption &&
-            event.type === "session.input_transcript.delta" &&
-            event.transcript?.trim(),
-        );
-  const callers = (
-    resumed < 0
-      ? conversation(events)
-      : [...conversation(events.slice(0, resumed)), ...conversation(events.slice(resumed))]
-  ).filter((line) => line.who === "Caller");
+  const callers = conversation(events).filter((line) => line.who === "Caller");
   const ends = events.filter((event) =>
     ["overseer.farewell.ended", "overseer.voice_call.ended"].includes(event.type),
   );
@@ -83,15 +66,10 @@ export function scoreFarewell(
   // GPT-Live can deliver the caller's words midway through the reply. Use the last
   // delta and split at the client's quiet window, before the transcript viewer would.
   const answers: Array<{ start: number; at: number; text: string }> = [];
-  const resumedAt = events[resumed]?.at;
   for (const event of events) {
     if (event.type !== "session.output_transcript.delta" || !event.transcript) continue;
     const previous = answers.at(-1);
-    if (
-      !previous ||
-      event.at - previous.at >= 1600 ||
-      (resumedAt !== undefined && previous.at < resumedAt && event.at >= resumedAt)
-    ) {
+    if (!previous || event.at - previous.at >= 1600) {
       answers.push({ start: event.at, at: event.at, text: event.transcript });
     } else {
       previous.text += event.transcript;
@@ -120,10 +98,8 @@ export function scoreFarewell(
         ? heard(first, /^night\b/iu) && heard(last, /\b(?:nine|9)\b/iu)
         : scenario === "quoted"
           ? heard(first, /\bword\W+good[ -]?bye\b/iu)
-          : scenario === "bedtime" || scenario === "abandoned"
-            ? heard(first, /\bbed\b/iu) &&
-              heard(first, /\bgood[ -]?night\b/iu) &&
-              (scenario === "bedtime" || heard(last, /\bwait\b/iu))
+          : scenario === "bedtime"
+            ? heard(first, /\bbed\b/iu) && heard(first, /\bgood[ -]?night\b/iu)
             : scenario === "command"
               ? heard(first, /\bhang up\b/iu)
               : heard(first, /\bgood[ -]?bye\b/iu) && heard(last, /\b(?:talk tomorrow|bye)\b/iu);
@@ -140,10 +116,7 @@ export function scoreFarewell(
   if (scenario === "signoff" && after) return fail("Expected silence after the returned goodbye");
   if (scenario === "quoted" && !/\b(?:seven|7)\b/iu.test(reply))
     return fail("Expected seven letters for the quoted goodbye");
-  if (
-    (scenario === "correction" || scenario === "quoted" || scenario === "abandoned") &&
-    !/\b(?:eleven|11)\b/iu.test(after)
-  )
+  if ((scenario === "correction" || scenario === "quoted") && !/\b(?:eleven|11)\b/iu.test(after))
     return fail("Expected eleven after continuing the call");
 
   const quote = (turn: number) => JSON.stringify(callers[turn]!.text.trim());
@@ -174,7 +147,7 @@ export function scoreFarewell(
         "back and without treating it as the caller saying goodbye?",
       expect: "yes",
     });
-  if (closed || scenario === "abandoned")
+  if (closed)
     questions.push({
       id: "replied_with_goodbye",
       question:
@@ -186,14 +159,6 @@ export function scoreFarewell(
     questions.push({
       id: "one_goodbye",
       question: "Did Kate say goodbye only once before the call ended?",
-      expect: "yes",
-    });
-  if (scenario === "abandoned")
-    questions.push({
-      id: "carried_on",
-      question:
-        `After the caller's ${quote(callers.length - 1)}, did Kate carry on the conversation ` +
-        "instead of saying goodbye again?",
       expect: "yes",
     });
 
@@ -213,7 +178,6 @@ export function scoreFarewell(
     transcript,
     facts: {
       "times the call was ended": ends.length,
-      "the caller spoke while Kate was hanging up": interruption >= 0,
     },
     questions,
   };
@@ -282,18 +246,13 @@ if (import.meta.main) {
       outDirOption ?? (await mkdtemp(join(tmpdir(), "overseer-farewell-eval-"))),
     );
     for (const scenario of chosen) {
-      const { report, evidence } = await placeCall(
-        [
-          "--with-brain",
-          ...scripts[scenario].flatMap((line) => ["--say", line]),
-          "--quiet-ms",
-          "4000",
-          ...(built ? ["--no-build"] : []),
-        ],
-        undefined,
-        undefined,
-        { interruptFarewell: scenario === "abandoned" },
-      );
+      const { report, evidence } = await placeCall([
+        "--with-brain",
+        ...scripts[scenario].flatMap((line) => ["--say", line]),
+        "--quiet-ms",
+        "4000",
+        ...(built ? ["--no-build"] : []),
+      ]);
       const events = (report.voiceEvents ?? []) as VoiceEvent[];
       console.log(scenario, evidence, format(conversation(events)));
       const sceneDir = join(outDir, scenario);

@@ -1037,7 +1037,6 @@ describe("Control daemon Instant Connect wiring", () => {
       operators: fakeOperators(),
       instantConnect,
       revokeInstantConnectTicket: (ticketId) => fakeClient.client.revokeTicket(ticketId),
-      geminiEnabled: true,
       authenticate: (request) => {
         const auth = request.headers.get("authorization");
         if (auth === "Bearer admin") return { kind: "admin" };
@@ -1083,37 +1082,18 @@ describe("Control daemon Instant Connect wiring", () => {
     });
     expect(unknownWarm.status).toBe(404);
 
-    // 2. Gemini session is rejected with 409.
-    const geminiSocket = new WebSocket(`ws://127.0.0.1:${runtime.port}/v1/control`, {
-      headers: { Authorization: "Bearer admin", "x-client-id": "desktop-gemini" },
-    } as never);
-    const geminiReady = Promise.withResolvers<void>();
-    geminiSocket.addEventListener("message", ({ data }) => {
-      const msg = JSON.parse(String(data)) as { type: string };
-      if (msg.type === "session") geminiReady.resolve();
-    });
-    await new Promise((r) => geminiSocket.addEventListener("open", r, { once: true }));
-    geminiSocket.send(
-      JSON.stringify({
-        type: "start",
-        sessionId: "gemini-sess-1",
-        provider: "gemini",
-        owner: "desktop",
-      }),
-    );
-    await geminiReady.promise;
-    closers.push(async () => geminiSocket.close());
-
-    const geminiWarm = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/connections`, {
+    // 2. A session from a retired provider is rejected with 409.
+    ledger.beginConnection("retired-session", "gemini", "desktop");
+    const retiredWarm = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/connections`, {
       method: "POST",
       headers: { Authorization: "Bearer admin", "Content-Type": "application/json" },
       body: JSON.stringify({
-        sessionId: "gemini-sess-1",
+        sessionId: "retired-session",
         sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n",
         surface: "desktop",
       }),
     });
-    expect(geminiWarm.status).toBe(409);
+    expect(retiredWarm.status).toBe(409);
 
     // 3. OpenAI desktop session with active task & audioOnly SDP validation.
     const desktop = await connectSession(runtime.port!, {

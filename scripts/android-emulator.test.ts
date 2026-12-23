@@ -7,29 +7,18 @@ import { temporaryDirectories } from "../packages/test-support/src/index.ts";
 const directories = temporaryDirectories("overseer-emulator-test-");
 afterEach(directories.clean);
 
-const runners = {
-  gemini: {
-    file: "android-gemini-emulator-voice-acceptance.ts",
-    gate: "OVERSEER_ANDROID_GEMINI_EMULATOR_ACCEPTANCE",
-    avd: "@Medium_Phone_API_36.1",
-    inputBytes: 44 + 44_100 * 2 * 30,
-    acceptance: "run spike:android-gemini-physical",
-    enables: "OVERSEER_ANDROID_GEMINI_PHYSICAL_ACCEPTANCE=1",
-    failure: "Android Gemini emulator acceptance failed",
-  },
-  openai: {
-    file: "android-openai-coding-emulator-acceptance.ts",
-    gate: "OVERSEER_ANDROID_OPENAI_CODING_EMULATOR_ACCEPTANCE",
-    avd: "@Pixel_9a",
-    inputBytes: 44 + 44_100 * 2 * 45,
-    acceptance: "run spike:android-openai-coding",
-    enables: "OVERSEER_ANDROID_OPENAI_CODING_ACCEPTANCE=1",
-    failure: "Android OpenAI coding emulator acceptance failed",
-  },
+const runner = {
+  file: "android-openai-coding-emulator-acceptance.ts",
+  gate: "OVERSEER_ANDROID_OPENAI_CODING_EMULATOR_ACCEPTANCE",
+  avd: "@Pixel_9a",
+  inputBytes: 44 + 44_100 * 2 * 45,
+  acceptance: "run spike:android-openai-coding",
+  enables: "OVERSEER_ANDROID_OPENAI_CODING_ACCEPTANCE=1",
+  failure: "Android OpenAI coding emulator acceptance failed",
 };
 
 /** Runs a launcher with stand-ins for adb, the emulator and bun that log how they were called. */
-async function launch(runner: (typeof runners)["gemini"], fails = "nothing") {
+async function launch(fails = "nothing") {
   const root = directories.make();
   const temporary = join(root, "tmp");
   const log = join(root, "log");
@@ -94,44 +83,39 @@ async function launch(runner: (typeof runners)["gemini"], fails = "nothing") {
   };
 }
 
-test.each(Object.values(runners))(
-  "$file boots its own emulator, installs, runs the live acceptance and cleans up",
-  async (runner) => {
-    const result = await launch(runner);
-    expect(result.stderr).toBe("");
-    expect(result.code).toBe(0);
+test("boots its own emulator, installs, runs the live acceptance and cleans up", async () => {
+  const result = await launch();
+  expect(result.stderr).toBe("");
+  expect(result.code).toBe(0);
 
-    const { calls } = result;
-    expect(calls).toContain(`emulator ${runner.avd} wav ${runner.inputBytes}`);
-    // The spoken reply is recorded beside the input, in the folder that is removed afterwards.
-    expect(calls.join("\n")).toMatch(/^output (\S+)\/qemu_out\.wav from \S*\1$/mu);
-    const install = calls.indexOf("bun run android:install");
-    const acceptance = calls.indexOf(`bun ${runner.acceptance}`);
-    expect(install).toBeGreaterThan(calls.indexOf("adb -s emulator-5556 shell input keyevent 82"));
-    expect(acceptance).toBeGreaterThan(install);
-    expect(calls.slice(install, acceptance)).toContain("ANDROID_SERIAL=emulator-5556");
-    expect(calls.slice(install, acceptance)).toContain("VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO=1");
-    expect(calls.slice(acceptance)).toContain(runner.enables);
-    expect(calls.slice(acceptance)).toContain("OVERSEER_ANDROID_DEVICE=emulator-5556");
-    expect(calls.slice(acceptance).join("\n")).toMatch(/_EMULATOR_WAV=\S+qemu_in\.wav/);
+  const { calls } = result;
+  expect(calls).toContain(`emulator ${runner.avd} wav ${runner.inputBytes}`);
+  // The spoken reply is recorded beside the input, in the folder that is removed afterwards.
+  expect(calls.join("\n")).toMatch(/^output (\S+)\/qemu_out\.wav from \S*\1$/mu);
+  const install = calls.indexOf("bun run android:install");
+  const acceptance = calls.indexOf(`bun ${runner.acceptance}`);
+  expect(install).toBeGreaterThan(calls.indexOf("adb -s emulator-5556 shell input keyevent 82"));
+  expect(acceptance).toBeGreaterThan(install);
+  expect(calls.slice(install, acceptance)).toContain("ANDROID_SERIAL=emulator-5556");
+  expect(calls.slice(install, acceptance)).toContain("VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO=1");
+  expect(calls.slice(acceptance)).toContain(runner.enables);
+  expect(calls.slice(acceptance)).toContain("OVERSEER_ANDROID_DEVICE=emulator-5556");
+  expect(calls.slice(acceptance).join("\n")).toMatch(/_EMULATOR_WAV=\S+qemu_in\.wav/);
 
-    // The emulator that was already running is never touched.
-    expect(calls.filter((call) => call.includes("emulator-5554"))).toEqual([]);
-    expect(calls.at(-1)).toBe("adb -s emulator-5556 emu kill");
-    expect(result.emulatorAlive).toBe(false);
-    expect(result.leftovers).toEqual([]);
-  },
-);
+  // The emulator that was already running is never touched.
+  expect(calls.filter((call) => call.includes("emulator-5554"))).toEqual([]);
+  expect(calls.at(-1)).toBe("adb -s emulator-5556 emu kill");
+  expect(result.emulatorAlive).toBe(false);
+  expect(result.leftovers).toEqual([]);
+});
 
-test.each(
-  Object.values(runners).flatMap((runner) => [
-    { file: runner.file, runner, fails: "discovery", message: "adb is broken" },
-    { file: runner.file, runner, fails: "boot", message: "exited during startup (no such device" },
-    { file: runner.file, runner, fails: "install", message: "APK installation failed" },
-    { file: runner.file, runner, fails: "acceptance", message: runner.failure },
-  ]),
-)("$file reports a failed $fails and leaves nothing behind", async (scenario) => {
-  const result = await launch(scenario.runner, scenario.fails);
+test.each([
+  { fails: "discovery", message: "adb is broken" },
+  { fails: "boot", message: "exited during startup (no such device" },
+  { fails: "install", message: "APK installation failed" },
+  { fails: "acceptance", message: runner.failure },
+])("reports a failed $fails and leaves nothing behind", async (scenario) => {
+  const result = await launch(scenario.fails);
   expect(result.code).toBe(1);
   expect(result.stderr).toContain(scenario.message);
   expect(result.emulatorAlive).toBe(false);

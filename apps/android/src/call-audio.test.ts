@@ -4,8 +4,6 @@ import { createCallAudioControls, type CallAudioState } from "./call-audio.ts";
 function setup(select?: (id: string, route: string) => Promise<CallAudioState>) {
   const mute = Object.assign(new EventTarget(), { setAttribute() {}, textContent: "" });
   const controls = { hidden: true };
-  const track = { enabled: true };
-  const playback: boolean[] = [];
   const nativeInput: boolean[] = [];
   const ended: string[] = [];
   const stops: string[] = [];
@@ -27,11 +25,9 @@ function setup(select?: (id: string, route: string) => Promise<CallAudioState>) 
       controls: controls as HTMLElement,
       mute: mute as unknown as HTMLButtonElement,
       renderOutput: (output) => outputs.push(output),
-      microphone: () => ({ getAudioTracks: () => [track] }) as unknown as MediaStream,
       setNativeInputEnabled: async (enabled) => {
         nativeInput.push(enabled);
       },
-      playbackInterrupted: (held) => playback.push(held),
       ended: () => ended.push(id),
       error: (error) => {
         throw error;
@@ -71,8 +67,6 @@ function setup(select?: (id: string, route: string) => Promise<CallAudioState>) 
     audio,
     mute,
     controls,
-    track,
-    playback,
     nativeInput,
     ended,
     stops,
@@ -86,20 +80,8 @@ function setup(select?: (id: string, route: string) => Promise<CallAudioState>) 
 }
 
 test("interruptions respect user mute and late native callbacks cannot affect the next call", async () => {
-  const {
-    audio,
-    mute,
-    controls,
-    track,
-    playback,
-    nativeInput,
-    ended,
-    stops,
-    notifications,
-    state,
-    onState,
-    onEnd,
-  } = setup();
+  const { audio, mute, controls, nativeInput, ended, stops, notifications, state, onState, onEnd } =
+    setup();
   await audio.start("media-call");
   expect(state(false).id).toBe("media-call");
   expect(controls.hidden).toBe(true);
@@ -109,17 +91,12 @@ test("interruptions respect user mute and late native callbacks cannot affect th
   expect(controls.hidden).toBe(false);
   const first = state(false).id;
   mute.dispatchEvent(new Event("click"));
-  expect(track.enabled).toBe(false);
+  expect(audio.inputEnabled).toBe(false);
   onState(state(true));
   onState(state(false));
-  expect(playback).toEqual([true, false]);
-  expect(track.enabled).toBe(false);
+  expect(audio.inputEnabled).toBe(false);
   mute.dispatchEvent(new Event("click"));
-  expect(track.enabled).toBe(true);
-  onState(state(true));
-  expect(track.enabled).toBe(false);
-  onState(state(false));
-  expect(track.enabled).toBe(true);
+  expect(audio.inputEnabled).toBe(true);
   await audio.stop();
   expect(controls.hidden).toBe(true);
   expect(stops).toEqual([first]);
@@ -129,7 +106,7 @@ test("interruptions respect user mute and late native callbacks cannot affect th
   onEnd({ id: first });
   onState({ ...state(true), id: first });
   expect(ended).toEqual([]);
-  expect(track.enabled).toBe(true);
+  expect(audio.inputEnabled).toBe(true);
   const second = state(false).id;
   onEnd({ id: second });
   expect(ended).toEqual([second]);

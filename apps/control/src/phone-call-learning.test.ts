@@ -70,7 +70,7 @@ function makePublicPersona(locale: "en" | "es-ES" = "en"): PersonaSnapshot {
     language: locale,
     audience: "public",
     memoryNamespace: isSpanish ? "marta-public" : "kate-public",
-    voices: { openai: "marin", gemini: "Aoede" },
+    voices: { openai: "marin" },
     raw: {
       live: isSpanish
         ? "Eres Marta Serrano, asistente de voz externa de Rebecca."
@@ -80,9 +80,6 @@ function makePublicPersona(locale: "en" | "es-ES" = "en"): PersonaSnapshot {
         : "External operator for Kate Vance.",
     },
     effective: {
-      live: isSpanish
-        ? "Eres Marta Serrano, asistente de voz externa de Rebecca."
-        : "You are Kate Vance, Rebecca's external voice assistant.",
       operator: isSpanish
         ? "Operadora externa para Marta Serrano."
         : "External operator for Kate Vance.",
@@ -91,7 +88,6 @@ function makePublicPersona(locale: "en" | "es-ES" = "en"): PersonaSnapshot {
       manifest: "0".repeat(64),
       live: "1".repeat(64),
       operator: "2".repeat(64),
-      effectiveLive: "3".repeat(64),
       effectiveOperator: "4".repeat(64),
       package: "5".repeat(64),
     },
