@@ -125,6 +125,16 @@ test("a head that sat still near the edge and then left gets no place on a chest
   }
 });
 
+test("a hand that pulls the follower out at the side does not take the mark off a covered face", () => {
+  const place = createHeadPlace(at(0.12), 0);
+  let i = 0;
+  while (i < 12) place.see(at(0.12), [found(0.12)], ++i * 33);
+  for (let x = 0.12; x > -0.05; x -= 0.03)
+    expect(place.see(at(x), [], ++i * 33).box).not.toBeNull();
+  for (let step = 0; step < 30; step++)
+    expect(place.see(at(0.06), [], ++i * 33).box).not.toBeNull();
+});
+
 test("someone who comes back closer and turns away is not judged by the size of that chest", () => {
   const place = createHeadPlace(up(0.75), 0);
   let i = 0;
