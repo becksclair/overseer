@@ -31,7 +31,7 @@ function hasOutput(event: unknown): boolean {
         ([key, value]) => key !== "role" && (Array.isArray(value) ? value.length : value),
       ),
     );
-  return typeof type === "string" && type.endsWith(".delta");
+  return typeof type === "string" && (type.endsWith(".delta") || type === "content_block_delta");
 }
 
 const textIn = (message: AssistantMessage) =>

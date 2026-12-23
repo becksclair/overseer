@@ -2,12 +2,15 @@ import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import {
+  ANTHROPIC_PROVIDER,
   AnthropicChildManager,
   anthropicAmbientSettings,
   BRAIN_PROVIDER,
   brainCatalog,
+  claudeBrainCatalog,
   FOREGROUND_PROVIDER,
   foregroundCatalog,
+  isClaudeBrainModel,
   isForegroundModel,
   BrainOperatorManager,
   type BrainOperatorOptions,
@@ -143,7 +146,12 @@ export function brainForegroundPrompt(
  * catalog so settings screens and session creation share one source of truth.
  */
 export function brainCapabilitiesFor(providerId: string, modelId: string): BrainCapabilities {
-  const catalog = providerId === FOREGROUND_PROVIDER ? foregroundCatalog(modelId) : brainCatalog();
+  const catalog =
+    providerId === FOREGROUND_PROVIDER
+      ? foregroundCatalog(modelId)
+      : providerId === ANTHROPIC_PROVIDER
+        ? claudeBrainCatalog(modelId)
+        : brainCatalog();
   const provider = catalog.providers.find((entry) => entry.instanceId === providerId);
   const model = provider?.models.find((entry) => entry.id === modelId);
   const effortOption = model?.options.find((option) => option.id === "reasoningEffort");
@@ -178,11 +186,17 @@ export function brainEffortOverride(
   );
 }
 
-/** The Codex model also serves scheduled learning. Only foreground sessions can select Fireworks. */
+/**
+ * The Codex model also serves scheduled learning. Only foreground sessions can select Fireworks or
+ * a Claude model.
+ */
 export type BrainDriver = {
   manager: BrainOperatorManager;
   model: string;
-  foreground?: { provider: typeof FOREGROUND_PROVIDER; model: string };
+  foreground?: {
+    provider: typeof FOREGROUND_PROVIDER | typeof ANTHROPIC_PROVIDER;
+    model: string;
+  };
 };
 
 /** Validate the pair before opening the ledger. A stray key never switches providers. */
@@ -192,7 +206,9 @@ export function fireworksKeyFromEnvironment(
 ) {
   const file = environment.OVERSEER_FIREWORKS_KEY_FILE;
   const foregroundFireworks = isForegroundModel(environment.OVERSEER_BRAIN_MODEL);
-  if (!foregroundFireworks && !requireForPluginRoute) {
+  // On a Claude model the key stays usable for the camera and for sessions already on Fireworks.
+  const optional = isClaudeBrainModel(environment.OVERSEER_BRAIN_MODEL);
+  if (!foregroundFireworks && !requireForPluginRoute && !(optional && file)) {
     if (file) throw new Error("OVERSEER_FIREWORKS_KEY_FILE requires the Fireworks Brain model");
     return undefined;
   }
@@ -209,12 +225,43 @@ export function fireworksKeyFromEnvironment(
 }
 
 /**
+ * The key file for the foreground Claude models, checked before the ledger opens. It is the same
+ * file the `quietPrep` children use. A stray file never switches providers: `OVERSEER_BRAIN_MODEL`
+ * alone does. While another model is selected, sessions already on Claude can still resume.
+ */
+export function anthropicBrainKeyFromEnvironment(environment: NodeJS.ProcessEnv) {
+  const file = environment.OVERSEER_ANTHROPIC_CREDENTIALS || undefined;
+  if (!isClaudeBrainModel(environment.OVERSEER_BRAIN_MODEL))
+    return file && isAbsolute(file) ? file : undefined;
+  if (!file || !isAbsolute(file))
+    throw new Error("A Claude Brain model needs an absolute OVERSEER_ANTHROPIC_CREDENTIALS");
+  if (environment.OVERSEER_BRAIN_BASE_URL)
+    throw new Error("A Claude Brain model does not accept OVERSEER_BRAIN_BASE_URL");
+  const ambient = anthropicAmbientSettings(environment);
+  if (ambient.length > 0)
+    throw new Error(
+      `A Claude Brain model cannot run while ${ambient.join(", ")} is set; it uses only OVERSEER_ANTHROPIC_CREDENTIALS`,
+    );
+  for (const name of [
+    "OVERSEER_BRAIN_CREDENTIALS",
+    "OVERSEER_FIREWORKS_KEY_FILE",
+    "OVERSEER_OLLAMA_CREDENTIALS",
+  ]) {
+    const other = environment[name];
+    if (other && sameFile(file, other))
+      throw new Error(`OVERSEER_ANTHROPIC_CREDENTIALS must not be the ${name} file`);
+  }
+  return file;
+}
+
+/**
  * By default the brain uses the owner-only credential file in `OVERSEER_BRAIN_CREDENTIALS`.
  * Without it, its threads still resume from their transcripts, so recovered work ends and frees
  * the operator, and every prompt is rejected as unavailable. `OVERSEER_BRAIN_MODEL` names its
  * model. `OVERSEER_BRAIN_BASE_URL` replaces the provider endpoint for loopback tests; the brain
- * package rejects any other host. The opt-in Fireworks foreground route has its own key and
- * fixed endpoint. A bound target always resumes using the provider saved with that target.
+ * package rejects any other host. The opt-in Fireworks and Claude foreground routes each have
+ * their own key and fixed endpoint. A bound target always resumes using the provider saved with
+ * that target.
  */
 export function brainFromEnvironment(
   environment: NodeJS.ProcessEnv,
@@ -248,9 +295,11 @@ export function brainFromEnvironment(
   foregroundPointerIndex?: BrainOperatorOptions["foregroundPointerIndex"],
 ): BrainDriver {
   const fireworksKeyFile = fireworksKeyFromEnvironment(environment, allowFireworksPluginRoute);
-  const foregroundFireworks = isForegroundModel(environment.OVERSEER_BRAIN_MODEL);
+  const anthropicKeyFile = anthropicBrainKeyFromEnvironment(environment);
+  const selected = environment.OVERSEER_BRAIN_MODEL;
   const manager = new BrainOperatorManager({
     ...(fireworksKeyFile && { fireworksKeyFile }),
+    ...(anthropicKeyFile && { anthropicKeyFile }),
     ...(environment.OVERSEER_BRAIN_CREDENTIALS && {
       credentialsFile: environment.OVERSEER_BRAIN_CREDENTIALS,
     }),
@@ -283,13 +332,19 @@ export function brainFromEnvironment(
     ...(resolveTrustTier && { resolveTrustTier }),
     ...(environment.OVERSEER_BRAIN_BASE_URL && { baseUrl: environment.OVERSEER_BRAIN_BASE_URL }),
   });
-  return foregroundFireworks && fireworksKeyFile
+  if (isClaudeBrainModel(selected))
+    return {
+      manager,
+      model: DEFAULT_BRAIN_MODEL,
+      foreground: { provider: ANTHROPIC_PROVIDER, model: selected },
+    };
+  return selected && isForegroundModel(selected) && fireworksKeyFile
     ? {
         manager,
         model: DEFAULT_BRAIN_MODEL,
-        foreground: { provider: FOREGROUND_PROVIDER, model: environment.OVERSEER_BRAIN_MODEL! },
+        foreground: { provider: FOREGROUND_PROVIDER, model: selected },
       }
-    : { manager, model: environment.OVERSEER_BRAIN_MODEL || DEFAULT_BRAIN_MODEL };
+    : { manager, model: selected || DEFAULT_BRAIN_MODEL };
 }
 
 /**
@@ -439,9 +494,9 @@ export class OperatorDrivers implements OperatorManagerContract {
     const capability = this.#brainCapabilities.effort;
     if (!capability) return undefined;
     const resolved = resolveBrainEffort(options, capability);
-    // Fireworks always requires a valid reasoning_effort; Codex preserves omitted effort when
+    // Fireworks and Claude always need a valid effort; Codex preserves omitted effort when
     // none was supplied, and falls back to its catalog default when an unsupported effort was.
-    if (this.#brainProvider === FOREGROUND_PROVIDER || resolved.hasOption) return resolved.value;
+    if (this.#brainProvider !== BRAIN_PROVIDER || resolved.hasOption) return resolved.value;
     return undefined;
   }
 

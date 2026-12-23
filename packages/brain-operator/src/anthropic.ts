@@ -68,7 +68,7 @@ export const ANTHROPIC_API_KEY = /^(?!.*sk-ant-oat)sk-ant-api\d{2}-[A-Za-z0-9_-]
  * The stored key, and nothing else: no environment variable, subscription login, federation or
  * SDK profile can stand in for it. Pi's own resolver falls back to all of those.
  */
-const storedKeyOnly: ApiKeyAuth = {
+export const anthropicStoredKeyOnly: ApiKeyAuth = {
   name: "Anthropic API key",
   resolve: async ({ credential, signal }) => {
     signal.throwIfAborted();
@@ -128,7 +128,7 @@ export function anthropicProvider(): Provider {
     id: ANTHROPIC_PROVIDER,
     name: "Anthropic API",
     baseUrl: ANTHROPIC_BASE_URL,
-    auth: { apiKey: storedKeyOnly },
+    auth: { apiKey: anthropicStoredKeyOnly },
     models: MODELS,
     api: anthropicMessagesApi(),
   });
@@ -172,7 +172,22 @@ const ALLOWED_FIELDS = new Set([
 ]);
 
 /** The Messages API version this route speaks, as the SDK sends it. */
-const ANTHROPIC_VERSION = "2023-06-01";
+export const ANTHROPIC_VERSION = "2023-06-01";
+
+/** The request's URL, only if it is `baseUrl`'s Messages endpoint. */
+export function anthropicEndpointUrl(baseUrl: string, input: Parameters<typeof fetch>[0]): URL {
+  const endpoint = new URL(`${baseUrl.replace(/\/+$/u, "")}/v1/messages`);
+  if (input instanceof Request) throw new Error("request outside the pinned Anthropic endpoint");
+  const url = new URL(String(input));
+  // The SDK's beta client posts to `?beta=true`; nothing else is accepted.
+  if (
+    url.origin !== endpoint.origin ||
+    url.pathname !== endpoint.pathname ||
+    (url.search !== "" && url.search !== "?beta=true")
+  )
+    throw new Error("request outside the pinned Anthropic endpoint");
+  return url;
+}
 
 /**
  * A fetch that only reaches `baseUrl`'s Messages endpoint, never follows a redirect, and sends
@@ -186,17 +201,8 @@ export function pinnedMessagesFetch(
   /** Asked after the key read, with nothing awaited before the send: false sends nothing. */
   admit?: () => boolean,
 ): typeof fetch {
-  const endpoint = new URL(`${baseUrl.replace(/\/+$/u, "")}/v1/messages`);
   return (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
-    if (input instanceof Request) throw new Error("request outside the pinned Anthropic endpoint");
-    const url = new URL(String(input));
-    // The SDK's beta client posts to `?beta=true`; nothing else is accepted.
-    if (
-      url.origin !== endpoint.origin ||
-      url.pathname !== endpoint.pathname ||
-      (url.search !== "" && url.search !== "?beta=true")
-    )
-      throw new Error("request outside the pinned Anthropic endpoint");
+    const url = anthropicEndpointUrl(baseUrl, input);
     const given = new Headers(init?.headers);
     // The runtime alone owns retries: the SDK's own resend of the excerpt is refused.
     if ((given.get("x-stainless-retry-count") ?? "0") !== "0")

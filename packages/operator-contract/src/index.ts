@@ -207,13 +207,15 @@ export const FIREWORKS_RECEIPT_MODELS = [
   FIREWORKS_1017_MODEL,
   FIREWORKS_1017_SERVED_MODEL,
 ] as const;
+/** Claude models the foreground Brain can run with an Anthropic API key (experimental). */
+export const CLAUDE_BRAIN_MODELS = ["claude-sonnet-5-6", "claude-opus-5-6"] as const;
 export const requestedModelSchema = z.strictObject({
   model: z.union([
     z
       .string()
       .max(64)
       .regex(/^gpt-[a-z0-9]+(?:[.-][a-z0-9]+)*$/),
-    z.enum([FIREWORKS_BRAIN_MODEL, FIREWORKS_1017_MODEL]),
+    z.enum([FIREWORKS_BRAIN_MODEL, FIREWORKS_1017_MODEL, ...CLAUDE_BRAIN_MODELS]),
   ]),
   effort: z.enum(["none", "minimal", "low", "medium", "high", "xhigh", "max", "unspecified"]),
 });

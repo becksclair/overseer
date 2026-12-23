@@ -3060,7 +3060,12 @@ export async function loadWave2EvalEnvironment(
   };
   await applyFile(
     join(homedir(), ".overseer", "daemon.env"),
-    ["OPENAI_API_KEY", "OVERSEER_FIREWORKS_KEY_FILE", "OVERSEER_BRAIN_MODEL"],
+    [
+      "OPENAI_API_KEY",
+      "OVERSEER_ANTHROPIC_CREDENTIALS",
+      "OVERSEER_FIREWORKS_KEY_FILE",
+      "OVERSEER_BRAIN_MODEL",
+    ],
     "~/.overseer/daemon.env",
   );
   if (!env.OPENAI_API_KEY) {
@@ -3172,6 +3177,7 @@ async function runWave2Scene(
   const partnerVoice = resolveWave2PartnerVoice(scene, options.audioMode);
   const args = [
     "--no-build",
+    "--brain-evidence",
     "--partner",
     scenePath,
     "--partner-voice",

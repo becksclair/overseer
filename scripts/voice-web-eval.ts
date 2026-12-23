@@ -1,6 +1,9 @@
 import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
-import { FIREWORKS_BRAIN_MODEL } from "../packages/operator-contract/src/index.ts";
+import {
+  CLAUDE_BRAIN_MODELS,
+  FIREWORKS_BRAIN_MODEL,
+} from "../packages/operator-contract/src/index.ts";
 import {
   assessmentForm,
   readAssessment,
@@ -265,6 +268,12 @@ function assessmentInputFor(scene: Scene, events: Event[], ledger: LedgerEvent[]
   };
 }
 
+/** Models `--brain-model` can name. */
+const BRAIN_MODELS: readonly string[] = [FIREWORKS_BRAIN_MODEL, ...CLAUDE_BRAIN_MODELS];
+
+const ranOnBrain = (events: Event[], task: string) =>
+  events.some((e) => e.task === task && !!e.model && BRAIN_MODELS.includes(e.model));
+
 /** What the run recorded that settles the scene without reading meaning. Returns a failure. */
 function observedFailure(scene: Scene, events: Event[], ledger: LedgerEvent[]): string | undefined {
   if (events.some((e) => e.type === "live.error")) return "Live rejected a session update";
@@ -275,12 +284,8 @@ function observedFailure(scene: Scene, events: Event[], ledger: LedgerEvent[]): 
   const firstSearch = events.findIndex((e) => e.name === "public_web_search");
   if (scene === "es-menu" || scene === "en-price") return venueFailure(scene, events, firstSearch);
   if (!searches.length) return "Missing scenario request";
-  if (
-    searches.some(
-      (s) => !s.task || !events.some((e) => e.task === s.task && e.model === FIREWORKS_BRAIN_MODEL),
-    )
-  )
-    return "Missing Fireworks web search";
+  if (searches.some((s) => !s.task || !ranOnBrain(events, s.task)))
+    return "Missing Brain web search";
   const afterSearch = events.slice(firstSearch + 1);
   const reply = spoken(afterSearch);
   const during = turnDuringSearch(ledger);
@@ -384,11 +389,8 @@ function venueFailure(scene: Scene, events: Event[], firstSearch: number): strin
       e.result.data?.results?.length &&
       ["brave", "openai"].includes(e.result.data.backend ?? ""),
   );
-  if (
-    !search?.task ||
-    !events.some((e) => e.task === search.task && e.model === FIREWORKS_BRAIN_MODEL)
-  )
-    return "Missing successful venue search by Fireworks Brain";
+  if (!search?.task || !ranOnBrain(events, search.task))
+    return "Missing successful venue search by the Brain";
   let foundMenu = false;
   for (const [i, e] of events.entries()) {
     if (i <= events.indexOf(search)) continue;
@@ -478,8 +480,11 @@ if (import.meta.main) {
       report: { type: "string" },
       assessment: { type: "string" },
       "no-build": { type: "boolean" },
+      "brain-model": { type: "string", default: FIREWORKS_BRAIN_MODEL },
     },
   });
+  if (!BRAIN_MODELS.includes(values["brain-model"]))
+    throw new Error("Choose --brain-model " + BRAIN_MODELS.join(" | "));
   const scene = values.scene as Scene;
   if (!Object.hasOwn(scenes, scene))
     throw new Error("Choose --scene " + Object.keys(scenes).join(" | "));
@@ -491,13 +496,14 @@ if (import.meta.main) {
         : "menu";
   const directory = join(import.meta.dir, "../.agents/skills/verify-overseer-voice/scenes");
   const [persona, lang, voice, brief] = scenes[scene];
-  process.env.OVERSEER_BRAIN_MODEL = FIREWORKS_BRAIN_MODEL;
+  process.env.OVERSEER_BRAIN_MODEL = values["brain-model"];
   process.env.OVERSEER_BACKGROUND_CHECKS = "0";
   const call = values.report
     ? undefined
     : await placeCall(
         [
           "--with-brain",
+          "--brain-evidence",
           "--no-live-context",
           ...(fixture
             ? ["--fixture-phone-tools", join(directory, "web-" + fixture + ".json")]

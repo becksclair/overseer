@@ -65,6 +65,7 @@ import {
   type VoiceRecall,
   type OperatorUnavailableReason,
   type TrustTier,
+  CLAUDE_BRAIN_MODELS,
 } from "@overseer/operator-contract";
 import { abortable, ObservationRun, COMPUTER_SOURCE, OBSERVE } from "./computer-use.ts";
 import {
@@ -116,6 +117,16 @@ export {
   isForegroundModel,
   isForegroundSelection,
 } from "./fireworks.ts";
+import {
+  claudeBrainRoute,
+  isClaudeBrainModel,
+  isClaudeBrainSelection,
+} from "./anthropic-foreground.ts";
+export {
+  claudeBrainCatalog,
+  isClaudeBrainModel,
+  isClaudeBrainSelection,
+} from "./anthropic-foreground.ts";
 import { providerModelEfforts } from "./model-efforts.ts";
 export type { BrainDiagnostic } from "./diagnostics.ts";
 export { FIREWORKS_BRAIN_MODEL } from "@overseer/operator-contract";
@@ -231,6 +242,10 @@ export type BrainOperatorOptions = {
   fireworksKeyFile?: string;
   /** Test fixture only. Never read from the daemon environment. */
   fireworksTestBaseUrl?: string;
+  /** Private Anthropic API-key file for the foreground Claude models only. */
+  anthropicKeyFile?: string;
+  /** Test fixture only. Never read from the daemon environment. */
+  anthropicTestBaseUrl?: string;
   /**
    * Owner-only credential file. Never `~/.codex/auth.json`. Without one, threads still resume from
    * their transcripts, and every prompt is rejected as unavailable.
@@ -376,6 +391,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
   readonly #models: MutableModels;
   readonly #options: BrainOperatorOptions;
   readonly #fireworks = new Map<string, ReturnType<typeof fireworksRoute>>();
+  readonly #claude = new Map<string, ReturnType<typeof claudeBrainRoute>>();
   readonly #operators = new Map<string, BrainOperator>();
   readonly #created = new WeakSet<BrainOperator>();
   #availability: OperatorAvailability = { status: "connecting" };
@@ -389,6 +405,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
     }
     if (options.baseUrl !== undefined) assertLoopback(options.baseUrl);
     if (options.fireworksTestBaseUrl !== undefined) assertLoopback(options.fireworksTestBaseUrl);
+    if (options.anthropicTestBaseUrl !== undefined) assertLoopback(options.anthropicTestBaseUrl);
     this.#options = options;
     this.projectId = options.projectId ?? "brain";
     // OAuth only: the codex provider has no environment API-key path to fall back to.
@@ -572,8 +589,18 @@ export class BrainOperatorManager implements OperatorManagerContract {
       throw new OperatorBackendError(
         "Fireworks requires the foreground Brain router with a supported effort",
       );
+    if (
+      model.instanceId === ANTHROPIC_PROVIDER &&
+      (policy.budget || !isClaudeBrainSelection(model))
+    )
+      throw new OperatorBackendError(
+        "Anthropic requires a foreground Claude Brain model with a supported effort",
+      );
     const fireworks = foreground ? this.#fireworksRoute(model.model) : undefined;
-    const piModel = fireworks?.model ?? this.#model(model);
+    const keyed =
+      fireworks ??
+      (model.instanceId === ANTHROPIC_PROVIDER ? this.#claudeRoute(model.model) : undefined);
+    const piModel = keyed?.model ?? this.#model(model);
     let existing = this.#operators.get(threadId);
     // Wait for a closing thread, so one thread ID never has two live operators.
     while (existing?.closing) {
@@ -589,7 +616,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
     const pinned = this.#options.baseUrl ? noRedirectFetch : undefined;
     const { onDiagnostic } = this.#options;
     const tap = onDiagnostic && new BrainTap(threadId, onDiagnostic);
-    const models = fireworks?.models ?? this.#models;
+    const models = keyed?.models ?? this.#models;
     const maxTurns =
       policy.maxTurns ??
       (policy.budget ? undefined : (this.#options.maxTurns ?? DEFAULT_BRAIN_MAX_TURNS));
@@ -615,17 +642,13 @@ export class BrainOperatorManager implements OperatorManagerContract {
         systemPrompt,
         ...policy,
         ...(maxTurns !== undefined && { maxTurns }),
-        checkAuth: () => this.#checkAuth(undefined, model.instanceId),
+        checkAuth: () => this.#checkAuth(undefined, model.instanceId, model.model),
         ...(admit && { admit }),
         // Pi reads the credential again inside the request, so a child is admitted at the fetch.
-        fetch: admit
-          ? admittedFetch(admit, fireworks?.fetch ?? pinned)
-          : (fireworks?.fetch ?? pinned),
-        ...(fireworks && {
-          streamOptions: fireworks.streamOptions,
-          efforts: fireworks.efforts,
-          computerRoute: tap?.route(fireworks) ?? fireworks,
-        }),
+        fetch: admit ? admittedFetch(admit, keyed?.fetch ?? pinned) : (keyed?.fetch ?? pinned),
+        ...(keyed && { streamOptions: keyed.streamOptions, efforts: keyed.efforts }),
+        // Attachments and computer use check their images on the Fireworks request itself.
+        ...(fireworks && { computerRoute: tap?.route(fireworks) ?? fireworks }),
         transcripts,
         ...(tap && { tap }),
         ...(this.#options.onUsage && { onUsage: this.#options.onUsage }),
@@ -712,9 +735,10 @@ export class BrainOperatorManager implements OperatorManagerContract {
     if (live.target.model.instanceId !== selection.instanceId)
       throw new OperatorBackendError("Brain thread provider changed");
     if (
-      selection.instanceId === FOREGROUND_PROVIDER &&
+      (selection.instanceId === FOREGROUND_PROVIDER ||
+        selection.instanceId === ANTHROPIC_PROVIDER) &&
       (live.target.model.model !== selection.model ||
-        !isForegroundSelection(selection) ||
+        !(isForegroundSelection(selection) || isClaudeBrainSelection(selection)) ||
         live.target.model.options[0]?.value !== selection.options[0]?.value)
     )
       throw new OperatorBackendError("Brain thread model changed");
@@ -734,20 +758,38 @@ export class BrainOperatorManager implements OperatorManagerContract {
     return route;
   }
 
+  #claudeRoute(id: string) {
+    const existing = this.#claude.get(id);
+    if (existing) return existing;
+    const { anthropicKeyFile, anthropicTestBaseUrl, credentialsFile, fireworksKeyFile } =
+      this.#options;
+    const route = claudeBrainRoute(
+      anthropicKeyFile,
+      [credentialsFile, fireworksKeyFile].filter((file) => file !== undefined),
+      anthropicTestBaseUrl,
+      id,
+    );
+    this.#claude.set(id, route);
+    return route;
+  }
+
   /** Pre-turn auth (ADR 0001): a missing credential or failed refresh means nothing is sent. */
   async #checkAuth(
     signal: AbortSignal | undefined,
     provider: string,
+    model?: string,
   ): Promise<OperatorUnavailableReason | undefined> {
-    const fireworks = provider === FOREGROUND_PROVIDER;
+    const [models, ambient] =
+      provider === FOREGROUND_PROVIDER
+        ? [this.#fireworksRoute().models, completionsAmbientSettings()]
+        : provider === ANTHROPIC_PROVIDER
+          ? [
+              this.#claudeRoute(isClaudeBrainModel(model) ? model : CLAUDE_BRAIN_MODELS[0]).models,
+              anthropicAmbientSettings(),
+            ]
+          : [this.#models, []];
     const reason =
-      fireworks && completionsAmbientSettings().length > 0
-        ? "credential-invalid"
-        : await checkProviderAuth(
-            fireworks ? this.#fireworksRoute().models : this.#models,
-            provider,
-            signal,
-          );
+      ambient.length > 0 ? "credential-invalid" : await checkProviderAuth(models, provider, signal);
     // A caller that stopped waiting learned nothing about the provider's availability.
     signal?.throwIfAborted();
     this.#availability = reason ? { status: "unavailable", reason } : { status: "available" };
@@ -2353,9 +2395,10 @@ class BrainOperator implements OperatorContract {
           this.#internalThrowInMessageEnd = true;
           throw new Error("Expected a complete answer without tools");
         }
-        // Fireworks narration before a tool can't stand in for a missing final answer.
+        // Narration before a tool can't stand in for a missing final answer.
         this.#hasReply =
-          this.#deps.model.provider === FOREGROUND_PROVIDER
+          this.#deps.model.provider === FOREGROUND_PROVIDER ||
+          this.#deps.model.provider === ANTHROPIC_PROVIDER
             ? message.stopReason === "stop" && !!text
             : this.#hasReply || !!text;
         if (!this.#observation && !this.#closed) {
