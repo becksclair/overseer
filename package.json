@@ -1,6 +1,6 @@
 {
   "name": "overseer",
-  "version": "14.18.1",
+  "version": "14.18.2",
   "private": true,
   "workspaces": [
     "apps/*",
