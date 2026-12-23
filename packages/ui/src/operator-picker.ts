@@ -1,8 +1,10 @@
 import {
+  brainSettingsFor,
   chosenBrain,
   chosenBrainSpeed,
   operatorReasoningChoice,
   withBrainChoice,
+  withBrainEffort,
   withOperatorOption,
   type OperatorModelChoice,
   type OperatorSettings,
@@ -84,14 +86,17 @@ export function bindBrainDefaults(
   );
   const picked = () => entries.find(({ id }) => id === fields.model.value);
   let reasoning: ReturnType<typeof operatorReasoningChoice>;
+  // Each model keeps the effort picked for it, saved or not.
+  const unsaved = new Map<string | undefined, string>();
+  let shown: string | undefined;
   const sync = () => {
-    // An effort picked but not yet saved survives a new model or speed that still offers it.
-    const unsaved = reasoning && fields.effort.value;
+    if (reasoning) unsaved.set(shown, fields.effort.value);
     const { choice, speed } = picked() ?? {};
-    reasoning = operatorReasoningChoice(saved(), catalog, choice ?? brain);
+    shown = choice?.model;
+    const settings = choice ? brainSettingsFor(saved(), choice.model, brains) : saved();
+    reasoning = operatorReasoningChoice(settings, catalog, choice ?? brain);
     const efforts = (reasoning?.values ?? []).map((id) => ({ id, label: effortLabel(id) }));
-    const kept = efforts.find(({ id }) => id === unsaved)?.id;
-    fillSelect(fields.effort, efforts, kept ?? reasoning?.value);
+    fillSelect(fields.effort, efforts, unsaved.get(shown) ?? reasoning?.value);
     fields.effort.disabled = !reasoning;
 
     const label = (choice ?? brain)?.model_label;
@@ -126,8 +131,15 @@ export function bindBrainDefaults(
   sync();
   return () => {
     const entry = picked();
-    const chosen = entry ? withBrainChoice(saved(), entry.choice.model, entry.speed?.id) : saved();
-    return reasoning ? withOperatorOption(chosen, reasoning.id, fields.effort.value) : chosen;
+    let operator = saved();
+    if (entry) {
+      // The model being left keeps its effort for the next time it is picked.
+      const left = chosenBrain(operator.options, brains)!;
+      const effort = operatorReasoningChoice(operator, catalog, left)?.value;
+      if (effort) operator = withBrainEffort(operator, left.model, effort);
+      operator = withBrainChoice(operator, entry.choice.model, entry.speed?.id);
+    }
+    return reasoning ? withOperatorOption(operator, reasoning.id, fields.effort.value) : operator;
   };
 }
 

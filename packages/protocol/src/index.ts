@@ -1400,6 +1400,7 @@ export function resolveBrainEffort(
 const BRAIN_MODEL_OPTION = "brainModel";
 /** Each model keeps its own speed, so switching models never carries a speed across. */
 const brainSpeedOption = (model: string) => `brainSpeed:${model}`;
+const brainEffortOption = (model: string) => `brainEffort:${model}`;
 
 /**
  * The Brain model these settings choose, or the daemon's own default, listed first, when they name
@@ -1419,6 +1420,30 @@ export function chosenBrainSpeed(
 ): BrainSpeed | undefined {
   const saved = options.find((option) => option.id === brainSpeedOption(model))?.value;
   return (speeds.find((speed) => speed.id === saved) ?? speeds[0])?.id;
+}
+
+/** The settings as `model` would run them, with the effort last saved for it or its own default. */
+export function brainSettingsFor(
+  operator: OperatorSettings,
+  model: string,
+  choices: readonly { model: string }[],
+): OperatorSettings {
+  if (chosenBrain(operator.options, choices)?.model === model) return operator;
+  const effort = operator.options.find((option) => option.id === brainEffortOption(model));
+  const options = operator.options.filter(
+    (option) => !OPERATOR_REASONING_OPTION_IDS.has(option.id),
+  );
+  if (effort) options.push({ id: "reasoningEffort", value: effort.value });
+  return { ...operator, options };
+}
+
+/** Remembers an effort for `model` without changing the effort new chats use now. */
+export function withBrainEffort(
+  operator: OperatorSettings,
+  model: string,
+  effort: string,
+): OperatorSettings {
+  return withOperatorOption(operator, brainEffortOption(model), effort);
 }
 
 export function withBrainChoice(

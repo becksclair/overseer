@@ -4,6 +4,7 @@ import { brainCatalog } from "../packages/brain-operator/src/index.ts";
 import {
   CLAUDE_BRAIN_MODELS,
   FIREWORKS_BRAIN_MODEL,
+  FIREWORKS_GLM_MODEL,
 } from "../packages/operator-contract/src/index.ts";
 import {
   assessmentForm,
@@ -287,6 +288,7 @@ function assessmentInputFor(scene: Scene, events: Event[], ledger: LedgerEvent[]
 
 /** Models `--brain-model` can name. */
 const BRAIN_MODELS: readonly string[] = [
+  FIREWORKS_GLM_MODEL,
   FIREWORKS_BRAIN_MODEL,
   ...CLAUDE_BRAIN_MODELS,
   ...brainCatalog().providers.flatMap(({ models }) => models.map(({ id }) => id)),

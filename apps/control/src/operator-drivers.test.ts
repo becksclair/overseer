@@ -105,6 +105,7 @@ function fakeT3(overrides: Partial<OperatorManagerContract> = {}) {
 
 const NO_TRANSCRIPTS = { load: () => [], commit: () => {} };
 const latest = "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast";
+const glm = "accounts/fireworks/routers/glm-5p3-flash-ultrafast";
 const previous = "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast";
 
 /** voice-1's generation 2 was pinned to the brain; every other generation to T3. */
@@ -221,7 +222,7 @@ describe("operator drivers", () => {
   });
   test("1214 is the Fireworks pin and both exact routers are reportable", () => {
     expect(FIREWORKS_BRAIN_MODEL).toBe(latest);
-    for (const model of [latest, previous])
+    for (const model of [latest, previous, glm])
       expect(requestedModelSchema.safeParse({ model, effort: "high" }).success).toBe(true);
     expect(
       requestedModelSchema.safeParse({ model: latest + "-other", effort: "high" }).success,
@@ -321,9 +322,16 @@ describe("operator drivers", () => {
       // Back on DeepSeek, Terra's speed stays with Terra.
       saved = withBrainChoice(saved, latest, "ultrafast");
       expect(selected()).toMatchObject({ instanceId: "fireworks", model: latest });
-      const [deepseek, terra] = drivers.brainChoices();
+      const [deepseek, , terra] = drivers.brainChoices();
       expect(chosenBrainSpeed(saved.options, deepseek!)).toBe("ultrafast");
       expect(chosenBrainSpeed(saved.options, terra!)).toBe("priority");
+
+      saved = withBrainChoice(saved, glm, "priority");
+      expect(selected()).toEqual({
+        instanceId: "fireworks",
+        model: glm,
+        options: [{ id: "reasoningEffort", value: "low" }],
+      });
 
       saved = withBrainChoice(saved, "claude-sonnet-5-6", undefined);
       expect(selected()).toMatchObject({ model: latest });
@@ -331,7 +339,7 @@ describe("operator drivers", () => {
       // Without its credential, Terra is neither offered nor given to a new chat.
       saved = withBrainChoice(saved, "gpt-6.1-terra", "priority");
       await writeFile(environment.OVERSEER_BRAIN_CREDENTIALS, "{}");
-      expect(drivers.brainChoices().map((choice) => choice.model)).toEqual([latest]);
+      expect(drivers.brainChoices().map((choice) => choice.model)).toEqual([latest, glm]);
       expect(selected()).toMatchObject({ instanceId: "fireworks", model: latest });
     } finally {
       await drivers.close();
@@ -379,6 +387,7 @@ describe("operator drivers", () => {
       expect(drivers.brainChoices().map((choice) => choice.model)).toEqual([
         model,
         latest,
+        glm,
         "gpt-6.1-terra",
       ]);
       expect(drivers.brainChoices()[0]).toMatchObject({

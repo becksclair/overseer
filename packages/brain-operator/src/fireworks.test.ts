@@ -15,6 +15,7 @@ import { freshTestDirectory } from "./testing/test-directory.ts";
 
 const latest = "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast";
 const previous = "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast";
+const glm = "accounts/fireworks/routers/glm-5p3-flash-ultrafast";
 
 test("a late checkpoint mismatch prevents delivery of earlier text and never retries", async () => {
   const key = join(await freshTestDirectory("fireworks-checkpoint-"), "key");
@@ -61,23 +62,25 @@ test("a late checkpoint mismatch prevents delivery of earlier text and never ret
   }
 });
 
-for (const [id, other, checkpoint] of [
-  [latest, previous, "1214"],
-  [previous, latest, "1017"],
+for (const [id, other, checkpoint, name, efforts] of [
+  [latest, previous, "1214", "DeepSeek V4.1 Flash", ["none", "low", "high", "max"]],
+  [previous, latest, "1017", "DeepSeek V4.1 Flash 1017", ["none", "low", "high", "max"]],
+  // GLM always thinks, so it has no "none".
+  [glm, latest, "GLM", "GLM 5.3 Flash", ["low", "high", "max"]],
 ] as const) {
   test(`Fireworks ${checkpoint} exposes Pi catalog efforts, reports supported requests, and refuses other routers or unsupported efforts`, async () => {
     const route = fireworksRoute(undefined, [], "http://127.0.0.1:1/v1", id);
     expect(FIREWORKS_CONTEXT_WINDOW).toBe(1_048_576);
-    expect(foregroundEfforts(id)).toEqual(["none", "low", "high", "max"]);
+    expect(foregroundEfforts(id)).toEqual([...efforts]);
     expect(foregroundCatalog(id).providers[0]?.models[0]).toMatchObject({
       id,
-      label: `DeepSeek V4.1 Flash${id === latest ? "" : " 1017"}`,
-      options: [{ id: "reasoningEffort", values: ["none", "low", "high", "max"], default: "high" }],
+      label: name,
+      options: [{ id: "reasoningEffort", values: [...efforts], default: "high" }],
     });
     expect(route.model).toMatchObject({
       id,
       provider: "fireworks",
-      name: `DeepSeek V4.1 Flash${id === latest ? "" : " 1017"}`,
+      name,
       input: ["text", "image"],
       contextWindow: 1_048_576,
       maxTokens: 8192,
@@ -90,7 +93,7 @@ for (const [id, other, checkpoint] of [
       max_tokens: 8192,
       stream: true,
     };
-    for (const effort of ["none", "low", "high", "max"] as const) {
+    for (const effort of efforts) {
       expect(requestedModel({ ...body, reasoning_effort: effort }, id)).toEqual({
         model: id,
         effort,
@@ -157,83 +160,88 @@ test("a plain Brain question survives an overloaded router, and only that refusa
   }
 });
 
-test("Fireworks requests ask for usage and overflow errors, and only a chosen tier leaves Ultrafast", async () => {
-  const key = join(await freshTestDirectory("fireworks-usage-"), "key");
-  await writeFile(key, "fw_synthetic\n", { mode: 0o600 });
-  const receivedBodies: Array<Record<string, unknown>> = [];
-  let saved: BrainSpeed | undefined;
-  const server = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
-    async fetch(req) {
-      const body = (await req.json()) as Record<string, unknown>;
-      receivedBodies.push(body);
-      // The owner picks another speed while this request is answered. Its price must not change.
-      saved = saved === "standard" ? "priority" : "standard";
-      const text = {
-        model: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
-        choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }],
-      };
-      const usage = {
-        model: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
-        choices: [],
-        usage: {
-          prompt_tokens: 100,
-          completion_tokens: 12,
-          total_tokens: 112,
-          prompt_tokens_details: { cached_tokens: 40 },
-          completion_tokens_details: { reasoning_tokens: 5 },
-        },
-      };
-      return new Response(
-        `data: ${JSON.stringify(text)}\n\ndata: ${JSON.stringify(usage)}\n\ndata: [DONE]\n\n`,
-        { headers: { "content-type": "text/event-stream" } },
-      );
-    },
-  });
-  const served = "accounts/fireworks/models/deepseek-v4p1-flash-1214";
-  try {
-    for (const speed of [undefined, "ultrafast", "priority", "standard"] as const) {
-      const tier = speed === "ultrafast" ? undefined : speed;
-      saved = speed;
-      receivedBodies.length = 0;
-      const usage: BrainUsageEvent[] = [];
-      const manager = new BrainOperatorManager({
-        systemPrompt: "Synthetic usage test",
-        fireworksKeyFile: key,
-        fireworksTestBaseUrl: `http://127.0.0.1:${server.port}/v1`,
-        speed: (model) => (model === latest ? saved : undefined),
-        onUsage: (event) => usage.push(event),
-      });
-      try {
-        const operator = await manager.create("usage-test", 1, {
-          instanceId: "fireworks",
-          model: latest,
-          options: [{ id: "reasoningEffort", value: "high" }],
+test.each([
+  [latest, "accounts/fireworks/models/deepseek-v4p1-flash-1214"],
+  [glm, "accounts/fireworks/models/glm-5p3-flash"],
+])(
+  "%s asks for usage and overflow errors, and only a chosen tier leaves Ultrafast",
+  async (router, served) => {
+    const key = join(await freshTestDirectory("fireworks-usage-"), "key");
+    await writeFile(key, "fw_synthetic\n", { mode: 0o600 });
+    const receivedBodies: Array<Record<string, unknown>> = [];
+    let saved: BrainSpeed | undefined;
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const body = (await req.json()) as Record<string, unknown>;
+        receivedBodies.push(body);
+        // The owner picks another speed while this request is answered. Its price must not change.
+        saved = saved === "standard" ? "priority" : "standard";
+        const text = {
+          model: served,
+          choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }],
+        };
+        const usage = {
+          model: served,
+          choices: [],
+          usage: {
+            prompt_tokens: 100,
+            completion_tokens: 12,
+            total_tokens: 112,
+            prompt_tokens_details: { cached_tokens: 40 },
+            completion_tokens_details: { reasoning_tokens: 5 },
+          },
+        };
+        return new Response(
+          `data: ${JSON.stringify(text)}\n\ndata: ${JSON.stringify(usage)}\n\ndata: [DONE]\n\n`,
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      },
+    });
+    try {
+      for (const speed of [undefined, "ultrafast", "priority", "standard"] as const) {
+        const tier = speed === "ultrafast" ? undefined : speed;
+        saved = speed;
+        receivedBodies.length = 0;
+        const usage: BrainUsageEvent[] = [];
+        const manager = new BrainOperatorManager({
+          systemPrompt: "Synthetic usage test",
+          fireworksKeyFile: key,
+          fireworksTestBaseUrl: `http://127.0.0.1:${server.port}/v1`,
+          speed: (model) => (model === router ? saved : undefined),
+          onUsage: (event) => usage.push(event),
         });
-        const events = await operator.events();
-        await operator.dispatch({ kind: "prompt", text: "Hello", commandId: "u1" });
-        let last: string | undefined;
-        for await (const event of events) {
-          last = event.kind;
-          if (["completed", "failed", "cancelled"].includes(event.kind)) break;
+        try {
+          const operator = await manager.create("usage-test", 1, {
+            instanceId: "fireworks",
+            model: router,
+            options: [{ id: "reasoningEffort", value: "high" }],
+          });
+          const events = await operator.events();
+          await operator.dispatch({ kind: "prompt", text: "Hello", commandId: "u1" });
+          let last: string | undefined;
+          for await (const event of events) {
+            last = event.kind;
+            if (["completed", "failed", "cancelled"].includes(event.kind)) break;
+          }
+          expect(last).toBe("completed");
+          expect(receivedBodies).toHaveLength(1);
+          expect(receivedBodies[0]?.stream_options).toEqual({ include_usage: true });
+          expect(receivedBodies[0]?.context_length_exceeded_behavior).toBe("error");
+          expect(receivedBodies[0]?.model).toBe(tier ? served : router);
+          expect(receivedBodies[0]?.service_tier).toBe(tier === "standard" ? undefined : tier);
+          expect(usage).toMatchObject([{ model: router, servedModel: served }]);
+          expect(usage[0]?.serviceTier).toBe(tier);
+        } finally {
+          await manager.close();
         }
-        expect(last).toBe("completed");
-        expect(receivedBodies).toHaveLength(1);
-        expect(receivedBodies[0]?.stream_options).toEqual({ include_usage: true });
-        expect(receivedBodies[0]?.context_length_exceeded_behavior).toBe("error");
-        expect(receivedBodies[0]?.model).toBe(tier ? served : latest);
-        expect(receivedBodies[0]?.service_tier).toBe(tier === "standard" ? undefined : tier);
-        expect(usage).toMatchObject([{ model: latest, servedModel: served }]);
-        expect(usage[0]?.serviceTier).toBe(tier);
-      } finally {
-        await manager.close();
       }
+    } finally {
+      server.stop(true);
     }
-  } finally {
-    server.stop(true);
-  }
-});
+  },
+);
 
 test("Fireworks sends each catalog-supported effort on the wire and rejects unsupported efforts", async () => {
   const key = join(await freshTestDirectory("fireworks-efforts-"), "key");

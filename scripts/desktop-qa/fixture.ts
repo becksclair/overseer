@@ -1,4 +1,7 @@
-import { FIREWORKS_BRAIN_MODEL } from "../../packages/operator-contract/src/index";
+import {
+  FIREWORKS_BRAIN_MODEL,
+  FIREWORKS_GLM_MODEL,
+} from "../../packages/operator-contract/src/index";
 import {
   ANTHROPIC_PROVIDER,
   BRAIN_PROVIDER,
@@ -169,6 +172,7 @@ if (apparition || process.argv.includes("--phone-inbox")) {
 }
 const brains = [
   { provider: FIREWORKS_PROVIDER, model: FIREWORKS_BRAIN_MODEL },
+  { provider: FIREWORKS_PROVIDER, model: FIREWORKS_GLM_MODEL },
   { provider: BRAIN_PROVIDER, model: "gpt-6.1-terra" },
   { provider: ANTHROPIC_PROVIDER, model: "claude-sonnet-5-6" },
 ].map(brainChoice);

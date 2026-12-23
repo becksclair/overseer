@@ -393,4 +393,11 @@ test("cheaper Fireworks tiers keep their own price under either model name", () 
   }
   expect(price(router).costUsd).toBeCloseTo(2 * price(router, "priority").costUsd, 8);
   expect(price(router, "flex").unknownModel).toBe(true);
+
+  const glm = "accounts/fireworks/routers/glm-5p3-flash-ultrafast";
+  expect(price(glm).costUsd).toBeCloseTo(0.375 + 0.075 + 1.25, 8);
+  for (const model of [glm, "accounts/fireworks/models/glm-5p3-flash"]) {
+    expect(price(model, "priority").costUsd).toBeCloseTo(0.1875 + 0.0375 + 0.625, 8);
+    expect(price(model, "standard").costUsd).toBeCloseTo(0.15 + 0.03 + 0.5, 8);
+  }
 });
