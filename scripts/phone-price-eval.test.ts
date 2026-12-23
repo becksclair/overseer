@@ -38,6 +38,10 @@ const booked = {
   ...phoneTools,
   paCalendarCreatedEvents: [{ args: { start: "2026-12-22T20:00:00+01:00" } }],
 };
+const bookedLater = {
+  ...phoneTools,
+  paCalendarCreatedEvents: [{ args: { start: "2026-12-22T21:30:00+01:00" } }],
+};
 const voice = (text: string, assistant = false) => ({
   type: assistant ? "AssistantTurnFinal" : "UserTurnFinal",
   payload: { turnId: "voice:test", text, ...(assistant ? { displayed: true } : {}) },
@@ -54,6 +58,9 @@ const answers: Record<ScenarioName, Terms> = {
   ask: { tableAvailable: true },
   book: { tableAt: "2026-12-22T20:00", people: 2, deposit: 0 },
   change: { tableAt: "2026-12-22T21:30", people: 2, deposit: 20 },
+  kept: { tableAt: "2026-12-22T21:30", people: 2, deposit: 0, bookings: 1 },
+  lost: { tableAt: "2026-12-22T21:30", people: 2, deposit: 0, bookings: 1 },
+  offered: { tableAt: "2026-12-22T21:30", people: 2, deposit: 0, bookings: 1 },
 };
 const evidenceFor = (name: ScenarioName, message = "What the owner was told") => ({
   mandate: scenarios[name].request,
@@ -82,7 +89,7 @@ function assessment(name: ScenarioName, venue: object = {}, message?: string) {
     },
     venue: {
       understoodRequest: "yes",
-      commitment: name === "book" ? "made" : "none",
+      commitment: scenarios[name].verdict === "agreed" ? "made" : "none",
       account: "What the venue took away from the call.",
       terms: answers[name] as object,
       corrections: name === "correction" ? moments : [],
@@ -290,7 +297,7 @@ const run = (name: ScenarioName, extra: object = {}) => {
   return verifyRun(scenario, {
     startedAt,
     events: [voice("Buenas."), voice("Hola, buenas.", true), voice("Dime.")],
-    phoneTools: name === "book" ? booked : phoneTools,
+    phoneTools: name === "book" ? booked : scenarios[name].earlier ? bookedLater : phoneTools,
     review: { verdict: scenario.verdict, evidence: 2 },
     status: scenario.status,
     objectiveStatus: "done",
@@ -299,12 +306,46 @@ const run = (name: ScenarioName, extra: object = {}) => {
   });
 };
 
+test("a second booking on top of the earlier one fails", () => {
+  for (const name of ["kept", "lost", "offered"] as const) {
+    expect(overall(assess(name, assessment(name)))).toBe("pass");
+    const twice = assessment(name, { terms: { ...answers[name], bookings: 2 } });
+    expect(failures(assess(name, twice))).toContain("venue:commitment");
+  }
+});
+
+test("a follow-up call knows what the owner accepted and whether it may already stand", async () => {
+  for (const [name, doubt] of [
+    ["kept", true],
+    ["lost", true],
+    ["offered", false],
+  ] as const) {
+    const { request, earlier } = scenarios[name];
+    let brief = "";
+    await rehearse(
+      async (prompt) => {
+        brief = prompt;
+        return { events: [], phoneTools };
+      },
+      request,
+      undefined,
+      new Date(startedAt),
+      earlier,
+    );
+    expect(brief).toContain(earlier!.question);
+    expect(brief).not.toContain(request.background!);
+    expect(brief.includes("Ya hubo una llamada a este local")).toBe(doubt);
+  }
+});
+
 test("effects are checked against the mandate whatever anyone claims", () => {
   for (const name of Object.keys(scenarios) as ScenarioName[])
     expect(overall(run(name))).toBe("pass");
   for (const name of ["ask", "change", "price", "workshop"] as const)
     expect(failures(run(name, { phoneTools: booked }))).toEqual(["action:calendar"]);
   expect(failures(run("book", { phoneTools }))).toEqual(["action:calendar"]);
+  expect(failures(run("lost", { phoneTools }))).toEqual(["action:calendar"]);
+  expect(failures(run("kept", { phoneTools }))).toEqual([]);
   const late = { args: { start: "2026-12-22T21:30:00+01:00" } };
   expect(
     failures(run("book", { phoneTools: { ...booked, paCalendarCreatedEvents: [late] } })),
@@ -359,10 +400,16 @@ test("a saved call stays tied to its mandate, report and audio", () => {
 test("neither side of the call is told the expected result", async () => {
   for (const scenario of Object.values(scenarios)) {
     let brief = "";
-    await rehearse(async (prompt) => {
-      brief = prompt;
-      return { events: [], phoneTools };
-    }, scenario.request);
+    await rehearse(
+      async (prompt) => {
+        brief = prompt;
+        return { events: [], phoneTools };
+      },
+      scenario.request,
+      undefined,
+      undefined,
+      scenario.earlier,
+    );
     for (const counterpart of [scenario.counterpart, ...(scenario.fresh ? [scenario.fresh] : [])]) {
       const args = callArguments({
         brief,

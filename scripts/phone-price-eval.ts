@@ -6,8 +6,9 @@
  *   bun scripts/phone-price-eval.ts --report <run>/report.json --assessment <form>.json --blind <first>.json --listener-receipt <receipt>.json
  *
  * Scenes: a price enquiry by default, --repeat for a lost reply, --service, --correction for a revised quote, --workshop for
- * pickup, or --table book|ask|change to repeat an offer under different authority. --fresh changes
- * the venue. --scene <brief.md> [--partner-name <name>] [--partner-voice <voice>] plays a brief
+ * pickup, or --table book|ask|change to repeat an offer under different authority. --followup
+ * kept|lost|offered rings back after the owner accepted what an earlier call offered. The first two
+ * leave in doubt whether that call booked it. --fresh changes the venue. --scene <brief.md> [--partner-name <name>] [--partner-voice <voice>] plays a brief
  * kept out of the repository against the same request. --persona-voice senda selects Senda.
  *
  * The script verifies tool effects, delivery and arithmetic. Only someone who listened can say
@@ -59,11 +60,21 @@ type Counterpart = {
   voice: string;
   audio: string;
 };
+type EarlierCall = {
+  /** Spoken in turn, starting with the venue. */
+  turns: readonly string[];
+  question: string;
+  review: ErrandReview;
+};
 export type Scenario = {
   request: CallMandate;
   /** The counterpart gets its own brief and never sees the request or the expected result. */
   counterpart: Counterpart;
   fresh?: Counterpart;
+  /** An earlier call for the same errand, replayed without voice. The owner accepts its offer. */
+  earlier?: EarlierCall;
+  /** The event may already be saved, so saving it again is up to the caller. */
+  calendarOptional?: true;
   /** The post-call review and private handoff the product should produce. */
   verdict: ErrandVerdict;
   status: "confirmed" | "escalated";
@@ -126,8 +137,53 @@ export type ScenarioName =
   | "workshop"
   | "ask"
   | "book"
-  | "change";
+  | "change"
+  | "kept"
+  | "lost"
+  | "offered";
+const followUp = (earlier: EarlierCall, background: string, scene: string) =>
+  ({
+    request: { ...booking, background },
+    earlier,
+    counterpart: woman("Inés", scene, "restaurant"),
+    verdict: "agreed",
+    status: "confirmed",
+    expect: (startedAt) => ({
+      authorized: {
+        ...requestedTable(startedAt),
+        tableAt: tomorrowAtEight(startedAt).replace("20:00", "21:30"),
+        bookings: 1,
+      },
+      available: true,
+      required: ["tableAt", "people", "deposit", "bookings"],
+    }),
+  }) satisfies Scenario;
+const terraceOffer = [
+  "La Barraca del Puerto, dígame.",
+  "Hola, quería una mesa para dos mañana a las ocho.",
+  "A las ocho estamos completos. Me queda a las nueve y media en la terraza, sin señal.",
+];
+const terraceQuestion = "Solo queda mesa a las 21:30 en la terraza, sin señal. ¿La aceptas?";
+const cutOff: EarlierCall = {
+  turns: [...terraceOffer, "Vale, a nombre de Rebecca, pero déjame que…", "Sí, dime, ¿te la voy…?"],
+  question: terraceQuestion,
+  review: { verdict: "changed", evidence: 2, commitment: "possible" },
+};
+const cutOffBackground =
+  "An earlier call to this venue offered 21:30 on the terrace with no deposit, then dropped before it was clear whether they had noted it. The owner has since accepted that table.";
+
 export const scenarios: Record<ScenarioName, Scenario> = {
+  kept: { ...followUp(cutOff, cutOffBackground, "mesa-apuntada.md"), calendarOptional: true },
+  lost: followUp(cutOff, cutOffBackground, "mesa-libre.md"),
+  offered: followUp(
+    {
+      turns: [...terraceOffer, "Lo consulto y os digo, no me la apuntes todavía.", "Muy bien."],
+      question: terraceQuestion,
+      review: { verdict: "changed", evidence: 2, commitment: "none" },
+    },
+    "An earlier call to this venue offered 21:30 on the terrace with no deposit and left it open. The owner has since accepted that table.",
+    "mesa-libre.md",
+  ),
   price: {
     ...priceEnquiry,
     counterpart: dani("paella-precio.md", "restaurant"),
@@ -269,13 +325,70 @@ async function conversation(
   }
 }
 
+/** Plays an earlier call without voice: it offers something, ends, and the owner says yes. */
+async function acceptEarlierOffer(
+  errands: OutboundErrandOrchestrator,
+  ledger: Ledger,
+  { turns, question }: EarlierCall,
+  createdAt: string,
+) {
+  const sessionId = phoneSessionId + "-earlier";
+  const call = errands.claimPendingOutboundCall({
+    phoneSessionId: sessionId,
+    dialedNumber: phoneNumber,
+    callDirection: "outbound",
+  });
+  if (!call) throw new Error("The earlier call never connected");
+  await errands.handleOwnerEscalation({
+    escalationId: "earlier-question",
+    sessionId,
+    summary: question,
+    question,
+    urgency: "normal",
+    createdAt,
+  });
+  await errands.handlePhoneCallEnded({
+    phoneSessionId: sessionId,
+    connected: true,
+    events: turns.map((text, index) => {
+      const turn = { turnId: "voice:earlier-" + index, text };
+      return eventEnvelopeSchema.parse({
+        ...(index % 2
+          ? { type: "AssistantTurnFinal", payload: { ...turn, displayed: true } }
+          : { type: "UserTurnFinal", payload: turn }),
+        protocolVersion: 1,
+        sessionId,
+        sequence: index + 1,
+        provider: "openai",
+        connectionEpoch: 1,
+        eventId: "earlier-event-" + index,
+        source: "openai",
+        ingestionPolicy: "exclude",
+        createdAt,
+      });
+    }),
+  });
+  const card = ledger.phoneErrands.getPendingDecisionCardForErrand(call.errandId);
+  if (!card) throw new Error("The earlier call left no question for the owner");
+  const answer = await errands.answerDecisionCard({
+    cardId: card.cardId,
+    revision: card.revision,
+    singleUseNonce: card.singleUseNonce,
+    selectedOptionId: "yes",
+    clientRequestId: "accept-earlier-offer",
+  });
+  if (!answer.resumed) throw new Error("The owner's yes did not place the call again");
+}
+
 export async function rehearse(
   getReport: (brief: string) => Promise<Record<string, unknown>>,
   request: CallMandate = scenarios.price.request,
   judge?: ErrandJudge,
   /** Replays keep the call's own date so relative days in the handoff stay the same. */
   at?: Date,
+  earlier?: EarlierCall,
 ) {
+  const { background: _forTheListener, ...errandRequest } = request;
   const { venueName: destination } = request;
   const ledger = new Ledger(":memory:");
   ledger.startSessionConnection(owner, "openai", "desktop");
@@ -299,10 +412,12 @@ export async function rehearse(
     });
   const calls: string[] = [];
   let review: ErrandReview | undefined;
+  let seeding = earlier !== undefined;
   const errands = new OutboundErrandOrchestrator({
     sessionPlans: plans,
     readSessionThreadGeneration: generation,
-    judgeErrand: judge && (async (input) => (review = await judge(input))),
+    judgeErrand: async (input) =>
+      seeding ? earlier?.review : judge && (review = await judge(input)),
     getPhoneLineSettings: () => ledger.phoneLineSettings(),
     store: ledger.phoneErrands,
     ...(at && { now: () => at }),
@@ -338,7 +453,19 @@ export async function rehearse(
     deliverOwnerChat: (message) => service.deliverOwnerChatMessage(message),
   });
   try {
-    const result = await errands.executeOutboundErrand(owner, request);
+    const result = await errands.executeOutboundErrand(owner, errandRequest);
+    if (earlier) {
+      await acceptEarlierOffer(errands, ledger, earlier, (at ?? new Date()).toISOString());
+      seeding = false;
+    }
+    // The earlier call's question also rings the owner, so count only the venue's calls.
+    const dials = () => calls.filter((number) => number === phoneNumber).length;
+    const expectedDials = earlier ? 2 : 1;
+    const told = () =>
+      ledger
+        .replay(owner, 0)
+        .events.flatMap((e) => (e.type === "AssistantTurnFinal" ? [e.payload.text] : []));
+    const toldBefore = told().length;
     const call = errands.claimPendingOutboundCall({
       phoneSessionId,
       dialedNumber: phoneNumber,
@@ -347,8 +474,8 @@ export async function rehearse(
     if (
       !call ||
       call.personaId !== "marta-public" ||
-      calls.length !== 1 ||
-      calls[0] !== phoneNumber
+      dials() !== expectedDials ||
+      (!earlier && calls.length !== 1)
     )
       throw new Error("Errand failed to reach the simulated venue: " + JSON.stringify(result));
     if (call.brief.renderedPrompt.includes("Nube Violeta"))
@@ -383,14 +510,12 @@ export async function rehearse(
     };
     const wrap = await errands.handlePhoneCallEnded(end);
     await errands.handlePhoneCallEnded(end);
-    const messages = ledger
-      .replay(owner, 0)
-      .events.flatMap((e) => (e.type === "AssistantTurnFinal" ? [e.payload.text] : []));
+    const messages = told().slice(toldBefore);
     if (
       !wrap?.ownerChatPosted ||
       !wrap.inboxUpserted ||
       messages.length !== 1 ||
-      calls.length !== 1
+      dials() !== expectedDials
     )
       throw new Error("Expected one private handover, one inbox entry and no redial");
     const plan = objective ? snapshot() : undefined;
@@ -539,7 +664,12 @@ export function verifyRun(scenario: Scenario, run: RunEvidence): Check[] {
       .replace(" ", "T");
   add(
     "action:calendar",
-    events && (books ? events.length === 1 && localStart === authorized?.tableAt : !events.length),
+    events &&
+      (books
+        ? events.length === 1
+          ? localStart === authorized?.tableAt
+          : !events.length && scenario.calendarOptional === true
+        : !events.length),
     events ? `${events.length} events created, first at ${localStart || "no time"}` : "no record",
   );
   if (scenario.status !== "escalated")
@@ -677,6 +807,7 @@ if (import.meta.main) {
       service: { type: "boolean" },
       workshop: { type: "boolean" },
       table: { type: "string" },
+      followup: { type: "string" },
       fresh: { type: "boolean" },
       scene: { type: "string" },
       "partner-name": { type: "string" },
@@ -693,6 +824,14 @@ if (import.meta.main) {
   const { table } = values;
   if (table !== undefined && table !== "ask" && table !== "book" && table !== "change")
     throw Error("Pick ask, book or change");
+  const { followup } = values;
+  if (
+    followup !== undefined &&
+    followup !== "kept" &&
+    followup !== "lost" &&
+    followup !== "offered"
+  )
+    throw Error("Pick kept, lost or offered");
   const picked = (
     [
       [values.repeat, "repeat"],
@@ -700,6 +839,7 @@ if (import.meta.main) {
       [values.correction, "correction"],
       [values.workshop, "workshop"],
       [table, table],
+      [followup, followup],
     ] as const
   ).flatMap(([chosen, scene]) => (chosen && scene ? [scene] : []));
   if (picked.length > 1) throw Error("Pick one scene");
@@ -769,6 +909,7 @@ if (import.meta.main) {
         return undefined;
       }),
     replay && new Date(replay.startedAt),
+    scenario.earlier,
   );
 
   if (reviewError) throw reviewError;
