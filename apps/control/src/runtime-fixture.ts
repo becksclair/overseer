@@ -6,6 +6,7 @@ import type {
   OperatorAction,
   OperatorCatalog,
   OperatorContract,
+  OperatorDispatchContext,
   OperatorEvent,
   OperatorManagerContract,
   OperatorModelSelection,
@@ -67,8 +68,20 @@ export class FakeOperator implements OperatorContract {
     this.target = { projectId: "/project", threadId, model: OPERATOR_MODEL };
   }
 
-  async dispatch(action: OperatorAction): Promise<OperatorResult> {
-    this.actions.push(action);
+  /** Runs in place of the sign-in check. The Brain reads late background only after it. */
+  signIn: (() => Promise<unknown>) | undefined;
+
+  async dispatch(
+    action: OperatorAction,
+    context?: OperatorDispatchContext,
+  ): Promise<OperatorResult> {
+    await this.signIn?.();
+    const late = context?.background?.();
+    this.actions.push(
+      late && action.kind === "prompt"
+        ? { ...action, background: [action.background, late].filter(Boolean).join("\n\n") }
+        : action,
+    );
     return { kind: "accepted", commandId: action.commandId };
   }
 
@@ -829,6 +842,7 @@ export const operatorFinish = (operator: FakeOperator, eventId: string) =>
 export async function voiceTask(
   operator: FakeOperator,
   options: Partial<Parameters<typeof createOperatorRuntime>[0]> = {},
+  onRuntime?: (runtime: Awaited<ReturnType<typeof createT3OperatorRuntime>>) => void,
 ) {
   const openAiRealtime = new FakeOpenAiRealtime();
   const operators = options.operators ?? managerFor(operator);
@@ -838,6 +852,7 @@ export async function voiceTask(
     openAiRealtime,
     ...options,
   });
+  onRuntime?.(runtime);
   const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
   inbox.socket.send(
     JSON.stringify({ type: "start", sessionId: "voice-1", provider: "openai", owner: "desktop" }),

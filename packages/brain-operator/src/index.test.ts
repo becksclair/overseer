@@ -453,6 +453,27 @@ describe("brain operator", () => {
       ]);
     });
 
+    test("late background is read once the credential check is over", async () => {
+      const { operator, fixture } = await setup();
+      let late: string | undefined = "Withdrawn during the check";
+      const hold = holdCredentialRead(BRAIN_PROVIDER, 1);
+      cleanup.push(hold.restore);
+      const sent = fixture.nextRequest();
+      const dispatched = operator.dispatch(
+        { kind: "prompt", commandId: "late", text: "Can I pay it?", background },
+        { background: () => late },
+      );
+      await hold.reached;
+      late = "Still allowed";
+      hold.release();
+      expect((await dispatched).kind).toBe("accepted");
+      await sent;
+      expect(fixture.requests.at(-1)!.userBlocks).toEqual([
+        "Can I pay it?",
+        `${background}\n\nStill allowed`,
+      ]);
+    });
+
     test("recognises only a complete background fence that an earlier runtime appended", () => {
       expect(legacyBackground(legacyDelegation())).toBe(true);
       expect(

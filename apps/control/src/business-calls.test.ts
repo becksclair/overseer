@@ -360,6 +360,23 @@ test("a restart keeps a started call on its model", async () => {
   expect(second.terra()).toEqual([[DEFAULT_BRAIN_MODEL, "low", "priority"]]);
 });
 
+test.each([SHOP, "+34900000999"])(
+  "a restart while it rings keeps the call on its model (the phone reports %s)",
+  async (callerNumber) => {
+    const first = await boot();
+    first.ledger.startSessionConnection(OWNER, "openai", "desktop");
+    expect(await first.dial()).toMatchObject({ status: "dialing" });
+    first.save({ effort: "high", fast: false });
+    await first.close();
+
+    const second = await boot(first.directory);
+    await second.connect("phone-1", { ...second.outbound, callerNumber });
+    await second.work("phone-1", "after");
+    expect(second.terra()).toEqual([[DEFAULT_BRAIN_MODEL, "low", "priority"]]);
+    expect(second.fireworks.requests).toEqual([]);
+  },
+);
+
 test("a call to a business gets its task and nothing else of the owner's", async () => {
   const t = await boot();
   await t.connect(OWNER, {}, "standard");

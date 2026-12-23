@@ -2,12 +2,13 @@ import { afterEach, describe, expect, test } from "bun:test";
 import type { OperatorDispatchContext, OperatorToolBinding } from "@overseer/operator-contract";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { AmbientSlots, type AmbientMessage } from "./ambient-context.ts";
 import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
 import { Ledger } from "./ledger.ts";
 import { BRAIN_PROJECT_ID } from "./operator-drivers.ts";
+import { PluginManager } from "./plugin-manager.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import { PortableMcpPool } from "./portable-mcp-pool.ts";
 import {
@@ -53,6 +54,13 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).toReversed()) await cleanup();
 });
 
+/** A ledger that outlives the workers on it. */
+function ledgerPath() {
+  const dir = mkdtempSync(join(tmpdir(), "overseer-worker-ledger-"));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  return join(dir, "ledger.sqlite");
+}
+
 /** One daemon's worth of workers. Pass `path` to open the same ledger again, as a restart does. */
 function workers(
   handler: Handler,
@@ -85,6 +93,15 @@ function workers(
     roots: [pluginsRoot],
   });
   const brain = makeFakeBrainFactory(handler);
+  const manager = new PluginManager({
+    stateDirectory,
+    pluginsRoot,
+    discoveryRoots: [pluginsRoot],
+    pool,
+    grants: new PortableMcpGrants(ledger.database),
+    stateStore: ledger.plugins,
+    onPluginInvalidated: (name) => coordinator.closeForPlugin(name),
+  });
   const coordinator = new BrainSubagentCoordinator({
     brain,
     store: ledger.subagents,
@@ -98,6 +115,7 @@ function workers(
   });
   cleanups.push(async () => {
     await coordinator.close();
+    await manager.close();
     await pool.close();
     ledger.close();
     rmSync(dir, { recursive: true, force: true });
@@ -115,7 +133,8 @@ function workers(
   const spawn = (message: string, args: Record<string, unknown> = {}) =>
     call("spawn_agent", { task_name: "Oak hire", message, ...args });
   const results = () => coordinator.workerResults(SESSION, 1);
-  return { ledger, coordinator, brain, call, spawn, results };
+  const disable = () => manager.setEnabled({ plugin: "notes", enabled: false });
+  return { ledger, coordinator, brain, call, spawn, results, disable };
 }
 
 /** Like `workers`, with the session the runtime would have started. */
@@ -304,12 +323,60 @@ describe("after the first answer", () => {
     second.ledger.subagents.abandonUnsettled();
     expect(second.results()).toMatchObject([
       { handle: data.agentId, outcome: "answered" },
-      { handle: crashed.agentId, outcome: "answered", followUp: "failed" },
+      { handle: crashed.agentId, outcome: "answered", followUp: { state: "failed", number: 1 } },
     ]);
     const detail = await second.call("send_input", { target: data.agentId, message: "Code?" });
     expect(detail.data.reply).toBe("W747");
     expect(second.brain.restored.get(data.agentId)).toBeGreaterThan(0);
     cleanups.unshift(() => rmSync(dir, { recursive: true, force: true }));
+  });
+
+  test("a clean shutdown leaves a finished worker open to a follow-up", async () => {
+    const path = ledgerPath();
+    const first = session(
+      async (_id, _prompt, _turn, tools) => {
+        await report(tools, answered);
+        return "filed";
+      },
+      { path },
+    );
+    const { data } = await first.spawn("Reconcile Oak", oak);
+    await first.coordinator.close();
+
+    const second = workers(() => "W747", { path });
+    second.ledger.subagents.abandonUnsettled();
+    const detail = await second.call("send_input", { target: data.agentId, message: "Code?" });
+    expect(detail.data.reply).toBe("W747");
+  });
+
+  test("each background detail on one decision is announced", async () => {
+    const { ledger, coordinator, spawn, call } = session(async (_id, _prompt, turn, tools) => {
+      if (turn === 1) await report(tools, answered);
+      return `detail ${turn}`;
+    });
+    const { data } = await spawn("Reconcile Oak", oak);
+    for (const number of [1, 2]) {
+      await call("send_input", { target: data.agentId, message: "Which code?", wait: false });
+      await until(() => ledger.subagents.get(data.agentId)?.status === "completed");
+      const news = coordinator.nextResults(SESSION, 1);
+      expect(news?.text, `detail ${number}`).toMatch(/follow-up.* was answered/iu);
+      news!.accepted();
+    }
+    expect(coordinator.nextResults(SESSION, 1)).toBeUndefined();
+  });
+
+  test("a correction that names no revision is still out of date", async () => {
+    const { spawn, call, results } = session(async (_id, prompt, turn, tools) => {
+      const { source: _, ...bare } = answered;
+      const revision = prompt.includes("export-8") ? "export-8" : "export-7";
+      await report(tools, turn > 1 ? bare : { ...answered, source: { project: "oak", revision } });
+      return "filed";
+    });
+    const { data } = await spawn("Reconcile Oak", oak);
+    await spawn("Check Oak", { source: { project: "oak", revision: "export-8" } });
+    const corrected = await call("send_input", { target: data.agentId, message: "Reread R117" });
+    expect(corrected.data.result).toContain("the project is now at export-8");
+    expect(results()!.map(({ supersededBy }) => supersededBy)).toEqual(["export-8", undefined]);
   });
 
   test("a newer revision marks results on that exact project out of date until they are redone", async () => {
@@ -378,6 +445,39 @@ describe("a Brain thread", () => {
     // A new thread generation starts clean.
     expect(coordinator.nextResults(SESSION, 2)).toBeUndefined();
   });
+
+  test("is not told again after a restart", async () => {
+    const path = ledgerPath();
+    const first = session(
+      async (_id, _prompt, _turn, tools) => {
+        await report(tools, answered);
+        return "filed";
+      },
+      { path },
+    );
+    await first.spawn("Reconcile Oak", oak);
+
+    const second = workers(() => "", { path });
+    expect(second.coordinator.nextResults(SESSION, 1)).toBeUndefined();
+    second.coordinator.forgetTold(`${SESSION}/1`);
+    expect(second.coordinator.nextResults(SESSION, 1)!.text).toContain("€342.60");
+  });
+
+  test("still hears a result that only an Analysis replay has listed", async () => {
+    const { spawn, turns, next, coordinator } = background();
+    await spawn("Reconcile Oak", { ...oak, wait: false });
+    await until(() => turns.length === 1);
+    await turns[0]!(answered);
+    const replay = coordinator.bind({
+      sessionId: SESSION,
+      threadGeneration: 1,
+      isCurrent: () => true,
+      ephemeralReplay: true,
+    });
+    const listed = await replay.invoke("list_agents", {}, { toolCallId: "replay" });
+    expect(JSON.stringify(listed)).toContain("€342.60");
+    expect(next()!.text).toContain("€342.60");
+  });
 });
 
 describe("access", () => {
@@ -410,6 +510,38 @@ describe("access", () => {
       expect(await call(tool, { target: data.agentId, ...args })).toMatchObject({ kind: "denied" });
   });
 
+  test("switching a plugin off stops a waiting call message and a waiting wait_agent", async () => {
+    const queued: AmbientMessage[] = [];
+    const slots = new AmbientSlots({ locale: "en", send: (message) => queued.push(message) });
+    slots.started(new Map());
+    const filed = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const { spawn, call, results, disable } = session(
+      async (_id, prompt, _turn, tools) => {
+        await report(tools, answered);
+        if (prompt.includes("slow")) {
+          filed.resolve();
+          await finish.promise;
+        }
+        return "filed";
+      },
+      { onChanged: () => slots.update(workerResultState(results())) },
+    );
+    const notes = { ...oak, plugins: ["notes"] };
+    await spawn("Reconcile Oak", notes);
+    expect(queued[0]!.brief).toContain("€342.60");
+    const { data } = await spawn("A slow one", { ...notes, wait: false });
+    await filed.promise;
+    const waiting = call("wait_agent", { targets: [data.agentId] });
+    await Bun.sleep(5);
+
+    await disable();
+    expect(queued[0]!.isCurrent()).toBe(false);
+    expect(JSON.stringify(slots.states())).not.toContain("€342.60");
+    expect(JSON.stringify(await waiting)).not.toContain("€342.60");
+    finish.resolve();
+  });
+
   test("a session that may not hold results gets the plain answer and no reporting tool", async () => {
     const names: string[][] = [];
     const { coordinator, spawn, results } = session(
@@ -429,8 +561,7 @@ describe("access", () => {
 
   test("a session that loses its access can neither keep, read nor reopen a result", async () => {
     let allowed = true;
-    const path = join(mkdtempSync(join(tmpdir(), "overseer-worker-access-")), "ledger.sqlite");
-    cleanups.push(() => rmSync(dirname(path), { recursive: true, force: true }));
+    const path = ledgerPath();
     const prompts: string[] = [];
     const handler: Handler = async (_id, prompt, _turn, tools) => {
       prompts.push(prompt);
@@ -564,11 +695,24 @@ describe("a live call's slot", () => {
   });
 });
 
+/** A live call that keeps what she is told in the background. */
+function listening() {
+  const heard: string[] = [];
+  const realtime = Object.assign(new FakeOpenAiRealtime(), {
+    addBackground(input: { brief: string; isCurrent?: () => boolean; onSent?: () => void }) {
+      if (input.isCurrent?.() === false) return;
+      heard.push(input.brief);
+      input.onSent?.();
+    },
+  });
+  return { heard, realtime };
+}
+
 describe("through the runtime", () => {
   test("the next Brain turn of an owner's call carries a finished background result once", async () => {
     let voice: Awaited<ReturnType<typeof voiceTask>>["runtime"] | undefined;
     const finish = Promise.withResolvers<void>();
-    const { ledger, coordinator, spawn } = workers(
+    const { ledger, coordinator, spawn, disable } = workers(
       async (_id, _prompt, _turn, tools) => {
         await finish.promise;
         await report(tools, answered);
@@ -581,14 +725,7 @@ describe("through the runtime", () => {
     );
     const operator = new FakeOperator();
     operator.target.projectId = BRAIN_PROJECT_ID;
-    const heard: string[] = [];
-    const realtime = Object.assign(new FakeOpenAiRealtime(), {
-      addBackground(input: { brief: string; isCurrent?: () => boolean; onSent?: () => void }) {
-        if (input.isCurrent?.() === false) return;
-        heard.push(input.brief);
-        input.onSent?.();
-      },
-    });
+    const { heard, realtime } = listening();
     let excluded = false;
     let phone = false;
     const call = await voiceTask(operator, {
@@ -630,6 +767,12 @@ describe("through the runtime", () => {
     expect(carried.text).not.toContain("€342.60");
     expect((await ask("next-2", "And the code?")).background ?? "").not.toContain("€342.60");
 
+    // Withdrawn while the Brain signs in: the turn that was already on its way goes without it.
+    await spawn("Reconcile Oak again", { ...oak, plugins: ["notes"], wait: false });
+    await until(() => coordinator.workerResults(SESSION, 1)!.length === 2);
+    operator.signIn = disable;
+    expect((await ask("next-3", "And that one?")).background ?? "").not.toContain("€342.60");
+
     // A phone line, an excluded session and a public persona may hold none of it.
     phone = true;
     expect(voice.canHoldWorkerResults(SESSION)).toBe(false);
@@ -643,5 +786,32 @@ describe("through the runtime", () => {
     expect(voice.canHoldWorkerResults(SESSION)).toBe(false);
     voice.workerResultsChanged(SESSION);
     expect(heard.at(-1)).not.toContain("€342.60");
+  });
+
+  test("a result that lands while the call is being set up is told once she can hear it", async () => {
+    let voice: Awaited<ReturnType<typeof voiceTask>>["runtime"] | undefined;
+    const { ledger, coordinator, spawn } = workers(
+      async (_id, _prompt, _turn, tools) => {
+        await report(tools, answered);
+        return "filed";
+      },
+      { onChanged: () => voice?.workerResultsChanged(SESSION) },
+    );
+    const { heard, realtime } = listening();
+    const create = realtime.createCall.bind(realtime);
+    realtime.createCall = async (input) => {
+      const answer = await create(input);
+      await spawn("Reconcile Oak", oak);
+      return answer;
+    };
+    const operator = new FakeOperator();
+    operator.target.projectId = BRAIN_PROJECT_ID;
+    const call = await voiceTask(
+      operator,
+      { ledger, brainSubagents: coordinator, openAiRealtime: realtime },
+      (runtime) => (voice = runtime),
+    );
+    cleanups.push(call.close);
+    await until(() => heard.some((brief) => brief.includes("Answered: Pay €342.60")));
   });
 });

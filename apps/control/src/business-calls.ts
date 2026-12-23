@@ -1,22 +1,14 @@
 import type { Database } from "bun:sqlite";
 import type { BrainUsageEvent } from "@overseer/brain-operator";
-import type {
-  OperatorModelSelection,
-  OperatorUnavailableReason,
-} from "@overseer/operator-contract";
+import type { OperatorModelSelection } from "@overseer/operator-contract";
+import { DEFAULT_PENDING_CALL_TTL_MS } from "./outbound-errand.ts";
 import {
+  modelUnavailable,
   notPlaced,
   type BusinessCallChoice,
+  type ModelAvailability,
   type WorkerProfileSettingsStore,
 } from "./worker-profiles.ts";
-
-const signIn = "Signing in to its provider again, or replacing its key, would fix it. ";
-const fixes: Record<OperatorUnavailableReason, string> = {
-  "credential-missing": signIn,
-  "credential-expired": signIn,
-  "credential-invalid": signIn,
-  unreachable: "The provider did not answer, so trying again later may work. ",
-};
 
 export type BusinessCallRecord = {
   errandId: string | null;
@@ -79,10 +71,7 @@ export class BusinessCallModels {
   constructor(
     private readonly database: Database,
     private readonly profiles: Pick<WorkerProfileSettingsStore, "businessCall">,
-    /** Why the model's provider would take no request now, such as an expired sign-in. */
-    private readonly unavailable: (
-      model: OperatorModelSelection,
-    ) => Promise<OperatorUnavailableReason | undefined> = async () => undefined,
+    private readonly unavailable: ModelAvailability = async () => undefined,
   ) {}
 
   /** Created on first use, so an earlier build can still open the ledger. */
@@ -95,6 +84,12 @@ export class BusinessCallModels {
           model_json TEXT NOT NULL,
           reported_json TEXT NOT NULL,
           started_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS business_call_dials (
+          errand_id TEXT PRIMARY KEY,
+          phone_number TEXT NOT NULL,
+          model_json TEXT NOT NULL,
+          dialed_at INTEGER NOT NULL
         ) STRICT;
       `);
       this.#ready = true;
@@ -115,9 +110,40 @@ export class BusinessCallModels {
     const chosen = this.profiles.businessCall();
     if ("refused" in chosen) return chosen;
     const reason = await this.unavailable(chosen.model);
-    return reason
-      ? { refused: notPlaced(`${chosen.model.model} is unavailable (${reason}).`, fixes[reason]) }
-      : chosen;
+    return reason ? { refused: notPlaced(modelUnavailable(chosen.model, reason)) } : chosen;
+  }
+
+  /** Keeps the model of a call that is about to ring, so it survives a restart before it connects. */
+  dialing(errandId: string, phoneNumber: string, model: OperatorModelSelection): void {
+    const now = Date.now();
+    this.#db().run("DELETE FROM business_call_dials WHERE dialed_at < ?", [
+      now - DEFAULT_PENDING_CALL_TTL_MS,
+    ]);
+    this.#db().run("INSERT OR REPLACE INTO business_call_dials VALUES (?, ?, ?, ?)", [
+      errandId,
+      phoneNumber,
+      JSON.stringify(model),
+      now,
+    ]);
+  }
+
+  /**
+   * The call that connects now, if Kate dialed it before a restart. When the phone names no number
+   * or another one while a dial is open, the call still takes that dial's model, never the owner's.
+   */
+  dialed(phoneNumber?: string) {
+    const row = this.#db()
+      .query<{ errand_id: string; model_json: string; same: number }, [number, string | null]>(
+        `SELECT errand_id, model_json, phone_number IS ?2 AS same FROM business_call_dials
+         WHERE dialed_at >= ?1 ORDER BY same DESC, dialed_at DESC LIMIT 1`,
+      )
+      .get(Date.now() - DEFAULT_PENDING_CALL_TTL_MS, phoneNumber ?? null);
+    return row
+      ? {
+          errandId: row.same ? row.errand_id : undefined,
+          model: JSON.parse(row.model_json) as OperatorModelSelection,
+        }
+      : undefined;
   }
 
   /** Keeps the model for a phone session. The first one stands for the whole call. */
@@ -134,6 +160,7 @@ export class BusinessCallModels {
         new Date().toISOString(),
       ],
     );
+    if (errandId) this.#db().run("DELETE FROM business_call_dials WHERE errand_id = ?", [errandId]);
   }
 
   /** The model this session is held to, if it is a call to a business. */

@@ -46,8 +46,10 @@ import {
   type SessionChannelContext,
 } from "./session-channel.ts";
 import {
+  modelUnavailable,
   SPAWN_PROFILE_IDS,
   WorkerProfileSettingsStore,
+  type ModelAvailability,
   type ResolvedProfile,
 } from "./worker-profiles.ts";
 import {
@@ -218,6 +220,7 @@ export type BrainSubagentCoordinatorOptions = {
   allowResults?: (voiceSessionId: string) => boolean;
   /** The models this daemon has credentials for. Without it no profile can run. */
   brainChoices?: () => readonly BrainChoice[];
+  unavailable?: ModelAvailability;
   /** The speed the owner's own chats on a model ask for now. */
   brainSpeed?: (model: string) => BrainSpeed | undefined;
 };
@@ -420,7 +423,8 @@ function summarizeAgent(record: BrainSubagentRecord, result?: WorkerResult) {
     ...(result && result.outcome !== "unfiled" && { result: workerResultText(result) }),
     // A follow-up that filed nothing new answered a detail, and this is that answer.
     ...(replaced
-      ? result.followUp === "unfiled" && { reply: record.summary }
+      ? result.followUp?.state === "unfiled" &&
+        record.status !== "running" && { reply: record.summary }
       : { summary: record.summary }),
     ...(record.lastError && { error: record.lastError }),
     updatedAt: record.updatedAt,
@@ -455,7 +459,7 @@ export class BrainSubagentCoordinator {
   #closed = false;
   readonly results: WorkerResultStore;
   readonly profiles: WorkerProfileSettingsStore;
-  readonly #feed = new WorkerResultFeed();
+  readonly #feed: WorkerResultFeed;
 
   #rememberPhoneCallOnlyPlugins(plugins: readonly DiscoveredPortablePluginPackage[]) {
     for (const pkg of plugins) {
@@ -502,12 +506,19 @@ export class BrainSubagentCoordinator {
   constructor(options: BrainSubagentCoordinatorOptions) {
     this.#options = options;
     this.results = new WorkerResultStore(options.store.database);
+    this.#feed = new WorkerResultFeed(this.results);
     this.profiles = new WorkerProfileSettingsStore(
       options.store.database,
       this.results,
       options.brainChoices ?? (() => []),
       options.brainSpeed,
     );
+  }
+
+  /** Asked before a worker starts, so Kate hears it at once and not from a worker that failed. */
+  async #unavailable(model: OperatorModelSelection): Promise<string | undefined> {
+    const reason = await this.#options.unavailable?.(model);
+    return reason && modelUnavailable(model, reason);
   }
 
   #filesResults(voiceSessionId: string, context: SessionChannelContext) {
@@ -561,15 +572,19 @@ export class BrainSubagentCoordinator {
     this.#feed.forget(threadId);
   }
 
-  /** What a tool call returns for one worker, which also counts as telling Kate its result. */
-  #summary(record: BrainSubagentRecord, sessionContext: SessionChannelContext) {
+  /**
+   * What a tool call returns for one worker. It also counts as telling Kate its result, unless an
+   * Analysis replay asked, whose answer never reaches her own thread.
+   */
+  #summary(record: BrainSubagentRecord, sessionContext: SessionChannelContext, replay = false) {
     const withheld = this.#withheld(record, sessionContext);
     if (withheld) {
       const { agentId, taskName, status } = record;
       return { agentId, taskName, status, error: withheld };
     }
     const result = this.results.get(record);
-    if (result) this.#feed.told(`${record.voiceSessionId}/${record.threadGeneration}`, result);
+    if (result && !replay)
+      this.#feed.told(`${record.voiceSessionId}/${record.threadGeneration}`, result);
     return summarizeAgent(record, result);
   }
 
@@ -950,7 +965,8 @@ export class BrainSubagentCoordinator {
     this.#closed = true;
     this.invalidatePluginInventory();
     const all = [...this.#live.values()];
-    await Promise.all(all.map((entry) => this.#closeLive(entry)));
+    // The daemon stops, not the workers' jobs. After a restart their handles open again.
+    await Promise.all(all.map((entry) => this.#closeLive(entry, true)));
   }
 
   /** Bind the Codex-style subagent tools + `list_plugins` to one Brain dispatch turn. */
@@ -1083,7 +1099,11 @@ export class BrainSubagentCoordinator {
           return {
             kind: "untrusted",
             source: "portable-mcp",
-            data: { agents: records.map((record) => this.#summary(record, sessionContext)) },
+            data: {
+              agents: records.map((record) =>
+                this.#summary(record, sessionContext, ephemeralReplay),
+              ),
+            },
           };
         }
 
@@ -1298,6 +1318,12 @@ export class BrainSubagentCoordinator {
     };
 
     try {
+      const model = chosen?.model ?? this.#options.resolveModel(agentType);
+      const unavailable = await this.#unavailable(model);
+      if (unavailable) return notRun(unavailable);
+      if (isSpawnInvalidated())
+        return { kind: "denied" as const, reason: "Subagent spawn was cancelled." };
+
       const scopedPackages: DiscoveredPortablePluginPackage[] = [];
       const resolvedPreloadSkills: string[] = [];
       if (agentType === "plugin") {
@@ -1339,7 +1365,6 @@ export class BrainSubagentCoordinator {
       }
 
       agentId = `ag_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
-      const model = chosen?.model ?? this.#options.resolveModel(agentType);
       this.#options.store.create({
         agentId,
         voiceSessionId: sessionId,
@@ -1531,7 +1556,9 @@ export class BrainSubagentCoordinator {
     }
 
     const last = this.results.tiers(live.agentId).at(-1);
-    const refused = last?.profile && this.profiles.refuses(live.operator.target.model);
+    const refused =
+      (last?.profile && this.profiles.refuses(live.operator.target.model)) ||
+      (await this.#unavailable(live.operator.target.model));
     if (refused) return notRun(refused);
 
     // Serialize interrupt/start transitions per live subagent so concurrent send_input calls cannot race.
@@ -2102,7 +2129,7 @@ export class BrainSubagentCoordinator {
     }
   }
 
-  async #closeLive(live: LiveSubagent): Promise<void> {
+  async #closeLive(live: LiveSubagent, resumable = false): Promise<void> {
     if (live.closingPromise) return live.closingPromise;
     live.closing = true;
     live.closingPromise = (async () => {
@@ -2117,7 +2144,7 @@ export class BrainSubagentCoordinator {
         await live.activeRun?.catch(() => undefined);
         await live.pluginRuntime?.close().catch(() => undefined);
         await this.#options.brain.discard(live.operator).catch(() => undefined);
-        if (this.#options.store.get(live.agentId)) {
+        if (!resumable && this.#options.store.get(live.agentId)) {
           this.#options.store.updateStatus(live.agentId, "closed");
           this.#options.store.appendEvent(live.agentId, live.voiceSessionId, "closed", {});
           this.#notifyChanged(live.voiceSessionId);

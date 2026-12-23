@@ -38,6 +38,7 @@ import { Ledger } from "./ledger.ts";
 import { resolveUsageVoiceSessionId } from "./usage-store.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
 import { BusinessCallModels } from "./business-calls.ts";
+import type { ModelAvailability } from "./worker-profiles.ts";
 import { DeferredToolRegistry } from "./brain-tool-search.ts";
 import { NodeReplWorkerPool } from "./node-repl-worker.ts";
 import { WorkGraphProjector, type WorkGraphCodingThreadStatus } from "./work-graph.ts";
@@ -854,6 +855,10 @@ async function startDaemon(
         options: [{ id: "reasoningEffort", value: "high" }],
       }
     : { instanceId: BRAIN_PROVIDER, model: brain.model, options: [] };
+  const unavailable: ModelAvailability = ({ instanceId, model }) =>
+    brain.manager
+      .unavailable(instanceId, model, AbortSignal.timeout(10_000))
+      .catch(() => "unreachable" as const);
   const brainSubagents = new BrainSubagentCoordinator({
     brain: brain.manager,
     store: ledger.subagents,
@@ -872,16 +877,14 @@ async function startDaemon(
       voice?.workerResultsChanged(voiceSessionId);
     },
     brainChoices: () => operators.brainChoices(),
+    unavailable,
     ...(brain.speed && { brainSpeed: brain.speed }),
     allowResults: (voiceSessionId) => voice?.canHoldWorkerResults(voiceSessionId) === true,
   });
   const businessCalls = new BusinessCallModels(
     ledger.database,
     brainSubagents.profiles,
-    ({ instanceId, model }) =>
-      brain.manager
-        .unavailable(instanceId, model, AbortSignal.timeout(10_000))
-        .catch(() => "unreachable" as const),
+    unavailable,
   );
   const hostname = listener.hostname!;
   const port = listener.port!;

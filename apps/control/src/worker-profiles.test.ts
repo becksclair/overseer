@@ -4,6 +4,7 @@ import { workerProfilesSchema, type BrainChoice, type WorkerProfiles } from "@ov
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { command } from "./brain-driver-fixture.ts";
 import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
 import { Ledger } from "./ledger.ts";
@@ -11,7 +12,7 @@ import { brainChoice } from "./operator-drivers.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import { PortableMcpPool } from "./portable-mcp-pool.ts";
 import { createControlService } from "./service.ts";
-import { DEFAULT_WORKER_PROFILES } from "./worker-profiles.ts";
+import { DEFAULT_WORKER_PROFILES, type ModelAvailability } from "./worker-profiles.ts";
 
 const SESSION = "voice-1";
 const DEEPSEEK = brainChoice({ provider: "fireworks", model: FIREWORKS_BRAIN_MODEL });
@@ -33,7 +34,11 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).toReversed()) await cleanup();
 });
 
-function start(choices: BrainChoice[] = [DEEPSEEK, TERRA, SONNET], allow = true) {
+function start(
+  choices: BrainChoice[] = [DEEPSEEK, TERRA, SONNET],
+  allow = true,
+  unavailable?: ModelAvailability,
+) {
   const dir = mkdtempSync(join(tmpdir(), "overseer-worker-profiles-"));
   const ledger = new Ledger(join(dir, "ledger.sqlite"));
   ledger.startSessionConnection(SESSION, "openai", "desktop");
@@ -52,6 +57,7 @@ function start(choices: BrainChoice[] = [DEEPSEEK, TERRA, SONNET], allow = true)
     resolveModel: () => ({ instanceId: "openai-codex", model: "usual", options: [] }),
     allowResults: () => allow,
     brainChoices: () => choices,
+    unavailable,
   });
   cleanups.push(async () => {
     await coordinator.close();
@@ -150,6 +156,49 @@ test("a profile without its credential is refused before anything is sent, with 
     reason: expect.stringContaining("no access to gpt-6.1-terra"),
   });
   expect(brain.commandIds).toHaveLength(1);
+});
+
+test("a worker whose sign-in is broken is refused at once and is never started", async () => {
+  let reason: Awaited<ReturnType<ModelAvailability>> = "credential-invalid";
+  const { brain, spawn, call } = start(undefined, true, async () => reason);
+  const refused = {
+    kind: "denied",
+    reason: expect.stringMatching(/Signing in to its provider again.*no other model was tried/u),
+  };
+  expect(await spawn()).toMatchObject(refused);
+  expect(await spawn("investigator")).toMatchObject(refused);
+  expect(brain.created).toEqual([]);
+
+  reason = undefined;
+  const { data } = await spawn();
+  reason = "credential-invalid";
+  expect(await call("send_input", { target: data.agentId, message: "More" })).toMatchObject(
+    refused,
+  );
+  expect(brain.commandIds).toHaveLength(1);
+});
+
+test("deleting a conversation does not lower what the profiles have spent", async () => {
+  const { ledger, coordinator, spawn, spend, limit, profiles } = start();
+  const { data } = await spawn("everyday");
+  limit(2);
+  spend(data.agentId, 2);
+  await coordinator.closeForSession(SESSION);
+  const { confirmationToken } = ledger.createDeletionPreview("desktop", {
+    scope: { kind: "session", sessionId: SESSION },
+  });
+  const { operation } = ledger.prepareDeletion(
+    {
+      ...command(SESSION, ledger.resumeSessionConnection(SESSION, "openai", "desktop"), "delete"),
+      type: "HistoryDeleteSession",
+      payload: { targetSessionId: SESSION, confirmationToken },
+    },
+    "desktop",
+  );
+  ledger.finalizeDeletion(operation.deletionOperationId);
+  expect(ledger.subagents.get(data.agentId)).toBeUndefined();
+  expect(profiles.snapshot().spentUsd).toBe(2);
+  expect(profiles.resolve("everyday")).toHaveProperty("refused");
 });
 
 test("the monthly limit stops paid workers, and only those", async () => {

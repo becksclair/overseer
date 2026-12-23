@@ -4,6 +4,7 @@ import {
   FIREWORKS_BRAIN_MODEL,
   type BrainSpeed,
   type OperatorModelSelection,
+  type OperatorUnavailableReason,
 } from "@overseer/operator-contract";
 import {
   workerProfileSettingsSchema,
@@ -70,8 +71,26 @@ export type ResolvedProfile = {
 /** The model for one call to a business, or why that call is not placed. */
 export type BusinessCallChoice = { model: OperatorModelSelection } | { refused: string };
 
-export const notPlaced = (reason: string, fix = "") =>
-  `No call was placed, because the model for business calls cannot run. ${reason} ${fix}The owner can choose another model in Settings, under Worker models.`;
+export const notPlaced = (reason: string) =>
+  `No call was placed, because the model for business calls cannot run. ${reason} The owner can choose another model in Settings, under Worker models.`;
+
+/** Why a model's provider would take no request now, such as an expired sign-in. */
+export type ModelAvailability = (
+  model: OperatorModelSelection,
+) => Promise<OperatorUnavailableReason | undefined>;
+
+const signIn = "Signing in to its provider again, or replacing its key, would fix it.";
+const fixes: Record<OperatorUnavailableReason, string> = {
+  "credential-missing": signIn,
+  "credential-expired": signIn,
+  "credential-invalid": signIn,
+  unreachable: "The provider did not answer, so trying again later may work.",
+};
+
+export const modelUnavailable = (
+  { model }: OperatorModelSelection,
+  reason: OperatorUnavailableReason,
+) => `${model} is unavailable (${reason}). ${fixes[reason]}`;
 
 function modelChoice({ provider, model, model_label, effort, speeds }: BrainChoice) {
   return {

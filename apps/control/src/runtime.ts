@@ -4229,17 +4229,17 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               : baseAction;
           // Outside `background`, whose presence also decides how the task is prepared above.
           const generation = ledger.operatorGeneration(claimed.sessionId)?.threadGeneration;
-          const workerResults =
+          let workerResults: ReturnType<NonNullable<typeof options.brainSubagents>["nextResults"]>;
+          const readResults =
             driverOf(operator.target) === "brain" && foregroundTools && !lookup && generation
-              ? options.brainSubagents?.nextResults(claimed.sessionId, generation)
-              : undefined;
-          const action =
-            workerResults && cued.kind === "prompt"
-              ? {
-                  ...cued,
-                  background: [cued.background, workerResults.text].filter(Boolean).join("\n\n"),
+              ? () => {
+                  workerResults = options.brainSubagents?.nextResults(
+                    claimed.sessionId,
+                    generation,
+                  );
+                  return workerResults?.text;
                 }
-              : cued;
+              : undefined;
           try {
             const effectiveTrigger: DaemonToolTrigger | undefined = foregroundTools
               ? attachments!.length
@@ -4313,8 +4313,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               )
                 claimed.voiceTools = binding;
               result =
-                usageCall || tools || effort || currentTrustTier === "external_phone"
-                  ? await operator.dispatch(action, {
+                usageCall || tools || effort || readResults || currentTrustTier === "external_phone"
+                  ? await operator.dispatch(cued, {
+                      ...(readResults && { background: readResults }),
                       ...(usageCall && { usageCall }),
                       ...(currentTrustTier === "owner" &&
                         foregroundTools &&
@@ -4325,7 +4326,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                         ? { trustTier: "external_phone" as const }
                         : {}),
                     })
-                  : await operator.dispatch(action);
+                  : await operator.dispatch(cued);
               if (result.kind === "accepted") workerResults?.accepted();
             }
           } catch (error) {
@@ -7310,21 +7311,28 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   // brings only a brief, so its model is read here. A call whose thread was already
                   // created stays on that thread's model.
                   const { businessCalls } = options;
+                  const toBusiness =
+                    !claimedErrand &&
+                    effectiveInitDirection === "outbound" &&
+                    sessionTrustTier(sessionId) !== "owner";
+                  // A restart while it rang lost the claim, but not the model it was dialed with.
+                  const dialed = toBusiness
+                    ? businessCalls?.dialed(callerNumber ?? existingMeta?.callerNumber ?? undefined)
+                    : undefined;
                   if (
                     businessCalls &&
-                    (claimedErrand
-                      ? claimedErrand.kind === "errand"
-                      : outboundBrief &&
-                        effectiveInitDirection === "outbound" &&
-                        sessionTrustTier(sessionId) !== "owner") &&
+                    (claimedErrand?.kind === "errand" || dialed || (toBusiness && outboundBrief)) &&
                     !businessCalls.model(sessionId) &&
                     !ledger.operatorBinding(sessionId)
                   ) {
-                    const chosen = claimedErrand?.callModel
-                      ? { model: claimedErrand.callModel }
-                      : await businessCalls.resolve();
+                    const model = claimedErrand?.callModel ?? dialed?.model;
+                    const chosen = model ? { model } : await businessCalls.resolve();
                     if ("refused" in chosen) throw new Error(chosen.refused);
-                    businessCalls.start(sessionId, chosen.model, claimedErrand?.errandId);
+                    businessCalls.start(
+                      sessionId,
+                      chosen.model,
+                      claimedErrand?.errandId ?? dialed?.errandId,
+                    );
                   }
                   if (
                     sessionTrustTier(sessionId) !== "owner" &&
@@ -8497,6 +8505,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       judgeErrand: options.judgeErrand,
       ...(options.businessCalls && {
         businessCallModel: () => options.businessCalls!.resolve(),
+        onBusinessCallDial: ({ errandId, phoneNumber, callModel }) =>
+          options.businessCalls!.dialing(errandId, phoneNumber, callModel),
       }),
       store: ledger.phoneErrands,
       getPhoneLineSettings: () => ledger.phoneLineSettings(),
@@ -12318,8 +12328,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     canHoldWorkerResults: canPeekContext,
     /** A worker finished, was corrected or lost access to what it read. */
     workerResultsChanged(sessionId: string) {
-      const ambient = openAiConnections.get(sessionId)?.ambient;
-      if (ambient) noteWorkerResults(ambient);
+      // A call that is still starting holds it and says it once she can be told.
+      const calls = [openAiConnections.get(sessionId), creatingOpenAiCalls.get(sessionId)];
+      for (const ambient of new Set(calls.map((call) => call?.ambient)))
+        if (ambient) noteWorkerResults(ambient);
     },
     handleOpenAiSidebandReconnected,
     broadcastCallCostUpdated: service.broadcastCallCostUpdated,

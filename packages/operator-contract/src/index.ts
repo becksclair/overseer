@@ -361,6 +361,11 @@ export type OperatorToolBinding = {
 export type OperatorDispatchContext = {
   /** Owner rules for this foreground run, read at inference time and never journaled. */
   standingInstructions?: () => string | undefined;
+  /**
+   * Background read when the prompt is admitted, after the credential check, and added to the
+   * action's own. What was withdrawn during that wait stays out.
+   */
+  background?: () => string | undefined;
   /** Billing attribution only, never included in the model's prompt. */
   usageCall?: { voiceSessionId: string; logicalCallId: string };
   tools?: OperatorToolBinding;
