@@ -156,6 +156,7 @@ const followUp = (earlier: EarlierCall, background: string, scene: string) =>
       },
       available: true,
       required: ["tableAt", "people", "deposit", "bookings"],
+      settleEarlier: earlier.review.commitment === "possible",
     }),
   }) satisfies Scenario;
 const terraceOffer = [
