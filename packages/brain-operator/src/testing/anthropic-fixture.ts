@@ -48,6 +48,7 @@ export function startAnthropicFixture() {
   let callTool = false;
   let toolCalls = 0;
   let servedModel: string | undefined;
+  let edit: ((events: SseEvent[]) => SseEvent[]) | undefined;
   const refusals: Array<{ status: number; body: string }> = [];
   const started: Array<() => void> = [];
 
@@ -95,7 +96,7 @@ export function startAnthropicFixture() {
       started.shift()?.();
       const callsTool = callTool || toolCalls-- > 0;
       const answer = answerWith?.(lastUserText) ?? `Echo: ${lastUserText}`;
-      const events: SseEvent[] = [
+      const whole: SseEvent[] = [
         [
           "message_start",
           {
@@ -121,6 +122,7 @@ export function startAnthropicFixture() {
         ],
         ["message_stop", {}],
       ];
+      const events = edit?.(whole) ?? whole;
       const pace = delayMs;
       let done = false;
       const stream = new ReadableStream({
@@ -182,6 +184,10 @@ export function startAnthropicFixture() {
     serveAs(model: string) {
       servedModel = model;
     },
+    /** Change the events every later answer streams. */
+    editStream(change: (events: SseEvent[]) => SseEvent[]) {
+      edit = change;
+    },
     /** Refuse the next request only; calls queue up. */
     refuseOnce(status: number, body: string) {
       refusals.push({ status, body });
@@ -210,7 +216,7 @@ export async function fixtureAnthropicCredentials(key = FIXTURE_ANTHROPIC_KEY): 
   return path;
 }
 
-type SseEvent = [string, Record<string, unknown>];
+export type SseEvent = [string, Record<string, unknown>];
 
 const textAnswer = (answer: string): SseEvent[] => [
   ["content_block_start", { index: 0, content_block: { type: "text", text: "" } }],

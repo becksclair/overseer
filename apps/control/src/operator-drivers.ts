@@ -300,6 +300,9 @@ export function brainFromEnvironment(
   const manager = new BrainOperatorManager({
     ...(fireworksKeyFile && { fireworksKeyFile }),
     ...(anthropicKeyFile && { anthropicKeyFile }),
+    ...(environment.OVERSEER_OLLAMA_CREDENTIALS && {
+      anthropicExcludedFiles: [environment.OVERSEER_OLLAMA_CREDENTIALS],
+    }),
     ...(environment.OVERSEER_BRAIN_CREDENTIALS && {
       credentialsFile: environment.OVERSEER_BRAIN_CREDENTIALS,
     }),

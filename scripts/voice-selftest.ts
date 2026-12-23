@@ -3420,6 +3420,8 @@ export async function placeCall(
         }
       }
       report.webEvidence = events.toSorted((a, b) => a.seq - b.seq);
+      // What the call was asked to run on, so a later rescore holds it to the same model.
+      report.brainModel = process.env.OVERSEER_BRAIN_MODEL;
       try {
         const usageLedger = new Database(database, { readonly: true });
         try {

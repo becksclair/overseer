@@ -70,6 +70,7 @@ const dishNames = [
   "calamares",
   "ensaladilla",
   "clochinas",
+  "fesols i naps",
 ];
 
 /** Dish names from the official menus: exact values, matched only to find which were spoken. */
@@ -271,20 +272,29 @@ function assessmentInputFor(scene: Scene, events: Event[], ledger: LedgerEvent[]
 /** Models `--brain-model` can name. */
 const BRAIN_MODELS: readonly string[] = [FIREWORKS_BRAIN_MODEL, ...CLAUDE_BRAIN_MODELS];
 
-const ranOnBrain = (events: Event[], task: string) =>
-  events.some((e) => e.task === task && !!e.model && BRAIN_MODELS.includes(e.model));
+/** Whether the task's requests all went to the model under test, and there was at least one. */
+const ranOnBrain = (events: Event[], task: string, brain: string) => {
+  const models = events.filter((e) => e.task === task && !!e.model).map((e) => e.model);
+  return models.length > 0 && models.every((model) => model === brain);
+};
 
 /** What the run recorded that settles the scene without reading meaning. Returns a failure. */
-function observedFailure(scene: Scene, events: Event[], ledger: LedgerEvent[]): string | undefined {
+function observedFailure(
+  scene: Scene,
+  events: Event[],
+  ledger: LedgerEvent[],
+  brain: string,
+): string | undefined {
   if (events.some((e) => e.type === "live.error")) return "Live rejected a session update";
   const searches = events.filter(
     (e) =>
       e.name === "public_web_search" && !e.result?.reason?.startsWith("Skipped parallel search"),
   );
   const firstSearch = events.findIndex((e) => e.name === "public_web_search");
-  if (scene === "es-menu" || scene === "en-price") return venueFailure(scene, events, firstSearch);
+  if (scene === "es-menu" || scene === "en-price")
+    return venueFailure(scene, events, firstSearch, brain);
   if (!searches.length) return "Missing scenario request";
-  if (searches.some((s) => !s.task || !ranOnBrain(events, s.task)))
+  if (searches.some((s) => !s.task || !ranOnBrain(events, s.task, brain)))
     return "Missing Brain web search";
   const afterSearch = events.slice(firstSearch + 1);
   const reply = spoken(afterSearch);
@@ -369,7 +379,12 @@ function observedFailure(scene: Scene, events: Event[], ledger: LedgerEvent[]): 
 }
 
 /** Venue scenes: Bex names the place, then asks without the name; Kate must carry it over. */
-function venueFailure(scene: Scene, events: Event[], firstSearch: number): string | undefined {
+function venueFailure(
+  scene: Scene,
+  events: Event[],
+  firstSearch: number,
+  brain: string,
+): string | undefined {
   const spanish = scene === "es-menu";
   const asked = events.slice(0, Math.max(firstSearch, 0)).filter(isUser);
   const ask = asked.at(-1);
@@ -389,7 +404,7 @@ function venueFailure(scene: Scene, events: Event[], firstSearch: number): strin
       e.result.data?.results?.length &&
       ["brave", "openai"].includes(e.result.data.backend ?? ""),
   );
-  if (!search?.task || !ranOnBrain(events, search.task))
+  if (!search?.task || !ranOnBrain(events, search.task, brain))
     return "Missing successful venue search by the Brain";
   let foundMenu = false;
   for (const [i, e] of events.entries()) {
@@ -438,8 +453,10 @@ export function scoreConversation(
   events: Event[],
   ledger: LedgerEvent[] = [],
   assessment?: unknown,
+  /** The Brain model the call was asked to use; evidence from any other fails. */
+  brain: string = FIREWORKS_BRAIN_MODEL,
 ): WebScore {
-  const failure = observedFailure(scene, events, ledger);
+  const failure = observedFailure(scene, events, ledger, brain);
   const input = assessmentInputFor(scene, events, ledger);
   const form = assessmentForm(input);
   if (failure) return { status: "fail", detail: failure, form };
@@ -540,7 +557,13 @@ if (import.meta.main) {
   const assessment = values.assessment ? await Bun.file(values.assessment).json() : undefined;
   const score: WebScore = report.error
     ? { status: "fail", detail: String(report.error) }
-    : scoreConversation(scene, events, (report.events ?? []) as LedgerEvent[], assessment);
+    : scoreConversation(
+        scene,
+        events,
+        (report.events ?? []) as LedgerEvent[],
+        assessment,
+        typeof report.brainModel === "string" ? report.brainModel : values["brain-model"],
+      );
   if (score.form) {
     // Someone independent fills a copy in; rerun with --report and --assessment to settle it.
     const formPath = join(evidenceDir, `assessment-form-${scene}.json`);

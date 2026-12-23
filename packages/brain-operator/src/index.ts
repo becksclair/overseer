@@ -244,6 +244,8 @@ export type BrainOperatorOptions = {
   fireworksTestBaseUrl?: string;
   /** Private Anthropic API-key file for the foreground Claude models only. */
   anthropicKeyFile?: string;
+  /** Other credential files the Anthropic key file must never be; checked on every read. */
+  anthropicExcludedFiles?: readonly string[];
   /** Test fixture only. Never read from the daemon environment. */
   anthropicTestBaseUrl?: string;
   /**
@@ -597,9 +599,9 @@ export class BrainOperatorManager implements OperatorManagerContract {
         "Anthropic requires a foreground Claude Brain model with a supported effort",
       );
     const fireworks = foreground ? this.#fireworksRoute(model.model) : undefined;
-    const keyed =
-      fireworks ??
-      (model.instanceId === ANTHROPIC_PROVIDER ? this.#claudeRoute(model.model) : undefined);
+    const claude =
+      model.instanceId === ANTHROPIC_PROVIDER ? this.#claudeRoute(model.model) : undefined;
+    const keyed = fireworks ?? claude;
     const piModel = keyed?.model ?? this.#model(model);
     let existing = this.#operators.get(threadId);
     // Wait for a closing thread, so one thread ID never has two live operators.
@@ -645,7 +647,9 @@ export class BrainOperatorManager implements OperatorManagerContract {
         checkAuth: () => this.#checkAuth(undefined, model.instanceId, model.model),
         ...(admit && { admit }),
         // Pi reads the credential again inside the request, so a child is admitted at the fetch.
-        fetch: admit ? admittedFetch(admit, keyed?.fetch ?? pinned) : (keyed?.fetch ?? pinned),
+        fetch: admit
+          ? (claude?.fetchWhile(admit) ?? admittedFetch(admit, keyed?.fetch ?? pinned))
+          : (keyed?.fetch ?? pinned),
         ...(keyed && { streamOptions: keyed.streamOptions, efforts: keyed.efforts }),
         // Attachments and computer use check their images on the Fireworks request itself.
         ...(fireworks && { computerRoute: tap?.route(fireworks) ?? fireworks }),
@@ -761,11 +765,13 @@ export class BrainOperatorManager implements OperatorManagerContract {
   #claudeRoute(id: string) {
     const existing = this.#claude.get(id);
     if (existing) return existing;
-    const { anthropicKeyFile, anthropicTestBaseUrl, credentialsFile, fireworksKeyFile } =
-      this.#options;
+    const { anthropicKeyFile, anthropicExcludedFiles, anthropicTestBaseUrl } = this.#options;
+    const { credentialsFile, fireworksKeyFile } = this.#options;
     const route = claudeBrainRoute(
       anthropicKeyFile,
-      [credentialsFile, fireworksKeyFile].filter((file) => file !== undefined),
+      [credentialsFile, fireworksKeyFile, ...(anthropicExcludedFiles ?? [])].filter(
+        (file) => file !== undefined,
+      ),
       anthropicTestBaseUrl,
       id,
     );
@@ -1857,12 +1863,18 @@ class BrainOperator implements OperatorContract {
         }
         let attachments: Batch["attachments"];
         if (action.attachments?.length) {
+          if (!this.#deps.computerRoute) {
+            return {
+              kind: "rejected",
+              commandId,
+              reason: "Attachments need a Fireworks Brain model.",
+            };
+          }
           if (
             !this.#nonce ||
             effectiveTrustTier !== "owner" ||
             tools ||
             action.delivery === "steer" ||
-            !this.#deps.computerRoute ||
             this.#deps.admit ||
             this.#deps.budget ||
             usageSurfaceForThread(this.target.threadId) !== "brain"

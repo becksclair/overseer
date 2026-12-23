@@ -157,6 +157,28 @@ describe("operator drivers", () => {
     ).toBe("/fixture/fw.key");
     expect(fireworksKeyFromEnvironment(selected)).toBeUndefined();
   });
+  test("an earlier Claude thread never runs on Ollama's key file, whatever the default model", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "claude-shared-key-"));
+    const file = join(directory, "keys.json");
+    const key = "sk-ant-api03-fixture-not-a-real-key-000000";
+    await writeFile(file, JSON.stringify({ anthropic: { type: "api_key", key } }), { mode: 0o600 });
+    const ambient = process.env.ANTHROPIC_API_KEY;
+    delete process.env.ANTHROPIC_API_KEY;
+    const probe = async (environment: NodeJS.ProcessEnv) => {
+      const { manager } = brainFromEnvironment(
+        { OVERSEER_ANTHROPIC_CREDENTIALS: file, ...environment },
+        NO_TRANSCRIPTS,
+      );
+      await manager.probe(undefined, "anthropic").finally(() => manager.close());
+    };
+    try {
+      await probe({});
+      await expect(probe({ OVERSEER_OLLAMA_CREDENTIALS: file })).rejects.toThrow();
+    } finally {
+      if (ambient !== undefined) process.env.ANTHROPIC_API_KEY = ambient;
+      await rm(directory, { force: true, recursive: true });
+    }
+  });
   test("both Claude Brain models are selectable, with high effort by default", async () => {
     for (const [model, label] of [
       ["claude-sonnet-5-6", "Claude Sonnet 5.6"],

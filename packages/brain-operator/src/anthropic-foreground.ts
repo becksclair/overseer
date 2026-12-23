@@ -1,5 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import {
+  type AssistantMessage,
+  createAssistantMessageEventStream,
   createModels,
   type Model,
   type ProviderStreams,
@@ -154,31 +156,100 @@ export function claudeRequestEffort(messages: readonly unknown[]): unknown {
   return last?.role === "system" ? last.output_config?.effort : undefined;
 }
 
-/** Fails an answer served by any model other than the one asked for. */
+/**
+ * Runs one request so that nothing is delivered until Anthropic names the requested model as the
+ * one answering, and no error taken from the stream leaves with Anthropic's own words.
+ */
 function pinnedApi(id: string): ProviderStreams {
   const api = anthropicMessagesApi();
-  const guard = <T extends StreamOptions>(options: T | undefined) =>
-    ({
+  const run = <T extends StreamOptions>(
+    options: T | undefined,
+    send: (guarded: T) => ReturnType<ProviderStreams["stream"]>,
+  ) => {
+    let answering = false;
+    let verified = false;
+    let refusal: string | undefined;
+    const refuse = (reason: string) => {
+      refusal = reason;
+      throw new Error(reason);
+    };
+    const inner = send({
       ...options,
       onPayload: (...args: Parameters<NonNullable<StreamOptions["onPayload"]>>) => {
         // The SDK reads its log level when Pi builds its client, which could log this request.
         assertNoAmbientSettings();
         return options?.onPayload?.(...args);
       },
+      onResponse: (...args: Parameters<NonNullable<StreamOptions["onResponse"]>>) => {
+        answering = args[0].status < 400;
+        return options?.onResponse?.(...args);
+      },
       onProviderStreamEvent: (
         ...args: Parameters<NonNullable<StreamOptions["onProviderStreamEvent"]>>
       ) => {
-        const event = args[0] as { type?: unknown; message?: { model?: unknown } } | null;
-        if (event?.type === "message_start" && event.message?.model !== id)
-          throw new Error("Unexpected Anthropic response model");
+        const event = args[0] as {
+          type?: unknown;
+          message?: { model?: unknown };
+          content_block?: { type?: unknown };
+        } | null;
+        if (event?.type === "message_start") {
+          if (verified || event.message?.model !== id)
+            refuse("Unexpected Anthropic response model");
+          verified = true;
+        } else if (!verified) refuse("Anthropic answered without naming its model");
+        if (event?.type === "content_block_start" && event.content_block?.type === "fallback")
+          refuse("Anthropic answered from a fallback model");
         return options?.onProviderStreamEvent?.(...args);
       },
-    }) as T;
+    } as T);
+    const outer = createAssistantMessageEventStream();
+    void (async () => {
+      for await (const event of inner) {
+        // Before a response the error is this route's own, or an error body it already replaced.
+        if (event.type === "error" && event.reason === "error" && answering)
+          event.error.errorMessage = refusal ?? streamFailure(event.error);
+        outer.push(event);
+      }
+      outer.end();
+    })();
+    return outer;
+  };
   return {
-    stream: (model, context, options) => api.stream(model, context, guard(options)),
-    streamSimple: (model, context, options) => api.streamSimple(model, context, guard(options)),
+    stream: (model, context, options) =>
+      run(options, (guarded) => api.stream(model, context, guarded)),
+    streamSimple: (model, context, options) =>
+      run(options, (guarded) => api.streamSimple(model, context, guarded)),
   };
 }
+
+/** Why a stream that had begun failed, without the text Anthropic sent, which can echo the request. */
+function streamFailure({ errorMessage, rawStopReason }: AssistantMessage): string {
+  if (isContextOverflowError(errorMessage)) return "Anthropic context_length_exceeded";
+  if (rawStopReason === "refusal") return "Anthropic declined to answer (refusal)";
+  let type: unknown;
+  try {
+    type = (JSON.parse(errorMessage ?? "") as { error?: { type?: unknown } } | null)?.error?.type;
+  } catch {
+    // Not an error event: the connection dropped or the stream could not be read.
+  }
+  return typeof type === "string" && STREAM_ERRORS.has(type)
+    ? `Anthropic stream failed (${type})`
+    : "Anthropic stream failed";
+}
+
+/** Anthropic's error types, the only part of a stream error that is repeated. */
+const STREAM_ERRORS = new Set([
+  "api_error",
+  "authentication_error",
+  "billing_error",
+  "invalid_request_error",
+  "not_found_error",
+  "overloaded_error",
+  "permission_error",
+  "rate_limit_error",
+  "request_too_large",
+  "timeout_error",
+]);
 
 function assertNoAmbientSettings() {
   if (anthropicAmbientSettings().length > 0)
@@ -218,7 +289,11 @@ export function claudeBrainRoute(
     }),
   );
 
-  const send = async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+  const send = async (
+    input: Parameters<typeof fetch>[0],
+    init?: RequestInit,
+    admit?: () => boolean,
+  ) => {
     const url = anthropicEndpointUrl(baseUrl, input);
     const given = new Headers(init?.headers);
     if ((given.get("x-stainless-retry-count") ?? "0") !== "0")
@@ -246,6 +321,8 @@ export function claudeBrainRoute(
       const key = (await models.getAuth(ANTHROPIC_PROVIDER, signal && { signal }))?.auth.apiKey;
       if (!key || !ANTHROPIC_API_KEY.test(key)) throw new Error("no usable Anthropic key");
       assertNoAmbientSettings();
+      // Nothing is awaited between this and the send.
+      if (admit?.() === false) throw new Error("the child is no longer wanted");
       // Every header is set here; none of the SDK's, which ambient settings can shape, is sent.
       const response = await fetch(url, {
         method: "POST",
@@ -275,7 +352,10 @@ export function claudeBrainRoute(
   return {
     models,
     model,
-    fetch: send as typeof fetch,
+    fetch: ((input, init) => send(input, init)) as typeof fetch,
+    /** The same, asking `admit` before every send, including a resend. */
+    fetchWhile: (admit: () => boolean) =>
+      ((input, init) => send(input, init, admit)) as typeof fetch,
     streamOptions: { maxTokens: MAX_OUTPUT, maxRetries: 0 },
     efforts: new Set<string>(getSupportedThinkingLevels(model)),
   };
