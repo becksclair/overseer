@@ -77,6 +77,7 @@ export function createAndroidVoiceOrb(host: HTMLElement) {
     inView = entries.at(-1)?.isIntersecting ?? false;
     refresh();
   }).observe(host);
+  window.matchMedia("(prefers-reduced-motion: reduce)").addEventListener("change", refresh);
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) standbyPaused = false;
     refresh();

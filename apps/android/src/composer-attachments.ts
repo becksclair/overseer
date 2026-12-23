@@ -14,8 +14,11 @@ export function mountComposerAttachments(
   let pendingPicker: HTMLInputElement | undefined;
 
   // Share the measured draft height with the voice stage, collapsed drawer and popovers.
-  new ResizeObserver(() => {
-    app.style.setProperty("--drawer-composer-height", form.getBoundingClientRect().height + "px");
+  new ResizeObserver(([entry]) => {
+    const height = entry!.borderBoxSize[0]!.blockSize;
+    // Resizing the drawer also resizes observed ancestors of the composer.
+    // Apply after delivery, especially when leaving the tablet layout.
+    requestAnimationFrame(() => app.style.setProperty("--drawer-composer-height", height + "px"));
   }).observe(form, { box: "border-box" });
 
   function close() {

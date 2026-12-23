@@ -159,25 +159,56 @@ export async function proveAnalysisMode({ app, page, selectQaSession, useTheme }
   assert.equal(await page.locator("#analysis-mode-banner").isVisible(), false);
 
   // Enter Analysis Mode via keyboard shortcut (Cmd+Shift+A on macOS, Ctrl+Shift+A on Linux).
+  await page.emulateMedia({ reducedMotion: "no-preference" });
   await page.keyboard.press(
     process.platform === "darwin" ? "Meta+Shift+KeyA" : "Control+Shift+KeyA",
   );
-  await page.locator("#analysis-mode-banner").waitFor({ state: "visible", timeout: 5_000 });
-  assert.equal(await page.evaluate(() => document.documentElement.dataset.analysisMode), "true");
-  assert.equal(await page.locator('.voice-orb[data-analysis-mode="true"]').count(), 1);
-  assert.match(await page.locator("#analysis-mode-banner").innerText(), /ANALYSIS MODE/);
-
   const panel = page.locator("#analysis-companion-root");
   const collapse = panel.getByRole("button", { name: "Collapse diagnostic console" });
-  await collapse.waitFor();
-  assert(await page.locator("main").evaluate((node) => node.inert));
+  const banner = page.locator("#analysis-mode-banner");
+  await collapse.waitFor({ timeout: 5_000 });
+  assert.equal(await page.evaluate(() => document.documentElement.dataset.analysisMode), "true");
+  assert.equal(await page.locator('.voice-orb[data-analysis-mode="true"]').count(), 1);
+  assert.equal(
+    await banner.isVisible(),
+    false,
+    "The collapsed controls must stay out of the flight",
+  );
+  for (const selector of ["main", "#settings-rail", "#settings-switcher"])
+    assert(await page.locator(selector).evaluate((node) => node.inert));
   await panel.getByRole("button", { name: "Mute microphone" }).click();
   assert.equal(await page.locator("#mute-microphone").getAttribute("aria-pressed"), "true");
   await panel.getByRole("button", { name: "Mute microphone", pressed: true }).click();
   assert.equal(await page.locator("#mute-microphone").getAttribute("aria-pressed"), "false");
   await collapse.click();
   assert(!(await page.locator("main").evaluate((node) => node.inert)));
-  await delay(950);
+  const ghost = page.locator(".ac-ghost");
+  const flight = await ghost.evaluate((node) => {
+    const mute = document.querySelector("#mute-microphone");
+    const portrait = document.querySelector("#orb-host");
+    const animations = [
+      ...node.getAnimations({ subtree: true }),
+      ...mute.getAnimations(),
+      ...portrait.getAnimations(),
+    ];
+    const hit = (element) => {
+      const { x, y, width, height } = element.getBoundingClientRect();
+      return node.ownerDocument.elementFromPoint(x + width / 2, y + height / 2);
+    };
+    for (const animation of animations) animation.currentTime = 100;
+    const covered = node.contains(hit(mute));
+    for (const animation of animations) animation.currentTime = 760;
+    return {
+      empty: !node.textContent,
+      covered,
+      muteReady: mute.contains(hit(mute)),
+      portraitReady: portrait.contains(hit(portrait)),
+    };
+  });
+  assert.deepEqual(flight, { empty: true, covered: true, muteReady: true, portraitReady: false });
+  await banner.waitFor({ state: "visible", timeout: 5_000 });
+  assert.match(await banner.innerText(), /ANALYSIS MODE/);
+  await ghost.waitFor({ state: "detached" });
   for (const theme of ["light", "dark"]) {
     await useTheme(page, theme);
     await delay(220);
@@ -406,10 +437,14 @@ export async function proveAnalysisMode({ app, page, selectQaSession, useTheme }
 
   // Re-enter via header toggle and exit via Exit & forget.
   await page.locator("#analysis-mode-toggle").click();
-  await page.locator("#analysis-mode-banner").waitFor({ state: "visible", timeout: 5_000 });
+  await collapse.waitFor({ timeout: 5_000 });
+  assert.equal(await banner.isVisible(), false);
   await panel.getByRole("button", { name: "Review & exit" }).click();
   await panel.getByRole("button", { name: "Exit & forget" }).click();
-  await page.locator("#analysis-mode-banner").waitFor({ state: "hidden", timeout: 5_000 });
+  await panel.waitFor({ state: "hidden", timeout: 5_000 });
+  await page
+    .locator("#analysis-mode-banner[hidden]")
+    .waitFor({ state: "attached", timeout: 5_000 });
 
   assert.equal(await panel.isVisible(), false);
   assert.equal(await panel.textContent(), "");

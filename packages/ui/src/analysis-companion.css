@@ -79,6 +79,10 @@
   outline-offset: 2px;
 }
 
+main[inert] .voice-stage #analysis-mode-banner {
+  display: none;
+}
+
 .ac-veil {
   position: absolute;
   inset: 0;
@@ -823,7 +827,6 @@
   height: 100%;
   overflow: visible;
   pointer-events: none;
-  animation: ac-draw 420ms ease-out;
 }
 .ac-links g {
   color: var(--halo-edge);
@@ -1712,6 +1715,9 @@
   padding: 15px 13px 8px;
   overflow: visible;
 }
+.ac-shell[data-layout="phone"] .ac-spoken[data-loading] {
+  min-height: 118px;
+}
 .ac-shell[data-layout="phone"] .ac-spoken > .ac-eyebrow {
   font-size: 11px;
 }
@@ -2001,9 +2007,11 @@
   }
 }
 
-.ac-shell[data-motion] :is(.ac-stats, .ac-spoken) {
+.ac-shell[data-motion] :is(.ac-stats, .ac-spoken, .ac-dock) {
   position: relative;
   z-index: 2;
+}
+.ac-shell[data-carry] .ac-spoken {
   overflow: visible;
 }
 
@@ -2025,22 +2033,11 @@
   width: 100%;
   height: 100%;
 }
-.ac-ghost .ac-keys {
-  justify-content: center;
-}
 .ac-ghost button {
   flex: none;
   padding: 0;
 }
 
-@keyframes ac-draw {
-  from {
-    clip-path: inset(0 100% 0 0);
-  }
-  to {
-    clip-path: inset(0 0 0 0);
-  }
-}
 @keyframes ac-spin {
   to {
     transform: rotate(1turn);

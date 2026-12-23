@@ -110,6 +110,7 @@ import "./call-shell.css";
 import "./analysis-mode-ui.css";
 import "@overseer/ui/glass.css";
 import "@overseer/ui/settings-workspace.css";
+import "./tablet-workspace.css";
 import { mountSettingsWorkspace } from "@overseer/ui/settings-workspace";
 import {
   DEFAULT_VOICE_PROVIDER,
@@ -435,7 +436,12 @@ const analysisModeForget = $("#analysis-mode-forget") as HTMLButtonElement;
 const analysisModeLive = $("#analysis-mode-live");
 const analysisCompanionRoot = $("#analysis-companion-root");
 const activity = $("#activity");
-const workStatus = mountWorkStatus($("#work-status"));
+let workPending = false;
+const workStatus = mountWorkStatus($("#work-status"), (_text, busy) => {
+  if (workPending === busy) return;
+  workPending = busy;
+  syncVoiceOrb();
+});
 const voiceToggle = $("#voice-toggle") as HTMLButtonElement;
 const voiceToggleLabel = voiceToggle.querySelector<HTMLElement>(".voice-toggle__label")!;
 const threadVoiceToggle = $("#thread-voice-toggle") as HTMLButtonElement;
@@ -752,6 +758,7 @@ function syncVoiceOrb(analysisModeOverride?: boolean) {
     phase:
       voiceCall?.phase === "active" && currentActivity === "connecting" ? "starting" : "active",
     activity: orbActivity,
+    workPending,
     analysisMode: analysisModeOverride ?? analysisMode.getState().active,
   });
 }
@@ -799,7 +806,10 @@ const analysisCompanion = mountAnalysisCompanion(analysisCompanionRoot, {
     });
   },
   onExpandedChange: (expanded) => {
-    document.querySelector<HTMLElement>("main")!.inert = expanded;
+    for (const layer of document.querySelectorAll<HTMLElement>(
+      "main, #settings-rail, #settings-switcher",
+    ))
+      layer.inert = expanded;
     analysisMode.setCompanionExpanded(expanded);
   },
 });
@@ -809,6 +819,7 @@ const analysisMode = createAnalysisModeController(
     root: document.documentElement,
     pill: analysisModeBanner,
     toggleButton: analysisModeToggle,
+    showWhenIdle: true,
     inspectButton: analysisModeInspect,
     exitButton: analysisModeExit,
     forgetButton: analysisModeForget,
@@ -842,6 +853,10 @@ const analysisMode = createAnalysisModeController(
           throw new Error("Voice session changed.");
         }
         if (!response.active) throw new Error("Analysis mode did not activate.");
+        if (document.documentElement.dataset.panel) {
+          delete document.documentElement.dataset.panel;
+          document.dispatchEvent(new CustomEvent("overseer-panel-change"));
+        }
         syncVoiceOrb(true);
       } catch (error) {
         if (voiceCall.isCurrent(generation) && voiceCall.phase === "active" && !mediaRecovery)
@@ -889,7 +904,7 @@ window.addEventListener("keydown", (event) => {
 
 function onVoicePhaseChanged() {
   callShell.setPhase(voiceCall.phase);
-  voiceOrb.setDrawerOpen(chatDrawer.dataset.open === "true" && !callShell.inCall);
+  voiceOrb.setDrawerOpen(chatDrawer.dataset.open === "true" && chatDrawer.dataset.mode === "sheet");
   renderActivity();
   renderConnectionBadge();
   if (voiceCall.phase === "idle") schedulePrewarmOpenAiMedia(thread.identity);
@@ -1279,13 +1294,16 @@ function clearChat(keepComposer = false) {
   btwDrawer.dismiss();
 }
 
+const resumeButton = $("#resume-last-thread");
 const chatDrawerController = mountChatDrawer(
   chatDrawer,
   chatDrawerToggle,
   chatThreadFeed,
   $(".page-header"),
   (open) => {
-    voiceOrb.setDrawerOpen(open && !callShell?.inCall);
+    voiceOrb.setDrawerOpen(open && chatDrawer.dataset.mode === "sheet");
+    const resumeHost = chatDrawer.dataset.mode === "split" ? chatThreadFeed : voice;
+    if (resumeButton.parentElement !== resumeHost) resumeHost.append(resumeButton);
     callShell?.drawerOpened(open);
     if (!open) composerAttachments.close();
     void phoneInboxHost?.onDrawerOpenChange(open);
@@ -1319,6 +1337,11 @@ callShell = mountCallShell({
 matchMedia("(prefers-color-scheme: light)").addEventListener("change", () =>
   syncSystemBars(callField),
 );
+document.addEventListener("overseer-appearance-change", () => syncSystemBars(callField));
+window.addEventListener("overseer-system-bars-reset", () => {
+  lastBarStyles = undefined;
+  syncSystemBars(callField);
+});
 document.addEventListener("keydown", (event) => {
   if (
     event.key !== "Escape" ||
@@ -3490,18 +3513,40 @@ function showApp() {
   return Native.status().then(displayApp);
 }
 
-const barStyle = (dark: boolean) => (dark ? SystemBarsStyle.Dark : SystemBarsStyle.Default);
 let callField: "dark" | "compact" | undefined;
+let lastBarStyles: string | undefined;
 function syncSystemBars(field: typeof callField) {
-  const unchanged = field === undefined && callField === undefined;
   callField = field;
   // Before Android 15 the system paints its own bars and the page does not reach behind them.
-  const behindBars = parseFloat(getComputedStyle($(".page-header")).paddingTop) > 0;
-  if (unchanged || !behindBars || !Capacitor.isNativePlatform()) return;
-  // iOS has one style for both bars, so the status bar goes last.
-  void SystemBars.setStyle({ bar: SystemBarType.NavigationBar, style: barStyle(field === "dark") })
-    .then(() => SystemBars.setStyle({ bar: SystemBarType.StatusBar, style: barStyle(!!field) }))
-    .catch(() => undefined);
+  if (!Capacitor.isNativePlatform()) return;
+  const choice = document.documentElement.dataset.appearance;
+  const base =
+    choice === "dark"
+      ? SystemBarsStyle.Dark
+      : choice === "light"
+        ? SystemBarsStyle.Light
+        : SystemBarsStyle.Default;
+  const navigation = field === "dark" ? SystemBarsStyle.Dark : base;
+  const status = field ? SystemBarsStyle.Dark : base;
+  const styles = navigation + ":" + status;
+  if (
+    styles === lastBarStyles ||
+    (!isIPad && !parseFloat(getComputedStyle($(".page-header")).paddingTop))
+  )
+    return;
+  lastBarStyles = styles;
+  // iOS has one style for both bars. Only Android's open call sheet has
+  // different backgrounds behind the two bars.
+  const updated =
+    isIPad || navigation === status
+      ? SystemBars.setStyle({ style: status })
+      : Promise.all([
+          SystemBars.setStyle({ bar: SystemBarType.NavigationBar, style: navigation }),
+          SystemBars.setStyle({ bar: SystemBarType.StatusBar, style: status }),
+        ]);
+  void updated.catch(() => {
+    if (lastBarStyles === styles) lastBarStyles = undefined;
+  });
 }
 
 function finishInitialScreen() {
@@ -3595,6 +3640,7 @@ function renderAndroidAppVersion(raw?: string) {
   const trimmed = raw?.trim();
   if (!trimmed) {
     appVersionBadge.hidden = true;
+    $("#settings-version").textContent = "";
     return;
   }
   const label =
@@ -3602,6 +3648,7 @@ function renderAndroidAppVersion(raw?: string) {
       ? trimmed
       : `v${trimmed}`;
   appVersionBadge.textContent = label;
+  $("#settings-version").textContent = label;
   appVersionBadge.hidden = false;
 }
 
@@ -3621,6 +3668,8 @@ async function displayApp(status: EnrollmentStatus) {
   sessionsPanel.hidden = !status.enrolled;
   conversationPanel.hidden = !status.enrolled;
   settingsPanel.hidden = !status.enrolled;
+  callShell.setEnrolled(enrolled);
+  if (!enrolled) syncSystemBars(callField);
   serviceOrigin = enrolled ? status.origin : undefined;
   if (enrolled && phoneLineController) {
     // Only connect the phone-line bridge on dedicated devices holding ROLE_DIALER,
@@ -3686,6 +3735,7 @@ if (isIPad) {
     if (
       !enrolled ||
       !event.metaKey ||
+      analysisCompanion.isExpanded() ||
       event.isComposing ||
       event.repeat ||
       document.querySelector("dialog[open], :popover-open")

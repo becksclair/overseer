@@ -8,7 +8,13 @@ import {
 import { renderToStaticMarkup } from "react-dom/server";
 import { formatCallCost, formatCost, receiptForCall } from "./call-cost.ts";
 import { UsagePanel, type UsagePanelApi } from "./usage-panel.tsx";
-import { callStatement, formatDuration, monthOptions, monthStatement } from "./usage-statement.ts";
+import {
+  callStatement,
+  compactTokens,
+  formatDuration,
+  monthOptions,
+  monthStatement,
+} from "./usage-statement.ts";
 
 type SurfaceSummary = MonthlyUsageRollup["surfaces"]["voice"];
 
@@ -153,7 +159,8 @@ test("UsagePanel renders accessible empty/loading state and month picker", () =>
   expect(html).toContain('aria-labelledby="usage-panel-title"');
   expect(html).toContain("Usage &amp; cost");
   expect(html).toContain('aria-label="Usage month"');
-  expect(html).toContain('aria-label="Previous month"');
+  expect(html).toContain('aria-label="Refresh usage"');
+  expect(html).toContain('data-single="true"');
   expect(html).toContain('aria-label="Back to settings"');
   expect(html).toContain("No usage data yet.");
   expect(html).not.toContain("Spend by surface");
@@ -174,22 +181,20 @@ test("UsagePanel renders populated monthly snapshot with surfaces and provider b
       initialSnapshot={populatedSnapshot}
     />,
   );
-  expect(html).toContain("December 2026");
+  expect(html).toContain("Estimated · Dec 1 – 31, 2026 UTC");
   expect(html).toMatch(/December (to date|2026)/);
   expect(html).toContain("$42.50");
   expect(html).toContain("$30.70");
   expect(html).toContain("$11.80");
-  expect(html).toContain("12 min active");
-  expect(html).toContain("~3 min standby");
+  expect(html).toContain("~3 min");
   expect(html).toContain("API models");
   expect(html).toContain("$6.25");
-  expect(html).toContain("Subscription · 78,000 tokens");
-  expect(html).toContain("$0.00 cash");
+  expect(html).toContain("Subscription · 78K tokens");
+  expect(html).toContain("<strong>$0.00</strong>");
   expect(html).toContain("Spend by surface");
-  expect(html).toContain("3 calls · 12 min active · ~3 min standby");
+  expect(html).toContain("12 min active · 3 calls");
   expect(html).not.toContain("4 calls · 0 tokens");
   expect(html).toContain("Brain");
-  expect(html).toContain("Includes $2.10 compaction");
   expect(html).toContain("Subagents");
   expect(html).toContain("Routines");
   expect(html).toContain(
@@ -197,6 +202,7 @@ test("UsagePanel renders populated monthly snapshot with surfaces and provider b
   );
   expect(html).toContain("Charge detail");
   expect(html).toContain("Provider sessions");
+  expect(html).toContain("Estimated · 69% of metered charges");
   expect(html.match(/aria-pressed="true"/g)).toHaveLength(1);
   expect(html).toContain("Providers &amp; models");
   expect(html).toContain("openai");
@@ -207,16 +213,23 @@ test("UsagePanel renders populated monthly snapshot with surfaces and provider b
   expect(html).toContain("Pricing version: 2026.12-a");
 });
 
-test("usage-panel.css uses theme tokens with zero hardcoded colors across light and dark modes", async () => {
+test("usage-panel.css follows the root color scheme and names only its four surface colors", async () => {
   const css = await Bun.file(new URL("./usage-panel.css", import.meta.url)).text();
-  expect(css).toContain("color-scheme: light dark");
+  expect(css).not.toContain("color-scheme:");
   expect(css).toContain("var(--halo-ink, var(--t3-foreground))");
   expect(css).toContain("var(--halo-panel, var(--t3-grouped-card))");
   expect(css).toContain("var(--halo-line, var(--t3-border))");
   expect(css).toContain("white-space: normal");
   expect(css).toContain("@container usage (min-width: 40rem)");
   expect(css).toContain("@media (prefers-reduced-motion: reduce)");
-  expect(css).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
+  const tones = Array.from(css.matchAll(/--usage-tone: (.+);/g), ([, tone]) => tone);
+  expect(tones).toEqual([
+    "light-dark(#b33a72, #f29abe)",
+    "light-dark(#7d4fa6, #bc92d7)",
+    "light-dark(#4762b3, #879bd8)",
+    "light-dark(#2b7882, #74b1ba)",
+  ]);
+  expect(css.replace(/--usage-tone: .+;/g, "")).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
   expect(css).not.toMatch(/\brgba?\(/);
   expect(css).not.toMatch(/var\(--(?!t3-|halo-|usage-)/);
   expect(css).not.toContain("oklch(");
@@ -262,8 +275,7 @@ test("UsagePanel computes Pi prompt cache hit rate from cached / (uncached + cac
       initialSnapshot={highCacheSnapshot}
     />,
   );
-  expect(html).toContain("1,200 tokens");
-  expect(html).toContain("90% cache");
+  expect(html).toContain("1.2K tokens · 90% cached");
 
   const fullCacheSnapshot: MonthlyUsageRollup = {
     ...emptySnapshot,
@@ -285,7 +297,7 @@ test("UsagePanel computes Pi prompt cache hit rate from cached / (uncached + cac
       initialSnapshot={fullCacheSnapshot}
     />,
   );
-  expect(fullHtml).toContain("100% cache");
+  expect(fullHtml).toContain("100% cached");
 });
 
 test("protocol usage schemas parse valid and reject invalid monthly and call cost payloads", () => {
@@ -518,6 +530,9 @@ test("the current call has its own scope, separate from the month", () => {
     />,
   );
   expect(month).toContain('aria-label="Usage period"');
+  expect(month).toContain("This call");
+  expect(month).toContain('aria-label="Usage month"');
+  expect(month).not.toContain("data-single");
   expect(month).toContain("$42.50");
   expect(month).toContain("Recorded usage from the current call");
 
@@ -548,7 +563,7 @@ test("the call receipt folds compaction and auxiliary requests into Brain and sp
   expect(statement.rows.map((row) => row.id)).toEqual(["voice", "brain"]);
   expect(statement.rows.reduce((sum, row) => sum + row.costUsd, 0)).toBeCloseTo(0.18, 10);
   const brain = statement.rows[1]!;
-  expect(brain.meta).toBe("4 model calls · 4,415 tokens");
+  expect(brain.meta).toBe("4.42K tokens · 75% cached");
   expect(brain.detail).toEqual([
     {
       title: "Charges",
@@ -571,7 +586,7 @@ test("the call receipt folds compaction and auxiliary requests into Brain and sp
       ],
     },
   ]);
-  expect(statement.models.meta).toBe("4,415 tokens · 75% cache");
+  expect(statement.models.meta).toBe("4.42K tokens · 75% cached");
   expect(statement.footer).toStartWith("Last usage record: ");
 
   const withRoutine = callStatement({
@@ -579,6 +594,27 @@ test("the call receipt folds compaction and auxiliary requests into Brain and sp
     bySurface: { ...callRollup.bySurface, routine: surface({ calls: 1, totalTokens: 7 }) },
   });
   expect(withRoutine.rows.map((row) => row.id)).toEqual(["voice", "brain", "routines"]);
+});
+
+test("summaries shorten token counts while the detail keeps the exact ones", () => {
+  const { rows } = monthStatement(populatedSnapshot);
+  expect(rows.map((row) => row.meta)).toEqual([
+    "12 min active · 3 calls",
+    expect.stringMatching(/^60K tokens · \d+% cached · 78K tokens on subscription$/),
+    "18K tokens · 5 model calls",
+    "13K tokens · 2 model calls",
+  ]);
+  const [charges, tokens] = rows[1]!.detail;
+  expect(charges!.lines).toContainEqual(["Compaction", "$2.10"]);
+  expect(tokens!.lines).toContainEqual(["Total", "60,000 tokens"]);
+  expect(tokens!.lines).toContainEqual(["Subscription", "78,000 tokens"]);
+  expect(rows[0]!.detail[0]!.lines).toContainEqual(["Standby", "~3 min"]);
+  expect([999, 340_000, 1_630_000].map(compactTokens)).toEqual([
+    "999 tokens",
+    "340K tokens",
+    "1.63M tokens",
+  ]);
+  expect(monthStatement(emptySnapshot).models.meta).toBe("0 tokens");
 });
 
 test("unpriced and late usage stay visibly incomplete", () => {
