@@ -1431,7 +1431,7 @@ function setActivity(value: VoiceOrbActivity | "connecting") {
 }
 const chatProjection = createChatProjection();
 const presentCaption = createCaptionPresenter((label) => {
-  chatTimeline.setThinking(label);
+  chatTimeline.setThinking(label, { onStage: voiceCall.phase === "active" });
   workStatus.setTask(activeTaskId, voiceCall.phase === "active" ? label : undefined);
 });
 const assetUrl = (id: string) => {
@@ -3451,6 +3451,7 @@ async function startVoice(options?: { assistant?: boolean; captureId?: string })
         if (destination.provider !== "openai") clearPrewarmedOpenAiMedia();
         const id = crypto.randomUUID();
         const start = performance.now();
+        const callStartedAt = new Date().toISOString();
         const timings: typeof voiceStartupMs = {};
         voiceStartupMs = timings;
         const [current] = await Promise.all([
@@ -3483,6 +3484,7 @@ async function startVoice(options?: { assistant?: boolean; captureId?: string })
           await callAudio.start(id);
         }
         voiceCall.assertCurrent(generation);
+        chatTimeline.recordCallStart({ id, startedAt: callStartedAt });
         finishCostReceipt = callCostReceipt(
           current.sessionId,
           id,

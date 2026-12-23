@@ -1529,7 +1529,7 @@ function setActivity(next: VoiceOrbActivity) {
 
 const chatProjection = createChatProjection();
 const presentCaption = createCaptionPresenter((label) => {
-  chatTimeline.setThinking(label);
+  chatTimeline.setThinking(label, { onStage: running });
   workStatus.setTask(activeTaskId, running ? label : undefined);
 });
 const assetUrl = (id: string) =>
@@ -4818,6 +4818,7 @@ async function startSession() {
     if (resumeExisting && !connected) clearTimeline("Replaying session history…");
     const currentIdentity = connected ?? (await startControl({ replayAll: resumeExisting }));
     callLifetime.signal.throwIfAborted();
+    const callStartedAt = new Date().toISOString();
     if (!capture) {
       interruptButton.disabled = false;
       await startGeminiMedia(currentIdentity);
@@ -4826,7 +4827,12 @@ async function startSession() {
       callLifetime.signal.throwIfAborted();
       analysisMode.setCallRunning(true);
     }
+    callLifetime.signal.throwIfAborted();
     const attemptId = openAiHangup?.desktopAttemptId;
+    chatTimeline.recordCallStart({
+      id: attemptId ?? crypto.randomUUID(),
+      startedAt: callStartedAt,
+    });
     finishCostReceipt = callCostReceipt(
       currentIdentity.sessionId,
       attemptId,
