@@ -92,14 +92,40 @@ test("a follower that takes a chest for the head after it left the picture gets 
   // Stands up fast. The follower stays with the head until its middle is outside the picture.
   for (const y of [0.72, 0.58, 0.41, 0.25, 0.11])
     place.see(up(y), [{ faceBox: up(y), sideOn: false }], ++i * 33);
-  for (const y of [0.05, -0.03]) place.see(up(y), [], ++i * 33);
+  expect(place.see(up(0.05), [], ++i * 33).box).not.toBeNull();
   for (let step = 0; step < 74; step++)
-    expect(place.see(up(0.17 + Math.min(0.26, step * 0.02)), [], ++i * 33).box).toBeNull();
+    expect(
+      place.see(up(step ? 0.17 + Math.min(0.26, step * 0.02) : -0.03), [], ++i * 33).box,
+    ).toBeNull();
 
   const back = { xMin: 0.2, xMax: 0.36, yMin: 0.6, yMax: 0.82 };
   const seen = place.see(up(0.43), [{ faceBox: back, sideOn: false }], ++i * 33);
   expect(middle(seen.box)).toBeCloseTo(0.28);
   expect(seen.around).toEqual(seen.box!);
+});
+
+test("someone who comes back closer and turns away is not judged by the size of that chest", () => {
+  const box = (x: number, y: number, size: number) => ({
+    xMin: x - size / 3,
+    xMax: x + size / 3,
+    yMin: y - size / 2,
+    yMax: y + size / 2,
+  });
+  const place = createHeadPlace(up(0.75), 0);
+  let i = 0;
+  for (const y of [0.72, 0.58, 0.41, 0.25, 0.11])
+    place.see(up(y), [{ faceBox: up(y), sideOn: false }], ++i * 33);
+  for (const y of [0.05, -0.03, 0.2, 0.25]) place.see(up(y), [], ++i * 33);
+  // Back in the picture, closer and walking. The follower only knows that a picture later.
+  for (const x of [0.3, 0.33]) {
+    const face = box(x, 0.45, 0.33);
+    place.see(x === 0.3 ? up(0.25) : face, [{ faceBox: face, sideOn: false }], ++i * 33);
+  }
+  for (let step = 1; step < 20; step++) {
+    const seen = place.see(box(0.33 + step * 0.02, 0.45, 0.33), [], ++i * 33);
+    expect(seen.box).not.toBeNull();
+    expect(height(seen.box)).toBeCloseTo(0.33, 1);
+  }
 });
 
 test("keeps the head of someone whose face the edge of the picture cut off first", () => {

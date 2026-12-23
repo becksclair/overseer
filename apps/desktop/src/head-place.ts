@@ -100,7 +100,7 @@ export function createHeadPlace(start: FaceBox, startMs: number) {
       faces: readonly { faceBox: FaceBox; sideOn: boolean }[],
       ms: number,
     ) {
-      const next = followed ? placeOf(followed) : undefined;
+      let next = followed ? placeOf(followed) : undefined;
       const [face, ...others] = faces
         .filter(({ sideOn }) => !sideOn)
         .map(({ faceBox }) => placeOf(faceBox))
@@ -113,7 +113,8 @@ export function createHeadPlace(start: FaceBox, startMs: number) {
       const from = others.length ? undefined : face;
       rest = plus(NONE, rest, Math.exp(-(ms - atMs) / FADE_MS[source]));
       if (from && left) {
-        // They can come back anywhere, so nothing from before counts.
+        // They can come back anywhere, so nothing from before counts, nor what is still followed.
+        next = undefined;
         shown = from;
         rest = NONE;
         recent = [];
