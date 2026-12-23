@@ -460,6 +460,21 @@ async function look(
   return f;
 }
 
+/** When the comparisons were due over this many pictures, 60 ms apart. */
+async function comparisons(run: Run, places: number[], soon = false) {
+  const at: number[] = [];
+  for (const [i, x] of places.entries()) {
+    const f = run.frame(solo(x), 0, 1, box(x));
+    if (!run.tracker.needsVerification(f, soon)) await run.tracker.track(f);
+    else {
+      at.push(i * 60);
+      run.tracker.beginVerification(f);
+      await run.tracker.verified(f, 0);
+    }
+  }
+  return at;
+}
+
 const lost = ({ posts }: Run) => posts.some(({ kind }) => kind === "lost");
 
 describe("a followed head", () => {
@@ -624,6 +639,31 @@ describe("a followed head", () => {
     expect([...states]).toEqual(["tracking", "unsure", "ambiguous"]);
     expect(pictures * 60).toBeWithin(1_500, 3_500);
     run.tracker.stop();
+  });
+
+  test("is compared about every two seconds while nothing unusual happens", async () => {
+    const run = await followed(0.5);
+    const at = await comparisons(run, Array(134).fill(0.5));
+    expect(at.length).toBeWithin(3, 6);
+    run.tracker.stop();
+  });
+
+  test("is compared at the normal pace while someone waits for a fresh match", async () => {
+    const run = await followed(0.5);
+    const at = await comparisons(run, Array(134).fill(0.5), true);
+    expect(at.length).toBeGreaterThan(14);
+    run.tracker.stop();
+  });
+
+  test("is compared soon after a jump and after a picture without it", async () => {
+    for (const broken of ["jump", "gone"]) {
+      const run = await followed(0.4);
+      await comparisons(run, Array(12).fill(0.4));
+      if (broken === "gone") run.frame([], 0, 1, null);
+      const at = await comparisons(run, Array(10).fill(broken === "jump" ? 0.52 : 0.4));
+      expect(at[0], broken).toBeLessThanOrEqual(60);
+      run.tracker.stop();
+    }
   });
 
   test("moving does not make the comparisons of a doubted face come faster", async () => {

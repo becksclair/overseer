@@ -28,6 +28,7 @@ const QUICK_SPEED = 0.1;
 /** Between two pictures, the speed is mostly noise. */
 const QUICK_OVER_SECONDS = 0.1;
 const QUICK_MS = 1_000;
+const COMPARE_SOON_MS = 1_000;
 
 export interface CameraElements {
   button: HTMLButtonElement;
@@ -116,6 +117,8 @@ export function bindCamera(elements: CameraElements): BoundCameraController {
         identity.lookQuickly(QUICK_MS);
       lastPlace = place;
     }
+    // Following starts with a match from after the camera was free, and that check expires.
+    if (following() === "ready") identity.compareSoon(COMPARE_SOON_MS);
     void window.overseer.camera.followSighting({
       cameraId: activeRun.cameraId,
       sighting:
