@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { createOwnerTracker } from "@overseer/camera-vision";
 import { createHeadPlace } from "./head-place.ts";
 
 const at = (x: number, size = 0.3) => ({
@@ -16,6 +17,7 @@ const closer = (x: number, y: number, size: number) => ({
   yMax: y + size / 2,
 });
 const middle = (box: { xMin: number; xMax: number } | null) => (box!.xMin + box!.xMax) / 2;
+const level = (box: { yMin: number; yMax: number } | undefined) => (box!.yMin + box!.yMax) / 2;
 const height = (box: { yMin: number; yMax: number } | null) => box!.yMax - box!.yMin;
 
 test("a hand that pulls the head along does not move the mark off a visible face", () => {
@@ -180,6 +182,116 @@ test("goes along when a covered head leaves, was on the move, or is only turned 
   for (let i = 1; i < 60; i++)
     ({ box } = place.see(at(0.36), [found(0.36, 0.3, true)], 300 + i * 33));
   expect(middle(box)).toBeCloseTo(0.36, 1);
+});
+
+test("a face that is turned away brings a mark on the neck back up, without a jump", () => {
+  const place = createHeadPlace(up(0.38), 0);
+  const plain = createHeadPlace(up(0.38), 0);
+  // Sits down and looks aside. The follower goes on down to the neck and stays there.
+  let i = 0;
+  for (const y of [0.38, 0.4, 0.43, 0.46, 0.48, 0.48])
+    for (const each of [place, plain]) each.see(up(y), [], (i += 1) * 16);
+  let last = level(place.see(up(0.48), [], ++i * 16).mark);
+  plain.see(up(0.48), [], i * 16);
+  expect(last).toBeGreaterThan(0.46);
+  for (let step = 0; step < 60; step++) {
+    const { mark, ...seen } = place.see(up(0.48), [{ faceBox: up(0.38), sideOn: true }], ++i * 16);
+    const { mark: _, ...without } = plain.see(up(0.48), [], i * 16);
+    expect(seen).toEqual(without);
+    expect(Math.abs(level(mark) - last)).toBeLessThan(0.02);
+    last = level(mark);
+  }
+  expect(last).toBeCloseTo(0.38, 2);
+});
+
+test("the mark does not go past the face when the followed head gets there by itself", () => {
+  const place = createHeadPlace(up(0.38), 0);
+  const turned = [{ faceBox: up(0.38), sideOn: true }];
+  let i = 0;
+  for (const y of [0.4, 0.43, 0.46, 0.48]) place.see(up(y), turned, ++i * 33);
+  while (i < 40) place.see(up(0.48), turned, ++i * 33);
+  while (i < 60) expect(level(place.see(up(0.38), turned, ++i * 33).mark)).toBeGreaterThan(0.37);
+});
+
+test("a turned face that just turns up, or one of two, does not move the mark", () => {
+  const above = { faceBox: { ...at(0.5), yMin: 0.21, yMax: 0.51 }, sideOn: true };
+  for (const faces of [[above], [found(0.5, 0.3, true), above], [found(0.8, 0.3, true)]]) {
+    const place = createHeadPlace(at(0.5), 0);
+    let i = 0;
+    while (i < 12) place.see(at(0.5), [found(0.5)], ++i * 33);
+    while (i < 24) place.see(at(0.5), [], ++i * 33);
+    while (i < 54) {
+      const { mark } = place.see(at(0.5), faces, ++i * 33);
+      expect(middle(mark!)).toBeCloseTo(0.5);
+      expect(level(mark)).toBeCloseTo(0.5);
+    }
+  }
+});
+
+test("a turned face that looks whole in one picture does not move the mark, one that stays whole does", () => {
+  for (const whole of [1, 12]) {
+    const place = createHeadPlace(at(0.5), 0);
+    const guest = (sideOn: boolean) => [
+      { faceBox: { ...at(0.5), yMin: 0.29, yMax: 0.59 }, sideOn },
+    ];
+    let i = 0;
+    while (i < 24) place.see(at(0.5), i < 12 ? [found(0.5)] : [], ++i * 33);
+    while (i < 40) place.see(at(0.5), guest(true), ++i * 33);
+    for (const end = i + whole; i < end;) place.see(at(0.5), guest(false), ++i * 33);
+    let far = 0;
+    for (const end = i + 40; i < end;) {
+      const { box, mark } = place.see(at(0.5), guest(true), ++i * 33);
+      far = level(mark) - level(box!);
+    }
+    if (whole === 1) expect(far).toBeCloseTo(0);
+    else expect(far).toBeLessThan(-0.04);
+  }
+});
+
+test("a guest with a turned face cannot walk off with the mark of a turned back", () => {
+  let ms = 0;
+  const width = 0.2;
+  const shown: { x: number; steers: boolean }[] = [];
+  const tracker = createOwnerTracker({
+    now: () => ms,
+    send: async () => true,
+    show: ({ state, box }) =>
+      shown.push({ x: box ? middle(box) : NaN, steers: state === "tracking" }),
+  });
+  let place: ReturnType<typeof createHeadPlace> | undefined;
+  const see = (sequence: number, faces: ReturnType<typeof found>[]) => {
+    ms = sequence * 66;
+    const seen = place?.see(at(0.5), faces, ms);
+    const frame = {
+      generation: 1,
+      sequence,
+      capturedAtMs: ms,
+      atMs: ms,
+      boxes: faces.map(({ faceBox }) => faceBox),
+      ...(seen ? { head: seen.box, covered: seen.covered, mark: seen.mark } : {}),
+    };
+    const located = tracker.locate(frame);
+    if (sequence === 1) tracker.verified(frame, 0);
+    const next = tracker.headToFollow(frame);
+    if (next !== undefined) place = next ? createHeadPlace(next, ms) : undefined;
+    if (located) tracker.track(frame);
+  };
+  let sequence = 0;
+  while (sequence < 15) see(++sequence, [found(0.5)]);
+  while (sequence < 18) see(++sequence, [found(0.5, 0.3, true)]);
+  expect(shown.at(-1)).toEqual({ x: expect.closeTo(0.5), steers: true });
+
+  shown.length = 0;
+  let away = 0.4;
+  for (let step = 0; step < 150; step++) {
+    see(++sequence, [found(0.5 + width * away, 0.3, true)]);
+    if (away > 0.6) expect(shown.at(-1)?.steers).toBe(false);
+    away = Math.min(1.2, away + 0.08);
+  }
+  expect(shown[0]?.steers).toBe(true);
+  for (const { x, steers } of shown)
+    if (steers) expect(Math.abs(x - 0.5)).toBeLessThanOrEqual(0.25 * width);
+  tracker.stop();
 });
 
 test("the change from one source to the other never jumps", () => {
