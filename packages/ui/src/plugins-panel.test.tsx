@@ -540,7 +540,7 @@ test("PluginServerSecretReferences renders desktop Allow/Revoke buttons and mobi
   expect(mobileHtml).not.toContain("<button");
 });
 
-test("shows what updated, what waits and why, and offers approval only when it is needed", () => {
+test("shows what updated, what waits and why", () => {
   const at = "2026-12-23T18:00:00.000Z";
   const plugin: InstalledPluginSummary = {
     name: "mail",
@@ -555,32 +555,19 @@ test("shows what updated, what waits and why, and offers approval only when it i
     lastAutoUpdate: { fromVersion: "1.0.0", version: "1.1.0", at },
   };
   const render = (pendingUpdate?: InstalledPluginSummary["pendingUpdate"]) =>
-    renderToStaticMarkup(
-      <PluginUpdateStatus
-        plugin={{ ...plugin, pendingUpdate }}
-        anyBusy={false}
-        updating={false}
-        onUpdate={() => {}}
-      />,
-    );
+    renderToStaticMarkup(<PluginUpdateStatus plugin={{ ...plugin, pendingUpdate }} />);
 
   expect(render()).toContain("Updated automatically from v1.0.0 to v1.1.0");
 
-  const held = render({ version: "2.0.0", state: "needs_approval", reason: "New server.", at });
-  expect(held).toContain("v2.0.0 needs your approval");
-  expect(held).toContain("New server.");
-  expect(held).toContain("Approve and update Mail");
-  // Holding a later version does not hide the last one that installed.
-  expect(held).toContain("Updated automatically from v1.0.0 to v1.1.0");
-
   const waiting = render({ version: "1.2.0", state: "waiting", reason: "In a call.", at });
+  expect(waiting).toContain("v1.2.0 will install soon");
   expect(waiting).toContain("In a call.");
-  expect(waiting).not.toContain("<button");
+  // A pending version does not hide the last one that installed.
+  expect(waiting).toContain("Updated automatically from v1.0.0 to v1.1.0");
 
   const failed = render({ version: "1.2.0", state: "failed", reason: "HTTP 503.", at });
   expect(failed).toContain("Could not update to v1.2.0");
   expect(failed).toContain("v1.1.0 is still installed");
-  expect(failed).not.toContain("<button");
 
   const marketplace = {
     id: "mp",

@@ -335,6 +335,7 @@ export class PortableMcpPool {
   readonly #evictEpoch = new Map<string, number>();
   readonly #pluginEvictEpoch = new Map<string, number>();
   readonly #activeWork = new Map<string, number>();
+  readonly #replacements = new Map<string, Promise<void>>();
   #closed = false;
 
   constructor(options: PortableMcpPoolOptions) {
@@ -353,9 +354,33 @@ export class PortableMcpPool {
     this.#eventCache = options.eventCache;
   }
 
-  /** Whether a tool call (including one awaiting approval) or a new subscription is in progress. */
+  /** Whether a tool call (including one awaiting approval) or event request is in progress. */
   hasActiveWork(plugin: string): boolean {
     return this.#activeWork.has(plugin);
+  }
+
+  /**
+   * Reserve an idle plugin while its package is swapped. New work waits for the returned release,
+   * then runs against the new version. Returns undefined while the plugin is busy.
+   */
+  beginReplacement(plugin: string): (() => void) | undefined {
+    if (this.hasActiveWork(plugin) || this.#replacements.has(plugin)) return undefined;
+    const { promise, resolve } = Promise.withResolvers<void>();
+    this.#replacements.set(plugin, promise);
+    return () => {
+      this.#replacements.delete(plugin);
+      resolve();
+    };
+  }
+
+  /** Run new work once no replacement is under way, and hold off the next one until it ends. */
+  async #admitWork<T>(
+    plugin: string,
+    signal: AbortSignal | undefined,
+    work: () => Promise<T>,
+  ): Promise<T> {
+    for (let swap; (swap = this.#replacements.get(plugin));) await awaitWithAbort(swap, signal);
+    return this.#trackWork(plugin, work);
   }
 
   async #trackWork<T>(plugin: string, work: () => Promise<T>): Promise<T> {
@@ -390,11 +415,13 @@ export class PortableMcpPool {
       const cached = this.getCachedTools(id);
       if (cached) return cached;
     }
-    const conn = await this.#ensureConnected(id, {
-      forceRefreshCatalog: options.refresh === true,
-      signal: options.signal,
+    return this.#admitWork(id.plugin, options.signal, async () => {
+      const conn = await this.#ensureConnected(id, {
+        forceRefreshCatalog: options.refresh === true,
+        signal: options.signal,
+      });
+      return conn.tools;
     });
-    return conn.tools;
   }
 
   /** Read cached event descriptors for an enabled server without opening a connection. */
@@ -444,6 +471,13 @@ export class PortableMcpPool {
   async listEvents(
     id: PortableMcpServerId,
     options: { refresh?: boolean; signal?: AbortSignal; timeoutMs?: number } = {},
+  ): Promise<PortableMcpListEventsResult> {
+    return this.#admitWork(id.plugin, options.signal, () => this.#listEvents(id, options));
+  }
+
+  async #listEvents(
+    id: PortableMcpServerId,
+    options: { refresh?: boolean; signal?: AbortSignal; timeoutMs?: number },
   ): Promise<PortableMcpListEventsResult> {
     if (this.#closed) throw new PortableMcpError("The MCP pool is closed.");
     if (options.signal?.aborted) {
@@ -525,7 +559,9 @@ export class PortableMcpPool {
     params: PortableMcpSubscribeEventParams,
     options: { signal?: AbortSignal; timeoutMs?: number } = {},
   ): Promise<PortableMcpSubscribeEventResult> {
-    return this.#trackWork(id.plugin, () => this.#subscribeEvent(id, params, options));
+    return this.#admitWork(id.plugin, options.signal, () =>
+      this.#subscribeEvent(id, params, options),
+    );
   }
 
   async #subscribeEvent(
@@ -709,15 +745,20 @@ export class PortableMcpPool {
    * subscriptions can be revoked idempotently after catalog changes. Requires an active,
    * non-invalidated transport grant: callers disabling or uninstalling a plugin (for example
    * `PluginManager`) must revoke subscriptions before invalidating the grant or disabling the
-   * plugin.
+   * plugin. For the same reason it does not wait for a replacement, which unsubscribes first.
    */
   async unsubscribeEvent(
     id: PortableMcpServerId,
     params: PortableMcpUnsubscribeEventParams,
-    options: {
-      signal?: AbortSignal;
-      timeoutMs?: number;
-    } = {},
+    options: { signal?: AbortSignal; timeoutMs?: number } = {},
+  ): Promise<void> {
+    return this.#trackWork(id.plugin, () => this.#unsubscribeEvent(id, params, options));
+  }
+
+  async #unsubscribeEvent(
+    id: PortableMcpServerId,
+    params: PortableMcpUnsubscribeEventParams,
+    options: { signal?: AbortSignal; timeoutMs?: number },
   ): Promise<void> {
     if (typeof params?.name !== "string" || params.name.trim().length === 0) {
       throw new PortableMcpError("MCP event name must be a non-empty string.");
@@ -823,7 +864,9 @@ export class PortableMcpPool {
       includeFile?: boolean;
     } = {},
   ): Promise<PortableMcpCallOutcome> {
-    return this.#trackWork(id.plugin, () => this.#callTool(id, toolName, input, options));
+    return this.#admitWork(id.plugin, options.signal, () =>
+      this.#callTool(id, toolName, input, options),
+    );
   }
 
   async #callTool(

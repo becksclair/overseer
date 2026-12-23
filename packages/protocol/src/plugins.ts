@@ -58,12 +58,12 @@ export const pluginAppliedUpdateSchema = z.strictObject({
 export type PluginAppliedUpdate = z.infer<typeof pluginAppliedUpdateSchema>;
 
 /**
- * A newer version that is not installed yet. `needs_approval` waits for the owner,
- * `waiting` installs once calls and plugin work finish, `failed` is retried.
+ * A newer version that is not installed yet. `waiting` installs once calls and plugin work
+ * finish, `failed` is retried.
  */
 export const pluginPendingUpdateSchema = z.strictObject({
   version: z.string().max(64),
-  state: z.enum(["needs_approval", "waiting", "failed"]),
+  state: z.enum(["waiting", "failed"]),
   reason: z.string().min(1).max(400),
   at: z.string(),
 });

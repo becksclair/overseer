@@ -88,54 +88,31 @@ function formatEventTime(value: string | number | null | undefined): string | un
 }
 
 /** What automatic updates did for one plugin, and why a newer version is not installed yet. */
-export function PluginUpdateStatus({
-  plugin,
-  anyBusy,
-  updating,
-  onUpdate,
-}: {
-  plugin: InstalledPluginSummary;
-  anyBusy: boolean;
-  updating: boolean;
-  onUpdate: () => void;
-}) {
+export function PluginUpdateStatus({ plugin }: { plugin: InstalledPluginSummary }) {
   const { lastAutoUpdate: last, pendingUpdate: pending } = plugin;
+  const lastAt = formatEventTime(last?.at);
   return (
     <>
       {pending ? (
         <div className="plugin-update" data-update-state={pending.state}>
-          <div className="plugin-update__copy">
-            <strong>
-              {pending.state === "needs_approval"
-                ? `v${pending.version} needs your approval`
-                : pending.state === "waiting"
-                  ? `v${pending.version} will install soon`
-                  : `Could not update to v${pending.version}`}
-            </strong>
-            <p>{pending.reason}</p>
-            {pending.state === "failed" ? (
-              <p>
-                {plugin.version ? `v${plugin.version} is still installed. ` : ""}Overseer will try
-                again.
-              </p>
-            ) : null}
-          </div>
-          {pending.state === "needs_approval" ? (
-            <Button
-              size="sm"
-              aria-label={`Approve and update ${plugin.displayName}`}
-              disabled={anyBusy}
-              onClick={onUpdate}
-            >
-              {updating ? "Updating…" : "Approve and update"}
-            </Button>
+          <strong>
+            {pending.state === "waiting"
+              ? `v${pending.version} will install soon`
+              : `Could not update to v${pending.version}`}
+          </strong>
+          <p>{pending.reason}</p>
+          {pending.state === "failed" ? (
+            <p>
+              {plugin.version ? `v${plugin.version} is still installed. ` : ""}Overseer will try
+              again.
+            </p>
           ) : null}
         </div>
       ) : null}
       {last ? (
         <div className="plugin-card__meta">
           Updated automatically from v{last.fromVersion} to v{last.version}
-          {formatEventTime(last.at) ? `, ${formatEventTime(last.at)}` : ""}
+          {lastAt ? `, ${lastAt}` : ""}
         </div>
       ) : null}
     </>
@@ -849,17 +826,6 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
     );
   };
 
-  const handleUpdate = (plugin: InstalledPluginSummary) => {
-    const { source } = plugin;
-    if (source?.kind !== "marketplace") return;
-    void runMutation(
-      `update:${plugin.name}`,
-      () =>
-        api.install({ marketplaceId: source.marketplaceId, plugin: plugin.name, replace: true }),
-      { successText: `Updated ${plugin.displayName}.` },
-    );
-  };
-
   const handleDirectInstall = (event: FormEvent) => {
     event.preventDefault();
     const trimmed = installSource.trim();
@@ -1109,12 +1075,7 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
                 )}
               </div>
 
-              <PluginUpdateStatus
-                plugin={plugin}
-                anyBusy={anyBusy}
-                updating={isBusy(`update:${plugin.name}`)}
-                onUpdate={() => handleUpdate(plugin)}
-              />
+              <PluginUpdateStatus plugin={plugin} />
 
               {plugin.skills.length > 0 ? (
                 <div className="plugin-card__meta">
@@ -1265,7 +1226,7 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
             <div>
               <h3 id="plugins-marketplaces-heading">Marketplaces</h3>
               <p className="plugins-section__sub">
-                Checked every hour. Installed plugins update themselves.
+                Checked every hour. Heliasar plugins update themselves.
               </p>
             </div>
             <Button

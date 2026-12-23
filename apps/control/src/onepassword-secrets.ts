@@ -300,6 +300,11 @@ export function containsOnePasswordReference(value: string): boolean {
   return OP_PREFIX_BOUNDARY.test(value);
 }
 
+/** The value with every reference replaced by a marker, for comparing everything around them. */
+export function maskOnePasswordReferences(value: string): string {
+  return value.replace(OP_REFERENCE_GLOBAL, "op://");
+}
+
 export type MatchedOnePasswordReference = {
   raw: string;
   start: number;

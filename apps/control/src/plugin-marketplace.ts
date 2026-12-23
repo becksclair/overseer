@@ -615,6 +615,22 @@ async function copyDirectoryToStaging(sourceRoot: string, staging: string): Prom
   return files.toSorted();
 }
 
+const BACKUP_PREFIX = ".overseer-backup-";
+
+/** Put back any package whose replacement was cut off after the old version was moved aside. */
+export async function recoverInterruptedReplacements(pluginsRoot: string): Promise<void> {
+  const entries = await readdir(pluginsRoot).catch(() => []);
+  for (const entry of entries.filter((name) => name.startsWith(BACKUP_PREFIX))) {
+    const backup = join(pluginsRoot, entry);
+    for (const plugin of await readdir(backup)) {
+      const destination = join(pluginsRoot, plugin);
+      if (!(await lstat(destination).catch(() => undefined)))
+        await rename(join(backup, plugin), destination);
+    }
+    await rm(backup, { recursive: true, force: true });
+  }
+}
+
 export type FullPluginInstallOptions = {
   pluginsRoot?: string;
   stateDirectory: string;
@@ -771,6 +787,16 @@ export async function installFullPluginPackage(
       if (!stagedPkg) {
         throw new PluginMarketplaceError(`Staged plugin "${pluginName}" failed validation.`);
       }
+      // Find a missing executable or bad address while the installed version is still running.
+      if (enable) {
+        for (const { name } of stagedPkg.components.mcpServers)
+          await resolvePortableMcpTarget(
+            { plugin: pluginName, server: name },
+            options.stateDirectory,
+            [stagingVerifyRoot],
+            destination,
+          );
+      }
       if (exists) {
         const unchanged = new Set<string>();
         if (enable) {
@@ -784,7 +810,7 @@ export async function installFullPluginPackage(
           }
         }
         await options.onBeforeReplace?.(pluginName, unchanged, stagedPkg, sourceMetadata);
-        backupDir = await mkdtemp(join(realRoot, ".overseer-backup-"));
+        backupDir = await mkdtemp(join(realRoot, BACKUP_PREFIX));
         await rename(destination, join(backupDir, pluginName));
         backedUpDestination = destination;
       }

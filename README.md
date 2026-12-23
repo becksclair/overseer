@@ -954,23 +954,23 @@ Plugin content stays inert, and marketplace and vendor app configuration are ign
 ### Automatic plugin updates
 
 The daemon refreshes every marketplace hourly, starting a minute after launch, and installs newer
-versions of the plugins you installed from it. It works without a desktop window. An unreachable
-marketplace is retried after 5 minutes, then at growing intervals up to an hour. Settings, Plugins
-shows when each marketplace was last checked, what was updated and why anything is waiting.
+versions of the plugins you installed from the built-in Heliasar marketplace. It works without a
+desktop window. An unreachable marketplace is retried after 5 minutes, then at growing intervals up
+to an hour. Settings, Plugins shows when each marketplace was last checked, what was updated and why
+anything is waiting. Plugins from other marketplaces show **Update** there and never install by
+themselves.
 
-An update installs by itself only when the new version uses exactly the same servers, addresses,
-headers and sign-in as the installed one. These wait for **Approve and update**:
-
-- a version that adds, removes or changes a server, or asks for another 1Password secret
-- any plugin that runs a command on this computer
-- a plugin whose server connection is no longer approved
+An update may add or change servers, addresses and commands without asking. It keeps the plugin's
+permission level, whether it is enabled and its approved 1Password secrets. A secret that only the
+new version uses must be allowed in the desktop app before that server can connect.
 
 Updates wait while a call, a task or one of the plugin's own tool calls is running. A failed update
-leaves the old version in place and never affects other plugins. An update keeps the plugin's
-permission level, whether it is enabled and its approved 1Password secrets. A secret approved for a
-server that moves to a different address or command must be approved again, as must every secret
-after a reinstall from a different source. A plugin is skipped if its marketplace entry has no
-version or the plugin came from somewhere else.
+leaves the old version in place and never affects other plugins. A plugin is skipped if its
+marketplace entry has no version or it was installed from somewhere else.
+
+Uninstalling a plugin, or replacing it from a different source, removes its approved secrets.
+Updating a plugin from another marketplace removes them only for servers whose address or command
+changed.
 
 ### Import a local portable plugin
 

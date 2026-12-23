@@ -42,6 +42,7 @@ import { NodeReplWorkerPool } from "./node-repl-worker.ts";
 import { WorkGraphProjector, type WorkGraphCodingThreadStatus } from "./work-graph.ts";
 import { PluginAutoUpdater } from "./plugin-auto-update.ts";
 import { PluginManager } from "./plugin-manager.ts";
+import { recoverInterruptedReplacements } from "./plugin-marketplace.ts";
 import { ConnectorEventDispatcher } from "./connector-event-dispatcher.ts";
 import { ConnectorEventManager } from "./connector-event-manager.ts";
 import { OnePasswordSecretPlane } from "./onepassword-secrets.ts";
@@ -805,6 +806,10 @@ async function startDaemon(
   );
   const pluginStateDir = join(dirname(ledgerPath), "plugin-state");
   const pluginGrants = new PortableMcpGrants(ledger.database);
+  await recoverInterruptedReplacements(join(homedir(), ".overseer", "plugins")).catch(
+    (error: unknown) =>
+      console.error("Could not restore an interrupted plugin update:", errorMessage(error)),
+  );
   const pluginMcpPool = new PortableMcpPool({
     grants: pluginGrants,
     stateStore: ledger.plugins,

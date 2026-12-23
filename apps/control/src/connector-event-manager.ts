@@ -982,6 +982,16 @@ export class ConnectorEventManager {
     );
   }
 
+  /**
+   * Stop retrying unsubscribes for servers a replacement points somewhere else. A retry would hand
+   * the old subscription's callback and arguments to the new server. The old lease expires alone.
+   */
+  abandonRevocations(plugin: string, sameServers: ReadonlySet<string>): void {
+    if (this.#closed) return;
+    for (const sub of this.#store.listSubscriptions({ plugin, states: ["revoking"] }))
+      if (!sameServers.has(sub.server)) this.#finalizeRevokedRow(sub);
+  }
+
   clearCachedEventsForPlugin(plugin: string): void {
     this.#store.clearCachedEvents(plugin);
   }

@@ -223,11 +223,6 @@
 }
 
 .plugin-update {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 0.6rem;
   padding: 0.55rem 0.7rem;
   border-radius: 0.65rem;
   border: 1px solid var(--t3-border);
@@ -239,12 +234,7 @@
   border-color: var(--t3-danger-border);
 }
 
-.plugin-update__copy {
-  flex: 1 1 12rem;
-  min-width: 0;
-}
-
-.plugin-update__copy p {
+.plugin-update p {
   margin: 0.15rem 0 0;
   color: var(--t3-foreground-secondary);
   overflow-wrap: anywhere;

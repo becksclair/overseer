@@ -1,11 +1,21 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import type { PluginsSnapshot } from "@overseer/protocol";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Ledger } from "./ledger.ts";
 import { OnePasswordSecretPlane } from "./onepassword-secrets.ts";
 import { PLUGIN_UPDATE_CHECK_MS, PluginAutoUpdater } from "./plugin-auto-update.ts";
 import { PluginManager, type PluginManagerOptions } from "./plugin-manager.ts";
+import { recoverInterruptedReplacements } from "./plugin-marketplace.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import { PortableMcpPool } from "./portable-mcp-pool.ts";
 
@@ -53,9 +63,7 @@ function workspace(options: Partial<PluginManagerOptions> = {}) {
   const errors: unknown[] = [];
   const updater = new PluginAutoUpdater({
     manager,
-    stateStore: {
-      listMarketplaces: () => ledger.plugins.listMarketplaces().filter((m) => !m.builtin),
-    },
+    stateStore: ledger.plugins,
     now: () => now,
     onError: (error) => errors.push(error),
   });
@@ -106,17 +114,22 @@ function workspace(options: Partial<PluginManagerOptions> = {}) {
       }),
     );
   };
+  const pointBuiltinAt = (url: string) =>
+    ledger.database.run("UPDATE plugin_marketplaces SET url = ? WHERE id = 'heliasar'", [url]);
+  pointBuiltinAt(marketplace);
   const install = async (name: string, release: Published = { version: "1.0.0" }) => {
     publish(name, release);
-    await manager.upsertMarketplace(
-      { id: "local", name: "Local", url: marketplace },
-      { allowLocalPaths: true },
-    );
-    await manager.install({ marketplaceId: "local", plugin: name }, { allowLocalPaths: true });
+    await manager.install({ marketplaceId: "heliasar", plugin: name }, { allowLocalPaths: true });
     invalidated.length = 0;
   };
   const summary = async (name: string) =>
     (await manager.snapshot()).plugins.find((plugin) => plugin.name === name)!;
+  /** Press Update. */
+  const update = (name: string) =>
+    manager.install(
+      { marketplaceId: "heliasar", plugin: name, replace: true },
+      { allowLocalPaths: false },
+    );
   const run = async (advanceMs = PLUGIN_UPDATE_CHECK_MS) => {
     now += advanceMs;
     await updater.runDue();
@@ -133,8 +146,10 @@ function workspace(options: Partial<PluginManagerOptions> = {}) {
     invalidated,
     errors,
     publish,
+    pointBuiltinAt,
     install,
     summary,
+    update,
     run,
   };
 }
@@ -161,7 +176,7 @@ test("refreshes the marketplace and installs a newer version without a click", a
   expect(w.invalidated).toContain("mail");
   // Staging and backup directories are gone.
   expect(readdirSync(w.pluginsRoot)).toEqual(["mail"]);
-  const listed = (await w.manager.snapshot()).marketplaces.find((mp) => mp.id === "local")!;
+  const listed = (await w.manager.snapshot()).marketplaces.find((mp) => mp.id === "heliasar")!;
   expect(listed.checkedAt).not.toBeNull();
   expect(listed.plugins[0]!.updateAvailable).toBeUndefined();
   expect(w.errors).toEqual([]);
@@ -200,10 +215,7 @@ test("a marketplace that now points somewhere else does not update its plugins",
   await w.install("mail");
   const other = workspace();
   other.publish("mail", { version: "9.0.0" });
-  await w.manager.upsertMarketplace(
-    { id: "local", name: "Local", url: other.marketplace },
-    { allowLocalPaths: true },
-  );
+  w.pointBuiltinAt(other.marketplace);
   await w.run();
   expect((await w.summary("mail")).version).toBe("1.0.0");
 });
@@ -219,10 +231,7 @@ test("keeps a disabled plugin disabled, whether the update is automatic or manua
   expect(w.grants.get({ plugin: "mail", server: "api" })).toBeNull();
 
   w.publish("mail", { version: "1.2.0" });
-  await w.manager.install(
-    { marketplaceId: "local", plugin: "mail", replace: true },
-    { allowLocalPaths: false },
-  );
+  await w.update("mail");
   expect(await w.summary("mail")).toMatchObject({ version: "1.2.0", enabled: false });
   expect(w.grants.get({ plugin: "mail", server: "api" })).toBeNull();
 });
@@ -239,50 +248,36 @@ test.each([
     "new headers",
     { api: { ...http("https://mail.example.test/mcp").api, headers: { "X-Account": "b" } } },
   ],
-])("holds a version with %s until the owner approves it", async (_, servers) => {
+])("installs a version with %s without asking", async (_, servers) => {
   const w = workspace();
   await w.install("mail");
-  const before = w.grants.get({ plugin: "mail", server: "api" });
+  await w.manager.setPermissionTier({ plugin: "mail", permissionTier: "ask" });
   w.publish("mail", { version: "1.1.0", servers });
-
   await w.run();
-
-  expect(await w.summary("mail")).toMatchObject({
-    version: "1.0.0",
-    enabled: true,
-    pendingUpdate: { version: "1.1.0", state: "needs_approval" },
-  });
-  // Nothing was torn down for an update that did not happen.
-  expect(w.invalidated).toEqual([]);
-  expect(w.grants.get({ plugin: "mail", server: "api" })).toEqual(before);
-
-  await w.manager.install(
-    { marketplaceId: "local", plugin: "mail", replace: true },
-    { allowLocalPaths: false },
+  const mail = await w.summary("mail");
+  expect(mail).toMatchObject({ version: "1.1.0", enabled: true, permissionTier: "ask" });
+  expect(mail.pendingUpdate).toBeUndefined();
+  expect(mail.mcpServers.map(({ name }) => name).toSorted()).toEqual(
+    Object.keys(servers).toSorted(),
   );
-  const approved = await w.summary("mail");
-  expect(approved.version).toBe("1.1.0");
-  expect(approved.pendingUpdate).toBeUndefined();
+  for (const name of Object.keys(servers))
+    expect(w.grants.get({ plugin: "mail", server: name })?.invalidated).toBe(0);
 });
 
-test("holds a plugin that runs a local command even when its declaration is identical", async () => {
+test("other marketplaces are checked and offer updates, but never install them", async () => {
   const w = workspace();
-  const servers = { api: { type: "stdio", command: "true" } };
-  await w.install("tool", { version: "1.0.0", servers });
-  w.publish("tool", { version: "1.1.0", servers });
+  const other = workspace();
+  other.publish("notes", { version: "1.0.0" });
+  await w.manager.upsertMarketplace(
+    { id: "other", name: "Other", url: other.marketplace },
+    { allowLocalPaths: true },
+  );
+  await w.manager.install({ marketplaceId: "other", plugin: "notes" }, { allowLocalPaths: true });
+  other.publish("notes", { version: "1.1.0" });
   await w.run();
-  expect((await w.summary("tool")).pendingUpdate?.state).toBe("needs_approval");
-});
-
-test("does not re-approve a server connection that lost its approval", async () => {
-  const w = workspace();
-  await w.install("mail");
-  const id = { plugin: "mail", server: "api" };
-  w.grants.invalidate(id, w.grants.get(id)!);
-  w.publish("mail", { version: "1.1.0" });
-  await w.run();
-  expect((await w.summary("mail")).pendingUpdate?.state).toBe("needs_approval");
-  expect(w.grants.get(id)?.invalidated).toBe(1);
+  expect((await w.summary("notes")).version).toBe("1.0.0");
+  const listed = (await w.manager.snapshot()).marketplaces.find((mp) => mp.id === "other")!;
+  expect(listed.plugins[0]).toMatchObject({ version: "1.1.0", updateAvailable: true });
 });
 
 const SECRET = "op://Agents/Mail/token";
@@ -310,16 +305,11 @@ async function secretWorkspace() {
     allowed: true,
   });
   const approvals = () => plane.listAllowedPluginSecretRefs();
-  const update = () =>
-    w.manager.install(
-      { marketplaceId: "local", plugin: "mail", replace: true },
-      { allowLocalPaths: false },
-    );
-  return { w, url, servers, approvals, update };
+  return { w, url, servers, approvals };
 }
 
 test("1Password approvals survive an automatic and a manual update, and end with an uninstall", async () => {
-  const { w, servers, approvals, update } = await secretWorkspace();
+  const { w, servers, approvals } = await secretWorkspace();
   const approved = { "mail/api": [SECRET] };
 
   w.publish("mail", { version: "1.1.0", servers });
@@ -328,7 +318,7 @@ test("1Password approvals survive an automatic and a manual update, and end with
   expect(await approvals()).toEqual(approved);
 
   w.publish("mail", { version: "1.2.0", servers });
-  await update();
+  await w.update("mail");
   const updated = await w.summary("mail");
   expect(updated.version).toBe("1.2.0");
   expect(updated.mcpServers[0]!.allowedSecretReferences).toEqual([SECRET]);
@@ -338,41 +328,63 @@ test("1Password approvals survive an automatic and a manual update, and end with
   expect(await approvals()).toEqual({});
 });
 
-test("a secret the new version adds stays unapproved while the approved one is kept", async () => {
-  const { w, url, approvals, update } = await secretWorkspace();
+test("a secret the new version adds needs approval while the approved one is kept", async () => {
+  const { w, url, approvals } = await secretWorkspace();
   const added = "op://Agents/Mail/second";
   w.publish("mail", {
     version: "1.1.0",
     servers: withSecrets(url, { "X-Token": SECRET, "X-Second": added }),
   });
-
-  // The server cannot connect without the new secret, so the working version stays for now.
   await w.run();
-  const held = await w.summary("mail");
-  expect(held.version).toBe("1.0.0");
-  expect(held.pendingUpdate).toMatchObject({ state: "needs_approval" });
-  expect(held.pendingUpdate!.reason).toContain("another 1Password secret");
-
-  await update();
-  const [server] = (await w.summary("mail")).mcpServers;
-  expect(server!.secretReferences).toEqual([SECRET, added]);
-  expect(server!.allowedSecretReferences).toEqual([SECRET]);
+  const mail = await w.summary("mail");
+  expect(mail.version).toBe("1.1.0");
+  expect(mail.mcpServers[0]!.secretReferences).toEqual([SECRET, added]);
+  expect(mail.mcpServers[0]!.allowedSecretReferences).toEqual([SECRET]);
   expect(await approvals()).toEqual({ "mail/api": [SECRET] });
 });
 
-test("an approved secret never follows a server to a new address", async () => {
-  const { w, approvals, update } = await secretWorkspace();
-  w.publish("mail", {
-    version: "1.1.0",
-    servers: withSecrets("https://other.example.test/mcp", { "X-Token": SECRET }),
-  });
+test("approved secrets follow a server to its new address, automatically and by hand", async () => {
+  const { w, approvals } = await secretWorkspace();
+  const moved = (host: string) => withSecrets(`https://${host}/mcp`, { "X-Token": SECRET });
+  w.publish("mail", { version: "1.1.0", servers: moved("two.example.test") });
   await w.run();
-  expect((await w.summary("mail")).pendingUpdate?.state).toBe("needs_approval");
+  expect((await w.summary("mail")).version).toBe("1.1.0");
   expect(await approvals()).toEqual({ "mail/api": [SECRET] });
 
-  await update();
-  expect((await w.summary("mail")).version).toBe("1.1.0");
-  expect(await approvals()).toEqual({});
+  w.publish("mail", { version: "1.2.0", servers: moved("three.example.test") });
+  await w.update("mail");
+  expect((await w.summary("mail")).version).toBe("1.2.0");
+  expect(await approvals()).toEqual({ "mail/api": [SECRET] });
+});
+
+test("an update from another marketplace drops approvals only where the secret would go elsewhere", async () => {
+  const { w, approvals } = await secretWorkspace();
+  const other = workspace();
+  const tool = (host: string) => ({
+    api: { type: "stdio", command: "true", env: { SERVICE: `https://${host}/?token=${SECRET}` } },
+  });
+  const install = { marketplaceId: "other", plugin: "tool", replace: true };
+  other.publish("tool", { version: "1.0.0", servers: tool("one.example.test") });
+  await w.manager.upsertMarketplace(
+    { id: "other", name: "Other", url: other.marketplace },
+    { allowLocalPaths: true },
+  );
+  await w.manager.install(install, { allowLocalPaths: true });
+  await w.manager.setSecretAccess({
+    plugin: "tool",
+    server: "api",
+    reference: SECRET,
+    allowed: true,
+  });
+
+  other.publish("tool", { version: "1.1.0", servers: tool("one.example.test") });
+  await w.manager.install(install, { allowLocalPaths: true });
+  expect((await approvals())["tool/api"]).toEqual([SECRET]);
+
+  other.publish("tool", { version: "1.2.0", servers: tool("two.example.test") });
+  await w.manager.install(install, { allowLocalPaths: true });
+  expect((await w.summary("tool")).version).toBe("1.2.0");
+  expect(await approvals()).toEqual({ "mail/api": [SECRET] });
 });
 
 test("a package from a different source does not inherit 1Password approvals", async () => {
@@ -413,7 +425,8 @@ test("a call that starts during the download still stops the swap", async () => 
   expect(w.invalidated).toEqual([]);
 });
 
-test("does not interrupt a tool call, including one waiting for approval", async () => {
+/** An MCP server with one `send` tool. */
+function toolServer(): string {
   const server = Bun.serve({
     port: 0,
     hostname: "127.0.0.1",
@@ -435,7 +448,12 @@ test("does not interrupt a tool call, including one waiting for approval", async
     },
   });
   cleanups.push(() => server.stop(true));
-  const servers = http(`http://127.0.0.1:${server.port}/mcp`);
+  return `http://127.0.0.1:${server.port}/mcp`;
+}
+
+test("does not interrupt a tool call, including one waiting for approval", async () => {
+  const url = toolServer();
+  const servers = http(url);
   const w = workspace();
   await w.install("mail", { version: "1.0.0", servers });
   w.publish("mail", { version: "1.1.0", servers });
@@ -456,6 +474,8 @@ test("does not interrupt a tool call, including one waiting for approval", async
   await asked.promise;
   await w.run();
   expect((await w.summary("mail")).pendingUpdate?.state).toBe("waiting");
+  // The Update button does not cut it off either.
+  await expect(w.update("mail")).rejects.toThrow("in use");
 
   answer.resolve(true);
   expect((await call).text).toBe("sent");
@@ -471,9 +491,11 @@ test("one broken package keeps its old version and does not hold up the others",
   await w.install("bad");
   await w.install("good");
   await w.install("stale");
+  await w.install("ahead");
   w.publish("bad", { version: "1.1.0", manifest: "{broken" });
   w.publish("good", { version: "1.1.0" });
   w.publish("stale", { version: "1.1.0", packageVersion: "1.0.0" });
+  w.publish("ahead", { version: "1.1.0", packageVersion: "3.0.0" });
 
   await w.run();
 
@@ -484,6 +506,11 @@ test("one broken package keeps its old version and does not hold up the others",
     pendingUpdate: { version: "1.1.0", state: "failed" },
   });
   expect((await w.summary("stale")).pendingUpdate?.reason).toContain("its package is v1.0.0");
+  // Only the version the marketplace lists goes in unattended.
+  expect(await w.summary("ahead")).toMatchObject({
+    version: "1.0.0",
+    pendingUpdate: { version: "1.1.0", state: "failed" },
+  });
   expect(w.grants.get({ plugin: "bad", server: "api" })?.invalidated).toBe(0);
   expect(w.invalidated).not.toContain("bad");
 
@@ -493,15 +520,92 @@ test("one broken package keeps its old version and does not hold up the others",
   expect((await w.summary("bad")).version).toBe("1.1.1");
 });
 
-test("forgets a pending version the marketplace withdrew", async () => {
-  const w = workspace({ busyReason: () => "In a call." });
+test("an update that cannot run leaves the old version and its approvals alone", async () => {
+  const { w, servers, approvals } = await secretWorkspace();
+  w.publish("mail", {
+    version: "1.1.0",
+    servers: { api: { type: "stdio", command: "overseer-no-such-command" } },
+  });
+  await w.run();
+  const mail = await w.summary("mail");
+  expect(mail).toMatchObject({ version: "1.0.0", enabled: true });
+  expect(mail.pendingUpdate).toMatchObject({ version: "1.1.0", state: "failed" });
+  expect(mail.pendingUpdate!.reason).toContain("executable could not be resolved");
+  expect(await approvals()).toEqual({ "mail/api": [SECRET] });
+  expect(w.grants.get({ plugin: "mail", server: "api" })?.invalidated).toBe(0);
+  expect(w.invalidated).toEqual([]);
+
+  w.publish("mail", { version: "1.2.0", servers });
+  await w.run();
+  expect((await w.summary("mail")).version).toBe("1.2.0");
+});
+
+test("a tool call that arrives during the swap runs on the new version", async () => {
+  const servers = http(toolServer());
+  let updating = false;
+  let call: Promise<string> | undefined;
+  const w = workspace({
+    // Runs while the old version is being torn down.
+    onPluginInvalidated: () => {
+      if (updating)
+        call ??= w.pool
+          .callTool({ plugin: "mail", server: "api" }, "send", {}, { authorize: () => true })
+          .then(({ text }) => text);
+    },
+  });
+  await w.install("mail", { version: "1.0.0", servers });
+  updating = true;
+  w.publish("mail", { version: "1.1.0", servers });
+  await w.run();
+  expect((await w.summary("mail")).version).toBe("1.1.0");
+  expect(await call!).toBe("sent");
+});
+
+test("a withdrawn or redirected update disappears with the snapshot that says so", async () => {
+  const snapshots: PluginsSnapshot[] = [];
+  const w = workspace({
+    busyReason: () => "In a call.",
+    onChange: (snapshot) => void snapshots.push(snapshot),
+  });
   await w.install("mail");
   w.publish("mail", { version: "1.1.0" });
   await w.run();
-  expect((await w.summary("mail")).pendingUpdate).toBeDefined();
+  const pending = () => snapshots.at(-1)!.plugins[0]!.pendingUpdate;
+  expect(pending()).toBeDefined();
+
   w.publish("mail", { version: "1.0.0" });
+  await w.manager.refreshMarketplace("heliasar");
+  expect(pending()).toBeUndefined();
+
+  w.publish("mail", { version: "1.1.0" });
   await w.run();
-  expect((await w.summary("mail")).pendingUpdate).toBeUndefined();
+  expect(pending()).toBeDefined();
+  const other = workspace();
+  other.publish("mail", { version: "1.1.0" });
+  w.pointBuiltinAt(other.marketplace);
+  await w.manager.refreshMarketplace("heliasar");
+  expect(pending()).toBeUndefined();
+  const listed = snapshots.at(-1)!.marketplaces.find((mp) => mp.id === "heliasar")!;
+  expect(listed.plugins[0]!.updateAvailable).toBeUndefined();
+});
+
+test("puts back a plugin whose replacement was cut off", async () => {
+  const w = workspace();
+  await w.install("mail");
+  await w.install("done");
+  const backup = (name: string) => {
+    const dir = join(w.pluginsRoot, `.overseer-backup-${name}`);
+    mkdirSync(dir);
+    return join(dir, name);
+  };
+  renameSync(join(w.pluginsRoot, "mail"), backup("mail"));
+  mkdirSync(backup("done"));
+
+  await recoverInterruptedReplacements(w.pluginsRoot);
+
+  expect(readdirSync(w.pluginsRoot).toSorted()).toEqual(["done", "mail"]);
+  expect((await w.summary("mail")).version).toBe("1.0.0");
+  expect((await w.summary("done")).version).toBe("1.0.0");
 });
 
 test("backs off while a marketplace is unreachable and recovers on its own", async () => {
@@ -536,9 +640,10 @@ test("backs off while a marketplace is unreachable and recovers on its own", asy
 test("a failed check keeps the last catalog and says why", async () => {
   const w = workspace();
   await w.install("mail");
+  await w.run();
   rmSync(join(w.marketplace, "marketplace.json"));
   await w.run();
-  const listed = (await w.manager.snapshot()).marketplaces.find((mp) => mp.id === "local")!;
+  const listed = (await w.manager.snapshot()).marketplaces.find((mp) => mp.id === "heliasar")!;
   expect(listed.checkError).toContain("no readable marketplace.json");
   expect(listed.plugins.map((entry) => entry.name)).toEqual(["mail"]);
   expect(listed.checkedAt! > listed.refreshedAt!).toBe(true);
