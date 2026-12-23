@@ -51,11 +51,21 @@ const windowStep = 20;
 
 type Moment = { at: number; step: string };
 
+/** Waits for a pause of `ms` in which neither of them speaks. Talk that never pauses goes on. */
+const pause = (call: LabCall, ms: number) =>
+  until("a pause", 30_000, async () => {
+    const { assistantSpeech, callerSpeech } = await call.evidence();
+    const spokeAt = Math.max(...[...assistantSpeech, ...callerSpeech].map(({ endAt }) => endAt));
+    return Date.now() - spokeAt > ms || undefined;
+  }).catch(() => undefined);
+
 async function converse(lab: Lab, call: LabCall, steps: Scenario["calls"][number]["steps"]) {
   const moments: Moment[] = [];
   const quiet: { from: number; to: number }[] = [];
   let muted = false;
   for (const step of steps) {
+    // Ending the call must not cut off what she is still saying.
+    if (step.do === "cue" && step.now) await pause(call, 1_500);
     moments.push({
       at: Date.now(),
       step:
@@ -93,6 +103,7 @@ async function converse(lab: Lab, call: LabCall, steps: Scenario["calls"][number
       await Bun.sleep(Math.max(0, asked + step.seconds * 1000 - Date.now()));
     }
   }
+  await pause(call, 2_500);
   if (muted) quiet.at(-1)!.to = Date.now();
   return { moments, quiet };
 }
