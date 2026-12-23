@@ -1137,6 +1137,13 @@ try {
       await page.screenshot({ path: `test-results/read-only-${theme}.png` });
     }
     await history.getByRole("button", { name: "Close" }).click();
+    const retired = page.locator('[role="option"][data-session-id="qa-retired"]');
+    await retired.click();
+    await history.getByText("Saved before the provider was retired.").waitFor({ timeout: 5000 });
+    await history.getByText("voice provider Overseer no longer supports").waitFor();
+    assert.equal(await retired.getAttribute("aria-selected"), "false");
+    await page.screenshot({ path: "test-results/retired-provider.png" });
+    await history.getByRole("button", { name: "Close" }).click();
     await selectQaSession(page);
     await proveBrainComposer(page);
     await proveCompleteAttachmentSend(page);
