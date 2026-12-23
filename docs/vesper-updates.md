@@ -95,7 +95,7 @@ bun run release:verify vX.Y.Z --serial emulator-5554 --mac <ssh-alias>
 adb -s emulator-5554 emu kill
 ```
 
-The tag must be the current stable release. Run the second command from any checkout on the host that has the emulator, with `OVERSEER_UPDATES_ORIGIN` configured there as above. Leave out `--mac` when that host is the Mac itself. Each check reports `PASSED`, `FAILED` or `SKIPPED` with the reason.
+The tag must be the current stable release. Start the emulator exactly like this: with other flags, such as `-port`, checks can be skipped. Run the second command from any checkout on the host that has the emulator, with `OVERSEER_UPDATES_ORIGIN` configured there as above. Leave out `--mac` when that host is the Mac itself. Each check reports `PASSED`, `FAILED` or `SKIPPED` with the reason.
 
 - **Mac microphone grant** — The installed app has the released version, signing identity and main executable, its signature is valid, and macOS still grants it the microphone. This only reads. It never prompts, records, or restarts the app.
 - **Android release install** — The emulator has room for the APK, which is checked first. Android then holds the published bytes, and the app reaches its first screen.

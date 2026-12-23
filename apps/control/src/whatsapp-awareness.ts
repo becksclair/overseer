@@ -183,6 +183,8 @@ async function inbox(
 }
 
 /** A message as the voice model reads it. An edit or a finished transcript changes its version. */
+export const whatsappText = (u: WhatsAppUpdate) => u.title + " · " + u.summary;
+
 export const whatsappItem = (u: WhatsAppUpdate, actionable = false): AmbientItem => ({
   key: u.key,
   text: (actionable ? "May need a reply · " : "") + [u.time, u.title, u.summary].join(" · "),

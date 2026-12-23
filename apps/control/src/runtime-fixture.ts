@@ -415,9 +415,10 @@ export const openAiCall = (
 export class FakeOpenAiRealtime {
   waitForTurnEligibility?: () => Promise<void>;
   readonly nudges: string[] = [];
-  enqueueIdleNudge(input: { content: string; isCurrent?: () => boolean }) {
-    if (input.isCurrent?.() === false) return false;
-    this.nudges.push(input.content);
+  enqueueIdleNudge({ content }: { content: string | (() => string | undefined) }) {
+    const text = typeof content === "string" ? content : content();
+    if (!text) return false;
+    this.nudges.push(text);
     return true;
   }
 

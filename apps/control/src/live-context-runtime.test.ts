@@ -1279,7 +1279,7 @@ test("speaks a confirmed price once to the originating owner after hanging up", 
     calls.push(number);
     return { ok: true, commandId: "simulated", timestamp: new Date().toISOString() };
   };
-  const nudges: { voiceSessionId: string; providerSessionId?: string; content: string }[] = [];
+  const nudges: { voiceSessionId: string; content?: string }[] = [];
   const runtime = await createOperatorRuntime({
     ledger,
     port: 0,
@@ -1298,8 +1298,8 @@ test("speaks a confirmed price once to the originating owner after hanging up", 
       async sendFunctionOutput() {},
       closeCall() {},
       closeAll() {},
-      enqueueIdleNudge(input) {
-        nudges.push(input);
+      enqueueIdleNudge({ voiceSessionId, content }) {
+        nudges.push({ voiceSessionId, content: typeof content === "string" ? content : content() });
         return true;
       },
     },

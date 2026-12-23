@@ -535,6 +535,11 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       briefedExclusions.length > 0 ? ` (such as ${briefedExclusions.join(", ")})` : "";
     const briefedExampleClause =
       briefedExamples.length > 0 ? ` — e.g. ${briefedExamples.join(", ")}` : "";
+    // Plans and lists stay current during the call. The rest is as it was when the call began.
+    const verifying =
+      hasBriefedCalendar || briefedAreas?.has("now_md")
+        ? "verifying a change to anything but the plans and lists in that briefing"
+        : "verifying whether something changed";
     const effectiveNewWork = briefedSummary
       ? (hasBriefedCalendar
           ? NEW_WORK.replace(
@@ -545,7 +550,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
               "anything outside this conversation:",
               "live mutable state outside this conversation and the live call briefing:",
             )) +
-        `. Excludes conversational questions already answered by the live call briefing${briefedExclusionClause} unless she asks for live git/repo/branch/file/PR/code state or to verify a change to it, running a command, checking email/messages, or taking an action`
+        `. Excludes conversational questions already answered by the live call briefing${briefedExclusionClause} unless she asks for live git/repo/branch/file/PR/code state, running a command, checking email/messages, ${verifying}, or taking an action`
       : NEW_WORK;
     const idleChoices = [
       ...IDLE_CHOICES.flatMap((choice) => {
@@ -655,7 +660,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
               : "Requests other work such as mail (including moving messages), calendar, web research, news, weather, coding, repositories, builds or scripts in a project, answers a question about that work, accepts an offer to do it, or follows up on it.") +
             " Excludes desktop actions, commands for a terminal window, local file management, drawing and screen inspection." +
             (briefedSummary
-              ? ` Also excludes conversational questions already answered by the live call briefing${briefedExclusionClause} unless she asks for live repo/git/branch/file/PR/code state or to verify a change to it, email/messages, commands, or an action.`
+              ? ` Also excludes conversational questions already answered by the live call briefing${briefedExclusionClause} unless she asks for ${verifying}, repo/git/branch/file/PR/code state, email/messages, commands, or an action.`
               : ""),
         },
       );
@@ -769,12 +774,12 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
                 {
                   role: "developer" as const,
                   text:
-                    `At call start, the assistant was already briefed on: ${briefedSummary}. ` +
+                    `The assistant has a live call briefing on: ${briefedSummary}. ` +
                     (briefedAreas?.has("episodes")
                       ? "Choose episode_detail for a request to recover a precise detail from an earlier conversation, even alongside a decision or pending task. The summary may omit it. "
                       : "") +
-                    `A conversational question asking about only those already-briefed items${briefedExclusionClause} should be classified as none (or offer if she mentions something new she might want help checking later, without asking). ` +
-                    "Still choose delegate whenever she asks for live git/repo/branch/file/PR/code state, running a command, checking or sending email/messages, looking up anything not in the briefed list above, verifying whether something changed, or taking an action.",
+                    `A conversational question asking about only those briefed items${briefedExclusionClause} should be classified as none (or offer if she mentions something new she might want help checking later, without asking). ` +
+                    `Still choose delegate whenever she asks for live git/repo/branch/file/PR/code state, running a command, checking or sending email/messages, looking up anything not in the briefed list above, ${verifying}, or taking an action.`,
                 },
               ]
             : []),

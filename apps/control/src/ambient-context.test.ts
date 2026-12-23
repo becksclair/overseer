@@ -477,6 +477,66 @@ describe("private call context slots", () => {
     expect(slots.knowledge().partial).toEqual(["calendar"]);
   });
 
+  test("an event outlives the calendar that told it while another one still lists it", () => {
+    const { slots, flush, take } = call();
+    slots.update(phone("14:00"));
+    flush();
+    slots.update(google("14:00", false));
+    flush();
+    expect(take().match(/Lunch/gu)).toHaveLength(1);
+    slots.clear("deviceCalendar");
+    flush();
+    const said = take();
+    expect(said).toMatch(/^Device calendar.* No longer available/u);
+    expect(said).toMatch(/Upcoming calendar.*\n- 14:00: Lunch/u);
+    expect(said).not.toContain("Review");
+    slots.update(google("14:00", false));
+    flush();
+    expect(take()).toBe("");
+  });
+
+  test("an event goes with the last calendar that listed it, though another one told it", () => {
+    const { slots, flush, take } = call();
+    slots.update(google("14:00"));
+    slots.update(phone("14:00"));
+    flush();
+    slots.update(google("14:00", false));
+    flush();
+    expect(take()).not.toContain("Cancelled");
+    slots.clear("deviceCalendar");
+    flush();
+    expect(take()).toMatch(/Upcoming calendar\. This replaces everything earlier[^]*Lunch$/u);
+  });
+
+  test("a move told by a calendar that is then withdrawn no longer counts", () => {
+    const { slots, flush, take } = call();
+    slots.update(google("14:00", false));
+    slots.update(phone("14:00", false));
+    flush();
+    slots.update(phone("15:00", false));
+    flush();
+    expect(take()).toContain("was: ");
+    slots.clear("deviceCalendar");
+    flush();
+    expect(take()).toMatch(/Upcoming calendar.*\n- 14:00: Lunch/u);
+  });
+
+  test("a new session hears of a move that the last one had already heard", () => {
+    const { slots, flush, take } = call();
+    slots.update(google("14:00", false));
+    slots.update(phone("14:00", false));
+    flush();
+    slots.update(google("15:00", false));
+    flush();
+    slots.hold();
+    slots.started(new Map(slots.states().map(({ source, items }) => [source, items])));
+    flush();
+    take();
+    slots.update(phone("15:00", false));
+    flush();
+    expect(take()).toContain("was: 14:00");
+  });
+
   test("a source waiting on another's message goes ahead when that message is dropped", () => {
     const { slots, flush, take } = call();
     slots.update(agenda("calendar", [event("lunch", "14:00: Lunch")]));
@@ -542,6 +602,27 @@ describe("private call context slots", () => {
     flush();
     expect(take()).toContain("Open shopping. No longer available");
     expect(slots.knowledge().complete).toEqual(["groceries"]);
+  });
+
+  test("a calendar known to be empty stays covered until a new session or a withdrawal", () => {
+    const { slots, flush } = call();
+    slots.update(state("calendar", {}));
+    flush();
+    // She has heard nothing about it yet.
+    expect(slots.knowledge().complete).toEqual([]);
+    slots.update(google("14:00"));
+    flush();
+    slots.update(state("calendar", {}));
+    flush();
+    slots.update(state("calendar", {}));
+    expect(slots.knowledge().complete).toEqual(["calendar"]);
+    slots.compacted();
+    expect(slots.knowledge().complete).toEqual([]);
+    flush();
+    expect(slots.knowledge().complete).toEqual(["calendar"]);
+    slots.clear("calendar");
+    flush();
+    expect(slots.knowledge()).toEqual({ complete: [], partial: [] });
   });
 
   test("an overflow is said once and never passes for knowledge", () => {

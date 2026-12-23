@@ -1618,7 +1618,7 @@ describe("OpenAiLiveGateway", () => {
       ["Good news", () => true],
     ] as const) {
       expect(
-        live.gateway.enqueueIdleNudge({ ...call, content: text, isCurrent: holds }),
+        live.gateway.enqueueIdleNudge({ ...call, content: () => (holds() ? text : "") }),
       ).toBeTrue();
       live.gateway.addBackground({ ...call, brief: text, isCurrent: holds });
     }
@@ -1631,9 +1631,7 @@ describe("OpenAiLiveGateway", () => {
         expect.stringContaining("Good news"),
       ]);
     }
-    expect(
-      live.gateway.enqueueIdleNudge({ ...call, content: "Old news", isCurrent: () => isCurrent }),
-    ).toBeFalse();
+    expect(live.gateway.enqueueIdleNudge({ ...call, content: () => "" })).toBeFalse();
   });
 
   test("state restated after a compaction is read when it is sent, not when it was queued", async () => {

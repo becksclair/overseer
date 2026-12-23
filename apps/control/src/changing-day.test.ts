@@ -73,6 +73,8 @@ async function startDay(
       { title: "Lunch with Nora", start: at("14:00"), endExclusive: at("15:00") },
       { title: "Budget review", start: at("16:00"), endExclusive: at("17:00") },
     ],
+    /** Google has more events than it gave. */
+    hasMore: false,
     chats: [] as Chat[],
     whatsappEnabled: true,
     /** Holds an answer back until it settles. */
@@ -144,6 +146,13 @@ async function startDay(
       };
     },
   });
+  /** Each time the turn check was told what she already knows. */
+  const covered: Array<readonly string[] | undefined> = [];
+  const setCoverage = gateway.setOwnerBriefingCoverage.bind(gateway);
+  gateway.setOwnerBriefingCoverage = (call, areas) => {
+    covered.push(areas);
+    setCoverage(call, areas);
+  };
   const runtime = await createOperatorRuntime({
     ledger,
     port: 0,
@@ -185,7 +194,7 @@ async function startDay(
               observedAt: new Date().toISOString(),
               timeZone: zone,
               coverage: "unknown",
-              hasMore: false,
+              hasMore: world.hasMore,
               truncated: false,
               events: events.map(({ title, start, endExclusive }) => ({
                 status: "confirmed" as const,
@@ -314,6 +323,7 @@ async function startDay(
   };
   return {
     world,
+    covered,
     write,
     ledger,
     runtime,
@@ -590,6 +600,51 @@ test("work she hands over learns that the call has a calendar, not what is in it
   expect(told).not.toContain("Pottery");
   // Background would keep what she says next out of her memory.
   expect(told).not.toContain('"background"');
+});
+
+test("a calendar whose last event is cancelled is known to be empty", async () => {
+  const day = await startDay();
+  day.world.google = [];
+  await day.call();
+  day.shareCalendar([{ title: "Pottery class", start: at("18:00"), endExclusive: at("19:00") }]);
+  await until(() => day.given().includes("Pottery class"));
+  setSystemTime(morning + 5_000);
+  day.shareCalendar([]);
+  await until(() => day.given().includes("Cancelled"));
+  expect(day.covered.at(-1)).toContain("calendar");
+  expect(await day.delegate("So is my class off?")).toContain("already has the calendar");
+});
+
+test("a page that stops early does not vouch for what comes after it", async () => {
+  const day = await startDay({ calendarShared: false });
+  await day.call();
+  await settled();
+  expect(day.covered.at(-1)).toContain("calendar");
+  day.take();
+  day.world.google = [{ title: "Interview", start: at("09:30"), endExclusive: at("09:50") }];
+  day.world.hasMore = true;
+  setSystemTime(morning + 5 * 60_000);
+  await day.speak();
+  const update = words(day.take());
+  expect(update).toContain("Interview");
+  expect(update).toContain("Not everything else was checked again.");
+  expect(update).not.toContain("The rest still holds.");
+  expect(day.covered.at(-1)).not.toContain("calendar");
+});
+
+test("a look that finds nothing new publishes nothing", async () => {
+  const day = await startDay();
+  await day.call();
+  await settled();
+  await day.speak();
+  day.take();
+  const published = day.covered.length;
+  setSystemTime(morning + 5 * 60_000);
+  const { google } = day.world.reads;
+  await day.speak();
+  await settled();
+  expect(day.world.reads.google).toBe(google + 1);
+  expect(day.covered).toHaveLength(published);
 });
 
 test("work she hands over hears of no calendar once it is not shared", async () => {
@@ -885,7 +940,7 @@ test("a message that comes in during an unfinished read is kept, and a deleted o
   expect(words(day.take())).not.toMatch(/Running late|scarf/u);
 });
 
-test("a message that was deleted while it was being looked up stays deleted", async () => {
+const lookUp = async (change: (day: Awaited<ReturnType<typeof startDay>>) => void) => {
   const day = await startDay({ calendarShared: false });
   await day.call();
   await settled();
@@ -893,14 +948,63 @@ test("a message that was deleted while it was being looked up stays deleted", as
   setSystemTime(morning + 10 * 60_000);
   const chat = Promise.withResolvers<void>();
   day.world.hold.chat = chat.promise;
-  const message = day.message("m1", "Running late");
+  const message = day.message("m1", "Running late", "nudge");
   await Bun.sleep(5);
-  day.world.chats = [];
+  change(day);
   setSystemTime(morning + 10 * 60_000 + 1_000);
   await day.speak();
   chat.resolve();
   await message;
-  expect(words(day.take())).not.toContain("Running late");
+  setSystemTime(morning + 10 * 60_000 + 2_000);
+  await Bun.sleep(150);
+  return day;
+};
+
+describe("a message that changes while it is being looked up", () => {
+  test("stays deleted, unspoken and out of the phone's inbox", async () => {
+    const day = await lookUp(({ world }) => (world.chats = []));
+    expect(words(day.take())).not.toContain("Running late");
+    expect(day.ledger.phoneErrands.getInboxSnapshot().unreadCount).toBe(0);
+  });
+
+  test("is told as it reads now", async () => {
+    const day = await lookUp(({ world }) => {
+      world.chats = [{ id: "m1", text: "Almost there", at: new Date().toISOString() }];
+    });
+    const aloud = day.take().filter(({ type }) => type === "session.commentary.append");
+    expect(words(aloud)).toContain("Almost there");
+    expect(words(aloud)).not.toContain("Running late");
+  });
+});
+
+test("a message found before WhatsApp was turned off is not told once it is on again", async () => {
+  const day = await startDay({ calendarShared: false });
+  await day.call();
+  await settled();
+  // One waits for a quiet moment, another is still being looked up.
+  await day.message("m1", "Bring the blue scarf", "nudge");
+  const chat = Promise.withResolvers<void>();
+  day.world.hold.chat = chat.promise;
+  setSystemTime(morning + 500);
+  const message = day.message("m2", "Running late", "nudge");
+  await Bun.sleep(5);
+  day.world.whatsappEnabled = false;
+  await day.speak();
+  expect(words(day.take())).toContain("No longer available");
+
+  // Both are read by now, so only what was found before could still bring them up.
+  day.world.chats = [];
+  day.world.whatsappEnabled = true;
+  day.world.hold = {};
+  setSystemTime(morning + 1_000);
+  await day.message("m3", "Parking now");
+  chat.resolve();
+  await message;
+  setSystemTime(morning + 2_000);
+  await Bun.sleep(150);
+  const later = words(day.take());
+  expect(later).toContain("Parking now");
+  expect(later).not.toMatch(/scarf|Running late/u);
 });
 
 test("a new message brings back none that were withdrawn or are out of date", async () => {
@@ -927,6 +1031,10 @@ test("a new message brings back none that were withdrawn or are out of date", as
   const later = words(day.take());
   expect(later).toContain("Parking now");
   expect(later).not.toContain("Running late");
+  const told = await day.delegate("Read me my messages");
+  inbox.resolve();
+  expect(told).toContain("Parking now");
+  expect(told).not.toContain("Running late");
 });
 
 test("messages are looked up again when Analysis cut the first look short", async () => {

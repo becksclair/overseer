@@ -1100,7 +1100,7 @@ type ActiveCall = {
   /** Last time any transcript delta arrived, used to gate idle-beat nudges. */
   lastTranscriptAt: number;
   /** Unsolicited watch nudges queued until the call is quiet and idle. */
-  idleNudges: Array<{ key?: string; text: string; isCurrent?: () => boolean }>;
+  idleNudges: Array<{ key?: string; text: () => string | undefined }>;
   idleNudgeTimer?: Timer;
   /** What the voice model was last told about the camera. `ending` still has to be said. */
   camera?: "on" | "ending";
@@ -8283,27 +8283,27 @@ export class OpenAiLiveGateway {
   enqueueIdleNudge(input: {
     voiceSessionId: string;
     providerSessionId?: string;
-    content: string;
+    /** A function is asked again when it is about to be spoken, which can be much later. */
+    content: string | (() => string | undefined);
     /** The watched thing it is about: a newer update replaces one still waiting to be spoken. */
     key?: string;
-    /** Checked again when it is about to be spoken, which can be much later. */
-    isCurrent?: () => boolean;
   }): boolean {
     const call = this.calls.get(input.voiceSessionId);
-    if (!call || call.closed || input.isCurrent?.() === false) return false;
+    if (!call || call.closed) return false;
     if (input.providerSessionId && call.providerSessionId !== input.providerSessionId) return false;
-    const text = trimmed(input.content).slice(0, 800);
-    if (!text) return false;
+    const { content } = input;
+    const { watchIdleNudgeHeader: header, watchFooter: footer } = openAiPrompts(call.locale);
+    const text = () => {
+      const latest = trimmed(typeof content === "string" ? content : content()).slice(0, 800);
+      return latest && header + latest.replace(/>{3,}/gu, ">") + footer;
+    };
+    if (!text()) return false;
     const key = trimmed(input.key).slice(0, MAX_WATCH_KEY_CHARS) || undefined;
     if (key) this.supersedeWatch(call, key);
     // Standby and analysis mode suppress proactive nudges, while still superseding older updates.
     if (call.standby || call.analysis) return false;
     while (call.idleNudges.length >= 8) call.idleNudges.shift();
-    call.idleNudges.push({
-      ...(key ? { key } : {}),
-      isCurrent: input.isCurrent,
-      text: `${openAiPrompts(call.locale).watchIdleNudgeHeader}${text.replace(/>{3,}/gu, ">")}${openAiPrompts(call.locale).watchFooter}`,
-    });
+    call.idleNudges.push({ key, text });
     this.scheduleIdleNudge(call);
     return true;
   }
@@ -8361,10 +8361,10 @@ export class OpenAiLiveGateway {
       this.scheduleIdleNudge(call);
       return;
     }
-    while (call.idleNudges[0]?.isCurrent?.() === false) call.idleNudges.shift();
-    const [next] = call.idleNudges;
-    if (!next) return;
-    if (!this.append(call, "commentary", undefined, next.text)) {
+    let text: string | undefined;
+    while (call.idleNudges.length && !(text = call.idleNudges[0]!.text())) call.idleNudges.shift();
+    if (!text) return;
+    if (!this.append(call, "commentary", undefined, text)) {
       // Back off instead of retrying a failing sideband in a zero-delay loop.
       this.scheduleIdleNudge(call, this.timing.idleNudgeQuietMs);
       return;

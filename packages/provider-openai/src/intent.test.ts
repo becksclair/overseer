@@ -473,6 +473,26 @@ describe("createDecisionsClassifier hangup routing", () => {
     ).toBe("unsure");
   });
 
+  test.each([undefined, "on"] as const)(
+    "takes a change to today's plans from the live briefing, and other work to the operator (desktop %s)",
+    async (desktopMode) => {
+      const told = async (ownerBriefingCovers: readonly ("calendar" | "memory")[]) => {
+        const { bodies, fetcher } = answering([{ choice: "none", confidence: 0.98 }]);
+        await createDecisionsClassifier({ apiKey: "dummy-key", fetch: fetcher })({
+          dialogue: [{ role: "user", text: "Has today's meeting been cancelled?" }],
+          desktopMode,
+          ownerBriefingCovers,
+        });
+        return JSON.stringify(bodies[0]);
+      };
+      const live = await told(["calendar", "memory"]);
+      expect(live).toContain("verifying a change to anything but the plans and lists in that");
+      expect(live).toContain("calendar edits or dates beyond today");
+      expect(live).not.toMatch(/verifying whether something changed|At call start/u);
+      expect(await told(["memory"])).toContain("verifying whether something changed");
+    },
+  );
+
   test("routes lasting directions and saved-rule requests even when preferences were briefed", async () => {
     const response = answering([{ choice: "standing_instructions", confidence: 0.93 }]);
     const classify = createDecisionsClassifier({ apiKey: "dummy-key", fetch: response.fetcher });

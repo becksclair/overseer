@@ -9,12 +9,14 @@ import {
 import { liveStandingGuidance } from "./standing-instructions.ts";
 import {
   whatsappItem,
+  whatsappText,
   whatsappUnread,
   whatsappUpdates,
   whatsappFailure,
   recordWhatsApp,
   unseenWhatsApp,
   type WhatsAppRead,
+  type WhatsAppUpdate,
 } from "./whatsapp-awareness.ts";
 import { VoiceScenes } from "./voice-scenes.ts";
 import { SQLiteError } from "bun:sqlite";
@@ -829,9 +831,8 @@ export type OperatorRuntimeOptions = Omit<
     enqueueIdleNudge?(input: {
       voiceSessionId: string;
       providerSessionId?: string;
-      content: string;
+      content: string | (() => string | undefined);
       key?: string;
-      isCurrent?: () => boolean;
     }): boolean;
     isAnalysisMode?(voiceSessionId: string): boolean;
     hasPendingAnalysisSwap?(voiceSessionId: string): boolean;
@@ -9475,15 +9476,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   function nudgeOwner(
     voiceSessionId: string,
     { providerSessionId, ownerEventId }: OpenAiConnection,
-    nudge: { content: string; key?: string },
-    isAllowed = () => true,
+    { content, key }: { content: string | (() => string); key?: string },
   ) {
     return options.openAiRealtime?.enqueueIdleNudge?.({
-      ...nudge,
       voiceSessionId,
       providerSessionId,
-      isCurrent: () =>
-        !closing && ownsSessionSince(ledger.database, voiceSessionId, ownerEventId) && isAllowed(),
+      key,
+      content() {
+        if (closing || !ownsSessionSince(ledger.database, voiceSessionId, ownerEventId)) return;
+        return typeof content === "string" ? content : content();
+      },
     });
   }
 
@@ -10484,13 +10486,20 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     );
     signal.throwIfAborted();
     if (closing || !current() || !whatsappAvailable()) return;
-    const fresh = pending.filter((u) =>
-      recordWhatsApp(ledger, u, !!u.failed || plans.some((plan) => plan?.announce.has(u.key))),
+    // A call may have looked again in the meantime and found that a message is gone.
+    const holding = plans.flatMap((plan) =>
+      plan ? [heldWhatsApp(plan.call.voiceSessionId, plan.lane, observedAtMs)] : [],
+    );
+    const fresh = pending.filter(
+      (u) =>
+        holding.every((held) => held(u)) &&
+        recordWhatsApp(ledger, u, !!u.failed || plans.some((plan) => plan?.announce.has(u.key))),
     );
     if (!fresh.length || delivery === "badge") return;
-    const format = (items: typeof fresh) =>
-      items.map((u) => u.title + " · " + u.summary).join("\n");
-    const failed = format(fresh.filter((u) => u.failed));
+    const failed = fresh
+      .filter((u) => u.failed)
+      .map(whatsappText)
+      .join("\n");
     const arrived = fresh.filter((u) => !u.failed).map((u) => whatsappItem(u));
     for (const plan of plans) {
       if (!plan || !plan.stillHere() || sessionTrustTier(plan.call.voiceSessionId) !== "owner")
@@ -10511,13 +10520,31 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         });
       const relevant = delivery === "nudge" ? fresh : fresh.filter((u) => plan.announce.has(u.key));
       if (relevant.length)
-        nudgeOwner(
-          plan.call.voiceSessionId,
-          plan.conn,
-          { content: format(relevant) },
-          () => whatsappAvailable() && isPrivateConversation(plan.call.voiceSessionId),
-        );
+        nudgeOwner(plan.call.voiceSessionId, plan.conn, {
+          content: () =>
+            whatsappAvailable() && isPrivateConversation(plan.call.voiceSessionId)
+              ? relevant
+                  .map(heldWhatsApp(plan.call.voiceSessionId, plan.lane, observedAtMs))
+                  .filter(Boolean)
+                  .join("\n")
+              : "",
+        });
     }
+  }
+
+  /**
+   * What may still be told of something found at `observedAtMs`. Nothing once WhatsApp was turned
+   * off, or once a later look no longer found the message. An edited message as it reads now.
+   */
+  function heldWhatsApp(sessionId: string, { unread }: QuietLane, observedAtMs: number) {
+    const slots = openAiConnections.get(sessionId)?.ambient?.slots;
+    const isAllowed = observedAtMs > (slots?.withdrawnAtMs("whatsapp") ?? -Infinity);
+    const isLatest = observedAtMs >= (unread?.checkedAtMs ?? 0);
+    return (update: WhatsAppUpdate) => {
+      if (!isAllowed) return;
+      if (isLatest || update.failed) return whatsappText(update);
+      return unread?.messages.get(update.key)?.item.text;
+    };
   }
 
   /** A read that did not finish, or a message that came in, adds to what is known. */
@@ -10540,9 +10567,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   ) {
     const slots = openAiConnections.get(sessionId)?.ambient?.slots;
     const unread: NonNullable<QuietLane["unread"]> = (lane.unread ??= { messages: new Map() });
-    if (observedAtMs < (unread.checkedAtMs ?? 0)) return;
-    if (slots?.isWithdrawn("whatsapp")) unread.messages.clear();
+    const withdrawnAtMs = slots?.withdrawnAtMs("whatsapp") ?? -Infinity;
+    if (observedAtMs <= withdrawnAtMs || observedAtMs < (unread.checkedAtMs ?? 0)) return;
     const { messages } = unread;
+    for (const [key, known] of messages)
+      if (known.observedAtMs <= withdrawnAtMs) messages.delete(key);
     unread.heading = heading;
     if (complete) {
       unread.checkedAtMs = observedAtMs;
@@ -10690,13 +10719,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
    */
   const backgroundFor = (sessionId: string): string | undefined => {
     const lane = quietLanes.get(sessionId);
-    const { heading, messages } = lane?.unread ?? {};
-    const isWithdrawn = openAiConnections.get(sessionId)?.ambient?.slots.isWithdrawn("whatsapp");
+    const { heading, messages = [] } = lane?.unread ?? {};
+    const slots = openAiConnections.get(sessionId)?.ambient?.slots;
+    const waiting = [...messages.values()].filter(
+      ({ item, observedAtMs }) =>
+        observedAtMs > (slots?.withdrawnAtMs("whatsapp") ?? -Infinity) &&
+        Date.now() < (item.freshUntilMs ?? Infinity),
+    );
     const unread =
-      messages?.size && whatsappAvailable() && !isWithdrawn
-        ? [heading, ...[...messages.values()].map(({ item }) => item.text)]
-            .filter(Boolean)
-            .join("\n")
+      waiting.length && whatsappAvailable()
+        ? [heading, ...waiting.map(({ item }) => item.text)].filter(Boolean).join("\n")
         : undefined;
     const briefs = lane?.briefs ?? [];
     if (!unread && briefs.length === 0) return undefined;
