@@ -167,10 +167,18 @@ export async function proveAnalysisMode({ app, page, selectQaSession, useTheme }
   assert.equal(await page.locator('.voice-orb[data-analysis-mode="true"]').count(), 1);
   assert.match(await page.locator("#analysis-mode-banner").innerText(), /ANALYSIS MODE/);
 
-  // Allow the smooth orb color/scale/corona transition to settle before capturing screenshots.
+  const panel = page.locator("#analysis-companion-root");
+  const collapse = panel.getByRole("button", { name: "Collapse diagnostic console" });
+  await collapse.waitFor();
+  assert(await page.locator("main").evaluate((node) => node.inert));
+  await panel.getByRole("button", { name: "Mute microphone" }).click();
+  assert.equal(await page.locator("#mute-microphone").getAttribute("aria-pressed"), "true");
+  await panel.getByRole("button", { name: "Mute microphone", pressed: true }).click();
+  assert.equal(await page.locator("#mute-microphone").getAttribute("aria-pressed"), "false");
+  await collapse.click();
+  assert(!(await page.locator("main").evaluate((node) => node.inert)));
+  // The compact banner sits above the portrait while the console is collapsed.
   await delay(950);
-  // Capture unmistakable badge and dulled compact orb in both light and dark themes,
-  // and verify the topbar stays on a single row with the banner cleanly below the orb.
   for (const theme of ["light", "dark"]) {
     await useTheme(page, theme);
     await delay(220);
@@ -180,8 +188,8 @@ export async function proveAnalysisMode({ app, page, selectQaSession, useTheme }
     const chromeBox = await page.locator("#app-chrome-root").boundingBox();
     assert(box && box.width > 120 && box.height >= 28, `Badge layout broken in ${theme}`);
     assert(
-      orbBox && box.y >= orbBox.y + orbBox.height - 8,
-      `Banner should sit below orb in ${theme}`,
+      orbBox && box.y + box.height <= orbBox.y + 8,
+      `Banner should sit above the portrait in ${theme}`,
     );
     assert(
       toggleBox && chromeBox && Math.abs(toggleBox.y - chromeBox.y) < 12,
@@ -213,12 +221,16 @@ export async function proveAnalysisMode({ app, page, selectQaSession, useTheme }
   await send("TaskProgress", { ...progress, activity }, 3);
   await status.getByText(activity).waitFor({ timeout: 5000 });
   await page.waitForFunction(
-    (text) =>
-      ["#work-status", ".chat-thinking"].every(
-        (at) => document.querySelector(at)?.textContent === text,
-      ),
+    (text) => document.querySelector("#work-status")?.textContent === text,
     activity,
   );
+  assert.equal(
+    await page.locator(".chat-thinking:visible").count(),
+    0,
+    "Work appears only on the call stage",
+  );
+  await status.locator(".halo-wave canvas").waitFor();
+  await delay(650);
   assert.equal(await captionTop(), idleTop, "A caption must not move the controls");
   const offset = await page.evaluate(() => {
     const range = document.createRange();
@@ -235,14 +247,10 @@ export async function proveAnalysisMode({ app, page, selectQaSession, useTheme }
     assert(
       await status.evaluate(
         (el) =>
-          el.querySelectorAll(".work-bars i").length === 5 &&
-          new Set(
-            [...el.querySelectorAll(".work-bars i")].map(
-              (bar) => getComputedStyle(bar).animationDelay,
-            ),
-          ).size === 5 &&
-          getComputedStyle(el.querySelector(".work-label")).animationIterationCount !==
-            "infinite" &&
+          el.querySelectorAll(".halo-wave canvas").length === 1 &&
+          el.querySelector(".halo-wave").getBoundingClientRect().bottom <=
+            el.querySelector(".work-label").getBoundingClientRect().top + 2 &&
+          el.querySelector(".halo-wave canvas").width > 0 &&
           getComputedStyle(el).backgroundColor === "rgba(0, 0, 0, 0)" &&
           el.scrollWidth <= el.clientWidth,
       ),
@@ -284,10 +292,10 @@ export async function proveAnalysisMode({ app, page, selectQaSession, useTheme }
         for (const caption of addedNodes) {
           globalThis.workLabels.push(caption.textContent);
           globalThis.workFades.push(
-            [...el.querySelectorAll(".work-caption")].map((item) => [
+            [...el.querySelectorAll(".work-caption .work-label")].map((item) => [
               item.textContent,
-              getComputedStyle(item).opacity,
-              item.getAnimations().length,
+              Number(getComputedStyle(item).opacity),
+              item.getAnimations().some((animation) => animation.effect?.getTiming().duration > 0),
             ]),
           );
         }
@@ -309,27 +317,30 @@ export async function proveAnalysisMode({ app, page, selectQaSession, useTheme }
     review,
     "Reading the timetable",
   ]);
-  // The outgoing caption starts opaque and the incoming one starts invisible, both mid-transition.
-  assert.deepEqual(await page.evaluate(() => globalThis.workFades[0]), [
-    [activity, "1", 1],
-    [review, "0", 1],
-  ]);
-  await page.emulateMedia({ reducedMotion: "reduce" });
-  assert.equal(
-    await status
-      .locator(".work-bars i")
-      .first()
-      .evaluate((el) => getComputedStyle(el).animationName),
-    "none",
+  const [leaving, entering] = await page.evaluate(() => globalThis.workFades[0]);
+  assert.equal(leaving[0], activity);
+  assert.equal(entering[0], review);
+  assert(
+    leaving[1] > entering[1] && leaving[2] && entering[2],
+    "Captions should trade places during the fade",
   );
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.waitForFunction(() => {
+    const wave = document.querySelector("#work-status .halo-wave canvas");
+    return (
+      wave &&
+      getComputedStyle(document.querySelector("#work-status .work-label")).animationName === "none"
+    );
+  });
   await page.emulateMedia({ reducedMotion: "no-preference" });
   await send("TaskProgress", { message: "lookup", itemId: "c", activity: null }, 9);
   await send("TaskCompleted", { summary: "Done" }, 10);
   await status.waitFor({ state: "hidden", timeout: 5000 });
 
-  const panel = page.locator("#analysis-companion-root");
   await page.locator("#analysis-mode-inspect").click();
-  await panel.getByRole("tabpanel", { name: "Live telemetry" }).waitFor({ state: "visible" });
+  // The first tap must land, including while the console is animating in.
+  await panel.getByRole("tab", { name: /Live/ }).click();
+  await panel.getByRole("tabpanel", { name: "Live telemetry" }).waitFor({ timeout: 5000 });
   await panel.getByRole("tab", { name: /Timeline/ }).click();
   await panel.getByRole("option", { name: /iPad split layout/ }).click();
   const transcript = panel.locator('[aria-label="Heard transcript"]');
@@ -346,6 +357,12 @@ export async function proveAnalysisMode({ app, page, selectQaSession, useTheme }
     );
     await page.screenshot({ path: `test-results/analysis-companion-${theme}.png` });
   }
+  const grip = panel.locator(".ac-grip");
+  await grip.focus();
+  await page.keyboard.press("End");
+  await page.waitForFunction(
+    () => document.querySelector(".ac-grip")?.getAttribute("aria-expanded") === "true",
+  );
   await panel.getByText("Pin a finding", { exact: true }).click();
   await panel.getByLabel("Label", { exact: true }).fill("Layout");
   await panel.getByLabel("Finding", { exact: true }).fill("Wide screens split");
@@ -356,7 +373,12 @@ export async function proveAnalysisMode({ app, page, selectQaSession, useTheme }
   await panel.getByLabel("Alternative wording").fill("Define layout.");
   await page.screenshot({ path: "test-results/analysis-actions.png" });
   await panel.getByRole("button", { name: "Get a fresh classifier estimate" }).click();
-  await panel.getByRole("button", { name: "Discard finding" }).first().click();
+  await panel.getByRole("button", { name: /pinned/ }).click();
+  await panel
+    .getByRole("button", { name: /Discard finding/ })
+    .first()
+    .click();
+  await page.keyboard.press("Escape");
   await page.waitForFunction(() => document.querySelector(".ac-actions button:not(:disabled)"));
   const actions = await app.evaluate(() => globalThis.analysisActions);
   assert.deepEqual(
@@ -366,7 +388,6 @@ export async function proveAnalysisMode({ app, page, selectQaSession, useTheme }
   assert.equal(actions[1].action.threshold, 0.9);
   assert.equal(actions[2].action.wording, "Define layout.");
   assert.ok(actions.every((a) => a.turnId === "turn-1" && a.analysisEpoch === 1));
-  const collapse = panel.getByRole("button", { name: "Collapse diagnostic console" });
   await collapse.click();
   await app.evaluate(() => globalThis.highlightTurn("turn-2"));
   await transcript.filter({ hasText: "failing CI check" }).waitFor({ state: "visible" });
@@ -383,7 +404,8 @@ export async function proveAnalysisMode({ app, page, selectQaSession, useTheme }
   // Re-enter via header toggle and exit via Exit & forget.
   await page.locator("#analysis-mode-toggle").click();
   await page.locator("#analysis-mode-banner").waitFor({ state: "visible", timeout: 5_000 });
-  await page.locator("#analysis-mode-forget").click();
+  await panel.getByRole("button", { name: "Review & exit" }).click();
+  await panel.getByRole("button", { name: "Exit & forget" }).click();
   await page.locator("#analysis-mode-banner").waitFor({ state: "hidden", timeout: 5_000 });
 
   assert.equal(await panel.isVisible(), false);

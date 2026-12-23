@@ -543,18 +543,28 @@ try {
   if (glass) {
     await mkdir("test-results", { recursive: true });
     const voice = page.locator("#start-session");
-    await voice.locator("canvas").waitFor({ state: "attached" });
-    const webgl = await page.evaluate(() =>
-      Boolean(document.createElement("canvas").getContext("webgl2")),
+    const orb = page.locator("#orb-host .voice-orb");
+    await orb.waitFor();
+    const closeSettings = page.locator(
+      "#settings-rail [data-close-panel]:visible, #settings-switcher [data-close-panel]:visible",
     );
-    if (webgl) await page.locator("#start-session[data-glass-ready]").waitFor({ timeout: 10000 });
+    const chooseSection = async (id) => {
+      const railItem = page.locator(`#settings-rail [data-section="${id}"]`);
+      if (await railItem.isVisible()) await railItem.click();
+      else {
+        const name = (await railItem.textContent()).trim();
+        await page.locator(".settings-picker-trigger").click();
+        await page.getByRole("menuitem", { name, exact: true }).click();
+      }
+      await page.locator(`html[data-settings-page="${id}"]`).waitFor();
+    };
     for (const colorScheme of ["light", "dark"]) {
       await page.emulateMedia({ colorScheme });
       await voice.hover();
       await delay(500);
       const bounds = await voice.boundingBox();
       assert(
-        bounds && bounds.height >= 44 && bounds.height <= 50,
+        bounds && bounds.height >= 44 && bounds.height <= 60,
         "Unexpected voice control height",
       );
       const versionBadge = page.locator("#app-version");
@@ -564,11 +574,14 @@ try {
         /^v\d+\.\d+\.\d+$/,
         "Header version badge must display the running vX.Y.Z version",
       );
-      const statusBox = await page.locator("#connection-status").boundingBox();
+      const wordmark = await page.locator(".brand-wordmark").boundingBox();
       const versionBox = await versionBadge.boundingBox();
       assert(
-        statusBox && versionBox && versionBox.y >= statusBox.y + statusBox.height - 2,
-        "Header version badge must sit directly beneath the Online status badge",
+        wordmark &&
+          versionBox &&
+          Math.abs(versionBox.x - wordmark.x) < 1 &&
+          Math.abs(versionBox.y - wordmark.y - wordmark.height + 2) < 1,
+        "The version should align with the wordmark immediately above it",
       );
       await page.screenshot({ path: `test-results/voice-${colorScheme}.png` });
       await page.getByRole("button", { name: "Open voice settings" }).click();
@@ -577,7 +590,7 @@ try {
       await panel.evaluate((node) => {
         node.scrollTop = 42;
       });
-      await page.locator(".settings-panel .panel-close").waitFor();
+      await closeSettings.waitFor();
       assert(await voice.isHidden(), "Voice control is still accessible behind settings");
       await delay(400);
       const edge = await panel.boundingBox();
@@ -626,8 +639,8 @@ try {
         scrollable: node.scrollHeight > node.clientHeight,
         scrollbar: getComputedStyle(node).scrollbarWidth,
       }));
-      assert.deepEqual(dimensions, { gutter: 2, scrollable: true, scrollbar: "none" });
-      await page.locator(".settings-panel .panel-close").focus();
+      assert.deepEqual(dimensions, { gutter: 0, scrollable: true, scrollbar: "none" });
+      await panel.focus();
       await page.keyboard.press("End");
       await page.waitForFunction(() => document.querySelector(".settings-panel").scrollTop > 0);
       await page.keyboard.press("Home");
@@ -659,6 +672,13 @@ try {
           node.scrollTop = 0;
         });
       }
+      assert.equal(await panel.locator("#save-defaults").count(), 0);
+      const persona = panel.locator("#settings-persona-trigger");
+      await persona.click();
+      await page.locator('.ui-select-content[data-layout="sheet"]').waitFor();
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(() => document.activeElement?.id === "settings-persona-trigger");
+      assert(await panel.isVisible(), "Escape should close the picker and keep settings open");
       const brainModel = panel.getByRole("combobox", { name: "Brain model" });
       const saveBrain = async (name) => {
         await brainModel.click();
@@ -693,7 +713,7 @@ try {
       const full = await saveBrain("DeepSeek V4.1 Flash Ultrafast");
       assert.equal(full[deepseekSpeed], "ultrafast");
       assert.equal(full.reasoningEffort, "low");
-      await panel.locator("[data-open-standing]").click();
+      await chooseSection("standing");
       const rules = page.locator(".standing-panel");
       await press(rules, "Add instruction");
       await rules.getByRole("textbox").fill("Wait for explicit permission before sending a draft.");
@@ -702,8 +722,8 @@ try {
       await rules.getByRole("textbox").fill("When drafting together, wait for me to say send.");
       await press(rules, "Save");
       await rules.getByText("When drafting together, wait for me to say send.").waitFor();
-      await press(rules, "Back to settings");
-      await panel.locator("[data-open-standing]").click();
+      await chooseSection("voice");
+      await chooseSection("standing");
       await rules.getByText("When drafting together, wait for me to say send.").waitFor();
       await panel.waitFor({ state: "hidden" });
       await page.screenshot({ path: `test-results/standing-${colorScheme}.png` });
@@ -729,24 +749,26 @@ try {
       await press(rules, "Delete");
       await press(rules, "Confirm deletion");
       await rules.getByText("No standing instructions yet.").waitFor();
-      await press(rules, "Back to settings");
-      await page.locator(".settings-panel .panel-close").click();
+      await chooseSection("voice");
+      await closeSettings.click();
       await delay(300);
     }
     for (const panel of ["phone-line", "devices", "connection"]) {
       await page.getByRole("button", { name: "Open voice settings" }).click();
-      await page.locator(`[data-open-${panel}]`).click();
+      await chooseSection(panel);
       const visiblePanel = page.locator(".devices-panel:visible");
-      const close = visiblePanel.locator(".panel-close");
-      await close.waitFor();
+      await visiblePanel.waitFor();
       await delay(400);
       assert.equal(
         await page.locator(".panel-scrollbar.visible").count(),
         0,
         "Previous pane left its thumb behind",
       );
-      const backIcon = await visiblePanel.locator(".devices-panel__heading svg").boundingBox();
-      assert(backIcon && backIcon.width >= 14, "Back icon was compressed by button padding");
+      const closeBox = await closeSettings.boundingBox();
+      assert(
+        closeBox && closeBox.width >= 40 && closeBox.height >= 40,
+        "Close settings lost its touch target",
+      );
       if (panel === "phone-line") {
         assert.equal(
           await page.locator("#settings-phone-line-error-banner").isVisible(),
@@ -786,18 +808,33 @@ try {
         });
         await delay(150);
         await page.screenshot({ path: "test-results/phone-line-bottom-dark.png" });
+        const calendar = page.locator("#settings-phone-pa-calendar-name");
+        const originalCalendar = await calendar.inputValue();
+        await calendar.fill("Family calendar");
+        const phoneNumber = page.locator("#settings-phone-owner-number-input");
+        await phoneNumber.fill("bad");
+        await phoneNumber.press("Enter");
+        await page.locator("#settings-phone-number-problem").waitFor();
+        assert.equal(await phoneNumber.getAttribute("aria-invalid"), "true");
+        await phoneNumber.fill("");
+        await chooseSection("voice");
+        await chooseSection("phone-line");
+        await calendar.waitFor();
+        assert.equal(await calendar.inputValue(), "Family calendar");
+        await page.locator("#discard-phone-line-settings").click();
+        assert.equal(await calendar.inputValue(), originalCalendar);
         await visiblePanel.evaluate((node) => {
           node.scrollTop = 0;
         });
-        await visiblePanel.locator("[data-back-to-settings]").click();
-        await page.locator(".settings-panel:visible .panel-close").waitFor();
-        await page.locator(".settings-panel:visible .panel-close").click();
+        await chooseSection("voice");
+        await page.locator(".settings-panel:visible").waitFor();
+        await closeSettings.click();
         await delay(300);
         continue;
       } else {
         await page.screenshot({ path: `test-results/${panel}.png` });
       }
-      await close.click();
+      await closeSettings.click();
       await delay(300);
     }
     await page.locator("#report-problem").click();
@@ -806,7 +843,10 @@ try {
     await page.getByRole("button", { name: "Close report" }).click();
     await writeFile(
       "test-results/glass.json",
-      JSON.stringify({ webgl, ready: await voice.getAttribute("data-glass-ready") }),
+      JSON.stringify({
+        persona: await page.locator(".voice-stage").getAttribute("data-persona"),
+        halo: await orb.isVisible(),
+      }),
     );
   }
   await browse.click();
