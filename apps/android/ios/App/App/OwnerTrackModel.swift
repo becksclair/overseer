@@ -64,20 +64,44 @@ enum OwnerTrackProjection {
 
 /// Positions the label beside the face frame, clear of the card's badge and buttons.
 enum OwnerTrackLayout {
-  static let tabSize = CGSize(width: 30, height: 10)
+  /// "ADMIN" in strokes 4.6 wide, on a square of 500.
+  static let label = CGSize(width: 102.5, height: 23)
+  private static let labelMinHeight: CGFloat = 8
 
-  static func tabFrame(for face: CGRect, in size: CGSize, top: CGFloat, bottom: CGFloat) -> CGRect {
-    let x = max(0, min(face.minX, size.width - tabSize.width))
-    let lowest = size.height - bottom - tabSize.height
-    let y: CGFloat
-    if face.minY - tabSize.height >= top {
-      y = min(face.minY - tabSize.height, lowest)
-    } else if face.maxY <= lowest {
-      y = max(face.maxY, top)
-    } else {
-      y = max(top, min(face.minY, lowest))
+  /// The square around a face, kept inside the preview. A small change in size keeps the shown one,
+  /// so the drawing is reused.
+  static func square(around face: CGRect, in size: CGSize, shown: CGFloat) -> CGRect {
+    var side = 1.33 * max(face.width, face.height)
+    if abs(side - shown) < 0.04 * shown { side = shown }
+    side = min(side, size.width, size.height)
+    return CGRect(
+      x: max(0, min(face.midX - side / 2, size.width - side)),
+      y: max(0, min(face.midY - side / 2, size.height - side)), width: side, height: side
+    )
+  }
+
+  static func labelScale(side: CGFloat) -> CGFloat {
+    max(side / 500, labelMinHeight / label.height)
+  }
+
+  /// Beside the square like on screen, or wherever there is room.
+  static func labelFrame(
+    beside square: CGRect, in size: CGSize, top: CGFloat, bottom: CGFloat
+  ) -> CGRect {
+    let scale = labelScale(side: square.width)
+    let (width, height) = (label.width * scale, label.height * scale)
+    let gap = max(3, 0.056 * square.width)
+    let lowest = size.height - bottom - height
+    let within = { (y: CGFloat) in max(top, min(y, lowest)) }
+    let frame = { (x: CGFloat, y: CGFloat) in CGRect(x: x, y: y, width: width, height: height) }
+    let y = within(square.minY + 0.356 * square.width - height / 2)
+    if square.maxX + gap + width <= size.width { return frame(square.maxX + gap, y) }
+    if square.minX - gap - width >= 0 { return frame(square.minX - gap - width, y) }
+    let x = max(0, min(square.midX - width / 2, size.width - width))
+    for y in [square.maxY + gap, square.minY - gap - height] where y >= top && y <= lowest {
+      return frame(x, y)
     }
-    return CGRect(origin: CGPoint(x: x, y: y), size: tabSize)
+    return frame(x, within(square.minY + 0.87 * square.width - height))
   }
 }
 

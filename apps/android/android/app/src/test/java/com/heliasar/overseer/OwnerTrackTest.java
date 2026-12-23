@@ -200,13 +200,38 @@ public final class OwnerTrackTest {
         assertTrue(motion.isSettled(50));
     }
 
-    @Test public void adminTabStaysInsideTheCardAndClearOfItsControls() {
-        assertEquals(88f, OwnerTrackView.tabTop(100, 300, 12, 60, 440), 0f);
-        assertEquals(300f, OwnerTrackView.tabTop(65, 300, 12, 60, 440), 0f);
-        assertEquals(65f, OwnerTrackView.tabTop(65, 435, 12, 60, 440), 0f);
-        assertEquals(60f, OwnerTrackView.tabTop(-50, 600, 12, 60, 440), 0f);
-        assertEquals(0f, OwnerTrackView.tabLeft(-30, 90, 396), 0f);
-        assertEquals(306f, OwnerTrackView.tabLeft(380, 90, 396), 0f);
+    @Test public void reticleSquareStaysInTheCardAndKeepsItsSizeForSmallChanges() {
+        assertArrayEquals(
+            new float[] { 16.75f, 26.75f, 66.5f },
+            OwnerReticle.square(new float[] { 30, 35, 70, 85 }, 132, 176, 0), 0.01f
+        );
+        assertEquals(66.5f, OwnerReticle.square(new float[] { 30, 35, 70, 86 }, 132, 176, 66.5f)[2], 0f);
+        assertEquals(79.8f, OwnerReticle.square(new float[] { 30, 35, 70, 95 }, 132, 176, 66.5f)[2], 0.01f);
+        assertArrayEquals(
+            new float[] { 0, 0, 53.2f },
+            OwnerReticle.square(new float[] { -30, -20, 10, 20 }, 132, 176, 0), 0.01f
+        );
+        assertEquals(132f, OwnerReticle.square(new float[] { 0, 0, 132, 176 }, 132, 176, 0)[2], 0f);
+    }
+
+    @Test public void adminLabelSitsBesideTheSquareAndClearOfTheControls() {
+        float width = OwnerReticle.LABEL_WIDTH * OwnerReticle.labelScale(50);
+        float height = OwnerReticle.LABEL_HEIGHT * OwnerReticle.labelScale(50);
+        assertEquals(8f, height, 0.01f);
+        assertArrayEquals(new float[] { 73, 73.8f }, OwnerReticle.label(new float[] { 20, 60, 50 }, 132, 20, 146), 0.01f);
+        assertEquals(77f - width, OwnerReticle.label(new float[] { 80, 60, 50 }, 132, 20, 146)[0], 0.01f);
+        assertEquals(135.04f, OwnerReticle.label(new float[] { 16, 40, 90 }, 132, 20, 146)[1], 0.01f);
+        for (float left = 0; left <= 132; left += 11) {
+            for (float top = 0; top <= 176; top += 11) {
+                for (float side = 20; side <= 132; side += 14) {
+                    float[] square = { Math.min(left, 132 - side), Math.min(top, 176 - side), side };
+                    float[] at = OwnerReticle.label(square, 132, 20, 146);
+                    float scale = OwnerReticle.labelScale(side);
+                    assertTrue(at[0] >= 0 && at[0] + OwnerReticle.LABEL_WIDTH * scale <= 132.01f);
+                    assertTrue(at[1] >= 20 && at[1] + OwnerReticle.LABEL_HEIGHT * scale <= 146.01f);
+                }
+            }
+        }
     }
 
     @Test public void hintEventsCarryCaptureIdentityAndOmitCropsForGeometry() throws Exception {

@@ -4,8 +4,8 @@ import UIKit
 /// Draws the matched owner's frame above the preview. It is never part of the pixel buffers used
 /// for outgoing video, scene uploads or detection.
 @MainActor final class OwnerTrackOverlayView: UIView {
-  private static let amber = UIColor(
-    red: 1.0, green: 0xBF / 255.0, blue: 0x47 / 255.0, alpha: 1.0
+  private static let yellow = UIColor(
+    red: 0xD8 / 255.0, green: 0xD4 / 255.0, blue: 0x4F / 255.0, alpha: 1.0
   )
   /// Slightly longer than one localization interval, so motion joins up between updates.
   private static let trackingDuration: CFTimeInterval = 0.08
@@ -14,9 +14,10 @@ import UIKit
   private static let controlsClearance: CGFloat = 38
 
   private let content = UIView()
-  private let frameLayer = CAShapeLayer()
-  private let crosshairLayer = CAShapeLayer()
-  private let tab = UILabel()
+  /// Following a face only moves these finished drawings. They are drawn again when its size changes.
+  private let reticle = CAShapeLayer()
+  private let label = CALayer()
+  private var side: CGFloat = 0
   private let preview: (CGSize) -> OwnerTrackProjection.Preview?
 
   private var gate: OwnerTrackGate
@@ -42,22 +43,26 @@ import UIKit
     backgroundColor = .clear
     clipsToBounds = true
 
-    for shape in [frameLayer, crosshairLayer] {
-      shape.fillColor = nil
-      shape.strokeColor = Self.amber.cgColor
-      shape.lineWidth = 1
-      shape.shadowColor = UIColor.black.cgColor
-      shape.shadowOpacity = 0.35
-      shape.shadowRadius = 1
-      shape.shadowOffset = .zero
-      content.layer.addSublayer(shape)
+    // The dark edge keeps the drawing readable on a bright picture.
+    reticle.fillColor = Self.yellow.cgColor
+    reticle.shadowColor = UIColor.black.cgColor
+    reticle.shadowOpacity = 0.8
+    reticle.shadowRadius = 0.6
+    reticle.shadowOffset = .zero
+    content.layer.addSublayer(reticle)
+
+    let edge = UIColor.black.withAlphaComponent(0.75)
+    for (color, width) in [(edge, 7.6), (UIColor(white: 0.96, alpha: 1), 4.6)] {
+      let strokes = CAShapeLayer()
+      strokes.path = OwnerReticle.label
+      strokes.fillColor = nil
+      strokes.strokeColor = color.cgColor
+      strokes.lineWidth = width
+      label.addSublayer(strokes)
     }
-    tab.text = "ADMIN"
-    tab.font = .monospacedSystemFont(ofSize: 7, weight: .bold)
-    tab.textAlignment = .center
-    tab.textColor = UIColor(red: 0x18 / 255.0, green: 0x13 / 255.0, blue: 0x26 / 255.0, alpha: 1.0)
-    tab.backgroundColor = Self.amber
-    content.addSubview(tab)
+    label.anchorPoint = .zero
+    label.bounds.size = OwnerTrackLayout.label
+    content.layer.addSublayer(label)
     content.isHidden = true
     addSubview(content)
 
@@ -78,7 +83,7 @@ import UIKit
   override func didMoveToWindow() {
     super.didMoveToWindow()
     guard let scale = window?.screen.scale else { return }
-    for shape in [frameLayer, crosshairLayer] { shape.contentsScale = scale }
+    for layer in [reticle, label] + (label.sublayers ?? []) { layer.contentsScale = scale }
   }
 
   override func layoutSubviews() {
@@ -140,41 +145,44 @@ import UIKit
     }
 
     let tracking = continues && !content.isHidden
-    let fromFrame = frameLayer.presentation()?.path ?? frameLayer.path
-    let fromCrosshair = crosshairLayer.presentation()?.path ?? crosshairLayer.path
-    let fromTab = tab.layer.presentation()?.position ?? tab.layer.position
+    let fromReticle = (reticle.presentation() ?? reticle).position
+    let fromLabel = (label.presentation() ?? label).position
     if !tracking || !animated { removeAnimations() }
 
-    let tabFrame = OwnerTrackLayout.tabFrame(
-      for: face, in: bounds.size, top: Self.badgeClearance, bottom: Self.controlsClearance
+    let square = OwnerTrackLayout.square(around: face, in: bounds.size, shown: tracking ? side : 0)
+    let beside = OwnerTrackLayout.labelFrame(
+      beside: square, in: bounds.size, top: Self.badgeClearance, bottom: Self.controlsClearance
     )
     withoutActions {
       content.isHidden = false
-      frameLayer.path = Self.framePath(face)
-      crosshairLayer.path = Self.crosshairPath(face)
-      tab.frame = tabFrame
+      if square.width != side {
+        side = square.width
+        let path = OwnerReticle.path(side: side)
+        reticle.bounds.size = square.size
+        reticle.path = path
+        reticle.shadowPath = path
+        let scale = OwnerTrackLayout.labelScale(side: side)
+        label.transform = CATransform3DMakeScale(scale, scale, 1)
+      }
+      reticle.position = CGPoint(x: square.midX, y: square.midY)
+      label.position = beside.origin
     }
     guard animated else { return }
 
     let reduceMotion = UIAccessibility.isReduceMotionEnabled
     if tracking {
       guard !reduceMotion else { return }
-      animate(frameLayer, "path", from: fromFrame, duration: Self.trackingDuration, timing: .linear)
-      animate(
-        crosshairLayer, "path", from: fromCrosshair, duration: Self.trackingDuration,
-        timing: .linear
-      )
-      animate(
-        tab.layer, "position", from: NSValue(cgPoint: fromTab), duration: Self.trackingDuration,
-        timing: .linear
-      )
+      for (layer, from) in [(reticle, fromReticle), (label, fromLabel)] {
+        animate(
+          layer, "position", from: NSValue(cgPoint: from), duration: Self.trackingDuration,
+          timing: .linear
+        )
+      }
     } else {
       animate(content.layer, "opacity", from: 0, duration: Self.acquisitionDuration, timing: .easeOut)
       guard !reduceMotion else { return }
-      let wider = face.insetBy(dx: -face.width * 0.05, dy: -face.height * 0.05)
       animate(
-        frameLayer, "path", from: Self.framePath(wider), duration: Self.acquisitionDuration,
-        timing: .easeOut
+        reticle, "transform.scale", from: 1.1, duration: Self.acquisitionDuration, timing: .easeOut
       )
     }
   }
@@ -191,7 +199,7 @@ import UIKit
   }
 
   private func removeAnimations() {
-    for layer in [content.layer, frameLayer, crosshairLayer, tab.layer] { layer.removeAllAnimations() }
+    for layer in [content.layer, reticle, label] { layer.removeAllAnimations() }
   }
 
   private func withoutActions(_ changes: () -> Void) {
@@ -201,24 +209,81 @@ import UIKit
     CATransaction.commit()
   }
 
-  private static func framePath(_ face: CGRect) -> CGPath {
-    let radius = min(2, face.width / 2, face.height / 2)
-    return CGPath(roundedRect: face, cornerWidth: radius, cornerHeight: radius, transform: nil)
-  }
-
-  private static func crosshairPath(_ face: CGRect) -> CGPath {
-    let arm = min(5, min(face.width, face.height) * 0.12)
-    let gap = arm * 0.3
-    let path = CGMutablePath()
-    let directions: [(CGFloat, CGFloat)] = [(-1, 0), (1, 0), (0, -1), (0, 1)]
-    for (dx, dy) in directions {
-      path.move(to: CGPoint(x: face.midX + gap * dx, y: face.midY + gap * dy))
-      path.addLine(to: CGPoint(x: face.midX + arm * dx, y: face.midY + arm * dy))
-    }
-    return path
-  }
-
   private static func epochMs() -> Int64 {
     Int64(Date().timeIntervalSince1970 * 1000.0)
+  }
+}
+
+/// The ADMIN reticle from Person of Interest. The desktop and Android draw the same shape.
+/// See `apps/desktop/src/owner-overlay.ts` for the measured original.
+enum OwnerReticle {
+  static let label: CGPath = {
+    let strokes: [[(CGFloat, CGFloat)]] = [
+      [(2.3, 23), (2.3, 7.5), (7.5, 2.3), (12, 2.3), (17.4, 7.5), (17.4, 23)],
+      [(2.3, 13.5), (17.4, 13.5)],
+      [(26.2, 2.3), (35.6, 2.3), (41.4, 8), (41.4, 15), (35.6, 20.7), (26.2, 20.7), (26.2, 0)],
+      [(49.9, 23), (49.9, 0)], [(67.2, 23), (67.2, 0)], [(49.9, 3), (58.5, 11.2), (67.2, 3)],
+      [(76.3, 23), (76.3, 0)],
+      [(85.8, 23), (85.8, 0)], [(100.2, 23), (100.2, 0)], [(85.8, 4), (100.2, 15)],
+    ]
+    let path = CGMutablePath()
+    for stroke in strokes { path.addLines(between: stroke.map { CGPoint(x: $0.0, y: $0.1) }) }
+    return path
+  }()
+
+  /// Small squares get fewer dashes and lines of at least a point.
+  static func path(side: CGFloat) -> CGPath {
+    let line = max(1, 0.0195 * side)
+    let thick = max(2, 0.042 * side)
+    let inset = (thick - line) / 2
+    let across = max(0.086 * side, 2.1 * thick)
+    let down = across + 0.006 * side
+    let stub = down + 0.036 * side
+    let radius = 0.9 * thick
+    let far = side - inset - line
+    let middle = (side - line) / 2
+    let reach = 0.102 * side - inset
+
+    let path = CGMutablePath()
+    path.addRects([
+      CGRect(x: middle, y: inset, width: line, height: reach),
+      CGRect(x: middle, y: side - inset - reach, width: line, height: reach),
+      CGRect(x: inset, y: middle, width: reach, height: line),
+      CGRect(x: side - inset - reach, y: middle, width: reach, height: line),
+    ])
+
+    let dash: CGFloat = 1.307
+    let count = side >= 45 ? 8 : side >= 33 ? 6 : 4
+    let gapAcross = (side - 2 * across) / (CGFloat(count) * (dash + 1) + 0.53)
+    for i in 0..<count {
+      let x = across + gapAcross * (0.765 + CGFloat(i) * (dash + 1))
+      for y in [inset, far] {
+        path.addRect(CGRect(x: x, y: y, width: gapAcross * dash, height: line))
+      }
+    }
+    let gapDown = (side - 2 * stub) / (CGFloat(count - 1) * dash + CGFloat(count))
+    for i in 0..<(count - 1) {
+      let y = stub + gapDown * (1 + CGFloat(i) * (dash + 1))
+      for x in [inset, far] {
+        path.addRect(CGRect(x: x, y: y, width: line, height: gapDown * dash))
+      }
+    }
+
+    for right in [false, true] {
+      for bottom in [false, true] {
+        let at = { (x: CGFloat, y: CGFloat) in
+          CGPoint(x: right ? side - x : x, y: bottom ? side - y : y)
+        }
+        path.move(to: at(0, radius))
+        path.addQuadCurve(to: at(radius, 0), control: at(0, 0))
+        for point in [
+          at(across, 0), at(across, thick), at(thick, thick), at(thick, down),
+          at(inset + line, down), at(inset + line, stub), at(inset, stub), at(inset, down),
+          at(0, down),
+        ] { path.addLine(to: point) }
+        path.closeSubpath()
+      }
+    }
+    return path
   }
 }

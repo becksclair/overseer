@@ -44,16 +44,21 @@ public class OwnerTrackViewTest {
         view.show("1", FACE, SystemClock.elapsedRealtime() + ttlMs);
     }
 
-    /** Finds a mostly amber pixel near a point, allowing for antialiasing of the fine line. */
-    private static boolean hasAmber(Bitmap bitmap, int x, int y) {
+    private static boolean hasYellow(Bitmap bitmap, int x, int y) {
+        return hasColor(bitmap, x, y, OwnerTrackView.YELLOW);
+    }
+
+    /** Finds a pixel of a colour near a point, allowing for antialiasing of a fine line. */
+    private static boolean hasColor(Bitmap bitmap, int x, int y, int wanted) {
         for (int dx = -3; dx <= 3; dx++) {
             for (int dy = -3; dy <= 3; dy++) {
                 int px = x + dx;
                 int py = y + dy;
                 if (px < 0 || py < 0 || px >= bitmap.getWidth() || py >= bitmap.getHeight()) continue;
                 int color = bitmap.getPixel(px, py);
-                if (Color.alpha(color) > 120 && Color.red(color) > 220
-                        && Math.abs(Color.green(color) - Color.green(OwnerTrackView.AMBER)) < 24) {
+                if (Color.alpha(color) > 200 && Math.abs(Color.red(color) - Color.red(wanted)) < 24
+                        && Math.abs(Color.green(color) - Color.green(wanted)) < 24
+                        && Math.abs(Color.blue(color) - Color.blue(wanted)) < 24) {
                     return true;
                 }
             }
@@ -73,18 +78,18 @@ public class OwnerTrackViewTest {
         });
     }
 
-    @Test public void drawsRectangleAndCrosshairAtTheProjectedFace() {
+    /** The face is 200 px high, so its square is 266 px, from (47, 127) to (313, 393). */
+    @Test public void drawsTheReticleAndLabelAroundTheProjectedFace() {
         onMain(() -> {
             showFor(5_000);
             SystemClock.sleep(OwnerTrackMotion.ACQUIRE_MS + 20);
             Bitmap frame = render();
-            assertEquals(0xFFFFBF47, OwnerTrackView.AMBER);
-            assertTrue("left edge", hasAmber(frame, 100, 260));
-            assertTrue("right edge", hasAmber(frame, 260, 260));
-            assertTrue("bottom edge", hasAmber(frame, 180, 360));
-            assertTrue("admin tab", hasAmber(frame, 104, 156));
-            assertTrue("crosshair", hasAmber(frame, 180 - Math.round(3 * density()), 260));
-            assertFalse("face stays unobstructed", hasAmber(frame, 130, 310));
+            assertTrue("top left corner", hasYellow(frame, 47 + 14, 127 + 6));
+            assertTrue("bottom right corner", hasYellow(frame, 313 - 14, 393 - 6));
+            assertTrue("top tick", hasYellow(frame, 180, 127 + 16));
+            assertTrue("left tick", hasYellow(frame, 47 + 16, 260));
+            assertFalse("face stays unobstructed", hasYellow(frame, 180, 260));
+            assertTrue("label", hasWhite(frame));
         });
     }
 
@@ -94,11 +99,20 @@ public class OwnerTrackViewTest {
             SystemClock.sleep(OwnerTrackMotion.ACQUIRE_MS + 20);
             transform.setScale(-1f, 1f, WIDTH / 2f, 0f);
             Bitmap mirrored = render();
-            assertTrue(hasAmber(mirrored, WIDTH - 100, 260));
-            assertFalse(hasAmber(mirrored, 100, 260));
+            assertTrue(hasYellow(mirrored, WIDTH - 47 - 14, 127 + 6));
+            assertFalse(hasYellow(mirrored, 47 + 14, 127 + 6));
             transform.setScale(0.5f, 0.5f);
-            assertTrue(hasAmber(render(), 50, 130));
+            assertTrue(hasYellow(render(), 90 - 60, 130 - 63));
         });
+    }
+
+    private static boolean hasWhite(Bitmap bitmap) {
+        for (int x = 0; x < bitmap.getWidth(); x += 4) {
+            for (int y = 0; y < bitmap.getHeight(); y += 4) {
+                if (hasColor(bitmap, x, y, 0xFFF4F4F4)) return true;
+            }
+        }
+        return false;
     }
 
     @Test public void drawsNothingOnceClearedExpiredOrWithoutAProjection() {
@@ -128,9 +142,5 @@ public class OwnerTrackViewTest {
             assertNull(view.getContentDescription());
             assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_NO, view.getImportantForAccessibility());
         });
-    }
-
-    private float density() {
-        return view.getResources().getDisplayMetrics().density;
     }
 }

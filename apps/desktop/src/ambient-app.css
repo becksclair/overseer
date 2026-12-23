@@ -1668,48 +1668,35 @@ select {
   position: relative;
   overflow: hidden;
 }
+/* The ADMIN reticle from Person of Interest, over the owner in the preview. */
 .owner-mark {
   pointer-events: none;
   position: absolute;
-  box-sizing: border-box;
-  color: #ffbf47;
-  border: 1px solid currentColor;
-  box-shadow:
-    0 0 1px #201300,
-    inset 0 0 1px #201300;
+  top: 0;
+  left: 0;
 }
-.owner-mark span {
-  position: absolute;
-  background: #ffbf47;
-  color: #241903;
-  font:
-    700 8px/10px ui-monospace,
-    monospace;
-  letter-spacing: 0.3px;
-  padding: 0 3px;
+.owner-mark svg {
+  display: block;
+  overflow: visible;
 }
-.owner-mark::before,
-.owner-mark::after {
-  content: "";
-  position: absolute;
-  left: 50%;
-  top: 50%;
-  transform: translate(-50%, -50%);
-  background: currentColor;
-  width: 9px;
-  height: 1px;
+.owner-mark svg > path {
+  fill: #d8d44f;
+  stroke: rgb(0 0 0 / 55%);
+  stroke-width: 1px;
+  paint-order: stroke;
 }
-.owner-mark::after {
-  width: 1px;
-  height: 9px;
+.owner-mark g {
+  fill: none;
+  stroke: #f4f4f4;
+  stroke-width: 4.6;
+}
+.owner-mark g path:first-child {
+  stroke: rgb(0 0 0 / 75%);
+  stroke-width: 7.6;
 }
 @media (prefers-reduced-motion: no-preference) {
   .owner-mark--moving {
-    transition:
-      left 62ms linear,
-      top 62ms linear,
-      width 62ms linear,
-      height 62ms linear;
+    transition: transform 62ms linear;
   }
 }
 
