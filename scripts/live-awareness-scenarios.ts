@@ -26,6 +26,8 @@ export type LabCallPlan = {
   situation?: string;
   before?: (lab: Lab) => unknown;
   steps: Step[];
+  /** After she hung up, while the daemon still runs: what a job she left behind comes to. */
+  after?: (lab: Lab) => unknown;
 };
 
 export type Scenario = {

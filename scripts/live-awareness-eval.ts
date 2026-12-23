@@ -415,6 +415,7 @@ async function run(
         page = await call.hangUp();
       }
       seconds += (Date.now() - call.dialedAt) / 1000;
+      await plan.after?.(lab);
       const wavName = rehearsal
         ? undefined
         : await until("the recording", 60_000, async () =>
@@ -449,6 +450,7 @@ async function run(
         notesEditedByTheDaemon: await lab.foreignEdits(),
         ...(await lab.sideband(call.dialedAt)),
         ledger: lab.ledgerEvents(call.sessionId),
+        leftForHer: lab.leftForHer(),
         page,
       };
       await writeFile(join(kept, "call.json"), JSON.stringify(record, null, 2));
