@@ -18,6 +18,7 @@
  *     --audio-mode <mode>   clean or realistic telephony degradation + noise (default: realistic)
  *     --no-build            skip the single apps/desktop build before running scenes
  *     --partner-s <n>       partner call duration in seconds (default: 160, or 100 for 6a/6b)
+ *     --brain-effort <v>    the Brain's reasoning effort (default: a fresh install's, which is low)
  *     --concurrency <n>     scenes to run in parallel (default: 1)
  *     --rescore <dir>       no calls: settle an earlier run with each scene's filled
  *                           `assessment.json` and rewrite its scorecards and summaries
@@ -86,10 +87,12 @@ import {
 } from "./transcript-assessment.ts";
 import {
   convertWavToM4a,
+  parseBrainEffort,
   DEFAULT_PARTNER_VOICES,
   FEMALE_PARTNER_VOICES,
   mixToMono,
   trimPauses,
+  type BrainEffort,
   type PartnerAudioProfile,
 } from "./voice-selftest.ts";
 import { conversation, format } from "./voice-transcript.ts";
@@ -2898,6 +2901,8 @@ export type Wave2EvalCliOptions = {
   audioMode: Wave2AudioMode;
   noBuild: boolean;
   partnerSeconds: number | undefined;
+  /** The Brain's reasoning effort; a fresh install's, low, when absent. */
+  brainEffort: BrainEffort | undefined;
   concurrency: number;
   record: boolean;
   /** An earlier run's folder to settle with filled assessments, without placing any call. */
@@ -2911,6 +2916,7 @@ export function parseWave2EvalCliOptions(argv: string[]): Wave2EvalCliOptions {
   let audioMode: Wave2AudioMode = "realistic";
   let noBuild = false;
   let partnerSeconds: number | undefined;
+  let brainEffort: BrainEffort | undefined;
   let concurrency = 1;
   let record = true;
   let rescore: string | undefined;
@@ -2943,6 +2949,7 @@ export function parseWave2EvalCliOptions(argv: string[]): Wave2EvalCliOptions {
       argument === "--out-dir" ||
       argument === "--audio-mode" ||
       argument === "--partner-s" ||
+      argument === "--brain-effort" ||
       argument === "--concurrency" ||
       argument === "--rescore"
     ) {
@@ -2952,6 +2959,7 @@ export function parseWave2EvalCliOptions(argv: string[]): Wave2EvalCliOptions {
       }
       if (argument === "--scenes" || argument === "--scene") addSceneList(value, argument);
       else if (argument === "--rescore") rescore = value;
+      else if (argument === "--brain-effort") brainEffort = parseBrainEffort(value);
       else if (argument === "--suite") {
         if (!(WAVE2_EVAL_SUITES as readonly string[]).includes(value)) {
           throw new Error(
@@ -3006,6 +3014,7 @@ export function parseWave2EvalCliOptions(argv: string[]): Wave2EvalCliOptions {
     audioMode,
     noBuild,
     partnerSeconds,
+    brainEffort,
     concurrency,
     record,
     rescore,
@@ -3122,6 +3131,7 @@ async function runWave2Scene(
     outDir: string;
     env: Record<string, string>;
     partnerSeconds: number;
+    brainEffort?: BrainEffort;
     audioMode: Wave2AudioMode;
     ownerPassphrase: string;
     ownerPhoneNumber: string;
@@ -3205,6 +3215,7 @@ async function runWave2Scene(
   if (effectiveCallerNumber) args.push("--caller-number", effectiveCallerNumber);
   if (effectivePassphrase) args.push("--owner-passphrase", effectivePassphrase);
   if (outboundBriefPath) args.push("--outbound-brief", outboundBriefPath);
+  if (options.brainEffort) args.push("--brain-effort", options.brainEffort);
   if (!options.record) args.push("--no-record");
   args.push(...wave2SceneHarnessArgs(scene));
 
@@ -3551,6 +3562,7 @@ export async function runPhoneVoiceEvalCli(
         outDir,
         env,
         partnerSeconds: seconds,
+        brainEffort: options.brainEffort,
         audioMode: options.audioMode,
         ownerPassphrase,
         ownerPhoneNumber,

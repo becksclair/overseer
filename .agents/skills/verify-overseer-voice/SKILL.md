@@ -124,6 +124,9 @@ bun run voice:selftest --partner .agents/skills/verify-overseer-voice/scenes/fli
 - The partner hears only her and speaks into her microphone; the run hangs up after
   `--partner-s` seconds. Its own events are in `voiceEvents` as `partner.*`, and the run keeps
   no `turns[]`: read it with `bun run voice:transcript` (see below).
+- A run starts from a fresh install's settings, so the Brain thinks at `low` effort even if Bex's
+  own app is set higher. Pass `--brain-effort high` (also on `phone-voice-eval.ts` and
+  `voice-web-eval.ts`) to match it. The report's `brainEffort` says what the run asked for.
 - The partner improvises, so two runs of a scene are comparable by beat, not word for word.
   For identical lines, use `--converse`. A partner session costs voice minutes too.
 

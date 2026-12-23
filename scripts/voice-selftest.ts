@@ -61,6 +61,7 @@
  *   --no-record            do not record the call (by default OpenAI stores the call for 30
  *                          days and its audio is saved next to the report as recording.m4a)
  *   --speech-eagerness <v> GPT-Live reply pacing: low, medium, or high
+ *   --brain-effort <v>     the Brain's reasoning effort (default: a fresh install's, which is low)
  *   --analysis-evidence    capture companion IDs, routes, counts and timing for scripted QA only
  *   --with-brain           load allowlisted Brain/Fireworks/OpenAI credentials from
  *                          ~/.overseer/daemon.env into the isolated selftest daemon (never DB,
@@ -98,9 +99,13 @@ import {
   openAiSpeechEagernessSchema,
   phoneCallDirectionSchema,
   phoneLinePassphraseInputSchema,
+  resolveBrainEffort,
   resolveVoiceLocale,
   resolveVoiceOptionOutputGainDb,
+  withOperatorOption,
+  type BrainCapabilities,
   type OpenAiSpeechEagerness,
+  type OperatorSettings,
   type PersonaVoiceOption,
   type PhoneCallDirection,
   type PhoneLineSettings,
@@ -114,6 +119,7 @@ import {
   createPhoneToolsTelemetryWriter,
   readPhoneToolsTelemetrySummary,
 } from "../apps/control/src/phone-selftest-fixture.ts";
+import { runEffortSchema } from "../packages/operator-contract/src/index.ts";
 import { sessionChannelSchema, type SessionChannel } from "../apps/control/src/session-channel.ts";
 import { ANALYSIS_V2_SCENES } from "./analysis-v2-scenes.ts";
 import { UsageStore } from "../apps/control/src/usage-store.ts";
@@ -256,6 +262,7 @@ export type VoiceSelftestOptions = {
   record: boolean;
   forkFrom?: string;
   speechEagerness: OpenAiSpeechEagerness | undefined;
+  brainEffort: BrainEffort | undefined;
   withBrain: boolean;
   analysisEvidence: boolean;
   /** Keep the Brain's messages, token usage and timings from the scratch ledger and log. */
@@ -289,6 +296,34 @@ export function parseForkFrom(value: string | undefined, previous?: string): str
   )
     throw new Error("--fork-from requires a single provider session ID, not a URL");
   return value;
+}
+
+export type BrainEffort = ReturnType<typeof runEffortSchema.parse>;
+
+export function parseBrainEffort(value: string): BrainEffort {
+  const parsed = runEffortSchema.safeParse(value);
+  if (!parsed.success)
+    throw new Error(
+      `Unsupported --brain-effort "${value}". Expected one of: ${runEffortSchema.options.join(", ")}`,
+    );
+  return parsed.data;
+}
+
+/**
+ * The effort the Brain's model will run at. The daemon swaps an effort the model lacks for the
+ * model's default, so asking for one is refused here instead of being measured as something else.
+ */
+export function modelBrainEffort(
+  requested: BrainEffort | undefined,
+  options: OperatorSettings["options"],
+  brain: BrainCapabilities | undefined,
+): string | undefined {
+  const values = brain?.effort?.values.map(String) ?? [];
+  if (requested !== undefined && !values.includes(requested))
+    throw new Error(
+      `${brain?.model_label ?? "The Brain's model"} does not take --brain-effort "${requested}". It takes: ${values.join(", ") || "none that it reports"}`,
+    );
+  return requested ?? (brain?.effort ? resolveBrainEffort(options, brain.effort).value : undefined);
 }
 
 export function parseVoiceSelftestOptions(argv: string[], guided = false): VoiceSelftestOptions {
@@ -376,6 +411,8 @@ export function parseVoiceSelftestOptions(argv: string[], guided = false): Voice
     }
     speechEagerness = parsed.data;
   }
+  const rawBrainEffort = values.get("--brain-effort");
+  const brainEffort = rawBrainEffort === undefined ? undefined : parseBrainEffort(rawBrainEffort);
   const rawCaller = values.get("--caller-number");
   let callerNumber: string | undefined;
   if (rawCaller !== undefined) {
@@ -502,6 +539,7 @@ export function parseVoiceSelftestOptions(argv: string[], guided = false): Voice
     record: !flags.has("--no-record"),
     forkFrom,
     speechEagerness,
+    brainEffort,
     withBrain: flags.has("--with-brain"),
     analysisEvidence: flags.has("--analysis-evidence"),
     brainEvidence: flags.has("--brain-evidence"),
@@ -2466,7 +2504,7 @@ export async function placeCall(
       "content-type": "application/json",
     };
     const capabilitiesRes = await fetch(
-      `http://127.0.0.1:${controlPort}/v1/settings/capabilities`,
+      `http://127.0.0.1:${controlPort}/v1/settings/capabilities?includeBrain=1`,
       { headers: controlHeaders },
     );
     if (!capabilitiesRes.ok)
@@ -2478,6 +2516,7 @@ export async function placeCall(
         language?: VoiceLocale;
         voices?: PersonaVoiceOption[];
       }>;
+      brain?: BrainCapabilities;
     };
     const defaultsRes = await fetch(`http://127.0.0.1:${controlPort}/v1/settings/defaults`, {
       headers: controlHeaders,
@@ -2489,9 +2528,15 @@ export async function placeCall(
       settings: {
         persona_id: string;
         realtime: Record<string, unknown>;
+        operator: OperatorSettings;
         [key: string]: unknown;
       };
     };
+    report.brainEffort = modelBrainEffort(
+      selected.brainEffort,
+      defaults.settings.operator.options,
+      capabilities.brain,
+    );
     const targetPersonaId = selected.persona ?? defaults.settings.persona_id;
     const personaMeta = capabilities.personas.find((persona) => persona.id === targetPersonaId);
     if (!personaMeta) throw new Error(`Unknown persona "${targetPersonaId}"`);
@@ -2499,7 +2544,8 @@ export async function placeCall(
     if (
       selected.persona !== undefined ||
       selected.personaVoice !== undefined ||
-      selected.speechEagerness !== undefined
+      selected.speechEagerness !== undefined ||
+      selected.brainEffort !== undefined
     ) {
       const { voice: _drop, ...restRealtime } = defaults.settings.realtime;
       const patchRes = await fetch(`http://127.0.0.1:${controlPort}/v1/settings/defaults`, {
@@ -2515,6 +2561,13 @@ export async function placeCall(
               ...(selected.personaVoice ? { voice: selected.personaVoice } : {}),
               ...(selected.speechEagerness ? { speech_eagerness: selected.speechEagerness } : {}),
             },
+            ...(selected.brainEffort && {
+              operator: withOperatorOption(
+                defaults.settings.operator,
+                "reasoningEffort",
+                selected.brainEffort,
+              ),
+            }),
           },
         }),
       });
