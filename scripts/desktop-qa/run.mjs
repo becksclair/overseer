@@ -686,8 +686,14 @@ try {
       const terra = await saveBrain("GPT-6.1 Terra");
       assert.equal(terra.brainModel, "gpt-6.1-terra");
       assert.equal(terra[deepseekSpeed], "priority");
+      // Each model keeps its own effort: GLM starts at high and DeepSeek returns to low.
+      assert.equal(half.reasoningEffort, "low");
+      const glm = await saveBrain("GLM 5.3 Flash Ultrafast");
+      assert.equal(glm.reasoningEffort, "high");
+      await page.screenshot({ path: `test-results/brain-glm-${colorScheme}.png` });
       const full = await saveBrain("DeepSeek V4.1 Flash Ultrafast");
       assert.equal(full[deepseekSpeed], "ultrafast");
+      assert.equal(full.reasoningEffort, "low");
       await panel.locator("[data-open-standing]").click();
       const rules = page.locator(".standing-panel");
       await press(rules, "Add instruction");
