@@ -17,8 +17,10 @@ const LOOK_ERROR = 0.35;
 const USUAL_ACCELERATION = 60;
 /** People stop. Without news, this is how long a speed takes to fade to about a third. */
 const FADE_MS = 2000;
-/** A look this many times further off than expected is a sudden move, so the speed may change fast. */
+/** A look this many times further off than expected is a sudden move. */
 const SURPRISE = 3;
+/** A sudden move changes the speed this many times harder than usual. */
+const SUDDEN = 5;
 const MAX_SPEED = 90;
 /** The first speed is unknown. */
 const FIRST_SPEED_ERROR = 10;
@@ -77,7 +79,7 @@ export function nextLook(last: HeadMotion, at: number, angle: number): HeadMotio
   });
   let ahead = spreadAfter(USUAL_ACCELERATION);
   if (Math.abs(error) > SURPRISE * Math.sqrt(ahead.place + LOOK_ERROR ** 2))
-    ahead = spreadAfter(SURPRISE * USUAL_ACCELERATION);
+    ahead = spreadAfter(SUDDEN * USUAL_ACCELERATION);
 
   const total = ahead.place + LOOK_ERROR ** 2;
   const trust = ahead.place / total;
