@@ -243,9 +243,11 @@ async function startDay(
       connectionEpoch: socket!.epoch,
       shared: false,
     });
-  const connectCall = async (recovering = false) => {
+  const connectCall = async (again?: "recovery" | "enter" | "exit") => {
+    if (again === "enter" || again === "exit")
+      expect(gateway.setAnalysisMode("day", again === "enter")).toBe(true);
     let response;
-    if (connect === "instant" && !recovering) {
+    if (connect === "instant" && !again) {
       const warm = await http("connections", { sdp: "v=0\r\n", dcid: 4, surface: "android" });
       expect(warm.status).toBe(201);
       response = await http("connections/activate", {
@@ -260,6 +262,7 @@ async function startDay(
         connectionEpoch: socket!.epoch,
         voiceCallId,
         sdp: "v=0\r\n",
+        ...(again && again !== "recovery" && { analysisSwap: again }),
       });
     expect(response.status).toBe(200);
     expect(await response.json()).not.toHaveProperty("fallbackReason");
@@ -582,7 +585,7 @@ test.each(["direct", "instant"] as const)(
     await day.speak();
     expect(day.given()).toContain("Done or removed");
     await day.hangUp("media-recovery");
-    await day.connectCall(true);
+    await day.connectCall("recovery");
     await settled();
     const [instructions, ...later] = day.take();
     for (const known of ["Photographs birds", "Lunch with Nora", "Eggs"])
@@ -590,5 +593,41 @@ test.each(["direct", "instant"] as const)(
     expect(instructions!.content).not.toContain("Oat milk");
     expect(words(later)).not.toContain("Eggs");
     expect(words(later)).not.toContain("Changed since");
+  },
+);
+
+test.each(["direct", "instant"] as const)(
+  "what changes while she is in Analysis waits until she is back (%s)",
+  async (connect) => {
+    const day = await startDay({ connect, card: [fact("Photographs birds")] });
+    await day.call();
+    await settled();
+    await day.connectCall("enter");
+    await settled();
+    const analysis = day.given();
+    for (const known of ["Photographs birds", "Lunch with Nora", "Oat milk"])
+      expect(analysis).not.toContain(known);
+    day.take();
+
+    setSystemTime(morning + 5 * 60_000);
+    const [lunch] = day.world.google;
+    day.world.google = [{ ...lunch!, start: at("15:00"), endExclusive: at("16:00") }];
+    day.shareCalendar(day.world.google);
+    day.write("Groceries.md", "## Need Soon\n- [x] Oat milk\n- [ ] Eggs\n");
+    await day.message("m1", "Running late, see you at three");
+    await day.speak();
+    await settled();
+    expect(words(day.take())).not.toMatch(/Lunch|Oat milk|Running late/u);
+
+    await day.connectCall("exit");
+    await settled();
+    await day.speak();
+    const back = day.given();
+    for (const known of ["Photographs birds", "Running late", "Eggs", "Desk lamp"])
+      expect(back).toContain(known);
+    expect(back).toMatch(/3:00\sPM: Lunch with Nora/u);
+    day.take();
+    await day.speak();
+    expect(day.take()).toEqual([]);
   },
 );
