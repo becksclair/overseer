@@ -350,6 +350,15 @@ describe("following a person", () => {
     }
   });
 
+  test("someone who sits down in a zoomed picture is not lost for good", () => {
+    const { trace } = simulate({
+      person: (time) => ({ pan: 12, tilt: -4 + between(0, -30, 0.5, 1)(time) }),
+      seconds: 6,
+      zoom: 2,
+    });
+    expect(Math.abs(trace.at(-1)!.y - 0.42)).toBeLessThan(0.13);
+  });
+
   test("someone who jumps up out of the picture is caught, within a bound", () => {
     const { trace } = simulate({
       person: (time) => ({ pan: 12, tilt: -4 + between(0, 26, 0.5, 0.45)(time) }),
