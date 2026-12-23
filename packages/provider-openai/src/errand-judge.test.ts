@@ -372,3 +372,29 @@ test("a commitment is judged apart from an outcome that could not be verified", 
   }
   expect((await reviewBooking(["declined", 0.99], ["unclear", 0.8]))?.commitment).toBe("possible");
 });
+
+test("a call that may follow an earlier booking is asked what stands, not only what is new", async () => {
+  const asked: string[] = [];
+  const judge = createErrandJudge({
+    apiKey: "fixture",
+    fetch: (async (_, opts) => {
+      const { input, questions } = JSON.parse(String(opts?.body));
+      asked.push(JSON.stringify([input, questions]));
+      return Response.json({
+        answers: ["agreed", "turn_1", "no", "made"].map((choice) => ({ choice, confidence: 1 })),
+      });
+    }) as typeof fetch,
+  });
+  const call = {
+    goal: "Reserva una mesa",
+    turns: [
+      { speaker: "assistant" as const, text: "¿Quedó apuntada la mesa?" },
+      { speaker: "venue" as const, text: "Sí, la tengo." },
+    ],
+  };
+  const kept = { verdict: "agreed", commitment: "made", evidence: 1 } as const;
+  expect(await judge({ ...call, mayAlreadyStand: true })).toEqual(kept);
+  expect(await judge(call)).toEqual(kept);
+  expect(asked[0]).toContain("from this call or the earlier one");
+  expect(asked[1]).not.toContain("the earlier one");
+});

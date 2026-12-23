@@ -2,6 +2,7 @@ import type {
   EventEnvelope,
   PhoneErrandMandate,
   PhoneErrandAcceptedTerms,
+  PhoneErrandBriefSnapshot,
   PhoneErrandOutcomeClassification,
   PhoneErrandState,
   ProvenanceRecord,
@@ -45,6 +46,8 @@ export type PhoneOutcomeExtraction = Readonly<{
   classification: PhoneErrandOutcomeClassification;
   /** Keeps a repeat of the errand to a status check, including when nothing could be verified. */
   commitmentEvidence: boolean;
+  /** What this call may have left standing at the venue. Absent when nobody answered. */
+  standing?: PhoneErrandBriefSnapshot["earlierCommitment"];
   /** Set when the review is confident either way, even if it could not verify the outcome. */
   agreement?: "none" | "unchecked";
   errandState: PhoneErrandState;
@@ -1305,6 +1308,16 @@ export function extractSpeakerAttributedOutcome(
     };
   }
 
+  const standing = (() => {
+    if (classification === "unanswered") return undefined;
+    if (verdict === "agreed" || commitment === "made" || (concern && concern !== "possible"))
+      return "made";
+    // These outcomes say that nothing was settled, so they need no separate confirmation.
+    const settledNothing = ["changed", "declined", "answered"].includes(verdict);
+    const none = commitment ? commitment === "none" : settledNothing;
+    return none && !concern && verdict !== "callback" ? "none" : "possible";
+  })();
+
   const acceptedTerms: PhoneErrandAcceptedTerms = {
     ...(confirmationRefFact ? { confirmationReference: confirmationRefFact.value } : {}),
     ...(etaFact ? { etaOrTime: etaFact.value } : {}),
@@ -1328,6 +1341,7 @@ export function extractSpeakerAttributedOutcome(
         unchecked ||
         verdict === "agreed" ||
         (verdict === "callback" && authorized)),
+    ...(standing ? { standing } : {}),
     ...(nothingAgreed
       ? { agreement: "none" as const }
       : concern === "made"

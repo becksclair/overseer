@@ -227,6 +227,8 @@ export const phoneErrandBriefSnapshotSchema = z
     planDigest: z.string().length(64).optional(),
     originatingGeneration: z.number().int().positive().optional(),
     checkStatusFirst: z.boolean().optional(),
+    /** What the calls so far may have left standing at the venue. `possible` includes unreviewed calls. */
+    earlierCommitment: z.enum(["none", "possible", "made"]).optional(),
     pendingDialReason: z
       .enum([
         "initial_business_hours",
