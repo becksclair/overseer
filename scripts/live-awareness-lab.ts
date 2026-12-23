@@ -27,7 +27,7 @@ import { PERSONAL_REFERENCE_NOTE_PATH } from "../apps/control/src/personal-refer
 import type { VoiceLocale } from "../packages/protocol/src/index.ts";
 import { freePort } from "../packages/test-support/src/index.ts";
 import type { DeviceCallEvidence } from "./live-awareness-page.ts";
-import type { Appended } from "./live-awareness-tap.ts";
+import type { Appended, Received } from "./live-awareness-tap.ts";
 import { syntheticWhatsApp, type SyntheticChat } from "./synthetic-whatsapp.ts";
 import {
   loadSelftestBrainEnv,
@@ -404,11 +404,18 @@ export async function openLab(options: {
         }
         return edited;
       },
-      /** Every append the daemon sent to a live session since a moment, whole. */
-      async appended(since: number): Promise<Appended[]> {
+      /** What passed between the daemon and the live session since a moment. */
+      async sideband(since: number) {
         const text = await readFile(tap, "utf8").catch(() => "");
-        const lines = text.split("\n").filter(Boolean);
-        return lines.map((line) => JSON.parse(line) as Appended).filter(({ at }) => at >= since);
+        const appended: Appended[] = [];
+        const received: Record<string, number> = {};
+        for (const line of text.split("\n").filter(Boolean)) {
+          const entry = JSON.parse(line) as Appended | Received;
+          if (entry.at < since) continue;
+          if ("kind" in entry) appended.push(entry);
+          else received[entry.received] = (received[entry.received] ?? 0) + 1;
+        }
+        return { appended, received };
       },
       ledgerEvents(sessionId: string) {
         using ledger = new Database(database, { readonly: true });

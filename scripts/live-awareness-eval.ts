@@ -345,7 +345,7 @@ async function run(id: string, build: ScenarioBuilder, personaId: PersonaId, roo
         quiet: ran.quiet,
         recallQueries: lab.recallQueries.filter(({ at }) => at >= call.startedAt),
         notesEditedByTheDaemon: await lab.foreignEdits(),
-        appended: await lab.appended(call.dialedAt),
+        ...(await lab.sideband(call.dialedAt)),
         ledger: lab.ledgerEvents(call.sessionId),
         page,
       };
