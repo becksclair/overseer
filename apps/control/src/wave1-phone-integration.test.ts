@@ -994,7 +994,7 @@ describe("Wave 1 phone end-to-end integration", () => {
         expect(created.persona.effectiveLiveInstructions).toContain("Call direction: outbound");
         // The voice also gets the number in words, because it can garble a block of digits.
         expect(created.persona.effectiveLiveInstructions).toContain(
-          "Call Restaurante Menta at +34 910 555 123 (say it as: plus three four nine one zero five five five one two three) to confirm Bex's dinner booking",
+          "Call Restaurante Menta at +34 910 555 123 (say it as: plus three four, nine one zero, five five five, one two three) to confirm Bex's dinner booking",
         );
         expect(created.persona.effectiveLiveInstructions).toContain("end_phone_call");
         expect(created.persona.effectiveLiveInstructions).toContain(

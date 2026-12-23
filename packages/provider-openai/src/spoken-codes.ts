@@ -43,15 +43,18 @@ const SPOKEN: Record<VoiceLocale, { label: string; words: Record<string, string>
 };
 
 /** Web and email addresses, and paths. Codes inside them are not read out on their own. */
-const ADDRESS = String.raw`\S*(?:://|@|/)\S*`;
-/** A phone number in groups, or a run of capitals, digits and hyphens. */
-const CODE = String.raw`(?<![\p{L}\p{N}_.,:+#-])(?:\+?\d{2,4}(?: \d{2,4}){2,4}|[A-Z0-9]+(?:-[A-Z0-9]+)*)(?![\p{L}\p{N}_%€$£]|[.,:-]\d| ?(?:€|%|EUR\b|euros?\b))`;
+const ADDRESS = String.raw`(?<!\S)\S*(?:://|@|/)\S*`;
+/** A phone number, or a run of capitals, digits and hyphens. Not an amount, or part of a longer word. */
+const CODE = String.raw`(?<![\p{L}\p{N}_.,+-]|[€$£] ?)(?:\+?\d{2,4}(?: \d{2,4}){2,4}|\+\d{1,3} ?\d{6,12}|[A-Z0-9]+(?:-[A-Z0-9]+)*)(?![\p{L}\p{N}_%€$£]|[.,:-]\d| ?(?:€|%|EUR\b|euros?\b))`;
 const TOKENS = new RegExp(`${ADDRESS}|(${CODE})`, "gu");
+const DATE = /^(?:\d{4}-\d{1,2}-\d{1,2}|\d{1,2}-\d{1,2}-\d{2,4})$/u;
 const MAX_CODE_CHARS = 20;
+/** The short groups a person dictates in: 007, 452, 18 or 3CG, 5172, B0. One even run sounds robotic. */
+const GROUPS = /-?\d?[A-Z]+(?:\d(?!\d))?|[-+]?\d{3}(?=\d{2})|[-+]?\d+/gu;
 
 function isCode(token: string): boolean {
   const digits = token.replaceAll(/\D/gu, "").length;
-  if (token.length > MAX_CODE_CHARS || /^\d{4}-\d{2}-\d{2}$/u.test(token)) return false;
+  if (token.length > MAX_CODE_CHARS || DATE.test(token)) return false;
   if (/[A-Z]/u.test(token)) return digits >= 3;
   if (token.includes(" ")) return digits >= 8;
   return digits >= 6 || (token.startsWith("0") && digits >= 4);
@@ -62,7 +65,13 @@ export function withSpokenCodes(text: string, language?: VoiceLocale): string {
   const { label, words } = SPOKEN[resolveVoiceLocale(language)];
   return text.replaceAll(TOKENS, (match, code: string | undefined) => {
     if (!code || !isCode(code)) return match;
-    const said = [...code.replaceAll(" ", "")].map((character) => words[character] ?? character);
-    return `${code} (${label}: ${said.join(" ")})`;
+    // Letters stay together: spelled out, "R E S" loses its E in Spanish.
+    const said = code.match(GROUPS)!.map((group) =>
+      group
+        .match(/[A-Z]+|./gu)!
+        .map((part) => words[part] ?? part)
+        .join(" "),
+    );
+    return `${code} (${label}: ${said.join(", ")})`;
   });
 }

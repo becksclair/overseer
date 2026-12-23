@@ -3505,25 +3505,27 @@ export class OpenAiLiveGateway {
       const desktop = call.desktopWork;
       const work = desktop ? undefined : this.opts.activeTask?.(call.voiceSessionId);
       const waitingTask = desktop ? undefined : this.waiting(call).waitingTask;
-      const lines = [
-        desktop && this.currentDesktopOwner(call, desktop)
-          ? prompts.compactionDesktopOpen
-          : work
-            ? prompts.compactionWorkInProgress(clip(work, 250, ""))
-            : prompts.compactionNoWork(
-                waitingTask
-                  ? {
-                      state: waitingTask.state,
-                      instruction: clip(waitingTask.instruction, 250, ""),
-                    }
-                  : undefined,
-              ),
-        ...call.results.map((result, index) => prompts.compactionResultTold(index, result)),
-        ...[...call.watchFacts.values()]
-          .slice(-2)
-          .map((fact) => prompts.compactionWatchUpdate(clip(fact, 150, ""))),
-      ];
-      return prompts.compactionState(lines);
+      const state = (results: readonly string[]) =>
+        prompts.compactionState([
+          desktop && this.currentDesktopOwner(call, desktop)
+            ? prompts.compactionDesktopOpen
+            : work
+              ? prompts.compactionWorkInProgress(clip(work, 250, ""))
+              : prompts.compactionNoWork(
+                  waitingTask
+                    ? {
+                        state: waitingTask.state,
+                        instruction: clip(waitingTask.instruction, 250, ""),
+                      }
+                    : undefined,
+                ),
+          ...results.map((result, index) => prompts.compactionResultTold(index, result)),
+          ...[...call.watchFacts.values()]
+            .slice(-2)
+            .map((fact) => prompts.compactionWatchUpdate(clip(fact, 150, ""))),
+        ]);
+      const spoken = state(call.results.map((result) => withSpokenCodes(result, call.locale)));
+      return byteLength(spoken) <= MAX_APPEND_CHARS ? spoken : state(call.results);
     });
     this.flushBackground(call);
     // The camera/screen-video note may be gone too. The next frame or capability sync says it again.
@@ -8536,7 +8538,7 @@ export class OpenAiLiveGateway {
       const failure = trimmed(output.message)
         ? outputPrompts.failedWithReason(trimmed(output.message))
         : outputPrompts.failedNoReason;
-      deliver("commentary", spoken(failure));
+      deliverResult(spoken(failure));
       told(failure);
     } else if (output.status === "cancelled") {
       this.endWork(call, id);
@@ -8568,10 +8570,7 @@ export class OpenAiLiveGateway {
       const choices = Array.isArray(output.choices)
         ? output.choices.map(spoken).filter(Boolean)
         : [];
-      deliver(
-        "commentary",
-        outputPrompts.questionPrompt({ prompt: spoken(output.prompt), choices }),
-      );
+      deliverResult(outputPrompts.questionPrompt({ prompt: spoken(output.prompt), choices }));
     }
     if (
       call.pendingEnd?.waitingForResult &&
