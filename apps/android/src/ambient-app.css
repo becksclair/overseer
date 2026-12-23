@@ -235,6 +235,10 @@ h2 {
   .voice-stage #phone-call-panel-root {
     width: 100%;
   }
+  /* Its own row, so a caption never pushes the orb and controls apart. */
+  .voice-stage .voice-caption {
+    order: 1;
+  }
 }
 .voice-stage::before,
 .voice-stage::after {
@@ -397,9 +401,6 @@ h2 {
 #clear-screen {
   min-height: 2.25rem;
   border-radius: 999px;
-}
-.work-status[hidden] {
-  display: none;
 }
 #resume-last-thread {
   display: inline-flex;

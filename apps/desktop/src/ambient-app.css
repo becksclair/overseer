@@ -397,9 +397,6 @@ select {
   font-weight: 600;
   letter-spacing: -0.02em;
 }
-.work-status[hidden] {
-  display: none;
-}
 .chat-drawer {
   --drawer-handle-height: 1.25rem;
   --drawer-closed-height: 4.95rem;

@@ -34,6 +34,34 @@ describe("voice bubble renderer client", () => {
     ]);
   });
 
+  test("a question or caption covers the last message only until it clears", async () => {
+    const shown: unknown[] = [];
+    const client = createVoiceBubbleClient({
+      api: {
+        enter: async () => ({ available: true }),
+        exit: async () => ({ available: true }),
+        present: async ({ text, working }) => (shown.push([text, working]), { available: true }),
+      },
+      now: () => shown.length * 1000,
+      setTimer: () => 1,
+      clearTimer: () => undefined,
+      onError: (error) => {
+        throw error;
+      },
+    });
+    await client.setText("Book a table");
+    await client.enter();
+    await client.setWork("Checking times", true);
+    await client.setWork("Waiting for your answer", false);
+    await client.setWork("", false);
+    expect(shown).toEqual([
+      ["Book a table", false],
+      ["Checking times", true],
+      ["Waiting for your answer", false],
+      ["Book a table", false],
+    ]);
+  });
+
   test("enterOrDegrade returns entered true when enter and initial present succeed", async () => {
     const calls: unknown[] = [];
     const client = createVoiceBubbleClient({
@@ -57,7 +85,7 @@ describe("voice bubble renderer client", () => {
     expect(client.active()).toBe(true);
     expect(calls).toMatchObject([
       ["enter", 1],
-      ["present", { epoch: 1, text: "Listening…" }],
+      ["present", { epoch: 1, text: "" }],
     ]);
   });
 

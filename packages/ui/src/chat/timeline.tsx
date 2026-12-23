@@ -13,6 +13,7 @@ import {
 } from "react";
 import { createRoot } from "react-dom/client";
 import { ArrowDown, ChevronRight, Minimize2 } from "lucide-react";
+import { renderWorkLabel } from "../chat-events.ts";
 import { CopyButton } from "./copy-button.tsx";
 import {
   groupRows,
@@ -530,18 +531,13 @@ function Feed({
           ),
         )}
         {thinking && preferences.thinking && (
-          <div className="chat-thinking work-wave" role="status">
-            <span className="work-bars" aria-hidden="true">
-              <i />
-              <i />
-              <i />
-              <i />
-              <i />
-            </span>
-            <span className="chat-thinking-label work-label" key={thinking}>
-              {thinking}
-            </span>
-          </div>
+          <div
+            className="chat-thinking"
+            role="status"
+            ref={(element) => {
+              if (element) renderWorkLabel(element, thinking, true);
+            }}
+          />
         )}
       </div>
       {!options.onPinnedChange && !pinned && (

@@ -60,15 +60,18 @@ window.overseerBubble.onPresentation((presentation) => {
   const nextLayout = presentation.compact ? "compact" : "default";
   const standby = presentation.activity === "standby";
   const working = !!presentation.working && !standby;
+  const label = standby ? "Standby" : presentation.text;
+  // Without a message, only the buttons take clicks.
+  const pillRegion = String(!working && !!label);
+  const pill = text.parentElement!;
   const layoutChanged =
     document.documentElement.dataset.layout !== nextLayout ||
-    text.classList.contains("work-wave") !== working;
+    pill.dataset.bubbleHitRegion !== pillRegion;
   document.documentElement.dataset.layout = nextLayout;
   if (layoutChanged) {
-    text.parentElement!.dataset.bubbleHitRegion = String(!working);
-    snapButton.parentElement!.dataset.bubbleHitRegion = String(working);
+    pill.dataset.bubbleHitRegion = pillRegion;
+    snapButton.parentElement!.dataset.bubbleHitRegion = String(pillRegion === "false");
   }
-  const label = standby ? "Standby" : presentation.text || "Listening…";
   renderWorkLabel(text, label, working);
   const showAnalysis = Boolean(presentation.analysisMode);
   orb.setAudioBands(presentation.audio);

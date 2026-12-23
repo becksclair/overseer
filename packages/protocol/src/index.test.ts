@@ -254,7 +254,11 @@ describe("owning-client delivery contract", () => {
       taskId: "task-1",
       kind: "progress",
     });
-    expect(voiceWorkStatusLabel(applied.status)).toBe("Working");
+    expect(voiceWorkStatusLabel(applied.status)).toBe("");
+    expect(voiceWorkStatusLabel({ ...applied.status!, kind: "completed" })).toBe("");
+    expect(voiceWorkStatusLabel({ ...applied.status!, kind: "waiting_for_question" })).toBe(
+      "Waiting for your answer",
+    );
     expect(JSON.stringify(applied.status)).not.toContain("message");
     expect(applyVoiceWorkStatusDelivery(applied.status, identity, workDelivery)).toMatchObject({
       applied: false,

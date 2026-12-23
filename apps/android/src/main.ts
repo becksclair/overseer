@@ -1412,7 +1412,9 @@ function stopTarget() {
 function setActivity(value: VoiceOrbActivity | "connecting") {
   currentActivity = value;
   document.documentElement.dataset.activity = value;
-  activity.hidden = value === "idle";
+  // The orb already shows listening and speaking.
+  activity.hidden = value !== "connecting" && value !== "standby";
+  activity.parentElement!.toggleAttribute("data-live", value !== "idle");
   activity.textContent = value === "idle" ? "Ready" : value[0]!.toUpperCase() + value.slice(1);
   voiceToggleLabel.textContent =
     voiceCall.phase === "active"

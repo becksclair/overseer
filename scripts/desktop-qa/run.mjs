@@ -264,7 +264,7 @@ async function proveWindowSelection() {
   await page.waitForFunction(() => {
     const field = document.querySelector("#task-input");
     const sendButton = document.querySelector("#send-task");
-    const thinking = document.querySelector(".chat-thinking-label");
+    const thinking = document.querySelector(".chat-thinking .work-label");
     return (
       field instanceof HTMLTextAreaElement &&
       !field.disabled &&

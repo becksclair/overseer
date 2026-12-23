@@ -31,8 +31,8 @@ export function createVoiceBubbleClient(options: {
 }) {
   let active = false;
   let activity: VoiceOrbActivity = "idle";
-  let text = "Listening…";
-  let work: string | undefined;
+  let text = "";
+  let work: { text: string; busy: boolean } | undefined;
   let audio: VoiceOrbAudioBands = { low: 0, mid: 0, high: 0, overall: 0 };
   let analysisMode = false;
   const publisher = createBoundedLatestPublisher<BubblePresentation>({
@@ -49,7 +49,13 @@ export function createVoiceBubbleClient(options: {
 
   const publish = () =>
     active
-      ? publisher.request({ activity, text: work ?? text, working: !!work, audio, analysisMode })
+      ? publisher.request({
+          activity,
+          text: work?.text ?? text,
+          working: !!work?.busy,
+          audio,
+          analysisMode,
+        })
       : Promise.resolve();
 
   return {
@@ -96,19 +102,19 @@ export function createVoiceBubbleClient(options: {
       return publish();
     },
     setWork(next: string, busy: boolean) {
-      work = busy ? next : undefined;
-      if (!busy && next) text = next;
+      work = next ? { text: next, busy } : undefined;
       return publish();
     },
     setText(next: string) {
       text = next;
+      if (!work?.busy) work = undefined;
       return publish();
     },
     setAudio(next: VoiceOrbAudioBands) {
       audio = next;
       return publish();
     },
-    resetText(next = "Listening…") {
+    resetText(next = "") {
       work = undefined;
       text = next;
       return publish();

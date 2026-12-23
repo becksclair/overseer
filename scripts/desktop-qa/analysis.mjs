@@ -17,7 +17,7 @@ function installPageStandIns() {
   class Peer extends EventTarget {
     localDescription = { type: "offer", sdp: "v=0\r\n" };
     createDataChannel() {
-      return new Channel();
+      return (window.qaVoiceChannel = new Channel());
     }
     addTrack(track) {
       if (track.kind === "audio") window.qaVoiceTrack = track;
@@ -193,6 +193,19 @@ export async function proveAnalysisMode({ app, page, selectQaSession, useTheme }
   const send = (type, payload, sequence) =>
     app.evaluate((_, params) => globalThis.taskEvent(...params), [type, payload, sequence]);
   const status = page.locator("#work-status");
+  const captionTop = () => page.locator("#start-session").evaluate((el) => el.offsetTop);
+  const idleTop = await captionTop();
+  assert.equal(await page.locator("#activity-label").isVisible(), true);
+  await page.evaluate(() =>
+    window.qaVoiceChannel.dispatchEvent(
+      new MessageEvent("message", { data: JSON.stringify({ type: "session.started" }) }),
+    ),
+  );
+  assert.equal(await captionTop(), idleTop, "Going live must not move the controls");
+  // The orb alone shows listening and speaking.
+  assert.equal(await page.locator("#activity-label").textContent(), "listening");
+  assert.equal(await page.locator("#activity-label").isVisible(), false);
+  await page.screenshot({ path: "test-results/listening.png" });
   await send("TaskAccepted", { title: "Check the ferry" }, 2);
   await status.getByText("Thinking").waitFor({ timeout: 5000 });
   const activity = "Checking ferry times to Cádiz";
@@ -200,9 +213,21 @@ export async function proveAnalysisMode({ app, page, selectQaSession, useTheme }
   await send("TaskProgress", { ...progress, activity }, 3);
   await status.getByText(activity).waitFor({ timeout: 5000 });
   await page.waitForFunction(
-    (text) => document.querySelector(".chat-thinking-label")?.textContent === text,
+    (text) =>
+      ["#work-status", ".chat-thinking"].every(
+        (at) => document.querySelector(at)?.textContent === text,
+      ),
     activity,
   );
+  assert.equal(await captionTop(), idleTop, "A caption must not move the controls");
+  const offset = await page.evaluate(() => {
+    const range = document.createRange();
+    range.selectNodeContents(document.querySelector("#work-status .work-label"));
+    const words = range.getBoundingClientRect();
+    const orb = document.querySelector("#orb-host").getBoundingClientRect();
+    return words.x + words.width / 2 - (orb.x + orb.width / 2);
+  });
+  assert(Math.abs(offset) < 1, `Caption is ${offset}px off the orb's center`);
   assert.equal(await page.locator("#activity-label").isVisible(), false);
   for (const theme of ["light", "dark"]) {
     await useTheme(page, theme);
@@ -253,9 +278,20 @@ export async function proveAnalysisMode({ app, page, selectQaSession, useTheme }
   await page.evaluate(() => {
     const el = document.querySelector("#work-status");
     globalThis.workLabels = [];
-    new MutationObserver(() => globalThis.workLabels.push(el.textContent)).observe(el, {
-      childList: true,
-    });
+    globalThis.workFades = [];
+    new MutationObserver((changes) => {
+      for (const { addedNodes } of changes)
+        for (const caption of addedNodes) {
+          globalThis.workLabels.push(caption.textContent);
+          globalThis.workFades.push(
+            [...el.querySelectorAll(".work-caption")].map((item) => [
+              item.textContent,
+              getComputedStyle(item).opacity,
+              item.getAnimations().length,
+            ]),
+          );
+        }
+    }).observe(el, { childList: true });
   });
   const review = "Reviewing the ferry times";
   await send("TaskProgress", { ...progress, activity: null }, 4);
@@ -272,6 +308,11 @@ export async function proveAnalysisMode({ app, page, selectQaSession, useTheme }
   assert.deepEqual(await page.evaluate(() => globalThis.workLabels), [
     review,
     "Reading the timetable",
+  ]);
+  // The outgoing caption starts opaque and the incoming one starts invisible, both mid-transition.
+  assert.deepEqual(await page.evaluate(() => globalThis.workFades[0]), [
+    [activity, "1", 1],
+    [review, "0", 1],
   ]);
   await page.emulateMedia({ reducedMotion: "reduce" });
   assert.equal(
