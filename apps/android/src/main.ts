@@ -181,6 +181,7 @@ import { createAndroidPhoneCallLiveClient } from "./phone-call-live-client.ts";
 import { createAndroidPhoneInboxClient } from "./phone-inbox-client.ts";
 import {
   createAndroidPhoneInboxHost,
+  createPhoneInboxTargetOpener,
   type AndroidPhoneInboxDeactivateOptions,
   type AndroidPhoneInboxHost,
   type AndroidPhoneInboxNotificationTarget,
@@ -208,8 +209,10 @@ type NativeBridge = {
     settings?: boolean;
   }): Promise<{ available: boolean; enabled: boolean }>;
   consumeAssistantLaunch(options?: { expectedId?: number }): Promise<AssistantLaunchConsumption>;
+  beginPhoneInboxRead(): Promise<{ read: number }>;
   syncPhoneInboxNotifications(options: {
     snapshot: PhoneInboxSnapshot;
+    read: number;
   }): Promise<{ synced: boolean }>;
   clearPhoneInboxNotifications(): Promise<void>;
   hasPhoneInboxAction(): Promise<{ pending: boolean }>;
@@ -544,11 +547,9 @@ unlockPhoneButton.addEventListener("click", () => {
     void approve().catch(showError);
 });
 let phoneInboxHost: AndroidPhoneInboxHost | undefined;
-/** What a tapped notification leads to, until the inbox could be checked for it. */
-let phoneInboxTarget: AndroidPhoneInboxNotificationTarget | null = null;
 function deactivatePhoneInbox(reason?: string, options?: AndroidPhoneInboxDeactivateOptions): void {
   phoneInboxHost?.deactivate(reason, options);
-  if (options?.clearNotifications) phoneInboxTarget = null;
+  if (options?.clearNotifications) phoneInboxOpener.forget();
 }
 const phoneInboxClient = createAndroidPhoneInboxClient({
   onUnlockOffer: (approve) => {
@@ -571,9 +572,9 @@ function phoneInboxEligible(): boolean {
 const phoneInboxNotifications =
   Capacitor.getPlatform() === "android"
     ? {
-        sync: async (snapshot: PhoneInboxSnapshot) => {
-          await Native.syncPhoneInboxNotifications({ snapshot });
-        },
+        beginRead: async () => (await Native.beginPhoneInboxRead()).read,
+        sync: async (snapshot: PhoneInboxSnapshot, read: number) =>
+          (await Native.syncPhoneInboxNotifications({ snapshot, read })).synced,
         clear: async () => {
           await Native.clearPhoneInboxNotifications();
         },
@@ -591,39 +592,24 @@ phoneInboxHost = createAndroidPhoneInboxHost({
     }),
   checkEligibility: phoneInboxEligible,
   ...(phoneInboxNotifications ? { notifications: phoneInboxNotifications } : {}),
+  onRefreshed: () => void phoneInboxOpener.refreshed(),
 });
 
-let phoneInboxActionBusy = false;
-async function consumePendingPhoneInboxAction(): Promise<void> {
-  if (
-    phoneInboxActionBusy ||
-    isIPad ||
-    Capacitor.getPlatform() !== "android" ||
-    !enrolled ||
-    suspended ||
-    !thread.ready ||
-    !thread.identity ||
-    !phoneInboxHost?.isMounted()
-  )
-    return;
-  phoneInboxActionBusy = true;
-  try {
-    phoneInboxTarget = (await Native.consumePhoneInboxAction()).target ?? phoneInboxTarget;
-    if (!phoneInboxTarget) return;
-    const opened = await phoneInboxHost.openNotificationTarget(phoneInboxTarget);
-    phoneInboxTarget = null;
-    if (opened) chatDrawerController.open();
-  } catch {
-    // The next connection tries again.
-  } finally {
-    phoneInboxActionBusy = false;
-  }
-}
+const phoneInboxOpener = createPhoneInboxTargetOpener({
+  ready: () =>
+    !isIPad &&
+    Capacitor.getPlatform() === "android" &&
+    Boolean(enrolled && !suspended && thread.ready && thread.identity) &&
+    Boolean(phoneInboxHost?.isMounted()),
+  consume: async () => (await Native.consumePhoneInboxAction()).target,
+  open: async (target) => (await phoneInboxHost?.openNotificationTarget(target)) ?? false,
+  onOpened: () => chatDrawerController.open(),
+});
 
 /** The app starts without a conversation, but the inbox needs one to connect through. */
 async function openPhoneInboxAction(): Promise<void> {
   if (thread.target || isIPad || !enrolled || Capacitor.getPlatform() !== "android")
-    return consumePendingPhoneInboxAction();
+    return phoneInboxOpener.run();
   // A new thread, because resuming the last one would take it from the Mac it may be live on.
   if ((await Native.hasPhoneInboxAction()).pending) await openThread();
 }
@@ -2082,7 +2068,7 @@ async function onControlMessage(raw: string) {
     clearWorkStatus();
     void readWorkStatus().catch(showError);
     deactivatePhoneInbox("Control session changed.");
-    if (thread.ready) void phoneInboxHost?.sync().then(consumePendingPhoneInboxAction);
+    if (thread.ready) void phoneInboxHost?.sync().then(phoneInboxOpener.run);
     void phoneCallPanel.refresh();
     return;
   }
@@ -2735,7 +2721,7 @@ async function connectThread(
   if (!forVoice && voiceCall.phase === "idle") {
     schedulePrewarmOpenAiMedia(session);
   }
-  void phoneInboxHost?.sync().then(consumePendingPhoneInboxAction);
+  void phoneInboxHost?.sync().then(phoneInboxOpener.run);
   return session;
 }
 
@@ -3364,7 +3350,7 @@ async function loadSettings() {
       const settings = await Native.putPhoneLineSettings(body);
       latestPhoneLineSettings = settings;
       deactivatePhoneInbox("Phone line settings changed.");
-      void phoneInboxHost?.sync().then(consumePendingPhoneInboxAction);
+      void phoneInboxHost?.sync().then(phoneInboxOpener.run);
       void phoneLineController?.syncSettings(settings).catch(() => undefined);
       return settings;
     },
@@ -3380,7 +3366,7 @@ async function loadSettings() {
         ? await phoneLineController.configureCompanionMode(enabled)
         : null;
       deactivatePhoneInbox("Phone line role changed.");
-      void phoneInboxHost?.sync().then(consumePendingPhoneInboxAction);
+      void phoneInboxHost?.sync().then(phoneInboxOpener.run);
       return status;
     },
     configureAllowBluetoothListenIn: (allow) =>
@@ -4021,7 +4007,7 @@ void Native.addListener("controlStatus", (event) => {
       )
       .then((session) => {
         setSessionConnection(mediaRecovery ? "Reconnecting voice" : connectedVoiceLabel());
-        void phoneInboxHost?.sync().then(consumePendingPhoneInboxAction);
+        void phoneInboxHost?.sync().then(phoneInboxOpener.run);
         renderCatalog();
         void reconcileCommandReceipts(session).catch(showError);
         void speakPendingOpenAiResults().catch(showError);
@@ -4041,7 +4027,7 @@ void Native.addListener("controlStatus", (event) => {
     return;
   }
   if (event.state === "connected") {
-    if (thread.ready) void phoneInboxHost?.sync().then(consumePendingPhoneInboxAction);
+    if (thread.ready) void phoneInboxHost?.sync().then(phoneInboxOpener.run);
     if (voiceCall.phase === "connecting" || voiceCall.phase === "active")
       setSessionConnection(openAiMedia?.sessionStarted ? CONTROL_RECOVERY : "Control connected");
     return;
@@ -4114,8 +4100,7 @@ void Native.addListener("foregroundReady", (event) => {
   suspended = false;
   reminderStrip.refresh();
   deactivatePhoneInbox("Device resumed.");
-  if (enrolled && !isIPad && thread.ready)
-    void phoneInboxHost?.sync().then(consumePendingPhoneInboxAction);
+  if (enrolled && !isIPad && thread.ready) void phoneInboxHost?.sync().then(phoneInboxOpener.run);
   if (enrolled) document.dispatchEvent(new CustomEvent("overseer-plugins-changed"));
   if (enrolled) void configureCalendar().catch(showError);
   if (enrolled || !isIPad) void Native.callLocation({}).then(renderCallLocation).catch(showError);

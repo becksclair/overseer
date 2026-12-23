@@ -26,7 +26,8 @@ import java.util.List;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
-import java.util.function.Function;
+import java.util.function.BiFunction;
+import java.util.function.IntSupplier;
 import java.util.function.Predicate;
 import okhttp3.OkHttpClient;
 import org.json.JSONArray;
@@ -42,6 +43,7 @@ public final class HandoffWorker extends Worker {
     private static final String INBOX_NOTIFICATIONS = DEVICE + "/inbox-notifications";
     /** With exponential backoff from 30 seconds, about four hours of a network that cannot reach Overseer. */
     private static final int INBOX_ATTEMPTS = 10;
+    private static final int INBOX_READS = 5;
     // Scheduling a handoff should not initialize TLS on the Activity's main thread.
     private static final class Network {
         static final OkHttpClient HTTP = new OkHttpClient.Builder().followRedirects(false)
@@ -84,11 +86,20 @@ public final class HandoffWorker extends Worker {
     @Override @NonNull public Result doWork() {
         Context context = getApplicationContext();
         String operation = getInputData().getString("operation");
+        Result result = run(context, operation);
+        // Right after a reboot the first attempt often fails because the network is still coming up.
+        boolean checkAgainFirst = Result.retry().equals(result) && getRunAttemptCount() == 0;
+        if (INBOX.equals(operation) && !checkAgainFirst) PhoneInboxNotifications.restoreErrands(context);
+        return result;
+    }
+
+    private Result run(Context context, String operation) {
         try {
             SecureCredentialPlugin.DeviceConfig device = SecureCredentialPlugin.config(context);
             if (INBOX.equals(operation)) {
-                deliverInbox(Network.HTTP, device, pending -> PhoneInboxNotifications.show(context, pending));
-                return Result.success();
+                boolean delivered = deliverInbox(Network.HTTP, device, PhoneInboxNotifications::beginRead,
+                    (pending, read) -> PhoneInboxNotifications.show(context, pending, read));
+                return delivered ? Result.success() : retryTransient();
             }
             boolean enabled = notificationsEnabled(context);
             if (TOKEN.equals(operation)) {
@@ -137,13 +148,23 @@ public final class HandoffWorker extends Worker {
         }
     }
 
-    /** Reports only the notifications this phone posted. Anything else stays pending at the daemon. */
-    static void deliverInbox(OkHttpClient client, SecureCredentialPlugin.DeviceConfig device,
-            Function<JSONObject, List<String>> show) throws Exception {
-        List<String> posted = show.apply(request(client, device, INBOX_NOTIFICATIONS, "GET", null));
-        if (posted.isEmpty()) return;
-        request(client, device, INBOX_NOTIFICATIONS + "/ack", "POST",
-            new JSONObject().put("keys", new JSONArray(posted)));
+    /**
+     * Reports only the notifications this phone posted. Anything else stays pending at the daemon.
+     * Returns false if other updates kept overtaking the responses.
+     */
+    static boolean deliverInbox(OkHttpClient client, SecureCredentialPlugin.DeviceConfig device,
+            IntSupplier beginRead, BiFunction<JSONObject, Integer, List<String>> show) throws Exception {
+        for (int attempt = 0; attempt < INBOX_READS; attempt++) {
+            int read = beginRead.getAsInt();
+            List<String> posted = show.apply(request(client, device, INBOX_NOTIFICATIONS, "GET", null), read);
+            if (posted == null) continue;
+            if (!posted.isEmpty()) {
+                request(client, device, INBOX_NOTIFICATIONS + "/ack", "POST",
+                    new JSONObject().put("keys", new JSONArray(posted)));
+            }
+            return true;
+        }
+        return false;
     }
 
     private Result retryTransient() {

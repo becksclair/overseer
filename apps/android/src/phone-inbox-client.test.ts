@@ -501,16 +501,9 @@ describe("Android private phone inbox wiring", () => {
       main.indexOf("let phoneInboxHost"),
       main.indexOf("function renderConnectionBadge"),
     );
-    const beforeNotification = setup.slice(
-      0,
-      setup.indexOf("async function consumePendingPhoneInboxAction"),
-    );
+    const beforeNotification = setup.slice(0, setup.indexOf("const phoneInboxOpener"));
     expect(beforeNotification).not.toContain("getPhoneLineSettings");
     expect(beforeNotification).toContain("open: () => chatDrawerController.open()");
-    // The tapped target is forgotten only once the inbox was checked for it.
-    expect(setup).toMatch(
-      /await phoneInboxHost\.openNotificationTarget\(phoneInboxTarget\);\s+phoneInboxTarget = null;\s+if \(opened\) chatDrawerController\.open\(\)/u,
-    );
   });
 
   it("keeps private inbox data out of logs and durable storage", () => {

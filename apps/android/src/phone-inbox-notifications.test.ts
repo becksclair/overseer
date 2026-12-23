@@ -13,7 +13,7 @@ test("Android notification bridge syncs authorized snapshots and clears only whe
   )?.[1];
   expect(syncMethod).toBeDefined();
   expect(syncMethod).toContain("new JSONObject(snapshot.toString())");
-  expect(syncMethod).toContain("PhoneInboxNotifications.sync(getContext(), value)");
+  expect(syncMethod).toContain("PhoneInboxNotifications.sync(getContext(), value, read)");
   expect(syncMethod).not.toContain("SharedPreferences");
   expect(syncMethod).not.toContain("File");
 
@@ -29,10 +29,11 @@ test("Android notification bridge syncs authorized snapshots and clears only whe
     "PhoneInboxNotifications.clear(getContext());\n        WearPhoneService.clearEnrollment",
   );
 
-  expect(main).toContain("Native.syncPhoneInboxNotifications({ snapshot })");
+  expect(main).toContain("Native.syncPhoneInboxNotifications({ snapshot, read })");
   expect(main).toContain("await Native.clearPhoneInboxNotifications()");
   expect(main).toContain("await Native.consumePhoneInboxAction()");
-  expect(main).toContain("phoneInboxHost.openNotificationTarget(phoneInboxTarget)");
+  expect(main).toContain("phoneInboxHost?.openNotificationTarget(target)");
+  expect(main).toContain("onRefreshed: () => void phoneInboxOpener.refreshed()");
   expect(main).toContain('addListener("phoneInboxAction"');
   const clearing = [...main.matchAll(/deactivatePhoneInbox\("([^"]+)", \{ clearNotifications/gu)];
   expect(clearing.map(([, reason]) => reason)).toEqual([
