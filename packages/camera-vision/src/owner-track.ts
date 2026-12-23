@@ -183,7 +183,7 @@ export function createOwnerTracker(ports: TrackPorts) {
           faceAtMs: number;
           /** Comparisons that failed since the last match. */
           failed: number;
-          /** When it last went out of sight, jumped or changed size at once. */
+          /** When it or its face was last back in sight, jumped or changed size at once. */
           brokenAtMs: number;
           /** When somebody was seen there again. Until a comparison matches, that can be anyone. */
           returnedAtMs?: number;
@@ -335,10 +335,10 @@ export function createOwnerTracker(ports: TrackPorts) {
     const before = last?.box ?? previous.boxes[0]!;
     const near = seen && boundingBoxIou(before, frame.head ?? face!) >= threshold;
     const returned = seen && (now - seenAtMs > OWNER_FRAME_TTL_MS || (!unbroken && !near));
-    // The size of `head` is smoothed. Two faces in a row show a sudden change as it is.
-    const [old] = previous.boxes;
-    const alike =
-      !face || !old || previous.boxes.length > 1 || boundingBoxIou(old, face) >= threshold;
+    // The size of `head` is smoothed. Two faces in a row show a sudden change as it is, and one
+    // that is back after a picture without it can be anyone's.
+    const [old, ...others] = previous.boxes;
+    const alike = !face || (!!old && !others.length && boundingBoxIou(old, face) >= threshold);
     const returnedAtMs = last?.returnedAtMs ?? (returned ? now : undefined);
     const head = {
       box: frame.head ?? face ?? box,

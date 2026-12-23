@@ -39,13 +39,13 @@ stay as they are, and Android and iPad do not follow heads.
 Nobody can take the place of a head that is followed from picture to picture, so its face is
 compared less often. Anything unusual brings the normal pace back:
 
-| Situation                                                       | Next comparison after the last |
-| --------------------------------------------------------------- | ------------------------------ |
-| Alone and followed without a break                              | About 2 s                      |
-| The head jumped, changed size at once or was gone for a picture | 500 ms                         |
-| A comparison failed                                             | 500 ms, until one matches      |
-| The camera follow waits for a fresh match                       | 500 ms                         |
-| Back after 250 ms or more out of sight                          | About 170 ms                   |
+| Situation                                                                         | Next comparison after the last |
+| --------------------------------------------------------------------------------- | ------------------------------ |
+| Alone and followed without a break                                                | About 2 s                      |
+| The head jumped or changed size at once, or it or its face was gone for a picture | 500 ms                         |
+| A comparison failed                                                               | 500 ms, until one matches      |
+| The camera follow waits for a fresh match                                         | 500 ms                         |
+| Back after 250 ms or more out of sight                                            | About 170 ms                   |
 
 A wrong person who somehow took over unnoticed would keep the mark for about four seconds.
 

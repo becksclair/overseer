@@ -674,6 +674,15 @@ describe("a followed head", () => {
     run.tracker.stop();
   });
 
+  test("is compared soon after a face is back, or changed behind a picture without one", async () => {
+    const run = await followed(0.4);
+    await comparisons(run, Array(12).fill(0.4));
+    run.frame([], 0, 1, box(0.4));
+    const f = run.frame([{ xMin: 0.35, xMax: 0.45, yMin: 0.29, yMax: 0.56 }], 0, 1, box(0.4));
+    expect(run.tracker.needsVerification(f)).toBeTrue();
+    run.tracker.stop();
+  });
+
   test("a comparison from before a short gap says nothing about who came back elsewhere", async () => {
     const run = await followed(0.3);
     const before = run.frame(solo(0.3), 0, 1, box(0.3));
