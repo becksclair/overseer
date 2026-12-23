@@ -15,6 +15,7 @@ import { fireworksProvider } from "@earendil-works/pi-ai/providers/fireworks";
 import {
   FIREWORKS_1017_MODEL,
   FIREWORKS_BRAIN_MODEL,
+  FIREWORKS_GLM_MODEL,
   fireworksServedModel,
   type BrainSpeed,
   type OperatorCatalog,
@@ -41,9 +42,16 @@ export function fireworksTier(speed: BrainSpeed | undefined): BrainSpeed | undef
   return evaluation || speed === "ultrafast" ? undefined : speed;
 }
 
+const MODEL_NAMES: Record<string, string> = {
+  [FIREWORKS_BRAIN_MODEL]: "DeepSeek V4.1 Flash",
+  [FIREWORKS_1017_MODEL]: "DeepSeek V4.1 Flash 1017",
+  [FIREWORKS_GLM_MODEL]: "GLM 5.3 Flash",
+};
 /** Synthetic evaluation permits exactly one arm. Production can also resume the earlier router. */
 export function isForegroundModel(id: string | undefined): boolean {
-  return id === FOREGROUND_MODEL || (!evaluation && id === FIREWORKS_1017_MODEL);
+  return (
+    id === FOREGROUND_MODEL || (!evaluation && id !== undefined && Object.hasOwn(MODEL_NAMES, id))
+  );
 }
 
 /** Reads the Fireworks key afresh each time, under the same file checks as the foreground Brain. */
@@ -95,7 +103,7 @@ function fireworksThinkingLevelMap(
 ): NonNullable<Model<"openai-completions">["thinkingLevelMap"]> {
   if (terra) return TERRA_THINKING_MAP;
   const catalogModel =
-    fireworksCatalogModels.find((model) => model.id === id) ??
+    fireworksCatalogModels.find((model) => model.id === fireworksServedModel(id)) ??
     fireworksCatalogModels.find((model) => model.id === FIREWORKS_CATALOG_MODEL);
   if (!catalogModel?.thinkingLevelMap) {
     throw new Error(`Missing Fireworks catalog thinkingLevelMap for ${id}`);
@@ -108,10 +116,9 @@ function foregroundModel(
   baseUrl = ENDPOINT,
 ): Model<"openai-completions"> {
   if (!isForegroundModel(id)) throw new Error("Unrecognized foreground model");
-  const older = id === FIREWORKS_1017_MODEL ? " 1017" : "";
   return {
     id,
-    name: terra ? "GPT-6.1 Terra" : `DeepSeek V4.1 Flash${older}`,
+    name: terra ? "GPT-6.1 Terra" : MODEL_NAMES[id]!,
     api: "openai-completions",
     provider: FOREGROUND_PROVIDER,
     baseUrl,

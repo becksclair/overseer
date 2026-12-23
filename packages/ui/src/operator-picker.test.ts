@@ -195,3 +195,45 @@ test("Settings lists each speed of a model as its own entry and saves the one pi
   bind();
   expect(model.value).toBe("deepseek priority");
 });
+
+test("each model keeps its own effort, starting from its default", () => {
+  const speeds = [{ id: "ultrafast" as const }];
+  const brains = ["deepseek", "glm"].map((id) => ({
+    provider: "fireworks",
+    provider_label: "Fireworks",
+    model: id,
+    model_label: id,
+    effort: { id: "reasoningEffort", values: ["low", "high", "max"], default: "high" },
+    speeds,
+  }));
+  let saved: OperatorSettings = {
+    ...DEFAULT_OPERATOR_SETTINGS,
+    options: [{ id: "reasoningEffort", value: "low" }],
+  };
+  const model = new SelectStub();
+  const efforts = new SelectStub();
+  const bind = () =>
+    bindBrainDefaults({ model, effort: efforts, modelField: {}, note: {} } as never, () => saved, {
+      brains,
+      operator: { providers: [] },
+    } as never);
+  let save = bind();
+  expect(efforts.value).toBe("low");
+
+  model.pick("glm ultrafast");
+  expect(efforts.value).toBe("high");
+  saved = save();
+  expect(saved.options).toContainEqual({ id: "reasoningEffort", value: "high" });
+
+  // After a reload, the earlier model comes back at the effort it had.
+  save = bind();
+  model.pick("deepseek ultrafast");
+  expect(efforts.value).toBe("low");
+  efforts.pick("max");
+  model.pick("glm ultrafast");
+  expect(efforts.value).toBe("high");
+  model.pick("deepseek ultrafast");
+  expect(efforts.value).toBe("max");
+  saved = save();
+  expect(saved.options).toContainEqual({ id: "reasoningEffort", value: "max" });
+});

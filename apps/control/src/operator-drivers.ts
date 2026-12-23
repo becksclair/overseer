@@ -32,6 +32,7 @@ import {
 import {
   CLAUDE_BRAIN_MODELS,
   FIREWORKS_BRAIN_MODEL,
+  FIREWORKS_GLM_MODEL,
   type OperatorAvailability,
   OperatorBackendError,
   runEffortSchema,
@@ -448,9 +449,10 @@ function brainAlternatives(
   };
   return [
     // A synthetic evaluation replaces the foreground provider and runs only its own model.
-    ...(isForegroundModel(FIREWORKS_BRAIN_MODEL) &&
-    holdsCredential(fireworksKeyFile, FOREGROUND_PROVIDER)
-      ? [{ provider: FOREGROUND_PROVIDER, model: FIREWORKS_BRAIN_MODEL }]
+    ...(holdsCredential(fireworksKeyFile, FOREGROUND_PROVIDER)
+      ? [FIREWORKS_BRAIN_MODEL, FIREWORKS_GLM_MODEL]
+          .filter(isForegroundModel)
+          .map((model) => ({ provider: FOREGROUND_PROVIDER, model }))
       : []),
     ...(holdsCredential(environment.OVERSEER_BRAIN_CREDENTIALS, BRAIN_PROVIDER)
       ? [{ provider: BRAIN_PROVIDER, model: DEFAULT_BRAIN_MODEL }]
@@ -468,7 +470,9 @@ export function brainChoice({ provider, model }: BrainModel): BrainChoice {
       ? `Experimental, billed to your Anthropic key. ${limits}`
       : provider === BRAIN_PROVIDER
         ? limits
-        : undefined;
+        : model === FIREWORKS_GLM_MODEL
+          ? "Mac control is untested with this model."
+          : undefined;
   return {
     ...brainCapabilitiesFor(provider, model),
     speeds: brainSpeeds(model),

@@ -1,11 +1,13 @@
 import {
   FIREWORKS_BRAIN_MODEL,
   FIREWORKS_1017_MODEL,
+  FIREWORKS_GLM_MODEL,
+  FIREWORKS_GLM_SERVED_MODEL,
   FIREWORKS_SERVED_MODEL,
   FIREWORKS_1017_SERVED_MODEL,
 } from "@overseer/operator-contract";
 
-export const PRICING_VERSION = "2026-12-v7";
+export const PRICING_VERSION = "2026-12-v8";
 
 export const CONTEXT_TIER_272K = 272_000;
 
@@ -128,6 +130,9 @@ export const TOKEN_PRICES: readonly TokenPriceEntry[] = [
   fireworksPrice(FIREWORKS_1017_MODEL, 1.2, 0.024, 4.8),
   fireworksPrice(FIREWORKS_SERVED_MODEL, 0.15, 0.003, 0.6),
   fireworksPrice(FIREWORKS_1017_SERVED_MODEL, 0.3, 0.006, 1.2),
+  // https://app.fireworks.ai/models/fireworks/glm-5p3-flash — Ultra-fast is a preview price.
+  fireworksPrice(FIREWORKS_GLM_MODEL, 0.375, 0.075, 1.25),
+  fireworksPrice(FIREWORKS_GLM_SERVED_MODEL, 0.15, 0.03, 0.5),
   // Other tiers name the served model. Usage may still carry the router they stand in for.
   ...[FIREWORKS_BRAIN_MODEL, FIREWORKS_SERVED_MODEL].flatMap((model) => [
     fireworksPrice(model, 0.1875, 0.00375, 0.75, "priority"),
@@ -136,6 +141,10 @@ export const TOKEN_PRICES: readonly TokenPriceEntry[] = [
   ...[FIREWORKS_1017_MODEL, FIREWORKS_1017_SERVED_MODEL].flatMap((model) => [
     fireworksPrice(model, 0.375, 0.0075, 1.5, "priority"),
     fireworksPrice(model, 0.3, 0.006, 1.2, "standard"),
+  ]),
+  ...[FIREWORKS_GLM_MODEL, FIREWORKS_GLM_SERVED_MODEL].flatMap((model) => [
+    fireworksPrice(model, 0.1875, 0.0375, 0.625, "priority"),
+    fireworksPrice(model, 0.15, 0.03, 0.5, "standard"),
   ]),
   tokenEntry({
     provider: "anthropic",

@@ -336,13 +336,15 @@ OVERSEER_FIREWORKS_KEY_FILE=/absolute/path/to/fireworks-api.key
 
 Install a build that supports 1214 before changing the router. Overseer 9.0.1 rejects 1214 at startup. On the Mac that runs the daemon, change only `OVERSEER_BRAIN_MODEL` in `~/.overseer/daemon.env` if you already use 1017. Once calls and tasks are idle, quit and reopen Overseer. A value inherited from the launch environment takes precedence over the file.
 
-That model is the default. **Settings → Brain model** offers it with every other model the daemon has credentials for, and new chats use the one you save. Each speed is its own entry. A full bolt is Ultrafast, a half-filled bolt is Priority and no bolt is Standard. The model of an existing chat stays pinned, but a new speed reaches open chats on that model with their next request.
+That model is the default. **Settings → Brain model** offers it with every other model the daemon has credentials for, and new chats use the one you save. Each model keeps its own effort. Each speed is its own entry. A full bolt is Ultrafast, a half-filled bolt is Priority and no bolt is Standard. The model of an existing chat stays pinned, but a new speed reaches open chats on that model with their next request.
 
 | DeepSeek V4.1 Flash 1214 | [Price per million output tokens](https://docs.fireworks.ai/serverless/pricing) | Trade-off                               |
 | ------------------------ | ------------------------------------------------------------------------------- | --------------------------------------- |
 | Ultrafast (⚡)           | $1.50                                                                           | Writes more than twice as fast          |
 | Priority (half bolt)     | $0.75                                                                           | Served ahead of Standard                |
 | Standard (no bolt)       | $0.60                                                                           | More likely to be refused as overloaded |
+
+[GLM 5.3 Flash](https://app.fireworks.ai/models/fireworks/glm-5p3-flash) uses the same Fireworks key and has the same three speeds. Output costs $1.25, $0.625 or $0.50 per million tokens. Ultrafast is a preview price. Cached input costs ten times as much as on DeepSeek. GLM always thinks, so its efforts are low, high and max, with high as the default. On lookups, low can answer before it opens the page with the details. Computer Use has not been tested with GLM.
 
 GPT-6.1 Terra runs on the Codex plan and needs `OVERSEER_BRAIN_CREDENTIALS`. Terra and the Claude models cannot control the Mac or read attachments.
 

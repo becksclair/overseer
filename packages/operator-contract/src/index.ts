@@ -213,10 +213,13 @@ export const FIREWORKS_BRAIN_MODEL =
 export const FIREWORKS_1017_MODEL = "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast";
 export const FIREWORKS_SERVED_MODEL = "accounts/fireworks/models/deepseek-v4p1-flash-1214";
 export const FIREWORKS_1017_SERVED_MODEL = "accounts/fireworks/models/deepseek-v4p1-flash-1017";
+export const FIREWORKS_GLM_MODEL = "accounts/fireworks/routers/glm-5p3-flash-ultrafast";
+export const FIREWORKS_GLM_SERVED_MODEL = "accounts/fireworks/models/glm-5p3-flash";
 /** How fast, and at what price, a provider runs a request. `standard` names no tier on the wire. */
 export type BrainSpeed = "standard" | "priority" | "ultrafast";
 /** The checkpoint each router serves. The same ID with a service tier skips the router's price. */
 export function fireworksServedModel(router: string): string {
+  if (router === FIREWORKS_GLM_MODEL) return FIREWORKS_GLM_SERVED_MODEL;
   return router === FIREWORKS_1017_MODEL ? FIREWORKS_1017_SERVED_MODEL : FIREWORKS_SERVED_MODEL;
 }
 /** Keep an unexpected older checkpoint distinguishable from arbitrary provider text. */
@@ -225,6 +228,8 @@ export const FIREWORKS_RECEIPT_MODELS = [
   FIREWORKS_SERVED_MODEL,
   FIREWORKS_1017_MODEL,
   FIREWORKS_1017_SERVED_MODEL,
+  FIREWORKS_GLM_MODEL,
+  FIREWORKS_GLM_SERVED_MODEL,
 ] as const;
 /** Claude models the foreground Brain can run with an Anthropic API key (experimental). */
 export const CLAUDE_BRAIN_MODELS = ["claude-sonnet-5-6", "claude-opus-5-6"] as const;
@@ -234,7 +239,12 @@ export const requestedModelSchema = z.strictObject({
       .string()
       .max(64)
       .regex(/^gpt-[a-z0-9]+(?:[.-][a-z0-9]+)*$/),
-    z.enum([FIREWORKS_BRAIN_MODEL, FIREWORKS_1017_MODEL, ...CLAUDE_BRAIN_MODELS]),
+    z.enum([
+      FIREWORKS_BRAIN_MODEL,
+      FIREWORKS_1017_MODEL,
+      FIREWORKS_GLM_MODEL,
+      ...CLAUDE_BRAIN_MODELS,
+    ]),
   ]),
   effort: z.enum(["none", "minimal", "low", "medium", "high", "xhigh", "max", "unspecified"]),
 });
