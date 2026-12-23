@@ -1204,6 +1204,12 @@ describe("Autonomous guardrails: business hours, retry cap, alternate venues + s
     // Initial dial goes unanswered -> retryCount (0) < maxRetryAttempts (1) -> schedules retry #1!
     await orch.handlePhoneCallEnded({ errandId: scheduled.errandId, connected: false });
     expect(orch.getErrand(scheduled.errandId)?.state).toBe("scheduled_retry");
+    const priorities = () =>
+      orch.store
+        .listInboxItems({ nowIso: now.toISOString(), kind: "call_summary" })
+        .map(({ priority }) => priority);
+    // The errand carries on by itself, so nothing notifies the owner yet.
+    expect(priorities()).toEqual(["normal"]);
 
     // 20 minutes later -> places retry #1 (increments retryCount to 1).
     now = new Date("2026-12-21T09:25:00.000Z");
@@ -1218,6 +1224,7 @@ describe("Autonomous guardrails: business hours, retry cap, alternate venues + s
     now = new Date("2026-12-21T10:00:00.000Z");
     await orch.processScheduledWork(now);
     expect(control.placeCalls).toHaveLength(2);
+    expect(priorities().toSorted()).toEqual(["high", "normal"]);
 
     // S12: Initial out-of-hours dial with maxRetryAttempts: 0 STILL places its initial dial on open!
     now = new Date("2026-12-19T20:30:00.000Z");
@@ -1339,6 +1346,34 @@ describe("Autonomous guardrails: business hours, retry cap, alternate venues + s
     now = new Date("2026-12-24T09:00:00.000Z");
     expect((await orch.processScheduledWork(now)).retriedErrandIds).toEqual([errandId]);
     expect(control.placeCalls).toEqual([REPAIR_SHOP_NUMBER]);
+  });
+
+  test("reaching the retry limit without another call still tells the owner, once", async () => {
+    const control = new FakePhoneLineControl();
+    const now = new Date("2026-12-23T11:00:00.000Z");
+    const orch = new OutboundErrandOrchestrator({
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: control,
+      schedulerIntervalMs: 0,
+      now: () => now,
+    });
+    cleanups.push(() => orch.close());
+    orch.store.createErrand({
+      errandId: "errand-limit",
+      originatingSessionId: "owner-1",
+      venueName: "Taller Norte",
+      normalizedPhone: REPAIR_SHOP_NUMBER,
+      goal: "Order bike tube",
+      state: "scheduled_retry",
+      nextRetryAt: now.toISOString(),
+      policy: { maxRetryAttempts: 0 },
+    });
+    expect((await orch.processScheduledWork(now)).escalatedErrandIds).toEqual(["errand-limit"]);
+    await orch.processScheduledWork(now);
+    expect(control.placeCalls).toEqual([]);
+    expect(orch.store.listInboxItems({ nowIso: now.toISOString() })).toMatchObject([
+      { kind: "errand_update", priority: "high", errandId: "errand-limit", state: "unread" },
+    ]);
   });
 
   test.each(["outside hours", "busy line"])(

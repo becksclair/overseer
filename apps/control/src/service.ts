@@ -100,6 +100,7 @@ import type { ServerWebSocket } from "bun";
 import { SQLiteError } from "bun:sqlite";
 import { PhoneActions, parseCallMotion } from "./phone-actions.ts";
 import { AndroidHandoffs, type HandoffPush, type PhoneLineWakePush } from "./android-handoffs.ts";
+import { PhoneInboxDelivery, type PhoneInboxPush } from "./phone-inbox-delivery.ts";
 import {
   ReminderClock,
   ReminderConflictError,
@@ -752,6 +753,7 @@ export type ControlServiceOptions = {
   judgeToolIntent?: ToolIntentJudge;
   handoffPush?: HandoffPush;
   phoneLineWakePush?: PhoneLineWakePush;
+  phoneInboxPush?: PhoneInboxPush;
   decide?: CommandHandler;
   afterCommit?: (
     command: CommandEnvelope,
@@ -1021,6 +1023,10 @@ function imageSize(value: string | null): { width: number; height: number } | un
 
 const MAX_IDENTITY_HINT_AT_MS = 10_000_000_000_000;
 
+/** Keys as built by PhoneInboxNotifications.java. */
+const inboxNotificationReceiptSchema = z.strictObject({
+  keys: z.array(z.string().min(1).max(200)).min(1).max(250),
+});
 const ownerFaceBoxSchema = z
   .strictObject({
     xMin: z.number().finite().min(0).max(1),
@@ -1694,6 +1700,18 @@ export function createControlService(options: ControlServiceOptions = {}) {
   if (options.phoneLineWakePush) {
     phoneLineControl.setWakeDevice?.((deviceId) => handoffs.sendPhoneLineWake(deviceId));
   }
+  const receivesErrands = (deviceId: string) =>
+    phoneLineControl.deviceRole(deviceId) === "outbound_companion" && handoffs.active(deviceId);
+  const inboxDelivery = new PhoneInboxDelivery({
+    database: ledger.database,
+    store: ledger.phoneErrands,
+    recipient: () => {
+      const device = ledger.androidDevices().find(({ deviceId }) => receivesErrands(deviceId));
+      return device && { ...device, token: handoffs.tokenForDevice(device.deviceId) };
+    },
+    push: options.phoneInboxPush,
+    onError: options.onError,
+  });
   const routines = ledger.reminders.routineRunner(options.routineExecutors ?? {}, {
     ...(options.routineOwner && { owner: options.routineOwner }),
     onReconcile: (now) => ledger.routineTranscripts.prune(now),
@@ -3626,8 +3644,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
           }
           if (token !== null && (typeof token !== "string" || !/^[!-~]{1,4096}$/.test(token)))
             return errorResponse("invalid_request", "Invalid handoff token");
+          const previousToken = handoffs.tokenForDevice(deviceId);
           if (!handoffs.register(deviceId, token))
             return errorResponse("forbidden", "Active Android device authorization required", 403);
+          if (token !== previousToken) inboxDelivery.recipientChanged();
           return new Response(null, { status: 204 });
         }
         if (handoffMatch) {
@@ -3643,6 +3663,34 @@ export function createControlService(options: ControlServiceOptions = {}) {
               : errorResponse("not_found", "Handoff unavailable", 404);
         }
         return errorResponse("method_not_allowed", "Unsupported handoff request", 405);
+      }
+      const inboxNotifications = "/v1/android/devices/self/inbox-notifications";
+      if (url.pathname === inboxNotifications || url.pathname === `${inboxNotifications}/ack`) {
+        if (authenticated.kind !== "device" || !receivesErrands(authenticated.deviceId))
+          return errorResponse("forbidden", "This device does not receive phone errands", 403);
+        const { deviceId } = authenticated;
+        const ack = url.pathname !== inboxNotifications;
+        if (!ack && request.method === "GET") return json(inboxDelivery.pending(deviceId));
+        if (ack && request.method === "POST") {
+          let body: unknown;
+          try {
+            body = JSON.parse(await readBoundedRequestBody(request, 64 * 1024));
+          } catch (error) {
+            return errorResponse(
+              "invalid_request",
+              "Invalid notification receipt",
+              error instanceof RequestBodyTooLarge ? 413 : 400,
+            );
+          }
+          const receipt = inboxNotificationReceiptSchema.safeParse(body);
+          if (!receipt.success)
+            return errorResponse("invalid_request", "Invalid notification receipt");
+          note("phone_inbox.notifications_posted", {
+            posted: inboxDelivery.acknowledge(deviceId, receipt.data.keys),
+          });
+          return new Response(null, { status: 204 });
+        }
+        return errorResponse("method_not_allowed", "Unsupported notification request", 405);
       }
       if (url.pathname === "/v1/android/devices/self" && request.method === "GET") {
         if (authenticated.kind !== "device")
@@ -4163,6 +4211,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 }
               }
             }
+            if (previous.outboundCompanionDeviceId !== saved.outboundCompanionDeviceId)
+              inboxDelivery.recipientChanged();
             phoneLineControl.notifySettingsUpdated?.({
               revision: saved.revision,
               answerRingDelay: saved.answerRingDelay,
@@ -6606,7 +6656,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
         /* The next connection reads the current snapshot. */
       }
     }
+    inboxDelivery.wake();
   });
+  // Results saved just before a restart may not have reached the phone.
+  inboxDelivery.wake();
 
   const countLiveOwnerChatClients = (sessionId: string, connectionEpoch: number): number => {
     let count = 0;
@@ -8342,6 +8395,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       if (ownsPhoneLineControl) phoneLineControl.close();
       stopSessionPlanBroadcast();
       stopInboxChanges();
+      inboxDelivery.close();
       options.desktopAccess?.close();
       options.camera?.closeAll();
       codingApprovals.close();

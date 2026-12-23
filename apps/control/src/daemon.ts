@@ -124,7 +124,7 @@ import {
   ollamaCloudFromEnvironment,
 } from "./operator-drivers.ts";
 import { brainPointerIndex } from "./context-pointer-sources.ts";
-import { fcmHandoffPush, fcmPhoneLineWakePush } from "./handoff-push.ts";
+import { fcmHandoffPush, fcmPhoneInboxPush, fcmPhoneLineWakePush } from "./handoff-push.ts";
 import { resolveControlToken } from "./control-token.ts";
 import {
   ANTHROPIC_PROVIDER,
@@ -1816,6 +1816,9 @@ async function startDaemon(
       : undefined,
     phoneLineWakePush: process.env.OVERSEER_FCM_PROJECT_ID
       ? fcmPhoneLineWakePush(process.env.OVERSEER_FCM_PROJECT_ID)
+      : undefined,
+    phoneInboxPush: process.env.OVERSEER_FCM_PROJECT_ID
+      ? fcmPhoneInboxPush(process.env.OVERSEER_FCM_PROJECT_ID)
       : undefined,
     authenticate: (request): boolean | AuthPrincipal => {
       const admin = controlAdmin(request, token, localDesktop ? desktopInstance : undefined);

@@ -942,12 +942,7 @@ public class SecureCredentialPlugin extends Plugin {
             return;
         }
         controlTimer.post(() -> {
-            if (!(getActivity() instanceof MainActivity activity)
-                    || activity.isFinishing() || activity.isDestroyed()) {
-                call.resolve(new JSObject().put("synced", false));
-                return;
-            }
-            PhoneInboxNotifications.sync(activity, value);
+            PhoneInboxNotifications.sync(getContext(), value);
             call.resolve(new JSObject().put("synced", true));
         });
     }
@@ -959,6 +954,15 @@ public class SecureCredentialPlugin extends Plugin {
             PhoneInboxNotifications.clear(getContext());
             call.resolve();
         });
+    }
+
+    /** True while a tapped notification waits for the app to connect. */
+    @PluginMethod
+    public void hasPhoneInboxAction(PluginCall call) {
+        call.resolve(new JSObject().put(
+            "pending",
+            getActivity() instanceof MainActivity activity && activity.hasPendingPhoneInboxAction()
+        ));
     }
 
     @PluginMethod
@@ -2391,7 +2395,6 @@ public class SecureCredentialPlugin extends Plugin {
     @Override
     protected void handleOnDestroy() {
         foreground = false;
-        PhoneInboxNotifications.clear(getContext());
         connectivity.unregisterNetworkCallback(networkChanges);
         endActiveCallBestEffort();
         closeControl();

@@ -680,6 +680,8 @@ From a Mac conversation, “send those walking directions to my phone” sends t
 
 To register a phone for handoffs, build its APK with the matching Firebase Android configuration using `OVERSEER_ANDROID_GOOGLE_SERVICES_JSON`, then open Overseer and allow notifications. To wake the phone while locked, set `OVERSEER_FCM_PROJECT_ID` on the daemon and configure Google Application Default Credentials for a sender with `cloudmessaging.messages.create` on that project. Firebase carries an opaque handoff ID. The enrolled phone fetches the destination and acknowledges it through its usual authenticated connection to Overseer. A registered phone can also collect pending directions when Overseer opens.
 
+The same wake brings phone errand results to the phone set as the outbound companion while Overseer is closed there. A finished errand and a decision each post one notification, which opens that result or decision. The daemon counts a result as delivered only after the phone reports posting it, and keeps offering it until then or until it expires. The lock screen says that an errand has a result or needs a decision, and nothing about it. With sensitive lock screen content hidden in Android's settings, it only says there is an update.
+
 To check the path on an unlocked phone, ask Kate to open an HTTPS link. Then ask her to find a nearby business and say “get me walking directions there.” Verify the destination and walking mode in Maps and speak to Kate again while Maps is in front. After switching away from Overseer during the call, a subsequent link or navigation request should offer a tappable notification. On a Mac, ask for walking directions to the same place once with the default and once with “in Apple Maps.”
 
 ### Read-only look-ups

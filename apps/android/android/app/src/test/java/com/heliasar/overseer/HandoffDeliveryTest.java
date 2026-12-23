@@ -10,6 +10,7 @@ import okhttp3.Protocol;
 import okhttp3.Request;
 import okhttp3.Response;
 import okhttp3.ResponseBody;
+import okio.Buffer;
 import org.json.JSONObject;
 import org.junit.Before;
 import org.junit.Test;
@@ -26,8 +27,12 @@ public class HandoffDeliveryTest {
         assertEquals("paired.example", request.url().host());
         assertEquals("Bearer fixture", request.header("Authorization"));
         assertEquals("android:phone", request.header("X-Client-Id"));
-        events.add(request.method() + " " + request.url().encodedPath());
         boolean ack = request.url().encodedPath().endsWith("/ack");
+        Buffer body = new Buffer();
+        if (ack) request.body().writeTo(body);
+        String sent = body.readUtf8();
+        events.add(request.method() + " " + request.url().encodedPath()
+            + (sent.isEmpty() || sent.equals("{}") ? "" : " " + sent));
         return new Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
             .code(ack ? 204 : 200).message("OK")
             .body(ResponseBody.create(ack ? "" : response, MediaType.get("application/json"))).build();
@@ -64,6 +69,23 @@ public class HandoffDeliveryTest {
         assertThrows(IllegalArgumentException.class, () -> HandoffWorker.deliver(client, device, ID,
             handoff -> { throw new AssertionError("Posted link from handoff"); }));
         assertEquals(List.of("GET " + PATH, "GET " + PATH), events);
+    }
+
+    @Test public void reportsOnlyTheInboxNotificationsItPosted() throws Exception {
+        String inbox = "/v1/android/devices/self/inbox-notifications";
+        response = "{\"items\":[],\"pendingDecisions\":[]}";
+        HandoffWorker.deliverInbox(client, device, pending -> {
+            assertTrue(pending.has("pendingDecisions"));
+            events.add("show");
+            return List.of("item:one");
+        });
+        assertEquals(List.of("GET " + inbox, "show", "POST " + inbox + "/ack {\"keys\":[\"item:one\"]}"),
+            events);
+
+        events.clear();
+        // Notifications are turned off, so nothing was shown and the daemon keeps it pending.
+        HandoffWorker.deliverInbox(client, device, pending -> List.of());
+        assertEquals(List.of("GET " + inbox), events);
     }
 
     @Test public void refusesPathsAndOtherPushDataBeforeMakingRequests() {
