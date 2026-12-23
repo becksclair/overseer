@@ -103,6 +103,7 @@ test("masking hides whole references, including names with spaces", () => {
     ["Bearer op://Agents/Fixture A/token", "Bearer op://"],
     ["https://x.test/?a=op://Agents/A/t", "https://x.test/?a=op://"],
     ["plain", "plain"],
+    ["op://bad", "op://bad"],
   ] as const)
     expect(maskOnePasswordReferences(value)).toBe(masked);
 });

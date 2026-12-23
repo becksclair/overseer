@@ -619,24 +619,20 @@ async function copyDirectoryToStaging(sourceRoot: string, staging: string): Prom
 
 const BACKUP_PREFIX = ".overseer-backup-";
 
-/**
- * Put back any package whose replacement was cut off before it was saved. Saving stamps the
- * installation, so an installation newer than its backup means the replacement finished.
- */
+/** Put back any package whose replacement was cut off before it was saved. */
 export async function recoverInterruptedReplacements(
   pluginsRoot: string,
-  stateStore: Pick<PluginStateStore, "getInstallation">,
+  stateStore: Pick<PluginStateStore, "unfinishedReplacement" | "finishReplacement">,
 ): Promise<void> {
   const entries = await readdir(pluginsRoot).catch(() => []);
   for (const entry of entries.filter((name) => name.startsWith(BACKUP_PREFIX))) {
     const backup = join(pluginsRoot, entry);
-    const movedAsideAt = Math.floor((await stat(backup)).mtimeMs);
     for (const plugin of await readdir(backup)) {
-      const savedAt = Date.parse(stateStore.getInstallation(plugin)?.updatedAt ?? "");
-      if (savedAt >= movedAsideAt) continue;
+      if (stateStore.unfinishedReplacement(plugin) !== entry) continue;
       const destination = join(pluginsRoot, plugin);
       await rm(destination, { recursive: true, force: true });
       await rename(join(backup, plugin), destination);
+      stateStore.finishReplacement(plugin);
     }
     await rm(backup, { recursive: true, force: true });
   }
@@ -677,6 +673,8 @@ export type FullPluginInstallOptions = {
   enable?: boolean;
   permissionTier?: PluginPermissionTier;
   replace?: boolean;
+  /** Only update an installed copy. It must still be there, and the new one must be able to run. */
+  update?: boolean;
   expectedPluginName?: string;
   expectedSha256?: string;
   sourceMetadata?: PluginInstallSource;
@@ -812,6 +810,9 @@ export async function installFullPluginPackage(
     }
 
     const exists = await lstat(destination).catch(() => undefined);
+    if (!exists && options.update) {
+      throw new PluginMarketplaceError(`Plugin "${pluginName}" is no longer installed.`);
+    }
     if (exists && !options.replace) {
       throw new PluginMarketplaceError(`Plugin "${pluginName}" is already installed.`);
     }
@@ -832,7 +833,7 @@ export async function installFullPluginPackage(
         throw new PluginMarketplaceError(`Staged plugin "${pluginName}" failed validation.`);
       }
       // Find a missing executable or bad address while the installed version is still running.
-      if (enable) {
+      if (enable || options.update) {
         for (const { name } of stagedPkg.components.mcpServers)
           await resolvePortableMcpTarget(
             { plugin: pluginName, server: name },
@@ -867,6 +868,7 @@ export async function installFullPluginPackage(
           source: sourceMetadata,
         });
         backupDir = await mkdtemp(join(realRoot, BACKUP_PREFIX));
+        options.stateStore.startReplacement(pluginName, basename(backupDir));
         await rename(destination, join(backupDir, pluginName));
         backedUpDestination = destination;
       }
@@ -902,6 +904,7 @@ export async function installFullPluginPackage(
       if (exists) {
         options.grants.disablePlugin(pluginName);
         options.stateStore.clearCachedTools(pluginName);
+        options.stateStore.finishReplacement(pluginName);
       }
       for (const server of resolvedServers) {
         options.grants.enable({ plugin: pluginName, server: server.name }, server.revision);

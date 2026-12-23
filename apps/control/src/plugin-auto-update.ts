@@ -52,31 +52,29 @@ export class PluginAutoUpdater {
     const { manager, stateStore } = this.options;
     const now = this.options.now ?? Date.now;
     const { signal } = this.#abort;
-    const unreachable = new Set<string>();
     for (const { id, url } of stateStore.listMarketplaces()) {
       if (signal.aborted) return;
       const key = `${id}\0${url}`;
       const previous = this.#marketplaces.get(key);
-      if (previous && now() < previous.nextAtMs) {
-        if (previous.failures > 0) unreachable.add(id);
-        continue;
-      }
+      if (previous && now() < previous.nextAtMs) continue;
       try {
         await manager.refreshMarketplace(id, { signal });
         this.#marketplaces.set(key, { failures: 0, nextAtMs: now() + PLUGIN_UPDATE_CHECK_MS });
       } catch {
         // The manager saved the reason for the owner.
-        unreachable.add(id);
         const failures = (previous?.failures ?? 0) + 1;
         this.#marketplaces.set(key, { failures, nextAtMs: now() + retryDelayMs(failures) });
       }
     }
     if (signal.aborted) return;
 
+    // Installing asks the marketplace again, so it waits for the next successful check.
+    const failing = new Set(
+      stateStore.listMarketplaces().flatMap(({ id, checkError }) => (checkError ? [id] : [])),
+    );
     for (const { plugin, marketplaceId, version } of await manager.availableUpdates()) {
       if (signal.aborted) return;
-      // Installing asks the marketplace again, so it waits for the next successful check.
-      if (unreachable.has(marketplaceId)) continue;
+      if (failing.has(marketplaceId)) continue;
       const last = this.#plugins.get(plugin);
       const previous = last?.version === version ? last : undefined;
       if (previous && now() < previous.nextAtMs) continue;

@@ -134,6 +134,11 @@ export function migratePluginUpdates(database: Database): void {
       applied_json TEXT CHECK (applied_json IS NULL OR json_valid(applied_json)),
       pending_json TEXT CHECK (pending_json IS NULL OR json_valid(pending_json))
     ) STRICT;
+
+    CREATE TABLE IF NOT EXISTS plugin_replacements (
+      plugin TEXT PRIMARY KEY,
+      backup TEXT NOT NULL
+    ) STRICT;
   `);
   const columns = database
     .query<{ name: string }, []>("PRAGMA table_info(plugin_marketplaces)")
@@ -285,7 +290,29 @@ export class PluginStateStore {
       this.database.run("DELETE FROM plugin_installations WHERE plugin = ?", [plugin]);
       this.database.run("DELETE FROM portable_mcp_tool_cache WHERE plugin = ?", [plugin]);
       this.clearUpdate(plugin);
+      this.finishReplacement(plugin);
     })();
+  }
+
+  /** Remember which backup holds the installed version until its replacement is saved. */
+  startReplacement(plugin: string, backup: string): void {
+    this.database.run("INSERT OR REPLACE INTO plugin_replacements (plugin, backup) VALUES (?, ?)", [
+      plugin,
+      backup,
+    ]);
+  }
+
+  finishReplacement(plugin: string): void {
+    this.database.run("DELETE FROM plugin_replacements WHERE plugin = ?", [plugin]);
+  }
+
+  /** The backup an unsaved replacement left behind. */
+  unfinishedReplacement(plugin: string): string | undefined {
+    return this.database
+      .query<{ backup: string }, [string]>(
+        "SELECT backup FROM plugin_replacements WHERE plugin = ?",
+      )
+      .get(plugin)?.backup;
   }
 
   listUpdates(): Map<string, PluginUpdateRecord> {

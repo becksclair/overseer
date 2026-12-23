@@ -449,6 +449,19 @@ test("BrainSubagentCoordinator handles list_plugins, delta cues, warm follow-up 
     expect(respawned!.data?.status).toBe("completed");
     // Replacing a plugin closes its idle subagents, so the old one says to start another.
     expect(reopened!.kind).toBe("denied");
+
+    // A session that closes meanwhile starts nothing.
+    const finishAnother = pool.beginReplacement("media-mcp")!;
+    const abandoned = bindingA.invoke(
+      "spawn_agent",
+      { task_name: "Too late", message: "Under 3 hours", plugins: ["media-mcp"] },
+      { toolCallId: "t3d" },
+    );
+    const before = ledger.subagents.listForSession(sessionA).length;
+    await coordinator.closeForSession(sessionA);
+    finishAnother();
+    expect(((await abandoned) as { kind: string }).kind).toBe("denied");
+    expect(ledger.subagents.listForSession(sessionA).length).toBe(before);
   } finally {
     await coordinator.close();
     await pool.close();

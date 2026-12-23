@@ -300,12 +300,20 @@ export function containsOnePasswordReference(value: string): boolean {
   return OP_PREFIX_BOUNDARY.test(value);
 }
 
-/** The value with every reference replaced by a marker, for comparing everything around them. */
+/**
+ * The value with every reference replaced by a marker, for comparing everything around them.
+ * A value whose references cannot be read is returned as it is.
+ */
 export function maskOnePasswordReferences(value: string): string {
-  if (!containsOnePasswordReference(value)) return value;
+  let references: MatchedOnePasswordReference[];
+  try {
+    references = extractOnePasswordReferences(value);
+  } catch {
+    return value;
+  }
   let masked = "";
   let from = 0;
-  for (const { start, end } of extractOnePasswordReferences(value)) {
+  for (const { start, end } of references) {
     masked += `${value.slice(from, start)}op://`;
     from = end;
   }

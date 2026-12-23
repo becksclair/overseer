@@ -664,6 +664,7 @@ export class PluginManager {
       enable: request.enable,
       permissionTier: request.permissionTier,
       replace: request.replace ?? false,
+      update: context.admit !== undefined,
       fetchFn: this.options.fetchFn,
       githubToken: this.options.githubToken,
       signal: context.signal,
@@ -852,8 +853,14 @@ export class PluginManager {
     return next.state;
   }
 
-  /** The package must be the version listed right now, and newer than the installed one. */
-  #assertNewer({ plugin, installed, staged, listedVersion }: PluginReplacement) {
+  /** The package must be the version listed right now, and newer than the one from there. */
+  #assertNewer({ plugin, installed, staged, listedVersion, source }: PluginReplacement) {
+    if (!isSameSource(this.options.stateStore.getInstallation(plugin)?.source, source))
+      throw new PluginManagerError(
+        "conflict",
+        `${plugin} is no longer installed from this marketplace.`,
+        409,
+      );
     const from = installed?.version;
     const { version } = staged;
     if (version !== listedVersion)

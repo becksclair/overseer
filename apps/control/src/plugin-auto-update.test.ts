@@ -8,7 +8,6 @@ import {
   readFileSync,
   renameSync,
   rmSync,
-  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -593,34 +592,104 @@ test("a withdrawn or redirected update disappears with the snapshot that says so
 
 test("puts back a plugin whose replacement was cut off", async () => {
   const w = workspace();
-  for (const name of ["moved", "swapped", "saved"]) await w.install(name);
-  // Move the installed version aside, as a replacement does, at a time relative to the last save.
-  const moveAside = (name: string, offsetMs: number) => {
-    const dir = join(w.pluginsRoot, `.overseer-backup-${name}`);
-    mkdirSync(dir);
-    renameSync(join(w.pluginsRoot, name), join(dir, name));
-    const at = new Date(Date.parse(w.ledger.plugins.getInstallation(name)!.updatedAt) + offsetMs);
-    utimesSync(dir, at, at);
-  };
-  const putNewVersion = (name: string) => {
+  const names = ["moved", "swapped", "saved", "again", "removed"];
+  for (const name of names) await w.install(name);
+  /** Leave the files as a crash would: the old version set aside, perhaps the new one in place. */
+  const cutOff = (name: string, { swapped = false, suffix = "" } = {}) => {
+    const backup = `.overseer-backup-${name}${suffix}`;
+    mkdirSync(join(w.pluginsRoot, backup));
+    w.ledger.plugins.startReplacement(name, backup);
+    renameSync(join(w.pluginsRoot, name), join(w.pluginsRoot, backup, name));
+    if (!swapped) return;
     w.publish(name, { version: "1.1.0" });
     cpSync(join(w.marketplace, name), join(w.pluginsRoot, name), { recursive: true });
   };
-  moveAside("moved", 1_000);
-  moveAside("swapped", 1_000);
-  putNewVersion("swapped");
-  moveAside("saved", -1_000);
-  putNewVersion("saved");
+  cutOff("moved");
+  cutOff("swapped", { swapped: true });
+  cutOff("saved", { swapped: true });
+  w.ledger.plugins.finishReplacement("saved");
+  // A later replacement finished, or the plugin was uninstalled, before the next start.
+  cutOff("again", { swapped: true });
+  await w.manager.install(
+    { marketplaceId: "heliasar", plugin: "again", replace: true },
+    { allowLocalPaths: true },
+  );
+  cutOff("removed", { swapped: true });
+  await w.manager.uninstall({ plugin: "removed" });
 
   await recoverInterruptedReplacements(w.pluginsRoot, w.ledger.plugins);
 
-  expect(readdirSync(w.pluginsRoot).toSorted()).toEqual(["moved", "saved", "swapped"]);
-  expect((await w.summary("moved")).version).toBe("1.0.0");
-  expect((await w.summary("swapped")).version).toBe("1.0.0");
-  expect((await w.summary("saved")).version).toBe("1.1.0");
+  expect(readdirSync(w.pluginsRoot).toSorted()).toEqual(["again", "moved", "saved", "swapped"]);
+  const versions = (await w.manager.snapshot()).plugins.map((p) => [p.name, p.version]);
+  expect(Object.fromEntries(versions)).toEqual({
+    again: "1.1.0",
+    moved: "1.0.0",
+    saved: "1.1.0",
+    swapped: "1.0.0",
+  });
   // The restored version is still offered its update.
   await w.manager.refreshMarketplace("heliasar");
   expect((await w.manager.availableUpdates()).map(({ plugin }) => plugin)).toEqual(["swapped"]);
+});
+
+test("the old version stays on record as the one to restore until the new one is saved", async () => {
+  const w = workspace();
+  await w.install("mail");
+  w.publish("mail", { version: "1.1.0" });
+  const store = w.ledger.plugins;
+  const save = store.upsertInstallation.bind(store);
+  store.upsertInstallation = () => {
+    throw new Error("disk full");
+  };
+  await w.run();
+  expect(store.unfinishedReplacement("mail")).toStartWith(".overseer-backup-");
+  expect(await w.summary("mail")).toMatchObject({ version: "1.0.0", enabled: true });
+  expect(w.grants.get({ plugin: "mail", server: "api" })?.invalidated).toBe(0);
+
+  store.upsertInstallation = save;
+  await w.run();
+  expect((await w.summary("mail")).version).toBe("1.1.0");
+  expect(store.unfinishedReplacement("mail")).toBeUndefined();
+});
+
+test("an update never installs a plugin that was removed or replaced meanwhile", async () => {
+  const w = workspace();
+  await w.install("mail");
+  await w.install("notes");
+  w.publish("mail", { version: "1.1.0" });
+  w.publish("notes", { version: "1.1.0" });
+  await w.manager.refreshMarketplace("heliasar");
+
+  const uninstalled = w.manager.uninstall({ plugin: "mail" });
+  await expect(w.update("mail")).rejects.toThrow("no longer installed");
+  await uninstalled;
+
+  const local = join(w.dir, "notes");
+  cpSync(join(w.marketplace, "notes"), local, { recursive: true });
+  const manifest = join(local, "plugin.json");
+  writeFileSync(manifest, readFileSync(manifest, "utf8").replace("1.1.0", "1.0.5"));
+  const replaced = w.manager.install({ source: local, replace: true }, { allowLocalPaths: true });
+  await expect(w.update("notes")).rejects.toThrow("no longer installed from this marketplace");
+  await replaced;
+
+  const { plugins } = await w.manager.snapshot();
+  expect(plugins.map((p) => [p.name, p.version])).toEqual([["notes", "1.0.5"]]);
+});
+
+test("a disabled plugin is not updated to a version that could not be enabled", async () => {
+  const w = workspace();
+  await w.install("mail");
+  await w.manager.setEnabled({ plugin: "mail", enabled: false });
+  w.publish("mail", {
+    version: "1.1.0",
+    servers: { api: { type: "stdio", command: "overseer-no-such-command" } },
+  });
+  await w.run();
+  expect(await w.summary("mail")).toMatchObject({
+    version: "1.0.0",
+    enabled: false,
+    pendingUpdate: { state: "failed" },
+  });
 });
 
 test.each([
@@ -714,7 +783,10 @@ test("does not ask an unreachable marketplace again to install what it listed be
   let now = 0;
   const updater = new PluginAutoUpdater({
     stateStore: {
-      listMarketplaces: () => [{ id: "mp", url: "https://github.com/a/b" }] as never,
+      listMarketplaces: () =>
+        [
+          { id: "mp", url: "https://github.com/a/b", checkError: online ? null : "Offline." },
+        ] as never,
     },
     manager: {
       refreshMarketplace: async () => {
@@ -730,12 +802,13 @@ test("does not ask an unreachable marketplace again to install what it listed be
     now: () => now,
   });
   await updater.runDue();
+  // Pressing Refresh can fail between scheduled checks too.
   online = false;
-  for (now = 60 * MINUTE; now < 70 * MINUTE; now += MINUTE) await updater.runDue();
+  for (now = MINUTE; now < 70 * MINUTE; now += MINUTE) await updater.runDue();
   expect(attempts).toEqual([0]);
   online = true;
-  for (; now < 80 * MINUTE; now += MINUTE) await updater.runDue();
-  expect(attempts[1]).toBe(75);
+  await updater.runDue();
+  expect(attempts).toEqual([0, 70]);
   await updater.close();
 });
 

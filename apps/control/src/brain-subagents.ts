@@ -771,14 +771,24 @@ export class BrainSubagentCoordinator {
     }
   }
 
-  /** A subagent started while its plugin is being replaced would be closed by the replacement. */
-  async #whenReplaced(plugins: readonly string[], signal: AbortSignal | undefined): Promise<void> {
+  /**
+   * Wait until none of these plugins is being replaced, because a replacement closes the subagents
+   * that use it. False if the session or request ended meanwhile.
+   */
+  async #whenReplaced(
+    sessionId: string,
+    plugins: readonly string[],
+    signal: AbortSignal | undefined,
+  ): Promise<boolean> {
+    if (!this.#options.pool.replacementOf(plugins)) return true;
+    const epoch = this.#sessionCloseEpoch.get(sessionId);
     try {
       for (let swap; (swap = this.#options.pool.replacementOf(plugins));)
         await awaitWithAbort(swap, signal);
     } catch {
-      // Aborted. The caller checks its own signal.
+      return false;
     }
+    return !this.#closed && !signal?.aborted && this.#sessionCloseEpoch.get(sessionId) === epoch;
   }
 
   /** Whether closing this plugin's subagents now would interrupt a running or starting one. */
@@ -1011,6 +1021,11 @@ export class BrainSubagentCoordinator {
         if (name === SPAWN_AGENT_TOOL_NAME) {
           const parsed = spawnAgentArgsSchema.safeParse(rawArgs ?? {});
           if (!parsed.success) return { kind: "denied", reason: "Invalid spawn_agent arguments." };
+          if (
+            !(await this.#whenReplaced(sessionId, parsed.data.plugins ?? [], call.signal)) ||
+            !isCurrent()
+          )
+            return { kind: "denied", reason: "Cancelled while a plugin was updating." };
           return this.#handleSpawn(
             sessionId,
             threadGeneration,
@@ -1024,6 +1039,15 @@ export class BrainSubagentCoordinator {
         if (name === SEND_INPUT_TOOL_NAME) {
           const parsed = sendInputArgsSchema.safeParse(rawArgs ?? {});
           if (!parsed.success) return { kind: "denied", reason: "Invalid send_input arguments." };
+          if (
+            !(await this.#whenReplaced(
+              sessionId,
+              this.#options.store.get(parsed.data.target)?.plugins ?? [],
+              call.signal,
+            )) ||
+            !isCurrent()
+          )
+            return { kind: "denied", reason: "Cancelled while a plugin was updating." };
           return this.#handleSendInput(
             sessionId,
             threadGeneration,
@@ -1059,7 +1083,6 @@ export class BrainSubagentCoordinator {
     parentSignal: AbortSignal | undefined,
     sessionContext: SessionChannelContext,
   ) {
-    await this.#whenReplaced(input.plugins ?? [], parentSignal);
     const activeCount = [...this.#live.values()].filter(
       (entry) => entry.voiceSessionId === sessionId && !entry.closing,
     ).length;
@@ -1309,7 +1332,6 @@ export class BrainSubagentCoordinator {
     parentSignal: AbortSignal | undefined,
     sessionContext: SessionChannelContext,
   ) {
-    await this.#whenReplaced(this.#options.store.get(input.target)?.plugins ?? [], parentSignal);
     let live = this.#live.get(input.target);
     if (!live) {
       const resumed = await this.#rehydrate(
