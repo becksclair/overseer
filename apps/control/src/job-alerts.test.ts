@@ -57,11 +57,11 @@ async function delegated(verdict: (input: Judged) => Partial<Verdict> = () => ({
     judged,
     taskId,
     hangUp: () => openAiCall(runtime, "DELETE", { connectionEpoch: session.connectionEpoch }),
-    says: (text: string, startMs = 1_000) =>
+    says: (text: string, startMs = 1_000, role: "assistant" | "user" = "assistant") =>
       runtime.recordVoiceTurn({
         voiceSessionId: "voice-1",
         providerSessionId: "rtc_voice_1",
-        role: "assistant",
+        role,
         text,
         startMs,
       }),
@@ -115,11 +115,14 @@ describe("a delegated job", () => {
     await job.finish();
     await until(() => job.openAiRealtime.outputs.length > 0);
     job.says("Take Hotel Sol, it costs 90 euros.");
+    job.says("Lovely, thanks.", 3_000, "user");
     await Bun.sleep(100);
     expect(job.judged).toEqual([]);
     await job.hangUp();
     await job.settled();
-    expect(job.judged).toMatchObject([{ said: ["Take Hotel Sol, it costs 90 euros."] }]);
+    expect(job.judged).toMatchObject([
+      { said: ["Take Hotel Sol, it costs 90 euros."], asked: ["Lovely, thanks."] },
+    ]);
     expect(jobs(job.runtime.ledger)).toEqual([]);
   });
 

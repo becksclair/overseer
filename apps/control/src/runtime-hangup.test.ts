@@ -35,10 +35,11 @@ async function delegatedJob(options: { opened?: Promise<void>; lastWordsWaitMs?:
   };
   const ledger = new Ledger(":memory:");
   ledger.operatorDriver = "brain";
+  const realtime = new FakeOpenAiRealtime();
   const runtime = await createOperatorRuntime({
     ledger,
     operators,
-    openAiRealtime: new FakeOpenAiRealtime(),
+    openAiRealtime: realtime,
     authenticate: () => ({ kind: "admin" }),
     lastWordsWaitMs: options.lastWordsWaitMs,
   });
@@ -80,6 +81,24 @@ async function delegatedJob(options: { opened?: Promise<void>; lastWordsWaitMs?:
   return {
     ledger,
     runtime,
+    realtime,
+    operator,
+    /** What the owner said just before hanging up, once the gateway has judged it. */
+    lastWords: (
+      instruction: string,
+      name: "delegate_to_operator" | "steer_operator" = "delegate_to_operator",
+    ) =>
+      runtime.handleOpenAiFunctionCall({
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_1",
+        providerCallId: crypto.randomUUID(),
+        name,
+        instruction,
+        afterHangUp: true,
+      }),
+    accepted: () =>
+      ledger.replay("voice-1", 0).events.filter(({ type }) => type === "TaskAccepted"),
+    alerts: () => ledger.phoneErrands.listInboxItems({ kind: "job_result" }),
     inbox,
     connect,
     connectionEpoch,
@@ -90,6 +109,7 @@ async function delegatedJob(options: { opened?: Promise<void>; lastWordsWaitMs?:
         title,
         dueAt: "2099-01-03T18:00:00+01:00",
         timezone: "Europe/Madrid",
+        otherTime: null,
       }),
     invoke,
     offered: () => tools!.tools.map(({ name }) => name),
@@ -198,33 +218,16 @@ test("reconnecting keeps them, and handing the conversation to another owner end
 test("what she asked for as she hung up reaches her phone if it cannot start", async () => {
   await using job = await delegatedJob({ lastWordsWaitMs: 20 });
   await job.hangUp();
-  const asked = job.runtime.handleOpenAiFunctionCall({
-    voiceSessionId: "voice-1",
-    providerSessionId: "rtc_voice_1",
-    providerCallId: "last-words",
-    name: "delegate_to_operator",
-    instruction: "Look up the museum's hours",
-    afterHangUp: true,
-  });
+  const asked = job.lastWords("Look up the museum's hours");
   await expect(asked).rejects.toThrow("already handling");
-  expect(job.ledger.phoneErrands.listInboxItems({ kind: "job_result" })).toMatchObject([
+  expect(job.alerts()).toMatchObject([
     { title: "Look up the museum's hours", job: { status: "failed" }, state: "unread" },
   ]);
 });
 
 test("what she asked for just before hanging up starts afterwards, for the same owner only", async () => {
   await using job = await delegatedJob();
-  const accepted = () =>
-    job.ledger.replay("voice-1", 0).events.filter(({ type }) => type === "TaskAccepted");
-  const lastWords = (instruction: string) =>
-    job.runtime.handleOpenAiFunctionCall({
-      voiceSessionId: "voice-1",
-      providerSessionId: "rtc_voice_1",
-      providerCallId: crypto.randomUUID(),
-      name: "delegate_to_operator",
-      instruction,
-      afterHangUp: true,
-    });
+  const { accepted, lastWords } = job;
   await job.hangUp();
   await job.finish();
   job.inbox.socket.close();
@@ -253,4 +256,58 @@ test("what she asked for just before hanging up starts afterwards, for the same 
   });
   await lastWords("Look up the way there");
   expect(accepted()).toHaveLength(3);
+});
+
+test("calling straight back does not lose what she asked for as she hung up", async () => {
+  await using job = await delegatedJob();
+  await job.hangUp();
+  await job.finish();
+  job.realtime.activeSessions.clear();
+  job.realtime.providerSessionId = "rtc_voice_2";
+  expect(
+    (await openAiCall(job.runtime, "POST", { connectionEpoch: job.connectionEpoch })).ok,
+  ).toBeTrue();
+  await job.lastWords("Look up the museum's hours");
+  expect(job.accepted()).toHaveLength(2);
+});
+
+test.each([
+  ["arrives", "accepted", []],
+  ["is refused", "rejected", [{ title: "Add the ticket price", state: "unread" }]],
+  ["may not arrive", "indeterminate", [{ title: "Add the ticket price", state: "unread" }]],
+] as const)("an addition she made as she hung up that %s", async (_case, kind, alerts) => {
+  await using job = await delegatedJob();
+  await job.hangUp();
+  job.operator.dispatch = async ({ commandId }) =>
+    kind === "accepted"
+      ? { kind, commandId, evidence: "projection_correlated" }
+      : { kind, commandId, reason: "fixture" };
+  await job.lastWords("Add the ticket price", "steer_operator").catch(() => undefined);
+  expect(job.alerts()).toMatchObject(alerts as never);
+  expect(job.alerts()).toHaveLength(alerts.length);
+});
+
+test("a last request for her screen reaches her phone", async () => {
+  await using job = await delegatedJob();
+  await job.hangUp();
+  const request = {
+    voiceSessionId: "voice-1",
+    providerSessionId: "rtc_voice_1",
+    providerCallId: "last-words",
+    text: "Close that window",
+  };
+  job.runtime.handleLastWordsDropped({ ...request, providerSessionId: "another-call" });
+  expect(job.alerts()).toEqual([]);
+  job.runtime.handleLastWordsDropped(request);
+  expect(job.alerts()).toMatchObject([{ title: "Close that window", state: "unread" }]);
+});
+
+test("her last words start nothing once her access was withdrawn", async () => {
+  await using job = await delegatedJob();
+  await job.hangUp();
+  await job.finish();
+  job.ledger.database.run("UPDATE sessions SET status = 'revoked' WHERE session_id = 'voice-1'");
+  await job.lastWords("Look up the museum's hours");
+  expect(job.accepted()).toHaveLength(1);
+  expect(job.alerts().filter(({ title }) => title.includes("museum"))).toEqual([]);
 });

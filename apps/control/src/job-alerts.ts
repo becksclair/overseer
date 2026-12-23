@@ -96,12 +96,12 @@ export class JobAlerts {
     );
   }
 
-  /** What the owner asked for as they hung up could not start, and nobody could say so. */
+  /** What the owner asked for as they hung up is not known to have worked, and nobody could say so. */
   notStarted(sessionId: string, request: string, requestId: string): void {
     this.#save(
       { sessionId, key: requestId, title: request },
       "failed",
-      "You asked for this as you hung up, and it could not be started. Ask again when you want it done.",
+      "You said this as you hung up, but it may not have gone through. Ask again if you still want it.",
     );
   }
 
@@ -217,7 +217,8 @@ export class JobAlerts {
       {
         request: this.#request(row),
         result,
-        said: this.#saidSince(sessionId, since),
+        said: this.#saidSince(sessionId, since, "AssistantTurnFinal"),
+        asked: this.#saidSince(sessionId, since, "UserTurnFinal"),
         callPlaced: ledger.phoneErrands
           .listErrands({ sessionId })
           .some(({ createdAt }) => createdAt >= since),
@@ -307,16 +308,20 @@ export class JobAlerts {
     return dispatch?.instruction.trim() || "Your request";
   }
 
-  /** What she said on calls of this conversation since then. */
-  #saidSince(sessionId: string, at: string): string[] {
+  /** What either of them said on calls of this conversation since then. */
+  #saidSince(
+    sessionId: string,
+    at: string,
+    turn: "AssistantTurnFinal" | "UserTurnFinal",
+  ): string[] {
     return this.#database
-      .query<{ text: string }, [string, string]>(
+      .query<{ text: string }, [string, string, string]>(
         `SELECT envelope_json->>'$.payload.text' AS text FROM session_events
-         WHERE session_id = ? AND event_type = 'AssistantTurnFinal' AND created_at >= ?
+         WHERE session_id = ? AND event_type = ? AND created_at >= ?
            AND envelope_json->>'$.source' = 'openai'
          ORDER BY sequence`,
       )
-      .all(sessionId, at)
+      .all(sessionId, turn, at)
       .map(({ text }) => text);
   }
 

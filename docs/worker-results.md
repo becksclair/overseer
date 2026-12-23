@@ -63,9 +63,14 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
 `JobAlerts` watches each job that the owner delegated on an app voice call, once no call is up. It
 waits until the job and its background workers are done, and adds a worker's result only if the job
 ended before receiving it. If the owner has not had the outcome on a screen, a judge compares the
-result with what was said on the call. Whatever they were not told becomes one `job_result` item in
+result with what was said on the call. A question that they answered later on the call is settled too.
+Whatever they were not told becomes one `job_result` item in
 the phone inbox, which alerts the companion phone. "Delivered" is recorded only when the phone
 confirms that it posted the notification. If the judge fails, the owner is alerted.
+
+What the owner asks as they hang up is still judged and acted on, also if the provider ends the call
+before the app reports the hang-up. If it may not have worked, or if it needed the screen, they get
+an item that says so. A call that is only lost starts nothing.
 
 Phone calls, public personas, excluded sessions and anyone but the owner receive none of this. Their
 workers answer in plain text, as they did before.
