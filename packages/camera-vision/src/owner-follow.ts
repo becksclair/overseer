@@ -16,8 +16,11 @@ const DEAD_ZONE = 2;
 const SETTLED = 0.5;
 const MAX_SPEED = 60;
 const MAX_ACCELERATION = 600;
-/** Someone who stands up fast leaves the picture. The head finishes that move, at most this far. */
-const COAST_DEGREES = 20;
+/**
+ * Someone who stands up fast leaves the picture. The head finishes that move, at most this far.
+ * It has to stay below 20 degrees even when the motors are slower than the model.
+ */
+const COAST_DEGREES = 17;
 const COAST_MS = 900;
 const COAST_MIN_SPEED = 10;
 /** The command rests this long before a difference counts as someone else moving the head. */
@@ -99,24 +102,21 @@ function createAxis(name: AxisName, start: number) {
         };
       }
     },
-    /** `leaving` is the way a face next to the edge of the picture was going, or 0. */
+    /**
+     * Where the head is and where it is still going. `leaving` is the way a face next to the edge
+     * of the picture was going, or 0.
+     */
     lost(now: number, leaving: -1 | 0 | 1) {
-      if (
-        face &&
-        leaving &&
-        face.speed * leaving > COAST_MIN_SPEED &&
-        now - face.at < FACE_TTL_MS
-      ) {
-        advance(now);
-        const head = headAt(now, now);
-        const angle = face.angle + face.speed * 0.45;
-        coast = {
-          until: now + COAST_MS,
-          angle: clamp(angle, head - COAST_DEGREES, head + COAST_DEGREES),
-        };
-      }
+      advance(now);
+      const catching =
+        face && leaving && face.speed * leaving > COAST_MIN_SPEED && now - face.at < FACE_TTL_MS;
+      const end = catching ? face!.angle + face!.speed * 0.45 : command;
       face = undefined;
       moving = false;
+      return { head: headAt(now, now), end };
+    },
+    finish(now: number, angle: number) {
+      coast = { until: now + COAST_MS, angle };
     },
     step(now: number) {
       const seconds = clamp(now - (steppedAt ?? now - 10), 0, 50) / 1000;
@@ -184,9 +184,14 @@ export function createOwnerFollow(start: HeadAngles) {
     /** The match is gone. At most this finishes a move the person had already started. */
     lost(now: number) {
       if (!last) return;
-      pan.lost(now, edge(last.xMin, last.xMax, AXES.pan));
-      tilt.lost(now, edge(last.yMin, last.yMax, AXES.tilt));
+      const across = pan.lost(now, edge(last.xMin, last.xMax, AXES.pan));
+      const up = tilt.lost(now, edge(last.yMin, last.yMax, AXES.tilt));
       last = undefined;
+      // One limit for the whole turn, in whichever direction.
+      const turn = Math.hypot(across.end - across.head, up.end - up.head);
+      const share = Math.min(1, COAST_DEGREES / turn);
+      pan.finish(now, across.head + (across.end - across.head) * share);
+      tilt.finish(now, up.head + (up.end - up.head) * share);
     },
     step: (now: number): HeadAngles => ({ pan: pan.step(now), tilt: tilt.step(now) }),
     unexpected: (now: number) => pan.unexpected(now) || tilt.unexpected(now),

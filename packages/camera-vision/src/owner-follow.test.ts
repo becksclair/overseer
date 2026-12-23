@@ -173,21 +173,31 @@ describe("following a person", () => {
   });
 
   test("moves at most 20 degrees after it loses someone who leaves fast", () => {
-    for (const [rise, seconds] of [
-      [35, 0.4],
-      [50, 0.5],
-      [26, 0.3],
-    ] as const) {
-      const up = between(0, rise, 0.5, seconds);
+    for (const { pan = 0, tilt = 0, seconds, ...camera } of [
+      { tilt: 35, seconds: 0.4 },
+      { tilt: 50, seconds: 0.5 },
+      { tilt: 26, seconds: 0.3 },
+      { pan: 50, tilt: 25, seconds: 1 },
+      { pan: 50, seconds: 1, tau: 320, delay: 160 },
+      { pan: 50, tilt: 25, seconds: 1, tau: 320, delay: 160 },
+      { pan: 60, tilt: 40, seconds: 0.8, tau: 120, delay: 50 },
+    ]) {
       const { trace, lostAt } = simulate({
-        person: (time) => ({ pan: 12, tilt: -4 + up(time) }),
+        person: (time) => ({
+          pan: 12 + between(0, pan, 0.5, seconds)(time),
+          tilt: -4 + between(0, tilt, 0.5, seconds)(time),
+        }),
         seconds: 4,
         faceEveryMs: 33,
         // They stay unseen, so all later movement is the coast.
         neverBack: true,
+        ...camera,
       });
-      const from = trace[lostAt!]!.head.tilt;
-      expect(worst(trace.slice(lostAt).map(({ head }) => head.tilt - from))).toBeLessThan(20.5);
+      const from = trace[lostAt!]!.head;
+      const moved = trace
+        .slice(lostAt)
+        .map(({ head }) => Math.hypot(head.pan - from.pan, head.tilt - from.tilt));
+      expect(worst(moved), JSON.stringify({ pan, tilt, ...camera })).toBeLessThan(20);
     }
   });
 

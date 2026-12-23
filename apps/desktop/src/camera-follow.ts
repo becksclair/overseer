@@ -146,6 +146,7 @@ export function createCameraFollow(ports: CameraFollowPorts) {
       );
       if (byHand(endReason(last))) return void pause(current, true);
     }
+    if (!enabled) return;
     if (paused(current)) return show(current, "paused");
     if (!active(current)) return;
     show(current, "ready");

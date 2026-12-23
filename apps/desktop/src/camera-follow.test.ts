@@ -14,6 +14,7 @@ function fixture() {
   const states: string[] = [];
   const app = {
     allowed: true,
+    allowedMs: 0,
     sharing: true,
     session: "share-1",
     canFollow: true,
@@ -45,7 +46,10 @@ function fixture() {
   const follow = createCameraFollow({
     now: () => now,
     sleep,
-    allowed: async () => app.allowed,
+    async allowed() {
+      if (app.allowedMs) await sleep(app.allowedMs);
+      return app.allowed;
+    },
     onState: (_id, state, takenOver) => {
       states.push(takenOver ? `${state} by hand` : state);
     },
@@ -395,6 +399,21 @@ describe("letting go", () => {
     ended.app.allowed = false;
     await ended.follow.close(CAMERA, "call-ended");
     expect(ended.orders()).toEqual(["begin", "end"]);
+  });
+
+  test("a slow permission check does not bring Follow back after Settings turned it off", async () => {
+    const f = fixture();
+    f.open();
+    await f.follow.close(CAMERA, "user");
+    f.app.allowedMs = 500;
+    f.open();
+    await f.pass(200, f.at(0.5));
+    await f.follow.enable(false);
+    await f.pass(2_000, f.at(0.5));
+    expect(f.states).toEqual(["unavailable"]);
+    await f.follow.enable(true);
+    await f.pass(2_000, f.at(0.5));
+    expect(f.states).toEqual(["unavailable", "paused"]);
   });
 
   test("a head moved by something else counts as a takeover", async () => {
