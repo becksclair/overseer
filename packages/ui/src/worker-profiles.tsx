@@ -101,8 +101,12 @@ export function WorkerProfilesPanel({
           // Keeps the edits, and names a model that the daemon can no longer reach. The mobile apps
           // pass on no reason of the daemon's, so it is read from the choices that are left.
           setSaved(latest);
-          const reachable = new Set([...latest.choices, ...latest.profiles].map(modelKey));
-          const lost = profiles.filter((profile) => !reachable.has(modelKey(profile)));
+          // A profile that already had such a model may keep it and was not refused.
+          const reachable = new Set(latest.choices.map(modelKey));
+          const lost = profiles.filter((profile) => {
+            const before = latest.profiles.find(({ id }) => id === profile.id)!;
+            return !reachable.has(modelKey(profile)) && modelKey(before) !== modelKey(profile);
+          });
           const models = [...new Set(lost.map(({ model }) => model))].join(", ");
           setError(
             models
