@@ -79,6 +79,11 @@
   outline-offset: 2px;
 }
 
+/* The collapsed controls must not displace the portrait while the console opens. */
+main[inert] .voice-stage #analysis-mode-banner {
+  display: none;
+}
+
 .ac-veil {
   position: absolute;
   inset: 0;
@@ -823,7 +828,6 @@
   height: 100%;
   overflow: visible;
   pointer-events: none;
-  animation: ac-draw 420ms ease-out;
 }
 .ac-links g {
   color: var(--halo-edge);
@@ -1712,6 +1716,10 @@
   padding: 15px 13px 8px;
   overflow: visible;
 }
+/* Hold the lens tabs near their place until the next turn's words arrive. */
+.ac-shell[data-layout="phone"] .ac-spoken[data-loading] {
+  min-height: 118px;
+}
 .ac-shell[data-layout="phone"] .ac-spoken > .ac-eyebrow {
   font-size: 11px;
 }
@@ -2001,9 +2009,12 @@
   }
 }
 
-.ac-shell[data-motion] :is(.ac-stats, .ac-spoken) {
+/* The dial, the spoken words and the call controls cross other panels on their way in. */
+.ac-shell[data-motion] :is(.ac-stats, .ac-spoken, .ac-dock) {
   position: relative;
   z-index: 2;
+}
+.ac-shell[data-carry] .ac-spoken {
   overflow: visible;
 }
 
@@ -2025,22 +2036,11 @@
   width: 100%;
   height: 100%;
 }
-.ac-ghost .ac-keys {
-  justify-content: center;
-}
 .ac-ghost button {
   flex: none;
   padding: 0;
 }
 
-@keyframes ac-draw {
-  from {
-    clip-path: inset(0 100% 0 0);
-  }
-  to {
-    clip-path: inset(0 0 0 0);
-  }
-}
 @keyframes ac-spin {
   to {
     transform: rotate(1turn);

@@ -29,6 +29,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { drawEvidence } from "./analysis-motion.ts";
 
 type EvidenceTone = "ok" | "warn" | "stop" | "skip";
 
@@ -551,13 +552,17 @@ function GraphLinks({ edges, drawKey }: { edges: readonly GraphEdge[]; drawKey: 
     observer.observe(container);
     return () => observer.disconnect();
   }, []);
+  // The paths exist only once they are measured. A refresh of the same evidence redraws nothing.
+  const measured = geometry !== null;
+  useLayoutEffect(() => {
+    if (measured && svg.current) drawEvidence(svg.current);
+  }, [drawKey, measured]);
 
   const ordered = edges.toSorted((a, b) => Number(a.lit) - Number(b.lit));
   return (
     <svg
       ref={svg}
       className="ac-links"
-      key={drawKey}
       aria-hidden="true"
       {...(geometry ? { viewBox: `0 0 ${geometry.width} ${geometry.height}` } : {})}
     >
@@ -573,7 +578,7 @@ function GraphLinks({ edges, drawKey }: { edges: readonly GraphEdge[]; drawKey: 
           >
             {path && end && (
               <>
-                <path d={path} />
+                <path d={path} pathLength={edge.dashed ? undefined : 1} />
                 <circle cx={end.x} cy={end.y} r="3" />
                 <path className="ac-links__tip" d={`M${end.toX} ${end.toY}l-7 -4v8z`} />
               </>
