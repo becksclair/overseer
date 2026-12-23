@@ -192,7 +192,8 @@ function ui(emulator: Emulator) {
         const prompt = permissionPrompt(nodes);
         if (!prompt) return pick(nodes);
         if (prompt.calendar) throw new Error("Android asked for the calendar without an opt-in");
-        await tap(prompt.deny);
+        // A dialog that is still opening has no button yet. The next look finds it.
+        if (prompt.deny?.bounds) await tap(prompt.deny);
         return undefined;
       },
       what,
