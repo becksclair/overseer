@@ -1,3 +1,4 @@
+import { until } from "@overseer/test-support";
 import { afterEach, describe, expect, test } from "bun:test";
 import type { OperatorContract, OperatorManagerContract } from "@overseer/operator-contract";
 import { loadBundledPersonas, PersonaRegistry } from "@overseer/personas";
@@ -287,13 +288,15 @@ describe("Control daemon Instant Connect wiring", () => {
     );
     await cleared.promise;
     expect(delivered[1]).toContain("Nothing is left");
-    expect(coverage.at(-1)).not.toContain("calendar");
+    // She knows that it is empty, until it is no longer shared.
+    expect(coverage.at(-1)).toContain("calendar");
     const disabled = await connectSession(runtime.port!, {
       ...settings,
       calendar: false,
       resume: true,
     });
     expect(disabled.calendar).toBeFalse();
+    await until(() => !coverage.at(-1)?.includes("calendar"));
     const noCall = await connectSession(runtime.port!, {
       ...settings,
       sessionId: "control-only",

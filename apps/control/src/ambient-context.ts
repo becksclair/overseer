@@ -445,6 +445,7 @@ export class AmbientSlots implements AmbientContext {
       slot.metrics.outcome = undefined;
       slot.metrics.itemsAvailable = 0;
     }
+    this.#report();
     this.#resume();
   }
 
@@ -529,8 +530,9 @@ export class AmbientSlots implements AmbientContext {
 
   #coverage(slot: Slot) {
     const { state, delivered } = slot;
-    if (state?.outcome === "overflow") return "partial";
-    if (!state?.items.length) return slot.knownEmpty ? "complete" : undefined;
+    if (!state) return;
+    if (state.outcome === "overflow") return "partial";
+    if (!state.items.length) return slot.knownEmpty ? "complete" : undefined;
     const isKnown = same(delivered, byKey(state.items));
     return isKnown && state.items.every((item) => this.#usable(slot, item))
       ? "complete"
