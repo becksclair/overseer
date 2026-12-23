@@ -680,6 +680,7 @@ export type ControlServiceOptions = {
     connectionEpoch: number,
     snapshot: DeviceCalendar | null,
     timeZone?: string,
+    scope?: string,
   ) => void;
   /** Receives validated mid-call motion state reports (or null to clear) from the device. */
   onCallLocation?: (sessionId: string, connectionEpoch: number, enabled: boolean) => void;
@@ -1398,6 +1399,10 @@ const LIVE_VIDEO_STATS_MAX_BYTES = 4096;
 const LIVE_VIDEO_MIME_REGEX =
   /^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,20}\/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,40}$/u;
 
+const calendarScope = z
+  .string()
+  .regex(/^[0-9a-f]{1,64}$/)
+  .optional();
 const liveVideoOutboundStatsPayloadSchema = z.strictObject({
   bytesSent: z.number().finite().min(0),
   framesEncoded: z.number().finite().min(0),
@@ -5401,10 +5406,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
               !options.isPhoneCallSession?.(init.sessionId) &&
               options.sessionTrustTier?.(init.sessionId) === "owner";
             if (acceptsCalendar)
-              data.callCalendar = new CallCalendarInbox(({ snapshot, timeZone }) => {
+              data.callCalendar = new CallCalendarInbox(({ snapshot, timeZone, scope }) => {
                 if (!data.sessionId || !data.epoch || !ownsCallCalendar(data)) return;
                 try {
-                  options.onCallCalendar?.(data.sessionId, data.epoch, snapshot, timeZone);
+                  options.onCallCalendar?.(data.sessionId, data.epoch, snapshot, timeZone, scope);
                 } catch (error) {
                   options.onError?.(error);
                 }
@@ -5593,10 +5598,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
               return;
             }
             const snapshot = deviceCalendar.safeParse(value);
-            if (snapshot.success)
+            const scope = calendarScope.safeParse(value.scope);
+            if (snapshot.success && scope.success)
               data.callCalendar.receive({
                 snapshot: snapshot.data,
                 timeZone: readTimeZone(value.timeZone),
+                scope: scope.data,
               });
             return;
           }

@@ -2,6 +2,7 @@ package com.heliasar.overseer;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assume.assumeTrue;
 
@@ -36,11 +37,7 @@ public class CallCalendarLiveTest {
         assumeTrue("Synthetic calendars belong on an emulator", emulator);
         shell("pm grant " + app.getPackageName() + " android.permission.READ_CALENDAR");
         deleteCalendar();
-        shell("content insert --uri " + CALENDARS + " --bind account_name:s:" + ACCOUNT
-            + " --bind account_type:s:LOCAL --bind name:s:test --bind calendar_displayName:s:test"
-            + " --bind calendar_access_level:i:700 --bind ownerAccount:s:" + ACCOUNT
-            + " --bind visible:i:1 --bind sync_events:i:1 --bind calendar_timezone:s:UTC");
-        calendar = id("calendars", "account_name='" + ACCOUNT + "'");
+        calendar = createCalendar("home");
         insert("Synthetic lunch");
         CallCalendar.enable(app, true);
     }
@@ -56,13 +53,7 @@ public class CallCalendarLiveTest {
         change("title:s:Synthetic\\ breakfast");
         assertIdle();
 
-        watch = CallCalendar.watch(app, "thread", 7, (frame, shared) -> {
-            try {
-                return frames.add(new JSONObject(frame));
-            } catch (org.json.JSONException invalid) {
-                throw new AssertionError(invalid);
-            }
-        });
+        startWatch();
         String before = next().toString();
         assertTrue(before.contains("Synthetic breakfast"));
         assertTrue(observed());
@@ -96,6 +87,63 @@ public class CallCalendarLiveTest {
         change("title:s:Synthetic\\ late");
         assertNothingSent();
         assertIdle();
+    }
+
+    @Test public void hidingACalendarChangesTheScopeAndCancellingAnEventDoesNot() throws Exception {
+        String home = calendar;
+        String work = calendar = createCalendar("work");
+        insert("Synthetic review");
+        insert("Synthetic standup");
+        startWatch();
+        JSONObject both = next();
+        assertEquals(3, both.getJSONArray("events").length());
+
+        delete();
+        JSONObject cancelled = next();
+        assertEquals(2, cancelled.getJSONArray("events").length());
+        assertEquals(both.getString("scope"), cancelled.getString("scope"));
+
+        show(work, false);
+        JSONObject hidden = next();
+        assertEquals(1, hidden.getJSONArray("events").length());
+        assertTrue(hidden.toString().contains("Synthetic lunch"));
+        assertNotEquals(both.getString("scope"), hidden.getString("scope"));
+
+        calendar = home;
+        delete();
+        assertEquals(hidden.getString("scope"), next().getString("scope"));
+        show(work, true);
+        assertEquals(both.getString("scope"), next().getString("scope"));
+        calendar = work;
+        delete();
+        JSONObject empty = next();
+        show(work, false); // Nothing is planned in either calendar, so only the scope differs.
+        JSONObject scopeOnly = next();
+        assertEquals(0, empty.getJSONArray("events").length() + scopeOnly.getJSONArray("events").length());
+        assertEquals(hidden.getString("scope"), scopeOnly.getString("scope"));
+    }
+
+    private void startWatch() {
+        watch = CallCalendar.watch(app, "thread", 7, (frame, shared) -> {
+            try {
+                return frames.add(new JSONObject(frame));
+            } catch (org.json.JSONException invalid) {
+                throw new AssertionError(invalid);
+            }
+        });
+    }
+
+    private String createCalendar(String name) throws Exception {
+        shell("content insert --uri " + CALENDARS + " --bind account_name:s:" + ACCOUNT
+            + " --bind account_type:s:LOCAL --bind name:s:" + name + " --bind calendar_displayName:s:" + name
+            + " --bind calendar_access_level:i:700 --bind ownerAccount:s:" + ACCOUNT
+            + " --bind visible:i:1 --bind sync_events:i:1 --bind calendar_timezone:s:UTC");
+        return id("calendars", "account_name='" + ACCOUNT + "' AND name='" + name + "'");
+    }
+
+    private void show(String calendar, boolean visible) throws Exception {
+        shell("content update --uri content://com.android.calendar/calendars/" + calendar
+            + " --bind visible:i:" + (visible ? 1 : 0));
     }
 
     private JSONObject next() throws Exception {

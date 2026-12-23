@@ -1,7 +1,12 @@
 import type { DeviceCalendar } from "./device-calendar.ts";
 
 /** Null means the device stopped sharing. An empty event list is still a shared calendar. */
-export type SharedCalendar = { snapshot: DeviceCalendar | null; timeZone?: string };
+export type SharedCalendar = {
+  snapshot: DeviceCalendar | null;
+  timeZone?: string;
+  /** Fingerprint of the calendars the snapshot covers. A new scope does not mean cancelled plans. */
+  scope?: string;
+};
 
 const INTERVAL_MS = 1_000;
 

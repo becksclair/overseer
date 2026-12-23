@@ -19,6 +19,7 @@ public class CallCalendarWatchTest {
         long now;
         long midnight = 36_000_000;
         String zone = "Europe/Madrid";
+        String scope = "both";
         boolean sharing = true;
         boolean permitted = true;
         boolean sending = true;
@@ -46,7 +47,7 @@ public class CallCalendarWatchTest {
             try {
                 JSONArray events = new JSONArray();
                 for (String plan : plans) events.put(new JSONObject().put("title", plan));
-                JSONObject calendar = CallCalendar.calendar(ZoneId.of(zone), events);
+                JSONObject calendar = CallCalendar.calendar(scope, ZoneId.of(zone), events);
                 if (duringRead != null) duringRead.run();
                 return calendar;
             } catch (JSONException impossible) {
@@ -147,6 +148,28 @@ public class CallCalendarWatchTest {
         device.advance(CallCalendarWatch.SETTLE_MS);
         assertEquals("", titles());
         assertFalse(sent.get(1).has("shared"));
+    }
+
+    @Test public void hidingACalendarIsNotTheSameAsCancellingItsEvents() {
+        device.plans.add("Review");
+        start();
+        device.plans.remove("Review");
+        device.observer.run();
+        device.advance(CallCalendarWatch.SETTLE_MS);
+        assertEquals("Lunch", titles());
+        assertEquals("both", sent.get(1).optString("scope"));
+
+        device.scope = "home"; // The other calendar is empty by now, so only the scope changes.
+        device.observer.run();
+        device.advance(CallCalendarWatch.SETTLE_MS);
+        assertEquals(3, sent.size());
+        assertEquals("Lunch", titles());
+        assertEquals("home", sent.get(2).optString("scope"));
+
+        device.sharing = false;
+        watch.update();
+        device.advance(0);
+        assertFalse(sent.get(3).has("scope"));
     }
 
     @Test public void aChangeDuringTheReadIsReadAgain() {

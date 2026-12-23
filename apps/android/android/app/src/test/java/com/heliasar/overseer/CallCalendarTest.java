@@ -6,6 +6,8 @@ import android.provider.CalendarContract.Instances;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
+import java.util.ArrayDeque;
+import java.util.List;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.junit.Test;
@@ -46,16 +48,37 @@ public class CallCalendarTest {
         var events = new JSONArray();
         for (int i = 0; i < 500; ++i)
             events.put(WINDOW.event("event " + i, WINDOW.start(), WINDOW.end(), false, 0, 0));
-        var frame = new JSONObject(CallCalendar.frame("thread", 3, CallCalendar.calendar(ZoneId.of("Europe/Madrid"), events)));
+        var frame = new JSONObject(CallCalendar.frame("thread", 3, CallCalendar.calendar("ab12", ZoneId.of("Europe/Madrid"), events)));
         assertEquals("call.calendar", frame.getString("type"));
         assertEquals("thread", frame.getString("sessionId"));
         assertEquals(3, frame.getInt("connectionEpoch"));
         assertEquals(500, frame.getJSONArray("events").length());
         assertFalse(frame.has("overflow"));
         events.put(WINDOW.event("日".repeat(90_000), WINDOW.start(), WINDOW.end(), false, 0, 0));
-        frame = new JSONObject(CallCalendar.frame("thread", 3, CallCalendar.calendar(ZoneId.of("Europe/Madrid"), events)));
+        frame = new JSONObject(CallCalendar.frame("thread", 3, CallCalendar.calendar("ab12", ZoneId.of("Europe/Madrid"), events)));
         assertTrue(frame.getBoolean("overflow"));
+        assertEquals("ab12", frame.getString("scope"));
+        assertFalse(CallCalendar.withdrawn().has("scope"));
         assertEquals(0, frame.getJSONArray("events").length());
+    }
+
+    @Test public void scopeIsAStableFingerprintOfTheCoveredCalendars() {
+        // A fixed value, so that a restart or an update cannot change it unnoticed.
+        assertEquals("ba53548cadc45d55", CallCalendar.scope("device", List.of(3L, 12L)));
+        assertEquals(CallCalendar.scope("device", List.of(3L, 12L)), CallCalendar.scope("device", List.of(12L, 3L)));
+        assertNotEquals(CallCalendar.scope("device", List.of(3L, 12L)), CallCalendar.scope("device", List.of(3L)));
+        assertNotEquals(CallCalendar.scope("device", List.of(3L, 12L)), CallCalendar.scope("device", List.of(31L, 2L)));
+        assertNotEquals(CallCalendar.scope("device", List.of(3L)), CallCalendar.scope("other device", List.of(3L)));
+        assertTrue(CallCalendar.scope("device", List.of()).matches("[0-9a-f]{16}"));
+    }
+
+    @Test public void aCalendarHiddenDuringTheReadIsReadAgain() throws Exception {
+        var sets = new ArrayDeque<>(List.of(List.of(1L, 2L), List.of(1L), List.of(1L)));
+        var events = new ArrayDeque<>(List.of(new JSONArray().put("home").put("work"), new JSONArray().put("home")));
+        var calendar = CallCalendar.read("device", ZoneId.of("Europe/Madrid"), sets::remove, events::remove);
+        assertEquals(CallCalendar.scope("device", List.of(1L)), calendar.getString("scope"));
+        assertEquals("[\"home\"]", calendar.getJSONArray("events").toString());
+        assertTrue(sets.isEmpty());
     }
 
     @Test public void calendarRequiresPrivateAuthorizationAndOneFreshReadyPerEpoch() throws Exception {

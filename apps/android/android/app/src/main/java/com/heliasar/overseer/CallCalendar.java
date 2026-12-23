@@ -8,23 +8,33 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.database.ContentObserver;
+import android.database.Cursor;
+import android.net.Uri;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.SystemClock;
 import android.provider.CalendarContract;
 import android.provider.CalendarContract.Attendees;
+import android.provider.CalendarContract.Calendars;
 import android.provider.CalendarContract.Instances;
+import android.provider.Settings;
 import android.util.Log;
 import androidx.core.content.ContextCompat;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.stream.Collectors;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -78,8 +88,54 @@ final class CallCalendar {
         }
     }
 
+    interface Query<T> { T run() throws JSONException; }
+
+    /** The scope must cover exactly the calendars the events came from, so a changed set reads again. */
+    static JSONObject read(String device, ZoneId zone, Query<List<Long>> visible, Query<JSONArray> events)
+            throws JSONException {
+        List<Long> covered = visible.run();
+        while (true) {
+            JSONArray found = events.run();
+            List<Long> now = visible.run();
+            if (now.equals(covered)) return calendar(scope(device, covered), zone, found);
+            covered = now;
+        }
+    }
+
+    /** Tells a calendar that is no longer shared from cancelled plans, without naming any calendar. */
+    static String scope(String device, List<Long> calendars) {
+        // Calendar IDs are row numbers that repeat on other phones.
+        String covered = device + calendars.stream().sorted().map(id -> "\n" + id).collect(Collectors.joining());
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(covered.getBytes(StandardCharsets.UTF_8));
+            return String.format("%016x", ByteBuffer.wrap(digest).getLong());
+        } catch (NoSuchAlgorithmException impossible) {
+            throw new AssertionError(impossible);
+        }
+    }
+
+    private static Cursor query(Context app, Uri uri, String[] columns, String where, String order) {
+        Cursor rows = app.getContentResolver().query(uri, columns, where, null, order);
+        if (rows == null) throw new IllegalStateException("Calendar provider is unavailable");
+        return rows;
+    }
+
     private static JSONObject read(Context app) throws JSONException {
         ZoneId zone = ZoneId.systemDefault();
+        String device = Settings.Secure.getString(app.getContentResolver(), Settings.Secure.ANDROID_ID);
+        return read(device, zone, () -> visible(app), () -> events(app, zone));
+    }
+
+    private static List<Long> visible(Context app) {
+        List<Long> calendars = new ArrayList<>();
+        try (Cursor rows = query(app, Calendars.CONTENT_URI, new String[] {Calendars._ID},
+                Calendars.VISIBLE + " = 1 AND " + Calendars.DELETED + " = 0", Calendars._ID + " ASC")) {
+            while (rows.moveToNext()) calendars.add(rows.getLong(0));
+        }
+        return calendars;
+    }
+
+    private static JSONArray events(Context app, ZoneId zone) throws JSONException {
         Window window = Window.around(LocalDate.now(zone), zone);
         var uri = Instances.CONTENT_URI.buildUpon();
         ContentUris.appendId(uri, Math.min(window.start, window.dateStart));
@@ -87,20 +143,18 @@ final class CallCalendar {
         String[] columns = {Instances.TITLE, Instances.BEGIN, Instances.END, Instances.ALL_DAY,
             Instances.STATUS, Instances.SELF_ATTENDEE_STATUS};
         JSONArray events = new JSONArray();
-        try (var rows = app.getContentResolver().query(uri.build(), columns,
-                Instances.VISIBLE + " = 1", null, ORDER)) {
-            if (rows == null) throw new IllegalStateException("Calendar provider is unavailable");
+        try (Cursor rows = query(app, uri.build(), columns, Instances.VISIBLE + " = 1", ORDER)) {
             while (rows.moveToNext()) {
                 JSONObject event = window.event(rows.getString(0), rows.getLong(1), rows.getLong(2),
                     rows.getInt(3) != 0, rows.getInt(4), rows.getInt(5));
                 if (event != null) events.put(event);
             }
         }
-        return calendar(zone, events);
+        return events;
     }
 
-    static JSONObject calendar(ZoneId zone, JSONArray events) throws JSONException {
-        return new JSONObject().put("timeZone", zone.getId()).put("events", events);
+    static JSONObject calendar(String scope, ZoneId zone, JSONArray events) throws JSONException {
+        return new JSONObject().put("scope", scope).put("timeZone", zone.getId()).put("events", events);
     }
 
     /** Sharing ended or the calendar cannot be read. An empty event list alone means no plans are left. */
