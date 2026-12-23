@@ -4,6 +4,7 @@ import {
   createCameraIdentityRuntime,
   type CameraIdentityHintPayload,
 } from "./camera-identity-runtime.ts";
+import { consumeOwnerFrames } from "./owner-track-source.ts";
 import { createFaceDetector, type FaceLandmark } from "./face-detection.ts";
 
 function makeFaceLandmarks(centerX: number, halfWidth = 0.12): FaceLandmark[] {
@@ -36,7 +37,7 @@ const flushMicrotasks = async () => {
 };
 
 describe("createCameraIdentityRuntime", () => {
-  test("stays completely idle (zero RGBA readback, zero embedder, zero IPC) for 0 or 1 faces", async () => {
+  test("keeps empty frames idle, matches a solo owner and clears on loss", async () => {
     let facesToReturn: FaceLandmark[][] = [];
     let rgbaReads = 0;
     let embedCalls = 0;
@@ -75,8 +76,6 @@ describe("createCameraIdentityRuntime", () => {
           return new Uint8ClampedArray(160 * 120 * 4);
         },
       }),
-      setInterval: () => 1 as unknown as ReturnType<typeof setInterval>,
-      clearInterval: () => {},
     });
 
     runtime.start({ cameraId: "cam-11111111", video: {} as HTMLVideoElement });
@@ -89,17 +88,18 @@ describe("createCameraIdentityRuntime", () => {
     expect(embedCalls).toBe(0);
     expect(sent).toHaveLength(0);
 
-    // 1 face -> completely idle
     facesToReturn = [makeFaceLandmarks(0.5)];
-    expect(await runtime.step(600)).toBeNull();
-    expect(rgbaReads).toBe(0);
-    expect(embedCalls).toBe(0);
-    expect(sent).toHaveLength(0);
+    expect(await runtime.step(600)).toMatchObject({ faceCount: 1, ownerFaceIndex: 0 });
+    expect(rgbaReads).toBe(1);
+    expect(embedCalls).toBe(1);
+    facesToReturn = [];
+    await runtime.step(650);
+    expect(sent[1]?.hint).toEqual({ kind: "lost", faceCount: 0, atMs: 650 });
 
     runtime.stop();
   });
 
-  test("invokes local owner gate and emits coarse position hint ONLY when faceCount >= 2", async () => {
+  test("invokes local owner gate and emits coarse position hint in a group", async () => {
     let clockMs = 1_000;
     let rgbaReads = 0;
     let embedCalls = 0;
@@ -145,13 +145,14 @@ describe("createCameraIdentityRuntime", () => {
       }),
       now: () => clockMs,
       hintCooldownMs: 5_000,
-      setInterval: () => 1 as unknown as ReturnType<typeof setInterval>,
-      clearInterval: () => {},
     });
 
     runtime.start({ cameraId: "cam-22222222", video: {} as HTMLVideoElement });
     await flushMicrotasks();
 
+    expect(await runtime.step(400)).toBeNull();
+    expect(rgbaReads).toBe(0);
+    clockMs += 100;
     const hint = await runtime.step(500);
     expect(rgbaReads).toBe(1);
     expect(embedCalls).toBe(2);
@@ -163,13 +164,19 @@ describe("createCameraIdentityRuntime", () => {
     expect(sent[0]?.cameraId).toBe("cam-22222222");
 
     // Repeated identical hint within cooldown is deduplicated (no IPC spam).
-    clockMs += 1_000;
-    expect(await runtime.step(1_500)).toBeNull();
+    for (let i = 1; i <= 10; i++) {
+      clockMs += 100;
+      expect(await runtime.step(500 + i * 100)).toBeNull();
+    }
     expect(sent).toHaveLength(1);
 
     // After cooldown expires, hint can emit again.
-    clockMs += 6_000;
-    expect(await runtime.step(7_500)).not.toBeNull();
+    for (let i = 1; i < 40; i++) {
+      clockMs += 100;
+      expect(await runtime.step(1500 + i * 100)).toBeNull();
+    }
+    clockMs += 100;
+    expect(await runtime.step(5500)).not.toBeNull();
     expect(sent).toHaveLength(2);
 
     runtime.stop();
@@ -212,8 +219,6 @@ describe("createCameraIdentityRuntime", () => {
           return new Uint8ClampedArray(160 * 120 * 4);
         },
       }),
-      setInterval: () => 1 as unknown as ReturnType<typeof setInterval>,
-      clearInterval: () => {},
     });
 
     runtime.start({ cameraId: "cam-33333333", video: {} as HTMLVideoElement });
@@ -267,8 +272,6 @@ describe("createCameraIdentityRuntime", () => {
       now: () => clockMs,
       minHintIntervalMs: 2_000,
       hintCooldownMs: 5_000,
-      setInterval: () => 1 as unknown as ReturnType<typeof setInterval>,
-      clearInterval: () => {},
     });
 
     // 1) Superseded run finishing after stop() + start() must NOT clear the new run's inFlight flag.
@@ -314,4 +317,170 @@ describe("createCameraIdentityRuntime", () => {
 
     runtime.stop();
   });
+});
+
+test("the camera reader consumes real track samples even without a presentation callback and rejects old timestamps", async () => {
+  let now = 500;
+  let closed = 0,
+    invalidated = 0;
+  const seen: number[] = [];
+  let controller!: ReadableStreamDefaultController<VideoFrame>;
+  const source = new ReadableStream<VideoFrame>({
+    start(c) {
+      controller = c;
+    },
+  });
+  const reading = consumeOwnerFrames(
+    source.getReader(),
+    () => now,
+    (_, ms) => seen.push(ms),
+    () => invalidated++,
+  );
+  const enqueue = async (time: number, mediaTime: number) => {
+    now = time;
+    controller.enqueue({
+      timestamp: mediaTime * 1000,
+      close: () => closed++,
+    } as unknown as VideoFrame);
+    await flushMicrotasks();
+  };
+  await flushMicrotasks();
+  expect(seen).toHaveLength(0);
+  await enqueue(500, 1000);
+  await enqueue(600, 1100);
+  await enqueue(900, 1100);
+  await enqueue(910, 1000);
+  await enqueue(930, 1150);
+  expect(seen).toEqual([500, 600]);
+  expect(invalidated).toBe(1);
+  await enqueue(1000, 1500);
+  expect(seen).toEqual([500, 600, 1000]);
+  controller.close();
+  await reading;
+  expect(closed).toBe(6);
+  expect(invalidated).toBe(2);
+  expect(source.locked).toBeFalse();
+});
+
+test("a slow three-face verification leaves localization and the same verified track running", async () => {
+  let now = 0;
+  const shown: string[] = [];
+  const posts: string[] = [];
+  const faces = [makeFaceLandmarks(0.2), makeFaceLandmarks(0.5), makeFaceLandmarks(0.8)];
+  let call = 0;
+  const slow = Promise.withResolvers<void>();
+  const runtime = createCameraIdentityRuntime({
+    now: () => now,
+    showTrack: (o) => shown.push(o.state),
+    loadModels: async () => ({
+      landmarkerBytes: new Uint8Array([1]),
+      embedderBytes: new Uint8Array([2]),
+    }),
+    loadOwnerProfile: async () => OWNER_PROFILE,
+    sendIdentityHint: async ({ hint }) => {
+      posts.push(hint.kind ?? "match");
+      return { accepted: true };
+    },
+    createDetector: async () =>
+      createFaceDetector({ backend: { detectForVideo: () => ({ faceLandmarks: faces }) } }),
+    createEmbedder: async () => ({
+      embed: async () => {
+        const i = call++;
+        if (i === 3) await slow.promise;
+        return i % 3 === 0 ? [1, 0, 0, 0] : [0, 1, 0, 0];
+      },
+    }),
+    captureFrame: () => ({
+      source: {},
+      width: 160,
+      height: 120,
+      readRgba: () => new Uint8Array(160 * 120 * 4),
+    }),
+  });
+  runtime.start({ video: {} as HTMLVideoElement, cameraId: "group" });
+  await flushMicrotasks();
+  for (now = 0; now < 500; now += 100) await runtime.step();
+  const before = shown.length;
+  const verification = runtime.step();
+  expect(shown.length).toBe(before + 1);
+  for (now = 566; now <= 698; now += 66) await runtime.step();
+  expect(shown.at(-1)).toBe("tracking");
+  now = 705;
+  slow.resolve();
+  await verification;
+  expect(shown.at(-1)).toBe("verified");
+  expect(posts).toEqual(["match"]);
+  expect(call).toBe(6);
+  runtime.stop();
+});
+
+test("a delayed detector cannot reuse pixels, resurrect a stopped run or unblock a new detector", async () => {
+  let now = 100;
+  let reads = 0;
+  let samples = 0;
+  let detections = 0;
+  const posts: string[] = [];
+  const jobs = Array.from({ length: 3 }, () => Promise.withResolvers<void>());
+  const runtime = createCameraIdentityRuntime({
+    now: () => now,
+    loadModels: async () => ({
+      landmarkerBytes: new Uint8Array([1]),
+      embedderBytes: new Uint8Array([2]),
+    }),
+    loadOwnerProfile: async () => OWNER_PROFILE,
+    sendIdentityHint: async ({ cameraId, hint }) => {
+      if (hint.ownerFaceIndex !== undefined) posts.push(cameraId);
+      return { accepted: true };
+    },
+    createDetector: async () => {
+      const detector = createFaceDetector({
+        backend: { detectForVideo: () => ({ faceLandmarks: [makeFaceLandmarks(0.5)] }) },
+      });
+      return {
+        async detect(input) {
+          const index = detections++;
+          await jobs[index]!.promise;
+          return detector.detect(input);
+        },
+        close: () => detector.close(),
+      };
+    },
+    createEmbedder: async () => ({ embed: async () => [1, 0, 0, 0] }),
+    captureFrame: () => {
+      samples++;
+      return {
+        source: {},
+        width: 160,
+        height: 120,
+        readRgba: () => {
+          reads++;
+          return new Uint8Array(160 * 120 * 4);
+        },
+      };
+    },
+  });
+  const video = {} as HTMLVideoElement;
+  runtime.start({ video, cameraId: "previous" });
+  await flushMicrotasks();
+  const old = runtime.step();
+  expect(await runtime.step()).toBeNull();
+  expect(samples).toBe(1);
+  runtime.stop();
+  runtime.start({ video, cameraId: "current" });
+  await flushMicrotasks();
+  const delayed = runtime.step();
+  jobs[0]!.resolve();
+  expect(await old).toBeNull();
+  expect(await runtime.step()).toBeNull();
+  expect(samples).toBe(2);
+  now += 251;
+  jobs[1]!.resolve();
+  expect(await delayed).toBeNull();
+  expect(reads).toBe(0);
+  expect(posts).toBeEmpty();
+  jobs[2]!.resolve();
+  await runtime.step();
+  expect(posts).toEqual(["current"]);
+  expect(reads).toBe(1);
+  runtime.stop();
 });

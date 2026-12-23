@@ -74,7 +74,13 @@ unixTest(
       expect(Buffer.from(image.jpeg).equals(body)).toBe(true);
       const next = source.read();
       socket.write(Buffer.concat([record(1), record(2)]));
-      expect(await next).toEqual({ jpeg: Uint8Array.from(jpeg), moveId: 2, moving: false });
+      expect(await next).toEqual({
+        sequence: 2,
+        capturedAtMs: expect.any(Number),
+        jpeg: Uint8Array.from(jpeg),
+        moveId: 2,
+        moving: false,
+      });
     });
   },
 );

@@ -239,7 +239,7 @@ function buildStatusView(input: {
     status: "enrolled",
     badge: "Enrolled",
     shared: "pairedRevision" in input.profile && Boolean(input.profile.pairedRevision),
-    summary: `${formatOwnerEnrolledAt(input.profile.enrolledAt, input.now)} · This computer identifies your face locally in groups.`,
+    summary: `${formatOwnerEnrolledAt(input.profile.enrolledAt, input.now)} · This computer matches your face locally, alone or in a group. Only your preview shows ADMIN.`,
     note: input.note,
     noteIsError: input.noteIsError,
     canEnroll: !input.busy,

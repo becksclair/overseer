@@ -1,7 +1,7 @@
 import { watch, type FSWatcher } from "node:fs";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
-import { buildDesktopMainArtifacts } from "./build-desktop";
+import { buildDesktopMainArtifacts, cameraWorkerCommand } from "./build-desktop";
 import { inheritedPersonalMemoryVariables } from "./dev-environment";
 
 const projectRoot = resolve(import.meta.dir, "..");
@@ -121,6 +121,9 @@ let exitCode = 1;
 try {
   await buildDesktopMainArtifacts(outputRoot);
   const vite = spawn(["bun", "run", "--cwd", "apps/desktop", "dev:renderer"]);
+  for (const name of ["owner-detection-worker", "owner-face-worker"] as const) {
+    spawn([...cameraWorkerCommand(outputRoot, name), "--watch"]);
+  }
   startMainWatch("apps/desktop/src/main.ts", resolve(outputRoot, "main.cjs"));
   startMainWatch("apps/desktop/src/preload.ts", resolve(outputRoot, "preload.cjs"));
   startMainWatch("apps/desktop/src/bubble-preload.ts", resolve(outputRoot, "bubble-preload.cjs"));

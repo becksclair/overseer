@@ -1266,7 +1266,10 @@ function createWindow() {
           AbortSignal.timeout(timeoutMs ?? CAMERA_REQUEST_TIMEOUT_MS),
         ]),
       });
-      return sent.available ? { ok: true } : { ok: false, status: sent.status };
+      if (!sent.available) return { ok: false, status: sent.status };
+      if (endpoint.endsWith("/identity-hint"))
+        return { ok: (sent.body as { delivered?: boolean } | undefined)?.delivered === true };
+      return { ok: true };
     },
     remove: async ({ endpoint, headers }) => {
       await controlHttpRequest(endpoint, {
@@ -1276,7 +1279,11 @@ function createWindow() {
       });
     },
     canShowCamera: () => bubbleController?.canShowCamera() ?? false,
-    onActive: (active) => bubbleController?.setCameraActive(active),
+    onActive: (active) => {
+      bubbleController?.setCameraActive(active);
+      if (!offscreen && !window.webContents.isDestroyed())
+        window.webContents.setBackgroundThrottling(!active);
+    },
     onStopped: (cameraId, reason) => {
       if (!window.webContents.isDestroyed())
         window.webContents.send("camera-stopped", { cameraId, reason });

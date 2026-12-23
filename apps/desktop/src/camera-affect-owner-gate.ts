@@ -602,11 +602,7 @@ export function createOwnerFaceGate(options: OwnerFaceGateOptions = {}): OwnerFa
       let accepted: { faceIndex: number; similarity: number } | undefined;
       if (top && top.similarity >= threshold) {
         const marginOk = !second || top.similarity - second.similarity >= margin;
-        const stickySame =
-          matchedTrack !== undefined &&
-          matchedTrack.similarity >= threshold &&
-          trackedNow?.index === top.faceIndex;
-        if (marginOk || stickySame) accepted = top;
+        if (marginOk) accepted = top;
       }
 
       const freshVerification =
@@ -615,13 +611,15 @@ export function createOwnerFaceGate(options: OwnerFaceGateOptions = {}): OwnerFa
         lastAppliedVerifyToken = verification.token;
       }
 
-      if (!accepted && matchedTrack && matchedTrack.similarity >= threshold && trackedNow) {
-        const trackedSimilarity = bestByFace.get(trackedNow.index);
-        const rejectedByVerification =
-          freshVerification && (trackedSimilarity === undefined || trackedSimilarity < threshold);
-        if (!rejectedByVerification) {
-          accepted = { faceIndex: trackedNow.index, similarity: matchedTrack.similarity };
-        }
+      if (
+        !freshVerification &&
+        !accepted &&
+        matchedTrack &&
+        matchedTrack.similarity >= threshold &&
+        trackedNow &&
+        !second
+      ) {
+        accepted = { faceIndex: trackedNow.index, similarity: matchedTrack.similarity };
       }
 
       if (accepted) {
@@ -1007,7 +1005,7 @@ function defaultModelName(modelUrl: string | undefined): string {
   return name || "onnx-face-embedding";
 }
 
-function defaultNormalizationForModel(modelName: string): FaceCropNormalization {
+export function defaultNormalizationForModel(modelName: string): FaceCropNormalization {
   // OpenCV Zoo SFace bakes `(x - 127.5) / 128` inside the ONNX graph and expects raw 0..255 RGB.
   return modelName.toLowerCase().includes("sface") ? "raw" : "minusOneToOne";
 }

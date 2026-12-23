@@ -47,6 +47,19 @@ await writeFile(
 );
 await copyTree(resolve(root, "packages/personas/personas"), resolve(output, "personas"));
 await buildDesktopArtifacts({ outputRoot: resolve(root, "apps/desktop/dist") });
+run([
+  "bun",
+  "build",
+  "apps/desktop/src/owner-overlay-qa.ts",
+  "--target=browser",
+  "--format=iife",
+  "--outfile",
+  resolve(output, "admin.js"),
+]);
+for (const model of ["face_landmarker.task", "face_recognition_sface_2021dec.onnx"]) {
+  const source = resolve(process.env.HOME!, ".overseer/models", model);
+  if (existsSync(source)) await copyFile(source, resolve(output, model));
+}
 run(["node", resolve(dirname(appRequire.resolve("electron/package.json")), "install.js")]);
 const executable = appRequire("electron") as string;
 const playwrightCoreDir = dirname(appRequire.resolve("playwright-core/package.json"));

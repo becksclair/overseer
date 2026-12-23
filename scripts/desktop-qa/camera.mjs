@@ -13,7 +13,7 @@ import { setTimeout as delay } from "node:timers/promises";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 /** Runs in every page load of the main window, before the app's own scripts. */
-function installPageStandIns() {
+function installPageStandIns(fps) {
   class Channel extends EventTarget {
     readyState = "open";
     send() {}
@@ -74,11 +74,40 @@ function installPageStandIns() {
       context.font = "bold 72px monospace";
       context.fillText(`TEST PATTERN ${count}`, 40, 650);
       context.fillRect((count * 24) % 1120, 560, 120, 40);
+      if (window.adminScene) {
+        context.fillStyle = "#233447";
+        context.fillRect(0, 0, 1280, 720);
+        for (const [x, skin, hair] of [
+          [461, "#e0ad85", "#392338"],
+          ...(window.adminScene === "group"
+            ? [
+                [973, "#92644f", "#212134"],
+                [154, "#c8aba6", "#673d48"],
+              ]
+            : []),
+        ]) {
+          const oval = (dx, dy, w, h, color) => {
+            context.fillStyle = color;
+            context.beginPath();
+            context.ellipse(x + dx, 324 + dy, w, h, 0, 0, 2 * Math.PI);
+            context.fill();
+          };
+          oval(0, 382, 235, 172, hair);
+          oval(0, 0, 122, 184, skin);
+          oval(0, -131, 129, 67, hair);
+          for (const d of [-1, 1]) oval(d * 51, -27, 11, 15, hair);
+          context.strokeStyle = hair;
+          context.lineWidth = 7;
+          context.beginPath();
+          context.arc(x, 375, 49, 0.16 * Math.PI, 0.84 * Math.PI);
+          context.stroke();
+        }
+      }
       count += 1;
     };
     draw();
-    const timer = setInterval(draw, 100);
-    const stream = canvas.captureStream(10);
+    const timer = setInterval(draw, 1000 / fps);
+    const stream = canvas.captureStream(fps);
     const [track] = stream.getVideoTracks();
     const stop = track.stop.bind(track);
     track.stop = () => {
@@ -139,7 +168,8 @@ export async function proveCamera({ app, page, selectQaSession, useTheme }) {
   const voice = page.locator("#start-session");
 
   await app.evaluate(installMainStandIns, undefined);
-  await page.addInitScript(installPageStandIns);
+  const fps = process.argv.includes("--admin-30fps") ? 30 : 10;
+  await page.addInitScript(installPageStandIns, fps);
   await page.reload();
   await page.getByRole("button", { name: "Open session history" }).click();
   await selectQaSession(page, true);
@@ -238,6 +268,138 @@ export async function proveCamera({ app, page, selectQaSession, useTheme }) {
     await shot(`on-${theme}`);
   }
 
+  if (process.argv.includes("--admin")) {
+    await page.evaluate(() => import("../../dist/desktop-qa/admin.js"));
+    await page.evaluate(async (rate) => {
+      window.adminScene = "solo";
+      window.admin = await window.adminExercise(rate);
+    }, fps);
+    const metrics = async () => ({
+      ...(await page.evaluate(() => window.admin.stats())),
+      cpu: await app.evaluate(({ app: electron }) =>
+        electron.getAppMetrics().reduce((sum, p) => sum + p.cpu.cumulativeCPUUsage, 0),
+      ),
+      at: Date.now(),
+    });
+    const start = await metrics();
+    await delay(4000);
+    const baseline = await metrics();
+    await page.evaluate(() => window.admin.start());
+    const mark = page.locator(".owner-mark:visible");
+    await mark.waitFor({ state: "visible", timeout: 10000 });
+    await delay(4000);
+    const solo = await metrics();
+    await shot("admin-solo");
+    await page.evaluate(() => {
+      window.adminScene = "group";
+      window.admin.group();
+    });
+    await delay(4000);
+    const group = await metrics();
+    await writeFile(
+      "test-results/admin.json",
+      JSON.stringify({ start, baseline, solo, group }, null, 2),
+    );
+    await mark.waitFor({ state: "visible", timeout: 3000 });
+    await shot("admin-group");
+    assert.equal(await mark.innerText(), "ADMIN");
+    const alignment = await mark.evaluate((node) => {
+      const video = document.querySelector("#camera-preview");
+      const view = video.getBoundingClientRect();
+      const bounds = node.getBoundingClientRect();
+      const scale = Math.max(view.width / video.videoWidth, view.height / video.videoHeight);
+      const dx =
+        bounds.left +
+        bounds.width / 2 -
+        (view.left + view.width / 2 + (0.36 - 0.5) * scale * video.videoWidth);
+      const dy =
+        bounds.top +
+        bounds.height / 2 -
+        (view.top + view.height / 2 + (0.45 - 0.5) * scale * video.videoHeight);
+      return {
+        separate: node.parentElement === video.parentElement && !video.contains(node),
+        input: window.cameraSender.track === video.srcObject.getVideoTracks()[0],
+        error: Math.hypot(dx, dy),
+      };
+    });
+    assert(alignment.separate);
+    assert(alignment.input, "the sender must still use the original track");
+    assert(alignment.error < 1.5, "ADMIN must align with the verified test face");
+    await app.evaluate(({ BrowserWindow }) =>
+      BrowserWindow.getAllWindows()
+        .find((w) => w.webContents.getURL().endsWith("renderer.html"))
+        .minimize(),
+    );
+    await delay(2200);
+    const minimized = await metrics();
+    const hiddenWindow = await app.evaluate(({ BrowserWindow }) => {
+      const main = BrowserWindow.getAllWindows().find((w) =>
+        w.webContents.getURL().endsWith("renderer.html"),
+      );
+      main.restore();
+      main.hide();
+      return !main.isVisible();
+    });
+    assert(hiddenWindow);
+    await delay(2400);
+    const hidden = await metrics();
+    await app.evaluate(({ BrowserWindow }) =>
+      BrowserWindow.getAllWindows()
+        .find((w) => w.webContents.getURL().endsWith("renderer.html"))
+        .show(),
+    );
+    await writeFile(
+      "test-results/admin.json",
+      JSON.stringify({ start, baseline, solo, group, minimized, hidden }, null, 2),
+    );
+    await page.waitForFunction(() => document.visibilityState === "visible");
+    for (let i = 0; i < 5; i++) {
+      await page.evaluate(() => window.admin.lose());
+      await mark.waitFor({ state: "hidden", timeout: 3000 });
+      const loss = await page.evaluate(() => window.admin.stats().lostMs);
+      assert(loss > 0 && loss <= 250, "Loss took " + loss + " ms");
+      if (i === 2) await page.evaluate(() => window.admin.shared());
+      await page.evaluate(() => window.admin.regain());
+      await mark.waitFor({ state: "visible", timeout: 3000 });
+    }
+    const warm = await metrics();
+    assert.equal(warm.warmCount, 5);
+    await page.evaluate(() => window.admin.unmatched());
+    await mark.waitFor({ state: "hidden", timeout: 3000 });
+    const negativeStart = await metrics();
+    await delay(3500);
+    const unmatched = await metrics();
+    assert.equal(unmatched.observations, negativeStart.observations);
+    assert(
+      unmatched.embeddings - negativeStart.embeddings <=
+        3 * (1 + Math.ceil((unmatched.at - negativeStart.at) / 500)),
+    );
+    assert((await mark.count()) === 0);
+    await page.evaluate(async () => {
+      window.adminScene = undefined;
+      await window.admin.stop();
+    });
+    await writeFile(
+      "test-results/admin.json",
+      JSON.stringify({ start, baseline, solo, group, minimized, hidden, warm, unmatched }, null, 2),
+    );
+    assert(group.encoded > baseline.encoded && !group.errors);
+    assert.equal(solo.losses, 0, "the stationary solo scene must stay matched");
+    assert(
+      hidden.count > minimized.count && hidden.observations > minimized.observations,
+      "hidden preview stalled",
+    );
+    assert(hidden.encoded > minimized.encoded, "hidden encoder stalled");
+    assert.equal(
+      hidden.losses,
+      solo.losses + 1,
+      "the solo-to-group transition is the only expected loss",
+    );
+    assert(minimized.count > group.count, "minimized preview stalled");
+    assert(minimized.encoded > group.encoded, "minimized encoder stalled");
+    assert.equal(unmatched.errors, 0);
+  }
+
   // The narrowest window the app allows.
   await app.evaluate(({ BrowserWindow }) => {
     const window =
@@ -294,6 +456,11 @@ export async function proveCamera({ app, page, selectQaSession, useTheme }) {
   assert.equal(await button.getAttribute("aria-pressed"), "false");
   assert(await panel.isHidden());
 
+  // The Wayland bubble must remap and submit its input regions on a new call.
+  const callBubble = app.windows().find((w) => w.url().endsWith("/bubble.html"));
+  assert(callBubble);
+  await callBubble.locator("#bubble-end").waitFor({ state: "visible", timeout: 5000 });
+  await delay(300);
   // A 4xx from the daemon turns the camera off and says so.
   await button.click();
   await page.waitForFunction(() => document.querySelector("#camera-panel")?.dataset.state === "on");
@@ -332,12 +499,13 @@ export async function proveCamera({ app, page, selectQaSession, useTheme }) {
     const jpeg = new Uint8Array(
       await (await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg"))).arrayBuffer(),
     );
+    let sequence = 0;
     window.overseerSyntheticSharedView = async () => {
       if (!window.readyToShare) {
         window.previewBeforeFrame = !!document.querySelector("#camera-preview").srcObject;
         return "skip";
       }
-      return { jpeg, moveId: 7 };
+      return { jpeg, moveId: 7, sequence: ++sequence, capturedAtMs: Date.now() };
     };
   });
   await button.click();

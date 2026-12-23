@@ -69,7 +69,7 @@ function fixture(probe?: () => Promise<string | undefined>) {
     },
   };
   const host = createCameraHost(ports, probe);
-  return { host, log, posts, stopped, state };
+  return { host, log, posts, stopped, state, ports };
 }
 
 describe("camera host", () => {
@@ -91,7 +91,39 @@ describe("camera host", () => {
     expect(host.active()).toBe(false);
   });
 
-  test("Auto cannot read before begin or send identity hints from a shared feed", async () => {
+  test("a shared hint is fenced by the live share, indicator and connection and carries only coarse fields", async () => {
+    const { ports, state, posts } = fixture();
+    let share: string | undefined = "active";
+    const host = createCameraHost(
+      ports,
+      async () => share,
+      () => ({
+        activeShare: () => share,
+        read: async () => "skip" as const,
+        close: () => {
+          share = undefined;
+        },
+      }),
+    );
+    expect(await host.prepareShared(ID)).toBe(true);
+    host.begin({ cameraId: ID, ...CONNECTION, shared: true });
+    const hint = { kind: "match", faceCount: 1, ownerFaceIndex: 0, atMs: 10 };
+    const post = () => host.identityHint({ cameraId: ID, hint: { ...hint, extra: "private" } });
+    expect(await post()).toEqual({ accepted: true });
+    expect(JSON.parse(new TextDecoder().decode(posts[0]!.body))).toEqual(hint);
+    state.canShow = false;
+    expect((await post()).accepted).toBeFalse();
+    state.canShow = true;
+    state.connection = undefined;
+    expect((await post()).accepted).toBeFalse();
+    state.connection = CONNECTION;
+    share = undefined;
+    expect((await post()).accepted).toBeFalse();
+    expect(posts).toHaveLength(1);
+    await host.end(ID);
+  });
+
+  test("Auto cannot read before begin or send identity hints before a shared frame arrives", async () => {
     const { host, posts } = fixture(async () => "active");
     expect(await host.prepareShared(ID)).toBe(true);
     expect(await host.sharedView(ID)).toBe("ended");

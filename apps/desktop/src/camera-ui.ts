@@ -5,6 +5,7 @@
  * The preview and the capture read the same stream. Nothing is kept: frames go to the main
  * process as typed arrays and no image is turned into a data URL, logged or stored.
  */
+import { bindOwnerOverlay } from "./owner-overlay.ts";
 import { createBrowserCameraIdentityRuntime } from "./camera-identity-runtime.ts";
 import { camKontrolSource } from "./cam-kontrol-source.ts";
 import { captureCamera } from "./camera-capture.ts";
@@ -80,9 +81,9 @@ export interface BoundCameraController extends CameraController {
 
 export function bindCamera(elements: CameraElements): BoundCameraController {
   const { button, panel, preview, title, stop, notice, live } = elements;
-  const identity = createBrowserCameraIdentityRuntime();
+  const identity = createBrowserCameraIdentityRuntime(bindOwnerOverlay(preview));
   let stream: MediaStream | undefined;
-  let activeRun: { cameraId: string; synthetic: boolean } | undefined;
+  let activeRun: { cameraId: string; shared: boolean } | undefined;
   let noticeTimer: ReturnType<typeof setTimeout> | undefined;
   let shownNotice: string | undefined;
   let lastAnnouncement = "";
@@ -103,7 +104,21 @@ export function bindCamera(elements: CameraElements): BoundCameraController {
           ? (window as SyntheticCameraWindow).overseerSyntheticSharedView
           : window.overseer.camera.sharedView;
         if (!read) throw new Error("The scripted run supplied no shared view.");
-        return camKontrolSource(preview, read);
+        const sharedSource = camKontrolSource(preview, read, identity.decoded);
+        return {
+          start(callbacks) {
+            if (callbacks.cameraId && !access.synthetic) {
+              activeRun = { cameraId: callbacks.cameraId, shared: true };
+              identity.start({ ...activeRun, video: preview });
+            }
+            sharedSource.start(callbacks);
+          },
+          stop() {
+            activeRun = undefined;
+            identity.stop();
+            sharedSource.stop();
+          },
+        };
       }
       const opened = await openStream(access.synthetic);
       let capture: ReturnType<typeof captureCamera> | undefined;
@@ -116,12 +131,12 @@ export function bindCamera(elements: CameraElements): BoundCameraController {
           capture = captureCamera(opened, {
             onFrame: (candidate) => onFrame(cameraFrameFromCandidate(candidate)),
           });
-          if (cameraId) {
-            activeRun = { cameraId, synthetic: access.synthetic === true };
+          if (cameraId && !access.synthetic) {
+            activeRun = { cameraId, shared: false };
             identity.start({
               cameraId,
+              track: opened.getVideoTracks()[0],
               video: preview,
-              synthetic: access.synthetic === true,
             });
           }
         },
@@ -206,11 +221,12 @@ export function bindCamera(elements: CameraElements): BoundCameraController {
   return {
     ...controller,
     refreshOwnerProfile() {
-      if (!activeRun || controller.view().shared) return;
+      if (!activeRun) return;
       identity.start({
         cameraId: activeRun.cameraId,
         video: preview,
-        synthetic: activeRun.synthetic,
+        shared: activeRun.shared,
+        track: stream?.getVideoTracks()[0],
       });
     },
   };

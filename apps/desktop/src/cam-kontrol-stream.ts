@@ -43,7 +43,13 @@ function parseHeader(line: string, receivedAt: number, session?: string): Frame 
     session: r.session,
     seq: r.seq,
     expires: receivedAt + MAX_AGE_MS - r.age_ms,
-    view: { jpeg: new Uint8Array(r.bytes), moveId: r.move_id, moving: r.moving },
+    view: {
+      sequence: r.seq,
+      capturedAtMs: performance.timeOrigin + receivedAt - r.age_ms,
+      jpeg: new Uint8Array(r.bytes),
+      moveId: r.move_id,
+      moving: r.moving,
+    },
   };
 }
 

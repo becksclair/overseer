@@ -22,6 +22,7 @@ export interface FaceBox {
 }
 
 export type LandmarkerFrameSource =
+  | VideoFrame
   | HTMLVideoElement
   | HTMLCanvasElement
   | OffscreenCanvas

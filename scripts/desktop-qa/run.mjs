@@ -490,7 +490,7 @@ try {
           .map((key) => [key, process.env[key]]),
       );
   app = await _electron.launch({
-    ...(interactive || phoneInbox || whatsapp
+    ...(interactive || phoneInbox || whatsapp || camera
       ? {}
       : { recordVideo: { dir: join(home, "video"), size: { width: 520, height: 720 } } }),
     executablePath: isMac
@@ -513,6 +513,15 @@ try {
     env: {
       ...linuxSessionEnv,
       HOME: home,
+      ...(process.argv.includes("--admin")
+        ? {
+            OVERSEER_IDENTITY_FACE_LANDMARKER_PATH: join(build, "face_landmarker.task"),
+            OVERSEER_IDENTITY_FACE_EMBEDDER_PATH: join(
+              build,
+              "face_recognition_sface_2021dec.onnx",
+            ),
+          }
+        : {}),
       PATH: "/usr/bin:/bin",
       OVERSEER_CONTROL_URL: `ws://127.0.0.1:${port}/v1/control`,
       OVERSEER_CONTROL_TOKEN: token,
