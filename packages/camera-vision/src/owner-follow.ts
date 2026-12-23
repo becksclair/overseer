@@ -33,9 +33,10 @@ const URGENT_ACCELERATION = 800;
 /**
  * Someone who stands up fast leaves the picture. The head finishes that move, at most this far.
  * It has to stay within 12 degrees sideways and 24 up or down, also when the motors are slower than
- * the model. Each direction has its own limit, so that a step aside does not use up the way up.
+ * the model and their angles arrive late. Each direction has its own limit, so that a step aside
+ * does not use up the way up.
  */
-const COAST_DEGREES = { pan: 9, tilt: 21 };
+const COAST_DEGREES = { pan: 8, tilt: 19.5 };
 const COAST_MS = 900;
 const COAST_MIN_SPEED = 10;
 /** Movement blurs a face before it reaches the edge. It counts as leaving if it gets there this soon. */

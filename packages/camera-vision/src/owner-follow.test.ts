@@ -10,6 +10,8 @@ function simulate(options: {
   latencyMs?: number;
   tau?: number;
   delay?: number;
+  /** How old the reported angles are when they arrive. */
+  readbackMs?: number;
   noise?: number;
   visible?: (seconds: number) => boolean;
   push?: (seconds: number) => number;
@@ -20,6 +22,7 @@ function simulate(options: {
   const { person, seconds, zoom = 1, faceEveryMs = 67, latencyMs = 90, noise = 0.002 } = options;
   const tau = options.tau ?? 224;
   const delay = options.delay ?? 95;
+  const readback = options.readbackMs ?? 20;
   const start = { pan: 12, tilt: -4 };
   const follow = createOwnerFollow(start);
   const head = { ...start };
@@ -76,8 +79,8 @@ function simulate(options: {
       });
     }
     if (at % 35 === 0) {
-      follow.measured("pan", at - 20, history.at(-20)?.pan ?? real.pan);
-      follow.measured("tilt", at - 20, history.at(-20)?.tilt ?? real.tilt);
+      follow.measured("pan", at - readback, history.at(-readback)?.pan ?? start.pan);
+      follow.measured("tilt", at - readback, history.at(-readback)?.tilt ?? start.tilt);
     }
     while (pending[0] && pending[0].due <= at) pending.shift()!.run();
     if (at % 30 === 0) {
@@ -356,6 +359,8 @@ describe("following a person", () => {
       // Long enough for the command to get far ahead of the head.
       { pan: 90, seconds: 1.6, tau: 226, delay: 110 },
       { pan: 65, seconds: 1.5, tau: 320, delay: 160 },
+      { pan: 65, seconds: 1.5, tau: 320, delay: 160, readbackMs: 160 },
+      { pan: 100, tilt: 50, seconds: 1.6, tau: 320, delay: 160, readbackMs: 160, hidden: 2.8 },
       { pan: 50, seconds: 1.5, tau: 320, delay: 160, hidden: 1.6 },
       // Long enough at full speed for a model without the motors' speed limit to run away.
       { pan: 100, seconds: 2.2, tau: 226, delay: 110 },
