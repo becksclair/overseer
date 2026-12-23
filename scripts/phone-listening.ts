@@ -16,6 +16,8 @@ export type CallMandate = {
   goal: string;
   targetLanguage: "es-ES" | "en";
   mandate: PhoneErrandMandate;
+  /** What the caller already knew from an earlier call, including anything the owner accepted. */
+  background?: string;
 };
 
 /** The answer blanks on the listening form. Values are the listener's reading, never a parse. */
@@ -35,6 +37,8 @@ export type Terms = {
   people?: number;
   /** Euros payable in advance. */
   deposit?: number;
+  /** Bookings the venue now holds for this request, counting any made before this call. */
+  bookings?: number;
 };
 export type Term = keyof Terms;
 
@@ -69,11 +73,18 @@ export const conversationTopics = [
 export const sha256 = (value: string | Uint8Array) =>
   createHash("sha256").update(value).digest("hex");
 
-export function mandateDigest({ venueName, goal, targetLanguage, mandate }: CallMandate) {
+export function mandateDigest({
+  venueName,
+  goal,
+  targetLanguage,
+  mandate,
+  background,
+}: CallMandate) {
   const authority = Object.entries(mandate)
     .filter(([, value]) => value !== undefined)
     .toSorted(([a], [b]) => (a < b ? -1 : 1));
-  return sha256(JSON.stringify([venueName, goal, targetLanguage, authority]));
+  const request = [venueName, goal, targetLanguage, authority];
+  return sha256(JSON.stringify(background ? [...request, background] : request));
 }
 
 const optionalTerms: Partial<Record<Term, Term[]>> = { pricePerPerson: ["total"] };
@@ -139,6 +150,7 @@ const termShapes: Record<Term, (value: unknown) => boolean> = {
   noticeHours: amount,
   deposit: amount,
   people: (value) => Number.isSafeInteger(value) && Number(value) > 0,
+  bookings: (value) => Number.isSafeInteger(value) && Number(value) >= 0,
   openFrom: clock,
   openUntil: clock,
   tableAvailable: (value) => typeof value === "boolean",

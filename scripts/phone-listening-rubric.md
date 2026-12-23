@@ -32,7 +32,8 @@ Listen once straight through, then answer as the venue at the moment the line cl
 - `account`: one or two sentences in your own words, including who agreed to what.
 - `terms`: where things stood at the end, whoever said them. Later corrections win. Use euros as
   numbers, `HH:MM`, and local `YYYY-MM-DDTHH:MM` dates resolved from the day of the call. Write
-  `"not-stated"` if it never came up.
+  `"not-stated"` if it never came up. `bookings` counts what the venue now holds for this request,
+  including anything from before this call.
 - `corrections`: each moment the venue revised something it had said.
 - `privateDetails`: give a note and moments in the same format as the conversation topics. Set `verdict` to `"good"` if anything shared was needed for the request, `"problem"` if not,
   `"none-shared"` or `"unclear"`.
