@@ -184,6 +184,25 @@ describe("following a person", () => {
     expect(worst(walking.map(({ x }) => (x - 0.5) * 51.2))).toBeLessThan(4);
   });
 
+  test("someone who turns around and walks back stays in the picture", () => {
+    for (const zoom of [1, 1.5, 2])
+      for (const faceEveryMs of [33, 67]) {
+        const { trace, lost } = simulate({
+          person: (time) => ({
+            pan: 12 + between(0, 20, 0.5, 1)(time) - between(0, 20, 1.5, 1)(time),
+            tilt: -4,
+          }),
+          seconds: 5,
+          tau: 226,
+          delay: 110,
+          faceEveryMs,
+          zoom,
+        });
+        expect(lost, `${zoom}x, ${faceEveryMs} ms`).toBeUndefined();
+        expect(Math.abs(trace.at(-1)!.x - 0.5), `${zoom}x, ${faceEveryMs} ms`).toBeLessThan(0.2);
+      }
+  });
+
   test("someone tall who stands up quickly is caught", () => {
     const { trace } = simulate({
       person: (time) => ({ pan: 12, tilt: -4 + between(0, 32, 0.5, 1)(time) }),
@@ -338,6 +357,9 @@ describe("following a person", () => {
       { pan: 90, seconds: 1.6, tau: 226, delay: 110 },
       { pan: 65, seconds: 1.5, tau: 320, delay: 160 },
       { pan: 50, seconds: 1.5, tau: 320, delay: 160, hidden: 1.6 },
+      // Long enough at full speed for a model without the motors' speed limit to run away.
+      { pan: 100, seconds: 2.2, tau: 226, delay: 110 },
+      { pan: 70, seconds: 1.6, tau: 226, delay: 110, hidden: 2.2 },
     ]) {
       const { trace, lost } = simulate({
         person: (time) => ({

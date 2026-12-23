@@ -335,13 +335,17 @@ export function createOwnerTracker(ports: TrackPorts) {
     const before = last?.box ?? previous.boxes[0]!;
     const near = seen && boundingBoxIou(before, frame.head ?? face!) >= threshold;
     const returned = seen && (now - seenAtMs > OWNER_FRAME_TTL_MS || (!unbroken && !near));
+    // The size of `head` is smoothed. Two faces in a row show a sudden change as it is.
+    const [old] = previous.boxes;
+    const alike =
+      !face || !old || previous.boxes.length > 1 || boundingBoxIou(old, face) >= threshold;
     const returnedAtMs = last?.returnedAtMs ?? (returned ? now : undefined);
     const head = {
       box: frame.head ?? face ?? box,
       seenAtMs: seen && returnedAtMs === undefined ? now : seenAtMs,
       faceAtMs: face ? now : (last?.faceAtMs ?? now),
       failed: last && last.returnedAtMs === returnedAtMs ? last.failed : 0,
-      brokenAtMs: unbroken && near ? (last?.brokenAtMs ?? -Infinity) : now,
+      brokenAtMs: unbroken && near && alike ? (last?.brokenAtMs ?? -Infinity) : now,
       ...(returnedAtMs === undefined ? {} : { returnedAtMs }),
     };
     if (
@@ -516,8 +520,9 @@ export function createOwnerTracker(ports: TrackPorts) {
       }
       if (index !== undefined && target?.head) {
         attempt = undefined;
-        // A comparison from before the head went out of sight is too old to get here.
-        const { returnedAtMs: _, ...head } = target.head;
+        const { returnedAtMs, ...head } = target.head;
+        // That picture was from before somebody came back.
+        if (returnedAtMs !== undefined && source.capturedAtMs < returnedAtMs) return null;
         const inSight = frame.head || target.index !== undefined;
         const seenAtMs = Math.max(head.seenAtMs, (inSight ? frame : source).capturedAtMs);
         target.head = { ...head, failed: 0, seenAtMs };

@@ -666,6 +666,26 @@ describe("a followed head", () => {
     }
   });
 
+  test("is compared soon after the face changes size at once, although the head is smoothed", async () => {
+    const run = await followed(0.4);
+    await comparisons(run, Array(12).fill(0.4));
+    const f = run.frame([{ xMin: 0.35, xMax: 0.45, yMin: 0.29, yMax: 0.56 }], 0, 1, box(0.4));
+    expect(run.tracker.needsVerification(f)).toBeTrue();
+    run.tracker.stop();
+  });
+
+  test("a comparison from before a short gap says nothing about who came back elsewhere", async () => {
+    const run = await followed(0.3);
+    const before = run.frame(solo(0.3), 0, 1, box(0.3));
+    run.tracker.beginVerification(before);
+    run.frame([], 0, 1, null);
+    const back = run.frame(solo(0.5), 0, 1, box(0.5));
+    await run.tracker.verified(before, 0);
+    expect(run.shown.at(-1)!.state).toBe("missing");
+    expect(run.tracker.needsVerification(back)).toBeTrue();
+    run.tracker.stop();
+  });
+
   test("moving does not make the comparisons of a doubted face come faster", async () => {
     const run = await followed(0.2);
     let checks = 0;
