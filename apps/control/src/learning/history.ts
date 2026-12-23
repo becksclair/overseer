@@ -3,7 +3,7 @@ import { lstat, readdir, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { providerSchema } from "@overseer/protocol";
+import { voiceProviderSchema } from "@overseer/protocol";
 import { T3McpError } from "@overseer/t3-operator";
 import {
   attachEvidenceContext,
@@ -17,7 +17,7 @@ import {
 import { readSkill, sha256, SkillWriteError, withWriteLock, writeSkill } from "./skill.ts";
 
 /** Where an owner request can come from: her apps, or a voice call on any provider ever used. */
-const ownerSources = ["desktop", "android", ...providerSchema.options]
+const ownerSources = ["desktop", "android", ...voiceProviderSchema.options]
   .map((source) => `'${source}'`)
   .join(",");
 

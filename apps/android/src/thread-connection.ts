@@ -1,6 +1,6 @@
-import type { EventEnvelope, OwningClientSession, Provider } from "@overseer/protocol";
+import type { EventEnvelope, OwningClientSession, VoiceProvider } from "@overseer/protocol";
 
-export type AndroidThread = { sessionId: string; provider: Provider };
+export type AndroidThread = { sessionId: string; provider: VoiceProvider };
 type Bootstrap = AndroidThread & { mode: "start" | "resume"; afterSequence: number };
 
 /** A thread owns its replay cursor and control epoch independently of a microphone or call. */

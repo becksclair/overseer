@@ -1,17 +1,11 @@
-import {
-  isVoiceProvider,
-  RETIRED_VOICE_PROVIDER_MESSAGE,
-  sessionChatMessagesPageSchema,
-  type SessionCatalogItem,
-} from "@overseer/protocol";
+import { sessionChatMessagesPageSchema, type SessionCatalogItem } from "@overseer/protocol";
 
 /** Why a saved conversation can be read but not continued. */
 export function readOnlyReason(
-  item: Pick<SessionCatalogItem, "provider" | "quarantineReason">,
+  item: Pick<SessionCatalogItem, "quarantineReason">,
 ): string | undefined {
   if (item.quarantineReason)
     return `Migration is blocked ${item.quarantineReason}. Start a new chat to continue.`;
-  if (!isVoiceProvider(item.provider)) return RETIRED_VOICE_PROVIDER_MESSAGE;
 }
 
 export function showReadOnlyHistory(
