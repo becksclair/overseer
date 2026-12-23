@@ -62,6 +62,13 @@ export interface CameraHost {
   identityHint(input: unknown): Promise<{ accepted: boolean }>;
   /** The page says where its verified owner is on a shared camera, or null when it lost them. */
   followSighting(input: unknown): void;
+  /** The page checked one picture for faces. */
+  followLook(input: unknown): void;
+  /**
+   * While the camera looks for its owner no picture goes out. This tells the daemon to keep the
+   * session open. Undefined when there is no search.
+   */
+  searching(): Promise<boolean> | undefined;
   /** The Follow button. */
   followSet(cameraId: unknown, on: unknown): Promise<void>;
   /** The page ended the session. Does nothing when it already ended. */
@@ -372,6 +379,34 @@ export function createCameraHost(
         capturedAtMs: capturedAtMs as number,
         verifiedAtMs: verifiedAtMs as number,
       });
+    },
+
+    followLook(input) {
+      const { cameraId, capturedAtMs, faces } = (input ?? {}) as Record<string, unknown>;
+      const current = session;
+      if (!current?.stream || current.cameraId !== cameraId) return;
+      if (!sameConnection(ports.connection(), current.connection)) return;
+      if (!Number.isFinite(capturedAtMs) || !Number.isSafeInteger(faces)) return;
+      follow?.look(current.cameraId, {
+        capturedAtMs: capturedAtMs as number,
+        faces: faces as number,
+      });
+    },
+
+    searching() {
+      const current = session;
+      if (!current || !follow?.searching(current.cameraId)) return undefined;
+      return ports
+        .post({
+          endpoint: `${sessionEndpoint(current)}/searching`,
+          headers: cameraRequestHeaders(identityOf(current)),
+          body: new Uint8Array(),
+          signal: new AbortController().signal,
+        })
+        .then(
+          ({ ok }) => ok,
+          () => false,
+        );
     },
 
     async followSet(cameraId, on) {

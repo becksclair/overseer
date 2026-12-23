@@ -136,10 +136,11 @@ Movement needs all of these:
 - A lease from Cam Kontrol, which every movement renews and which expires by itself.
 
 Share ids, leases and angles stay in the main process (`camera-follow.ts`). The page sends only the
-face box and its times. `owner-follow.ts` turns those into motor angles.
+face box and its times, and until the owner is found also how many faces each checked picture had.
+`owner-follow.ts` turns those into motor angles.
 
-Native Tracking stays on until the match. Cam Kontrol then switches to Standard, confirms the mode and
-gives out the lease.
+Native Tracking stays on until the match or until a search starts. Cam Kontrol then switches to
+Standard, confirms the mode and gives out the lease.
 
 | What happens                                                                      | The camera                                                                                                                                       | Following                                                                                 |
 | --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------- |
@@ -149,7 +150,28 @@ gives out the lease.
 | The call ends normally                                                            | Returns to Tracking if that was on before, nothing interrupted following and permission still stands                                             | Ends                                                                                      |
 | The call fails, the share, permission or connection is lost, or the lease expires | Stays in Standard                                                                                                                                | Needs a new check and a new match                                                         |
 
-It never searches for a lost face and never recenters by itself.
+It never searches for a face it lost during a call and never recenters by itself.
+
+### Looking around at the start of a call
+
+The camera looks around for its owner when nobody matched for 2 s after it came on, or for 3 s with a
+face in view. That happens once per call, not again when the camera restarts, and once more each time
+the owner presses Follow. The limits are in `owner-search.ts`.
+
+- It first turns to where the owner was last found, then goes outwards at sitting height and once more
+  25° higher for somebody who stands close. It keeps to ±145° sideways and -10° to 35° up, at most
+  60° a second. About 20° right behind the camera stay out of sight.
+- It judges only pictures taken after the motors came to rest. An empty view gets about 0.3 s, a face
+  1.5 s. It never turns towards a face that has not matched.
+- Two separate matches end the search. Following then goes on with the same lease.
+- One round takes 30 to 40 s in an empty room, and 45 s at most. The camera then returns to where it
+  was, and to Tracking if that was on. A match still starts following after that.
+- Everything that ends following ends a search too, wherever the camera points.
+
+No picture leaves the computer while it searches: not to the voice model, not to the daemon. The
+preview stands still for the same reason. `POST /v1/sessions/:id/camera/searching` keeps the camera
+session open meanwhile, and the voice model is told that no picture arrives. The last known place is
+two angles in `camera-last-place.json` in the app's data folder. Deleting the face profile deletes it.
 
 The camera rests while a seated person sways within about 5° and only then brings them back to the
 middle of that sway. Someone who stands up or walks off gets a smaller zone and a faster response.
@@ -159,6 +181,6 @@ leaving when its speed would take it out of the picture within a quarter of a se
 flickers keeps its speed. People lean forward before they stand up, so the camera lets a face that
 goes down fast get about 9° below the middle before it follows.
 
-Run `bun test packages/camera-vision/src/owner-follow.test.ts apps/desktop/src/camera-follow.test.ts
-apps/desktop/src/camera-host.test.ts`. They use a simulated PIXY with the measured motor response, a
+Run `bun test packages/camera-vision/src/owner-follow.test.ts packages/camera-vision/src/owner-search.test.ts
+apps/desktop/src/camera-follow.test.ts apps/desktop/src/camera-host.test.ts`. They use a simulated PIXY with the measured motor response, a
 simulated person and a stand-in for Cam Kontrol. No hardware moves.

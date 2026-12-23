@@ -37,7 +37,7 @@ import {
 } from "./desktop-snapshot.ts";
 import { parsePolicyFromEnv } from "./mac-snapshot.ts";
 import os from "node:os";
-import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import WebSocketClient from "ws";
@@ -1199,7 +1199,15 @@ function createWindow() {
     setBubbleSnapshot({ active: false });
     return deleted;
   };
+  const cameraPlacePath = path.join(app.getPath("userData"), "camera-last-place.json");
   const cameraFollow = createCameraFollow({
+    place: {
+      async read() {
+        const { pan, tilt } = JSON.parse(await readFile(cameraPlacePath, "utf8"));
+        return Number.isFinite(pan) && Number.isFinite(tilt) ? { pan, tilt } : undefined;
+      },
+      write: (angles) => void writeFile(cameraPlacePath, JSON.stringify(angles)).catch(() => {}),
+    },
     request: async (body, timeoutMs) =>
       (await requestCamera(body, timeoutMs)) as Record<string, unknown>,
     allowed: async () => {
@@ -1271,6 +1279,8 @@ function createWindow() {
   const ownerEmbeddingPath = path.join(app.getPath("userData"), "camera-owner-embedding.json");
   window.webContents.ipc.handle("camera-available", async (event) => {
     if (!fromDesktopPage(event)) return false;
+    const searching = await cameraHost.searching();
+    if (searching !== undefined) return searching;
     const offered = await controlHttpRequest("/v1/camera", {
       signal: AbortSignal.timeout(CAMERA_REQUEST_TIMEOUT_MS),
     });
@@ -1359,10 +1369,14 @@ function createWindow() {
     if (!fromDesktopPage(event)) return { ok: false };
     return changeEnrollment(async () => {
       await deleteOwnerEmbedding(ownerEmbeddingPath);
+      await rm(cameraPlacePath, { force: true });
     });
   });
   window.webContents.ipc.handle("camera-follow-sighting", (event, input) => {
     if (fromDesktopPage(event)) cameraHost.followSighting(input);
+  });
+  window.webContents.ipc.handle("camera-follow-look", (event, input) => {
+    if (fromDesktopPage(event)) cameraHost.followLook(input);
   });
   window.webContents.ipc.handle("camera-follow-set", async (event, cameraId, on) => {
     if (fromDesktopPage(event)) await cameraHost.followSet(cameraId, on);

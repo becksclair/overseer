@@ -15,3 +15,4 @@ export * from "./vision-stream.ts";
 export * from "./visual-recall.ts";
 export * from "./owner-track.ts";
 export * from "./owner-follow.ts";
+export * from "./owner-search.ts";

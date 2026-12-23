@@ -8,6 +8,8 @@ export function camKontrolSource(
   preview: HTMLVideoElement,
   read: Window["overseer"]["camera"]["sharedView"],
   onDecoded?: (canvas: HTMLCanvasElement, sequence: number, capturedAtMs: number) => void,
+  /** Pictures are only checked on this computer now. The preview shows what goes out: nothing new. */
+  held: () => boolean = () => false,
 ): CameraSource {
   const canvas = document.createElement("canvas");
   const small = document.createElement("canvas");
@@ -47,11 +49,12 @@ export function camKontrolSource(
                 preview.srcObject = stream;
                 void preview.play().catch(() => {});
               }
-              track.requestFrame();
+              const local = held();
+              if (!local) track.requestFrame();
               if (image.sequence !== undefined && image.capturedAtMs !== undefined)
                 onDecoded?.(canvas, image.sequence, image.capturedAtMs);
               const now = performance.now();
-              if (image.moving) {
+              if (local || image.moving) {
                 onMovingFrame(now - start);
               } else if (image.moveId !== sampledMove || now - lastSample >= SAMPLE_PERIOD_MS) {
                 sampledMove = image.moveId;

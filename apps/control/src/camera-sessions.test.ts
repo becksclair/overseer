@@ -166,6 +166,41 @@ describe("CameraSessions ($0-idle ring, unified sender state, metering, swap con
     expect(CameraSessionManager).toBe(CameraSessions);
   });
 
+  test("a camera that looks for its owner stays on without pictures and says so once", async () => {
+    let clock = 1_000;
+    let talking = true;
+    const notes: CameraNote[] = [];
+    const cameras = new CameraSessions({
+      lostAfterMs: 60,
+      now: () => clock,
+      note: (_session, note) => {
+        if (note.kind === "identity" && talking) return false;
+        notes.push(note);
+        return true;
+      },
+    });
+    expect(cameras.searching("call-1", "cam-11111111", 1)).toBe(false);
+    cameras.frame(upload(0));
+    for (let i = 0; i < 6; i++) {
+      await Bun.sleep(20);
+      clock += 1_000;
+      expect(cameras.searching("call-1", "cam-11111111", 1)).toBe(true);
+      talking = i < 2;
+    }
+    expect(cameras.searching("call-1", "cam-22222222", 1)).toBe(false);
+    expect(cameras.searching("call-1", "cam-11111111", 2)).toBe(false);
+    expect(cameras.isOn("call-1")).toBe(true);
+    expect(await cameras.ask("call-1", "What do you see?")).toContain("turning to look for you");
+    const told = () => notes.flatMap((note) => (note.kind === "identity" ? [note.text] : []));
+    expect(told()).toHaveLength(1);
+
+    cameras.frame(upload(500));
+    cameras.frame(upload(1_000));
+    expect(told()).toHaveLength(2);
+    expect(told()[1]).toContain("Pictures arrive again");
+    cameras.closeAll();
+  });
+
   test("runs strictly $0-idle on frame arrival (zero background vision calls) and answers on-demand ask() over the RAM ring", async () => {
     let clock = 1_000;
     const notes: Array<{ sessionId: string; note: CameraNote }> = [];

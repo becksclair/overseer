@@ -344,6 +344,7 @@ describe("camera host", () => {
 function shared() {
   const f = fixture();
   const calls: unknown[][] = [];
+  const searching = { now: false };
   const record =
     (name: string) =>
     (...args: unknown[]) => {
@@ -357,6 +358,8 @@ function shared() {
     {
       open: ({ cameraId, callId }) => void calls.push(["open", cameraId, callId]),
       see: record("see"),
+      look: record("look"),
+      searching: () => searching.now,
       set: record("set"),
       enable: record("enable"),
       close: record("close"),
@@ -370,7 +373,7 @@ function shared() {
       sessionId: "s 1",
       connectionEpoch: 3,
     });
-  return { ...f, host, calls, begin };
+  return { ...f, host, calls, begin, searching };
 }
 
 describe("following on a shared camera", () => {
@@ -407,9 +410,34 @@ describe("following on a shared camera", () => {
     ]);
   });
 
+  test("a search hears about checked pictures and keeps the session open without one", async () => {
+    const { host, calls, begin, searching, posts, state } = shared();
+    begin();
+    host.followLook({ cameraId: ID, capturedAtMs: 10, faces: 0 });
+    for (const bad of [
+      { cameraId: OTHER_ID, capturedAtMs: 10, faces: 0 },
+      { cameraId: ID, capturedAtMs: "10", faces: 0 },
+      { cameraId: ID, capturedAtMs: 10, faces: 0.5 },
+      null,
+    ])
+      host.followLook(bad);
+    expect(calls.slice(1)).toEqual([["look", ID, { capturedAtMs: 10, faces: 0 }]]);
+
+    expect(host.searching()).toBeUndefined();
+    searching.now = true;
+    expect(await host.searching()).toBe(true);
+    expect(posts.map(({ endpoint, body }) => [endpoint, body.length])).toEqual([
+      ["/v1/sessions/s%201/camera/searching", 0],
+    ]);
+    state.connection = { ...CONNECTION, connectionEpoch: 4 };
+    host.followLook({ cameraId: ID, capturedAtMs: 20, faces: 0 });
+    expect(calls).toHaveLength(2);
+  });
+
   test("an ordinary webcam is never followed", () => {
     const { host, calls, begin } = shared();
     begin(false);
+    host.followLook({ cameraId: ID, capturedAtMs: 10, faces: 0 });
     host.followSighting({ cameraId: ID, sighting });
     expect(calls).toEqual([]);
   });

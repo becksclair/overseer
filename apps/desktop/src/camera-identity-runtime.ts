@@ -47,6 +47,8 @@ export interface CameraIdentityStartInput {
 
 export interface CameraIdentityRuntimePorts {
   showTrack?(observation: OwnerTrackObservation): void;
+  /** One picture was checked. `faces` counts everybody in it. */
+  looked?(look: { capturedAtMs: number; faces: number }): void;
   loadModels(): Promise<IdentityModelAssets>;
   loadOwnerProfile(): Promise<OwnerEmbedding | null>;
   sendIdentityHint(input: {
@@ -187,6 +189,7 @@ export function createCameraIdentityRuntime(
       if (token !== runToken) return null;
       detecting = false;
       if (revision !== sourceRevision) return null;
+      if (profile && embedder) ports.looked?.({ capturedAtMs, faces: faces.length });
       const frame = {
         generation: token,
         sequence: decoded?.sequence ?? ++sequence,
@@ -362,9 +365,11 @@ export function createCameraIdentityRuntime(
 
 export function createBrowserCameraIdentityRuntime(
   showTrack: (o: OwnerTrackObservation) => void,
+  looked: CameraIdentityRuntimePorts["looked"],
 ): CameraIdentityRuntime {
   return createCameraIdentityRuntime({
     showTrack,
+    looked,
     loadModels: () => window.overseer.camera.identityModels(),
     loadOwnerProfile: () => window.overseer.camera.ownerProfile(),
     sendIdentityHint: (input) =>

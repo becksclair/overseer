@@ -114,6 +114,7 @@ if (regionOverlay) {
       shareOwnerProfile: (enrolledAt: string, enabled: boolean) =>
         ipcRenderer.invoke("camera-owner-profile-share", enrolledAt, enabled),
       followSighting: (input: unknown) => ipcRenderer.invoke("camera-follow-sighting", input),
+      followLook: (input: unknown) => ipcRenderer.invoke("camera-follow-look", input),
       followSet: (cameraId: string, on: boolean) =>
         ipcRenderer.invoke("camera-follow-set", cameraId, on),
       followEnabled: (on: boolean) => ipcRenderer.invoke("camera-follow-enabled", on),

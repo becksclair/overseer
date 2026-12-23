@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import type { HeadAngles } from "@overseer/camera-vision";
 import { createCameraFollow, type OwnerSighting } from "./camera-follow.ts";
 
 const CAMERA = "camera-1";
@@ -43,8 +44,10 @@ function fixture() {
     tilt_age_ms: 10,
     magnification: 1,
   });
+  const places: HeadAngles[] = [];
   const follow = createCameraFollow({
     now: () => now,
+    place: { read: async () => places.at(-1), write: (place) => void places.push(place) },
     sleep,
     async allowed() {
       if (app.allowedMs) await sleep(app.allowedMs);
@@ -90,7 +93,11 @@ function fixture() {
       return { ok: true };
     },
   });
-  async function pass(ms: number, look?: () => OwnerSighting | null | undefined) {
+  async function pass(
+    ms: number,
+    look?: () => OwnerSighting | null | undefined,
+    faces?: () => number,
+  ) {
     const end = now + ms;
     while (now < end) {
       now += 10;
@@ -101,6 +108,10 @@ function fixture() {
       if (look && now % 70 === 0) {
         const seen = look();
         if (seen !== undefined) follow.see(CAMERA, seen);
+        await flush();
+      }
+      if (faces && now % 70 === 0) {
+        follow.look(CAMERA, { capturedAtMs: now - 80, faces: faces() });
         await flush();
       }
     }
@@ -114,7 +125,7 @@ function fixture() {
     follow.open({ cameraId: CAMERA, callId, share: () => (app.sharing ? "share-1" : undefined) });
   const aims = () => log.filter((entry) => entry === "aim").length;
   const orders = () => log.filter((entry) => entry !== "aim");
-  return { follow, app, log, states, pass, at, open, aims, orders };
+  return { follow, app, log, states, places, pass, at, open, aims, orders };
 }
 
 async function following(set = fixture()) {
@@ -436,5 +447,171 @@ describe("letting go", () => {
     await f.pass(2_000, f.at(0.8));
     expect(f.aims()).toBe(sent);
     expect(f.states.at(-1)).toBe("ready");
+  });
+});
+
+const nobody = () => 0;
+/** The owner sits at this bearing. Comparisons are half a second apart. */
+function sitting(f: ReturnType<typeof fixture>, bearing: number) {
+  const near = () => Math.abs(f.app.pan - bearing) < 20;
+  let compared = -Infinity;
+  let verified = 0;
+  let looks = 0;
+  return {
+    see: () => {
+      looks++;
+      const sighting = f.at(0.5)();
+      if (!near()) {
+        verified = 0;
+        return undefined;
+      }
+      if (looks - compared > 7) {
+        compared = looks;
+        verified = sighting.capturedAtMs;
+      }
+      return verified ? { ...sighting, verifiedAtMs: verified } : undefined;
+    },
+    faces: () => (near() ? 1 : 0),
+  };
+}
+
+async function searching(set = fixture()) {
+  set.open();
+  await set.pass(3_500, undefined, nobody);
+  expect(set.states).toEqual(["ready", "searching"]);
+  expect(set.follow.searching(CAMERA)).toBe(true);
+  expect(set.orders()).toEqual(["begin"]);
+  expect(Math.abs(set.app.pan)).toBeGreaterThan(5);
+  return set;
+}
+
+describe("looking for the owner at the start of a call", () => {
+  test("turns, finds them, follows with the same lease and remembers the place", async () => {
+    const f = fixture();
+    const owner = sitting(f, 80);
+    f.open();
+    await f.pass(1_900, undefined, nobody);
+    expect(f.orders()).toEqual([]);
+    await f.pass(15_000, owner.see, owner.faces);
+    expect(f.states).toEqual(["ready", "searching", "following"]);
+    expect(f.follow.searching(CAMERA)).toBe(false);
+    expect(f.orders()).toEqual(["begin"]);
+    const found = f.app.pan;
+    expect(Math.abs(found - 80)).toBeLessThan(20);
+
+    // Losing them later is no reason to look around again.
+    f.follow.see(CAMERA, null);
+    await f.pass(10_000, undefined, nobody);
+    expect(f.app.pan).toBeCloseTo(found, 0);
+    await f.follow.close(CAMERA, "call-ended");
+    expect(f.orders()).toEqual(["begin", "tracking"]);
+    expect(f.places.at(-1)!.pan).toBeCloseTo(found, 0);
+
+    f.app.pan = 0;
+    f.open("call-2");
+    await f.pass(3_800, undefined, nobody);
+    expect(Math.abs(f.app.pan - found)).toBeLessThan(5);
+  });
+
+  test("looks around once, comes back and gives Tracking back", async () => {
+    const f = await searching();
+    await f.pass(45_000, undefined, nobody);
+    expect(f.states).toEqual(["ready", "searching", "unfound"]);
+    expect(f.orders()).toEqual(["begin", "tracking"]);
+    expect(f.app.pan).toBeCloseTo(0, 1);
+    const sent = f.aims();
+    await f.pass(20_000, undefined, nobody);
+    expect(f.aims()).toBe(sent);
+
+    // A camera that restarts in the same call does not start over. Follow does.
+    await f.follow.close(CAMERA, "interrupted");
+    f.open();
+    await f.pass(10_000, undefined, nobody);
+    expect(f.aims()).toBe(sent);
+  });
+
+  test("Follow starts another round, and a match without one still follows", async () => {
+    const f = await searching();
+    await f.pass(45_000, undefined, nobody);
+    await f.follow.set(CAMERA, true);
+    await f.pass(3_500, undefined, nobody);
+    expect(f.states.slice(-2)).toEqual(["ready", "searching"]);
+    await f.pass(45_000, undefined, nobody);
+    expect(f.states.at(-1)).toBe("unfound");
+    await f.pass(1_000, f.at(0.5));
+    expect(f.states.at(-1)).toBe("following");
+  });
+
+  test("a face in view gets its time to match first", async () => {
+    const f = fixture();
+    f.open();
+    await f.pass(2_800, undefined, () => 1);
+    expect(f.orders()).toEqual([]);
+    await f.pass(2_000, f.at(0.5), () => 1);
+    expect(f.states).toEqual(["ready", "following"]);
+    f.follow.see(CAMERA, null);
+    await f.pass(5_000, undefined, nobody);
+    expect(f.states).toEqual(["ready", "following"]);
+  });
+
+  test("a match while the camera changes mode follows without a search", async () => {
+    const f = fixture();
+    f.app.beginMs = 1_000;
+    f.open();
+    await f.pass(2_300, undefined, nobody);
+    expect(f.states.at(-1)).toBe("searching");
+    await f.pass(1_500, f.at(0.5), () => 1);
+    expect(f.states.at(-1)).toBe("following");
+    expect(Math.abs(f.app.pan)).toBeLessThan(2);
+  });
+
+  for (const reason of ["local control", "stopped"])
+    test(`${reason} in the middle of a turn ends it for the call`, async () => {
+      const f = await searching();
+      f.app.lose(reason);
+      await f.pass(100, undefined, nobody);
+      const sent = f.aims();
+      await f.pass(10_000, undefined, nobody);
+      expect(f.states.at(-1)).toBe("paused by hand");
+      expect(f.aims()).toBe(sent);
+      expect(f.app.mode).toBe("standard");
+    });
+
+  test("an inspection, the button, Settings, the end of the call and a lost share stop it", async () => {
+    for (const [stop, state, mode] of [
+      [(f) => f.app.lose("inspection"), "ready", "standard"],
+      [(f) => void f.follow.set(CAMERA, false), "paused", "standard"],
+      [(f) => void f.follow.enable(false), "unavailable", "standard"],
+      [(f) => void f.follow.close(CAMERA, "call-ended"), "searching", "tracking"],
+      [(f) => void f.follow.close(CAMERA, "interrupted"), "searching", "standard"],
+      [(f) => void (f.app.sharing = false), "ready", "standard"],
+    ] as [(f: ReturnType<typeof fixture>) => void, string, string][]) {
+      const f = await searching();
+      stop(f);
+      await f.pass(100, undefined, nobody);
+      const { pan } = f.app;
+      await f.pass(10_000, undefined, nobody);
+      expect([f.states.findLast((s) => s !== "unavailable" || state === s), f.app.mode]).toEqual([
+        state,
+        mode,
+      ]);
+      expect(f.app.pan).toBe(pan);
+      expect(f.follow.searching(CAMERA)).toBe(false);
+    }
+  });
+
+  test("never without permission or with Follow turned off", async () => {
+    const off = fixture();
+    off.app.allowed = false;
+    off.open();
+    await off.pass(10_000, undefined, nobody);
+    expect(off.orders()).toEqual([]);
+    expect(off.states).toEqual(["unavailable"]);
+
+    const f = fixture();
+    await f.follow.enable(false);
+    f.open();
+    await f.pass(10_000, undefined, nobody);
+    expect(f.orders()).toEqual([]);
   });
 });
