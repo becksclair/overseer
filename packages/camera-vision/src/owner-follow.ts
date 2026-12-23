@@ -41,6 +41,11 @@ const COAST_MS = 900;
 const COAST_MIN_SPEED = 10;
 /** Movement blurs a face before it reaches the edge. It counts as leaving if it gets there this soon. */
 const LEAVING_SECONDS = 0.25;
+/**
+ * How long the last true angle still corrects the model. Without it a slow camera seems further
+ * ahead than it is, and then it could go past the limits above.
+ */
+const ANGLE_TTL_MS = 500;
 /** The command rests this long before a difference counts as someone else moving the head. */
 const UNEXPECTED_AFTER_MS = 800;
 const UNEXPECTED_DEGREES = 5;
@@ -136,7 +141,7 @@ function createAxis(name: AxisName, start: number) {
   /** The model bridges the gap between the last true angle and the time asked for. */
   const headAt = (at: number, now: number) =>
     modelAtTime(at) +
-    (measured && now - measured.at < 200
+    (measured && now - measured.at < ANGLE_TTL_MS
       ? clamp(measured.angle - modelAtTime(measured.at), -6, 6)
       : 0);
 
