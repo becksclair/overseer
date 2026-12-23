@@ -70,6 +70,8 @@ export type PhoneInboxItemCardProps = {
   onOpenCalendarEvent?: PhoneInboxLinkHandler;
   onOpenNowFollowup?: PhoneInboxLinkHandler;
   onOpenDecisionCard?: PhoneInboxLinkHandler;
+  /** Opens the conversation that a job belongs to. */
+  onOpenConversation?: PhoneInboxLinkHandler;
   onDraftReply?: DraftWhatsAppReply;
   onLoadAudio?: LoadWhatsAppClip;
 };
@@ -97,6 +99,13 @@ const KIND_LABELS: Record<PhoneInboxItemKind, string> = {
   device_health: "Device health",
   auth_alert: "Auth alert",
   whatsapp: "WhatsApp",
+  job_result: "Job",
+};
+
+const JOB_LABELS: Record<NonNullable<PhoneInboxItem["job"]>["status"], string> = {
+  finished: "Job finished",
+  failed: "Job not finished",
+  needs_decision: "Job needs you",
 };
 
 const PRIORITY_LABELS: Record<PhoneInboxPriority, string> = {
@@ -296,6 +305,7 @@ export function PhoneInboxItemCard({
   onOpenCalendarEvent,
   onOpenNowFollowup,
   onOpenDecisionCard,
+  onOpenConversation,
   onDraftReply,
   onLoadAudio,
 }: PhoneInboxItemCardProps) {
@@ -426,7 +436,7 @@ export function PhoneInboxItemCard({
         <div className="phone-inbox__item-title-group">
           <span className="phone-inbox__kind" data-kind={item.kind}>
             {kindIcon(item.kind)}
-            <span>{KIND_LABELS[item.kind]}</span>
+            <span>{item.job ? JOB_LABELS[item.job.status] : KIND_LABELS[item.kind]}</span>
           </span>
           <span className="phone-inbox__priority" data-priority={item.priority}>
             {PRIORITY_LABELS[item.priority]}
@@ -493,8 +503,22 @@ export function PhoneInboxItemCard({
 
       {((item.linkedCalendarEventId && onOpenCalendarEvent) ||
         (item.linkedNowFollowupId && onOpenNowFollowup) ||
-        (item.decisionCardId && onOpenDecisionCard)) && (
+        (item.decisionCardId && onOpenDecisionCard) ||
+        (item.job && item.sessionId && onOpenConversation)) && (
         <div className="phone-inbox__links">
+          {item.job && item.sessionId && onOpenConversation && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="phone-inbox__link"
+              disabled={busy}
+              onClick={() => onOpenConversation(item, item.sessionId!)}
+            >
+              <MessageSquare size={14} aria-hidden="true" />
+              <span>Open conversation</span>
+            </Button>
+          )}
           {item.linkedCalendarEventId && onOpenCalendarEvent && (
             <Button
               type="button"
@@ -767,6 +791,7 @@ export type PhoneInboxDrawerProps = {
   onReview: PhoneInboxItemHandler;
   onDelete: PhoneInboxItemHandler;
   onOpenDecisionCard: PhoneInboxLinkHandler;
+  onOpenConversation?: PhoneInboxLinkHandler;
   chatOpen?: boolean;
   onOpenChat?: () => void;
   onDraftReply?: DraftWhatsAppReply;
@@ -794,6 +819,7 @@ export function PhoneInboxDrawer({
   onReview,
   onDelete,
   onOpenDecisionCard,
+  onOpenConversation,
   chatOpen = true,
   onOpenChat,
   onDraftReply,
@@ -1140,6 +1166,7 @@ export function PhoneInboxDrawer({
                               onDraftReply={onDraftReply}
                               onLoadAudio={onLoadAudio}
                               onOpenDecisionCard={linked ? onOpenDecisionCard : undefined}
+                              onOpenConversation={onOpenConversation}
                               onAction={async (_, action) => {
                                 const kind = action.kind === "cancel" ? "no" : "other";
                                 const option = linked?.options.find(
@@ -1238,6 +1265,8 @@ type InboxChat = {
   open(): void;
   input: HTMLTextAreaElement;
   hasAttachments(): boolean;
+  /** Opens another conversation, if this app can from here. */
+  openConversation?(sessionId: string): void;
 };
 
 export function mountPhoneInbox(
@@ -1289,6 +1318,13 @@ export function mountPhoneInbox(
         onReview={handleReview}
         onDelete={handleRemove}
         onOpenDecisionCard={handleOpenDecisionCard}
+        onOpenConversation={
+          chat?.openConversation &&
+          ((_item, sessionId) => {
+            close();
+            chat.openConversation!(sessionId);
+          })
+        }
         chatOpen={chat?.isOpen()}
         onOpenChat={chat?.open}
         onDraftReply={chat ? handleDraftReply : undefined}

@@ -43,6 +43,8 @@ public final class HandoffWorker extends Worker {
     private static final String INBOX_NOTIFICATIONS = DEVICE + "/inbox-notifications";
     /** With exponential backoff from 30 seconds, about four hours of a network that cannot reach Overseer. */
     private static final int INBOX_ATTEMPTS = 10;
+    /** Room for as many entries as the inbox can hold, with the full title of every due reminder. */
+    private static final int MAX_RESPONSE_BYTES = 1024 * 1024;
     private static final int INBOX_READS = 5;
     // Scheduling a handoff should not initialize TLS on the Activity's main thread.
     private static final class Network {
@@ -89,7 +91,7 @@ public final class HandoffWorker extends Worker {
         Result result = run(context, operation);
         // Right after a reboot the first attempt often fails because the network is still coming up.
         boolean checkAgainFirst = Result.retry().equals(result) && getRunAttemptCount() == 0;
-        if (INBOX.equals(operation) && !checkAgainFirst) PhoneInboxNotifications.restoreErrands(context);
+        if (INBOX.equals(operation) && !checkAgainFirst) PhoneInboxNotifications.restoreFollowed(context);
         return result;
     }
 
@@ -121,9 +123,9 @@ public final class HandoffWorker extends Worker {
             }
             return Result.success();
         } catch (SecureCredentialPlugin.HttpStatusException status) {
-            // This phone no longer receives errands, so what it still shows is not for it either.
+            // This phone no longer receives the owner's results, so what it still shows is not for it either.
             if (INBOX.equals(operation) && (status.code == 401 || status.code == 403)) {
-                PhoneInboxNotifications.clearErrands(context);
+                PhoneInboxNotifications.clearFollowed(context);
             }
             // Includes revoked enrollment (401), expired/acknowledged handoffs (404) and older servers.
             return status.code >= 500 || status.code == 429 ? retryTransient() : Result.success();
@@ -185,7 +187,7 @@ public final class HandoffWorker extends Worker {
 
     private static JSONObject request(OkHttpClient client, SecureCredentialPlugin.DeviceConfig device,
             String path, String method, JSONObject body) throws Exception {
-        return SecureCredentialPlugin.executeRequest(client, device, path, method, body, 64 * 1024);
+        return SecureCredentialPlugin.executeRequest(client, device, path, method, body, MAX_RESPONSE_BYTES);
     }
 
     private static boolean walkingDirectionsEnabled(Context context) {

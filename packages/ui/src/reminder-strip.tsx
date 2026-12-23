@@ -22,6 +22,7 @@ function ReminderStrip({ feed }: { feed: ReminderFeed }) {
             data-overdue={item.overdue}
             data-reminder-item={item.id}
             key={item.id}
+            tabIndex={-1}
           >
             <Bell className="reminder-row__icon" aria-hidden="true" />
             <div className="reminder-row__copy">
@@ -60,5 +61,16 @@ export function mountReminderStrip(host: HTMLElement, transport: ReminderTranspo
   window.setInterval(refresh, REMINDER_POLL_MS);
   document.addEventListener("visibilitychange", refresh);
   void feed.refresh();
-  return { refresh: () => void feed.refresh() };
+  return {
+    refresh: () => void feed.refresh(),
+    /** Brings a due reminder into view, if it is not done yet. */
+    show(itemId: string) {
+      void feed.refresh().then(() =>
+        requestAnimationFrame(() => {
+          for (const row of host.querySelectorAll<HTMLElement>("[data-reminder-item]"))
+            if (row.dataset.reminderItem === itemId) row.focus();
+        }),
+      );
+    },
+  };
 }

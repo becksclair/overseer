@@ -159,11 +159,11 @@ public class PhoneInboxNotificationsTest {
         assertEquals(Instant.parse("2026-12-19T12:00:00Z").toEpochMilli(), selected.get(0).expiresAtMs);
         assertEquals("item-high", selected.get(0).itemId);
         assertNull(selected.get(0).cardId);
-        assertFalse(selected.get(0).decision);
+        assertEquals(PhoneInboxNotifications.Kind.UPDATE, selected.get(0).kind);
         assertEquals("card-low", selected.get(2).cardId);
         assertEquals(1, selected.get(2).revision);
         assertNull(selected.get(2).itemId);
-        assertTrue(selected.get(2).decision);
+        assertEquals(PhoneInboxNotifications.Kind.DECISION, selected.get(2).kind);
         assertEquals(Instant.parse("2026-12-19T10:01:00Z").toEpochMilli(), selected.get(3).expiresAtMs);
     }
 
@@ -298,6 +298,78 @@ public class PhoneInboxNotificationsTest {
     }
 
     @Test
+    public void announcesHowAJobStandsWithoutItsContent() throws Exception {
+        // The worker gets only the status, and the open app the whole item.
+        List<PhoneInboxNotifications.Candidate> selected = PhoneInboxNotifications.select(snapshot(
+            new JSONArray()
+                .put(item("finished", "high", "unread", FUTURE, kinds()).put("job", "finished"))
+                .put(item("failed", "high", "unread", FUTURE, kinds()).put("job", "failed"))
+                .put(item("asks", "high", "unread", FUTURE, kinds())
+                    .put("job", new JSONObject().put("status", "needs_decision").put("eventSequence", 4))),
+            null
+        ), NOW);
+        assertEquals(
+            List.of(
+                "A job you handed over is finished.",
+                "A job you handed over could not be finished.",
+                "A job you handed over needs your decision."),
+            selected.stream().map(PhoneInboxNotifications::body).toList());
+        for (PhoneInboxNotifications.Candidate job : selected) {
+            assertEquals(NotificationCompat.VISIBILITY_PRIVATE, PhoneInboxNotifications.visibility(job));
+            assertTrue(job.kind.followed());
+        }
+    }
+
+    @Test
+    public void aReminderWaitsUntilItIsDone() throws Exception {
+        List<PhoneInboxNotifications.Candidate> selected = PhoneInboxNotifications.select(
+            new JSONObject().put("reminders", new JSONArray()
+                .put(new JSONObject().put("id", "vet").put("title", "Call the vet"))
+                .put(new JSONObject().put("id", "").put("title", "No ID"))
+                .put(new JSONObject().put("id", "no-title"))),
+            NOW);
+        assertEquals(List.of("reminder:vet"), selected.stream().map(entry -> entry.key).toList());
+        PhoneInboxNotifications.Candidate vet = selected.get(0);
+        assertEquals("Call the vet", PhoneInboxNotifications.body(vet));
+        // The lock screen shows the generic public version unless the owner allows private content.
+        assertEquals(NotificationCompat.VISIBILITY_PRIVATE, PhoneInboxNotifications.visibility(vet));
+
+        PhoneInboxNotifications.Tracker tracker = new PhoneInboxNotifications.Tracker();
+        String open = commit(tracker, vet).get(PhoneInboxNotifications.Action.OPEN);
+        // The open app's inbox does not know about reminders, and they do not expire.
+        assertTrue(tracker.plan(List.of(), NOW).retired.isEmpty());
+        tracker.dropExpired(NOW + 365L * 24 * 60 * 60_000);
+        assertTrue(tracker.retireSettled(new JSONArray().put("reminder:vet")).isEmpty());
+
+        PhoneInboxNotifications.Tracker started = new PhoneInboxNotifications.Tracker();
+        started.restore(new JSONArray(tracker.stored().toString()));
+        assertEquals("Call the vet", started.entriesSnapshot().get(0).candidate().title);
+        JSObject target = PhoneInboxNotifications.targetResult(started.consume(open, NOW));
+        assertEquals(Set.of("action", "reminderId"), keys(target));
+        assertEquals("vet", target.getString("reminderId"));
+        assertEquals(List.of("reminder:vet"),
+            started.retireSettled(new JSONArray()).stream().map(entry -> entry.key).toList());
+    }
+
+    @Test
+    public void readsWhatAnEarlierVersionStored() throws Exception {
+        JSONObject entry = new JSONObject()
+            .put("closed", false).put("revision", 0).put("expiresAtMs", NOW + 1_000L)
+            .put("actions", new JSONArray()).put("tokens", new JSONObject());
+        PhoneInboxNotifications.Tracker tracker = new PhoneInboxNotifications.Tracker();
+        tracker.restore(new JSONArray()
+            .put(new JSONObject(entry.toString()).put("key", "item:1").put("itemId", "1").put("errand", true))
+            .put(new JSONObject(entry.toString()).put("key", "item:2").put("itemId", "2").put("errand", false))
+            .put(new JSONObject(entry.toString()).put("key", "card:3:1").put("cardId", "3").put("errand", true)));
+        assertEquals(
+            List.of(
+                PhoneInboxNotifications.Kind.ERRAND,
+                PhoneInboxNotifications.Kind.UPDATE,
+                PhoneInboxNotifications.Kind.DECISION),
+            tracker.entriesSnapshot().stream().map(stored -> stored.kind).toList());
+    }
+
+    @Test
     public void aTapStillFindsItsTargetAfterTheProcessEnded() throws Exception {
         List<PhoneInboxNotifications.Candidate> selected = PhoneInboxNotifications.select(snapshot(
             new JSONArray().put(item("item-1", "high", "unread", FUTURE, kinds())),
@@ -319,7 +391,7 @@ public class PhoneInboxNotificationsTest {
             started.entriesSnapshot().stream().map(entry -> entry.candidate().key).toList());
         assertTrue(started.contains("item:item-1"));
         assertEquals(List.of(false, true),
-            started.entriesSnapshot().stream().map(entry -> entry.errand).toList());
+            started.entriesSnapshot().stream().map(entry -> entry.kind.followed()).toList());
         // Already shown, so a later sync posts neither again.
         assertTrue(started.plan(selected, NOW).fresh.isEmpty());
         assertEquals("item-1", started.consume(openItem, NOW).itemId);
@@ -338,7 +410,7 @@ public class PhoneInboxNotificationsTest {
     }
 
     @Test
-    public void takesDownOnlyErrandsTheDaemonNoLongerLists() throws Exception {
+    public void takesDownOnlyWhatTheDaemonFollowsAndNoLongerLists() throws Exception {
         List<PhoneInboxNotifications.Candidate> selected = PhoneInboxNotifications.select(snapshot(
             new JSONArray()
                 .put(item("read", "high", "unread", FUTURE, kinds()).put("errandId", "errand-1"))
@@ -349,12 +421,12 @@ public class PhoneInboxNotificationsTest {
         for (PhoneInboxNotifications.Candidate candidate : selected) commit(tracker, candidate);
 
         // A daemon that does not list them says nothing about them.
-        assertTrue(tracker.retireErrands(null).isEmpty());
+        assertTrue(tracker.retireSettled(null).isEmpty());
         assertEquals(List.of("item:read"),
-            tracker.retireErrands(new JSONArray().put("card:card-1:1").put("card:card-2:1"))
+            tracker.retireSettled(new JSONArray().put("card:card-1:1").put("card:card-2:1"))
                 .stream().map(entry -> entry.key).toList());
         assertEquals(List.of("card:card-1:1"),
-            tracker.retireErrands(new JSONArray().put("card:card-1:2"))
+            tracker.retireSettled(new JSONArray().put("card:card-1:2"))
                 .stream().map(entry -> entry.key).toList());
         assertTrue(tracker.contains("item:message"));
     }
@@ -431,7 +503,7 @@ public class PhoneInboxNotificationsTest {
         List<PhoneInboxNotifications.Candidate> many = new ArrayList<>();
         for (int index = 0; index < PhoneInboxNotifications.MAX_TRACKED_ENTRIES + 75; index++) {
             many.add(new PhoneInboxNotifications.Candidate(
-                "item:" + index, false, false, "item-" + index, null, 0, NOW + 60_000L,
+                "item:" + index, PhoneInboxNotifications.Kind.UPDATE, null, "item-" + index, null, 0, NOW + 60_000L,
                 List.of(PhoneInboxNotifications.Action.YES)
             ));
         }
@@ -520,7 +592,7 @@ public class PhoneInboxNotificationsTest {
 
         PhoneInboxNotifications.Tracker expiring = new PhoneInboxNotifications.Tracker();
         PhoneInboxNotifications.Candidate soon = new PhoneInboxNotifications.Candidate(
-            "card:soon:1", true, true, null, "soon", 1, NOW + 1_000L,
+            "card:soon:1", PhoneInboxNotifications.Kind.DECISION, null, null, "soon", 1, NOW + 1_000L,
             List.of(PhoneInboxNotifications.Action.YES)
         );
         LinkedHashMap<PhoneInboxNotifications.Action, String> soonTokens = commit(expiring, soon);
