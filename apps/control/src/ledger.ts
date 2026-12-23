@@ -92,7 +92,7 @@ import {
   type VoiceUpdateBatch,
   type Event,
   type EventEnvelope,
-  type Provider,
+  type VoiceProvider,
   type SessionOwner,
   type SessionCatalogCursor,
   type SessionCatalogItem,
@@ -310,7 +310,7 @@ export type ReplayBatch = {
 
 type SessionRow = {
   session_id: string;
-  provider: Provider;
+  provider: VoiceProvider;
   history_generation: number;
   last_event_sequence: number;
   connection_epoch: number;
@@ -318,7 +318,7 @@ type SessionRow = {
 
 type SessionCatalogRow = {
   session_id: string;
-  provider: Provider;
+  provider: VoiceProvider;
   created_at: string;
   updated_at: string;
   last_event_sequence: number;
@@ -448,7 +448,7 @@ type DeletionOperationRow = {
   request_hash: string;
   actor_id: string;
   anchor_session_id: string;
-  provider: Provider;
+  provider: VoiceProvider;
   connection_epoch: number;
   event_id: string;
   command_created_at: string;
@@ -978,7 +978,7 @@ export class Ledger {
 
         CREATE TABLE sessions (
           session_id TEXT PRIMARY KEY,
-          provider TEXT NOT NULL CHECK (provider IN ('openai', 'gemini')),
+          provider TEXT NOT NULL CHECK (provider IN ('openai')),
           history_generation INTEGER NOT NULL,
           last_event_sequence INTEGER NOT NULL DEFAULT 0 CHECK (last_event_sequence >= 0),
           connection_epoch INTEGER NOT NULL DEFAULT 0 CHECK (connection_epoch >= 0),
@@ -1946,7 +1946,7 @@ export class Ledger {
           request_hash TEXT NOT NULL,
           actor_id TEXT NOT NULL,
           anchor_session_id TEXT NOT NULL,
-          provider TEXT NOT NULL CHECK (provider IN ('openai','gemini')),
+          provider TEXT NOT NULL CHECK (provider IN ('openai')),
           connection_epoch INTEGER NOT NULL CHECK (connection_epoch > 0),
           event_id TEXT NOT NULL,
           command_created_at TEXT NOT NULL,
@@ -2575,7 +2575,11 @@ export class Ledger {
     );
   }
 
-  assertCurrentConnection(sessionId: string, provider: Provider, connectionEpoch: number): void {
+  assertCurrentConnection(
+    sessionId: string,
+    provider: VoiceProvider,
+    connectionEpoch: number,
+  ): void {
     this.assertSessionNotQuarantined(sessionId);
     const session = this.session(sessionId);
     if (session.provider !== provider) throw new Error(`Provider mismatch for ${sessionId}`);
@@ -2588,13 +2592,13 @@ export class Ledger {
 
   currentSessionConnection(sessionId: string):
     | {
-        provider: Provider;
+        provider: VoiceProvider;
         connectionEpoch: number;
         owner: ReturnType<typeof latestSessionOwner>;
       }
     | undefined {
     const row = this.database
-      .query<{ provider: Provider; connection_epoch: number }, [string]>(
+      .query<{ provider: VoiceProvider; connection_epoch: number }, [string]>(
         "SELECT provider, connection_epoch FROM sessions WHERE session_id = ?",
       )
       .get(sessionId);
@@ -3081,7 +3085,7 @@ export class Ledger {
         {
           sessionId: string;
           owner: "android" | "desktop";
-          provider: Provider;
+          provider: VoiceProvider;
           epoch: number;
           deviceId: string | null;
         },
@@ -4020,7 +4024,7 @@ export class Ledger {
 
   startSessionConnection(
     sessionId: string,
-    provider: Provider,
+    provider: VoiceProvider,
     owner: SessionOwner,
     settings: VoiceSettings = this.defaultSettings().settings,
     androidDeviceId?: string,
@@ -4093,7 +4097,7 @@ export class Ledger {
 
   resumeSessionConnection(
     sessionId: string,
-    provider: Provider,
+    provider: VoiceProvider,
     owner: SessionOwner,
     androidDeviceId?: string,
   ): number {
@@ -4141,7 +4145,7 @@ export class Ledger {
     return row.connection_epoch;
   }
 
-  beginConnection(sessionId: string, provider: Provider, owner: SessionOwner): number {
+  beginConnection(sessionId: string, provider: VoiceProvider, owner: SessionOwner): number {
     return this.transaction(() => {
       const now = new Date().toISOString();
       const tombstone = this.database

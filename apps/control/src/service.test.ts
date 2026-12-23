@@ -10,8 +10,6 @@ import { PhoneLineControlBridge } from "./phone-line-control.ts";
 import { resetBoundSession, startBoundSession, t3Ledger } from "./test-support.ts";
 import {
   DEFAULT_VOICE_SETTINGS,
-  RETIRED_VOICE_PROVIDER_MESSAGE,
-  sessionCatalogPageSchema,
   settingsCapabilitiesSchema,
   withBrainChoice,
 } from "@overseer/protocol";
@@ -166,76 +164,20 @@ function enrollTestDevice(
 }
 
 describe("control service", () => {
-  test("a retired provider's conversation stays readable but can no longer connect", async () => {
-    const environment = { OVERSEER_ENABLE_GEMINI: "1", GEMINI_API_KEY: "unused" };
-    Object.assign(process.env, environment);
-    const ledger = t3Ledger();
-    const sessionId = "retired-session";
-    const epoch = startBoundSession(
-      ledger,
-      sessionId,
-      "gemini",
-      "desktop",
-      sessionBinding(sessionId),
-    );
-    ledger.appendEvent(sessionId, epoch, {
-      eventId: "retired-transcript",
-      source: "gemini",
-      ingestionPolicy: "eligible",
-      type: "UserTurnFinal",
-      payload: { turnId: "turn-1", text: "Remember the harbor." },
-    });
-    const prepared: unknown[] = [];
-    const service = createControlService({
-      ledger,
-      authenticate: () => ({ kind: "admin" }),
-      prepareSession: async (session) => {
-        prepared.push(session.provider);
-        return { commit() {}, rollback() {} };
-      },
-    });
-    const base = `127.0.0.1:${service.port}`;
+  test("refuses a voice provider it does not know", async () => {
+    const service = createControlService({ authenticate: () => ({ kind: "admin" }) });
+    const client = await SocketInbox.open(`ws://127.0.0.1:${service.port}/v1/control`);
     try {
-      const capabilities = await fetch(`http://${base}/v1/settings/capabilities`);
-      expect(
-        settingsCapabilitiesSchema.parse(await capabilities.json()).realtime.providers,
-      ).toEqual(["openai"]);
-      const token = await fetch(`http://${base}/v1/gemini/ephemeral-token`, {
-        method: "POST",
-        body: JSON.stringify({ sessionId, connectionEpoch: epoch }),
-      });
-      expect(token.status).toBe(404);
-
-      const refusals = [
-        ["start", "new-session", "gemini", RETIRED_VOICE_PROVIDER_MESSAGE],
-        ["resume", sessionId, "gemini", RETIRED_VOICE_PROVIDER_MESSAGE],
-        ["resume", sessionId, "openai", `Session ${sessionId} is bound to gemini`],
-        ["start", "new-session", "other", "Unknown voice provider"],
-      ];
-      for (const [type, id, provider, message] of refusals) {
-        const refused = await SocketInbox.open(`ws://${base}/v1/control`);
-        try {
-          refused.socket.send(JSON.stringify({ type, sessionId: id, provider, owner: "desktop" }));
-          expect(await refused.next()).toMatchObject({ type: "error", error: { message } });
-        } finally {
-          refused.socket.close();
-        }
-      }
-      ledger.assertCurrentConnection(sessionId, "gemini", epoch);
-
-      const catalog = sessionCatalogPageSchema.parse(
-        await (await fetch(`http://${base}/v1/sessions`)).json(),
+      client.socket.send(
+        JSON.stringify({ type: "start", sessionId: "s", provider: "other", owner: "desktop" }),
       );
-      expect(catalog.sessions).toEqual([
-        expect.objectContaining({ sessionId, provider: "gemini" }),
-      ]);
-      const messages = await fetch(`http://${base}/v1/sessions/${sessionId}/messages`);
-      expect(messages.status).toBe(200);
-      expect(await messages.text()).toContain("Remember the harbor.");
+      expect(await client.next()).toMatchObject({
+        type: "error",
+        error: { message: "Unknown voice provider" },
+      });
     } finally {
+      client.socket.close();
       await service.close();
-      ledger.close();
-      for (const name of Object.keys(environment)) delete process.env[name];
     }
   });
 

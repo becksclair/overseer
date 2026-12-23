@@ -9,7 +9,6 @@ test("Android native bridge admits only outbound control messages", async () => 
   ).text();
   const commandTypes = source.match(/COMMAND_TYPES = Set\.of\(([\s\S]*?)\n\s*\);/)?.[1];
   expect(commandTypes).toBeDefined();
-  expect(commandTypes).not.toContain("gemini");
   expect(commandTypes).toContain('"client.delivery.read"');
   expect(commandTypes).toContain('"client.delivery.ack"');
   expect(commandTypes).toContain('"client.late_outcome.retrieve"');

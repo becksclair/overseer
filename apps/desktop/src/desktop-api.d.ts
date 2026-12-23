@@ -1,7 +1,7 @@
 type ControlBootstrap = {
   mode: "start" | "resume";
   sessionId: string;
-  provider: import("@overseer/protocol").Provider;
+  provider: import("@overseer/protocol").VoiceProvider;
   clientId: string;
   afterSequence: number;
 };

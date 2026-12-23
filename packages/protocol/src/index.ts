@@ -649,18 +649,11 @@ export const PROTOCOL_VERSION = 1 as const;
 export const VOICE_PROVIDERS = ["openai"] as const;
 /** The provider for a new conversation. A saved one keeps the provider it started with. */
 export const DEFAULT_VOICE_PROVIDER = VOICE_PROVIDERS[0];
-/** Providers removed from Overseer. Their sessions stay readable but can no longer connect. */
-export const RETIRED_VOICE_PROVIDERS = ["gemini"] as const;
 export const voiceProviderSchema = z.enum(VOICE_PROVIDERS);
-/** The provider recorded with a session, including retired ones. */
-export const providerSchema = z.enum([...VOICE_PROVIDERS, ...RETIRED_VOICE_PROVIDERS]);
 export type VoiceProvider = z.infer<typeof voiceProviderSchema>;
-export type Provider = z.infer<typeof providerSchema>;
 export function isVoiceProvider(provider: string): provider is VoiceProvider {
   return voiceProviderSchema.safeParse(provider).success;
 }
-export const RETIRED_VOICE_PROVIDER_MESSAGE =
-  "This conversation used a voice provider Overseer no longer supports. You can still read it. Start a new conversation to keep talking.";
 
 export const ANDROID_ENROLLMENT_VERSION = 1 as const;
 export const ANDROID_ENROLLMENT_TTL_MS = 5 * 60_000;
@@ -1574,7 +1567,7 @@ export type SettingsErrorResponse = z.infer<typeof settingsErrorResponseSchema>;
 export const sourceSchema = z.enum([
   "desktop",
   "android",
-  ...providerSchema.options,
+  ...voiceProviderSchema.options,
   "operator",
   "consult",
   "system",
@@ -1696,7 +1689,7 @@ export const sessionDeletionStatusSchema = z
 export const sessionCatalogItemSchema = z
   .object({
     sessionId: z.string().min(1),
-    provider: providerSchema,
+    provider: voiceProviderSchema,
     createdAt: z.string().datetime(),
     updatedAt: z.string().datetime(),
     lastSequence: z.number().int().nonnegative(),
@@ -2181,7 +2174,7 @@ export const eventSchema = z.discriminatedUnion("type", [
 const envelopeBaseSchema = z.object({
   protocolVersion: z.literal(PROTOCOL_VERSION),
   sessionId: z.string().min(1),
-  provider: providerSchema,
+  provider: voiceProviderSchema,
   connectionEpoch: z.number().int().positive(),
   eventId: z.string().min(1),
   causationId: z.string().min(1).optional(),

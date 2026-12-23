@@ -125,7 +125,7 @@ import {
   PhoneInboxSnapshotSchema,
   problemReportRequestSchema,
   problemReportResultSchema,
-  providerSchema,
+  voiceProviderSchema,
   reminderAckPath,
   reminderResumeRequest,
   type OwningClientSession,
@@ -1630,7 +1630,7 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
     (bootstrap.mode !== "start" && bootstrap.mode !== "resume") ||
     typeof bootstrap.sessionId !== "string" ||
     !bootstrap.sessionId ||
-    !providerSchema.safeParse(bootstrap.provider).success ||
+    !voiceProviderSchema.safeParse(bootstrap.provider).success ||
     typeof bootstrap.clientId !== "string" ||
     !bootstrap.clientId ||
     !Number.isInteger(bootstrap.afterSequence) ||

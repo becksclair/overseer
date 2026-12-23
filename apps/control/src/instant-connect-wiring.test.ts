@@ -1081,20 +1081,7 @@ describe("Control daemon Instant Connect wiring", () => {
     });
     expect(unknownWarm.status).toBe(404);
 
-    // 2. A session from a retired provider is rejected with 409.
-    ledger.beginConnection("retired-session", "gemini", "desktop");
-    const retiredWarm = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/connections`, {
-      method: "POST",
-      headers: { Authorization: "Bearer admin", "Content-Type": "application/json" },
-      body: JSON.stringify({
-        sessionId: "retired-session",
-        sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n",
-        surface: "desktop",
-      }),
-    });
-    expect(retiredWarm.status).toBe(409);
-
-    // 3. OpenAI desktop session with active task & audioOnly SDP validation.
+    // 2. OpenAI desktop session with active task & audioOnly SDP validation.
     const desktop = await connectSession(runtime.port!, {
       token: "admin",
       sessionId: "desktop-parity-1",
@@ -1165,7 +1152,7 @@ describe("Control daemon Instant Connect wiring", () => {
     expect(JSON.stringify(createdSession)).not.toContain("Deploy v11 release");
     expect(JSON.stringify(createdSession)).not.toContain("Deploy the release");
 
-    // 4. Verified-owner post-verification config_mismatch (videoEnabled changed) falls back AND abandons providerSessionId.
+    // 3. Verified-owner post-verification config_mismatch (videoEnabled changed) falls back AND abandons providerSessionId.
     const driftedActivate = await fetch(
       `http://127.0.0.1:${runtime.port}/v1/openai/connections/activate`,
       {
@@ -1194,7 +1181,7 @@ describe("Control daemon Instant Connect wiring", () => {
     expect(driftedBody.fallbackReason).toBe("config_mismatch");
     expect(abandonedProviderSessions).toContain("sess_drifted_1");
 
-    // 5. Sideband attach failure returns fallback AND abandons providerSessionId.
+    // 4. Sideband attach failure returns fallback AND abandons providerSessionId.
     const warmRetry = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/connections`, {
       method: "POST",
       headers: { Authorization: "Bearer admin", "Content-Type": "application/json" },
@@ -1234,7 +1221,7 @@ describe("Control daemon Instant Connect wiring", () => {
     expect(abandonedProviderSessions).toContain("sess_attach_fail_1");
     failAttach = false;
 
-    // 6. Deletion preview invalidates warm tickets for the targeted session.
+    // 5. Deletion preview invalidates warm tickets for the targeted session.
     const warmBeforeDelete = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/connections`, {
       method: "POST",
       headers: { Authorization: "Bearer admin", "Content-Type": "application/json" },
@@ -1264,7 +1251,7 @@ describe("Control daemon Instant Connect wiring", () => {
     expect(fakeClient.revoked).toContain(preDeleteTicket);
     expect(instantConnect.peek("desktop-parity-1")).toBeNull();
 
-    // 7. Replaced 201 ticket is immediately revoked as unreachable.
+    // 6. Replaced 201 ticket is immediately revoked as unreachable.
     const warmReplaced = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/connections`, {
       method: "POST",
       headers: { Authorization: "Bearer admin", "Content-Type": "application/json" },
@@ -1284,7 +1271,7 @@ describe("Control daemon Instant Connect wiring", () => {
     });
     expect(fakeClient.revoked).toContain("conn_replaced_unreachable_1");
 
-    // 8. voiceCallId mismatch on activate falls back cleanly WITHOUT abandoning unverified providerSessionId.
+    // 7. voiceCallId mismatch on activate falls back cleanly WITHOUT abandoning unverified providerSessionId.
     const phoneCallA = "22222222-2222-4222-8222-222222222222";
     const phoneCallB = "33333333-3333-4333-8333-333333333333";
     const phone = await connectSession(runtime.port!, {

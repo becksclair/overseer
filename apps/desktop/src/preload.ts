@@ -1,12 +1,12 @@
 import { contextBridge, ipcRenderer } from "electron";
-import type { OwningClientSession, ProblemReportRequest, Provider } from "@overseer/protocol";
+import type { OwningClientSession, ProblemReportRequest, VoiceProvider } from "@overseer/protocol";
 
 type Listener = (message: string) => void;
 type Identity = { sessionId: string; connectionEpoch: number };
 type ControlBootstrap = {
   mode: "start" | "resume";
   sessionId: string;
-  provider: Provider;
+  provider: VoiceProvider;
   clientId: string;
   afterSequence: number;
 };

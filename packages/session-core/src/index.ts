@@ -1,4 +1,4 @@
-import type { DisplayAsset, EventEnvelope, Provider, SessionOwner } from "@overseer/protocol";
+import type { DisplayAsset, EventEnvelope, VoiceProvider, SessionOwner } from "@overseer/protocol";
 
 export type Turn = {
   id: string;
@@ -21,7 +21,7 @@ export type TaskState = {
 
 export type SessionState = {
   sessionId: string;
-  provider: Provider;
+  provider: VoiceProvider;
   connectionEpoch: number;
   lastSequence: number;
   owner: SessionOwner;
@@ -32,7 +32,7 @@ export type SessionState = {
   deletedAt?: string;
 };
 
-export function initialSessionState(sessionId: string, provider: Provider): SessionState {
+export function initialSessionState(sessionId: string, provider: VoiceProvider): SessionState {
   return {
     sessionId,
     provider,
@@ -207,7 +207,7 @@ export function reduceSession(state: SessionState, event: EventEnvelope): Sessio
 
 export function replaySession(
   sessionId: string,
-  provider: Provider,
+  provider: VoiceProvider,
   events: readonly EventEnvelope[],
 ): SessionState {
   return events.reduce(reduceSession, initialSessionState(sessionId, provider));

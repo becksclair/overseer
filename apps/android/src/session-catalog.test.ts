@@ -214,10 +214,3 @@ test("Resume last skips quarantined selections and fallback rows", () => {
   expect(resumeCandidate([archived])).toBeUndefined();
   expect(resumeCandidate([active], archived)).toBe(active);
 });
-
-test("Resume last skips a conversation whose voice provider was retired", () => {
-  const retired = item("retired", { provider: "gemini" });
-  const active = item("active");
-  expect(resumeCandidate([retired, active], retired)).toBe(active);
-  expect(resumeCandidate([retired])).toBeUndefined();
-});

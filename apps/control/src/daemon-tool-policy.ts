@@ -7,7 +7,7 @@ import {
   type OperatorToolBinding,
 } from "@overseer/operator-contract";
 import { PERSONA_VOICE_PATTERNS, resolvePersonaVoice } from "@overseer/personas";
-import { isVoiceProvider, type TrustTier, type VoiceProvider } from "@overseer/protocol";
+import { type TrustTier, type VoiceProvider } from "@overseer/protocol";
 import {
   DaemonToolApprovals,
   daemonToolScopeKey,
@@ -163,7 +163,7 @@ export class DaemonToolPolicy {
 
   private sessionVoice(sessionId: string): { provider: VoiceProvider; voice: string } | undefined {
     const provider = this.ledger.actionSession(sessionId)?.provider;
-    if (!provider || !isVoiceProvider(provider)) return;
+    if (!provider) return;
     let voice: unknown;
     try {
       const persona = this.ledger.personaSnapshot(sessionId);

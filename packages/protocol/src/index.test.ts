@@ -1,8 +1,5 @@
 import { describe, expect, test } from "bun:test";
 import {
-  RETIRED_VOICE_PROVIDERS,
-  isVoiceProvider,
-  providerSchema,
   applyVoiceWorkStatusDelivery,
   androidDeviceListResponseSchema,
   androidEnrollmentQrResponseSchema,
@@ -424,26 +421,6 @@ describe("session catalog contract", () => {
       }),
     ).toThrow();
   });
-});
-
-test("a retired provider stays readable in history but cannot run a call", () => {
-  const call = {
-    type: "session",
-    sessionId: "session-1",
-    connectionEpoch: 1,
-    recipientId: "desktop",
-    owner: "desktop",
-    threadGeneration: 1,
-    contextEpoch: 1,
-    persona: { id: "sky", revision: 1, displayName: "Kate" },
-    livePersona: { provider: "openai", voice: "marin" },
-  };
-  expect(owningClientSessionSchema.parse({ ...call, provider: "openai" }).provider).toBe("openai");
-  for (const provider of RETIRED_VOICE_PROVIDERS) {
-    expect(providerSchema.parse(provider)).toBe(provider);
-    expect(isVoiceProvider(provider)).toBe(false);
-    expect(owningClientSessionSchema.safeParse({ ...call, provider }).success).toBe(false);
-  }
 });
 
 function transcriptTailMetrics(includedItems: number, includedUtf8Bytes: number) {

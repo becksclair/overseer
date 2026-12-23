@@ -114,8 +114,6 @@ import "./tablet-workspace.css";
 import { mountSettingsWorkspace } from "@overseer/ui/settings-workspace";
 import {
   DEFAULT_VOICE_PROVIDER,
-  isVoiceProvider,
-  RETIRED_VOICE_PROVIDER_MESSAGE,
   type ClientDeliveryControlClientMessage,
   type PhoneLineSettings,
   type PhoneLineSettingsUpdate,
@@ -2702,7 +2700,6 @@ async function connectThread(
   captureId?: string,
 ) {
   const { provider } = target;
-  if (!isVoiceProvider(provider)) throw new Error(RETIRED_VOICE_PROVIDER_MESSAGE);
   const forVoice = voiceCallId !== undefined;
   const sameThread = thread.target?.sessionId === target.sessionId;
   if (!sameThread) {
