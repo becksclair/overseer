@@ -338,6 +338,8 @@ describe("errand results in the owner's chats", () => {
         pushSent: false,
       });
     expect(texts(ledger, "line-chat")).toEqual([]);
+    expect(service.onFullLinePhone("line-chat")).toBe(true);
+    expect(service.onFullLinePhone("unknown-origin")).toBe(false);
     // The companion phone is told instead.
     await Bun.sleep(0);
     expect(pushes).toEqual(["companion"]);

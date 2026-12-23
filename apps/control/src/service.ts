@@ -6616,6 +6616,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
     options.isPhoneCallSession?.(sessionId) !== true &&
     options.sessionTrustTier?.(sessionId) !== "external_phone";
 
+  /** Errand results stay off the phone that carries the public line. */
+  const onFullLinePhone = (sessionId: string): boolean => {
+    const deviceId = ledger.sessionDeviceId(sessionId);
+    return deviceId !== null && phoneLineControl.deviceRole(deviceId) === "full_line";
+  };
+
   function inboxAccess(data: SocketData): false | "companion" | "whatsapp" {
     if (
       closed ||
@@ -8092,6 +8098,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         }
       }
     },
+    onFullLinePhone,
     /**
      * Delivers a real, visible owner chat message (`AssistantTurnFinal`) to the target owner
      * session (preferring any live connected non-phone owner session over an offline session).
@@ -8103,8 +8110,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       let inboxOnly: true | undefined;
       const mayReceive = (sessionId: string): boolean => {
         if (!isEligibleOwnerChatSession(sessionId)) return false;
-        const deviceId = input.result && ledger.sessionDeviceId(sessionId);
-        if (!deviceId || phoneLineControl.deviceRole(deviceId) !== "full_line") return true;
+        if (!input.result || !onFullLinePhone(sessionId)) return true;
         inboxOnly = true;
         return false;
       };

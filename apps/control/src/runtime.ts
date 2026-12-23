@@ -8574,6 +8574,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           const conn = openAiConnections.get(id);
           if (
             ownerChatPosted &&
+            !service.onFullLinePhone(id) &&
             conn?.state === "ready" &&
             outcome.status === "confirmed" &&
             outcome.price &&
