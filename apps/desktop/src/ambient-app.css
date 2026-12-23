@@ -314,9 +314,6 @@ select {
 .chat-drawer__content > .composer {
   grid-area: 1 / 1;
 }
-.chat-drawer[data-open="true"] .conversation {
-  margin-top: 3rem;
-}
 .chat-drawer .composer {
   anchor-name: --drawer-composer;
 }
@@ -328,21 +325,9 @@ select {
   max-height: calc(100% - 3rem);
   overflow: auto;
 }
-.chat-drawer .plan-checklist[data-collapsed] {
-  max-width: calc(100% - 12rem);
-}
-@media (min-width: 760px) {
+@media (min-width: 760px) and (width < 880px) {
   .chat-drawer:has(.plan-checklist:not([data-collapsed])) .conversation {
     margin-right: max(0px, 25rem - (100vw - 100%) / 2);
-  }
-}
-@media (max-width: 384px) {
-  .chat-drawer .plan-checklist[data-collapsed] {
-    margin-top: 3rem;
-    max-width: 100%;
-  }
-  .chat-drawer[data-open="true"] .conversation {
-    margin-top: 6rem;
   }
 }
 .chat-drawer:not([data-dragging]) .conversation[aria-hidden="true"] {

@@ -878,6 +878,10 @@ try {
     const closeScene = scene.getByRole("button", { name: "Close scene" });
     const win = await app.browserWindow(page);
     const timeline = page.locator("#timeline");
+    const settleDrawer = () =>
+      page.locator("#chat-drawer").evaluate(async (drawer) => {
+        await Promise.all(drawer.getAnimations().map((animation) => animation.finished));
+      });
     for (const [width, height] of [
       [520, 720],
       [420, 600],
@@ -887,6 +891,7 @@ try {
         ([w, h]) => innerWidth === w && innerHeight === h,
         [width, height],
       );
+      await settleDrawer();
       await assertExposed(closeScene);
       await timeline.evaluate((node) => (node.scrollTop = 0));
       await page.screenshot({ path: `test-results/apparition-${width}.png` });
@@ -905,8 +910,11 @@ try {
     await inbox.locator(".phone-inbox-drawer__pending-dot").waitFor();
     await win.evaluate((window) => window.webContents.setZoomFactor(2));
     await page.waitForFunction(() => innerWidth === 210);
+    await settleDrawer();
     await assertExposed(inbox);
     await assertExposed(page.getByRole("button", { name: "Expand plan" }));
+    await assertExposed(page.locator("#task-input"));
+    await assertExposed(page.locator("#start-session"));
     await writeFile(
       "test-results/apparition-zoom.png",
       await win.evaluate(async (window) => (await window.webContents.capturePage()).toPNG()),
@@ -927,6 +935,8 @@ try {
     const plan = await page.locator(".plan-checklist").boundingBox();
     const composer = await page.locator(".composer").boundingBox();
     assert(plan.y + plan.height <= composer.y, "Expanded plan overlaps composer");
+    const transcript = await timeline.boundingBox();
+    assert(transcript.x + transcript.width <= plan.x, "Expanded plan overlaps the transcript");
     await page.locator("#send-task").click({ trial: true });
     await assertExposed(draft);
     await assertExposed(page.getByRole("textbox", { name: "New plan item" }));
@@ -936,9 +946,7 @@ try {
     await win.evaluate((window) => window.setSize(420, 600));
     await page.waitForFunction(() => innerWidth === 420 && innerHeight === 600);
     // Crossing the narrow breakpoint animates the drawer from 72vh to 78vh.
-    await page.locator("#chat-drawer").evaluate(async (drawer) => {
-      await Promise.all(drawer.getAnimations().map((animation) => animation.finished));
-    });
+    await settleDrawer();
     await timeline.evaluate((node) => (node.scrollTop = node.scrollHeight));
     await assertExposed(scene.getByRole("button", { name: "Play" }));
     await assertExposed(closeScene);

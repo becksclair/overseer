@@ -469,6 +469,37 @@
   border-color: var(--halo-line);
   background: var(--halo-bg);
 }
+@media (width < 880px) {
+  .chat-drawer[data-open="true"] {
+    --grip-height: 0px;
+    --drawer-handle-height: calc(44px + 1rem);
+  }
+  .chat-drawer .plan-checklist-host:has(.plan-checklist[data-collapsed]) {
+    left: 0.75rem;
+    right: auto;
+  }
+  .chat-drawer .plan-checklist[data-collapsed],
+  .chat-drawer .phone-inbox-drawer__trigger {
+    max-width: calc(50vw - 3rem);
+  }
+  .chat-drawer .phone-inbox-drawer__trigger {
+    min-height: 44px;
+  }
+}
+@media (width < 400px) {
+  .chat-drawer .phone-inbox-drawer__trigger-label,
+  .chat-drawer .plan-checklist__label {
+    display: none;
+  }
+  .chat-drawer .plan-checklist[data-collapsed] .plan-checklist__toggle,
+  .chat-drawer .phone-inbox-drawer__trigger {
+    min-width: 44px;
+    justify-content: center;
+    gap: 0.25rem;
+    padding-inline: 0.25rem;
+    border-radius: 0.8rem;
+  }
+}
 .chat-drawer[data-open="false"]:not([data-dragging]) {
   --drawer-handle-height: 2.1rem;
   border-color: transparent;
@@ -648,17 +679,53 @@
     --caption-height: 74px;
   }
 }
+@media (width < 320px) {
+  .topbar .brand-wordmark,
+  .topbar .call-meter__chevron,
+  .topbar .call-meter__dot {
+    display: none;
+  }
+  .voice-stage[data-halo-layout="compact"] {
+    --orb-size: 41px;
+    --key-size: 44px;
+    grid-template:
+      "reminders reminders" auto
+      "phone phone" auto
+      "banner banner" auto
+      "orb controls" 44px
+      "caption caption" auto / auto 1fr;
+    column-gap: 0.25rem;
+    padding: calc(0.25rem + var(--preview-room)) 0.4rem 0.25rem;
+  }
+  .voice-stage[data-halo-layout="compact"] > .halo-name,
+  .voice-stage[data-halo-layout="compact"] > .voice-caption:has(#work-status[hidden]) {
+    display: none;
+  }
+  .voice-stage[data-halo-layout="compact"] .halo-controls {
+    gap: 0.25rem;
+  }
+  .chat-drawer .task-form {
+    grid-template: "files files" auto "input input" auto "add actions" auto / 1fr auto;
+  }
+  .chat-drawer .task-form textarea {
+    padding-inline: 0.7rem;
+  }
+}
 
 @media (min-width: 880px) {
   .shell {
+    --call-pane: 40vw;
     grid-template-areas: "header header" "voice chat";
-    grid-template-columns: 40% 60%;
+    grid-template-columns: var(--call-pane) minmax(0, 1fr);
     grid-template-rows: auto minmax(0, 1fr);
   }
+  .shell:has(.plan-checklist:not([data-collapsed])) {
+    --call-pane: clamp(18rem, 100vw - 45rem, 40vw);
+  }
   .voice-stage {
-    --field-width: 40vw;
+    --field-width: var(--call-pane);
     --field-height: calc(100dvh - var(--titlebar-height));
-    --orb-size: min(26vw, calc(37dvh - var(--preview-room) * 0.5), 360px);
+    --orb-size: min(var(--field-width) * 0.65, calc(37dvh - var(--preview-room) * 0.5), 360px);
     --caption-height: 94px;
     --caption-size: 1.19rem;
     --name-size: 2.7rem;
@@ -700,12 +767,13 @@
     --halo-accent: #f6b6d2;
     position: fixed;
     top: calc(var(--titlebar-height) + 1.4rem);
-    left: 20vw;
+    left: calc(var(--call-pane) / 2);
     translate: -50% 0;
   }
 
   .chat-drawer,
   .chat-drawer[data-open="true"] {
+    --plan-width: min(24rem, 27vw);
     position: relative;
     grid-area: chat;
     z-index: 3;
@@ -730,9 +798,6 @@
     margin: 0 1.65rem;
     padding-bottom: 1.6rem;
   }
-  .shell .chat-drawer[data-open="true"] .conversation {
-    margin-top: 0;
-  }
   .shell .chat-drawer .composer {
     width: 100%;
   }
@@ -740,15 +805,22 @@
     top: 0.95rem;
     right: 1.65rem;
   }
+  .chat-drawer:has(.plan-checklist:not([data-collapsed])) .conversation {
+    margin-right: calc(var(--plan-width) + 1rem);
+  }
+  .chat-drawer .plan-checklist:not([data-collapsed]) {
+    width: var(--plan-width);
+    margin-left: auto;
+  }
   .shell .chat-drawer .plan-checklist[data-collapsed] {
-    max-width: calc(100% - 8.75rem);
-    margin: 0 8.75rem 0 auto;
+    max-width: min(12rem, 60vw - 27rem);
+    margin: 0 11rem 0 auto;
   }
 }
 @media (min-width: 880px) and (max-width: 1099.9px) {
   .camera-dock {
     right: auto;
-    width: calc(40vw - 1.5rem);
+    width: calc(var(--call-pane) - 1.5rem);
   }
 }
 @media (min-width: 1100px) {
