@@ -348,6 +348,11 @@ waits for it, less than an hour.
 Its `instructions.md` is the whole brief. After the first verdict send `private/reconcile.md`.
 If a check was wrong, fix it and replay the call with `--recheck <run>/private`.
 
+`contestedTurns` lists the turns she began over the caller's words. One call says little: the same
+build gave 1 to 12. Compare rates over at least four calls per side of the same scenario, run at
+the same time. An `OPENAI_API_KEY` in the shell wins over `~/.overseer/daemon.env`. If it belongs to
+another project, the Spanish caller's voice is not found.
+
 The owner's profile card needs the production scope of the installed Mac app, so it is absent.
 
 ### Phone errand harness

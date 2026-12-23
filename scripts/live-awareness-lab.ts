@@ -436,6 +436,8 @@ export async function openLab(options: {
       },
       ledgerEvents(sessionId: string) {
         using ledger = new Database(database, { readonly: true });
+        // The daemon still writes. A locked ledger must not cost the evidence of a paid call.
+        ledger.run("PRAGMA busy_timeout = 5000");
         return ledger
           .query<{ event_type: string; created_at: string; payload: string | null }, [string]>(
             "SELECT event_type, created_at, json_extract(envelope_json, '$.payload') AS payload FROM session_events WHERE session_id = ? ORDER BY sequence",
