@@ -3047,7 +3047,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     );
     // Only the Brain. A coding thread has no use for what is in the room.
     const scene = driver === "brain" ? options.camera?.recentLog(sessionId) : undefined;
-    return scene ? `${local}\n\n${scene}` : local;
+    // Its events stay in the call, since work she hands over is written to disk.
+    const calendar = voice?.ambient?.slots.knowledge().complete.includes("deviceCalendar")
+      ? "The voice assistant already has the calendar that this device shares with the call, and it stays current. Its events are not included here. If your tools do not show the plans in question, say that the voice assistant can answer from that calendar, not that there is no calendar."
+      : undefined;
+    return [local, calendar, scene].filter(Boolean).join("\n\n");
   };
 
   const assertOpenAiCall = (call: FunctionCall) => {

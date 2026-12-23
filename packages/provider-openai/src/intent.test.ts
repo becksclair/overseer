@@ -506,7 +506,7 @@ describe("createDecisionsClassifier hangup routing", () => {
     ).toBe("delegate");
     const memBody = JSON.stringify(memoryOnly.bodies[0]);
     expect(memBody).not.toContain("today's meetings");
-    expect(memBody).not.toContain("calendar changes or dates beyond today");
+    expect(memBody).not.toContain("calendar edits or dates beyond today");
 
     // Reminders-only briefings must NOT strip today's calendar from NEW_WORK.
     const remindersOnly = answering([{ choice: "delegate", confidence: 0.92 }]);
@@ -517,7 +517,7 @@ describe("createDecisionsClassifier hangup routing", () => {
       }),
     ).toBe("delegate");
     expect(JSON.stringify(remindersOnly.bodies[0])).not.toContain(
-      "calendar changes or dates beyond today",
+      "calendar edits or dates beyond today",
     );
 
     // Without ownerBriefingCovers, the same low-confidence response still routes to delegate.

@@ -86,6 +86,21 @@ async function startDay(
   const ledger = new Ledger(":memory:", { ...DEFAULT_VOICE_SETTINGS, persona_id: persona });
   const legs: { id: string; frames: Frame[]; receive: (event: object) => void }[] = [];
   const warmed: string[] = [];
+  const asked: string[] = [];
+  const operators = new (class extends IdleOperatorManager {
+    override availability() {
+      return { status: "available" as const };
+    }
+    override async create(...target: Parameters<IdleOperatorManager["create"]>) {
+      const operator = await super.create(...target);
+      const { dispatch } = operator;
+      operator.dispatch = (action) => {
+        if (action.kind === "prompt") asked.push(JSON.stringify(action));
+        return dispatch(action);
+      };
+      return operator;
+    }
+  })();
   const gateway = new OpenAiLiveGateway({
     apiKey: "fixture",
     // Her turn ends soon after her words, so that the next ones start another.
@@ -132,7 +147,7 @@ async function startDay(
   const runtime = await createOperatorRuntime({
     ledger,
     port: 0,
-    operators: new IdleOperatorManager(),
+    operators,
     openAiRealtime: gateway,
     authenticate: () => ({ kind: "device", deviceId: "phone-a" }),
     instantConnect: new InstantConnectManager({
@@ -368,6 +383,18 @@ async function startDay(
         delivery,
       );
     },
+    /** She hands work over. Returns what the operator is told. */
+    async delegate(instruction: string) {
+      await runtime.handleOpenAiFunctionCall({
+        voiceSessionId: sessionId,
+        providerSessionId: leg().id,
+        providerCallId: crypto.randomUUID(),
+        name: "delegate_to_operator",
+        instruction,
+      });
+      await until(() => asked.length > 0);
+      return asked.splice(0).join("\n");
+    },
     /** Everything the voice model was given so far on this leg. */
     given: () =>
       leg()
@@ -550,6 +577,27 @@ test("a calendar that stops being shared is withdrawn at once and forgotten", as
   await day.call();
   await settled();
   expect(day.given()).not.toContain("Pottery class");
+});
+
+test("work she hands over learns that the call has a calendar, not what is in it", async () => {
+  const day = await startDay();
+  day.world.google = [];
+  await day.call();
+  day.shareCalendar([{ title: "Pottery class", start: at("18:00"), endExclusive: at("19:00") }]);
+  await until(() => day.given().includes("Pottery class"));
+  const told = await day.delegate("Is my class still on?");
+  expect(told).toContain("already has the calendar that this device shares");
+  expect(told).not.toContain("Pottery");
+  // Background would keep what she says next out of her memory.
+  expect(told).not.toContain('"background"');
+});
+
+test("work she hands over hears of no calendar once it is not shared", async () => {
+  const day = await startDay();
+  await day.call();
+  day.stopSharing();
+  await until(() => day.given().includes("No longer available"));
+  expect(await day.delegate("Is my class still on?")).not.toContain("device shares");
 });
 
 describe("the profile card", () => {
