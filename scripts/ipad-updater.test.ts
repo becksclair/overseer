@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { $ } from "bun";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -25,6 +25,8 @@ import {
   resolveGitCommitForTarget,
   runIpadSync,
   shouldNotifyIpadFailure,
+  syncBuildWorkspace,
+  waitForPublishedRelease,
   type DaemonDeviceActivity,
   type InstalledIpadApp,
   type IpadReceipt,
@@ -376,6 +378,8 @@ describe("ipad-updater pure logic", () => {
     expect(plist).toContain("<string>/usr/bin/lockf</string>");
     expect(plist).toContain("<integer>900</integer>");
     expect(plist).toContain("OVERSEER_IPAD_UPDATER_LOCKED");
+    // macOS throttles Background jobs, which made every iPad release build crawl.
+    expect(plist).toContain("<key>ProcessType</key>\n\t<string>Interactive</string>");
   });
 
   test("formats xcodebuild failure errors cleanly, scrubs secrets, and classifies signing-account notifications", () => {
@@ -537,6 +541,22 @@ function makeDeps(overrides: Partial<SyncDeps> = {}) {
   };
 }
 
+async function wait(steps: Array<{ pending: boolean; stable: string | null }>) {
+  let index = 0;
+  const live = await waitForPublishedRelease("v10.5.0", {
+    requestPending: () => steps[index]!.pending,
+    fetchStableTag: async () => {
+      const { stable } = steps[index]!;
+      if (!stable) throw new Error("Vesper unreachable");
+      return stable;
+    },
+    sleep: async () => {
+      index++;
+    },
+  });
+  return { live, index };
+}
+
 describe("runIpadSync orchestration", () => {
   test("upgrades an idle backgrounded iPad to a newer Vesper release and saves verified receipt", async () => {
     const harness = makeDeps();
@@ -642,5 +662,63 @@ describe("runIpadSync orchestration", () => {
     } finally {
       await rm(repo, { recursive: true, force: true });
     }
+  });
+
+  test("reuses the build folder without carrying anything over from the last release", async () => {
+    const root = await mkdtemp(join(tmpdir(), "overseer-ipad-workspace-"));
+    const repo = join(root, "repo");
+    const workspace = join(root, "workspace");
+    const commitAll = async (message: string) => {
+      await $`git -C ${repo} add -A`.quiet();
+      await $`git -C ${repo} commit -m ${message}`.quiet();
+      return (await $`git -C ${repo} rev-parse HEAD`.quiet()).text().trim();
+    };
+    try {
+      await $`git init -b main ${repo}`.quiet();
+      await $`git -C ${repo} config user.email test@example.com`.quiet();
+      await $`git -C ${repo} config user.name Test`.quiet();
+      await writeFile(join(repo, ".gitignore"), "node_modules\ndist\n");
+      await writeFile(join(repo, "same.txt"), "same\n");
+      await writeFile(join(repo, "removed.txt"), "old\n");
+      const first = await commitAll("first");
+      await syncBuildWorkspace(repo, workspace, first);
+      const sameBefore = await stat(join(workspace, "same.txt"));
+
+      for (const path of ["node_modules/pkg", "app/node_modules/pkg", "dist"]) {
+        await mkdir(join(workspace, path), { recursive: true });
+        await writeFile(join(workspace, path, "file"), "built\n");
+      }
+      await writeFile(join(workspace, ".gitignore"), "edited\n");
+      await rm(join(repo, "removed.txt"));
+      await writeFile(join(repo, "added.txt"), "new\n");
+      await syncBuildWorkspace(repo, workspace, await commitAll("second"));
+
+      expect((await readdir(workspace)).toSorted()).toEqual(
+        [".git", ".gitignore", "added.txt", "app", "node_modules", "same.txt"].toSorted(),
+      );
+      expect(await Bun.file(join(workspace, "app/node_modules/pkg/file")).exists()).toBe(true);
+      expect(await readFile(join(workspace, ".gitignore"), "utf8")).toBe("node_modules\ndist\n");
+      expect((await stat(join(workspace, "same.txt"))).mtimeMs).toBe(sameBefore.mtimeMs);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("waits for the release to go live and stops if the publisher gives up", async () => {
+    expect(
+      await wait([
+        { pending: true, stable: "v10.4.0" },
+        { pending: true, stable: null },
+        { pending: true, stable: "v10.5.0" },
+      ]),
+    ).toEqual({ live: true, index: 2 });
+    // The publisher withdraws its request right after going live.
+    expect(await wait([{ pending: false, stable: "v10.5.0" }])).toEqual({ live: true, index: 0 });
+    expect(
+      await wait([
+        { pending: true, stable: "v10.4.0" },
+        { pending: false, stable: "v10.4.0" },
+      ]),
+    ).toEqual({ live: false, index: 1 });
   });
 });

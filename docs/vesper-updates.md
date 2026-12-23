@@ -83,7 +83,7 @@ Before every new tag, including a correction, check local and remote release tag
 bun run release:publish vX.Y.Z
 ```
 
-The command builds macOS and Android locally (and Linux x64 on `OVERSEER_LINUX_BUILD_SSH_HOST` when configured). Before any upload it extracts each desktop archive and starts its bundled `overseerd` twice, each time with a fresh temporary home. Both runs must start and resume a session with T3 offline and exit cleanly. The second selects the Brain and uses loopback Codex and Hindsight fixtures. The helper must return one labeled memory result to the model and cancel the task before any reply needs judging. It also checks the signed APK's package and version. It uploads into a temporary directory, checks all file digests, registers the immutable release and downloads the artifacts and feeds through the tailnet HTTPS endpoint to verify what clients will receive. Once those checks pass, it switches `stable` atomically. A failed transfer leaves the previous stable release available. Resume the same tag and source only after repeating step 3. A registered release with matching source is reused. For changed source, start again at **Choose the version**.
+The command builds macOS and Android locally (and Linux x64 on `OVERSEER_LINUX_BUILD_SSH_HOST` when configured). Before any upload it extracts each desktop archive and starts its bundled `overseerd` twice, each time with a fresh temporary home. Both runs must start and resume a session with T3 offline and exit cleanly. The second selects the Brain and uses loopback Codex and Hindsight fixtures. The helper must return one labeled memory result to the model and cancel the task before any reply needs judging. It also checks the signed APK's package and version. It uploads into a temporary directory, checks all file digests, registers the immutable release and verifies what clients will receive through the tailnet HTTPS endpoint. The release host downloads and hashes the large archives from its own HTTPS address, because sending them back to the Mac takes minutes. The Mac checks the feeds, the signatures and each archive’s availability and size. Once those checks pass, it switches `stable` atomically. A failed transfer leaves the previous stable release available. Resume the same tag and source only after repeating step 3. A registered release with matching source is reused. For changed source, start again at **Choose the version**.
 
 ## First installation and verification
 
@@ -101,6 +101,8 @@ The stable feeds are `stable/mac-arm64.json` on Apple silicon, `stable/linux-x64
 
 Personal Team iPad builds expire after 7 days and cannot use `itms-services://` OTA manifests. Instead, Svartal runs a background LaunchAgent (`com.heliasar.overseer.ipad-updater`) every 15 minutes that keeps the paired iPad (Skadi) updated to Vesper's `stable/release.json` and renews the 7-day signature whenever two days or fewer remain.
 
+The updater keeps its checkout (`workspace`) and Xcode output (`derived`) in `~/Library/Application Support/Overseer iPad Updater/`, so each release rebuilds only what changed. A failed build deletes both and the next run starts clean. Deleting them by hand is also safe while the updater is idle.
+
 Install or refresh the LaunchAgent on Svartal from the main checkout:
 
 ```sh
@@ -109,6 +111,7 @@ bun run ios:updater:install
 
 The installer discovers the paired iPad UDID and local Apple Development team, writes `~/Library/Application Support/Overseer iPad Updater/config.json`, migrates any existing receipt from the legacy `com.heliasar.overseer.skadi-renew` agent, removes the legacy plist, and loads `com.heliasar.overseer.ipad-updater` (logging to `~/Library/Logs/Overseer/ipad-updater.log`).
 
+- `bun run release:publish vX.Y.Z` writes `prepare.json` to the same folder and starts the updater, which builds the iPad app while the release is still being published. It waits for that exact release to become stable before installing. If publishing fails, it installs nothing.
 - When `bun run release:publish vX.Y.Z` activates a new stable release on Svartal and the updater is configured, it kickstarts the macOS GUI LaunchAgent (`launchctl kickstart gui/<uid>/com.heliasar.overseer.ipad-updater`, without `-k` so an in-flight install is never interrupted) so `xcodebuild` / `codesign` runs in the Aqua session with login-keychain access even for SSH-triggered publishes, falling back to `bun run ios:updater -- --target-tag vX.Y.Z` when the LaunchAgent is not loaded or `OVERSEER_UPDATES_ORIGIN` targets a non-default origin. If the iPad is away from home Wi-Fi or actively in use, publishing still succeeds and the LaunchAgent catches the iPad up automatically.
 - Before installing, the updater checks `devicectl` running processes and local `overseerd` (`GET /v1/android/devices/activity`). Background-suspended apps with no active control session or recent HTTP activity update automatically; active calls or foreground sessions defer cleanly without interruption.
 - Useful diagnostics: `bun run ios:updater -- --check` (read-only status) and `bun run ios:updater -- --prepare` (build and verify `candidate.app` without installing).
