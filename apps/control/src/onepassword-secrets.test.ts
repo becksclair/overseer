@@ -17,6 +17,7 @@ import { clearRuntimeSecrets, sanitize } from "./diagnostic-sanitize.ts";
 import {
   createOnePasswordToolBinding,
   extractOnePasswordReferences,
+  maskOnePasswordReferences,
   inspectServiceAccountTokenFile,
   OnePasswordError,
   OnePasswordSecretPlane,
@@ -94,6 +95,17 @@ function createMockSdk(options: {
 
 afterEach(() => {
   clearRuntimeSecrets();
+});
+
+test("masking hides whole references, including names with spaces", () => {
+  for (const [value, masked] of [
+    ["op://Agents/Fixture A/token", "op://"],
+    ["Bearer op://Agents/Fixture A/token", "Bearer op://"],
+    ["https://x.test/?a=op://Agents/A/t", "https://x.test/?a=op://"],
+    ["plain", "plain"],
+    ["op://bad", "op://bad"],
+  ] as const)
+    expect(maskOnePasswordReferences(value)).toBe(masked);
 });
 
 test("parseOnePasswordReference and extractOnePasswordReferences accept 3- and 4-segment refs and fail closed on malformed refs", () => {

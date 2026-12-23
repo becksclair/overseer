@@ -49,6 +49,26 @@ export const pluginInstallSourceSummarySchema = z.discriminatedUnion("kind", [
 ]);
 export type PluginInstallSourceSummary = z.infer<typeof pluginInstallSourceSummarySchema>;
 
+/** The last update Overseer installed by itself. */
+export const pluginAppliedUpdateSchema = z.strictObject({
+  fromVersion: z.string().max(64),
+  version: z.string().max(64),
+  at: z.string(),
+});
+export type PluginAppliedUpdate = z.infer<typeof pluginAppliedUpdateSchema>;
+
+/**
+ * A newer version that is not installed yet. `waiting` installs once calls and plugin work
+ * finish, `failed` is retried.
+ */
+export const pluginPendingUpdateSchema = z.strictObject({
+  version: z.string().max(64),
+  state: z.enum(["waiting", "failed"]),
+  reason: z.string().min(1).max(400),
+  at: z.string(),
+});
+export type PluginPendingUpdate = z.infer<typeof pluginPendingUpdateSchema>;
+
 export const installedPluginSummarySchema = z.strictObject({
   name: pluginNameSchema,
   displayName: z.string().min(1).max(160),
@@ -68,6 +88,8 @@ export const installedPluginSummarySchema = z.strictObject({
   managed: z.boolean(),
   installedAt: z.string().optional(),
   updatedAt: z.string().optional(),
+  lastAutoUpdate: pluginAppliedUpdateSchema.optional(),
+  pendingUpdate: pluginPendingUpdateSchema.optional(),
 });
 export type InstalledPluginSummary = z.infer<typeof installedPluginSummarySchema>;
 
@@ -77,6 +99,8 @@ export const marketplaceCatalogEntrySummarySchema = z.strictObject({
   version: z.string().max(64).optional(),
   category: z.string().max(80).optional(),
   installed: z.boolean(),
+  /** The marketplace lists a newer version than the one installed from it. */
+  updateAvailable: z.boolean().optional(),
 });
 export type MarketplaceCatalogEntrySummary = z.infer<typeof marketplaceCatalogEntrySummarySchema>;
 
@@ -85,7 +109,11 @@ export const marketplaceSummarySchema = z.strictObject({
   name: z.string().min(1).max(120),
   url: z.string().min(1).max(1024),
   builtin: z.boolean(),
+  /** When the catalog was last fetched successfully. */
   refreshedAt: z.string().nullable(),
+  /** When Overseer last tried, whether or not it worked. */
+  checkedAt: z.string().nullable(),
+  checkError: z.string().min(1).max(400).optional(),
   plugins: z.array(marketplaceCatalogEntrySummarySchema).max(256),
 });
 export type MarketplaceSummary = z.infer<typeof marketplaceSummarySchema>;
@@ -108,6 +136,8 @@ export const pluginInstallRequestSchema = z.union([
     marketplaceId: marketplaceIdSchema,
     plugin: pluginNameSchema,
     replace: z.boolean().optional(),
+    /** Replace only with a newer version, and only while the plugin is not in use. */
+    update: z.boolean().optional(),
     enable: z.boolean().optional(),
     permissionTier: pluginPermissionTierSchema.optional(),
   }),

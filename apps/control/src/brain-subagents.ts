@@ -27,7 +27,11 @@ import {
   type PluginSubagentRuntimeOptions,
 } from "./plugin-subagent-runtime.ts";
 import { getPortableMcpOAuthStatus, type PortableMcpOAuthStatus } from "./portable-mcp-oauth.ts";
-import type { PortableMcpCallAuthorization, PortableMcpPool } from "./portable-mcp-pool.ts";
+import {
+  awaitWithAbort,
+  type PortableMcpCallAuthorization,
+  type PortableMcpPool,
+} from "./portable-mcp-pool.ts";
 import {
   defaultPortablePluginRoots,
   discoverPortablePluginPackages,
@@ -767,6 +771,36 @@ export class BrainSubagentCoordinator {
     }
   }
 
+  /**
+   * Wait until none of these plugins is being replaced, because a replacement closes the subagents
+   * that use it. False if the session or request ended meanwhile.
+   */
+  async #whenReplaced(
+    sessionId: string,
+    plugins: readonly string[],
+    signal: AbortSignal | undefined,
+  ): Promise<boolean> {
+    if (!this.#options.pool.replacementOf(plugins)) return true;
+    const epoch = this.#sessionCloseEpoch.get(sessionId);
+    try {
+      for (let swap; (swap = this.#options.pool.replacementOf(plugins));)
+        await awaitWithAbort(swap, signal);
+    } catch {
+      return false;
+    }
+    return !this.#closed && !signal?.aborted && this.#sessionCloseEpoch.get(sessionId) === epoch;
+  }
+
+  /** Whether closing this plugin's subagents now would interrupt a running or starting one. */
+  isPluginBusy(pluginName: string): boolean {
+    return (
+      this.#reservedSpawnsBySession.size > 0 ||
+      [...this.#live.values()].some(
+        (entry) => entry.activeRun !== undefined && entry.plugins.includes(pluginName),
+      )
+    );
+  }
+
   async closeForPlugin(pluginName: string): Promise<void> {
     this.invalidatePluginInventory();
     this.#pluginCloseEpoch.set(pluginName, (this.#pluginCloseEpoch.get(pluginName) ?? 0) + 1);
@@ -987,6 +1021,11 @@ export class BrainSubagentCoordinator {
         if (name === SPAWN_AGENT_TOOL_NAME) {
           const parsed = spawnAgentArgsSchema.safeParse(rawArgs ?? {});
           if (!parsed.success) return { kind: "denied", reason: "Invalid spawn_agent arguments." };
+          if (
+            !(await this.#whenReplaced(sessionId, parsed.data.plugins ?? [], call.signal)) ||
+            !isCurrent()
+          )
+            return { kind: "denied", reason: "Cancelled while a plugin was updating." };
           return this.#handleSpawn(
             sessionId,
             threadGeneration,
@@ -1000,6 +1039,15 @@ export class BrainSubagentCoordinator {
         if (name === SEND_INPUT_TOOL_NAME) {
           const parsed = sendInputArgsSchema.safeParse(rawArgs ?? {});
           if (!parsed.success) return { kind: "denied", reason: "Invalid send_input arguments." };
+          if (
+            !(await this.#whenReplaced(
+              sessionId,
+              this.#options.store.get(parsed.data.target)?.plugins ?? [],
+              call.signal,
+            )) ||
+            !isCurrent()
+          )
+            return { kind: "denied", reason: "Cancelled while a plugin was updating." };
           return this.#handleSendInput(
             sessionId,
             threadGeneration,

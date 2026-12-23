@@ -137,6 +137,8 @@ export async function resolvePortableMcpTarget(
   id: PortableMcpServerId,
   stateDirectory: string,
   roots?: readonly string[],
+  /** Where the package will live, when checking it from a staging directory. */
+  installedRoot?: string,
 ) {
   const selected = await findPortableMcpServer(id.plugin, id.server, roots);
   if (!selected) throw new PortableMcpError("The configured plugin MCP server was not found.");
@@ -148,7 +150,7 @@ export async function resolvePortableMcpTarget(
       return { target, revision: fingerprint([...identity, target]) };
     }
 
-    const dataKey = fingerprint([id.plugin, root]);
+    const dataKey = fingerprint([id.plugin, installedRoot ?? root]);
     const dataPath = join(stateDirectory, "data", dataKey);
     await mkdir(dataPath, { recursive: true, mode: 0o700 });
     const data = await realpath(dataPath);

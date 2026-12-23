@@ -951,6 +951,32 @@ Cursor component declarations override defaults, and skill, command, and rule pa
 Codex declarations supplement defaults and may include multiple hook sources.
 Plugin content stays inert, and marketplace and vendor app configuration are ignored.
 
+### Automatic plugin updates
+
+The daemon refreshes every marketplace hourly, starting a minute after launch, and installs newer
+versions of the plugins you installed from the built-in Heliasar marketplace. It works without a
+desktop window. An unreachable marketplace is retried after 5 minutes, then at growing intervals up
+to an hour. Settings, Plugins shows when each marketplace was last checked, what was updated and why
+anything is waiting. Plugins from other marketplaces show **Update** there and never install by
+themselves.
+
+An update may add or change servers, addresses and commands without asking. It keeps the plugin's
+permission level, whether it is enabled and its approved 1Password secrets. A secret that only the
+new version uses must be allowed in the desktop app before that server can connect.
+
+Updates wait while a call, a task or one of the plugin's own tool calls is running. A failed update
+leaves the old version in place and never affects other plugins. A plugin is skipped if its
+marketplace entry has no version or it was installed from somewhere else.
+
+A remote server can change its tools without a new plugin version. The hourly check refetches the
+tools of every enabled remote server that has been used, whichever marketplace it came from. It
+skips a plugin while it is in use and tries again a minute later. If a server is down or signed out,
+its last known tools stay.
+
+Uninstalling a plugin, or replacing it from a different source, removes its approved secrets.
+Updating a plugin from another marketplace removes them only for servers whose address or command
+changed.
+
 ### Import a local portable plugin
 
 Select the package directory that contains an Agent, Cursor, or Codex manifest.

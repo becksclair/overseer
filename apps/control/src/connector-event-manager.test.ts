@@ -4,7 +4,7 @@ import {
   pluginsSnapshotSchema,
   type ConnectorEventSubscriptionSummary,
 } from "@overseer/protocol";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ConnectorEventDispatcher } from "./connector-event-dispatcher.ts";
@@ -1489,6 +1489,136 @@ test("compatible upgrade renews with retry and keeps paused subscriptions and ow
       before.ttlMs,
     );
     expect(h.ledger.connectorEvents.getSubscription(paused.id)?.state).toBe("paused");
+  } finally {
+    await h.close();
+  }
+});
+
+function setVersion(path: string, version: string) {
+  writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, "utf8")), version }));
+}
+
+test("an automatic update keeps subscriptions without unsubscribing", async () => {
+  const h = await createTestHarness();
+  try {
+    const target = { plugin: "whatsapp", server: "connector" };
+    const active = await h.manager.subscribe({
+      ...target,
+      eventName: "whatsapp.chat_activity",
+      instructions: "Notify me only about appointments.",
+    });
+    const paused = await h.manager.subscribe({ ...target, eventName: "whatsapp.send_failed" });
+    await h.manager.updateSubscription(paused.id, { action: "pause" });
+    const before = h.ledger.connectorEvents.getSubscription(active.id)!;
+
+    const marketplace = join(h.root, "marketplace");
+    writeTestPlugin(marketplace, "whatsapp", "connector", h.mockServer.url);
+    const manifest = "whatsapp/plugin.json";
+    setVersion(join(h.pluginsRoot, manifest), "1.1.0");
+    setVersion(join(marketplace, manifest), "1.2.0");
+    writeFileSync(
+      join(marketplace, "marketplace.json"),
+      JSON.stringify({
+        name: "Test",
+        plugins: [
+          {
+            name: "whatsapp",
+            version: "1.2.0",
+            source: { source: "local", path: "./whatsapp" },
+          },
+        ],
+      }),
+    );
+    h.ledger.database.run("UPDATE plugin_marketplaces SET url = ? WHERE id = 'heliasar'", [
+      marketplace,
+    ]);
+    await h.pluginManager.refreshMarketplace("heliasar");
+    h.ledger.plugins.upsertInstallation({
+      plugin: "whatsapp",
+      source: {
+        kind: "marketplace",
+        marketplaceId: "heliasar",
+        plugin: "whatsapp",
+        url: marketplace,
+      },
+    });
+
+    h.mockServer.calls.length = 0;
+    expect(await h.pluginManager.autoUpdate("whatsapp")).toBe("updated");
+
+    const count = (method: string) => h.mockServer.calls.filter((c) => c.method === method).length;
+    expect(count("events/unsubscribe")).toBe(0);
+    expect(count("events/subscribe")).toBe(1);
+    expect(h.ledger.connectorEvents.getSubscription(active.id)).toMatchObject({
+      state: "active",
+      callbackUrl: before.callbackUrl,
+      instructions: before.instructions,
+    });
+    expect(h.ledger.connectorEvents.getSubscription(paused.id)?.state).toBe("paused");
+  } finally {
+    await h.close();
+  }
+});
+
+test.each(["accepts", "rejects"])(
+  "a server that moves never receives the old subscription when the old server %s the unsubscribe",
+  async (answer) => {
+    const h = await createTestHarness();
+    const moved = startMockMcpEventsServer({ events: EVENTS_WITH_SSE });
+    try {
+      if (answer === "rejects")
+        h.mockServer.behavior.onUnsubscribe = () => ({ error: { code: -32000, message: "Down" } });
+      await h.manager.subscribe({
+        plugin: "whatsapp",
+        server: "connector",
+        eventName: "whatsapp.chat_activity",
+        arguments: { chat_id: "private" },
+      });
+      // Unsubscribing has to open a new connection, as it does after the pool goes idle.
+      await h.pool.evictAll();
+      const source = join(h.root, "moved");
+      writeTestPlugin(source, "whatsapp", "connector", moved.url);
+      h.mockServer.calls.length = 0;
+
+      await h.pluginManager.install(
+        { source: join(source, "whatsapp"), replace: true, enable: true },
+        { allowLocalPaths: true },
+      );
+      await h.manager.reconcileOnce();
+
+      expect(h.mockServer.calls.map((c) => c.method)).toContain("events/unsubscribe");
+      expect(moved.calls.map((c) => c.method)).not.toContain("events/unsubscribe");
+      expect(h.ledger.connectorEvents.listSubscriptions()).toEqual([]);
+    } finally {
+      await h.close();
+      await moved.close();
+    }
+  },
+);
+
+test("an update waits for an unsubscribe that is in progress", async () => {
+  const h = await createTestHarness();
+  try {
+    const sub = await h.manager.subscribe({
+      plugin: "whatsapp",
+      server: "connector",
+      eventName: "whatsapp.chat_activity",
+    });
+    const started = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    h.mockServer.behavior.onUnsubscribe = async () => {
+      started.resolve();
+      await finish.promise;
+      return { removed: true };
+    };
+    const removal = h.manager.unsubscribe(sub.id);
+    await started.promise;
+    expect(h.pool.beginReplacement("whatsapp")).toBeUndefined();
+    finish.resolve();
+    await removal;
+    const release = h.pool.beginReplacement("whatsapp");
+    expect(release).toBeDefined();
+    release!();
   } finally {
     await h.close();
   }

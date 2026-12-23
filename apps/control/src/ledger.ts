@@ -136,7 +136,11 @@ import { migrateCodingWorkerJobs, migrateStockCodingJobs } from "./worker-jobs.t
 import { migratePortableMcpGrants } from "./portable-mcp-grants.ts";
 import { BrainSubagentStore, migrateBrainSubagents } from "./brain-subagent-store.ts";
 import { migrateUsageLedger, UsageStore } from "./usage-store.ts";
-import { migratePluginStateStore, PluginStateStore } from "./plugin-state-store.ts";
+import {
+  migratePluginStateStore,
+  migratePluginUpdates,
+  PluginStateStore,
+} from "./plugin-state-store.ts";
 import { ConnectorEventStore, migrateConnectorEventStore } from "./connector-event-store.ts";
 import {
   isDaemonApprovalId,
@@ -1368,6 +1372,11 @@ export class Ledger {
             );
           PRAGMA user_version = 74;
         `);
+      });
+    if (version < 75)
+      this.transaction(() => {
+        migratePluginUpdates(this.database);
+        this.database.exec("PRAGMA user_version = 75");
       });
   }
 

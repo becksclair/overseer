@@ -73,18 +73,6 @@ const TIER_LABELS: Record<PluginPermissionTier, string> = {
   full_access: "Allow full access",
 };
 
-function formatRefreshed(value: string | null): string {
-  if (!value) return "Not refreshed yet";
-  try {
-    return `Updated ${new Intl.DateTimeFormat([], {
-      dateStyle: "short",
-      timeStyle: "short",
-    }).format(new Date(value))}`;
-  } catch {
-    return "Updated";
-  }
-}
-
 function formatEventTime(value: string | number | null | undefined): string | undefined {
   if (value === null || value === undefined || value === "") return undefined;
   const date = new Date(value);
@@ -97,6 +85,57 @@ function formatEventTime(value: string | number | null | undefined): string | un
   } catch {
     return undefined;
   }
+}
+
+/** What automatic updates did for one plugin, and why a newer version is not installed yet. */
+export function PluginUpdateStatus({ plugin }: { plugin: InstalledPluginSummary }) {
+  const { lastAutoUpdate: last, pendingUpdate: pending } = plugin;
+  const lastAt = formatEventTime(last?.at);
+  return (
+    <>
+      {pending ? (
+        <div className="plugin-update" data-update-state={pending.state}>
+          <strong>
+            {pending.state === "waiting"
+              ? `v${pending.version} will install soon`
+              : `Could not update to v${pending.version}`}
+          </strong>
+          <p>{pending.reason}</p>
+          {pending.state === "failed" ? (
+            <p>
+              {plugin.version ? `v${plugin.version} is still installed. ` : ""}Overseer will try
+              again.
+            </p>
+          ) : null}
+        </div>
+      ) : null}
+      {last ? (
+        <div className="plugin-card__meta">
+          Updated automatically from v{last.fromVersion} to v{last.version}
+          {lastAt ? `, ${lastAt}` : ""}
+        </div>
+      ) : null}
+    </>
+  );
+}
+
+/** When a marketplace was last checked, and what went wrong if the check failed. */
+export function MarketplaceCheckStatus({ marketplace }: { marketplace: MarketplaceSummary }) {
+  const checked = formatEventTime(marketplace.checkedAt);
+  const refreshed = formatEventTime(marketplace.refreshedAt);
+  return (
+    <>
+      <span className="plugin-card__meta">
+        {checked ? `Last checked ${checked}` : "Not checked yet"}
+      </span>
+      {marketplace.checkError ? (
+        <span className="marketplace-card__error" role="alert">
+          The last check failed: {marketplace.checkError}
+          {refreshed ? ` Showing the list from ${refreshed}.` : ""}
+        </span>
+      ) : null}
+    </>
+  );
 }
 
 export function formatConnectorEventArguments(argumentsRecord: Record<string, unknown>): string {
@@ -1036,6 +1075,8 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
                 )}
               </div>
 
+              <PluginUpdateStatus plugin={plugin} />
+
               {plugin.skills.length > 0 ? (
                 <div className="plugin-card__meta">
                   Skills:{" "}
@@ -1184,7 +1225,9 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
           <div className="plugins-section__header">
             <div>
               <h3 id="plugins-marketplaces-heading">Marketplaces</h3>
-              <p className="plugins-section__sub">Browse and install connectors</p>
+              <p className="plugins-section__sub">
+                Checked every hour. Heliasar plugins update themselves.
+              </p>
             </div>
             <Button
               variant="outline"
@@ -1241,7 +1284,7 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
                 <div className="marketplace-card__title">
                   <strong>{mp.name}</strong>
                   <span className="marketplace-card__url">{mp.url}</span>
-                  <span className="plugin-card__meta">{formatRefreshed(mp.refreshedAt)}</span>
+                  <MarketplaceCheckStatus marketplace={mp} />
                 </div>
                 <div className="marketplace-card__actions">
                   <Button
@@ -1311,10 +1354,11 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
                                   marketplaceId: mp.id,
                                   plugin: entry.name,
                                   replace: entry.installed,
+                                  update: entry.updateAvailable,
                                 }),
                               {
                                 successText: entry.installed
-                                  ? `Updated ${entry.name}.`
+                                  ? `${entry.updateAvailable ? "Updated" : "Reinstalled"} ${entry.name}.`
                                   : `Installed ${entry.name}.`,
                               },
                             )
@@ -1322,9 +1366,11 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
                         >
                           {isBusy(installKey)
                             ? "Installing…"
-                            : entry.installed
+                            : entry.updateAvailable
                               ? "Update"
-                              : "Install"}
+                              : entry.installed
+                                ? "Reinstall"
+                                : "Install"}
                         </Button>
                       </div>
                     );

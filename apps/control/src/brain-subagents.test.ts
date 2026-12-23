@@ -421,6 +421,47 @@ test("BrainSubagentCoordinator handles list_plugins, delta cues, warm follow-up 
     )) as { data: { status: string } };
     expect(closed.data.status).toBe("closed");
     expect(fakeBrain.discarded).toContain(`subagent:${agentId}`);
+
+    // A spawn and a follow-up that arrive while the plugin is being replaced wait for the new version.
+    const finishReplacement = pool.beginReplacement("media-mcp")!;
+    let started = 0;
+    const waiting = [
+      bindingA.invoke(
+        "spawn_agent",
+        { task_name: "Pick again", message: "Under 1 hour", plugins: ["media-mcp"] },
+        { toolCallId: "t3b" },
+      ),
+      bindingA.invoke(
+        "send_input",
+        { target: agentId, message: "And a comedy" },
+        { toolCallId: "t3c" },
+      ),
+    ].map((call) => call.finally(() => started++));
+    await Bun.sleep(20);
+    expect(started).toBe(0);
+    expect(coordinator.isPluginBusy("media-mcp")).toBe(false);
+    await coordinator.closeForPlugin("media-mcp");
+    finishReplacement();
+    const [respawned, reopened] = (await Promise.all(waiting)) as {
+      kind: string;
+      data?: { agentId: string; status: string };
+    }[];
+    expect(respawned!.data?.status).toBe("completed");
+    // Replacing a plugin closes its idle subagents, so the old one says to start another.
+    expect(reopened!.kind).toBe("denied");
+
+    // A session that closes meanwhile starts nothing.
+    const finishAnother = pool.beginReplacement("media-mcp")!;
+    const abandoned = bindingA.invoke(
+      "spawn_agent",
+      { task_name: "Too late", message: "Under 3 hours", plugins: ["media-mcp"] },
+      { toolCallId: "t3d" },
+    );
+    const before = ledger.subagents.listForSession(sessionA).length;
+    await coordinator.closeForSession(sessionA);
+    finishAnother();
+    expect(((await abandoned) as { kind: string }).kind).toBe("denied");
+    expect(ledger.subagents.listForSession(sessionA).length).toBe(before);
   } finally {
     await coordinator.close();
     await pool.close();
