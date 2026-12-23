@@ -3492,9 +3492,12 @@ async function openThread(item?: AndroidThread) {
   setResult("");
   renderCatalog();
   try {
-    if (!item || item.sessionId !== thread.identity?.sessionId || !thread.ready)
-      if (!item) await voiceDefaults.settled();
-    await connectThread(item ? "resume" : "start", item ?? newThread());
+    if (item) {
+      await thread.resumeIfNeeded(item, connectThread);
+    } else {
+      await voiceDefaults.settled();
+      await connectThread("start", newThread());
+    }
     delete document.documentElement.dataset.panel;
     chatDrawerController.open();
     void refreshCatalog().catch(showError);
@@ -3834,8 +3837,7 @@ async function withLifecycleControl<T>(
   lifecycleBusy = true;
   renderCatalog();
   try {
-    if (thread.identity?.sessionId !== item.sessionId || !thread.ready)
-      await connectThread("resume", item);
+    await thread.resumeIfNeeded(item, connectThread);
     return await operation();
   } finally {
     if (!keepOpen || !thread.ready) {
