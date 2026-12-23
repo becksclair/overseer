@@ -18,6 +18,7 @@ const vet = {
   title: "Call the vet",
   dueAt: "2030-01-03T18:00:00+01:00",
   timezone: "Europe/Madrid",
+  otherTime: null as string | null,
 };
 
 function open(path = ":memory:") {
@@ -79,6 +80,12 @@ test.each([
   ["a zone that is only an offset", { timezone: "+01:00" }, "named IANA time zone"],
   ["a repeat", { cron: "0 18 * * *" }, "cron"],
   ["no title", { title: " " }, "Nothing was saved"],
+  [
+    "a time that could be another one",
+    { otherTime: "2030-01-04T06:00:00+01:00" },
+    "Thursday, 3 January 2030 at 18:00 or Friday, 4 January 2030 at 06:00",
+  ],
+  ["no word on whether another time fits", { otherTime: undefined }, "otherTime"],
 ])("saves nothing for %s and says why", (_name, change, reason) => {
   const { clock, save } = open();
   const result = save({ ...vet, ...change });
@@ -153,7 +160,7 @@ test.each(["desktop", "android"] as const)(
         outside ? { trustTier: "external_phone", authState: "external_public" } : undefined,
       )!;
     const dueAt = `${new Date(Date.now() + 86_400_000).toISOString().slice(0, 19)}Z`;
-    const args = { title: "Call the vet", dueAt, timezone: "UTC" };
+    const args = { title: "Call the vet", dueAt, timezone: "UTC", otherTime: null };
     const tryIt = async (tools: ReturnType<typeof bind>) => ({
       offered: tools.tools.some(({ name }) => name === saveReminderTool.name),
       result: await tools.invoke(saveReminderTool.name, args, { toolCallId: "save" }),
