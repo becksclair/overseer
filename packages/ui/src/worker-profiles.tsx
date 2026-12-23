@@ -25,6 +25,12 @@ const names: Record<WorkerProfileId, string> = {
 const modelKey = ({ provider, model }: Pick<WorkerProfile, "provider" | "model">) =>
   `${provider} ${model}`;
 
+/** The Claude route takes only an API key, so a Claude subscription never pays for it. */
+function payment({ provider, billing }: WorkerModelChoice) {
+  if (billing === "subscription") return "ChatGPT plan";
+  return provider === "anthropic" ? "Anthropic API key, billed by use" : "billed by use";
+}
+
 /** Moves a profile to another model, keeping the effort and speed only where it has them. */
 function onModel(profile: WorkerProfile, choice: WorkerModelChoice): WorkerProfile {
   const { efforts } = choice;
@@ -120,7 +126,7 @@ export function WorkerProfilesPanel({
         pick a worker. If its model isn’t available, she is told, and no other model is used
         instead.
       </p>
-      {error && <p role="alert">{error}</p>}
+      {error && !saved && <p role="alert">{error}</p>}
       {!saved && !busy && <Button onClick={() => void load()}>Try again</Button>}
       {!saved && busy && <p role="status">Loading…</p>}
       {saved && (
@@ -154,7 +160,7 @@ export function WorkerProfilesPanel({
                     )}
                     {saved.choices.map((entry) => (
                       <option key={modelKey(entry)} value={modelKey(entry)}>
-                        {entry.label} · {entry.billing === "api" ? "billed by use" : "ChatGPT plan"}
+                        {entry.label} · {payment(entry)}
                       </option>
                     ))}
                   </select>
@@ -228,6 +234,7 @@ export function WorkerProfilesPanel({
             </Button>
             {status && <span role="status">{status}</span>}
           </div>
+          {error && <p role="alert">{error}</p>}
         </form>
       )}
     </aside>

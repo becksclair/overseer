@@ -38,6 +38,14 @@ const saved: WorkerProfiles = {
       efforts: ["low", "medium"],
       fast: true,
     },
+    {
+      provider: "anthropic",
+      model: "claude-sonnet-5-6",
+      label: "Sonnet",
+      billing: "api",
+      efforts: ["medium"],
+      fast: false,
+    },
   ],
 };
 
@@ -78,7 +86,10 @@ async function mount(
 }
 
 test("shows every kind of work, what is unavailable and what was spent", async () => {
-  const { panel } = await mount(async () => saved);
+  const { panel } = await mount(
+    async () => saved,
+    () => ({ ...saved, choices: saved.choices.slice(0, 2) }),
+  );
   const html = panel.markup();
   for (const text of ["Everyday work", "Investigations", "Complex optimization", "Business calls"])
     expect(html).toContain(text);
@@ -137,4 +148,23 @@ test("a save that lost to another device shows the version that is saved", async
   await submit();
   expect(panel.markup()).toContain("This is the saved version.");
   expect(panel.markup()).toContain('value="20"');
+});
+
+test("a model the daemon lost is marked once a save is refused, and the edits stay", async () => {
+  let latest = saved;
+  const { panel, find, submit } = await mount(
+    async () => {
+      throw new Error("400");
+    },
+    () => latest,
+  );
+  expect(panel.markup()).toContain("Sonnet · Anthropic API key, billed by use");
+  panel.fire(find("select"), "onChange", { target: { value: "anthropic claude-sonnet-5-6" } });
+  panel.render();
+  latest = { ...saved, choices: saved.choices.slice(0, 2) };
+  await submit();
+  const [everyday] = panel.markup().split("Investigations");
+  expect(everyday).toContain("claude-sonnet-5-6 (not available)");
+  // Beside the button, because a phone shows only the end of the page there.
+  expect(panel.markup()).toMatch(/Save<\/button><\/div><p role="alert">[^<]*Nothing changed\./u);
 });
