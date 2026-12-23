@@ -1415,6 +1415,7 @@ function setVoiceStatus(text: string) {
   if (!running) return;
   activityLabel.textContent = text;
   activityLabel.hidden = false;
+  activityLabel.parentElement!.toggleAttribute("data-live", true);
 }
 
 let serviceHealthCheckPending = false;

@@ -17,7 +17,7 @@ function installPageStandIns() {
   class Peer extends EventTarget {
     localDescription = { type: "offer", sdp: "v=0\r\n" };
     createDataChannel() {
-      return new Channel();
+      return (window.qaVoiceChannel = new Channel());
     }
     addTrack(track) {
       if (track.kind === "audio") window.qaVoiceTrack = track;
@@ -195,6 +195,13 @@ export async function proveAnalysisMode({ app, page, selectQaSession, useTheme }
   const status = page.locator("#work-status");
   const captionTop = () => page.locator("#start-session").evaluate((el) => el.offsetTop);
   const idleTop = await captionTop();
+  assert.equal(await page.locator("#activity-label").isVisible(), true);
+  await page.evaluate(() =>
+    window.qaVoiceChannel.dispatchEvent(
+      new MessageEvent("message", { data: JSON.stringify({ type: "session.started" }) }),
+    ),
+  );
+  assert.equal(await captionTop(), idleTop, "Going live must not move the controls");
   // The orb alone shows listening and speaking.
   assert.equal(await page.locator("#activity-label").textContent(), "listening");
   assert.equal(await page.locator("#activity-label").isVisible(), false);
