@@ -2386,6 +2386,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
           (authenticated.kind === "admin" || authenticated.kind === "device");
         return json({ available });
       }
+      // The desktop asks before it moves a shared camera to keep its owner in view.
+      if (url.pathname === "/v1/camera/control" && request.method === "GET") {
+        const allowed =
+          authenticated.kind === "admin" &&
+          cameraCapable &&
+          ledger.cameraSettings().cameraEnabled &&
+          (await options.plugins?.cameraControlAllowed()) === true;
+        return json({ allowed });
+      }
       const cameraIdentityMatch = url.pathname.match(
         /^\/v1\/sessions\/([^/]+)\/camera\/(identity-hint|owner-profile|owner-model)$/,
       );

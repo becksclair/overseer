@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pluginsSnapshotSchema, type PluginsChangedControlMessage } from "@overseer/protocol";
@@ -8,6 +8,7 @@ import { OnePasswordSecretPlane } from "./onepassword-secrets.ts";
 import { formatEnabledPluginsVoiceBrief, PluginManager } from "./plugin-manager.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import { PortableMcpPool } from "./portable-mcp-pool.ts";
+import { fingerprint } from "./portable-mcp-target.ts";
 import { createControlService } from "./service.ts";
 
 const TINY_PNG = Buffer.from(
@@ -1022,5 +1023,72 @@ test("POST /v1/plugins/secret-access authorizes and revokes declared op:// refs 
     service.close();
     manager.close();
     await workspace.close();
+  }
+});
+
+test("moving the shared camera needs an enabled plugin, its permission level and camera.control", async () => {
+  const { dir, pluginsRoot, stateDirectory, ledger, grants, pool, close } = pluginWorkspace(
+    mkdtempSync(join(tmpdir(), "overseer-camera-control-")),
+  );
+  const manager = new PluginManager({
+    pluginsRoot,
+    stateDirectory,
+    stateStore: ledger.plugins,
+    grants,
+    pool,
+  });
+  try {
+    const url = "https://camera.example.test/mcp";
+    const pkg = createSamplePluginDir(dir, "cam-kontrol", { mcpUrl: url });
+    const mcp = join(pkg, "mcp.json");
+    writeFileSync(mcp, readFileSync(mcp, "utf8").replace('"api"', '"camera"'));
+    await manager.install({ source: pkg, enable: true }, { allowLocalPaths: true });
+
+    const signIn = (scope: string | undefined, requested = "camera.read camera.control") => {
+      const id = ["cam-kontrol", "camera", url];
+      const file = join(stateDirectory, "oauth", `${fingerprint(id)}.json`);
+      mkdirSync(join(stateDirectory, "oauth"), { recursive: true });
+      writeFileSync(
+        file,
+        JSON.stringify({
+          version: 1,
+          plugin: "cam-kontrol",
+          server: "camera",
+          serverUrl: url,
+          scope: requested,
+          tokens: { access_token: "a", refresh_token: "r", token_type: "Bearer", scope },
+        }),
+        { mode: 0o600 },
+      );
+    };
+    const nudge = (destructiveHint: boolean) =>
+      ledger.plugins.saveCachedTools("cam-kontrol", "camera", "1", [
+        {
+          name: "camera_nudge",
+          inputSchema: { type: "object" },
+          annotations: { readOnlyHint: false, destructiveHint },
+        },
+      ]);
+
+    nudge(false);
+    expect(await manager.cameraControlAllowed()).toBe(false);
+    signIn("camera.read");
+    expect(await manager.cameraControlAllowed()).toBe(false);
+    signIn("camera.read camera.control");
+    expect(await manager.cameraControlAllowed()).toBe(true);
+    signIn(undefined);
+    expect(await manager.cameraControlAllowed()).toBe(true);
+
+    ledger.plugins.setPermissionTier("cam-kontrol", "ask");
+    expect(await manager.cameraControlAllowed()).toBe(false);
+    ledger.plugins.setPermissionTier("cam-kontrol", "allow_low_risk");
+    nudge(true);
+    expect(await manager.cameraControlAllowed()).toBe(false);
+    nudge(false);
+    expect(await manager.cameraControlAllowed()).toBe(true);
+    ledger.plugins.setEnabled("cam-kontrol", false);
+    expect(await manager.cameraControlAllowed()).toBe(false);
+  } finally {
+    await close();
   }
 });

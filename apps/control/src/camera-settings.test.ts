@@ -109,6 +109,10 @@ describe("camera settings persistence and HTTP routes", () => {
     const adminHeaders = { Authorization: "Bearer admin", "Content-Type": "application/json" };
     const deviceHeaders = { Authorization: "Bearer device" };
 
+    // No plugin manager here, so nobody has allowed moving the camera.
+    const control = await fetch(`${base}/camera/control`, { headers: adminHeaders });
+    expect(await control.json()).toEqual({ allowed: false });
+
     expect((await fetch(`${base}/settings/camera`)).status).toBe(401);
     expect((await fetch(`${base}/settings/camera`, { headers: deviceHeaders })).status).toBe(200);
 
@@ -199,5 +203,31 @@ describe("camera settings persistence and HTTP routes", () => {
       camera_enabled: false,
       camera_capable: true,
     });
+  });
+
+  test("/v1/camera/control tells only the owner's desktop, and only while the camera is on", async () => {
+    const ledger = new Ledger(makeTempLedgerPath());
+    closers.push(() => ledger.close());
+    const service = createControlService({
+      port: 0,
+      ledger,
+      authenticate: (request) =>
+        request.headers.get("authorization") === "Bearer admin"
+          ? { kind: "admin" }
+          : { kind: "device", deviceId: "phone-1" },
+      cameraCapable: true,
+      plugins: { cameraControlAllowed: async () => true, onChange: () => () => {} } as never,
+    });
+    closers.push(() => service.close());
+    const ask = async (who: string) =>
+      (
+        await fetch(`http://127.0.0.1:${service.port}/v1/camera/control`, {
+          headers: { Authorization: `Bearer ${who}` },
+        })
+      ).json();
+    expect(await ask("admin")).toEqual({ allowed: true });
+    expect(await ask("device")).toEqual({ allowed: false });
+    ledger.setCameraSettings(ledger.cameraSettings().revision, { cameraEnabled: false });
+    expect(await ask("admin")).toEqual({ allowed: false });
   });
 });

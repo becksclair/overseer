@@ -42,12 +42,13 @@ import type { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import {
   disconnectPortableMcpOAuth,
   getPortableMcpOAuthStatus,
+  portableMcpGrants,
   PluginOAuthCallbackRegistry,
   startPortableMcpOAuthConnect,
   type ExternalOAuthCallback,
   type OAuthConnectSession,
 } from "./portable-mcp-oauth.ts";
-import type { PortableMcpPool } from "./portable-mcp-pool.ts";
+import { evaluatePluginToolPermission, type PortableMcpPool } from "./portable-mcp-pool.ts";
 import { PortableMcpError, resolvePortableMcpTarget } from "./portable-mcp-target.ts";
 import {
   discoverPortablePluginPackages,
@@ -481,6 +482,29 @@ export class PluginManager {
       plugins,
       marketplaces,
     };
+  }
+
+  /** Whether the owner already lets Overseer move the Cam Kontrol camera without asking. */
+  async cameraControlAllowed(): Promise<boolean> {
+    const id = { plugin: "cam-kontrol", server: "camera" };
+    const installed = this.options.stateStore.getInstallation(id.plugin);
+    const move = this.options.stateStore
+      .getCachedTools(id.plugin, id.server)
+      ?.tools.find((tool) => tool.name === "camera_nudge");
+    if (
+      !installed?.enabled ||
+      !move ||
+      evaluatePluginToolPermission(installed.permissionTier, move.annotations) !== "allow"
+    )
+      return false;
+    const { plugins } = await discoverPortablePluginPackages(this.#rootsForDiscovery());
+    const server = plugins
+      .find((pkg) => pkg.name === id.plugin)
+      ?.components.mcpServers.find(({ name }) => name === id.server)?.declaration;
+    return (
+      server?.type === "streamable-http" &&
+      (await portableMcpGrants(this.options.stateDirectory, id, server.url, "camera.control"))
+    );
   }
 
   async enabledVoiceBrief(

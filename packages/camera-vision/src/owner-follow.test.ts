@@ -1,0 +1,240 @@
+import { describe, expect, test } from "bun:test";
+import { createOwnerFollow, type HeadAngles } from "./owner-follow.ts";
+
+/** A camera with the response measured on a real PIXY, and a person at a bearing in degrees. */
+function simulate(options: {
+  person: (seconds: number) => HeadAngles;
+  seconds: number;
+  zoom?: number;
+  faceEveryMs?: number;
+  latencyMs?: number;
+  tau?: number;
+  delay?: number;
+  noise?: number;
+  visible?: (seconds: number) => boolean;
+  push?: (seconds: number) => number;
+  /** Every look arrives again a moment later, like a track that is verified after it was drawn. */
+  repeatMs?: number;
+  neverBack?: boolean;
+}) {
+  const { person, seconds, zoom = 1, faceEveryMs = 67, latencyMs = 90, noise = 0.002 } = options;
+  const tau = options.tau ?? 224;
+  const delay = options.delay ?? 95;
+  const start = { pan: 12, tilt: -4 };
+  const follow = createOwnerFollow(start);
+  const head = { ...start };
+  const history: { at: number; pan: number; tilt: number }[] = [];
+  const sent: (HeadAngles & { at: number })[] = [{ at: -1e9, ...start }];
+  const pending: { due: number; run: () => void }[] = [];
+  const trace: { at: number; x: number; y: number; head: HeadAngles; command: HeadAngles }[] = [];
+  const began = 10_000;
+  let seen = false;
+  let left = false;
+  let seed = 7;
+  const random = () => ((seed = (seed * 16807) % 2147483647) / 2147483647 - 0.5) * 2;
+  let unexpectedAt: number | undefined;
+  let lostAt: number | undefined;
+
+  for (let at = began; at < began + seconds * 1000; at += 1) {
+    const time = (at - began) / 1000;
+    const target = sent.findLast((command) => command.at <= at - delay)!;
+    const push = options.push?.(time) ?? 0;
+    for (const axis of ["pan", "tilt"] as const) {
+      const change = ((target[axis] - head[axis]) * 1) / tau;
+      head[axis] += Math.min(0.06, Math.max(-0.06, change));
+    }
+    const real = { pan: head.pan + push, tilt: head.tilt };
+    history.push({ at, ...real });
+    const where = person(time);
+    const x = 0.5 - ((where.pan - real.pan) * zoom) / (1280 / 25);
+    const y = 0.42 - ((where.tilt - real.tilt) * zoom) / (720 / 17.9);
+
+    if (Math.floor(at / faceEveryMs) !== Math.floor((at - 1) / faceEveryMs)) {
+      const inPicture = x > 0.05 && x < 0.95 && y > 0.1 && y < 0.9;
+      const visible: boolean =
+        inPicture && (options.visible?.(time) ?? true) && !(options.neverBack && left);
+      left ||= seen && !visible;
+      const [cx, cy] = [x + random() * noise, y + random() * noise];
+      const box = {
+        xMin: Math.max(0, cx - 0.07),
+        xMax: Math.min(1, cx + 0.07),
+        yMin: Math.max(0, cy - 0.15),
+        yMax: Math.min(1, cy + 0.15),
+      };
+      pending.push({
+        due: at + latencyMs,
+        run: () => {
+          if (visible) {
+            follow.see(box, at, at + latencyMs, zoom);
+            if (options.repeatMs) follow.see(box, at + options.repeatMs, at + latencyMs, zoom);
+          } else if (seen) {
+            follow.lost(at + latencyMs);
+            lostAt ??= trace.length;
+          }
+          seen = visible;
+        },
+      });
+    }
+    if (at % 35 === 0) {
+      follow.measured("pan", at - 20, history.at(-20)?.pan ?? real.pan);
+      follow.measured("tilt", at - 20, history.at(-20)?.tilt ?? real.tilt);
+    }
+    while (pending[0] && pending[0].due <= at) pending.shift()!.run();
+    if (at % 30 === 0) {
+      const command = follow.step(at);
+      sent.push({ at, ...command });
+      trace.push({ at: time, x, y, head: { ...real }, command });
+      if (follow.unexpected(at)) unexpectedAt ??= time;
+    }
+  }
+  return { trace, unexpectedAt, lostAt };
+}
+
+const between = (from: number, to: number, start: number, seconds: number) => (time: number) => {
+  const part = Math.min(1, Math.max(0, (time - start) / seconds));
+  return from + (to - from) * (3 * part ** 2 - 2 * part ** 3);
+};
+const worst = (values: number[]) => Math.max(...values.map(Math.abs));
+const turns = (values: number[]) => {
+  const steps = values.slice(1).map((value, i) => value - values[i]!);
+  const moves = steps.filter((step) => Math.abs(step) > 0.02).map(Math.sign);
+  return moves.slice(1).filter((sign, i) => sign !== moves[i]).length;
+};
+
+describe("following a person", () => {
+  test("a still person near the middle never moves the head", () => {
+    const { trace } = simulate({ person: () => ({ pan: 13, tilt: -4.5 }), seconds: 4 });
+    expect(worst(trace.map(({ command }) => command.pan - 12))).toBe(0);
+    expect(worst(trace.map(({ command }) => command.tilt + 4))).toBe(0);
+  });
+
+  for (const [name, speed] of [
+    ["about 15 looks a second", 67],
+    ["about 30 looks a second", 33],
+  ] as const)
+    for (const zoom of [1, 1.5, 2])
+      test(`reaches someone off center once, without hunting, at ${zoom}x and ${name}`, () => {
+        const { trace } = simulate({
+          person: () => ({ pan: 12 + 12 / zoom, tilt: -4 - 8 / zoom }),
+          seconds: 4,
+          faceEveryMs: speed,
+          zoom,
+        });
+        const late = trace.filter(({ at }) => at > 1.6);
+        expect(worst(late.map(({ x }) => (x - 0.5) * 51.2))).toBeLessThan(2.2 * zoom);
+        expect(worst(trace.map(({ command }) => command.pan - 12))).toBeLessThan(12 / zoom + 2);
+        expect(turns(trace.map(({ command }) => command.pan))).toBeLessThanOrEqual(2);
+        expect(turns(trace.map(({ command }) => command.tilt))).toBeLessThanOrEqual(2);
+      });
+
+  test("keeps a person in the picture while they stand up and walk", () => {
+    const up = between(0, 26, 0.5, 1);
+    const across = between(0, 30, 2.5, 2);
+    const { trace } = simulate({
+      person: (time) => ({ pan: 12 + across(time), tilt: -4 + up(time) }),
+      seconds: 7,
+    });
+    expect(worst(trace.map(({ x }) => x - 0.5))).toBeLessThan(0.32);
+    expect(worst(trace.map(({ y }) => y - 0.42))).toBeLessThan(0.36);
+    const end = trace.at(-1)!;
+    expect(Math.abs(end.x - 0.5)).toBeLessThan(0.05);
+    expect(Math.abs(end.y - 0.42)).toBeLessThan(0.06);
+  });
+
+  test("a slower or faster camera than measured stays stable", () => {
+    for (const [tau, delay] of [
+      [120, 50],
+      [320, 160],
+    ] as const) {
+      const { trace } = simulate({ person: () => ({ pan: 27, tilt: 6 }), seconds: 5, tau, delay });
+      const late = trace.filter(({ at }) => at > 3);
+      expect(worst(late.map(({ head }) => head.pan - 27))).toBeLessThan(2.5);
+      expect(turns(trace.map(({ command }) => command.pan))).toBeLessThanOrEqual(4);
+    }
+  });
+
+  test("losing the person in the middle of the picture stops the head", () => {
+    const { trace } = simulate({
+      person: (time) => ({ pan: 12 + 14 * Math.min(time, 1.2), tilt: -4 }),
+      seconds: 4,
+      visible: (time) => time < 0.8,
+    });
+    const after = trace.filter(({ at }) => at > 1.2).map(({ command }) => command.pan);
+    expect(worst(after.map((pan) => pan - after[0]!))).toBe(0);
+  });
+
+  test("someone who jumps up out of the picture is caught, within a bound", () => {
+    const { trace } = simulate({
+      person: (time) => ({ pan: 12, tilt: -4 + between(0, 26, 0.5, 0.45)(time) }),
+      seconds: 5,
+    });
+    expect(worst(trace.map(({ command }) => command.tilt + 4))).toBeLessThan(50);
+    expect(Math.abs(trace.at(-1)!.y - 0.42)).toBeLessThan(0.06);
+  });
+
+  test("moves at most 20 degrees after it loses someone who leaves fast", () => {
+    for (const { pan = 0, tilt = 0, seconds, ...camera } of [
+      { tilt: 35, seconds: 0.4 },
+      { tilt: 50, seconds: 0.5 },
+      { tilt: 26, seconds: 0.3 },
+      { pan: 50, tilt: 25, seconds: 1 },
+      { pan: 50, seconds: 1, tau: 320, delay: 160 },
+      { pan: 50, tilt: 25, seconds: 1, tau: 320, delay: 160 },
+      { pan: 60, tilt: 40, seconds: 0.8, tau: 120, delay: 50 },
+    ]) {
+      const { trace, lostAt } = simulate({
+        person: (time) => ({
+          pan: 12 + between(0, pan, 0.5, seconds)(time),
+          tilt: -4 + between(0, tilt, 0.5, seconds)(time),
+        }),
+        seconds: 4,
+        faceEveryMs: 33,
+        // They stay unseen, so all later movement is the coast.
+        neverBack: true,
+        ...camera,
+      });
+      const from = trace[lostAt!]!.head;
+      const moved = trace
+        .slice(lostAt)
+        .map(({ head }) => Math.hypot(head.pan - from.pan, head.tilt - from.tilt));
+      expect(worst(moved), JSON.stringify({ pan, tilt, ...camera })).toBeLessThan(20);
+    }
+  });
+
+  test("the same picture reported twice does not look like movement", () => {
+    for (const repeatMs of [0.5, 1, -0.5]) {
+      const { trace } = simulate({
+        person: () => ({ pan: 13, tilt: -4.5 }),
+        seconds: 6,
+        faceEveryMs: 33,
+        noise: 0.004,
+        repeatMs,
+      });
+      expect(worst(trace.map(({ command }) => command.pan - 12))).toBe(0);
+    }
+  });
+
+  test("starts at rest where the head is, even beyond its own limits", () => {
+    const follow = createOwnerFollow({ pan: 148, tilt: -58 });
+    expect(follow.step(1_000)).toEqual({ pan: 148, tilt: -58 });
+    // The face is further out. The head may only come back.
+    follow.see({ xMin: 0.1, xMax: 0.2, yMin: 0.7, yMax: 0.85 }, 1_000, 1_030, 1);
+    expect(follow.step(1_060)).toEqual({ pan: 148, tilt: -58 });
+    follow.see({ xMin: 0.8, xMax: 0.9, yMin: 0.1, yMax: 0.25 }, 1_060, 1_090, 1);
+    for (let at = 1_090; at < 1_300; at += 30) follow.step(at);
+    expect(follow.step(1_300).pan).toBeLessThan(148);
+    expect(follow.step(1_300).tilt).toBeGreaterThan(-58);
+  });
+
+  test("notices when someone else turns the head", () => {
+    const still = { person: () => ({ pan: 12, tilt: -4 }), seconds: 5 };
+    expect(simulate(still).unexpectedAt).toBeUndefined();
+    const { unexpectedAt } = simulate({
+      ...still,
+      visible: (time) => time < 1,
+      push: (time) => (time > 2 ? 12 : 0),
+    });
+    expect(unexpectedAt).toBeGreaterThan(1.9);
+    expect(unexpectedAt).toBeLessThan(2.3);
+  });
+});

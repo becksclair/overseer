@@ -222,7 +222,7 @@ async function adminExercise(fps: number) {
       let sequence = 0;
       sharedTimer = setInterval(() => {
         ctx.drawImage(video, 0, 0);
-        runtime.decoded(canvas, ++sequence, performance.timeOrigin + performance.now());
+        runtime.decoded(canvas, ++sequence, Date.now());
       }, 1000 / fps);
     },
     async stop() {

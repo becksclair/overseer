@@ -50,6 +50,15 @@
               aria-hidden="true"
               tabindex="-1"
             ></video>
+            <button
+              class="camera-panel__stop camera-panel__follow"
+              id="camera-follow"
+              type="button"
+              aria-pressed="false"
+              hidden
+            >
+              Follow
+            </button>
           </div>
           <div class="camera-panel__bar">
             <span class="camera-panel__dot" aria-hidden="true"></span>
@@ -607,6 +616,20 @@
               </label>
               <div class="settings-note" id="settings-camera-note" aria-live="polite">
                 Applies immediately to voice calls.
+              </div>
+              <label>
+                <span>Keep me in view with a shared PIXY</span>
+                <input
+                  id="settings-camera-follow"
+                  type="checkbox"
+                  role="switch"
+                  checked
+                  aria-describedby="settings-camera-follow-note"
+                />
+              </label>
+              <div class="settings-note" id="settings-camera-follow-note">
+                Moves the camera only while it recognizes your enrolled face. Needs camera control
+                in the Cam Kontrol plugin.
               </div>
             </fieldset>
             <section

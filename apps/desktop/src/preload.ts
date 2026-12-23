@@ -105,6 +105,7 @@ if (regionOverlay) {
         cameraId: string;
         sessionId: string;
         connectionEpoch: number;
+        callId: string;
       }) => ipcRenderer.invoke("camera-begin", input),
       sharedView: (id: string) => ipcRenderer.invoke("camera-shared-view", id),
       frame: (frame: unknown) => ipcRenderer.invoke("camera-frame", frame),
@@ -116,7 +117,25 @@ if (regionOverlay) {
       clearOwnerProfile: () => ipcRenderer.invoke("camera-owner-profile-clear"),
       shareOwnerProfile: (enrolledAt: string, enabled: boolean) =>
         ipcRenderer.invoke("camera-owner-profile-share", enrolledAt, enabled),
-      end: (cameraId: string) => ipcRenderer.invoke("camera-end", cameraId),
+      followSighting: (input: unknown) => ipcRenderer.invoke("camera-follow-sighting", input),
+      followSet: (cameraId: string, on: boolean) =>
+        ipcRenderer.invoke("camera-follow-set", cameraId, on),
+      followEnabled: (on: boolean) => ipcRenderer.invoke("camera-follow-enabled", on),
+      onFollow: (
+        listener: (follow: {
+          cameraId: string;
+          state: import("./camera-follow.ts").CameraFollowState;
+          takenOver: boolean;
+        }) => void,
+      ) => {
+        const handler = (
+          _event: Electron.IpcRendererEvent,
+          follow: Parameters<typeof listener>[0],
+        ) => listener(follow);
+        ipcRenderer.on("camera-follow", handler);
+        return () => ipcRenderer.removeListener("camera-follow", handler);
+      },
+      end: (cameraId: string, reason: string) => ipcRenderer.invoke("camera-end", cameraId, reason),
       onStopped: (listener: (stopped: { cameraId: string; reason: string }) => void) => {
         const handler = (
           _event: Electron.IpcRendererEvent,

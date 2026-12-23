@@ -73,7 +73,7 @@ export interface CameraPorts {
     shared: boolean,
   ): Promise<{ ok: true } | { ok: false; reason: string }>;
   sendFrame(cameraId: string, frame: CameraFrame): Promise<CameraFrameOutcome>;
-  end(cameraId: string): Promise<void>;
+  end(cameraId: string, reason: CameraStopReason): Promise<void>;
   newId(): string;
   setTimer(callback: () => void, ms: number): unknown;
   clearTimer(timer: unknown): void;
@@ -226,7 +226,7 @@ export function createCameraController(ports: CameraPorts, onView: (view: Camera
     notice = message ?? CAMERA_NOTICES[reason];
     announcement = notice ?? "Camera off";
     render();
-    if (run.cameraId) await ports.end(run.cameraId).catch(() => {});
+    if (run.cameraId) await ports.end(run.cameraId, reason).catch(() => {});
   }
 
   async function start() {

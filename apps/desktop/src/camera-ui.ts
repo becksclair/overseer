@@ -6,9 +6,12 @@
  * process as typed arrays and no image is turned into a data URL, logged or stored.
  */
 import { bindOwnerOverlay } from "./owner-overlay.ts";
+import type { OwnerTrackObservation } from "@overseer/camera-vision";
 import { createBrowserCameraIdentityRuntime } from "./camera-identity-runtime.ts";
+import type { CameraFollowState } from "./camera-follow.ts";
 import { camKontrolSource } from "./cam-kontrol-source.ts";
 import { captureCamera } from "./camera-capture.ts";
+import { toWallTime } from "./wall-clock.ts";
 import {
   cameraFrameFromCandidate,
   createCameraController,
@@ -20,12 +23,16 @@ import {
 
 /** How long a notice stays on screen. */
 const NOTICE_MS = 8_000;
+/** A face that moves this much of the picture between two looks gets more looks for a while. */
+const QUICK_MOVE = 0.012;
+const QUICK_MS = 1_000;
 
 export interface CameraElements {
   button: HTMLButtonElement;
   panel: HTMLElement;
   preview: HTMLVideoElement;
   title: HTMLElement;
+  follow: HTMLButtonElement;
   stop: HTMLButtonElement;
   notice: HTMLElement;
   live: HTMLElement;
@@ -80,8 +87,44 @@ export interface BoundCameraController extends CameraController {
 }
 
 export function bindCamera(elements: CameraElements): BoundCameraController {
-  const { button, panel, preview, title, stop, notice, live } = elements;
-  const identity = createBrowserCameraIdentityRuntime(bindOwnerOverlay(preview));
+  const { button, panel, preview, title, follow, stop, notice, live } = elements;
+  const mark = bindOwnerOverlay(preview);
+  let follows: { cameraId: string; state: CameraFollowState; takenOver: boolean } | undefined;
+  const following = () =>
+    follows && follows.cameraId === activeRun?.cameraId ? follows.state : "unavailable";
+  let lastPlace: { x: number; y: number } | undefined;
+  /** Names one voice call across camera restarts and reconnects. */
+  let callId = "";
+  let callRunning = false;
+
+  function reportOwner({ box, capturedAtMs, verifiedAtMs }: OwnerTrackObservation) {
+    if (!activeRun?.shared) return;
+    const place = box && { x: (box.xMin + box.xMax) / 2, y: (box.yMin + box.yMax) / 2 };
+    if (
+      following() === "following" &&
+      place &&
+      lastPlace &&
+      Math.hypot(place.x - lastPlace.x, place.y - lastPlace.y) > QUICK_MOVE
+    )
+      identity.lookQuickly(QUICK_MS);
+    lastPlace = place;
+    void window.overseer.camera.followSighting({
+      cameraId: activeRun.cameraId,
+      sighting:
+        box && verifiedAtMs !== undefined
+          ? {
+              box,
+              capturedAtMs: toWallTime(capturedAtMs),
+              verifiedAtMs: toWallTime(verifiedAtMs),
+            }
+          : null,
+    });
+  }
+
+  const identity = createBrowserCameraIdentityRuntime((observation) => {
+    mark(observation);
+    reportOwner(observation);
+  });
   let stream: MediaStream | undefined;
   let activeRun: { cameraId: string; shared: boolean } | undefined;
   let noticeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -110,6 +153,8 @@ export function bindCamera(elements: CameraElements): BoundCameraController {
             if (callbacks.cameraId && !access.synthetic) {
               activeRun = { cameraId: callbacks.cameraId, shared: true };
               identity.start({ ...activeRun, video: preview });
+              // The main process may have answered about following before this run existed.
+              render(controller.view());
             }
             sharedSource.start(callbacks);
           },
@@ -156,10 +201,11 @@ export function bindCamera(elements: CameraElements): BoundCameraController {
       window.overseer.camera.begin({
         cameraId,
         ...sessionIdentity,
+        callId,
         shared,
       }),
     sendFrame: (cameraId, frame) => window.overseer.camera.frame({ cameraId, ...frame }),
-    end: (cameraId) => window.overseer.camera.end(cameraId),
+    end: (cameraId, reason) => window.overseer.camera.end(cameraId, reason),
     newId: () => crypto.randomUUID(),
     setTimer: (callback, ms) => setTimeout(callback, ms),
     clearTimer: (timer) => clearTimeout(timer as ReturnType<typeof setTimeout>),
@@ -202,7 +248,22 @@ export function bindCamera(elements: CameraElements): BoundCameraController {
       preview.srcObject = stream;
       void preview.play().catch(() => {});
     }
-    showNotice(view.notice);
+    const state = following();
+    const followed = state === "following" || state === "ready";
+    follow.hidden = state === "unavailable";
+    follow.setAttribute("aria-pressed", String(followed));
+    follow.title =
+      state === "following"
+        ? "Stop following me"
+        : followed
+          ? "Follows you once it recognizes you"
+          : "Keep me in view";
+    showNotice(
+      view.notice ??
+        (state === "paused" && follows?.takenOver
+          ? "Stopped following you. The camera was moved or stopped by hand. Press Follow to start again."
+          : undefined),
+    );
     if (view.announcement !== lastAnnouncement) {
       lastAnnouncement = view.announcement;
       live.textContent = view.announcement;
@@ -212,6 +273,14 @@ export function bindCamera(elements: CameraElements): BoundCameraController {
   const controller = createCameraController(ports, render);
   button.addEventListener("click", () => void controller.toggle());
   stop.addEventListener("click", () => void controller.toggle());
+  follow.addEventListener("click", () => {
+    if (!activeRun) return;
+    void window.overseer.camera.followSet(activeRun.cameraId, following() === "paused");
+  });
+  window.overseer.camera.onFollow((next) => {
+    follows = next;
+    render(controller.view());
+  });
   window.overseer.camera.onStopped(({ cameraId, reason }) => {
     void controller.stopped(cameraId, stopReason(reason));
   });
@@ -220,6 +289,11 @@ export function bindCamera(elements: CameraElements): BoundCameraController {
   render(controller.view());
   return {
     ...controller,
+    update(call) {
+      if (call.running && !callRunning) callId = crypto.randomUUID();
+      callRunning = call.running;
+      controller.update(call);
+    },
     refreshOwnerProfile() {
       if (!activeRun) return;
       identity.start({
