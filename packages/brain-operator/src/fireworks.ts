@@ -15,6 +15,7 @@ import {
   FIREWORKS_1017_MODEL,
   FIREWORKS_BRAIN_MODEL,
   fireworksServedModel,
+  type BrainSpeed,
   type OperatorCatalog,
   type OperatorModelSelection,
 } from "@overseer/operator-contract";
@@ -29,8 +30,6 @@ const FIREWORKS_KEY = /^fw_[A-Za-z0-9._~+/-]+=*$/u;
 const evaluation: ReturnType<typeof guestExperiment> = feature("DESKTOP_COMPARISON")
   ? require("./testing/desktop-experiment.ts").guestExperiment()
   : undefined;
-/** Half the Ultrafast price for about a third of the writing speed. Unset keeps Ultrafast. */
-export type FireworksServiceTier = "priority";
 export const FOREGROUND_PROVIDER = evaluation?.provider ?? FIREWORKS_PROVIDER;
 export const FOREGROUND_MODEL = evaluation?.model ?? FIREWORKS_BRAIN_MODEL;
 
@@ -101,10 +100,10 @@ function foregroundModel(
   baseUrl = ENDPOINT,
 ): Model<"openai-completions"> {
   if (!isForegroundModel(id)) throw new Error("Unrecognized foreground model");
-  const checkpoint = id === FIREWORKS_1017_MODEL ? "1017" : "1214";
+  const older = id === FIREWORKS_1017_MODEL ? " 1017" : "";
   return {
     id,
-    name: terra ? "GPT-6.1 Terra" : `DeepSeek V4.1 Flash ${checkpoint} Ultrafast`,
+    name: terra ? "GPT-6.1 Terra" : `DeepSeek V4.1 Flash${older}`,
     api: "openai-completions",
     provider: FOREGROUND_PROVIDER,
     baseUrl,
@@ -237,11 +236,15 @@ export function fireworksRoute(
   excluded: string[],
   baseUrl = ENDPOINT,
   id: string = FOREGROUND_MODEL,
-  serviceTier?: FireworksServiceTier,
+  /** Read for each request. Unset or `ultrafast` keeps the router. The rest cost less and are slower. */
+  speed?: () => BrainSpeed | undefined,
 ) {
   const model = foregroundModel(id, baseUrl);
-  // The comparison arm measures the live router, so it never takes the cheaper tier.
-  const tier = evaluation ? undefined : serviceTier;
+  const serviceTier = () => {
+    // The comparison arm measures the live router, so it never takes a cheaper tier.
+    const chosen = evaluation ? undefined : speed?.();
+    return chosen === "ultrafast" ? undefined : chosen;
+  };
   const allowedEfforts = new Set(providerModelEfforts(model));
   const models = createModels(
     keyFile
@@ -335,9 +338,10 @@ export function fireworksRoute(
               body.service_tier = "priority";
               body.store = false;
             } else body.context_length_exceeded_behavior = "error";
+            const tier = serviceTier();
             if (tier) {
               body.model = fireworksServedModel(id);
-              body.service_tier = tier;
+              if (tier !== "standard") body.service_tier = tier;
             }
           },
         },
@@ -357,7 +361,7 @@ export function fireworksRoute(
   return {
     models,
     model,
-    ...(tier && { serviceTier: tier }),
+    serviceTier,
     fetch: fetchFor(),
     fetchFor,
     streamOptions: { maxTokens: MAX_OUTPUT, maxRetries: 0 },

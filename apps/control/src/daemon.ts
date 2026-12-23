@@ -752,6 +752,7 @@ async function startDaemon(
         sessionId: string,
       ) => { operatorPromptOverride?: string; extraGuidance?: string } | undefined)
     | undefined;
+  const savedOperatorOptions = () => ledger.defaultSettings().settings.operator.options;
   const brain = brainFromEnvironment(
     process.env,
     ledger.brainTranscripts.transcripts,
@@ -771,6 +772,7 @@ async function startDaemon(
     },
     (sessionId) => resolveExternalPhoneContext?.(sessionId),
     (threadId) => brainPointerIndex(ledger, threadId, (id) => allowPointerIndex?.(id) === true),
+    savedOperatorOptions,
   );
   // Any subagent left running from a prior crashed/restarted daemon is marked interrupted;
   // idle/completed subagents survive restart and rehydrate lazily on send_input.
@@ -939,6 +941,7 @@ async function startDaemon(
       const current = ledger.operatorBinding(id);
       return current?.threadGeneration === generation ? current.providerId : undefined;
     },
+    savedOperatorOptions,
   );
   void operators.probe().catch(() => undefined);
   // The gateway and the runtime need each other; the runtime is bound once it exists.

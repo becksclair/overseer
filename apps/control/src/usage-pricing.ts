@@ -128,11 +128,15 @@ export const TOKEN_PRICES: readonly TokenPriceEntry[] = [
   fireworksPrice(FIREWORKS_1017_MODEL, 1.2, 0.024, 4.8),
   fireworksPrice(FIREWORKS_SERVED_MODEL, 0.15, 0.003, 0.6),
   fireworksPrice(FIREWORKS_1017_SERVED_MODEL, 0.3, 0.006, 1.2),
-  // Priority requests name the served model. Usage may still carry the router they stand in for.
-  fireworksPrice(FIREWORKS_BRAIN_MODEL, 0.1875, 0.00375, 0.75, "priority"),
-  fireworksPrice(FIREWORKS_SERVED_MODEL, 0.1875, 0.00375, 0.75, "priority"),
-  fireworksPrice(FIREWORKS_1017_MODEL, 0.375, 0.0075, 1.5, "priority"),
-  fireworksPrice(FIREWORKS_1017_SERVED_MODEL, 0.375, 0.0075, 1.5, "priority"),
+  // Other tiers name the served model. Usage may still carry the router they stand in for.
+  ...[FIREWORKS_BRAIN_MODEL, FIREWORKS_SERVED_MODEL].flatMap((model) => [
+    fireworksPrice(model, 0.1875, 0.00375, 0.75, "priority"),
+    fireworksPrice(model, 0.15, 0.003, 0.6, "standard"),
+  ]),
+  ...[FIREWORKS_1017_MODEL, FIREWORKS_1017_SERVED_MODEL].flatMap((model) => [
+    fireworksPrice(model, 0.375, 0.0075, 1.5, "priority"),
+    fireworksPrice(model, 0.3, 0.006, 1.2, "standard"),
+  ]),
   tokenEntry({
     provider: "anthropic",
     modelMatch: "claude-haiku",

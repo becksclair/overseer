@@ -659,6 +659,35 @@ try {
           node.scrollTop = 0;
         });
       }
+      const brainModel = panel.getByRole("combobox", { name: "Brain model" });
+      const saveBrain = async (name) => {
+        await brainModel.click();
+        await page.getByRole("option", { name, exact: true }).click();
+        await panel.locator("#save-defaults").click();
+        await page.waitForFunction(() =>
+          document.querySelector("#settings-status").textContent.startsWith("Saved"),
+        );
+        const response = await fetch(`http://127.0.0.1:${port}/v1/settings/defaults`, {
+          headers: { authorization: `Bearer ${token}` },
+        });
+        const { settings } = await response.json();
+        return Object.fromEntries(settings.operator.options.map(({ id, value }) => [id, value]));
+      };
+      await brainModel.click();
+      await page.getByRole("option", { name: "DeepSeek V4.1 Flash", exact: true }).waitFor();
+      await delay(200);
+      await page.screenshot({ path: `test-results/brain-menu-${colorScheme}.png` });
+      await page.keyboard.press("Escape");
+      const deepseekSpeed =
+        "brainSpeed:accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast";
+      const half = await saveBrain("DeepSeek V4.1 Flash Priority");
+      assert.equal(half[deepseekSpeed], "priority");
+      await page.screenshot({ path: `test-results/brain-${colorScheme}.png` });
+      const terra = await saveBrain("GPT-6.1 Terra");
+      assert.equal(terra.brainModel, "gpt-6.1-terra");
+      assert.equal(terra[deepseekSpeed], "priority");
+      const full = await saveBrain("DeepSeek V4.1 Flash Ultrafast");
+      assert.equal(full[deepseekSpeed], "ultrafast");
       await panel.locator("[data-open-standing]").click();
       const rules = page.locator(".standing-panel");
       await press(rules, "Add instruction");

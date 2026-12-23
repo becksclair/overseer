@@ -1,8 +1,14 @@
-import type {
-  OperatorModelChoice,
-  SessionModel,
-  SessionModelUpdate,
-  SettingsCapabilities,
+import {
+  chosenBrain,
+  chosenBrainSpeed,
+  operatorReasoningChoice,
+  withBrainChoice,
+  withOperatorOption,
+  type OperatorModelChoice,
+  type OperatorSettings,
+  type SessionModel,
+  type SessionModelUpdate,
+  type SettingsCapabilities,
 } from "@overseer/protocol";
 type Providers = SettingsCapabilities["operator"]["providers"];
 
@@ -31,10 +37,95 @@ export async function includeCurrentModel(
 const effortLabel = (value: string) =>
   value === "xhigh" ? "Extra High" : value.charAt(0).toUpperCase() + value.slice(1);
 
-export function brainDefaultsNote(brain: SettingsCapabilities["brain"]) {
-  return brain
-    ? `New chats use ${brain.model_label}. To change an existing chat’s effort, use the badge beside the message box.`
-    : "Applies to new sessions.";
+function fillSelect(
+  select: HTMLSelectElement,
+  entries: ReadonlyArray<{ id: string; label: string }>,
+  value: string | undefined,
+) {
+  select.replaceChildren(
+    ...entries.map(({ id, label }) => {
+      const option = select.ownerDocument.createElement("option");
+      option.value = id;
+      option.textContent = label;
+      return option;
+    }),
+  );
+  if (value !== undefined) select.value = value;
+}
+
+/** Settings reload into the same fields, so a new binding ends the earlier one. */
+const brainBindings = new WeakMap<HTMLSelectElement, AbortController>();
+
+type BrainDefaultsFields = Record<"model" | "effort", HTMLSelectElement> &
+  Record<"modelField" | "note", HTMLElement>;
+
+/**
+ * Fills the Settings fields for the Brain's model and effort, refilling the effort when the model
+ * changes. Each speed a model runs at is its own entry. Returns the operator settings to save.
+ */
+export function bindBrainDefaults(
+  fields: BrainDefaultsFields,
+  /** The latest saved settings, read again after each save. */
+  saved: () => OperatorSettings,
+  {
+    brain,
+    brains = [],
+    operator: catalog,
+  }: Pick<SettingsCapabilities, "brain" | "brains" | "operator">,
+  changed: () => void = () => {},
+): () => OperatorSettings {
+  const entries = brains.flatMap((choice) =>
+    (choice.speeds.length ? choice.speeds : [undefined]).map((speed) => ({
+      id: [choice.model, speed?.id].filter(Boolean).join(" "),
+      label: choice.model_label,
+      choice,
+      speed,
+    })),
+  );
+  const picked = () => entries.find(({ id }) => id === fields.model.value);
+  let reasoning: ReturnType<typeof operatorReasoningChoice>;
+  const sync = () => {
+    const { choice, speed } = picked() ?? {};
+    reasoning = operatorReasoningChoice(saved(), catalog, choice ?? brain);
+    const efforts = (reasoning?.values ?? []).map((id) => ({ id, label: effortLabel(id) }));
+    fillSelect(fields.effort, efforts, reasoning?.value);
+    fields.effort.disabled = !reasoning;
+
+    const label = (choice ?? brain)?.model_label;
+    fields.note.textContent = [
+      label ? `New chats use ${label}.` : "Applies to new sessions.",
+      choice?.note,
+      speed?.note,
+      speed && "A new speed also applies to open chats on this model.",
+      label && "To change an existing chat’s effort, use the badge beside the message box.",
+    ]
+      .filter(Boolean)
+      .join(" ");
+    changed();
+  };
+
+  const current = chosenBrain(saved().options, brains);
+  const speed = current && chosenBrainSpeed(saved().options, current);
+  fields.modelField.hidden = !entries.length;
+  fillSelect(
+    fields.model,
+    entries,
+    entries.find((entry) => entry.choice === current && entry.speed?.id === speed)?.id,
+  );
+  entries.forEach((entry, index) => {
+    if (entry.speed) fields.model.options[index]!.dataset.speed = entry.speed.id;
+  });
+
+  brainBindings.get(fields.model)?.abort();
+  const binding = new AbortController();
+  brainBindings.set(fields.model, binding);
+  fields.model.addEventListener("change", sync, { signal: binding.signal });
+  sync();
+  return () => {
+    const entry = picked();
+    const chosen = entry ? withBrainChoice(saved(), entry.choice.model, entry.speed?.id) : saved();
+    return reasoning ? withOperatorOption(chosen, reasoning.id, fields.effort.value) : chosen;
+  };
 }
 
 export function mountBrainModel(

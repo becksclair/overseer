@@ -423,6 +423,13 @@
   white-space: nowrap;
 }
 
+.ui-speed-bolt {
+  width: 1.15rem;
+  height: 1.15rem;
+  margin-left: 0.15rem;
+  vertical-align: -0.2rem;
+}
+
 .ui-select-trigger:focus-visible {
   outline: 2px solid var(--t3-focus);
   outline-offset: 2px;

@@ -1,8 +1,12 @@
 import { FIREWORKS_BRAIN_MODEL } from "../../packages/operator-contract/src/index";
-import { FIREWORKS_PROVIDER } from "../../packages/brain-operator/src/index";
+import {
+  ANTHROPIC_PROVIDER,
+  BRAIN_PROVIDER,
+  FIREWORKS_PROVIDER,
+} from "../../packages/brain-operator/src/index";
 import { SessionPlanStore } from "../../apps/control/src/session-plan-store";
 import { Ledger } from "../../apps/control/src/ledger";
-import { brainCapabilitiesFor } from "../../apps/control/src/operator-drivers";
+import { brainChoice } from "../../apps/control/src/operator-drivers";
 import { createControlService } from "../../apps/control/src/service";
 import type { DaemonToolScope } from "../../apps/control/src/daemon-tool-approvals";
 import { createCodingWorkerLane } from "../../apps/control/src/worker-lane";
@@ -163,7 +167,12 @@ if (apparition || process.argv.includes("--phone-inbox")) {
     dedupeKey: "qa-repair",
   });
 }
-const brain = brainCapabilitiesFor(FIREWORKS_PROVIDER, FIREWORKS_BRAIN_MODEL);
+const brains = [
+  { provider: FIREWORKS_PROVIDER, model: FIREWORKS_BRAIN_MODEL },
+  { provider: BRAIN_PROVIDER, model: "gpt-6.1-terra" },
+  { provider: ANTHROPIC_PROVIDER, model: "claude-sonnet-5-6" },
+].map(brainChoice);
+const brain = brains[0]!;
 ledger.prepareBrainEfforts();
 const service = createControlService({
   answerPhoneDecision: async (reply) => ledger.phoneErrands.answerDecisionCard(reply),
@@ -186,7 +195,7 @@ const service = createControlService({
       effort: ledger.brainEffort(id) ?? "high",
     };
   },
-  brainCapabilities: () => brain,
+  brainChoices: () => brains,
   codingWorkers,
   apparition: apparition
     ? {

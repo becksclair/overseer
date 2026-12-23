@@ -15,7 +15,9 @@ import {
   DEFAULT_VOICE_SETTINGS,
   geminiEnabled,
   settingsCapabilitiesSchema,
+  withBrainChoice,
 } from "@overseer/protocol";
+import { brainChoice } from "./operator-drivers.ts";
 import { unavailable } from "./test-support.ts";
 
 /** Gemini tests run only with OVERSEER_ENABLE_GEMINI=1, the daemon's own switch. */
@@ -700,19 +702,14 @@ describe("control service", () => {
 
   test("serves active Brain capabilities from the provider catalog even with T3 offline and removes /v1/settings/operator-driver", async () => {
     const ledger = new Ledger(":memory:");
+    const deepseek = brainChoice({
+      provider: "fireworks",
+      model: "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
+    });
+    const terra = brainChoice({ provider: "openai-codex", model: "gpt-6.1-terra" });
     const service = createControlService({
       ledger,
-      brainCapabilities: () => ({
-        provider: "fireworks",
-        provider_label: "Fireworks",
-        model: "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
-        model_label: "DeepSeek V4.1 Flash 1214 Ultrafast",
-        effort: {
-          id: "reasoningEffort",
-          values: ["none", "low", "high", "max"],
-          default: "high",
-        },
-      }),
+      brainChoices: () => [deepseek, terra],
       authenticate: (request) => {
         const value = request.headers.get("authorization");
         if (value === "Bearer device") return { kind: "device", deviceId: "android-driver" };
@@ -736,13 +733,25 @@ describe("control service", () => {
         provider: "fireworks",
         provider_label: "Fireworks",
         model: "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
-        model_label: "DeepSeek V4.1 Flash 1214 Ultrafast",
+        model_label: "DeepSeek V4.1 Flash",
         effort: {
           id: "reasoningEffort",
           values: ["none", "low", "high", "max"],
           default: "high",
         },
       });
+      expect("brains" in capabilities).toBe(false);
+
+      const defaults = ledger.defaultSettings();
+      const operator = withBrainChoice(defaults.settings.operator, terra.model, "priority");
+      ledger.updateDefaultSettings(defaults.revision, { ...defaults.settings, operator });
+      const offered = settingsCapabilitiesSchema.parse(
+        await (
+          await fetch(`${base}/settings/capabilities?includeBrain=1&brainChoices=1`, { headers })
+        ).json(),
+      );
+      expect(offered.brain?.model).toBe(terra.model);
+      expect(offered.brains).toEqual([deepseek, terra]);
       const device = { Authorization: "Bearer device" };
       expect((await fetch(`${base}/settings/defaults`, { headers: device })).status).toBe(200);
     } finally {

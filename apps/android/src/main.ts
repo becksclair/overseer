@@ -24,10 +24,8 @@ import {
   sessionPlanSuccessResultSchema,
   operatorModelChoiceSchema,
   sessionModelSchema,
-  operatorReasoningChoice,
   problemReportResultSchema,
   settingsCapabilitiesSchema,
-  withOperatorOption,
   voiceCallEndedControlMessageSchema,
   clearVoiceNativeState,
   consumeVoiceNativeConfirmation,
@@ -90,7 +88,7 @@ import {
   type AcceptanceTaskEvent,
 } from "./acceptance-task-events.ts";
 import { showQuarantinedHistory, mountChatPreferences, mountChatTimeline } from "@overseer/ui/chat";
-import { brainDefaultsNote, mountBrainModel } from "@overseer/ui/operator-picker";
+import { bindBrainDefaults, mountBrainModel } from "@overseer/ui/operator-picker";
 import { mountChatDrawer } from "./chat-drawer.ts";
 import { mountComposerAttachments } from "./composer-attachments.ts";
 import {
@@ -4053,32 +4051,28 @@ async function loadSettings() {
         ),
       ),
     );
+    const modelChoice = document.createElement("select");
     const effort = document.createElement("select");
-    const reasoning = operatorReasoningChoice(
-      defaults.settings.operator,
-      capabilities.operator,
-      capabilities.brain,
+    const brainNote = document.createElement("small");
+    const brainModelField = labelled("Brain model", modelChoice);
+    const chosenOperatorSettings = bindBrainDefaults(
+      {
+        model: modelChoice,
+        modelField: brainModelField,
+        effort,
+        note: brainNote,
+      },
+      () => defaults.settings.operator,
+      capabilities,
     );
-    reasoning?.values.forEach((item) =>
-      effort.add(
-        new Option(
-          operatorEffortLabel(item),
-          item,
-          item === reasoning.value,
-          item === reasoning.value,
-        ),
-      ),
-    );
-    effort.disabled = !reasoning;
-    const effortNote = document.createElement("small");
-    effortNote.textContent = brainDefaultsNote(capabilities.brain);
     form.append(
       labelled("Persona", persona),
       voiceField,
       labelled("Voice model", model),
       labelled("Reply pacing", speechEagerness),
+      brainModelField,
       labelled("Operator effort", effort),
-      effortNote,
+      brainNote,
     );
     const save = document.createElement("button");
     save.type = "submit";
@@ -4120,9 +4114,7 @@ async function loadSettings() {
               ...(selectedSpeechEagerness ? { speech_eagerness: selectedSpeechEagerness } : {}),
               ...(selectedVoice ? { voice: selectedVoice } : {}),
             },
-            operator: reasoning
-              ? withOperatorOption(defaults.settings.operator, reasoning.id, effort.value)
-              : defaults.settings.operator,
+            operator: chosenOperatorSettings(),
           },
         }),
       );
@@ -4211,11 +4203,6 @@ async function loadSettings() {
   });
   if (!thread.identity && voiceCall.phase === "idle")
     setActiveAssistantName(personaName(defaults.settings.persona_id));
-}
-function operatorEffortLabel(value: string) {
-  return value === "xhigh"
-    ? "Extra High"
-    : value.replaceAll("_", " ").replace(/\b\w/g, (character) => character.toUpperCase());
 }
 function labelled(text: string, control: HTMLElement) {
   const label = document.createElement("label");

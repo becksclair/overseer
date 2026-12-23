@@ -38,7 +38,6 @@ import {
   type VisionReply,
   type VisionRequest,
 } from "@overseer/camera-vision";
-import type { FireworksServiceTier } from "@overseer/brain-operator";
 import { FIREWORKS_BRAIN_MODEL, fireworksServedModel } from "@overseer/operator-contract";
 import { defineLocaleCatalog, forLocale, type VoiceLocale } from "@overseer/protocol";
 import {
@@ -447,7 +446,7 @@ const directFetch = ((url: string, init?: RequestInit) =>
  */
 export function createCameraExaminer(
   readKey: () => Promise<string | undefined>,
-  serviceTier?: FireworksServiceTier,
+  serviceTier?: "priority",
   send: typeof fetch = directFetch,
 ): VisionClient {
   const model = serviceTier ? fireworksServedModel(FIREWORKS_BRAIN_MODEL) : FIREWORKS_BRAIN_MODEL;

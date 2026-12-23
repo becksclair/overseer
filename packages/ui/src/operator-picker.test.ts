@@ -1,6 +1,12 @@
 import { expect, test } from "bun:test";
-import type { SessionModel, SessionModelUpdate } from "@overseer/protocol";
-import { mountBrainModel } from "./operator-picker.ts";
+import {
+  DEFAULT_OPERATOR_SETTINGS,
+  type OperatorSettings,
+  type SessionModel,
+  type SessionModelUpdate,
+  type SettingsCapabilities,
+} from "@overseer/protocol";
+import { bindBrainDefaults, mountBrainModel } from "./operator-picker.ts";
 
 class ElementStub extends EventTarget {
   children: ElementStub[] = [];
@@ -112,4 +118,78 @@ test("a late save cannot change another session's badge", async () => {
   requests[1]!.result.resolve(current);
   await requests[1]!.result.promise;
   expect(button.children[0]!.textContent).toBe("None");
+});
+
+class SelectStub extends EventTarget {
+  options: { value: string; textContent: string; dataset: Record<string, string> }[] = [];
+  ownerDocument = { createElement: () => ({ value: "", textContent: "", dataset: {} }) };
+  disabled = false;
+  value = "";
+  replaceChildren(...options: SelectStub["options"]) {
+    this.options = options;
+    this.value = options[0]?.value ?? "";
+  }
+  pick(value: string) {
+    this.value = value;
+    this.dispatchEvent(new Event("change"));
+  }
+}
+
+const effort = (...values: string[]) => ({ id: "reasoningEffort", values, default: values[0]! });
+
+test("Settings lists each speed of a model as its own entry and saves the one picked", () => {
+  const brains: NonNullable<SettingsCapabilities["brains"]> = [
+    {
+      provider: "fireworks",
+      provider_label: "Fireworks",
+      model: "deepseek",
+      model_label: "DeepSeek",
+      effort: effort("none", "low"),
+      speeds: [
+        { id: "ultrafast", note: "Fastest." },
+        { id: "priority", note: "Half price." },
+        { id: "standard" },
+      ],
+    },
+    {
+      provider: "anthropic",
+      provider_label: "Anthropic",
+      model: "claude",
+      model_label: "Claude",
+      effort: effort("medium", "max"),
+      speeds: [],
+    },
+  ];
+  let saved: OperatorSettings = DEFAULT_OPERATOR_SETTINGS;
+  const model = new SelectStub();
+  const efforts = new SelectStub();
+  const note = { textContent: "" };
+  const bind = () =>
+    bindBrainDefaults({ model, effort: efforts, modelField: {}, note } as never, () => saved, {
+      brains,
+      operator: { providers: [] },
+    } as never);
+  const save = bind();
+  const options = () => Object.fromEntries(save().options.map(({ id, value }) => [id, value]));
+
+  expect(model.options.map((option) => [option.textContent, option.dataset.speed])).toEqual([
+    ["DeepSeek", "ultrafast"],
+    ["DeepSeek", "priority"],
+    ["DeepSeek", "standard"],
+    ["Claude", undefined],
+  ]);
+  expect(model.value).toBe("deepseek ultrafast");
+
+  model.pick("deepseek priority");
+  expect(note.textContent).toContain("Half price.");
+  expect(options()).toMatchObject({ brainModel: "deepseek", "brainSpeed:deepseek": "priority" });
+
+  saved = save();
+  model.pick("claude");
+  expect(efforts.options.map((option) => option.value)).toEqual(["medium", "max"]);
+  expect(options()).toMatchObject({ brainModel: "claude", "brainSpeed:deepseek": "priority" });
+
+  // Reloaded settings show the saved speed again.
+  bind();
+  expect(model.value).toBe("deepseek priority");
 });

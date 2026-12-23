@@ -17,7 +17,7 @@ describe("Voice settings UI", () => {
     expect(html).not.toContain("settings-driver");
 
     expect(androidMain).toContain('labelled("Operator effort", effort)');
-    expect(androidMain).toContain("capabilities.brain");
+    expect(androidMain).toContain("bindBrainDefaults(");
   });
 
   test("does not expose internal default-settings revision numbers in the desktop header", () => {
@@ -25,7 +25,7 @@ describe("Voice settings UI", () => {
 
     expect(source).not.toContain("`Revision ${defaultsRevision}`");
     expect(source).not.toContain("Saved · revision");
-    expect(source).toContain("capabilities.brain");
+    expect(source).toContain("bindBrainDefaults(");
     expect(source).not.toContain("operatorDriverForm");
   });
 

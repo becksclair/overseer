@@ -16,12 +16,12 @@ import {
   type OperatorContract,
   type OperatorEvent,
   type OperatorToolBinding,
+  type BrainSpeed,
 } from "@overseer/operator-contract";
 import { createModels, normalizeContext } from "@earendil-works/pi-ai";
 import { registerSessionResourceCleanup } from "@earendil-works/pi-ai/session-resources";
 import {
   BRAIN_PROVIDER,
-  BRAIN_SERVICE_TIERS,
   DEFAULT_BRAIN_MAX_TURNS,
   DEFAULT_COMPACTION_CONFIG,
   DEFAULT_SUBAGENT_MAX_TURNS,
@@ -12848,13 +12848,23 @@ describe("a run's own effort", () => {
     ]);
   });
 
-  test("a chosen service tier reaches every request, and none is sent by default", async () => {
-    for (const serviceTier of [...BRAIN_SERVICE_TIERS, undefined]) {
-      const { fixture, operator } = await setup(serviceTier && { serviceTier });
+  test("a chosen speed reaches the next request, and the usual speed names no tier", async () => {
+    for (const [next, tier] of [
+      ["priority", "priority"],
+      ["ultrafast", "ultrafast"],
+      ["standard", undefined],
+    ] as const) {
+      let speed: BrainSpeed | undefined;
+      const { fixture, operator } = await setup({ speed: () => speed });
       const events = await subscribe(operator);
-      await operator.dispatch(modelPrompt("tool"), { tools: modelTools(async () => "ok") });
+      // The choice changes while the first request's tool runs.
+      const tools = modelTools(async () => {
+        speed = next;
+        return "ok";
+      });
+      await operator.dispatch(modelPrompt("tool"), { tools });
       await untilTerminal(events);
-      expect(fixture.requests.map((r) => r.serviceTier)).toEqual([serviceTier, serviceTier]);
+      expect(fixture.requests.map((r) => r.serviceTier)).toEqual([undefined, tier]);
     }
   });
 

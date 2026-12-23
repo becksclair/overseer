@@ -1,4 +1,4 @@
-import { brainDefaultsNote, mountBrainModel } from "@overseer/ui/operator-picker";
+import { bindBrainDefaults, mountBrainModel } from "@overseer/ui/operator-picker";
 import { sessionModelSchema, withoutApparition, apparitionFallback } from "@overseer/protocol";
 import {
   showQuarantinedHistory,
@@ -51,9 +51,7 @@ import {
   sessionPlanControlMessageSchema,
   sessionPlanMutationResultSchema,
   sessionPlanSuccessResultSchema,
-  operatorReasoningChoice,
   settingsCapabilitiesSchema,
-  withOperatorOption,
   voiceCallEndedControlMessageSchema,
   clearVoiceNativeState,
   consumeVoiceNativeConfirmation,
@@ -453,7 +451,9 @@ const voiceField = element<HTMLElement>("#settings-voice-field");
 const voiceSelect = element<HTMLSelectElement>("#settings-voice");
 const modelSelect = element<HTMLSelectElement>("#settings-model");
 const speechEagernessSelect = element<HTMLSelectElement>("#settings-speech-eagerness");
+const brainModelSelect = element<HTMLSelectElement>("#settings-brain-model");
 const effortSelect = element<HTMLSelectElement>("#settings-effort");
+let chosenOperatorSettings: (() => VoiceSettings["operator"]) | undefined;
 const cameraSettingsFieldset = element<HTMLFieldSetElement>("#camera-settings-form");
 const cameraEnabledInput = element<HTMLInputElement>("#settings-camera-enabled");
 const cameraFollowInput = element<HTMLInputElement>("#settings-camera-follow");
@@ -718,8 +718,6 @@ let settingsPersonas: PhoneLinePersonaOption[] = [];
 let phoneLineOwnerNumbers: string[] = [];
 let phoneLinePaCalendarId: string | null = null;
 let phoneLineEnrolledDevices: Array<{ deviceId: string; displayName: string; status: string }> = [];
-/** The selected operator model's reasoning option id, when T3 describes one. */
-let reasoningOptionId: string | undefined;
 const desktopClientId = localStorage.getItem("overseer.desktop.clientId") ?? crypto.randomUUID();
 localStorage.setItem("overseer.desktop.clientId", desktopClientId);
 // Each launch starts on a new session; an earlier one is resumed by picking it from history.
@@ -931,7 +929,6 @@ function base64ToBytes(value: string): Uint8Array {
 
 const pretty = (value: string) =>
   value.replaceAll("_", " ").replace(/\b\w/g, (c) => c.toUpperCase());
-const effortLabel = (value: string) => (value === "xhigh" ? "Extra High" : pretty(value));
 function option(select: HTMLSelectElement, value: string, label = pretty(value)) {
   const item = document.createElement("option");
   item.value = value;
@@ -1326,25 +1323,23 @@ async function loadSettings() {
       pacing.id,
       `${pacing.label}${pacing.id === speechEagerness.default ? " (default)" : ""}`,
     );
-  const reasoning = operatorReasoningChoice(
-    defaults.settings.operator,
-    capabilities.operator,
-    capabilities.brain,
+  chosenOperatorSettings = bindBrainDefaults(
+    {
+      model: brainModelSelect,
+      modelField: element("#settings-brain-model-field"),
+      effort: effortSelect,
+      note: element("#defaults-settings-form .settings-note"),
+    },
+    () => (defaultsSettings ?? defaults.settings).operator,
+    capabilities,
+    () => [brainModelSelect, effortSelect].forEach(refreshEnhancedSelect),
   );
-  reasoningOptionId = reasoning?.id;
-  element("#defaults-settings-form .settings-note").textContent = brainDefaultsNote(
-    capabilities.brain,
-  );
-  effortSelect.replaceChildren();
-  for (const effort of reasoning?.values ?? []) option(effortSelect, effort, effortLabel(effort));
-  effortSelect.disabled = !reasoning;
   modelSelect.value = defaults.settings.realtime.model;
   speechEagernessSelect.value =
     defaults.settings.realtime.speech_eagerness ?? speechEagerness.default;
   personaSelect.value = defaults.settings.persona_id;
   syncVoiceOptions(defaults.settings.persona_id, defaults.settings.realtime.voice);
-  if (reasoning) effortSelect.value = reasoning.value;
-  for (const select of [personaSelect, modelSelect, speechEagernessSelect, effortSelect])
+  for (const select of [personaSelect, modelSelect, speechEagernessSelect])
     refreshEnhancedSelect(select);
   if (!identity && sessionSelection.mode === "new") setActiveAssistantName(defaultPersonaName());
   defaultsForm.hidden = false;
@@ -5386,9 +5381,7 @@ defaultsForm.addEventListener("submit", (event) => {
       ...(selectedSpeechEagerness ? { speech_eagerness: selectedSpeechEagerness } : {}),
       ...(selectedVoice ? { voice: selectedVoice } : {}),
     },
-    operator: reasoningOptionId
-      ? withOperatorOption(defaultsSettings.operator, reasoningOptionId, effortSelect.value)
-      : defaultsSettings.operator,
+    operator: chosenOperatorSettings?.() ?? defaultsSettings.operator,
   };
   setSettingsStatus("Saving…");
   void window.overseer.settings

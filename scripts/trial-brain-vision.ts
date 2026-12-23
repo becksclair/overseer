@@ -606,7 +606,7 @@ export async function runVisionTrial(options: {
   const records: BrainTranscriptRecord[] = [];
   const managerOptions = {
     fireworksKeyFile: options.fireworksKeyFile,
-    fireworksServiceTier: "priority" as const,
+    speed: () => "priority" as const,
     ...(options.fireworksTestBaseUrl && { fireworksTestBaseUrl: options.fireworksTestBaseUrl }),
     systemPrompt: challenge.systemPrompt,
     transcripts: {

@@ -54,6 +54,7 @@ import {
   type OperatorContract,
   type OperatorDeletionResult,
   type OperatorDispatchContext,
+  type BrainSpeed,
   type OperatorEvent,
   type OperatorManagerContract,
   type OperatorModelSelection,
@@ -103,14 +104,12 @@ import {
   FOREGROUND_MODEL,
   FOREGROUND_PROVIDER,
   fireworksRoute,
-  type FireworksServiceTier,
   isForegroundSelection,
   separateFireworksAnswer,
 } from "./fireworks.ts";
 export {
   FIREWORKS_CONTEXT_WINDOW,
   FIREWORKS_PROVIDER,
-  type FireworksServiceTier,
   fireworksKeyReader,
   FOREGROUND_MODEL,
   FOREGROUND_PROVIDER,
@@ -241,15 +240,9 @@ function admittedFetch(admit: () => boolean, base: typeof fetch | undefined): ty
       : Promise.reject(new OperatorBackendError(CHILD_NOT_ADMITTED))) as typeof fetch;
 }
 
-/** Faster processing the Codex models can be asked for, each at a higher price than the default. */
-export const BRAIN_SERVICE_TIERS = ["priority", "ultrafast"] as const;
-export type BrainServiceTier = (typeof BRAIN_SERVICE_TIERS)[number];
-
 export type BrainOperatorOptions = {
   /** Private, single-line Fireworks key for the pinned foreground route only. */
   fireworksKeyFile?: string;
-  /** Sends foreground Fireworks work to this tier. Unset keeps the router's Ultrafast. */
-  fireworksServiceTier?: FireworksServiceTier;
   /** Test fixture only. Never read from the daemon environment. */
   fireworksTestBaseUrl?: string;
   /** Private Anthropic API-key file for the foreground Claude models only. */
@@ -279,8 +272,11 @@ export type BrainOperatorOptions = {
   projectId?: string;
   /** Replaces the provider endpoint, for loopback tests only. */
   baseUrl?: string;
-  /** Processing tier asked of the Codex models; unset leaves the provider's default. */
-  serviceTier?: BrainServiceTier;
+  /**
+   * The speed chosen for a model, read before each request so a change applies at once. Unset
+   * keeps each provider's usual one. On the Codex models it covers foreground threads only.
+   */
+  speed?: (model: string) => BrainSpeed | undefined;
   /**
    * Durable transcript. With it, every admission, message and reported event is committed before
    * it takes effect, and `bind` resumes a thread from an earlier daemon.
@@ -663,7 +659,14 @@ export class BrainOperatorManager implements OperatorManagerContract {
           ? (claude?.fetchWhile(admit) ?? admittedFetch(admit, keyed?.fetch ?? pinned))
           : (keyed?.fetch ?? pinned),
         ...(keyed && { streamOptions: keyed.streamOptions, efforts: keyed.efforts }),
-        ...(model.instanceId === BRAIN_PROVIDER && { serviceTier: this.#options.serviceTier }),
+        ...(fireworks && { serviceTier: fireworks.serviceTier }),
+        ...(model.instanceId === BRAIN_PROVIDER &&
+          usageSurfaceForThread(threadId) === "brain" && {
+            serviceTier: () => {
+              const speed = this.#options.speed?.(model.model);
+              return speed === "standard" ? undefined : speed;
+            },
+          }),
         // Attachments and computer use check their images on the Fireworks request itself.
         ...(fireworks && { computerRoute: tap?.route(fireworks) ?? fireworks }),
         transcripts,
@@ -764,14 +767,13 @@ export class BrainOperatorManager implements OperatorManagerContract {
   #fireworksRoute(id: string = FOREGROUND_MODEL) {
     const existing = this.#fireworks.get(id);
     if (existing) return existing;
-    const { fireworksKeyFile, credentialsFile, fireworksTestBaseUrl, fireworksServiceTier } =
-      this.#options;
+    const { fireworksKeyFile, credentialsFile, fireworksTestBaseUrl, speed } = this.#options;
     const route = fireworksRoute(
       fireworksKeyFile,
       credentialsFile ? [credentialsFile] : [],
       fireworksTestBaseUrl,
       id,
-      fireworksServiceTier,
+      speed && (() => speed(id)),
     );
     this.#fireworks.set(id, route);
     return route;
@@ -1208,7 +1210,8 @@ type OperatorDeps = {
   /** An ephemeral child's `EphemeralOptions.admit`, asked after the credential check. */
   admit?: () => boolean;
   fetch: typeof globalThis.fetch | undefined;
-  serviceTier?: BrainServiceTier | undefined;
+  /** The tier the next request pays for, when it is not the model's usual one. */
+  serviceTier?: () => string | undefined;
   /** Request options fixed by the route, applied over the agent's own. */
   streamOptions?: Record<string, unknown>;
   transcripts: BrainTranscripts | undefined;
@@ -1500,15 +1503,18 @@ class BrainOperator implements OperatorContract {
       // SSE until the live WebSocket gate passes.
       streamFn: (m, ctx, options) => {
         if (deps.budget) options?.signal?.throwIfAborted();
+        // The Fireworks route applies its own tier, together with the model it must name.
+        const serviceTier =
+          this.target.model.instanceId === BRAIN_PROVIDER ? deps.serviceTier?.() : undefined;
         const streamOptions = {
           ...options,
           transport: "sse",
           ...(deps.fetch && { fetch: deps.fetch }),
           ...deps.streamOptions,
-          ...(deps.serviceTier && {
+          ...(serviceTier && {
             onPayload: async (body: unknown, requested: typeof m) => ({
               ...(((await options?.onPayload?.(body, requested)) ?? body) as object),
-              service_tier: deps.serviceTier,
+              service_tier: serviceTier,
             }),
           }),
           ...deps.budget?.request(m.maxTokens, options?.maxTokens),
@@ -2513,7 +2519,7 @@ class BrainOperator implements OperatorContract {
     const sink = this.#deps.onUsage;
     if (!sink) return;
     const usage = message.usage;
-    const serviceTier = this.#deps.serviceTier ?? this.#deps.computerRoute?.serviceTier;
+    const serviceTier = this.#deps.serviceTier?.();
     const event: BrainUsageEvent = {
       usageCall: usageCall.getStore(),
       requestId: message.responseId || crypto.randomUUID(),

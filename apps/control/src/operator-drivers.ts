@@ -6,10 +6,8 @@ import {
   AnthropicChildManager,
   anthropicAmbientSettings,
   BRAIN_PROVIDER,
-  BRAIN_SERVICE_TIERS,
   brainCatalog,
   claudeBrainCatalog,
-  type FireworksServiceTier,
   FOREGROUND_PROVIDER,
   foregroundCatalog,
   isClaudeBrainModel,
@@ -23,11 +21,17 @@ import {
   ollamaCloudAmbientSettings,
 } from "@overseer/brain-operator";
 import {
+  chosenBrain,
+  chosenBrainSpeed,
   resolveBrainEffort,
   type BrainCapabilities,
+  type BrainChoice,
   type OperatorModelChoice,
+  type OperatorSettings,
 } from "@overseer/protocol";
 import {
+  CLAUDE_BRAIN_MODELS,
+  FIREWORKS_BRAIN_MODEL,
   type OperatorAvailability,
   OperatorBackendError,
   runEffortSchema,
@@ -192,9 +196,12 @@ export function brainEffortOverride(
  * The Codex model also serves scheduled learning. Only foreground sessions can select Fireworks or
  * a Claude model.
  */
+export type BrainModel = { provider: string; model: string };
 export type BrainDriver = {
   manager: BrainOperatorManager;
   model: string;
+  /** Other models new chats may choose in Settings. */
+  alternatives?: BrainModel[];
   foreground?: {
     provider: typeof FOREGROUND_PROVIDER | typeof ANTHROPIC_PROVIDER;
     model: string;
@@ -207,7 +214,7 @@ export type BrainDriver = {
  */
 export function fireworksServiceTierFromEnvironment(
   environment: NodeJS.ProcessEnv,
-): FireworksServiceTier | undefined {
+): "priority" | undefined {
   const tier = environment.OVERSEER_FIREWORKS_SERVICE_TIER;
   if (tier === "priority") return tier;
   if (tier && tier !== "ultrafast")
@@ -309,14 +316,13 @@ export function brainFromEnvironment(
     sessionId: string,
   ) => { operatorPromptOverride?: string; extraGuidance?: string } | undefined,
   foregroundPointerIndex?: BrainOperatorOptions["foregroundPointerIndex"],
+  /** The options saved in Settings, read again for each use. */
+  savedOptions?: () => OperatorSettings["options"],
 ): BrainDriver {
   const fireworksKeyFile = fireworksKeyFromEnvironment(environment, allowFireworksPluginRoute);
   const anthropicKeyFile = anthropicBrainKeyFromEnvironment(environment);
   const selected = environment.OVERSEER_BRAIN_MODEL;
-  const fireworksServiceTier = fireworksServiceTierFromEnvironment(environment);
-  const serviceTier = BRAIN_SERVICE_TIERS.find(
-    (tier) => tier === environment.OVERSEER_BRAIN_SERVICE_TIER,
-  );
+  const speed = brainSpeedLookup(environment, savedOptions);
   const manager = new BrainOperatorManager({
     ...(fireworksKeyFile && { fireworksKeyFile }),
     ...(anthropicKeyFile && { anthropicKeyFile }),
@@ -354,22 +360,106 @@ export function brainFromEnvironment(
     ...(onUsage && { onUsage }),
     ...(resolveTrustTier && { resolveTrustTier }),
     ...(environment.OVERSEER_BRAIN_BASE_URL && { baseUrl: environment.OVERSEER_BRAIN_BASE_URL }),
-    ...(serviceTier && { serviceTier }),
-    ...(fireworksServiceTier && { fireworksServiceTier }),
+    speed,
   });
+  const alternatives = brainAlternatives(environment, fireworksKeyFile, anthropicKeyFile);
   if (isClaudeBrainModel(selected))
     return {
       manager,
+      alternatives,
       model: DEFAULT_BRAIN_MODEL,
       foreground: { provider: ANTHROPIC_PROVIDER, model: selected },
     };
   return selected && isForegroundModel(selected) && fireworksKeyFile
     ? {
         manager,
+        alternatives,
         model: DEFAULT_BRAIN_MODEL,
         foreground: { provider: FOREGROUND_PROVIDER, model: selected },
       }
-    : { manager, model: selected || DEFAULT_BRAIN_MODEL };
+    : { manager, alternatives, model: selected || DEFAULT_BRAIN_MODEL };
+}
+
+/** An environment speed is fixed for a test or benchmark, so it wins over the saved one. */
+export function brainSpeedLookup(
+  environment: NodeJS.ProcessEnv,
+  savedOptions?: () => OperatorSettings["options"],
+): NonNullable<BrainOperatorOptions["speed"]> {
+  // Checked at startup, so a misspelled tier stops the daemon instead of a request.
+  const fireworks =
+    fireworksServiceTierFromEnvironment(environment) ??
+    (environment.OVERSEER_FIREWORKS_SERVICE_TIER ? "ultrafast" : undefined);
+  const codex = environment.OVERSEER_BRAIN_SERVICE_TIER;
+  return (model) => {
+    const speeds = brainSpeeds(model);
+    const fixed = isForegroundModel(model)
+      ? fireworks
+      : speeds.find((speed) => speed.id === codex)?.id;
+    return fixed ?? (savedOptions && chosenBrainSpeed(savedOptions(), { model, speeds }));
+  };
+}
+
+/** Each model's usual speed comes first. Claude has only one. */
+function brainSpeeds(model: string): BrainChoice["speeds"] {
+  if (isForegroundModel(model))
+    return [
+      { id: "ultrafast", note: "Ultrafast writes fastest and costs the most." },
+      { id: "priority", note: "Priority costs half of Ultrafast and writes more slowly." },
+      {
+        id: "standard",
+        note: "Standard costs 40% of Ultrafast, and Fireworks refuses it first when busy.",
+      },
+    ];
+  if (isClaudeBrainModel(model)) return [];
+  return [
+    { id: "standard" },
+    { id: "priority", note: "Priority uses your plan faster." },
+    ...(/^gpt-6\.2-(?:sol|astra)$/u.test(model)
+      ? [{ id: "ultrafast" as const, note: "Ultrafast uses the most of your plan." }]
+      : []),
+  ];
+}
+
+/** Every model this daemon's credentials can run for new chats, besides the configured one. */
+function brainAlternatives(
+  environment: NodeJS.ProcessEnv,
+  fireworksKeyFile: string | undefined,
+  anthropicKeyFile: string | undefined,
+): BrainModel[] {
+  // A loopback endpoint belongs to the configured model alone.
+  if (environment.OVERSEER_BRAIN_BASE_URL) return [];
+  const claude = () => {
+    try {
+      const checked = { ...environment, OVERSEER_BRAIN_MODEL: CLAUDE_BRAIN_MODELS[0] };
+      return !!anthropicKeyFile && !!anthropicBrainKeyFromEnvironment(checked);
+    } catch {
+      return false;
+    }
+  };
+  return [
+    ...(fireworksKeyFile ? [{ provider: FOREGROUND_PROVIDER, model: FIREWORKS_BRAIN_MODEL }] : []),
+    ...(environment.OVERSEER_BRAIN_CREDENTIALS
+      ? [{ provider: BRAIN_PROVIDER, model: DEFAULT_BRAIN_MODEL }]
+      : []),
+    ...(claude()
+      ? CLAUDE_BRAIN_MODELS.map((model) => ({ provider: ANTHROPIC_PROVIDER, model }))
+      : []),
+  ];
+}
+
+export function brainChoice({ provider, model }: BrainModel): BrainChoice {
+  const limits = "No Mac control or attachments.";
+  const note =
+    provider === ANTHROPIC_PROVIDER
+      ? `Experimental, billed to your Anthropic key. ${limits}`
+      : provider === BRAIN_PROVIDER
+        ? limits
+        : undefined;
+  return {
+    ...brainCapabilitiesFor(provider, model),
+    speeds: brainSpeeds(model),
+    ...(note && { note }),
+  };
 }
 
 /**
@@ -465,9 +555,7 @@ type Integrations = Pick<
 export class OperatorDrivers implements OperatorManagerContract {
   readonly #t3: Integrations;
   readonly #brain: BrainOperatorManager;
-  readonly #brainModel: string;
-  readonly #brainProvider: string;
-  readonly #brainCapabilities: BrainCapabilities;
+  readonly #choices: BrainChoice[];
   readonly #generationDriver: GenerationDriver;
 
   constructor(
@@ -475,19 +563,28 @@ export class OperatorDrivers implements OperatorManagerContract {
     brain: BrainDriver,
     generationDriver: GenerationDriver,
     private readonly boundProvider?: (sessionId: string, generation: number) => string | undefined,
+    /** The options saved for new chats, read again for each use. */
+    private readonly savedOptions?: () => OperatorSettings["options"],
   ) {
     if (brain.manager.projectId !== BRAIN_PROJECT_ID)
       throw new Error(`The brain manager must use project ${BRAIN_PROJECT_ID}`);
     this.#t3 = t3;
     this.#brain = brain.manager;
-    this.#brainModel = brain.foreground?.model ?? brain.model;
-    this.#brainProvider = brain.foreground?.provider ?? BRAIN_PROVIDER;
-    this.#brainCapabilities = brainCapabilitiesFor(this.#brainProvider, this.#brainModel);
+    const configured = brain.foreground ?? { provider: BRAIN_PROVIDER, model: brain.model };
+    this.#choices = [
+      configured,
+      ...(brain.alternatives ?? []).filter(({ model }) => model !== configured.model),
+    ].map(brainChoice);
     this.#generationDriver = generationDriver;
   }
 
-  brainCapabilities(): BrainCapabilities {
-    return this.#brainCapabilities;
+  /** What a new chat can run, with the daemon's configured model first. */
+  brainChoices(): BrainChoice[] {
+    return this.#choices;
+  }
+
+  #chosen(options = this.savedOptions?.() ?? []): BrainChoice {
+    return chosenBrain(options, this.#choices)!;
   }
 
   create(
@@ -507,22 +604,17 @@ export class OperatorDrivers implements OperatorManagerContract {
   }
 
   brainSelection(model: OperatorModelSelection): OperatorModelSelection {
-    const effort = this.#resolveBrainEffort(model.options);
-    return {
-      instanceId: this.#brainProvider,
-      model: this.#brainModel,
-      options: effort !== undefined ? [{ id: "reasoningEffort", value: effort }] : [],
-    };
-  }
-
-  #resolveBrainEffort(options: OperatorModelSelection["options"]): string | undefined {
-    const capability = this.#brainCapabilities.effort;
-    if (!capability) return undefined;
-    const resolved = resolveBrainEffort(options, capability);
+    const chosen = this.#chosen(model.options);
+    const resolved = chosen.effort && resolveBrainEffort(model.options, chosen.effort);
     // Fireworks and Claude always need a valid effort; Codex preserves omitted effort when
     // none was supplied, and falls back to its catalog default when an unsupported effort was.
-    if (this.#brainProvider !== BRAIN_PROVIDER || resolved.hasOption) return resolved.value;
-    return undefined;
+    const effort =
+      chosen.provider !== BRAIN_PROVIDER || resolved?.hasOption ? resolved?.value : undefined;
+    return {
+      instanceId: chosen.provider,
+      model: chosen.model,
+      options: effort !== undefined ? [{ id: "reasoningEffort", value: effort }] : [],
+    };
   }
 
   bind(target: OperatorTarget): Promise<OperatorContract> {
@@ -575,12 +667,12 @@ export class OperatorDrivers implements OperatorManagerContract {
       throw new OperatorBackendError("No active Brain generation for this session");
     await this.#brain.probe(
       undefined,
-      this.boundProvider?.(voiceSessionId, threadGeneration) ?? this.#brainProvider,
+      this.boundProvider?.(voiceSessionId, threadGeneration) ?? this.#chosen().provider,
     );
   }
 
   async probe(): Promise<void> {
-    await this.#brain.probe(undefined, this.#brainProvider);
+    await this.#brain.probe(undefined, this.#chosen().provider);
   }
 
   async close(): Promise<void> {

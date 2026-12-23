@@ -213,6 +213,8 @@ export const FIREWORKS_BRAIN_MODEL =
 export const FIREWORKS_1017_MODEL = "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast";
 export const FIREWORKS_SERVED_MODEL = "accounts/fireworks/models/deepseek-v4p1-flash-1214";
 export const FIREWORKS_1017_SERVED_MODEL = "accounts/fireworks/models/deepseek-v4p1-flash-1017";
+/** How fast, and at what price, a provider runs a request. `standard` names no tier on the wire. */
+export type BrainSpeed = "standard" | "priority" | "ultrafast";
 /** The checkpoint each router serves. The same ID with a service tier skips the router's price. */
 export function fireworksServedModel(router: string): string {
   return router === FIREWORKS_1017_MODEL ? FIREWORKS_1017_SERVED_MODEL : FIREWORKS_SERVED_MODEL;

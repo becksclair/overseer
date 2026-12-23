@@ -70,13 +70,13 @@ for (const [id, other, checkpoint] of [
     expect(foregroundEfforts(id)).toEqual(["none", "low", "high", "max"]);
     expect(foregroundCatalog(id).providers[0]?.models[0]).toMatchObject({
       id,
-      label: `DeepSeek V4.1 Flash ${checkpoint} Ultrafast`,
+      label: `DeepSeek V4.1 Flash${id === latest ? "" : " 1017"}`,
       options: [{ id: "reasoningEffort", values: ["none", "low", "high", "max"], default: "high" }],
     });
     expect(route.model).toMatchObject({
       id,
       provider: "fireworks",
-      name: `DeepSeek V4.1 Flash ${checkpoint} Ultrafast`,
+      name: `DeepSeek V4.1 Flash${id === latest ? "" : " 1017"}`,
       input: ["text", "image"],
       contextWindow: 1_048_576,
       maxTokens: 8192,
@@ -189,14 +189,15 @@ test("Fireworks requests ask for usage and overflow errors, and only a chosen ti
   });
   const served = "accounts/fireworks/models/deepseek-v4p1-flash-1214";
   try {
-    for (const fireworksServiceTier of [undefined, "priority"] as const) {
+    for (const speed of [undefined, "ultrafast", "priority", "standard"] as const) {
+      const tier = speed === "ultrafast" ? undefined : speed;
       receivedBodies.length = 0;
       const usage: BrainUsageEvent[] = [];
       const manager = new BrainOperatorManager({
         systemPrompt: "Synthetic usage test",
         fireworksKeyFile: key,
         fireworksTestBaseUrl: `http://127.0.0.1:${server.port}/v1`,
-        ...(fireworksServiceTier && { fireworksServiceTier }),
+        speed: (model) => (model === latest ? speed : undefined),
         onUsage: (event) => usage.push(event),
       });
       try {
@@ -216,10 +217,10 @@ test("Fireworks requests ask for usage and overflow errors, and only a chosen ti
         expect(receivedBodies).toHaveLength(1);
         expect(receivedBodies[0]?.stream_options).toEqual({ include_usage: true });
         expect(receivedBodies[0]?.context_length_exceeded_behavior).toBe("error");
-        expect(receivedBodies[0]?.model).toBe(fireworksServiceTier ? served : latest);
-        expect(receivedBodies[0]?.service_tier).toBe(fireworksServiceTier);
+        expect(receivedBodies[0]?.model).toBe(tier ? served : latest);
+        expect(receivedBodies[0]?.service_tier).toBe(tier === "standard" ? undefined : tier);
         expect(usage).toMatchObject([{ model: latest, servedModel: served }]);
-        expect(usage[0]?.serviceTier).toBe(fireworksServiceTier);
+        expect(usage[0]?.serviceTier).toBe(tier);
       } finally {
         await manager.close();
       }
