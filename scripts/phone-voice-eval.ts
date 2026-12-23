@@ -87,6 +87,7 @@ import {
 } from "./transcript-assessment.ts";
 import {
   convertWavToM4a,
+  isCodexBrainModel,
   parseBrainEffort,
   DEFAULT_PARTNER_VOICES,
   FEMALE_PARTNER_VOICES,
@@ -3072,7 +3073,9 @@ export async function loadWave2EvalEnvironment(
     [
       "OPENAI_API_KEY",
       "OVERSEER_ANTHROPIC_CREDENTIALS",
-      "OVERSEER_FIREWORKS_KEY_FILE",
+      isCodexBrainModel(env.OVERSEER_BRAIN_MODEL)
+        ? "OVERSEER_BRAIN_CREDENTIALS"
+        : "OVERSEER_FIREWORKS_KEY_FILE",
       "OVERSEER_BRAIN_MODEL",
     ],
     "~/.overseer/daemon.env",
