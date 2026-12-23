@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { normalizeContext } from "@earendil-works/pi-ai";
 import {
   type OperatorAction,
   operatorModelSelectionSchema,
@@ -58,6 +59,15 @@ async function setup() {
   );
   return { fixture, manager, diagnostics };
 }
+
+/** The event that ends an answer, with an explanation that must not be repeated. */
+const stopping = (stop_reason: string): SseEvent => [
+  "message_delta",
+  {
+    delta: { stop_reason, stop_details: { explanation: "private echo" } },
+    usage: { output_tokens: 1 },
+  },
+];
 
 /** A binding with one tool, recording each call to it. */
 function lookupTool(calls: unknown[]): OperatorToolBinding {
@@ -133,11 +143,13 @@ test("nothing is delivered or run unless the requested model is named first, onc
   for (const change of [
     (events: SseEvent[]) => events.slice(1),
     (events: SseEvent[]) => [...events.slice(1, 3), events[0]!, ...events.slice(3)],
+    (events: SseEvent[]) => [events[0]!, ...events],
     (events: SseEvent[]) => [events[0]!, fallback, ...events.slice(1)],
   ])
     for (const callsTool of [false, true]) {
       const { fixture, manager } = await setup();
       const calls: unknown[] = [];
+      fixture.holdOpen();
       fixture.editStream(change);
       if (callsTool) fixture.callToolOnce();
       const operator = await manager.create("voice", 1, selection());
@@ -149,6 +161,8 @@ test("nothing is delivered or run unless the requested model is named first, onc
       expect(seen.some((event) => event.kind === "assistant-text")).toBe(false);
       expect(calls).toEqual([]);
       expect(fixture.requests).toHaveLength(1);
+      // The refused answer does not keep its request running.
+      while (fixture.cancelled === 0) await Bun.sleep(5);
     }
 });
 
@@ -175,7 +189,60 @@ test("an error inside a stream leaves only its type", async () => {
   expect(JSON.stringify(diagnostics)).not.toContain("private echo");
 });
 
-test("a request nobody wants any more is not resent after an overload", async () => {
+test("no unknown or changed stop reason is repeated, and a refusal stays one", async () => {
+  const { fixture, manager, diagnostics } = await setup();
+  for (const [index, stops] of [
+    [stopping("private echo")],
+    [stopping("refusal"), stopping("end_turn")],
+  ].entries()) {
+    fixture.editStream((events) => [...events.slice(0, -2), ...stops, ["message_stop", {}]]);
+    const operator = await manager.create("voice", index + 1, selection());
+    expect((await run(operator, "Question")).at(-1)?.kind).toBe("failed");
+  }
+  expect(JSON.stringify(diagnostics)).not.toContain("private echo");
+});
+
+test("an error that arrives as the run is cancelled is not repeated either", async () => {
+  const { fixture } = await setup();
+  fixture.editStream((events) => [
+    events[0]!,
+    ["error", { error: { type: "api_error", message: "private echo" } }],
+  ]);
+  const route = claudeBrainRoute(
+    await fixtureAnthropicCredentials(),
+    [],
+    fixture.baseUrl,
+    "claude-sonnet-5-6",
+  );
+  const cancel = new AbortController();
+  const stream = route.models.streamSimple(
+    route.model,
+    normalizeContext({ messages: [{ role: "user", content: "Hi", timestamp: 0 }] }),
+    {
+      ...route.streamOptions,
+      reasoning: "high",
+      fetch: route.fetch,
+      signal: cancel.signal,
+      // The last hook before Pi reads the error event.
+      onProviderStreamEvent: () => cancel.abort(),
+    },
+  );
+  const message = await stream.result();
+  expect(message.stopReason).toBe("aborted");
+  expect(JSON.stringify(message)).not.toContain("private echo");
+});
+
+test("a child withdrawn during an overload wait is not sent again", async () => {
+  const { fixture, manager } = await setup();
+  fixture.refuseOnce(529, "busy");
+  const child = await manager.createEphemeral("c", selection(), "Synthetic", {
+    admit: () => fixture.requests.length === 0,
+  });
+  expect((await run(child, "Question")).at(-1)?.kind).toBe("failed");
+  expect(fixture.requests).toHaveLength(1);
+});
+
+test("admission is asked after the key is read, not before", async () => {
   const { fixture } = await setup();
   const route = claudeBrainRoute(
     await fixtureAnthropicCredentials(),
@@ -184,15 +251,14 @@ test("a request nobody wants any more is not resent after an overload", async ()
     "claude-sonnet-5-6",
   );
   let wanted = true;
-  fixture.refuseOnce(529, "busy");
   const sent = route.fetchWhile(() => wanted)(`${fixture.baseUrl}/v1/messages`, {
     method: "POST",
     body: JSON.stringify(BODY),
   });
-  while (fixture.requests.length === 0) await Bun.sleep(5);
+  // The key read has begun but cannot have finished.
   wanted = false;
   await expect(sent).rejects.toThrow("no longer wanted");
-  expect(fixture.requests).toHaveLength(1);
+  expect(fixture.requests).toHaveLength(0);
 });
 
 test("only an overloaded refusal is resent, and an error body never leaves the route", async () => {

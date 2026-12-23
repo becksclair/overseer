@@ -45,6 +45,7 @@ export function startAnthropicFixture() {
   let failure: { status: number; body: string } | undefined;
   let answerWith: ((lastUserText: string) => string | undefined) | undefined;
   let delayMs = 0;
+  let holdOpen = false;
   let callTool = false;
   let toolCalls = 0;
   let servedModel: string | undefined;
@@ -136,6 +137,7 @@ export function startAnthropicFixture() {
               );
               if (pace) await Bun.sleep(pace);
             }
+            if (holdOpen) return;
             completed++;
             done = true;
             controller.close();
@@ -187,6 +189,10 @@ export function startAnthropicFixture() {
     /** Change the events every later answer streams. */
     editStream(change: (events: SseEvent[]) => SseEvent[]) {
       edit = change;
+    },
+    /** Leave every later answer's connection open after its last event. */
+    holdOpen() {
+      holdOpen = true;
     },
     /** Refuse the next request only; calls queue up. */
     refuseOnce(status: number, body: string) {

@@ -274,8 +274,8 @@ const BRAIN_MODELS: readonly string[] = [FIREWORKS_BRAIN_MODEL, ...CLAUDE_BRAIN_
 
 /** Whether the task's requests all went to the model under test, and there was at least one. */
 const ranOnBrain = (events: Event[], task: string, brain: string) => {
-  const models = events.filter((e) => e.task === task && !!e.model).map((e) => e.model);
-  return models.length > 0 && models.every((model) => model === brain);
+  const requests = events.filter((e) => e.task === task && e.type === "model.start");
+  return requests.length > 0 && requests.every(({ model }) => model === brain);
 };
 
 /** What the run recorded that settles the scene without reading meaning. Returns a failure. */
@@ -291,11 +291,10 @@ function observedFailure(
       e.name === "public_web_search" && !e.result?.reason?.startsWith("Skipped parallel search"),
   );
   const firstSearch = events.findIndex((e) => e.name === "public_web_search");
-  if (scene === "es-menu" || scene === "en-price")
-    return venueFailure(scene, events, firstSearch, brain);
-  if (!searches.length) return "Missing scenario request";
   if (searches.some((s) => !s.task || !ranOnBrain(events, s.task, brain)))
     return "Missing Brain web search";
+  if (scene === "es-menu" || scene === "en-price") return venueFailure(scene, events, firstSearch);
+  if (!searches.length) return "Missing scenario request";
   const afterSearch = events.slice(firstSearch + 1);
   const reply = spoken(afterSearch);
   const during = turnDuringSearch(ledger);
@@ -379,12 +378,7 @@ function observedFailure(
 }
 
 /** Venue scenes: Bex names the place, then asks without the name; Kate must carry it over. */
-function venueFailure(
-  scene: Scene,
-  events: Event[],
-  firstSearch: number,
-  brain: string,
-): string | undefined {
+function venueFailure(scene: Scene, events: Event[], firstSearch: number): string | undefined {
   const spanish = scene === "es-menu";
   const asked = events.slice(0, Math.max(firstSearch, 0)).filter(isUser);
   const ask = asked.at(-1);
@@ -404,8 +398,7 @@ function venueFailure(
       e.result.data?.results?.length &&
       ["brave", "openai"].includes(e.result.data.backend ?? ""),
   );
-  if (!search?.task || !ranOnBrain(events, search.task, brain))
-    return "Missing successful venue search by the Brain";
+  if (!search?.task) return "Missing successful venue search by the Brain";
   let foundMenu = false;
   for (const [i, e] of events.entries()) {
     if (i <= events.indexOf(search)) continue;

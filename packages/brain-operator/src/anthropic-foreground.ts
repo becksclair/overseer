@@ -156,25 +156,52 @@ export function claudeRequestEffort(messages: readonly unknown[]): unknown {
   return last?.role === "system" ? last.output_config?.effort : undefined;
 }
 
+/** Every way Anthropic ends an answer that this route knows; any other fails it, unrepeated. */
+const STOP_REASONS = new Set<unknown>([
+  "end_turn",
+  "max_tokens",
+  "model_context_window_exceeded",
+  "pause_turn",
+  "refusal",
+  "schema_enforcement_failed",
+  "sensitive",
+  "stop_sequence",
+  "tool_use",
+]);
+
 /**
  * Runs one request so that nothing is delivered until Anthropic names the requested model as the
- * one answering, and no error taken from the stream leaves with Anthropic's own words.
+ * one answering, and no error taken from the stream leaves with Anthropic's own words. An answer
+ * that fails also ends its HTTP request, which Pi would leave open.
  */
 function pinnedApi(id: string): ProviderStreams {
   const api = anthropicMessagesApi();
   const run = <T extends StreamOptions>(
     options: T | undefined,
-    send: (guarded: T) => ReturnType<ProviderStreams["stream"]>,
+    start: (guarded: T) => ReturnType<ProviderStreams["stream"]>,
   ) => {
     let answering = false;
     let verified = false;
+    let stopped: unknown;
     let refusal: string | undefined;
+    const connection = new AbortController();
+    const send = options?.fetch;
     const refuse = (reason: string) => {
       refusal = reason;
       throw new Error(reason);
     };
-    const inner = send({
+    const inner = start({
       ...options,
+      ...(send && {
+        // Not Pi's own signal, which would report the failure as a cancellation.
+        fetch: ((input, init) =>
+          send(input, {
+            ...init,
+            signal: init?.signal
+              ? AbortSignal.any([init.signal, connection.signal])
+              : connection.signal,
+          })) as typeof fetch,
+      }),
       onPayload: (...args: Parameters<NonNullable<StreamOptions["onPayload"]>>) => {
         // The SDK reads its log level when Pi builds its client, which could log this request.
         assertNoAmbientSettings();
@@ -191,6 +218,7 @@ function pinnedApi(id: string): ProviderStreams {
           type?: unknown;
           message?: { model?: unknown };
           content_block?: { type?: unknown };
+          delta?: { stop_reason?: unknown };
         } | null;
         if (event?.type === "message_start") {
           if (verified || event.message?.model !== id)
@@ -199,15 +227,28 @@ function pinnedApi(id: string): ProviderStreams {
         } else if (!verified) refuse("Anthropic answered without naming its model");
         if (event?.type === "content_block_start" && event.content_block?.type === "fallback")
           refuse("Anthropic answered from a fallback model");
+        const stop = event?.type === "message_delta" ? event.delta?.stop_reason : undefined;
+        if (stop) {
+          // A second, different reason could turn a refusal into a finished answer.
+          if (!STOP_REASONS.has(stop) || (stopped && stopped !== stop))
+            refuse("Unexpected Anthropic stop reason");
+          stopped = stop;
+        }
         return options?.onProviderStreamEvent?.(...args);
       },
     } as T);
     const outer = createAssistantMessageEventStream();
     void (async () => {
       for await (const event of inner) {
-        // Before a response the error is this route's own, or an error body it already replaced.
-        if (event.type === "error" && event.reason === "error" && answering)
-          event.error.errorMessage = refusal ?? streamFailure(event.error);
+        if (event.type === "error") {
+          connection.abort();
+          // Before a response the error is this route's own, or an error body it already replaced.
+          if (answering)
+            event.error.errorMessage =
+              event.reason === "aborted"
+                ? "Request was aborted"
+                : (refusal ?? streamFailure(event.error));
+        }
         outer.push(event);
       }
       outer.end();

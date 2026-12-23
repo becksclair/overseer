@@ -94,27 +94,35 @@ test("Marta recommends a dish from the official menu after a separate mention", 
     "fail",
   );
 });
+const reading = (text: string) => ({
+  ...fetch,
+  result: { ...fetch.result, data: { ...fetch.result.data, text } },
+});
 test("a Valencian dish name counts only when the menu that was read has it", () => {
   const start = [venue, user("¿Me buscas la carta?"), model, search];
   const pick = assistant("Yo me pediría el arròs amb fesols i naps, 17,90 euros.");
-  const text = "Arròs amb fesols i naps 17,90€";
-  const menu = {
-    ...fetch,
-    result: { ...fetch.result, data: { ...fetch.result.data, text } },
-  };
-  expect(grade("es-menu", [...start, menu, pick])).toBe("pass");
-  expect(grade("es-menu", [...start, fetch, pick])).toBe("fail");
+  const graded = (text: string) => grade("es-menu", [...start, reading(text), pick]);
+  expect(graded("Arròs amb fesols i naps 17,90€")).toBe("pass");
+  expect(graded("Verdinas con almejas 17,90€")).toBe("fail");
 });
 test("a call scores only on the model it was asked to use", () => {
   const events = [venue, user("¿Me miras la carta?"), model, search, fetch];
   const answer = assistant("Yo pediría las croquetas.");
-  const on = (brain: string, extra: (typeof model)[] = []) =>
+  const on = (brain: string, extra: Parameters<typeof scoreConversation>[1] = []) =>
     scoreConversation("es-menu", [...events, ...extra, answer], [], undefined, brain);
   expect(on(FIREWORKS_BRAIN_MODEL).status).toBe("unverified");
   expect(on("claude-sonnet-5-6")).toMatchObject({ status: "fail" });
-  expect(on(FIREWORKS_BRAIN_MODEL, [{ ...model, model: "claude-opus-5-6" }])).toMatchObject({
-    status: "fail",
-  });
+  const other = { ...model, model: "claude-opus-5-6" };
+  const { model: _, ...unnamed } = model;
+  for (const extra of [
+    [other],
+    [unnamed],
+    [
+      { ...other, task: "b" },
+      { ...search, task: "b" },
+    ],
+  ])
+    expect(on(FIREWORKS_BRAIN_MODEL, extra)).toMatchObject({ status: "fail" });
 });
 test("Kate must find the specific price, not a nearby price or a guess", () => {
   const turns = [venue, user("How much are the patatas bravas?"), model, search, fetch];
