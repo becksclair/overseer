@@ -22,6 +22,10 @@ Adding a name to `VOICE_PROVIDERS` makes typecheck report the persona and settin
 it. Media code in the clients and native apps is OpenAI-specific and needs its own branch for the new
 provider. A choice of provider in settings also has to be added when there is a second one.
 
+The ledger also checks provider names. Add a migration that rebuilds `sessions` and
+`deletion_operations` with the new name in their `provider` constraint, or saving the first session
+fails.
+
 Before shipping a provider, check these on every client:
 
 - Requests reach Brain once, and the result is spoken once.

@@ -16,7 +16,7 @@ import {
 } from "./brain-evidence.ts";
 import { readSkill, sha256, SkillWriteError, withWriteLock, writeSkill } from "./skill.ts";
 
-/** Where an owner request can come from: her apps, or a voice call on any provider ever used. */
+/** Where an owner request can come from: her apps, or a voice call on any supported provider. */
 const ownerSources = ["desktop", "android", ...voiceProviderSchema.options]
   .map((source) => `'${source}'`)
   .join(",");
