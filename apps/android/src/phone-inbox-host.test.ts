@@ -7,6 +7,7 @@ import {
 } from "./phone-inbox-client.ts";
 import {
   createAndroidPhoneInboxHost,
+  createPhoneInboxTargetOpener,
   normalizePhoneInboxNotificationTarget,
   phoneInboxNotificationTargetMatches,
 } from "./phone-inbox-host.ts";
@@ -345,7 +346,8 @@ describe("createAndroidPhoneInboxHost", () => {
     const root = makeRoot();
     const client = makeClient();
     const notifications = {
-      sync: mock(async (_snapshot: PhoneInboxSnapshot) => {}),
+      beginRead: mock(async () => 7),
+      sync: mock(async (_snapshot: PhoneInboxSnapshot, _read: number) => true),
       clear: mock(async () => {}),
     };
     let eligible: boolean | Error = true;
@@ -370,7 +372,7 @@ describe("createAndroidPhoneInboxHost", () => {
     snapshotRequest.resolve(itemSnapshot);
     expect(await pending).toEqual(itemSnapshot);
     expect(notifications.sync).toHaveBeenCalledTimes(1);
-    expect(notifications.sync).toHaveBeenCalledWith(itemSnapshot);
+    expect(notifications.sync).toHaveBeenCalledWith(itemSnapshot, 7);
 
     for (const reason of [
       "Control suspended.",
@@ -400,7 +402,8 @@ describe("createAndroidPhoneInboxHost", () => {
     let current: PhoneInboxSnapshot = cardSnapshot;
     client.getSnapshot = mock(async () => current);
     const notifications = {
-      sync: mock(async (_snapshot: PhoneInboxSnapshot) => {}),
+      beginRead: mock(async () => 7),
+      sync: mock(async (_snapshot: PhoneInboxSnapshot, _read: number) => true),
       clear: mock(async () => {}),
     };
     let eligible = true;
@@ -418,7 +421,7 @@ describe("createAndroidPhoneInboxHost", () => {
     ).toBe(true);
     expect(mount).toHaveBeenCalledTimes(1);
     expect(mounts[0]!.controller.open).toHaveBeenCalledWith({ cardId: "card-1" });
-    expect(notifications.sync).toHaveBeenCalledWith(cardSnapshot);
+    expect(notifications.sync).toHaveBeenCalledWith(cardSnapshot, 7);
     expect(client.reply).not.toHaveBeenCalled();
     expect(client.review).not.toHaveBeenCalled();
     expect(client.remove).not.toHaveBeenCalled();
@@ -491,11 +494,76 @@ describe("createAndroidPhoneInboxHost", () => {
     expect(await host.openNotificationTarget(target)).toBe(false);
   });
 
+  it("asks again when newer notifications were shown while the snapshot was on its way", async () => {
+    const client = makeClient();
+    let shown = 0;
+    const synced: PhoneInboxSnapshot[] = [];
+    const responses = [cardSnapshot, itemSnapshot];
+    client.getSnapshot = mock(async () => {
+      const response = responses.shift()!;
+      // The worker posts something newer before the first response arrives.
+      if (responses.length) shown += 1;
+      return response;
+    });
+    const { mount, mounts } = makeMount();
+    const onRefreshed = mock(() => {});
+    const host = createAndroidPhoneInboxHost({
+      root: makeRoot(),
+      client,
+      mount,
+      checkEligibility: () => true,
+      notifications: {
+        beginRead: async () => shown,
+        sync: async (value, read) => {
+          if (read !== shown) return false;
+          synced.push(value);
+          return true;
+        },
+        clear: () => {},
+      },
+      onRefreshed,
+    });
+    await host.sync();
+    expect(await mounts[0]!.api.getSnapshot()).toEqual(itemSnapshot);
+    expect(synced).toEqual([itemSnapshot]);
+    expect(onRefreshed).toHaveBeenCalledTimes(1);
+  });
+
+  it("opens a tapped notification after the connection recovers during a failing check", async () => {
+    const target = { action: "open", itemId: "item-1" } as const;
+    const tapped = [target];
+    const first = Promise.withResolvers<boolean>();
+    const attempts = [first.promise, Promise.reject(new Error("timed out")), Promise.resolve(true)];
+    attempts[1]!.catch(() => {});
+    const open = mock(async (_target: unknown) => attempts.shift()!);
+    const onOpened = mock(() => {});
+    const opener = createPhoneInboxTargetOpener({
+      ready: () => true,
+      consume: async () => tapped.shift() ?? null,
+      open,
+      onOpened,
+    });
+    const running = opener.run();
+    await Bun.sleep(0);
+    await opener.run();
+    first.reject(new Error("timed out"));
+    await running;
+    expect(open).toHaveBeenCalledTimes(2);
+    expect(onOpened).not.toHaveBeenCalled();
+
+    await opener.refreshed();
+    expect(open).toHaveBeenLastCalledWith(target);
+    expect(onOpened).toHaveBeenCalledTimes(1);
+    await opener.refreshed();
+    expect(open).toHaveBeenCalledTimes(3);
+  });
+
   it("drops pending targets and clears notifications when the daemon invalidates the inbox", async () => {
     const root = makeRoot();
     let host!: ReturnType<typeof createAndroidPhoneInboxHost>;
     const notifications = {
-      sync: mock(async (_snapshot: PhoneInboxSnapshot) => {}),
+      beginRead: mock(async () => 7),
+      sync: mock(async (_snapshot: PhoneInboxSnapshot, _read: number) => true),
       clear: mock(async () => {}),
     };
     const client = createAndroidPhoneInboxClient({
@@ -513,6 +581,7 @@ describe("createAndroidPhoneInboxHost", () => {
       notifications,
     });
     await host.sync();
+    await Bun.sleep(0);
     client.handleMessage({
       type: "phone_inbox.response",
       requestId: "req-1",
@@ -521,7 +590,7 @@ describe("createAndroidPhoneInboxHost", () => {
       snapshot: cardSnapshot,
     });
     await Bun.sleep(0);
-    expect(notifications.sync).toHaveBeenCalledWith(cardSnapshot);
+    expect(notifications.sync).toHaveBeenCalledWith(cardSnapshot, 7);
     expect(notifications.clear).not.toHaveBeenCalled();
 
     expect(client.handleMessage({ type: "phone_inbox.invalidated" })).toBe(true);

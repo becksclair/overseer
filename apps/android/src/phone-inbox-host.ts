@@ -10,7 +10,10 @@ export type AndroidPhoneInboxNotificationTarget = {
 };
 
 export type AndroidPhoneInboxNotificationBridge = {
-  sync(snapshot: PhoneInboxSnapshot): void | Promise<void>;
+  /** Marks what is shown now, before a snapshot is requested. */
+  beginRead(): Promise<number>;
+  /** Resolves to false when other updates were shown since `read`, so the snapshot may be old. */
+  sync(snapshot: PhoneInboxSnapshot, read: number): Promise<boolean>;
   clear(): void | Promise<void>;
 };
 
@@ -22,6 +25,8 @@ export type AndroidPhoneInboxHostOptions = {
   checkEligibility: () => boolean | Promise<boolean>;
   /** Native private notification presentation; snapshots are passed in memory only. */
   notifications?: AndroidPhoneInboxNotificationBridge;
+  /** The mounted inbox loaded a current snapshot. */
+  onRefreshed?: () => void;
 };
 
 export type AndroidPhoneInboxDeactivateOptions = {
@@ -49,6 +54,7 @@ export type AndroidPhoneInboxHost = {
 
 const DEFAULT_DEACTIVATE_REASON = "Phone inbox is unavailable.";
 const INTERRUPTED = "The phone inbox connection changed.";
+const SNAPSHOT_READS = 5;
 const NOTIFICATION_ACTIONS = new Set(["open", "yes", "no", "other"]);
 const TARGET_ID_MAX = 128;
 
@@ -127,23 +133,32 @@ export function createAndroidPhoneInboxHost(
     }
   };
 
-  const syncNotifications = async (snapshot: PhoneInboxSnapshot): Promise<void> => {
-    if (!options.notifications) return;
+  const syncNotifications = async (snapshot: PhoneInboxSnapshot, read?: number) => {
+    if (!options.notifications || read === undefined) return true;
     try {
-      await options.notifications.sync(snapshot);
+      return await options.notifications.sync(snapshot, read);
     } catch {
       // A native presentation failure never exposes or retains private snapshot content here.
+      return true;
+    }
+  };
+
+  /** Reveals the inbox and updates its notifications, unless it was unmounted meanwhile. */
+  const readSnapshot = async (token: number): Promise<PhoneInboxSnapshot> => {
+    for (let attempt = 1; ; attempt += 1) {
+      const read = await options.notifications?.beginRead().catch(() => undefined);
+      const snapshot = await options.client.getSnapshot();
+      if (controller === null || token !== mountToken) return snapshot;
+      options.root.hidden = false;
+      if ((await syncNotifications(snapshot, read)) || attempt === SNAPSHOT_READS) return snapshot;
     }
   };
 
   const api: PhoneInboxApi = {
     async getSnapshot() {
       const token = mountToken;
-      const snapshot = await options.client.getSnapshot();
-      if (controller !== null && token === mountToken) {
-        options.root.hidden = false;
-        await syncNotifications(snapshot);
-      }
+      const snapshot = await readSnapshot(token);
+      if (controller !== null && token === mountToken) options.onRefreshed?.();
       return snapshot;
     },
     reply: (request) => options.client.reply(request),
@@ -233,10 +248,7 @@ export function createAndroidPhoneInboxHost(
       }
     }
     const token = mountToken;
-    const snapshot = await options.client.getSnapshot();
-    if (controller === null || token !== mountToken) throw new Error(INTERRUPTED);
-    options.root.hidden = false;
-    await syncNotifications(snapshot);
+    const snapshot = await readSnapshot(token);
     if (controller === null || token !== mountToken) throw new Error(INTERRUPTED);
     if (!phoneInboxNotificationTargetMatches(snapshot, target)) return false;
     controller.open(
@@ -256,6 +268,56 @@ export function createAndroidPhoneInboxHost(
     deactivate,
     isMounted() {
       return controller !== null;
+    },
+  };
+}
+
+export type PhoneInboxTargetOpenerOptions = {
+  ready(): boolean;
+  /** Takes the target of a newly tapped notification, if there is one. */
+  consume(): Promise<AndroidPhoneInboxNotificationTarget | null>;
+  /** See `AndroidPhoneInboxHost.openNotificationTarget`. */
+  open(target: AndroidPhoneInboxNotificationTarget): Promise<boolean>;
+  onOpened(): void;
+};
+
+/** Keeps what a tapped notification leads to until the inbox could be checked for it. */
+export function createPhoneInboxTargetOpener(options: PhoneInboxTargetOpenerOptions) {
+  let target: AndroidPhoneInboxNotificationTarget | null = null;
+  let busy = false;
+  let again = false;
+
+  const run = async (): Promise<void> => {
+    if (busy) {
+      again = true;
+      return;
+    }
+    if (!options.ready()) return;
+    busy = true;
+    again = false;
+    try {
+      target = (await options.consume()) ?? target;
+      if (target) {
+        const opened = await options.open(target);
+        target = null;
+        if (opened) options.onOpened();
+      }
+    } catch {
+      // The next connection or inbox refresh tries again.
+    } finally {
+      busy = false;
+    }
+    // The connection may have come back while the failed attempt was still waiting for its answer.
+    if (again) await run();
+  };
+
+  return {
+    run,
+    async refreshed(): Promise<void> {
+      if (target) await run();
+    },
+    forget(): void {
+      target = null;
     },
   };
 }

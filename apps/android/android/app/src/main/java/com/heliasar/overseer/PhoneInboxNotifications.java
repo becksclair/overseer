@@ -9,6 +9,7 @@ import android.app.PendingIntent;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.PowerManager;
@@ -61,6 +62,7 @@ public final class PhoneInboxNotifications {
     private static final String TAG = "PhoneInboxNotifications";
     private static final String STORE = "phone-inbox-notifications";
     private static final String STORED_ENTRIES = "entries";
+    private static final String STORED_RESTORE = "restoreErrands";
 
     private static final Object LOCK = new Object();
     private static final Tracker TRACKER = new Tracker();
@@ -70,15 +72,24 @@ public final class PhoneInboxNotifications {
     private PhoneInboxNotifications() {}
 
     /**
+     * Call before requesting the inbox, and pass the result along with the response. The open app and
+     * the worker ask separately, so a slow response may describe an inbox that the other has since
+     * updated. Applying it would take down a newer decision that the daemon already counts as shown.
+     */
+    static int beginRead() {
+        return TRACKER.beginRead();
+    }
+
+    /**
      * Reconciles private notifications with the current validated owner snapshot. Only new unread
      * high/critical items and pending, unexpired decisions are posted; entries no longer present or
-     * eligible are cancelled and forgotten.
+     * eligible are cancelled and forgotten. Returns false if the snapshot has to be requested again.
      */
-    public static void sync(Context context, JSONObject snapshot) {
-        if (context == null || snapshot == null) return;
+    static boolean sync(Context context, JSONObject snapshot, int read) {
         long nowMs = System.currentTimeMillis();
         List<Candidate> desired = select(snapshot, nowMs);
         synchronized (LOCK) {
+            if (!TRACKER.apply(read)) return false;
             restore(context);
             Tracker.Plan plan = TRACKER.plan(desired, nowMs);
             NotificationManager manager = context.getSystemService(NotificationManager.class);
@@ -91,19 +102,22 @@ public final class PhoneInboxNotifications {
                 for (Candidate candidate : plan.fresh) post(context, manager, candidate);
             }
             save(context);
+            return true;
         }
     }
 
     /**
      * Posts the entries the daemon says this phone has not shown yet. Takes down errands that were
      * since answered, replaced or read elsewhere, and leaves other updates alone.
-     * Returns the keys of those now posted, so the daemon records a delivery only for them.
+     * Returns the keys of those now posted, so the daemon records a delivery only for them, or null
+     * if the entries have to be requested again.
      */
-    static List<String> show(Context context, JSONObject pending) {
+    static List<String> show(Context context, JSONObject pending, int read) {
         long nowMs = System.currentTimeMillis();
         List<Candidate> wanted = select(pending, nowMs);
         List<String> posted = new ArrayList<>();
         synchronized (LOCK) {
+            if (!TRACKER.apply(read)) return null;
             restore(context);
             TRACKER.dropExpired(nowMs);
             NotificationManager manager = context.getSystemService(NotificationManager.class);
@@ -123,22 +137,37 @@ public final class PhoneInboxNotifications {
 
     /**
      * Android removes every notification on a reboot or app update. This puts back the ones the
-     * owner has neither opened nor dismissed, because the daemon counts them as shown.
+     * owner has neither opened nor dismissed, because the daemon counts them as shown. Errands wait
+     * for {@link #restoreErrands}, as they may have been answered elsewhere in the meantime.
      */
     static void repost(Context context) {
         synchronized (LOCK) {
-            restore(context);
-            TRACKER.dropExpired(System.currentTimeMillis());
-            NotificationManager manager = context.getSystemService(NotificationManager.class);
-            if (canPost(manager)) {
-                for (Tracker.Entry entry : TRACKER.entriesSnapshot()) {
-                    if (entry.closed) continue;
-                    TRACKER.remove(entry.key);
-                    post(context, manager, entry.candidate());
-                }
-            }
-            save(context);
+            store(context).edit().putBoolean(STORED_RESTORE, true).commit();
+            repost(context, false);
         }
+    }
+
+    /** Puts errands back once {@link HandoffWorker} has checked them, or could not reach the daemon. */
+    static void restoreErrands(Context context) {
+        synchronized (LOCK) {
+            if (!store(context).getBoolean(STORED_RESTORE, false)) return;
+            repost(context, true);
+            store(context).edit().remove(STORED_RESTORE).commit();
+        }
+    }
+
+    private static void repost(Context context, boolean errands) {
+        restore(context);
+        TRACKER.dropExpired(System.currentTimeMillis());
+        NotificationManager manager = context.getSystemService(NotificationManager.class);
+        if (canPost(manager)) {
+            for (Tracker.Entry entry : TRACKER.entriesSnapshot()) {
+                if (entry.closed || entry.errand != errands) continue;
+                TRACKER.remove(entry.key);
+                post(context, manager, entry.candidate());
+            }
+        }
+        save(context);
     }
 
     static void dismissed(Context context, String key) {
@@ -161,6 +190,7 @@ public final class PhoneInboxNotifications {
 
     private static void clear(Context context, boolean errandsOnly) {
         synchronized (LOCK) {
+            TRACKER.apply(TRACKER.beginRead());
             restore(context);
             NotificationManager manager = context.getSystemService(NotificationManager.class);
             for (Tracker.Entry entry : TRACKER.entriesSnapshot()) {
@@ -307,8 +337,7 @@ public final class PhoneInboxNotifications {
     private static void restore(Context context) {
         if (restored) return;
         restored = true;
-        String stored = context.getSharedPreferences(STORE, Context.MODE_PRIVATE)
-            .getString(STORED_ENTRIES, null);
+        String stored = store(context).getString(STORED_ENTRIES, null);
         if (stored == null) return;
         try {
             TRACKER.restore(new JSONArray(stored));
@@ -318,8 +347,11 @@ public final class PhoneInboxNotifications {
     }
 
     private static void save(Context context) {
-        context.getSharedPreferences(STORE, Context.MODE_PRIVATE).edit()
-            .putString(STORED_ENTRIES, TRACKER.stored().toString()).commit();
+        store(context).edit().putString(STORED_ENTRIES, TRACKER.stored().toString()).commit();
+    }
+
+    private static SharedPreferences store(Context context) {
+        return context.getSharedPreferences(STORE, Context.MODE_PRIVATE);
     }
 
     private static String actionLabel(Action action) {
@@ -584,6 +616,18 @@ public final class PhoneInboxNotifications {
 
         private final LinkedHashMap<String, Entry> entries = new LinkedHashMap<>();
         private final LinkedHashMap<String, Target> targets = new LinkedHashMap<>();
+        private int applied;
+
+        synchronized int beginRead() {
+            return applied;
+        }
+
+        /** Claims the only response that may be applied to the state its request began from. */
+        synchronized boolean apply(int read) {
+            if (read != applied) return false;
+            applied++;
+            return true;
+        }
 
         synchronized Plan plan(List<Candidate> desired, long nowMs) {
             LinkedHashMap<String, Candidate> desiredByKey = new LinkedHashMap<>();

@@ -928,9 +928,15 @@ public class SecureCredentialPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void beginPhoneInboxRead(PluginCall call) {
+        call.resolve(new JSObject().put("read", PhoneInboxNotifications.beginRead()));
+    }
+
+    @PluginMethod
     public void syncPhoneInboxNotifications(PluginCall call) {
         JSObject snapshot = call.getObject("snapshot");
-        if (snapshot == null) {
+        Integer read = call.getInt("read");
+        if (snapshot == null || read == null) {
             call.reject("Invalid phone inbox snapshot", "INVALID_ARGUMENT");
             return;
         }
@@ -942,8 +948,8 @@ public class SecureCredentialPlugin extends Plugin {
             return;
         }
         controlTimer.post(() -> {
-            PhoneInboxNotifications.sync(getContext(), value);
-            call.resolve(new JSObject().put("synced", true));
+            boolean synced = PhoneInboxNotifications.sync(getContext(), value, read);
+            call.resolve(new JSObject().put("synced", synced));
         });
     }
 

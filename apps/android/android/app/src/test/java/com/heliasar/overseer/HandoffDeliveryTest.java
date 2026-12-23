@@ -74,7 +74,8 @@ public class HandoffDeliveryTest {
     @Test public void reportsOnlyTheInboxNotificationsItPosted() throws Exception {
         String inbox = "/v1/android/devices/self/inbox-notifications";
         response = "{\"items\":[],\"pendingDecisions\":[]}";
-        HandoffWorker.deliverInbox(client, device, pending -> {
+        HandoffWorker.deliverInbox(client, device, () -> 3, (pending, read) -> {
+            assertEquals(3, (int) read);
             assertTrue(pending.has("pendingDecisions"));
             events.add("show");
             return List.of("item:one");
@@ -84,8 +85,28 @@ public class HandoffDeliveryTest {
 
         events.clear();
         // Notifications are turned off, so nothing was shown and the daemon keeps it pending.
-        HandoffWorker.deliverInbox(client, device, pending -> List.of());
+        HandoffWorker.deliverInbox(client, device, () -> 0, (pending, read) -> List.of());
         assertEquals(List.of("GET " + inbox), events);
+    }
+
+    @Test public void asksAgainForAnInboxThatChangedWhileTheResponseWasOnItsWay() throws Exception {
+        String inbox = "/v1/android/devices/self/inbox-notifications";
+        response = "{}";
+        PhoneInboxNotifications.Tracker shown = new PhoneInboxNotifications.Tracker();
+        List<String> late = new ArrayList<>(List.of("another worker"));
+        assertTrue(HandoffWorker.deliverInbox(client, device, shown::beginRead, (pending, read) -> {
+            if (!late.isEmpty()) {
+                late.clear();
+                assertTrue(shown.apply(shown.beginRead()));
+            }
+            return shown.apply(read) ? List.of("card:one:2") : null;
+        }));
+        assertEquals(List.of("GET " + inbox, "GET " + inbox,
+            "POST " + inbox + "/ack {\"keys\":[\"card:one:2\"]}"), events);
+
+        events.clear();
+        assertFalse(HandoffWorker.deliverInbox(client, device, shown::beginRead, (pending, read) -> null));
+        assertFalse(events.stream().anyMatch(event -> event.startsWith("POST")));
     }
 
     @Test public void refusesPathsAndOtherPushDataBeforeMakingRequests() {
