@@ -281,6 +281,7 @@ type SavedCalendarEvent = Readonly<{ start?: string; end?: string }>;
 export type ActiveOutboundErrandSession = PendingOutboundCallContext & {
   phoneSessionId: string;
   savedEvent?: SavedCalendarEvent;
+  calendarAttempted?: boolean;
   connectedAt: string;
   ending?: boolean;
   escalated: boolean;
@@ -1188,6 +1189,7 @@ function buildFallbackConstraints(
     goal: string;
     policy?: PhoneErrandPolicy | null;
     checkStatusFirst?: boolean;
+    mayAlreadyStand?: boolean;
   },
 ): string[] {
   const nameRule =
@@ -1223,10 +1225,20 @@ function buildFallbackConstraints(
     ];
   if (checkStatusRule.length) return [...checkStatusRule, nameRule, enquiryLimits];
   const policyRules = formatPolicyPromptConstraints(options?.policy, targetLanguage);
+  const earlierCallRule = !options.mayAlreadyStand
+    ? []
+    : targetLanguage === "es-ES"
+      ? [
+          "Ya hubo una llamada a este local por este mismo recado y no quedó claro si guardaron o apuntaron algo. Averígualo antes de pedir nada. Si lo tienen, el recado se resuelve con eso: nunca añadas otra reserva ni otro pedido. Si no tienen nada, sigue adelante con lo autorizado. Si no pueden saberlo, no pidas nada nuevo y déjalo pendiente para la clienta.",
+        ]
+      : [
+          "This venue already had a call about this same errand, and it is unclear whether they kept or noted anything. Find out before asking for anything. If they have it, settle the errand with that: never add another booking or order. If they have nothing, go ahead as authorized. If they cannot tell, ask for nothing new and leave it for the owner.",
+        ];
 
   if (targetLanguage === "es-ES") {
     return [
       ...checkStatusRule,
+      ...earlierCallRule,
       nameRule,
       ...policyRules,
       "Nunca inventes preferencias, direcciones ni autorizaciones de pago no confirmadas.",
@@ -1236,6 +1248,7 @@ function buildFallbackConstraints(
   }
   return [
     ...checkStatusRule,
+    ...earlierCallRule,
     nameRule,
     ...policyRules,
     "Never invent unconfirmed preferences, addresses, or payment authorizations.",
@@ -1414,6 +1427,22 @@ function agreedTerms(outcome: OutboundCallOutcome): string | undefined {
   return outcome.classification === "declined" ? undefined : outcome.acceptedTermsSummary;
 }
 
+/** What the errand's calls may have left standing, now that another one has ended. */
+function standingAfterCall(
+  { brief, commitmentLocked }: PhoneErrandRecord,
+  { standing }: PhoneOutcomeExtraction,
+  review: import("@overseer/provider-openai").ErrandReview | null | undefined,
+  calendarAttempted: boolean | undefined,
+): PhoneErrandBriefSnapshot["earlierCommitment"] {
+  // Errands from before this was recorded were locked for a commitment.
+  const earlier = brief?.earlierCommitment ?? (commitmentLocked ? "made" : undefined);
+  if (earlier === "made" || standing === "made") return "made";
+  // Saving an event means the caller took something as settled.
+  if (standing === "possible" || calendarAttempted) return "possible";
+  if (earlier === "possible" && review?.commitment !== "none") return "possible";
+  return standing ?? earlier;
+}
+
 /** A high priority notifies the owner. Skip that while the errand carries on by itself. */
 const resultPriority = ({ state }: PhoneErrandRecord) =>
   state === "scheduled_retry" || state === "awaiting_venue_callback" || state === "dialing"
@@ -1500,6 +1529,7 @@ function briefToSnapshot(
   options?: {
     ownerInstructions?: readonly string[];
     checkStatusFirst?: boolean;
+    earlierCommitment?: PhoneErrandBriefSnapshot["earlierCommitment"];
     orderOrDetailsOverride?: string;
     pendingDialReason?: PhoneErrandBriefSnapshot["pendingDialReason"];
   },
@@ -1533,6 +1563,7 @@ function briefToSnapshot(
         }
       : {}),
     ...(options?.checkStatusFirst ? { checkStatusFirst: true } : {}),
+    ...(options?.earlierCommitment ? { earlierCommitment: options.earlierCommitment } : {}),
     ...(options?.pendingDialReason ? { pendingDialReason: options.pendingDialReason } : {}),
   };
 }
@@ -2158,6 +2189,7 @@ type InboundCallbackSessionState = {
   attemptedMatch?: boolean;
   startedAt: string;
   savedEvent?: SavedCalendarEvent;
+  calendarAttempted?: boolean;
 };
 
 /**
@@ -2498,6 +2530,8 @@ export class OutboundErrandOrchestrator {
           } as const;
         }
 
+        const attempting = inbound ?? boundActive;
+        if (attempting) attempting.calendarAttempted = true;
         const effectKey = `calendar_upsert:${errandId}`;
         const nowIso = this.#now().toISOString();
         const claim = this.#store.claimEffect(
@@ -2940,6 +2974,7 @@ export class OutboundErrandOrchestrator {
       disposition === "cancel",
       card.cardId,
       disposition === "status",
+      true,
     );
     return {
       ...response,
@@ -2981,6 +3016,7 @@ export class OutboundErrandOrchestrator {
     cancel: boolean,
     decisionKey: string,
     statusOnly = false,
+    answersCallQuestion = false,
   ): Promise<{
     resumed: boolean;
     action: "dialing" | "scheduled_retry" | "cancelled" | "updated" | "ignored";
@@ -3014,15 +3050,22 @@ export class OutboundErrandOrchestrator {
       return { resumed: true, action: "cancelled", note: "Errand cancelled per owner answer." };
     }
 
-    // Persist owner answer onto the errand brief and enforce check-status-first when uncertain/locked.
+    // The owner's Yes to a question from a call keeps its authority, unless that call clearly
+    // settled something. While that is in doubt, the caller asks the venue before booking.
+    const earlier = errand.brief?.earlierCommitment;
+    const keepsAuthority =
+      answersCallQuestion && !statusOnly && (earlier === "none" || earlier === "possible");
     const mustCheckStatusFirst =
-      statusOnly ||
-      errand.state === "awaiting_venue_callback" ||
-      errand.state === "uncertain" ||
-      errand.commitmentLocked ||
-      errand.brief?.checkStatusFirst === true;
+      !keepsAuthority &&
+      (statusOnly ||
+        errand.state === "awaiting_venue_callback" ||
+        errand.state === "uncertain" ||
+        errand.commitmentLocked ||
+        errand.brief?.checkStatusFirst === true);
     const updatedErrand = this.#persistOwnerAnswerOnErrand(errandId, cleanAnswer, {
       checkStatusFirst: mustCheckStatusFirst,
+      // Errands from before this was recorded say nothing about their earlier calls.
+      earlierCommitment: earlier ?? "possible",
     });
     if (!updatedErrand) return { resumed: false, action: "ignored" };
 
@@ -4658,6 +4701,9 @@ export class OutboundErrandOrchestrator {
             details: active.brief.orderOrDetails,
             constraints: active.brief.fallbackConstraints,
             ownerDecisions: this.#store.getErrand(active.errandId)?.brief?.ownerInstructions,
+            mayAlreadyStand:
+              !active.checkStatusFirst &&
+              this.#store.getErrand(active.errandId)?.brief?.earlierCommitment === "possible",
             turns,
             prices: quoteCandidates(turns, active.brief.mandate),
             conditions: active.brief.mandate?.requested?.some(
@@ -4754,16 +4800,24 @@ export class OutboundErrandOrchestrator {
         createdAt: nowIso,
       };
 
+      const earlierCommitment = standingAfterCall(
+        existingErrand,
+        extraction,
+        review,
+        active.calendarAttempted,
+      );
       const nextBriefSnapshot = existingErrand.brief
         ? {
             ...existingErrand.brief,
             pendingDialReason: undefined,
+            earlierCommitment,
             ...(extraction.classification === "uncertain" && shouldLockCommitment
               ? { checkStatusFirst: true }
               : {}),
           }
         : briefToSnapshot(active.brief, {
             checkStatusFirst: extraction.classification === "uncertain" && shouldLockCommitment,
+            earlierCommitment,
           });
 
       const attemptRecord = this.#store.commitAttempt(attemptInput, outcome, {
@@ -5258,6 +5312,17 @@ export class OutboundErrandOrchestrator {
         outcome,
         {
           alternatePhones: updatedAltPhones,
+          ...(matchedErrand.brief && {
+            brief: {
+              ...matchedErrand.brief,
+              earlierCommitment: standingAfterCall(
+                matchedErrand,
+                extraction,
+                review,
+                inboundState?.calendarAttempted,
+              ),
+            },
+          }),
           state: extraction.errandState,
           outcomeClassification: extraction.classification,
           acceptedTerms: mergedTerms,
@@ -5728,8 +5793,8 @@ export class OutboundErrandOrchestrator {
         dialReason,
         checkStatusFirst:
           dialReason === "missed_callback" ||
-          errand.commitmentLocked ||
-          errand.brief?.checkStatusFirst === true,
+          errand.brief?.checkStatusFirst === true ||
+          (errand.commitmentLocked && (errand.brief?.earlierCommitment ?? "made") === "made"),
         incrementRetryCount: !isNonRetryDial,
       });
       if (dialStatus === "dialed") {
@@ -5913,7 +5978,10 @@ export class OutboundErrandOrchestrator {
   #persistOwnerAnswerOnErrand(
     errandId: string,
     cleanAnswer: string,
-    options?: { checkStatusFirst?: boolean },
+    options?: {
+      checkStatusFirst: boolean;
+      earlierCommitment: PhoneErrandBriefSnapshot["earlierCommitment"];
+    },
   ): PhoneErrandRecord | undefined {
     const existing = this.#store.getErrand(errandId);
     if (!existing) return undefined;
@@ -5923,7 +5991,10 @@ export class OutboundErrandOrchestrator {
       ? {
           ...existing.brief,
           ownerInstructions: nextInstructions,
-          ...(options?.checkStatusFirst ? { checkStatusFirst: true } : {}),
+          ...(options && {
+            checkStatusFirst: options.checkStatusFirst || undefined,
+            earlierCommitment: options.earlierCommitment,
+          }),
         }
       : existing.brief;
     return this.#store.updateErrand(errandId, {
@@ -6214,6 +6285,7 @@ export class OutboundErrandOrchestrator {
         phoneLineSettings: settings,
       });
       const officialBusiness = errand.brief?.officialBusiness ?? false;
+      const earlierCommitment = errand.brief?.earlierCommitment;
       const baseOrderOrDetails = errand.brief?.orderOrDetails ?? errand.goal;
       const ownerNotes = [
         ...(errand.brief?.ownerInstructions ?? []),
@@ -6278,6 +6350,7 @@ export class OutboundErrandOrchestrator {
           mandate: errand.brief?.mandate,
           policy: errand.policy,
           checkStatusFirst: options.checkStatusFirst,
+          mayAlreadyStand: earlierCommitment === "possible",
         }),
         sourcesConsulted: [],
         evidenceSummary: [],
@@ -6379,6 +6452,7 @@ export class OutboundErrandOrchestrator {
           ),
           ownerInstructions: errand.brief?.ownerInstructions,
           checkStatusFirst: options.checkStatusFirst,
+          earlierCommitment,
         }),
         updatedAt: nowIso,
       });
@@ -6497,7 +6571,12 @@ export class OutboundErrandOrchestrator {
       }
     | undefined
   > {
-    if (errand.commitmentLocked || errand.brief?.checkStatusFirst || errand.brief?.theUsual)
+    if (
+      errand.commitmentLocked ||
+      errand.brief?.checkStatusFirst ||
+      errand.brief?.earlierCommitment === "possible" ||
+      errand.brief?.theUsual
+    )
       return undefined;
     const alternates = errand.policy?.alternateVenues;
     if (!errand.policy?.allowAlternateVenues || !alternates || alternates.length === 0) {
@@ -6541,6 +6620,7 @@ export class OutboundErrandOrchestrator {
             orderOrDetails: errand.brief.orderOrDetails,
             phoneNumber: altPhone,
             checkStatusFirst: false,
+            earlierCommitment: undefined,
             pendingDialReason: "alternate_venue",
           }
         : null,

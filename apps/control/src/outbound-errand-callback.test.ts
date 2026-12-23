@@ -1017,10 +1017,11 @@ describe("Owner mid-call & post-disconnect resume (chat, decision card, owner ph
       allowFreeText: true,
       createdAt: "2026-12-19T10:05:00.000Z",
     });
-    // Mark errand uncertain + commitmentLocked to verify check-status-first injection on resume!
+    // A clear commitment keeps the resumed call to a status check.
     orch.store.updateErrand(dialed.errandId, {
       state: "uncertain",
       commitmentLocked: true,
+      brief: { ...orch.getErrand(dialed.errandId)!.brief!, earlierCommitment: "made" },
     });
 
     const accepted = await orch.answerDecisionCard({
