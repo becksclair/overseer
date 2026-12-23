@@ -167,9 +167,11 @@ function mountFixture(width = 393, height = 852) {
   const modes: [string, boolean | undefined][] = [];
   const attention: unknown[] = [];
   const fields: unknown[] = [];
+  const meterClosures: boolean[] = [];
   let time = 0;
   const shell = mountCallShell({
     ...(parts as unknown as Record<keyof typeof parts, HTMLElement>),
+    onMeterClose: () => meterClosures.push(parts.meter.hidden),
     attention: [
       { element: approval as unknown as HTMLElement, kind: "review" },
       { element: question as unknown as HTMLElement, kind: "question" },
@@ -185,6 +187,7 @@ function mountFixture(width = 393, height = 852) {
   return {
     ...parts,
     root,
+    meterClosures,
     document,
     question,
     approval,
@@ -294,7 +297,7 @@ test("the keyboard cannot swap a tablet layout while someone types", () => {
 });
 
 test("the meter shows this call's cost and forgets it afterwards", () => {
-  const { shell, document, cost, costNote } = mountFixture();
+  const { shell, document, meter, meterClosures, cost, costNote } = mountFixture();
   const update = (value: unknown) =>
     document.dispatch("overseer-usage-updated", { detail: { rollup: value } });
   shell.trackCost(call);
@@ -312,7 +315,11 @@ test("the meter shows this call's cost and forgets it afterwards", () => {
     "Estimated cost so far $0.18",
   ]);
 
+  shell.setPhase("ending");
+  expect([meter.hidden, cost.hidden, cost.textContent]).toEqual([false, false, "~$0.18"]);
+  expect(meterClosures).toEqual([]);
   shell.setPhase("idle");
+  expect(meterClosures).toEqual([true]);
   expect([cost.hidden, cost.textContent, costNote.textContent]).toEqual([true, "", ""]);
 });
 

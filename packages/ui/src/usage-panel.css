@@ -685,6 +685,10 @@
   }
 }
 
+body:has(.usage-panel[data-scope="call"]:not([hidden])) .call-cost-toast {
+  display: none;
+}
+
 .call-cost-toast {
   box-sizing: border-box;
   display: flex;

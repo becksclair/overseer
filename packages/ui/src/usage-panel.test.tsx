@@ -479,6 +479,13 @@ const callRollup: CallUsageRollup = {
   updatedAt: "2026-12-17T12:00:00.000Z",
 };
 
+test("the open receipt changes its label but keeps its charges after hangup", () => {
+  expect(callStatement(callRollup, "ended")).toEqual({
+    ...callStatement(callRollup),
+    eyebrow: "Call ended",
+  });
+});
+
 test("the current call has its own scope, separate from the month", () => {
   const callApi: UsagePanelApi = { ...noopApi, getCall: async () => callRollup };
   const html = renderToStaticMarkup(

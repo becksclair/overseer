@@ -328,8 +328,14 @@ export function UsagePanel({
   initialScopeRef.current = initialScope;
   const [selected, setSelected] = useState<UsageRowId>("voice");
 
-  const sessionId = currentCall?.voiceSessionId;
-  const callId = currentCall?.logicalCallId;
+  const [openReceipt, setOpenReceipt] = useState<UsageCurrentCall>();
+  useEffect(() => {
+    if (!active) setOpenReceipt(undefined);
+    else if (currentCall) setOpenReceipt(scope === "call" ? currentCall : undefined);
+  }, [active, currentCall, scope]);
+  const receipt = currentCall ?? (active ? openReceipt : undefined);
+  const sessionId = receipt?.voiceSessionId;
+  const callId = receipt?.logicalCallId;
   const callKey = api.getCall && sessionId && callId ? JSON.stringify([sessionId, callId]) : "";
   const viewingCall = scope === "call" && callKey !== "";
   const [call, setCall] = useState<{ key: string; rollup?: CallUsageRollup; error?: string }>(
@@ -447,7 +453,7 @@ export function UsagePanel({
   const callRollup = call.key === callKey ? call.rollup : undefined;
   const callError = call.key === callKey ? call.error : undefined;
   const statement = viewingCall
-    ? callRollup && callStatement(callRollup)
+    ? callRollup && callStatement(callRollup, currentCall ? "current" : "ended")
     : monthRollup && monthStatement(monthRollup);
   const error = viewingCall ? callError : loadError;
   const busy = viewingCall ? callLoading : loading;
@@ -458,15 +464,19 @@ export function UsagePanel({
       void refreshUsage(selectedMonth || undefined);
     }
   };
-  const note = viewingCall
-    ? "This is an estimate so far, and the final receipt can change after hangup. Recorded call usage also counts toward its month, so don't add the two totals."
-    : callKey
-      ? "Recorded usage from the current call counts toward the month it happened in."
-      : undefined;
+  const note =
+    !currentCall && callKey
+      ? "This call has ended. Late charges can still change its receipt and the monthly total."
+      : viewingCall
+        ? "This is an estimate so far, and the final receipt can change after hangup. Recorded call usage also counts toward its month, so don't add the two totals."
+        : callKey
+          ? "Recorded usage from the current call counts toward the month it happened in."
+          : undefined;
 
   return (
     <aside
       className={className ? `${className} usage-panel` : "usage-panel"}
+      data-scope={viewingCall ? "call" : "month"}
       aria-labelledby="usage-panel-title"
       hidden={!active}
     >

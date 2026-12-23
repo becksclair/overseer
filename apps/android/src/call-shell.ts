@@ -46,6 +46,7 @@ export function mountCallShell(options: {
   orb: HTMLElement;
   name: HTMLElement;
   meter: HTMLElement;
+  onMeterClose: () => void;
   time: HTMLElement;
   cost: HTMLElement;
   /** Spoken qualifiers for the cost, such as an estimate. */
@@ -200,6 +201,7 @@ export function mountCallShell(options: {
         clock = startedAt = undefined;
         call = undefined;
         options.meter.hidden = true;
+        options.onMeterClose();
         returnFocus = false;
         setCost();
       }

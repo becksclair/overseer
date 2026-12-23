@@ -295,7 +295,10 @@ export function monthStatement(rollup: MonthlyUsageRollup): UsageStatement {
   };
 }
 
-export function callStatement(rollup: CallUsageRollup): UsageStatement {
+export function callStatement(
+  rollup: CallUsageRollup,
+  state: "current" | "ended" = "current",
+): UsageStatement {
   const { bySurface, voice: time } = rollup;
   const video = time.videoActiveSeconds ?? 0;
   const brain = combine([bySurface.brain, bySurface.compaction, bySurface.ephemeral]);
@@ -317,7 +320,7 @@ export function callStatement(rollup: CallUsageRollup): UsageStatement {
   }
   const recorded = time.providerSessionCount > 0 || rollup.byProviderModel.length > 0;
   return {
-    eyebrow: "Current call",
+    eyebrow: state === "current" ? "Current call" : "Call ended",
     total: usageAmount(rollup.totalCostUsd, rollup.costBasis),
     source: costSource(rollup.costBasis),
     coverage: coverageNote(rollup.costBasis),

@@ -955,7 +955,6 @@ window.addEventListener("keydown", (event) => {
 
 function onVoicePhaseChanged() {
   callShell.setPhase(voiceCall.phase);
-  if (voiceCall.phase === "ending" || voiceCall.phase === "idle") publishUsageCall();
   voiceOrb.setDrawerOpen(chatDrawer.dataset.open === "true" && !callShell.inCall);
   renderActivity();
   renderConnectionBadge();
@@ -1594,6 +1593,7 @@ callShell = mountCallShell({
   orb: $("#orb"),
   name: $("#halo-name"),
   meter: $("#call-meter"),
+  onMeterClose: publishUsageCall,
   time: $("#call-time"),
   cost: $("#call-cost"),
   costNote: $("#call-cost-note"),
