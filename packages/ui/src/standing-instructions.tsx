@@ -4,7 +4,7 @@ import {
   type StandingInstructionChange,
 } from "@overseer/protocol";
 import { ChevronLeft, Plus } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { Button } from "./button.tsx";
 
 export type StandingInstructionsApi = {
@@ -29,6 +29,8 @@ export function StandingInstructionsPanel({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [offline, setOffline] = useState(false);
+  const panel = useRef<HTMLElement>(null);
+  const opener = useRef<string>(undefined);
 
   useEffect(() => {
     if (busy) return;
@@ -70,7 +72,25 @@ export function StandingInstructionsPanel({
     };
   }, [api, busy]);
 
+  // Opening an editor removes the button that did it, so put the keyboard back afterwards.
+  useEffect(() => {
+    if (editor || busy || !opener.current) return;
+    const target =
+      panel.current?.querySelector<HTMLElement>(`[data-opens="${opener.current}"]`) ??
+      panel.current?.querySelector<HTMLElement>('[data-opens="add"]');
+    opener.current = undefined;
+    target?.focus();
+  }, [editor, busy]);
+
+  function onKeyDown(event: KeyboardEvent) {
+    if (event.key !== "Escape" || !editor || event.nativeEvent.isComposing) return;
+    // Leave the editor before the settings around it.
+    event.preventDefault();
+    if (!busy) open();
+  }
+
   function open(next?: Editor) {
+    if (next) opener.current = next.mode === "add" ? "add" : `${next.mode}-${next.rule.id}`;
     setError("");
     setEditor(next);
     setText(next?.mode === "edit" ? next.rule.text : "");
@@ -100,7 +120,12 @@ export function StandingInstructionsPanel({
     editor.mode !== "add" &&
     !rows?.some((row) => row.id === editor.rule.id && row.revision === editor.rule.revision);
   return (
-    <aside className={className + " standing-panel"} aria-labelledby="standing-title">
+    <aside
+      ref={panel}
+      className={className + " standing-panel"}
+      aria-labelledby="standing-title"
+      onKeyDown={onKeyDown}
+    >
       <div className="standing-heading">
         <Button variant="ghost" size="icon" aria-label="Back to settings" onClick={onBack}>
           <ChevronLeft />
@@ -114,7 +139,7 @@ export function StandingInstructionsPanel({
       {offline && <p role="status">Couldn’t load the latest instructions. Retrying…</p>}
       {error && <p role="alert">{error}</p>}
       {rows && !editor && (
-        <Button disabled={busy} onClick={() => open({ mode: "add" })}>
+        <Button data-opens="add" disabled={busy} onClick={() => open({ mode: "add" })}>
           <Plus /> Add instruction
         </Button>
       )}
@@ -179,7 +204,7 @@ export function StandingInstructionsPanel({
               >
                 Confirm deletion
               </Button>
-              <Button variant="ghost" disabled={busy} onClick={() => open()}>
+              <Button autoFocus variant="ghost" disabled={busy} onClick={() => open()}>
                 Cancel
               </Button>
             </div>
@@ -189,6 +214,7 @@ export function StandingInstructionsPanel({
                 <Button
                   variant="outline"
                   size="sm"
+                  data-opens={`edit-${rule.id}`}
                   disabled={busy}
                   onClick={() => open({ mode: "edit", rule })}
                 >
@@ -197,6 +223,7 @@ export function StandingInstructionsPanel({
                 <Button
                   variant="ghost"
                   size="sm"
+                  data-opens={`delete-${rule.id}`}
                   disabled={busy}
                   onClick={() => open({ mode: "delete", rule })}
                 >

@@ -3,7 +3,6 @@ import {
   E164_PHONE_NUMBER_PATTERN,
   PHONE_LINE_MAX_OWNER_NUMBERS,
   phoneLinePassphraseInputSchema,
-  phoneLineSettingsSchema,
   phoneLineSettingsUpdateSchema,
   type PersonaVoiceOption,
   type PhoneLineAudioBackend,
@@ -11,6 +10,7 @@ import {
   type PhoneLineSettings,
   type PhoneLineSettingsUpdate,
 } from "@overseer/protocol";
+import { phoneLineDraftProblem, readPhoneLineSettings } from "@overseer/ui/phone-line-problem";
 
 type ControlResponse =
   | { available: true; body: unknown }
@@ -187,7 +187,7 @@ export function phoneLineSettingsForm(io: {
   let epoch = 0;
 
   const show = (body: unknown, busy = false): PhoneLineSettings => {
-    const setting = phoneLineSettingsSchema.parse(body);
+    const setting = readPhoneLineSettings(body);
     current = setting;
     io.render(phoneLineSettingsView(setting, busy));
     return setting;
@@ -226,9 +226,7 @@ export function phoneLineSettingsForm(io: {
     try {
       payload = buildPhoneLineUpdatePayload(current.revision, draft, options);
     } catch (error) {
-      const message =
-        error instanceof Error ? error.message : "Check Phone Line settings values and try again.";
-      io.note(message, true);
+      io.note(phoneLineDraftProblem(error), true);
       return undefined;
     }
     epoch += 1;

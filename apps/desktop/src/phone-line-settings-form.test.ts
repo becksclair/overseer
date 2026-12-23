@@ -199,6 +199,30 @@ describe("buildPhoneLineUpdatePayload", () => {
 });
 
 describe("phoneLineSettingsForm", () => {
+  test("explains a refused draft in a sentence and sends nothing", async () => {
+    const notes: Array<{ text: string; isError?: boolean }> = [];
+    let puts = 0;
+    const form = phoneLineSettingsForm({
+      get: async () => ({ available: true, body: baseSetting() }),
+      put: async () => {
+        puts++;
+        return { available: true, body: baseSetting() };
+      },
+      render: () => {},
+      note: (text, isError) => notes.push({ text, isError }),
+      clearPassphraseInput: () => {},
+    });
+    await form.load();
+    await form.save(baseDraft({ kateSurname: " " }));
+    expect(notes.at(-1)).toEqual({
+      text: "Enter Kate's surname, up to 64 characters.",
+      isError: true,
+    });
+    await form.save(baseDraft({ passphraseInput: "!!!!" }));
+    expect(notes.at(-1)?.text).toStartWith("Use at least 4 letters or numbers");
+    expect(puts).toBe(0);
+  });
+
   test("loads, saves, keeps, clears, and reloads on revision conflict", async () => {
     const views: PhoneLineSettingsView[] = [];
     const notes: Array<{ text: string; isError?: boolean }> = [];

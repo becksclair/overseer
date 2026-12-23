@@ -21,6 +21,7 @@
     "./analysis-mode-sound": "./src/analysis-mode-sound.ts",
     "./analysis-mode-audio-gate": "./src/analysis-mode-audio-gate.ts",
     "./operator-picker": "./src/operator-picker.ts",
+    "./phone-line-problem": "./src/phone-line-problem.ts",
     "./voice-defaults": "./src/voice-defaults.ts",
     "./voice-defaults-form": "./src/voice-defaults-form.ts",
     "./chat": "./src/chat/timeline.tsx",

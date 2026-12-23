@@ -43,7 +43,7 @@
   height: auto;
   max-height: none;
   min-width: 0;
-  padding: 22px max(var(--settings-pad), env(safe-area-inset-right))
+  padding: 22px max(var(--settings-gutter, var(--settings-pad)), env(safe-area-inset-right))
     calc(32px + env(safe-area-inset-bottom)) max(var(--settings-pad), env(safe-area-inset-left));
   overflow: auto;
   overflow-wrap: anywhere;
@@ -616,5 +616,878 @@
   .settings-section-list .ui-menu-item[aria-current] {
     outline: 2px solid Highlight;
     outline-offset: -2px;
+  }
+}
+
+/* Secondary pages: the open rows, type and dividers of Voice & replies. */
+:root[data-settings-page]:not([data-settings-page="voice"], [data-settings-page="usage"]) {
+  /* Keep a label within reach of its control on a wide window. */
+  --settings-gutter: max(
+    var(--settings-pad),
+    calc(100vw - var(--settings-rail) - var(--settings-pad) - 760px)
+  );
+}
+/* A shrunken column would paint its last controls over the page's bottom inset. */
+:root[data-settings-page] :is(.devices-panel, .plugins-panel) > * {
+  flex: none;
+}
+:root[data-settings-page] .devices-panel {
+  gap: 0;
+}
+:root[data-settings-page]
+  :is(.devices-panel__heading, .plugins-panel__heading, .onepassword-panel__heading) {
+  margin: 0 0 13px;
+  min-height: 44px;
+}
+:root[data-settings-page]
+  :is(.devices-panel, .plugins-panel, .standing-panel)
+  :is(input, textarea, select, button):focus-visible {
+  outline: 2px solid var(--halo-accent);
+  outline-offset: 2px;
+}
+
+/* Sections */
+:root[data-settings-page]
+  :is(
+    .phone-line-card,
+    .owner-face-section,
+    .onepassword-card,
+    .plugin-card,
+    .marketplace-card,
+    .enrollment-card,
+    .plugins-form
+  ) {
+  border: 0;
+  border-radius: 0;
+  padding: 0;
+  background: none;
+}
+:root[data-settings-page] :is(.phone-line-form, .phone-line-card, .onepassword-panel__body) {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  margin: 0;
+}
+:root[data-settings-page] .phone-line-card {
+  padding-block: 20px 30px;
+}
+:root[data-settings-page] .phone-line-form > .phone-line-card:first-child {
+  padding-top: 6px;
+}
+:root[data-settings-page]
+  :is(
+    .phone-line-card,
+    .plugins-section__header,
+    .onepassword-card__header,
+    .device-list-heading,
+    .enrollment-card__copy
+  )
+  h3,
+:root[data-settings-page] .connection-form legend {
+  margin: 0;
+  padding: 0;
+  color: var(--halo-ink);
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: -0.025em;
+}
+:root[data-settings-page]
+  :is(
+    .phone-line-card__sub,
+    .plugins-section__sub,
+    .onepassword-card__sub,
+    .onepassword-field__hint,
+    .device-list-heading p,
+    .enrollment-card__copy p,
+    .device-row__copy span,
+    .connection-choice small,
+    .plugin-card__meta,
+    .marketplace-card__url,
+    .marketplace-entry__copy p,
+    .phone-audio-status__detail,
+    .onepassword-test-row__meta,
+    .chat-preferences-note
+  ),
+:root[data-settings-page] :is(.devices-panel, #settings-panel) .settings-note,
+:root[data-settings-page] .standing-panel > p:not([role="alert"]),
+:root[data-settings-page] .standing-panel small {
+  color: var(--halo-muted);
+  font-size: 14px;
+  line-height: 1.45;
+}
+:root[data-settings-page] .devices-panel > .settings-note {
+  margin: 0 0 8px;
+}
+
+/* Rows */
+:root[data-settings-page] .phone-line-field:not([hidden]),
+:root[data-settings-page] .connection-form > label {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr);
+  align-items: center;
+  gap: 6px 16px;
+  min-height: var(--settings-row);
+  padding-block: 6px;
+  border-bottom: 1px solid var(--halo-line);
+}
+:root[data-settings-page]
+  :is(.phone-line-field, .phone-line-toggle, .phone-line-field-label, .onepassword-field),
+:root[data-settings-page] .phone-line-field > span:first-child,
+:root[data-settings-page] .connection-form > label {
+  color: var(--halo-ink);
+  font-size: var(--settings-type);
+  font-weight: 450;
+  line-height: 1.35;
+  letter-spacing: -0.01em;
+  --ui-select-size: var(--settings-type);
+}
+:root[data-settings-page]
+  :is(.phone-line-card, .chat-preferences)
+  .ui-select-trigger
+  > .ui-select-current {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  text-align: right;
+}
+:root[data-settings-page] .phone-line-toggle:not([hidden]) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-height: var(--settings-row);
+  padding: 10px 0;
+  border: 0;
+  border-bottom: 1px solid var(--halo-line);
+  border-radius: 0;
+  background: none;
+}
+:root[data-settings-page] :is(.phone-line-surnames, .phone-line-answering-row) {
+  display: block;
+}
+:root[data-settings-page] :is(.phone-line-field-group, .phone-line-toggle-group) {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  padding: 0;
+  border: 0;
+  border-bottom: 1px solid var(--halo-line);
+}
+:root[data-settings-page]
+  :is(.phone-line-field-group, .phone-line-toggle-group)
+  :is(.phone-line-field, .phone-line-toggle) {
+  border-bottom: 0;
+}
+:root[data-settings-page] :is(.phone-line-field-group, .phone-line-toggle-group) > .settings-note {
+  padding-bottom: 14px;
+}
+:root[data-settings-page] .phone-line-field-group > .phone-line-field-label {
+  padding-top: 16px;
+}
+:root[data-settings-page] :is(.phone-number-add, .phone-passphrase-row) {
+  align-items: center;
+  gap: 8px;
+  padding-block: 10px 16px;
+}
+:root[data-settings-page] .phone-number-list {
+  gap: 0;
+}
+:root[data-settings-page] .phone-number-item {
+  min-height: 52px;
+  padding: 4px 0;
+  border: 0;
+  border-bottom: 1px solid var(--halo-line);
+  border-radius: 0;
+  background: none;
+  font-size: 15px;
+}
+:root[data-settings-page] .phone-number-item code {
+  font-size: 15px;
+  font-variant-numeric: tabular-nums;
+}
+:root[data-settings-page] .phone-number-item--empty {
+  color: var(--halo-muted);
+}
+.phone-line-problem {
+  margin: 0;
+  padding-bottom: 14px;
+  color: var(--halo-red);
+  font-size: 14px;
+  line-height: 1.45;
+}
+
+/* Fields */
+:root[data-settings-page]
+  :is(.phone-line-card, .connection-form, .onepassword-card, .plugins-form, .standing-panel)
+  :is(input:not([type="checkbox"], [type="radio"]), textarea),
+:root[data-settings-page] .plugin-card__tier select {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  min-height: 46px;
+  margin: 0;
+  padding: 10px 13px;
+  color: var(--halo-ink);
+  background: var(--halo-lift);
+  border: 1px solid var(--halo-edge);
+  border-radius: 11px;
+  /* Smaller text makes iOS zoom the page on focus. */
+  font: 450 16px/1.35 var(--t3-font-sans);
+}
+:root[data-settings-page]
+  :is(.phone-line-card, .connection-form, .onepassword-card, .plugins-form)
+  ::placeholder {
+  color: var(--halo-muted);
+  opacity: 1;
+}
+:root[data-settings-page] .phone-line-card input[aria-invalid="true"] {
+  border-color: var(--halo-red);
+}
+
+/* One emphasized action per form, beside quiet and destructive ones. */
+:root[data-settings-page]:not([data-settings-page="voice"], [data-settings-page="usage"])
+  :is(.devices-panel, .plugins-panel, .standing-panel, .settings-panel, #settings-panel)
+  :is(
+    .button,
+    .ui-button,
+    .phone-audio-status__action,
+    :where(.phone-number-item, .phone-number-add, .phone-passphrase-row, .phone-line-form) > button
+  ) {
+  min-height: 44px;
+  padding: 9px 15px;
+  color: var(--halo-ink);
+  background: none;
+  border: 1px solid var(--halo-edge);
+  border-radius: 11px;
+  box-shadow: none;
+  backdrop-filter: none;
+  font: 550 15px/1.25 var(--t3-font-sans);
+}
+:root[data-settings-page]:not([data-settings-page="voice"], [data-settings-page="usage"])
+  :is(.devices-panel, .plugins-panel, .standing-panel, .settings-panel, #settings-panel)
+  :is(.ui-button--ghost, :where(.phone-number-item) > button) {
+  color: var(--halo-accent);
+  border-color: transparent;
+}
+:root[data-settings-page]:not([data-settings-page="voice"], [data-settings-page="usage"])
+  :is(.devices-panel, .plugins-panel, .standing-panel, .settings-panel, #settings-panel)
+  :is(.ui-button--default, .button--primary) {
+  color: var(--halo-on);
+  background: var(--halo-accent);
+  border-color: transparent;
+  font-weight: 650;
+}
+:root[data-settings-page]:not([data-settings-page="voice"], [data-settings-page="usage"])
+  :is(.devices-panel, .plugins-panel, .standing-panel, .settings-panel, #settings-panel)
+  :is(.ui-button--destructive, .button--danger, .danger) {
+  color: var(--halo-red);
+  border-color: var(--t3-danger-border);
+}
+:root[data-settings-page]:not([data-settings-page="voice"], [data-settings-page="usage"])
+  :is(.devices-panel, .plugins-panel, .standing-panel, .settings-panel, #settings-panel)
+  .ui-button--icon {
+  width: 44px;
+  padding: 0;
+  color: var(--halo-soft);
+  border-radius: 50%;
+}
+@media (hover: hover) {
+  :root[data-settings-page]:not([data-settings-page="voice"], [data-settings-page="usage"])
+    :is(.devices-panel, .plugins-panel, .standing-panel, .settings-panel, #settings-panel)
+    :is(.button, .ui-button):not(.ui-button--default, .button--primary, :disabled):hover {
+    background: var(--t3-row-hover);
+  }
+  :root[data-settings-page]:not([data-settings-page="voice"], [data-settings-page="usage"])
+    :is(.devices-panel, .plugins-panel, .standing-panel, .settings-panel, #settings-panel)
+    :is(.ui-button--default, .button--primary):not(:disabled):hover {
+    background: color-mix(in srgb, var(--halo-accent) 88%, var(--halo-ink));
+  }
+}
+:root[data-settings-page]
+  :is(.devices-panel, .plugins-panel, .standing-panel)
+  :is(.button, button):disabled {
+  opacity: 0.5;
+}
+:root[data-settings-page] :is(.devices-panel, .plugins-panel, .standing-panel) .ui-button svg {
+  flex: none;
+  width: 18px;
+  height: 18px;
+}
+
+/* Switches outside the forms that glass.css already covers */
+:root[data-settings-page] :is(.plugin-card__switch, .onepassword-switch, #owner-face-sharing) {
+  min-width: 44px;
+  min-height: 44px;
+  align-items: center;
+  justify-content: flex-end;
+}
+:root[data-settings-page]
+  :is(.plugin-card__switch, .onepassword-switch, #owner-face-sharing)
+  input[type="checkbox"] {
+  appearance: none;
+  position: relative;
+  flex: none;
+  width: 36px;
+  height: 21px;
+  min-height: 21px;
+  margin: 0;
+  border: 0;
+  border-radius: 999px;
+  background: #716578;
+  cursor: pointer;
+}
+:root[data-settings-page]
+  :is(.plugin-card__switch, .onepassword-switch, #owner-face-sharing)
+  input[type="checkbox"]::before {
+  content: "";
+  position: absolute;
+  inset-block-start: 3px;
+  inset-inline-start: 3px;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  background: white;
+}
+:root[data-settings-page]
+  :is(.plugin-card__switch, .onepassword-switch, #owner-face-sharing)
+  input[type="checkbox"]:checked {
+  background: var(--glass-berry);
+}
+:root[data-settings-page]
+  :is(.plugin-card__switch, .onepassword-switch, #owner-face-sharing)
+  input[type="checkbox"]:checked::before {
+  inset-inline-start: 18px;
+}
+:root[data-settings-page]
+  :is(.plugin-card__switch, .onepassword-switch, #owner-face-sharing)
+  input[type="checkbox"]:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* Notices and states. Red stays with failures, amber marks what needs attention. */
+:root[data-settings-page]
+  :is(
+    .plugins-panel__error,
+    .plugins-panel__status,
+    .onepassword-panel__error,
+    .onepassword-panel__status,
+    .plugins-events-callout,
+    .plugin-event-sub__error,
+    .phone-line-banner,
+    .phone-line-card__warn
+  ):not([hidden]) {
+  padding: 12px 14px;
+  border-radius: 11px;
+  font-size: 15px;
+  line-height: 1.45;
+}
+:root[data-settings-page] :is(.onepassword-panel__error, .onepassword-panel__status) {
+  margin-bottom: 14px;
+}
+:root[data-settings-page] :is(.plugins-events-callout, .phone-line-card__warn),
+:root[data-settings-page] :is(.plugin-pill--warn, .onepassword-pill--warn) {
+  color: var(--halo-amber);
+  background: color-mix(in srgb, var(--halo-amber) 9%, var(--halo-bg));
+  border: 1px solid color-mix(in srgb, var(--halo-amber) 45%, var(--halo-bg));
+}
+:root[data-settings-page] .phone-line-card__warn:not([hidden]) {
+  margin: 12px 0;
+}
+:root[data-settings-page] :is(.plugins-events-callout, .plugins-events-callout strong) {
+  font-size: 14px;
+}
+:root[data-settings-page] :is(.plugin-pill, .onepassword-pill, .owner-face-badge) {
+  padding: 3px 9px;
+  font-size: 13px;
+  line-height: 1.3;
+}
+:root[data-settings-page] :is(.plugins-empty, .devices-empty) {
+  padding: 18px 0;
+  color: var(--halo-muted);
+  background: none;
+  border: 0;
+  border-radius: 0;
+  font-size: 15px;
+  text-align: left;
+}
+:root[data-settings-page] .phone-audio-status {
+  display: block;
+  position: relative;
+  padding: 14px 0 14px 20px;
+  background: none;
+  border: 0;
+  border-bottom: 1px solid var(--halo-line);
+  border-radius: 0;
+}
+:root[data-settings-page] .phone-audio-status::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 22px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--halo-edge);
+}
+:root[data-settings-page] .phone-audio-status[data-tone="ready"]::before {
+  background: var(--halo-blue);
+}
+:root[data-settings-page] .phone-audio-status[data-tone="action"]::before {
+  background: var(--halo-amber);
+}
+:root[data-settings-page] .phone-audio-status__title {
+  color: var(--halo-ink);
+  font-size: var(--settings-type);
+  font-weight: 600;
+  line-height: 1.4;
+}
+:root[data-settings-page] .phone-line-card > .phone-audio-status__action {
+  align-self: start;
+  margin-block: 14px 8px;
+}
+
+/* The shared glass layer clears its host's paint. This form's save matches the other pages. */
+:root[data-settings-page] #save-phone-line-settings {
+  background: var(--halo-accent) !important;
+}
+#save-phone-line-settings > canvas {
+  display: none;
+}
+
+/* Phone line: the save result stays in view beside the fields it is about. */
+:root[data-settings-page] .phone-line-actions {
+  position: sticky;
+  bottom: calc(-32px - env(safe-area-inset-bottom));
+  z-index: 1;
+  padding-block: 14px calc(14px + env(safe-area-inset-bottom));
+  background: var(--halo-bg);
+  border-top: 1px solid var(--halo-line);
+}
+:root[data-settings-page] .phone-line-card:has(+ .phone-line-actions) {
+  padding-bottom: 0;
+}
+:root[data-settings-page] .phone-line-answering-row > .phone-line-field:last-child {
+  border-bottom: 0;
+}
+:root[data-settings-page] .phone-line-section__note[data-error="true"],
+:root[data-settings-page] #phone-line-settings-result[data-error="true"] {
+  color: var(--halo-red);
+}
+:root[data-settings-page] #phone-line-settings-result:not(:empty) {
+  position: sticky;
+  /* Reach through the page's bottom padding so nothing scrolls past below the message. */
+  bottom: calc(-32px - env(safe-area-inset-bottom));
+  min-height: 0;
+  margin: 0;
+  padding-block: 12px calc(16px + env(safe-area-inset-bottom));
+  border-top: 1px solid var(--halo-line);
+  background: var(--halo-bg);
+  font-size: 15px;
+}
+:root[data-settings-page="phone-line"] :is(.phone-line-panel, #settings-panel) {
+  scroll-padding-bottom: 96px;
+}
+
+/* Camera and pairing */
+:root[data-settings-page="camera"] #camera-settings-form:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+}
+#camera-settings-form legend {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+:root[data-settings-page="camera"] .settings-panel #camera-settings-form label {
+  border: 0;
+}
+:root[data-settings-page="camera"] .settings-panel #camera-settings-form label:not(:first-of-type) {
+  /* The live camera note belongs to the switch above the source picker. */
+  order: 1;
+  border-top: 1px solid var(--halo-line);
+}
+:root[data-settings-page="camera"] .settings-panel #camera-settings-form .ui-select-field {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr);
+}
+:root[data-settings-page="camera"] #camera-settings-form .settings-note {
+  padding-bottom: 14px;
+}
+:root[data-settings-page="camera"] #settings-camera-follow-note {
+  order: 2;
+}
+:root[data-settings-page="camera"] .owner-face-section {
+  gap: 12px;
+  padding-top: 24px;
+  border-top: 1px solid var(--halo-line);
+}
+:root[data-settings-page="camera"] #owner-face-sharing:not([hidden]) {
+  display: flex;
+  gap: 16px;
+}
+:root[data-settings-page="camera"] #owner-face-share {
+  order: 1;
+}
+:root[data-settings-page="pairing"] [data-settings-page="pairing"] .settings-note {
+  max-width: 60ch;
+  margin: 0 0 18px;
+}
+
+/* Paired devices */
+:root[data-settings-page] .enrollment-card {
+  display: grid;
+  grid-template: repeat(4, auto) 1fr / minmax(0, 1fr) 240px;
+  justify-items: start;
+  gap: 12px 28px;
+  padding-bottom: 28px;
+  text-align: left;
+}
+:root[data-settings-page] .enrollment-card > * {
+  grid-column: 1;
+}
+:root[data-settings-page] .enrollment-card > :is(.qr-frame, .qr-placeholder) {
+  grid-area: 1 / 2 / span 5 / auto;
+  width: 100%;
+  font-size: 15px;
+}
+:root[data-settings-page] .qr-meta {
+  flex-wrap: wrap;
+  gap: 2px 14px;
+  width: auto;
+  font-size: 15px;
+  font-variant-numeric: tabular-nums;
+}
+:root[data-settings-page] .devices-panel :is(.devices-error, .device-success) {
+  margin: 0;
+  font-size: 15px;
+  line-height: 1.45;
+}
+:root[data-settings-page] :is(.device-list-section, .device-list) {
+  gap: 0;
+}
+:root[data-settings-page] .device-list-heading {
+  padding-block: 20px 10px;
+  border-top: 1px solid var(--halo-line);
+}
+:root[data-settings-page] .device-row {
+  gap: 14px;
+  padding: 12px 0;
+  border: 0;
+  border-top: 1px solid var(--halo-line);
+  border-radius: 0;
+}
+:root[data-settings-page] .device-row__icon {
+  width: 38px;
+  height: 38px;
+  color: var(--halo-accent);
+  background: var(--halo-mist);
+  border-radius: 50%;
+}
+:root[data-settings-page] .device-row__copy strong {
+  font-size: var(--settings-type);
+  font-weight: 550;
+  line-height: 1.35;
+  white-space: normal;
+}
+
+/* Connection */
+:root[data-settings-page] .connection-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  margin: 8px 0 0;
+}
+:root[data-settings-page] .connection-form fieldset {
+  gap: 0;
+}
+:root[data-settings-page] .connection-form legend {
+  margin-bottom: 6px;
+}
+:root[data-settings-page] .connection-form .connection-choice {
+  display: grid;
+  align-items: center;
+  gap: 14px;
+  padding: 13px 0;
+  background: none;
+  border: 0;
+  border-bottom: 1px solid var(--halo-line);
+  border-radius: 0;
+  font-size: var(--settings-type);
+}
+:root[data-settings-page] .connection-choice input {
+  width: 20px;
+  height: 20px;
+  margin: 0;
+  accent-color: var(--halo-accent);
+}
+:root[data-settings-page] .connection-choice:has(input:checked) strong {
+  color: var(--halo-accent);
+}
+:root[data-settings-page] .connection-form > .settings-note {
+  margin-block: 16px;
+}
+:root[data-settings-page] .connection-form > .devices-error {
+  margin-bottom: 16px;
+}
+:root[data-settings-page] .connection-form > .ui-button {
+  align-self: start;
+}
+
+/* Instructions */
+:root[data-settings-page] .standing-heading {
+  margin-bottom: 10px;
+}
+:root[data-settings-page] .standing-panel > p {
+  margin: 0 0 18px;
+}
+:root[data-settings-page] .standing-panel [role="alert"] {
+  color: var(--halo-red);
+  font-size: 15px;
+}
+:root[data-settings-page] .standing-panel > .ui-button {
+  align-self: start;
+  margin-bottom: 22px;
+}
+:root[data-settings-page] .standing-panel :is(form, form label) {
+  display: grid;
+  gap: 12px;
+}
+:root[data-settings-page] .standing-panel form {
+  padding-bottom: 24px;
+}
+:root[data-settings-page] .standing-panel form label {
+  font-size: var(--settings-type);
+}
+:root[data-settings-page] .standing-panel article {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 4px 20px;
+  align-items: center;
+  margin: 0;
+  padding-block: 14px;
+  border-top: 1px solid var(--halo-line);
+}
+:root[data-settings-page] .standing-panel article p {
+  grid-column: 1;
+  margin: 0;
+  color: var(--halo-ink);
+  font-size: var(--settings-type);
+  line-height: 1.42;
+}
+:root[data-settings-page] .standing-panel article .standing-actions {
+  grid-area: 1 / 2 / span 2 / auto;
+}
+
+/* Plugins and 1Password */
+:root[data-settings-page] .plugins-panel__body {
+  gap: 34px;
+}
+:root[data-settings-page] .plugins-section {
+  gap: 0;
+}
+:root[data-settings-page] .plugins-section__header {
+  gap: 12px;
+  padding-bottom: 14px;
+}
+:root[data-settings-page] :is(.plugins-section__header, .marketplace-card__header) {
+  flex-wrap: wrap;
+}
+:root[data-settings-page] :is(.plugins-section__header > div, .marketplace-card__title) {
+  flex: 1 1 200px;
+}
+:root[data-settings-page] .plugins-section__header .ui-button {
+  flex: none;
+}
+:root[data-settings-page] .plugins-section > :is(.plugins-panel__error, .plugins-events-callout) {
+  margin-bottom: 14px;
+}
+:root[data-settings-page] :is(.plugin-card, .marketplace-card) {
+  gap: 14px;
+  padding-block: 18px;
+  border-top: 1px solid var(--halo-line);
+}
+:root[data-settings-page] .plugin-card__icon {
+  width: 38px;
+  height: 38px;
+  color: var(--halo-accent);
+  background: var(--halo-mist);
+  border: 0;
+  border-radius: 11px;
+}
+:root[data-settings-page] :is(.plugin-card__title-row, .marketplace-card__title) strong {
+  font-size: var(--settings-type);
+  font-weight: 600;
+}
+:root[data-settings-page] .plugin-card__desc {
+  color: var(--halo-soft);
+  font-size: 15px;
+  line-height: 1.42;
+}
+:root[data-settings-page] .plugin-card__tier {
+  flex: 1 1 auto;
+  max-width: 340px;
+  color: var(--halo-ink);
+  font-size: 15px;
+  gap: 12px;
+}
+:root[data-settings-page] .plugin-card__tier span {
+  white-space: nowrap;
+}
+:root[data-settings-page] :is(.plugin-server-row, .onepassword-test-row, .onepassword-binding-row) {
+  gap: 10px;
+  padding: 12px 14px;
+  background: var(--halo-panel);
+  border: 0;
+  border-radius: 12px;
+  font-size: 15px;
+}
+:root[data-settings-page]
+  :is(
+    .plugin-server-row__error,
+    .onepassword-test-row__error,
+    .plugin-event-sub__instructions,
+    .plugin-event-sub__meta,
+    .plugin-event-sub__filter
+  ) {
+  font-size: 14px;
+  line-height: 1.45;
+}
+:root[data-settings-page] :is(.plugins-panel, .onepassword-panel) code {
+  font-size: 13px;
+}
+:root[data-settings-page] .plugin-server-row__actions {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+:root[data-settings-page] .plugin-secret-refs {
+  gap: 8px;
+  padding-top: 10px;
+}
+:root[data-settings-page] :is(.plugin-event-list, .marketplace-entries) {
+  gap: 0;
+}
+:root[data-settings-page] :is(.plugin-event-sub, .marketplace-entry) {
+  gap: 10px;
+  padding: 14px 0;
+  background: none;
+  border: 0;
+  border-top: 1px solid var(--halo-line);
+  border-radius: 0;
+}
+:root[data-settings-page] .plugin-event-sub__title strong {
+  font-size: 16px;
+}
+:root[data-settings-page] .plugins-events-origin {
+  margin-bottom: 14px;
+  padding: 0;
+  background: none;
+  border: 0;
+}
+:root[data-settings-page] .plugins-form {
+  gap: 14px;
+  padding-bottom: 18px;
+}
+:root[data-settings-page] .plugins-form label {
+  gap: 6px;
+  color: var(--halo-ink);
+  font-size: 15px;
+}
+:root[data-settings-page] .plugins-form__row {
+  align-items: center;
+  gap: 8px;
+}
+:root[data-settings-page] .onepassword-card {
+  gap: 16px;
+  padding-block: 22px;
+  border-top: 1px solid var(--halo-line);
+}
+:root[data-settings-page] .onepassword-switch {
+  gap: 10px;
+  font-size: 15px;
+}
+:root[data-settings-page] .onepassword-field {
+  gap: 8px;
+  font-size: 16px;
+}
+:root[data-settings-page] .onepassword-bindings__label {
+  color: var(--halo-ink);
+  font-size: 16px;
+}
+:root[data-settings-page] .onepassword-panel__body > .onepassword-actions {
+  gap: 10px;
+  padding-block: 6px 22px;
+}
+
+@media (max-width: 729px) {
+  /* The section picker already names these pages. */
+  :root[data-settings-page]
+    :is(.devices-panel__heading, .standing-heading):not(.plugins-panel__heading) {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    min-height: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  :root[data-settings-page] :is(.plugins-panel__heading, .onepassword-panel__heading) h2 {
+    font-size: 24px;
+  }
+  :root[data-settings-page] .connection-form > label:not(.connection-choice) {
+    grid-template-columns: minmax(0, 1fr);
+    padding-block: 12px 14px;
+  }
+  :root[data-settings-page] .enrollment-card {
+    grid-template: none / minmax(0, 1fr);
+  }
+  :root[data-settings-page] .enrollment-card > :is(.qr-frame, .qr-placeholder) {
+    grid-area: auto;
+    justify-self: center;
+    max-width: 272px;
+  }
+  :root[data-settings-page] .standing-panel article {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  :root[data-settings-page] .standing-panel article .standing-actions {
+    grid-area: auto;
+    margin-top: 6px;
+  }
+  :root[data-settings-page] .phone-line-form > button {
+    width: 100%;
+  }
+}
+@media (max-width: 359px) {
+  :root[data-settings-page] .phone-line-field:has(> input):not([hidden]) {
+    grid-template-columns: minmax(0, 1fr);
+    padding-block: 12px 14px;
+  }
+}
+@media (max-height: 480px) {
+  :root[data-settings-page] .phone-line-actions {
+    position: static;
+  }
+}
+@media (prefers-contrast: more) {
+  :root[data-settings-page]
+    :is(.phone-line-card, .owner-face-section, .plugin-card, .marketplace-card, .onepassword-card) {
+    border-top: 2px solid var(--halo-ink);
+  }
+}
+@media (forced-colors: active) {
+  :root[data-settings-page]
+    :is(.plugin-card__switch, .onepassword-switch, #owner-face-sharing)
+    input[type="checkbox"] {
+    appearance: auto;
+  }
+  :root[data-settings-page]
+    :is(.plugin-card__switch, .onepassword-switch, #owner-face-sharing)
+    input[type="checkbox"]::before {
+    content: none;
+  }
+  .phone-audio-status::before {
+    forced-color-adjust: none;
   }
 }
