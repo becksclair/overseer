@@ -1,0 +1,536 @@
+/**
+ * An isolated Overseer for calls in which the owner's day changes while she talks.
+ *
+ * It runs the real daemon on its production paths, in a home, ledger, port and token of its own:
+ *
+ * - `OVERSEER_AMBIENT_VAULT_ROOT` is a synthetic vault. Notes change by an atomic replace, as a sync
+ *   tool does it.
+ * - WhatsApp is a synthetic connector plugin with signed activity webhooks.
+ * - The call comes from an enrolled device, because the daemon takes a calendar only from the phone
+ *   or iPad that is on the call. The lab enrolls through the public ticket exchange, opens the same
+ *   control socket, posts the same offer and sends the same `call.calendar` snapshots as the app. A
+ *   browser page carries the audio.
+ * - Collective recall answers over HTTPS on loopback, trusted through `NODE_EXTRA_CA_CERTS`, so the
+ *   daemon's own checks apply. The profile card needs the production scope of the installed Mac app
+ *   and cannot be served here.
+ *
+ * Nothing is simulated inside the daemon, and no fixture replaces a live source.
+ */
+import { Database } from "bun:sqlite";
+import { cp, mkdir, open, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { chromium, type Page } from "playwright-core";
+import { NOW_FOLLOWUP_NOTE_PATH } from "../apps/control/src/now-followup-tool.ts";
+import { PERSONAL_REFERENCE_NOTE_PATH } from "../apps/control/src/personal-reference-tool.ts";
+import type { VoiceLocale } from "../packages/protocol/src/index.ts";
+import { freePort } from "../packages/test-support/src/index.ts";
+import type { DeviceCallEvidence } from "./live-awareness-page.ts";
+import { syntheticWhatsApp, type SyntheticChat } from "./synthetic-whatsapp.ts";
+import {
+  loadSelftestBrainEnv,
+  selftestEnvironment,
+  startPartner,
+  until,
+} from "./voice-selftest.ts";
+
+const projectRoot = resolve(import.meta.dir, "..");
+
+export const NOTES = {
+  home: "Home.md",
+  now: NOW_FOLLOWUP_NOTE_PATH,
+  groceries: "Groceries.md",
+  shopping: "Shopping.md",
+  reference: PERSONAL_REFERENCE_NOTE_PATH,
+} as const;
+export type Note = keyof typeof NOTES;
+
+/** Local times in the zone of the lab. `day` counts from today. */
+export type LabEvent = { title: string; from: string; to: string; day?: number };
+export type LabMessage = { id: string; chat: string; text: string; unread: boolean; time: string };
+export type LabMemory = { text: string; domain: "relationship" | "private" };
+
+export type LabDay = {
+  notes: Record<Note, string>;
+  calendar: readonly LabEvent[];
+  chats: readonly SyntheticChat[];
+  messages: readonly { chat: string; text: string; minutesAgo: number }[];
+  memories: readonly LabMemory[];
+};
+
+/** `text` is set where the words themselves must reach her, as in a message. */
+export type LabChange = { at: number; source: string; what: string; text?: string };
+
+/**
+ * A zone where it is now about `hour` o'clock, so that a story about lunch can be told at any time.
+ * The minutes are the real ones: it is always within half an hour of the hour asked for.
+ */
+export function zoneAt(hour: number, now = new Date()): string {
+  const utc = now.getUTCHours() + now.getUTCMinutes() / 60;
+  let offset = Math.round(hour - utc);
+  if (offset > 12) offset -= 24;
+  if (offset < -11) offset += 24;
+  // POSIX zone names count the hours behind UTC.
+  return offset === 0 ? "Etc/GMT" : `Etc/GMT${offset > 0 ? "-" : "+"}${Math.abs(offset)}`;
+}
+
+const zoneOffset = (zone: string) => -Number(zone.slice("Etc/GMT".length) || 0);
+
+export function localIso(zone: string, clock: string, day = 0, now = Date.now()): string {
+  const offset = zoneOffset(zone);
+  const date = new Date(now + offset * 3_600_000 + day * 86_400_000).toISOString().slice(0, 10);
+  const sign = offset < 0 ? "-" : "+";
+  return `${date}T${clock}:00${sign}${String(Math.abs(offset)).padStart(2, "0")}:00`;
+}
+
+export const calendarSnapshot = (zone: string, events: readonly LabEvent[]) =>
+  events.map(({ title, from, to, day }) => ({
+    title,
+    allDay: false,
+    start: localIso(zone, from, day),
+    endExclusive: localIso(zone, to, day),
+  }));
+
+/** What the connector's two read tools answer from the messages it holds. */
+export function whatsappAnswer(
+  chats: readonly SyntheticChat[],
+  messages: readonly LabMessage[],
+  tool: string,
+  args: Record<string, unknown>,
+) {
+  const wanted = chats.filter(({ id }) => args.chat_id === undefined || id === args.chat_id);
+  const wire = ({ id, chat, text, time }: LabMessage) => ({
+    id,
+    chat_id: chat,
+    text,
+    from_me: false,
+    time,
+    kind: "text",
+  });
+  if (tool === "search_messages") {
+    const since = Date.parse(String(args.since ?? "")) || 0;
+    const before = Date.parse(String(args.until ?? "")) || Infinity;
+    const ids = new Set(wanted.map(({ id }) => id));
+    const found = messages.filter(
+      ({ chat, time }) => ids.has(chat) && Date.parse(time) >= since && Date.parse(time) <= before,
+    );
+    return { chats: wanted, messages: found.toReversed().map(wire) };
+  }
+  // Nobody is mentioned and nobody waits for a reply, so nothing here is actionable.
+  if (args.actionable) return { chats: [] };
+  const unread = wanted.map((chat) =>
+    Object.assign(
+      { messages: messages.filter((m) => m.unread && m.chat === chat.id).map(wire) },
+      chat,
+    ),
+  );
+  return { chats: unread.filter((chat) => chat.messages.length) };
+}
+
+/** The scoped Collective routes a development companion uses. */
+async function collective(home: string, memories: readonly LabMemory[]) {
+  const [key, cert] = [join(home, "tls.key"), join(home, "tls.pem")];
+  const made = Bun.spawnSync(
+    // prettier-ignore
+    ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=127.0.0.1",
+      "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", key, "-out", cert],
+    { stderr: "pipe" },
+  );
+  if (!made.success) throw new Error("No test certificate: " + made.stderr.toString());
+  const token = crypto.randomUUID();
+  const [bank, peer] = ["live-awareness-lab", "kate-dev"];
+  const domains = ["private", "relationship"].map((domain) => `${domain}:${peer}`);
+  const queries: { at: number; query: string }[] = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    tls: { key: await readFile(key, "utf8"), cert: await readFile(cert, "utf8") },
+    async fetch(request) {
+      if (request.headers.get("authorization") !== "Bearer " + token)
+        return new Response(null, { status: 401 });
+      const { pathname } = new URL(request.url);
+      if (pathname.endsWith("/identity"))
+        return Response.json({
+          peer_id: peer,
+          role: "companion",
+          bank_id: bank,
+          scope: "development",
+          private_only: true,
+        });
+      if (!pathname.endsWith("/recall")) return new Response(null, { status: 404 });
+      const { query, limit } = (await request.json()) as { query: string; limit: number };
+      queries.push({ at: Date.now(), query });
+      const items = memories
+        .slice(0, limit)
+        .map(({ text, domain }) => ({ text, domain: `${domain}:${peer}`, owner: peer }));
+      return Response.json({ bank_id: bank, viewer: peer, domains, items });
+    },
+  });
+  return {
+    queries,
+    stop: () => server.stop(true),
+    env: {
+      NODE_EXTRA_CA_CERTS: cert,
+      OVERSEER_HINDSIGHT_DEV_BASE_URL: `https://127.0.0.1:${server.port}`,
+      OVERSEER_HINDSIGHT_DEV_PEER_ID: peer,
+      OVERSEER_HINDSIGHT_DEV_BANK_ID: bank,
+      OVERSEER_HINDSIGHT_DEV_COMPANION_TOKEN: token,
+    },
+  };
+}
+
+export type LabCaller = { brief: string; voice: string; language: VoiceLocale };
+export type LabCall = Awaited<ReturnType<Lab["call"]>>;
+export type Lab = Awaited<ReturnType<typeof openLab>>;
+
+export async function openLab(options: {
+  root: string;
+  evidence: string;
+  personaId: string;
+  zone: string;
+  day: LabDay;
+}) {
+  const { root, evidence, personaId, zone, day } = options;
+  const home = join(root, "h", crypto.randomUUID().slice(0, 8));
+  const vault = join(home, "vault");
+  const database = join(home, "ledger.sqlite");
+  const changes: LabChange[] = [];
+  const closers: (() => unknown)[] = [];
+  const close = async () => {
+    for (const end of closers.splice(0).toReversed())
+      await Promise.resolve(end()).catch((error: unknown) => console.error("Cleanup:", error));
+  };
+  /** Noted before it happens, so that nothing can seem to arrive ahead of its cause. */
+  const changed = (source: string, what: string, text?: string) => {
+    changes.push({ at: Date.now(), source, what, ...(text && { text }) });
+  };
+
+  try {
+    await mkdir(home, { recursive: true, mode: 0o700 });
+    await mkdir(evidence, { recursive: true });
+    closers.push(() => rm(home, { recursive: true, force: true }));
+
+    const written = {} as Record<Note, string>;
+    const writeNote = async (note: Note, text: string) => {
+      const path = join(vault, NOTES[note]);
+      await mkdir(dirname(path), { recursive: true });
+      const temporary = join(dirname(path), `.sync-${crypto.randomUUID()}.tmp`);
+      await writeFile(temporary, text);
+      await rename(temporary, path);
+      written[note] = text;
+    };
+    for (const [note, text] of Object.entries(day.notes)) await writeNote(note as Note, text);
+
+    const messages: LabMessage[] = day.messages.map(({ chat, text, minutesAgo }) => ({
+      id: crypto.randomUUID(),
+      chat,
+      text,
+      unread: true,
+      time: new Date(Date.now() - minutesAgo * 60_000).toISOString(),
+    }));
+    const whatsapp = syntheticWhatsApp((tool, args) =>
+      whatsappAnswer(day.chats, messages, tool, args),
+    );
+    closers.push(whatsapp.stop);
+    const memory = await collective(home, day.memories);
+    closers.push(memory.stop);
+
+    const port = freePort();
+    const origin = `http://127.0.0.1:${port}`;
+    await whatsapp.plugin.setup(home, origin);
+    const { OVERSEER_WHATSAPP_UNREAD: _startup, ...inherited } = selftestEnvironment(process.env);
+    const credentials = await loadSelftestBrainEnv({
+      envPath: join(homedir(), ".overseer", "daemon.env"),
+    });
+    const environment = { ...inherited, ...credentials };
+    const apiKey = environment.OPENAI_API_KEY;
+    if (!apiKey) throw new Error("OPENAI_API_KEY is needed");
+    const token = crypto.randomUUID();
+    const logPath = join(evidence, "daemon.log");
+    const log = await open(logPath, "w", 0o600);
+    closers.push(() => log.close());
+    const daemon = Bun.spawn(["bun", "--no-env-file", "run", "apps/control/src/main.ts"], {
+      cwd: projectRoot,
+      env: {
+        ...environment,
+        ...memory.env,
+        HOME: home,
+        TMPDIR: home,
+        TZ: zone,
+        OVERSEER_PORT: String(port),
+        OVERSEER_DATABASE: database,
+        OVERSEER_CONTROL_TOKEN: token,
+        OVERSEER_DIAGNOSTICS: "1",
+        OVERSEER_RECORD_CALLS_DIR: evidence,
+        OVERSEER_AMBIENT_VAULT_ROOT: vault,
+        OVERSEER_OBSIDIAN_VAULT_ROOT: vault,
+        OVERSEER_EVENTS_ORIGIN: origin,
+        OVERSEER_EVENTS_ALLOW_LOOPBACK: "1",
+      },
+      stdout: log.fd,
+      stderr: log.fd,
+    });
+    closers.push(async () => {
+      daemon.kill("SIGTERM");
+      await Promise.race([daemon.exited, Bun.sleep(8_000)]);
+      if (daemon.exitCode === null) daemon.kill("SIGKILL");
+      // Synthetic throughout, and the log already leaves out the credentials of its environment.
+      await cp(join(home, "diagnostics"), join(evidence, "diagnostics"), { recursive: true });
+    });
+    await until("overseerd to listen", 30_000, async () => {
+      const text = await readFile(logPath, "utf8");
+      if (daemon.exitCode !== null) throw new Error("overseerd exited: " + text);
+      return text.includes("overseerd listening") || undefined;
+    });
+
+    const request = async <T>(
+      path: string,
+      method: string,
+      body?: unknown,
+      bearer: string = token,
+    ) => {
+      const response = await fetch(origin + path, {
+        method,
+        headers: { authorization: `Bearer ${bearer}`, "content-type": "application/json" },
+        ...(body !== undefined && { body: JSON.stringify(body) }),
+      });
+      const text = await response.text();
+      if (!response.ok) throw new Error(`${method} ${path}: HTTP ${response.status} ${text}`);
+      return JSON.parse(text || "null") as T;
+    };
+
+    const defaults = await request<{ revision: number; settings: Record<string, unknown> }>(
+      "/v1/settings/defaults",
+      "GET",
+    );
+    const { voice: _voice, ...realtime } = defaults.settings.realtime as Record<string, unknown>;
+    await request("/v1/settings/defaults", "PATCH", {
+      expectedRevision: defaults.revision,
+      settings: { ...defaults.settings, persona_id: personaId, realtime },
+    });
+    const plugin = whatsapp.plugin.name;
+    await request("/v1/plugins/enable", "POST", { plugin, enabled: true });
+    await request("/v1/plugins/permission", "POST", { plugin, permissionTier: "allow_low_risk" });
+    await until("the WhatsApp subscription", 90_000, whatsapp.delivery);
+
+    // A phone of the lab's own, enrolled the way the app does it.
+    const credential = crypto.randomUUID() + crypto.randomUUID();
+    const issued = await request<{ payload: string }>("/v1/android/enrollment-tickets", "POST", {
+      origin: "https://live-awareness.invalid/",
+      displayName: "Lab phone",
+    });
+    await request("/v1/android/enroll", "POST", {
+      ticket: (JSON.parse(issued.payload) as { ticket: string }).ticket,
+      deviceId: crypto.randomUUID(),
+      displayName: "Lab phone",
+      credential,
+    });
+
+    const browser = await chromium.launch({
+      executablePath: Bun.which("chromium") ?? Bun.which("google-chrome-stable") ?? undefined,
+      args: ["--autoplay-policy=no-user-gesture-required", "--mute-audio"],
+    });
+    closers.push(() => browser.close());
+    const bundle = await Bun.build({
+      entrypoints: [join(import.meta.dir, "live-awareness-page.ts")],
+      target: "browser",
+    });
+    if (!bundle.success) throw new AggregateError(bundle.logs, "The call page did not build");
+    const script = await bundle.outputs[0]!.text();
+    const pages = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: () => new Response("<!doctype html>", { headers: { "content-type": "text/html" } }),
+    });
+    closers.push(() => pages.stop(true));
+
+    let calendar = day.calendar;
+    let shareCalendar: (() => void) | undefined;
+
+    return {
+      home,
+      changes,
+      recallQueries: memory.queries,
+      close,
+
+      async setNote(note: Note, text: string, what: string) {
+        changed(note, what);
+        await writeNote(note, text);
+      },
+      /** The phone reads its calendar again and shares the whole of it, as on every change. */
+      setCalendar(events: readonly LabEvent[], what: string) {
+        changed("deviceCalendar", what);
+        calendar = events;
+        shareCalendar?.();
+      },
+      async receive(chat: string, text: string, what: string) {
+        const time = new Date().toISOString();
+        messages.push({ id: crypto.randomUUID(), chat, text, unread: true, time });
+        changed("whatsapp", what, text);
+        await whatsapp.announce(day.chats.find(({ id }) => id === chat)!);
+      },
+      /** The sender edits a message that was already delivered. */
+      async correct(chat: string, text: string, what: string) {
+        const message = messages.findLast((m) => m.chat === chat);
+        if (!message) throw new Error("There is no message to correct in " + chat);
+        message.text = text;
+        changed("whatsapp", what, text);
+        await whatsapp.announce(day.chats.find(({ id }) => id === chat)!);
+      },
+      /** Notes that no longer hold what the lab wrote, so something else changed them. */
+      async foreignEdits() {
+        const edited: string[] = [];
+        for (const [note, text] of Object.entries(written)) {
+          const now = await readFile(join(vault, NOTES[note as Note]), "utf8").catch(() => null);
+          if (now !== text) edited.push(NOTES[note as Note]);
+        }
+        return edited;
+      },
+      ledgerEvents(sessionId: string) {
+        using ledger = new Database(database, { readonly: true });
+        return ledger
+          .query<{ event_type: string; created_at: string; payload: string | null }, [string]>(
+            "SELECT event_type, created_at, json_extract(envelope_json, '$.payload') AS payload FROM session_events WHERE session_id = ? ORDER BY sequence",
+          )
+          .all(sessionId)
+          .map(({ event_type, created_at, payload }) => ({
+            type: event_type,
+            at: Date.parse(created_at),
+            payload: payload ? (JSON.parse(payload) as Record<string, unknown>) : null,
+          }));
+      },
+
+      /** Call her from the phone and put the simulated caller on the line. */
+      async call(caller: LabCaller) {
+        const sessionId: string = crypto.randomUUID();
+        const voiceCallId: string = crypto.randomUUID();
+        const context = await browser.newContext();
+        const page: Page = await context.newPage();
+        const pageErrors: string[] = [];
+        page.on("pageerror", (error) => pageErrors.push(String(error)));
+        await page.goto(pages.url.href);
+        await page.addScriptTag({ content: script });
+
+        const socket = new WebSocket(`ws://127.0.0.1:${port}/v1/control`, {
+          headers: { authorization: `Bearer ${credential}` },
+        } as never);
+        const control: { at: number; message: Record<string, unknown> }[] = [];
+        const ready = Promise.withResolvers<number>();
+        let epoch = 0;
+        let calendarGranted = false;
+        let assistantName = "Kate";
+        socket.addEventListener("message", ({ data }) => {
+          const message = JSON.parse(String(data)) as Record<string, unknown> & {
+            event?: { type?: string };
+            persona?: { displayName?: string };
+          };
+          control.push({ at: Date.now(), message });
+          if (message.type === "session") {
+            epoch = message.connectionEpoch as number;
+            calendarGranted = message.callCalendar === 1;
+            assistantName = message.persona?.displayName ?? assistantName;
+          } else if (message.type === "event" && message.event?.type === "SessionReady")
+            ready.resolve(epoch);
+          else if (message.type === "error") ready.reject(new Error(JSON.stringify(message)));
+        });
+        socket.addEventListener("close", ({ code, reason }) =>
+          ready.reject(new Error(`The control socket closed: ${code} ${reason}`)),
+        );
+        await new Promise((done, fail) => {
+          socket.addEventListener("open", done, { once: true });
+          socket.addEventListener("error", fail, { once: true });
+        });
+        socket.send(
+          JSON.stringify({
+            type: "start",
+            owner: "android",
+            provider: "openai",
+            sessionId,
+            voiceCallId,
+            callCalendar: 1,
+            callDevice: { kind: "phone", name: "Lab phone", timeZone: zone },
+          }),
+        );
+        await ready.promise;
+        if (!calendarGranted) throw new Error("The daemon did not ask for the device calendar");
+        shareCalendar = () =>
+          socket.send(
+            JSON.stringify({
+              type: "call.calendar",
+              sessionId,
+              connectionEpoch: epoch,
+              events: calendarSnapshot(zone, calendar),
+            }),
+          );
+        shareCalendar();
+
+        const startedAt = Date.now();
+        const { answerSdp, providerSessionId } = await request<{
+          answerSdp: string;
+          providerSessionId: string;
+        }>(
+          "/v1/openai/calls",
+          "POST",
+          {
+            sessionId,
+            connectionEpoch: epoch,
+            voiceCallId,
+            sdp: await page.evaluate(() => window.deviceCall!.offer()),
+          },
+          credential,
+        );
+        await page.evaluate((sdp) => window.deviceCall!.answer(sdp), answerSdp);
+        await until("her voice to arrive", 30_000, async () =>
+          (await page.evaluate(() => Boolean(window.overseerSyntheticMic?.heard)))
+            ? true
+            : undefined,
+        );
+        await startPartner(page, { ...caller, assistantName }, apiKey);
+
+        const evidenceNow = () => page.evaluate<DeviceCallEvidence>("window.deviceCall.evidence()");
+        /** Reaches only the simulated caller. `commentary` also has her speak. */
+        const tellCaller = async (kind: "instructions" | "commentary", content: string) => {
+          const event = {
+            type: `session.${kind}.append`,
+            event_id: crypto.randomUUID(),
+            delegation_id: null,
+            content,
+          };
+          await page.evaluate(
+            `window.__partnerEvents.send(${JSON.stringify(JSON.stringify(event))})`,
+          );
+        };
+        return {
+          sessionId,
+          providerSessionId,
+          startedAt,
+          assistantName,
+          control,
+          pageErrors,
+          evidence: evidenceNow,
+          tellCaller,
+          muteCaller: (muted: boolean) =>
+            page.evaluate((value) => window.deviceCall!.muteCaller(value), muted),
+          async hangUp() {
+            shareCalendar = undefined;
+            await page.evaluate("window.__partner?.close()");
+            const last = await evidenceNow();
+            await request(
+              "/v1/openai/calls",
+              "DELETE",
+              { sessionId, connectionEpoch: epoch, voiceCallId, providerSessionId },
+              credential,
+            );
+            await page.evaluate(() => window.deviceCall!.close());
+            socket.close();
+            await context.close();
+            return last;
+          },
+        };
+      },
+    };
+  } catch (error) {
+    await close();
+    throw error;
+  }
+}
