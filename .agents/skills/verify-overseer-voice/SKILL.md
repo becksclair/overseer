@@ -334,6 +334,22 @@ and owner delivery. Diagnose failures against the original request. After a
 behavior change recheck affected interactions on unseen variations. An old
 recording can diagnose a problem but cannot prove a new voice performance.
 
+### Changing context during a call
+
+`bun run voice:awareness --persona sky|marta --scenario <id>` places a real call while the
+owner's calendar, notes or WhatsApp change (`--list` shows the scenarios, `--file` runs one kept
+outside the repository). It runs on Linux and macOS without the desktop app: an isolated daemon,
+an enrolled synthetic phone in a headless browser and a GPT-Live caller. Each run is one call or
+two, about two minutes each. `past-midnight` picks the time zone in which midnight comes next and
+waits for it, less than an hour.
+
+`private/report.json` holds what the recorded events settle. A `review` is not a pass, and
+`experience` stays unverified. Give a fresh listener the `listener/` directory and nothing else.
+Its `instructions.md` is the whole brief. After the first verdict send `private/reconcile.md`.
+If a check was wrong, fix it and replay the call with `--recheck <run>/private`.
+
+The owner's profile card needs the production scope of the installed Mac app, so it is absent.
+
 ### Phone errand harness
 
 Use `bun scripts/phone-price-eval.ts` with the relevant scene or a withheld

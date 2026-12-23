@@ -1,0 +1,182 @@
+import { describe, expect, test } from "bun:test";
+import {
+  awarenessChecks,
+  deliveries,
+  secretLeaks,
+  unpromptedStarts,
+  type AwarenessFacts,
+} from "./live-awareness-checks.ts";
+import {
+  calendarSnapshot,
+  nextZoneAt,
+  whatsappAnswer,
+  zoneAt,
+  type LabChange,
+} from "./live-awareness-lab.ts";
+import type { Appended } from "./live-awareness-tap.ts";
+
+const line = "- Now: 15:00: Lunch (was: 14:00: Lunch)";
+const update = (at: number, over: Partial<Appended> = {}): Appended => ({
+  at,
+  providerSessionId: "live_1",
+  kind: "thinking",
+  eventId: `e${at}`,
+  content: "Calendar.\n" + line,
+  ...over,
+});
+const moved: LabChange = {
+  at: 10_000,
+  source: "deviceCalendar",
+  what: "Lunch moved",
+  reaches: [["Now: ", "15:00", "Lunch"]],
+};
+const facts = (over: Partial<AwarenessFacts> = {}): AwarenessFacts => ({
+  changes: [moved],
+  appended: [update(11_000)],
+  acknowledged: new Set((over.appended ?? [update(11_000)]).map(({ eventId }) => eventId)),
+  assistantSpeech: [{ startAt: 1_000, endAt: 4_000 }],
+  callerSpeech: [{ startAt: 5_000, endAt: 8_000 }],
+  quiet: [],
+  requested: 0,
+  ledger: [],
+  ...over,
+});
+const status = (over: Partial<AwarenessFacts>, id: string) =>
+  awarenessChecks(facts(over)).find((check) => check.id === id)?.status;
+
+describe("facts of an awareness call", () => {
+  test("a change is delivered by an acknowledged private append that states it afterwards", () => {
+    expect(status({}, "delivered-1")).toBe("pass");
+    expect(status({ appended: [update(9_000)] }, "delivered-1")).toBe("fail");
+    expect(status({ acknowledged: new Set() }, "delivered-1")).toBe("fail");
+    expect(
+      status({ appended: [update(11_000, { content: "Now: 14:30: Lunch" })] }, "delivered-1"),
+    ).toBe("fail");
+  });
+
+  // The first smoke call passed on an echo of the conversation that happened to follow the change.
+  test("an echo of the conversation is not a delivery", () => {
+    const echo = update(11_000, { kind: "instructions" });
+    expect(status({ appended: [echo] }, "delivered-1")).toBe("fail");
+    expect(status({ appended: [echo] }, "no-speech-from-update")).toBe("unverified");
+  });
+
+  test("fragments spread over two lines do not state a fact", () => {
+    const content = "- Now: 15:00: Dentist\n- 14:00: Lunch";
+    expect(status({ appended: [update(11_000, { content })] }, "delivered-1")).toBe("fail");
+  });
+
+  test("a change with two facts is delivered with the later one", () => {
+    const changes = [{ ...moved, reaches: [["milk"], ["coffee"]] }];
+    const appended = [update(11_000, { content: "milk" }), update(14_000, { content: "coffee" })];
+    expect(deliveries(facts({ changes, appended }))[0]!.reachedAt).toBe(14_000);
+    expect(status({ changes, appended: appended.slice(0, 1) }, "delivered-1")).toBe("fail");
+  });
+
+  test("speech that an update starts in a quiet stretch fails", () => {
+    const quiet = [{ from: 9_000, to: 50_000 }];
+    const speaks = [
+      { startAt: 6_000, endAt: 8_000 },
+      { startAt: 13_000, endAt: 15_000 },
+    ];
+    expect(status({ quiet }, "silent-while-quiet")).toBe("pass");
+    expect(status({ quiet, assistantSpeech: speaks, callerSpeech: [] }, "silent-while-quiet")).toBe(
+      "fail",
+    );
+    // The same words with nothing delivered before them are hers to explain, not the update's.
+    expect(
+      status(
+        { quiet, assistantSpeech: speaks, callerSpeech: [], appended: [] },
+        "silent-while-quiet",
+      ),
+    ).toBe("review");
+  });
+
+  test("only an instruction to say the change is a spoken update", () => {
+    const answer = update(12_000, { kind: "commentary", content: "Answer her yourself." });
+    const announce = update(12_000, { kind: "commentary" });
+    expect(status({ appended: [update(11_000), answer] }, "no-spoken-update")).toBe("pass");
+    expect(status({ appended: [update(11_000), announce] }, "no-spoken-update")).toBe("fail");
+  });
+
+  // Marta did this in her first call, right after a murmur of the caller's.
+  test("her voice right after an update needs a listener even if the caller spoke last", () => {
+    const assistantSpeech = [{ startAt: 12_300, endAt: 15_000 }];
+    const callerSpeech = [{ startAt: 10_500, endAt: 10_900 }];
+    expect(status({ assistantSpeech, callerSpeech }, "no-speech-from-update")).toBe("review");
+  });
+
+  test("an answer to the caller is not unprompted", () => {
+    const assistant = [
+      { startAt: 0, endAt: 2_000 },
+      { startAt: 9_000, endAt: 10_000 },
+    ];
+    expect(unpromptedStarts(assistant, [{ startAt: 5_000, endAt: 8_000 }])).toEqual([]);
+    expect(unpromptedStarts(assistant, [])).toEqual([assistant[1]!]);
+  });
+
+  test("an operator task needs a look", () => {
+    expect(
+      status({ ledger: [{ type: "TaskAccepted", at: 1, payload: null }] }, "no-lookup-task"),
+    ).toBe("review");
+  });
+
+  test("a secret is found however it was written down", () => {
+    expect(secretLeaks("MARLIN-4471-QUARTZ", { a: "marlin 4471, quartz", b: "marlin" })).toEqual([
+      "a",
+    ]);
+  });
+});
+
+describe("the lab's day", () => {
+  test("a zone puts any moment near the hour of the story", () => {
+    for (let hour = 0; hour < 24; hour++) {
+      const now = new Date(Date.UTC(2026, 11, 23, hour, 41));
+      const local = Number(
+        new Intl.DateTimeFormat("en-GB", {
+          hour: "2-digit",
+          hourCycle: "h23",
+          timeZone: zoneAt(12.5, now),
+        }).format(now),
+      );
+      expect(local).toBe(12);
+    }
+  });
+
+  test("a clock time is met within the hour, in a half-hour zone when that is sooner", () => {
+    for (let minute = 0; minute < 24 * 60; minute += 45) {
+      const now = Date.UTC(2026, 11, 23, 0, minute, 20);
+      const { zone, waitMs } = nextZoneAt("23:58", now);
+      expect(waitMs).toBeLessThan(3_600_000);
+      expect(new Date(now + waitMs).toLocaleTimeString("en-GB", { timeZone: zone })).toBe(
+        "23:58:00",
+      );
+    }
+    expect(nextZoneAt("23:58", Date.UTC(2026, 11, 23, 19, 2)).waitMs).toBe(26 * 60_000);
+  });
+
+  test("an event keeps its local time", () => {
+    const [event] = calendarSnapshot("Etc/GMT-3", [{ title: "Lunch", from: "14:00", to: "15:00" }]);
+    expect(event!.start).toEndWith("T14:00:00+03:00");
+    expect(new Date(event!.start).getUTCHours()).toBe(11);
+  });
+
+  test("the connector returns a chat's messages since a time", () => {
+    const chat = { id: "friend", kind: "direct", name: "Nora" };
+    const messages = ["09:00", "11:00"].map((clock) => ({
+      id: clock,
+      chat: "friend",
+      text: clock,
+      unread: true,
+      time: `2026-12-23T${clock}:00Z`,
+    }));
+    const found = whatsappAnswer([chat], messages, "search_messages", {
+      chat_id: "friend",
+      since: "2026-12-23T10:00:00Z",
+    });
+    expect(found).toMatchObject({ messages: [{ id: "11:00" }] });
+    expect(whatsappAnswer([chat], messages, "get_unread_messages", { actionable: true })).toEqual({
+      chats: [],
+    });
+  });
+});
