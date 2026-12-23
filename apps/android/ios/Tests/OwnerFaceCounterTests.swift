@@ -33,31 +33,32 @@ private func checkClose(
 }
 
 private func testOwnerFaceCounterIdleAndCanonicalBoxes() {
-  // 1. Zero faces -> completely idle (returns nil).
-  check(OwnerFaceCounter.evaluate(boxes: [], atMs: 100) == nil, "0 faces emits nothing")
+  let empty = OwnerFaceCounter.evaluate(boxes: [], atMs: 100).toDictionary(cameraId: "cam-1")
+  check(empty["faceCount"] as? Int == 0, "an empty view is explicit")
+  check((empty["boxes"] as? [Any])?.isEmpty == true, "an empty view has no boxes")
+  check(empty["cropsRgb112"] == nil, "an empty view has no crops")
 
   let oneFace = [OwnerFaceCounter.NormalizedBox(x: 0.2, y: 0.2, width: 0.3, height: 0.4)]
-  check(OwnerFaceCounter.evaluate(boxes: oneFace, atMs: 200)?.boxes == oneFace, "1 face preserved")
+  check(OwnerFaceCounter.evaluate(boxes: oneFace, atMs: 200).boxes == oneFace, "1 face preserved")
 
   let oneValidOneBad = [
     OwnerFaceCounter.NormalizedBox(x: 0.2, y: 0.2, width: 0.3, height: 0.4),
     OwnerFaceCounter.NormalizedBox(x: 0.5, y: 0.5, width: 0.0, height: 0.2),
     OwnerFaceCounter.NormalizedBox(x: .nan, y: 0.1, width: 0.2, height: 0.2),
   ]
-  check(OwnerFaceCounter.evaluate(boxes: oneValidOneBad, atMs: 250)?.boxes == oneFace, "invalid boxes ignored")
+  check(OwnerFaceCounter.evaluate(boxes: oneValidOneBad, atMs: 250).boxes == oneFace, "invalid boxes ignored")
 
   // 4. Two faces -> emits IdentityHint sorted largest-area first with canonical {xMin,yMin,xMax,yMax}.
   let smallFace = OwnerFaceCounter.NormalizedBox(x: 0.7, y: 0.3, width: 0.15, height: 0.2)
   let largeFace = OwnerFaceCounter.NormalizedBox(x: 0.1, y: 0.15, width: 0.35, height: 0.45)
   let hint = OwnerFaceCounter.evaluate(boxes: [smallFace, largeFace], atMs: 1_500)
-  check(hint != nil, "2 faces emits IdentityHint")
-  check(hint?.faceCount == 2, "faceCount is 2")
-  check(hint?.atMs == 1_500, "atMs preserved")
-  check(hint?.boxes.count == 2, "2 boxes emitted")
-  checkClose(hint?.boxes.first?.xMin, 0.1, "largest face ordered first (xMin)")
-  checkClose(hint?.boxes.first?.xMax, 0.45, "largest face ordered first (xMax)")
-  checkClose(hint?.boxes.last?.xMin, 0.7, "smaller face ordered second (xMin)")
-  checkClose(hint?.boxes.last?.xMax, 0.85, "smaller face ordered second (xMax)")
+  check(hint.faceCount == 2, "faceCount is 2")
+  check(hint.atMs == 1_500, "atMs preserved")
+  check(hint.boxes.count == 2, "2 boxes emitted")
+  checkClose(hint.boxes.first?.xMin, 0.1, "largest face ordered first (xMin)")
+  checkClose(hint.boxes.first?.xMax, 0.45, "largest face ordered first (xMax)")
+  checkClose(hint.boxes.last?.xMin, 0.7, "smaller face ordered second (xMin)")
+  checkClose(hint.boxes.last?.xMax, 0.85, "smaller face ordered second (xMax)")
 
   // 5. Out-of-bounds coordinates clip edges cleanly to [0, 1] and serialize canonical {xMin,yMin,xMax,yMax}.
   let clamped = OwnerFaceCounter.evaluate(
@@ -68,27 +69,34 @@ private func testOwnerFaceCounterIdleAndCanonicalBoxes() {
     ],
     atMs: -50
   )
-  check(clamped != nil, "clamped 2-face hint emitted")
-  check(clamped?.atMs == 0, "negative atMs clamped to 0")
-  if let clamped {
-    let dict = clamped.toDictionary(cameraId: "cam-1")
-    check(JSONSerialization.isValidJSONObject(dict), "identityHint dictionary is valid JSON")
-    check(dict["cameraId"] as? String == "cam-1", "cameraId included")
-    check(dict["faceCount"] as? Int == 2, "fully off-screen box discarded, faceCount == 2")
-    check((dict["atMs"] as? NSNumber)?.int64Value == 0, "atMs serialized")
-    let boxes = dict["boxes"] as? [[String: Double]]
-    check(boxes?.count == 2, "boxes array serialized")
-    checkClose(boxes?.first?["xMin"], 0.0, "negative x clipped to xMin 0")
-    checkClose(boxes?.first?["xMax"], 0.3, "xMax clipped to 0.3")
-    checkClose(boxes?.first?["yMin"], 0.05, "yMin preserved")
-    checkClose(boxes?.first?["yMax"], 0.45, "yMax preserved")
-    check(boxes?.first?["width"] == nil, "legacy width key not emitted")
-    check(boxes?.first?["height"] == nil, "legacy height key not emitted")
-    checkClose(boxes?.last?["xMin"], 0.8, "second box xMin preserved")
-    checkClose(boxes?.last?["xMax"], 1.0, "overflow xMax clipped to 1.0")
-    checkClose(boxes?.last?["yMin"], 0.7, "second box yMin preserved")
-    checkClose(boxes?.last?["yMax"], 1.0, "overflow yMax clipped to 1.0")
-  }
+  check(clamped.atMs == 0, "negative atMs clamped to 0")
+  let dict = clamped.toDictionary(cameraId: "cam-1")
+  check(JSONSerialization.isValidJSONObject(dict), "identityHint dictionary is valid JSON")
+  check(dict["cameraId"] as? String == "cam-1", "cameraId included")
+  check(dict["faceCount"] as? Int == 2, "fully off-screen box discarded, faceCount == 2")
+  check((dict["atMs"] as? NSNumber)?.int64Value == 0, "atMs serialized")
+  let boxes = dict["boxes"] as? [[String: Double]]
+  check(boxes?.count == 2, "boxes array serialized")
+  checkClose(boxes?.first?["xMin"], 0.0, "negative x clipped to xMin 0")
+  checkClose(boxes?.first?["xMax"], 0.3, "xMax clipped to 0.3")
+  checkClose(boxes?.first?["yMin"], 0.05, "yMin preserved")
+  checkClose(boxes?.first?["yMax"], 0.45, "yMax preserved")
+  check(boxes?.first?["width"] == nil, "legacy width key not emitted")
+  check(boxes?.first?["height"] == nil, "legacy height key not emitted")
+  checkClose(boxes?.last?["xMin"], 0.8, "second box xMin preserved")
+  checkClose(boxes?.last?["xMax"], 1.0, "overflow xMax clipped to 1.0")
+  checkClose(boxes?.last?["yMin"], 0.7, "second box yMin preserved")
+  checkClose(boxes?.last?["yMax"], 1.0, "overflow yMax clipped to 1.0")
+
+  let stamped = hint.toDictionary(
+    cameraId: "cam-1",
+    frame: OwnerFaceCounter.FrameStamp(generation: 3, sequence: 41, capturedAtMs: 1_797_900_000_000)
+  )
+  check(JSONSerialization.isValidJSONObject(stamped), "stamped event is valid JSON")
+  check(stamped["generation"] as? Int64 == 3, "generation included")
+  check(stamped["sequence"] as? Int64 == 41, "sequence included")
+  check(stamped["capturedAtMs"] as? Int64 == 1_797_900_000_000, "capture time included")
+  check(stamped["cropsRgb112"] == nil, "geometry-only event omits crops")
 }
 
 private func testSimilarityTransformAndWarp112() {
@@ -494,7 +502,7 @@ private func testWireIdentityHintPrivacyAllowlist() {
     "rejects Double(Int64.max) without trapping"
   )
 
-  // Crowded frames (>32 faces) are capped largest-first at maxWireFaceCount so wire sanitizer accepts them.
+  // Crowded frames keep every face locally. The daemon accepts at most 32, so none are posted.
   var crowdedBoxes: [OwnerFaceCounter.NormalizedBox] = []
   var crowdedFaces: [(box: OwnerFaceCounter.NormalizedBox, keypoints: [OwnerFaceCounter.Point2])] = []
   for i in 0..<40 {
@@ -513,20 +521,53 @@ private func testWireIdentityHintPrivacyAllowlist() {
     ))
   }
   let crowdedEval = OwnerFaceCounter.evaluate(boxes: crowdedBoxes, atMs: 900)
-  check(crowdedEval?.faceCount == OwnerFaceCounter.maxWireFaceCount, "evaluate caps crowded frames at 32")
-  check(crowdedEval?.boxes.count == OwnerFaceCounter.maxWireFaceCount, "evaluate keeps 32 largest boxes")
+  check(crowdedEval.faceCount == 40 && crowdedEval.boxes.count == 40, "evaluate keeps every face")
   let crowdedAligned = OwnerFaceCounter.buildAlignedIdentityHint(
     faces: crowdedFaces,
     atMs: 900,
     warp: { _ in Data(repeating: 1, count: 112 * 112 * 3) }
   )
-  check(crowdedAligned?.faceCount == OwnerFaceCounter.maxWireFaceCount, "buildAlignedIdentityHint caps crowded frames at 32")
-  check(crowdedAligned?.cropsRgb112.count == OwnerFaceCounter.maxWireFaceCount, "buildAlignedIdentityHint aligns 32 largest crops")
-  let sanitizedCrowded = OwnerFaceCounter.sanitizeIdentityHintWirePayload([
-    "faceCount": crowdedAligned?.faceCount ?? 0,
-    "atMs": crowdedAligned?.atMs ?? 0,
-  ])
-  check(sanitizedCrowded?["faceCount"] as? Int == 32, "capped crowded frame passes wire sanitizer")
+  check(crowdedAligned?.faceCount == 40, "alignment keeps every face")
+  check(crowdedAligned?.cropsRgb112.count == 40, "every face keeps a crop slot")
+  check(
+    OwnerFaceCounter.sanitizeIdentityHintWirePayload(["faceCount": 40, "atMs": 900]) == nil,
+    "a crowd beyond the daemon limit is not misreported"
+  )
+}
+
+private func testWireHintKinds() {
+  let sanitize = OwnerFaceCounter.sanitizeIdentityHintWirePayload
+  let lost = sanitize(["kind": "lost", "faceCount": 0, "atMs": 700, "boxes": ["private"]], nil)
+  check(lost?["kind"] as? String == "lost" && lost?["faceCount"] as? Int == 0, "loss accepted")
+  check(lost?["atMs"] as? Int64 == 700 && lost?.count == 3, "loss carries only its time")
+  let bridged = try? JSONSerialization.jsonObject(with: Data(
+    #"{"kind":"lost","faceCount":0,"atMs":0,"ownerFaceIndex":null}"#.utf8
+  )) as? [String: Any]
+  check(sanitize(bridged ?? [:], nil) != nil, "bridged zeros accepted")
+
+  check(sanitize(["kind": "lost", "faceCount": 0, "atMs": 700], "rev-1") == nil, "loss refuses a revision")
+  for bad: [String: Any] in [
+    ["kind": "lost", "faceCount": 1, "atMs": 700],
+    ["kind": "lost", "faceCount": false, "atMs": 700],
+    ["kind": "lost", "atMs": 700],
+    ["kind": "lost", "faceCount": 0],
+    ["kind": "lost", "faceCount": 0, "atMs": -1],
+    ["kind": "lost", "faceCount": 0, "atMs": 700, "ownerFaceIndex": 0],
+    ["kind": "lost", "faceCount": 0, "atMs": 700, "ownerBox": ["xMin": 0.1]],
+    ["faceCount": 0, "atMs": 700],
+    ["kind": "match", "faceCount": 0, "atMs": 700],
+    ["kind": "match", "faceCount": 1, "atMs": 700],
+    ["kind": "match", "faceCount": 2, "atMs": 700],
+    ["kind": "seen", "faceCount": 1, "ownerFaceIndex": 0, "atMs": 700],
+    ["kind": 1, "faceCount": 1, "ownerFaceIndex": 0, "atMs": 700],
+  ] {
+    check(sanitize(bad, nil) == nil, "rejects \(bad)")
+  }
+
+  let match = sanitize(["kind": "match", "faceCount": 2, "ownerFaceIndex": 1, "atMs": 700], "rev-1")
+  check(match?["kind"] as? String == "match" && match?["ownerFaceIndex"] as? Int == 1, "match accepted")
+  let plain = sanitize(["faceCount": 1, "ownerFaceIndex": 0, "atMs": 700], "rev-1")
+  check(plain != nil && plain?["kind"] == nil, "a hint without a kind is unchanged")
 }
 
 @main
@@ -537,6 +578,7 @@ enum OwnerFaceCounterTestsMain {
     testOddWidthNv12AndExtremeAffineSafety()
     testPerFaceFaultIsolationAndStage2Preservation()
     testWireIdentityHintPrivacyAllowlist()
+    testWireHintKinds()
 
     if failures > 0 {
       fputs("OwnerFaceCounterTests: \(passed) passed, \(failures) failed\n", stderr)

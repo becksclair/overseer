@@ -55,20 +55,24 @@ public final class OwnerFaceIdentityDetectorTest {
     }
 
     @Test
-    public void noValidFaceStaysIdle() {
+    public void noValidFaceIsAnExplicitLossWhileFailedDetectionIsNot() throws Exception {
         byte[] nv21 = makeSolidNv21(160, 120, 180, 128, 128);
-        assertNull(OwnerFaceIdentityDetector.evaluateAndAlignNv21(
+        assertNull(OwnerFaceIdentityDetector.evaluateAndAlignNv21(null, nv21, 160, 120, 0, 100L));
+        JSONObject empty = OwnerFaceIdentityDetector.evaluateAndAlignNv21(
             Collections.emptyList(), nv21, 160, 120, 0, 100L
-        ));
+        ).toJsonObject("camera");
+        assertEquals(0, empty.getInt("faceCount"));
+        assertEquals(0, empty.getJSONArray("boxes").length());
+        assertFalse(empty.has("cropsRgb112"));
         var offScreen = new OwnerFaceIdentityDetector.DetectedFaceInput(
             -50, 10, -10, 60, null, null, null, null, null
         );
         var zeroArea = new OwnerFaceIdentityDetector.DetectedFaceInput(
             40, 40, 40, 80, null, null, null, null, null
         );
-        assertNull(OwnerFaceIdentityDetector.evaluateAndAlignNv21(
+        assertEquals(0, OwnerFaceIdentityDetector.evaluateAndAlignNv21(
             List.of(offScreen, zeroArea), nv21, 160, 120, 0, 250L
-        ));
+        ).faceCount());
     }
 
     @Test
@@ -319,7 +323,7 @@ public final class OwnerFaceIdentityDetectorTest {
     }
 
     @Test
-    public void concurrentCloseDuringEnsureDetectorClosesCreatedClientWithoutLeak() throws Exception {
+    public void concurrentCloseDuringEnsureVerifierClosesCreatedClientWithoutLeak() throws Exception {
         CountDownLatch factoryEntered = new CountDownLatch(1);
         CountDownLatch releaseFactory = new CountDownLatch(1);
         AtomicInteger factoryCalls = new AtomicInteger(0);
@@ -334,14 +338,13 @@ public final class OwnerFaceIdentityDetectorTest {
                 Thread.currentThread().interrupt();
             }
             return fakeFaceDetector(closeCount);
-        });
+        }, () -> fakeFaceDetector(closeCount));
 
         ExecutorService pool = Executors.newFixedThreadPool(2);
         try {
-            Future<FaceDetector> ensureFuture = pool.submit(detector::ensureDetector);
+            Future<FaceDetector> ensureFuture = pool.submit(detector::ensureVerifier);
             assertTrue(factoryEntered.await(5, TimeUnit.SECONDS));
 
-            // Call close() concurrently while ensureDetector() is inside FaceDetection.getClient().
             Future<?> closeFuture = pool.submit(detector::close);
             // Wait briefly so close() sets the closed flag and contends on detectorLock.
             Thread.sleep(40);
@@ -353,8 +356,7 @@ public final class OwnerFaceIdentityDetectorTest {
             assertEquals(1, factoryCalls.get());
             assertEquals(1, closeCount.get());
 
-            // Subsequent ensureDetector() / close() calls remain no-ops with zero extra closes.
-            assertNull(detector.ensureDetector());
+            assertNull(detector.ensureVerifier());
             detector.close();
             assertEquals(1, factoryCalls.get());
             assertEquals(1, closeCount.get());
@@ -367,8 +369,11 @@ public final class OwnerFaceIdentityDetectorTest {
     public void closingDetectorOnSingleThreadExecutorRunsStrictlyAfterInFlightTask() throws Exception {
         AtomicInteger closeCount = new AtomicInteger(0);
         AtomicInteger closedDuringWork = new AtomicInteger(0);
-        OwnerFaceIdentityDetector detector = new OwnerFaceIdentityDetector(() -> fakeFaceDetector(closeCount));
-        assertNotNull(detector.ensureDetector());
+        OwnerFaceIdentityDetector detector = new OwnerFaceIdentityDetector(
+            () -> fakeFaceDetector(closeCount), () -> fakeFaceDetector(closeCount)
+        );
+        assertNotNull(detector.ensureVerifier());
+        assertNotNull(detector.ensureLocator());
 
         CountDownLatch workStarted = new CountDownLatch(1);
         CountDownLatch releaseWork = new CountDownLatch(1);
@@ -395,7 +400,7 @@ public final class OwnerFaceIdentityDetectorTest {
 
             assertTrue(faceExecutor.awaitTermination(5, TimeUnit.SECONDS));
             assertEquals(0, closedDuringWork.get());
-            assertEquals(1, closeCount.get());
+            assertEquals(2, closeCount.get());
         } finally {
             faceExecutor.shutdownNow();
         }
@@ -524,7 +529,7 @@ public final class OwnerFaceIdentityDetectorTest {
     }
 
     @Test
-    public void evaluateAndAlignCapsCrowdedFramesAtMaxWireFaceCount() throws Exception {
+    public void crowdOverTheWireLimitReportsEveryFaceWithoutCrops() throws Exception {
         int width = 320;
         int height = 240;
         byte[] nv21 = new byte[width * height + (width * height) / 2];
@@ -540,15 +545,128 @@ public final class OwnerFaceIdentityDetectorTest {
         OwnerFaceIdentityDetector.IdentityHintResult result =
             OwnerFaceIdentityDetector.evaluateAndAlignNv21(crowded, nv21, width, height, 0, 900L);
         assertNotNull(result);
-        assertEquals(OwnerFaceIdentityDetector.MAX_WIRE_FACE_COUNT, result.faceCount());
-        assertEquals(OwnerFaceIdentityDetector.MAX_WIRE_FACE_COUNT, result.boxes().size());
-        assertEquals(OwnerFaceIdentityDetector.MAX_WIRE_FACE_COUNT, result.cropsRgb112().size());
-
-        // Capped native result passes LiveCameraPlugin wire sanitizer cleanly.
-        JSONObject sanitized = LiveCameraPlugin.sanitizeIdentityHintWirePayload(
+        assertEquals(40, result.faceCount());
+        assertEquals(40, result.boxes().size());
+        assertNull(result.cropsRgb112());
+        assertNull(LiveCameraPlugin.sanitizeIdentityHintWirePayload(
             new JSONObject().put("faceCount", result.faceCount()).put("atMs", result.atMs())
+        ));
+
+        var atLimit = OwnerFaceIdentityDetector.evaluateAndAlignNv21(
+            crowded.subList(0, OwnerFaceIdentityDetector.MAX_WIRE_FACE_COUNT), nv21, width, height, 0, 900L
         );
-        assertNotNull(sanitized);
-        assertEquals(32, sanitized.getInt("faceCount"));
+        assertEquals(OwnerFaceIdentityDetector.MAX_WIRE_FACE_COUNT, atLimit.cropsRgb112().size());
+    }
+
+    private static OwnerFaceIdentityDetector.DetectedFaceInput faceAt(double x) {
+        return new OwnerFaceIdentityDetector.DetectedFaceInput(
+            x, 60, x + 80, 160, null, null, null, null, null
+        );
+    }
+
+    /** Serves scripted fast and accurate detections, and records which model ran. */
+    private static final class ScriptedFinder implements OwnerFaceIdentityDetector.FaceFinder {
+        List<OwnerFaceIdentityDetector.DetectedFaceInput> fast = List.of(faceAt(40));
+        List<OwnerFaceIdentityDetector.DetectedFaceInput> accurate = List.of(faceAt(40));
+        final List<Boolean> verified = new ArrayList<>();
+        private final byte[] nv21 = makeSolidNv21(320, 240, 120, 128, 128);
+        private final OwnerFaceCadence cadence = new OwnerFaceCadence();
+
+        @Override public List<OwnerFaceIdentityDetector.DetectedFaceInput> find(boolean verify) {
+            verified.add(verify);
+            return verify ? accurate : fast;
+        }
+
+        OwnerFaceIdentityDetector.IdentityHintResult at(long atMs) {
+            verified.clear();
+            return OwnerFaceIdentityDetector.detect(this, nv21, 320, 240, 0, atMs, cadence);
+        }
+    }
+
+    @Test
+    public void geometryFramesStayCheapBetweenPeriodicVerifications() {
+        ScriptedFinder finder = new ScriptedFinder();
+        assertNotNull(finder.at(0L).cropsRgb112());
+        assertEquals(List.of(true), finder.verified);
+
+        for (long atMs = 66L; atMs < 500L; atMs += 66L) {
+            finder.fast = List.of(faceAt(40 + atMs / 10.0));
+            var located = finder.at(atMs);
+            assertEquals(List.of(false), finder.verified);
+            assertEquals(1, located.faceCount());
+            assertNull(located.cropsRgb112());
+        }
+
+        assertNotNull(finder.at(500L).cropsRgb112());
+        assertEquals(List.of(true), finder.verified);
+    }
+
+    @Test
+    public void changedFacesAreVerifiedOnTheSameFrameWithBoundedCrops() {
+        ScriptedFinder finder = new ScriptedFinder();
+        finder.at(0L);
+
+        finder.fast = List.of(faceAt(200));
+        finder.accurate = List.of(faceAt(200));
+        var swapped = finder.at(200L);
+        assertEquals(List.of(false, true), finder.verified);
+        assertNotNull(swapped.cropsRgb112());
+
+        finder.fast = List.of();
+        var kept = finder.at(266L);
+        assertEquals(List.of(false, true), finder.verified);
+        assertEquals(1, kept.faceCount());
+        assertNull(kept.cropsRgb112());
+        assertNotNull(finder.at(350L).cropsRgb112());
+    }
+
+    @Test
+    public void lossIsConfirmedOnceThenStaysCheapAndFailureIsNeverReportedAsLoss() {
+        ScriptedFinder finder = new ScriptedFinder();
+        finder.at(0L);
+        finder.fast = null;
+        assertNull(finder.at(66L));
+
+        finder.fast = List.of();
+        finder.accurate = null;
+        assertNull(finder.at(132L));
+        finder.accurate = List.of();
+        assertEquals(0, finder.at(198L).faceCount());
+        assertEquals(List.of(false, true), finder.verified);
+        assertEquals(0, finder.at(264L).faceCount());
+        assertEquals(List.of(false), finder.verified);
+    }
+
+    @Test
+    public void wireKindsSeparateMatchesFromLosses() throws Exception {
+        JSONObject lost = LiveCameraPlugin.sanitizeIdentityHintWirePayload(
+            new JSONObject().put("kind", "lost").put("faceCount", 0).put("atMs", 90)
+                .put("cropsRgb112", new JSONArray().put("private")).put("boxes", new JSONArray())
+        );
+        assertEquals(3, lost.length());
+        assertEquals("lost", lost.getString("kind"));
+        assertEquals(0, lost.getInt("faceCount"));
+        assertEquals(90, lost.getLong("atMs"));
+
+        JSONObject box = new JSONObject().put("xMin", 0.1).put("yMin", 0.2).put("xMax", 0.4).put("yMax", 0.7);
+        for (JSONObject invalid : List.of(
+            new JSONObject().put("kind", "lost").put("faceCount", 1).put("atMs", 90),
+            new JSONObject().put("kind", "lost").put("faceCount", 0),
+            new JSONObject().put("kind", "lost").put("faceCount", 0).put("atMs", 90).put("ownerFaceIndex", 0),
+            new JSONObject().put("kind", "lost").put("faceCount", 0).put("atMs", 90).put("ownerBox", box),
+            new JSONObject().put("kind", "match").put("faceCount", 0).put("atMs", 90),
+            new JSONObject().put("kind", "match").put("faceCount", 2).put("atMs", 90),
+            new JSONObject().put("kind", "other").put("faceCount", 1).put("atMs", 90).put("ownerFaceIndex", 0),
+            new JSONObject().put("kind", 1).put("faceCount", 1).put("atMs", 90).put("ownerFaceIndex", 0)
+        )) {
+            assertNull(invalid.toString(), LiveCameraPlugin.sanitizeIdentityHintWirePayload(invalid));
+        }
+
+        JSONObject match = LiveCameraPlugin.sanitizeIdentityHintWirePayload(
+            new JSONObject().put("kind", "match").put("faceCount", 1).put("atMs", 90)
+                .put("ownerFaceIndex", 0).put("ownerBox", box)
+        );
+        assertEquals("match", match.getString("kind"));
+        assertEquals(0.4, match.getJSONObject("ownerBox").getDouble("xMax"), 0.0);
     }
 }

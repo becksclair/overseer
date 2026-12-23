@@ -69,6 +69,8 @@ final class LiveCameraSession {
         void onStoppedByServer(String reason);
         void onError(String message);
         default void onIdentityHint(JSONObject payload) {}
+        /** The matched owner's position is no longer valid. May run on any thread. */
+        default void onOwnerTrackLost() {}
     }
 
     interface VideoFrameSink {
@@ -80,7 +82,7 @@ final class LiveCameraSession {
 
     private static final long MIN_FRAME_INTERVAL_MS = 230L; // ~4 fps target for HTTP frame ring
     static final long MIN_VIDEO_FRAME_INTERVAL_MS = 80L; // ~12.5 fps target for WebRTC H.264
-    private static final long MIN_IDENTITY_HINT_INTERVAL_MS = 500L; // ~2 Hz face detection cadence
+    private static final long MIN_FACE_DETECT_INTERVAL_MS = 60L;
     private static final long KEEPALIVE_INTERVAL_MS = 2_000L; // Keep below server FROZEN_AFTER_MS (3s)
     private static final long MAX_CACHED_LOCATION_AGE_MS = 15L * 60_000L;
     private static final int LUMA_TARGET_WIDTH = 160;
@@ -135,6 +137,7 @@ final class LiveCameraSession {
     private final AtomicBoolean terminalCallbackSent = new AtomicBoolean(false);
     private final AtomicBoolean uploaderRunning = new AtomicBoolean(false);
     private final AtomicBoolean faceDetectInFlight = new AtomicBoolean(false);
+    private final OwnerTrackGate ownerTrackGate = new OwnerTrackGate();
     private final AtomicBoolean identityHintPostInFlight = new AtomicBoolean(false);
     private final AtomicReference<PendingUpload> pendingUpload = new AtomicReference<>();
 
@@ -145,6 +148,10 @@ final class LiveCameraSession {
     private volatile long lastSampleElapsedMs = 0L;
     private volatile long lastVideoFrameElapsedMs = 0L;
     private volatile long lastFaceDetectElapsedMs = 0L;
+    private volatile byte[] faceBuffer;
+    private long faceSequence = 0L; // Analysis thread only; continues across lens changes.
+    private long cadenceGeneration = -1L;
+    private OwnerFaceCadence faceCadence = new OwnerFaceCadence();
     private volatile long lastUploadEnqueuedMs = -1L;
     private int consecutiveUploadRejections = 0;
     private volatile GeospatialBurstLocalizer activeBurst;
@@ -310,6 +317,7 @@ final class LiveCameraSession {
         String normalized = "user".equals(nextFacing) ? "user" : "environment";
         if (normalized.equals(facing)) return;
         facing = normalized;
+        revokeOwnerTrack();
         lastVideoFrameElapsedMs = 0L;
         lastFaceDetectElapsedMs = 0L;
         cancelActiveBurst(true);
@@ -380,6 +388,7 @@ final class LiveCameraSession {
         ProcessCameraProvider provider = cameraProvider;
         if (provider == null || closed.get()) return;
         long gen = ++bindGeneration;
+        callbacks.onOwnerTrackLost();
         provider.unbindAll();
 
         CameraSelector selector = "user".equals(facing)
@@ -548,8 +557,7 @@ final class LiveCameraSession {
             if (planes.length < 1) return;
 
             if (!sceneSampleDue) {
-                byte[] nv21Only = extractNv21(image);
-                scheduleFaceDetect(nv21Only, width, height, rotation, atMs, now, generation);
+                scheduleFaceDetect(image, null, atMs, now, generation);
                 return;
             }
 
@@ -564,11 +572,10 @@ final class LiveCameraSession {
                 CameraFrameFilter.DEFAULT_MAX_ANGULAR_VEL_DEG_PER_SEC
             );
             // Skip scene luma/upload work when a motion-blurred frame will be dropped anyway,
-            // while still allowing the ~2 Hz off-thread face detector to run.
+            // while still allowing the off-thread face detector to run.
             if (traceRecorder == null && !keepaliveDue && !motionStable) {
                 if (faceDetectDue) {
-                    byte[] nv21Only = extractNv21(image);
-                    scheduleFaceDetect(nv21Only, width, height, rotation, atMs, now, generation);
+                    scheduleFaceDetect(image, null, atMs, now, generation);
                 }
                 return;
             }
@@ -587,9 +594,10 @@ final class LiveCameraSession {
                 rotation
             );
 
-            byte[] nv21 = yuv420ToNv21(image, yBytes);
+            byte[] nv21 = new byte[nv21Size(width, height)];
+            copyToNv21(image, nv21);
             if (faceDetectDue) {
-                scheduleFaceDetect(nv21, width, height, rotation, atMs, now, generation);
+                scheduleFaceDetect(image, nv21, atMs, now, generation);
             }
             EncodedJpeg preEncoded = null;
             if (traceRecorder != null) {
@@ -703,6 +711,7 @@ final class LiveCameraSession {
 
     private void startGeospatialBurstOnMain(double gpsLat, double gpsLon) {
         bindGeneration++;
+        callbacks.onOwnerTrackLost();
         cameraPausedForBurst = true;
         if (videoSink != null) videoSink.onCameraStopped(this);
         try {
@@ -909,51 +918,80 @@ final class LiveCameraSession {
         }
     }
 
-    private static byte[] yuv420ToNv21(ImageProxy image, byte[] yBytes) {
-        int width = image.getWidth();
-        int height = image.getHeight();
+    static int nv21Size(int width, int height) {
+        return width * height + (width * height) / 2;
+    }
+
+    private static void copyToNv21(ImageProxy image, byte[] out) {
+        ImageProxy.PlaneProxy[] planes = image.getPlanes();
+        ImageProxy.PlaneProxy yPlane = planes[0];
+        ImageProxy.PlaneProxy uPlane = planes.length < 3 ? null : planes[1];
+        ImageProxy.PlaneProxy vPlane = planes.length < 3 ? null : planes[2];
+        copyYuv420ToNv21(
+            image.getWidth(),
+            image.getHeight(),
+            yPlane.getBuffer(),
+            yPlane.getRowStride(),
+            yPlane.getPixelStride(),
+            uPlane == null ? null : uPlane.getBuffer(),
+            uPlane == null ? 0 : uPlane.getRowStride(),
+            uPlane == null ? 1 : uPlane.getPixelStride(),
+            vPlane == null ? null : vPlane.getBuffer(),
+            vPlane == null ? 0 : vPlane.getRowStride(),
+            vPlane == null ? 1 : vPlane.getPixelStride(),
+            out
+        );
+    }
+
+    /** Fills every byte of {@code out}, so a reused buffer never keeps pixels from an older frame. */
+    static void copyYuv420ToNv21(
+        int width,
+        int height,
+        ByteBuffer ySrc,
+        int yRowStride,
+        int yPixelStride,
+        ByteBuffer uSrc,
+        int uRowStride,
+        int uPixelStride,
+        ByteBuffer vSrc,
+        int vRowStride,
+        int vPixelStride,
+        byte[] out
+    ) {
         int ySize = width * height;
-        int uvSize = ySize / 2;
-        byte[] nv21 = new byte[ySize + uvSize];
-
-        ImageProxy.PlaneProxy yPlane = image.getPlanes()[0];
-        int yRowStride = yPlane.getRowStride();
-        int yPixelStride = yPlane.getPixelStride();
-        int pos = 0;
         for (int row = 0; row < height; row++) {
-            int rowStart = row * yRowStride;
-            for (int col = 0; col < width; col++) {
-                int idx = rowStart + col * yPixelStride;
-                nv21[pos++] = idx < yBytes.length ? yBytes[idx] : 0;
-            }
+            copyRow(ySrc, row * yRowStride, yPixelStride, out, row * width, 1, width, (byte) 0);
         }
-
-        if (image.getPlanes().length < 3) return nv21;
-        ImageProxy.PlaneProxy uPlane = image.getPlanes()[1];
-        ImageProxy.PlaneProxy vPlane = image.getPlanes()[2];
-        ByteBuffer uBuf = uPlane.getBuffer().duplicate();
-        ByteBuffer vBuf = vPlane.getBuffer().duplicate();
-        int uBase = uBuf.position();
-        int vBase = vBuf.position();
-        int uLimit = uBuf.limit();
-        int vLimit = vBuf.limit();
-        int uRowStride = uPlane.getRowStride();
-        int uPixelStride = uPlane.getPixelStride();
-        int vRowStride = vPlane.getRowStride();
-        int vPixelStride = vPlane.getPixelStride();
-        int chromaHeight = height / 2;
         int chromaWidth = width / 2;
-        for (int row = 0; row < chromaHeight; row++) {
-            int uRow = uBase + row * uRowStride;
-            int vRow = vBase + row * vRowStride;
-            for (int col = 0; col < chromaWidth; col++) {
-                int vIdx = vRow + col * vPixelStride;
-                int uIdx = uRow + col * uPixelStride;
-                nv21[pos++] = vIdx < vLimit ? vBuf.get(vIdx) : (byte) 128;
-                nv21[pos++] = uIdx < uLimit ? uBuf.get(uIdx) : (byte) 128;
-            }
+        for (int row = 0; row < height / 2; row++) {
+            int dst = ySize + row * chromaWidth * 2;
+            copyRow(vSrc, row * vRowStride, vPixelStride, out, dst, 2, chromaWidth, (byte) 128);
+            copyRow(uSrc, row * uRowStride, uPixelStride, out, dst + 1, 2, chromaWidth, (byte) 128);
         }
-        return nv21;
+    }
+
+    private static void copyRow(
+        ByteBuffer src,
+        int srcOffset,
+        int srcStep,
+        byte[] dst,
+        int dstOffset,
+        int dstStep,
+        int count,
+        byte fillValue
+    ) {
+        int start = src == null ? 0 : src.position() + srcOffset;
+        int limit = src == null ? 0 : src.limit();
+        if (srcStep == 1 && dstStep == 1 && start + count <= limit) {
+            ByteBuffer row = src.duplicate();
+            row.position(start);
+            row.get(dst, dstOffset, count);
+            return;
+        }
+        for (int i = 0; i < count; i++) {
+            int index = start + i * srcStep;
+            dst[dstOffset + i * dstStep] = index < limit ? src.get(index) : fillValue;
+        }
     }
 
     private void maybePushWebRtcVideoFrame(@NonNull ImageProxy image, long now) {
@@ -1165,22 +1203,17 @@ final class LiveCameraSession {
         return !closed.get()
             && !terminalCallbackSent.get()
             && !faceDetectInFlight.get()
-            && (lastFaceDetectElapsedMs == 0L || nowMs - lastFaceDetectElapsedMs >= MIN_IDENTITY_HINT_INTERVAL_MS);
+            && (lastFaceDetectElapsedMs == 0L || nowMs - lastFaceDetectElapsedMs >= MIN_FACE_DETECT_INTERVAL_MS);
     }
 
-    private static byte[] extractNv21(@NonNull ImageProxy image) {
-        ImageProxy.PlaneProxy yPlane = image.getPlanes()[0];
-        ByteBuffer yBuf = yPlane.getBuffer().duplicate();
-        byte[] yBytes = new byte[yBuf.remaining()];
-        yBuf.get(yBytes);
-        return yuv420ToNv21(image, yBytes);
-    }
-
+    /**
+     * Hands one frame to the face thread. At most one frame is in flight and newer frames are
+     * skipped until it finishes, so slow devices lower the rate instead of queueing stale work.
+     * {@code sharedNv21} is an existing copy of this frame, or null to fill the reusable buffer.
+     */
     private void scheduleFaceDetect(
-        byte[] nv21,
-        int width,
-        int height,
-        int rotationDegrees,
+        ImageProxy image,
+        byte[] sharedNv21,
         long atMs,
         long nowMs,
         long generation
@@ -1189,26 +1222,104 @@ final class LiveCameraSession {
         if (!faceDetectInFlight.compareAndSet(false, true)) return;
         lastFaceDetectElapsedMs = nowMs;
         try {
+            long captureAgeMs = captureAgeMs(
+                image.getImageInfo().getTimestamp(),
+                SystemClock.elapsedRealtimeNanos(),
+                System.nanoTime()
+            );
+            float[] sensorToBuffer = new float[9];
+            image.getImageInfo().getSensorToBufferTransformMatrix().getValues(sensorToBuffer);
+            OwnerTrackGate.Frame frame = new OwnerTrackGate.Frame(
+                ++faceSequence,
+                generation,
+                System.currentTimeMillis() - captureAgeMs,
+                nowMs - captureAgeMs,
+                image.getWidth(),
+                image.getHeight(),
+                image.getImageInfo().getRotationDegrees(),
+                sensorToBuffer
+            );
+            byte[] nv21 = sharedNv21 != null ? sharedNv21 : fillFaceBuffer(image);
             faceExecutor.execute(() -> {
                 try {
-                    if (closed.get() || terminalCallbackSent.get() || generation != bindGeneration) {
-                        return;
-                    }
-                    OwnerFaceIdentityDetector.IdentityHintResult result =
-                        faceDetector.detectNv21(nv21, width, height, rotationDegrees, atMs);
-                    if (result == null || closed.get() || terminalCallbackSent.get() || generation != bindGeneration) {
-                        return;
-                    }
-                    callbacks.onIdentityHint(result.toJsonObject(cameraId));
+                    detectFaces(nv21, frame, atMs);
                 } catch (Exception ignored) {
                     // Never disrupt live camera streaming on a transient face-detection error.
                 } finally {
                     faceDetectInFlight.set(false);
                 }
             });
-        } catch (RejectedExecutionException ignored) {
+        } catch (RuntimeException ignored) {
             faceDetectInFlight.set(false);
         }
+    }
+
+    private byte[] fillFaceBuffer(ImageProxy image) {
+        int size = nv21Size(image.getWidth(), image.getHeight());
+        byte[] buffer = faceBuffer;
+        if (buffer == null || buffer.length != size) {
+            buffer = new byte[size];
+            faceBuffer = buffer;
+        }
+        copyToNv21(image, buffer);
+        return buffer;
+    }
+
+    private void detectFaces(byte[] nv21, OwnerTrackGate.Frame frame, long atMs) throws JSONException {
+        if (!isCurrentSource(frame.generation())) return;
+        if (cadenceGeneration != frame.generation()) {
+            cadenceGeneration = frame.generation();
+            faceCadence = new OwnerFaceCadence();
+        }
+        OwnerFaceIdentityDetector.IdentityHintResult result = faceDetector.detectNv21(
+            nv21, frame.width(), frame.height(), frame.rotationDegrees(), atMs, faceCadence
+        );
+        if (result == null) {
+            // A timed-out detector may still be reading this buffer, so never refill it.
+            faceBuffer = null;
+            return;
+        }
+        if (!isCurrentSource(frame.generation())) return;
+
+        ownerTrackGate.register(frame);
+        if (result.faceCount() == 0) revokeOwnerTrack();
+        callbacks.onIdentityHint(identityHintEvent(result, cameraId, frame));
+    }
+
+    private boolean isCurrentSource(long generation) {
+        return !closed.get() && !terminalCallbackSent.get() && generation == bindGeneration;
+    }
+
+    static JSONObject identityHintEvent(
+        OwnerFaceIdentityDetector.IdentityHintResult result,
+        String cameraId,
+        OwnerTrackGate.Frame frame
+    ) throws JSONException {
+        return result.toJsonObject(cameraId)
+            .put("sequence", frame.sequence())
+            .put("capturedAtMs", frame.capturedAtMs())
+            .put("generation", frame.generation());
+    }
+
+    /** CameraX may report elapsed realtime or monotonic time. Never refresh an invalid timestamp. */
+    static long captureAgeMs(long timestampNanos, long elapsedRealtimeNanos, long monotonicNanos) {
+        if (timestampNanos <= 0L) return OwnerTrackGate.TRACK_TTL_MS;
+        long elapsedAge = elapsedRealtimeNanos - timestampNanos;
+        long monotonicAge = monotonicNanos - timestampNanos;
+        long age = monotonicAge >= 0L ? monotonicAge : elapsedAge;
+        return age < 0L ? OwnerTrackGate.TRACK_TTL_MS : TimeUnit.NANOSECONDS.toMillis(age);
+    }
+
+    /** Resolves a track from the web layer against the native record of the frame it names. */
+    OwnerTrackGate.Decision resolveOwnerTrack(String requestedId, OwnerTrackGate.Request request) {
+        if (!isActiveCamera(requestedId)) return OwnerTrackGate.Decision.IGNORED;
+        return ownerTrackGate.resolve(request, bindGeneration, SystemClock.elapsedRealtime());
+    }
+
+    /** Withdraws the shown track and any match still in progress. */
+    void revokeOwnerTrack() {
+        ownerTrackGate.clearThroughLatest();
+        callbacks.onOwnerTrackLost();
     }
 
     boolean isActiveCamera(String requestedId) {

@@ -22,7 +22,9 @@ import org.json.JSONObject;
  * On-device face detector and 112x112 ArcFace/SFace similarity aligner for Android live
  * camera frames.
  *
- * <p>Aligns solo and group faces for local owner matching. Classification is disabled.
+ * <p>Most frames use a fast locator that only yields boxes. A slower verifier with landmarks runs
+ * periodically, and whenever the located faces change, to produce aligned crops for local owner
+ * matching. Classification is disabled.
  */
 final class OwnerFaceIdentityDetector {
     static final int FACE_CROP_SIZE = 112;
@@ -53,6 +55,33 @@ final class OwnerFaceIdentityDetector {
             return Math.max(0.0, xMax - xMin) * Math.max(0.0, yMax - yMin);
         }
 
+        double iou(NormalizedBox other) {
+            double overlap = new NormalizedBox(
+                Math.max(xMin, other.xMin),
+                Math.max(yMin, other.yMin),
+                Math.min(xMax, other.xMax),
+                Math.min(yMax, other.yMax)
+            ).area();
+            double union = area() + other.area() - overlap;
+            return union > 0.0 ? overlap / union : 0.0;
+        }
+
+        /** Reads a box inside [0, 1] with positive area, or returns null. */
+        static NormalizedBox fromJson(JSONObject json) {
+            if (json == null) return null;
+            double xMin = readCoordinate(json, "xMin");
+            double yMin = readCoordinate(json, "yMin");
+            double xMax = readCoordinate(json, "xMax");
+            double yMax = readCoordinate(json, "yMax");
+            boolean valid = xMin >= 0.0 && yMin >= 0.0 && xMax <= 1.0 && yMax <= 1.0
+                && xMax > xMin && yMax > yMin;
+            return valid ? new NormalizedBox(xMin, yMin, xMax, yMax) : null;
+        }
+
+        private static double readCoordinate(JSONObject json, String key) {
+            return json.opt(key) instanceof Number number ? number.doubleValue() : Double.NaN;
+        }
+
         JSONObject toJsonObject() throws JSONException {
             JSONObject obj = new JSONObject();
             obj.put("xMin", round4(xMin));
@@ -76,6 +105,10 @@ final class OwnerFaceIdentityDetector {
         Point2 mouthLeft
     ) {}
 
+    /**
+     * Faces located in one frame. Zero faces is an explicit loss. {@code cropsRgb112} is null when
+     * the frame was only located, otherwise it aligns with {@code boxes}.
+     */
     record IdentityHintResult(
         int faceCount,
         List<NormalizedBox> boxes,
@@ -93,11 +126,13 @@ final class OwnerFaceIdentityDetector {
                 boxesArr.put(box.toJsonObject());
             }
             obj.put("boxes", boxesArr);
-            JSONArray cropsArr = new JSONArray();
-            for (String crop : cropsRgb112) {
-                cropsArr.put(crop);
+            if (cropsRgb112 != null) {
+                JSONArray cropsArr = new JSONArray();
+                for (String crop : cropsRgb112) {
+                    cropsArr.put(crop);
+                }
+                obj.put("cropsRgb112", cropsArr);
             }
-            obj.put("cropsRgb112", cropsArr);
             obj.put("atMs", Math.max(0L, atMs));
             return obj;
         }
@@ -107,21 +142,36 @@ final class OwnerFaceIdentityDetector {
 
     private final Object detectorLock = new Object();
     private final AtomicBoolean closed = new AtomicBoolean(false);
-    private final Supplier<FaceDetector> detectorFactory;
-    private FaceDetector detector;
+    private final Supplier<FaceDetector> verifierFactory;
+    private final Supplier<FaceDetector> locatorFactory;
+    private FaceDetector verifier;
+    private FaceDetector locator;
 
     OwnerFaceIdentityDetector() {
-        this(OwnerFaceIdentityDetector::createDefaultDetector);
+        this(
+            () -> createDetector(
+                FaceDetectorOptions.PERFORMANCE_MODE_ACCURATE,
+                FaceDetectorOptions.LANDMARK_MODE_ALL
+            ),
+            () -> createDetector(
+                FaceDetectorOptions.PERFORMANCE_MODE_FAST,
+                FaceDetectorOptions.LANDMARK_MODE_NONE
+            )
+        );
     }
 
-    OwnerFaceIdentityDetector(Supplier<FaceDetector> detectorFactory) {
-        this.detectorFactory = detectorFactory;
+    OwnerFaceIdentityDetector(
+        Supplier<FaceDetector> verifierFactory,
+        Supplier<FaceDetector> locatorFactory
+    ) {
+        this.verifierFactory = verifierFactory;
+        this.locatorFactory = locatorFactory;
     }
 
-    private static FaceDetector createDefaultDetector() {
+    private static FaceDetector createDetector(int performanceMode, int landmarkMode) {
         FaceDetectorOptions options = new FaceDetectorOptions.Builder()
-            .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_ACCURATE)
-            .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
+            .setPerformanceMode(performanceMode)
+            .setLandmarkMode(landmarkMode)
             .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_NONE)
             .setContourMode(FaceDetectorOptions.CONTOUR_MODE_NONE)
             .setMinFaceSize(0.1f)
@@ -129,20 +179,72 @@ final class OwnerFaceIdentityDetector {
         return FaceDetection.getClient(options);
     }
 
+    /** Finds faces in one frame. Returns null when detection failed, which is not a loss. */
+    interface FaceFinder {
+        List<DetectedFaceInput> find(boolean verify);
+    }
+
     /**
      * Runs on-device ML Kit face detection on an NV21 frame. Must be called on a background thread
-     * off the WebRTC capture thread.
+     * off the WebRTC capture thread. Returns null when detection failed or the detector closed.
      */
     IdentityHintResult detectNv21(
         byte[] nv21,
         int rawWidth,
         int rawHeight,
         int rotationDegrees,
-        long atMs
+        long atMs,
+        OwnerFaceCadence cadence
     ) {
         if (closed.get() || nv21 == null || rawWidth <= 0 || rawHeight <= 0) return null;
-        int normalizedRotation = normalizeRotationDegrees(rotationDegrees);
-        FaceDetector activeDetector = ensureDetector();
+        int rotation = normalizeRotationDegrees(rotationDegrees);
+        IdentityHintResult result = detect(
+            verify -> findFaces(verify, nv21, rawWidth, rawHeight, rotation),
+            nv21, rawWidth, rawHeight, rotation, atMs, cadence
+        );
+        return closed.get() ? null : result;
+    }
+
+    /**
+     * Locates faces cheaply and escalates the same frame to the verifier when verification is due or
+     * the faces changed. The fast model can miss a face the accurate one finds, so a loss is only
+     * reported once the verifier agrees.
+     */
+    static IdentityHintResult detect(
+        FaceFinder finder,
+        byte[] nv21,
+        int rawWidth,
+        int rawHeight,
+        int rotationDegrees,
+        long atMs,
+        OwnerFaceCadence cadence
+    ) {
+        if (!cadence.verifyDue(atMs)) {
+            IdentityHintResult located =
+                evaluate(finder.find(false), null, rawWidth, rawHeight, rotationDegrees, atMs);
+            if (located == null) return null;
+            if (cadence.continues(located.boxes)) {
+                cadence.located(located.boxes);
+                return located;
+            }
+        }
+        byte[] cropSource = cadence.cropsDue(atMs) ? nv21 : null;
+        IdentityHintResult verified =
+            evaluate(finder.find(true), cropSource, rawWidth, rawHeight, rotationDegrees, atMs);
+        if (verified != null) {
+            cadence.verified(verified.boxes, verified.cropsRgb112 != null, atMs);
+        }
+        return verified;
+    }
+
+    private List<DetectedFaceInput> findFaces(
+        boolean verify,
+        byte[] nv21,
+        int rawWidth,
+        int rawHeight,
+        int rotationDegrees
+    ) {
+        FaceDetector activeDetector = verify ? ensureVerifier() : ensureLocator();
         if (activeDetector == null) return null;
 
         List<Face> mlFaces;
@@ -151,16 +253,14 @@ final class OwnerFaceIdentityDetector {
                 nv21,
                 rawWidth,
                 rawHeight,
-                normalizedRotation,
+                rotationDegrees,
                 InputImage.IMAGE_FORMAT_NV21
             );
             mlFaces = Tasks.await(activeDetector.process(image), DETECT_TIMEOUT_MS, TimeUnit.MILLISECONDS);
         } catch (Exception ignored) {
             return null;
         }
-        if (closed.get() || mlFaces == null || mlFaces.isEmpty()) {
-            return null;
-        }
+        if (mlFaces == null) return null;
 
         List<DetectedFaceInput> inputs = new ArrayList<>(mlFaces.size());
         for (Face face : mlFaces) {
@@ -177,40 +277,50 @@ final class OwnerFaceIdentityDetector {
                 landmarkPoint(face, FaceLandmark.MOUTH_LEFT)
             ));
         }
-        return evaluateAndAlignNv21(inputs, nv21, rawWidth, rawHeight, normalizedRotation, atMs);
+        return inputs;
     }
 
     void close() {
         closed.set(true);
-        FaceDetector active;
+        FaceDetector activeVerifier;
+        FaceDetector activeLocator;
         synchronized (detectorLock) {
-            active = detector;
-            detector = null;
+            activeVerifier = verifier;
+            activeLocator = locator;
+            verifier = null;
+            locator = null;
         }
-        if (active != null) {
-            try {
-                active.close();
-            } catch (RuntimeException ignored) {}
+        closeQuietly(activeVerifier);
+        closeQuietly(activeLocator);
+    }
+
+    FaceDetector ensureVerifier() {
+        synchronized (detectorLock) {
+            if (verifier == null) verifier = createWhileOpen(verifierFactory);
+            return verifier;
         }
     }
 
-    FaceDetector ensureDetector() {
+    FaceDetector ensureLocator() {
         synchronized (detectorLock) {
-            if (closed.get()) return null;
-            if (detector == null) {
-                FaceDetector created = detectorFactory.get();
-                if (closed.get()) {
-                    if (created != null) {
-                        try {
-                            created.close();
-                        } catch (RuntimeException ignored) {}
-                    }
-                    return null;
-                }
-                detector = created;
-            }
-            return detector;
+            if (locator == null) locator = createWhileOpen(locatorFactory);
+            return locator;
         }
+    }
+
+    private FaceDetector createWhileOpen(Supplier<FaceDetector> factory) {
+        if (closed.get()) return null;
+        FaceDetector created = factory.get();
+        if (!closed.get()) return created;
+        closeQuietly(created);
+        return null;
+    }
+
+    private static void closeQuietly(FaceDetector detector) {
+        if (detector == null) return;
+        try {
+            detector.close();
+        } catch (RuntimeException ignored) {}
     }
 
     private static Point2 landmarkPoint(Face face, int type) {
@@ -223,7 +333,7 @@ final class OwnerFaceIdentityDetector {
 
     /**
      * Pure-Java evaluation, deterministic sorting, 5-keypoint similarity alignment, and bilinear
-     * NV21 -> 112x112 RGB cropping. Returns {@code null} when no valid faces exist.
+     * NV21 -> 112x112 RGB cropping. Returns {@code null} only for unusable input.
      */
     static IdentityHintResult evaluateAndAlignNv21(
         List<DetectedFaceInput> faces,
@@ -233,13 +343,24 @@ final class OwnerFaceIdentityDetector {
         int rotationDegrees,
         long atMs
     ) {
-        if (faces == null || faces.isEmpty() || nv21 == null || rawWidth <= 0 || rawHeight <= 0) {
-            return null;
-        }
+        return nv21 == null
+            ? null
+            : evaluate(faces, nv21, rawWidth, rawHeight, rotationDegrees, atMs);
+    }
+
+    /** Normalizes and orders located faces, aligning crops only when {@code cropSource} is set. */
+    private static IdentityHintResult evaluate(
+        List<DetectedFaceInput> faces,
+        byte[] cropSource,
+        int rawWidth,
+        int rawHeight,
+        int rotationDegrees,
+        long atMs
+    ) {
+        if (faces == null || rawWidth <= 0 || rawHeight <= 0) return null;
         int normalizedRotation = normalizeRotationDegrees(rotationDegrees);
         int uprightWidth = (normalizedRotation == 90 || normalizedRotation == 270) ? rawHeight : rawWidth;
         int uprightHeight = (normalizedRotation == 90 || normalizedRotation == 270) ? rawWidth : rawHeight;
-        if (uprightWidth <= 0 || uprightHeight <= 0) return null;
 
         List<ValidFace> valid = new ArrayList<>(faces.size());
         for (DetectedFaceInput face : faces) {
@@ -255,7 +376,6 @@ final class OwnerFaceIdentityDetector {
             if (!(xMax > xMin) || !(yMax > yMin)) continue;
             valid.add(new ValidFace(new NormalizedBox(xMin, yMin, xMax, yMax), face));
         }
-        if (valid.isEmpty()) return null;
 
         // Deterministic ordering: largest normalized box area first, then xMin asc, then yMin asc.
         valid.sort((lhs, rhs) -> {
@@ -266,16 +386,31 @@ final class OwnerFaceIdentityDetector {
             return Double.compare(lhs.box.yMin, rhs.box.yMin);
         });
 
+        List<NormalizedBox> sortedBoxes = new ArrayList<>(valid.size());
+        for (ValidFace entry : valid) sortedBoxes.add(entry.box);
+
+        // A crowd over the wire limit reports every face without crops. Matching a subset could
+        // name the owner while silently hiding a competing face.
+        boolean crop = cropSource != null && !valid.isEmpty() && valid.size() <= MAX_WIRE_FACE_COUNT;
+        List<String> crops = crop
+            ? alignCrops(valid, cropSource, rawWidth, rawHeight, normalizedRotation)
+            : null;
+        if (crop && crops == null) return null;
+        return new IdentityHintResult(sortedBoxes.size(), sortedBoxes, crops, Math.max(0L, atMs));
+    }
+
+    private static List<String> alignCrops(
+        List<ValidFace> faces,
+        byte[] nv21,
+        int rawWidth,
+        int rawHeight,
+        int normalizedRotation
+    ) {
         int expectedMinLength = rawWidth * rawHeight + (rawWidth * rawHeight) / 2;
         if (nv21.length < expectedMinLength) return null;
 
-        List<ValidFace> capped = valid.size() > MAX_WIRE_FACE_COUNT
-            ? valid.subList(0, MAX_WIRE_FACE_COUNT)
-            : valid;
-        List<NormalizedBox> sortedBoxes = new ArrayList<>(capped.size());
-        List<String> crops = new ArrayList<>(capped.size());
-        for (ValidFace entry : capped) {
-            sortedBoxes.add(entry.box);
+        List<String> crops = new ArrayList<>(faces.size());
+        for (ValidFace entry : faces) {
             String encodedCrop = "";
             try {
                 Point2[] keypoints = resolveFiveKeypoints(entry.input);
@@ -287,7 +422,7 @@ final class OwnerFaceIdentityDetector {
             }
             crops.add(encodedCrop);
         }
-        return new IdentityHintResult(sortedBoxes.size(), sortedBoxes, crops, Math.max(0L, atMs));
+        return crops;
     }
 
     /**

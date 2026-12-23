@@ -96,7 +96,23 @@ public enum OwnerFaceCounter {
     }
   }
 
-  /// Local bridge event. Only a coarse match or an unknown group may go on the wire.
+  /// Identifies the camera frame behind a local event so late results can be rejected.
+  public struct FrameStamp: Equatable, Sendable {
+    /// Changes with the lens or capture source.
+    public let generation: Int64
+    /// Increases with every event from one camera.
+    public let sequence: Int64
+    /// Unix epoch milliseconds when the sensor captured the frame.
+    public let capturedAtMs: Int64
+
+    public init(generation: Int64, sequence: Int64, capturedAtMs: Int64) {
+      self.generation = generation
+      self.sequence = sequence
+      self.capturedAtMs = capturedAtMs
+    }
+  }
+
+  /// Local bridge event. An empty one says nobody is in view. Only a coarse match or an unknown group may go on the wire.
   public struct IdentityHint: Equatable, Sendable {
     public let faceCount: Int
     public let boxes: [NormalizedBox]
@@ -115,7 +131,7 @@ public enum OwnerFaceCounter {
       self.atMs = atMs
     }
 
-    public func toDictionary(cameraId: String? = nil) -> [String: Any] {
+    public func toDictionary(cameraId: String? = nil, frame: FrameStamp? = nil) -> [String: Any] {
       var dict: [String: Any] = [
         "faceCount": faceCount,
         "boxes": boxes.map { $0.toDictionary() },
@@ -127,23 +143,45 @@ public enum OwnerFaceCounter {
       if let cameraId {
         dict["cameraId"] = cameraId
       }
+      if let frame {
+        dict["generation"] = frame.generation
+        dict["sequence"] = frame.sequence
+        dict["capturedAtMs"] = frame.capturedAtMs
+      }
       return dict
     }
   }
 
-  /// Preserves the detected boxes when pixel data is unavailable for alignment.
-  public static func evaluate(boxes: [NormalizedBox], atMs: Int64) -> IdentityHint? {
+  /// Reports face locations without crops. Every face is kept, since dropping one could hide the
+  /// owner or make a group look unambiguous.
+  public static func evaluate(boxes: [NormalizedBox], atMs: Int64) -> IdentityHint {
     let valid = clampAndSortBoxes(boxes)
-    guard !valid.isEmpty else { return nil }
-    let capped = Array(valid.prefix(maxWireFaceCount))
-    return IdentityHint(faceCount: capped.count, boxes: capped, atMs: max(Int64(0), atMs))
+    return IdentityHint(faceCount: valid.count, boxes: valid, atMs: max(Int64(0), atMs))
   }
 
   /// Allowlists and validates the coarse daemon identity-hint wire payload, natively stripping
   /// `cropsRgb112`, `boxes`, embeddings, or any extra keys before forwarding to `LiveCameraSession`.
   /// Returns `nil` if the base hint is invalid, and omits only a malformed `ownerBox` without
-  /// dropping an otherwise valid hint.
-  public static func sanitizeIdentityHintWirePayload(_ hint: [String: Any]) -> [String: Any]? {
+  /// dropping an otherwise valid hint. A `lost` hint withdraws an earlier match, so it carries only
+  /// its time and must not claim an owner or a profile revision.
+  public static func sanitizeIdentityHintWirePayload(
+    _ hint: [String: Any],
+    revision: String? = nil
+  ) -> [String: Any]? {
+    var kind: String?
+    if let rawKind = hint["kind"], !(rawKind is NSNull) {
+      guard let parsed = rawKind as? String, parsed == "match" || parsed == "lost" else { return nil }
+      kind = parsed
+    }
+    if kind == "lost" {
+      guard parseExactInt(hint["faceCount"]) == 0,
+        let atMs = parseNonNegativeInt64(hint["atMs"]),
+        revision == nil,
+        ["ownerFaceIndex", "ownerBox"].allSatisfy({ hint[$0] == nil || hint[$0] is NSNull })
+      else { return nil }
+      return ["kind": "lost", "faceCount": 0, "atMs": atMs]
+    }
+
     guard let faceCount = parseExactInt(hint["faceCount"]),
       faceCount >= 1,
       faceCount <= maxWireFaceCount
@@ -178,7 +216,8 @@ public enum OwnerFaceCounter {
       }
     }
 
-    guard faceCount > 1 || wire["ownerFaceIndex"] != nil else { return nil }
+    guard wire["ownerFaceIndex"] != nil || (faceCount > 1 && kind == nil) else { return nil }
+    if let kind { wire["kind"] = kind }
     return wire
   }
 
@@ -231,14 +270,13 @@ public enum OwnerFaceCounter {
       if lhs.box.xMin != rhs.box.xMin { return lhs.box.xMin < rhs.box.xMin }
       return lhs.box.yMin < rhs.box.yMin
     }
-    let capped = Array(sorted.prefix(maxWireFaceCount))
 
     var sortedBoxes: [NormalizedBox] = []
     var crops: [String] = []
-    sortedBoxes.reserveCapacity(capped.count)
-    crops.reserveCapacity(capped.count)
+    sortedBoxes.reserveCapacity(sorted.count)
+    crops.reserveCapacity(sorted.count)
 
-    for entry in capped {
+    for entry in sorted {
       sortedBoxes.append(entry.box)
       if let affine = computeSimilarityTransform112(keypoints: entry.keypoints),
         let cropData = warp(affine)
@@ -530,9 +568,14 @@ public enum OwnerFaceCounter {
   }
 
   #if canImport(Vision) && canImport(CoreVideo)
-  /// AVFoundation delivers upright, unmirrored buffers. Skip landmarks and pixel reads
-  /// only when Vision detects no valid face.
-  public static func detect(in pixelBuffer: CVPixelBuffer, atMs: Int64) -> IdentityHint? {
+  /// AVFoundation delivers upright, unmirrored buffers. Locates every face afresh, then runs
+  /// landmarks and pixel reads only when `needsCrops` asks for them. Returns `nil` when Vision
+  /// fails, which is not evidence that nobody is in view.
+  public static func detect(
+    in pixelBuffer: CVPixelBuffer,
+    atMs: Int64,
+    needsCrops: ([NormalizedBox]) -> Bool
+  ) -> IdentityHint? {
     let width = CVPixelBufferGetWidth(pixelBuffer)
     let height = CVPixelBufferGetHeight(pixelBuffer)
     guard width > 0, height > 0 else { return nil }
@@ -545,9 +588,7 @@ public enum OwnerFaceCounter {
     } catch {
       return nil
     }
-    guard let rectResults = rectRequest.results, !rectResults.isEmpty else {
-      return nil
-    }
+    guard let rectResults = rectRequest.results else { return nil }
 
     let stage1Candidates: [(box: NormalizedBox, value: VNFaceObservation)] = rectResults.compactMap {
       observation in
@@ -561,7 +602,8 @@ public enum OwnerFaceCounter {
       guard let clamped = clampBox(raw) else { return nil }
       return (box: clamped, value: observation)
     }
-    guard !stage1Candidates.isEmpty else { return nil }
+    let located = evaluate(boxes: stage1Candidates.map { $0.box }, atMs: atMs)
+    guard located.faceCount > 0, needsCrops(located.boxes) else { return located }
 
     // Stage 2: run landmarks ONLY on the detected faces from Stage 1, preserving every Stage 1
     // face even if Stage 2 omits one or fails.
@@ -736,7 +778,7 @@ public enum OwnerFaceCounter {
   }
   #endif
 
-  private static func sanitizeWireOwnerBox(_ raw: [String: Any]) -> [String: Double]? {
+  static func sanitizeWireOwnerBox(_ raw: [String: Any]) -> [String: Double]? {
     guard let xMin = parseFiniteDouble(raw["xMin"]),
       let yMin = parseFiniteDouble(raw["yMin"]),
       let xMax = parseFiniteDouble(raw["xMax"]),
@@ -786,7 +828,7 @@ public enum OwnerFaceCounter {
     return nil
   }
 
-  private static func parseExactInt(_ value: Any?) -> Int? {
+  static func parseExactInt(_ value: Any?) -> Int? {
     guard let value, !(value is NSNull), !isBooleanValue(value) else { return nil }
     if let i = value as? Int { return i }
     if let i64 = value as? Int64 { return Int(exactly: i64) }
@@ -796,7 +838,7 @@ public enum OwnerFaceCounter {
     return nil
   }
 
-  private static func parseNonNegativeInt64(_ value: Any?) -> Int64? {
+  static func parseNonNegativeInt64(_ value: Any?) -> Int64? {
     guard let value, !(value is NSNull), !isBooleanValue(value) else { return nil }
     if let i64 = value as? Int64 { return i64 >= 0 ? i64 : nil }
     if let i = value as? Int { return i >= 0 ? Int64(i) : nil }
@@ -808,7 +850,7 @@ public enum OwnerFaceCounter {
     return nil
   }
 
-  private static func boxIoU(_ a: NormalizedBox, _ b: NormalizedBox) -> Double {
+  static func boxIoU(_ a: NormalizedBox, _ b: NormalizedBox) -> Double {
     let ixMin = Swift.max(a.xMin, b.xMin)
     let iyMin = Swift.max(a.yMin, b.yMin)
     let ixMax = Swift.min(a.xMax, b.xMax)

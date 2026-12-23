@@ -11,11 +11,10 @@ import {
   FACE_CROP_RGB_BYTES,
   IDENTITY_HINT_COOLDOWN_MS,
   IDENTITY_HINT_MIN_INTERVAL_MS,
-  createAlignedOwnerMatchState,
+  createOwnerTracker,
+  type OwnerTrackObservation,
   loadOnnxFaceEmbedder,
   matchAlignedFaceCropsToOwner,
-  ownerFaceLabelFromBox,
-  resetAlignedOwnerMatchState,
   validateOwnerEmbedding,
   type FaceEmbedder,
   type OwnerEmbedding,
@@ -38,13 +37,18 @@ function createOwnerProfileFreshness(
     clear() {
       loadedAt = undefined;
     },
-    isFresh() {
+    isFresh(leadMs = 0) {
       if (!loadedAt || freshnessMs <= 0) return false;
       // WebView's monotonic clock can pause in sleep. Wall time can expire a grant
       // sooner, never extend it; a backwards jump on either clock forces a refresh.
       const elapsed = now() - loadedAt.monotonic;
       const wallElapsed = Date.now() - loadedAt.wall;
-      return elapsed >= 0 && elapsed < freshnessMs && wallElapsed >= 0 && wallElapsed < freshnessMs;
+      return (
+        elapsed >= 0 &&
+        elapsed < freshnessMs - leadMs &&
+        wallElapsed >= 0 &&
+        wallElapsed < freshnessMs - leadMs
+      );
     },
   };
 }
@@ -66,6 +70,7 @@ export interface MobileOwnerIdentityModelAssets {
 }
 
 export interface MobileOwnerIdentityMatcherPorts {
+  showTrack?(observation: OwnerTrackObservation): void;
   loadOwnerProfile(): Promise<OwnerEmbedding | null> | OwnerEmbedding | null;
   currentRevision?: () => string | null;
   loadEmbedderModel?: () =>
@@ -181,13 +186,14 @@ export function createMobileOwnerIdentityMatcher(
   const minHintIntervalMs = Math.max(0, ports.minHintIntervalMs ?? IDENTITY_HINT_MIN_INTERVAL_MS);
 
   const freshness = createOwnerProfileFreshness(ports.profileFreshnessMs, now);
-  let matchState = createAlignedOwnerMatchState();
+  let tracker: ReturnType<typeof createOwnerTracker> | undefined;
+  let sequence = 0;
+  let pending: NativeIdentityHintEvent | undefined;
+  let newest: { generation: number; sequence: number } | undefined;
   let generation = 0;
   let disposed = false;
   let inFlight = false;
   let activeCameraId: string | undefined;
-  let lastSentKey: string | undefined;
-  let lastSentAtMs = Number.NEGATIVE_INFINITY;
 
   let cachedProfile: OwnerEmbedding | null = null;
   let embedder: ClosableFaceEmbedder | undefined;
@@ -211,27 +217,32 @@ export function createMobileOwnerIdentityMatcher(
   };
 
   const resetTrackingAndCooldown = () => {
-    resetAlignedOwnerMatchState(matchState);
-    matchState = createAlignedOwnerMatchState();
-    lastSentKey = undefined;
-    lastSentAtMs = Number.NEGATIVE_INFINITY;
+    pending = undefined;
+    newest = undefined;
+    tracker?.stop();
+    tracker = undefined;
   };
 
-  const ensureOwnerProfile = async (token: number): Promise<OwnerEmbedding | null | undefined> => {
-    if (disposed || token !== generation) return null;
-    if (freshness.isFresh()) return cachedProfile;
+  let renewal: Promise<OwnerEmbedding | null | undefined> | undefined;
+  const renewalLeadMs = Math.min(
+    1000,
+    (ports.profileFreshnessMs ?? DEFAULT_PROFILE_FRESHNESS_MS) / 4,
+  );
+
+  const loadProfile = async (token: number): Promise<OwnerEmbedding | null | undefined> => {
     try {
+      const oldRevision = ports.currentRevision?.();
       const loaded = await ports.loadOwnerProfile();
       if (disposed || token !== generation) return null;
       const validated =
         loaded?.model === DEFAULT_SFACE_MODEL_NAME ? validateOwnerEmbedding(loaded) : null;
-      const changed = !sameOwnerProfile(cachedProfile, validated);
+      const changed =
+        cachedProfile &&
+        (!sameOwnerProfile(cachedProfile, validated) || oldRevision !== ports.currentRevision?.());
       cachedProfile = validated;
       freshness.markLoaded();
       if (changed) {
-        resetAlignedOwnerMatchState(matchState);
-        lastSentKey = undefined;
-        lastSentAtMs = Number.NEGATIVE_INFINITY;
+        tracker?.invalidate();
       }
       if (!validated && embedder) {
         await releaseCurrentEmbedder();
@@ -241,12 +252,38 @@ export function createMobileOwnerIdentityMatcher(
       if (!disposed && token === generation) {
         freshness.clear();
         cachedProfile = null;
-        resetAlignedOwnerMatchState(matchState);
+        tracker?.invalidate();
         await releaseCurrentEmbedder();
       }
       return undefined;
     }
   };
+
+  function ensureOwnerProfile(token: number, renew = false) {
+    if (disposed || token !== generation) return null;
+    const valid = freshness.isFresh();
+    if (valid && (!renew || freshness.isFresh(renewalLeadMs))) return cachedProfile;
+    if (!renewal) {
+      const request = loadProfile(token);
+      renewal = request;
+      const settled = () => {
+        if (renewal === request) renewal = undefined;
+      };
+      void request.then(settled, settled);
+    }
+    return valid ? cachedProfile : renewal;
+  }
+
+  function reset() {
+    generation++;
+    inFlight = false;
+    activeCameraId = undefined;
+    renewal = undefined;
+    freshness.clear();
+    cachedProfile = null;
+    embedderInitFailed = false;
+    resetTrackingAndCooldown();
+  }
 
   const ensureEmbedder = async (token: number): Promise<ClosableFaceEmbedder | undefined> => {
     while (true) {
@@ -258,8 +295,8 @@ export function createMobileOwnerIdentityMatcher(
         continue;
       }
 
-      let pending: Promise<ClosableFaceEmbedder | undefined> | undefined;
-      pending = (async (): Promise<ClosableFaceEmbedder | undefined> => {
+      let loading: Promise<ClosableFaceEmbedder | undefined> | undefined;
+      loading = (async (): Promise<ClosableFaceEmbedder | undefined> => {
         try {
           const assets = ports.loadEmbedderModel
             ? await ports.loadEmbedderModel()
@@ -318,201 +355,215 @@ export function createMobileOwnerIdentityMatcher(
           }
           return undefined;
         } finally {
-          if (embedderPromise === pending) {
+          if (embedderPromise === loading) {
             embedderPromise = undefined;
           }
         }
       })();
-      embedderPromise = pending;
+      embedderPromise = loading;
 
-      const created = await pending;
+      const created = await loading;
       if (disposed || token !== generation) return undefined;
       return created;
     }
   };
 
-  return {
-    async handleEvent(event: NativeIdentityHintEvent): Promise<NativeIdentityHintPost | null> {
-      const { cameraId, faceCount, atMs } = event;
-      if (disposed || !cameraId || inFlight) return null;
-      if (activeCameraId && activeCameraId !== cameraId) return null;
+  async function handleEvent(
+    event: NativeIdentityHintEvent,
+  ): Promise<NativeIdentityHintPost | null> {
+    const { cameraId, faceCount, atMs } = event;
+    if (disposed || !cameraId || (activeCameraId && activeCameraId !== cameraId)) return null;
+    activeCameraId = cameraId;
+    const token = generation;
+    if (
+      !Number.isSafeInteger(faceCount) ||
+      faceCount < 0 ||
+      faceCount > MAX_WIRE_FACE_COUNT ||
+      !Number.isSafeInteger(atMs) ||
+      atMs < 0
+    ) {
+      tracker?.invalidate();
+      return null;
+    }
+    if (event.sequence !== undefined) {
       if (
-        !Number.isSafeInteger(faceCount) ||
-        faceCount < 1 ||
-        faceCount > MAX_WIRE_FACE_COUNT ||
-        !Number.isSafeInteger(atMs) ||
-        atMs < 0
-      ) {
-        freshness.clear();
-        resetAlignedOwnerMatchState(matchState);
+        event.generation === undefined ||
+        !Number.isSafeInteger(event.generation) ||
+        !Number.isSafeInteger(event.sequence) ||
+        !Number.isSafeInteger(event.capturedAtMs)
+      )
+        return null;
+      if (
+        newest &&
+        (event.generation < newest.generation ||
+          (event.generation === newest.generation && event.sequence <= newest.sequence))
+      )
+        return null;
+      newest = { generation: event.generation, sequence: event.sequence };
+    }
+    const local = (tracker ??= createOwnerTracker({
+      now: event.capturedAtMs === undefined ? now : (ports.now ?? Date.now),
+      hintCooldownMs,
+      minHintIntervalMs,
+      reverifyIntervalMs,
+      trackingIouThreshold,
+      show: (o) => ports.showTrack?.(o),
+      async send(hint) {
+        const result = await ports.sendIdentityHint({ cameraId, hint });
+        if (disposed || generation !== token) return false;
+        if (result.denied) {
+          reset();
+          await releaseCurrentEmbedder();
+          return false;
+        }
+        return result.accepted;
+      },
+    }));
+    const boxes = event.boxes?.map(sanitizeBox);
+    const located = boxes?.length === faceCount && boxes.every((b): b is OwnerFaceBox => !!b);
+    const frame = {
+      generation: event.generation ?? token,
+      sequence: event.sequence ?? ++sequence,
+      capturedAtMs: event.capturedAtMs ?? now(),
+      atMs,
+      boxes: located ? boxes : [],
+    };
+    if (!faceCount || (!located && event.sequence !== undefined)) {
+      pending = undefined;
+      local.locate(frame);
+      return null;
+    }
+    if (inFlight && event.cropsRgb112) {
+      pending = event;
+      local.invalidate();
+      return null;
+    }
+    if (located && !local.locate(frame)) return null;
+    // Native cadence controls when to verify. Every new crop can contradict the track.
+    if (!event.cropsRgb112) {
+      if (!freshness.isFresh() || ports.currentRevision?.() === null) {
+        local.invalidate();
         return null;
       }
+      return local.track(frame);
+    }
+    const priming = located && event.sequence !== undefined && !local.readyForTracking(frame);
+    if (located && !priming) local.beginVerification(frame);
+    inFlight = true;
+    try {
+      let ownerFaceIndex: number | undefined;
+      let ownerBox: OwnerFaceBox | undefined;
 
-      activeCameraId = cameraId;
-      const token = generation;
-      const state = matchState;
-      inFlight = true;
+      const rawBoxes = event.boxes;
+      const rawCrops = event.cropsRgb112;
+      const alignedBoxes: OwnerFaceBox[] = [];
+      const alignedEncodedCrops: Array<string | undefined> = [];
+      const alignedOriginalIndices: number[] = [];
 
-      try {
-        let ownerFaceIndex: number | undefined;
-        let ownerBox: OwnerFaceBox | undefined;
-
-        const rawBoxes = event.boxes;
-        const rawCrops = event.cropsRgb112;
-        const alignedBoxes: OwnerFaceBox[] = [];
-        const alignedEncodedCrops: Array<string | undefined> = [];
-        const alignedOriginalIndices: number[] = [];
-
-        // Both detectors preserve missing crops with empty placeholders. A shorter array has
-        // ambiguous indices, so never attribute an owner to a box from it.
-        if (
-          Array.isArray(rawCrops) &&
-          rawCrops.length === faceCount &&
-          (!rawBoxes || (Array.isArray(rawBoxes) && rawBoxes.length === faceCount))
-        ) {
-          for (let i = 0; i < faceCount; i += 1) {
-            if (rawBoxes) {
-              const clean = sanitizeBox(rawBoxes[i]);
-              if (!clean) continue;
-              alignedBoxes.push(clean);
-            }
-            alignedOriginalIndices.push(i);
-            alignedEncodedCrops.push(rawCrops[i]);
+      // Both detectors preserve missing crops with empty placeholders. A shorter array has
+      // ambiguous indices, so never attribute an owner to a box from it.
+      if (
+        Array.isArray(rawCrops) &&
+        rawCrops.length === faceCount &&
+        (!rawBoxes || (Array.isArray(rawBoxes) && rawBoxes.length === faceCount))
+      ) {
+        for (let i = 0; i < faceCount; i += 1) {
+          if (rawBoxes) {
+            const clean = sanitizeBox(rawBoxes[i]);
+            if (!clean) continue;
+            alignedBoxes.push(clean);
           }
+          alignedOriginalIndices.push(i);
+          alignedEncodedCrops.push(rawCrops[i]);
         }
+      }
 
-        const hasEncodedCrops = alignedEncodedCrops.some(
-          (encoded) => typeof encoded === "string" && encoded.length > 0,
-        );
-        if (hasEncodedCrops) {
-          const profile = await ensureOwnerProfile(token);
-          if (disposed || token !== generation || profile === undefined) return null;
+      const hasEncodedCrops = alignedEncodedCrops.some(
+        (encoded) => typeof encoded === "string" && encoded.length > 0,
+      );
+      if (hasEncodedCrops) {
+        const profile = await ensureOwnerProfile(token, true);
+        if (disposed || token !== generation || profile === undefined) return null;
 
-          if (profile) {
-            const revision = ports.currentRevision?.();
-            const grantStillValid = async () => {
-              const current = await ensureOwnerProfile(token);
-              return (
-                current !== undefined &&
-                sameOwnerProfile(profile, current) &&
-                revision !== null &&
-                revision === ports.currentRevision?.()
-              );
-            };
-            const activeEmbedder = await ensureEmbedder(token);
-            // Loading the model can outlast the sharing grant, even without an opt-out event.
-            const canInfer = activeEmbedder && (await grantStillValid());
+        if (profile) {
+          const revision = ports.currentRevision?.();
+          const grantStillValid = async () => {
+            const current = await ensureOwnerProfile(token);
+            return (
+              current !== undefined &&
+              sameOwnerProfile(profile, current) &&
+              revision !== null &&
+              revision === ports.currentRevision?.()
+            );
+          };
+          const activeEmbedder = await ensureEmbedder(token);
+          // Loading the model can outlast the sharing grant, even without an opt-out event.
+          const canInfer = activeEmbedder && (await grantStillValid());
+          if (disposed || token !== generation) return null;
+
+          if (priming) return null;
+          if (canInfer) {
+            let expired = false;
+            const match = await matchAlignedFaceCropsToOwner({
+              atMs,
+              faceCount,
+              boxes: alignedBoxes,
+              cropsRgb112: alignedEncodedCrops.map(decodeBase64CropRgb112),
+              embedding: profile,
+              embedder: {
+                ...activeEmbedder,
+                async embed(tensor) {
+                  if (expired || !(await grantStillValid()) || disposed || token !== generation) {
+                    expired = true;
+                    throw new Error("Owner profile expired");
+                  }
+                  return activeEmbedder.embed(tensor);
+                },
+              },
+              threshold,
+              margin,
+            });
+            const canPublish = !expired && match.status === "matched" && (await grantStillValid());
             if (disposed || token !== generation) return null;
 
-            if (canInfer) {
-              const needsDecode =
-                faceCount === 1 ||
-                state.lastVerifyAtMs === undefined ||
-                atMs < state.lastVerifyAtMs ||
-                atMs - state.lastVerifyAtMs >= reverifyIntervalMs;
-              const decodedCrops = needsDecode
-                ? alignedEncodedCrops.map((encoded) => decodeBase64CropRgb112(encoded))
-                : undefined;
-
-              let expired = false;
-              const match = await matchAlignedFaceCropsToOwner({
-                atMs,
-                faceCount,
-                boxes: alignedBoxes,
-                ...(decodedCrops ? { cropsRgb112: decodedCrops } : {}),
-                embedding: profile,
-                embedder: {
-                  ...activeEmbedder,
-                  async embed(tensor) {
-                    if (expired || !(await grantStillValid()) || disposed || token !== generation) {
-                      expired = true;
-                      throw new Error("Owner profile expired");
-                    }
-                    return activeEmbedder.embed(tensor);
-                  },
-                },
-                threshold,
-                margin,
-                reverifyIntervalMs,
-                trackingIouThreshold,
-                state,
-              });
-              const canPublish =
-                !expired && match.status === "matched" && (await grantStillValid());
-              if (!canPublish && (expired || match.status === "matched"))
-                resetAlignedOwnerMatchState(state);
-              if (disposed || token !== generation) return null;
-
-              if (canPublish && match.ownerFaceIndex !== undefined) {
-                const mappedIndex =
-                  alignedOriginalIndices[match.ownerFaceIndex] ?? match.ownerFaceIndex;
-                if (mappedIndex >= 0 && mappedIndex < faceCount) {
-                  ownerFaceIndex = mappedIndex;
-                  ownerBox = sanitizeBox(match.ownerBox ?? alignedBoxes[match.ownerFaceIndex]);
-                }
+            if (canPublish && match.ownerFaceIndex !== undefined) {
+              const mappedIndex =
+                alignedOriginalIndices[match.ownerFaceIndex] ?? match.ownerFaceIndex;
+              if (mappedIndex >= 0 && mappedIndex < faceCount) {
+                ownerFaceIndex = mappedIndex;
+                ownerBox = sanitizeBox(match.ownerBox ?? alignedBoxes[match.ownerFaceIndex]);
               }
             }
           }
-        } else {
-          resetAlignedOwnerMatchState(state);
-        }
-
-        if (faceCount === 1 && ownerFaceIndex !== 0) return null;
-        const hint: NativeIdentityHintPost = {
-          faceCount,
-          ...(ownerFaceIndex !== undefined ? { ownerFaceIndex } : {}),
-          ...(ownerFaceIndex !== undefined && ownerBox !== undefined ? { ownerBox } : {}),
-          atMs,
-        };
-
-        const label = faceCount > 1 && ownerBox ? ownerFaceLabelFromBox(ownerBox) : undefined;
-        const key = `${hint.faceCount}:${label ?? (ownerFaceIndex !== undefined ? "matched" : "unknown")}`;
-        const currentNow = now();
-        if (currentNow - lastSentAtMs < minHintIntervalMs) {
-          return null;
-        }
-        if (lastSentKey === key && currentNow - lastSentAtMs < hintCooldownMs) {
-          return null;
-        }
-
-        const result = await ports.sendIdentityHint({ cameraId, hint }).catch(() => null);
-        if (disposed || token !== generation || !result) return null;
-        if (result.denied) {
-          freshness.clear();
-          cachedProfile = null;
-          resetTrackingAndCooldown();
-          await releaseCurrentEmbedder();
-          return null;
-        }
-        if (!result.accepted) return null;
-        lastSentKey = key;
-        lastSentAtMs = currentNow;
-        return hint;
-      } finally {
-        if (token === generation) {
-          inFlight = false;
         }
       }
-    },
+      if (located) return local.verified(frame, ownerFaceIndex);
+      if (faceCount === 1 && ownerFaceIndex !== 0) return null;
+      return local.unlocated({
+        faceCount,
+        atMs,
+        ...(ownerFaceIndex !== undefined ? { ownerFaceIndex } : {}),
+        ...(ownerBox ? { ownerBox } : {}),
+      });
+    } finally {
+      if (token === generation) {
+        inFlight = false;
+        const next = pending;
+        pending = undefined;
+        if (next && (next.sequence === undefined || next.sequence === newest?.sequence)) {
+          newest = undefined;
+          void handleEvent(next).catch(() => local.invalidate());
+        }
+      }
+    }
+  }
 
-    reset() {
-      generation += 1;
-      inFlight = false;
-      activeCameraId = undefined;
-      freshness.clear();
-      cachedProfile = null;
-      embedderInitFailed = false;
-      resetTrackingAndCooldown();
-    },
-
+  return {
+    handleEvent,
+    reset,
     async dispose() {
       disposed = true;
-      generation += 1;
-      inFlight = false;
-      activeCameraId = undefined;
-      freshness.clear();
-      cachedProfile = null;
-      resetTrackingAndCooldown();
+      reset();
       await releaseCurrentEmbedder();
     },
 

@@ -14,6 +14,7 @@ final class LiveCameraPlugin: CAPPlugin, CAPBridgedPlugin {
   let jsName = "LiveCamera"
   let pluginMethods = methods([
     "availability", "start", "switchFacing", "stop", "loadOwnerProfile", "postIdentityHint",
+    "showOwnerTrack",
   ])
 
   weak var audio: CallAudio?
@@ -177,6 +178,7 @@ final class LiveCameraPlugin: CAPPlugin, CAPBridgedPlugin {
 
       guard let overlay = LiveCameraOverlay.attach(
         to: hostView,
+        cameraId: cameraId,
         facing: requestedFacing,
         recordingTrace: recordTrace,
         callbacks: LiveCameraOverlay.Callbacks(
@@ -232,11 +234,23 @@ final class LiveCameraPlugin: CAPPlugin, CAPBridgedPlugin {
               _ = self.stopInternal(reason: "error", notifyServer: true, errorMessage: message)
             }
           },
-          onIdentityHint: { [weak self] event in
+          onIdentityHint: { [weak self] event, frame, faceCount in
             DispatchQueue.main.async {
-              guard let self, self.activeSession?.cameraId == cameraId else { return }
+              guard let self, self.activeSession?.cameraId == cameraId,
+                self.activeOverlay?.ownerTrack.report(frame, faceCount: faceCount) == true
+              else { return }
               self.notifyListeners("identityHint", data: event)
             }
+          },
+          onSourceChanged: { [weak self] generation in
+            DispatchQueue.main.async {
+              guard let self, self.activeSession?.cameraId == cameraId else { return }
+              self.activeOverlay?.ownerTrack.begin(generation: generation)
+            }
+          },
+          onPreviewRotated: { [weak self] in
+            guard let self, self.activeSession?.cameraId == cameraId else { return }
+            self.activeOverlay?.ownerTrack.redraw()
           }
         )
       )
@@ -269,6 +283,7 @@ final class LiveCameraPlugin: CAPPlugin, CAPBridgedPlugin {
           return
         }
       }
+      self.activeOverlay?.ownerTrack.revoke()
       session.switchFacing(nextFacing) { [weak self] result in
         guard let self, self.activeSession === session else {
           call.reject("Camera stopped during switch", "CANCELLED")
@@ -319,10 +334,12 @@ final class LiveCameraPlugin: CAPPlugin, CAPBridgedPlugin {
         let response = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
         let profile = response["profile"], profile is NSNull || profile is [String: Any]
       else {
+        self.activeOverlay?.ownerTrack.revoke()
         call.reject("Owner profile unavailable", "UNAVAILABLE")
         return
       }
       guard let revision = response["revision"] as? String, !revision.isEmpty, !(profile is NSNull) else {
+        self.activeOverlay?.ownerTrack.revoke()
         call.resolve(["profile": NSNull()])
         return
       }
@@ -337,7 +354,9 @@ final class LiveCameraPlugin: CAPPlugin, CAPBridgedPlugin {
         let session = self.activeSession,
         session.cameraId == cameraId,
         let hint = call.getObject("hint"),
-        let wire = OwnerFaceCounter.sanitizeIdentityHintWirePayload(hint),
+        let wire = OwnerFaceCounter.sanitizeIdentityHintWirePayload(
+          hint, revision: call.getString("revision")
+        ),
         JSONSerialization.isValidJSONObject(wire),
         let body = try? JSONSerialization.data(withJSONObject: wire)
       else {
@@ -345,7 +364,22 @@ final class LiveCameraPlugin: CAPPlugin, CAPBridgedPlugin {
         return
       }
       let receipt = await session.postIdentityHint(hintData: body, revision: call.getString("revision"))
+      if receipt.denied, self.activeSession === session {
+        self.activeOverlay?.ownerTrack.revoke()
+      }
       call.resolve(["accepted": receipt.accepted, "denied": receipt.denied])
+    }
+  }
+
+  /// Shows, moves or clears the matched owner's frame on the local preview.
+  @objc func showOwnerTrack(_ call: CAPPluginCall) {
+    let update = OwnerTrackUpdate.parse(call.jsObjectRepresentation)
+    DispatchQueue.main.async { [weak self] in
+      guard let self, let update, let overlay = self.activeOverlay else {
+        call.resolve(["accepted": false])
+        return
+      }
+      call.resolve(["accepted": overlay.ownerTrack.apply(update)])
     }
   }
 
@@ -359,6 +393,7 @@ final class LiveCameraPlugin: CAPPlugin, CAPBridgedPlugin {
         let shouldContinue = await self.prepareFullAccuracyForActiveSession(session)
         guard shouldContinue else { return }
       }
+      self.activeOverlay?.ownerTrack.revoke()
       session.switchFacing(nextFacing) { [weak self] result in
         guard let self, self.activeSession === session else { return }
         if case .success(let resolvedFacing) = result {

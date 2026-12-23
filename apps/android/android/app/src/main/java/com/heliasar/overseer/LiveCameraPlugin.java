@@ -227,6 +227,13 @@ public final class LiveCameraPlugin extends Plugin {
                         stopInternal("error", true, message);
                     });
                 }
+                @Override public void onOwnerTrackLost() {
+                    if (Looper.myLooper() == Looper.getMainLooper()) {
+                        overlay.clearOwnerTrack();
+                    } else {
+                        main.post(overlay::clearOwnerTrack);
+                    }
+                }
                 @Override public void onIdentityHint(JSONObject payload) {
                     if (payload == null) return;
                     main.post(() -> {
@@ -300,6 +307,7 @@ public final class LiveCameraPlugin extends Plugin {
                 }
                 main.post(() -> {
                     boolean stillActive = activeSession == session && session.isActiveCamera(cameraId);
+                    if (stillActive && result == null) session.revokeOwnerTrack();
                     JSObject response = new JSObject().put("profile", JSONObject.NULL);
                     if (stillActive && result != null) {
                         response.put("profile", result.opt("profile"));
@@ -308,6 +316,36 @@ public final class LiveCameraPlugin extends Plugin {
                     call.resolve(response);
                 });
             });
+        });
+    }
+
+    /**
+     * Draws the matched owner's reticle for a frame this camera reported in {@code identityHint}, or
+     * clears it when {@code box} is missing. Resolves {@code applied: false} for stale requests.
+     */
+    @PluginMethod public void showOwnerTrack(PluginCall call) {
+        OwnerTrackGate.Request request = OwnerTrackGate.parse(call.getData());
+        if (request == null) {
+            call.reject("Invalid owner track", "INVALID_ARGUMENT");
+            return;
+        }
+        main.post(() -> {
+            LiveCameraSession session = activeSession;
+            LiveCameraOverlay overlay = activeOverlay;
+            OwnerTrackGate.Decision decision = OwnerTrackGate.Decision.IGNORED;
+            if (session != null && overlay != null) {
+                if (getContext().checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                    decision = session.resolveOwnerTrack(call.getString("cameraId"), request);
+                } else {
+                    session.revokeOwnerTrack();
+                }
+            }
+            switch (decision.action()) {
+                case SHOW -> overlay.showOwnerTrack(decision);
+                case CLEAR -> overlay.clearOwnerTrack();
+                case IGNORE -> {}
+            }
+            call.resolve(new JSObject().put("applied", decision.action() != OwnerTrackGate.Action.IGNORE));
         });
     }
 
@@ -330,9 +368,14 @@ public final class LiveCameraPlugin extends Plugin {
                 return;
             }
             String revision = call.getString("revision");
+            if ("lost".equals(wire.opt("kind")) && revision != null) {
+                call.resolve(new JSObject().put("accepted", false));
+                return;
+            }
             byte[] body = wire.toString().getBytes(StandardCharsets.UTF_8);
             io.execute(() -> {
                 LiveCameraSession.HintResult result = session.postIdentityHint(body, revision);
+                if (result == LiveCameraSession.HintResult.DENIED) session.revokeOwnerTrack();
                 JSObject out = new JSObject();
                 out.put("accepted", result == LiveCameraSession.HintResult.ACCEPTED);
                 out.put("denied", result == LiveCameraSession.HintResult.DENIED);
@@ -345,6 +388,9 @@ public final class LiveCameraPlugin extends Plugin {
      * Allowlists and validates the coarse daemon identity-hint wire payload, stripping crops,
      * boxes, embeddings, and any extra keys. Returns {@code null} when the base hint is invalid,
      * and omits only a malformed {@code ownerBox} without dropping an otherwise valid hint.
+     *
+     * <p>{@code kind} is optional. A {@code match} must name the owner's face. A {@code lost} hint
+     * reports that an earlier match ended, so it carries only a zero face count and its time.
      */
     static JSONObject sanitizeIdentityHintWirePayload(JSONObject hint) {
         if (hint == null) return null;
@@ -353,7 +399,13 @@ public final class LiveCameraPlugin extends Plugin {
         double faceCountD = ((Number) rawFaceCount).doubleValue();
         if (!Double.isFinite(faceCountD) || Math.rint(faceCountD) != faceCountD) return null;
         int faceCount = (int) faceCountD;
-        if (faceCount < 1 || faceCount > MAX_WIRE_FACE_COUNT) return null;
+        Object kind = hint.isNull("kind") ? null : hint.opt("kind");
+        boolean lost = "lost".equals(kind);
+        if (kind != null && !lost && !"match".equals(kind)) return null;
+        if (faceCount < (lost ? 0 : 1) || faceCount > (lost ? 0 : MAX_WIRE_FACE_COUNT)) return null;
+        if (lost && (hint.isNull("atMs") || !hint.isNull("ownerFaceIndex") || !hint.isNull("ownerBox"))) {
+            return null;
+        }
 
         long atMs = 0L;
         if (hint.has("atMs") && !hint.isNull("atMs")) {
@@ -370,6 +422,7 @@ public final class LiveCameraPlugin extends Plugin {
         try {
             wire.put("faceCount", faceCount);
             wire.put("atMs", atMs);
+            if (kind != null) wire.put("kind", kind);
             if (hint.has("ownerFaceIndex") && !hint.isNull("ownerFaceIndex")) {
                 Object rawIdx = hint.opt("ownerFaceIndex");
                 if (rawIdx instanceof Number) {
@@ -386,7 +439,8 @@ public final class LiveCameraPlugin extends Plugin {
                     }
                 }
             }
-            if (faceCount == 1 && !wire.has("ownerFaceIndex")) return null;
+            boolean needsOwner = faceCount == 1 || "match".equals(kind);
+            if (needsOwner && !wire.has("ownerFaceIndex")) return null;
             return wire;
         } catch (Exception ignored) {
             return null;
@@ -394,32 +448,19 @@ public final class LiveCameraPlugin extends Plugin {
     }
 
     private static JSONObject sanitizeOwnerBox(JSONObject ownerBox) {
-        if (ownerBox == null) return null;
-        Double xMin = readFiniteBoxCoord(ownerBox, "xMin");
-        Double yMin = readFiniteBoxCoord(ownerBox, "yMin");
-        Double xMax = readFiniteBoxCoord(ownerBox, "xMax");
-        Double yMax = readFiniteBoxCoord(ownerBox, "yMax");
-        if (xMin == null || yMin == null || xMax == null || yMax == null) return null;
-        if (xMin < 0.0 || yMin < 0.0 || xMax > 1.0 || yMax > 1.0) return null;
-        if (!(xMax > xMin) || !(yMax > yMin)) return null;
+        OwnerFaceIdentityDetector.NormalizedBox box =
+            OwnerFaceIdentityDetector.NormalizedBox.fromJson(ownerBox);
+        if (box == null) return null;
         try {
             JSONObject cleanBox = new JSONObject();
-            cleanBox.put("xMin", xMin);
-            cleanBox.put("yMin", yMin);
-            cleanBox.put("xMax", xMax);
-            cleanBox.put("yMax", yMax);
+            cleanBox.put("xMin", box.xMin());
+            cleanBox.put("yMin", box.yMin());
+            cleanBox.put("xMax", box.xMax());
+            cleanBox.put("yMax", box.yMax());
             return cleanBox;
         } catch (Exception ignored) {
             return null;
         }
-    }
-
-    private static Double readFiniteBoxCoord(JSONObject obj, String key) {
-        if (!obj.has(key) || obj.isNull(key)) return null;
-        Object raw = obj.opt(key);
-        if (!(raw instanceof Number)) return null;
-        double value = ((Number) raw).doubleValue();
-        return Double.isFinite(value) ? value : null;
     }
 
     private void flipActive() {
