@@ -77,6 +77,10 @@ export function createHeadPlace(start: FaceBox, startMs: number) {
   let lost = { size: shown[3], ms: startMs };
   /** Out of sight. Without a face, it only comes back where it was. */
   let gone = false;
+  /** Where the head was really seen, also while the place holds still. */
+  let path: { place: Place; ms: number }[] = [{ place: shown, ms: startMs }];
+  /** The follower had lost it in the picture before. */
+  let broken = false;
   /** It went out of the picture. What is still there is a chest, until a face shows otherwise. */
   let left = false;
   /** Where the head was when the face got covered, for as long as the place holds still. */
@@ -84,8 +88,8 @@ export function createHeadPlace(start: FaceBox, startMs: number) {
 
   /** Whether someone who kept going like this has their face outside the picture now. */
   function hasLeft(ms: number) {
-    const last = recent.at(-1)!;
-    const before = recent.findLast((r) => last.ms - r.ms >= LEAVING_MS);
+    const last = path.at(-1)!;
+    const before = path.findLast((r) => last.ms - r.ms >= LEAVING_MS);
     if (!before || ms - last.ms > MOVING_MS) return false;
     const share = (ms - last.ms) / (last.ms - before.ms);
     return [0, 1].some((i) => {
@@ -141,7 +145,6 @@ export function createHeadPlace(start: FaceBox, startMs: number) {
       }
       source = from ? "face" : "head";
       head = next;
-      left = !from && (left || hasLeft(ms));
 
       if (held && !next && ms - held.ms >= BLIND_MS) held = undefined;
       if (held && next) {
@@ -157,10 +160,17 @@ export function createHeadPlace(start: FaceBox, startMs: number) {
       const found = from ?? next;
       const now = held?.place ?? (found && plus(found, rest));
       const largest = lost.size + GROWN + (GROWING * (ms - lost.ms)) / 1000;
-      gone = !now || left || (!from && !held && (now[3] > largest || (gone && !near(now, shown))));
+      const lose = !from && (!next || (!held && now![3] > largest));
+      left = !from && (left || ((lose || broken) && hasLeft(ms)));
+      broken = lose;
+      gone = !now || left || (lose && !held) || (gone && !from && !held && !near(now, shown));
       if (!now || gone) {
         atMs = ms;
         return { box: null, covered: false };
+      }
+      if (!held) {
+        path = path.filter((r) => ms - r.ms <= MOVING_MS);
+        path.push({ place: now, ms });
       }
       show(now, ms);
       recent = recent.filter((r) => ms - r.ms <= MOVING_MS + ARRIVING_MS);

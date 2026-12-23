@@ -105,6 +105,31 @@ test("someone who shot up out of the picture only comes back with a face, not as
   expect(place.see(up(0.2), [back], 700).box).not.toBeNull();
 });
 
+test("a chest does not come back either for someone who sat still until just before", () => {
+  for (const every of [33, 67]) {
+    const place = createHeadPlace(up(0.5), 0);
+    let ms = 0;
+    const see = (y: number | null, face = false) =>
+      place.see(
+        y === null ? null : up(y),
+        face ? [{ faceBox: up(y!), sideOn: false }] : [],
+        (ms += every),
+      );
+    for (let i = 0; i < 12; i++) see(0.5, true);
+    for (const y of [0.48, 0.42, 0.29, 0.16]) see(y, true);
+    see(null);
+    for (let i = 0; i < 6; i++) expect(see(0.34).box).toBeNull();
+    expect(see(0.34, true).box).not.toBeNull();
+  }
+});
+
+test("someone who goes up fast and stops at the edge keeps the mark while the head is followed", () => {
+  const place = createHeadPlace(up(0.75), 0);
+  const seen = [0.75, 0.75, 0.75, 0.75, 0.68, 0.46, 0.21];
+  seen.forEach((y, i) => place.see(up(y), [{ faceBox: up(y), sideOn: false }], 67 * (i + 1)));
+  for (let i = 8; i < 40; i++) expect(place.see(up(0.15), [], 67 * i).box).not.toBeNull();
+});
+
 test("someone who drifts slowly and is out of sight for a second comes back without a face", () => {
   const place = createHeadPlace(at(0.6), 0);
   for (let i = 1; i < 12; i++) place.see(at(0.6 + i * 0.01), [found(0.6 + i * 0.01)], i * 33);
