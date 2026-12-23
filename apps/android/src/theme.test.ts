@@ -34,7 +34,8 @@ describe("Android T3 Chat theme", () => {
       const [light, dark] = String(theme).split("@media (prefers-color-scheme: dark)");
       if (appearance === "light") {
         expect(light).toContain(`--t3-screen: ${canvas};`);
-        expect(String(glass)).toContain(`linear-gradient(${header},`);
+        expect(header).toBe(canvas);
+        expect(String(glass)).toContain("--glass-canvas: var(--halo-bg);");
         expect(header).toBe(config.cordova.preferences.StatusBarBackgroundColor);
       } else {
         expect(canvas).toBe("#000000");
@@ -43,7 +44,7 @@ describe("Android T3 Chat theme", () => {
         expect(darkGlass).toContain(`--glass-canvas: ${canvas};`);
         expect(darkGlass).toMatch(/\.voice-toggle\s*\{[^}]*anchor-name: --voice-toggle;/);
         expect(darkGlass).toContain("top: anchor(--voice-toggle center);");
-        expect(dark).toContain("--t3-screen: #171018;");
+        expect(dark).toContain("--t3-screen: #12111a;");
       }
     },
   );

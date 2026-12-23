@@ -21,24 +21,22 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 */
-/* The drawer keeps the T3 palette. These materials belong to the voice surface. */
+/* Translucent call and navigation controls use the same roles as solid panels. */
 :root {
-  --glass-ink: light-dark(#202027, #f3f3f6);
-  --glass-secondary: light-dark(#565662, #c0c0cb);
-  --glass-accent: light-dark(#572442, #ffdbed);
-  --glass-danger: light-dark(#a02340, #ffabb7);
-  --glass-edge: light-dark(rgb(35 34 47 / 15%), rgb(255 255 255 / 15%));
-  --glass-shine: light-dark(rgb(255 255 255 / 78%), rgb(255 255 255 / 9%));
-  --glass-clear: light-dark(rgb(255 255 255 / 42%), rgb(255 255 255 / 6%));
-  --glass-focus: light-dark(#744660, #f8bdd8);
+  --glass-ink: var(--halo-ink);
+  --glass-secondary: var(--halo-muted);
+  --glass-accent: var(--halo-accent);
+  --glass-danger: var(--halo-red);
+  --glass-edge: var(--halo-line);
+  --glass-shine: light-dark(rgb(255 255 255 / 60%), rgb(255 255 255 / 5%));
+  --glass-clear: color-mix(in srgb, var(--halo-lift) 70%, transparent);
+  --glass-focus: var(--halo-accent);
   --glass-rose-tint: light-dark(#cf8eae, #8b4968);
-  --glass-rose: light-dark(rgb(165 69 114 / 12%), rgb(236 145 185 / 14%));
-  --glass-berry: light-dark(#692744, #85365b);
-  --glass-sheet: light-dark(rgb(255 255 255 / 70%), rgb(35 35 42 / 78%));
-  --glass-field: light-dark(rgb(255 255 255 / 65%), rgb(0 0 0 / 16%));
-  --glass-canvas:
-    radial-gradient(ellipse at 92% 8%, #d5d7e9, transparent 68%),
-    radial-gradient(ellipse at 0% 75%, #f1dfe7, transparent 58%), linear-gradient(#f6f6f8, #eff0f4);
+  --glass-rose: var(--halo-mist);
+  --glass-berry: light-dark(#952257, #85365b);
+  --glass-sheet: color-mix(in srgb, var(--halo-panel) 94%, transparent);
+  --glass-field: var(--halo-lift);
+  --glass-canvas: var(--halo-bg);
   --glass-shadow: inset 0 1px var(--glass-shine), 0 1px 2px rgb(23 21 32 / 6%);
 }
 
