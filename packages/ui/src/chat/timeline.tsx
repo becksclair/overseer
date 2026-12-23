@@ -13,22 +13,31 @@ import {
 } from "react";
 import { createRoot } from "react-dom/client";
 import { ArrowDown, ChevronRight, Minimize2 } from "lucide-react";
-import { renderWorkLabel } from "../chat-events.ts";
 import { CopyButton } from "./copy-button.tsx";
 import {
+  calendarDayIndex,
   groupRows,
+  withTimeDividers,
+  type ChatCallStart,
   type ChatTimelineOptions,
   type ChatTimelineRow,
   type IdentifiedRow,
 } from "./model.ts";
+import { TimeDividerRow, WorkStatus } from "./parts.tsx";
 import { useChatPreferences } from "./preferences.tsx";
 import { SubagentRow } from "./subagent.tsx";
 import "./timeline.css";
 
 export { showQuarantinedHistory } from "./quarantined-history.ts";
-export { mountChatPreferences } from "./preferences.tsx";
+export { mountChatPreferences, readChatPreferences } from "./preferences.tsx";
 
-export type { ChatAsset, ChatTimelineOptions, ChatTimelineRow, GithubPreview } from "./model.ts";
+export type {
+  ChatAsset,
+  ChatCallStart,
+  ChatTimelineOptions,
+  ChatTimelineRow,
+  GithubPreview,
+} from "./model.ts";
 
 const FRESH_ENTRY_WINDOW_MS = 15_000;
 // Just past the longest entrance animation (300ms), so expiry never cuts one short.
@@ -56,26 +65,6 @@ class ChatMarkdown extends Component<ComponentProps<typeof RichText>, { failed: 
       </Suspense>
     );
   }
-}
-
-function calendarDayIndex(date: Date): number {
-  return Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / 86_400_000;
-}
-
-/** Matches T3 Code's day-aware message timestamps (`19:04`, `yesterday at 19:04`, or `11/25 19:04`). */
-export function formatMessageTimestamp(date: Date, now: Date = new Date()): string {
-  const time = date.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
-  const dayDiff = calendarDayIndex(now) - calendarDayIndex(date);
-  if (dayDiff <= 0) return time;
-  if (dayDiff === 1) return `yesterday at ${time}`;
-  const sameYear = date.getFullYear() === now.getFullYear();
-  const day = date.toLocaleDateString(
-    undefined,
-    sameYear
-      ? { month: "numeric", day: "numeric" }
-      : { year: "numeric", month: "numeric", day: "numeric" },
-  );
-  return `${day} ${time}`;
 }
 
 export function splitCompactionText(text: string): { title: string; detail?: string } {
@@ -112,8 +101,6 @@ export const Message = memo(function Message({
   row,
   options,
   copy,
-  timestamps,
-  dayKey: _dayKey,
   entering,
   updating,
   actionsVisible,
@@ -121,8 +108,6 @@ export const Message = memo(function Message({
   onDismissActions,
 }: {
   copy: boolean;
-  timestamps: boolean;
-  dayKey?: number;
   row: IdentifiedRow;
   options: ChatTimelineOptions;
   entering: boolean;
@@ -137,10 +122,7 @@ export const Message = memo(function Message({
       : row.role === "error"
         ? "Error"
         : options.assistantName?.trim() || "Kate";
-  const date = row.createdAt && timestamps ? new Date(row.createdAt) : undefined;
-  const validDate = date && !Number.isNaN(date.getTime()) ? date : undefined;
   const copyMessage = copy && Boolean(row.text);
-  const hasMeta = Boolean(validDate || copyMessage);
 
   const pressState = useRef<{
     timer?: ReturnType<typeof setTimeout>;
@@ -167,7 +149,7 @@ export const Message = memo(function Message({
     pressState.current.lastPointerType = event.pointerType;
     pressState.current.triggeredAt = 0;
     pressState.current.revealedPointerId = undefined;
-    if (!hasMeta || event.pointerType === "mouse") return;
+    if (!copyMessage || event.pointerType === "mouse") return;
     const target = event.target as Element | null;
     if (target?.closest(".chat-message-meta, button, a, input, summary, audio, video")) return;
     cancelLongPress();
@@ -209,7 +191,7 @@ export const Message = memo(function Message({
   }
 
   function handleContextMenu(event: React.MouseEvent<HTMLElement>) {
-    if (!hasMeta || pressState.current.lastPointerType === "mouse") return;
+    if (!copyMessage || pressState.current.lastPointerType === "mouse") return;
     const target = event.target as Element | null;
     if (target?.closest(".chat-message-meta, button, a, input, summary, audio, video")) return;
     const activePointerId = pressState.current.pointerId ?? pressState.current.revealedPointerId;
@@ -241,17 +223,6 @@ export const Message = memo(function Message({
     </div>
   );
 
-  const timeElement = validDate && (
-    <time
-      dateTime={row.createdAt}
-      title={validDate.toLocaleString()}
-      tabIndex={copyMessage ? undefined : 0}
-    >
-      {formatMessageTimestamp(validDate)}
-    </time>
-  );
-  const copyElement = copyMessage && <CopyButton label="Copy message" value={() => row.text} />;
-
   return (
     <article
       className={`chat-row chat-row--${row.role}`}
@@ -260,6 +231,7 @@ export const Message = memo(function Message({
       data-entering={entering || undefined}
       data-updating={updating}
       data-actions-visible={actionsVisible || undefined}
+      data-copyable={copyMessage || undefined}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
@@ -269,20 +241,10 @@ export const Message = memo(function Message({
       onClick={handleClick}
     >
       {row.role === "user" ? <div className="chat-bubble">{prose}</div> : prose}
-      {hasMeta && (
-        <footer className="chat-message-meta">
-          {row.role === "user" ? (
-            <>
-              {timeElement}
-              {copyElement}
-            </>
-          ) : (
-            <>
-              {copyElement}
-              {timeElement}
-            </>
-          )}
-        </footer>
+      {copyMessage && (
+        <div className="chat-message-meta">
+          <CopyButton label="Copy message" value={() => row.text} />
+        </div>
       )}
     </article>
   );
@@ -387,6 +349,7 @@ function WorkGroup({
 
 function Feed({
   rows,
+  calls,
   enteringIds,
   updatingIds,
   empty,
@@ -395,8 +358,10 @@ function Feed({
   jump,
   pinned,
   thinking,
+  onStage,
 }: {
   rows: readonly IdentifiedRow[];
+  calls: readonly ChatCallStart[];
   enteringIds: ReadonlySet<string>;
   updatingIds: ReadonlyMap<string, "a" | "b">;
   empty?: string;
@@ -405,11 +370,13 @@ function Feed({
   jump: () => void;
   pinned: boolean;
   thinking: string | undefined;
+  onStage: boolean;
 }) {
   const preferences = useChatPreferences();
   const list = useRef<HTMLDivElement>(null);
   const [revealedRowId, setRevealedRowId] = useState<string | null>(null);
-  const [dayKey, setDayKey] = useState(() => calendarDayIndex(new Date()));
+  // Re-renders at midnight so divider days stay current.
+  const [, setDayKey] = useState(() => calendarDayIndex(new Date()));
   const dismissActions = useCallback(() => setRevealedRowId(null), []);
 
   useEffect(() => {
@@ -458,7 +425,7 @@ function Feed({
     return () => document.removeEventListener("pointerdown", onPointerDown, true);
   }, [revealedRowId]);
 
-  useLayoutEffect(follow, [rows, empty, follow]);
+  useLayoutEffect(follow, [rows, calls, empty, follow]);
   useLayoutEffect(() => {
     if (!list.current) return;
     // Image decode, late diagram layout and reopening the drawer can all change the bottom edge.
@@ -479,12 +446,15 @@ function Feed({
       if (composer) layout.style.removeProperty("--chat-composer-height");
     };
   }, [follow, options.composer]);
+  const items = groupRows(preferences.timestamps ? withTimeDividers(rows, calls) : rows);
   return (
     <>
       <div className="chat-feed" ref={list}>
-        {rows.length === 0 && empty && <div className="chat-empty">{empty}</div>}
-        {groupRows(rows).map((item) =>
-          item.kind === "agents" ? (
+        {items.length === 0 && empty && <div className="chat-empty">{empty}</div>}
+        {items.map((item) =>
+          item.kind === "time" ? (
+            <TimeDividerRow key={item.id} divider={item} entering={enteringIds.has(item.id)} />
+          ) : item.kind === "agents" ? (
             <ul
               className="chat-agent-card"
               aria-label="Subagent activity"
@@ -512,8 +482,6 @@ function Feed({
               row={item.row}
               options={options}
               copy={preferences.copy}
-              timestamps={preferences.timestamps}
-              dayKey={dayKey}
               entering={enteringIds.has(item.row.id)}
               updating={updatingIds.get(item.row.id)}
               actionsVisible={revealedRowId === item.row.id}
@@ -530,15 +498,7 @@ function Feed({
             />
           ),
         )}
-        {thinking && preferences.thinking && (
-          <div
-            className="chat-thinking"
-            role="status"
-            ref={(element) => {
-              if (element) renderWorkLabel(element, thinking, true);
-            }}
-          />
-        )}
+        {thinking && !onStage && <WorkStatus label={thinking} animate={preferences.thinking} />}
       </div>
       {!options.onPinnedChange && !pinned && (
         <button type="button" className="chat-jump" aria-label="Jump to latest" onClick={jump}>
@@ -558,6 +518,7 @@ function isFreshRow(createdAt?: string): boolean {
 export function mountChatTimeline(container: HTMLElement, options: ChatTimelineOptions = {}) {
   const root = createRoot(container);
   const records = new Map<string, IdentifiedRow>();
+  const calls = new Map<string, ChatCallStart>();
   // Rows keep data-entering only briefly, so a later remount (a work row gaining detail) does not
   // replay its entrance animation.
   const enteringIds = new Map<string, ReturnType<typeof setTimeout>>();
@@ -578,6 +539,7 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
   let serial = 0;
   let pinned = true;
   let thinking: string | undefined;
+  let onStage = false;
   let hydrated = false;
   let lastFollowTop = 0;
   let disposed = false;
@@ -621,6 +583,7 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
       if (disposed) return;
       hydrated = true;
       const rows = Array.from(records.values());
+      const callStarts = Array.from(calls.values());
       const enteringSnapshot = new Set(enteringIds.keys());
       const updatingSnapshot = new Map(
         Array.from(updatingIds, ([id, entry]) => [id, entry.phase] as const),
@@ -628,6 +591,7 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
       root.render(
         <Feed
           rows={rows}
+          calls={callStarts}
           enteringIds={enteringSnapshot}
           updatingIds={updatingSnapshot}
           empty={empty}
@@ -636,9 +600,19 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
           jump={jump}
           pinned={pinned}
           thinking={thinking}
+          onStage={onStage}
         />,
       );
     });
+  }
+  function markEntering(id: string) {
+    enteringIds.set(
+      id,
+      setTimeout(() => {
+        enteringIds.delete(id);
+        render();
+      }, ENTERING_MARK_MS),
+    );
   }
   container.addEventListener("scroll", onScroll, { passive: true });
   render();
@@ -647,13 +621,7 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
       const id = row.id ?? `local:${++serial}`;
       const previous = records.get(id);
       if (hydrated && !previous && isFreshRow(row.createdAt)) {
-        enteringIds.set(
-          id,
-          setTimeout(() => {
-            enteringIds.delete(id);
-            render();
-          }, ENTERING_MARK_MS),
-        );
+        markEntering(id);
       } else if (hydrated && previous && previous.text !== row.text && !enteringIds.has(id)) {
         const current = updatingIds.get(id);
         if (current) clearTimeout(current.timer);
@@ -667,13 +635,31 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
           }, UPDATING_MARK_MS),
         });
       }
-      records.set(id, { ...row, id });
+      records.set(id, {
+        ...row,
+        id,
+        firstCreatedAt: previous?.firstCreatedAt ?? row.createdAt,
+        seenAt: previous?.seenAt ?? Date.now(),
+      });
       if (row.forceScroll) jump();
       render();
     },
-    setThinking(label: string | undefined) {
-      if (thinking === label) return;
+    /**
+     * Record a voice call the app saw connect. Call it after any `clear()` for that conversation,
+     * which forgets recorded calls. Recording an `id` again changes nothing.
+     */
+    recordCallStart(call: ChatCallStart) {
+      if (calls.has(call.id) || !Number.isFinite(Date.parse(call.startedAt))) return;
+      calls.set(call.id, call);
+      if (hydrated && isFreshRow(call.startedAt)) markEntering(`call:${call.id}`);
+      render();
+    },
+    /** `onStage`: the call stage shows this status, so the transcript does not repeat it. */
+    setThinking(label: string | undefined, status: { onStage?: boolean } = {}) {
+      const stage = status.onStage ?? false;
+      if (thinking === label && onStage === stage) return;
       thinking = label;
+      onStage = stage;
       render();
     },
     setAssistantName(name: string) {
@@ -688,8 +674,10 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
     },
     clear(message?: string) {
       thinking = undefined;
+      onStage = false;
       hydrated = false;
       records.clear();
+      calls.clear();
       clearMotionMarks();
       empty = message;
       lastFollowTop = 0;

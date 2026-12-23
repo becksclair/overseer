@@ -3,7 +3,9 @@ import { expect, mock, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { AudioChip, formatAudioTime, middleTruncateAttachmentName } from "./audio-chip.tsx";
 import { ChatMarkdown } from "./markdown.tsx";
-import { groupRows } from "./model.ts";
+import { groupRows, withTimeDividers, type FeedEntry, type IdentifiedRow } from "./model.ts";
+import { formatDividerLabel } from "./parts.tsx";
+import { ChatSample } from "./preferences.tsx";
 
 const renderedElements: unknown[] = [];
 mock.module("react-dom/client", () => ({
@@ -16,13 +18,8 @@ mock.module("react-dom/client", () => ({
     };
   },
 }));
-const {
-  CompactionDivider,
-  formatMessageTimestamp,
-  Message,
-  mountChatTimeline,
-  splitCompactionText,
-} = await import("./timeline.tsx");
+const { CompactionDivider, Message, mountChatTimeline, splitCompactionText } =
+  await import("./timeline.tsx");
 
 test("a compaction row stands alone and renders as a labelled divider with split detail", () => {
   const row = { id: "c1", role: "compaction" as const, text: "Context compacted 91% → 34%" };
@@ -43,52 +40,34 @@ test("a compaction row stands alone and renders as a labelled divider with split
   expect(html).toContain("91% → 34%");
 });
 
-test("user message renders actions and timestamp below the bubble rather than inside it", () => {
-  const html = renderToStaticMarkup(
-    <Message
-      row={{
-        id: "u1",
-        role: "user",
-        text: "> Quoted line\n\nYeah, lets do that.",
-        createdAt: "2026-11-27T19:04:00.000Z",
-      }}
-      options={{}}
-      copy
-      timestamps
-      entering={false}
-      actionsVisible={false}
-      onRevealActions={() => {}}
-      onDismissActions={() => {}}
-    />,
-  );
-  const bubbleEnd = html.indexOf("</div><footer");
-  const footerIndex = html.indexOf('<footer class="chat-message-meta">');
-  expect(html).toContain('class="chat-bubble"');
-  expect(bubbleEnd).toBeGreaterThan(-1);
-  expect(footerIndex).toBeGreaterThan(bubbleEnd);
-  // On user messages, timestamp precedes the copy button like T3 Code.
-  expect(html.indexOf("<time", footerIndex)).toBeLessThan(html.indexOf("<button", footerIndex));
-  expect(html).not.toContain('tabindex="0"');
-
-  // When copy is disabled, the timestamp itself becomes keyboard-focusable so Tab can still reveal it.
-  const timestampOnlyHtml = renderToStaticMarkup(
-    <Message
-      row={{
-        id: "u2",
-        role: "user",
-        text: "Hello",
-        createdAt: "2026-11-27T19:04:00.000Z",
-      }}
-      options={{}}
-      copy={false}
-      timestamps
-      entering={false}
-      actionsVisible={false}
-      onRevealActions={() => {}}
-      onDismissActions={() => {}}
-    />,
-  );
-  expect(timestampOnlyHtml).toContain('tabindex="0"');
+test("a message shows no speaker or time, and keeps its speaker and copy action", () => {
+  const row = {
+    id: "u1",
+    role: "user" as const,
+    text: "> Quoted line\n\nYeah, lets do that.",
+    createdAt: "2026-11-27T19:04:00.000Z",
+  };
+  const message = (copy: boolean) =>
+    renderToStaticMarkup(
+      <Message
+        row={row}
+        options={{}}
+        copy={copy}
+        entering={false}
+        actionsVisible={false}
+        onRevealActions={() => {}}
+        onDismissActions={() => {}}
+      />,
+    );
+  const html = message(true);
+  expect(html).toContain('aria-label="You"');
+  expect(html).not.toContain("<time");
+  expect(html).not.toContain(">You<");
+  expect(html).toContain('data-copyable="true"');
+  // The action sits beside the bubble, never inside it.
+  expect(html).toContain('</div></div><div class="chat-message-meta"><button');
+  expect(message(false)).not.toContain("<button");
+  expect(message(false)).not.toContain("chat-message-meta");
 });
 
 test("assistant messages use the configured assistant name", () => {
@@ -97,7 +76,6 @@ test("assistant messages use the configured assistant name", () => {
       row={{ id: "a1", role: "assistant", text: "Hola." }}
       options={{ assistantName: "Marta" }}
       copy
-      timestamps
       entering={false}
       actionsVisible={false}
       onRevealActions={() => {}}
@@ -136,16 +114,165 @@ test("mountChatTimeline updates the assistant author label live without remounti
   handle.destroy();
 });
 
-test("day-aware message timestamps format today, yesterday, and older dates", () => {
-  const now = new Date(2026, 10, 28, 13, 0, 0);
-  const today = new Date(2026, 10, 28, 9, 15, 0);
-  const yesterday = new Date(2026, 10, 27, 19, 4, 0);
-  const older = new Date(2026, 10, 20, 8, 30, 0);
+const local = (day: number, hour: number, minute = 0) =>
+  new Date(2026, 10, day, hour, minute).toISOString();
+const say = (id: string, createdAt?: string): IdentifiedRow => ({
+  id,
+  role: "user",
+  text: id,
+  createdAt,
+});
+const today = new Date(2026, 10, 28, 23, 0);
+const shape = (entries: FeedEntry[]) =>
+  entries.map((entry) =>
+    "role" in entry
+      ? entry.id
+      : [entry.id, entry.callStarted && "call", entry.newDay && "day"].filter(Boolean).join(" "),
+  );
 
-  expect(formatMessageTimestamp(today, now)).not.toContain("yesterday");
-  expect(formatMessageTimestamp(yesterday, now)).toMatch(/^yesterday at /);
-  expect(formatMessageTimestamp(older, now)).not.toContain("yesterday");
-  expect(formatMessageTimestamp(older, now)).toMatch(/20/);
+test("dividers mark new days and silences of three hours or more", () => {
+  const rows = [
+    say("a", local(28, 9)),
+    say("b", local(28, 11, 59)),
+    say("c", local(28, 14, 59)),
+    say("untimed"),
+    say("d", local(29, 0, 1)),
+  ];
+  expect(shape(withTimeDividers(rows, [], today))).toEqual([
+    "a",
+    "b",
+    "time:c",
+    "c",
+    "untimed",
+    "time:d day",
+    "d",
+  ]);
+  // A first message from an earlier day says which day it was.
+  expect(shape(withTimeDividers([say("old", local(20, 9))], [], today))).toEqual([
+    "time:old day",
+    "old",
+  ]);
+});
+
+test("only recorded calls draw a call start, placed by time", () => {
+  const history = [say("before", local(28, 9)), say("after", local(28, 9, 10))];
+  expect(shape(withTimeDividers(history, [], today))).toEqual(["before", "after"]);
+  const calls = [
+    { id: "second", startedAt: local(28, 9, 20) },
+    { id: "first", startedAt: local(28, 9, 5) },
+    { id: "broken", startedAt: "not a time" },
+  ];
+  expect(shape(withTimeDividers(history, calls, today))).toEqual([
+    "before",
+    "call:first call",
+    "after",
+    "call:second call",
+  ]);
+  // A live row without a timestamp is ordered by when the timeline received it.
+  const live = [{ ...say("note"), seenAt: Date.parse(local(28, 9, 6)) }];
+  expect(shape(withTimeDividers(live, [calls[1]!], today))).toEqual(["call:first call", "note"]);
+  // The call divider stands in for the gap it follows.
+  expect(
+    shape(withTimeDividers(history, [{ id: "late", startedAt: local(28, 20) }], today)),
+  ).toEqual(["before", "after", "call:late call"]);
+});
+
+test("a row updated hours later keeps its first place in time", () => {
+  const rows = [
+    say("a", local(28, 9)),
+    { ...say("work", local(28, 18)), firstCreatedAt: local(28, 9, 1) },
+    say("b", local(28, 9, 2)),
+  ];
+  expect(shape(withTimeDividers(rows, [], today))).toEqual(["a", "work", "b"]);
+});
+
+const work = (id: string, createdAt: string): IdentifiedRow => ({
+  id,
+  role: "activity",
+  text: id,
+  taskId: "t",
+  createdAt,
+});
+const agent = (id: string, createdAt: string): IdentifiedRow => ({
+  ...work(id, createdAt),
+  subagent: { id, title: id, status: "running" },
+});
+
+test("a divider splits grouped work, and never dangles after a joined subagent card", () => {
+  const split = groupRows(
+    withTimeDividers([work("w1", local(28, 9)), work("w2", local(28, 13))], [], today),
+  );
+  expect(split.map((item) => item.kind)).toEqual(["work", "time", "work"]);
+  const joined = groupRows(
+    withTimeDividers([agent("s1", local(28, 9)), agent("s2", local(28, 13))], [], today),
+  );
+  expect(joined.map((item) => item.kind)).toEqual(["agents"]);
+});
+
+test("divider labels name the call, the day and the time", () => {
+  const at = new Date(2026, 10, 28, 19, 8).getTime();
+  const time = new Date(at).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+  const base = { kind: "time" as const, id: "d", at };
+  const now = new Date(2026, 10, 28);
+  expect(formatDividerLabel({ ...base, callStarted: true, newDay: false }, now)).toBe(
+    `Call started · ${time}`,
+  );
+  expect(formatDividerLabel({ ...base, callStarted: false, newDay: false }, now)).toBe(time);
+  expect(formatDividerLabel({ ...base, callStarted: false, newDay: true }, now)).toContain("28");
+  expect(
+    formatDividerLabel({ ...base, callStarted: false, newDay: true }, new Date(2027, 0, 2)),
+  ).toContain("2026");
+});
+
+test("the timeline records call starts once, forgets them on clear and yields to the stage", async () => {
+  const container = {
+    textContent: "",
+    classList: { add() {}, remove() {} },
+    addEventListener() {},
+    removeEventListener() {},
+    clientHeight: 0,
+    scrollHeight: 0,
+    scrollTop: 0,
+  } as unknown as HTMLElement;
+  renderedElements.length = 0;
+  const handle = mountChatTimeline(container);
+  const html = async () => {
+    await Promise.resolve();
+    return renderToStaticMarkup(renderedElements.at(-1) as React.ReactElement);
+  };
+
+  handle.recordCallStart({ id: "call-1", startedAt: new Date().toISOString() });
+  handle.recordCallStart({ id: "call-1", startedAt: new Date().toISOString() });
+  expect((await html()).match(/aria-label="Call started/g)).toHaveLength(1);
+
+  handle.setThinking("Searching");
+  expect(await html()).toContain('class="chat-thinking"');
+  handle.setThinking("Searching", { onStage: true });
+  expect(await html()).not.toContain("chat-thinking");
+  handle.setThinking("Searching");
+  expect(await html()).toContain('class="chat-thinking"');
+
+  handle.clear("Start a call.");
+  const cleared = await html();
+  expect(cleared).not.toContain("Call started");
+  expect(cleared).toContain("Start a call.");
+  handle.destroy();
+});
+
+test("the preview follows each chat appearance switch", () => {
+  const on = renderToStaticMarkup(
+    <ChatSample preferences={{ copy: true, timestamps: true, thinking: true }} />,
+  );
+  expect(on).toContain("Call started");
+  expect(on).toContain("Copy sample message");
+  expect(on).toContain("chat-thinking");
+  const off = renderToStaticMarkup(
+    <ChatSample preferences={{ copy: false, timestamps: false, thinking: false }} />,
+  );
+  expect(off).not.toContain("Call started");
+  expect(off).not.toContain("<button");
+  // Animation off keeps the status in place.
+  expect(off).toContain("chat-thinking");
 });
 
 test("inline audio chip renders compact T3-style controls, truncation, and failure state", () => {
