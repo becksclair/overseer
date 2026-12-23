@@ -1513,6 +1513,20 @@ export class PhoneErrandStore {
     return row ? rowToDecisionCard(row) : undefined;
   }
 
+  /** The venue's offer the owner last said yes to. It may differ from the original goal. */
+  acceptedOffer(errandId: string): { question: string; askedAt: string } | undefined {
+    const row = this.#database
+      .query<PhoneDecisionCardRow, [string]>(
+        "SELECT * FROM phone_decision_cards WHERE errand_id = ? AND state = 'answered' ORDER BY answered_at DESC LIMIT 1",
+      )
+      .get(errandId);
+    const card = row && rowToDecisionCard(row);
+    const answer = card?.options.find(({ id }) => id === card.selectedOptionId);
+    return card && answer?.kind === "yes"
+      ? { question: card.question, askedAt: card.createdAt }
+      : undefined;
+  }
+
   updateDecisionCardSession(cardId: string, sessionId: string): void {
     this.#database
       .query(
