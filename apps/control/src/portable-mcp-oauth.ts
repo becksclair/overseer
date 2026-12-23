@@ -117,6 +117,21 @@ export async function getPortableMcpOAuthStatus(
   return "connected";
 }
 
+/** Whether the owner's current sign-in to this server includes a scope. */
+export async function portableMcpGrants(
+  stateDirectory: string,
+  id: PortableMcpServerId,
+  serverUrl: string,
+  scope: string,
+): Promise<boolean> {
+  if ((await getPortableMcpOAuthStatus(stateDirectory, id, serverUrl, true)) !== "connected")
+    return false;
+  const stored = await readStoredState(storageFile(stateDirectory, id, serverUrl));
+  // A server leaves the scope out of its answer when it granted exactly what was asked for.
+  const granted = stored?.tokens?.scope ?? stored?.scope;
+  return granted?.split(" ").includes(scope) === true;
+}
+
 export async function disconnectPortableMcpOAuth(
   stateDirectory: string,
   id: PortableMcpServerId,

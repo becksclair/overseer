@@ -340,3 +340,90 @@ describe("camera host", () => {
     expect(log).toContain("post aborted");
   });
 });
+
+function shared() {
+  const f = fixture();
+  const calls: unknown[][] = [];
+  const record =
+    (name: string) =>
+    (...args: unknown[]) => {
+      calls.push([name, ...args]);
+      return Promise.resolve();
+    };
+  const host = createCameraHost(
+    f.ports,
+    undefined,
+    () => ({ read: async () => "skip" as const, close: () => {}, activeShare: () => "share" }),
+    {
+      open: ({ cameraId, callId }) => void calls.push(["open", cameraId, callId]),
+      see: record("see"),
+      set: record("set"),
+      enable: record("enable"),
+      close: record("close"),
+    },
+  );
+  const begin = (isShared = true) =>
+    host.begin({
+      cameraId: ID,
+      callId: "call",
+      shared: isShared,
+      sessionId: "s 1",
+      connectionEpoch: 3,
+    });
+  return { ...f, host, calls, begin };
+}
+
+describe("following on a shared camera", () => {
+  const sighting = {
+    box: { xMin: 0.4, yMin: 0.3, xMax: 0.6, yMax: 0.6 },
+    capturedAtMs: 10,
+    verifiedAtMs: 9,
+  };
+
+  test("only the current shared camera takes checked face positions", async () => {
+    const { host, calls, begin, state } = shared();
+    host.followSighting({ cameraId: ID, sighting });
+    begin();
+    host.followSighting({ cameraId: ID, sighting: { ...sighting, name: "x" } });
+    host.followSighting({ cameraId: ID, sighting: null });
+    for (const bad of [
+      { cameraId: OTHER_ID, sighting },
+      { cameraId: ID },
+      { cameraId: ID, sighting: { ...sighting, box: { ...sighting.box, xMax: 1.2 } } },
+      { cameraId: ID, sighting: { ...sighting, box: { ...sighting.box, yMin: Number.NaN } } },
+      { cameraId: ID, sighting: { ...sighting, capturedAtMs: "10" } },
+      null,
+    ])
+      host.followSighting(bad);
+    state.connection = { ...CONNECTION, connectionEpoch: 4 };
+    host.followSighting({ cameraId: ID, sighting });
+    expect(calls).toEqual([
+      ["open", ID, "call"],
+      ["see", ID, sighting],
+      ["see", ID, null],
+    ]);
+  });
+
+  test("an ordinary webcam is never followed", () => {
+    const { host, calls, begin } = shared();
+    begin(false);
+    host.followSighting({ cameraId: ID, sighting });
+    expect(calls).toEqual([]);
+  });
+
+  test("the reason for the end decides who gets the camera back", async () => {
+    for (const [stop, end] of [
+      [(host: ReturnType<typeof shared>["host"]) => host.end(ID, "call-ended"), "call-ended"],
+      [(host: ReturnType<typeof shared>["host"]) => host.end(ID, "user"), "user"],
+      [(host: ReturnType<typeof shared>["host"]) => host.end(ID, "standby"), "interrupted"],
+      [(host: ReturnType<typeof shared>["host"]) => host.end(ID), "interrupted"],
+      [(host: ReturnType<typeof shared>["host"]) => host.stop("user"), "user"],
+      [(host: ReturnType<typeof shared>["host"]) => host.stop("system"), "interrupted"],
+    ] as const) {
+      const { host, calls, begin } = shared();
+      begin();
+      await stop(host);
+      expect(calls.at(-1)).toEqual(["close", ID, end]);
+    }
+  });
+});

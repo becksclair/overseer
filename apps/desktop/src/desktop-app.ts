@@ -456,6 +456,7 @@ const speechEagernessSelect = element<HTMLSelectElement>("#settings-speech-eager
 const effortSelect = element<HTMLSelectElement>("#settings-effort");
 const cameraSettingsFieldset = element<HTMLFieldSetElement>("#camera-settings-form");
 const cameraEnabledInput = element<HTMLInputElement>("#settings-camera-enabled");
+const cameraFollowInput = element<HTMLInputElement>("#settings-camera-follow");
 const cameraSettingsNote = element<HTMLElement>("#settings-camera-note");
 const phoneLineSection = element<HTMLElement>("#phone-line-settings-section");
 const phoneLineSummary = element<HTMLElement>("#settings-phone-line-summary");
@@ -1818,6 +1819,7 @@ const camera = bindCamera({
   panel: cameraPanel,
   preview: cameraPreview,
   title: element<HTMLElement>("#camera-title"),
+  follow: element<HTMLButtonElement>("#camera-follow"),
   stop: element<HTMLButtonElement>("#camera-stop"),
   notice: element<HTMLElement>("#camera-notice"),
   live: element<HTMLElement>("#camera-live"),
@@ -5441,6 +5443,15 @@ cameraEnabledInput.addEventListener("change", () => {
     showError(error);
   });
 });
+// Kept on this computer, like the camera it moves.
+const CAMERA_FOLLOW_KEY = "overseer.desktop.cameraFollow";
+cameraFollowInput.checked = localStorage.getItem(CAMERA_FOLLOW_KEY) !== "off";
+const saveCameraFollow = () => {
+  localStorage.setItem(CAMERA_FOLLOW_KEY, cameraFollowInput.checked ? "on" : "off");
+  void window.overseer.camera.followEnabled(cameraFollowInput.checked);
+};
+cameraFollowInput.addEventListener("change", saveCameraFollow);
+saveCameraFollow();
 const refreshCameraSettings = () =>
   cameraSettings.load().catch((error) => {
     cameraSettingsNote.textContent = `Unavailable: ${error instanceof Error ? error.message : "camera settings request failed"}`;

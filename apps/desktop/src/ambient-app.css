@@ -1781,6 +1781,23 @@ select {
   outline-offset: 2px;
 }
 
+/* On the picture, because the bar has no room for a third item. */
+.camera-panel__follow {
+  position: absolute;
+  right: 0.35rem;
+  bottom: 0.35rem;
+  background: var(--t3-card-alt);
+}
+
+.camera-panel__follow[hidden] {
+  display: none;
+}
+
+.camera-panel__follow[aria-pressed="true"] {
+  border-color: var(--t3-live);
+  background: color-mix(in srgb, var(--t3-live) 22%, var(--t3-card-alt));
+}
+
 .camera-notice {
   margin: 0;
   padding: 0.5rem 0.65rem;

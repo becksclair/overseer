@@ -4,8 +4,10 @@
  * ends it. It holds the session itself so a hung or reloaded page cannot leave the daemon's copy
  * open.
  */
+import type { OwnerFaceBox } from "@overseer/camera-vision";
 import { cameraStream } from "./cam-kontrol-stream.ts";
 import { activeShare } from "./cam-kontrol.ts";
+import type { CameraFollow, CameraFollowEnd } from "./camera-follow.ts";
 import {
   cameraFrameBody,
   cameraFrameHeaders,
@@ -58,8 +60,12 @@ export interface CameraHost {
   frame(input: unknown): Promise<CameraFrameResult>;
   /** Forwards a coarse identity transition to the daemon. */
   identityHint(input: unknown): Promise<{ accepted: boolean }>;
+  /** The page says where its verified owner is on a shared camera, or null when it lost them. */
+  followSighting(input: unknown): void;
+  /** The Follow button. */
+  followSet(cameraId: unknown, on: unknown): Promise<void>;
   /** The page ended the session. Does nothing when it already ended. */
-  end(cameraId: unknown): Promise<void>;
+  end(cameraId: unknown, reason?: unknown): Promise<void>;
   /** Ends the session on this side and tells the page. Does nothing when none is open. */
   stop(reason: CameraHostStopReason): Promise<void>;
   /** Ends the session if its control connection is no longer the open one. */
@@ -77,6 +83,16 @@ interface Session {
 }
 
 const IDENTITY_HINT_TIMEOUT_MS = 3_000;
+
+const followEnd = (reason: unknown): CameraFollowEnd =>
+  reason === "call-ended" || reason === "user" ? reason : "interrupted";
+
+function faceBox(input: unknown): OwnerFaceBox | undefined {
+  const { xMin, yMin, xMax, yMax } = (input ?? {}) as Record<string, unknown>;
+  const box = [xMin, yMin, xMax, yMax];
+  if (!box.every((side) => typeof side === "number" && side >= 0 && side <= 1)) return undefined;
+  return { xMin, yMin, xMax, yMax } as OwnerFaceBox;
+}
 
 const sessionEndpoint = (session: Session) =>
   `/v1/sessions/${encodeURIComponent(session.connection.sessionId)}/camera`;
@@ -102,16 +118,19 @@ export function createCameraHost(
   ports: CameraHostPorts,
   probe = activeShare,
   openStream = cameraStream,
+  follow?: CameraFollow,
 ): CameraHost {
   let session: Session | undefined;
   let prepared: { cameraId: string; nativeSession: string } | undefined;
   let preparing = 0;
 
-  const close = async (closing: Session) => {
+  const close = async (closing: Session, end: CameraFollowEnd) => {
     if (session === closing) {
       session = undefined;
       ports.onActive(false);
     }
+    // Lets go of the motors before the share is closed here.
+    const released = follow?.close(closing.cameraId, end);
     // A frame or identity hint already on its way must not reach the daemon after the DELETE.
     closing.stream?.close();
     closing.sending?.abort.abort();
@@ -123,6 +142,7 @@ export function createCameraHost(
         headers: cameraRequestHeaders(identityOf(closing)),
       })
       .catch(() => {});
+    await released;
   };
 
   const stop = async (reason: CameraHostStopReason) => {
@@ -132,7 +152,7 @@ export function createCameraHost(
     if (!current) return;
     // The page lets go of the device first; the DELETE can take a moment.
     ports.onStopped(current.cameraId, reason);
-    await close(current);
+    await close(current, followEnd(reason));
   };
 
   return {
@@ -156,7 +176,13 @@ export function createCameraHost(
     },
     begin(input) {
       const request = input as
-        | { shared?: unknown; cameraId?: unknown; sessionId?: unknown; connectionEpoch?: unknown }
+        | {
+            shared?: unknown;
+            cameraId?: unknown;
+            callId?: unknown;
+            sessionId?: unknown;
+            connectionEpoch?: unknown;
+          }
         | null
         | undefined;
       if (
@@ -192,8 +218,15 @@ export function createCameraHost(
         connection: { ...connection },
       };
       prepared = undefined;
-      if (previous) void close(previous);
+      if (previous) void close(previous, "interrupted");
       else ports.onActive(true);
+      const { stream } = session;
+      if (stream && typeof request.callId === "string")
+        follow?.open({
+          cameraId: request.cameraId,
+          callId: request.callId,
+          share: stream.activeShare,
+        });
       return { ok: true };
     },
 
@@ -324,10 +357,32 @@ export function createCameraHost(
       }
     },
 
-    async end(cameraId) {
+    followSighting(input) {
+      const { cameraId, sighting } = (input ?? {}) as { cameraId?: unknown; sighting?: unknown };
+      const current = session;
+      if (!current?.stream || current.cameraId !== cameraId) return;
+      if (!sameConnection(ports.connection(), current.connection)) return;
+      if (sighting === null) return follow?.see(current.cameraId, null);
+      const { box, capturedAtMs, verifiedAtMs } = (sighting ?? {}) as Record<string, unknown>;
+      const face = faceBox(box);
+      if (!face || !Number.isFinite(capturedAtMs) || !Number.isFinite(verifiedAtMs)) return;
+      follow?.see(current.cameraId, {
+        box: face,
+        capturedAtMs: capturedAtMs as number,
+        verifiedAtMs: verifiedAtMs as number,
+      });
+    },
+
+    async followSet(cameraId, on) {
+      const current = session;
+      if (current && current.cameraId === cameraId && typeof on === "boolean")
+        await follow?.set(current.cameraId, on);
+    },
+
+    async end(cameraId, reason) {
       const current = session;
       if (!current || current.cameraId !== cameraId) return;
-      await close(current);
+      await close(current, followEnd(reason));
     },
 
     stop,

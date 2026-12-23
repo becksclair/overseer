@@ -70,14 +70,38 @@ for a lost face or recenter automatically. Only retain aggregate timings and non
    and 100 ms visible lag. Any false transfer, interruption on minimize or mark beyond 250 ms is a failure.
    Keep crossings and groups synthetic. Defer sustained thermal tests to a separate opt-in.
 
-## Movement remains deferred
+## Following the owner with a shared PIXY
 
-A later controller needs an advertised capability, a live matching share, camera control permission,
-a usable position and an expiring local lease. Default on for supported cameras with a persistent
-Settings off switch. Leave Tracking alone until a verified match. Confirm Standard mode before
-moving. A temporary inspection owns the camera until restoration settles and a fresh match arrives.
-Loss holds position. Quick Stop and manual takeover cancel the lease for the rest of the call, including
-camera restarts. Explicit Resume starts a new ownership period from the then-current mode after a new match.
-Only normal call end with uninterrupted ownership may restore previously active native Tracking.
-Read the mode back before releasing the share. Never restore on Stop, manual takeover, privacy loss,
-expiry, disconnection or abnormal termination. No automatic movement is included in this release.
+On desktop, a camera shared from Cam Kontrol keeps the owner in view during a call. It is on by default.
+Settings → Camera → "Keep me in view with a shared PIXY" turns it off on this computer.
+The Follow button on the preview stops it, or starts it again, for the current call.
+
+A match says where the owner's face is. It never says who is speaking and grants no authority.
+Movement needs all of these:
+
+- Cam Kontrol reports `can_follow` for the share this call is using.
+- The Cam Kontrol plugin is enabled, its permission tier allows `camera_nudge` without asking, and its
+  sign-in includes `camera.control`. The desktop asks the daemon (`GET /v1/camera/control`) at the start
+  and every 10 seconds while it follows.
+- ADMIN is verified on a frame taken after the camera was found free.
+- A lease from Cam Kontrol, which every movement renews and which expires by itself.
+
+Share ids, leases and angles stay in the main process (`camera-follow.ts`). The page sends only the
+face box and its times. `owner-follow.ts` turns those into motor angles.
+
+Native Tracking stays on until the match. Cam Kontrol then switches to Standard, confirms the mode and
+gives out the lease.
+
+| What happens                                                      | The camera                                                                                                          | Following                                                                                 |
+| ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| The match is lost                                                 | Holds its position. If the face was leaving the picture at speed, it first finishes that move: at most 20° in 0.9 s | Continues with the next match                                                             |
+| A temporary inspection                                            | Belongs to the inspection until it has restored the view                                                            | Continues after a new match                                                               |
+| Quick Stop, manual control, or the head moves unexpectedly        | Stays as it is                                                                                                      | Off for the rest of the call, also after a camera restart, until the owner presses Follow |
+| The call ends normally                                            | Returns to Tracking if that was on before and nothing interrupted following                                         | Ends                                                                                      |
+| The share, permission or connection is lost, or the lease expires | Stays in Standard                                                                                                   | Needs a new check and a new match                                                         |
+
+It never searches for a lost face and never recenters by itself.
+
+Run `bun test packages/camera-vision/src/owner-follow.test.ts apps/desktop/src/camera-follow.test.ts
+apps/desktop/src/camera-host.test.ts`. They use a simulated PIXY with the measured motor response, a
+simulated person and a stand-in for Cam Kontrol. No hardware moves.

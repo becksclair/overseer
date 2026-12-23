@@ -6,6 +6,7 @@ const cameraFiles = [
   "camera-control.ts",
   "camera-frame.ts",
   "camera-host.ts",
+  "camera-follow.ts",
   "camera-identity-runtime.ts",
   "owner-embedder.ts",
   "owner-detector.ts",
@@ -74,6 +75,9 @@ describe("camera main process", () => {
       "camera-owner-profile-clear",
       "camera-owner-profile-share",
       "camera-end",
+      "camera-follow-sighting",
+      "camera-follow-set",
+      "camera-follow-enabled",
       "settings-camera-get",
       "settings-camera-put",
     ]) {

@@ -22,9 +22,12 @@ export async function readFrameResponse(chunks: AsyncIterable<string>): Promise<
   throw Error("Incomplete camera response");
 }
 
-async function requestCamera(request: { op: "status" }): Promise<unknown> {
+export async function requestCamera(
+  request: { op: string } & Record<string, string>,
+  timeoutMs = 1500,
+): Promise<unknown> {
   const socket = createConnection(join(homedir(), ".config/cam-kontrol/camera.sock"));
-  const timer = setTimeout(() => socket.destroy(), 1500);
+  const timer = setTimeout(() => socket.destroy(), timeoutMs);
   try {
     socket.write(JSON.stringify(request) + "\n");
     socket.setEncoding("utf8");
@@ -37,7 +40,9 @@ async function requestCamera(request: { op: "status" }): Promise<unknown> {
 
 // Only a definite "off" or an absent service permits Auto to open the device.
 // A busy, malformed or timed out response must not silently change the source.
-export async function activeShare(read = requestCamera): Promise<string | undefined> {
+export async function activeShare(
+  read: (request: { op: "status" }) => Promise<unknown> = requestCamera,
+): Promise<string | undefined> {
   const raw = await read({ op: "status" }).catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT" || error.code === "ECONNREFUSED")
       return { ok: true, sharing: false };

@@ -2,6 +2,7 @@ import { createConnection, type Socket } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { SharedView } from "./cam-kontrol.ts";
+import { toWallTime } from "./wall-clock.ts";
 
 const MAX_HEADER_BYTES = 4096;
 const MAX_JPEG_BYTES = 900_000;
@@ -45,7 +46,7 @@ function parseHeader(line: string, receivedAt: number, session?: string): Frame 
     expires: receivedAt + MAX_AGE_MS - r.age_ms,
     view: {
       sequence: r.seq,
-      capturedAtMs: performance.timeOrigin + receivedAt - r.age_ms,
+      capturedAtMs: toWallTime(receivedAt - r.age_ms),
       jpeg: new Uint8Array(r.bytes),
       moveId: r.move_id,
       moving: r.moving,

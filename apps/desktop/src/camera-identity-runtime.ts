@@ -13,9 +13,12 @@ import {
 import { createOwnerEmbedder } from "./owner-embedder.ts";
 import { consumeOwnerFrames, readVideoTrack } from "./owner-track-source.ts";
 import type { LandmarkerFrameSource } from "./face-detection.ts";
+import { fromWallTime } from "./wall-clock.ts";
 import { createOwnerDetector, type OwnerDetector, DETECTOR_LIMIT } from "./owner-detector.ts";
 
 const DEFAULT_POLL_INTERVAL_MS = 1000 / 15;
+/** A moving camera needs the 30 fps of the feed to keep up with its owner. */
+const QUICK_INTERVAL_MS = 1000 / 30;
 const DEFAULT_HINT_COOLDOWN_MS = 15_000;
 const DEFAULT_MIN_HINT_INTERVAL_MS = 2_000;
 const RGBA_CAPTURE_WIDTH = 640;
@@ -67,6 +70,8 @@ export interface CameraIdentityRuntime {
   stop(): void;
   active(): boolean;
   decoded(canvas: HTMLCanvasElement, sequence: number, capturedAtMs: number): void;
+  /** Checks every frame of a shared camera for this long. */
+  lookQuickly(ms: number): void;
   step(atMs?: number): Promise<CameraIdentityHintPayload | null>;
 }
 
@@ -122,6 +127,7 @@ export function createCameraIdentityRuntime(
   let tracker: ReturnType<typeof createOwnerTracker> | undefined;
   let sequence = 0;
   let lastDecoded = -Infinity;
+  let quickUntil = -Infinity;
   let sessionStarted = 0;
   let sessionId: string | undefined;
 
@@ -330,13 +336,17 @@ export function createCameraIdentityRuntime(
     },
 
     decoded(canvas, frameNumber, capturedAtMs) {
-      if (detecting || now() - lastDecoded < (profile ? pollIntervalMs : 500) - 2) return;
+      const interval = now() < quickUntil ? QUICK_INTERVAL_MS : pollIntervalMs;
+      if (detecting || now() - lastDecoded < (profile ? interval : 500) - 4) return;
       lastDecoded = now();
       void evaluateOnce(undefined, {
         source: canvas,
         sequence: frameNumber,
-        capturedAtMs: capturedAtMs - performance.timeOrigin,
+        capturedAtMs: fromWallTime(capturedAtMs),
       });
+    },
+    lookQuickly(ms) {
+      quickUntil = now() + ms;
     },
     step(atMs) {
       return evaluateOnce(atMs);

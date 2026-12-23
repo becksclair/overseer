@@ -140,6 +140,8 @@ interface Window {
         cameraId: string;
         sessionId: string;
         connectionEpoch: number;
+        /** The same through one voice call, so a stopped follow stays stopped. */
+        callId: string;
       }): Promise<{ ok: true } | { ok: false; reason: string }>;
       sharedView(id: string): Promise<import("./cam-kontrol.ts").SharedView | "skip" | "ended">;
       frame(
@@ -163,7 +165,20 @@ interface Window {
         enrolledAt: string,
         enabled: boolean,
       ): Promise<{ ok: boolean; notificationFailed?: boolean }>;
-      end(cameraId: string): Promise<void>;
+      followSighting(input: {
+        cameraId: string;
+        sighting: import("./camera-follow.ts").OwnerSighting | null;
+      }): Promise<void>;
+      followSet(cameraId: string, on: boolean): Promise<void>;
+      followEnabled(on: boolean): Promise<void>;
+      onFollow(
+        listener: (follow: {
+          cameraId: string;
+          state: import("./camera-follow.ts").CameraFollowState;
+          takenOver: boolean;
+        }) => void,
+      ): () => void;
+      end(cameraId: string, reason: string): Promise<void>;
       onStopped(listener: (stopped: { cameraId: string; reason: string }) => void): () => void;
     };
     screenShare: {

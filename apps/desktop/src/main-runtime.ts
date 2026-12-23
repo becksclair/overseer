@@ -87,6 +87,8 @@ import {
   saveOwnerEmbedding,
   validateOwnerEmbedding,
 } from "./camera-affect-owner-gate.ts";
+import { requestCamera } from "./cam-kontrol.ts";
+import { createCameraFollow } from "./camera-follow.ts";
 import { createCameraHost, type CameraHost } from "./camera-host.ts";
 import { withWebRtcWarpTrials } from "./webrtc-field-trials.ts";
 import {
@@ -1245,50 +1247,73 @@ function createWindow() {
     setBubbleSnapshot({ active: false });
     return deleted;
   };
-  const cameraHost = createCameraHost({
-    connection: () => {
-      const record = controlSockets.get(ownerWebContentsId);
-      return record?.identity && record.socket.readyState === WebSocketClient.OPEN
-        ? {
-            sessionId: record.identity.sessionId,
-            connectionEpoch: record.identity.connectionEpoch,
-            clientId: record.clientId,
-          }
-        : undefined;
-    },
-    post: async ({ endpoint, headers, body, signal, timeoutMs }) => {
-      const sent = await controlHttpRequest(endpoint, {
-        method: "POST",
-        headers,
-        body,
-        signal: AbortSignal.any([
-          signal,
-          AbortSignal.timeout(timeoutMs ?? CAMERA_REQUEST_TIMEOUT_MS),
-        ]),
-      });
-      if (!sent.available) return { ok: false, status: sent.status };
-      if (endpoint.endsWith("/identity-hint"))
-        return { ok: (sent.body as { delivered?: boolean } | undefined)?.delivered === true };
-      return { ok: true };
-    },
-    remove: async ({ endpoint, headers }) => {
-      await controlHttpRequest(endpoint, {
-        method: "DELETE",
-        headers,
+  const cameraFollow = createCameraFollow({
+    request: async (body, timeoutMs) =>
+      (await requestCamera(body, timeoutMs)) as Record<string, unknown>,
+    allowed: async () => {
+      const control = await controlHttpRequest("/v1/camera/control", {
         signal: AbortSignal.timeout(CAMERA_REQUEST_TIMEOUT_MS),
       });
+      return (
+        control.available && (control.body as { allowed?: unknown } | undefined)?.allowed === true
+      );
     },
-    canShowCamera: () => bubbleController?.canShowCamera() ?? false,
-    onActive: (active) => {
-      bubbleController?.setCameraActive(active);
-      if (!offscreen && !window.webContents.isDestroyed())
-        window.webContents.setBackgroundThrottling(!active);
-    },
-    onStopped: (cameraId, reason) => {
+    onState: (cameraId, state, takenOver) => {
       if (!window.webContents.isDestroyed())
-        window.webContents.send("camera-stopped", { cameraId, reason });
+        window.webContents.send("camera-follow", { cameraId, state, takenOver });
     },
+    now: Date.now,
+    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   });
+  const cameraHost = createCameraHost(
+    {
+      connection: () => {
+        const record = controlSockets.get(ownerWebContentsId);
+        return record?.identity && record.socket.readyState === WebSocketClient.OPEN
+          ? {
+              sessionId: record.identity.sessionId,
+              connectionEpoch: record.identity.connectionEpoch,
+              clientId: record.clientId,
+            }
+          : undefined;
+      },
+      post: async ({ endpoint, headers, body, signal, timeoutMs }) => {
+        const sent = await controlHttpRequest(endpoint, {
+          method: "POST",
+          headers,
+          body,
+          signal: AbortSignal.any([
+            signal,
+            AbortSignal.timeout(timeoutMs ?? CAMERA_REQUEST_TIMEOUT_MS),
+          ]),
+        });
+        if (!sent.available) return { ok: false, status: sent.status };
+        if (endpoint.endsWith("/identity-hint"))
+          return { ok: (sent.body as { delivered?: boolean } | undefined)?.delivered === true };
+        return { ok: true };
+      },
+      remove: async ({ endpoint, headers }) => {
+        await controlHttpRequest(endpoint, {
+          method: "DELETE",
+          headers,
+          signal: AbortSignal.timeout(CAMERA_REQUEST_TIMEOUT_MS),
+        });
+      },
+      canShowCamera: () => bubbleController?.canShowCamera() ?? false,
+      onActive: (active) => {
+        bubbleController?.setCameraActive(active);
+        if (!offscreen && !window.webContents.isDestroyed())
+          window.webContents.setBackgroundThrottling(!active);
+      },
+      onStopped: (cameraId, reason) => {
+        if (!window.webContents.isDestroyed())
+          window.webContents.send("camera-stopped", { cameraId, reason });
+      },
+    },
+    undefined,
+    undefined,
+    cameraFollow,
+  );
   cameraByWindow.set(ownerWebContentsId, cameraHost);
   const notFromDesktopCamera = "Camera requests must come from the desktop window";
   const ownerEmbeddingPath = path.join(app.getPath("userData"), "camera-owner-embedding.json");
@@ -1384,8 +1409,17 @@ function createWindow() {
       await deleteOwnerEmbedding(ownerEmbeddingPath);
     });
   });
-  window.webContents.ipc.handle("camera-end", async (event, cameraId) => {
-    if (fromDesktopPage(event)) await cameraHost.end(cameraId);
+  window.webContents.ipc.handle("camera-follow-sighting", (event, input) => {
+    if (fromDesktopPage(event)) cameraHost.followSighting(input);
+  });
+  window.webContents.ipc.handle("camera-follow-set", async (event, cameraId, on) => {
+    if (fromDesktopPage(event)) await cameraHost.followSet(cameraId, on);
+  });
+  window.webContents.ipc.handle("camera-follow-enabled", async (event, on) => {
+    if (fromDesktopPage(event) && typeof on === "boolean") await cameraFollow.enable(on);
+  });
+  window.webContents.ipc.handle("camera-end", async (event, cameraId, reason) => {
+    if (fromDesktopPage(event)) await cameraHost.end(cameraId, reason);
   });
   window.webContents.ipc.handle("settings-camera-get", (event) =>
     fromDesktopPage(event)
