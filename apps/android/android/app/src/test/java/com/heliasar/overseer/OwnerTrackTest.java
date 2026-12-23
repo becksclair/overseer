@@ -223,6 +223,9 @@ public final class OwnerTrackTest {
             new float[] { -36.6f, -26.6f, 53.2f }, square(new float[] { -30, -20, 10, 20 }, 0), 0.01f
         );
         assertEquals(132f, square(new float[] { 0, 0, 132, 176 }, 0)[2], 0f);
+        assertArrayEquals(
+            "a distant face", new float[] { 72, 33, 20 }, square(new float[] { 80, 40, 84, 46 }, 0), 0.01f
+        );
     }
 
     @Test public void adminLabelSitsBesideTheSquareAndClearOfTheControls() {

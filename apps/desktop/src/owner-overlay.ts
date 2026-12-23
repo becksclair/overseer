@@ -19,6 +19,9 @@ export function projectOwnerBox(
   };
 }
 
+/** Smaller than this, the reticle has no room for its dashes and corners. */
+const MIN_SIDE = 20;
+
 /**
  * The square centered on a face. The preview cuts off what is outside it, because moving the square
  * inside could put it on someone else. A small change in size keeps the old one.
@@ -29,7 +32,7 @@ export function reticleSquare(
   viewHeight: number,
   shown?: number,
 ) {
-  let side = 1.33 * Math.max(face.width, face.height);
+  let side = Math.max(MIN_SIDE, 1.33 * Math.max(face.width, face.height));
   if (shown && Math.abs(side - shown) < 0.04 * shown) side = shown;
   side = Math.min(side, viewWidth, viewHeight);
   return {

@@ -36,6 +36,11 @@ test("the square surrounds the face, stays centered on it and ignores small chan
     top: -16.6,
   });
   expect(reticleSquare({ ...face, height: 103 }, 184, 103.5).side).toBe(103.5);
+  expect(reticleSquare({ left: 80, top: 40, width: 4, height: 6 }, 184, 103.5)).toEqual({
+    left: 72,
+    top: 33,
+    side: 20,
+  });
 });
 
 type Face = ReturnType<typeof projectOwnerBox>;

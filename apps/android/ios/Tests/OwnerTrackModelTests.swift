@@ -181,6 +181,10 @@ private func testReticleStaysInTheCardAndKeepsItsSize() {
   let edge = CGRect(x: -30, y: -20, width: 40, height: 40)
   let square = OwnerTrackLayout.square(around: edge, in: size, shown: 0)
   check(square.midX == -10 && square.midY == 0, "a face at the edge keeps its own square")
+  let distant = CGRect(x: 80, y: 40, width: 4, height: 6)
+  check(
+    OwnerTrackLayout.square(around: distant, in: size, shown: 0)
+      == CGRect(x: 72, y: 33, width: 20, height: 20), "a distant face still gets a whole reticle")
 }
 
 private func testLabelStaysReadable() {

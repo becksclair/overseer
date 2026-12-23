@@ -67,6 +67,8 @@ enum OwnerTrackLayout {
   /// "ADMIN" in strokes 4.6 wide, on a square of 500.
   static let label = CGSize(width: 102.5, height: 23)
   private static let labelMinHeight: CGFloat = 8
+  /// Smaller than this, the reticle has no room for its dashes and corners.
+  private static let minSide: CGFloat = 20
   /// Extra room a new spot needs, so a face at the limit cannot flip the label back and forth.
   private static let labelSlack: CGFloat = 6
 
@@ -76,7 +78,7 @@ enum OwnerTrackLayout {
   /// square inside could put it on someone else. A small change in size keeps the shown one, so the
   /// drawing is reused.
   static func square(around face: CGRect, in size: CGSize, shown: CGFloat) -> CGRect {
-    var side = 1.33 * max(face.width, face.height)
+    var side = max(minSide, 1.33 * max(face.width, face.height))
     if abs(side - shown) < 0.04 * shown { side = shown }
     side = min(side, size.width, size.height)
     return CGRect(x: face.midX - side / 2, y: face.midY - side / 2, width: side, height: side)

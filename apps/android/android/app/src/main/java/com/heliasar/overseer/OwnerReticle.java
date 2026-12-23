@@ -7,6 +7,8 @@ import android.graphics.Path;
  * draw the same shape. See {@code apps/desktop/src/owner-overlay.ts} for the measured original.
  */
 final class OwnerReticle {
+    /** Smaller than this, the reticle has no room for its dashes and corners. */
+    private static final float MIN_SIDE = 20f;
     /** "ADMIN" in strokes 4.6 wide, on a square of 500. */
     static final float LABEL_WIDTH = 102.5f;
     static final float LABEL_HEIGHT = 23f;
@@ -40,7 +42,7 @@ final class OwnerReticle {
      * keeps the shown one, so the drawing is reused.
      */
     static void square(float[] face, float viewWidth, float viewHeight, float shown, float[] out) {
-        float side = 1.33f * Math.max(face[2] - face[0], face[3] - face[1]);
+        float side = Math.max(MIN_SIDE, 1.33f * Math.max(face[2] - face[0], face[3] - face[1]));
         if (Math.abs(side - shown) < 0.04f * shown) side = shown;
         side = Math.min(side, Math.min(viewWidth, viewHeight));
         out[0] = (face[0] + face[2] - side) / 2f;
