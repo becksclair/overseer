@@ -44,7 +44,8 @@ stay as they are, and Android and iPad do not follow heads.
 | Three comparisons in a row fail            | Stays and dims                                                |
 | Five in a row fail                         | Clears                                                        |
 | The head is out of sight                   | Waits dimmed for 3 s, then clears                             |
-| Somebody is there again after 250 ms       | Stays dimmed until a match, clears after five failures or 3 s |
+| Somebody is there again                    | Goes on if it was under 250 ms and the box overlaps enough    |
+| Anyone else who shows up there             | Stays dimmed until a match, clears after five failures or 3 s |
 | A face shows up that is not on this head   | Clears until a new match                                      |
 | No fresh picture                           | Stays for 1 s, then clears                                    |
 

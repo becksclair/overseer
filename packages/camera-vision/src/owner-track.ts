@@ -323,7 +323,13 @@ export function createOwnerTracker(ports: TrackPorts) {
     const now = frame.capturedAtMs;
     const seen = !!frame.head || !!face;
     const seenAtMs = last?.seenAtMs ?? previous.capturedAtMs;
-    const returned = seen && now - seenAtMs > OWNER_FRAME_TTL_MS;
+    // After a break, however short, it has to be about where and as big as the owner was.
+    const unbroken = !!frame.head && seenAtMs === previous.capturedAtMs;
+    const before = last?.box ?? previous.boxes[0]!;
+    const returned =
+      seen &&
+      (now - seenAtMs > OWNER_FRAME_TTL_MS ||
+        (!unbroken && boundingBoxIou(before, frame.head ?? face!) < threshold));
     const returnedAtMs = last?.returnedAtMs ?? (returned ? now : undefined);
     const head = {
       box: frame.head ?? face ?? box,

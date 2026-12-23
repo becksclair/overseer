@@ -526,6 +526,28 @@ describe("a followed head", () => {
     }
   });
 
+  test("a smaller face behind the owner does not take over within the short break either", async () => {
+    // Also when the place of the head already comes from that face.
+    for (const placed of [false, true]) {
+      const run = await followed(0.5);
+      for (let i = 0; i < 2; i++) await look(run, null);
+      const small = { ...box(0.52, 0.08), yMin: 0.3, yMax: 0.52 };
+      const from = run.shown.length;
+      while (run.shown.at(-1)!.box && run.shown.length < from + 100) {
+        const f = run.frame([small], 0, 1, placed ? small : null);
+        expect(run.tracker.headToFollow(f) ?? undefined).toBeUndefined();
+        if (run.tracker.needsVerification(f)) {
+          run.tracker.beginVerification(f);
+          await run.tracker.verified(f, undefined, true);
+        } else await run.tracker.track(f);
+      }
+      const states = run.shown.slice(from, -1).map(({ state }) => state);
+      expect(new Set(states)).toEqual(new Set(["missing"]));
+      expect(states.length * 60).toBeLessThan(6_000);
+      run.tracker.stop();
+    }
+  });
+
   test("half a face at first does not cost the owner the mark when they come back", async () => {
     const run = await followed(0.5);
     const { trackId } = run.shown.at(-1)!;
@@ -636,6 +658,18 @@ describe("a followed head", () => {
     await Bun.sleep(20);
     await look(run, 0.52);
     expect(lost(run)).toBeFalse();
+    run.tracker.stop();
+  });
+
+  test("whoever is there after a stall has to match first", async () => {
+    const run = await followed(0.5);
+    await look(run, 0.5);
+    run.frame(solo(0.5), 300, 1, box(0.5));
+    await look(run, 0.5, { match: false, sideOn: true });
+    expect(run.shown.at(-1)!.state).toBe("missing");
+    await look(run, 0.5);
+    for (let i = 0; i < 3; i++) await look(run, 0.5);
+    expect(run.shown.at(-1)!.state).toBe("tracking");
     run.tracker.stop();
   });
 
