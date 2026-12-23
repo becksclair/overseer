@@ -75,6 +75,8 @@ export function createHeadPlace(start: FaceBox, startMs: number) {
   let lost = { size: shown[3], ms: startMs };
   /** Out of sight. Without a face, it only comes back where it was. */
   let gone = false;
+  /** It went out of the picture. What the follower holds on to then is a chest, until a face shows. */
+  let left = false;
   /** Where the head was when the face got covered, for as long as the place holds still. */
   let held: { head: Place; place: Place; ms: number } | undefined;
 
@@ -104,11 +106,18 @@ export function createHeadPlace(start: FaceBox, startMs: number) {
         .map(({ faceBox }) => placeOf(faceBox))
         .filter(
           (found) =>
-            near(found, shown) || (!!next && (near(found, next) || near(found, plus(next, rest)))),
+            left ||
+            near(found, shown) ||
+            (!!next && (near(found, next) || near(found, plus(next, rest)))),
         );
       const from = others.length ? undefined : face;
       rest = plus(NONE, rest, Math.exp(-(ms - atMs) / FADE_MS[source]));
-      if (from) {
+      if (from && left) {
+        // They can come back anywhere, so nothing from before counts.
+        shown = from;
+        rest = NONE;
+        recent = [];
+      } else if (from) {
         if (source === "head") rest = next ? plus(shown, from, -1) : NONE;
         held = undefined;
       } else if (source === "face") {
@@ -140,7 +149,9 @@ export function createHeadPlace(start: FaceBox, startMs: number) {
       const found = from ?? next;
       const now = held?.place ?? (found && plus(found, rest));
       const largest = lost.size + GROWN + (GROWING * (ms - lost.ms)) / 1000;
-      gone = !now || (!from && !held && (now[3] > largest || (gone && !near(now, shown))));
+      const outside = !from && !held && !!now && [now[0], now[1]].some((v) => v < 0 || v > 1);
+      left = !from && (left || outside);
+      gone = !now || left || (!from && !held && (now[3] > largest || (gone && !near(now, shown))));
       if (!now || gone) {
         atMs = ms;
         return { box: null, covered: false };

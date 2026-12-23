@@ -58,6 +58,7 @@ A wrong person who somehow took over unnoticed would keep the mark for about fou
 | Three comparisons in a row fail            | Stays and dims                                                |
 | Five in a row fail                         | Clears                                                        |
 | The head is out of sight                   | Waits dimmed for 3 s, then clears                             |
+| The head left the picture                  | The same, and only a face brings it back, not a neck or chest |
 | Somebody is there again                    | Goes on if it was under 250 ms and the box overlaps enough    |
 | Anyone else who shows up there             | Stays dimmed until a match, clears after five failures or 3 s |
 | A face shows up that is not on this head   | Clears until a new match                                      |
