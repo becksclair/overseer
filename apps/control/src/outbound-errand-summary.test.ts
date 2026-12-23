@@ -483,7 +483,7 @@ test("a callback never claims an earlier calendar event as its own", async () =>
   });
   expect(saves).toBe(1);
   expect(message).toContain("(Confirmed)");
-  expect(message).toContain("22:15");
+  expect(message).toContain("- Details: a las 22:15");
   expect(message).toContain(
     "- Calendar: An event was already saved for this errand. Check that its time still matches.",
   );

@@ -1477,7 +1477,7 @@ function formatOwnerSummaryMessage(
   if (terms.price) {
     lines.push(`- Price: ${terms.price}`);
   }
-  if (options?.isCallback && summary) lines.push("- " + summary);
+  if (options?.isCallback && summary) lines.push("- Details: " + summary);
   if (outcome.callbackWindowText) {
     lines.push(`- Callback window: ${outcome.callbackWindowText}`);
   }
