@@ -176,8 +176,8 @@ def update(device, version, timeout):
             if current != installed:
                 raise RuntimeError(f"Unexpected installed version {current}")
             if not opened:
-                if device.foreground() != APP:
-                    device.open(APP)
+                # Overseer checks for updates when it resumes, so open it even if it is showing.
+                device.open(APP)
                 opened = True
             if interactive:
                 step()

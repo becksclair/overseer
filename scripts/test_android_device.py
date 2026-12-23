@@ -4,7 +4,7 @@ import os
 import subprocess
 import unittest
 from tempfile import TemporaryDirectory
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 from xml.etree import ElementTree as ET
 
 import android_device as android
@@ -226,7 +226,7 @@ class Release(unittest.TestCase):
         device = Mock()
         device.shell.side_effect = ["Xiaomi", "100.010", LAUNCH]
         device.version.side_effect = ["1.2.2"] * 4 + ["1.2.3"]
-        device.foreground.side_effect = ["launcher", APP, APP, INSTALLER, APP]
+        device.foreground.side_effect = [APP, APP, INSTALLER, APP]
         device.screen.side_effect = [prompt(), confirm()]
         self.assertIn("relaunched", update(device, "1.2.3", 60))
         self.assertEqual(
@@ -357,7 +357,8 @@ class Release(unittest.TestCase):
         device.click.assert_not_called()
 
         device.gesture.assert_not_called()
-        device.open.assert_called_once_with(APP)
+        # Once to trigger the update check, once to relaunch.
+        self.assertEqual(device.open.call_args_list, [call(APP)] * 2)
         stable.assert_called_once_with("1.2.3")
 
     def test_installer_provenance(self):
