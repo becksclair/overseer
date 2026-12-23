@@ -69,12 +69,19 @@ export function createHeadPlace(start: FaceBox, startMs: number) {
   let head: Place | undefined;
   /** What the shown place still differs from its source. */
   let rest = NONE;
+  /** How far below the followed head the face is. A place that held still never changes it. */
+  let offset = 0;
   let atMs = startMs;
   let recent: { place: Place; head?: Place; ms: number }[] = [{ place: shown, ms: startMs }];
   /** The size of the last whole face, and when it was gone. */
   let lost = { size: shown[3], ms: startMs };
   /** Out of sight. Without a face, it only comes back where it was. */
   let gone = false;
+  /**
+   * It went out over the top. What the follower holds on to then is a chest, until a face shows.
+   * Nothing like that stays behind at the other edges, where a hand can pull the follower out.
+   */
+  let left = false;
   /** Where the head was when the face got covered, for as long as the place holds still. */
   let held: { head: Place; place: Place; ms: number } | undefined;
 
@@ -98,17 +105,27 @@ export function createHeadPlace(start: FaceBox, startMs: number) {
       faces: readonly { faceBox: FaceBox; sideOn: boolean }[],
       ms: number,
     ) {
-      const next = followed ? placeOf(followed) : undefined;
+      let next = followed ? placeOf(followed) : undefined;
       const [face, ...others] = faces
         .filter(({ sideOn }) => !sideOn)
         .map(({ faceBox }) => placeOf(faceBox))
         .filter(
           (found) =>
-            near(found, shown) || (!!next && (near(found, next) || near(found, plus(next, rest)))),
+            left ||
+            near(found, shown) ||
+            (!!next && (near(found, next) || near(found, plus(next, rest)))),
         );
       const from = others.length ? undefined : face;
-      rest = plus(NONE, rest, Math.exp(-(ms - atMs) / FADE_MS[source]));
-      if (from) {
+      const fade = Math.exp(-(ms - atMs) / FADE_MS[source]);
+      rest = plus(NONE, rest, fade);
+      offset *= fade;
+      if (from && left) {
+        // They can come back anywhere, so nothing from before counts, nor what is still followed.
+        next = undefined;
+        shown = from;
+        rest = NONE;
+        recent = [];
+      } else if (from) {
         if (source === "head") rest = next ? plus(shown, from, -1) : NONE;
         held = undefined;
       } else if (source === "face") {
@@ -122,6 +139,7 @@ export function createHeadPlace(start: FaceBox, startMs: number) {
         // Position from now, so nothing jumps. Size from when neither was covered or cut off.
         const size = plus(before.head ? before.place : shown, before.head ?? head ?? shown, -1);
         rest = head ? [shown[0] - head[0], shown[1] - head[1], size[2], size[3]] : NONE;
+        offset = rest[1];
       }
       source = from ? "face" : "head";
       head = next;
@@ -140,7 +158,8 @@ export function createHeadPlace(start: FaceBox, startMs: number) {
       const found = from ?? next;
       const now = held?.place ?? (found && plus(found, rest));
       const largest = lost.size + GROWN + (GROWING * (ms - lost.ms)) / 1000;
-      gone = !now || (!from && !held && (now[3] > largest || (gone && !near(now, shown))));
+      left = !from && (left || (!held && !!next && next[1] + offset < 0));
+      gone = !now || left || (!from && !held && (now[3] > largest || (gone && !near(now, shown))));
       if (!now || gone) {
         atMs = ms;
         return { box: null, covered: false };

@@ -8,6 +8,13 @@ const at = (x: number, size = 0.3) => ({
   yMax: 0.5 + size / 2,
 });
 const found = (x: number, size = 0.3, sideOn = false) => ({ faceBox: at(x, size), sideOn });
+const up = (y: number) => ({ xMin: 0.42, xMax: 0.58, yMin: y - 0.11, yMax: y + 0.11 });
+const closer = (x: number, y: number, size: number) => ({
+  xMin: x - size / 3,
+  xMax: x + size / 3,
+  yMin: y - size / 2,
+  yMax: y + size / 2,
+});
 const middle = (box: { xMin: number; xMax: number } | null) => (box!.xMin + box!.xMax) / 2;
 const height = (box: { yMin: number; yMax: number } | null) => box!.yMax - box!.yMin;
 
@@ -83,6 +90,67 @@ test("does not take a chest for the head once the head has left the picture", ()
   expect(place.see(at(0.75), [], 462).box).toBeNull();
   expect(place.see(at(0.45), [], 495).box).not.toBeNull();
   expect(place.see(at(0.75), [found(0.46)], 528).box).not.toBeNull();
+});
+
+test("a follower that takes a chest for the head after it left the picture gets no place", () => {
+  const place = createHeadPlace(up(0.75), 0);
+  let i = 0;
+  // Stands up fast. The follower stays with the head until its middle is outside the picture.
+  for (const y of [0.72, 0.58, 0.41, 0.25, 0.11])
+    place.see(up(y), [{ faceBox: up(y), sideOn: false }], ++i * 33);
+  expect(place.see(up(0.05), [], ++i * 33).box).not.toBeNull();
+  for (let step = 0; step < 74; step++)
+    expect(
+      place.see(up(step ? 0.17 + Math.min(0.26, step * 0.02) : -0.03), [], ++i * 33).box,
+    ).toBeNull();
+
+  const back = { xMin: 0.2, xMax: 0.36, yMin: 0.6, yMax: 0.82 };
+  const seen = place.see(up(0.43), [{ faceBox: back, sideOn: false }], ++i * 33);
+  expect(middle(seen.box)).toBeCloseTo(0.28);
+  expect(seen.around).toEqual(seen.box!);
+});
+
+test("a head that sat still near the edge and then left gets no place on a chest either", () => {
+  for (const speed of [0.02, 0.04, 0.08]) {
+    const place = createHeadPlace(up(0.14), 0);
+    let i = 0;
+    while (i < 12) place.see(up(0.14), [{ faceBox: up(0.14), sideOn: false }], ++i * 33);
+    let covered = false;
+    // The face goes first, so this looks like a hand in front of it, until the head is gone.
+    for (let y = 0.14 - speed; y > -0.06; y -= speed)
+      covered = place.see(up(y), [], ++i * 33).covered || covered;
+    expect(covered).toBeTrue();
+    for (let step = 0; step < 60; step++)
+      expect(place.see(up(0.12 + step * 0.005), [], ++i * 33).box, `${speed}`).toBeNull();
+  }
+});
+
+test("a hand that pulls the follower out at the side does not take the mark off a covered face", () => {
+  const place = createHeadPlace(at(0.12), 0);
+  let i = 0;
+  while (i < 12) place.see(at(0.12), [found(0.12)], ++i * 33);
+  for (let x = 0.12; x > -0.05; x -= 0.03)
+    expect(place.see(at(x), [], ++i * 33).box).not.toBeNull();
+  for (let step = 0; step < 30; step++)
+    expect(place.see(at(0.06), [], ++i * 33).box).not.toBeNull();
+});
+
+test("someone who comes back closer and turns away is not judged by the size of that chest", () => {
+  const place = createHeadPlace(up(0.75), 0);
+  let i = 0;
+  for (const y of [0.72, 0.58, 0.41, 0.25, 0.11])
+    place.see(up(y), [{ faceBox: up(y), sideOn: false }], ++i * 33);
+  for (const y of [0.05, -0.03, 0.2, 0.25]) place.see(up(y), [], ++i * 33);
+  // Back in the picture, closer and walking. The follower only knows that a picture later.
+  for (const x of [0.3, 0.33]) {
+    const face = closer(x, 0.45, 0.33);
+    place.see(x === 0.3 ? up(0.25) : face, [{ faceBox: face, sideOn: false }], ++i * 33);
+  }
+  for (let step = 1; step < 20; step++) {
+    const seen = place.see(closer(0.33 + step * 0.02, 0.45, 0.33), [], ++i * 33);
+    expect(seen.box).not.toBeNull();
+    expect(height(seen.box)).toBeCloseTo(0.33, 1);
+  }
 });
 
 test("keeps the head of someone whose face the edge of the picture cut off first", () => {
