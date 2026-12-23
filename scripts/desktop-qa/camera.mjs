@@ -13,7 +13,7 @@ import { setTimeout as delay } from "node:timers/promises";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 /** Runs in every page load of the main window, before the app's own scripts. */
-function installPageStandIns(fps) {
+export function installPageStandIns(fps) {
   class Channel extends EventTarget {
     readyState = "open";
     send() {}
@@ -120,7 +120,7 @@ function installPageStandIns(fps) {
 }
 
 /** Answers the daemon's camera routes and the voice call's media offer inside Electron's main. */
-function installMainStandIns({ ipcMain }) {
+export function installMainStandIns({ ipcMain }) {
   const real = globalThis.fetch;
   const requests = (globalThis.cameraRequests = []);
   globalThis.cameraDaemon = { available: true, postStatus: 204 };

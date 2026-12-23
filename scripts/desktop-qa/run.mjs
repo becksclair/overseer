@@ -24,12 +24,15 @@ const apparition = process.argv.includes("--apparition");
 const permissions = process.argv.includes("--permissions");
 const glass = process.argv.includes("--glass");
 const camera = process.argv.includes("--camera");
+const simulate = process.argv.includes("--camera-sim");
 const analysis = process.argv.includes("--analysis");
 const waylandBubble = process.argv.includes("--wayland-bubble");
 process.env.PLAYWRIGHT_BROWSERS_PATH = join(build, "media");
 const require = createRequire(import.meta.url);
 const { _electron } = require(join(build, "playwright-core"));
-const home = await mkdtemp(join(tmpdir(), "overseer-guest-qa-"));
+const sim = simulate ? await import("../camera-sim/guest.mjs") : undefined;
+const cameraSim = await sim?.start();
+const home = cameraSim?.home ?? (await mkdtemp(join(tmpdir(), "overseer-guest-qa-")));
 const token = randomUUID();
 const fixture = spawn(
   join(build, "control-fixture"),
@@ -490,7 +493,11 @@ try {
           .map((key) => [key, process.env[key]]),
       );
   app = await _electron.launch({
-    ...(interactive || phoneInbox || whatsapp || camera
+    ...(interactive ||
+    phoneInbox ||
+    whatsapp ||
+    camera ||
+    (simulate && !process.argv.includes("--sim-video"))
       ? {}
       : { recordVideo: { dir: join(home, "video"), size: { width: 520, height: 720 } } }),
     executablePath: isMac
@@ -508,12 +515,16 @@ try {
           ]),
       `--user-data-dir=${join(home, "profile")}`,
       // The scripted-run switch: camera, analysis, and wayland-bubble checks supply synthetic stand-ins.
-      ...(camera || analysis || waylandBubble ? ["--synthetic-mic"] : []),
+      ...(simulate
+        ? ["--use-fake-device-for-media-stream", "--mute-audio"]
+        : camera || analysis || waylandBubble
+          ? ["--synthetic-mic"]
+          : []),
     ],
     env: {
       ...linuxSessionEnv,
       HOME: home,
-      ...(process.argv.includes("--admin")
+      ...(simulate || process.argv.includes("--admin")
         ? {
             OVERSEER_IDENTITY_FACE_LANDMARKER_PATH: join(build, "face_landmarker.task"),
             OVERSEER_IDENTITY_FACE_EMBEDDER_PATH: join(
@@ -1064,6 +1075,11 @@ try {
     await page.locator(".phone-inbox__review").waitFor({ state: "hidden", timeout: 6000 });
     await page.getByRole("button", { name: "Close phone inbox" }).click();
     await closeApp();
+  } else if (cameraSim) {
+    const video = page.video();
+    await cameraSim.run({ app, page, selectQaSession });
+    await closeApp();
+    if (video) await video.saveAs("test-results/camera-sim.webm");
   } else if (camera) {
     await proveCamera({ app, page, selectQaSession, useTheme });
     await closeApp();
@@ -1179,5 +1195,6 @@ try {
     fixture.kill("SIGKILL");
     await exited;
   }
-  await rm(home, { recursive: true, force: true });
+  if (cameraSim) await cameraSim.dispose();
+  else await rm(home, { recursive: true, force: true });
 }

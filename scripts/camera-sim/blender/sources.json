@@ -1,0 +1,127 @@
+{
+  "mpfb": {
+    "LICENSE.md": "5cefb60680cb9efd4550a2e65d719021cfbec9dad3658481d11d48ae863ce04d",
+    "src/mpfb/data/3dobjs/base.obj": "8e761e6624b8f54536409135d1636da63b32486a90d4897f84e121d144f6fb4c",
+    "src/mpfb/data/targets/macrodetails/asian-female-young.target.gz": "ee17da733288434e5b6fa120497f1fa6e72bf7faad5d694b0431d7275139170d",
+    "src/mpfb/data/targets/macrodetails/asian-female-old.target.gz": "b32b6d492ebf48cb26e11bf73bf979ba946316bf9e9f2ba291e0267a2846e3cf",
+    "src/mpfb/data/targets/macrodetails/caucasian-female-young.target.gz": "e9d6212373ac5f1e2c596fa145e363385f4d169c3c6c88ede3bab93b681af041",
+    "src/mpfb/data/targets/macrodetails/caucasian-female-old.target.gz": "2f2e27968953da08ab3bb048ce178e2936e32856f65f397968499567d3afd08f",
+    "src/mpfb/data/targets/mouth/mouth-angles-up.target.gz": "81fb84776356e4f1f1f99bd6f7d16707f385568ed585df4d1826de8ff76e778f",
+    "src/mpfb/data/targets/head/head-oval.target.gz": "057eea7c5535c325493b9107228052b03c78fac1bcb24905313fae6351179cb8",
+    "src/mpfb/data/targets/head/head-diamond.target.gz": "758e9bfce5b08be49725ddb16cad426db4475d30619ca5c41a7f18a87c808a61",
+    "src/mpfb/data/targets/chin/chin-prominent-incr.target.gz": "e0d5ec5e213b88719def0f43ddaa7107796fc02f7447e2b2f140d9fe513a6ac8",
+    "src/mpfb/data/targets/nose/nose-curve-concave.target.gz": "2103807fe041cc36c881d706e86bd65ac9d8a9bdce0b1c37b41e5911ecab753c",
+    "src/mpfb/data/targets/mouth/mouth-lowerlip-volume-incr.target.gz": "6eefdf010318ac86aa59aeefffdf1f7e566f280a04e9843003b0543b4dc99179",
+    "src/mpfb/data/targets/head/head-scale-horiz-incr.target.gz": "671542640aec14d1740c1263deb0e274f3044edec761e6d4171329f0419be084",
+    "src/mpfb/data/targets/chin/chin-width-incr.target.gz": "68764b6ec7c923597beaaf643f71c41f00c93639d9bb522c169c279db2ad299e",
+    "src/mpfb/data/targets/nose/nose-curve-convex.target.gz": "7c9232bd988ab0ed6373e994ac566623d3affac65c645aee78487a1e47a3253e",
+    "src/mpfb/data/targets/mouth/mouth-scale-horiz-decr.target.gz": "aed1a3c27224d12828de1ffc3fe9c2895f4389417d016016dd4f1fefccdbc6c9",
+    "src/mpfb/data/rigs/standard/rig.game_engine.json": "b324ddb4b707721c19630bfadb87c3e3b38eed3b6e4590bb3cead43ea918f799",
+    "src/mpfb/data/rigs/standard/weights.game_engine.json": "9f4a773e74ce5ba08415b4f30070338e9f75bae5971b5075b10cd6b9caa58473"
+  },
+  "motion": {
+    "credit": "The data used in this project was obtained from mocap.cs.cmu.edu. The database was created with funding from NSF EIA-0196217.",
+    "conversion": "Bruce Hahne MotionBuilder 2010",
+    "license": "CMU Graphics Lab, research and commercial projects allowed, no direct resale of data. Hahne adds no restrictions. Credit requested.",
+    "terms": ["https://mocap.cs.cmu.edu/", "https://mocap.cs.cmu.edu/faqs.php"],
+    "notice": [
+      {
+        "file": "READMEFIRST.txt",
+        "url": "https://raw.githubusercontent.com/una-dinosauria/cmu-mocap/09a07f54f3bbb58797325f009282d0b2048a2871/READMEFIRST.txt",
+        "sha256": "8e6fe2e640b3728ef2e43e722cb5ae9cdf0010028c0517c4226ed165f9037930"
+      },
+      {
+        "file": "cmu-mocap-index-text.txt",
+        "url": "https://raw.githubusercontent.com/una-dinosauria/cmu-mocap/09a07f54f3bbb58797325f009282d0b2048a2871/cmu-mocap-index-text.txt",
+        "sha256": "b611669b7e8e4cb653cbda3b47ebc42c4151d019e4d28f2ed3e052e4e240ffbd"
+      }
+    ],
+    "sourceRevision": "09a07f54f3bbb58797325f009282d0b2048a2871",
+    "format": "BVH, intrinsic rotations per CHANNELS, XZ horizontal, Y up, T-pose faces +Z. Floor approximately Y=0, check foot contacts after retargeting. Discard synthetic first frame. Frame count excludes T-pose.",
+    "metresPerUnit": 0.05644444444444444,
+    "skipFrames": 1,
+    "partition": "simulation / training only. Session IDs do not identify distinct people.",
+    "tracks": [
+      {
+        "file": "113_15.bvh",
+        "url": "https://raw.githubusercontent.com/una-dinosauria/cmu-mocap/09a07f54f3bbb58797325f009282d0b2048a2871/data/113/113_15.bvh",
+        "sha256": "a7d1294ee85122f8c4c8e0ec4420f8804b847974940a581970ec83b69142000c",
+        "id": "113_15",
+        "session": "113",
+        "action": "Sit in chair and get up",
+        "hz": 120,
+        "frames": 953
+      },
+      {
+        "file": "15_06.bvh",
+        "url": "https://raw.githubusercontent.com/una-dinosauria/cmu-mocap/09a07f54f3bbb58797325f009282d0b2048a2871/data/015/15_06.bvh",
+        "sha256": "171b1c9dabe0d044f1da669f1e00c7aeac17493b4a3eda1f89ebc1bf8b4f07cc",
+        "id": "15_06",
+        "session": "15",
+        "action": "lean forward, reach for",
+        "hz": 120,
+        "frames": 3604
+      },
+      {
+        "file": "16_17.bvh",
+        "url": "https://raw.githubusercontent.com/una-dinosauria/cmu-mocap/09a07f54f3bbb58797325f009282d0b2048a2871/data/016/16_17.bvh",
+        "sha256": "91f57b476b9c678239b1d1353bb752acbfc91fa9e564082ccd57b5ab40124619",
+        "id": "16_17",
+        "session": "16",
+        "action": "walk, 90-degree left turn",
+        "hz": 120,
+        "frames": 518
+      },
+      {
+        "file": "131_01.bvh",
+        "url": "https://raw.githubusercontent.com/una-dinosauria/cmu-mocap/09a07f54f3bbb58797325f009282d0b2048a2871/data/131/131_01.bvh",
+        "sha256": "e47227654ec5d4d909ddcf6d42adf9bce70a41a35a54e66d83f413c69c350a9c",
+        "id": "131_01",
+        "session": "131",
+        "action": "Start Walk Stop",
+        "hz": 120,
+        "frames": 994
+      },
+      {
+        "file": "02_01.bvh",
+        "url": "https://raw.githubusercontent.com/una-dinosauria/cmu-mocap/09a07f54f3bbb58797325f009282d0b2048a2871/data/002/02_01.bvh",
+        "sha256": "cf56db43157acc3d200b3d4215523f54d354a8926bea67e1f6c8031bd335ba7e",
+        "id": "02_01",
+        "session": "02",
+        "action": "walk",
+        "hz": 120,
+        "frames": 343
+      },
+      {
+        "file": "143_18.bvh",
+        "url": "https://raw.githubusercontent.com/una-dinosauria/cmu-mocap/09a07f54f3bbb58797325f009282d0b2048a2871/data/143/143_18.bvh",
+        "sha256": "1b55e3b6fe9254c14acc5cc53cd6e8ede16d21682029c4ccf56d374d612f508f",
+        "id": "143_18",
+        "session": "143",
+        "action": "Sit Down And Get Up",
+        "hz": 120,
+        "frames": 752
+      },
+      {
+        "file": "83_19.bvh",
+        "url": "https://raw.githubusercontent.com/una-dinosauria/cmu-mocap/09a07f54f3bbb58797325f009282d0b2048a2871/data/083/83_19.bvh",
+        "sha256": "5a58da9b279285999f5be04d589d7821130bc6343ca4e9c8aa01c27e0e465194",
+        "id": "83_19",
+        "session": "83",
+        "action": "medium sidestep to left",
+        "hz": 120,
+        "frames": 509
+      },
+      {
+        "file": "38_04.bvh",
+        "url": "https://raw.githubusercontent.com/una-dinosauria/cmu-mocap/09a07f54f3bbb58797325f009282d0b2048a2871/data/038/38_04.bvh",
+        "sha256": "87a31bc216491445d3ece3c07ce0cdb798f7dd7d3f11191ae0452dce6dc12c73",
+        "id": "38_04",
+        "session": "38",
+        "action": "walk around, frequent turns, cyclic walk along a line",
+        "hz": 120,
+        "frames": 8631
+      }
+    ]
+  }
+}
