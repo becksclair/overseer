@@ -180,9 +180,12 @@ describe("holding still", () => {
   test("a lost match keeps the lease and stops the head", async () => {
     const f = await following();
     await f.pass(300, f.at(0.7));
+    const lost = f.app.pan;
     f.follow.see(CAMERA, null);
-    await f.pass(200);
+    // They were on their way out. The head finishes that within 0.9 s and 20 degrees.
+    await f.pass(1_000);
     const { pan } = f.app;
+    expect(Math.abs(pan - lost)).toBeLessThan(20);
     await f.pass(3_000);
     expect(f.app.pan).toBe(pan);
     expect(f.states.at(-1)).toBe("following");

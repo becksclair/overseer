@@ -94,6 +94,8 @@ const between = (from: number, to: number, start: number, seconds: number) => (t
   const part = Math.min(1, Math.max(0, (time - start) / seconds));
   return from + (to - from) * (3 * part ** 2 - 2 * part ** 3);
 };
+const sway = (time: number) =>
+  Math.sin(time * 0.9) + 0.6 * Math.sin(time * 2.1) + 0.35 * Math.sin(time * 3.7);
 const worst = (values: number[]) => Math.max(...values.map(Math.abs));
 const turns = (values: number[]) => {
   const steps = values.slice(1).map((value, i) => value - values[i]!);
@@ -106,6 +108,43 @@ describe("following a person", () => {
     const { trace } = simulate({ person: () => ({ pan: 13, tilt: -4.5 }), seconds: 4 });
     expect(worst(trace.map(({ command }) => command.pan - 12))).toBe(0);
     expect(worst(trace.map(({ command }) => command.tilt + 4))).toBe(0);
+  });
+
+  test("someone who sways while they sit and talk does not move the head", () => {
+    for (const zoom of [1, 2]) {
+      const { trace } = simulate({
+        person: (time) => ({
+          pan: 12 + (1.6 * sway(time + 1)) / zoom,
+          tilt: -4 + sway(time + 4) / zoom,
+        }),
+        seconds: 20,
+        noise: 0.006,
+        zoom,
+      });
+      expect(worst(trace.map(({ command }) => command.pan - 12))).toBe(0);
+      expect(worst(trace.map(({ command }) => command.tilt + 4))).toBe(0);
+    }
+  });
+
+  test("the head comes to rest again for someone who sways after a walk", () => {
+    const { trace } = simulate({
+      person: (time) => ({
+        pan: 12 + between(0, 22, 2, 1.2)(time) + 3 * Math.sin((2 * Math.PI * time) / 3.1),
+        tilt: -4,
+      }),
+      seconds: 16,
+    });
+    const resting = trace.filter(({ at }) => at > 8).map(({ command }) => command.pan);
+    expect(Math.max(...resting) - Math.min(...resting)).toBeLessThan(0.5);
+    expect(Math.abs(resting.at(-1)! - 34)).toBeLessThan(3);
+  });
+
+  test("someone tall who stands up quickly is caught", () => {
+    const { trace } = simulate({
+      person: (time) => ({ pan: 12, tilt: -4 + between(0, 32, 0.5, 1)(time) }),
+      seconds: 5,
+    });
+    expect(Math.abs(trace.at(-1)!.y - 0.42)).toBeLessThan(0.13);
   });
 
   for (const [name, speed] of [
@@ -161,6 +200,61 @@ describe("following a person", () => {
     });
     const after = trace.filter(({ at }) => at > 1.2).map(({ command }) => command.pan);
     expect(worst(after.map((pan) => pan - after[0]!))).toBe(0);
+  });
+
+  test("someone who blurs out while they stand up is caught, wherever that happens", () => {
+    // The face is unreadable from some point in the rise until the head has nearly stopped.
+    for (const blurred of [0.62, 0.66, 0.7, 0.74]) {
+      const { trace } = simulate({
+        person: (time) => ({ pan: 12, tilt: -4 + between(0, 25, 0.4, 0.7)(time) }),
+        seconds: 5,
+        faceEveryMs: 33,
+        visible: (time) => time < blurred || time > blurred + 0.6,
+      });
+      expect(Math.abs(trace.at(-1)!.y - 0.42), `${blurred}`).toBeLessThan(0.13);
+    }
+  });
+
+  test("a face that flickers while someone stands up is caught", () => {
+    for (const flicker of [0.62, 0.66, 0.7]) {
+      const { trace } = simulate({
+        person: (time) => ({ pan: 12, tilt: -4 + between(0, 25, 0.4, 0.7)(time) }),
+        seconds: 5,
+        faceEveryMs: 33,
+        // Gone for one look, back for one, then gone until the head has nearly stopped.
+        visible: (time) =>
+          time < flicker ||
+          (time > flicker + 0.034 && time < flicker + 0.068) ||
+          time > flicker + 0.65,
+      });
+      expect(Math.abs(trace.at(-1)!.y - 0.42), `${flicker}`).toBeLessThan(0.13);
+    }
+  });
+
+  test("someone who leans forward and then stands up is caught", () => {
+    // As measured on a real person: down 9 degrees, up 34, unreadable from a third of the way up.
+    const lean = between(0, -9, 0.4, 0.4);
+    for (const unread of [0.35, 0.5, 0.65]) {
+      const { trace } = simulate({
+        person: (time) => ({ pan: 12, tilt: -4 + lean(time) + between(0, 34, 0.8, 0.8)(time) }),
+        seconds: 6,
+        faceEveryMs: 33,
+        visible: (time) => time < 1.12 || time > 1.12 + unread,
+      });
+      expect(Math.abs(trace.at(-1)!.y - 0.42), `${unread}`).toBeLessThan(0.13);
+    }
+  });
+
+  test("someone who sits down stays in the picture and ends up near the middle", () => {
+    for (const seconds of [0.7, 1, 1.5]) {
+      const { trace } = simulate({
+        person: (time) => ({ pan: 12, tilt: -4 + between(0, -25, 0.5, seconds)(time) }),
+        seconds: 6,
+        faceEveryMs: 33,
+      });
+      expect(Math.max(...trace.map(({ y }) => y)), `${seconds}`).toBeLessThan(0.95);
+      expect(Math.abs(trace.at(-1)!.y - 0.42), `${seconds}`).toBeLessThan(0.13);
+    }
   });
 
   test("someone who jumps up out of the picture is caught, within a bound", () => {
