@@ -130,6 +130,27 @@ test("someone who goes up fast and stops at the edge keeps the mark while the he
   for (let i = 8; i < 40; i++) expect(place.see(up(0.15), [], 67 * i).box).not.toBeNull();
 });
 
+test("someone who slowly drifts halfway out of the picture comes back without a face", () => {
+  const place = createHeadPlace(up(0.1), 0);
+  for (let i = 1; i < 25; i++) place.see(up(0.1 - i * 0.005), [], i * 33);
+  expect(place.see(null, [], 25 * 33).box).toBeNull();
+  expect(place.see(up(-0.02), [], 26 * 33).box).not.toBeNull();
+});
+
+test("an arm that hides someone who sits at the edge does not make them leave", () => {
+  const place = createHeadPlace(up(0.1), 0);
+  const see = (y: number | null, i: number, face = false) =>
+    place.see(y === null ? null : up(y), face ? [{ faceBox: up(y!), sideOn: false }] : [], i * 33);
+  for (let i = 1; i < 12; i++) see(0.1, i, true);
+  // The arriving arm pulls at the last faces.
+  see(0.08, 12, true);
+  see(0.05, 13, true);
+  for (let i = 14; i < 20; i++) see(null, i);
+  const { box, covered } = see(0.1, 20);
+  expect(box).not.toBeNull();
+  expect(covered).toBeTrue();
+});
+
 test("someone who drifts slowly and is out of sight for a second comes back without a face", () => {
   const place = createHeadPlace(at(0.6), 0);
   for (let i = 1; i < 12; i++) place.see(at(0.6 + i * 0.01), [found(0.6 + i * 0.01)], i * 33);

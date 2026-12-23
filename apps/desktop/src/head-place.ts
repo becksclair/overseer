@@ -91,6 +91,9 @@ export function createHeadPlace(start: FaceBox, startMs: number) {
     const last = path.at(-1)!;
     const before = path.findLast((r) => last.ms - r.ms >= LEAVING_MS);
     if (!before || ms - last.ms > MOVING_MS) return false;
+    if (between(last.place, before.place) < (MOVING * (last.ms - before.ms)) / 1000) return false;
+    // An arm that arrives pulls at the last faces.
+    if (held && between(last.place, held.place) < HOLD) return false;
     const share = (ms - last.ms) / (last.ms - before.ms);
     return [0, 1].some((i) => {
       const middle = last.place[i]! + (last.place[i]! - before.place[i]!) * share;
