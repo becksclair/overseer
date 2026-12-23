@@ -128,6 +128,7 @@ import {
   providerSchema,
   reminderAckPath,
   reminderResumeRequest,
+  voicePreviewRequestSchema,
   type OwningClientSession,
 } from "@overseer/protocol";
 
@@ -2401,6 +2402,16 @@ ipcMain.handle("settings-defaults-patch", (_event, body) =>
     body: JSON.stringify(body),
   }),
 );
+ipcMain.handle("settings-voice-preview", (_event, options) => {
+  const request = voicePreviewRequestSchema.safeParse(options);
+  if (!request.success) return { available: false, reason: "invalid voice preview request" };
+  return controlHttpRequest("/v1/settings/voice-preview", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(request.data),
+    signal: AbortSignal.timeout(20_000),
+  });
+});
 
 ipcMain.handle("devices-enrollment-qr", () =>
   controlHttpRequest("/v1/android/enrollment-qr", { method: "POST" }),

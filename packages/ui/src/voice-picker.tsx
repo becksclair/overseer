@@ -11,8 +11,13 @@ import {
 import { createPortal } from "react-dom";
 import type { SelectFieldOption, SelectFieldProps } from "./select-field.tsx";
 import { isSheetLayout, SheetHeader, useDismissWhenGone } from "./select-sheet.tsx";
-import { voiceClip, type VoiceClip } from "./voice-clips.ts";
-import { useVoiceSample, VoiceSampleGlyph, VoiceWaveform } from "./voice-sample.tsx";
+import { useVoicePreview } from "./voice-preview.ts";
+import {
+  useVoiceSample,
+  VoiceSampleGlyph,
+  type VoiceSamplePlayer,
+  VoiceWaveform,
+} from "./voice-sample.tsx";
 
 const PANEL_WIDTH = 332;
 const ANCHOR_GAP = 6;
@@ -30,19 +35,27 @@ export function VoiceField({
   triggerId,
   describedBy,
   provider = "openai",
+  personaId,
   onSelect,
 }: SelectFieldProps) {
   const trigger = useRef<HTMLButtonElement>(null);
   const [opened, setOpened] = useState(false);
   const open = opened && !disabled;
   const current = options.find((option) => option.value === value);
-  const clip = current && voiceClip(provider, current.value);
   const name = current?.label ?? "Select an option";
   useDismissWhenGone(trigger, open, () => setOpened(false));
 
   return (
     <span className="ui-voice-field">
-      {clip && <SelectedVoiceSample key={clip.id} clip={clip} name={name} picking={open} />}
+      {current && !disabled && (
+        <SelectedVoiceSample
+          key={current.value}
+          provider={provider}
+          personaId={personaId}
+          option={current}
+          picking={open}
+        />
+      )}
       <button
         ref={trigger}
         type="button"
@@ -71,6 +84,7 @@ export function VoiceField({
             options={options}
             value={value}
             provider={provider}
+            personaId={personaId}
             anchor={trigger}
             onSelect={onSelect}
             onClose={() => setOpened(false)}
@@ -82,17 +96,20 @@ export function VoiceField({
 }
 
 function SelectedVoiceSample({
-  clip,
-  name,
+  provider,
+  personaId,
+  option,
   picking,
 }: {
-  clip: VoiceClip;
-  name: string;
+  provider: string;
+  personaId?: string;
+  option: SelectFieldOption;
   picking: boolean;
 }) {
   const button = useRef<HTMLButtonElement>(null);
-  const { playing, failed, player } = useVoiceSample(button);
-  const active = playing !== undefined;
+  const { playing, failed, loading, loadFailed, player } = useVoiceSample(button);
+  const sample = useVoicePreview(provider, personaId, option.value);
+  const active = !!playing || !!loading;
   useDismissWhenGone(button, active, () => player.stop());
 
   useEffect(() => {
@@ -116,19 +133,18 @@ function SelectedVoiceSample({
     if (picking) player.stop();
   }, [picking, player]);
 
+  if (!sample.clip && !sample.load) return null;
   return (
     <span className="ui-voice-selected">
-      <button
-        ref={button}
-        type="button"
-        className="ui-voice-play"
-        data-playing={active}
-        aria-label={`${active ? "Stop" : "Play"} ${name} sample`}
-        onClick={() => player.toggle(clip)}
-      >
-        <VoiceSampleGlyph playing={active} />
-      </button>
-      {failed && (
+      <PreviewButton
+        button={button}
+        option={option}
+        sample={sample}
+        playing={!!playing}
+        loading={!!loading}
+        player={player}
+      />
+      {(failed || loadFailed) && (
         <span className="ui-voice-failed" role="status">
           Couldn’t play. Tap to retry.
         </span>
@@ -142,6 +158,7 @@ function VoiceDialog({
   options,
   value,
   provider,
+  personaId,
   anchor,
   onSelect,
   onClose,
@@ -150,6 +167,7 @@ function VoiceDialog({
   options: readonly SelectFieldOption[];
   value: string | undefined;
   provider: string;
+  personaId?: string;
   anchor: RefObject<HTMLButtonElement | null>;
   onSelect: (value: string) => void;
   onClose: () => void;
@@ -157,9 +175,8 @@ function VoiceDialog({
   const dialog = useRef<HTMLDialogElement>(null);
   const panel = useRef<HTMLElement>(null);
   const [sheet, setSheet] = useState(isSheetLayout);
-  const { playing, failed, player } = useVoiceSample(panel);
-  const failedName = options.find((option) => option.value === failed?.id)?.label;
-  const sampled = options.filter((option) => voiceClip(provider, option.value)).length;
+  const { playing, failed, loading, loadFailed, player } = useVoiceSample(panel);
+  const failedName = options.find((option) => option.value === (failed?.id ?? loadFailed))?.label;
 
   const returnFocus = useEffectEvent(() => anchor.current?.focus({ preventScroll: true }));
   useLayoutEffect(() => {
@@ -216,10 +233,12 @@ function VoiceDialog({
             <VoiceRow
               key={option.value}
               option={option}
-              clip={voiceClip(provider, option.value)}
+              provider={provider}
+              personaId={personaId}
               selected={option.value === value}
               playing={playing?.id === option.value}
-              onListen={(clip) => player.toggle(clip)}
+              loading={loading === option.value}
+              player={player}
               onChoose={() => {
                 onClose();
                 if (option.value !== value) onSelect(option.value);
@@ -227,46 +246,84 @@ function VoiceDialog({
             />
           ))}
         </ul>
-        {sampled > 0 && (
-          <p className="ui-voice-note" role="status">
-            {failedName
-              ? `Couldn’t play ${failedName}. Tap to retry.`
-              : `AI-generated samples${sampled < options.length ? ", where available" : ""}`}
-          </p>
-        )}
+        <p className="ui-voice-note" role="status">
+          {failedName
+            ? `Couldn’t play ${failedName}. Tap to retry.`
+            : "AI samples · New previews use API credit"}
+        </p>
       </section>
     </dialog>
   );
 }
 
+function PreviewButton({
+  button,
+  option,
+  sample: { clip, load },
+  playing,
+  loading,
+  player,
+}: {
+  button?: RefObject<HTMLButtonElement | null>;
+  option: SelectFieldOption;
+  sample: ReturnType<typeof useVoicePreview>;
+  playing: boolean;
+  loading: boolean;
+  player: VoiceSamplePlayer;
+}) {
+  if (!clip && !load) return null;
+  return (
+    <button
+      ref={button}
+      type="button"
+      className="ui-voice-play"
+      data-playing={playing}
+      aria-busy={loading}
+      aria-label={`${playing || loading ? "Stop" : "Play"} ${option.label} sample`}
+      disabled={option.disabled}
+      onClick={(event) => {
+        // WebKit forwards taps on the SVG through the wrapping label to the picker trigger.
+        event.preventDefault();
+        if (playing || loading) player.stop();
+        else if (clip) player.toggle(clip);
+        else if (load) void player.load(option.value, load);
+      }}
+    >
+      <VoiceSampleGlyph playing={playing || loading} />
+    </button>
+  );
+}
+
 function VoiceRow({
   option,
-  clip,
+  provider,
+  personaId,
   selected,
   playing,
-  onListen,
+  loading,
+  player,
   onChoose,
 }: {
   option: SelectFieldOption;
-  clip: VoiceClip | undefined;
+  provider: string;
+  personaId?: string;
   selected: boolean;
   playing: boolean;
-  onListen: (clip: VoiceClip) => void;
+  loading: boolean;
+  player: VoiceSamplePlayer;
   onChoose: () => void;
 }) {
+  const sample = useVoicePreview(provider, personaId, option.value);
+  const { clip } = sample;
   return (
     <li className="ui-voice-row" data-selected={selected} data-playing={playing}>
-      {clip && (
-        <button
-          type="button"
-          className="ui-voice-play"
-          data-playing={playing}
-          aria-label={`${playing ? "Stop" : "Play"} ${option.label} sample`}
-          onClick={() => onListen(clip)}
-        >
-          <VoiceSampleGlyph playing={playing} />
-        </button>
-      )}
+      <PreviewButton
+        option={option}
+        sample={sample}
+        playing={playing}
+        loading={loading}
+        player={player}
+      />
       <button
         type="button"
         className="ui-voice-choice"
@@ -277,7 +334,12 @@ function VoiceRow({
       >
         <span className="ui-voice-info">
           <span>{option.label}</span>
-          {clip && (
+          {loading && (
+            <span className="ui-voice-hint" role="status">
+              Generating sample…
+            </span>
+          )}
+          {!loading && clip && (
             <span className="ui-voice-strip" aria-hidden="true">
               <VoiceWaveform clip={clip} />
               <small>0:{String(Math.round(clip.seconds)).padStart(2, "0")}</small>

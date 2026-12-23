@@ -188,6 +188,7 @@ async function form() {
 test("each control saves on change, and the status follows the write", async () => {
   const ui = await form();
   expect([ui.persona.value, ui.voice.value, ui.pacing.value]).toEqual(["sky", "bright", "medium"]);
+  expect(ui.voice.dataset.personaId).toBe("sky");
   expect(ui.model.options.map(({ value }) => value)).toEqual(["gpt-live-1.2"]);
   expect(ui.statuses).toEqual([""]);
 
@@ -202,6 +203,7 @@ test("each control saves on change, and the status follows the write", async () 
 test("a new persona offers and saves its own voices, or none when it has no choice", async () => {
   const ui = await form();
   ui.persona.pick("marta");
+  expect(ui.voice.dataset.personaId).toBe("marta");
   expect(ui.voice.options.map(({ textContent }) => textContent)).toEqual(["Marin", "Cedar"]);
   expect(ui.refreshed).toContain(ui.voice);
   ui.persona.pick("sky");

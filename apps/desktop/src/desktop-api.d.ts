@@ -223,6 +223,9 @@ interface Window {
       ): Promise<SettingsResponse>;
       defaults(): Promise<SettingsResponse>;
       updateDefaults(body: unknown): Promise<SettingsResponse>;
+      previewVoice(
+        options: import("@overseer/protocol").VoicePreviewRequest,
+      ): Promise<SettingsResponse>;
       learningStatus(): Promise<import("./learning-status.ts").LearningStatusResult>;
       camera(): Promise<SettingsResponse>;
       updateCamera(body: unknown): Promise<SettingsResponse>;

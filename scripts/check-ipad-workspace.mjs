@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { chromium, webkit } from "playwright-core";
 import {
@@ -16,6 +16,11 @@ const at = "2026-12-01T10:00:00Z";
 const responses = {
   status: { enrolled: true, deviceId: "test", displayName: "iPad", origin: "https://test.invalid" },
   get: { status: 200, data: { ok: true } },
+  previewVoice: {
+    audioBase64: await readFile("packages/ui/src/media/voices/marin.mp3", "base64"),
+    seconds: 4.5,
+    levels: Array.from({ length: 320 }, (_, index) => index % 256),
+  },
   getSessionCatalogPage: {
     sessions: [
       {
@@ -44,7 +49,16 @@ const responses = {
   },
   getSettingsCapabilities: settingsCapabilitiesSchema.parse({
     ...SETTINGS_CAPABILITIES_BASE,
-    personas: [{ ...kate, description: "Test persona", voices: [{ id: "marin", label: "Marin" }] }],
+    personas: [
+      {
+        ...kate,
+        description: "Test persona",
+        voices: [
+          { id: "marin", label: "Marin" },
+          { id: "gleam", label: "Gleam" },
+        ],
+      },
+    ],
     operator: {
       available: false,
       providers: [],
@@ -71,6 +85,10 @@ function installBridge(data) {
     nativeCallback: () => "1",
     nativePromise: async (plugin, method, options) => {
       if (plugin === "SystemBars" && method === "setStyle") window.lastBarStyle = options.style;
+      if (method === "previewVoice") {
+        await window.recordPreview(options);
+        return { ...data.previewVoice, ...options };
+      }
       return structuredClone(data[method]);
     },
   };
@@ -88,9 +106,12 @@ try {
   });
   page.setDefaultTimeout(7500);
   const errors = [];
+  const previews = [];
+  await page.exposeFunction("recordPreview", (request) => previews.push(request));
   page.on("pageerror", (e) => errors.push(e.message));
   await page.route("**/*", (route) => {
     const url = new URL(route.request().url());
+    if (url.protocol === "blob:") return route.continue();
     if (url.origin !== "https://ipad.invalid") return route.abort();
     return route.fulfill({ path: join(dist, url.pathname) });
   });
@@ -140,6 +161,26 @@ try {
   assert.equal(summary.x + summary.width, 1194);
   assert.equal(await page.locator(".settings-summary h3").innerText(), "Kate");
   await shot("settings");
+  await button("Play Marin sample").tap();
+  await button("Stop Marin sample").waitFor();
+  assert.equal(await page.locator(".ui-voice-dialog").count(), 0);
+  await button("Stop Marin sample").tap();
+  const voices = page.locator("#settings-voice-trigger");
+  const gleam = page.locator(".ui-voice-row").filter({ hasText: "Gleam" });
+  const waveform = gleam.locator(".ui-voice-bars path").first();
+  await voices.tap();
+  assert.equal(await waveform.count(), 0);
+  assert.deepEqual(previews, []);
+  await button("Play Gleam sample").tap();
+  await page.waitForFunction(
+    () =>
+      parseFloat(document.querySelector(".ui-voice-panel").style.getPropertyValue("--played")) > 0,
+  );
+  const shape = await waveform.getAttribute("d");
+  assert(shape);
+  assert.deepEqual(previews, [{ provider: "openai", personaId: "sky", voice: "gleam" }]);
+  assert.equal(await button("Select Marin").getAttribute("aria-pressed"), "true");
+  await page.keyboard.press("Escape");
   await button("Switch to light mode").tap();
   assert.equal(await page.evaluate(() => window.lastBarStyle), "LIGHT");
   assert.equal(
@@ -153,6 +194,12 @@ try {
   assert.equal(await background(".page-header"), "rgb(251, 246, 240)");
   await button("Switch to dark mode").tap();
   await button("Settings").tap();
+  await voices.tap();
+  assert.equal(await waveform.getAttribute("d"), shape);
+  await button("Play Gleam sample").tap();
+  await button("Stop Gleam sample").waitFor();
+  assert.equal(previews.length, 1, "The cached recording should play after reload");
+  await page.keyboard.press("Escape");
   await page.setViewportSize({ width: 1000, height: 653 });
   await page.locator("#settings-panel").evaluate((el) => {
     el.scrollTop = el.scrollHeight;

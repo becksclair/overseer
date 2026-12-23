@@ -5,6 +5,8 @@ import { voiceClipUrl, type AudioClip, type VoiceClip } from "./voice-clips.ts";
 export type VoiceSampleState<Clip extends AudioClip = VoiceClip> = {
   playing?: Clip;
   failed?: Clip;
+  loading?: string;
+  loadFailed?: string;
 };
 type VoiceSampleView<Clip extends AudioClip> = {
   state(next: VoiceSampleState<Clip>): void;
@@ -12,16 +14,38 @@ type VoiceSampleView<Clip extends AudioClip> = {
   progress(played: number): void;
 };
 
-let sounding: { audio: HTMLAudioElement; stop: () => void } | undefined;
+let sounding: { stop: () => void } | undefined;
 
 /** Plays one picker's samples. Starting any sample stops whichever other one was playing. */
 export class VoiceSamplePlayer<Clip extends AudioClip = VoiceClip> {
   #view: VoiceSampleView<Clip>;
   #audio: HTMLAudioElement | undefined;
   #clip: Clip | undefined;
+  #loading: string | undefined;
 
   constructor(view: VoiceSampleView<Clip>) {
     this.#view = view;
+  }
+
+  async load(id: string, sample: () => Promise<Clip>) {
+    const stopping = this.#loading === id;
+    sounding?.stop();
+    if (stopping) return;
+    const pending = { stop: () => this.stop() };
+    this.#loading = id;
+    sounding = pending;
+    this.#view.progress(0);
+    this.#view.state({ loading: id });
+    try {
+      const clip = await sample();
+      if (sounding !== pending) return;
+      if (document.hidden) return this.stop();
+      this.toggle(clip);
+    } catch {
+      if (sounding !== pending) return;
+      this.stop();
+      this.#view.state({ loadFailed: id });
+    }
   }
 
   toggle(clip: Clip) {
@@ -32,7 +56,7 @@ export class VoiceSamplePlayer<Clip extends AudioClip = VoiceClip> {
     const audio = new Audio(voiceClipUrl(clip));
     this.#audio = audio;
     this.#clip = clip;
-    sounding = { audio, stop: () => this.stop() };
+    sounding = { stop: () => this.stop() };
     this.#view.progress(0);
     this.#view.state({ playing: clip });
 
@@ -59,12 +83,13 @@ export class VoiceSamplePlayer<Clip extends AudioClip = VoiceClip> {
   }
 
   stop() {
-    if (!this.#audio) return;
+    if (!this.#audio && !this.#loading) return;
     const audio = this.#audio;
     this.#audio = undefined;
     this.#clip = undefined;
-    if (sounding?.audio === audio) sounding = undefined;
-    audio.pause();
+    this.#loading = undefined;
+    sounding = undefined;
+    audio?.pause();
     this.#view.state({});
   }
 }
@@ -82,9 +107,9 @@ export function useVoiceSample<Clip extends AudioClip = VoiceClip>(
       }),
   );
 
-  useEffect(() => () => player.stop(), [player]);
+  useLayoutEffect(() => () => player.stop(), [player]);
   useEffect(() => {
-    if (!state.playing) return;
+    if (!state.playing && !state.loading) return;
     const stop = () => player.stop();
     const stopInBackground = () => {
       if (document.hidden) player.stop();
@@ -95,7 +120,7 @@ export function useVoiceSample<Clip extends AudioClip = VoiceClip>(
       document.removeEventListener("visibilitychange", stopInBackground);
       window.removeEventListener("pagehide", stop);
     };
-  }, [player, state.playing]);
+  }, [player, state.playing, state.loading]);
 
   return { ...state, player };
 }

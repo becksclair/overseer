@@ -99,6 +99,7 @@ export function bindVoiceDefaults(options: {
     return voices.length > 1 ? voices : [];
   };
   const showVoices = ({ persona: personaId, voice: chosen }: DefaultsValues["persona"]) => {
+    if (voice.dataset.personaId !== personaId) voice.dataset.personaId = personaId;
     const voices = voicesFor(personaId);
     const known = voices.some(({ id }) => id === chosen);
     fill(voice, voices, known ? chosen : voices[0]?.id);

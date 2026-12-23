@@ -37,12 +37,17 @@ class FakeAudio extends EventTarget {
 }
 
 const runtime = globalThis as unknown as Record<string, unknown>;
-const originals = { Audio: runtime.Audio, matchMedia: runtime.matchMedia };
+const originals = {
+  Audio: runtime.Audio,
+  matchMedia: runtime.matchMedia,
+  document: runtime.document,
+};
 
 beforeEach(() => {
   FakeAudio.all = [];
   FakeAudio.refuse = false;
   runtime.Audio = FakeAudio;
+  runtime.document = { hidden: false };
   runtime.matchMedia = () => ({ matches: true });
 });
 afterEach(() => {
@@ -111,6 +116,40 @@ test("reports elapsed progress and ignores a sample that was replaced", () => {
 
   FakeAudio.all[1]!.dispatchEvent(new Event("ended"));
   expect(latest()).toEqual({});
+});
+
+test("a late preview cannot interrupt another picker or play after stopping", async () => {
+  const a = createPlayer();
+  const b = createPlayer();
+  const late = Promise.withResolvers<VoiceClip>();
+  const first = a.player.load("senda", () => late.promise);
+  expect(a.latest()).toEqual({ loading: "senda" });
+  b.player.toggle(clip("marin"));
+  late.resolve(clip("senda"));
+  await first;
+  expect(a.latest()).toEqual({});
+  expect(b.latest()).toEqual({ playing: clip("marin") });
+  expect(FakeAudio.all).toHaveLength(1);
+  const stopped = a.player.load("senda", () => late.promise);
+  a.player.stop();
+  await stopped;
+  expect(FakeAudio.all).toHaveLength(1);
+  expect(FakeAudio.all[0]?.paused).toBe(true);
+});
+
+test("a failure allows another play and a backgrounded document stays quiet", async () => {
+  const { player, latest } = createPlayer();
+  await player.load("marin", async () => {
+    throw Error("Unavailable");
+  });
+  expect(latest()).toEqual({ loadFailed: "marin" });
+  runtime.document = { hidden: true };
+  await player.load("marin", async () => clip("marin"));
+  expect(FakeAudio.all).toHaveLength(0);
+  runtime.document = { hidden: false };
+  await player.load("marin", async () => clip("marin"));
+  expect(latest()).toEqual({ playing: clip("marin") });
+  player.stop();
 });
 
 test("says which sample failed and lets it be retried", async () => {

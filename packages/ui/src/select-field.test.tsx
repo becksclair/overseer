@@ -30,7 +30,7 @@ test("the effort meter supplements the selected label and leaves unknown levels 
   expect(effort("adaptive")).toContain("Adaptive");
 });
 
-test("offers a sample of the selected voice only when that voice was recorded", () => {
+test("a picker without a preview service offers only bundled recordings", () => {
   const voices = options(["marin", "Marin"], ["coral", "Coral"]);
   const marin = markup("voice", { options: voices, value: "marin" });
   expect(marin).toContain('aria-label="Play Marin sample"');

@@ -31,6 +31,7 @@ import {
   OpenAiLiveGateway,
   resolveLiveAudioControlFlags,
 } from "@overseer/provider-openai";
+import { generateOpenAiVoicePreview } from "@overseer/provider-openai/voice-preview";
 import { InstantConnectManager } from "./instant-connect-manager.ts";
 import projectPackage from "../../../package.json";
 import { Ledger } from "./ledger.ts";
@@ -1340,6 +1341,13 @@ async function startDaemon(
   });
   const runtime = await createOperatorRuntime({
     phoneCallLearning,
+    generateVoicePreview: (voiceId, language) =>
+      generateOpenAiVoicePreview({
+        apiKey: openAiApiKey,
+        voice: voiceId,
+        language,
+        signal: shutdown.signal,
+      }),
     // A packaged Mac never falls back to the separate snapshot model, even when
     // this configuration or an existing generation cannot use the foreground route.
     desktop: localDesktop

@@ -245,6 +245,7 @@ import {
   OPERATOR_RUNTIME_MODES,
   SETTINGS_CAPABILITIES_BASE,
   settingsCapabilitiesSchema,
+  voicePreviewRequestSchema,
   operatorModelChoiceSchema,
   sessionModelUpdateSchema,
   cameraSettingsUpdateSchema,
@@ -307,6 +308,7 @@ import {
   type ContextPointerPeekResolvers,
 } from "./context-pointer-peek.ts";
 import { refreshScopedPointers } from "./context-pointer-sources.ts";
+import { createVoicePreviewer, type GenerateVoicePreview } from "./voice-preview.ts";
 import { handleSessionPlanRoute, matchSessionPlanRoute } from "./session-plan-routes.ts";
 import {
   parseOptionalCallerNumber,
@@ -758,6 +760,7 @@ export type ControlServiceOptions = {
   operatorCatalog?: (search?: string) => Promise<SettingsCapabilities["operator"]["providers"]>;
   /** Brain models new chats can run, with the daemon's configured one first. */
   brainChoices?: () => BrainChoice[];
+  generateVoicePreview?: GenerateVoicePreview;
   prepareSession?: (session: SessionBootstrap) => Promise<PreparedSession>;
   /** Clears in-process state of the generation a committed Reset superseded. */
   afterReset?: (sessionId: string) => void;
@@ -1431,6 +1434,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
   };
   const ownsLedger = options.ledger === undefined;
   const ledger = options.ledger ?? new Ledger(options.ledgerPath ?? ":memory:");
+  const previewVoice =
+    options.generateVoicePreview && createVoicePreviewer(options.generateVoicePreview);
   const callUsage = (sessionId: string, logicalCallId?: string) => {
     const rollup = ledger.usage.callRollup(sessionId, logicalCallId);
     if (logicalCallId && options.hasPendingCallUsage?.(sessionId, logicalCallId)) {
@@ -3833,6 +3838,35 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const result = store.change(change, "owner");
         if (!result.conflict) standingChanged();
         return privateJson(result);
+      }
+      if (url.pathname === "/v1/settings/voice-preview" && request.method === "POST") {
+        if (!previewVoice) return errorResponse("unavailable", "Voice previews unavailable", 503);
+        let input;
+        try {
+          input = voicePreviewRequestSchema.parse(
+            JSON.parse(await readBoundedRequestBody(request, 4096)),
+          );
+        } catch (error) {
+          return errorResponse(
+            "invalid_request",
+            "Invalid voice preview",
+            error instanceof RequestBodyTooLarge ? 413 : 400,
+          );
+        }
+        try {
+          const sample = await previewVoice(input, ledger.personaCatalog());
+          if (!sample)
+            return errorResponse("invalid_request", "Voice unavailable for this persona");
+          return privateJson(sample);
+        } catch (error) {
+          if (error instanceof LiveSessionRateLimit)
+            return errorResponse(
+              "rate_limited",
+              "Too many voice previews. Try again shortly.",
+              429,
+            );
+          return errorResponse("unavailable", "Could not generate voice preview", 502);
+        }
       }
       if (url.pathname === "/v1/settings/defaults" && request.method === "GET")
         return json(ledger.defaultSettings());
