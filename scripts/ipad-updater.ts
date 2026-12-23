@@ -884,29 +884,47 @@ async function fetchStableReleaseFromOrigin(origin: string): Promise<StableRelea
   return parseStableReleaseRecord(JSON.parse(text));
 }
 
-async function readPrepareRequest(
-  path: string,
-): Promise<{ release: StableReleaseRecord; expiresAtMs: number } | null> {
+/** Identifies the pending request, or null when there is none or it has expired. */
+async function pendingPrepareRequest(path: string): Promise<number | null> {
   const info = await stat(path).catch(() => null);
-  if (!info || Date.now() - info.mtimeMs > PREPARE_REQUEST_MAX_AGE_MS) return null;
-  return {
-    release: parseStableReleaseRecord(JSON.parse(await readFile(path, "utf8"))),
-    expiresAtMs: info.mtimeMs + PREPARE_REQUEST_MAX_AGE_MS,
-  };
+  return info && Date.now() - info.mtimeMs <= PREPARE_REQUEST_MAX_AGE_MS ? info.mtimeMs : null;
+}
+
+/**
+ * Handles the pending request, then syncs. The publisher's wakeups do nothing while a run is in
+ * progress, so a request that arrived meanwhile gets another round before the updater exits.
+ */
+export async function syncUntilNoRequest(deps: {
+  pendingRequest: () => Promise<number | null>;
+  prepare: (request: number) => Promise<void>;
+  clearRequest: () => Promise<void>;
+  sync: () => Promise<number>;
+}): Promise<number> {
+  for (;;) {
+    const request = await deps.pendingRequest();
+    if (request !== null) await deps.prepare(request);
+    const exitCode = await deps.sync();
+    const latest = await deps.pendingRequest();
+    if (latest === null) return exitCode;
+    if (latest === request) {
+      await deps.clearRequest();
+      return exitCode;
+    }
+  }
 }
 
 /** Wait until a release goes live. Returns false if the publisher gave up first. */
 export async function waitForPublishedRelease(
   tag: string,
   deps: {
-    requestPending: () => boolean;
+    requestPending: () => Promise<boolean>;
     fetchStableTag: () => Promise<string>;
     sleep: () => Promise<void>;
   },
 ): Promise<boolean> {
   for (;;) {
-    // Check the request first. The publisher withdraws it only after going live or failing.
-    const pending = deps.requestPending();
+    // Check the request first, so a release that goes live in between is still noticed.
+    const pending = await deps.requestPending();
     const stableTag = await deps.fetchStableTag().catch(() => null);
     if (stableTag === tag) return true;
     if (!pending) return false;
@@ -1603,47 +1621,62 @@ async function runCli(argv: string[]): Promise<number> {
     },
   };
 
-  if (mode === "sync" && !targetTag) {
-    const requestPath = prepareRequestPath(stateDir);
+  const sync = async () => {
     try {
-      const request = await readPrepareRequest(requestPath);
-      if (request) {
-        const { release, expiresAtMs } = request;
+      const res = await runIpadSync(
+        { mode, force, deviceName: config.deviceName, targetOverride },
+        deps,
+      );
+      if (res.outcome !== "skipped" && res.outcome !== "checked") {
+        timestampLog(`Result: ${res.outcome} (${res.reason})`);
+      }
+      return 0;
+    } catch (error) {
+      const reason = (error as Error).message || String(error);
+      timestampLog(`iPad sync deferred: ${reason}`);
+      const receipt = await deps.readReceipt();
+      if (receipt) {
+        const remainingSec = receipt.expires - Math.floor(Date.now() / 1000);
+        await maybeNotifyExpiring(remainingSec, reason);
+      }
+      return 1;
+    }
+  };
+  if (mode !== "sync" || targetTag) return sync();
+
+  const requestPath = prepareRequestPath(stateDir);
+  const pendingRequest = () => pendingPrepareRequest(requestPath);
+  return syncUntilNoRequest({
+    pendingRequest,
+    prepare: async (request) => {
+      let release: StableReleaseRecord;
+      try {
+        release = parseStableReleaseRecord(JSON.parse(await readFile(requestPath, "utf8")));
+      } catch (error) {
+        timestampLog(`Ignoring unreadable build request: ${(error as Error).message}`);
+        return;
+      }
+
+      try {
         await runIpadSync(
           { mode: "prepare", force, deviceName: config.deviceName, targetOverride: release },
           deps,
         );
-        const live = await waitForPublishedRelease(release.tag, {
-          requestPending: () => existsSync(requestPath) && Date.now() < expiresAtMs,
-          fetchStableTag: async () => (await deps.fetchStableRelease()).tag,
-          sleep: () => Bun.sleep(2_000),
-        });
-        timestampLog(`${release.tag} ${live ? "is live" : "was not published"}`);
+      } catch (error) {
+        timestampLog(`Early iPad build deferred: ${(error as Error).message}`);
       }
-    } catch (error) {
-      timestampLog(`Early iPad build deferred: ${(error as Error).message}`);
-    }
-  }
 
-  try {
-    const res = await runIpadSync(
-      { mode, force, deviceName: config.deviceName, targetOverride },
-      deps,
-    );
-    if (res.outcome !== "skipped" && res.outcome !== "checked") {
-      timestampLog(`Result: ${res.outcome} (${res.reason})`);
-    }
-    return 0;
-  } catch (error) {
-    const reason = (error as Error).message || String(error);
-    timestampLog(`iPad sync deferred: ${reason}`);
-    const receipt = await deps.readReceipt();
-    if (receipt) {
-      const remainingSec = receipt.expires - Math.floor(Date.now() / 1000);
-      await maybeNotifyExpiring(remainingSec, reason);
-    }
-    return 1;
-  }
+      // Wait even after a failed build, so the sync that follows sees the new release.
+      const live = await waitForPublishedRelease(release.tag, {
+        requestPending: async () => (await pendingRequest()) === request,
+        fetchStableTag: async () => (await deps.fetchStableRelease()).tag,
+        sleep: () => Bun.sleep(2_000),
+      });
+      timestampLog(`${release.tag} ${live ? "is live" : "was not published"}`);
+    },
+    clearRequest: () => unlink(requestPath).catch(() => {}),
+    sync,
+  });
 }
 
 if (import.meta.main) {

@@ -26,6 +26,7 @@ import {
   runIpadSync,
   shouldNotifyIpadFailure,
   syncBuildWorkspace,
+  syncUntilNoRequest,
   waitForPublishedRelease,
   type DaemonDeviceActivity,
   type InstalledIpadApp,
@@ -544,7 +545,7 @@ function makeDeps(overrides: Partial<SyncDeps> = {}) {
 async function wait(steps: Array<{ pending: boolean; stable: string | null }>) {
   let index = 0;
   const live = await waitForPublishedRelease("v10.5.0", {
-    requestPending: () => steps[index]!.pending,
+    requestPending: async () => steps[index]!.pending,
     fetchStableTag: async () => {
       const { stable } = steps[index]!;
       if (!stable) throw new Error("Vesper unreachable");
@@ -556,6 +557,47 @@ async function wait(steps: Array<{ pending: boolean; stable: string | null }>) {
   });
   return { live, index };
 }
+
+/** Runs the updater loop while the publisher replaces its request during each sync. */
+async function runWithRequests(initial: number | null, afterEachSync: Array<number | null>) {
+  let request = initial;
+  const events: string[] = [];
+  const exitCode = await syncUntilNoRequest({
+    pendingRequest: async () => request,
+    prepare: async (id) => {
+      events.push(`prepare ${id}`);
+    },
+    clearRequest: async () => {
+      events.push(`clear ${request}`);
+      request = null;
+    },
+    sync: async () => {
+      events.push("sync");
+      if (afterEachSync.length) request = afterEachSync.shift()!;
+      return afterEachSync.length;
+    },
+  });
+  return { events, exitCode };
+}
+
+test("a build request that arrives during another sync is handled before the updater exits", async () => {
+  expect(await runWithRequests(null, [null])).toEqual({ events: ["sync"], exitCode: 0 });
+  expect((await runWithRequests(1, [1])).events).toEqual(["prepare 1", "sync", "clear 1"]);
+  expect((await runWithRequests(1, [null])).events).toEqual(["prepare 1", "sync"]);
+  expect((await runWithRequests(null, [1])).events).toEqual([
+    "sync",
+    "prepare 1",
+    "sync",
+    "clear 1",
+  ]);
+  expect((await runWithRequests(1, [2, 2])).events).toEqual([
+    "prepare 1",
+    "sync",
+    "prepare 2",
+    "sync",
+    "clear 2",
+  ]);
+});
 
 describe("runIpadSync orchestration", () => {
   test("upgrades an idle backgrounded iPad to a newer Vesper release and saves verified receipt", async () => {
@@ -712,7 +754,7 @@ describe("runIpadSync orchestration", () => {
         { pending: true, stable: "v10.5.0" },
       ]),
     ).toEqual({ live: true, index: 2 });
-    // The publisher withdraws its request right after going live.
+    // The release can go live between the two checks.
     expect(await wait([{ pending: false, stable: "v10.5.0" }])).toEqual({ live: true, index: 0 });
     expect(
       await wait([

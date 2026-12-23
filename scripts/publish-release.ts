@@ -600,7 +600,8 @@ function ipadUpdateSkipped(deps: IpadSyncTriggerDeps): boolean {
 
 /**
  * Asks the updater to build the iPad app while the release is still being published. It installs
- * only once this release is live. Removing the request file withdraws it.
+ * only once this release is live. The updater removes the request file once it has synced; removing
+ * it earlier withdraws the request.
  */
 export async function requestIpadBuild(
   identity: Pick<AndroidReleaseIdentity, "releaseTag" | "sourceCommit">,
@@ -748,8 +749,9 @@ async function publish(tag: string) {
     });
     await channel(config, "activate", identity);
     logStage(`Published ${tag} at ${baseUrl}/stable/`);
-  } finally {
+  } catch (error) {
     if (ipadRequested) await rm(prepareRequestPath(), { force: true });
+    throw error;
   }
   await triggerIpadUpdateAfterPublish(tag, baseUrl);
 }
