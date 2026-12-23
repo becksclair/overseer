@@ -7,7 +7,6 @@ test("Android OpenAI coding acceptance reuses bounded fixture and disposable aut
   expect(source).toContain("prepareDesktopCodingAcceptance");
   expect(source).toContain("startDisposableAndroidAcceptanceDaemon");
   expect(source).toContain("seedAndroidAcceptanceEnrollment");
-  expect(source).toContain('provider.value = "openai"');
   expect(source).toContain("requestLateOutcome()");
   expect(source).toContain('event === "input_audio_buffer.speech_stopped"');
   expect(source).toContain("acknowledgementAudioNonEmpty");
@@ -38,5 +37,4 @@ test("Android OpenAI coding acceptance reuses bounded fixture and disposable aut
   expect(source).not.toContain('querySelector("#end")');
   expect(source).not.toContain('querySelector("#orb")');
   expect(source).toContain("fixture.cleanup");
-  expect(source).not.toContain("gemini");
 });

@@ -340,9 +340,7 @@
   border: none;
   gap: 0;
 }
-:root[data-settings-page]
-  [data-settings-page="voice"]
-  :is(.settings-form > label, :where(#provider-choice)):not([hidden]) {
+:root[data-settings-page] [data-settings-page="voice"] .settings-form > label:not([hidden]) {
   display: grid;
   align-items: center;
   gap: 6px;

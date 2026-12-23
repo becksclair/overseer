@@ -78,6 +78,14 @@ if (process.argv.includes("--attachments")) {
     .query("INSERT INTO legacy_operator_quarantine (session_id, reason, settling) VALUES (?, ?, 1)")
     .run(id, "while the operator is settling");
   ledger.operatorDriver = "brain";
+  const retired = ledger.startSessionConnection("qa-retired", "gemini", "desktop");
+  ledger.appendEvent("qa-retired", retired, {
+    eventId: crypto.randomUUID(),
+    source: "gemini",
+    ingestionPolicy: "eligible",
+    type: "AssistantTurnFinal",
+    payload: { turnId: crypto.randomUUID(), text: "Saved before the provider was retired." },
+  });
 }
 const epoch = ledger.startSessionConnection(marker, "openai", "desktop");
 if (apparition) {

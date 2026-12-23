@@ -4,7 +4,6 @@ import {
   WINDOW_LOOKUP_INSTRUCTION,
   contactNamePrefixSchema,
   windowLookupSchema,
-  type Provider,
   type WindowLookup,
 } from "@overseer/protocol";
 import { createDesktopCommand, type ControlIdentity } from "./desktop-state.ts";
@@ -27,12 +26,7 @@ export function lookupCommand(text: string, local: boolean, hasFiles: boolean) {
 
 export function desktopLookup(owner: ControlIdentity, command: "/contact" | "/drive") {
   let used = false;
-  return (
-    prefix: string,
-    current: ControlIdentity | undefined,
-    taskId: string,
-    provider: Provider,
-  ) => {
+  return (prefix: string, current: ControlIdentity | undefined, taskId: string) => {
     if (used || current !== owner)
       throw new Error(`The connection changed. Open ${command} again.`);
     const payload =
@@ -41,7 +35,7 @@ export function desktopLookup(owner: ControlIdentity, command: "/contact" | "/dr
         : { instruction: CONTACT_LOOKUP_INSTRUCTION, contactNamePrefix: parsePrefix(prefix) };
     used = true;
     return {
-      ...createDesktopCommand(owner, "TaskSteer", payload, taskId, provider),
+      ...createDesktopCommand(owner, "TaskSteer", payload, taskId),
       ingestionPolicy: "exclude" as const,
     };
   };
@@ -53,7 +47,6 @@ export function desktopWindowLookup(owner: ControlIdentity) {
     target: WindowLookup | undefined,
     current: ControlIdentity | undefined,
     taskId: string,
-    provider: Provider,
   ) => {
     if (used || current !== owner) throw new Error("The connection changed. Open /look again.");
     const parsed = windowLookupSchema.safeParse(target);
@@ -68,7 +61,6 @@ export function desktopWindowLookup(owner: ControlIdentity) {
           windowLookup: parsed.data,
         },
         taskId,
-        provider,
       ),
       ingestionPolicy: "exclude" as const,
     };

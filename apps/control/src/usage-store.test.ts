@@ -620,8 +620,8 @@ test("clamps negative and NaN token counts to zero", () => {
 
   // Unknown voice provider/model prices at $0 instead of inheriting gpt-live-1.2 rates.
   const unknownVoice = priceVoiceUsage({
-    provider: "gemini",
-    model: "gemini-live-future",
+    provider: "acme",
+    model: "acme-live-future",
     activeSeconds: 120,
     pausedSeconds: 60,
     videoActiveSeconds: 60,

@@ -1,3 +1,4 @@
+import { readOnlyReason } from "@overseer/ui/chat";
 import type {
   SessionCatalogItem,
   SessionCatalogPage,
@@ -6,7 +7,7 @@ import type {
 } from "@overseer/protocol";
 
 export const SESSION_CATALOG_PAGE_LIMIT = 50;
-const resumable = (item: SessionCatalogItem) => !item.deletion && !item.quarantineReason;
+const resumable = (item: SessionCatalogItem) => !item.deletion && !readOnlyReason(item);
 
 export function resumeCandidate(catalog: SessionCatalogItem[], selected?: SessionCatalogItem) {
   return selected && resumable(selected) ? selected : catalog.find(resumable);

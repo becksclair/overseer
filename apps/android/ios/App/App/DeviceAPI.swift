@@ -287,10 +287,6 @@ enum DeviceAPI {
       path = "/v1/telemetry/call-latency"
       method = "POST"
       body["surface"] = surface
-    case "createGeminiEphemeralToken":
-      path = "/v1/gemini/ephemeral-token"
-      method = "POST"
-      body = body.filter { ["sessionId", "connectionEpoch"].contains($0.key) }
     case "uploadChatAttachment":
       var request = try device.request(thread() + "/attachments")
       guard let epoch = call.getInt("connectionEpoch"),

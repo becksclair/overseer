@@ -10,9 +10,9 @@ import { ledgerDatabase, openLedgerDatabase } from "../apps/control/src/ledger-d
 import type { Ledger } from "../apps/control/src/ledger.ts";
 
 const PRIVATE =
-  /^(?:ANTHROPIC|BRAVE|CLAUDE|ELEVENLABS|FIREWORKS|GEMINI|OLLAMA|OPENAI|OVERSEER|POCKET_TTS|SKYPHONE|VOICE_HELIASAR)_/u;
+  /^(?:ANTHROPIC|BRAVE|CLAUDE|ELEVENLABS|FIREWORKS|OLLAMA|OPENAI|OVERSEER|POCKET_TTS|SKYPHONE|VOICE_HELIASAR)_/u;
 // These choose what a run covers or prints, and tests pass OVERSEER_TEST_* to their children.
-const KEPT = /^OVERSEER_(?:(?:ENABLE_GEMINI|NODE_REPL_BIN|PRINT_TIMELINE)$|TEST_)/u;
+const KEPT = /^OVERSEER_(?:(?:NODE_REPL_BIN|PRINT_TIMELINE)$|TEST_)/u;
 for (const name of Object.keys(process.env))
   if (PRIVATE.test(name) && !KEPT.test(name)) delete process.env[name];
 

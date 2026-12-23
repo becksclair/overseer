@@ -365,15 +365,6 @@ type ClientDeliveryReceiptRow = {
   acknowledged_at: string;
 };
 
-type CurrentAndroidSessionRow = {
-  android_device_id: string | null;
-  provider: Provider;
-  connection_epoch: number;
-  owner: SessionOwner;
-  session_status: string;
-  device_status: "active" | "revoked" | null;
-};
-
 type SessionCatalogDeletionRow = {
   session_id: string;
   deletion_operation_id: string;
@@ -1745,8 +1736,8 @@ export class Ledger {
   }
 
   // Update only the legacy naming line at call time. Keep the saved voice and contract intact.
-  privateLivePrompt(persona: PersonaSnapshot, source: "raw" | "effective" = "raw"): string {
-    const saved = persona[source].live;
+  privateLivePrompt(persona: PersonaSnapshot): string {
+    const saved = persona.raw.live;
     if (
       (persona.id === "sky" && persona.revision < 16) ||
       (persona.id === "marta" && persona.revision < 8)
@@ -4133,39 +4124,6 @@ export class Ledger {
       throw new SessionAuthorizationError(
         `Session ${sessionId} is not authorized for this Android device`,
       );
-  }
-
-  assertCurrentAndroidSessionConnection(
-    sessionId: string,
-    provider: Provider,
-    connectionEpoch: number,
-    androidDeviceId: string,
-  ): void {
-    const row = this.database
-      .query<CurrentAndroidSessionRow, [string]>(`
-        SELECT
-          s.android_device_id,
-          s.provider,
-          s.connection_epoch,
-          s.owner,
-          s.status AS session_status,
-          d.status AS device_status
-        FROM sessions s
-        LEFT JOIN android_devices d ON d.device_id = s.android_device_id
-        WHERE s.session_id = ?
-      `)
-      .get(sessionId);
-    if (
-      !row ||
-      row.android_device_id !== androidDeviceId ||
-      row.device_status !== "active" ||
-      row.provider !== provider ||
-      row.connection_epoch !== connectionEpoch ||
-      row.owner !== "android" ||
-      row.session_status !== "active"
-    )
-      throw new Error("Android session connection is stale or unauthorized");
-    this.assertSessionNotQuarantined(sessionId);
   }
 
   private advanceConnectionInside(sessionId: string, owner: SessionOwner, now: string): number {
@@ -8050,15 +8008,6 @@ export class Ledger {
     request: ClientDeliveryEnqueue,
     binding: OperatorGeneration,
   ): void {
-    if (request.payload.kind === "context_snapshot") {
-      const snapshot = request.payload.snapshot;
-      if (
-        snapshot.voiceSessionId !== request.voiceSessionId ||
-        snapshot.threadGeneration !== binding.threadGeneration ||
-        snapshot.contextEpoch !== binding.contextEpoch
-      )
-        throw new Error("Context snapshot does not match the client delivery fence");
-    }
     if (request.payload.kind === "voice_update_batch") {
       const batch = request.payload.batch;
       if (

@@ -2,7 +2,7 @@ import { VoiceOrb, type VoiceOrbAudioBands, type VoiceOrbState } from "@overseer
 
 const STANDBY_IDLE_PAUSE_MS = 45_000;
 
-export function createAndroidVoiceOrb(host: HTMLElement, onVisibilityChange: () => void) {
+export function createAndroidVoiceOrb(host: HTMLElement) {
   let renderer: VoiceOrb | undefined;
   let state: VoiceOrbState = { phase: "active", activity: "idle" };
   let inView = false;
@@ -53,10 +53,7 @@ export function createAndroidVoiceOrb(host: HTMLElement, onVisibilityChange: () 
       clearIdleTimer();
       if (mountFrame !== undefined) cancelAnimationFrame(mountFrame);
       mountFrame = undefined;
-      if (renderer?.element.isConnected) {
-        renderer.dispose();
-        onVisibilityChange();
-      }
+      if (renderer?.element.isConnected) renderer.dispose();
     } else if (renderer?.element.isConnected) {
       renderer.setState(effectiveState());
       scheduleStandbyPause();
@@ -72,7 +69,6 @@ export function createAndroidVoiceOrb(host: HTMLElement, onVisibilityChange: () 
         });
         renderer.mount(host).setState(effectiveState());
         scheduleStandbyPause();
-        onVisibilityChange();
       });
     }
   }

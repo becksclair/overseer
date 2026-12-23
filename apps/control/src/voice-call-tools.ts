@@ -3,7 +3,7 @@ import { z } from "zod";
 
 /**
  * Built-in voice-call hangup control for standard Overseer voice sessions (Desktop, Android,
- * iPad, Watch — OpenAI GPT-Live and Gemini Live).
+ * iPad, Watch).
  *
  * Unlike `end_phone_call` (which terminates a SkyPhone PSTN call via Android's `InCallService`),
  * `end_voice_call` schedules a graceful hangup of the active Overseer voice call so Kate can finish

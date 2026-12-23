@@ -1,19 +1,14 @@
 import { describe, expect, test } from "bun:test";
-import { geminiEnabled } from "@overseer/protocol";
 import {
   createAndroidCommand,
   AndroidCommandReceipts,
   clearSessionCursor,
-  geminiDeliveryReadRequest,
   PendingCleanup,
   readSessionCursor,
   VoiceStartupFence,
   writeSessionCursor,
 } from "./control.ts";
 import { MemoryStorage } from "@overseer/test-support";
-
-/** Gemini tests run only with OVERSEER_ENABLE_GEMINI=1, the daemon's own switch. */
-const geminiTest = test.skipIf(!geminiEnabled(process.env));
 
 describe("Android control", () => {
   test("builds a fenced Android command without credentials", () => {
@@ -31,40 +26,6 @@ describe("Android control", () => {
       type: "TaskCancel",
     });
     expect(JSON.stringify(value)).not.toContain("credential");
-  });
-
-  geminiTest("reads fresh Gemini startup delivery from the authenticated session fence", () => {
-    expect(
-      geminiDeliveryReadRequest(
-        {
-          type: "session",
-          sessionId: "voice-new",
-          connectionEpoch: 4,
-          provider: "gemini",
-          recipientId: "android:device-a",
-          owner: "android",
-          threadGeneration: 2,
-          contextEpoch: 3,
-          persona: { id: "sky", revision: 1, displayName: "Sky" },
-          livePersona: {
-            provider: "gemini",
-            voice: "Kore",
-            systemInstruction: "Test",
-            promptHash: "a".repeat(64),
-          },
-        },
-        "device-a",
-        0,
-      ),
-    ).toEqual({
-      voiceSessionId: "voice-new",
-      recipientId: "android:device-a",
-      owner: "android",
-      connectionEpoch: 4,
-      expectedThreadGeneration: 2,
-      expectedContextEpoch: 3,
-      afterCursor: 0,
-    });
   });
 
   test("advances but never regresses a per-session replay cursor", () => {

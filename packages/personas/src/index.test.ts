@@ -5,7 +5,6 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
   DEFAULT_PUBLIC_SURNAMES,
-  LIVE_RUNTIME_CONTRACT,
   OPENAI_LIVE_CALL_RULES,
   OPENAI_LIVE_DESKTOP_RULES,
   MAX_PERSONA_PROMPT_BYTES,
@@ -37,7 +36,7 @@ function fixture(overrides: Record<string, unknown> = {}) {
     displayName: "Test",
     description: "Test persona",
     memoryNamespace: "test",
-    voices: { openai: "marin", gemini: "Kore" },
+    voices: { openai: "marin" },
     prompts: { live: "live.md", operator: "operator.md" },
     ...overrides,
   };
@@ -65,11 +64,11 @@ describe("persona packages", () => {
 
   test("bundled package hashes stay fixed for a given revision so installed ledgers can reopen", () => {
     const released: Record<string, string> = {
-      "base:6": "c66a6694eda01dbf4456613b88334524220319e6d5948f0274eef58be66a61ae",
-      "kate-public:7": "1113649626465cceec6090f2755140558f8836be30f80fc721252586ab6953b6",
-      "marta:8": "02d4e023802379b4be917ed949875753c670c945ec820d3aac4775d0317f0e41",
-      "marta-public:13": "5fc65b3cc447cee557e0cfd3b48300768049535a22753a1786f1965be47868c1",
-      "sky:16": "805f8c7003ec66d9b12e41c92c0576999521db301a1e7c7290803329a34ff148",
+      "base:7": "73bca91ae7624d8ef6316f01f3d0fb0a31585aa3f649fe216dab1184e4fff17d",
+      "kate-public:8": "5fee487b00b104bda3a28e3d03f0f41c93aca74eff95a82e6e8b0629b9c70505",
+      "marta:9": "43a6db0163a27aa0f9c6cb70cd768fabe85c61c0ede39c22f696b9ddcfd390dc",
+      "marta-public:14": "10bc9dc8908ddd0edf10eb0b54626aacf842b489ef1ace1b2e64d395276c422f",
+      "sky:17": "fffa1270a60a0403d03891a688e3f5d2d36bc07375c71cb740c71a593baf1d4b",
     };
     for (const persona of loadBundledPersonas().all()) {
       const key = `${persona.id}:${persona.revision}`;
@@ -90,11 +89,11 @@ describe("persona packages", () => {
         )
         .toSorted((a, b) => a.id.localeCompare(b.id)),
     ).toEqual([
-      { id: "base", revision: 6 },
-      { id: "kate-public", revision: 7, audience: "public" },
-      { id: "marta", revision: 8 },
-      { id: "marta-public", revision: 13, audience: "public" },
-      { id: "sky", revision: 16 },
+      { id: "base", revision: 7 },
+      { id: "kate-public", revision: 8, audience: "public" },
+      { id: "marta", revision: 9 },
+      { id: "marta-public", revision: 14, audience: "public" },
+      { id: "sky", revision: 17 },
     ]);
     const base = registry.get("base");
     const marta = registry.get("marta");
@@ -169,12 +168,10 @@ describe("persona packages", () => {
     expect(
       resolvePersonaVoice(martaPublic, "openai", "voice_6b2692dbdc8c8191b159fadfaa537ca6"),
     ).toBe("voice_6b2692dbdc8c8191b159fadfaa537ca6");
-    expect(resolvePersonaVoice(martaPublic, "gemini")).toBe("Kore");
     expect(resolvePersonaVoice(katePublic, "openai")).toBe(
       "voice_6b268b111f54819186c1060a73ff5165",
     );
     expect(resolvePersonaVoice(katePublic, "openai", "marin")).toBe("marin");
-    expect(resolvePersonaVoice(katePublic, "gemini")).toBe("Kore");
     expect(resolvePersonaVoice(marta, "openai")).toBe("senda");
     expect(resolvePersonaVoice(marta, "openai", "voice_6b249545b0e881918315b31f2c7ba90b")).toBe(
       "voice_6b249545b0e881918315b31f2c7ba90b",
@@ -183,9 +180,7 @@ describe("persona packages", () => {
     expect(resolvePersonaVoice(marta, "openai", "marin", { fallbackToDefault: true })).toBe(
       "senda",
     );
-    expect(sky.effective.live.startsWith(sky.raw.live)).toBeTrue();
     expect(sky.effective.operator.startsWith(sky.raw.operator)).toBeTrue();
-    expect(marta.effective.live).toEndWith(personaContracts("es-ES").liveRuntimeContract);
     expect(marta.effective.operator).toEndWith(OPERATOR_RUNTIME_CONTRACT);
     expect(sky.hashes.package).toBe(
       createHash("sha256")
@@ -194,7 +189,6 @@ describe("persona packages", () => {
             sky.hashes.manifest,
             sky.hashes.live,
             sky.hashes.operator,
-            sky.hashes.effectiveLive,
             sky.hashes.effectiveOperator,
           ].join(":"),
         )
@@ -202,56 +196,30 @@ describe("persona packages", () => {
     );
   });
 
-  test("keeps the frozen Base revision 1 snapshot migration-only and byte-identical", () => {
+  test("keeps the frozen Base revision 1 snapshot migration-only with its recorded hashes", () => {
     const legacy = legacyBaseV1Snapshot("2026-08-02T00:00:00.000Z");
     expect(legacy).toMatchObject({
       id: "base",
       revision: 1,
       createdAt: "2026-08-02T00:00:00.000Z",
       hashes: {
+        manifest: "96c60490358761d96c84328129d1feaee4e95f19f7df74d40ee4bd0ffcaa8106",
         package: "76aefe63f1fa13ad2db6c25e910097050d7be944682be9b1860799b8836ff684",
       },
     });
-    const manifest = JSON.stringify({
-      schemaVersion: legacy.schemaVersion,
-      id: legacy.id,
-      revision: legacy.revision,
-      displayName: legacy.displayName,
-      description: legacy.description,
-      memoryNamespace: legacy.memoryNamespace,
-      voices: legacy.voices,
-      prompts: { live: "live.md", operator: "operator.md" },
-    });
-    expect(legacy.hashes.manifest).toBe(createHash("sha256").update(manifest).digest("hex"));
     expect(legacy.hashes.live).toBe(createHash("sha256").update(legacy.raw.live).digest("hex"));
     expect(legacy.hashes.operator).toBe(
       createHash("sha256").update(legacy.raw.operator).digest("hex"),
     );
-    expect(legacy.hashes.effectiveLive).toBe(
-      createHash("sha256").update(legacy.effective.live).digest("hex"),
-    );
     expect(legacy.hashes.effectiveOperator).toBe(
       createHash("sha256").update(legacy.effective.operator).digest("hex"),
-    );
-    expect(legacy.hashes.package).toBe(
-      createHash("sha256")
-        .update(
-          [
-            legacy.hashes.manifest,
-            legacy.hashes.live,
-            legacy.hashes.operator,
-            legacy.hashes.effectiveLive,
-            legacy.hashes.effectiveOperator,
-          ].join(":"),
-        )
-        .digest("hex"),
     );
     expect(loadBundledPersonas().catalog()).not.toContainEqual(
       expect.objectContaining({ id: "base", revision: 1 }),
     );
   });
 
-  test("keeps the tool contract for every persona, with Base neutral and Kate personal", () => {
+  test("keeps the operator contract for every persona, with Base neutral and Kate personal", () => {
     const registry = loadBundledPersonas();
     const base = registry.get("base");
     const kate = registry.get("sky");
@@ -259,16 +227,7 @@ describe("persona packages", () => {
       expect(persona.raw.live).toMatch(/Lead with the (useful )?answer/i);
       expect(persona.raw.live).toMatch(/truth/i);
       expect(persona.raw.live).toMatch(/natural/i);
-      // Providers with tools (Gemini) get the tool contract with the persona.
-      expect(persona.effective.live).toEndWith(LIVE_RUNTIME_CONTRACT);
       expect(persona.effective.operator).toEndWith(OPERATOR_RUNTIME_CONTRACT);
-      for (const tool of [
-        "delegate_to_operator",
-        "steer_operator",
-        "cancel_operator_task",
-        "end_voice_call",
-      ])
-        expect(persona.effective.live).toContain(tool);
     }
     expect(base.raw.live).not.toMatch(/\bBex\b|\bKate\b|intimat|profan|filthy/i);
     expect(base.raw.operator).not.toMatch(/\bBex\b|impersonat/i);
@@ -284,13 +243,6 @@ describe("persona packages", () => {
     expect(marta.raw.live).toMatch(/Empieza por la respuesta/i);
     expect(marta.raw.live).toMatch(/Di siempre la verdad/i);
     expect(marta.raw.operator).toMatch(/español peninsular/i);
-    for (const tool of [
-      "delegate_to_operator",
-      "steer_operator",
-      "cancel_operator_task",
-      "end_voice_call",
-    ])
-      expect(marta.effective.live).toContain(tool);
   });
 
   test("enforces public phone persona invariants and supports runtime surname overrides", () => {
@@ -378,8 +330,6 @@ describe("persona packages", () => {
     expect(es.openAiLiveCallRules).toContain("da primero la fecha");
     expect(es.openAiLiveCallRules).toContain("las dos y veintinueve de la tarde");
     expect(es.openAiLiveCallRules).toContain("hora peninsular");
-    expect(es.liveRuntimeContract).toContain("da primero la fecha");
-    expect(es.liveRuntimeContract).toContain("hora peninsular");
     expect(es.openAiLiveCallRules).toContain("Delega al sistema de fondo cuando:");
     expect(es.openAiLiveCallRules).toContain("No delegues cuando:");
     expect(es.openAiLiveCallRules).toContain("Delega la pregunta completa");
@@ -455,16 +405,13 @@ describe("persona packages", () => {
     expect(OPENAI_LIVE_CALL_RULES).not.toMatch(
       /delegate_to_operator|steer_operator|cancel_operator_task/,
     );
-    expect(LIVE_RUNTIME_CONTRACT).toContain("give the date first");
-    expect(LIVE_RUNTIME_CONTRACT).toContain("2:29 in the afternoon");
-    expect(LIVE_RUNTIME_CONTRACT).toContain("Never volunteer a city, region, or timezone");
   });
 
   test("rejects traversal, invalid IDs and voices, missing files, and reserved delimiters", () => {
     expect(() => loadPersonaPackage(fixture({ id: "Sky!" }))).toThrow("Invalid persona id");
-    expect(() =>
-      loadPersonaPackage(fixture({ voices: { openai: "Bad Voice", gemini: "Kore" } })),
-    ).toThrow("Invalid OpenAI voice");
+    expect(() => loadPersonaPackage(fixture({ voices: { openai: "Bad Voice" } }))).toThrow(
+      "Invalid openai voice",
+    );
     expect(() =>
       loadPersonaPackage(fixture({ prompts: { live: "../live.md", operator: "operator.md" } })),
     ).toThrow("traversal-free");

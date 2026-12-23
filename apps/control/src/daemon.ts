@@ -10,7 +10,6 @@ import { personaLanguage } from "@overseer/personas";
 import {
   DEFAULT_VOICE_LOCALE,
   androidEnrollmentQrSchema,
-  geminiEnabled,
   normalizeConnectorEventsOrigin,
   type VoiceLocale,
 } from "@overseer/protocol";
@@ -107,7 +106,6 @@ import { openDiagnostics } from "./diagnostics.ts";
 import { desktopWindowObservation } from "./mac-window-observation.ts";
 import { sweepSkyCuaObservations } from "./sky-cua-client.ts";
 import { codingWorkerTarget, createCodingWorkerLane, releaseCodingWorkers } from "./worker-lane.ts";
-import { createGeminiEphemeralTokenIssuer } from "./gemini-ephemeral-token.ts";
 import { controlListener, phoneErrandVault, StartupError } from "./daemon-config.ts";
 import { overseerLedgerPath } from "./project-directory.ts";
 import { LazyT3OperatorManager } from "./t3-operator-manager.ts";
@@ -1298,12 +1296,6 @@ async function startDaemon(
         },
       })
     : undefined;
-  // Gemini is switched off unless OVERSEER_ENABLE_GEMINI=1; off, no token issuer is created.
-  const gemini = geminiEnabled(process.env);
-  const createGeminiEphemeralToken =
-    gemini && process.env.GEMINI_API_KEY
-      ? createGeminiEphemeralTokenIssuer({ apiKey: process.env.GEMINI_API_KEY })
-      : undefined;
   const { token, publish: publishControlToken } = await resolveControlToken({
     environmentToken: process.env.OVERSEER_CONTROL_TOKEN,
     port,
@@ -1778,8 +1770,6 @@ async function startDaemon(
     exchangeAndroidEnrollment: (request) => ledger.enrollAndroidDevice(request),
     listAndroidDevices: () => ledger.androidDevices(),
     revokeAndroidDevice: (deviceId) => ledger.revokeAndroidDevice(deviceId),
-    createGeminiEphemeralToken,
-    geminiEnabled: gemini,
     backgroundChecksEnabled: process.env.OVERSEER_BACKGROUND_CHECKS !== "0",
     backgroundReads: brainBackgroundReads(
       brain.manager,

@@ -643,34 +643,25 @@ export type {
   WhatsAppAudio,
 } from "./phone-inbox.ts";
 
-export {
-  clearVoiceNativeState,
-  consumeVoiceNativeConfirmation,
-  emptyVoiceNativeState,
-  markVoiceNativePlaybackEnded,
-  markVoiceNativeSpeechEpoch,
-  parseVoiceNativeConfirmation,
-  receiveVoiceNativePending,
-  voiceNativeCommand,
-  voiceNativeDraftSchema,
-  voiceNativeFenceSchema,
-  voiceNativeKindSchema,
-} from "./voice-native.ts";
-export type {
-  VoiceNativeConfirmation,
-  VoiceNativeDraft,
-  VoiceNativeFence,
-  VoiceNativeKind,
-  VoiceNativeState,
-} from "./voice-native.ts";
-
 export const PROTOCOL_VERSION = 1 as const;
 
-/** Gemini Live is off unless the daemon's environment sets `OVERSEER_ENABLE_GEMINI=1`. */
-export const GEMINI_ENABLE_VARIABLE = "OVERSEER_ENABLE_GEMINI";
-export function geminiEnabled(environment: Record<string, string | undefined>): boolean {
-  return environment[GEMINI_ENABLE_VARIABLE] === "1";
+/** Voice providers that can run a call. See docs/architecture/voice-providers.md to add one. */
+export const VOICE_PROVIDERS = ["openai"] as const;
+/** The provider for a new conversation. A saved one keeps the provider it started with. */
+export const DEFAULT_VOICE_PROVIDER = VOICE_PROVIDERS[0];
+/** Providers removed from Overseer. Their sessions stay readable but can no longer connect. */
+export const RETIRED_VOICE_PROVIDERS = ["gemini"] as const;
+export const voiceProviderSchema = z.enum(VOICE_PROVIDERS);
+/** The provider recorded with a session, including retired ones. */
+export const providerSchema = z.enum([...VOICE_PROVIDERS, ...RETIRED_VOICE_PROVIDERS]);
+export type VoiceProvider = z.infer<typeof voiceProviderSchema>;
+export type Provider = z.infer<typeof providerSchema>;
+export function isVoiceProvider(provider: string): provider is VoiceProvider {
+  return voiceProviderSchema.safeParse(provider).success;
 }
+export const RETIRED_VOICE_PROVIDER_MESSAGE =
+  "This conversation used a voice provider Overseer no longer supports. You can still read it. Start a new conversation to keep talking.";
+
 export const ANDROID_ENROLLMENT_VERSION = 1 as const;
 export const ANDROID_ENROLLMENT_TTL_MS = 5 * 60_000;
 
@@ -1253,11 +1244,8 @@ export const settingsCapabilitiesSchema = z
       .max(32),
     realtime: z
       .object({
-        /** Realtime providers the daemon accepts; Gemini only when it is turned on. */
-        providers: z.union([
-          z.tuple([z.literal("openai")]),
-          z.tuple([z.literal("openai"), z.literal("gemini")]),
-        ]),
+        /** Voice providers the daemon accepts for calls. */
+        providers: z.array(voiceProviderSchema).min(1),
         models: z.array(
           z
             .object({
@@ -1510,16 +1498,9 @@ export const personaSummarySchema = z
   .strict();
 export type PersonaSummary = z.infer<typeof personaSummarySchema>;
 
+/** What each voice provider needs to start a call as the session's persona. */
 export const livePersonaConfigurationSchema = z.discriminatedUnion("provider", [
   z.object({ provider: z.literal("openai"), voice: z.string().min(1).max(64) }).strict(),
-  z
-    .object({
-      provider: z.literal("gemini"),
-      voice: z.string().min(1).max(64),
-      systemInstruction: z.string().min(1).max(65_536),
-      promptHash: z.string().regex(/^[a-f0-9]{64}$/),
-    })
-    .strict(),
 ]);
 export type LivePersonaConfiguration = z.infer<typeof livePersonaConfigurationSchema>;
 
@@ -1590,12 +1571,10 @@ export type SettingsApplyState = z.infer<typeof settingsApplyStateSchema>;
 export type SessionSettingsRecord = z.infer<typeof sessionSettingsRecordSchema>;
 export type SettingsErrorResponse = z.infer<typeof settingsErrorResponseSchema>;
 
-export const providerSchema = z.enum(["openai", "gemini"]);
 export const sourceSchema = z.enum([
   "desktop",
   "android",
-  "openai",
-  "gemini",
+  ...providerSchema.options,
   "operator",
   "consult",
   "system",
@@ -2304,7 +2283,6 @@ export const eventEnvelopeSchema = envelopeBaseSchema
     }
   });
 
-export type Provider = z.infer<typeof providerSchema>;
 export type SessionOwner = z.infer<typeof sessionOwnerSchema>;
 export type Command = z.infer<typeof commandSchema>;
 export type Event = z.infer<typeof eventSchema>;
@@ -2319,158 +2297,12 @@ export function parseEventEnvelope(input: unknown): EventEnvelope {
   return eventEnvelopeSchema.parse(input);
 }
 
-export const GEMINI_CONTROL_SCHEMA_VERSION = 1 as const;
-export const GEMINI_CONTROL_LIMITS = {
-  idCharacters: 256,
-  instructionUtf8Bytes: 8_000,
-  retainedCallReceipts: 256,
-} as const;
-
-const geminiControlIdSchema = z.string().trim().min(1).max(GEMINI_CONTROL_LIMITS.idCharacters);
-const geminiInstructionSchema = z
-  .string()
-  .trim()
-  .min(1)
-  .refine((value) => utf8Length(value) <= GEMINI_CONTROL_LIMITS.instructionUtf8Bytes, {
-    message: "Gemini control instruction exceeds its UTF-8 byte limit",
-  });
-
-const geminiControlIdentitySchema = z.object({
-  schemaVersion: z.literal(GEMINI_CONTROL_SCHEMA_VERSION),
-  logicalCallId: geminiControlIdSchema,
-  generation: z.number().int().positive(),
-});
-
-export const geminiControlClientMessageSchema = z.union([
-  geminiControlIdentitySchema.extend({ type: z.literal("gemini.transport.started") }).strict(),
-  geminiControlIdentitySchema
-    .extend({
-      type: z.literal("gemini.transport.ended"),
-      reconnectable: z.boolean(),
-      kind: z.enum(["closed", "error"]),
-    })
-    .strict(),
-  geminiControlIdentitySchema
-    .extend({
-      type: z.literal("gemini.tool.call"),
-      providerCallId: geminiControlIdSchema,
-      name: z.literal("delegate_to_operator"),
-      arguments: z.object({ instruction: geminiInstructionSchema }).strict(),
-    })
-    .strict(),
-  geminiControlIdentitySchema
-    .extend({
-      type: z.literal("gemini.tool.call"),
-      providerCallId: geminiControlIdSchema,
-      name: z.literal("steer_operator"),
-      arguments: z.object({ instruction: geminiInstructionSchema }).strict(),
-    })
-    .strict(),
-  geminiControlIdentitySchema
-    .extend({
-      type: z.literal("gemini.tool.call"),
-      providerCallId: geminiControlIdSchema,
-      name: z.literal("cancel_operator_task"),
-      arguments: z.object({}).strict(),
-    })
-    .strict(),
-  geminiControlIdentitySchema
-    .extend({
-      type: z.literal("gemini.tool.call"),
-      providerCallId: geminiControlIdSchema,
-      name: z.literal("end_voice_call"),
-      arguments: z
-        .object({
-          reason: z.string().trim().min(1).max(240).optional(),
-        })
-        .strict(),
-    })
-    .strict(),
-  geminiControlIdentitySchema
-    .extend({
-      type: z.literal("gemini.tool.call"),
-      providerCallId: geminiControlIdSchema,
-      name: z.literal("submit_task_draft"),
-      arguments: z
-        .object({
-          request_id: geminiControlIdSchema,
-          kind: z.enum(["question", "approval"]),
-          answers: z
-            .array(z.array(z.string().min(1)).min(1))
-            .min(1)
-            .optional(),
-          decision: z.enum(["approve", "deny"]).optional(),
-          response: z.string().min(1).optional(),
-        })
-        .strict()
-        .superRefine((value, context) => {
-          if (value.kind === "question" && !value.answers)
-            context.addIssue({ code: "custom", message: "Question drafts require answers" });
-          if (value.kind === "approval" && !value.decision)
-            context.addIssue({ code: "custom", message: "Approval drafts require a decision" });
-        }),
-    })
-    .strict(),
-]);
-
-const geminiTerminalToolResultSchema = z.discriminatedUnion("status", [
-  z.object({ status: z.literal("completed"), summary: z.string().optional() }).strict(),
-  z
-    .object({
-      status: z.literal("failed"),
-      code: z.string().min(1),
-      message: z.string().min(1),
-      retryable: z.boolean(),
-    })
-    .strict(),
-  z.object({ status: z.literal("cancelled"), reason: z.string().optional() }).strict(),
-]);
-
-const geminiToolResultIdentitySchema = geminiControlIdentitySchema.extend({
-  type: z.literal("gemini.tool.result"),
-  providerCallId: geminiControlIdSchema,
-});
-
-export const geminiControlServerMessageSchema = z.union([
-  geminiToolResultIdentitySchema
-    .extend({ name: z.literal("delegate_to_operator"), result: geminiTerminalToolResultSchema })
-    .strict(),
-  geminiToolResultIdentitySchema
-    .extend({
-      name: z.literal("steer_operator"),
-      result: z.object({ status: z.literal("steered") }).strict(),
-    })
-    .strict(),
-  geminiToolResultIdentitySchema
-    .extend({
-      name: z.literal("cancel_operator_task"),
-      result: z.object({ status: z.literal("cancellation_requested") }).strict(),
-    })
-    .strict(),
-  geminiToolResultIdentitySchema
-    .extend({
-      name: z.literal("end_voice_call"),
-      result: z.object({ status: z.literal("ending") }).strict(),
-    })
-    .strict(),
-  geminiToolResultIdentitySchema
-    .extend({
-      name: z.literal("submit_task_draft"),
-      result: z.object({ status: z.literal("draft_received") }).strict(),
-    })
-    .strict(),
-]);
-
-export type GeminiControlClientMessage = z.infer<typeof geminiControlClientMessageSchema>;
-export type GeminiControlServerMessage = z.infer<typeof geminiControlServerMessageSchema>;
-
 export const voiceCallEndedControlMessageSchema = z
   .object({
     type: z.literal("voice_call_ended"),
     sessionId: z.string().min(1),
     connectionEpoch: z.number().int().positive().optional(),
     reason: z.string().min(1).max(240).optional(),
-    waitForPlayback: z.boolean().optional(),
     endedAt: z.string().min(1),
   })
   .strict();
@@ -2489,14 +2321,6 @@ export const analysisReadoutControlMessageSchema = z
   .strict();
 
 export type AnalysisReadoutControlMessage = z.infer<typeof analysisReadoutControlMessageSchema>;
-
-export function parseGeminiControlClientMessage(input: unknown): GeminiControlClientMessage {
-  return geminiControlClientMessageSchema.parse(input);
-}
-
-export function parseGeminiControlServerMessage(input: unknown): GeminiControlServerMessage {
-  return geminiControlServerMessageSchema.parse(input);
-}
 
 /** Versioned, identity-fenced coordinator/worker report contract. */
 export const COORDINATOR_REPORT_POLICY_VERSION = 1 as const;
@@ -2779,7 +2603,6 @@ export const CLIENT_DELIVERY_LIMITS = {
 } as const;
 
 export const clientDeliveryPayloadSchema = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("context_snapshot"), snapshot: contextSnapshotSchema }).strict(),
   z.object({ kind: z.literal("voice_update_batch"), batch: voiceUpdateBatchSchema }).strict(),
   z.object({ kind: z.literal("late_outcome"), outcome: lateOutcomeMaterializationSchema }).strict(),
 ]);
@@ -2947,7 +2770,7 @@ export const owningClientSessionSchema = z
     type: z.literal("session"),
     sessionId: z.string().min(1),
     connectionEpoch: z.number().int().positive(),
-    provider: providerSchema,
+    provider: voiceProviderSchema,
     recipientId: z.string().min(1),
     owner: sessionOwnerSchema,
     threadGeneration: z.number().int().positive(),
@@ -3139,8 +2962,6 @@ export type ClientDeliveryControlServerMessage = z.infer<
 
 export {
   createOwningClientDeliveryController,
-  type ClientDeliveryContextDecision,
-  type ClientDeliveryContextResult,
   type ClientDeliveryLateOutcomeResult,
   type OwningClientDeliveryController,
   type OwningClientDeliveryControllerOptions,

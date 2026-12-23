@@ -1880,67 +1880,6 @@ describe("end_voice_call across voice surfaces", () => {
     }
   });
 
-  test("Gemini Live end_voice_call tool returns ending status and broadcasts voice_call_ended with waitForPlayback", async () => {
-    const ledger = new Ledger(":memory:");
-    const operator = new FakeOperator();
-    const runtime = await createOperatorRuntime({
-      ledger,
-      operators: managerFor(operator),
-      geminiEnabled: true,
-      authenticate: () => ({ kind: "admin" }),
-    });
-    const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
-    try {
-      inbox.socket.send(
-        JSON.stringify({
-          type: "start",
-          owner: "desktop",
-          sessionId: "voice-gemini-end",
-          provider: "gemini",
-        }),
-      );
-      await inbox.type("session");
-      inbox.socket.send(
-        JSON.stringify({
-          schemaVersion: 1,
-          type: "gemini.transport.started",
-          logicalCallId: "gem-call-1",
-          generation: 1,
-        }),
-      );
-      await Bun.sleep(20);
-      inbox.socket.send(
-        JSON.stringify({
-          schemaVersion: 1,
-          type: "gemini.tool.call",
-          logicalCallId: "gem-call-1",
-          generation: 1,
-          providerCallId: "gem-end-1",
-          name: "end_voice_call",
-          arguments: { reason: "User asked to hang up" },
-        }),
-      );
-      const toolResult = await inbox.type("gemini.tool.result");
-      expect(toolResult).toMatchObject({
-        type: "gemini.tool.result",
-        name: "end_voice_call",
-        providerCallId: "gem-end-1",
-        result: { status: "ending" },
-      });
-      const endedMsg = await inbox.type("voice_call_ended");
-      expect(endedMsg).toMatchObject({
-        type: "voice_call_ended",
-        sessionId: "voice-gemini-end",
-        waitForPlayback: true,
-        reason: "User asked to hang up",
-      });
-    } finally {
-      inbox.socket.close();
-      await runtime.close();
-      ledger.close();
-    }
-  });
-
   test("text-only sessions without an active voice call do not expose end_voice_call", async () => {
     let toolsSeen: OperatorToolBinding | undefined;
     const operator = new (class extends FakeOperator {

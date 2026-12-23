@@ -75,7 +75,7 @@ function voice(cursor: number, kind: "accepted" | "progress") {
 }
 
 describe("owning-client delivery controller", () => {
-  test("consumes context and voice deliveries contiguously, then acknowledges once", async () => {
+  test("consumes voice deliveries contiguously, then acknowledges once", async () => {
     const sent: unknown[] = [];
     const statuses: string[] = [];
     const progress: string[] = [];
@@ -84,7 +84,6 @@ describe("owning-client delivery controller", () => {
       send: async (message) => void sent.push(message),
       onStatus: (status) => statuses.push(status?.kind ?? "empty"),
       onProgress: (update) => progress.push(update.kind),
-      onContextSnapshot: async () => "acknowledge" as const,
     });
     await controller.handle({
       type: "client.delivery.batch",
@@ -98,45 +97,11 @@ describe("owning-client delivery controller", () => {
         contextEpoch: identity.contextEpoch,
         afterCursor: 0,
         acknowledgedThroughCursor: 0,
-        throughCursor: 3,
-        deliveries: [
-          delivery(1, {
-            kind: "context_snapshot",
-            snapshot: {
-              schemaVersion: 1,
-              snapshotId: "snapshot-1",
-              tag: "overseer_context_snapshot",
-              voiceSessionId: identity.sessionId,
-              threadGeneration: 1,
-              contextEpoch: 1,
-              capturedThroughSequence: 0,
-              possiblyStale: true,
-              dialogue: [],
-              tasks: [],
-              metrics: {
-                dialogue: {
-                  maxItems: 12,
-                  maxUtf8Bytes: 12000,
-                  includedItems: 0,
-                  includedUtf8Bytes: 0,
-                  truncatedItems: 0,
-                },
-                tasks: {
-                  maxItems: 8,
-                  maxUtf8Bytes: 4000,
-                  includedItems: 0,
-                  includedUtf8Bytes: 0,
-                  truncatedItems: 0,
-                },
-              },
-            },
-          }),
-          voice(2, "accepted"),
-          voice(3, "progress"),
-        ],
+        throughCursor: 2,
+        deliveries: [voice(1, "accepted"), voice(2, "progress")],
       },
     });
-    expect(controller.cursor()).toBe(3);
+    expect(controller.cursor()).toBe(2);
     expect(statuses.at(-1)).toBe("progress");
     expect(progress).toEqual(["progress"]);
     expect(sent).toEqual([expect.objectContaining({ type: "client.delivery.ack" })]);

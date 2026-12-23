@@ -30,7 +30,7 @@ test("offers a sample of the selected voice only when that voice was recorded", 
   const coral = markup("voice", { options: voices, value: "coral" });
   expect(coral).toContain('aria-label="Field, Coral"');
   expect(coral).not.toContain("sample");
-  expect(markup("voice", { options: voices, value: "marin", provider: "gemini" })).not.toContain(
+  expect(markup("voice", { options: voices, value: "marin", provider: "other" })).not.toContain(
     "sample",
   );
 });
