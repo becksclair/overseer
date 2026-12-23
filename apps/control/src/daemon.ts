@@ -773,7 +773,17 @@ async function startDaemon(
       return resolveSessionTrustTier?.(sessionId);
     },
     (sessionId) => resolveExternalPhoneContext?.(sessionId),
-    (threadId) => brainPointerIndex(ledger, threadId, (id) => allowPointerIndex?.(id) === true),
+    (threadId) => {
+      const index = brainPointerIndex(ledger, threadId, (id) => allowPointerIndex?.(id) === true);
+      return {
+        ...index,
+        // Compaction drops worker results together with the pointers, so both are told again.
+        reset() {
+          index.reset();
+          brainSubagents.forgetTold(threadId);
+        },
+      };
+    },
     savedOperatorOptions,
   );
   // Any subagent left running from a prior crashed/restarted daemon is marked interrupted;
@@ -852,7 +862,11 @@ async function startDaemon(
     stateDirectory: pluginStateDir,
     resolveModel: (agentType) =>
       agentType === "plugin" ? defaultPluginModel : defaultGeneralSubagentModel,
-    onChanged: (voiceSessionId) => workGraph.markDirty(voiceSessionId),
+    onChanged: (voiceSessionId) => {
+      workGraph.markDirty(voiceSessionId);
+      voice?.workerResultsChanged(voiceSessionId);
+    },
+    allowResults: (voiceSessionId) => voice?.canHoldWorkerResults(voiceSessionId) === true,
   });
   const hostname = listener.hostname!;
   const port = listener.port!;
@@ -999,6 +1013,8 @@ async function startDaemon(
         | "sessionAuthState"
         | "phoneTrustGate"
         | "outboundErrands"
+        | "canHoldWorkerResults"
+        | "workerResultsChanged"
       >
     | undefined;
   const recordingsDirectory = process.env.OVERSEER_RECORD_CALLS_DIR;

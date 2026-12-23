@@ -1,0 +1,567 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import type { OperatorDispatchContext, OperatorToolBinding } from "@overseer/operator-contract";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { AmbientSlots, type AmbientMessage } from "./ambient-context.ts";
+import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
+import { BrainSubagentCoordinator } from "./brain-subagents.ts";
+import { Ledger } from "./ledger.ts";
+import { BRAIN_PROJECT_ID } from "./operator-drivers.ts";
+import { PortableMcpGrants } from "./portable-mcp-grants.ts";
+import { PortableMcpPool } from "./portable-mcp-pool.ts";
+import {
+  FakeOpenAiRealtime,
+  FakeOperator,
+  cleanUpRuntimeDatabases,
+  operatorFinish,
+  operatorReply,
+  until,
+  voiceTask,
+} from "./runtime-fixture.ts";
+import {
+  REPORT_RESULT_TOOL_NAME,
+  workerReportSchema,
+  workerResultState,
+  workerResultText,
+  type WorkerReport,
+  type WorkerResult,
+} from "./worker-results.ts";
+
+cleanUpRuntimeDatabases();
+
+const SESSION = "voice-1";
+type Tools = OperatorDispatchContext["tools"];
+type Reply = {
+  kind: string;
+  reason?: string;
+  data: {
+    agentId: string;
+    status: string;
+    result?: string;
+    summary?: string | null;
+    reply?: string | null;
+    error?: string;
+    agents: Reply["data"][];
+    transcript?: { content: string }[];
+  };
+};
+type Handler = Parameters<typeof makeFakeBrainFactory>[0];
+
+const cleanups: (() => Promise<void> | void)[] = [];
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).toReversed()) await cleanup();
+});
+
+/** One daemon's worth of workers. Pass `path` to open the same ledger again, as a restart does. */
+function workers(
+  handler: Handler,
+  options: { allow?: () => boolean; path?: string; onChanged?: () => void } = {},
+) {
+  const dir = mkdtempSync(join(tmpdir(), "overseer-worker-results-"));
+  const pluginsRoot = join(dir, "plugins");
+  mkdirSync(join(pluginsRoot, "notes"), { recursive: true });
+  writeFileSync(
+    join(pluginsRoot, "notes/plugin.json"),
+    JSON.stringify({
+      $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+      name: "notes",
+      description: "Notes fixture",
+    }),
+  );
+  const ledger = new Ledger(options.path ?? join(dir, "ledger.sqlite"));
+  ledger.operatorDriver = "brain";
+  ledger.plugins.upsertInstallation({ plugin: "notes", enabled: true });
+  const stateDirectory = join(dir, "state");
+  const pool = new PortableMcpPool({
+    grants: new PortableMcpGrants(ledger.database),
+    stateStore: ledger.plugins,
+    stateDirectory,
+    roots: [pluginsRoot],
+  });
+  const brain = makeFakeBrainFactory(handler);
+  const coordinator = new BrainSubagentCoordinator({
+    brain,
+    store: ledger.subagents,
+    stateStore: ledger.plugins,
+    pool,
+    stateDirectory,
+    pluginsRoots: [pluginsRoot],
+    resolveModel: () => ({ instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] }),
+    allowResults: options.allow ?? (() => true),
+    onChanged: options.onChanged,
+  });
+  cleanups.push(async () => {
+    await coordinator.close();
+    await pool.close();
+    ledger.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  let calls = 0;
+  const call = (name: string, args: Record<string, unknown>, generation = 1) =>
+    coordinator
+      .bind({ sessionId: SESSION, threadGeneration: generation, isCurrent: () => true })
+      .invoke(name, args, { toolCallId: `call-${++calls}` }) as Promise<Reply>;
+  const spawn = (message: string, args: Record<string, unknown> = {}) =>
+    call("spawn_agent", { task_name: "Oak hire", message, ...args });
+  const results = () => coordinator.workerResults(SESSION, 1);
+  return { ledger, coordinator, brain, call, spawn, results };
+}
+
+/** Like `workers`, with the session the runtime would have started. */
+function session(handler: Handler, options: Parameters<typeof workers>[1] = {}) {
+  const made = workers(handler, options);
+  made.ledger.startSessionConnection(SESSION, "openai", "desktop");
+  return made;
+}
+
+const report = (tools: Tools, value: Partial<WorkerReport>) =>
+  (tools as OperatorToolBinding).invoke(REPORT_RESULT_TOOL_NAME, value, { toolCallId: "report" });
+
+const answered = {
+  outcome: "answered",
+  decision: "Pay €342.60, inside the €350 ceiling",
+  reference: "R117 signed handover, R142 partial reversal",
+  source: { project: "oak", revision: "export-7" },
+} as const satisfies WorkerReport;
+const oak = { source: { project: "oak", revision: "export-7" } };
+
+/** A worker whose turn ends when the test says so. */
+function background() {
+  const turns: ((value: Partial<WorkerReport>) => Promise<void>)[] = [];
+  const made = session(async (_id, _prompt, _turn, tools) => {
+    const done = Promise.withResolvers<void>();
+    turns.push(async (value) => {
+      await report(tools, value);
+      done.resolve();
+      const { subagents } = made.ledger;
+      await until(() =>
+        subagents
+          .listForSession(SESSION, { threadGeneration: 1 })
+          .every((a) => a.status !== "running"),
+      );
+    });
+    await done.promise;
+    return "filed";
+  });
+  const next = () => made.coordinator.nextResults(SESSION, 1);
+  return { ...made, turns, next };
+}
+
+function slot() {
+  const sent: AmbientMessage[] = [];
+  const slots = new AmbientSlots({
+    locale: "en",
+    send(message) {
+      if (!message.isCurrent()) return;
+      sent.push(message);
+      message.onSent();
+    },
+  });
+  slots.started(new Map());
+  return { sent, slots };
+}
+
+describe("what a worker delivers", () => {
+  test("Kate gets the decision, its reference, what is open, the revision and the handle", async () => {
+    const { spawn, results } = session(async (_id, prompt, _turn, tools) => {
+      expect(prompt).toStartWith("Project: oak\nRevision: export-7\n\n");
+      expect(
+        await report(tools, { ...answered, uncertain: "Whether the bank charge posted" }),
+      ).toEqual({ filed: true });
+      return "A long private account of every record it read.";
+    });
+    const { data } = await spawn("Reconcile Oak", oak);
+
+    expect(data.result).toBe(
+      `[${data.agentId}] Oak hire. Answered: Pay €342.60, inside the €350 ceiling. ` +
+        "Decided by: R117 signed handover, R142 partial reversal. " +
+        "Still open: Whether the bank charge posted. From oak at export-7.",
+    );
+    expect(JSON.stringify(data)).not.toContain("private account");
+    expect(results()).toMatchObject([{ handle: data.agentId, outcome: "answered" }]);
+  });
+
+  test("empty, not settled, failed, stopped and unfiled are told apart", async () => {
+    const { call, spawn } = session(async (_id, prompt, _turn, tools) => {
+      if (prompt.includes("empty"))
+        await report(tools, { outcome: "empty", decision: "Read the whole Oak inbox" });
+      if (prompt.includes("unknown"))
+        await report(tools, {
+          outcome: "unknown",
+          decision: "The gate closed at 14:55",
+          uncertain: "No record says whether the train waited",
+        });
+      if (prompt.includes("fail")) throw new Error("provider unavailable");
+      if (prompt.includes("stop")) await new Promise(() => {});
+      return "Plain answer";
+    });
+    const line = async (message: string) => (await spawn(message)).data;
+
+    expect((await line("empty")).result).toContain("Looked and found nothing: Read the whole");
+    const unknown = await line("unknown");
+    expect(unknown.result).toContain("Not settled by the evidence: The gate closed at 14:55.");
+    expect(unknown.result).toContain("Still open: No record says whether the train waited.");
+    const failed = await line("fail");
+    expect(failed.status).toBe("failed");
+    expect(failed.result).toContain("failed, so this says nothing about the answer.");
+    expect(failed.result).toContain("provider unavailable");
+
+    // Nothing filed: the text is all there is, so it is not hidden behind a handle.
+    const unfiled = await line("chat");
+    expect(unfiled).toMatchObject({ status: "completed", summary: "Plain answer" });
+    expect(unfiled.result).toBeUndefined();
+
+    const running = await spawn("stop", { wait: false });
+    expect(running.data.result).toBeUndefined();
+    await call("close_agent", { target: running.data.agentId });
+    const { data } = await call("list_agents", { include_closed: true });
+    const stopped = data.agents.find(({ agentId }) => agentId === running.data.agentId);
+    expect(stopped?.result).toContain("Stopped before it had an answer.");
+  });
+
+  test("a report without its evidence, too long or about another project is refused with the reason", async () => {
+    const refusals: unknown[] = [];
+    const { spawn, results } = session(async (_id, _prompt, _turn, tools) => {
+      refusals.push(
+        await report(tools, { ...answered, reference: undefined }),
+        await report(tools, { outcome: "unknown", decision: "Half of it" }),
+        await report(tools, { ...answered, decision: "x".repeat(801) }),
+        await report(tools, { ...answered, source: { project: "oak-east", revision: "export-7" } }),
+      );
+      return "done";
+    });
+    await spawn("Reconcile Oak", oak);
+
+    expect(refusals).toMatchObject([
+      { kind: "denied", reason: expect.stringContaining("records that decide it") },
+      { kind: "denied", reason: expect.stringContaining("what is missing") },
+      { kind: "denied", reason: expect.stringContaining("800") },
+      { kind: "denied", reason: expect.stringContaining('Records of "oak-east" cannot answer it') },
+    ]);
+    expect(results()).toMatchObject([{ outcome: "unfiled" }]);
+    expect(workerReportSchema.safeParse(answered).success).toBe(true);
+  });
+
+  test("a filed result stands when its turn then breaks off", async () => {
+    const { ledger, spawn, call } = session(async (_id, prompt, _turn, tools) => {
+      if (prompt.includes("detail")) return "W747";
+      await report(tools, answered);
+      throw new Error("stream closed");
+    });
+    const { data } = await spawn("Reconcile Oak", oak);
+    expect(data.result).toContain("Answered: Pay €342.60");
+    expect(ledger.subagents.get(data.agentId)?.status).toBe("completed");
+    const reopened = await call("send_input", { target: data.agentId, message: "a detail" });
+    expect(reopened.data.reply).toBe("W747");
+  });
+});
+
+describe("after the first answer", () => {
+  test("a detail comes back through the handle and leaves the decision alone", async () => {
+    const { spawn, call } = session(async (_id, _prompt, turn, tools) => {
+      if (turn > 1) return "The witness code is W747 (R117).";
+      await report(tools, answered);
+      return "filed";
+    });
+    const { data } = await spawn("Reconcile Oak", oak);
+    const detail = await call("send_input", { target: data.agentId, message: "Which code?" });
+
+    expect(detail.data.reply).toBe("The witness code is W747 (R117).");
+    expect(detail.data.result).toContain("Answered: Pay €342.60");
+    expect(detail.data.result).toContain("left this unchanged");
+    const read = await call("read_agent", { target: data.agentId });
+    expect(JSON.stringify(read.data)).toContain("Reconcile Oak");
+  });
+
+  test("the handle works after a restart, with the result and the worker's own history", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "overseer-worker-restart-"));
+    const path = join(dir, "ledger.sqlite");
+    const first = session(
+      async (_id, _prompt, _turn, tools) => {
+        await report(tools, answered);
+        return "filed";
+      },
+      { path },
+    );
+    const { data } = await first.spawn("Reconcile Oak", oak);
+    const { data: crashed } = await first.spawn("Second job");
+    // What a stopped daemon leaves behind in the middle of a turn.
+    first.coordinator.results.begin(first.ledger.subagents.get(crashed.agentId)!);
+    first.ledger.subagents.updateStatus(crashed.agentId, "running");
+
+    const second = workers(() => "W747", { path });
+    second.ledger.subagents.abandonUnsettled();
+    expect(second.results()).toMatchObject([
+      { handle: data.agentId, outcome: "answered" },
+      { handle: crashed.agentId, outcome: "answered", followUp: "failed" },
+    ]);
+    const detail = await second.call("send_input", { target: data.agentId, message: "Code?" });
+    expect(detail.data.reply).toBe("W747");
+    expect(second.brain.restored.get(data.agentId)).toBeGreaterThan(0);
+    cleanups.unshift(() => rmSync(dir, { recursive: true, force: true }));
+  });
+
+  test("a newer revision marks results on that exact project out of date until they are redone", async () => {
+    const { spawn, call, results } = session(async (_id, prompt, _turn, tools) => {
+      const [, project, revision] = /^Project: (.+)\nRevision: (.+)\n/u.exec(prompt)!;
+      await report(tools, { ...answered, source: { project: project!, revision } });
+      return "filed";
+    });
+    const old = await spawn("Reconcile Oak", oak);
+    await spawn("Reconcile Oak East", { source: { project: "oak-east", revision: "export-9" } });
+    expect(results()!.map(({ supersededBy }) => supersededBy)).toEqual([undefined, undefined]);
+
+    await spawn("Check Oak", { source: { project: "oak", revision: "export-8" } });
+    expect(results()!.map(({ supersededBy }) => supersededBy)).toEqual([
+      "export-8",
+      undefined,
+      undefined,
+    ]);
+    expect(workerResultText(results()![0]!)).toContain(
+      "Out of date: the project is now at export-8. Check again before relying on it. Answered:",
+    );
+
+    const redone = await call("send_input", {
+      target: old.data.agentId,
+      message: "Look again",
+      source_revision: "export-8",
+    });
+    expect(redone.data.result).toContain("From oak at export-8.");
+    expect(redone.data.result).not.toContain("Out of date");
+  });
+});
+
+describe("a Brain thread", () => {
+  test("is told of a background result once, then of its correction without the old answer", async () => {
+    const { spawn, call, turns, next } = background();
+    const { data } = await spawn("Reconcile Oak", { ...oak, wait: false });
+    expect(next()).toBeUndefined();
+
+    await until(() => turns.length === 1);
+    await turns[0]!(answered);
+    const told = next()!;
+    expect(told.text).toContain("Answered: Pay €342.60");
+    // The turn that would have carried it was rejected, so it is offered again.
+    expect(next()!.text).toBe(told.text);
+    told.accepted();
+    expect(next()).toBeUndefined();
+
+    await call("send_input", { target: data.agentId, message: "Recheck", wait: false });
+    await until(() => turns.length === 2);
+    await turns[1]!({ ...answered, decision: "Pay €349.60 with the bank charge" });
+    const corrected = next()!;
+    expect(corrected.text).toContain("Pay €349.60 with the bank charge");
+    expect(corrected.text).toContain(`[${data.agentId}] Oak hire, result 1`);
+    expect(corrected.text).not.toContain("€342.60");
+  });
+
+  test("does not hear again what a tool call already returned, but does after compaction", async () => {
+    const { coordinator, spawn } = session(async (_id, _prompt, _turn, tools) => {
+      await report(tools, answered);
+      return "filed";
+    });
+    await spawn("Reconcile Oak", oak);
+    expect(coordinator.nextResults(SESSION, 1)).toBeUndefined();
+    coordinator.forgetTold(`${SESSION}/1`);
+    expect(coordinator.nextResults(SESSION, 1)!.text).toContain("Answered: Pay €342.60");
+    // A new thread generation starts clean.
+    expect(coordinator.nextResults(SESSION, 2)).toBeUndefined();
+  });
+});
+
+describe("access", () => {
+  test("disabling a plugin withdraws what its worker found, without saying it again", async () => {
+    const { ledger, coordinator, spawn, call, results } = session(
+      async (_id, _prompt, _turn, tools) => {
+        await report(tools, answered);
+        return "Private notes about Oak";
+      },
+    );
+    const { data } = await spawn("Reconcile Oak", { ...oak, plugins: ["notes"] });
+    await spawn("Another job");
+    expect(results()).toHaveLength(2);
+
+    ledger.plugins.upsertInstallation({ plugin: "notes", enabled: false });
+    await coordinator.closeForPlugin("notes");
+    expect(results()).toHaveLength(1);
+    const withdrawn = coordinator.nextResults(SESSION, 1)!.text;
+    expect(withdrawn).toContain(`[${data.agentId}] Oak hire, result 1`);
+    expect(withdrawn).not.toContain("€342.60");
+
+    const { data: listed } = await call("list_agents", { include_closed: true });
+    const entry = listed.agents.find(({ agentId }) => agentId === data.agentId)!;
+    expect(entry.error).toContain("withdrawn");
+    expect(JSON.stringify(entry)).not.toMatch(/342|Private notes/u);
+    for (const [tool, args] of [
+      ["read_agent", {}],
+      ["send_input", { message: "And the code?" }],
+    ] as const)
+      expect(await call(tool, { target: data.agentId, ...args })).toMatchObject({ kind: "denied" });
+  });
+
+  test("a session that may not hold results gets the plain answer and no reporting tool", async () => {
+    const names: string[][] = [];
+    const { coordinator, spawn, results } = session(
+      (_id, _prompt, _turn, tools) => {
+        names.push(tools?.tools.map(({ name }) => name) ?? []);
+        return "Plain answer";
+      },
+      { allow: () => false },
+    );
+    const { data } = await spawn("Reconcile Oak", oak);
+    expect(names).toEqual([[]]);
+    expect(data).toMatchObject({ status: "completed", summary: "Plain answer" });
+    expect(data.result).toBeUndefined();
+    expect(results()).toBeUndefined();
+    expect(coordinator.nextResults(SESSION, 1)).toBeUndefined();
+  });
+
+  test("a session that loses its access loses the results it was told", async () => {
+    let allowed = true;
+    const { coordinator, spawn } = session(
+      async (_id, _prompt, _turn, tools) => {
+        await report(tools, answered);
+        return "filed";
+      },
+      { allow: () => allowed },
+    );
+    await spawn("Reconcile Oak", oak);
+    allowed = false;
+    const { text } = coordinator.nextResults(SESSION, 1)!;
+    expect(text).not.toContain("€342.60");
+  });
+});
+
+describe("a live call's slot", () => {
+  const result: WorkerResult = {
+    handle: "agent-1",
+    taskName: "Oak hire",
+    plugins: [],
+    number: 1,
+    ...answered,
+  };
+  test("gets a result, its correction and its withdrawal, and holds it through compaction", () => {
+    const { sent, slots } = slot();
+    slots.update(workerResultState([]));
+    expect(sent).toEqual([]);
+    slots.update(workerResultState([result]));
+    slots.update(workerResultState([result]));
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.brief).toContain("[agent-1] Oak hire. Answered: Pay €342.60");
+    expect(sent[0]!.trust).toBe("untrusted");
+
+    slots.compacted();
+    expect(sent.at(-1)!.brief).toContain("Answered: Pay €342.60");
+
+    const other = { ...result, handle: "agent-2", taskName: "Oar route" };
+    slots.update(workerResultState([{ ...result, decision: "Pay €349.60", number: 2 }, other]));
+    expect(sent.at(-1)!.brief).toContain("Pay €349.60");
+    expect(sent.at(-1)!.brief).not.toContain("€342.60 ");
+
+    const before = sent.length;
+    slots.update(workerResultState([other]));
+    expect(sent).toHaveLength(before + 1);
+    expect(sent.at(-1)!.brief).toContain("[agent-1] Oak hire, result 2");
+    expect(sent.at(-1)!.brief).not.toContain("€349.60");
+  });
+
+  test("drops a held result when access ends before it is sent", () => {
+    const { sent, slots } = slot();
+    let current = true;
+    slots.update(workerResultState([result], { isCurrent: () => current }));
+    current = false;
+    sent.length = 0;
+    slots.compacted();
+    expect(JSON.stringify(sent)).not.toContain("€342.60");
+  });
+
+  test("speaks Spanish to Marta", () => {
+    const text = workerResultText({ ...result, supersededBy: "export-8" }, "es-ES");
+    expect(text).toContain("Desactualizado: el proyecto va por export-8.");
+    expect(text).toContain("Resuelto: Pay €342.60");
+  });
+});
+
+describe("through the runtime", () => {
+  test("the next Brain turn of an owner's call carries a finished background result once", async () => {
+    let voice: Awaited<ReturnType<typeof voiceTask>>["runtime"] | undefined;
+    const finish = Promise.withResolvers<void>();
+    const { ledger, coordinator, spawn } = workers(
+      async (_id, _prompt, _turn, tools) => {
+        await finish.promise;
+        await report(tools, answered);
+        return "filed";
+      },
+      {
+        allow: () => voice?.canHoldWorkerResults(SESSION) === true,
+        onChanged: () => voice?.workerResultsChanged(SESSION),
+      },
+    );
+    const operator = new FakeOperator();
+    operator.target.projectId = BRAIN_PROJECT_ID;
+    const heard: string[] = [];
+    const realtime = Object.assign(new FakeOpenAiRealtime(), {
+      addBackground(input: { brief: string; isCurrent?: () => boolean; onSent?: () => void }) {
+        if (input.isCurrent?.() === false) return;
+        heard.push(input.brief);
+        input.onSent?.();
+      },
+    });
+    let excluded = false;
+    let phone = false;
+    const call = await voiceTask(operator, {
+      ledger,
+      brainSubagents: coordinator,
+      openAiRealtime: realtime,
+      isSessionExcludedFromHindsight: () => excluded,
+      isPhoneCallSession: () => phone,
+    });
+    cleanups.push(call.close);
+    voice = call.runtime;
+    expect(voice.canHoldWorkerResults(SESSION)).toBe(true);
+    expect(JSON.stringify(operator.actions[0])).not.toContain("WORKER RESULTS");
+
+    await spawn("Reconcile Oak", { ...oak, wait: false });
+    finish.resolve();
+    await until(() => heard.some((brief) => brief.includes("Answered: Pay €342.60")));
+
+    let finished = 1;
+    const ask = async (providerCallId: string, instruction: string) => {
+      operatorReply(operator, `reply-${providerCallId}`, "Done.");
+      operatorFinish(operator, `done-${providerCallId}`);
+      await until(
+        () => call.types().filter((type) => type === "TaskCompleted").length === finished,
+      );
+      finished++;
+      const before = operator.actions.length;
+      await call.runtime.handleOpenAiFunctionCall({
+        ...call.voiceCall,
+        providerCallId,
+        name: "delegate_to_operator",
+        instruction,
+      });
+      await until(() => operator.actions.length > before);
+      return operator.actions.at(-1) as { text: string; background?: string };
+    };
+    const carried = await ask("next-1", "Can I pay it?");
+    expect(carried.background).toContain("Answered: Pay €342.60");
+    expect(carried.text).not.toContain("€342.60");
+    expect((await ask("next-2", "And the code?")).background ?? "").not.toContain("€342.60");
+
+    // A phone line, an excluded session and a public persona may hold none of it.
+    phone = true;
+    expect(voice.canHoldWorkerResults(SESSION)).toBe(false);
+    expect(coordinator.workerResults(SESSION, 1)).toBeUndefined();
+    phone = false;
+    excluded = true;
+    expect(voice.canHoldWorkerResults(SESSION)).toBe(false);
+    excluded = false;
+    const snapshot = ledger.personaSnapshot(SESSION);
+    ledger.personaSnapshot = () => ({ ...snapshot, audience: "public" });
+    expect(voice.canHoldWorkerResults(SESSION)).toBe(false);
+    voice.workerResultsChanged(SESSION);
+    expect(heard.at(-1)).not.toContain("€342.60");
+  });
+});

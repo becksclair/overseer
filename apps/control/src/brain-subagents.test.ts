@@ -1,18 +1,12 @@
 import { expect, test } from "bun:test";
 import { BRAIN_PROVIDER, BrainOperatorManager } from "@overseer/brain-operator";
 import { fixtureCredentials } from "@overseer/brain-operator/testing";
-import type {
-  OperatorAction,
-  OperatorContract,
-  OperatorDispatchContext,
-  OperatorEvent,
-  OperatorModelSelection,
-  OperatorResult,
-} from "@overseer/operator-contract";
+import type { OperatorDispatchContext, OperatorModelSelection } from "@overseer/operator-contract";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAnalysisToolBinding } from "./analysis-tools.ts";
+import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
 import { BrainSubagentCoordinator, type SubagentBrainFactory } from "./brain-subagents.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import { Ledger } from "./ledger.ts";
@@ -24,149 +18,6 @@ import { resolvePortableMcpTarget } from "./portable-mcp-target.ts";
 import { reviewProvider } from "./learning-executor-fixture.ts";
 import { createControlService } from "./service.ts";
 import { effectiveRequestEffort } from "./brain-driver-fixture.ts";
-
-/** Lightweight deterministic fake Brain operator for subagent coordinator tests. */
-function makeFakeBrainFactory(
-  handler: (
-    agentId: string,
-    prompt: string,
-    turn: number,
-    tools?: OperatorDispatchContext["tools"],
-  ) => Promise<string> | string,
-): SubagentBrainFactory & {
-  discarded: string[];
-  created: string[];
-  commandIds: string[];
-  replayed: string[];
-  restored: Map<string, number>;
-} {
-  const discarded: string[] = [];
-  const created: string[] = [];
-  const commandIds: string[] = [];
-  const replayed: string[] = [];
-  const restored = new Map<string, number>();
-  return {
-    discarded,
-    created,
-    commandIds,
-    replayed,
-    restored,
-    async createSubagent(agentId, model, _systemPrompt, options) {
-      let turn = 0;
-      let listeners: ((event: OperatorEvent) => void)[] = [];
-      let closed = false;
-
-      const emit = (event: OperatorEvent) => {
-        for (const fn of listeners) fn(event);
-      };
-
-      const threadId = `subagent:${agentId}`;
-      created.push(agentId);
-      // Like Pi: a reopened thread restores its transcript and the command IDs it admitted, and
-      // answers a repeated command ID as accepted without running it.
-      const history = options?.transcripts?.load(threadId) ?? [];
-      restored.set(agentId, history.length);
-      const admitted = new Set(
-        history.flatMap((record) => {
-          const commandId = (JSON.parse(record.payload) as { commandId?: string }).commandId;
-          return commandId ? [commandId] : [];
-        }),
-      );
-      let eventSeq = 0;
-      const operator: OperatorContract = {
-        target: { projectId: "overseer:brain", threadId, model },
-        async reconcile() {
-          return undefined;
-        },
-        async dispatch(
-          action: OperatorAction,
-          context?: OperatorDispatchContext,
-        ): Promise<OperatorResult> {
-          if (closed) return { kind: "rejected", commandId: action.commandId, reason: "closed" };
-          if (action.kind === "abort") {
-            queueMicrotask(() =>
-              emit({ kind: "cancelled", eventId: `ev-${++eventSeq}`, threadId }),
-            );
-            return { kind: "accepted", commandId: action.commandId };
-          }
-          if (action.kind !== "prompt") {
-            return { kind: "rejected", commandId: action.commandId, reason: "unsupported" };
-          }
-          if (admitted.has(action.commandId)) {
-            replayed.push(action.commandId);
-            return { kind: "accepted", commandId: action.commandId };
-          }
-          admitted.add(action.commandId);
-          commandIds.push(action.commandId);
-          turn += 1;
-          const currentTurn = turn;
-          options?.transcripts?.commit(threadId, {
-            kind: "message",
-            payload: JSON.stringify({
-              commandId: action.commandId,
-              message: { role: "user", content: action.text },
-            }),
-          });
-          queueMicrotask(async () => {
-            try {
-              const reply = await handler(agentId, action.text, currentTurn, context?.tools);
-              options?.transcripts?.commit(threadId, {
-                kind: "message",
-                payload: JSON.stringify({ message: { role: "assistant", content: reply } }),
-                capture: { role: "assistant", text: reply },
-              });
-              emit({
-                kind: "assistant-text",
-                eventId: `ev-${++eventSeq}`,
-                threadId,
-                messageID: `msg-${currentTurn}`,
-                text: reply,
-                finalized: true,
-              });
-              emit({ kind: "completed", eventId: `ev-${++eventSeq}`, threadId });
-            } catch (error) {
-              emit({
-                kind: "failed",
-                eventId: `ev-${++eventSeq}`,
-                threadId,
-                message: error instanceof Error ? error.message : String(error),
-              });
-            }
-          });
-          return { kind: "accepted", commandId: action.commandId };
-        },
-        async events(signal) {
-          const queue: OperatorEvent[] = [];
-          let wake: (() => void) | undefined;
-          const push = (event: OperatorEvent) => {
-            queue.push(event);
-            wake?.();
-          };
-          listeners.push(push);
-          signal?.addEventListener("abort", () => wake?.(), { once: true });
-          return (async function* () {
-            try {
-              for (;;) {
-                while (queue.length > 0) yield queue.shift()!;
-                if (signal?.aborted) break;
-                await new Promise<void>((resolve) => {
-                  wake = resolve;
-                });
-                wake = undefined;
-              }
-            } finally {
-              listeners = listeners.filter((l) => l !== push);
-            }
-          })();
-        },
-      };
-      return operator;
-    },
-    async discard(operator) {
-      discarded.push(operator.target.threadId);
-    },
-  };
-}
 
 test("BrainSubagentCoordinator handles list_plugins, delta cues, warm follow-up send_input, session isolation, and Analysis Mode inspect_subagents", async () => {
   const dir = mkdtempSync(join(tmpdir(), "overseer-subagents-"));

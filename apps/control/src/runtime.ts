@@ -230,6 +230,7 @@ import { SnapshotStore } from "./snapshot-store.ts";
 import { T3ThreadWatcher, type T3ThreadWatcherOptions } from "./t3-thread-watcher.ts";
 import { WatchRulesBroker, type AmbiguousEventTriager } from "./watch-rules.ts";
 import { WatchRuleStore } from "./watch-rule-store.ts";
+import { workerResultState } from "./worker-results.ts";
 import { PlaceBookmarkStore } from "./place-bookmarks.ts";
 import type { createVisionLane } from "./vision-lane.ts";
 import { OperatorSlot } from "./operator-slot.ts";
@@ -4211,10 +4212,23 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   `${claimed.sessionId}/${foregroundTools.scope.threadGeneration}`,
                 )
               : undefined;
-          const action =
+          const cued =
             pluginDeltaCue && baseAction.kind === "prompt"
               ? { ...baseAction, text: `${baseAction.text}\n\n${pluginDeltaCue}` }
               : baseAction;
+          // Outside `background`, whose presence also decides how the task is prepared above.
+          const generation = ledger.operatorGeneration(claimed.sessionId)?.threadGeneration;
+          const workerResults =
+            driverOf(operator.target) === "brain" && foregroundTools && !lookup && generation
+              ? options.brainSubagents?.nextResults(claimed.sessionId, generation)
+              : undefined;
+          const action =
+            workerResults && cued.kind === "prompt"
+              ? {
+                  ...cued,
+                  background: [cued.background, workerResults.text].filter(Boolean).join("\n\n"),
+                }
+              : cued;
           try {
             const effectiveTrigger: DaemonToolTrigger | undefined = foregroundTools
               ? attachments!.length
@@ -4301,6 +4315,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                         : {}),
                     })
                   : await operator.dispatch(action);
+              if (result.kind === "accepted") workerResults?.accepted();
             }
           } catch (error) {
             note("dispatch.failed", { task: claimed.commandId, error });
@@ -9941,7 +9956,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       },
     });
     slots.hold();
-    return {
+    const ambient = {
       sessionId,
       personaId: persona.id,
       timeZone: device?.timeZone,
@@ -9950,6 +9965,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       clockAtMs: Date.now(),
       askedAtMs: Date.now(),
     };
+    noteWorkerResults(ambient);
+    return ambient;
   }
 
   /** What she knew about Bex's day when they hung up, so the next call can tell what changed. */
@@ -10067,6 +10084,25 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       ambient.slots.recheck(briefingSources);
       readAmbient(ambient);
     }
+  }
+
+  /** Whether this session may hold what its background workers found. */
+  function canHoldWorkerResults(sessionId: string) {
+    return canPeekContext(sessionId) && !isPublicPersona(ledger.personaSnapshot(sessionId));
+  }
+
+  /** Results of background workers. Only what changed since the last look reaches her. */
+  function noteWorkerResults({ sessionId, locale, slots }: CallAmbient) {
+    const workers = options.brainSubagents;
+    const generation = ledger.operatorGeneration(sessionId)?.threadGeneration;
+    if (!workers || !generation) return;
+    const results = workers.workerResults(sessionId, generation);
+    slots.update(
+      workerResultState(results, {
+        locale,
+        ...(results && { isCurrent: () => canHoldWorkerResults(sessionId) }),
+      }),
+    );
   }
 
   /** A phone or iPad shares its calendar for the call it is on. */
@@ -12243,6 +12279,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         creatingOpenAiCalls.size > 0 ||
         [...openAiConnections.values()].some((connection) => connection.state === "ready")
       );
+    },
+    canHoldWorkerResults,
+    /** A worker finished, was corrected or lost access to what it read. */
+    workerResultsChanged(sessionId: string) {
+      const ambient = openAiConnections.get(sessionId)?.ambient;
+      if (ambient) noteWorkerResults(ambient);
     },
     activeOpenAiProviderSessionId(sessionId: string): string | undefined {
       const voice = openAiConnections.get(sessionId);
