@@ -299,6 +299,8 @@ export type OutboundCallOutcome = Readonly<{
   venueName: string;
   phoneNumber: string;
   goal: string;
+  /** What the owner agreed to since, which the goal does not show. */
+  acceptedOffer?: string;
   confirmationReference?: string;
   etaOrTime?: string;
   date?: string;
@@ -1455,9 +1457,14 @@ const inboxEntries = (texts: string[]) =>
 
 /** The inbox shows one text, so what is still open and what was saved belong in it. */
 function inboxDetail(outcome: OutboundCallOutcome): string {
-  const { classification, openQuestion, notes } = outcome;
+  const { acceptedOffer, classification, openQuestion, notes } = outcome;
   const open = classification === "uncertain" || classification === "escalated";
-  return [open ? openQuestion : undefined, formatCalendarLine(outcome)?.slice(2), notes]
+  return [
+    acceptedOffer && `You said yes to: ${acceptedOffer}`,
+    open ? openQuestion : undefined,
+    formatCalendarLine(outcome)?.slice(2),
+    notes,
+  ]
     .filter(Boolean)
     .join(" ");
 }
@@ -1492,6 +1499,7 @@ function formatOwnerSummaryMessage(
   const lines = [
     `${prefix} — ${outcome.venueName} (${label})`,
     `- Goal: ${outcome.goal}`,
+    ...(outcome.acceptedOffer ? [`- You said yes to: ${outcome.acceptedOffer}`] : []),
     `- Number: ${outcome.phoneNumber}`,
   ];
   const summary = agreedTerms(outcome);
@@ -3091,13 +3099,12 @@ export class OutboundErrandOrchestrator {
       updatedErrand.policy?.businessHoursWindow &&
       !isWithinBusinessHours(nowDate, updatedErrand.policy.businessHoursWindow)
     ) {
-      const withheld = await this.#withholdFollowup(updatedErrand);
-      if (withheld) return withheld;
       const nextRetryAt = nextBusinessHoursOpenIso(
         nowDate,
         updatedErrand.policy.businessHoursWindow,
       );
-      this.#store.updateErrand(errandId, {
+      // Saved before asking the provider, so a restart meanwhile cannot lose the owner's answer.
+      const scheduled = this.#store.updateErrand(errandId, {
         state: "scheduled_retry",
         nextRetryAt,
         pendingQuestion: null,
@@ -3108,6 +3115,8 @@ export class OutboundErrandOrchestrator {
           : null,
         updatedAt: nowIso,
       });
+      const withheld = scheduled && (await this.#withholdFollowup(scheduled));
+      if (withheld) return withheld;
       return {
         resumed: true,
         action: "scheduled_retry",
@@ -3150,11 +3159,9 @@ export class OutboundErrandOrchestrator {
         note: waiting ?? "Check call status before retrying.",
       };
     }
-    const withheld = await this.#withholdFollowup(updatedErrand);
-    if (withheld) return withheld;
     // Phone line currently busy or disconnected -> schedule retry so next idle/scheduler tick picks it up cleanly.
     const nextRetryAt = new Date(nowDate.getTime() + 15_000).toISOString();
-    this.#store.updateErrand(errandId, {
+    const queued = this.#store.updateErrand(errandId, {
       state: "scheduled_retry",
       nextRetryAt,
       pendingQuestion: null,
@@ -3165,12 +3172,38 @@ export class OutboundErrandOrchestrator {
         : null,
       updatedAt: nowIso,
     });
+    const withheld = queued && (await this.#withholdFollowup(queued));
+    if (withheld) return withheld;
     return {
       resumed: true,
       action: "scheduled_retry",
       nextRetryAt,
       note: "Owner decision saved; queued follow-up call once phone line is available.",
     };
+  }
+
+  /** A call on a later day needs the day "tomorrow" was said to place it. */
+  #earlierDates({ errandId, createdAt }: PhoneErrandRecord, language: OutboundTargetLanguage) {
+    const spanish = language === "es-ES";
+    const day = (iso: string) =>
+      new Intl.DateTimeFormat(spanish ? "es-ES" : "en-GB", { dateStyle: "full" }).format(
+        new Date(iso),
+      );
+    const today = day(this.#now().toISOString());
+    const asked = day(createdAt);
+    const offered = this.#store.acceptedOffer(errandId);
+    const offeredDay = offered && day(offered.askedAt);
+    return [
+      asked !== today &&
+        (spanish
+          ? `La clienta pidió este recado el ${asked}. Las fechas relativas de su petición, como «mañana», cuentan desde ese día.`
+          : `The client asked for this errand on ${asked}. Relative dates in the request, such as "tomorrow", count from that day.`),
+      offeredDay &&
+        offeredDay !== today &&
+        (spanish
+          ? `La propuesta que ella aceptó es del ${offeredDay}, y sus fechas relativas cuentan desde entonces.`
+          : `The proposal the client accepted dates from ${offeredDay}, and its relative dates count from then.`),
+    ].filter((line) => typeof line === "string");
   }
 
   /** Before a later call is promised to the owner: says why not when its model cannot run. */
@@ -4771,9 +4804,11 @@ export class OutboundErrandOrchestrator {
           ? await sanitizeMemoryForHindsightRetention(rawOutcome.learnedMemory, scrubOpts)
           : undefined;
 
+      const acceptedOffer = this.#store.acceptedOffer(active.errandId)?.question;
       const calendar = this.#calendarResult(active.errandId, active.savedEvent);
       const outcome: OutboundCallOutcome = pendingOutcome ?? {
         ...rawOutcome,
+        ...(acceptedOffer ? { acceptedOffer } : {}),
         ...(calendar ? { calendar } : {}),
         ...(scrubbedConfirmationRef ? { confirmationReference: scrubbedConfirmationRef } : {}),
         ...(scrubbedEta ? { etaOrTime: scrubbedEta } : {}),
@@ -5283,9 +5318,11 @@ export class OutboundErrandOrchestrator {
           : undefined;
 
       const savedOutcome = this.#store.pendingOutcome(input.phoneSessionId);
+      const acceptedOffer = this.#store.acceptedOffer(matchedErrand.errandId)?.question;
       const calendar = this.#calendarResult(matchedErrand.errandId, inboundState?.savedEvent);
       const outcome: OutboundCallOutcome = savedOutcome ?? {
         ...rawOutcome,
+        ...(acceptedOffer ? { acceptedOffer } : {}),
         ...(calendar ? { calendar } : {}),
         informationOnly:
           matchedErrand.brief?.mandate?.action === "information" || review?.verdict === "answered",
@@ -5335,7 +5372,8 @@ export class OutboundErrandOrchestrator {
               earlierCommitment: standingAfterCall(
                 matchedErrand,
                 extraction,
-                review,
+                // Reviewed on its own, so finding nothing new does not settle the earlier call.
+                undefined,
                 inboundState?.calendarAttempted,
               ),
             },
@@ -6368,7 +6406,7 @@ export class OutboundErrandOrchestrator {
           policy: errand.policy,
           checkStatusFirst: options.checkStatusFirst,
           mayAlreadyStand: earlierCommitment === "possible",
-        }),
+        }).concat(this.#earlierDates(errand, target.targetLanguage)),
         sourcesConsulted: [],
         evidenceSummary: [],
       };
@@ -6462,15 +6500,19 @@ export class OutboundErrandOrchestrator {
         nextRetryAt: null,
         retryCount: options.incrementRetryCount ? errand.retryCount + 1 : errand.retryCount,
         // Keep base `orderOrDetails` separate from `ownerInstructions` so retries do not duplicate text!
-        brief: briefToSnapshot(brief, {
-          orderOrDetailsOverride: sanitizeClientNameForExternalParty(
-            baseOrderOrDetails,
-            officialBusiness,
-          ),
-          ownerInstructions: errand.brief?.ownerInstructions,
-          checkStatusFirst: options.checkStatusFirst,
-          earlierCommitment,
-        }),
+        // This call may only be a status check. The errand keeps what the owner asked for.
+        brief: briefToSnapshot(
+          { ...brief, mandate: errand.brief?.mandate },
+          {
+            orderOrDetailsOverride: sanitizeClientNameForExternalParty(
+              baseOrderOrDetails,
+              officialBusiness,
+            ),
+            ownerInstructions: errand.brief?.ownerInstructions,
+            checkStatusFirst: options.checkStatusFirst,
+            earlierCommitment,
+          },
+        ),
         updatedAt: nowIso,
       });
       this.registerPendingOutboundCall({

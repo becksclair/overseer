@@ -47,6 +47,7 @@ function start(
       reviewed.push(input);
       return options.review?.();
     },
+    judgeCallback: async () => options.review?.(),
     ...(options.prepare && { businessCallModel: options.prepare }),
     deliverOwnerChat: async ({ text, turnId }) => {
       if (!turnId?.startsWith("escalation:")) chats.push(text);
@@ -98,20 +99,27 @@ function start(
       urgency: "normal",
       createdAt: clock.now,
     });
+  const turns = (phoneSessionId: string, lines: string[]) =>
+    lines.map(
+      (line, sequence) =>
+        ({
+          eventId: `${phoneSessionId}-${sequence}`,
+          type: line.startsWith("V") ? "UserTurnFinal" : "AssistantTurnFinal",
+          payload: { text: line.slice(2), turnId: `voice:${sequence}` },
+          createdAt: clock.now,
+        }) as unknown as EventEnvelope,
+    );
   const hangUp = (phoneSessionId: string, ...lines: string[]) =>
     errands.handlePhoneCallEnded({
       phoneSessionId,
       connected: true,
-      events: lines.map(
-        (line, sequence) =>
-          ({
-            eventId: `${phoneSessionId}-${sequence}`,
-            type: line.startsWith("V") ? "UserTurnFinal" : "AssistantTurnFinal",
-            payload: { text: line.slice(2), turnId: `voice:${sequence}` },
-            createdAt: clock.now,
-          }) as unknown as EventEnvelope,
-      ),
+      events: turns(phoneSessionId, lines),
     });
+  const ringBack = (phoneSessionId: string, ...lines: string[]) => {
+    const call = { phoneSessionId, callerNumber: phoneNumber };
+    errands.matchInboundCallbackContext({ ...call, locale: "es-ES" });
+    return errands.handleInboundCallEnded({ ...call, events: turns(phoneSessionId, lines) });
+  };
   const sayYes = async (errandId: string) => {
     const card = ledger.phoneErrands.getPendingDecisionCardForErrand(errandId)!;
     return errands.answerDecisionCard({
@@ -146,6 +154,7 @@ function start(
     answerCall,
     askOwner,
     hangUp,
+    ringBack,
     sayYes,
     followUp,
     saveEvent,
@@ -159,6 +168,9 @@ const noCommitment = (): ErrandReview => ({
   evidence: 0,
   commitment: "none",
 });
+const untilMorning = {
+  businessHoursWindow: { openMinuteOfDay: 540, closeMinuteOfDay: 1200, timezone: "Europe/Madrid" },
+};
 const offer = ["V Solo me queda a las 21:15.", "A Lo consulto y os digo."];
 
 describe("a Yes to the question a call left behind", () => {
@@ -216,6 +228,22 @@ describe("a Yes to the question a call left behind", () => {
     expect(brief.renderedPrompt).toContain("¿Aceptas la mesa de las 21:15?");
   });
 
+  test("reports the next call with the offer that was accepted, not only the first request", async () => {
+    const line = start({ review: noCommitment });
+    const errandId = await line.place();
+    line.answerCall("first");
+    await line.askOwner("first");
+    await line.hangUp("first", ...offer);
+    expect(line.chats.at(-1)).not.toContain("You said yes to");
+    await line.sayYes(errandId);
+    line.answerCall("second");
+    await line.hangUp("second", "V Hecho, apuntada.", "A Gracias.");
+    expect(line.chats.at(-1)).toContain("- You said yes to: ¿Aceptas la mesa de las 21:15?");
+    expect(line.inbox().some(({ summary }) => summary.includes("You said yes to: ¿Aceptas"))).toBe(
+      true,
+    );
+  });
+
   test("tells the review of the next call whether something may already stand", async () => {
     for (const [review, mayAlreadyStand] of [
       [doubtful, true],
@@ -239,13 +267,7 @@ describe("a Yes to the question a call left behind", () => {
 
   test("keeps both the authority and the doubt when the venue is closed until morning", async () => {
     const line = start({ review: () => ({ verdict: "unverified", commitment: "possible" }) });
-    const errandId = await line.place({
-      businessHoursWindow: {
-        openMinuteOfDay: 540,
-        closeMinuteOfDay: 1200,
-        timezone: "Europe/Madrid",
-      },
-    });
+    const errandId = await line.place(untilMorning);
     line.answerCall("first");
     await line.askOwner("first");
     await line.hangUp("first", ...offer);
@@ -258,7 +280,79 @@ describe("a Yes to the question a call left behind", () => {
     await line.errands.processScheduledWork();
     expect(line.dialed).toHaveLength(2);
     expect(line.followUp()).toMatchObject({ checkStatusFirst: false });
+    const { renderedPrompt } = line.followUp().brief;
+    expect(renderedPrompt).toContain(askEarlierFirst);
+    // "Mañana" was said the day before, both in the request and in the accepted proposal.
+    expect(renderedPrompt).toContain("pidió este recado el miércoles, 23 de diciembre de 2026");
+    expect(renderedPrompt).toContain("que ella aceptó es del miércoles, 23 de diciembre de 2026");
+  });
+
+  test("survives a restart while the follow-up is being scheduled for the morning", async () => {
+    const file = savedLedger();
+    const first = start({ file, review: doubtful });
+    const errandId = await first.place(untilMorning);
+    first.answerCall("first");
+    await first.askOwner("first");
+    await first.hangUp("first", ...offer);
+    first.stop();
+
+    const stuck = Promise.withResolvers<never>();
+    const second = start({ file, prepare: () => stuck.promise });
+    second.clock.now = "2026-12-23T22:00:00.000Z";
+    void second.sayYes(errandId);
+    await Bun.sleep(20);
+    second.stop();
+
+    const third = start({ file });
+    expect(third.errands.getErrand(errandId)?.state).toBe("scheduled_retry");
+    third.clock.now = "2026-12-24T09:00:00.000Z";
+    await third.errands.processScheduledWork();
+    expect(third.dialed).toHaveLength(1);
+    expect(third.followUp().brief.renderedPrompt).toContain(askEarlierFirst);
+  });
+
+  test("keeps the doubt when the venue rings back without mentioning the earlier call", async () => {
+    let review: ErrandReview = { verdict: "callback", evidence: 0, commitment: "possible" };
+    const line = start({ review: () => review });
+    const errandId = await line.place();
+    line.answerCall("first");
+    await line.askOwner("first");
+    await line.hangUp("first", "V Creo que os la he apuntado, ahora os llamo.", "A Vale.");
+    expect(line.errands.getErrand(errandId)?.state).toBe("awaiting_venue_callback");
+
+    review = { verdict: "changed", evidence: 0, commitment: "none" };
+    expect(
+      await line.ringBack(
+        "back",
+        "V Llamo de Taberna del Mar por la reserva de mesa para dos de mañana.",
+        "A Dígame.",
+        "V Me queda a las 21:15.",
+      ),
+    ).toMatchObject({ errandId });
+    await line.sayYes(errandId);
+    expect(line.followUp().checkStatusFirst).toBe(false);
     expect(line.followUp().brief.renderedPrompt).toContain(askEarlierFirst);
+  });
+
+  test("can still book after a status check for a callback that never came", async () => {
+    let review: ErrandReview = { verdict: "callback", evidence: 0, commitment: "none" };
+    const line = start({ review: () => review });
+    const errandId = await line.place();
+    line.answerCall("first");
+    await line.askOwner("first");
+    await line.hangUp("first", "V Lo miro y ahora os llamo.", "A Vale.");
+    line.clock.now = line.errands.getErrand(errandId)!.callbackExpectedUntil!;
+    await line.errands.processScheduledWork();
+    expect(line.followUp()).toMatchObject({ checkStatusFirst: true });
+
+    review = { verdict: "changed", evidence: 0, commitment: "none" };
+    line.answerCall("second");
+    await line.hangUp("second", ...offer);
+    await line.sayYes(errandId);
+    expect(line.followUp()).toMatchObject({
+      checkStatusFirst: false,
+      brief: { mandate: { action: "transaction", partySize: 2 } },
+    });
   });
 
   test("stops asking about the earlier call once the venue has cleared it up", async () => {
