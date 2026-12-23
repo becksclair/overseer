@@ -67,6 +67,7 @@ uniform highp vec4 u_coronaParams;  // x = energy, y = driftT (unbounded), z = s
 uniform vec3 u_coronaDeep;
 uniform vec3 u_coronaMid;
 uniform vec4 u_stellarMix;
+uniform float u_subdued; // 0 = the stock orb, 1 = the soft glow behind a Halo portrait
 
 const highp float INV_NOISE_SIZE = 1.0 / 128.0;
 const highp float INV_FBM_PERIOD = 1.0 / 16.0;
@@ -152,14 +153,18 @@ void main() {
   float veilPatch = smoothstep(0.28, 0.80, outerVeilNoise);
 
   // 1) Dense, continuous inner solar corona totally surrounding and softening the orb's edge.
-  float innerReach = 0.038 + 0.032 * lobeShape + breath * 0.011 + energy * 0.024;
+  float innerReach =
+    mix(0.038 + 0.032 * lobeShape, 0.039 + 0.020 * lobeShape, u_subdued) + breath * 0.011 + energy * 0.024;
   float innerEnvelope = exp(-safePow(radialDist / innerReach, 1.32) * 1.52);
   float innerCorona =
     innerEnvelope * (0.76 + 0.24 * poolMask) * (0.84 + breath * 0.08 + energy * 0.14);
 
   // 2) Progressive transition outward into irregular, patchy outer light veils.
-  float outerReach =
-    0.082 + 0.185 * lobeShape + 0.068 * veilPatch + breath * 0.018 + energy * 0.068;
+  float outerReach = mix(
+    0.082 + 0.185 * lobeShape + 0.068 * veilPatch + breath * 0.018 + energy * 0.068,
+    0.076 + 0.082 * lobeShape + 0.034 * veilPatch + breath * 0.014 + energy * 0.035,
+    u_subdued
+  );
   float outerRadialFade = exp(-safePow(radialDist / outerReach, 1.24) * 1.58);
   float nearLimbUnity = exp(-radialDist * 16.0);
   float irregularMod = mix(0.08 + 0.92 * poolMask, 0.82 + 0.18 * poolMask, nearLimbUnity);
@@ -198,9 +203,14 @@ void main() {
   float altitude = radialDist / max(radius, 0.0001);
   float wind = texNoise3D(vec3(dir * 9.0, driftT * 0.7));
   float strand = texNoise3D(vec3(dir * 24.0 + lightWarp * 0.6, driftT));
-  float ray = clamp(0.52 + 0.42 * wind + 0.28 * strand, 0.0, 1.0);
+  float ray = clamp(
+    mix(0.52 + 0.42 * wind + 0.28 * strand, 0.51 + 0.15 * wind + 0.085 * strand, u_subdued),
+    0.0,
+    1.0
+  );
   float reach = altitude / (1.0 + 0.52 * energy * lobeShape);
-  float halo = (0.42 + ray * ray) * exp(-reach * (3.7 - ray * 1.8));
+  float halo = (mix(0.42, 0.47, u_subdued) + ray * ray) *
+    exp(-reach * mix(3.7 - ray * 1.8, 4.4 - ray * 1.1, u_subdued));
   float flare = (0.72 + 0.32 * strand + 0.23 * wind) * exp(-reach * 4.2);
   if (altitude < 0.9 && radialLength > 0.0001) {
     float longitude = atan(dir.y, dir.x) * (12.0 / 6.2831853) + lobeB * 0.13;
@@ -211,9 +221,14 @@ void main() {
     float arc = 1.0 - smoothstep(0.0, 0.22, abs(length(loop) - 1.0));
     flare += arc * prominence * smoothstep(0.40, 0.94, lobeShape + 0.28 * lobeC) * (0.32 + energy * 0.52);
   }
-  float glow = clamp((u_stellarMix.y * flare + u_stellarMix.z * halo) * 1.65, 0.0, 1.0)
+  float glow = clamp((u_stellarMix.y * flare * mix(1.0, 0.24, u_subdued) +
+                      u_stellarMix.z * halo * mix(1.0, 0.82, u_subdued)) * 1.65, 0.0, 1.0)
                * rimOverlap * edgeGuard;
-  float smoke = coronaAlpha * mix(u_stellarMix.x, u_stellarMix.w, smoothstep(0.0, 0.55, altitude));
+  float smoke = coronaAlpha * mix(
+    mix(u_stellarMix.x, u_stellarMix.w, smoothstep(0.0, 0.55, altitude)),
+    mix(0.60, 0.31, smoothstep(0.0, 0.74, altitude)),
+    u_subdued
+  );
   float limb = exp(-altitude * 5.0);
   vec3 emission = mix(vec3(1.0, 0.055, 0.42), CORONA_HOT, limb * lightBias * 0.84);
   vec3 cloud = mix(coronaColor, emission, 0.45 * limb) * smoke;
@@ -235,6 +250,7 @@ uniform highp vec4 u_cumulativeAudio;
 uniform vec4 u_orbGeom;   // x = radius, y = softRimWidth, z = coreOpacity, w = audioEnergy
 uniform vec4 u_orbAnim;
 uniform vec4 u_stellarMix;
+uniform float u_subdued; // 0 = the stock orb, 1 = the soft glow behind a Halo portrait
 uniform vec3 u_mainColor;
 uniform vec3 u_lowColor;
 uniform vec3 u_midColor;
@@ -427,7 +443,8 @@ void main() {
     vec3 flare = mix(vec3(0.70, 0.06, 0.38), vec3(1.0, 0.32, 0.57), smoothstep(0.29, 0.61, heat));
     flare = mix(flare, vec3(1.0, 0.98, 0.98), smoothstep(0.56, 1.04, heat));
     vec3 halo = mix(vec3(0.87, 0.12, 0.49), vec3(1.0, 0.98, 0.99), smoothstep(0.41, 0.98, light));
-    vec3 stellar = color * u_stellarMix.x + flare * u_stellarMix.y + halo * u_stellarMix.z;
+    vec3 stellar = color * u_stellarMix.x + flare * u_stellarMix.y * (1.0 - 0.40 * u_subdued) +
+      halo * (u_stellarMix.z + u_stellarMix.y * 0.40 * u_subdued);
     color = mix(color, stellar, u_orbAnim.z);
     rim = (0.65 * cell + 0.56 * granule + 0.37 * fleck) * u_orbAnim.z;
   }

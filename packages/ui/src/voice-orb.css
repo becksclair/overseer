@@ -92,8 +92,12 @@
   justify-content: center;
   width: 100%;
 }
+/* Room for the wave and two lines, so words never move the portrait or the controls. */
 .voice-caption[data-live] {
-  min-height: 2.9rem;
+  min-height: calc(
+    var(--halo-wave-height) + 2 * var(--halo-wave-space) + var(--halo-wave-gap) + 2.52 *
+      var(--halo-caption-size)
+  );
 }
 .voice-stage:has(#phone-call-panel-root:not(:empty)) .voice-caption[data-live] {
   min-height: 1.5rem;
@@ -165,4 +169,185 @@
   75% {
     transform: scaleY(0.82);
   }
+}
+
+/* Halo work label: a dotted wave over the live caption, or beside it in a text-only timeline. */
+.voice-caption {
+  --halo-wave-width: 75px;
+  --halo-wave-height: 33px;
+  --halo-wave-space: 8.5px;
+  --halo-wave-gap: 4px;
+  --halo-caption-size: 1.0625rem;
+}
+@media (min-width: 700px) and (min-height: 600px) {
+  .voice-caption {
+    --halo-wave-width: 81px;
+    --halo-wave-height: 36px;
+    --halo-wave-space: 8px;
+    --halo-caption-size: 1.1875rem;
+  }
+}
+.voice-stage[data-halo-layout="compact"] .voice-caption,
+.voice-stage:has(#phone-call-panel-root:not(:empty)) .voice-caption {
+  --halo-wave-width: 57px;
+  --halo-wave-height: 26px;
+  --halo-wave-space: 4px;
+  --halo-wave-gap: 1px;
+  --halo-caption-size: 0.8125rem;
+}
+
+.halo-work {
+  --halo-work-color: var(--halo-accent, var(--t3-foreground-secondary));
+}
+.halo-work[data-kind="waiting_for_question"] {
+  --halo-work-color: var(--halo-amber, var(--t3-foreground-secondary));
+}
+.halo-work[data-kind="failed"] {
+  --halo-work-color: var(--halo-red, var(--t3-live));
+}
+.voice-caption .work-status.halo-work {
+  color: var(--halo-work-color);
+  font-size: var(--halo-caption-size);
+  letter-spacing: -0.018em;
+  line-height: 1.26;
+}
+.voice-caption .work-status.halo-work:has(.work-caption) {
+  display: flex !important;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--halo-wave-gap);
+}
+/* The wave holds its place while a longer caption grows downward. */
+.voice-caption:has(.halo-wave:not([hidden])) {
+  justify-content: flex-start;
+}
+.chat-thinking.halo-work {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--halo-work-color);
+  font-weight: 600;
+}
+
+.halo-wave {
+  --halo-wave-core: #fff3f7;
+  display: block;
+  flex: none;
+  width: 50px;
+  height: 22px;
+  color: var(--halo-accent, var(--t3-audio-accent));
+  pointer-events: none;
+}
+.halo-wave[hidden] {
+  display: none;
+}
+.halo-wave canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.voice-caption .halo-wave {
+  width: var(--halo-wave-width);
+  height: var(--halo-wave-height);
+  margin-block: var(--halo-wave-space);
+}
+
+.halo-work .work-caption {
+  display: block;
+  min-width: 0;
+  padding-inline: 0;
+  transition: none;
+}
+.halo-work .work-label {
+  display: block;
+}
+.voice-caption .halo-work .work-caption {
+  width: 100%;
+}
+.halo-work .work-caption[aria-hidden] {
+  inset: auto;
+  translate: none;
+  opacity: 1;
+  pointer-events: none;
+}
+
+/* Only running work breathes. Questions, failures and completions stay still. */
+@media (prefers-reduced-motion: no-preference) {
+  .work-wave .halo-wave:not([hidden]) ~ .work-caption:not([aria-hidden]) .work-label {
+    animation: halo-breath 4.2s ease-in-out infinite;
+  }
+}
+@media (prefers-color-scheme: light) {
+  .chat-thinking .halo-wave {
+    --halo-wave-core: #591537;
+  }
+  /* A lighter lift keeps the text readable on ivory. */
+  .chat-thinking.halo-work {
+    --halo-breath-mix: 91%;
+  }
+}
+@keyframes halo-breath {
+  50% {
+    color: color-mix(in srgb, var(--halo-work-color) var(--halo-breath-mix, 64%), #fff);
+  }
+}
+
+/*
+ * Kate's portrait, feathered into a diffuse live orb. Only the persona ID selects it. Every other
+ * persona keeps the plain orb.
+ */
+.voice-stage:is([data-persona="sky"], [data-persona="kate-public"]) .voice-orb {
+  /* The stock 1.75 bleed, grown by the design's 5.5% outset on each side. */
+  --voice-orb-bleed: 1.94;
+  --voice-orb-subdued: 1;
+  isolation: isolate;
+}
+.voice-stage:is([data-persona="sky"], [data-persona="kate-public"])
+  .voice-orb
+  :is(.voice-orb__canvas, .voice-orb__effect) {
+  filter: blur(2.1px);
+  mask-image: radial-gradient(
+    circle closest-side,
+    #000 52%,
+    rgb(0 0 0 / 92%) 60%,
+    rgb(0 0 0 / 50%) 74%,
+    rgb(0 0 0 / 10%) 88%,
+    transparent 98%
+  );
+}
+.voice-stage:is([data-persona="sky"], [data-persona="kate-public"]) .voice-orb::after {
+  content: "";
+  position: absolute;
+  inset: 9%;
+  border-radius: 50%;
+  background: var(--halo-kate) 133.333% 16.667% / 106% 106% no-repeat;
+  mask-image: radial-gradient(
+    circle closest-side,
+    #000 71%,
+    rgb(0 0 0 / 97%) 77%,
+    rgb(0 0 0 / 78%) 84%,
+    rgb(0 0 0 / 42%) 91%,
+    rgb(0 0 0 / 10%) 97%,
+    transparent 100%
+  );
+  pointer-events: none;
+}
+/* A faint rose wash where the portrait meets the glow. No hard ring. */
+.voice-stage:is([data-persona="sky"], [data-persona="kate-public"]) .voice-orb::before {
+  content: "";
+  position: absolute;
+  z-index: 1;
+  inset: 5.6%;
+  background: radial-gradient(
+    circle closest-side,
+    transparent 58%,
+    rgb(246 140 188 / 18%) 77%,
+    rgb(255 172 212 / 12%) 85%,
+    transparent 100%
+  );
+  pointer-events: none;
+}
+.voice-stage:is([data-persona="sky"], [data-persona="kate-public"])
+  .voice-orb[data-analysis-mode="true"]::before {
+  opacity: 0;
 }
