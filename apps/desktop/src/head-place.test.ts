@@ -110,6 +110,21 @@ test("a follower that takes a chest for the head after it left the picture gets 
   expect(seen.around).toEqual(seen.box!);
 });
 
+test("a head that sat still near the edge and then left gets no place on a chest either", () => {
+  for (const speed of [0.02, 0.04, 0.08]) {
+    const place = createHeadPlace(up(0.14), 0);
+    let i = 0;
+    while (i < 12) place.see(up(0.14), [{ faceBox: up(0.14), sideOn: false }], ++i * 33);
+    let covered = false;
+    // The face goes first, so this looks like a hand in front of it, until the head is gone.
+    for (let y = 0.14 - speed; y > -0.06; y -= speed)
+      covered = place.see(up(y), [], ++i * 33).covered || covered;
+    expect(covered).toBeTrue();
+    for (let step = 0; step < 60; step++)
+      expect(place.see(up(0.12 + step * 0.005), [], ++i * 33).box, `${speed}`).toBeNull();
+  }
+});
+
 test("someone who comes back closer and turns away is not judged by the size of that chest", () => {
   const place = createHeadPlace(up(0.75), 0);
   let i = 0;

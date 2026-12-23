@@ -69,6 +69,8 @@ export function createHeadPlace(start: FaceBox, startMs: number) {
   let head: Place | undefined;
   /** What the shown place still differs from its source. */
   let rest = NONE;
+  /** How far the face is from the followed head. Unlike `rest`, a place that held still never changes it. */
+  let offset = NONE;
   let atMs = startMs;
   let recent: { place: Place; head?: Place; ms: number }[] = [{ place: shown, ms: startMs }];
   /** The size of the last whole face, and when it was gone. */
@@ -111,7 +113,9 @@ export function createHeadPlace(start: FaceBox, startMs: number) {
             (!!next && (near(found, next) || near(found, plus(next, rest)))),
         );
       const from = others.length ? undefined : face;
-      rest = plus(NONE, rest, Math.exp(-(ms - atMs) / FADE_MS[source]));
+      const fade = Math.exp(-(ms - atMs) / FADE_MS[source]);
+      rest = plus(NONE, rest, fade);
+      offset = plus(NONE, offset, fade);
       if (from && left) {
         // They can come back anywhere, so nothing from before counts, nor what is still followed.
         next = undefined;
@@ -132,6 +136,7 @@ export function createHeadPlace(start: FaceBox, startMs: number) {
         // Position from now, so nothing jumps. Size from when neither was covered or cut off.
         const size = plus(before.head ? before.place : shown, before.head ?? head ?? shown, -1);
         rest = head ? [shown[0] - head[0], shown[1] - head[1], size[2], size[3]] : NONE;
+        offset = rest;
       }
       source = from ? "face" : "head";
       head = next;
@@ -150,7 +155,8 @@ export function createHeadPlace(start: FaceBox, startMs: number) {
       const found = from ?? next;
       const now = held?.place ?? (found && plus(found, rest));
       const largest = lost.size + GROWN + (GROWING * (ms - lost.ms)) / 1000;
-      const outside = !from && !held && !!now && [now[0], now[1]].some((v) => v < 0 || v > 1);
+      const outside =
+        !from && !held && !!next && [0, 1].some((i) => Math.abs(next[i]! + offset[i]! - 0.5) > 0.5);
       left = !from && (left || outside);
       gone = !now || left || (!from && !held && (now[3] > largest || (gone && !near(now, shown))));
       if (!now || gone) {
