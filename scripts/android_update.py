@@ -121,7 +121,7 @@ def update(device, version, timeout):
     deadline = time.monotonic() + timeout
 
     def step():
-        nonlocal offered, confirmed_in, tapped_at
+        nonlocal opened, offered, confirmed_in, tapped_at
         package = device.foreground()
         # A dialog can swallow a tap. Tap again only if the same dialog is still waiting.
         retry = package == (confirmed_in or (APP if offered else None))
@@ -142,6 +142,10 @@ def update(device, version, timeout):
         button = next_button(
             nodes, package, version, None if package == APP else offered
         )
+        if button is None and not opened:
+            # Overseer checks for updates when it resumes, but that closes a prompt already showing.
+            device.open(APP)
+            opened = True
         if button is None or button.get("enabled") != "true":
             return
         if button.get("text", "").strip().casefold() != "update":
@@ -154,7 +158,7 @@ def update(device, version, timeout):
             if not re.fullmatch(r"\d+\.\d{3}", since):
                 raise RuntimeError("Cannot establish a device timestamp")
             device.click(button)
-            offered = since
+            offered, opened = since, True
         else:
             verify_installer(device, package, offered)
             device.click(button)
@@ -175,9 +179,8 @@ def update(device, version, timeout):
                 return f"Verified Overseer {installed} → {version} and relaunched"
             if current != installed:
                 raise RuntimeError(f"Unexpected installed version {current}")
-            if not opened:
-                if device.foreground() != APP:
-                    device.open(APP)
+            if not opened and (not interactive or device.foreground() != APP):
+                device.open(APP)
                 opened = True
             if interactive:
                 step()

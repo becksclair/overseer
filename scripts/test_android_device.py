@@ -4,7 +4,7 @@ import os
 import subprocess
 import unittest
 from tempfile import TemporaryDirectory
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 from xml.etree import ElementTree as ET
 
 import android_device as android
@@ -280,7 +280,16 @@ class Release(unittest.TestCase):
                 result = update(device, "1.2.3", 30)
             except RuntimeError as error:
                 result = str(error)
+        self.opened = device.open.call_count
         return result, [c.args[0].get("package") for c in device.click.call_args_list]
+
+    def test_open_app_is_reopened_only_without_a_prompt(self):
+        update_flow = [(APP, prompt()), (INSTALLER, confirm()), (APP, [])]
+        for screens, opened in [(update_flow, 1), ([(APP, [])] + update_flow, 2)]:
+            result, taps = self.run_prompted_update(screens, LAUNCH)
+            self.assertIn("relaunched", result)
+            self.assertEqual(taps, [APP, INSTALLER])
+            self.assertEqual(self.opened, opened)  # The last one is the relaunch.
 
     def test_lost_tap_is_retried(self):
         history = iter(["", LAUNCH])
@@ -357,7 +366,8 @@ class Release(unittest.TestCase):
         device.click.assert_not_called()
 
         device.gesture.assert_not_called()
-        device.open.assert_called_once_with(APP)
+        # Once to trigger the update check, once to relaunch.
+        self.assertEqual(device.open.call_args_list, [call(APP)] * 2)
         stable.assert_called_once_with("1.2.3")
 
     def test_installer_provenance(self):
