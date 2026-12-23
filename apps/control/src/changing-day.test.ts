@@ -29,6 +29,18 @@ afterEach(async () => {
 });
 
 /** One private phone call on the production paths. Only the far ends are synthetic. */
+const ticket = (id: string): ManagedInstantConnectTicket => ({
+  id,
+  expiresAtSeconds: Date.now() / 1_000 + 18_000,
+  expiresAtMs: Date.now() + 18_000_000,
+  createdAtMs: Date.now(),
+  refreshedAtMs: Date.now(),
+  answerSdp: "v=0\r\n",
+  dcid: 4,
+  transportType: "webrtc",
+  startupMode: "auto",
+});
+
 async function startDay(
   options: {
     persona?: "sky" | "marta";
@@ -109,17 +121,6 @@ async function startDay(
         close() {},
       };
     },
-  });
-  const ticket = (id: string): ManagedInstantConnectTicket => ({
-    id,
-    expiresAtSeconds: Date.now() / 1_000 + 18_000,
-    expiresAtMs: Date.now() + 18_000_000,
-    createdAtMs: Date.now(),
-    refreshedAtMs: Date.now(),
-    answerSdp: "v=0\r\n",
-    dcid: 4,
-    transportType: "webrtc",
-    startupMode: "auto",
   });
   const runtime = await createOperatorRuntime({
     ledger,
@@ -311,14 +312,12 @@ async function startDay(
       await Bun.sleep(60);
     },
     compact() {
-      const usage = (ratio: number) =>
+      for (const usage_ratio of [0.92, 0.31])
         leg().receive({
           type: "session.usage.updated",
           usage: { seconds: 60 },
-          context_window: { usage_ratio: ratio },
+          context_window: { usage_ratio },
         });
-      usage(0.92);
-      usage(0.31);
     },
     async message(id: string, text: string) {
       world.chats.push({ id, text, at: new Date().toISOString() });
@@ -338,6 +337,8 @@ async function startDay(
 }
 const words = (frames: readonly Frame[]) => frames.map(({ content }) => content ?? "").join("\n");
 
+const fact = (text: string) => ({ authority: "source_reported" as const, text });
+
 /** Lets the reads settle that an event started. */
 const settled = () => Bun.sleep(80);
 
@@ -353,13 +354,13 @@ describe.each([
     const day = await startDay({
       persona,
       connect,
-      card: [{ authority: "source_reported", text: "Photographs birds" }],
+      card: [fact("Photographs birds")],
     });
     await day.call();
     await settled();
     const start = day.given();
-    for (const fact of ["Photographs birds", "Lunch with Nora", "Oat milk", "Desk lamp"])
-      expect(start).toContain(fact);
+    for (const known of ["Photographs birds", "Lunch with Nora", "Oat milk", "Desk lamp"])
+      expect(start).toContain(known);
     day.take();
 
     // Everything changes while nobody asks about it.
@@ -504,8 +505,6 @@ test("a calendar that stops being shared is withdrawn at once and forgotten", as
 });
 
 describe("the profile card", () => {
-  const fact = (text: string) => ({ authority: "source_reported" as const, text });
-
   test.each(["direct", "instant"] as const)(
     "a cached one opens the call while its refresh runs, and only its changes follow (%s)",
     async (connect) => {
@@ -575,7 +574,7 @@ test.each(["direct", "instant"] as const)(
   async (connect) => {
     const day = await startDay({
       connect,
-      card: [{ authority: "source_reported", text: "Photographs birds" }],
+      card: [fact("Photographs birds")],
     });
     await day.call();
     await settled();
