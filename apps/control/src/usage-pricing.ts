@@ -5,7 +5,7 @@ import {
   FIREWORKS_1017_SERVED_MODEL,
 } from "@overseer/operator-contract";
 
-export const PRICING_VERSION = "2026-12-v5";
+export const PRICING_VERSION = "2026-12-v6";
 
 export const CONTEXT_TIER_272K = 272_000;
 
@@ -133,6 +133,24 @@ export const TOKEN_PRICES: readonly TokenPriceEntry[] = [
     cacheWritePerMillionUsd: 1.25,
     outputPerMillionUsd: 5,
     notes: "Claude Haiku 4.5 / 5.5",
+  }),
+  tokenEntry({
+    provider: "anthropic",
+    modelMatch: "claude-sonnet-5-6",
+    billingMode: "api",
+    inputPerMillionUsd: 2,
+    cachedInputPerMillionUsd: 0.1,
+    cacheWritePerMillionUsd: 2.5,
+    outputPerMillionUsd: 10,
+  }),
+  tokenEntry({
+    provider: "anthropic",
+    modelMatch: "claude-opus-5-6",
+    billingMode: "api",
+    inputPerMillionUsd: 4,
+    cachedInputPerMillionUsd: 0.2,
+    cacheWritePerMillionUsd: 5,
+    outputPerMillionUsd: 20,
   }),
   tokenEntry({
     provider: "anthropic",

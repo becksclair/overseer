@@ -54,6 +54,7 @@
  *                          Default: the system voice.
  *   --turn-timeout-s <n>   give up on a turn after n seconds (default 120)
  *   --quiet-ms <n>         a turn is over after this long idle (default 4000)
+ *   --brain-evidence       keep the Brain's messages, tokens and timings in brain-evidence.json
  *   --no-build             reuse apps/desktop/dist instead of rebuilding it
  *   --fork-from <providerSessionId> fork a recorded synthetic GPT-Live 1.2 session (standard only).
  *                          Use report.json's providerSessionId as the next checkpoint, never a URL.
@@ -257,6 +258,8 @@ export type VoiceSelftestOptions = {
   speechEagerness: OpenAiSpeechEagerness | undefined;
   withBrain: boolean;
   analysisEvidence: boolean;
+  /** Keep the Brain's messages, token usage and timings from the scratch ledger and log. */
+  brainEvidence: boolean;
   sessionChannel: SessionChannel | undefined;
   callerNumber: string | undefined;
   callDirection: PhoneCallDirection | undefined;
@@ -303,6 +306,7 @@ export function parseVoiceSelftestOptions(argv: string[], guided = false): Voice
       argument === "--no-live-context" ||
       argument === "--analysis-evidence" ||
       argument === "--with-brain" ||
+      argument === "--brain-evidence" ||
       argument === "--partner-answer-loss" ||
       argument === "--dtmf-partner-bridge"
     )
@@ -500,6 +504,7 @@ export function parseVoiceSelftestOptions(argv: string[], guided = false): Voice
     speechEagerness,
     withBrain: flags.has("--with-brain"),
     analysisEvidence: flags.has("--analysis-evidence"),
+    brainEvidence: flags.has("--brain-evidence"),
     sessionChannel,
     callerNumber,
     callDirection,
@@ -643,12 +648,13 @@ export function parseDtmfDigitsFromTelemetry(raw: string): string[] {
 
 const MAX_OUTBOUND_BRIEF_FILE_BYTES = 64 * 1024;
 
-/** Allowlist of Brain/Fireworks/OpenAI env keys `--with-brain` may read from `~/.overseer/daemon.env`. */
+/** Allowlist of Brain/Fireworks/Anthropic/OpenAI env keys `--with-brain` may read from `~/.overseer/daemon.env`. */
 export const SELFTEST_BRAIN_ENV_ALLOWLIST = new Set([
   "OPENAI_API_KEY",
   "OVERSEER_BRAIN_MODEL",
   "OVERSEER_BRAIN_CREDENTIALS",
   "OVERSEER_BRAIN_BASE_URL",
+  "OVERSEER_ANTHROPIC_CREDENTIALS",
   "OVERSEER_FIREWORKS_KEY_FILE",
   "OVERSEER_FIREWORKS_API_KEY",
   "OVERSEER_ANALYSIS_BRAIN_MODEL",
@@ -2210,6 +2216,40 @@ export function selftestCallEnv(selected: VoiceSelftestOptions, evidence: string
   };
 }
 
+/**
+ * What the Brain did in a synthetic call, for comparing models: every stored message with its
+ * thinking, each request's tokens and cost, and the timings from the diagnostics log.
+ */
+export async function readBrainEvidence(scratch: string, database: string) {
+  const log: { seq: number }[] = [];
+  for await (const path of new Bun.Glob("diagnostics/diagnostics-*.jsonl").scan(scratch)) {
+    for (const line of (await readFile(join(scratch, path), "utf8")).split("\n")) {
+      try {
+        if (line) log.push(JSON.parse(line));
+      } catch {
+        continue;
+      }
+    }
+  }
+  const ledger = new Database(database, { readonly: true });
+  try {
+    const messages = ledger
+      .query<{ kind: string; payload: string; committed_at: string }, []>(
+        "SELECT kind, payload, committed_at FROM brain_transcript_entries ORDER BY rowid",
+      )
+      .all()
+      .map(({ kind, payload, committed_at }) => ({
+        kind,
+        committedAt: committed_at,
+        payload: JSON.parse(payload) as unknown,
+      }));
+    const usage = ledger.query("SELECT * FROM usage_events ORDER BY id").all();
+    return { messages, usage, log: log.toSorted((a, b) => a.seq - b.seq) };
+  } finally {
+    ledger.close();
+  }
+}
+
 /** Keep only the provider ID, not the scratch log's prompts, tool arguments or other diagnostics. */
 export async function readSelftestCheckpoint(scratch: string, forkFrom?: string) {
   const callMode = forkFrom ? "fork" : "fresh";
@@ -2398,6 +2438,7 @@ export async function placeCall(
           OVERSEER_DATABASE: database,
           OVERSEER_CONTROL_TOKEN: token,
           ...selftestCallEnv(selected, evidence),
+          ...(selected.brainEvidence ? { OVERSEER_DIAGNOSTICS: "1" } : {}),
           ...(resolvedFixtureVault ? { OVERSEER_OBSIDIAN_VAULT_ROOT: resolvedFixtureVault } : {}),
           ...(resolvedFixturePhoneTools
             ? { OVERSEER_SELFTEST_PHONE_TOOLS_FIXTURE: resolvedFixturePhoneTools }
@@ -3338,6 +3379,19 @@ export async function placeCall(
         } else report.checkpointError = message;
       }
     }
+    if (selected.brainEvidence) {
+      try {
+        const kept = redactSecretFromReport(
+          await readBrainEvidence(scratch, database),
+          selected.ownerPassphrase,
+        );
+        await writeFile(join(evidence, "brain-evidence.json"), JSON.stringify(kept, null, 2), {
+          mode: 0o600,
+        });
+      } catch (error) {
+        report.brainEvidenceError = error instanceof Error ? error.message : String(error);
+      }
+    }
     if (options?.webEvidence && options.isolatedHome) {
       const events = [];
       for await (const path of new Bun.Glob("diagnostics/diagnostics-*.jsonl").scan(scratch)) {
@@ -3366,6 +3420,8 @@ export async function placeCall(
         }
       }
       report.webEvidence = events.toSorted((a, b) => a.seq - b.seq);
+      // What the call was asked to run on, so a later rescore holds it to the same model.
+      report.brainModel = process.env.OVERSEER_BRAIN_MODEL;
       try {
         const usageLedger = new Database(database, { readonly: true });
         try {

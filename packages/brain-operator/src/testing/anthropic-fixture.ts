@@ -32,6 +32,8 @@ export type MessagesRequest = {
   fields: string[];
   roles: string[];
   lastUserText: string;
+  /** The effort marker at the end of the conversation, which a foreground Brain request carries. */
+  effort: unknown;
 };
 
 export function startAnthropicFixture() {
@@ -43,7 +45,12 @@ export function startAnthropicFixture() {
   let failure: { status: number; body: string } | undefined;
   let answerWith: ((lastUserText: string) => string | undefined) | undefined;
   let delayMs = 0;
+  let holdOpen = false;
   let callTool = false;
+  let toolCalls = 0;
+  let servedModel: string | undefined;
+  let edit: ((events: SseEvent[]) => SseEvent[]) | undefined;
+  const refusals: Array<{ status: number; body: string }> = [];
   const started: Array<() => void> = [];
 
   const server = Bun.serve({
@@ -79,13 +86,18 @@ export function startAnthropicFixture() {
         fields: Object.keys(body).toSorted(),
         roles: messages.map((m) => String(m.role)),
         lastUserText,
+        effort: (messages.at(-1) as { output_config?: { effort?: unknown } } | undefined)
+          ?.output_config?.effort,
       });
       // Recorded first, so a refused or redirected request still shows what it asked for.
       if (redirectTo) return Response.redirect(redirectTo, 307);
       if (failure) return new Response(failure.body, { status: failure.status });
+      const refusal = refusals.shift();
+      if (refusal) return new Response(refusal.body, { status: refusal.status });
       started.shift()?.();
+      const callsTool = callTool || toolCalls-- > 0;
       const answer = answerWith?.(lastUserText) ?? `Echo: ${lastUserText}`;
-      const events: SseEvent[] = [
+      const whole: SseEvent[] = [
         [
           "message_start",
           {
@@ -93,24 +105,25 @@ export function startAnthropicFixture() {
               id: "msg_fixture",
               type: "message",
               role: "assistant",
-              model: body.model ?? "fixture",
+              model: servedModel ?? body.model ?? "fixture",
               content: [],
               stop_reason: null,
               usage: { input_tokens: 10, output_tokens: 1 },
             },
           },
         ],
-        ...(callTool ? toolCall : textAnswer(answer)),
+        ...(callsTool ? toolCall : textAnswer(answer)),
         ["content_block_stop", { index: 0 }],
         [
           "message_delta",
           {
-            delta: { stop_reason: callTool ? "tool_use" : "end_turn" },
+            delta: { stop_reason: callsTool ? "tool_use" : "end_turn" },
             usage: { output_tokens: 5 },
           },
         ],
         ["message_stop", {}],
       ];
+      const events = edit?.(whole) ?? whole;
       const pace = delayMs;
       let done = false;
       const stream = new ReadableStream({
@@ -124,6 +137,7 @@ export function startAnthropicFixture() {
               );
               if (pace) await Bun.sleep(pace);
             }
+            if (holdOpen) return;
             completed++;
             done = true;
             controller.close();
@@ -164,6 +178,26 @@ export function startAnthropicFixture() {
     callTool() {
       callTool = true;
     },
+    /** Answer only the next request with a tool call. */
+    callToolOnce() {
+      toolCalls = 1;
+    },
+    /** Report another model as the one that answered. */
+    serveAs(model: string) {
+      servedModel = model;
+    },
+    /** Change the events every later answer streams. */
+    editStream(change: (events: SseEvent[]) => SseEvent[]) {
+      edit = change;
+    },
+    /** Leave every later answer's connection open after its last event. */
+    holdOpen() {
+      holdOpen = true;
+    },
+    /** Refuse the next request only; calls queue up. */
+    refuseOnce(status: number, body: string) {
+      refusals.push({ status, body });
+    },
     fail(status: number, body: string) {
       failure = { status, body };
     },
@@ -188,7 +222,7 @@ export async function fixtureAnthropicCredentials(key = FIXTURE_ANTHROPIC_KEY): 
   return path;
 }
 
-type SseEvent = [string, Record<string, unknown>];
+export type SseEvent = [string, Record<string, unknown>];
 
 const textAnswer = (answer: string): SseEvent[] => [
   ["content_block_start", { index: 0, content_block: { type: "text", text: "" } }],

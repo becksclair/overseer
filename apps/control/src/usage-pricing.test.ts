@@ -248,6 +248,21 @@ test("keeps non-tiered providers flat above 272k tokens", () => {
   // 500k * 15 + 100k * 75 = 7.50 + 7.50 = $15.00
   expect(anthropic.appliedTierAbove).toBeNull();
   expect(anthropic.costUsd).toBe(15);
+
+  for (const [model, costUsd] of [
+    ["claude-sonnet-5-6", 2 + 0.1 + 2.5 + 10],
+    ["claude-opus-5-6", 4 + 0.2 + 5 + 20],
+  ] as const) {
+    const priced = priceLlmUsage({
+      provider: "anthropic",
+      model,
+      inputTokens: 1_000_000,
+      cachedInputTokens: 1_000_000,
+      cacheWriteTokens: 1_000_000,
+      outputTokens: 1_000_000,
+    });
+    expect(priced.costUsd).toBeCloseTo(costUsd);
+  }
 });
 
 test("resolveEffectiveTokenRates picks highest matching tier regardless of order and ignores invalid thresholds", () => {

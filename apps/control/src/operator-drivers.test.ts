@@ -30,6 +30,7 @@ import {
   brainFromEnvironment,
   DEFAULT_BRAIN_MODEL,
   driverOf,
+  anthropicBrainKeyFromEnvironment,
   fireworksKeyFromEnvironment,
   type GenerationDriver,
   ollamaCloudFromEnvironment,
@@ -128,6 +129,80 @@ describe("operator drivers", () => {
       { ...selected, OVERSEER_BRAIN_BASE_URL: "http://127.0.0.1:8081" },
     ])
       expect(() => fireworksKeyFromEnvironment(invalid)).toThrow("Fireworks");
+  });
+  test("a Claude Brain needs its own key file and ignores every other credential", () => {
+    const selected = {
+      OVERSEER_BRAIN_MODEL: "claude-sonnet-5-6",
+      OVERSEER_ANTHROPIC_CREDENTIALS: "/fixture/anthropic.json",
+    };
+    expect(anthropicBrainKeyFromEnvironment(selected)).toBe("/fixture/anthropic.json");
+    expect(anthropicBrainKeyFromEnvironment({})).toBeUndefined();
+    for (const invalid of [
+      { OVERSEER_BRAIN_MODEL: "claude-opus-5-6" },
+      { ...selected, OVERSEER_ANTHROPIC_CREDENTIALS: "relative.json" },
+      { ...selected, OVERSEER_BRAIN_BASE_URL: "http://127.0.0.1:8081" },
+      { ...selected, OVERSEER_BRAIN_CREDENTIALS: selected.OVERSEER_ANTHROPIC_CREDENTIALS },
+      { ...selected, OVERSEER_FIREWORKS_KEY_FILE: selected.OVERSEER_ANTHROPIC_CREDENTIALS },
+      { ...selected, ANTHROPIC_API_KEY: "ambient" },
+    ])
+      expect(() => anthropicBrainKeyFromEnvironment(invalid)).toThrow();
+    // Another Claude model is not a Claude Brain, and a stray key file never selects one.
+    expect(
+      brainFromEnvironment({ ...selected, OVERSEER_BRAIN_MODEL: "gpt-6.1-terra" }, NO_TRANSCRIPTS)
+        .foreground,
+    ).toBeUndefined();
+    // The Fireworks key stays usable beside it, for the camera and earlier sessions.
+    expect(
+      fireworksKeyFromEnvironment({ ...selected, OVERSEER_FIREWORKS_KEY_FILE: "/fixture/fw.key" }),
+    ).toBe("/fixture/fw.key");
+    expect(fireworksKeyFromEnvironment(selected)).toBeUndefined();
+  });
+  test("an earlier Claude thread never runs on Ollama's key file, whatever the default model", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "claude-shared-key-"));
+    const file = join(directory, "keys.json");
+    const key = "sk-ant-api03-fixture-not-a-real-key-000000";
+    await writeFile(file, JSON.stringify({ anthropic: { type: "api_key", key } }), { mode: 0o600 });
+    const ambient = process.env.ANTHROPIC_API_KEY;
+    delete process.env.ANTHROPIC_API_KEY;
+    const probe = async (environment: NodeJS.ProcessEnv) => {
+      const { manager } = brainFromEnvironment(
+        { OVERSEER_ANTHROPIC_CREDENTIALS: file, ...environment },
+        NO_TRANSCRIPTS,
+      );
+      await manager.probe(undefined, "anthropic").finally(() => manager.close());
+    };
+    try {
+      await probe({});
+      await expect(probe({ OVERSEER_OLLAMA_CREDENTIALS: file })).rejects.toThrow();
+    } finally {
+      if (ambient !== undefined) process.env.ANTHROPIC_API_KEY = ambient;
+      await rm(directory, { force: true, recursive: true });
+    }
+  });
+  test("both Claude Brain models are selectable, with high effort by default", async () => {
+    for (const [model, label] of [
+      ["claude-sonnet-5-6", "Claude Sonnet 5.6"],
+      ["claude-opus-5-6", "Claude Opus 5.6"],
+    ]) {
+      const configured = brainFromEnvironment(
+        { OVERSEER_BRAIN_MODEL: model, OVERSEER_ANTHROPIC_CREDENTIALS: "/fixture/anthropic.json" },
+        NO_TRANSCRIPTS,
+      );
+      expect(configured.foreground).toEqual({ provider: "anthropic", model: model! });
+      const drivers = new OperatorDrivers(fakeT3().manager, configured, pinned);
+      expect(drivers.brainCapabilities()).toMatchObject({
+        provider: "anthropic",
+        model,
+        model_label: label,
+        effort: { values: ["low", "medium", "high", "xhigh", "max"], default: "high" },
+      });
+      expect(drivers.brainSelection({ ...T3_MODEL, options: [] })).toEqual({
+        instanceId: "anthropic",
+        model: model!,
+        options: [{ id: "reasoningEffort", value: "high" }],
+      });
+      await drivers.close();
+    }
   });
   test("1214 is the Fireworks pin and both exact routers are reportable", () => {
     expect(FIREWORKS_BRAIN_MODEL).toBe(latest);

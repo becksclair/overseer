@@ -342,6 +342,20 @@ The router ID selects Ultrafast. Overseer requests [the selected reasoning effor
 
 Fireworks receives the Brain conversation, tool definitions and results, including any personal reads you explicitly enable. The key stays in its file. The route refuses endpoint overrides and never falls back to another provider. If Fireworks refuses a request as overloaded (HTTP 503) before any answer arrives, Overseer sends the same request to the same router up to two more times within about a second. Mac work first checks that the task is still wanted and waits while you speak. Other errors are not resent. After a failed turn, Overseer can send one recovery prompt with the conversation to Fireworks. The recovery prompt can incur charges.
 
+**Claude models (experimental).** Foreground Brain work can run on Claude Sonnet 5.6 or Claude Opus 5.6 through Anthropic's API, billed to an API key. Set these in the daemon environment and restart the daemon once calls and tasks are idle:
+
+```dotenv
+OVERSEER_BRAIN_MODEL=claude-sonnet-5-6
+OVERSEER_ANTHROPIC_CREDENTIALS=/absolute/path/to/anthropic-credentials.json
+```
+
+Use `claude-opus-5-6` for Opus. The key file is the one described [under quietPrep](#on-anthropic), and the same ambient settings stop startup. Everything above about pinning applies: a bound thread keeps its model, and a new session or unused generation uses the new one. Keep `OVERSEER_FIREWORKS_KEY_FILE` set so earlier Fireworks sessions and the camera keep working.
+
+- **Effort** is `low`, `medium`, `high` (the default), `xhigh` or `max`. Claude's thinking cannot be turned off, and an answer with its thinking can use up to 32,000 output tokens.
+- **No Mac windows, Computer Use or file attachments.** While a Claude model is selected, Mac windows and Computer Use are off for every session, including earlier ones still on Fireworks. A Claude session refuses attachments.
+- **Pinned request.** Anthropic receives the Brain conversation, tool definitions and results. Requests go only to `https://api.anthropic.com`, use prompt caching and name no fallback model. An answer served by any other model fails before delivery. A request refused as overloaded (HTTP 503 or 529) is sent up to two more times within about a second; other errors are not resent.
+- **Retention.** Claude Opus 5.6 needs an Anthropic organization with 30-day data retention.
+
 **Ask about a Mac window by voice.** Use the installed app on this Mac, a local Brain session with Fireworks on high, GPT-Live and Sky CUA Service. Say “What’s in the Finder window?” or name another window. With **Computer Use** off, a direct spoken question allows one window observation and no input. The window image and accessibility labels go to Fireworks. Voice can read any window macOS and Sky CUA expose, including sensitive apps that the typed `/look` picker excludes. Close sensitive windows before asking about the screen, or name the window you want Kate to inspect.
 
 **Let Kate work on the Mac.** Turn on **Computer Use** in the composer, then tell Kate what to do. She can list and switch windows, open apps, use keys and the pointer, type, draw, and operate accessibility controls. The switch stays on for this connection. Reconnecting or using Reset clears it. There are no extra Overseer exclusions for specific apps, windows or individual inputs on this path. Anything macOS exposes, including sensitive windows and notifications, may be visible to the operator. Sky CUA Service needs Screen Recording and Accessibility for this work.

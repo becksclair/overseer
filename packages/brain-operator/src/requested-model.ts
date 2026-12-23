@@ -1,4 +1,5 @@
 import { requestedModelSchema } from "@overseer/operator-contract";
+import { claudeRequestEffort, isClaudeBrainModel } from "./anthropic-foreground.ts";
 import {
   FIREWORKS_PROVIDER,
   FOREGROUND_PROVIDER,
@@ -9,6 +10,11 @@ import {
 /** Project only provider request fields. Never retain the body, which includes conversation text. */
 export function requestedModel(body: unknown, modelId: string) {
   if (!body || typeof body !== "object" || !("model" in body) || body.model !== modelId) return;
+  if (isClaudeBrainModel(modelId)) {
+    if (!("messages" in body) || !Array.isArray(body.messages)) return;
+    const effort = claudeRequestEffort(body.messages);
+    return requestedModelSchema.safeParse({ model: modelId, effort }).data;
+  }
   if (
     isForegroundModel(modelId) &&
     (FOREGROUND_PROVIDER === FIREWORKS_PROVIDER || "messages" in body)

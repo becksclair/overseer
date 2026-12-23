@@ -111,6 +111,7 @@ import { controlListener, phoneErrandVault, StartupError } from "./daemon-config
 import { overseerLedgerPath } from "./project-directory.ts";
 import { LazyT3OperatorManager } from "./t3-operator-manager.ts";
 import {
+  anthropicBrainKeyFromEnvironment,
   anthropicFromEnvironment,
   brainFromEnvironment,
   fireworksKeyFromEnvironment,
@@ -128,6 +129,7 @@ import {
   BRAIN_PROVIDER,
   brainCatalog,
   type BrainUsageEvent,
+  FOREGROUND_PROVIDER,
   OLLAMA_CLOUD_PROVIDER,
   ollamaCloudAmbientSettings,
   ollamaCloudCatalog,
@@ -353,6 +355,7 @@ async function startDaemon(
     process.env,
     allowFireworksPluginRoute,
   );
+  anthropicBrainKeyFromEnvironment(process.env);
   const openAiApiKey = required("OPENAI_API_KEY");
   const brainBaseUrl = process.env.OVERSEER_BRAIN_BASE_URL;
   if (brainBaseUrl) {
@@ -1326,21 +1329,22 @@ async function startDaemon(
       console.error("Phone-call learning unavailable; continuing without lessons");
     }
   }
+  // Computer use checks its images on the Fireworks request, so a Claude Brain runs without it.
+  const computerUse = brain.foreground?.provider === FOREGROUND_PROVIDER;
   const runtime = await createOperatorRuntime({
     phoneCallLearning,
     // A packaged Mac never falls back to the separate snapshot model, even when
     // this configuration or an existing generation cannot use the foreground route.
     desktop: localDesktop
       ? {
-          installed: () =>
-            !!brain.foreground && existsSync(join(homedir(), ".local/bin/sky-cua-client")),
+          installed: () => computerUse && existsSync(join(homedir(), ".local/bin/sky-cua-client")),
           open: () => createSkyDesktop(process.env),
           files: (run) => openFinderFiles(process.env, run),
           preview: createDesktopPreview(),
         }
       : undefined,
     resolveWindowCapture:
-      localDesktop && brain.foreground ? () => desktopWindowObservation(process.env) : undefined,
+      localDesktop && computerUse ? () => desktopWindowObservation(process.env) : undefined,
     operators,
     t3Inspector: t3Operators.readOnlyInspector(),
     openAiRealtime,
