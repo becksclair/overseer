@@ -20,14 +20,14 @@ export-2026-12-23. Worker profile: investigator.
 
 The synthetic file behind it has 120 records and 18,351 bytes. The line has 448 bytes.
 
-| Outcome     | Set by | Meaning                                                              |
-| ----------- | ------ | -------------------------------------------------------------------- |
-| `answered`  | worker | The evidence supports a decision. The deciding records are required. |
-| `empty`     | worker | It looked in the right place and nothing is there.                   |
-| `unknown`   | worker | The evidence does not settle it. What is missing is required.        |
-| `failed`    | code   | The worker broke off. This says nothing about the answer.            |
-| `cancelled` | code   | It was stopped before it had an answer.                              |
-| `unfiled`   | code   | It finished without filing. Kate gets its plain text, as before.     |
+| Outcome     | Set by | Meaning                                                                                                                                                                            |
+| ----------- | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `answered`  | worker | The evidence supports a decision. The deciding records are required.                                                                                                               |
+| `empty`     | worker | It looked in the right place and nothing is there.                                                                                                                                 |
+| `unknown`   | worker | The evidence does not settle it. What is missing is required.                                                                                                                      |
+| `failed`    | code   | The worker broke off. This says nothing about the answer.                                                                                                                          |
+| `cancelled` | code   | It was stopped before it had an answer.                                                                                                                                            |
+| `unfiled`   | code   | It finished without filing. A tool that waited gets its plain text. In the background Kate is told that it finished and reads the text through the handle, because it can be long. |
 
 A result filed before a turn breaks off stands. A report that is too long, or that names another
 project, is refused with the reason, so the worker can correct it. Nothing is cut silently.
