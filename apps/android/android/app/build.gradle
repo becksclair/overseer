@@ -60,6 +60,8 @@ android {
             ndk { abiFilters 'arm64-v8a' }
         }
         release {
+            // Every phone that installs a release is arm64. Other chips use a debug build.
+            ndk { abiFilters 'arm64-v8a' }
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
