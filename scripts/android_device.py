@@ -99,6 +99,10 @@ def select(nodes, package, **attrs):
     return matches[0] if matches else None
 
 
+class NoFocus(RuntimeError):
+    """Nothing has focus, which is normal for a moment while Android switches windows."""
+
+
 @dataclass(frozen=True)
 class Device:
     address: str
@@ -120,7 +124,7 @@ class Device:
         windows = self.shell("dumpsys", "window", "displays")
         match = re.search(r"mCurrentFocus=Window\{[^}\n]*?\s([\w.]+)/", windows)
         if not match:
-            raise RuntimeError("No focused Android app")
+            raise NoFocus("No focused Android app")
         return match[1]
 
     def version(self, package):

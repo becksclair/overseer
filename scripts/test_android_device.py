@@ -227,12 +227,86 @@ class Release(unittest.TestCase):
         device.shell.side_effect = ["Xiaomi", "100.010", LAUNCH]
         device.version.side_effect = ["1.2.2"] * 4 + ["1.2.3"]
         device.foreground.side_effect = ["launcher", APP, APP, INSTALLER, APP]
-        device.screen.side_effect = [prompt(), prompt(), confirm()]
+        device.screen.side_effect = [prompt(), confirm()]
         self.assertIn("relaunched", update(device, "1.2.3", 60))
         self.assertEqual(
             [c.args[0].get("package") for c in device.click.call_args_list],
             [APP, INSTALLER],
         )
+
+    def run_prompted_update(self, screens, launches):
+        """Drive the prompts on a fake clock that advances one second per sleep."""
+        clock, state = [0.0], {"screen": 0}
+        device = Mock()
+
+        def shell(*args):
+            if args[0] == "getprop":
+                return "Xiaomi"
+            if args[0] == "date":
+                return "100.010"
+            return launches() if callable(launches) else launches
+
+        def foreground():
+            package = screens[min(state["screen"], len(screens) - 1)][0]
+            if package is None:
+                state["screen"] += 1
+                raise android.NoFocus("No focused Android app")
+            return package
+
+        def screen():
+            nodes = screens[min(state["screen"], len(screens) - 1)][1]
+            state["screen"] += 1
+            return nodes
+
+        def version(_):
+            taps = [c.args[0].get("package") for c in device.click.call_args_list]
+            return "1.2.3" if INSTALLER in taps else "1.2.2"
+
+        device.shell.side_effect = shell
+        device.foreground.side_effect = foreground
+        device.screen.side_effect = screen
+        device.version.side_effect = version
+        with (
+            patch("android_update.require_idle"),
+            patch("android_update.time.monotonic", lambda: clock[0]),
+            patch(
+                "android_update.time.sleep",
+                lambda s: clock.__setitem__(0, clock[0] + s),
+            ),
+        ):
+            try:
+                result = update(device, "1.2.3", 30)
+            except RuntimeError as error:
+                result = str(error)
+        return result, [c.args[0].get("package") for c in device.click.call_args_list]
+
+    def test_lost_tap_is_retried(self):
+        history = iter(["", LAUNCH])
+        result, taps = self.run_prompted_update(
+            [(APP, prompt()), (APP, prompt()), (INSTALLER, confirm()), (APP, [])],
+            lambda: next(history),
+        )
+        self.assertIn("relaunched", result)
+        self.assertEqual(taps, [APP, APP, INSTALLER])
+
+    def test_dismissed_installer_is_not_reopened(self):
+        result, taps = self.run_prompted_update([(APP, prompt())], LAUNCH)
+        self.assertIn("not verified", result)
+        self.assertEqual(taps, [APP])
+
+    def test_window_switch_without_focus(self):
+        result, taps = self.run_prompted_update(
+            [
+                (APP, prompt()),
+                (None, []),
+                (INSTALLER, confirm()),
+                (None, []),
+                (APP, []),
+            ],
+            LAUNCH,
+        )
+        self.assertIn("relaunched", result)
+        self.assertEqual(taps, [APP, INSTALLER])
 
     @patch("android_update.time.sleep")
     @patch("android_update.require_idle")
