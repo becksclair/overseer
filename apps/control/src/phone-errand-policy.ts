@@ -20,7 +20,7 @@ const WEEKDAY_MAP: Record<string, number> = {
   Sat: 6,
 };
 
-function zonedClockParts(
+export function zonedClockParts(
   date: Date,
   timeZone?: string,
 ): {
