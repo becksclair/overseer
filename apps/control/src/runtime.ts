@@ -9312,6 +9312,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     let result: OperatorResult;
     try {
       const operator = await operatorForSession(task);
+      // A voice addition can start sending while we resolve the operator. If accepted,
+      // it owns the next result. A queued send-back would close its tools and mask that result.
+      if (task.voiceTools) {
+        while (slot.state === "sending" && isActive(task)) await slot.afterSends();
+        if (task.latestAcceptedFollowup !== previousFollowup) return true;
+      }
       if (!isActive(task) || task.state === "indeterminate") return true;
       if (task.cancelledBy || !canStillSend(task, operator)) return otherWorkRemains();
       // This starts a turn too, so a Cancel waits for its answer, then interrupts the thread.

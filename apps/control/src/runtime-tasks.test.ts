@@ -108,6 +108,44 @@ class UnknownSteerOperator extends HeldSendOperator {
 }
 
 describe("sending work back to the operator", () => {
+  test("a Brain retry cannot overtake the addition already resolving when the first run fails", async () => {
+    const operator = new FakeOperator();
+    operator.target.projectId = BRAIN_PROJECT_ID;
+    const ledger = new Ledger(":memory:");
+    ledger.operatorDriver = "brain";
+    const { runtime, voiceCall, close } = await voiceTask(operator, { ledger });
+    try {
+      const first = operator.actions[0]!.commandId;
+      const adding = runtime.handleOpenAiFunctionCall({
+        ...voiceCall,
+        providerCallId: "add",
+        name: "steer_operator",
+        instruction: "Also count tests",
+      });
+      operatorFail(operator, "first-failed");
+      await adding;
+      const addition = operator.actions[1]!;
+      expect(addition).toMatchObject({ delivery: "steer" });
+      operatorReply(operator, "answer", "All counted");
+      operator.emit({
+        kind: "completed",
+        eventId: "done",
+        threadId: operator.target.threadId,
+        lastPromptId: addition.commandId,
+      });
+      await until(
+        () =>
+          operator.actions.length > 2 ||
+          ledger.taskDispatchForCommand(first)?.state === "completed",
+      );
+      expect(operator.actions.map((a) => a.commandId)).toEqual([first, addition.commandId]);
+      expect(ledger.taskDispatchForCommand(first)?.state).toBe("completed");
+    } finally {
+      await close();
+      ledger.close();
+    }
+  });
+
   test("Brain recomputes device identity on steer and retry after handoff", async () => {
     const operator = new FakeOperator();
     operator.target.projectId = BRAIN_PROJECT_ID;
