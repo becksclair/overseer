@@ -91,7 +91,9 @@ export interface BoundCameraController extends CameraController {
 
 export function bindCamera(elements: CameraElements): BoundCameraController {
   const { button, panel, preview, title, follow, stop, notice, live } = elements;
-  const mark = bindOwnerOverlay(preview);
+  const drawMark = bindOwnerOverlay(preview);
+  /** The last picture that was only checked. The preview still shows one from before it. */
+  let heldSequence = -1;
   let follows: { cameraId: string; state: CameraFollowState; takenOver: boolean } | undefined;
   const following = () =>
     follows && follows.cameraId === activeRun?.cameraId ? follows.state : "unavailable";
@@ -146,7 +148,8 @@ export function bindCamera(elements: CameraElements): BoundCameraController {
   }
 
   const identity = createBrowserCameraIdentityRuntime((observation) => {
-    mark(observation);
+    const { box, ...unseen } = observation;
+    drawMark(box && observation.sequence > heldSequence ? observation : unseen);
     reportOwner(observation);
   }, reportLook);
   let stream: MediaStream | undefined;
@@ -166,12 +169,20 @@ export function bindCamera(elements: CameraElements): BoundCameraController {
       );
     },
     async openSource(access) {
+      heldSequence = -1;
       if (access.shared) {
         const read = access.synthetic
           ? (window as SyntheticCameraWindow).overseerSyntheticSharedView
           : window.overseer.camera.sharedView;
         if (!read) throw new Error("The scripted run supplied no shared view.");
-        const sharedSource = camKontrolSource(preview, read, identity.decoded);
+        const sharedSource = camKontrolSource(
+          preview,
+          read,
+          (canvas, sequence, capturedAtMs, held) => {
+            if (held) heldSequence = sequence;
+            identity.decoded(canvas, sequence, capturedAtMs);
+          },
+        );
         return {
           start(callbacks) {
             if (callbacks.cameraId && !access.synthetic) {

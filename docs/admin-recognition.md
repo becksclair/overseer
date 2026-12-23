@@ -170,9 +170,9 @@ the owner presses Follow. The limits are in `owner-search.ts`.
   after that. At 2x zoom the time runs out before the higher row is finished.
 - Everything that ends following ends a search too, wherever the camera points.
 
-No picture leaves the computer while it searches: not to the voice model, not to the daemon. The main
-process marks every picture taken in that time as held, also one that arrives later, and sends no
-identity hints. The preview stands still for the same reason. `POST /v1/sessions/:id/camera/searching` keeps the camera
+No picture taken during a search leaves the computer: not to the voice model, not to the daemon. The
+main process marks every one as held, also when it arrives later, and sends no identity hints. The
+preview stands still for the same reason, and the mark waits for the next picture it shows. `POST /v1/sessions/:id/camera/searching` keeps the camera
 session open meanwhile, and the voice model is told that no picture arrives. The last known place is
 two angles in `camera-last-place.json` in the app's data folder. Deleting the face profile deletes it.
 

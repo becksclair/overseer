@@ -42,8 +42,9 @@ test("held pictures are checked here and never go out", async () => {
       moveId: 1,
       held,
     }),
-    (canvas) => {
+    (canvas, _sequence, _capturedAtMs, isHeld) => {
       counts.checked++;
+      expect(isHeld).toBe(held);
       if (held) checkedOn.add(canvas);
       else sentFrom.add(canvas);
     },

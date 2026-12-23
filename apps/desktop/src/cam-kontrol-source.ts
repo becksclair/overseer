@@ -7,7 +7,12 @@ const SAMPLE_PERIOD_MS = 1000 / 4;
 export function camKontrolSource(
   preview: HTMLVideoElement,
   read: Window["overseer"]["camera"]["sharedView"],
-  onDecoded?: (canvas: HTMLCanvasElement, sequence: number, capturedAtMs: number) => void,
+  onDecoded?: (
+    canvas: HTMLCanvasElement,
+    sequence: number,
+    capturedAtMs: number,
+    held: boolean,
+  ) => void,
 ): CameraSource {
   const canvas = document.createElement("canvas");
   /** Pictures that are only checked on this computer. The other canvas is what goes out. */
@@ -54,7 +59,7 @@ export function camKontrolSource(
               }
               if (!held) track.requestFrame();
               if (image.sequence !== undefined && image.capturedAtMs !== undefined)
-                onDecoded?.(target, image.sequence, image.capturedAtMs);
+                onDecoded?.(target, image.sequence, image.capturedAtMs, !!held);
               const now = performance.now();
               if (held || image.moving) {
                 onMovingFrame(now - start);
