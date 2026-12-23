@@ -217,6 +217,9 @@ export const FIREWORKS_GLM_MODEL = "accounts/fireworks/routers/glm-5p3-flash-ult
 export const FIREWORKS_GLM_SERVED_MODEL = "accounts/fireworks/models/glm-5p3-flash";
 /** How fast, and at what price, a provider runs a request. `standard` names no tier on the wire. */
 export type BrainSpeed = "standard" | "priority" | "ultrafast";
+export function isBrainSpeed(value: unknown): value is BrainSpeed {
+  return value === "standard" || value === "priority" || value === "ultrafast";
+}
 /** The checkpoint each router serves. The same ID with a service tier skips the router's price. */
 export function fireworksServedModel(router: string): string {
   if (router === FIREWORKS_GLM_MODEL) return FIREWORKS_GLM_SERVED_MODEL;
@@ -469,7 +472,8 @@ export interface OperatorManagerContract {
     threadGeneration: number,
     model: OperatorModelSelection,
     runtimeMode: OperatorThreadMode,
-    options?: { trustTier?: TrustTier },
+    /** `exact` runs `model` as given. Without it, the owner's choice for new chats decides. */
+    options?: { trustTier?: TrustTier; exact?: boolean },
   ): Promise<OperatorContract>;
   bind(target: OperatorTarget): Promise<OperatorContract>;
   deleteTarget(target: OperatorTarget): Promise<OperatorDeletionResult>;

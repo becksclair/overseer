@@ -37,6 +37,7 @@ import projectPackage from "../../../package.json";
 import { Ledger } from "./ledger.ts";
 import { resolveUsageVoiceSessionId } from "./usage-store.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
+import { BusinessCallModels } from "./business-calls.ts";
 import { DeferredToolRegistry } from "./brain-tool-search.ts";
 import { NodeReplWorkerPool } from "./node-repl-worker.ts";
 import { WorkGraphProjector, type WorkGraphCodingThreadStatus } from "./work-graph.ts";
@@ -492,6 +493,7 @@ async function startDaemon(
     if (worker && event.reportedServiceTier)
       brainSubagents.results.noteTier(worker, event.reportedServiceTier);
     if (voiceSessionId) {
+      businessCalls.note(voiceSessionId, event);
       voice?.broadcastCallCostUpdated(voiceSessionId, event.usageCall?.logicalCallId);
     }
   };
@@ -870,8 +872,17 @@ async function startDaemon(
       voice?.workerResultsChanged(voiceSessionId);
     },
     brainChoices: () => operators.brainChoices(),
+    ...(brain.speed && { brainSpeed: brain.speed }),
     allowResults: (voiceSessionId) => voice?.canHoldWorkerResults(voiceSessionId) === true,
   });
+  const businessCalls = new BusinessCallModels(
+    ledger.database,
+    brainSubagents.profiles,
+    ({ instanceId, model }) =>
+      brain.manager
+        .unavailable(instanceId, model, AbortSignal.timeout(10_000))
+        .catch(() => "unreachable"),
+  );
   const hostname = listener.hostname!;
   const port = listener.port!;
   let cachedEnrollmentOrigin: string | undefined;
@@ -971,7 +982,8 @@ async function startDaemon(
       ledger.operatorGenerationDriver(voiceSessionId, threadGeneration),
     (id, generation) => {
       const current = ledger.operatorBinding(id);
-      return current?.threadGeneration === generation ? current.providerId : undefined;
+      if (current?.threadGeneration === generation) return current.providerId;
+      return businessCalls.model(id)?.instanceId;
     },
     savedOperatorOptions,
   );
@@ -1477,6 +1489,7 @@ async function startDaemon(
     gmailLabelRead,
     codingWorkers,
     brainSubagents,
+    businessCalls,
     nodeRepl,
     deferredTools,
     workGraph,

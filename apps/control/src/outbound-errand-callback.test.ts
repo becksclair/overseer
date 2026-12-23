@@ -1244,6 +1244,51 @@ describe("Autonomous guardrails: business hours, retry cap, alternate venues + s
     expect(orch.getErrand(zeroRetry.errandId)?.state).toBe("unanswered");
   });
 
+  test("a scheduled call whose model cannot run is not dialed and tells the owner why", async () => {
+    const control = new FakePhoneLineControl();
+    const refused = "No call was placed. Synthetic reason.";
+    const model = { instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] };
+    let choice: { model: typeof model } | { refused: string } = { model };
+    let now = new Date("2026-12-21T09:05:00.000Z");
+    const orch = new OutboundErrandOrchestrator({
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: control,
+      businessCallModel: async () => choice,
+      schedulerIntervalMs: 0,
+      now: () => now,
+    });
+    cleanups.push(() => orch.close());
+    const first = await orch.executeOutboundErrand("owner-1", {
+      goal: "Order bike tube",
+      venueName: "Taller Norte",
+      phoneNumber: REPAIR_SHOP_NUMBER,
+      policy: { maxRetryAttempts: 2 },
+    });
+    expect(orch.pendingCalls()[0]?.callModel).toEqual(model);
+    await orch.handlePhoneCallEnded({ errandId: first.errandId, connected: false });
+    expect(orch.getErrand(first.errandId)?.state).toBe("scheduled_retry");
+
+    choice = { refused };
+    now = new Date("2026-12-21T09:25:00.000Z");
+    expect((await orch.processScheduledWork(now)).retriedErrandIds).toEqual([]);
+    expect(control.placeCalls).toEqual([REPAIR_SHOP_NUMBER]);
+    expect(orch.pendingCalls()).toEqual([]);
+    expect(orch.getErrand(first.errandId)).toMatchObject({
+      state: "awaiting_owner_input",
+      pendingQuestion: refused,
+      nextRetryAt: null,
+      retryCount: 0,
+    });
+    expect(orch.store.listInboxItems({ nowIso: now.toISOString() })).toContainEqual(
+      expect.objectContaining({ title: "Taller Norte — Not called", summary: refused }),
+    );
+    // It waits for the owner and does not dial by itself once the model is back.
+    choice = { model };
+    now = new Date("2026-12-21T10:00:00.000Z");
+    await orch.processScheduledWork(now);
+    expect(control.placeCalls).toHaveLength(1);
+  });
+
   test("delayed business-hours first dial records command_timeout after dispatch without redialing across three scheduler ticks and keeps late-pickup correlation", async () => {
     const control = new FakePhoneLineControl();
     let now = new Date("2026-12-19T20:30:00.000Z"); // Saturday 20:30 UTC (closed)

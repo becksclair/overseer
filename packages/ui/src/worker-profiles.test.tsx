@@ -94,7 +94,7 @@ test("shows every kind of work, what is unavailable and what was spent", async (
   for (const text of ["Everyday work", "Investigations", "Complex optimization", "Business calls"])
     expect(html).toContain(text);
   expect(html).toContain("claude-sonnet-5-6 (not available)");
-  expect(html).toContain("No call uses it yet");
+  expect(html).toContain("A change applies to the next");
   expect(html).toContain("1.24 used this month");
 });
 

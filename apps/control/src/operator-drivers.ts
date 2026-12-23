@@ -203,6 +203,8 @@ export type BrainDriver = {
   model: string;
   /** Other models new chats may choose in Settings, checked again for each use. */
   alternatives?: () => BrainModel[];
+  /** The speed a model's requests ask for now, from the environment or Settings. */
+  speed?: NonNullable<BrainOperatorOptions["speed"]>;
   foreground?: {
     provider: typeof FOREGROUND_PROVIDER | typeof ANTHROPIC_PROVIDER;
     model: string;
@@ -368,6 +370,7 @@ export function brainFromEnvironment(
     return {
       manager,
       alternatives,
+      speed,
       model: DEFAULT_BRAIN_MODEL,
       foreground: { provider: ANTHROPIC_PROVIDER, model: selected },
     };
@@ -375,10 +378,11 @@ export function brainFromEnvironment(
     ? {
         manager,
         alternatives,
+        speed,
         model: DEFAULT_BRAIN_MODEL,
         foreground: { provider: FOREGROUND_PROVIDER, model: selected },
       }
-    : { manager, alternatives, model: selected || DEFAULT_BRAIN_MODEL };
+    : { manager, alternatives, speed, model: selected || DEFAULT_BRAIN_MODEL };
 }
 
 /** An environment speed is fixed for a test or benchmark, so it wins over the saved one. */
@@ -609,14 +613,14 @@ export class OperatorDrivers implements OperatorManagerContract {
     threadGeneration: number,
     model: OperatorModelSelection,
     runtimeMode: OperatorThreadMode,
-    options?: { trustTier?: TrustTier },
+    options?: { trustTier?: TrustTier; exact?: boolean },
   ): Promise<OperatorContract> {
     if (this.#generationDriver(voiceSessionId, threadGeneration) !== "brain") {
       return Promise.reject(
         new OperatorBackendError("No active Brain generation for this session"),
       );
     }
-    const brainModel = this.brainSelection(model);
+    const brainModel = options?.exact ? model : this.brainSelection(model);
     return this.#brain.create(voiceSessionId, threadGeneration, brainModel, runtimeMode, options);
   }
 

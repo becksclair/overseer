@@ -143,7 +143,12 @@ export function WorkerProfilesPanel({
             return (
               <fieldset key={id} disabled={busy} data-profile={id}>
                 <legend>{names[id]}</legend>
-                {id === "business-calls" && <small>Saved for later. No call uses it yet.</small>}
+                {id === "business-calls" && (
+                  <small>
+                    For calls your assistant places to a business. A change applies to the next
+                    call. If this model can’t run, no call is placed.
+                  </small>
+                )}
                 <label>
                   Model
                   <select
@@ -225,7 +230,7 @@ export function WorkerProfilesPanel({
             />
             <small>
               ${saved.spentUsd.toFixed(2)} used this month on models billed by use. A worker that is
-              already running can finish over the limit.
+              already running can finish over the limit. Business calls are not limited.
             </small>
           </label>
           <div className="standing-actions">

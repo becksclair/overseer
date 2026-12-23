@@ -40,6 +40,7 @@ import { openingReads, readAhead, type EarlyReads } from "./desktop-ahead.ts";
 import { bindDesktop } from "./desktop-binding.ts";
 import type { DesktopFiles } from "./desktop-files.ts";
 import { createDesktopPhrases } from "./desktop-phrases.ts";
+import type { BusinessCallModels } from "./business-calls.ts";
 import type { CameraSessions } from "./camera-sessions.ts";
 import { summarizeFramePose, type SpatialTraceRing } from "./analysis-spatial-trace.ts";
 import { LiveForkRegistry } from "./live-fork-registry.ts";
@@ -912,6 +913,8 @@ export type OperatorRuntimeOptions = Omit<
    * every later prompt of that task reuses the stored choice.
    */
   taskEffort?: TaskEffortOptions;
+  /** The model each call that Kate places to a business is held to. */
+  businessCalls?: BusinessCallModels;
   fetchLocalWeather?: typeof fetchLocalWeather;
 };
 
@@ -3560,12 +3563,15 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const creation = (async () => {
       const settings = ledger.sessionSettings(sessionId).desired;
       const trustTier = sessionTrustTier(sessionId);
+      const callModel = options.businessCalls?.model(sessionId);
       const operator = await options.operators.create(
         sessionId,
         generation.threadGeneration,
-        operatorModel(settings, ledger.brainEffort(sessionId)),
+        callModel ?? operatorModel(settings, ledger.brainEffort(sessionId)),
         settings.operator.runtime_mode,
-        trustTier !== "owner" ? { trustTier } : undefined,
+        trustTier !== "owner" || callModel
+          ? { ...(trustTier !== "owner" && { trustTier }), ...(callModel && { exact: true }) }
+          : undefined,
       );
       const discard = () =>
         options.operators.discard(operator).catch((error) => options.onError?.(error));
@@ -3712,7 +3718,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
 
   /** The effort the task's stored choice gives a prompt to `operator`, if any. */
   const taskEffort = (task: TaskDispatch, operator: OperatorContract) =>
-    driverOf(operator.target) === "brain"
+    driverOf(operator.target) === "brain" && !options.businessCalls?.model(task.sessionId)
       ? (storedEffort(effortChoices.lookup(task.commandId), operator.target.model) ??
         brainEffortOverride(operator.target.model, ledger.brainEffort(task.sessionId)))
       : undefined;
@@ -3732,7 +3738,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     isCurrent: () => boolean,
   ): Promise<boolean> => {
     const config = options.taskEffort;
-    if (!config || driverOf(operator.target) !== "brain" || ledger.brainEffort(claimed.sessionId))
+    if (
+      !config ||
+      driverOf(operator.target) !== "brain" ||
+      ledger.brainEffort(claimed.sessionId) ||
+      options.businessCalls?.model(claimed.sessionId)
+    )
       return true;
     const candidates = applicableCandidates(config.selection, operator.target.model);
     if (!candidates) return true;
@@ -4913,6 +4924,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   let phraseSettled: Promise<unknown> | undefined;
   /** The Brain model a chat's first task will run on. */
   const unboundBrainModel = (sessionId: string) =>
+    options.businessCalls?.model(sessionId) ??
     options.operators.brainSelection?.(operatorModel(ledger.sessionSettings(sessionId).desired));
   const desktopAccess = options.desktop
     ? new DesktopAccess({
@@ -7294,6 +7306,26 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                         }
                       : {}),
                   });
+                  // A call that Kate places runs on the model it was placed with. A simulated call
+                  // brings only a brief, so its model is read here. A call whose thread was already
+                  // created stays on that thread's model.
+                  const { businessCalls } = options;
+                  if (
+                    businessCalls &&
+                    (claimedErrand
+                      ? claimedErrand.kind === "errand"
+                      : outboundBrief &&
+                        effectiveInitDirection === "outbound" &&
+                        sessionTrustTier(sessionId) !== "owner") &&
+                    !businessCalls.model(sessionId) &&
+                    !ledger.operatorBinding(sessionId)
+                  ) {
+                    const chosen = claimedErrand?.callModel
+                      ? { model: claimedErrand.callModel }
+                      : await businessCalls.resolve();
+                    if ("refused" in chosen) throw new Error(chosen.refused);
+                    businessCalls.start(sessionId, chosen.model, claimedErrand?.errandId);
+                  }
                   if (
                     sessionTrustTier(sessionId) !== "owner" &&
                     !phoneCallMeta.get(sessionId)?.personaIdOverride &&
@@ -8463,6 +8495,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       sessionPlans: sharedSessionPlans,
       judgeCallback: options.judgeCallback,
       judgeErrand: options.judgeErrand,
+      ...(options.businessCalls && {
+        businessCallModel: () => options.businessCalls!.resolve(),
+      }),
       store: ledger.phoneErrands,
       getPhoneLineSettings: () => ledger.phoneLineSettings(),
       phoneLineControl: options.phoneLineControl ?? service.phoneLineControl,
@@ -10086,11 +10121,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     }
   }
 
-  /** Whether this session may hold what its background workers found. */
-  function canHoldWorkerResults(sessionId: string) {
-    return canPeekContext(sessionId) && !isPublicPersona(ledger.personaSnapshot(sessionId));
-  }
-
   /** Results of background workers. Only what changed since the last look reaches her. */
   function noteWorkerResults({ sessionId, locale, slots }: CallAmbient) {
     const workers = options.brainSubagents;
@@ -10100,7 +10130,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     slots.update(
       workerResultState(results, {
         locale,
-        ...(results && { isCurrent: () => canHoldWorkerResults(sessionId) }),
+        ...(results && { isCurrent: () => canPeekContext(sessionId) }),
       }),
     );
   }
@@ -12280,7 +12310,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         [...openAiConnections.values()].some((connection) => connection.state === "ready")
       );
     },
-    canHoldWorkerResults,
+    /** Whether this session may hold what its background workers found. */
+    canHoldWorkerResults: canPeekContext,
     /** A worker finished, was corrected or lost access to what it read. */
     workerResultsChanged(sessionId: string) {
       const ambient = openAiConnections.get(sessionId)?.ambient;

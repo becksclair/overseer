@@ -123,6 +123,7 @@ import {
 import { runEffortSchema } from "../packages/operator-contract/src/index.ts";
 import { sessionChannelSchema, type SessionChannel } from "../apps/control/src/session-channel.ts";
 import { ANALYSIS_V2_SCENES } from "./analysis-v2-scenes.ts";
+import { businessCallRecords } from "../apps/control/src/business-calls.ts";
 import { UsageStore } from "../apps/control/src/usage-store.ts";
 import { freePort } from "../packages/test-support/src/index.ts";
 
@@ -3440,6 +3441,20 @@ export async function placeCall(
         });
       } catch (error) {
         report.brainEvidenceError = error instanceof Error ? error.message : String(error);
+      }
+    }
+    if (selected.callDirection === "outbound" && resolvedOutboundBrief) {
+      // What the daemon asked the provider for on this call and what the provider named, as it
+      // recorded them. The environment names only the owner's own Brain.
+      try {
+        const callLedger = new Database(database, { readonly: true });
+        try {
+          report.businessCalls = businessCallRecords(callLedger);
+        } finally {
+          callLedger.close();
+        }
+      } catch (error) {
+        report.businessCallsError = error instanceof Error ? error.message : String(error);
       }
     }
     if (options?.webEvidence && options.isolatedHome) {

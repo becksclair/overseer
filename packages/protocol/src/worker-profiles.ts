@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-/** The kinds of work Kate can hand over. `business-calls` is saved for later and nothing reads it. */
+/** The kinds of work with their own model. `business-calls` runs the calls Kate places to a business. */
 export const WORKER_PROFILE_IDS = [
   "everyday",
   "investigator",

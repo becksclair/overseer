@@ -1,5 +1,6 @@
 import type { BrainOperatorManager } from "@overseer/brain-operator";
 import type {
+  BrainSpeed,
   OperatorContract,
   OperatorModelSelection,
   OperatorToolBinding,
@@ -217,6 +218,8 @@ export type BrainSubagentCoordinatorOptions = {
   allowResults?: (voiceSessionId: string) => boolean;
   /** The models this daemon has credentials for. Without it no profile can run. */
   brainChoices?: () => readonly BrainChoice[];
+  /** The speed the owner's own chats on a model ask for now. */
+  brainSpeed?: (model: string) => BrainSpeed | undefined;
 };
 
 type CachedPluginInventoryEntry = {
@@ -503,6 +506,7 @@ export class BrainSubagentCoordinator {
       options.store.database,
       this.results,
       options.brainChoices ?? (() => []),
+      options.brainSpeed,
     );
   }
 

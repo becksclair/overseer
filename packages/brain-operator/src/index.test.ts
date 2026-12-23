@@ -12889,6 +12889,35 @@ describe("a run's own effort", () => {
     ]);
   });
 
+  test("a thread with its own speed keeps it, and reports what the provider named", async () => {
+    const usage: BrainUsageEvent[] = [];
+    let saved: BrainSpeed = "ultrafast";
+    const { fixture, manager } = await setup({
+      onUsage: (event) => void usage.push(event),
+      speed: () => saved,
+    });
+    fixture.reportTier("default", "medium", "served-model");
+    for (const [index, own] of (["priority", "standard"] as const).entries()) {
+      const options = [
+        { id: "reasoningEffort", value: "low" },
+        { id: "serviceTier", value: own },
+      ];
+      const operator = await manager.create(`call-${index}`, 1, { ...MODEL, options });
+      await runOnce(operator, `a-${index}`);
+      saved = "priority";
+      await runOnce(operator, `b-${index}`);
+    }
+    expect(fixture.requests.map((r) => [r.serviceTier, r.reasoningEffort])).toEqual([
+      ["priority", "low"],
+      ["priority", "low"],
+      [undefined, "low"],
+      [undefined, "low"],
+    ]);
+    expect(
+      usage.map((event) => [event.reportedModel, event.reportedServiceTier, event.reportedEffort]),
+    ).toEqual(Array.from({ length: 4 }, () => ["served-model", "default", "medium"]));
+  });
+
   test("a steer and a tool call continue at their run's effort; a queued prompt runs at its own", async () => {
     const { fixture, operator } = await effortSetup();
     // The first run's request waits until the steer and both queued prompts are accepted.

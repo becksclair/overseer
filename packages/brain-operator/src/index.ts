@@ -44,6 +44,7 @@ import {
   consumeComputerObservation,
   currentModelToolName,
   idleAbortEventId,
+  isBrainSpeed,
   OperatorBackendError,
   OperatorUnavailableError,
   REDACTED_PASSPHRASE_MARKER,
@@ -183,20 +184,36 @@ type UsageCall = OperatorDispatchContext["usageCall"];
 const usageCall = new AsyncLocalStorage<UsageCall>();
 
 // Pi populates usage.cost from its own rate table. Only an explicit provider fee is reported.
+/** What a provider named in one answer. */
+type Served = { model?: string; tier?: string; effort?: string };
+
 function observeFee(
   options: SimpleStreamOptions,
   record: (usd: number) => void,
-  recordTier?: (tier: string) => void,
+  recordServed?: (served: Served) => void,
 ) {
   const previous = options.onProviderStreamEvent;
   options.onProviderStreamEvent = (event, model) => {
     const data = event as {
       cost_usd?: unknown;
       usage?: { cost_usd?: unknown };
-      response?: { service_tier?: unknown };
+      // Where the Completions, Anthropic and Responses APIs name the model.
+      model?: unknown;
+      message?: { model?: unknown };
+      response?: {
+        model?: unknown;
+        service_tier?: unknown;
+        reasoning?: { effort?: unknown } | null;
+      };
     } | null;
     const tier = data?.response?.service_tier;
-    if (typeof tier === "string") recordTier?.(tier.slice(0, 32));
+    const effort = data?.response?.reasoning?.effort;
+    const named = data?.response?.model ?? data?.message?.model ?? data?.model;
+    recordServed?.({
+      ...(typeof named === "string" && { model: named.slice(0, 128) }),
+      ...(typeof tier === "string" && { tier: tier.slice(0, 32) }),
+      ...(typeof effort === "string" && { effort: effort.slice(0, 32) }),
+    });
     const usd = data?.usage?.cost_usd ?? data?.cost_usd;
     if (typeof usd === "number" && Number.isFinite(usd) && usd >= 0) record(usd);
     return previous?.(event, model);
@@ -216,6 +233,10 @@ export type BrainUsageEvent = {
   serviceTier?: string;
   /** The tier the provider named in its answer. It can differ from the one requested. */
   reportedServiceTier?: string;
+  /** The effort the provider named in its answer. */
+  reportedEffort?: string;
+  /** The model the provider named in its answer, also when it is the one requested. */
+  reportedModel?: string;
   providerSessionId: string;
   inputTokens: number;
   cachedInputTokens: number;
@@ -647,6 +668,9 @@ export class BrainOperatorManager implements OperatorManagerContract {
     if (maxTurns !== undefined && (!Number.isInteger(maxTurns) || maxTurns < 1)) {
       throw new OperatorBackendError("maxTurns must be a positive integer");
     }
+    // A thread that was given its own speed keeps it. Others follow Settings on each request.
+    const own = model.options.find(({ id }) => id === "serviceTier")?.value;
+    const speed = () => (isBrainSpeed(own) ? own : this.#options.speed?.(model.model));
     // From here to the insert nothing awaits, so concurrent opens share one operator.
     const operator = new BrainOperator(
       { projectId: this.projectId, threadId, model },
@@ -673,12 +697,12 @@ export class BrainOperatorManager implements OperatorManagerContract {
           ? (claude?.fetchWhile(admit) ?? admittedFetch(admit, keyed?.fetch ?? pinned))
           : (keyed?.fetch ?? pinned),
         ...(keyed && { streamOptions: keyed.streamOptions, efforts: keyed.efforts }),
-        ...(fireworks && { serviceTier: () => fireworksTier(this.#options.speed?.(model.model)) }),
+        ...(fireworks && { serviceTier: () => fireworksTier(speed()) }),
         ...(model.instanceId === BRAIN_PROVIDER &&
           usageSurfaceForThread(threadId) === "brain" && {
             serviceTier: () => {
-              const speed = this.#options.speed?.(model.model);
-              return speed === "standard" ? undefined : speed;
+              const asked = speed();
+              return asked === "standard" ? undefined : asked;
             },
           }),
         // A worker carries its own request, so the owner's speed for chats does not reach it.
@@ -816,10 +840,11 @@ export class BrainOperatorManager implements OperatorManagerContract {
   }
 
   /** Pre-turn auth (ADR 0001): a missing credential or failed refresh means nothing is sent. */
-  async #checkAuth(
-    signal: AbortSignal | undefined,
+  /** Why a request to `provider` could not be sent now. It changes nothing about the owner's Brain. */
+  async unavailable(
     provider: string,
     model?: string,
+    signal?: AbortSignal,
   ): Promise<OperatorUnavailableReason | undefined> {
     const [models, ambient] =
       provider === FOREGROUND_PROVIDER
@@ -830,8 +855,15 @@ export class BrainOperatorManager implements OperatorManagerContract {
               anthropicAmbientSettings(),
             ]
           : [this.#models, []];
-    const reason =
-      ambient.length > 0 ? "credential-invalid" : await checkProviderAuth(models, provider, signal);
+    return ambient.length > 0 ? "credential-invalid" : checkProviderAuth(models, provider, signal);
+  }
+
+  async #checkAuth(
+    signal: AbortSignal | undefined,
+    provider: string,
+    model?: string,
+  ): Promise<OperatorUnavailableReason | undefined> {
+    const reason = await this.unavailable(provider, model, signal);
     // A caller that stopped waiting learned nothing about the provider's availability.
     signal?.throwIfAborted();
     this.#availability = reason ? { status: "unavailable", reason } : { status: "available" };
@@ -1332,7 +1364,7 @@ class BrainOperator implements OperatorContract {
   readonly #commands = new WeakMap<AgentMessage, string>();
   readonly #usageCalls = new WeakMap<AgentMessage, UsageCall>();
   #reportedCostUsd?: number;
-  #reportedTier: string | undefined;
+  #served: Served = {};
   #requestTier?: BrainSpeed;
   /** 1-based sequence of each committed message in the thread's full raw history. */
   readonly #messageSequences = new WeakMap<AgentMessage, number>();
@@ -1544,15 +1576,15 @@ class BrainOperator implements OperatorContract {
             ...deps.budget?.request(m.maxTokens, options?.maxTokens),
           } as typeof options;
           this.#reportedCostUsd = undefined;
-          this.#reportedTier = undefined;
+          this.#served = {};
           if (streamOptions)
             observeFee(
               streamOptions,
               (usd) => {
                 this.#reportedCostUsd = usd;
               },
-              (tier) => {
-                this.#reportedTier = tier;
+              (served) => {
+                Object.assign(this.#served, served);
               },
             );
           if (this.#observation) {
@@ -2564,8 +2596,11 @@ class BrainOperator implements OperatorContract {
       model: message.model || this.#deps.model.id,
       ...(message.responseModel ? { servedModel: message.responseModel } : {}),
       ...(serviceTier && { serviceTier }),
-      ...(surface !== "compaction" &&
-        this.#reportedTier && { reportedServiceTier: this.#reportedTier }),
+      ...(surface !== "compaction" && {
+        ...(this.#served.tier && { reportedServiceTier: this.#served.tier }),
+        ...(this.#served.effort && { reportedEffort: this.#served.effort }),
+        ...(this.#served.model && { reportedModel: this.#served.model }),
+      }),
       providerSessionId: this.#sessionId,
       inputTokens: usage?.input ?? 0,
       cachedInputTokens: usage?.cacheRead ?? 0,

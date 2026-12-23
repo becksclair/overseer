@@ -334,7 +334,7 @@ async function proveWorkerModels(page, port) {
   };
 
   await open();
-  assert.match(await profile("business-calls").innerText(), /No call uses it yet/);
+  assert.match(await profile("business-calls").innerText(), /A change applies to the next call/);
   await shot("workers");
   await profile("business-calls").scrollIntoViewIfNeeded();
   await shot("workers-business-calls");

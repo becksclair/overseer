@@ -1,6 +1,6 @@
 # Worker results and worker models
 
-Prototype. It is not released, and Bex's hold on model routing still applies.
+Prototype. It is not released.
 
 A background worker reads the bulky material and returns a short result. Kate keeps the result, uses
 it as her answer and goes back to the worker for a detail it left out. Settings decide which model
@@ -65,12 +65,12 @@ workers answer in plain text, as they did before.
 Settings → Worker models, shared by Mac, iPad and Android through
 `GET` and `PUT /v1/settings/worker-profiles`.
 
-| Profile              | Default                               | Billing      |
-| -------------------- | ------------------------------------- | ------------ |
-| Everyday work        | DeepSeek V4.1 Flash, Low              | By use       |
-| Investigations       | GPT-6.1 Terra, Medium, Fast requested | ChatGPT plan |
-| Complex optimization | Claude Sonnet 5.6, Medium             | By use       |
-| Business calls       | GPT-6.1 Terra, Low, Fast requested    | ChatGPT plan |
+| Profile              | Default                               | Billing                          |
+| -------------------- | ------------------------------------- | -------------------------------- |
+| Everyday work        | DeepSeek V4.1 Flash, Low              | By use                           |
+| Investigations       | GPT-6.1 Terra, Medium, Fast requested | ChatGPT plan                     |
+| Complex optimization | Claude Sonnet 5.6, Medium             | By use, on the Anthropic API key |
+| Business calls       | GPT-6.1 Terra, Low, Fast requested    | ChatGPT plan                     |
 
 Kate reads each description with its model, effort and billing, and chooses with
 `spawn_agent({ profile })`. No code looks at the wording of a request. Without a profile, the usual
@@ -83,15 +83,47 @@ because a worker cannot be relied on to hand such a job over.
   checked before each turn, so a running worker can finish over it. The default is no limit.
 - The requested tier and the tier the provider reports are stored separately. Codex can report
   `default` for a priority request that did run faster.
-- **Business calls is only a saved setting.** No call reads it.
 - A plugin skill that names its own model or effort still overrides the profile for that turn.
+
+## Business calls
+
+A call that Kate places to a business runs on the Business calls profile. Her own Brain keeps its
+model. The voice on the line is unchanged too: the profile decides which Brain model works for it.
+
+- **Read once.** The model, effort and speed are read just before dialing and kept for that call. A
+  phone that reconnects, a daemon restart or a change in Settings does not move it. A redial is a new
+  call and reads Settings again.
+- **Refused, not replaced.** If the model has no credential, its sign-in has expired or it does not
+  offer the saved effort, nothing is dialed and Kate gets the reason. A refused retry waits for the
+  owner with the reason on the errand and in the phone inbox. An exhausted plan limit is only known
+  once a request is sent, so it can still fail during a call. No other model is tried then either.
+- **No extra context.** The profile names a model and nothing else. The call has the brief it had
+  before, and what it may agree to has not changed.
+- **No monthly limit.** The limit covers workers. It never stops a call.
+
+These stay on Kate's own model, as before: inbound calls, including a business calling back, the
+callback that brings the owner a question, a call Kate did not place, and a call already in progress
+when a version with this change starts.
+
+`business_call_models` in the ledger has one row for each such call: the errand, the provider, model,
+effort and tier that were requested, and the models, efforts and tiers the provider named. A
+simulated call copies the same record to `businessCalls` in its `report.json`. It has no transcript
+and no key. `usage_events` has the tokens of each request, and `phone_errands` with
+`phone_inbox_items` has the outcome and what stayed open.
+
+Codex can name another effort than the one requested, because it reports the thread's default while
+the chosen effort travels with each turn.
 
 ## What is proven
 
 Tests with synthetic workers and a loopback provider cover delivery by all three paths, every
 outcome, correction, staleness, compaction, revoked access, reopening after a restart, the settings,
-the limit and both tiers. The settings page was rendered in Chromium with the desktop and Android
-styles, in light and dark.
+the limit and both tiers. Business calls run through the real runtime and Brain against loopback
+providers: the model, effort and tier on the request, a change during a call, reconnecting, a
+restart, a refusal before dialing, and Kate's own Brain staying on another model.
+
+The settings page was opened in the Android app on an emulator, in light and dark, with a save, a
+refused save and a change made on another device.
 
 ## What is not
 
@@ -100,7 +132,7 @@ styles, in light and dark.
   result was ignored and one empty result left a request unhandled. The wording addresses both cases
   and the evidence is still to come.
 - **No live call was placed**, so nobody has listened to how she uses a result.
-- **The Android and iPad bridges were not compiled**, and the page was not opened in the native apps.
+- **The iPad app was compiled for the simulator**, but nobody has used the page in it.
 - **General workers have no tools for reading.** Kate still has to paste local material into the
   request, so the saving applies to plugin workers and to follow-ups. Giving general workers read
   access widens what they can reach and is a separate decision.

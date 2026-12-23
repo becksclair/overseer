@@ -1,6 +1,10 @@
 import type { Database } from "bun:sqlite";
 import { ANTHROPIC_PROVIDER, BRAIN_PROVIDER, FOREGROUND_PROVIDER } from "@overseer/brain-operator";
-import { FIREWORKS_BRAIN_MODEL, type OperatorModelSelection } from "@overseer/operator-contract";
+import {
+  FIREWORKS_BRAIN_MODEL,
+  type BrainSpeed,
+  type OperatorModelSelection,
+} from "@overseer/operator-contract";
 import {
   workerProfileSettingsSchema,
   type BrainChoice,
@@ -11,7 +15,7 @@ import {
 } from "@overseer/protocol";
 import type { WorkerResultStore } from "./worker-results.ts";
 
-/** What Kate may choose. The business-call profile is a saved setting and no worker runs on it. */
+/** What Kate may choose for a worker. The business-call profile runs calls, never a worker. */
 export const SPAWN_PROFILE_IDS = ["everyday", "investigator", "optimizer"] as const;
 export type SpawnProfileId = (typeof SPAWN_PROFILE_IDS)[number];
 
@@ -48,7 +52,7 @@ export const DEFAULT_WORKER_PROFILES: WorkerProfileSettings = {
     },
     {
       id: "business-calls",
-      description: "Calls to businesses, for that call only. Saved for later: no call uses it yet.",
+      description: "Calls that Kate places to a business, for that call only.",
       provider: BRAIN_PROVIDER,
       model: "gpt-6.1-terra",
       effort: "low",
@@ -62,6 +66,12 @@ export type ResolvedProfile = {
   model: OperatorModelSelection;
   requestedTier?: "priority";
 };
+
+/** The model for one call to a business, or why that call is not placed. */
+export type BusinessCallChoice = { model: OperatorModelSelection } | { refused: string };
+
+export const notPlaced = (reason: string) =>
+  `No call was placed, because the model for business calls cannot run. ${reason} The owner can choose another in Settings, under Worker models.`;
 
 function modelChoice({ provider, model, model_label, effort, speeds }: BrainChoice) {
   return {
@@ -85,6 +95,8 @@ export class WorkerProfileSettingsStore {
     private readonly database: Database,
     private readonly results: Pick<WorkerResultStore, "spentUsd">,
     private readonly brainChoices: () => readonly BrainChoice[],
+    /** The speed the owner's own chats on a Fireworks model ask for now. */
+    private readonly brainSpeed: (model: string) => BrainSpeed | undefined = () => undefined,
   ) {}
 
   /** Created on first use, as the worker runs are. */
@@ -168,6 +180,36 @@ export class WorkerProfileSettingsStore {
         ],
       },
       ...(fast && { requestedTier: "priority" as const }),
+    };
+  }
+
+  /**
+   * The model for a call to a business placed now, or why it cannot be placed. The speed is always
+   * named where the provider has one, so a later change in Settings cannot reach a started call.
+   * The monthly limit covers workers only and does not stop a call.
+   */
+  businessCall(): BusinessCallChoice {
+    const profile = this.settings().profiles.find(({ id }) => id === "business-calls")!;
+    const refused = unavailable(profile, this.choices());
+    if (refused) return { refused: notPlaced(refused) };
+    const { provider, model, effort, fast } = profile;
+    const speed =
+      provider === BRAIN_PROVIDER
+        ? fast
+          ? "priority"
+          : "standard"
+        : provider === FOREGROUND_PROVIDER
+          ? (this.brainSpeed(model) ?? "ultrafast")
+          : undefined;
+    return {
+      model: {
+        instanceId: provider,
+        model,
+        options: [
+          { id: "reasoningEffort", value: effort },
+          ...(speed ? [{ id: "serviceTier", value: speed }] : []),
+        ],
+      },
     };
   }
 
