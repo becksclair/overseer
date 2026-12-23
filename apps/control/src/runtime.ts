@@ -5278,13 +5278,18 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   const phrases = createDesktopPhrases();
   /** A withdrawn phrase ends its task at once, while its last input can still be returning. */
   let phraseSettled: Promise<unknown> | undefined;
+  /** The Brain model a chat's first task will run on. */
+  const unboundBrainModel = (sessionId: string) =>
+    options.operators.brainSelection?.(operatorModel(ledger.sessionSettings(sessionId).desired));
   const desktopAccess = options.desktop
     ? new DesktopAccess({
         preview: options.desktop.preview,
         available(sessionId) {
           if (closing || !options.desktop?.installed()) return false;
           const binding = ledger.operatorBinding(sessionId);
-          return !binding || allowsWindowObservation(targetFromBinding(binding));
+          if (binding) return allowsWindowObservation(targetFromBinding(binding));
+          const model = unboundBrainModel(sessionId);
+          return !model || isForegroundSelection(model);
         },
         invalidate(sessionId) {
           options.openAiRealtime?.clearVisualSnapshot?.({
@@ -6610,9 +6615,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         if (generation?.driver === "brain") {
           const selected = binding
             ? targetFromBinding(binding).model
-            : options.operators.brainSelection?.(
-                operatorModel(ledger.sessionSettings(sessionId).desired),
-              );
+            : unboundBrainModel(sessionId);
           if (!selected) throw new Error("Brain model selection is unavailable");
           const current = modelChoice(selected);
           const capability = brainCapabilitiesFor(current.instanceId, current.model);

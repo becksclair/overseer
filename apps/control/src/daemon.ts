@@ -1335,22 +1335,24 @@ async function startDaemon(
       console.error("Phone-call learning unavailable; continuing without lessons");
     }
   }
-  // Computer use checks its images on the Fireworks request, so a Claude Brain runs without it.
-  const computerUse = brain.foreground?.provider === FOREGROUND_PROVIDER;
+  // Computer use checks its images on the Fireworks request, so no other provider runs it.
+  const computerUse = () =>
+    operators.brainChoices().some(({ provider }) => provider === FOREGROUND_PROVIDER);
   const runtime = await createOperatorRuntime({
     phoneCallLearning,
     // A packaged Mac never falls back to the separate snapshot model, even when
     // this configuration or an existing generation cannot use the foreground route.
     desktop: localDesktop
       ? {
-          installed: () => computerUse && existsSync(join(homedir(), ".local/bin/sky-cua-client")),
+          installed: () =>
+            existsSync(join(homedir(), ".local/bin/sky-cua-client")) && computerUse(),
           open: () => createSkyDesktop(process.env),
           files: (run) => openFinderFiles(process.env, run),
           preview: createDesktopPreview(),
         }
       : undefined,
-    resolveWindowCapture:
-      localDesktop && computerUse ? () => desktopWindowObservation(process.env) : undefined,
+    resolveWindowCapture: () =>
+      localDesktop && computerUse() ? desktopWindowObservation(process.env) : undefined,
     operators,
     t3Inspector: t3Operators.readOnlyInspector(),
     openAiRealtime,

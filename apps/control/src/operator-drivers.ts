@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { statSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import {
   ANTHROPIC_PROVIDER,
@@ -200,8 +200,8 @@ export type BrainModel = { provider: string; model: string };
 export type BrainDriver = {
   manager: BrainOperatorManager;
   model: string;
-  /** Other models new chats may choose in Settings. */
-  alternatives?: BrainModel[];
+  /** Other models new chats may choose in Settings, checked again for each use. */
+  alternatives?: () => BrainModel[];
   foreground?: {
     provider: typeof FOREGROUND_PROVIDER | typeof ANTHROPIC_PROVIDER;
     model: string;
@@ -362,7 +362,7 @@ export function brainFromEnvironment(
     ...(environment.OVERSEER_BRAIN_BASE_URL && { baseUrl: environment.OVERSEER_BRAIN_BASE_URL }),
     speed,
   });
-  const alternatives = brainAlternatives(environment, fireworksKeyFile, anthropicKeyFile);
+  const alternatives = () => brainAlternatives(environment, fireworksKeyFile);
   if (isClaudeBrainModel(selected))
     return {
       manager,
@@ -420,25 +420,39 @@ function brainSpeeds(model: string): BrainChoice["speeds"] {
   ];
 }
 
+/** Whether a key file holds a credential now. Each request still checks the file itself. */
+function holdsCredential(file: string | undefined, provider: string): boolean {
+  if (!file) return false;
+  try {
+    const text = readFileSync(file, "utf8").trim();
+    return provider === FOREGROUND_PROVIDER ? text !== "" : !!JSON.parse(text)?.[provider];
+  } catch {
+    return false;
+  }
+}
+
 /** Every model this daemon's credentials can run for new chats, besides the configured one. */
 function brainAlternatives(
   environment: NodeJS.ProcessEnv,
   fireworksKeyFile: string | undefined,
-  anthropicKeyFile: string | undefined,
 ): BrainModel[] {
   // A loopback endpoint belongs to the configured model alone.
   if (environment.OVERSEER_BRAIN_BASE_URL) return [];
   const claude = () => {
     try {
       const checked = { ...environment, OVERSEER_BRAIN_MODEL: CLAUDE_BRAIN_MODELS[0] };
-      return !!anthropicKeyFile && !!anthropicBrainKeyFromEnvironment(checked);
+      return holdsCredential(anthropicBrainKeyFromEnvironment(checked), ANTHROPIC_PROVIDER);
     } catch {
       return false;
     }
   };
   return [
-    ...(fireworksKeyFile ? [{ provider: FOREGROUND_PROVIDER, model: FIREWORKS_BRAIN_MODEL }] : []),
-    ...(environment.OVERSEER_BRAIN_CREDENTIALS
+    // A synthetic evaluation replaces the foreground provider and runs only its own model.
+    ...(isForegroundModel(FIREWORKS_BRAIN_MODEL) &&
+    holdsCredential(fireworksKeyFile, FOREGROUND_PROVIDER)
+      ? [{ provider: FOREGROUND_PROVIDER, model: FIREWORKS_BRAIN_MODEL }]
+      : []),
+    ...(holdsCredential(environment.OVERSEER_BRAIN_CREDENTIALS, BRAIN_PROVIDER)
       ? [{ provider: BRAIN_PROVIDER, model: DEFAULT_BRAIN_MODEL }]
       : []),
     ...(claude()
@@ -555,7 +569,8 @@ type Integrations = Pick<
 export class OperatorDrivers implements OperatorManagerContract {
   readonly #t3: Integrations;
   readonly #brain: BrainOperatorManager;
-  readonly #choices: BrainChoice[];
+  readonly #configured: BrainModel;
+  readonly #alternatives: () => BrainModel[];
   readonly #generationDriver: GenerationDriver;
 
   constructor(
@@ -570,21 +585,19 @@ export class OperatorDrivers implements OperatorManagerContract {
       throw new Error(`The brain manager must use project ${BRAIN_PROJECT_ID}`);
     this.#t3 = t3;
     this.#brain = brain.manager;
-    const configured = brain.foreground ?? { provider: BRAIN_PROVIDER, model: brain.model };
-    this.#choices = [
-      configured,
-      ...(brain.alternatives ?? []).filter(({ model }) => model !== configured.model),
-    ].map(brainChoice);
+    this.#configured = brain.foreground ?? { provider: BRAIN_PROVIDER, model: brain.model };
+    this.#alternatives = brain.alternatives ?? (() => []);
     this.#generationDriver = generationDriver;
   }
 
   /** What a new chat can run, with the daemon's configured model first. */
   brainChoices(): BrainChoice[] {
-    return this.#choices;
+    const others = this.#alternatives().filter(({ model }) => model !== this.#configured.model);
+    return [this.#configured, ...others].map(brainChoice);
   }
 
   #chosen(options = this.savedOptions?.() ?? []): BrainChoice {
-    return chosenBrain(options, this.#choices)!;
+    return chosenBrain(options, this.brainChoices())!;
   }
 
   create(

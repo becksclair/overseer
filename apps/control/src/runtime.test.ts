@@ -3265,6 +3265,40 @@ describe("operator runtime", () => {
     },
   );
 
+  test("a new chat offers Computer Use only when its saved model can run it", async () => {
+    let model = {
+      instanceId: "fireworks",
+      model: "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
+      options: [{ id: "reasoningEffort", value: "low" }],
+    };
+    const runtime = await createOperatorRuntime({
+      authenticate: () => ({ kind: "admin", ownedDesktop: true }),
+      operators: Object.assign(managerFor(new FakeOperator()), { brainSelection: () => model }),
+      openAiRealtime: new FakeOpenAiRealtime(),
+      desktop: {
+        installed: () => true,
+        open: () => undefined,
+        preview: { start() {}, stop() {}, latest: () => undefined },
+      },
+    });
+    try {
+      const offered = async (sessionId: string) => {
+        const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+        inbox.socket.send(
+          JSON.stringify({ type: "start", sessionId, provider: "openai", owner: "desktop" }),
+        );
+        const { available } = await inbox.type("computer-use.state");
+        inbox.socket.close();
+        return available;
+      };
+      expect(await offered("voice-1")).toBe(true);
+      model = { ...model, instanceId: "openai-codex", model: "gpt-6.1-terra" };
+      expect(await offered("voice-2")).toBe(false);
+    } finally {
+      await runtime.close();
+    }
+  });
+
   test("a packaged Mac without the native route never passes a window to the legacy model", async () => {
     const delivered: string[] = [];
     let inspections = 0;

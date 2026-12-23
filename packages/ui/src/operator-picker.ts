@@ -85,10 +85,13 @@ export function bindBrainDefaults(
   const picked = () => entries.find(({ id }) => id === fields.model.value);
   let reasoning: ReturnType<typeof operatorReasoningChoice>;
   const sync = () => {
+    // An effort picked but not yet saved survives a new model or speed that still offers it.
+    const unsaved = reasoning && fields.effort.value;
     const { choice, speed } = picked() ?? {};
     reasoning = operatorReasoningChoice(saved(), catalog, choice ?? brain);
     const efforts = (reasoning?.values ?? []).map((id) => ({ id, label: effortLabel(id) }));
-    fillSelect(fields.effort, efforts, reasoning?.value);
+    const kept = efforts.find(({ id }) => id === unsaved)?.id;
+    fillSelect(fields.effort, efforts, kept ?? reasoning?.value);
     fields.effort.disabled = !reasoning;
 
     const label = (choice ?? brain)?.model_label;

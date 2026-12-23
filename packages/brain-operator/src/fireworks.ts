@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { feature } from "bun:bundle";
 import type { DesktopAdapterRecord } from "./testing/desktop-provider-meter.ts";
 import type { guestExperiment } from "./testing/desktop-experiment.ts";
@@ -32,6 +33,13 @@ const evaluation: ReturnType<typeof guestExperiment> = feature("DESKTOP_COMPARIS
   : undefined;
 export const FOREGROUND_PROVIDER = evaluation?.provider ?? FIREWORKS_PROVIDER;
 export const FOREGROUND_MODEL = evaluation?.model ?? FIREWORKS_BRAIN_MODEL;
+
+/** The tier one request is sent and billed on. Set around the request, so both always agree. */
+export const requestTier = new AsyncLocalStorage<BrainSpeed | undefined>();
+/** Unset keeps the Ultrafast router. The comparison arm measures it, so it never leaves it. */
+export function fireworksTier(speed: BrainSpeed | undefined): BrainSpeed | undefined {
+  return evaluation || speed === "ultrafast" ? undefined : speed;
+}
 
 /** Synthetic evaluation permits exactly one arm. Production can also resume the earlier router. */
 export function isForegroundModel(id: string | undefined): boolean {
@@ -236,15 +244,8 @@ export function fireworksRoute(
   excluded: string[],
   baseUrl = ENDPOINT,
   id: string = FOREGROUND_MODEL,
-  /** Read for each request. Unset or `ultrafast` keeps the router. The rest cost less and are slower. */
-  speed?: () => BrainSpeed | undefined,
 ) {
   const model = foregroundModel(id, baseUrl);
-  const serviceTier = () => {
-    // The comparison arm measures the live router, so it never takes a cheaper tier.
-    const chosen = evaluation ? undefined : speed?.();
-    return chosen === "ultrafast" ? undefined : chosen;
-  };
   const allowedEfforts = new Set(providerModelEfforts(model));
   const models = createModels(
     keyFile
@@ -338,7 +339,7 @@ export function fireworksRoute(
               body.service_tier = "priority";
               body.store = false;
             } else body.context_length_exceeded_behavior = "error";
-            const tier = serviceTier();
+            const tier = requestTier.getStore();
             if (tier) {
               body.model = fireworksServedModel(id);
               if (tier !== "standard") body.service_tier = tier;
@@ -361,7 +362,6 @@ export function fireworksRoute(
   return {
     models,
     model,
-    serviceTier,
     fetch: fetchFor(),
     fetchFor,
     streamOptions: { maxTokens: MAX_OUTPUT, maxRetries: 0 },

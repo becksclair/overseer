@@ -8,6 +8,7 @@ import {
   foregroundCatalog,
   foregroundEfforts,
 } from "./fireworks.ts";
+import type { BrainSpeed } from "@overseer/operator-contract";
 import { requestedModel } from "./requested-model.ts";
 import { startCompletionsFixture } from "./testing/completions-fixture.ts";
 import { freshTestDirectory } from "./testing/test-directory.ts";
@@ -160,12 +161,15 @@ test("Fireworks requests ask for usage and overflow errors, and only a chosen ti
   const key = join(await freshTestDirectory("fireworks-usage-"), "key");
   await writeFile(key, "fw_synthetic\n", { mode: 0o600 });
   const receivedBodies: Array<Record<string, unknown>> = [];
+  let saved: BrainSpeed | undefined;
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     async fetch(req) {
       const body = (await req.json()) as Record<string, unknown>;
       receivedBodies.push(body);
+      // The owner picks another speed while this request is answered. Its price must not change.
+      saved = saved === "standard" ? "priority" : "standard";
       const text = {
         model: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
         choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }],
@@ -191,13 +195,14 @@ test("Fireworks requests ask for usage and overflow errors, and only a chosen ti
   try {
     for (const speed of [undefined, "ultrafast", "priority", "standard"] as const) {
       const tier = speed === "ultrafast" ? undefined : speed;
+      saved = speed;
       receivedBodies.length = 0;
       const usage: BrainUsageEvent[] = [];
       const manager = new BrainOperatorManager({
         systemPrompt: "Synthetic usage test",
         fireworksKeyFile: key,
         fireworksTestBaseUrl: `http://127.0.0.1:${server.port}/v1`,
-        speed: (model) => (model === latest ? speed : undefined),
+        speed: (model) => (model === latest ? saved : undefined),
         onUsage: (event) => usage.push(event),
       });
       try {

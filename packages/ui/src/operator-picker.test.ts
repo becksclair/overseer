@@ -180,7 +180,9 @@ test("Settings lists each speed of a model as its own entry and saves the one pi
   ]);
   expect(model.value).toBe("deepseek ultrafast");
 
+  efforts.pick("none");
   model.pick("deepseek priority");
+  expect(options().reasoningEffort).toBe("none");
   expect(note.textContent).toContain("Half price.");
   expect(options()).toMatchObject({ brainModel: "deepseek", "brainSpeed:deepseek": "priority" });
 

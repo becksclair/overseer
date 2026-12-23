@@ -327,6 +327,12 @@ describe("operator drivers", () => {
 
       saved = withBrainChoice(saved, "claude-sonnet-5-6", undefined);
       expect(selected()).toMatchObject({ model: latest });
+
+      // Without its credential, Terra is neither offered nor given to a new chat.
+      saved = withBrainChoice(saved, "gpt-6.1-terra", "priority");
+      await writeFile(environment.OVERSEER_BRAIN_CREDENTIALS, "{}");
+      expect(drivers.brainChoices().map((choice) => choice.model)).toEqual([latest]);
+      expect(selected()).toMatchObject({ instanceId: "fireworks", model: latest });
     } finally {
       await drivers.close();
       await rm(directory, { force: true, recursive: true });
