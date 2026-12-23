@@ -16,6 +16,7 @@ const closer = (x: number, y: number, size: number) => ({
   yMax: y + size / 2,
 });
 const middle = (box: { xMin: number; xMax: number } | null) => (box!.xMin + box!.xMax) / 2;
+const level = (box: { yMin: number; yMax: number } | null) => (box!.yMin + box!.yMax) / 2;
 const height = (box: { yMin: number; yMax: number } | null) => box!.yMax - box!.yMin;
 
 test("a hand that pulls the head along does not move the mark off a visible face", () => {
@@ -180,6 +181,36 @@ test("goes along when a covered head leaves, was on the move, or is only turned 
   for (let i = 1; i < 60; i++)
     ({ box } = place.see(at(0.36), [found(0.36, 0.3, true)], 300 + i * 33));
   expect(middle(box)).toBeCloseTo(0.36, 1);
+});
+
+test("a face that is turned away brings a mark on the neck back up, without a jump", () => {
+  const place = createHeadPlace(up(0.2), 0);
+  let i = 0;
+  while (i < 5) place.see(up(0.2), [{ faceBox: up(0.2), sideOn: false }], ++i * 33);
+  // Sits down and looks aside. The follower goes on down to the neck and stays there.
+  for (let y = 0.23; y < 0.4; y += 0.03)
+    place.see(up(y), [{ faceBox: up(y), sideOn: false }], ++i * 33);
+  let last = 0;
+  for (const y of [0.42, 0.45, 0.48]) last = level(place.see(up(y), [], ++i * 33).box);
+  expect(last).toBeGreaterThan(0.46);
+  for (let step = 0; step < 30; step++) {
+    const turned = [{ faceBox: up(0.38), sideOn: true }];
+    const now = level(place.see(up(0.48), turned, ++i * 33).box);
+    expect(Math.abs(now - last)).toBeLessThan(0.02);
+    last = now;
+  }
+  expect(Math.abs(last - 0.38)).toBeLessThan(0.04);
+});
+
+test("two turned faces, or one elsewhere, do not move the mark", () => {
+  for (const faces of [[found(0.5, 0.3, true), found(0.56, 0.3, true)], [found(0.8, 0.3, true)]]) {
+    const place = createHeadPlace(at(0.5), 0);
+    let i = 0;
+    while (i < 12) place.see(at(0.5), [found(0.5)], ++i * 33);
+    let box = null;
+    for (let step = 0; step < 30; step++) ({ box } = place.see(at(0.5), faces, ++i * 33));
+    expect(middle(box)).toBeCloseTo(0.5);
+  }
 });
 
 test("the change from one source to the other never jumps", () => {

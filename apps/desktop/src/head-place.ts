@@ -13,6 +13,11 @@ type Place = readonly [x: number, y: number, width: number, height: number];
 
 /** How fast the difference between the sources fades. A face is hidden only briefly by a hand. */
 const FADE_MS = { face: 250, head: 800 } as const;
+/**
+ * How fast the place goes to a face that is turned away. The box around such a face jitters, so it
+ * only corrects a followed head, which can hold on to a neck.
+ */
+const TURNED_MS = 250;
 /** How far a face may be from where it is expected, in faces, and how much its size may differ. */
 const NEAR = 0.6;
 const SIZE = Math.log(1.45);
@@ -106,17 +111,15 @@ export function createHeadPlace(start: FaceBox, startMs: number) {
       ms: number,
     ) {
       let next = followed ? placeOf(followed) : undefined;
+      const ofHead = (found: Place) =>
+        near(found, shown) || (!!next && (near(found, next) || near(found, plus(next, rest))));
       const [face, ...others] = faces
         .filter(({ sideOn }) => !sideOn)
         .map(({ faceBox }) => placeOf(faceBox))
-        .filter(
-          (found) =>
-            left ||
-            near(found, shown) ||
-            (!!next && (near(found, next) || near(found, plus(next, rest)))),
-        );
+        .filter((found) => left || ofHead(found));
       const from = others.length ? undefined : face;
-      const fade = Math.exp(-(ms - atMs) / FADE_MS[source]);
+      const passed = ms - atMs;
+      const fade = Math.exp(-passed / FADE_MS[source]);
       rest = plus(NONE, rest, fade);
       offset *= fade;
       if (from && left) {
@@ -153,6 +156,15 @@ export function createHeadPlace(start: FaceBox, startMs: number) {
           held = undefined;
           rest = [shown[0] - next[0], shown[1] - next[1], rest[2], rest[3]];
         }
+      }
+
+      const [only, ...more] = faces;
+      const turned = only?.sideOn && !more.length ? placeOf(only.faceBox) : undefined;
+      if (turned && next && !held && !left && ofHead(turned)) {
+        const share = 1 - Math.exp(-passed / TURNED_MS);
+        const still = plus(plus(turned, next, -1), rest, -1);
+        rest = plus(rest, still, share);
+        offset += share * (turned[1] - next[1] - offset);
       }
 
       const found = from ?? next;

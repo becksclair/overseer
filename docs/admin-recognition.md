@@ -55,6 +55,7 @@ A wrong person who somehow took over unnoticed would keep the mark for about fou
 | ------------------------------------------ | ------------------------------------------------------------- |
 | An arm or a hand covers the face           | Holds still                                                   |
 | No face on the head, or one turned too far | Stays, 10 s without a face or 60 s turned                     |
+| The head has a single, turned face         | Glides onto it. That says nothing about who it is             |
 | Three comparisons in a row fail            | Stays and dims                                                |
 | Five in a row fail                         | Clears                                                        |
 | The head is out of sight                   | Waits dimmed for 3 s, then clears                             |
