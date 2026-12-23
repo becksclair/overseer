@@ -22,6 +22,28 @@
           </div>
           <span class="status" id="connection-status">Offline</span>
         </div>
+        <button id="call-meter" class="call-meter" data-open-usage type="button" hidden>
+          <span class="call-meter__dot" aria-hidden="true"></span>
+          <span class="computer-use-sr-only">Call time</span>
+          <span class="call-meter__time" id="call-time">00:00</span>
+          <span class="call-meter__cost" id="call-cost" aria-hidden="true" hidden></span>
+          <span class="computer-use-sr-only">
+            <span id="call-cost-label"></span>
+            Open usage and cost
+          </span>
+          <svg
+            class="call-meter__chevron"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="m9 18 6-6-6-6" />
+          </svg>
+        </button>
         <div class="topbar__actions">
           <button
             id="analysis-mode-toggle"
@@ -446,7 +468,7 @@
         </form>
       </aside>
 
-      <section class="voice-stage" aria-label="Voice session">
+      <section class="voice-stage" data-halo-layout="full" aria-label="Voice session">
         <span
           id="analysis-mode-live"
           class="computer-use-sr-only"
@@ -490,38 +512,93 @@
             </button>
           </div>
         </div>
+        <h1 class="halo-name" id="halo-name">Overseer</h1>
         <div class="voice-caption">
           <div class="activity-label" id="activity-label" hidden>Ready</div>
           <p class="work-status" id="work-status" aria-live="polite" hidden></p>
         </div>
-        <button
-          class="button button--primary voice-toggle"
-          id="start-session"
-          data-glass-host="berry"
-          type="button"
-        >
-          <svg
-            class="voice-toggle__icon"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2.2"
-            stroke-linecap="round"
-            aria-hidden="true"
+        <div class="halo-controls" role="group" aria-label="Call controls">
+          <button
+            id="mute-microphone"
+            class="halo-key"
+            type="button"
+            aria-label="Mute microphone"
+            aria-pressed="false"
+            title="Mute microphone"
+            hidden
           >
-            <path d="M12 4v16M8 8v8M16 8v8M4 11v2M20 11v2" />
-          </svg>
-          <span class="voice-toggle__label">Start voice</span>
-        </button>
-        <button
-          class="button report-problem"
-          id="report-problem"
-          data-glass-host="clear"
-          type="button"
-          aria-haspopup="dialog"
-        >
-          Report problem
-        </button>
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <rect x="9" y="2" width="6" height="13" rx="3" />
+              <path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3m-3 0h6" />
+              <path class="halo-key__slash" d="M3 3l18 18" />
+            </svg>
+          </button>
+          <button
+            id="camera-toggle"
+            class="halo-key halo-key--camera"
+            type="button"
+            aria-label="Camera: Off"
+            aria-pressed="false"
+            title="Turn the camera on"
+            hidden
+            disabled
+          >
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M15 10.5 21 7v10l-6-3.5" />
+              <rect x="2" y="6" width="13" height="12" rx="2" />
+            </svg>
+          </button>
+          <button class="voice-toggle" id="start-session" type="button">
+            <svg
+              class="voice-toggle__icon"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2.2"
+              stroke-linecap="round"
+              aria-hidden="true"
+            >
+              <path d="M12 4v16M8 8v8M16 8v8M4 11v2M20 11v2" />
+            </svg>
+            <svg
+              class="voice-toggle__end"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path
+                d="M10.68 13.31a16 16 0 0 0 3.41 2.6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7 2 2 0 0 1 1.72 2v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.42 19.42 0 0 1-3.33-2.67m-2.67-3.34a19.79 19.79 0 0 1-3.07-8.63A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91M22 2 2 22"
+              />
+            </svg>
+            <span class="voice-toggle__label">Start voice</span>
+          </button>
+        </div>
+        <div class="halo-foot">
+          <span class="halo-state" id="halo-state" hidden></span>
+          <button class="report-problem" id="report-problem" type="button" aria-haspopup="dialog">
+            Report problem
+          </button>
+        </div>
       </section>
 
       <section class="chat-drawer" id="chat-drawer" data-open="false" aria-label="Text chat">
@@ -533,7 +610,23 @@
           aria-expanded="false"
         >
           <span class="chat-drawer__grip" aria-hidden="true"></span>
+          <span class="chat-drawer__prompt">
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="m18 15-6-6-6 6" />
+            </svg>
+            <span class="chat-drawer__usual">Conversation</span>
+            <span class="chat-drawer__waiting">Your answer is needed</span>
+          </span>
         </button>
+        <h2 class="halo-conversation-heading">Conversation</h2>
         <div id="phone-inbox-root"></div>
         <div class="chat-drawer__content" id="chat-drawer-content">
           <div class="conversation" aria-hidden="true">
@@ -783,31 +876,6 @@
                     <rect x="2" y="3" width="20" height="14" rx="2" />
                     <path d="M8 21h8M12 17v4" />
                     <path d="M10 7.5l5.5 3-2.6.8-.9 2.7z" />
-                  </svg>
-                </button>
-                <button
-                  id="camera-toggle"
-                  class="icon-button icon-button--computer-use icon-button--camera"
-                  type="button"
-                  aria-label="Camera: Off"
-                  aria-pressed="false"
-                  title="Turn the camera on"
-                  hidden
-                  disabled
-                >
-                  <svg
-                    width="16"
-                    height="16"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="2"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                    aria-hidden="true"
-                  >
-                    <path d="M15 10.5 21 7v10l-6-3.5" />
-                    <rect x="2" y="6" width="13" height="12" rx="2" />
                   </svg>
                 </button>
                 <button

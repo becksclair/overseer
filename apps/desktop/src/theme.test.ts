@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import ambientCss from "./ambient-app.css" with { type: "text" };
+import callCss from "./call-shell.css" with { type: "text" };
 import glassCss from "../../../packages/ui/src/glass.css" with { type: "text" };
 import css from "./desktop-app.css" with { type: "text" };
 
@@ -95,20 +96,19 @@ describe("desktop T3 Chat theme", () => {
     expect(ambientCss).toContain("@media (max-width: 620px)");
     expect(ambientCss).toContain('"brand chrome"');
     expect(ambientCss).toContain('.chat-drawer[data-open="true"]');
-    expect(ambientCss).toContain("--drawer-closed-height: 4.95rem");
+    expect(ambientCss).toContain("--drawer-closed-height: 5.85rem");
     expect(ambientCss).toContain("height: var(--drawer-closed-height)");
     expect(ambientCss).toContain('.conversation[aria-hidden="true"]');
     expect(ambientCss).toContain("var(--glass-canvas)");
     expect(ambientCss).toMatch(/\.timeline\s*\{[^}]*border:\s*0;/s);
     expect(ambientCss).not.toContain("border-top: 1px solid var(--t3-border)");
     expect(ambientCss).toContain("#cancel-task:disabled");
-    expect(ambientCss).toContain("--voice-orb-size: 260px !important;");
-    expect(ambientCss).toMatch(/#orb-host\s*\{[^}]*width:\s*260px;[^}]*height:\s*260px;/s);
-    expect(ambientCss).toMatch(/#orb-host\s*\{[^}]*justify-self:\s*center;/s);
-    expect(ambientCss).not.toContain("--voice-orb-size: clamp(");
+    expect(callCss).toMatch(
+      /#orb-host\s*\{[^}]*width:\s*var\(--orb-size\);[^}]*height:\s*var\(--orb-size\);/s,
+    );
+    expect(callCss).toMatch(/\.voice-stage\s*\{[^}]*justify-items:\s*center;/s);
     // A media query can adapt to wide windows without imposing a minimum width.
     expect(ambientCss).not.toMatch(/[{;]\s*min-width\s*:\s*(?:560|760)px\b/i);
-    expect(ambientCss).not.toContain("--voice-orb-size: 112px");
   });
 
   test("keeps keyboard focus indicators visible", () => {

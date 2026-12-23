@@ -22,6 +22,7 @@ import "@overseer/ui/glass.css";
 import "@overseer/ui/settings-workspace.css";
 import { mountSettingsWorkspace } from "@overseer/ui/settings-workspace";
 import "@overseer/ui/voice-orb.css";
+import "./call-shell.css";
 import type { EventEnvelope, SessionCatalogStatus, SessionCatalogItem } from "@overseer/protocol";
 import {
   actionApprovalControlMessageSchema,
@@ -115,6 +116,7 @@ import {
 } from "./desktop-phone-call-live.ts";
 import { createDesktopPhoneInboxApi } from "./desktop-phone-inbox.ts";
 import { createDesktopCommand, type ControlIdentity } from "./desktop-state.ts";
+import { createCallMeter, createCallMute, createLayoutCarrier } from "./call-shell.ts";
 import { desktopLookup, desktopWindowLookup, lookupCommand } from "./personal-lookup.ts";
 import {
   VoiceOrb,
@@ -227,6 +229,9 @@ function element<T extends Element>(selector: string): T {
 const startButton = element<HTMLButtonElement>("#start-session");
 const startButtonLabel = element<HTMLElement>("#start-session .voice-toggle__label");
 const orbHost = element<HTMLElement>("#orb-host");
+const voiceStage = element<HTMLElement>(".voice-stage");
+const activeName = element<HTMLElement>("#halo-name");
+const callState = element<HTMLElement>("#halo-state");
 const interruptButton = element<HTMLButtonElement>("#interrupt-speech");
 const cancelButton = element<HTMLButtonElement>("#cancel-task");
 const statusLabel = element<HTMLElement>("#connection-status");
@@ -944,6 +949,12 @@ function setActiveAssistantName(displayName?: string, personaId?: string) {
   taskInput.placeholder = `Message ${name}…`;
   taskInput.setAttribute("aria-label", `Message ${name}`);
   questionEyebrow.textContent = `${name} has a question`;
+  activeName.textContent = name;
+  // The portrait follows the persona's ID. A display name or a voice never stands in for it.
+  for (const target of [document.documentElement, voiceStage]) {
+    if (personaId) target.dataset.persona = personaId;
+    else delete target.dataset.persona;
+  }
   publishSettingsScope();
 }
 /** The open or selected conversation, beside the defaults a new one starts with. */
@@ -1266,7 +1277,8 @@ const voiceDefaults = createVoiceDefaults({
   onSaved() {
     // The daemon drops its warm connections on every settings change.
     desktopPrewarmer.invalidate();
-    if (!identity && sessionSelection.mode === "new") setActiveAssistantName(defaultPersonaName());
+    if (!identity && sessionSelection.mode === "new")
+      setActiveAssistantName(defaultPersonaName(), voiceDefaults.view()?.saved.settings.persona_id);
   },
 });
 const voiceDefaultsForm = bindVoiceDefaults({
@@ -1326,7 +1338,8 @@ async function loadSettings() {
     );
   }
   voiceDefaultsForm.show(capabilities);
-  if (!identity && sessionSelection.mode === "new") setActiveAssistantName(defaultPersonaName());
+  if (!identity && sessionSelection.mode === "new")
+    setActiveAssistantName(defaultPersonaName(), voiceDefaults.view()?.saved.settings.persona_id);
   defaultsForm.hidden = false;
 }
 phoneInboundPersonaSelect.addEventListener("change", () =>
@@ -1441,7 +1454,7 @@ function scheduleDesktopOrbStandbyPause() {
     activity !== "idle" ||
     document.hidden ||
     !desktopWindowFocused ||
-    chatDrawer.dataset.open === "true"
+    voiceStage.dataset.haloLayout === "compact"
   ) {
     return;
   }
@@ -1455,11 +1468,11 @@ function scheduleDesktopOrbStandbyPause() {
 }
 
 function syncDesktopOrb(analysisOverride?: boolean) {
-  const drawerOpen = chatDrawer.dataset.open === "true";
   const paused =
     document.hidden ||
     !desktopWindowFocused ||
-    drawerOpen ||
+    // The compact header shows a live call's orb, but an idle one can rest there.
+    (voiceStage.dataset.haloLayout === "compact" && !running) ||
     (desktopOrbStandbyPaused && !running && activity === "idle");
   document.documentElement.dataset.ambientPaused = paused ? "true" : "false";
   orb.setState({
@@ -1596,6 +1609,36 @@ mountIcon("#send-task-icon", ArrowUp, 16);
 mountIcon("#jump-latest-icon", ArrowDown);
 mountIcon("#cancel-task-icon", Square, 14);
 const chatMic = element<HTMLButtonElement>("#chat-mic");
+const callMute = createCallMute({
+  button: element<HTMLButtonElement>("#mute-microphone"),
+  microphone: () => microphone,
+  onChange: renderCallState,
+});
+const callMeter = createCallMeter({
+  root: element<HTMLElement>("#call-meter"),
+  time: element<HTMLElement>("#call-time"),
+  cost: element<HTMLElement>("#call-cost"),
+  costLabel: element<HTMLElement>("#call-cost-label"),
+});
+
+/** The start button ends the call while there is one, and the microphone control appears with it. */
+function showCallControls(live: boolean) {
+  startButtonLabel.textContent = live ? "End voice" : "Start voice";
+  startButton.title = live ? "End voice call" : "";
+  voiceStage.toggleAttribute("data-call", live);
+  callMute.setLive(live);
+  if (!live) callMeter.stop();
+}
+
+function renderCallState() {
+  const states = [
+    callMute.muted && "Microphone muted",
+    cameraPanel.dataset.state === "on" && "Camera on",
+    screenSharePanel.dataset.state === "on" && "Sharing screen",
+  ].filter(Boolean);
+  callState.textContent = states.join(" · ");
+  callState.hidden = states.length === 0;
+}
 mountChatPreferences(element("#chat-preferences"));
 mountSettingsWorkspace(settingsPanel, () => running);
 async function readOperatorCapabilities(search?: string) {
@@ -1672,19 +1715,48 @@ function measureDrawerBounds() {
           chatDrawerToggle.offsetHeight,
           chatDrawerToggle.offsetHeight + taskForm.offsetHeight + 12,
         );
-  const openHeight =
-    window.innerWidth <= 620
-      ? Math.round(window.innerHeight * 0.78)
-      : Math.min(Math.round(window.innerHeight * 0.72), 620);
+  const openHeight = window.innerHeight - topbar.offsetHeight - callHeadHeight;
   return { closedHeight, openHeight: Math.max(closedHeight, openHeight) };
 }
 
+/** Wide windows keep the call and the conversation side by side, so the drawer never closes there. */
+const splitLayout = window.matchMedia("(min-width: 880px)");
+const topbar = element<HTMLElement>(".topbar");
+const cameraDock = element<HTMLElement>(".camera-dock");
+const carryCallLayout = createLayoutCarrier(
+  [orbHost, activeName, element<HTMLElement>(".voice-caption"), element(".halo-controls")],
+  { reduceMotion: () => window.matchMedia("(prefers-reduced-motion: reduce)").matches },
+);
+let drawerRequested = false;
+let callHeadHeight = 108;
+
+/** The open drawer starts where the compact call header ends, whatever that header has to hold. */
+function measureCallHead() {
+  document.documentElement.style.setProperty(
+    "--camera-dock-height",
+    `${cameraDock.offsetHeight}px`,
+  );
+  if (voiceStage.dataset.haloLayout !== "compact") return;
+  callHeadHeight = voiceStage.offsetHeight;
+  document.documentElement.style.setProperty("--call-head-height", `${callHeadHeight}px`);
+}
+
 function setChatDrawer(open: boolean, focus = false) {
-  chatDrawer.dataset.open = String(open);
-  chatDrawerToggle.setAttribute("aria-expanded", String(open));
-  conversationContainer.inert = !open;
-  conversationContainer.setAttribute("aria-hidden", String(!open));
-  if (open) {
+  drawerRequested = open;
+  const shown = open || splitLayout.matches;
+  const layout = splitLayout.matches ? "split" : shown ? "compact" : "full";
+  const applyLayout = () => {
+    voiceStage.dataset.haloLayout = layout;
+    chatDrawer.dataset.open = String(shown);
+    measureCallHead();
+  };
+  if (voiceStage.dataset.haloLayout === layout) applyLayout();
+  else carryCallLayout(applyLayout);
+
+  chatDrawerToggle.setAttribute("aria-expanded", String(shown));
+  conversationContainer.inert = !shown;
+  conversationContainer.setAttribute("aria-hidden", String(!shown));
+  if (shown) {
     void phoneInbox.refresh();
   } else {
     phoneInbox.close();
@@ -1693,6 +1765,13 @@ function setChatDrawer(open: boolean, focus = false) {
   if (open && focus) requestAnimationFrame(() => taskInput.focus());
 }
 
+splitLayout.addEventListener("change", () => {
+  // Narrowing the window must not hide what the owner is typing or answering.
+  setChatDrawer(drawerRequested || chatDrawer.contains(document.activeElement));
+});
+const callHeadObserver = new ResizeObserver(measureCallHead);
+callHeadObserver.observe(voiceStage);
+callHeadObserver.observe(cameraDock);
 setChatDrawer(false);
 new ResizeObserver(syncClosedDrawerHeight).observe(chatDrawer, { box: "border-box" });
 chatDrawer.addEventListener("transitionend", syncClosedDrawerHeight);
@@ -2089,6 +2168,7 @@ function renderLiveVideo(state: LiveVideoViewState = liveVideo.state()) {
   screenShareToggle.dataset.state = phase;
   screenSharePanel.hidden = phase === "off";
   screenSharePanel.dataset.state = phase;
+  renderCallState();
   screenSharePanel.setAttribute("aria-label", badge.panelAriaLabel);
   screenShareTitle.textContent = badge.panelTitle;
   screenShareSource.textContent = badge.sourceLabel ?? "";
@@ -2216,6 +2296,7 @@ cameraPreview.addEventListener("loadedmetadata", () => {
 
 new MutationObserver(() => {
   syncCameraTrackToLiveVideo();
+  renderCallState();
 }).observe(cameraPanel, { attributes: true, attributeFilter: ["data-state"] });
 
 screenShareToggle.addEventListener("click", () => {
@@ -3415,6 +3496,12 @@ window.overseer.control.onMessage((raw) => {
     } else if (message.type === "CallCostUpdated") {
       const parsed = callCostUpdatedControlMessageSchema.parse(message);
       document.dispatchEvent(new CustomEvent("overseer-usage-updated", { detail: parsed }));
+      if (
+        parsed.voiceSessionId === identity?.sessionId &&
+        openAiHangup &&
+        parsed.rollup.logicalCallId === openAiHangup.desktopAttemptId
+      )
+        callMeter.setCost(parsed.rollup);
     } else if (message.type === "phone_auth_unlocked" || message.type === "phone_auth_locked_out") {
       syntheticMicrophone?.record({
         type: `overseer.${message.type}`,
@@ -3958,6 +4045,7 @@ async function startGeminiMedia(
 ) {
   const captureGeneration = geminiAudioGate.rotate();
   microphone = await openMicrophone();
+  callMute.apply();
   audioContext = new AudioContext();
   await audioContext.resume();
   const workletUrl =
@@ -4381,6 +4469,7 @@ async function captureOpenAiMicrophone(
   ]);
   signal.throwIfAborted();
   microphone = stream;
+  callMute.apply();
   micAnalyser = context.createAnalyser();
   micAnalyser.fftSize = 512;
   const mutedMonitor = context.createGain();
@@ -4643,7 +4732,7 @@ async function stopSession() {
   await liveVideo.reset();
   desktopSpeech?.close();
   desktopSpeech = undefined;
-  startButtonLabel.textContent = "Start voice";
+  showCallControls(false);
   clearPendingVoiceEnd();
   liveSpeaking?.close();
   liveSpeaking = undefined;
@@ -4782,7 +4871,7 @@ async function startSession() {
   renderUpdateButton();
   updateComposerAvailability();
   renderSessionCatalog();
-  startButtonLabel.textContent = "End voice";
+  showCallControls(true);
   setVoiceStatus("Connecting…");
   desktopOrbPhase = "starting";
   activity = "thinking";
@@ -4818,6 +4907,7 @@ async function startSession() {
       analysisMode.setCallRunning(true);
     }
     callLifetime.signal.throwIfAborted();
+    callMeter.start();
     const attemptId = openAiHangup?.desktopAttemptId;
     chatTimeline.recordCallStart({
       id: attemptId ?? crypto.randomUUID(),
@@ -4896,7 +4986,7 @@ newSessionButton.addEventListener("click", () => {
     identity = undefined;
     void window.overseer.control.disconnect();
   }
-  setActiveAssistantName(name);
+  setActiveAssistantName(name, voiceDefaults.view()?.saved.settings.persona_id);
   clearTimeline(`Message ${name} or start a voice call.`);
   renderSessionCatalog();
   startButton.focus();

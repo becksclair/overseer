@@ -48,12 +48,12 @@ describe("shared voice orb presentation", () => {
       "utf8",
     );
     const bubbleCss = await readFile(new URL("./bubble-app.css", import.meta.url), "utf8");
-    const ambientCss = await readFile(new URL("./ambient-app.css", import.meta.url), "utf8");
+    const callCss = await readFile(new URL("./call-shell.css", import.meta.url), "utf8");
 
     expect(sharedCss).toContain(".voice-orb__effect");
     expect(sharedCss).not.toContain("drop-shadow");
     expect(bubbleCss).not.toContain("filter: drop-shadow");
-    expect(ambientCss).toMatch(/#orb-host\s*\{[^}]*filter:\s*none;/s);
+    expect(callCss).toMatch(/#orb-host\s*\{[^}]*filter:\s*none;/s);
     expect(sharedSource).toMatch(
       /else if \(this\.frame === null && this\.frameTimer === null\) \{\s*const nowMs = performance\.now\(\);\s*this\.render\(this\.elapsed, 0\.016\);/s,
     );

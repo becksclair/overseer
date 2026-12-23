@@ -84,28 +84,6 @@ button {
   text-transform: uppercase;
 }
 
-.voice-stage {
-  grid-area: voice;
-  display: grid;
-  justify-items: center;
-  align-content: safe center;
-  gap: 4px;
-  padding: 2px 0;
-}
-
-#orb-host {
-  width: 232px;
-  height: 232px;
-}
-
-.activity-label {
-  min-height: 20px;
-  color: var(--t3-foreground-secondary);
-  font-size: 13px;
-  font-weight: 600;
-  text-transform: capitalize;
-}
-
 .button {
   min-height: 40px;
   border: 1px solid var(--t3-border);
@@ -495,10 +473,6 @@ select:focus-visible {
     top: 20px;
   }
 
-  .voice-stage {
-    min-height: 286px;
-  }
-
   .settings-form {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -529,11 +503,6 @@ select:focus-visible {
     padding: 0 13px;
   }
 
-  #orb-host {
-    width: 210px;
-    height: 210px;
-  }
-
   .settings-heading {
     display: grid;
   }
@@ -551,11 +520,6 @@ select:focus-visible {
   .shell {
     gap: 12px;
     padding: 14px;
-  }
-
-  #orb-host {
-    width: 178px;
-    height: 178px;
   }
 }
 

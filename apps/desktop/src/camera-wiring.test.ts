@@ -116,18 +116,16 @@ describe("camera packaging and page", () => {
     expect(build).not.toContain("--options");
   });
 
-  test("the camera button starts hidden and off, beside Computer Use", async () => {
+  test("the camera button starts hidden and off, among the call controls", async () => {
     const html = await Bun.file(new URL("../renderer.html", import.meta.url)).text();
     const button = html.match(/<button[^>]*id="camera-toggle"[^>]*>/s)?.[0] ?? "";
     expect(button).toContain('aria-pressed="false"');
     expect(button).toContain('aria-label="Camera: Off"');
     expect(button).toMatch(/\bhidden\b/);
     expect(html.indexOf('id="camera-toggle"')).toBeGreaterThan(
-      html.indexOf('id="computer-use-toggle"'),
+      html.indexOf('id="mute-microphone"'),
     );
-    expect(html.indexOf('id="camera-toggle"')).toBeLessThan(
-      html.indexOf('id="operator-picker-root"'),
-    );
+    expect(html.indexOf('id="camera-toggle"')).toBeLessThan(html.indexOf('id="start-session"'));
   });
 
   test("the camera styles follow the theme, the keyboard and reduced motion", async () => {

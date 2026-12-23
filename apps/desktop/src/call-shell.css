@@ -1,0 +1,800 @@
+/* The Halo call shell: the title bar, the call field and its controls, and where the conversation
+   sits beside or below it. Reference: docs/design/halo.md. */
+
+/* The call field is black with a rose glow in both appearances, so everything on it, including the
+   closed drawer, reads the rose palette. The open conversation follows the appearance. */
+.voice-stage,
+.chat-drawer[data-open="false"]:not([data-dragging]) {
+  color-scheme: dark;
+  --halo-bg: #000000;
+  --halo-panel: #110e11;
+  --halo-lift: #272230;
+  --halo-ink: #fff8fc;
+  --halo-soft: #efdee7;
+  --halo-muted: #bdafb9;
+  --halo-line: #312832;
+  --halo-edge: #59464f;
+  --halo-accent: #f6b6d2;
+  --halo-on: #271320;
+  --halo-mist: #382433;
+  --halo-blue: #abd4ff;
+  --halo-amber: #ffce90;
+  --halo-red: #ff7594;
+
+  --t3-screen: var(--halo-bg);
+  --t3-sheet-solid: #1b1924;
+  --t3-thread-canvas: var(--halo-bg);
+  --t3-card: #1b1924;
+  --t3-card-alt: var(--halo-lift);
+  --t3-grouped-card: var(--halo-lift);
+  --t3-card-translucent: rgb(27 25 36 / 84%);
+  --t3-secondary: var(--halo-mist);
+  --t3-row-hover: var(--halo-mist);
+  --t3-composer-surface: var(--halo-panel);
+  --t3-composer-border: var(--halo-line);
+  --t3-foreground: var(--halo-ink);
+  --t3-foreground-secondary: var(--halo-soft);
+  --t3-foreground-muted: var(--halo-muted);
+  --t3-placeholder: var(--halo-muted);
+  --t3-border: var(--halo-line);
+  --t3-border-subtle: var(--halo-line);
+  --t3-input: var(--halo-panel);
+  --t3-input-border: var(--halo-edge);
+  --t3-drawer: #1b1924;
+  --t3-drawer-foreground: var(--halo-ink);
+  --t3-focus: var(--halo-accent);
+  --t3-primary: var(--halo-accent);
+  --t3-primary-foreground: var(--halo-on);
+  --t3-primary-text: var(--halo-accent);
+  --t3-prominent-action: var(--halo-accent);
+  --t3-prominent-action-foreground: var(--halo-on);
+  --t3-danger: #32131d;
+  --t3-danger-border: rgb(255 117 148 / 42%);
+  --t3-danger-foreground: #ff9bb1;
+  --t3-chevron: var(--halo-muted);
+  --t3-drawer-shadow: rgb(0 0 0 / 40%);
+  --t3-live: var(--halo-red);
+  --t3-audio-accent: var(--halo-blue);
+  color: var(--halo-ink);
+}
+
+.shell {
+  width: 100%;
+  gap: 0;
+  padding: 0;
+  background: #000000;
+}
+:root[data-panel] .shell {
+  background: transparent;
+}
+
+/* Title bar. It keeps the canvas of the current appearance, which the native window controls match. */
+.shell .topbar {
+  grid-template-areas: none;
+  grid-template-columns: minmax(0, 1fr) auto;
+  margin-inline: 0;
+  border-bottom: 1px solid var(--halo-line);
+  background: var(--halo-bg);
+}
+.shell .topbar > * {
+  grid-area: auto;
+}
+.shell .topbar .brand strong {
+  color: var(--halo-ink);
+  font-size: 0.82rem;
+  font-weight: 650;
+  letter-spacing: 0.15em;
+  text-transform: uppercase;
+}
+
+.shell .topbar:has(.call-meter:not([hidden])) {
+  grid-template-columns: auto minmax(0, 1fr) auto;
+}
+.call-meter {
+  position: relative;
+  display: inline-flex;
+  justify-self: start;
+  align-items: center;
+  gap: 0.6rem;
+  min-width: 0;
+  min-height: 44px;
+  border: 0;
+  border-radius: 0.75rem;
+  padding: 0 0.35rem;
+  color: var(--halo-soft);
+  background: transparent;
+  cursor: pointer;
+  font-size: 0.95rem;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.call-meter[hidden] {
+  display: none;
+}
+.call-meter:hover .call-meter__chevron {
+  translate: 2px 0;
+}
+.call-meter:focus-visible,
+.halo-controls button:focus-visible,
+.halo-foot button:focus-visible,
+.chat-drawer__toggle:focus-visible {
+  outline: 2px solid var(--halo-accent);
+  outline-offset: 2px;
+}
+.call-meter__dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--halo-accent);
+}
+.call-meter__time {
+  font-weight: 600;
+}
+.call-meter__cost {
+  border-left: 1px solid var(--halo-edge);
+  padding-left: 0.6rem;
+  color: var(--halo-ink);
+  font-size: 1.08em;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+}
+.call-meter__cost[hidden] {
+  display: none;
+}
+.call-meter__chevron {
+  flex: none;
+  width: 0.95rem;
+  height: 0.95rem;
+  color: var(--halo-accent);
+  transition: translate 150ms ease;
+}
+
+/* The call field. Free space collects above the portrait, between the words and the controls, and
+   below them, so a changing caption never moves the portrait or the controls. */
+.voice-stage {
+  --field-width: 100vw;
+  --field-height: calc(100dvh - var(--titlebar-height) - 5.85rem);
+  /* A camera or screen preview lies across the top of the field, and the portrait moves down. */
+  --preview-room: calc(
+    var(--camera-dock-height, 0px) + min(var(--camera-dock-height, 0px), 0.5rem)
+  );
+  --free-height: calc(var(--field-height) - var(--preview-room));
+  --orb-size: min(78vw, var(--free-height) * 0.44, max(72px, var(--free-height) - 14rem), 360px);
+  --glow-width: 102%;
+  --caption-height: 76px;
+  --caption-size: 1.06rem;
+  --name-size: 2.5rem;
+  --key-size: 60px;
+  --stack-drop: clamp(0px, calc(10dvh - 56px), 36px);
+  position: relative;
+  isolation: isolate;
+  grid-area: voice;
+  display: grid;
+  grid-template:
+    "reminders" auto
+    "phone" auto
+    "banner" auto
+    "above" minmax(0, 1.1fr)
+    "orb" auto
+    "name" auto
+    "caption" var(--caption-height)
+    "between" minmax(0, 1fr)
+    "controls" auto
+    "foot" auto
+    "below" minmax(0, 0.3fr)
+    / minmax(0, 1fr);
+  justify-items: center;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  height: var(--field-height);
+  padding: calc(0.35rem + var(--preview-room)) 0.75rem 0;
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+  background: #000000;
+}
+.voice-stage::-webkit-scrollbar {
+  display: none;
+}
+.shell .voice-stage::before,
+.shell .voice-stage::after {
+  content: none;
+}
+.voice-stage > * {
+  position: relative;
+  z-index: 1;
+}
+.voice-stage > #analysis-mode-live {
+  position: absolute;
+}
+.voice-stage > .reminder-stack {
+  grid-area: reminders;
+}
+.voice-stage > #phone-call-panel-root {
+  grid-area: phone;
+}
+.voice-stage > #analysis-mode-banner {
+  grid-area: banner;
+  margin-block: 0.35rem;
+}
+
+#orb-host {
+  grid-area: orb;
+  z-index: 0;
+  display: grid;
+  place-items: center;
+  width: var(--orb-size);
+  height: var(--orb-size);
+  filter: none;
+  user-select: none;
+}
+/* Closest-side stops keep the light on the portrait and take it all the way to black. */
+#orb-host::before {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  z-index: -1;
+  width: calc(var(--field-width) * 1.02);
+  height: 148%;
+  translate: -50% -50%;
+  background: radial-gradient(
+    ellipse closest-side,
+    #844668 0%,
+    #592e49 40%,
+    #321a2d 62%,
+    #120811 82%,
+    transparent 100%
+  );
+  opacity: 0.72;
+  pointer-events: none;
+}
+.voice-stage[data-call] #orb-host::before {
+  opacity: 1;
+}
+#orb-host .voice-orb {
+  --voice-orb-size: var(--orb-size) !important;
+}
+
+.halo-name {
+  grid-area: name;
+  max-width: 100%;
+  margin: 0;
+  padding-top: 0.15rem;
+  /* Clipping, unlike hiding, keeps the name's row from collapsing when the field is short. */
+  overflow: clip;
+  color: var(--halo-ink);
+  font-size: var(--name-size);
+  font-weight: 650;
+  letter-spacing: -0.036em;
+  line-height: 1.15;
+  text-align: center;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.voice-stage > :is(.halo-name, .voice-caption) {
+  translate: 0 var(--stack-drop);
+}
+/* Without a call there is nothing to say under the name, so it settles into the middle. */
+.voice-stage:not([data-call], :has(#work-status:not([hidden]))) > .halo-name {
+  translate: 0 calc(var(--stack-drop) + var(--caption-height) * 0.3);
+}
+
+.shell .voice-stage > .voice-caption {
+  grid-area: caption;
+  display: flex;
+  justify-content: center;
+  height: var(--caption-height);
+  min-height: 0;
+}
+.shell .voice-stage > .voice-caption:has(.work-wave) {
+  justify-content: flex-start;
+}
+.shell .voice-stage > .voice-caption :is(.activity-label, .work-status) {
+  margin: 0;
+  color: var(--halo-accent);
+  font-size: var(--caption-size);
+  font-weight: 600;
+  letter-spacing: -0.018em;
+  line-height: 1.26;
+  text-align: center;
+}
+
+.halo-controls {
+  grid-area: controls;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 1.35rem;
+  min-height: var(--key-size);
+}
+.halo-key,
+.voice-stage[data-call] .voice-toggle {
+  position: relative;
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: var(--key-size);
+  height: var(--key-size);
+  border: 1px solid var(--halo-edge);
+  border-radius: 50%;
+  padding: 0;
+  color: var(--halo-ink);
+  background: var(--halo-panel);
+  cursor: pointer;
+}
+.halo-key[hidden] {
+  display: none;
+}
+.halo-key:disabled {
+  cursor: default;
+  opacity: 0.46;
+}
+.halo-controls button {
+  transition:
+    background-color 150ms ease,
+    border-color 150ms ease,
+    scale 140ms ease;
+}
+.halo-controls button:active:not(:disabled) {
+  scale: 0.95;
+}
+.halo-key svg,
+.voice-toggle__end {
+  width: calc(var(--key-size) * 0.42);
+  height: calc(var(--key-size) * 0.42);
+}
+.halo-key:hover:not(:disabled) {
+  background: var(--halo-lift);
+}
+.halo-key[aria-pressed="false"] .halo-key__slash {
+  display: none;
+}
+.halo-key[aria-pressed="true"] {
+  border-color: var(--halo-accent);
+  color: var(--halo-accent);
+  background: var(--halo-mist);
+}
+.halo-key--camera[data-state="starting"] {
+  border-style: dashed;
+}
+
+.voice-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.55rem;
+  min-width: 10.5rem;
+  height: calc(var(--key-size) - 6px);
+  border: 1px solid transparent;
+  border-radius: 999px;
+  padding: 0 1.6rem;
+  color: var(--halo-on);
+  background: var(--halo-accent);
+  cursor: pointer;
+  font-size: 1.03rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+}
+.voice-toggle:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--halo-accent) 88%, white);
+}
+.voice-toggle:disabled {
+  cursor: default;
+  opacity: 0.46;
+}
+.voice-toggle__icon {
+  width: 1.2rem;
+  height: 1.2rem;
+}
+.voice-toggle__end {
+  display: none;
+}
+.voice-stage[data-call] .voice-toggle {
+  min-width: 0;
+  border-color: color-mix(in srgb, var(--halo-red) 62%, transparent);
+  color: var(--halo-red);
+  background: #230c13;
+}
+.voice-stage[data-call] .voice-toggle:hover {
+  background: #3a121e;
+}
+.voice-stage[data-call] .voice-toggle__icon {
+  display: none;
+}
+.voice-stage[data-call] .voice-toggle__end {
+  display: block;
+}
+.voice-stage[data-call] .voice-toggle__label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.halo-foot {
+  grid-area: foot;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0 0.9rem;
+  margin-top: 0.3rem;
+  color: var(--halo-muted);
+  font-size: 0.84rem;
+}
+.halo-state[hidden] {
+  display: none;
+}
+.shell .voice-stage #report-problem {
+  min-height: 32px;
+  margin: 0;
+  border: 0;
+  border-radius: 0.6rem;
+  padding: 0 0.6rem;
+  color: inherit;
+  background: transparent;
+  box-shadow: none;
+  backdrop-filter: none;
+  cursor: pointer;
+  font-size: inherit;
+  font-weight: 500;
+}
+.shell .voice-stage #report-problem:hover {
+  color: var(--halo-ink);
+  background: var(--halo-panel);
+}
+
+/* Reminders and a phone transfer share the field, so the portrait gives them its room. */
+.voice-stage:has(.reminder-stack > :not([hidden]):not(:empty)) {
+  --orb-size: min(56vw, calc(var(--field-height) * 0.3), 280px);
+  --stack-drop: 0px;
+}
+.voice-stage:has(#phone-call-panel-root:not(:empty)) {
+  --orb-size: clamp(72px, calc(var(--field-height) - 23.75rem), 176px);
+  --name-size: 1.7rem;
+  --caption-height: 44px;
+  --key-size: 48px;
+  --stack-drop: 0px;
+}
+.voice-stage:has(#phone-call-panel-root:not(:empty)):not(
+    [data-call],
+    :has(#work-status:not([hidden]))
+  ) {
+  --caption-height: 8px;
+}
+.voice-stage:has(#phone-call-panel-root:not(:empty)) .phone-call-panel {
+  gap: 0.44rem;
+  padding: 0.65rem 0.85rem;
+}
+.voice-stage:has(#phone-call-panel-root:not(:empty)) .phone-call-panel__transcript {
+  max-height: clamp(4rem, calc(100dvh - 40rem), 12rem);
+}
+
+/* Conversation */
+.chat-drawer[data-open="true"] {
+  --drawer-handle-height: 2rem;
+  border-color: var(--halo-line);
+  background: var(--halo-bg);
+}
+.chat-drawer[data-open="false"]:not([data-dragging]) {
+  --drawer-handle-height: 2.1rem;
+  border-color: transparent;
+  box-shadow: none;
+}
+.shell .chat-drawer[data-open="false"]:not([data-dragging]) .task-form {
+  --glass-surface: #1b1924;
+}
+.chat-drawer[data-open="false"] .chat-drawer__toggle {
+  justify-content: center;
+  min-height: 2.1rem;
+  padding: 0;
+}
+.chat-drawer[data-open="false"]:not([data-dragging]) .chat-drawer__grip {
+  display: none;
+}
+.chat-drawer__prompt {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  color: var(--halo-soft);
+  font-size: 0.9rem;
+}
+.chat-drawer__prompt svg {
+  width: 1rem;
+  height: 1rem;
+}
+.chat-drawer__waiting {
+  display: none;
+}
+/* A request left behind a closed drawer keeps asking from its handle. */
+.chat-drawer[data-open="false"]:has(
+    :is(.question, .approval)[data-visible="true"],
+    :is(
+      #action-approval-root,
+      #draft-card-root,
+      #reminder-pause-root,
+      #reminder-create-root,
+      #reminder-move-root
+    ):not([hidden])
+  )
+  .chat-drawer__prompt {
+  color: var(--halo-amber);
+  .chat-drawer__usual {
+    display: none;
+  }
+  .chat-drawer__waiting {
+    display: inline;
+  }
+}
+.chat-drawer:is([data-open="true"], [data-dragging]) .chat-drawer__prompt {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+.halo-conversation-heading {
+  display: none;
+  margin: 0;
+  color: var(--halo-ink);
+  font-size: 1.8rem;
+  font-weight: 650;
+  letter-spacing: -0.032em;
+  line-height: 1;
+}
+
+/* Compact call header above the open conversation. */
+.voice-stage[data-halo-layout="compact"] {
+  --orb-size: 68px;
+  --name-size: 1.3rem;
+  --caption-height: 60px;
+  --caption-size: 0.82rem;
+  --key-size: 44px;
+  --stack-drop: 0px;
+  grid-template:
+    "reminders reminders reminders" auto
+    "phone phone phone" auto
+    "banner banner banner" auto
+    "orb name controls" 28px
+    "orb caption controls" var(--caption-height)
+    / 68px minmax(0, 1fr) auto;
+  align-self: start;
+  align-items: center;
+  column-gap: 0.6rem;
+  height: auto;
+  max-height: 48dvh;
+  padding: calc(0.4rem + var(--preview-room)) 0.9rem 0.6rem;
+}
+.voice-stage[data-halo-layout="compact"] > .halo-name {
+  align-self: end;
+  padding: 0;
+  translate: none;
+}
+.voice-stage[data-halo-layout="compact"]:not([data-call], :has(#work-status:not([hidden])))
+  > .halo-name {
+  translate: 0 1.6rem;
+}
+.voice-stage[data-halo-layout="compact"] #orb-host::before {
+  width: 210%;
+  height: 160%;
+}
+.voice-stage[data-halo-layout="compact"] .halo-controls {
+  gap: 0.45rem;
+}
+.voice-stage[data-halo-layout="compact"] .halo-foot {
+  display: none;
+}
+.voice-stage[data-halo-layout="compact"]:not([data-call]) .voice-toggle {
+  min-width: 0;
+  height: 44px;
+  padding-inline: 1.05rem;
+  font-size: 0.92rem;
+}
+
+/* Previews lie down beside their controls, so they stay clear of the portrait. */
+@media (max-width: 1099.9px) {
+  .camera-dock {
+    right: 0.75rem;
+    width: auto;
+  }
+  .camera-panel:not([hidden]) {
+    display: grid;
+    grid-template-columns: 7.5rem minmax(0, 1fr);
+    align-items: center;
+  }
+}
+
+@media (max-width: 879.9px) {
+  /* A call replaces the wordmark with its time and cost. Losing the service still shows. */
+  .topbar:has(.call-meter:not([hidden])) .brand-wordmark,
+  .topbar:has(.call-meter:not([hidden])) .status[data-online="true"] {
+    display: none;
+  }
+  .topbar:has(.call-meter:not([hidden])) {
+    gap: 0;
+  }
+}
+@media (max-width: 460px) {
+  .topbar .call-meter {
+    gap: 0.45rem;
+    font-size: 0.9rem;
+  }
+  .topbar .call-meter__cost {
+    padding-left: 0.45rem;
+  }
+  .topbar:has(.call-meter:not([hidden])) .analysis-mode-toggle__label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+}
+
+@media (max-height: 680px) {
+  .voice-stage {
+    --name-size: 2.1rem;
+    --key-size: 52px;
+    --caption-height: 74px;
+  }
+}
+
+/* Call and conversation side by side. */
+@media (min-width: 880px) {
+  .shell {
+    grid-template-areas: "header header" "voice chat";
+    grid-template-columns: 40% 60%;
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  .voice-stage {
+    --field-width: 40vw;
+    --field-height: calc(100dvh - var(--titlebar-height));
+    --orb-size: min(26vw, calc(37dvh - var(--preview-room) * 0.5), 360px);
+    --caption-height: 94px;
+    --caption-size: 1.19rem;
+    --name-size: 2.7rem;
+    --key-size: 58px;
+    --stack-drop: 12px;
+    grid-template-rows:
+      auto auto auto minmax(0, 1fr) auto auto var(--caption-height)
+      19px auto auto minmax(0, 0.92fr);
+    padding-top: calc(1.5rem + var(--preview-room));
+  }
+  .voice-stage[data-call] {
+    padding-top: calc(4rem + var(--preview-room));
+  }
+  #orb-host::before {
+    width: var(--field-width);
+    height: min(183%, 65dvh);
+    background: radial-gradient(
+      ellipse closest-side,
+      #7d4266 0%,
+      #56304a 31%,
+      #392034 53%,
+      #211220 71%,
+      #0c060b 88%,
+      transparent 100%
+    );
+  }
+
+  /* Time and cost sit over the portrait, unless a camera preview needs that corner. */
+  .call-meter {
+    font-size: 1.06rem;
+  }
+  .call-meter__cost {
+    font-size: 1.35em;
+  }
+  :root:not([data-panel]):not(:has(.camera-dock > :is(section, .camera-notice):not([hidden])))
+    .call-meter {
+    --halo-ink: #fff8fc;
+    --halo-soft: #efdee7;
+    --halo-edge: #59464f;
+    --halo-accent: #f6b6d2;
+    position: fixed;
+    top: calc(var(--titlebar-height) + 1.4rem);
+    left: 20vw;
+    translate: -50% 0;
+  }
+
+  .chat-drawer,
+  .chat-drawer[data-open="true"] {
+    position: relative;
+    grid-area: chat;
+    z-index: 3;
+    height: auto;
+    min-height: 0;
+    border: 0;
+    border-left: 1px solid var(--halo-line);
+    border-radius: 0;
+    box-shadow: none;
+    transition: none;
+  }
+  .shell .chat-drawer__toggle {
+    display: none;
+  }
+  .halo-conversation-heading {
+    display: block;
+    flex: none;
+    padding: 1.35rem 1.65rem 0.7rem;
+  }
+  .shell .chat-drawer__content {
+    width: auto;
+    margin: 0 1.65rem;
+    padding-bottom: 1.6rem;
+  }
+  .shell .chat-drawer[data-open="true"] .conversation {
+    margin-top: 0;
+  }
+  .shell .chat-drawer .composer {
+    width: 100%;
+  }
+  .shell .chat-drawer > :is(#phone-inbox-root, .plan-checklist-host) {
+    top: 0.95rem;
+    right: 1.65rem;
+  }
+  .shell .chat-drawer .plan-checklist[data-collapsed] {
+    max-width: calc(100% - 8.75rem);
+    margin: 0 8.75rem 0 auto;
+  }
+}
+@media (min-width: 880px) and (max-width: 1099.9px) {
+  .camera-dock {
+    right: auto;
+    width: calc(40vw - 1.5rem);
+  }
+}
+/* Here the preview keeps the corner beside the portrait. */
+@media (min-width: 1100px) {
+  .voice-stage {
+    --preview-room: 0px;
+  }
+}
+@media (min-width: 880px) and (max-height: 700px) {
+  .voice-stage {
+    --name-size: 2.2rem;
+    --caption-height: 84px;
+    --key-size: 52px;
+  }
+}
+
+@media (forced-colors: active) {
+  #orb-host::before {
+    display: none;
+  }
+  .halo-key,
+  .shell .voice-toggle {
+    border: 1px solid ButtonText;
+  }
+  .halo-key[aria-pressed="true"] {
+    forced-color-adjust: none;
+    border-color: HighlightText;
+    color: HighlightText;
+    background: Highlight;
+  }
+}
+@media (prefers-contrast: more) {
+  .halo-key,
+  .shell .voice-toggle {
+    border: 2px solid currentColor;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .voice-stage > .halo-name {
+    transition: translate 420ms cubic-bezier(0.2, 0.85, 0.2, 1);
+  }
+  #orb-host::before {
+    transition: opacity 600ms ease;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .halo-controls button,
+  .call-meter__chevron {
+    transition: none;
+  }
+}

@@ -109,21 +109,19 @@ describe("Desktop live phone-call UI wiring", () => {
   });
 
   it("anchors the live phone-call card below the topbar and compacts the stage to prevent outer scrolling", () => {
-    const css = readFileSync(resolve(desktopRoot, "src/ambient-app.css"), "utf8");
+    const css = readFileSync(resolve(desktopRoot, "src/call-shell.css"), "utf8");
+    const ambientCss = readFileSync(resolve(desktopRoot, "src/ambient-app.css"), "utf8");
 
-    expect(css).toContain("#phone-call-panel-root:empty");
+    expect(ambientCss).toContain("#phone-call-panel-root:empty");
+    // Any height the card leaves short scrolls inside the call field, never the window.
     expect(css).toMatch(
-      /\.voice-stage:has\(#phone-call-panel-root:not\(:empty\)\)\s*\{[^}]*align-content:\s*start;[^}]*overflow-y:\s*auto;[^}]*scrollbar-width:\s*none;[^}]*padding:\s*0\.4rem\s+max\(/s,
+      /\.voice-stage\s*\{[^}]*overflow:\s*hidden auto;[^}]*scrollbar-width:\s*none;/s,
     );
-    expect(css).toContain(
-      ".voice-stage:has(#phone-call-panel-root:not(:empty))::-webkit-scrollbar",
+    expect(css).toMatch(
+      /\.voice-stage:has\(#phone-call-panel-root:not\(:empty\)\)\s*\{[^}]*--orb-size:\s*clamp\(72px,/s,
     );
     expect(css).toContain(
       ".voice-stage:has(#phone-call-panel-root:not(:empty)) .phone-call-panel__transcript",
     );
-    expect(css).toMatch(
-      /\.voice-stage:has\(#phone-call-panel-root:not\(:empty\)\)\s+#orb-host\s+\.voice-orb\s*\{[^}]*--voice-orb-size:\s*144px\s*!important;/s,
-    );
-    expect(css).toMatch(/\.voice-stage\s*\{[^}]*align-content:\s*safe center;/s);
   });
 });
