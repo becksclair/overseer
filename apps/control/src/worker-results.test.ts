@@ -349,6 +349,44 @@ describe("after the first answer", () => {
     expect(detail.data.reply).toBe("W747");
   });
 
+  test("a shutdown while a follow-up signs in leaves its worker open", async () => {
+    const path = ledgerPath();
+    const first = session(
+      async (_id, _prompt, _turn, tools) => {
+        await report(tools, answered);
+        return "filed";
+      },
+      { path },
+    );
+    const signIn = Promise.withResolvers<void>();
+    const reached = Promise.withResolvers<void>();
+    const create = first.brain.createSubagent.bind(first.brain);
+    first.brain.createSubagent = async (...args) => {
+      const operator = await create(...args);
+      const dispatch = operator.dispatch.bind(operator);
+      let prompts = 0;
+      operator.dispatch = async (action, context) => {
+        if (action.kind !== "prompt" || ++prompts === 1) return dispatch(action, context);
+        reached.resolve();
+        await signIn.promise;
+        return { kind: "rejected", commandId: action.commandId, reason: "brain thread is closed" };
+      };
+      return operator;
+    };
+    const { data } = await first.spawn("Reconcile Oak", oak);
+    await first.call("send_input", { target: data.agentId, message: "Code?", wait: false });
+    await reached.promise;
+    const closing = first.coordinator.close();
+    signIn.resolve();
+    await closing;
+
+    const second = workers(() => "W747", { path });
+    second.ledger.subagents.abandonUnsettled();
+    expect(second.ledger.subagents.get(data.agentId)?.status).toBe("interrupted");
+    const detail = await second.call("send_input", { target: data.agentId, message: "Code?" });
+    expect(detail.data.reply).toBe("W747");
+  });
+
   test("each background detail on one decision is announced", async () => {
     const { ledger, coordinator, spawn, call } = session(async (_id, _prompt, turn, tools) => {
       if (turn === 1) await report(tools, answered);
@@ -461,6 +499,63 @@ describe("a Brain thread", () => {
     expect(second.coordinator.nextResults(SESSION, 1)).toBeUndefined();
     second.coordinator.forgetTold(`${SESSION}/1`);
     expect(second.coordinator.nextResults(SESSION, 1)!.text).toContain("€342.60");
+  });
+
+  test("listing what it already knows writes nothing", async () => {
+    const { ledger, spawn, call } = session(async (_id, _prompt, _turn, tools) => {
+      await report(tools, answered);
+      return "filed";
+    });
+    for (const job of ["one", "two", "three"]) await spawn(`Reconcile Oak ${job}`, oak);
+    const writes = () => ledger.database.query("SELECT total_changes() AS n").get();
+    const before = writes();
+    expect((await call("list_agents", {})).data.agents).toHaveLength(3);
+    expect(writes()).toEqual(before);
+  });
+
+  test("is not told again because an Analysis replay ended halfway", async () => {
+    const { coordinator, spawn } = session(async (_id, _prompt, _turn, tools) => {
+      await report(tools, answered);
+      return "filed";
+    });
+    await spawn("Reconcile Oak", oak);
+    let active = true;
+    const replay = coordinator.bind({
+      sessionId: SESSION,
+      threadGeneration: 1,
+      isCurrent: () => active,
+      ephemeralReplay: true,
+    });
+    const listing = replay.invoke("list_agents", {}, { toolCallId: "replay" });
+    active = false;
+    expect(await listing).toMatchObject({ kind: "denied" });
+    expect(coordinator.nextResults(SESSION, 1)).toBeUndefined();
+  });
+
+  test("still hears a result whose wait was aborted", async () => {
+    const filed = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const { coordinator, spawn } = session(async (_id, _prompt, _turn, tools) => {
+      await report(tools, answered);
+      filed.resolve();
+      await finish.promise;
+      return "filed";
+    });
+    const { data } = await spawn("Reconcile Oak", { ...oak, wait: false });
+    await filed.promise;
+    const abort = new AbortController();
+    const waiting = coordinator
+      .bind({ sessionId: SESSION, threadGeneration: 1, isCurrent: () => true })
+      .invoke(
+        "wait_agent",
+        { targets: [data.agentId] },
+        { toolCallId: "wait", signal: abort.signal },
+      );
+    await Bun.sleep(5);
+    abort.abort();
+    await waiting;
+    finish.resolve();
+    expect(coordinator.nextResults(SESSION, 1)!.text).toContain("€342.60");
   });
 
   test("still hears a result that only an Analysis replay has listed", async () => {

@@ -300,21 +300,26 @@ export class WorkerResultStore {
       .map(({ told_json }) => JSON.parse(told_json) as AmbientItem);
   }
 
-  /** Replaces what the thread was told. Each worker's item is kept on its first run. */
+  /** Counts one worker's item as told. It is kept on the worker's first run, if it is news. */
+  tell(item: AmbientItem) {
+    this.#db().run(
+      `UPDATE brain_worker_runs SET told_json = ?1 WHERE told_json IS NOT ?1
+       AND seq = (SELECT MIN(seq) FROM brain_worker_runs WHERE agent_id = ?2)`,
+      [JSON.stringify(item), item.key],
+    );
+  }
+
+  /** Replaces what the thread was told. */
   setTold(thread: string, items: readonly AmbientItem[]) {
     const database = this.#db();
     database.transaction(() => {
       database.run(
         `UPDATE brain_worker_runs SET told_json = NULL
-         WHERE voice_session_id = ? AND thread_generation = ? AND told_json IS NOT NULL`,
-        threadParts(thread),
+         WHERE voice_session_id = ? AND thread_generation = ? AND told_json IS NOT NULL
+           AND agent_id NOT IN (SELECT value FROM json_each(?))`,
+        [...threadParts(thread), JSON.stringify(items.map(({ key }) => key))],
       );
-      for (const item of items)
-        database.run(
-          `UPDATE brain_worker_runs SET told_json = ?
-           WHERE seq = (SELECT MIN(seq) FROM brain_worker_runs WHERE agent_id = ?)`,
-          [JSON.stringify(item), item.key],
-        );
+      for (const item of items) this.tell(item);
     })();
   }
 
@@ -511,7 +516,7 @@ export function workerResultState(
  * the same slots a call uses, and counts it as told only once the Brain has accepted the turn.
  */
 export class WorkerResultFeed {
-  constructor(private readonly store: Pick<WorkerResultStore, "told" | "setTold">) {}
+  constructor(private readonly store: Pick<WorkerResultStore, "told" | "tell" | "setTold">) {}
 
   next(thread: string, results: readonly WorkerResult[] | undefined) {
     const state = workerResultState(results);
@@ -528,10 +533,8 @@ export class WorkerResultFeed {
   }
 
   /** A tool result already carried this one. */
-  told(thread: string, result: WorkerResult) {
-    const item = workerResultItem(result);
-    const others = this.store.told(thread).filter(({ key }) => key !== item.key);
-    this.store.setTold(thread, [...others, item]);
+  told(result: WorkerResult) {
+    this.store.tell(workerResultItem(result));
   }
 
   /** The thread was compacted or reopened, so what it was told may be gone. */

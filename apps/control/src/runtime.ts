@@ -8507,6 +8507,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         businessCallModel: () => options.businessCalls!.resolve(),
         onBusinessCallDial: ({ errandId, phoneNumber, callModel }) =>
           options.businessCalls!.dialing(errandId, phoneNumber, callModel),
+        onBusinessCallDialOver: (errandId) => options.businessCalls!.dialOver(errandId),
       }),
       store: ledger.phoneErrands,
       getPhoneLineSettings: () => ledger.phoneLineSettings(),

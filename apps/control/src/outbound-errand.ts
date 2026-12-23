@@ -379,6 +379,8 @@ export type OutboundErrandOrchestratorOptions = {
     phoneNumber: string;
     callModel: OperatorModelSelection;
   }) => void;
+  /** That dial failed, was cancelled or its call has ended, so nothing may connect on it. */
+  onBusinessCallDialOver?: (errandId: string) => void;
   getPhoneLineSettings: () => PhoneLineSettingsRecord;
   phoneLineControl?: Pick<
     PhoneLineControlBridge,
@@ -2217,7 +2219,7 @@ export class OutboundErrandOrchestrator {
     }
     for (const [errandId, pending] of Array.from(this.#pendingByErrandId.entries())) {
       if (pending.originatingSessionId === sessionId) {
-        this.#pendingByErrandId.delete(errandId);
+        this.#dropDial(errandId);
       }
     }
     const waiters = this.#replyWaitersBySessionId.get(sessionId);
@@ -3038,6 +3040,12 @@ export class OutboundErrandOrchestrator {
       this.#ensureErrandPersisted(record, "dialing");
     }
     return record;
+  }
+
+  /** Forgets a dial that will not connect. One that only expired may still ring, so it stays saved. */
+  #dropDial(errandId: string) {
+    this.#pendingByErrandId.delete(errandId);
+    this.#options.onBusinessCallDialOver?.(errandId);
   }
 
   /**
@@ -3996,7 +4004,7 @@ export class OutboundErrandOrchestrator {
         ...(options?.rehearsal && { singleAttempt: true }),
       });
       if (!ack.ok) {
-        this.#pendingByErrandId.delete(errandId);
+        this.#dropDial(errandId);
         this.#store.updateErrand(errandId, {
           state: "failed",
           outcomeClassification: "failed",
@@ -4041,7 +4049,7 @@ export class OutboundErrandOrchestrator {
           });
         }
       } else {
-        this.#pendingByErrandId.delete(errandId);
+        this.#dropDial(errandId);
         this.#store.updateErrand(errandId, {
           state: "failed",
           outcomeClassification: "failed",
@@ -4372,6 +4380,8 @@ export class OutboundErrandOrchestrator {
         };
       }
     }
+
+    if (active) this.#options.onBusinessCallDialOver?.(active.errandId);
 
     // Crash-reconciliation recovery: if the daemon restarted mid-wrap-up (after recording the
     // attempt with wrapup_completed = 0 and before completing all side effects), reconstruct the
@@ -6260,7 +6270,7 @@ export class OutboundErrandOrchestrator {
         targetDeviceRole: settings.defaultOutboundDeviceRole,
       });
       if (!ack.ok) {
-        this.#pendingByErrandId.delete(errand.errandId);
+        this.#dropDial(errand.errandId);
         this.#store.failEffect(options.effectKey);
         if (this.#store.getErrand(errand.errandId)?.state === "dialing")
           this.#store.updateErrand(errand.errandId, {
@@ -6289,7 +6299,7 @@ export class OutboundErrandOrchestrator {
         this.#options.onError?.(error);
         return "uncertain";
       }
-      this.#pendingByErrandId.delete(errand.errandId);
+      this.#dropDial(errand.errandId);
       const reached = this.#store.getErrand(errand.errandId)?.state;
       if (reached === "scheduled_retry" || reached === "dialing")
         this.#store.updateErrand(errand.errandId, {

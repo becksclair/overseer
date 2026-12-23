@@ -128,13 +128,14 @@ export class BusinessCallModels {
   }
 
   /**
-   * The call that connects now, if Kate dialed it before a restart. When the phone names no number
-   * or another one while a dial is open, the call still takes that dial's model, never the owner's.
+   * The call that connects now, if Kate dialed it before a restart. Without a number it is the last
+   * dial. When the phone names another number while a dial is open, the call still takes that dial's
+   * model, never the owner's.
    */
   dialed(phoneNumber?: string) {
     const row = this.#db()
       .query<{ errand_id: string; model_json: string; same: number }, [number, string | null]>(
-        `SELECT errand_id, model_json, phone_number IS ?2 AS same FROM business_call_dials
+        `SELECT errand_id, model_json, ?2 IS NULL OR phone_number = ?2 AS same FROM business_call_dials
          WHERE dialed_at >= ?1 ORDER BY same DESC, dialed_at DESC LIMIT 1`,
       )
       .get(Date.now() - DEFAULT_PENDING_CALL_TTL_MS, phoneNumber ?? null);
@@ -144,6 +145,11 @@ export class BusinessCallModels {
           model: JSON.parse(row.model_json) as OperatorModelSelection,
         }
       : undefined;
+  }
+
+  /** Nothing may connect on this dial any more. */
+  dialOver(errandId: string): void {
+    this.#db().run("DELETE FROM business_call_dials WHERE errand_id = ?", [errandId]);
   }
 
   /** Keeps the model for a phone session. The first one stands for the whole call. */
@@ -160,7 +166,7 @@ export class BusinessCallModels {
         new Date().toISOString(),
       ],
     );
-    if (errandId) this.#db().run("DELETE FROM business_call_dials WHERE errand_id = ?", [errandId]);
+    if (errandId) this.dialOver(errandId);
   }
 
   /** The model this session is held to, if it is a call to a business. */

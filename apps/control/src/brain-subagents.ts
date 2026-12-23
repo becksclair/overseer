@@ -573,18 +573,17 @@ export class BrainSubagentCoordinator {
   }
 
   /**
-   * What a tool call returns for one worker. It also counts as telling Kate its result, unless an
-   * Analysis replay asked, whose answer never reaches her own thread.
+   * What a tool call returns for one worker. It also counts as telling Kate its result, unless the
+   * reply never reaches her thread: an Analysis replay asked, or the call was aborted.
    */
-  #summary(record: BrainSubagentRecord, sessionContext: SessionChannelContext, replay = false) {
+  #summary(record: BrainSubagentRecord, sessionContext: SessionChannelContext, unheard = false) {
     const withheld = this.#withheld(record, sessionContext);
     if (withheld) {
       const { agentId, taskName, status } = record;
       return { agentId, taskName, status, error: withheld };
     }
     const result = this.results.get(record);
-    if (result && !replay)
-      this.#feed.told(`${record.voiceSessionId}/${record.threadGeneration}`, result);
+    if (result && !unheard) this.#feed.told(result);
     return summarizeAgent(record, result);
   }
 
@@ -1101,7 +1100,7 @@ export class BrainSubagentCoordinator {
             source: "portable-mcp",
             data: {
               agents: records.map((record) =>
-                this.#summary(record, sessionContext, ephemeralReplay),
+                this.#summary(record, sessionContext, ephemeralReplay || call.signal?.aborted),
               ),
             },
           };
@@ -1236,7 +1235,7 @@ export class BrainSubagentCoordinator {
         const reply = await binding.invoke(name, rawArgs, call);
         if (isCurrent() || name === CLOSE_AGENT_TOOL_NAME) return reply;
         // The session changed hands while a worker ran, so this reply is not for whoever has it now.
-        this.forgetTold(`${sessionId}/${threadGeneration}`);
+        if (!ephemeralReplay) this.forgetTold(`${sessionId}/${threadGeneration}`);
         return { kind: "denied", reason: "Subagent tool binding is no longer active." };
       },
     };
@@ -1472,7 +1471,7 @@ export class BrainSubagentCoordinator {
         return {
           kind: "untrusted" as const,
           source: "portable-mcp",
-          data: this.#summary(record, sessionContext),
+          data: this.#summary(record, sessionContext, parentSignal?.aborted),
         };
       }
 
@@ -1484,7 +1483,7 @@ export class BrainSubagentCoordinator {
       return {
         kind: "untrusted" as const,
         source: "portable-mcp",
-        data: this.#summary(record, sessionContext),
+        data: this.#summary(record, sessionContext, parentSignal?.aborted),
       };
     } catch (error) {
       await pluginRuntime?.close().catch(() => undefined);
@@ -1636,7 +1635,7 @@ export class BrainSubagentCoordinator {
       return {
         kind: "untrusted" as const,
         source: "portable-mcp",
-        data: this.#summary(record, sessionContext),
+        data: this.#summary(record, sessionContext, parentSignal?.aborted),
       };
     }
 
@@ -1648,7 +1647,7 @@ export class BrainSubagentCoordinator {
     return {
       kind: "untrusted" as const,
       source: "portable-mcp",
-      data: this.#summary(record, sessionContext),
+      data: this.#summary(record, sessionContext, parentSignal?.aborted),
     };
   }
 
@@ -1937,7 +1936,7 @@ export class BrainSubagentCoordinator {
     const agents = validIds
       .map((id) => this.#options.store.get(id))
       .filter((rec): rec is BrainSubagentRecord => rec !== undefined)
-      .map((record) => this.#summary(record, sessionContext));
+      .map((record) => this.#summary(record, sessionContext, parentSignal?.aborted));
     return {
       kind: "untrusted" as const,
       source: "portable-mcp",
@@ -2132,6 +2131,7 @@ export class BrainSubagentCoordinator {
   async #closeLive(live: LiveSubagent, resumable = false): Promise<void> {
     if (live.closingPromise) return live.closingPromise;
     live.closing = true;
+    const stopped = resumable && live.activeRun;
     live.closingPromise = (async () => {
       try {
         await live.operator
@@ -2144,7 +2144,16 @@ export class BrainSubagentCoordinator {
         await live.activeRun?.catch(() => undefined);
         await live.pluginRuntime?.close().catch(() => undefined);
         await this.#options.brain.discard(live.operator).catch(() => undefined);
-        if (!resumable && this.#options.store.get(live.agentId)) {
+        // However the turn broke off, only the daemon stopped it, so its worker can go on.
+        const status = this.#options.store.get(live.agentId)?.status;
+        if (stopped && (status === "failed" || status === "cancelled")) {
+          const lastError = "Daemon stopped while subagent was running.";
+          this.#options.store.updateStatus(live.agentId, "interrupted", { lastError });
+          this.#options.store.appendEvent(live.agentId, live.voiceSessionId, "interrupted", {
+            reason: "daemon_stop",
+          });
+        }
+        if (!resumable && status) {
           this.#options.store.updateStatus(live.agentId, "closed");
           this.#options.store.appendEvent(live.agentId, live.voiceSessionId, "closed", {});
           this.#notifyChanged(live.voiceSessionId);

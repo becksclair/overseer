@@ -13,6 +13,7 @@ import { until } from "@overseer/test-support";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { deleteSession } from "./brain-driver-fixture.ts";
 import { BusinessCallModels, businessCallRecords } from "./business-calls.ts";
 import { Ledger } from "./ledger.ts";
 import { BRAIN_PROJECT_ID, DEFAULT_BRAIN_MODEL, OperatorDrivers } from "./operator-drivers.ts";
@@ -26,6 +27,7 @@ import { createOperatorRuntime } from "./runtime.ts";
 import { WorkerProfileSettingsStore } from "./worker-profiles.ts";
 
 const SHOP = "+34900111222";
+const OTHER = "+34900000999";
 const OWNER = "owner-chat";
 const errand = {
   mandate: { action: "information" as const, requested: ["price" as const] },
@@ -52,7 +54,12 @@ async function boot(directory = mkdtempSync(join(tmpdir(), "overseer-business-ca
   });
   ledger.operatorDriver = "brain";
   const usage: BrainUsageEvent[] = [];
-  const state: { terra: boolean; unavailable?: OperatorUnavailableReason; now: Date } = {
+  const state: {
+    terra: boolean;
+    unavailable?: OperatorUnavailableReason;
+    now: Date;
+    rejected?: string;
+  } = {
     terra: true,
     now: new Date("2026-12-23T10:00:00Z"),
   };
@@ -114,7 +121,12 @@ async function boot(directory = mkdtempSync(join(tmpdir(), "overseer-business-ca
       unbindSessionDevice: () => {},
       placeCall: async (number: string) => {
         placed.push(number);
-        return { ok: true, commandId: `dial-${placed.length}`, timestamp: state.now.toISOString() };
+        return {
+          ok: !state.rejected,
+          error: state.rejected,
+          commandId: `dial-${placed.length}`,
+          timestamp: state.now.toISOString(),
+        };
       },
     } as never,
   });
@@ -360,7 +372,7 @@ test("a restart keeps a started call on its model", async () => {
   expect(second.terra()).toEqual([[DEFAULT_BRAIN_MODEL, "low", "priority"]]);
 });
 
-test.each([SHOP, "+34900000999"])(
+test.each([SHOP, OTHER, undefined])(
   "a restart while it rings keeps the call on its model (the phone reports %s)",
   async (callerNumber) => {
     const first = await boot();
@@ -374,8 +386,36 @@ test.each([SHOP, "+34900000999"])(
     await second.work("phone-1", "after");
     expect(second.terra()).toEqual([[DEFAULT_BRAIN_MODEL, "low", "priority"]]);
     expect(second.fireworks.requests).toEqual([]);
+    // Used up by the call it was for. Another number may still be followed by that call.
+    expect(second.calls.dialed() === undefined).toBe(callerNumber !== OTHER);
   },
 );
+
+test.each(["rejected", "not answered"])(
+  "a dial that was %s decides nothing for the next call",
+  async (how) => {
+    const t = await boot();
+    t.ledger.startSessionConnection(OWNER, "openai", "desktop");
+    if (how === "rejected") t.state.rejected = "line refused";
+    const { errandId } = (await t.dial()) as { errandId: string };
+    if (how === "not answered")
+      await t.runtime.outboundErrands.handlePhoneCallEnded({ errandId, connected: false });
+    await t.connect("phone-manual", { ...t.outbound, callerNumber: OTHER });
+    await t.work("phone-manual", "manual");
+    expect(t.codex.requests).toEqual([]);
+    expect(t.fireworks.requests).toHaveLength(1);
+  },
+);
+
+test("deleting a conversation deletes the numbers it dialed", async () => {
+  const t = await boot();
+  const epoch = t.ledger.startSessionConnection(OWNER, "openai", "desktop");
+  expect(await t.dial()).toMatchObject({ status: "dialing" });
+  const dials = () => t.ledger.database.query("SELECT phone_number FROM business_call_dials").all();
+  expect(dials()).toEqual([{ phone_number: SHOP }]);
+  deleteSession(t.ledger, OWNER, epoch);
+  expect(dials()).toEqual([]);
+});
 
 test("a call to a business gets its task and nothing else of the owner's", async () => {
   const t = await boot();

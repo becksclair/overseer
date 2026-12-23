@@ -4,7 +4,7 @@ import { workerProfilesSchema, type BrainChoice, type WorkerProfiles } from "@ov
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { command } from "./brain-driver-fixture.ts";
+import { deleteSession } from "./brain-driver-fixture.ts";
 import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
 import { Ledger } from "./ledger.ts";
@@ -184,18 +184,7 @@ test("deleting a conversation does not lower what the profiles have spent", asyn
   limit(2);
   spend(data.agentId, 2);
   await coordinator.closeForSession(SESSION);
-  const { confirmationToken } = ledger.createDeletionPreview("desktop", {
-    scope: { kind: "session", sessionId: SESSION },
-  });
-  const { operation } = ledger.prepareDeletion(
-    {
-      ...command(SESSION, ledger.resumeSessionConnection(SESSION, "openai", "desktop"), "delete"),
-      type: "HistoryDeleteSession",
-      payload: { targetSessionId: SESSION, confirmationToken },
-    },
-    "desktop",
-  );
-  ledger.finalizeDeletion(operation.deletionOperationId);
+  deleteSession(ledger, SESSION, ledger.resumeSessionConnection(SESSION, "openai", "desktop"));
   expect(ledger.subagents.get(data.agentId)).toBeUndefined();
   expect(profiles.snapshot().spentUsd).toBe(2);
   expect(profiles.resolve("everyday")).toHaveProperty("refused");
