@@ -6,9 +6,9 @@ import { Button } from "./button.tsx";
 import { SelectField } from "./select-field.tsx";
 import {
   callStatement,
+  compactTokens,
   currentMonth,
   formatCount,
-  formatTokens,
   monthLabel,
   monthOptions,
   monthStatement,
@@ -68,6 +68,12 @@ export type UsagePanelProps = {
   className?: string;
 };
 
+const MONTH_PICKER_ID = "usage-month-picker";
+
+/** Names the year only when it isn't this one. */
+const nameMonth = (month: string) =>
+  monthLabel(month, { year: month.slice(0, 4) !== currentMonth().slice(0, 4) });
+
 const isLong = (amount: UsageAmount) => amount.value.length > 10 || undefined;
 
 function Amount({ amount }: { amount: UsageAmount }) {
@@ -101,6 +107,8 @@ function ChargeDetail({
   note: string | undefined;
 }) {
   const share = total > 0 ? (row.costUsd / total) * 100 : 0;
+  const shareText =
+    share > 0 ? ` · ${share < 1 ? "under 1" : Math.round(share)}% of metered charges` : "";
   return (
     <section
       key={row.id}
@@ -114,15 +122,12 @@ function ChargeDetail({
       <p className="usage-detail__cost" data-long={isLong(row.amount)}>
         <Amount amount={row.amount} />
       </p>
-      <p className="usage-muted">{row.source}</p>
-      {share > 0 ? (
-        <p className="usage-muted">
-          {share < 1 ? "Under 1" : Math.round(share)}% of metered charges
-        </p>
-      ) : null}
+      <p className="usage-muted">{`${row.source}${shareText}`}</p>
       {row.detail.map((group) => (
         <div key={group.title}>
-          <h4 className="usage-eyebrow">{group.title}</h4>
+          <h4 className="usage-eyebrow" data-only={row.detail.length === 1 || undefined}>
+            {group.title}
+          </h4>
           <dl>
             {group.lines.map(([label, value]) => (
               <div key={label}>
@@ -234,8 +239,9 @@ function Statement({
             {statement.total.unavailable ? null : <small>USD</small>}
             {statement.total.partial ? <small className="usage-partial">· partial</small> : null}
           </p>
-          <p className="usage-muted">{statement.source}</p>
-          {statement.period ? <p className="usage-muted">{statement.period}</p> : null}
+          <p className="usage-muted">
+            {statement.period ? `${statement.source} · ${statement.period}` : statement.source}
+          </p>
         </div>
         {[statement.voice, statement.models].map((subtotal) => (
           <div className="usage-subtotal" key={subtotal.label}>
@@ -275,7 +281,6 @@ function Statement({
                   <span className="usage-row__name">
                     <strong>{item.label}</strong>
                     <small>{item.meta}</small>
-                    {item.note ? <small>{item.note}</small> : null}
                   </span>
                   <span className="usage-row__amount">
                     <Amount amount={item.amount} />
@@ -286,18 +291,14 @@ function Statement({
             ))}
           </ul>
           <p className="usage-subscription">
-            <span>Subscription · {formatTokens(statement.subscriptionTokens)}</span>
-            <strong>$0.00 cash</strong>
+            <span>Subscription · {compactTokens(statement.subscriptionTokens)}</span>
+            <strong>$0.00</strong>
           </p>
         </section>
         <ChargeDetail row={row} total={rowTotal} note={note} />
       </div>
 
       <ModelList rows={statement.providerModels} />
-
-      {statement.footer ? (
-        <footer className="usage-panel__footer">{statement.footer}</footer>
-      ) : null}
     </>
   );
 }
@@ -441,13 +442,20 @@ export function UsagePanel({
   }, [active, api, refreshUsage, refreshCall, selectedMonth, viewingCall]);
 
   const months = monthOptions(snapshot?.availableMonths ?? [], selectedMonth);
-  const position = months.indexOf(selectedMonth);
   const chooseMonth = (month: string) => {
     followCurrent.current = month === currentMonth();
     setSelectedMonth(month);
     setLoadError(undefined);
     void refreshUsage(month);
   };
+
+  // The month button becomes the picker once chosen, so focus moves with it.
+  const focusPicker = useRef(false);
+  useEffect(() => {
+    if (viewingCall || !focusPicker.current) return;
+    focusPicker.current = false;
+    document.getElementById(MONTH_PICKER_ID)?.focus({ preventScroll: true });
+  }, [viewingCall]);
 
   const monthRollup = snapshot?.month === selectedMonth ? snapshot : undefined;
   const callRollup = call.key === callKey ? call.rollup : undefined;
@@ -486,75 +494,51 @@ export function UsagePanel({
             <ChevronLeft aria-hidden="true" />
           </Button>
           <h2 id="usage-panel-title">Usage &amp; cost</h2>
-          <Button
-            variant="ghost"
-            size="icon"
-            aria-label="Refresh usage"
-            disabled={busy}
-            onClick={retry}
+          <div
+            className="usage-scope"
+            role="group"
+            aria-label="Usage period"
+            data-scope={viewingCall ? "call" : "month"}
+            data-single={!callKey || undefined}
           >
-            <RefreshCw aria-hidden="true" />
-          </Button>
-          <button className="panel-close" data-close-panel type="button" aria-label="Close">
-            ×
-          </button>
-        </div>
-
-        <div className="usage-toolbar">
-          {callKey ? (
-            <div
-              className="usage-scope"
-              role="group"
-              aria-label="Usage period"
-              data-scope={viewingCall ? "call" : "month"}
-            >
-              <span className="usage-scope__mark" aria-hidden="true" />
+            <span className="usage-scope__mark" aria-hidden="true" />
+            {callKey ? (
               <button type="button" aria-pressed={viewingCall} onClick={() => setScope("call")}>
                 This call
               </button>
-              <button type="button" aria-pressed={!viewingCall} onClick={() => setScope("month")}>
-                {monthLabel(selectedMonth, {
-                  year: selectedMonth.slice(0, 4) !== currentMonth().slice(0, 4),
-                })}
-              </button>
-            </div>
-          ) : null}
-          {viewingCall ? null : (
-            <div className="usage-months">
+            ) : null}
+            {viewingCall ? (
               <button
                 type="button"
-                className="usage-months__step"
-                aria-label="Previous month"
-                disabled={position < 0 || position >= months.length - 1}
-                onClick={() => chooseMonth(months[position + 1]!)}
+                aria-pressed={false}
+                onClick={() => {
+                  focusPicker.current = true;
+                  setScope("month");
+                }}
               >
-                <ChevronLeft aria-hidden="true" />
+                {nameMonth(selectedMonth)}
               </button>
+            ) : (
               <span className="ui-select-mount">
                 <SelectField
                   kind="list"
                   label="Usage month"
+                  triggerId={MONTH_PICKER_ID}
                   value={selectedMonth}
                   disabled={loading && !snapshot}
                   onSelect={chooseMonth}
                   options={months.map((month) => ({
                     value: month,
-                    label: monthLabel(month, { year: true }),
+                    label: nameMonth(month),
                     disabled: false,
                   }))}
                 />
               </span>
-              <button
-                type="button"
-                className="usage-months__step"
-                aria-label="Next month"
-                disabled={position <= 0}
-                onClick={() => chooseMonth(months[position - 1]!)}
-              >
-                <ChevronRight aria-hidden="true" />
-              </button>
-            </div>
-          )}
+            )}
+          </div>
+          <button className="panel-close" data-close-panel type="button" aria-label="Close">
+            ×
+          </button>
         </div>
 
         <div
@@ -582,6 +566,20 @@ export function UsagePanel({
             </p>
           )}
         </div>
+
+        <footer className="usage-panel__footer">
+          <span>{statement?.footer}</span>
+          <button
+            type="button"
+            className="usage-link"
+            aria-label="Refresh usage"
+            disabled={busy}
+            onClick={retry}
+          >
+            <RefreshCw aria-hidden="true" />
+            Refresh
+          </button>
+        </footer>
       </div>
     </aside>
   );

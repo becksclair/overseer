@@ -1,5 +1,4 @@
 .usage-panel {
-  color-scheme: light dark;
   --usage-ink: var(--halo-ink, var(--t3-foreground));
   --usage-soft: var(--halo-soft, var(--t3-foreground-secondary));
   --usage-muted: var(--halo-muted, var(--t3-foreground-muted));
@@ -51,12 +50,13 @@
 
 .usage-panel__heading {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 0.5rem;
+  gap: 0.75rem 0.5rem;
 }
 
 .usage-panel #usage-panel-title {
-  flex: 1;
+  flex: 1 1 auto;
   min-width: 0;
   margin: 0;
   font-size: 1.4375rem;
@@ -71,23 +71,22 @@
   height: 2.75rem;
 }
 
-.usage-toolbar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.6rem;
-}
-
 .usage-scope {
   position: relative;
   display: grid;
   flex: 1 1 100%;
+  order: 1;
   grid-template-columns: 1fr 1fr;
-  padding: 0.25rem;
   border: 1px solid var(--usage-line);
   border-radius: 0.8125rem;
+  padding: 0.25rem;
   background: var(--usage-surface);
+}
+
+.usage-scope[data-single] {
+  flex: 0 0 auto;
+  grid-template-columns: minmax(6.375rem, 1fr);
+  margin-inline-start: auto;
 }
 
 .usage-scope__mark {
@@ -105,64 +104,47 @@
   transform: translateX(100%);
 }
 
-.usage-scope button {
+.usage-scope[data-single] .usage-scope__mark {
+  width: calc(100% - 0.5rem);
+  transform: none;
+}
+
+.usage-scope > button {
   position: relative;
   z-index: 1;
   height: 2.75rem;
   border: 0;
   border-radius: 0.5625rem;
-  padding: 0 0.75rem;
+  padding: 0 0.625rem;
   color: var(--usage-muted);
   background: transparent;
   font: inherit;
-  font-weight: 550;
-  cursor: pointer;
-}
-
-.usage-scope button[aria-pressed="true"] {
-  color: var(--usage-accent);
-  font-weight: 650;
-}
-
-.usage-months {
-  display: flex;
-  flex: 1 1 100%;
-  align-items: center;
-  gap: 0.25rem;
-}
-
-.usage-months .ui-select-trigger {
-  flex: 1;
-  white-space: nowrap;
-  height: 2.75rem;
-  color: var(--usage-ink);
-  font-size: 0.9375rem;
+  font-size: 1rem;
   font-weight: 600;
-}
-
-.usage-months__step {
-  display: grid;
-  flex: none;
-  width: 2.75rem;
-  height: 2.75rem;
-  place-items: center;
-  border: 1px solid var(--usage-line);
-  border-radius: 0.75rem;
-  padding: 0;
-  color: var(--usage-ink);
-  background: transparent;
+  letter-spacing: -0.016em;
+  white-space: nowrap;
   cursor: pointer;
 }
 
-.usage-months__step:disabled {
-  color: var(--usage-muted);
-  cursor: default;
-  opacity: 0.45;
+.usage-scope > button[aria-pressed="true"] {
+  color: var(--usage-accent);
 }
 
-.usage-months__step svg {
-  width: 1.1rem;
-  height: 1.1rem;
+.usage-scope .ui-select-mount {
+  --ui-select-justify: center;
+  position: relative;
+  z-index: 1;
+}
+
+.usage-scope .ui-select-mount .ui-select-trigger.ui-select-trigger {
+  gap: 0.25rem;
+  height: 2.75rem;
+  padding: 0 0.625rem;
+}
+
+.usage-scope .ui-select-mount .ui-select-trigger > svg {
+  width: 0.875rem;
+  height: 0.875rem;
 }
 
 .usage-panel__body {
@@ -229,7 +211,7 @@
 .usage-total__amount small:not(.usage-partial) {
   color: var(--usage-muted);
   font-size: 1rem;
-  font-weight: 550;
+  font-weight: 600;
   letter-spacing: 0.04em;
 }
 
@@ -305,6 +287,11 @@
   cursor: pointer;
 }
 
+.usage-link:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+
 .usage-strip {
   display: flex;
   flex: none;
@@ -322,19 +309,19 @@
 }
 
 .usage-panel [data-surface="voice"] {
-  --usage-tone: var(--usage-accent);
+  --usage-tone: light-dark(#b33a72, #f29abe);
 }
 
 .usage-panel [data-surface="brain"] {
-  --usage-tone: color-mix(in srgb, var(--usage-accent) 55%, var(--usage-blue));
+  --usage-tone: light-dark(#7d4fa6, #bc92d7);
 }
 
 .usage-panel [data-surface="subagents"] {
-  --usage-tone: color-mix(in srgb, var(--usage-accent) 15%, var(--usage-blue));
+  --usage-tone: light-dark(#4762b3, #879bd8);
 }
 
 .usage-panel [data-surface="routines"] {
-  --usage-tone: color-mix(in srgb, var(--usage-blue) 45%, var(--usage-muted));
+  --usage-tone: light-dark(#2b7882, #74b1ba);
 }
 
 .usage-bill {
@@ -353,16 +340,22 @@
   line-height: 1.3;
 }
 
+.usage-bill li {
+  border-bottom: 1px solid var(--usage-line);
+}
+
 .usage-row {
   position: relative;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
+  align-content: center;
   gap: 0.25rem 0.6rem;
   width: 100%;
-  border: 1px solid transparent;
-  border-top-color: var(--usage-line);
-  padding: 0.75rem 2rem 0.75rem 1.65rem;
+  min-height: 4.4375rem;
+  border: 0;
+  border-radius: 0.625rem;
+  padding: 0.75rem 2.25rem 0.75rem 1.75rem;
   color: var(--usage-ink);
   background: transparent;
   font: inherit;
@@ -371,9 +364,7 @@
 }
 
 .usage-row[aria-pressed="true"] {
-  border-color: transparent;
-  border-radius: 0.625rem;
-  background: color-mix(in srgb, var(--usage-accent) 11%, transparent);
+  background: color-mix(in srgb, var(--usage-accent) 9%, transparent);
 }
 
 .usage-row i {
@@ -390,18 +381,19 @@
   display: grid;
   flex: 1 1 7rem;
   grid-template-columns: minmax(0, 1fr);
-  gap: 0.15rem;
+  gap: 0.125rem;
   min-width: 0;
 }
 
 .usage-row__name strong {
   font-size: 1rem;
   font-weight: 600;
+  line-height: 1.35;
 }
 
 .usage-row__name small {
   color: var(--usage-muted);
-  font-size: 0.75rem;
+  font-size: 0.875rem;
   line-height: 1.4;
 }
 
@@ -435,13 +427,13 @@
   align-items: center;
   justify-content: space-between;
   gap: 0.25rem 0.75rem;
-  border-top: 1px solid var(--usage-line);
   padding: 0.85rem 0.5rem;
   color: var(--usage-muted);
   font-size: 0.875rem;
 }
 
 .usage-panel .usage-detail {
+  position: relative;
   border: 1px solid var(--usage-line);
   border-radius: 1.0625rem;
   padding: 1.0625rem;
@@ -468,6 +460,21 @@
 
 .usage-panel .usage-detail h4 {
   margin: 1.125rem 0 0.4rem;
+}
+
+/* A lone group needs no visible title. It still names the list for a screen reader. */
+.usage-panel .usage-detail h4[data-only] {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.usage-detail h4[data-only] + dl {
+  margin-top: 1.125rem;
 }
 
 .usage-detail dl > div {
@@ -569,57 +576,78 @@
 }
 
 .usage-panel__footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0 0.75rem;
   color: var(--usage-muted);
   font-family: var(--usage-mono);
   font-size: 0.75rem;
 }
 
-@container usage (max-width: 19rem) {
+.usage-panel__footer .usage-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  margin-inline: auto -0.5rem;
+  color: var(--usage-soft);
+  font-family: inherit;
+  font-weight: 600;
+}
+
+.usage-panel__footer svg {
+  width: 1rem;
+  height: 1rem;
+}
+
+@container usage (min-width: 30rem) {
   .usage-panel__heading {
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
   }
 
-  .usage-panel #usage-panel-title {
-    flex-basis: 100%;
-    order: 1;
-  }
-
-  .usage-panel__heading [aria-label="Refresh usage"] {
-    margin-inline-start: auto;
-  }
-
-  .usage-months .ui-select-trigger {
-    gap: 0.25rem;
-    padding-inline: 0.5rem;
-    font-size: 0.875rem;
-  }
-}
-
-@container usage (min-width: 38rem) {
   .usage-scope {
-    flex: 0 1 17rem;
-  }
-
-  .usage-months {
-    flex: 0 1 19rem;
-    margin-inline-start: auto;
+    flex: 0 0 auto;
+    order: 0;
   }
 }
 
+/* The wide layout follows docs/design/halo/cost-tablet.png. */
 @container usage (min-width: 40rem) {
   .usage-panel #usage-panel-title {
     font-size: 1.9375rem;
   }
 
+  .usage-panel__heading {
+    margin-bottom: 1.1875rem;
+  }
+
+  .usage-panel__body {
+    gap: 1.5rem;
+  }
+
+  .usage-eyebrow {
+    font-size: 0.8125rem;
+  }
+
+  .usage-muted {
+    font-size: 0.9375rem;
+  }
+
   .usage-overview {
     display: grid;
-    grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr) minmax(0, 1fr);
-    gap: 0.75rem;
+    grid-template-columns: minmax(0, 1.6fr) minmax(0, 1.05fr) minmax(0, 1fr);
+    gap: 0;
     align-items: center;
   }
 
+  .usage-total {
+    padding-right: 0.75rem;
+  }
+
   .usage-total__amount {
-    font-size: clamp(3.125rem, 7.5cqi, 4.125rem);
+    font-size: clamp(3.125rem, 7.7cqi, 4.125rem);
+    line-height: 1.2;
   }
 
   .usage-total__amount[data-long] {
@@ -627,8 +655,13 @@
   }
 
   .usage-subtotal {
+    gap: 0.5rem;
     border-left: 1px solid var(--usage-line);
-    padding-left: 1.25rem;
+    padding-left: 1.625rem;
+  }
+
+  .usage-subtotal:not(:last-child) {
+    padding-right: 0.75rem;
   }
 
   .usage-subtotal__amount {
@@ -642,6 +675,25 @@
   .usage-bill {
     grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr);
     gap: 1.875rem;
+    margin-top: 0.375rem;
+  }
+
+  .usage-panel .usage-bill h3,
+  .usage-panel .usage-models h3 {
+    margin-bottom: 1.0625rem;
+    font-size: 1.375rem;
+  }
+
+  .usage-row {
+    padding-inline: 2.125rem 2.625rem;
+  }
+
+  .usage-row i {
+    left: 0.75rem;
+  }
+
+  .usage-row svg {
+    right: 0.75rem;
   }
 
   .usage-row__name strong {
@@ -650,6 +702,34 @@
 
   .usage-row__amount {
     font-size: 1.375rem;
+  }
+
+  .usage-panel .usage-subscription {
+    padding-inline: 0.8125rem;
+    font-size: 0.9375rem;
+  }
+
+  .usage-panel .usage-detail {
+    padding: 1.5rem 1.4375rem 1.25rem;
+  }
+
+  .usage-panel .usage-detail h3 {
+    margin: 1.0625rem 0 0.125rem;
+  }
+
+  .usage-panel .usage-detail__cost {
+    margin-bottom: 0.25rem;
+  }
+
+  .usage-detail dl > div {
+    align-items: center;
+    min-height: 2.75rem;
+    padding: 0.5rem 0;
+    font-size: 1rem;
+  }
+
+  .usage-panel .usage-detail__note {
+    margin-top: 1.25rem;
   }
 }
 
