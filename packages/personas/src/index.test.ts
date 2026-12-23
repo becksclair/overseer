@@ -322,7 +322,10 @@ describe("persona packages", () => {
 
   test("provides Peninsular Spanish OpenAI Live rules without English tool leaks", () => {
     const es = personaContracts("es-ES");
-    expect(es.openAiLiveCallRules).toContain("Política de delegación:");
+    // GPT-Live is documented to follow these headings. Translated, they left her talking over people.
+    expect(es.openAiLiveCallRules).toContain("\n\nBackchannel policy:\n");
+    expect(es.openAiLiveCallRules).toContain("\n\nInterruption policy:\n");
+    expect(es.openAiLiveCallRules).toContain("\n\nDelegation policy:\n");
     expect(es.openAiLiveCallRules).toContain("Silencio al cambiar de modo:");
     expect(es.openAiLiveCallRules).toContain("entra en modo análisis");
     expect(es.openAiLiveCallRules).toContain("congela todas las funciones motoras");

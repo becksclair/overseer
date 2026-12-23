@@ -2281,7 +2281,7 @@ describe("operator runtime", () => {
       expect(created.persona.effectiveLiveInstructions).toContain(
         `${marta.raw.live}\n\n${liveStandingGuidance}\n${ledger.standingInstructions.prompt()}\n\n${spanish.openAiLiveCallRules}\n\n${spanish.spokenFarewellRule}`,
       );
-      expect(created.persona.effectiveLiveInstructions).toContain("Política de delegación:");
+      expect(created.persona.effectiveLiveInstructions).toContain("Delegation policy:");
       expect(created.persona.effectiveLiveInstructions).not.toContain(OPENAI_LIVE_CALL_RULES);
       expect(created.persona.effectiveLiveInstructions).not.toContain(SPOKEN_FAREWELL_RULE);
       inbox.socket.close();
