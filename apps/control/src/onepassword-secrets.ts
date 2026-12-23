@@ -302,7 +302,14 @@ export function containsOnePasswordReference(value: string): boolean {
 
 /** The value with every reference replaced by a marker, for comparing everything around them. */
 export function maskOnePasswordReferences(value: string): string {
-  return value.replace(OP_REFERENCE_GLOBAL, "op://");
+  if (!containsOnePasswordReference(value)) return value;
+  let masked = "";
+  let from = 0;
+  for (const { start, end } of extractOnePasswordReferences(value)) {
+    masked += `${value.slice(from, start)}op://`;
+    from = end;
+  }
+  return masked + value.slice(from);
 }
 
 export type MatchedOnePasswordReference = {

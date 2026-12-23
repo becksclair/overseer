@@ -176,7 +176,7 @@ function serverKey(id: PortableMcpServerId): string {
   return `${id.plugin}\0${id.server}`;
 }
 
-function awaitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+export function awaitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return promise;
   if (signal.aborted) {
     return Promise.reject(
@@ -373,6 +373,12 @@ export class PortableMcpPool {
     };
   }
 
+  /** Settles when the current replacements of these plugins end. Undefined when there are none. */
+  replacementOf(plugins: readonly string[]): Promise<unknown> | undefined {
+    const swaps = plugins.flatMap((plugin) => this.#replacements.get(plugin) ?? []);
+    return swaps.length > 0 ? Promise.all(swaps) : undefined;
+  }
+
   /** Run new work once no replacement is under way, and hold off the next one until it ends. */
   async #admitWork<T>(
     plugin: string,
@@ -411,11 +417,9 @@ export class PortableMcpPool {
     id: PortableMcpServerId,
     options: { refresh?: boolean; signal?: AbortSignal } = {},
   ): Promise<CachedMcpTool[]> {
-    if (!options.refresh) {
-      const cached = this.getCachedTools(id);
-      if (cached) return cached;
-    }
     return this.#admitWork(id.plugin, options.signal, async () => {
+      const cached = options.refresh ? undefined : this.getCachedTools(id);
+      if (cached) return cached;
       const conn = await this.#ensureConnected(id, {
         forceRefreshCatalog: options.refresh === true,
         signal: options.signal,

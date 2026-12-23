@@ -25,7 +25,7 @@ import {
 } from "./portable-plugins-schema.ts";
 
 type Diagnostic = { path: string; message: string };
-type Report = (path: string, message: string) => void;
+type Report = (path: string, message: string, mcpServer?: string) => void;
 
 function within(root: string, path: string): boolean {
   const local = relative(root, path);
@@ -284,7 +284,8 @@ async function* configSources(
   }
 }
 
-async function mcpServers(
+/** The MCP servers a package declares. Reports each one it skips by name. */
+export async function portableMcpServers(
   root: string,
   format: PluginFormat,
   manifest: PluginManifest,
@@ -310,8 +311,9 @@ async function mcpServers(
     for (const name of Object.keys(data).toSorted()) {
       const parsed = parseMcpServer(data[name], agent);
       if (!parsed || !name.trim())
-        report(config.path, `Ignored invalid or unsupported MCP server "${name}".`);
-      else if (entries.has(name)) report(config.path, `Ignored duplicate MCP server "${name}".`);
+        report(config.path, `Ignored invalid or unsupported MCP server "${name}".`, name);
+      else if (entries.has(name))
+        report(config.path, `Ignored duplicate MCP server "${name}".`, name);
       else if (
         parsed.type === "streamable-http" &&
         !parsed.auth &&
@@ -478,7 +480,7 @@ async function listComponents(
       ).keys(),
     ],
     hooks: await hooks(root, manifest, file, report, supplement),
-    mcpServers: await mcpServers(root, format, manifest, file, report, mcpAuth),
+    mcpServers: await portableMcpServers(root, format, manifest, file, report, mcpAuth),
   };
 }
 
@@ -607,6 +609,10 @@ async function discoverPackages(
   }
   return { roots, plugins, diagnostics };
 }
+
+export type PortablePluginManifest = NonNullable<
+  Awaited<ReturnType<typeof readPortablePluginManifest>>
+>;
 
 export type DiscoveredPortablePluginPackage = Awaited<
   ReturnType<typeof discoverPackages>

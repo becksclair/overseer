@@ -37,6 +37,7 @@ import {
   marketplaceCatalogSchema,
   parseGitHubRepoUrl,
   PluginMarketplaceError,
+  type PluginReplacement,
   uninstallFullPluginPackage,
 } from "./plugin-marketplace.ts";
 import type { PluginInstallSource, PluginStateStore } from "./plugin-state-store.ts";
@@ -92,8 +93,9 @@ type PluginUpdateCandidate = {
   plugin: string;
   marketplaceId: string;
   version: string;
-  installed: DiscoveredPortablePluginPackage;
 };
+
+const IN_USE = "The plugin is in use. Try again when it finishes.";
 
 /** Newer by semantic versioning. A missing or unordered version is never newer. */
 function isNewerVersion(candidate: string | undefined, installed: string | undefined): boolean {
@@ -626,7 +628,16 @@ export class PluginManager {
     context: { allowLocalPaths: boolean },
   ): Promise<PluginsSnapshot> {
     return this.#runSerialized(async () => {
-      const plugin = await this.#install(request, context);
+      const updating = "update" in request && request.update === true;
+      const plugin = await this.#install(updating ? { ...request, replace: true } : request, {
+        allowLocalPaths: context.allowLocalPaths,
+        ...(updating && {
+          admit: (replacement: PluginReplacement) => {
+            this.#assertNewer(replacement);
+            if (this.#busyReason(replacement.plugin)) throw new PluginBusyError(IN_USE);
+          },
+        }),
+      });
       this.options.stateStore.clearUpdate(plugin);
       return this.#emitChange();
     });
@@ -639,7 +650,7 @@ export class PluginManager {
       allowLocalPaths: boolean;
       signal?: AbortSignal;
       /** Runs on the validated package before anything is torn down. Throw to keep the old one. */
-      admit?: (staged: DiscoveredPortablePluginPackage) => void;
+      admit?: (replacement: PluginReplacement) => void;
     },
   ): Promise<string> {
     this.#assertOpen();
@@ -656,20 +667,13 @@ export class PluginManager {
       fetchFn: this.options.fetchFn,
       githubToken: this.options.githubToken,
       signal: context.signal,
-      onBeforeReplace: async (
-        pluginName: string,
-        servers: ReadonlySet<string>,
-        staged: DiscoveredPortablePluginPackage,
-        source: PluginInstallSource,
-      ) => {
-        const { plugins } = await discoverPortablePluginPackages([this.#pluginsRoot]);
-        const installed = plugins.find((pkg) => pkg.name === pluginName);
+      onBeforeReplace: async (replacement: PluginReplacement) => {
+        const { plugin: pluginName, installed, staged, source } = replacement;
         // Nothing may run between admitting the update and reserving the plugin.
-        context.admit?.(staged);
+        context.admit?.(replacement);
         release = this.options.pool.beginReplacement(pluginName);
-        if (!release)
-          throw new PluginBusyError("The plugin is in use. Try again when it finishes.");
-        unchanged = servers;
+        if (!release) throw new PluginBusyError(IN_USE);
+        unchanged = replacement.unchanged;
         const before = secretRecipients(installed);
         const after = secretRecipients(staged);
         const sameTarget = new Set(
@@ -776,16 +780,16 @@ export class PluginManager {
       return (catalog.data?.plugins ?? []).flatMap(({ name: plugin, version: listed }) => {
         const installed = packages.get(plugin);
         const version = offeredVersion(sources.get(plugin), mp, listed, installed?.version);
-        return installed && version ? [{ plugin, marketplaceId: mp.id, version, installed }] : [];
+        return version ? [{ plugin, marketplaceId: mp.id, version }] : [];
       });
     });
   }
 
   /** Plugins that `autoUpdate` would update. */
-  async availableUpdates(): Promise<{ plugin: string; version: string }[]> {
+  async availableUpdates(): Promise<PluginUpdateCandidate[]> {
     return this.#runSerialized(async () => {
       this.#assertOpen();
-      return (await this.#updateCandidates()).map(({ plugin, version }) => ({ plugin, version }));
+      return this.#updateCandidates();
     });
   }
 
@@ -799,8 +803,8 @@ export class PluginManager {
       const { stateStore } = this.options;
       const candidate = (await this.#updateCandidates()).find((entry) => entry.plugin === plugin);
       if (!candidate) return "current" as const;
-      const { installed, marketplaceId, version } = candidate;
-      const fromVersion = installed.version!;
+      const { marketplaceId, version } = candidate;
+      let applied: { fromVersion: string; version: string } | undefined;
       try {
         this.#assertUpdateIdle(plugin);
         await this.#install(
@@ -808,13 +812,9 @@ export class PluginManager {
           {
             allowLocalPaths: false,
             signal: options.signal,
-            admit: (staged) => {
+            admit: (replacement) => {
               options.signal?.throwIfAborted();
-              if (staged.version !== version)
-                throw new PluginManagerError(
-                  "plugin_error",
-                  `The marketplace lists v${version}, but its package is v${staged.version ?? "unknown"}.`,
-                );
+              applied = this.#assertNewer(replacement);
               this.#assertUpdateIdle(plugin);
             },
           },
@@ -824,11 +824,7 @@ export class PluginManager {
         const wrapped = this.#wrapError(error);
         return this.#savePending(plugin, version.slice(0, 64), wrapped);
       }
-      stateStore.saveAppliedUpdate(plugin, {
-        fromVersion: fromVersion.slice(0, 64),
-        version: version.slice(0, 64),
-        at: new Date().toISOString(),
-      });
+      stateStore.saveAppliedUpdate(plugin, { ...applied!, at: new Date().toISOString() });
       await this.#emitChange();
       return "updated" as const;
     });
@@ -856,16 +852,39 @@ export class PluginManager {
     return next.state;
   }
 
+  /** The package must be the version listed right now, and newer than the installed one. */
+  #assertNewer({ plugin, installed, staged, listedVersion }: PluginReplacement) {
+    const from = installed?.version;
+    const { version } = staged;
+    if (version !== listedVersion)
+      throw new PluginManagerError(
+        "plugin_error",
+        `The marketplace lists v${listedVersion ?? "unknown"}, but its package is v${version ?? "unknown"}.`,
+      );
+    if (!from || !version || !isNewerVersion(version, from))
+      throw new PluginManagerError(
+        "conflict",
+        `The marketplace no longer has a newer version of ${plugin}. It stays on v${from ?? "unknown"}.`,
+        409,
+      );
+    return { fromVersion: from.slice(0, 64), version: version.slice(0, 64) };
+  }
+
   #assertUpdateIdle(plugin: string): void {
+    const reason = this.#busyReason(plugin);
+    if (reason) throw new PluginBusyError(reason);
+  }
+
+  /** What replacing this plugin now would interrupt, if anything. */
+  #busyReason(plugin: string): string | undefined {
     const signingIn = [...this.#pendingOAuthAborts.keys(), ...this.#pendingOAuth.keys()].some(
       (key) => key.startsWith(`${plugin}\0`),
     );
-    const reason = signingIn
+    return signingIn
       ? "Waiting for sign-in to finish."
       : this.options.pool.hasActiveWork(plugin)
         ? "Waiting for the plugin to finish what it is doing."
         : this.options.busyReason?.(plugin);
-    if (reason) throw new PluginBusyError(reason);
   }
 
   /** Replacing a package drops its cached tool catalog. Refill it so nothing waits for first use. */

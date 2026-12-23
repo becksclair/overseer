@@ -27,7 +27,11 @@ import {
   type PluginSubagentRuntimeOptions,
 } from "./plugin-subagent-runtime.ts";
 import { getPortableMcpOAuthStatus, type PortableMcpOAuthStatus } from "./portable-mcp-oauth.ts";
-import type { PortableMcpCallAuthorization, PortableMcpPool } from "./portable-mcp-pool.ts";
+import {
+  awaitWithAbort,
+  type PortableMcpCallAuthorization,
+  type PortableMcpPool,
+} from "./portable-mcp-pool.ts";
 import {
   defaultPortablePluginRoots,
   discoverPortablePluginPackages,
@@ -767,6 +771,16 @@ export class BrainSubagentCoordinator {
     }
   }
 
+  /** A subagent started while its plugin is being replaced would be closed by the replacement. */
+  async #whenReplaced(plugins: readonly string[], signal: AbortSignal | undefined): Promise<void> {
+    try {
+      for (let swap; (swap = this.#options.pool.replacementOf(plugins));)
+        await awaitWithAbort(swap, signal);
+    } catch {
+      // Aborted. The caller checks its own signal.
+    }
+  }
+
   /** Whether closing this plugin's subagents now would interrupt a running or starting one. */
   isPluginBusy(pluginName: string): boolean {
     return (
@@ -1045,6 +1059,7 @@ export class BrainSubagentCoordinator {
     parentSignal: AbortSignal | undefined,
     sessionContext: SessionChannelContext,
   ) {
+    await this.#whenReplaced(input.plugins ?? [], parentSignal);
     const activeCount = [...this.#live.values()].filter(
       (entry) => entry.voiceSessionId === sessionId && !entry.closing,
     ).length;
@@ -1294,6 +1309,7 @@ export class BrainSubagentCoordinator {
     parentSignal: AbortSignal | undefined,
     sessionContext: SessionChannelContext,
   ) {
+    await this.#whenReplaced(this.#options.store.get(input.target)?.plugins ?? [], parentSignal);
     let live = this.#live.get(input.target);
     if (!live) {
       const resumed = await this.#rehydrate(

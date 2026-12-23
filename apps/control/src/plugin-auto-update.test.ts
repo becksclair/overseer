@@ -1,12 +1,14 @@
 import { afterEach, expect, test } from "bun:test";
 import type { PluginsSnapshot } from "@overseer/protocol";
 import {
+  cpSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
   renameSync,
   rmSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -127,7 +129,7 @@ function workspace(options: Partial<PluginManagerOptions> = {}) {
   /** Press Update. */
   const update = (name: string) =>
     manager.install(
-      { marketplaceId: "heliasar", plugin: name, replace: true },
+      { marketplaceId: "heliasar", plugin: name, update: true },
       { allowLocalPaths: false },
     );
   const run = async (advanceMs = PLUGIN_UPDATE_CHECK_MS) => {
@@ -591,21 +593,150 @@ test("a withdrawn or redirected update disappears with the snapshot that says so
 
 test("puts back a plugin whose replacement was cut off", async () => {
   const w = workspace();
-  await w.install("mail");
-  await w.install("done");
-  const backup = (name: string) => {
+  for (const name of ["moved", "swapped", "saved"]) await w.install(name);
+  // Move the installed version aside, as a replacement does, at a time relative to the last save.
+  const moveAside = (name: string, offsetMs: number) => {
     const dir = join(w.pluginsRoot, `.overseer-backup-${name}`);
     mkdirSync(dir);
-    return join(dir, name);
+    renameSync(join(w.pluginsRoot, name), join(dir, name));
+    const at = new Date(Date.parse(w.ledger.plugins.getInstallation(name)!.updatedAt) + offsetMs);
+    utimesSync(dir, at, at);
   };
-  renameSync(join(w.pluginsRoot, "mail"), backup("mail"));
-  mkdirSync(backup("done"));
+  const putNewVersion = (name: string) => {
+    w.publish(name, { version: "1.1.0" });
+    cpSync(join(w.marketplace, name), join(w.pluginsRoot, name), { recursive: true });
+  };
+  moveAside("moved", 1_000);
+  moveAside("swapped", 1_000);
+  putNewVersion("swapped");
+  moveAside("saved", -1_000);
+  putNewVersion("saved");
 
-  await recoverInterruptedReplacements(w.pluginsRoot);
+  await recoverInterruptedReplacements(w.pluginsRoot, w.ledger.plugins);
 
-  expect(readdirSync(w.pluginsRoot).toSorted()).toEqual(["done", "mail"]);
+  expect(readdirSync(w.pluginsRoot).toSorted()).toEqual(["moved", "saved", "swapped"]);
+  expect((await w.summary("moved")).version).toBe("1.0.0");
+  expect((await w.summary("swapped")).version).toBe("1.0.0");
+  expect((await w.summary("saved")).version).toBe("1.1.0");
+  // The restored version is still offered its update.
+  await w.manager.refreshMarketplace("heliasar");
+  expect((await w.manager.availableUpdates()).map(({ plugin }) => plugin)).toEqual(["swapped"]);
+});
+
+test.each([
+  ["a server it cannot read", { api: { type: "streamable-http", url: "not a url" } }],
+  ["servers it cannot read", "broken"],
+])("an update that describes %s keeps the working version", async (_, servers) => {
+  const w = workspace();
+  await w.install("mail");
+  w.publish("mail", { version: "1.1.0", servers: servers as Record<string, unknown> });
+  await w.run();
+  const mail = await w.summary("mail");
+  expect(mail).toMatchObject({ version: "1.0.0", pendingUpdate: { state: "failed" } });
+  expect(mail.mcpServers.map(({ name }) => name)).toEqual(["api"]);
+  expect(w.grants.get({ plugin: "mail", server: "api" })?.invalidated).toBe(0);
+  expect(w.invalidated).toEqual([]);
+});
+
+test("removing a server on purpose is fine even when another was never supported", async () => {
+  const w = workspace();
+  const { api } = http("https://mail.example.test/mcp");
+  const extra = http("https://extra.example.test/mcp").api;
+  const legacy = { type: "sse", url: "https://old.example.test/sse" };
+  await w.install("mail", { version: "1.0.0", servers: { api, extra, legacy } });
+  w.publish("mail", { version: "1.1.0", servers: { api, legacy } });
+  await w.run();
+  const mail = await w.summary("mail");
+  expect(mail.version).toBe("1.1.0");
+  expect(mail.mcpServers.map(({ name }) => name)).toEqual(["api"]);
+});
+
+test("a listing withdrawn after the check stops the update, automatically and by hand", async () => {
+  const w = workspace();
+  await w.install("mail");
+  w.publish("mail", { version: "1.1.0" });
+  await w.manager.refreshMarketplace("heliasar");
+  expect((await w.manager.availableUpdates()).length).toBe(1);
+
+  // The listing goes back while the newer package is still there.
+  w.publish("mail", { version: "1.0.0", packageVersion: "1.1.0" });
+  expect(await w.manager.autoUpdate("mail")).toBe("failed");
   expect((await w.summary("mail")).version).toBe("1.0.0");
-  expect((await w.summary("done")).version).toBe("1.0.0");
+
+  w.publish("mail", { version: "0.9.0" });
+  await expect(w.update("mail")).rejects.toThrow("no longer has a newer version");
+  expect((await w.summary("mail")).version).toBe("1.0.0");
+});
+
+test("Update waits its turn behind an automatic update and never interrupts a call", async () => {
+  let inCall = true;
+  const w = workspace({ busyReason: () => (inCall ? "In a call." : undefined) });
+  await w.install("mail");
+  w.publish("mail", { version: "1.1.0" });
+  await w.manager.refreshMarketplace("heliasar");
+  await expect(w.update("mail")).rejects.toThrow("in use");
+  expect(w.invalidated).toEqual([]);
+
+  inCall = false;
+  const automatic = w.manager.autoUpdate("mail");
+  await expect(w.update("mail")).rejects.toThrow("It stays on v1.1.0");
+  expect(await automatic).toBe("updated");
+  // Torn down once, before and after the one swap.
+  expect(w.invalidated).toEqual(["mail", "mail"]);
+});
+
+test("a tool listing that arrives during the swap describes the new version", async () => {
+  const servers = http(toolServer());
+  let updating = false;
+  let listing: Promise<unknown> | undefined;
+  let settled = false;
+  let settledDuringSwap = false;
+  const w = workspace({
+    onPluginInvalidated: async () => {
+      if (!updating || listing) return;
+      listing = w.pool.listTools({ plugin: "mail", server: "api" }).finally(() => (settled = true));
+      await Bun.sleep(5);
+      settledDuringSwap = settled;
+    },
+  });
+  await w.install("mail", { version: "1.0.0", servers });
+  await w.pool.listTools({ plugin: "mail", server: "api" });
+  updating = true;
+  w.publish("mail", { version: "1.1.0", servers });
+  await w.run();
+  await listing;
+  expect(settledDuringSwap).toBe(false);
+});
+
+test("does not ask an unreachable marketplace again to install what it listed before", async () => {
+  let online = true;
+  const attempts: number[] = [];
+  let now = 0;
+  const updater = new PluginAutoUpdater({
+    stateStore: {
+      listMarketplaces: () => [{ id: "mp", url: "https://github.com/a/b" }] as never,
+    },
+    manager: {
+      refreshMarketplace: async () => {
+        if (!online) throw new Error("offline");
+        return undefined as never;
+      },
+      availableUpdates: async () => [{ plugin: "mail", marketplaceId: "mp", version: "1.1.0" }],
+      autoUpdate: async () => {
+        attempts.push(now / MINUTE);
+        return "waiting" as const;
+      },
+    },
+    now: () => now,
+  });
+  await updater.runDue();
+  online = false;
+  for (now = 60 * MINUTE; now < 70 * MINUTE; now += MINUTE) await updater.runDue();
+  expect(attempts).toEqual([0]);
+  online = true;
+  for (; now < 80 * MINUTE; now += MINUTE) await updater.runDue();
+  expect(attempts[1]).toBe(75);
+  await updater.close();
 });
 
 test("backs off while a marketplace is unreachable and recovers on its own", async () => {

@@ -228,6 +228,11 @@ export class PluginStateStore {
     return row ? mapInstallation(row) : undefined;
   }
 
+  /** Save several plugin changes as one, so a crash keeps all of them or none. */
+  atomically<T>(work: () => T): T {
+    return this.database.transaction(work)();
+  }
+
   upsertInstallation(input: {
     plugin: string;
     enabled?: boolean;

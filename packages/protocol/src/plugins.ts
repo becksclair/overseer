@@ -136,6 +136,8 @@ export const pluginInstallRequestSchema = z.union([
     marketplaceId: marketplaceIdSchema,
     plugin: pluginNameSchema,
     replace: z.boolean().optional(),
+    /** Replace only with a newer version, and only while the plugin is not in use. */
+    update: z.boolean().optional(),
     enable: z.boolean().optional(),
     permissionTier: pluginPermissionTierSchema.optional(),
   }),

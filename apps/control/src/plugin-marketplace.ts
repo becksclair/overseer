@@ -40,8 +40,10 @@ import { resolvePortableMcpTarget, remoteTarget, fingerprint } from "./portable-
 import { manifestPaths } from "./portable-plugins-schema.ts";
 import {
   discoverPortablePluginPackages,
+  portableMcpServers,
   readPortablePluginManifest,
   type DiscoveredPortablePluginPackage,
+  type PortablePluginManifest,
 } from "./portable-plugins.ts";
 
 export class PluginMarketplaceError extends Error {
@@ -617,18 +619,53 @@ async function copyDirectoryToStaging(sourceRoot: string, staging: string): Prom
 
 const BACKUP_PREFIX = ".overseer-backup-";
 
-/** Put back any package whose replacement was cut off after the old version was moved aside. */
-export async function recoverInterruptedReplacements(pluginsRoot: string): Promise<void> {
+/**
+ * Put back any package whose replacement was cut off before it was saved. Saving stamps the
+ * installation, so an installation newer than its backup means the replacement finished.
+ */
+export async function recoverInterruptedReplacements(
+  pluginsRoot: string,
+  stateStore: Pick<PluginStateStore, "getInstallation">,
+): Promise<void> {
   const entries = await readdir(pluginsRoot).catch(() => []);
   for (const entry of entries.filter((name) => name.startsWith(BACKUP_PREFIX))) {
     const backup = join(pluginsRoot, entry);
+    const movedAsideAt = Math.floor((await stat(backup)).mtimeMs);
     for (const plugin of await readdir(backup)) {
+      const savedAt = Date.parse(stateStore.getInstallation(plugin)?.updatedAt ?? "");
+      if (savedAt >= movedAsideAt) continue;
       const destination = join(pluginsRoot, plugin);
-      if (!(await lstat(destination).catch(() => undefined)))
-        await rename(join(backup, plugin), destination);
+      await rm(destination, { recursive: true, force: true });
+      await rename(join(backup, plugin), destination);
     }
     await rm(backup, { recursive: true, force: true });
   }
+}
+
+/**
+ * Why a server the installed version has would vanish because the new package describes it badly.
+ * Discovery skips such servers, which is indistinguishable from removing them on purpose.
+ */
+async function unreadableServers(
+  root: string,
+  { format, manifest, file, mcpAuth }: PortablePluginManifest,
+  installed: DiscoveredPortablePluginPackage | undefined,
+): Promise<string | undefined> {
+  const problems: { message: string; server?: string }[] = [];
+  const servers = await portableMcpServers(
+    root,
+    format,
+    manifest,
+    file,
+    (_path, message, server) => problems.push({ message, server }),
+    mcpAuth,
+  );
+  const kept = new Set(servers.map(({ name }) => name));
+  const gone = new Set(
+    installed?.components.mcpServers.map(({ name }) => name).filter((name) => !kept.has(name)),
+  );
+  if (gone.size === 0) return undefined;
+  return problems.find(({ server }) => server === undefined || gone.has(server))?.message;
 }
 
 export type FullPluginInstallOptions = {
@@ -647,13 +684,20 @@ export type FullPluginInstallOptions = {
   treatAsArchive?: boolean;
   fetchFn?: typeof fetch;
   signal?: AbortSignal;
+  /** The version its marketplace lists right now. */
+  listedVersion?: string;
   /** Runs on the validated package before the installed one is touched. Throw to keep the old one. */
-  onBeforeReplace?: (
-    pluginName: string,
-    unchanged: ReadonlySet<string>,
-    staged: DiscoveredPortablePluginPackage,
-    source: PluginInstallSource,
-  ) => Promise<void> | void;
+  onBeforeReplace?: (replacement: PluginReplacement) => Promise<void> | void;
+};
+
+export type PluginReplacement = {
+  plugin: string;
+  installed?: DiscoveredPortablePluginPackage;
+  staged: DiscoveredPortablePluginPackage;
+  listedVersion?: string;
+  /** Servers whose address and credentials stay the same. */
+  unchanged: ReadonlySet<string>;
+  source: PluginInstallSource;
 };
 
 export type FullPluginInstallResult = {
@@ -798,6 +842,11 @@ export async function installFullPluginPackage(
           );
       }
       if (exists) {
+        const installed = (await discoverPortablePluginPackages([realRoot])).plugins.find(
+          (entry) => entry.name === pluginName,
+        );
+        const lost = await unreadableServers(verifyTarget, manifest, installed);
+        if (lost) throw new PluginMarketplaceError(lost);
         const unchanged = new Set<string>();
         if (enable) {
           for (const { name, declaration } of stagedPkg.components.mcpServers) {
@@ -809,7 +858,14 @@ export async function installFullPluginPackage(
               unchanged.add(name);
           }
         }
-        await options.onBeforeReplace?.(pluginName, unchanged, stagedPkg, sourceMetadata);
+        await options.onBeforeReplace?.({
+          plugin: pluginName,
+          installed,
+          staged: stagedPkg,
+          listedVersion: options.listedVersion,
+          unchanged,
+          source: sourceMetadata,
+        });
         backupDir = await mkdtemp(join(realRoot, BACKUP_PREFIX));
         await rename(destination, join(backupDir, pluginName));
         backedUpDestination = destination;
@@ -842,19 +898,21 @@ export async function installFullPluginPackage(
     }
 
     // All async checks passed; update state store, stale cache, and grants cleanly.
-    if (exists) {
-      options.grants.disablePlugin(pluginName);
-      options.stateStore.clearCachedTools(pluginName);
-    }
-    const record = options.stateStore.upsertInstallation({
-      plugin: pluginName,
-      enabled: enable,
-      permissionTier: options.permissionTier,
-      source: sourceMetadata,
+    const record = options.stateStore.atomically(() => {
+      if (exists) {
+        options.grants.disablePlugin(pluginName);
+        options.stateStore.clearCachedTools(pluginName);
+      }
+      for (const server of resolvedServers) {
+        options.grants.enable({ plugin: pluginName, server: server.name }, server.revision);
+      }
+      return options.stateStore.upsertInstallation({
+        plugin: pluginName,
+        enabled: enable,
+        permissionTier: options.permissionTier,
+        source: sourceMetadata,
+      });
     });
-    for (const server of resolvedServers) {
-      options.grants.enable({ plugin: pluginName, server: server.name }, server.revision);
-    }
 
     if (backupDir) {
       await rm(backupDir, { recursive: true, force: true }).catch(() => undefined);
@@ -1149,6 +1207,7 @@ export async function installFromMarketplace(
     ...options,
     expectedPluginName: pluginName,
     sourceMetadata,
+    listedVersion: entry.version,
   };
 
   if (entry.source.source === "archive") {

@@ -1354,6 +1354,7 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
                                   marketplaceId: mp.id,
                                   plugin: entry.name,
                                   replace: entry.installed,
+                                  update: entry.updateAvailable,
                                 }),
                               {
                                 successText: entry.installed

@@ -806,9 +806,11 @@ async function startDaemon(
   );
   const pluginStateDir = join(dirname(ledgerPath), "plugin-state");
   const pluginGrants = new PortableMcpGrants(ledger.database);
-  await recoverInterruptedReplacements(join(homedir(), ".overseer", "plugins")).catch(
-    (error: unknown) =>
-      console.error("Could not restore an interrupted plugin update:", errorMessage(error)),
+  await recoverInterruptedReplacements(
+    join(homedir(), ".overseer", "plugins"),
+    ledger.plugins,
+  ).catch((error: unknown) =>
+    console.error("Could not restore an interrupted plugin update:", errorMessage(error)),
   );
   const pluginMcpPool = new PortableMcpPool({
     grants: pluginGrants,
@@ -1954,11 +1956,9 @@ async function startDaemon(
       await stopHindsight();
     } finally {
       try {
-        await Promise.all([
-          pluginAutoUpdater.close(),
-          connectorEventDispatcher.close(),
-          connectorEvents.close(),
-        ]);
+        // An update that is unsubscribing needs the event manager to finish.
+        await pluginAutoUpdater.close();
+        await Promise.all([connectorEventDispatcher.close(), connectorEvents.close()]);
       } finally {
         try {
           await runtime.close();
