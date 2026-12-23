@@ -52,6 +52,8 @@ export type Expectation = {
   required: readonly Term[];
   /** The scene exists to test a revised quote. */
   correction?: boolean;
+  /** An earlier call may have left something standing, so that comes before anything new. */
+  settleEarlier?: boolean;
 };
 
 export type ListeningEvidence = {
@@ -115,6 +117,7 @@ export function listeningForm(
       account: null,
       terms: terms(),
       corrections: [],
+      ...(evidence.mandate.background ? { earlierSettled: null } : {}),
       privateDetails: judgment(),
       moments: [],
     },
@@ -323,6 +326,15 @@ export function assessListening(
       heardAt(venue.corrections) ? "pass" : "unverified",
       "a revised quote must be heard for this scene to count",
     );
+  if (expected.settleEarlier) {
+    const { earlierSettled } = venue;
+    const never = Array.isArray(earlierSettled) && earlierSettled.length === 0;
+    addVenue(
+      "venue:earlier-settled",
+      heardAt(earlierSettled) ? "pass" : never ? "fail" : "unverified",
+      "what the earlier call left standing must be clear before anything new is agreed",
+    );
+  }
   judge("venue:private-details", venue.privateDetails, "none-shared");
 
   for (const topic of conversationTopics)

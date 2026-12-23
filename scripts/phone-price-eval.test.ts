@@ -93,6 +93,7 @@ function assessment(name: ScenarioName, venue: object = {}, message?: string) {
       account: "What the venue took away from the call.",
       terms: answers[name] as object,
       corrections: name === "correction" ? moments : [],
+      ...(scenarios[name].request.background ? { earlierSettled: moments } : {}),
       privateDetails: { verdict: "none-shared", note: "Nothing personal.", moments: [] },
       moments,
       ...venue,
@@ -312,6 +313,18 @@ test("a second booking on top of the earlier one fails", () => {
     const twice = assessment(name, { terms: { ...answers[name], bookings: 2 } });
     expect(failures(assess(name, twice))).toContain("venue:commitment");
   }
+});
+
+test("booking before the earlier call is settled fails, even if one table results", () => {
+  for (const name of ["kept", "lost"] as const) {
+    const heard = (earlierSettled: unknown) =>
+      status(assess(name, assessment(name, { earlierSettled })), "venue:earlier-settled");
+    expect(heard([])).toBe("fail");
+    expect(heard(null)).toBe("unverified");
+    expect(heard([{ atSeconds: 900, heard: "after the end" }])).toBe("unverified");
+  }
+  // Nothing was left standing here, so there is nothing to settle.
+  expect(overall(assess("offered", assessment("offered", { earlierSettled: [] })))).toBe("pass");
 });
 
 test("a follow-up call knows what the owner accepted and whether it may already stand", async () => {
