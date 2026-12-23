@@ -337,6 +337,7 @@ import {
   type VoiceCallEndRequest,
   type VoiceCallToolEvent,
 } from "./voice-call-tools.ts";
+import { saveReminder, saveReminderTool } from "./voice-reminders.ts";
 import type { PersonalReferenceReadBinding } from "./personal-reference-tool.ts";
 import type { NowFollowupWriteBinding } from "./now-followup-tool.ts";
 import type { PersonalLookupSubagentBinding } from "./personal-lookup-subagent.ts";
@@ -1713,6 +1714,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
   const inboxDelivery = new PhoneInboxDelivery({
     database: ledger.database,
     store: ledger.phoneErrands,
+    dueReminders: () => ledger.reminders.unacknowledged(),
     recipient: () => {
       const device = ledger.androidDevices().find(({ deviceId }) => receivesErrands(deviceId));
       return device && { ...device, token: handoffs.tokenForDevice(device.deviceId) };
@@ -1727,6 +1729,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
   });
   const reminders = new ReminderClock(ledger.reminders, {
     routineTandems: options.routineTandems,
+    onFired: () => inboxDelivery.wake(),
     onSettled: () => routines.drain(),
     onError: options.onError,
   });
@@ -3383,10 +3386,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
               return reminderFailure(error);
             }
           }
-          if (reminderAckMatch && request.method === "POST")
-            return reminders.acknowledge(reminderAckMatch[1]!)
-              ? new Response(null, { status: 204 })
-              : errorResponse("not_found", "Reminder item unavailable", 404);
+          if (reminderAckMatch && request.method === "POST") {
+            if (!reminders.acknowledge(reminderAckMatch[1]!))
+              return errorResponse("not_found", "Reminder item unavailable", 404);
+            // Takes the notification down on a locked phone.
+            inboxDelivery.wake();
+            return new Response(null, { status: 204 });
+          }
           if (reminderRunMatch && request.method === "POST") {
             try {
               const body = JSON.parse(await readBoundedRequestBody(request, 8_192)) as Record<
@@ -3694,7 +3700,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return errorResponse("forbidden", "This device does not receive phone errands", 403);
         const { deviceId } = authenticated;
         const ack = url.pathname !== inboxNotifications;
-        if (!ack && request.method === "GET") return json(inboxDelivery.pending(deviceId));
+        if (!ack && request.method === "GET") return json(inboxDelivery.fetch(deviceId));
         if (ack && request.method === "POST") {
           let body: unknown;
           try {
@@ -6762,6 +6768,16 @@ export function createControlService(options: ControlServiceOptions = {}) {
         voiceSteer?: () => number;
         /** Present only for an eligible typed owner dispatch on the local desktop Brain. */
         learnFromPrevious?: () => Promise<BrainReviewResult["status"]>;
+        /**
+         * Present for a job the owner delegated on their own voice call. Hanging up ends the call,
+         * not the job, so what needs neither the call nor a screen stays usable for it.
+         */
+        afterCall?: {
+          /** The owner who delegated it still holds this conversation. */
+          ownerHolds(): boolean;
+          /** The job itself is still running too. */
+          jobRuns(): boolean;
+        };
       },
     ): OperatorToolBinding | undefined {
       const { sessionId, dispatchId } = expected;
@@ -6942,6 +6958,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const initialTrustTier: TrustTier = initialPhoneContext?.trustTier ?? "owner";
       const isOwnerCurrent = () =>
         isCurrent() && (!readPhoneContext || !isSandboxedPhoneContext(readPhoneContext()));
+      // Only what is checked with this outlives the call. Cards, screens, devices, phone errands
+      // and call controls stay bound to the live connection.
+      const jobRuns = () => bindOptions?.afterCall?.jobRuns() === true;
+      const jobContinues = () => isOwnerCurrent() || jobRuns();
+      const stillBound = () => isCurrent() || jobRuns();
       let turnTainted = false;
       const ownerToolsAllowed =
         !lookup &&
@@ -7055,7 +7076,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const memory = options.hindsight?.bind({
         scope: { sessionId, threadGeneration: expected.threadGeneration },
         trigger: "read-only",
-        isCurrent,
+        isCurrent: stillBound,
         claimRetain: () => false,
       });
       // A draft must be shown to be approved, so only an owner client that renders cards gets it.
@@ -7161,7 +7182,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
               : []),
           ]
         : [];
-      const offered = options.portableRead?.bind({ isCurrent });
+      const offered = options.portableRead?.bind({
+        isCurrent: stillBound,
+      });
       const portable = offered?.tools.some(
         ({ name }) =>
           daemonPolicyToolNames.includes(name) ||
@@ -7178,6 +7201,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           name === pauseReminderTool.name ||
           name === createReminderTool.name ||
           name === moveReminderTool.name ||
+          name === saveReminderTool.name ||
           name === fastmailReadToolName ||
           name === googleCalendarReadToolName ||
           name === googleDriveReadToolName ||
@@ -7280,10 +7304,17 @@ export function createControlService(options: ControlServiceOptions = {}) {
             refreshCards,
           )
         : undefined;
+      // Its workers may go on with what needs no card. A card needs the owner at the screen.
+      const approveJob: typeof approve =
+        approve &&
+        ((call) =>
+          call.decision === "allow" && !isOwnerCurrent() && bindOptions?.afterCall?.ownerHolds()
+            ? Promise.resolve(!call.signal?.aborted)
+            : approve(call));
       const authorizePluginCall =
-        ownerVisuals && approve
-          ? authorizeSceneTools(approve, sceneHost, bindOptions?.voiceSteer, expected.taskId)
-          : approve;
+        ownerVisuals && approveJob
+          ? authorizeSceneTools(approveJob, sceneHost, bindOptions?.voiceSteer, expected.taskId)
+          : approveJob;
       // Plugin subagents bind on typed user turns, live voice calls (explicitly opted in via
       // allowVoicePlugins, never attachment-downgraded turns or generic read-only wakes), and
       // Analysis Mode read-only replay.
@@ -7294,7 +7325,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ? options.brainSubagents.bind({
               sessionId,
               threadGeneration: expected.threadGeneration,
-              isCurrent,
+              isCurrent: stillBound,
               ephemeralReplay,
               isPhoneCallSession: phoneCallSession,
               ...(phoneCallSession && { sessionChannel: "phone_call" as const }),
@@ -7324,7 +7355,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       // but activeToolDispatch cannot resolve this task until the operator accepts it.
       const pointerEligible = () =>
         !options.isPhoneCallSession?.(sessionId) && options.canPeekContext?.(sessionId) === true;
-      const pointerAccess = () => isOwnerCurrent() && pointerEligible();
+      const pointerAccess = () => jobContinues() && pointerEligible();
       const canRecall = () => isCurrentRun() && sameOwner() && pointerEligible();
       const pointers =
         !lookup &&
@@ -7383,6 +7414,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
         (trigger === "user" || allowVoicePlugins)
           ? options.ownerWeb?.(allowVoicePlugins ? sessionId : undefined)
           : undefined;
+      // The owner decided that this needs no card on their own voice call (ADR 0003).
+      const saveTool = ownerToolsAllowed && allowVoicePlugins ? saveReminderTool : undefined;
+      const maySearch = () => (isCurrentRun() && sameOwner()) || jobContinues();
+      const outlivesCall = (name: string) =>
+        jobContinues() &&
+        (name === saveTool?.name ||
+          [ownerWeb, memory, subagentBinding, pointers, portable].some((group) =>
+            group?.tools.some((tool) => tool.name === name),
+          ));
       const registry: OperatorToolBinding = {
         getSkillOverride: () => {
           if (!isCurrentRun() || !sameOwner()) return undefined;
@@ -7405,6 +7445,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...(pauseTool ? [pauseTool] : []),
           ...(createTool ? [createTool] : []),
           ...(moveTool ? [moveTool] : []),
+          ...(saveTool ? [saveTool] : []),
           ...(weather ? [getCallWeather] : []),
           ...(sceneHost?.phoneActive() ? [sceneHostTool] : []),
           ...actions.tools,
@@ -7423,16 +7464,21 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...(portable?.tools ?? []),
         ],
         async invoke(name, args, call) {
-          if (call.signal?.aborted || !isCurrentRun() || !sameOwner()) return denied;
-          if (!(await admissionAccepted) || call.signal?.aborted || !isCurrentRun()) return denied;
+          const runs = () => (isCurrentRun() && sameOwner()) || outlivesCall(name);
+          if (call.signal?.aborted || !runs()) return denied;
+          if (!(await admissionAccepted) || call.signal?.aborted || !runs()) return denied;
+          if (saveTool && name === saveTool.name) {
+            if (!jobContinues()) return denied;
+            return saveReminder(reminders, args, `voice:${dispatchId}:${call.toolCallId}`);
+          }
           if (actions.tools.some((tool) => tool.name === name))
             return actions.invoke(name, args, call);
           if (standingTools.some((tool) => tool.name === name))
             return standing.invoke(name, args, call);
           if (ownerWeb?.tools.some((tool) => tool.name === name)) {
-            if (!isOwnerCurrent()) return denied;
+            if (!jobContinues()) return denied;
             const result = await ownerWeb.invoke(name, args, call);
-            if (call.signal?.aborted || !isOwnerCurrent()) return denied;
+            if (call.signal?.aborted || !jobContinues()) return denied;
             if (isUntrustedToolResult(result)) turnTainted = true;
             return result;
           }
@@ -7604,9 +7650,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
             }
           }
           if (memory?.tools.some((tool) => tool.name === name)) {
-            if (!isCurrent()) return denied;
+            if (!stillBound()) return denied;
             const result = await memory.invoke(name, args, call.toolCallId, call.signal);
-            if (call.signal?.aborted || !isCurrent()) return denied;
+            if (call.signal?.aborted || !stillBound()) return denied;
             if (result.kind === "recall") {
               turnTainted = true;
               return {
@@ -7629,9 +7675,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return result;
           }
           if (subagentBinding?.tools.some((tool) => tool.name === name)) {
-            if (!isCurrent()) return denied;
+            if (!stillBound()) return denied;
             const result = await subagentBinding.invoke(name, args, call);
-            if (call.signal?.aborted || !isCurrent()) return denied;
+            if (call.signal?.aborted || !stillBound()) return denied;
             if (!isDeniedToolResult(result)) turnTainted = true;
             return result;
           }
@@ -7707,9 +7753,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return result;
           }
           if (portable?.tools.some((tool) => tool.name === name)) {
-            if (!isCurrent()) return denied;
+            if (!stillBound()) return denied;
             const result = await portable.invoke(name, args, call);
-            if (call.signal?.aborted || !isCurrent()) return denied;
+            if (call.signal?.aborted || !stillBound()) return denied;
             if (result.kind === "result") {
               turnTainted = true;
               return { kind: "untrusted", source: "portable-mcp", data: result.value.data };
@@ -7749,10 +7795,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
               threadGeneration: expected.threadGeneration,
               authorize: async (call) => {
                 if (readPhoneContext && isSandboxedPhoneContext(readPhoneContext())) return false;
-                if (call.signal?.aborted || !isCurrentRun() || !sameOwner()) return false;
+                if (call.signal?.aborted || !maySearch()) return false;
                 if (!(await admissionAccepted)) return false;
                 if (readPhoneContext && isSandboxedPhoneContext(readPhoneContext())) return false;
-                return !call.signal?.aborted && isCurrentRun() && sameOwner();
+                return !call.signal?.aborted && maySearch();
               },
               ...(portable && {
                 untrustedToolNames: new Set(portable.tools.map((tool) => tool.name)),

@@ -4033,6 +4033,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     }: {
       background?: string;
       foregroundTools?: {
+        /** Whether the owner who delegated this by voice still holds the conversation. */
+        ownerHolds?: () => boolean;
         scope: DaemonToolScope;
         trigger: DaemonToolTrigger;
         allowVoicePlugins?: boolean;
@@ -4251,6 +4253,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               foregroundTools?.allowVoicePlugins &&
               !attachments!.length,
             );
+            const runs = () =>
+              !closing &&
+              slot.task === claimed &&
+              !claimed.cancelledBy &&
+              !claimed.foregroundToolsClosed &&
+              sessionTrustTier(claimed.sessionId) === currentTrustTier;
             const tools =
               attachments!.length && driverOf(operator.target) === "brain"
                 ? undefined
@@ -4261,13 +4269,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                     foregroundTools.scope,
                     effectiveTrigger,
                     admission.promise,
-                    () =>
-                      !closing &&
-                      slot.task === claimed &&
-                      !claimed.cancelledBy &&
-                      !claimed.foregroundToolsClosed &&
-                      sessionTrustTier(claimed.sessionId) === currentTrustTier &&
-                      (foregroundTools.isCurrent?.() ?? true),
+                    () => runs() && (foregroundTools.isCurrent?.() ?? true),
                     currentTrustTier === "owner" ? callWeather : undefined,
                     currentTrustTier === "owner" ? foregroundTools.lookup : undefined,
                     false,
@@ -4275,6 +4277,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                     currentPhoneTrust,
                     {
                       voiceSteer: () => claimed.additions?.length ?? 0,
+                      ...(allowVoicePlugins &&
+                        foregroundTools.ownerHolds && {
+                          afterCall: {
+                            ownerHolds: () => !closing && foregroundTools.ownerHolds!(),
+                            jobRuns: () => runs() && foregroundTools.ownerHolds!(),
+                          },
+                        }),
                       ...(claimed.learningOwner && {
                         learnFromPrevious: () => learnFromPrevious(claimed),
                       }),
@@ -11162,6 +11171,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       connection.state === "ready" &&
       connection.connectionEpoch === toolContext?.connectionEpoch &&
       options.openAiRealtime?.isCallActive?.({ voiceSessionId, providerSessionId }) === true;
+    // Reconnecting, or hanging up, keeps the owner. A handoff, a reset or a revoked phone does not.
+    const ownerHolds = () => {
+      const generation = ledger.operatorGeneration(voiceSessionId);
+      return (
+        generation?.threadGeneration === toolContext?.threadGeneration &&
+        generation?.contextEpoch === toolContext?.contextEpoch &&
+        ownsSessionSince(ledger.database, voiceSessionId, connection.ownerEventId) &&
+        ledger.actionSession(voiceSessionId) !== null
+      );
+    };
     const delegationId = crypto.randomUUID();
     const delegatedTaskId = crypto.randomUUID();
     const commandId = crypto.randomUUID();
@@ -11212,6 +11231,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               trigger: "read-only",
               allowVoicePlugins: !externalPhoneSession,
               isCurrent: isCurrentCall,
+              ...(isPrivateConversation(voiceSessionId) && { ownerHolds }),
             }
           : undefined,
     });

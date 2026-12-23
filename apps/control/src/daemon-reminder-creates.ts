@@ -52,7 +52,8 @@ export const reminderDueAt = z.iso
     "dueAt must be no later than year 9999",
   );
 
-const createReminderInput = z.strictObject({
+/** The exact reminder a card shows or a voice call saves. */
+export const createReminderInput = z.strictObject({
   title: z
     .string()
     .min(1)
