@@ -1,27 +1,28 @@
 import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { SpeedBolt } from "./speed-bolt.tsx";
-import { Select, SelectContent, SelectItem, SelectTrigger } from "./select.tsx";
+import { SelectField, type SelectFieldOption, type SelectKind } from "./select-field.tsx";
 
 const REFRESH_EVENT = "overseer-select-refresh";
-export const EMPTY_SELECT_OPTION_VALUE = "\u0000__overseer_empty_option__";
 let generatedSelectId = 0;
 
-type SelectOption = {
-  value: string;
-  label: string;
-  disabled: boolean;
-  /** From `data-speed`, drawn as a lightning bolt after the label. */
-  speed?: string;
+type SelectState = { value?: string; disabled: boolean; options: SelectFieldOption[] };
+
+const KINDS: readonly SelectKind[] = ["list", "persona", "voice", "model", "pacing"];
+const KINDS_BY_ID: Record<string, SelectKind> = {
+  "settings-persona": "persona",
+  "settings-phone-inbound-persona": "persona",
+  "settings-phone-outbound-persona": "persona",
+  "settings-voice": "voice",
+  "settings-phone-inbound-voice": "voice",
+  "settings-phone-outbound-voice": "voice",
+  "settings-model": "model",
+  "settings-speech-eagerness": "pacing",
 };
-type SelectState = { value?: string; disabled: boolean; options: SelectOption[] };
 
-export function encodeRadixSelectValue(value: string): string {
-  return value === "" ? EMPTY_SELECT_OPTION_VALUE : value;
-}
-
-export function decodeRadixSelectValue(value: string): string {
-  return value === EMPTY_SELECT_OPTION_VALUE ? "" : value;
+/** The presentation a select asked for with `data-select-kind`, or the one its ID implies. */
+export function selectKind(select: HTMLSelectElement): SelectKind {
+  const declared = KINDS.find((kind) => kind === select.dataset.selectKind);
+  return declared ?? KINDS_BY_ID[select.id] ?? "list";
 }
 
 export function readNativeSelectState(select: HTMLSelectElement): SelectState {
@@ -30,6 +31,7 @@ export function readNativeSelectState(select: HTMLSelectElement): SelectState {
     label: option.label,
     disabled: option.disabled,
     ...(option.dataset?.speed && { speed: option.dataset.speed }),
+    ...(option.dataset?.description && { description: option.dataset.description }),
   }));
   const hasSelected = options.some((option) => option.value === select.value);
   return {
@@ -41,8 +43,9 @@ export function readNativeSelectState(select: HTMLSelectElement): SelectState {
 
 function selectLabel(select: HTMLSelectElement): string {
   const label = select.closest("label")?.cloneNode(true) as HTMLLabelElement | undefined;
-  label?.querySelector("select")?.remove();
-  label?.querySelector(".ui-select-mount")?.remove();
+  // `.api-term` holds the setting's internal name, which both clients keep out of sight.
+  for (const extra of label?.querySelectorAll("select, .ui-select-mount, .api-term") ?? [])
+    extra.remove();
   return label?.textContent?.trim() || select.getAttribute("aria-label") || select.id || "Select";
 }
 
@@ -56,7 +59,16 @@ export function observeNativeSelect(
     attributes: true,
     childList: true,
     subtree: true,
-    attributeFilter: ["disabled", "label", "value"],
+    characterData: true,
+    attributeFilter: [
+      "disabled",
+      "label",
+      "value",
+      "data-speed",
+      "data-description",
+      "data-provider",
+      "data-speaker",
+    ],
   });
   source.addEventListener("change", refresh);
   source.addEventListener(REFRESH_EVENT, refresh);
@@ -72,39 +84,25 @@ function EnhancedSelect({ source, triggerId }: { source: HTMLSelectElement; trig
   const selectedValue = state.options.some((option) => option.value === source.value)
     ? source.value
     : state.value;
-  const current = state.options.find((option) => option.value === selectedValue);
-  const radixValue = selectedValue !== undefined ? encodeRadixSelectValue(selectedValue) : "";
 
   useEffect(() => observeNativeSelect(source, setState), [source]);
 
   return (
-    <Select
-      key={`${radixValue}:${state.options.map((option) => encodeRadixSelectValue(option.value)).join("\u0000")}`}
-      value={radixValue}
-      disabled={state.disabled || state.options.length === 0}
-      onValueChange={(nextValue) => {
-        source.value = decodeRadixSelectValue(nextValue);
+    <SelectField
+      kind={selectKind(source)}
+      label={selectLabel(source)}
+      options={state.options}
+      value={selectedValue}
+      disabled={state.disabled}
+      triggerId={triggerId}
+      describedBy={source.getAttribute("aria-describedby") ?? undefined}
+      provider={source.dataset.provider}
+      speaker={source.dataset.speaker}
+      onSelect={(nextValue) => {
+        source.value = nextValue;
         source.dispatchEvent(new Event("change", { bubbles: true }));
       }}
-    >
-      <SelectTrigger id={triggerId} aria-label={selectLabel(source)}>
-        <span className="ui-select-current">
-          {current?.label ?? "Select an option"}
-          <SpeedBolt speed={current?.speed} />
-        </span>
-      </SelectTrigger>
-      <SelectContent>
-        {state.options.map((option) => {
-          const itemValue = encodeRadixSelectValue(option.value);
-          return (
-            <SelectItem key={itemValue} value={itemValue} disabled={option.disabled}>
-              {option.label}
-              <SpeedBolt speed={option.speed} />
-            </SelectItem>
-          );
-        })}
-      </SelectContent>
-    </Select>
+    />
   );
 }
 
@@ -115,8 +113,14 @@ export function enhanceNativeSelect(select: HTMLSelectElement): void {
   select.tabIndex = -1;
   select.setAttribute("aria-hidden", "true");
   const triggerId = select.id ? `${select.id}-trigger` : `ui-select-trigger-${++generatedSelectId}`;
+  // The list is live, and retargeting a label drops it.
+  const labels = Array.from(select.labels ?? []);
+  for (const label of labels) label.htmlFor = triggerId;
   const wrappingLabel = select.closest("label");
-  if (wrappingLabel) wrappingLabel.htmlFor = triggerId;
+  if (wrappingLabel) {
+    wrappingLabel.htmlFor = triggerId;
+    wrappingLabel.classList.add("ui-select-field");
+  }
   const mount = document.createElement("span");
   mount.className = "ui-select-mount";
   select.after(mount);

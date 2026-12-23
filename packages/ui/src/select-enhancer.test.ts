@@ -14,6 +14,7 @@ class FakeMount {
 
 class FakeLabel {
   htmlFor = "";
+  readonly classList = new FakeClassList();
 }
 
 class FakeSelect {
@@ -102,15 +103,15 @@ mock.module("react-dom/client", () => ({
   },
 }));
 
+const { EMPTY_SELECT_OPTION_VALUE, decodeRadixSelectValue, encodeRadixSelectValue } =
+  await import("./select-field.tsx");
 const {
-  EMPTY_SELECT_OPTION_VALUE,
-  decodeRadixSelectValue,
-  encodeRadixSelectValue,
   enhanceNativeSelect,
   enhanceNativeSelects,
   observeNativeSelect,
   readNativeSelectState,
   refreshEnhancedSelect,
+  selectKind,
 } = await import("./select-enhancer.tsx");
 
 const runtime = globalThis as unknown as Record<string, unknown>;
@@ -147,6 +148,7 @@ describe("native select enhancement", () => {
     expect(select.tabIndex).toBe(-1);
     expect(select.getAttribute("aria-hidden")).toBe("true");
     expect(select.label?.htmlFor).toBe("settings-trigger");
+    expect(select.label?.classList.values).toEqual(new Set(["ui-select-field"]));
     expect(document.createdMounts).toHaveLength(1);
     expect(document.createdMounts[0]?.className).toBe("ui-select-mount");
     expect(select.inserted).toEqual(document.createdMounts);
@@ -155,6 +157,24 @@ describe("native select enhancement", () => {
     expect((renderedElements[0] as { props: { triggerId: string } }).props.triggerId).toBe(
       "settings-trigger",
     );
+  });
+
+  test("chooses a presentation from the settings ID, unless the select names its own", () => {
+    const kindOf = (id: string, declared?: string) => {
+      const select = new FakeSelect();
+      select.id = id;
+      if (declared) select.dataset.selectKind = declared;
+      return selectKind(select as unknown as HTMLSelectElement);
+    };
+
+    expect(kindOf("settings-voice")).toBe("voice");
+    expect(kindOf("settings-phone-outbound-voice")).toBe("voice");
+    expect(kindOf("settings-phone-inbound-persona")).toBe("persona");
+    expect(kindOf("settings-speech-eagerness")).toBe("pacing");
+    expect(kindOf("settings-phone-audio-backend")).toBe("list");
+    expect(kindOf("", "voice")).toBe("voice");
+    expect(kindOf("settings-voice", "list")).toBe("list");
+    expect(kindOf("settings-voice", "unknown")).toBe("voice");
   });
 
   test("is idempotent when an already enhanced source is visited again", () => {
