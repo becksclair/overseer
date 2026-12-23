@@ -39,6 +39,13 @@ function buildMockMcpServer() {
     }),
   );
   server.registerTool(
+    "voice_memo",
+    { inputSchema: {}, annotations: { readOnlyHint: true } },
+    async () => ({
+      content: [{ type: "resource", resource: { uri: "memo://1", blob: "T2dnUw==" } }],
+    }),
+  );
+  server.registerTool(
     "set_volume",
     {
       title: "Set Volume",
@@ -241,6 +248,7 @@ test("PortableMcpPool connects lazily, filters app_only tools, caches catalog, r
       "dual_visibility_tool",
       "now_playing",
       "set_volume",
+      "voice_memo",
       "wipe_devices",
     ]);
     expect(secondList).toEqual(firstList);
@@ -262,6 +270,11 @@ test("PortableMcpPool connects lazily, filters app_only tools, caches catalog, r
     expect(vol.text).toBe("Volume set to 35");
     expect(mockServer.counts().initializeCount).toBe(2);
     expect(mockServer.counts().callToolCount).toBe(2);
+
+    // A file only comes back when the caller asks for it.
+    const memo = await pool.callReadOnlyTool(id, "voice_memo", {}, { includeFile: true });
+    expect(Buffer.from(memo.file!).toString()).toBe("OggS");
+    expect(await pool.callReadOnlyTool(id, "voice_memo", {})).not.toHaveProperty("file");
 
     // App-only tool cannot be invoked directly.
     await expect(pool.callTool(id, "widget_internal_poll", {})).rejects.toThrow("not available");

@@ -3639,6 +3639,7 @@ describe("control service", () => {
       allowFreeText: false,
     });
     let external = false;
+    let recording: Buffer<ArrayBuffer> | undefined = Buffer.alloc(200_000, "voice");
     const phoneLineControl = new PhoneLineControlBridge({});
     const service = createControlService({
       ledger,
@@ -3648,6 +3649,10 @@ describe("control service", () => {
       prepareSession: async () => ({ commit() {}, rollback() {} }),
       sessionTrustTier: () => (external ? "external_phone" : "owner"),
       answerPhoneDecision: async (reply) => ledger.phoneErrands.answerDecisionCard(reply),
+      readWhatsAppAudio: async () => {
+        if (!recording) throw new Error("WhatsApp is offline.");
+        return recording;
+      },
     });
     const inbox = await SocketInbox.open(`ws://127.0.0.1:${service.port}/v1/control`);
     try {
@@ -3714,6 +3719,19 @@ describe("control service", () => {
           singleUseNonce: card.singleUseNonce,
         },
       });
+      const first = await send("audio", { itemId: "wa-test", offset: 0 });
+      expect(JSON.stringify(first).length).toBeLessThan(256 * 1024);
+      const rest = await send("audio", { itemId: "wa-test", offset: first.audio.nextOffset });
+      expect(rest.audio.nextOffset).toBeUndefined();
+      expect(
+        Buffer.concat([first, rest].map((part) => Buffer.from(part.audio.data, "base64"))),
+      ).toEqual(recording);
+      recording = undefined;
+      expect(await send("audio", { itemId: "wa-test", offset: 0 })).toMatchObject({
+        ok: true,
+        audio: { reason: "WhatsApp is offline." },
+      });
+      await deny("audio", { itemId: "call-1", offset: 0 });
       expect((await send("review", { itemId: "wa-test" })).ok).toBe(true);
       expect((await send("remove", { itemId: "wa-test" })).ok).toBe(true);
       phoneLineControl.configureDevices({ outboundCompanionDeviceId: deviceId });

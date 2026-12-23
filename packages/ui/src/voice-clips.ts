@@ -8,15 +8,16 @@ import senda from "./media/voices/senda.mp3";
 import valenciaTerciopelo from "./media/voices/valencia-terciopelo.mp3";
 import velvetAlto from "./media/voices/velvet-alto.mp3";
 
-/** An approved AI-generated recording of one provider voice. */
-export type VoiceClip = {
-  provider: string;
-  id: string;
+/** A recording the sample player can play and draw. */
+export type AudioClip = {
   source: string;
   seconds: number;
   /** Loudness (RMS) of 320 equal slices of the recording, scaled to 0–255. */
   levels: readonly number[];
 };
+
+/** An approved AI-generated recording of one provider voice. */
+export type VoiceClip = AudioClip & { provider: string; id: string };
 
 const VOICE_CLIPS: readonly VoiceClip[] = [
   {
@@ -165,6 +166,6 @@ export function voiceClip(provider: string, voiceId: string): VoiceClip | undefi
  * Bun gives a bundled file's path relative to the script, not to the page that plays it. Vite and
  * Bun's test runner give absolute paths, which this leaves alone.
  */
-export function voiceClipUrl(clip: VoiceClip): string {
+export function voiceClipUrl(clip: AudioClip): string {
   return new URL(clip.source, import.meta.url).href;
 }

@@ -13,6 +13,8 @@ import { brainChoice } from "../../apps/control/src/operator-drivers";
 import { createControlService } from "../../apps/control/src/service";
 import type { DaemonToolScope } from "../../apps/control/src/daemon-tool-approvals";
 import { createCodingWorkerLane } from "../../apps/control/src/worker-lane";
+import { WhatsAppAudioReader } from "../../apps/control/src/whatsapp-audio";
+import voiceNote from "./voice-note.ogg" with { type: "file" };
 
 const [database, marker] = process.argv.slice(2);
 const token = process.env.OVERSEER_CONTROL_TOKEN;
@@ -101,6 +103,35 @@ if (apparition) {
     },
   });
 }
+// Stands in for the WhatsApp connector: one voice note saved before audio support, transcribed late.
+let polls = 0;
+const whatsappAudio = new WhatsAppAudioReader({
+  ledger,
+  enabled: () => true,
+  async call(tool, args) {
+    if (tool === "read_messages")
+      return outcome({
+        messages: [
+          {
+            id: "voice123",
+            chat_id: "chat123",
+            time: new Date().toISOString(),
+            from_me: false,
+            kind: "audio",
+            attachment: { id: "att_voice", duration_seconds: 8, voice_note: true },
+          },
+        ],
+      });
+    if (args.format === "original")
+      return { ...outcome({}), file: await Bun.file(voiceNote).bytes() };
+    if (args.job_id && ++polls > 1)
+      return {
+        ...outcome({ status: "complete" }),
+        text: "Hi, it's Nora. The survey moved to Thursday, at the glass studio. Bring the blue folder, and call me when you're close.",
+      };
+    return outcome({ status: "pending", job_id: "job", retry_after_seconds: 2 });
+  },
+});
 if (process.argv.includes("--whatsapp")) {
   const now = new Date().toISOString();
   ledger.phoneErrands.upsertInboxItem({
@@ -119,6 +150,24 @@ if (process.argv.includes("--whatsapp")) {
     expiresAt: new Date(Date.now() + 3600000).toISOString(),
     dedupeKey: "qa-reply",
   });
+  const earlier = new Date(Date.now() - 60_000).toISOString();
+  ledger.phoneErrands.upsertInboxItem({
+    kind: "whatsapp",
+    whatsappMessage: { chatId: "chat123", messageId: "voice123" },
+    itemId: "qa-voice",
+    priority: "normal",
+    state: "unread",
+    title: "WhatsApp · Nora",
+    summary: "audio",
+    lockScreenSummary: "Message",
+    actions: [],
+    deepLink: "overseer://phone-inbox/qa-voice",
+    createdAt: earlier,
+    updatedAt: earlier,
+    expiresAt: new Date(Date.now() + 3600000).toISOString(),
+    dedupeKey: "qa-voice",
+  });
+  whatsappAudio.start();
 }
 if (apparition || process.argv.includes("--phone-inbox")) {
   const createdAt = new Date().toISOString();
@@ -179,6 +228,7 @@ const brains = [
 const brain = brains[0]!;
 ledger.prepareBrainEfforts();
 const service = createControlService({
+  readWhatsAppAudio: (itemId) => whatsappAudio.read(itemId),
   answerPhoneDecision: async (reply) => ledger.phoneErrands.answerDecisionCard(reply),
   hostname: "127.0.0.1",
   port: 0,

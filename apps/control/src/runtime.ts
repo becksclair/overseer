@@ -889,6 +889,7 @@ export type OperatorRuntimeOptions = Omit<
   judgeErrand?: import("@overseer/provider-openai").ErrandJudge;
   whatsappRead?: WhatsAppRead;
   whatsappEnabled?: () => boolean | undefined;
+  readWhatsAppAudio?: (itemId: string) => Promise<Buffer>;
   backgroundChecksEnabled?: boolean;
   /** How long one background check may take before it is aborted. */
   quietPrepTimeoutMs?: number;
@@ -6133,6 +6134,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           },
         };
       },
+      readWhatsAppAudio: options.readWhatsAppAudio,
       answerPhoneDecision: async (reply, isCurrent) => {
         if (!outboundErrands) throw new Error("Phone decision coordinator is not initialized");
         return outboundErrands.answerDecisionCard(reply, isCurrent);

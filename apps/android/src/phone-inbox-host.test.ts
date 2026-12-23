@@ -86,6 +86,7 @@ function makeClient(overrides: Partial<AndroidPhoneInboxClient> = {}) {
     reply: mock(async () => ({ ok: true, status: "accepted" as const })),
     review: mock(async () => {}),
     remove: mock(async () => {}),
+    audio: mock(async () => new Uint8Array()),
     handleMessage: mock(() => false),
     rejectPending: mock(() => {}),
     pendingCount: mock(() => 0),

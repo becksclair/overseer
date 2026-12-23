@@ -14,6 +14,7 @@ import {
   phoneErrandStateSchema,
   phoneInboxItemSchema,
   phoneInboxSnapshotSchema,
+  whatsappAudioSchema,
   speakerAttributedFactSchema,
   type PhoneDecisionCard,
   type PhoneDecisionOption,
@@ -30,6 +31,7 @@ import {
   type PhoneErrandState,
   type PhoneInboxItem,
   type PhoneInboxSnapshot,
+  type WhatsAppAudio,
   type SpeakerAttributedFact,
 } from "@overseer/protocol";
 import { z } from "zod";
@@ -1686,6 +1688,7 @@ export class PhoneErrandStore {
         title: effectiveItem.title,
         summary: effectiveItem.summary,
         whatsappMessage: effectiveItem.whatsappMessage,
+        whatsappAudio: effectiveItem.whatsappAudio,
         lockScreenSummary: effectiveItem.lockScreenSummary,
         ...(effectiveItem.callSessionId ? { callSessionId: effectiveItem.callSessionId } : {}),
         ...(effectiveItem.agreements ? { agreements: effectiveItem.agreements } : {}),
@@ -1831,6 +1834,52 @@ export class PhoneErrandStore {
       )
       .all(nowIso, options?.kind ?? null, options?.kind ?? null, limit);
     return rows.map(rowToInboxItem);
+  }
+
+  /**
+   * WhatsApp items still waiting for a transcript, newest first. Includes audio saved before
+   * attachments were recorded, which only has the summary "audio".
+   */
+  listUntranscribedWhatsApp(): PhoneInboxItem[] {
+    return this.#database
+      .query<PhoneInboxItemRow, [string]>(
+        `
+        SELECT * FROM phone_inbox_items
+        WHERE kind='whatsapp' AND state<>'expired' AND expires_at>? AND (
+          payload_json->>'$.whatsappAudio.transcript.status'='pending'
+          OR (
+            payload_json->>'$.whatsappAudio' IS NULL
+            AND payload_json->>'$.whatsappMessage' IS NOT NULL
+            AND (
+              payload_json->>'$.summary'='audio' OR payload_json->>'$.summary' GLOB '* · audio'
+            )
+          )
+        )
+        ORDER BY created_at DESC
+      `,
+      )
+      .all(new Date().toISOString())
+      .map(rowToInboxItem);
+  }
+
+  /** Saves audio details in place, so a late transcript does not reorder or reopen the item. */
+  setWhatsAppAudio(itemId: string, audio: WhatsAppAudio, summary?: string): void {
+    const patch = { whatsappAudio: whatsappAudioSchema.parse(audio), ...(summary && { summary }) };
+    const { changes } = this.#database
+      .query(
+        "UPDATE phone_inbox_items SET payload_json=json_patch(payload_json, ?) WHERE item_id=? AND kind='whatsapp'",
+      )
+      .run(JSON.stringify(patch), itemId);
+    if (changes) this.#inboxChanged();
+  }
+
+  getCurrentWhatsAppAudio(itemId: string): WhatsAppAudio | undefined {
+    const row = this.#database
+      .query<PhoneInboxItemRow, [string, string]>(
+        "SELECT * FROM phone_inbox_items WHERE item_id=? AND kind='whatsapp' AND state<>'expired' AND expires_at>?",
+      )
+      .get(itemId, new Date().toISOString());
+    return row ? rowToInboxItem(row).whatsappAudio : undefined;
   }
 
   hasCurrentWhatsAppItem(itemId: string): boolean {

@@ -72,6 +72,22 @@ export const phoneInboxActionSchema = z
   .strict();
 export type PhoneInboxAction = z.infer<typeof phoneInboxActionSchema>;
 
+/** Audio attached to a WhatsApp message. Only voice notes can be transcribed. */
+export const whatsappAudioSchema = z
+  .object({
+    attachmentId: boundedSafeString(256),
+    seconds: z.number().nonnegative().optional(),
+    transcript: z
+      .discriminatedUnion("status", [
+        z.strictObject({ status: z.literal("pending") }),
+        z.strictObject({ status: z.literal("complete"), text: boundedSafeString(10_000) }),
+        z.strictObject({ status: z.literal("unavailable"), reason: boundedSafeString(300) }),
+      ])
+      .optional(),
+  })
+  .strict();
+export type WhatsAppAudio = z.infer<typeof whatsappAudioSchema>;
+
 export const phoneInboxItemSchema = z
   .object({
     itemId: boundedSafeString(128),
@@ -87,6 +103,7 @@ export const phoneInboxItemSchema = z
       .object({ chatId: boundedSafeString(256), messageId: boundedSafeString(256) })
       .strict()
       .optional(),
+    whatsappAudio: whatsappAudioSchema.optional(),
     lockScreenSummary: lockScreenSafeString(160),
     agreements: z.array(boundedSafeString(300)).max(16).optional(),
     openItems: z.array(boundedSafeString(300)).max(16).optional(),
@@ -230,6 +247,12 @@ export const phoneInboxWsRequestSchema = z.discriminatedUnion("action", [
     action: z.enum(["review", "remove"]),
     itemId: phoneInboxItemSchema.shape.itemId,
   }),
+  z.strictObject({
+    ...inboxRequest,
+    action: z.literal("audio"),
+    itemId: phoneInboxItemSchema.shape.itemId,
+    offset: z.number().int().nonnegative(),
+  }),
 ]);
 export type PhoneInboxWsRequest = z.infer<typeof phoneInboxWsRequestSchema>;
 
@@ -256,6 +279,16 @@ export const phoneInboxWsResponseSchema = z.union([
     ok: z.literal(true),
     action: z.literal("reply"),
     result: phoneDecisionReplyResponseSchema,
+  }),
+  // Android closes its control socket on frames over 256 KiB, so audio arrives in parts.
+  z.strictObject({
+    ...inboxResponse,
+    ok: z.literal(true),
+    action: z.literal("audio"),
+    audio: z.union([
+      z.strictObject({ data: z.base64(), nextOffset: z.number().int().positive().optional() }),
+      z.strictObject({ reason: boundedSafeString(300) }),
+    ]),
   }),
   z.strictObject({
     ...inboxResponse,

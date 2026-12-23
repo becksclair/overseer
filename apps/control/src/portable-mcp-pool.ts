@@ -262,6 +262,8 @@ export type PortableMcpCallOutcome = {
   trust: "untrusted";
   data: unknown;
   text: string;
+  /** The first embedded file, only when the caller asked for it. */
+  file?: Uint8Array;
   isError: boolean;
   durationMs: number;
 };
@@ -281,6 +283,15 @@ export type PortableMcpPoolOptions = {
   /** Optional cache hook for discovered MCP event catalogs (decoupled from SQLite storage). */
   eventCache?: PortableMcpEventCache;
 };
+
+function extractToolFile(content: unknown): Uint8Array | undefined {
+  if (!Array.isArray(content)) return undefined;
+  for (const item of content) {
+    if (item?.type === "resource" && typeof item.resource?.blob === "string")
+      return Buffer.from(item.resource.blob, "base64");
+  }
+  return undefined;
+}
 
 function extractToolText(result: { content?: unknown[]; structuredContent?: unknown }): string {
   if (Array.isArray(result.content)) {
@@ -769,6 +780,7 @@ export class PortableMcpPool {
       signal?: AbortSignal;
       timeoutMs?: number;
       authorize?: PortableMcpCallAuthorization;
+      includeFile?: boolean;
     } = {},
   ): Promise<PortableMcpCallOutcome> {
     return this.callTool(id, toolName, input, { ...options, readOnlyOnly: true });
@@ -785,6 +797,8 @@ export class PortableMcpPool {
       authorize?: PortableMcpCallAuthorization;
       /** Structurally require `annotations.readOnlyHint === true`, even under `"full_access"`. */
       readOnlyOnly?: boolean;
+      /** Return an embedded file. Off by default so its bytes never reach a model. */
+      includeFile?: boolean;
     } = {},
   ): Promise<PortableMcpCallOutcome> {
     const parsedArgs = argsSchema.safeParse(input ?? {});
@@ -908,10 +922,12 @@ export class PortableMcpPool {
       }
       const text = extractToolText(result as { content?: unknown[]; structuredContent?: unknown });
       const data = result.structuredContent !== undefined ? result.structuredContent : text;
+      const file = options.includeFile ? extractToolFile(result.content) : undefined;
       return {
         trust: "untrusted",
         data,
         text,
+        ...(file && { file }),
         isError: result.isError === true,
         durationMs,
       };

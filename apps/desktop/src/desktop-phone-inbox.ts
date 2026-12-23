@@ -16,6 +16,7 @@ export type DesktopPhoneInboxBridge = {
   reply(body: PhoneDecisionReplyRequest): Promise<ControlResult>;
   review(itemId: string): Promise<ControlResult>;
   remove(itemId: string): Promise<ControlResult>;
+  audio(itemId: string): Promise<ControlResult>;
 };
 
 export type DesktopPhoneInboxApi = {
@@ -23,6 +24,7 @@ export type DesktopPhoneInboxApi = {
   reply(request: PhoneDecisionReplyRequest): Promise<PhoneDecisionReplyResponse>;
   review(itemId: string): Promise<void>;
   remove(itemId: string): Promise<void>;
+  audio(itemId: string): Promise<Uint8Array<ArrayBuffer>>;
 };
 
 const phoneInboxItemIdSchema = PhoneInboxSnapshotSchema.shape.items.element.shape.itemId;
@@ -86,6 +88,16 @@ export function createDesktopPhoneInboxApi(bridge: DesktopPhoneInboxBridge): Des
       }
       if (!isOkResponse(response.body))
         throw new Error("Invalid phone inbox response from daemon.");
+    },
+
+    async audio(itemId) {
+      const parsedId = phoneInboxItemIdSchema.safeParse(itemId);
+      if (!parsedId.success) throw new Error("Invalid phone inbox item id.");
+      const response = await bridge.audio(parsedId.data);
+      if (!response.available) throw new Error(response.reason || "Could not load the audio.");
+      const { data } = (response.body ?? {}) as { data?: unknown };
+      if (typeof data !== "string") throw new Error("Invalid audio response from daemon.");
+      return Uint8Array.fromBase64(data);
     },
   };
 }
