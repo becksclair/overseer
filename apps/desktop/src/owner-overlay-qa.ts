@@ -31,9 +31,8 @@ async function adminExercise(fps: number) {
   const video = document.querySelector<HTMLVideoElement>("#camera-preview")!;
   const paint = bindOwnerOverlay(video);
   const assets = await window.overseer.camera.identityModels();
-  if (!assets.landmarkerBytes || !assets.embedderBytes)
-    throw Error("Supply the local face models to desktop QA");
-  const detector = createOwnerDetector(assets.landmarkerBytes);
+  if (!assets.embedderBytes) throw Error("Supply the local face models to desktop QA");
+  const detector = createOwnerDetector();
   const embedder = createOwnerEmbedder(assets.embedderBytes, assets.embedderModelName);
   const samples: number[] = [];
   const verified: number[] = [];
@@ -92,6 +91,7 @@ async function adminExercise(fps: number) {
           last = performance.now();
           return result;
         },
+        follow: () => {},
         close: () => fixture.close(),
       };
     },

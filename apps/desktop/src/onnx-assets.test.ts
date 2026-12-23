@@ -27,11 +27,11 @@ describe("resolveOnnxWasmDirs", () => {
 
     expect(
       resolveOnnxWasmDirs({ sourceRoot: "/app", isPackaged: false, isDevRenderer: true }),
-    ).toEqual(["/app/node_modules/onnxruntime-web/dist", "/app/dist/onnx-wasm"]);
+    ).toEqual(["/app/node_modules/onnxruntime-web/dist", "/app/dist/onnx-wasm", "/app/assets"]);
 
     expect(
       resolveOnnxWasmDirs({ sourceRoot: "/app", isPackaged: false, isDevRenderer: false }),
-    ).toEqual(["/app/dist/onnx-wasm", "/app/node_modules/onnxruntime-web/dist"]);
+    ).toEqual(["/app/dist/onnx-wasm", "/app/node_modules/onnxruntime-web/dist", "/app/assets"]);
   });
 });
 

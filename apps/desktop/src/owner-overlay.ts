@@ -24,21 +24,65 @@ const MIN_SIDE = 20;
 
 /**
  * The square centered on a face. The preview cuts off what is outside it, because moving the square
- * inside could put it on someone else. A small change in size keeps the old one.
+ * inside could put it on someone else.
  */
 export function reticleSquare(
   face: { left: number; top: number; width: number; height: number },
   viewWidth: number,
   viewHeight: number,
-  shown?: number,
 ) {
-  let side = Math.max(MIN_SIDE, 1.33 * Math.max(face.width, face.height));
-  if (shown && Math.abs(side - shown) < 0.04 * shown) side = shown;
-  side = Math.min(side, viewWidth, viewHeight);
+  const wanted = Math.max(MIN_SIDE, 1.33 * Math.max(face.width, face.height));
+  const side = Math.min(wanted, viewWidth, viewHeight);
   return {
     left: face.left + (face.width - side) / 2,
     top: face.top + (face.height - side) / 2,
     side,
+  };
+}
+
+/** How much of the way a low-pass filter goes in this time. */
+const share = (hz: number, seconds: number) => 1 - Math.exp(-2 * Math.PI * hz * seconds);
+
+/**
+ * Takes the tremble out of a measured value. It smooths a value that rests and lets a moving one
+ * through, so the mark does not trail behind. This is the One Euro filter.
+ */
+export function createSteadyValue(restHz: number, hzPerSpeed: number) {
+  let last: { value: number; measured: number; speed: number; atMs: number } | undefined;
+  /** The speed counts in units of `size` per second. */
+  return (measured: number, atMs: number, size: number) => {
+    const seconds = last ? (atMs - last.atMs) / 1000 : Infinity;
+    // The same picture comes again once the face in it has been compared. That is no new measurement.
+    if (last && seconds === 0) return last.value;
+    if (!last || seconds < 0 || seconds > 0.5) last = { value: measured, measured, speed: 0, atMs };
+    else {
+      const now = (measured - last.measured) / seconds / size;
+      const speed = last.speed + (now - last.speed) * share(1.5, seconds);
+      const part = share(restHz + hzPerSpeed * Math.abs(speed), seconds);
+      last = { value: last.value + (measured - last.value) * part, measured, speed, atMs };
+    }
+    return last.value;
+  };
+}
+
+export function createSteadyBox() {
+  const x = createSteadyValue(0.8, 2.5);
+  const y = createSteadyValue(0.8, 2.5);
+  const width = createSteadyValue(0.3, 1.5);
+  const height = createSteadyValue(0.3, 1.5);
+  return ({ xMin, xMax, yMin, yMax }: OwnerFaceBox, atMs: number): OwnerFaceBox => {
+    const w = xMax - xMin;
+    const h = yMax - yMin;
+    const middleX = x((xMin + xMax) / 2, atMs, w);
+    const middleY = y((yMin + yMax) / 2, atMs, h);
+    const halfWidth = width(w, atMs, w) / 2;
+    const halfHeight = height(h, atMs, h) / 2;
+    return {
+      xMin: middleX - halfWidth,
+      xMax: middleX + halfWidth,
+      yMin: middleY - halfHeight,
+      yMax: middleY + halfHeight,
+    };
   };
 }
 
@@ -154,6 +198,12 @@ export function placeLabel(
   };
 }
 
+/**
+ * The size the drawing always has on the page. Only the transform sizes it, because that eases
+ * between two pictures. A size of its own would change at once and make the square jump.
+ */
+const DRAWN_SIDE = 240;
+
 const svg = (name: string, parent: Element) =>
   parent.appendChild(document.createElementNS("http://www.w3.org/2000/svg", name));
 
@@ -163,6 +213,7 @@ export function bindOwnerOverlay(video: HTMLVideoElement) {
   mark.setAttribute("aria-hidden", "true");
   mark.hidden = true;
   const drawing = svg("svg", mark) as SVGSVGElement;
+  drawing.style.width = drawing.style.height = `${DRAWN_SIDE}px`;
   const reticle = svg("path", drawing);
   const label = svg("g", drawing);
   // The first stroke is the dark edge that keeps the letters readable on a bright picture.
@@ -170,35 +221,38 @@ export function bindOwnerOverlay(video: HTMLVideoElement) {
   video.after(mark);
 
   let current: OwnerTrackObservation | undefined;
+  let steady = createSteadyBox();
+  let shown: OwnerFaceBox | undefined;
+  /** The side that the drawing was made for. In between, it is only scaled. */
   let side: number | undefined;
   let spot: LabelSpot | undefined;
   let labelled = "";
   function paint(continuous: boolean) {
     const { videoWidth: w, videoHeight: h, clientWidth: vw, clientHeight: vh } = video;
-    if (!current?.box || !w || !h || !vw || !vh) {
+    if (!current || !shown || !w || !h || !vw || !vh) {
       mark.hidden = true;
       return;
     }
-    const face = projectOwnerBox(current.box, w, h, vw, vh);
+    const face = projectOwnerBox(shown, w, h, vw, vh);
     const middleX = face.left + face.width / 2;
     const middleY = face.top + face.height / 2;
     mark.hidden = middleX < 0 || middleY < 0 || middleX > vw || middleY > vh;
     if (mark.hidden) return;
-    const square = reticleSquare(face, vw, vh, side);
-    // Following a face only moves the finished drawing. It is drawn again when its size changes.
-    if (square.side !== side) {
+    const square = reticleSquare(face, vw, vh);
+    // Following a face only moves and scales the finished drawing, until its lines would look off.
+    if (!side || Math.abs(square.side / side - 1) > 0.1) {
       side = square.side;
-      drawing.style.width = drawing.style.height = `${side}px`;
+      drawing.setAttribute("viewBox", `0 0 ${side} ${side}`);
       reticle.setAttribute("d", reticlePath(side));
     }
-    const placement = placeLabel(square, vw, vh, spot);
+    const placement = placeLabel({ ...square, side }, vw, vh, spot);
     // The label changes sides at once, so the square must not still be easing towards its place.
     mark.classList.toggle("owner-mark--moving", continuous && placement.spot === spot);
     spot = placement.spot;
     const { x, y, scale } = placement;
     const placed = `translate(${x.toFixed(1)} ${y.toFixed(1)}) scale(${scale.toFixed(3)})`;
     if (placed !== labelled) label.setAttribute("transform", (labelled = placed));
-    mark.style.transform = `translate(${square.left}px, ${square.top}px)`;
+    mark.style.transform = `translate(${square.left}px, ${square.top}px) scale(${square.side / DRAWN_SIDE})`;
   }
   const redraw = () => paint(false);
   new ResizeObserver(redraw).observe(video);
@@ -210,7 +264,15 @@ export function bindOwnerOverlay(video: HTMLVideoElement) {
       current.generation === observation.generation &&
       current.trackId === observation.trackId;
     current = observation;
-    if (!continuous) side = spot = undefined;
+    mark.classList.toggle(
+      "owner-mark--unsure",
+      observation.state === "unsure" || observation.state === "missing",
+    );
+    if (!continuous) {
+      steady = createSteadyBox();
+      side = spot = undefined;
+    }
+    shown = observation.box && steady(observation.box, observation.capturedAtMs);
     paint(!!continuous);
     if (!continuous && !mark.hidden && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
       drawing.getAnimations().forEach((animation) => animation.cancel());

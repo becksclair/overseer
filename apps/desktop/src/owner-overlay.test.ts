@@ -1,5 +1,11 @@
 import { expect, test } from "bun:test";
-import { placeLabel, projectOwnerBox, reticlePath, reticleSquare } from "./owner-overlay.ts";
+import {
+  createSteadyBox,
+  placeLabel,
+  projectOwnerBox,
+  reticlePath,
+  reticleSquare,
+} from "./owner-overlay.ts";
 
 test("the reticle follows centered cover cropping at every preview size", () => {
   for (const [w, h] of [
@@ -23,14 +29,12 @@ test("the reticle follows centered cover cropping at every preview size", () => 
   }
 });
 
-test("the square surrounds the face, stays centered on it and ignores small changes in size", () => {
+test("the square surrounds the face, and stays centered on it", () => {
   const face = { left: 70, top: 30, width: 30, height: 40 };
   const square = reticleSquare(face, 184, 103.5);
   expect(square.side).toBeCloseTo(53.2);
   expect(square.left + square.side / 2).toBeCloseTo(85);
   expect(square.top + square.side / 2).toBeCloseTo(50);
-  expect(reticleSquare({ ...face, height: 41 }, 184, 103.5, 53.2).side).toBe(53.2);
-  expect(reticleSquare({ ...face, height: 46 }, 184, 103.5, 53.2).side).toBeCloseTo(61.18);
   expect(reticleSquare({ ...face, left: -20, top: -10 }, 184, 103.5)).toMatchObject({
     left: -31.6,
     top: -16.6,
@@ -41,6 +45,43 @@ test("the square surrounds the face, stays centered on it and ignores small chan
     top: 33,
     side: 20,
   });
+});
+
+const at = (x: number, size = 0.3) => ({
+  xMin: x - size / 3,
+  xMax: x + size / 3,
+  yMin: 0.5 - size / 2,
+  yMax: 0.5 + size / 2,
+});
+const middle = ({ xMin, xMax }: { xMin: number; xMax: number }) => (xMin + xMax) / 2;
+
+const spread = (values: number[]) => Math.max(...values) - Math.min(...values);
+
+test("the mark of a still face hardly trembles", () => {
+  const steady = createSteadyBox();
+  const shown = Array.from({ length: 60 }, (_, i) =>
+    steady(at(0.5 + (i % 2 ? 0.002 : -0.002), i % 3 ? 0.3 : 0.32), i * 67),
+  ).slice(30);
+  expect(spread(shown.map(middle))).toBeLessThan(0.0016);
+  expect(spread(shown.map(({ yMin, yMax }) => yMax - yMin))).toBeLessThan(0.006);
+});
+
+test("the mark of a moving face stays on it and grows with it", () => {
+  const steady = createSteadyBox();
+  for (let i = 0; i < 30; i++) {
+    const face = at(0.1 + i * 0.027, 0.2 + i * 0.01);
+    const shown = steady(face, i * 67);
+    expect(Math.abs(middle(shown) - middle(face))).toBeLessThan(0.1 * (face.xMax - face.xMin));
+    expect((shown.yMax - shown.yMin) / (face.yMax - face.yMin)).toBeGreaterThan(0.9);
+  }
+});
+
+test("the same picture shown again does not move or resize the mark", () => {
+  const steady = createSteadyBox();
+  for (let i = 0; i < 20; i++) {
+    const first = steady(at(0.3 + i * 0.01, 0.3 + (i % 2) * 0.03), i * 67);
+    expect(steady(at(0.3 + i * 0.01, 0.3 + (i % 2) * 0.03), i * 67)).toEqual(first);
+  }
 });
 
 type Face = ReturnType<typeof projectOwnerBox>;

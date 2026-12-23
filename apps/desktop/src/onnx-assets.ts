@@ -4,10 +4,12 @@ import path from "node:path";
 const ONNX_WASM_FILES = new Map<string, string>([
   ["ort-wasm-simd-threaded.mjs", "application/javascript; charset=utf-8"],
   ["ort-wasm-simd-threaded.wasm", "application/wasm"],
+  ["face_detection_yunet_2023mar.onnx", "application/octet-stream"],
+  ["object_tracking_vittrack_2023sep.onnx", "application/octet-stream"],
 ]);
 
 /**
- * Selects local ONNX Runtime Web WASM asset directories matching the current Electron runtime mode
+ * Selects local ONNX Runtime Web WASM and camera model directories matching the current Electron runtime mode
  * so Vite dev mode never pairs newer `node_modules` JS with a stale `dist/onnx-wasm` copy.
  */
 export function resolveOnnxWasmDirs(options: {
@@ -18,7 +20,10 @@ export function resolveOnnxWasmDirs(options: {
   const distDir = path.join(options.sourceRoot, "dist", "onnx-wasm");
   if (options.isPackaged) return [distDir];
   const nodeModulesDir = path.join(options.sourceRoot, "node_modules", "onnxruntime-web", "dist");
-  return options.isDevRenderer ? [nodeModulesDir, distDir] : [distDir, nodeModulesDir];
+  return [
+    ...(options.isDevRenderer ? [nodeModulesDir, distDir] : [distDir, nodeModulesDir]),
+    path.join(options.sourceRoot, "assets"),
+  ];
 }
 
 /**

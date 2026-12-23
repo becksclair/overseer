@@ -14,6 +14,18 @@ import {
 export const OWNER_FRAME_TTL_MS = 250;
 // Two 15 Hz localizations plus one 30 fps capture interval for sampling jitter.
 const GROUP_GAP_MS = (2 * 1000) / 15 + 1000 / 30;
+/** The mark waits this long for a head that is covered or out of the picture, */
+const OUT_OF_SIGHT_MS = 3_000;
+/** and this long when the pictures stall. */
+const STALL_MS = 1_000;
+/** A followed head keeps the mark this long with the back turned, */
+const NO_FACE_MS = 10_000;
+/** and this long while its face is turned too far to compare. */
+const NO_MATCH_MS = 60_000;
+/** Comparisons of a followed head that fail in a row, about half a second apart. */
+const FAILED_CHECKS = 5;
+/** One that was out of sight is compared this much more often. The first looks often show half a face. */
+const RETURNED_PACE = 3;
 
 export interface OwnerFrame {
   generation: number;
@@ -21,10 +33,22 @@ export interface OwnerFrame {
   capturedAtMs: number;
   atMs: number;
   boxes: readonly OwnerFaceBox[];
+  /**
+   * Where the face of the head from `headToFollow` is now, also with its back turned. Null while it
+   * is out of sight, absent when nothing is followed.
+   */
+  head?: OwnerFaceBox | null;
+  /** Something hides the face. `head` is where it was before that. */
+  covered?: boolean;
 }
 
-export interface OwnerTrackObservation extends Omit<OwnerFrame, "boxes"> {
-  state: "verified" | "tracking" | "ambiguous" | "lost";
+export interface OwnerTrackObservation extends Omit<OwnerFrame, "boxes" | "head" | "covered"> {
+  /**
+   * Only `verified` and `tracking` say where the owner is now. `covered`: the same head, but `box`
+   * is where the face was before something hid it. `unsure`: the same head, but its face no longer
+   * matches. `missing`: the head is out of sight, or somebody is there who has not matched yet.
+   */
+  state: "verified" | "tracking" | "covered" | "unsure" | "missing" | "ambiguous" | "lost";
   trackId: number;
   box?: OwnerFaceBox;
   verifiedAtMs?: number;
@@ -50,6 +74,13 @@ interface TrackPorts {
   trackingIouThreshold?: number;
   hintCooldownMs?: number;
   minHintIntervalMs?: number;
+}
+
+/** A found face belongs to a followed head when their middles are close. */
+function sameHead(face: OwnerFaceBox, head: OwnerFaceBox) {
+  const x = (face.xMin + face.xMax - head.xMin - head.xMax) / 2 / (head.xMax - head.xMin);
+  const y = (face.yMin + face.yMax - head.yMin - head.yMax) / 2 / (head.yMax - head.yMin);
+  return Math.hypot(x, y) < 0.6;
 }
 
 function overlaps(boxes: readonly OwnerFaceBox[], index: number) {
@@ -97,7 +128,8 @@ function associate(
     frame.capturedAtMs - previous.capturedAtMs >= OWNER_FRAME_TTL_MS
   )
     return -1;
-  const old = previous.boxes[index]!;
+  const old = previous.boxes[index];
+  if (!old) return -1;
   const next = frame.boxes.findIndex((box) => boundingBoxIou(old, box) >= threshold);
   if (
     next < 0 ||
@@ -134,7 +166,23 @@ export function createOwnerTracker(ports: TrackPorts) {
   let previousSample: OwnerFrame | undefined;
   let attempt: { source: OwnerFrame; atMs: number; renewal: boolean } | undefined;
   let verifying: { source: OwnerFrame; indices: number[] } | undefined;
-  let target: { index: number; verifiedAtMs: number } | undefined;
+  let target:
+    | {
+        /** Absent while a followed head shows no face. */
+        index?: number;
+        verifiedAtMs: number;
+        head?: {
+          box: OwnerFaceBox;
+          /** When it was last surely in sight. */
+          seenAtMs: number;
+          faceAtMs: number;
+          /** Comparisons that failed since the last match. */
+          failed: number;
+          /** When somebody was seen there again. Until a comparison matches, that can be anyone. */
+          returnedAtMs?: number;
+        };
+      }
+    | undefined;
   let trackId = 0;
   let expiry: ReturnType<typeof setTimeout> | undefined;
   let retry: ReturnType<typeof setTimeout> | undefined;
@@ -217,7 +265,9 @@ export function createOwnerTracker(ports: TrackPorts) {
       trackId,
       state,
       ...(loss ? { loss } : {}),
-      ...(target ? { box: frame.boxes[target.index], verifiedAtMs: target.verifiedAtMs } : {}),
+      ...(target
+        ? { box: target.head?.box ?? frame.boxes[target.index!], verifiedAtMs: target.verifiedAtMs }
+        : {}),
     });
   }
 
@@ -243,21 +293,93 @@ export function createOwnerTracker(ports: TrackPorts) {
     }
   }
 
-  function fresh(frame: OwnerFrame) {
+  /** How old the last picture may get. A followed head survives a short stall. */
+  const patience = () => (target?.head ? STALL_MS : OWNER_FRAME_TTL_MS);
+
+  function fresh(frame: OwnerFrame, limit = patience()) {
     const age = ports.now() - frame.capturedAtMs;
-    return age >= 0 && age < OWNER_FRAME_TTL_MS;
+    return age >= 0 && age < limit;
   }
 
-  function publish(frame: OwnerFrame, index: number, verifiedAtMs: number, verified: boolean) {
-    if (!target) trackId++;
-    target = { index, verifiedAtMs };
-    show(frame, verified ? "verified" : "tracking");
+  function expireAfter(frame: OwnerFrame) {
     clearTimeout(expiry);
     expiry = setTimeout(
       () => clear(frame, "staleFrame"),
-      Math.max(0, frame.capturedAtMs + OWNER_FRAME_TTL_MS - ports.now()),
+      Math.max(0, frame.capturedAtMs + patience() - ports.now()),
     );
-    if (verifying && !verified) return null;
+  }
+
+  /** Someone alone in the picture is followed by their looks. Says whether the head is still theirs. */
+  function followHead(frame: OwnerFrame, previous: OwnerFrame | undefined) {
+    if (!target || frame.head === undefined || previous?.generation !== frame.generation)
+      return false;
+    const last = target.head;
+    if (!last && target.index !== 0) return false;
+    const box = frame.head ?? last?.box ?? previous.boxes[0];
+    if (!box || !frame.boxes.every((face) => sameHead(face, box))) return false;
+    // Hair can look like several faces.
+    const face = frame.boxes.length === 1 ? frame.boxes[0] : undefined;
+
+    const now = frame.capturedAtMs;
+    const seen = !!frame.head || !!face;
+    const seenAtMs = last?.seenAtMs ?? previous.capturedAtMs;
+    // After a break, however short, it has to be about where and as big as the owner was.
+    const unbroken = !!frame.head && seenAtMs === previous.capturedAtMs;
+    const before = last?.box ?? previous.boxes[0]!;
+    const returned =
+      seen &&
+      (now - seenAtMs > OWNER_FRAME_TTL_MS ||
+        (!unbroken && boundingBoxIou(before, frame.head ?? face!) < threshold));
+    const returnedAtMs = last?.returnedAtMs ?? (returned ? now : undefined);
+    const head = {
+      box: frame.head ?? face ?? box,
+      seenAtMs: seen && returnedAtMs === undefined ? now : seenAtMs,
+      faceAtMs: face ? now : (last?.faceAtMs ?? now),
+      failed: last && last.returnedAtMs === returnedAtMs ? last.failed : 0,
+      ...(returnedAtMs === undefined ? {} : { returnedAtMs }),
+    };
+    if (
+      now - head.seenAtMs > OUT_OF_SIGHT_MS ||
+      now - head.faceAtMs > NO_FACE_MS ||
+      now - target.verifiedAtMs > NO_MATCH_MS
+    )
+      return false;
+    target = { verifiedAtMs: target.verifiedAtMs, head, ...(face ? { index: 0 } : {}) };
+    return true;
+  }
+
+  function followedState(frame: OwnerFrame, verified = false) {
+    const head = target?.head;
+    if (head && (head.returnedAtMs !== undefined || head.seenAtMs < frame.capturedAtMs))
+      return "missing";
+    // An arm that goes past fails a comparison or two.
+    if (head && head.failed > 2) return "unsure";
+    if (frame.covered) return "covered";
+    return verified ? "verified" : "tracking";
+  }
+
+  /** The comparison did not match. Says whether a followed head survives that. */
+  function doubt(sideOn: boolean) {
+    const head = target?.head;
+    if (!head) return false;
+    return sideOn || ++head.failed < FAILED_CHECKS;
+  }
+
+  function publish(
+    frame: OwnerFrame,
+    index: number | undefined,
+    verifiedAtMs: number,
+    verified: boolean,
+  ) {
+    if (!target) trackId++;
+    target = {
+      verifiedAtMs,
+      ...(index === undefined ? {} : { index }),
+      ...(target?.head ? { head: target.head } : {}),
+    };
+    show(frame, followedState(frame, verified));
+    expireAfter(frame);
+    if ((verifying && !verified) || index === undefined || (target.head && attempt)) return null;
     return report({
       faceCount: frame.boxes.length,
       ownerFaceIndex: index,
@@ -276,32 +398,34 @@ export function createOwnerTracker(ports: TrackPorts) {
             (frame.generation === latest.generation && frame.sequence <= latest.sequence)))
       )
         return false;
-      if (attempt && !sameVerificationScene(attempt.source, frame, threshold)) attempt = undefined;
+      if (attempt && !target?.head && !sameVerificationScene(attempt.source, frame, threshold))
+        attempt = undefined;
       const earlier = previousSample;
       const previous = latest;
       previousSample = previous;
       latest = frame;
-      if (
-        !fresh(frame) ||
-        !frame.boxes.length ||
-        frame.boxes.some(
-          (b) =>
-            !(
-              b.xMin >= 0 &&
-              b.yMin >= 0 &&
-              b.xMax <= 1 &&
-              b.yMax <= 1 &&
-              b.xMin < b.xMax &&
-              b.yMin < b.yMax
-            ),
-        )
-      ) {
+      const valid = frame.boxes.every(
+        (b) =>
+          b.xMin >= 0 &&
+          b.yMin >= 0 &&
+          b.xMax <= 1 &&
+          b.yMax <= 1 &&
+          b.xMin < b.xMax &&
+          b.yMin < b.yMax,
+      );
+      const followed = fresh(frame) && valid && followHead(frame, previous);
+      if (followed && target!.index === undefined) {
+        show(frame, followedState(frame));
+        expireAfter(frame);
+        return false;
+      }
+      if (!fresh(frame) || !valid || !frame.boxes.length) {
         clear(frame, fresh(frame) ? "noDetection" : "staleFrame");
         verifying = undefined;
         latest = { ...frame, boxes: [] };
         return false;
       }
-      if (verifying && previous) {
+      if (verifying && previous && !followed) {
         if (previous.generation !== frame.generation || frame.capturedAtMs < previous.capturedAtMs)
           verifying = undefined;
         else
@@ -309,13 +433,15 @@ export function createOwnerTracker(ports: TrackPorts) {
             i < 0 ? -1 : associate(earlier, previous, i, frame, threshold),
           );
       }
-      if (target && previous) {
+      if (target && previous && !followed) {
         const index =
-          previous.generation === frame.generation && frame.capturedAtMs >= previous.capturedAtMs
-            ? associate(earlier, previous, target.index, frame, threshold)
+          previous.generation === frame.generation &&
+          frame.capturedAtMs >= previous.capturedAtMs &&
+          target.head?.returnedAtMs === undefined
+            ? associate(earlier, previous, target.index ?? -1, frame, threshold)
             : -1;
         if (index < 0) clear(frame, "association");
-        else target.index = index;
+        else target = { index, verifiedAtMs: target.verifiedAtMs };
       }
       return true;
     },
@@ -334,7 +460,10 @@ export function createOwnerTracker(ports: TrackPorts) {
     },
     needsVerification(frame: OwnerFrame) {
       if (target) {
+        if (target.head?.returnedAtMs !== undefined)
+          return !attempt || frame.capturedAtMs - attempt.atMs >= interval / RETURNED_PACE;
         const lead = Math.min(GROUP_GAP_MS, interval / 3);
+        if (target.head && attempt) return frame.capturedAtMs - attempt.atMs >= interval - lead;
         return frame.capturedAtMs - target.verifiedAtMs >= interval - lead;
       }
       return !attempt || frame.capturedAtMs - attempt.atMs >= interval;
@@ -343,25 +472,29 @@ export function createOwnerTracker(ports: TrackPorts) {
       if (stopped || latest !== frame || !target) return null;
       if (
         !fresh(frame) ||
-        frame.capturedAtMs - target.verifiedAtMs >= interval + OWNER_FRAME_TTL_MS
+        (!target.head && frame.capturedAtMs - target.verifiedAtMs >= interval + OWNER_FRAME_TTL_MS)
       ) {
         clear(frame, fresh(frame) ? "renewalDue" : "staleFrame");
         return null;
       }
       return publish(frame, target.index, target.verifiedAtMs, false);
     },
-    verified(source: OwnerFrame, index: number | undefined) {
+    /** `sideOn`: the face was turned too far for the comparison to mean anything. */
+    verified(source: OwnerFrame, index: number | undefined, sideOn = false) {
       if (stopped || !latest || (latest !== source && verifying?.source !== source)) return null;
       const frame = latest;
       if (verifying?.source === source) {
-        if (index !== undefined) index = verifying.indices[index];
+        // The head was followed all the way from the compared picture to this one.
+        if (index !== undefined && !target?.head) index = verifying.indices[index];
         verifying = undefined;
       }
-      if (!fresh(source)) {
+      if (!fresh(source, OWNER_FRAME_TTL_MS)) {
         if (attempt?.source === source) {
           if (attempt.renewal) attempt = undefined;
           else attempt.atMs = ports.now();
         }
+        // The comparison took too long. That says nothing about who it is.
+        if (fresh(frame) && doubt(true)) return null;
         clear(frame, "staleVerification", source);
         return null;
       }
@@ -369,7 +502,20 @@ export function createOwnerTracker(ports: TrackPorts) {
         clear(frame, "staleFrame", source);
         return null;
       }
+      if (index !== undefined && target?.head) {
+        attempt = undefined;
+        // A comparison from before the head went out of sight is too old to get here.
+        const { returnedAtMs: _, ...head } = target.head;
+        const inSight = frame.head || target.index !== undefined;
+        const seenAtMs = Math.max(head.seenAtMs, (inSight ? frame : source).capturedAtMs);
+        target.head = { ...head, failed: 0, seenAtMs };
+        return publish(frame, target.index, source.capturedAtMs, true);
+      }
       if (index === undefined || !frame.boxes[index] || overlaps(frame.boxes, index)) {
+        if (index === undefined && doubt(sideOn)) {
+          show(frame, followedState(frame));
+          return null;
+        }
         const wasVisible = !!target;
         clear(frame, "association");
         if (!wasVisible && frame.boxes.length > 1 && wanted !== "lost")
@@ -379,6 +525,18 @@ export function createOwnerTracker(ports: TrackPorts) {
       attempt = undefined;
       if (target && target.index !== index) clear(frame, "association");
       return publish(frame, index, source.capturedAtMs, true);
+    },
+    /**
+     * What to follow by its looks from this picture on: a face to start with, null to stop, or
+     * nothing when it goes on as it was.
+     */
+    headToFollow(frame: OwnerFrame): OwnerFaceBox | null | undefined {
+      if (latest?.generation !== frame.generation || latest.sequence !== frame.sequence)
+        return undefined;
+      if (!target) return frame.head === undefined ? undefined : null;
+      if (frame.head || frame.boxes.length !== 1 || target.index !== 0) return undefined;
+      if (target.head?.returnedAtMs !== undefined) return undefined;
+      return frame.boxes[0];
     },
     unlocated(hint: OwnerEvidence) {
       if (stopped) return null;

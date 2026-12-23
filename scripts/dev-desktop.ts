@@ -121,7 +121,11 @@ let exitCode = 1;
 try {
   await buildDesktopMainArtifacts(outputRoot);
   const vite = spawn(["bun", "run", "--cwd", "apps/desktop", "dev:renderer"]);
-  for (const name of ["owner-detection-worker", "owner-face-worker"] as const) {
+  for (const name of [
+    "owner-detection-worker",
+    "owner-face-worker",
+    "head-following-worker",
+  ] as const) {
     spawn([...cameraWorkerCommand(outputRoot, name), "--watch"]);
   }
   startMainWatch("apps/desktop/src/main.ts", resolve(outputRoot, "main.cjs"));

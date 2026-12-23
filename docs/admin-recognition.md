@@ -1,7 +1,9 @@
 # ADMIN in a video call
 
 Use Settings → Camera to enroll one owner on the desktop. The existing local model directory is
-`~/.overseer/models` with `face_landmarker.task` and `face_recognition_sface_2021dec.onnx`.
+`~/.overseer/models` with `face_landmarker.task`, which only enrollment uses, and
+`face_recognition_sface_2021dec.onnx`. The desktop app brings its own face finder (YuNet) and head
+follower (ViTTrack) from the OpenCV model zoo in `apps/desktop/assets`, with their licenses.
 Paired Android and iPad calls require the owner's existing opt-in to share the profile with that device.
 Start a call and turn on a camera. On desktop choose Device or share a video feed in Cam Kontrol.
 Only the local preview gets the yellow ADMIN reticle. Its shape is measured from Person of Interest and is the same
@@ -21,6 +23,36 @@ the track clears. A pending match cannot cross a gap with no usable history. On 
 check for a matched face starts up to one group sampling gap before the 500 ms interval ends.
 This keeps a slow renewal from overrunning the previous verification. A non-match retains the
 500 ms interval. Mobile crop scheduling stays native.
+
+## Following one head on the desktop
+
+A matched owner who is alone in the picture is followed by their looks. From the matched picture on,
+ViTTrack finds the same head in every picture, in parallel with the face finder. While a face is
+found on that head, the face sets the position and size, because a hand next to the head can pull
+the head follower along. When the face of someone who sits still gets covered, the mark holds its
+place and size until the head has moved about half a face away. That distance shrinks over time. It
+comes back to that place when the arm hid the whole head for up to 1.5 s. When someone moves or
+turns away, the head takes over at once. Changes between the two fade in. This keeps the mark
+through fast moves, with the face turned away and with the back turned. Faces are still compared
+every 500 ms, and three times as often after someone was out of sight. The rules above for groups
+stay as they are, and Android and iPad do not follow heads.
+
+| What happens                               | The mark                                                      |
+| ------------------------------------------ | ------------------------------------------------------------- |
+| An arm or a hand covers the face           | Holds still                                                   |
+| No face on the head, or one turned too far | Stays, 10 s without a face or 60 s turned                     |
+| Three comparisons in a row fail            | Stays and dims                                                |
+| Five in a row fail                         | Clears                                                        |
+| The head is out of sight                   | Waits dimmed for 3 s, then clears                             |
+| Somebody is there again                    | Goes on if it was under 250 ms and the box overlaps enough    |
+| Anyone else who shows up there             | Stays dimmed until a match, clears after five failures or 3 s |
+| A face shows up that is not on this head   | Clears until a new match                                      |
+| No fresh picture                           | Stays for 1 s, then clears                                    |
+
+The model gets no new claim about who it sees until a comparison matches again. The camera only
+gets places where the owner is really in sight. It holds its position while the face is covered, the
+mark is dimmed or the head is out of sight. The drawing smooths the position and size. The camera
+gets the values without that smoothing.
 
 ## Synthetic checks
 
@@ -93,22 +125,23 @@ face box and its times. `owner-follow.ts` turns those into motor angles.
 Native Tracking stays on until the match. Cam Kontrol then switches to Standard, confirms the mode and
 gives out the lease.
 
-| What happens                                                                      | The camera                                                                                                          | Following                                                                                 |
-| --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
-| The match is lost                                                                 | Holds its position. If the face was leaving the picture at speed, it first finishes that move: at most 20° in 0.9 s | Continues with the next match                                                             |
-| A temporary inspection                                                            | Belongs to the inspection until it has restored the view                                                            | Continues after a new match                                                               |
-| Quick Stop, manual control, or the head moves unexpectedly                        | Stays as it is                                                                                                      | Off for the rest of the call, also after a camera restart, until the owner presses Follow |
-| The call ends normally                                                            | Returns to Tracking if that was on before, nothing interrupted following and permission still stands                | Ends                                                                                      |
-| The call fails, the share, permission or connection is lost, or the lease expires | Stays in Standard                                                                                                   | Needs a new check and a new match                                                         |
+| What happens                                                                      | The camera                                                                                                                                       | Following                                                                                 |
+| --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------- |
+| The match is lost                                                                 | Holds its position. If the face was leaving the picture at speed, it first finishes that move: at most 12° sideways and 24° up or down, in 0.9 s | Continues with the next match                                                             |
+| A temporary inspection                                                            | Belongs to the inspection until it has restored the view                                                                                         | Continues after a new match                                                               |
+| Quick Stop, manual control, or the head moves unexpectedly                        | Stays as it is                                                                                                                                   | Off for the rest of the call, also after a camera restart, until the owner presses Follow |
+| The call ends normally                                                            | Returns to Tracking if that was on before, nothing interrupted following and permission still stands                                             | Ends                                                                                      |
+| The call fails, the share, permission or connection is lost, or the lease expires | Stays in Standard                                                                                                                                | Needs a new check and a new match                                                         |
 
 It never searches for a lost face and never recenters by itself.
 
 The camera rests while a seated person sways within about 5° and only then brings them back to the
 middle of that sway. Someone who stands up or walks off gets a smaller zone and a faster response.
-Movement blurs a face before it reaches the edge, so a lost face counts as leaving when its speed
-would take it out of the picture within a quarter of a second. A face that flickers
-keeps its speed. People lean forward before they stand up, so the camera lets a face that goes down fast
-get about 9° below the middle before it follows.
+Someone who moves slowly is followed without stops until they are still again. Turning the head does
+not count as moving. Movement blurs a face before it reaches the edge, so a lost face counts as
+leaving when its speed would take it out of the picture within a quarter of a second. A face that
+flickers keeps its speed. People lean forward before they stand up, so the camera lets a face that
+goes down fast get about 9° below the middle before it follows.
 
 Run `bun test packages/camera-vision/src/owner-follow.test.ts apps/desktop/src/camera-follow.test.ts
 apps/desktop/src/camera-host.test.ts`. They use a simulated PIXY with the measured motor response, a

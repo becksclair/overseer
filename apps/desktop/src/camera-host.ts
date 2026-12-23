@@ -87,10 +87,11 @@ const IDENTITY_HINT_TIMEOUT_MS = 3_000;
 const followEnd = (reason: unknown): CameraFollowEnd =>
   reason === "call-ended" || reason === "user" ? reason : "interrupted";
 
+/** A followed head can be partly past the edge of the picture. */
 function faceBox(input: unknown): OwnerFaceBox | undefined {
   const { xMin, yMin, xMax, yMax } = (input ?? {}) as Record<string, unknown>;
   const box = [xMin, yMin, xMax, yMax];
-  if (!box.every((side) => typeof side === "number" && side >= 0 && side <= 1)) return undefined;
+  if (!box.every((side) => typeof side === "number" && side >= -1 && side <= 2)) return undefined;
   return { xMin, yMin, xMax, yMax } as OwnerFaceBox;
 }
 

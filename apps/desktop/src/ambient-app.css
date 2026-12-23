@@ -1674,6 +1674,7 @@ select {
   position: absolute;
   top: 0;
   left: 0;
+  transform-origin: 0 0;
 }
 .owner-mark svg {
   display: block;
@@ -1684,6 +1685,14 @@ select {
   stroke: rgb(0 0 0 / 55%);
   stroke-width: 1px;
   paint-order: stroke;
+}
+/* An arm that goes past the head is gone again before the mark dims. */
+.owner-mark {
+  transition: opacity 200ms ease-in var(--owner-mark-delay, 0ms);
+}
+.owner-mark--unsure {
+  --owner-mark-delay: 400ms;
+  opacity: 0.45;
 }
 .owner-mark g {
   fill: none;
@@ -1696,7 +1705,9 @@ select {
 }
 @media (prefers-reduced-motion: no-preference) {
   .owner-mark--moving {
-    transition: transform 62ms linear;
+    transition:
+      transform 62ms linear,
+      opacity 200ms ease-in var(--owner-mark-delay, 0ms);
   }
 }
 

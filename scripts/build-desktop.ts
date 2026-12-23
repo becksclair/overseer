@@ -311,14 +311,14 @@ export async function buildDesktopMainArtifacts(
 
 export function cameraWorkerCommand(
   outputRoot: string,
-  worker: "owner-detection-worker" | "owner-face-worker",
+  worker: "owner-detection-worker" | "owner-face-worker" | "head-following-worker",
 ) {
   return [
     "bun",
     "build",
     `apps/desktop/src/${worker}.ts`,
     "--target=browser",
-    worker === "owner-detection-worker" ? "--format=iife" : "--format=esm",
+    "--format=esm",
     `--outdir=${outputRoot}`,
   ];
 }
@@ -350,9 +350,20 @@ export async function buildDesktopRendererArtifacts(
   for (const filename of ["ort-wasm-simd-threaded.mjs", "ort-wasm-simd-threaded.wasm"]) {
     await copyFile(resolve(onnxPkg, "dist", filename), resolve(onnxOut, filename));
   }
+  for (const filename of [
+    "face_detection_yunet_2023mar.onnx",
+    "face_detection_yunet_LICENSE.txt",
+    "object_tracking_vittrack_2023sep.onnx",
+    "object_tracking_vittrack_LICENSE.txt",
+  ])
+    await copyFile(
+      resolve(projectRoot, "apps/desktop/assets", filename),
+      resolve(onnxOut, filename),
+    );
   await runAll([
     runAsync(cameraWorkerCommand(rendererOutputRoot, "owner-detection-worker")),
     runAsync(cameraWorkerCommand(rendererOutputRoot, "owner-face-worker")),
+    runAsync(cameraWorkerCommand(rendererOutputRoot, "head-following-worker")),
     runAsync([
       "bun",
       "build",

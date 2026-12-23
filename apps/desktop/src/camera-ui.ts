@@ -23,8 +23,10 @@ import {
 
 /** How long a notice stays on screen. */
 const NOTICE_MS = 8_000;
-/** A face that moves this much of the picture between two looks gets more looks for a while. */
-const QUICK_MOVE = 0.012;
+/** A face that moves this much of the picture in a second gets more looks for a while. */
+const QUICK_SPEED = 0.1;
+/** Between two pictures, the speed is mostly noise. */
+const QUICK_OVER_SECONDS = 0.1;
 const QUICK_MS = 1_000;
 
 export interface CameraElements {
@@ -92,22 +94,28 @@ export function bindCamera(elements: CameraElements): BoundCameraController {
   let follows: { cameraId: string; state: CameraFollowState; takenOver: boolean } | undefined;
   const following = () =>
     follows && follows.cameraId === activeRun?.cameraId ? follows.state : "unavailable";
-  let lastPlace: { x: number; y: number } | undefined;
+  let lastPlace: { x: number; y: number; atMs: number } | undefined;
   /** Names one voice call across camera restarts and reconnects. */
   let callId = "";
   let callRunning = false;
 
-  function reportOwner({ box, capturedAtMs, verifiedAtMs }: OwnerTrackObservation) {
+  function reportOwner({ state, box: shown, capturedAtMs, verifiedAtMs }: OwnerTrackObservation) {
     if (!activeRun?.shared) return;
-    const place = box && { x: (box.xMin + box.xMax) / 2, y: (box.yMin + box.yMax) / 2 };
-    if (
-      following() === "following" &&
-      place &&
-      lastPlace &&
-      Math.hypot(place.x - lastPlace.x, place.y - lastPlace.y) > QUICK_MOVE
-    )
-      identity.lookQuickly(QUICK_MS);
-    lastPlace = place;
+    // The camera makes its own prediction. It only gets places where the owner was really seen.
+    const box = state === "verified" || state === "tracking" ? shown : undefined;
+    const place = box && {
+      x: (box.xMin + box.xMax) / 2,
+      y: (box.yMin + box.yMax) / 2,
+      atMs: capturedAtMs,
+    };
+    const seconds = place && lastPlace ? (place.atMs - lastPlace.atMs) / 1000 : Infinity;
+    if (!place || seconds > 1) lastPlace = place;
+    else if (lastPlace && seconds >= QUICK_OVER_SECONDS) {
+      const moved = Math.hypot(place.x - lastPlace.x, place.y - lastPlace.y);
+      if (following() === "following" && moved > QUICK_SPEED * seconds)
+        identity.lookQuickly(QUICK_MS);
+      lastPlace = place;
+    }
     void window.overseer.camera.followSighting({
       cameraId: activeRun.cameraId,
       sighting:
