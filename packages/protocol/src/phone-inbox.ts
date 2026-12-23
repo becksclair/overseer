@@ -267,6 +267,8 @@ export const phoneInboxWsResponseSchema = z.union([
     ok: z.literal(true),
     action: z.literal("get"),
     snapshot: phoneInboxSnapshotSchema,
+    /** Further items follow under the same request ID. */
+    more: z.literal(true).optional(),
     unlock: z
       .strictObject({
         nonce: z.string().regex(/^[a-f0-9]{64}$/),
@@ -280,7 +282,7 @@ export const phoneInboxWsResponseSchema = z.union([
     action: z.literal("reply"),
     result: phoneDecisionReplyResponseSchema,
   }),
-  // Android closes its control socket on frames over 256 KiB, so audio arrives in parts.
+  // Android closes its control socket on frames over 256 KiB, so large replies arrive in parts.
   z.strictObject({
     ...inboxResponse,
     ok: z.literal(true),

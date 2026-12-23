@@ -7,6 +7,8 @@ export type LoadWhatsAppClip = (item: PhoneInboxItem) => Promise<AudioClip>;
 
 const SLICES = 320;
 const DECODE_RATE = 8_000;
+/** The last play request in any player, so a slow load cannot interrupt a newer one. */
+let lastRequest = 0;
 const SILENT: readonly number[] = Array.from({ length: SLICES }, () => 0);
 
 /** Recordings already fetched for this inbox, so reopening it does not download them again. */
@@ -92,13 +94,13 @@ export function WhatsAppAudioPlayer({
 }) {
   return (
     <div className="whatsapp-audio">
-      {onLoad && <Player item={item} audio={audio} onLoad={onLoad} />}
+      {onLoad && <AudioPlayer item={item} audio={audio} onLoad={onLoad} />}
       <Transcript transcript={audio.transcript} />
     </div>
   );
 }
 
-function Player({
+export function AudioPlayer({
   item,
   audio,
   onLoad,
@@ -111,7 +113,7 @@ function Player({
   const [clip, setClip] = useState<AudioClip>();
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string>();
-  const { playing, failed, player } = useVoiceSample<AudioClip>(row, { background: true });
+  const { playing, failed, player } = useVoiceSample<AudioClip>(row);
   const active = playing !== undefined;
   const seconds = clip?.seconds || audio.seconds;
 
@@ -130,6 +132,7 @@ function Player({
   }, [item.itemId]);
 
   async function toggle() {
+    const request = ++lastRequest;
     setError(undefined);
     if (clip) return player.toggle(clip);
     setLoading(true);
@@ -137,7 +140,7 @@ function Player({
       const loaded = await onLoad(item);
       if (!row.current) return;
       setClip(loaded);
-      player.toggle(loaded);
+      if (request === lastRequest && !document.hidden) player.toggle(loaded);
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : "Couldn’t load the audio.");
     } finally {

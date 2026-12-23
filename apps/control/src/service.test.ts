@@ -3731,9 +3731,30 @@ describe("control service", () => {
         ok: true,
         audio: { reason: "WhatsApp is offline." },
       });
-      await deny("audio", { itemId: "call-1", offset: 0 });
       expect((await send("review", { itemId: "wa-test" })).ok).toBe(true);
       expect((await send("remove", { itemId: "wa-test" })).ok).toBe(true);
+      expect(await send("audio", { itemId: "wa-test", offset: 0 })).toMatchObject({ ok: true });
+      // Long transcripts must not push a frame past Android's 256 KiB limit.
+      for (let index = 0; index < 40; index++)
+        ledger.phoneErrands.upsertInboxItem({
+          ...original!,
+          itemId: "voice-" + index,
+          dedupeKey: "voice-" + index,
+          whatsappAudio: {
+            attachmentId: "att_" + index,
+            transcript: { status: "complete", text: "voice ".repeat(1_300) },
+          },
+        });
+      let part = await send("get");
+      const received: string[] = [];
+      for (;;) {
+        expect(JSON.stringify(part).length).toBeLessThan(256 * 1024);
+        received.push(...part.snapshot.items.map((entry: { itemId: string }) => entry.itemId));
+        if (!part.more) break;
+        part = await inbox.next("phone_inbox.response");
+      }
+      expect(new Set(received).size).toBe(40);
+      for (const itemId of received) ledger.phoneErrands.removeInboxItem(itemId);
       phoneLineControl.configureDevices({ outboundCompanionDeviceId: deviceId });
       external = true;
       await deny("get");

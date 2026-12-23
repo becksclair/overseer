@@ -100,6 +100,25 @@ describe("createAndroidPhoneInboxClient", () => {
     expect(sent.map((v) => v.action)).toEqual(["get", "get", "unlock"]);
     expect(sent[2]).toMatchObject({ nonce });
   });
+  it("joins a snapshot sent in parts", async () => {
+    const second = { ...snapshot.items[0]!, itemId: "inbox_2", dedupeKey: "call:2" };
+    const client = createAndroidPhoneInboxClient({
+      send: async ({ requestId }) => {
+        const part = { type: "phone_inbox.response", requestId, ok: true, action: "get" };
+        client.handleMessage({
+          ...part,
+          snapshot: { ...snapshot, pendingDecisions: [] },
+          more: true,
+        });
+        client.handleMessage({ ...part, snapshot: { ...snapshot, items: [second] } });
+        return { sent: true };
+      },
+    });
+    expect(await client.getSnapshot()).toEqual({
+      ...snapshot,
+      items: [snapshot.items[0]!, second],
+    });
+  });
   it("joins audio sent in parts and reports a failed download without a rejection", async () => {
     const recording = new TextEncoder().encode("OggS voice note");
     const offsets: number[] = [];

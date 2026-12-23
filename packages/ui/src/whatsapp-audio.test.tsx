@@ -1,8 +1,10 @@
-import { expect, mock, test } from "bun:test";
+import { afterEach, expect, mock, test } from "bun:test";
 import type { PhoneInboxItem, WhatsAppAudio } from "@overseer/protocol";
 import { renderToStaticMarkup } from "react-dom/server";
 import { PhoneInboxItemCard } from "./phone-inbox.tsx";
-import { clockTime, loudnessLevels, WhatsAppClips } from "./whatsapp-audio.tsx";
+import type { AudioClip } from "./voice-clips.ts";
+import { mountComponent, settle } from "./component-fixture.ts";
+import { AudioPlayer, clockTime, loudnessLevels, WhatsAppClips } from "./whatsapp-audio.tsx";
 
 const item = (transcript?: WhatsAppAudio["transcript"]): PhoneInboxItem => ({
   itemId: "wa-1",
@@ -66,4 +68,59 @@ test("recordings are fetched once, retried after a failure and dropped with thei
   clips.keep(new Set());
   await clips.load(item());
   expect(fetch).toHaveBeenCalledTimes(3);
+});
+
+const runtime = globalThis as unknown as Record<string, unknown>;
+const originals = {
+  Audio: runtime.Audio,
+  document: runtime.document,
+  matchMedia: runtime.matchMedia,
+};
+afterEach(() => {
+  Object.assign(runtime, originals);
+});
+
+const mountPlayer = () => {
+  const load = Promise.withResolvers<AudioClip>();
+  const view = mountComponent(AudioPlayer, {
+    item: item(),
+    audio: { attachmentId: "att_1" },
+    onLoad: () => load.promise,
+  });
+  view.element("whatsapp-audio__player").props.ref.current = { style: { setProperty() {} } };
+  return {
+    tap: () => view.fire("ui-voice-play", "onClick"),
+    finish: (source: string) => load.resolve({ source, seconds: 1, levels: [1] }),
+  };
+};
+
+test("a recording that loads late does not interrupt one chosen after it", async () => {
+  const played: string[] = [];
+  runtime.document = { hidden: false };
+  runtime.matchMedia = () => ({ matches: true });
+  runtime.Audio = class extends EventTarget {
+    constructor(readonly src: string) {
+      super();
+    }
+    async play() {
+      played.push(this.src);
+    }
+    pause() {}
+  };
+  const slow = mountPlayer();
+  const chosen = mountPlayer();
+  slow.tap();
+  chosen.tap();
+  chosen.finish("blob:chosen");
+  await settle();
+  slow.finish("blob:slow");
+  await settle();
+  expect(played).toEqual(["blob:chosen"]);
+
+  const hidden = mountPlayer();
+  hidden.tap();
+  runtime.document = { hidden: true };
+  hidden.finish("blob:hidden");
+  await settle();
+  expect(played).toEqual(["blob:chosen"]);
 });

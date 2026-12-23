@@ -144,6 +144,8 @@ test("other audio files play without a transcript, and only while in the inbox",
   await reader.read(itemId);
   expect(calls).toEqual([{ attachment_id: "att_1", format: "original" }]);
 
+  const during = reader.read(itemId);
   ledger.phoneErrands.removeInboxItem(itemId);
+  await expect(during).rejects.toThrow("no longer in the inbox");
   await expect(reader.read(itemId)).rejects.toThrow("no longer in the inbox");
 });

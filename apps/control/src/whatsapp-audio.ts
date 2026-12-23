@@ -87,13 +87,19 @@ export class WhatsAppAudioReader {
   }
 
   async read(itemId: string): Promise<Buffer> {
-    const audio = this.#ledger.phoneErrands.getCurrentWhatsAppAudio(itemId);
-    if (!audio) throw new Error("This audio is no longer in the inbox.");
+    const current = () => {
+      const audio = this.#ledger.phoneErrands.getCurrentWhatsAppAudio(itemId);
+      if (!audio) throw new Error("This audio is no longer in the inbox.");
+      return audio;
+    };
+    const audio = current();
     if (!this.#enabled()) throw new Error("WhatsApp is turned off in Overseer.");
     // The connector refuses more than two downloads at once.
     const next = this.#download.then(() => this.#file(audio.attachmentId));
     this.#download = next.catch(() => undefined);
-    return next;
+    const bytes = await next;
+    current();
+    return bytes;
   }
 
   async #file(attachmentId: string): Promise<Buffer> {

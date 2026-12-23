@@ -78,6 +78,7 @@ export function mountComponent<P extends object>(
       return cells[slot] as { current: T };
     },
     useId: () => "component-under-test",
+    useEffectEvent: <T>(handler: T) => handler,
     useEffect(run: () => unknown, deps?: unknown[]) {
       if (!effects) return;
       const previous = cells[cursor] as unknown[] | undefined;

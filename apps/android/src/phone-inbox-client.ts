@@ -29,6 +29,8 @@ export type AndroidPhoneInboxClient = PhoneInboxApi & {
 type PendingRequest = {
   action: PhoneInboxWsRequest["action"];
   timer: ReturnType<typeof setTimeout>;
+  /** Items from earlier parts of a snapshot. */
+  items: PhoneInboxSnapshot["items"];
   resolve: (response: PhoneInboxWsResponse) => void;
 };
 
@@ -99,7 +101,7 @@ export function createAndroidPhoneInboxClient(
         const entry = settle(requestId);
         entry?.resolve(rejection(requestId, "Phone inbox request timed out."));
       }, waitMs);
-      pending.set(requestId, { action, timer, resolve });
+      pending.set(requestId, { action, timer, items: [], resolve });
     });
 
     let sending: Promise<{ sent: boolean; reason?: string }>;
@@ -249,6 +251,11 @@ export function createAndroidPhoneInboxClient(
       const entry = pending.get(response.requestId);
       if (!entry) return true;
       if (response.ok && response.action !== entry.action) return true;
+      if (response.ok && response.action === "get") {
+        entry.items.push(...response.snapshot.items);
+        if (response.more) return true;
+        response.snapshot.items = entry.items;
+      }
       settle(response.requestId)?.resolve(response);
       if (!response.ok) {
         try {

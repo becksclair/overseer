@@ -69,13 +69,9 @@ export class VoiceSamplePlayer<Clip extends AudioClip = VoiceClip> {
   }
 }
 
-/**
- * One picker's sample. Progress goes to `--played` on `track`, so a frame never re-renders.
- * Playback stops when the window is hidden, unless `background` is set.
- */
+/** One picker's sample. Progress goes to `--played` on `track`, so a frame never re-renders. */
 export function useVoiceSample<Clip extends AudioClip = VoiceClip>(
   track: RefObject<HTMLElement | null>,
-  { background = false } = {},
 ) {
   const [state, setState] = useState<VoiceSampleState<Clip>>({});
   const [player] = useState(
@@ -91,7 +87,7 @@ export function useVoiceSample<Clip extends AudioClip = VoiceClip>(
     if (!state.playing) return;
     const stop = () => player.stop();
     const stopInBackground = () => {
-      if (document.hidden && !background) player.stop();
+      if (document.hidden) player.stop();
     };
     document.addEventListener("visibilitychange", stopInBackground);
     window.addEventListener("pagehide", stop);
@@ -99,7 +95,7 @@ export function useVoiceSample<Clip extends AudioClip = VoiceClip>(
       document.removeEventListener("visibilitychange", stopInBackground);
       window.removeEventListener("pagehide", stop);
     };
-  }, [player, state.playing, background]);
+  }, [player, state.playing]);
 
   return { ...state, player };
 }
