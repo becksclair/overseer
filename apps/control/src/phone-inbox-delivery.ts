@@ -99,8 +99,9 @@ export class PhoneInboxDelivery {
 
   /** Records the notifications this phone reports as posted. Returns how many were new. */
   acknowledge(deviceId: string, keys: readonly string[], now = new Date()): number {
+    const known = this.#posted(deviceId);
     const pending = new Set(this.#entries(deviceId).map((entry) => entry.key));
-    const posted = keys.filter((key) => pending.delete(key));
+    const posted = [...new Set(keys)].filter((key) => !known.has(key));
     const { database } = this.options;
     database.transaction(() => {
       for (const key of posted)
@@ -110,7 +111,10 @@ export class PhoneInboxDelivery {
           )
           .run(deviceId, key, now.toISOString());
     })();
-    return posted.length;
+    const late = posted.filter((key) => !pending.has(key));
+    // What was settled while the phone was posting it comes down again.
+    if (late.length) this.wake();
+    return posted.length - late.length;
   }
 
   /** Wakes the phone if it has something new to show, or shows something that is settled. */

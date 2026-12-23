@@ -1260,7 +1260,7 @@ export function createJobJudge(options: DecisionsOptions): JobJudge {
         [
           {
             role: "developer",
-            text: "On a voice call a user handed a job to the assistant. The user's request comes first, then the written result of the job, which the user has not seen. If the assistant said anything aloud on a call once the result was there, that follows, in order. The user has hung up since.",
+            text: "On a voice call a user handed a job to the assistant. The user's request comes first, then the written result of the job, which the user has not seen. If the assistant said anything aloud on a call after it was asked, that follows, in order. Part of that can come from before the result was ready. The user has hung up since.",
           },
           { role: "user", text: request },
           { role: "developer", text: `Written result:\n${result}` },

@@ -162,6 +162,9 @@ export class WorkerResultStore {
           requested_tier TEXT,
           reported_tier TEXT,
           told_json TEXT,
+          -- When the Brain thread was told that, and the owner's job this turn is part of.
+          told_at TEXT,
+          task_id TEXT,
           started_at TEXT NOT NULL,
           finished_at TEXT
         ) STRICT;
@@ -171,6 +174,15 @@ export class WorkerResultStore {
         CREATE INDEX IF NOT EXISTS brain_worker_runs_session
           ON brain_worker_runs (voice_session_id, thread_generation, seq);
       `);
+      const columns = new Set(
+        this.database
+          .query<{ name: string }, []>("SELECT name FROM pragma_table_info('brain_worker_runs')")
+          .all()
+          .map(({ name }) => name),
+      );
+      for (const column of ["told_at", "task_id"])
+        if (!columns.has(column))
+          this.database.exec(`ALTER TABLE brain_worker_runs ADD COLUMN ${column} TEXT`);
       this.#ready = true;
     }
     return this.database;
@@ -197,10 +209,15 @@ export class WorkerResultStore {
   /** Opens the row of a new turn. A new revision makes earlier results on that project stale. */
   begin(
     worker: Pick<BrainSubagentRecord, "agentId" | "voiceSessionId" | "threadGeneration">,
-    options: { source?: WorkerSource; profile?: string; requestedTier?: string } = {},
+    options: {
+      source?: WorkerSource;
+      profile?: string;
+      requestedTier?: string;
+      taskId?: string;
+    } = {},
   ): number {
     const { agentId, voiceSessionId, threadGeneration } = worker;
-    const { source, profile, requestedTier } = options;
+    const { source, profile, requestedTier, taskId } = options;
     if (profile)
       this.#db().run("INSERT OR IGNORE INTO brain_profile_workers (thread_id) VALUES (?)", [
         `subagent:${agentId}`,
@@ -208,8 +225,8 @@ export class WorkerResultStore {
     const { lastInsertRowid } = this.#db().run(
       `INSERT INTO brain_worker_runs
        (agent_id, voice_session_id, thread_generation, state, project, asked_revision, profile,
-        requested_tier, started_at)
-       VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?)`,
+        requested_tier, task_id, started_at)
+       VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?, ?)`,
       [
         agentId,
         voiceSessionId,
@@ -218,6 +235,7 @@ export class WorkerResultStore {
         source?.revision ?? null,
         profile ?? null,
         requestedTier ?? null,
+        taskId ?? null,
         new Date().toISOString(),
       ],
     );
@@ -303,10 +321,34 @@ export class WorkerResultStore {
   /** Counts one worker's item as told. It is kept on the worker's first run, if it is news. */
   tell(item: AmbientItem) {
     this.#db().run(
-      `UPDATE brain_worker_runs SET told_json = ?1 WHERE told_json IS NOT ?1
+      `UPDATE brain_worker_runs SET told_json = ?1, told_at = ?3 WHERE told_json IS NOT ?1
        AND seq = (SELECT MIN(seq) FROM brain_worker_runs WHERE agent_id = ?2)`,
-      [JSON.stringify(item), item.key],
+      [JSON.stringify(item), item.key, new Date().toISOString()],
     );
+  }
+
+  /** When the Brain thread was told this result as it stands now, if it was. */
+  toldAt(result: WorkerResult): string | undefined {
+    return this.#db()
+      .query<{ told_at: string }, [string, string]>(
+        `SELECT told_at FROM brain_worker_runs
+         WHERE agent_id = ? AND told_json = ? AND told_at IS NOT NULL`,
+      )
+      .get(result.handle, JSON.stringify(workerResultItem(result)))?.told_at;
+  }
+
+  /** The workers that took a turn for this job, and whether that turn is still going. */
+  forJob(voiceSessionId: string, threadGeneration: number, taskId: string) {
+    // A result can be filed before the turn that filed it is over.
+    return this.#db()
+      .query<{ agentId: string; running: number }, [string, number, string]>(
+        `SELECT r.agent_id AS agentId, s.status = 'running' AND MAX(r.seq) =
+           (SELECT MAX(seq) FROM brain_worker_runs WHERE agent_id = r.agent_id) AS running
+         FROM brain_worker_runs r JOIN brain_subagents s USING (agent_id)
+         WHERE r.voice_session_id = ? AND r.thread_generation = ? AND r.task_id = ?
+         GROUP BY r.agent_id`,
+      )
+      .all(voiceSessionId, threadGeneration, taskId);
   }
 
   /** Replaces what the thread was told. */
@@ -314,7 +356,7 @@ export class WorkerResultStore {
     const database = this.#db();
     database.transaction(() => {
       database.run(
-        `UPDATE brain_worker_runs SET told_json = NULL
+        `UPDATE brain_worker_runs SET told_json = NULL, told_at = NULL
          WHERE voice_session_id = ? AND thread_generation = ? AND told_json IS NOT NULL
            AND agent_id NOT IN (SELECT value FROM json_each(?))`,
         [...threadParts(thread), JSON.stringify(items.map(({ key }) => key))],

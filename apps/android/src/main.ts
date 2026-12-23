@@ -92,6 +92,7 @@ import {
   readOnlyReason,
   showReadOnlyHistory,
 } from "@overseer/ui/chat";
+import { createSeenReporter } from "@overseer/ui/seen-reporter";
 import { mountBrainModel } from "@overseer/ui/operator-picker";
 import { createVoiceDefaults, settingsScope, settingsScopeFeed } from "@overseer/ui/voice-defaults";
 import { bindVoiceDefaults } from "@overseer/ui/voice-defaults-form";
@@ -476,8 +477,6 @@ let catalogLoadingMore = false;
 let selectedCatalogRecord: SessionCatalogItem | undefined;
 let catalogRequestFence = createSessionCatalogRequestFence();
 const thread = new AndroidThreadConnection();
-/** The newest event of the open thread. */
-let received: { sessionId: string; sequence: number } | undefined;
 const btwClient = createBtwControlClient({
   send: async (message) => {
     const { sent } = await Native.sendControl({ message: JSON.stringify(message) });
@@ -591,6 +590,9 @@ phoneInboxHost = createAndroidPhoneInboxHost({
       input: taskInput,
       hasAttachments: () => selectedFiles.size > 0,
       openConversation: (sessionId) => void openConversation(sessionId).catch(showError),
+      hasConversation: (sessionId) =>
+        thread.identity?.sessionId === sessionId ||
+        catalog.some((item) => item.sessionId === sessionId),
     }),
   checkEligibility: phoneInboxEligible,
   ...(phoneInboxNotifications ? { notifications: phoneInboxNotifications } : {}),
@@ -656,6 +658,7 @@ function syncHealthPolling() {
   }
 }
 document.addEventListener("visibilitychange", syncHealthPolling);
+document.addEventListener("visibilitychange", () => seenReporter.check());
 
 function setSessionConnection(label?: string) {
   sessionConnectionLabel = label;
@@ -1219,6 +1222,16 @@ const assetUrl = (id: string) => {
   const origin = isIPad ? "overseer-asset://chat" : "https://overseer-assets.invalid";
   return `${origin}/${encodeURIComponent(sessionId)}/${encodeURIComponent(id)}`;
 };
+const seenReporter = createSeenReporter({
+  showing: () =>
+    document.visibilityState === "visible" &&
+    chatDrawer.dataset.open === "true" &&
+    chatTimeline.atLatest(),
+  report: (sessionId, throughSequence) => {
+    if (sessionId !== thread.identity?.sessionId) return;
+    void sendCommand("ClientAck", { throughSequence, seen: true }).catch(() => undefined);
+  },
+});
 const chatTimeline = mountChatTimeline(conversation, {
   assistantName: "Kate",
   composer: taskForm,
@@ -1235,6 +1248,7 @@ const chatTimeline = mountChatTimeline(conversation, {
   },
   onPinnedChange: (pinned) => {
     $("#jump-latest").hidden = pinned;
+    if (pinned) seenReporter.check();
   },
   onSubmitEditableTable: submitEditedTable,
 });
@@ -1315,7 +1329,7 @@ const chatDrawerController = mountChatDrawer(
     callShell?.drawerOpened(open);
     if (!open) composerAttachments.close();
     void phoneInboxHost?.onDrawerOpenChange(open);
-    if (open) acknowledgeReceived();
+    if (open) seenReporter.check();
   },
   {
     label: $("#chat-drawer-label"),
@@ -1864,25 +1878,15 @@ function showPendingPrompt(
   updateComposer();
 }
 
-/** Tells the daemon what arrived, and whether the conversation is open in front of the owner. */
-function acknowledgeReceived() {
-  if (!received || received.sessionId !== thread.identity?.sessionId) return;
-  const seen = document.visibilityState === "visible" && chatDrawer.dataset.open === "true";
-  void sendCommand("ClientAck", {
-    throughSequence: received.sequence,
-    ...(seen && { seen }),
-  }).catch(() => undefined);
-}
-
 function handleEvent(event: EventEnvelope, replay: boolean) {
   if (import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1") {
     acceptanceTaskEvents.record(event);
     if (acceptanceDurableEvents.length < 128) acceptanceDurableEvents.push(event.type);
   }
   writeSessionCursor(localStorage, event.sessionId, event.sequence);
-  received = { sessionId: event.sessionId, sequence: event.sequence };
-  acknowledgeReceived();
+  void sendCommand("ClientAck", { throughSequence: event.sequence }).catch(() => undefined);
   for (const row of chatProjection.rows(event)) chatTimeline.append(row);
+  seenReporter.received(event.sessionId, event.sequence);
   const started = heldTasks.apply(event);
   if (started) {
     acceptedTaskId = activeTaskId = started;

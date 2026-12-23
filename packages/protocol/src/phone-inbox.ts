@@ -45,7 +45,7 @@ export const PHONE_INBOX_ITEM_KINDS = [
 export const PHONE_INBOX_JOB_STATUSES = ["finished", "failed", "needs_decision"] as const;
 export type PhoneInboxJobStatus = (typeof PHONE_INBOX_JOB_STATUSES)[number];
 /** A longer result is cut where the item says so. The conversation keeps all of it. */
-export const PHONE_INBOX_SUMMARY_MAX = 10_000;
+export const PHONE_INBOX_SUMMARY_MAX = 40_000;
 
 export const phoneInboxItemKindSchema = z.enum(PHONE_INBOX_ITEM_KINDS);
 export type PhoneInboxItemKind = z.infer<typeof phoneInboxItemKindSchema>;

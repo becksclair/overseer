@@ -14,6 +14,7 @@ import {
   mountChatTimeline,
   type ChatTimelineRow,
 } from "@overseer/ui/chat";
+import { createSeenReporter } from "@overseer/ui/seen-reporter";
 import {
   createCaptionPresenter,
   createChatProjection,
@@ -597,6 +598,7 @@ const phoneInbox = mountPhoneInbox(element("#phone-inbox-root"), desktopPhoneInb
   open: () => setChatDrawer(true),
   input: taskInput,
   hasAttachments: () => composerAttachments.size > 0,
+  openLink: (url) => void window.overseer.openLink(url),
 });
 let attachmentRoots: Root[] = [];
 // renderAttachments rebuilds every chip; only chips not shown before animate in.
@@ -1391,8 +1393,6 @@ async function refreshServiceStatus() {
 
 const DESKTOP_ORB_STANDBY_PAUSE_MS = 45_000;
 let desktopWindowFocused = document.hasFocus();
-/** The newest event of the open conversation. */
-let received: { sessionId: string; sequence: number } | undefined;
 let desktopOrbPhase: VoiceOrbPhase = "active";
 let desktopOrbStandbyPaused = false;
 let desktopOrbIdleTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1455,6 +1455,7 @@ window
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) desktopOrbStandbyPaused = false;
   syncDesktopOrb();
+  seenReporter.check();
 });
 window.addEventListener("blur", () => {
   desktopWindowFocused = false;
@@ -1464,7 +1465,7 @@ window.addEventListener("focus", () => {
   desktopWindowFocused = true;
   desktopOrbStandbyPaused = false;
   syncDesktopOrb();
-  acknowledgeReceived();
+  seenReporter.check();
 });
 for (const eventName of ["pointerdown", "keydown"] as const) {
   window.addEventListener(eventName, wakeDesktopOrbStandby, { passive: true });
@@ -1491,6 +1492,17 @@ const presentCaption = createCaptionPresenter((label) => {
 });
 const assetUrl = (id: string) =>
   `overseer-asset://session/${encodeURIComponent(sessionSelection.sessionId)}/${encodeURIComponent(id)}`;
+const seenReporter = createSeenReporter({
+  showing: () =>
+    desktopWindowFocused &&
+    !document.hidden &&
+    chatDrawer.dataset.open === "true" &&
+    chatTimeline.atLatest(),
+  report: (sessionId, throughSequence) => {
+    if (sessionId !== identity?.sessionId) return;
+    void sendCommand("ClientAck", { throughSequence, seen: true }).catch(() => {});
+  },
+});
 const chatTimeline = mountChatTimeline(timeline, {
   composer: taskForm,
   resolveAssetUrl: assetUrl,
@@ -1498,6 +1510,7 @@ const chatTimeline = mountChatTimeline(timeline, {
   assistantName: "Kate",
   onPinnedChange: (pinned) => {
     jumpLatestButton.hidden = pinned;
+    if (pinned) seenReporter.check();
   },
   apparition: async (input, signal) => {
     const key = crypto.randomUUID();
@@ -1719,7 +1732,7 @@ function setChatDrawer(open: boolean, focus = false) {
   conversationContainer.setAttribute("aria-hidden", String(!shown));
   if (shown) {
     void phoneInbox.refresh();
-    acknowledgeReceived();
+    seenReporter.check();
   } else {
     phoneInbox.close();
   }
@@ -3202,24 +3215,13 @@ function clearTaskState(taskId: string | undefined) {
   updateComposerAvailability();
 }
 
-/** Tells the daemon what arrived, and whether the conversation is open in front of the owner. */
-function acknowledgeReceived() {
-  if (!received || received.sessionId !== identity?.sessionId) return;
-  const seen = desktopWindowFocused && !document.hidden && chatDrawer.dataset.open === "true";
-  void sendCommand("ClientAck", {
-    throughSequence: received.sequence,
-    ...(seen && { seen }),
-  }).catch(() => {});
-}
-
 function handleControlEvent(event: EventEnvelope, replay = false) {
   if (identity && event.sessionId !== identity.sessionId) return;
   if (event.type === "SessionOwnerChanged" && commandDialog.open) chooser.cancel();
   if (event.type === "SessionOwnerChanged" && lookDialog.open) lookPicker.cancel();
   if (event.type === "SessionOwnerChanged") computerUse.reset(true);
   writeSessionCursor(localStorage, event.sessionId, event.sequence);
-  received = { sessionId: event.sessionId, sequence: event.sequence };
-  acknowledgeReceived();
+  void sendCommand("ClientAck", { throughSequence: event.sequence }).catch(() => {});
   const selected = selectedCatalogItem();
   if (
     selected?.sessionId === event.sessionId &&
@@ -3245,6 +3247,7 @@ function handleControlEvent(event: EventEnvelope, replay = false) {
         )
         .catch(reportBubblePresentationError);
   }
+  seenReporter.received(event.sessionId, event.sequence);
   const started = heldTasks.apply(event);
   if (started) activeTaskId = started;
   switch (event.type) {

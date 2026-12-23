@@ -1,0 +1,58 @@
+import { expect, test } from "bun:test";
+import { createSeenReporter } from "./seen-reporter.ts";
+
+function setup() {
+  const paints: Array<() => void> = [];
+  const reports: Array<[string, number]> = [];
+  const view = { showing: true };
+  const seen = createSeenReporter({
+    showing: () => view.showing,
+    report: (...report) => reports.push(report),
+    afterPaint: (run) => paints.push(run),
+  });
+  return { seen, view, reports, paint: () => paints.splice(0).forEach((run) => run()) };
+}
+
+test("reports an event only after it was painted", () => {
+  const { seen, reports, paint } = setup();
+  seen.received("a", 4);
+  expect(reports).toEqual([]);
+  paint();
+  expect(reports).toEqual([["a", 4]]);
+  seen.check();
+  paint();
+  expect(reports).toEqual([["a", 4]]);
+});
+
+test("reports nothing while the owner reads further up, and the newest once they are back", () => {
+  const { seen, view, reports, paint } = setup();
+  view.showing = false;
+  seen.received("a", 4);
+  seen.received("a", 5);
+  paint();
+  expect(reports).toEqual([]);
+  view.showing = true;
+  seen.check();
+  paint();
+  expect(reports).toEqual([["a", 5]]);
+});
+
+test("an event that arrives before the paint waits for its own", () => {
+  const { seen, view, reports, paint } = setup();
+  seen.received("a", 4);
+  seen.received("a", 5);
+  paint();
+  expect(reports).toEqual([["a", 4]]);
+  view.showing = false;
+  paint();
+  expect(reports).toEqual([["a", 4]]);
+});
+
+test("a conversation that was left is not reported", () => {
+  const { seen, reports, paint } = setup();
+  seen.received("a", 9);
+  seen.received("b", 2);
+  paint();
+  paint();
+  expect(reports).toEqual([["b", 2]]);
+});

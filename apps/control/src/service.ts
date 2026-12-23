@@ -3365,6 +3365,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
         try {
           if (authenticated.kind === "device" && !handoffs.active(authenticated.deviceId))
             return errorResponse("forbidden", "Active Android device authorization required", 403);
+          // The phone that carries the assistant's own line receives nothing private.
+          if (
+            authenticated.kind === "device" &&
+            phoneLineControl.deviceRole(authenticated.deviceId) === "full_line"
+          )
+            return errorResponse("forbidden", "This device does not receive reminders", 403);
           if (pausedRoutinesMatch && request.method === "GET")
             return json({ routines: reminders.pausedRoutines() });
           if (routineEnableMatch && request.method === "POST") {
@@ -6511,12 +6517,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return;
           }
           if (command.type === "ClientAck") {
-            const throughSequence = ledger.acknowledge(
-              data.clientId,
-              data.sessionId,
-              command.payload.throughSequence,
-            );
-            if (command.payload.seen) options.onSeen?.(data.sessionId, throughSequence);
+            const { throughSequence: shown, seen } = command.payload;
+            const throughSequence = ledger.acknowledge(data.clientId, data.sessionId, shown);
+            // The app may have received more than it has shown.
+            if (seen) options.onSeen?.(data.sessionId, shown);
             socket.send(JSON.stringify({ type: "ack", throughSequence }));
             return;
           }
@@ -6789,7 +6793,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const { sessionId, dispatchId } = expected;
       const scopeKey = daemonToolScopeKey(expected);
       const sameOwner = () => sameDispatchOwner(expected);
-      if (!isCurrentRun() || !sameOwner()) return;
+      // The owner may hang up between handing the job over and this.
+      if (!(isCurrentRun() && sameOwner()) && !bindOptions?.afterCall?.jobRuns()) return;
       const isCurrent = () => {
         if (!isCurrentRun()) return false;
         if (ephemeralReplay) return sameOwner();
@@ -7331,6 +7336,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ? options.brainSubagents.bind({
               sessionId,
               threadGeneration: expected.threadGeneration,
+              taskId: expected.taskId,
               isCurrent: stillBound,
               ephemeralReplay,
               isPhoneCallSession: phoneCallSession,
