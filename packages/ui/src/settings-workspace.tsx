@@ -28,6 +28,12 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "./dropdown-menu.tsx";
+import { moveSelection, revealPane, selectionTop, useRevealedValue } from "./workspace-motion.ts";
+
+function SummaryValue({ as: Tag = "dd", children }: { as?: "dd" | "h3" | "p"; children: string }) {
+  const element = useRevealedValue<HTMLHeadingElement & HTMLParagraphElement>(children);
+  return <Tag ref={element}>{children}</Tag>;
+}
 
 // Show only the service's acknowledged defaults while a pick is pending or rejected.
 export function SessionSummary({ active, session, next }: SettingsScope & { active: boolean }) {
@@ -45,8 +51,8 @@ export function SessionSummary({ active, session, next }: SettingsScope & { acti
           <div className="settings-kicker">
             {session ? (active ? "In this call" : "Current session") : "New sessions"}
           </div>
-          <h3>{personaId === "base" ? "Overseer" : personaName}</h3>
-          {identity.voice && <p>{identity.voice}</p>}
+          <SummaryValue as="h3">{personaId === "base" ? "Overseer" : personaName}</SummaryValue>
+          {identity.voice && <SummaryValue as="p">{identity.voice}</SummaryValue>}
         </div>
       </div>
       {next && (
@@ -56,31 +62,33 @@ export function SessionSummary({ active, session, next }: SettingsScope & { acti
             {session && (
               <>
                 <dt>Persona</dt>
-                <dd>{next.personaId === "base" ? "Overseer" : next.personaName}</dd>
+                <SummaryValue>
+                  {next.personaId === "base" ? "Overseer" : next.personaName}
+                </SummaryValue>
                 <dt>Voice</dt>
-                <dd>{next.voice ?? "Persona default"}</dd>
+                <SummaryValue>{next.voice ?? "Persona default"}</SummaryValue>
               </>
             )}
             {!session && (
               <>
                 <dt>Pacing</dt>
-                <dd>{next.pacing}</dd>
+                <SummaryValue>{next.pacing}</SummaryValue>
               </>
             )}
             {next.brain && (
               <>
                 <dt>Brain</dt>
-                <dd>{next.brain}</dd>
+                <SummaryValue>{next.brain}</SummaryValue>
               </>
             )}
             {effort && (
               <>
                 <dt>Effort</dt>
-                <dd>
+                <SummaryValue>
                   {effort === "xhigh"
                     ? "Extra High"
                     : effort.charAt(0).toUpperCase() + effort.slice(1)}
-                </dd>
+                </SummaryValue>
               </>
             )}
           </dl>
@@ -182,6 +190,13 @@ function SectionSwitcher({
   );
 }
 
+const COMPACT = "(max-width: 729px)";
+// Usage draws its own entrance.
+const EXTERNAL_PANELS = ".devices-panel, .plugins-panel, .standing-panel";
+const SURFACES = `#settings-rail, #settings-switcher, #settings-panel, .settings-panel, .usage-panel, ${EXTERNAL_PANELS}`;
+const SETTINGS_BUTTON =
+  ':root[data-drawer="split"] [data-halo-page="settings"], #app-chrome-root button[aria-label="Open voice settings"], #app-chrome-root button[aria-label="Open Overseer menu"]';
+
 /** Both shells supply real navigation buttons for their capabilities. The compact
  * menu invokes the same buttons so that panel-specific loading and permission
  * checks run exactly once, including after a resize. */
@@ -212,6 +227,40 @@ export function mountSettingsWorkspace(panel: HTMLElement, isCalling: () => bool
   let page = first;
   let previous: Section | undefined;
   let returnTo: HTMLElement | undefined;
+  let clicked: Element | undefined;
+  let frame = 0;
+
+  // Move the contents, never the panel, which scrolls and holds the sticky summary.
+  function reveal(selected: Section, last: Section | undefined) {
+    const small = matchMedia(COMPACT).matches;
+    const step = last && sections.indexOf(selected) < sections.indexOf(last) ? -1 : 1;
+    const [x, y] = !last ? [14, 0] : small ? [step * 12, 0] : [0, step * 9];
+    if (!last && !small) revealPane(rail, -9, 0);
+    if (selected.external) {
+      for (const element of document.querySelectorAll(
+        `:is(${EXTERNAL_PANELS}):not(.usage-panel) > *`,
+      ))
+        if (element.checkVisibility({ visibilityProperty: true })) revealPane(element, x, y);
+      return;
+    }
+    revealPane(panel.querySelector(".halo-section-heading"), x, y);
+    for (const element of pages) {
+      if (element.dataset.settingsPage !== selected.id) continue;
+      if (element === summary) revealPane(summary, last ? 8 : 12, 0, last ? 30 : 35);
+      else revealPane(element, x, y);
+    }
+  }
+
+  /** Return focus that closing would lose, unless the user chose another destination. */
+  function restoreFocus() {
+    const focused = document.activeElement;
+    if (clicked && !clicked.closest(SURFACES)) return;
+    if (focused && focused !== document.body && !focused.closest(SURFACES)) return;
+    const target = returnTo?.isConnected
+      ? returnTo
+      : document.querySelector<HTMLElement>(SETTINGS_BUTTON);
+    target?.focus({ preventScroll: true });
+  }
 
   function sync() {
     const location = host.dataset.panel;
@@ -223,10 +272,11 @@ export function mountSettingsWorkspace(panel: HTMLElement, isCalling: () => bool
       if (!previous) return;
       previous = undefined;
       page = first;
+      cancelAnimationFrame(frame);
       delete host.dataset.settingsPage;
       rail.hidden = true;
       root.render(null);
-      if (!location) returnTo?.focus({ preventScroll: true });
+      if (!location) restoreFocus();
       return;
     }
     const active = isCalling();
@@ -235,10 +285,10 @@ export function mountSettingsWorkspace(panel: HTMLElement, isCalling: () => bool
         returnTo =
           document.activeElement instanceof HTMLElement && document.activeElement !== document.body
             ? document.activeElement
-            : (document.querySelector<HTMLElement>(
-                '#app-chrome-root button[aria-label="Open voice settings"], #app-chrome-root button[aria-label="Open Overseer menu"]',
-              ) ?? undefined);
+            : undefined;
       }
+      const last = previous;
+      const markFrom = last && selectionTop(last.button);
       host.dataset.settingsPage = selected.id;
       rail.hidden = false;
       for (const section of sections) {
@@ -258,6 +308,10 @@ export function mountSettingsWorkspace(panel: HTMLElement, isCalling: () => bool
       panel.scrollTop = 0;
       if (!previous && location === "settings") panel.focus({ preventScroll: true });
       previous = selected;
+      if (markFrom !== undefined) moveSelection(selected.button, markFrom);
+      // Panels owned by the shells render after this, but before the next frame.
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => reveal(selected, last));
     }
     root.render(
       <>
@@ -279,6 +333,15 @@ export function mountSettingsWorkspace(panel: HTMLElement, isCalling: () => bool
       sync();
     });
   }
+  // Safari does not focus a clicked button, so focus alone cannot show where the user went.
+  document.addEventListener(
+    "click",
+    (event) => {
+      clicked = event.target instanceof Element ? event.target : undefined;
+      setTimeout(() => (clicked = undefined));
+    },
+    true,
+  );
   document.addEventListener("keydown", (event) => {
     if (
       !previous ||

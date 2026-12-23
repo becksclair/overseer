@@ -8,7 +8,7 @@ import { VoiceField } from "./voice-picker.tsx";
 export const EMPTY_SELECT_OPTION_VALUE = "\u0000__overseer_empty_option__";
 
 /** How a field presents its choices. Every kind offers all of them. */
-export type SelectKind = "list" | "persona" | "voice" | "model" | "pacing";
+export type SelectKind = "list" | "persona" | "voice" | "model" | "pacing" | "effort";
 export type SelectFieldOption = {
   value: string;
   label: string;
@@ -136,7 +136,28 @@ function optionText(kind: SelectKind, option: SelectFieldOption) {
   };
 }
 
+const effortBars = new Map<string, number>([
+  ["none", 0],
+  ["minimal", 1],
+  ["low", 1],
+  ["medium", 2],
+  ["high", 3],
+  ["xhigh", 3],
+  ["max", 3],
+]);
+
 function optionIcon(kind: SelectKind, option: SelectFieldOption): ReactNode {
+  if (kind === "effort") {
+    const level = effortBars.get(option.value);
+    if (level === undefined) return undefined;
+    return (
+      <span className="ui-effort" aria-hidden="true">
+        {[1, 2, 3].map((bar) => (
+          <span key={bar} data-filled={bar <= level} />
+        ))}
+      </span>
+    );
+  }
   if (kind !== "persona") return undefined;
   return (
     <span className="ui-persona-face" data-persona={option.value} aria-hidden="true">

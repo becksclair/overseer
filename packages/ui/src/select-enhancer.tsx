@@ -1,13 +1,14 @@
 import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { SelectField, type SelectFieldOption, type SelectKind } from "./select-field.tsx";
+import { animatePane, revealPane, useValueChange } from "./workspace-motion.ts";
 
 const REFRESH_EVENT = "overseer-select-refresh";
 let generatedSelectId = 0;
 
 type SelectState = { value?: string; disabled: boolean; options: SelectFieldOption[] };
 
-const KINDS: readonly SelectKind[] = ["list", "persona", "voice", "model", "pacing"];
+const KINDS: readonly SelectKind[] = ["list", "persona", "voice", "model", "pacing", "effort"];
 const KINDS_BY_ID: Record<string, SelectKind> = {
   "settings-persona": "persona",
   "settings-phone-inbound-persona": "persona",
@@ -16,6 +17,7 @@ const KINDS_BY_ID: Record<string, SelectKind> = {
   "settings-phone-inbound-voice": "voice",
   "settings-phone-outbound-voice": "voice",
   "settings-model": "model",
+  "settings-effort": "effort",
   "settings-speech-eagerness": "pacing",
 };
 
@@ -78,13 +80,34 @@ export function observeNativeSelect(
   };
 }
 
-function EnhancedSelect({ source, triggerId }: { source: HTMLSelectElement; triggerId: string }) {
+function EnhancedSelect({
+  source,
+  mount,
+  triggerId,
+}: {
+  source: HTMLSelectElement;
+  mount: HTMLElement;
+  triggerId: string;
+}) {
   const [state, setState] = useState(() => readNativeSelectState(source));
   const selectedValue = state.options.some((option) => option.value === source.value)
     ? source.value
     : state.value;
 
   useEffect(() => observeNativeSelect(source, setState), [source]);
+  // The field may remount for new options, so find what it shows now.
+  useValueChange(selectedValue, () => {
+    revealPane(
+      mount.querySelector(".ui-select-current, .ui-select-static, .ui-pacing-caption"),
+      0,
+      4,
+    );
+    animatePane(
+      mount.querySelector(".ui-pacing-sample > svg:last-child"),
+      [{ opacity: 0.4 }, { opacity: 1 }],
+      { duration: 265 },
+    );
+  });
 
   return (
     <SelectField
@@ -123,7 +146,7 @@ export function enhanceNativeSelect(select: HTMLSelectElement): void {
   const mount = document.createElement("span");
   mount.className = "ui-select-mount";
   select.after(mount);
-  createRoot(mount).render(<EnhancedSelect source={select} triggerId={triggerId} />);
+  createRoot(mount).render(<EnhancedSelect source={select} mount={mount} triggerId={triggerId} />);
 }
 
 export function enhanceNativeSelects(root: ParentNode = document): void {
