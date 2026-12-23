@@ -135,8 +135,21 @@ export type OperatorEvent =
       questions: OperatorQuestion[];
       verbatim: unknown;
     }
-  | { kind: "completed"; eventId: string; threadId: string; messageID?: string }
-  | { kind: "failed"; eventId: string; threadId: string; message: string; verbatim?: unknown }
+  | {
+      kind: "completed";
+      eventId: string;
+      threadId: string;
+      messageID?: string;
+      lastPromptId?: string;
+    }
+  | {
+      kind: "failed";
+      eventId: string;
+      threadId: string;
+      message: string;
+      verbatim?: unknown;
+      lastPromptId?: string;
+    }
   | { kind: "cancelled"; eventId: string; threadId: string; messageID?: string }
   | {
       kind: "assistant-text";
@@ -332,6 +345,8 @@ export type OperatorDispatchContext = {
   /** Billing attribution only, never included in the model's prompt. */
   usageCall?: { voiceSessionId: string; logicalCallId: string };
   tools?: OperatorToolBinding;
+  /** Same-task voice binding, only for a steer that misses the running turn. */
+  voiceSteerTools?: OperatorToolBinding;
   /**
    * Trust tier of the calling session (`owner` by default). When set to `external_phone`,
    * the operator fences remote caller speech with the generation's active nonce and excludes it
