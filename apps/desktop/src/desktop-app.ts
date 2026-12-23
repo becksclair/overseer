@@ -1414,6 +1414,7 @@ function setServiceStatus(online: boolean) {
 function setVoiceStatus(text: string) {
   if (!running) return;
   activityLabel.textContent = text;
+  activityLabel.dataset.notice = "";
   activityLabel.hidden = false;
   activityLabel.parentElement!.toggleAttribute("data-live", true);
 }
@@ -1522,6 +1523,7 @@ function setActivity(next: VoiceOrbActivity) {
   if (running || next !== "idle") desktopOrbStandbyPaused = false;
   // The orb already shows listening and speaking.
   activityLabel.hidden = !running || next !== "standby";
+  delete activityLabel.dataset.notice;
   activityLabel.parentElement!.toggleAttribute("data-live", running && next !== "idle");
   activityLabel.textContent = running ? next : "Ready";
   syncDesktopOrb();

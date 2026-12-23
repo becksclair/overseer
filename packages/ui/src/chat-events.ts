@@ -225,17 +225,17 @@ export function createCaptionPresenter(show: (label: string | undefined) => void
 /** Matches the fade-out in voice-orb.css. */
 const CAPTION_LEAVE_MS = 180;
 
-/** A caption fades away before its replacement appears. Text that isn't work changes at once. */
+/** A caption fades away before the next one appears. Any other message replaces it at once. */
 export function renderWorkLabel(element: HTMLElement, text: string, busy: boolean) {
   const shown = element.querySelector<HTMLElement>(".work-caption:not([aria-hidden])");
   const wasBusy = element.classList.contains("work-wave");
   if ((shown?.textContent ?? "") === text && wasBusy === busy) return false;
   element.classList.toggle("work-wave", busy);
 
-  if (shown && (busy || wasBusy)) {
+  if (shown && (busy || (wasBusy && !text))) {
     shown.setAttribute("aria-hidden", "true");
     setTimeout(() => shown.remove(), CAPTION_LEAVE_MS);
-  } else shown?.remove();
+  } else element.replaceChildren();
   if (!text) return true;
 
   const caption = document.createElement("span");

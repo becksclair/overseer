@@ -90,7 +90,7 @@
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  width: min(100%, 24rem);
+  width: 100%;
 }
 .voice-caption[data-live] {
   min-height: 2.9rem;
@@ -103,7 +103,7 @@
 }
 .voice-caption .work-status {
   position: relative;
-  width: 100%;
+  width: min(100%, 24rem);
   margin: 0;
   color: var(--t3-foreground-secondary);
   font-size: 1.05rem;
@@ -116,7 +116,7 @@
   display: block !important;
 }
 .voice-caption .work-status:not(:has(.work-caption)),
-.voice-caption:has(.work-wave) :is(#activity, #activity-label) {
+.voice-caption:has(.work-wave) :is(#activity, #activity-label:not([data-notice])) {
   display: none;
 }
 /* The bars hang outside the first line, which leaves the words centered under the orb. */
@@ -139,7 +139,7 @@
   .work-bars i {
     animation: work-bar-pulse 1.35s ease-in-out infinite;
   }
-  .work-wave .work-caption {
+  .work-caption {
     transition: opacity 280ms ease-out 140ms;
     @starting-style {
       opacity: 0;

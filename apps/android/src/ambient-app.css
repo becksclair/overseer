@@ -235,8 +235,9 @@ h2 {
   .voice-stage #phone-call-panel-root {
     width: 100%;
   }
-  .voice-stage .voice-caption:not(:has(> :not([hidden]))) {
-    display: none;
+  /* Its own row, so a caption never pushes the orb and controls apart. */
+  .voice-stage .voice-caption {
+    order: 1;
   }
 }
 .voice-stage::before,
