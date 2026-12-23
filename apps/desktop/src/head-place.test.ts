@@ -228,6 +228,26 @@ test("a turned face that just turns up, or one of two, does not move the mark", 
   }
 });
 
+test("a turned face that looks whole in one picture does not move the mark, one that stays whole does", () => {
+  for (const whole of [1, 12]) {
+    const place = createHeadPlace(at(0.5), 0);
+    const guest = (sideOn: boolean) => [
+      { faceBox: { ...at(0.5), yMin: 0.29, yMax: 0.59 }, sideOn },
+    ];
+    let i = 0;
+    while (i < 24) place.see(at(0.5), i < 12 ? [found(0.5)] : [], ++i * 33);
+    while (i < 40) place.see(at(0.5), guest(true), ++i * 33);
+    for (const end = i + whole; i < end;) place.see(at(0.5), guest(false), ++i * 33);
+    let far = 0;
+    for (const end = i + 40; i < end;) {
+      const { box, mark } = place.see(at(0.5), guest(true), ++i * 33);
+      far = level(mark) - level(box!);
+    }
+    if (whole === 1) expect(far).toBeCloseTo(0);
+    else expect(far).toBeLessThan(-0.04);
+  }
+});
+
 test("a guest with a turned face cannot walk off with the mark of a turned back", () => {
   let ms = 0;
   const width = 0.2;

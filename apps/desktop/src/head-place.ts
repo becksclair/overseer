@@ -18,7 +18,10 @@ const FADE_MS = { face: 250, head: 800 } as const;
  * shifts the mark and says nothing about where the head is.
  */
 const TURNED_MS = 250;
-/** How long that face may be missing, and how far away it may be back. Any other can be anyone's. */
+/**
+ * How long that face may be missing, and how far away it may be back. Any other can be anyone's, so
+ * it takes whole faces for as long to start again. A turned one looks whole in a single picture.
+ */
 const LINK_MS = 250;
 const LINK = 0.3;
 /** How far it goes sideways, in faces. A neck is below the face, somebody else is next to it. */
@@ -87,8 +90,12 @@ export function createHeadPlace(start: FaceBox, startMs: number) {
   let offset = 0;
   /** How far the mark is from the shown place, towards the face. */
   let shift: readonly [x: number, y: number] = [0, 0];
-  /** The last face that goes back, picture by picture, to a whole face of this head. */
-  let linked: { face: Place; ms: number } | undefined = { face: shown, ms: startMs };
+  /** The last face that goes back, picture by picture, to whole faces of this head since `from`. */
+  let linked: { face: Place; ms: number; from: number } | undefined = {
+    face: shown,
+    ms: startMs,
+    from: -Infinity,
+  };
   let atMs = startMs;
   let recent: { place: Place; head?: Place; ms: number }[] = [{ place: shown, ms: startMs }];
   /** The size of the last whole face, and when it was gone. */
@@ -182,7 +189,10 @@ export function createHeadPlace(start: FaceBox, startMs: number) {
       const [only, ...more] = faces;
       const seen = only && !more.length ? placeOf(only.faceBox) : undefined;
       if (linked && (more.length || ms - linked.ms > LINK_MS)) linked = undefined;
-      if (seen && (from || (linked && near(seen, linked.face, LINK)))) linked = { face: seen, ms };
+      const sure = !!linked && linked.ms - linked.from >= LINK_MS;
+      if (seen && linked && near(seen, linked.face, LINK) && (from || sure))
+        linked = { face: seen, ms, from: sure ? -Infinity : linked.from };
+      else if (seen && !sure) linked = from ? { face: seen, ms, from: ms } : undefined;
       const passed = ms - atMs;
       gone = !now || left || (!from && !held && (now[3] > largest || (gone && !near(now, shown))));
       if (!now || gone) {
@@ -193,7 +203,7 @@ export function createHeadPlace(start: FaceBox, startMs: number) {
       recent = recent.filter((r) => ms - r.ms <= MOVING_MS + ARRIVING_MS);
       recent.push({ place: shown, head: next, ms });
 
-      if (seen && linked?.face === seen && !held && near(seen, shown)) {
+      if (seen && sure && linked?.face === seen && !held && near(seen, shown)) {
         const most = SIDEWAYS * Math.exp(shown[2]);
         const share = 1 - Math.exp(-passed / TURNED_MS);
         shift = [
