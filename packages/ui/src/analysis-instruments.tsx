@@ -235,6 +235,7 @@ export function Telemetry({
 }) {
   const elapsed = call.elapsed ?? live.callDurationFormatted ?? UNKNOWN;
   const cost = call.cost ?? live.callCostFormatted;
+  const state = live.standby ? "Standby" : "Live";
   const frame = splitFrameAge(live.latestFrameAgeMs);
   const stale = frameIsStale(live);
   const query = splitDuration(live.latestQueryTiming?.totalMs);
@@ -253,7 +254,14 @@ export function Telemetry({
       </div>
       <dl className="ac-metrics" aria-label="Call telemetry">
         <Metric id="call" label="Call time" value={elapsed} words={!call.elapsed}>
-          {[cost, live.standby ? "Standby" : "Live"].filter(Boolean).join(" · ")}
+          {cost ? (
+            <span className="ac-call-note" title={`${cost} · ${state}`}>
+              <span>{cost}</span>
+              <span> · {state}</span>
+            </span>
+          ) : (
+            state
+          )}
         </Metric>
         <Metric
           id="context"

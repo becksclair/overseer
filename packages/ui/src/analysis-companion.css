@@ -419,6 +419,18 @@
   text-transform: uppercase;
   white-space: nowrap;
 }
+.ac-call-note {
+  display: flex;
+  flex-wrap: wrap;
+  height: 1.2em;
+  line-height: 1.2;
+  white-space: pre;
+  overflow: hidden;
+}
+.ac-call-note > span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .ac-metric[data-tone="warn"] :is(.ac-metric__value, .ac-metric__note) {
   color: var(--halo-amber);
 }
@@ -1975,7 +1987,7 @@
     display: none;
   }
   .ac-shell[data-layout="phone"] .ac-metrics {
-    grid-template-columns: 82px 78px;
+    grid-template-columns: 76px 86px;
   }
   .ac-shell[data-layout="phone"] .ac-metric {
     padding-inline: 7px 2px;

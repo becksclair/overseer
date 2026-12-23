@@ -353,6 +353,11 @@ export async function proveAnalysisMode({ app, page, selectQaSession, useTheme }
       await panel.evaluate((node) => node.scrollWidth <= node.clientWidth + 1),
       "Panel overflow",
     );
+    const cost = panel.locator('[data-metric="call"] .ac-metric__note');
+    assert.ok(
+      await cost.evaluate((node) => node.scrollWidth <= node.clientWidth),
+      "The call cost or state is cut off",
+    );
     await page.screenshot({ path: `test-results/analysis-companion-${theme}.png` });
   }
   const grip = panel.locator(".ac-grip");
