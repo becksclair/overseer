@@ -14,6 +14,7 @@
     "release:linux:deb": "bun run scripts/linux-packaging.ts --deb",
     "release:linux:pkgbuild": "bun run scripts/linux-packaging.ts --pkgbuild",
     "release:publish": "mkdir -p dist && lockf -k -t 0 dist/.publish.lock bun run scripts/publish-release.ts",
+    "release:verify": "bun run scripts/verify-release.ts",
     "check": "bun run format:check && bun run lint && bun run typecheck && bun run test",
     "test": "bun test --parallel --timeout=20000 --timings=.github/test-timings.json scripts spikes apps packages vendor",
     "test:permissions": "bun test apps/control/src/permission-gate.test.ts apps/control/src/coding-approvals.test.ts apps/control/src/daemon-drafts.test.ts apps/control/src/daemon-tool-policy.test.ts packages/provider-openai/src/intent.test.ts packages/protocol/src/action-approval.test.ts packages/ui/src/action-approval-card.test.tsx",
