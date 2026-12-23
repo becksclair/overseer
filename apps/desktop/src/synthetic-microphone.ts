@@ -31,14 +31,13 @@ export interface SyntheticMicrophone {
   hear(stream: MediaStream): void;
   /** When the other side was last heard speaking (epoch milliseconds); 0 before that. */
   heardAt: number;
-  readonly ending: boolean;
   /** The other side of the call, once heard: what a scripted call partner listens to. */
   heard?: MediaStream;
   /** Mix a live voice into the microphone (a scripted call partner) until the call ends. */
   join(stream: MediaStream): void;
 }
 
-export function createSyntheticMicrophone(isEnding?: () => boolean): SyntheticMicrophone {
+export function createSyntheticMicrophone(): SyntheticMicrophone {
   const context = new AudioContext();
   const destination = context.createMediaStreamDestination();
   const mix = context.createGain();
@@ -58,9 +57,6 @@ export function createSyntheticMicrophone(isEnding?: () => boolean): SyntheticMi
     recordingSource: mix,
     trace,
     heardAt: 0,
-    get ending() {
-      return isEnding?.() ?? false;
-    },
     hear(stream) {
       this.heard = stream;
       clearInterval(listening);
@@ -125,7 +121,6 @@ export function createSyntheticMicrophone(isEnding?: () => boolean): SyntheticMi
       source.connect(mix);
       await new Promise<void>((resolve) => {
         source.addEventListener("ended", () => resolve(), { once: true });
-        if (this.ending) this.record({ type: "overseer.farewell.interrupted" });
         source.start();
       });
     },

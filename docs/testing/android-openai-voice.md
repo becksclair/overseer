@@ -189,7 +189,7 @@ driver uses the emulator's streaming virtual microphone and independently record
 
 ## Deferred scope
 
-Gemini is covered separately in `docs/testing/android-gemini-voice.md`, and the provider-independent Android session lifecycle is covered in `docs/testing/android-session-lifecycle.md`. An explicitly started call uses a native microphone foreground service. For a call already in progress, use `bun run android:voice:audio --device emulator-5554 --active-call --say "Repeat pocket apricot"` after locking the emulator to check both directions. Background initiation, wake/push behavior, and offline queues remain outside this flow.
+The provider-independent Android session lifecycle is covered in `docs/testing/android-session-lifecycle.md`. An explicitly started call uses a native microphone foreground service. For a call already in progress, use `bun run android:voice:audio --device emulator-5554 --active-call --say "Repeat pocket apricot"` after locking the emulator to check both directions. Background initiation, wake/push behavior, and offline queues remain outside this flow.
 
 ### Wear emulator audio
 

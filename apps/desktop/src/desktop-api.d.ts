@@ -1,16 +1,12 @@
 type ControlBootstrap = {
   mode: "start" | "resume";
   sessionId: string;
-  provider: "openai" | "gemini";
+  provider: import("@overseer/protocol").Provider;
   clientId: string;
   afterSequence: number;
 };
 
 type Availability = { available: true } | { available: false; reason: string };
-type VoiceProvider =
-  | { provider: "openai"; available: true }
-  | { provider: "gemini"; available: true; model: string }
-  | { provider: "gemini"; available: false; reason: string };
 type SettingsResponse =
   | { available: true; body: unknown }
   | { available: false; reason: string; status?: number; code?: string; body?: unknown };
@@ -124,7 +120,6 @@ interface Window {
       forget?: boolean;
     }): Promise<SettingsResponse>;
     voice: {
-      provider(): Promise<VoiceProvider>;
       microphoneAccess(): Promise<
         { granted: true; synthetic?: boolean } | { granted: false; reason: string }
       >;
@@ -215,24 +210,6 @@ interface Window {
         analysisMode?: boolean;
       }): Promise<Availability>;
       onEndRequest(listener: () => void): () => void;
-    };
-    gemini: {
-      start(identity: {
-        sessionId: string;
-        connectionEpoch: number;
-        livePersona: {
-          provider: "gemini";
-          voice: string;
-          systemInstruction: string;
-          promptHash: string;
-        };
-      }): Promise<Availability>;
-      sendAudio(audio: {
-        mimeType: string;
-        data: string;
-      }): Promise<{ accepted: boolean; reason?: string }>;
-      close(): Promise<{ closed: boolean }>;
-      onEvent(listener: (message: string) => void): () => void;
     };
     settings: {
       operatorModel(

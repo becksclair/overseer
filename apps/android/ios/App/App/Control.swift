@@ -12,7 +12,6 @@ import Foundation
     "client.delivery.read", "client.delivery.ack", "client.late_outcome.retrieve",
     "client.command.lookup",
     "client.live_video.stats",
-    "gemini.transport.started", "gemini.transport.ended", "gemini.tool.call",
   ]
 
   private weak var plugin: DevicePlugin?
@@ -40,7 +39,7 @@ import Foundation
     callId = call.getString("voiceCallId")
     name = device.displayName
     cursor = call.getInt("afterSequence") ?? 0
-    guard ["openai", "gemini"].contains(provider), cursor >= 0 else {
+    guard provider == "openai", cursor >= 0 else {
       throw DeviceError("Invalid control session")
     }
     var request = try device.request("/v1/control", socket: true)
@@ -119,8 +118,6 @@ import Foundation
               first["callLocality"] = 1
               first["callCalendar"] = 1
             }
-          } else if provider == "gemini" {
-            first["voiceCallId"] = NSNull()
           }
           let data = try JSONSerialization.data(withJSONObject: first)
           try await current.send(.string(String(decoding: data, as: UTF8.self)))

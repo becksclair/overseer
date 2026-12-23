@@ -204,7 +204,6 @@ rm -rf -- \
   "$MISE_PROJECT_ROOT/apps/android/android/app/build" \
   "$MISE_PROJECT_ROOT/apps/android/android/build" \
   "$MISE_PROJECT_ROOT/packages/protocol/dist" \
-  "$MISE_PROJECT_ROOT/packages/provider-gemini/dist" \
   "$MISE_PROJECT_ROOT/packages/provider-openai/dist" \
   "$MISE_PROJECT_ROOT/packages/session-core/dist"
 '''

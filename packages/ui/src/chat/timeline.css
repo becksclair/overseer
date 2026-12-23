@@ -1441,7 +1441,7 @@ summary.chat-agent-heading::-webkit-details-marker {
   display: none;
 }
 
-dialog.quarantined-history {
+dialog.read-only-history {
   color: var(--t3-foreground);
   background: var(--t3-sheet-solid);
   border: 1px solid var(--t3-border);
@@ -1453,28 +1453,28 @@ dialog.quarantined-history {
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
-.quarantined-history::backdrop {
+.read-only-history::backdrop {
   background: rgb(0 0 0 / 45%);
 }
-.quarantined-history button {
+.read-only-history button {
   background: var(--t3-grouped-card);
   color: inherit;
   padding: 0.5rem 0.85rem;
   border-radius: 1rem;
 }
-.quarantined-history button:first-of-type {
+.read-only-history button:first-of-type {
   float: right;
 }
-.quarantined-history section {
+.read-only-history section {
   max-height: 52dvh;
   overflow: auto;
   white-space: pre-wrap;
   user-select: text;
 }
-.quarantined-history p {
+.read-only-history p {
   margin: 1rem 0;
 }
-.quarantined-history section strong {
+.read-only-history section strong {
   display: block;
   color: var(--t3-foreground-secondary);
 }

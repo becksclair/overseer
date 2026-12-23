@@ -103,13 +103,8 @@ describe("Android T3 Chat theme", () => {
     expect(ambientCss).not.toContain("calc(100vh - 4.5rem)");
   });
 
-  test("keeps the new-session provider picker in Settings", async () => {
-    const html = await Bun.file(new URL("../index.html", import.meta.url)).text();
+  test("enhances native selects with the shared control", async () => {
     const source = await Bun.file(new URL("./main.ts", import.meta.url)).text();
-    expect(html.match(/<section\s+id="settings-panel"[\s\S]*?<\/section>/)?.[0]).toContain(
-      '<select id="new-provider">',
-    );
-    expect(html.match(/<section id="voice"[\s\S]*?<\/section>/)?.[0]).not.toContain("new-provider");
     expect(source).toContain('from "@overseer/ui/select-enhancer"');
     expect(source).toContain("enhanceNativeSelects(document)");
     expect(androidCss).not.toContain("appearance: none");

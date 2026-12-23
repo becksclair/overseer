@@ -84,7 +84,7 @@ test("the session voice read is offered only through its own binding, for an act
 
     // A session from before persona snapshots keeps the Base voices its migration froze.
     ledger.operatorDriver = "t3";
-    const epoch = startBoundSession(ledger, "legacy", "gemini", "desktop", {
+    const epoch = startBoundSession(ledger, "legacy", "openai", "desktop", {
       voiceSessionId: "legacy",
       threadGeneration: 1,
       contextEpoch: 1,
@@ -118,12 +118,12 @@ test("the session voice read is offered only through its own binding, for an act
     expect(await read.invoke(name, {}, call)).toEqual({
       kind: "untrusted",
       source: "session-voice",
-      data: { provider: "gemini", voice: "Kore" },
+      data: { provider: "openai", voice: "marin" },
     });
     for (const args of [{ sessionId: "other" }, { provider: "openai" }, undefined, []])
       expect(await read.invoke(name, args, call)).toMatchObject({ kind: "denied" });
     expect(await read.invoke("get_current_model", {}, call)).toMatchObject({ kind: "denied" });
-    for (const snapshot of ['{"voices":"Kore"}', '{"voices":{"gemini":["Kore"]}}', "null"]) {
+    for (const snapshot of ['{"voices":"marin"}', '{"voices":{"openai":["marin"]}}', "null"]) {
       ledger.database
         .query("UPDATE session_persona_snapshots SET snapshot_json = ? WHERE session_id = ?")
         .run(snapshot, "legacy");

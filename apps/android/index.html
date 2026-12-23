@@ -11,7 +11,7 @@
     <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#000000" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: overseer-asset://chat; font-src 'self' data:; media-src 'self' blob: https: overseer-asset://chat; frame-src https://overseer-assets.invalid overseer-asset://chat; connect-src 'self' wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained; worker-src 'self' blob:; object-src 'none'; base-uri 'none'"
+      content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: overseer-asset://chat; font-src 'self' data:; media-src 'self' blob: https: overseer-asset://chat; frame-src https://overseer-assets.invalid overseer-asset://chat; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'"
     />
     <title>Overseer voice</title>
   </head>
@@ -25,6 +25,7 @@
           </div>
           <h1><span class="voice-heading">Voice</span><span id="thread-title">New thread</span></h1>
         </div>
+        <nav id="tablet-navigation" aria-label="Overseer"></nav>
         <div class="page-header__actions">
           <span id="connection" class="status-pill" hidden></span>
           <button
@@ -385,7 +386,6 @@
       <section id="approval" class="panel action-card" hidden>
         <h2>Approval required</h2>
         <p id="approval-prompt"></p>
-        <p id="voice-native-draft" class="voice-native-draft" hidden></p>
         <div>
           <button id="deny" type="button">Deny</button
           ><button id="approve" class="button--primary" type="button">Approve</button>
@@ -395,7 +395,6 @@
       <section id="question" class="panel action-card" hidden>
         <h2>Question</h2>
         <p id="question-prompt"></p>
-        <p id="voice-native-draft-question" class="voice-native-draft" hidden></p>
         <form id="question-form"></form>
       </section>
 
@@ -413,12 +412,6 @@
         </div>
         <div id="chat-preferences" data-settings-page="chat"></div>
         <div data-settings-page="voice">
-          <label id="provider-choice" for="new-provider" hidden>
-            New session provider
-            <select id="new-provider">
-              <option value="openai">OpenAI GPT-Live</option>
-            </select>
-          </label>
           <div id="settings"></div>
         </div>
         <div data-settings-page="access">
@@ -547,6 +540,7 @@
       <button type="button" data-section="usage" data-open-usage id="usage-setting">
         Usage &amp; cost
       </button>
+      <span id="settings-version" class="app-version" aria-label="App version"></span>
     </nav>
     <div id="settings-switcher"></div>
     <div id="problem-reporter"></div>

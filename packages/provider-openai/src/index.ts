@@ -273,7 +273,6 @@ export type FunctionCall = {
     | "queue_operator_task"
     | "cancel_operator_task"
     | "steer_operator"
-    | "submit_task_draft"
     | "prepare_context"
     /**
      * Direct phone-call controls reserved for phone-call sessions. The Live gateway currently
@@ -297,13 +296,6 @@ export type FunctionCall = {
   offerId?: string;
   /** For a `cancel_operator_task` of the held request: the task she was judged to cancel. */
   taskId?: string;
-  draft?: {
-    requestId: string;
-    kind: "question" | "approval";
-    answers?: string[][];
-    decision?: "approve" | "deny";
-    response?: string;
-  };
 };
 
 /** A finished spoken turn. Times are milliseconds into the Live session. */

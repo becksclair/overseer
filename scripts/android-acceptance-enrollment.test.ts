@@ -41,7 +41,7 @@ test("keeps tickets and generated credentials out of instrumentation arguments",
   const [host, daemon, physical, native] = await Promise.all([
     Bun.file(new URL("./android-acceptance-enrollment.ts", import.meta.url)).text(),
     Bun.file(new URL("./android-disposable-acceptance-daemon.ts", import.meta.url)).text(),
-    Bun.file(new URL("./android-gemini-physical-voice-acceptance.ts", import.meta.url)).text(),
+    Bun.file(new URL("./android-openai-coding-acceptance.ts", import.meta.url)).text(),
     Bun.file(
       new URL(
         "../apps/android/android/app/src/androidTest/java/com/heliasar/overseer/AcceptanceEnrollmentSeedTest.java",

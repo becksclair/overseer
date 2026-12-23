@@ -157,7 +157,8 @@
 :root[data-call-layout] #analysis-mode-banner {
   grid-area: mode;
 }
-:root[data-call-layout] :is(#resume-last-thread, #thread-voice-toggle) {
+:root[data-call-layout] #thread-voice-toggle,
+:root[data-call] #resume-last-thread {
   display: none;
 }
 
@@ -214,7 +215,7 @@
   gap: var(--call-key-gap);
   margin: 0;
 }
-:root[data-call-layout] .voice-stage :is(#call-audio .call-audio-button, .voice-toggle) {
+:root[data-call] .voice-stage :is(#call-audio .call-audio-button, .voice-toggle) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -256,20 +257,20 @@
   color: #ffca89;
   background: #2c2118;
 }
-:root[data-call-layout] .voice-stage #voice-toggle {
+:root[data-call] .voice-stage #voice-toggle {
   border-color: #a14860 !important;
   color: #ff84a3 !important;
   background: #2a0f18 !important;
   box-shadow: none !important;
 }
-:root[data-call-layout] .voice-toggle > :is(canvas, .voice-toggle__icon, .voice-toggle__label) {
+:root[data-call] .voice-toggle > :is(canvas, .voice-toggle__icon, .voice-toggle__label) {
   position: absolute;
   width: 1px !important;
   height: 1px !important;
   overflow: hidden;
   clip-path: inset(50%);
 }
-:root[data-call-layout] .voice-toggle .voice-toggle__end {
+:root[data-call] .voice-toggle .voice-toggle__end {
   display: block;
 }
 :root[data-call-layout] .voice-stage button:focus-visible {
@@ -713,7 +714,7 @@
   overflow: hidden auto;
 }
 :root[data-call-layout="wide"] .voice-stage {
-  --hero: clamp(112px, min(100dvh - 33rem, 34vw), 306px);
+  --hero: clamp(112px, min(100dvh - var(--titlebar-height) - 388px, 34vw), 306px);
   --glow-width: max(19rem, 40vw);
   --glow-height: min(183%, 65dvh);
 
@@ -721,7 +722,7 @@
     "meter" 72px
     "reminders" auto
     "line" auto
-    "." minmax(0, 0.4fr)
+    "." minmax(0, 0.8fr)
     "orb" var(--hero)
     "name" 64px
     "status" minmax(82px, auto)
@@ -745,6 +746,9 @@
 :root[data-call-layout="wide"] .voice-stage .halo-name {
   top: 15px;
   font-size: 43px;
+}
+:root[data-call-layout="wide"] .voice-stage #call-meter {
+  margin-bottom: 10px;
 }
 :root[data-call-layout="wide"] .voice-stage .voice-caption {
   top: 15px;
@@ -813,6 +817,102 @@
 :root[data-call-layout="stacked"] .voice-stage .voice-caption {
   top: 9px;
   min-height: 90px;
+}
+
+:root[data-call-layout="wide"]:not([data-call]) .voice-stage {
+  --hero: clamp(160px, min(100dvh - var(--titlebar-height) - 230px, 33vw), 306px);
+
+  grid-template:
+    "reminders" auto
+    "line" auto
+    "." minmax(0, 1fr)
+    "orb" var(--hero)
+    "name" 64px
+    "status" auto
+    "controls" 98px
+    "report" auto
+    "." minmax(env(safe-area-inset-bottom), 1.15fr)
+    / minmax(0, 1fr);
+}
+:root[data-call-layout="wide"]:not([data-call]) .voice-controls {
+  align-self: center;
+}
+:root[data-call-layout="stacked"]:not([data-call]) .voice-stage {
+  grid-template:
+    "reminders reminders" auto
+    "line line" auto
+    "orb name" 1fr
+    "orb status" auto
+    "orb controls" 90px
+    "orb report" 1fr
+    / minmax(290px, 320px) minmax(0, 340px);
+}
+:root[data-drawer="split"]:not([data-call]) .voice-stage {
+  .halo-name,
+  .voice-caption {
+    top: 0;
+  }
+  .voice-caption {
+    min-height: 0;
+  }
+  .voice-caption:not(:has(> :not([hidden]))) {
+    display: none;
+  }
+  #voice-toggle {
+    min-height: 52px;
+    min-width: 170px;
+    margin: 0;
+    color: var(--halo-on);
+    background: var(--halo-accent) !important;
+    border: 0;
+    font-size: 17px;
+  }
+  #voice-toggle canvas {
+    display: none;
+  }
+}
+:root[data-drawer="split"] .thread-feed #resume-last-thread:not([hidden]) {
+  position: absolute;
+  inset: 4px 0 auto;
+  display: grid;
+  grid-template: auto auto / 34px minmax(0, 1fr) 16px;
+  gap: 3px 12px;
+  width: 100%;
+  max-width: none;
+  margin: 0;
+  padding: 17px 20px;
+  border: 1px solid var(--halo-line);
+  border-radius: 16px;
+  background: var(--halo-panel);
+  box-shadow: none;
+  backdrop-filter: none;
+  text-align: left;
+  font-size: 17px;
+  line-height: 1.4;
+  .resume-chip__icon {
+    grid-row: 1 / 3;
+    width: 25px;
+    height: 25px;
+    color: var(--halo-accent);
+    stroke-width: 1.6;
+  }
+  .resume-chip__action {
+    color: var(--halo-accent);
+    font-size: 14px;
+  }
+  .resume-chip__title {
+    color: var(--halo-ink);
+    opacity: 1;
+  }
+  &::after {
+    content: "";
+    grid-area: 1 / 3 / 3;
+    width: 9px;
+    height: 9px;
+    border-top: 1.5px solid var(--halo-accent);
+    border-right: 1.5px solid var(--halo-accent);
+    rotate: 45deg;
+  }
 }
 
 :root[data-call-layout] .chat-drawer[data-mode="split"]:not([hidden]) {

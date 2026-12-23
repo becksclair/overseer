@@ -337,6 +337,11 @@ public class MainActivity extends BridgeActivity {
         WindowInsetsControllerCompat bars = WindowCompat.getInsetsController(window, window.getDecorView());
         bars.setAppearanceLightStatusBars(pageReady && light);
         bars.setAppearanceLightNavigationBars(pageReady && light);
+        // Launch and configuration changes reset icon contrast to the OS theme.
+        // The WebView owns the background on edge-to-edge devices.
+        if (pageReady && bridge != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            bridge.triggerWindowJSEvent("overseer-system-bars-reset");
+        }
     }
 
     @Override

@@ -16,6 +16,8 @@ These are renders of the approved interactive design, captured on 23 December 20
 
 Use [the shared theme](../../packages/ui/src/theme.css) and semantic roles throughout, including menus rendered in portals, interactive content and system controls. Rose follows dark appearance, ivory follows light. The call field stays black with a localized rose glow. Analysis uses its own OLED black and cyan palette in both appearances. A mode change ends at the edge of its surface.
 
+The iPad opens in rose, even with iPadOS in light mode. Android starts with the system appearance. The sun or moon switches immediately and remembers the selection on that device. Keep the control in the tablet header and in the phone menu.
+
 | Role          | Rose    | Ivory   | Analysis |
 | ------------- | ------- | ------- | -------- |
 | Canvas        | #12111A | #FBF6F0 | #000000  |
@@ -50,6 +52,8 @@ Allow reflow and system zoom. Use 44 px minimum touch targets, visible focus, ac
 
 ## Call and conversation
 
+- On a paired tablet, keep the same workspace at launch, during a call and after hangup. The header has the Overseer mark, Sessions, Call and Settings, the real connection state, the appearance switch and Analysis. Underline the active tab. Sessions replaces the conversation while keeping call controls accessible. Analysis stays disabled until the current call supports it.
+- Before a call, keep Start voice under the portrait and the composer at the foot of the conversation. Show Resume in the conversation pane when a resumable session exists. Only a connected call has an elapsed time and a running receipt. Hangup keeps the thread visible.
 - On a phone, start a call with the conversation drawer **closed**. Show time and cost when available, Analysis and Settings at the top. Keep the portrait, name, work status, microphone, camera and distinct red end action in the field. The bottom grip opens Conversation by tap or drag. Keep drafts and reading position. A question remains reachable without forcing the drawer open.
 - Open the drawer into a compact call header and a rounded conversation sheet. Keep the microphone and end controls reachable. On a wide surface use roughly 40% for the call and 60% for conversation. A portrait tablet can place a shallow horizontal call panel above the transcript. Respect native window actions, output routing, interruption, reports, attachments and ongoing phone transfers.
 - Use the active persona's display name. [Kate's portrait](../../packages/ui/src/media/kate.jpg) belongs to Kate. Other personas without an image keep the live orb. Do not assign their identity by voice. Center the glow on the portrait, fading all the way to black. On phones the closest-side ellipse is 102% of field width and 148% of orb height. Stops are #844668 at center, #592E49 at 40%, #321A2D at 62%, #120811 at 82%, then transparent. Wide stops are #7D4266, #56304A, #392034, #211220, #0C060B and transparent at 0/31/53/71/88/100%.
@@ -83,6 +87,13 @@ Keep the existing call and its privacy indicators. The identity becomes a small 
 
 ## Motion and acceptance
 
+Build the mobile renderer with `bun run --cwd apps/android build`. Run `node scripts/check-ipad-workspace.mjs` and `node scripts/check-ipad-workspace.mjs --webkit` with the corresponding Playwright browsers installed. The checks use a local Capacitor fixture and save captures under `dist/ipad-qa/`. Compare launch, live call, hangup and Settings separately. A connected call in dark mode cannot verify the opening screen on a light device.
+
 The reference mode transition spans 1.18 s. Move from portrait to dial, tint to cyan, carry the selected quote and call controls, stagger telemetry and turns, draw the evidence path, then settle the inspector. Reverse on exit. Keep audio and controls responsive. Interrupt or cancel visual work on a newer action, resize or teardown. Allow 170 ms for a popover, 240 ms for a phone picker and up to 360 ms for a settling drawer. Use a fast start and gentle landing. Reduced motion skips travel, waves and breathing without delaying a state update.
+
+- Use the same 205 ms reveal for a page and its changed values. In Settings the rail enters from the left and the editor from the right. Delay the profile by 35 ms. On return, let the conversation follow the call by 25 ms. Selection marks glide for 195 ms. An appearance change fades in for 175 ms.
+- While a progress caption is active, the listening halo uses its thinking motion. Speech and standby take precedence. Check two successive captions in a real render, including the pulse and the upward roll.
+- Inspect intermediate frames as well as endpoints. Only one portrait should travel. Keep the collapsed controls out of the way, and draw the selected trace over 270 ms. When the console closes, remove private text immediately. Only empty outlines, the dial and the call controls can travel back.
+- Test taps during the transition. A hidden camera, portrait or hangup control must never activate. A pressed control stays under the finger until release and dragging away cancels it. When the controls land, they work even while the portrait is still returning. Escape reverses from the current frame. Keep keyboard focus out of background navigation during inspection.
 
 Compare the running clients with the linked captures at matching sizes, plus 320 × 568, landscape phone, 420 × 600 desktop and resizable wide desktop. Check both appearances and reduced motion. Verify long labels, burst updates, drawer drag/cancel, keyboard focus, loss of connection, provider changes, failed writes, voice preview cleanup, missing telemetry, interrupted inspection, and recovery after exit. Verify an idle, active and ended call with deterministic fixtures. Keep diagnostic and preview-only controls out of the product.

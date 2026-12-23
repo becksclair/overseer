@@ -214,94 +214,84 @@ describe("brain driver", () => {
     }
   });
 
-  test.each(["openai", "gemini"] as const)(
-    "session voice reads the %s voice frozen with the session through restart, not the defaults",
-    async (provider) => {
-      const { fixture, openLedger, start } = await daemonParts(() => ({ kind: "admin" }));
-      const { portableRead, invocations } = collidingPortable("get_session_voice");
-      const sessionId = `voice-${provider}`;
-      // Synthetic names unlike any bundled persona, in each provider's own case.
-      const frozen = { openai: "fixture_voice-1", gemini: "Fixture_Kore" };
-      for (const mode of ["start", "resume"] as const) {
-        const restart = mode === "resume";
-        const ledger = openLedger(restart ? "t3" : "brain");
-        if (restart) {
-          // A changed default persona must not reach a session that froze its own.
-          const defaults = ledger.defaultSettings();
-          ledger.updateDefaultSettings(defaults.revision, {
-            ...defaults.settings,
-            persona_id: defaults.settings.persona_id === "sky" ? "base" : "sky",
-          });
-        }
-        const { runtime, t3 } = await start(ledger, undefined, true, undefined, undefined, {
-          portableRead,
-          geminiEnabled: true,
+  test("session voice reads the voice frozen with the session through restart, not the defaults", async () => {
+    const { fixture, openLedger, start } = await daemonParts(() => ({ kind: "admin" }));
+    const { portableRead, invocations } = collidingPortable("get_session_voice");
+    const sessionId = "voice-openai";
+    const provider = "openai";
+    // A synthetic name unlike any bundled persona.
+    const frozen = { openai: "fixture_voice-1" };
+    for (const mode of ["start", "resume"] as const) {
+      const restart = mode === "resume";
+      const ledger = openLedger(restart ? "t3" : "brain");
+      if (restart) {
+        // A changed default persona must not reach a session that froze its own.
+        const defaults = ledger.defaultSettings();
+        ledger.updateDefaultSettings(defaults.revision, {
+          ...defaults.settings,
+          persona_id: defaults.settings.persona_id === "sky" ? "base" : "sky",
         });
-        const socket = await connect(runtime.port!, sessionId, {
-          type: mode,
-          owner: "desktop",
+      }
+      const { runtime, t3 } = await start(ledger, undefined, true, undefined, undefined, {
+        portableRead,
+      });
+      const socket = await connect(runtime.port!, sessionId, {
+        type: mode,
+        owner: "desktop",
+        provider,
+      });
+      try {
+        if (!restart) setSnapshotVoices(ledger, sessionId, frozen);
+        const index = fixture.requests.length;
+        socket.send({
+          ...task(sessionId, socket.epoch, mode, "call:get_session_voice {}"),
           provider,
         });
-        try {
-          if (!restart) setSnapshotVoices(ledger, sessionId, frozen);
-          const index = fixture.requests.length;
-          socket.send({
-            ...task(sessionId, socket.epoch, mode, "call:get_session_voice {}"),
-            provider,
-          });
-          await until(() =>
-            outcomes(ledger, sessionId).some(
-              (e) => e.commandId === mode && e.type === "TaskCompleted",
-            ),
-          );
-          const [request, result] = fixture.requests.slice(index);
-          expect(fixture.requests).toHaveLength(index + 2);
-          expect(request!.tools.filter((t) => t === "get_session_voice")).toHaveLength(1);
-          const fence = /untrusted_data_[0-9a-f]{32}/.exec(request!.instructions.join("\n"))?.[0];
-          expect(fence).toBeDefined();
-          expect(result!.toolOutputs.at(-1)).toBe(
-            `<${fence} source="session-voice">${JSON.stringify({ provider, voice: frozen[provider] })}</${fence}>`,
-          );
-          expect(invocations()).toBe(0);
-          expect(t3.actions).toEqual([]);
-        } finally {
-          socket.close();
-          await runtime.close();
-          ledger.close();
-        }
+        await until(() =>
+          outcomes(ledger, sessionId).some(
+            (e) => e.commandId === mode && e.type === "TaskCompleted",
+          ),
+        );
+        const [request, result] = fixture.requests.slice(index);
+        expect(fixture.requests).toHaveLength(index + 2);
+        expect(request!.tools.filter((t) => t === "get_session_voice")).toHaveLength(1);
+        const fence = /untrusted_data_[0-9a-f]{32}/.exec(request!.instructions.join("\n"))?.[0];
+        expect(fence).toBeDefined();
+        expect(result!.toolOutputs.at(-1)).toBe(
+          `<${fence} source="session-voice">${JSON.stringify({ provider, voice: frozen[provider] })}</${fence}>`,
+        );
+        expect(invocations()).toBe(0);
+        expect(t3.actions).toEqual([]);
+      } finally {
+        socket.close();
+        await runtime.close();
+        ledger.close();
       }
-    },
-  );
+    }
+  });
 
-  test.each([
-    ["openai", { openai: "Marin", gemini: "Kore" }],
-    ["gemini", { openai: "marin", gemini: "9Kore" }],
-    ["openai", { gemini: "Kore" }],
-    ["gemini", null],
-  ] as const)(
-    "session voice is unavailable for an invalid %s snapshot (%j)",
-    async (provider, voices) => {
+  test.each([[{ openai: "Marin" }], [{ other: "marin" }], [null]] as const)(
+    "session voice is unavailable for an invalid snapshot (%j)",
+    async (voices) => {
       const { fixture, openLedger, start } = await daemonParts(() => ({ kind: "admin" }));
       const ledger = openLedger("brain");
-      const { runtime } = await start(ledger, undefined, true, undefined, undefined, {
-        geminiEnabled: true,
-      });
+      const { runtime } = await start(ledger, undefined, true);
       const socket = await connect(runtime.port!, "invalid-voice", {
         type: "start",
         owner: "desktop",
-        provider,
+        provider: "openai",
       });
       try {
         setSnapshotVoices(ledger, "invalid-voice", voices);
         socket.send({
           ...task("invalid-voice", socket.epoch, "read", "call:get_session_voice {}"),
-          provider,
+          provider: "openai",
         });
         await until(() => outcomes(ledger, "invalid-voice").length === 1);
         const output = fixture.requests[1]!.toolOutputs[0]!;
         expect(output).toContain("Session voice unavailable");
         expect(output).not.toContain("session-voice");
-        expect(output).not.toMatch(/marin|Kore/i);
+        expect(output).not.toMatch(/marin/i);
       } finally {
         socket.close();
         await runtime.close();

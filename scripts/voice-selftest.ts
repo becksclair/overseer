@@ -2343,7 +2343,6 @@ export async function placeCall(
   options?: {
     isolatedHome?: boolean;
     webEvidence?: boolean;
-    interruptFarewell?: boolean;
     fixturePlugin?: { name: string; setup: (home: string, origin: string) => Promise<void> };
   },
 ): Promise<{ evidence: string; report: Record<string, unknown> }> {
@@ -2913,19 +2912,6 @@ export async function placeCall(
       if (await page!.evaluate<boolean>(FAREWELL_ENDED))
         throw new Error("Call ended before the remaining scripted turns");
       const clip = await synthesize(text, join(scratch, `say-${index}.wav`), selected.voice);
-      if (options?.interruptFarewell && index === 1)
-        await until(
-          "a confirmed farewell",
-          selected.turnTimeoutMs,
-          async () => {
-            if (await page!.evaluate<boolean>(FAREWELL_ENDED))
-              throw new Error("Missed the farewell");
-            return (
-              (await page!.evaluate<boolean>("window.overseerSyntheticMic.ending")) || undefined
-            );
-          },
-          50,
-        );
       const startedAt = Date.now();
       await page!.evaluate(`(() => {
         if (${FAREWELL_ENDED}) throw new Error("Call ended before the remaining scripted turns");
@@ -3214,8 +3200,7 @@ export async function placeCall(
       await speak(line.text, index);
       said.push(line.text);
       // A timed next line is spoken into this turn, so the turn is not over yet.
-      if (lines[index + 1]?.afterMs !== undefined || (options?.interruptFarewell && index === 0))
-        continue;
+      if (lines[index + 1]?.afterMs !== undefined) continue;
       const after = await settle(seen.length + 1, selected.turnTimeoutMs, startedAt);
       if (after.farewellEnded && index + 1 < lines.length)
         throw new Error("Call ended before the remaining scripted turns");

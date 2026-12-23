@@ -56,4 +56,4 @@ The desktop driver for that run was the in-app voice harness, since removed with
 
 ## Deferred scope
 
-This slice does not implement provider-generic settings, arbitrary model discovery, model changes on an existing session, active operator-effort changes, settings profiles, Gemini settings, late-outcome consumption, or worker orchestration. Any addition must pass the architecture traceability and per-slice review/reconciliation rules already recorded in the project plan.
+This slice does not implement provider-generic settings, arbitrary model discovery, model changes on an existing session, active operator-effort changes, settings profiles, late-outcome consumption, or worker orchestration. Any addition must pass the architecture traceability and per-slice review/reconciliation rules already recorded in the project plan.

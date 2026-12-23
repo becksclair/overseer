@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-test("Android native bridge admits only outbound Gemini control messages", async () => {
+test("Android native bridge admits only outbound control messages", async () => {
   const source = await Bun.file(
     new URL(
       "../android/app/src/main/java/com/heliasar/overseer/SecureCredentialPlugin.java",
@@ -9,9 +9,7 @@ test("Android native bridge admits only outbound Gemini control messages", async
   ).text();
   const commandTypes = source.match(/COMMAND_TYPES = Set\.of\(([\s\S]*?)\n\s*\);/)?.[1];
   expect(commandTypes).toBeDefined();
-  expect(commandTypes).toContain('"gemini.transport.started"');
-  expect(commandTypes).toContain('"gemini.transport.ended"');
-  expect(commandTypes).toContain('"gemini.tool.call"');
+  expect(commandTypes).not.toContain("gemini");
   expect(commandTypes).toContain('"client.delivery.read"');
   expect(commandTypes).toContain('"client.delivery.ack"');
   expect(commandTypes).toContain('"client.late_outcome.retrieve"');
@@ -31,8 +29,6 @@ test("Android native bridge admits only outbound Gemini control messages", async
   expect(commandTypes).not.toContain('"analysis-mode.result"');
   expect(commandTypes).not.toContain('"analysis-mode.companion"');
   expect(commandTypes).not.toContain('"analysis-mode.select.result"');
-  expect(commandTypes).not.toContain('"gemini.tool.result"');
-  expect(source).not.toContain('type.startsWith("gemini.")');
   expect(source).toContain("clearEnrollment(value, true)");
   expect(source).toContain(
     'if (revoke) execute(device, "/v1/android/devices/self", "DELETE", null)',
@@ -54,24 +50,4 @@ test("Android native bridge admits only outbound Gemini control messages", async
   expect(iosCommands).not.toContain('"analysis-mode.result"');
   expect(iosCommands).not.toContain('"analysis-mode.companion"');
   expect(iosCommands).not.toContain('"analysis-mode.select.result"');
-});
-
-test("Android speech acceptance fixture stays debug-only, fixed, and fileless", async () => {
-  const source = await Bun.file(
-    new URL(
-      "../android/app/src/main/java/com/heliasar/overseer/SecureCredentialPlugin.java",
-      import.meta.url,
-    ),
-  ).text();
-  const fixture = source.match(
-    /public void speakGeminiAcceptanceFixture\(PluginCall call\) \{([\s\S]*?)\n    \}/,
-  )?.[1];
-  expect(fixture).toBeDefined();
-  expect(fixture).toContain("!BuildConfig.DEBUG");
-  expect(fixture).toContain("!foreground");
-  expect(fixture).toContain('"turn-one"');
-  expect(fixture).toContain('"turn-two"');
-  expect(fixture).toContain("TextToSpeech.QUEUE_FLUSH");
-  expect(fixture).not.toContain("synthesizeToFile");
-  expect(fixture).not.toContain("File");
 });

@@ -4,7 +4,7 @@ import { createDesktopCommand } from "./desktop-state.ts";
 describe("desktop voice state", () => {
   test("builds a fenced desktop command", () => {
     const command = createDesktopCommand(
-      { sessionId: "voice-1", connectionEpoch: 2 },
+      { sessionId: "voice-1", connectionEpoch: 2, provider: "openai" },
       "TaskCancel",
       { reason: "Stop" },
       "task-1",

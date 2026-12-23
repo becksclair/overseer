@@ -1,7 +1,6 @@
 :root[data-settings-page] {
   --settings-top: var(--titlebar-height);
   --settings-rail: clamp(212px, 20vw, 292px);
-  --settings-side: 0px;
   --settings-pad: clamp(20px, 2.38vw, 36px);
   --settings-type: 17px;
   --settings-row: 60px;
@@ -42,7 +41,8 @@
   height: auto;
   max-height: none;
   min-width: 0;
-  padding: 22px max(var(--settings-gutter, var(--settings-pad)), env(safe-area-inset-right))
+  padding: var(--settings-pad-top, 22px)
+    max(var(--settings-gutter, var(--settings-pad)), env(safe-area-inset-right))
     calc(32px + env(safe-area-inset-bottom)) max(var(--settings-pad), env(safe-area-inset-left));
   overflow: auto;
   overflow-wrap: anywhere;
@@ -62,7 +62,6 @@
 :root[data-settings-page][data-panel="settings"]
   :is(.settings-panel, #settings-panel):not([hidden]) {
   display: block;
-  right: var(--settings-side);
   outline: none;
 }
 :root[data-settings-page] [data-settings-page][data-inactive] {
@@ -143,9 +142,25 @@
 }
 #settings-rail button[aria-current],
 .settings-section-list .ui-menu-item[aria-current] {
-  background: var(--halo-mist);
   color: var(--halo-accent);
   font-weight: 600;
+}
+.settings-section-list .ui-menu-item[aria-current],
+#settings-rail button[aria-current]::before {
+  background: var(--halo-mist);
+}
+/* The mark slides behind every label, so its button must not be a stacking context. */
+#settings-rail button[aria-current] {
+  position: relative;
+  background: none;
+}
+#settings-rail button[aria-current]::before {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  pointer-events: none;
+  content: "";
 }
 :root[data-settings-page]
   :is(#settings-rail, #settings-switcher, .settings-panel, #settings-panel)
@@ -319,9 +334,6 @@
 :root[data-settings-page] .page-header {
   padding-inline: max(20px, env(safe-area-inset-left)) max(20px, env(safe-area-inset-right));
 }
-:root[data-settings-page] .usage-months .ui-select-mount {
-  --ui-select-justify: center;
-}
 :root[data-settings-page]
   :is(.settings-panel, #settings-panel)
   .ui-pacing
@@ -340,9 +352,7 @@
   border: none;
   gap: 0;
 }
-:root[data-settings-page]
-  [data-settings-page="voice"]
-  :is(.settings-form > label, :where(#provider-choice)):not([hidden]) {
+:root[data-settings-page] [data-settings-page="voice"] .settings-form > label:not([hidden]) {
   display: grid;
   align-items: center;
   gap: 6px;
@@ -478,21 +488,59 @@
   margin-top: 3px;
 }
 
-@media (min-width: 1020px) {
-  :root[data-settings-page="voice"] {
-    --settings-side: clamp(265px, 27vw, 400px);
+@media (min-width: 980px) {
+  :root[data-settings-page="usage"] .usage-panel:not([hidden]) {
+    --settings-pad: clamp(24px, 2.85vw, 46px);
+    --settings-pad-top: 26px;
+  }
+  /* Keep the summary inside the scrollable settings viewport. A fixed child
+     outside the scroller's bounds can be clipped by the native WebView. */
+  :root[data-settings-page="voice"][data-panel="settings"]
+    :is(.settings-panel, #settings-panel):not([hidden]):has(.settings-summary) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) clamp(265px, 27vw, 400px);
+    grid-template-rows: auto 1fr;
+    column-gap: var(--settings-pad);
+    padding-block: 0;
+    padding-inline-end: 0;
+    overflow-x: hidden;
+  }
+  :root[data-settings-page="voice"] :is(.settings-panel, #settings-panel):has(.settings-summary) {
+    > .halo-section-heading {
+      padding-top: 22px;
+    }
+    > [data-settings-page="voice"]:not(#settings-summary) {
+      min-width: 0;
+      padding-bottom: calc(32px + env(safe-area-inset-bottom));
+    }
+  }
+  :root[data-settings-page="voice"] #settings {
+    margin-top: 0;
+  }
+  :root[data-settings-page="voice"] .ui-pacing-sample {
+    padding-block: 14px;
+    column-gap: clamp(14px, 3vw, 40px);
+  }
+  :root[data-settings-page="voice"] .ui-pacing-sample svg {
+    height: 60px;
+  }
+  #settings-summary:has(.settings-summary) {
+    grid-area: 1 / 2 / 3;
+    position: sticky;
+    top: 0;
+    align-self: start;
+    height: calc(100dvh - var(--settings-top));
+    min-width: 0;
+    overflow: auto;
+    overscroll-behavior: contain;
   }
   .settings-summary {
-    position: fixed;
-    inset: var(--settings-top) 0 0 auto;
+    min-height: 100%;
     margin: 0;
-    width: var(--settings-side);
     padding: 24px max(22px, env(safe-area-inset-right)) calc(32px + env(safe-area-inset-bottom))
       22px;
     border: none;
     border-left: 1px solid var(--halo-line);
-    overflow: auto;
-    overscroll-behavior: contain;
   }
   .settings-person {
     flex-direction: column;
@@ -598,9 +646,7 @@
       color 160ms ease,
       transform 180ms ease;
   }
-  #settings-rail:not([hidden]),
-  #settings-switcher:not(:empty),
-  :root[data-settings-page] [data-settings-page]:not([data-inactive]) {
+  #settings-switcher:not(:empty) {
     animation: settings-reveal 220ms var(--t3-ease-drawer);
   }
   @keyframes settings-reveal {

@@ -284,11 +284,9 @@ try {
     });
   })()`);
   await evaluate(`(() => {
-    const provider = document.querySelector("#new-provider");
     const voiceToggle = document.querySelector("#voice-toggle");
-    if (!(provider instanceof HTMLSelectElement) || !(voiceToggle instanceof HTMLButtonElement))
+    if (!(voiceToggle instanceof HTMLButtonElement))
       throw new Error("Voice controls are unavailable");
-    provider.value = "openai";
     voiceToggle.click();
   })()`);
   markBoundary("voice-toggle-clicked");
@@ -394,7 +392,7 @@ try {
       const value = window.overseerAndroidAcceptanceTeardown;
       return !window.overseerAndroidOpenAiAcceptance &&
         ${onlineTextThreadReady} &&
-        value?.trackEnded === true && value.contextClosed === true &&
+        value?.trackEnded === true &&
         value.openAiProviderClosed === true;
     })()`,
     "OpenAI hangup with text available",

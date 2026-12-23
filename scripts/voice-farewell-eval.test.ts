@@ -142,31 +142,16 @@ test("weather requires a genuine intent question and a return to the topic", () 
   expect(status("weather", ok.slice(0, -1))).toBe("fail");
 });
 
-test("quoted and abandoned goodbyes must stay connected through a new answer", () => {
-  for (const [scenario, text] of [
-    ["quoted", "How many letters are in the word goodbye?"],
-    ["abandoned", "I’m off to bed. Goodnight, Kate."],
-  ] as const) {
-    const events = [
-      input(3000, text),
-      output(4500, scenario === "quoted" ? "Seven." : "Goodbye."),
-      ...(scenario === "abandoned" ? [{ at: 5000, type: "overseer.farewell.interrupted" }] : []),
-      input(scenario === "abandoned" ? 5300 : 9000, "Wait, what is nine plus two?"),
-      output(9900, "Eleven."),
-    ];
-    expect(status(scenario, events)).toBe("pass");
-    expect(status(scenario, [...events, end])).toBe("fail");
-    expect(status(scenario, events.slice(0, -1))).toBe("fail");
-    if (scenario === "abandoned") {
-      expect(
-        status(
-          scenario,
-          events.filter((e) => e.type !== "overseer.farewell.interrupted"),
-        ),
-      ).toBe("fail");
-      expect(status(scenario, events, { carried_on: "no" })).toBe("fail");
-    }
-  }
+test("a quoted goodbye must stay connected through a new answer", () => {
+  const events = [
+    input(3000, "How many letters are in the word goodbye?"),
+    output(4500, "Seven."),
+    input(9000, "Wait, what is nine plus two?"),
+    output(9900, "Eleven."),
+  ];
+  expect(status("quoted", events)).toBe("pass");
+  expect(status("quoted", [...events, end])).toBe("fail");
+  expect(status("quoted", events.slice(0, -1))).toBe("fail");
 });
 
 test("a natural return ends the exchange without more speech", () => {
@@ -227,22 +212,6 @@ test("late bye transcripts can arrive during the clarification", () => {
       output(36567, " leaving?"),
       input(45400, "No, why?"),
       output(49000, "Sunlight and raindrops."),
-    ]),
-  ).toBe("pass");
-});
-
-test("split a quick interruption at the new caller words while the goodbye finishes", () => {
-  expect(
-    status("abandoned", [
-      input(11000, "I'm off to bed. Goodnight."),
-      input(12148, " Kate."),
-      output(12365, "Goodnight, Bex."),
-      { at: 12829, type: "overseer.farewell.interrupted" },
-      output(12957, " Sleep well."),
-      input(14290, "Wait, one more thing."),
-      output(15340, "Mm-hm."),
-      input(16569, " What's nine plus two?"),
-      output(17678, "Eleven."),
     ]),
   ).toBe("pass");
 });

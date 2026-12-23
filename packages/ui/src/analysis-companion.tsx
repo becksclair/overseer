@@ -64,7 +64,7 @@ import {
   type AnalysisCallState,
   type AnalysisLayout,
 } from "./analysis-instruments.tsx";
-import { playAnalysisEnter, playAnalysisExit } from "./analysis-motion.ts";
+import { followAnalysisSelection, playAnalysisEnter, playAnalysisExit } from "./analysis-motion.ts";
 
 export type { AnalysisCallAction, AnalysisCallIdentity, AnalysisCallState };
 
@@ -78,6 +78,8 @@ export type AnalysisCompanionProps = {
   surface?: AnalysisCompanionSurface;
   pendingTurnId?: string | null;
   selectionError?: string | null;
+  /** How far into its entrance the console starts, when it reopens during its exit. */
+  enterFrom?: number;
   call?: AnalysisCallState;
   onCallAction?: (action: AnalysisCallAction) => void;
   onExit?: (options: { forget: boolean }) => void | Promise<void>;
@@ -297,6 +299,7 @@ function AnalysisConsole({
   surface = "desktop",
   pendingTurnId = null,
   selectionError = null,
+  enterFrom = 0,
   controls,
   call = {},
   onCallAction,
@@ -390,7 +393,7 @@ function AnalysisConsole({
   useLayoutEffect(() => {
     const before = document.activeElement;
     shell.current?.focus({ preventScroll: true });
-    const stop = shell.current ? playAnalysisEnter(shell.current) : undefined;
+    const stop = shell.current ? playAnalysisEnter(shell.current, enterFrom) : undefined;
     return () => {
       stop?.();
       if (before instanceof HTMLElement)
@@ -400,6 +403,22 @@ function AnalysisConsole({
         });
     };
   }, []);
+
+  const selection = useRef<ReturnType<typeof followAnalysisSelection>>(null);
+  useLayoutEffect(() => {
+    if (!shell.current) return;
+    const motion = followAnalysisSelection(shell.current);
+    selection.current = motion;
+    return () => motion.stop();
+  }, []);
+  useLayoutEffect(() =>
+    selection.current?.update({
+      turn: turn?.turnId ?? null,
+      lens,
+      record:
+        turn && JSON.stringify([turn.turnId, evidenceLens, memoryLens ? memoryKey : traceKey]),
+    }),
+  );
 
   useLayoutEffect(() => {
     const box = scroller.current;
@@ -541,7 +560,12 @@ function AnalysisConsole({
               aria-label="Evidence"
               data-pending={loading || undefined}
             >
-              {turn && lens !== "timeline" && <Spoken turn={turn} name={identity.name} />}
+              {lens !== "timeline" &&
+                (turn ? (
+                  <Spoken turn={turn} name={identity.name} />
+                ) : (
+                  loading && <div className="ac-spoken" data-loading="" />
+                ))}
               <Lenses
                 active={lens}
                 memory={context?.memory}
@@ -753,7 +777,8 @@ export function mountAnalysisCompanion(
   let viewChosen = false;
   let call: AnalysisCallState = {};
   let openedFor: string | null = null;
-  let cancelExitMotion: (() => void) | undefined;
+  let cancelExitMotion: (() => number) | undefined;
+  let enterFrom = 0;
   let lastNotifiedExpanded = false;
   let stopWatchingCall: (() => void) | undefined;
   const { callControls } = actions;
@@ -903,15 +928,21 @@ export function mountAnalysisCompanion(
   const render = () => {
     const source = snapshot;
     const visible = expanded && snapshot?.active === true;
+    const leaving = !visible && lastNotifiedExpanded;
+    notifyExpanded();
     if (visible) {
-      cancelExitMotion?.();
+      if (cancelExitMotion) enterFrom = cancelExitMotion();
       cancelExitMotion = undefined;
-    } else if (lastNotifiedExpanded) {
+    } else if (leaving) {
+      enterFrom = 0;
       const shell = host.querySelector?.<HTMLElement>(".ac-shell");
-      if (shell) cancelExitMotion = playAnalysisExit(shell);
+      try {
+        if (shell) cancelExitMotion = playAnalysisExit(shell);
+      } catch (error) {
+        console.error("Analysis exit motion failed", error);
+      }
     }
     host.hidden = !visible;
-    notifyExpanded();
     root.render(
       visible && snapshot ? (
         <AnalysisCompanion
@@ -921,6 +952,7 @@ export function mountAnalysisCompanion(
           surface={actions.surface ?? "desktop"}
           pendingTurnId={pendingSelection?.turnId ?? null}
           selectionError={selectionError}
+          enterFrom={enterFrom}
           controls={
             source?.connectionEpoch && actions.onAction
               ? {

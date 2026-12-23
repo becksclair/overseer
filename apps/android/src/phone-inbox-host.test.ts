@@ -137,10 +137,7 @@ function ownerSession(overrides: Partial<OwningClientSession> = {}): OwningClien
     threadGeneration: 1,
     contextEpoch: 1,
     persona: { id: "sky", displayName: "Sky", revision: 1 },
-    livePersona:
-      provider === "openai"
-        ? { provider, voice: "alloy" }
-        : { provider, voice: "Kore", systemInstruction: "Test", promptHash: "a".repeat(64) },
+    livePersona: { provider, voice: "alloy" },
     ...overrides,
   };
 }
@@ -175,7 +172,6 @@ describe("Android phone inbox background resume verification", () => {
     expect(verified()).toBe(true);
     expect(verified(ownerSession({ connectionEpoch: 2 }))).toBe(true);
     expect(verified(ownerSession({ sessionId: "session-2" }))).toBe(false);
-    expect(verified(ownerSession({ provider: "gemini" }))).toBe(false);
     expect(verified(ownerSession({ recipientId: "android:device-2" }))).toBe(false);
     expect(verified(ownerSession({ owner: "desktop" }))).toBe(false);
     expect(verified(session, { androidDeviceId: "device-2" })).toBe(false);

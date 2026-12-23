@@ -40,9 +40,7 @@ export function createCallAudioControls(
     controls: HTMLElement;
     mute: HTMLButtonElement;
     renderOutput: (state?: CallAudioState) => void;
-    microphone: () => MediaStream | undefined;
     setNativeInputEnabled: (enabled: boolean) => Promise<void>;
-    playbackInterrupted: (interrupted: boolean) => void;
     ended: () => void;
     error: (error: unknown) => void;
   },
@@ -51,12 +49,9 @@ export function createCallAudioControls(
   let id: string | undefined;
   let latestState: CallAudioState | undefined;
   let muted = false;
-  let interrupted = false;
   let listeners: Promise<unknown> | undefined;
 
   function applyMute() {
-    for (const track of options.microphone()?.getAudioTracks() ?? [])
-      track.enabled = !muted && !interrupted;
     options.mute.setAttribute("aria-pressed", String(muted));
   }
 
@@ -64,11 +59,6 @@ export function createCallAudioControls(
     if (state.id !== id) return;
     latestState = state;
     if (!options.controls.hidden) options.renderOutput(state);
-    if (interrupted !== state.interrupted) {
-      interrupted = state.interrupted;
-      options.playbackInterrupted(interrupted);
-      applyMute();
-    }
   }
 
   options.mute.addEventListener("click", () => {
@@ -89,7 +79,6 @@ export function createCallAudioControls(
     latestState = undefined;
     hideControls();
     muted = false;
-    interrupted = false;
     if (ending) {
       const result = await native.stop({ id: ending, ...(playAfterCall ? { playAfterCall } : {}) });
       if (result?.pendingPlayback) return () => native.playAfterCall({ id: ending });
@@ -97,7 +86,6 @@ export function createCallAudioControls(
   }
   return {
     offerNotifications: () => native.offerNotifications(),
-    applyMute,
     get inputEnabled() {
       return !muted;
     },

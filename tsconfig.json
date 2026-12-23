@@ -4,7 +4,6 @@
     { "path": "./apps/android" },
     { "path": "./apps/control" },
     { "path": "./apps/desktop" },
-    { "path": "./packages/provider-gemini" },
     { "path": "./packages/provider-openai" },
     { "path": "./packages/personas" },
     { "path": "./packages/phone-line-bridge" },

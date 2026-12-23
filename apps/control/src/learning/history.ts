@@ -3,6 +3,7 @@ import { lstat, readdir, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { providerSchema } from "@overseer/protocol";
 import { T3McpError } from "@overseer/t3-operator";
 import {
   attachEvidenceContext,
@@ -14,6 +15,11 @@ import {
   installBrainHistory,
 } from "./brain-evidence.ts";
 import { readSkill, sha256, SkillWriteError, withWriteLock, writeSkill } from "./skill.ts";
+
+/** Where an owner request can come from: her apps, or a voice call on any provider ever used. */
+const ownerSources = ["desktop", "android", ...providerSchema.options]
+  .map((source) => `'${source}'`)
+  .join(",");
 
 type Task = {
   sourceRef: string;
@@ -65,7 +71,7 @@ export function openHistory(ledgerPath: string, statePath: string) {
         AND e.envelope_json ->> '$.taskId' = d.task_id
         AND e.envelope_json ->> '$.source' = 'operator' AND e.envelope_json ->> '$.ingestionPolicy' = 'eligible'
         AND c.command_type = 'TaskSteer' AND c.envelope_json ->> '$.ingestionPolicy' = 'eligible'
-        AND c.envelope_json ->> '$.source' IN ('desktop','android','openai','gemini')
+        AND c.envelope_json ->> '$.source' IN (${ownerSources})
         AND c.history_generation = e.history_generation
         AND c.content_erased_at IS NULL AND c.envelope_json IS NOT NULL
         -- A possibly delivered mid-task steer changes the request and carries no ingestion policy.

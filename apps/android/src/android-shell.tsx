@@ -1,4 +1,4 @@
-import { registerPlugin } from "@capacitor/core";
+import { Capacitor, registerPlugin } from "@capacitor/core";
 import {
   connectorEventSubscriptionSummarySchema,
   connectorEventsSnapshotSchema,
@@ -28,18 +28,24 @@ import {
   DropdownMenuTrigger,
   History,
   Menu,
+  Moon,
   PluginsPanel,
+  ScanEye,
   Settings,
   StandingInstructionsPanel,
+  Sun,
   type StandingInstructionsApi,
   UsagePanel,
   useUsageCall,
   type PluginsPanelApi,
   type UsagePanelApi,
+  animatePane,
+  revealPane,
 } from "@overseer/ui";
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { createRoot } from "react-dom/client";
+import { chooseAppearance, initialAppearance } from "./appearance.ts";
 
 type Panel = "sessions" | "settings" | "plugins" | "standing" | "usage";
 
@@ -69,6 +75,13 @@ type PluginsNativeBridge = {
 };
 
 const NativePlugins = registerPlugin<PluginsNativeBridge>("SecureCredential");
+const preference = initialAppearance(Capacitor.getPlatform() === "ios");
+if (preference) document.documentElement.dataset.appearance = preference;
+const systemDark = matchMedia("(prefers-color-scheme: dark)");
+function isDark() {
+  const choice = document.documentElement.dataset.appearance;
+  return choice ? choice === "dark" : systemDark.matches;
+}
 
 function setPanel(panel?: Panel) {
   if (panel) document.documentElement.dataset.panel = panel;
@@ -237,14 +250,113 @@ const standingApi: StandingInstructionsApi = {
   change: (request) => NativePlugins.changeStandingInstruction(request),
 };
 
+function useWorkspaceMotion(current: Panel | undefined, dark: boolean) {
+  const previous = useRef({ current, dark });
+  useLayoutEffect(() => {
+    const before = previous.current;
+    previous.current = { current, dark };
+    const root = document.documentElement;
+    if (
+      root.dataset.analysisMode ||
+      document.querySelector("#analysis-mode-toggle[aria-busy=true]")
+    )
+      return;
+
+    if (before.dark !== dark) {
+      const panels =
+        current && current !== "sessions"
+          ? "#settings-rail, #settings-panel, .usage-panel, .plugins-panel, .standing-panel"
+          : current
+            ? "#sessions-panel"
+            : "#conversation-panel, #voice";
+      for (const pane of document.querySelectorAll(panels)) {
+        if (pane.id === "voice" && root.dataset.callLayout) continue;
+        if (pane.checkVisibility({ visibilityProperty: true }))
+          animatePane(pane, [{ opacity: 0.6 }, { opacity: 1 }], { duration: 175 });
+      }
+    } else if (before.current && !current) {
+      if (before.current !== "sessions") revealPane(document.getElementById("voice"), -8, 0);
+      revealPane(document.getElementById("conversation-panel"), 12, 0, 25);
+    }
+  }, [current, dark]);
+}
+
+function TabletNavigation({ current }: { current?: Panel }) {
+  const sessions = current === "sessions";
+  const settings = current !== undefined && !sessions;
+  return createPortal(
+    <>
+      <span className="tablet-brand">
+        <ScanEye aria-hidden="true" />
+        Overseer
+      </span>
+      <button
+        type="button"
+        data-halo-page="sessions"
+        aria-label="Sessions"
+        aria-expanded={sessions}
+        aria-controls="sessions-panel"
+        onClick={() => setPanel(sessions ? undefined : "sessions")}
+      >
+        <History aria-hidden="true" />
+        <span>Sessions</span>
+      </button>
+      <div className="tablet-tabs">
+        <button
+          type="button"
+          data-halo-page="call"
+          aria-current={!current ? "page" : undefined}
+          onClick={() => setPanel()}
+        >
+          Call
+        </button>
+        <button
+          type="button"
+          data-halo-page="settings"
+          aria-current={settings ? "page" : undefined}
+          onClick={() => {
+            if (!settings) setPanel("settings");
+          }}
+        >
+          Settings
+        </button>
+      </div>
+    </>,
+    document.getElementById("tablet-navigation")!,
+  );
+}
+
 function AndroidShell() {
-  const standing = usePanelActive("standing");
+  const current = useCurrentPanel();
+  const [dark, setDark] = useState(isDark);
+  useWorkspaceMotion(current, dark);
+  useEffect(() => {
+    const sync = () => setDark(isDark());
+    systemDark.addEventListener("change", sync);
+    return () => systemDark.removeEventListener("change", sync);
+  }, []);
+  const label = dark ? "Switch to light mode" : "Switch to dark mode";
+  const Icon = dark ? Sun : Moon;
+  const changeAppearance = () => {
+    chooseAppearance(dark ? "light" : "dark");
+    setDark(!dark);
+  };
   return (
     <>
+      <TabletNavigation current={current} />
+      <button
+        type="button"
+        className="appearance-toggle"
+        aria-label={label}
+        title={label}
+        onClick={changeAppearance}
+      >
+        <Icon aria-hidden="true" />
+      </button>
       <PanelBackdrop />
       <AndroidPluginsPanel />
       <AndroidUsagePanel />
-      {standing &&
+      {current === "standing" &&
         createPortal(
           <StandingInstructionsPanel
             api={standingApi}
@@ -255,7 +367,12 @@ function AndroidShell() {
         )}
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
-          <Button variant="ghost" size="icon" aria-label="Open Overseer menu">
+          <Button
+            variant="ghost"
+            size="icon"
+            className="phone-menu"
+            aria-label="Open Overseer menu"
+          >
             <Menu aria-hidden="true" />
           </Button>
         </DropdownMenuTrigger>
@@ -267,6 +384,9 @@ function AndroidShell() {
           </DropdownMenuItem>
           <DropdownMenuItem onSelect={() => setPanel("settings")}>
             <Settings aria-hidden="true" /> Settings
+          </DropdownMenuItem>
+          <DropdownMenuItem onSelect={changeAppearance}>
+            <Icon aria-hidden="true" /> {label}
           </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
