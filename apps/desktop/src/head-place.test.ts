@@ -204,13 +204,27 @@ test("a face that is turned away brings a mark on the neck back up, without a ju
   expect(last).toBeCloseTo(0.38, 2);
 });
 
-test("two turned faces, or one elsewhere, do not move the mark", () => {
-  for (const faces of [[found(0.5, 0.3, true), found(0.56, 0.3, true)], [found(0.8, 0.3, true)]]) {
+test("the mark does not go past the face when the followed head gets there by itself", () => {
+  const place = createHeadPlace(up(0.38), 0);
+  const turned = [{ faceBox: up(0.38), sideOn: true }];
+  let i = 0;
+  for (const y of [0.4, 0.43, 0.46, 0.48]) place.see(up(y), turned, ++i * 33);
+  while (i < 40) place.see(up(0.48), turned, ++i * 33);
+  while (i < 60) expect(level(place.see(up(0.38), turned, ++i * 33).mark)).toBeGreaterThan(0.37);
+});
+
+test("a turned face that just turns up, or one of two, does not move the mark", () => {
+  const above = { faceBox: { ...at(0.5), yMin: 0.21, yMax: 0.51 }, sideOn: true };
+  for (const faces of [[above], [found(0.5, 0.3, true), above], [found(0.8, 0.3, true)]]) {
     const place = createHeadPlace(at(0.5), 0);
     let i = 0;
     while (i < 12) place.see(at(0.5), [found(0.5)], ++i * 33);
-    for (let step = 0; step < 30; step++)
-      expect(middle(place.see(at(0.5), faces, ++i * 33).mark!)).toBeCloseTo(0.5);
+    while (i < 24) place.see(at(0.5), [], ++i * 33);
+    while (i < 54) {
+      const { mark } = place.see(at(0.5), faces, ++i * 33);
+      expect(middle(mark!)).toBeCloseTo(0.5);
+      expect(level(mark)).toBeCloseTo(0.5);
+    }
   }
 });
 

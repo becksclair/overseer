@@ -26,6 +26,7 @@ function fixture(send?: (hint: OwnerEvidence) => Promise<boolean>) {
     generation = 1,
     head?: OwnerFrame["head"],
     covered = false,
+    mark?: OwnerFrame["mark"],
   ) {
     time += 60;
     const sample = {
@@ -36,6 +37,7 @@ function fixture(send?: (hint: OwnerEvidence) => Promise<boolean>) {
       boxes,
       ...(head === undefined ? {} : { head }),
       ...(covered ? { covered } : {}),
+      ...(mark ? { mark } : {}),
     };
     tracker.locate(sample);
     return sample;
@@ -482,6 +484,18 @@ async function compare({ tracker, frame, shown }: Run, similarity: number) {
   await tracker.verified(f, 0, false, similarity);
   return shown.at(-1)?.state === "verified";
 }
+
+test("shows the head where its mark is, and follows it by its place", async () => {
+  const { tracker, frame, shown } = await followed(0.5);
+  frame([], 0, 1, box(0.5), false, box(0.52));
+  expect(shown.at(-1)).toMatchObject({ state: "tracking", box: box(0.52) });
+  frame([], 0, 1, null);
+  expect(shown.at(-1)).toMatchObject({ state: "missing", box: box(0.52) });
+  // Next to the mark, but too far from the head.
+  frame(solo(0.61), 0, 1, box(0.5), false, box(0.56));
+  expect(shown.at(-1)?.state).toBe("ambiguous");
+  tracker.stop();
+});
 
 test("a weak match keeps the mark but never starts it", async () => {
   const run = fixture();

@@ -188,6 +188,8 @@ export function createOwnerTracker(ports: TrackPorts) {
         verifiedAtMs: number;
         head?: {
           box: OwnerFaceBox;
+          /** Where it is shown. */
+          mark: OwnerFaceBox;
           /** When it was last surely in sight. */
           seenAtMs: number;
           faceAtMs: number;
@@ -274,7 +276,6 @@ export function createOwnerTracker(ports: TrackPorts) {
     loss?: OwnerTrackObservation["loss"],
   ) {
     const { generation, sequence, capturedAtMs, atMs } = frame;
-    const head = target?.head && ((frame.head && frame.mark) || target.head.box);
     ports.show({
       generation,
       sequence,
@@ -284,7 +285,10 @@ export function createOwnerTracker(ports: TrackPorts) {
       state,
       ...(loss ? { loss } : {}),
       ...(target
-        ? { box: head ?? frame.boxes[target.index!], verifiedAtMs: target.verifiedAtMs }
+        ? {
+            box: target.head?.mark ?? frame.boxes[target.index!],
+            verifiedAtMs: target.verifiedAtMs,
+          }
         : {}),
     });
   }
@@ -353,6 +357,7 @@ export function createOwnerTracker(ports: TrackPorts) {
     const returnedAtMs = last?.returnedAtMs ?? (returned ? now : undefined);
     const head = {
       box: frame.head ?? face ?? box,
+      mark: (frame.head && (frame.mark ?? frame.head)) ?? face ?? last?.mark ?? box,
       seenAtMs: seen && returnedAtMs === undefined ? now : seenAtMs,
       faceAtMs: face ? now : (last?.faceAtMs ?? now),
       failed: last && last.returnedAtMs === returnedAtMs ? last.failed : 0,
