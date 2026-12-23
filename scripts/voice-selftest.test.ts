@@ -573,6 +573,16 @@ test("parseVoiceSelftestOptions parses and validates --speech-eagerness", () => 
   ).toThrow('Unsupported --speech-eagerness "extreme". Expected one of: low, medium, high');
 });
 
+test("parseVoiceSelftestOptions parses and validates --brain-effort", () => {
+  expect(parseVoiceSelftestOptions(["--say", "Hello"]).brainEffort).toBeUndefined();
+  expect(parseVoiceSelftestOptions(["--say", "Hello", "--brain-effort", "high"]).brainEffort).toBe(
+    "high",
+  );
+  expect(() => parseVoiceSelftestOptions(["--say", "Hello", "--brain-effort", "extreme"])).toThrow(
+    'Unsupported --brain-effort "extreme"',
+  );
+});
+
 test("parseVoiceSelftestOptions parses partner audio impairment flags", () => {
   const defaults = parseVoiceSelftestOptions(["--partner", "scene.md"]);
   expect(defaults.partner?.audio).toEqual({

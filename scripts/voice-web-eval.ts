@@ -491,6 +491,7 @@ if (import.meta.main) {
       assessment: { type: "string" },
       "no-build": { type: "boolean" },
       "brain-model": { type: "string", default: FIREWORKS_BRAIN_MODEL },
+      "brain-effort": { type: "string" },
     },
   });
   if (!BRAIN_MODELS.includes(values["brain-model"]))
@@ -528,6 +529,7 @@ if (import.meta.main) {
           scene === "en-follow" ? "95" : "75",
           "--partner",
           join(directory, brief),
+          ...(values["brain-effort"] ? ["--brain-effort", values["brain-effort"]] : []),
           ...(values["no-build"] ? ["--no-build"] : []),
         ],
         undefined,
