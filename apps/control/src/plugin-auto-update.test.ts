@@ -509,6 +509,21 @@ test("notices changed tools without a new version and keeps the last list of a s
   expect(savedTools(w, "notes")).toEqual(["erase"]);
 });
 
+test("checking for changed tools leaves a running subagent's connection alone", async () => {
+  let running = true;
+  let tools = ["send"];
+  const w = workspace({ busyReason: () => (running ? "Running." : undefined) });
+  await w.install("mail", { version: "1.0.0", servers: http(toolServer(() => tools)) });
+  await w.pool.listTools({ plugin: "mail", server: "api" });
+  tools = ["reply", "send"];
+  await w.run();
+  expect(w.pool.activeConnectionCount()).toBe(1);
+  expect(savedTools(w, "mail")).toEqual(["send"]);
+  running = false;
+  await w.run(MINUTE);
+  expect(savedTools(w, "mail")).toEqual(["reply", "send"]);
+});
+
 test("checking for changed tools waits for a tool call, even one waiting for approval", async () => {
   let tools = ["send"];
   const w = workspace();

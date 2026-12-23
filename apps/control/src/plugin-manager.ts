@@ -912,6 +912,8 @@ export class PluginManager {
         for (const { name: server, declaration } of components.mcpServers) {
           const id = { plugin, server };
           if (declaration.type !== "streamable-http" || !pool.getCachedTools(id)) continue;
+          // A subagent between two calls still relies on its session with the server.
+          if (this.#busyReason(plugin)) return void busy.push(plugin);
           try {
             const result = await pool.refreshIdleTools(id, { signal: options.signal });
             if (!result) return void busy.push(plugin);
