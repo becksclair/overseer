@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import type { OperatorDispatchContext, OperatorToolBinding } from "@overseer/operator-contract";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { AmbientSlots, type AmbientMessage } from "./ambient-context.ts";
 import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
@@ -56,7 +56,12 @@ afterEach(async () => {
 /** One daemon's worth of workers. Pass `path` to open the same ledger again, as a restart does. */
 function workers(
   handler: Handler,
-  options: { allow?: () => boolean; path?: string; onChanged?: () => void } = {},
+  options: {
+    allow?: () => boolean;
+    isCurrent?: () => boolean;
+    path?: string;
+    onChanged?: () => void;
+  } = {},
 ) {
   const dir = mkdtempSync(join(tmpdir(), "overseer-worker-results-"));
   const pluginsRoot = join(dir, "plugins");
@@ -101,7 +106,11 @@ function workers(
   let calls = 0;
   const call = (name: string, args: Record<string, unknown>, generation = 1) =>
     coordinator
-      .bind({ sessionId: SESSION, threadGeneration: generation, isCurrent: () => true })
+      .bind({
+        sessionId: SESSION,
+        threadGeneration: generation,
+        isCurrent: options.isCurrent ?? (() => true),
+      })
       .invoke(name, args, { toolCallId: `call-${++calls}` }) as Promise<Reply>;
   const spawn = (message: string, args: Record<string, unknown> = {}) =>
     call("spawn_agent", { task_name: "Oak hire", message, ...args });
@@ -418,19 +427,90 @@ describe("access", () => {
     expect(coordinator.nextResults(SESSION, 1)).toBeUndefined();
   });
 
-  test("a session that loses its access loses the results it was told", async () => {
+  test("a session that loses its access can neither keep, read nor reopen a result", async () => {
     let allowed = true;
+    const path = join(mkdtempSync(join(tmpdir(), "overseer-worker-access-")), "ledger.sqlite");
+    cleanups.push(() => rmSync(dirname(path), { recursive: true, force: true }));
+    const prompts: string[] = [];
+    const handler: Handler = async (_id, prompt, _turn, tools) => {
+      prompts.push(prompt);
+      await report(tools, answered);
+      return "Private notes about Oak";
+    };
+    const first = session(handler, { allow: () => allowed, path });
+    const { data } = await first.spawn("Reconcile Oak", oak);
+    allowed = false;
+    expect(first.coordinator.nextResults(SESSION, 1)!.text).not.toContain("€342.60");
+
+    // The second one has to bring the worker back from the ledger first.
+    const restarted = workers(handler, { allow: () => allowed, path });
+    for (const { coordinator, call } of [first, restarted]) {
+      for (const [tool, args] of [
+        ["read_agent", { target: data.agentId }],
+        ["send_input", { target: data.agentId, message: "Which code?" }],
+        ["wait_agent", { targets: [data.agentId] }],
+      ] as const) {
+        const reply = await call(tool, args);
+        expect(reply).toMatchObject({ kind: "denied" });
+        expect(reply.reason).toContain("private results");
+      }
+      const listed = await call("list_agents", { include_closed: true });
+      expect(listed.data.agents).toHaveLength(1);
+      const seen = [
+        listed,
+        coordinator.listSubagents(SESSION, { includeClosed: true }),
+        coordinator.inspectSubagent(SESSION, data.agentId),
+      ];
+      expect(JSON.stringify(seen)).not.toMatch(/342|R117|Private notes/u);
+    }
+    expect(prompts).toHaveLength(1);
+    expect(restarted.brain.restored.size).toBe(0);
+
+    allowed = true;
+    expect((await first.call("read_agent", { target: data.agentId })).kind).toBe("untrusted");
+    allowed = false;
+    expect((await first.call("close_agent", { target: data.agentId })).data.status).toBe("closed");
+  });
+
+  test.each(["access", "session"] as const)(
+    "a wait that outlives its %s does not return the result",
+    async (lost) => {
+      let held = true;
+      const finish = Promise.withResolvers<void>();
+      const { spawn, call } = session(
+        async (_id, _prompt, _turn, tools) => {
+          await finish.promise;
+          await report(tools, answered);
+          return "Private notes about Oak";
+        },
+        { [lost === "access" ? "allow" : "isCurrent"]: () => held },
+      );
+      const { data } = await spawn("Reconcile Oak", { ...oak, wait: false });
+      const waiting = call("wait_agent", { targets: [data.agentId] });
+      await Bun.sleep(5);
+      held = false;
+      finish.resolve();
+      expect(JSON.stringify(await waiting)).not.toMatch(/342|R117|Private notes/u);
+    },
+  );
+
+  test("a result kept from an old holder is told to the session when it is current again", async () => {
+    let current = true;
+    const finish = Promise.withResolvers<void>();
     const { coordinator, spawn } = session(
       async (_id, _prompt, _turn, tools) => {
+        await finish.promise;
         await report(tools, answered);
         return "filed";
       },
-      { allow: () => allowed },
+      { isCurrent: () => current },
     );
-    await spawn("Reconcile Oak", oak);
-    allowed = false;
-    const { text } = coordinator.nextResults(SESSION, 1)!;
-    expect(text).not.toContain("€342.60");
+    const spawning = spawn("Reconcile Oak", oak);
+    await Bun.sleep(5);
+    current = false;
+    finish.resolve();
+    expect((await spawning).kind).toBe("denied");
+    expect(coordinator.nextResults(SESSION, 1)!.text).toContain("€342.60");
   });
 });
 

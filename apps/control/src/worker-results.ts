@@ -167,6 +167,13 @@ export class WorkerResultStore {
     return this.database;
   }
 
+  /** Whether this worker files results. One started without access to them never does. */
+  has(agentId: string): boolean {
+    return !!this.#db()
+      .query("SELECT 1 FROM brain_worker_runs WHERE agent_id = ? LIMIT 1")
+      .get(agentId);
+  }
+
   /** The project a worker is bound to by its first run that names one. */
   project(agentId: string): string | undefined {
     return (

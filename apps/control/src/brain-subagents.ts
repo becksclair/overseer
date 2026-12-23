@@ -516,6 +516,19 @@ export class BrainSubagentCoordinator {
   }
 
   /**
+   * Why a worker that files results may not be read or resumed now. Closing it stays possible.
+   * A worker started where results are not allowed never filed any, and is not affected.
+   */
+  #withheld(record: BrainSubagentRecord, context: SessionChannelContext): string | undefined {
+    if (!this.results.has(record.agentId)) return;
+    if (!this.#filesResults(record.voiceSessionId, context))
+      return `Subagent "${record.agentId}" holds private results that this session may not open.`;
+    const plugin = this.#revokedPlugin(record);
+    if (plugin)
+      return `Subagent "${record.agentId}" read plugin "${plugin}", which is no longer enabled. Its result is withdrawn.`;
+  }
+
+  /**
    * What the session's workers have finished, as Kate may see it now. A worker whose plugin was
    * disabled is left out. `undefined` means that the session may hold no results at all.
    */
@@ -546,16 +559,12 @@ export class BrainSubagentCoordinator {
 
   /** What a tool call returns for one worker, which also counts as telling Kate its result. */
   #summary(record: BrainSubagentRecord, sessionContext: SessionChannelContext) {
-    const result = this.#filesResults(record.voiceSessionId, sessionContext)
-      ? this.results.get(record)
-      : undefined;
-    if (result && this.#revokedPlugin(record))
-      return {
-        agentId: record.agentId,
-        taskName: record.taskName,
-        status: record.status,
-        error: "Access to a plugin this worker read has ended, so its result is withdrawn.",
-      };
+    const withheld = this.#withheld(record, sessionContext);
+    if (withheld) {
+      const { agentId, taskName, status } = record;
+      return { agentId, taskName, status, error: withheld };
+    }
+    const result = this.results.get(record);
     if (result) this.#feed.told(`${record.voiceSessionId}/${record.threadGeneration}`, result);
     return summarizeAgent(record, result);
   }
@@ -815,7 +824,8 @@ export class BrainSubagentCoordinator {
       record.voiceSessionId !== voiceSessionId ||
       (options.threadGeneration !== undefined &&
         record.threadGeneration !== options.threadGeneration) ||
-      (!isPhoneCallSession(options) && this.#syncRecordIsPhoneCallOnly(record))
+      (!isPhoneCallSession(options) && this.#syncRecordIsPhoneCallOnly(record)) ||
+      this.#withheld(record, options)
     ) {
       return undefined;
     }
@@ -840,7 +850,11 @@ export class BrainSubagentCoordinator {
   ): BrainSubagentRecord[] {
     return this.#options.store
       .listForSession(voiceSessionId, options)
-      .filter((record) => isPhoneCallSession(options) || !this.#syncRecordIsPhoneCallOnly(record));
+      .filter((record) => isPhoneCallSession(options) || !this.#syncRecordIsPhoneCallOnly(record))
+      .map((record) => {
+        const withheld = this.#withheld(record, options);
+        return withheld ? Object.assign(record, { summary: null, lastError: withheld }) : record;
+      });
   }
 
   /** Abort any currently running subagent turns for one session without closing the subagents. */
@@ -1017,7 +1031,7 @@ export class BrainSubagentCoordinator {
       ? allTools.filter((tool) => !mutatingSubagentToolNames.has(tool.name))
       : allTools;
 
-    return {
+    const binding: OperatorToolBinding = {
       tools,
       invoke: async (name, rawArgs, call) => {
         if (this.#closed || call.signal?.aborted || !isCurrent()) {
@@ -1082,12 +1096,9 @@ export class BrainSubagentCoordinator {
           ) {
             return this.#phoneCallOnlyDenied(parsed.data.target);
           }
-          const revoked = record && this.#revokedPlugin(record);
-          if (revoked && this.#filesResults(sessionId, sessionContext))
-            return {
-              kind: "denied",
-              reason: `Subagent "${parsed.data.target}" read plugin "${revoked}", which is no longer enabled. Its answer cannot be opened.`,
-            };
+          const withheld =
+            record?.voiceSessionId === sessionId && this.#withheld(record, sessionContext);
+          if (withheld) return { kind: "denied", reason: withheld };
           const inspected = this.inspectSubagent(sessionId, parsed.data.target, {
             threadGeneration,
             includeTranscript: parsed.data.include_transcript ?? true,
@@ -1193,6 +1204,16 @@ export class BrainSubagentCoordinator {
         }
 
         return { kind: "denied", reason: `Unknown subagent tool "${name}".` };
+      },
+    };
+    return {
+      tools,
+      invoke: async (name, rawArgs, call) => {
+        const reply = await binding.invoke(name, rawArgs, call);
+        if (isCurrent() || name === CLOSE_AGENT_TOOL_NAME) return reply;
+        // The session changed hands while a worker ran, so this reply is not for whoever has it now.
+        this.forgetTold(`${sessionId}/${threadGeneration}`);
+        return { kind: "denied", reason: "Subagent tool binding is no longer active." };
       },
     };
   }
@@ -1470,6 +1491,10 @@ export class BrainSubagentCoordinator {
     parentSignal: AbortSignal | undefined,
     sessionContext: SessionChannelContext,
   ) {
+    const known = this.#options.store.get(input.target);
+    const withheld = known?.voiceSessionId === sessionId && this.#withheld(known, sessionContext);
+    if (withheld) return { kind: "denied" as const, reason: withheld };
+
     let live = this.#live.get(input.target);
     if (!live) {
       const resumed = await this.#rehydrate(
@@ -1836,6 +1861,8 @@ export class BrainSubagentCoordinator {
       if (!isPhoneCallSession(sessionContext) && (await this.#recordIsPhoneCallOnly(record))) {
         return this.#phoneCallOnlyDenied(id);
       }
+      const withheld = this.#withheld(record, sessionContext);
+      if (withheld) return { kind: "denied" as const, reason: withheld };
       validIds.push(id);
     }
 
