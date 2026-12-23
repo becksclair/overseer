@@ -59,6 +59,8 @@ function createAxis(name: AxisName, start: number) {
   let modelled = start;
   let measured: { at: number; angle: number } | undefined;
   let face: { at: number; angle: number; speed: number; middle: number } | undefined;
+  /** A face that flickers keeps its speed. Without it the head would not finish their move. */
+  let inSight = false;
   let coast: { until: number; angle: number } | undefined;
   let command = start;
   let rate = 0;
@@ -100,6 +102,7 @@ function createAxis(name: AxisName, start: number) {
     see(at: number, now: number, offset: number, magnification: number) {
       zoom = magnification;
       coast = undefined;
+      inSight = true;
       advance(now);
       const angle = headAt(at, now) + offset;
       const elapsed = face ? at - face.at : Infinity;
@@ -128,7 +131,7 @@ function createAxis(name: AxisName, start: number) {
         const leaving = face.speed > 0 ? from - ahead < low : to - ahead > high;
         if (leaving) target = face.angle + face.speed * 0.45;
       }
-      face = undefined;
+      inSight = false;
       moving = false;
       return { head: headAt(now, now), end: target };
     },
@@ -140,7 +143,7 @@ function createAxis(name: AxisName, start: number) {
       steppedAt = now;
       let wanted = 0;
       let urgency = 1;
-      if (face && now - face.at < FACE_TTL_MS) {
+      if (face && inSight && now - face.at < FACE_TTL_MS) {
         const lead = (now - face.at + Math.min(200, delayMs + tauMs / 2)) / 1000;
         const ahead = face.angle + face.speed * lead;
         const distance = Math.abs(ahead - command) * zoom;

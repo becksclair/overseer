@@ -215,6 +215,22 @@ describe("following a person", () => {
     }
   });
 
+  test("a face that flickers while someone stands up is caught", () => {
+    for (const flicker of [0.62, 0.66, 0.7]) {
+      const { trace } = simulate({
+        person: (time) => ({ pan: 12, tilt: -4 + between(0, 25, 0.4, 0.7)(time) }),
+        seconds: 5,
+        faceEveryMs: 33,
+        // Gone for one look, back for one, then gone until the head has nearly stopped.
+        visible: (time) =>
+          time < flicker ||
+          (time > flicker + 0.034 && time < flicker + 0.068) ||
+          time > flicker + 0.65,
+      });
+      expect(Math.abs(trace.at(-1)!.y - 0.42), `${flicker}`).toBeLessThan(0.13);
+    }
+  });
+
   test("someone who jumps up out of the picture is caught, within a bound", () => {
     const { trace } = simulate({
       person: (time) => ({ pan: 12, tilt: -4 + between(0, 26, 0.5, 0.45)(time) }),
