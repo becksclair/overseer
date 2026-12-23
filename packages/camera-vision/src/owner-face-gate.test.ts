@@ -326,6 +326,43 @@ describe("matchAlignedFaceCropsToOwner", () => {
     expect(calls()).toBe(5);
   });
 
+  test("desktop batches preserve source order and wait for every worker on a failed group", async () => {
+    for (const fail of [false, true]) {
+      const started: number[] = [];
+      const tasks = Array.from({ length: 3 }, () => Promise.withResolvers<readonly number[]>());
+      let settled = false;
+      const result = matchAlignedFaceCropsToOwner({
+        atMs: 0,
+        boxes: [leftBox, centerBox, rightBox],
+        embedding: owner,
+        tensorForFace: (i) => Float32Array.of(i),
+        embedder: {
+          concurrency: 2,
+          embed(tensor) {
+            const index = tensor[0]!;
+            started.push(index);
+            return tasks[index]!.promise;
+          },
+        },
+      }).then((r) => {
+        settled = true;
+        return r;
+      });
+      expect(started).toEqual([0, 1]);
+      if (fail) tasks[1]!.reject(new Error("worker unavailable"));
+      else tasks[1]!.resolve([1, 0, 0, 0]);
+      await Bun.sleep(0);
+      expect(settled).toBeFalse();
+      expect(started).toHaveLength(2);
+      tasks[0]!.resolve([0, 1, 0, 0]);
+      tasks[2]!.resolve([0, 1, 0, 0]);
+      const match = await result;
+      expect(match.ownerFaceIndex).toBe(fail ? undefined : 1);
+      expect(match.status).toBe(fail ? "non_owner" : "matched");
+      expect(started).toEqual(fail ? [0, 1] : [0, 1, 2]);
+    }
+  });
+
   test("a fresh tie or inference failure clears a previous owner at the same position", async () => {
     const { embedder } = channelKeyedEmbedder({ 200: [1, 0, 0, 0], 10: [0, 1, 0, 0] });
     const input = {

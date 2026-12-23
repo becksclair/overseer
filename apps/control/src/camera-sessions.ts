@@ -392,6 +392,7 @@ interface Camera {
   lookRayInFlight: boolean;
   lookRayAbort: AbortController;
   lost: Timer;
+  latestIdentityAtMs?: number;
   lastIdentityHintKey?: string;
   lastIdentityHintAt: number;
 }
@@ -556,6 +557,7 @@ export class CameraSessions {
   readonly #flushMs: number;
   readonly #outboundStaleMs: number;
   readonly #lostAfterMs: number;
+  readonly #pendingLosses = new Map<string, ReturnType<typeof setTimeout>>();
   readonly #cameras = new Map<string, Camera>();
   /** Cameras that were stopped. A frame still on its way must not switch one back on. */
   readonly #stopped = new Set<string>();
@@ -1645,6 +1647,30 @@ export class CameraSessions {
     ].join("\n");
   }
 
+  #cancelLoss(sessionId: string): void {
+    clearTimeout(this.#pendingLosses.get(sessionId));
+    this.#pendingLosses.delete(sessionId);
+  }
+
+  #retryLoss(sessionId: string, text: string): void {
+    if (this.#pendingLosses.has(sessionId)) return;
+    const retry = setTimeout(() => {
+      if (this.#pendingLosses.get(sessionId) !== retry) return;
+      this.#pendingLosses.delete(sessionId);
+      if (!this.#options.note(sessionId, { kind: "identity", text })) {
+        this.#retryLoss(sessionId, text);
+        return;
+      }
+      const active = this.#cameras.get(sessionId);
+      if (active) {
+        active.lastIdentityHintKey = "lost";
+        active.lastIdentityHintAt = this.#now();
+      }
+    }, 500);
+    retry.unref?.();
+    this.#pendingLosses.set(sessionId, retry);
+  }
+
   /**
    * Deliver a solo owner match or a multi-face identity hint.
    * Enforces active-camera fencing when `fence` is supplied, a minimum inter-hint interval
@@ -1669,18 +1695,34 @@ export class CameraSessions {
     });
     if (!built) return false;
 
+    if (camera.latestIdentityAtMs !== undefined && input.atMs < camera.latestIdentityAtMs)
+      return false;
+    camera.latestIdentityAtMs = input.atMs;
     const now = this.#now();
-    if (now - camera.lastIdentityHintAt < IDENTITY_HINT_MIN_INTERVAL_MS) {
-      return false;
-    }
-    const key = `${built.faceCount}:${built.label ?? (built.ownerFaceIndex !== undefined ? "matched" : "unknown")}`;
+    const previous = camera.lastIdentityHintKey;
+    const loss = input.kind === "lost";
+    const key = loss
+      ? "lost"
+      : built.ownerFaceIndex === undefined
+        ? "unknown:" + built.faceCount
+        : "match:" + built.faceCount + ":" + (built.label ?? "solo");
+    if (loss && !previous?.startsWith("match:")) return true;
+    const transition =
+      loss ||
+      this.#pendingLosses.has(sessionId) ||
+      previous === "lost" ||
+      previous?.startsWith("match:") !== key.startsWith("match:");
     if (
-      camera.lastIdentityHintKey === key &&
-      now - camera.lastIdentityHintAt < IDENTITY_HINT_COOLDOWN_MS
-    ) {
+      !transition &&
+      (now - camera.lastIdentityHintAt < IDENTITY_HINT_MIN_INTERVAL_MS ||
+        (previous === key && now - camera.lastIdentityHintAt < IDENTITY_HINT_COOLDOWN_MS))
+    )
+      return false;
+    if (!this.#options.note(sessionId, { kind: "identity", text: built.note })) {
+      if (loss) this.#retryLoss(sessionId, built.note);
       return false;
     }
-    if (!this.#options.note(sessionId, { kind: "identity", text: built.note })) return false;
+    this.#cancelLoss(sessionId);
     camera.lastIdentityHintKey = key;
     camera.lastIdentityHintAt = now;
     return true;
@@ -2087,6 +2129,7 @@ export class CameraSessions {
     this.#pendingRevocations.delete(sessionId);
     const camera = this.#cameras.get(sessionId);
     if (camera) this.#end(camera);
+    this.#cancelLoss(sessionId);
 
     const now = this.#now();
     const ctx = this.#sessionContext.get(sessionId);
@@ -2180,6 +2223,13 @@ export class CameraSessions {
 
   #end(camera: Camera, endAtMs = this.#now()): void {
     clearTimeout(camera.lost);
+    if (camera.lastIdentityHintKey?.startsWith("match:")) {
+      this.noteIdentityHint(camera.sessionId, {
+        kind: "lost",
+        faceCount: 0,
+        atMs: (camera.latestIdentityAtMs ?? 0) + 1,
+      });
+    }
     camera.lookRayAbort.abort();
     const leg = this.#getActiveLeg(camera.sessionId);
     if (leg && leg.source === "camera" && (!leg.cameraId || leg.cameraId === camera.cameraId)) {

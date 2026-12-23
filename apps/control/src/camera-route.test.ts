@@ -96,10 +96,51 @@ async function setup(options: { camera?: boolean; call?: boolean } = {}) {
         headers: { Authorization: "Bearer admin" },
       })
     ).json();
-  return { uploads, stopped, disconnected, epoch, socket, connect, request, available };
+  return {
+    port: service.port,
+    uploads,
+    stopped,
+    disconnected,
+    epoch,
+    socket,
+    connect,
+    request,
+    available,
+  };
 }
 
 describe("camera route", () => {
+  test("desktop solo and loss use the active camera fence and reject biometric payloads", async () => {
+    const { port, request, epoch } = await setup();
+    const post = (body: unknown, connection = epoch) =>
+      fetch(`http://127.0.0.1:${port}/v1/sessions/call-1/camera/identity-hint`, {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer admin",
+          "x-client-id": "desktop-main",
+          "x-camera-id": "0000-camera-a",
+          "x-connection-epoch": String(connection),
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(body),
+      });
+    const match = { kind: "match", faceCount: 1, ownerFaceIndex: 0, atMs: 10 };
+    const lost = { kind: "lost", faceCount: 0, atMs: 15 };
+    expect((await post(match)).status).toBe(409);
+    await request("POST");
+    expect((await post(match)).status).toBe(200);
+    expect((await post(lost)).status).toBe(200);
+    expect((await post(lost, epoch + 1)).status).toBe(403);
+    for (const invalid of [
+      { ...match, kind: "lost" },
+      { ...match, ownerFaceIndex: undefined },
+      { ...lost, ownerFaceIndex: 0 },
+      { ...match, cropsRgb112: [] },
+    ]) {
+      expect((await post(invalid)).status).toBe(400);
+    }
+  });
+
   test("splits the grayscale copy from the JPEG and takes the frame", async () => {
     const { request, uploads, epoch, available } = await setup();
     expect(await available()).toEqual({ available: true });

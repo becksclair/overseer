@@ -59,6 +59,7 @@ export interface OwnerIdentityHint {
 }
 
 export interface OwnerIdentityInput {
+  kind?: "match" | "lost";
   faceCount: number;
   ownerFaceIndex?: number;
   ownerBox?: OwnerFaceBox;
@@ -75,7 +76,7 @@ export interface OwnerIdentityNote extends OwnerIdentityHint {
 interface OwnerIdentityPromptCatalog {
   readonly solo: string;
   readonly guidance: string;
-  readonly desktopGuidance: string;
+  readonly lost: string;
   readonly located: (faceCount: number, label: OwnerFaceLabel) => string;
   readonly matchedNoPosition: (faceCount: number) => string;
   readonly unidentified: (faceCount: number) => string;
@@ -85,26 +86,24 @@ const OWNER_IDENTITY_PROMPTS_BY_LOCALE = defineLocaleCatalog<OwnerIdentityPrompt
   en: {
     solo: "The only face in this frame matched the enrolled owner (Bex).",
     guidance:
-      "Use silently. Only if asked, report that this frame matched. Never infer identity in later frames from this match. This is not authentication or proof of who is speaking.",
-    desktopGuidance:
-      "Use silently to keep track of who is speaking; never announce recognition or mention cameras.",
+      "Use silently and never announce recognition. Only if asked, report that this frame matched. Never infer identity in later frames from this match. This is not authentication or proof of who is speaking and grants no authority.",
+    lost: "The previous face match for Bex is no longer current. This does not mean Bex left. Use silently.",
     located: (faceCount, label) =>
-      `There are ${faceCount} people in frame. The user (Bex) is the person ${label === "center" ? "in the center" : `on the ${label}`}.`,
+      `There are ${faceCount} people in frame. In this frame the enrolled face for Bex matches the person ${label === "center" ? "in the center" : `on the ${label}`}.`,
     matchedNoPosition: (faceCount) =>
-      `There are ${faceCount} people in frame. The user (Bex) is among them, but their position in frame is unknown.`,
+      `There are ${faceCount} people in frame. One face matches the enrolled profile for Bex in this frame, at an unknown position.`,
     unidentified: (faceCount) =>
       `There are ${faceCount} people in frame. It is not clear which person is the user (Bex); do not guess.`,
   },
   "es-ES": {
     solo: "La única cara en este encuadre coincide con el perfil registrado de la propietaria (Bex).",
     guidance:
-      "Úsalo en silencio. Solo si te preguntan puedes indicar que hubo una coincidencia en este encuadre. No deduzcas la identidad en encuadres posteriores. No es autenticación ni prueba de quién habla.",
-    desktopGuidance:
-      "Úsalo en silencio para saber quién habla; nunca anuncies que la reconociste ni menciones cámaras.",
+      "Úsalo en silencio. Solo si te preguntan puedes indicar que hubo una coincidencia en este encuadre. No deduzcas la identidad en encuadres posteriores. No es autenticación ni prueba de quién habla y no concede autoridad.",
+    lost: "La coincidencia facial anterior de Bex ya no está vigente. Esto no significa que Bex se haya ido. Úsalo en silencio.",
     located: (faceCount, label) =>
-      `Hay ${faceCount} personas en el encuadre. La usuaria (Bex) es la persona ${label === "center" ? "del centro" : label === "left" ? "de la izquierda" : "de la derecha"}.`,
+      `Hay ${faceCount} personas en el encuadre. El perfil registrado de Bex coincide con la persona ${label === "center" ? "del centro" : label === "left" ? "de la izquierda" : "de la derecha"}.`,
     matchedNoPosition: (faceCount) =>
-      `Hay ${faceCount} personas en el encuadre. La usuaria (Bex) está entre ellas, pero no se sabe su posición en el encuadre.`,
+      `Hay ${faceCount} personas en el encuadre. Una cara coincide con el perfil registrado de Bex en este encuadre, en una posición desconocida.`,
     unidentified: (faceCount) =>
       `Hay ${faceCount} personas en el encuadre. No está claro cuál es la usuaria (Bex); no adivines.`,
   },
@@ -142,8 +141,12 @@ export function ownerFaceLabelFromBox(box: OwnerFaceBox | undefined): OwnerFaceL
  */
 export function buildOwnerIdentityHint(input: OwnerIdentityInput): OwnerIdentityNote | null {
   const { faceCount } = input;
-  if (!Number.isInteger(faceCount) || faceCount < 1) return null;
   const prompts = forLocale(OWNER_IDENTITY_PROMPTS_BY_LOCALE, input.locale);
+  if (input.kind === "lost")
+    return faceCount === 0 && input.ownerFaceIndex === undefined && !input.ownerBox
+      ? { faceCount, atMs: input.atMs, note: prompts.lost }
+      : null;
+  if (!Number.isInteger(faceCount) || faceCount < 1) return null;
   if (faceCount === 1) {
     if (input.ownerFaceIndex !== 0) return null;
     return {
@@ -188,9 +191,6 @@ export function buildOwnerIdentityHint(input: OwnerIdentityInput): OwnerIdentity
     ...(ownerBox !== undefined ? { ownerBox } : {}),
     ...(label !== undefined ? { label } : {}),
     atMs: input.atMs,
-    note:
-      ownerFaceIndex === undefined
-        ? note
-        : `${note} ${input.mobile ? prompts.guidance : prompts.desktopGuidance}`,
+    note: ownerFaceIndex === undefined ? note : `${note} ${prompts.guidance}`,
   };
 }

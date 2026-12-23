@@ -142,3 +142,22 @@ describe("buildOwnerIdentityHint", () => {
     expect(hint?.label).toBe("left");
   });
 });
+
+test("both locales separate a frame match from speech, authentication and authority", () => {
+  for (const locale of ["en", "es-ES"] as const) {
+    const note = buildOwnerIdentityHint({
+      locale,
+      kind: "match",
+      faceCount: 2,
+      ownerFaceIndex: 0,
+      atMs: 5,
+    })!.note;
+    expect(note).toMatch(
+      locale === "en"
+        ? /not authentication.*speaking.*no authority/
+        : /No es autenticación.*habla.*no concede autoridad/,
+    );
+    const loss = buildOwnerIdentityHint({ locale, kind: "lost", faceCount: 0, atMs: 6 })!.note;
+    expect(loss).toMatch(locale === "en" ? /no longer current/ : /ya no está vigente/);
+  }
+});
