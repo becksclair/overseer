@@ -169,6 +169,8 @@ the owner presses Follow. The limits are in `owner-search.ts`.
   camera then returns to where it was, and to Tracking if that was on. A match still starts following
   after that. At 2x zoom the time runs out before the higher row is finished.
 - Everything that ends following ends a search too, wherever the camera points.
+- It looks at each view once. Somebody who has their back turned in that second is missed until they
+  press Follow. A face also needs about 43 pixels of width in the picture. Someone 4.5 m away has 23.
 
 No picture taken during a search leaves the computer: not to the voice model, not to the daemon. The
 main process marks every one as held, also when it arrives later, and sends no identity hints. The
@@ -187,3 +189,9 @@ goes down fast get about 9° below the middle before it follows.
 Run `bun test packages/camera-vision/src/owner-follow.test.ts packages/camera-vision/src/owner-search.test.ts
 apps/desktop/src/camera-follow.test.ts apps/desktop/src/camera-host.test.ts`. They use a simulated PIXY with the measured motor response, a
 simulated person and a stand-in for Cam Kontrol. No hardware moves.
+
+Measured with v15.5.0 on the owner's recordings, with the app's own recognition: at a stop with the face
+in view, all 138 starts were confirmed, half of them within 0.8 s and 95% within 1.1 s. With simulated
+motors and black around the recorded picture, 21 of 24 searches found the owner, half of them within 4.3 s
+and the slowest in 12.6 s. The other three reached the view while the owner's back was turned. Real motors
+have not been measured in a search yet.
