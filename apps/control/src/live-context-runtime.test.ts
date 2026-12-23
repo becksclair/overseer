@@ -1,11 +1,13 @@
 import { eventEnvelopeSchema } from "@overseer/protocol";
 import { PhoneLineControlBridge } from "./phone-line-control.ts";
 import { placeOutboundPhoneErrandToolName } from "./outbound-errand.ts";
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import type { OperatorAction, OperatorContract, OperatorResult } from "@overseer/operator-contract";
 import { IdleOperatorManager, openSocket } from "./live-context-test-support.ts";
 import { OpenAiLiveGateway } from "@overseer/provider-openai";
+import { AnalysisContextLedger } from "./analysis-context-ledger.ts";
 import { Ledger } from "./ledger.ts";
+import { OPERATOR_MODEL } from "./runtime-fixture.ts";
 import { createOperatorRuntime, isQuietNothingRelevant } from "./runtime.ts";
 
 describe("GPT-Live owner context integration", () => {
@@ -1003,6 +1005,103 @@ describe("GPT-Live owner context integration", () => {
     },
   );
 });
+
+test.each(["failed", "empty", "found"] as const)(
+  "Analysis records a recall during the call as %s",
+  async (status) => {
+    const ledger = new Ledger(":memory:");
+    const recorded = Promise.withResolvers<AnalysisContextLedger>();
+    const original = AnalysisContextLedger.prototype.lookup;
+    const lookup = spyOn(AnalysisContextLedger.prototype, "lookup").mockImplementation(function (
+      this: AnalysisContextLedger,
+      ...args
+    ) {
+      const onSent = original.apply(this, args);
+      recorded.resolve(this);
+      return onSent;
+    });
+    let recalls = 0;
+    const runtime = await createOperatorRuntime({
+      ledger,
+      port: 0,
+      operators: new IdleOperatorManager(),
+      openAiRealtime: {
+        createCall: async () => ({ answerSdp: "v=0\r\nanswer", providerSessionId: "live_1" }),
+        async waitUntilConnected() {},
+        async sendFunctionOutput() {},
+        closeCall() {},
+        closeAll() {},
+        addBackground: ({ onSent }: { onSent?: () => void }) => onSent?.(),
+      },
+      analysisMode: {
+        model: OPERATOR_MODEL,
+        brain: {
+          createEphemeral: async () => {
+            throw new Error("Not used");
+          },
+          discard: async () => {},
+        },
+      },
+      hindsight: {
+        bind: () => ({
+          tools: [],
+          invoke: async () => ({ kind: "unavailable" as const, reason: "test" }),
+        }),
+        beginLiveCapture: () => () => {},
+        recallBackground: async () => {
+          if (++recalls === 1) return [];
+          if (status === "failed") throw new Error("CANARY failure");
+          return status === "found" ? [{ text: "CANARY memory", domain: "relationship:kate" }] : [];
+        },
+      },
+    });
+    try {
+      const socket = await openSocket(runtime.port!, {
+        type: "start",
+        sessionId: "sess-recall",
+        provider: "openai",
+        owner: "desktop",
+      });
+      await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          sessionId: "sess-recall",
+          connectionEpoch: socket.epoch,
+          sdp: "v=0\r\n",
+        }),
+      });
+      await runtime.handleOpenAiFunctionCall({
+        voiceSessionId: "sess-recall",
+        providerSessionId: "live_1",
+        providerCallId: "prepare",
+        name: "prepare_context",
+        instruction: "Her: Sara texted from Lisbon!",
+      });
+      const context = await recorded.promise;
+      context.capture("sess-recall");
+      const { atTurn } = context.inspect("sess-recall");
+      expect(atTurn?.lookups.hindsight).toMatchObject({
+        latest: status,
+        failed: status === "failed" ? 1 : 0,
+        empty: status === "empty" ? 1 : 0,
+        itemsHeldAtAnswer: status === "found" ? 1 : 0,
+      });
+      expect(atTurn?.unknowns.includes("hindsight:lookup_failed")).toBe(status === "failed");
+      // The startup recall found nothing and the profile is not configured. Neither is a failure.
+      expect(atTurn?.ambient?.sources).toMatchObject({
+        recall: { outcome: "empty", delivery: "nothing" },
+        card: { outcome: "disabled", delivery: "nothing" },
+      });
+      expect(JSON.stringify(atTurn)).not.toContain("CANARY");
+      socket.close();
+    } finally {
+      lookup.mockRestore();
+      await runtime.close();
+      ledger.close();
+    }
+  },
+);
 
 test("a provider context-window drop restores current ambient facts and hot and warm pointers as volatile thinking", async () => {
   const ledger = new Ledger(":memory:");

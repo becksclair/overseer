@@ -2046,10 +2046,20 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           standby: live?.standby ?? connection.standby === true,
           register: live?.register,
           usageRatio: live?.liveContextUsageRatio,
-          tools: ctx ? inspectNormalSessionToolNames(sessionId, connection) : undefined,
+          tools: () => (ctx ? inspectNormalSessionToolNames(sessionId, connection) : undefined),
           desktopAccessMode: (ctx && desktopAccess?.mode(ctx)) ?? "off",
-          briefing: currentCoverage(connection),
           ambient: connection.ambient?.slots.snapshot(),
+          bytesAvailable: Object.fromEntries(
+            connection.ambient?.slots
+              .states()
+              .map(({ source, items }) => [
+                source,
+                Buffer.byteLength(items.map(({ text }) => text).join("\n")),
+              ]) ?? [],
+          ),
+          complete: connection.ambient?.slots.knowledge().complete,
+          expected: options.liveContextEnabled === false ? [] : briefingSources,
+          providerSessionId: connection.providerSessionId,
           recallAvailable:
             options.liveContextEnabled !== false &&
             !!(
@@ -9489,12 +9499,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       }
       kept.push(line);
     }
-    const onSent = contextLedger?.retrieval(
-      call.voiceSessionId,
-      "background_lookup",
-      kept.length,
-      brief.split(/\r?\n/u).filter((line) => line.trim()).length - kept.length,
-    );
+    const onSent = contextLedger?.lookup(call.voiceSessionId, "background_lookup", {
+      status: "found",
+      selected: kept.length,
+      filtered: brief.split(/\r?\n/u).filter((line) => line.trim()).length - kept.length,
+      bytes: Buffer.byteLength(kept.join("\n")),
+      providerSessionId: call.providerSessionId,
+    });
     if (kept.length === 0) return;
     const filteredBrief = kept.join("\n");
     lane.briefs.push(filteredBrief);
@@ -9691,7 +9702,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (!current()) return;
     if (failed) openAiConnections.get(call.voiceSessionId)?.ambient?.slots.prune();
     if (!recalled.length) {
-      contextLedger?.retrieval(call.voiceSessionId, "hindsight", 0, 0, failed ? "failed" : "empty");
+      contextLedger?.lookup(call.voiceSessionId, "hindsight", {
+        status: !failed ? "empty" : signal.aborted ? "timeout" : "failed",
+      });
       return;
     }
     const locale = sessionLocale(call.voiceSessionId);
@@ -9704,12 +9717,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       locale,
     });
     if (!current()) return;
-    const onSent = contextLedger?.retrieval(
-      call.voiceSessionId,
-      "hindsight",
-      formatted.length,
-      recalled.length - formatted.length,
-    );
+    const onSent = contextLedger?.lookup(call.voiceSessionId, "hindsight", {
+      status: "found",
+      selected: formatted.length,
+      filtered: recalled.length - formatted.length,
+      bytes: Buffer.byteLength(formatted.join("\n")),
+      providerSessionId: call.providerSessionId,
+    });
     if (!formatted.length) return;
     for (const line of formatted) {
       const fp = normalizeBriefFingerprint(line);
@@ -10138,13 +10152,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       if (result.completed && result.brief) {
         deliverContextBrief(request.call, lane, request.current, result.brief);
       } else if (request.current()) {
-        contextLedger?.retrieval(
-          request.call.voiceSessionId,
-          "background_lookup",
-          0,
-          0,
-          result.completed ? "empty" : "failed",
-        );
+        contextLedger?.lookup(request.call.voiceSessionId, "background_lookup", {
+          status: result.completed ? "empty" : "failed",
+        });
       }
       if (!lane.work && quietLanes.get(request.call.voiceSessionId) === lane) {
         next = takePendingQuietContext(lane);
