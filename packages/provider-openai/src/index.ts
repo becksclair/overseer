@@ -4965,7 +4965,14 @@ export class OpenAiLiveGateway {
         confidence: answer?.confidence,
         probabilities: answer?.probabilities,
         latencyMs: Math.round(performance.now() - started),
-        input,
+        // This is written to disk, and her calendar may not be.
+        input: {
+          ...input,
+          ownerPlans: input.ownerPlans && {
+            current: input.ownerPlans.current.length,
+            gone: input.ownerPlans.gone.length,
+          },
+        },
       });
     try {
       const intent = await this.classify(

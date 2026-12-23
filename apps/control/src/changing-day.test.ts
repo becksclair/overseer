@@ -90,6 +90,8 @@ async function startDay(
   const warmed: string[] = [];
   /** The plans that each turn check received. */
   const judged: Array<OwnerPlans | undefined> = [];
+  /** What the daemon would write to its log file. */
+  const logged: string[] = [];
   const asked: string[] = [];
   const operators = new (class extends IdleOperatorManager {
     override availability() {
@@ -114,6 +116,7 @@ async function startDay(
     onContextCompacted: (event) => runtime.handleOpenAiContextCompacted(event),
     onSceneSpeechStarted: (edge) => runtime.sceneSpeechStarted(edge),
     onMemoryRecall: (turn) => runtime.handleOpenAiMemoryRecall(turn),
+    onDiagnostic: (event) => logged.push(JSON.stringify(event)),
     async classify({ ownerPlans }) {
       judged.push(ownerPlans);
       return "none";
@@ -331,6 +334,7 @@ async function startDay(
     world,
     covered,
     judged,
+    logged,
     write,
     ledger,
     runtime,
@@ -682,6 +686,11 @@ test("the turn check sees the plans she was told, and none once they are withdra
   await day.speak();
   await until(() => day.judged.length > 0);
   expect(JSON.stringify(day.judged)).not.toMatch(/Budget review/u);
+
+  const log = day.logged.join("\n");
+  expect(log).toContain('"turn.verdict"');
+  expect(log).toContain('"ownerPlans":{"current":1,"gone":2}');
+  expect(log).not.toMatch(/Lunch with Nora|Budget review|Desk lamp/u);
 });
 
 test("a look that finds nothing new publishes nothing", async () => {
