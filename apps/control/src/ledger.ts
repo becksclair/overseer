@@ -1390,6 +1390,21 @@ export class Ledger {
           PRAGMA user_version = 76;
         `);
       });
+    if (version < 77)
+      this.transaction(() => {
+        const hasColumn = this.database
+          .query<{ name: string }, []>("PRAGMA table_info(android_handoff_tokens)")
+          .all()
+          .some(({ name }) => name === "walking_directions");
+        // Until now, a phone registered a token only if it could show walking directions.
+        if (!hasColumn)
+          this.database.exec(`
+            ALTER TABLE android_handoff_tokens
+              ADD COLUMN walking_directions INTEGER NOT NULL DEFAULT 1
+                CHECK (walking_directions IN (0,1))
+          `);
+        this.database.exec("PRAGMA user_version = 77");
+      });
   }
 
   /** A request held until T3 Code answers waits as `queued`, outside the one-task slot. */

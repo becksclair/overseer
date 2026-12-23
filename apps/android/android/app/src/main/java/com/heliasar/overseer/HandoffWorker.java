@@ -101,14 +101,14 @@ public final class HandoffWorker extends Worker {
                     (pending, read) -> PhoneInboxNotifications.show(context, pending, read));
                 return delivered ? Result.success() : retryTransient();
             }
-            boolean enabled = notificationsEnabled(context);
+            boolean enabled = walkingDirectionsEnabled(context);
             if (TOKEN.equals(operation)) {
-                Object token = JSONObject.NULL;
-                if (enabled && !FirebaseApp.getApps(context).isEmpty() &&
-                        PhoneAction.mapsIntent("google.navigation:q=0,0&mode=w").resolveActivity(context.getPackageManager()) != null) {
-                    token = Tasks.await(FirebaseMessaging.getInstance().getToken(), 15, TimeUnit.SECONDS);
-                }
-                request(Network.HTTP, device, DEVICE + "/handoff-token", "PUT", new JSONObject().put("token", token));
+                boolean canNotify = !FirebaseApp.getApps(context).isEmpty() &&
+                    context.getSystemService(NotificationManager.class).areNotificationsEnabled();
+                String token = canNotify
+                    ? Tasks.await(FirebaseMessaging.getInstance().getToken(), 15, TimeUnit.SECONDS) : null;
+                register(Network.HTTP, device, token, enabled &&
+                    PhoneAction.mapsIntent("google.navigation:q=0,0&mode=w").resolveActivity(context.getPackageManager()) != null);
             } else if (enabled && LIST.equals(operation)) {
                 JSONArray ids = request(Network.HTTP, device, HANDOFFS, "GET", null).getJSONArray("ids");
                 for (int i = 0; i < ids.length(); i++) {
@@ -136,6 +136,17 @@ public final class HandoffWorker extends Worker {
             // Unreadable enrollment, invalid response, or notification permission revoked.
             return Result.failure();
         }
+    }
+
+    /**
+     * Every kind of push needs the token, and each checks its own notification channel on arrival.
+     * Walking directions also need this phone to be able to show a route.
+     */
+    static void register(OkHttpClient client, SecureCredentialPlugin.DeviceConfig device, String token,
+            boolean walkingDirections) throws Exception {
+        request(client, device, DEVICE + "/handoff-token", "PUT", new JSONObject()
+            .put("token", token == null ? JSONObject.NULL : token)
+            .put("walkingDirections", token != null && walkingDirections));
     }
 
     static void deliver(OkHttpClient client, SecureCredentialPlugin.DeviceConfig device, String id,
@@ -177,7 +188,7 @@ public final class HandoffWorker extends Worker {
         return SecureCredentialPlugin.executeRequest(client, device, path, method, body, 64 * 1024);
     }
 
-    private static boolean notificationsEnabled(Context context) {
+    private static boolean walkingDirectionsEnabled(Context context) {
         NotificationManager manager = context.getSystemService(NotificationManager.class);
         if (!manager.areNotificationsEnabled()) return false;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -197,7 +208,7 @@ public final class HandoffWorker extends Worker {
         PendingIntent open = PendingIntent.getActivity(context, action.id().hashCode(), maps,
             PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         long remaining = handoff.expiresAt() - System.currentTimeMillis();
-        if (remaining <= 0 || !notificationsEnabled(context)) return false;
+        if (remaining <= 0 || !walkingDirectionsEnabled(context)) return false;
         NotificationCompat.Builder notification = new NotificationCompat.Builder(context, CHANNEL)
             .setSmallIcon(R.drawable.ic_walking_directions)
             .setContentTitle(action.label()).setContentText("Tap for walking directions in Google Maps")

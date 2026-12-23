@@ -29,7 +29,7 @@ public class HandoffDeliveryTest {
         assertEquals("android:phone", request.header("X-Client-Id"));
         boolean ack = request.url().encodedPath().endsWith("/ack");
         Buffer body = new Buffer();
-        if (ack) request.body().writeTo(body);
+        if (request.body() != null) request.body().writeTo(body);
         String sent = body.readUtf8();
         events.add(request.method() + " " + request.url().encodedPath()
             + (sent.isEmpty() || sent.equals("{}") ? "" : " " + sent));
@@ -55,6 +55,19 @@ public class HandoffDeliveryTest {
         });
         assertEquals(List.of("GET " + PATH, "post Station google.navigation:q=40,-3&mode=w",
             "POST " + PATH + "/ack"), events);
+    }
+
+    /** Without a token, no push of any kind reaches a locked phone. */
+    @Test public void keepsItsTokenWithoutMapsOrTheWalkingDirectionsChannel() throws Exception {
+        response = "{}";
+        HandoffWorker.register(client, device, "token", false);
+        HandoffWorker.register(client, device, "token", true);
+        HandoffWorker.register(client, device, null, true);
+        String put = "PUT /v1/android/devices/self/handoff-token ";
+        assertEquals(List.of(
+            put + new JSONObject().put("token", "token").put("walkingDirections", false),
+            put + new JSONObject().put("token", "token").put("walkingDirections", true),
+            put + new JSONObject().put("token", JSONObject.NULL).put("walkingDirections", false)), events);
     }
 
     @Test public void deniedNotificationRemainsPending() throws Exception {
