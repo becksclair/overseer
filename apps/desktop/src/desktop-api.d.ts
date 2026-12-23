@@ -164,6 +164,9 @@ interface Window {
         cameraId: string;
         sighting: import("./camera-follow.ts").OwnerSighting | null;
       }): Promise<void>;
+      followLook(
+        input: { cameraId: string } & import("./camera-follow.ts").CameraLook,
+      ): Promise<void>;
       followSet(cameraId: string, on: boolean): Promise<void>;
       followEnabled(on: boolean): Promise<void>;
       onFollow(

@@ -8,7 +8,7 @@
 import { bindOwnerOverlay } from "./owner-overlay.ts";
 import type { OwnerTrackObservation } from "@overseer/camera-vision";
 import { createBrowserCameraIdentityRuntime } from "./camera-identity-runtime.ts";
-import type { CameraFollowState } from "./camera-follow.ts";
+import type { CameraFollowState, CameraLook } from "./camera-follow.ts";
 import { camKontrolSource } from "./cam-kontrol-source.ts";
 import { captureCamera } from "./camera-capture.ts";
 import { toWallTime } from "./wall-clock.ts";
@@ -91,7 +91,9 @@ export interface BoundCameraController extends CameraController {
 
 export function bindCamera(elements: CameraElements): BoundCameraController {
   const { button, panel, preview, title, follow, stop, notice, live } = elements;
-  const mark = bindOwnerOverlay(preview);
+  const drawMark = bindOwnerOverlay(preview);
+  /** The last picture that was only checked. The preview still shows one from before it. */
+  let heldSequence = -1;
   let follows: { cameraId: string; state: CameraFollowState; takenOver: boolean } | undefined;
   const following = () =>
     follows && follows.cameraId === activeRun?.cameraId ? follows.state : "unavailable";
@@ -100,7 +102,8 @@ export function bindCamera(elements: CameraElements): BoundCameraController {
   let callId = "";
   let callRunning = false;
 
-  function reportOwner({ state, box: shown, capturedAtMs, verifiedAtMs }: OwnerTrackObservation) {
+  function reportOwner(observation: OwnerTrackObservation) {
+    const { state, box: shown, capturedAtMs, verifiedAtMs, strongAtMs } = observation;
     if (!activeRun?.shared) return;
     // The camera makes its own prediction. It only gets places where the owner was really seen.
     const box = state === "verified" || state === "tracking" ? shown : undefined;
@@ -118,7 +121,8 @@ export function bindCamera(elements: CameraElements): BoundCameraController {
       lastPlace = place;
     }
     // Following starts with a match from after the camera was free, and that check expires.
-    if (following() === "ready") identity.compareSoon(COMPARE_SOON_MS);
+    if (["ready", "searching", "unfound"].includes(following()))
+      identity.compareSoon(COMPARE_SOON_MS);
     void window.overseer.camera.followSighting({
       cameraId: activeRun.cameraId,
       sighting:
@@ -127,15 +131,27 @@ export function bindCamera(elements: CameraElements): BoundCameraController {
               box,
               capturedAtMs: toWallTime(capturedAtMs),
               verifiedAtMs: toWallTime(verifiedAtMs),
+              ...(strongAtMs === undefined ? {} : { strongAtMs: toWallTime(strongAtMs) }),
             }
           : null,
     });
   }
 
+  /** Until the owner is found, the main process also has to know what was looked at in vain. */
+  function reportLook(look: CameraLook) {
+    if (!activeRun?.shared || ["following", "paused"].includes(following())) return;
+    void window.overseer.camera.followLook({
+      cameraId: activeRun.cameraId,
+      capturedAtMs: toWallTime(look.capturedAtMs),
+      faces: look.faces,
+    });
+  }
+
   const identity = createBrowserCameraIdentityRuntime((observation) => {
-    mark(observation);
+    const { box, ...unseen } = observation;
+    drawMark(box && observation.sequence > heldSequence ? observation : unseen);
     reportOwner(observation);
-  });
+  }, reportLook);
   let stream: MediaStream | undefined;
   let activeRun: { cameraId: string; shared: boolean } | undefined;
   let noticeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -153,12 +169,20 @@ export function bindCamera(elements: CameraElements): BoundCameraController {
       );
     },
     async openSource(access) {
+      heldSequence = -1;
       if (access.shared) {
         const read = access.synthetic
           ? (window as SyntheticCameraWindow).overseerSyntheticSharedView
           : window.overseer.camera.sharedView;
         if (!read) throw new Error("The scripted run supplied no shared view.");
-        const sharedSource = camKontrolSource(preview, read, identity.decoded);
+        const sharedSource = camKontrolSource(
+          preview,
+          read,
+          (canvas, sequence, capturedAtMs, held) => {
+            if (held) heldSequence = sequence;
+            identity.decoded(canvas, sequence, capturedAtMs);
+          },
+        );
         return {
           start(callbacks) {
             if (callbacks.cameraId && !access.synthetic) {
@@ -260,7 +284,8 @@ export function bindCamera(elements: CameraElements): BoundCameraController {
       void preview.play().catch(() => {});
     }
     const state = following();
-    const followed = state === "following" || state === "ready";
+    if (state === "searching") title.textContent = "Looking for you…";
+    const followed = state === "following" || state === "ready" || state === "searching";
     follow.hidden = state === "unavailable";
     follow.setAttribute("aria-pressed", String(followed));
     follow.title =
@@ -268,12 +293,16 @@ export function bindCamera(elements: CameraElements): BoundCameraController {
         ? "Stop following me"
         : followed
           ? "Follows you once it recognizes you"
-          : "Keep me in view";
+          : state === "unfound"
+            ? "Look for me again"
+            : "Keep me in view";
     showNotice(
       view.notice ??
         (state === "paused" && follows?.takenOver
           ? "Stopped following you. The camera was moved or stopped by hand. Press Follow to start again."
-          : undefined),
+          : state === "unfound"
+            ? "I couldn't find you. Press Follow to look again."
+            : undefined),
     );
     if (view.announcement !== lastAnnouncement) {
       lastAnnouncement = view.announcement;
@@ -286,7 +315,10 @@ export function bindCamera(elements: CameraElements): BoundCameraController {
   stop.addEventListener("click", () => void controller.toggle());
   follow.addEventListener("click", () => {
     if (!activeRun) return;
-    void window.overseer.camera.followSet(activeRun.cameraId, following() === "paused");
+    void window.overseer.camera.followSet(
+      activeRun.cameraId,
+      ["paused", "unfound"].includes(following()),
+    );
   });
   window.overseer.camera.onFollow((next) => {
     follows = next;

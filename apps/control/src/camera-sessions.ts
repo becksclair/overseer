@@ -395,6 +395,9 @@ interface Camera {
   latestIdentityAtMs?: number;
   lastIdentityHintKey?: string;
   lastIdentityHintAt: number;
+  /** The desktop looks for its owner and holds the pictures back. */
+  searching?: boolean;
+  toldSearching?: boolean;
 }
 
 interface InternalVideoSenderLeg {
@@ -591,6 +594,29 @@ export class CameraSessions {
     this.#lostAfterMs = Math.max(10, options.lostAfterMs ?? LOST_AFTER_MS);
   }
 
+  /**
+   * The desktop turns the camera to look for its owner and holds every picture back meanwhile. This
+   * keeps the camera open without one. False means this camera is not on.
+   */
+  searching(sessionId: string, cameraId: string, connectionEpoch: number): boolean {
+    const camera = this.#cameras.get(sessionId);
+    if (camera?.cameraId !== cameraId || camera.connectionEpoch !== connectionEpoch) return false;
+    camera.lost.refresh();
+    camera.searching = true;
+    this.#tellSearching(camera);
+    return true;
+  }
+
+  /** The note can be refused while the voice model talks, so this repeats until it went out. */
+  #tellSearching(camera: Camera): void {
+    const searching = camera.searching === true;
+    if ((camera.toldSearching === true) === searching) return;
+    const texts = forLocale(CAMERA_SEARCH_NOTES, this.#options.personaLanguage?.(camera.sessionId));
+    const text = searching ? texts.started : texts.over;
+    if (this.#options.note(camera.sessionId, { kind: "identity", text }))
+      camera.toldSearching = searching;
+  }
+
   revokeLocation(sessionId: string, cameraId: string, epoch: number, generation: number): void {
     if (this.#stopped.has(cameraId)) return;
     const camera = this.#cameras.get(sessionId);
@@ -638,6 +664,7 @@ export class CameraSessions {
 
     const arrivedAt = this.#now();
     camera.lastArrivedAt = arrivedAt;
+    camera.searching = false;
     camera.lost.refresh();
     // Uploads can overtake each other. The later picture is the one worth having.
     if (upload.atMs <= camera.lastAtMs) return true;
@@ -758,6 +785,7 @@ export class CameraSessions {
     // Repeated with each frame, because a call that reconnects has not been told.
     // Note: local camera frame uploads NEVER accrue outbound billed video seconds on their own.
     this.#options.note(camera.sessionId, { kind: "on" });
+    this.#tellSearching(camera);
     return true;
   }
 
@@ -1906,6 +1934,7 @@ export class CameraSessions {
     const fallbacks = forLocale(CAMERA_SPOKEN_FALLBACKS, locale);
     const camera = this.#cameras.get(sessionId);
     if (!camera) return fallbacks.off;
+    if (camera.searching) return fallbacks.searching;
     if (this.#now() - camera.lastArrivedAt > FROZEN_AFTER_MS) return fallbacks.frozen;
     const examiner = this.#options.examiner;
     if (!examiner) return fallbacks.unavailable;
@@ -2069,7 +2098,8 @@ export class CameraSessions {
     usageOwner?: UsageOwner,
   ): Promise<string | undefined> {
     const camera = this.#cameras.get(sessionId);
-    if (!camera || this.#now() - camera.lastArrivedAt > FROZEN_AFTER_MS) return undefined;
+    if (!camera || camera.searching || this.#now() - camera.lastArrivedAt > FROZEN_AFTER_MS)
+      return undefined;
     const latest = camera.buffer.latest();
     if (!latest) return undefined;
 
@@ -2098,7 +2128,8 @@ export class CameraSessions {
           )?.context;
       }
     }
-    if (signal?.aborted || this.#cameras.get(sessionId) !== camera) return undefined;
+    if (signal?.aborted || this.#cameras.get(sessionId) !== camera || camera.searching)
+      return undefined;
 
     const reply = await examiner.look({
       onUsage: this.#examinerMeter(examiner, usageOwner),
@@ -2639,10 +2670,25 @@ export class CameraSessions {
 export const CameraSessionManager = CameraSessions;
 export type CameraSessionManager = CameraSessions;
 
+/** Facts for the voice model. What it makes of them is up to it. */
+const CAMERA_SEARCH_NOTES = defineLocaleCatalog({
+  en: {
+    started:
+      "The camera is turning to look for its owner. No new picture arrives until it has finished.",
+    over: "The camera has finished looking around. Pictures arrive again.",
+  },
+  "es-ES": {
+    started:
+      "La cámara está girando para buscar a quien la usa. No llega ninguna imagen nueva hasta que termine.",
+    over: "La cámara ha terminado de buscar. Vuelven a llegar imágenes.",
+  },
+});
+
 const CAMERA_SPOKEN_FALLBACKS = defineLocaleCatalog({
   en: {
     off: "The camera is off, so I can't see anything.",
     frozen: "The camera picture has frozen, so I can't tell what's there now.",
+    searching: "The camera is turning to look for you, so I have no picture right now.",
     wentOff: "The camera went off before I could finish looking.",
     failed: "I couldn't get a proper look just then.",
     unavailable: "I can't run a detailed lookback right now.",
@@ -2652,6 +2698,7 @@ const CAMERA_SPOKEN_FALLBACKS = defineLocaleCatalog({
   "es-ES": {
     off: "La cámara está apagada, así que no puedo ver nada.",
     frozen: "La imagen de la cámara se ha quedado congelada, así que no puedo ver qué hay ahora.",
+    searching: "La cámara está girando para buscarte, así que ahora mismo no tengo imagen.",
     wentOff: "La cámara se ha apagado antes de que pudiera terminar de mirar.",
     failed: "No he podido verlo bien justo ahora.",
     unavailable: "Ahora mismo no puedo hacer una revisión detallada de la cámara.",

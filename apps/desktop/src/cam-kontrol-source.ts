@@ -7,13 +7,21 @@ const SAMPLE_PERIOD_MS = 1000 / 4;
 export function camKontrolSource(
   preview: HTMLVideoElement,
   read: Window["overseer"]["camera"]["sharedView"],
-  onDecoded?: (canvas: HTMLCanvasElement, sequence: number, capturedAtMs: number) => void,
+  onDecoded?: (
+    canvas: HTMLCanvasElement,
+    sequence: number,
+    capturedAtMs: number,
+    held: boolean,
+  ) => void,
 ): CameraSource {
   const canvas = document.createElement("canvas");
+  /** Pictures that are only checked on this computer. The other canvas is what goes out. */
+  const local = document.createElement("canvas");
   const small = document.createElement("canvas");
   const surface = canvas.getContext("2d");
+  const localSurface = local.getContext("2d");
   const scaled = small.getContext("2d", { willReadFrequently: true });
-  if (!surface || !scaled) throw Error("Camera preview unavailable");
+  if (!surface || !localSurface || !scaled) throw Error("Camera preview unavailable");
   const stream = canvas.captureStream(0);
   const track = stream.getVideoTracks()[0] as CanvasCaptureMediaStreamTrack;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -38,20 +46,22 @@ export function camKontrolSource(
               if (stopped) return;
               const { width, height } = bitmap;
               if (width > 4096 || height > 4096) return onEnded();
-              if (canvas.width !== width) canvas.width = width;
-              if (canvas.height !== height) canvas.height = height;
-              surface!.drawImage(bitmap, 0, 0);
+              const { held } = image;
+              const target = held ? local : canvas;
+              if (target.width !== width) target.width = width;
+              if (target.height !== height) target.height = height;
+              (held ? localSurface : surface)!.drawImage(bitmap, 0, 0);
               // Attaching the preview switches WebRTC away from an active screen share.
-              if (!published) {
+              if (!published && !held) {
                 published = true;
                 preview.srcObject = stream;
                 void preview.play().catch(() => {});
               }
-              track.requestFrame();
+              if (!held) track.requestFrame();
               if (image.sequence !== undefined && image.capturedAtMs !== undefined)
-                onDecoded?.(canvas, image.sequence, image.capturedAtMs);
+                onDecoded?.(target, image.sequence, image.capturedAtMs, !!held);
               const now = performance.now();
-              if (image.moving) {
+              if (held || image.moving) {
                 onMovingFrame(now - start);
               } else if (image.moveId !== sampledMove || now - lastSample >= SAMPLE_PERIOD_MS) {
                 sampledMove = image.moveId;
@@ -94,7 +104,7 @@ export function camKontrolSource(
       stopped = true;
       clearTimeout(timer);
       track.stop();
-      canvas.width = small.width = 0;
+      canvas.width = local.width = small.width = 0;
       if (preview.srcObject === stream) preview.srcObject = null;
     },
   };

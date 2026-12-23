@@ -575,6 +575,7 @@ export type ControlServiceOptions = {
     isActiveCamera?: CameraSessions["isActiveCamera"];
     revokeLocation?: CameraSessions["revokeLocation"];
     noteIdentityHint?: CameraSessions["noteIdentityHint"];
+    searching?: CameraSessions["searching"];
     inspectLiveVideo?: CameraSessions["inspectLiveVideo"];
     getVideoSenderState?: CameraSessions["getVideoSenderState"];
     stopVideoSender?: CameraSessions["stopVideoSender"];
@@ -2415,9 +2416,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
         return json({ allowed });
       }
       const cameraIdentityMatch = url.pathname.match(
-        /^\/v1\/sessions\/([^/]+)\/camera\/(identity-hint|owner-profile|owner-model)$/,
+        /^\/v1\/sessions\/([^/]+)\/camera\/(identity-hint|searching|owner-profile|owner-model)$/,
       );
-      const wantsOwnerAsset = cameraIdentityMatch?.[2] !== "identity-hint";
+      const searching = cameraIdentityMatch?.[2] === "searching";
+      const wantsOwnerAsset = !searching && cameraIdentityMatch?.[2] !== "identity-hint";
       if (cameraIdentityMatch && request.method === (wantsOwnerAsset ? "GET" : "POST")) {
         if (authenticated.kind !== "admin" && authenticated.kind !== "device")
           return errorResponse("forbidden", "Authorized camera connection required", 403);
@@ -2451,6 +2453,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
           (!camera.isActiveCamera || camera.isActiveCamera(sessionId, cameraId, epoch));
         if (!matchesCameraFence())
           return errorResponse("conflict", "The camera is not active for this session", 409);
+        // Only a desktop turns a shared camera.
+        if (searching)
+          return authenticated.kind === "admin" &&
+            camera.searching?.(sessionId, cameraId, epoch) === true
+            ? json({ ok: true })
+            : errorResponse("forbidden", "Desktop camera call required", 403);
         const authorizedMobileOwner = () =>
           authenticated.kind === "device" &&
           ledger.cameraSettings().cameraEnabled &&

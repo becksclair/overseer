@@ -39,6 +39,7 @@ async function setup(options: { camera?: boolean; call?: boolean } = {}) {
         stop: (_: string, cameraId: string) => void stopped.push(cameraId),
         closeConnection: (_: string, epoch: number) => void disconnected.push(epoch),
         closeAll() {},
+        searching: (_: string, cameraId: string) => on && cameraId === "0000-camera-a",
       },
       canStartCamera: (_sessionId, owner) => options.call !== false && owner === "desktop",
     }),
@@ -139,6 +140,27 @@ describe("camera route", () => {
     ]) {
       expect((await post(invalid)).status).toBe(400);
     }
+  });
+
+  test("only the desktop that has the camera on can say that it is searching", async () => {
+    const { port, request, epoch } = await setup();
+    const post = (headers: Record<string, string> = {}) =>
+      fetch(`http://127.0.0.1:${port}/v1/sessions/call-1/camera/searching`, {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer admin",
+          "x-client-id": "desktop-main",
+          "x-camera-id": "0000-camera-a",
+          "x-connection-epoch": String(epoch),
+          ...headers,
+        },
+      }).then(({ status }) => status);
+    expect(await post()).toBe(409);
+    await request("POST");
+    expect(await post()).toBe(200);
+    expect(await post({ "x-camera-id": "0000-camera-b" })).toBe(403);
+    expect(await post({ "x-connection-epoch": String(epoch + 1) })).toBe(403);
+    expect(await post({ Authorization: "Bearer phone" })).toBe(403);
   });
 
   test("splits the grayscale copy from the JPEG and takes the frame", async () => {

@@ -62,6 +62,13 @@ export interface CameraHost {
   identityHint(input: unknown): Promise<{ accepted: boolean }>;
   /** The page says where its verified owner is on a shared camera, or null when it lost them. */
   followSighting(input: unknown): void;
+  /** The page checked one picture for faces. */
+  followLook(input: unknown): void;
+  /**
+   * While the camera looks for its owner no picture goes out. This tells the daemon to keep the
+   * session open. Undefined when there is no search.
+   */
+  searching(): Promise<boolean> | undefined;
   /** The Follow button. */
   followSet(cameraId: unknown, on: unknown): Promise<void>;
   /** The page ended the session. Does nothing when it already ended. */
@@ -83,6 +90,8 @@ interface Session {
 }
 
 const IDENTITY_HINT_TIMEOUT_MS = 3_000;
+/** The page only sends a hint about a picture younger than 250 ms. The rest is for the way here. */
+const IDENTITY_HINT_AGE_MS = 500;
 
 const followEnd = (reason: unknown): CameraFollowEnd =>
   reason === "call-ended" || reason === "user" ? reason : "interrupted";
@@ -241,7 +250,10 @@ export function createCameraHost(
         sameConnection(ports.connection(), current.connection);
       if (!current?.stream || !valid()) return "ended";
       const image = await current.stream.read();
-      return valid() ? image : "ended";
+      if (!valid()) return "ended";
+      if (typeof image === "string" || !follow?.held(image.capturedAtMs ?? Date.now()))
+        return image;
+      return { ...image, held: true };
     },
     async frame(input) {
       const current = session;
@@ -252,6 +264,8 @@ export function createCameraHost(
         await stop("connection-changed");
         return "ended";
       }
+      // One from just before a search. It goes nowhere, and the camera is still fine.
+      if (follow?.searching(current.cameraId)) return "accepted";
       if (current.sending) return "failed";
       const abort = new AbortController();
       const share = current.stream?.activeShare();
@@ -290,6 +304,8 @@ export function createCameraHost(
         !current ||
         !ports.canShowCamera() ||
         (current.stream && !current.stream.activeShare()) ||
+        // It can be about a picture from a search that has just ended. The page tries again.
+        follow?.held(Date.now() - IDENTITY_HINT_AGE_MS) ||
         !input ||
         typeof input !== "object" ||
         Array.isArray(input)
@@ -364,14 +380,49 @@ export function createCameraHost(
       if (!current?.stream || current.cameraId !== cameraId) return;
       if (!sameConnection(ports.connection(), current.connection)) return;
       if (sighting === null) return follow?.see(current.cameraId, null);
-      const { box, capturedAtMs, verifiedAtMs } = (sighting ?? {}) as Record<string, unknown>;
+      const { box, capturedAtMs, verifiedAtMs, strongAtMs } = (sighting ?? {}) as Record<
+        string,
+        unknown
+      >;
       const face = faceBox(box);
       if (!face || !Number.isFinite(capturedAtMs) || !Number.isFinite(verifiedAtMs)) return;
       follow?.see(current.cameraId, {
         box: face,
         capturedAtMs: capturedAtMs as number,
         verifiedAtMs: verifiedAtMs as number,
+        ...(Number.isFinite(strongAtMs) ? { strongAtMs: strongAtMs as number } : {}),
       });
+    },
+
+    followLook(input) {
+      const { cameraId, capturedAtMs, faces } = (input ?? {}) as Record<string, unknown>;
+      const current = session;
+      if (!current?.stream || current.cameraId !== cameraId) return;
+      if (!sameConnection(ports.connection(), current.connection)) return;
+      if (!Number.isFinite(capturedAtMs) || !Number.isSafeInteger(faces)) return;
+      follow?.look(current.cameraId, {
+        capturedAtMs: capturedAtMs as number,
+        faces: faces as number,
+      });
+    },
+
+    searching() {
+      const current = session;
+      const looking = () => !!current && !!follow?.searching(current.cameraId);
+      if (!current || !looking()) return undefined;
+      const tell = async () => {
+        // The daemon takes a picture that is still on its way as the end of the search.
+        await current.sending?.done;
+        if (session !== current || !looking()) return session === current;
+        const { ok } = await ports.post({
+          endpoint: `${sessionEndpoint(current)}/searching`,
+          headers: cameraRequestHeaders(identityOf(current)),
+          body: new Uint8Array(),
+          signal: new AbortController().signal,
+        });
+        return ok;
+      };
+      return tell().catch(() => false);
     },
 
     async followSet(cameraId, on) {

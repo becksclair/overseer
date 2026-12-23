@@ -5,16 +5,39 @@
  * Cam Kontrol is the last word on who holds the motors. A lease that ends there is never taken
  * back without a new match, and a person who takes over ends following for the rest of the call.
  */
-import { createOwnerFollow, type OwnerFaceBox } from "@overseer/camera-vision";
+import {
+  createOwnerFollow,
+  createOwnerSearch,
+  type HeadAngles,
+  type OwnerFaceBox,
+} from "@overseer/camera-vision";
 
-/** `ready` waits for the owner's face. `paused` waits for the owner to press Follow again. */
-export type CameraFollowState = "unavailable" | "ready" | "following" | "paused";
+/**
+ * `ready` waits for the owner's face. `searching` turns the camera to find it, and the page sends
+ * no picture out meanwhile. `unfound` is `ready` after a search without a match. `paused` waits for
+ * the owner to press Follow again.
+ */
+export type CameraFollowState =
+  | "unavailable"
+  | "ready"
+  | "searching"
+  | "unfound"
+  | "following"
+  | "paused";
 
 /** Where the owner's face was. Times are epoch milliseconds. */
 export interface OwnerSighting {
   box: OwnerFaceBox;
   capturedAtMs: number;
   verifiedAtMs: number;
+  /** The last match that was good enough to give someone the mark. */
+  strongAtMs?: number;
+}
+
+/** One picture was checked for faces, whoever they are. */
+export interface CameraLook {
+  capturedAtMs: number;
+  faces: number;
 }
 
 /** Only `call-ended` may turn the camera's own Tracking back on. */
@@ -28,6 +51,8 @@ export interface CameraFollowPorts {
   /** Whether the owner already lets Overseer move this camera. */
   allowed(): Promise<boolean>;
   onState(cameraId: string, state: CameraFollowState, takenOver: boolean): void;
+  /** Where the head last saw the owner. Kept on this computer for the next search. */
+  place?: { read(): Promise<HeadAngles | undefined>; write(angles: HeadAngles): void };
   now(): number;
   sleep(ms: number): Promise<void>;
 }
@@ -41,12 +66,21 @@ const REST_AFTER_MS = 1_000;
 const PERMISSION_PERIOD_MS = 10_000;
 /** A check of the camera is good this long. */
 const CHECK_TTL_MS = 2_000;
+/** Nobody matched for this long at the start of a call, so the camera looks around. */
+const SEARCH_AFTER_MS = 2_000;
+/** A face in view gets more time to match first. */
+const SEARCH_AFTER_FACE_MS = 3_000;
 
 interface Lease {
   id: string;
   share: string;
+  /** Steers until the owner is found. */
+  search?: ReturnType<typeof createOwnerSearch>;
   control: ReturnType<typeof createOwnerFollow>;
   magnification: number;
+  aimed: HeadAngles;
+  /** Where the head was when it last saw the owner. */
+  place?: HeadAngles;
   /** A new face position arrived since the last aim. */
   fresh?: boolean;
   wake?: () => void;
@@ -65,9 +99,13 @@ interface Run {
   /** The camera was free then. Only a match from after that counts. */
   freeAt?: number;
   retryAt: number;
+  /** Nobody has matched yet since the call or Follow began. The first look of that wait. */
+  waiting?: { since?: number };
   starting?: Promise<void>;
   /** Turning following off takes this away, so a takeover already on its way is given back. */
   attempt?: symbol;
+  /** The face profile is gone. The page can still report matches with it for a moment. */
+  forgotten?: boolean;
   ended?: CameraFollowEnd;
 }
 
@@ -84,9 +122,15 @@ export function createCameraFollow(ports: CameraFollowPorts) {
   let enabled = true;
   /** The call in which the owner stopped following or took the camera. */
   let pausedCall: string | undefined;
+  /** The call in which the owner was seen or searched for. A camera that restarts does not search. */
+  let searchedCall: string | undefined;
+  /** Pictures from until then were taken during a search. */
+  let heldUntil = -Infinity;
 
   const show = (current: Run, state: CameraFollowState, takenOver = false) => {
     if (run !== current || current.state === state) return;
+    if (current.forgotten && state !== "unavailable") return;
+    if (current.state === "searching") heldUntil = ports.now();
     current.state = state;
     ports.onState(current.cameraId, state, takenOver);
   };
@@ -102,6 +146,7 @@ export function createCameraFollow(ports: CameraFollowPorts) {
     current.owned = undefined;
     if (!lease) return;
     lease.wake?.();
+    if (lease.place) ports.place?.write(lease.place);
     if (
       current.ended === "call-ended" &&
       mode === "tracking" &&
@@ -120,7 +165,8 @@ export function createCameraFollow(ports: CameraFollowPorts) {
   }
 
   const paused = (current: Run) => pausedCall === current.callId;
-  const active = (current: Run) => run === current && !current.ended && enabled && !paused(current);
+  const active = (current: Run) =>
+    run === current && !current.ended && !current.forgotten && enabled && !paused(current);
 
   function retry(current: Run, ms: number) {
     current.freeAt = undefined;
@@ -154,7 +200,8 @@ export function createCameraFollow(ports: CameraFollowPorts) {
     current.freeAt = ports.now();
   }
 
-  async function start(current: Run, sighting: OwnerSighting) {
+  /** Takes the camera to follow `sighting`, or without one to look for the owner. */
+  async function start(current: Run, sighting?: OwnerSighting) {
     const share = current.share();
     if (!share) return retry(current, 500);
     if (
@@ -163,24 +210,33 @@ export function createCameraFollow(ports: CameraFollowPorts) {
       ports.now() - current.freeAt > CHECK_TTL_MS
     )
       return check(current, share);
-    if (sighting.verifiedAtMs < current.freeAt) return;
+    if (sighting && sighting.verifiedAtMs < current.freeAt) return;
 
     const attempt = Symbol("takeover");
     current.attempt = attempt;
+    const last = sighting ? undefined : await ports.place?.read().catch(() => undefined);
+    if (!sighting) {
+      if (current.attempt !== attempt || !active(current)) return;
+      // The page holds the pictures back before the camera can move.
+      show(current, "searching");
+    }
     const reply = await ports.request(
       { op: "follow", session: share, action: "begin" },
       MODE_TIMEOUT_MS,
     );
     if (reply.ok !== true) {
       if (byHand(endReason(reply))) return void pause(current, true);
+      if (!sighting) show(current, "ready");
       return retry(current, 2_000);
     }
     const { pan, tilt } = reply;
+    const angles = { pan: Number(pan), tilt: Number(tilt) };
     const lease: Lease = {
       id: text(reply.follow),
       share,
-      control: createOwnerFollow({ pan: Number(pan), tilt: Number(tilt) }),
+      control: createOwnerFollow(angles),
       magnification: finite(reply.magnification) ? reply.magnification : 0,
+      aimed: angles,
     };
     current.suspended = undefined;
     // The call can end, or the owner can stop following, while the camera changes mode.
@@ -190,16 +246,54 @@ export function createCameraFollow(ports: CameraFollowPorts) {
     }
     if (!active(current) || !finite(pan) || !finite(tilt)) {
       await release(current, lease, text(reply.mode));
+      if (!sighting && active(current)) show(current, "ready");
       return retry(current, 5_000);
     }
     current.owned ??= { mode: text(reply.mode) };
     current.lease = lease;
-    show(current, "following");
+    // They can match while the camera changes mode.
+    if (sighting || !current.waiting) show(current, "following");
+    else {
+      settle(current);
+      lease.search = createOwnerSearch({
+        start: angles,
+        now: ports.now(),
+        magnification: Math.max(1, lease.magnification),
+        ...(last ? { last } : {}),
+      });
+    }
     void steer(current, lease).catch(() => lost(current, lease, ""));
+  }
+
+  /** The owner was seen or searched for. Only the Follow button starts a search after that. */
+  function settle(current: Run) {
+    searchedCall = current.callId;
+    current.waiting = undefined;
+  }
+
+  /**
+   * The round is over without a match, and the camera is back where it was. The lease stayed in use
+   * until permission was clear, so anything that ends following has also stopped this.
+   */
+  function unfound(current: Run, lease: Lease, tracking: boolean) {
+    current.lease = undefined;
+    current.owned = undefined;
+    show(current, "unfound");
+    const last = tracking
+      ? follow(lease, "tracking", MODE_TIMEOUT_MS)
+      : follow(lease, "end", AIM_TIMEOUT_MS);
+    begin(
+      current,
+      last.then((reply) => {
+        if (reply && byHand(endReason(reply))) return pause(current, true);
+        retry(current, 0);
+      }),
+    );
   }
 
   function lost(current: Run, lease: Lease, reason: string) {
     if (current.lease !== lease) return;
+    if (lease.place) ports.place?.write(lease.place);
     current.lease = undefined;
     if (byHand(reason)) return void pause(current, true);
     if (reason === "inspection") {
@@ -213,13 +307,17 @@ export function createCameraFollow(ports: CameraFollowPorts) {
   }
 
   async function steer(current: Run, lease: Lease) {
-    const { control } = lease;
     let last: { pan: number; tilt: number } | undefined;
     let movedAt = ports.now();
     let checkedAt = ports.now();
+    /** Whether a fruitless search may give Tracking back. */
+    let tracking: boolean | undefined;
+    let asked = false;
     while (current.lease === lease) {
       lease.fresh = false;
+      const control = lease.search ?? lease.control;
       const goal = control.step(ports.now());
+      lease.aimed = goal;
       if (goal.pan !== last?.pan || goal.tilt !== last.tilt) movedAt = ports.now();
       last = goal;
       const reply = await ports.request(
@@ -246,6 +344,17 @@ export function createCameraFollow(ports: CameraFollowPorts) {
         control.measured("tilt", now - reply.tilt_age_ms, reply.tilt);
       if (finite(reply.magnification)) lease.magnification = reply.magnification;
       if (control.unexpected(now)) return void pause(current, true);
+      if (lease.search?.done()) {
+        if (current.owned?.mode !== "tracking") tracking = false;
+        if (tracking !== undefined) return unfound(current, lease, tracking);
+        if (!asked) {
+          asked = true;
+          void ports
+            .allowed()
+            .catch(() => false)
+            .then((allowed) => (tracking = allowed));
+        }
+      }
       if (now - checkedAt > PERMISSION_PERIOD_MS) {
         checkedAt = now;
         void ports
@@ -257,7 +366,7 @@ export function createCameraFollow(ports: CameraFollowPorts) {
             unavailable(current, PERMISSION_PERIOD_MS);
           });
       }
-      if (now - movedAt < REST_AFTER_MS) await ports.sleep(AIM_PERIOD_MS);
+      if (lease.search || now - movedAt < REST_AFTER_MS) await ports.sleep(AIM_PERIOD_MS);
       else if (!lease.fresh)
         await Promise.race([
           ports.sleep(REST_PERIOD_MS),
@@ -266,19 +375,65 @@ export function createCameraFollow(ports: CameraFollowPorts) {
     }
   }
 
+  function begin(current: Run, step: Promise<void>) {
+    current.starting = step
+      .catch(() => {
+        if (current.state === "searching") show(current, "ready");
+        retry(current, 5_000);
+      })
+      .finally(() => {
+        current.starting = undefined;
+      });
+  }
+
   return {
     open(input: { cameraId: string; callId: string; share(): string | undefined }) {
       run = { ...input, retryAt: 0 };
       if (pausedCall !== input.callId) pausedCall = undefined;
+      if (searchedCall !== input.callId) run.waiting = {};
+    },
+
+    /** The camera turns to find the owner, and no picture may go out. */
+    searching: (cameraId: string) => run?.cameraId === cameraId && run.state === "searching",
+
+    /** A picture from then has to stay on this computer, also when it arrives after the search. */
+    held: (capturedAtMs: number) => run?.state === "searching" || capturedAtMs <= heldUntil,
+
+    /** Every picture that was checked, with or without a face. */
+    look(cameraId: string, { capturedAtMs, faces }: CameraLook) {
+      const current = run;
+      if (!current || current.cameraId !== cameraId || current.forgotten) return;
+      current.lease?.search?.look(capturedAtMs, faces);
+      const { waiting } = current;
+      const waited = waiting ? capturedAtMs - (waiting.since ??= capturedAtMs) : 0;
+      if (current.lease || current.starting || !enabled || ports.now() < current.retryAt) return;
+      // The Follow button has to be there before the owner is in view.
+      if (!current.state || current.state === "unavailable") {
+        const share = current.share();
+        if (share) begin(current, check(current, share));
+      } else if (
+        waiting &&
+        !paused(current) &&
+        waited >= (faces ? SEARCH_AFTER_FACE_MS : SEARCH_AFTER_MS)
+      )
+        begin(current, start(current));
     },
 
     /** Null means the match is gone. The head then holds its position. */
     see(cameraId: string, sighting: OwnerSighting | null) {
       const current = run;
-      if (!current || current.cameraId !== cameraId) return;
+      if (!current || current.cameraId !== cameraId || current.forgotten) return;
       const now = ports.now();
       const { lease } = current;
+      if (sighting && !lease) settle(current);
+      if (lease?.search) {
+        if (!sighting || !lease.search.match(sighting.strongAtMs ?? 0)) return;
+        lease.search = undefined;
+        lease.control = createOwnerFollow(lease.aimed);
+        show(current, "following");
+      }
       if (lease) {
+        if (sighting) lease.place = lease.aimed;
         if (!sighting) lease.control.lost(now);
         else if (lease.magnification > 0)
           lease.control.see(sighting.box, sighting.capturedAtMs, now, lease.magnification);
@@ -291,11 +446,7 @@ export function createCameraFollow(ports: CameraFollowPorts) {
         !current.starting &&
         now >= current.retryAt
       )
-        current.starting = start(current, sighting)
-          .catch(() => retry(current, 5_000))
-          .finally(() => {
-            current.starting = undefined;
-          });
+        begin(current, start(current, sighting));
     },
 
     /** The Follow button. Resuming waits for a new match and starts a new period of ownership. */
@@ -303,8 +454,9 @@ export function createCameraFollow(ports: CameraFollowPorts) {
       const current = run;
       if (!current || current.cameraId !== cameraId) return;
       if (!on) return pause(current, false);
-      if (!paused(current)) return;
+      if (!paused(current) && current.state !== "unfound") return;
       pausedCall = undefined;
+      current.waiting = {};
       retry(current, 0);
       show(current, "ready");
     },
@@ -321,10 +473,27 @@ export function createCameraFollow(ports: CameraFollowPorts) {
       await release(current, current.lease);
     },
 
+    /** The face profile is gone, and with it the owner's last place. */
+    async forget() {
+      const current = run;
+      if (!current) return;
+      current.forgotten = true;
+      current.attempt = current.waiting = undefined;
+      if (current.lease) current.lease.place = undefined;
+      show(current, "unavailable");
+      await release(current, current.lease);
+    },
+
+    /** There is a face profile again. */
+    enrolled() {
+      if (run) run.forgotten = false;
+    },
+
     async close(cameraId: string, end: CameraFollowEnd) {
       const current = run;
       if (!current || current.cameraId !== cameraId) return;
       current.ended = end;
+      if (current.state === "searching") heldUntil = ports.now();
       if (end === "user") pausedCall = current.callId;
       run = undefined;
       await Promise.all([release(current, current.lease), current.starting]);
