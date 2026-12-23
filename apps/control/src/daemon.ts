@@ -40,6 +40,7 @@ import { BrainSubagentCoordinator } from "./brain-subagents.ts";
 import { DeferredToolRegistry } from "./brain-tool-search.ts";
 import { NodeReplWorkerPool } from "./node-repl-worker.ts";
 import { WorkGraphProjector, type WorkGraphCodingThreadStatus } from "./work-graph.ts";
+import { PluginAutoUpdater } from "./plugin-auto-update.ts";
 import { PluginManager } from "./plugin-manager.ts";
 import { ConnectorEventDispatcher } from "./connector-event-dispatcher.ts";
 import { ConnectorEventManager } from "./connector-event-manager.ts";
@@ -883,6 +884,12 @@ async function startDaemon(
     secretPlane: onePassword,
     connectorEvents,
     onPluginInvalidated: (pluginName) => brainSubagents.closeForPlugin(pluginName),
+    busyReason: (pluginName) =>
+      voice?.hasActiveCall()
+        ? "Waiting for the current call to end."
+        : brainSubagents.isPluginBusy(pluginName)
+          ? "Waiting for the current task to finish."
+          : undefined,
     resolveOAuthCallbackOrigin: async () => {
       try {
         return await resolveEnrollmentOrigin(true);
@@ -974,6 +981,7 @@ async function startDaemon(
         | "notifyAnalysisReadoutReady"
         | "handleSilentVisualDelegation"
         | "activeOpenAiProviderSessionId"
+        | "hasActiveCall"
         | "singleActiveOpenAiSessionId"
         | "broadcastCallCostUpdated"
         | "foregroundTaskSnapshot"
@@ -1844,6 +1852,12 @@ async function startDaemon(
   connectorEvents.start();
   const stopWhatsApp = startWhatsAppSubscriptions(ledger, connectorEvents, pluginManager);
   whatsappAudio.start();
+  const pluginAutoUpdater = new PluginAutoUpdater({
+    manager: pluginManager,
+    stateStore: ledger.plugins,
+    onError: (error) => console.error("Plugin update check failed:", errorMessage(error)),
+  });
+  pluginAutoUpdater.start();
 
   if (enrollmentQr) {
     const origin = enrollmentQr.origin
@@ -1935,7 +1949,11 @@ async function startDaemon(
       await stopHindsight();
     } finally {
       try {
-        await Promise.all([connectorEventDispatcher.close(), connectorEvents.close()]);
+        await Promise.all([
+          pluginAutoUpdater.close(),
+          connectorEventDispatcher.close(),
+          connectorEvents.close(),
+        ]);
       } finally {
         try {
           await runtime.close();

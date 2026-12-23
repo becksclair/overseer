@@ -1,5 +1,11 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
+import {
+  pluginAppliedUpdateSchema,
+  pluginPendingUpdateSchema,
+  type PluginAppliedUpdate,
+  type PluginPendingUpdate,
+} from "@overseer/protocol";
 import { z } from "zod";
 import { canonicalJson } from "./portable-mcp-target.ts";
 
@@ -63,6 +69,13 @@ export type PluginMarketplaceRecord = {
   builtin: boolean;
   cachedCatalogJson: string | null;
   refreshedAt: string | null;
+  checkedAt: string | null;
+  checkError: string | null;
+};
+
+export type PluginUpdateRecord = {
+  applied?: PluginAppliedUpdate;
+  pending?: PluginPendingUpdate;
 };
 
 export type CachedMcpCatalogRecord = {
@@ -113,6 +126,26 @@ export function migratePluginStateStore(database: Database): void {
     .run(DEFAULT_MARKETPLACE_ID, DEFAULT_MARKETPLACE_NAME, DEFAULT_MARKETPLACE_URL);
 }
 
+/** Schema 75: what automatic updates did, what they are waiting for, and when they last looked. */
+export function migratePluginUpdates(database: Database): void {
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS plugin_updates (
+      plugin TEXT PRIMARY KEY,
+      applied_json TEXT CHECK (applied_json IS NULL OR json_valid(applied_json)),
+      pending_json TEXT CHECK (pending_json IS NULL OR json_valid(pending_json))
+    ) STRICT;
+  `);
+  const columns = database
+    .query<{ name: string }, []>("PRAGMA table_info(plugin_marketplaces)")
+    .all();
+  if (!columns.some((column) => column.name === "checked_at"))
+    database.exec(`
+      ALTER TABLE plugin_marketplaces ADD COLUMN checked_at TEXT;
+      ALTER TABLE plugin_marketplaces ADD COLUMN check_error TEXT;
+      UPDATE plugin_marketplaces SET checked_at = refreshed_at;
+    `);
+}
+
 type InstallationRow = {
   plugin: string;
   enabled: number;
@@ -129,6 +162,8 @@ type MarketplaceRow = {
   builtin: number;
   cached_catalog_json: string | null;
   refreshed_at: string | null;
+  checked_at: string | null;
+  check_error: string | null;
 };
 
 type CacheRow = {
@@ -164,6 +199,8 @@ function mapMarketplace(row: MarketplaceRow): PluginMarketplaceRecord {
     builtin: row.builtin === 1,
     cachedCatalogJson: row.cached_catalog_json,
     refreshedAt: row.refreshed_at,
+    checkedAt: row.checked_at,
+    checkError: row.check_error,
   };
 }
 
@@ -242,13 +279,57 @@ export class PluginStateStore {
     this.database.transaction(() => {
       this.database.run("DELETE FROM plugin_installations WHERE plugin = ?", [plugin]);
       this.database.run("DELETE FROM portable_mcp_tool_cache WHERE plugin = ?", [plugin]);
+      this.clearUpdate(plugin);
     })();
+  }
+
+  listUpdates(): Map<string, PluginUpdateRecord> {
+    const rows = this.database
+      .query<{ plugin: string; applied_json: string | null; pending_json: string | null }, []>(
+        "SELECT plugin, applied_json, pending_json FROM plugin_updates",
+      )
+      .all();
+    return new Map(
+      rows.map((row) => [
+        row.plugin,
+        {
+          ...(row.applied_json && {
+            applied: pluginAppliedUpdateSchema.parse(JSON.parse(row.applied_json)),
+          }),
+          ...(row.pending_json && {
+            pending: pluginPendingUpdateSchema.parse(JSON.parse(row.pending_json)),
+          }),
+        },
+      ]),
+    );
+  }
+
+  /** Record an automatic update. Whatever was pending is now installed. */
+  saveAppliedUpdate(plugin: string, applied: PluginAppliedUpdate): void {
+    this.database.run(
+      `INSERT INTO plugin_updates (plugin, applied_json) VALUES (?, ?)
+       ON CONFLICT (plugin) DO UPDATE SET applied_json = excluded.applied_json, pending_json = NULL`,
+      [plugin, JSON.stringify(applied)],
+    );
+  }
+
+  savePendingUpdate(plugin: string, pending: PluginPendingUpdate | undefined): void {
+    this.database.run(
+      `INSERT INTO plugin_updates (plugin, pending_json) VALUES (?, ?)
+       ON CONFLICT (plugin) DO UPDATE SET pending_json = excluded.pending_json`,
+      [plugin, pending ? JSON.stringify(pending) : null],
+    );
+  }
+
+  /** Forget update history that no longer describes what is on disk. */
+  clearUpdate(plugin: string): void {
+    this.database.run("DELETE FROM plugin_updates WHERE plugin = ?", [plugin]);
   }
 
   listMarketplaces(): PluginMarketplaceRecord[] {
     return this.database
       .query<MarketplaceRow, []>(
-        `SELECT id, name, url, builtin, cached_catalog_json, refreshed_at
+        `SELECT id, name, url, builtin, cached_catalog_json, refreshed_at, checked_at, check_error
          FROM plugin_marketplaces ORDER BY builtin DESC, name ASC, id ASC`,
       )
       .all()
@@ -258,7 +339,7 @@ export class PluginStateStore {
   getMarketplace(id: string): PluginMarketplaceRecord | undefined {
     const row = this.database
       .query<MarketplaceRow, [string]>(
-        `SELECT id, name, url, builtin, cached_catalog_json, refreshed_at
+        `SELECT id, name, url, builtin, cached_catalog_json, refreshed_at, checked_at, check_error
          FROM plugin_marketplaces WHERE id = ?`,
       )
       .get(id);
@@ -279,8 +360,10 @@ export class PluginStateStore {
            name = excluded.name,
            url = excluded.url,
            cached_catalog_json = CASE WHEN ? THEN NULL ELSE plugin_marketplaces.cached_catalog_json END,
-           refreshed_at = CASE WHEN ? THEN NULL ELSE plugin_marketplaces.refreshed_at END`,
-        [input.id, input.name, input.url, urlChanged ? 1 : 0, urlChanged ? 1 : 0],
+           refreshed_at = CASE WHEN ? THEN NULL ELSE plugin_marketplaces.refreshed_at END,
+           checked_at = CASE WHEN ? THEN NULL ELSE plugin_marketplaces.checked_at END,
+           check_error = CASE WHEN ? THEN NULL ELSE plugin_marketplaces.check_error END`,
+        [input.id, input.name, input.url, ...Array<number>(4).fill(urlChanged ? 1 : 0)],
       );
       return this.getMarketplace(input.id)!;
     })();
@@ -292,8 +375,18 @@ export class PluginStateStore {
     refreshedAt = new Date().toISOString(),
   ): void {
     this.database.run(
-      `UPDATE plugin_marketplaces SET cached_catalog_json = ?, refreshed_at = ? WHERE id = ?`,
-      [catalogJson, refreshedAt, id],
+      `UPDATE plugin_marketplaces
+       SET cached_catalog_json = ?, refreshed_at = ?, checked_at = ?, check_error = NULL
+       WHERE id = ?`,
+      [catalogJson, refreshedAt, refreshedAt, id],
+    );
+  }
+
+  /** The last good catalog stays in place when a check fails. */
+  saveMarketplaceCheckError(id: string, error: string, now = new Date().toISOString()): void {
+    this.database.run(
+      "UPDATE plugin_marketplaces SET checked_at = ?, check_error = ? WHERE id = ?",
+      [now, error.slice(0, 400), id],
     );
   }
 

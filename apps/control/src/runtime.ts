@@ -8536,17 +8536,24 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     service.broadcastWorkGraphChanged(snapshot.sessionId, snapshot);
     updatePointerIndex(snapshot.sessionId);
   });
+  const notedPluginBriefs = new WeakMap<OpenAiConnection, string>();
+  /** Marketplace checks change plugin state every hour. Tell a call only what it has not heard. */
+  function notePlugins(voiceSessionId: string, connection: OpenAiConnection, brief: string) {
+    if (notedPluginBriefs.get(connection) === brief) return;
+    const noted = options.openAiRealtime?.noteWatch?.({
+      voiceSessionId,
+      providerSessionId: connection.providerSessionId,
+      key: "plugins",
+      brief,
+    });
+    if (noted) notedPluginBriefs.set(connection, brief);
+  }
   const unsubscribePlugins = options.plugins?.onChange((snapshot, brief) => {
     service.broadcastPluginsChanged(snapshot.fingerprint);
     for (const [voiceSessionId, connection] of openAiConnections) {
       if (connection.state !== "ready" || sessionTrustTier(voiceSessionId) !== "owner") continue;
       if (!isPhoneCallSessionId(voiceSessionId)) {
-        options.openAiRealtime?.noteWatch?.({
-          voiceSessionId,
-          providerSessionId: connection.providerSessionId,
-          key: "plugins",
-          brief,
-        });
+        notePlugins(voiceSessionId, connection, brief);
         continue;
       }
       void options
@@ -8558,12 +8565,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             sessionTrustTier(voiceSessionId) !== "owner"
           )
             return;
-          options.openAiRealtime?.noteWatch?.({
-            voiceSessionId,
-            providerSessionId: connection.providerSessionId,
-            key: "plugins",
-            brief: phoneCallBrief,
-          });
+          notePlugins(voiceSessionId, connection, phoneCallBrief);
         })
         .catch((error: unknown) => options.onError?.(error));
     }
@@ -10501,12 +10503,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (!hasEnabled) return;
     if (closing || openAiConnections.get(sessionId) !== connection || connection.state !== "ready")
       return;
-    options.openAiRealtime.noteWatch({
-      voiceSessionId: sessionId,
-      providerSessionId: connection.providerSessionId,
-      key: "plugins",
-      brief,
-    });
+    notePlugins(sessionId, connection, brief);
   }
 
   async function enrichCall(
@@ -12031,6 +12028,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         const creating = creatingOpenAiCalls.get(voiceSessionId);
         if (creating) creating.earlySpeech = providerSessionId;
       }
+    },
+    /** Whether any voice or phone call is connected or connecting. */
+    hasActiveCall(): boolean {
+      return (
+        creatingOpenAiCalls.size > 0 ||
+        [...openAiConnections.values()].some((connection) => connection.state === "ready")
+      );
     },
     activeOpenAiProviderSessionId(sessionId: string): string | undefined {
       const voice = openAiConnections.get(sessionId);

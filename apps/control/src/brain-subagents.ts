@@ -767,6 +767,16 @@ export class BrainSubagentCoordinator {
     }
   }
 
+  /** Whether closing this plugin's subagents now would interrupt a running or starting one. */
+  isPluginBusy(pluginName: string): boolean {
+    return (
+      this.#reservedSpawnsBySession.size > 0 ||
+      [...this.#live.values()].some(
+        (entry) => entry.activeRun !== undefined && entry.plugins.includes(pluginName),
+      )
+    );
+  }
+
   async closeForPlugin(pluginName: string): Promise<void> {
     this.invalidatePluginInventory();
     this.#pluginCloseEpoch.set(pluginName, (this.#pluginCloseEpoch.get(pluginName) ?? 0) + 1);

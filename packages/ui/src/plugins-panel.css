@@ -222,6 +222,34 @@
   color: var(--t3-foreground-muted);
 }
 
+.plugin-update {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  padding: 0.55rem 0.7rem;
+  border-radius: 0.65rem;
+  border: 1px solid var(--t3-border);
+  background: var(--t3-card);
+  font-size: 0.8rem;
+}
+
+.plugin-update[data-update-state="failed"] {
+  border-color: var(--t3-danger-border);
+}
+
+.plugin-update__copy {
+  flex: 1 1 12rem;
+  min-width: 0;
+}
+
+.plugin-update__copy p {
+  margin: 0.15rem 0 0;
+  color: var(--t3-foreground-secondary);
+  overflow-wrap: anywhere;
+}
+
 .plugin-servers {
   display: flex;
   flex-direction: column;
@@ -325,6 +353,14 @@
   display: block;
   font-size: 0.73rem;
   color: var(--t3-foreground-muted);
+  overflow-wrap: anywhere;
+}
+
+.marketplace-card__error {
+  display: block;
+  margin-top: 0.2rem;
+  font-size: 0.75rem;
+  color: var(--t3-danger-foreground);
   overflow-wrap: anywhere;
 }
 

@@ -334,6 +334,7 @@ export class PortableMcpPool {
   readonly #allConnecting = new Set<Promise<PooledConnection>>();
   readonly #evictEpoch = new Map<string, number>();
   readonly #pluginEvictEpoch = new Map<string, number>();
+  readonly #activeWork = new Map<string, number>();
   #closed = false;
 
   constructor(options: PortableMcpPoolOptions) {
@@ -350,6 +351,22 @@ export class PortableMcpPool {
     this.#secretPlane = options.secretPlane;
     this.#protectSecret = options.protectSecret;
     this.#eventCache = options.eventCache;
+  }
+
+  /** Whether a tool call (including one awaiting approval) or a new subscription is in progress. */
+  hasActiveWork(plugin: string): boolean {
+    return this.#activeWork.has(plugin);
+  }
+
+  async #trackWork<T>(plugin: string, work: () => Promise<T>): Promise<T> {
+    this.#activeWork.set(plugin, (this.#activeWork.get(plugin) ?? 0) + 1);
+    try {
+      return await work();
+    } finally {
+      const remaining = this.#activeWork.get(plugin)! - 1;
+      if (remaining > 0) this.#activeWork.set(plugin, remaining);
+      else this.#activeWork.delete(plugin);
+    }
   }
 
   /** Read the cached model-visible tool catalog without opening a network or stdio connection. */
@@ -503,13 +520,18 @@ export class PortableMcpPool {
    * Immediately registers `delivery.secret` for diagnostic scrubbing and guarantees the secret
    * never appears in thrown errors.
    */
-  async subscribeEvent(
+  subscribeEvent(
     id: PortableMcpServerId,
     params: PortableMcpSubscribeEventParams,
-    options: {
-      signal?: AbortSignal;
-      timeoutMs?: number;
-    } = {},
+    options: { signal?: AbortSignal; timeoutMs?: number } = {},
+  ): Promise<PortableMcpSubscribeEventResult> {
+    return this.#trackWork(id.plugin, () => this.#subscribeEvent(id, params, options));
+  }
+
+  async #subscribeEvent(
+    id: PortableMcpServerId,
+    params: PortableMcpSubscribeEventParams,
+    options: { signal?: AbortSignal; timeoutMs?: number },
   ): Promise<PortableMcpSubscribeEventResult> {
     const secret = typeof params?.delivery?.secret === "string" ? params.delivery.secret : "";
     if (secret) {
@@ -800,6 +822,15 @@ export class PortableMcpPool {
       /** Return an embedded file. Off by default so its bytes never reach a model. */
       includeFile?: boolean;
     } = {},
+  ): Promise<PortableMcpCallOutcome> {
+    return this.#trackWork(id.plugin, () => this.#callTool(id, toolName, input, options));
+  }
+
+  async #callTool(
+    id: PortableMcpServerId,
+    toolName: string,
+    input: unknown,
+    options: NonNullable<Parameters<PortableMcpPool["callTool"]>[3]>,
   ): Promise<PortableMcpCallOutcome> {
     const parsedArgs = argsSchema.safeParse(input ?? {});
     if (!parsedArgs.success) throw new PortableMcpError("MCP arguments must be a JSON object.");

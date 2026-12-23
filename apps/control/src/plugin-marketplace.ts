@@ -38,7 +38,11 @@ import type { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import { disconnectPortableMcpOAuth } from "./portable-mcp-oauth.ts";
 import { resolvePortableMcpTarget, remoteTarget, fingerprint } from "./portable-mcp-target.ts";
 import { manifestPaths } from "./portable-plugins-schema.ts";
-import { discoverPortablePluginPackages, readPortablePluginManifest } from "./portable-plugins.ts";
+import {
+  discoverPortablePluginPackages,
+  readPortablePluginManifest,
+  type DiscoveredPortablePluginPackage,
+} from "./portable-plugins.ts";
 
 export class PluginMarketplaceError extends Error {
   constructor(message: string) {
@@ -61,6 +65,12 @@ function isValidGitHubRef(ref: string): boolean {
     return false;
   if (ref.startsWith("/") || ref.endsWith("/")) return false;
   return !ref.split("/").some((part) => part === "" || part === "." || part === "..");
+}
+
+/** A caller's cancellation never replaces the network timeout. */
+function withTimeout(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 
 const marketplacePluginSourceSchema = z.discriminatedUnion("source", [
@@ -364,7 +374,7 @@ async function downloadHttpsArchive(
         ? { authorization: `Bearer ${githubToken}`, "user-agent": "overseer-plugin-installer" }
         : undefined;
     const response = await fetchFn(current.href, {
-      signal: signal ?? AbortSignal.timeout(30_000),
+      signal: withTimeout(signal, 30_000),
       redirect: "manual",
       ...(headers ? { headers } : {}),
     });
@@ -460,7 +470,7 @@ export async function fetchMarketplaceCatalog(
     for (const candidate of candidates) {
       const candidateUrl = new URL(candidate);
       const response = await fetchFn(candidate, {
-        signal: options.signal ?? AbortSignal.timeout(15_000),
+        signal: withTimeout(options.signal, 15_000),
         redirect: "error",
         ...(token ? { headers: githubHeaders(candidateUrl, token) } : {}),
       });
@@ -610,6 +620,7 @@ export type FullPluginInstallOptions = {
   stateDirectory: string;
   stateStore: PluginStateStore;
   grants: PortableMcpGrants;
+  /** Defaults to the current state when replacing, otherwise to enabled. */
   enable?: boolean;
   permissionTier?: PluginPermissionTier;
   replace?: boolean;
@@ -620,7 +631,13 @@ export type FullPluginInstallOptions = {
   treatAsArchive?: boolean;
   fetchFn?: typeof fetch;
   signal?: AbortSignal;
-  onBeforeReplace?: (pluginName: string, unchanged: ReadonlySet<string>) => Promise<void> | void;
+  /** Runs on the validated package before the installed one is touched. Throw to keep the old one. */
+  onBeforeReplace?: (
+    pluginName: string,
+    unchanged: ReadonlySet<string>,
+    staged: DiscoveredPortablePluginPackage,
+    source: PluginInstallSource,
+  ) => Promise<void> | void;
 };
 
 export type FullPluginInstallResult = {
@@ -739,6 +756,11 @@ export async function installFullPluginPackage(
       throw new PluginMarketplaceError(`Plugin "${pluginName}" is already installed.`);
     }
 
+    const enable =
+      options.enable ??
+      (exists ? options.stateStore.getInstallation(pluginName)?.enabled : undefined) ??
+      true;
+
     // Validate components inside staging, then swap atomically with rollback backup if replacing.
     const stagingVerifyRoot = await mkdtemp(join(realRoot, ".overseer-verify-"));
     try {
@@ -751,7 +773,7 @@ export async function installFullPluginPackage(
       }
       if (exists) {
         const unchanged = new Set<string>();
-        if (options.enable !== false) {
+        if (enable) {
           for (const { name, declaration } of stagedPkg.components.mcpServers) {
             if (declaration.type !== "streamable-http") continue;
             const grant = options.grants.get({ plugin: pluginName, server: name });
@@ -761,7 +783,7 @@ export async function installFullPluginPackage(
               unchanged.add(name);
           }
         }
-        await options.onBeforeReplace?.(pluginName, unchanged);
+        await options.onBeforeReplace?.(pluginName, unchanged, stagedPkg, sourceMetadata);
         backupDir = await mkdtemp(join(realRoot, ".overseer-backup-"));
         await rename(destination, join(backupDir, pluginName));
         backedUpDestination = destination;
@@ -779,7 +801,6 @@ export async function installFullPluginPackage(
       throw new PluginMarketplaceError(`Installed plugin "${pluginName}" failed validation.`);
     }
 
-    const enable = options.enable ?? true;
     const resolvedServers: { name: string; revision: string }[] = [];
     const serverNames: string[] = [];
     for (const server of pkg.components.mcpServers) {
@@ -898,7 +919,7 @@ async function trySelectiveGitHubDownload(
     `https://api.github.com/repos/${owner}/${repo}/git/trees/${encodeURIComponent(ref)}?recursive=1`,
   );
   const treeRes = await fetchFn(treeUrl.href, {
-    signal: signal ?? AbortSignal.timeout(15_000),
+    signal: withTimeout(signal, 15_000),
     redirect: "error",
     headers: githubHeaders(treeUrl, token, "application/vnd.github+json"),
   });
@@ -953,7 +974,7 @@ async function trySelectiveGitHubDownload(
           `https://raw.githubusercontent.com/${owner}/${repo}/${encodeURIComponent(downloadRef)}/${encodedPath}`,
         );
         const res = await fetchFn(rawUrl.href, {
-          signal: signal ?? AbortSignal.timeout(20_000),
+          signal: withTimeout(signal, 20_000),
           redirect: "error",
           headers: githubHeaders(rawUrl, token),
         });

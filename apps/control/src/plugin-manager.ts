@@ -13,6 +13,7 @@ import {
   type PluginOAuthStartRequest,
   type PluginOAuthStartResponse,
   type PluginOAuthStatus,
+  type PluginPendingUpdate,
   type PluginPermissionRequest,
   type PluginSecretAccessRequest,
   type PluginServerSummary,
@@ -37,7 +38,7 @@ import {
   PluginMarketplaceError,
   uninstallFullPluginPackage,
 } from "./plugin-marketplace.ts";
-import type { PluginStateStore } from "./plugin-state-store.ts";
+import type { PluginInstallSource, PluginStateStore } from "./plugin-state-store.ts";
 import type { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import {
   disconnectPortableMcpOAuth,
@@ -49,7 +50,11 @@ import {
   type OAuthConnectSession,
 } from "./portable-mcp-oauth.ts";
 import { evaluatePluginToolPermission, type PortableMcpPool } from "./portable-mcp-pool.ts";
-import { PortableMcpError, resolvePortableMcpTarget } from "./portable-mcp-target.ts";
+import {
+  canonicalJson,
+  PortableMcpError,
+  resolvePortableMcpTarget,
+} from "./portable-mcp-target.ts";
 import {
   discoverPortablePluginPackages,
   type DiscoveredPortablePluginPackage,
@@ -75,6 +80,70 @@ export class PluginManagerError extends Error {
   }
 }
 
+/** An automatic update that leaves the installed version alone until something changes. */
+class PluginUpdateDeferred extends PluginManagerError {
+  constructor(
+    readonly state: "needs_approval" | "waiting",
+    reason: string,
+  ) {
+    super("conflict", reason, 409);
+  }
+}
+
+type PluginUpdateCandidate = {
+  plugin: string;
+  marketplaceId: string;
+  version: string;
+  installed: DiscoveredPortablePluginPackage;
+};
+
+/** Newer by semantic versioning. A missing or unordered version is never newer. */
+function isNewerVersion(candidate: string | undefined, installed: string | undefined): boolean {
+  if (!candidate || !installed) return false;
+  try {
+    return Bun.semver.order(candidate, installed) === 1;
+  } catch {
+    return false;
+  }
+}
+
+/** Everything a package declares about where it connects and which sessions may use it. */
+function declaredAccess(pkg: DiscoveredPortablePluginPackage): string {
+  return canonicalJson({
+    sessionScope: pkg.sessionScope ?? null,
+    servers: Object.fromEntries(
+      pkg.components.mcpServers.map(({ name, declaration }) => [name, declaration]),
+    ),
+  });
+}
+
+/** Whether a package comes from where the installed one did, so replacing it is an update. */
+function isSameSource(
+  installed: PluginInstallSource | undefined,
+  next: PluginInstallSource,
+): boolean {
+  if (next.kind === "marketplace")
+    return (
+      installed?.kind === "marketplace" &&
+      installed.marketplaceId === next.marketplaceId &&
+      (!installed.url || installed.url === next.url)
+    );
+  return installed?.kind === next.kind && installed.path === next.path;
+}
+
+/** Everything that decides who receives each server's secrets. The references themselves do not. */
+function secretRecipients(pkg: DiscoveredPortablePluginPackage | undefined): Map<string, string> {
+  return new Map(
+    pkg?.components.mcpServers.map(({ name, declaration }) => {
+      if (declaration.type === "streamable-http") return [name, declaration.url];
+      const env = Object.entries(declaration.env ?? {}).filter(
+        ([, value]) => !containsOnePasswordReference(value),
+      );
+      return [name, canonicalJson({ ...declaration, env: Object.fromEntries(env) })];
+    }),
+  );
+}
+
 export type PluginManagerOptions = {
   stateStore: PluginStateStore;
   grants: PortableMcpGrants;
@@ -94,6 +163,8 @@ export type PluginManagerOptions = {
   pluginsRoot?: string;
   discoveryRoots?: readonly string[];
   onPluginInvalidated?: (pluginName: string) => Promise<void> | void;
+  /** Why replacing this plugin now would interrupt something, if it would. */
+  busyReason?: (pluginName: string) => string | undefined;
   onChange?: (snapshot: PluginsSnapshot, voiceBrief: string) => void;
   fetchFn?: typeof fetch;
   githubToken?: string;
@@ -307,6 +378,7 @@ export class PluginManager {
     const allowedRefsByServer =
       (await this.options.secretPlane?.listAllowedPluginSecretRefs().catch(() => undefined)) ?? {};
     const managedRoot = await realpath(this.#pluginsRoot).catch(() => undefined);
+    const updates = this.options.stateStore.listUpdates();
 
     const installedNames = new Set<string>();
     const plugins: InstalledPluginSummary[] = [];
@@ -414,10 +486,17 @@ export class PluginManager {
         managed,
         ...(record?.installedAt ? { installedAt: record.installedAt } : {}),
         ...(record?.updatedAt ? { updatedAt: record.updatedAt } : {}),
+        ...(updates.get(pkg.name)?.applied
+          ? { lastAutoUpdate: updates.get(pkg.name)!.applied }
+          : {}),
+        ...(updates.get(pkg.name)?.pending
+          ? { pendingUpdate: updates.get(pkg.name)!.pending }
+          : {}),
       };
       plugins.push(summary);
     }
 
+    const installedVersions = new Map(plugins.map((plugin) => [plugin.name, plugin.version]));
     const marketplaces: MarketplaceSummary[] = this.options.stateStore
       .listMarketplaces()
       .slice(0, 64)
@@ -435,6 +514,13 @@ export class PluginManager {
                 if (item.description) entry.description = item.description.slice(0, 600);
                 if (item.version) entry.version = item.version.slice(0, 64);
                 if (item.category) entry.category = item.category.slice(0, 80);
+                const source = installations.get(item.name)?.source;
+                if (
+                  source?.kind === "marketplace" &&
+                  source.marketplaceId === mp.id &&
+                  isNewerVersion(item.version, installedVersions.get(item.name))
+                )
+                  entry.updateAvailable = true;
                 return entry;
               });
             }
@@ -448,6 +534,8 @@ export class PluginManager {
           url: mp.url.slice(0, 1024),
           builtin: mp.builtin,
           refreshedAt: mp.refreshedAt,
+          checkedAt: mp.checkedAt,
+          checkError: mp.checkError ?? undefined,
           plugins: entries,
         };
       });
@@ -463,6 +551,8 @@ export class PluginManager {
           name: p.name,
           enabled: p.enabled,
           tier: p.permissionTier,
+          version: p.version,
+          updates: [p.lastAutoUpdate, p.pendingUpdate],
           servers: p.mcpServers.map((s) => [
             s.name,
             s.oauthStatus,
@@ -473,7 +563,13 @@ export class PluginManager {
             s.allowedSecretReferences ?? [],
           ]),
         })),
-        marketplaces: marketplaces.map((m) => [m.id, m.url, m.refreshedAt]),
+        marketplaces: marketplaces.map((m) => [
+          m.id,
+          m.url,
+          m.refreshedAt,
+          m.checkedAt,
+          m.checkError,
+        ]),
       }),
     );
 
@@ -522,88 +618,310 @@ export class PluginManager {
     context: { allowLocalPaths: boolean },
   ): Promise<PluginsSnapshot> {
     return this.#runSerialized(async () => {
-      this.#assertOpen();
-      let unchanged: ReadonlySet<string> | undefined;
-      const common = {
-        pluginsRoot: this.#pluginsRoot,
-        stateDirectory: this.options.stateDirectory,
-        stateStore: this.options.stateStore,
-        grants: this.options.grants,
-        enable: request.enable ?? true,
-        permissionTier: request.permissionTier,
-        replace: request.replace ?? false,
-        fetchFn: this.options.fetchFn,
-        githubToken: this.options.githubToken,
-        onBeforeReplace: async (pluginName: string, servers: ReadonlySet<string>) => {
-          unchanged = servers;
-          await this.#withConnectorRevocation(pluginName, async () => {
-            await this.options.connectorEvents?.revokeForPlugin(pluginName, unchanged);
-            this.options.connectorEvents?.clearCachedEventsForPlugin(pluginName);
-            await this.#invalidatePluginRuntime(pluginName);
-          });
-        },
-      };
-
-      let installedPlugin: string;
-      try {
-        if ("marketplaceId" in request) {
-          const mp = this.options.stateStore.getMarketplace(request.marketplaceId);
-          if (!mp) {
-            throw new PluginManagerError(
-              "not_found",
-              `Unknown marketplace "${request.marketplaceId}".`,
-              404,
-            );
-          }
-          const res = await installFromMarketplace(mp.id, mp.url, request.plugin, common);
-          installedPlugin = res.plugin;
-        } else {
-          const parsedUrl = URL.parse(request.source);
-          if (parsedUrl) {
-            if (parsedUrl.protocol !== "https:" || !isSafeHttpsArchiveUrl(parsedUrl)) {
-              throw new PluginManagerError(
-                "invalid_request",
-                "Plugin install URL must be a safe HTTPS URL.",
-                400,
-              );
-            }
-          } else if (!context.allowLocalPaths) {
-            throw new PluginManagerError(
-              "forbidden",
-              "Installing plugins from a local path requires desktop administrator access.",
-              403,
-            );
-          }
-          const res = await installFullPluginPackage(request.source, common);
-          installedPlugin = res.plugin;
-        }
-      } catch (error) {
-        throw this.#wrapError(error);
-      }
-
-      this.#cancelPendingOAuthForPlugin(installedPlugin);
-      this.#clearErrorsForPlugin(installedPlugin);
-      if (request.replace || request.enable === false) {
-        await this.#withConnectorRevocation(installedPlugin, async () => {
-          await this.options.connectorEvents?.revokeForPlugin(installedPlugin, unchanged);
-          if (request.replace) {
-            this.options.connectorEvents?.clearCachedEventsForPlugin(installedPlugin);
-          }
-          // Any replaced or newly installed package must explicitly re-obtain desktop admin
-          // approval for 1Password op:// secret bindings so replacement packages cannot inherit old
-          // secrets.
-          await this.options.secretPlane
-            ?.revokePluginSecrets(installedPlugin)
-            .catch(() => undefined);
-          await this.#invalidatePluginRuntime(installedPlugin);
-        });
-      } else {
-        await this.options.secretPlane?.revokePluginSecrets(installedPlugin).catch(() => undefined);
-        await this.#invalidatePluginRuntime(installedPlugin);
-      }
-      if (unchanged?.size) await this.options.connectorEvents?.reconcileOnce();
+      const installed = await this.#install(request, context);
+      this.options.stateStore.clearUpdate(installed);
       return this.#emitChange();
     });
+  }
+
+  /** Install or replace one package. Call only while holding the mutation queue. */
+  async #install(
+    request: PluginInstallRequest,
+    context: {
+      allowLocalPaths: boolean;
+      signal?: AbortSignal;
+      /** Runs on the validated package before anything is torn down. Throw to keep the old one. */
+      admit?: (
+        staged: DiscoveredPortablePluginPackage,
+        unchanged: ReadonlySet<string>,
+      ) => Promise<void>;
+    },
+  ): Promise<string> {
+    this.#assertOpen();
+    let unchanged: ReadonlySet<string> | undefined;
+    let replaced = false;
+    const common = {
+      pluginsRoot: this.#pluginsRoot,
+      stateDirectory: this.options.stateDirectory,
+      stateStore: this.options.stateStore,
+      grants: this.options.grants,
+      enable: request.enable,
+      permissionTier: request.permissionTier,
+      replace: request.replace ?? false,
+      fetchFn: this.options.fetchFn,
+      githubToken: this.options.githubToken,
+      signal: context.signal,
+      onBeforeReplace: async (
+        pluginName: string,
+        servers: ReadonlySet<string>,
+        staged: DiscoveredPortablePluginPackage,
+        source: PluginInstallSource,
+      ) => {
+        await context.admit?.(staged, servers);
+        // Before the swap, so a secret can never reach a server it was not approved for.
+        await this.#revokeOutdatedSecrets(staged, source);
+        replaced = true;
+        unchanged = servers;
+        await this.#withConnectorRevocation(pluginName, async () => {
+          await this.options.connectorEvents?.revokeForPlugin(pluginName, unchanged);
+          this.options.connectorEvents?.clearCachedEventsForPlugin(pluginName);
+          await this.#invalidatePluginRuntime(pluginName);
+        });
+      },
+    };
+
+    let installedPlugin: string;
+    try {
+      if ("marketplaceId" in request) {
+        const mp = this.options.stateStore.getMarketplace(request.marketplaceId);
+        if (!mp) {
+          throw new PluginManagerError(
+            "not_found",
+            `Unknown marketplace "${request.marketplaceId}".`,
+            404,
+          );
+        }
+        const res = await installFromMarketplace(mp.id, mp.url, request.plugin, common);
+        installedPlugin = res.plugin;
+      } else {
+        const parsedUrl = URL.parse(request.source);
+        if (parsedUrl) {
+          if (parsedUrl.protocol !== "https:" || !isSafeHttpsArchiveUrl(parsedUrl)) {
+            throw new PluginManagerError(
+              "invalid_request",
+              "Plugin install URL must be a safe HTTPS URL.",
+              400,
+            );
+          }
+        } else if (!context.allowLocalPaths) {
+          throw new PluginManagerError(
+            "forbidden",
+            "Installing plugins from a local path requires desktop administrator access.",
+            403,
+          );
+        }
+        const res = await installFullPluginPackage(request.source, common);
+        installedPlugin = res.plugin;
+      }
+    } catch (error) {
+      throw this.#wrapError(error);
+    }
+
+    this.#cancelPendingOAuthForPlugin(installedPlugin);
+    this.#clearErrorsForPlugin(installedPlugin);
+    // A new install starts without 1Password approvals. An update already dropped the outdated ones.
+    if (!replaced)
+      await this.options.secretPlane?.revokePluginSecrets(installedPlugin).catch(() => undefined);
+    if (request.replace || request.enable === false) {
+      await this.#withConnectorRevocation(installedPlugin, async () => {
+        await this.options.connectorEvents?.revokeForPlugin(installedPlugin, unchanged);
+        if (request.replace) {
+          this.options.connectorEvents?.clearCachedEventsForPlugin(installedPlugin);
+        }
+        await this.#invalidatePluginRuntime(installedPlugin);
+      });
+    } else {
+      await this.#invalidatePluginRuntime(installedPlugin);
+    }
+    if (unchanged?.size) await this.options.connectorEvents?.reconcileOnce();
+    return installedPlugin;
+  }
+
+  /**
+   * An update from the same source keeps its 1Password approvals. A server that now sends secrets
+   * somewhere else, and any package from a different source, must be approved again.
+   */
+  async #revokeOutdatedSecrets(
+    staged: DiscoveredPortablePluginPackage,
+    source: PluginInstallSource,
+  ): Promise<void> {
+    if (!this.options.secretPlane) return;
+    const { plugins } = await discoverPortablePluginPackages([this.#pluginsRoot]);
+    const before = secretRecipients(plugins.find((pkg) => pkg.name === staged.name));
+    const after = secretRecipients(staged);
+    const sameSource = isSameSource(
+      this.options.stateStore.getInstallation(staged.name)?.source,
+      source,
+    );
+    const kept = new Set(
+      [...after.keys()].filter((name) => sameSource && before.get(name) === after.get(name)),
+    );
+    if ([...before.keys(), ...after.keys()].some((name) => !kept.has(name)))
+      await this.options.secretPlane.revokePluginSecrets(staged.name, kept);
+  }
+
+  /**
+   * Installed plugins whose own marketplace lists a newer version. Also forgets pending updates
+   * the marketplace no longer offers.
+   */
+  async #updateCandidates(): Promise<PluginUpdateCandidate[]> {
+    const { stateStore } = this.options;
+    const packages = new Map(
+      (await discoverPortablePluginPackages([this.#pluginsRoot])).plugins.map((p) => [p.name, p]),
+    );
+    const catalogs = new Map(
+      stateStore.listMarketplaces().map((mp) => {
+        const parsed = marketplaceCatalogSchema.safeParse(
+          JSON.parse(mp.cachedCatalogJson ?? "null"),
+        );
+        return [mp.id, { url: mp.url, plugins: parsed.data?.plugins ?? [] }];
+      }),
+    );
+    const candidates = stateStore.listInstallations().flatMap(({ plugin, source }) => {
+      if (source?.kind !== "marketplace") return [];
+      const catalog = catalogs.get(source.marketplaceId);
+      const installed = packages.get(plugin);
+      // A marketplace that was pointed somewhere else is not the one the owner installed from.
+      if (!catalog || !installed || (source.url && source.url !== catalog.url)) return [];
+      const version = catalog.plugins.find((entry) => entry.name === plugin)?.version;
+      if (!version || !isNewerVersion(version, installed.version)) return [];
+      return [{ plugin, marketplaceId: source.marketplaceId, version, installed }];
+    });
+    const offered = new Set(candidates.map(({ plugin }) => plugin));
+    for (const [plugin, { pending }] of stateStore.listUpdates())
+      if (pending && !offered.has(plugin)) stateStore.savePendingUpdate(plugin, undefined);
+    return candidates;
+  }
+
+  /** Plugins with a newer version in the marketplace they were installed from. */
+  async availableUpdates(): Promise<{ plugin: string; version: string }[]> {
+    return this.#runSerialized(async () => {
+      this.#assertOpen();
+      return (await this.#updateCandidates()).map(({ plugin, version }) => ({ plugin, version }));
+    });
+  }
+
+  /**
+   * Update one plugin with nobody watching. It proceeds only if the new version reaches exactly
+   * what the owner already allowed. Anything else keeps the installed version and records why.
+   */
+  async autoUpdate(
+    plugin: string,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<"updated" | "current" | PluginPendingUpdate["state"]> {
+    const outcome = await this.#runSerialized(async () => {
+      this.#assertOpen();
+      const { stateStore } = this.options;
+      const candidate = (await this.#updateCandidates()).find((entry) => entry.plugin === plugin);
+      if (!candidate) return "current" as const;
+      const { installed, marketplaceId } = candidate;
+      const fromVersion = installed.version!;
+      let version = candidate.version;
+      try {
+        this.#assertUpdateIdle(plugin);
+        await this.#install(
+          { marketplaceId, plugin, replace: true },
+          {
+            allowLocalPaths: false,
+            signal: options.signal,
+            admit: async (staged, unchanged) => {
+              options.signal?.throwIfAborted();
+              if (!isNewerVersion(staged.version, fromVersion))
+                throw new PluginManagerError(
+                  "plugin_error",
+                  `The marketplace lists v${version}, but its package is v${staged.version ?? "unknown"}.`,
+                );
+              version = staged.version!;
+              this.#assertSameAccess(installed, staged, unchanged);
+              this.#assertUpdateIdle(plugin);
+            },
+          },
+        );
+      } catch (error) {
+        if (options.signal?.aborted) throw error;
+        const wrapped = this.#wrapError(error);
+        const state = wrapped instanceof PluginUpdateDeferred ? wrapped.state : "failed";
+        const reason = sanitizeBriefText(wrapped.message, 400) || "The update failed.";
+        const pending = stateStore.listUpdates().get(plugin)?.pending;
+        if (pending?.version !== version || pending.state !== state || pending.reason !== reason) {
+          stateStore.savePendingUpdate(plugin, {
+            version: version.slice(0, 64),
+            state,
+            reason,
+            at: new Date().toISOString(),
+          });
+          await this.#emitChange();
+        }
+        return state;
+      }
+      stateStore.saveAppliedUpdate(plugin, {
+        fromVersion: fromVersion.slice(0, 64),
+        version: version.slice(0, 64),
+        at: new Date().toISOString(),
+      });
+      await this.#emitChange();
+      return "updated" as const;
+    });
+    if (outcome === "updated") await this.#warmTools(plugin);
+    return outcome;
+  }
+
+  #assertUpdateIdle(plugin: string): void {
+    const signingIn = [...this.#pendingOAuthAborts.keys(), ...this.#pendingOAuth.keys()].some(
+      (key) => key.startsWith(`${plugin}\0`),
+    );
+    const reason = signingIn
+      ? "Waiting for sign-in to finish."
+      : this.options.pool.hasActiveWork(plugin)
+        ? "Waiting for the plugin to finish what it is doing."
+        : this.options.busyReason?.(plugin);
+    if (reason) throw new PluginUpdateDeferred("waiting", reason);
+  }
+
+  #assertSameAccess(
+    installed: DiscoveredPortablePluginPackage,
+    staged: DiscoveredPortablePluginPackage,
+    unchanged: ReadonlySet<string>,
+  ): void {
+    const servers = staged.components.mcpServers;
+    const declaredBefore = new Map(
+      installed.components.mcpServers.map(({ name, declaration }) => [
+        name,
+        declaredSecretReferencesForServer(declaration),
+      ]),
+    );
+    if (
+      servers.some(({ name, declaration }) =>
+        declaredSecretReferencesForServer(declaration).some(
+          (reference) => !declaredBefore.get(name)?.includes(reference),
+        ),
+      )
+    )
+      throw new PluginUpdateDeferred(
+        "needs_approval",
+        "The new version asks for another 1Password secret. After updating, allow it in the desktop app.",
+      );
+    if (declaredAccess(installed) !== declaredAccess(staged))
+      throw new PluginUpdateDeferred(
+        "needs_approval",
+        "The new version changes which servers it connects to or how it signs in.",
+      );
+    // A local command can load any file in the package, so an identical declaration proves nothing.
+    if (servers.some(({ declaration }) => declaration.type === "stdio"))
+      throw new PluginUpdateDeferred(
+        "needs_approval",
+        "It runs a command on this computer, so new versions need your approval.",
+      );
+    if (
+      this.options.stateStore.getInstallation(staged.name)?.enabled &&
+      servers.some(({ name }) => !unchanged.has(name))
+    )
+      throw new PluginUpdateDeferred(
+        "needs_approval",
+        "Its server connection is no longer approved. Updating approves it again.",
+      );
+  }
+
+  /** Replacing a package drops its cached tool catalog. Refill it so nothing waits for first use. */
+  async #warmTools(plugin: string): Promise<void> {
+    if (!this.options.stateStore.getInstallation(plugin)?.enabled) return;
+    const pkg = await this.#requirePackage(plugin).catch(() => undefined);
+    await Promise.allSettled(
+      (pkg?.components.mcpServers ?? []).map(({ name }) =>
+        this.options.pool.listTools({ plugin, server: name }),
+      ),
+    );
+    if (!this.#closed) await this.#emitChange();
   }
 
   async uninstall(request: PluginUninstallRequest): Promise<PluginsSnapshot> {
@@ -1008,7 +1326,10 @@ export class PluginManager {
     });
   }
 
-  async refreshMarketplace(id: string): Promise<PluginsSnapshot> {
+  async refreshMarketplace(
+    id: string,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<PluginsSnapshot> {
     return this.#runSerialized(async () => {
       this.#assertOpen();
       const mp = this.options.stateStore.getMarketplace(id);
@@ -1019,10 +1340,18 @@ export class PluginManager {
         const catalog = await fetchMarketplaceCatalog(mp.url, {
           fetchFn: this.options.fetchFn,
           githubToken: this.options.githubToken,
+          signal: options.signal,
         });
         this.options.stateStore.saveMarketplaceCatalog(id, JSON.stringify(catalog));
       } catch (error) {
-        throw this.#wrapError(error, 502);
+        if (options.signal?.aborted) throw error;
+        const wrapped = this.#wrapError(error, 502);
+        this.options.stateStore.saveMarketplaceCheckError(
+          id,
+          sanitizeBriefText(wrapped.message, 400) || "The marketplace could not be reached.",
+        );
+        await this.#emitChange();
+        throw wrapped;
       }
       return this.#emitChange();
     });
