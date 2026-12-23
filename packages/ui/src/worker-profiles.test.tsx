@@ -151,7 +151,9 @@ test("a save that lost to another device shows the version that is saved", async
 });
 
 test("a model the daemon lost is marked once a save is refused, and the edits stay", async () => {
-  let latest = saved;
+  // Two other profiles keep models that are gone or go. Those were not refused.
+  let latest = structuredClone(saved);
+  latest.profiles[3]!.model = "gpt-gone";
   const { panel, find, submit } = await mount(
     async () => {
       throw new Error("400");
@@ -161,9 +163,7 @@ test("a model the daemon lost is marked once a save is refused, and the edits st
   expect(panel.markup()).toContain("Sonnet · Anthropic API key, billed by use");
   panel.fire(find("select"), "onChange", { target: { value: "anthropic claude-sonnet-5-6" } });
   panel.render();
-  // Another profile was saved with a model that is gone too. That one was not refused.
-  latest = structuredClone({ ...saved, choices: saved.choices.slice(0, 2) });
-  latest.profiles[2]!.model = "claude-opus-5-6";
+  latest = { ...latest, choices: latest.choices.slice(0, 2) };
   await submit();
   const [everyday] = panel.markup().split("Investigations");
   expect(everyday).toContain("claude-sonnet-5-6 (not available)");

@@ -375,7 +375,7 @@ async function proveWorkerModels(page, port) {
     .getAttribute("value");
   await profile("everyday").getByLabel("Model").selectOption(claude);
   await save.click();
-  await panel.getByRole("alert").getByText("Couldn’t save. Nothing changed.").waitFor();
+  await panel.getByRole("alert").getByText("has no access to claude-").waitFor();
   assert.match(
     await profile("everyday").locator("option:checked").first().innerText(),
     /not available/,
