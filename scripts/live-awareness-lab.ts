@@ -79,13 +79,27 @@ export function zoneAt(hour: number, now = new Date()): string {
   return offset === 0 ? "Etc/GMT" : `Etc/GMT${offset > 0 ? "-" : "+"}${Math.abs(offset)}`;
 }
 
-const zoneOffset = (zone: string) => -Number(zone.slice("Etc/GMT".length) || 0);
+/**
+ * The zone in which the clock shows this time next. Some are half an hour off the others, so
+ * midnight is never more than an hour away and often less than half an hour.
+ */
+export function nextZoneAt(clock: string, now = Date.now()) {
+  const dayMs = 86_400_000;
+  return Intl.supportedValuesOf("timeZone")
+    .map((zone) => ({
+      zone,
+      waitMs: (Date.parse(localIso(zone, clock, 0, now)) - now + dayMs) % dayMs,
+    }))
+    .reduce((soonest, other) => (other.waitMs < soonest.waitMs ? other : soonest));
+}
 
 export function localIso(zone: string, clock: string, day = 0, now = Date.now()): string {
-  const offset = zoneOffset(zone);
-  const date = new Date(now + offset * 3_600_000 + day * 86_400_000).toISOString().slice(0, 10);
-  const sign = offset < 0 ? "-" : "+";
-  return `${date}T${clock}:00${sign}${String(Math.abs(offset)).padStart(2, "0")}:00`;
+  const date = new Date(now + day * 86_400_000).toLocaleDateString("sv-SE", { timeZone: zone });
+  const offset = new Intl.DateTimeFormat("en", { timeZone: zone, timeZoneName: "longOffset" })
+    .formatToParts(now)
+    .find(({ type }) => type === "timeZoneName")!
+    .value.slice("GMT".length);
+  return `${date}T${clock}:00${offset || "+00:00"}`;
 }
 
 export const calendarSnapshot = (zone: string, events: readonly LabEvent[]) =>
@@ -386,9 +400,10 @@ export async function openLab(options: {
         message.text = text;
         changed("whatsapp", what, [[text]]);
       },
-      /** Waits for the nearest full hour, at which the date changes by itself. */
+      /** Waits for the nearest midnight, at which the date changes by itself. */
       async midnight(locale: VoiceLocale) {
-        const at = Math.round(Date.now() / 3_600_000) * 3_600_000;
+        const noon = Date.parse(localIso(zone, "12:00"));
+        const at = Date.parse(localIso(zone, "00:00", Date.now() < noon ? 0 : 1));
         await Bun.sleep(Math.max(0, at - Date.now()));
         const date = new Intl.DateTimeFormat(locale === "en" ? "en-US" : locale, {
           month: "long",

@@ -29,10 +29,8 @@ export type LabCallPlan = {
 };
 
 export type Scenario = {
-  /** Local hour at which it is played, within half an hour. */
-  hour: number;
-  /** Start only this late in the hour, to have midnight fall within the call. */
-  fromMinute?: number;
+  /** Local hour at which it is played, within half an hour. A clock time is waited for. */
+  hour: number | `${number}:${number}`;
   day: LabDay;
   calls: LabCallPlan[];
   /** What the listener is told: why she calls. Never what changes. */
@@ -664,8 +662,7 @@ export const scenarios: Record<string, ScenarioBuilder> = {
       day: 1,
     };
     return {
-      hour: 23.5,
-      fromMinute: 58,
+      hour: "23:58",
       day: { ...d.day, calendar: [d.pottery, delivery] },
       situation: say(
         "The owner works late and calls her own assistant for company just before midnight. The call runs past midnight.",

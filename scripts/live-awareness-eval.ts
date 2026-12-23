@@ -26,7 +26,7 @@ import {
   type AwarenessFacts,
 } from "./live-awareness-checks.ts";
 import type { DeviceCallEvidence } from "./live-awareness-page.ts";
-import { openLab, zoneAt, type Lab, type LabCall } from "./live-awareness-lab.ts";
+import { nextZoneAt, openLab, zoneAt, type Lab, type LabCall } from "./live-awareness-lab.ts";
 import {
   CANARY,
   sayIn,
@@ -291,17 +291,20 @@ async function assess(kept: string) {
 async function run(id: string, build: ScenarioBuilder, personaId: PersonaId, root: string) {
   const language = languages[personaId];
   const scenario = build(sayIn(language));
-  if (scenario.fromMinute !== undefined) {
-    const wait = (scenario.fromMinute * 60 - ((Date.now() / 1000) % 3600) + 3600) % 3600;
+  let zone: string;
+  if (typeof scenario.hour === "number") zone = zoneAt(scenario.hour);
+  else {
+    const next = nextZoneAt(scenario.hour);
+    zone = next.zone;
     // The daemon and the browser take half a minute to start.
-    if (wait > 40) {
-      console.log(`${id}: waiting ${Math.round(wait / 60)} min for the right minute`);
-      await Bun.sleep((wait - 40) * 1000);
-    }
+    const waitMs = Math.max(0, next.waitMs - 40_000);
+    console.log(
+      `${id}: ${scenario.hour} in ${zone}, starting in ${Math.round(waitMs / 60_000)} min`,
+    );
+    await Bun.sleep(waitMs);
   }
   const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
   const evidence = join(root, "runs", `${stamp}-${personaId}-${id}`);
-  const zone = zoneAt(scenario.hour);
   const shared = join(evidence, "private");
   const lab = await openLab({ root, evidence: shared, personaId, zone, day: scenario.day });
   const calls: string[] = [];
@@ -388,7 +391,7 @@ if (import.meta.main) {
       persona: { type: "string", default: "sky" },
       scenario: { type: "string", multiple: true },
       file: { type: "string" },
-      root: { type: "string", default: "/var/tmp/ola-eval" },
+      root: { type: "string", default: "/var/tmp/overseer-awareness" },
       list: { type: "boolean" },
       recheck: { type: "string" },
     },

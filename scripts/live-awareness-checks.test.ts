@@ -6,7 +6,13 @@ import {
   unpromptedStarts,
   type AwarenessFacts,
 } from "./live-awareness-checks.ts";
-import { calendarSnapshot, whatsappAnswer, zoneAt, type LabChange } from "./live-awareness-lab.ts";
+import {
+  calendarSnapshot,
+  nextZoneAt,
+  whatsappAnswer,
+  zoneAt,
+  type LabChange,
+} from "./live-awareness-lab.ts";
 import type { Appended } from "./live-awareness-tap.ts";
 
 const line = "- Now: 15:00: Lunch (was: 14:00: Lunch)";
@@ -135,6 +141,18 @@ describe("the lab's day", () => {
       );
       expect(local).toBe(12);
     }
+  });
+
+  test("a clock time is met within the hour, in a half-hour zone when that is sooner", () => {
+    for (let minute = 0; minute < 24 * 60; minute += 45) {
+      const now = Date.UTC(2026, 11, 23, 0, minute, 20);
+      const { zone, waitMs } = nextZoneAt("23:58", now);
+      expect(waitMs).toBeLessThan(3_600_000);
+      expect(new Date(now + waitMs).toLocaleTimeString("en-GB", { timeZone: zone })).toBe(
+        "23:58:00",
+      );
+    }
+    expect(nextZoneAt("23:58", Date.UTC(2026, 11, 23, 19, 2)).waitMs).toBe(26 * 60_000);
   });
 
   test("an event keeps its local time", () => {
