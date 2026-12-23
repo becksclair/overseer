@@ -63,6 +63,8 @@ import type { DesktopPhrase } from "./desktop-phrases.ts";
 export type { DesktopPhrase } from "./desktop-phrases.ts";
 import { OpenAiLiveForkClient, LiveForkError } from "./live-fork.ts";
 import { LiveSessionRateLimit } from "./live-session-rate-limit.ts";
+import { withSpokenCodes } from "./spoken-codes.ts";
+export { withSpokenCodes };
 export { LiveSessionRateLimit };
 export {
   evaluateForkEligibility,
@@ -8512,6 +8514,7 @@ export class OpenAiLiveGateway {
     };
     const prompts = openAiPrompts(call.locale);
     const outputPrompts = prompts.functionOutput;
+    const spoken = (value: unknown) => withSpokenCodes(trimmed(value), call.locale);
     const told = (result: string) => {
       call.results.push(clip(result, 300, prompts.cutShort));
       if (call.results.length > MAX_RESULTS_KEPT) call.results.shift();
@@ -8519,21 +8522,21 @@ export class OpenAiLiveGateway {
     if (output.status === "completed" && output.earlierPartsTold) {
       this.endWork(call, id);
       if (trimmed(output.summary)) {
-        deliverResult(outputPrompts.completedRest(trimmed(output.summary)));
+        deliverResult(outputPrompts.completedRest(spoken(output.summary)));
         told(trimmed(output.summary));
       } else deliver("conclude", outputPrompts.completedAlreadyHeard);
     } else if (output.status === "completed") {
       this.endWork(call, id);
       const summary = trimmed(output.summary);
       if (summary) deliver("thinking", outputPrompts.completedWrapUpThinking);
-      deliverResult(summary || outputPrompts.completedDefault);
+      deliverResult(spoken(summary) || outputPrompts.completedDefault);
       if (summary) told(summary);
     } else if (output.status === "failed") {
       this.endWork(call, id);
       const failure = trimmed(output.message)
         ? outputPrompts.failedWithReason(trimmed(output.message))
         : outputPrompts.failedNoReason;
-      deliver("commentary", failure);
+      deliver("commentary", spoken(failure));
       told(failure);
     } else if (output.status === "cancelled") {
       this.endWork(call, id);
@@ -8554,7 +8557,7 @@ export class OpenAiLiveGateway {
       if (call.work) call.work.folded = call.work.folded.filter((item) => item !== id);
       deliver("commentary", prompts.acknowledged[output.status]);
     } else if (output.status === "partial") {
-      deliverResult(outputPrompts.partial(trimmed(output.summary)));
+      deliverResult(outputPrompts.partial(spoken(output.summary)));
       if (trimmed(output.summary))
         told(`${prompts.partialResultMarker} ${trimmed(output.summary)}`);
     } else if (output.status === "answered") deliver("conclude", prompts.acknowledged.answered);
@@ -8563,11 +8566,11 @@ export class OpenAiLiveGateway {
     else if (output.status === "finishing") deliver("thinking", outputPrompts.finishing);
     else if (output.status === "question") {
       const choices = Array.isArray(output.choices)
-        ? output.choices.map(trimmed).filter(Boolean)
+        ? output.choices.map(spoken).filter(Boolean)
         : [];
       deliver(
         "commentary",
-        outputPrompts.questionPrompt({ prompt: trimmed(output.prompt), choices }),
+        outputPrompts.questionPrompt({ prompt: spoken(output.prompt), choices }),
       );
     }
     if (

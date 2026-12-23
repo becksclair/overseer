@@ -1101,6 +1101,28 @@ describe("OpenAiLiveGateway", () => {
     }
   });
 
+  test.each([
+    [{ status: "completed", summary: "The part is 00745218." }],
+    [{ status: "failed", message: "Part 00745218 is not listed." }],
+    [{ status: "partial", summary: "The part is 00745218." }],
+    [{ status: "question", prompt: "Is it 00745218?", choices: ["Yes", "No"] }],
+  ])("gives the voice a code from a result in words: %j", async (output) => {
+    const live = harness({ intent: "delegate", timing: { workingNudgeMs: [] } });
+    await live.start();
+    live.say("Which part is it?");
+    live.delegate("item_1");
+    await Bun.sleep(30);
+    await live.gateway.sendFunctionOutput({
+      voiceSessionId: "voice-1",
+      providerSessionId: "live_1",
+      providerCallId: "item_1",
+      output,
+    });
+    expect(live.appends("commentary").at(-1)?.content).toContain(
+      "00745218 (say it as: zero zero seven four five two one eight)",
+    );
+  });
+
   test("speaks results as commentary on the delegation and closes delegations folded into it", async () => {
     const live = harness({ intent: "steer" });
     await live.start();
