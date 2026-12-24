@@ -136,9 +136,17 @@ const listPluginsArgsSchema = z.strictObject({
   include_disabled: z.boolean().optional(),
 });
 
+const HEARD_DETAILS =
+  "An address or name heard on a call can be misspelled, so say where it came from. If the owner means the connected account's own address, say that and let the account supply it. Pass on any other address as they gave it.";
+
 const spawnAgentArgsSchema = z.strictObject({
   task_name: z.string().trim().min(1).max(120),
-  message: z.string().trim().min(1).max(16_000),
+  message: z
+    .string()
+    .trim()
+    .min(1)
+    .max(16_000)
+    .describe(`The job, for a worker that has not seen the conversation. ${HEARD_DETAILS}`),
   agent_type: z.enum(["plugin", "general"]).optional(),
   plugins: z.array(z.string().trim().min(1).max(128)).max(6).optional(),
   skills: z.array(z.string().trim().min(1).max(256)).max(8).optional(),
@@ -164,7 +172,7 @@ const spawnAgentArgsSchema = z.strictObject({
 
 const sendInputArgsSchema = z.strictObject({
   target: z.string().trim().min(1).max(128),
-  message: z.string().trim().min(1).max(16_000),
+  message: z.string().trim().min(1).max(16_000).describe(HEARD_DETAILS),
   interrupt: z.boolean().optional(),
   source_revision: workerSourceSchema.shape.revision.describe(
     "Set this when the material changed since the worker last read it.",

@@ -10,6 +10,7 @@ import type {
 } from "./daemon-tool-approvals.ts";
 import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
 import { HIDDEN_CONTROL_CHARS, LINE_BREAK_CHARS } from "./approval-display.ts";
+import type { ActionDetails } from "./action-review.ts";
 import type { Ledger } from "./ledger.ts";
 import type { ReviewedFiles } from "./message-review.ts";
 import type { PortableMcpCallAuthorization } from "./portable-mcp-pool.ts";
@@ -34,7 +35,7 @@ export type PluginApprovalOutcome =
 
 const refusals: Record<Exclude<PluginApprovalOutcome, "approved">, string> = {
   declined:
-    "The owner saw the approval card and chose not to go ahead. That is their decision: nothing failed.",
+    "The owner saw the approval card and chose not to go ahead. That is their decision: nothing failed. It stands until they ask for this again.",
   unanswered: "The owner was shown an approval card and it closed with no answer.",
   withdrawn:
     "The approval card was withdrawn before the owner answered: the request it belonged to ended or changed, or another card replaced it.",
@@ -72,13 +73,18 @@ type Pending = {
   finish(outcome: PluginApprovalOutcome): void;
 };
 
-function sanitizeApprovalLine(text: string, fallback = "unknown"): string {
-  const cleaned = text.replace(HIDDEN_CONTROL_CHARS, "").replace(LINE_BREAK_CHARS, " ").trim();
-  const sliced = Array.from(cleaned).slice(0, 160).join("").trim();
+function sanitizeApprovalLine(text: string, fallback = "unknown", most = 160): string {
+  const cleaned = text
+    .replace(HIDDEN_CONTROL_CHARS, "")
+    .replace(LINE_BREAK_CHARS, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const points = Array.from(cleaned);
+  const sliced = (points.length > most ? `${points.slice(0, most - 1).join("")}…` : cleaned).trim();
   return sliced && /[^\s\p{Default_Ignorable_Code_Point}]/u.test(sliced) ? sliced : fallback;
 }
 
-function summarizeArgs(args: Record<string, unknown>): string {
+function summarizeArgs(args: Record<string, unknown>, most = 1_800): string {
   const keys = Object.keys(args);
   if (keys.length === 0) return "(no arguments)";
   try {
@@ -88,7 +94,7 @@ function summarizeArgs(args: Record<string, unknown>): string {
       .replace(HIDDEN_CONTROL_CHARS, "")
       .replace(/[\p{Zl}\p{Zp}]/gu, " ");
     const points = Array.from(raw);
-    const truncated = points.length > 1_800 ? `${points.slice(0, 1_797).join("")}...` : raw;
+    const truncated = points.length > most ? `${points.slice(0, most - 3).join("")}...` : raw;
     const trimmed = truncated.trim();
     return trimmed && /[^\s\p{Default_Ignorable_Code_Point}]/u.test(trimmed)
       ? trimmed
@@ -96,6 +102,20 @@ function summarizeArgs(args: Record<string, unknown>): string {
   } catch {
     return `(${keys.length} arguments)`;
   }
+}
+
+/**
+ * One line for each detail, so that a value cannot pass for another one, and then the arguments the
+ * details leave out. They share the card's room, so a long value cannot push a line off it.
+ */
+function describeAction({ details, covers }: ActionDetails, args: Record<string, unknown>): string {
+  const others = Object.entries(args).filter(([name]) => !covers.includes(name));
+  const rest = others.length ? [`Also: ${summarizeArgs(Object.fromEntries(others), 600)}`] : [];
+  const room = Math.floor((1_800 - rest.join().length) / details.length);
+  const lines = details.map(({ label, value }) =>
+    sanitizeApprovalLine(`${label}: ${value.trim() || "(none)"}`, label, room),
+  );
+  return [...lines, ...rest].join("\n");
 }
 
 /**
@@ -168,6 +188,7 @@ export class PluginApprovals {
       tainted,
       message,
       files,
+      details,
       refuse,
       signal: callSignal,
     }) => {
@@ -205,7 +226,7 @@ export class PluginApprovals {
       const safePlugin = sanitizeApprovalLine(plugin, "plugin");
       const safeServer = sanitizeApprovalLine(server, "server");
       const safeTool = sanitizeApprovalLine(tool.name, "tool");
-      const safeSummary = summarizeArgs(toolArgs);
+      const safeSummary = details ? describeAction(details, toolArgs) : summarizeArgs(toolArgs);
       const candidate: PluginMcpApproval = {
         state: "pending",
         taskId: scope.taskId,

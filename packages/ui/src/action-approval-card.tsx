@@ -452,9 +452,9 @@ export function ActionApprovalCard({
           <dd>
             <code>{approval.args.mcpTool}</code>
           </dd>
-          <dt>Arguments</dt>
+          <dt>Details</dt>
           <dd>
-            <code>{approval.args.summary}</code>
+            <code className="action-approval-card__verbatim">{approval.args.summary}</code>
           </dd>
         </dl>
         <p>{approval.reason}</p>
