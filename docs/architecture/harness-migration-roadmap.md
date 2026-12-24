@@ -50,7 +50,7 @@ Two earlier calls that day failed because the scripted caller spoke too late or 
 
 Later that day a second signed call completed the same scene in Brave on application code `bb06c47e`, with Sky CUA 0.12.15. The correction and the stop each took effect 1.0 s after dispatch, before any file change. Asked about the drawing while it was under way, Kate said she was still working on it. No Mac input was refused. The call used 66 model requests, down from 97. From the end of a spoken request, the median was 2.5 s to Kate's first sound, 6.3 s to the first Mac input and 6.9 s to the first verified effect. Those medians cover six requests, three with input and two with a verified effect. Its video also missed the quality bar, with 33 of 13,201 frame slots lost and a longest gap of 415 ms. Nobody has listened to the mix.
 
-The call before it failed because the scene was set up in Safari. Sky CUA refuses to type into Safari's text boxes, so the drawing was never labelled or saved.
+The call before it failed because the scene was set up in Safari. Sky CUA refused to type into Safari's text boxes at the time, so the drawing was never labelled or saved. Sky CUA 0.12.21 and later type into them.
 
 On December 17, three signed calls tested a faster start to Mac requests. The gateway now ends a Computer Use request sooner once the caller has clearly finished. The host reads the screen and the open folder while the request is still being judged. The table compares medians from the end of a spoken request with the passing call above.
 

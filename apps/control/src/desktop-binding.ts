@@ -18,6 +18,7 @@ import type {
   SkyDesktopResult,
   SkyDesktopWindow,
 } from "./sky-desktop.ts";
+import type { WrittenFiles } from "./written-files.ts";
 
 type DesktopFileNoticeMap = Record<
   Extract<DesktopFilesResult, { kind: "refused" }>["code"],
@@ -166,6 +167,7 @@ const OBSERVE = "desktop_observe";
 const INSPECT = "desktop_inspect_elements";
 /** Lookups after which a question is probably about something that is not there. */
 const MANY_LOOKS = 5;
+const SAVE_SETTLE_MS = 1000;
 const isRead = (name: string) =>
   name === LIST || name === LOOK || name === OBSERVE || name === INSPECT || isDesktopFileRead(name);
 
@@ -875,12 +877,18 @@ export function bindDesktop(
     /** A pre-dispatch refusal, valid until an input succeeds. No service text. */
     blockedInput?: (input?: "drag" | "input") => void;
     stopped?: (message: string) => void;
+    /** What reached the disk during this request, whatever the windows show. */
+    written?: WrittenFiles;
   },
 ): OperatorToolBinding {
   const copy = forLocale(DESKTOP_BINDING_COPY, options.locale);
   const oneLook = run.mode === "read";
   const reading = options.readOnly || oneLook;
   const files = reading ? undefined : options.files;
+  const written = reading ? undefined : options.written;
+  /** From the first input that could save, an empty list of written files is news too. */
+  let mayHaveSaved = false;
+  let dialogOpen = false;
   const correcting = !!run.fileScope?.correcting;
   const tools = reading
     ? native.tools.filter(({ name }) => isRead(name) && !(oneLook && name === LOOK))
@@ -942,6 +950,7 @@ export function bindDesktop(
     options.early?.drop();
     native.dispose();
     files?.dispose();
+    options.written?.dispose();
     listingPages.clear();
     refusedChanges.clear();
     refusedRead = undefined;
@@ -1209,6 +1218,7 @@ export function bindDesktop(
       const data = {
         ...result,
         ...observationOnly(),
+        ...(mayHaveSaved && { filesWritten: written?.list() }),
         ...(replan && { repeatedRoute: true }),
         ...((replan || refusedGesture || repeatedRefusal) && {
           repetition: refusedGesture
@@ -1253,6 +1263,7 @@ export function bindDesktop(
                 oneLook ? readInstructions : reading ? questionInstructions : desktopInstructions,
                 files && fileInstructions,
                 files && !reading && exportInstructions,
+                written && writtenInstructions,
                 files?.tools.some((entry) => entry.name === "desktop_claim_revealed_file") &&
                   downloadInstructions,
               ]
@@ -1270,7 +1281,7 @@ export function bindDesktop(
         !reading &&
         !proposal?.remaining &&
         current() &&
-        reportScope("observed") === "observed" &&
+        !!reportScope("observed") &&
         !reportScope("effect"),
       canFinish: () =>
         !reading &&
@@ -1542,6 +1553,10 @@ export function bindDesktop(
         : undefined;
     let cause: SkyCause | undefined;
     const early = opening && options.early && (await options.early.take(name, args));
+    const hadDialog = dialogOpen;
+    const maySave = kind === "action" && canSave(name, args);
+    mayHaveSaved ||= maySave;
+    if (kind === "action") written?.input();
     const result =
       early ||
       (await native.invoke(name, args, {
@@ -1559,7 +1574,14 @@ export function bindDesktop(
       current()
     )
       files?.recordBrowserInput?.(browser.originHash, checkedAt);
+    const shown = "observation" in result ? result.observation : undefined;
+    if (shown) dialogOpen = shown.elements.some(({ role }) => role === "dialog");
     if (result.kind === "action") {
+      // An app closes its save sheet, or the whole window, or answers the shortcut, a moment
+      // before the file is there.
+      const closed = !shown || !dialogOpen;
+      if (maySave && closed && (hadDialog || name === "desktop_press_key"))
+        await written?.settle(SAVE_SETTLE_MS, signal);
       fileReport = undefined;
       // Activation, text edits and scrolling can leave the chosen folder
       // alone. A possible submission, drop or uncertain input needs a new
@@ -1603,7 +1625,7 @@ function canSave(name: string, args: unknown) {
     (name === "desktop_element" && (operation === "activate" || operation === "perform")) ||
     (name === "desktop_press_key" &&
       typeof key === "string" &&
-      /^(?:return|enter|space|(?:cmd|command)\+(?:shift\+)?s)$/iu.test(key))
+      /^(?:return|enter|space|(?:shift\+)?(?:cmd|command)\+(?:shift\+)?s)$/iu.test(key))
   );
 }
 
@@ -1639,6 +1661,12 @@ const fileInstructions =
 const exportInstructions =
   "Save editable documents and export images separately. For a whole drawing, clear the selection first. If the preview shows only part, turn off selection-only export and check the preview. Keep Save As open. Select the destination in the picker. Relisting cannot select it. Resolve an uncertain parent there. When name, extension and location match, save once even if the page already says saved. Check the resulting file there. To reopen, use the editor's Open command and choose the delivered file. Check the loaded contents and editing controls. The current canvas is no proof of reopening. Never discard unsaved work.";
 
+const writtenInstructions = [
+  "After an input that could save, filesWritten lists the files written since this request began, newest first, read from the disk itself. It covers files directly in the home folder, everything in Desktop, Documents, Downloads, Movies, Music, Pictures, Public and iCloud Drive, and other disks.",
+  "The file you saved, listed with the name and folder you meant, is saved and needs no other check. inputsSince is how many inputs you have sent since it was written, so 0 means your latest one or later. unfinished means it is still being written, and quietSeconds is how long ago anything last arrived in it. A download that has gone quiet may never finish, and starting it again only adds another one. That it is still unfinished is an answer too. A long export can also pause, so look again until its size stays the same. Other apps write files too, so go by the name and folder.",
+  "A window that looks saved is no evidence. If your file is not listed, it can still be on its way, so observe the window once more and look for a dialog or an error that explains it. If it is still missing from one of those places, it is not saved, so say that. An absence proves nothing when more is above 0, which counts files that did not fit, when the file was meant for another place, or when nothing had changed since an earlier save. Check the folder another way, or say what you could not confirm.",
+].join(" ");
+
 const downloadInstructions =
   "Only if the browser downloaded a file instead, check the actual download name. Safari can assign different names. Reveal that file in Finder, claim it and deliver it to the requested folder.";
 
@@ -1647,6 +1675,7 @@ export const desktopInstructions = [
   "You can see the whole desktop. desktop_look shows every window on a display, including what is behind the front one. The owner is speaking, so a name can be misheard. Match it to what is open. Observe a window before acting in it.",
   "Group independent tools together. Wait for fresh evidence when a step depends on another. An observation can guide one input, which returns a new view.",
   "Use each verified result directly. Continue only unfinished work. A sent input or screen change alone proves no outcome. A visible button does not mean an input failed. Never press it again just to verify delivery. If a menu fails, try the app's command palette.",
+  "Replacing a file destroys the one that was there. If an app says that the name is already taken, replace it only if the owner asked for that. Otherwise that is your answer: a file with that name is already there and the new one is not saved, so they can choose. The same goes for a save that fails: give the reason it shows. Never change permissions, or delete or move other files, to make it work unless they asked.",
   "Prefix a description of current state, a blocker or partial progress with [observed]. Report only what is visible or verified, including any goal already met without input. A closed window does not show a save, and a copy does not show a move. Omit the prefix only for a change you made and verified.",
   desktopAnswer,
 ].join(" ");

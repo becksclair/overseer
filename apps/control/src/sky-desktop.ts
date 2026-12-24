@@ -162,6 +162,11 @@ export type SkyDesktopResult =
        * is a hint and never proof: a file may not have been saved or opened, or be another one.
        */
       filePanelSubmitted?: "save" | "open";
+      /**
+       * What an alert that this input opened says, at most 200 characters. Untrusted screen text.
+       * It is kept after the alert is gone, because it often says why the input had no result.
+       */
+      alertShown?: string;
       /** Missing when the window closed or could not be read back. */
       observation?: SkyDesktopObservation;
       /** Windows of the app, when the action opened or closed one. */
@@ -260,6 +265,7 @@ type Judged = Pick<
   | "windowsOmitted"
   | "buttonStillVisible"
   | "filePanelSubmitted"
+  | "alertShown"
   | "note"
 >;
 
@@ -325,9 +331,9 @@ const causeReasons: Record<SkyCause, string> = {
   element:
     "This control did not accept that operation through Accessibility, so nothing was sent. Choose another operation from its actions.",
   protected:
-    "The service could not confirm that this field is unprotected, so nothing was sent. Do not try another input method. Ask the owner to enter it.",
+    "This is a password field, or one that the service could not confirm is unprotected, so nothing was sent. Showing its text does not change that. Do not try another input method. Ask the owner to enter it.",
   modifier:
-    "Secure input is on or a modifier key is held down, so nothing was sent. Ask the owner to release the key or finish the secure entry.",
+    "Secure input is on, as it is while a password field has the keyboard, or a modifier key is held down. Nothing was sent. If a password field is focused, only the owner can enter it, and showing its text does not change that. Otherwise ask them to release the key or finish the secure entry.",
   shortcut:
     "The app does not offer this shortcut as one enabled menu command, so nothing was sent. Look for the command in the app's menus.",
   selection:
@@ -736,6 +742,12 @@ export function skyDesktop(
       judged.effect = "verified";
       judged.proof = { kind: "state", observed: "text selection" };
     }
+    // The service can lose sight of a value that did arrive. Reading exactly that value in the field
+    // settles it, and a write still on its way could only set the same value again.
+    const holds =
+      outcome.kind === "unknown" &&
+      call.name === "desktop_set_value" &&
+      judged.proof?.kind === "value";
     const quiet = judged.effect === "unchanged" && !judged.windows && !judged.note;
     const quietNote =
       call.name === "desktop_press_key"
@@ -744,9 +756,9 @@ export function skyDesktop(
     return {
       kind: "action" as const,
       action: call.name,
-      completed,
+      completed: completed || holds,
       ...judged,
-      ...("code" in outcome && { code: outcome.code }),
+      ...("code" in outcome && !holds && { code: outcome.code }),
       ...(quiet && quietNote && { note: quietNote }),
       ...(codes.includes("ScrollBoundaryReached") && {
         note: "This area cannot scroll further in that direction.",
@@ -927,8 +939,10 @@ export function skyDesktop(
     const observation = last.observed && last.png ? view(last.observed, last.png) : undefined;
     const listed =
       siblings && (!open || siblings.some(({ windowId }) => !knownBefore.has(windowId)));
+    const alert = last.observed && openedAlert(before.shot, last.observed.shot);
     const extra = {
       ...(observation && { observation }),
+      ...(alert && { alertShown: alert }),
       ...(listed && attached(siblings)),
     };
     if (open === false)
@@ -2147,6 +2161,30 @@ function isOpenSheet(sheet: SkyElement, inside: SkyElement[], shot: Observed["sh
 
 function isDialog({ role }: SkyElement) {
   return role === "dialog";
+}
+
+/** What each alert says. A dialog to fill in, such as a save sheet, is not one. */
+function alertsIn({ elements }: Observed["shot"]) {
+  return elements.filter(isDialog).flatMap((dialog) => {
+    const inside = new Set([dialog.element_index]);
+    // The snapshot is in tree order, so a parent always comes first.
+    const parts = elements.filter(({ element_index, parent_index }) => {
+      if (parent_index == null || !inside.has(parent_index)) return false;
+      inside.add(element_index);
+      return true;
+    });
+    if (parts.some((part) => isDialog(part) || part.semantic_actions.includes("set_value")))
+      return [];
+    const said = parts.flatMap((part) =>
+      part.role === "text" && !isConcealed(part) ? (part.name ?? valueOf(part) ?? []) : [],
+    );
+    return said.length ? [clip(said.join(" "))] : [];
+  });
+}
+
+function openedAlert(before: Observed["shot"], after: Observed["shot"]) {
+  const known = alertsIn(before);
+  return alertsIn(after).find((alert) => !known.includes(alert));
 }
 
 /** The element that a single press names. A point or a key only implies one. */

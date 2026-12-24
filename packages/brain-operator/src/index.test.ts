@@ -5130,6 +5130,95 @@ describe("Fireworks foreground Brain", () => {
     );
   });
 
+  test("desktop recalls what an alert said after it is gone", async () => {
+    const alertShown = "“budget.txt” already exists. Do you want to replace it?";
+    const { history } = await actionSequence([
+      ["click", { element: 1 }, { alertShown }],
+      ["click", { element: 2 }],
+      ["observe", {}],
+    ]);
+    expect(history.at(-1)).toMatchObject([{ input: "click", alertShown }, { input: "click" }]);
+    expect(history.at(-1)![1]).not.toHaveProperty("alertShown");
+  });
+
+  test("desktop spends its last step on an answer instead of another input", async () => {
+    const diagnostics: Record<string, unknown>[] = [];
+    const h = await desktopSetup(undefined, {
+      maxTurns: 3,
+      onDiagnostic: (event) => diagnostics.push(event),
+    });
+    let inputs = 0;
+    h.tools.invoke = async (name) => {
+      inputs++;
+      return desktopObservation({
+        isCurrent: () => true,
+        png: pngBytes(),
+        data: {
+          kind: name === "desktop_observe" ? "observation" : "action",
+          action: name,
+          completed: true,
+          effect: "changed",
+          observation: { id: `private-id-${inputs}` },
+        },
+      });
+    };
+    const offered: number[] = [];
+    h.fixture.inspect((messages, tools) => {
+      offered.push(tools.length);
+      const last = JSON.stringify(messages);
+      h.fixture.end(
+        tools.length
+          ? { toolCall: "desktop_observe", toolArguments: `{"app":"App ${inputs}"}` }
+          : {},
+      );
+      h.fixture.answer(() =>
+        last.includes("used all its steps") ? "[observed] The draft is not saved yet." : "",
+      );
+    });
+    const events = await h.run();
+    expect(offered.at(-1)).toBe(0);
+    expect(offered).toHaveLength(3);
+    expect(inputs).toBe(2);
+    expect(events.at(-1)?.kind).toBe("completed");
+    expect(events).toContainEqual(
+      expect.objectContaining({ kind: "assistant-text", text: "The draft is not saved yet." }),
+    );
+    expect(diagnostics.some(({ type }) => type === "brain.turn_limit_wrap_up")).toBe(true);
+  });
+
+  test.each([1, 2])(
+    "desktop asks once for plain words when an answer names an internal field (%s drafts)",
+    async (drafts) => {
+      const h = await desktopSetup();
+      let asked = 0;
+      h.fixture.inspect((messages, tools) => {
+        const again = JSON.stringify(messages.at(-1)).includes("Answer from the current evidence");
+        if (again) {
+          asked++;
+          expect(tools).toHaveLength(0);
+        }
+        h.fixture.end(h.fixture.requests.length === 1 ? { toolCall: "desktop_list_windows" } : {});
+        h.fixture.answer(() =>
+          again && drafts === 1
+            ? "[observed] The note is saved as shopping.rtf."
+            : '[observed] The note is saved. finish_with: ["shopping.rtf"]',
+        );
+      });
+      const events = await h.run();
+      expect(asked).toBe(1);
+      expect(h.calls).toHaveLength(1);
+      expect(events.at(-1)?.kind).toBe(drafts === 1 ? "completed" : "failed");
+      expect(JSON.stringify([events, h.transcripts.commits])).not.toContain("finish_with");
+      if (drafts === 1)
+        expect(events).toContainEqual(
+          expect.objectContaining({
+            kind: "assistant-text",
+            text: "The note is saved as shopping.rtf.",
+          }),
+        );
+    },
+  );
+
   test("desktop recalls only whole, canonical shortcut spellings", async () => {
     const cases: [string, string?][] = [
       ["Alt+Command+V", "cmd+option+v"],
@@ -7436,14 +7525,15 @@ describe("Fireworks foreground Brain", () => {
   const skippedEdit = { kind: "refused", code: "StaleObservation" };
 
   test.each([
-    ["save", "changed", true, true],
-    ["open", "changed", true, true],
-    ["save", "unknown", true, false],
-    ["save", "changed", false, false],
-    ["private-button", "changed", true, false],
+    ["save", "changed", true, true, false],
+    ["save", "changed", true, true, true],
+    ["open", "changed", true, true, false],
+    ["save", "unknown", true, false, false],
+    ["save", "changed", false, false, false],
+    ["private-button", "changed", true, false, false],
   ] as const)(
-    "desktop remembers panel submission separately from the outcome (%s %s %s)",
-    async (panel, effect, completed, visible) => {
+    "desktop remembers panel submission separately from the outcome (%s %s %s %s %s)",
+    async (panel, effect, completed, visible, disk) => {
       const click: Proposal = [
         "private-confirm",
         "desktop_click",
@@ -7455,6 +7545,7 @@ describe("Fireworks foreground Brain", () => {
         effect,
         completed,
         filePanelSubmitted: panel,
+        ...(disk && { filesWritten: { files: [], more: 0 } }),
       };
       const h = await jointEvidence([[click], [list("apps")]], [result, windows("Viewer")]);
       const field = operatorModelSelectionSchema.shape.instanceId;
@@ -7480,8 +7571,14 @@ describe("Fireworks foreground Brain", () => {
       if (visible) {
         const notice = JSON.parse(h.wire[1]!).at(-1).content;
         expect(notice).toContain(
-          panel === "save" ? "Check the requested destination" : "Check the loaded document",
+          panel === "open"
+            ? "Check the loaded document"
+            : disk
+              ? "read from the disk"
+              : "Check the requested destination",
         );
+        // With the disk's own word there is nothing left to look up in a folder.
+        expect(notice.includes("finish_with")).toBe(panel === "save" && !disk);
         expect(notice).not.toMatch(/private-|42/u);
       }
       expect(JSON.stringify([trace, h.transcripts.commits])).not.toContain("filePanelSubmitted");
@@ -7673,8 +7770,11 @@ describe("Fireworks foreground Brain", () => {
       [...saveBoth, [finalCheck, both]],
       undefined,
       true,
-      (request) => (request === 8 ? "Both files are in Output." : "[observed] Both are saved."),
+      (request) =>
+        request === 8 ? "Both files are in Output." : "[observed] [verified] Both are saved.",
     );
+    expect(JSON.stringify(h.transcripts.commits)).toContain("Both are saved.");
+    expect(JSON.stringify(h.transcripts.commits)).not.toContain("[verified]");
     expect(h.calls).toHaveLength(7);
     expect(h.fixture.requests.map(({ tools }) => tools > 0)).toEqual([
       ...Array<boolean>(7).fill(true),

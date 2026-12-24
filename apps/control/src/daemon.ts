@@ -116,6 +116,7 @@ import { openDiagnostics } from "./diagnostics.ts";
 import { desktopWindowObservation } from "./mac-window-observation.ts";
 import { sweepSkyCuaObservations } from "./sky-cua-client.ts";
 import { codingWorkerTarget, createCodingWorkerLane, releaseCodingWorkers } from "./worker-lane.ts";
+import { watchWrittenFiles } from "./written-files.ts";
 import { controlListener, phoneErrandVault, StartupError } from "./daemon-config.ts";
 import { overseerLedgerPath } from "./project-directory.ts";
 import { LazyT3OperatorManager } from "./t3-operator-manager.ts";
@@ -1405,6 +1406,7 @@ async function startDaemon(
             existsSync(join(homedir(), ".local/bin/sky-cua-client")) && computerUse(),
           open: () => createSkyDesktop(process.env),
           files: (run) => openFinderFiles(process.env, run),
+          written: process.platform === "darwin" ? () => watchWrittenFiles() : undefined,
           preview: createDesktopPreview(),
         }
       : undefined,

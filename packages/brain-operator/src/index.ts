@@ -474,13 +474,10 @@ export class BrainOperatorManager implements OperatorManagerContract {
   ): Promise<OperatorContract> {
     const threadId = `${voiceSessionId}/${threadGeneration}`;
     const trustTier = options?.trustTier ?? this.#options.resolveTrustTier?.(threadId);
-    return this.#open(
-      threadId,
-      model,
-      this.#options.transcripts,
-      this.#sessionPrompt(threadId),
-      trustTier ? { trustTier } : {},
-    );
+    return this.#open(threadId, model, this.#options.transcripts, this.#sessionPrompt(threadId), {
+      gracefulTurnWrapUp: true,
+      ...(trustTier && { trustTier }),
+    });
   }
 
   /**
@@ -602,7 +599,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
       target.model,
       this.#options.transcripts,
       this.#sessionPrompt(target.threadId),
-      trustTier ? { trustTier } : {},
+      { gracefulTurnWrapUp: true, ...(trustTier && { trustTier }) },
     );
   }
 
@@ -1444,7 +1441,12 @@ class BrainOperator implements OperatorContract {
       prepareNextTurnWithContext: (turn) => {
         const syncedTools = this.#syncRunTools?.();
         const maxTurns = this.#deps.maxTurns;
-        if (this.#deps.gracefulTurnWrapUp && maxTurns !== undefined) {
+        // A Mac request keeps its own evidence, and asks for its last answer when it sends.
+        if (
+          this.#deps.gracefulTurnWrapUp &&
+          maxTurns !== undefined &&
+          this.#desktopStart === undefined
+        ) {
           const remaining = maxTurns - this.#turns;
           const timestamp = Math.max(Date.now(), this.#lastCompactedMs);
           if (remaining <= 1) {
@@ -1606,7 +1608,14 @@ class BrainOperator implements OperatorContract {
               );
               this.#reportedCostUsd = undefined;
             };
-            return this.#observation.stream(ctx, streamOptions);
+            const { gracefulTurnWrapUp, maxTurns = Infinity } = deps;
+            const last =
+              gracefulTurnWrapUp &&
+              this.#desktopStart !== undefined &&
+              this.#turns > 0 &&
+              maxTurns - this.#turns <= 1;
+            if (last) deps.tap?.note("brain.turn_limit_wrap_up", { turns: this.#turns, maxTurns });
+            return this.#observation.stream(ctx, streamOptions, last ? "limit" : undefined);
           }
           if (this.#attachments) {
             const { blocks, tokens, images } = this.#attachments;
