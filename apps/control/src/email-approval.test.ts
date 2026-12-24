@@ -563,7 +563,7 @@ test("the Brain waits for the owner's answer, but hears at once what the owner a
         toolCallId: crypto.randomUUID(),
         ownerAdded: () => added,
       })) as {
-        data: { agentId: string; status: string; awaitingOwnerApproval: boolean };
+        data: { agentId: string; status: string; approvalCard: string };
       }
     ).data;
   try {
@@ -581,7 +581,10 @@ test("the Brain waits for the owner's answer, but hears at once what the owner a
 
     added = true;
     const waiting = await spawning;
-    expect(waiting).toMatchObject({ status: "running", awaitingOwnerApproval: true });
+    expect(waiting).toMatchObject({
+      status: "running",
+      approvalCard: expect.stringContaining("waiting for their answer"),
+    });
     // Something said between two waits is still unheard when the second one starts.
     await call("wait_agent", { targets: [waiting.agentId] });
     // Waiting would last until the owner answers a card they want changed.
@@ -600,11 +603,11 @@ test("the Brain waits for the owner's answer, but hears at once what the owner a
         "wait_agent",
         { targets: [waiting.agentId] },
         { toolCallId: "wait" },
-      )) as { data: { agents: { status: string; awaitingOwnerApproval: boolean }[] } })();
+      )) as { data: { agents: { status: string; approvalCard: string }[] } })();
     mail.answer(card.approvalId, "approve");
     const [agent] = (await settled).data.agents;
     expect(agent!.status).not.toBe("running");
-    expect(agent!.awaitingOwnerApproval).toBe(false);
+    expect(agent!.approvalCard).toStartWith("This worker has no card");
     expect(mail.state.sent).toEqual(["v1"]);
   } finally {
     await coordinator.close();
