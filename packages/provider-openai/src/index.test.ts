@@ -2243,6 +2243,31 @@ describe("OpenAiLiveGateway", () => {
     ]);
   });
 
+  test("no answer rests on today's plans while word that they are gone waits", async () => {
+    const live = harness({
+      answers: async () => [
+        { choice: "delegate", confidence: 0.95 },
+        { choice: "todays_plans", confidence: 0.7 },
+      ],
+    });
+    await live.start();
+    const call = { voiceSessionId: "voice-1", providerSessionId: "live_1" };
+    live.gateway.setOwnerBriefingCoverage(call, ["calendar"]);
+    live.say("Is the printer call still on?");
+    live.push({ type: "session.output_transcript.delta", delta: "Let me see", start_ms: 1 });
+    live.gateway.addBackground({ ...call, brief: "The shop shuts at six." });
+    live.delegate("item_1");
+    await Bun.sleep(40);
+    expect(live.calls).toEqual([]);
+
+    live.push({ type: "session.output_transcript.delta", delta: "And", start_ms: 2 });
+    live.gateway.addBackground({ ...call, brief: "Gone.", trust: "daemon", withdraws: true });
+    live.say("And is lunch still on?");
+    live.delegate("item_2");
+    await Bun.sleep(40);
+    expect(live.calls.map(({ providerCallId }) => providerCallId)).toEqual(["item_2"]);
+  });
+
   test("says so when work could not be started", async () => {
     const live = harness();
     await live.start();

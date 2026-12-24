@@ -1075,6 +1075,7 @@ type ActiveCall = {
         content: string;
         redactDiagnostic?: boolean;
         volatile?: boolean;
+        withdraws?: boolean;
         isCurrent?: () => boolean;
         preserveCapture?: boolean;
         onSent?: () => void;
@@ -6089,6 +6090,8 @@ export class OpenAiLiveGateway {
   addBackground(input: {
     /** Context pointers must decay with the conversation, not become standing instructions. */
     volatile?: boolean;
+    /** Takes back facts she was given, so no answer may rest on them while it waits. */
+    withdraws?: boolean;
     isCurrent?: () => boolean;
     /** Fired after the final queued part actually reaches the socket. */
     onSent?: () => void;
@@ -6135,6 +6138,7 @@ export class OpenAiLiveGateway {
         content: header + part + end,
         isCurrent: input.isCurrent,
         ...(input.volatile && { volatile: true, redactDiagnostic: true }),
+        ...(input.withdraws && { withdraws: true }),
         preserveCapture,
         onSent: index === parts.length - 1 ? input.onSent : input.onPartial,
       });
@@ -6226,10 +6230,17 @@ export class OpenAiLiveGateway {
 
   /**
    * Send the silent facts that wait for a pause ahead of an answer that rests on them. False if any
-   * could not be sent.
+   * could not be sent, or if some of them are about to be withdrawn.
    */
   private flushFacts(call: ActiveCall): boolean {
     if (call.closed || call.analysis || call.privateExit) return false;
+    // A withdrawal is an instruction, which could cut her short, so it keeps its place.
+    if (
+      call.background.some(
+        (item) => typeof item === "object" && item.withdraws && item.isCurrent?.() !== false,
+      )
+    )
+      return false;
     for (;;) {
       const index = call.background.findIndex((item) => typeof item === "object" && item.volatile);
       const next = call.background[index];

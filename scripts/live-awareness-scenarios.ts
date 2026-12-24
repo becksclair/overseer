@@ -70,12 +70,12 @@ export const checklist = (
 
 /** How the daemon marks a change for her. */
 const marks = (say: Say) => ({
-  now: say("Now: ", "Ahora: "),
+  now: say("Changed to: ", "Cambiado a: "),
   gone: say("Cancelled or taken off the calendar: ", "Cancelado o quitado del calendario: "),
   done: say("Done or removed: ", "Hecho o quitado: "),
   ended: say(
-    "No longer available. Disregard everything earlier from this source.",
-    "Ya no está disponible. Descarta todo lo anterior de esta fuente.",
+    "No longer available. Disregard everything earlier from this source",
+    "Ya no está disponible. Descarta todo lo anterior de esta fuente",
   ),
 });
 

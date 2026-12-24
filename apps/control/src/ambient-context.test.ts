@@ -103,7 +103,7 @@ describe("private call context slots", () => {
     slots.update(state("calendar", { lunch: "Lunch at 15:00", gym: "Gym at 18:00" }));
     flush();
     const update = take();
-    expect(update).toContain("Now: Lunch at 15:00 (was: Lunch at 14:00)");
+    expect(update).toContain("Changed to: Lunch at 15:00 (was: Lunch at 14:00)");
     expect(update).toContain("New: Gym at 18:00");
     expect(update).toContain("Cancelled or taken off the calendar: Review at 16:00");
   });
@@ -284,7 +284,7 @@ describe("private call context slots", () => {
     slots.update(phone("15:00", false));
     flush();
     const moved = take();
-    expect(moved).toContain("Now: 15:00 – ends later · Lunch (was: 14:00");
+    expect(moved).toContain("Changed to: 15:00 – ends later · Lunch (was: 14:00");
     // The other calendar still lists it, so it is not called cancelled yet.
     expect(moved).not.toContain("Review");
     slots.update(google("15:00", false));
@@ -325,7 +325,7 @@ describe("private call context slots", () => {
     flush();
     slots.update(google("15:00"));
     flush();
-    expect(take()).toContain("Now: 15:00: Lunch (was: 14:00: Lunch)");
+    expect(take()).toContain("Changed to: 15:00: Lunch (was: 14:00: Lunch)");
     slots.clear("whatsapp");
     slots.update(phone("14:00"));
     flush();
@@ -351,7 +351,7 @@ describe("private call context slots", () => {
     take();
     slots.update(agenda("calendar", [event("lunch", "15:00: Lunch")]));
     flush();
-    expect(take()).toContain("Now: 15:00: Lunch (was: 14:00: Lunch)");
+    expect(take()).toContain("Changed to: 15:00: Lunch (was: 14:00: Lunch)");
   });
 
   test("a calendar she stops sharing is dropped without naming its events", () => {
@@ -531,7 +531,7 @@ describe("private call context slots", () => {
     expect(take()).not.toContain("Cancelled");
     slots.clear("deviceCalendar");
     flush();
-    expect(take()).toMatch(/Upcoming calendar\. This replaces everything earlier[^]*Lunch$/u);
+    expect(take()).toMatch(/Upcoming calendar\..* This replaces everything earlier[^]*Lunch$/u);
   });
 
   test("a move told by a calendar that is then withdrawn no longer counts", () => {
@@ -776,7 +776,7 @@ describe("between two calls", () => {
     next.flush();
     const said = next.take();
     expect(said).toContain("Changed since Bex's last call:");
-    expect(said.match(/Now: 15:00: Lunch \(was: 14:00: Lunch\)/gu)).toHaveLength(1);
+    expect(said.match(/Changed to: 15:00: Lunch \(was: 14:00: Lunch\)/gu)).toHaveLength(1);
     expect(said.match(/Cancelled or taken off the calendar: 16:00/gu)).toHaveLength(1);
     expect(said).toContain("Done or removed: Milk");
     expect(said).toContain("New: Bread");
@@ -843,6 +843,97 @@ describe("between two calls", () => {
     expect(next.take()).toBe("");
   });
 
+  test("a calendar change goes on to the next call until it is undone or its calendar is gone", () => {
+    const changesAfter = (...then: AmbientState[]) => {
+      const { slots, flush } = call();
+      for (const each of [google("14:00"), phone("14:00"), google("14:00", false), ...then]) {
+        slots.update(each);
+        flush();
+      }
+      return ["calendar" as const, "deviceCalendar" as const].flatMap((source) =>
+        (slots.memory().get(source)?.changes ?? []).map(({ line }) => line),
+      );
+    };
+    expect(changesAfter()).toEqual([]);
+    expect(changesAfter(phone("14:00", false))).toEqual([
+      expect.stringContaining("Cancelled or taken off the calendar: 16:00"),
+    ]);
+    expect(changesAfter(phone("14:00", false), google("14:00"))).toEqual([]);
+    expect(
+      changesAfter(phone("14:00", false), google("15:00", false), phone("15:00", false)),
+    ).toHaveLength(2);
+    // The rest of the day is the same, but these are other calendars.
+    const other = [
+      { ...google("14:00", false), scope: "work" },
+      { ...phone("14:00", false), scope: "work" },
+    ];
+    expect(changesAfter(phone("14:00", false), ...other)).toEqual([]);
+  });
+
+  test("a call that ends before it was told keeps the changes for the one after", () => {
+    const first = call();
+    for (const each of [google("14:00"), google("14:00", false)]) {
+      first.slots.update(each);
+      first.flush();
+    }
+    const calendar = "calendar" as const;
+    const { changes } = first.slots.memory().get(calendar)!;
+    expect(changes).toHaveLength(1);
+    const next = call({ earlier: new Map([[calendar, first.slots.memory().get(calendar)!]]) });
+    startWith(next, [google("14:00", false)]);
+    expect(next.slots.memory().get(calendar)?.changes).toEqual(changes);
+    next.flush();
+    expect(next.take()).toContain("Moved or cancelled earlier today, before this call:");
+    expect(next.slots.memory().get(calendar)?.changes).toEqual(changes);
+  });
+
+  test("a plan that was put back between two calls is not called cancelled in the second", () => {
+    for (const order of [
+      [google, phone],
+      [phone, google],
+    ] as const) {
+      const first = call();
+      for (const each of [
+        google("14:00"),
+        phone("14:00"),
+        ...order.map((of) => of("14:00", false)),
+      ]) {
+        first.slots.update(each);
+        first.flush();
+      }
+      const earlier = new Map(
+        [...first.slots.memory()].flatMap(([source, held]) =>
+          held ? [[source, held] as const] : [],
+        ),
+      );
+      expect([...earlier.values()].flatMap(({ changes = [] }) => changes)).toHaveLength(1);
+      for (const back of [order, order.toReversed()]) {
+        const next = call({ earlier });
+        startWith(next, [], []);
+        for (const of of back) {
+          next.slots.update(of("14:00"));
+          next.flush();
+        }
+        expect(next.take()).not.toContain("Cancelled");
+      }
+    }
+  });
+
+  test("a new media session that starts before the calendar is back keeps the changes", () => {
+    const { slots, flush } = call();
+    for (const each of [phone("14:00"), phone("14:00", false)]) {
+      slots.update({ ...each, scope: "work" });
+      flush();
+    }
+    slots.recheck(["deviceCalendar"]);
+    slots.hold();
+    slots.states();
+    slots.started(new Map());
+    slots.update({ ...phone("14:00", false), scope: "work" });
+    flush();
+    expect(slots.memory().get("deviceCalendar")?.changes).toHaveLength(1);
+  });
+
   test("hanging up keeps what she knew", () => {
     const { slots, flush } = call();
     let ended = false;
@@ -875,4 +966,43 @@ test("a source waiting on another goes ahead when that one turns out to have not
   slots.update({ ...google("14:00"), observedAtMs: 2 });
   flush();
   expect(take()).toContain("15:00 – ends later · Lunch");
+});
+
+const withdrawal = (from: AmbientState, to?: AmbientState) => {
+  const { slots, queue, flush } = call();
+  slots.update(from);
+  flush();
+  if (to) slots.update(to);
+  else slots.clear(from.source);
+  const [{ withdraws, brief }] = queue as [AmbientMessage];
+  flush();
+  return { withdraws, brief, covers: slots.knowledge().complete };
+};
+
+test("a source that is gone is withdrawn, also when only its calendars were changed", () => {
+  const told = "What you already told Bex";
+  const ended = withdrawal(phone("14:00"));
+  expect(ended).toMatchObject({ withdraws: true, brief: expect.stringContaining(told) });
+  const other = withdrawal(phone("14:00"), state("deviceCalendar", {}, { scope: "home" }));
+  expect(other).toMatchObject({ withdraws: true, brief: expect.stringContaining(told) });
+  expect(other.covers).toEqual([]);
+  expect(withdrawal(phone("14:00"), phone("15:00")).withdraws).toBe(false);
+  // Work the text operator does has no call to speak of.
+  expect(withdrawal(state("results", { a: "Report" })).brief).not.toContain("call");
+});
+
+test("compaction does not turn calendars she no longer has into an empty day", () => {
+  const { slots, queue, flush } = call();
+  const other = state("deviceCalendar", {}, { scope: "home" });
+  slots.update(phone("14:00"));
+  flush();
+  slots.update(other);
+  flush();
+  slots.compacted();
+  expect(queue).toMatchObject([{ withdraws: true }]);
+  flush();
+  expect(slots.knowledge().complete).toEqual([]);
+  slots.update({ ...phone("15:00"), scope: "home" });
+  flush();
+  expect(slots.knowledge().complete).toEqual(["deviceCalendar"]);
 });

@@ -67,7 +67,14 @@ export type LabDay = {
  * `reaches` is how the daemon words the change for her: for each fact, the fragments that one line
  * of an append must hold.
  */
-export type LabChange = { at: number; source: string; what: string; reaches: string[][] };
+export type LabChange = {
+  at: number;
+  source: string;
+  what: string;
+  reaches: string[][];
+  /** It takes facts back, which the daemon sends as an instruction. */
+  withdraws?: boolean;
+};
 
 /**
  * A zone where it is now about `hour` o'clock, so that a story about lunch can be told at any time.
@@ -231,8 +238,13 @@ export async function openLab(options: {
       await Promise.resolve(end()).catch((error: unknown) => console.error("Cleanup:", error));
   };
   /** Noted before it happens, so that nothing can seem to arrive ahead of its cause. */
-  const changed = (source: string, what: string, reaches: string[][], at = Date.now()) => {
-    changes.push({ at, source, what, reaches });
+  const changed = (
+    source: string,
+    what: string,
+    reaches: string[][],
+    { at = Date.now(), withdraws = false } = {},
+  ) => {
+    changes.push({ at, source, what, reaches, withdraws });
   };
 
   try {
@@ -435,7 +447,7 @@ export async function openLab(options: {
       },
       /** The owner turns calendar sharing off on the phone, for the rest of the lab. */
       stopSharingCalendar(what: string, reaches: string[][]) {
-        changed("deviceCalendar", what, reaches);
+        changed("deviceCalendar", what, reaches, { withdraws: true });
         shared = false;
         shareCalendar?.();
       },
@@ -466,7 +478,7 @@ export async function openLab(options: {
           day: "numeric",
           timeZone: zone,
         }).format(at);
-        changed("clock", "The date changed", [[date]], at);
+        changed("clock", "The date changed", [[date]], { at });
       },
       /** Notes that no longer hold what the lab wrote, so something else changed them. */
       async foreignEdits() {

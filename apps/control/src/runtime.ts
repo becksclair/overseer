@@ -707,6 +707,7 @@ export type OperatorRuntimeOptions = Omit<
     /** Silent background for the voice model; see `prepare_context`. */
     addBackground?(input: {
       volatile?: boolean;
+      withdraws?: boolean;
       isCurrent?: () => boolean;
       onPartial?: () => void;
       onSent?: () => void;
@@ -8988,12 +8989,20 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const isPrivate = isPrivatePersona(persona.id);
     const earlier = new Map(isPrivate ? lastCall.day : undefined);
     if (lastCall.device !== deviceOf(device)) earlier.delete("deviceCalendar");
+    // What moved or was cancelled on an earlier day is old news.
+    const day = (ms: number) => localDay(ms, device?.timeZone);
+    const today = day(Date.now());
+    for (const [source, { changes = [], ...memory }] of earlier)
+      earlier.set(source, {
+        ...memory,
+        changes: changes.filter(({ atMs }) => day(atMs) === today),
+      });
     const slots: AmbientSlots = new AmbientSlots({
       locale,
       device: device?.kind,
       totals: ownerCard && isPrivate ? ambientTotals : undefined,
       earlier,
-      send({ isCurrent, restores, ...message }) {
+      send({ isCurrent, restores, withdraws, ...message }) {
         const connection = openAiConnections.get(sessionId);
         if (connection?.ambient?.slots !== slots) return;
         const { providerSessionId } = connection;
@@ -9003,8 +9012,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           voiceSessionId: sessionId,
           providerSessionId,
           brief: message.brief,
-          trust: message.trust,
-          volatile: true,
+          trust: withdraws ? "daemon" : message.trust,
+          volatile: !withdraws,
+          withdraws,
           isCurrent: () => {
             const active = openAiConnections.get(sessionId);
             return (

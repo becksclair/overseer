@@ -437,8 +437,8 @@ describe.each(["sky", "marta"] as const)("a day that changes during a call with 
     expect(update.match(/^- .*Lunch with Nora/gmu)).toEqual([
       expect.stringMatching(
         es
-          ? /Ahora: .*15:00 – 16:00: Lunch.*antes: .*14:00/u
-          : /Now: .*3:00\sPM – 4:00\sPM: Lunch.*was: .*2:00\sPM/u,
+          ? /Cambiado a: .*15:00 – 16:00: Lunch.*antes: .*14:00/u
+          : /Changed to: .*3:00\sPM – 4:00\sPM: Lunch.*was: .*2:00\sPM/u,
       ),
     ]);
     expect(update.match(/^- .*Budget review/gmu)).toEqual([
@@ -501,7 +501,7 @@ test("the next call starts from the day as it is and is told what changed since"
   expect(instructions!.content).not.toContain("Budget review");
   const changes = words(later);
   expect(changes).toContain("Changed since Bex's last call:");
-  expect(changes.match(/Now: .*Lunch with Nora/gu)).toHaveLength(1);
+  expect(changes.match(/Changed to: .*Lunch with Nora/gu)).toHaveLength(1);
   expect(changes.match(/Cancelled or taken off the calendar: .*Budget review/gu)).toHaveLength(1);
   expect(changes).toContain("Done or removed: [Groceries · Need Soon] Oat milk");
   expect(changes).not.toContain("Desk lamp");
@@ -510,6 +510,39 @@ test("the next call starts from the day as it is and is told what changed since"
   await day.call();
   await settled();
   expect(words(day.take())).not.toContain("Changed since");
+});
+
+test("the next call knows what moved or was cancelled in the one before, for that day", async () => {
+  const day = await startDay();
+  const [lunch, pottery] = [
+    { title: "Lunch", start: at("14:00"), endExclusive: at("15:00") },
+    { title: "Pottery class", start: at("18:00"), endExclusive: at("19:00") },
+  ];
+  day.world.google = [];
+  await day.call();
+  day.shareCalendar([lunch, pottery]);
+  await until(() => day.given().includes("Pottery class"));
+  const lunchAt3 = { ...lunch, start: at("15:00"), endExclusive: at("16:00") };
+  day.shareCalendar([lunchAt3]);
+  await until(() => day.given().includes("Cancelled"));
+  await day.hangUp();
+
+  const again = async (events: (typeof lunch)[]) => {
+    await day.call();
+    day.shareCalendar(events);
+    await until(() => day.given().includes("Lunch"));
+    await Bun.sleep(150);
+    return day.given();
+  };
+  const told =
+    /earlier today, before this call:\n- Changed to: .*15:00.*Lunch.*\n- Cancelled.*Pottery class/u;
+  expect(await again([lunchAt3])).toMatch(told);
+  await day.hangUp();
+  // It goes on to the call after that one, until sharing ends or the day does.
+  expect(await again([lunchAt3])).toMatch(told);
+  await day.hangUp();
+  setSystemTime(Date.parse(at("09:00", "2026-12-24")));
+  expect(await again([lunchAt3])).not.toContain("before this call");
 });
 
 test("midnight brings the new day into range and tells her the time", async () => {
@@ -573,7 +606,7 @@ test("messages that were edited, answered or deleted stop being pending", async 
   day.world.chats = [{ ...day.world.chats[0]!, text: "Lunch at three?" }];
   await day.speak();
   const update = words(day.take());
-  expect(update).toMatch(/Now: .*Lunch at three\? \(was: .*Lunch at two\?\)/u);
+  expect(update).toMatch(/Changed to: .*Lunch at three\? \(was: .*Lunch at two\?\)/u);
   expect(update).toMatch(/Read, answered or deleted: .*blue scarf/u);
 });
 
@@ -609,11 +642,16 @@ test("a check of today's plans rests on what they are when it is answered", asyn
   const answer = openAiPrompts("en").knownPlans;
   expect(await day.check("Is pottery still at six?", () => pottery("19:30", "20:30"))).toEqual([]);
   const told = words(day.take());
-  expect(told.indexOf("Now: 2026-12-23 19:30")).toBeGreaterThan(-1);
-  expect(told.indexOf(answer)).toBeGreaterThan(told.indexOf("Now: 2026-12-23 19:30"));
+  expect(told.indexOf("Changed to: 2026-12-23 19:30")).toBeGreaterThan(-1);
+  expect(told.indexOf(answer)).toBeGreaterThan(told.indexOf("Changed to: 2026-12-23 19:30"));
 
   expect(await day.check("And is it still on?", day.stopSharing)).toEqual(["delegate_to_operator"]);
-  expect(words(day.take())).not.toContain(answer);
+  const ended = day.take();
+  expect(words(ended)).not.toContain(answer);
+  // The calendar is in her instructions, so what takes it back has to weigh as much.
+  expect(ended.find(({ content }) => content?.includes("No longer available"))?.type).toBe(
+    "session.instructions.append",
+  );
   expect(await day.delegate("Is my class still on?")).toContain("stopped sharing its calendar");
 });
 
