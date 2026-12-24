@@ -223,10 +223,9 @@ describe("files written during a request", () => {
     const partial = join(home, "Downloads/report.csv.download");
     await mkdir(partial);
     await writeFile(join(partial, "report.csv"), "half");
-    const quiet = () => written.list()?.files[0]?.quietSeconds;
-    await until(() => quiet() === 1);
+    await until(() => written.list()?.files[0]?.quietSeconds === 1);
     await writeFile(join(partial, "report.csv"), "half and more");
-    await until(() => quiet() === 0);
+    await until(() => written.list()?.files[0]?.quietSeconds === 0);
   });
 
   test("another disk counts, and what does not fit the list is counted", async () => {
