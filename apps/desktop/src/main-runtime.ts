@@ -1973,6 +1973,7 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
           codingApprovalCards: 1,
           pluginApprovalCards: 1,
           messageApprovalCards: 1,
+          chatApprovalCards: 1,
           draftCards: 1,
           reminderPauseCards: 1,
           reminderCreateCards: 1,

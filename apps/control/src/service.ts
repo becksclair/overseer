@@ -31,6 +31,7 @@ import {
   type AnalysisCompanionControlMessage,
   type AnalysisCompanionView,
   type AnalysisSelectResultControlMessage,
+  type OutgoingMessage,
   type VoiceLocale,
 } from "@overseer/protocol";
 import {
@@ -389,6 +390,7 @@ type SocketData = {
   codingApprovalCards?: boolean;
   pluginApprovalCards?: boolean;
   messageApprovalCards?: boolean;
+  chatApprovalCards?: boolean;
   draftCards?: boolean;
   reminderPauseCards?: boolean;
   reminderCreateCards?: boolean;
@@ -1268,6 +1270,15 @@ function readTimeZone(value: unknown): string | undefined {
   }
 }
 
+/** Whether an app can show all of a message. One that cannot is never sent it. */
+function showsMessage(
+  { messageApprovalCards, chatApprovalCards }: SocketData,
+  message: OutgoingMessage | undefined,
+): boolean {
+  if (!message) return true;
+  return ("kind" in message ? chatApprovalCards : messageApprovalCards) === true;
+}
+
 function describeConversationDevice(
   owner: SessionOwner | null,
   hasMapActions: boolean,
@@ -1926,10 +1937,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
     socket: ServerWebSocket<SocketData> | undefined,
     owner: DaemonToolScope,
     active: DaemonToolScope | undefined,
-    withMessage: boolean,
+    message: OutgoingMessage | undefined,
   ): PluginApprovalScreen {
     if (!socket?.data.pluginApprovalCards) return "no_screen";
-    if (withMessage && !socket.data.messageApprovalCards) return "outdated_app";
+    if (!showsMessage(socket.data, message)) return "outdated_app";
     const taken =
       (active && codingApprovals.currentCard(active)) ||
       daemonTools.currentCard(owner, active)?.state === "pending";
@@ -1971,7 +1982,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             (socket.data.codingApprovalCards && scope
               ? codingApprovals.currentCard(scope)
               : undefined) ??
-            (plugin?.args.message && !socket.data.messageApprovalCards ? undefined : plugin) ??
+            (showsMessage(socket.data, plugin?.args.message) ? plugin : undefined) ??
             (owner ? daemonTools.currentCard(owner, scope) : null),
         };
         socket.send(JSON.stringify(message));
@@ -2865,8 +2876,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               const current = currentScope();
               return !!current && daemonToolScopeKey(current) === daemonToolScopeKey(scope);
             },
-            (withMessage) =>
-              approvalScreen(socket, scope, daemonToolScope(sessionId, socket), withMessage),
+            (message) => approvalScreen(socket, scope, daemonToolScope(sessionId, socket), message),
             () => {
               sendApprovalCards(socket);
               options.workGraph?.markDirty(sessionId);
@@ -5484,6 +5494,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             data.pluginApprovalCards = data.actionApprovalCards && value.pluginApprovalCards === 1;
             data.messageApprovalCards =
               data.pluginApprovalCards && value.messageApprovalCards === 1;
+            data.chatApprovalCards = data.pluginApprovalCards && value.chatApprovalCards === 1;
             data.draftCards = value.draftCards === 1;
             data.reminderPauseCards =
               data.principal.kind === "admin" &&
@@ -7316,12 +7327,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ? pluginApprovals.bind(
             expected,
             isOwnerCurrent,
-            (withMessage) =>
+            (message) =>
               approvalScreen(
                 targetFor(ledger.actionSession(sessionId), false)?.socket,
                 expected,
                 daemonToolScope(sessionId),
-                withMessage,
+                message,
               ),
             refreshCards,
             {

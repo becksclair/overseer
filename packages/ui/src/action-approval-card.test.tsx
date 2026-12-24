@@ -1,4 +1,9 @@
-import type { ActionApproval, CodingApproval, OutgoingMessage } from "@overseer/protocol";
+import type {
+  ActionApproval,
+  CodingApproval,
+  OutgoingChat,
+  OutgoingEmail,
+} from "@overseer/protocol";
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ActionApprovalCard } from "./action-approval-card.tsx";
@@ -193,7 +198,7 @@ test("renders plugin_mcp_call approvals for destructive plugin writes", () => {
   expect(html).toContain(">Allow once</button>");
 });
 
-const emailApproval = (message: Partial<OutgoingMessage> = {}): ActionApproval => ({
+const emailApproval = (message: Partial<OutgoingEmail> = {}): ActionApproval => ({
   state: "pending",
   taskId: "task-plugin-2",
   approvalId: "daemon:plugin:22222222-2222-4222-8222-222222222222",
@@ -257,4 +262,69 @@ test("points out what an email's text alone would not show", () => {
   expect(html).toContain("invisible characters");
   expect(html).toContain("could arrive twice");
   expect(html).toContain("elsewhere@example.com");
+});
+
+const chatApproval = (message: Partial<OutgoingChat> = {}): ActionApproval => ({
+  state: "pending",
+  taskId: "task-plugin-3",
+  approvalId: "daemon:plugin:33333333-3333-4333-8333-333333333333",
+  expiresAt: Date.now() + 60_000,
+  tool: "plugin_mcp_call",
+  args: {
+    plugin: "whatsapp-connector",
+    server: "whatsapp",
+    mcpTool: "confirm_draft",
+    summary: '{"decision":"send"}',
+    destructive: true,
+    message: {
+      kind: "chat",
+      service: "WhatsApp",
+      recipient: { kind: "person", name: "Mara", number: "+1 202 555 0123" },
+      text: "<b>Thursday</b> works.",
+      attachments: [{ name: "plan.pdf", size: 1_234_000 }],
+      hiddenCharacters: false,
+      ...message,
+    },
+  },
+  reason: "Synthetic",
+});
+
+test("shows a chat message as a message, not as an email", () => {
+  const html = render(chatApproval({ text: `Start${"\nline".repeat(5_000)}\n<b>End</b>` }));
+  for (const part of [
+    "Send this WhatsApp message?",
+    "Mara",
+    "+1 202 555 0123",
+    "plan.pdf",
+    "1.2 MB",
+    "\n&lt;b&gt;End&lt;/b&gt;",
+    ">Send</button>",
+    "t send</button>",
+  ])
+    expect(html).toContain(part);
+  for (const part of ["email", "Subject", "confirm_draft", "Disappears"])
+    expect(html).not.toContain(part);
+});
+
+test("shows what a chat reply or reaction is about and who gets it", () => {
+  const quoted = { sender: "Theo", text: "Which day?" };
+  const group = { kind: "group", name: "Book club" } as const;
+  const reply = render(
+    chatApproval({
+      recipient: group,
+      replyTo: quoted,
+      attachments: [],
+      disappearsAfterSeconds: 604_800,
+      hiddenCharacters: true,
+    }),
+  );
+  for (const part of ["Group", "Book club", "Reply to", "Theo", "Which day?", "after 7 days"])
+    expect(reply).toContain(part);
+  expect(reply).toContain("This message contains invisible characters");
+  expect(reply).not.toContain("Attached");
+
+  const reaction = render(chatApproval({ recipient: group, reactionTo: quoted, text: "👍" }));
+  expect(reaction).toContain("Send this WhatsApp reaction?");
+  expect(reaction).toContain("Reacts to");
+  expect(reaction).toContain("👍");
 });

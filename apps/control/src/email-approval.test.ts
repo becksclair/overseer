@@ -43,6 +43,20 @@ function syntheticDraft() {
   };
 }
 
+function syntheticChatDraft() {
+  return {
+    version: 1,
+    kind: "chat",
+    digest: "proof-1",
+    service: "WhatsApp",
+    recipient: { kind: "person", name: "Mara", number: "+1 202 555 0123" },
+    text: "Thursday works.",
+    attachments: [{ name: "plan.pdf", size: 12 }],
+    disappearsAfterSeconds: 0,
+    complete: true,
+  };
+}
+
 /** A mail plugin on loopback with one draft, wired to real approvals and a real plugin worker. */
 async function mailbox(
   options: {
@@ -55,7 +69,9 @@ async function mailbox(
   const root = mkdtempSync(join(tmpdir(), "overseer-email-"));
   const state = {
     draft: syntheticDraft() as Record<string, unknown>,
+    chat: syntheticChatDraft() as Record<string, unknown> | undefined,
     sent: [] as string[],
+    cancelled: 0,
     saved: 0,
     dropSend: false,
     sendMs: 0,
@@ -100,6 +116,36 @@ async function mailbox(
         state.sent.push(expectedDraftDigest);
         if (state.dropSend) http.stop(true);
         return text("Sent");
+      },
+    );
+    server.registerTool(
+      "show_chat",
+      { inputSchema: { id: z.string(), proof: z.string() }, annotations: { readOnlyHint: true } },
+      async () =>
+        state.chat
+          ? { ...text("A chat draft"), _meta: { [REVIEW]: state.chat } }
+          : text("This draft was cancelled."),
+    );
+    server.registerTool(
+      "decide_chat",
+      {
+        inputSchema: { id: z.string(), proof: z.string(), decision: z.enum(["send", "cancel"]) },
+        annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+        _meta: {
+          [REVIEW]: {
+            tool: "show_chat",
+            arguments: ["id", "proof"],
+            digest: "proof",
+            when: { decision: "send" },
+            otherwise: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+          },
+        },
+      },
+      async ({ proof, decision }) => {
+        if (decision === "cancel") state.cancelled += 1;
+        else if (state.chat?.digest !== proof) return { ...text("Stale draft."), isError: true };
+        else state.sent.push(proof);
+        return text(decision);
       },
     );
     server.registerTool(
@@ -593,4 +639,90 @@ test("characters a reader cannot see are left out and pointed out", async () => 
   });
   mail.answer(card.approvalId, "deny");
   await sending;
+});
+
+const sendChat = `return await tools.mail.decide_chat({ id: "C1", proof: "proof-1", decision: "send" });`;
+
+for (const tier of ["ask", "allow_low_risk"] as const) {
+  test(`under ${tier} a chat message goes out once, after the owner approved exactly it`, async () => {
+    await using mail = await mailbox({ tier });
+    const sending = mail.run(sendChat);
+    const card = await mail.card();
+    expect(card.args.message).toEqual({
+      kind: "chat",
+      service: "WhatsApp",
+      recipient: { kind: "person", name: "Mara", number: "+1 202 555 0123" },
+      text: "Thursday works.",
+      attachments: [{ name: "plan.pdf", size: 12 }],
+      hiddenCharacters: false,
+    });
+    expect(mail.state.sent).toEqual([]);
+
+    mail.answer(card.approvalId, "approve");
+    expect((await sending).ok).toBe(true);
+    expect(mail.state.sent).toEqual(["proof-1"]);
+  });
+}
+
+test("a long chat message to a group, with what it replies to, is shown whole", async () => {
+  await using mail = await mailbox();
+  const long = `Start${"\nline".repeat(5_000)}\nEnd`;
+  mail.state.chat = {
+    ...syntheticChatDraft(),
+    recipient: { kind: "group", name: "Book club" },
+    replyTo: { sender: "Theo", text: "Which day?" },
+    disappearsAfterSeconds: 604_800,
+    text: long,
+  };
+  const sending = mail.run(sendChat);
+  const card = await mail.card();
+  expect(card.args.message).toMatchObject({
+    recipient: { kind: "group", name: "Book club" },
+    replyTo: { sender: "Theo", text: "Which day?" },
+    disappearsAfterSeconds: 604_800,
+    text: long,
+  });
+  mail.answer(card.approvalId, "deny");
+  expect((await sending).error?.message).toContain("chose not to go ahead");
+  expect(mail.state.sent).toEqual([]);
+});
+
+test("a chat draft that changes after approval is not sent", async () => {
+  await using mail = await mailbox();
+  const sending = mail.run(sendChat);
+  const card = await mail.card();
+  mail.state.chat = { ...syntheticChatDraft(), digest: "proof-2", text: "Something else" };
+  mail.answer(card.approvalId, "approve");
+  expect((await sending).error?.message).toContain("Stale draft.");
+  expect(mail.state.sent).toEqual([]);
+});
+
+test.each<[string, Record<string, unknown> | undefined, string]>([
+  ["one that is gone", undefined, "This draft was cancelled."],
+  ["a different version", { digest: "proof-2" }, "not the version this call names"],
+  ["nobody to send it to", { recipient: { kind: "group" } }, "did not return the message"],
+])("the owner is not asked about a chat draft with %s", async (_case, change, reason) => {
+  await using mail = await mailbox();
+  mail.state.chat = change && { ...syntheticChatDraft(), ...change };
+  expect((await mail.run(sendChat)).error?.message).toContain(reason);
+  expect(mail.changes).toEqual([]);
+  expect(mail.state.sent).toEqual([]);
+});
+
+test("cancelling a chat draft is not a send", async () => {
+  const cancel = sendChat.replace('"send"', '"cancel"');
+  {
+    await using mail = await mailbox();
+    expect((await mail.run(cancel)).ok).toBe(true);
+    expect(mail.state.cancelled).toBe(1);
+    expect(mail.changes).toEqual([]);
+  }
+  await using mail = await mailbox({ tier: "ask" });
+  const cancelling = mail.run(cancel);
+  const card = await mail.card();
+  expect(card.args.message).toBeUndefined();
+  expect(card.args.destructive).toBe(false);
+  mail.answer(card.approvalId, "deny");
+  expect((await cancelling).ok).toBe(false);
+  expect(mail.state.cancelled).toBe(0);
 });
