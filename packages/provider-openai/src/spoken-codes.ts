@@ -48,6 +48,13 @@ const SPOKEN: Record<VoiceLocale, { label: string; words: Record<string, string>
   },
 };
 
+/** The names of the letters in Spanish: "eme" is M. In English her transcript writes the letter. */
+export const SPANISH_LETTERS = new Map(
+  Object.entries(SPOKEN["es-ES"].words).flatMap(([letter, name]): [string, string][] =>
+    /[A-Z]/u.test(letter) ? [[name, letter]] : [],
+  ),
+);
+
 /** Web and email addresses, and paths. Codes inside them are not read out on their own. */
 const ADDRESS = String.raw`(?<!\S)\S*(?:://|@|/)\S*`;
 /** A phone number, or a run of capitals, digits and hyphens. Not an amount, or part of a longer word. */

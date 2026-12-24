@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { codesIn, createCodeEar, misread, type CodeEar } from "./code-ear.ts";
+import { codesIn, createCodeEar, misread, writtenCodes, type CodeEar } from "./code-ear.ts";
 import { FakeSocket } from "./gateway-fixture.ts";
 import { OpenAiLiveGateway } from "./index.ts";
 
@@ -24,6 +24,24 @@ test("finds the codes and long numbers she says, and nothing else", () => {
     "One or two of us, on the 24th of December 2026.",
   ])
     expect(codes(text)).toEqual([]);
+});
+
+test("writes down a code as it was spoken", () => {
+  for (const [said, ...written] of [
+    ["The order number is three, zero zero zero, five five, eight six six.", "300055866"],
+    ["Triple zero, four, then nine nine one", "0004"],
+    ["trescientos... cero, cinco, cinco... ocho, seis, seis. ¿Correcto?", "300055866"],
+    ["Cinco, uve doble, be, dos dos, cero tres, ka, siete.", "5WB2203K7"],
+    ["Five W B, two two, zero three, K seven. It's 4006 6718.", "5WB2203K7", "40066718"],
+    // The word a letter is spelled by counts for more than the letter.
+    ["M for Mike, T for Delta, nine nine one four", "MD9914"],
+    ["Eme de Madrid, de de Dinamarca, nueve, nueve, uno, cuatro. Repítemelo", "MD9914"],
+    // "A" may be the letter or the start of "a ver".
+    ["Ocho, dos, seis, uno. A ver", "8261"],
+    ["Ocho, dos, seis, uno a ver", "8261A", "8261"],
+    ["El 22 de enero a las 9:15, 386,20 €."],
+  ] as const)
+    expect(writtenCodes(said)).toEqual([...written]);
 });
 
 test("accepts a code however the listener writes it", () => {

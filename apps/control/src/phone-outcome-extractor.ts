@@ -9,6 +9,7 @@ import type {
   SpeakerAttributedFact,
   SpeakerAttributedFactField,
 } from "@overseer/protocol";
+import { writtenCodes } from "@overseer/provider-openai";
 import { parseLocalizedEurAmount } from "./phone-errand-policy.ts";
 import type { NowFollowupSection } from "./now-followup-tool.ts";
 
@@ -713,6 +714,34 @@ export function conditionCandidates(
   return conditions;
 }
 
+/** Every code said on the call, except the ones the owner already had. */
+export function codeCandidates(
+  turns: readonly Pick<TranscriptTurn, "text">[],
+  ...known: readonly (string | undefined)[]
+) {
+  const owners = new Set(known.flatMap((text) => writtenCodes(text ?? "")));
+  return [...new Set(turns.flatMap(({ text }) => writtenCodes(text)))].filter(
+    (code) => !owners.has(code),
+  );
+}
+
+const isPiece = (code: string, others: readonly string[]) =>
+  others.some((other) => other !== code && other.includes(code));
+
+/** The codes to report. A piece of a longer one is not a code of its own. */
+function reviewedCodes(
+  found: readonly { code: string; sure: boolean }[],
+  { goal, orderOrDetails }: PhoneOutcomeExtractionContext,
+) {
+  const settled = found.filter(({ sure }) => sure).map(({ code }) => code);
+  const doubtful = found.filter(({ sure }) => !sure).map(({ code }) => code);
+  const known = [...settled, ...doubtful, ...writtenCodes(`${goal}. ${orderOrDetails ?? ""}`)];
+  return {
+    codes: settled.filter((code) => !isPiece(code, settled)),
+    doubtful: doubtful.filter((code) => !isPiece(code, known)),
+  };
+}
+
 export function extractSpeakerAttributedOutcome(
   events: readonly EventEnvelope[],
   connected: boolean,
@@ -946,6 +975,9 @@ export function extractSpeakerAttributedOutcome(
   };
 
   const confirmationRefFact = latestAccepted("confirmation_ref");
+  // What the reviewer found also covers corrections and codes read out one digit at a time.
+  const { codes, doubtful } = reviewedCodes(review?.codes ?? [], context);
+  const reference = codes.length === 1 ? codes[0] : confirmationRefFact?.value;
   const etaFact = latestAccepted("eta_or_time");
   const dateFact = latestAccepted("date");
   const priceFact = latestAccepted("price");
@@ -977,7 +1009,7 @@ export function extractSpeakerAttributedOutcome(
     date: dateFact?.value,
     price: priceFact?.value,
     etaOrTime: etaFact?.value,
-    confirmationReference: confirmationRefFact?.value,
+    confirmationReference: reference ?? codes[0],
     partNumber: partNumberFact?.value,
   };
   const missing: string[] = requested
@@ -1047,7 +1079,7 @@ export function extractSpeakerAttributedOutcome(
 
   // Rule 4: Concise natural readback summary built strictly from venue-accepted facts.
   const summaryParts: string[] = [];
-  if (confirmationRefFact) summaryParts.push(`ref ${confirmationRefFact.value}`);
+  if (reference) summaryParts.push(`ref ${reference}`);
   if (dateFact) summaryParts.push(dateFact.value);
   if (etaFact) summaryParts.push(etaFact.value);
   if (priceFact)
@@ -1165,7 +1197,7 @@ export function extractSpeakerAttributedOutcome(
     followupEntry = [
       context.venueName,
       context.goal,
-      confirmationRefFact ? `ref ${confirmationRefFact.value}` : undefined,
+      reference ? `ref ${reference}` : undefined,
       dateFact ? `date: ${dateFact.value}` : undefined,
       etaFact ? `ETA/time: ${etaFact.value}` : undefined,
       priceFact ? `price: ${priceFact.value}` : undefined,
@@ -1275,6 +1307,14 @@ export function extractSpeakerAttributedOutcome(
     notesParts.push("Call finished.");
   }
 
+  const spanish = context.language === "es-ES";
+  const codeNotes = [
+    codes.length && `${spanish ? "Códigos que dieron" : "Codes they gave"}: ${codes.join(" · ")}.`,
+    doubtful.length &&
+      `${spanish ? "Códigos por comprobar" : "Codes to check with them"}: ${doubtful.join(" · ")}.`,
+  ];
+  notesParts.unshift(...codeNotes.filter((note) => typeof note === "string"));
+
   // Rule 5: Safe memory gate — ONLY when confirmed with genuine venue evidence!
   let learnedMemory: string | undefined;
   let learnedMemoryProvenance: ProvenanceRecord | undefined;
@@ -1319,7 +1359,7 @@ export function extractSpeakerAttributedOutcome(
   })();
 
   const acceptedTerms: PhoneErrandAcceptedTerms = {
-    ...(confirmationRefFact ? { confirmationReference: confirmationRefFact.value } : {}),
+    ...(reference ? { confirmationReference: reference } : {}),
     ...(etaFact ? { etaOrTime: etaFact.value } : {}),
     ...(dateFact ? { date: dateFact.value } : {}),
     ...(priceFact ? { price: priceFact.value } : {}),
@@ -1351,7 +1391,7 @@ export function extractSpeakerAttributedOutcome(
     missingAnswers: missing,
     facts,
     acceptedTerms,
-    ...(confirmationRefFact ? { confirmationReference: confirmationRefFact.value } : {}),
+    ...(reference ? { confirmationReference: reference } : {}),
     ...(etaFact ? { etaOrTime: etaFact.value } : {}),
     ...(dateFact ? { date: dateFact.value } : {}),
     ...(priceFact ? { price: priceFact.value } : {}),

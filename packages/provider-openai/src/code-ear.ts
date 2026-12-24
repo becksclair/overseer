@@ -7,6 +7,7 @@
  */
 import type { VoiceLocale } from "@overseer/protocol";
 import type { CodeJudge } from "./intent.ts";
+import { SPANISH_LETTERS } from "./spoken-codes.ts";
 
 const words = (text: string) => text.split(" ");
 const numbered = (text: string, from = 0): [string, number][] =>
@@ -128,6 +129,12 @@ function numberAt(
   return used ? { digits: String(value), used } : undefined;
 }
 
+/** What stands between a word and the next one, or the end. */
+function between(text: string, matches: RegExpExecArray[], index: number): string {
+  const here = matches[index]!;
+  return text.slice(here.index + here[0].length, matches[index + 1]?.index);
+}
+
 /**
  * The digits in `text`, in order, with a break wherever another word comes between them. With
  * `codes`, the ones that belong to a code or long number are marked. Those of a price or time in
@@ -158,11 +165,7 @@ function digitsIn(text: string, { codes = false, amounts = false } = {}): Heard[
     capitals = false;
     span = undefined;
   };
-  const joined = (index: number) => {
-    const after = matches[index + 1];
-    const from = matches[index]!.index + matches[index]![0].length;
-    return after !== undefined && /^[\s-]*$/u.test(text.slice(from, after.index));
-  };
+  const joined = (index: number) => /^[\s-]*$/u.test(between(text, matches, index));
   for (let index = 0; index < tokens.length; index += 1) {
     const match = matches[index]!;
     const number = numberAt(tokens, index, joined);
@@ -189,6 +192,66 @@ function digitsIn(text: string, { codes = false, amounts = false } = {}): Heard[
 export const codesIn = (said: string): Code[] => [
   ...new Set(digitsIn(said, { codes: true }).flatMap(({ code }) => code ?? [])),
 ];
+
+/** Also ordinary words, so it is unclear whether a code starts or ends with one: "a 4567". */
+const LETTER_OR_WORD = /^(?:a|e|o|y|i|be|ce|de|ka|te|u)$/iu;
+
+/**
+ * Every code spoken in `text`, as it would be written: "eme de Madrid, tres, dos ceros" is M300.
+ * Where that is unclear it gives both readings.
+ */
+export function writtenCodes(text: string): string[] {
+  const matches = tokenize(text, false);
+  const tokens = matches.map(([token]) => token.toLowerCase());
+  const joined = (index: number) => /^[\s-]*$/u.test(between(text, matches, index));
+  const codes: string[] = [];
+  let code = "";
+  let first = false;
+  let last = false;
+  const end = () => {
+    const readings = [code, first && code.slice(1), last && code.slice(0, -1)];
+    for (const reading of readings) {
+      const digits = reading ? reading.replaceAll(/\D/gu, "").length : 0;
+      if (reading && digits >= (/[A-Z]/u.test(reading) ? 3 : 4)) codes.push(reading);
+    }
+    code = "";
+    first = last = false;
+  };
+  for (let index = 0; index < tokens.length; index += 1) {
+    const word = matches[index]![0];
+    const double = tokens[index] === "uve" && tokens[index + 1] === "doble";
+    const number = double ? undefined : numberAt(tokens, index, joined);
+    const letter = double
+      ? "W"
+      : (SPANISH_LETTERS.get(tokens[index]!) ?? (CAPITALS.test(word) ? word : undefined));
+    if (number) {
+      code += number.digits;
+      last = false;
+      index += number.used - 1;
+    } else if (letter) {
+      if (double) index += 1;
+      const by = /^(?:for|de|como)$/u.test(tokens[index + 1] ?? "")
+        ? 2
+        : tokens[index + 1] === "as" && tokens[index + 2] === "in"
+          ? 3
+          : 0;
+      const name = by ? (matches[index + by]?.[0] ?? "") : "";
+      // "D for Delta". The recogniser may take the letter for another, but not the word.
+      const named =
+        /^\p{Lu}\p{Ll}/u.test(name) || name.startsWith(letter.toLowerCase())
+          ? name[0]!.toUpperCase()
+          : undefined;
+      last = !named && LETTER_OR_WORD.test(word);
+      first ||= !code && last;
+      code += named ?? letter;
+      if (named) index += by;
+    } else end();
+    // The dots of a hesitation can come inside a code. The end of a sentence cannot.
+    if (/(?<!\.)[.!?](?!\.)/u.test(between(text, matches, index))) end();
+  }
+  end();
+  return [...new Set(codes)];
+}
 
 /**
  * The codes that did not come out as she meant them. Lines the two sequences of digits up, so that

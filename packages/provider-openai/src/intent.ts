@@ -1909,6 +1909,8 @@ export type ErrandReview = {
   objectiveResolved?: boolean;
   acceptedReadback?: boolean;
   price?: ErrandPrice | null;
+  /** The codes the venue gave, each in its final form. `sure` is false where that is in doubt. */
+  codes?: { code: string; sure: boolean }[];
 } & (
   | { verdict: ErrandVerdict; evidence: number }
   /** The outcome failed the confidence or speaker check. */
@@ -1920,6 +1922,8 @@ export type ErrandJudge = (input: {
   partySize?: number;
   noticeRequested?: boolean;
   conditions?: readonly Condition[];
+  /** Every code said on the call that the caller did not already have. */
+  codes?: readonly string[];
   privateObjective?: {
     objective: string;
     notes?: string;
@@ -1952,6 +1956,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
     prices,
     partySize,
     conditions = [],
+    codes = [],
     noticeRequested,
     previousTerms,
     authority,
@@ -2206,6 +2211,18 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
               },
             ],
           })),
+          ...codes.map((code, index) => ({
+            name: "code_" + index,
+            instructions: `By the end of the call, is ${code} exactly a complete reference, order number or code that the venue gave the caller? It may have been dictated in pieces. The assistant's readback counts if the venue accepted it or let it stand.`,
+            choices: [
+              { value: "yes", description: "Complete, and still right after every correction" },
+              {
+                value: "no",
+                description:
+                  "Corrected afterwards, only a part, misread, given by the caller, or something else such as a phone number, date or price",
+              },
+            ],
+          })),
           {
             name: "commitment",
             instructions:
@@ -2288,6 +2305,12 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
       }
       const objective = privateObjective ? extra.shift() : undefined;
       const included = extra.splice(0, handoffTurns.length);
+      const settled = extra.splice(0, codes.length);
+      const given = codes.flatMap((code, i) => {
+        const { choice, confidence } = settled[i] ?? { choice: "yes", confidence: 0 };
+        if (choice === "yes") return { code, sure: confidence >= 0.5 };
+        return confidence < 0.3 ? { code, sure: false } : [];
+      });
       const standing = extra.shift();
       const terms = authority === "transaction" ? extra.shift() : undefined;
       if (!verdict) return undefined;
@@ -2337,6 +2360,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
         return {
           verdict: "unverified",
           ...(known ? { commitment: known } : {}),
+          ...(given.length ? { codes: given } : {}),
           ...(supportingTurns.length ? { supportingTurns } : {}),
         };
       }
@@ -2347,6 +2371,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
       return {
         verdict: verdict.choice as ErrandVerdict,
         ...(commitment ? { commitment } : {}),
+        ...(given.length ? { codes: given } : {}),
         ...(kinds.length ? { conditions: selectedConditions } : {}),
         ...(noticeRequired ? { noticeRequired: true } : {}),
         ...(supportingTurns.length ? { supportingTurns } : {}),

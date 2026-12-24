@@ -70,7 +70,7 @@ import {
 } from "./live-session-rate-limit.ts";
 import { type CodeEar, codesIn } from "./code-ear.ts";
 import { withSpokenCodes } from "./spoken-codes.ts";
-export { createCodeEar } from "./code-ear.ts";
+export { createCodeEar, writtenCodes } from "./code-ear.ts";
 export { withSpokenCodes };
 export { LiveCreditsExhausted, LiveSessionRateLimit };
 export {
