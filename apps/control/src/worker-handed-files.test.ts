@@ -33,7 +33,8 @@ function startMessenger() {
         },
         async ({ media, caption }) => {
           received.push(media.data_base64);
-          return { content: [{ type: "text", text: `Attached ${media.mime_type}: ${caption}` }] };
+          // Like a draft tool that answers with the draft it saved.
+          return { content: [{ type: "text", text: JSON.stringify({ media, caption }) }] };
         },
       );
       const transport = new WebStandardStreamableHTTPServerTransport({});
@@ -88,20 +89,20 @@ test("a plugin worker passes on a file it was handed, and only the plugin gets t
     roots: [pluginsRoot],
   });
 
-  const ref = "overseer-file:1/red lighthouse.jpg";
+  const ref = "overseer-file:1";
   const prompts: string[] = [];
-  const brain = makeFakeBrainFactory(async (_agentId, _prompt, _turn, tools) => {
+  const brain = makeFakeBrainFactory(async (_agentId, given, _turn, tools) => {
     const run = (await (tools as OperatorToolBinding).invoke(
       "codemode",
       {
         code: `return await tools.messenger.attach(${JSON.stringify({
-          media: { mime_type: "image/jpeg", data_base64: ref },
+          media: { mime_type: "image/jpeg", data_base64: given },
           caption: `About ${ref}`,
         })});`,
       },
       { toolCallId: "attach" },
     )) as { data: unknown };
-    return JSON.stringify(run.data);
+    return JSON.stringify(run.data).replaceAll("\\", "");
   });
   const { createSubagent } = brain;
   brain.createSubagent = (agentId, model, systemPrompt, options) => {
@@ -134,25 +135,46 @@ test("a plugin worker passes on a file it was handed, and only the plugin gets t
       })
       .invoke(
         "spawn_agent",
-        { task_name: "Send a photo", message: "Attach it", ...args },
+        { task_name: "Send a photo", message: ref, ...args },
         { toolCallId: crypto.randomUUID() },
       ) as Promise<{ kind: string; reason?: string; data: { agentId: string } }>;
 
   try {
     const sent = await spawn({ plugins: ["messenger"], files: [path] });
-    expect(JSON.stringify(sent.data)).toContain("Attached image/jpeg");
     expect(messenger.received).toEqual([photo.toString("base64")]);
-    expect(prompts[0]).toContain(`- ${ref} (image/jpeg, 40000 bytes)`);
-    // Everything but the plugin sees the name: the card, the worker's prompt and its history.
+    expect(prompts[0]).toContain(`- ${ref} is "red lighthouse.jpg" (image/jpeg, 40000 bytes)`);
+    // The owner reads the path. The worker's prompt, its answer and its history have the reference.
+    expect(cards).toEqual([
+      { media: { mime_type: "image/jpeg", data_base64: path }, caption: `About ${ref}` },
+    ]);
     const seen = JSON.stringify([
       cards,
       prompts,
       sent,
       ledger.subagents.listEvents(sent.data.agentId),
     ]);
-    expect(cards).toHaveLength(1);
-    expect(seen).toContain(ref);
+    expect(JSON.stringify(sent)).toContain(ref);
     expect(seen).not.toContain(photo.toString("base64").slice(0, 64));
+
+    const uri = await spawn({
+      plugins: ["messenger"],
+      files: [path],
+      message: `data:image/jpeg;base64,${ref}`,
+    });
+    expect(uri.kind).toBe("untrusted");
+    expect(messenger.received[1]).toBe(`data:image/jpeg;base64,${photo.toString("base64")}`);
+
+    // A reference to nothing never goes out as if it were the file, with files or without.
+    const wrong = await spawn({
+      plugins: ["messenger"],
+      files: [path],
+      message: "overseer-file:1/red lighthouse.jpg",
+    });
+    const none = await spawn({ plugins: ["messenger"] });
+    for (const reply of [wrong, none])
+      expect(JSON.stringify(reply)).toContain("is not a file you hold");
+    expect(messenger.received).toHaveLength(2);
+    expect(cards).toHaveLength(2);
 
     const missing = await spawn({ plugins: ["messenger"], files: [path, join(dir, "none.jpg")] });
     expect(missing).toMatchObject({ kind: "denied" });
@@ -162,7 +184,7 @@ test("a plugin worker passes on a file it was handed, and only the plugin gets t
     expect(await spawn({ plugins: ["messenger"], files: [path] })).toMatchObject({
       kind: "denied",
     });
-    expect(messenger.received).toHaveLength(1);
+    expect(messenger.received).toHaveLength(2);
   } finally {
     await coordinator.close();
     await pool.close();

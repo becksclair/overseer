@@ -1430,15 +1430,6 @@ export class BrainSubagentCoordinator {
       if (isSpawnInvalidated())
         return { kind: "denied" as const, reason: "Subagent spawn was cancelled." };
 
-      let handed: HandedFile[] = [];
-      if (input.files?.length) {
-        const result = await handFiles(input.files, parentSignal);
-        if (isSpawnInvalidated())
-          return { kind: "denied" as const, reason: "Subagent spawn was cancelled." };
-        if ("refused" in result) return { kind: "denied" as const, reason: result.refused };
-        handed = result.files;
-      }
-
       const scopedPackages: DiscoveredPortablePluginPackage[] = [];
       const resolvedPreloadSkills: string[] = [];
       if (agentType === "plugin") {
@@ -1477,6 +1468,15 @@ export class BrainSubagentCoordinator {
           return { kind: "denied" as const, reason: skillCheck.reason };
         }
         resolvedPreloadSkills.push(...skillCheck.skills);
+      }
+
+      let handed: HandedFile[] = [];
+      if (input.files?.length) {
+        const result = await handFiles(input.files, parentSignal);
+        if (isSpawnInvalidated() || !this.#filesResults(sessionId, sessionContext))
+          return { kind: "denied" as const, reason: "Subagent spawn was cancelled." };
+        if ("refused" in result) return { kind: "denied" as const, reason: result.refused };
+        handed = result.files;
       }
 
       agentId = `ag_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
