@@ -1270,7 +1270,7 @@ export type JobJudge = (
   },
   owner?: UsageOwner,
 ) => Promise<{
-  /** The user needs no word of it: they heard it, or already answered what it asks. */
+  /** The user needs no word of it: they heard how it ended, or already answered what it asks. */
   told: boolean;
   stands: "done" | "needs_decision" | "calling";
 }>;
@@ -1399,13 +1399,13 @@ export function createJobJudge(options: DecisionsOptions): JobJudge {
         choice: string,
         threshold = JOB_JUDGE_THRESHOLD,
       ) => (answer?.probabilities[choice] ?? 0) >= threshold;
+      const undecided = likely(stands, "needs_decision");
       return {
-        told: likely(told, "told") || likely(answered, "answered", JOB_ANSWERED_THRESHOLD),
-        stands: likely(stands, "needs_decision")
-          ? "needs_decision"
-          : likely(stands, "calling")
-            ? "calling"
-            : "done",
+        // A question they heard and left unanswered still holds up the job.
+        told:
+          (likely(told, "told") && !undecided) ||
+          likely(answered, "answered", JOB_ANSWERED_THRESHOLD),
+        stands: undecided ? "needs_decision" : likely(stands, "calling") ? "calling" : "done",
       };
     } catch (error) {
       options.onError?.(error);
