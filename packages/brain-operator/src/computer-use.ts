@@ -2203,6 +2203,10 @@ class StepHistory {
     if (!failure && frames.length === 1) {
       const { original, data } = frames[0]!;
       const panel = submittedPanel(original.name, data);
+      if (panel === "save" && (data as { filesWritten?: unknown }).filesWritten)
+        return notice(
+          "Save was submitted. The files written in this result are what reached the disk, so a file listed there under the name and folder asked for needs no other check. If it is not there, look at the window once more for the reason before you submit anything again. If nothing else in the request remains, answer now in plain words.",
+        );
       if (panel === "save")
         return notice(
           "Save was submitted. Check the requested destination for the exact output once. If nothing else in the request remains, put every exact new filename due there in finish_with on that check. A dismissed panel alone proves no save. Do not submit the same file again to check.",
@@ -3025,8 +3029,9 @@ export class ObservationRun {
       ? AbortSignal.any(this.#grants.map((grant) => grant.signal))
       : options?.signal;
     let attemptRecord: DesktopAdapterRecord | undefined;
-    // Judge delivered results once. A repair or a final answer reuses the same evidence.
-    const first = correction === undefined;
+    // Judge delivered results once. A repair or a final answer reuses the same evidence. The last
+    // turn starts out as an answer, with results that nothing has judged yet.
+    const first = correction === undefined || correction === "limit";
     try {
       const { models, model } = this.route;
       const desktop = this.#desktop;
@@ -3057,7 +3062,7 @@ export class ObservationRun {
 
       // Only a label the owner's words name literally is theirs to hear.
       const fileLabels = currentRequest(ctx);
-      if (desktop && !correction) {
+      if (desktop && first) {
         for (const frame of frames) {
           const file = fileResult(
             frame,
@@ -3080,6 +3085,7 @@ export class ObservationRun {
         }
         if (frames.some((frame) => actionKeys(frame.original).length)) this.#unfinished = false;
         else if (
+          !correction &&
           !this.#unfinished &&
           frames.length &&
           frames.every(
@@ -3668,8 +3674,11 @@ export class ObservationRun {
           text,
         ) ||
         hasOpaqueOrMalformedEcho(text)
-      )
+      ) {
+        // The work behind the answer is done. Ask once for the same facts in plain words.
+        if (mayClarify && desktop.canReport?.("observed") !== false) return "report";
         throw unavailable();
+      }
       for (const id of this.#ids)
         if (text.includes(id) || compact.includes(id)) throw unavailable();
       // Reuse only still-current evidence, never the first draft. One request for a

@@ -5186,6 +5186,39 @@ describe("Fireworks foreground Brain", () => {
     expect(diagnostics.some(({ type }) => type === "brain.turn_limit_wrap_up")).toBe(true);
   });
 
+  test.each([1, 2])(
+    "desktop asks once for plain words when an answer names an internal field (%s drafts)",
+    async (drafts) => {
+      const h = await desktopSetup();
+      let asked = 0;
+      h.fixture.inspect((messages, tools) => {
+        const again = JSON.stringify(messages.at(-1)).includes("Answer from the current evidence");
+        if (again) {
+          asked++;
+          expect(tools).toHaveLength(0);
+        }
+        h.fixture.end(h.fixture.requests.length === 1 ? { toolCall: "desktop_list_windows" } : {});
+        h.fixture.answer(() =>
+          again && drafts === 1
+            ? "[observed] The note is saved as shopping.rtf."
+            : '[observed] The note is saved. finish_with: ["shopping.rtf"]',
+        );
+      });
+      const events = await h.run();
+      expect(asked).toBe(1);
+      expect(h.calls).toHaveLength(1);
+      expect(events.at(-1)?.kind).toBe(drafts === 1 ? "completed" : "failed");
+      expect(JSON.stringify([events, h.transcripts.commits])).not.toContain("finish_with");
+      if (drafts === 1)
+        expect(events).toContainEqual(
+          expect.objectContaining({
+            kind: "assistant-text",
+            text: "The note is saved as shopping.rtf.",
+          }),
+        );
+    },
+  );
+
   test("desktop recalls only whole, canonical shortcut spellings", async () => {
     const cases: [string, string?][] = [
       ["Alt+Command+V", "cmd+option+v"],
@@ -7492,14 +7525,15 @@ describe("Fireworks foreground Brain", () => {
   const skippedEdit = { kind: "refused", code: "StaleObservation" };
 
   test.each([
-    ["save", "changed", true, true],
-    ["open", "changed", true, true],
-    ["save", "unknown", true, false],
-    ["save", "changed", false, false],
-    ["private-button", "changed", true, false],
+    ["save", "changed", true, true, false],
+    ["save", "changed", true, true, true],
+    ["open", "changed", true, true, false],
+    ["save", "unknown", true, false, false],
+    ["save", "changed", false, false, false],
+    ["private-button", "changed", true, false, false],
   ] as const)(
-    "desktop remembers panel submission separately from the outcome (%s %s %s)",
-    async (panel, effect, completed, visible) => {
+    "desktop remembers panel submission separately from the outcome (%s %s %s %s %s)",
+    async (panel, effect, completed, visible, disk) => {
       const click: Proposal = [
         "private-confirm",
         "desktop_click",
@@ -7511,6 +7545,7 @@ describe("Fireworks foreground Brain", () => {
         effect,
         completed,
         filePanelSubmitted: panel,
+        ...(disk && { filesWritten: { files: [], more: 0 } }),
       };
       const h = await jointEvidence([[click], [list("apps")]], [result, windows("Viewer")]);
       const field = operatorModelSelectionSchema.shape.instanceId;
@@ -7536,8 +7571,14 @@ describe("Fireworks foreground Brain", () => {
       if (visible) {
         const notice = JSON.parse(h.wire[1]!).at(-1).content;
         expect(notice).toContain(
-          panel === "save" ? "Check the requested destination" : "Check the loaded document",
+          panel === "open"
+            ? "Check the loaded document"
+            : disk
+              ? "what reached the disk"
+              : "Check the requested destination",
         );
+        // With the disk's own word there is nothing left to look up in a folder.
+        expect(notice.includes("finish_with")).toBe(panel === "save" && !disk);
         expect(notice).not.toMatch(/private-|42/u);
       }
       expect(JSON.stringify([trace, h.transcripts.commits])).not.toContain("filePanelSubmitted");

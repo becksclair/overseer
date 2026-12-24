@@ -3570,7 +3570,7 @@ describe("files written during a request", () => {
   const png = Uint8Array.of(1);
 
   /** Answers each step with whether a dialog is open after it. */
-  function saving(open: boolean[]) {
+  function saving(open: (boolean | "gone")[]) {
     const log: string[] = [];
     let files: WrittenFile[] = [];
     const written: WrittenFiles = {
@@ -3585,8 +3585,12 @@ describe("files written during a request", () => {
     const fixture = proposalFixture(
       async (name) => {
         log.push(name);
-        const elements = open.shift() ? sheet : [];
-        const observation = { id: "o", width: 1, height: 1, window: draft, elements, png };
+        const next = open.shift();
+        const elements = next ? sheet : [];
+        const observation =
+          next === "gone"
+            ? undefined
+            : { id: "o", width: 1, height: 1, window: draft, elements, png };
         fixture.state.latest = "o";
         return name === "desktop_observe"
           ? ({ kind: "observation", observation } as unknown as SkyDesktopResult)
@@ -3646,6 +3650,15 @@ describe("files written during a request", () => {
     ]);
     run.cancel();
     expect(log.at(-1)).toBe("dispose");
+  });
+
+  test("a dialog that takes its window with it is waited for too", async () => {
+    const { step, log } = saving([true, "gone"]);
+    await step("desktop_observe", {});
+    expect(await step("desktop_click", { observation: "o", x: 1, y: 1 })).toMatchObject({
+      files: [{ name: "plan.txt" }],
+    });
+    expect(log.at(-1)).toBe("settle");
   });
 
   test("an ordinary click waits for nothing", async () => {

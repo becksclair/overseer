@@ -1577,8 +1577,10 @@ export function bindDesktop(
     const shown = "observation" in result ? result.observation : undefined;
     if (shown) dialogOpen = shown.elements.some(({ role }) => role === "dialog");
     if (result.kind === "action") {
-      // An app closes its save sheet, or answers the shortcut, a moment before the file is there.
-      if (maySave && shown && !dialogOpen && (hadDialog || name === "desktop_press_key"))
+      // An app closes its save sheet, or the whole window, or answers the shortcut, a moment
+      // before the file is there.
+      const closed = !shown || !dialogOpen;
+      if (maySave && closed && (hadDialog || name === "desktop_press_key"))
         await written?.settle(SAVE_SETTLE_MS, signal);
       fileReport = undefined;
       // Activation, text edits and scrolling can leave the chosen folder
@@ -1659,8 +1661,11 @@ const fileInstructions =
 const exportInstructions =
   "Save editable documents and export images separately. For a whole drawing, clear the selection first. If the preview shows only part, turn off selection-only export and check the preview. Keep Save As open. Select the destination in the picker. Relisting cannot select it. Resolve an uncertain parent there. When name, extension and location match, save once even if the page already says saved. Check the resulting file there. To reopen, use the editor's Open command and choose the delivered file. Check the loaded contents and editing controls. The current canvas is no proof of reopening. Never discard unsaved work.";
 
-const writtenInstructions =
-  "After an input that could save, filesWritten lists the files written since this request began, read from the disk itself. It covers Desktop, Documents, Downloads, Movies, Music, Pictures, Public, iCloud Drive and other disks. inputsSince is how many inputs you have sent since that file was last written, so 0 means your latest one or later. A file listed there is saved under that name, in that folder, at that size, and needs no other check. Compare the name and folder with what was asked. A file that is not listed has not been saved in those places, whatever a window shows. Look for a dialog or an error that explains it, and say that it is not saved.";
+const writtenInstructions = [
+  "After an input that could save, filesWritten lists the files written since this request began, newest first, read from the disk itself. It covers the home folder, Desktop, Documents, Downloads, Movies, Music, Pictures, Public, iCloud Drive, other clouds such as Dropbox, and other disks.",
+  "The file you saved, listed with the name and folder you meant, is saved and needs no other check. inputsSince is how many inputs you have sent since it was written, so 0 means your latest one or later. unfinished means it is still being written. Other apps write files too, so go by the name and folder. more counts files that did not fit.",
+  "A window that looks saved is no evidence. If your file is not listed, it can still be on its way, so observe the window once more and look for a dialog or an error that explains it. If it is still missing from one of those places, it is not saved, so say that. If it was meant for another place, or nothing had changed since an earlier save, say what you could not confirm.",
+].join(" ");
 
 const downloadInstructions =
   "Only if the browser downloaded a file instead, check the actual download name. Safari can assign different names. Reveal that file in Finder, claim it and deliver it to the requested folder.";

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, rename, rm, utimes, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rename, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { watchWrittenFiles, type WrittenFiles } from "./written-files.ts";
 
 let home: string;
@@ -64,6 +64,88 @@ describe("files written during a request", () => {
     expect(written.list()?.files).toMatchObject([{ bytes: 5, inputsSince: 0 }]);
   });
 
+  test("a change that writes nothing does not make an earlier save look like the latest", async () => {
+    const path = join(home, "Documents/plan.txt");
+    written.input();
+    await writeFile(path, "one");
+    await written.settle(2000, never);
+    await Bun.sleep(20);
+    written.input();
+    await chmod(path, 0o600);
+    await Bun.sleep(100);
+    expect(written.list()?.files).toMatchObject([{ name: "plan.txt", inputsSince: 1 }]);
+  });
+
+  test("a file still being written is unfinished, and the wait goes on until it is complete", async () => {
+    const path = join(home, "Desktop/export.pdf");
+    written.input();
+    const writing = (async () => {
+      for (let size = 1; size <= 10; size++) {
+        await writeFile(path, "x".repeat(size));
+        await Bun.sleep(25);
+      }
+    })();
+    await until(() => written.list()?.files[0]?.unfinished === true);
+    await written.settle(5000, never);
+    expect(written.list()?.files).toEqual([
+      { name: "export.pdf", folder: "Desktop", bytes: 10, inputsSince: 0 },
+    ]);
+    await writing;
+  });
+
+  test("a download that goes on elsewhere does not end the wait", async () => {
+    await mkdir(join(home, "Downloads/film.mov.download"));
+    await until(() => !!names()?.length);
+    written.input();
+    setTimeout(() => void writeFile(join(home, "Downloads/film.mov.download/film.mov"), "x"), 20);
+    setTimeout(() => void writeFile(join(home, "Desktop/late.txt"), "late"), 200);
+    await written.settle(5000, never);
+    expect(names()).toContain("Desktop/late.txt");
+  });
+
+  test("a document that is a folder inside is one file, saved whole or in place", async () => {
+    const prepared = join(home, "Library/Caches/notes.rtfd");
+    await mkdir(prepared);
+    await writeFile(join(prepared, "TXT.rtf"), "text");
+    await rename(prepared, join(home, "Desktop/notes.rtfd"));
+    await until(() => !!names()?.length);
+    expect(written.list()?.files).toEqual([
+      { name: "notes.rtfd", folder: "Desktop", inputsSince: 0 },
+    ]);
+    await writeFile(join(home, "Desktop/notes.rtfd/picture.png"), "png");
+    await Bun.sleep(100);
+    expect(names()).toEqual(["Desktop/notes.rtfd"]);
+    await mkdir(join(home, "Desktop/New folder"));
+    await Bun.sleep(100);
+    expect(names()).toEqual(["Desktop/notes.rtfd"]);
+  });
+
+  test("the home folder, the clouds and their folders go by the names Finder shows", async () => {
+    written.dispose();
+    const mobile = "Library/Mobile Documents";
+    const files = {
+      "loose.txt": "home folder/loose.txt",
+      [`${mobile}/com~apple~CloudDocs/a~b/tax.txt`]: "iCloud Drive/a~b/tax.txt",
+      [`${mobile}/com~apple~CloudDocs/top.txt`]: "iCloud Drive/top.txt",
+      [`${mobile}/com~apple~TextEdit/Documents/draft.txt`]: "iCloud Drive/TextEdit/draft.txt",
+      "Library/CloudStorage/Dropbox/Work/plan.txt": "Dropbox/Work/plan.txt",
+    };
+    const ignored = join(home, mobile, "iCloud~some~app/state.db");
+    for (const path of [...Object.keys(files).map((file) => join(home, file)), ignored])
+      await mkdir(dirname(path), { recursive: true });
+    written = watchWrittenFiles(home, volumes);
+    await writeFile(ignored, "state");
+    for (const file of Object.keys(files)) await writeFile(join(home, file), "x");
+    await until(() => names()?.length === Object.keys(files).length);
+    expect(names()?.toSorted()).toEqual(Object.values(files).toSorted());
+  });
+
+  test("a home folder that cannot be watched is not an empty list", () => {
+    const blind = watchWrittenFiles(join(home, "missing"), volumes);
+    expect(blind.list()).toBeUndefined();
+    blind.dispose();
+  });
+
   test("a save that never reached the disk stays absent, and waiting for it ends", async () => {
     written.input();
     const start = performance.now();
@@ -98,7 +180,6 @@ describe("files written during a request", () => {
       {
         name: "report.csv.download",
         folder: "Downloads",
-        bytes: 0,
         inputsSince: 0,
         unfinished: true,
       },
