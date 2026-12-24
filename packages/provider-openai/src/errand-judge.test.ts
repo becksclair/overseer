@@ -378,15 +378,17 @@ test("a commitment is judged apart from an outcome that could not be verified", 
 test("a likely agreement counts once the commitment and its terms bear it out", async () => {
   const likely = ["agreed", 0.64] as [string, number];
   const made = ["made", 0.99] as [string, number];
-  expect(await reviewBooking(likely, made, "turn_1", ["match", 0.89])).toMatchObject({
-    verdict: "agreed",
-    commitment: "made",
-    evidence: 1,
-  });
+  // 0.37 is what three answers give at 58%, seen on a real clear booking.
+  for (const match of [0.89, 0.37])
+    expect(await reviewBooking(likely, made, "turn_1", ["match", match])).toMatchObject({
+      verdict: "agreed",
+      commitment: "made",
+      evidence: 1,
+    });
   for (const [outcome, commitment, source, terms] of [
     [likely, made, "turn_1", ["differ", 0.9]],
     [likely, made, "turn_1", ["unclear", 0.9]],
-    [likely, made, "turn_1", ["match", 0.4]],
+    [likely, made, "turn_1", ["match", 0.2]],
     [likely, made, "turn_1", undefined],
     [likely, ["made", 0.6], "turn_1", ["match", 0.9]],
     [likely, ["unclear", 0.9], "turn_1", ["match", 0.9]],

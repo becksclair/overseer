@@ -17,6 +17,10 @@ export const sendDtmfToolName = "send_dtmf";
 
 export const endPhoneCallArgsSchema = z.strictObject({
   reason: z.string().trim().min(1).max(240),
+  evenIfWaiting: z
+    .boolean()
+    .optional()
+    .describe("Hang up although the other party is still waiting for something."),
 });
 
 export const sendDtmfArgsSchema = z.strictObject({
@@ -52,7 +56,7 @@ export type PhoneCallToolEvent = {
   name: typeof endPhoneCallToolName | typeof sendDtmfToolName;
   sessionId: string;
   at: string;
-  outcome: "completed" | "idempotent" | "denied";
+  outcome: "completed" | "idempotent" | "denied" | "held";
   /** Present for `end_phone_call` (the requested reason). */
   reason?: string;
   /** Present for a valid `send_dtmf` call. */
@@ -67,7 +71,8 @@ export type BindPhoneCallToolsOptions = {
   isPhoneCallSession: PhoneCallPredicate;
   isCallActive: PhoneCallPredicate;
   adapter: PhoneCallControlAdapter;
-  finishSpeech?: () => Promise<void> | undefined;
+  /** Lets speech end. Returns the last words if the other party is still waiting for something. */
+  finishSpeech?: () => Promise<readonly string[] | undefined> | undefined;
   onEvent?: (event: PhoneCallToolEvent) => void;
   /** Only after an attempted bridge operation, never on invalid arguments or denied access. */
   onKeypadFailure?: () => string | undefined;
@@ -129,7 +134,7 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
         });
         return denied("Invalid end_phone_call arguments.");
       }
-      const { reason } = parsed.data;
+      const { reason, evenIfWaiting } = parsed.data;
       // Wait outside the shared hangup promise so a manual hangup can preempt speech.
       if (
         !ended &&
@@ -138,7 +143,25 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
         readPredicate(options.isCallActive)
       ) {
         const pending = options.finishSpeech?.();
-        if (pending) await pending;
+        const lastWords = pending && (await pending);
+        if (
+          lastWords?.length &&
+          !evenIfWaiting &&
+          !ended &&
+          !ending &&
+          readPredicate(options.isCallActive)
+        ) {
+          emit({ name: endPhoneCallToolName, outcome: "held", reason });
+          return {
+            kind: "untrusted" as const,
+            source: "phone_call" as const,
+            data: {
+              ended: false,
+              lastWords,
+              note: "The line is still open and the other party is waiting, so nothing was hung up. The voice on the call comes back to them once you answer. Finish what is left, then say what she can tell them. Ask again after the goodbye, or with evenIfWaiting to hang up regardless.",
+            },
+          };
+        }
       }
       if (ended) {
         emit({ name: endPhoneCallToolName, outcome: "idempotent", reason });
