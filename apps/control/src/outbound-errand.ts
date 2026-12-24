@@ -349,7 +349,7 @@ export type OwnerChatDeliveryInput = {
   text: string;
   turnId?: string;
   urgency?: "low" | "normal" | "high";
-  /** An errand's result or a question from its call. Neither belongs in a chat on the phone that made it. */
+  /** An errand's result or a question from its call. Neither belongs in a chat on the full-line phone. */
   offFullLine?: true;
 };
 
@@ -408,6 +408,8 @@ export type OutboundErrandOrchestratorOptions = {
   deliverOwnerChat?: (input: OwnerChatDeliveryInput) => Promise<OwnerChatDeliveryResult>;
   /** Whether a saved decision alerts the owner's companion phone. */
   reachesOwnerPhone?: () => boolean;
+  /** Whether a session runs on the phone that carries the public line. */
+  onFullLinePhone?: (sessionId: string) => boolean;
   nowFollowup?: () => NowFollowupWriteBinding | undefined;
   retainHindsight?: (input: OwnerHindsightRetainInput) => Promise<boolean>;
   readSessionEvents?: (sessionId: string) => readonly EventEnvelope[];
@@ -2265,7 +2267,11 @@ export class OutboundErrandOrchestrator {
               options.readSessionThreadGeneration?.(sessionId) &&
             errand
           )
-            projectPhoneProgress(plans, errand);
+            projectPhoneProgress(
+              plans,
+              errand,
+              options.onFullLinePhone?.(errand.originatingSessionId),
+            );
         } catch (error) {
           options.onError?.(error);
         }
@@ -4562,10 +4568,10 @@ export class OutboundErrandOrchestrator {
     // Saving the decision card has already woken the companion phone, which can answer it there.
     if (!callbackResult?.delivered && meta.decisionCardId && this.#options.reachesOwnerPhone?.()) {
       return {
-        delivered: true,
-        status: "delivered",
+        delivered: false,
+        status: "queued",
         channel: "owner_phone_notification",
-        note: "Sent to Bex's phone as a notification they can answer from. Whether they have seen it is not known.",
+        note: "On its way to Bex's phone as a notification they can answer from. Whether it has arrived is not known, so do not tell the caller that Bex has been notified. An answer during this call reaches you here.",
       };
     }
     if (callbackResult) {
