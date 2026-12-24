@@ -219,11 +219,8 @@ export async function openLab(options: {
   day: LabDay;
   /** Both voices come from here instead of GPT-Live. Such a call has no recording. */
   rehearsal?: RehearsalLine;
-  /** On a live call, the caller's voice comes from here instead of a second GPT-Live session. */
-  caller?: RehearsalLine;
 }) {
-  const { root, evidence, personaId, zone, day, rehearsal, caller: voiced } = options;
-  const callerLine = rehearsal ?? voiced;
+  const { root, evidence, personaId, zone, day, rehearsal } = options;
   const home = join(root, "h", crypto.randomUUID().slice(0, 8));
   const vault = join(home, "vault");
   const database = join(home, "ledger.sqlite");
@@ -601,7 +598,7 @@ export async function openLab(options: {
             ? true
             : undefined,
         );
-        await startPartner(page, { ...caller, assistantName }, apiKey, callerLine);
+        await startPartner(page, { ...caller, assistantName }, apiKey, rehearsal?.url("caller"));
         await until(
           "the caller to join",
           15_000,
@@ -633,7 +630,7 @@ export async function openLab(options: {
           evidence: evidenceNow,
           tellCaller,
           async muteCaller(muted: boolean) {
-            if (callerLine) callerLine.callerMuted = muted;
+            if (rehearsal) rehearsal.callerMuted = muted;
             await page.evaluate((value) => window.deviceCall!.muteCaller(value), muted);
           },
           async hangUp() {

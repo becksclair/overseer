@@ -3,7 +3,14 @@ import { join } from "node:path";
 import { contextSnapshotSchema, type ContextSnapshot } from "../packages/protocol/src/index.ts";
 import { answersSince } from "./live-awareness-eval.ts";
 import { sayIn, scenarios } from "./live-awareness-scenarios.ts";
-import { afterOpening, fits, snapshotWith, takeFrom, type CallTake } from "./voice-takes.ts";
+import {
+  afterOpening,
+  fits,
+  saidOn,
+  snapshotWith,
+  takeFrom,
+  type CallTake,
+} from "./voice-takes.ts";
 import { partnerSessionPayload } from "./voice-selftest.ts";
 
 const plan = {
@@ -46,6 +53,22 @@ test("a line the caller was given is kept instead of what she was already saying
     moment.step.endsWith("time") ? { ...moment, words: "Have you got the time?" } : moment,
   );
   expect(takeFrom(plan, said, given).cues).toEqual(["Have you got the time?", "Bye."]);
+});
+
+const delta = (at: number, type: string, transcript: string) => ({ at, type, transcript });
+
+test("what was said comes from each side's own words, not from what the other heard", () => {
+  expect(
+    saidOn([
+      delta(1_000, "session.output_transcript.delta", "Hi."),
+      delta(4_000, "partner.session.output_transcript.delta", "Hey, "),
+      delta(4_100, "session.input_transcript.delta", "Hay "),
+      delta(4_300, "partner.session.output_transcript.delta", "Kate."),
+    ]),
+  ).toEqual([
+    { at: 1_000, role: "assistant", text: "Hi." },
+    { at: 4_000, role: "user", text: "Hey, Kate." },
+  ]);
 });
 
 test("a take stops fitting when its scenario is rewritten", () => {

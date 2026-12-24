@@ -3,11 +3,12 @@
  *
  * A take holds the small talk before anything happens and the lines the caller brings a new subject
  * up with. A later call starts where the small talk ended, and both sides know what was said. The
- * caller opens each subject with the same words in the same voice and improvises from there. So
- * calls of two builds differ in what the assistant does, not in what she was told.
+ * caller then brings up the same subjects. On a live call she does it her own way, as a person
+ * would. On a rehearsal she says exactly those lines.
  */
 import { createHash } from "node:crypto";
 import type { ContextSnapshot } from "../packages/protocol/src/index.ts";
+import { conversation, type VoiceEvent } from "./voice-transcript.ts";
 
 /** `user` is the caller. */
 export type Turn = { role: "assistant" | "user"; text: string };
@@ -18,6 +19,19 @@ export type CallTake = {
   opening: Turn[];
   cues: string[];
 };
+
+/** What each side said on a call, from the words its own session reported. */
+export function saidOn(trace: readonly VoiceEvent[]): Said[] {
+  const words = trace.flatMap((event) => {
+    if (event.type === "session.output_transcript.delta") return event;
+    return event.type === "partner.session.output_transcript.delta"
+      ? { ...event, type: "session.input_transcript.delta" }
+      : [];
+  });
+  return conversation(words, { assistant: "assistant", caller: "user" }).map(
+    ({ at, who, text }) => ({ at, role: who as Said["role"], text }),
+  );
+}
 
 type Plan = { brief: string; fromTheTop?: true; steps: readonly { do: string; text?: string }[] };
 

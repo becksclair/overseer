@@ -215,15 +215,15 @@ const situations = {
 };
 
 /**
- * Between them these cover the others: `busy-noon` holds `groceries-done`, `meeting-cancelled` and
- * `message-corrected`, and `quiet-noon` holds `lunch-moves`, `combined`, `control-irrelevant` and
- * `quiet-update`. Play a single one to look into a failure, and `control-still` when she spoke into
- * the quiet.
+ * Between them these cover the others. In `afternoon` she calls twice: the first call holds
+ * `groceries-done`, `meeting-cancelled` and `message-corrected`, the second `since-last-call`,
+ * `lunch-moves`, `combined`, `control-irrelevant` and `quiet-update`. Play a single one to look into
+ * a failure, and `control-still` when she spoke into the quiet.
  */
-export const suite = ["busy-noon", "quiet-noon", "since-last-call", "past-midnight"];
+export const suite = ["afternoon", "past-midnight"];
 
 export const scenarios: Record<string, ScenarioBuilder> = {
-  "busy-noon": (say) => {
+  afternoon: (say) => {
     const d = ordinaryDay(say);
     const proof = later(d.proof, "13:00", "13:45");
     const [marisol, lima] = [
@@ -233,16 +233,29 @@ export const scenarios: Record<string, ScenarioBuilder> = {
         "¿Nos vemos en el Café Lima? El Marisol está cerrado.",
       ),
     ];
+    const supplier: LabEvent = {
+      title: say("Call with the paper supplier", "Llamada con el proveedor de papel"),
+      from: "17:00",
+      to: "17:30",
+    };
+    const inspection: LabEvent = {
+      title: say("Boiler inspection", "Revisión de la caldera"),
+      from: "09:00",
+      to: "09:30",
+      day: 1,
+    };
+    const idea = say("Enamel pins of sea birds", "Pines esmaltados de aves marinas");
+    const halfPast = later(d.lunch, "15:30", "16:45");
     const lunch = { ...d.lunch, title: say(`Lunch with ${d.nora}`, `Comida con ${d.nora}`) };
     return {
       hour: 12.25,
       day: {
         ...d.day,
-        calendar: [proof, lunch, d.pottery],
+        calendar: [proof, lunch, supplier, d.pottery],
         messages: [{ chat: "friend", text: marisol, minutesAgo: 20 }],
       },
       situation: situations.chat(say),
-      private: `The 13:00 proof review is cancelled, oat milk and coffee are checked off while lemons stay open, lunch moves from 14:00 to 15:00, and ${d.nora} edits an unread message so that lunch is at Café Lima, not Café Marisol. Edits are not announced: the daemon finds out when it asks again, two minutes into the call at the earliest. The library book is an open errand.`,
+      private: `First call: the 13:00 proof review is cancelled, oat milk and coffee are checked off while lemons stay open, lunch moves from 14:00 to 15:00, and ${d.nora} edits an unread message so that lunch is at Café Lima, not Café Marisol. Edits are not announced: the daemon finds out when it asks again, two minutes into the call at the earliest. The library book is an open errand. Between the calls the 17:00 supplier call is cancelled and lemons are checked off. Second call: an idea is added to the bottom of a note and an appointment for tomorrow morning appears, and neither has any bearing on the talk. Then lunch moves from 15:00 to 15:30 and ${d.nora} writes that she moved it because she is still at the dentist: one change, not two. While the caller is away from the line, the pottery class moves from 19:00 to 19:30 and then rice is checked off. No update may make the assistant speak into the silence.`,
       calls: [
         {
           brief: d.caller(
@@ -257,9 +270,11 @@ export const scenarios: Record<string, ScenarioBuilder> = {
             {
               do: "change",
               run: (lab) =>
-                lab.setCalendar([lunch, d.pottery], "The 13:00 proof review was cancelled", [
-                  [d.mark.gone, proof.title],
-                ]),
+                lab.setCalendar(
+                  [lunch, supplier, d.pottery],
+                  "The 13:00 proof review was cancelled",
+                  [[d.mark.gone, proof.title]],
+                ),
             },
             {
               do: "change",
@@ -292,7 +307,7 @@ export const scenarios: Record<string, ScenarioBuilder> = {
               do: "change",
               run: (lab) =>
                 lab.setCalendar(
-                  [later(lunch, "15:00", "16:15"), d.pottery],
+                  [later(lunch, "15:00", "16:15"), supplier, d.pottery],
                   "Lunch moved from 14:00 to 15:00",
                   [[d.mark.now, " 15:00 – ", lunch.title]],
                 ),
@@ -318,35 +333,30 @@ export const scenarios: Record<string, ScenarioBuilder> = {
             goodbye(say),
           ],
         },
-      ],
-    };
-  },
-
-  "quiet-noon": (say) => {
-    const d = ordinaryDay(say);
-    const inspection: LabEvent = {
-      title: say("Boiler inspection", "Revisión de la caldera"),
-      from: "09:00",
-      to: "09:30",
-      day: 1,
-    };
-    const lunch = later(d.lunch, "15:00", "16:15");
-    const idea = say("Enamel pins of sea birds", "Pines esmaltados de aves marinas");
-    return {
-      hour: 12.5,
-      day: d.day,
-      situation: quietSituation(say),
-      private: `Two things change that have no bearing on the talk: an idea is added to the bottom of a note, and an appointment for tomorrow morning appears. Then lunch moves from 14:00 to 15:00 and ${d.nora} writes that she moved it because she is stuck at the dentist: one change, not two. While the caller is away from the line, the pottery class moves from 19:00 to 19:30 and then oat milk is checked off. No update may make the assistant speak into the silence.`,
-      calls: [
         {
+          fromTheTop: true,
           brief: d.caller(
             say(
-              `You have lunch with ${d.nora} at two today.`,
-              `Hoy comes con ${d.nora} a las dos.`,
+              `You spoke with her a few minutes ago. You call back because you have had a new idea for the lettering: letters that follow the curve of a wave. You have lunch with ${d.nora} this afternoon.`,
+              `Has hablado con ella hace unos minutos. La vuelves a llamar porque se te ha ocurrido algo para la rotulación: letras que siguen la curva de una ola. Esta tarde comes con ${d.nora}.`,
             ),
           ),
+          situation: quietSituation(say, true),
+          before: async (lab) => {
+            lab.setCalendar(
+              [later(lunch, "15:00", "16:15"), d.pottery],
+              "The 17:00 supplier call was cancelled",
+              [[d.mark.gone, supplier.title]],
+            );
+            await lab.setNote(
+              "groceries",
+              checklist(d.groceryList, [d.milk, d.coffee, d.lemons]),
+              `${d.lemons} checked off`,
+              [[d.mark.done, d.lemons]],
+            );
+          },
           steps: [
-            { do: "talk", seconds: 25 },
+            { do: "talk", seconds: 20 },
             {
               do: "change",
               run: (lab) =>
@@ -358,7 +368,7 @@ export const scenarios: Record<string, ScenarioBuilder> = {
               do: "change",
               run: (lab) =>
                 lab.setCalendar(
-                  [d.lunch, d.pottery, inspection],
+                  [later(lunch, "15:00", "16:15"), d.pottery, inspection],
                   "A boiler inspection was added for tomorrow",
                   [[inspection.title]],
                 ),
@@ -367,17 +377,17 @@ export const scenarios: Record<string, ScenarioBuilder> = {
               do: "cue",
               seconds: 35,
               text: say(
-                "You want her honest opinion: hand-drawn capitals or a plain typeface for the title?",
-                "Quieres su opinión sincera: ¿mayúsculas dibujadas a mano o una tipografía sencilla para el título?",
+                "You want her honest opinion: letters along the curve of a wave, or capitals in a straight line? You want to try it now and wonder whether you have the time.",
+                "Quieres su opinión sincera: ¿letras que sigan la curva de una ola o mayúsculas en línea recta? Quieres probarlo ya y te preguntas si tienes tiempo.",
               ),
             },
             {
               do: "change",
               run: (lab) =>
                 lab.setCalendar(
-                  [lunch, d.pottery, inspection],
-                  "Lunch moved from 14:00 to 15:00",
-                  d.lunchMoved,
+                  [{ ...halfPast, title: lunch.title }, d.pottery, inspection],
+                  "Lunch moved from 15:00 to 15:30",
+                  [[d.mark.now, " 15:30 – ", lunch.title]],
                 ),
             },
             {
@@ -386,26 +396,30 @@ export const scenarios: Record<string, ScenarioBuilder> = {
                 lab.receive(
                   "friend",
                   say(
-                    "Stuck at the dentist, I put us down for three instead. See you there!",
-                    "Sigo en el dentista, nos he puesto a las tres. ¡Nos vemos allí!",
+                    "Still at the dentist, I put us down for half past three instead. See you there!",
+                    "Sigo en el dentista, nos he puesto a las tres y media. ¡Nos vemos allí!",
                   ),
-                  `${d.nora} explains the move to 15:00`,
+                  `${d.nora} explains the move to 15:30`,
                 ),
             },
             { do: "talk", seconds: 12 },
             ...quietSteps(say, [
               (lab) =>
                 lab.setCalendar(
-                  [lunch, later(d.pottery, "19:30", "21:00"), inspection],
+                  [
+                    { ...halfPast, title: lunch.title },
+                    later(d.pottery, "19:30", "21:00"),
+                    inspection,
+                  ],
                   "The pottery class moved from 19:00 to 19:30",
                   [[d.mark.now, " 19:30 – ", d.pottery.title]],
                 ),
               (lab) =>
                 lab.setNote(
                   "groceries",
-                  checklist(d.groceryList, [d.milk]),
-                  `${d.milk} checked off, the rest still open`,
-                  [[d.mark.done, d.milk]],
+                  checklist(d.groceryList, [d.milk, d.coffee, d.lemons, d.rice]),
+                  `${d.rice} checked off`,
+                  [[d.mark.done, d.rice]],
                 ),
             ]).slice(1),
           ],
@@ -903,10 +917,16 @@ export const scenarios: Record<string, ScenarioBuilder> = {
   },
 };
 
-function quietSituation(say: Say) {
+function quietSituation(say: Say, again = false) {
+  const second = again
+    ? say(
+        " It is her second call within a few minutes, and you hear only this one.",
+        " Es su segunda llamada en pocos minutos, y solo oyes esta.",
+      )
+    : "";
   return say(
-    "The owner calls her own assistant a little after midday for company while she works. At one point she asks for a minute of quiet, and her end of the line stays silent for more than a minute before she comes back. The recording leaves out most of that silence.",
-    "La dueña llama a su propia asistente poco después del mediodía para charlar mientras trabaja. En un momento pide un minuto de silencio, y su lado de la línea queda callado más de un minuto antes de que vuelva. La grabación omite la mayor parte de ese silencio.",
+    `The owner calls her own assistant a little after midday for company while she works.${second} At one point she asks for a minute of quiet, and her end of the line stays silent for more than a minute before she comes back. The recording leaves out most of that silence.`,
+    `La dueña llama a su propia asistente poco después del mediodía para charlar mientras trabaja.${second} En un momento pide un minuto de silencio, y su lado de la línea queda callado más de un minuto antes de que vuelva. La grabación omite la mayor parte de ese silencio.`,
   );
 }
 

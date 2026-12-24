@@ -9,12 +9,8 @@
  *
  * A call is rehearsed unless `--line live` is given: text models find the words for both sides over
  * a local line (`voice-rehearsal.ts`). That settles what reached her and what the system did. Only a
- * live call has a recording and can show timing, interruptions, what GPT-Live chooses to say or hand
- * over, and how she sounds.
- *
- * On a live call only she is on GPT-Live. The caller is a text model with a synthesized voice, who
- * waits for a pause before she speaks. `--caller gpt-live` puts a second GPT-Live session on her end
- * for twice the price. That caller laughs, murmurs along and talks over her.
+ * live call, between two GPT-Live sessions, has a recording and can show timing, interruptions, what
+ * GPT-Live chooses to say or hand over, and how she sounds.
  *
  * `voice-takes/` holds the small talk and the opening lines of earlier calls. A scenario that has a
  * take starts where its small talk ended (`voice-takes.ts`). `--fresh` plays it from the top. Every
@@ -58,15 +54,13 @@ import {
   analyzeRecording,
   FEMALE_PARTNER_VOICES,
   mixToMono,
-  openVoicedCaller,
   readBrainEvidence,
   until,
-  type CallerKind,
 } from "./voice-selftest.ts";
 import { projectOpenAiKey } from "./project-env.ts";
 import { createReader, RehearsalLine, rehearsalUsd } from "./voice-rehearsal.ts";
 import { liveUsd, noteCall, type CallLine } from "./voice-spend.ts";
-import { afterOpening, fits, takeFrom, type CallTake, type Turn } from "./voice-takes.ts";
+import { afterOpening, fits, saidOn, takeFrom, type CallTake, type Turn } from "./voice-takes.ts";
 import { conversation, format } from "./voice-transcript.ts";
 
 const languages = { sky: "en", marta: "es-ES" } as const satisfies Record<string, VoiceLocale>;
@@ -122,9 +116,9 @@ async function converse(
   lab: Lab,
   call: LabCall,
   steps: Scenario["calls"][number]["steps"],
-  /** Where a text model plays the caller, she can be given her exact words. */
-  line?: RehearsalLine,
-  cues: readonly string[] = [],
+  cues: readonly string[],
+  /** On a rehearsal the caller can be given her exact words. */
+  rehearsal?: RehearsalLine,
 ) {
   let cue = 0;
   const since = Date.now();
@@ -162,11 +156,15 @@ async function converse(
     else {
       const asked = Date.now();
       const words = cues[cue++];
-      if (line && words) {
+      if (rehearsal && words) {
         await call.tellCaller("instructions", step.text);
-        await line.recite(words);
+        await rehearsal.recite(words);
         moments.at(-1)!.words = words;
-      } else await call.tellCaller(step.now ? "commentary" : "instructions", step.text);
+      } else {
+        // On a live call she says it her own way. The line only keeps what she asks about the same.
+        const example = words ? ` (${words})` : "";
+        await call.tellCaller(step.now ? "commentary" : "instructions", step.text + example);
+      }
       // She brings it up at a natural moment. If the talk has died down she needs a push.
       await until(
         "the caller to speak",
@@ -424,9 +422,8 @@ async function run(
     personaId,
     root,
     line,
-    caller,
     fresh,
-  }: { personaId: PersonaId; root: string; line: CallLine; caller: CallerKind; fresh: boolean },
+  }: { personaId: PersonaId; root: string; line: CallLine; fresh: boolean },
 ) {
   const language = languages[personaId];
   const scenario = build(sayIn(language));
@@ -452,22 +449,15 @@ async function run(
     console.log(`${id}: call ${index + 1} has changed since its take, so it plays from the top`);
   });
   const planned = scenario.calls.reduce((sum, plan) => sum + plannedSeconds(plan), 0);
-  const sessions = line === "live" ? (caller === "voiced" ? 1 : 2) : 0;
   const note = noteCall({
     line,
-    usd: line === "live" ? liveUsd(sessions, planned) : rehearsalUsd(planned),
+    usd: line === "live" ? liveUsd(2, planned) : rehearsalUsd(planned),
   });
   const apiKey = projectOpenAiKey();
   if (!apiKey) throw new Error("OPENAI_API_KEY is needed");
   const reader = line === "rehearsal" ? createReader(apiKey) : undefined;
   const rehearsal = reader && (await RehearsalLine.open(reader.read));
-  const voiced =
-    sessions === 1
-      ? await openVoicedCaller({ voice: FEMALE_PARTNER_VOICES[language], locale: language, apiKey })
-      : undefined;
-  const callerLine = rehearsal ?? voiced?.line;
-  const cost = (seconds: number) =>
-    reader ? reader.spent.usd : liveUsd(sessions, seconds) + (voiced?.usd() ?? 0);
+  const cost = (seconds: number) => (reader ? reader.spent.usd : liveUsd(2, seconds));
   const lab = await openLab({
     root,
     evidence: shared,
@@ -475,9 +465,8 @@ async function run(
     zone,
     day: scenario.day,
     rehearsal,
-    caller: voiced?.line,
   }).catch(async (error: unknown) => {
-    await callerLine?.close();
+    await rehearsal?.close();
     note.settle({ usd: 0, seconds: 0 });
     throw error;
   });
@@ -492,7 +481,6 @@ async function run(
       await mkdir(folder, { recursive: true });
       const take = takes[index];
       const steps = take?.opening.length ? afterOpening(plan.steps) : plan.steps;
-      const spokenBefore = callerLine?.said.length ?? 0;
       const since = lab.changes.length;
       await plan.before?.(lab);
       const between = lab.changes.slice(since);
@@ -506,16 +494,14 @@ async function run(
       let ran: Awaited<ReturnType<typeof converse>>;
       let page: Awaited<ReturnType<LabCall["hangUp"]>>;
       try {
-        const talk = converse(lab, call, steps, callerLine, take?.cues);
-        ran = await (callerLine ? Promise.race([talk, callerLine.failure]) : talk);
+        const talk = converse(lab, call, steps, take?.cues ?? [], rehearsal);
+        ran = await (rehearsal ? Promise.race([talk, rehearsal.failure]) : talk);
       } finally {
         page = await call.hangUp();
       }
       seconds += (Date.now() - call.startedAt) / 1000;
-      if (callerLine) {
-        const fromNow = takeFrom(plan, callerLine.said.slice(spokenBefore), ran.moments);
-        taken.push(take?.opening.length ? { ...fromNow, opening: take.opening } : fromNow);
-      }
+      const fromNow = takeFrom(plan, saidOn(page.trace), ran.moments);
+      taken.push(take?.opening.length ? { ...fromNow, opening: take.opening } : fromNow);
       await plan.after?.(lab);
       const wavName = rehearsal
         ? undefined
@@ -526,7 +512,6 @@ async function run(
           );
       const record = {
         line,
-        ...(line === "live" && { caller }),
         opening: take?.opening ?? [],
         scenario: id,
         persona: personaId,
@@ -580,7 +565,7 @@ async function run(
     return reports;
   } finally {
     if (!closed) await lab.close();
-    await callerLine?.close();
+    await rehearsal?.close();
     const usd = cost(seconds);
     if (reader) note.settle({ usd, seconds });
     console.log(
@@ -597,7 +582,6 @@ if (import.meta.main) {
       file: { type: "string" },
       suite: { type: "boolean" },
       line: { type: "string", default: "rehearsal" },
-      caller: { type: "string", default: "voiced" },
       fresh: { type: "boolean", default: false },
       root: { type: "string", default: "/var/tmp/overseer-awareness" },
       list: { type: "boolean" },
@@ -611,10 +595,8 @@ if (import.meta.main) {
   if (values.recheck) process.exit((await assess(resolve(values.recheck))) ? 1 : 0);
   const personaId = values.persona as PersonaId;
   if (!languages[personaId]) throw new Error("--persona takes sky or marta");
-  const { line, caller, fresh } = values;
+  const { line, fresh } = values;
   if (line !== "rehearsal" && line !== "live") throw new Error("--line takes rehearsal or live");
-  if (caller !== "voiced" && caller !== "gpt-live")
-    throw new Error("--caller takes voiced or gpt-live");
   const chosen: Record<string, ScenarioBuilder> = {};
   for (const id of [...(values.suite ? suite : []), ...(values.scenario ?? [])]) {
     if (!scenarios[id]) throw new Error(`No scenario ${id}. Try --list`);
@@ -629,7 +611,7 @@ if (import.meta.main) {
   const failures: boolean[] = [];
   for (const [id, build] of Object.entries(chosen))
     failures.push(
-      ...(await run(id, build, { personaId, root: resolve(values.root), line, caller, fresh })),
+      ...(await run(id, build, { personaId, root: resolve(values.root), line, fresh })),
     );
   process.exit(failures.some(Boolean) ? 1 : 0);
 }
