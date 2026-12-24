@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import ambientCss from "./ambient-app.css" with { type: "text" };
 import callCss from "./call-shell.css" with { type: "text" };
-import glassCss from "../../../packages/ui/src/glass.css" with { type: "text" };
+import haloCss from "../../../packages/ui/src/halo-shell.css" with { type: "text" };
 import css from "./desktop-app.css" with { type: "text" };
 
 describe("desktop T3 Chat theme", () => {
@@ -26,17 +26,15 @@ describe("desktop T3 Chat theme", () => {
     expect(bubbleCss).toMatch(/\.bubble-actions button\s*\{[^}]*font-weight:\s*500;/s);
   });
 
-  test("matches the native first paint to the shared canvas in both appearances", async () => {
+  test("matches the native first paint to the call field or light canvas", async () => {
     const theme = await Bun.file(
       new URL("../../../packages/ui/src/theme.css", import.meta.url),
     ).text();
     const main = await Bun.file(new URL("./main-runtime.ts", import.meta.url)).text();
-    const [light, dark] = [...theme.matchAll(/--t3-screen:\s*(#[\da-f]{6});/g)].map(
-      (match) => match[1],
-    );
+    const light = theme.match(/--t3-screen:\s*light-dark\((#[\da-f]{6}),/)?.[1];
     expect(light).toBeDefined();
-    expect(dark).toBeDefined();
-    expect(main).toContain(`nativeTheme.shouldUseDarkColors ? "${dark}" : "${light}"`);
+    expect(callCss).toMatch(/\.shell\s*\{[^}]*background: #000000;/s);
+    expect(main).toContain(`nativeTheme.shouldUseDarkColors ? "#000000" : "${light}"`);
   });
 
   test("provides wide and compact settings layouts", () => {
@@ -94,12 +92,10 @@ describe("desktop T3 Chat theme", () => {
   test("reflows the desktop shell down to the native minimum window width", () => {
     expect(ambientCss).toContain("min-width: 0;");
     expect(ambientCss).toContain("@media (max-width: 620px)");
-    expect(ambientCss).toContain('"brand chrome"');
     expect(ambientCss).toContain('.chat-drawer[data-open="true"]');
     expect(ambientCss).toContain("--drawer-closed-height: 5.85rem");
     expect(ambientCss).toContain("height: var(--drawer-closed-height)");
     expect(ambientCss).toContain('.conversation[aria-hidden="true"]');
-    expect(ambientCss).toContain("var(--glass-canvas)");
     expect(ambientCss).toMatch(/\.timeline\s*\{[^}]*border:\s*0;/s);
     expect(ambientCss).not.toContain("border-top: 1px solid var(--t3-border)");
     expect(ambientCss).toContain("#cancel-task:disabled");
@@ -118,30 +114,45 @@ describe("desktop T3 Chat theme", () => {
   });
 
   test("uses the accent treatment only for confirmed service availability", () => {
-    expect(glassCss).toContain('.glass-titlebar [data-online="true"]::before');
-    expect(glassCss).toContain("background: light-dark(#11785b, #5fe9aa)");
+    expect(haloCss).toMatch(
+      /\.halo-status\[data-online="true"\]::before\s*\{\s*background: light-dark\(#11785b, #5fe9aa\)/,
+    );
   });
 
   test("keeps explicit late-result recovery visible and locally deduplicated", async () => {
-    const html = await Bun.file(new URL("../renderer.html", import.meta.url)).text();
     const source = await Bun.file(new URL("./desktop-app.ts", import.meta.url)).text();
     const lateOutcomeSource = await Bun.file(
       new URL("./late-outcome-client.ts", import.meta.url),
     ).text();
-    expect(html).toContain('id="check-results"');
-    expect(html).toContain("Check for results");
+    expect(source).toContain('label: "Check results"');
     expect(source).toContain('type: "client.late_outcome.retrieve"');
     expect(lateOutcomeSource).toContain("overseer.lateOutcomeDelivery:");
     expect(source).toContain("lateOutcomeClient.rejectAll(");
   });
 
-  test("anchors the running version badge out-of-flow directly beneath the Overseer wordmark", async () => {
+  test("shares the Halo header and session pane with the iPad app", async () => {
     const html = await Bun.file(new URL("../renderer.html", import.meta.url)).text();
+    const app = await Bun.file(new URL("./desktop-app.ts", import.meta.url)).text();
+    const shell = await Bun.file(new URL("./desktop-shell.tsx", import.meta.url)).text();
     expect(html).toMatch(
-      /<div class="brand">\s*<div class="brand-wordmark">\s*<strong>Overseer<\/strong>\s*<span class="app-version" id="app-version"[^>]*><\/span>\s*<\/div>\s*<span class="status" id="connection-status">/s,
+      /<header class="topbar halo-header">\s*<nav id="halo-navigation" aria-label="Overseer"><\/nav>/,
     );
-    expect(ambientCss).toMatch(/\.brand-wordmark\s*\{[^}]*position:\s*relative;/s);
-    expect(ambientCss).toMatch(/\.brand-wordmark\s+\.app-version\s*\{[^}]*position:\s*absolute;/s);
-    expect(ambientCss).not.toContain(".brand-meta");
+    expect(html).toMatch(/<span class="halo-status" id="connection-status">/);
+    expect(html).toMatch(/<aside id="sessions-panel"/);
+    expect(html).toMatch(/<nav id="settings-rail"[\s\S]*id="app-version"[^>]*><\/span>\s*<\/nav>/);
+    expect(app).toContain('import "@overseer/ui/halo-shell.css"');
+    expect(app).toContain('dataset.shell = splitLayout.matches ? "wide" : "phone"');
+    expect(shell).toContain("<HaloNavigation panel={panel} onPanel={setPanel} />");
+  });
+
+  test("opens wide enough for the call and conversation side by side", async () => {
+    const main = await Bun.file(new URL("./main-runtime.ts", import.meta.url)).text();
+    const width = Number(main.match(/width: Math\.min\((\d+), workArea\.width\)/)?.[1]);
+    const app = await Bun.file(new URL("./desktop-app.ts", import.meta.url)).text();
+    const split = Number(
+      app.match(/splitLayout = window\.matchMedia\("\(min-width: (\d+)px\)"/)?.[1],
+    );
+    expect(width).toBeGreaterThan(split);
+    expect(main).toContain("nativeTheme.themeSource = readAppearance(daemonDirectory)");
   });
 });

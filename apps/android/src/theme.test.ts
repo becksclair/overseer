@@ -1,6 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import glass from "../../../packages/ui/src/glass.css" with { type: "text" };
-import theme from "../../../packages/ui/src/theme.css" with { type: "text" };
 import config from "../capacitor.config.json";
 import css from "./style.css" with { type: "text" };
 
@@ -15,39 +13,18 @@ describe("Android T3 Chat theme", () => {
     expect(androidCss).toMatch(/summary\s*\{[^}]*font-weight:\s*500;/s);
   });
 
-  test.each([
-    ["light", "values"],
-    ["dark", "values-night"],
-  ])(
-    "matches the %s canvas and header across native and web surfaces",
-    async (appearance, resourceDir) => {
-      const html = await Bun.file(new URL("../index.html", import.meta.url)).text();
-      const colors = await Bun.file(
-        new URL(`../android/app/src/main/res/${resourceDir}/colors.xml`, import.meta.url),
-      ).text();
-      const canvas = colors.match(/<color name="overseer_canvas">(#[a-f0-9]{6})<\/color>/)?.[1];
-      expect(canvas).toBeDefined();
-      const header = colors.match(/<color name="overseer_header">(#[a-f0-9]{6})<\/color>/)?.[1];
-      expect(header).toBeDefined();
-      expect(html).toContain(`media="(prefers-color-scheme: ${appearance})" content="${header}"`);
-
-      const [light, dark] = String(theme).split("@media (prefers-color-scheme: dark)");
-      if (appearance === "light") {
-        expect(light).toContain(`--t3-screen: ${canvas};`);
-        expect(header).toBe(canvas);
-        expect(String(glass)).toContain("--glass-canvas: var(--halo-bg);");
-        expect(header).toBe(config.cordova.preferences.StatusBarBackgroundColor);
-      } else {
-        expect(canvas).toBe("#000000");
-        expect(header).toBe(canvas);
-        const [, darkGlass] = String(glass).split("@media (prefers-color-scheme: dark)");
-        expect(darkGlass).toContain(`--glass-canvas: ${canvas};`);
-        expect(darkGlass).toMatch(/\.voice-toggle\s*\{[^}]*anchor-name: --voice-toggle;/);
-        expect(darkGlass).toContain("top: anchor(--voice-toggle center);");
-        expect(dark).toContain("--t3-screen: #12111a;");
-      }
-    },
-  );
+  test("starts on the call field's black in both system modes, native and web", async () => {
+    const html = await Bun.file(new URL("../index.html", import.meta.url)).text();
+    const values = new URL("../android/app/src/main/res/", import.meta.url);
+    const colors = await Bun.file(new URL("values/colors.xml", values)).text();
+    const night = await Bun.file(new URL("values-night/colors.xml", values)).text();
+    expect(colors).toContain('<color name="overseer_canvas">#000000</color>');
+    expect(colors).toContain('<color name="overseer_header">#000000</color>');
+    expect(night).not.toMatch(/overseer_(?:canvas|header)/);
+    expect(config.cordova.preferences.StatusBarBackgroundColor).toBe("#000000");
+    expect(html).toContain('<html lang="en" data-appearance="dark">');
+    expect(html).toContain('<meta name="theme-color" content="#000000" />');
+  });
 
   test("extends the main canvas into the status bar and avoids clipping the orb corona", async () => {
     const ambientCss = await Bun.file(new URL("./ambient-app.css", import.meta.url)).text();
@@ -65,7 +42,7 @@ describe("Android T3 Chat theme", () => {
     expect(ambientCss).not.toContain("overseer-titlebar-sky");
     expect(ambientCss).not.toMatch(/\.page-header\s*\{[^}]*background:/s);
     expect(ambientCss).not.toMatch(/\.voice-stage\s*\{[^}]*overflow:\s*clip/s);
-    expect(mainActivity).toContain("bars.setAppearanceLightStatusBars(pageReady && light);");
+    expect(mainActivity).toContain("bars.setAppearanceLightStatusBars(false);");
     expect(ipadController).not.toContain("preferredStatusBarStyle");
     expect(ipadController).toContain("webView.scrollView.topEdgeEffect.isHidden = true");
   });
@@ -77,9 +54,7 @@ describe("Android T3 Chat theme", () => {
     expect(androidCss).toContain("outline: 3px solid var(--t3-focus)");
     expect(androidCss).toContain("@media (max-width: 24rem)");
     expect(androidCss).toContain("env(safe-area-inset-top)");
-    expect(ambientCss).toContain("calc(4.85rem + env(safe-area-inset-bottom))");
     expect(ambientCss).toContain('.thread-feed[aria-hidden="true"]');
-    expect(ambientCss).toContain("var(--glass-canvas)");
     expect(html).toContain('<div id="chat-drawer-content" class="chat-drawer__content">');
     expect(html).toContain('<div class="thread-feed" aria-hidden="true">');
     expect(html).toContain('class="resume-chip__title"');
@@ -87,14 +62,13 @@ describe("Android T3 Chat theme", () => {
   });
 
   test("sizes the voice stage within the dynamic viewport and both system insets", async () => {
+    const fieldCss = await Bun.file(new URL("./call-shell.css", import.meta.url)).text();
     const ambientCss = await Bun.file(new URL("./ambient-app.css", import.meta.url)).text();
     const source = await Bun.file(new URL("./main.ts", import.meta.url)).text();
     expect(source).toContain('mountComposerAttachments(taskForm, $("#app"),');
     expect(ambientCss).toMatch(/body\s*\{[^}]*height: 100dvh;/);
     expect(ambientCss).toContain("padding: var(--titlebar-height) 0 env(safe-area-inset-bottom)");
-    expect(ambientCss).toMatch(
-      /main\s*\{[^}]*--drawer-closed-height: max\([^}]*var\(--drawer-composer-height/,
-    );
+    expect(fieldCss).toContain("--drawer-closed-height: var(--grip-height);");
     expect(ambientCss).toContain("padding-bottom: var(--drawer-closed-height)");
     expect(ambientCss).toMatch(
       /\.chat-drawer:not\(\[hidden\]\)\s*\{[^}]*height: var\(--drawer-closed-height\)/,
@@ -112,7 +86,7 @@ describe("Android T3 Chat theme", () => {
 
   test("keeps a touch-visible explicit late-result action with durable local deduplication", async () => {
     const source = await Bun.file(new URL("./main.ts", import.meta.url)).text();
-    expect(source).toContain('checkResults.textContent = "Check results"');
+    expect(source).toContain('label: "Check results"');
     expect(source).toContain('type: "client.late_outcome.retrieve"');
     expect(source).toContain("overseer.lateOutcomeDelivery:");
     expect(source).toContain(
@@ -139,8 +113,9 @@ describe("Android T3 Chat theme", () => {
     expect(styles).not.toContain("windowSplashScreenBrandingImage");
     expect(styles).not.toContain("launch_orbit_motion");
 
-    expect(launchWindow).toContain('android:src="@drawable/launch_stars"');
-    expect(launchWindow).toContain('android:drawable="@drawable/launch_aurora"');
+    expect(await Bun.file(new URL("values/colors.xml", resRoot)).text()).toContain(
+      '"overseer_splash_bg">#000000<',
+    );
     expect(launchWindow).toContain('android:drawable="@drawable/launch_orb"');
     expect(launchWindow).toContain('android:drawable="@drawable/launch_wordmark"');
     expect(launchWindow).not.toContain("<animated-image");
@@ -148,7 +123,6 @@ describe("Android T3 Chat theme", () => {
     // Verify all splash WebP drawables are static (non-animated) so cold launch decodes zero animation frames.
     for (const relPath of [
       "drawable-xxhdpi/launch_orb.webp",
-      "drawable-nodpi/launch_aurora.webp",
       "drawable-xxhdpi/launch_wordmark.webp",
     ]) {
       const bytes = new Uint8Array(await Bun.file(new URL(relPath, resRoot)).arrayBuffer());
@@ -163,10 +137,10 @@ describe("Android T3 Chat theme", () => {
   });
 });
 
-test("scanner retries update only the label inside the glass button", async () => {
+test("scanner retries update only the label inside the button", async () => {
   const html = await Bun.file(new URL("../index.html", import.meta.url)).text();
   const source = await Bun.file(new URL("./main.ts", import.meta.url)).text();
-  expect(html).toMatch(/id="scan"[^>]*data-glass-host="berry"[^>]*>\s*<span id="scan-label">/);
+  expect(html).toMatch(/id="scan"[^>]*>\s*<span id="scan-label">/);
   expect(source).toContain('$("#scan-label").textContent = "Scan again"');
   expect(source).not.toContain("scanButton.textContent");
 });
@@ -186,23 +160,24 @@ test("keeps a dismissible sessions backdrop and gives Settings a full-height wor
   expect(settings).toContain("--settings-rail: 0px");
   expect(shell).toContain('<div className="panel-backdrop"');
   expect(shell).toContain("onClick={() => setPanel()}");
-  expect(shell).toContain('event.key !== "Escape"');
+  const header = await Bun.file(
+    new URL("../../../packages/ui/src/halo-shell.tsx", import.meta.url),
+  ).text();
+  expect(header).toContain('event.key !== "Escape"');
 });
 
-test("anchors the running version badge beneath the Overseer wordmark while keeping Online next to the menu button", async () => {
+test("shares the Halo header, with the version in Settings", async () => {
   const html = await Bun.file(new URL("../index.html", import.meta.url)).text();
-  const ambientCss = await Bun.file(new URL("./ambient-app.css", import.meta.url)).text();
+  const source = await Bun.file(new URL("./main.ts", import.meta.url)).text();
 
   expect(html).toMatch(
-    /<div class="brand-wordmark">\s*<p class="eyebrow">Overseer<\/p>\s*<span id="app-version" class="app-version"[^>]*><\/span>\s*<\/div>/s,
+    /<header class="page-header halo-header">\s*<nav id="halo-navigation" aria-label="Overseer"><\/nav>/,
   );
+  expect(html).toMatch(/<span id="connection" class="halo-status" hidden><\/span>/);
   expect(html).toMatch(
-    /<div class="page-header__actions">\s*<span id="connection" class="status-pill" hidden><\/span>[\s\S]*?<div id="app-chrome-root"><\/div>\s*<\/div>/s,
+    /<nav id="settings-rail"[\s\S]*id="settings-version"[^>]*><\/span>\s*<\/nav>/,
   );
-  expect(html).not.toContain("page-header__right");
-  expect(ambientCss).toMatch(/\.brand-wordmark\s*\{[^}]*position:\s*relative;/s);
-  expect(ambientCss).toMatch(/\.brand-wordmark\s+\.app-version\s*\{[^}]*position:\s*absolute;/s);
-  expect(ambientCss).not.toContain(".page-header__right");
+  expect(source).toContain('import "@overseer/ui/halo-shell.css"');
 
   const iosEnrollment = await Bun.file(
     new URL("../ios/App/App/Enrollment.swift", import.meta.url),

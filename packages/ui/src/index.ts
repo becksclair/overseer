@@ -25,7 +25,12 @@ export {
   DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from "./dropdown-menu.tsx";
-export { animatePane, revealPane } from "./workspace-motion.ts";
+export {
+  AppearanceToggle,
+  HaloNavigation,
+  onAppearanceChoice,
+  type Appearance,
+} from "./halo-shell.tsx";
 export {
   VoiceOrb,
   isPointInsideOrb,
@@ -157,3 +162,4 @@ export {
   type StandingInstructionsApi,
 } from "./standing-instructions.tsx";
 export { WorkerProfilesPanel, type WorkerProfilesApi } from "./worker-profiles.tsx";
+export { lastPersona, rememberPersona } from "./last-persona.ts";

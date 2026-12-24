@@ -16,6 +16,5 @@
   "options": {
     "denyWarnings": true,
     "reportUnusedDisableDirectives": "error"
-  },
-  "ignorePatterns": ["vendor/liquid-glass/**"]
+  }
 }

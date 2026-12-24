@@ -45,7 +45,7 @@ async function install({ app, page, selectQaSession }, home) {
     };
   });
   await page.reload();
-  await page.getByRole("button", { name: "Open session history" }).click();
+  await page.getByRole("button", { name: "Sessions", exact: true }).click();
   await selectQaSession(page, true);
   const reference = await readFile(join(inputs, "enroll.jpg"));
   assert(

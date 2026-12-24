@@ -202,9 +202,19 @@ export async function importDisplayAsset(
   };
 }
 
+/** The client names its appearance in the fragment, since a frame only sees the system preference. */
+const followAppearance = `<script data-overseer-theme>{
+  const follow = () => {
+    const choice = /^#appearance=(light|dark)$/.exec(location.hash)?.[1];
+    if (choice) document.documentElement.dataset.appearance = choice;
+  };
+  addEventListener("hashchange", follow);
+  follow();
+}</script>`;
+
 /** Theme the served representation so previously saved pages follow appearance changes too. */
 function themedDocument(bytes: Uint8Array): Blob {
-  const style = `<style data-overseer-theme>${palette}\n${artifactTheme}</style>`;
+  const style = `<style data-overseer-theme>${palette}\n${artifactTheme}</style>${followAppearance}`;
   const source = new TextDecoder().decode(bytes);
   // Like T3's host theme, follow its bundled defaults and precede the page's own styles.
   let inserted = false;

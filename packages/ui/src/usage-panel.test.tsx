@@ -235,7 +235,6 @@ test("usage-panel.css follows the root color scheme and names only its four surf
   expect(css).not.toContain("oklch(");
 
   const stylesCss = await Bun.file(new URL("./styles.css", import.meta.url)).text();
-  const glassCss = await Bun.file(new URL("./glass.css", import.meta.url)).text();
   const desktopHtml = await Bun.file(
     new URL("../../../apps/desktop/renderer.html", import.meta.url),
   ).text();
@@ -243,8 +242,6 @@ test("usage-panel.css follows the root color scheme and names only its four surf
     new URL("../../../apps/android/index.html", import.meta.url),
   ).text();
   expect(stylesCss).toContain('@import "./usage-panel.css";');
-  expect(glassCss).toContain(".usage-panel");
-  expect(glassCss).toContain('[data-panel="usage"]');
   expect(desktopHtml).toContain("data-open-usage");
   expect(androidHtml).toContain("data-open-usage");
 });

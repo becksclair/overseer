@@ -23,7 +23,7 @@
  */
 :root {
   color-scheme: light dark;
-  --t3-screen: #fbf6f0;
+  --t3-screen: light-dark(#fbf6f0, #12111a);
   --halo-bg: var(--t3-screen);
   --halo-panel: light-dark(#f2eee8, #1b1924);
   --halo-lift: light-dark(#fffaf6, #272230);
@@ -41,10 +41,12 @@
   --halo-kate: url("./media/kate.jpg");
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --t3-screen: #12111a;
-  }
+/* A saved appearance outranks the system. Without one, both follow the window. */
+:root[data-appearance="dark"] {
+  color-scheme: dark;
+}
+:root[data-appearance="light"] {
+  color-scheme: light;
 }
 
 .ac-shell,
@@ -101,7 +103,6 @@
   --t3-input: var(--halo-lift);
   --t3-input-border: var(--halo-line);
   --t3-placeholder: var(--halo-muted);
-  --t3-header-border: var(--halo-line);
   --t3-md-link: var(--halo-accent);
   --t3-md-code-bg: var(--halo-panel);
   --t3-md-code-text: var(--halo-blue);
@@ -117,7 +118,6 @@
   --t3-user-bubble-skill-foreground: var(--halo-accent);
   --t3-backdrop: light-dark(rgb(35 22 32 / 26%), rgb(0 0 0 / 58%));
   --t3-drawer: var(--halo-bg);
-  --t3-drawer-foreground: var(--halo-ink);
   --t3-drawer-shadow: light-dark(rgb(35 22 32 / 12%), rgb(0 0 0 / 32%));
   --t3-chevron: var(--halo-muted);
   --t3-ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);

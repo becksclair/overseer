@@ -47,6 +47,7 @@ import {
   permitsDesktopMedia,
 } from "./desktop-host-policy.ts";
 import { createMainDisplayMediaCoordinator } from "./display-media-picker.ts";
+import { isAppearance, readAppearance, writeAppearance } from "./appearance-preference.ts";
 import {
   clearScreenSharePreference,
   readScreenSharePreference,
@@ -476,9 +477,9 @@ async function captureConversationDesignQa(window: BrowserWindow) {
     const sendRect = document.querySelector('#send-task').getBoundingClientRect();
     const composerRect = document.querySelector('#task-form').getBoundingClientRect();
     const headerRect = document.querySelector('.topbar').getBoundingClientRect();
-    const brandRect = document.querySelector('.brand strong').getBoundingClientRect();
+    const brandRect = document.querySelector('.halo-brand').getBoundingClientRect();
     const statusRect = document.querySelector('#connection-status').getBoundingClientRect();
-    const navigationRect = document.querySelector('.app-chrome').getBoundingClientRect();
+    const navigationRect = document.querySelector('#app-chrome-root').getBoundingClientRect();
     const expandedHit = document.elementFromPoint(addRect.left - 6, addRect.top + addRect.height / 2);
     return {
       drawerOpen: document.querySelector('#chat-drawer').dataset.open === 'true',
@@ -686,7 +687,7 @@ function parsePhoneInboxItemRequest(body: unknown) {
 
 // Match the renderer canvas while its stylesheet loads.
 function canvasColor() {
-  return nativeTheme.shouldUseDarkColors ? "#12111a" : "#fbf6f0";
+  return nativeTheme.shouldUseDarkColors ? "#000000" : "#fbf6f0";
 }
 
 function windowControls() {
@@ -707,10 +708,13 @@ function createWindow() {
     !app.isPackaged &&
     process.argv.includes("--synthetic-mic") &&
     process.argv.includes("--offscreen-lab");
+  nativeTheme.themeSource = readAppearance(daemonDirectory);
+  // Wide enough for the call and conversation side by side.
+  const { workArea } = screen.getPrimaryDisplay();
   const window = new BrowserWindow({
     show: !offscreen,
-    width: 520,
-    height: 720,
+    width: Math.min(1194, workArea.width),
+    height: Math.min(834, workArea.height),
     minWidth: 420,
     minHeight: 600,
     ...(process.platform === "darwin"
@@ -740,7 +744,7 @@ function createWindow() {
     if (process.platform !== "darwin") window.setTitleBarOverlay(windowControls());
   };
   const rendererPage = developmentUrl ?? pathToFileURL(path.join(sourceRoot, "renderer.html")).href;
-  const fromDesktopPage = (event: IpcMainInvokeEvent) =>
+  const fromDesktopPage = (event: Pick<IpcMainInvokeEvent, "senderFrame">) =>
     event.senderFrame === window.webContents.mainFrame &&
     event.senderFrame.url.split(/[?#]/, 1)[0] === rendererPage;
   if (ownsDaemon) {
@@ -777,6 +781,15 @@ function createWindow() {
       });
     });
   }
+  window.webContents.ipc.on("appearance-set", (event, appearance: unknown) => {
+    if (!fromDesktopPage(event) || !isAppearance(appearance)) return;
+    nativeTheme.themeSource = appearance;
+    try {
+      writeAppearance(daemonDirectory, appearance);
+    } catch (error) {
+      console.error("The appearance was not saved", error);
+    }
+  });
   const githubPreview = createGithubPreviewLookup();
   window.webContents.ipc.handle("github-preview", (event, href) => {
     if (!fromDesktopPage(event)) return null;

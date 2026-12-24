@@ -27,7 +27,7 @@ python3 scripts/android_device.py redmi status --package "$app"
 python3 scripts/android_device.py redmi open "$app"
 python3 scripts/android_device.py redmi ui
 python3 scripts/android_device.py redmi wait "$app" --text Online
-python3 scripts/android_device.py redmi click "$app" --description "Open chat"
+python3 scripts/android_device.py redmi click "$app" --description "Open conversation"
 python3 scripts/android_device.py redmi key BACK
 python3 scripts/android_device.py redmi screenshot /tmp/phone-check.png
 ```

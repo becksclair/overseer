@@ -452,7 +452,8 @@ describe("daemon attachment spool", () => {
     const rendered = await htmlResponse.text();
     expect(rendered).toStartWith("<!doctype html><style data-overseer-theme>");
     expect(rendered).toContain("--background: var(--t3-thread-canvas)");
-    expect(rendered).toContain("@media (prefers-color-scheme: dark)");
+    expect(rendered).toContain("light-dark(#fbf6f0, #12111a)");
+    expect(rendered).toContain("#appearance=(light|dark)");
     expect(rendered).toEndWith("<button>Chart</button>");
     expect(Number(htmlResponse.headers.get("content-length"))).toBe(Buffer.byteLength(rendered));
     const tail = await spool.assetResponse(input.sessionId, html.id, "bytes=-22");
@@ -470,7 +471,7 @@ describe("daemon attachment spool", () => {
     expect(t3Rendered).toStartWith(
       '<!doctype html><head><style id = "t3-theme">:root{--accent:#346bf1}</style><style data-overseer-theme>',
     );
-    expect(t3Rendered).toEndWith("</style><style>:root{--accent:orange}</style>");
+    expect(t3Rendered).toEndWith("</script><style>:root{--accent:orange}</style>");
     expect(htmlResponse.headers.get("content-security-policy")).toContain("sandbox");
     const directory = join(base, ".overseer-media", input.threadId);
     mkdirSync(directory, { recursive: true });

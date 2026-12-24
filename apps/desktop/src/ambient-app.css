@@ -17,7 +17,7 @@ body {
   min-height: 100vh;
   overflow: hidden;
   color: var(--t3-foreground);
-  background: var(--glass-canvas);
+  background: var(--halo-bg);
 }
 
 button,
@@ -42,99 +42,40 @@ select {
   position: relative;
   z-index: 2;
   grid-area: header;
-  display: grid;
-  grid-template-columns: 1fr auto;
+  display: flex;
   align-items: center;
-  gap: 1rem;
+  gap: 12px;
   height: var(--titlebar-height);
-  margin-inline: calc(50% - 50vw);
   padding-block: 0;
-  padding-left: max(50vw - 50%, env(titlebar-area-x, 0px) + 0.75rem);
-  padding-right: max(
-    50vw - 50%,
+  padding-left: calc(env(titlebar-area-x, 0px) + 1.1rem);
+  padding-right: calc(
     100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw) + 0.75rem
   );
   app-region: drag;
   user-select: none;
 }
 .topbar button,
-/* Panels render inside the draggable top bar; without this, their fields would drag the window. */
-.devices-panel {
+/* Panels cover the draggable top bar's region; without this, their fields would drag the window. */
+:is(.devices-panel, #sessions-panel) {
   app-region: no-drag;
+}
+.halo-header__actions {
+  margin-left: auto;
 }
 .operator-picker-dialog,
 .chat-viewer {
   top: var(--titlebar-height);
   height: calc(100dvh - var(--titlebar-height));
 }
-
-.brand,
-.session-actions,
 .composer,
 .task-form,
 .task-form input {
   min-width: 0;
 }
 
-.brand {
-  display: flex;
-  align-items: center;
-  gap: 0.65rem;
-}
-.brand-wordmark {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  flex: none;
-}
-.brand-wordmark .app-version {
-  position: absolute;
-  top: calc(100% - 2px);
-  left: 0;
-}
-.app-version {
-  color: var(--glass-secondary, var(--t3-foreground-secondary));
-  opacity: 0.78;
-  font-size: 10px;
-  font-weight: 500;
-  line-height: 1.1;
-  letter-spacing: 0.01em;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-.app-version[hidden] {
-  display: none;
-}
-.brand strong {
-  font-size: 1.06rem;
-  letter-spacing: -0.025em;
-  text-shadow: 0 1px 10px rgb(28 10 42 / 35%);
-}
-.topbar__actions {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 0.5rem;
-  flex: none;
-  app-region: no-drag;
-}
-.app-chrome {
-  display: flex;
-  align-items: center;
-  gap: 0.2rem;
-}
-.app-chrome svg,
 .ui-menu-item svg {
   width: 1rem;
   height: 1rem;
-}
-.app-chrome .ui-button:first-child {
-  display: none;
-}
-.session-actions {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
 }
 
 .button,
@@ -642,7 +583,6 @@ select {
   text-transform: uppercase;
 }
 
-.session-library,
 .settings-panel,
 .devices-panel {
   position: fixed;
@@ -658,8 +598,22 @@ select {
     transform 240ms var(--t3-ease-drawer),
     visibility 0s linear 240ms;
 }
+#sessions-panel {
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+}
+:root:not([data-panel="sessions"]) #sessions-panel {
+  display: none;
+}
+:root[data-shell="phone"] #sessions-panel {
+  position: fixed;
+  z-index: 60;
+  inset: var(--titlebar-height) 0 0;
+  padding: 0 1rem 1rem;
+}
 /* Keep one scroll surface per pane, including long session histories. */
-.session-library .session-list {
+#sessions-panel .session-list {
   min-height: min-content;
   max-height: none;
   overflow: visible;
@@ -670,7 +624,7 @@ select {
   width: 14px;
   padding-inline: 5px;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--glass-ink) 38%, transparent) content-box;
+  background: color-mix(in srgb, var(--halo-ink) 38%, transparent) content-box;
   opacity: 0;
   pointer-events: none;
   touch-action: none;
@@ -683,11 +637,7 @@ select {
 }
 .panel-scrollbar:is(:hover, :active) {
   padding-inline: 4px;
-  background-color: color-mix(in srgb, var(--glass-ink) 55%, transparent);
-}
-.session-library {
-  left: 1rem;
-  transform: translateX(-108%);
+  background-color: color-mix(in srgb, var(--halo-ink) 55%, transparent);
 }
 .settings-panel {
   right: 1rem;
@@ -696,12 +646,6 @@ select {
 .devices-panel {
   right: 1rem;
   transform: translateX(108%);
-}
-:root[data-panel="sessions"] .session-library {
-  transform: translateX(0);
-  visibility: visible;
-  pointer-events: auto;
-  transition-delay: 0s;
 }
 :root[data-panel="settings"] .settings-panel {
   transform: translateX(0);
@@ -722,66 +666,10 @@ select {
   pointer-events: auto;
   transition-delay: 0s;
 }
-
-.session-library__heading,
-.settings-heading {
-  display: flex;
-  align-items: flex-start;
-  gap: 0.65rem;
-}
-.session-library__heading > div,
-.settings-heading > div {
-  flex: 1;
-}
-.session-library h2,
 .settings-panel h2,
 .devices-panel h2 {
   margin: 0.15rem 0 0;
   font-size: 1.05rem;
-}
-
-.settings-links {
-  display: grid;
-  gap: 0.5rem;
-}
-
-.settings-link {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 1rem;
-  width: 100%;
-  min-height: 3.25rem;
-  margin-top: 1.25rem;
-  border: 1px solid var(--t3-border);
-  border-radius: var(--ui-radius);
-  padding: 0.65rem 0.8rem;
-  color: var(--t3-foreground);
-  background: var(--t3-grouped-card);
-  text-align: left;
-  cursor: pointer;
-}
-.settings-link:hover {
-  background: var(--t3-row-hover);
-}
-.settings-link:focus-visible {
-  outline: 2px solid var(--t3-focus);
-  outline-offset: 2px;
-}
-.settings-link span:first-child {
-  display: grid;
-  gap: 0.18rem;
-}
-.settings-link strong {
-  font-size: 0.82rem;
-}
-.settings-link small {
-  color: var(--t3-foreground-secondary);
-  font-size: 0.72rem;
-}
-.settings-link > span:last-child {
-  color: var(--t3-foreground-secondary);
-  font-size: 1.35rem;
 }
 
 .devices-panel {
@@ -988,29 +876,6 @@ select {
   color: var(--t3-foreground-secondary);
   font-size: 0.78rem;
 }
-.session-list {
-  display: grid;
-  gap: 0.25rem;
-  margin: 1rem 0;
-}
-.session-item {
-  width: 100%;
-  border: 0;
-  border-radius: 0.65rem;
-  padding: 0.7rem;
-  text-align: left;
-  background: transparent;
-}
-.session-item:hover,
-.session-item[data-selected="true"] {
-  background: var(--t3-grouped-card);
-}
-.session-library__actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.45rem;
-  margin-top: auto;
-}
 
 .settings-form {
   display: grid;
@@ -1054,39 +919,11 @@ select {
   padding: 1.25rem;
 }
 
-@media (max-width: 860px) {
-  .shell {
-    width: calc(100% - 2rem);
-  }
-}
-@media (max-width: 420px) {
-  .app-chrome .ui-button:first-child {
-    display: inline-flex;
-  }
-  .app-chrome > .ui-button:not(:first-child) {
-    display: none;
-  }
-}
-
 @media (max-width: 620px) {
   .shell {
     grid-template-rows: auto 1fr;
     width: calc(100% - 1.5rem);
     padding-bottom: 0.75rem;
-  }
-
-  .topbar {
-    grid-template-areas: "brand chrome";
-    grid-template-columns: minmax(0, 1fr) auto;
-    gap: 0.65rem 0.75rem;
-  }
-
-  .brand {
-    grid-area: brand;
-  }
-
-  .topbar__actions {
-    grid-area: chrome;
   }
 
   .chat-drawer__toggle,
@@ -1098,10 +935,6 @@ select {
 @media (max-width: 460px) {
   .shell {
     width: calc(100% - 1rem);
-  }
-
-  .session-actions {
-    gap: 0.4rem;
   }
 
   .button {
@@ -1121,7 +954,6 @@ select {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .session-library,
   .settings-panel,
   .devices-panel,
   .chat-drawer,
@@ -1953,14 +1785,13 @@ select {
   width: 100%;
   min-width: 0;
   min-height: 2.25rem;
-  border: 1px solid var(--glass-edge, var(--t3-input-border));
+  border: 1px solid var(--halo-line);
   border-radius: var(--ui-radius);
   padding: 0.42rem 0.65rem;
   color: var(--t3-foreground);
-  background: var(--glass-field, var(--t3-input));
+  background: var(--halo-lift);
   font-size: 0.82rem;
   font-weight: 500;
-  color-scheme: light dark;
 }
 
 .phone-line-panel input::placeholder {
@@ -2022,10 +1853,10 @@ select {
   align-items: center;
   justify-content: space-between;
   gap: 0.5rem;
-  border: 1px solid var(--glass-edge, var(--t3-border));
+  border: 1px solid var(--halo-line);
   border-radius: 0.6rem;
   padding: 0.38rem 0.6rem;
-  background: var(--glass-field, var(--t3-card));
+  background: var(--halo-lift);
   color: var(--t3-foreground);
   font-size: 0.78rem;
 }
@@ -2067,7 +1898,7 @@ select {
   display: flex;
   flex-direction: column;
   gap: 0.32rem;
-  border-block-start: 1px solid var(--glass-edge, var(--t3-border));
+  border-block-start: 1px solid var(--halo-line);
   padding-top: 0.65rem;
 }
 
@@ -2093,7 +1924,7 @@ select {
   align-items: center;
   justify-content: space-between;
   gap: 0.75rem;
-  border-block-start: 1px solid var(--glass-edge, var(--t3-border));
+  border-block-start: 1px solid var(--halo-line);
   padding-top: 0.8rem;
 }
 

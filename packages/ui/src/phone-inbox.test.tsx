@@ -532,11 +532,9 @@ describe("phone-inbox.css theme and accessibility checks", () => {
     const theme = await Bun.file(new URL("./theme.css", import.meta.url)).text();
 
     expect(css).toContain(".phone-inbox {");
-    expect(css).toContain("color-scheme: light dark;");
     expect(css).toContain("var(--t3-focus)");
     expect(css).toContain("var(--t3-danger)");
     expect(css).toContain("var(--t3-foreground-muted)");
-    expect(css).toContain("@media (prefers-color-scheme: dark)");
     expect(css).toContain("@media (max-width: 640px)");
     expect(css).toContain("@media (prefers-contrast: more)");
     expect(css).toContain("@media (forced-colors: active)");

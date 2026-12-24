@@ -46,9 +46,6 @@ button {
   gap: 16px;
   padding: 20px;
 }
-
-.topbar,
-.session-actions,
 .task-form,
 .approval-actions {
   display: flex;
@@ -56,29 +53,9 @@ button {
   gap: 10px;
 }
 
-.topbar {
-  grid-area: topbar;
-  justify-content: space-between;
-  padding: 2px 2px 0;
-}
-
-.brand {
-  display: grid;
-  gap: 2px;
-}
-
-.brand strong {
-  font-size: 16px;
-  letter-spacing: -0.01em;
-}
-
-.status,
 .eyebrow {
   color: var(--t3-foreground-secondary);
   font-size: 12px;
-}
-
-.eyebrow {
   font-weight: 700;
   letter-spacing: 0.08em;
   text-transform: uppercase;
@@ -134,34 +111,20 @@ select:focus-visible {
   background: var(--t3-danger);
 }
 
-.timeline,
-.session-library,
 .settings-panel {
   border: 1px solid var(--t3-border);
   border-radius: var(--radius-panel);
   background: var(--t3-card-translucent);
   box-shadow: var(--shadow-panel);
-  backdrop-filter: blur(18px);
 }
 
-.session-library {
-  grid-area: library;
-  min-width: 0;
-  display: grid;
-  align-content: start;
-  gap: 12px;
-  padding: 15px;
+.session-library__status:empty {
+  display: none;
+}
+#delete-all-sessions {
+  margin-left: auto;
 }
 
-.session-library__heading,
-.session-library__actions {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.session-library h2,
 .lifecycle-dialog h2 {
   margin: 3px 0 0;
   font-size: 17px;
@@ -179,65 +142,6 @@ select:focus-visible {
   color: var(--t3-foreground-secondary);
   font-size: 12px;
   line-height: 1.45;
-}
-
-.session-list {
-  display: grid;
-  gap: 8px;
-  min-height: 76px;
-  max-height: 420px;
-  overflow-y: auto;
-}
-
-.session-card {
-  width: 100%;
-  display: grid;
-  gap: 5px;
-  border: 1px solid var(--t3-border);
-  border-radius: 14px;
-  padding: 11px 12px;
-  color: var(--t3-foreground);
-  background: var(--t3-grouped-card);
-  cursor: pointer;
-  text-align: left;
-}
-
-.session-card[aria-selected="true"] {
-  border-color: var(--t3-input-border);
-  color: var(--t3-thread-selected-foreground);
-  background: var(--t3-thread-selected);
-  box-shadow: inset 3px 0 0 var(--t3-primary);
-}
-
-.session-card:focus-visible {
-  outline: 3px solid var(--t3-focus);
-  outline-offset: 2px;
-}
-
-.session-card__title {
-  font-size: 13px;
-  font-weight: 700;
-}
-
-.session-card__meta,
-.session-card__state {
-  color: var(--t3-foreground-secondary);
-  font-size: 11px;
-}
-
-.session-card__state[data-state="failed"],
-.session-card__state[data-state="indeterminate"] {
-  color: var(--t3-danger-foreground);
-}
-
-.session-library__actions {
-  justify-content: flex-start;
-  flex-wrap: wrap;
-}
-
-.session-library__actions .button {
-  min-height: 34px;
-  padding: 0 12px;
 }
 
 .lifecycle-dialog {
@@ -294,20 +198,6 @@ select:focus-visible {
   display: grid;
   gap: 14px;
   padding: 17px;
-}
-
-.settings-heading {
-  display: flex;
-  justify-content: space-between;
-  gap: 12px;
-  align-items: start;
-}
-
-.settings-heading h2 {
-  margin: 4px 0 0;
-  color: var(--t3-foreground);
-  font-size: 16px;
-  letter-spacing: -0.015em;
 }
 
 .settings-status,
@@ -467,12 +357,6 @@ select:focus-visible {
     align-items: stretch;
   }
 
-  .session-library {
-    max-height: calc(100vh - 82px);
-    position: sticky;
-    top: 20px;
-  }
-
   .settings-form {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -487,24 +371,6 @@ select:focus-visible {
   .shell {
     gap: 14px;
     padding: 16px;
-  }
-
-  .topbar {
-    align-items: flex-start;
-  }
-
-  .session-actions {
-    justify-content: flex-end;
-    flex-wrap: wrap;
-  }
-
-  .session-actions .button {
-    min-height: 36px;
-    padding: 0 13px;
-  }
-
-  .settings-heading {
-    display: grid;
   }
 
   .task-form {

@@ -1,3 +1,5 @@
+// Opens the built mobile and desktop pages with stand-in bridges and checks that a phone, an iPad and
+// the desktop app share one Halo workspace, including before the first call.
 import assert from "node:assert/strict";
 import { mkdir, readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -8,13 +10,22 @@ import {
   settingsCapabilitiesSchema,
 } from "../packages/protocol/src/index.ts";
 
-const dist = resolve("apps/android/dist");
-const output = resolve("dist/ipad-qa");
+const pages = {
+  "mobile.invalid": resolve("apps/android/dist"),
+  "desktop.invalid": resolve("apps/desktop"),
+};
+const output = resolve("dist/halo-qa");
 const engine = process.argv.includes("--webkit") ? webkit : chromium;
 const kate = { id: "sky", displayName: "Kate", revision: 1 };
 const at = "2026-12-01T10:00:00Z";
 const responses = {
-  status: { enrolled: true, deviceId: "test", displayName: "iPad", origin: "https://test.invalid" },
+  status: {
+    enrolled: true,
+    appVersion: "1.2.3",
+    deviceId: "test",
+    displayName: "iPad",
+    origin: "https://test.invalid",
+  },
   get: { status: 200, data: { ok: true } },
   previewVoice: {
     audioBase64: await readFile("packages/ui/src/media/voices/marin.mp3", "base64"),
@@ -94,6 +105,44 @@ function installBridge(data) {
   };
 }
 
+/** Everything the page asks for beyond these records is unavailable, as when the service is offline. */
+function installDesktop(data) {
+  const available = {
+    "settings.capabilities": data.getSettingsCapabilities,
+    "settings.defaults": data.getDefaultSettings,
+    "settings.phoneLine": data.getPhoneLineSettings,
+    "history.page": data.getSessionCatalogPage,
+    "history.status": data.getSessionCatalogStatus,
+  };
+  const bridge = (path) =>
+    new Proxy(() => {}, {
+      get: (_target, key) =>
+        typeof key === "symbol" || key === "then" ? undefined : bridge([...path, key]),
+      apply: (_target, _self, [value]) => {
+        const name = path.join(".");
+        if (name === "app.version") return Promise.resolve("1.2.3");
+        if (name === "service.health") return Promise.resolve({ online: true });
+        if (name === "appearance.set") return void (window.chosenAppearance = value);
+        if (/^on[A-Z]/.test(path.at(-1))) return () => {};
+        const body = available[name];
+        return Promise.resolve(
+          body
+            ? { available: true, body: structuredClone(body) }
+            : { available: false, reason: "Unavailable in this check" },
+        );
+      },
+    });
+  window.overseer = bridge([]);
+}
+
+/** Visible header buttons, in reading order. */
+const headerControls = (target) =>
+  target
+    .locator(".halo-header button:visible:enabled")
+    .evaluateAll((buttons) =>
+      buttons.map((button) => button.getAttribute("aria-label") ?? button.textContent.trim()),
+    );
+
 await mkdir(output, { recursive: true });
 const browser = await engine.launch({ executablePath: process.env.PLAYWRIGHT_EXECUTABLE_PATH });
 try {
@@ -112,11 +161,11 @@ try {
   await page.route("**/*", (route) => {
     const url = new URL(route.request().url());
     if (url.protocol === "blob:") return route.continue();
-    if (url.origin !== "https://ipad.invalid") return route.abort();
-    return route.fulfill({ path: join(dist, url.pathname) });
+    const files = pages[url.host];
+    return files ? route.fulfill({ path: join(files, url.pathname) }) : route.abort();
   });
   await page.addInitScript(installBridge, responses);
-  await page.goto("https://ipad.invalid/index.html");
+  await page.goto("https://mobile.invalid/index.html");
   const shot = (name) =>
     page.screenshot({ path: join(output, engine.name() + "-" + name + ".png") });
   const button = (name) => page.getByRole("button", { name, exact: true });
@@ -148,6 +197,7 @@ try {
     page.locator(selector).evaluate((element) => getComputedStyle(element).backgroundColor);
   assert.equal(await background(".page-header"), "rgb(18, 17, 26)");
   assert.equal(await background("#voice-toggle"), "rgb(246, 182, 210)");
+  const ipadHeader = await headerControls(page);
   assert(await button("Analysis").isDisabled());
   assert(await page.locator("#call-meter").isHidden());
   assert((await box("#task-form textarea")).x > field.width);
@@ -160,6 +210,9 @@ try {
   const summary = await box(".settings-summary");
   assert.equal(summary.x + summary.width, 1194);
   assert.equal(await page.locator(".settings-summary h3").innerText(), "Kate");
+  assert.equal(await page.locator("#settings-version").innerText(), "v1.2.3");
+  const version = await box("#settings-version");
+  assert(version.y + version.height < 834, "The app version is on screen in Settings");
   await shot("settings");
   await button("Play Marin sample").tap();
   await button("Stop Marin sample").waitFor();
@@ -250,11 +303,82 @@ try {
     () => !document.getAnimations().some((a) => a.id === "workspace-motion"),
   );
   await page.setViewportSize({ width: 393, height: 852 });
-  await button("Open Overseer menu").waitFor();
+  await page.waitForFunction(() => document.documentElement.dataset.shell === "phone");
   assert.equal(await page.locator("#conversation-panel").getAttribute("data-mode"), "sheet");
   assert(await page.locator("#voice #resume-last-thread").isVisible());
+  assert.deepEqual(await headerControls(page), ["Settings", "Sessions"]);
+  assert.equal(await background("#voice"), "rgb(0, 0, 0)");
+  assert((await box("#android-orb-host")).width > 250, "The portrait fills a phone before a call");
+  await shot("phone");
+  await button("Open conversation").tap();
+  assert((await box("#task-form textarea")).y > 700);
+  await shot("phone-conversation");
+  await button("Close conversation").tap();
+  await button("Sessions").tap();
+  assert.equal((await box("#sessions-panel h2")).y < 60, true, "Sessions is a full page");
+  await shot("phone-sessions");
+  await button("Close sessions").tap();
+
+  const desktop = await browser.newPage({
+    viewport: { width: 1194, height: 834 },
+    colorScheme: "dark",
+    reducedMotion: "reduce",
+  });
+  desktop.setDefaultTimeout(7500);
+  desktop.on("pageerror", (e) => errors.push(e.message));
+  await desktop.route("https://**/*", (route) => {
+    const url = new URL(route.request().url());
+    const files = pages[url.host];
+    return files ? route.fulfill({ path: join(files, url.pathname) }) : route.abort();
+  });
+  await desktop.addInitScript(installDesktop, responses);
+  await desktop.goto("https://desktop.invalid/renderer.html");
+  const press = (name) => desktop.getByRole("button", { name, exact: true }).click();
+  const place = (selector) => desktop.locator(selector).boundingBox();
+  const picture = (name) =>
+    desktop.screenshot({ path: join(output, engine.name() + "-desktop-" + name + ".png") });
+  await desktop.locator("#resume-last-thread").waitFor();
+  assert.deepEqual(await headerControls(desktop), ipadHeader, "Desktop and iPad share one header");
+  const stage = await place(".voice-stage");
+  assert(Math.abs(stage.width - 1194 * 0.4) < 1);
+  assert((await place("#resume-last-thread")).x > stage.width);
+  assert((await place("#start-session")).x < stage.width);
+  await picture("home");
+  await press("Sessions");
+  assert((await place("#sessions-panel")).x >= stage.width - 1);
+  assert(await desktop.locator("#start-session").isVisible());
+  await desktop.locator(".session-row").first().click();
+  assert(!(await desktop.locator("#sessions-panel").isVisible()));
+  assert(await desktop.locator("#chat-drawer").isVisible(), "A session opens its conversation");
+  await press("Sessions");
+  assert.deepEqual(
+    await desktop
+      .locator(".session-item")
+      .first()
+      .locator(".session-actions button")
+      .allInnerTexts(),
+    ["Check results", "Reset", "Delete"],
+  );
+  await desktop.keyboard.press("Escape");
+  assert(!(await desktop.locator("#sessions-panel").isVisible()));
+  await press("Settings");
+  assert.equal(await desktop.locator(".settings-summary h3").innerText(), "Kate");
+  assert.equal(await desktop.locator("#app-version").innerText(), "v1.2.3");
+  await picture("settings");
+  await press("Switch to light mode");
+  assert.equal(await desktop.evaluate(() => window.chosenAppearance), "light");
+  await press("Call");
+  await desktop.setViewportSize({ width: 420, height: 600 });
+  await desktop.locator('html[data-shell="phone"]').waitFor();
+  assert.deepEqual(await headerControls(desktop), ["Settings", "Sessions"]);
+  await picture("narrow");
+  await desktop.setViewportSize({ width: 800, height: 640 });
+  assert(!(await headerControls(desktop)).some((name) => name.startsWith("Switch to")));
+  await press("Settings");
+  assert(await desktop.getByRole("button", { name: /^Switch to (light|dark) mode$/ }).isVisible());
+  await picture("compact-settings");
   assert.deepEqual(errors, []);
-  console.log(engine.name(), "iPad workspace passed. Screenshots in", output);
+  console.log(engine.name(), "phone, iPad and desktop passed. Screenshots in", output);
 } finally {
   await browser.close();
 }

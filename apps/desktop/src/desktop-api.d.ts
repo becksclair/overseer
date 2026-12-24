@@ -33,6 +33,9 @@ interface Window {
     app: {
       version(): Promise<string>;
     };
+    appearance: {
+      set(next: import("./appearance-preference.ts").Appearance): void;
+    };
     updates: {
       check(): void;
       restart(): void;

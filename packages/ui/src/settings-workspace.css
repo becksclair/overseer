@@ -79,6 +79,8 @@
   background: var(--halo-panel);
   border-right: 1px solid var(--halo-line);
   overflow: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--halo-line) transparent;
   overscroll-behavior: contain;
 }
 .settings-rail-title {
@@ -307,7 +309,7 @@
   align-items: center;
   gap: 4px 8px;
   grid-column: 1 / -1;
-  color: var(--halo-red, var(--glass-danger));
+  color: var(--halo-red);
   font-size: 13px;
   line-height: 1.4;
 }
@@ -591,6 +593,9 @@
   }
   .settings-mobile-heading button {
     justify-self: start;
+  }
+  .settings-mobile-heading .appearance-toggle {
+    justify-self: end;
   }
   #settings-switcher button {
     color: var(--halo-accent);
@@ -957,49 +962,6 @@
   min-height: 44px;
   align-items: center;
   justify-content: flex-end;
-}
-:root[data-settings-page]
-  :is(.plugin-card__switch, .onepassword-switch, #owner-face-sharing)
-  input[type="checkbox"] {
-  appearance: none;
-  position: relative;
-  flex: none;
-  width: 36px;
-  height: 21px;
-  min-height: 21px;
-  margin: 0;
-  border: 0;
-  border-radius: 999px;
-  background: #716578;
-  cursor: pointer;
-}
-:root[data-settings-page]
-  :is(.plugin-card__switch, .onepassword-switch, #owner-face-sharing)
-  input[type="checkbox"]::before {
-  content: "";
-  position: absolute;
-  inset-block-start: 3px;
-  inset-inline-start: 3px;
-  width: 15px;
-  height: 15px;
-  border-radius: 50%;
-  background: white;
-}
-:root[data-settings-page]
-  :is(.plugin-card__switch, .onepassword-switch, #owner-face-sharing)
-  input[type="checkbox"]:checked {
-  background: var(--glass-berry);
-}
-:root[data-settings-page]
-  :is(.plugin-card__switch, .onepassword-switch, #owner-face-sharing)
-  input[type="checkbox"]:checked::before {
-  inset-inline-start: 18px;
-}
-:root[data-settings-page]
-  :is(.plugin-card__switch, .onepassword-switch, #owner-face-sharing)
-  input[type="checkbox"]:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
 }
 
 :root[data-settings-page]

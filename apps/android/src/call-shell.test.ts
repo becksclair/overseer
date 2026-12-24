@@ -209,19 +209,26 @@ function mountFixture(width = 393, height = 852) {
   };
 }
 
-test("a phone call takes the field when it connects and gives it back when it ends", () => {
+test("a phone keeps the field between calls and only a live call shows the meter", () => {
   const { shell, root, meter, time, modes, fields } = mountFixture();
+  expect(root.dataset.callLayout).toBeUndefined();
+  shell.setEnrolled(true);
+  expect(root.dataset).toMatchObject({ shell: "phone", callLayout: "phone" });
+  expect(root.dataset.call).toBeUndefined();
+  expect(fields.at(-1)).toBe("dark");
+  modes.length = 0;
+
   shell.setPhase("permission");
   expect(root.dataset.call).toBeUndefined();
   expect(modes).toEqual([]);
 
   shell.setPhase("connecting");
   expect(root.dataset).toMatchObject({ call: "connecting", callLayout: "phone" });
-  expect(modes.at(-1)).toEqual(["call", true]);
+  expect(modes.at(-1)).toEqual(["sheet", true]);
   expect(meter.hidden).toBe(true);
 
   shell.setPhase("active");
-  expect(modes.at(-1)).toEqual(["call", false]);
+  expect(modes.at(-1)).toEqual(["sheet", false]);
   expect(meter.hidden).toBe(false);
   expect(time.textContent).toBe("00:00");
 
@@ -229,10 +236,10 @@ test("a phone call takes the field when it connects and gives it back when it en
   expect(root.dataset.call).toBe("ending");
   shell.setPhase("idle");
   expect(root.dataset.call).toBeUndefined();
-  expect(root.dataset.callLayout).toBeUndefined();
+  expect(root.dataset.callLayout).toBe("phone");
   expect(modes.at(-1)).toEqual(["sheet", false]);
   expect(meter.hidden).toBe(true);
-  expect(fields.at(-1)).toBeUndefined();
+  expect(fields.at(-1)).toBe("dark");
 });
 
 test("the clock runs through the call and starts again with the next one", () => {
@@ -300,8 +307,9 @@ test("a paired tablet keeps the conversation beside the call field before and af
 
   resize(834, 1194);
   expect(root.dataset.callLayout).toBe("stacked");
+  expect(root.dataset.shell).toBe("wide");
   resize(393, 852);
-  expect(root.dataset.callLayout).toBeUndefined();
+  expect(root.dataset).toMatchObject({ shell: "phone", callLayout: "phone" });
   expect(modes.at(-1)).toEqual(["sheet", false]);
   resize(1158, 756);
   expect(root.dataset.callLayout).toBe("wide");

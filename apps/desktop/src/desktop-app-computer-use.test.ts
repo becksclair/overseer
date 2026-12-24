@@ -656,7 +656,7 @@ describe("DOM binding, markup, keyboard, and theme checks", () => {
     expect(mainRuntime).toContain("validateClientDesktopSpeechMessage");
 
     // Theme tokens, high contrast, forced colors, focus-visible, reduced motion, narrow viewport,
-    // and Liquid Glass pane layering compatibility (.chat-drawer z-index: 30 < glass panes 60/61).
+    // and pane layering (.chat-drawer z-index: 30 < panes 60/61).
     expect(ambientCss).toContain(".icon-button--computer-use:focus-visible");
     expect(ambientCss).toContain('.icon-button--computer-use[aria-pressed="true"]');
     expect(ambientCss).toContain("@media (prefers-contrast: more)");

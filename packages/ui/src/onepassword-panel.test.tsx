@@ -108,7 +108,6 @@ test("OnePasswordPanel renders accessible structure, password-masked token field
   expect(bindingsHtml).toContain("Revoke");
 
   const css = await Bun.file(new URL("./onepassword-panel.css", import.meta.url)).text();
-  expect(css).toContain("color-scheme: light dark");
   expect(css).toContain("var(--t3-foreground)");
   expect(css).toContain("var(--t3-grouped-card)");
   expect(css).toContain("var(--t3-input)");
@@ -117,10 +116,6 @@ test("OnePasswordPanel renders accessible structure, password-masked token field
   expect(css).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
   expect(css).not.toMatch(/\brgba?\(/);
   expect(css).toContain("white-space: normal");
-
-  const glassCss = await Bun.file(new URL("./glass.css", import.meta.url)).text();
-  expect(glassCss).toContain(".onepassword-panel");
-  expect(glassCss).toContain('[data-panel="onepassword"]');
 
   const desktopHtml = await Bun.file(
     new URL("../../../apps/desktop/renderer.html", import.meta.url),

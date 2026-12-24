@@ -27,8 +27,10 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuLabel,
   DropdownMenuTrigger,
 } from "./dropdown-menu.tsx";
+import { AppearanceToggle } from "./halo-shell.tsx";
 import { moveSelection, revealPane, selectionTop, useRevealedValue } from "./workspace-motion.ts";
 
 function SummaryValue({ as: Tag = "dd", children }: { as?: "dd" | "h3" | "p"; children: string }) {
@@ -133,11 +135,13 @@ function SectionSwitcher({
   selected,
   mobile,
   active,
+  version,
 }: {
   sections: Section[];
   selected: Section;
   mobile: boolean;
   active: boolean;
+  version: string;
 }) {
   return (
     <>
@@ -151,6 +155,7 @@ function SectionSwitcher({
             {active ? "Call" : "Back"}
           </button>
           <strong>Settings</strong>
+          <AppearanceToggle />
         </div>
       )}
       <div className="settings-picker">
@@ -180,12 +185,16 @@ function SectionSwitcher({
                 {id === selected.id && <Check size={18} aria-hidden="true" />}
               </DropdownMenuItem>
             ))}
+            {version && <DropdownMenuLabel>Overseer {version}</DropdownMenuLabel>}
           </DropdownMenuContent>
         </DropdownMenu>
         {!mobile && (
-          <button type="button" aria-label="Close settings" data-close-panel>
-            <X size={20} aria-hidden="true" />
-          </button>
+          <>
+            <AppearanceToggle />
+            <button type="button" aria-label="Close settings" data-close-panel>
+              <X size={20} aria-hidden="true" />
+            </button>
+          </>
         )}
       </div>
     </>
@@ -195,8 +204,7 @@ function SectionSwitcher({
 const COMPACT = "(max-width: 729px)";
 const EXTERNAL_PANELS = ".devices-panel, .plugins-panel, .standing-panel";
 const SURFACES = `#settings-rail, #settings-switcher, #settings-panel, .settings-panel, .usage-panel, ${EXTERNAL_PANELS}`;
-const SETTINGS_BUTTON =
-  ':root[data-drawer="split"] [data-halo-page="settings"], #app-chrome-root button[aria-label="Open voice settings"], #app-chrome-root button[aria-label="Open Overseer menu"]';
+const SETTINGS_BUTTON = '.halo-header [data-halo-page="settings"]';
 
 /** Both shells supply real navigation buttons for their capabilities. The compact
  * menu invokes the same buttons so that panel-specific loading and permission
@@ -257,7 +265,9 @@ export function mountSettingsWorkspace(panel: HTMLElement, isCalling: () => bool
     if (focused && focused !== document.body && !focused.closest(SURFACES)) return;
     const target = returnTo?.isConnected
       ? returnTo
-      : document.querySelector<HTMLElement>(SETTINGS_BUTTON);
+      : [...document.querySelectorAll<HTMLElement>(SETTINGS_BUTTON)].find((button) =>
+          button.checkVisibility({ visibilityProperty: true }),
+        );
     target?.focus({ preventScroll: true });
   }
 
@@ -313,7 +323,13 @@ export function mountSettingsWorkspace(panel: HTMLElement, isCalling: () => bool
     }
     root.render(
       <>
-        <SectionSwitcher sections={sections} selected={selected} mobile={mobile} active={active} />
+        <SectionSwitcher
+          sections={sections}
+          selected={selected}
+          mobile={mobile}
+          active={active}
+          version={rail.querySelector(".app-version")?.textContent ?? ""}
+        />
         {selected.id === "voice" &&
           createPortal(<SessionSummary {...settingsScopeFeed.get()} active={active} />, summary)}
       </>,

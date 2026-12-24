@@ -1,5 +1,4 @@
 .phone-call-panel {
-  color-scheme: light dark;
   display: grid;
   gap: 0.65rem;
   width: min(100%, 34rem);

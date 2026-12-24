@@ -10,8 +10,7 @@
     "./select-enhancer": "./src/select-enhancer.tsx",
     "./theme.css": "./src/theme.css",
     "./styles.css": "./src/styles.css",
-    "./glass-controls": "./src/glass-controls.tsx",
-    "./glass.css": "./src/glass.css",
+    "./halo-shell.css": "./src/halo-shell.css",
     "./voice-orb.css": "./src/voice-orb.css",
     "./analysis-mode-ui": "./src/analysis-mode-ui.ts",
     "./analysis-companion": "./src/analysis-companion.tsx",
@@ -31,7 +30,6 @@
     "./chat-events": "./src/chat-events.ts"
   },
   "dependencies": {
-    "@overseer/liquid-glass": "workspace:*",
     "@overseer/protocol": "workspace:*",
     "@radix-ui/react-alert-dialog": "1.2.1",
     "@radix-ui/react-dropdown-menu": "2.2.1",

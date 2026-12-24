@@ -59,7 +59,6 @@ test("PluginsPanel renders accessible structure and theme-aware CSS across light
   expect(mobileHtml).not.toContain("/path/to/plugin");
 
   const css = await Bun.file(new URL("./plugins-panel.css", import.meta.url)).text();
-  expect(css).toContain("color-scheme: light dark");
   expect(css).toContain("var(--t3-foreground)");
   expect(css).toContain("var(--t3-grouped-card)");
   expect(css).toContain("var(--t3-input)");
@@ -70,10 +69,6 @@ test("PluginsPanel renders accessible structure and theme-aware CSS across light
   expect(css).toContain("white-space: normal");
   expect(css).toContain(".plugin-secret-refs");
   expect(css).toContain(".plugin-secret-ref");
-
-  const glassCss = await Bun.file(new URL("./glass.css", import.meta.url)).text();
-  expect(glassCss).toContain(".plugins-panel");
-  expect(glassCss).toContain('[data-panel="plugins"]');
 
   const androidHtml = await Bun.file(
     new URL("../../../apps/android/index.html", import.meta.url),

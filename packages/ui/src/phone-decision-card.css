@@ -1,5 +1,4 @@
 .phone-decision-card {
-  color-scheme: light dark;
   display: grid;
   gap: 0.65rem;
   min-width: 0;
@@ -319,31 +318,6 @@
 .phone-decision-card :is(button, summary, label):focus-visible {
   outline: 2px solid var(--t3-focus);
   outline-offset: 2px;
-}
-
-@media (prefers-color-scheme: dark) {
-  .phone-decision-card {
-    border-color: var(--t3-border);
-    background: var(--t3-card);
-    color: var(--t3-foreground);
-    box-shadow: 0 10px 28px var(--t3-drawer-shadow);
-  }
-
-  .phone-decision-card__option {
-    border-color: var(--t3-border);
-    background: var(--t3-card-alt);
-  }
-
-  .phone-decision-card__option[data-selected="true"] {
-    border-color: var(--t3-primary);
-    background: var(--t3-grouped-card);
-  }
-
-  .phone-decision-card__textarea {
-    border-color: var(--t3-input-border);
-    background: var(--t3-input);
-    color: var(--t3-foreground);
-  }
 }
 
 @media (max-width: 640px) {

@@ -2,10 +2,10 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <!-- Inline hashes cover the glass animation, Radix scroll lock and select viewport. -->
+    <!-- Inline hashes cover the Radix scroll lock and select viewport. -->
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' overseer-mediapipe://wasm/ overseer-onnx://wasm/; style-src 'self' 'sha256-WP7qEDPMIxTkvrE6rPwrTgl5mDVytHOdUGrtSUVS6iA=' 'sha256-nzTgYzXYDNe6BAHiiI7NNlfK8n/auuOAhh2t92YvuXo=' 'sha256-441zG27rExd4/il+NvIqyL8zFx5XmyNQtE381kSkUJk='; connect-src 'self' overseer-mediapipe://wasm/ overseer-onnx://wasm/; media-src 'self' blob: https: overseer-asset:; font-src 'self' data:; img-src 'self' data: blob: https: overseer-asset:; frame-src overseer-asset:; object-src 'none'; base-uri 'none'"
+      content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' overseer-mediapipe://wasm/ overseer-onnx://wasm/; style-src 'self' 'sha256-nzTgYzXYDNe6BAHiiI7NNlfK8n/auuOAhh2t92YvuXo=' 'sha256-441zG27rExd4/il+NvIqyL8zFx5XmyNQtE381kSkUJk='; connect-src 'self' overseer-mediapipe://wasm/ overseer-onnx://wasm/; media-src 'self' blob: https: overseer-asset:; font-src 'self' data:; img-src 'self' data: blob: https: overseer-asset:; frame-src overseer-asset:; object-src 'none'; base-uri 'none'"
     />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Overseer</title>
@@ -14,14 +14,8 @@
   </head>
   <body>
     <main class="shell">
-      <header class="topbar glass-titlebar">
-        <div class="brand">
-          <div class="brand-wordmark">
-            <strong>Overseer</strong>
-            <span class="app-version" id="app-version" aria-label="App version" hidden></span>
-          </div>
-          <span class="status" id="connection-status">Offline</span>
-        </div>
+      <header class="topbar halo-header">
+        <nav id="halo-navigation" aria-label="Overseer"></nav>
         <button id="call-meter" class="call-meter" data-open-usage type="button" hidden>
           <span class="call-meter__dot" aria-hidden="true"></span>
           <span class="computer-use-sr-only">Call time</span>
@@ -44,7 +38,8 @@
             <path d="m9 18 6-6-6-6" />
           </svg>
         </button>
-        <div class="topbar__actions">
+        <div class="halo-header__actions">
+          <span class="halo-status" id="connection-status">Offline</span>
           <button
             id="analysis-mode-toggle"
             class="analysis-mode-toggle"
@@ -58,8 +53,7 @@
                 d="M3 7V5a2 2 0 0 1 2-2h2m10 0h2a2 2 0 0 1 2 2v2m0 10v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2"
               />
             </svg>
-            <span class="analysis-mode-toggle__dot" aria-hidden="true"></span>
-            <span class="analysis-mode-toggle__label">Analysis</span>
+            <span class="analysis-mode-toggle__text">Analysis</span>
           </button>
           <div id="app-chrome-root"></div>
         </div>
@@ -142,25 +136,23 @@
         ></span>
       </div>
 
-      <aside class="session-library" aria-labelledby="session-library-title">
-        <div class="session-library__heading">
-          <div>
-            <h2 id="session-library-title">Sessions</h2>
-          </div>
-          <button class="button" id="new-session" data-glass-host="rose" type="button">
-            New session
+      <aside id="sessions-panel" aria-labelledby="session-library-title">
+        <div class="section-heading">
+          <h2 id="session-library-title">Sessions</h2>
+          <button id="new-session" type="button">New session</button>
+          <button class="panel-close" data-close-panel type="button" aria-label="Close sessions">
+            <svg class="panel-close__back" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M19 12H5m7 7-7-7 7-7" />
+            </svg>
+            <svg class="panel-close__close" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="m6 6 12 12M18 6 6 18" />
+            </svg>
           </button>
-          <button class="panel-close" data-close-panel type="button" aria-label="Close">×</button>
         </div>
         <p class="session-library__status" id="session-library-status" aria-live="polite">
           Loading sessions…
         </p>
-        <div
-          class="session-list"
-          id="session-list"
-          role="listbox"
-          aria-label="Voice sessions"
-        ></div>
+        <div class="session-list" id="session-list"></div>
         <div id="recorded-topics" hidden>
           <button class="button" id="load-recorded-topics" type="button">
             Browse recorded topics
@@ -170,19 +162,10 @@
           </div>
           <p class="session-library__status" id="recorded-topic-status" aria-live="polite"></p>
         </div>
-        <div class="session-library__paging">
-          <button class="button" id="load-more-sessions" type="button" hidden>Load more</button>
+        <button class="button" id="load-more-sessions" type="button" hidden>Load more</button>
+        <div class="session-library__actions">
           <button class="button button--danger" id="delete-all-sessions" type="button" disabled>
             Delete all
-          </button>
-        </div>
-        <div class="session-library__actions">
-          <button class="button" id="check-results" type="button" disabled>
-            Check for results
-          </button>
-          <button class="button" id="reset-session" type="button" disabled>Reset</button>
-          <button class="button button--danger" id="delete-session" type="button" disabled>
-            Delete
           </button>
         </div>
       </aside>
@@ -652,6 +635,24 @@
             >
               <span id="jump-latest-icon" aria-hidden="true"></span>
             </button>
+            <button id="resume-last-thread" type="button" hidden>
+              <svg
+                class="resume-chip__icon"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+                <path d="M3 3v5h5" />
+                <path d="M12 7v5l3 2" />
+              </svg>
+              <span class="resume-chip__action">Resume</span>
+              <span class="resume-chip__title"></span>
+            </button>
           </div>
 
           <section class="settings-panel" aria-labelledby="settings-section-title" tabindex="-1">
@@ -915,13 +916,6 @@
                   </svg>
                 </button>
                 <span id="operator-picker-root"></span>
-                <button
-                  class="icon-button call-wave"
-                  id="chat-mic"
-                  type="button"
-                  aria-label="Start voice call"
-                  aria-pressed="false"
-                ></button>
                 <button
                   class="icon-button icon-button--send"
                   id="send-task"
@@ -1218,6 +1212,7 @@
       <button type="button" data-section="usage" data-open-usage>Usage &amp; cost</button>
       <button type="button" data-section="connection" data-open-connection>Connection</button>
       <button type="button" data-section="system">System</button>
+      <span id="app-version" class="app-version" aria-label="App version" hidden></span>
     </nav>
     <div id="settings-switcher"></div>
     <div id="analysis-companion-root" hidden></div>

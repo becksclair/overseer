@@ -36,6 +36,10 @@ if (regionOverlay) {
     app: {
       version: () => ipcRenderer.invoke("app-version"),
     },
+    appearance: {
+      set: (next: import("./appearance-preference.ts").Appearance) =>
+        ipcRenderer.send("appearance-set", next),
+    },
     updates: {
       check: () => ipcRenderer.send("release-update-check"),
       restart: () => ipcRenderer.send("release-update-install"),

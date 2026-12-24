@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-appearance="dark">
   <head>
     <meta charset="UTF-8" />
     <meta
@@ -7,8 +7,7 @@
       content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content"
     />
     <meta name="color-scheme" content="light dark" />
-    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#fbf6f0" />
-    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#000000" />
+    <meta name="theme-color" content="#000000" />
     <meta
       http-equiv="Content-Security-Policy"
       content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: overseer-asset://chat; font-src 'self' data:; media-src 'self' blob: https: overseer-asset://chat; frame-src https://overseer-assets.invalid overseer-asset://chat; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'"
@@ -17,17 +16,10 @@
   </head>
   <body>
     <main id="app">
-      <header class="page-header glass-titlebar">
-        <div>
-          <div class="brand-wordmark">
-            <p class="eyebrow">Overseer</p>
-            <span id="app-version" class="app-version" aria-label="App version" hidden></span>
-          </div>
-          <h1><span class="voice-heading">Voice</span><span id="thread-title">New thread</span></h1>
-        </div>
-        <nav id="tablet-navigation" aria-label="Overseer"></nav>
-        <div class="page-header__actions">
-          <span id="connection" class="status-pill" hidden></span>
+      <header class="page-header halo-header">
+        <nav id="halo-navigation" aria-label="Overseer"></nav>
+        <div class="halo-header__actions">
+          <span id="connection" class="halo-status" hidden></span>
           <button
             id="analysis-mode-toggle"
             class="analysis-mode-toggle"
@@ -42,7 +34,6 @@
                 d="M3 7V5a2 2 0 0 1 2-2h2m10 0h2a2 2 0 0 1 2 2v2m0 10v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2"
               />
             </svg>
-            <span class="analysis-mode-toggle__dot" aria-hidden="true"></span>
             <span class="analysis-mode-toggle__text">Analysis</span>
           </button>
           <div id="app-chrome-root"></div>
@@ -57,7 +48,7 @@
       <section id="enrollment" class="panel enrollment" hidden>
         <h2>Connect this phone</h2>
         <p>Scan the one-time QR shown by Overseer on your computer.</p>
-        <button id="scan" data-glass-host="berry" class="button--primary" type="button">
+        <button id="scan" type="button">
           <span id="scan-label">Scan enrollment QR</span>
         </button>
       </section>
@@ -155,12 +146,7 @@
             </button>
             <div id="call-output-picker"></div>
           </div>
-          <button
-            id="voice-toggle"
-            class="button--primary voice-toggle"
-            data-glass-host="berry"
-            type="button"
-          >
+          <button id="voice-toggle" class="voice-toggle" type="button">
             <svg
               class="voice-toggle__icon"
               viewBox="0 0 24 24"
@@ -181,7 +167,7 @@
             <span class="voice-toggle__label">Start voice</span>
           </button>
         </div>
-        <button id="report-problem" data-glass-host="clear" type="button" aria-haspopup="dialog">
+        <button id="report-problem" type="button" aria-haspopup="dialog">
           <svg class="report-problem__icon" viewBox="0 0 24 24" aria-hidden="true">
             <path
               d="M4 22V4a1 1 0 0 1 .4-.8A6 6 0 0 1 8 2c3 0 5 2 7.333 2q2 0 3.067-.8A1 1 0 0 1 20 4v10a1 1 0 0 1-.4.8A6 6 0 0 1 16 16c-3 0-5-2-8-2a6 6 0 0 0-4 1.528"
@@ -224,15 +210,16 @@
 
       <section id="sessions-panel" class="panel" hidden>
         <div class="section-heading">
-          <div>
-            <h2>Sessions</h2>
-          </div>
-          <div class="section-actions">
-            <button id="new-session" data-glass-host="rose" type="button">New thread</button>
-            <button class="panel-close" data-close-panel type="button" aria-label="Close sessions">
-              ×
-            </button>
-          </div>
+          <h2>Sessions</h2>
+          <button id="new-session" type="button">New session</button>
+          <button class="panel-close" data-close-panel type="button" aria-label="Close sessions">
+            <svg class="panel-close__back" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M19 12H5m7 7-7-7 7-7" />
+            </svg>
+            <svg class="panel-close__close" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="m6 6 12 12M18 6 6 18" />
+            </svg>
+          </button>
         </div>
         <div id="sessions" class="session-list" role="list"></div>
         <button id="load-more-sessions" class="button" type="button" hidden>Load more</button>
@@ -253,7 +240,7 @@
           type="button"
           aria-expanded="false"
           aria-controls="chat-drawer-content"
-          aria-label="Open chat"
+          aria-label="Open conversation"
         >
           <span class="chat-drawer__grip" aria-hidden="true"></span>
           <span class="chat-drawer__reopen">
@@ -356,13 +343,6 @@
               disabled
             ></textarea>
             <div id="operator-picker-root"></div>
-            <button
-              type="button"
-              class="composer-action call-wave"
-              id="thread-voice-toggle"
-              aria-label="Start voice call"
-              aria-pressed="false"
-            ></button>
             <button type="submit" class="composer-action" aria-label="Send message" disabled>
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5m-6 6 6-6 6 6" /></svg>
             </button>

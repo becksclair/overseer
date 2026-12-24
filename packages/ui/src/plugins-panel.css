@@ -1,5 +1,4 @@
 .plugins-panel {
-  color-scheme: light dark;
   color: var(--t3-foreground);
   white-space: normal;
 }
@@ -201,7 +200,6 @@
 .plugin-card__tier select,
 .plugins-form input[type="text"],
 .plugins-form input[type="url"] {
-  color-scheme: light dark;
   padding: 0.35rem 0.55rem;
   border-radius: 0.55rem;
   border: 1px solid var(--t3-input-border);

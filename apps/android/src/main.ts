@@ -62,6 +62,7 @@ import {
   PendingCleanup,
   writeSessionCursor,
 } from "./control.ts";
+import { currentAppearance } from "./appearance.ts";
 import {
   appendSessionCatalogPage,
   beginSessionCatalogLoadMore,
@@ -70,8 +71,6 @@ import {
   clearSessionCatalogLoadMore,
   createSessionCatalogRequestFence,
   globalDeleteAllDecision,
-  libraryRowText,
-  resumeCandidate,
   loadMoreVisible,
   resetSessionCatalog,
   SESSION_CATALOG_PAGE_LIMIT,
@@ -87,6 +86,9 @@ import {
   type AcceptanceTaskEvent,
 } from "./acceptance-task-events.ts";
 import {
+  libraryRowText,
+  resumeCandidate,
+  sessionRow,
   mountChatPreferences,
   mountChatTimeline,
   readOnlyReason,
@@ -108,11 +110,10 @@ import {
 import "@fontsource-variable/dm-sans";
 import "./style.css";
 import "./ambient-app.css";
+import "@overseer/ui/halo-shell.css";
 import "./call-shell.css";
 import "./analysis-mode-ui.css";
-import "@overseer/ui/glass.css";
 import "@overseer/ui/settings-workspace.css";
-import "./tablet-workspace.css";
 import { mountSettingsWorkspace } from "@overseer/ui/settings-workspace";
 import {
   DEFAULT_VOICE_PROVIDER,
@@ -173,7 +174,9 @@ import {
   mountProblemReporter,
   mountPausedReminders,
   configureVoicePreview,
+  lastPersona,
   mountReminderStrip,
+  rememberPersona,
   parseBtwCommand,
   type PlanChecklistPanelApi,
   type VoiceOrbActivity,
@@ -449,7 +452,6 @@ const workStatus = mountWorkStatus($("#work-status"), (_text, busy) => {
 });
 const voiceToggle = $("#voice-toggle") as HTMLButtonElement;
 const voiceToggleLabel = voiceToggle.querySelector<HTMLElement>(".voice-toggle__label")!;
-const threadVoiceToggle = $("#thread-voice-toggle") as HTMLButtonElement;
 const chatDrawer = $("#conversation-panel");
 const chatDrawerToggle = $("#chat-drawer-toggle") as HTMLButtonElement;
 const chatThreadFeed = $(".thread-feed");
@@ -610,7 +612,7 @@ const phoneInboxOpener = createPhoneInboxTargetOpener({
     Boolean(phoneInboxHost?.isMounted()),
   consume: async () => (await Native.consumePhoneInboxAction()).target,
   showReminder: (reminderId) => {
-    delete document.documentElement.dataset.panel;
+    closePanel();
     chatDrawerController.close();
     reminderStrip.show(reminderId);
   },
@@ -867,10 +869,7 @@ const analysisMode = createAnalysisModeController(
           throw new Error("Voice session changed.");
         }
         if (!response.active) throw new Error("Analysis mode did not activate.");
-        if (document.documentElement.dataset.panel) {
-          delete document.documentElement.dataset.panel;
-          document.dispatchEvent(new CustomEvent("overseer-panel-change"));
-        }
+        if (document.documentElement.dataset.panel) closePanel();
         syncVoiceOrb(true);
       } catch (error) {
         if (voiceCall.isCurrent(generation) && voiceCall.phase === "active" && !mediaRecovery)
@@ -918,7 +917,6 @@ window.addEventListener("keydown", (event) => {
 
 function onVoicePhaseChanged() {
   callShell.setPhase(voiceCall.phase);
-  voiceOrb.setDrawerOpen(chatDrawer.dataset.open === "true" && chatDrawer.dataset.mode === "sheet");
   renderActivity();
   renderConnectionBadge();
   if (voiceCall.phase === "idle") schedulePrewarmOpenAiMedia(thread.identity);
@@ -1207,11 +1205,6 @@ function setActivity(value: VoiceOrbActivity | "connecting") {
   currentActivity = value;
   document.documentElement.dataset.activity = value;
   renderActivity();
-  threadVoiceToggle.setAttribute(
-    "aria-label",
-    voiceCall.phase === "active" ? "End voice call" : "Start voice call",
-  );
-  threadVoiceToggle.setAttribute("aria-pressed", String(voiceCall.phase === "active"));
   syncVoiceOrb();
 }
 const chatProjection = createChatProjection();
@@ -1256,6 +1249,10 @@ const chatTimeline = mountChatTimeline(conversation, {
   onSubmitEditableTable: submitEditedTable,
 });
 $("#jump-latest").addEventListener("click", () => chatTimeline.jumpToLatest());
+function closePanel() {
+  delete document.documentElement.dataset.panel;
+  document.dispatchEvent(new CustomEvent("overseer-panel-change"));
+}
 function assistantNameForPersona(personaId?: string, displayName?: string): string {
   if (personaId === "base") return "Overseer";
   return displayName?.trim() || "Kate";
@@ -1326,8 +1323,7 @@ const chatDrawerController = mountChatDrawer(
   chatThreadFeed,
   $(".page-header"),
   (open) => {
-    voiceOrb.setDrawerOpen(open && chatDrawer.dataset.mode === "sheet");
-    const resumeHost = chatDrawer.dataset.mode === "split" ? chatThreadFeed : voice;
+    const resumeHost = open ? chatThreadFeed : voice;
     if (resumeButton.parentElement !== resumeHost) resumeHost.append(resumeButton);
     callShell?.drawerOpened(open);
     if (!open) composerAttachments.close();
@@ -1338,6 +1334,7 @@ const chatDrawerController = mountChatDrawer(
     label: $("#chat-drawer-label"),
     callHeadHeight: () => callShell?.headHeight() ?? 0,
     animateCall: (apply) => (callShell ? callShell.animateDrawer(apply) : apply()),
+    inCall: () => callShell?.inCall ?? false,
   },
 );
 callShell = mountCallShell({
@@ -1360,13 +1357,11 @@ callShell = mountCallShell({
   drawer: chatDrawerController,
   onFieldChange: syncSystemBars,
 });
-matchMedia("(prefers-color-scheme: light)").addEventListener("change", () =>
-  syncSystemBars(callField),
-);
 document.addEventListener("overseer-appearance-change", () => {
   syncSystemBars(callField);
   syncNativeAppearance();
 });
+document.addEventListener("overseer-panel-change", () => syncSystemBars(callField));
 syncNativeAppearance();
 window.addEventListener("overseer-system-bars-reset", () => {
   lastBarStyles = undefined;
@@ -1484,72 +1479,49 @@ function renderCatalog() {
   publishSettingsScope();
   sessionsRoot.replaceChildren();
   for (const item of catalog) {
-    const row = document.createElement("article");
-    row.className = "session-item";
-    row.dataset.sessionId = item.sessionId;
-    row.dataset.selected = String(item.sessionId === selectedSessionId);
-    const resume = document.createElement("button");
-    resume.type = "button";
-    resume.className = "session-row";
-    const label = libraryRowText(item);
-    const title = document.createElement("strong");
-    title.textContent = label.title;
-    const state = document.createElement("span");
-    state.textContent = readOnlyReason(item) ? "Read-only history" : label.detail;
-    resume.append(title, state);
-    resume.disabled = voiceCall.phase !== "idle" || lifecycleBusy || item.deletion !== undefined;
-    resume.addEventListener("click", () => void openCatalogItem(item).catch(showError));
-    const actions = document.createElement("div");
-    actions.className = "session-actions";
-    const checkResults = document.createElement("button");
-    checkResults.type = "button";
-    checkResults.textContent = "Check results";
-    checkResults.disabled =
-      !!readOnlyReason(item) ||
-      voiceCall.phase !== "idle" ||
-      lifecycleBusy ||
-      item.deletion !== undefined;
-    checkResults.addEventListener("click", () => {
-      checkResults.disabled = true;
-      sessionLifecycleStatus.textContent = "Checking this session for completed results…";
-      void withLifecycleControl(item, () => requestLateOutcome(), true)
-        .then((found) => {
-          sessionLifecycleStatus.textContent = found
-            ? "Recovered the newest completed result."
-            : "No new completed results for this session.";
-        })
-        .catch(showLifecycleError);
-    });
-    const reset = document.createElement("button");
-    reset.type = "button";
-    reset.textContent = "Reset";
-    reset.disabled =
-      voiceCall.phase !== "idle" ||
-      lifecycleBusy ||
-      item.hasOutstandingWork ||
-      item.deletion !== undefined;
-    reset.addEventListener("click", () => void resetSession(item).catch(showLifecycleError));
+    const busy = voiceCall.phase !== "idle" || lifecycleBusy;
     const deletion = retryableDeletion(item);
-    const remove = document.createElement("button");
-    remove.type = "button";
-    remove.className = "danger";
-    remove.textContent = deletion?.scope.kind === "session" ? "Retry deletion" : "Delete";
-    remove.disabled =
-      voiceCall.phase !== "idle" ||
-      lifecycleBusy ||
-      item.hasOutstandingWork ||
-      (item.deletion !== undefined && deletion?.scope.kind !== "session");
-    remove.addEventListener(
-      "click",
-      () =>
-        void deleteHistory({
-          kind: "session",
-          sessionId: item.sessionId,
-        }).catch(showLifecycleError),
+    sessionsRoot.append(
+      sessionRow(item, {
+        selected: item.sessionId === selectedSessionId,
+        disabled: busy || item.deletion !== undefined,
+        open: () => void openCatalogItem(item).catch(showError),
+        actions: [
+          {
+            label: "Check results",
+            disabled: busy || !!readOnlyReason(item) || item.deletion !== undefined,
+            run(button) {
+              button.disabled = true;
+              sessionLifecycleStatus.textContent = "Checking this session for completed results…";
+              void withLifecycleControl(item, () => requestLateOutcome(), true)
+                .then((found) => {
+                  sessionLifecycleStatus.textContent = found
+                    ? "Recovered the newest completed result."
+                    : "No new completed results for this session.";
+                })
+                .catch(showLifecycleError);
+            },
+          },
+          {
+            label: "Reset",
+            disabled: busy || item.hasOutstandingWork || item.deletion !== undefined,
+            run: () => void resetSession(item).catch(showLifecycleError),
+          },
+          {
+            label: deletion?.scope.kind === "session" ? "Retry deletion" : "Delete",
+            disabled:
+              busy ||
+              item.hasOutstandingWork ||
+              (item.deletion !== undefined && deletion?.scope.kind !== "session"),
+            danger: true,
+            run: () =>
+              void deleteHistory({ kind: "session", sessionId: item.sessionId }).catch(
+                showLifecycleError,
+              ),
+          },
+        ],
+      }),
     );
-    actions.append(checkResults, reset, remove);
-    row.append(resume, actions);
-    sessionsRoot.append(row);
   }
   if (!catalog.length)
     sessionsRoot.textContent = selectedCatalogRecord
@@ -1572,14 +1544,6 @@ function renderCatalog() {
   };
   loadMoreSessionsButton.hidden = !loadMoreVisible(state);
   loadMoreSessionsButton.disabled = catalogLoadingMore || !loadMoreVisible(state);
-  const currentThread =
-    catalog.find((item) => item.sessionId === thread.target?.sessionId) ??
-    (selectedCatalogRecord?.sessionId === thread.target?.sessionId
-      ? selectedCatalogRecord
-      : undefined);
-  $("#thread-title").textContent = currentThread
-    ? libraryRowText(currentThread).title
-    : "New thread";
   const resumeLast = $("#resume-last-thread") as HTMLButtonElement;
   const resumable = lastResumableThread();
   resumeLast.hidden = !!thread.target || !resumable;
@@ -1588,7 +1552,6 @@ function renderCatalog() {
   if (resumeTitle) resumeTitle.textContent = resumable ? libraryRowText(resumable).title : "";
   voiceToggle.disabled =
     lifecycleBusy || (voiceCall.phase !== "idle" && voiceCall.phase !== "active");
-  threadVoiceToggle.disabled = voiceToggle.disabled;
   revokeButton.disabled = lifecycleBusy;
   updateComposer();
   $("#new-session").toggleAttribute("disabled", voiceCall.phase !== "idle" || lifecycleBusy);
@@ -2773,7 +2736,7 @@ async function openThread(item?: AndroidThread) {
       await voiceDefaults.settled();
       await connectThread("start", newThread());
     }
-    delete document.documentElement.dataset.panel;
+    closePanel();
     chatDrawerController.open();
     void refreshCatalog().catch(showError);
   } catch (error) {
@@ -3309,7 +3272,10 @@ function showDefaultAssistantName() {
   if (!personaId || thread.identity || voiceCall.phase !== "idle") return;
   const persona = settingsCapabilities?.personas.find((item) => item.id === personaId);
   setActiveAssistantName(persona?.displayName, personaId);
+  if (persona) rememberPersona({ id: persona.id, name: persona.displayName });
 }
+const launchPersona = lastPersona();
+setActiveAssistantName(launchPersona.name, launchPersona.id);
 
 const settingsSelect = (id: string) => Object.assign(document.createElement("select"), { id });
 let voiceDefaultsForm: ReturnType<typeof bindVoiceDefaults> | undefined;
@@ -3544,9 +3510,7 @@ function showApp() {
 
 /** iPadOS draws the menu of a dropdown itself, and would follow its own light or dark mode. */
 function syncNativeAppearance() {
-  if (!isIPad) return;
-  const appearance = document.documentElement.dataset.appearance ?? "system";
-  void Native.setAppearance({ appearance }).catch(() => {});
+  if (isIPad) void Native.setAppearance({ appearance: currentAppearance() }).catch(() => {});
 }
 
 let callField: "dark" | "compact" | undefined;
@@ -3555,15 +3519,11 @@ function syncSystemBars(field: typeof callField) {
   callField = field;
   // Before Android 15 the system paints its own bars and the page does not reach behind them.
   if (!Capacitor.isNativePlatform()) return;
-  const choice = document.documentElement.dataset.appearance;
-  const base =
-    choice === "dark"
-      ? SystemBarsStyle.Dark
-      : choice === "light"
-        ? SystemBarsStyle.Light
-        : SystemBarsStyle.Default;
-  const navigation = field === "dark" ? SystemBarsStyle.Dark : base;
-  const status = field ? SystemBarsStyle.Dark : base;
+  const base = currentAppearance() === "dark" ? SystemBarsStyle.Dark : SystemBarsStyle.Light;
+  // Settings and Sessions cover the field with the chosen appearance.
+  const visible = document.documentElement.dataset.panel ? undefined : field;
+  const navigation = visible === "dark" ? SystemBarsStyle.Dark : base;
+  const status = visible ? SystemBarsStyle.Dark : base;
   const styles = navigation + ":" + status;
   if (
     styles === lastBarStyles ||
@@ -3628,7 +3588,7 @@ function assistantStarter(refreshCatalogOnError = false) {
       if (active) screenShare.bind(captureId, active);
       void refreshScreen().catch(showError);
     }
-    delete document.documentElement.dataset.panel;
+    closePanel();
     if (!active) {
       void startVoice({ assistant: true, captureId })
         .catch((error) => {
@@ -3671,21 +3631,13 @@ function startupBackgroundReads(includeCatalog: boolean) {
   ];
 }
 
-const appVersionBadge = $("#app-version");
 function renderAndroidAppVersion(raw?: string) {
-  const trimmed = raw?.trim();
-  if (!trimmed) {
-    appVersionBadge.hidden = true;
-    $("#settings-version").textContent = "";
-    return;
-  }
-  const label =
-    trimmed.startsWith("v") || trimmed.startsWith("V") || trimmed === "dev"
-      ? trimmed
-      : `v${trimmed}`;
-  appVersionBadge.textContent = label;
-  $("#settings-version").textContent = label;
-  appVersionBadge.hidden = false;
+  const version = raw?.trim();
+  $("#settings-version").textContent = !version
+    ? ""
+    : /^v|^dev$/i.test(version)
+      ? version
+      : `v${version}`;
 }
 
 async function displayApp(status: EnrollmentStatus) {
@@ -3698,7 +3650,7 @@ async function displayApp(status: EnrollmentStatus) {
   }
   enrollment.hidden = status.enrolled;
   $("#app-chrome-root").hidden = !status.enrolled;
-  if (!status.enrolled) delete document.documentElement.dataset.panel;
+  if (!status.enrolled) closePanel();
   if (!status.enrolled || isIPad)
     deactivatePhoneInbox("Phone inbox unavailable.", { clearNotifications: true });
   voice.hidden = !status.enrolled;
@@ -3784,7 +3736,7 @@ if (isIPad) {
       document.documentElement.dataset.panel = event.key === "," ? "settings" : "sessions";
     } else if (event.key.toLowerCase() === "j") {
       event.preventDefault();
-      delete document.documentElement.dataset.panel;
+      closePanel();
       chatDrawerController.open();
       taskInput.focus();
     }
@@ -3827,7 +3779,6 @@ function toggleVoice() {
     .finally(syncVoiceUiAfterAction);
 }
 voiceToggle.addEventListener("click", toggleVoice);
-threadVoiceToggle.addEventListener("click", toggleVoice);
 const orbElement = $("#orb");
 orbElement.addEventListener("click", (event) => {
   if (!callShell.compact && isPointInsideOrb(orbElement, event)) toggleVoice();

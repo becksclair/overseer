@@ -1,8 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { mountChatDrawer, snapDrawer } from "./chat-drawer";
 
-const heights = { closed: 44, open: 608, maximized: 730 };
-
 const originalGlobals = new Map<string, unknown>();
 const runtime = globalThis as unknown as Record<string, unknown>;
 
@@ -14,17 +12,11 @@ afterEach(() => {
   originalGlobals.clear();
 });
 
-test("a deliberate upward pull advances, including all the way from closed", () => {
-  expect(snapDrawer("closed", 30, heights)).toBe("open");
-  expect(snapDrawer("open", 45, heights)).toBe("maximized");
-  expect(snapDrawer("closed", 690, heights)).toBe("maximized");
-});
-
-test("a downward pull returns through either detent and small movements stay put", () => {
-  expect(snapDrawer("maximized", -50, heights)).toBe("open");
-  expect(snapDrawer("maximized", -670, heights)).toBe("closed");
-  expect(snapDrawer("open", -10, heights)).toBe("open");
-  expect(snapDrawer("open", -75, heights)).toBe("closed");
+test("a deliberate pull opens or closes the drawer and small movements stay put", () => {
+  expect(snapDrawer("closed", 30)).toBe("open");
+  expect(snapDrawer("open", -75)).toBe("closed");
+  expect(snapDrawer("open", -10)).toBe("open");
+  expect(snapDrawer("closed", 10)).toBe("closed");
 });
 
 class FakeEventTarget {
@@ -139,8 +131,7 @@ test("mountChatDrawer ignores mid-transition closing heights when measuring clos
   drawer.open();
   expect(feed.inert).toBe(false);
   expect(feed.getAttribute("aria-hidden")).toBe("false");
-  grip.dispatch("click", { detail: 0 }); // open -> maximized
-  grip.dispatch("click", { detail: 0 }); // maximized -> closed
+  grip.dispatch("click", { detail: 0 });
   panel.animations = [{ playState: "running" }];
   panel.offsetHeight = 420;
   panelObserver.callback();
@@ -157,12 +148,11 @@ test("mountChatDrawer ignores mid-transition closing heights when measuring clos
 test("a call has two resting places and starts closed whatever the reader left open", () => {
   const { root, panel, grip, feed, drawer } = mountFixture();
   drawer.open();
-  grip.dispatch("click", { detail: 0 });
-  expect(root.dataset.drawer).toBe("maximized");
+  expect(root.dataset.drawer).toBe("open");
 
-  drawer.setMode("call", true);
+  drawer.setMode("sheet", true);
   expect(root.dataset.drawer).toBe("closed");
-  expect(panel.dataset.mode).toBe("call");
+  expect(panel.dataset.mode).toBe("sheet");
   expect(feed.inert).toBe(true);
   expect(grip.getAttribute("aria-label")).toBe("Open conversation");
 
@@ -174,11 +164,13 @@ test("a call has two resting places and starts closed whatever the reader left o
 });
 
 test("arrivals open the idle drawer but never cover a live call", () => {
-  const { root, drawer } = mountFixture();
+  let inCall = false;
+  const { root, drawer } = mountFixture({ inCall: () => inCall });
   drawer.reveal();
   expect(root.dataset.drawer).toBe("open");
 
-  drawer.setMode("call", true);
+  inCall = true;
+  drawer.setMode("sheet", true);
   drawer.reveal();
   expect(root.dataset.drawer).toBe("closed");
   drawer.open();
@@ -188,7 +180,7 @@ test("arrivals open the idle drawer but never cover a live call", () => {
 test("the closed call grip names what is waiting", () => {
   const label = { textContent: "" };
   const { panel, grip, drawer } = mountFixture({ label: label as HTMLElement });
-  drawer.setMode("call", true);
+  drawer.setMode("sheet", true);
   expect(label.textContent).toBe("Conversation");
 
   drawer.setAttention("question");
@@ -205,7 +197,7 @@ test("the closed call grip names what is waiting", () => {
 
 test("a call drag stops under the compact header and settles open or closed", () => {
   const { root, panel, grip, drawer } = mountFixture({ callHeadHeight: () => 108 });
-  drawer.setMode("call", true);
+  drawer.setMode("sheet", true);
   panel.offsetHeight = 58;
   grip.dispatch("pointerdown", { button: 0, pointerId: 1, clientY: 790 });
   grip.dispatch("pointermove", { pointerId: 1, clientY: 10 });
@@ -217,7 +209,6 @@ test("a call drag stops under the compact header and settles open or closed", ()
 
 test("closing a call drawer moves focus from the hidden composer to the grip", () => {
   const { document, composer, grip, drawer } = mountFixture();
-  drawer.setMode("call", true);
   drawer.open();
   document.activeElement = composer;
   drawer.close();
@@ -237,16 +228,7 @@ test("a split keeps the conversation usable and ignores the grip", () => {
   expect(root.dataset.drawer).toBe("split");
 
   document.activeElement = composer;
-  drawer.setMode("call");
+  drawer.setMode("sheet");
   expect(root.dataset.drawer).toBe("open");
   expect(document.activeElement).toBe(composer);
-});
-
-test("ending a call returns to the idle drawer", () => {
-  const { root, panel, grip, drawer } = mountFixture();
-  drawer.setMode("call", true);
-  drawer.setMode("sheet");
-  expect(panel.dataset.mode).toBe("sheet");
-  expect(root.dataset.drawer).toBe("closed");
-  expect(grip.getAttribute("aria-label")).toBe("Open chat");
 });

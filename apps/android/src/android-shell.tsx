@@ -1,4 +1,4 @@
-import { Capacitor, registerPlugin } from "@capacitor/core";
+import { registerPlugin } from "@capacitor/core";
 import {
   connectorEventSubscriptionSummarySchema,
   connectorEventsSnapshotSchema,
@@ -17,23 +17,11 @@ import {
   type PluginUninstallRequest,
 } from "@overseer/protocol";
 import "@overseer/ui/styles.css";
-import { GlassControls } from "@overseer/ui/glass-controls";
 import {
-  Button,
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuLabel,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-  History,
-  Menu,
-  Moon,
+  HaloNavigation,
+  onAppearanceChoice,
   PluginsPanel,
-  ScanEye,
-  Settings,
   StandingInstructionsPanel,
-  Sun,
   type StandingInstructionsApi,
   WorkerProfilesPanel,
   type WorkerProfilesApi,
@@ -41,10 +29,8 @@ import {
   useUsageCall,
   type PluginsPanelApi,
   type UsagePanelApi,
-  animatePane,
-  revealPane,
 } from "@overseer/ui";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { chooseAppearance, initialAppearance } from "./appearance.ts";
@@ -80,13 +66,8 @@ type PluginsNativeBridge = {
 };
 
 const NativePlugins = registerPlugin<PluginsNativeBridge>("SecureCredential");
-const preference = initialAppearance(Capacitor.getPlatform() === "ios");
-if (preference) document.documentElement.dataset.appearance = preference;
-const systemDark = matchMedia("(prefers-color-scheme: dark)");
-function isDark() {
-  const choice = document.documentElement.dataset.appearance;
-  return choice ? choice === "dark" : systemDark.matches;
-}
+document.documentElement.dataset.appearance = initialAppearance();
+onAppearanceChoice(chooseAppearance);
 
 keepFocusedFieldVisible();
 
@@ -133,25 +114,6 @@ function usePanelActive(panel: Panel) {
 
 function PanelBackdrop() {
   const active = useCurrentPanel() !== undefined;
-  useEffect(() => {
-    if (!active) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (
-        event.key !== "Escape" ||
-        event.defaultPrevented ||
-        event.isComposing ||
-        document.querySelector(
-          'dialog[open], :popover-open, [role="listbox"], [role="menu"], [role="alertdialog"]',
-        )
-      ) {
-        return;
-      }
-      event.preventDefault();
-      setPanel();
-    };
-    document.addEventListener("keydown", onKeyDown);
-    return () => document.removeEventListener("keydown", onKeyDown);
-  }, [active]);
   if (!active) return null;
   const host = document.querySelector("#app") ?? document.body;
   return createPortal(
@@ -263,109 +225,11 @@ const workersApi: WorkerProfilesApi = {
   save: (settings) => NativePlugins.putWorkerProfiles(settings),
 };
 
-function useWorkspaceMotion(current: Panel | undefined, dark: boolean) {
-  const previous = useRef({ current, dark });
-  useLayoutEffect(() => {
-    const before = previous.current;
-    previous.current = { current, dark };
-    const root = document.documentElement;
-    if (
-      root.dataset.analysisMode ||
-      document.querySelector("#analysis-mode-toggle[aria-busy=true]")
-    )
-      return;
-
-    if (before.dark !== dark) {
-      const panels =
-        current && current !== "sessions"
-          ? "#settings-rail, #settings-panel, .usage-panel, .plugins-panel, .standing-panel"
-          : current
-            ? "#sessions-panel"
-            : "#conversation-panel, #voice";
-      for (const pane of document.querySelectorAll(panels)) {
-        if (pane.id === "voice" && root.dataset.callLayout) continue;
-        if (pane.checkVisibility({ visibilityProperty: true }))
-          animatePane(pane, [{ opacity: 0.6 }, { opacity: 1 }], { duration: 175 });
-      }
-    } else if (before.current && !current) {
-      if (before.current !== "sessions") revealPane(document.getElementById("voice"), -8, 0);
-      revealPane(document.getElementById("conversation-panel"), 12, 0, 25);
-    }
-  }, [current, dark]);
-}
-
-function TabletNavigation({ current }: { current?: Panel }) {
-  const sessions = current === "sessions";
-  const settings = current !== undefined && !sessions;
-  return createPortal(
-    <>
-      <span className="tablet-brand">
-        <ScanEye aria-hidden="true" />
-        Overseer
-      </span>
-      <button
-        type="button"
-        data-halo-page="sessions"
-        aria-label="Sessions"
-        aria-expanded={sessions}
-        aria-controls="sessions-panel"
-        onClick={() => setPanel(sessions ? undefined : "sessions")}
-      >
-        <History aria-hidden="true" />
-        <span>Sessions</span>
-      </button>
-      <div className="tablet-tabs">
-        <button
-          type="button"
-          data-halo-page="call"
-          aria-current={!current ? "page" : undefined}
-          onClick={() => setPanel()}
-        >
-          Call
-        </button>
-        <button
-          type="button"
-          data-halo-page="settings"
-          aria-current={settings ? "page" : undefined}
-          onClick={() => {
-            if (!settings) setPanel("settings");
-          }}
-        >
-          Settings
-        </button>
-      </div>
-    </>,
-    document.getElementById("tablet-navigation")!,
-  );
-}
-
 function AndroidShell() {
   const current = useCurrentPanel();
-  const [dark, setDark] = useState(isDark);
-  useWorkspaceMotion(current, dark);
-  useEffect(() => {
-    const sync = () => setDark(isDark());
-    systemDark.addEventListener("change", sync);
-    return () => systemDark.removeEventListener("change", sync);
-  }, []);
-  const label = dark ? "Switch to light mode" : "Switch to dark mode";
-  const Icon = dark ? Sun : Moon;
-  const changeAppearance = () => {
-    chooseAppearance(dark ? "light" : "dark");
-    setDark(!dark);
-  };
   return (
     <>
-      <TabletNavigation current={current} />
-      <button
-        type="button"
-        className="appearance-toggle"
-        aria-label={label}
-        title={label}
-        onClick={changeAppearance}
-      >
-        <Icon aria-hidden="true" />
-      </button>
+      <HaloNavigation panel={current} onPanel={setPanel} />
       <PanelBackdrop />
       <AndroidPluginsPanel />
       <AndroidUsagePanel />
@@ -387,43 +251,13 @@ function AndroidShell() {
           />,
           document.querySelector("#app") ?? document.body,
         )}
-      <DropdownMenu>
-        <DropdownMenuTrigger asChild>
-          <Button
-            variant="ghost"
-            size="icon"
-            className="phone-menu"
-            aria-label="Open Overseer menu"
-          >
-            <Menu aria-hidden="true" />
-          </Button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent className="glass-menu" align="end">
-          <DropdownMenuLabel>Overseer</DropdownMenuLabel>
-          <DropdownMenuSeparator />
-          <DropdownMenuItem onSelect={() => setPanel("sessions")}>
-            <History aria-hidden="true" /> Sessions
-          </DropdownMenuItem>
-          <DropdownMenuItem onSelect={() => setPanel("settings")}>
-            <Settings aria-hidden="true" /> Settings
-          </DropdownMenuItem>
-          <DropdownMenuItem onSelect={changeAppearance}>
-            <Icon aria-hidden="true" /> {label}
-          </DropdownMenuItem>
-        </DropdownMenuContent>
-      </DropdownMenu>
     </>
   );
 }
 
 const root = document.querySelector("#app-chrome-root");
 if (!root) throw new Error("Android app chrome root is missing");
-createRoot(root).render(
-  <>
-    <GlassControls />
-    <AndroidShell />
-  </>,
-);
+createRoot(root).render(<AndroidShell />);
 
 document.addEventListener("click", (event) => {
   const target = event.target;

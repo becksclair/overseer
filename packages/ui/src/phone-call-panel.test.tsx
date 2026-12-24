@@ -767,7 +767,6 @@ describe("phone-call-panel.css theme and accessibility checks", () => {
     const theme = await readThemeCss();
 
     expect(css).toContain(".phone-call-panel {");
-    expect(css).toContain("color-scheme: light dark");
     expect(css).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
     expect(css).not.toMatch(/\brgba?\(/);
     expect(css).not.toMatch(/\bhsla?\(/);

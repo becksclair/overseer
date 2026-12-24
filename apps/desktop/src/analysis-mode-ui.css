@@ -1,13 +1,11 @@
-/* ANALYSIS MODE indicator badge/pill, header toggle, and floating bubble pill.
-   What marks the active mode uses the Analysis palette in light and dark, like the console it
-   opens. The inactive toggle follows the app through packages/ui/src/theme.css. */
+/* ANALYSIS MODE indicator badge/pill and floating bubble pill. Both use the Analysis palette in light
+   and dark, like the console they open. The header toggle is in packages/ui/src/halo-shell.css. */
 
 :root {
   --analysis-mode-accent: #54e4e6;
   --analysis-mode-accent-foreground: #001315;
   --analysis-mode-surface: #050a0d;
   --analysis-mode-border: #25949c;
-  --analysis-mode-glow: color-mix(in srgb, var(--analysis-mode-accent) 24%, transparent);
 }
 
 /* Subtle top hairline while Analysis Mode is active; scoped to main desktop shell (not bubble). */
@@ -57,8 +55,7 @@
 }
 
 .analysis-mode-pill__dot,
-.analysis-pill__dot,
-.analysis-mode-toggle__dot {
+.analysis-pill__dot {
   flex: none;
   width: 9px;
   height: 9px;
@@ -172,71 +169,6 @@
   top: 304px;
 }
 
-/* Header toggle: quiet when inactive, accent-filled while active. */
-.analysis-mode-toggle {
-  -webkit-app-region: no-drag;
-  display: inline-flex;
-  align-items: center;
-  gap: 0.4rem;
-  min-height: 32px;
-  border: 1px solid var(--t3-border);
-  border-radius: 999px;
-  padding: 0 11px;
-  color: var(--t3-foreground-secondary);
-  background: var(--t3-card);
-  cursor: pointer;
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  transition:
-    background 140ms ease,
-    border-color 140ms ease,
-    color 140ms ease;
-}
-
-.analysis-mode-toggle .analysis-mode-toggle__dot {
-  width: 7px;
-  height: 7px;
-  opacity: 0.55;
-  box-shadow: none;
-  animation: none;
-}
-
-.analysis-mode-toggle:hover:not(:disabled) {
-  border-color: var(--analysis-mode-border);
-  color: var(--t3-foreground);
-  background: var(--t3-card-alt);
-}
-
-.analysis-mode-toggle:focus-visible {
-  outline: 3px solid var(--t3-focus);
-  outline-offset: 2px;
-}
-
-.analysis-mode-toggle:disabled {
-  cursor: default;
-  opacity: 0.5;
-}
-
-.analysis-mode-toggle[hidden] {
-  display: none;
-}
-
-.analysis-mode-toggle[aria-pressed="true"] {
-  border-color: transparent;
-  color: var(--analysis-mode-accent-foreground);
-  background: var(--analysis-mode-accent);
-  box-shadow: 0 0 0 3px var(--analysis-mode-glow);
-}
-
-.analysis-mode-toggle[aria-pressed="true"] .analysis-mode-toggle__dot {
-  opacity: 1;
-  background: currentColor;
-  box-shadow: none;
-  animation: none;
-}
-
 .analysis-pill .analysis-mode-pill__dot {
   width: 8px;
   height: 8px;
@@ -277,8 +209,7 @@
 @media (prefers-contrast: more) {
   #analysis-mode-banner,
   .analysis-mode-pill,
-  .analysis-pill,
-  .analysis-mode-toggle {
+  .analysis-pill {
     border-width: 2px;
     border-color: var(--t3-foreground);
   }
@@ -287,42 +218,31 @@
 @media (forced-colors: active) {
   #analysis-mode-banner,
   .analysis-mode-pill,
-  .analysis-pill,
-  .analysis-mode-toggle {
+  .analysis-pill {
     border-color: CanvasText;
     color: CanvasText;
     background: Canvas;
   }
 
   .analysis-mode-pill__dot,
-  .analysis-pill__dot,
-  .analysis-mode-toggle__dot {
+  .analysis-pill__dot {
     forced-color-adjust: none;
     background: Highlight;
   }
 
-  .analysis-mode-pill__action,
-  .analysis-mode-toggle {
+  .analysis-mode-pill__action {
     border-color: ButtonText;
     color: ButtonText;
-  }
-
-  .analysis-mode-toggle[aria-pressed="true"] {
-    background: Highlight;
-    color: HighlightText;
-    border-color: HighlightText;
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .analysis-mode-pill__dot,
-  .analysis-pill__dot,
-  .analysis-mode-toggle__dot {
+  .analysis-pill__dot {
     animation: none;
   }
 
-  .analysis-mode-pill__action,
-  .analysis-mode-toggle {
+  .analysis-mode-pill__action {
     transition: none;
   }
 }

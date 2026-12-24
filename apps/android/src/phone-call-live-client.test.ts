@@ -140,16 +140,14 @@ describe("Android live phone-call UI wiring", () => {
     expect(main).toContain("phoneCallLiveClient.rejectPending");
   });
 
-  it("anchors the live phone-call card below the header bar with top clearance", () => {
+  it("gives the live phone-call card its own row in the call field", () => {
     const css = readFileSync(resolve(androidRoot, "src/ambient-app.css"), "utf8");
+    const field = readFileSync(resolve(androidRoot, "src/call-shell.css"), "utf8");
 
     expect(css).toContain("#phone-call-panel-root:empty");
-    expect(css).toMatch(
-      /\.voice-stage:has\(#phone-call-panel-root:not\(:empty\)\)\s*\{[^}]*justify-content:\s*flex-start;[^}]*padding-top:\s*1rem;/s,
+    expect(field).toMatch(
+      /:root\[data-call-layout\] #phone-call-panel-root\s*\{\s*grid-area:\s*line;/,
     );
-    expect(css).toMatch(
-      /\.voice-stage:has\(#phone-call-panel-root:not\(:empty\)\)\s*\{[^}]*align-content:\s*flex-start;[^}]*justify-content:\s*center;[^}]*padding-top:\s*1rem;/s,
-    );
-    expect(css).toMatch(/\.voice-stage\s*\{[^}]*justify-content:\s*safe center;/s);
+    expect(field).toContain(":has(#phone-call-panel-root:not(:empty))");
   });
 });
