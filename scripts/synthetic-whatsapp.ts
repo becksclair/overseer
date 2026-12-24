@@ -210,7 +210,12 @@ export function syntheticWhatsApp(
         const manifest = (target: string, version: string, description: string) =>
           writeFile(
             join(target, ".claude-plugin", "plugin.json"),
-            JSON.stringify({ name: whatsappPlugin, displayName: "WhatsApp", version, description }),
+            JSON.stringify({
+              name: whatsappPlugin,
+              version,
+              description,
+              extensions: { "com.openai": { interface: { displayName: "WhatsApp" } } },
+            }),
           );
         await mkdir(join(dir, ".claude-plugin"), { recursive: true });
         await writeFile(
