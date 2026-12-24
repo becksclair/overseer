@@ -3971,7 +3971,7 @@ function attachmentInput(nonce: string, files: OperatorAttachment[], limit: numb
  * still has to be done.
  */
 const CANCELLED_BY_OWNER =
-  "[System update: the owner cancelled the request before this one while it was under way. Its unfinished calls were cut off for that reason, not because they failed. That request is closed unless the owner asks for it again.]";
+  "[System update: the owner cancelled the request before this one while it was under way, so they already know that it was stopped. Its unfinished calls were cut off for that reason, not because they failed. That request is closed unless the owner asks for it again.]";
 
 function userMessage(
   text: string,
