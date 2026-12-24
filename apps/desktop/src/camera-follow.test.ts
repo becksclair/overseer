@@ -588,6 +588,17 @@ describe("looking for the owner at the start of a call", () => {
     expect(furthest).toBeLessThan(98);
   });
 
+  test("one picture without the face does not start it", async () => {
+    const f = fixture();
+    f.open();
+    await f.pass(1_100, undefined, () => 1);
+    await f.pass(140, undefined, nobody);
+    await f.pass(1_400, undefined, () => 1);
+    expect(f.states).toEqual(["ready"]);
+    await f.pass(1_300, undefined, nobody);
+    expect(f.states).toEqual(["ready", "searching"]);
+  });
+
   test("weak matches do not end it", async () => {
     const f = fixture();
     const owner = sitting(f, 80);

@@ -10,18 +10,20 @@ const ACCELERATION = 300;
 /** While it only passes a view, the next one takes over this far before it, without braking. */
 const CORNER = SPEED ** 2 / 2 / ACCELERATION;
 /** The head itself comes this close to a view before it turns back from it. */
-const TURN = 10;
+const TURN = { pan: 10, tilt: 6 };
+/** A real head never went over 75 degrees a second for this long. Faster than this a hand turns it. */
+const BY_HAND = { ms: 100, speed: 100 };
 /** The picture is 51 by 40 degrees at 1x zoom. Neighbouring views overlap by more than a face. */
 const PICTURE_TILT = 40;
 const PAN_STEP = 40;
-const TILT_STEP = 25;
-/** The lowest view ends here. A face below that is on the floor. */
-const LOWEST = -25;
+const TILT_STEP = 28;
+/** The lowest view ends here, and the highest one there. */
+const FACES = { low: -25, high: 40 };
 /** This far to each side of the middle it looks up and down before it goes on. */
 const FRONT = 45;
 /**
  * The search turns back after this long, wherever it is, and lets go at the end. At 1x zoom it passes
- * the whole room in about 20 seconds. The rest is for a second look with stops.
+ * the whole room in about 25 seconds. The rest is for a second look with stops.
  */
 const LOOKING_MS = 54_000;
 const TOTAL_MS = 60_000;
@@ -56,8 +58,11 @@ const SAME_MATCH_MS = 100;
 const EDGE = 0.005;
 /** Someone's whole face is in a view that is turned at most this far away from them. */
 const NEAR = { pan: 15, tilt: 10 };
-/** And up to here a view still shows it whole, at its side. */
+/** Up to here a view still shows it whole, at its side, and up to there a part of it. */
 const IN_VIEW = { pan: 22, tilt: 15 };
+const PARTLY = { pan: 22, tilt: 19 };
+/** A smaller turn than this does not show more of a face that is cut off. */
+const CORRECTION = { pan: 4, tilt: 4 };
 
 const same = (a: HeadAngles, b: HeadAngles) =>
   Math.abs(a.pan - b.pan) < 5 && Math.abs(a.tilt - b.tilt) < 5;
@@ -121,9 +126,11 @@ function plan(looked: HeadAngles | undefined, last: HeadAngles | undefined, magn
       across.push(side * out);
     }
   }
-  const rows: number[] = [];
-  const low = Math.max(TILT_LIMIT.low, LOWEST + PICTURE_TILT / 2 / magnification);
-  for (let row = low; row <= TILT_LIMIT.high; row += TILT_STEP / magnification) rows.push(row);
+  const half = PICTURE_TILT / 2 / magnification;
+  const low = Math.max(TILT_LIMIT.low, FACES.low + half);
+  const high = Math.min(TILT_LIMIT.high, FACES.high - half);
+  const steps = Math.max(1, Math.ceil(((high - low) * magnification) / TILT_STEP));
+  const rows = Array.from({ length: steps + 1 }, (_, i) => low + ((high - low) * i) / steps);
   const front = across.filter((pan) => Math.abs(pan - middle) <= FRONT);
   const aside = across.filter((pan) => !front.includes(pan));
   let here = known ?? { pan: middle, tilt: 0 };
@@ -243,6 +250,8 @@ export function createOwnerSearch(input: {
   /** The views it still passes without a stop, because a turning camera sees a face as well. */
   let sweep = again ? [] : [...views];
   let sweeping = false;
+  /** Pictures with faces from the way, until it is known where the head was then. */
+  let glimpses: { capturedAtMs: number; faces: readonly OwnerFaceBox[] }[] = [];
   let goal = start;
   let home = false;
   const visited: HeadAngles[] = [];
@@ -292,7 +301,7 @@ export function createOwnerSearch(input: {
   /** The next view to pass, or to look at once it has passed them all. */
   function goOn() {
     const passes = sweep.length > 0;
-    if (!passes) views = distinct(views, visited);
+    if (!passes && !again) views = distinct(views, visited);
     turn(passes ? sweep.shift() : views.shift());
     sweeping = passes;
   }
@@ -304,9 +313,11 @@ export function createOwnerSearch(input: {
     if (!next) return false;
     return (["pan", "tilt"] as const).every((axis) => {
       if (Math.abs(goal[axis] - command[axis]) > CORNER) return false;
-      // The head is behind its orders. Before it turns back it has to get there itself.
+      // The head is behind its orders. Before it turns off or back it has to get there itself.
       const left = goal[axis] - (measured[axis]?.angle ?? start[axis]);
-      return left * (next[axis] - goal[axis]) >= 0 || Math.abs(left) * magnification < TURN;
+      const onward = Math.sign(left) * (next[axis] - goal[axis]);
+      const near = onward < 0 ? TURN[axis] : 2 * TURN[axis];
+      return onward > 0 || Math.abs(left) * magnification < near;
     });
   }
 
@@ -328,7 +339,8 @@ export function createOwnerSearch(input: {
         Math.abs(view.tilt - place.tilt) / IN_VIEW.tilt,
       );
     const view = grid.toSorted((a, b) => away(a) - away(b))[0];
-    if (!view || !shows(view, place, IN_VIEW)) return false;
+    if (!view || !shows(view, place, PARTLY) || visited.some((old) => same(old, view)))
+      return false;
     interrupt(view);
     return true;
   }
@@ -382,6 +394,9 @@ export function createOwnerSearch(input: {
       been[axis].high = Math.max(been[axis].high, angle);
       trail[axis].push({ at, angle });
       trail[axis].splice(0, trail[axis].length - 60);
+      const before = trail[axis].findLast((report) => at - report.at >= BY_HAND.ms);
+      if (before && Math.abs(angle - before.angle) * 1000 > BY_HAND.speed * (at - before.at))
+        heldByHand = true;
       const still = old && Math.abs(angle - old.still) < STILL_DEGREES;
       // Slow creeping is movement too, so a resting angle stays the one it is compared with.
       measured[axis] = still ? { ...old, at, angle } : { at, angle, still: angle, since: at };
@@ -390,8 +405,7 @@ export function createOwnerSearch(input: {
     look(capturedAtMs: number, faces: readonly OwnerFaceBox[]) {
       if (home) return;
       if (restingAt === undefined || capturedAtMs < restingAt) {
-        const head = headAt(capturedAtMs);
-        if (sweeping) faces.some((box) => stopFor(towards(head, box)));
+        if (sweeping && faces.length) glimpses.push({ capturedAtMs, faces });
         return;
       }
       if (faces.length) faceSeen = true;
@@ -404,7 +418,8 @@ export function createOwnerSearch(input: {
       // Whole faces beside the one that is cut off are compared first.
       if (cut && (over || (faces.length === 1 && matchedAt === undefined && spent >= EMPTY_MS))) {
         const whole = towards(goal, cut);
-        if (![start, goal, ...visited].some((view) => shows(view, whole))) {
+        const here = shows(goal, whole, again ? NEAR : CORRECTION);
+        if (!here && ![start, ...visited].some((view) => shows(view, whole))) {
           visited.push(goal);
           return turn(whole);
         }
@@ -442,6 +457,11 @@ export function createOwnerSearch(input: {
     step(now: number): HeadAngles {
       if (now - began > totalMs) done = true;
       if (!home && now - began > untilMs) turn(undefined);
+      const known = Math.min(measured.pan?.at ?? 0, measured.tilt?.at ?? 0);
+      const placed = glimpses.filter(({ capturedAtMs }) => capturedAtMs <= known);
+      glimpses = glimpses.filter(({ capturedAtMs }) => capturedAtMs > known);
+      for (const { capturedAtMs, faces } of placed)
+        if (sweeping) faces.some((box) => stopFor(towards(headAt(capturedAtMs), box)));
       while (sweeping && gotThere()) {
         const from = goal;
         goOn();
@@ -466,7 +486,7 @@ export function createOwnerSearch(input: {
           // home, back to a match, and in a round nearby for every turn towards the seat. A stop
           // right beside the seat is no such turn.
           const free: number[] = home || again ? [end[axis]] : [];
-          if (turnedBack) free.push(been[axis].low, been[axis].high);
+          if (turnedBack || !again) free.push(been[axis].low, been[axis].high);
           const back = free.some((angle) => stuck.side * (angle - stuck.angle) > OFF_DEGREES);
           if (stuck.byHand || back) heldByHand = true;
           else stopAt(axis, stuck.angle, stuck.side);

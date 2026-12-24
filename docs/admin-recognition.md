@@ -171,7 +171,7 @@ The camera looks around for its owner when nobody was in view for 1 s after it c
 a face in view. That happens once per call, not again when the camera restarts, and once more each time
 the owner presses Follow. The limits are in `owner-search.ts`.
 
-- It first turns past every view without a stop, which takes about 20 s for the whole room at 1x zoom. A
+- It first turns past every view without a stop, which takes about 25 s for the whole room at 1x zoom. A
   turning camera sees a face as well as a still one: in recordings from a real PIXY it found the
   owner's face in 97 % of the pictures, both at rest and at more than 20° a second.
 - It starts where the owner was last found, or straight ahead without such a place. There and up to
@@ -192,8 +192,9 @@ the owner presses Follow. The limits are in `owner-search.ts`.
   second time around is finished, sooner the more the picture is zoomed in.
 - Something in the way can stop the head, like a cable. The search then looks around from that place, leaves
   out the views behind it and goes on. Following does the same and keeps to the side it can reach.
-- Everything that ends following ends a search too, wherever the camera points. A hand that takes the
-  head back from where it was, or holds it against both directions, counts as manual control.
+- Everything that ends following ends a search too, wherever the camera points. A hand counts as manual
+  control when it takes the head back from where it was, holds it against both directions or where it
+  had passed before, or turns it faster than its motors can. A real head stayed under 75° a second.
 - Somebody who has their back turned each time the camera comes by is missed until they press Follow. A face also needs about 43 pixels of width in the picture. Someone 4.5 m away has 23.
 
 No picture taken during a search leaves the computer: not to the voice model, not to the daemon. The

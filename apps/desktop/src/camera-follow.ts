@@ -116,7 +116,7 @@ interface Run {
   freeAt?: number;
   retryAt: number;
   /** Nobody has matched yet since the call or Follow began. The first look of that wait. */
-  waiting?: { since?: number; faces?: readonly OwnerFaceBox[] };
+  waiting?: { since?: number; faceAt?: number; faces?: readonly OwnerFaceBox[] };
   starting?: Promise<void>;
   /** Turning following off takes this away, so a takeover already on its way is given back. */
   attempt?: symbol;
@@ -457,8 +457,11 @@ export function createCameraFollow(ports: CameraFollowPorts) {
       lease?.search?.look(capturedAtMs, faces);
       if (lease && faces.length) lease.faceAt = capturedAtMs;
       const { waiting } = current;
-      const waited = waiting ? capturedAtMs - (waiting.since ??= capturedAtMs) : 0;
-      if (waiting) waiting.faces = faces;
+      if (waiting) {
+        waiting.since ??= capturedAtMs;
+        waiting.faces = faces;
+        if (faces.length) waiting.faceAt = capturedAtMs;
+      }
       if (current.lease || current.starting || !enabled || ports.now() < current.retryAt) return;
       // The Follow button has to be there before the owner is in view.
       if (!current.state || current.state === "unavailable") {
@@ -467,7 +470,9 @@ export function createCameraFollow(ports: CameraFollowPorts) {
       } else if (
         waiting &&
         !paused(current) &&
-        waited >= (faces.length ? SEARCH_AFTER_FACE_MS : SEARCH_AFTER_MS)
+        waiting.since !== undefined &&
+        (capturedAtMs - waiting.since >= SEARCH_AFTER_FACE_MS ||
+          capturedAtMs - (waiting.faceAt ?? waiting.since) >= SEARCH_AFTER_MS)
       )
         begin(current, start(current));
     },
