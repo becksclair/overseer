@@ -36,7 +36,7 @@ export function installPanelScrollbar() {
     if (!drag && !thumb.matches(":hover")) timer = setTimeout(hide, 900);
   }
 
-  const panes = ".settings-panel, .devices-panel, .session-library";
+  const panes = ".settings-panel, .devices-panel, #sessions-panel";
   document.addEventListener(
     "scroll",
     (event) => {

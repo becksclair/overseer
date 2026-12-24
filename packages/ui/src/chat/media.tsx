@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { ChevronLeft, ChevronRight, Download, Expand, File, RefreshCw, X } from "lucide-react";
+import { useDark } from "../halo-shell.tsx";
 import { AudioChip } from "./audio-chip.tsx";
 import type { ChatAsset, ChatTimelineOptions } from "./model.ts";
 
@@ -117,6 +118,8 @@ export function PreviewableImage({ url, title, onError }: PreviewImage & { onErr
 function HtmlCard({ url, asset }: { url: string; asset: ChatAsset }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [expanded, setExpanded] = useState(false);
+  // A frame only sees the system preference. The fragment carries the saved choice without a reload.
+  const appearance = useDark() ? "dark" : "light";
   function toggle() {
     const card = dialog.current!;
     // Promote the existing frame into the top layer so its interactive state survives.
@@ -149,7 +152,7 @@ function HtmlCard({ url, asset }: { url: string; asset: ChatAsset }) {
       </span>
       <iframe
         className={expanded ? "chat-viewer-frame" : "chat-artifact-frame"}
-        src={url}
+        src={`${url}#appearance=${appearance}`}
         title={asset.title}
         height={Math.max(110, Math.min(900, asset.height ?? 300))}
         sandbox="allow-scripts"

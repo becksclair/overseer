@@ -14,7 +14,6 @@
     { "path": "./packages/brain-operator" },
     { "path": "./packages/t3-operator" },
     { "path": "./packages/test-support" },
-    { "path": "./packages/ui" },
-    { "path": "./vendor/liquid-glass" }
+    { "path": "./packages/ui" }
   ]
 }

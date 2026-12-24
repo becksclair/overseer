@@ -75,7 +75,10 @@ export function mountCallShell(options: {
   let returnFocus = false;
 
   const inCall = () => phase === "connecting" || phase === "active" || phase === "ending";
-  const compact = () => inCall() && geometry.layout === "phone" && drawerOpen;
+  /** The field belongs to the enrolled app, so it stays between calls. */
+  const shown = () => enrolled || inCall();
+  const phoneField = () => shown() && geometry.layout === "phone";
+  const compact = () => phoneField() && drawerOpen;
 
   function renderClock() {
     if (startedAt !== undefined) options.time.textContent = formatCallTime(now() - startedAt);
@@ -90,17 +93,16 @@ export function mountCallShell(options: {
   function renderField() {
     if (compact()) options.stage.dataset.haloLayout = "compact";
     else delete options.stage.dataset.haloLayout;
-    options.onFieldChange?.(
-      inCall() && geometry.layout === "phone" ? (drawerOpen ? "compact" : "dark") : undefined,
-    );
+    options.onFieldChange?.(phoneField() ? (drawerOpen ? "compact" : "dark") : undefined);
   }
 
   function renderLayout(startCall = false) {
-    const split = (enrolled || inCall()) && geometry.layout !== "phone";
+    const split = shown() && geometry.layout !== "phone";
+    root.dataset.shell = split ? "wide" : "phone";
     if (inCall()) root.dataset.call = phase;
     else delete root.dataset.call;
 
-    if (inCall() || split) {
+    if (shown()) {
       root.dataset.callLayout = geometry.layout;
       root.toggleAttribute("data-call-side", geometry.side);
       root.toggleAttribute("data-call-tight", geometry.tight);
@@ -111,7 +113,7 @@ export function mountCallShell(options: {
       root.toggleAttribute("data-call-tight", false);
       root.style.removeProperty("--call-head");
     }
-    options.drawer.setMode(split ? "split" : inCall() ? "call" : "sheet", startCall);
+    options.drawer.setMode(split ? "split" : "sheet", startCall);
     renderField();
   }
 
@@ -129,7 +131,7 @@ export function mountCallShell(options: {
     const measured = resolveCallGeometry(next.width, next.height);
     geometry = keyboard ? { ...measured, layout: geometry.layout } : measured;
     if (geometry.layout !== "phone") geometry = { ...geometry, side: false, tight: false };
-    if (enrolled || inCall()) renderLayout();
+    if (shown()) renderLayout();
   }
 
   function renderAttention() {
@@ -165,6 +167,7 @@ export function mountCallShell(options: {
     });
   });
 
+  root.dataset.shell = "phone";
   setCost();
   options.meter.hidden = true;
 

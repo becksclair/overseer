@@ -458,7 +458,7 @@ describe("createAnalysisModeController", () => {
 });
 
 describe("analysis-mode-ui.css theme and accessibility checks", () => {
-  test("defines banner, pill, toggle, and root active cue for both appearances", async () => {
+  test("defines banner, pill, and root active cue for both appearances", async () => {
     const css = await Bun.file(new URL("./analysis-mode-ui.css", import.meta.url)).text();
     const theme = await Bun.file(
       new URL("../../../packages/ui/src/theme.css", import.meta.url),
@@ -467,7 +467,6 @@ describe("analysis-mode-ui.css theme and accessibility checks", () => {
     expect(css).toContain("#analysis-mode-banner");
     expect(css).toContain(".analysis-mode-pill");
     expect(css).toContain(".analysis-pill");
-    expect(css).toContain(".analysis-mode-toggle");
     expect(css).toContain(':root[data-analysis-mode="true"]');
     expect(css).toContain(".analysis-mode-pill__action--forget");
     expect(css).toContain("text-transform: uppercase");
@@ -477,7 +476,6 @@ describe("analysis-mode-ui.css theme and accessibility checks", () => {
     expect(css).not.toContain("var(--t3-live)");
     expect(css).not.toContain("var(--t3-primary)");
 
-    expect(css).toMatch(/\.analysis-mode-toggle \{[^}]*var\(--t3-card\)/s);
     expect(css).toMatch(/:root\s*\{[^}]*--analysis-mode-accent: #54e4e6/s);
     expect(css).not.toContain("prefers-color-scheme");
     expect(theme).toContain("--t3-audio-accent: var(--halo-blue);");

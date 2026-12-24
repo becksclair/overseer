@@ -6,13 +6,12 @@ export function createAndroidVoiceOrb(host: HTMLElement) {
   let renderer: VoiceOrb | undefined;
   let state: VoiceOrbState = { phase: "active", activity: "idle" };
   let inView = false;
-  let coveredByDrawer = false;
   let windowFocused = document.hasFocus?.() ?? true;
   let standbyPaused = false;
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
   let mountFrame: number | undefined;
 
-  const shouldMount = () => inView && !coveredByDrawer && !document.hidden;
+  const shouldMount = () => inView && !document.hidden;
   const shouldAnimate = () =>
     shouldMount() && windowFocused && (!standbyPaused || state.activity !== "idle");
 
@@ -98,11 +97,6 @@ export function createAndroidVoiceOrb(host: HTMLElement) {
   return {
     get visible() {
       return renderer?.element.isConnected ?? false;
-    },
-    setDrawerOpen(open: boolean) {
-      coveredByDrawer = open;
-      if (!open) standbyPaused = false;
-      refresh();
     },
     setState(next: VoiceOrbState) {
       state = next;

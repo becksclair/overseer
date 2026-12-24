@@ -786,8 +786,9 @@ body:has(.usage-panel[data-scope="call"]:not([hidden])) .call-cost-toast {
   max-width: 90vw;
   padding: 0.65rem 1rem;
   border-radius: 1.25rem;
-  background: var(--t3-prominent-action);
-  color: var(--t3-prominent-action-foreground);
+  border: 1px solid var(--halo-line);
+  background: var(--halo-panel);
+  color: var(--halo-ink);
   font-size: 0.9rem;
   font-weight: 600;
   font-variant-numeric: tabular-nums;

@@ -29,6 +29,7 @@ import { SubagentRow } from "./subagent.tsx";
 import "./timeline.css";
 
 export { readOnlyReason, showReadOnlyHistory } from "./read-only-history.ts";
+export { libraryRowText, resumeCandidate } from "./session-rows.ts";
 export { mountChatPreferences, readChatPreferences } from "./preferences.tsx";
 
 export type {

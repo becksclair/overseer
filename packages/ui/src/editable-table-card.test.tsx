@@ -47,7 +47,6 @@ test("disables submitting when the host did not wire a callback and shows access
 
 test("editable table card CSS is theme-aware with no hardcoded colors", async () => {
   const css = await Bun.file(new URL("./editable-table-card.css", import.meta.url)).text();
-  expect(css).toContain("color-scheme: light dark");
   expect(css).toContain("var(--t3-foreground)");
   expect(css).toContain("var(--t3-input)");
   expect(css).toContain("var(--t3-input-border)");

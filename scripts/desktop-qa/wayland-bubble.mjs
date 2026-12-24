@@ -48,7 +48,7 @@ export async function proveWaylandBubble({ app, page, selectQaSession }) {
   await page.reload();
   await page.waitForSelector("#start-session");
 
-  const browse = page.getByRole("button", { name: "Open session history" });
+  const browse = page.getByRole("button", { name: "Sessions", exact: true });
   if (await browse.isVisible()) {
     await browse.click();
     await selectQaSession(page, true);

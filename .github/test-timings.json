@@ -416,7 +416,6 @@
     "packages/provider-openai/src/errand-judge.test.ts": 14,
     "apps/control/src/standard-webhooks.test.ts": 13,
     "packages/brain-operator/src/testing/desktop-terra.test.ts": 13,
-    "packages/ui/src/glass-controls.test.ts": 13,
     "apps/desktop/src/camera-host.test.ts": 12,
     "apps/desktop/src/camera-wiring.test.ts": 12,
     "scripts/app-icon.test.ts": 12,

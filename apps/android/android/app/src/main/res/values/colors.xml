@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="overseer_canvas">#fbf6f0</color>
-    <color name="overseer_header">#fbf6f0</color>
+    <color name="overseer_canvas">#000000</color>
+    <color name="overseer_header">#000000</color>
     <color name="overseer_primary">#952257</color>
     <color name="overseer_splash_bg">#1c1125</color>
 </resources>

@@ -1,15 +1,19 @@
-export type Appearance = "light" | "dark";
+import type { Appearance } from "@overseer/ui";
+
 const preferenceKey = "overseer.appearance";
 
-/** Leave Android on its native palette until the owner picks an appearance. */
-export function initialAppearance(iPad: boolean): Appearance | undefined {
+/** Rose on black is the default. The page starts there, so a launch never flashes ivory. */
+export function initialAppearance(): Appearance {
   try {
-    const saved = localStorage.getItem(preferenceKey);
-    if (saved === "dark" || saved === "light") return saved;
+    if (localStorage.getItem(preferenceKey) === "light") return "light";
   } catch {
     // The WebView can disable device storage.
   }
-  return iPad ? "dark" : undefined;
+  return "dark";
+}
+
+export function currentAppearance(): Appearance {
+  return document.documentElement.dataset.appearance === "light" ? "light" : "dark";
 }
 
 export function chooseAppearance(next: Appearance) {

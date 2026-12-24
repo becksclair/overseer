@@ -226,8 +226,14 @@
   font-weight: 600;
 }
 
+/* Registered so the canvas reads the resolved color. */
+@property --halo-wave-core {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #fff3f7;
+}
 .halo-wave {
-  --halo-wave-core: #fff3f7;
+  --halo-wave-core: light-dark(#591537, #fff3f7);
   display: block;
   flex: none;
   width: 50px;
@@ -273,17 +279,12 @@
     animation: halo-breath 4.2s ease-in-out infinite;
   }
 }
-@media (prefers-color-scheme: light) {
-  .chat-thinking .halo-wave {
-    --halo-wave-core: #591537;
-  }
-  .chat-thinking.halo-work {
-    --halo-breath-mix: 91%;
-  }
-}
 @keyframes halo-breath {
   50% {
-    color: color-mix(in srgb, var(--halo-work-color) var(--halo-breath-mix, 64%), #fff);
+    color: light-dark(
+      color-mix(in srgb, var(--halo-work-color) 91%, #fff),
+      color-mix(in srgb, var(--halo-work-color) 64%, #fff)
+    );
   }
 }
 

@@ -160,21 +160,6 @@
   outline-offset: 1px;
 }
 
-@media (prefers-color-scheme: dark) {
-  .btw-drawer {
-    border-color: var(--t3-border);
-    background: var(--t3-sheet-solid);
-    color: var(--t3-foreground);
-    box-shadow: 0 16px 44px var(--t3-drawer-shadow);
-  }
-
-  .btw-drawer__badge {
-    border-color: var(--t3-border-subtle);
-    background: var(--t3-card-alt);
-    color: var(--t3-foreground-secondary);
-  }
-}
-
 @media (prefers-reduced-motion: reduce) {
   .btw-drawer__spinner {
     animation: none;

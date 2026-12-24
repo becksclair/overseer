@@ -22,7 +22,7 @@ const phoneInbox = process.argv.includes("--phone-inbox");
 const look = process.argv.includes("--look");
 const apparition = process.argv.includes("--apparition");
 const permissions = process.argv.includes("--permissions");
-const glass = process.argv.includes("--glass");
+const shell = process.argv.includes("--shell");
 const camera = process.argv.includes("--camera");
 const simulate = process.argv.includes("--camera-sim");
 const analysis = process.argv.includes("--analysis");
@@ -43,7 +43,7 @@ const fixture = spawn(
     ...(apparition ? ["--apparition"] : []),
     ...(permissions ? ["--permissions"] : []),
     ...(attachments ? ["--attachments"] : []),
-    ...(glass ? ["--glass"] : []),
+    ...(shell ? ["--shell"] : []),
     ...(phoneInbox ? ["--phone-inbox"] : []),
     ...(whatsapp ? ["--whatsapp"] : []),
     ...(workers ? ["--workers"] : []),
@@ -101,8 +101,8 @@ async function selectQaSession(page, click = false) {
       document.querySelector(`[data-session-id="${id}"]`)?.getAttribute("aria-selected") === "true",
     marker,
   );
-  const library = page.locator(".session-library");
-  await library.getByRole("button", { name: "Close", exact: true }).click();
+  const library = page.locator("#sessions-panel");
+  await library.getByRole("button", { name: "Close sessions" }).click();
   await library.waitFor({ state: "hidden" });
 }
 
@@ -234,7 +234,7 @@ async function proveWindowSelection() {
   }, resolve("apps/desktop"));
   const page = await opened;
   await page.bringToFront();
-  await page.getByRole("button", { name: "Open session history" }).click();
+  await page.getByRole("button", { name: "Sessions", exact: true }).click();
   await selectQaSession(page, true);
   const submissions = () => app.evaluate(() => globalThis.lookSubmissions);
   const input = page.locator("#task-input");
@@ -299,6 +299,42 @@ async function proveWindowSelection() {
   );
 }
 
+// A first launch opens the same split workspace as the iPad app: call, conversation, Sessions, Settings.
+async function proveWideShell(page) {
+  await mkdir("test-results", { recursive: true });
+  const box = async (selector) => {
+    const bounds = await page.locator(selector).boundingBox();
+    assert(bounds, `${selector} is not on screen`);
+    return bounds;
+  };
+  const width = await page.evaluate(() => innerWidth);
+  assert(width >= 880, `The app opened ${width}px wide, too narrow for the split workspace`);
+  assert.equal(await page.locator("html").getAttribute("data-shell"), "wide");
+  const field = await box(".voice-stage");
+  assert(Math.abs(field.width - width * 0.4) < 2);
+  assert((await box("#chat-drawer")).x >= field.width - 1);
+
+  const tab = (name) => page.getByRole("button", { name, exact: true });
+  await tab("Sessions").click();
+  assert((await box("#sessions-panel")).x >= field.width - 1);
+  assert(await page.locator("#start-session").isVisible(), "Sessions covered the call");
+  await tab("Settings").click();
+  await page.locator(".settings-panel:visible").waitFor();
+  assert.match(await page.locator("#app-version").innerText(), /^v\d+\.\d+\.\d+$/);
+  for (const next of ["light", "dark"]) {
+    await tab(`Switch to ${next} mode`).click();
+    await page.waitForFunction(
+      (dark) => matchMedia("(prefers-color-scheme: dark)").matches === dark,
+      next === "dark",
+    );
+    await delay(300);
+    await page.screenshot({ path: `test-results/wide-settings-${next}.png` });
+  }
+  await tab("Call").click();
+  await delay(300);
+  await page.screenshot({ path: "test-results/wide-call.png" });
+}
+
 async function openSection(page, id) {
   const railItem = page.locator(`#settings-rail [data-section="${id}"]`);
   if (await railItem.isVisible()) await railItem.click();
@@ -327,7 +363,7 @@ async function proveWorkerModels(page, port) {
     }
   };
   const open = async () => {
-    await page.getByRole("button", { name: "Open voice settings" }).click();
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
     await openSection(page, "workers");
     await profile("business-calls").waitFor();
   };
@@ -452,7 +488,7 @@ async function proveCompleteAttachmentSend(page) {
     undefined,
     { timeout: 20000 },
   );
-  await page.getByRole("button", { name: "Open session history" }).click();
+  await page.getByRole("button", { name: "Sessions", exact: true }).click();
   await page.locator("#new-session").click();
   await page.waitForFunction(
     () => document.querySelectorAll('.attachment-chip[data-state="failed"]').length === 2,
@@ -641,11 +677,17 @@ try {
     if (!page) await delay(100);
   }
   assert(page, "Main renderer did not open");
-  const browse = page.getByRole("button", { name: "Open session history" });
+  const browse = page.getByRole("button", { name: "Sessions", exact: true });
   await browse.waitFor({ state: "visible" });
+  if (shell) await proveWideShell(page);
+  if (!interactive) {
+    // The remaining steps and their recordings use the compact window.
+    await (await app.browserWindow(page)).evaluate((window) => window.setSize(520, 720));
+    await page.waitForFunction(() => innerWidth === 520 && innerHeight === 720);
+  }
   // Hold each verified state long enough to read in the recording.
   if (!interactive) await delay(800);
-  if (glass) {
+  if (shell) {
     await mkdir("test-results", { recursive: true });
     const voice = page.locator("#start-session");
     const orb = page.locator("#orb-host .voice-orb");
@@ -663,24 +705,8 @@ try {
         bounds && bounds.height >= 44 && bounds.height <= 60,
         "Unexpected voice control height",
       );
-      const versionBadge = page.locator("#app-version");
-      await versionBadge.waitFor({ state: "visible" });
-      assert.match(
-        (await versionBadge.textContent())?.trim() ?? "",
-        /^v\d+\.\d+\.\d+$/,
-        "Header version badge must display the running vX.Y.Z version",
-      );
-      const wordmark = await page.locator(".brand-wordmark").boundingBox();
-      const versionBox = await versionBadge.boundingBox();
-      assert(
-        wordmark &&
-          versionBox &&
-          Math.abs(versionBox.x - wordmark.x) < 1 &&
-          Math.abs(versionBox.y - wordmark.y - wordmark.height + 2) < 1,
-        "The version should align with the wordmark immediately above it",
-      );
       await page.screenshot({ path: `test-results/voice-${colorScheme}.png` });
-      await page.getByRole("button", { name: "Open voice settings" }).click();
+      await page.getByRole("button", { name: "Settings", exact: true }).click();
       const panel = page.locator(".settings-panel");
       const scrollbar = page.locator(".panel-scrollbar");
       await panel.evaluate((node) => {
@@ -882,7 +908,7 @@ try {
       await delay(300);
     }
     for (const panel of ["phone-line", "devices", "connection"]) {
-      await page.getByRole("button", { name: "Open voice settings" }).click();
+      await page.getByRole("button", { name: "Settings", exact: true }).click();
       await chooseSection(panel);
       const visiblePanel = page.locator(".devices-panel:visible");
       await visiblePanel.waitFor();
@@ -970,7 +996,7 @@ try {
     await page.screenshot({ path: "test-results/report.png" });
     await page.getByRole("button", { name: "Close report" }).click();
     await writeFile(
-      "test-results/glass.json",
+      "test-results/shell.json",
       JSON.stringify({
         persona: await page.locator(".voice-stage").getAttribute("data-persona"),
         halo: await orb.isVisible(),
@@ -1293,9 +1319,9 @@ try {
     );
     await mkdir("test-results", { recursive: true });
     await delay(350);
-    if (glass) {
+    if (shell) {
       const middle = page.locator(".session-card").nth(10);
-      const library = page.locator(".session-library");
+      const library = page.locator("#sessions-panel");
       await middle.evaluate((row) => row.scrollIntoView({ block: "start" }));
       const before = await library.evaluate((pane) => pane.scrollTop);
       assert(before > 0, "Session fixture needs to overflow");

@@ -8,7 +8,9 @@ import {
   apparitionFallback,
 } from "@overseer/protocol";
 import {
+  libraryRowText,
   readOnlyReason,
+  resumeCandidate,
   showReadOnlyHistory,
   mountChatPreferences,
   mountChatTimeline,
@@ -25,7 +27,7 @@ import "@fontsource-variable/inter";
 import "./desktop-app.css";
 import "./ambient-app.css";
 import "./analysis-mode-ui.css";
-import "@overseer/ui/glass.css";
+import "@overseer/ui/halo-shell.css";
 import "@overseer/ui/settings-workspace.css";
 import { mountSettingsWorkspace } from "@overseer/ui/settings-workspace";
 import "@overseer/ui/voice-orb.css";
@@ -402,6 +404,7 @@ const analysisMode = createAnalysisModeController(
     root: document.documentElement,
     pill: analysisModeBanner,
     toggleButton: analysisModeToggle,
+    showWhenIdle: true,
     inspectButton: analysisModeInspect,
     exitButton: analysisModeExit,
     forgetButton: analysisModeForget,
@@ -522,6 +525,7 @@ enhanceNativeSelects(document);
 const sessionList = element<HTMLElement>("#session-list");
 const sessionLibraryStatus = element<HTMLElement>("#session-library-status");
 const newSessionButton = element<HTMLButtonElement>("#new-session");
+const selectedSessionActions = element<HTMLElement>("#selected-session-actions");
 const checkResultsButton = element<HTMLButtonElement>("#check-results");
 const resetSessionButton = element<HTMLButtonElement>("#reset-session");
 const deleteSessionButton = element<HTMLButtonElement>("#delete-session");
@@ -1359,6 +1363,7 @@ function setServiceStatus(online: boolean) {
   if (online && statusLabel.dataset.online !== "true") reminderStrip.refresh();
   statusLabel.textContent = online ? "Online" : "Offline";
   statusLabel.dataset.online = String(online);
+  statusLabel.dataset.healthy = String(online);
 }
 
 function setVoiceStatus(text: string) {
@@ -1583,7 +1588,6 @@ mountIcon("#command-icon", FileText, 16);
 mountIcon("#send-task-icon", ArrowUp, 16);
 mountIcon("#jump-latest-icon", ArrowDown);
 mountIcon("#cancel-task-icon", Square, 14);
-const chatMic = element<HTMLButtonElement>("#chat-mic");
 const callMute = createCallMute({
   button: element<HTMLButtonElement>("#mute-microphone"),
   microphone: () => microphone,
@@ -1662,7 +1666,6 @@ const brainModel = mountBrainModel(element("#operator-picker-root"), async (sess
   if (!result.available) throw new Error(result.reason);
   return sessionModelSchema.parse(result.body);
 });
-chatMic.addEventListener("click", () => startButton.click());
 
 let closedDrawerHeight = 0;
 
@@ -1720,6 +1723,7 @@ function setChatDrawer(open: boolean, focus = false) {
   drawerRequested = open;
   const shown = open || splitLayout.matches;
   const layout = splitLayout.matches ? "split" : shown ? "compact" : "full";
+  document.documentElement.dataset.shell = splitLayout.matches ? "wide" : "phone";
   const applyLayout = () => {
     voiceStage.dataset.haloLayout = layout;
     chatDrawer.dataset.open = String(shown);
@@ -2530,9 +2534,6 @@ function updateComposerAvailability() {
       ? (chatProjection.caption(activeTaskId) ?? "Thinking")
       : undefined;
   presentCaption(activeTaskId, thinking, running);
-  chatMic.setAttribute("aria-pressed", String(running));
-  chatMic.setAttribute("aria-label", running ? "End voice call" : "Start voice call");
-  chatMic.title = chatMic.getAttribute("aria-label")!;
   sendTaskButton.hidden = !!activeTaskId && !canBtw;
   cancelButton.disabled = heldTasks.stopTarget(activeTaskId) === undefined;
   const hasText = taskInput.value.trim().length > 0;
@@ -2740,6 +2741,36 @@ function retryableDeletion(session: SessionCatalogItem | undefined) {
     : undefined;
 }
 
+function openCatalogItem(item: SessionCatalogItem) {
+  if (readOnlyReason(item)) {
+    showReadOnlyHistory(item, async (before) => {
+      const result = await window.overseer.history.messages(item.sessionId, before);
+      if (!result.available) throw new Error(result.reason);
+      return result.body;
+    });
+    return;
+  }
+  setSessionSelection(resumeSessionSelection(item.sessionId));
+  setActiveAssistantName(item.persona.displayName, item.persona.id);
+  clearTimeline("Press Start voice to resume this session and replay its history.");
+  renderSessionCatalog(item.sessionId);
+  if (!item.deletion)
+    lifecycleTask = lifecycleTask
+      .then(() => replaySelectedSession(item))
+      .catch(async (error) => {
+        showError(error);
+        sessionLibraryStatus.textContent =
+          error instanceof Error ? error.message : "Session replay failed";
+        await refreshSessionCatalog().catch(() => {});
+      });
+}
+
+const resumeLastButton = element<HTMLButtonElement>("#resume-last-thread");
+resumeLastButton.addEventListener("click", () => {
+  const item = resumeCandidate(sessionCatalog);
+  if (item) openCatalogItem(item);
+});
+
 function renderSessionCatalog(
   focusId = sessionList.querySelector<HTMLElement>(".session-card:focus")?.dataset.sessionId,
 ) {
@@ -2762,43 +2793,14 @@ function renderSessionCatalog(
       String(sessionSelection.mode === "resume" && sessionSelection.sessionId === item.sessionId),
     );
     button.disabled = running;
-    const title = document.createElement("span");
-    title.className = "session-card__title";
-    title.textContent = new Date(item.createdAt).toLocaleString([], {
-      dateStyle: "medium",
-      timeStyle: "short",
-    });
-    const meta = document.createElement("span");
-    meta.className = "session-card__meta";
-    meta.textContent = `${item.persona.displayName} r${item.persona.revision} · ${item.lastSequence} events`;
+    const label = libraryRowText(item);
+    const title = document.createElement("strong");
+    title.textContent = label.title;
     const state = document.createElement("span");
-    state.className = "session-card__state";
     state.dataset.state = item.deletion?.state ?? "available";
-    state.textContent = readOnlyReason(item) ? "Read-only history" : sessionLifecycleLabel(item);
-    button.append(title, meta, state);
-    button.addEventListener("click", () => {
-      if (readOnlyReason(item)) {
-        showReadOnlyHistory(item, async (before) => {
-          const result = await window.overseer.history.messages(item.sessionId, before);
-          if (!result.available) throw new Error(result.reason);
-          return result.body;
-        });
-        return;
-      }
-      setSessionSelection(resumeSessionSelection(item.sessionId));
-      setActiveAssistantName(item.persona.displayName, item.persona.id);
-      clearTimeline("Press Start voice to resume this session and replay its history.");
-      renderSessionCatalog(item.sessionId);
-      if (!item.deletion)
-        lifecycleTask = lifecycleTask
-          .then(() => replaySelectedSession(item))
-          .catch(async (error) => {
-            showError(error);
-            sessionLibraryStatus.textContent =
-              error instanceof Error ? error.message : "Session replay failed";
-            await refreshSessionCatalog().catch(() => {});
-          });
-    });
+    state.textContent = item.deletion ? sessionLifecycleLabel(item) : label.detail;
+    button.append(title, state);
+    button.addEventListener("click", () => openCatalogItem(item));
     rows.append(button);
     if (item.sessionId === focusId) focusedRow = button;
   }
@@ -2813,6 +2815,11 @@ function renderSessionCatalog(
   // Keep the full scroll range through focus restoration, even on a background refresh.
   sessionList.replaceChildren(rows);
   focusedRow?.focus({ preventScroll: true });
+  const resumable = resumeCandidate(sessionCatalog);
+  resumeLastButton.hidden = running || sessionSelection.mode !== "new" || !resumable;
+  resumeLastButton.querySelector(".resume-chip__title")!.textContent = resumable
+    ? libraryRowText(resumable).title
+    : "";
   const selectedRetry = retryableDeletion(selected);
   const loadedAllRetry = sessionCatalog
     .map((item) => retryableDeletion(item))
@@ -2820,6 +2827,7 @@ function renderSessionCatalog(
   const allDecision = globalDeleteAllDecision(sessionCatalogStatus, loadedAllRetry);
   newSessionButton.disabled = running || activeTaskId !== undefined;
   startButton.disabled = !running && selected?.deletion !== undefined;
+  selectedSessionActions.hidden = !selected;
   resetSessionButton.disabled =
     running || !selected || selected.deletion !== undefined || selected.hasOutstandingWork;
   checkResultsButton.disabled =
@@ -2849,7 +2857,7 @@ function renderSessionCatalog(
     sessionSelection.mode === "new" && allDecision.blocker
       ? allDecision.blocker
       : sessionSelection.mode === "new"
-        ? "A new session will receive a new operator thread."
+        ? ""
         : selected?.hasOutstandingWork
           ? "Finish or cancel outstanding work before Reset or deletion."
           : selected

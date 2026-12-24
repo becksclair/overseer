@@ -137,6 +137,7 @@ function defineHaloWave() {
         if (!this.canvas.parentNode) this.append(this.canvas);
         this.reducedMotion.addEventListener("change", this.reset);
         this.scheme.addEventListener("change", this.reset);
+        document.addEventListener("overseer-appearance-change", this.reset);
         document.addEventListener("visibilitychange", this.reset);
         this.unsubscribe = subscribeToChatPreferences(this.applyPreference);
         this.observer.observe(this);
@@ -147,6 +148,7 @@ function defineHaloWave() {
       disconnectedCallback() {
         this.reducedMotion.removeEventListener("change", this.reset);
         this.scheme.removeEventListener("change", this.reset);
+        document.removeEventListener("overseer-appearance-change", this.reset);
         document.removeEventListener("visibilitychange", this.reset);
         this.unsubscribe?.();
         this.observer.disconnect();
@@ -175,7 +177,7 @@ function defineHaloWave() {
         const style = getComputedStyle(this);
         const paint = (now: number, seconds: number) => {
           this.painted = now;
-          const core = style.getPropertyValue("--halo-wave-core").trim() || "#fff3f7";
+          const core = style.getPropertyValue("--halo-wave-core");
           paintHaloWave(context, this.trail, { width, height, tint: style.color, core }, seconds);
         };
         const still = this.reducedMotion.matches;

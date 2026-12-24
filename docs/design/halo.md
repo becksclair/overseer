@@ -16,7 +16,7 @@ These are renders of the approved interactive design, captured on 23 December 20
 
 Use [the shared theme](../../packages/ui/src/theme.css) and semantic roles throughout, including menus rendered in portals, interactive content and system controls. Rose follows dark appearance, ivory follows light. The call field stays black with a localized rose glow. Analysis uses its own OLED black and cyan palette in both appearances. A mode change ends at the edge of its surface.
 
-The iPad opens in rose, even with iPadOS in light mode. Android starts with the system appearance. The sun or moon switches immediately and remembers the selection on that device. Keep the control in the tablet header and in the phone menu.
+Every client opens in rose, whatever the system appearance. The sun or moon switches immediately and remembers the selection on that device. Keep the control in the wide header and beside the Settings title on a phone. The `color-scheme` on the root element is the only thing that decides light or dark. Components use `light-dark()` and never read the system preference themselves.
 
 | Role          | Rose    | Ivory   | Analysis |
 | ------------- | ------- | ------- | -------- |
@@ -52,8 +52,10 @@ Allow reflow and system zoom. Use 44 px minimum touch targets, visible focus, ac
 
 ## Call and conversation
 
-- On a paired tablet, keep the same workspace at launch, during a call and after hangup. The header has the Overseer mark, Sessions, Call and Settings, the real connection state, the appearance switch and Analysis. Underline the active tab. Sessions replaces the conversation while keeping call controls accessible. Analysis stays disabled until the current call supports it.
+- Desktop and iPad share one shell, in `packages/ui/src/halo-shell.css` and `halo-shell.tsx`. A wide desktop window is the iPad workspace. A narrow one is the phone layout. Never restyle one client on its own.
+- On a wide surface, keep the same workspace at launch, during a call and after hangup. The header has the Overseer mark, Sessions, Call and Settings, the real connection state, the appearance switch and Analysis. Underline the active tab. Sessions replaces the conversation while keeping call controls accessible. Analysis stays disabled until the current call supports it.
 - Before a call, keep Start voice under the portrait and the composer at the foot of the conversation. Show Resume in the conversation pane when a resumable session exists. Only a connected call has an elapsed time and a running receipt. Hangup keeps the thread visible.
+- A phone uses this layout from launch, with or without a call. Before a call, the header has the Overseer mark, Sessions and Settings, and the portrait, name and Start voice fill the black field. Sessions and Settings open as full pages. There is no menu. Settings ends its section list with the app version.
 - On a phone, start a call with the conversation drawer **closed**. Show time and cost when available, Analysis and Settings at the top. Keep the portrait, name, work status, microphone, camera and distinct red end action in the field. The bottom grip opens Conversation by tap or drag. Keep drafts and reading position. A question remains reachable without forcing the drawer open.
 - Open the drawer into a compact call header and a rounded conversation sheet. Keep the microphone and end controls reachable. On a wide surface use roughly 40% for the call and 60% for conversation. A portrait tablet can place a shallow horizontal call panel above the transcript. Respect native window actions, output routing, interruption, reports, attachments and ongoing phone transfers.
 - Use the active persona's display name. [Kate's portrait](../../packages/ui/src/media/kate.jpg) belongs to Kate. Other personas without an image keep the live orb. Do not assign their identity by voice. Center the glow on the portrait, fading all the way to black. On phones the closest-side ellipse is 102% of field width and 148% of orb height. Stops are #844668 at center, #592E49 at 40%, #321A2D at 62%, #120811 at 82%, then transparent. Wide stops are #7D4266, #56304A, #392034, #211220, #0C060B and transparent at 0/31/53/71/88/100%.
@@ -88,7 +90,7 @@ Keep the existing call and its privacy indicators. The identity becomes a small 
 
 ## Motion and acceptance
 
-Build the mobile renderer with `bun run --cwd apps/android build`. Run `node scripts/check-ipad-workspace.mjs` and `node scripts/check-ipad-workspace.mjs --webkit` with the corresponding Playwright browsers installed. The checks use a local Capacitor fixture and save captures under `dist/ipad-qa/`. Compare launch, live call, hangup and Settings separately. A connected call in dark mode cannot verify the opening screen on a light device.
+Build both renderers with `bun run --cwd apps/android build` and `bun run --cwd apps/desktop build`. Run `node scripts/check-halo-workspace.mjs` and `node scripts/check-halo-workspace.mjs --webkit` with the corresponding Playwright browsers installed. They open the iPad, phone and desktop layouts against local fixtures, compare the header controls and save captures under `dist/halo-qa/`. Compare launch, live call, hangup and Settings separately. A connected call in dark mode cannot verify the opening screen on a light device.
 
 The reference mode transition spans 1.18 s. Move from portrait to dial, tint to cyan, carry the selected quote and call controls, stagger telemetry and turns, draw the evidence path, then settle the inspector. Reverse on exit. Keep audio and controls responsive. Interrupt or cancel visual work on a newer action, resize or teardown. Allow 170 ms for a popover, 240 ms for a phone picker and up to 360 ms for a settling drawer. Use a fast start and gentle landing. Reduced motion skips travel, waves and breathing without delaying a state update.
 

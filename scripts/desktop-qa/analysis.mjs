@@ -141,7 +141,7 @@ export async function proveAnalysisMode({ app, page, selectQaSession, useTheme }
   await page.reload();
   await page.waitForSelector("#start-session");
 
-  const browse = page.getByRole("button", { name: "Open session history" });
+  const browse = page.getByRole("button", { name: "Sessions", exact: true });
   if (await browse.isVisible()) {
     await browse.click();
     await selectQaSession(page, true);
@@ -153,9 +153,13 @@ export async function proveAnalysisMode({ app, page, selectQaSession, useTheme }
 
   // Start synthetic voice session.
   await page.locator("#start-session").click();
-  await page.waitForFunction(() => !document.querySelector("#analysis-mode-toggle")?.hidden, null, {
-    timeout: 10_000,
-  });
+  await page.waitForFunction(
+    () => document.querySelector("#analysis-mode-toggle")?.disabled === false,
+    null,
+    {
+      timeout: 10_000,
+    },
+  );
   assert.equal(await page.locator("#analysis-mode-banner").isVisible(), false);
 
   // Enter Analysis Mode via keyboard shortcut (Cmd+Shift+A on macOS, Ctrl+Shift+A on Linux).

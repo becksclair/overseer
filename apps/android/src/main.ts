@@ -62,6 +62,7 @@ import {
   PendingCleanup,
   writeSessionCursor,
 } from "./control.ts";
+import { currentAppearance } from "./appearance.ts";
 import {
   appendSessionCatalogPage,
   beginSessionCatalogLoadMore,
@@ -70,8 +71,6 @@ import {
   clearSessionCatalogLoadMore,
   createSessionCatalogRequestFence,
   globalDeleteAllDecision,
-  libraryRowText,
-  resumeCandidate,
   loadMoreVisible,
   resetSessionCatalog,
   SESSION_CATALOG_PAGE_LIMIT,
@@ -87,6 +86,8 @@ import {
   type AcceptanceTaskEvent,
 } from "./acceptance-task-events.ts";
 import {
+  libraryRowText,
+  resumeCandidate,
   mountChatPreferences,
   mountChatTimeline,
   readOnlyReason,
@@ -108,11 +109,10 @@ import {
 import "@fontsource-variable/dm-sans";
 import "./style.css";
 import "./ambient-app.css";
+import "@overseer/ui/halo-shell.css";
 import "./call-shell.css";
 import "./analysis-mode-ui.css";
-import "@overseer/ui/glass.css";
 import "@overseer/ui/settings-workspace.css";
-import "./tablet-workspace.css";
 import { mountSettingsWorkspace } from "@overseer/ui/settings-workspace";
 import {
   DEFAULT_VOICE_PROVIDER,
@@ -449,7 +449,6 @@ const workStatus = mountWorkStatus($("#work-status"), (_text, busy) => {
 });
 const voiceToggle = $("#voice-toggle") as HTMLButtonElement;
 const voiceToggleLabel = voiceToggle.querySelector<HTMLElement>(".voice-toggle__label")!;
-const threadVoiceToggle = $("#thread-voice-toggle") as HTMLButtonElement;
 const chatDrawer = $("#conversation-panel");
 const chatDrawerToggle = $("#chat-drawer-toggle") as HTMLButtonElement;
 const chatThreadFeed = $(".thread-feed");
@@ -918,7 +917,6 @@ window.addEventListener("keydown", (event) => {
 
 function onVoicePhaseChanged() {
   callShell.setPhase(voiceCall.phase);
-  voiceOrb.setDrawerOpen(chatDrawer.dataset.open === "true" && chatDrawer.dataset.mode === "sheet");
   renderActivity();
   renderConnectionBadge();
   if (voiceCall.phase === "idle") schedulePrewarmOpenAiMedia(thread.identity);
@@ -1207,11 +1205,6 @@ function setActivity(value: VoiceOrbActivity | "connecting") {
   currentActivity = value;
   document.documentElement.dataset.activity = value;
   renderActivity();
-  threadVoiceToggle.setAttribute(
-    "aria-label",
-    voiceCall.phase === "active" ? "End voice call" : "Start voice call",
-  );
-  threadVoiceToggle.setAttribute("aria-pressed", String(voiceCall.phase === "active"));
   syncVoiceOrb();
 }
 const chatProjection = createChatProjection();
@@ -1326,8 +1319,7 @@ const chatDrawerController = mountChatDrawer(
   chatThreadFeed,
   $(".page-header"),
   (open) => {
-    voiceOrb.setDrawerOpen(open && chatDrawer.dataset.mode === "sheet");
-    const resumeHost = chatDrawer.dataset.mode === "split" ? chatThreadFeed : voice;
+    const resumeHost = open ? chatThreadFeed : voice;
     if (resumeButton.parentElement !== resumeHost) resumeHost.append(resumeButton);
     callShell?.drawerOpened(open);
     if (!open) composerAttachments.close();
@@ -1338,6 +1330,7 @@ const chatDrawerController = mountChatDrawer(
     label: $("#chat-drawer-label"),
     callHeadHeight: () => callShell?.headHeight() ?? 0,
     animateCall: (apply) => (callShell ? callShell.animateDrawer(apply) : apply()),
+    inCall: () => callShell?.inCall ?? false,
   },
 );
 callShell = mountCallShell({
@@ -1360,13 +1353,11 @@ callShell = mountCallShell({
   drawer: chatDrawerController,
   onFieldChange: syncSystemBars,
 });
-matchMedia("(prefers-color-scheme: light)").addEventListener("change", () =>
-  syncSystemBars(callField),
-);
 document.addEventListener("overseer-appearance-change", () => {
   syncSystemBars(callField);
   syncNativeAppearance();
 });
+document.addEventListener("overseer-panel-change", () => syncSystemBars(callField));
 syncNativeAppearance();
 window.addEventListener("overseer-system-bars-reset", () => {
   lastBarStyles = undefined;
@@ -1572,14 +1563,6 @@ function renderCatalog() {
   };
   loadMoreSessionsButton.hidden = !loadMoreVisible(state);
   loadMoreSessionsButton.disabled = catalogLoadingMore || !loadMoreVisible(state);
-  const currentThread =
-    catalog.find((item) => item.sessionId === thread.target?.sessionId) ??
-    (selectedCatalogRecord?.sessionId === thread.target?.sessionId
-      ? selectedCatalogRecord
-      : undefined);
-  $("#thread-title").textContent = currentThread
-    ? libraryRowText(currentThread).title
-    : "New thread";
   const resumeLast = $("#resume-last-thread") as HTMLButtonElement;
   const resumable = lastResumableThread();
   resumeLast.hidden = !!thread.target || !resumable;
@@ -1588,7 +1571,6 @@ function renderCatalog() {
   if (resumeTitle) resumeTitle.textContent = resumable ? libraryRowText(resumable).title : "";
   voiceToggle.disabled =
     lifecycleBusy || (voiceCall.phase !== "idle" && voiceCall.phase !== "active");
-  threadVoiceToggle.disabled = voiceToggle.disabled;
   revokeButton.disabled = lifecycleBusy;
   updateComposer();
   $("#new-session").toggleAttribute("disabled", voiceCall.phase !== "idle" || lifecycleBusy);
@@ -3544,9 +3526,7 @@ function showApp() {
 
 /** iPadOS draws the menu of a dropdown itself, and would follow its own light or dark mode. */
 function syncNativeAppearance() {
-  if (!isIPad) return;
-  const appearance = document.documentElement.dataset.appearance ?? "system";
-  void Native.setAppearance({ appearance }).catch(() => {});
+  if (isIPad) void Native.setAppearance({ appearance: currentAppearance() }).catch(() => {});
 }
 
 let callField: "dark" | "compact" | undefined;
@@ -3555,15 +3535,11 @@ function syncSystemBars(field: typeof callField) {
   callField = field;
   // Before Android 15 the system paints its own bars and the page does not reach behind them.
   if (!Capacitor.isNativePlatform()) return;
-  const choice = document.documentElement.dataset.appearance;
-  const base =
-    choice === "dark"
-      ? SystemBarsStyle.Dark
-      : choice === "light"
-        ? SystemBarsStyle.Light
-        : SystemBarsStyle.Default;
-  const navigation = field === "dark" ? SystemBarsStyle.Dark : base;
-  const status = field ? SystemBarsStyle.Dark : base;
+  const base = currentAppearance() === "dark" ? SystemBarsStyle.Dark : SystemBarsStyle.Light;
+  // Settings and Sessions cover the field with the chosen appearance.
+  const visible = document.documentElement.dataset.panel ? undefined : field;
+  const navigation = visible === "dark" ? SystemBarsStyle.Dark : base;
+  const status = visible ? SystemBarsStyle.Dark : base;
   const styles = navigation + ":" + status;
   if (
     styles === lastBarStyles ||
@@ -3671,21 +3647,13 @@ function startupBackgroundReads(includeCatalog: boolean) {
   ];
 }
 
-const appVersionBadge = $("#app-version");
 function renderAndroidAppVersion(raw?: string) {
-  const trimmed = raw?.trim();
-  if (!trimmed) {
-    appVersionBadge.hidden = true;
-    $("#settings-version").textContent = "";
-    return;
-  }
-  const label =
-    trimmed.startsWith("v") || trimmed.startsWith("V") || trimmed === "dev"
-      ? trimmed
-      : `v${trimmed}`;
-  appVersionBadge.textContent = label;
-  $("#settings-version").textContent = label;
-  appVersionBadge.hidden = false;
+  const version = raw?.trim();
+  $("#settings-version").textContent = !version
+    ? ""
+    : /^v|^dev$/i.test(version)
+      ? version
+      : `v${version}`;
 }
 
 async function displayApp(status: EnrollmentStatus) {
@@ -3827,7 +3795,6 @@ function toggleVoice() {
     .finally(syncVoiceUiAfterAction);
 }
 voiceToggle.addEventListener("click", toggleVoice);
-threadVoiceToggle.addEventListener("click", toggleVoice);
 const orbElement = $("#orb");
 orbElement.addEventListener("click", (event) => {
   if (!callShell.compact && isPointInsideOrb(orbElement, event)) toggleVoice();

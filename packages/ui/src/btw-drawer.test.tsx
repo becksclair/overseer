@@ -101,7 +101,6 @@ describe("btw-drawer.css theme checks", () => {
     expect(css).toContain("var(--t3-focus)");
     expect(css).toContain("var(--t3-danger)");
     expect(css).toContain("color-scheme: inherit");
-    expect(css).toMatch(/@media \(prefers-color-scheme: dark\)\s*\{[^}]*var\(--t3-/s);
 
     const themeTokens = new Set(theme.match(/--t3-[a-z0-9-]+/g) ?? []);
     for (const token of css.match(/--t3-[a-z0-9-]+/g) ?? []) {

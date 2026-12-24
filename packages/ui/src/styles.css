@@ -148,53 +148,8 @@
 
 :root {
   -webkit-tap-highlight-color: transparent;
-  --overseer-titlebar-sky: url("./nightly-sky.svg");
   --ui-radius: 0.7rem;
-  --overseer-resume-glass-bg: rgb(255 248 254 / 52%);
-  --overseer-resume-glass-bg-hover: rgb(255 250 255 / 66%);
-  --overseer-resume-glass-border: rgb(219 39 119 / 14%);
-  --overseer-resume-glass-shadow:
-    0 6px 18px -10px rgb(138 24 88 / 16%), inset 0 1px 0 rgb(255 255 255 / 55%);
-  --overseer-resume-glass-accent: var(--t3-primary-text);
-  --overseer-aurora-primary: rgb(232 46 134 / 42%);
-  --overseer-aurora-primary-soft: rgb(219 39 119 / 10%);
-  --overseer-aurora-secondary: rgb(168 85 247 / 34%);
-  --overseer-aurora-secondary-soft: rgb(192 132 252 / 10%);
-  --overseer-aurora-opacity: 0.38;
-  --overseer-sheet-border: rgb(219 39 119 / 16%);
-}
-@media (prefers-color-scheme: dark) {
-  :root {
-    --overseer-resume-glass-bg: rgb(44 30 48 / 46%);
-    --overseer-resume-glass-bg-hover: rgb(56 38 62 / 58%);
-    --overseer-resume-glass-border: rgb(251 208 232 / 13%);
-    --overseer-resume-glass-shadow:
-      0 8px 22px -10px rgb(0 0 0 / 42%), inset 0 1px 0 rgb(255 232 246 / 10%);
-    --overseer-resume-glass-accent: #e79bc3;
-    --overseer-aurora-primary: rgb(236 52 142 / 46%);
-    --overseer-aurora-primary-soft: rgb(219 39 119 / 12%);
-    --overseer-aurora-secondary: rgb(147 51 234 / 36%);
-    --overseer-aurora-secondary-soft: rgb(168 85 247 / 10%);
-    --overseer-sheet-border: rgb(251 208 232 / 12%);
-  }
-}
-
-@keyframes overseer-aurora-primary {
-  0% {
-    transform: translate(-64%, -16%) scale(0.96);
-  }
-  100% {
-    transform: translate(-38%, 6%) scale(1.1);
-  }
-}
-
-@keyframes overseer-aurora-secondary {
-  0% {
-    transform: translate(-26%, 4%) scale(1.06);
-  }
-  100% {
-    transform: translate(-60%, -12%) scale(0.94);
-  }
+  --overseer-sheet-border: light-dark(rgb(219 39 119 / 16%), rgb(251 208 232 / 12%));
 }
 
 .ui-button {

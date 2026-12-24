@@ -233,7 +233,7 @@ export async function checkReleaseInstall(
   await launch(emulator, `${RELEASE_APPLICATION_ID}/.MainActivity`);
   const started = await pid();
   await ui(emulator).find("the first screen of the release", (nodes) =>
-    nodes.find((n) => n.package === RELEASE_APPLICATION_ID && n["resource-id"] === "app-version"),
+    nodes.find((n) => n.package === RELEASE_APPLICATION_ID && n["resource-id"] === "scan"),
   );
   if (!started || (await pid()) !== started) throw new Error("The release crashed while starting");
   await emulator.adb(["shell", "am", "force-stop", RELEASE_APPLICATION_ID]);
@@ -327,7 +327,7 @@ export async function checkCalendarConsent(
 
   const openSetting = async () => {
     await launch(emulator, ANDROID_DEBUG_MAIN_ACTIVITY);
-    for (const label of ["Open Overseer menu", "Settings", /^Settings section, /, "During calls"])
+    for (const label of ["Settings", /^Settings section, /, "During calls"])
       await tap(await find(`"${label}"`, labelled(label)));
   };
   const expectState = async (when: string, expected: string) => {

@@ -61,7 +61,7 @@ const codingWorkers = permissions
     })
   : undefined;
 if (codingWorkers) await codingWorkers.start();
-if (process.argv.includes("--glass")) {
+if (process.argv.includes("--shell")) {
   for (let i = 0; i < 24; i++) ledger.startSessionConnection(`history-${i}`, "openai", "desktop");
 }
 if (process.argv.includes("--attachments")) {

@@ -28,7 +28,6 @@ main {
   justify-content: space-between;
   gap: 1rem;
 }
-.section-actions,
 .session-actions {
   display: flex;
   flex-wrap: wrap;
@@ -54,15 +53,6 @@ h2 {
 }
 p {
   margin: 0.35rem 0 0;
-}
-.status-pill {
-  padding: 0.38rem 0.7rem;
-  border: 1px solid var(--t3-border);
-  border-radius: 999px;
-  color: var(--t3-foreground-secondary);
-  background: var(--t3-card-translucent);
-  font-size: 0.72rem;
-  font-weight: 750;
 }
 .panel {
   margin-top: 0.85rem;
@@ -114,36 +104,11 @@ summary:focus-visible {
 .danger {
   color: var(--t3-danger-foreground);
 }
-.voice-stage {
-  display: grid;
-  justify-items: center;
-  gap: 0.65rem;
-  padding: 1.4rem 0 0.65rem;
-}
-
-.orb {
-  position: relative;
-  width: 9rem;
-  height: 9rem;
-  display: grid;
-  place-items: end center;
-  padding-bottom: 1.1rem;
-  border: 0;
-  color: white;
-  background: transparent;
-  isolation: isolate;
-}
 #activity {
   margin: 0;
   color: var(--t3-foreground-secondary);
   font-size: 0.8rem;
   font-weight: 700;
-}
-.voice-actions {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 0.45rem;
 }
 .section-heading p {
   color: var(--t3-foreground-secondary);

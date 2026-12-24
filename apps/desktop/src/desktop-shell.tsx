@@ -1,6 +1,5 @@
 import "@fontsource-variable/inter";
 import "@overseer/ui/styles.css";
-import { GlassControls } from "@overseer/ui/glass-controls";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -12,18 +11,11 @@ import {
   AlertDialogTitle,
   Button,
   ChevronLeft,
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuLabel,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-  History,
-  Menu,
+  HaloNavigation,
+  onAppearanceChoice,
   OnePasswordPanel,
   PluginsPanel,
   RefreshCw,
-  Settings,
   Smartphone,
   Trash2,
   StandingInstructionsPanel,
@@ -79,24 +71,24 @@ function setPanel(panel?: Panel) {
   document.dispatchEvent(new CustomEvent("overseer-panel-change", { detail: panel }));
 }
 
-function usePanelActive(panel: Panel) {
-  const [active, setActive] = useState(document.documentElement.dataset.panel === panel);
+const currentPanel = () => document.documentElement.dataset.panel as Panel | undefined;
+
+function usePanel() {
+  const [panel, setCurrent] = useState(currentPanel);
   useEffect(() => {
-    const sync = () => setActive(document.documentElement.dataset.panel === panel);
+    const sync = () => setCurrent(currentPanel());
     sync();
-    document.addEventListener("overseer-panel-change", sync);
     const observer = new MutationObserver(sync);
     observer.observe(document.documentElement, {
       attributes: true,
       attributeFilter: ["data-panel"],
     });
-    return () => {
-      document.removeEventListener("overseer-panel-change", sync);
-      observer.disconnect();
-    };
-  }, [panel]);
-  return active;
+    return () => observer.disconnect();
+  }, []);
+  return panel;
 }
+
+const usePanelActive = (panel: Panel) => usePanel() === panel;
 
 function enrollmentDate(value: string) {
   return new Intl.DateTimeFormat([], { dateStyle: "medium", timeStyle: "short" }).format(
@@ -750,8 +742,7 @@ const workersApi: WorkerProfilesApi = {
 };
 
 function DesktopShell() {
-  const workers = usePanelActive("workers");
-  const standing = usePanelActive("standing");
+  const panel = usePanel();
   return (
     <>
       {createPortal(
@@ -761,14 +752,14 @@ function DesktopShell() {
           <DesktopPluginsPanel />
           <DesktopOnePasswordPanel />
           <DesktopUsagePanel />
-          {standing && (
+          {panel === "standing" && (
             <StandingInstructionsPanel
               api={standingApi}
               className="devices-panel"
               onBack={() => setPanel("settings")}
             />
           )}
-          {workers && (
+          {panel === "workers" && (
             <WorkerProfilesPanel
               api={workersApi}
               className="devices-panel"
@@ -778,41 +769,7 @@ function DesktopShell() {
         </>,
         document.body,
       )}
-      <nav className="app-chrome" aria-label="Application navigation">
-        <DropdownMenu>
-          <DropdownMenuTrigger asChild>
-            <Button variant="outline" size="sm" aria-label="Open navigation menu">
-              <Menu aria-hidden="true" />
-            </Button>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent className="glass-menu" align="end">
-            <DropdownMenuLabel>Overseer</DropdownMenuLabel>
-            <DropdownMenuSeparator />
-            <DropdownMenuItem onSelect={() => setPanel("sessions")}>
-              <History aria-hidden="true" /> Sessions
-            </DropdownMenuItem>
-            <DropdownMenuItem onSelect={() => setPanel("settings")}>
-              <Settings aria-hidden="true" /> Voice settings
-            </DropdownMenuItem>
-          </DropdownMenuContent>
-        </DropdownMenu>
-        <Button
-          variant="ghost"
-          size="icon"
-          aria-label="Open session history"
-          onClick={() => setPanel("sessions")}
-        >
-          <History aria-hidden="true" />
-        </Button>
-        <Button
-          variant="ghost"
-          size="icon"
-          aria-label="Open voice settings"
-          onClick={() => setPanel("settings")}
-        >
-          <Settings aria-hidden="true" />
-        </Button>
-      </nav>
+      <HaloNavigation panel={panel} onPanel={setPanel} />
     </>
   );
 }
@@ -820,12 +777,8 @@ function DesktopShell() {
 const root = document.querySelector("#app-chrome-root");
 if (!root) throw new Error("Desktop app chrome root is missing");
 installPanelScrollbar();
-createRoot(root).render(
-  <>
-    <GlassControls />
-    <DesktopShell />
-  </>,
-);
+createRoot(root).render(<DesktopShell />);
+onAppearanceChoice((next) => window.overseer.appearance.set(next));
 
 document.addEventListener("click", (event) => {
   const target = event.target;

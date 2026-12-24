@@ -331,13 +331,12 @@ public class MainActivity extends BridgeActivity {
             window.setStatusBarColor(pageReady ? header : splashBg);
             window.setNavigationBarColor(pageReady ? appNavigation : splashBg);
         }
-        // Capacitor retains the resolved icon style when the Activity handles uiMode in place.
-        boolean light = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
-            != Configuration.UI_MODE_NIGHT_YES;
+        // The launch screen and the call field are dark in both system modes. The page switches the
+        // icons when it shows a light surface behind them.
         WindowInsetsControllerCompat bars = WindowCompat.getInsetsController(window, window.getDecorView());
-        bars.setAppearanceLightStatusBars(pageReady && light);
-        bars.setAppearanceLightNavigationBars(pageReady && light);
-        // Launch and configuration changes reset icon contrast to the OS theme.
+        bars.setAppearanceLightStatusBars(false);
+        bars.setAppearanceLightNavigationBars(false);
+        // Launch and configuration changes reset icon contrast.
         // The WebView owns the background on edge-to-edge devices.
         if (pageReady && bridge != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
             bridge.triggerWindowJSEvent("overseer-system-bars-reset");

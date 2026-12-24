@@ -1,23 +1,9 @@
-@property --drawer-dock {
-  syntax: "<percentage>";
-  inherits: true;
-  initial-value: 0%;
-}
-
 :root {
-  --titlebar-height: calc(3.4rem + env(safe-area-inset-top));
+  --titlebar-height: calc(50px + env(safe-area-inset-top));
 
   color: var(--t3-foreground);
   background: var(--t3-screen);
   overflow-x: clip;
-  transition: --drawer-dock 200ms ease;
-}
-:root[data-drawer="maximized"],
-:root[data-drawer="open"][data-open-drawer-docked] {
-  --drawer-dock: 100%;
-}
-:root:has(.chat-drawer[data-dragging]) {
-  transition: none;
 }
 
 * {
@@ -29,19 +15,11 @@ body {
   height: 100dvh;
   overflow: clip;
   color: var(--t3-foreground);
-  background: var(--glass-canvas);
-  background-attachment: fixed;
+  background: var(--halo-bg);
 }
 
 main {
-  --grip-height: 1.25rem;
   --drawer-content-bottom: calc(env(safe-area-inset-bottom) + 0.5rem);
-  --drawer-closed-height: max(
-    calc(4.85rem + env(safe-area-inset-bottom)),
-    calc(
-      var(--grip-height) + var(--drawer-composer-height, 0px) + var(--drawer-content-bottom) + 1px
-    )
-  );
   width: 100%;
   height: 100%;
   padding: var(--titlebar-height) 0 env(safe-area-inset-bottom);
@@ -55,74 +33,14 @@ main:has(.voice-stage:not([hidden])) {
   position: fixed;
   z-index: 54;
   inset: 0 0 auto;
-  padding: env(safe-area-inset-top)
-    max(0.8rem, env(safe-area-inset-right), calc((100% - 42rem) / 2)) 0
-    max(0.8rem, env(safe-area-inset-left), calc((100% - 42rem) / 2));
+  padding: env(safe-area-inset-top) max(0.8rem, env(safe-area-inset-right)) 0
+    max(0.8rem, env(safe-area-inset-left));
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 12px;
   min-height: var(--titlebar-height);
 }
-.page-header > div:first-child {
-  min-width: 0;
-  display: flex;
-  align-items: baseline;
-  gap: 0.55rem;
-}
-#thread-title,
-.voice-heading {
-  display: none;
-}
-:root:is([data-drawer="open"], [data-drawer="maximized"]) #thread-title {
-  display: block;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.page-header h1 {
-  min-width: 0;
-  font-size: 0.85rem;
-  font-weight: 550;
-}
-.page-header .eyebrow {
-  flex: none;
-  color: inherit;
-  letter-spacing: -0.025em;
-  font-size: 1.08rem;
-  text-shadow: 0 1px 10px rgb(28 10 42 / 35%);
-}
-.brand-wordmark {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  flex: none;
-}
-.brand-wordmark .app-version {
-  position: absolute;
-  top: calc(100% - 2px);
-  left: 0;
-}
-.page-header__actions {
-  flex: none;
-  white-space: nowrap;
-  display: flex;
-  align-items: center;
-  gap: 0.45rem;
-}
-.app-version {
-  color: var(--glass-secondary, var(--t3-foreground-secondary));
-  opacity: 0.78;
-  font-size: 10px;
-  font-weight: 500;
-  line-height: 1.1;
-  letter-spacing: 0.01em;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-.app-version[hidden] {
-  display: none;
-}
-.page-header__actions svg,
 .ui-menu-item svg {
   width: 1rem;
   height: 1rem;
@@ -168,30 +86,12 @@ h2 {
 .enrollment p {
   max-width: 24rem;
   margin: 0.55rem auto 1.4rem;
-  color: var(--glass-secondary);
+  color: var(--halo-muted);
 }
-.enrollment button {
-  min-height: 2.8rem;
-  border: 0;
-  border-radius: var(--ui-radius);
-  padding: 0.65rem 1rem;
-  color: var(--t3-primary-foreground);
-  background: var(--t3-primary);
-  font-weight: 500;
-  box-shadow: none;
-}
-
 .voice-stage {
   position: relative;
   isolation: isolate;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: safe center;
-  gap: clamp(4px, 1dvh, 9px);
   height: 100%;
-  min-height: min-content;
-  padding: 0.75rem 0.75rem clamp(1rem, 5dvh, 3rem);
 }
 
 .voice-stage .reminder-stack:not(:has(> :not([hidden]):not(:empty))) {
@@ -207,43 +107,9 @@ h2 {
 #phone-call-panel-root:empty {
   display: none;
 }
-
-.voice-stage:has(#phone-call-panel-root:not(:empty)) {
-  justify-content: flex-start;
-  padding-top: 1rem;
-}
-
-/* Short landscape WebViews have space beside the orb instead of below it. */
-@media (min-width: 32rem) and (max-height: 30rem) {
-  .voice-stage {
-    flex-flow: row wrap;
-    align-content: safe center;
-    gap: 10px;
-    padding-block: 8px;
-  }
-  .voice-stage:has(#phone-call-panel-root:not(:empty)) {
-    align-content: flex-start;
-    justify-content: center;
-    padding-top: 1rem;
-  }
-  .voice-stage .orb {
-    flex: none;
-    width: 25dvh;
-    height: 25dvh;
-  }
-  .voice-stage .reminder-stack,
-  .voice-stage #phone-call-panel-root {
-    width: 100%;
-  }
-  .voice-stage :is(.halo-name, .voice-caption) {
-    order: 1;
-    width: 100%;
-  }
-}
 .voice-stage > :not(.orb) {
   position: relative;
   z-index: 1;
-  flex: none;
 }
 
 /* Fired and paused reminders share one bounded area, so neither can push the orb or controls
@@ -279,12 +145,7 @@ h2 {
   position: relative;
   display: grid;
   place-items: center;
-  /* Give controls their intrinsic height and let the orb take the remaining space. */
   container-type: size;
-  flex: 1 1 0;
-  width: min(260px, 100%);
-  min-height: 76px;
-  max-height: 260px;
   overflow: visible;
   border: 0;
   padding: 0;
@@ -332,11 +193,10 @@ h2 {
   align-items: center;
   gap: 0.45rem;
   max-width: calc(100vw - 2rem);
-  border: 1px solid var(--overseer-resume-glass-border);
+  border: 1px solid var(--halo-line);
   border-radius: 999px;
   padding: 0.15rem 0.25rem 0.15rem 0.75rem;
-  background: var(--t3-screen);
-  box-shadow: var(--overseer-resume-glass-shadow);
+  background: var(--halo-panel);
   font-size: 0.78rem;
 }
 #screen-source {
@@ -347,59 +207,6 @@ h2 {
 #clear-screen {
   min-height: 2.25rem;
   border-radius: 999px;
-}
-#resume-last-thread {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 0.45rem;
-  max-width: min(19rem, calc(100vw - 3rem));
-  min-height: 2.35rem;
-  margin-top: 0.15rem;
-  padding: 0.4rem 0.9rem;
-  border: 1px solid var(--overseer-resume-glass-border);
-  border-radius: 999px;
-  background: var(--overseer-resume-glass-bg);
-  backdrop-filter: blur(20px) saturate(155%);
-  box-shadow: var(--overseer-resume-glass-shadow);
-  color: var(--t3-foreground);
-  font-size: 0.78rem;
-  font-weight: 500;
-  transition:
-    transform 160ms cubic-bezier(0.22, 1, 0.36, 1),
-    background-color 180ms ease,
-    box-shadow 200ms ease,
-    border-color 200ms ease;
-}
-@media (hover: hover) {
-  #resume-last-thread:hover:not(:disabled) {
-    background: var(--overseer-resume-glass-bg-hover);
-  }
-}
-#resume-last-thread:active:not(:disabled) {
-  opacity: 0.92;
-  transform: scale(0.975);
-}
-.resume-chip__icon {
-  width: 0.88rem;
-  height: 0.88rem;
-  flex: none;
-  color: var(--overseer-resume-glass-accent);
-}
-.resume-chip__action {
-  flex: none;
-  color: var(--overseer-resume-glass-accent);
-  font-weight: 600;
-}
-.resume-chip__title {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  opacity: 0.88;
-}
-.resume-chip__title:empty {
-  display: none;
 }
 #call-audio:not([hidden]) {
   display: flex;
@@ -496,7 +303,6 @@ button:disabled {
 button:active:not(:disabled) {
   opacity: 0.84;
 }
-.button--primary,
 .task-form button[type="submit"] {
   border-color: transparent;
   color: var(--t3-primary-foreground);
@@ -515,25 +321,14 @@ button:active:not(:disabled) {
   flex-direction: column;
   height: var(--drawer-closed-height);
   max-height: calc(100dvh - var(--header-bottom));
-  border: 1px solid color-mix(in srgb, var(--overseer-sheet-border), transparent var(--drawer-dock));
+  border: 1px solid var(--overseer-sheet-border);
   border-bottom: 0;
   border-radius: 1.5rem 1.5rem 0 0;
   background: var(--t3-thread-canvas);
-  box-shadow: 0 -10px 36px
-    color-mix(in srgb, var(--t3-drawer-shadow), transparent var(--drawer-dock));
-  transition: height 260ms var(--t3-ease-drawer);
-}
-.chat-drawer[data-dragging] {
-  transition: none;
+  box-shadow: 0 -10px 36px var(--t3-drawer-shadow);
 }
 .chat-drawer[data-open="true"] {
   --grip-height: 52px;
-}
-.chat-drawer[data-detent="open"] {
-  height: 76dvh;
-}
-.chat-drawer[data-detent="maximized"] {
-  height: calc(100dvh - var(--header-bottom));
 }
 .chat-drawer__toggle {
   display: grid;
@@ -639,9 +434,6 @@ button:active:not(:disabled) {
 .chat-drawer:not([data-dragging]) .thread-feed[aria-hidden="true"] {
   visibility: hidden;
   pointer-events: none;
-}
-.chat-drawer[data-open="false"] .task-form textarea {
-  max-height: 2.5rem;
 }
 .chat-drawer[data-open="false"] :is(#action-approval-root, #draft-card-root) {
   display: none;
@@ -767,7 +559,16 @@ button:active:not(:disabled) {
 .usage-panel {
   display: none;
 }
-:root[data-panel="sessions"] #sessions-panel:not([hidden]),
+:root[data-panel="sessions"] #sessions-panel:not([hidden]) {
+  position: fixed;
+  z-index: 73;
+  inset: 0;
+  display: block;
+  padding: env(safe-area-inset-top) max(12px, env(safe-area-inset-right))
+    max(20px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+  overflow: auto;
+  overscroll-behavior: contain;
+}
 :root[data-panel="settings"] #settings-panel:not([hidden]),
 :root[data-panel="plugins"] .plugins-panel,
 :root[data-panel="standing"] .standing-panel,
@@ -786,16 +587,6 @@ button:active:not(:disabled) {
   display: block;
   overflow: auto;
 }
-.section-heading,
-.section-actions {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.5rem;
-}
-.section-heading > div:first-child {
-  flex: 1;
-}
 .section-heading p {
   margin: 0.25rem 0 0;
   color: var(--t3-foreground-secondary);
@@ -809,9 +600,6 @@ button:active:not(:disabled) {
 .session-item {
   border-bottom: 1px solid var(--t3-border);
   padding: 0.65rem 0;
-}
-.session-item[data-selected="true"] {
-  background: var(--t3-thread-selected);
 }
 .session-item[data-selected="true"] .session-row {
   color: var(--t3-thread-selected-foreground);
@@ -1027,7 +815,7 @@ button:active:not(:disabled) {
 }
 .call-output-popup .route-check {
   margin-inline-start: auto;
-  color: var(--overseer-resume-glass-accent);
+  color: var(--halo-accent);
 }
 
 #camera-sheet {
@@ -1105,10 +893,6 @@ button:active:not(:disabled) {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  :root,
-  .chat-drawer:not([hidden]),
-  .voice-stage .voice-toggle,
-  #resume-last-thread,
   .task-form,
   .task-form .composer-action,
   #jump-latest:not([hidden]) {
@@ -1129,7 +913,7 @@ button:active:not(:disabled) {
 #settings-panel :is(.call-location-setting, .plugins-setting) {
   margin-top: 12px;
   padding-top: 10px;
-  border-top: 1px solid var(--glass-edge);
+  border-top: 1px solid var(--halo-line);
   font-size: 15px;
 }
 :is(.call-location-setting, .plugins-setting) :is(label, button) {
@@ -1148,24 +932,29 @@ button:active:not(:disabled) {
 }
 :is(.call-location-setting, .plugins-setting) button::after {
   content: "›";
-  color: var(--glass-secondary);
+  color: var(--halo-muted);
   font-size: 21px;
 }
 :is(.call-location-setting, .plugins-setting) small {
-  color: var(--glass-secondary);
+  color: var(--halo-muted);
   padding-bottom: 6px;
 }
 .call-location-setting input {
   order: 1;
 }
 #sessions-panel .session-item .session-row {
+  width: 100%;
+  min-height: 44px;
+  margin-bottom: 6px;
   padding: 0;
-  color: var(--glass-ink);
-  font-size: 15px;
+  color: inherit;
+  background: transparent;
+  border: 0;
+  font-size: 17px;
 }
-#sessions-panel .session-item .session-row span {
-  color: var(--glass-secondary);
-  font-size: 13px;
+#sessions-panel .session-row span {
+  color: var(--halo-muted);
+  font-size: 14px;
 }
 #sessions-panel .session-actions {
   justify-content: start;
@@ -1176,19 +965,14 @@ button:active:not(:disabled) {
 }
 #sessions-panel #delete-all-sessions {
   float: right;
+  color: var(--halo-red);
+}
+#settings-version:not(:empty) {
+  display: block;
+  margin: auto 12px 0;
+  padding-top: 20px;
+  font-size: 12px;
 }
 :root[data-platform="ipad"] .task-form textarea {
   font-size: 1rem;
-}
-
-@media (min-width: 44rem) {
-  :root[data-platform="ipad"] .chat-drawer:not([hidden]) {
-    width: min(52rem, calc(100% - 2rem));
-    margin-inline: auto;
-  }
-
-  :root[data-platform="ipad"] .chat-drawer__content {
-    --drawer-content-left: 1.25rem;
-    --drawer-content-right: 1.25rem;
-  }
 }

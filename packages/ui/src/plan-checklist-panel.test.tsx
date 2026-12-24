@@ -97,7 +97,6 @@ test("does not render when no session is active and handles empty plans", () => 
 
 test("plan checklist CSS is theme-aware with native controls and no hardcoded colors", async () => {
   const css = await Bun.file(new URL("./plan-checklist-panel.css", import.meta.url)).text();
-  expect(css).toContain("color-scheme: light dark");
   expect(css).toContain("var(--t3-foreground)");
   expect(css).toContain("var(--t3-input)");
   expect(css).toContain("var(--t3-input-border)");

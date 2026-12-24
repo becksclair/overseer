@@ -171,7 +171,7 @@ export async function proveCamera({ app, page, selectQaSession, useTheme }) {
   const fps = process.argv.includes("--admin-30fps") ? 30 : 10;
   await page.addInitScript(installPageStandIns, fps);
   await page.reload();
-  await page.getByRole("button", { name: "Open session history" }).click();
+  await page.getByRole("button", { name: "Sessions", exact: true }).click();
   await selectQaSession(page, true);
 
   const startCall = async () => {

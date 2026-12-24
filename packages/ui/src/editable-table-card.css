@@ -1,5 +1,4 @@
 .editable-table-card {
-  color-scheme: light dark;
   display: flex;
   flex-direction: column;
   gap: 0.55rem;
@@ -61,7 +60,6 @@
 }
 
 .editable-table-card input[type="text"] {
-  color-scheme: light dark;
   box-sizing: border-box;
   width: 100%;
   min-width: 6rem;
@@ -80,7 +78,6 @@
 
 .editable-table-card .editable-table-card__actions button,
 .editable-table-card .editable-table-card__remove {
-  color-scheme: light dark;
   box-sizing: border-box;
   display: inline-flex;
   align-items: center;

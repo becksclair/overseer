@@ -25,7 +25,12 @@ export {
   DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from "./dropdown-menu.tsx";
-export { animatePane, revealPane } from "./workspace-motion.ts";
+export {
+  AppearanceToggle,
+  HaloNavigation,
+  onAppearanceChoice,
+  type Appearance,
+} from "./halo-shell.tsx";
 export {
   VoiceOrb,
   isPointInsideOrb,
