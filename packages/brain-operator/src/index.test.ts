@@ -1200,6 +1200,44 @@ describe("brain operator", () => {
     expect(next.at(-1)?.kind).toBe("completed");
   });
 
+  test("the next prompt says once that the owner cancelled the request before it", async () => {
+    const fixture = startCodexSseFixture();
+    const transcripts = memoryTranscripts(fixture);
+    const before = await setup({ fixture, transcripts: transcripts.store });
+    const cancelled = () =>
+      transcripts.commits
+        .filter(({ record }) => record.kind === "admission")
+        .map(({ record }) => /owner cancelled the request before this one/.test(record.payload));
+    fixture.pace(100);
+    let events = await subscribe(before.operator);
+    const cancelRun = async (commandId: string, stopThread?: true) => {
+      const started = fixture.nextRequest();
+      await before.operator.dispatch({ kind: "prompt", text: "email me", commandId });
+      await started;
+      await before.operator.dispatch({
+        kind: "abort",
+        commandId: `${commandId}-abort`,
+        ...(stopThread && { stopThread }),
+      });
+      expect((await untilTerminal(events)).at(-1)?.kind).toBe("cancelled");
+    };
+    // An abort that is not the owner's own says nothing about what they want.
+    await cancelRun("c1");
+    await cancelRun("c2", true);
+    expect(cancelled()).toEqual([false, false]);
+    await before.manager.close();
+
+    fixture.pace(0);
+    const after = await setup({ fixture, transcripts: transcripts.store });
+    const operator = await after.manager.bind(before.operator.target);
+    events = await subscribe(operator);
+    for (const commandId of ["c3", "c4"]) {
+      await operator.dispatch({ kind: "prompt", text: "something else", commandId });
+      while ((await untilTerminal(events)).at(-1)?.kind !== "completed");
+    }
+    expect(cancelled()).toEqual([false, false, true, false]);
+  });
+
   test("a queued prompt runs as its own turn after the current one", async () => {
     const { fixture, operator } = await setup();
     fixture.pace(20);
@@ -3867,6 +3905,21 @@ describe("Fireworks foreground Brain", () => {
       expect(calls).toHaveLength(0);
     },
   );
+
+  test("a stopped desktop run is not recorded as cancelled by the owner", async () => {
+    const { operator, fixture, transcripts, run } = await desktopSetup();
+    const started = Promise.withResolvers<void>();
+    fixture.inspect(() => {
+      started.resolve();
+      return new Response(new ReadableStream());
+    });
+    const result = run();
+    await started.promise;
+    await operator.dispatch({ kind: "abort", commandId: "stop", stopThread: true });
+    expect((await result).at(-1)?.kind).toBe("cancelled");
+    const stop = transcripts.commits.find(({ record }) => record.kind === "abort");
+    expect(JSON.parse(stop!.record.payload)).toEqual({ commandId: "stop" });
+  });
 
   test("desktop does not resend once an answer has started", async () => {
     const { fixture, calls, run } = await desktopSetup();
