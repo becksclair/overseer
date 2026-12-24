@@ -103,6 +103,42 @@ describe("createCameraIdentityRuntime", () => {
     runtime.stop();
   });
 
+  test("reports a faint face as a place to look at and never compares it", async () => {
+    const faint = { xMin: 0.4, yMin: 0.4, xMax: 0.5, yMax: 0.55 };
+    const looks: unknown[] = [];
+    let embedCalls = 0;
+    const runtime = createCameraIdentityRuntime({
+      loadModels: async () => ({ embedderBytes: new Uint8Array([4, 5, 6]) }),
+      loadOwnerProfile: async () => OWNER_PROFILE,
+      sendIdentityHint: async () => ({ accepted: true }),
+      looked: ({ faces }) => looks.push(faces),
+      createDetector: async () => ({
+        detect: () => ({ faces: [], faint: [faint] }),
+        follow: () => {},
+        close: () => {},
+      }),
+      createEmbedder: async () => ({
+        model: OWNER_PROFILE.model,
+        embed: async () => {
+          embedCalls += 1;
+          return [1, 0, 0, 0];
+        },
+      }),
+      captureFrame: () => ({
+        source: {},
+        width: 160,
+        height: 120,
+        readRgba: () => new Uint8ClampedArray(160 * 120 * 4),
+      }),
+    });
+    runtime.start({ cameraId: "cam-11111111", video: {} as HTMLVideoElement });
+    await flushMicrotasks();
+    for (const atMs of [100, 600, 1_100]) expect(await runtime.step(atMs)).toBeNull();
+    expect(looks).toEqual([[faint], [faint], [faint]]);
+    expect(embedCalls).toBe(0);
+    runtime.stop();
+  });
+
   test("invokes local owner gate and emits coarse position hint in a group", async () => {
     let clockMs = 1_000;
     let rgbaReads = 0;

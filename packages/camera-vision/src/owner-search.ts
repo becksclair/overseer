@@ -301,6 +301,8 @@ export function createOwnerSearch(input: {
 
   /** The next view to pass, or to look at once it has passed them all. */
   function goOn() {
+    // Where it stopped for a face, that face had its time.
+    sweep = distinct(sweep, visited, magnification);
     const passes = sweep.length > 0;
     if (!passes && !again) {
       // With stops, all heights in one direction come together, so it crosses the room only once.

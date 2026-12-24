@@ -317,6 +317,17 @@ describe("looking for the owner", () => {
     expect(guests).toEqual([]);
   });
 
+  test("gives a guest at the last view it passes one look, not two in a row", () => {
+    const { heads } = simulate({ people: [{ pan: 140, tilt: 20, owner: false }] });
+    let since = 0;
+    const looks = heads.map((head, i) => {
+      const from = heads[since]!;
+      if (Math.max(Math.abs(head.pan - from.pan), Math.abs(head.tilt - from.tilt)) > 1) since = i;
+      return i - since;
+    });
+    expect(Math.max(...looks)).toBeLessThan(2500);
+  });
+
   test("finds a face that a turning camera does not see", () => {
     for (const pan of [-110, -40, 30, 90])
       expect(simulate({ blurred: true, people: [{ pan, tilt: 5, owner: true }] }).end).toBe(
