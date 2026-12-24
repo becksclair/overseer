@@ -290,10 +290,12 @@ export async function proveCamera({ app, page, selectQaSession, useTheme }) {
     await delay(4000);
     const baseline = await metrics();
     await page.evaluate(() => window.admin.start());
-    const mark = page.locator(".owner-mark:visible");
+    const mark = page.locator(".owner-mark:not(.owner-mark--neutral):visible");
+    const others = page.locator(".owner-mark--neutral:visible");
     await mark.waitFor({ state: "visible", timeout: 10000 });
     await delay(4000);
     const solo = await metrics();
+    assert.equal(await others.count(), 0, "the owner's face must have only the owner's mark");
     await shot("admin-solo");
     await page.evaluate(() => {
       window.adminScene = "group";
@@ -306,6 +308,7 @@ export async function proveCamera({ app, page, selectQaSession, useTheme }) {
       JSON.stringify({ start, baseline, solo, group }, null, 2),
     );
     await mark.waitFor({ state: "visible", timeout: 3000 });
+    assert.equal(await others.count(), 2, "both other faces must have a neutral mark");
     await shot("admin-group");
     const alignment = await mark.evaluate((node) => {
       const video = document.querySelector("#camera-preview");
@@ -319,7 +322,8 @@ export async function proveCamera({ app, page, selectQaSession, useTheme }) {
       const dy =
         bounds.top +
         bounds.height / 2 -
-        (view.top + view.height / 2 + (0.45 - 0.5) * scale * video.videoHeight);
+        // The face is 0.56 of the picture high, and the middle of the square is 0.1 of that higher.
+        (view.top + view.height / 2 + (0.45 - 0.056 - 0.5) * scale * video.videoHeight);
       return {
         separate: node.parentElement === video.parentElement && !video.contains(node),
         input: window.cameraSender.track === video.srcObject.getVideoTracks()[0],
@@ -391,6 +395,7 @@ export async function proveCamera({ app, page, selectQaSession, useTheme }) {
         3 * (1 + Math.ceil((unmatched.at - negativeStart.at) / 500)),
     );
     assert((await mark.count()) === 0);
+    assert.equal(await others.count(), 3, "nobody matches, so every face has a neutral mark");
     await page.evaluate(async () => {
       window.adminScene = undefined;
       await window.admin.stop();

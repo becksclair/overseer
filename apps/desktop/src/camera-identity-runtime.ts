@@ -48,8 +48,13 @@ export interface CameraIdentityStartInput {
 
 export interface CameraIdentityRuntimePorts {
   showTrack?(observation: OwnerTrackObservation): void;
-  /** One picture was checked. `faces` are all in it, whoever they are, also the faint ones. */
-  looked?(look: { capturedAtMs: number; faces: FaceBox[] }): void;
+  /** One picture was checked. `faces` are all in it, whoever they are, and `faint` may be some. */
+  looked?(look: {
+    sequence: number;
+    capturedAtMs: number;
+    faces: FaceBox[];
+    faint: readonly FaceBox[];
+  }): void;
   loadModels(): Promise<IdentityModelAssets>;
   loadOwnerProfile(): Promise<OwnerEmbedding | null>;
   sendIdentityHint(input: {
@@ -190,11 +195,17 @@ export function createCameraIdentityRuntime(
       if (token !== runToken) return null;
       detecting = false;
       if (revision !== sourceRevision) return null;
+      const picked = decoded?.sequence ?? ++sequence;
       if (profile && embedder)
-        ports.looked?.({ capturedAtMs, faces: [...faces.map(({ faceBox }) => faceBox), ...faint] });
+        ports.looked?.({
+          sequence: picked,
+          capturedAtMs,
+          faces: faces.map(({ faceBox }) => faceBox),
+          faint,
+        });
       const frame = {
         generation: token,
-        sequence: decoded?.sequence ?? ++sequence,
+        sequence: picked,
         capturedAtMs,
         atMs,
         boxes: faces.length >= DETECTOR_LIMIT ? [] : faces.map((f) => f.faceBox),

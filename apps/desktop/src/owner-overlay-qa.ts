@@ -29,7 +29,7 @@ const p95 = (xs: number[]) =>
 
 async function adminExercise(fps: number) {
   const video = document.querySelector<HTMLVideoElement>("#camera-preview")!;
-  const paint = bindOwnerOverlay(video);
+  const overlay = bindOwnerOverlay(video);
   const assets = await window.overseer.camera.identityModels();
   if (!assets.embedderBytes) throw Error("Supply the local face models to desktop QA");
   const detector = createOwnerDetector();
@@ -110,8 +110,9 @@ async function adminExercise(fps: number) {
         return unmatched ? value.map((n) => -n) : value;
       },
     }),
+    looked: ({ capturedAtMs, faces }) => overlay.showFaces(capturedAtMs, faces),
     showTrack(o) {
-      paint(o);
+      overlay.showOwner(o);
       if (!o.box) {
         if (visible && o.loss) lossesDuringVisibility.push(o.loss);
         if (!visible && requested) lostMs = performance.now() - requested;
