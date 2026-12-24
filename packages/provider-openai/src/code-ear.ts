@@ -211,6 +211,7 @@ function signsIn(
   let singles = 0;
   let digits = 0;
   let capitals = false;
+  let spelt = false;
   let span: [number, number] | undefined;
   const end = () => {
     // Counting to two, a time or a house number is not a code. "RES 408" is.
@@ -227,6 +228,7 @@ function signsIn(
     singles = 0;
     digits = 0;
     capitals = false;
+    spelt = false;
     span = undefined;
   };
   const joined = (index: number) => /^[\s-]*$/u.test(between(text, matches, index));
@@ -246,11 +248,12 @@ function signsIn(
     if (codes && spelling?.spelled) {
       const { letters, spelled, used } = spelling;
       // "See you at nine. N for November, four five": the nine is no part of it.
-      if (index && !capitals && SENTENCE_END.test(between(text, matches, index - 1))) end();
+      if (index && !spelt && SENTENCE_END.test(between(text, matches, index - 1))) end();
       include(index, used);
       // "C for Karl" may be either letter.
       run.push({ sign: signOf(spelled.letter), loose: spelled.letter !== letters.at(-1) });
       capitals = true;
+      spelt = true;
       index += used - 1;
       continue;
     }
@@ -303,6 +306,12 @@ const PASSED_OVER = /^(?:dash|hyphen|gui[oó]n|u[hm]+|e[hm]+|erm?|m+|hm+)$/iu;
  * beside letters.
  */
 export function writtenCodes(text: string, least = 4): string[] {
+  // "5WV for Bravo" may be 5WB misheard, and "DNI de Marta" is no part of a code.
+  return [...new Set([...readings(text, least, false), ...readings(text, least, true)])];
+}
+
+/** `corrects`: a word may correct the last of several letters written together. */
+function readings(text: string, least: number, corrects: boolean): string[] {
   // A redacted name ends a code. "[laugh]" does not.
   const spoken = text.replaceAll("[REDACTED]", ". ").replace(/\[[^\]]*\]/gu, " ");
   const matches = tokenize(spoken, false);
@@ -327,7 +336,10 @@ export function writtenCodes(text: string, least = 4): string[] {
   };
   for (let index = 0; index < tokens.length; index += 1) {
     const word = matches[index]![0];
-    const spelling = lettersAt(matches, index);
+    let spelling = lettersAt(matches, index);
+    const { letters: together = "", spelled: by } = spelling ?? {};
+    if (!corrects && by && together.length > 1 && !together.endsWith(by.letter))
+      spelling = { letters: together, used: 1 };
     // "The full one's 300" is not 1300.
     const owns = tokens[index] === "one" && /^['’]\p{L}/u.test(between(spoken, matches, index));
     const number = owns || (spelling?.used ?? 1) > 1 ? undefined : numberAt(tokens, index, joined);
@@ -346,7 +358,7 @@ export function writtenCodes(text: string, least = 4): string[] {
     if (SENTENCE_END.test(between(spoken, matches, index))) end();
   }
   end();
-  return [...new Set(codes)];
+  return codes;
 }
 
 /**
