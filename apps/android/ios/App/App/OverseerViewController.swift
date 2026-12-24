@@ -27,6 +27,9 @@ final class OverseerViewController: CAPBridgeViewController {
     bridge?.registerPluginInstance(audio)
     bridge?.registerPluginInstance(media)
     bridge?.registerPluginInstance(liveCamera)
+    OwnerAlerts.shared.onOpen = { [weak device] in
+      device?.notifyListeners("phoneInboxAction", data: [:])
+    }
     device.audio = audio
     media.audio = audio
     liveCamera.audio = audio
@@ -48,6 +51,7 @@ final class OverseerViewController: CAPBridgeViewController {
   }
 
   func background() {
+    OwnerAlerts.shared.background()
     liveCamera.stopFromSystem("backgrounded")
     device.foreground = false
     device.locality.cancel()
@@ -156,6 +160,7 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
     "unsubscribePluginEvent", "installPlugin", "uninstallPlugin", "setPluginEnabled",
     "setPluginPermission", "startPluginOAuth", "disconnectPluginOAuth", "upsertPluginMarketplace",
     "removePluginMarketplace", "refreshPluginMarketplace", "openExternalUrl", "getUsage", "setAppearance",
+    "consumePhoneInboxAction",
   ])
   weak var audio: CallAudio?
   @MainActor var foreground = true
@@ -223,6 +228,7 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
           control?.close()
           control = nil
           try Enrollment.remove()
+          OwnerAlerts.shared.clear()
         }
         call.resolve(["revoked": true])
       } catch { call.fail(error) }
@@ -401,6 +407,12 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
         }
       bridge?.viewController?.view.window?.overrideUserInterfaceStyle = style
       call.resolve()
+    }
+  }
+
+  @objc func consumePhoneInboxAction(_ call: CAPPluginCall) {
+    Task { @MainActor in
+      call.resolve(["target": OwnerAlerts.shared.consume() ?? NSNull()])
     }
   }
 

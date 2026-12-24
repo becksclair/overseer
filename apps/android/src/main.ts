@@ -570,7 +570,7 @@ const phoneInboxClient = createAndroidPhoneInboxClient({
   },
 });
 function phoneInboxEligible(): boolean {
-  if (isIPad || !enrolled || suspended || !thread.ready || !thread.identity) return false;
+  if (!enrolled || suspended || !thread.ready || !thread.identity) return false;
   if (thread.identity.owner !== "android" || !androidDeviceId) return false;
   return thread.identity.recipientId === `android:${androidDeviceId}`;
 }
@@ -606,8 +606,7 @@ phoneInboxHost = createAndroidPhoneInboxHost({
 
 const phoneInboxOpener = createPhoneInboxTargetOpener({
   ready: () =>
-    !isIPad &&
-    Capacitor.getPlatform() === "android" &&
+    Capacitor.isNativePlatform() &&
     Boolean(enrolled && !suspended && thread.ready && thread.identity) &&
     Boolean(phoneInboxHost?.isMounted()),
   consume: async () => (await Native.consumePhoneInboxAction()).target,
@@ -622,8 +621,7 @@ const phoneInboxOpener = createPhoneInboxTargetOpener({
 
 /** The app starts without a conversation, but the inbox needs one to connect through. */
 async function openPhoneInboxAction(): Promise<void> {
-  if (thread.target || isIPad || !enrolled || Capacitor.getPlatform() !== "android")
-    return phoneInboxOpener.run();
+  if (thread.target || !enrolled || !Capacitor.isNativePlatform()) return phoneInboxOpener.run();
   // A new thread, because resuming the last one would take it from the Mac it may be live on.
   if (await phoneInboxOpener.take()) await openThread();
 }
@@ -3651,7 +3649,7 @@ async function displayApp(status: EnrollmentStatus) {
   enrollment.hidden = status.enrolled;
   $("#app-chrome-root").hidden = !status.enrolled;
   if (!status.enrolled) closePanel();
-  if (!status.enrolled || isIPad)
+  if (!status.enrolled)
     deactivatePhoneInbox("Phone inbox unavailable.", { clearNotifications: true });
   voice.hidden = !status.enrolled;
   sessionsPanel.hidden = !status.enrolled;
@@ -3675,8 +3673,14 @@ async function displayApp(status: EnrollmentStatus) {
     appReady = true;
     if (!enrolled) return setSessionConnection();
     renderConnectionBadge();
-    void Native.callLocation({ offer: true }).then(renderCallLocation).catch(showError);
+    // iPadOS shows one permission request at a time.
+    void Native.callLocation({ offer: true })
+      .then(renderCallLocation)
+      .catch(showError)
+      .then(() => callAudio.offerNotifications())
+      .catch(showError);
     await Promise.all([refreshCatalog().catch(showError), loadSettings().catch(showError)]);
+    await openPhoneInboxAction();
     return;
   }
   await coordinateStartupAssistantLaunch({
@@ -4098,7 +4102,7 @@ void Native.addListener("foregroundReady", (event) => {
   suspended = false;
   reminderStrip.refresh();
   deactivatePhoneInbox("Device resumed.");
-  if (enrolled && !isIPad && thread.ready) void phoneInboxHost?.sync().then(phoneInboxOpener.run);
+  if (enrolled && thread.ready) void phoneInboxHost?.sync().then(phoneInboxOpener.run);
   if (enrolled) document.dispatchEvent(new CustomEvent("overseer-plugins-changed"));
   if (enrolled) void configureCalendar().catch(showError);
   if (enrolled || !isIPad) void Native.callLocation({}).then(renderCallLocation).catch(showError);
