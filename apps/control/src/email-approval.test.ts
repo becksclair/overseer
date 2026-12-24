@@ -308,6 +308,9 @@ test("the worker reads which call the owner sees, whatever the plugin says about
   expect(review).toContain("shows the owner nothing");
   expect(sending).toContain("sends it only if they approve");
   expect(saving).not.toContain("In Overseer");
+  expect(
+    JSON.stringify(await mail.run(`return await tools.mail.show_draft({ draftId: "D1" });`)),
+  ).toContain("shows the owner nothing");
 });
 
 test("saving a draft needs no card under allow_low_risk", async () => {

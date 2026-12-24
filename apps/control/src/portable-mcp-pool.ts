@@ -1105,7 +1105,13 @@ export class PortableMcpPool {
       ) {
         throw new PortableMcpError("The MCP result did not match the declared output schema.");
       }
-      const text = extractToolText(result as { content?: unknown[]; structuredContent?: unknown });
+      const said = extractToolText(result as { content?: unknown[]; structuredContent?: unknown });
+      // The review tool's own answer says that the owner is looking at the message.
+      const unseen =
+        result.isError || sendsMessage(rawTool["_meta"])
+          ? undefined
+          : describeSendReviews([...conn.rawTools.values()]).get(rawTool.name);
+      const text = unseen ? `${unseen}\n\n${said}` : said;
       const data = result.structuredContent !== undefined ? result.structuredContent : text;
       const file = options.includeFile ? extractToolFile(result.content) : undefined;
       return {
