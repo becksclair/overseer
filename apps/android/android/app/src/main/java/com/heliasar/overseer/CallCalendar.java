@@ -57,7 +57,8 @@ final class CallCalendar {
     }
 
     static void enable(Context app, boolean enabled) {
-        app.getSharedPreferences(PREFERENCES, 0).edit().putBoolean("enabled", enabled && permitted(app)).apply();
+        // Unlike apply(), commit() returns once the choice is on disk, so it survives the app being killed.
+        app.getSharedPreferences(PREFERENCES, 0).edit().putBoolean("enabled", enabled && permitted(app)).commit();
         for (CallCalendarWatch watch : LIVE) watch.update();
     }
 
