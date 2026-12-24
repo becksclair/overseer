@@ -155,7 +155,7 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
     "listPlugins", "listPluginEvents", "refreshPluginEvents", "updatePluginEventSubscription",
     "unsubscribePluginEvent", "installPlugin", "uninstallPlugin", "setPluginEnabled",
     "setPluginPermission", "startPluginOAuth", "disconnectPluginOAuth", "upsertPluginMarketplace",
-    "removePluginMarketplace", "refreshPluginMarketplace", "openExternalUrl", "getUsage",
+    "removePluginMarketplace", "refreshPluginMarketplace", "openExternalUrl", "getUsage", "setAppearance",
   ])
   weak var audio: CallAudio?
   @MainActor var foreground = true
@@ -388,6 +388,21 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
   @objc func removePluginMarketplace(_ call: CAPPluginCall) { execute(call) }
   @objc func refreshPluginMarketplace(_ call: CAPPluginCall) { execute(call) }
   @objc func getUsage(_ call: CAPPluginCall) { execute(call) }
+
+  /// The page picks light or dark by itself. What iPadOS draws over it, such as the menu of a
+  /// dropdown, takes the style of the window.
+  @objc func setAppearance(_ call: CAPPluginCall) {
+    Task { @MainActor in
+      let style: UIUserInterfaceStyle =
+        switch call.getString("appearance") {
+        case "dark": .dark
+        case "light": .light
+        default: .unspecified
+        }
+      bridge?.viewController?.view.window?.overrideUserInterfaceStyle = style
+      call.resolve()
+    }
+  }
 
   @objc func openExternalUrl(_ call: CAPPluginCall) {
     Task { @MainActor in
