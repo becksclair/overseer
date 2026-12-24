@@ -63,16 +63,24 @@ export function createSceneJudge(options: {
 /** Follows a call and says, at each look, whether it is over and whether it can be hung up. */
 export function followScene(judge: SceneJudge, askAfterMs = HANG_UP_AFTER_MS) {
   let judged: { since: number; over: boolean } | undefined;
+  let busyAt = 0;
   return async (trace: readonly VoiceEvent[], now: number, working: boolean) => {
     const said = saidOn(trace);
     const both = new Set(said.map(({ role }) => role)).size === 2;
-    const since = trace.findLast(({ type }) =>
+    const spokeAt = trace.findLast(({ type }) =>
       type.endsWith("session.output_transcript.delta"),
     )?.at;
-    if (since === undefined || !both || working) return { both, over: false, hangUp: false };
+    if (working) busyAt = now;
+    if (spokeAt === undefined || !both || working) return { both, over: false, hangUp: false };
+    // Work that has just ended leaves her something to say.
+    const since = Math.max(spokeAt, busyAt);
     const quiet = now - since;
     if (quiet < Math.min(askAfterMs, HANG_UP_AFTER_MS)) return { both, over: false, hangUp: false };
-    if (judged?.since !== since) judged = { since, over: await judge(said) };
+    if (judged?.since !== since) {
+      judged = { since, over: await judge(said) };
+      // Somebody may have spoken while the model was asked, which only the next look can tell.
+      return { both, over: judged.over, hangUp: false };
+    }
     return { both, over: judged.over, hangUp: judged.over && quiet >= HANG_UP_AFTER_MS };
   };
 }

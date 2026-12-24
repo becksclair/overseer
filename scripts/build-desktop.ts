@@ -230,6 +230,7 @@ export async function buildDesktopMainArtifacts(
 ): Promise<void> {
   const outputRoot = resolve(outputRootInput);
   await mkdir(outputRoot, { recursive: true });
+  await rm(join(outputRoot, BUILT_FROM), { force: true });
   if (process.platform === "darwin") {
     const source = resolve(projectRoot, "apps/desktop/native/mac-location");
     const helper = resolve(outputRoot, "Overseer Location.app");
@@ -385,7 +386,6 @@ export async function buildDesktopArtifacts(outputs: DesktopBuildOutputs): Promi
   const outputRoot = resolve(outputs.outputRoot);
   const rendererOutputRoot = resolve(outputs.rendererOutputRoot ?? outputRoot);
   await mkdir(outputRoot, { recursive: true });
-  await rm(join(outputRoot, BUILT_FROM), { force: true });
   if (rendererOutputRoot !== outputRoot) {
     await mkdir(rendererOutputRoot, { recursive: true });
   }

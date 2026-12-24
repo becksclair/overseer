@@ -21,7 +21,25 @@ test("hangs up once a finished call has been quiet for long enough to do it hers
   expect(await follow(goodbye, 5_000, false)).toMatchObject({ both: true, hangUp: false });
   expect(asked).toBe(0);
   const later = 2_000 + HANG_UP_AFTER_MS;
-  expect(await follow(goodbye, later, false)).toMatchObject({ over: true, hangUp: true });
+  expect(await follow(goodbye, later, false)).toMatchObject({ over: true, hangUp: false });
+  expect(await follow(goodbye, later + 250, false)).toMatchObject({ over: true, hangUp: true });
+  expect(asked).toBe(1);
+});
+
+test("somebody who speaks up while the model is asked keeps the call", async () => {
+  const follow = followScene(async () => true);
+  expect(await follow(goodbye, 20_000, false)).toMatchObject({ hangUp: false });
+  const more = [...goodbye, them(20_100, "Oh wait, one more thing.")];
+  expect(await follow(more, 20_250, false)).toMatchObject({ over: false, hangUp: false });
+});
+
+test("work that outlasts the goodbye leaves her time to say what came of it", async () => {
+  const follow = followScene(async () => true);
+  await follow(goodbye, 30_000, true);
+  for (const now of [30_250, 35_000, 41_000])
+    expect(await follow(goodbye, now, false)).toMatchObject({ over: false, hangUp: false });
+  await follow(goodbye, 42_000, false);
+  expect(await follow(goodbye, 42_250, false)).toMatchObject({ hangUp: true });
 });
 
 test("a quiet call that is not over stays up, and is asked about once for each silence", async () => {

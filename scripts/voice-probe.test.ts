@@ -1,8 +1,18 @@
 import { expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { misread } from "../packages/provider-openai/src/code-ear.ts";
 import { sameWords, spelled } from "./performed-lines.ts";
 import { codeSet } from "./spoken-code-set.ts";
-import { parseSpec, wordingOf, worthGoingOn, type Reading } from "./voice-probe.ts";
+import {
+  digest,
+  parseSpec,
+  persistently,
+  wordingOf,
+  worthGoingOn,
+  type Reading,
+} from "./voice-probe.ts";
 
 test("a seed always gives the same codes, and another one gives others", () => {
   expect(codeSet("en", 7)).toEqual(codeSet("en", 7));
@@ -73,4 +83,49 @@ test("a spec needs a persona, a brief and lines", () => {
     { ...spec, lines: [{ text: "a", says: 1 }] },
   ])
     expect(() => parseSpec(bad)).toThrow("A probe");
+});
+
+test("a code whose digits cannot be checked is refused", () => {
+  const spec = { persona: "kate-public", brief: "Call." };
+  for (const code of ["12", "B7", "AB12"])
+    for (const field of ["says", "code"])
+      expect(() => parseSpec({ ...spec, lines: [{ text: "Hello?", [field]: code }] })).toThrow(
+        "cannot check",
+      );
+});
+
+test("a busy recogniser is asked again, but not for ever", async () => {
+  let asked = 0;
+  const busyFor = (times: number) => () =>
+    (asked += 1) > times ? Promise.resolve("heard") : Promise.reject(new Error("HTTP 429"));
+  expect(await persistently(busyFor(2), 1)).toBe("heard");
+  asked = 0;
+  await expect(persistently(busyFor(9), 1)).rejects.toThrow("HTTP 429");
+  expect(asked).toBe(4);
+});
+
+test("codes that came out wrong before still fail when they are not paid for again", async () => {
+  const home = await mkdtemp(join(tmpdir(), "voice-probe-"));
+  try {
+    const run = async (wrong: number) => {
+      const counted = {
+        wording: wordingOf("kate-public"),
+        spec: digest(codeSet("en", 7_000)),
+        codes: 15,
+        wrong,
+        evidence: "before",
+      };
+      await Bun.write(join(home, ".overseer/voice-probes.jsonl"), `${JSON.stringify(counted)}\n`);
+      const child = Bun.spawn(["bun", join(import.meta.dir, "voice-probe.ts"), "--seed", "7"], {
+        env: { ...process.env, HOME: home, OPENAI_API_KEY: "test" },
+        stdout: "pipe",
+      });
+      expect(await new Response(child.stdout).text()).toContain(`${wrong} wrong of 15 before`);
+      return child.exited;
+    };
+    expect(await run(2)).toBe(1);
+    expect(await run(0)).toBe(0);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
 });

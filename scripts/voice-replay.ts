@@ -101,7 +101,7 @@ export function utterances(
   return out;
 }
 
-async function replay(folder: string, out: string, apiKey: string) {
+export async function replay(folder: string, out: string, apiKey: string) {
   const report = JSON.parse(await readFile(join(folder, "report.json"), "utf8")) as {
     voiceEvents?: Word[];
     persona?: { language?: VoiceLocale };
@@ -112,6 +112,15 @@ async function replay(folder: string, out: string, apiKey: string) {
   const words = (report.voiceEvents ?? []).filter(
     ({ type }) => type === "session.output_transcript.delta",
   );
+  // Words that cannot be found in the recording are not checked, which must not pass for clean.
+  if (
+    !words.some(({ transcript }) => transcript) ||
+    words.some(
+      ({ transcript, startMs, endMs }) =>
+        transcript && (startMs === undefined || endMs === undefined),
+    )
+  )
+    throw new Error(`${folder} does not say when each of her words was said, so call again`);
   const locale = resolveVoiceLocale(report.persona?.language);
   const pcm = assistantChannel(await readFile(join(folder, recordings[0]!)));
   const spoken = utterances(words, pausesIn(pcm)).filter(({ said }) => codesIn(said).length);

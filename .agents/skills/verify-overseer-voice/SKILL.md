@@ -42,7 +42,7 @@ Most of a bill is the same call placed again. Before dialling, ask what changed 
 
 - **Probe new wording before calling with it.** One session shows whether she says codes right.
   `bun run voice:probe --persona <kate-public|marta-public>` draws 15 fresh codes from `--seed`.
-  Listen to its `call.wav` too: correct digits can still sound odd.
+  Listen to its `call.wav` too: only digits are checked, not letters, and correct ones can sound odd.
 - **Count once, on the wording that will be merged.** A count says nothing about the next wording.
   `voice:probe --list` shows what was already counted on the current one, and the same codes are not
   paid for twice. Take a `--seed` that was not used for tuning, and `--sessions 8` for 120 codes.

@@ -10,8 +10,11 @@
  * The first session goes alone, and the others are not opened if it fails or gets a third of its
  * codes wrong. The same codes on the same wording are not paid for twice, unless given --again.
  *
+ * Only the digits of a code are checked. Recognisers are poor at single letters, so listen for those.
+ *
  * Nobody here reacts to her, so this only counts codes and lets somebody hear a phrasing. How she
- * handles a person needs a call between two voices. Exit code 1 means a code came out wrong.
+ * handles a person needs a call between two voices. Exit code 1 means a code came out wrong, now or
+ * when it was counted before.
  */
 import { createHash } from "node:crypto";
 import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
@@ -19,10 +22,14 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { callClock } from "../apps/control/src/call-clock.ts";
-import { buildExternalPublicPhoneInstructions } from "../apps/control/src/phone-call-prompt.ts";
+import {
+  buildExternalPublicPhoneInstructions,
+  loadSkyphoneSkills,
+} from "../apps/control/src/phone-call-prompt.ts";
 import { loadBundledPersonas, resolvePersonaVoice } from "../packages/personas/src/index.ts";
 import { resolveVoiceLocale } from "../packages/protocol/src/index.ts";
 import {
+  codesIn,
   createTranscriber,
   misread,
   RECOGNISERS,
@@ -56,6 +63,9 @@ export function parseSpec(value: unknown): ProbeSpec {
     )
   )
     throw new Error("A probe's lines are [{ text, code?, says? }]");
+  for (const code of lines.flatMap((line) => [line.code ?? [], line.says ?? []].flat()))
+    if (!codesIn(spelled(code)).length)
+      throw new Error(`A probe cannot check "${code}": it has too few digits in a row`);
   return { persona, brief, lines } as ProbeSpec;
 }
 
@@ -66,6 +76,9 @@ const LONGEST_TURN_MS = 25_000;
 const AT_ONCE = 4;
 
 const personas = loadBundledPersonas();
+/** Her playbooks say how to read a code back, so a count without them is not about real calls. */
+const skyphoneSkills = await loadSkyphoneSkills();
+if (!skyphoneSkills.length) throw new Error("Her phone playbooks could not be loaded");
 
 function sessionFor({ persona: id, brief }: ProbeSpec) {
   const persona = personas.get(id)!;
@@ -75,13 +88,13 @@ function sessionFor({ persona: id, brief }: ProbeSpec) {
     phoneLine: { martaSurname: "Serrano", kateSurname: "Vance" },
     callDirection: "outbound",
     outboundBrief: brief,
-    skyphoneSkills: [],
-    allowOwnerEscalation: false,
+    skyphoneSkills,
+    allowOwnerEscalation: true,
   });
   return { locale, instructions, voice: resolvePersonaVoice(persona, "openai") };
 }
 
-const digest = (value: unknown) =>
+export const digest = (value: unknown) =>
   createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 16);
 
 /** Changes with anything she is told about how to speak, and with how a code is written for her. */
@@ -113,6 +126,17 @@ const readRecord = async (path: string): Promise<Counted[]> =>
 /** Whether another session on this wording is worth opening. */
 export const worthGoingOn = (readings: readonly Reading[]) =>
   readings.filter(({ wrong }) => wrong).length * 3 < Math.max(1, readings.length);
+
+/** The audio is paid for by now, so a busy recogniser must not lose it. */
+export async function persistently<T>(ask: () => Promise<T>, waitMs = 1_000): Promise<T> {
+  for (let tries = 1; ; tries += 1)
+    try {
+      return await ask();
+    } catch (error) {
+      if (tries === 4) throw error;
+      await Bun.sleep(waitMs * 2 ** tries * (0.5 + Math.random()));
+    }
+}
 
 async function probe(spec: ProbeSpec, evidence: string, apiKey: string): Promise<Reading[]> {
   const extras = paidExtras();
@@ -159,15 +183,15 @@ async function probe(spec: ProbeSpec, evidence: string, apiKey: string): Promise
   const readings = await Promise.all(
     turns.flatMap(({ says, said, clip }) =>
       says
-        ? Promise.all(RECOGNISERS.map((model) => transcribe(model, clip, locale))).then(
-            (heard): Reading => ({
-              says,
-              said,
-              heard,
-              // Either recogniser can drop a digit itself.
-              wrong: heard.every((text) => misread(spelled(says), text).length > 0),
-            }),
-          )
+        ? Promise.all(
+            RECOGNISERS.map((model) => persistently(() => transcribe(model, clip, locale))),
+          ).then((heard): Reading => ({
+            says,
+            said,
+            heard,
+            // Either recogniser can drop a digit itself.
+            wrong: heard.every((text) => misread(spelled(says), text).length > 0),
+          }))
         : [],
     ),
   );
@@ -215,13 +239,14 @@ if (import.meta.main) {
     ".overseer/voice-probe",
     `${new Date().toISOString().replace(/[:.]/gu, "-")}-${crypto.randomUUID().slice(0, 8)}`,
   );
+  let failed = false;
   const todo = specs.filter((spec) => {
     const before = known.find((row) => row.spec === digest(spec));
     if (!before || values.again) return true;
     console.log(`${before.wrong} wrong of ${before.codes} before, kept in ${before.evidence}`);
+    failed ||= before.wrong > 0;
     return false;
   });
-  let failed = false;
   const run = async (spec: ProbeSpec, index: number) => {
     const evidence = join(root, String(index + 1));
     const readings = await probe(spec, evidence, apiKey);
@@ -250,9 +275,13 @@ if (import.meta.main) {
     console.log(`The first session went badly, so the other ${rest.length} were not opened`);
     process.exit(1);
   }
-  for (let from = 0; from < rest.length; from += AT_ONCE)
-    await Promise.all(
+  for (let from = 0; from < rest.length; from += AT_ONCE) {
+    // The sessions beside one that failed are paid for too, so they are finished and counted first.
+    const results = await Promise.allSettled(
       rest.slice(from, from + AT_ONCE).map((spec, index) => run(spec, 1 + from + index)),
     );
+    const broken = results.find((result) => result.status === "rejected");
+    if (broken) throw broken.reason;
+  }
   process.exit(failed ? 1 : 0);
 }

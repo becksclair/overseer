@@ -64,6 +64,65 @@ export async function placeBatch(
   return results;
 }
 
+/** Places the calls as processes of their own, and hangs them all up if it is stopped itself. */
+export async function runBatch(
+  calls: readonly [string, string[]][],
+  command: (options: string[]) => string[],
+  logs: string,
+): Promise<Map<string, boolean | undefined>> {
+  const running = new Set<Bun.Subprocess>();
+  let stopped = false;
+  const stop = () => {
+    stopped = true;
+    for (const child of running) child.kill("SIGTERM");
+  };
+  const place = (label: string, options: string[]): Placed => {
+    if (stopped) return { works: Promise.resolve(false), done: Promise.resolve(false) };
+    const path = join(logs, `${label}.log`);
+    const works = Promise.withResolvers<boolean>();
+    const run = async () => {
+      await using log = await open(path, "w", 0o600);
+      if (stopped) return false;
+      const child = Bun.spawn(command(options), {
+        cwd: projectRoot,
+        stdout: "pipe",
+        stderr: log.fd,
+        // Ctrl+C would otherwise reach a call twice, and cut its own hang-up short.
+        detached: true,
+      });
+      running.add(child);
+      const decoder = new TextDecoder();
+      let output = "";
+      for await (const chunk of child.stdout) {
+        const text = decoder.decode(chunk, { stream: true });
+        output += text;
+        await log.write(text);
+        if (output.includes(BOTH_TALKING)) works.resolve(true);
+      }
+      const good = (await child.exited) === 0;
+      running.delete(child);
+      works.resolve(good);
+      const evidence = /^Evidence: (.*)$/mu.exec(output)?.[1];
+      console.log(`${label}: ${good ? "done" : "FAILED"}. ${evidence ?? path}`);
+      return good;
+    };
+    console.log(`${label}: calling`);
+    const done = run()
+      .catch((error: unknown) => {
+        console.error(`${label}: ${String(error)}`);
+        return false;
+      })
+      .finally(() => works.resolve(false));
+    return { works: works.promise, done };
+  };
+  for (const signal of ["SIGINT", "SIGTERM"] as const) process.on(signal, stop);
+  try {
+    return await placeBatch(calls, place);
+  } finally {
+    for (const signal of ["SIGINT", "SIGTERM"] as const) process.off(signal, stop);
+  }
+}
+
 if (import.meta.main) {
   const [file, separator, ...shared] = process.argv.slice(2);
   if (!file || (separator !== undefined && separator !== "--"))
@@ -75,39 +134,11 @@ if (import.meta.main) {
     new Date().toISOString().replace(/[:.]/gu, "-"),
   );
   await mkdir(logs, { recursive: true });
-  const place = (label: string, options: string[]): Placed => {
-    const path = join(logs, `${label}.log`);
-    const works = Promise.withResolvers<boolean>();
-    const run = async () => {
-      await using log = await open(path, "w", 0o600);
-      const child = Bun.spawn(["bun", "scripts/voice-selftest.ts", ...options, ...shared], {
-        cwd: projectRoot,
-        stdout: "pipe",
-        stderr: log.fd,
-      });
-      const decoder = new TextDecoder();
-      let output = "";
-      for await (const chunk of child.stdout) {
-        const text = decoder.decode(chunk, { stream: true });
-        output += text;
-        await log.write(text);
-        if (output.includes(BOTH_TALKING)) works.resolve(true);
-      }
-      const good = (await child.exited) === 0;
-      works.resolve(good);
-      const evidence = /^Evidence: (.*)$/mu.exec(output)?.[1];
-      console.log(`${label}: ${good ? "done" : "FAILED"}. ${evidence ?? path}`);
-      return good;
-    };
-    console.log(`${label}: calling`);
-    const done = run().catch((error: unknown) => {
-      console.error(`${label}: ${String(error)}`);
-      works.resolve(false);
-      return false;
-    });
-    return { works: works.promise, done };
-  };
-  const results = await placeBatch(calls, place);
+  const results = await runBatch(
+    calls,
+    (options) => ["bun", "scripts/voice-selftest.ts", ...options, ...shared],
+    logs,
+  );
   const left = [...results].filter(([, good]) => good === undefined).map(([label]) => label);
   if (left.length)
     console.error(`The first call never worked, so these were not placed: ${left.join(", ")}`);

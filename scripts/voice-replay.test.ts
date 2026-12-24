@@ -1,6 +1,9 @@
 import { expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { wav } from "../packages/provider-openai/src/code-ear.ts";
-import { assistantChannel, pausesIn, utterances } from "./voice-replay.ts";
+import { assistantChannel, pausesIn, replay, utterances } from "./voice-replay.ts";
 
 const BYTES_PER_MS = 48;
 const tone = (ms: number, level = 3_000) => {
@@ -48,4 +51,18 @@ test("a breath inside a code does not split it, and a real pause does", () => {
     { said: "four zero, six six.", fromMs: 0, toMs: 3_300 },
     { said: "Anything else?", fromMs: 3_000, toMs: 5_100 },
   ]);
+});
+
+test("a call that cannot be checked does not pass for clean", async () => {
+  const folder = await mkdtemp(join(tmpdir(), "voice-replay-"));
+  try {
+    await Bun.write(join(folder, "desktop-1.wav"), wav(Buffer.alloc(8), 2));
+    const { startMs: _, ...untimed } = word(0, "four zero zero six six");
+    for (const voiceEvents of [undefined, [], [untimed], [word(0, "Hello."), untimed]]) {
+      await Bun.write(join(folder, "report.json"), JSON.stringify({ voiceEvents }));
+      await expect(replay(folder, join(folder, "out"), "test")).rejects.toThrow("call again");
+    }
+  } finally {
+    await rm(folder, { recursive: true, force: true });
+  }
 });
