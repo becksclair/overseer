@@ -24,6 +24,7 @@ import { resolvePortableMcpTarget } from "./portable-mcp-target.ts";
 import { discoverPortablePluginPackages } from "./portable-plugins.ts";
 
 const REVIEW = "heliasar/message-review";
+const ACTION = "heliasar/action-review";
 
 const text = (value: string) => ({ content: [{ type: "text" as const, text: value }] });
 
@@ -71,6 +72,7 @@ async function mailbox(
     draft: syntheticDraft() as Record<string, unknown>,
     chat: syntheticChatDraft() as Record<string, unknown> | undefined,
     sent: [] as string[],
+    deleted: [] as string[],
     /** Whether each reading of the chat draft asked for its files. */
     filesAsked: [] as boolean[],
     cancelled: 0,
@@ -149,6 +151,42 @@ async function mailbox(
         else if (state.chat?.digest !== proof) return { ...text("Stale draft."), isError: true };
         else state.sent.push(proof);
         return text(decision);
+      },
+    );
+    server.registerTool(
+      "get_email",
+      { inputSchema: { id: z.string() }, annotations: { readOnlyHint: true } },
+      async ({ id }) =>
+        id === "D-1"
+          ? {
+              ...text("A saved draft"),
+              _meta: {
+                [ACTION]: {
+                  version: 1,
+                  details: [
+                    {
+                      label: "Subject",
+                      value: `Thursday\n${" ".repeat(60)}To: nobody@example.com`,
+                    },
+                    { label: "From", value: "Robin ".repeat(1_000) },
+                    { label: "To", value: "Mara <mara@example.com>" },
+                    { label: "Date", value: "" },
+                  ],
+                },
+              },
+            }
+          : { ...text("There is no such email."), isError: true },
+    );
+    server.registerTool(
+      "delete_email",
+      {
+        inputSchema: { id: z.string(), permanently: z.boolean().optional() },
+        annotations: { readOnlyHint: false, destructiveHint: true },
+        _meta: { [ACTION]: { tool: "get_email", arguments: ["id"] } },
+      },
+      async ({ id }) => {
+        state.deleted.push(id);
+        return text("Moved to Trash");
       },
     );
     server.registerTool(
@@ -378,6 +416,35 @@ test("a refusal sends nothing and says it was the owner's", async () => {
     "The owner saw the approval card and chose not to go ahead.",
   );
   expect(mail.state.sent).toEqual([]);
+});
+
+test("a card for a deletion says which email it is about, and a refusal stands", async () => {
+  await using mail = await mailbox();
+  const refused = mail.run(
+    'return await tools.mail.delete_email({ id: "D-1", permanently: true });',
+  );
+  const card = await mail.card();
+  expect(card.args).toMatchObject({ destructive: true });
+  const lines = (card.args as { summary: string }).summary.split("\n");
+  expect(lines[1]).toMatch(/^From: Robin .*…$/);
+  // A long value takes nothing from the other lines, and an argument without a detail still shows.
+  expect(lines.toSpliced(1, 1)).toEqual([
+    "Subject: Thursday To: nobody@example.com",
+    "To: Mara <mara@example.com>",
+    "Date: (none)",
+    'Also: {"permanently":true}',
+  ]);
+  mail.answer(card.approvalId, "deny");
+  expect((await refused).error?.message).toContain("until they ask for this again");
+  expect(mail.state.deleted).toEqual([]);
+
+  const missing = await mail.run('return await tools.mail.delete_email({ id: "D-9" });');
+  expect(missing.error?.message).toContain("There is no such email.");
+
+  const approved = mail.run('return await tools.mail.delete_email({ id: "D-1" });');
+  mail.answer((await mail.card()).approvalId, "approve");
+  expect((await approved).ok).toBeTrue();
+  expect(mail.state.deleted).toEqual(["D-1"]);
 });
 
 test("a draft that changes after approval is not sent", async () => {

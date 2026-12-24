@@ -13,6 +13,7 @@ import type { OutgoingMessage } from "@overseer/protocol";
 import { validateHeaderValue } from "node:http";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
+import { actionDetails, actionReviewOf, type ActionDetails } from "./action-review.ts";
 import { preferLocalCamKontrol } from "./cam-kontrol-mcp.ts";
 import { protectText } from "./diagnostic-note.ts";
 import {
@@ -276,6 +277,8 @@ export type PortableMcpCallAuthorization = (invocation: {
   message?: OutgoingMessage;
   /** Its attached files that the card can show. They are never part of what a model reads. */
   files?: ReviewedFiles;
+  /** What the call is about, in the plugin's words, when its arguments alone do not say. */
+  details?: ActionDetails;
   /** Says why the answer is no, so the model can report it instead of guessing. */
   refuse?: (reason: string) => void;
   signal?: AbortSignal;
@@ -938,15 +941,32 @@ export class PortableMcpPool {
       throw new MessageReviewError(
         `It sends without a saved draft, so the owner cannot be shown the exact message first. Use "${review.instead}" with a saved draft instead.`,
       );
+    const shown = await this.#readReview(id, conn, review, args, signal, REVIEW_WITH_FILES);
+    if (!canSendMessage(shown["_meta"]))
+      throw new MessageReviewError(
+        `The plugin has no message to show the owner: ${extractToolText(shown as { content?: unknown[] })}`,
+      );
+    return outgoingMessage(shown["_meta"], args[review.digest]);
+  }
+
+  /** Reads what a card is about, through the read-only tool its plugin names for that. */
+  async #readReview(
+    id: PortableMcpServerId,
+    conn: PooledConnection,
+    review: { tool: string; arguments: string[] },
+    args: Record<string, unknown>,
+    signal: AbortSignal | undefined,
+    meta?: Record<string, unknown>,
+  ) {
     if (conn.rawTools.get(review.tool)?.annotations?.readOnlyHint !== true)
-      throw new MessageReviewError("The plugin has no way to show this message to the owner.");
+      throw new MessageReviewError("The plugin has no way to show this to the owner.");
     let shown;
     try {
       shown = await conn.client.callTool(
         {
           name: review.tool,
           arguments: Object.fromEntries(review.arguments.map((name) => [name, args[name]])),
-          _meta: REVIEW_WITH_FILES,
+          ...(meta && { _meta: meta }),
         },
         undefined,
         { timeout: this.#defaultCallTimeoutMs, ...(signal && { signal }) },
@@ -956,18 +976,14 @@ export class PortableMcpPool {
       if (error instanceof PortableMcpAuthRequiredError) throw error;
       if (error instanceof UnauthorizedError) throw new PortableMcpAuthRequiredError(id);
       throw new MessageReviewError(
-        `The message could not be read to show the owner: ${error instanceof Error ? error.message : String(error)}`,
+        `It could not be read to show the owner: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
     if (shown.isError)
       throw new MessageReviewError(
-        `The message could not be read to show the owner: ${extractToolText(shown as { content?: unknown[] })}`,
+        `It could not be read to show the owner: ${extractToolText(shown as { content?: unknown[] })}`,
       );
-    if (!canSendMessage(shown["_meta"]))
-      throw new MessageReviewError(
-        `The plugin has no message to show the owner: ${extractToolText(shown as { content?: unknown[] })}`,
-      );
-    return outgoingMessage(shown["_meta"], args[review.digest]);
+    return shown;
   }
 
   async #callTool(
@@ -1045,6 +1061,14 @@ export class PortableMcpPool {
       try {
         if (decision === "require_approval" && !otherHints)
           reviewed = await this.#outgoingMessage(id, conn, rawTool, args.sent, options.signal);
+        const action =
+          decision === "require_approval" && !reviewed && actionReviewOf(rawTool["_meta"]);
+        const details =
+          action &&
+          actionDetails(
+            (await this.#readReview(id, conn, action, args.sent, options.signal))["_meta"],
+            action.arguments,
+          );
         allowed = await options.authorize({
           plugin: id.plugin,
           server: id.server,
@@ -1053,6 +1077,7 @@ export class PortableMcpPool {
           permissionTier: installation.permissionTier,
           decision,
           ...reviewed,
+          ...(details && { details }),
           refuse: (reason) => {
             refusal = reason;
           },
