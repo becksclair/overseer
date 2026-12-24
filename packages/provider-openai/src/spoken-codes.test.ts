@@ -35,6 +35,8 @@ test("keeps a repeated digit in one group, where a cut would lose it", () => {
   expect(said("2266600")).toBe("two two, six six six, zero zero");
   expect(said("33119004")).toBe("three three, one one nine, zero zero four");
   expect(said("88808880")).toBe("eight eight eight zero, eight eight eight zero");
+  expect(said("73352222")).toBe("seven three three five, two two, two two");
+  expect(said("0999955")).toBe("zero, nine nine, nine nine, five five");
   expect(said("1000300422")).toBe("one zero zero zero, three zero zero, four two two");
   expect(said("+34 612 255 577")).toBe(
     "plus three four, six one, two two, five five five, seven seven",

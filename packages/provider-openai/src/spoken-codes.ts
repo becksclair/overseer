@@ -56,6 +56,8 @@ const TOKENS = new RegExp(`${ADDRESS}|(${CODE})`, "gu");
 const DATE = /^(?:\d{4}-\d{1,2}-\d{1,2}|\d{1,2}-\d{1,2}-\d{2,4})$/u;
 const MAX_CODE_CHARS = 20;
 const PARTS = /-?\d?[A-Z]+(?:\d(?!\d))?|[-+]?\d+/gu;
+/** Four or more of the same digit, or the digits before them. */
+const RUNS = /(\d)\1{3,}|(?:(\d)(?!\2{3}))+/gu;
 /** A digit with its repeats, in twos and threes. */
 const REPEATS = /(\d)\1{2}(?!\1(?!\1))|(\d)\2|\d/gu;
 /** How odd a group of one, two, three or four digits sounds. */
@@ -63,9 +65,12 @@ const ODD = [0, 3, 0.5, 0, 1.2];
 
 /**
  * The short groups a person dictates in: 007, 452, 18 or 3CG, 51, 72, B0. The same digit twice in a
- * row stays in one group. Cut in two, as in "226, 66, 00", one of them can get lost.
+ * row stays in one group. Cut in two, as in "226, 66, 00", one of them can get lost. A longer run
+ * has groups to itself: 7335, 22, 22.
  */
-function digitGroups(digits: string): string[] {
+const digitGroups = (digits: string) => digits.match(RUNS)!.flatMap(bestSplit);
+
+function bestSplit(digits: string): string[] {
   // From the end, so that of two equally good splits the shorter group comes last.
   let splits: Split[] = [{ odd: 0, parts: [""] }];
   for (const repeat of digits.match(REPEATS)!.toReversed()) {
