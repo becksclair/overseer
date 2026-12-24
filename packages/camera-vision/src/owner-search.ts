@@ -62,14 +62,15 @@ const NEAR = { pan: 15, tilt: 10 };
 const IN_VIEW = { pan: 22, tilt: 15 };
 const PARTLY = { pan: 22, tilt: 19 };
 /** A smaller turn than this does not show more of a face that is cut off. */
-const CORRECTION = { pan: 4, tilt: 4 };
+const CORRECTION = { pan: 0.2, tilt: 0.2 };
 
-const same = (a: HeadAngles, b: HeadAngles) =>
-  Math.abs(a.pan - b.pan) < 5 && Math.abs(a.tilt - b.tilt) < 5;
+const same = (a: HeadAngles, b: HeadAngles, magnification = 1) =>
+  Math.max(Math.abs(a.pan - b.pan), Math.abs(a.tilt - b.tilt)) * magnification < 5;
 /** Without the views that look at the same as one before them or one in `seen`. */
-function distinct(views: HeadAngles[], seen: HeadAngles[] = []) {
+function distinct(views: HeadAngles[], seen: HeadAngles[] = [], magnification = 1) {
   const kept: HeadAngles[] = [];
-  for (const view of views) if (![...seen, ...kept].some((v) => same(v, view))) kept.push(view);
+  for (const view of views)
+    if (![...seen, ...kept].some((v) => same(v, view, magnification))) kept.push(view);
   return kept;
 }
 const clamp = (value: number, low: number, high: number) => Math.min(high, Math.max(low, value));
@@ -145,7 +146,7 @@ function plan(looked: HeadAngles | undefined, last: HeadAngles | undefined, magn
     here = order.at(-1) ?? here;
     return order;
   });
-  return distinct(known ? [known, ...views] : views, looked && [looked]);
+  return distinct(known ? [known, ...views] : views, looked && [looked], magnification);
 }
 
 /** Where they were going, where they sat, and both sides of that. */
@@ -301,7 +302,11 @@ export function createOwnerSearch(input: {
   /** The next view to pass, or to look at once it has passed them all. */
   function goOn() {
     const passes = sweep.length > 0;
-    if (!passes && !again) views = distinct(views, visited);
+    if (!passes && !again) {
+      // With stops, all heights in one direction come together, so it crosses the room only once.
+      const middle = clamp(input.last?.pan ?? 0, -PAN_LIMIT, PAN_LIMIT);
+      views = route(distinct(views, visited, magnification), middle, goal);
+    }
     turn(passes ? sweep.shift() : views.shift());
     sweeping = passes;
   }
@@ -339,7 +344,11 @@ export function createOwnerSearch(input: {
         Math.abs(view.tilt - place.tilt) / IN_VIEW.tilt,
       );
     const view = grid.toSorted((a, b) => away(a) - away(b))[0];
-    if (!view || !shows(view, place, PARTLY) || visited.some((old) => same(old, view)))
+    if (
+      !view ||
+      !shows(view, place, PARTLY) ||
+      visited.some((old) => same(old, view, magnification))
+    )
       return false;
     interrupt(view);
     return true;
@@ -366,8 +375,8 @@ export function createOwnerSearch(input: {
     command[axis] = angle;
     rate[axis] = 0;
     grid = grid.map(reach);
-    sweep = distinct(sweep.map(reach), [goal]);
-    views = distinct(views.map(reach), [goal, ...visited]);
+    sweep = distinct(sweep.map(reach), [goal], magnification);
+    views = distinct(views.map(reach), [goal, ...visited], magnification);
   }
 
   /** Since when both motors have been still where they were sent. */
