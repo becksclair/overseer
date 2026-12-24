@@ -159,9 +159,8 @@ export function bindCamera(elements: CameraElements): BoundCameraController {
       reportOwner(observation);
     },
     ({ sequence, capturedAtMs, faces, faint }) => {
-      // Beside a face that was found, a faint one is mostly a part of the same person.
-      const marked = faces.length ? faces : faint;
-      overlay.showFaces(capturedAtMs, sequence > heldSequence ? marked : []);
+      if (sequence > heldSequence) overlay.showFaces(capturedAtMs, faces, faint);
+      else overlay.clearFaces();
       reportLook({ capturedAtMs, faces: [...faces, ...faint] });
     },
   );
@@ -209,6 +208,7 @@ export function bindCamera(elements: CameraElements): BoundCameraController {
           stop() {
             activeRun = undefined;
             identity.stop();
+            overlay.clearFaces();
             sharedSource.stop();
           },
         };
@@ -237,6 +237,7 @@ export function bindCamera(elements: CameraElements): BoundCameraController {
           released = true;
           activeRun = undefined;
           identity.stop();
+          overlay.clearFaces();
           if (capture) capture.stop();
           else for (const track of opened.getTracks()) track.stop();
           if (stream === opened) stream = undefined;

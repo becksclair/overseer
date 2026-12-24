@@ -21,6 +21,12 @@ function distance(a: OwnerFaceBox, b: OwnerFaceBox) {
 const SAME_FACE = 1.5;
 const ON_OWNER = 0.6;
 
+/** A faint face in line with somebody is mostly their body. */
+function inLine(faint: OwnerFaceBox, of: OwnerFaceBox) {
+  const middle = (of.xMin + of.xMax) / 2;
+  return faint.xMin < middle && middle < faint.xMax;
+}
+
 /** Tells which faces get a neutral mark: everybody who does not have the owner's mark. */
 export function createFaceMarks() {
   let seen: SeenFace[] = [];
@@ -39,8 +45,10 @@ export function createFaceMarks() {
   }
 
   return {
-    look(capturedAtMs: number, faces: readonly OwnerFaceBox[]) {
+    look(capturedAtMs: number, found: readonly OwnerFaceBox[], faint: readonly OwnerFaceBox[]) {
       pictureAtMs = capturedAtMs;
+      const people = owner ? [...found, owner.box] : found;
+      const faces = [...found, ...faint.filter((box) => !people.some((of) => inLine(box, of)))];
       const before = seen.filter(({ atMs }) => {
         const age = capturedAtMs - atMs;
         return age >= 0 && age < FACE_GONE_MS;
@@ -61,13 +69,21 @@ export function createFaceMarks() {
           const old = matched.get(face);
           return { id: old?.id ?? ++ids, box, atMs: capturedAtMs, sure: !!old };
         }),
-        // One that was missed keeps its mark, unless it may be the new one after a fast turn.
-        ...before.filter((old) => !taken.has(old) && old.sure && matched.size === faces.length),
+        // One that was missed keeps its mark, unless it may be the new one after a fast turn. The
+        // owner's mark goes on by itself, and nothing may stay behind it.
+        ...before.filter(
+          (old) =>
+            !taken.has(old) && old.sure && old.id !== owner?.id && matched.size === faces.length,
+        ),
       ];
     },
     own({ box, capturedAtMs }: Pick<OwnerTrackObservation, "box" | "capturedAtMs">) {
       owner = box && { ...owner, box };
       placeOwner(capturedAtMs === pictureAtMs);
+    },
+    clear() {
+      seen = [];
+      owner = undefined;
     },
     marks: (): readonly SeenFace[] => seen.filter(({ id, sure }) => sure && id !== owner?.id),
   };

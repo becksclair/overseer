@@ -10,13 +10,14 @@ const face = (x: number, size = 0.1) => ({
 const PICTURE_MS = 67;
 
 /** Each picture has its faces, and where the owner is marked in it. */
-function play(pictures: { faces: number[]; owner?: number }[]) {
+function play(pictures: { faces: number[]; faint?: [number, number][]; owner?: number }[]) {
   const marks = createFaceMarks();
-  return pictures.map(({ faces, owner }, i) => {
+  return pictures.map(({ faces, faint = [], owner }, i) => {
     const capturedAtMs = i * PICTURE_MS;
     marks.look(
       capturedAtMs,
       faces.map((x) => face(x)),
+      faint.map(([x, size]) => face(x, size)),
     );
     marks.own({ capturedAtMs, ...(owner === undefined ? {} : { box: face(owner) }) });
     return marks.marks().map(({ id, box }) => ({ id, x: (box.xMin + box.xMax) / 2 }));
@@ -68,7 +69,31 @@ test("the owner has only the owner's mark, and a neutral one before and after it
 
 test("a comparison that ends late does not put a second mark on the moving owner", () => {
   const marks = createFaceMarks();
-  for (const [i, x] of [0.3, 0.36, 0.42].entries()) marks.look(i * PICTURE_MS, [face(x)]);
+  for (const [i, x] of [0.3, 0.36, 0.42].entries()) marks.look(i * PICTURE_MS, [face(x)], []);
   marks.own({ capturedAtMs: PICTURE_MS, box: face(0.36) });
   expect(marks.marks()).toEqual([]);
+});
+
+test("nothing stays behind the owner who turns away while they move", () => {
+  const shown = play([
+    { faces: [0.3], owner: 0.3 },
+    { faces: [0.34], owner: 0.34 },
+    { faces: [], owner: 0.4 },
+    { faces: [], owner: 0.46 },
+    { faces: [] },
+  ]);
+  expect(places(shown)).toEqual([[], [], [], [], []]);
+});
+
+test("a faint face has a mark, unless it is in line with somebody", () => {
+  const alone = { faces: [], faint: [[0.3, 0.1]] as [number, number][] };
+  expect(places(play([alone, alone]))).toEqual([[], [0.3]]);
+  const guest: [number, number][] = [
+    [0.32, 0.3],
+    [0.8, 0.1],
+  ];
+  const beside = { faces: [0.3], faint: guest };
+  expect(places(play([beside, beside]))).toEqual([[], [0.3, 0.8]]);
+  const turned = { faces: [], faint: guest, owner: 0.3 };
+  expect(places(play([turned, turned, turned])).at(-1)).toEqual([0.8]);
 });

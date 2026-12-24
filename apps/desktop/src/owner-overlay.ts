@@ -323,6 +323,11 @@ export function bindOwnerOverlay(video: HTMLVideoElement) {
       drawOthers();
     });
   }
+  function clearFaces() {
+    clearTimeout(goneTimer);
+    others.clear();
+    drawOthers();
+  }
   const redraw = () => {
     ownerMark.redraw();
     for (const mark of neutral.values()) mark.redraw();
@@ -345,15 +350,17 @@ export function bindOwnerOverlay(video: HTMLVideoElement) {
       others.own(observation);
       drawOthersSoon();
     },
-    /** All faces in one picture. */
-    showFaces(capturedAtMs: number, faces: readonly OwnerFaceBox[]) {
-      others.look(capturedAtMs, faces);
+    /** All faces in one picture, and what may be one in a dark picture. */
+    showFaces(
+      capturedAtMs: number,
+      faces: readonly OwnerFaceBox[],
+      faint: readonly OwnerFaceBox[] = [],
+    ) {
+      others.look(capturedAtMs, faces, faint);
       drawOthersSoon();
       clearTimeout(goneTimer);
-      goneTimer = setTimeout(() => {
-        others.look(Infinity, []);
-        drawOthers();
-      }, FACE_GONE_MS);
+      goneTimer = setTimeout(clearFaces, FACE_GONE_MS);
     },
+    clearFaces,
   };
 }
