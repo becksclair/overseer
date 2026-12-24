@@ -156,7 +156,7 @@ const spawnAgentArgsSchema = z.strictObject({
     .max(10)
     .optional()
     .describe(
-      'Files that a plugin worker needs to pass on, such as a photo to send. For a file on this computer give its absolute path, or one that starts with "~/". For a file the owner attached in the app give its reference, which starts with "overseer-file:". Name only what the owner\'s request calls for. The worker gets a reference to each, and the plugin gets the file itself.',
+      'Files that a plugin worker needs to pass on, such as a photo to send. For a file on this computer give its absolute path, or one that starts with "~/". A general worker can find one whose exact name you do not know. For a file the owner attached in the app give its reference, which starts with "overseer-file:". Name only what the owner\'s request calls for. The worker gets a reference to each, and the plugin gets the file itself.',
     ),
   profile: z
     .enum(SPAWN_PROFILE_IDS)
@@ -686,7 +686,10 @@ export class BrainSubagentCoordinator {
     return {
       ...summarizeAgent(record, result),
       ...(record.agentType === "plugin" && {
-        awaitingOwnerApproval: Boolean(this.#live.get(record.agentId)?.awaitingApproval),
+        // In words, because a worker's own text can call a draft "awaiting approval".
+        approvalCard: this.#live.get(record.agentId)?.awaitingApproval
+          ? "This worker has a card on the owner's screen, waiting for their answer."
+          : "This worker has no card on the owner's screen. Saving a draft does not show it to them.",
       }),
     };
   }
@@ -1105,7 +1108,7 @@ export class BrainSubagentCoordinator {
       {
         name: SPAWN_AGENT_TOOL_NAME,
         description:
-          "Start a dedicated subagent thread (agent_type='plugin' for connector/code-mode tasks with explicit plugins[], or 'general' for isolated helper work). Pass skills[] (e.g. ['t3-orchestration'] or ['devspace/t3-orchestration']) to preload matching plugin skills on turn 0. Scope the prompt to the output the task needs (bounded summaries for interactive checks or broad listings; full/specialized formats when warranted). Defaults to wait=true so single-step requests return directly; set wait=false to fan out parallel subagents and await them with wait_agent. The worker keeps what it read and returns its result: the decision, the records that decide it and what is still open. Answered, found nothing, not settled and failed are different outcomes. Use a result it filed as your answer. Working it out again yourself costs the owner time and is less reliable than the worker that has the records. If something new contradicts it or a detail is missing, ask the same worker with send_input. When the owner wants a message sent, ask the worker to send it, not only to draft it. Unless the plugin has full access, Overseer then shows them the exact message on a card and it goes out only if they approve it there. With full access it goes out at once. Writing, reading or saving a draft never shows them the message." +
+          "Start a dedicated subagent thread (agent_type='plugin' for connector/code-mode tasks with explicit plugins[], or 'general' for isolated helper work). Pass skills[] (e.g. ['t3-orchestration'] or ['devspace/t3-orchestration']) to preload matching plugin skills on turn 0. Scope the prompt to the output the task needs (bounded summaries for interactive checks or broad listings; full/specialized formats when warranted). Defaults to wait=true so single-step requests return directly; set wait=false to fan out parallel subagents and await them with wait_agent. The worker keeps what it read and returns its result: the decision, the records that decide it and what is still open. Answered, found nothing, not settled and failed are different outcomes. Use a result it filed as your answer. Working it out again yourself costs the owner time and is less reliable than the worker that has the records. If something new contradicts it or a detail is missing, ask the same worker with send_input. When the owner wants a message sent, ask the worker to send it, not only to draft it. With a send tool that shows messages for approval, Overseer then shows them the exact message on a card and it goes out only if they approve it there. With full access it goes out at once. Writing, reading or saving a draft never shows them the message." +
           profiles,
         inputSchema: spawnAgentArgsSchema,
         validateRawArguments: true as const,
@@ -1120,7 +1123,7 @@ export class BrainSubagentCoordinator {
       {
         name: WAIT_AGENT_TOOL_NAME,
         description:
-          "Wait for one or more running subagents (by agentId) to complete and return their summaries and statuses. awaitingOwnerApproval says whether a card is on the owner's screen, whatever the summary says. While it is true, the action on that card has not happened, and only the owner's answer there lets it. A card that shows a message to send stays up after your reply, and what came of it reaches you with the owner's next message. Any other card closes when your turn ends.",
+          "Wait for one or more running subagents (by agentId) to complete and return their summaries and statuses. approvalCard says whether a worker has a card on the owner's screen, whatever the summary says. While one is there, the action on it has not happened, and only the owner's answer there lets it. A card that shows a message to send stays up after your reply, and what came of it reaches you with the owner's next message. Any other card closes when your turn ends.",
         inputSchema: waitAgentArgsSchema,
         validateRawArguments: true as const,
       },
@@ -1174,7 +1177,13 @@ export class BrainSubagentCoordinator {
           return {
             kind: "untrusted",
             source: "portable-mcp",
-            data: { plugins },
+            data: {
+              plugins,
+              // Read right before a worker is briefed, and "let me see it first" is easily taken
+              // for "only draft it", which shows the owner nothing.
+              showingAMessageToTheOwner:
+                "When the owner wants a message sent, ask the worker to send it, also when they want to read it first, and tell it so. A send tool that shows messages for approval opens a card with the exact message, and it goes out only if the owner approves it there. Without such a tool, or with full_access, it can go out at once, so if they asked to check it, have the worker return the text and read it to them. Saving a draft never shows them the message.",
+            },
           };
         }
 
