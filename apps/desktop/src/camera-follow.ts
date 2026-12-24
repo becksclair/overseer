@@ -91,8 +91,9 @@ interface Lease {
   movedAt: number;
   /** Where the head was when it last saw the owner. */
   place?: HeadAngles;
-  /** Where it last rested with the owner in sight. */
+  /** Where it last rested with the owner in sight, and since when they have been without a break. */
   seat: HeadAngles;
+  seenSince?: number;
   /** The owner went out of the picture this way, and since when nobody has seen them. */
   left?: { way: HeadAngles; since?: number };
   faceAt?: number;
@@ -486,11 +487,14 @@ export function createCameraFollow(ports: CameraFollowPorts) {
       if (lease) {
         if (sighting) {
           lease.place = lease.aimed;
-          if (now - lease.movedAt > SEAT_AFTER_MS) lease.seat = lease.aimed;
+          lease.seenSince ??= now;
+          if (now - Math.max(lease.movedAt, lease.seenSince) > SEAT_AFTER_MS)
+            lease.seat = lease.aimed;
           lease.left = undefined;
           if (lease.magnification > 0)
             lease.control.see(sighting.box, sighting.capturedAtMs, now, lease.magnification);
         } else {
+          lease.seenSince = undefined;
           const way = lease.control.lost(now);
           if (way) lease.left = { way };
           if (lease.left) lease.left.since = inSight ? undefined : (lease.left.since ?? now);

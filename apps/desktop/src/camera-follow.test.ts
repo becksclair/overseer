@@ -820,6 +820,21 @@ describe("an owner who leaves the picture during the call", () => {
     expect(Math.abs(f.app.pan - found)).toBeLessThan(3);
   });
 
+  test("a head that rested without them there does not make a new seat", async () => {
+    const f = await following();
+    await f.pass(4_000, f.at(0.5));
+    const seat = f.app.pan;
+    await f.pass(1_200, () => f.at(f.app.pan < seat + 30 ? 0.2 : 0.5)());
+    expect(f.app.pan).toBeGreaterThan(seat + 15);
+    f.follow.see(CAMERA, null);
+    await f.pass(3_500, () => null);
+    await f.pass(200, f.at(0.5));
+    f.follow.see(CAMERA, f.at(0.05)());
+    await f.pass(14_000, () => null, nobody);
+    expect(f.states.at(-1)).toBe("following");
+    expect(Math.abs(f.app.pan - seat)).toBeLessThan(3);
+  });
+
   test("a face at the edge gets time to match first", async () => {
     const { f } = await left();
     await f.pass(

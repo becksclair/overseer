@@ -21,8 +21,10 @@ function simulate(options: {
   obstacle?: number;
   /** The same for tilt. */
   ceiling?: number;
-  /** A person holds the head still from this second on. */
+  /** A person holds the head still from this second on, */
   heldFrom?: number;
+  /** and lets go again after this one. */
+  heldUntil?: number;
   /** How old the reported angles are when they arrive. */
   readbackMs?: number;
 }) {
@@ -49,7 +51,9 @@ function simulate(options: {
   let now = began;
   for (; !end && now < began + 70_000; now++) {
     const before = { ...head };
-    const held = now >= began + (options.heldFrom ?? Infinity) * 1000;
+    const held =
+      now >= began + (options.heldFrom ?? Infinity) * 1000 &&
+      now < began + (options.heldUntil ?? Infinity) * 1000;
     for (const [axis, delay, tau] of [
       ["pan", 110, 226],
       ["tilt", 80, 222],
@@ -354,7 +358,22 @@ describe("looking again for an owner who just left the picture", () => {
     expect(seconds).toBeLessThan(14.1);
   });
 
-  test("a hand that holds the camera still ends it", () => {
+  test("a hand that holds the camera ends it, also for a moment on the first way back", () => {
     expect(simulate({ ...upwards, heldFrom: 0.5 }).end).toBe("unexpected");
+    // The head was at the seat before, so nothing but a person can be in the way there.
+    const { start } = right;
+    const again = { ...right.again, left: { pan: 1, tilt: 0 } };
+    for (const heldFrom of [1.7, 1.9, 2.1])
+      expect(simulate({ start, again, heldFrom, heldUntil: heldFrom + 1.3 }).end).toBe(
+        "unexpected",
+      );
+  });
+
+  test("goes back to a seat close to where it began before it looks further away", () => {
+    const people = [{ pan: 0, tilt: -10, owner: true }];
+    const again = { seat: { pan: 0, tilt: -10 }, left: { pan: 1, tilt: 0 } };
+    const found = simulate({ start: { pan: 2, tilt: -10 }, again, people, zoom: 3 });
+    expect(found.end).toBe("found");
+    expect(found.seconds).toBeLessThan(3);
   });
 });

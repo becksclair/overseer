@@ -119,7 +119,11 @@ function planAgain(
       pan: clamp(clamp(pan, -PAN_LIMIT, PAN_LIMIT), reach.pan.low, reach.pan.high),
       tilt: clamp(tilt, reach.tilt.low, reach.tilt.high),
     }))
-    .filter((view, i, all) => !same(view, start) && !all.slice(0, i).some((v) => same(v, view)));
+    .filter(
+      (view, i, all) =>
+        // They may be back in their seat by now, also when the round began close to it.
+        (i === 1 || !same(view, start)) && !all.slice(0, i).some((v) => same(v, view)),
+    );
 }
 
 export interface Again {
@@ -264,8 +268,9 @@ export function createOwnerSearch(input: {
         }
         const stuck = stops[axis].stuck();
         if (stuck) {
-          // The way back was free before, so on it a person holds the camera.
-          const back = home && stuck.side === Math.sign(end[axis] - stuck.angle);
+          // The way back was free before, so on it a person holds the camera. In a round nearby that
+          // is every turn towards the seat.
+          const back = (home || again) && stuck.side === Math.sign(end[axis] - stuck.angle);
           if (stuck.byHand || back) heldByHand = true;
           else stopAt(axis, stuck.angle, stuck.side);
         }

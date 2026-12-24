@@ -69,6 +69,8 @@ export interface OwnerTrackObservation extends Omit<
   verifiedAtMs?: number;
   /** The last match that was good enough to give someone the mark. Later ones may be weaker. */
   strongAtMs?: number;
+  /** Something hides the face now, whatever the state says. */
+  covered?: boolean;
   loss?: {
     reason:
       | "association"
@@ -286,6 +288,7 @@ export function createOwnerTracker(ports: TrackPorts) {
       atMs,
       trackId,
       state,
+      ...(frame.covered ? { covered: true } : {}),
       ...(loss ? { loss } : {}),
       ...(target
         ? {

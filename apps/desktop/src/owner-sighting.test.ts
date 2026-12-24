@@ -20,9 +20,25 @@ test("a tilted face that fails its comparisons steers for a moment longer", () =
   expect(report(at("unsure", 1_590), true).box).toEqual(box);
   expect(report(at("unsure", 1_610), true)).toEqual({ inSight: true });
   // A match starts the time again.
-  report(at("verified", 1_700), true);
-  expect(report(at("unsure", 1_800), true).box).toEqual(box);
-  expect(report(at("unsure", 1_810), false)).toEqual({ inSight: true });
+  report({ ...at("verified", 1_700), verifiedAtMs: 1_700 }, true);
+  expect(report({ ...at("unsure", 1_800), verifiedAtMs: 1_700 }, true).box).toEqual(box);
+  expect(report({ ...at("unsure", 1_810), verifiedAtMs: 1_700 }, false)).toEqual({ inSight: true });
+});
+
+test("a short gap without a new match does not start that time again", () => {
+  const report = createSightings();
+  const unsure = (ms: number) => report({ ...at("unsure", ms), verifiedAtMs: 0 }, true);
+  expect(unsure(100).box).toEqual(box);
+  report({ ...at("missing", 1_400), verifiedAtMs: 0 }, true);
+  report({ ...at("tracking", 1_470), verifiedAtMs: 0 }, true);
+  expect(unsure(1_700)).toEqual({ inSight: true });
+  expect(report({ ...at("unsure", 1_800), verifiedAtMs: 1_750 }, true).box).toEqual(box);
+});
+
+test("a covered face stays in sight and never steers, whatever the mark says", () => {
+  const report = createSightings();
+  for (const state of ["missing", "unsure", "tracking"] as const)
+    expect(report({ ...at(state, 100), covered: true }, true)).toEqual({ inSight: true });
 });
 
 test("a covered face and a waiting mark never steer", () => {

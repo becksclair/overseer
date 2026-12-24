@@ -15,16 +15,19 @@ export interface SightingReport {
  * owner was really seen, never where the mark is waiting for them.
  */
 export function createSightings() {
-  let unsureAt: number | undefined;
+  let unsure: { since: number; verifiedAtMs: number | undefined } | undefined;
   return (
-    { state, box, capturedAtMs }: OwnerTrackObservation,
+    { state, box, capturedAtMs, verifiedAtMs, covered }: OwnerTrackObservation,
     following: boolean,
   ): SightingReport => {
-    if (state !== "unsure") unsureAt = undefined;
-    else unsureAt ??= capturedAtMs;
+    // Only a new match starts the time again.
+    if (unsure?.verifiedAtMs !== verifiedAtMs) unsure = undefined;
+    if (state === "unsure") unsure ??= { since: capturedAtMs, verifiedAtMs };
+    if (covered) return { inSight: true };
     // Following never starts with a face like that.
-    const unsure = following && unsureAt !== undefined && capturedAtMs - unsureAt < STEER_UNSURE_MS;
-    const seen = state === "verified" || state === "tracking" || unsure;
+    const goesOn =
+      state === "unsure" && following && capturedAtMs - unsure!.since < STEER_UNSURE_MS;
+    const seen = state === "verified" || state === "tracking" || goesOn;
     return {
       ...(seen && box ? { box } : {}),
       inSight: seen || state === "covered" || state === "unsure",
