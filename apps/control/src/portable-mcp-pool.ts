@@ -1043,7 +1043,8 @@ export class PortableMcpPool {
         });
       } catch (error) {
         if (error instanceof MessageReviewError) {
-          throw new PortableMcpError(`MCP tool "${toolName}" did not run. ${error.message}`);
+          const reason = withoutHandedBytes(error.message, files);
+          throw new PortableMcpError(`MCP tool "${toolName}" did not run. ${reason}`);
         }
         throw error;
       } finally {

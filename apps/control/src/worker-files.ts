@@ -302,7 +302,7 @@ export type HandedFile = {
 };
 
 /** A reference as a whole argument, or as the content of a data URI. */
-const REFERENCE = /^(data:[^,]*;base64,)?(overseer-file:.*)$/s;
+const REFERENCE = /^\s*(data:[^,]*;base64,)?\s*(overseer-file:.*?)\s*$/is;
 
 /** Reads the files Kate names for a plugin worker, or says why one cannot be handed over. */
 export async function handFiles(
@@ -361,26 +361,33 @@ function mapStrings<T>(value: T, map: (text: string) => string): T {
  * reads, with its path. A reference to nothing is refused, so that it never goes out as a file.
  */
 export function withHandedFiles<T>(value: T, files: readonly HandedFile[]): { sent: T; shown: T } {
-  const fill = (content: (file: HandedFile) => string) =>
+  const fill = (content: (file: HandedFile, prefix: string) => string) =>
     mapStrings(value, (text) => {
       const [, prefix = "", ref] = REFERENCE.exec(text) ?? [];
       if (!ref) return text;
-      const file = files.find((held) => held.ref === ref);
+      const file = files.find((held) => held.ref === ref.toLowerCase());
       if (!file)
         throw new Refused(
           `"${ref}" is not a file you hold. Files are handed over when a worker starts and are gone after a restart, so a new worker needs to be given it.`,
         );
-      return prefix + content(file);
+      return content(file, prefix);
     });
-  return { sent: fill(({ base64 }) => base64), shown: fill(({ location }) => location) };
+  return {
+    sent: fill(({ base64 }, prefix) => prefix + base64),
+    // Without the prefix, because the card leaves out the content of a data URI.
+    shown: fill(({ location }) => location),
+  };
 }
 
 /** Puts the reference back where a plugin repeats a file it was sent. */
 export function withoutHandedBytes<T>(value: T, files: readonly HandedFile[]): T {
-  const held = files.filter(({ base64 }) => base64);
+  // Some servers write "/" as "\/" in the JSON they return.
+  const held = files.flatMap(({ base64, ref }) =>
+    base64 ? [base64, base64.replaceAll("/", "\\/")].map((form) => ({ form, ref })) : [],
+  );
   if (!held.length) return value;
   return mapStrings(value, (text) =>
-    held.reduce((rest, { base64, ref }) => rest.replaceAll(base64, ref), text),
+    held.reduce((rest, { form, ref }) => rest.replaceAll(form, ref), text),
   );
 }
 

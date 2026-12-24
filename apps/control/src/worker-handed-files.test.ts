@@ -163,6 +163,8 @@ test("a plugin worker passes on a file it was handed, and only the plugin gets t
     });
     expect(uri.kind).toBe("untrusted");
     expect(messenger.received[1]).toBe(`data:image/jpeg;base64,${photo.toString("base64")}`);
+    // The card would leave out the content of a data URI, and the path with it.
+    expect(cards[1]).toMatchObject({ media: { data_base64: path } });
 
     // A reference to nothing never goes out as if it were the file, with files or without.
     const wrong = await spawn({
