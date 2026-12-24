@@ -287,6 +287,44 @@ describe("CameraSessions ($0-idle ring, unified sender state, metering, swap con
     cameras.closeAll();
   });
 
+  test("a position stops grounding answers 30 seconds after its fix, until a fresh one arrives", async () => {
+    let clock = 10_000;
+    const cameras = new CameraSessions({
+      note: () => true,
+      now: () => clock,
+      lookRayPlaces: new LookRayPlacesResolver({
+        search: async () => [
+          { name: "Cafe Norte", latitude: 40.417, longitude: -3.7038, address: "Calle Norte 1" },
+        ],
+        now: () => clock,
+      }),
+    });
+    const frame = (atMs: number, ageMs: number) =>
+      cameras.frame(
+        upload(atMs, {
+          sessionId: "walk-1",
+          pose: {
+            facing: "environment",
+            headingDeg: 0,
+            location: { latitude: 40.4168, longitude: -3.7038, accuracyM: 1, ageMs, source: "vps" },
+          },
+        }),
+      );
+    frame(0, 20_000);
+    await Bun.sleep(5);
+    clock += 9_999;
+    expect(cameras.recentLog("walk-1")).toContain("Cafe Norte");
+    clock += 1;
+    expect(cameras.recentLog("walk-1")).toContain("Cafe Norte");
+    clock += 1;
+    expect(cameras.recentLog("walk-1")).not.toContain("Cafe Norte");
+
+    frame(10_001, 0);
+    await Bun.sleep(5);
+    expect(cameras.recentLog("walk-1")).toContain("Cafe Norte");
+    cameras.closeAll();
+  });
+
   test("inlines spatial trace (pose, blur_drop, turn, vps_state) and rear lookRayPlaces directly on frame arrival", async () => {
     let clock = 10_000;
     const spatialTrace = new SpatialTraceRing({ now: () => clock });

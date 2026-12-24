@@ -12,7 +12,10 @@ public enum GeospatialPoseMath {
 
   public static let maxAcceptableHorizontalAccuracyM = 5.0
   public static let maxAcceptableYawAccuracyDeg = 15.0
-  public static let maxVpsLockAgeMs: Int64 = 60_000
+  /// The daemon refuses an older position (`DEFAULT_MAX_LOCATION_AGE_MS` in look-ray.ts).
+  public static let maxVpsLockAgeMs: Int64 = 30_000
+  /// Each refresh pauses the camera, so an expired lock gives way to GPS until then.
+  public static let vpsRefreshIntervalMs: Int64 = 60_000
   public static let maxVpsDriftMeters = 25.0
   public static let minSuccessReburstCooldownMs: Int64 = 12_000
   public static let failureCooldownMs: Int64 = 30_000
@@ -263,7 +266,7 @@ public enum GeospatialPoseMath {
       guard let active = activeLock else { return true }
       let ageMs = nowMs - active.lockedAtMs
       if ageMs < minSuccessReburstCooldownMs { return false }
-      if ageMs >= maxVpsLockAgeMs { return true }
+      if ageMs >= vpsRefreshIntervalMs { return true }
       let movedM = driftFromLockMeters(active, liveGpsLat: gpsLat, liveGpsLon: gpsLon)
       return movedM >= maxVpsDriftMeters
     }

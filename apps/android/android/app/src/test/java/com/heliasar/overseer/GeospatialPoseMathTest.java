@@ -114,8 +114,10 @@ public class GeospatialPoseMathTest {
         assertEquals(3.5, fused.location().headingAccuracyDeg(), EPS);
         assertEquals(Long.valueOf(15_000L), fused.location().ageMs());
 
-        // Expired after 60s -> returns null so caller falls back to GPS+IMU.
-        assertNull(GeospatialPoseMath.fuseWithImu(lock, 25.0, 41.3874, 2.1700, 71_000L));
+        // Usable up to 30s. After that it returns null so the caller falls back to GPS+IMU.
+        assertNotNull(GeospatialPoseMath.fuseWithImu(lock, 25.0, 41.3874, 2.1700, 39_999L));
+        assertNotNull(GeospatialPoseMath.fuseWithImu(lock, 25.0, 41.3874, 2.1700, 40_000L));
+        assertNull(GeospatialPoseMath.fuseWithImu(lock, 25.0, 41.3874, 2.1700, 40_001L));
 
         // Moved >25m away from the GPS baseline (41.3874 -> 41.3878) -> expires cleanly.
         assertNull(GeospatialPoseMath.fuseWithImu(lock, 25.0, 41.3878, 2.1700, 25_000L));
@@ -151,11 +153,19 @@ public class GeospatialPoseMathTest {
         assertFalse(policy.shouldStartBurst("environment", true, true, 41.38745, 2.1700, 10.0, 1_000L, 42_000L));
         assertFalse(policy.shouldStartBurst("environment", true, true, 41.3880, 2.1700, 10.0, 1_000L, 45_000L));
         assertTrue(policy.shouldStartBurst("environment", true, true, 41.3878, 2.1700, 10.0, 1_000L, 55_000L));
+        assertFalse(policy.shouldStartBurst("environment", true, true, 41.3874, 2.1700, 10.0, 1_000L, 97_999L));
         assertTrue(policy.shouldStartBurst("environment", true, true, 41.3874, 2.1700, 10.0, 1_000L, 98_000L));
+
+        // The expired lock gives nothing. A new one at the same place is used again.
+        assertNull(policy.fuse(88.0, 41.3874, 2.1700, 98_000L));
+        assertTrue(policy.tryBeginBurst());
+        policy.recordBurstSucceeded(new GeospatialPoseMath.VpsLock(
+                41.3870, 2.1700, 20.0, 1.0, 90.0, 4.0, 88.0, 41.3874, 2.1700, 99_000L));
+        assertEquals(Long.valueOf(500L), policy.fuse(88.0, 41.3874, 2.1700, 99_500L).location().ageMs());
 
         // Permanent failure (ARCore unsupported on device) disables future bursts cleanly.
         assertTrue(policy.tryBeginBurst());
-        policy.recordBurstFailed(true, 100_000L);
+        policy.recordBurstFailed(true, 160_000L);
         assertFalse(policy.shouldStartBurst("environment", true, true, 41.3874, 2.170, 5.0, 1_000L, 200_000L));
     }
 }

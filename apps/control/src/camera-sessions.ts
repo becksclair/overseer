@@ -45,6 +45,7 @@ import {
   summarizeLookRayResult,
   type SpatialTraceRing,
 } from "./analysis-spatial-trace.ts";
+import { agePose } from "./look-ray.ts";
 import type { LookRayPlacesResolver } from "./look-ray-places.ts";
 
 const FIREWORKS_URL = "https://api.fireworks.ai/inference/v1";
@@ -386,6 +387,7 @@ interface Camera {
   latestLuma?: { width: number; height: number; data: Uint8Array };
   locationGeneration: number;
   latestPose?: FramePose;
+  latestPoseAt: number;
   lastStablePose?: FramePose;
   lastPoseTracedAt: number;
   lastLocationSource?: PoseLocationSource;
@@ -722,6 +724,7 @@ export class CameraSessions {
       const previousFacing = camera.latestPose?.facing;
       const previousSource = camera.lastLocationSource;
       camera.latestPose = upload.pose;
+      camera.latestPoseAt = arrivedAt;
       const nextSource = upload.pose.location?.source;
       const poseSummary = summarizeFramePose(upload.pose, stable);
       if (poseSummary) {
@@ -1672,7 +1675,10 @@ export class CameraSessions {
   recentLog(sessionId: string): string | undefined {
     const camera = this.#cameras.get(sessionId);
     if (!camera) return undefined;
-    const lookRay = this.#options.lookRayPlaces?.peekCached(sessionId, camera.latestPose)?.context;
+    const lookRay = this.#options.lookRayPlaces?.peekCached(
+      sessionId,
+      this.#currentPose(camera),
+    )?.context;
     const poseTag = formatPoseTag(camera.latestPose);
     if (!lookRay && !poseTag) return undefined;
     return [
@@ -1970,7 +1976,7 @@ export class CameraSessions {
     let spatialContext: string | undefined;
     if (this.#options.lookRayPlaces && camera.latestPose) {
       const location = camera.lookRayAbort.signal;
-      const pose = camera.latestPose;
+      const pose = this.#currentPose(camera);
       try {
         const resolved = await this.#options.lookRayPlaces.resolve(sessionId, pose, signal);
         if (!location.aborted && !signal?.aborted && this.#cameras.get(sessionId) === camera) {
@@ -1984,7 +1990,10 @@ export class CameraSessions {
         }
       } catch {
         if (!location.aborted)
-          spatialContext = this.#options.lookRayPlaces.peekCached(sessionId, pose)?.context;
+          spatialContext = this.#options.lookRayPlaces.peekCached(
+            sessionId,
+            this.#currentPose(camera),
+          )?.context;
       }
     }
 
@@ -2114,7 +2123,7 @@ export class CameraSessions {
       try {
         const resolved = await this.#options.lookRayPlaces.resolve(
           sessionId,
-          camera.latestPose,
+          this.#currentPose(camera),
           signal,
         );
         if (!location.aborted && !signal?.aborted && this.#cameras.get(sessionId) === camera) {
@@ -2124,7 +2133,7 @@ export class CameraSessions {
         if (!location.aborted)
           spatialContext = this.#options.lookRayPlaces.peekCached(
             sessionId,
-            camera.latestPose,
+            this.#currentPose(camera),
           )?.context;
       }
     }
@@ -2245,6 +2254,7 @@ export class CameraSessions {
       startedAtWallMs: wallNow - upload.atMs,
       lastAtMs: -1,
       lastArrivedAt: now,
+      latestPoseAt: now,
       frames: 0,
       questions: 0,
       failures: 0,
@@ -2290,6 +2300,11 @@ export class CameraSessions {
     this.#options.log?.(
       `Camera off: ${camera.frames} frames, ${camera.questions} looks, ${camera.failures} failures`,
     );
+  }
+
+  /** The latest pose with the age its position has now, not the one it had in the frame. */
+  #currentPose(camera: Camera): FramePose | undefined {
+    return camera.latestPose && agePose(camera.latestPose, this.#now() - camera.latestPoseAt);
   }
 
   #refreshLookRay(camera: Camera, pose: FramePose): void {

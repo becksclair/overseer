@@ -134,6 +134,17 @@ test("assessLookRayQuality grades high, medium, and coarse cones adaptively", ()
   expect(vpsLoose.quality).toBe("medium");
 });
 
+test("a position older than 30 seconds is unusable", () => {
+  for (const [ageMs, usable] of [
+    [29_999, true],
+    [30_000, true],
+    [30_001, false],
+  ] as const) {
+    const { quality } = assessLookRayQuality(pose({ location: { ...pose().location!, ageMs } }));
+    expect(quality !== "unusable").toBe(usable);
+  }
+});
+
 test("rankPlacesInLookRay returns empty unusable result without confident guesses", () => {
   const places = [place(north, "North Cafe", "1 Main St")];
   const stale = pose({ location: { ...pose().location!, ageMs: 60_000 } });

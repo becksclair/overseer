@@ -544,15 +544,17 @@ func testGeospatialPoseMath() {
   )
   check(drifted == nil, "walking >25m from lock GPS baseline expires VPS lock")
 
-  // Age > 60s expires the lock.
-  let expired = GeospatialPoseMath.fuseWithImu(
-    lock: lock,
-    liveImuHeadingDeg: 355.0,
-    liveGpsLat: 39.5754,
-    liveGpsLon: -0.3260,
-    nowMs: 62_000
-  )
-  check(expired == nil, "lock older than 60s expires")
+  // The lock is usable up to 30s.
+  for (nowMs, usable) in [(Int64(30_999), true), (31_000, true), (31_001, false)] {
+    let aged = GeospatialPoseMath.fuseWithImu(
+      lock: lock,
+      liveImuHeadingDeg: 355.0,
+      liveGpsLat: 39.5754,
+      liveGpsLon: -0.3260,
+      nowMs: nowMs
+    )
+    check((aged != nil) == usable, "lock aged \(nowMs - 1_000) ms is \(usable ? "usable" : "expired")")
+  }
 
   // Roll invariance: rotating around optical Z by ±90° (portrait vs landscape iPad) preserves
   // optical-axis headingDeg and pitchDeg for non-vertical poses.
@@ -698,13 +700,13 @@ func testGeospatialPoseMath() {
     ),
     "12s success re-burst cooldown prevents multipath thrashing"
   )
-  // Stationary before 60s lock expiry does not re-burst; after 60s expiry re-bursts.
+  // Each burst pauses the camera, so a stationary lock is refreshed after 60s, not when it expires.
   check(
     !policy.shouldStartBurst(
       facing: "environment", arCoreConfigured: true, fineLocationGranted: true,
       gpsLat: 39.57540, gpsLon: -0.3260, gpsAccuracyM: 10, gpsAgeMs: 500, nowMs: 55_000
     ),
-    "stationary fresh lock (<60s) does not re-burst"
+    "stationary lock (<60s) does not re-burst"
   )
   check(
     policy.shouldStartBurst(
@@ -713,6 +715,24 @@ func testGeospatialPoseMath() {
     ),
     "lock older than 60s triggers age-based re-burst even when stationary"
   )
+  // An expired lock gives nothing. A new one at the same place is used again.
+  func fusedAge(_ policy: GeospatialPoseMath.BurstPolicy, _ nowMs: Int64) -> Int64? {
+    policy.fuse(
+      liveImuHeadingDeg: 355.0, liveGpsLat: 39.5754, liveGpsLon: -0.3260, nowMs: nowMs
+    )?.location.ageMs
+  }
+  check(fusedAge(policy, 62_000) == nil, "expired lock no longer positions a frame")
+  let recovery = GeospatialPoseMath.BurstPolicy()
+  recovery.recordBurstSucceeded(lock)
+  check(fusedAge(recovery, 31_001) == nil, "lock expires in the policy too")
+  recovery.recordBurstSucceeded(
+    GeospatialPoseMath.VpsLock(
+      latitude: 39.5750, longitude: -0.3260, altitudeM: 12.4, horizontalAccuracyM: 1.2,
+      headingDeg: 10.0, headingAccuracyDeg: 3.5, imuHeadingAtLockDeg: 350.0,
+      gpsLatAtLock: 39.5754, gpsLonAtLock: -0.3260, lockedAtMs: 63_000
+    )
+  )
+  check(fusedAge(recovery, 63_500) == 500, "a fresh lock is used again")
   // After 12s cooldown with >25m drift from lock GPS baseline, re-burst triggers.
   check(
     policy.shouldStartBurst(

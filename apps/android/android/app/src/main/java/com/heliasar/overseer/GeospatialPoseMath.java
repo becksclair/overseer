@@ -12,7 +12,10 @@ public final class GeospatialPoseMath {
 
     static final double MAX_ACCEPTABLE_HORIZONTAL_ACCURACY_M = 5.0;
     static final double MAX_ACCEPTABLE_YAW_ACCURACY_DEG = 15.0;
-    static final long MAX_VPS_LOCK_AGE_MS = 60_000L;
+    /** The daemon refuses an older position (DEFAULT_MAX_LOCATION_AGE_MS in look-ray.ts). */
+    static final long MAX_VPS_LOCK_AGE_MS = 30_000L;
+    /** Each refresh pauses the camera, so an expired lock gives way to GPS until then. */
+    static final long VPS_REFRESH_INTERVAL_MS = 60_000L;
     static final double MAX_VPS_DRIFT_METERS = 25.0;
     static final long MIN_SUCCESS_REBURST_COOLDOWN_MS = 12_000L;
     static final long FAILURE_COOLDOWN_MS = 30_000L;
@@ -229,7 +232,7 @@ public final class GeospatialPoseMath {
             if (activeLock == null) return true;
             long ageMs = nowMs - activeLock.lockedAtMs();
             if (ageMs < MIN_SUCCESS_REBURST_COOLDOWN_MS) return false;
-            if (ageMs >= MAX_VPS_LOCK_AGE_MS) return true;
+            if (ageMs >= VPS_REFRESH_INTERVAL_MS) return true;
             double movedM = driftFromLockMeters(activeLock, gpsLat, gpsLon);
             return movedM >= MAX_VPS_DRIFT_METERS;
         }
