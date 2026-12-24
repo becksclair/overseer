@@ -54,6 +54,30 @@ export function sendReviewOf(meta: Record<string, unknown> | undefined): SendRev
   return parsed.data;
 }
 
+/**
+ * What a send tool, or the tool it names for the review, does here. Plugins describe the view that
+ * other apps show for them, and a worker that believes it reports a card that nobody sees.
+ */
+export function describeSendReviews(
+  tools: readonly { name: string; _meta?: Record<string, unknown> }[],
+): Map<string, string> {
+  const notes = new Map<string, string>();
+  for (const { name, _meta } of tools) {
+    if (!sendsMessage(_meta)) continue;
+    const review = sendReview.safeParse(_meta?.[META_KEY]).data;
+    if (!review || "instead" in review) continue;
+    notes.set(
+      name,
+      "In Overseer this call is what puts the message in front of the owner. Unless the plugin has full access, it shows them the exact message, waits, and sends it only if they approve. With full access it sends at once.",
+    );
+    notes.set(
+      review.tool,
+      `In Overseer this returns the message to you and shows the owner nothing. They see it when ${name} asks for their approval.`,
+    );
+  }
+  return notes;
+}
+
 /** Reads the message a send would deliver, or throws why the owner cannot be shown all of it. */
 export function outgoingMessage(
   meta: Record<string, unknown> | undefined,

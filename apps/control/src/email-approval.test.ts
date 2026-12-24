@@ -297,6 +297,19 @@ for (const sendHints of [
   });
 }
 
+test("the worker reads which call the owner sees, whatever the plugin says about its own view", async () => {
+  await using mail = await mailbox();
+  const reply = await mail.run(
+    `return [await api("mail__show_draft"), await api("mail__send_draft"), await api("mail__save_draft")];`,
+  );
+  const [review, sending, saving] = (reply as unknown as { value: unknown[] }).value.map((tool) =>
+    JSON.stringify(tool),
+  );
+  expect(review).toContain("shows the owner nothing");
+  expect(sending).toContain("sends it only if they approve");
+  expect(saving).not.toContain("In Overseer");
+});
+
 test("saving a draft needs no card under allow_low_risk", async () => {
   await using mail = await mailbox();
   expect((await mail.run(`return await tools.mail.save_draft({ text: "Hi" });`)).ok).toBe(true);
