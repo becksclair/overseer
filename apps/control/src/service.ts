@@ -31,6 +31,7 @@ import {
   type AnalysisCompanionControlMessage,
   type AnalysisCompanionView,
   type AnalysisSelectResultControlMessage,
+  type OutgoingMessage,
   type VoiceLocale,
 } from "@overseer/protocol";
 import {
@@ -43,8 +44,8 @@ import {
   CallConnectLatencyStore,
   type BeforeAfterLatencyReport,
 } from "./instant-connect-manager.ts";
+import { localClock, OwnerClock } from "./owner-clock.ts";
 import { controlPrompts } from "./prompts/index.ts";
-import { formatSpokenLocalDateTime } from "./spoken-clock.ts";
 import type { DesktopAccess, DesktopOwner } from "./desktop-access.ts";
 import { note, protectText } from "./diagnostic-note.ts";
 import { latestSessionOwner } from "./ledger-projections.ts";
@@ -389,6 +390,7 @@ type SocketData = {
   codingApprovalCards?: boolean;
   pluginApprovalCards?: boolean;
   messageApprovalCards?: boolean;
+  chatApprovalCards?: boolean;
   draftCards?: boolean;
   reminderPauseCards?: boolean;
   reminderCreateCards?: boolean;
@@ -696,6 +698,8 @@ export type ControlServiceOptions = {
   onVoiceCallToolEvent?: (event: VoiceCallToolEvent) => void;
   /** Hears when a plugin approval card appears on the owner's screen and what became of it. */
   onPluginApproval?: (change: PluginApprovalChange) => void;
+  /** Learns from the owner's devices which time zone they are in. */
+  ownerClock?: OwnerClock;
   /** Receives the complete shared calendar on each change, or null when the device stops sharing. */
   onCallCalendar?: (
     sessionId: string,
@@ -1266,6 +1270,15 @@ function readTimeZone(value: unknown): string | undefined {
   }
 }
 
+/** Whether an app can show all of a message. One that cannot is never sent it. */
+function showsMessage(
+  { messageApprovalCards, chatApprovalCards }: SocketData,
+  message: OutgoingMessage | undefined,
+): boolean {
+  if (!message) return true;
+  return ("kind" in message ? chatApprovalCards : messageApprovalCards) === true;
+}
+
 function describeConversationDevice(
   owner: SessionOwner | null,
   hasMapActions: boolean,
@@ -1273,10 +1286,11 @@ function describeConversationDevice(
   driver?: OperatorDriver,
   callDevice?: CallDevice,
   locale?: VoiceLocale,
+  clock = "",
 ): string {
   const prompts = controlPrompts(locale);
   if (owner !== "desktop" && owner !== "android")
-    return driver === "brain" ? prompts.noDeviceBrain : prompts.noDeviceOther;
+    return (driver === "brain" ? prompts.noDeviceBrain : prompts.noDeviceOther) + clock;
   const device =
     owner === "android"
       ? prompts.surfaceAndroidPhone
@@ -1291,16 +1305,6 @@ function describeConversationDevice(
     : prompts.noDeviceName;
   const detail = callDevice ? prompts.deviceDetail(label) : "";
   const delivery = wrist ? prompts.wristDelivery : "";
-  const clock = callDevice?.timeZone
-    ? prompts.localClock(
-        formatSpokenLocalDateTime(Date.now(), {
-          timeZone: callDevice.timeZone,
-          locale,
-          includeYear: true,
-        }).formatted,
-        driver ? callDevice.timeZone : undefined,
-      )
-    : "";
   const identity = prompts.conversationDeviceIdentity(surface, detail, delivery, clock);
   if (driver === "brain" && !hasMapActions) return identity;
   const directions =
@@ -1459,6 +1463,7 @@ const clientAnalysisSwapCancelledMessageSchema = z.strictObject({
 });
 
 export function createControlService(options: ControlServiceOptions = {}) {
+  const ownerClock = options.ownerClock ?? new OwnerClock();
   const traceControl = process.env.OVERSEER_ACCEPTANCE_TRACE_CONTROL === "1";
   let traceBudget = 64;
   const trace = (stage: string, elapsedMs = 0) => {
@@ -1932,10 +1937,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
     socket: ServerWebSocket<SocketData> | undefined,
     owner: DaemonToolScope,
     active: DaemonToolScope | undefined,
-    withMessage: boolean,
+    message: OutgoingMessage | undefined,
   ): PluginApprovalScreen {
     if (!socket?.data.pluginApprovalCards) return "no_screen";
-    if (withMessage && !socket.data.messageApprovalCards) return "outdated_app";
+    if (!showsMessage(socket.data, message)) return "outdated_app";
     const taken =
       (active && codingApprovals.currentCard(active)) ||
       daemonTools.currentCard(owner, active)?.state === "pending";
@@ -1977,7 +1982,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             (socket.data.codingApprovalCards && scope
               ? codingApprovals.currentCard(scope)
               : undefined) ??
-            (plugin?.args.message && !socket.data.messageApprovalCards ? undefined : plugin) ??
+            (showsMessage(socket.data, plugin?.args.message) ? plugin : undefined) ??
             (owner ? daemonTools.currentCard(owner, scope) : null),
         };
         socket.send(JSON.stringify(message));
@@ -2085,6 +2090,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
         return undefined;
       }
     })();
+    // The device in use says where the owner is, even when the reply does not depend on which it is.
+    ownerClock.seenIn(activeDevice?.timeZone ?? client?.callDevice?.timeZone);
+    // The voice needs the zone but not when its offset changes.
+    const clock = driver
+      ? ownerClock.describe(undefined, locale)
+      : controlPrompts(locale).localClock(
+          localClock(Date.now(), { timeZone: ownerClock.timeZone, locale }),
+        );
     return describeConversationDevice(
       owner,
       !!client?.actionProvider,
@@ -2092,6 +2105,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       driver,
       activeDevice ?? (client?.callDevice?.kind === "ipad" ? client.callDevice : undefined),
       locale,
+      clock,
     );
   }
   async function callLocality(
@@ -2862,8 +2876,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               const current = currentScope();
               return !!current && daemonToolScopeKey(current) === daemonToolScopeKey(scope);
             },
-            (withMessage) =>
-              approvalScreen(socket, scope, daemonToolScope(sessionId, socket), withMessage),
+            (message) => approvalScreen(socket, scope, daemonToolScope(sessionId, socket), message),
             () => {
               sendApprovalCards(socket);
               options.workGraph?.markDirty(sessionId);
@@ -5471,6 +5484,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               init.owner,
               init.provider === "openai" && !!voiceCallId,
             );
+            ownerClock.seenIn(data.callDevice?.timeZone);
             data.actionApprovalCards = value.actionApprovalCards === 1;
             data.codingApprovalCards =
               data.actionApprovalCards &&
@@ -5480,6 +5494,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             data.pluginApprovalCards = data.actionApprovalCards && value.pluginApprovalCards === 1;
             data.messageApprovalCards =
               data.pluginApprovalCards && value.messageApprovalCards === 1;
+            data.chatApprovalCards = data.pluginApprovalCards && value.chatApprovalCards === 1;
             data.draftCards = value.draftCards === 1;
             data.reminderPauseCards =
               data.principal.kind === "admin" &&
@@ -5748,6 +5763,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
               phoneActions.receive(socket, value);
             return;
           }
+          if (value?.type === "device.time_zone") {
+            const timeZone = readTimeZone(value.timeZone);
+            if (data.callDevice && timeZone) {
+              data.callDevice = { ...data.callDevice, timeZone };
+              ownerClock.seenIn(timeZone);
+            }
+            return;
+          }
           if (value?.type === "call.calendar") {
             if (
               !data.callCalendar ||
@@ -5762,12 +5785,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
             }
             const snapshot = deviceCalendar.safeParse(value);
             const scope = calendarScope.safeParse(value.scope);
-            if (snapshot.success && scope.success)
-              data.callCalendar.receive({
-                snapshot: snapshot.data,
-                timeZone: readTimeZone(value.timeZone),
-                scope: scope.data,
-              });
+            if (snapshot.success && scope.success) {
+              const timeZone = readTimeZone(value.timeZone);
+              ownerClock.seenIn(timeZone);
+              data.callCalendar.receive({ snapshot: snapshot.data, timeZone, scope: scope.data });
+            }
             return;
           }
           if (value?.type === "call.motion" || value?.type === "call.location") {
@@ -7305,12 +7327,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ? pluginApprovals.bind(
             expected,
             isOwnerCurrent,
-            (withMessage) =>
+            (message) =>
               approvalScreen(
                 targetFor(ledger.actionSession(sessionId), false)?.socket,
                 expected,
                 daemonToolScope(sessionId),
-                withMessage,
+                message,
               ),
             refreshCards,
             {

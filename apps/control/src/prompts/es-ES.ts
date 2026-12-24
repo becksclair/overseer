@@ -16,11 +16,18 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
     ` Si preguntan desde qué dispositivo viene esta llamada, responde directamente con el tipo y el nombre reportado. ${label}`,
   wristDelivery:
     " La persona que llama habla desde su reloj. Haz que la respuesta hablada sea fácil de seguir de oído. Empieza por lo útil en peticiones prácticas y sigue su ritmo en el detalle y la charla. Cuando ayude una imagen o algo visual, ponlo en el chat compartido y cuenta el resumen útil en voz alta. Di que ya está ahí solo cuando se confirme la entrega.",
-  localClock: (formatted, timeZone) =>
-    timeZone
-      ? ` Fecha y hora local cuando se preparó este contexto (${timeZone}): ${formatted}.`
-      : ` Fecha y hora local cuando se preparó este contexto: ${formatted}.`,
-  clockNow: (formatted) => `Fecha y hora local ahora: ${formatted}. Es solo para que lo sepas.`,
+  localClock: ({ formatted, zone, offset }) =>
+    ` Fecha y hora local cuando se preparó este contexto: ${formatted}.${zone ? ` Zona horaria: ${zone} (${offset}).` : ""}`,
+  clockChanges: ({ zone, previous, next }) =>
+    [
+      previous && ` Antes de ${previous.at} la diferencia allí era ${previous.offset}.`,
+      next && ` Desde ${next.at} es ${next.offset}.`,
+      zone && " El correo y las herramientas suelen dar las horas en UTC.",
+    ]
+      .filter(Boolean)
+      .join(""),
+  clockNow: ({ formatted, zone, offset }) =>
+    `Fecha y hora local ahora: ${formatted}${zone ? ` (${zone}, ${offset})` : ""}. Es solo para que lo sepas.`,
   conversationDeviceIdentity: (surface, detail, delivery, clock) =>
     `Dispositivo de conversación de Overseer: ${surface}.${detail}${delivery}${clock}`,
   directionsMacMaps:

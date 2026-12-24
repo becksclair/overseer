@@ -1,4 +1,8 @@
-import { pluginMcpApprovalSchema, type PluginMcpApproval } from "@overseer/protocol";
+import {
+  pluginMcpApprovalSchema,
+  type OutgoingMessage,
+  type PluginMcpApproval,
+} from "@overseer/protocol";
 import type {
   DaemonApprovalCommand,
   DaemonToolOwner,
@@ -120,7 +124,7 @@ export class PluginApprovals {
   bind(
     scope: DaemonToolScope,
     current: () => boolean,
-    screen: (withMessage: boolean) => PluginApprovalScreen,
+    screen: (message: OutgoingMessage | undefined) => PluginApprovalScreen,
     refresh: () => void,
     options: {
       signal?: AbortSignal;
@@ -178,7 +182,7 @@ export class PluginApprovals {
         return approved;
       };
       if (decision === "allow") return settle(valid() ? "approved" : "over");
-      const ready = this.#pending.has(session) ? "busy" : screen(withMessage);
+      const ready = this.#pending.has(session) ? "busy" : screen(message);
       // A job that goes on after a hang-up learns that the owner has no screen, not that it is over.
       if (!signal.aborted && ready !== "ready") return settle(ready);
       if (!valid()) return settle("over");
@@ -238,7 +242,7 @@ export class PluginApprovals {
         const lost = (): PluginApprovalOutcome | undefined => {
           if (!valid()) return "withdrawn";
           if (Date.now() >= card.expiresAt) return "unanswered";
-          const now = screen(withMessage);
+          const now = screen(message);
           if (now === "ready") return undefined;
           return now === "busy" ? "withdrawn" : "screen_lost";
         };

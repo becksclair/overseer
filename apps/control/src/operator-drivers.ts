@@ -48,6 +48,7 @@ import {
 } from "@overseer/operator-contract";
 import type { PersonaSnapshot } from "@overseer/personas";
 import { parseThreadId } from "./brain-transcript-store.ts";
+import type { OwnerClock } from "./owner-clock.ts";
 import { PROCEDURE_DISCOVERY_PROMPT } from "./learning/discovery.ts";
 import { loadNodeReplSkillGuidance, TWO_TIER_ROUTING_GUIDANCE } from "./node-repl-worker.ts";
 
@@ -321,6 +322,7 @@ export function brainFromEnvironment(
   foregroundPointerIndex?: BrainOperatorOptions["foregroundPointerIndex"],
   /** The options saved in Settings, read again for each use. */
   savedOptions?: () => OperatorSettings["options"],
+  ownerClock?: OwnerClock,
 ): BrainDriver {
   const fireworksKeyFile = fireworksKeyFromEnvironment(environment, allowFireworksPluginRoute);
   const anthropicKeyFile = anthropicBrainKeyFromEnvironment(environment);
@@ -336,6 +338,7 @@ export function brainFromEnvironment(
       credentialsFile: environment.OVERSEER_BRAIN_CREDENTIALS,
     }),
     systemPrompt: BRAIN_SYSTEM_PROMPT,
+    ...(ownerClock && { localClock: () => ownerClock.describe() }),
     ...(foregroundPointerIndex && { foregroundPointerIndex }),
     ...(sessionPersona && {
       foregroundSystemPrompt: (threadId: string) => {

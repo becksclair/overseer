@@ -15,11 +15,12 @@ import { z } from "zod";
 import { preferLocalCamKontrol } from "./cam-kontrol-mcp.ts";
 import { protectText } from "./diagnostic-note.ts";
 import {
+  canSendMessage,
   describeSendReviews,
+  hintsWithoutSending,
   MessageReviewError,
   outgoingMessage,
   sendReviewOf,
-  sendsMessage,
 } from "./message-review.ts";
 import {
   containsOnePasswordReference,
@@ -945,6 +946,10 @@ export class PortableMcpPool {
       throw new MessageReviewError(
         `The message could not be read to show the owner: ${extractToolText(shown as { content?: unknown[] })}`,
       );
+    if (!canSendMessage(shown["_meta"]))
+      throw new MessageReviewError(
+        `The plugin has no message to show the owner: ${extractToolText(shown as { content?: unknown[] })}`,
+      );
     return outgoingMessage(shown["_meta"], args[review.digest]);
   }
 
@@ -992,10 +997,14 @@ export class PortableMcpPool {
       throw new PortableMcpError(`Arguments for "${toolName}" did not match the tool schema.`);
     }
 
+    const otherHints = hintsWithoutSending(rawTool["_meta"], parsedArgs.data);
+    const tool = otherHints
+      ? { ...cachedTool, annotations: { ...cachedTool.annotations, ...otherHints } }
+      : cachedTool;
     const permission = (tier: PluginPermissionTier): PluginToolPermissionDecision =>
-      tier !== "full_access" && sendsMessage(rawTool["_meta"])
+      tier !== "full_access" && canSendMessage(rawTool["_meta"]) && !otherHints
         ? "require_approval"
-        : evaluatePluginToolPermission(tier, cachedTool.annotations);
+        : evaluatePluginToolPermission(tier, tool.annotations);
     const decision = permission(installation.permissionTier);
     let message: OutgoingMessage | undefined;
     if (options.authorize) {
@@ -1005,12 +1014,12 @@ export class PortableMcpPool {
       conn.inFlightCalls += 1;
       this.#clearIdleTimer(conn);
       try {
-        if (decision === "require_approval")
+        if (decision === "require_approval" && !otherHints)
           message = await this.#outgoingMessage(id, conn, rawTool, parsedArgs.data, options.signal);
         allowed = await options.authorize({
           plugin: id.plugin,
           server: id.server,
-          tool: cachedTool,
+          tool,
           arguments: structuredClone(parsedArgs.data),
           permissionTier: installation.permissionTier,
           decision,
@@ -1108,7 +1117,7 @@ export class PortableMcpPool {
       const said = extractToolText(result as { content?: unknown[]; structuredContent?: unknown });
       // The review tool's own answer says that the owner is looking at the message.
       const unseen =
-        result.isError || sendsMessage(rawTool["_meta"])
+        result.isError || canSendMessage(rawTool["_meta"])
           ? undefined
           : describeSendReviews([...conn.rawTools.values()]).get(rawTool.name);
       const text = unseen ? `${unseen}\n\n${said}` : said;

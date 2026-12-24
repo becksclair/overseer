@@ -85,8 +85,11 @@ const pluginApprovalId = z
 
 const messageAddress = z.strictObject({ name: quotedText.optional(), email: quotedText });
 
-/** The exact message an approved send delivers. Nothing in it may be shortened: a longer one is refused. */
-export const outgoingMessageSchema = z.strictObject({
+const messageAttachments = z.array(
+  z.strictObject({ name: quotedText, size: z.number().nonnegative().optional() }),
+);
+
+const outgoingEmailSchema = z.strictObject({
   from: z.array(messageAddress),
   replyTo: z.array(messageAddress),
   to: z.array(messageAddress),
@@ -96,14 +99,36 @@ export const outgoingMessageSchema = z.strictObject({
   text: quotedText,
   /** The plain-text version, when it says something other than `text`. */
   plainText: quotedText.optional(),
-  attachments: z.array(
-    z.strictObject({ name: quotedText, size: z.number().nonnegative().optional() }),
-  ),
+  attachments: messageAttachments,
   /** Characters a reader cannot see were left out of what is shown. */
   hiddenCharacters: z.boolean(),
   /** An earlier attempt to send it may have gone through. */
   mayAlreadyBeSent: z.boolean(),
 });
+
+const quotedChatMessage = z.strictObject({ sender: quotedText, text: quotedText });
+
+const outgoingChatSchema = z.strictObject({
+  kind: z.literal("chat"),
+  /** The chat app it goes out through. */
+  service: quotedText,
+  recipient: z.strictObject({
+    kind: z.enum(["person", "group", "self"]),
+    name: quotedText.optional(),
+    number: quotedText.optional(),
+  }),
+  /** The message this one answers or, when `text` is a reaction, reacts to. */
+  replyTo: quotedChatMessage.optional(),
+  reactionTo: quotedChatMessage.optional(),
+  text: quotedText,
+  attachments: messageAttachments,
+  /** The chat deletes its messages after this long. */
+  disappearsAfterSeconds: z.number().int().positive().optional(),
+  hiddenCharacters: z.boolean(),
+});
+
+/** The exact message an approved send delivers. Nothing in it may be shortened: a longer one is refused. */
+export const outgoingMessageSchema = z.union([outgoingEmailSchema, outgoingChatSchema]);
 
 export const pluginMcpApprovalSchema = z.strictObject({
   state: z.literal("pending"),
@@ -118,7 +143,10 @@ export const pluginMcpApprovalSchema = z.strictObject({
     mcpTool: approvalLine,
     summary: approvalText.max(2_000),
     destructive: z.boolean(),
-    /** Only sent to a client that says it can show it (`messageApprovalCards`). */
+    /**
+     * Only sent to a client that says it can show it: an email needs `messageApprovalCards` and a
+     * chat message `chatApprovalCards`.
+     */
     message: outgoingMessageSchema.optional(),
   }),
 });
@@ -134,6 +162,8 @@ export const actionApprovalControlMessageSchema = z.strictObject({
 
 export type CodingApproval = z.infer<typeof codingApproval>;
 export type PluginMcpApproval = z.infer<typeof pluginMcpApprovalSchema>;
+export type OutgoingEmail = z.infer<typeof outgoingEmailSchema>;
+export type OutgoingChat = z.infer<typeof outgoingChatSchema>;
 export type OutgoingMessage = z.infer<typeof outgoingMessageSchema>;
 export type ActionApproval = z.infer<typeof actionApproval>;
 export type ActionApprovalControlMessage = z.infer<typeof actionApprovalControlMessageSchema>;
