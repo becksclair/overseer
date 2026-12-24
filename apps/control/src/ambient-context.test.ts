@@ -818,7 +818,7 @@ describe("between two calls", () => {
     });
     first.flush();
     const said = first.take();
-    expect(said).toContain("this is news to Bex");
+    expect(said).toContain("Bex may not know yet");
     expect(said).toContain("- New: Dentist");
     expect(said).toContain("- Friday");
     const kept = ["Standup", "Dentist"].map((title) => dated(title, 0));
@@ -829,7 +829,7 @@ describe("between two calls", () => {
     first.flush();
     const inRange = first.take();
     expect(inRange).toContain("- Saturday");
-    expect(inRange).not.toContain("this is news to Bex");
+    expect(inRange).not.toContain("Bex may not know yet");
   });
 
   test("an event is not called cancelled while the other calendar has yet to report", () => {

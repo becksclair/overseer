@@ -322,9 +322,9 @@ const wording = {
     withdrawn:
       "No longer available. Disregard everything earlier from this source, in your instructions too: it can have changed since, so none of it counts as current. If a later update lists it again, that one holds.",
     untoldPlans:
-      "Unless it has already come up, this is news to Bex. When it bears on an answer, say what changed.",
+      "Bex may not know yet. An answer that rests on it says what changed. Otherwise it can wait until Bex has finished.",
     withdrawnPlans:
-      "What you already told Bex from it in this call cannot be confirmed any more either, and if Bex still counts on it, Bex needs to know that.",
+      "What you already told Bex from it in this call cannot be confirmed any more either, and if Bex still counts on it, Bex needs to know that. Looking again will not bring it back, so there is nothing to wait for when Bex asks about it.",
     empty: "Nothing is left. Everything earlier from this source is done or gone.",
     overflow: "Too much to include here. Nothing earlier from this source still holds.",
     added: "New: ",
@@ -345,9 +345,9 @@ const wording = {
     withdrawn:
       "Ya no está disponible. Descarta todo lo anterior de esta fuente, también en tus instrucciones: puede haber cambiado, así que nada de ella cuenta como actual. Si una actualización posterior la vuelve a traer, vale esa.",
     untoldPlans:
-      "Si no ha salido ya, Bex aún no lo sabe. Cuando afecte a una respuesta, di qué ha cambiado.",
+      "Puede que Bex aún no lo sepa. Una respuesta que dependa de ello dice qué ha cambiado. Si no, puede esperar a que Bex termine.",
     withdrawnPlans:
-      "Lo que ya le has contado a Bex de ella en esta llamada tampoco se puede confirmar ya, y si Bex sigue contando con ello, tiene que saberlo.",
+      "Lo que ya le has contado a Bex de ella en esta llamada tampoco se puede confirmar ya, y si Bex sigue contando con ello, tiene que saberlo. Volver a mirar no lo recupera, así que no hay nada que esperar cuando Bex pregunte por ello.",
     empty: "No queda nada. Todo lo anterior de esta fuente está hecho o ya no está.",
     overflow: "Hay demasiado para incluirlo aquí. Lo anterior de esta fuente ya no vale.",
     added: "Nuevo: ",

@@ -639,7 +639,7 @@ test("the clock says how long is left until today's plans, and follows one that 
   await settled();
   // Before Bex asks: the change, that it is news to her, and the time that is left now.
   const told = words(day.take());
-  expect(told).toContain("this is news to Bex");
+  expect(told).toContain("Bex may not know yet");
   expect(told).toContain("Until 15:30 it is 6 h 26 min.");
   expect(told.indexOf("Changed to:")).toBeLessThan(told.indexOf("Until 15:30"));
   expect(told).not.toContain("Until 14:00");
