@@ -16,10 +16,13 @@ afterEach(async () => {
 /** The line without a browser. `connect` opens a session as the daemon or the partner would. */
 async function openLine(read: Reader) {
   const exposed: Record<string, (...args: string[]) => unknown> = {};
+  const page: string[] = [];
   const line = await RehearsalLine.on(
     {
-      evaluate: (async (script: string) =>
-        script.startsWith("window.answer") ? "answer" : undefined) as never,
+      evaluate: (async (script: string) => {
+        page.push(script);
+        return script.startsWith("window.answer") ? "answer" : undefined;
+      }) as never,
       exposeFunction: (async (name: string, run: (...args: string[]) => unknown) => {
         exposed[name] = run;
       }) as never,
@@ -58,7 +61,7 @@ async function openLine(read: Reader) {
       },
     };
   };
-  return { line, connect };
+  return { line, connect, page };
 }
 
 const says = (say: string, hand_over = false): Reply => ({ say, hand_over });
@@ -191,4 +194,33 @@ test("a reply without a message is asked for again", async () => {
   closers.push(() => fetching.mockRestore());
   expect(await createReader("key").read("", [])).toEqual(says("Hello."));
   expect(fetching).toHaveBeenCalledTimes(2);
+});
+
+test("a caller given a line while she is speaking says it once and then listens", async () => {
+  const { line, connect } = await openLine(async (instructions, history) => {
+    if (instructions.startsWith("assistant")) return says(history.length ? "" : "Lunch moved.");
+    return says(history.at(-1)?.role === "assistant" ? "Never mind, I will look." : "");
+  });
+  const assistant = await connect("assistant", "assistant");
+  const caller = await connect("caller", "caller");
+  caller.pickUp();
+  await settled();
+  assistant.pickUp();
+  await assistant.seen("session.output_transcript.delta");
+  await line.recite("Where to?");
+  await settled();
+  expect(caller.said()).toBe("Where to?");
+});
+
+test("the page hears of what she was told before its channel opened", async () => {
+  const { connect, page } = await openLine(async () => says(""));
+  const assistant = await connect("assistant");
+  const emitted = () => page.filter((script) => script.startsWith("window.emit"));
+  assistant.send({ type: "session.thinking.append", content: "Lunch moved.", event_id: "early" });
+  await assistant.seen("session.thinking.appended");
+  expect(emitted()).toEqual([]);
+  assistant.pickUp();
+  const [started, appended] = emitted();
+  expect(started).toContain("session.started");
+  expect(appended).toContain("early");
 });

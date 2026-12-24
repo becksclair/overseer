@@ -156,15 +156,12 @@ async function converse(
     else {
       const asked = Date.now();
       const words = cues[cue++];
+      moments.at(-1)!.words = words;
+      // On a live call she is given only the motive. A line to repeat would make her read it out.
       if (rehearsal && words) {
         await call.tellCaller("instructions", step.text);
         await rehearsal.recite(words);
-        moments.at(-1)!.words = words;
-      } else {
-        // On a live call she says it her own way. The line only keeps what she asks about the same.
-        const example = words ? ` (${words})` : "";
-        await call.tellCaller(step.now ? "commentary" : "instructions", step.text + example);
-      }
+      } else await call.tellCaller(step.now ? "commentary" : "instructions", step.text);
       // She brings it up at a natural moment. If the talk has died down she needs a push.
       await until(
         "the caller to speak",

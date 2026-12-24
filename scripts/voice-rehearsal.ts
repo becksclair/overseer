@@ -168,6 +168,8 @@ class Session {
   readonly history: Message[] = [];
   closed = false;
   private open = false;
+  /** Events from before the page could receive any. */
+  private readonly held: string[] = [];
   private thinking = false;
   private due = false;
   private turns = 0;
@@ -209,6 +211,11 @@ class Session {
     if (this.closed && event.type !== "session.closed") return;
     const raw = JSON.stringify({ event_id: `event_${crypto.randomUUID()}`, ...event });
     for (const socket of this.sockets) socket.send(raw);
+    if (this.open) this.toPage(raw);
+    else this.held.push(raw);
+  }
+
+  private toPage(raw: string) {
     void this.line.page
       .evaluate(`window.emit(${JSON.stringify(this.id)}, ${JSON.stringify(raw)})`)
       .catch(this.line.failed);
@@ -224,6 +231,7 @@ class Session {
     if (this.open) return;
     this.open = true;
     this.emit(this.started);
+    for (const raw of this.held.splice(0)) this.toPage(raw);
     void this.answer();
   }
 
@@ -286,6 +294,8 @@ class Session {
         await Bun.sleep(ANSWER_AFTER_MS);
         await this.line.quiet();
         this.due = false;
+        // It has just said a line it was given, and nobody has answered yet.
+        if (this.history.at(-1)?.role === "assistant") continue;
         this.turns++;
         const before = this.history.length;
         const reply = await this.line.read(this.instructions, [...this.history]);

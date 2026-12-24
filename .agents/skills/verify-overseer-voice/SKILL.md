@@ -44,9 +44,9 @@ Most of a voice test bill is GPT-Live minutes. Choose the line by what the call 
   call the caller brings the subjects up in their own way, on a rehearsal with exactly those lines.
   `--fresh` ignores the take.
 - **Keep a take.** Every `voice:awareness` run leaves `private/take.json`. Copy it to
-  `scripts/voice-takes/` and edit it: a cue must not contain what the assistant is meant to bring
-  up. A take is ignored once its scenario's brief or steps change, and a test fails until it is
-  renewed. A scenario whose greeting matters has `fromTheTop` and keeps no small talk.
+  `scripts/voice-takes/` and write its empty cues: a cue must not contain what the assistant is
+  meant to bring up. A take is ignored once its scenario's brief or steps change, and a test fails
+  until it is renewed. A scenario whose greeting matters has `fromTheTop` and keeps no small talk.
 - **Fork a finished call.** `--fork-from` continues a recorded call. The fork keeps that call's
   instructions and voice, so use it to vary what happens next, not to compare personas.
 - **Listen again.** `--recheck` and `phone-price-eval.ts --report` judge a kept call for free.

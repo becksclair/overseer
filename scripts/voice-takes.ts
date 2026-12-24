@@ -51,7 +51,10 @@ export const afterOpening = <T extends { do: string }>(steps: readonly T[]) =>
 export function takeFrom(
   plan: Plan,
   said: readonly Said[],
-  /** `words` are those the caller was given. What she had begun to say before them is not the cue. */
+  /**
+   * `words` is the line an earlier take had for a cue. Without one it is left empty: she can raise a
+   * subject in the middle of a turn, so nothing tells which of her words did.
+   */
   moments: readonly { at: number; step: string; words?: string }[],
 ): CallTake {
   const happens = moments.find(({ step }) => !step.startsWith("talk"))?.at ?? Infinity;
@@ -60,12 +63,7 @@ export function takeFrom(
     opening: plan.fromTheTop
       ? []
       : said.filter(({ at }) => at < happens).map(({ role, text }) => ({ role, text })),
-    cues: moments
-      .filter(({ step }) => step.startsWith("cue"))
-      .map(
-        ({ at, words }) =>
-          words ?? said.find((turn) => turn.role === "user" && turn.at >= at)?.text ?? "",
-      ),
+    cues: moments.filter(({ step }) => step.startsWith("cue")).map(({ words }) => words ?? ""),
   };
 }
 

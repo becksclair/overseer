@@ -37,22 +37,22 @@ const moments = [
   { at: 30, step: "cue: Say goodbye" },
 ];
 
-test("a take keeps the small talk and the words each subject was opened with", () => {
+test("a take keeps the small talk, and leaves the lines nobody wrote empty", () => {
   const take = takeFrom(plan, said, moments);
   expect(take.opening).toEqual([
     { role: "assistant", text: "Hi." },
     { role: "user", text: "Hello, Kate." },
   ]);
-  expect(take.cues).toEqual(["What time is it?", "Bye."]);
+  expect(take.cues).toEqual(["", ""]);
   expect(afterOpening(plan.steps).map((step) => step.do)).toEqual(["change", "cue", "cue"]);
   expect(takeFrom({ ...plan, fromTheTop: true }, said, moments).opening).toEqual([]);
 });
 
-test("a line the caller was given is kept instead of what she was already saying", () => {
+test("the lines of an earlier take carry over", () => {
   const given = moments.map((moment) =>
     moment.step.endsWith("time") ? { ...moment, words: "Have you got the time?" } : moment,
   );
-  expect(takeFrom(plan, said, given).cues).toEqual(["Have you got the time?", "Bye."]);
+  expect(takeFrom(plan, said, given).cues).toEqual(["Have you got the time?", ""]);
 });
 
 const delta = (at: number, type: string, transcript: string) => ({ at, type, transcript });
@@ -145,6 +145,7 @@ test("every take kept in the repository fits its scenario", async () => {
       const call = calls[index]!;
       expect([file, fits(take, call)]).toEqual([file, true]);
       expect(take.cues).toHaveLength(call.steps.filter((step) => step.do === "cue").length);
+      expect(take.cues.filter((words) => !words.trim())).toEqual([]);
       if (call.fromTheTop) expect(take.opening).toEqual([]);
     }
   }
