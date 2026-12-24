@@ -779,7 +779,7 @@ const analysisMode = createAnalysisModeController(
     onStartCall() {
       closePanel();
       const blocker = lifecycleBusy
-        ? "A conversation is still opening. Try Analysis again in a moment."
+        ? "Overseer is still finishing something. Try Analysis again in a moment."
         : voiceCall.phase === "ending"
           ? "The last call is still ending. Try Analysis again in a moment."
           : undefined;
@@ -2473,11 +2473,12 @@ const analysisSwapQueue = createAnalysisModeSwapQueue({
     }
     throw lastError ?? new Error("Analysis mode swap failed");
   },
-  onError(error) {
+  onError(error, { mode }) {
     const callId = activeOpenAiCallId;
     const generation = activeOpenAiGeneration;
-    if (callId && armMediaRecoveryAfterSwap(generation, callId)) return;
-    showError(error);
+    const recovering = callId !== undefined && armMediaRecoveryAfterSwap(generation, callId);
+    // Recovery keeps the call but not Analysis, so say why it closed.
+    if (!recovering || mode === "enter") showError(error);
   },
 });
 

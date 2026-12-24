@@ -24,6 +24,23 @@ export function installCalls(catalogItem) {
   const control = (message) =>
     emit("SecureCredential", "controlMessage", { message: JSON.stringify(message) });
   let session;
+  const event = (type, payload) =>
+    control({
+      type: "event",
+      event: {
+        protocolVersion: 1,
+        sessionId: session.sessionId,
+        provider: session.provider,
+        connectionEpoch: epoch,
+        eventId: "qa-" + ++sequence,
+        sequence,
+        createdAt: new Date().toISOString(),
+        source: "system",
+        ingestionPolicy: "exclude",
+        type,
+        payload,
+      },
+    });
   const native = {
     checkPermissions: () => ({ microphone: qa.microphone }),
     requestPermissions: () => ({ microphone: qa.microphone }),
@@ -43,22 +60,7 @@ export function installCalls(catalogItem) {
         livePersona: { provider: "openai", voice: "marin" },
       };
       control(session);
-      control({
-        type: "event",
-        event: {
-          protocolVersion: 1,
-          sessionId,
-          provider,
-          connectionEpoch: epoch,
-          eventId: "ready-" + epoch,
-          sequence: ++sequence,
-          createdAt: new Date().toISOString(),
-          source: "system",
-          ingestionPolicy: "exclude",
-          type: "SessionReady",
-          payload: { owner: "android", resumed: true },
-        },
-      });
+      event("SessionReady", { owner: "android", resumed: true });
       return {};
     },
     getSessionCatalogItem: ({ sessionId }) => ({ ...qa.catalogItem, sessionId }),
@@ -75,10 +77,13 @@ export function installCalls(catalogItem) {
             ? { ok: false, reason: "Private analysis needs recording off." }
             : { ok: true, active }),
         });
+        if (qa.failSwap)
+          event("VoiceAnalysisModeChanged", { active, swap: "enter", swapGeneration: 1 });
       }
       return { sent: true };
     },
-    async createOpenAiCall() {
+    async createOpenAiCall({ analysisSwap }) {
+      if (analysisSwap && qa.failSwap) throw new Error("The voice provider is busy.");
       qa.calls += 1;
       await qa.hold;
       return { answerSdp: "v=0\r\n" };
@@ -99,6 +104,7 @@ export function installCalls(catalogItem) {
     stats: () => ({ inputLevel: 0, outputLevel: 0 }),
     start: ({ id }) => ({ id, interrupted: false, routes: [], selection: "" }),
     stop: () => ({}),
+    removeListener: () => ({}),
     offerNotifications: () => ({}),
   };
   const bridge = window.Capacitor;
@@ -233,4 +239,15 @@ export async function proveAnalysisStart(page, { shot }) {
   await hangUp();
   await set({ refuseAnalysis: false });
   await ordinaryCall(5);
+
+  await set({ failSwap: true });
+  await toggle.tap();
+  await message.filter({ hasText: "The voice provider is busy." }).waitFor();
+  await page.locator('html:not([data-analysis-mode="true"])').waitFor();
+  await label("End voice");
+  await page.locator("#analysis-mode-toggle:not([data-idle]):enabled").waitFor();
+  assert(await message.isVisible(), "The recovered call still says why Analysis closed");
+  await set({ failSwap: false });
+  await hangUp();
+  await ordinaryCall(6);
 }

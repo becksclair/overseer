@@ -4014,6 +4014,7 @@ function disposeRemoteAudio(
 }
 
 function handleDesktopPeerDisconnected() {
+  analysisMode.dropPendingEntry();
   void camera.stop("call-failed");
   attachedCameraTrack = undefined;
   activeSwapGeneration = 0;
@@ -4547,6 +4548,16 @@ function queueSessionStop(call = callGeneration, endedEvent?: Record<string, unk
   return lifecycleTask;
 }
 
+/** Entering Analysis replaces the first peer, whose open channel releases the opening audio. */
+function allowAnalysisOnceConnected(signal: AbortSignal) {
+  const channel = eventChannel?.channel;
+  const allow = () => {
+    if (!signal.aborted) analysisMode.setCallRunning(true);
+  };
+  if (channel?.readyState === "open") allow();
+  else channel?.addEventListener("open", allow, { once: true });
+}
+
 async function startSession() {
   if (running) return;
   dismissCallReceipt();
@@ -4580,8 +4591,7 @@ async function startSession() {
     const callStartedAt = new Date().toISOString();
     await startMedia(currentIdentity.openaiDataChannelId, capture, tapAtMs, forkPointerId);
     callLifetime.signal.throwIfAborted();
-    analysisMode.setCallRunning(true);
-    callLifetime.signal.throwIfAborted();
+    allowAnalysisOnceConnected(callLifetime.signal);
     callMeter.start();
     const attemptId = openAiHangup?.desktopAttemptId;
     chatTimeline.recordCallStart({

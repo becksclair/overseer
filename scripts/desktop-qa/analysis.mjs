@@ -8,8 +8,12 @@ import { setTimeout as delay } from "node:timers/promises";
 
 function installPageStandIns() {
   class Channel extends EventTarget {
-    readyState = "open";
+    readyState = "connecting";
     send() {}
+    open() {
+      this.readyState = "open";
+      this.dispatchEvent(new Event("open"));
+    }
     close() {
       this.readyState = "closed";
     }
@@ -17,7 +21,7 @@ function installPageStandIns() {
   class Peer extends EventTarget {
     localDescription = { type: "offer", sdp: "v=0\r\n" };
     createDataChannel() {
-      return (window.qaVoiceChannel = new Channel());
+      return (window.qaVoiceChannel = this.channel = new Channel());
     }
     addTrack(track) {
       if (track.kind === "audio") window.qaVoiceTrack = track;
@@ -29,7 +33,9 @@ function installPageStandIns() {
       return { type: "offer", sdp: "v=0\r\n" };
     }
     async setLocalDescription() {}
-    async setRemoteDescription() {}
+    async setRemoteDescription() {
+      if (!window.qaHoldChannel) this.channel.open();
+    }
     close() {}
   }
   window.RTCPeerConnection = Peer;
@@ -562,8 +568,16 @@ async function proveAnalysisStart({ app, page, useTheme }) {
     await delay(250);
     await page.screenshot({ path: `test-results/analysis-connecting-${theme}.png` });
   }
-  assert.equal(await sent(), before);
+  // Analysis replaces the first connection, which must open first to release the microphone.
+  await page.evaluate(() => (window.qaHoldChannel = true));
   await connect();
+  await delay(500);
+  assert.equal(await sent(), before, "Analysis replaced a connection that was still opening");
+  await page.locator("#analysis-mode-toggle[aria-busy]:disabled").waitFor({ timeout: 1_000 });
+  await page.evaluate(() => {
+    window.qaHoldChannel = false;
+    window.qaVoiceChannel.open();
+  });
   const collapse = companion.getByRole("button", { name: "Collapse diagnostic console" });
   await collapse.waitFor({ timeout: 5_000 });
   assert.equal(await active(), "true");
