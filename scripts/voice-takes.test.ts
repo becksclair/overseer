@@ -41,6 +41,13 @@ test("a take keeps the small talk and the words each subject was opened with", (
   expect(takeFrom({ ...plan, fromTheTop: true }, said, moments).opening).toEqual([]);
 });
 
+test("a line the caller was given is kept instead of what she was already saying", () => {
+  const given = moments.map((moment) =>
+    moment.step.endsWith("time") ? { ...moment, words: "Have you got the time?" } : moment,
+  );
+  expect(takeFrom(plan, said, given).cues).toEqual(["Have you got the time?", "Bye."]);
+});
+
 test("a take stops fitting when its scenario is rewritten", () => {
   const take = takeFrom(plan, said, moments);
   expect(fits(take, plan)).toBe(true);

@@ -287,6 +287,7 @@ export function callArguments(input: {
     counterpart.voice,
     "--partner-lang",
     "es-ES",
+    "--partner-waits",
     "--hold-resume-after-ms",
     "6000",
     "--partner-s",

@@ -73,7 +73,7 @@ export function createReader(
   { model = REHEARSAL_MODEL, effort = "low" }: { model?: string; effort?: "none" | "low" } = {},
 ) {
   const spent = { usd: 0 };
-  const read: Reader = async (instructions, history) => {
+  const ask = async (instructions: string, history: readonly Message[]) => {
     const response = await fetch("https://api.openai.com/v1/responses", {
       method: "POST",
       headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
@@ -98,10 +98,16 @@ export function createReader(
         spent.usd += priceLlmUsage(usage).costUsd;
       },
     )) as { output: { content?: { type: string; text?: string }[] }[] };
-    const text = output
-      .flatMap(({ content }) => content ?? [])
-      // It can think aloud in a message before the answer.
-      .findLast(({ type }) => type === "output_text")?.text;
+    return (
+      output
+        .flatMap(({ content }) => content ?? [])
+        // It can think aloud in a message before the answer.
+        .findLast(({ type }) => type === "output_text")?.text
+    );
+  };
+  const read: Reader = async (...turn) => {
+    // Now and then a reply has no message in it. That is no reason to lose a paid call.
+    const text = (await ask(...turn)) || (await ask(...turn));
     if (!text) throw new Error("The rehearsal model returned no words");
     return JSON.parse(text) as Reply;
   };
@@ -238,7 +244,7 @@ class Session {
         });
     }
     this.standby = setInterval(() => {
-      if (line.voice) return this.goOn();
+      if (line.voice) return line.patient ? undefined : this.goOn();
       if (!this.paused && !this.thinking && Date.now() - this.activeAt > STANDBY_AFTER_MS) {
         this.paused = true;
         this.emit({ type: "session.paused" });
@@ -325,6 +331,13 @@ class Session {
       this.wake();
       void this.answer();
     }
+  }
+
+  /** Tells this side of something that has happened, for it to react to in its own way. */
+  prompt(content: string) {
+    this.history.push({ role: "developer", content });
+    this.wake();
+    void this.answer();
   }
 
   private overhear({ words, audible }: Event) {
@@ -428,6 +441,8 @@ export class RehearsalLine {
   private readonly server: Bun.Server<Session>;
   /** While the caller's end is silent, nothing said there reaches her. */
   callerMuted = false;
+  /** The caller lets a silence stand, however long. Only the harness or the other side ends it. */
+  patient = false;
   /** An assistant who is on GPT-Live has the floor. */
   otherAudible = false;
   speaking = false;
@@ -559,6 +574,11 @@ export class RehearsalLine {
     await speech?.[0]?.clip();
     await this.quiet();
     await this.say(caller, text, speech);
+  }
+
+  /** Something the caller could not hear happens on their side, such as a key that was pressed. */
+  prompt(content: string) {
+    this.current("caller")?.prompt(content);
   }
 
   /** A scripted caller, whose words the driver already knows. */

@@ -75,7 +75,7 @@ type PersonaId = keyof typeof languages;
 const windowSeconds = 25;
 const windowStep = 20;
 
-type Moment = { at: number; step: string };
+type Moment = { at: number; step: string; words?: string };
 
 /** Waits for a pause of `ms` in which neither of them speaks. Talk that never pauses goes on. */
 const pause = (call: LabCall, ms: number) =>
@@ -165,6 +165,7 @@ async function converse(
       if (line && words) {
         await call.tellCaller("instructions", step.text);
         await line.recite(words);
+        moments.at(-1)!.words = words;
       } else await call.tellCaller(step.now ? "commentary" : "instructions", step.text);
       // She brings it up at a natural moment. If the talk has died down she needs a push.
       await until(

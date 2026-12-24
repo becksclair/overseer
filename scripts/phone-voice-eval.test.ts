@@ -2803,6 +2803,8 @@ describe("Round 1 review regression tests", () => {
     ]);
     expect(wave2SceneHarnessArgs(getWave2Scene("ivr-double-transfer-dtmf"))).toEqual([
       "--dtmf-partner-bridge",
+      "--hold-resume-after-ms",
+      "10000",
     ]);
     expect(wave2SceneHarnessArgs(getWave2Scene("price-change-decimal"))).toEqual([]);
   });

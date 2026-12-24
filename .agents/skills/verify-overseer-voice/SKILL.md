@@ -38,6 +38,8 @@ Most of a voice test bill is GPT-Live minutes. Choose the line by what the call 
   Pass `--caller gpt-live`, or `OVERSEER_VOICE_CALLER=gpt-live`, for a second GPT-Live session where
   the partner's own laughter, murmurs or interruptions are what is being tested. It doubles the
   price. The desktop harness always uses one.
+  After five seconds of silence that partner goes on. Give `--partner-waits` for a scene in which it
+  has to stay silent, such as a hold or a voicemail. The phone harnesses do.
 - **Several scenarios in one call.** `voice:awareness --suite` plays four calls that between them
   cover the other scenarios. Play a single scenario to look into a failure.
 - **Replay what was already said.** `scripts/voice-takes/<persona>-<scenario>.json` holds the small

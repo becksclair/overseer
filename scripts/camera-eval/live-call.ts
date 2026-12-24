@@ -198,7 +198,8 @@ async function main(): Promise<void> {
 
   const ledger = new SpendLedger("camera-live", limit);
   const minutes = clip.durationMs / 60_000;
-  ledger.assertRoom(minutes * (2 * USD_PER_VOICE_MINUTE + USD_PER_CAMERA_MINUTE) + 0.1);
+  const sessions = process.env.OVERSEER_VOICE_CALLER === "gpt-live" ? 2 : 1;
+  ledger.assertRoom(minutes * (sessions * USD_PER_VOICE_MINUTE + USD_PER_CAMERA_MINUTE) + 0.1);
 
   const footage = prepareWebcamClip(join(EVAL_DATA, "footage", `${clipId}.mp4`));
   const keys = await mkdtemp(join(tmpdir(), "overseer-camera-call-"));
@@ -279,8 +280,8 @@ async function main(): Promise<void> {
     if (startedAt) {
       const spoken = (Date.now() - startedAt) / 60_000;
       const run = `live-${clipId}`;
-      const usd = spoken * 2 * USD_PER_VOICE_MINUTE;
-      ledger.record({ run, model: "gpt-live-1.2", calls: 2, usd, estimated: true });
+      const usd = spoken * sessions * USD_PER_VOICE_MINUTE;
+      ledger.record({ run, model: "gpt-live-1.2", calls: sessions, usd, estimated: true });
       ledger.record({
         run,
         model: "deepseek-v4p1-flash-1214",

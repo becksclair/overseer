@@ -37,7 +37,8 @@ export const afterOpening = <T extends { do: string }>(steps: readonly T[]) =>
 export function takeFrom(
   plan: Plan,
   said: readonly Said[],
-  moments: readonly { at: number; step: string }[],
+  /** `words` are those the caller was given. What she had begun to say before them is not the cue. */
+  moments: readonly { at: number; step: string; words?: string }[],
 ): CallTake {
   const happens = moments.find(({ step }) => !step.startsWith("talk"))?.at ?? Infinity;
   return {
@@ -47,7 +48,10 @@ export function takeFrom(
       : said.filter(({ at }) => at < happens).map(({ role, text }) => ({ role, text })),
     cues: moments
       .filter(({ step }) => step.startsWith("cue"))
-      .map(({ at }) => said.find((turn) => turn.role === "user" && turn.at >= at)?.text ?? ""),
+      .map(
+        ({ at, words }) =>
+          words ?? said.find((turn) => turn.role === "user" && turn.at >= at)?.text ?? "",
+      ),
   };
 }
 

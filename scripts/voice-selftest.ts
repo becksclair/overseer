@@ -37,6 +37,8 @@
  *                          clean (default), restaurant, workshop, street, callcenter, kitchen,
  *                          commute
  *   --partner-noise-level <0..1> override the profile's ambient noise floor
+ *   --partner-waits        a voiced partner never breaks a silence unprompted, for a scene with a
+ *                          hold, a transfer or a voicemail
  *   --partner-answer-loss    interrupt the first reply after the assistant speaks (no transcript cues)
  *   --partner-glitch-rate <0..1> override the profile's cellular dropout/glitch rate
  *   --partner-audio-seed <n> deterministic non-negative uint32 seed for noise and glitches
@@ -322,6 +324,8 @@ export type VoiceSelftestOptions = {
   takeoverAfterAssistantTurns: number | undefined;
   /** Forward phone-tools `dtmf_sent` records to the partner as system cues. */
   dtmfPartnerBridge: boolean;
+  /** A voiced partner lets a silence stand until the harness or the assistant ends it. */
+  partnerWaits: boolean;
   /** Wake the partner once it has said nothing for this long, e.g. after putting a call on hold. */
   holdResumeAfterMs: number | undefined;
 };
@@ -384,6 +388,7 @@ export function parseVoiceSelftestOptions(argv: string[], guided = false): Voice
       argument === "--with-brain" ||
       argument === "--brain-evidence" ||
       argument === "--partner-answer-loss" ||
+      argument === "--partner-waits" ||
       argument === "--dtmf-partner-bridge"
     )
       flags.add(argument);
@@ -606,6 +611,7 @@ export function parseVoiceSelftestOptions(argv: string[], guided = false): Voice
     liveContext: !flags.has("--no-live-context"),
     takeoverAfterAssistantTurns,
     dtmfPartnerBridge: flags.has("--dtmf-partner-bridge"),
+    partnerWaits: flags.has("--partner-waits"),
     holdResumeAfterMs,
   };
 }
@@ -2969,12 +2975,14 @@ export async function placeCall(
             sessionId: message.sessionId, epoch: message.connectionEpoch, provider: message.provider,
           };
       })`);
-    if (voiced && partnerConfig)
+    if (voiced && partnerConfig) {
       voicedCaller = await openVoicedCaller({
         voice: partnerConfig.voice,
         locale: partnerLocale,
         apiKey: mergedEnv.OPENAI_API_KEY ?? "",
       });
+      voicedCaller.line.patient = selected.partnerWaits;
+    }
     dialedAt = Date.now();
     await page.evaluate(`(() => {
       window.__selftestErrors = [];
@@ -3210,6 +3218,9 @@ export async function placeCall(
         let holdCueForLastDeltaAt: number | undefined;
         let harnessEventSeq = 0;
         const sendPartnerInstruction = async (content: string, eventId: string) => {
+          // An instruction alone does not make a text model take its turn.
+          const line = partnerLine();
+          if (line) return line.prompt(content);
           await page!
             .evaluate(
               `(() => {

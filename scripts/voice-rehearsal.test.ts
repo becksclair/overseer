@@ -1,6 +1,12 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import type { CallerVoice } from "./voice-caller.ts";
-import { RehearsalLine, type Reader, type Reply, type Role } from "./voice-rehearsal.ts";
+import {
+  createReader,
+  RehearsalLine,
+  type Reader,
+  type Reply,
+  type Role,
+} from "./voice-rehearsal.ts";
 
 type Event = { type: string; delta?: string; client_event_id?: string };
 const closers: (() => Promise<void> | void)[] = [];
@@ -236,4 +242,42 @@ test("a breath in the middle of her sentence does not hand the caller the floor"
   overhear("", false);
   await settled();
   expect(caller.said()).toBe("Right.");
+});
+
+const afterSilence = async (patient: boolean) => {
+  const { line, caller } = await openVoicedLine(async (_, history) =>
+    says(history.at(-1)?.content.includes("gone quiet") ? "Are you there?" : ""),
+  );
+  line.patient = patient;
+  caller.pickUp();
+  await Bun.sleep(7_500);
+  return caller.said();
+};
+
+test("a caller goes on after a long silence, unless the scene needs it", async () => {
+  const [chatting, holding] = await Promise.all([afterSilence(false), afterSilence(true)]);
+  expect(chatting).toBe("Are you there?");
+  expect(holding).toBe("");
+});
+
+test("a caller takes its turn when something happens on its side", async () => {
+  const { line, caller } = await openVoicedLine(async (_, history) =>
+    says(history.at(-1)?.content.includes("digits 2") ? "Connecting you." : ""),
+  );
+  line.patient = true;
+  caller.pickUp();
+  await settled();
+  line.prompt("The assistant pressed the digits 2");
+  await settled();
+  expect(caller.said()).toBe("Connecting you.");
+});
+
+test("a reply without a message is asked for again", async () => {
+  const text = JSON.stringify(says("Hello."));
+  const outputs = [[], [{ content: [{ type: "output_text", text }] }]];
+  const fetching = spyOn(globalThis, "fetch").mockImplementation((async () =>
+    Response.json({ output: outputs.shift() })) as unknown as typeof fetch);
+  closers.push(() => fetching.mockRestore());
+  expect(await createReader("key").read("", [])).toEqual(says("Hello."));
+  expect(fetching).toHaveBeenCalledTimes(2);
 });

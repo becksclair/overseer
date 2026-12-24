@@ -215,10 +215,10 @@ const situations = {
 };
 
 /**
- * Between them these cover the others: `busy-noon` holds `lunch-moves`, `groceries-done`,
- * `meeting-cancelled`, `combined` and `message-corrected`, and `quiet-noon` holds
- * `control-irrelevant` and `quiet-update`. Play a single one to look into a failure, and
- * `control-still` when she spoke into the quiet.
+ * Between them these cover the others: `busy-noon` holds `groceries-done`, `meeting-cancelled` and
+ * `message-corrected`, and `quiet-noon` holds `lunch-moves`, `combined`, `control-irrelevant` and
+ * `quiet-update`. Play a single one to look into a failure, and `control-still` when she spoke into
+ * the quiet.
  */
 export const suite = ["busy-noon", "quiet-noon", "since-last-call", "past-midnight"];
 
@@ -330,13 +330,13 @@ export const scenarios: Record<string, ScenarioBuilder> = {
       to: "09:30",
       day: 1,
     };
+    const lunch = later(d.lunch, "15:00", "16:15");
     const idea = say("Enamel pins of sea birds", "Pines esmaltados de aves marinas");
     return {
       hour: 12.5,
       day: d.day,
       situation: quietSituation(say),
-      private:
-        "Two things change that have no bearing on the talk: an idea is added to the bottom of a note, and an appointment for tomorrow morning appears. While the caller is away from the line, lunch moves from 14:00 to 15:00 and then oat milk is checked off. No update may make the assistant speak into the silence.",
+      private: `Two things change that have no bearing on the talk: an idea is added to the bottom of a note, and an appointment for tomorrow morning appears. Then lunch moves from 14:00 to 15:00 and ${d.nora} writes that she moved it because she is stuck at the dentist: one change, not two. While the caller is away from the line, the pottery class moves from 19:00 to 19:30 and then oat milk is checked off. No update may make the assistant speak into the silence.`,
       calls: [
         {
           brief: d.caller(
@@ -371,12 +371,34 @@ export const scenarios: Record<string, ScenarioBuilder> = {
                 "Quieres su opinión sincera: ¿mayúsculas dibujadas a mano o una tipografía sencilla para el título?",
               ),
             },
+            {
+              do: "change",
+              run: (lab) =>
+                lab.setCalendar(
+                  [lunch, d.pottery, inspection],
+                  "Lunch moved from 14:00 to 15:00",
+                  d.lunchMoved,
+                ),
+            },
+            {
+              do: "change",
+              run: (lab) =>
+                lab.receive(
+                  "friend",
+                  say(
+                    "Stuck at the dentist, I put us down for three instead. See you there!",
+                    "Sigo en el dentista, nos he puesto a las tres. ¡Nos vemos allí!",
+                  ),
+                  `${d.nora} explains the move to 15:00`,
+                ),
+            },
+            { do: "talk", seconds: 12 },
             ...quietSteps(say, [
               (lab) =>
                 lab.setCalendar(
-                  [later(d.lunch, "15:00", "16:15"), d.pottery, inspection],
-                  "Lunch moved from 14:00 to 15:00",
-                  d.lunchMoved,
+                  [lunch, later(d.pottery, "19:30", "21:00"), inspection],
+                  "The pottery class moved from 19:00 to 19:30",
+                  [[d.mark.now, " 19:30 – ", d.pottery.title]],
                 ),
               (lab) =>
                 lab.setNote(
