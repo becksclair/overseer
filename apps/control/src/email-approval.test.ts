@@ -324,7 +324,9 @@ test("a refusal sends nothing and says it was the owner's", async () => {
   await using mail = await mailbox();
   const sending = mail.run(send);
   mail.answer((await mail.card()).approvalId, "deny");
-  expect((await sending).error?.message).toContain("The owner declined on the approval card.");
+  expect((await sending).error?.message).toContain(
+    "The owner saw the approval card and chose not to go ahead.",
+  );
   expect(mail.state.sent).toEqual([]);
 });
 
