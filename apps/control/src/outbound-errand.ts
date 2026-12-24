@@ -4927,7 +4927,11 @@ export class OutboundErrandOrchestrator {
               this.#store.getErrand(active.errandId)?.brief?.earlierCommitment === "possible",
             turns,
             prices: quoteCandidates(turns, active.brief.mandate),
-            codes: codeCandidates(turns, active.brief),
+            codes: codeCandidates(turns, {
+              goal: active.brief.goal,
+              orderOrDetails: active.brief.orderOrDetails,
+              previousTerms: this.#store.getErrand(active.errandId)?.acceptedTerms,
+            }),
             conditions: active.brief.mandate?.requested?.some(
               (key) => key === "minimum" || key === "notice" || key === "price",
             )

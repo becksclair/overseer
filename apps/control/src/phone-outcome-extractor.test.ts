@@ -1698,6 +1698,8 @@ test("a missing lead time does not reopen a previously confirmed group price", (
   expect(result.openQuestion).not.toContain("precio");
 });
 
+const doubtful = (code: string) => ({ code, sure: false });
+
 describe("codes given on the call", () => {
   const goal = "Pass on oven 40066718 and bring back the order number and collection code";
   const offered = (...lines: [speaker: "venue" | "assistant", text: string][]) =>
@@ -1792,64 +1794,74 @@ describe("codes given on the call", () => {
     expect(letters.notes).toStartWith("Codes to check with them: MMD9914.");
   });
 
-  test("are listed to check when the correction itself was lost", () => {
-    const lines = [turn("UserTurnFinal", "The order number is 300055826. The code is MD9914.")];
-    const collection = { code: "MD9914", sure: true };
-    const wrong = { code: "300055826", sure: false, corrected: true } as const;
-    expect(report(lines, wrong, collection).notes).toStartWith(
-      "Codes they gave: MD9914. Codes to check with them: 300055826.",
-    );
-    expect(report(lines, wrong, order, collection).notes).toStartWith(
-      "Codes they gave: 300055866 · MD9914.",
+  const said = (text: string, ...codes: { code: string; sure: boolean }[]) =>
+    report([turn("UserTurnFinal", text)], ...codes);
+  const takenBack = { code: "300055826", sure: false, corrected: true } as const;
+
+  test("tell which ones the venue took back, whatever was said since", () => {
+    const lines = [turn("UserTurnFinal", "The order number is 300055826, the invoice 300055912.")];
+    expect(report(lines, takenBack, { code: "300055912", sure: true }).notes).toStartWith(
+      "Codes they gave: 300055912. Codes they took back: 300055826.",
     );
   });
 
   test("are not hidden by a doubtful longer reading", () => {
     const lines = [turn("UserTurnFinal", "Your order number is 300055866, OK? The door is 4821.")];
     const door = { code: "4821", sure: true };
-    const joined = ["3000558664821", "300055866OK"].map((code) => ({ code, sure: false }));
-    expect(report(lines, order, door, ...joined).notes).toStartWith(
+    const notes = (...codes: { code: string; sure: boolean }[]) => report(lines, ...codes).notes;
+    expect(notes(order, door, doubtful("3000558664821"), doubtful("300055866OK"))).toStartWith(
       "Codes they gave: 300055866 · 4821.",
     );
-    // Here the letters are part of it.
-    expect(
-      report(lines, { code: "MD9914", sure: false }, { code: "9914", sure: true }).notes,
-    ).toStartWith("Codes to check with them: MD9914.");
+    // "300055866, 2 people"
+    expect(notes(order, doubtful("3000558662"))).toStartWith(
+      "Codes they gave: 300055866. Codes to check with them: 3000558662.",
+    );
+    // Here the letters may be part of it.
+    for (const [whole, piece] of [
+      ["MD9914", "9914"],
+      ["4408K", "4408"],
+    ] as const)
+      expect(notes(doubtful(whole), { code: piece, sure: true })).toStartWith(
+        `Codes to check with them: ${whole}.`,
+      );
   });
 
   test("never leave the first group of a code as the reference", () => {
-    const spaced = report(
-      [turn("UserTurnFinal", "Booked. Your order number is 300 055 866.")],
-      order,
-    );
+    const spaced = said("Booked. Your order number is 300 055 866.", order);
     expect(spaced.confirmationReference).toBeUndefined();
     expect(spaced.notes).toStartWith("Codes they gave: 300055866.");
+    // A short reference may only look like the start of a longer one.
+    expect(
+      said("Booked. Your booking reference is 482, 2 people at 8.").confirmationReference,
+    ).toBe("482");
   });
 
-  test("replace the reference of an earlier call that this one corrects", () => {
+  test("replace the reference of an earlier call only when this one takes it back", () => {
     const stored = { confirmationReference: "300055826" };
-    const callback = (...codes: { code: string; sure: boolean }[]) =>
+    const callback = (
+      text: string,
+      ...codes: { code: string; sure: boolean; corrected?: true }[]
+    ) =>
       mergeAcceptedTerms(
         stored,
-        extractSpeakerAttributedOutcome(
-          [turn("UserTurnFinal", "The order number ends in 866, not 826.")],
-          true,
-          {
-            ...baseContext,
-            goal,
-            previousTerms: stored,
-            review: { verdict: "answered", evidence: 0, codes },
-          },
-        ),
+        extractSpeakerAttributedOutcome([turn("UserTurnFinal", text)], true, {
+          ...baseContext,
+          goal,
+          previousTerms: stored,
+          review: { verdict: "answered", evidence: 0, codes },
+        }),
       ).confirmationReference;
     expect(
       codeCandidates([{ speaker: "venue", text: "It ends in 866, not 826." }], {
         goal,
         previousTerms: stored,
       }),
-    ).toEqual(["300055866", "300055826"]);
-    expect(callback(order)).toBe("300055866");
-    expect(callback()).toBe("300055826");
+    ).toEqual(["300055826", "300055866"]);
+    expect(callback("The order number ends in 866, not 826.", takenBack, order)).toBe("300055866");
+    expect(callback("It starts with 400, not 300.", takenBack)).toBeUndefined();
+    expect(
+      callback("It's ready. The invoice is 300055912.", { code: "300055912", sure: true }),
+    ).toBe("300055826");
   });
 
   test("replace a reference that was corrected later", () => {

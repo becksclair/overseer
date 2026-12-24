@@ -56,6 +56,8 @@ export type PhoneOutcomeExtraction = Readonly<{
   missingAnswers: readonly string[];
   acceptedTerms: PhoneErrandAcceptedTerms;
   confirmationReference?: string;
+  /** The venue took back the reference from an earlier call. */
+  referenceTakenBack?: boolean;
   etaOrTime?: string;
   date?: string;
   price?: string;
@@ -723,15 +725,17 @@ const ownersCodes = ({ goal, orderOrDetails }: KnownCodes) =>
 
 /**
  * Every code said on the call, except the ones the owner already had. A reference from an earlier
- * call is among them, because this call may correct it.
+ * call is among them, because this call may correct it. `endings` are earlier codes with the digits
+ * said later as their ending.
  */
-export function codeCandidates(
+function spokenCodes(
   turns: readonly Pick<TranscriptTurn, "speaker" | "text">[],
   known: KnownCodes,
 ) {
   const owners = new Set(ownersCodes(known));
   const earlier = plainCode(known.previousTerms?.confirmationReference);
   const codes = new Set<string>();
+  const corrected = new Set<string>();
   let latest = earlier ? [earlier] : [];
   let dictated = "";
   let aside = true;
@@ -753,60 +757,68 @@ export function codeCandidates(
     const endings = writtenCodes(text, 1).filter((code) => /^\d+$/u.test(code));
     for (const code of latest)
       for (const ending of endings) {
-        const corrected = code.slice(0, -ending.length) + ending;
-        if (ending.length < code.length && !isPiece(corrected, said)) codes.add(corrected);
+        const whole = code.slice(0, -ending.length) + ending;
+        if (ending.length < code.length && !isPiece(whole, said)) corrected.add(whole);
       }
     for (const code of said) codes.add(code);
     // Reading back the start of a code does not make that the code being corrected.
     if (said.some((code) => !latest.some((whole) => whole.includes(code))))
       latest = said.filter((code) => !owners.has(code));
   }
-  if (codes.size > 0 && earlier) codes.add(earlier);
-  return [...codes].filter((code) => code === earlier || !owners.has(code));
+  if (earlier && codes.size + corrected.size > 0) codes.add(earlier);
+  const others = (set: Set<string>) =>
+    [...set].filter((code) => code === earlier || !owners.has(code));
+  return { codes: others(codes), endings: others(corrected) };
+}
+
+/** The codes to ask the reviewer about. */
+export function codeCandidates(...call: Parameters<typeof spokenCodes>) {
+  const { codes, endings } = spokenCodes(...call);
+  return [...new Set([...codes, ...endings])];
 }
 
 const isPiece = (code: string, others: readonly string[]) =>
   others.some((other) => other !== code && other.includes(code));
 
-/** Whether one may be the corrected form of the other: at least half of it is the same. */
-function akin(one: string, other: string) {
-  const least = Math.min(one.length, other.length);
-  let start = 0;
-  while (start < least && one[start] === other[start]) start += 1;
-  let end = 0;
-  while (end < least - start && one.at(-1 - end) === other.at(-1 - end)) end += 1;
-  return (start + end) * 2 >= Math.max(one.length, other.length);
-}
-
 /** The codes to report. A piece of a longer one is not a code of its own. */
 function reviewedCodes(
   reviewed: NonNullable<NonNullable<PhoneOutcomeExtractionContext["review"]>["codes"]>,
+  turns: readonly TranscriptTurn[],
   context: PhoneOutcomeExtractionContext,
 ) {
   const owners = ownersCodes(context);
-  const current = reviewed.flatMap(({ code, corrected }) => (corrected ? [] : [code]));
-  // A corrected code whose final form was not caught is one to ask about.
-  const found = reviewed.filter(
-    ({ code, corrected }) =>
-      !corrected || !current.concat(owners).some((other) => akin(code, other)),
+  const spoken = spokenCodes(turns, context).codes;
+  const sure = reviewed.flatMap((one) => (one.sure ? [one.code] : []));
+  const takenBack = reviewed.flatMap(({ code, corrected }) =>
+    corrected && spoken.includes(code) ? [code] : [],
   );
-  const sure = found.flatMap((one) => (one.sure ? [one.code] : []));
-  // "4821" said after a settled code may look like the rest of it, and so may "OK".
-  const doubtful = found.flatMap(({ code, sure: settled }) => {
-    if (settled) return [];
+  const doubtful = reviewed.flatMap(({ code, sure: settled, corrected }) => {
+    if (settled || corrected) return [];
+    // "4821" said after a settled code may look like the rest of it, and so may "OK".
     const rest = sure.reduce((left, piece) => left.replace(piece, " "), code);
-    return rest !== code && /^ [A-Z ]*$/u.test(rest) ? [] : [code];
+    return rest !== code && /^ (?:[A-Z]{2,}| )*$/u.test(rest) ? [] : [code];
   });
   // Its letters are in doubt when it may be one of them fewer: MMD9914 or MD9914.
   const unsure = sure.filter((code) =>
     doubtful.some((other) => /[A-Z]/u.test(other) && code.includes(other)),
   );
   const settled = sure.filter((code) => !unsure.includes(code));
+  // Digits after a settled code may be the next number: "300055866, 2 people".
+  const longer = doubtful.filter(
+    (code) => !settled.some((one) => code.startsWith(one) && /^\d+$/u.test(code.slice(one.length))),
+  );
   return {
-    codes: settled.filter((code) => !isPiece(code, settled.concat(doubtful, unsure))),
+    codes: settled.filter((code) => !isPiece(code, settled.concat(longer, unsure))),
     doubtful: doubtful
       .concat(unsure)
       .filter((code, _, all) => !isPiece(code, all.concat(settled, owners))),
+    takenBack: takenBack.filter(
+      (code) =>
+        !isPiece(
+          code,
+          reviewed.map((one) => one.code),
+        ),
+    ),
   };
 }
 
@@ -1042,27 +1054,28 @@ export function extractSpeakerAttributedOutcome(
     return undefined;
   };
 
-  const { codes, doubtful } = reviewedCodes(review?.codes ?? [], context);
+  const { codes, doubtful, takenBack } = reviewedCodes(review?.codes ?? [], turns, context);
   if (review?.codes) {
     // The reviewer knows about later corrections, so it can rule out a reference found above. Only
     // the first group of a spaced-out code may have been found.
     const judged = codeCandidates(turns, context);
+    const reported = review.codes.map(({ code }) => code);
     for (const fact of facts) {
       const code = plainCode(fact.value);
       if (
         fact.field === "confirmation_ref" &&
         !codes.includes(code) &&
-        judged.some((other) => other.includes(code))
+        (judged.includes(code) || isPiece(code, reported))
       )
         fact.acceptedByVenue = false;
     }
   }
-  const earlierReference = plainCode(context.previousTerms?.confirmationReference);
-  const correctedReference =
-    earlierReference && !codes.includes(earlierReference)
-      ? codes.find((code) => akin(code, earlierReference))
-      : undefined;
-  const reference = latestAccepted("confirmation_ref")?.value ?? correctedReference;
+  const referenceTakenBack = takenBack.includes(
+    plainCode(context.previousTerms?.confirmationReference),
+  );
+  const reference =
+    latestAccepted("confirmation_ref")?.value ??
+    (referenceTakenBack && codes.length === 1 ? codes[0] : undefined);
   const etaFact = latestAccepted("eta_or_time");
   const dateFact = latestAccepted("date");
   const priceFact = latestAccepted("price");
@@ -1098,7 +1111,11 @@ export function extractSpeakerAttributedOutcome(
     partNumber: partNumberFact?.value,
   };
   const missing: string[] = requested
-    .filter((key) => !answers[key] && !context.previousTerms?.[key])
+    .filter(
+      (key) =>
+        !answers[key] &&
+        (!context.previousTerms?.[key] || (referenceTakenBack && key === "confirmationReference")),
+    )
     .map((key) =>
       appointment && key === "etaOrTime"
         ? "appointment time"
@@ -1397,6 +1414,8 @@ export function extractSpeakerAttributedOutcome(
     codes.length && `${spanish ? "Códigos que dieron" : "Codes they gave"}: ${codes.join(" · ")}.`,
     doubtful.length &&
       `${spanish ? "Códigos por comprobar" : "Codes to check with them"}: ${doubtful.join(" · ")}.`,
+    takenBack.length &&
+      `${spanish ? "Códigos que corrigieron" : "Codes they took back"}: ${takenBack.join(" · ")}.`,
   ];
   notesParts.unshift(...codeNotes.filter((note) => typeof note === "string"));
 
@@ -1477,6 +1496,7 @@ export function extractSpeakerAttributedOutcome(
     facts,
     acceptedTerms,
     ...(reference ? { confirmationReference: reference } : {}),
+    ...(referenceTakenBack ? { referenceTakenBack } : {}),
     ...(etaFact ? { etaOrTime: etaFact.value } : {}),
     ...(dateFact ? { date: dateFact.value } : {}),
     ...(priceFact ? { price: priceFact.value } : {}),
@@ -1521,12 +1541,13 @@ export function mergeAcceptedTerms(
     [minimum, notice].filter(Boolean).join(" · ") ||
     incoming.terms ||
     (revised ? undefined : existing?.terms);
+  const confirmationReference =
+    incoming.confirmationReference ??
+    (incoming.referenceTakenBack ? undefined : existing?.confirmationReference);
   const merged: PhoneErrandAcceptedTerms = {
     ...(minimum ? { minimum } : {}),
     ...(notice ? { notice } : {}),
-    ...(existing?.confirmationReference || incoming.confirmationReference
-      ? { confirmationReference: incoming.confirmationReference ?? existing?.confirmationReference }
-      : {}),
+    ...(confirmationReference ? { confirmationReference } : {}),
     ...(existing?.etaOrTime || incoming.etaOrTime
       ? { etaOrTime: incoming.etaOrTime ?? existing?.etaOrTime }
       : {}),
