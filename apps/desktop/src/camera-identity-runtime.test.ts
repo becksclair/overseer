@@ -111,7 +111,7 @@ describe("createCameraIdentityRuntime", () => {
       loadModels: async () => ({ embedderBytes: new Uint8Array([4, 5, 6]) }),
       loadOwnerProfile: async () => OWNER_PROFILE,
       sendIdentityHint: async () => ({ accepted: true }),
-      looked: ({ faces }) => looks.push(faces),
+      looked: (look) => looks.push({ faces: look.faces, faint: look.faint }),
       createDetector: async () => ({
         detect: () => ({ faces: [], faint: [faint] }),
         follow: () => {},
@@ -134,7 +134,7 @@ describe("createCameraIdentityRuntime", () => {
     runtime.start({ cameraId: "cam-11111111", video: {} as HTMLVideoElement });
     await flushMicrotasks();
     for (const atMs of [100, 600, 1_100]) expect(await runtime.step(atMs)).toBeNull();
-    expect(looks).toEqual([[faint], [faint], [faint]]);
+    expect(looks).toEqual(Array.from({ length: 3 }, () => ({ faces: [], faint: [faint] })));
     expect(embedCalls).toBe(0);
     runtime.stop();
   });

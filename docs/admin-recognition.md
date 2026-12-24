@@ -7,7 +7,9 @@ follower (ViTTrack) from the OpenCV model zoo in `apps/desktop/assets`, with the
 Paired Android and iPad calls require the owner's existing opt-in to share the profile with that device.
 Start a call and turn on a camera. On desktop choose Device or share a video feed in Cam Kontrol.
 Only the local preview gets the yellow ADMIN reticle. Its shape is measured from Person of Interest and is the same
-on desktop, Android and iPad. A match is visual context for this frame. It grants no
+on desktop, Android and iPad. On desktop every other face gets a white one without a label: somebody is there, and it is
+not known who. It appears with the second picture that shows the face, turns yellow when the owner matches and is only
+drawn. Nobody is compared or followed because of it. A match is visual context for this frame. It grants no
 authority, does not identify a speaker and makes no claim about later frames.
 
 The desktop detector reserves one overflow slot above the existing 32-face hint protocol. The mobile

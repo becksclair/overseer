@@ -1284,6 +1284,10 @@ select {
   stroke-width: 1px;
   paint-order: stroke;
 }
+/* Somebody, but it is not known who. */
+.owner-mark--neutral svg > path {
+  fill: #f4f4f4;
+}
 /* An arm that goes past the head is gone again before the mark dims. */
 .owner-mark {
   transition: opacity 200ms ease-in var(--owner-mark-delay, 0ms);

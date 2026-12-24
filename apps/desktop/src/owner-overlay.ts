@@ -1,4 +1,5 @@
 import type { OwnerFaceBox, OwnerTrackObservation } from "@overseer/camera-vision";
+import { createFaceMarks, FACE_GONE_MS } from "./face-marks.ts";
 
 /** Same center crop as the video element's object-fit: cover. */
 export function projectOwnerBox(
@@ -22,20 +23,26 @@ export function projectOwnerBox(
 /** Smaller than this, the reticle has no room for its dashes and corners. */
 const MIN_SIDE = 20;
 
+/** The side of the square and how much higher than the face its middle is, in face heights. */
+const SQUARE = { side: 1.4, up: 0.1 };
+
 /**
- * The square centered on a face. The preview cuts off what is outside it, because moving the square
- * inside could put it on someone else.
+ * The square around a head. The face finder's box ends at the chin and the forehead, and the hair is
+ * up to 0.3 of its height above that. The preview cuts off what is outside it, because moving the
+ * square inside could put it on someone else.
  */
 export function reticleSquare(
   face: { left: number; top: number; width: number; height: number },
   viewWidth: number,
   viewHeight: number,
 ) {
-  const wanted = Math.max(MIN_SIDE, 1.33 * Math.max(face.width, face.height));
+  const wanted = Math.max(MIN_SIDE, SQUARE.side * Math.max(face.width, face.height));
   const side = Math.min(wanted, viewWidth, viewHeight);
+  // Close to the camera the square fills the preview. Then the chin stays inside.
+  const up = Math.max(0, Math.min(SQUARE.up * face.height, (side - face.height) / 2));
   return {
     left: face.left + (face.width - side) / 2,
-    top: face.top + (face.height - side) / 2,
+    top: face.top + (face.height - side) / 2 - up,
     side,
   };
 }
@@ -207,20 +214,19 @@ const DRAWN_SIDE = 240;
 const svg = (name: string, parent: Element) =>
   parent.appendChild(document.createElementNS("http://www.w3.org/2000/svg", name));
 
-export function bindOwnerOverlay(video: HTMLVideoElement) {
+/** One mark on the preview. Only the owner's has the label. */
+function createMark(video: HTMLVideoElement, owner: boolean) {
   const mark = document.createElement("div");
-  mark.className = "owner-mark";
+  mark.className = owner ? "owner-mark" : "owner-mark owner-mark--neutral";
   mark.setAttribute("aria-hidden", "true");
   mark.hidden = true;
   const drawing = svg("svg", mark) as SVGSVGElement;
   drawing.style.width = drawing.style.height = `${DRAWN_SIDE}px`;
   const reticle = svg("path", drawing);
-  const label = svg("g", drawing);
+  const label = owner ? svg("g", drawing) : undefined;
   // The first stroke is the dark edge that keeps the letters readable on a bright picture.
-  for (let i = 0; i < 2; i++) svg("path", label).setAttribute("d", LABEL.path);
-  video.after(mark);
+  if (label) for (let i = 0; i < 2; i++) svg("path", label).setAttribute("d", LABEL.path);
 
-  let current: OwnerTrackObservation | undefined;
   let steady = createSteadyBox();
   let shown: OwnerFaceBox | undefined;
   /** The side that the drawing was made for. In between, it is only scaled. */
@@ -229,7 +235,7 @@ export function bindOwnerOverlay(video: HTMLVideoElement) {
   let labelled = "";
   function paint(continuous: boolean) {
     const { videoWidth: w, videoHeight: h, clientWidth: vw, clientHeight: vh } = video;
-    if (!current || !shown || !w || !h || !vw || !vh) {
+    if (!shown || !w || !h || !vw || !vh) {
       mark.hidden = true;
       return;
     }
@@ -245,41 +251,116 @@ export function bindOwnerOverlay(video: HTMLVideoElement) {
       drawing.setAttribute("viewBox", `0 0 ${side} ${side}`);
       reticle.setAttribute("d", reticlePath(side));
     }
-    const placement = placeLabel({ ...square, side }, vw, vh, spot);
+    let sameSpot = true;
+    if (label) {
+      const placement = placeLabel({ ...square, side }, vw, vh, spot);
+      sameSpot = placement.spot === spot;
+      spot = placement.spot;
+      const { x, y, scale } = placement;
+      const placed = `translate(${x.toFixed(1)} ${y.toFixed(1)}) scale(${scale.toFixed(3)})`;
+      if (placed !== labelled) label.setAttribute("transform", (labelled = placed));
+    }
     // The label changes sides at once, so the square must not still be easing towards its place.
-    mark.classList.toggle("owner-mark--moving", continuous && placement.spot === spot);
-    spot = placement.spot;
-    const { x, y, scale } = placement;
-    const placed = `translate(${x.toFixed(1)} ${y.toFixed(1)}) scale(${scale.toFixed(3)})`;
-    if (placed !== labelled) label.setAttribute("transform", (labelled = placed));
+    mark.classList.toggle("owner-mark--moving", continuous && sameSpot);
     mark.style.transform = `translate(${square.left}px, ${square.top}px) scale(${square.side / DRAWN_SIDE})`;
   }
-  const redraw = () => paint(false);
+  return {
+    element: mark,
+    redraw: () => paint(false),
+    /** `continuous`: it was on the same face before this. */
+    show(box: OwnerFaceBox | undefined, atMs: number, continuous: boolean) {
+      if (!continuous) {
+        steady = createSteadyBox();
+        side = spot = undefined;
+      }
+      shown = box && steady(box, atMs);
+      paint(continuous);
+      if (!continuous && !mark.hidden && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
+        drawing.getAnimations().forEach((animation) => animation.cancel());
+        drawing.animate([{ transform: "scale(1.07)" }, { transform: "scale(1)" }], {
+          duration: 120,
+          easing: "ease-out",
+        });
+      }
+    },
+  };
+}
+
+/** The owner's yellow mark, and a white one without a label on every other face. */
+export function bindOwnerOverlay(video: HTMLVideoElement) {
+  const ownerMark = createMark(video, true);
+  video.after(ownerMark.element);
+  const others = createFaceMarks();
+  const neutral = new Map<number, ReturnType<typeof createMark>>();
+  let current: OwnerTrackObservation | undefined;
+  let planned = false;
+  let goneTimer: ReturnType<typeof setTimeout> | undefined;
+
+  function drawOthers() {
+    const marks = others.marks();
+    for (const [id, mark] of neutral)
+      if (!marks.some((face) => face.id === id)) {
+        mark.element.remove();
+        neutral.delete(id);
+      }
+    for (const { id, box, atMs } of marks) {
+      const old = neutral.get(id);
+      const mark = old ?? createMark(video, false);
+      if (!old) {
+        neutral.set(id, mark);
+        // Under the owner's mark.
+        video.after(mark.element);
+      }
+      mark.show(box, atMs, !!old);
+    }
+  }
+  /** The owner's place in a picture comes right after its faces, so both are drawn together. */
+  function drawOthersSoon() {
+    if (planned) return;
+    planned = true;
+    queueMicrotask(() => {
+      planned = false;
+      drawOthers();
+    });
+  }
+  function clearFaces() {
+    clearTimeout(goneTimer);
+    others.clear();
+    drawOthers();
+  }
+  const redraw = () => {
+    ownerMark.redraw();
+    for (const mark of neutral.values()) mark.redraw();
+  };
   new ResizeObserver(redraw).observe(video);
   video.addEventListener("resize", redraw);
-  return (observation: OwnerTrackObservation) => {
-    const continuous =
-      current?.box &&
-      observation.box &&
-      current.generation === observation.generation &&
-      current.trackId === observation.trackId;
-    current = observation;
-    mark.classList.toggle(
-      "owner-mark--unsure",
-      observation.state === "unsure" || observation.state === "missing",
-    );
-    if (!continuous) {
-      steady = createSteadyBox();
-      side = spot = undefined;
-    }
-    shown = observation.box && steady(observation.box, observation.capturedAtMs);
-    paint(!!continuous);
-    if (!continuous && !mark.hidden && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
-      drawing.getAnimations().forEach((animation) => animation.cancel());
-      drawing.animate([{ transform: "scale(1.07)" }, { transform: "scale(1)" }], {
-        duration: 120,
-        easing: "ease-out",
-      });
-    }
+  return {
+    showOwner(observation: OwnerTrackObservation) {
+      const continuous =
+        !!current?.box &&
+        !!observation.box &&
+        current.generation === observation.generation &&
+        current.trackId === observation.trackId;
+      current = observation;
+      ownerMark.element.classList.toggle(
+        "owner-mark--unsure",
+        observation.state === "unsure" || observation.state === "missing",
+      );
+      ownerMark.show(observation.box, observation.capturedAtMs, continuous);
+      others.own(observation);
+      drawOthersSoon();
+    },
+    /** All faces in one picture, and what may be one in a dark picture. */
+    showFaces(
+      capturedAtMs: number,
+      faces: readonly OwnerFaceBox[],
+      faint: readonly OwnerFaceBox[] = [],
+    ) {
+      others.look(capturedAtMs, faces, faint);
+      drawOthersSoon();
+      clearTimeout(goneTimer);
+      goneTimer = setTimeout(clearFaces, FACE_GONE_MS);
+    },
+    clearFaces,
   };
 }
