@@ -428,9 +428,9 @@ export const openAiCall = (
 export class FakeOpenAiRealtime {
   waitForTurnEligibility?: () => Promise<void>;
   readonly nudges: string[] = [];
-  readonly watched: { key: string; brief: string }[] = [];
-  noteWatch({ key, brief }: { key: string; brief: string }) {
-    this.watched.push({ key, brief });
+  readonly watched: { key: string; brief: string; standing?: { whenSending?: string } }[] = [];
+  noteWatch({ key, brief, standing }: (typeof this.watched)[number]) {
+    this.watched.push({ key, brief, ...(standing && { standing }) });
     return true;
   }
   enqueueIdleNudge({ content }: { content: string | (() => string | undefined) }) {

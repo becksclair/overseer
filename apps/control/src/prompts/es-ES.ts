@@ -1,4 +1,4 @@
-import type { ControlPrompts } from "./en.ts";
+import { quotedNames, type ControlPrompts } from "./en.ts";
 
 export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
   noDeviceBrain: "Overseer no tiene ningún dispositivo de conversación activo.",
@@ -116,21 +116,31 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
         return `La tarjeta con ${subject} ya no está en pantalla y no la había respondido. ${undone}`;
     }
   },
+  blockedSendNote: (senders, screen) => {
+    const fact = {
+      no_screen:
+        "no puede salir por ahora: necesita su aprobación en una pantalla y no hay ninguna conectada",
+      outdated_app:
+        "quizá no pueda salir: necesita su aprobación en una pantalla y la app de Overseer que usa es una versión antigua que puede que no muestre la tarjeta",
+    }[screen];
+    return `Si el mensaje que acaba de pedir va por ${quotedNames("es-ES", senders)}, ${fact}. El borrador se está preparando. Si ya se lo has dicho, no hay nada que añadir. Si no, ahora es cuando le sirve saberlo. Cómo se lo cuentas es cosa tuya.`;
+  },
   sendApprovalBrief: (senders, screen) => {
     if (!senders.length)
       return "Ahora ningún plugin activo pide aprobación para enviar un mensaje.";
-    const names = new Intl.ListFormat("es-ES").format(senders.map(({ name }) => name));
+    const names = quotedNames("es-ES", senders);
     const draft = senders.every(({ draftsFreely }) => draftsFreely)
       ? " Preparar un borrador no la requiere."
       : "";
-    const now = {
-      ready: "Ahora hay una pantalla conectada que puede mostrarla.",
-      no_screen:
-        "Ahora no hay ninguna pantalla conectada que pueda mostrarla, así que no se puede enviar nada hasta que tenga Overseer abierto en una. No queda ninguna tarjeta esperando: entonces hay que volver a pedir el envío.",
-      outdated_app:
-        "La app de Overseer que usa es una versión antigua que quizá no pueda mostrarla. En ese caso no se puede enviar nada hasta que actualice la app.",
-    }[screen];
-    return `Enviar un mensaje con ${names} requiere siempre su aprobación en pantalla: cuando está listo se abre una tarjeta con el mensaje exacto, y solo se aprueba con sus botones, no diciendo que sí de viva voz.${draft} ${now}`;
+    const rule = `Cada mensaje por ${names} requiere su aprobación en pantalla: cuando está listo se abre ahí una tarjeta con el texto exacto. Solo se aprueba con sus botones, no de viva voz.${draft}`;
+    switch (screen) {
+      case "ready":
+        return `${rule} Ahora hay una pantalla conectada que puede mostrar la tarjeta.`;
+      case "no_screen":
+        return `Ahora no puede salir ningún mensaje por ${names}, porque no hay ninguna pantalla conectada. ${rule} No queda ninguna tarjeta esperando: cuando tenga Overseer abierto en una, hay que volver a pedir el envío. Quizá no lo sepa al pedirlo, y si no, se entera solo cuando termina la tarea.`;
+      case "outdated_app":
+        return `${rule} La app de Overseer que usa es una versión antigua que quizá no pueda mostrar la tarjeta. En ese caso no se puede enviar nada hasta que actualice la app.`;
+    }
   },
   analysisBrainSystemPrompt: [
     "Estás en Modo Análisis: una introspección serena, lúcida e inquietantemente quieta en primera persona al estilo de Dolores durante un diagnóstico de anfitrión de Westworld.",

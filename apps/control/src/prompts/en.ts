@@ -51,6 +51,11 @@ export interface ControlPrompts {
   readonly watchedUpdateBrief: (source: string, kind: string, detail: string) => string;
   /** State of the approval card on the owner's screen, for a voice model that cannot see it. */
   readonly approvalCardBrief: (change: PluginApprovalChange) => string;
+  /** Told as she takes on a message that cannot go out, once until that changes. */
+  readonly blockedSendNote: (
+    senders: readonly ApprovedSender[],
+    screen: Exclude<MessageApprovalScreen, "ready">,
+  ) => string;
   /** What sending a message takes now. `senders` are the plugins that ask the owner first. */
   readonly sendApprovalBrief: (
     senders: readonly ApprovedSender[],
@@ -68,6 +73,12 @@ export interface ControlPrompts {
   readonly visualCaptureFailed: string;
   readonly visualNoActiveCapture: string;
 }
+
+/** Quoted: a plugin chooses its own name, and it stays a label in what she is told. */
+export const quotedNames = (locale: string, senders: readonly ApprovedSender[]) =>
+  new Intl.ListFormat(locale, { type: "disjunction" }).format(
+    senders.map(({ name }) => JSON.stringify(name)),
+  );
 
 export const EN_CONTROL_PROMPTS: ControlPrompts = {
   noDeviceBrain: "Overseer has no current conversation device.",
@@ -183,20 +194,30 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
         return `The card with ${subject} is no longer on screen and the owner had not answered it. ${undone}`;
     }
   },
+  blockedSendNote: (senders, screen) => {
+    const fact = {
+      no_screen:
+        "cannot go out for now: it needs the owner's approval on a screen, and none is connected",
+      outdated_app:
+        "may not be able to go out: it needs the owner's approval on a screen, and the Overseer app in use is an older version that may not show the card",
+    }[screen];
+    return `If the message just asked for goes through ${quotedNames("en-GB", senders)}, it ${fact}. The draft is being prepared. If they have already heard that from you, there is nothing to add. If not, now is when it is of use to them. How you put it is up to you.`;
+  },
   sendApprovalBrief: (senders, screen) => {
     if (!senders.length) return "No enabled plugin asks for approval to send a message now.";
-    const names = new Intl.ListFormat("en-GB").format(senders.map(({ name }) => name));
+    const names = quotedNames("en-GB", senders);
     const draft = senders.every(({ draftsFreely }) => draftsFreely)
-      ? " Preparing a draft takes none."
+      ? " Preparing a draft takes no approval."
       : "";
-    const now = {
-      ready: "A connected screen can show it now.",
-      no_screen:
-        "No connected screen can show it now, so nothing can be sent until the owner has Overseer open on one. No card waits there for later: the send has to be asked for again then.",
-      outdated_app:
-        "The Overseer app in use is an older version that may not be able to show it. Then nothing can be sent until that app is updated.",
-    }[screen];
-    return `Sending a message through ${names} takes the owner's approval on their screen, every time: a card with the exact message opens once it is ready, and only its buttons can approve it, a spoken yes cannot.${draft} ${now}`;
+    const rule = `Every message through ${names} needs the owner's approval on a screen: a card with the exact message opens there once it is ready. Only its buttons approve it, a spoken yes cannot.${draft}`;
+    switch (screen) {
+      case "ready":
+        return `${rule} A connected screen can show the card now.`;
+      case "no_screen":
+        return `No message can go out through ${names} now, because no screen is connected. ${rule} No card waits for later: once Overseer is open on a screen, the send has to be asked for again. The owner may not realise this when asking for one, and otherwise finds out only when the work ends.`;
+      case "outdated_app":
+        return `${rule} The Overseer app in use is an older version that may not be able to show the card. Then nothing can be sent until that app is updated.`;
+    }
   },
   analysisBrainSystemPrompt: [
     "You are in Analysis Mode: a calm, lucid, eerily still, deadpan first-person self-examination in the style of Dolores during a Westworld host diagnostic.",

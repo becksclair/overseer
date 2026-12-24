@@ -721,12 +721,16 @@ export type OperatorRuntimeOptions = Omit<
       providerSessionId?: string;
       instruction: string;
     }): boolean;
-    /** The latest silent update about one watched thing; a newer one replaces it. */
+    /**
+     * The latest silent update about one watched thing; a newer one replaces it. `standing` marks a
+     * rule Overseer enforces, not outside data.
+     */
     noteWatch?(input: {
       voiceSessionId: string;
       providerSessionId: string;
       key: string;
       brief: string;
+      standing?: { whenSending?: string };
     }): boolean;
     bindVisualTurnGeneration?(input: {
       voiceSessionId: string;
@@ -7640,6 +7644,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     voiceSessionId: string,
     connection: OpenAiConnection,
     brief: string,
+    standing?: { whenSending?: string },
   ) {
     if (notedBriefs[key].get(connection) === brief) return;
     const noted = options.openAiRealtime?.noteWatch?.({
@@ -7647,6 +7652,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       providerSessionId: connection.providerSessionId,
       key,
       brief,
+      ...(standing && { standing }),
     });
     if (noted) notedBriefs[key].set(connection, brief);
   }
@@ -7665,11 +7671,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       (!senders.length && !notedBriefs["send-approval"].has(connection))
     )
       return;
-    const brief = controlPrompts(sessionLocale(sessionId)).sendApprovalBrief(
-      senders,
-      service.messageApprovalScreen(sessionId),
-    );
-    noteOnce("send-approval", sessionId, connection, brief);
+    const { sendApprovalBrief, blockedSendNote } = controlPrompts(sessionLocale(sessionId));
+    const screen = service.messageApprovalScreen(sessionId);
+    noteOnce("send-approval", sessionId, connection, sendApprovalBrief(senders, screen), {
+      ...(senders.length &&
+        screen !== "ready" && { whenSending: blockedSendNote(senders, screen) }),
+    });
   }
 
   const unsubscribePlugins = options.plugins?.onChange((snapshot, brief) => {

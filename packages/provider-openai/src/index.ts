@@ -753,6 +753,8 @@ type DesktopSpeech = {
   unconfirmed?: boolean;
   connectionEpoch?: number;
 };
+/** A rule Overseer enforces. `whenSending` is told as she takes on a message that it stops. */
+export type StandingRule = { whenSending?: string };
 type DialogueTurn = {
   role: "user" | "assistant";
   text: string;
@@ -765,6 +767,8 @@ type DialogueTurn = {
   sceneRouted?: true;
   /** What the assistant had just asked when the caller said this. */
   assistantAsked?: string;
+  /** The judge heard a request for a message to go out, asked only while something stops that. */
+  sendsMessage?: true;
   /** The judge heard only a listening sound or brief acknowledgement. */
   acknowledgement?: true;
   startMs?: number;
@@ -781,6 +785,7 @@ type DialogueTurn = {
   analysis?: true;
 };
 type Dialogue = DialogueTurn[];
+type WatchFact = { brief: string; standing?: StandingRule; toldWhenSending?: true };
 const asksSomething = (text = "") => /[?\uFF1F]/u.test(text);
 /** The last question in what she was just told, which a plain yes answers. */
 const lastQuestion = (text = "") =>
@@ -1090,7 +1095,7 @@ type ActiveCall = {
    */
   ackDueUntil?: number;
   /** The latest watch update per watched thing, and those not yet given to the voice model. */
-  watchFacts: Map<string, string>;
+  watchFacts: Map<string, WatchFact>;
   watchPending: Set<string>;
   watchTimer?: Timer;
   /** Last time any transcript delta arrived, used to gate idle-beat nudges. */
@@ -2109,6 +2114,8 @@ export class OpenAiLiveGateway {
         call.background = [...swapFrom.background];
         call.watchFacts = new Map(swapFrom.watchFacts);
         call.watchPending = new Set(swapFrom.watchPending);
+        // The new session has not been told how things stand.
+        for (const [key, { standing }] of call.watchFacts) if (standing) call.watchPending.add(key);
         call.idleNudges = [...swapFrom.idleNudges];
         call.recentDesktopAction = swapFrom.recentDesktopAction;
         call.visualArm = swapFrom.visualArm;
@@ -2767,8 +2774,9 @@ export class OpenAiLiveGateway {
                 ),
           ...results.map((result, index) => prompts.compactionResultTold(index, result)),
           ...[...call.watchFacts.values()]
+            .filter(({ standing }) => !standing)
             .slice(-2)
-            .map((fact) => prompts.compactionWatchUpdate(clip(fact, 150, ""))),
+            .map(({ brief }) => prompts.compactionWatchUpdate(clip(brief, 150, ""))),
         ]);
       const spoken = state(call.results.map((result) => withSpokenCodes(result, call.locale)));
       return byteLength(spoken) <= MAX_APPEND_CHARS ? spoken : state(call.results);
@@ -4283,6 +4291,11 @@ export class OpenAiLiveGateway {
         choice = answer?.choice;
         request.onAnswer?.(answer);
       },
+      ...(this.blockedSend(call) && {
+        onSendsMessage: () => {
+          turn.sendsMessage = true;
+        },
+      }),
       ...(this.analysisAvailable(call) && { analysis: "available" as const }),
       ...(this.phrasesAvailable(call, turn) && {
         desktopPhrases: true,
@@ -6359,6 +6372,8 @@ export class OpenAiLiveGateway {
               : "queue_requested",
       );
     if (source) call.unrouted?.delete(source);
+    if (source?.sendsMessage && (name === "delegate_to_operator" || name === "steer_operator"))
+      this.tellBlockedSend(call);
     const sent = (async () => this.opts.onFunctionCall(request))();
     if (name === "delegate_to_operator") call.starting = sent.then(noop, noop);
     try {
@@ -6423,15 +6438,46 @@ export class OpenAiLiveGateway {
     }, quietLeft());
   }
 
+  /** What stops a message from going out now, until she has been told of it as one was asked for. */
+  private blockedSend(call: ActiveCall): WatchFact | undefined {
+    if (call.analysis || call.privateExit || this.isExternalPhone(call)) return;
+    return [...call.watchFacts.values()].find(
+      ({ standing, toldWhenSending }) => standing?.whenSending && !toldWhenSending,
+    );
+  }
+
+  /**
+   * She was told at the start of the call, perhaps long ago. Tell her again as she takes a message
+   * on, when it is of use to the caller, rather than when the work comes back without having sent
+   * it. She may be acknowledging the request, so it waits for that.
+   */
+  private tellBlockedSend(call: ActiveCall, fact = this.blockedSend(call)): void {
+    if (!fact || !call.work || call.closed || call.standby || this.blockedSend(call) !== fact)
+      return;
+    const busy =
+      call.open.user ||
+      call.open.assistant ||
+      call.userSpeechStopped === false ||
+      Date.now() < Math.max(call.ackDueUntil ?? 0, call.outputPlayoutUntil ?? 0);
+    if (!busy && this.append(call, "commentary", call.work.callId, fact.standing!.whenSending!)) {
+      fact.toldWhenSending = true;
+      return;
+    }
+    setTimeout(() => this.tellBlockedSend(call, fact), 100).unref?.();
+  }
+
   /**
    * Give the voice model the latest silent update about something she watches. `key` names the
    * watched thing: a newer update replaces the older one, and says so, instead of piling up.
+   * `standing` is for a rule Overseer itself enforces: she can rely on it, so it is not wrapped as
+   * outside data, and it stays through a compaction.
    */
   noteWatch(input: {
     voiceSessionId: string;
     providerSessionId: string;
     key: string;
     brief: string;
+    standing?: StandingRule;
   }): boolean {
     const call = this.calls.get(input.voiceSessionId);
     if (!call || call.closed || call.providerSessionId !== input.providerSessionId) return false;
@@ -6440,7 +6486,7 @@ export class OpenAiLiveGateway {
     if (!brief || !key) return false;
     this.supersedeWatch(call, key);
     call.watchFacts.delete(key);
-    call.watchFacts.set(key, brief);
+    call.watchFacts.set(key, { brief, ...(input.standing && { standing: input.standing }) });
     while (call.watchFacts.size > MAX_WATCH_FACTS) {
       const oldest = call.watchFacts.keys().next().value!;
       call.watchFacts.delete(oldest);
@@ -7628,23 +7674,33 @@ export class OpenAiLiveGateway {
     if (call.closed || call.analysis || call.privateExit || call.watchPending.size === 0) return;
     const ackDue = call.ackDueUntil !== undefined && Date.now() < call.ackDueUntil;
     if (!ackDue) {
+      const prompts = openAiPrompts(call.locale);
       for (const key of call.watchPending) {
         const fact = call.watchFacts.get(key);
+        // An instruction can cut her short, so it waits while she is speaking.
+        if (fact?.standing && call.open.assistant) continue;
         if (
-          fact !== undefined &&
-          !this.append(
-            call,
-            "thinking",
-            undefined,
-            `${openAiPrompts(call.locale).watchSilentHeader}${fact.replace(/>{3,}/gu, ">")}${openAiPrompts(call.locale).watchFooter}`,
-          )
+          fact &&
+          !(fact.standing
+            ? this.append(
+                call,
+                "instructions",
+                undefined,
+                `${prompts.standingPrefix} ${fact.brief}`,
+              )
+            : this.append(
+                call,
+                "thinking",
+                undefined,
+                `${prompts.watchSilentHeader}${fact.brief.replace(/>{3,}/gu, ">")}${prompts.watchFooter}`,
+              ))
         )
           break;
         call.watchPending.delete(key);
       }
       if (call.watchPending.size === 0) return;
     }
-    // Wait for the acknowledgement, or for the sideband to come back.
+    // Wait for the acknowledgement, the end of her words, or for the sideband to come back.
     call.watchTimer = setTimeout(() => this.flushWatch(call), ackDue ? 250 : 1_000);
     call.watchTimer.unref?.();
   }

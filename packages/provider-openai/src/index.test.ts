@@ -80,6 +80,8 @@ function harness(
   const recordings: Array<{ voiceSessionId: string; wav: Uint8Array }> = [];
   const classified: Array<{ activeTask?: string; waitingTask?: WaitingTask; last: string }> = [];
   const classifiedAllowHangup: boolean[] = [];
+  /** Whether each judgement was also to say if a message is to go out. */
+  const askedAboutSending: boolean[] = [];
   const passedOffers: string[] = [];
   const state: {
     activeTask?: string;
@@ -95,6 +97,8 @@ function harness(
     /** Attach attempts left that fail before a socket exists. */
     failAttach?: number;
     stallNextAttach?: boolean;
+    /** The judge hears a request for a message to go out. */
+    sendsMessage?: boolean;
   } = {
     intent: options.intent ?? "unsure",
   };
@@ -156,7 +160,9 @@ function harness(
     onDecisionUsage: options.onDecisionUsage,
     classify: options.onDecisionUsage
       ? undefined
-      : async ({ dialogue, activeTask, waitingTask, allowHangup }) => {
+      : async ({ dialogue, activeTask, waitingTask, allowHangup, onSendsMessage }) => {
+          askedAboutSending.push(!!onSendsMessage);
+          if (state.sendsMessage) onSendsMessage?.();
           classified.push({
             ...(activeTask ? { activeTask } : {}),
             ...(waitingTask ? { waitingTask } : {}),
@@ -194,6 +200,7 @@ function harness(
     recordings,
     classified,
     classifiedAllowHangup,
+    askedAboutSending,
     passedOffers,
     state,
     push,
@@ -667,6 +674,30 @@ test("standby outranks transcript tails and their timers until speech resumes", 
   await Bun.sleep(20);
   expect(states.at(-1)).toBe("speaking");
 });
+
+/** A call in which a message cannot go out now. */
+const blocked = async () => {
+  const live = harness({ timing: { ackWindowMs: 60, missedDelegationMs: 20 } });
+  await live.start();
+  const note = (brief: string, whenSending?: string) =>
+    live.gateway.noteWatch({
+      voiceSessionId: "voice-1",
+      providerSessionId: "live_1",
+      key: "send-approval",
+      brief,
+      standing: { ...(whenSending && { whenSending }) },
+    });
+  note("No screen is connected.", "The message cannot go out.");
+  const told = () =>
+    live.appends("commentary").filter(({ content }) => content === "The message cannot go out.");
+  const ask = async (id: string, sends: boolean) => {
+    live.state.sendsMessage = sends;
+    live.say("Tell Nora I'm late.");
+    live.delegate(id);
+    await Bun.sleep(400);
+  };
+  return { live, note, told, ask };
+};
 
 describe("OpenAiLiveGateway", () => {
   test.each(["watch", "phone", "desktop"] as const)(
@@ -1565,6 +1596,61 @@ describe("OpenAiLiveGateway", () => {
     await Bun.sleep(300);
     expect(live.appends("thinking")).toHaveLength(2);
     expect(live.appends("thinking").at(-1)?.content).toContain("Thread one finished.");
+  });
+
+  test("a rule Overseer enforces is told as one, once she stops speaking", async () => {
+    const live = harness();
+    await live.start();
+    const note = (brief: string) =>
+      live.gateway.noteWatch({
+        voiceSessionId: "voice-1",
+        providerSessionId: "live_1",
+        key: "send-approval",
+        brief,
+        standing: {},
+      });
+    const told = () =>
+      live
+        .appends("instructions")
+        .map(({ content }) => content as string)
+        .filter((content) => content.startsWith("How things stand now"));
+    note("Sending takes a card.");
+    expect(told()).toEqual([
+      "How things stand now, replacing any earlier note about this: Sending takes a card.",
+    ]);
+    expect(live.appends("thinking")).toBeEmpty();
+
+    live.push({ type: "session.output_transcript.delta", delta: "So, " });
+    note("Sending takes no card.");
+    expect(told()).toHaveLength(1);
+    live.push({ type: "session.output_transcript.done" });
+    await Bun.sleep(1_100);
+    expect(told().at(-1)).toEndWith("Sending takes no card.");
+  });
+
+  describe("a message that cannot go out now", () => {
+    test("is told as one is asked for, once", async () => {
+      const { live, told, ask } = await blocked();
+      await ask("item_1", true);
+      expect(live.calls).toHaveLength(1);
+      expect(told()).toHaveLength(1);
+      expect(live.askedAboutSending).toEqual([true]);
+
+      await ask("item_2", true);
+      expect(live.calls).toHaveLength(2);
+      expect(told()).toHaveLength(1);
+      expect(live.askedAboutSending).toEqual([true, false]);
+    });
+
+    test("is not told for other work, nor once a screen can show the card", async () => {
+      const { live, note, told, ask } = await blocked();
+      await ask("item_1", false);
+      note("A screen is connected.");
+      await ask("item_2", true);
+      expect(live.calls).toHaveLength(2);
+      expect(told()).toBeEmpty();
+      expect(live.askedAboutSending).toEqual([true, false]);
+    });
   });
 
   test("a newer badge in standby supersedes speech waiting for a quiet moment", async () => {

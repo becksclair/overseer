@@ -27,6 +27,7 @@ import { createOperatorRuntime } from "./runtime.ts";
 import { BRAIN_PROJECT_ID, brainFromEnvironment, OperatorDrivers } from "./operator-drivers.ts";
 import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operator/testing";
 import { encodeCoordinatorWorkerReport } from "./coordinator-worker-report.ts";
+import { controlPrompts } from "./prompts/index.ts";
 import { bundledPortablePluginRoots } from "./portable-plugins.ts";
 import {
   cleanUpRuntimeDatabases,
@@ -511,19 +512,22 @@ describe("sending work back to the operator", () => {
         chatApprovalCards: 1,
       },
     );
-    const facts = () =>
-      openAiRealtime.watched.filter(({ key }) => key === "send-approval").map(({ brief }) => brief);
+    const told = () => openAiRealtime.watched.filter(({ key }) => key === "send-approval");
+    const facts = () => told().map(({ brief }) => brief);
+    /** What she is told again as she takes a message on. Nothing while a card can open. */
+    const whenSending = () => told().at(-1)?.standing?.whenSending;
     try {
       await until(() => facts().length === 1);
-      expect(facts()[0]).toContain("through Fastmail takes the owner's approval");
-      expect(facts()[0]).toContain("Preparing a draft takes none.");
-      expect(facts()[0]).toContain("A connected screen can show it now.");
+      expect(facts()[0]).toContain(`through "Fastmail" needs the owner's approval`);
+      expect(facts()[0]).toContain("Preparing a draft takes no approval.");
+      expect(facts()[0]).toContain("A connected screen can show the card now.");
+      expect(whenSending()).toBeUndefined();
 
       // A plugin with full access sends at once, so it leaves the fact.
       senders = [{ name: "WhatsApp", draftsFreely: false }];
       changed();
       await until(() => facts().length === 2);
-      expect(facts()[1]).toContain("through WhatsApp takes");
+      expect(facts()[1]).toContain('through "WhatsApp" needs');
       expect(facts()[1]).not.toContain("draft");
       changed();
       await Bun.sleep(20);
@@ -531,17 +535,40 @@ describe("sending work back to the operator", () => {
 
       inbox.socket.close();
       await until(() => facts().length === 3);
-      expect(facts()[2]).toContain("No connected screen can show it now");
-      expect(facts()[2]).toContain("No card waits there for later");
+      expect(facts()[2]).toContain(
+        'No message can go out through "WhatsApp" now, because no screen is connected.',
+      );
+      expect(facts()[2]).toContain("No card waits for later");
+      expect(whenSending()).toContain(
+        "needs the owner's approval on a screen, and none is connected",
+      );
+      expect(facts()[2]).toContain("otherwise finds out only when the work ends");
 
       senders = [];
       changed();
       await until(() => facts().length === 4);
       expect(facts()[3]).toBe("No enabled plugin asks for approval to send a message now.");
+      expect(whenSending()).toBeUndefined();
     } finally {
       await close();
     }
   });
+
+  test.each(["en", "es-ES"] as const)(
+    "the approval fact reaches the voice whole in %s",
+    (locale) => {
+      const senders = ["Fastmail", "WhatsApp", "Google Calendar"].map((name) => ({
+        name,
+        draftsFreely: true,
+      }));
+      for (const screen of ["ready", "no_screen", "outdated_app"] as const) {
+        // `noteWatch` cuts a longer one, and the end says why it is worth telling the owner.
+        expect(
+          controlPrompts(locale).sendApprovalBrief(senders, screen).length,
+        ).toBeLessThanOrEqual(600);
+      }
+    },
+  );
 
   test("voice steer keeps read-only voice foreground tools open until the turn finishes", async () => {
     let initialBinding: OperatorToolBinding | undefined;
