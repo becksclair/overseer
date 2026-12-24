@@ -37,6 +37,7 @@ import { generateOpenAiVoicePreview } from "@overseer/provider-openai/voice-prev
 import { InstantConnectManager } from "./instant-connect-manager.ts";
 import projectPackage from "../../../package.json";
 import { Ledger } from "./ledger.ts";
+import { OwnerClock } from "./owner-clock.ts";
 import { resolveUsageVoiceSessionId } from "./usage-store.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
 import { BusinessCallModels } from "./business-calls.ts";
@@ -763,6 +764,7 @@ async function startDaemon(
       ) => { operatorPromptOverride?: string; extraGuidance?: string } | undefined)
     | undefined;
   const savedOperatorOptions = () => ledger.defaultSettings().settings.operator.options;
+  const ownerClock = new OwnerClock();
   const brain = brainFromEnvironment(
     process.env,
     ledger.brainTranscripts.transcripts,
@@ -793,6 +795,7 @@ async function startDaemon(
       };
     },
     savedOperatorOptions,
+    ownerClock,
   );
   // Any subagent left running from a prior crashed/restarted daemon is marked interrupted;
   // idle/completed subagents survive restart and rehydrate lazily on send_input.
@@ -1400,6 +1403,7 @@ async function startDaemon(
     onError: (error) => console.error("WhatsApp audio read failed:", errorMessage(error)),
   });
   const runtime = await createOperatorRuntime({
+    ownerClock,
     phoneCallLearning,
     generateVoicePreview: (voiceId, language) =>
       generateOpenAiVoicePreview({

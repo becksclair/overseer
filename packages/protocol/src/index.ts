@@ -133,6 +133,8 @@ export type {
   ActionApproval,
   ActionApprovalControlMessage,
   CodingApproval,
+  OutgoingChat,
+  OutgoingEmail,
   OutgoingMessage,
   PluginMcpApproval,
 } from "./action-approval.ts";

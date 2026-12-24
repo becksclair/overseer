@@ -162,7 +162,9 @@ describe("sending work back to the operator", () => {
       });
       expect(operator.actions[1]).toMatchObject({
         delivery: "steer",
-        deviceContext: "Overseer conversation device: desktop computer.",
+        deviceContext: expect.stringMatching(
+          /^Overseer conversation device: desktop computer\. Local date and time .+ Time zone: /u,
+        ),
       });
       runtime.appendEvent(voiceCall.voiceSessionId, session.connectionEpoch, {
         type: "SessionOwnerChanged",
@@ -175,7 +177,9 @@ describe("sending work back to the operator", () => {
       await until(() => operator.actions.length === 3);
       expect(operator.actions[2]).toMatchObject({
         delivery: "queue",
-        deviceContext: "Overseer has no current conversation device.",
+        deviceContext: expect.stringMatching(
+          /^Overseer has no current conversation device\. Local date and time .+ Time zone: /u,
+        ),
       });
     } finally {
       await close();
@@ -312,9 +316,11 @@ describe("sending work back to the operator", () => {
     "lost to a phone call after its task",
     "asked again behind a newer card",
     "not shown",
+    "a chat message for an app that shows only emails",
   ] as const)(
     "an email to approve reaches only an app that can show it, and the voice hears what became of it (%s)",
     async (ending) => {
+      const chat = ending === "a chat message for an app that shows only emails";
       const canShow = ending !== "not shown";
       let phoneCall = false;
       let foreground: OperatorToolBinding | undefined;
@@ -368,8 +374,17 @@ describe("sending work back to the operator", () => {
           refuse: (reason) => (refusal = reason),
           signal: abort.signal,
         };
+        if (chat)
+          email.message = {
+            kind: "chat",
+            service: "WhatsApp",
+            recipient: { kind: "group", name: "Book club" },
+            text: "Violet text",
+            attachments: [],
+            hiddenCharacters: false,
+          };
         const asking = authorizePluginCall!(email);
-        if (!canShow) {
+        if (!canShow || chat) {
           expect(await asking).toBeFalse();
           expect(refusal).toContain("needs an update");
           expect(openAiRealtime.watched).toEqual([]);

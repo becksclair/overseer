@@ -371,7 +371,7 @@ describe("brain operator phone caller fence", () => {
   });
 
   test("external_phone dispatches strip deviceContext and background on the wire", async () => {
-    const { fixture, manager } = await setup();
+    const { fixture, manager } = await setup({ localClock: () => "Owner is in Europe/Madrid" });
     const operator = await manager.create("phone-strip-ctx", 1, MODEL, "full-access", {
       trustTier: "external_phone",
     });
@@ -385,5 +385,7 @@ describe("brain operator phone caller fence", () => {
     expect(wire).not.toContain("Secret MacBook Pro");
     expect(wire).not.toContain("Camera log");
     expect(wire).not.toContain("Private unread WhatsApp");
+    await runPrompt(operator, "cmd-no-ctx", "And your address?", { ingestionPolicy: "exclude" });
+    expect(JSON.stringify(fixture.requests)).not.toContain("Europe/Madrid");
   });
 });

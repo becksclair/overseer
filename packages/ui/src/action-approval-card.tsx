@@ -1,4 +1,10 @@
-import type { ActionApproval, CodingApproval, OutgoingMessage } from "@overseer/protocol";
+import type {
+  ActionApproval,
+  CodingApproval,
+  OutgoingChat,
+  OutgoingEmail,
+  OutgoingMessage,
+} from "@overseer/protocol";
 import { useEffect, useId, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Button } from "./button";
@@ -54,7 +60,7 @@ function fileSize(bytes: number): string {
   return `${Number((bytes / 1000 ** step).toFixed(1))} ${units[step]}`;
 }
 
-function People({ label, people }: { label: string; people: OutgoingMessage["to"] }) {
+function People({ label, people }: { label: string; people: OutgoingEmail["to"] }) {
   if (people.length === 0) return null;
   return (
     <>
@@ -73,8 +79,41 @@ function People({ label, people }: { label: string; people: OutgoingMessage["to"
   );
 }
 
+function Attachments({ files }: { files: OutgoingMessage["attachments"] }) {
+  if (files.length === 0) return null;
+  return (
+    <>
+      <dt>Attached</dt>
+      {files.map(({ name, size }, index) => (
+        <dd key={index}>
+          <bdi>{name}</bdi>
+          {size !== undefined && (
+            <span className="action-approval-card__meta"> ({fileSize(size)})</span>
+          )}
+        </dd>
+      ))}
+    </>
+  );
+}
+
+function MessageText({ label, text }: { label: string; text: string }) {
+  return (
+    <pre className="action-approval-card__payload" aria-label={label} dir="auto" tabIndex={0}>
+      {text}
+    </pre>
+  );
+}
+
+function HiddenCharacters({ kind }: { kind: string }) {
+  return (
+    <p className="action-approval-card__scope">
+      This {kind} contains invisible characters that can't be shown here.
+    </p>
+  );
+}
+
 /** Shows the whole message as plain text, so what is approved is what the reader has seen. */
-function OutgoingEmail({ message }: { message: OutgoingMessage }) {
+function EmailDetails({ message }: { message: OutgoingEmail }) {
   return (
     <>
       {message.mayAlreadyBeSent && (
@@ -82,11 +121,7 @@ function OutgoingEmail({ message }: { message: OutgoingMessage }) {
           An earlier try to send this may have worked. Check Sent first, or it could arrive twice.
         </p>
       )}
-      {message.hiddenCharacters && (
-        <p className="action-approval-card__scope">
-          This email contains invisible characters that can't be shown here.
-        </p>
-      )}
+      {message.hiddenCharacters && <HiddenCharacters kind="email" />}
       <dl>
         <People label="From" people={message.from} />
         <People label="To" people={message.to} />
@@ -97,43 +132,85 @@ function OutgoingEmail({ message }: { message: OutgoingMessage }) {
         <dd>
           <bdi>{message.subject || "(none)"}</bdi>
         </dd>
-        {message.attachments.length > 0 && (
-          <>
-            <dt>Attached</dt>
-            {message.attachments.map(({ name, size }, index) => (
-              <dd key={index}>
-                <bdi>{name}</bdi>
-                {size !== undefined && (
-                  <span className="action-approval-card__meta"> ({fileSize(size)})</span>
-                )}
-              </dd>
-            ))}
-          </>
-        )}
+        <Attachments files={message.attachments} />
       </dl>
-      <pre
-        className="action-approval-card__payload"
-        aria-label="Email text"
-        dir="auto"
-        tabIndex={0}
-      >
-        {message.text || "(no text)"}
-      </pre>
+      <MessageText label="Email text" text={message.text || "(no text)"} />
       {message.plainText !== undefined && (
         <>
           <p>Mail apps that show plain text will show this version instead:</p>
-          <pre
-            className="action-approval-card__payload"
-            aria-label="Plain text version"
-            dir="auto"
-            tabIndex={0}
-          >
-            {message.plainText}
-          </pre>
+          <MessageText label="Plain text version" text={message.plainText} />
         </>
       )}
     </>
   );
+}
+
+function duration(seconds: number): string {
+  const [size, unit] =
+    seconds % 86_400 === 0
+      ? [seconds / 86_400, "day"]
+      : seconds % 3_600 === 0
+        ? [seconds / 3_600, "hour"]
+        : [seconds, "second"];
+  return `${size} ${unit}${size === 1 ? "" : "s"}`;
+}
+
+function QuotedMessage({
+  label,
+  message,
+}: {
+  label: string;
+  message: OutgoingChat["replyTo"] | undefined;
+}) {
+  if (!message) return null;
+  return (
+    <>
+      <dt>{label}</dt>
+      <dd className="action-approval-card__verbatim">
+        <bdi>{message.sender}</bdi>: <bdi>{message.text}</bdi>
+      </dd>
+    </>
+  );
+}
+
+function ChatDetails({ message }: { message: OutgoingChat }) {
+  const { kind, name, number } = message.recipient;
+  return (
+    <>
+      {message.hiddenCharacters && <HiddenCharacters kind="message" />}
+      <dl>
+        <dt>{kind === "group" ? "Group" : "To"}</dt>
+        {name && (
+          <dd>
+            <bdi>{name}</bdi>
+          </dd>
+        )}
+        {number && (
+          <dd>
+            <bdi>{number}</bdi>
+          </dd>
+        )}
+        <QuotedMessage label="Reply to" message={message.replyTo} />
+        <QuotedMessage label="Reacts to" message={message.reactionTo} />
+        <Attachments files={message.attachments} />
+        {message.disappearsAfterSeconds !== undefined && (
+          <>
+            <dt>Disappears</dt>
+            <dd>after {duration(message.disappearsAfterSeconds)}</dd>
+          </>
+        )}
+      </dl>
+      <MessageText
+        label={message.reactionTo ? "Reaction" : "Message text"}
+        text={message.text || "(no text)"}
+      />
+    </>
+  );
+}
+
+function messageHeading(message: OutgoingMessage): string {
+  if (!("kind" in message)) return "Send this email?";
+  return `Send this ${message.service} ${message.reactionTo ? "reaction" : "message"}?`;
 }
 
 function ApprovalActions({
@@ -246,13 +323,12 @@ export function ActionApprovalCard({
   }
 
   if (approval.tool === "plugin_mcp_call" && approval.args.message) {
+    const { message } = approval.args;
+    const heading = messageHeading(message);
     return (
-      <section
-        className="action-approval-card action-approval-card--message"
-        aria-label="Send this email?"
-      >
-        <h2 aria-live="polite">Send this email?</h2>
-        <OutgoingEmail message={approval.args.message} />
+      <section className="action-approval-card action-approval-card--message" aria-label={heading}>
+        <h2 aria-live="polite">{heading}</h2>
+        {"kind" in message ? <ChatDetails message={message} /> : <EmailDetails message={message} />}
         <ApprovalActions
           state={{ busy, expired, error }}
           onDecide={decide}

@@ -147,7 +147,7 @@ describe("GPT-Live owner context integration", () => {
       expect(createdCalls[0]!.instructions).toContain(
         "Local date and time when this context was prepared:",
       );
-      expect(createdCalls[0]!.instructions).not.toContain("Europe/Madrid");
+      expect(createdCalls[0]!.instructions).toContain("Time zone: Europe/Madrid (UTC+0");
       expect(createdCalls[0]!.instructions).toContain("Rebecca Clair");
       expect(createdCalls[0]!.instructions).toContain("Keep my saved voice.");
       expect(createdCalls[0]!.instructions).toContain("Repairs vintage telescopes");

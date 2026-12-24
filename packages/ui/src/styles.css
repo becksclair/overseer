@@ -72,7 +72,12 @@
   overflow: auto;
 }
 
-/* The decision stays in reach however long the email is. */
+/* A tall card reaches the plan and inbox buttons above it, which must not cover what is approved. */
+.chat-drawer:has(.action-approval-card) .chat-drawer__content > :is(.composer, .task-form) {
+  z-index: 27;
+}
+
+/* The decision stays in reach however long the message is. */
 .action-approval-card--message {
   .action-approval-card__payload {
     min-height: 5lh;
