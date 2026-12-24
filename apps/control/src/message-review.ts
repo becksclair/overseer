@@ -72,7 +72,7 @@ export function describeSendReviews(
     );
     notes.set(
       review.tool,
-      `In Overseer this returns the message to you and shows the owner nothing. They see it when ${name} asks for their approval.`,
+      `In Overseer this returns the message to you and shows the owner nothing. If the plugin needs approval to send, they see it when you call ${name}. With full access that call sends at once.`,
     );
   }
   return notes;

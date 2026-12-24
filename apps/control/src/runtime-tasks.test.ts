@@ -325,7 +325,7 @@ describe("sending work back to the operator", () => {
       operator.target.projectId = BRAIN_PROJECT_ID;
       const dispatch = operator.dispatch.bind(operator);
       operator.dispatch = (action: OperatorAction, context?: OperatorDispatchContext) => {
-        foreground = context?.tools;
+        if (context?.tools) foreground = context.tools;
         return dispatch(action);
       };
       const { pool, brainSubagents } = voicePluginFixture(ledger, dir, []);
@@ -404,6 +404,12 @@ describe("sending work back to the operator", () => {
             lastPromptId: operator.actions.at(-1)!.commandId,
           });
           await until(() => types().includes("TaskCompleted"));
+          expect(
+            await foreground!.invoke("list_plugins", {}, { toolCallId: "late" }),
+          ).toMatchObject({
+            kind: "denied",
+            reason: expect.stringContaining("not a plugin failure"),
+          });
           await Bun.sleep(250);
           expect(openAiRealtime.watched).toHaveLength(1);
           if (ending === "lost to a phone call after its task") {

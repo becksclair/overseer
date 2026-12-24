@@ -160,7 +160,11 @@ import {
 import { WatchRulesBroker } from "./watch-rules.ts";
 import type { ToolIntentJudge } from "@overseer/provider-openai";
 import { CodingApprovals, codingApprovalPrefix } from "./coding-approvals.ts";
-import { brainSubagentToolNames, type BrainSubagentCoordinator } from "./brain-subagents.ts";
+import {
+  brainSubagentToolNames,
+  REQUEST_OVER,
+  type BrainSubagentCoordinator,
+} from "./brain-subagents.ts";
 import { TOOL_SEARCH_TOOL_NAME, type DeferredToolRegistry } from "./brain-tool-search.ts";
 import { nodeReplToolNames, type NodeReplWorkerPool } from "./node-repl-worker.ts";
 import type { WorkGraphApprovalInput, WorkGraphProjector } from "./work-graph.ts";
@@ -6995,7 +6999,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return runStandingTool(name, args);
         },
       };
-      const denied = { kind: "denied", reason: "Tool binding is no longer active" } as const;
+      const denied = REQUEST_OVER;
       const device =
         ownerToolsAllowed && ledger.operatorGeneration(sessionId)?.driver === "brain"
           ? targetFor(ledger.actionSession(sessionId))

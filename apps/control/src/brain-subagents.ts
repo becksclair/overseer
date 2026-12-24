@@ -179,9 +179,12 @@ const closeAgentArgsSchema = z.strictObject({
   target: z.string().trim().min(1).max(128),
 });
 
-/** A result withheld because its request ended must not read as a failure of the plugin. */
-const REQUEST_OVER =
-  "These tools are no longer active: the request they belonged to has ended, for example because the owner hung up. This refusal is not a plugin failure. What the worker did, and whether a card is on screen, is not known here.";
+/** A tool cut off because its request ended must not read as a failure of the plugin. */
+export const REQUEST_OVER = {
+  kind: "denied",
+  reason:
+    "These tools are no longer active: the request they belonged to has ended, for example because the owner hung up. This refusal is not a plugin failure. What was under way, and whether a card is on screen, is not known here.",
+} as const;
 
 export type SubagentBrainFactory = Pick<BrainOperatorManager, "createSubagent" | "discard">;
 
@@ -1111,7 +1114,7 @@ export class BrainSubagentCoordinator {
       tools,
       invoke: async (name, rawArgs, call) => {
         if (this.#closed || call.signal?.aborted || !isCurrent()) {
-          return { kind: "denied", reason: REQUEST_OVER };
+          return REQUEST_OVER;
         }
         if (ephemeralReplay && mutatingSubagentToolNames.has(name)) {
           return {
@@ -1298,7 +1301,7 @@ export class BrainSubagentCoordinator {
         if (isCurrent() || name === CLOSE_AGENT_TOOL_NAME) return reply;
         // The session changed hands while a worker ran, so this reply is not for whoever has it now.
         if (!ephemeralReplay) this.forgetTold(`${sessionId}/${threadGeneration}`);
-        return { kind: "denied", reason: REQUEST_OVER };
+        return REQUEST_OVER;
       },
     };
   }
