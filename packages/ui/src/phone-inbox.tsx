@@ -919,8 +919,12 @@ export function PhoneInboxDrawer({
     }
 
     const active = document.activeElement;
+    // An entry itself has focus only because it was the last one opened here.
     const userInteractedInsidePanel =
-      active instanceof Node && panel.contains(active) && active !== panel;
+      active instanceof Element &&
+      panel.contains(active) &&
+      active !== panel &&
+      !active.matches("[data-card-id], [data-item-id]");
     if (target) {
       if (!userInteractedInsidePanel) {
         target.focus({ preventScroll: true });

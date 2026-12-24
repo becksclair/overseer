@@ -8,6 +8,7 @@ import {
   globalShortcut,
   ipcMain,
   nativeTheme,
+  Notification,
   powerMonitor,
   protocol,
   screen,
@@ -63,6 +64,7 @@ import {
   permitsDevelopmentNavigation,
 } from "./development-renderer-url.ts";
 import { installCloseToTray, showDesktopWindow } from "./desktop-window-lifecycle.ts";
+import { alertInstallationId, savedAlerts, startDesktopAlerts } from "./desktop-alerts.ts";
 import { ownedControlTokenPath, startOwnedDaemon, type OwnedDaemon } from "./owned-daemon.ts";
 import { installMacReleaseUpdater } from "./mac-release-updater.ts";
 import { installLinuxReleaseUpdater } from "./linux-release-updater.ts";
@@ -698,6 +700,35 @@ function windowControls() {
   };
 }
 
+/** Alerts come from the main process, because the owner usually keeps the window closed. */
+function installAlerts(window: BrowserWindow) {
+  if (!Notification.isSupported()) return;
+  const mac = process.platform === "darwin";
+  let stop: (() => void) | undefined;
+  window.once("closed", () => stop?.());
+  void alertInstallationId(path.join(app.getPath("userData"), "alerts-installation-id"))
+    .then((installationId) => {
+      if (window.isDestroyed()) return;
+      stop = startDesktopAlerts({
+        installationId,
+        request: controlHttpRequest,
+        saved: savedAlerts(path.join(app.getPath("userData"), "alerts-waiting.json")),
+        notifications: {
+          create: (options) => new Notification(options),
+          history: async () => (mac ? Notification.getHistory() : []),
+          remove: (notification) =>
+            mac ? Notification.remove(notification.id) : notification.close(),
+        },
+        open(target) {
+          if (window.isDestroyed()) return;
+          showDesktopWindow(window);
+          window.webContents.send("alert-opened", target);
+        },
+      });
+    })
+    .catch((error: unknown) => console.error("Alerts are unavailable", error));
+}
+
 function createWindow() {
   const appPath = app.getAppPath();
   const sourceRoot = path.basename(appPath) === "dist" ? path.dirname(appPath) : appPath;
@@ -833,6 +864,8 @@ function createWindow() {
   window.once("closed", () => nativeTheme.off("updated", updateCanvasColor));
   if (packagedDesktop) app.on("second-instance", () => showDesktopWindow(window));
   const allowClose = installCloseToTray(app, window);
+  // A development build or a scripted run would ask for permission and alert next to the real app.
+  if (packagedDesktop || process.env.OVERSEER_DESKTOP_ALERTS === "1") installAlerts(window);
   window.webContents.ipc.handle("app-version", (event) =>
     fromDesktopPage(event) ? (app.isPackaged ? app.getVersion() : appVersion) : "",
   );

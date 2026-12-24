@@ -1,0 +1,236 @@
+import { afterEach, beforeEach, describe, expect, jest, test } from "bun:test";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  alertInstallationId,
+  alertTarget,
+  savedAlerts,
+  startDesktopAlerts,
+  type Alert,
+  type AlertNotification,
+  type AlertTarget,
+} from "./desktop-alerts.ts";
+
+const empty = { current: [], items: [], pendingDecisions: [], reminders: [] };
+const vet = { id: "vet", title: "Call the vet" };
+
+class FakeNotification implements AlertNotification {
+  readonly listeners = new Map<string, () => void>();
+  constructor(
+    readonly id: string,
+    readonly title = "",
+    readonly body = "",
+    readonly allowed = () => true,
+    readonly silent = false,
+  ) {}
+  on(event: string, listener: () => void) {
+    this.listeners.set(event, listener);
+  }
+  show() {
+    this.listeners.get(this.allowed() ? "show" : "failed")?.();
+  }
+  close() {}
+}
+
+/** A daemon that lists an entry until this app reports it, as the real one does. */
+function setup(history: string[] = [], saved: Alert[] = []) {
+  const state = {
+    allowed: true,
+    receiptsArrive: true,
+    reminders: [vet],
+    current: ["reminder:vet"],
+    extra: {} as object,
+    saved: undefined as Alert[] | undefined,
+  };
+  const reported = new Set<string>();
+  const created: FakeNotification[] = [];
+  const removed: string[] = [];
+  const opened: AlertTarget[] = [];
+  const requests: string[] = [];
+  const earlier = history.map((key) => new FakeNotification(key));
+  const start = () =>
+    startDesktopAlerts({
+      saved: { load: async () => saved, save: (alerts) => void (state.saved = alerts) },
+      installationId: "mac",
+      request: async (path, init) => {
+        requests.push(path);
+        if (init) {
+          if (!state.receiptsArrive) return { available: false, reason: "offline" };
+          for (const key of JSON.parse(init.body).keys) reported.add(key);
+          return { available: true, body: undefined };
+        }
+        const reminders = state.reminders.filter(({ id }) => !reported.has(`reminder:${id}`));
+        return {
+          available: true,
+          body: { ...empty, current: state.current, reminders, ...state.extra },
+        };
+      },
+      notifications: {
+        create({ id, title, body, silent }) {
+          const notification = new FakeNotification(id, title, body, () => state.allowed, silent);
+          created.push(notification);
+          return notification;
+        },
+        history: async () => earlier,
+        remove: ({ id }) => void removed.push(id),
+      },
+      open: (target) => void opened.push(target),
+    });
+  stops.push(start());
+  return { state, reported, created, removed, opened, requests, earlier };
+}
+
+const stops: (() => void)[] = [];
+beforeEach(() => void jest.useFakeTimers());
+afterEach(() => {
+  for (const stop of stops.splice(0)) stop();
+  jest.useRealTimers();
+});
+
+const settle = async () => {
+  for (let turn = 0; turn < 20; turn++) await Promise.resolve();
+};
+async function pass(ms: number) {
+  for (let elapsed = 0; elapsed < ms; elapsed += 5_000) {
+    jest.advanceTimersByTime(5_000);
+    await settle();
+  }
+}
+
+describe("desktop alerts", () => {
+  test("shows an entry once, reports it, and takes it down once it is handled elsewhere", async () => {
+    const { state, reported, created, removed, opened, requests } = setup();
+    await settle();
+    expect(created).toMatchObject([
+      { id: "reminder:vet", title: "Reminder", body: "Call the vet" },
+    ]);
+    expect([...reported]).toEqual(["reminder:vet"]);
+    expect(requests[0]).toBe("/v1/alerts?desktop=mac");
+    created[0]!.listeners.get("click")!();
+    expect(opened).toEqual([{ reminderId: "vet" }]);
+
+    await pass(30_000);
+    expect(created).toHaveLength(1);
+    expect(removed).toEqual([]);
+    state.current = [];
+    await pass(5_000);
+    expect(removed).toEqual(["reminder:vet"]);
+    await pass(5_000);
+    expect(removed).toHaveLength(1);
+  });
+
+  test("a receipt that was lost is sent again without another alert", async () => {
+    const { state, reported, created } = setup();
+    state.receiptsArrive = false;
+    await settle();
+    await pass(10_000);
+    expect(created).toHaveLength(1);
+    expect(reported.size).toBe(0);
+    state.receiptsArrive = true;
+    await pass(5_000);
+    expect(created).toHaveLength(1);
+    expect(reported.size).toBe(1);
+  });
+
+  test("does not report what macOS refused to show, and shows it once that is allowed", async () => {
+    const { state, reported, created } = setup();
+    state.allowed = false;
+    await settle();
+    await pass(60_000);
+    expect(created).toHaveLength(1);
+    expect(reported.size).toBe(0);
+    state.allowed = true;
+    await pass(5 * 60_000);
+    expect(created).toHaveLength(2);
+    expect(reported.size).toBe(1);
+  });
+
+  test("takes over what an earlier run left in Notification Center", async () => {
+    const { reported, created, removed, opened, earlier } = setup([
+      "reminder:vet",
+      "item:answered",
+      "from-something-else",
+    ]);
+    await settle();
+    expect(created).toEqual([]);
+    expect([...reported]).toEqual(["reminder:vet"]);
+    expect(removed).toEqual(["item:answered"]);
+    earlier[0]!.listeners.get("click")!();
+    expect(opened).toEqual([{ reminderId: "vet" }]);
+  });
+
+  test("puts back what still waited when the app quit, once and without sound", async () => {
+    const alert = { key: "reminder:vet", title: "Reminder", body: "Call the vet" };
+    const first = setup();
+    await settle();
+    expect(first.state.saved).toEqual([alert]);
+
+    const done = { ...alert, key: "reminder:done" };
+    const { reported, created, state } = setup([], [alert, done]);
+    reported.add("reminder:vet");
+    await settle();
+    expect(created).toMatchObject([{ id: "reminder:vet", body: "Call the vet", silent: true }]);
+    await pass(10_000);
+    expect(created).toHaveLength(1);
+    expect(state.saved).toEqual([alert]);
+    // The owner dismissed it, so it does not come back.
+    created[0]!.listeners.get("close")!();
+    expect(state.saved).toEqual([]);
+  });
+
+  test("announces results and decisions without what they say", async () => {
+    const { state, created } = setup();
+    state.reminders = [];
+    state.extra = {
+      current: ["x"],
+      items: [
+        { itemId: "a", errandId: "e" },
+        { itemId: "b", job: "finished" },
+        { itemId: "c", job: "failed" },
+        { itemId: "d", job: "needs_decision" },
+      ],
+      pendingDecisions: [{ cardId: "card:1", revision: 3 }],
+    };
+    await settle();
+    expect(created.map(({ id, title, body }) => [id, title, body])).toEqual([
+      ["card:card:1:3", "Overseer", "A phone errand needs your decision."],
+      ["item:a", "Overseer", "A phone errand has a result for you."],
+      ["item:b", "Overseer", "A job you handed over is finished."],
+      ["item:c", "Overseer", "A job you handed over could not be finished."],
+      ["item:d", "Overseer", "A job you handed over needs your decision."],
+    ]);
+    expect(alertTarget("card:card:1:3")).toEqual({ cardId: "card:1" });
+    expect(alertTarget("item:a")).toEqual({ itemId: "a" });
+  });
+});
+
+test("reads back the alerts it saved last", async () => {
+  jest.useRealTimers();
+  const directory = await mkdtemp(join(tmpdir(), "overseer-alerts-"));
+  try {
+    const file = join(directory, "waiting.json");
+    const alert = { key: "reminder:vet", title: "Reminder", body: "Call the vet" };
+    const saved = savedAlerts(file);
+    expect(await saved.load()).toEqual([]);
+    saved.save([]);
+    saved.save([alert]);
+    while (!(await saved.load()).length) await Bun.sleep(5);
+    expect(await savedAlerts(file).load()).toEqual([alert]);
+  } finally {
+    await rm(directory, { recursive: true });
+  }
+});
+
+test("keeps the installation ID", async () => {
+  jest.useRealTimers();
+  const directory = await mkdtemp(join(tmpdir(), "overseer-alerts-"));
+  try {
+    const file = join(directory, "id");
+    const id = await alertInstallationId(file);
+    expect(await alertInstallationId(file)).toBe(id);
+    expect(await readFile(file, "utf8")).toBe(id);
+  } finally {
+    await rm(directory, { recursive: true });
+  }
+});
