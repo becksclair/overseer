@@ -1324,6 +1324,8 @@ class BrainOperator implements OperatorContract {
   #piRun = false;
   /** Aborts dispatched so far; prompts dispatched before the latest one are not admitted. */
   #aborts = 0;
+  /** The owner cancelled the latest request while it ran, and no prompt has said so yet. */
+  #cancelledByOwner = false;
   /** Set once close has settled the run and published its terminal event. */
   #ended = false;
   /** Whether the current run produced any assistant text. */
@@ -1421,6 +1423,7 @@ class BrainOperator implements OperatorContract {
     }
     this.#runs = restored?.runs ?? 0;
     this.#run = restored?.run ?? [];
+    this.#cancelledByOwner = restored?.cancelledByOwner ?? false;
     this.#excluded = restored?.excluded ?? false;
     this.#lastCompactedMs = restored?.lastCompactedMs ?? 0;
     this.#indexRestoredSequences(restored?.allMessages ?? []);
@@ -2099,6 +2102,7 @@ class BrainOperator implements OperatorContract {
             : (action.deviceContext ?? this.#deps.localClock?.()),
           effectiveTrustTier === "external_phone" ? undefined : hostBackground,
           pointerCue,
+          effectiveTrustTier === "owner" && this.#cancelledByOwner ? CANCELLED_BY_OWNER : undefined,
         );
         const tail =
           effectiveTrustTier === "owner" &&
@@ -2132,6 +2136,7 @@ class BrainOperator implements OperatorContract {
           if (pointerCue) this.#deps.pointerIndex?.reset();
           return { kind: "rejected", commandId, reason: "the brain could not record the turn" };
         }
+        this.#cancelledByOwner = false;
         this.#commands.set(message, commandId);
         this.#usageCalls.set(message, attribution);
         if (eligible) this.#eligible.add(commandId);
@@ -2170,12 +2175,18 @@ class BrainOperator implements OperatorContract {
               eventId: idleAbortEventId(commandId),
               threadId: this.target.threadId,
             };
+        const byOwner = this.#piRun && action.stopThread === true;
         try {
           // Recorded first, with any cancellation it reports, so both survive a restart together.
-          this.#record("abort", { commandId, ...(cancelled && { event: cancelled }) });
+          this.#record("abort", {
+            commandId,
+            ...(cancelled && { event: cancelled }),
+            ...(byOwner && { byOwner }),
+          });
         } catch {
           return { kind: "rejected", commandId, reason: "the brain could not record the abort" };
         }
+        if (byOwner) this.#cancelledByOwner = true;
         this.#aborts++;
         this.#queued = [];
         this.#steered.clear();
@@ -3236,6 +3247,7 @@ class BrainOperator implements OperatorContract {
     this.#agent.state.messages = restored.messages;
     this.#runs = restored.runs;
     this.#run = restored.run;
+    this.#cancelledByOwner = restored.cancelledByOwner;
     this.#excluded = restored.excluded || this.#trustTier === "external_phone";
     this.#lastCompactedMs = restored.lastCompactedMs;
     this.#preparedCompaction = undefined;
@@ -3952,17 +3964,26 @@ function attachmentInput(nonce: string, files: OperatorAttachment[], limit: numb
   return { blocks, images, tokens };
 }
 
+/**
+ * An aborted turn leaves only tool calls that were cut off, which reads like work that failed and
+ * still has to be done.
+ */
+const CANCELLED_BY_OWNER =
+  "[System update: the owner cancelled the request before this one while it was under way. Its unfinished calls were cut off for that reason, not because they failed. That request is closed unless the owner asks for it again.]";
+
 function userMessage(
   text: string,
   deviceContext?: string,
   background?: string,
   pointerCue?: string,
+  cancelled?: string,
 ): AgentMessage {
   const content = [{ type: "text" as const, text }];
   if (deviceContext) content.push({ type: "text", text: `Device context: ${deviceContext}` });
   // A separate block after hers, so what memory may keep of the turn stays her words alone.
   if (background !== undefined) content.push({ type: "text", text: background });
   if (pointerCue) content.push({ type: "text", text: pointerCue });
+  if (cancelled) content.push({ type: "text", text: cancelled });
   return { role: "user", content, timestamp: Date.now() };
 }
 
@@ -4040,6 +4061,7 @@ function restore(records: BrainTranscriptRecord[]) {
   let providerSessionId: string | undefined;
   let latestCompaction: CompactionRecordPayload | undefined;
   let excluded = false;
+  let cancelledByOwner = false;
   let runs = 0;
   let run: OperatorEvent[] = [];
   /** Record number of the latest run while it has no terminal event, and what it took up. */
@@ -4109,12 +4131,14 @@ function restore(records: BrainTranscriptRecord[]) {
         if (payload.desktop === true) desktop.add(commandId);
         if (payload.background === true) background.add(commandId);
         if (payload.transcript === true) withTranscript.add(commandId);
+        cancelledByOwner = false;
         // An idle thread's admission also starts its run.
         if (typeof payload.run === "number") startRun(index + 1, payload.run, [commandId]);
         return;
       }
       case "abort":
         aborts.push(payload.commandId as string);
+        if (payload.byOwner) cancelledByOwner = true;
         // An abort clears everything still waiting; the run it stops reports its own end.
         for (const id of admitted.keys()) consumed.add(id);
         if (payload.event) run = [payload.event as OperatorEvent];
@@ -4192,6 +4216,7 @@ function restore(records: BrainTranscriptRecord[]) {
     background,
     hasBackground: [...background].some((id) => delivered.has(id)),
     excluded,
+    cancelledByOwner,
     runs,
     run,
     open: closing ? open : 0,
