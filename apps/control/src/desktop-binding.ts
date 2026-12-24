@@ -1281,7 +1281,7 @@ export function bindDesktop(
         !reading &&
         !proposal?.remaining &&
         current() &&
-        reportScope("observed") === "observed" &&
+        !!reportScope("observed") &&
         !reportScope("effect"),
       canFinish: () =>
         !reading &&
@@ -1662,9 +1662,9 @@ const exportInstructions =
   "Save editable documents and export images separately. For a whole drawing, clear the selection first. If the preview shows only part, turn off selection-only export and check the preview. Keep Save As open. Select the destination in the picker. Relisting cannot select it. Resolve an uncertain parent there. When name, extension and location match, save once even if the page already says saved. Check the resulting file there. To reopen, use the editor's Open command and choose the delivered file. Check the loaded contents and editing controls. The current canvas is no proof of reopening. Never discard unsaved work.";
 
 const writtenInstructions = [
-  "After an input that could save, filesWritten lists the files written since this request began, newest first, read from the disk itself. It covers the home folder, Desktop, Documents, Downloads, Movies, Music, Pictures, Public, iCloud Drive, other clouds such as Dropbox, and other disks.",
-  "The file you saved, listed with the name and folder you meant, is saved and needs no other check. inputsSince is how many inputs you have sent since it was written, so 0 means your latest one or later. unfinished means it is still being written. Other apps write files too, so go by the name and folder. more counts files that did not fit.",
-  "A window that looks saved is no evidence. If your file is not listed, it can still be on its way, so observe the window once more and look for a dialog or an error that explains it. If it is still missing from one of those places, it is not saved, so say that. If it was meant for another place, or nothing had changed since an earlier save, say what you could not confirm.",
+  "After an input that could save, filesWritten lists the files written since this request began, newest first, read from the disk itself. It covers files directly in the home folder, everything in Desktop, Documents, Downloads, Movies, Music, Pictures, Public and iCloud Drive, and other disks.",
+  "The file you saved, listed with the name and folder you meant, is saved and needs no other check. inputsSince is how many inputs you have sent since it was written, so 0 means your latest one or later. unfinished means it is still being written. A long export can also pause, so look again until its size stays the same. Other apps write files too, so go by the name and folder.",
+  "A window that looks saved is no evidence. If your file is not listed, it can still be on its way, so observe the window once more and look for a dialog or an error that explains it. If it is still missing from one of those places, it is not saved, so say that. An absence proves nothing when more is above 0, which counts files that did not fit, when the file was meant for another place, or when nothing had changed since an earlier save. Check the folder another way, or say what you could not confirm.",
 ].join(" ");
 
 const downloadInstructions =

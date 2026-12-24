@@ -108,7 +108,7 @@ describe("files written during a request", () => {
     await mkdir(prepared);
     await writeFile(join(prepared, "TXT.rtf"), "text");
     await rename(prepared, join(home, "Desktop/notes.rtfd"));
-    await until(() => !!names()?.length);
+    await written.settle(2000, never);
     expect(written.list()?.files).toEqual([
       { name: "notes.rtfd", folder: "Desktop", inputsSince: 0 },
     ]);
@@ -120,7 +120,40 @@ describe("files written during a request", () => {
     expect(names()).toEqual(["Desktop/notes.rtfd"]);
   });
 
-  test("the home folder, the clouds and their folders go by the names Finder shows", async () => {
+  test("a document that was there before is listed when an app writes inside it", async () => {
+    written.dispose();
+    const song = join(home, "Music/song.logicx");
+    await mkdir(join(song, "Alternatives/000"), { recursive: true });
+    await writeFile(join(song, "Alternatives/000/ProjectData"), "old");
+    const past = new Date(Date.now() - 60_000);
+    for (const inner of ["Alternatives/000/ProjectData", "Alternatives/000", "Alternatives", ""])
+      await utimes(join(song, inner), past, past);
+    await Bun.sleep(1000);
+    written = watchWrittenFiles(home, volumes);
+    written.input();
+    await writeFile(join(song, "Alternatives/000/ProjectData"), "new");
+    await written.settle(2000, never);
+    expect(written.list()?.files).toMatchObject([
+      { name: "song.logicx", folder: "Music", inputsSince: 0 },
+    ]);
+    await Bun.sleep(20);
+    written.input();
+    await chmod(join(song, "Alternatives/000/ProjectData"), 0o600);
+    await Bun.sleep(100);
+    expect(written.list()?.files).toMatchObject([{ name: "song.logicx", inputsSince: 1 }]);
+  });
+
+  test("a file that was ready before the save moved it into place belongs to the save", async () => {
+    const ready = join(home, "Library/Caches/ready.csv");
+    await writeFile(ready, "ready");
+    await Bun.sleep(30);
+    written.input();
+    await rename(ready, join(home, "Downloads/ready.csv"));
+    await written.settle(2000, never);
+    expect(written.list()?.files).toMatchObject([{ name: "ready.csv", inputsSince: 0 }]);
+  });
+
+  test("the home folder and the folders in iCloud Drive go by the names Finder shows", async () => {
     written.dispose();
     const mobile = "Library/Mobile Documents";
     const files = {
@@ -128,7 +161,6 @@ describe("files written during a request", () => {
       [`${mobile}/com~apple~CloudDocs/a~b/tax.txt`]: "iCloud Drive/a~b/tax.txt",
       [`${mobile}/com~apple~CloudDocs/top.txt`]: "iCloud Drive/top.txt",
       [`${mobile}/com~apple~TextEdit/Documents/draft.txt`]: "iCloud Drive/TextEdit/draft.txt",
-      "Library/CloudStorage/Dropbox/Work/plan.txt": "Dropbox/Work/plan.txt",
     };
     const ignored = join(home, mobile, "iCloud~some~app/state.db");
     for (const path of [...Object.keys(files).map((file) => join(home, file)), ignored])

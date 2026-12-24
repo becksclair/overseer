@@ -2205,7 +2205,7 @@ class StepHistory {
       const panel = submittedPanel(original.name, data);
       if (panel === "save" && (data as { filesWritten?: unknown }).filesWritten)
         return notice(
-          "Save was submitted. The files written in this result are what reached the disk, so a file listed there under the name and folder asked for needs no other check. If it is not there, look at the window once more for the reason before you submit anything again. If nothing else in the request remains, answer now in plain words.",
+          "Save was submitted. The files written in this result were read from the disk, so a file listed there under the name and folder asked for needs no other check. If it is not there, look at the window once more for the reason before you submit anything again, and check the folder itself if it is one that the list does not cover. If nothing else in the request remains, answer now in plain words.",
         );
       if (panel === "save")
         return notice(

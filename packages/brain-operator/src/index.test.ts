@@ -7574,7 +7574,7 @@ describe("Fireworks foreground Brain", () => {
           panel === "open"
             ? "Check the loaded document"
             : disk
-              ? "what reached the disk"
+              ? "read from the disk"
               : "Check the requested destination",
         );
         // With the disk's own word there is nothing left to look up in a folder.

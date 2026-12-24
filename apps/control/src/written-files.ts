@@ -5,7 +5,7 @@ import { basename, dirname, join, relative } from "node:path";
 /** A file on the Mac's disk that something wrote during this request. It does not say who did. */
 export type WrittenFile = {
   name: string;
-  /** From the home folder, such as "Desktop/Invoices", or from the disk or cloud it is on. */
+  /** From the home folder, such as "Desktop/Invoices", or from the disk it is on. */
   folder: string;
   /** Not for a document that is a folder inside, whose size says nothing. */
   bytes?: number;
@@ -25,12 +25,19 @@ export type WrittenFiles = {
 };
 
 /**
- * Where people keep documents: these folders, the home folder itself, iCloud Drive with the folder
- * each app has there, and other clouds. The rest of Library and code folders change all the time
- * without a save.
+ * Where people keep documents: these folders, the home folder itself, and iCloud Drive with the
+ * folder each app has there. The rest of Library and code folders change all the time without a
+ * save.
  */
 const documents =
-  /^(?:(?:Desktop|Documents|Downloads|Movies|Music|Pictures|Public|Library\/Mobile Documents\/(?:com~apple~CloudDocs|[^/]+\/Documents)|Library\/CloudStorage)\/|[^/]+$)/u;
+  /^(?:(?:Desktop|Documents|Downloads|Movies|Music|Pictures|Public|Library\/Mobile Documents\/(?:com~apple~CloudDocs|[^/]+\/Documents))\/|[^/]+$)/u;
+type Seen = {
+  /** The number of inputs sent before its first event, and before its last. */
+  first: number;
+  last: number;
+  /** When something inside it was last written, for a document that is a folder. */
+  inside: number;
+};
 const LISTED = 12;
 /** A file written this recently may not be complete. */
 const QUIET_MS = 100;
@@ -51,8 +58,8 @@ const bundle =
  */
 export function watchWrittenFiles(home = homedir(), volumes = "/Volumes"): WrittenFiles {
   const watchers = new Set<FSWatcher>();
-  /** By path, the number of inputs sent before its last event. */
-  const seen = new Map<string, number>();
+  /** By path, with the newest events last. */
+  const seen = new Map<string, Seen>();
   const inputs: number[] = [];
   // Some disks keep whole seconds only.
   const started = Math.floor(Date.now() / 1000) * 1000;
@@ -69,8 +76,14 @@ export function watchWrittenFiles(home = homedir(), volumes = "/Volumes"): Writt
         // Hidden files are an app's own, including the one a save is prepared in.
         if (kept.some((part) => part.startsWith("."))) return;
         const path = join(root, ...kept);
+        const before = seen.get(path);
+        const inside = kept.length < parts.length ? writtenAt(join(root, file)) : 0;
         seen.delete(path);
-        seen.set(path, inputs.length);
+        seen.set(path, {
+          first: before?.first ?? inputs.length,
+          last: inputs.length,
+          inside: Math.max(before?.inside ?? 0, inside),
+        });
         woken?.();
       });
       watchers.add(watcher);
@@ -95,34 +108,34 @@ export function watchWrittenFiles(home = homedir(), volumes = "/Volumes"): Writt
     return (
       relative(home, dirname(path))
         .replace(/^Library\/Mobile Documents\/com~apple~CloudDocs/u, "iCloud Drive")
-        .replace(/^Library\/Mobile Documents\/(?:[^/]*~)?([^/~]+)\/Documents/u, "iCloud Drive/$1")
-        .replace(/^Library\/CloudStorage\//u, "") || "home folder"
+        .replace(
+          /^Library\/Mobile Documents\/(?:[^/]*~)?([^/~]+)\/Documents/u,
+          "iCloud Drive/$1",
+        ) || "home folder"
     );
   }
 
-  /** Inputs sent since the file was last written. */
-  function inputsSince(written: number, at: number) {
+  function inputsSince(written: number, { first, last }: Seen) {
     const sent = inputs.filter((input) => input > written + CLOCK_MS).length;
-    // An event can come late, or only for a new tag or permission, so a precise date decides.
-    // A disk that keeps whole seconds cannot tell a save from an input just before it.
-    return written % 1000 ? sent : Math.min(sent, inputs.length - at);
+    // An event can come late, or only for a new tag or permission, so a precise date decides. Two
+    // things it cannot tell: a disk with whole seconds has no order within one, and a file that
+    // was complete before a save moved it into place is as new as its first event here.
+    return Math.min(sent, inputs.length - (written % 1000 ? first : last));
   }
 
-  function read(path: string, at: number): WrittenFile | undefined {
+  function read(path: string, events: Seen): WrittenFile | undefined {
     try {
       const item = lstatSync(path);
-      const document = bundle.test(path);
       const open = partial.test(path);
-      const written = Math.max(item.mtimeMs, item.birthtimeMs);
+      const written = Math.max(item.mtimeMs, item.birthtimeMs, events.inside);
       // Opening a file also reports a change to it. Only new contents or a new file count.
-      if (written < started || (!item.isFile() && !open && !document)) return;
-      const unfinished = open || (item.isFile() && Date.now() - item.mtimeMs < QUIET_MS);
+      if (written < started || (!item.isFile() && !open && !bundle.test(path))) return;
+      const unfinished = open || Date.now() - Math.max(item.mtimeMs, events.inside) < QUIET_MS;
       return {
         name: basename(path),
         folder: place(path),
         ...(item.isFile() && { bytes: item.size }),
-        // The date of a folder does not follow what is written inside it.
-        inputsSince: item.isFile() ? inputsSince(written, at) : inputs.length - at,
+        inputsSince: inputsSince(written, events),
         ...(unfinished && { unfinished }),
       };
     } catch {
@@ -134,8 +147,8 @@ export function watchWrittenFiles(home = homedir(), volumes = "/Volumes"): Writt
   /** How soon a file written at or after the latest input can be complete, if there is one. */
   function completeIn() {
     let soonest: number | undefined;
-    for (const [path, at] of seen) {
-      const file = read(path, at);
+    for (const [path, events] of seen) {
+      const file = read(path, events);
       if (file?.inputsSince !== 0 || partial.test(path)) continue;
       if (!file.unfinished) return 0;
       soonest = QUIET_MS;
@@ -147,7 +160,7 @@ export function watchWrittenFiles(home = homedir(), volumes = "/Volumes"): Writt
     input: () => void inputs.push(Date.now()),
     list() {
       if (!watching()) return;
-      const files = [...seen].toReversed().flatMap(([path, at]) => read(path, at) ?? []);
+      const files = [...seen].toReversed().flatMap(([path, events]) => read(path, events) ?? []);
       return { files: files.slice(0, LISTED), more: Math.max(0, files.length - LISTED) };
     },
     async settle(ms, signal) {
@@ -171,4 +184,9 @@ export function watchWrittenFiles(home = homedir(), volumes = "/Volumes"): Writt
       woken?.();
     },
   };
+}
+
+/** When a file was last written, or 0 if it is not there any more. */
+function writtenAt(path: string) {
+  return lstatSync(path, { throwIfNoEntry: false })?.mtimeMs ?? 0;
 }

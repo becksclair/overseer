@@ -3455,7 +3455,8 @@ test.each<[string, Scene[], string, string[]]>([
   );
   expect(JSON.stringify(events)).not.toContain("[observed]");
   expect(step).toBe(scenes.length);
-  const repair = _name.startsWith("unsubstantiated");
+  // Whatever could be answered from a view or a listing is asked for once more, as a description.
+  const repair = _name.startsWith("unsubstantiated") || _name === "refused";
   expect(fixture.requests).toHaveLength(scenes.length + (repair ? 2 : 1));
   expect(state.stopped).toEqual(stopped);
   expect(events.at(-1)?.kind).toBe(answer ? "completed" : "failed");

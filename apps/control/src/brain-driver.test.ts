@@ -2567,7 +2567,7 @@ describe("brain driver", () => {
           });
         } else if (cannotConfirm) {
           await until(() => disposed, 3500);
-          expect(wire.length).toBe(scenario === "unseen" ? 3 : 2);
+          expect(wire.length).toBe(scenario === "unseen" || scenario === "refused" ? 3 : 2);
           if (scenario === "unseen") {
             expect(calls).toEqual(["desktop_observe"]);
             expect(wire[2]).not.toContain(answer);
