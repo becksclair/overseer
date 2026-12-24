@@ -2859,7 +2859,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
             },
             (withMessage) =>
               approvalScreen(socket, scope, daemonToolScope(sessionId, socket), withMessage),
-            () => sendApprovalCards(socket),
+            () => {
+              sendApprovalCards(socket);
+              options.workGraph?.markDirty(sessionId);
+            },
             { signal: request.signal },
           );
           const result = await options.apparition.callTool(target, "interact", args, {
@@ -7296,11 +7299,17 @@ export function createControlService(options: ControlServiceOptions = {}) {
               approvalScreen(
                 targetFor(ledger.actionSession(sessionId), false)?.socket,
                 expected,
-                expected,
+                daemonToolScope(sessionId),
                 withMessage,
               ),
             refreshCards,
-            { ownerStays: () => sameOwner() && ownerTrusted() },
+            {
+              // A phone call on this session is another caller unless its own trust says otherwise.
+              ownerStays: () =>
+                sameOwner() &&
+                ownerTrusted() &&
+                (readPhoneContext !== undefined || !options.isPhoneCallSession?.(sessionId)),
+            },
           )
         : undefined;
       // Its workers may go on with what needs no card. A card needs the owner at the screen.

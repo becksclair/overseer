@@ -1,4 +1,4 @@
-import { command as ownerCommand } from "./brain-driver-fixture.ts";
+import { command as ownerCommand, task as ownerTask } from "./brain-driver-fixture.ts";
 import { afterEach, describe, expect, jest, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -19,7 +19,7 @@ import type { OperatorModelChoice } from "@overseer/protocol";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
 import { Ledger } from "./ledger.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
-import { PortableMcpPool } from "./portable-mcp-pool.ts";
+import { PortableMcpPool, type PortableMcpCallAuthorization } from "./portable-mcp-pool.ts";
 import { startBoundSession, t3Ledger } from "./test-support.ts";
 import { AcknowledgementFailed } from "@overseer/provider-openai";
 import { createOperatorRuntime } from "./runtime.ts";
@@ -306,22 +306,35 @@ describe("sending work back to the operator", () => {
     }
   });
 
-  test.each(["withdrawn", "answered after its task", "not shown"] as const)(
+  test.each([
+    "withdrawn",
+    "answered after its task",
+    "lost to a phone call after its task",
+    "asked again behind a newer card",
+    "not shown",
+  ] as const)(
     "an email to approve reaches only an app that can show it, and the voice hears what became of it (%s)",
     async (ending) => {
       const canShow = ending !== "not shown";
+      let phoneCall = false;
+      let foreground: OperatorToolBinding | undefined;
       const dir = mkdtempSync(join(tmpdir(), "overseer-voice-email-"));
       const ledger = new Ledger(":memory:");
       ledger.operatorDriver = "brain";
       const operator = new FakeOperator();
       operator.target.projectId = BRAIN_PROJECT_ID;
+      const dispatch = operator.dispatch.bind(operator);
+      operator.dispatch = (action: OperatorAction, context?: OperatorDispatchContext) => {
+        foreground = context?.tools;
+        return dispatch(action);
+      };
       const { pool, brainSubagents } = voicePluginFixture(ledger, dir, []);
       let bound: Parameters<BrainSubagentCoordinator["bind"]>[0] | undefined;
       const bind = brainSubagents.bind.bind(brainSubagents);
       brainSubagents.bind = (params) => bind((bound = params));
       const { runtime, voiceCall, close, inbox, openAiRealtime, session, types } = await voiceTask(
         operator,
-        { ledger, brainSubagents },
+        { ledger, brainSubagents, isPhoneCallSession: () => phoneCall },
         undefined,
         {
           actionApprovalCards: 1,
@@ -332,7 +345,8 @@ describe("sending work back to the operator", () => {
       let refusal: string | undefined;
       const abort = new AbortController();
       try {
-        const asking = bound!.authorizePluginCall!({
+        const { authorizePluginCall } = bound!;
+        const email: Parameters<PortableMcpCallAuthorization>[0] = {
           plugin: "mail",
           server: "mail",
           tool: { name: "send_draft", inputSchema: {} },
@@ -353,7 +367,8 @@ describe("sending work back to the operator", () => {
           },
           refuse: (reason) => (refusal = reason),
           signal: abort.signal,
-        });
+        };
+        const asking = authorizePluginCall!(email);
         if (!canShow) {
           expect(await asking).toBeFalse();
           expect(refusal).toContain("needs an update");
@@ -380,7 +395,7 @@ describe("sending work back to the operator", () => {
         });
         expect(openAiRealtime.watched).toHaveLength(1);
 
-        if (ending === "answered after its task") {
+        if (ending !== "withdrawn") {
           operatorReply(operator, "answer", "The email is waiting for you");
           operator.emit({
             kind: "completed",
@@ -391,15 +406,44 @@ describe("sending work back to the operator", () => {
           await until(() => types().includes("TaskCompleted"));
           await Bun.sleep(250);
           expect(openAiRealtime.watched).toHaveLength(1);
+          if (ending === "lost to a phone call after its task") {
+            phoneCall = true;
+            expect(await asking).toBeFalse();
+            expect(refusal).toContain("withdrawn before the owner answered");
+            expect(await authorizePluginCall!(email)).toBeFalse();
+            return;
+          }
+          const approves = ending === "answered after its task";
           inbox.socket.send(
             JSON.stringify({
-              ...ownerCommand("voice-1", session.connectionEpoch, "approve-email"),
+              ...ownerCommand("voice-1", session.connectionEpoch, "answer-email"),
               taskId: shown.taskId,
               type: "ApprovalRespond",
-              payload: { approvalId: shown.approvalId, decision: "approve" },
+              payload: {
+                approvalId: shown.approvalId,
+                decision: approves ? "approve" : "deny",
+              },
             }),
           );
-          expect(await asking).toBeTrue();
+          expect(await asking).toBe(approves);
+          if (!approves) {
+            const rule = runtime.watchRules.addRule({ name: "Synthetic watch", action: "badge" });
+            const before = foreground;
+            inbox.socket.send(
+              JSON.stringify(ownerTask("voice-1", session.connectionEpoch, "newer", "Remove it")),
+            );
+            await until(() => foreground !== before);
+            const removing = foreground!.invoke(
+              "remove_watch_rule",
+              { ruleId: rule.id },
+              { toolCallId: "remove" },
+            );
+            expect((await card()).tool).toBe("remove_watch_rule");
+            expect(await authorizePluginCall!(email)).toBeFalse();
+            expect(refusal).toContain("already waiting");
+            void removing;
+            return;
+          }
           expect(openAiRealtime.watched.at(-1)?.brief).toContain("The owner approved the card");
           return;
         }

@@ -637,7 +637,9 @@ export class BrainSubagentCoordinator {
     if (result && !unheard) this.#feed.told(result);
     return {
       ...summarizeAgent(record, result),
-      ...(this.#live.get(record.agentId)?.awaitingApproval && { awaitingOwnerApproval: true }),
+      ...(record.agentType === "plugin" && {
+        awaitingOwnerApproval: Boolean(this.#live.get(record.agentId)?.awaitingApproval),
+      }),
     };
   }
 
@@ -1055,7 +1057,7 @@ export class BrainSubagentCoordinator {
       {
         name: SPAWN_AGENT_TOOL_NAME,
         description:
-          "Start a dedicated subagent thread (agent_type='plugin' for connector/code-mode tasks with explicit plugins[], or 'general' for isolated helper work). Pass skills[] (e.g. ['t3-orchestration'] or ['devspace/t3-orchestration']) to preload matching plugin skills on turn 0. Scope the prompt to the output the task needs (bounded summaries for interactive checks or broad listings; full/specialized formats when warranted). Defaults to wait=true so single-step requests return directly; set wait=false to fan out parallel subagents and await them with wait_agent. The worker keeps what it read and returns its result: the decision, the records that decide it and what is still open. Answered, found nothing, not settled and failed are different outcomes. Use a result it filed as your answer. Working it out again yourself costs the owner time and is less reliable than the worker that has the records. If something new contradicts it or a detail is missing, ask the same worker with send_input." +
+          "Start a dedicated subagent thread (agent_type='plugin' for connector/code-mode tasks with explicit plugins[], or 'general' for isolated helper work). Pass skills[] (e.g. ['t3-orchestration'] or ['devspace/t3-orchestration']) to preload matching plugin skills on turn 0. Scope the prompt to the output the task needs (bounded summaries for interactive checks or broad listings; full/specialized formats when warranted). Defaults to wait=true so single-step requests return directly; set wait=false to fan out parallel subagents and await them with wait_agent. The worker keeps what it read and returns its result: the decision, the records that decide it and what is still open. Answered, found nothing, not settled and failed are different outcomes. Use a result it filed as your answer. Working it out again yourself costs the owner time and is less reliable than the worker that has the records. If something new contradicts it or a detail is missing, ask the same worker with send_input. When the owner wants a message sent, ask the worker to send it, not only to draft it. Unless the plugin has full access, Overseer then puts the exact message on an approval card and nothing goes out until the owner answers there. A draft alone puts nothing on their screen." +
           profiles,
         inputSchema: spawnAgentArgsSchema,
         validateRawArguments: true as const,
@@ -1063,14 +1065,14 @@ export class BrainSubagentCoordinator {
       {
         name: SEND_INPUT_TOOL_NAME,
         description:
-          "Send a follow-up instruction or steering message to an existing live subagent by agentId, preserving its loaded skills, discovered tool schemas, and prior context. An approval card appears only when the worker asks to send, and shows the message as it was then. If the message changes, tell the worker to ask again, or the owner has no card to answer.",
+          "Send a follow-up instruction or steering message to an existing live subagent by agentId, preserving its loaded skills, discovered tool schemas, and prior context. An approval card for a message shows it as it was when the worker went to send it. After a change, ask the worker to send again, or the owner has no card to answer.",
         inputSchema: sendInputArgsSchema,
         validateRawArguments: true as const,
       },
       {
         name: WAIT_AGENT_TOOL_NAME,
         description:
-          "Wait for one or more running subagents (by agentId) to complete and return their summaries and statuses. One marked awaitingOwnerApproval has a card on the owner's screen: nothing it asks for has happened yet, and only the owner's answer there lets it. The card stays up after your reply, and what came of it reaches you with the owner's next message.",
+          "Wait for one or more running subagents (by agentId) to complete and return their summaries and statuses. awaitingOwnerApproval says whether a card is on the owner's screen, whatever the summary says. While it is true, nothing the worker asks for has happened yet, and only the owner's answer there lets it. A card that shows a message to send stays up after your reply, and what came of it reaches you with the owner's next message. Any other card closes when your turn ends.",
         inputSchema: waitAgentArgsSchema,
         validateRawArguments: true as const,
       },
@@ -2127,7 +2129,7 @@ export class BrainSubagentCoordinator {
           });
         }
       } finally {
-        live.pluginRuntime?.resetTurnSkillOverride();
+        live.pluginRuntime?.resetTurn();
         await iterator?.return?.(undefined).catch(() => undefined);
         if (runId !== undefined) this.#settleRun(live.agentId, runId);
         if (live.activeRun === run) live.activeRun = undefined;
@@ -2164,12 +2166,14 @@ export class BrainSubagentCoordinator {
   }
 
   /**
-   * Stops a worker's turn. A message the owner approved finishes sending first, because a worker
-   * stopped halfway could not say whether it went out.
+   * Stops a worker's turn. What the owner has not answered is withdrawn at once. A message they
+   * approved finishes sending first, because a worker stopped halfway could not say whether it
+   * went out.
    */
   async #abortTurn(live: LiveSubagent): Promise<void> {
     const run = live.activeRun;
-    await live.pluginRuntime?.approvedSends();
+    if (!run) return;
+    await live.pluginRuntime?.stopAsking();
     if (live.activeRun !== run) return;
     await live.operator
       .dispatch({

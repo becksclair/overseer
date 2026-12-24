@@ -415,7 +415,7 @@ test("the Brain waits for the owner's answer, but hears at once what the owner a
         toolCallId: crypto.randomUUID(),
         ownerAdded: () => added,
       })) as {
-        data: { agentId: string; status: string; awaitingOwnerApproval?: true };
+        data: { agentId: string; status: string; awaitingOwnerApproval: boolean };
       }
     ).data;
   try {
@@ -444,11 +444,11 @@ test("the Brain waits for the owner's answer, but hears at once what the owner a
         "wait_agent",
         { targets: [waiting.agentId] },
         { toolCallId: "wait" },
-      )) as { data: { agents: { status: string; awaitingOwnerApproval?: true }[] } })();
+      )) as { data: { agents: { status: string; awaitingOwnerApproval: boolean }[] } })();
     mail.answer(card.approvalId, "approve");
     const [agent] = (await settled).data.agents;
     expect(agent!.status).not.toBe("running");
-    expect(agent!.awaitingOwnerApproval).toBeUndefined();
+    expect(agent!.awaitingOwnerApproval).toBe(false);
     expect(mail.state.sent).toEqual(["v1"]);
   } finally {
     await coordinator.close();
@@ -479,6 +479,47 @@ test("a worker interrupted while an approved email goes out still learns that it
     expect(mail.state.sent).toEqual(["v1"]);
     expect(heard).toMatchObject([{ data: { ok: true } }]);
     await spawning;
+  } finally {
+    await coordinator.close();
+  }
+});
+
+test("stopping a worker withdraws the next card, even while an approved email goes out", async () => {
+  await using mail = await mailbox();
+  mail.state.sendMs = 300;
+  const coordinator = mail.coordinator(async (_id, _prompt, turn, tools) => {
+    const code = turn === 1 ? `${send.replace(/^return /u, "")} ${send}` : send;
+    await tools!.invoke("codemode", { code }, { toolCallId: `s${turn}` });
+    return "done";
+  });
+  const binding = coordinator.bind(mail.binding);
+  try {
+    const spawning = binding.invoke(
+      "spawn_agent",
+      { agent_type: "plugin", task_name: "Send", message: "Send both", plugins: ["mail"] },
+      { toolCallId: "spawn" },
+    ) as Promise<{ data: { agentId: string } }>;
+    const first = await mail.card();
+    mail.answer(first.approvalId, "approve");
+    await Bun.sleep(400);
+    const second = await mail.card();
+    expect(second.approvalId).not.toBe(first.approvalId);
+
+    const stopped = coordinator.abortActiveForSession(mail.binding.sessionId);
+    expect(() => mail.answer(second.approvalId, "approve")).toThrow("stale");
+    await stopped;
+    expect(mail.state.sent).toEqual(["v1"]);
+
+    // Its next turn may ask again.
+    const { agentId } = (await spawning).data;
+    const again = binding.invoke(
+      "send_input",
+      { target: agentId, message: "Send it now" },
+      { toolCallId: "again" },
+    );
+    mail.answer((await mail.card()).approvalId, "approve");
+    await again;
+    expect(mail.state.sent).toEqual(["v1", "v1"]);
   } finally {
     await coordinator.close();
   }

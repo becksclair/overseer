@@ -290,9 +290,12 @@ export type PluginSubagentRuntime = {
   /** Returns and clears any skill override activated during single-skill init for turn 1. */
   consumeInitSkillOverride(): SkillModelEffortOverride | undefined;
   /** Restores default execution state when a subagent turn ends, fails, or aborts. */
-  resetTurnSkillOverride(): void;
-  /** Settles once the scripts sending a message the owner approved have reported back. */
-  approvedSends(): Promise<void>;
+  resetTurn(): void;
+  /**
+   * Withdraws the card that waits for the owner and refuses further ones until this turn ends.
+   * Settles once the scripts sending a message the owner already approved have reported back.
+   */
+  stopAsking(): Promise<void>;
   close(): Promise<void>;
 };
 
@@ -318,6 +321,7 @@ export async function createPluginSubagentRuntime(
   let codeStore = plainScratchpad(options.initialScratchpad ?? store.getScratchpad(agentId));
   /** Scripts whose approved message is on its way. */
   const sending = new Set<Promise<unknown>>();
+  let asking = new AbortController();
   let closed = false;
   let turnEpoch = 0;
   let pendingInitSkillOverride: SkillModelEffortOverride | undefined;
@@ -570,7 +574,7 @@ export async function createPluginSubagentRuntime(
     '2. Use `codemode` to inspect schemas with `await api("<namespace>")`, `await api("tool_a", "tool_b")`, or `await searchTools(...)` and chain MCP calls cleanly in JavaScript (`await tools.<namespace>__<tool>(args)` or `await tools.<namespace>.<tool>(args)`).',
     `3. Work within your ${maxTurns}-turn budget (tools are disabled on the final turn so you can summarize). Combine discovery, pagination, filtering, and aggregation inside one \`codemode\` run whenever possible, and return compact counts plus the relevant active/recent/top items directly instead of paging whole dumps back to yourself across turns.`,
     "4. If a tool returns an OAuth sign-in error, do not retry in a loop — report clearly which plugin needs to be connected again in Settings → Plugins.",
-    "5. Some calls wait for the owner to answer an approval card, so they can take minutes. If one did not run, its error says why: report that reason as it is, and neither work around it nor ask again by yourself. Something was sent or changed only if the call's result confirms it.",
+    "5. The owner does not see what your tools display, even when a tool or skill says it shows them a card. They see your report, as the Brain relays it, and an approval card that Overseer puts up when you call a tool that needs their approval. That card is their review of a message, so if you were asked to send one, call the tool that sends it. Such a call can take minutes. If one did not run, its error says why: report that reason as it is, and neither work around it nor ask again by yourself. Something was sent or changed only if the call's result confirms it.",
     "6. Inside `codemode`, `store(key, value)` and `load(key)` persist compact structured data across codemode runs and daemon restarts (up to 256 KB total). Do not `store()` raw API responses when a projection, summary, or direct return suffices, and clear stale keys with `store(key, undefined)` before storing new data.",
     ...(skillSections.length > 0 ? ["## Scoped Plugin Skills\n" + skillSections.join("\n\n")] : []),
     ...(preloadedSkillBodies.length > 0
@@ -778,17 +782,24 @@ export async function createPluginSubagentRuntime(
             let resumeClock: (() => void) | undefined;
             const wrappedAuthorize: PortableMcpCallAuthorization | undefined = options.authorize
               ? async (invocation) => {
-                  if (invocation.decision === "require_approval") resumeClock ??= clock.hold();
+                  const asks = invocation.decision === "require_approval";
+                  if (asks) resumeClock ??= clock.hold();
                   let refusal: string | undefined;
                   const approved = await options.authorize!({
                     ...invocation,
+                    ...(asks && {
+                      signal: AbortSignal.any([
+                        asking.signal,
+                        ...(invocation.signal ? [invocation.signal] : []),
+                      ]),
+                    }),
                     refuse(reason) {
                       refusal = reason;
                       invocation.refuse?.(reason);
                     },
                   });
                   if (approved && invocation.message) sending.add(execution);
-                  if (invocation.decision === "require_approval") {
+                  if (asks) {
                     const approvalDetail = sanitizeEventPayload({
                       plugin: invocation.plugin,
                       server: invocation.server,
@@ -957,13 +968,15 @@ export async function createPluginSubagentRuntime(
       pendingInitSkillOverrideSource = undefined;
       return override;
     },
-    async approvedSends() {
+    async stopAsking() {
+      asking.abort();
       if (sending.size === 0) return;
       await Promise.race([Promise.allSettled(sending), Bun.sleep(SEND_GRACE_MS)]);
       // The worker's turn takes the result up in the same event-loop turn.
       await Bun.sleep(0);
     },
-    resetTurnSkillOverride() {
+    resetTurn() {
+      asking = new AbortController();
       turnEpoch += 1;
       activeTurnSkillOverride = undefined;
     },
