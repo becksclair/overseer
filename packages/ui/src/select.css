@@ -387,7 +387,8 @@ label.ui-select-field.ui-select-field:has(> .ui-select-mount > .ui-pacing):not([
   color: var(--pick-ink);
   background: var(--pick-panel);
   font-size: 13px;
-  white-space: nowrap;
+  width: max-content;
+  max-width: min(300px, 80vw);
 }
 
 dialog.ui-voice-dialog {

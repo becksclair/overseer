@@ -1,3 +1,4 @@
+import { OPENAI_OUT_OF_CREDITS } from "@overseer/protocol";
 import { Play, Square } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { voiceClipUrl, type AudioClip, type VoiceClip } from "./voice-clips.ts";
@@ -7,6 +8,8 @@ export type VoiceSampleState<Clip extends AudioClip = VoiceClip> = {
   failed?: Clip;
   loading?: string;
   loadFailed?: string;
+  /** Why loading failed, if trying again cannot help. */
+  problem?: string;
 };
 type VoiceSampleView<Clip extends AudioClip> = {
   state(next: VoiceSampleState<Clip>): void;
@@ -41,10 +44,11 @@ export class VoiceSamplePlayer<Clip extends AudioClip = VoiceClip> {
       if (sounding !== pending) return;
       if (document.hidden) return this.stop();
       this.toggle(clip);
-    } catch {
+    } catch (error) {
       if (sounding !== pending) return;
       this.stop();
-      this.#view.state({ loadFailed: id });
+      const outOfCredits = error instanceof Error && error.message === OPENAI_OUT_OF_CREDITS;
+      this.#view.state({ loadFailed: id, ...(outOfCredits && { problem: error.message }) });
     }
   }
 
