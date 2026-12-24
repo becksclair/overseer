@@ -3468,6 +3468,36 @@ describe("Decisions judges", () => {
     }
   });
 
+  test.each(["while it runs", "before she says the result"])(
+    "a phone handoff repeated %s does not start the work again",
+    async (when) => {
+      const live = harness({ sessionChannel: "phone_call", timing: { orphanDelegationMs: 100 } });
+      try {
+        const { providerSessionId } = await live.start();
+        live.say("Pulse uno para reservas.");
+        live.delegate("first");
+        await Bun.sleep(60);
+        expect(live.calls).toHaveLength(1);
+        const finish = () =>
+          live.gateway.sendFunctionOutput({
+            voiceSessionId: "voice-1",
+            providerSessionId,
+            providerCallId: "first",
+            output: { status: "completed", summary: "Uno pulsado." },
+          });
+        if (when === "while it runs") live.delegate("repeat");
+        await finish();
+        if (when !== "while it runs") live.delegate("repeat");
+        await Bun.sleep(5);
+        live.reply("Vale, ya está.");
+        await Bun.sleep(160);
+        expect(live.calls).toHaveLength(1);
+      } finally {
+        live.gateway.closeAll();
+      }
+    },
+  );
+
   test("only an outbound phone call stays awake through silence", async () => {
     const phone = { sessionChannel: "phone_call" } as const;
     for (const [options, idle] of [

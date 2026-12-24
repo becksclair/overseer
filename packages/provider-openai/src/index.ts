@@ -4699,6 +4699,9 @@ export class OpenAiLiveGateway {
     // Its words have not been transcribed yet, or were already used by an earlier delegation.
     if (call.orphan) this.clearOrphan(call);
     const delegatedAt = Date.now();
+    // A voicemail says nothing more, so on a phone call what was said since the last work is news
+    // enough. Decided on arrival: a repeat of work still running must not start it again later.
+    const news = !call.work && (call.lastPhoneWords?.at ?? 0) > (call.workEndedAt ?? 0);
     const request = call.lateRequest;
     const orphan = {
       delegationId,
@@ -4806,14 +4809,8 @@ export class OpenAiLiveGateway {
           const held = call.heldBack.get(turn);
           if (held) return this.tell(call, delegationId, held);
         }
-        // A voicemail says nothing more, so on a phone call what was said since the last work is
-        // news enough. Without this her request to hang up never reaches the operator.
         const unlessNews = (reply: () => void) => {
-          if (
-            this.isExternalPhone(call) &&
-            !call.work &&
-            (call.lastPhoneWords?.at ?? 0) > (call.workEndedAt ?? 0)
-          )
+          if (news && !call.work && this.isExternalPhone(call))
             void this.dispatchPhoneCallDelegation(call, delegationId);
           else reply();
         };
