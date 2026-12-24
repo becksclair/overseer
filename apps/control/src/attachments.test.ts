@@ -9,6 +9,7 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  readlinkSync,
   renameSync,
   symlinkSync,
   utimesSync,
@@ -366,6 +367,25 @@ describe("daemon attachment spool", () => {
     } finally {
       await moved.close();
       reopened.close();
+    }
+  });
+
+  test("keeps its claim when a reboot renumbers the volume", async () => {
+    const { ledger, epoch, store } = setup();
+    await store.close();
+    const id = writeRegisteredAttachment(ledger, store.root, epoch, "kept", Date.now());
+    const marker = join(store.root, ".overseer-attachment-spool-v1");
+    const [kind, volume, ...file] = readlinkSync(marker).split("-");
+    rmSync(marker);
+    symlinkSync([kind, BigInt(volume!) + 2n, ...file].join("-"), marker);
+    const restarted = new AttachmentStore(store.root, ledger);
+    try {
+      await restarted.sweep();
+      expect(readFileSync(join(store.root, id), "utf8")).toBe("kept");
+      expect(ledger.attachmentRecord(id)?.id).toBe(id);
+    } finally {
+      await restarted.close();
+      ledger.close();
     }
   });
 

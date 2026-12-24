@@ -36,7 +36,7 @@ async function statIfPresent(path: string) {
 
 function ledgerIdentity(ledger: Ledger, databasePath: string | undefined): string {
   if (databasePath) {
-    // Same-volume moves keep this identity. Copies (including cross-volume moves) cannot claim it.
+    // Same-volume moves keep the file's part. Copies (including cross-volume moves) cannot claim it.
     const { dev, ino, birthtimeNs } = statSync(databasePath, { bigint: true });
     return `file-${dev}-${ino}-${birthtimeNs}`;
   }
@@ -47,6 +47,9 @@ function ledgerIdentity(ledger: Ledger, databasePath: string | undefined): strin
   }
   return identity;
 }
+
+/** A reboot can renumber the volume, so only the file's inode and creation time prove ownership. */
+const withoutVolume = (identity: string) => identity.replace(/^file-\d+-/, "file-");
 
 class UnownedAttachmentSpool extends Error {
   constructor() {
@@ -123,7 +126,8 @@ export class AttachmentStore {
 
   private async hasMarker(): Promise<boolean> {
     try {
-      return (await readlink(join(this.root, SPOOL_MARKER))) === this.identity;
+      const marker = await readlink(join(this.root, SPOOL_MARKER));
+      return withoutVolume(marker) === withoutVolume(this.identity);
     } catch (error) {
       if (!["ENOENT", "EINVAL"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
       return false;
