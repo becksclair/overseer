@@ -3833,7 +3833,7 @@ export function fence(nonce: string, source: string, data: unknown): string {
 
 const TOOL_FAILED = "The tool failed";
 
-/** Why Pi did not run a call: the fields and what is wrong with them, without the values sent. */
+/** Why Pi did not run a call: the fields and what is wrong with them, without the arguments sent. */
 function argumentRefusal(content: AgentToolResult["content"]): string {
   const text = content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n");
   return text.split("\n\nReceived arguments:")[0]!;
