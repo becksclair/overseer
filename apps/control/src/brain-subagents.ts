@@ -1651,7 +1651,9 @@ export class BrainSubagentCoordinator {
         if (!input.interrupt) {
           return {
             kind: "denied" as const,
-            reason: `Subagent "${input.target}" is currently running. Wait for it with wait_agent or pass interrupt: true.`,
+            reason: live.awaitingApproval
+              ? `Not delivered. Subagent "${input.target}" is waiting for the owner to answer the card on their screen, and waiting for it lasts until they do. To change what the card shows, send this again with interrupt: true. That takes the card away.`
+              : `Subagent "${input.target}" is currently running. Wait for it with wait_agent or pass interrupt: true.`,
           };
         }
         // Dispatch operator abort WITHOUT closing the event stream first, so the prior turn's
