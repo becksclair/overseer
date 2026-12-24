@@ -175,7 +175,9 @@ the owner presses Follow. The limits are in `owner-search.ts`.
   25° higher for somebody who stands close. It keeps to ±145° sideways and -10° to 35° up, at most
   60° a second. About 20° right behind the camera stay out of sight.
 - It judges only pictures taken after the motors came to rest. An empty view gets about 0.3 s, a face
-  1.5 s. It never turns towards a face that has not matched.
+  1.5 s. It turns towards a face that has not matched only when the top or bottom of the picture cuts
+  that face off, because half a face hardly ever matches. It then looks at it once as a whole.
+- A match while the head is turning does not count, but the head turns back to look there properly.
 - Two separate matches end the search, both good enough to give someone the mark. Following then goes
   on with the same lease.
 - One round takes 30 to 45 s in an empty room, and 60 s at most when other people are in view. The

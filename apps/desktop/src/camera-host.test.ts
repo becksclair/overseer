@@ -420,6 +420,9 @@ describe("following on a shared camera", () => {
     const { host, calls, begin, searching, posts, state } = shared();
     begin();
     host.followLook({ cameraId: ID, capturedAtMs: 10, faces: 0 });
+    const cut = { xMin: 0.4, xMax: 0.5, yMin: 0, yMax: 0.13 };
+    host.followLook({ cameraId: ID, capturedAtMs: 10, faces: 1, cut });
+    host.followLook({ cameraId: ID, capturedAtMs: 10, faces: 1, cut: { ...cut, yMax: 9 } });
     for (const bad of [
       { cameraId: OTHER_ID, capturedAtMs: 10, faces: 0 },
       { cameraId: ID, capturedAtMs: "10", faces: 0 },
@@ -427,7 +430,11 @@ describe("following on a shared camera", () => {
       null,
     ])
       host.followLook(bad);
-    expect(calls.slice(1)).toEqual([["look", ID, { capturedAtMs: 10, faces: 0 }]]);
+    expect(calls.slice(1)).toEqual([
+      ["look", ID, { capturedAtMs: 10, faces: 0 }],
+      ["look", ID, { capturedAtMs: 10, faces: 1, cut }],
+      ["look", ID, { capturedAtMs: 10, faces: 1 }],
+    ]);
 
     expect(host.searching()).toBeUndefined();
     searching.now = true;
@@ -437,7 +444,7 @@ describe("following on a shared camera", () => {
     ]);
     state.connection = { ...CONNECTION, connectionEpoch: 4 };
     host.followLook({ cameraId: ID, capturedAtMs: 20, faces: 0 });
-    expect(calls).toHaveLength(2);
+    expect(calls).toHaveLength(4);
   });
 
   test("a picture on its way arrives before the search is reported", async () => {

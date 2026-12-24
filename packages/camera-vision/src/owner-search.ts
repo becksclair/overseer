@@ -1,5 +1,6 @@
 import { createHeadStop, type HeadReach, OFF_DEGREES } from "./head-stop.ts";
-import type { HeadAngles } from "./owner-follow.ts";
+import { type HeadAngles, headTowards } from "./owner-follow.ts";
+import type { OwnerFaceBox } from "./owner-identity.ts";
 
 /** How far and how fast a search turns the head, in degrees and degrees a second. */
 const PAN_LIMIT = 145;
@@ -22,7 +23,7 @@ const AGAIN_LOOKING_MS = 10_000;
 const AGAIN_TOTAL_MS = 14_000;
 /** How far it looks on in the direction they left. */
 const ONWARD = { pan: 25, tilt: 15 };
-const AGAIN_TILT = { low: -30, high: 35 };
+const FACE_TILT = { low: -30, high: 35 };
 /** How far to each side of their place it looks. */
 const BESIDE = 55;
 
@@ -41,6 +42,13 @@ const FACE_MS = 1_500;
 const MATCHED_MS = 2_500;
 /** Reports closer together than this are about the same comparison. */
 const SAME_MATCH_MS = 100;
+/**
+ * The top or bottom edge cuts off a face that reaches it, and then it hardly matches. The box of a
+ * real one can end a pixel or two before the edge.
+ */
+const EDGE = 0.005;
+/** Someone's whole face is in a view that is turned at most this far away from them. */
+const NEAR = { pan: 15, tilt: 10 };
 
 const same = (a: HeadAngles, b: HeadAngles) =>
   Math.abs(a.pan - b.pan) < 5 && Math.abs(a.tilt - b.tilt) < 5;
@@ -51,6 +59,22 @@ function distinct(views: HeadAngles[], seen: HeadAngles[] = []) {
   return kept;
 }
 const clamp = (value: number, low: number, high: number) => Math.min(high, Math.max(low, value));
+
+/**
+ * The largest face that the top or bottom edge cuts off. The next view to the side shows a face at
+ * the side whole, but the views above come much later.
+ */
+export function cutOffFace(boxes: readonly OwnerFaceBox[]) {
+  return boxes
+    .filter(({ yMin, yMax }) => yMin < EDGE || yMax > 1 - EDGE)
+    .toSorted((a, b) => b.yMax - b.yMin - (a.yMax - a.yMin))[0];
+}
+
+/** About how long the head takes from one place to another, with coming to rest. */
+function travelMs(from: HeadAngles, to: HeadAngles) {
+  const degrees = Math.max(Math.abs(to.pan - from.pan), Math.abs(to.tilt - from.tilt));
+  return (degrees / SPEED) * 1000 + 900;
+}
 
 /** The nearest view first, but without swinging past everything already seen for every step. */
 function route(views: number[], middle: number, from: number) {
@@ -109,8 +133,8 @@ function planAgain(
     pan: start.pan + (left.pan * ONWARD.pan) / magnification,
     tilt: clamp(
       start.tilt + (left.tilt * ONWARD.tilt) / magnification,
-      Math.min(AGAIN_TILT.low, start.tilt),
-      Math.max(AGAIN_TILT.high, start.tilt),
+      Math.min(FACE_TILT.low, start.tilt),
+      Math.max(FACE_TILT.high, start.tilt),
     ),
   };
   // Of the two sides, the one they left to comes first.
@@ -152,18 +176,20 @@ export function createOwnerSearch(input: {
   again?: Again;
   /** How far the head can go, as far as is known. */
   reach?: Record<keyof HeadAngles, HeadReach>;
+  /** A face at the start that the edge of the picture cuts off. */
+  cut?: OwnerFaceBox | undefined;
 }) {
-  const { start, now: began, again } = input;
+  const { start, now: began, again, magnification } = input;
   const stops = {
     pan: createHeadStop(start.pan, input.reach?.pan),
     tilt: createHeadStop(start.tilt, input.reach?.tilt),
   };
   let views = again
-    ? planAgain(start, again, input.magnification, {
+    ? planAgain(start, again, magnification, {
         pan: stops.pan.reach,
         tilt: stops.tilt.reach,
       })
-    : plan(start, input.last, input.magnification);
+    : plan(start, input.last, magnification);
   /** Where the round ends. */
   const end = again?.seat ?? start;
   const lookingMs = again ? AGAIN_LOOKING_MS : LOOKING_MS;
@@ -174,6 +200,27 @@ export function createOwnerSearch(input: {
   const measured: Partial<
     Record<keyof HeadAngles, { at: number; angle: number; still: number; since: number }>
   > = {};
+  /** The latest angles, to know where the head was when a picture was taken. */
+  const trail: Record<keyof HeadAngles, { at: number; angle: number }[]> = { pan: [], tilt: [] };
+  /** How far the head has been to each side in this round. */
+  const been = {
+    pan: { low: start.pan, high: start.pan },
+    tilt: { low: start.tilt, high: start.tilt },
+  };
+  /** Where somebody matched on the way, and when the last time was. */
+  const passed: HeadAngles[] = [];
+  let passedAt = -Infinity;
+  /** It is on its way back to such a place. */
+  let turnedBack = false;
+  /** It looks this long. A match in the last moments gets a proper look before the way home. */
+  let untilMs = lookingMs;
+  const shows = (view: HeadAngles, place: HeadAngles) =>
+    Math.abs(view.pan - place.pan) * magnification < NEAR.pan &&
+    Math.abs(view.tilt - place.tilt) * magnification < NEAR.tilt;
+  if (input.cut) {
+    const whole = towards(start, input.cut);
+    if (!same(whole, start)) views.unshift(whole);
+  }
   let goal = views.shift() ?? end;
   let home = goal === end;
   const visited: HeadAngles[] = [];
@@ -187,13 +234,48 @@ export function createOwnerSearch(input: {
   let done = false;
   let heldByHand = false;
 
+  function towards(head: HeadAngles, box: OwnerFaceBox): HeadAngles {
+    const { pan, tilt } = headTowards(head, box, magnification);
+    const { low, high } = again ? FACE_TILT : TILT_LIMIT;
+    const { reach: across } = stops.pan;
+    const { reach: up } = stops.tilt;
+    return {
+      pan: clamp(clamp(pan, -PAN_LIMIT, PAN_LIMIT), across.low, across.high),
+      tilt: clamp(clamp(tilt, Math.min(low, head.tilt), high), up.low, up.high),
+    };
+  }
+
+  /** Until when it looks at a place where somebody matches. Undefined if it is too late for that. */
+  function untilLooked(fromMs: number, place: HeadAngles) {
+    const looked = fromMs + (again ? FACE_MS / 2 : FACE_MS);
+    if (looked <= lookingMs) return lookingMs;
+    return looked + travelMs(place, end) <= totalMs ? looked : undefined;
+  }
+
+  /** Before the first report the head has not moved yet. */
+  function headAt(at: number): HeadAngles {
+    const angle = (axis: keyof HeadAngles) => {
+      const after = trail[axis].findIndex((report) => report.at > at);
+      const [from, to] = [trail[axis].at(after < 0 ? -1 : after - 1), trail[axis][after]];
+      if (!from || after === 0) return start[axis];
+      if (!to) return from.angle;
+      return from.angle + ((to.angle - from.angle) * (at - from.at)) / (to.at - from.at);
+    };
+    return { pan: angle("pan"), tilt: angle("tilt") };
+  }
+
   function next(to: HeadAngles | undefined) {
-    home = !to;
     visited.push(goal);
+    turn(to);
+  }
+
+  function turn(to: HeadAngles | undefined) {
+    home = !to;
     goal = to ?? end;
     arrivedAt = restingAt = matchedAt = undefined;
     empty = 0;
-    faceSeen = false;
+    faceSeen = turnedBack = false;
+    untilMs = lookingMs;
   }
 
   /**
@@ -229,12 +311,16 @@ export function createOwnerSearch(input: {
       const old = measured[axis];
       if (old && at <= old.at) return;
       stops[axis].measured(at, angle);
+      been[axis].low = Math.min(been[axis].low, angle);
+      been[axis].high = Math.max(been[axis].high, angle);
+      trail[axis].push({ at, angle });
+      trail[axis].splice(0, trail[axis].length - 60);
       const still = old && Math.abs(angle - old.still) < STILL_DEGREES;
       // Slow creeping is movement too, so a resting angle stays the one it is compared with.
       measured[axis] = still ? { ...old, at, angle } : { at, angle, still: angle, since: at };
     },
     /** One picture was checked. `faces` says how many there were, whoever they are. */
-    look(capturedAtMs: number, faces: number) {
+    look(capturedAtMs: number, faces: number, cut?: OwnerFaceBox) {
       if (home || restingAt === undefined || capturedAtMs < restingAt) return;
       if (faces) faceSeen = true;
       else empty++;
@@ -242,21 +328,45 @@ export function createOwnerSearch(input: {
       const over = faceSeen
         ? spent > (matchedAt === undefined ? FACE_MS : MATCHED_MS)
         : empty >= EMPTY_LOOKS && spent >= EMPTY_MS;
+      // Whole faces beside the one that is cut off are compared first.
+      if (cut && (over || (faces === 1 && matchedAt === undefined && spent >= EMPTY_MS))) {
+        const whole = towards(goal, cut);
+        if (![start, goal, ...visited].some((view) => shows(view, whole))) return next(whole);
+      }
       if (over) next(views.shift());
     },
     /**
      * A strong match in a picture from then. One can be chance, so a round through the room takes
      * two. Somebody who was followed a moment ago needs one, as after any other short loss.
+     * On the way a match does not count yet, but the head turns back to look there properly.
      */
-    match(strongAtMs: number) {
-      if (home || restingAt === undefined || strongAtMs < restingAt) return false;
+    match(strongAtMs: number, { box, capturedAtMs }: { box: OwnerFaceBox; capturedAtMs: number }) {
+      if (home || restingAt === undefined || strongAtMs < restingAt) {
+        const isNew = strongAtMs >= began && strongAtMs - passedAt > SAME_MATCH_MS;
+        if (!isNew) return false;
+        passedAt = strongAtMs;
+        const place = towards(headAt(capturedAtMs), box);
+        const until = untilLooked(capturedAtMs - began + travelMs(command, place), place);
+        if (until === undefined) return false;
+        if (home || !shows(goal, place)) {
+          if (passed.some((view) => shows(view, place))) return false;
+          passed.push(place);
+          if (!home) views.unshift(goal);
+          rate.pan = rate.tilt = 0;
+          turn(place);
+          turnedBack = true;
+        }
+        untilMs = until;
+        return false;
+      }
       const twice = matchedAt !== undefined && strongAtMs - matchedAt > SAME_MATCH_MS;
+      if (matchedAt === undefined) untilMs = untilLooked(strongAtMs - began, goal) ?? untilMs;
       matchedAt ??= strongAtMs;
       return twice || !!again;
     },
     step(now: number): HeadAngles {
       if (now - began > totalMs) done = true;
-      if (!home && now - began > lookingMs) next(undefined);
+      if (!home && now - began > untilMs) next(undefined);
       const seconds = clamp(now - steppedAt, 0, 50) / 1000;
       steppedAt = now;
       for (const axis of ["pan", "tilt"] as const) {
@@ -271,9 +381,12 @@ export function createOwnerSearch(input: {
         }
         const stuck = stops[axis].stuck();
         if (stuck) {
-          // The way back was free before, so on it a person holds the camera. In a round nearby that
-          // is every turn towards the seat. A stop right beside the seat is no such turn.
-          const back = (home || again) && stuck.side * (end[axis] - stuck.angle) > OFF_DEGREES;
+          // The way back was free before, so on it a person holds the camera. That is so on the way
+          // home, back to a match, and in a round nearby for every turn towards the seat. A stop
+          // right beside the seat is no such turn.
+          const free: number[] = home || again ? [end[axis]] : [];
+          if (turnedBack) free.push(been[axis].low, been[axis].high);
+          const back = free.some((angle) => stuck.side * (angle - stuck.angle) > OFF_DEGREES);
           if (stuck.byHand || back) heldByHand = true;
           else stopAt(axis, stuck.angle, stuck.side);
         }
