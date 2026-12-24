@@ -524,6 +524,12 @@ export class AmbientSlots implements AmbientContext {
     });
   }
 
+  /** Whether the source was taken away during the call, as when its owner stops sharing it. */
+  withdrawn(source: AmbientSource) {
+    const outcome = this.#slots.get(source)?.state?.outcome;
+    return outcome !== undefined && withdrawn.has(outcome);
+  }
+
   /** What the model may still use: the sources it knows in full, and those with more to come. */
   knowledge() {
     const complete: AmbientSource[] = [];

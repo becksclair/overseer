@@ -762,7 +762,7 @@ type DialogueTurn = {
   desktopSpeech?: DesktopSpeech;
   lookupMode?: VisualQuestion["lookupMode"];
   /** Today's plans, which the call holds, settle it. */
-  knownPlans?: true;
+  knownPlans?: boolean;
   desktopPhrase?: DesktopPhrase;
   sceneRouted?: true;
   /** What the assistant had just asked when the caller said this. */
@@ -4274,13 +4274,14 @@ export class OpenAiLiveGateway {
   private async judge(call: ActiveCall, turn: DialogueTurn, request: TurnIntentRequest) {
     let phrase: DesktopPhrase | undefined;
     let choice: string | undefined;
+    turn.knownPlans = false;
     const input: TurnIntentRequest = {
       ...request,
       onKnownPlans: () => {
-        // Sharing may have ended, or a change may not have reached her yet.
-        const held = call.ownerBriefingCovers?.includes("calendar") ?? false;
-        if (held) turn.knownPlans = true;
-        return held;
+        // What waits to be told may be that a plan moved, or that sharing ended.
+        turn.knownPlans =
+          this.flushFacts(call) && call.ownerBriefingCovers?.includes("calendar") === true;
+        return turn.knownPlans;
       },
       onLookupMode: (mode) => {
         turn.lookupMode = mode;
@@ -4330,6 +4331,7 @@ export class OpenAiLiveGateway {
         choice: answer?.choice,
         confidence: answer?.confidence,
         probabilities: answer?.probabilities,
+        settledBy: answer?.settledBy,
         latencyMs: Math.round(performance.now() - started),
         input,
       });
@@ -6219,6 +6221,36 @@ export class OpenAiLiveGateway {
         return;
       call.background.shift();
       if (typeof next === "object") next.onSent?.();
+    }
+  }
+
+  /**
+   * Send the silent facts that wait for a pause ahead of an answer that rests on them. False if any
+   * could not be sent.
+   */
+  private flushFacts(call: ActiveCall): boolean {
+    if (call.closed || call.analysis || call.privateExit) return false;
+    for (;;) {
+      const index = call.background.findIndex((item) => typeof item === "object" && item.volatile);
+      const next = call.background[index];
+      if (typeof next !== "object") return true;
+      const { content, redactDiagnostic, preserveCapture } = next;
+      const isCurrent = next.isCurrent?.() !== false;
+      if (
+        isCurrent &&
+        !this.append(
+          call,
+          "thinking",
+          undefined,
+          content,
+          redactDiagnostic,
+          undefined,
+          preserveCapture,
+        )
+      )
+        return false;
+      call.background.splice(index, 1);
+      if (isCurrent) next.onSent?.();
     }
   }
 

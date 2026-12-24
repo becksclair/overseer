@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DEFAULT_VOICE_SETTINGS } from "@overseer/protocol";
-import { OpenAiLiveGateway } from "@overseer/provider-openai";
+import { OpenAiLiveGateway, openAiPrompts } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { googleCalendarReadToolName } from "./google-calendar-read.ts";
 import type { OwnerCardEntries, OwnerCardRefresh } from "./hindsight-collective.ts";
@@ -71,6 +71,11 @@ async function startDay(
   const ledger = new Ledger(":memory:", { ...DEFAULT_VOICE_SETTINGS, persona_id: persona });
   const legs: { id: string; frames: Frame[]; receive: (event: object) => void }[] = [];
   const asked: string[] = [];
+  /** What the voice model's handoffs came to. */
+  const handedOver: string[] = [];
+  let checks = 0;
+  /** Holds the judge's answer back until it settles. */
+  let judged: Promise<void> | undefined;
   const operators = new (class extends IdleOperatorManager {
     override availability() {
       return { status: "available" as const };
@@ -88,13 +93,22 @@ async function startDay(
   const gateway = new OpenAiLiveGateway({
     apiKey: "fixture",
     // Her turn ends soon after her words, so that the next ones start another.
-    timing: { userTurnGapMs: 20, idleNudgeQuietMs: 60 },
-    onFunctionCall() {},
+    timing: { userTurnGapMs: 20, delegatedTurnGapMs: 20, idleNudgeQuietMs: 60 },
+    onFunctionCall: ({ name }) => void handedOver.push(name),
     onError() {},
     onContextCompacted: (event) => runtime.handleOpenAiContextCompacted(event),
     onSceneSpeechStarted: (edge) => runtime.sceneSpeechStarted(edge),
     onMemoryRecall: (turn) => runtime.handleOpenAiMemoryRecall(turn),
     fetch: async (url, init) => {
+      if (String(url).endsWith("/decisions") && String(init?.body).includes('"settled_by"')) {
+        await judged;
+        return Response.json({
+          answers: [
+            { choice: "delegate", confidence: 0.95 },
+            { choice: "todays_plans", confidence: 0.8 },
+          ],
+        });
+      }
       if (!String(url).includes("/live/")) return new Response(null, { status: 503 });
       const body = init?.body;
       const session = body instanceof FormData ? String(body.get("session")) : String(body);
@@ -338,6 +352,30 @@ async function startDay(
         delivery,
       );
     },
+    /**
+     * She asks for a check of today's plans and the voice model hands it over. `meanwhile` happens
+     * before the judge answers. Returns what became of it.
+     */
+    async check(text: string, meanwhile: () => void) {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      judged = promise;
+      leg().receive({
+        type: "session.input_transcript.delta",
+        delta: text,
+        start_ms: 0,
+        end_ms: 900,
+      });
+      leg().receive({
+        type: "session.delegation.created",
+        delegation: { id: `item_${++checks}`, type: "delegation", target: "client" },
+      });
+      await Bun.sleep(60);
+      meanwhile();
+      await Bun.sleep(60);
+      resolve();
+      await Bun.sleep(60);
+      return handedOver.splice(0);
+    },
     /** She hands work over. Returns what the operator is told. */
     async delegate(instruction: string) {
       await runtime.handleOpenAiFunctionCall({
@@ -553,6 +591,30 @@ test("a calendar that stops being shared is withdrawn at once and forgotten", as
   await day.call();
   await settled();
   expect(day.given()).not.toContain("Pottery class");
+});
+
+test("a check of today's plans rests on what they are when it is answered", async () => {
+  const day = await startDay();
+  day.world.google = [];
+  await day.call();
+  const pottery = (from: string, to: string) =>
+    day.shareCalendar([{ title: "Pottery class", start: at(from), endExclusive: at(to) }]);
+  pottery("18:00", "19:00");
+  await until(() => day.given().includes("Pottery class"));
+  day.take();
+
+  // The daemon passes on one calendar a second.
+  await Bun.sleep(1_050);
+
+  const answer = openAiPrompts("en").knownPlans;
+  expect(await day.check("Is pottery still at six?", () => pottery("19:30", "20:30"))).toEqual([]);
+  const told = words(day.take());
+  expect(told.indexOf("Now: 2026-12-23 19:30")).toBeGreaterThan(-1);
+  expect(told.indexOf(answer)).toBeGreaterThan(told.indexOf("Now: 2026-12-23 19:30"));
+
+  expect(await day.check("And is it still on?", day.stopSharing)).toEqual(["delegate_to_operator"]);
+  expect(words(day.take())).not.toContain(answer);
+  expect(await day.delegate("Is my class still on?")).toContain("stopped sharing its calendar");
 });
 
 test("work she hands over learns that the call has a calendar, not what is in it", async () => {

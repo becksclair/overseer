@@ -102,7 +102,7 @@ export type TurnIntentRequest = {
   assistantAsked?: string;
   /** Which areas of the owner's startup briefing are already loaded in the voice session's instructions. */
   ownerBriefingCovers?: readonly OwnerBriefingArea[];
-  /** Today's plans settle the whole turn. Returns whether the call still holds them. */
+  /** Today's plans settle the whole turn. Returns whether the call holds them as they are now. */
   onKnownPlans?: () => boolean;
   /** The host can run a simple front-window command itself, so the judge also names one. */
   desktopPhrases?: boolean;
@@ -125,6 +125,8 @@ export type TurnAnswer = {
   choice: string;
   confidence: number;
   probabilities: Record<string, number>;
+  /** What the judge found enough to settle the turn, where it was asked. */
+  settledBy?: { choice: string; confidence: number };
 };
 
 export type TurnClassifier = (
@@ -931,7 +933,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         ],
         signal,
       );
-      const plansSettleIt = hasBriefedCalendar && additional.pop()?.choice === "todays_plans";
+      const settledBy = hasBriefedCalendar ? additional.pop() : undefined;
       const instant = desktopMode === "on" && desktopPhrases ? additional.shift() : undefined;
       const lookup = additional[0];
       if (
@@ -941,7 +943,11 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         (lookup.choice === "ordinary" || lookup.choice === "fresh" || lookup.choice === "poll")
       )
         onLookupMode?.(lookup.choice);
-      onAnswer?.(answer);
+      onAnswer?.(
+        answer && settledBy
+          ? { ...answer, settledBy: { choice: settledBy.choice, confidence: settledBy.confidence } }
+          : answer,
+      );
       if (!answer) return "unsure";
       // Only a choice offered for this turn can reach here. The selected intent
       // routes the words. It cannot grant access, unlock a held task by itself,
@@ -966,7 +972,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
           : answer.choice;
       // The operator cannot see a calendar that a phone shares with the call.
       if (
-        plansSettleIt &&
+        settledBy?.choice === "todays_plans" &&
         (answer.choice === "none" ||
           answer.choice === "delegate" ||
           answer.choice === "other_work") &&

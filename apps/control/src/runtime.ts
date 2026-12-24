@@ -2837,9 +2837,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     // Only the Brain. A coding thread has no use for what is in the room.
     const scene = driver === "brain" ? options.camera?.recentLog(sessionId) : undefined;
     // Its events stay in the call, since work she hands over is written to disk.
-    const calendar = voice?.ambient?.slots.knowledge().complete.includes("deviceCalendar")
-      ? "The voice assistant already has the calendar that this device shares with the call, and it stays current. Its events are not included here. If your tools do not show the plans in question, say that the voice assistant can answer from that calendar, not that there is no calendar."
-      : undefined;
+    const slots = voice?.ambient?.slots;
+    let calendar: string | undefined;
+    if (slots?.knowledge().complete.includes("deviceCalendar"))
+      calendar =
+        "The voice assistant already has the calendar that this device shares with the call, from two days ago to three days ahead, and it stays current while shared. It can read that calendar, not change it. Its events are not included here. If a question is about those days and your tools do not show them, your whole reply is a note to the voice assistant: it holds the answer in that calendar and should give it now. Do not write that you cannot see a calendar.";
+    else if (slots?.withdrawn("deviceCalendar"))
+      calendar =
+        "This device has stopped sharing its calendar with the call. The voice assistant can no longer check it either, whatever was said about it earlier.";
     return [local, calendar, scene].filter(Boolean).join("\n\n");
   };
 
