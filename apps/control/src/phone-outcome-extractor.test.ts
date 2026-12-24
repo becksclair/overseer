@@ -3,6 +3,7 @@ import type { EventEnvelope } from "@overseer/protocol";
 import { parseLocalizedEurAmount } from "./phone-errand-policy.ts";
 import {
   extractSpeakerAttributedOutcome,
+  codeCandidates,
   conditionCandidates,
   quoteCandidates,
   jobTickets,
@@ -1695,4 +1696,192 @@ test("a missing lead time does not reopen a previously confirmed group price", (
   });
   expect(result.missingAnswers).toEqual(["advance notice"]);
   expect(result.openQuestion).not.toContain("precio");
+});
+
+const doubtful = (code: string) => ({ code, sure: false });
+
+describe("codes given on the call", () => {
+  const goal = "Pass on oven 40066718 and bring back the order number and collection code";
+  const offered = (...lines: [speaker: "venue" | "assistant", text: string][]) =>
+    codeCandidates(
+      lines.map(([speaker, text]) => ({ speaker, text })),
+      { goal },
+    );
+  const report = (
+    lines: EventEnvelope[],
+    ...codes: { code: string; sure: boolean; corrected?: true }[]
+  ) =>
+    extractSpeakerAttributedOutcome(lines, true, {
+      ...baseContext,
+      goal,
+      language: "en",
+      mandate: { action: "information", requested: ["confirmationReference"] },
+      review: { verdict: "answered", evidence: 0, codes },
+    });
+  const order = { code: "300055866", sure: true };
+
+  test("are offered to the reviewer whole, however they were dictated", () => {
+    expect(
+      offered(
+        ["assistant", "The oven is four zero zero, six six seven, one eight."],
+        ["venue", "The order number is three, triple zero, five five, eight two six"],
+        ["assistant", "So three, zero zero zero, five five, eight six six."],
+      ),
+    ).toEqual(["300055826", "300055866"]);
+    expect(
+      offered(
+        ["venue", "Three, triple zero,"],
+        ["assistant", "Uh-huh."],
+        ["venue", "five five, eight."],
+        ["assistant", "Okay, five five eight."],
+        ["venue", "Six six."],
+      ),
+    ).toContain("300055866");
+  });
+
+  test("are offered with a corrected ending when nobody repeats the whole code", () => {
+    expect(
+      offered(
+        ["venue", "Apunta: tres cero cero, cero cinco cinco, ocho dos seis"],
+        ["venue", "Perdona, acaba en ocho seis seis, no en ocho dos seis."],
+        ["assistant", "Vale. Tres cero cero, cero cinco cinco, ocho... Ocho seis seis. Eso."],
+      ),
+    ).toContain("300055866");
+    // The transcript can write "eight" as the letter A.
+    expect(
+      offered(
+        ["assistant", "Three, zero, zero, zero, five, five, A, two, six."],
+        ["venue", "It ends in eight six six, not A two six"],
+      ),
+    ).toContain("300055866");
+    // The owner's own code is not the venue's to correct.
+    expect(
+      offered(
+        ["assistant", "Four zero zero, six six seven, one eight."],
+        ["venue", "It ends in one nine?"],
+      ),
+    ).toEqual([]);
+    // Another code may have been said since.
+    expect(
+      offered(
+        ["venue", "The order number is 300055826. The collection code is MD9914."],
+        ["assistant", "M D nine nine one four."],
+        ["venue", "Oh sorry, the order number ends in 866."],
+      ),
+    ).toContain("300055866");
+  });
+
+  test("are reported as agreed, apart from the doubtful ones", () => {
+    const lines = [turn("UserTurnFinal", "The order number is three, triple zero, five five")];
+    const one = report(
+      lines,
+      order,
+      { code: "TV5508", sure: false },
+      { code: "5508", sure: true },
+      { code: "5866", sure: true },
+    );
+    expect(one.notes).toStartWith("Codes they gave: 300055866. Codes to check with them: TV5508.");
+    expect(one.missingAnswers).toEqual([]);
+    // It may be a door code. Only the venue's own label makes it the reference.
+    expect(one.confirmationReference).toBeUndefined();
+    expect(report(lines, { ...order, sure: false }).missingAnswers).toEqual(["reference number"]);
+    const letters = report(
+      lines,
+      { code: "MMD9914", sure: true },
+      { code: "MD9914", sure: false },
+      { code: "9914", sure: true },
+    );
+    expect(letters.notes).toStartWith("Codes to check with them: MMD9914.");
+  });
+
+  const said = (text: string, ...codes: { code: string; sure: boolean }[]) =>
+    report([turn("UserTurnFinal", text)], ...codes);
+  const takenBack = { code: "300055826", sure: false, corrected: true } as const;
+
+  test("tell which ones the venue took back, whatever was said since", () => {
+    const lines = [turn("UserTurnFinal", "The order number is 300055826, the invoice 300055912.")];
+    expect(report(lines, takenBack, { code: "300055912", sure: true }).notes).toStartWith(
+      "Codes they gave: 300055912. Codes they took back: 300055826.",
+    );
+  });
+
+  test("are not hidden by a doubtful longer reading", () => {
+    const lines = [turn("UserTurnFinal", "Your order number is 300055866, OK? The door is 4821.")];
+    const door = { code: "4821", sure: true };
+    const notes = (...codes: { code: string; sure: boolean }[]) => report(lines, ...codes).notes;
+    expect(notes(order, door, doubtful("3000558664821"), doubtful("300055866OK"))).toStartWith(
+      "Codes they gave: 300055866 · 4821.",
+    );
+    // "300055866, 2 people"
+    expect(notes(order, doubtful("3000558662"))).toStartWith(
+      "Codes they gave: 300055866. Codes to check with them: 3000558662.",
+    );
+    // Here the letters may be part of it.
+    for (const [whole, piece] of [
+      ["MD9914", "9914"],
+      ["4408K", "4408"],
+    ] as const)
+      expect(notes(doubtful(whole), { code: piece, sure: true })).toStartWith(
+        `Codes to check with them: ${whole}.`,
+      );
+  });
+
+  test("never leave the first group of a code as the reference", () => {
+    const spaced = said("Booked. Your order number is 300 055 866.", order);
+    expect(spaced.confirmationReference).toBeUndefined();
+    expect(spaced.notes).toStartWith("Codes they gave: 300055866.");
+    // A short reference may only look like the start of a longer one.
+    expect(
+      said("Booked. Your booking reference is 482, 2 people at 8.").confirmationReference,
+    ).toBe("482");
+  });
+
+  test("replace the reference of an earlier call only when this one takes it back", () => {
+    const stored = { confirmationReference: "300055826" };
+    const callback = (
+      text: string,
+      ...codes: { code: string; sure: boolean; corrected?: true }[]
+    ) =>
+      mergeAcceptedTerms(
+        stored,
+        extractSpeakerAttributedOutcome([turn("UserTurnFinal", text)], true, {
+          ...baseContext,
+          goal,
+          previousTerms: stored,
+          review: { verdict: "answered", evidence: 0, codes },
+        }),
+      ).confirmationReference;
+    expect(
+      codeCandidates([{ speaker: "venue", text: "It ends in 866, not 826." }], {
+        goal,
+        previousTerms: stored,
+      }),
+    ).toEqual(["300055826", "300055866"]);
+    expect(callback("The order number ends in 866, not 826.", takenBack, order)).toBe("300055866");
+    expect(callback("It starts with 400, not 300.", takenBack)).toBeUndefined();
+    expect(
+      callback("It's ready. The invoice is 300055912.", { code: "300055912", sure: true }),
+    ).toBe("300055826");
+  });
+
+  test("replace a reference that was corrected later", () => {
+    const lines = [
+      turn("UserTurnFinal", "Your order number is 300055826."),
+      turn("UserTurnFinal", "Sorry, it ends in 866. The collection code is MD9914."),
+    ];
+    const corrected = report(lines, order, { code: "MD9914", sure: true });
+    expect(corrected.confirmationReference).toBeUndefined();
+    expect(corrected.acceptedTermsSummary ?? "").not.toContain("300055826");
+    expect(corrected.notes).toStartWith("Codes they gave: 300055866 · MD9914.");
+
+    expect(report(lines).confirmationReference).toBeUndefined();
+    expect(report(lines, { code: "300055826", sure: true }).confirmationReference).toBe(
+      "300055826",
+    );
+  });
+
+  test("leave a reference alone that was too short to be reviewed", () => {
+    const lines = [turn("UserTurnFinal", "Your booking reference is K72. The door code is 4821.")];
+    expect(report(lines, { code: "4821", sure: true }).confirmationReference).toBe("K72");
+  });
 });

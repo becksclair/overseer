@@ -456,3 +456,37 @@ test("a call that may follow an earlier booking is asked what stands, not only w
   expect(asked[0]).toContain("from this call or the earlier one");
   expect(asked[1]).not.toContain("the earlier one");
 });
+
+test("tells the codes the venue settled on from the ones it corrected or left in doubt", async () => {
+  const answers: Record<string, { choice: string; confidence: number }> = {
+    outcome: { choice: "open", confidence: 0.2 },
+    code_0: { choice: "no", confidence: 1 },
+    code_1: { choice: "yes", confidence: 0.8 },
+    code_2: { choice: "yes", confidence: 0.1 },
+    code_3: { choice: "no", confidence: 0.4 },
+    code_4: { choice: "no", confidence: 0.9 },
+    code_5: { choice: "yes", confidence: 0.6 },
+    corrected_5: { choice: "yes", confidence: 0.9 },
+    corrected_0: { choice: "yes", confidence: 0.9 },
+  };
+  const review = await createErrandJudge({
+    apiKey: "fixture",
+    fetch: (async (_url, opts) => {
+      const { questions } = JSON.parse(String(opts?.body)) as { questions: { name: string }[] };
+      return Response.json({
+        answers: questions.map(({ name }) => answers[name] ?? { choice: "none", confidence: 1 }),
+      });
+    }) as typeof fetch,
+  })({
+    goal: "Get the order number",
+    turns: [{ speaker: "venue", text: "It's 300055826. No, sorry, 300055866." }],
+    codes: ["300055826", "300055866", "MD9914", "TV5508", "5508", "4821"],
+  });
+  expect(review?.codes).toEqual([
+    { code: "300055826", sure: false, corrected: true },
+    { code: "300055866", sure: true },
+    { code: "MD9914", sure: false },
+    { code: "TV5508", sure: false },
+    { code: "4821", sure: false },
+  ]);
+});
