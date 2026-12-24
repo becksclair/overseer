@@ -1,13 +1,10 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { legacyBackground, PHONE_CALLER_SOURCE } from "@overseer/brain-operator";
-import type {
-  OperatorContract,
-  OperatorDispatchContext,
-  OperatorModelSelection,
-} from "@overseer/operator-contract";
+import type { OperatorDispatchContext, OperatorModelSelection } from "@overseer/operator-contract";
 import { REDACTED_PASSPHRASE_MARKER, type VoiceLocale } from "@overseer/protocol";
 import { z } from "zod";
+import { brainReply, replyJson, type OneShotBrain } from "./brain-reply.ts";
 
 export const CALL_EPISODE_MAX_SUMMARY_CHARS = 420;
 export const CALL_EPISODE_MAX_OPEN_LOOPS = 4;
@@ -507,15 +504,7 @@ export function formatEpisodesForBriefing(
   return lines;
 }
 
-export type EpisodeRefinerBrain = {
-  createEphemeral(
-    childId: string,
-    model: OperatorModelSelection,
-    systemPrompt: string,
-    options?: { admit?: () => boolean },
-  ): Promise<OperatorContract>;
-  discard(operator: OperatorContract): Promise<void>;
-};
+export type EpisodeRefinerBrain = OneShotBrain;
 
 function episodeSynthesisSystemPrompt(assistantName: string, locale: VoiceLocale): string {
   if (locale === "es-ES") {
@@ -591,44 +580,18 @@ export async function refineCallEpisodeWithBrain(input: {
 
   const deadline = AbortSignal.timeout(input.timeoutMs ?? 12_000);
   const signal = input.signal ? AbortSignal.any([input.signal, deadline]) : deadline;
-  const childId = `episode-${randomUUID()}`;
-  let operator: OperatorContract | undefined;
   try {
-    operator = await input.brain.createEphemeral(
-      childId,
-      input.model,
-      episodeSynthesisSystemPrompt(assistantName, locale),
-      {
-        admit: () => !signal.aborted,
-      },
-    );
-    const events = await operator.events(signal);
-    const sent = await operator.dispatch(
-      {
-        kind: "prompt",
-        text: prompt,
-        commandId: childId,
-        ingestionPolicy: "exclude",
-      },
-      { usageCall: input.usageCall },
-    );
-    if (sent.kind !== "accepted") return undefined;
-    let reply: string | undefined;
-    let completed = false;
-    for await (const event of events) {
-      if (event.kind === "assistant-text") reply = event.text;
-      if (event.kind === "completed") {
-        completed = true;
-        break;
-      }
-      if (event.kind === "failed" || event.kind === "cancelled") break;
-    }
-    if (!completed || !reply || signal.aborted) return undefined;
-    const rawJson = reply
-      .trim()
-      .replace(/^```(?:json)?\s*/iu, "")
-      .replace(/\s*```$/u, "");
-    const parsed = synthesizedPayloadSchema.safeParse(JSON.parse(rawJson));
+    const reply = await brainReply({
+      brain: input.brain,
+      model: input.model,
+      childId: `episode-${randomUUID()}`,
+      systemPrompt: episodeSynthesisSystemPrompt(assistantName, locale),
+      prompt,
+      signal,
+      usageCall: input.usageCall,
+    });
+    if (!reply) return undefined;
+    const parsed = synthesizedPayloadSchema.safeParse(replyJson(reply));
     if (!parsed.success) return undefined;
     return callEpisodeSummarySchema.parse({
       ...input.baseline,
@@ -642,7 +605,5 @@ export async function refineCallEpisodeWithBrain(input: {
     });
   } catch {
     return undefined;
-  } finally {
-    if (operator) await input.brain.discard(operator).catch(() => undefined);
   }
 }

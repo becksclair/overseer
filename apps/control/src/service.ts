@@ -102,6 +102,7 @@ import type { ServerWebSocket } from "bun";
 import { SQLiteError } from "bun:sqlite";
 import { PhoneActions, parseCallMotion } from "./phone-actions.ts";
 import { AndroidHandoffs, type HandoffPush, type PhoneLineWakePush } from "./android-handoffs.ts";
+import { callEndedBeforeSave, paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
 import { PhoneInboxDelivery, type PhoneInboxPush } from "./phone-inbox-delivery.ts";
 import {
   ReminderClock,
@@ -6936,13 +6937,17 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return combined.tools;
           },
           async invoke(name, args, call) {
-            if (call.signal?.aborted || !isCurrentRun() || !sameOwner()) return denied;
+            const saves = name === paCalendarCreateEventToolName;
+            const over = saves ? callEndedBeforeSave : denied;
+            if (call.signal?.aborted || !isCurrentRun() || !sameOwner()) return over;
             if (!(await admissionAccepted) || call.signal?.aborted || !isCurrentRun()) {
-              return denied;
+              return over;
             }
-            if (!isCurrent()) return denied;
+            if (!isCurrent()) return over;
             const result = await combined.invoke(name, args, call);
-            if (call.signal?.aborted || !sameOwner()) return denied;
+            // An event that was saved as the call ended is still saved.
+            if (saves && isUntrustedToolResult(result)) return result;
+            if (call.signal?.aborted || !sameOwner()) return over;
             // `end_phone_call` closes the live provider call synchronously, so `isCallActive()`
             // inside `isCurrent()` is legitimately false after a successful hangup.
             if (

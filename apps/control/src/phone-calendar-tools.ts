@@ -9,6 +9,12 @@ import {
 
 export const phoneCalendarListToolName = "phone_calendar_list";
 export const paCalendarCreateEventToolName = "pa_calendar_create_event";
+/** What an operator that is still working learns when it saves too late. */
+export const callEndedBeforeSave = {
+  kind: "denied",
+  reason:
+    "The call has ended, so this saved nothing. If the call was an errand, its report tells the owner what reached the calendar.",
+} as const;
 export const DEFAULT_PA_CALENDAR_NAME = "PA Calendar";
 export const DEFAULT_WORK_DOMAINS = ["brave.com"] as const;
 
@@ -458,6 +464,9 @@ async function googleCalendarJsonRequest(
     throw new CalendarApiError("Unavailable token");
   }
 
+  // What has been sent to the calendar may already stand there, so its answer is read even if the
+  // call ends meanwhile. Reading needs the authority to the end.
+  const mayRead = method === "POST" ? () => true : current;
   const response = await dependencies.fetch(url, {
     method,
     headers: {
@@ -475,7 +484,7 @@ async function googleCalendarJsonRequest(
 
   if (
     signal.aborted ||
-    !current() ||
+    !mayRead() ||
     !response.ok ||
     response.redirected ||
     (response.url !== "" && response.url !== url) ||
@@ -495,7 +504,7 @@ async function googleCalendarJsonRequest(
     let total = 0;
     for (;;) {
       const { done, value } = await reader.read();
-      if (signal.aborted || !current()) throw new CalendarApiError("Aborted");
+      if (signal.aborted || !mayRead()) throw new CalendarApiError("Aborted");
       if (done) break;
       total += value.byteLength;
       if (total > MAX_REPLY_BYTES) throw new CalendarApiError("Reply too large");
@@ -1005,7 +1014,6 @@ export function paCalendarCreateEvent(
                 }
               }
 
-              if (!current()) return createStale;
               return {
                 kind: "untrusted",
                 source: "pa_calendar",

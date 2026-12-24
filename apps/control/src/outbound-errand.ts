@@ -81,7 +81,9 @@ import {
   mergeAcceptedTerms,
   type PhoneOutcomeExtraction,
 } from "./phone-outcome-extractor.ts";
-import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
+import type { BookingCall, BookingReader } from "./booking-reader.ts";
+import { callClock } from "./call-clock.ts";
+import { callEndedBeforeSave, paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
 import type { Coordinates, PlaceSearch } from "./phone-places.ts";
 import { isEnrolledOwnerNumber, normalizeE164PhoneNumber } from "./phone-trust-gate.ts";
 import {
@@ -130,6 +132,8 @@ const DEFAULT_RESEARCH_SOURCE_TIMEOUT_MS = 8_000;
 const DEFAULT_RESEARCH_TOTAL_TIMEOUT_MS = 25_000;
 const DEFAULT_URGENT_REPLY_WAIT_MS = 0;
 const DEFAULT_SCHEDULER_INTERVAL_MS = 30_000;
+/** A calendar request gives up after 10 seconds, so a save has answered by then. */
+const CALENDAR_SAVE_WAIT_MS = 12_000;
 const DEFAULT_MAX_RETRY_ATTEMPTS = 2;
 const DEFAULT_IN_HOURS_RETRY_DELAY_MS = 15 * 60_000;
 const MAX_RESEARCH_SNIPPETS_PER_SOURCE = 6;
@@ -283,6 +287,8 @@ export type ActiveOutboundErrandSession = PendingOutboundCallContext & {
   phoneSessionId: string;
   savedEvent?: SavedCalendarEvent;
   calendarAttempted?: boolean;
+  /** Settles when the save in progress has been recorded, whatever became of the call. */
+  savingEvent?: Promise<void>;
   connectedAt: string;
   ending?: boolean;
   escalated: boolean;
@@ -307,8 +313,10 @@ export type OutboundCallOutcome = Readonly<{
   date?: string;
   informationOnly?: boolean;
   agreement?: PhoneOutcomeExtraction["agreement"];
-  /** What the calendar save actually did. Absent when none was attempted. */
-  calendar?: SavedCalendarEvent & { status: "saved" | "earlier" | "failed" | "unknown" };
+  /** What reached the calendar. Absent when the call settled nothing that belongs there. */
+  calendar?: SavedCalendarEvent & {
+    status: "saved" | "earlier" | "failed" | "unknown" | "missing";
+  };
   price?: string;
   terms?: string;
   partNumber?: string;
@@ -405,6 +413,17 @@ export type OutboundErrandOrchestratorOptions = {
   skipStartupRecovery?: boolean;
   researchSources?: OutboundResearchSources;
   preCallResearch?: () => Pick<PreCallResearchOptions, "sources" | "obsidianStore">;
+  /** The phone line's zone, which places "tomorrow" on a call. Defaults to this computer's. */
+  timeZone?: string;
+  /** Finds the appointment a finished call settled. It has no tools. */
+  readBooking?: BookingReader;
+  /** The calendar for a booking whose call ended before it was saved. */
+  bookingCalendar?: (
+    phoneSessionId: string,
+    isAuthorized: () => boolean,
+  ) => OperatorToolBinding | undefined;
+  /** How long a finished call waits for a save it had started. */
+  calendarSaveWaitMs?: number;
   deliverOwnerChat?: (input: OwnerChatDeliveryInput) => Promise<OwnerChatDeliveryResult>;
   nowFollowup?: () => NowFollowupWriteBinding | undefined;
   retainHindsight?: (input: OwnerHindsightRetainInput) => Promise<boolean>;
@@ -1378,13 +1397,6 @@ function extractStructuredOutcomeFromTranscript(
   };
 }
 
-/** The reviewer needs the day of the call to check "tomorrow" against a stated date. */
-function callDate(iso: string): string {
-  return new Intl.DateTimeFormat("en-GB", { dateStyle: "full", timeStyle: "short" }).format(
-    new Date(iso),
-  );
-}
-
 function calendarParts(value?: string) {
   // Show the clock time saved with its offset, wherever this host runs.
   const local = value && /^\d{4}-\d\d-\d\dT\d\d:\d\d/u.test(value) && !value.endsWith("Z");
@@ -1402,6 +1414,8 @@ function formatCalendarLine({
 }: OutboundCallOutcome): string | undefined {
   if (!calendar) return undefined;
   if (calendar.status === "failed") return "- Calendar: The event could not be saved.";
+  if (calendar.status === "missing")
+    return "- Calendar: No event was saved. Add it yourself if you want one.";
   if (calendar.status === "unknown")
     return "- Calendar: A save was started, but its result is unknown. Check the calendar.";
   const start = calendarParts(calendar.start);
@@ -2203,6 +2217,7 @@ type InboundCallbackSessionState = {
   startedAt: string;
   savedEvent?: SavedCalendarEvent;
   calendarAttempted?: boolean;
+  savingEvent?: Promise<void>;
 };
 
 /**
@@ -2461,10 +2476,12 @@ export class OutboundErrandOrchestrator {
   ): OperatorToolBinding {
     const boundCallback = this.#inboundCallbacksBySessionId.get(phoneSessionId);
     const boundActive = this.#activeByPhoneSessionId.get(phoneSessionId);
+    const ended = () =>
+      (live && !live.isCurrent()) ||
+      (boundActive && boundActive !== this.#activeByPhoneSessionId.get(phoneSessionId));
     const statusOnly = () => {
       const active = this.#activeByPhoneSessionId.get(phoneSessionId);
       return (
-        (boundActive && boundActive !== active) ||
         active?.brief.rehearsal ||
         active?.checkStatusFirst ||
         (active?.brief.mandate && active.brief.mandate.action !== "transaction")
@@ -2479,7 +2496,8 @@ export class OutboundErrandOrchestrator {
         if (name !== paCalendarCreateEventToolName) {
           return binding.invoke(name, args, call);
         }
-        if (initiallyStatusOnly || statusOnly() || (live && !live.isCurrent()))
+        if (ended()) return callEndedBeforeSave;
+        if (initiallyStatusOnly || statusOnly())
           return { kind: "denied", reason: "A status inquiry cannot create a calendar event." };
         const inbound = this.#inboundCallbacksBySessionId.get(phoneSessionId);
         let errandId: string | undefined;
@@ -2539,90 +2557,189 @@ export class OutboundErrandOrchestrator {
         } else {
           errandId = this.#resolveErrandIdForPhoneSession(phoneSessionId);
           if (boundActive)
-            calendarStillAuthorized = () => !statusOnly() && (!live || live.isCurrent());
+            calendarStillAuthorized = () =>
+              !ended() &&
+              !statusOnly() &&
+              this.#store.getErrand(boundActive.errandId)?.state !== "cancelled";
+          if (calendarStillAuthorized && !calendarStillAuthorized())
+            return { kind: "denied", reason: "The owner cancelled this errand." };
         }
         if (!errandId) {
           return binding.invoke(name, args, { ...call, calendarStillAuthorized });
         }
 
-        const existingErrand = this.#store.getErrand(errandId);
-        if (existingErrand?.brief?.mandate && existingErrand.brief.mandate.action !== "transaction")
-          return { kind: "denied", reason: "The errand permits enquiries only." };
-        if (existingErrand?.calendarEventId) {
-          return {
-            kind: "untrusted",
-            source: "pa_calendar",
-            data: {
-              eventId: existingErrand.calendarEventId,
-              deduplicated: true,
-              note: "PA Calendar event already recorded for this errand.",
-            },
-          } as const;
-        }
-
-        const attempting = inbound ?? boundActive;
-        if (attempting) attempting.calendarAttempted = true;
-        const effectKey = `calendar_upsert:${errandId}`;
-        const nowIso = this.#now().toISOString();
-        const claim = this.#store.claimEffect(
-          effectKey,
-          errandId,
-          "calendar_upsert",
-          hashPayload(args),
-          nowIso,
+        return this.#saveEvent(errandId, inbound ?? boundActive, args, (guard) =>
+          binding.invoke(name, args, { ...call, ...guard, calendarStillAuthorized }),
         );
-        if (!claim.claimed) {
-          return {
-            kind: "untrusted",
-            source: "pa_calendar",
-            data: {
-              eventId: claim.externalRef ?? existingErrand?.calendarEventId ?? null,
-              deduplicated: true,
-              status: claim.status,
-              note: "PA Calendar event creation already recorded for this errand.",
-            },
-          } as const;
-        }
-
-        try {
-          const result = await binding.invoke(name, args, {
-            ...call,
-            calendarEventId: hashPayload(effectKey),
-            calendarStillAuthorized,
-          });
-          const createdEventId =
-            result &&
-            typeof result === "object" &&
-            "kind" in result &&
-            (result as { kind?: unknown }).kind === "untrusted" &&
-            "data" in result &&
-            typeof (result as { data?: { eventId?: unknown } }).data?.eventId === "string"
-              ? (result as { data: { eventId: string } }).data.eventId.trim()
-              : "";
-          if (createdEventId) {
-            const completedAt = this.#now().toISOString();
-            this.#store.completeEffect(effectKey, createdEventId, completedAt);
-            const { start, end } = (result as { data: { start?: unknown; end?: unknown } }).data;
-            const session = inbound ?? boundActive;
-            if (session)
-              session.savedEvent = {
-                ...(typeof start === "string" ? { start } : {}),
-                ...(typeof end === "string" ? { end } : {}),
-              };
-            this.#store.updateErrand(errandId, {
-              calendarEventId: createdEventId,
-              updatedAt: completedAt,
-            });
-          } else {
-            this.#store.failEffect(effectKey);
-          }
-          return result;
-        } catch (error) {
-          this.#store.failEffect(effectKey);
-          throw error;
-        }
       },
     };
+  }
+
+  /** The only way an errand reaches the calendar, during its call or after it. Saves one event. */
+  async #saveEvent(
+    errandId: string,
+    session:
+      | Pick<ActiveOutboundErrandSession, "savedEvent" | "calendarAttempted" | "savingEvent">
+      | undefined,
+    args: unknown,
+    save: (guard: { calendarEventId: string }) => Promise<unknown>,
+  ) {
+    const existing = this.#store.getErrand(errandId);
+    if (existing?.brief?.mandate && existing.brief.mandate.action !== "transaction")
+      return { kind: "denied", reason: "The errand permits enquiries only." };
+    if (existing?.calendarEventId) {
+      return {
+        kind: "untrusted",
+        source: "pa_calendar",
+        data: {
+          eventId: existing.calendarEventId,
+          deduplicated: true,
+          note: "PA Calendar event already recorded for this errand.",
+        },
+      } as const;
+    }
+
+    if (session) session.calendarAttempted = true;
+    const effectKey = `calendar_upsert:${errandId}`;
+    const claim = this.#store.claimEffect(
+      effectKey,
+      errandId,
+      "calendar_upsert",
+      hashPayload(args),
+      this.#now().toISOString(),
+    );
+    if (!claim.claimed) {
+      return {
+        kind: "untrusted",
+        source: "pa_calendar",
+        data: {
+          eventId: claim.externalRef ?? existing?.calendarEventId ?? null,
+          deduplicated: true,
+          status: claim.status,
+          note: "PA Calendar event creation already recorded for this errand.",
+        },
+      } as const;
+    }
+
+    const recorded = Promise.withResolvers<void>();
+    if (session) session.savingEvent = recorded.promise;
+    try {
+      const result = await save({ calendarEventId: hashPayload(effectKey) });
+      const createdEventId =
+        result &&
+        typeof result === "object" &&
+        "kind" in result &&
+        (result as { kind?: unknown }).kind === "untrusted" &&
+        "data" in result &&
+        typeof (result as { data?: { eventId?: unknown } }).data?.eventId === "string"
+          ? (result as { data: { eventId: string } }).data.eventId.trim()
+          : "";
+      if (createdEventId) {
+        const completedAt = this.#now().toISOString();
+        this.#store.completeEffect(effectKey, createdEventId, completedAt);
+        const { start, end } = (result as { data: { start?: unknown; end?: unknown } }).data;
+        if (session)
+          session.savedEvent = {
+            ...(typeof start === "string" ? { start } : {}),
+            ...(typeof end === "string" ? { end } : {}),
+          };
+        this.#store.updateErrand(errandId, {
+          calendarEventId: createdEventId,
+          updatedAt: completedAt,
+        });
+      } else {
+        this.#store.failEffect(effectKey);
+      }
+      return result;
+    } catch (error) {
+      this.#store.failEffect(effectKey);
+      throw error;
+    } finally {
+      recorded.resolve();
+    }
+  }
+
+  /**
+   * Hanging up ends every tool the call had, so a booking it settled may not be in the calendar yet.
+   * The daemon saves that one event itself. It acts on the finished transcript, under the errand's
+   * own mandate, and nothing the venue does now can reach it.
+   */
+  async #calendarAfterCall(call: {
+    errand: PhoneErrandRecord;
+    phoneSessionId: string;
+    connectedAt: string;
+    session?: ActiveOutboundErrandSession | InboundCallbackSessionState;
+    review: import("@overseer/provider-openai").ErrandReview | null | undefined;
+    turns: BookingCall["turns"];
+    /** A caller who rang us, or a status check, only gets the gap reported. */
+    maySave: boolean;
+  }): Promise<OutboundCallOutcome["calendar"]> {
+    const { errand, phoneSessionId, session, review } = call;
+    const { errandId, brief } = errand;
+    if (session?.savingEvent)
+      await Promise.race([
+        session.savingEvent,
+        Bun.sleep(this.#options.calendarSaveWaitMs ?? CALENDAR_SAVE_WAIT_MS),
+      ]);
+    const known = this.#calendarResult(errandId, session?.savedEvent);
+    if ((known && known.status !== "failed") || brief?.rehearsal || !this.#options.readBooking)
+      return known;
+
+    // A booking the reviewer doubts is never saved, but the owner should know that it was not.
+    const agreed = review?.verdict === "agreed";
+    const doubted = review?.verdict === "unverified";
+    const settled = agreed || (doubted && review.commitment === "made");
+    const mayStand =
+      !review || (review.commitment ? review.commitment !== "none" : agreed || doubted);
+    if (brief?.mandate?.action !== "transaction" || !call.turns.length || !mayStand) return known;
+    const reading = await this.#options
+      .readBooking(
+        {
+          callClock: callClock(call.connectedAt, this.#options.timeZone),
+          earlierDates: this.#earlierDates(errand, "en"),
+          goal: errand.goal,
+          details: brief.orderOrDetails,
+          ownerDecisions: brief.ownerInstructions,
+          venueName: errand.venueName,
+          turns: call.turns,
+        },
+        phoneSessionId,
+      )
+      .catch((error: unknown) => {
+        this.#options.onError?.(error);
+        return undefined;
+      });
+    if (reading?.appointment === "none") return known;
+
+    const unsaved = known ?? { status: "missing" as const };
+    const mayStill = () => {
+      const latest = this.#store.getErrand(errandId);
+      return (
+        !this.#closed &&
+        latest?.state !== "cancelled" &&
+        latest?.brief?.mandate?.action === "transaction"
+      );
+    };
+    if (
+      !settled ||
+      !call.maySave ||
+      reading?.appointment !== "settled" ||
+      Date.parse(reading.event.start) <= Date.parse(call.connectedAt) ||
+      !mayStill()
+    )
+      return unsaved;
+    const binding = this.#options.bookingCalendar?.(phoneSessionId, mayStill);
+    if (!binding) return unsaved;
+    const { title, start, end, location, notes } = reading.event;
+    const args = { title, start, end, ...(location && { location }), ...(notes && { notes }) };
+    await this.#saveEvent(errandId, session, args, (guard) =>
+      binding.invoke(paCalendarCreateEventToolName, args, {
+        toolCallId: `after-call:${phoneSessionId}`,
+        ...guard,
+        calendarStillAuthorized: mayStill,
+      }),
+    ).catch((error: unknown) => this.#options.onError?.(error));
+    return this.#calendarResult(errandId, session?.savedEvent) ?? unsaved;
   }
 
   #calendarResult(errandId: string, event?: SavedCalendarEvent): OutboundCallOutcome["calendar"] {
@@ -4745,14 +4862,17 @@ export class OutboundErrandOrchestrator {
       let snapshot: ReturnType<typeof privateObjective>;
       const transcript = extractTranscriptTurns(events, nowIso);
       let review: import("@overseer/provider-openai").ErrandReview | null | undefined;
-      if (!pendingOutcome && judge && connected && transcript.length) {
+      const turns =
+        !pendingOutcome && connected
+          ? await Promise.all(
+              transcript.map(async ({ speaker, text }) => ({
+                speaker,
+                text: await scrubStrict(text, scrubOpts),
+              })),
+            )
+          : [];
+      if (judge && turns.length) {
         // Use only this errand’s brief, scrubbed decision history and spoken exchange.
-        const turns = await Promise.all(
-          transcript.map(async ({ speaker, text }) => ({
-            speaker,
-            text: await scrubStrict(text, scrubOpts),
-          })),
-        );
         snapshot = privateObjective(
           this.#store,
           this.#options.sessionPlans,
@@ -4761,7 +4881,7 @@ export class OutboundErrandOrchestrator {
         );
         review =
           (await judge({
-            callDate: callDate(active.connectedAt),
+            callDate: callClock(active.connectedAt, this.#options.timeZone),
             goal: active.brief.goal,
             authority: active.brief.mandate?.action,
             partySize: active.brief.mandate?.partySize,
@@ -4824,7 +4944,19 @@ export class OutboundErrandOrchestrator {
           : undefined;
 
       const acceptedOffer = this.#agreedSince(active.errandId);
-      const calendar = this.#calendarResult(active.errandId, active.savedEvent);
+      const errand = this.#store.getErrand(active.errandId);
+      const calendar =
+        errand && !pendingOutcome
+          ? await this.#calendarAfterCall({
+              errand,
+              phoneSessionId: active.phoneSessionId,
+              connectedAt: active.connectedAt,
+              session: active,
+              review,
+              turns,
+              maySave: !active.checkStatusFirst,
+            })
+          : undefined;
       const outcome: OutboundCallOutcome = pendingOutcome ?? {
         ...rawOutcome,
         ...(acceptedOffer ? { acceptedOffer } : {}),
@@ -5259,8 +5391,9 @@ export class OutboundErrandOrchestrator {
         this.#options.readSessionThreadGeneration?.(matchedErrand.originatingSessionId),
       );
       let review: import("@overseer/provider-openai").ErrandReview | undefined;
+      let turns: BookingCall["turns"] = [];
       if (judge && !this.#store.pendingOutcome(input.phoneSessionId)) {
-        const turns = await Promise.all(
+        turns = await Promise.all(
           extractTranscriptTurns(events, nowIso).map(async ({ speaker, text }) => ({
             speaker,
             text: await scrubStrict(text, scrubOpts),
@@ -5268,7 +5401,7 @@ export class OutboundErrandOrchestrator {
         );
         if (turns.length)
           review = await judge({
-            callDate: callDate(inboundState?.startedAt ?? nowIso),
+            callDate: callClock(inboundState?.startedAt ?? nowIso, this.#options.timeZone),
             goal: matchedErrand.goal,
             privateObjective: await scrubObjective(snapshot, scrubOpts),
             details: matchedErrand.brief?.orderOrDetails,
@@ -5339,7 +5472,17 @@ export class OutboundErrandOrchestrator {
 
       const savedOutcome = this.#store.pendingOutcome(input.phoneSessionId);
       const acceptedOffer = this.#agreedSince(matchedErrand.errandId);
-      const calendar = this.#calendarResult(matchedErrand.errandId, inboundState?.savedEvent);
+      const calendar = savedOutcome
+        ? undefined
+        : await this.#calendarAfterCall({
+            errand: matchedErrand,
+            phoneSessionId: input.phoneSessionId,
+            connectedAt: inboundState?.startedAt ?? nowIso,
+            session: inboundState,
+            review,
+            turns,
+            maySave: false,
+          });
       const outcome: OutboundCallOutcome = savedOutcome ?? {
         ...rawOutcome,
         ...(acceptedOffer ? { acceptedOffer } : {}),

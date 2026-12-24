@@ -1462,6 +1462,32 @@ describe("pa_calendar_create_event", () => {
     expect(requests).toHaveLength(0);
   });
 
+  test("an event that was sent is reported even if the authority ends before its answer", async () => {
+    let authorized = true;
+    const answered = Promise.withResolvers<void>();
+    const { deps, requests } = makeDeps(async ({ method, body }) => {
+      if (method !== "POST") return jsonResponse({ id: "pa-cal", accessRole: "owner" });
+      authorized = false;
+      await answered.promise;
+      return jsonResponse({ ...(body as object), id: "event-sent" });
+    });
+    const binding = paCalendarCreateEvent({ paCalendarId: "pa-cal" }, deps).bind(() => authorized);
+    const args = {
+      title: "Dentist",
+      start: "2026-12-19T10:00:00Z",
+      end: "2026-12-19T11:00:00Z",
+    };
+    const saving = binding.invoke(paCalendarCreateEventToolName, args, call);
+    answered.resolve();
+    expect(await saving).toMatchObject({ kind: "untrusted", data: { eventId: "event-sent" } });
+
+    const sent = requests.length;
+    expect(await binding.invoke(paCalendarCreateEventToolName, args, call)).toMatchObject({
+      kind: "denied",
+    });
+    expect(requests).toHaveLength(sent);
+  });
+
   test("returns unavailable on API errors and uses requested times when the created event omits them", async () => {
     const { deps } = makeDeps(({ url, method }) => {
       if (url.includes("/users/me/calendarList")) {

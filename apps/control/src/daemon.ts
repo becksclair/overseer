@@ -40,6 +40,7 @@ import { Ledger } from "./ledger.ts";
 import { OwnerClock } from "./owner-clock.ts";
 import { resolveUsageVoiceSessionId } from "./usage-store.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
+import { createBookingReader } from "./booking-reader.ts";
 import { BusinessCallModels } from "./business-calls.ts";
 import type { ModelAvailability } from "./worker-profiles.ts";
 import { DeferredToolRegistry } from "./brain-tool-search.ts";
@@ -860,6 +861,14 @@ async function startDaemon(
         options: [{ id: "reasoningEffort", value: "high" }],
       }
     : { instanceId: BRAIN_PROVIDER, model: brain.model, options: [] };
+  /** Reads a finished call: its recap and the appointment it settled. */
+  const afterCallModel = brain.foreground
+    ? {
+        instanceId: brain.foreground.provider,
+        model: brain.foreground.model,
+        options: [{ id: "reasoningEffort", value: "low" }],
+      }
+    : { instanceId: BRAIN_PROVIDER, model: brain.model, options: [] };
   const unavailable: ModelAvailability = ({ instanceId, model }) =>
     brain.manager
       .unavailable(instanceId, model, AbortSignal.timeout(10_000))
@@ -1479,6 +1488,11 @@ async function startDaemon(
     triageWatchEvent: createWatchTriage(decisions),
     judgeWhatsAppReply: createWhatsAppReplyJudge(decisions),
     judgeErrand: createErrandJudge(decisions),
+    readBooking: createBookingReader({
+      brain: brain.manager,
+      model: (phoneSessionId) => businessCalls.model(phoneSessionId) ?? afterCallModel,
+    }),
+    phoneTimeZone: phoneCalendarStartup?.timeZone,
     judgeCallback: createErrandJudge(decisions),
     hindsight,
     brainRule,
@@ -1490,13 +1504,7 @@ async function startDaemon(
     ...(liveContextFixture ? { liveContextFixture } : {}),
     episodeRefiner: {
       brain: brain.manager,
-      model: brain.foreground
-        ? {
-            instanceId: brain.foreground.provider,
-            model: brain.foreground.model,
-            options: [{ id: "reasoningEffort", value: "low" }],
-          }
-        : { instanceId: BRAIN_PROVIDER, model: brain.model, options: [] },
+      model: afterCallModel,
     },
     obsidianRead: () => obsidian,
     dashboardRead: () => dashboard,
