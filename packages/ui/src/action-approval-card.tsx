@@ -7,8 +7,13 @@ import type {
 } from "@overseer/protocol";
 import { useEffect, useId, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
+import type { ApprovalFiles } from "./approval-files.ts";
 import { Button } from "./button";
+import type { AudioClip } from "./voice-clips.ts";
+import { AudioPlayer, createClip } from "./whatsapp-audio.tsx";
 
+/** Loads an attachment of the message on the card, by its place in it. */
+type LoadFile = (index: number) => ReturnType<ApprovalFiles["load"]>;
 type PendingApproval = Extract<ActionApproval, { state: "pending" }>;
 type ApprovalDecision = "approve" | "deny";
 type ApprovalDecisionState = { busy: boolean; expired: boolean; error: string };
@@ -79,16 +84,98 @@ function People({ label, people }: { label: string; people: OutgoingEmail["to"] 
   );
 }
 
-function Attachments({ files }: { files: OutgoingMessage["attachments"] }) {
+function PicturePreview({ name, load }: { name: string; load: () => ReturnType<LoadFile> }) {
+  const [attempt, setAttempt] = useState(0);
+  const [source, setSource] = useState<string>();
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    let url: string | undefined;
+    let gone = false;
+    setSource(undefined);
+    setFailed(false);
+    load().then(
+      (bytes) => {
+        if (gone) return;
+        url = URL.createObjectURL(new Blob([bytes]));
+        setSource(url);
+      },
+      () => {
+        if (!gone) setFailed(true);
+      },
+    );
+    return () => {
+      gone = true;
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [attempt]);
+
+  if (failed)
+    return (
+      <span className="action-approval-card__preview-problem" role="alert">
+        Couldn’t show the picture.{" "}
+        <Button type="button" variant="outline" size="sm" onClick={() => setAttempt(attempt + 1)}>
+          Try again
+        </Button>
+      </span>
+    );
+  return (
+    <span className="action-approval-card__picture" aria-busy={!source}>
+      {source && <img src={source} alt={`Preview of ${name}`} onError={() => setFailed(true)} />}
+    </span>
+  );
+}
+
+function VoicePreview({ name, load }: { name: string; load: () => ReturnType<LoadFile> }) {
+  const clip = useRef<Promise<AudioClip>>(undefined);
+
+  useEffect(
+    () => () => {
+      clip.current?.then(
+        ({ source }) => URL.revokeObjectURL(source),
+        () => {},
+      );
+    },
+    [],
+  );
+
+  function loadClip() {
+    const loading = (clip.current ??= load().then((bytes) => createClip(bytes)));
+    loading.catch(() => {
+      if (clip.current === loading) clip.current = undefined;
+    });
+    return loading;
+  }
+
+  return (
+    <div className="whatsapp-audio">
+      <AudioPlayer label={name} onLoad={loadClip} />
+    </div>
+  );
+}
+
+function Attachments({
+  files,
+  loadFile,
+}: {
+  files: OutgoingMessage["attachments"];
+  loadFile: LoadFile | undefined;
+}) {
   if (files.length === 0) return null;
   return (
     <>
       <dt>Attached</dt>
-      {files.map(({ name, size }, index) => (
+      {files.map(({ name, size, preview }, index) => (
         <dd key={index}>
           <bdi>{name}</bdi>
           {size !== undefined && (
             <span className="action-approval-card__meta"> ({fileSize(size)})</span>
+          )}
+          {loadFile && preview === "image" && (
+            <PicturePreview name={name} load={() => loadFile(index)} />
+          )}
+          {loadFile && preview === "audio" && (
+            <VoicePreview name={name} load={() => loadFile(index)} />
           )}
         </dd>
       ))}
@@ -113,7 +200,7 @@ function HiddenCharacters({ kind }: { kind: string }) {
 }
 
 /** Shows the whole message as plain text, so what is approved is what the reader has seen. */
-function EmailDetails({ message }: { message: OutgoingEmail }) {
+function EmailDetails({ message, loadFile }: { message: OutgoingEmail; loadFile?: LoadFile }) {
   return (
     <>
       {message.mayAlreadyBeSent && (
@@ -132,7 +219,7 @@ function EmailDetails({ message }: { message: OutgoingEmail }) {
         <dd>
           <bdi>{message.subject || "(none)"}</bdi>
         </dd>
-        <Attachments files={message.attachments} />
+        <Attachments files={message.attachments} loadFile={loadFile} />
       </dl>
       <MessageText label="Email text" text={message.text || "(no text)"} />
       {message.plainText !== undefined && (
@@ -173,7 +260,7 @@ function QuotedMessage({
   );
 }
 
-function ChatDetails({ message }: { message: OutgoingChat }) {
+function ChatDetails({ message, loadFile }: { message: OutgoingChat; loadFile?: LoadFile }) {
   const { kind, name, number } = message.recipient;
   return (
     <>
@@ -192,7 +279,7 @@ function ChatDetails({ message }: { message: OutgoingChat }) {
         )}
         <QuotedMessage label="Reply to" message={message.replyTo} />
         <QuotedMessage label="Reacts to" message={message.reactionTo} />
-        <Attachments files={message.attachments} />
+        <Attachments files={message.attachments} loadFile={loadFile} />
         {message.disappearsAfterSeconds !== undefined && (
           <>
             <dt>Disappears</dt>
@@ -254,9 +341,11 @@ function ApprovalActions({
 export function ActionApprovalCard({
   approval,
   respond,
+  files,
 }: {
   approval: ActionApproval;
   respond: (approval: PendingApproval, decision: ApprovalDecision) => Promise<void>;
+  files?: Pick<ApprovalFiles, "load">;
 }) {
   const [expanded, setExpanded] = useState(false);
   const payloadId = useId();
@@ -325,10 +414,15 @@ export function ActionApprovalCard({
   if (approval.tool === "plugin_mcp_call" && approval.args.message) {
     const { message } = approval.args;
     const heading = messageHeading(message);
+    const loadFile = files && ((index: number) => files.load(approval.approvalId, index));
     return (
       <section className="action-approval-card action-approval-card--message" aria-label={heading}>
         <h2 aria-live="polite">{heading}</h2>
-        {"kind" in message ? <ChatDetails message={message} /> : <EmailDetails message={message} />}
+        {"kind" in message ? (
+          <ChatDetails message={message} loadFile={loadFile} />
+        ) : (
+          <EmailDetails message={message} loadFile={loadFile} />
+        )}
         <ApprovalActions
           state={{ busy, expired, error }}
           onDecide={decide}
@@ -449,6 +543,7 @@ export function ActionApprovalCard({
 export function mountActionApprovalCard(
   host: HTMLElement,
   respond: (approval: PendingApproval, decision: ApprovalDecision) => Promise<void>,
+  files?: Pick<ApprovalFiles, "load">,
 ) {
   const root = createRoot(host);
   let approval: ActionApproval | null = null;
@@ -456,7 +551,9 @@ export function mountActionApprovalCard(
     approval = next;
     host.hidden = next === null;
     root.render(
-      next ? <ActionApprovalCard key={next.approvalId} approval={next} respond={respond} /> : null,
+      next ? (
+        <ActionApprovalCard key={next.approvalId} approval={next} respond={respond} files={files} />
+      ) : null,
     );
   }
   return {

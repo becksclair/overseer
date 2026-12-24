@@ -88,6 +88,7 @@ import {
   dismissCallReceipt,
   publishUsageCall,
   createBtwControlClient,
+  createApprovalFiles,
   mountActionApprovalCard,
   analysisRequestElements,
   mountAnalysisCompanion,
@@ -281,7 +282,15 @@ async function respondToApproval(
   }
 }
 const actionApprovalRoot = element<HTMLElement>("#action-approval-root");
-const actionApprovalCard = mountActionApprovalCard(actionApprovalRoot, respondToApproval);
+const approvalFiles = createApprovalFiles({
+  send: (message) => window.overseer.control.send(message),
+  sessionId: () => identity?.sessionId,
+});
+const actionApprovalCard = mountActionApprovalCard(
+  actionApprovalRoot,
+  respondToApproval,
+  approvalFiles,
+);
 const reminderPauseRoot = element<HTMLElement>("#reminder-pause-root");
 const reminderPauseCard = mountReminderPauseCard(reminderPauseRoot, respondToApproval);
 const reminderCreateRoot = element<HTMLElement>("#reminder-create-root");
@@ -3455,7 +3464,7 @@ window.overseer.control.onMessage((raw) => {
       void phoneInbox.refresh();
       return;
     }
-    if (btwClient.handleMessage(message)) return;
+    if (btwClient.handleMessage(message) || approvalFiles.handleMessage(message)) return;
     if (message.type === "session") {
       identity = owningClientSessionSchema.parse(message);
       void phoneInbox.refresh();

@@ -51,7 +51,7 @@ export class WhatsAppClips {
   }
 }
 
-async function createClip(bytes: Uint8Array<ArrayBuffer>, seconds = 0): Promise<AudioClip> {
+export async function createClip(bytes: Uint8Array<ArrayBuffer>, seconds = 0): Promise<AudioClip> {
   const source = URL.createObjectURL(new Blob([bytes]));
   try {
     // Decoding takes over its buffer, so it gets a copy.
@@ -85,20 +85,28 @@ export function WhatsAppAudioPlayer({
 }) {
   return (
     <div className="whatsapp-audio">
-      {onLoad && <AudioPlayer item={item} audio={audio} onLoad={onLoad} />}
+      {onLoad && (
+        <AudioPlayer
+          key={item.itemId}
+          label={`audio from ${item.title}`}
+          seconds={audio.seconds}
+          onLoad={() => onLoad(item)}
+        />
+      )}
       <Transcript transcript={audio.transcript} />
     </div>
   );
 }
 
 export function AudioPlayer({
-  item,
-  audio,
+  label,
+  seconds: expected,
   onLoad,
 }: {
-  item: PhoneInboxItem;
-  audio: WhatsAppAudio;
-  onLoad: LoadWhatsAppClip;
+  label: string;
+  seconds?: number;
+  /** Called again for each attempt, so it should keep what it has loaded. */
+  onLoad: () => Promise<AudioClip>;
 }) {
   const row = useRef<HTMLDivElement>(null);
   const [clip, setClip] = useState<AudioClip>();
@@ -106,11 +114,11 @@ export function AudioPlayer({
   const [error, setError] = useState<string>();
   const { playing, failed, player } = useVoiceSample<AudioClip>(row);
   const active = playing !== undefined;
-  const seconds = clip?.seconds || audio.seconds;
+  const seconds = clip?.seconds || expected;
 
   // The waveform needs the recording, so it loads once the message is on screen.
   const draw = useEffectEvent(() => {
-    onLoad(item).then(setClip, () => {});
+    onLoad().then(setClip, () => {});
   });
   useEffect(() => {
     const observer = new IntersectionObserver((entries) => {
@@ -120,7 +128,7 @@ export function AudioPlayer({
     });
     observer.observe(row.current!);
     return () => observer.disconnect();
-  }, [item.itemId]);
+  }, []);
 
   async function toggle() {
     const request = ++lastRequest;
@@ -128,7 +136,7 @@ export function AudioPlayer({
     if (clip) return player.toggle(clip);
     setLoading(true);
     try {
-      const loaded = await onLoad(item);
+      const loaded = await onLoad();
       if (!row.current) return;
       setClip(loaded);
       if (request === lastRequest && !document.hidden) player.toggle(loaded);
@@ -147,7 +155,7 @@ export function AudioPlayer({
           type="button"
           className="ui-voice-play"
           data-playing={active}
-          aria-label={`${active ? "Stop" : "Play"} audio from ${item.title}`}
+          aria-label={`${active ? "Stop" : "Play"} ${label}`}
           aria-busy={loading}
           disabled={loading}
           onClick={() => void toggle()}

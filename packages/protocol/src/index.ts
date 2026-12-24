@@ -124,6 +124,8 @@ export type { ComputerUseControl, ComputerUseState, DesktopSpeech } from "./comp
 
 export {
   actionApprovalControlMessageSchema,
+  approvalFileRequestSchema,
+  approvalFileResponseSchema,
   codingInstructionSchema,
   isDaemonApprovalId,
   outgoingMessageSchema,
@@ -132,6 +134,8 @@ export {
 export type {
   ActionApproval,
   ActionApprovalControlMessage,
+  ApprovalFileRequest,
+  ApprovalFileResponse,
   CodingApproval,
   OutgoingChat,
   OutgoingEmail,

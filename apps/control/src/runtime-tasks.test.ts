@@ -18,6 +18,7 @@ import { OperatorUnavailableError } from "@overseer/operator-contract";
 import type { OperatorModelChoice } from "@overseer/protocol";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
 import { Ledger } from "./ledger.ts";
+import type { PluginManager } from "./plugin-manager.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import { PortableMcpPool, type PortableMcpCallAuthorization } from "./portable-mcp-pool.ts";
 import { startBoundSession, t3Ledger } from "./test-support.ts";
@@ -485,6 +486,61 @@ describe("sending work back to the operator", () => {
       }
     },
   );
+
+  test("the voice knows whether sending needs a card and if a screen can show it now", async () => {
+    let senders = [{ name: "Fastmail", draftsFreely: true }];
+    const listeners: (() => void)[] = [];
+    const changed = () => listeners.forEach((listener) => listener());
+    const { openAiRealtime, inbox, close } = await voiceTask(
+      new FakeOperator(),
+      {
+        plugins: {
+          approvedSenders: async () => senders,
+          enabledVoiceBrief: async () => ({ hasEnabled: true, brief: "Fastmail is enabled" }),
+          onChange(listener: (snapshot: unknown, brief: string) => void) {
+            listeners.push(() => listener({ fingerprint: "synthetic" }, "Fastmail is enabled"));
+            return () => {};
+          },
+        } as unknown as PluginManager,
+      },
+      undefined,
+      {
+        actionApprovalCards: 1,
+        pluginApprovalCards: 1,
+        messageApprovalCards: 1,
+        chatApprovalCards: 1,
+      },
+    );
+    const facts = () =>
+      openAiRealtime.watched.filter(({ key }) => key === "send-approval").map(({ brief }) => brief);
+    try {
+      await until(() => facts().length === 1);
+      expect(facts()[0]).toContain("through Fastmail takes the owner's approval");
+      expect(facts()[0]).toContain("Preparing a draft takes none.");
+      expect(facts()[0]).toContain("A connected screen can show it now.");
+
+      // A plugin with full access sends at once, so it leaves the fact.
+      senders = [{ name: "WhatsApp", draftsFreely: false }];
+      changed();
+      await until(() => facts().length === 2);
+      expect(facts()[1]).toContain("through WhatsApp takes");
+      expect(facts()[1]).not.toContain("draft");
+      changed();
+      await Bun.sleep(20);
+      expect(facts()).toHaveLength(2);
+
+      inbox.socket.close();
+      await until(() => facts().length === 3);
+      expect(facts()[2]).toContain("No connected screen can show it now");
+
+      senders = [];
+      changed();
+      await until(() => facts().length === 4);
+      expect(facts()[3]).toBe("Sending a message needs no approval card now.");
+    } finally {
+      await close();
+    }
+  });
 
   test("voice steer keeps read-only voice foreground tools open until the turn finishes", async () => {
     let initialBinding: OperatorToolBinding | undefined;

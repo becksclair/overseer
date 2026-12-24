@@ -51,6 +51,7 @@ import {
   type ExternalOAuthCallback,
   type OAuthConnectSession,
 } from "./portable-mcp-oauth.ts";
+import type { ApprovedSender } from "./plugin-approvals.ts";
 import { evaluatePluginToolPermission, type PortableMcpPool } from "./portable-mcp-pool.ts";
 import {
   canonicalJson,
@@ -621,6 +622,27 @@ export class PluginManager {
       hasEnabled: snap.plugins.some((p) => p.enabled),
       brief: formatEnabledPluginsVoiceBrief(snap),
     };
+  }
+
+  /** The enabled plugins that must show the owner a message before they send it. */
+  async approvedSenders(
+    options: { session?: SessionChannelContext } = {},
+  ): Promise<ApprovedSender[]> {
+    const { stateStore } = this.options;
+    const { plugins } = await this.snapshot(options);
+    return plugins
+      .filter(
+        ({ name, enabled, permissionTier, mcpServers }) =>
+          enabled &&
+          permissionTier !== "full_access" &&
+          mcpServers.some((server) =>
+            stateStore.getCachedTools(name, server.name)?.tools.some((tool) => tool.sendsMessage),
+          ),
+      )
+      .map(({ name, displayName, permissionTier }) => ({
+        name: sanitizeBriefText(displayName || name, 48),
+        draftsFreely: permissionTier !== "ask",
+      }));
   }
 
   async install(

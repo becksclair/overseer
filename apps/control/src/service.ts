@@ -178,6 +178,7 @@ import {
 import {
   pluginApprovalPrefix,
   PluginApprovals,
+  type MessageApprovalScreen,
   type PluginApprovalChange,
   type PluginApprovalScreen,
 } from "./plugin-approvals.ts";
@@ -283,7 +284,10 @@ import {
   callUsageRollupSchema,
   monthlyUsageRollupSchema,
   workGraphSnapshotSchema,
+  approvalFileRequestSchema,
   type ActionApprovalControlMessage,
+  type ApprovalFileResponse,
+  type PluginMcpApproval,
   type AnalysisReadoutControlMessage,
   type CallCostUpdatedControlMessage,
   type DraftCardControlMessage,
@@ -384,6 +388,7 @@ type SocketData = {
   pluginApprovalCards?: boolean;
   messageApprovalCards?: boolean;
   chatApprovalCards?: boolean;
+  approvalFilePreviews?: boolean;
   draftCards?: boolean;
   reminderPauseCards?: boolean;
   reminderCreateCards?: boolean;
@@ -619,6 +624,8 @@ export type ControlServiceOptions = {
   onVoiceCallToolEvent?: (event: VoiceCallToolEvent) => void;
   /** Hears when a plugin approval card appears on the owner's screen and what became of it. */
   onPluginApproval?: (change: PluginApprovalChange) => void;
+  /** A screen of this conversation came or went. `messageApprovalScreen` says what is left. */
+  onApprovalScreen?: (sessionId: string) => void;
   /** Learns from the owner's devices which time zone they are in. */
   ownerClock?: OwnerClock;
   /** Receives the complete shared calendar on each change, or null when the device stops sharing. */
@@ -831,7 +838,14 @@ export type ControlServiceOptions = {
 
 const json = (value: unknown, status = 200) => Response.json(value, { status });
 /** Stays under Android's 256 KiB control frame limit once base64-encoded. */
-const WHATSAPP_AUDIO_PART_BYTES = 150_000;
+const FILE_PART_BYTES = 150_000;
+const filePart = (bytes: Uint8Array, offset: number) => {
+  const end = offset + FILE_PART_BYTES;
+  return {
+    data: Buffer.from(bytes.subarray(offset, end)).toString("base64"),
+    ...(end < bytes.length && { nextOffset: end }),
+  };
+};
 /** Leaves room in the last part for pending decisions. */
 const INBOX_PART_BYTES = 100_000;
 
@@ -1189,6 +1203,14 @@ function showsMessage(
 ): boolean {
   if (!message) return true;
   return ("kind" in message ? chatApprovalCards : messageApprovalCards) === true;
+}
+
+/** The card for an app that cannot show attached files, which would refuse one that offers them. */
+function withoutPreviews(card: PluginMcpApproval): PluginMcpApproval {
+  const { message } = card.args;
+  if (!message) return card;
+  const attachments = message.attachments.map(({ preview: _preview, ...file }) => file);
+  return { ...card, args: { ...card.args, message: { ...message, attachments } } };
 }
 
 function describeConversationDevice(
@@ -1864,6 +1886,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
     return taken ? "busy" : "ready";
   }
 
+  function messageApprovalScreen(sessionId: string): MessageApprovalScreen {
+    const data = targetFor(ledger.actionSession(sessionId), false)?.socket?.data;
+    if (!data?.pluginApprovalCards) return "no_screen";
+    return data.messageApprovalCards && data.chatApprovalCards ? "ready" : "outdated_app";
+  }
+
   function sendApprovalCards(socket: ServerWebSocket<SocketData>): void {
     const {
       sessionId,
@@ -1889,8 +1917,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const owner = daemonToolOwner(sessionId, socket);
       const scope = owner && daemonToolScope(sessionId, socket);
       if (actionApprovalCards) {
-        const plugin =
+        const card =
           socket.data.pluginApprovalCards && owner ? pluginApprovals.currentCard(owner) : undefined;
+        const plugin = card && !socket.data.approvalFilePreviews ? withoutPreviews(card) : card;
         const message: ActionApprovalControlMessage = {
           type: "action.approval",
           sessionId,
@@ -2153,7 +2182,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
       ) {
         try {
           (socket as any).send(JSON.stringify({ type: "event", event }));
-          if (event.type === "SessionOwnerChanged") sendApprovalCards(socket);
+          if (event.type === "SessionOwnerChanged") {
+            sendApprovalCards(socket);
+            options.onApprovalScreen?.(event.sessionId);
+          }
         } catch {
           /* closed concurrently */
         }
@@ -5062,6 +5094,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             connectionEpoch: closedData.epoch,
           });
           notifyDecisionWaiters();
+          if (!closed) options.onApprovalScreen?.(closedData.sessionId);
         }
         phoneActions.disconnect(socket);
         closedData.androidScreen?.finish();
@@ -5196,6 +5229,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             data.messageApprovalCards =
               data.pluginApprovalCards && value.messageApprovalCards === 1;
             data.chatApprovalCards = data.pluginApprovalCards && value.chatApprovalCards === 1;
+            data.approvalFilePreviews = value.approvalFilePreviews === 1;
             data.draftCards = value.draftCards === 1;
             data.reminderPauseCards =
               data.principal.kind === "admin" &&
@@ -5391,6 +5425,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             mark("session-ready-sent");
             attachDesktop(socket);
             sendApprovalCards(socket);
+            options.onApprovalScreen?.(init.sessionId);
             return;
           }
           if (value?.type === "client.computer-use" || value?.type === "client.desktop-speech") {
@@ -5940,11 +5975,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   Promise.reject(new Error("WhatsApp audio unavailable"))
                 ).then(
                   (bytes) => {
-                    const end = command.offset + WHATSAPP_AUDIO_PART_BYTES;
-                    return {
-                      data: bytes.subarray(command.offset, end).toString("base64"),
-                      ...(end < bytes.length && { nextOffset: end }),
-                    };
+                    return filePart(bytes, command.offset);
                   },
                   (error: unknown) => ({ reason: safeMessage(error).slice(0, 300) }),
                 );
@@ -5997,6 +6028,22 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 }
               },
             });
+            return;
+          }
+          if (value?.type === "approval.file.request") {
+            const { requestId, sessionId, approvalId, index, offset } =
+              approvalFileRequestSchema.parse(value);
+            const owner =
+              sessionId === data.sessionId ? daemonToolOwner(sessionId, socket) : undefined;
+            const file = owner && pluginApprovals.file(owner, approvalId, index);
+            const response: ApprovalFileResponse = {
+              type: "approval.file.response",
+              requestId,
+              ...(file
+                ? filePart(file, offset)
+                : { reason: "This file is no longer waiting for approval." }),
+            };
+            socket.send(JSON.stringify(response));
             return;
           }
           if (isBtwWsMessage(value)) {
@@ -6442,6 +6489,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     ledger,
     conversationDeviceContext,
     connectedCallDevice,
+    messageApprovalScreen,
     ownsOpenAiCall(expected: NonNullable<OpenAiCallRequest["toolContext"]>) {
       const current = daemonToolContext(expected.sessionId);
       return (

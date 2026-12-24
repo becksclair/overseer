@@ -1,5 +1,6 @@
 import type { ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
 import { outgoingMessageSchema, type OutgoingMessage } from "@overseer/protocol";
+import { createHash } from "node:crypto";
 import { z } from "zod";
 import { HIDDEN_CONTROL_CHARS, LINE_BREAK_CHARS } from "./approval-display.ts";
 
@@ -10,6 +11,12 @@ import { HIDDEN_CONTROL_CHARS, LINE_BREAK_CHARS } from "./approval-display.ts";
  * hints its `otherwise` calls have. A send that has nothing to show names the tool to use instead.
  */
 const META_KEY = "heliasar/message-review";
+
+/**
+ * Goes with the call that reads the review and asks for the attached files too. It is metadata, not
+ * an argument, so a model that calls the same tool never gets a file.
+ */
+export const REVIEW_WITH_FILES = { [META_KEY]: { files: true } };
 
 const reviewedSend = z.object({
   tool: z.string().min(1),
@@ -30,7 +37,13 @@ const sendReview = z.union([reviewedSend, unreviewedSend]);
 
 const address = z.object({ name: z.string().optional(), email: z.string() });
 const attachments = z.array(
-  z.object({ name: z.string(), size: z.number().nonnegative().optional() }),
+  z.object({
+    name: z.string(),
+    size: z.number().nonnegative().optional(),
+    mimeType: z.string().optional(),
+    sha256: z.string().optional(),
+    data: z.base64().optional(),
+  }),
 );
 const emailReview = z.object({
   version: z.literal(1),
@@ -128,11 +141,32 @@ export function describeSendReviews(
   return notes;
 }
 
+/** Attached files by their place in the message, for as long as its card is up. */
+export type ReviewedFiles = ReadonlyMap<number, Uint8Array>;
+
+const PREVIEWS = new Map<string | undefined, "image" | "audio">([
+  ["image/jpeg", "image"],
+  ["image/png", "image"],
+  ["audio/ogg", "audio"],
+]);
+
+/** The file the card can show, once it is proven to be the one the review names. */
+function previewOf({ mimeType, sha256, size, data }: z.infer<typeof attachments>[number]) {
+  const preview = PREVIEWS.get(mimeType);
+  if (!preview || data === undefined) return undefined;
+  const bytes = Buffer.from(data, "base64");
+  if (bytes.length !== size || createHash("sha256").update(bytes).digest("hex") !== sha256)
+    throw new MessageReviewError(
+      "An attached file is not the one the draft names, so the owner cannot be shown what would be sent.",
+    );
+  return { preview, bytes };
+}
+
 /** Reads the message a send would deliver, or throws why the owner cannot be shown all of it. */
 export function outgoingMessage(
   meta: Record<string, unknown> | undefined,
   expectedDigest: unknown,
-): OutgoingMessage {
+): { message: OutgoingMessage; files: ReviewedFiles } {
   const parsed = reviewResult.safeParse(meta?.[META_KEY]);
   if (!parsed.success)
     throw new MessageReviewError("The plugin did not return the message to show the owner.");
@@ -164,10 +198,16 @@ export function outgoingMessage(
     sender: line(message.sender),
     text: clean(message.text),
   });
-  const files = data.attachments.map(({ name, size }) => ({
-    name: line(name),
-    ...(size !== undefined && { size }),
-  }));
+  const files = new Map<number, Uint8Array>();
+  const attached = data.attachments.map((file, index) => {
+    const shown = previewOf(file);
+    if (shown) files.set(index, shown.bytes);
+    return {
+      name: line(file.name),
+      ...(file.size !== undefined && { size: file.size }),
+      ...(shown && { preview: shown.preview }),
+    };
+  });
   const message =
     "kind" in data
       ? {
@@ -181,7 +221,7 @@ export function outgoingMessage(
           ...(data.replyTo && { replyTo: quoted(data.replyTo) }),
           ...(data.reactionTo && { reactionTo: quoted(data.reactionTo) }),
           text: clean(data.text),
-          attachments: files,
+          attachments: attached,
           ...(data.disappearsAfterSeconds && {
             disappearsAfterSeconds: data.disappearsAfterSeconds,
           }),
@@ -195,12 +235,12 @@ export function outgoingMessage(
           subject: line(data.subject),
           text: clean(data.text),
           ...(data.plainText !== undefined && { plainText: clean(data.plainText) }),
-          attachments: files,
+          attachments: attached,
           mayAlreadyBeSent: submissionStatus === "uncertain",
         };
   if (JSON.stringify(message).length > MAX_SHOWN_CHARS)
     throw new MessageReviewError(
       "This message is too long to show the owner in full. A shorter one, for example without the quoted thread, can be shown.",
     );
-  return outgoingMessageSchema.parse({ ...message, hiddenCharacters });
+  return { message: outgoingMessageSchema.parse({ ...message, hiddenCharacters }), files };
 }

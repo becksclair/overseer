@@ -328,3 +328,23 @@ test("shows what a chat reply or reaction is about and who gets it", () => {
   expect(reaction).toContain("Reacts to");
   expect(reaction).toContain("👍");
 });
+
+test("an attached picture or voice note can be looked at or played on the card", () => {
+  const approval = chatApproval({
+    attachments: [
+      { name: "PNG image", size: 9, preview: "image" },
+      { name: "Voice message", size: 9, preview: "audio" },
+      { name: "plan.pdf", size: 9 },
+    ],
+  });
+  const html = renderToStaticMarkup(
+    <ActionApprovalCard
+      approval={approval}
+      respond={async () => {}}
+      files={{ load: () => new Promise(() => {}) }}
+    />,
+  );
+  expect(html.match(/action-approval-card__picture/gu)).toHaveLength(1);
+  expect(html).toContain('aria-label="Play Voice message"');
+  expect(html.match(/ui-voice-play"/gu)).toHaveLength(1);
+});

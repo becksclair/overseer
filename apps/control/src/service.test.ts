@@ -3925,3 +3925,110 @@ test("Apparition binds reads and approval-gated clicks to the connected desktop 
     await service.close();
   }
 });
+
+test("an attached file reaches the app that shows its card, in parts, and no other", async () => {
+  const picture = crypto.getRandomValues(new Uint8Array(200_000));
+  const file = { name: "PNG image", size: picture.length };
+  const service = createControlService({
+    prepareSession: async () => ({ commit() {}, rollback() {} }),
+    authenticate: () => ({ kind: "admin" }),
+    apparition: {
+      callReadOnlyTool: async () => Promise.reject(new Error("Unused")),
+      async callTool(server, name, args, options) {
+        await options?.authorize?.({
+          ...server,
+          tool: { name, inputSchema: {} },
+          arguments: args as Record<string, unknown>,
+          decision: "require_approval",
+          permissionTier: "ask",
+          message: {
+            kind: "chat",
+            service: "WhatsApp",
+            recipient: { kind: "person", name: "Mara" },
+            text: "",
+            attachments: [{ ...file, preview: "image" }],
+            hiddenCharacters: false,
+          },
+          files: new Map([[0, picture]]),
+        });
+        throw new Error("Not sent");
+      },
+    },
+  });
+  const base = `127.0.0.1:${service.port}`;
+  const open = async (clientId: string, sessionId: string, capabilities = {}) => {
+    const inbox = await SocketInbox.open(`ws://${base}/v1/control`, { "x-client-id": clientId });
+    inbox.socket.send(
+      JSON.stringify({
+        type: "start",
+        sessionId,
+        owner: "desktop",
+        provider: "openai",
+        actionApprovalCards: 1,
+        pluginApprovalCards: 1,
+        messageApprovalCards: 1,
+        chatApprovalCards: 1,
+        ...capabilities,
+      }),
+    );
+    const { connectionEpoch } = await inbox.next("session");
+    const show = async () => {
+      void fetch(`http://${base}/v1/plugins/apparition/scene`, {
+        method: "POST",
+        headers: {
+          "x-session-id": sessionId,
+          "x-client-id": clientId,
+          "x-connection-epoch": String(connectionEpoch),
+        },
+        body: JSON.stringify({
+          id: "12345678-1234-4123-8123-123456789abc",
+          revision: 1,
+          type: "action",
+          itemId: "one",
+          actionId: "play",
+        }),
+      }).catch(() => undefined);
+      let card;
+      do {
+        card = (await inbox.next("action.approval")).approval;
+      } while (!card);
+      return card;
+    };
+    const ask = async (approvalId: string, offset: number) => {
+      inbox.socket.send(
+        JSON.stringify({
+          type: "approval.file.request",
+          requestId: "one",
+          sessionId,
+          approvalId,
+          index: 0,
+          offset,
+        }),
+      );
+      return inbox.next("approval.file.response");
+    };
+    return { inbox, show, ask };
+  };
+  const current = await open("current", "session-1", { approvalFilePreviews: 1 });
+  const older = await open("older", "session-2");
+  try {
+    const card = await current.show();
+    expect(card.args.message.attachments).toEqual([{ ...file, preview: "image" }]);
+    // An older app refuses a card with a field that it does not know.
+    expect((await older.show()).args.message.attachments).toEqual([file]);
+
+    const first = await current.ask(card.approvalId, 0);
+    const rest = await current.ask(card.approvalId, first.nextOffset);
+    expect(rest.nextOffset).toBeUndefined();
+    const parts = [first, rest].map(({ data }) => Buffer.from(data, "base64"));
+    expect(Buffer.concat(parts).equals(picture)).toBeTrue();
+    expect(Math.max(...[first, rest].map(({ data }) => data.length))).toBeLessThan(256 * 1024);
+    expect(await older.ask(card.approvalId, 0)).toMatchObject({
+      reason: "This file is no longer waiting for approval.",
+    });
+  } finally {
+    current.inbox.socket.close();
+    older.inbox.socket.close();
+    await service.close();
+  }
+});

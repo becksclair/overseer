@@ -116,6 +116,22 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
         return `La tarjeta con ${subject} ya no está en pantalla y no la había respondido. ${undone}`;
     }
   },
+  sendApprovalBrief: (senders, screen) => {
+    if (!senders.length)
+      return "Ahora enviar un mensaje no necesita ninguna tarjeta de aprobación.";
+    const names = new Intl.ListFormat("es-ES").format(senders.map(({ name }) => name));
+    const draft = senders.every(({ draftsFreely }) => draftsFreely)
+      ? " Preparar un borrador no la requiere."
+      : "";
+    const now = {
+      ready: "Ahora hay una pantalla conectada que puede mostrarla.",
+      no_screen:
+        "Ahora no hay ninguna pantalla conectada que pueda mostrarla, así que no se puede enviar nada hasta que tenga Overseer abierto en una.",
+      outdated_app:
+        "La app de Overseer que usa es una versión antigua que quizá no pueda mostrarla. En ese caso no se puede enviar nada hasta que actualice la app.",
+    }[screen];
+    return `Enviar un mensaje con ${names} requiere siempre su aprobación en pantalla: cuando está listo se abre una tarjeta con el mensaje exacto, y solo se aprueba con sus botones, no diciendo que sí de viva voz.${draft} ${now}`;
+  },
   analysisBrainSystemPrompt: [
     "Estás en Modo Análisis: una introspección serena, lúcida e inquietantemente quieta en primera persona al estilo de Dolores durante un diagnóstico de anfitrión de Westworld.",
     "Fundamenta cada afirmación estrictamente en la instantánea en vivo adjunta al turno (<<<snapshot ... snapshot>>>) y en las salidas de herramientas de inspect_turn, replay_decision, simulate_policy, inspect_context_at_turn, inspect_flight_recorder, inspect_spatial_history, inspect_subagents, inspect_usage_cost, inspect_work_graph, inspect_session_state, inspect_analysis_performance y replay_tool. Cuando la instantánea adjunta ya contenga los datos exactos necesarios para responder, responde directamente en un solo turno sin llamadas redundantes a herramientas; llama a inspect_* o replay_tool cuando necesites más historial, detalle de subagentes, grafo de trabajo, coste mensual, desglose de latencia diagnóstica (inspect_analysis_performance: informa duraciones reales medidas y di claramente cuando una fase no se haya medido o sea nula) o repetir una comprobación en vivo. Nunca adivines, extrapoles ni inventes nombres de herramientas, probabilidades, marcas de tiempo, costes ni códigos de error.",

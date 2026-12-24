@@ -118,6 +118,7 @@ import {
 } from "./main-runtime-computer-use.ts";
 import { validateDesktopAnalysisSelectMessage } from "./analysis-mode-ui.ts";
 import {
+  approvalFileRequestSchema,
   btwAskCommandSchema,
   btwCancelCommandSchema,
   isSafePluginAuthorizationUrl,
@@ -2020,6 +2021,7 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
           pluginApprovalCards: 1,
           messageApprovalCards: 1,
           chatApprovalCards: 1,
+          approvalFilePreviews: 1,
           draftCards: 1,
           reminderPauseCards: 1,
           reminderCreateCards: 1,
@@ -2077,6 +2079,12 @@ ipcMain.handle("control-send", (event, message) => {
     if (!parsed.success) return { sent: false, reason: "invalid side question request" };
     if (!record.identity || parsed.data.sessionId !== record.identity.sessionId)
       return { sent: false, reason: "side question session is stale" };
+    return sendControlFrame(record.socket, parsed.data);
+  }
+  if (message?.type === "approval.file.request") {
+    const parsed = approvalFileRequestSchema.safeParse(message);
+    if (!parsed.success || parsed.data.sessionId !== record.identity?.sessionId)
+      return { sent: false, reason: "The approval is no longer on screen." };
     return sendControlFrame(record.socket, parsed.data);
   }
   if (message?.type === "analysis-mode.select" || message?.type === "analysis-mode.action") {

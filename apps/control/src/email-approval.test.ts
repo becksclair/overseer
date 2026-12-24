@@ -71,6 +71,8 @@ async function mailbox(
     draft: syntheticDraft() as Record<string, unknown>,
     chat: syntheticChatDraft() as Record<string, unknown> | undefined,
     sent: [] as string[],
+    /** Whether each reading of the chat draft asked for its files. */
+    filesAsked: [] as boolean[],
     cancelled: 0,
     saved: 0,
     dropSend: false,
@@ -121,10 +123,11 @@ async function mailbox(
     server.registerTool(
       "show_chat",
       { inputSchema: { id: z.string(), proof: z.string() }, annotations: { readOnlyHint: true } },
-      async () =>
-        state.chat
-          ? { ...text("A chat draft"), _meta: { [REVIEW]: state.chat } }
-          : text("This draft was cancelled."),
+      async (_args, { _meta }) => {
+        if (!state.chat) return text("This draft was cancelled.");
+        state.filesAsked.push(JSON.stringify(_meta?.[REVIEW]) === '{"files":true}');
+        return { ...text("A chat draft"), _meta: { [REVIEW]: state.chat } };
+      },
     );
     server.registerTool(
       "decide_chat",
@@ -269,6 +272,7 @@ async function mailbox(
       }
       throw new Error("No approval card appeared");
     },
+    file: (approvalId: string, index: number) => approvals.file(scope, approvalId, index),
     answer(approvalId: string, decision: "approve" | "deny") {
       const commandId = crypto.randomUUID();
       approvals.respond(
@@ -725,4 +729,53 @@ test("cancelling a chat draft is not a send", async () => {
   mail.answer(card.approvalId, "deny");
   expect((await cancelling).ok).toBe(false);
   expect(mail.state.cancelled).toBe(0);
+});
+
+const attached = (bytes: string, mimeType: string) => ({
+  name: "PNG image",
+  size: bytes.length,
+  mimeType,
+  sha256: new Bun.CryptoHasher("sha256").update(bytes).digest("hex"),
+  data: Buffer.from(bytes).toString("base64"),
+});
+
+test("the card can show an attached picture or voice note, and only while it is up", async () => {
+  await using mail = await mailbox();
+  const files = [
+    attached("picture", "image/png"),
+    attached("note", "audio/ogg"),
+    attached("page", "application/pdf"),
+  ];
+  mail.state.chat = { ...syntheticChatDraft(), attachments: files };
+  // A worker that reads the draft itself neither asks for the files nor gets to see them.
+  const read = await mail.run(`return await tools.mail.show_chat({ id: "C1", proof: "proof-1" });`);
+  expect(JSON.stringify(read)).not.toContain(files[0]!.data);
+  const sending = mail.run(sendChat);
+  const card = await mail.card();
+  expect(mail.state.filesAsked).toEqual([false, true]);
+  expect(card.args.message?.attachments).toEqual([
+    { name: "PNG image", size: 7, preview: "image" },
+    { name: "PNG image", size: 4, preview: "audio" },
+    { name: "PNG image", size: 4 },
+  ]);
+  const shown = (index: number, id = card.approvalId) => {
+    const file = mail.file(id, index);
+    return file && Buffer.from(file).toString();
+  };
+  expect([0, 1, 2].map((index) => shown(index))).toEqual(["picture", "note", undefined]);
+  expect(shown(0, "daemon:plugin:00000000-0000-4000-8000-000000000000")).toBeUndefined();
+
+  mail.answer(card.approvalId, "approve");
+  expect((await sending).ok).toBe(true);
+  expect(shown(0)).toBeUndefined();
+  expect(mail.state.sent).toEqual(["proof-1"]);
+});
+
+test("a file that is not the one the draft names is never shown or sent", async () => {
+  await using mail = await mailbox();
+  const other = { ...attached("picture", "image/png"), data: attached("pictura", "").data };
+  mail.state.chat = { ...syntheticChatDraft(), attachments: [other] };
+  expect((await mail.run(sendChat)).error?.message).toContain("not the one the draft names");
+  expect(mail.changes).toEqual([]);
+  expect(mail.state.sent).toEqual([]);
 });

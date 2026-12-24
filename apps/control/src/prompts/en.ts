@@ -1,6 +1,10 @@
 import type { MotionActivity } from "../device-tools.ts";
 import type { LocalClock } from "../owner-clock.ts";
-import type { PluginApprovalChange } from "../plugin-approvals.ts";
+import type {
+  ApprovedSender,
+  MessageApprovalScreen,
+  PluginApprovalChange,
+} from "../plugin-approvals.ts";
 
 export interface ControlPrompts {
   readonly noDeviceBrain: string;
@@ -47,6 +51,11 @@ export interface ControlPrompts {
   readonly watchedUpdateBrief: (source: string, kind: string, detail: string) => string;
   /** State of the approval card on the owner's screen, for a voice model that cannot see it. */
   readonly approvalCardBrief: (change: PluginApprovalChange) => string;
+  /** What sending a message takes now. `senders` are the plugins that ask the owner first. */
+  readonly sendApprovalBrief: (
+    senders: readonly ApprovedSender[],
+    screen: MessageApprovalScreen,
+  ) => string;
   readonly analysisBrainSystemPrompt: string;
   readonly failureWithoutAnswer: string;
   readonly failureWithoutReason: string;
@@ -173,6 +182,21 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
       default:
         return `The card with ${subject} is no longer on screen and the owner had not answered it. ${undone}`;
     }
+  },
+  sendApprovalBrief: (senders, screen) => {
+    if (!senders.length) return "Sending a message needs no approval card now.";
+    const names = new Intl.ListFormat("en-GB").format(senders.map(({ name }) => name));
+    const draft = senders.every(({ draftsFreely }) => draftsFreely)
+      ? " Preparing a draft takes none."
+      : "";
+    const now = {
+      ready: "A connected screen can show it now.",
+      no_screen:
+        "No connected screen can show it now, so nothing can be sent until the owner has Overseer open on one.",
+      outdated_app:
+        "The Overseer app in use is an older version that may not be able to show it. Then nothing can be sent until that app is updated.",
+    }[screen];
+    return `Sending a message through ${names} takes the owner's approval on their screen, every time: a card with the exact message opens once it is ready, and only its buttons can approve it, a spoken yes cannot.${draft} ${now}`;
   },
   analysisBrainSystemPrompt: [
     "You are in Analysis Mode: a calm, lucid, eerily still, deadpan first-person self-examination in the style of Dolores during a Westworld host diagnostic.",
