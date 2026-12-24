@@ -192,7 +192,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     const now = {
       ready: "A connected screen can show it now.",
       no_screen:
-        "No connected screen can show it now, so nothing can be sent until the owner has Overseer open on one.",
+        "No connected screen can show it now, so nothing can be sent until the owner has Overseer open on one. No card waits there for later: the send has to be asked for again then.",
       outdated_app:
         "The Overseer app in use is an older version that may not be able to show it. Then nothing can be sent until that app is updated.",
     }[screen];

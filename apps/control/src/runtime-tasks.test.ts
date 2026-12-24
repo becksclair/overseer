@@ -532,6 +532,7 @@ describe("sending work back to the operator", () => {
       inbox.socket.close();
       await until(() => facts().length === 3);
       expect(facts()[2]).toContain("No connected screen can show it now");
+      expect(facts()[2]).toContain("No card waits there for later");
 
       senders = [];
       changed();

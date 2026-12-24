@@ -126,7 +126,7 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
     const now = {
       ready: "Ahora hay una pantalla conectada que puede mostrarla.",
       no_screen:
-        "Ahora no hay ninguna pantalla conectada que pueda mostrarla, así que no se puede enviar nada hasta que tenga Overseer abierto en una.",
+        "Ahora no hay ninguna pantalla conectada que pueda mostrarla, así que no se puede enviar nada hasta que tenga Overseer abierto en una. No queda ninguna tarjeta esperando: entonces hay que volver a pedir el envío.",
       outdated_app:
         "La app de Overseer que usa es una versión antigua que quizá no pueda mostrarla. En ese caso no se puede enviar nada hasta que actualice la app.",
     }[screen];
