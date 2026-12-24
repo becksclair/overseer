@@ -27,8 +27,9 @@ The synthetic file behind it has 120 records and 18,351 bytes. The line has 448 
 | `cancelled` | code   | It was stopped before it had an answer.                                                                                                                                            |
 | `unfiled`   | code   | It finished without filing. A tool that waited gets its plain text. In the background Kate is told that it finished and reads the text through the handle, because it can be long. |
 
-A result filed before a turn breaks off stands. A report that is too long, or that names another
-project, is refused with the reason, so the worker can correct it. Nothing is cut silently.
+A result filed before a turn breaks off stands. A report may have any length, and nothing is cut.
+One that lacks its evidence, or that names another project, is refused with the reason, so the worker
+can correct it.
 
 ## Who holds what
 

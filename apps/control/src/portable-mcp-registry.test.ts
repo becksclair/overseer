@@ -553,7 +553,9 @@ test.each(["{}", '{"key":"override"}'])(
             `<${tag} source="portable-mcp">{"status":"fixture-ready"}</${tag}>`,
           ]);
         } else {
-          expect(next!.toolOutputs).toEqual(["The tool failed"]);
+          expect(next!.toolOutputs).toEqual([
+            expect.stringContaining("arguments: Unrecognized key"),
+          ]);
           expect(server.requests).toBe(requests);
           expect(server.calls).toEqual([]);
         }

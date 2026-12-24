@@ -2208,16 +2208,20 @@ describe("brain tools", () => {
     ]);
   });
 
-  test("Pi's own tool errors and unserializable results reach the model as the fixed failure", async () => {
+  test("a refused argument is named without its value, and other failures stay fixed", async () => {
     const fixture = startCodexSseFixture();
     const transcripts = memoryTranscripts(fixture);
     const { operator } = await setup({ fixture, transcripts: transcripts.store });
-    const { binding, calls } = lookupTool(() => ({ kind: "result", count: 1n }));
+    const { binding: lookup, calls } = lookupTool(() => ({ kind: "result", count: 1n }));
+    // Checked by the adapter before Pi sees it, as a plugin worker's own tools are.
+    const checked = { ...lookup.tools[0]!, name: "checked", validateRawArguments: true as const };
+    const binding = { ...lookup, tools: [...lookup.tools, checked] };
     const events = await subscribe(operator);
     const prompts = [
       CALL,
       // Invalid arguments: Pi's validation error quotes everything the model sent.
       'call:lookup {"instanceId":"SECRET-ARG"}',
+      'call:checked {"instanceId":"SECRET-ARG"}',
       'call:missing {"note":"SECRET-ARG"}',
     ];
     for (const [index, text] of prompts.entries()) {
@@ -2225,9 +2229,17 @@ describe("brain tools", () => {
       await untilTerminal(events);
     }
     expect(calls).toHaveLength(1);
-    expect(fixture.requests.at(-1)?.toolOutputs).toEqual(Array(3).fill("The tool failed"));
+    const tag = `untrusted_data_${nonceIn(fixture.requests[0]!.instructions)}`;
+    const refused = (text: string) =>
+      expect.stringMatching(new RegExp(`^<${tag} source="daemon">".*${text}.*"</${tag}>$`));
+    expect(fixture.requests.at(-1)?.toolOutputs).toEqual([
+      "The tool failed",
+      refused("model: missing"),
+      refused("model: Invalid input"),
+      "The tool failed",
+    ]);
     expect(toolResults(transcripts).map((m) => [m.isError, m.details])).toEqual(
-      Array.from({ length: 3 }, () => [true, undefined]),
+      Array.from({ length: 4 }, () => [true, undefined]),
     );
     expect(JSON.stringify(toolResults(transcripts))).not.toContain("SECRET-ARG");
   });
