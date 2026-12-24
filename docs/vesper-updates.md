@@ -90,20 +90,20 @@ The command builds macOS and Android locally (and Linux x64 on `OVERSEER_LINUX_B
 Do this for every release, once `stable` is live and the Mac app has updated itself. Publishing never waits for it.
 
 ```sh
-~/Android/Sdk/emulator/emulator @Pixel_9a_Overseer_390 -read-only -no-snapshot -no-window &
+ANDROID_TMP=/var/tmp ~/Android/Sdk/emulator/emulator @Pixel_9a_Overseer_390 -read-only -no-snapshot -no-window -gpu swangle &
 bun run release:verify vX.Y.Z --serial emulator-5554 --mac <ssh-alias>
 adb -s emulator-5554 emu kill
 ```
 
-The tag must be the current stable release. Start the emulator exactly like this: with other flags, such as `-port`, checks can be skipped. Run the second command from any checkout on the host that has the emulator, with `OVERSEER_UPDATES_ORIGIN` configured there as above. Leave out `--mac` when that host is the Mac itself. Each check reports `PASSED`, `FAILED` or `SKIPPED` with the reason.
+The tag must be the current stable release. Start the emulator exactly like this. With `-port`, the checks cannot identify it and are skipped. Without `-gpu swangle`, emulator 37.2.5 draws with an old SwiftShader library that crashes while the app reopens after the calendar prompt. `-gpu host` avoids that crash too, but fails without a desktop session. If another emulator is already running, the new one takes the next serial, such as `emulator-5556`: check `adb devices` and use that one in both commands. Run the second command from any checkout on the host that has the emulator, with `OVERSEER_UPDATES_ORIGIN` configured there as above. Leave out `--mac` when that host is the Mac itself. Each check reports `PASSED`, `FAILED` or `SKIPPED` with the reason.
 
 - **Mac microphone grant** — The installed app has the released version, signing identity and main executable, its signature is valid, and macOS still grants it the microphone. This only reads. It never prompts, records, or restarts the app.
 - **Android release install** — The emulator has room for the APK, which is checked first. Android then holds the published bytes, and the app reaches its first screen.
 - **Android calendar consent** — Sharing starts off, Android asks only after opting in, denial keeps it off, a retry grants `READ_CALENDAR` and nothing else, the choice survives a relaunch, and opting out leaves Android's permission alone. The signed app cannot be enrolled without a server, so this uses a debug build of the released commit with a made-up offline enrollment.
 
-The exit status is 0 only when all three passed. It is 1 if any failed and 2 if none failed but any was skipped. A skipped check is unverified: say so in the release report, or fix the reason and run the command again.
+The exit status is 0 only when all three passed. It is 1 if any failed and 2 if none failed but any was skipped. An emulator that crashes during a check counts as skipped, because that says nothing about the app. A skipped check is unverified: say so in the release report, or fix the reason and run the command again.
 
-The command accepts only an `emulator-NNNN` serial, so it can never reach a phone. The emulator must run with `-read-only`, which discards everything the checks install and leaves the AVD as it was. Its changes go to the temporary directory, so keep several gigabytes free there. If `mise` cannot install the pinned Java on the host, set `MISE_JAVA_VERSION` to an installed Java 21.
+The command accepts only an `emulator-NNNN` serial, so it can never reach a phone. The emulator must run with `-read-only`, which discards everything the checks install and leaves the AVD as it was. Its changes go to `ANDROID_TMP`, so keep several gigabytes free there. Without that variable they go to `/tmp`, which is often held in memory. An emulator that crashes leaves its `emulator-*` files behind: delete the ones you created. If `mise` cannot install the pinned Java on the host, set `MISE_JAVA_VERSION` to an installed Java 21.
 
 ## First installation and verification
 

@@ -15,6 +15,14 @@ const mib = (bytes: number) => `${Math.round(bytes / MIB)} MiB`;
 /** The check could not run here. It proves nothing and is never reported as a pass. */
 export class Skipped extends Error {}
 
+/** Carry on with a fallback after an error, except when the check can no longer run at all. */
+const unlessSkipped =
+  <T>(fallback: T) =>
+  (error: unknown): T => {
+    if (error instanceof Skipped) throw error;
+    return fallback;
+  };
+
 /** The caller asked for a target this command must never touch. */
 export class RefusedTarget extends Error {}
 
@@ -66,31 +74,63 @@ export type Emulator = { adb: (args: string[], timeoutMs?: number) => Promise<st
  * target before anything is read from it. `-read-only` discards every change when it stops, which
  * keeps the AVD and anything another task left on it intact.
  */
-export async function openEmulator(serial: string, exec: Run = run): Promise<Emulator> {
+export async function openEmulator(
+  serial: string,
+  exec: Run = run,
+  startupMs = 30_000,
+): Promise<Emulator> {
   const adb = ["adb", "-s", requireEmulatorSerial(serial)];
   const console = async () =>
     (await exec([...adb, "emu", "avd", "discoverypath"], 10_000)).split(/\r?\n/)[0]!;
-  const instance = await console().catch((error) => {
-    throw error instanceof CommandFailed ? new Skipped(`${serial} is not running`) : error;
+
+  // An emulator that was just started reaches adb after a few seconds and describes itself later.
+  let problem: string | undefined;
+  const { instance, details } = await until(
+    async () => {
+      const path = await console().catch((error) => {
+        if (!(error instanceof CommandFailed)) throw error;
+      });
+      problem = path
+        ? "could not be identified as an emulator on this host. Start it without -port"
+        : "is not running";
+      const text = path ? await readFile(path, "utf8").catch(() => "") : "";
+      const identified = text
+        .split("\n")
+        .includes(`port.serial=${serial.slice("emulator-".length)}`);
+      return path && identified ? { instance: path, details: text } : undefined;
+    },
+    "the emulator",
+    { timeoutMs: startupMs, intervalMs: 500 },
+  ).catch((error) => {
+    throw problem ? new Skipped(`${serial} ${problem}`) : error;
   });
-  const details = await readFile(instance, "utf8").catch(() => "");
-  if (!details.split("\n").includes(`port.serial=${serial.slice("emulator-".length)}`))
-    throw new Skipped(`${serial} could not be identified as an emulator on this host`);
   if (!/^cmdline=.*"-read-only"/m.test(details))
     throw new Skipped(`${serial} must be started with -read-only so its AVD stays unchanged`);
 
+  const requireSameEmulator = async () => {
+    const current = await console().catch(() => {
+      throw new Skipped(`${serial} crashed or stopped answering, which says nothing about the app`);
+    });
+    if (current !== instance) throw new Error(`${serial} is a different emulator now`);
+  };
   const emulator: Emulator = {
     async adb(args, timeoutMs) {
-      if ((await console()) !== instance) throw new Error(`${serial} is a different emulator now`);
-      return await exec([...adb, ...args], timeoutMs);
+      await requireSameEmulator();
+      try {
+        return await exec([...adb, ...args], timeoutMs);
+      } catch (error) {
+        await requireSameEmulator();
+        throw error;
+      }
     },
   };
-  const booted = () => emulator.adb(["shell", "getprop", "sys.boot_completed"]).catch(() => "");
+  const booted = () =>
+    emulator.adb(["shell", "getprop", "sys.boot_completed"]).catch(unlessSkipped(""));
   await until(async () => (await booted()).trim() === "1", "boot", {
     timeoutMs: 180_000,
     intervalMs: 1_000,
-  }).catch(() => {
-    throw new Skipped(`${serial} did not finish booting`);
+  }).catch((error) => {
+    throw error instanceof Skipped ? error : new Skipped(`${serial} did not finish booting`);
   });
   return emulator;
 }
@@ -164,15 +204,43 @@ export function permissionPrompt(nodes: UiNode[]) {
   };
 }
 
-const labelled = (label: string | RegExp) => (nodes: UiNode[]) =>
-  nodes.find(({ text = "" }) => (typeof label === "string" ? text === label : label.test(text)));
+/** Android's "isn't responding" or "keeps stopping" dialog, which covers whatever is behind it. */
+export function errorDialog(nodes: UiNode[]) {
+  const button = (name: string) =>
+    nodes.find((node) => node["resource-id"] === `android:id/aerr_${name}`);
+  const wait = button("wait");
+  if (!wait && !button("close")) return undefined;
+  const title =
+    nodes.find((node) => node["resource-id"] === "android:id/alertTitle")?.text ??
+    "an app stopped working";
+  return { title, wait, overseer: /\bOverseer\b/.test(title) };
+}
+
+/** Android 16 reports the name of a web page's button as its text, and Android 17 as `content-desc`. */
+export const labelled = (label: string) => (nodes: UiNode[]) =>
+  nodes.find((node) => node.text === label || node["content-desc"] === label);
+
+/**
+ * The button that names the open Settings section. Android 16 reads out its label. Android 17 gives
+ * only the section's name, which the page also reports as a title that Android 16 leaves out.
+ */
+export function sectionButton(nodes: UiNode[]) {
+  const title = nodes.find((node) => node["resource-id"] === "settings-section-title")?.text;
+  return nodes.find(
+    ({ class: type, text }) =>
+      type === "android.widget.Button" &&
+      (text?.startsWith("Settings section, ") || (title && text === title)),
+  );
+}
+
+/** What a check was looking at when it gave up. */
+export function describe(nodes: UiNode[]): string {
+  if (!nodes.length) return "Android described no screen";
+  const names = nodes.map((node) => node.text || node["content-desc"]).filter(Boolean);
+  return `The screen belonged to ${nodes[0]!.package} and showed: ${names.join(" | ") || "no text"}`;
+}
 
 function ui(emulator: Emulator) {
-  const screen = async () =>
-    parseScreen(
-      await emulator.adb(["exec-out", "uiautomator", "dump", "/dev/tty"]).catch(() => ""),
-    );
-
   const tap = async (node: UiNode | undefined) => {
     const edges = /^\[(\d+),(\d+)\]\[(\d+),(\d+)\]$/
       .exec(node?.bounds ?? "")
@@ -184,21 +252,42 @@ function ui(emulator: Emulator) {
     await emulator.adb(["shell", "input", "tap", ...center]);
   };
 
+  /**
+   * What is on screen. A busy emulator can make Android's own interface miss a deadline, and its
+   * dialog then hides the app until someone answers it. The same dialog about Overseer is a failure.
+   */
+  const screen = async () => {
+    const dump = ["exec-out", "uiautomator", "dump", "/dev/tty"];
+    const nodes = parseScreen(await emulator.adb(dump).catch(unlessSkipped("")));
+    const dialog = errorDialog(nodes);
+    if (!dialog) return nodes;
+    if (dialog.overseer) throw new Error(`Android reports: ${dialog.title}`);
+    if (!dialog.wait) throw new Skipped(`the emulator is unhealthy: ${dialog.title}`);
+    await tap(dialog.wait);
+    return [];
+  };
+
   /** Wait for something on screen, turning down the unrelated prompts of a first launch. */
-  const find = <T>(what: string, pick: (nodes: UiNode[]) => T | undefined) =>
-    until(
-      async () => {
-        const nodes = await screen();
-        const prompt = permissionPrompt(nodes);
-        if (!prompt) return pick(nodes);
-        if (prompt.calendar) throw new Error("Android asked for the calendar without an opt-in");
-        // A dialog that is still opening has no button yet. The next look finds it.
-        if (prompt.deny?.bounds) await tap(prompt.deny);
-        return undefined;
-      },
-      what,
-      { timeoutMs: 60_000, intervalMs: 500 },
-    );
+  const find = async <T>(
+    what: string,
+    pick: (nodes: UiNode[]) => T | undefined | Promise<T | undefined>,
+  ) => {
+    let last: UiNode[] = [];
+    const look = async () => {
+      const nodes = await screen();
+      last = nodes;
+      const prompt = permissionPrompt(nodes);
+      if (!prompt) return await pick(nodes);
+      if (prompt.calendar) throw new Error("Android asked for the calendar without an opt-in");
+      // A dialog that is still opening has no button yet. The next look finds it.
+      if (prompt.deny?.bounds) await tap(prompt.deny);
+      return undefined;
+    };
+    const expired = `Timed out waiting for ${what}`;
+    return await until(look, what, { timeoutMs: 60_000, intervalMs: 500 }).catch((error: Error) => {
+      throw error.message === expired ? new Error(`${expired}. ${describe(last)}`) : error;
+    });
+  };
 
   return { screen, tap, find };
 }
@@ -229,7 +318,8 @@ export async function checkReleaseInstall(
   if (/^\s*versionName=(\S+)/m.exec(info)?.[1] !== release.version)
     throw new Error(`The installed app does not report version ${release.version}`);
 
-  const pid = () => emulator.adb(["shell", "pidof", RELEASE_APPLICATION_ID]).catch(() => "");
+  const pid = () =>
+    emulator.adb(["shell", "pidof", RELEASE_APPLICATION_ID]).catch(unlessSkipped(""));
   await launch(emulator, `${RELEASE_APPLICATION_ID}/.MainActivity`);
   const started = await pid();
   await ui(emulator).find("the first screen of the release", (nodes) =>
@@ -290,6 +380,9 @@ export function calendarState(setting: CalendarSetting | undefined): string | un
   return `sharing ${setting.checked ? "on" : "off"}, permission ${permission}`;
 }
 
+const calendarSwitch = (nodes: UiNode[]) =>
+  nodes.find((node) => node["resource-id"] === "call-calendar-enabled");
+
 /** Work through the real calendar opt-in on a debug build with a made-up offline enrollment. */
 export async function checkCalendarConsent(
   emulator: Emulator,
@@ -327,29 +420,44 @@ export async function checkCalendarConsent(
 
   const openSetting = async () => {
     await launch(emulator, ANDROID_DEBUG_MAIN_ACTIVITY);
-    for (const label of ["Settings", /^Settings section, /, "During calls"])
-      await tap(await find(`"${label}"`, labelled(label)));
+    const steps = [
+      { what: "Settings", pick: labelled("Settings") },
+      { what: "the list of Settings sections", pick: sectionButton },
+      { what: "During calls", pick: labelled("During calls") },
+    ];
+    for (const [index, { what, pick }] of steps.entries()) {
+      const next = steps[index + 1]?.pick;
+      const opened = next ?? calendarSwitch;
+      // A first-launch prompt that opens just before a tap swallows it, so tap again after a while.
+      // The last tap is never repeated, because by then it could land on the calendar switch.
+      let tapAt = 0;
+      await find(`${what} to open`, async (nodes) => {
+        if (opened(nodes)) return true;
+        const control = pick(nodes);
+        if (control && performance.now() >= tapAt) {
+          await tap(control);
+          tapAt = next ? performance.now() + 10_000 : Infinity;
+        }
+        return undefined;
+      });
+    }
   };
   const expectState = async (when: string, expected: string) => {
     let last: string | undefined;
     await until(
       async () => {
-        const setting = await evaluate(emulator, CALENDAR_SETTING).catch(() => undefined);
+        const setting = await evaluate(emulator, CALENDAR_SETTING).catch(unlessSkipped(undefined));
         last = calendarState(setting as CalendarSetting | undefined);
         return last === expected;
       },
       when,
       { timeoutMs: 20_000, intervalMs: 250 },
-    ).catch(() => {
+    ).catch((error) => {
+      if (error instanceof Skipped) throw error;
       throw new Error(`${when}: expected ${expected}, found ${last ?? "no settled answer"}`);
     });
   };
-  const toggle = async () =>
-    tap(
-      await find("the calendar switch", (nodes) =>
-        nodes.find((node) => node["resource-id"] === "call-calendar-enabled"),
-      ),
-    );
+  const toggle = async () => tap(await find("the calendar switch", calendarSwitch));
   const answerPrompt = async (answer: "allow" | "deny") => {
     const prompt = await until(
       async () => {
