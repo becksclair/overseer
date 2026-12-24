@@ -386,6 +386,19 @@ test("a card goes away with its screen or its request, and cannot be approved af
   }
 });
 
+test("after the owner has gone an email is not sent, and the job learns why", async () => {
+  for (const [screen, reason] of [
+    ["no_screen", "no connected screen"],
+    ["ready", "request this call belonged to is over"],
+  ] as const) {
+    await using mail = await mailbox();
+    Object.assign(mail.state, { current: false, ownerStays: false, screen });
+    expect((await mail.run(send)).error?.message).toContain(reason);
+    expect(mail.state.sent).toEqual([]);
+    expect(mail.changes).toEqual([]);
+  }
+});
+
 test("a card outlives the turn that asked, and the worker can then check but not act", async () => {
   await using mail = await mailbox();
   const sending = mail.run(`${send.replace(/^return /u, "const sent = ")}

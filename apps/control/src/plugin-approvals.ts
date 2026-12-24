@@ -176,10 +176,11 @@ export class PluginApprovals {
         });
         return approved;
       };
-      if (!valid()) return settle("over");
-      if (decision === "allow") return settle("approved");
+      if (decision === "allow") return settle(valid() ? "approved" : "over");
       const ready = this.#pending.has(session) ? "busy" : screen(withMessage);
-      if (ready !== "ready") return settle(ready);
+      // A job that goes on after a hang-up learns that the owner has no screen, not that it is over.
+      if (!signal.aborted && ready !== "ready") return settle(ready);
+      if (!valid()) return settle("over");
 
       const safePlugin = sanitizeApprovalLine(plugin, "plugin");
       const safeServer = sanitizeApprovalLine(server, "server");
