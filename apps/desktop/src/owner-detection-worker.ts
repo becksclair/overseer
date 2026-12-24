@@ -1,6 +1,6 @@
 import * as ort from "onnxruntime-web/wasm";
 import { DEFAULT_ONNX_WASM_PATH } from "./camera-affect-owner-gate.ts";
-import { FINDER_SIZE, finderInput, readFaces } from "./face-finder.ts";
+import { brighten, FINDER_SIZE, finderInput, readFaces } from "./face-finder.ts";
 import { DETECTOR_LIMIT } from "./owner-detector.ts";
 import { replyToRenderer } from "./owner-inference.ts";
 
@@ -30,11 +30,13 @@ self.addEventListener("message", async ({ data }: MessageEvent<Input>) => {
     if (canvas.width !== width) canvas.width = width;
     if (canvas.height !== height) canvas.height = height;
     context.drawImage(data.frame, 0, 0, width, height);
-    const input = finderInput(context.getImageData(0, 0, width, height).data, width, height);
+    const { data: rgba } = context.getImageData(0, 0, width, height);
+    const dark = brighten(rgba);
+    const input = finderInput(rgba, width, height);
     const outputs = await session.run({
       input: new ort.Tensor("float32", input, [1, 3, FINDER_SIZE, FINDER_SIZE]),
     });
-    const faces = readFaces(
+    const { faces, faint } = readFaces(
       outputs as Parameters<typeof readFaces>[0],
       width,
       height,
@@ -47,7 +49,7 @@ self.addEventListener("message", async ({ data }: MessageEvent<Input>) => {
       transform.c *= scale;
       transform.d *= scale;
     }
-    replyToRenderer({ faces });
+    replyToRenderer({ faces, ...(dark ? { faint } : {}) });
   } catch {
     replyToRenderer("model" in data ? null : false);
   } finally {

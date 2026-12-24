@@ -11,6 +11,8 @@ const HEADS = "object_tracking_vittrack_2023sep.onnx";
 
 interface Localization {
   faces: readonly (FoundFace | DetectedFace)[];
+  /** Places in a dark picture that may be a face. They are never compared or followed. */
+  faint?: readonly FaceBox[];
   /** Where the face of the followed head is, null while it is out of sight. */
   head?: FaceBox | null;
   /** The face is covered, and `head` is where it was before that. */
@@ -42,9 +44,12 @@ function send<Result>(
 
 /** Both models look at the same picture at the same time. */
 export function createOwnerDetector(): OwnerDetector {
-  const finder = createInferenceWorker<{ faces: FoundFace[] }>("owner-detection-worker", {
-    model: FACES,
-  });
+  const finder = createInferenceWorker<{ faces: FoundFace[]; faint?: FaceBox[] }>(
+    "owner-detection-worker",
+    {
+      model: FACES,
+    },
+  );
   const follower = createInferenceWorker<{ head?: FaceBox | null }>("head-following-worker", {
     model: HEADS,
   });
