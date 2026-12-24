@@ -19,6 +19,7 @@ import {
   createTandemPicker,
   createToolIntentJudge,
   createBackgroundJudge,
+  createLastWordsJudge,
   createDecisionsClassifier,
   createJobJudge,
   createNarrationJudge,
@@ -1150,6 +1151,7 @@ async function startDaemon(
       if (!voice) throw new Error("Operator runtime is not ready");
       await voice.handleOpenAiFunctionCall(call);
     },
+    judgeLastWords: createLastWordsJudge(decisions),
     onRequestDropped: (request) => voice?.handleLastWordsDropped(request),
     onSidebandReconnected: (call) => voice?.handleOpenAiSidebandReconnected(call),
     desktopMode: (sessionId, providerSessionId) => voice?.desktopMode(sessionId, providerSessionId),

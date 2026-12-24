@@ -1446,6 +1446,10 @@ export class ReminderClock {
     return result;
   }
 
+  now(): number {
+    return this.#now();
+  }
+
   /** Saves what `ReminderStore.saveOnce` does, on this clock. */
   saveOnce(reminder: Parameters<ReminderStore["saveOnce"]>[0]) {
     const now = this.#now();

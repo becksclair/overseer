@@ -18,7 +18,7 @@ const vet = {
   title: "Call the vet",
   dueAt: "2030-01-03T18:00:00+01:00",
   timezone: "Europe/Madrid",
-  otherTime: null as string | null,
+  settledBy: "at six this evening" as string | null,
 };
 
 function open(path = ":memory:") {
@@ -43,6 +43,11 @@ test("says what it saved in the owner's own time", () => {
   expect(clock.list().reminders).toMatchObject([
     { title: "Call the vet", kind: "once", dueAt: "2030-01-03T17:00:00.000Z" },
   ]);
+});
+
+test("a bare hour is enough when only one of the two is still ahead", () => {
+  const { save } = open();
+  expect(save({ ...vet, settledBy: null })).toMatchObject({ saved: true });
 });
 
 test("a retry of the same request saves one reminder", () => {
@@ -81,11 +86,17 @@ test.each([
   ["a repeat", { cron: "0 18 * * *" }, "cron"],
   ["no title", { title: " " }, "Nothing was saved"],
   [
-    "a time that could be another one",
-    { otherTime: "2030-01-04T06:00:00+01:00" },
-    "Thursday, 3 January 2030 at 18:00 or Friday, 4 January 2030 at 06:00",
+    "a bare hour that comes round twice today",
+    { dueAt: "2030-01-04T08:00:00+01:00", settledBy: null },
+    "Friday, 4 January 2030 at 08:00 or Friday, 4 January 2030 at 20:00",
   ],
-  ["no word on whether another time fits", { otherTime: undefined }, "otherTime"],
+  [
+    "the later half of the day picked for a bare hour",
+    { dueAt: "2030-01-04T20:00:00+01:00", settledBy: null },
+    "at 08:00 or",
+  ],
+  ["a bare hour that has passed", { dueAt: "2030-01-03T05:00:00+01:00", settledBy: null }, "It is"],
+  ["no word on what settles the time", { settledBy: undefined }, "settledBy"],
 ])("saves nothing for %s and says why", (_name, change, reason) => {
   const { clock, save } = open();
   const result = save({ ...vet, ...change });
@@ -160,7 +171,12 @@ test.each(["desktop", "android"] as const)(
         outside ? { trustTier: "external_phone", authState: "external_public" } : undefined,
       )!;
     const dueAt = `${new Date(Date.now() + 86_400_000).toISOString().slice(0, 19)}Z`;
-    const args = { title: "Call the vet", dueAt, timezone: "UTC", otherTime: null };
+    const args = {
+      title: "Call the vet",
+      dueAt,
+      timezone: "UTC",
+      settledBy: "tomorrow at this time",
+    };
     const tryIt = async (tools: ReturnType<typeof bind>) => ({
       offered: tools.tools.some(({ name }) => name === saveReminderTool.name),
       result: await tools.invoke(saveReminderTool.name, args, { toolCallId: "save" }),
