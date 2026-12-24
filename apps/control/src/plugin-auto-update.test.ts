@@ -426,6 +426,14 @@ test("a call that starts during the download still stops the swap", async () => 
   expect(w.invalidated).toEqual([]);
 });
 
+const review = { tool: "show_draft", arguments: ["id"], digest: "digest" };
+
+const describeTool = (name: string) => ({
+  name,
+  inputSchema: { type: "object" },
+  ...(name === "send_draft" && { _meta: { "heliasar/message-review": review } }),
+});
+
 /** An MCP server with one `send` tool. */
 /** Serves the tools it is told to. Undefined means it is down. */
 function toolServer(tools: () => string[] | undefined = () => ["send"]): string {
@@ -446,7 +454,7 @@ function toolServer(tools: () => string[] | undefined = () => ["send"]): string 
               serverInfo: { name: "test", version: "1" },
             }
           : body.method === "tools/list"
-            ? { tools: names.map((name) => ({ name, inputSchema: { type: "object" } })) }
+            ? { tools: names.map(describeTool) }
             : { content: [{ type: "text", text: "sent" }] };
       return Response.json({ jsonrpc: "2.0", id: body.id, result });
     },
@@ -507,6 +515,37 @@ test("notices changed tools without a new version and keeps the last list of a s
   tools.notes = ["erase"];
   await w.run();
   expect(savedTools(w, "notes")).toEqual(["erase"]);
+});
+
+test("knows which plugins ask before they send, also from an older saved list or after an update", async () => {
+  const snapshots: PluginsSnapshot[] = [];
+  const w = workspace({ onChange: (snapshot) => void snapshots.push(snapshot) });
+  const mail = { plugin: "mail", server: "api" };
+  const servers = http(toolServer(() => ["send_draft"]));
+  await w.install("mail", { version: "1.0.0", servers });
+  await w.manager.setPermissionTier({ plugin: "mail", permissionTier: "allow_low_risk" });
+  await w.pool.listTools(mail);
+  const asks = [{ name: "mail", draftsFreely: true }];
+  expect(await w.manager.approvedSenders()).toEqual(asks);
+
+  // A list saved before sending was noted in it, of tools that have not changed.
+  const { toolsRevision, tools } = w.ledger.plugins.getCachedTools("mail", "api")!;
+  const older = tools.map(({ sendsMessage: _sends, ...tool }) => tool);
+  w.ledger.plugins.saveCachedTools("mail", "api", toolsRevision, older);
+  expect(await w.manager.approvedSenders()).toEqual([]);
+  const announced = snapshots.length;
+  await w.manager.refreshTools();
+  expect(await w.manager.approvedSenders()).toEqual(asks);
+  expect(snapshots).toHaveLength(announced + 1);
+
+  w.publish("mail", { version: "1.1.0", servers });
+  await w.update("mail");
+  while (!(await w.manager.approvedSenders()).length) await Bun.sleep(5);
+
+  await w.manager.setPermissionTier({ plugin: "mail", permissionTier: "ask" });
+  expect(await w.manager.approvedSenders()).toEqual([{ name: "mail", draftsFreely: false }]);
+  await w.manager.setPermissionTier({ plugin: "mail", permissionTier: "full_access" });
+  expect(await w.manager.approvedSenders()).toEqual([]);
 });
 
 test("checking for changed tools leaves a running subagent's connection alone", async () => {

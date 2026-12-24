@@ -16,6 +16,7 @@ public class ControlResumeTest {
         assertEquals(1, coPresence.getInt("pluginApprovalCards"));
         assertEquals(1, coPresence.getInt("messageApprovalCards"));
         assertEquals(1, coPresence.getInt("chatApprovalCards"));
+        assertEquals(1, coPresence.getInt("approvalFilePreviews"));
         assertEquals(1, coPresence.getInt("draftCards"));
 
         for (String provider : new String[]{"openai", "other"}) {

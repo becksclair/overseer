@@ -3556,12 +3556,10 @@ describe("control service", () => {
           singleUseNonce: card.singleUseNonce,
         },
       });
-      const first = await send("audio", { itemId: "wa-test", offset: 0 });
-      expect(JSON.stringify(first).length).toBeLessThan(256 * 1024);
-      const rest = await send("audio", { itemId: "wa-test", offset: first.audio.nextOffset });
-      expect(rest.audio.nextOffset).toBeUndefined();
       expect(
-        Buffer.concat([first, rest].map((part) => Buffer.from(part.audio.data, "base64"))),
+        await readParts(
+          async (offset) => (await send("audio", { itemId: "wa-test", offset })).audio,
+        ),
       ).toEqual(recording);
       recording = undefined;
       expect(await send("audio", { itemId: "wa-test", offset: 0 })).toMatchObject({
@@ -3828,6 +3826,19 @@ describe("mobile update activity", () => {
   });
 });
 
+/** Reads a file part by part. Each must cross a 10 KB/s line within Android's 5 second ping. */
+async function readParts(ask: (offset: number) => Promise<{ data?: string; nextOffset?: number }>) {
+  const parts: Buffer[] = [];
+  let offset: number | undefined = 0;
+  while (offset !== undefined) {
+    const { data = "", nextOffset } = await ask(offset);
+    expect(data.length).toBeLessThan(50_000);
+    parts.push(Buffer.from(data, "base64"));
+    offset = nextOffset;
+  }
+  return Buffer.concat(parts);
+}
+
 test("Apparition binds reads and approval-gated clicks to the connected desktop after a turn", async () => {
   const id = crypto.randomUUID();
   const target = { plugin: "apparition", server: "apparition" };
@@ -3922,6 +3933,109 @@ test("Apparition binds reads and approval-gated clicks to the connected desktop 
     ]);
   } finally {
     inbox.socket.close();
+    await service.close();
+  }
+});
+
+test("an attached file reaches the app that shows its card, in parts, and no other", async () => {
+  const picture = crypto.getRandomValues(new Uint8Array(200_000));
+  const file = { name: "PNG image", size: picture.length };
+  const service = createControlService({
+    prepareSession: async () => ({ commit() {}, rollback() {} }),
+    authenticate: () => ({ kind: "admin" }),
+    apparition: {
+      callReadOnlyTool: async () => Promise.reject(new Error("Unused")),
+      async callTool(server, name, args, options) {
+        await options?.authorize?.({
+          ...server,
+          tool: { name, inputSchema: {} },
+          arguments: args as Record<string, unknown>,
+          decision: "require_approval",
+          permissionTier: "ask",
+          message: {
+            kind: "chat",
+            service: "WhatsApp",
+            recipient: { kind: "person", name: "Mara" },
+            text: "",
+            attachments: [{ ...file, preview: "image" }],
+            hiddenCharacters: false,
+          },
+          files: new Map([[0, picture]]),
+        });
+        throw new Error("Not sent");
+      },
+    },
+  });
+  const base = `127.0.0.1:${service.port}`;
+  const open = async (clientId: string, sessionId: string, capabilities = {}) => {
+    const inbox = await SocketInbox.open(`ws://${base}/v1/control`, { "x-client-id": clientId });
+    inbox.socket.send(
+      JSON.stringify({
+        type: "start",
+        sessionId,
+        owner: "desktop",
+        provider: "openai",
+        actionApprovalCards: 1,
+        pluginApprovalCards: 1,
+        messageApprovalCards: 1,
+        chatApprovalCards: 1,
+        ...capabilities,
+      }),
+    );
+    const { connectionEpoch } = await inbox.next("session");
+    const show = async () => {
+      void fetch(`http://${base}/v1/plugins/apparition/scene`, {
+        method: "POST",
+        headers: {
+          "x-session-id": sessionId,
+          "x-client-id": clientId,
+          "x-connection-epoch": String(connectionEpoch),
+        },
+        body: JSON.stringify({
+          id: "12345678-1234-4123-8123-123456789abc",
+          revision: 1,
+          type: "action",
+          itemId: "one",
+          actionId: "play",
+        }),
+      }).catch(() => undefined);
+      let card;
+      do {
+        card = (await inbox.next("action.approval")).approval;
+      } while (!card);
+      return card;
+    };
+    const ask = async (approvalId: string, offset: number) => {
+      inbox.socket.send(
+        JSON.stringify({
+          type: "approval.file.request",
+          requestId: "one",
+          sessionId,
+          approvalId,
+          index: 0,
+          offset,
+        }),
+      );
+      return inbox.next("approval.file.response");
+    };
+    return { inbox, show, ask };
+  };
+  const current = await open("current", "session-1", { approvalFilePreviews: 1 });
+  const older = await open("older", "session-2");
+  try {
+    const card = await current.show();
+    expect(card.args.message.attachments).toEqual([{ ...file, preview: "image" }]);
+    // An older app refuses a card with a field that it does not know.
+    expect((await older.show()).args.message.attachments).toEqual([file]);
+
+    const received = await readParts((offset) => current.ask(card.approvalId, offset));
+    expect(received.equals(picture)).toBeTrue();
+    expect(await older.ask(card.approvalId, 0)).toMatchObject({
+      reason: "This file is no longer waiting for approval.",
+    });
+  } finally {
+    current.inbox.socket.close();
+    older.inbox.socket.close();
     await service.close();
   }
 });

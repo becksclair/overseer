@@ -11,6 +11,7 @@ import {
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/cfworker";
 import type { OutgoingMessage } from "@overseer/protocol";
 import { validateHeaderValue } from "node:http";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { preferLocalCamKontrol } from "./cam-kontrol-mcp.ts";
 import { protectText } from "./diagnostic-note.ts";
@@ -20,7 +21,9 @@ import {
   hintsWithoutSending,
   MessageReviewError,
   outgoingMessage,
+  REVIEW_WITH_FILES,
   sendReviewOf,
+  type ReviewedFiles,
 } from "./message-review.ts";
 import {
   containsOnePasswordReference,
@@ -141,6 +144,7 @@ function toCachedTool(tool: Tool, note?: string): CachedMcpTool {
     inputSchema: tool.inputSchema as Record<string, unknown>,
     ...(tool.outputSchema && { outputSchema: tool.outputSchema as Record<string, unknown> }),
     ...(annotations && Object.keys(annotations).length > 0 && { annotations }),
+    ...(canSendMessage(tool["_meta"]) && { sendsMessage: true }),
   };
 }
 
@@ -270,6 +274,8 @@ export type PortableMcpCallAuthorization = (invocation: {
   tainted?: boolean;
   /** The exact message this call would send, for the owner to read before approving. */
   message?: OutgoingMessage;
+  /** Its attached files that the card can show. They are never part of what a model reads. */
+  files?: ReviewedFiles;
   /** Says why the answer is no, so the model can report it instead of guessing. */
   refuse?: (reason: string) => void;
   signal?: AbortSignal;
@@ -455,12 +461,19 @@ export class PortableMcpPool {
   ): Promise<{ changed: boolean } | undefined> {
     if (this.hasActiveWork(id.plugin) || this.#replacements.has(id.plugin)) return undefined;
     return this.#trackWork(id.plugin, async () => {
-      const before = this.#grants.get(id)?.toolsRevision;
-      const { toolsRevision } = await this.#ensureConnected(id, {
+      const saved = () => this.#stateStore.getCachedTools(id.plugin, id.server);
+      const before = saved();
+      await this.#ensureConnected(id, {
         forceRefreshCatalog: true,
         signal: options.signal,
       });
-      return { changed: toolsRevision !== before };
+      const after = saved();
+      // This version may also read more from an unchanged list than the one that saved it.
+      return {
+        changed:
+          after?.toolsRevision !== before?.toolsRevision ||
+          !isDeepStrictEqual(after?.tools, before?.tools),
+      };
     });
   }
 
@@ -918,7 +931,7 @@ export class PortableMcpPool {
     tool: Tool,
     args: Record<string, unknown>,
     signal: AbortSignal | undefined,
-  ): Promise<OutgoingMessage | undefined> {
+  ): Promise<ReturnType<typeof outgoingMessage> | undefined> {
     const review = sendReviewOf(tool["_meta"]);
     if (!review) return undefined;
     if ("instead" in review)
@@ -933,6 +946,7 @@ export class PortableMcpPool {
         {
           name: review.tool,
           arguments: Object.fromEntries(review.arguments.map((name) => [name, args[name]])),
+          _meta: REVIEW_WITH_FILES,
         },
         undefined,
         { timeout: this.#defaultCallTimeoutMs, ...(signal && { signal }) },
@@ -1021,7 +1035,7 @@ export class PortableMcpPool {
         ? "require_approval"
         : evaluatePluginToolPermission(tier, tool.annotations);
     const decision = permission(installation.permissionTier);
-    let message: OutgoingMessage | undefined;
+    let reviewed: ReturnType<typeof outgoingMessage> | undefined;
     if (options.authorize) {
       let refusal: string | undefined;
       let allowed = false;
@@ -1030,7 +1044,7 @@ export class PortableMcpPool {
       this.#clearIdleTimer(conn);
       try {
         if (decision === "require_approval" && !otherHints)
-          message = await this.#outgoingMessage(id, conn, rawTool, args.sent, options.signal);
+          reviewed = await this.#outgoingMessage(id, conn, rawTool, args.sent, options.signal);
         allowed = await options.authorize({
           plugin: id.plugin,
           server: id.server,
@@ -1038,7 +1052,7 @@ export class PortableMcpPool {
           arguments: structuredClone(args.shown),
           permissionTier: installation.permissionTier,
           decision,
-          ...(message && { message }),
+          ...reviewed,
           refuse: (reason) => {
             refusal = reason;
           },
@@ -1104,8 +1118,8 @@ export class PortableMcpPool {
     }
 
     // Once the owner has approved a message, stopping halfway would only hide whether it went out.
-    const signal = message ? undefined : options.signal;
-    const timeoutMs = message
+    const signal = reviewed ? undefined : options.signal;
+    const timeoutMs = reviewed
       ? MAX_CALL_TIMEOUT_MS
       : Math.min(
           MAX_CALL_TIMEOUT_MS,
@@ -1162,7 +1176,7 @@ export class PortableMcpPool {
         error instanceof Error ? error.message : String(error),
         files,
       );
-      if (message) {
+      if (reviewed) {
         throw new PortableMcpError(
           `Plugin MCP call "${toolName}" got no answer: ${reason}. The owner approved this message and it may or may not have been sent. Find out which before trying again.`,
         );

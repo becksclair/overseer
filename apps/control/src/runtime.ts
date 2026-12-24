@@ -727,12 +727,16 @@ export type OperatorRuntimeOptions = Omit<
       providerSessionId?: string;
       instruction: string;
     }): boolean;
-    /** The latest silent update about one watched thing; a newer one replaces it. */
+    /**
+     * The latest silent update about one watched thing; a newer one replaces it. `standing` marks a
+     * rule Overseer enforces, not outside data.
+     */
     noteWatch?(input: {
       voiceSessionId: string;
       providerSessionId: string;
       key: string;
       brief: string;
+      standing?: { whenSending?: string };
     }): boolean;
     bindVisualTurnGeneration?(input: {
       voiceSessionId: string;
@@ -5658,6 +5662,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           brief: controlPrompts(sessionLocale(change.sessionId)).approvalCardBrief(change),
         });
       },
+      onApprovalScreen: (sessionId) => {
+        const connection = openAiConnections.get(sessionId);
+        if (connection)
+          noteSendApproval(sessionId, connection).catch((error: unknown) =>
+            options.onError?.(error),
+          );
+      },
       onVoiceCallToolEvent: (event) =>
         note("voice_call.tool", { session: event.sessionId, ...event }),
       onCallCalendar:
@@ -7639,24 +7650,60 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     service.broadcastWorkGraphChanged(snapshot.sessionId, snapshot);
     updatePointerIndex(snapshot.sessionId);
   });
-  const notedPluginBriefs = new WeakMap<OpenAiConnection, string>();
+  const notedBriefs = {
+    plugins: new WeakMap<OpenAiConnection, string>(),
+    "send-approval": new WeakMap<OpenAiConnection, string>(),
+  };
   /** Marketplace checks change plugin state every hour. Tell a call only what it has not heard. */
-  function notePlugins(voiceSessionId: string, connection: OpenAiConnection, brief: string) {
-    if (notedPluginBriefs.get(connection) === brief) return;
+  function noteOnce(
+    key: keyof typeof notedBriefs,
+    voiceSessionId: string,
+    connection: OpenAiConnection,
+    brief: string,
+    standing?: { whenSending?: string },
+  ) {
+    if (notedBriefs[key].get(connection) === brief) return;
     const noted = options.openAiRealtime?.noteWatch?.({
       voiceSessionId,
       providerSessionId: connection.providerSessionId,
-      key: "plugins",
+      key,
       brief,
+      ...(standing && { standing }),
     });
-    if (noted) notedPluginBriefs.set(connection, brief);
+    if (noted) notedBriefs[key].set(connection, brief);
   }
+
+  /** Whether a message she is asked to send needs the owner at a screen, and if one is there. */
+  async function noteSendApproval(sessionId: string, connection: OpenAiConnection) {
+    if (!options.plugins) return;
+    const senders = await options.plugins.approvedSenders({
+      session: { isPhoneCallSession: isPhoneCallSessionId(sessionId) },
+    });
+    if (
+      closing ||
+      openAiConnections.get(sessionId) !== connection ||
+      connection.state !== "ready" ||
+      sessionTrustTier(sessionId) !== "owner" ||
+      (!senders.length && !notedBriefs["send-approval"].has(connection))
+    )
+      return;
+    const { sendApprovalBrief, blockedSendNote } = controlPrompts(sessionLocale(sessionId));
+    const screen = service.messageApprovalScreen(sessionId);
+    noteOnce("send-approval", sessionId, connection, sendApprovalBrief(senders, screen), {
+      ...(senders.length &&
+        screen !== "ready" && { whenSending: blockedSendNote(senders, screen) }),
+    });
+  }
+
   const unsubscribePlugins = options.plugins?.onChange((snapshot, brief) => {
     service.broadcastPluginsChanged(snapshot.fingerprint);
     for (const [voiceSessionId, connection] of openAiConnections) {
       if (connection.state !== "ready" || sessionTrustTier(voiceSessionId) !== "owner") continue;
+      noteSendApproval(voiceSessionId, connection).catch((error: unknown) =>
+        options.onError?.(error),
+      );
       if (!isPhoneCallSessionId(voiceSessionId)) {
-        notePlugins(voiceSessionId, connection, brief);
+        noteOnce("plugins", voiceSessionId, connection, brief);
         continue;
       }
       void options
@@ -7668,7 +7715,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             sessionTrustTier(voiceSessionId) !== "owner"
           )
             return;
-          notePlugins(voiceSessionId, connection, phoneCallBrief);
+          noteOnce("plugins", voiceSessionId, connection, phoneCallBrief);
         })
         .catch((error: unknown) => options.onError?.(error));
     }
@@ -9846,7 +9893,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (!hasEnabled) return;
     if (closing || openAiConnections.get(sessionId) !== connection || connection.state !== "ready")
       return;
-    notePlugins(sessionId, connection, brief);
+    noteOnce("plugins", sessionId, connection, brief);
   }
 
   async function enrichCall(
@@ -9866,6 +9913,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       enrichEnabledPlugins(sessionId, connection).catch((error: unknown) =>
         options.onError?.(error),
       ),
+      noteSendApproval(sessionId, connection).catch((error: unknown) => options.onError?.(error)),
     ]);
   }
 

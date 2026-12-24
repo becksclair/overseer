@@ -51,6 +51,7 @@ import {
   type ExternalOAuthCallback,
   type OAuthConnectSession,
 } from "./portable-mcp-oauth.ts";
+import type { ApprovedSender } from "./plugin-approvals.ts";
 import { evaluatePluginToolPermission, type PortableMcpPool } from "./portable-mcp-pool.ts";
 import {
   canonicalJson,
@@ -623,13 +624,35 @@ export class PluginManager {
     };
   }
 
+  /** The enabled plugins that must show the owner a message before they send it. */
+  async approvedSenders(
+    options: { session?: SessionChannelContext } = {},
+  ): Promise<ApprovedSender[]> {
+    const { stateStore } = this.options;
+    const { plugins } = await this.snapshot(options);
+    return plugins
+      .filter(
+        ({ name, enabled, permissionTier, mcpServers }) =>
+          enabled &&
+          permissionTier !== "full_access" &&
+          mcpServers.some((server) =>
+            stateStore.getCachedTools(name, server.name)?.tools.some((tool) => tool.sendsMessage),
+          ),
+      )
+      .map(({ name, displayName, permissionTier }) => ({
+        name: sanitizeBriefText(displayName || name, 48),
+        draftsFreely: permissionTier !== "ask",
+      }));
+  }
+
   async install(
     request: PluginInstallRequest,
     context: { allowLocalPaths: boolean },
   ): Promise<PluginsSnapshot> {
-    return this.#runSerialized(async () => {
-      const updating = "update" in request && request.update === true;
-      const plugin = await this.#install(updating ? { ...request, replace: true } : request, {
+    const updating = "update" in request && request.update === true;
+    let plugin!: string;
+    const installed = await this.#runSerialized(async () => {
+      plugin = await this.#install(updating ? { ...request, replace: true } : request, {
         allowLocalPaths: context.allowLocalPaths,
         ...(updating && {
           admit: (replacement: PluginReplacement) => {
@@ -641,6 +664,8 @@ export class PluginManager {
       this.options.stateStore.clearUpdate(plugin);
       return this.#emitChange();
     });
+    if (updating || request.replace) this.#warmTools(plugin).catch(() => undefined);
+    return installed;
   }
 
   /** Install or replace one package. Call only while holding the mutation queue. */

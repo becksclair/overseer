@@ -87,7 +87,7 @@ public class SecureCredentialPlugin extends Plugin {
         "ClientAck", "TaskSteer", "TaskCancel", "ApprovalRespond", "DraftRespond", "DraftEdit", "QuestionRespond",
         "SessionRelease", "SessionReset", "HistoryDeleteSession", "HistoryDeleteAll",
         "analysis-mode.set", "analysis-mode.select", "analysis-mode.action", "phone_inbox.request",
-        "btw.ask", "btw.cancel",
+        "btw.ask", "btw.cancel", "approval.file.request",
         "client.delivery.read", "client.delivery.ack", "client.late_outcome.retrieve", "client.command.lookup",
         "client.live_video.stats"
     );

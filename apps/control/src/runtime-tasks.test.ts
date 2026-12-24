@@ -18,6 +18,7 @@ import { OperatorUnavailableError } from "@overseer/operator-contract";
 import type { OperatorModelChoice } from "@overseer/protocol";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
 import { Ledger } from "./ledger.ts";
+import type { PluginManager } from "./plugin-manager.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import { PortableMcpPool, type PortableMcpCallAuthorization } from "./portable-mcp-pool.ts";
 import { startBoundSession, t3Ledger } from "./test-support.ts";
@@ -26,6 +27,7 @@ import { createOperatorRuntime } from "./runtime.ts";
 import { BRAIN_PROJECT_ID, brainFromEnvironment, OperatorDrivers } from "./operator-drivers.ts";
 import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operator/testing";
 import { encodeCoordinatorWorkerReport } from "./coordinator-worker-report.ts";
+import { controlPrompts } from "./prompts/index.ts";
 import { bundledPortablePluginRoots } from "./portable-plugins.ts";
 import {
   cleanUpRuntimeDatabases,
@@ -482,6 +484,87 @@ describe("sending work back to the operator", () => {
         await pool.close();
         ledger.close();
         rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  test("the voice knows whether sending needs a card and if a screen can show it now", async () => {
+    let senders = [{ name: "Fastmail", draftsFreely: true }];
+    const listeners: (() => void)[] = [];
+    const changed = () => listeners.forEach((listener) => listener());
+    const { openAiRealtime, inbox, close } = await voiceTask(
+      new FakeOperator(),
+      {
+        plugins: {
+          approvedSenders: async () => senders,
+          enabledVoiceBrief: async () => ({ hasEnabled: true, brief: "Fastmail is enabled" }),
+          onChange(listener: (snapshot: unknown, brief: string) => void) {
+            listeners.push(() => listener({ fingerprint: "synthetic" }, "Fastmail is enabled"));
+            return () => {};
+          },
+        } as unknown as PluginManager,
+      },
+      undefined,
+      {
+        actionApprovalCards: 1,
+        pluginApprovalCards: 1,
+        messageApprovalCards: 1,
+        chatApprovalCards: 1,
+      },
+    );
+    const told = () => openAiRealtime.watched.filter(({ key }) => key === "send-approval");
+    const facts = () => told().map(({ brief }) => brief);
+    /** What she is told again as she takes a message on. Nothing while a card can open. */
+    const whenSending = () => told().at(-1)?.standing?.whenSending;
+    try {
+      await until(() => facts().length === 1);
+      expect(facts()[0]).toContain(`through "Fastmail" needs the owner's approval`);
+      expect(facts()[0]).toContain("Preparing a draft takes no approval.");
+      expect(facts()[0]).toContain("A connected screen can show the card now.");
+      expect(whenSending()).toBeUndefined();
+
+      // A plugin with full access sends at once, so it leaves the fact.
+      senders = [{ name: "WhatsApp", draftsFreely: false }];
+      changed();
+      await until(() => facts().length === 2);
+      expect(facts()[1]).toContain('through "WhatsApp" needs');
+      expect(facts()[1]).not.toContain("draft");
+      changed();
+      await Bun.sleep(20);
+      expect(facts()).toHaveLength(2);
+
+      inbox.socket.close();
+      await until(() => facts().length === 3);
+      expect(facts()[2]).toContain(
+        'No message can go out through "WhatsApp" now, because no connected screen can show an approval card.',
+      );
+      expect(facts()[2]).toContain("No card waits for later");
+      expect(whenSending()).toContain("no connected screen can show one");
+      expect(facts()[2]).toContain("otherwise finds out only when the work ends");
+
+      senders = [];
+      changed();
+      await until(() => facts().length === 4);
+      expect(facts()[3]).toBe("No enabled plugin asks for approval to send a message now.");
+      expect(whenSending()).toBeUndefined();
+    } finally {
+      await close();
+    }
+  });
+
+  test.each(["en", "es-ES"] as const)(
+    "the approval fact reaches the voice whole in %s",
+    (locale) => {
+      // As long as `approvedSenders` lets a name be.
+      const senders = ["A", "B"].map((letter) => ({
+        name: letter.repeat(48),
+        draftsFreely: true,
+      }));
+      for (const screen of ["ready", "no_screen", "outdated_app"] as const) {
+        // `noteWatch` cuts a longer one, and the end says why it is worth telling the owner.
+        expect(
+          controlPrompts(locale).sendApprovalBrief(senders, screen).length,
+        ).toBeLessThanOrEqual(600);
       }
     },
   );

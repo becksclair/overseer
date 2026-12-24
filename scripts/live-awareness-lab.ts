@@ -22,6 +22,7 @@ import { cp, mkdir, open, readFile, rename, rm, writeFile } from "node:fs/promis
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { chromium, type Page } from "playwright-core";
+import { createAndroidCommand } from "../apps/android/src/control.ts";
 import { NOW_FOLLOWUP_NOTE_PATH } from "../apps/control/src/now-followup-tool.ts";
 import { PERSONAL_REFERENCE_NOTE_PATH } from "../apps/control/src/personal-reference-tool.ts";
 import type { VoiceLocale } from "../packages/protocol/src/index.ts";
@@ -61,6 +62,8 @@ export type LabDay = {
   chats: readonly SyntheticChat[];
   messages: readonly { chat: string; text: string; minutesAgo: number }[];
   memories: readonly LabMemory[];
+  /** She can also write to these chats. Each send asks for approval on a screen. */
+  sends?: true;
 };
 
 /**
@@ -214,6 +217,8 @@ export type LabCaller = {
   language: VoiceLocale;
   /** What was said before, for a call that starts in the middle of a conversation. */
   opening?: readonly Turn[];
+  /** The app that calls shows approval cards. Without it no screen is connected. */
+  screen?: true;
 };
 export type LabCall = Awaited<ReturnType<Lab["call"]>>;
 export type Lab = Awaited<ReturnType<typeof openLab>>;
@@ -270,8 +275,9 @@ export async function openLab(options: {
       unread: true,
       time: new Date(Date.now() - minutesAgo * 60_000).toISOString(),
     }));
-    const whatsapp = syntheticWhatsApp((tool, args) =>
-      whatsappAnswer(day.chats, messages, tool, args),
+    const whatsapp = syntheticWhatsApp(
+      (tool, args) => whatsappAnswer(day.chats, messages, tool, args),
+      { drafts: day.sends && day.chats },
     );
     closers.push(whatsapp.stop);
     const memory = await collective(home, day.memories);
@@ -428,13 +434,22 @@ export async function openLab(options: {
     let calendar = day.calendar;
     let shared = true;
     let shareCalendar: (() => void) | undefined;
+    let pendingCard: (() => { approve(): void } | undefined) | undefined;
+    const card = () => until("an approval card", 45_000, async () => pendingCard?.());
 
     return {
       home,
       changes,
       recallQueries: memory.queries,
       close,
+      drafts: whatsapp.drafts,
 
+      /** Waits until a card is on the owner's screen. */
+      card,
+      /** The owner taps the button that approves it. */
+      async approveCard() {
+        (await card()).approve();
+      },
       async setNote(note: Note, text: string, what: string, reaches: string[][]) {
         changed(note, what, reaches);
         await writeNote(note, text);
@@ -579,6 +594,12 @@ export async function openLab(options: {
             sessionId,
             voiceCallId,
             callCalendar: 1,
+            ...(caller.screen && {
+              actionApprovalCards: 1,
+              pluginApprovalCards: 1,
+              messageApprovalCards: 1,
+              chatApprovalCards: 1,
+            }),
             callDevice: { kind: "phone", name: "Lab phone", timeZone: zone },
           }),
         );
@@ -595,6 +616,20 @@ export async function openLab(options: {
             }),
           );
         shareCalendar();
+        pendingCard = () => {
+          const last = control.findLast(({ message }) => message.type === "action.approval");
+          const approval = last?.message.approval as { approvalId: string; taskId: string } | null;
+          if (!approval) return undefined;
+          const { approvalId, taskId } = approval;
+          const identity = { sessionId, provider: "openai", connectionEpoch: epoch } as const;
+          const decision = { approvalId, decision: "approve" };
+          return {
+            approve: () =>
+              socket.send(
+                JSON.stringify(createAndroidCommand(identity, "ApprovalRespond", decision, taskId)),
+              ),
+          };
+        };
 
         await writeFile(opening, JSON.stringify(caller.opening ?? []));
         const startedAt = Date.now();
@@ -655,6 +690,7 @@ export async function openLab(options: {
           },
           async hangUp() {
             shareCalendar = undefined;
+            pendingCard = undefined;
             await page.evaluate("window.__partner?.close()");
             const last = await evidenceNow();
             // The apps close their media first, so the provider can end the call before the daemon does.

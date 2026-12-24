@@ -162,6 +162,7 @@ import {
   publishUsageCall,
   createBtwControlClient,
   isPointInsideOrb,
+  createApprovalFiles,
   mountActionApprovalCard,
   analysisRequestElements,
   mountAnalysisCompanion,
@@ -1878,6 +1879,10 @@ function handleEvent(event: EventEnvelope, replay: boolean) {
   if (!replay) void refreshCatalog().catch(() => undefined);
 }
 
+const approvalFiles = createApprovalFiles({
+  send: (message) => Native.sendControl({ message: JSON.stringify(message) }),
+  sessionId: () => thread.identity?.sessionId,
+});
 const actionApprovalCard = mountActionApprovalCard(
   $("#action-approval-root"),
   async (pending, decision) => {
@@ -1893,6 +1898,7 @@ const actionApprovalCard = mountActionApprovalCard(
       throw error;
     }
   },
+  approvalFiles,
 );
 
 function receiveActionApproval(raw: unknown) {
@@ -1981,7 +1987,7 @@ async function onControlMessage(raw: string) {
     return;
   }
   if (phoneInboxClient.handleMessage(message)) return;
-  if (btwClient.handleMessage(message)) return;
+  if (btwClient.handleMessage(message) || approvalFiles.handleMessage(message)) return;
   if (
     message.type === "analysis-mode.select.result" ||
     message.type === "analysis-mode.action.result"

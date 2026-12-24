@@ -748,3 +748,56 @@ describe("Analysis Mode judgments", () => {
     expect(mock.bodies).toMatchObject([{ questions: [{ name: "recall" }] }]);
   });
 });
+
+const judgeSending = async (sends: { choice: string; confidence: number } | undefined) => {
+  const mock = answering([{ choice: "delegate", confidence: 0.97 }, ...(sends ? [sends] : [])]);
+  const classify = createDecisionsClassifier({ apiKey: "dummy-key", fetch: mock.fetcher });
+  let asked = false;
+  const intent = await classify({
+    dialogue: [{ role: "user", text: "Let Nora know I'm running late." }],
+    ...(sends && { onSendsMessage: () => (asked = true) }),
+  });
+  const [{ questions }] = mock.bodies as [{ questions: { name: string }[] }];
+  return { intent, asked, questions: questions.map(({ name }) => name) };
+};
+
+test("the judge says whether a turn asks for a message to go out, only when that matters", async () => {
+  const both = ["intent", "sends_message"];
+  expect(await judgeSending(undefined)).toEqual({
+    intent: "delegate",
+    asked: false,
+    questions: ["intent"],
+  });
+  for (const [choice, confidence, asked] of [
+    ["yes", 0.9, true],
+    ["yes", 0.6, false],
+    ["no", 0.95, false],
+  ] as const)
+    expect(await judgeSending({ choice, confidence })).toEqual({
+      intent: "delegate",
+      asked,
+      questions: both,
+    });
+
+  // Beside the question about today's plans, each answer goes to its own question.
+  for (const [settledBy, sends] of [
+    ["more", "yes"],
+    ["todays_plans", "no"],
+  ] as const) {
+    const mock = answering([
+      { choice: "delegate", confidence: 0.97 },
+      { choice: settledBy, confidence: 0.95 },
+      { choice: sends, confidence: 0.95 },
+    ]);
+    let asked = false;
+    const intent = await createDecisionsClassifier({ apiKey: "dummy-key", fetch: mock.fetcher })({
+      dialogue: [{ role: "user", text: "Let Nora know I'm running late." }],
+      ownerBriefingCovers: ["calendar"],
+      onSendsMessage: () => (asked = true),
+    });
+    expect(mock.bodies).toMatchObject([
+      { questions: [{ name: "intent" }, { name: "settled_by" }, { name: "sends_message" }] },
+    ]);
+    expect([intent, asked]).toEqual(settledBy === "more" ? ["delegate", true] : ["none", false]);
+  }
+});

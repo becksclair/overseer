@@ -11,6 +11,7 @@ import type {
 import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
 import { HIDDEN_CONTROL_CHARS, LINE_BREAK_CHARS } from "./approval-display.ts";
 import type { Ledger } from "./ledger.ts";
+import type { ReviewedFiles } from "./message-review.ts";
 import type { PortableMcpCallAuthorization } from "./portable-mcp-pool.ts";
 
 export const pluginApprovalPrefix = "daemon:plugin:";
@@ -48,6 +49,12 @@ const refusals: Record<Exclude<PluginApprovalOutcome, "approved">, string> = {
 /** Whether the owner's screen can show a card now or, if not, why the owner cannot be asked. */
 export type PluginApprovalScreen = "ready" | "no_screen" | "outdated_app" | "busy";
 
+/** The same for a message that is yet to be written, whatever card is up meanwhile. */
+export type MessageApprovalScreen = Exclude<PluginApprovalScreen, "busy">;
+
+/** A plugin that shows the owner each message before it sends one. */
+export type ApprovedSender = { name: string; draftsFreely: boolean };
+
 /** A card appearing or going, without its contents. */
 export type PluginApprovalChange = {
   sessionId: string;
@@ -60,6 +67,7 @@ export type PluginApprovalChange = {
 type Pending = {
   owner: DaemonToolOwner;
   card: PluginMcpApproval;
+  files: ReviewedFiles | undefined;
   current(): boolean;
   finish(outcome: PluginApprovalOutcome): void;
 };
@@ -121,6 +129,12 @@ export class PluginApprovals {
     return this.#current(owner)?.card;
   }
 
+  /** An attached file of the card this owner has on screen now. */
+  file(owner: DaemonToolOwner, approvalId: string, index: number): Uint8Array | undefined {
+    const pending = this.#current(owner);
+    return pending?.card.approvalId === approvalId ? pending.files?.get(index) : undefined;
+  }
+
   bind(
     scope: DaemonToolScope,
     current: () => boolean,
@@ -153,6 +167,7 @@ export class PluginApprovals {
       decision,
       tainted,
       message,
+      files,
       refuse,
       signal: callSignal,
     }) => {
@@ -268,6 +283,7 @@ export class PluginApprovals {
         this.#pending.set(session, {
           owner: scope,
           card,
+          files,
           current: () => lost() === undefined,
           finish,
         });

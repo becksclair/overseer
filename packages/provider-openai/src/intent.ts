@@ -109,6 +109,8 @@ export type TurnIntentRequest = {
   /** Receives the simple command a `desktop` turn asks for, when the judge is confident. */
   onLookupMode?: (mode: "ordinary" | "fresh" | "poll") => void;
   onDesktopPhrase?: (phrase: DesktopPhrase) => void;
+  /** Something stops messages from going out now. Called when this turn asks for one to be sent. */
+  onSendsMessage?: () => void;
   /**
    * Analysis Mode, the assistant's private diagnostic mode. `available` lets the turn ask to enter
    * it. `active` judges a turn spoken inside it, and `recall` a turn right after it that may ask
@@ -135,6 +137,26 @@ export type TurnClassifier = (
 ) => Promise<TurnIntent>;
 
 const DECISIONS_MODEL = "gpt-6-luna";
+
+/** Asked beside the intent while no message can go out, so that the caller hears of it in time. */
+const SENDS_MESSAGE: Question = {
+  name: "sends_message",
+  instructions:
+    "Does the user's last turn ask for a message or an email to go out to somebody, or accept an offer to send one?",
+  choices: [
+    {
+      value: "yes",
+      description:
+        "Wants somebody else to receive something in writing now: a message, an email or a reply, whatever words the user chose for it and whether or not the text is settled",
+    },
+    {
+      value: "no",
+      description:
+        "Anything else, including only reading or searching messages, only wording or keeping a draft, asking about one already sent, a reminder, a phone call, or deciding against sending",
+    },
+  ],
+};
+const SENDS_MESSAGE_MIN_CONFIDENCE = 0.75;
 
 /**
  * Asked beside the intent while the call holds today's plans. "Can you check whether..." reads as
@@ -496,6 +518,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       analysis,
       desktopPhrases,
       onDesktopPhrase,
+      onSendsMessage,
       onLookupMode,
       signal,
       onAnswer,
@@ -930,9 +953,13 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
               ]
             : []),
           ...(hasBriefedCalendar ? [SETTLED_BY] : []),
+          ...(onSendsMessage ? [SENDS_MESSAGE] : []),
         ],
         signal,
       );
+      const sends = onSendsMessage && additional.pop();
+      if (sends?.choice === "yes" && sends.confidence >= SENDS_MESSAGE_MIN_CONFIDENCE)
+        onSendsMessage?.();
       const settledBy = hasBriefedCalendar ? additional.pop() : undefined;
       const instant = desktopMode === "on" && desktopPhrases ? additional.shift() : undefined;
       const lookup = additional[0];

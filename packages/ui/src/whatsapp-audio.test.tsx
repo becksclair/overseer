@@ -83,8 +83,7 @@ afterEach(() => {
 const mountPlayer = () => {
   const load = Promise.withResolvers<AudioClip>();
   const view = mountComponent(AudioPlayer, {
-    item: item(),
-    audio: { attachmentId: "att_1" },
+    label: "audio from Nora",
     onLoad: () => load.promise,
   });
   view.element("whatsapp-audio__player").props.ref.current = { style: { setProperty() {} } };

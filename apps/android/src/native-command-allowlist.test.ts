@@ -23,6 +23,7 @@ test("Android native bridge admits only outbound control messages", async () => 
   expect(commandTypes).not.toContain('"analysis-mode.action.result"');
   expect(commandTypes).toContain('"btw.ask"');
   expect(commandTypes).toContain('"btw.cancel"');
+  expect(commandTypes).toContain('"approval.file.request"');
   expect(commandTypes).not.toContain('"btw.result"');
   expect(commandTypes).not.toContain('"btw.error"');
   expect(commandTypes).not.toContain('"analysis-mode.result"');
@@ -44,6 +45,7 @@ test("Android native bridge admits only outbound control messages", async () => 
   expect(iosCommands).not.toContain('"analysis-mode.action.result"');
   expect(iosCommands).toContain('"btw.ask"');
   expect(iosCommands).toContain('"btw.cancel"');
+  expect(iosCommands).toContain('"approval.file.request"');
   expect(iosCommands).toContain('"client.live_video.stats"');
   expect(iosCommands).not.toContain('"btw.result"');
   expect(iosCommands).not.toContain('"analysis-mode.result"');

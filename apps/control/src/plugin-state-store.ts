@@ -50,6 +50,8 @@ export const cachedMcpToolSchema = z.object({
   inputSchema: z.record(z.string(), z.unknown()),
   outputSchema: z.record(z.string(), z.unknown()).optional(),
   annotations: cachedMcpToolAnnotationsSchema.optional(),
+  /** It sends messages for the owner, who sees each one first unless the plugin has full access. */
+  sendsMessage: z.boolean().optional(),
 });
 export type CachedMcpTool = z.infer<typeof cachedMcpToolSchema>;
 

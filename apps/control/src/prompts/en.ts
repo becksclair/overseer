@@ -1,7 +1,11 @@
 import type { TimeUntil } from "../device-calendar.ts";
 import type { MotionActivity } from "../device-tools.ts";
 import type { LocalClock } from "../owner-clock.ts";
-import type { PluginApprovalChange } from "../plugin-approvals.ts";
+import type {
+  ApprovedSender,
+  MessageApprovalScreen,
+  PluginApprovalChange,
+} from "../plugin-approvals.ts";
 
 export interface ControlPrompts {
   readonly noDeviceBrain: string;
@@ -48,6 +52,16 @@ export interface ControlPrompts {
   readonly watchedUpdateBrief: (source: string, kind: string, detail: string) => string;
   /** State of the approval card on the owner's screen, for a voice model that cannot see it. */
   readonly approvalCardBrief: (change: PluginApprovalChange) => string;
+  /** Told as she takes on a message that cannot go out, once until that changes. */
+  readonly blockedSendNote: (
+    senders: readonly ApprovedSender[],
+    screen: Exclude<MessageApprovalScreen, "ready">,
+  ) => string;
+  /** What sending a message takes now. `senders` are the plugins that ask the owner first. */
+  readonly sendApprovalBrief: (
+    senders: readonly ApprovedSender[],
+    screen: MessageApprovalScreen,
+  ) => string;
   readonly analysisBrainSystemPrompt: string;
   readonly failureWithoutAnswer: string;
   readonly failureWithoutReason: string;
@@ -60,6 +74,12 @@ export interface ControlPrompts {
   readonly visualCaptureFailed: string;
   readonly visualNoActiveCapture: string;
 }
+
+/** Quoted: a plugin chooses its own name, and it stays a label in what she is told. */
+export const quotedNames = (locale: string, senders: readonly ApprovedSender[]) =>
+  new Intl.ListFormat(locale, { type: "disjunction" }).format(
+    senders.map(({ name }) => JSON.stringify(name)),
+  );
 
 export const EN_CONTROL_PROMPTS: ControlPrompts = {
   noDeviceBrain: "Overseer has no current conversation device.",
@@ -173,6 +193,32 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
         return `The card with ${subject} closed without an answer. ${undone}`;
       default:
         return `The card with ${subject} is no longer on screen and the owner had not answered it. ${undone}`;
+    }
+  },
+  blockedSendNote: (senders, screen) => {
+    const fact = {
+      no_screen:
+        "cannot go out for now: it needs the owner's approval on a card in the Overseer app, and no connected screen can show one",
+      outdated_app:
+        "may not be able to go out: it needs the owner's approval on a screen, and the Overseer app in use is an older version that may not show the card",
+    }[screen];
+    return `If the message just asked for goes through ${quotedNames("en-GB", senders)}, it ${fact}. If they have already heard that from you, there is nothing to add. If not, now is when it is of use to them. How you put it is up to you.`;
+  },
+  sendApprovalBrief: (senders, screen) => {
+    if (!senders.length) return "No enabled plugin asks for approval to send a message now.";
+    const names = quotedNames("en-GB", senders);
+    const draft = senders.every(({ draftsFreely }) => draftsFreely)
+      ? " Preparing a draft takes no approval."
+      : "";
+    const rule = (message: string) =>
+      `${message} needs the owner's approval on a screen: a card with the exact message opens there once it is ready. Only its buttons approve it, a spoken yes cannot.${draft}`;
+    switch (screen) {
+      case "ready":
+        return `${rule(`Every message through ${names}`)} A connected screen can show the card now.`;
+      case "no_screen":
+        return `No message can go out through ${names} now, because no connected screen can show an approval card. ${rule("Each one")} No card waits for later: once Overseer is open on a screen that can show it, the send has to be asked for again. The owner may not realise this when asking, and otherwise finds out only when the work ends.`;
+      case "outdated_app":
+        return `${rule(`Every message through ${names}`)} The Overseer app in use is an older version that may not be able to show the card. Then nothing can be sent until that app is updated.`;
     }
   },
   analysisBrainSystemPrompt: [

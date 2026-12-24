@@ -86,7 +86,12 @@ const pluginApprovalId = z
 const messageAddress = z.strictObject({ name: quotedText.optional(), email: quotedText });
 
 const messageAttachments = z.array(
-  z.strictObject({ name: quotedText, size: z.number().nonnegative().optional() }),
+  z.strictObject({
+    name: quotedText,
+    size: z.number().nonnegative().optional(),
+    /** The daemon holds this file for the card, which asks for it with `approval.file.request`. */
+    preview: z.enum(["image", "audio"]).optional(),
+  }),
 );
 
 const outgoingEmailSchema = z.strictObject({
@@ -145,7 +150,7 @@ export const pluginMcpApprovalSchema = z.strictObject({
     destructive: z.boolean(),
     /**
      * Only sent to a client that says it can show it: an email needs `messageApprovalCards` and a
-     * chat message `chatApprovalCards`.
+     * chat message `chatApprovalCards`. Attachments name a `preview` only with `approvalFilePreviews`.
      */
     message: outgoingMessageSchema.optional(),
   }),
@@ -160,10 +165,40 @@ export const actionApprovalControlMessageSchema = z.strictObject({
   approval: actionApproval.nullable(),
 });
 
+const approvalFileRequestId = z.string().trim().min(1).max(128);
+
+/** Asks for a file on the approval card that is on screen now, from `offset` on. */
+export const approvalFileRequestSchema = z.strictObject({
+  type: z.literal("approval.file.request"),
+  requestId: approvalFileRequestId,
+  sessionId: z.string().min(1).max(512),
+  approvalId: pluginApprovalId,
+  /** Its place in the message's attachments. */
+  index: z.number().int().nonnegative(),
+  offset: z.number().int().nonnegative(),
+});
+
+// Android closes its control socket on frames over 256 KiB, so a file arrives in parts.
+export const approvalFileResponseSchema = z.union([
+  z.strictObject({
+    type: z.literal("approval.file.response"),
+    requestId: approvalFileRequestId,
+    data: z.base64(),
+    nextOffset: z.number().int().positive().optional(),
+  }),
+  z.strictObject({
+    type: z.literal("approval.file.response"),
+    requestId: approvalFileRequestId,
+    reason: z.string().min(1),
+  }),
+]);
+
 export type CodingApproval = z.infer<typeof codingApproval>;
 export type PluginMcpApproval = z.infer<typeof pluginMcpApprovalSchema>;
 export type OutgoingEmail = z.infer<typeof outgoingEmailSchema>;
 export type OutgoingChat = z.infer<typeof outgoingChatSchema>;
 export type OutgoingMessage = z.infer<typeof outgoingMessageSchema>;
+export type ApprovalFileRequest = z.infer<typeof approvalFileRequestSchema>;
+export type ApprovalFileResponse = z.infer<typeof approvalFileResponseSchema>;
 export type ActionApproval = z.infer<typeof actionApproval>;
 export type ActionApprovalControlMessage = z.infer<typeof actionApprovalControlMessageSchema>;
