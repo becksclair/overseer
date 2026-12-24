@@ -77,7 +77,7 @@ const tokenize = (text: string, amounts: boolean) => [
     .replace(EXCLAIMED, (oh) => "_".repeat(oh.length))
     // The end of "it's" is not the letter S.
     .replace(/['’]\p{L}+/gu, (end) => " ".repeat(end.length))
-    .matchAll(/x-ray|\d+|\p{L}+|_+/giu),
+    .matchAll(/x[- ]?ray(?!\p{L})|\d+|\p{L}+|_+/giu),
 ];
 
 const digitOf = (token = "") => (/^\d$/u.test(token) ? Number(token) : DIGIT.get(token));
@@ -134,6 +134,8 @@ function numberAt(
   return used ? { digits: String(value), used } : undefined;
 }
 
+/** X-ray, Xray and "x ray" are one word. */
+const plain = (word: string) => word.toLowerCase().replace(/[\s-]/gu, "");
 const SPELLED_BY = /^(?:for|like|de|como)$/u;
 /**
  * The letters a word at `index` stands for: "RES", "uve doble", "eme de Madrid". The last of them
@@ -158,13 +160,11 @@ function lettersAt(
       : 0;
   const name = by ? (matches[index + used + by]?.[0] ?? "") : "";
   const letter = name.charAt(0).toUpperCase();
-  const spelled =
-    letters.length > 1
-      ? // "5WB for Bristol", but not "the PIN for Marta".
-        letter === letters.at(-1) && CAPITALS.test(name.charAt(0))
-      : /^\p{Lu}\p{Ll}/u.test(name) || letter === letters;
-  if (!spelled) return { letters, used };
-  return { letters, spelled: { letter, word: name.toLowerCase() }, used: used + by + 1 };
+  // "OK. For Marta, 4567" spells nothing. "The PIN for Marta" might.
+  const ended = letters.length > 1 && /[.!?]/u.test(between(matches[index]!.input, matches, index));
+  if (ended || !(/^\p{Lu}\p{Ll}/u.test(name) || (letter && letter === letters.at(-1))))
+    return { letters, used };
+  return { letters, spelled: { letter, word: plain(name) }, used: used + by + 1 };
 }
 
 /** The words she spelled letters with: "B for Bravo" has bravo for B. */
@@ -177,6 +177,9 @@ function spellingWords(said: string): Map<string, string> {
     }),
   );
 }
+
+/** The dots of a hesitation can come inside a code. The end of a sentence cannot. */
+const SENTENCE_END = /(?<!\.)[.!?](?!\.)/u;
 
 const signOf = (letter: string) => (letter === "O" ? "0" : letter);
 
@@ -243,13 +246,10 @@ function signsIn(
     if (codes && spelling?.spelled) {
       const { letters, spelled, used } = spelling;
       // "See you at nine. N for November, four five": the nine is no part of it.
-      if (index && /[.!?]\s/u.test(between(text, matches, index - 1))) end();
+      if (index && !capitals && SENTENCE_END.test(between(text, matches, index - 1))) end();
       include(index, used);
-      // An O may be a zero, and "C for Karl" may be either letter.
-      run.push({
-        sign: signOf(spelled.letter),
-        loose: spelled.letter !== letters || letters === "O",
-      });
+      // "C for Karl" may be either letter.
+      run.push({ sign: signOf(spelled.letter), loose: spelled.letter !== letters.at(-1) });
       capitals = true;
       index += used - 1;
       continue;
@@ -271,10 +271,14 @@ function signsIn(
       else end();
       continue;
     }
+    // "Cuatro o cinco" has no zero in it.
+    const or = match[0] === "o" && !spelling?.spelled && !touchesDigit(index);
+    const written = or
+      ? ""
+      : (spelling?.letters ?? (touchesDigit(index) ? tokens[index]!.toUpperCase() : ""));
     // The recogniser may take the letter for another and get the word right, or the reverse.
-    const heard =
-      (spelling?.letters ?? (touchesDigit(index) ? tokens[index]!.toUpperCase() : "")) +
-      (spelling?.spelled?.letter ?? spelledBy?.get(tokens[index]!) ?? "");
+    const word = spelling?.spelled?.letter ?? spelledBy?.get(plain(match[0])) ?? "";
+    const heard = written.endsWith(word) ? written : written + word;
     run.push(...[...heard].map((letter) => ({ sign: signOf(letter), loose: true })));
     if (spelling) index += spelling.used - 1;
     if (!heard.includes("O")) end();
@@ -339,8 +343,7 @@ export function writtenCodes(text: string, least = 4): string[] {
       });
       index += used - 1;
     } else if (!PASSED_OVER.test(word)) end();
-    // The dots of a hesitation can come inside a code. The end of a sentence cannot.
-    if (/(?<!\.)[.!?](?!\.)/u.test(between(spoken, matches, index))) end();
+    if (SENTENCE_END.test(between(spoken, matches, index))) end();
   }
   end();
   return [...new Set(codes)];

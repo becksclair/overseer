@@ -53,8 +53,10 @@ test("writes down a code as it was spoken", () => {
     ["5WB for Bristol, 2203, K7", "5WB2203K7"],
     ["Cinco, uve doble de Washington, be de Barcelona, dos dos, cero tres", "5WB2203"],
     ["Five, X for X-ray, two two zero three", "5X2203"],
-    ["El DNI de Marta, 12345678", "12345678"],
-    ["The PIN for Marta: 4567", "4567"],
+    ["Five X for X ray, two two zero three", "5X2203"],
+    ["5WV for Bravo, 2203K7", "5WB2203K7"],
+    ["MN for Mike 4408", "MM4408", "4408"],
+    ["El DNI de Marta, 12345678", "DNM12345678", "12345678"],
     ["The PIN for Nora: 4567", "PIN4567", "4567"],
     ["OK. For Marta, 4567", "4567"],
     ["300055866's your order number. MM 4408", "300055866", "MM4408", "4408"],
@@ -143,10 +145,19 @@ test("does not take a right code for a slip", () => {
     ["C for Carl, four five six seven", "C for Karl, 4567", "C4567"],
     ["K for Cate, four five six seven", "K for Kate, 4567", "K4567"],
     ["Five W, B for Bravo, two two, zero three", "5wb2203", "5WB2203"],
-    ["Five, X for X-ray, two two zero three", "5X2203", "5, X for Xray, 2203"],
+    ["Five, X for X-ray, two two zero three", "5X2203", "5, X for Xray, 2203", "5 x ray 2203"],
   ])
     for (const text of heard) expect(misread(said!, text)).toEqual([]);
-  expect(misread("B for Bravo, M for Mike, 408", "B for Bravo, M for Mike, 488")).toHaveLength(1);
+  for (const [said, ...heard] of [
+    ["B for Bravo, M for Mike, 408", "B for Bravo, M for Mike, 488"],
+    ["El código es cuatro cinco seis cero, o eso creo.", "El código es 456, o eso creo."],
+    ["B for Bravo, B for Bravo, four five six seven", "B for Bravo, 4567", "B4567"],
+    ["5WB for Bristol, 2203", "5WV2203", "5W2203"],
+    ["Three five... B for Bravo, seven seven one nine", "3B7719"],
+    ["M for Mike. T for Tango. Nine nine one four.", "T9914"],
+    ["Seven, O for Oscar, B for Bravo, four five six", "7B456"],
+  ])
+    for (const text of heard) expect(misread(said!, text)).toHaveLength(1);
 });
 
 const yes = () => true;
