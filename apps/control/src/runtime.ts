@@ -321,6 +321,7 @@ import {
 import { keypadDocRef, PhoneCallObservation } from "./phone-call-observation.ts";
 import { DEFAULT_IMAGE_FIT_MAX_BYTES, fitImage } from "./image-fit.ts";
 import { readPublicPdf } from "./public-web-pdf.ts";
+import { uploadReference } from "./worker-files.ts";
 import type { WorkGraphForegroundTaskInput } from "./work-graph.ts";
 
 type ActiveTask = TaskDispatch & {
@@ -4032,8 +4033,18 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         if (!sendable && closing) return;
         if (!sendable) result = { ...NOT_SENT, commandId: claimed.commandId };
       }
+      // A file the owner sends with her own words is named to the Brain, which can pass it on or
+      // open it. Its content decides nothing: it is shown only once the run has lost its tools.
+      const byReference =
+        operator &&
+        driverOf(operator.target) === "brain" &&
+        foregroundTools?.trigger === "user" &&
+        effectiveTrustTier === "owner" &&
+        !lookup &&
+        attachments!.length > 0;
+      const inline = attachments!.length > 0 && !byReference;
       let preparedAttachments: OperatorAttachment[] = [];
-      if (operator && !result && attachments!.length) {
+      if (operator && !result && inline) {
         try {
           preparedAttachments = await fitImageAttachments(
             attachments!,
@@ -4088,7 +4099,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               : undefined;
           try {
             const effectiveTrigger: DaemonToolTrigger | undefined = foregroundTools
-              ? attachments!.length
+              ? inline
                 ? "read-only"
                 : foregroundTools.trigger
               : undefined;
@@ -4104,7 +4115,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               !claimed.foregroundToolsClosed &&
               sessionTrustTier(claimed.sessionId) === currentTrustTier;
             const tools =
-              attachments!.length && driverOf(operator.target) === "brain"
+              inline && driverOf(operator.target) === "brain"
                 ? undefined
                 : admission &&
                   foregroundTools &&
@@ -4166,7 +4177,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               )
                 claimed.voiceTools = binding;
               result =
-                usageCall || tools || effort || readResults || currentTrustTier === "external_phone"
+                usageCall ||
+                tools ||
+                effort ||
+                readResults ||
+                byReference ||
+                currentTrustTier === "external_phone"
                   ? await operator.dispatch(cued, {
                       ...(readResults && { background: readResults }),
                       ...(usageCall && { usageCall }),
@@ -4174,6 +4190,17 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                         foregroundTools &&
                         !lookup && { standingInstructions: () => ownerRules(claimed.sessionId) }),
                       ...(binding && { tools: binding }),
+                      ...(byReference && {
+                        uploads: {
+                          files: attachments!.map(({ id, filename, mime, sizeBytes }) => ({
+                            reference: uploadReference(id),
+                            filename,
+                            mime,
+                            sizeBytes,
+                          })),
+                          open: () => fitImageAttachments(attachments!, true),
+                        },
+                      }),
                       ...(effort ? { effort } : {}),
                       ...(currentTrustTier === "external_phone"
                         ? { trustTier: "external_phone" as const }
@@ -11506,6 +11533,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     },
     /** Whether this session may hold what its background workers found. */
     canHoldWorkerResults: canPeekContext,
+    readUpload: (sessionId: string, id: string) => service.attachments.submitted(sessionId, id),
     /** A worker finished, was corrected or lost access to what it read. */
     workerResultsChanged(sessionId: string) {
       // A call that is still starting holds it and says it once she can be told.

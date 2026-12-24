@@ -129,12 +129,15 @@ function decode(bytes: Uint8Array) {
   }
 }
 
+function assertSize(bytes: number, limit: number) {
+  if (bytes > limit) throw new Refused(`It is too large to read: ${bytes} bytes, over ${limit}.`);
+}
+
 async function assertReadable(file: string, limit = MAX_FILE_BYTES) {
   const info = await stat(file);
   if (info.isDirectory()) throw new Refused(`This is a folder. Use ${FIND_FILES_TOOL_NAME}.`);
   if (!info.isFile()) throw new Refused("This is not a regular file.");
-  if (info.size > limit)
-    throw new Refused(`It is too large to read: ${info.size} bytes, over ${limit}.`);
+  assertSize(info.size, limit);
 }
 
 async function textOf(file: string, signal: AbortSignal) {
@@ -295,38 +298,70 @@ async function read(input: z.infer<typeof readSchema>, signal: AbortSignal) {
 /** A file Kate gave a plugin worker. The worker holds only the reference, never the bytes. */
 export type HandedFile = {
   ref: string;
+  name: string;
+  /** Where the file comes from, as the owner reads it on an approval card. */
   location: string;
   mime: string;
   bytes: number;
   base64: string;
 };
 
+const SCHEME = "overseer-file:";
 /** A reference as a whole argument, or as the content of a data URI. */
 const REFERENCE = /^\s*(data:[^,]*;base64,)?\s*(overseer-file:.*?)\s*$/is;
 
+/** Names a file the owner attached in the app, to Kate and to the worker she hands it to. */
+export const uploadReference = (id: string) => SCHEME + id;
+export type ReadUpload = (
+  id: string,
+) => Promise<{ filename: string; mime: string; bytes: Buffer } | undefined>;
+
+async function handUpload(id: string, limit: number, readUpload: ReadUpload | undefined) {
+  const upload = await readUpload?.(id);
+  if (!upload) throw new Refused("The owner attached no such file in this conversation.");
+  const { filename, mime, bytes } = upload;
+  assertSize(bytes.length, limit);
+  return {
+    name: filename,
+    location: `${filename} (attached in the app)`,
+    mime,
+    bytes,
+  };
+}
+
+async function handLocal(named: string, limit: number, signal: AbortSignal) {
+  const location = await realpath(expand(named));
+  await assertReadable(location, limit);
+  const bytes = await readFile(location, { signal });
+  return {
+    name: basename(location),
+    location,
+    mime: Bun.file(location).type.split(";")[0]!,
+    bytes,
+  };
+}
+
 /** Reads the files Kate names for a plugin worker, or says why one cannot be handed over. */
 export async function handFiles(
-  paths: readonly string[],
+  requested: readonly string[],
   signal?: AbortSignal,
+  readUpload?: ReadUpload,
 ): Promise<{ files: HandedFile[] } | { refused: string }> {
   const files: HandedFile[] = [];
   let left = MAX_FILE_BYTES;
-  for (const [index, named] of paths.entries()) {
+  for (const [index, named] of requested.entries()) {
     try {
-      const file = await withinLimit(READ_MS, signal, async (stop) => {
-        const location = await realpath(expand(named));
-        await assertReadable(location, left);
-        const bytes = await readFile(location, { signal: stop });
-        return {
-          ref: `overseer-file:${index + 1}`,
-          location,
-          mime: Bun.file(location).type.split(";")[0]!,
-          bytes: bytes.length,
-          base64: bytes.toString("base64"),
-        };
+      const upload = named.startsWith(SCHEME) && named.slice(SCHEME.length);
+      const { bytes, ...file } = await withinLimit(READ_MS, signal, (stop) =>
+        upload ? handUpload(upload, left, readUpload) : handLocal(named, left, stop),
+      );
+      files.push({
+        ref: upload ? named : `${SCHEME}${index + 1}`,
+        ...file,
+        bytes: bytes.length,
+        base64: bytes.toString("base64"),
       });
-      files.push(file);
-      left -= file.bytes;
+      left -= bytes.length;
     } catch (error) {
       return { refused: `"${named}" could not be handed over. ${explain(error)}` };
     }
@@ -339,8 +374,8 @@ export const handedFilesRule = (files: readonly HandedFile[]) =>
     "You were handed these files for this job:",
     // Quoted, because a file can carry any text in its name.
     ...files.map(
-      ({ ref, location, mime, bytes }) =>
-        `- ${ref} is ${JSON.stringify(basename(location))} (${mime}, ${bytes} bytes)`,
+      ({ ref, name, mime, bytes }) =>
+        `- ${ref} is ${JSON.stringify(name)} (${mime}, ${bytes} bytes)`,
     ),
     "You cannot open them. Where a tool takes a file's content in base64, give the reference as the whole value of that argument, even if the tool asks for nothing but base64. Overseer replaces it with the file's bytes when it makes the call.",
   ].join("\n");

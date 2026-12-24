@@ -68,6 +68,7 @@ import {
   workerFiles,
   workerFilesRule,
   type HandedFile,
+  type ReadUpload,
 } from "./worker-files.ts";
 
 export const LIST_PLUGINS_TOOL_NAME = "list_plugins";
@@ -155,7 +156,7 @@ const spawnAgentArgsSchema = z.strictObject({
     .max(10)
     .optional()
     .describe(
-      'Files on this computer that a plugin worker needs to pass on, such as a photo to send: absolute paths, or ones that start with "~/". Name only what the owner\'s request calls for. The worker gets a reference to each, and the plugin gets the file itself.',
+      'Files that a plugin worker needs to pass on, such as a photo to send. For a file on this computer give its absolute path, or one that starts with "~/". For a file the owner attached in the app give its reference, which starts with "overseer-file:". Name only what the owner\'s request calls for. The worker gets a reference to each, and the plugin gets the file itself.',
     ),
   profile: z
     .enum(SPAWN_PROFILE_IDS)
@@ -248,6 +249,8 @@ export type BrainSubagentCoordinatorOptions = {
    * anyone but the owner may not, and their workers answer in plain text as before.
    */
   allowResults?: (voiceSessionId: string) => boolean;
+  /** A file the owner attached in this session, for a plugin worker to pass on. */
+  readUpload?: (voiceSessionId: string, id: string) => ReturnType<ReadUpload>;
   /** The models this daemon has credentials for. Without it no profile can run. */
   brainChoices?: () => readonly BrainChoice[];
   unavailable?: ModelAvailability;
@@ -1480,7 +1483,9 @@ export class BrainSubagentCoordinator {
 
       let handed: HandedFile[] = [];
       if (input.files?.length) {
-        const result = await handFiles(input.files, parentSignal);
+        const result = await handFiles(input.files, parentSignal, async (id) =>
+          this.#options.readUpload?.(sessionId, id),
+        );
         if (isSpawnInvalidated() || !this.#filesResults(sessionId, sessionContext))
           return { kind: "denied" as const, reason: "Subagent spawn was cancelled." };
         if ("refused" in result) return { kind: "denied" as const, reason: result.refused };

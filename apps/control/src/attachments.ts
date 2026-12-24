@@ -178,12 +178,7 @@ export class AttachmentStore {
     await this.ready();
     const resolved = [] as Array<AttachmentMetadata & { dataBase64: string }>;
     for (const record of records) {
-      const bytes = await readFile(join(this.root, record.id));
-      if (
-        bytes.byteLength !== record.sizeBytes ||
-        createHash("sha256").update(bytes).digest("hex") !== record.sha256
-      )
-        throw new Error(`Attachment integrity check failed for ${record.id}`);
+      const bytes = await this.bytes(record);
       resolved.push({
         id: record.id,
         filename: record.filename,
@@ -194,6 +189,25 @@ export class AttachmentStore {
       });
     }
     return resolved;
+  }
+
+  /** A file the owner sent with a message of this session, exactly as they sent it. */
+  async submitted(sessionId: string, id: string) {
+    const record = this.ledger.attachmentRecord(id);
+    if (record?.sessionId !== sessionId || !record.boundCommandId) return undefined;
+    await this.ready();
+    const { filename, mime } = record;
+    return { filename, mime, bytes: await this.bytes(record) };
+  }
+
+  private async bytes(record: AttachmentRecord) {
+    const bytes = await readFile(join(this.root, record.id));
+    if (
+      bytes.byteLength !== record.sizeBytes ||
+      createHash("sha256").update(bytes).digest("hex") !== record.sha256
+    )
+      throw new Error(`Attachment integrity check failed for ${record.id}`);
+    return bytes;
   }
 
   /** Runs at startup and after each session deletion. It never fails its caller. */
