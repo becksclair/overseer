@@ -68,7 +68,7 @@ type InvalidCursor = {
   lookup?: string;
 };
 type ProposalIssue = Rejection | InvalidCursor | { childAndHandle: true };
-type Correction = ProposalIssue | "report" | "stalled" | "complete" | "unfinished";
+type Correction = ProposalIssue | "report" | "stalled" | "limit" | "complete" | "unfinished";
 
 // Use fixed host text only. Never copy a rejected value, name or ID into an instruction.
 const visualReport =
@@ -103,9 +103,12 @@ function windowNote(failure: WindowFailure) {
 function correctionNote(correction: Correction, image: boolean, failure?: WindowFailure) {
   const visual = image ? visualReport : failure ? " " + windowNote(failure) : "";
   const prose = " Use brief plain language. Omit JSON, field names, tool names, IDs and links.";
-  if (correction === "stalled")
+  if (correction === "stalled" || correction === "limit")
     return (
-      "A repeated step was withheld. None of that proposal ran. Your reply goes to the owner. No more tools. Write only a message beginning with [observed]. Address each requested outcome separately. State confirmed results directly and what is missing or still blocked. Do not claim completion of any unverified step. A file already listed is present under that exact name, even if the owner dictated its punctuation as words. Limit missing items to the checked location. An incomplete listing, filtered search or refusal alone cannot establish absence." +
+      (correction === "stalled"
+        ? "A repeated step was withheld. None of that proposal ran."
+        : "This request has used all its steps.") +
+      " Your reply goes to the owner. No more tools. Write only a message beginning with [observed]. Address each requested outcome separately. State confirmed results directly and what is missing or still blocked. Do not claim completion of any unverified step. A file already listed is present under that exact name, even if the owner dictated its punctuation as words. Limit missing items to the checked location. An incomplete listing, filtered search or refusal alone cannot establish absence." +
       prose +
       visual
     );
@@ -421,6 +424,13 @@ function submittedPanel(name: string, data: unknown) {
     (filePanelSubmitted === "save" || filePanelSubmitted === "open")
   )
     return filePanelSubmitted;
+}
+
+// An alert closes with the answer to it. Without its words, the input that opened it looks as if
+// it did nothing, and gets tried again.
+function shownAlert(data: unknown) {
+  const { alertShown } = (data ?? {}) as { alertShown?: unknown };
+  if (typeof alertShown === "string" && !SECRET_TOKEN.test(alertShown)) return alertShown;
 }
 
 function reportedEffect(name: string, data: unknown) {
@@ -1002,6 +1012,7 @@ type PriorStep = (NonNullable<ReturnType<typeof actionAttempt>> | FileStep) &
     controls?: (string | null)[];
     enteredSaveName?: string;
     filePanelSubmitted?: "save" | "open";
+    alertShown?: string;
   };
 type VerifiedInput = {
   input: string;
@@ -2573,6 +2584,7 @@ class StepHistory {
                 (step) =>
                   step.enteredSaveName ||
                   step.filePanelSubmitted ||
+                  step.alertShown ||
                   ("entryType" in step && step.fileName) ||
                   (step.effect === "unknown" &&
                     (step.input === "rename_file" || step.input === "move_file")) ||
@@ -2938,6 +2950,7 @@ export class ObservationRun {
         ...attempt,
         enteredSaveName: frame.enteredSaveName,
         filePanelSubmitted: submittedPanel(frame.original.name, frame.data),
+        alertShown: shownAlert(frame.data),
         control: frame.control,
         controls: frame.controls?.some(Boolean) ? frame.controls : undefined,
         captured: !!frame.image,
@@ -3083,7 +3096,10 @@ export class ObservationRun {
           correction = "complete";
       }
       const reportOnly =
-        correction === "report" || correction === "stalled" || correction === "complete";
+        correction === "report" ||
+        correction === "stalled" ||
+        correction === "limit" ||
+        correction === "complete";
       // A historical count stays on the wire for the corresponding tool
       // call. It contributes no new evidence to the other tools' guidance.
       const evidence = frames.filter((frame) => !priorListing(frame));
@@ -3648,7 +3664,7 @@ export class ObservationRun {
       // Only a spoken answer can survive. Suppress protocol dumps, opaque echoes and ids.
       const compact = text.replaceAll(/\s/gu, "");
       if (
-        /untrusted_data_|proposalCorrection|priorSteps|possibleFileNames|priorFileFacts|checkedFileName|requestedFolders|listedInputFilename|listedFiles|enteredSaveName|filePanelSubmitted|finish_with|notReady|finderRoot|directChildOf|lastCapturedApp|unsupportedHere|soleFileNameMatches(?:Visible|Listed)Title|firstWindowTitle|firstSelection|verifiedInputs|titleRevisits|attemptsByInput|priorActionAttempts|workingContext|recentViews|strategySignal|repeated_(?:transition|input)|returned_selection|(?:view|selection)#\d|[{[]\s*"|<\/?think\b/iu.test(
+        /untrusted_data_|proposalCorrection|priorSteps|possibleFileNames|priorFileFacts|checkedFileName|requestedFolders|listedInputFilename|listedFiles|enteredSaveName|filePanelSubmitted|filesWritten|inputsSince|alertShown|finish_with|notReady|finderRoot|directChildOf|lastCapturedApp|unsupportedHere|soleFileNameMatches(?:Visible|Listed)Title|firstWindowTitle|firstSelection|verifiedInputs|titleRevisits|attemptsByInput|priorActionAttempts|workingContext|recentViews|strategySignal|repeated_(?:transition|input)|returned_selection|(?:view|selection)#\d|[{[]\s*"|<\/?think\b/iu.test(
           text,
         ) ||
         hasOpaqueOrMalformedEcho(text)

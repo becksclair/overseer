@@ -273,7 +273,10 @@ const descriptions: Record<SkyDesktopToolName, string> = {
   desktop_type_text:
     "Type text where the keyboard focus of the observed window is. Focus a field first.",
   desktop_set_value:
-    "Replace the value of an element whose actions include set_value. Prefer it to typing.",
+    "Replace the whole value of an element whose actions include set_value. Prefer it to typing for " +
+    "a whole value. It writes plain text, so in a formatted document or a rich text box it removes " +
+    "all formatting. To change part of one, select only that part and type. A double click selects " +
+    "a word.",
   desktop_element:
     "Operate a labelled control through Accessibility, as its actions list allows. Prefer it to " +
     "clicking when the element offers the operation. select_text selects part of the text in a " +

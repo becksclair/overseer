@@ -1304,6 +1304,40 @@ describe("input", () => {
     expect(JSON.stringify({ ...verified, observation: undefined })).not.toContain("Private");
   });
 
+  test("a value that reads back exactly settles a write the service lost sight of", async () => {
+    const lost = { type: "error", code: "SKY_CUA_ACTION_OUTCOME_UNKNOWN", message: "Private" };
+    service.act = ({ value }) => {
+      service.elements[1]!.value = value;
+      return lost;
+    };
+    const settled = expectAction(
+      await invoke("desktop_set_value", {
+        observation: (await observe()).id,
+        element: 1,
+        value: "Olá 🎉",
+      }),
+    );
+    expect(settled).toMatchObject({
+      completed: true,
+      effect: "verified",
+      proof: { kind: "value", observed: "Olá 🎉" },
+    });
+    expect(settled).not.toHaveProperty("code");
+
+    service.act = () => {
+      service.elements[1]!.value = "Olá";
+      return lost;
+    };
+    const { id } = settled.observation!;
+    expect(
+      await invoke("desktop_set_value", { observation: id, element: 1, value: "Olá 🎊" }),
+    ).toMatchObject({
+      completed: false,
+      effect: "unknown",
+      code: lost.code,
+    });
+  });
+
   test("a value that differs from the requested one is not verified", async () => {
     service.act = () => void (service.elements[1]!.value = "Other");
     const { id } = await observe();

@@ -24,6 +24,7 @@ import type {
   SkyDesktopResult,
 } from "./sky-desktop.ts";
 import { owner } from "./sky-desktop-fixture.ts";
+import type { WrittenFile, WrittenFiles } from "./written-files.ts";
 
 const cleanups: (() => void | Promise<void>)[] = [];
 const previousTrace = process.env.OVERSEER_DESKTOP_EVAL_TRACE;
@@ -292,6 +293,7 @@ function proposalFixture(
   lookFirst = false,
   readFiles?: () => DesktopFilesResult,
   mode: "read" | "on" = readOnly ? "read" : "on",
+  written?: WrittenFiles,
 ) {
   const access = new DesktopAccess({
     preview: { start() {}, stop() {}, latest: () => undefined },
@@ -336,6 +338,7 @@ function proposalFixture(
       stopped: (reason) => state.stopped.push(reason),
       blockedInput: (input) => state.blocked.push(input),
       workingIn: (place) => state.places.push(place),
+      written,
     },
   );
   function batch(steps: [string, object][]) {
@@ -3560,4 +3563,95 @@ test("alternating desktop_observe ping-pong across two windows with changing vid
     ]),
   ).toBe(true);
   expect(stops).toBe(1);
+});
+
+describe("files written during a request", () => {
+  const sheet = [{ id: 1, role: "dialog", label: "save" }];
+  const png = Uint8Array.of(1);
+
+  /** Answers each step with whether a dialog is open after it. */
+  function saving(open: boolean[]) {
+    const log: string[] = [];
+    let files: WrittenFile[] = [];
+    const written: WrittenFiles = {
+      input: () => void log.push("input"),
+      list: () => ({ files, more: 0 }),
+      async settle() {
+        log.push("settle");
+        files = [{ name: "plan.txt", folder: "Desktop", bytes: 9, inputsSince: 0 }];
+      },
+      dispose: () => void log.push("dispose"),
+    };
+    const fixture = proposalFixture(
+      async (name) => {
+        log.push(name);
+        const elements = open.shift() ? sheet : [];
+        const observation = { id: "o", width: 1, height: 1, window: draft, elements, png };
+        fixture.state.latest = "o";
+        return name === "desktop_observe"
+          ? ({ kind: "observation", observation } as unknown as SkyDesktopResult)
+          : ({
+              kind: "action",
+              action: name,
+              completed: true,
+              effect: "changed",
+              observation,
+            } as unknown as SkyDesktopResult);
+      },
+      false,
+      false,
+      undefined,
+      "on",
+      written,
+    );
+    const step = async (name: string, args: object) => {
+      const [sent] = fixture.batch([[name, args]]);
+      const read = Promise.withResolvers<Record<string, unknown>>();
+      await consumeComputerObservation(
+        await sent,
+        async ({ data }) => read.resolve(data as Record<string, unknown>),
+        "desktop",
+      );
+      return (await read.promise).filesWritten;
+    };
+    return { step, log, run: fixture.run };
+  }
+
+  test("are reported from the first input that could save, and waited for once its sheet closes", async () => {
+    const { step, log, run } = saving([false, false, true, false, false]);
+    expect(await step("desktop_observe", {})).toBeUndefined();
+    expect(await step("desktop_type_text", { observation: "o", text: "Buy milk" })).toBeUndefined();
+    // The sheet is open, so nothing can be there yet. That is worth saying, and not worth a wait.
+    expect(await step("desktop_press_key", { observation: "o", key: "cmd+s" })).toEqual({
+      files: [],
+      more: 0,
+    });
+    expect(log).not.toContain("settle");
+    const saved = {
+      files: [{ name: "plan.txt", folder: "Desktop", bytes: 9, inputsSince: 0 }],
+      more: 0,
+    };
+    expect(await step("desktop_click", { observation: "o", x: 1, y: 1 })).toEqual(saved);
+    expect(await step("desktop_observe", {})).toEqual(saved);
+    expect(log).toEqual([
+      "desktop_observe",
+      "input",
+      "desktop_type_text",
+      "input",
+      "desktop_press_key",
+      "input",
+      "desktop_click",
+      "settle",
+      "desktop_observe",
+    ]);
+    run.cancel();
+    expect(log.at(-1)).toBe("dispose");
+  });
+
+  test("an ordinary click waits for nothing", async () => {
+    const { step, log } = saving([false, false]);
+    await step("desktop_observe", {});
+    await step("desktop_click", { observation: "o", x: 1, y: 1 });
+    expect(log).not.toContain("settle");
+  });
 });

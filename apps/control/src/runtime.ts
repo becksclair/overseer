@@ -234,6 +234,7 @@ import { SnapshotStore } from "./snapshot-store.ts";
 import { T3ThreadWatcher, type T3ThreadWatcherOptions } from "./t3-thread-watcher.ts";
 import { WatchRulesBroker, type AmbiguousEventTriager } from "./watch-rules.ts";
 import { WatchRuleStore } from "./watch-rule-store.ts";
+import type { WrittenFiles } from "./written-files.ts";
 import { JobAlerts } from "./job-alerts.ts";
 import { workerResultState } from "./worker-results.ts";
 import { PlaceBookmarkStore } from "./place-bookmarks.ts";
@@ -566,6 +567,8 @@ export type OperatorRuntimeOptions = Omit<
     files?: (
       run: Pick<DesktopRun, "mode" | "signal" | "dispatchable" | "ready" | "fileScope">,
     ) => Promise<DesktopFiles | undefined>;
+    /** Starts noting which files are written, for as long as one request runs. */
+    written?: () => WrittenFiles;
     preview: DesktopAccess["options"]["preview"];
   };
   ledger?: Ledger;
@@ -5451,6 +5454,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 references: q.desktopReferences,
                 lookupMode: q.lookupMode,
                 files,
+                written: readOnly ? undefined : options.desktop?.written?.(),
                 lookFirst: true,
                 early,
                 admitted,

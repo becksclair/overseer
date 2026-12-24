@@ -519,6 +519,28 @@ describe("the name field of a native save sheet", () => {
       expect(JSON.stringify(result)).not.toMatch(/private-name|OKButton|save-panel/u);
     });
 
+    test("an alert it opens is quoted, and one that was already there is not", async () => {
+      const question = "“Budget” already exists. Do you want to replace it?";
+      service.act = () => {
+        if (parts.alert) return;
+        add("alert", "sheet", "dialog", "ax_role=AXSheet", boxAt(600, 320, 240, 160));
+        add("question", "alert", "text", question, boxAt(610, 330, 200, 20));
+        add("detail", "alert", "text", "Replacing it overwrites it.", boxAt(610, 350, 200, 20));
+        add("replace", "alert", "button", "Replace", {
+          ...boxAt(700, 440, 76, 26),
+          semantic_actions: pressable,
+        });
+      };
+      const asked = expectAction(await press());
+      expect(asked.alertShown).toBe(`${question} Replacing it overwrites it.`);
+      expect(asked).not.toHaveProperty("filePanelSubmitted");
+      const again = await invoke("desktop_press_key", {
+        observation: asked.observation!.id,
+        key: "Tab",
+      });
+      expect(expectAction(again)).not.toHaveProperty("alertShown");
+    });
+
     test("is reported after a native press", async () => {
       service.capabilities = [...service.capabilities, "mac.press"];
       const result = await press({ operation: "activate" }, "desktop_element");

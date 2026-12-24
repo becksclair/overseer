@@ -5130,6 +5130,62 @@ describe("Fireworks foreground Brain", () => {
     );
   });
 
+  test("desktop recalls what an alert said after it is gone", async () => {
+    const alertShown = "“budget.txt” already exists. Do you want to replace it?";
+    const { history } = await actionSequence([
+      ["click", { element: 1 }, { alertShown }],
+      ["click", { element: 2 }],
+      ["observe", {}],
+    ]);
+    expect(history.at(-1)).toMatchObject([{ input: "click", alertShown }, { input: "click" }]);
+    expect(history.at(-1)![1]).not.toHaveProperty("alertShown");
+  });
+
+  test("desktop spends its last step on an answer instead of another input", async () => {
+    const diagnostics: Record<string, unknown>[] = [];
+    const h = await desktopSetup(undefined, {
+      maxTurns: 3,
+      onDiagnostic: (event) => diagnostics.push(event),
+    });
+    let inputs = 0;
+    h.tools.invoke = async (name) => {
+      inputs++;
+      return desktopObservation({
+        isCurrent: () => true,
+        png: pngBytes(),
+        data: {
+          kind: name === "desktop_observe" ? "observation" : "action",
+          action: name,
+          completed: true,
+          effect: "changed",
+          observation: { id: `private-id-${inputs}` },
+        },
+      });
+    };
+    const offered: number[] = [];
+    h.fixture.inspect((messages, tools) => {
+      offered.push(tools.length);
+      const last = JSON.stringify(messages);
+      h.fixture.end(
+        tools.length
+          ? { toolCall: "desktop_observe", toolArguments: `{"app":"App ${inputs}"}` }
+          : {},
+      );
+      h.fixture.answer(() =>
+        last.includes("used all its steps") ? "[observed] The draft is not saved yet." : "",
+      );
+    });
+    const events = await h.run();
+    expect(offered.at(-1)).toBe(0);
+    expect(offered).toHaveLength(3);
+    expect(inputs).toBe(2);
+    expect(events.at(-1)?.kind).toBe("completed");
+    expect(events).toContainEqual(
+      expect.objectContaining({ kind: "assistant-text", text: "The draft is not saved yet." }),
+    );
+    expect(diagnostics.some(({ type }) => type === "brain.turn_limit_wrap_up")).toBe(true);
+  });
+
   test("desktop recalls only whole, canonical shortcut spellings", async () => {
     const cases: [string, string?][] = [
       ["Alt+Command+V", "cmd+option+v"],
