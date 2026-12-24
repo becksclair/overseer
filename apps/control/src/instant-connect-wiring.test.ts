@@ -1024,6 +1024,79 @@ describe("Control daemon Instant Connect wiring", () => {
     expect(instantConnect.peek("phone-b-sess")).toBeNull();
   });
 
+  test("revoking a device ends its live, dropped and connecting calls, and leaves another device's call alone", async () => {
+    const ledger = new Ledger(":memory:");
+    const closed: string[] = [];
+    let providerClosed: ((sessionId: string, providerSessionId: string) => void) | undefined;
+    const connecting = Promise.withResolvers<AbortSignal>();
+    const runtime = await createOperatorRuntime({
+      port: 0,
+      ledger,
+      operators: fakeOperators(),
+      revokeAndroidDevice: (deviceId) => ({ deviceId, revoked: true }),
+      authenticate: (request) => {
+        const auth = request.headers.get("authorization");
+        if (auth === "Bearer admin") return { kind: "admin" };
+        if (auth === "Bearer phone-a") return { kind: "device", deviceId: "phone-a" };
+        if (auth === "Bearer phone-b") return { kind: "device", deviceId: "phone-b" };
+        return false;
+      },
+      openAiRealtime: {
+        createCall: async ({ voiceSessionId: sessionId, signal }) => {
+          if (sessionId === "a-connecting") {
+            connecting.resolve(signal!);
+            await new Promise<void>((resolve) =>
+              signal!.addEventListener("abort", () => resolve(), { once: true }),
+            );
+          }
+          return { answerSdp: "v=0\r\n", providerSessionId: `sess_${sessionId}` };
+        },
+        closeCall: (sessionId) => void closed.push(sessionId),
+        setCallClosedObserver: (observer) => {
+          providerClosed = observer;
+        },
+        closeAll() {},
+        waitUntilConnected: async () => {},
+        sendFunctionOutput: async () => {},
+      },
+    });
+    closers.push(() => runtime.close());
+
+    const start = async (token: string, sessionId: string) => {
+      const voiceCallId = crypto.randomUUID();
+      const { epoch } = await connectSession(runtime.port!, {
+        token,
+        sessionId,
+        owner: "android",
+        voiceCallId,
+      });
+      return fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId, connectionEpoch: epoch, voiceCallId, sdp: "v=0\r\n" }),
+      });
+    };
+    expect((await start("phone-a", "a-live")).status).toBe(200);
+    expect((await start("phone-a", "a-dropped")).status).toBe(200);
+    providerClosed!("a-dropped", "sess_a-dropped");
+    expect((await start("phone-b", "b-live")).status).toBe(200);
+    const pending = start("phone-a", "a-connecting");
+    const signal = await connecting.promise;
+    expect(closed).toEqual([]);
+
+    const revoked = await fetch(`http://127.0.0.1:${runtime.port}/v1/android/devices/phone-a`, {
+      method: "DELETE",
+      headers: { Authorization: "Bearer admin" },
+    });
+    expect(revoked.status).toBe(200);
+    expect(closed).toContain("a-live");
+    expect(closed).toContain("a-dropped");
+    expect(signal.aborted).toBeTrue();
+    expect((await pending).ok).toBeFalse();
+    expect(closed).toContain("a-connecting");
+    expect(closed).not.toContain("b-live");
+  });
+
   test("enforces audioOnly SDP, recordCall/tasks parity, sequence drift, provider/deletion checks, and abandons orphaned sessions (P1 #7, #8, #9)", async () => {
     const ledger = new Ledger(":memory:");
     const fakeClient = fakeInstantConnectClient();

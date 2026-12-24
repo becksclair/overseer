@@ -224,6 +224,11 @@ function statusOf(report: Record<string, unknown>, scene: AnalysisV2Scene, id: s
   return found.status satisfies AnalysisV2CheckStatus;
 }
 
+const said = (transcript: string) => ({
+  type: "session.output_transcript.delta",
+  transcript,
+});
+
 describe("scene fixtures", () => {
   test("the catalog is versioned, bilingual and every label is distinct", () => {
     expect(ANALYSIS_V2_SCENES.map((scene) => scene.id)).toEqual([
@@ -476,7 +481,6 @@ describe("evidence reader", () => {
   });
 
   test("words of two voice sessions never form one phrase", () => {
-    const said = (transcript: string) => ({ type: "session.output_transcript.delta", transcript });
     const started = { type: "session.started" };
     const answer = outputTranscript([
       said("Back to normal."),
