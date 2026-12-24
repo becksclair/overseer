@@ -14,7 +14,7 @@ afterEach(() => {
 function page() {
   let clock = 0;
   let next: (() => void) | undefined;
-  const listeners = new Map<string, () => void>();
+  const listeners = new Map<string, (event: { target?: unknown }) => void>();
   const field = {
     top: 700,
     matches: () => true,
@@ -34,7 +34,7 @@ function page() {
   keepFocusedFieldVisible();
   return {
     field,
-    dispatch: (type: string) => listeners.get(type)!(),
+    dispatch: (type: string, target?: unknown) => listeners.get(type)!({ target }),
     run(ms: number) {
       for (const end = clock + ms; clock < end;) {
         clock += 16;
@@ -71,4 +71,26 @@ test("leaves the page alone once it is still, and as soon as the owner touches i
   touched.field.top = 900;
   touched.run(400);
   expect(touched.field.top).toBe(900);
+});
+
+test("a hand scroll outlasts later keyboard changes until a field is chosen again", () => {
+  for (const [scroll, choose] of [
+    ["touchmove", "focusin"],
+    ["wheel", "click"],
+  ] as const) {
+    const { field, dispatch, run } = page();
+    dispatch("focusin");
+    dispatch("resize");
+    run(400);
+    dispatch(scroll);
+    field.top = 900;
+    dispatch("click", "elsewhere");
+    dispatch("resize");
+    run(400);
+    expect(field.top).toBe(900);
+
+    dispatch(choose, field);
+    dispatch("resize");
+    expect(field.top).toBe(352);
+  }
 });

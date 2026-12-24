@@ -6,14 +6,17 @@ const LIMIT_MS = 2_000;
 /**
  * Keeps the settings field being edited above the iPad keyboard. The keyboard shortens the page, and
  * WebKit goes on scrolling it after `resize`, so one scroll at that moment can be undone. A touch
- * hands the page back to the owner.
+ * hands the page back to the owner. Once they scroll, a keyboard that changes height later leaves
+ * the page alone until they choose a field again, which may be the one that still has focus.
  */
 export function keepFocusedFieldVisible() {
   let frame = 0;
+  let scrolled = false;
   const stop = () => cancelAnimationFrame(frame);
 
   addEventListener("resize", () => {
     stop();
+    if (scrolled) return;
     const started = performance.now();
     let movedAt = started;
     let position: number | undefined;
@@ -31,6 +34,21 @@ export function keepFocusedFieldVisible() {
     };
     check();
   });
-  for (const touch of ["pointerdown", "touchstart", "wheel"])
-    addEventListener(touch, stop, { capture: true, passive: true });
+  addEventListener("focusin", () => {
+    scrolled = false;
+  });
+  addEventListener("click", ({ target }) => {
+    if (target === document.activeElement) scrolled = false;
+  });
+  const options = { capture: true, passive: true };
+  for (const touch of ["pointerdown", "touchstart"]) addEventListener(touch, stop, options);
+  for (const scroll of ["touchmove", "wheel"])
+    addEventListener(
+      scroll,
+      () => {
+        scrolled = true;
+        stop();
+      },
+      options,
+    );
 }
