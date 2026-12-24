@@ -68,7 +68,7 @@ describe("persona packages", () => {
       "kate-public:8": "5fee487b00b104bda3a28e3d03f0f41c93aca74eff95a82e6e8b0629b9c70505",
       "marta:9": "43a6db0163a27aa0f9c6cb70cd768fabe85c61c0ede39c22f696b9ddcfd390dc",
       "marta-public:14": "10bc9dc8908ddd0edf10eb0b54626aacf842b489ef1ace1b2e64d395276c422f",
-      "sky:17": "fffa1270a60a0403d03891a688e3f5d2d36bc07375c71cb740c71a593baf1d4b",
+      "sky:18": "2a01c0c49e9dbfe44431a811b8e15999de41d16f35384d2217c0863c87ec8dab",
     };
     for (const persona of loadBundledPersonas().all()) {
       const key = `${persona.id}:${persona.revision}`;
@@ -93,7 +93,7 @@ describe("persona packages", () => {
       { id: "kate-public", revision: 8, audience: "public" },
       { id: "marta", revision: 9 },
       { id: "marta-public", revision: 14, audience: "public" },
-      { id: "sky", revision: 17 },
+      { id: "sky", revision: 18 },
     ]);
     const base = registry.get("base");
     const marta = registry.get("marta");
