@@ -11,6 +11,7 @@ import { createBrowserCameraIdentityRuntime } from "./camera-identity-runtime.ts
 import type { CameraFollowState, CameraLook } from "./camera-follow.ts";
 import { camKontrolSource } from "./cam-kontrol-source.ts";
 import { captureCamera } from "./camera-capture.ts";
+import { createSightings } from "./owner-sighting.ts";
 import { toWallTime } from "./wall-clock.ts";
 import {
   cameraFrameFromCandidate,
@@ -98,15 +99,17 @@ export function bindCamera(elements: CameraElements): BoundCameraController {
   const following = () =>
     follows && follows.cameraId === activeRun?.cameraId ? follows.state : "unavailable";
   let lastPlace: { x: number; y: number; atMs: number } | undefined;
+  const sightings = createSightings();
+  let ownerInSight = false;
   /** Names one voice call across camera restarts and reconnects. */
   let callId = "";
   let callRunning = false;
 
   function reportOwner(observation: OwnerTrackObservation) {
-    const { state, box: shown, capturedAtMs, verifiedAtMs, strongAtMs } = observation;
+    const { capturedAtMs, verifiedAtMs, strongAtMs } = observation;
     if (!activeRun?.shared) return;
-    // The camera makes its own prediction. It only gets places where the owner was really seen.
-    const box = state === "verified" || state === "tracking" ? shown : undefined;
+    const { box, inSight } = sightings(observation, following() === "following");
+    ownerInSight = inSight;
     const place = box && {
       x: (box.xMin + box.xMax) / 2,
       y: (box.yMin + box.yMax) / 2,
@@ -134,12 +137,14 @@ export function bindCamera(elements: CameraElements): BoundCameraController {
               ...(strongAtMs === undefined ? {} : { strongAtMs: toWallTime(strongAtMs) }),
             }
           : null,
+      inSight,
     });
   }
 
-  /** Until the owner is found, the main process also has to know what was looked at in vain. */
+  /** While the owner is out of sight, the main process also has to know what was looked at in vain. */
   function reportLook(look: CameraLook) {
-    if (!activeRun?.shared || ["following", "paused"].includes(following())) return;
+    if (!activeRun?.shared || following() === "paused") return;
+    if (following() === "following" && ownerInSight) return;
     void window.overseer.camera.followLook({
       cameraId: activeRun.cameraId,
       capturedAtMs: toWallTime(look.capturedAtMs),

@@ -163,6 +163,8 @@ interface Window {
       followSighting(input: {
         cameraId: string;
         sighting: import("./camera-follow.ts").OwnerSighting | null;
+        /** Without a sighting: the owner's head is still in the picture. */
+        inSight?: boolean;
       }): Promise<void>;
       followLook(
         input: { cameraId: string } & import("./camera-follow.ts").CameraLook,

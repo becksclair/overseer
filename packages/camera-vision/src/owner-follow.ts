@@ -42,6 +42,8 @@ const COAST_MS = 900;
 const COAST_MIN_SPEED = 10;
 /** Movement blurs a face before it reaches the edge. It counts as leaving if it gets there this soon. */
 const LEAVING_SECONDS = 0.25;
+/** A face this close to the edge of the picture is on its way out, also a slow one. */
+const EDGE = 0.02;
 /**
  * How long the last true angle still corrects the model. Without it a slow camera seems further
  * ahead than it is, and then it could go past the limits above.
@@ -148,6 +150,7 @@ function createAxis(name: AxisName, start: number, reach?: HeadReach) {
       : 0);
 
   return {
+    reach: stop.reach,
     measured(at: number, angle: number) {
       if (!measured || at > measured.at) measured = { at, angle };
       stop.measured(at, angle);
@@ -175,19 +178,23 @@ function createAxis(name: AxisName, start: number, reach?: HeadReach) {
     },
     /**
      * Where the head is and where it is still going. `from` and `to` are the sides of the face
-     * when it was last seen, in the picture.
+     * when it was last seen, in the picture. `out` is the way they left it, 0 if they did not.
      */
     lost(now: number, from: number, to: number) {
       advance(now);
       let target = command;
+      let out = from < EDGE ? 1 : to > 1 - EDGE ? -1 : 0;
       if (face && Math.abs(face.speed) > COAST_MIN_SPEED && now - face.at < FACE_TTL_MS) {
         // A positive speed goes towards the start of the picture.
         const ahead = (face.speed * LEAVING_SECONDS * zoom) / view;
         const leaving = face.speed > 0 ? from - ahead < low : to - ahead > high;
-        if (leaving) target = face.angle + face.speed * 0.45;
+        if (leaving) {
+          target = face.angle + face.speed * 0.45;
+          out = Math.sign(face.speed);
+        }
       }
       inSight = false;
-      return { head: headAt(now, now), end: target };
+      return { head: headAt(now, now), end: target, out };
     },
     /** The motors are behind the command, so one that is already too far ahead comes back at once. */
     finish(now: number, head: number, end: number, most: number) {
@@ -289,15 +296,21 @@ export function createOwnerFollow(start: HeadAngles, reach?: Record<AxisName, He
       pan.see(at, now, ((0.5 - x) * AXES.pan.view) / magnification, magnification);
       tilt.see(at, now, ((height - y) * AXES.tilt.view) / magnification, magnification);
     },
-    /** The match is gone. At most this finishes a move the person had already started. */
-    lost(now: number) {
-      if (!last) return;
+    /**
+     * The match is gone. At most this finishes a move the person had already started. Says which
+     * way they left the picture, if they did.
+     */
+    lost(now: number): HeadAngles | undefined {
+      if (!last) return undefined;
       const across = pan.lost(now, last.xMin, last.xMax);
       const up = tilt.lost(now, last.yMin, last.yMax);
       last = undefined;
       pan.finish(now, across.head, across.end, COAST_DEGREES.pan);
       tilt.finish(now, up.head, up.end, COAST_DEGREES.tilt);
+      return across.out || up.out ? { pan: across.out, tilt: up.out } : undefined;
     },
+    /** How far the head can go, as far as is known. */
+    reach: { pan: pan.reach, tilt: tilt.reach },
     step: (now: number): HeadAngles => ({ pan: pan.step(now), tilt: tilt.step(now) }),
     unexpected: (now: number) => pan.unexpected(now) || tilt.unexpected(now),
   };

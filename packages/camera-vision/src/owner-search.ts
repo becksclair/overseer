@@ -1,4 +1,4 @@
-import { createHeadStop, OFF_DEGREES } from "./head-stop.ts";
+import { createHeadStop, type HeadReach, OFF_DEGREES } from "./head-stop.ts";
 import type { HeadAngles } from "./owner-follow.ts";
 
 /** How far and how fast a search turns the head, in degrees and degrees a second. */
@@ -17,6 +17,14 @@ const SITTING = { low: -10, high: 10 };
  */
 const LOOKING_MS = 54_000;
 const TOTAL_MS = 60_000;
+/** Somebody who just left the picture is not far. After this long it waits where they sat. */
+const AGAIN_LOOKING_MS = 10_000;
+const AGAIN_TOTAL_MS = 14_000;
+/** How far it looks on in the direction they left. */
+const ONWARD = { pan: 25, tilt: 15 };
+const AGAIN_TILT = { low: -30, high: 35 };
+/** How far to each side of their place it looks. */
+const BESIDE = 55;
 
 /** The head is at rest once its reported angles have not changed for this long. */
 const STILL_MS = 100;
@@ -36,6 +44,12 @@ const SAME_MATCH_MS = 100;
 
 const same = (a: HeadAngles, b: HeadAngles) =>
   Math.abs(a.pan - b.pan) < 5 && Math.abs(a.tilt - b.tilt) < 5;
+/** Without the views that look at the same as one before them or one in `seen`. */
+function distinct(views: HeadAngles[], seen: HeadAngles[] = []) {
+  const kept: HeadAngles[] = [];
+  for (const view of views) if (![...seen, ...kept].some((v) => same(v, view))) kept.push(view);
+  return kept;
+}
 const clamp = (value: number, low: number, high: number) => Math.min(high, Math.max(low, value));
 
 /** The nearest view first, but without swinging past everything already seen for every step. */
@@ -83,6 +97,47 @@ function plan(start: HeadAngles, last: HeadAngles | undefined, magnification: nu
   return views.filter((view, i) => !same(view, start) && !(known && i > 0 && same(view, known)));
 }
 
+/** Where they were going, where they sat, and both sides of that. */
+function planAgain(
+  start: HeadAngles,
+  { seat, left }: Again,
+  magnification: number,
+  reach: Record<keyof HeadAngles, HeadReach>,
+) {
+  const step = PAN_STEP / magnification;
+  const onward = {
+    pan: start.pan + (left.pan * ONWARD.pan) / magnification,
+    tilt: clamp(
+      start.tilt + (left.tilt * ONWARD.tilt) / magnification,
+      Math.min(AGAIN_TILT.low, start.tilt),
+      Math.max(AGAIN_TILT.high, start.tilt),
+    ),
+  };
+  // Of the two sides, the one they left to comes first.
+  const side = Math.sign(start.pan - seat.pan) || left.pan || 1;
+  const beside: HeadAngles[] = [];
+  for (const way of [side, -side])
+    // One view at 1x zoom. A narrower picture takes more to cover the same width.
+    for (let out = step; out - step / 2 < BESIDE; out += step)
+      beside.push({ pan: seat.pan + way * out, tilt: seat.tilt });
+  return distinct(
+    [onward, seat, ...beside]
+      .map(({ pan, tilt }) => ({
+        pan: clamp(clamp(pan, -PAN_LIMIT, PAN_LIMIT), reach.pan.low, reach.pan.high),
+        tilt: clamp(tilt, reach.tilt.low, reach.tilt.high),
+      }))
+      // They may be back in their seat by now, also when the round began close to it.
+      .filter((view, i) => i === 1 || !same(view, start)),
+  );
+}
+
+export interface Again {
+  /** Where the head rested while they sat still. The round ends there. */
+  seat: HeadAngles;
+  /** Which way they left the picture, by the sign of each angle. */
+  left: HeadAngles;
+}
+
 /**
  * Looks around once for the owner: turns, stops, looks, goes on, and turns back if nobody matched.
  * It only decides angles. Times are in milliseconds on one clock.
@@ -93,18 +148,34 @@ export function createOwnerSearch(input: {
   last?: HeadAngles;
   now: number;
   magnification: number;
+  /** They were followed until a moment ago, so a short round near their place is enough. */
+  again?: Again;
+  /** How far the head can go, as far as is known. */
+  reach?: Record<keyof HeadAngles, HeadReach>;
 }) {
-  const { start, now: began } = input;
-  let views = plan(start, input.last, input.magnification);
-  const stops = { pan: createHeadStop(start.pan), tilt: createHeadStop(start.tilt) };
+  const { start, now: began, again } = input;
+  const stops = {
+    pan: createHeadStop(start.pan, input.reach?.pan),
+    tilt: createHeadStop(start.tilt, input.reach?.tilt),
+  };
+  let views = again
+    ? planAgain(start, again, input.magnification, {
+        pan: stops.pan.reach,
+        tilt: stops.tilt.reach,
+      })
+    : plan(start, input.last, input.magnification);
+  /** Where the round ends. */
+  const end = again?.seat ?? start;
+  const lookingMs = again ? AGAIN_LOOKING_MS : LOOKING_MS;
+  const totalMs = again ? AGAIN_TOTAL_MS : TOTAL_MS;
   const command = { ...start };
   const rate = { pan: 0, tilt: 0 };
   /** The latest angle, and since when the head has not left the one it is `still` at. */
   const measured: Partial<
     Record<keyof HeadAngles, { at: number; angle: number; still: number; since: number }>
   > = {};
-  let goal = views.shift() ?? start;
-  let home = goal === start;
+  let goal = views.shift() ?? end;
+  let home = goal === end;
   const visited: HeadAngles[] = [];
   let steppedAt = began;
   /** The command has been at its goal since then. */
@@ -119,7 +190,7 @@ export function createOwnerSearch(input: {
   function next(to: HeadAngles | undefined) {
     home = !to;
     visited.push(goal);
-    goal = to ?? start;
+    goal = to ?? end;
     arrivedAt = restingAt = matchedAt = undefined;
     empty = 0;
     faceSeen = false;
@@ -135,9 +206,7 @@ export function createOwnerSearch(input: {
     goal = reach(goal);
     command[axis] = angle;
     rate[axis] = 0;
-    views = views
-      .map(reach)
-      .filter((view, i, all) => ![goal, ...visited, ...all.slice(0, i)].some((v) => same(v, view)));
+    views = distinct(views.map(reach), [goal, ...visited]);
   }
 
   /** Since when both motors have been still where they were sent. */
@@ -175,16 +244,19 @@ export function createOwnerSearch(input: {
         : empty >= EMPTY_LOOKS && spent >= EMPTY_MS;
       if (over) next(views.shift());
     },
-    /** A strong match in a picture from then. One can be chance, so it takes two. */
+    /**
+     * A strong match in a picture from then. One can be chance, so a round through the room takes
+     * two. Somebody who was followed a moment ago needs one, as after any other short loss.
+     */
     match(strongAtMs: number) {
       if (home || restingAt === undefined || strongAtMs < restingAt) return false;
-      const again = matchedAt !== undefined && strongAtMs - matchedAt > SAME_MATCH_MS;
+      const twice = matchedAt !== undefined && strongAtMs - matchedAt > SAME_MATCH_MS;
       matchedAt ??= strongAtMs;
-      return again;
+      return twice || !!again;
     },
     step(now: number): HeadAngles {
-      if (now - began > TOTAL_MS) done = true;
-      if (!home && now - began > LOOKING_MS) next(undefined);
+      if (now - began > totalMs) done = true;
+      if (!home && now - began > lookingMs) next(undefined);
       const seconds = clamp(now - steppedAt, 0, 50) / 1000;
       steppedAt = now;
       for (const axis of ["pan", "tilt"] as const) {
@@ -199,8 +271,9 @@ export function createOwnerSearch(input: {
         }
         const stuck = stops[axis].stuck();
         if (stuck) {
-          // The way back was free before, so on it a person holds the camera.
-          const back = home && stuck.side === Math.sign(start[axis] - stuck.angle);
+          // The way back was free before, so on it a person holds the camera. In a round nearby that
+          // is every turn towards the seat. A stop right beside the seat is no such turn.
+          const back = (home || again) && stuck.side * (end[axis] - stuck.angle) > OFF_DEGREES;
           if (stuck.byHand || back) heldByHand = true;
           else stopAt(axis, stuck.angle, stuck.side);
         }

@@ -746,3 +746,127 @@ describe("looking for the owner at the start of a call", () => {
     expect(f.orders()).toEqual([]);
   });
 });
+
+/** They sit still, then go out of the picture on the side where the pan angle grows. */
+async function left(inSight = false) {
+  const f = await following();
+  await f.pass(4_000, f.at(0.5));
+  const seat = f.app.pan;
+  let x = 0.5;
+  await f.pass(500, () => f.at((x = Math.max(0.06, x - 0.09)))());
+  f.follow.see(CAMERA, null, inSight);
+  return { f, seat };
+}
+
+describe("an owner who leaves the picture during the call", () => {
+  test("is looked for nearby, with the pictures held back, and followed again", async () => {
+    const { f, seat } = await left();
+    await f.pass(800, () => null, nobody);
+    expect(f.follow.searching(CAMERA)).toBe(false);
+    const owner = sitting(f, seat);
+    const away = f.app.pan;
+    expect(away - seat).toBeGreaterThan(5);
+    let held = false;
+    await f.pass(
+      5_000,
+      () => {
+        held ||= f.follow.searching(CAMERA);
+        return owner.see();
+      },
+      owner.faces,
+    );
+    expect(held).toBe(true);
+    expect(f.states).toEqual(["ready", "following", "searching", "following"]);
+    expect(f.orders()).toEqual(["begin"]);
+    await f.follow.close(CAMERA, "call-ended");
+    expect(f.orders()).toEqual(["begin", "tracking"]);
+  });
+
+  test("is not looked for forever: the camera goes back to their seat and waits", async () => {
+    const { f, seat } = await left();
+    await f.pass(12_000, () => null, nobody);
+    expect(f.states).toEqual(["ready", "following", "searching", "following"]);
+    expect(f.app.pan).toBeCloseTo(seat, 0);
+    await f.pass(20_000, () => null, nobody);
+    expect(f.states).toHaveLength(4);
+    expect(f.app.pan).toBeCloseTo(seat, 0);
+    await f.pass(2_000, f.at(0.3));
+    expect(f.app.pan).toBeGreaterThan(seat + 5);
+  });
+
+  test("is not looked for while they are only covered, or out of sight in the middle", async () => {
+    const { f } = await left(true);
+    const { pan } = f.app;
+    await f.pass(5_000, () => {
+      f.follow.see(CAMERA, null, true);
+      return undefined;
+    });
+    expect(f.states).toEqual(["ready", "following"]);
+    expect(Math.abs(f.app.pan - pan)).toBeLessThan(12);
+
+    const still = await following();
+    await still.pass(5_000, () => null, nobody);
+    expect(still.states).toEqual(["ready", "following"]);
+  });
+
+  test("the seat is where the first search found them, not where the camera began", async () => {
+    const f = await searching();
+    const owner = sitting(f, 80);
+    while (f.states.at(-1) !== "following") await f.pass(500, owner.see, owner.faces);
+    const found = f.app.pan;
+    f.follow.see(CAMERA, { ...f.at(0.05)(), strongAtMs: 0 });
+    await f.pass(12_000, () => null, nobody);
+    expect(f.states.slice(-2)).toEqual(["searching", "following"]);
+    expect(Math.abs(f.app.pan - found)).toBeLessThan(3);
+  });
+
+  test("a head that rested without them there does not make a new seat", async () => {
+    const f = await following();
+    await f.pass(4_000, f.at(0.5));
+    const seat = f.app.pan;
+    await f.pass(1_200, () => f.at(f.app.pan < seat + 30 ? 0.2 : 0.5)());
+    expect(f.app.pan).toBeGreaterThan(seat + 15);
+    f.follow.see(CAMERA, null);
+    await f.pass(3_500, () => null);
+    await f.pass(200, f.at(0.5));
+    f.follow.see(CAMERA, f.at(0.05)());
+    await f.pass(14_000, () => null, nobody);
+    expect(f.states.at(-1)).toBe("following");
+    expect(Math.abs(f.app.pan - seat)).toBeLessThan(3);
+  });
+
+  test("a face at the edge gets time to match first", async () => {
+    const { f } = await left();
+    await f.pass(
+      2_200,
+      () => null,
+      () => 1,
+    );
+    expect(f.states.at(-1)).toBe("following");
+    await f.pass(
+      600,
+      () => null,
+      () => 1,
+    );
+    expect(f.states.at(-1)).toBe("searching");
+  });
+
+  test("Stop, a hand, Settings and the end of the call stop the round", async () => {
+    for (const stop of [
+      (f: Awaited<ReturnType<typeof left>>["f"]) => f.follow.set(CAMERA, false),
+      (f) => f.app.lose("local control"),
+      (f) => f.follow.enable(false),
+      (f) => f.follow.close(CAMERA, "user"),
+    ] as ((f: Awaited<ReturnType<typeof left>>["f"]) => unknown)[]) {
+      const { f } = await left();
+      await f.pass(1_300, () => null, nobody);
+      expect(f.follow.searching(CAMERA)).toBe(true);
+      void stop(f);
+      await f.pass(100, undefined, nobody);
+      const { pan } = f.app;
+      await f.pass(5_000, undefined, nobody);
+      expect(f.app.pan).toBe(pan);
+      expect(f.app.mode).toBe("standard");
+    }
+  });
+});

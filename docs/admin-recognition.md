@@ -144,13 +144,26 @@ Standard, confirms the mode and gives out the lease.
 
 | What happens                                                                      | The camera                                                                                                                                       | Following                                                                                 |
 | --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------- |
-| The match is lost                                                                 | Holds its position. If the face was leaving the picture at speed, it first finishes that move: at most 12° sideways and 24° up or down, in 0.9 s | Continues with the next match                                                             |
+| The match is lost                                                                 | Holds its position. If the face was leaving the picture at speed, it first finishes that move: at most 12° sideways and 24° up or down, in 0.9 s | Continues with the next match, after a short round nearby if they left the picture        |
 | A temporary inspection                                                            | Belongs to the inspection until it has restored the view                                                                                         | Continues after a new match                                                               |
 | Quick Stop, manual control, or the head moves unexpectedly                        | Stays as it is                                                                                                                                   | Off for the rest of the call, also after a camera restart, until the owner presses Follow |
 | The call ends normally                                                            | Returns to Tracking if that was on before, nothing interrupted following and permission still stands                                             | Ends                                                                                      |
 | The call fails, the share, permission or connection is lost, or the lease expires | Stays in Standard                                                                                                                                | Needs a new check and a new match                                                         |
 
-It never searches for a face it lost during a call and never recenters by itself.
+### When the owner leaves the picture during a call
+
+A face that was at the edge, or leaving fast, when the match was lost starts a short round after 1 s,
+or after 2.5 s with a face in view. The head looks 25° further the way they went, then where they sat,
+then to both sides of that, further out in steps when zoomed in. "Where they sat" is where the head last rested for 3 s with the owner in
+sight. One good match goes on with following. Without one the round takes 4 to 14 s. The head then
+waits where they sat, and looks around again only after it has seen and lost them again.
+
+The rules of the search below apply: no picture leaves the computer, and everything that ends
+following ends the round. A face that is covered, turned away or lost in the middle of the picture
+starts no round, and the head holds its position.
+
+A tilted face fails its comparisons. While the same head is followed without a break, the camera goes
+on for 1.5 s after the third failure in a row. That needs somebody who is alone in the picture.
 
 ### Looking around at the start of a call
 
