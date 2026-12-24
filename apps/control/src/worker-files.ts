@@ -7,7 +7,7 @@ import type { OperatorToolBinding } from "@overseer/operator-contract";
 import type { Dirent } from "node:fs";
 import { readdir, readFile, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { extname, isAbsolute, join } from "node:path";
+import { basename, extname, isAbsolute, join } from "node:path";
 import { z } from "zod";
 import { readPublicPdf } from "./public-web-pdf.ts";
 
@@ -85,6 +85,37 @@ function explain(error: unknown) {
   }
 }
 
+async function withinLimit<T>(
+  limitMs: number,
+  signal: AbortSignal | undefined,
+  work: (stop: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const limit = AbortSignal.timeout(limitMs);
+  // macOS holds a call open while it asks the owner for access, and nothing can cancel that.
+  const stuck = Promise.withResolvers<never>();
+  const timer = setTimeout(
+    () =>
+      stuck.reject(
+        new Refused(
+          "It took too long. The system may be asking the owner on that computer's screen whether Overseer may open this.",
+        ),
+      ),
+    limitMs + GRACE_MS,
+  );
+  try {
+    return await Promise.race([
+      work(signal ? AbortSignal.any([signal, limit]) : limit),
+      stuck.promise,
+    ]);
+  } catch (error) {
+    if (limit.aborted && !(error instanceof Refused))
+      throw new Refused("It took too long to read.");
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 const isUtf16 = (bytes: Uint8Array) => bytes[0] === 0xff && bytes[1] === 0xfe;
 
 function decode(bytes: Uint8Array) {
@@ -97,12 +128,16 @@ function decode(bytes: Uint8Array) {
   }
 }
 
-async function textOf(file: string, signal: AbortSignal) {
+async function assertReadable(file: string) {
   const info = await stat(file);
   if (info.isDirectory()) throw new Refused(`This is a folder. Use ${FIND_FILES_TOOL_NAME}.`);
   if (!info.isFile()) throw new Refused("This is not a regular file.");
   if (info.size > MAX_FILE_BYTES)
     throw new Refused(`It is too large to read: ${info.size} bytes, over ${MAX_FILE_BYTES}.`);
+}
+
+async function textOf(file: string, signal: AbortSignal) {
+  await assertReadable(file);
   const pdf = extname(file).toLowerCase() === ".pdf";
   // Looks at the start first, so that a search does not load every photo and video whole.
   const start = await Bun.file(file).slice(0, 8192).bytes();
@@ -256,6 +291,56 @@ async function read(input: z.infer<typeof readSchema>, signal: AbortSignal) {
   };
 }
 
+/** A file Kate gave a plugin worker. The worker holds only the reference, never the bytes. */
+export type HandedFile = { ref: string; mime: string; bytes: number; base64: string };
+
+/** Reads the files Kate names for a plugin worker, or says why one cannot be handed over. */
+export async function handFiles(
+  paths: readonly string[],
+  signal?: AbortSignal,
+): Promise<{ files: HandedFile[] } | { refused: string }> {
+  const files: HandedFile[] = [];
+  for (const [index, named] of paths.entries()) {
+    try {
+      files.push(
+        await withinLimit(READ_MS, signal, async (stop) => {
+          const file = await realpath(expand(named));
+          await assertReadable(file);
+          const bytes = await readFile(file, { signal: stop });
+          return {
+            ref: `overseer-file:${index + 1}/${basename(file)}`,
+            mime: Bun.file(file).type.split(";")[0]!,
+            bytes: bytes.length,
+            base64: bytes.toString("base64"),
+          };
+        }),
+      );
+    } catch (error) {
+      return { refused: `"${named}" could not be handed over. ${explain(error)}` };
+    }
+  }
+  return { files };
+}
+
+export const handedFilesRule = (files: readonly HandedFile[]) =>
+  [
+    "You were handed these files for this job:",
+    ...files.map(({ ref, mime, bytes }) => `- ${ref} (${mime}, ${bytes} bytes)`),
+    "You cannot open them. Where a tool takes a file's content in base64, give the reference as the whole value of that argument, even if the tool asks for nothing but base64. Overseer replaces it with the file's bytes when it makes the call.",
+  ].join("\n");
+
+/** Puts the bytes in place of each argument that is exactly the reference of a handed file. */
+export function withHandedFiles<T>(value: T, files: readonly HandedFile[]): T {
+  const fill = (item: unknown): unknown => {
+    if (typeof item === "string") return files.find(({ ref }) => ref === item)?.base64 ?? item;
+    if (Array.isArray(item)) return item.map(fill);
+    if (item && typeof item === "object")
+      return Object.fromEntries(Object.entries(item).map(([key, inner]) => [key, fill(inner)]));
+    return item;
+  };
+  return fill(value) as T;
+}
+
 /** The two tools for one turn. `allowed` is asked before each call and again before it answers. */
 export function workerFiles(allowed: () => boolean): OperatorToolBinding {
   return {
@@ -276,38 +361,18 @@ export function workerFiles(allowed: () => boolean): OperatorToolBinding {
     async invoke(name, args, { signal }) {
       const over = { kind: "denied", reason: "Reading files is not available now." } as const;
       if (!allowed()) return over;
-      const limitMs = name === FIND_FILES_TOOL_NAME ? FIND_MS : READ_MS;
-      const limit = AbortSignal.timeout(limitMs);
-      const stop = signal ? AbortSignal.any([signal, limit]) : limit;
       const parsed = (name === FIND_FILES_TOOL_NAME ? findSchema : readSchema).safeParse(args);
       if (!parsed.success) return { kind: "denied", reason: z.prettifyError(parsed.error) };
-      // macOS holds a call open while it asks the owner for access, and nothing can cancel that.
-      const stuck = Promise.withResolvers<never>();
-      const timer = setTimeout(
-        () =>
-          stuck.reject(
-            new Refused(
-              "It took too long. The system may be asking the owner on that computer's screen whether Overseer may open this.",
-            ),
-          ),
-        limitMs + GRACE_MS,
-      );
       try {
-        const data = await Promise.race([
-          "folder" in parsed.data ? find(parsed.data, stop) : read(parsed.data, stop),
-          stuck.promise,
-        ]);
+        const data = await withinLimit(
+          name === FIND_FILES_TOOL_NAME ? FIND_MS : READ_MS,
+          signal,
+          (stop): Promise<unknown> =>
+            "folder" in parsed.data ? find(parsed.data, stop) : read(parsed.data, stop),
+        );
         return allowed() ? { kind: "untrusted", source: "local-files", data } : over;
       } catch (error) {
-        return {
-          kind: "unavailable",
-          reason:
-            limit.aborted && !(error instanceof Refused)
-              ? "It took too long to read."
-              : explain(error),
-        };
-      } finally {
-        clearTimeout(timer);
+        return { kind: "unavailable", reason: explain(error) };
       }
     },
   };

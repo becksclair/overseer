@@ -64,6 +64,7 @@ import {
   type PortableMcpServerId,
   type PortableMcpTarget,
 } from "./portable-mcp-target.ts";
+import { withHandedFiles, type HandedFile } from "./worker-files.ts";
 
 const DEFAULT_IDLE_TTL_MS = 5 * 60_000;
 const DEFAULT_CALL_TIMEOUT_MS = 30_000;
@@ -901,6 +902,8 @@ export class PortableMcpPool {
       readOnlyOnly?: boolean;
       /** Return an embedded file. Off by default so its bytes never reach a model. */
       includeFile?: boolean;
+      /** Files an argument may name by reference. Only the server receives their bytes. */
+      files?: readonly HandedFile[];
     } = {},
   ): Promise<PortableMcpCallOutcome> {
     return this.#admitWork(id.plugin, options.signal, () =>
@@ -987,9 +990,12 @@ export class PortableMcpPool {
       throw new PortableMcpError("The MCP tool requires unsupported task execution.");
     }
 
+    const sentArgs = options.files?.length
+      ? withHandedFiles(parsedArgs.data, options.files)
+      : parsedArgs.data;
     let validArgs = false;
     try {
-      validArgs = validator.getValidator(rawTool.inputSchema)(parsedArgs.data).valid;
+      validArgs = validator.getValidator(rawTool.inputSchema)(sentArgs).valid;
     } catch {
       throw new PortableMcpError("The MCP tool input schema is unsupported.");
     }
@@ -1101,7 +1107,7 @@ export class PortableMcpPool {
     try {
       options.signal?.throwIfAborted();
       const result = await conn.client.callTool(
-        { name: rawTool.name, arguments: parsedArgs.data },
+        { name: rawTool.name, arguments: sentArgs },
         undefined,
         { timeout: timeoutMs, ...(signal && { signal }) },
       );
