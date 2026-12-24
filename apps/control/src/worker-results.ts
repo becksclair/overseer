@@ -13,7 +13,7 @@ import { scrubOwnerPointerText } from "./context-pointers.ts";
 
 export const REPORT_RESULT_TOOL_NAME = "report_result" as const;
 
-const identifier = z.string().trim().min(1).max(200);
+const identifier = z.string().trim().min(1);
 /** Which material a job is about. The project is matched exactly, because similar names differ. */
 export const workerSourceSchema = z.strictObject({
   project: identifier.describe(
@@ -25,7 +25,7 @@ export const workerSourceSchema = z.strictObject({
 });
 export type WorkerSource = z.infer<typeof workerSourceSchema>;
 
-/** Too long is refused with the reason, so the worker shortens it. Nothing is cut silently. */
+/** Of any length: a finished job must not fail, or lose part of its answer, over a long field. */
 export const workerReportSchema = z
   .strictObject({
     outcome: z
@@ -37,22 +37,19 @@ export const workerReportSchema = z
       .string()
       .trim()
       .min(1)
-      .max(800)
       .describe(
-        "The answer itself. For empty, where you looked. For unknown, what is established.",
+        "The answer itself, short. For empty, where you looked. For unknown, what is established.",
       ),
     reference: z
       .string()
       .trim()
       .min(1)
-      .max(600)
       .optional()
       .describe("The decisive record IDs, with a few words on why each one decides it."),
     uncertain: z
       .string()
       .trim()
       .min(1)
-      .max(600)
       .optional()
       .describe("What is still open and could change the answer. Leave it out if nothing is."),
     source: workerSourceSchema.optional().describe("The material you actually worked from."),

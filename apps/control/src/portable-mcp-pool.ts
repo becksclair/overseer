@@ -999,14 +999,17 @@ export class PortableMcpPool {
         throw new PortableMcpError(`MCP tool "${toolName}" did not run. ${error.message}`);
       throw error;
     }
-    let validArgs = false;
+    let checked: ReturnType<ReturnType<typeof validator.getValidator>>;
     try {
-      validArgs = validator.getValidator(rawTool.inputSchema)(args.sent).valid;
+      checked = validator.getValidator(rawTool.inputSchema)(args.sent);
     } catch {
       throw new PortableMcpError("The MCP tool input schema is unsupported.");
     }
-    if (!validArgs) {
-      throw new PortableMcpError(`Arguments for "${toolName}" did not match the tool schema.`);
+    if (!checked.valid) {
+      // Names the fields and what is wrong with them. It does not repeat the values.
+      throw new PortableMcpError(
+        `Arguments for "${toolName}" did not match the tool schema. ${checked.errorMessage}`,
+      );
     }
 
     const otherHints = hintsWithoutSending(rawTool["_meta"], args.sent);

@@ -212,6 +212,20 @@ describe("what a worker delivers", () => {
     expect(results()).toMatchObject([{ handle: data.agentId, outcome: "answered" }]);
   });
 
+  test("a long report arrives whole", async () => {
+    const [decision, reference, uncertain] = ["pay", "R117", "bank"].map((word) =>
+      Array(400).fill(word).join(" "),
+    ) as [string, string, string];
+    const { spawn } = session(async (_id, _prompt, _turn, tools) => {
+      expect(await report(tools, { ...answered, decision, reference, uncertain })).toEqual({
+        filed: true,
+      });
+      return "done";
+    });
+    const { data } = await spawn("Reconcile Oak", oak);
+    for (const text of [decision, reference, uncertain]) expect(data.result).toContain(text);
+  });
+
   test("empty, not settled, failed, stopped and unfiled are told apart", async () => {
     const { call, spawn } = session(async (_id, prompt, _turn, tools) => {
       if (prompt.includes("empty"))
@@ -250,13 +264,12 @@ describe("what a worker delivers", () => {
     expect(stopped?.result).toContain("Stopped before it had an answer.");
   });
 
-  test("a report without its evidence, too long or about another project is refused with the reason", async () => {
+  test("a report without its evidence or about another project is refused with the reason", async () => {
     const refusals: unknown[] = [];
     const { spawn, results } = session(async (_id, _prompt, _turn, tools) => {
       refusals.push(
         await report(tools, { ...answered, reference: undefined }),
         await report(tools, { outcome: "unknown", decision: "Half of it" }),
-        await report(tools, { ...answered, decision: "x".repeat(801) }),
         await report(tools, { ...answered, source: { project: "oak-east", revision: "export-7" } }),
       );
       return "done";
@@ -266,7 +279,6 @@ describe("what a worker delivers", () => {
     expect(refusals).toMatchObject([
       { kind: "denied", reason: expect.stringContaining("records that decide it") },
       { kind: "denied", reason: expect.stringContaining("what is missing") },
-      { kind: "denied", reason: expect.stringContaining("800") },
       { kind: "denied", reason: expect.stringContaining('Records of "oak-east" cannot answer it') },
     ]);
     expect(results()).toMatchObject([{ outcome: "unfiled" }]);

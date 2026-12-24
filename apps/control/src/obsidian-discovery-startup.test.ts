@@ -271,8 +271,8 @@ test.each(["exact-only", "invalid-discovery", "discovery"] as const)(
       if (discovery) {
         // A scan started by either bad value would consume this dispatch's only attempt.
         expect(requests.slice(1, 3).map(toolOutput)).toEqual([
-          "The tool failed",
-          "The tool failed",
+          expect.stringContaining("query: Invalid input: expected string, received number"),
+          expect.stringContaining("query: Invalid input: expected string, received boolean"),
         ]);
         expect(obsidianOutput(requests[3]!, requests[0]!)).toEqual({
           coverage: "configured-paths",

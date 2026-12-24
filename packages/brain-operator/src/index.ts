@@ -2459,8 +2459,13 @@ class BrainOperator implements OperatorContract {
         if (message.role === "toolResult" && !FROM_ADAPTER.has(message.content)) {
           // Pi's own results (an unknown tool, invalid arguments, an abort) can echo what the model
           // sent, unfenced. Pi sends this same object once this event settles.
-          const reason = this.#agent.state.tools.length
-            ? TOOL_FAILED
+          const { tools } = this.#agent.state;
+          const refusal =
+            this.#nonce && tools.some(({ name }) => name === message.toolName)
+              ? fence(this.#nonce, DAEMON_SOURCE, argumentRefusal(message.content))
+              : TOOL_FAILED;
+          const reason = tools.length
+            ? refusal
             : "No tools are available for this request. Do not retry tool calls.";
           Object.assign(message, toolText(reason, true));
         }
@@ -3670,9 +3675,14 @@ function agentTools(
         prepareArguments(args: unknown) {
           if (observation) args = observation.arguments(name, args);
           const input = captions ? splitActivity(args) : { args };
-          if (validateRawArguments && !inputSchema.safeParse(input.args).success) {
+          const checked = validateRawArguments && inputSchema.safeParse(input.args);
+          if (checked && !checked.success) {
             observation?.reportRejection("raw_arguments");
-            throw new Error("Invalid tool arguments");
+            throw new Error(
+              checked.error.issues
+                .map(({ path, message }) => `${path.join(".") || "arguments"}: ${message}`)
+                .join("\n"),
+            );
           }
           return input.activity || input.review ? args : input.args;
         },
@@ -3822,6 +3832,12 @@ export function fence(nonce: string, source: string, data: unknown): string {
 }
 
 const TOOL_FAILED = "The tool failed";
+
+/** Why Pi did not run a call: the fields and what is wrong with them, without the arguments sent. */
+function argumentRefusal(content: AgentToolResult["content"]): string {
+  const text = content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n");
+  return text.split("\n\nReceived arguments:")[0]!;
+}
 
 /** Content this adapter produced, already fenced or fixed. */
 const FROM_ADAPTER = new WeakSet<object>();

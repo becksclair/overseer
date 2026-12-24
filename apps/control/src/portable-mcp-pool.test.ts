@@ -317,7 +317,7 @@ test("PortableMcpPool connects lazily, filters app_only tools, caches catalog, r
     // Schema mismatch is rejected before hitting the remote server.
     const callsBeforeInvalid = mockServer.counts().callToolCount;
     await expect(pool.callTool(id, "set_volume", { level: "loud" })).rejects.toThrow(
-      "did not match the tool schema",
+      /did not match the tool schema\..*#\/level: (?!.*loud)/u,
     );
     expect(mockServer.counts().callToolCount).toBe(callsBeforeInvalid);
 
