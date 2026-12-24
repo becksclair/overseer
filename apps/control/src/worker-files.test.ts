@@ -1,0 +1,164 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import type { OperatorToolBinding } from "@overseer/operator-contract";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { FIND_FILES_TOOL_NAME, READ_FILE_TOOL_NAME, workerFiles } from "./worker-files.ts";
+
+let root: string;
+beforeEach(() => (root = realpathSync(mkdtempSync(join(tmpdir(), "overseer-worker-files-")))));
+afterEach(() => rmSync(root, { recursive: true, force: true }));
+
+const put = (path: string, content: string | Uint8Array) => {
+  mkdirSync(dirname(join(root, path)), { recursive: true });
+  writeFileSync(join(root, path), content);
+};
+type Reply = { kind: string; reason?: string; data: Record<string, any> };
+const ask = (
+  name: string,
+  args: Record<string, unknown>,
+  binding: OperatorToolBinding = workerFiles(() => true),
+) => binding.invoke(name, args, { toolCallId: "call" }) as Promise<Reply>;
+const find = async (args: Record<string, unknown>) =>
+  (await ask(FIND_FILES_TOOL_NAME, { folder: root, ...args })).data;
+const read = (path: string, offset?: number) =>
+  ask(READ_FILE_TOOL_NAME, { path: join(root, path), offset });
+const why = async (path: string) => (await read(path)).reason;
+const paths = (data: Record<string, any>) => data.found.map(({ path }: { path: string }) => path);
+
+/** The smallest PDF that holds one line of text. */
+function pdf(line: string) {
+  const text = `BT /F1 12 Tf 20 100 Td (${line}) Tj ET`;
+  const objects = [
+    "<</Type/Catalog/Pages 2 0 R>>",
+    "<</Type/Pages/Kids[3 0 R]/Count 1>>",
+    "<</Type/Page/Parent 2 0 R/MediaBox[0 0 400 200]/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>",
+    `<</Length ${text.length}>>stream\n${text}\nendstream`,
+    "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>",
+  ];
+  let file = "%PDF-1.4\n";
+  const offsets = objects.map((body, index) => {
+    const at = file.length;
+    file += `${index + 1} 0 obj${body}endobj\n`;
+    return `${String(at).padStart(10, "0")} 00000 n \n`;
+  });
+  const start = file.length;
+  return `${file}xref\n0 6\n0000000000 65535 f \n${offsets.join("")}trailer<</Size 6/Root 1 0 R>>\nstartxref\n${start}\n%%EOF`;
+}
+
+describe("find_files", () => {
+  test("lists a folder, or looks below it by name", async () => {
+    put("Rent.md", "a");
+    put("2026/Invoice Oak.md", "b");
+    put("2026/deep/invoice-elm.txt", "c");
+    expect(paths(await find({}))).toEqual(["2026/", "Rent.md"]);
+    expect(paths(await find({ name: "**/*invoice*" }))).toEqual([
+      "2026/Invoice Oak.md",
+      "2026/deep/invoice-elm.txt",
+    ]);
+    expect(paths(await find({ name: "2026/*.md" }))).toEqual(["2026/Invoice Oak.md"]);
+  });
+
+  test("finds words in files and says where to read on", async () => {
+    put("a.md", `${"filler ".repeat(400)}The Deposit\nis €340 (paid).`);
+    put("b.md", "nothing");
+    const { found } = await find({ text: "deposit is €340 (paid)" });
+    expect(found).toHaveLength(1);
+    const [{ offset, text }] = found[0].places;
+    expect(text).toContain("The Deposit is €340 (paid).");
+    expect((await read("a.md", offset)).data.text).toContain("The Deposit\nis €340 (paid).");
+  });
+
+  test("names what it left out or could not read, so that nothing looks like an empty result", async () => {
+    put(".private/a.md", "oak");
+    put("node_modules/x/a.md", "oak");
+    put("photo.jpg", new Uint8Array([255, 216, 0, 1]));
+    const data = await find({ text: "oak" });
+    expect(data).toMatchObject({
+      found: [],
+      complete: true,
+      foldersNotSearched: { count: 2, names: [".private/", "node_modules/"] },
+      couldNotRead: { count: 1, names: ["photo.jpg"] },
+    });
+    expect(paths(await find({ folder: join(root, ".private"), text: "oak" }))).toEqual(["a.md"]);
+  });
+
+  test("says when there was more", async () => {
+    for (let i = 0; i < 205; i++) put(`n${i}.md`, "oak");
+    const data = await find({ name: "*.md" });
+    expect(data.found).toHaveLength(200);
+    expect(data).toMatchObject({ complete: false, stopped: expect.stringContaining("more than") });
+    put("many.txt", "elm ".repeat(9));
+    const [file] = (await find({ name: "many.txt", text: "elm" })).found;
+    expect(file.places).toHaveLength(5);
+    expect(file.morePlaces).toBe(4);
+  });
+
+  test("does not follow a link that leads back up", async () => {
+    put("a.md", "oak");
+    symlinkSync(root, join(root, "loop"));
+    expect(paths(await find({ text: "oak" }))).toEqual(["a.md"]);
+  });
+});
+
+describe("read_file", () => {
+  test("returns a long file in pages that join up again", async () => {
+    const text = Array.from({ length: 9000 }, (_, i) => `line ${i} ñ`).join("\n");
+    put("long.md", text);
+    let whole = "";
+    let next: number | undefined = 0;
+    let pages = 0;
+    while (next !== undefined) {
+      const { data } = await read("long.md", next);
+      whole += data.text;
+      next = data.next;
+      pages++;
+      if (next !== undefined) expect(data.text.endsWith("\n")).toBe(true);
+    }
+    expect(pages).toBeGreaterThan(1);
+    expect(whole).toBe(text);
+  });
+
+  test("reads old Windows text and a PDF", async () => {
+    put("banco.csv", Uint8Array.from([0x41, 0xf1, 0x6f, 0x3b, 0x80])); // "Año;€" there
+    expect((await read("banco.csv")).data.text).toBe("Año;€");
+    put("oak.pdf", pdf("Deposit 340 EUR"));
+    expect((await read("oak.pdf")).data.text).toContain("Deposit 340 EUR");
+    expect(paths(await find({ text: "deposit 340" }))).toEqual(["oak.pdf"]);
+  });
+
+  test("tells apart what is missing, a folder, no text and a wrong path", async () => {
+    put("folder/a.md", "a");
+    put("photo.jpg", new Uint8Array([255, 216, 0, 1]));
+    put("scan.pdf", "%PDF-1.4 broken");
+    expect(await why("gone.md")).toBe("Nothing exists at this path.");
+    expect(await why("folder")).toContain("This is a folder");
+    expect(await why("photo.jpg")).toContain("no text");
+    expect(await why("scan.pdf")).toContain("No text could be read from this PDF");
+    expect((await ask(READ_FILE_TOOL_NAME, { path: "a.md" })).reason).toContain("absolute path");
+    expect((await ask(FIND_FILES_TOOL_NAME, { folder: "~" })).data.folder).toBe(
+      realpathSync(homedir()),
+    );
+  });
+});
+
+test("nothing is read, or answered, once the session may not hold results", async () => {
+  put("a.md", "oak");
+  let asked = 0;
+  const path = join(root, "a.md");
+  expect(
+    await ask(
+      READ_FILE_TOOL_NAME,
+      { path },
+      workerFiles(() => false),
+    ),
+  ).toMatchObject({
+    kind: "denied",
+  });
+  const lost = await ask(
+    READ_FILE_TOOL_NAME,
+    { path },
+    workerFiles(() => ++asked === 1),
+  );
+  expect(JSON.stringify(lost)).not.toContain("oak");
+});

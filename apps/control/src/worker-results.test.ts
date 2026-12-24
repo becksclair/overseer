@@ -620,6 +620,43 @@ describe("a Brain thread", () => {
   });
 });
 
+describe("reading files", () => {
+  test("a general worker of the owner's private session reads for itself, and again after a restart", async () => {
+    const path = join(ledgerPath(), "..", "oak.md");
+    writeFileSync(path, "Deposit €340");
+    const handler: Handler = async (_id, _prompt, _turn, tools) => {
+      const read = (await tools!.invoke("read_file", { path }, { toolCallId: "read" })) as {
+        data: { text: string };
+      };
+      await report(tools, { ...answered, source: undefined, decision: read.data.text });
+      return "filed";
+    };
+    const ledger = ledgerPath();
+    const first = session(handler, { path: ledger });
+    const { data } = await first.spawn("What was the deposit?");
+    expect(first.results()?.[0]?.decision).toBe("Deposit €340");
+    await first.coordinator.close();
+
+    writeFileSync(path, "Deposit €360");
+    const second = workers(handler, { path: ledger });
+    await second.call("send_input", { target: data!.agentId, message: "Read it again" });
+    expect(second.results()?.[0]?.decision).toBe("Deposit €360");
+  });
+
+  test("a plugin worker keeps to its plugins, and a session without results gets no files", async () => {
+    const offered: string[][] = [];
+    const handler: Handler = (_id, _prompt, _turn, tools) => {
+      offered.push((tools?.tools ?? []).map(({ name }) => name));
+      return "done";
+    };
+    await session(handler).spawn("Look", { plugins: ["notes"] });
+    await session(handler, { allow: () => false }).spawn("Look");
+    expect(offered).toHaveLength(2);
+    expect(offered.flat()).not.toContain("read_file");
+    expect(offered.flat()).not.toContain("find_files");
+  });
+});
+
 describe("access", () => {
   test("disabling a plugin withdraws what its worker found, without saying it again", async () => {
     const { ledger, coordinator, spawn, call, results } = session(
