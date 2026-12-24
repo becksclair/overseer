@@ -33,6 +33,8 @@ test.each([
   [{ done: 0.9 }, { told: 0.58, not_told: 0.42 }, { told: false, stands: "done" }],
   [{ needs_decision: 0.94 }, { not_told: 0.9 }, { told: false, stands: "needs_decision" }],
   [{ needs_decision: 0.6, done: 0.4 }, { not_told: 0.9 }, { told: false, stands: "done" }],
+  // Hearing a question does not settle it, so it still has to reach a phone.
+  [{ needs_decision: 0.96 }, { told: 0.92 }, { told: false, stands: "needs_decision" }],
   [{ calling: 0.92 }, { not_told: 0.95 }, { told: false, stands: "calling" }],
 ] as const)("%j and %j", async (stands, told, expected) => {
   expect(await answering(stands, told).judge({ ...job, callPlaced: "calling" in stands })).toEqual(

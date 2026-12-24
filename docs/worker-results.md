@@ -63,7 +63,7 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
 `JobAlerts` watches each job that the owner delegated on an app voice call, once no call is up. It
 waits until the job and its background workers are done, and adds a worker's result only if the job
 ended before receiving it. If the owner has not had the outcome on a screen, a judge compares the
-result with what was said on the call. A question that they answered later on the call is settled too.
+result with what was said on the call. A question is settled once they answer it on the call. If they only heard it, it still alerts the phone.
 Whatever they were not told becomes one `job_result` item in
 the phone inbox, which alerts the companion phone. "Delivered" is recorded only when the phone
 confirms that it posted the notification. If the judge fails, the owner is alerted.
