@@ -12,7 +12,7 @@ afterEach(() => {
 function checkout() {
   const root = mkdtempSync(join(tmpdir(), "desktop-freshness-"));
   roots.push(root);
-  for (const folder of ["apps/desktop/src", "packages/protocol/src"])
+  for (const folder of ["apps/desktop/src", "packages/protocol/src", "vendor/clickthrough/src"])
     mkdirSync(join(root, folder), { recursive: true });
   const builds: string[] = [];
   const write = (file: string, text: string) => writeFileSync(join(root, file), text);
@@ -33,7 +33,9 @@ test("builds once, then again only after a source or a shared package changed", 
   expect(freshDesktop({ root, build })).toBe("reused");
   write("packages/protocol/src/index.ts", "two");
   expect(freshDesktop({ root, build })).toBe("built");
-  expect(builds).toHaveLength(2);
+  write("vendor/clickthrough/src/index.ts", "one");
+  expect(freshDesktop({ root, build })).toBe("built");
+  expect(builds).toHaveLength(3);
 });
 
 test("a run that may not build refuses an outdated app and takes a current one", () => {

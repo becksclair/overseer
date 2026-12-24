@@ -18,6 +18,8 @@ const INPUTS = [
   "apps/desktop/{package,tsconfig}.json",
   "packages/*/{src,assets,native}/**/*",
   "packages/*/package.json",
+  "vendor/*/{src,compatibility,native}/**/*",
+  "vendor/*/package.json",
   "scripts/build-desktop.ts",
   "bun.lock",
 ];
