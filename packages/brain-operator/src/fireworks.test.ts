@@ -424,6 +424,8 @@ test("owner attachments reach only their own DeepSeek request, fenced and outsid
       expect(body).toContain("private α");
       expect(body).toContain("data:image/png;base64," + image);
     }
+    expect(JSON.stringify(records)).not.toContain("private α");
+    expect(JSON.stringify(records)).not.toContain(image);
     const events = await operator.events();
     expect(
       (

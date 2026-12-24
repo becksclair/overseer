@@ -44,13 +44,7 @@ export class AttachmentStore {
   ) {
     this.root = resolve(root);
     this.initialized = this.initialize();
-    // A failed clean-up never refuses an upload or a read. Every session deletion cleans again.
-    this.startupClean = this.sweep().catch((error: unknown) =>
-      console.warn(
-        "Attachment clean-up failed",
-        error instanceof Error ? error.message : String(error),
-      ),
-    );
+    this.startupClean = this.sweep();
   }
 
   /** The private folder; if it could not be prepared, the next caller retries it. */
@@ -83,7 +77,6 @@ export class AttachmentStore {
     if (!input.body) throw new Error("Attachment body is required");
     const id = randomUUID();
     const temporaryPath = join(this.root, `${TEMPORARY_PREFIX}${id}`);
-    const finalPath = join(this.root, id);
     const handle = await open(temporaryPath, "wx", 0o600);
     const hash = createHash("sha256");
     const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -91,7 +84,7 @@ export class AttachmentStore {
     let prefixLength = 0;
     let sizeBytes = 0;
     let validText = true;
-    let published = false;
+    let registered = false;
     const reader = input.body.getReader();
     try {
       for (;;) {
@@ -138,12 +131,10 @@ export class AttachmentStore {
         connectionEpoch: input.epoch,
         createdAt: Date.now(),
       };
-      // Publish only inside the registering transaction: a sweep that lists the final name
-      // then waits for this write, and finds the row instead of an orphan to remove.
-      this.ledger.registerAttachment(metadata, () => {
-        renameSync(temporaryPath, finalPath);
-        published = true;
-      });
+      // The row comes first: a crash between the two leaves a row and a temporary file, which expire.
+      this.ledger.registerAttachment(metadata);
+      registered = true;
+      renameSync(temporaryPath, join(this.root, id));
       return {
         id: metadata.id,
         filename: metadata.filename,
@@ -157,8 +148,11 @@ export class AttachmentStore {
       } catch {
         // Already closed after a successful stream.
       }
-      // A rename that ran before the transaction rolled back leaves only the final name.
-      await rm(published ? finalPath : temporaryPath, { force: true });
+      await rm(temporaryPath, { force: true });
+      if (registered)
+        await this.cleanUp(async () => {
+          this.ledger.removeReadyAttachment(id, input.sessionId, input.ownerId, input.epoch);
+        });
       throw error;
     }
   }
@@ -202,24 +196,46 @@ export class AttachmentStore {
     return resolved;
   }
 
+  /** Runs at startup and after each session deletion. It never fails its caller. */
   async sweep(now = Date.now()): Promise<void> {
-    await this.ready();
-    await this.assertPrivateRoot();
-    this.ledger.expireAttachmentRecords(now);
-    await this.deleteRemovedFiles();
-    for (const name of await readdir(this.root)) {
-      if (!isTemporaryUpload(name)) continue;
-      const path = join(this.root, name);
-      const file = await statIfPresent(path);
-      if (file?.isFile() && now - file.mtimeMs > READY_TTL_MS) await rm(path, { force: true });
-    }
+    await this.cleanUp(async () => {
+      await this.ready();
+      await this.assertPrivateRoot();
+      this.ledger.expireAttachmentRecords(now);
+      await this.deleteRemovedFiles();
+      let unknown = 0;
+      for (const name of await readdir(this.root)) {
+        if (GENERATED_ID.test(name) && !this.ledger.attachmentRecord(name)) unknown++;
+        if (!isTemporaryUpload(name)) continue;
+        const path = join(this.root, name);
+        const file = await statIfPresent(path);
+        if (file?.isFile() && now - file.mtimeMs > READY_TTL_MS) await rm(path, { force: true });
+      }
+      if (unknown)
+        console.warn("Attachment clean-up kept files that this ledger does not know:", unknown);
+    });
   }
 
   /** Deletes only files whose rows this ledger deleted. Any other file may be another ledger's. */
   private async deleteRemovedFiles(): Promise<void> {
-    for (const id of this.ledger.removedAttachmentIds()) {
-      await rm(join(this.root, id), { force: true });
-      this.ledger.forgetRemovedAttachment(id);
+    await this.cleanUp(async () => {
+      for (const id of this.ledger.removedAttachmentIds())
+        await this.cleanUp(async () => {
+          await rm(join(this.root, id), { force: true });
+          this.ledger.forgetRemovedAttachment(id);
+        });
+    });
+  }
+
+  /** What could not be cleaned up stays recorded, so the next sweep tries again. */
+  private async cleanUp(work: () => Promise<void>): Promise<void> {
+    try {
+      await work();
+    } catch (error) {
+      console.warn(
+        "Attachment clean-up failed",
+        error instanceof Error ? error.message : String(error),
+      );
     }
   }
 
