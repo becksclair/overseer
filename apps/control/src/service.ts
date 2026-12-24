@@ -837,8 +837,11 @@ export type ControlServiceOptions = {
 };
 
 const json = (value: unknown, status = 200) => Response.json(value, { status });
-/** Stays under Android's 256 KiB control frame limit once base64-encoded. */
-const FILE_PART_BYTES = 150_000;
+/**
+ * On a slow phone line a part has to arrive within Android's 5 second ping, or the control socket
+ * drops and takes the open approval card with it.
+ */
+const FILE_PART_BYTES = 30_000;
 const filePart = (bytes: Uint8Array, offset: number) => {
   const end = offset + FILE_PART_BYTES;
   return {

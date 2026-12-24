@@ -3556,12 +3556,10 @@ describe("control service", () => {
           singleUseNonce: card.singleUseNonce,
         },
       });
-      const first = await send("audio", { itemId: "wa-test", offset: 0 });
-      expect(JSON.stringify(first).length).toBeLessThan(256 * 1024);
-      const rest = await send("audio", { itemId: "wa-test", offset: first.audio.nextOffset });
-      expect(rest.audio.nextOffset).toBeUndefined();
       expect(
-        Buffer.concat([first, rest].map((part) => Buffer.from(part.audio.data, "base64"))),
+        await readParts(
+          async (offset) => (await send("audio", { itemId: "wa-test", offset })).audio,
+        ),
       ).toEqual(recording);
       recording = undefined;
       expect(await send("audio", { itemId: "wa-test", offset: 0 })).toMatchObject({
@@ -3828,6 +3826,19 @@ describe("mobile update activity", () => {
   });
 });
 
+/** Reads a file part by part. Each must cross a 10 KB/s line within Android's 5 second ping. */
+async function readParts(ask: (offset: number) => Promise<{ data?: string; nextOffset?: number }>) {
+  const parts: Buffer[] = [];
+  let offset: number | undefined = 0;
+  while (offset !== undefined) {
+    const { data = "", nextOffset } = await ask(offset);
+    expect(data.length).toBeLessThan(50_000);
+    parts.push(Buffer.from(data, "base64"));
+    offset = nextOffset;
+  }
+  return Buffer.concat(parts);
+}
+
 test("Apparition binds reads and approval-gated clicks to the connected desktop after a turn", async () => {
   const id = crypto.randomUUID();
   const target = { plugin: "apparition", server: "apparition" };
@@ -4017,12 +4028,8 @@ test("an attached file reaches the app that shows its card, in parts, and no oth
     // An older app refuses a card with a field that it does not know.
     expect((await older.show()).args.message.attachments).toEqual([file]);
 
-    const first = await current.ask(card.approvalId, 0);
-    const rest = await current.ask(card.approvalId, first.nextOffset);
-    expect(rest.nextOffset).toBeUndefined();
-    const parts = [first, rest].map(({ data }) => Buffer.from(data, "base64"));
-    expect(Buffer.concat(parts).equals(picture)).toBeTrue();
-    expect(Math.max(...[first, rest].map(({ data }) => data.length))).toBeLessThan(256 * 1024);
+    const received = await readParts((offset) => current.ask(card.approvalId, offset));
+    expect(received.equals(picture)).toBeTrue();
     expect(await older.ask(card.approvalId, 0)).toMatchObject({
       reason: "This file is no longer waiting for approval.",
     });
