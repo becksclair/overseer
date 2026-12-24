@@ -702,7 +702,7 @@
   max-height: calc(100dvh - var(--titlebar-height) - var(--call-head) - 2.4rem);
   overflow-y: auto;
 }
-:root[data-call-layout="phone"][data-drawer="closed"] #feedback {
+:root[data-call-layout="phone"][data-drawer="closed"]:not([data-panel]) #feedback {
   top: var(--call-notice-top);
   bottom: auto;
 }

@@ -74,6 +74,7 @@ import type { PhoneLineSettingsRecord } from "./phone-line-settings.ts";
 import {
   extractSpeakerAttributedOutcome,
   quoteCandidates,
+  codeCandidates,
   conditionCandidates,
   extractTranscriptTurns,
   confirmedInterval,
@@ -4926,6 +4927,11 @@ export class OutboundErrandOrchestrator {
               this.#store.getErrand(active.errandId)?.brief?.earlierCommitment === "possible",
             turns,
             prices: quoteCandidates(turns, active.brief.mandate),
+            codes: codeCandidates(turns, {
+              goal: active.brief.goal,
+              orderOrDetails: active.brief.orderOrDetails,
+              previousTerms: this.#store.getErrand(active.errandId)?.acceptedTerms,
+            }),
             conditions: active.brief.mandate?.requested?.some(
               (key) => key === "minimum" || key === "notice" || key === "price",
             )
@@ -5444,6 +5450,11 @@ export class OutboundErrandOrchestrator {
             previousTerms: matchedErrand.acceptedTerms?.summary,
             turns,
             prices: quoteCandidates(turns, matchedErrand.brief?.mandate),
+            codes: codeCandidates(turns, {
+              goal: matchedErrand.goal,
+              orderOrDetails: matchedErrand.brief?.orderOrDetails,
+              previousTerms: matchedErrand.acceptedTerms,
+            }),
             conditions: matchedErrand.brief?.mandate?.requested?.some(
               (key) => key === "minimum" || key === "notice" || key === "price",
             )

@@ -1,0 +1,278 @@
+import { expect, test } from "bun:test";
+import { codesIn, createCodeEar, misread, writtenCodes, type CodeEar } from "./code-ear.ts";
+import { FakeSocket } from "./gateway-fixture.ts";
+import { OpenAiLiveGateway } from "./index.ts";
+
+const codes = (text: string) => codesIn(text).map(({ digits }) => digits);
+
+test("finds the codes and long numbers she says, and nothing else", () => {
+  expect(codes("Es el cero cero siete, cuatro cinco dos... uno ocho.")).toEqual(["00745218"]);
+  expect(codes("Erre e ese, guion, cuatro cero ocho.")).toEqual(["408"]);
+  expect(codes("RES-408, or 612 345 678.")).toEqual(["408", "612345678"]);
+  expect(codes("It's K D, double five, oh six.")).toEqual(["5506"]);
+  expect(codes("Más tres cuatro, seiscientos doce, veinticinco, cincuenta y cinco.")).toEqual([
+    "346122555",
+  ]);
+  expect(codesIn("Sí, es tres ce ge, cinco uno, siete siete, be cero. ¿Vale?")).toEqual([
+    { digits: "351770", said: "tres ce ge, cinco uno, siete siete, be cero" },
+  ]);
+  for (const text of [
+    "Son veinticuatro con noventa, IVA incluido. O mil doscientos cuarenta y nueve con cincuenta.",
+    "El jueves veinticuatro a las ocho y media, para dos o tres personas.",
+    "Calle Mayor, cuarenta y cinco, segundo B. Mide sesenta por ochenta y cinco.",
+    "That's one hundred and twenty euros, at 10:30, or £1,249.50.",
+    "One or two of us, on the 24th of December 2026.",
+  ])
+    expect(codes(text)).toEqual([]);
+});
+
+test("writes down a code as it was spoken", () => {
+  for (const [said, ...written] of [
+    ["The order number is three, zero zero zero, five five, eight six six.", "300055866"],
+    ["Triple zero, four, then nine nine one", "0004"],
+    ["trescientos... cero, cinco, cinco... ocho, seis, seis. ¿Correcto?", "300055866"],
+    ["Cinco, uve doble, be, dos dos, cero tres, ka, siete.", "5WB2203K7"],
+    ["Five W B, two two, zero three, K seven. It's 4006 6718.", "5WB2203K7", "40066718"],
+    // The word a letter is spelled by counts for more than the letter.
+    ["M for Mike, T for Delta, nine nine one four", "MD9914"],
+    ["Eme de Madrid, de de Dinamarca, nueve, nueve, uno, cuatro. Repítemelo", "MD9914"],
+    // "A" may be the letter or the start of "a ver".
+    ["Ocho, dos, seis, uno. A ver", "8261"],
+    ["Ocho, dos, seis, uno a ver", "8261A", "8261"],
+    ["El pedido de 4567 a nombre de Clara", "D4567A", "D4567", "4567A", "4567"],
+    ["Order ID 300055866, OK?", "ID300055866OK", "ID300055866", "300055866OK", "300055866"],
+    ["erre e ese guion cuatro cuatro cero ocho", "RES4408"],
+    ["cinco, be, i griega, dos dos, cero tres", "5BY2203"],
+    ["doble uve uno dos tres", "W123"],
+    ["Three zero zero, uh, zero five five, um, eight six six", "300055866"],
+    ["M like Mike, D as in Delta, 9914", "MD9914"],
+    ["[REDACTED] 4567 [laugh] 8", "45678"],
+    ["300055866's your order number. MM 4408", "300055866", "MM4408", "4408"],
+    ["So the full one's three zero zero zero, five five, eight six six", "300055866"],
+    ["El 22 de enero a las 9:15, 386,20 €."],
+  ] as const)
+    expect(writtenCodes(said)).toEqual([...written]);
+});
+
+test("accepts a code however the listener writes it", () => {
+  for (const [said, ...heard] of [
+    [
+      "tres tres uno, uno nueve cero, cero cuatro",
+      "331-190-04.",
+      "Doble tres, doble uno, nueve, doble cero, cuatro.",
+      "treinta y tres, once, noventa, cero cuatro",
+      "dos treses, dos unos, nueve, dos ceros, cuatro",
+    ],
+    ["Six one two, two five five, five seven seven", "Six twelve, 25, fifty-five, seventy-seven"],
+    ["uve doble tres cuatro cinco seis", "W3456", "uve doble tres cuatro cinco seis"],
+    ["cuatro cinco seis siete i griega", "4567Y"],
+    ["Tres ce ge, cinco uno, siete siete, be cero.", "3CG5177B0", "3 cegé 5177 ve 0"],
+    ["OK. Three three one, one nine zero.", "Okay, 331-190."],
+    ["Your PIN: four five six seven.", "Your pin, 4567."],
+    ["Oh, four five six seven.", "4567."],
+    ["We open at nine oh five.", "We open at 9:05."],
+    ["Between two hundred and three hundred pounds.", "Between £200 and £300."],
+    ["three O four five six", "30456", "3O456", "three oh four five six"],
+    ["R O four oh eight", "R0408", "RO408"],
+    ["seis doce, treinta, cinco cinco, setenta", "612 30 55 70"],
+    ["six twelve, fifty, five five, seventy", "612 50 55 70"],
+    ["La habitación doble, cuatro cinco seis siete.", "La habitación doble, 4567."],
+    [
+      "It's £24.90, and the code is four five six seven.",
+      "It's twenty-four ninety. The code is 4567",
+    ],
+    ["The code is three three one one, for half past two.", "The code is 3311 for 2:30."],
+  ])
+    for (const text of heard) expect(misread(said!, text)).toEqual([]);
+});
+
+test("catches a digit dropped, doubled or changed, wherever it is", () => {
+  const said = "tres tres uno, uno nueve cero, cero cuatro";
+  for (const heard of ["331-190-4", "3311900", "33119003", "333119004", "331190044", ""])
+    expect(misread(said, heard)).toEqual([{ digits: "33119004", said }]);
+  expect(misread(`${said}. Repito, ${said}.`, "3311904. Repito, 33119004.")).toHaveLength(1);
+  // The letters came out as one more digit.
+  expect(misread("RES, cuatro cero ocho ocho", "Tres 4088")).toHaveLength(1);
+});
+
+const yes = () => true;
+let isCode = true;
+const hear = async (allowed: () => boolean, ...answers: string[]) => {
+  const models: unknown[] = [];
+  const ear = createCodeEar({
+    apiKey: "test-key",
+    isCode: async () => isCode,
+    fetch: async (_url, { body }) => {
+      models.push((body as FormData).get("model"));
+      return Response.json({ text: answers[models.length - 1] });
+    },
+  });
+  const slip = await ear({
+    pcm: new Uint8Array(48),
+    said: "Es cero cero siete, cuatro cinco dos, uno ocho.",
+    locale: "es-ES",
+    allowed,
+  });
+  return { asked: models.length, slip };
+};
+
+test("needs two recognisers to miss a digit before it calls it a slip", async () => {
+  expect(await hear(yes, "007 452 18")).toEqual({ asked: 1, slip: undefined });
+  expect(await hear(yes, "0074518", "00745218")).toEqual({ asked: 2, slip: undefined });
+  expect(await hear(yes, "0074518", "007 45 18")).toEqual({
+    asked: 2,
+    slip: {
+      code: "00745218",
+      said: "cero cero siete, cuatro cinco dos, uno ocho",
+      heard: "007 45 18",
+    },
+  });
+  // Two hearings differ, but it was no code: "nine oh five" and "9:05".
+  isCode = false;
+  expect(await hear(yes, "0074518", "007 45 18")).toEqual({ asked: 2, slip: undefined });
+  isCode = true;
+  // The call is locked while the first one listens.
+  let asked = 0;
+  expect(await hear(() => (asked += 1) === 1, "0074518")).toEqual({ asked: 1, slip: undefined });
+});
+
+async function call(codeEar: CodeEar, isPhoneAuthLocked = () => false) {
+  const socket = new FakeSocket();
+  const gateway = new OpenAiLiveGateway({
+    apiKey: "test-key",
+    codeEar,
+    isPhoneAuthLocked,
+    timing: {
+      codeEarQuietMs: 5,
+      codeSlipWaitMs: 1_000,
+      callEndNoSpeechMs: 100,
+      callEndPlayoutBufferMs: 0,
+      phoneReplyWindowMs: 0,
+    },
+    onFunctionCall: () => {},
+    fetch: async () =>
+      Response.json({ session: { id: "live_codes" }, transport: { sdp: "v=0\r\nanswer" } }),
+    socketFactory: async () => {
+      setTimeout(() => socket.onopen?.(), 0);
+      return socket;
+    },
+  });
+  await gateway.createCall({
+    voiceSessionId: "codes",
+    sessionChannel: "phone_call",
+    sdp: "v=0\r\n",
+    persona: { effectiveLiveInstructions: "Be concise.", voice: "marin", assistantName: "Kate" },
+  });
+  await Bun.sleep(5);
+  let clock = 0;
+  // Three seconds of audio, silent in the last one.
+  const says = (text: string, { missing = -1, pauses = true, early = 0 } = {}) => {
+    for (let at = 0; at < 3_000; at += 1_000)
+      if (at !== missing)
+        socket.emit({
+          type: "session.output_audio.delta",
+          delta: Buffer.alloc(48 * 1_000, pauses && at === 2_000 ? 0 : 9).toString("base64"),
+          start_ms: clock + at,
+          end_ms: clock + at + 1_000,
+        });
+    socket.emit({
+      type: "session.output_transcript.delta",
+      event_id: crypto.randomUUID(),
+      delta: text,
+      start_ms: clock + 1_000 - early,
+      end_ms: clock + 2_000,
+    });
+    clock += 3_000;
+  };
+  const corrections = () =>
+    socket.sent.filter(({ type }) => type === "session.commentary.append").map((e) => e.content);
+  return { gateway, socket, says, corrections };
+}
+
+const SLIP = {
+  code: "33119004",
+  said: "three three one, one nine zero, zero four",
+  heard: "331 190 4",
+};
+
+test("has her put a misread code right with what was heard, twice at most", async () => {
+  const clips: number[] = [];
+  const line = await call(async ({ pcm }) => {
+    clips.push(pcm.length / 48);
+    return SLIP;
+  });
+  for (const times of [1, 2, 2]) {
+    line.says("It's three three one, one nine zero, zero four.");
+    await Bun.sleep(30);
+    expect(line.corrections()).toHaveLength(times);
+  }
+  expect(clips[0]).toBe(3_000);
+  expect(line.corrections()[0]).toContain(`"${SLIP.heard}"`);
+  expect(line.corrections()[0]).toContain(`"${SLIP.said}"`);
+  line.gateway.closeAll();
+});
+
+test("listens to a code whole, however late its words come", async () => {
+  const heard: [string, number][] = [];
+  const line = await call(async ({ said, pcm }) => {
+    heard.push([said, pcm.length / 48]);
+    return undefined;
+  });
+  line.says("Okay. ");
+  await Bun.sleep(30);
+  // No new word for a while, but she is still speaking.
+  line.says("Seven ", { pauses: false, early: 1_200 });
+  await Bun.sleep(30);
+  line.says("three three, five two two, zero zero.");
+  await Bun.sleep(150);
+  expect(heard).toEqual([["Seven three three, five two two, zero zero.", 7_000]]);
+  line.gateway.closeAll();
+});
+
+test("does not judge a code when part of the audio is missing", async () => {
+  let listened = 0;
+  const line = await call(async () => {
+    listened += 1;
+    return undefined;
+  });
+  line.says("Three three one, one nine zero, zero four.", { missing: 1_000 });
+  await Bun.sleep(30);
+  expect(listened).toBe(0);
+  line.gateway.closeAll();
+});
+
+test("does not hang up on a code that may need putting right", async () => {
+  const { promise, resolve } = Promise.withResolvers<typeof SLIP>();
+  const line = await call(() => promise);
+  line.says("Three three one, one nine zero, zero four.");
+  await Bun.sleep(10);
+  line.says("Goodbye!");
+  await Bun.sleep(10);
+  let done = false;
+  const finished = line.gateway
+    .finishPhoneSpeech({ voiceSessionId: "codes", providerSessionId: "live_codes" })
+    .then(() => (done = true));
+  await Bun.sleep(200);
+  expect(done).toBe(false);
+  resolve(SLIP);
+  await Bun.sleep(50);
+  expect(line.corrections()).toHaveLength(1);
+  await finished;
+  line.gateway.closeAll();
+});
+
+test("does not listen to ordinary talk, or to a call that is still locked", async () => {
+  let listened = 0;
+  const ear: CodeEar = async () => {
+    listened += 1;
+    return undefined;
+  };
+  const open = await call(ear);
+  open.says("Lunch is at half past two, for three people, about twenty euros each.");
+  const locked = await call(ear, () => true);
+  locked.says("Three three one, one nine zero, zero four.");
+  await Bun.sleep(30);
+  expect(listened).toBe(0);
+  open.gateway.closeAll();
+  locked.gateway.closeAll();
+});
