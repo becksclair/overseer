@@ -3,7 +3,7 @@ import { codesIn, createCodeEar, misread, writtenCodes, type CodeEar } from "./c
 import { FakeSocket } from "./gateway-fixture.ts";
 import { OpenAiLiveGateway } from "./index.ts";
 
-const codes = (text: string) => codesIn(text).map(({ digits }) => digits);
+const codes = (text: string) => codesIn(text).map(({ signs }) => signs);
 
 test("finds the codes and long numbers she says, and nothing else", () => {
   expect(codes("Es el cero cero siete, cuatro cinco dos... uno ocho.")).toEqual(["00745218"]);
@@ -14,7 +14,7 @@ test("finds the codes and long numbers she says, and nothing else", () => {
     "346122555",
   ]);
   expect(codesIn("Sí, es tres ce ge, cinco uno, siete siete, be cero. ¿Vale?")).toEqual([
-    { digits: "351770", said: "tres ce ge, cinco uno, siete siete, be cero" },
+    { signs: "351770", said: "tres ce ge, cinco uno, siete siete, be cero" },
   ]);
   for (const text of [
     "Son veinticuatro con noventa, IVA incluido. O mil doscientos cuarenta y nueve con cincuenta.",
@@ -47,6 +47,26 @@ test("writes down a code as it was spoken", () => {
     ["Three zero zero, uh, zero five five, um, eight six six", "300055866"],
     ["M like Mike, D as in Delta, 9914", "MD9914"],
     ["[REDACTED] 4567 [laugh] 8", "45678"],
+    // "TE" is two letters. Only "te" is the name of one.
+    ["Seven TE, four four, one six, M three", "7TE4416M3"],
+    ["siete, te, e, cuatro cuatro, uno seis", "7TE4416"],
+    ["5WB for Bristol, 2203, K7", "5WB2203K7"],
+    ["Cinco, uve doble de Washington, be de Barcelona, dos dos, cero tres", "5WB2203"],
+    ["Five, X for X-ray, two two zero three", "5X2203"],
+    ["Five X for X ray, two two zero three", "5X2203"],
+    ["5WV for Bravo, 2203K7", "2203K7", "5WB2203K7"],
+    ["MN for Mike 4408", "4408", "MM4408"],
+    ["El DNI de Marta, 12345678", "12345678", "DNM12345678"],
+    [
+      "Pedido 4567, DNI de Marta 12345678",
+      "4567DNID",
+      "4567DNI",
+      "4567",
+      "12345678",
+      "4567DNM12345678",
+    ],
+    ["The PIN for Nora: 4567", "PIN4567", "4567"],
+    ["OK. For Marta, 4567", "4567"],
     ["300055866's your order number. MM 4408", "300055866", "MM4408", "4408"],
     ["So the full one's three zero zero zero, five five, eight six six", "300055866"],
     ["El 22 de enero a las 9:15, 386,20 €."],
@@ -89,10 +109,67 @@ test("accepts a code however the listener writes it", () => {
 test("catches a digit dropped, doubled or changed, wherever it is", () => {
   const said = "tres tres uno, uno nueve cero, cero cuatro";
   for (const heard of ["331-190-4", "3311900", "33119003", "333119004", "331190044", ""])
-    expect(misread(said, heard)).toEqual([{ digits: "33119004", said }]);
+    expect(misread(said, heard)).toEqual([{ signs: "33119004", said }]);
   expect(misread(`${said}. Repito, ${said}.`, "3311904. Repito, 33119004.")).toHaveLength(1);
   // The letters came out as one more digit.
   expect(misread("RES, cuatro cero ocho ocho", "Tres 4088")).toHaveLength(1);
+});
+
+test("hears whether a letter with a word came out, and leaves bare letters alone", () => {
+  const said = "Five W, B for Bravo, two two, zero three, D for Delta";
+  for (const heard of [
+    "5WB2203D.",
+    "5 W, V for Bravo, 2203, T for Delta.",
+    "5W Bravo 2203 Delta.",
+    "5 V, B for Bravo, 2203, D for Delta.",
+  ])
+    expect(misread(said, heard)).toEqual([]);
+  for (const heard of ["5W 2203, D for Delta.", "5WV2203D.", "5WB2203.", "5WB203D."])
+    expect(misread(said, heard)).toEqual([{ signs: "5B2203D", said }]);
+  // Every digit of it is checked, also one that stands between two letters.
+  expect(misread("Three, C for Charlie, five one, B for Bravo, zero", "3C51B.")).toHaveLength(1);
+  expect(misread("Uve de Valencia, be de Barcelona, tres uno cero", "VB310")).toEqual([]);
+  expect(misread("Ge de Granada, ce de Cáceres, nueve cero dos", "Granada Cáceres 902")).toEqual(
+    [],
+  );
+  expect(misread("B for Bristol, D for Dog, four five six", "Bristol, Dog, 456")).toEqual([]);
+  expect(misread("Uve de Valencia, be de Barcelona, tres uno cero", "V310")).toHaveLength(1);
+  expect(codes("I'm calling for Kate, D for Delta. Two of us.")).toEqual([]);
+});
+
+test("does not take a right code for a slip", () => {
+  for (const [said, ...heard] of [
+    [
+      "Quedamos a las nueve. Be de Barcelona, siete siete uno nueve.",
+      "A las 9:00. B de Barcelona, 7719.",
+    ],
+    [
+      "See you at nine. N for November, four five six seven.",
+      "See you at 9:00. N for November, 4567.",
+    ],
+    [
+      "See you at nine PM. B for Bravo, four five six seven.",
+      "See you at 9:00 PM. B for Bravo, 4567.",
+    ],
+    ["Son veinte. Be de Barcelona, siete siete uno nueve.", "Son 20,00 €. B de Barcelona, 7719."],
+    ["Seven, O for Oscar, B for Bravo, four five six", "70B456", "7OB456", "7, O for Oscar, B456"],
+    ["O de Oviedo, be de Barcelona, cuatro cinco seis", "0B456", "OB456"],
+    ["C for Carl, four five six seven", "C for Karl, 4567", "C4567"],
+    ["K for Cate, four five six seven", "K for Kate, 4567", "K4567"],
+    ["Five W, B for Bravo, two two, zero three", "5wb2203", "5WB2203"],
+    ["Five, X for X-ray, two two zero three", "5X2203", "5, X for Xray, 2203", "5 x ray 2203"],
+  ])
+    for (const text of heard) expect(misread(said!, text)).toEqual([]);
+  for (const [said, ...heard] of [
+    ["B for Bravo, M for Mike, 408", "B for Bravo, M for Mike, 488"],
+    ["El código es cuatro cinco seis cero, o eso creo.", "El código es 456, o eso creo."],
+    ["B for Bravo, B for Bravo, four five six seven", "B for Bravo, 4567", "B4567"],
+    ["5WB for Bristol, 2203", "5WV2203", "5W2203"],
+    ["Three five... B for Bravo, seven seven one nine", "3B7719"],
+    ["M for Mike. T for Tango. Nine nine one four.", "T9914"],
+    ["Seven, O for Oscar, B for Bravo, four five six", "7B456"],
+  ])
+    for (const text of heard) expect(misread(said!, text)).toHaveLength(1);
 });
 
 const yes = () => true;
