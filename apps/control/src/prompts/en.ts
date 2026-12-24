@@ -198,11 +198,11 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
   blockedSendNote: (senders, screen) => {
     const fact = {
       no_screen:
-        "cannot go out for now: it needs the owner's approval on a screen, and none is connected",
+        "cannot go out for now: it needs the owner's approval on a card in the Overseer app, and no connected screen can show one",
       outdated_app:
         "may not be able to go out: it needs the owner's approval on a screen, and the Overseer app in use is an older version that may not show the card",
     }[screen];
-    return `If the message just asked for goes through ${quotedNames("en-GB", senders)}, it ${fact}. The draft is being prepared. If they have already heard that from you, there is nothing to add. If not, now is when it is of use to them. How you put it is up to you.`;
+    return `If the message just asked for goes through ${quotedNames("en-GB", senders)}, it ${fact}. If they have already heard that from you, there is nothing to add. If not, now is when it is of use to them. How you put it is up to you.`;
   },
   sendApprovalBrief: (senders, screen) => {
     if (!senders.length) return "No enabled plugin asks for approval to send a message now.";
@@ -210,14 +210,15 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     const draft = senders.every(({ draftsFreely }) => draftsFreely)
       ? " Preparing a draft takes no approval."
       : "";
-    const rule = `Every message through ${names} needs the owner's approval on a screen: a card with the exact message opens there once it is ready. Only its buttons approve it, a spoken yes cannot.${draft}`;
+    const rule = (message: string) =>
+      `${message} needs the owner's approval on a screen: a card with the exact message opens there once it is ready. Only its buttons approve it, a spoken yes cannot.${draft}`;
     switch (screen) {
       case "ready":
-        return `${rule} A connected screen can show the card now.`;
+        return `${rule(`Every message through ${names}`)} A connected screen can show the card now.`;
       case "no_screen":
-        return `No message can go out through ${names} now, because no screen is connected. ${rule} No card waits for later: once Overseer is open on a screen, the send has to be asked for again. The owner may not realise this when asking for one, and otherwise finds out only when the work ends.`;
+        return `No message can go out through ${names} now, because no connected screen can show an approval card. ${rule("Each one")} No card waits for later: once Overseer is open on a screen that can show it, the send has to be asked for again. The owner may not realise this when asking, and otherwise finds out only when the work ends.`;
       case "outdated_app":
-        return `${rule} The Overseer app in use is an older version that may not be able to show the card. Then nothing can be sent until that app is updated.`;
+        return `${rule(`Every message through ${names}`)} The Overseer app in use is an older version that may not be able to show the card. Then nothing can be sent until that app is updated.`;
     }
   },
   analysisBrainSystemPrompt: [

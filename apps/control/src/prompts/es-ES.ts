@@ -119,11 +119,11 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
   blockedSendNote: (senders, screen) => {
     const fact = {
       no_screen:
-        "no puede salir por ahora: necesita su aprobación en una pantalla y no hay ninguna conectada",
+        "no puede salir por ahora: necesita su aprobación en una tarjeta de la app de Overseer y ninguna pantalla conectada puede mostrarla",
       outdated_app:
         "quizá no pueda salir: necesita su aprobación en una pantalla y la app de Overseer que usa es una versión antigua que puede que no muestre la tarjeta",
     }[screen];
-    return `Si el mensaje que acaba de pedir va por ${quotedNames("es-ES", senders)}, ${fact}. El borrador se está preparando. Si ya se lo has dicho, no hay nada que añadir. Si no, ahora es cuando le sirve saberlo. Cómo se lo cuentas es cosa tuya.`;
+    return `Si el mensaje que acaba de pedir va por ${quotedNames("es-ES", senders)}, ${fact}. Si ya se lo has dicho, no hay nada que añadir. Si no, ahora es cuando le sirve saberlo. Cómo se lo cuentas es cosa tuya.`;
   },
   sendApprovalBrief: (senders, screen) => {
     if (!senders.length)
@@ -132,14 +132,15 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
     const draft = senders.every(({ draftsFreely }) => draftsFreely)
       ? " Preparar un borrador no la requiere."
       : "";
-    const rule = `Cada mensaje por ${names} requiere su aprobación en pantalla: cuando está listo se abre ahí una tarjeta con el texto exacto. Solo se aprueba con sus botones, no de viva voz.${draft}`;
+    const rule = (message: string) =>
+      `${message} requiere su aprobación en pantalla: cuando está listo se abre ahí una tarjeta con el texto exacto. Solo se aprueba con sus botones, no de viva voz.${draft}`;
     switch (screen) {
       case "ready":
-        return `${rule} Ahora hay una pantalla conectada que puede mostrar la tarjeta.`;
+        return `${rule(`Cada mensaje por ${names}`)} Ahora hay una pantalla conectada que puede mostrar la tarjeta.`;
       case "no_screen":
-        return `Ahora no puede salir ningún mensaje por ${names}, porque no hay ninguna pantalla conectada. ${rule} No queda ninguna tarjeta esperando: cuando tenga Overseer abierto en una, hay que volver a pedir el envío. Quizá no lo sepa al pedirlo, y si no, se entera solo cuando termina la tarea.`;
+        return `Ahora no puede salir ningún mensaje por ${names}, porque ninguna pantalla conectada puede mostrar una tarjeta de aprobación. ${rule("Cada uno")} No queda ninguna tarjeta esperando: cuando tenga Overseer abierto en una que pueda, hay que volver a pedirlo. Quizá no lo sepa al pedirlo, y si no, se entera solo al acabar la tarea.`;
       case "outdated_app":
-        return `${rule} La app de Overseer que usa es una versión antigua que quizá no pueda mostrar la tarjeta. En ese caso no se puede enviar nada hasta que actualice la app.`;
+        return `${rule(`Cada mensaje por ${names}`)} La app de Overseer que usa es una versión antigua que quizá no pueda mostrar la tarjeta. En ese caso no se puede enviar nada hasta que actualice la app.`;
     }
   },
   analysisBrainSystemPrompt: [

@@ -6509,14 +6509,15 @@ export class OpenAiLiveGateway {
    * it. She may be acknowledging the request, so it waits for that.
    */
   private tellBlockedSend(call: ActiveCall, fact = this.blockedSend(call)): void {
-    if (!fact || !call.work || call.closed || call.standby || this.blockedSend(call) !== fact)
-      return;
+    // Work can outlive the connection that started it, and then only the host knows of it.
+    const working = call.work || this.opts.activeTask?.(call.voiceSessionId) !== undefined;
+    if (!fact || !working || call.closed || call.standby || this.blockedSend(call) !== fact) return;
     const busy =
       call.open.user ||
       call.open.assistant ||
       call.userSpeechStopped === false ||
       Date.now() < Math.max(call.ackDueUntil ?? 0, call.outputPlayoutUntil ?? 0);
-    if (!busy && this.append(call, "commentary", call.work.callId, fact.standing!.whenSending!)) {
+    if (!busy && this.append(call, "commentary", call.work?.callId, fact.standing!.whenSending!)) {
       fact.toldWhenSending = true;
       return;
     }
@@ -7735,7 +7736,7 @@ export class OpenAiLiveGateway {
       for (const key of call.watchPending) {
         const fact = call.watchFacts.get(key);
         // An instruction can cut her short, so it waits while she is speaking.
-        if (fact?.standing && call.open.assistant) continue;
+        if (fact?.standing && (call.open.assistant || call.standby)) continue;
         if (
           fact &&
           !(fact.standing

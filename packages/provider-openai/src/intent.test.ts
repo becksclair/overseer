@@ -778,4 +778,26 @@ test("the judge says whether a turn asks for a message to go out, only when that
       asked,
       questions: both,
     });
+
+  // Beside the question about today's plans, each answer goes to its own question.
+  for (const [settledBy, sends] of [
+    ["more", "yes"],
+    ["todays_plans", "no"],
+  ] as const) {
+    const mock = answering([
+      { choice: "delegate", confidence: 0.97 },
+      { choice: settledBy, confidence: 0.95 },
+      { choice: sends, confidence: 0.95 },
+    ]);
+    let asked = false;
+    const intent = await createDecisionsClassifier({ apiKey: "dummy-key", fetch: mock.fetcher })({
+      dialogue: [{ role: "user", text: "Let Nora know I'm running late." }],
+      ownerBriefingCovers: ["calendar"],
+      onSendsMessage: () => (asked = true),
+    });
+    expect(mock.bodies).toMatchObject([
+      { questions: [{ name: "intent" }, { name: "settled_by" }, { name: "sends_message" }] },
+    ]);
+    expect([intent, asked]).toEqual(settledBy === "more" ? ["delegate", true] : ["none", false]);
+  }
 });

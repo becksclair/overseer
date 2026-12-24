@@ -102,6 +102,8 @@ function harness(
     stallNextAttach?: boolean;
     /** The judge hears a request for a message to go out. */
     sendsMessage?: boolean;
+    /** She starts to say this before the judgement is in. */
+    replyWhileJudging?: string;
   } = {
     intent: options.intent ?? "unsure",
   };
@@ -167,6 +169,13 @@ function harness(
         : async ({ dialogue, activeTask, waitingTask, allowHangup, onSendsMessage }) => {
             askedAboutSending.push(!!onSendsMessage);
             if (state.sendsMessage) onSendsMessage?.();
+            if (state.replyWhileJudging)
+              push({
+                type: "session.output_transcript.delta",
+                delta: state.replyWhileJudging,
+                start_ms: 200,
+                end_ms: 300,
+              });
             classified.push({
               ...(activeTask ? { activeTask } : {}),
               ...(waitingTask ? { waitingTask } : {}),
@@ -694,11 +703,11 @@ const blocked = async () => {
   note("No screen is connected.", "The message cannot go out.");
   const told = () =>
     live.appends("commentary").filter(({ content }) => content === "The message cannot go out.");
-  const ask = async (id: string, sends: boolean) => {
+  const ask = async (id: string, sends: boolean, wait = 400) => {
     live.state.sendsMessage = sends;
     live.say("Tell Nora I'm late.");
     live.delegate(id);
-    await Bun.sleep(400);
+    await Bun.sleep(wait);
   };
   return { live, note, told, ask };
 };
@@ -1655,6 +1664,27 @@ describe("OpenAiLiveGateway", () => {
       expect(told()).toBeEmpty();
       expect(live.askedAboutSending).toEqual([true, false]);
     });
+  });
+
+  test("a message that cannot go out is not told over her words, nor once it can", async () => {
+    const { live, note, told, ask } = await blocked();
+    live.state.replyWhileJudging = "On it, ";
+    await ask("item_1", true, 130);
+    expect(live.calls).toHaveLength(1);
+    expect(told()).toBeEmpty();
+    // A screen connects while she is still speaking.
+    note("A screen is connected.");
+    await Bun.sleep(400);
+    expect(told()).toBeEmpty();
+  });
+
+  test("a message added to work from before a reconnection is told as well", async () => {
+    const { live, told, ask } = await blocked();
+    live.state.activeTask = "Tidy the notes";
+    live.state.intent = "steer";
+    await ask("item_1", true);
+    expect(live.calls.at(-1)?.name).toBe("steer_operator");
+    expect(told()).toHaveLength(1);
   });
 
   test("a newer badge in standby supersedes speech waiting for a quiet moment", async () => {

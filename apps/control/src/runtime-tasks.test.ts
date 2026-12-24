@@ -536,12 +536,10 @@ describe("sending work back to the operator", () => {
       inbox.socket.close();
       await until(() => facts().length === 3);
       expect(facts()[2]).toContain(
-        'No message can go out through "WhatsApp" now, because no screen is connected.',
+        'No message can go out through "WhatsApp" now, because no connected screen can show an approval card.',
       );
       expect(facts()[2]).toContain("No card waits for later");
-      expect(whenSending()).toContain(
-        "needs the owner's approval on a screen, and none is connected",
-      );
+      expect(whenSending()).toContain("no connected screen can show one");
       expect(facts()[2]).toContain("otherwise finds out only when the work ends");
 
       senders = [];
@@ -557,8 +555,9 @@ describe("sending work back to the operator", () => {
   test.each(["en", "es-ES"] as const)(
     "the approval fact reaches the voice whole in %s",
     (locale) => {
-      const senders = ["Fastmail", "WhatsApp", "Google Calendar"].map((name) => ({
-        name,
+      // As long as `approvedSenders` lets a name be.
+      const senders = ["A", "B"].map((letter) => ({
+        name: letter.repeat(48),
         draftsFreely: true,
       }));
       for (const screen of ["ready", "no_screen", "outdated_app"] as const) {
