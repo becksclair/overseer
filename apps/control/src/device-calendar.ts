@@ -44,6 +44,28 @@ export function eventVersion(event: {
   return ["event", at(event.start), at(event.endExclusive), foldTitle(event.title)].join("\n");
 }
 
+export type TimeUntil = { at: string; hours: number; minutes: number };
+
+/** How long it is until each plan that still starts today. */
+export function timeUntilPlans(
+  events: DeviceCalendar["events"],
+  timeZone: string,
+  now = Date.now(),
+): TimeUntil[] {
+  const date = new Intl.DateTimeFormat("sv-SE", { timeZone });
+  const clock = new Intl.DateTimeFormat("en-GB", { timeZone, timeStyle: "short" });
+  const starts = events
+    .filter((event) => !event.allDay)
+    .map((event) => Date.parse(event.start))
+    .filter((start) => start > now && date.format(start) === date.format(now));
+  return [...new Set(starts)]
+    .toSorted((a, b) => a - b)
+    .map((start) => {
+      const minutes = Math.round((start - now) / 60_000);
+      return { at: clock.format(start), hours: Math.floor(minutes / 60), minutes: minutes % 60 };
+    });
+}
+
 /** Keep all-day dates in the device calendar's date domain, including across DST. */
 export function deviceCalendarItems(
   snapshot: DeviceCalendar,

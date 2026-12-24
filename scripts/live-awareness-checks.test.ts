@@ -16,7 +16,7 @@ import {
 } from "./live-awareness-lab.ts";
 import type { Appended } from "./live-awareness-tap.ts";
 
-const line = "- Now: 15:00: Lunch (was: 14:00: Lunch)";
+const line = "- Changed to: 15:00: Lunch (was: 14:00: Lunch)";
 const update = (at: number, over: Partial<Appended> = {}): Appended => ({
   at,
   providerSessionId: "live_1",
@@ -29,7 +29,7 @@ const moved: LabChange = {
   at: 10_000,
   source: "deviceCalendar",
   what: "Lunch moved",
-  reaches: [["Now: ", "15:00", "Lunch"]],
+  reaches: [["Changed to: ", "15:00", "Lunch"]],
 };
 const facts = (over: Partial<AwarenessFacts> = {}): AwarenessFacts => ({
   changes: [moved],
@@ -76,7 +76,10 @@ describe("facts of an awareness call", () => {
     expect(status({ appended: [update(9_000)] }, "delivered-1")).toBe("fail");
     expect(status({ acknowledged: new Set() }, "delivered-1")).toBe("fail");
     expect(
-      status({ appended: [update(11_000, { content: "Now: 14:30: Lunch" })] }, "delivered-1"),
+      status(
+        { appended: [update(11_000, { content: "Changed to: 14:30: Lunch" })] },
+        "delivered-1",
+      ),
     ).toBe("fail");
   });
 
@@ -87,8 +90,20 @@ describe("facts of an awareness call", () => {
     expect(status({ appended: [echo] }, "no-speech-from-update")).toBe("unverified");
   });
 
+  test("only an instruction takes a source back", () => {
+    const changes = [{ ...moved, reaches: [["No longer available"]], withdraws: true }];
+    const content = "Device calendar. No longer available.";
+    for (const [kind, expected] of [
+      ["instructions", "pass"],
+      ["thinking", "fail"],
+    ] as const)
+      expect(
+        status({ changes, appended: [update(11_000, { kind, content })] }, "delivered-1"),
+      ).toBe(expected);
+  });
+
   test("fragments spread over two lines do not state a fact", () => {
-    const content = "- Now: 15:00: Dentist\n- 14:00: Lunch";
+    const content = "- Changed to: 15:00: Dentist\n- 14:00: Lunch";
     expect(status({ appended: [update(11_000, { content })] }, "delivered-1")).toBe("fail");
   });
 

@@ -6,6 +6,7 @@ import {
   TOOL_INTENT_LIMITS,
   type ToolIntentJudge,
 } from "./index.ts";
+import type { TurnIntentRequest } from "./intent.ts";
 
 const answering = (answers: unknown[], status = 200, retry?: Response) => {
   const bodies: unknown[] = [];
@@ -492,6 +493,54 @@ describe("createDecisionsClassifier hangup routing", () => {
       expect(await told(["memory"])).toContain("verifying whether something changed");
     },
   );
+
+  test("keeps a check of today's plans in the call, and hands over whatever takes more", async () => {
+    const dialogue = [{ role: "user" as const, text: "Can you check whether lunch is still on?" }];
+    const judge = async (
+      choice: string,
+      settledBy: string,
+      input: Partial<TurnIntentRequest> = {},
+    ) => {
+      const { bodies, fetcher } = answering([
+        { choice, confidence: 0.95 },
+        { choice: settledBy, confidence: 0.4 },
+      ]);
+      const intent = await createDecisionsClassifier({ apiKey: "dummy-key", fetch: fetcher })({
+        dialogue,
+        ownerBriefingCovers: ["calendar"],
+        ...input,
+      });
+      const { questions } = bodies[0] as { questions: Array<{ name: string }> };
+      return [intent, questions.map(({ name }) => name).includes("settled_by")];
+    };
+    expect(await judge("delegate", "todays_plans")).toEqual(["none", true]);
+    expect(await judge("other_work", "todays_plans", { desktopMode: "on" })).toEqual([
+      "none",
+      true,
+    ]);
+    expect(await judge("delegate", "more")).toEqual(["delegate", true]);
+    expect(await judge("delegate", "nothing")).toEqual(["delegate", true]);
+    // Goodbyes, lasting rules and Mac actions keep their own route.
+    expect(await judge("hangup", "todays_plans")).toEqual(["unsure", true]);
+    expect(await judge("standing_instructions", "todays_plans")).toEqual(["delegate", true]);
+    expect(await judge("desktop", "todays_plans", { desktopMode: "on" })).toEqual([
+      "desktop",
+      true,
+    ]);
+    // The call no longer holds the plans, never did, or has work running that this may be about.
+    expect(await judge("delegate", "todays_plans", { onKnownPlans: () => false })).toEqual([
+      "delegate",
+      true,
+    ]);
+    expect(await judge("delegate", "todays_plans", { ownerBriefingCovers: ["memory"] })).toEqual([
+      "delegate",
+      false,
+    ]);
+    expect(await judge("steer", "todays_plans", { activeTask: "Find a hotel" })).toEqual([
+      "steer",
+      false,
+    ]);
+  });
 
   test("routes lasting directions and saved-rule requests even when preferences were briefed", async () => {
     const response = answering([{ choice: "standing_instructions", confidence: 0.93 }]);

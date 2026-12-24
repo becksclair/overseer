@@ -1,4 +1,9 @@
-import { deviceCalendarItems, type DeviceCalendar } from "./device-calendar.ts";
+import {
+  deviceCalendarItems,
+  eventVersion,
+  timeUntilPlans,
+  type DeviceCalendar,
+} from "./device-calendar.ts";
 import {
   AmbientSlots,
   type AmbientItem,
@@ -707,6 +712,7 @@ export type OperatorRuntimeOptions = Omit<
     /** Silent background for the voice model; see `prepare_context`. */
     addBackground?(input: {
       volatile?: boolean;
+      withdraws?: boolean;
       isCurrent?: () => boolean;
       onPartial?: () => void;
       onSent?: () => void;
@@ -1256,6 +1262,8 @@ type CallAmbient = BriefingCall & {
 };
 /** Google Calendar and WhatsApp do not announce edits. While Bex talks, they are asked this often. */
 const ASK_AGAIN_MS = 2 * 60_000;
+/** She works out how long there is until a plan from the last time she was told. */
+const CLOCK_MS = 60_000;
 const localDay = (ms: number, timeZone?: string) =>
   new Date(ms).toLocaleDateString("en", { timeZone });
 const deviceOf = (device?: CallDevice) => JSON.stringify([device?.kind, device?.name]);
@@ -2837,9 +2845,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     // Only the Brain. A coding thread has no use for what is in the room.
     const scene = driver === "brain" ? options.camera?.recentLog(sessionId) : undefined;
     // Its events stay in the call, since work she hands over is written to disk.
-    const calendar = voice?.ambient?.slots.knowledge().complete.includes("deviceCalendar")
-      ? "The voice assistant already has the calendar that this device shares with the call, and it stays current. Its events are not included here. If your tools do not show the plans in question, say that the voice assistant can answer from that calendar, not that there is no calendar."
-      : undefined;
+    const slots = voice?.ambient?.slots;
+    let calendar: string | undefined;
+    if (slots?.knowledge().complete.includes("deviceCalendar"))
+      calendar =
+        "The voice assistant already has the calendar that this device shares with the call, from two days ago to three days ahead, and it stays current while shared. It can read that calendar, not change it. Its events are not included here. If a question is about those days and your tools do not show them, your whole reply is a note to the voice assistant: it holds the answer in that calendar and should give it now. Do not write that you cannot see a calendar.";
+    else if (slots?.withdrawn("deviceCalendar"))
+      calendar =
+        "This device has stopped sharing its calendar with the call. The voice assistant can no longer check it either. What was said about its plans earlier may be out of date by now, so do not offer it as an answer. If a question rests on those plans, use another calendar if your tools have one. If they have none, say right away that the plans cannot be checked now. Anywhere else you could look is an offer, not something to keep Bex waiting for.";
     return [local, calendar, scene].filter(Boolean).join("\n\n");
   };
 
@@ -5656,7 +5669,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               const intent = androidCallIntents.get(sessionId);
               if (
                 !intent ||
-                intent.ended ||
+                (intent.ended && snapshot !== null) ||
                 intent.connectionEpoch !== epoch ||
                 sessionTrustTier(sessionId) !== "owner" ||
                 isPhoneCallSessionId(sessionId)
@@ -5668,18 +5681,21 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               const connection = openAiConnections.get(sessionId);
               const ambient = creatingOpenAiCalls.get(sessionId)?.ambient ?? connection?.ambient;
               if (!ambient) return;
+              // The time left until each plan goes with the clock.
+              ambient.clockAtMs = 0;
+              const listening = connection && !connection.standby && !ambient.slots.held;
               if (timeZone && timeZone !== ambient.timeZone) {
                 ambient.timeZone = timeZone;
-                ambient.clockAtMs = 0;
                 if (connection?.callDevice)
                   connection.callDevice = { ...connection.callDevice, timeZone };
               }
               if (snapshot) noteDeviceCalendar(ambient);
               else ambient.slots.clear("deviceCalendar");
+              if (listening) noteClock(sessionId, connection);
               // Google mostly holds the same events, and an event stands while either lists it.
               if (!changed) return;
-              if (connection?.standby || ambient.slots.held) ambient.askedAtMs = 0;
-              else readAmbient(ambient, { sources: ["calendar"], fresh: true });
+              if (listening) readAmbient(ambient, { sources: ["calendar"], fresh: true });
+              else ambient.askedAtMs = 0;
             },
       onCallLocation(sessionId, connectionEpoch, enabled) {
         const intent = androidCallIntents.get(sessionId);
@@ -8984,12 +9000,20 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const isPrivate = isPrivatePersona(persona.id);
     const earlier = new Map(isPrivate ? lastCall.day : undefined);
     if (lastCall.device !== deviceOf(device)) earlier.delete("deviceCalendar");
+    // What moved or was cancelled on an earlier day is old news.
+    const day = (ms: number) => localDay(ms, device?.timeZone);
+    const today = day(Date.now());
+    for (const [source, { changes = [], ...memory }] of earlier)
+      earlier.set(source, {
+        ...memory,
+        changes: changes.filter(({ atMs }) => day(atMs) === today),
+      });
     const slots: AmbientSlots = new AmbientSlots({
       locale,
       device: device?.kind,
       totals: ownerCard && isPrivate ? ambientTotals : undefined,
       earlier,
-      send({ isCurrent, restores, ...message }) {
+      send({ isCurrent, restores, withdraws, ...message }) {
         const connection = openAiConnections.get(sessionId);
         if (connection?.ambient?.slots !== slots) return;
         const { providerSessionId } = connection;
@@ -8999,8 +9023,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           voiceSessionId: sessionId,
           providerSessionId,
           brief: message.brief,
-          trust: message.trust,
-          volatile: true,
+          trust: withdraws ? "daemon" : message.trust,
+          volatile: !withdraws,
+          withdraws,
           isCurrent: () => {
             const active = openAiConnections.get(sessionId);
             return (
@@ -9056,35 +9081,57 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       else lastCall.day.delete(source);
   }
 
+  /** What time it is, and how long is left until each plan of today that the phone shares. */
+  function noteClock(sessionId: string, connection: OpenAiConnection) {
+    const { ambient, providerSessionId } = connection;
+    const isOwned = () =>
+      openAiConnections.get(sessionId) === connection &&
+      ownsSessionSince(ledger.database, sessionId, connection.ownerEventId);
+    if (!ambient || !isOwned()) return;
+    const now = Date.now();
+    ambient.clockAtMs = now;
+    const timeZone = connection.callDevice?.timeZone;
+    if (!timeZone) return;
+    const locale = resolveSessionLocale(sessionId);
+    const intent = androidCallIntents.get(sessionId);
+    const plans = intent?.ended ? undefined : intent?.calendar?.events;
+    const { slots } = ambient;
+    options.openAiRealtime?.addBackground?.({
+      voiceSessionId: sessionId,
+      providerSessionId,
+      brief: controlPrompts(locale).clockNow(
+        localClock(now, { timeZone, locale }),
+        plans &&
+          timeUntilPlans(
+            plans.filter((event) => !slots.replaced(eventVersion(event))),
+            timeZone,
+            now,
+          ),
+      ),
+      volatile: true,
+      trust: "daemon",
+      isCurrent: () => isOwned() && ambient.clockAtMs === now,
+    });
+  }
+
   /**
    * Bex starts to speak, so an answer is due. Her notes are confirmed each time, which costs a few
    * file stats, and the sources across the network now and then. Nothing runs while nobody talks.
    */
   function confirmAmbient(sessionId: string, connection: OpenAiConnection) {
-    const { ambient, providerSessionId } = connection;
+    const { ambient } = connection;
     if (!ambient || ambient.slots.held || connection.standby) return;
     if (options.backgroundChecksEnabled === false) return;
     if (!ownsSessionSince(ledger.database, sessionId, connection.ownerEventId)) return;
     const now = Date.now();
     ambient.slots.prune();
     const timeZone = connection.callDevice?.timeZone;
-    // She has no clock, so she is told the time as often, and at once when a new day began.
+    // She has no clock, so she is told the time, and at once when a new day began.
     if (
-      now - ambient.clockAtMs >= ASK_AGAIN_MS ||
+      now - ambient.clockAtMs >= CLOCK_MS ||
       localDay(now, timeZone) !== localDay(ambient.clockAtMs, timeZone)
     ) {
-      ambient.clockAtMs = now;
-      const locale = resolveSessionLocale(sessionId);
-      if (timeZone)
-        options.openAiRealtime?.addBackground?.({
-          voiceSessionId: sessionId,
-          providerSessionId,
-          brief: controlPrompts(locale).clockNow(localClock(now, { timeZone, locale })),
-          volatile: true,
-          trust: "daemon",
-          isCurrent: () =>
-            openAiConnections.get(sessionId) === connection && ambient.clockAtMs === now,
-        });
+      noteClock(sessionId, connection);
       noteDeviceCalendar(ambient);
     }
     const sources: BriefingSource[] = ["now", "groceries", "shopping"];
@@ -9128,7 +9175,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         connection,
         items.map(({ text }) => text),
       );
-    connection.ambient?.slots.started(included, speaking);
+    const { ambient } = connection;
+    ambient?.slots.started(included, speaking);
+    // The startup context has the time, but not how long is left until each plan.
+    if (ambient && androidCallIntents.get(ambient.sessionId)?.calendar) ambient.clockAtMs = 0;
     publishCoverage(connection);
   }
 
@@ -9181,10 +9231,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       trust: "untrusted",
       observedAtMs: Date.now(),
       scope: intent.calendarScope,
+      // Hanging up takes nothing back. The next call compares its day with this one.
       isCurrent: () =>
-        !intent.ended &&
-        intent.calendar === snapshot &&
-        androidCallIntents.get(sessionId) === intent,
+        intent.ended ||
+        (intent.calendar === snapshot && androidCallIntents.get(sessionId) === intent),
     });
   }
 
@@ -9237,6 +9287,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (!ambient) return;
     connection.briefedFingerprints?.clear();
     ambient.slots.compacted();
+    ambient.clockAtMs = 0;
     publishCoverage(connection);
     readAmbient(ambient, { fresh: true });
     askWhatsAppAgain(call.voiceSessionId, connection);

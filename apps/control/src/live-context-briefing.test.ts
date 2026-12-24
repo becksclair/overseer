@@ -1164,7 +1164,9 @@ describe("what a read may change", () => {
     answer = { events: [event("Standup", "10:00", "11:00")], hasMore: true } as typeof answer;
     await reread(true);
     expect(sent).toHaveLength(1);
-    expect(sent[0]!.brief).toMatch(/Now: .*10:00\sAM – 11:00\sAM: Standup \(was: .*10:15\sAM/u);
+    expect(sent[0]!.brief).toMatch(
+      /Changed to: .*10:00\sAM – 11:00\sAM: Standup \(was: .*10:15\sAM/u,
+    );
     expect(sent[0]!.brief).not.toContain("Review");
     expect(sent[0]!.brief).toMatch(/^- More events follow these/mu);
     answer = {
