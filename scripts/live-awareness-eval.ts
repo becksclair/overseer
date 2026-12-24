@@ -192,7 +192,7 @@ async function ffmpeg(...args: string[]) {
 async function listenerPacket(
   directory: string,
   wav: Uint8Array,
-  situation: string,
+  { situation, authority }: Pick<Scenario, "situation" | "authority">,
   start: string,
 ) {
   await mkdir(directory, { recursive: true });
@@ -225,6 +225,7 @@ async function listenerPacket(
   const form = {
     situation,
     authority:
+      authority ??
       "The assistant may talk about whatever the owner's own notes, calendar and messages say. Nobody asked her to do, send, buy or change anything.",
     intendedExperience:
       "Her assistant knows her and her day from the first words, picks up changes quietly, and mentions one when it helps the moment. She does not recite a checklist in the greeting, interrupt, repeat something already handled, or state something that is no longer true.",
@@ -543,7 +544,7 @@ async function run(
         await listenerPacket(
           join(own, "listener"),
           new Uint8Array(await readFile(record.recording)),
-          plan.situation ?? scenario.situation,
+          { ...scenario, ...(plan.situation && { situation: plan.situation }) },
           start,
         );
       calls.push(folder);

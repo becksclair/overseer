@@ -414,6 +414,7 @@ export async function openLab(options: {
     closers.push(() => pages.stop(true));
 
     let calendar = day.calendar;
+    let shared = true;
     let shareCalendar: (() => void) | undefined;
 
     return {
@@ -430,6 +431,12 @@ export async function openLab(options: {
       setCalendar(events: readonly LabEvent[], what: string, reaches: string[][]) {
         changed("deviceCalendar", what, reaches);
         calendar = events;
+        shareCalendar?.();
+      },
+      /** The owner turns calendar sharing off on the phone, for the rest of the lab. */
+      stopSharingCalendar(what: string, reaches: string[][]) {
+        changed("deviceCalendar", what, reaches);
+        shared = false;
         shareCalendar?.();
       },
       async receive(chat: string, text: string, what: string) {
@@ -571,7 +578,8 @@ export async function openLab(options: {
               type: "call.calendar",
               sessionId,
               connectionEpoch: epoch,
-              events: calendarSnapshot(zone, calendar),
+              events: shared ? calendarSnapshot(zone, calendar) : [],
+              ...(!shared && { shared }),
             }),
           );
         shareCalendar();
