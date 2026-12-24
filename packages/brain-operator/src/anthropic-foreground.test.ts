@@ -127,6 +127,35 @@ test("a Claude Brain runs its tools and sends only the pinned request", async ()
   expect(diagnostics.filter((e) => e.type === "model.first_token")).toHaveLength(2);
 });
 
+test("a Claude Brain can pass an upload on, and is told that it cannot open one", async () => {
+  const history: unknown[] = [];
+  const { fixture, manager } = await setup({
+    transcripts: { load: () => [], commit: (_id, record) => void history.push(record) },
+  });
+  const operator = await manager.create("voice", 1, selection());
+  const calls: unknown[] = [];
+  fixture.callToolOnce("open_attachments");
+  const events = (await operator.events())[Symbol.asyncIterator]();
+  await operator.dispatch(
+    { kind: "prompt", text: "What is this?", commandId: "c1" },
+    {
+      tools: lookupTool(calls),
+      uploads: {
+        files: [{ reference: "upload:1", filename: "a.txt", mime: "text/plain", sizeBytes: 1 }],
+        open: async () => {
+          calls.push("opened");
+          return [];
+        },
+      },
+    },
+  );
+  expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+  expect(calls).toEqual([]);
+  expect(JSON.stringify(history)).toContain("upload:1");
+  expect(JSON.stringify(history)).toContain("Only a Fireworks Brain model can look inside files");
+  expect(fixture.requests.at(-1)?.fields).toContain("tools");
+});
+
 test("an answer from another model fails before any of it is delivered", async () => {
   const { fixture, manager } = await setup();
   fixture.serveAs("claude-opus-4-8");

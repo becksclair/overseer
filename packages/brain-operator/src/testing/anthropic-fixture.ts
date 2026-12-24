@@ -47,6 +47,7 @@ export function startAnthropicFixture() {
   let delayMs = 0;
   let holdOpen = false;
   let callTool = false;
+  let toolName = "lookup";
   let toolCalls = 0;
   let servedModel: string | undefined;
   let edit: ((events: SseEvent[]) => SseEvent[]) | undefined;
@@ -112,7 +113,7 @@ export function startAnthropicFixture() {
             },
           },
         ],
-        ...(callsTool ? toolCall : textAnswer(answer)),
+        ...(callsTool ? toolCall(toolName) : textAnswer(answer)),
         ["content_block_stop", { index: 0 }],
         [
           "message_delta",
@@ -179,7 +180,8 @@ export function startAnthropicFixture() {
       callTool = true;
     },
     /** Answer only the next request with a tool call. */
-    callToolOnce() {
+    callToolOnce(name = "lookup") {
+      toolName = name;
       toolCalls = 1;
     },
     /** Report another model as the one that answered. */
@@ -232,12 +234,12 @@ const textAnswer = (answer: string): SseEvent[] => [
   ]),
 ];
 
-const toolCall: SseEvent[] = [
+const toolCall = (name: string): SseEvent[] => [
   [
     "content_block_start",
     {
       index: 0,
-      content_block: { type: "tool_use", id: "toolu_fixture", name: "lookup", input: {} },
+      content_block: { type: "tool_use", id: "toolu_fixture", name, input: {} },
     },
   ],
   ["content_block_delta", { index: 0, delta: { type: "input_json_delta", partial_json: "{}" } }],

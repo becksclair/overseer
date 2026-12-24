@@ -321,11 +321,13 @@ const uploadPrompt = (commandId: string) => ({
 });
 
 test("uploads named by reference open only into a run that then has no tools", async () => {
+  const limit = 8_000;
   const key = join(await freshTestDirectory("fireworks-uploads-"), "key");
   await writeFile(key, "fw_synthetic\n", { mode: 0o600 });
   const fixture = startCompletionsFixture();
   const manager = new BrainOperatorManager({
     systemPrompt: "Synthetic upload test",
+    compaction: { enabled: false, compactAtTokens: limit },
     fireworksKeyFile: key,
     fireworksTestBaseUrl: fixture.baseUrl,
   });
@@ -338,13 +340,14 @@ test("uploads named by reference open only into a run that then has no tools", a
     invoke: async (name: string) => void invoked.push(name),
   };
   let opened = 0;
+  let text = "private α";
   let whileOpening: (() => Promise<void>) | undefined;
   const uploads = {
     files: [{ reference: "upload:1", filename: "a.txt", mime: "text/plain", sizeBytes: 9 }],
     open: async () => {
       opened++;
       await whileOpening?.();
-      return [textAttachment("private α")];
+      return [textAttachment(text)];
     },
   };
   fixture.answer(() => "Synthetic answer");
@@ -360,7 +363,8 @@ test("uploads named by reference open only into a run that then has no tools", a
         const names = offered.map((tool) => tool.function.name);
         requests.push({ text: JSON.stringify(messages), tools: names });
         const toolCall = script.shift();
-        fixture.end(toolCall ? { toolCall } : {});
+        // Without the fixture's made-up usage, the conversation counts at its real size.
+        fixture.end({ usage: false, ...(toolCall && { toolCall }) });
       });
       const events = await operator.events();
       const result = await operator.dispatch(uploadPrompt(commandId), { tools, uploads });
@@ -409,6 +413,13 @@ test("uploads named by reference open only into a run that then has no tools", a
     expect(opened).toBe(2);
     for (const request of steered) expect(request.text).not.toContain("private α");
     expect(steered.at(-1)?.text).toContain("has just added something");
+
+    // Files that would fit an empty conversation but not this one are refused, not a failed run.
+    whileOpening = undefined;
+    text = "x".repeat(limit - 200);
+    const full = await turn("full", ["open_attachments"]);
+    expect(full.at(-1)?.text).toContain("Attachments exceed the available Brain context");
+    expect(full.at(-1)?.tools).toContain("spawn_agent");
   } finally {
     await manager.close();
     fixture.stop();
