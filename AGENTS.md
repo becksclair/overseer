@@ -47,7 +47,7 @@ If a grader rejects a valid response, fix the grader and verify it still catches
 
 ### Rehearse before paying for a voice
 
-Settle facts, tools and deliveries on the rehearsal line. Place live calls for what only a voice can show. `verify-overseer-voice` explains both lines and the daily limit they share, which is the owner's to raise.
+Settle facts, tools and deliveries on the rehearsal line. Place live calls for what only a voice can show, with one GPT-Live session, several checks in a call and a replayed opening where the scenario allows it. `verify-overseer-voice` explains how.
 
 ### Evaluate GPT Live conversations by listening
 

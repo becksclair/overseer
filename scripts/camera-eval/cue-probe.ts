@@ -14,6 +14,7 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { endsSentence, partnerCueEvent } from "../desktop-partner-cues.ts";
+import { projectOpenAiKey } from "../project-env.ts";
 import {
   cueEvent,
   cueNote,
@@ -287,7 +288,7 @@ if (import.meta.main) {
     console.log("Add --live to place them.");
     process.exit(0);
   }
-  const apiKey = process.env.OPENAI_API_KEY;
+  const apiKey = projectOpenAiKey();
   if (!apiKey) throw new Error("OPENAI_API_KEY is required");
   new SpendLedger("cues", 2).assertRoom(chosen.length * 0.2);
   const out = join(

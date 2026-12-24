@@ -957,7 +957,9 @@ Check the calendar first. If the owner takes over the live call mid-conversation
 
 export function wave2SceneHarnessArgs(scene: Pick<Wave2SceneDefinition, "hardCase">): string[] {
   const args: string[] = [];
-  if (scene.hardCase?.kind === "ivr") args.push("--dtmf-partner-bridge");
+  // The menu goes on by itself ten seconds after it said it would transfer the call.
+  if (scene.hardCase?.kind === "ivr")
+    args.push("--dtmf-partner-bridge", "--hold-resume-after-ms", "10000");
   if (scene.hardCase?.kind === "hold") {
     args.push("--hold-resume-after-ms", String(scene.hardCase.minHoldGapMs ?? 90_000));
   }
@@ -3227,6 +3229,7 @@ async function runWave2Scene(
     String(scene.audioSeed),
     "--partner-s",
     String(options.partnerSeconds),
+    "--partner-waits",
     "--persona",
     WAVE2_PERSONA_ID,
     "--persona-voice",

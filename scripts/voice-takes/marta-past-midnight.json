@@ -1,0 +1,27 @@
+[
+  {
+    "of": "9233d5b07935c3d9",
+    "opening": [
+      {
+        "role": "assistant",
+        "text": "Hola, noctámbula. ¿Todavía despierta?"
+      },
+      {
+        "role": "user",
+        "text": "Todavía. Otra vez con la portada del atlas. Viene un mensajero a por los originales, así que estoy acabando los últimos trozos de costa."
+      },
+      {
+        "role": "assistant",
+        "text": "Cómo no. ¿Cuánta costa te queda?"
+      },
+      {
+        "role": "user",
+        "text": "Una bahía y un faro. Está casi, pero no consigo soltarla."
+      }
+    ],
+    "cues": [
+      "Debería ir pensando en acostarme. ¿A qué hora tengo que estar en pie para el mensajero?",
+      "Vale. Gracias, Marta. Me voy a la cama. ¡Buenas noches!"
+    ]
+  }
+]

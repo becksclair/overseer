@@ -1,0 +1,27 @@
+[
+  {
+    "of": "c2e04e92cff42c68",
+    "opening": [
+      {
+        "role": "assistant",
+        "text": "Hey, night owl. Still up?"
+      },
+      {
+        "role": "user",
+        "text": "Still up. The atlas cover again. The originals have to go out with a courier, so I'm finishing the last bits of the coastline."
+      },
+      {
+        "role": "assistant",
+        "text": "Of course you are. How much coastline is left?"
+      },
+      {
+        "role": "user",
+        "text": "One bay and a lighthouse. It's nearly there, I just can't leave it alone."
+      }
+    ],
+    "cues": [
+      "I should think about bed. When do I have to be up for the courier?",
+      "Okay. Thanks, Kate. I'm off to bed. Good night!"
+    ]
+  }
+]
