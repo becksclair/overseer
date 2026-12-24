@@ -52,7 +52,7 @@ export type PhoneCallToolEvent = {
   name: typeof endPhoneCallToolName | typeof sendDtmfToolName;
   sessionId: string;
   at: string;
-  outcome: "completed" | "idempotent" | "denied";
+  outcome: "completed" | "idempotent" | "denied" | "held";
   /** Present for `end_phone_call` (the requested reason). */
   reason?: string;
   /** Present for a valid `send_dtmf` call. */
@@ -67,7 +67,8 @@ export type BindPhoneCallToolsOptions = {
   isPhoneCallSession: PhoneCallPredicate;
   isCallActive: PhoneCallPredicate;
   adapter: PhoneCallControlAdapter;
-  finishSpeech?: () => Promise<void> | undefined;
+  /** Lets speech end. Returns the last words if the other party is still waiting for something. */
+  finishSpeech?: () => Promise<readonly string[] | undefined> | undefined;
   onEvent?: (event: PhoneCallToolEvent) => void;
   /** Only after an attempted bridge operation, never on invalid arguments or denied access. */
   onKeypadFailure?: () => string | undefined;
@@ -92,6 +93,7 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
   const now = options.now ?? (() => new Date());
   let ended = false;
   let ending: Promise<unknown> | undefined;
+  let heldAt: string | undefined;
 
   const emit = (event: Omit<PhoneCallToolEvent, "sessionId" | "at">) => {
     try {
@@ -138,7 +140,22 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
         readPredicate(options.isCallActive)
       ) {
         const pending = options.finishSpeech?.();
-        if (pending) await pending;
+        const lastWords = pending && (await pending);
+        const heardAt = lastWords?.join("\n");
+        // Asked again with nothing new said, the operator knows and has decided.
+        if (heardAt && heardAt !== heldAt && !ended && !ending) {
+          heldAt = heardAt;
+          emit({ name: endPhoneCallToolName, outcome: "held", reason });
+          return {
+            kind: "untrusted" as const,
+            source: "phone_call" as const,
+            data: {
+              ended: false,
+              lastWords,
+              note: "The line is still open and the other party is waiting, so nothing was hung up. The voice on the call comes back to them once you answer. Finish what is left, then say what she can tell them. She asks for the hangup again after the goodbye.",
+            },
+          };
+        }
       }
       if (ended) {
         emit({ name: endPhoneCallToolName, outcome: "idempotent", reason });

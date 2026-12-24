@@ -738,7 +738,10 @@ export type OperatorRuntimeOptions = Omit<
       input: { voiceSessionId: string; providerSessionId: string },
       timeoutMs?: number,
     ): Promise<void>;
-    finishPhoneSpeech?(input: { voiceSessionId: string; providerSessionId: string }): Promise<void>;
+    finishPhoneSpeech?(input: {
+      voiceSessionId: string;
+      providerSessionId: string;
+    }): Promise<string[] | undefined>;
     isCallActive?(input: { voiceSessionId: string; providerSessionId: string }): boolean;
     sendFunctionOutput(input: {
       voiceSessionId: string;

@@ -44,6 +44,7 @@ import {
 import {
   createDecisionsClassifier,
   type BackgroundJudge,
+  type HangupJudge,
   type LastWordsJudge,
   type OwnerBriefingArea,
   type Register,
@@ -87,6 +88,8 @@ export {
   type LastWordsJudge,
   createNarrationJudge,
   createRegisterJudge,
+  createHangupJudge,
+  type HangupJudge,
   createReplyJudge,
   createTandemPicker,
   createToolIntentJudge,
@@ -671,6 +674,8 @@ export type LiveGatewayOptions = {
    * model gets one standing line saying how to pitch itself. Off when not given.
    */
   judgeRegister?: RegisterJudge;
+  /** Whether someone on an outbound phone call would be cut off while still waiting. */
+  judgeHangup?: HangupJudge;
   /**
    * Judges after each user turn whether what she said is worth a quiet background check; when
    * it is, a `prepare_context` call is raised. Off when not given.
@@ -8719,11 +8724,14 @@ export class OpenAiLiveGateway {
     else this.closeCall(call.voiceSessionId);
   }
 
-  /** Let queued speech reach the handset. The bridge still owns the actual hangup. */
+  /**
+   * Let queued speech reach the handset. The bridge still owns the actual hangup. Returns the last
+   * words of a conversation in which the other party is still waiting for something.
+   */
   async finishPhoneSpeech(target: {
     voiceSessionId: string;
     providerSessionId: string;
-  }): Promise<void> {
+  }): Promise<string[] | undefined> {
     const call = this.calls.get(target.voiceSessionId);
     if (
       !call ||
@@ -8749,9 +8757,25 @@ export class OpenAiLiveGateway {
         call.userSpeechStopped === false ? Date.now() + 100 : 0,
       );
       const remaining = Math.min(deadline, queuedUntil) - Date.now();
-      if (remaining <= 0) return;
+      if (remaining <= 0) break;
       await new Promise((resolve) => setTimeout(resolve, Math.min(remaining, 100)));
     }
+    if (call.closed || !this.opts.judgeHangup) return;
+    // Words still being transcribed are often the ones that matter: "one second", "sure".
+    const { user, assistant } = call.open;
+    const unfinished = [
+      ...(user ? [{ ...user, role: "user" as const }] : []),
+      ...(assistant ? [{ ...assistant, role: "assistant" as const }] : []),
+    ].toSorted((a, b) => a.startMs - b.startMs);
+    const last = [...call.dialogue, ...unfinished]
+      .filter(({ text }) => text.trim())
+      .slice(-8)
+      .map(({ role, text }) => ({ role, text: text.trim() }));
+    const { voiceSessionId, providerSessionId } = call;
+    if (!(await this.opts.judgeHangup(last, { voiceSessionId, providerSessionId }))) return;
+    return last
+      .slice(-3)
+      .map(({ role, text }) => `${role === "user" ? "Caller" : "Assistant"}: ${text}`);
   }
 
   /** The exact media call still exists, including during a sideband reconnect. */

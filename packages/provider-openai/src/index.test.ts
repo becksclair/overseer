@@ -65,6 +65,7 @@ function harness(
     audioControlFlags?: LiveGatewayOptions["audioControlFlags"];
     isPhoneAuthLocked?: LiveGatewayOptions["isPhoneAuthLocked"];
     timing?: LiveGatewayOptions["timing"];
+    judgeHangup?: LiveGatewayOptions["judgeHangup"];
   } = {},
 ) {
   const registers = [...(options.registers ?? [])];
@@ -104,6 +105,7 @@ function harness(
     onPhoneSceneCommand: options.onPhoneSceneCommand,
     onSceneSpeechStarted: options.onSceneSpeechStarted,
     timing: { ...TIMING, ...options.timing },
+    judgeHangup: options.judgeHangup,
     ...(options.recordCalls ? { recordCalls: true } : {}),
     ...(options.audioControlFlags ? { audioControlFlags: options.audioControlFlags } : {}),
     ...(options.isPhoneAuthLocked ? { isPhoneAuthLocked: options.isPhoneAuthLocked } : {}),
@@ -3376,6 +3378,38 @@ describe("Decisions judges", () => {
     await pending;
     expect(Date.now() - returned).toBeLessThan(230);
     expect(live.gateway.isCallActive(target)).toBe(true);
+    live.gateway.closeCall(target.voiceSessionId);
+  });
+
+  test("a hangup is judged on the last words, also those still being transcribed", async () => {
+    const heard: { role: string; text: string }[][] = [];
+    let waiting = true;
+    const live = harness({
+      sessionChannel: "phone_call",
+      // Turns stay unfinished for the whole test.
+      timing: {
+        userTurnGapMs: 5_000,
+        assistantTurnGapMs: 5_000,
+        callEndPlayoutBufferMs: 10,
+        callEndMaxWaitMs: 60,
+      },
+      judgeHangup: async (dialogue) => {
+        heard.push([...dialogue]);
+        return waiting;
+      },
+    });
+    const { providerSessionId } = await live.start();
+    const target = { voiceSessionId: "voice-1", providerSessionId };
+    await live.gateway.waitUntilConnected(target);
+    live.say("Queda reservada.");
+    live.reply("Genial, un momentito.");
+    expect(await live.gateway.finishPhoneSpeech(target)).toEqual([
+      "Caller: Queda reservada.",
+      "Assistant: Genial, un momentito.",
+    ]);
+    expect(heard[0]!.at(-1)).toEqual({ role: "assistant", text: "Genial, un momentito." });
+    waiting = false;
+    expect(await live.gateway.finishPhoneSpeech(target)).toBeUndefined();
     live.gateway.closeCall(target.voiceSessionId);
   });
 
