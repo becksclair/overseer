@@ -15,6 +15,8 @@ function simulate(options: {
   noise?: number;
   visible?: (seconds: number) => boolean;
   push?: (seconds: number) => number;
+  /** A cable or a wall stops the head at this pan angle. */
+  wall?: number;
   /** Every look arrives again a moment later, like a track that is verified after it was drawn. */
   repeatMs?: number;
   neverBack?: boolean;
@@ -46,6 +48,7 @@ function simulate(options: {
       const change = ((target[axis] - head[axis]) * 1) / tau;
       head[axis] += Math.min(0.06, Math.max(-0.06, change));
     }
+    head.pan = Math.min(head.pan, options.wall ?? Infinity);
     const real = { pan: head.pan + push, tilt: head.tilt };
     history.push({ at, ...real });
     const where = person(time);
@@ -459,5 +462,35 @@ describe("following a person", () => {
     });
     expect(unexpectedAt).toBeGreaterThan(1.9);
     expect(unexpectedAt).toBeLessThan(2.3);
+  });
+
+  test("a cable or a wall that stops the head is not a person, and following goes on", () => {
+    const { trace, unexpectedAt } = simulate({
+      // They walk out of reach and come back.
+      person: (time) => ({
+        pan: between(12, 70, 1, 2)(time) - between(0, 60, 7, 2)(time),
+        tilt: -4,
+      }),
+      seconds: 12,
+      wall: 40,
+    });
+    expect(unexpectedAt).toBeUndefined();
+    // It does not go on pushing.
+    const pushed = trace.filter(
+      ({ head, command }) => command.pan - head.pan > 5 && head.pan === 40,
+    );
+    expect(pushed.length * 30).toBeLessThan(1_500);
+    expect(Math.abs(trace.at(-1)!.x - 0.5)).toBeLessThan(0.15);
+  });
+
+  test("a head that is turned back while it rests is a person, not a wall", () => {
+    const { unexpectedAt } = simulate({
+      person: (time) => ({ pan: between(12, 40, 1, 2)(time), tilt: -4 }),
+      seconds: 9,
+      visible: (time) => time < 5,
+      push: (time) => (time > 6 ? -15 : 0),
+    });
+    expect(unexpectedAt).toBeGreaterThan(5.9);
+    expect(unexpectedAt).toBeLessThan(6.5);
   });
 });

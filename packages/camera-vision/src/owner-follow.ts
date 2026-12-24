@@ -1,4 +1,5 @@
 import { firstLook, type HeadMotion, nextLook, onward } from "./head-motion.ts";
+import { createHeadStop, OFF_DEGREES } from "./head-stop.ts";
 import type { OwnerFaceBox } from "./owner-identity.ts";
 
 /** Degrees the motors report and take. A positive pan moves the scene right, a positive tilt moves it down. */
@@ -48,7 +49,6 @@ const LEAVING_SECONDS = 0.25;
 const ANGLE_TTL_MS = 500;
 /** The command rests this long before a difference counts as someone else moving the head. */
 const UNEXPECTED_AFTER_MS = 800;
-const UNEXPECTED_DEGREES = 5;
 
 /** How long after the last fast way down the dip below still applies. */
 const DIP_MS = 500;
@@ -118,6 +118,9 @@ function createAxis(name: AxisName, start: number) {
   let steppedAt: number | undefined;
   let restingSince: number | undefined;
   let zoom = 1;
+  const stop = createHeadStop(start);
+  /** How far the head can go to each side. Something that held it up makes this less. */
+  const reach: { low: number; high: number } = { low: -limit, high: limit };
 
   /** 0 for someone who sways, 1 for someone who is going somewhere. In degrees at 1x zoom. */
   const quickness = (speed: number, travelled: number) =>
@@ -148,6 +151,7 @@ function createAxis(name: AxisName, start: number) {
   return {
     measured(at: number, angle: number) {
       if (!measured || at > measured.at) measured = { at, angle };
+      stop.measured(at, angle);
     },
     /** `offset` is how far the face is from its place in the picture, in degrees. */
     see(at: number, now: number, offset: number, magnification: number) {
@@ -230,9 +234,16 @@ function createAxis(name: AxisName, start: number) {
       // A person can leave the head beyond the limits. It stays there until it has to come back.
       command = clamp(
         command + rate * seconds,
-        Math.min(-limit, command),
-        Math.max(limit, command),
+        Math.min(reach.low, command),
+        Math.max(reach.high, command),
       );
+      const stuck = stop.stuck(now, command);
+      if (stuck) {
+        reach[command > stuck.angle ? "high" : "low"] = stuck.angle;
+        command = modelled = stuck.angle;
+        rate = 0;
+        coast = face = undefined;
+      }
       commands.push({ at: now, angle: command });
       if (Math.abs(rate) >= 1) restingSince = undefined;
       else restingSince ??= now;
@@ -245,7 +256,8 @@ function createAxis(name: AxisName, start: number) {
         measured !== undefined &&
         measured.at - restingSince > UNEXPECTED_AFTER_MS &&
         now - measured.at < 200 &&
-        Math.abs(measured.angle - command) > UNEXPECTED_DEGREES
+        !stop.short(command) &&
+        Math.abs(measured.angle - command) > OFF_DEGREES
       );
     },
   };

@@ -1,3 +1,4 @@
+import { createHeadStop, OFF_DEGREES } from "./head-stop.ts";
 import type { HeadAngles } from "./owner-follow.ts";
 
 /** How far and how fast a search turns the head, in degrees and degrees a second. */
@@ -23,7 +24,6 @@ const STILL_DEGREES = 1;
 const ARRIVED_DEGREES = 2;
 /** A motor can settle a little beside its goal. After this long that is good enough. */
 const SETTLE_MS = 1_500;
-const UNEXPECTED_DEGREES = 5;
 /** Looks at an empty view before the head goes on. */
 const EMPTY_LOOKS = 3;
 const EMPTY_MS = 250;
@@ -95,7 +95,8 @@ export function createOwnerSearch(input: {
   magnification: number;
 }) {
   const { start, now: began } = input;
-  const views = plan(start, input.last, input.magnification);
+  let views = plan(start, input.last, input.magnification);
+  const stops = { pan: createHeadStop(start.pan), tilt: createHeadStop(start.tilt) };
   const command = { ...start };
   const rate = { pan: 0, tilt: 0 };
   const measured: Partial<Record<keyof HeadAngles, { at: number; angle: number; since: number }>> =
@@ -110,13 +111,33 @@ export function createOwnerSearch(input: {
   let faceSeen = false;
   let matchedAt: number | undefined;
   let done = false;
+  /** Whether something held the head up on this turn, and on the one before. */
+  let stuck = { now: false, before: false };
+  let heldByHand = false;
 
   function next(to: HeadAngles | undefined) {
     home = !to;
+    stuck = { now: false, before: stuck.now };
     goal = to ?? start;
     arrivedAt = restingAt = matchedAt = undefined;
     empty = 0;
     faceSeen = false;
+  }
+
+  /**
+   * Something holds the head up. It looks around from there instead of pushing on, and the views
+   * behind that place are out of reach for this round.
+   */
+  function stopAt(axis: keyof HeadAngles, angle: number) {
+    const side = Math.sign(goal[axis] - angle);
+    const reach = <T extends HeadAngles>(view: T) =>
+      side * (view[axis] - angle) > 0 ? { ...view, [axis]: angle } : view;
+    goal = reach(goal);
+    command[axis] = angle;
+    rate[axis] = 0;
+    views = views
+      .map(reach)
+      .filter((view, i, all) => !same(view, goal) && !all.slice(0, i).some((v) => same(v, view)));
   }
 
   /** Since when both motors have been still where they were sent. */
@@ -127,8 +148,7 @@ export function createOwnerSearch(input: {
       const seen = measured[axis];
       if (!seen || seen.at < arrivedAt || seen.at - seen.since < STILL_MS) return undefined;
       const off = Math.abs(seen.angle - command[axis]);
-      if (off > (now - arrivedAt > SETTLE_MS ? UNEXPECTED_DEGREES : ARRIVED_DEGREES))
-        return undefined;
+      if (off > (now - arrivedAt > SETTLE_MS ? OFF_DEGREES : ARRIVED_DEGREES)) return undefined;
       since = Math.max(since, seen.since);
     }
     return since;
@@ -138,6 +158,7 @@ export function createOwnerSearch(input: {
     measured(axis: keyof HeadAngles, at: number, angle: number) {
       const old = measured[axis];
       if (old && at <= old.at) return;
+      stops[axis].measured(at, angle);
       const still = old && Math.abs(angle - old.angle) < STILL_DEGREES;
       // Slow creeping is movement too, so a resting angle stays the one it is compared with.
       measured[axis] = still ? { ...old, at } : { at, angle, since: at };
@@ -175,6 +196,13 @@ export function createOwnerSearch(input: {
           command[axis] = goal[axis];
           rate[axis] = 0;
         }
+        const at = stops[axis].stuck(now, command[axis]);
+        // The way back was free before, so there it is a person who holds the camera.
+        if (!at || home) continue;
+        // An obstacle leaves the other way free. A hand holds the head wherever it should go.
+        if (stuck.before && !at.moved) heldByHand = true;
+        stuck.now = true;
+        stopAt(axis, at.angle);
       }
       if (command.pan === goal.pan && command.tilt === goal.tilt) arrivedAt ??= now;
       restingAt ??= rest(now);
@@ -183,13 +211,15 @@ export function createOwnerSearch(input: {
     },
     /** The head is somewhere the search did not send it. */
     unexpected(now: number) {
+      if (heldByHand) return true;
       if (arrivedAt === undefined || now - arrivedAt < SETTLE_MS) return false;
       return (["pan", "tilt"] as const).some((axis) => {
         const seen = measured[axis];
         return (
           seen !== undefined &&
           now - seen.at < 200 &&
-          Math.abs(seen.angle - command[axis]) > UNEXPECTED_DEGREES
+          (home || !stops[axis].short(command[axis])) &&
+          Math.abs(seen.angle - command[axis]) > OFF_DEGREES
         );
       });
     },
