@@ -294,6 +294,8 @@ type NativeBridge = {
   sendScreenControl(options: ScreenControl): Promise<{ sent: boolean }>;
   sendControl(options: { message: string }): Promise<{ sent: boolean }>;
   disconnectControl(options?: { afterVoice: boolean }): Promise<{ closed: boolean }>;
+  /** iPad only. */
+  setAppearance(options: { appearance: string }): Promise<void>;
   createOpenAiCall(options: {
     sessionId: string;
     connectionEpoch: number;
@@ -1361,7 +1363,11 @@ callShell = mountCallShell({
 matchMedia("(prefers-color-scheme: light)").addEventListener("change", () =>
   syncSystemBars(callField),
 );
-document.addEventListener("overseer-appearance-change", () => syncSystemBars(callField));
+document.addEventListener("overseer-appearance-change", () => {
+  syncSystemBars(callField);
+  syncNativeAppearance();
+});
+syncNativeAppearance();
 window.addEventListener("overseer-system-bars-reset", () => {
   lastBarStyles = undefined;
   syncSystemBars(callField);
@@ -3528,6 +3534,13 @@ defaultAssistantAccess.addEventListener("click", () => {
 
 function showApp() {
   return Native.status().then(displayApp);
+}
+
+/** iPadOS draws the menu of a dropdown itself, and would follow its own light or dark mode. */
+function syncNativeAppearance() {
+  if (!isIPad) return;
+  const appearance = document.documentElement.dataset.appearance ?? "system";
+  void Native.setAppearance({ appearance }).catch(() => {});
 }
 
 let callField: "dark" | "compact" | undefined;
