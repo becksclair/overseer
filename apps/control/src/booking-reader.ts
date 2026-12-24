@@ -61,7 +61,7 @@ export function createBookingReader(options: {
       childId: `booking-${crypto.randomUUID()}`,
       systemPrompt: SYSTEM_PROMPT,
       prompt: JSON.stringify(call),
-      signal: AbortSignal.timeout(options.timeoutMs ?? 30_000),
+      signal: AbortSignal.timeout(options.timeoutMs ?? 60_000),
     });
     return reply ? readingSchema.parse(replyJson(reply)) : undefined;
   };

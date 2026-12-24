@@ -190,6 +190,11 @@ const createUnavailable = {
   kind: "unavailable",
   reason: "Could not create the event on PA Calendar",
 } as const;
+const createUnconfirmed = {
+  kind: "unavailable",
+  reason: "The event was sent, but PA Calendar did not confirm it. It may have been saved.",
+  unconfirmed: true,
+} as const;
 const createInvalid = {
   kind: "denied",
   reason: "Invalid PA Calendar event creation request",
@@ -947,14 +952,23 @@ export function paCalendarCreateEvent(
             ...(cleanNotes ? { description: cleanNotes } : {}),
           };
 
+          /** The event was sent, and nothing said yet that the calendar turned it down. */
+          let unconfirmed = false;
           const postEvent = async (calendarId: string) => {
             if (calendarId.trim().toLowerCase() === "primary") {
               throw new CalendarApiError("Refusing to write to primary calendar");
             }
             const url = `${CALENDAR_API_BASE}/calendars/${encodeURIComponent(calendarId)}/events`;
+            const posting: PhoneCalendarDependencies = {
+              ...dependencies,
+              fetch: (...request) => {
+                unconfirmed = true;
+                return dependencies.fetch(...request);
+              },
+            };
             try {
               const raw = await googleCalendarJsonRequest(
-                dependencies,
+                posting,
                 url,
                 "POST",
                 requestSignal,
@@ -963,8 +977,9 @@ export function paCalendarCreateEvent(
               );
               return googleCreatedEventSchema.parse(raw);
             } catch (error) {
-              if (!calendarEventId || !(error instanceof CalendarApiError) || error.status !== 409)
-                throw error;
+              const status = error instanceof CalendarApiError ? error.status : undefined;
+              if (status !== undefined && status !== 409 && status < 500) unconfirmed = false;
+              if (!calendarEventId || status !== 409) throw error;
               // The first POST may have committed before a lost response. A conflict
               // alone does not prove that a live event exists.
               const raw = await googleCalendarJsonRequest(
@@ -983,9 +998,8 @@ export function paCalendarCreateEvent(
                   start: z.object({
                     dateTime: z.string().refine((value) => Date.parse(value) === Date.parse(start)),
                   }),
-                  end: z.object({
-                    dateTime: z.string().refine((value) => Date.parse(value) === Date.parse(end)),
-                  }),
+                  // Its end may have been an estimate, so the one it has is reported.
+                  end: z.object({ dateTime: z.string() }),
                 })
                 .parse(raw);
             }
@@ -1027,6 +1041,7 @@ export function paCalendarCreateEvent(
               } as const;
             });
           } catch {
+            if (unconfirmed) return createUnconfirmed;
             return current() ? createUnavailable : createStale;
           } finally {
             lifetime.abort();

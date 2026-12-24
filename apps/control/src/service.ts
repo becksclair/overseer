@@ -6945,8 +6945,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
             }
             if (!isCurrent()) return over;
             const result = await combined.invoke(name, args, call);
-            // An event that was saved as the call ended is still saved.
-            if (saves && isUntrustedToolResult(result)) return result;
+            // What became of an event that was sent stays true when the call ends.
+            if (saves && !isDeniedToolResult(result)) return result;
             if (call.signal?.aborted || !sameOwner()) return over;
             // `end_phone_call` closes the live provider call synchronously, so `isCallActive()`
             // inside `isCurrent()` is legitimately false after a successful hangup.

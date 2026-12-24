@@ -880,6 +880,21 @@ describe("isWorkCalendarEvent", () => {
   });
 });
 
+const postEvent = async (post: () => Response, token = "token") => {
+  const { deps } = makeDeps(({ method }) =>
+    method === "POST" ? post() : jsonResponse({ id: "pa-cal", accessRole: "owner" }),
+  );
+  const binding = paCalendarCreateEvent(
+    { paCalendarId: "pa-cal" },
+    { ...deps, accessToken: async () => token },
+  ).bind(() => true);
+  return binding.invoke(
+    paCalendarCreateEventToolName,
+    { title: "Dentist", start: "2026-12-19T10:00:00Z", end: "2026-12-19T11:00:00Z" },
+    call,
+  );
+};
+
 describe("pa_calendar_create_event", () => {
   test("resolves an existing PA Calendar case-insensitively, ignores primary, caches the ID, and posts to that calendar", async () => {
     const paId = "pa@group.calendar.google.com";
@@ -1298,10 +1313,13 @@ describe("pa_calendar_create_event", () => {
     const hostCall = { ...call, calendarEventId: eventId };
     expect(await binding.invoke(paCalendarCreateEventToolName, args, hostCall)).toMatchObject({
       kind: "unavailable",
+      unconfirmed: true,
     });
-    expect(await binding.invoke(paCalendarCreateEventToolName, args, hostCall)).toMatchObject({
+    // The retry may have estimated another end. The one in the calendar counts.
+    const retried = { ...args, end: "2026-12-19T18:15:00Z" };
+    expect(await binding.invoke(paCalendarCreateEventToolName, retried, hostCall)).toMatchObject({
       kind: "untrusted",
-      data: { eventId },
+      data: { eventId, end: args.end },
     });
     expect(
       await binding.invoke(
@@ -1488,6 +1506,21 @@ describe("pa_calendar_create_event", () => {
     expect(requests).toHaveLength(sent);
   });
 
+  test("a save the calendar refused is told apart from one it never answered", async () => {
+    const refused = { kind: "unavailable", reason: "Could not create the event on PA Calendar" };
+    expect(await postEvent(() => jsonResponse({}, { status: 403 }))).toEqual(refused);
+    // Nothing was sent.
+    expect(await postEvent(() => jsonResponse({ id: "event" }), "")).toEqual(refused);
+    for (const unanswered of [
+      () => jsonResponse({}, { status: 503 }),
+      () => jsonResponse({ nothing: "useful" }),
+      () => {
+        throw new Error("connection lost");
+      },
+    ])
+      expect(await postEvent(unanswered)).toMatchObject({ unconfirmed: true });
+  });
+
   test("returns unavailable on API errors and uses requested times when the created event omits them", async () => {
     const { deps } = makeDeps(({ url, method }) => {
       if (url.includes("/users/me/calendarList")) {
@@ -1496,7 +1529,7 @@ describe("pa_calendar_create_event", () => {
         });
       }
       if (method === "POST" && url.includes("/events")) {
-        return jsonResponse({ error: "server error" }, { status: 503 });
+        return jsonResponse({ error: "bad request" }, { status: 400 });
       }
       throw new Error(`Unexpected request ${method} ${url}`);
     });

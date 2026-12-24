@@ -47,9 +47,13 @@ async function bookingCall(
     { paCalendarId: "bookings@group.calendar.google.com" },
     {
       accessToken: async () => "token",
-      fetch: async (_url, init) => {
+      fetch: async (url, init) => {
         if (init.method !== "POST")
-          return Response.json({ id: "bookings@group.calendar.google.com", accessRole: "owner" });
+          return Response.json(
+            String(url).includes("/events/")
+              ? { ...sent[0], status: "confirmed" }
+              : { id: "bookings@group.calendar.google.com", accessRole: "owner" },
+          );
         const event = JSON.parse(String(init.body));
         sent.push(event);
         return options.google ? options.google(sent.length) : Response.json({ ...event });
@@ -115,6 +119,26 @@ async function bookingCall(
     save: () => binding.invoke(paCalendarCreateEventToolName, slot, { toolCallId: "save" }),
     cancel: () =>
       ledger.phoneErrands.updateErrand(errandId, { state: "cancelled", updatedAt: now }),
+    /** She asks the owner about an offer, and the owner presses "No, cancel". */
+    async refuse() {
+      await errands.handleOwnerEscalation({
+        sessionId: phoneSessionId,
+        escalationId: "offer",
+        summary: "Solo queda una mesa a las diez.",
+        urgency: "high",
+        question: "Solo queda mesa a las diez. ¿La cojo?",
+        createdAt: now,
+      });
+      const card = ledger.phoneErrands.getPendingDecisionCardForErrand(errandId)!;
+      const answer = await errands.answerDecisionCard({
+        cardId: card.cardId,
+        revision: card.revision,
+        selectedOptionId: "no",
+        clientRequestId: "answer",
+      });
+      expect(answer.status).toBe("accepted");
+      messages.length = 0;
+    },
     /** The line drops and the call is wrapped up. Returns what the owner is told. */
     async hangUp() {
       live = false;
@@ -188,26 +212,52 @@ test("an event saved during the call is not saved again", async () => {
   expect(call.read).toHaveLength(0);
 });
 
-const broken = () => new Response("", { status: 503 });
+const refused = () => new Response("", { status: 403 });
+const lost = () => {
+  throw new Error("connection lost");
+};
 test("a save that failed during the call is tried once more, under the same event ID", async () => {
   const call = await bookingCall({
-    google: (attempt) => (attempt === 1 ? broken() : Response.json({ ...slotEvent(call) })),
+    google: (attempt) => (attempt === 1 ? refused() : Response.json({ ...slotEvent(call) })),
   });
   expect(await call.save()).toMatchObject({ kind: "unavailable" });
   expect(await call.hangUp()).toContain(saved);
   expect(call.sent).toHaveLength(2);
   expect(call.sent[0]!.id).toBe(call.sent[1]!.id);
 
-  const down = await bookingCall({ google: broken });
+  const down = await bookingCall({ google: refused });
   expect(await down.hangUp()).toContain("- Calendar: The event could not be saved.");
   expect(down.sent).toHaveLength(1);
+});
+
+test("a save whose answer was lost is never reported as failed", async () => {
+  const unknown = "its result is unknown. Check the calendar.";
+  // The event got through, and the reader estimates a longer dinner than she did.
+  const longer = { ...slot, end: "2026-12-24T22:30:00+01:00" };
+  const kept = await bookingCall({
+    reading: { appointment: "settled", event: longer },
+    google: (attempt) => (attempt === 1 ? lost() : new Response("", { status: 409 })),
+  });
+  expect(await kept.save()).toMatchObject({ kind: "unavailable", unconfirmed: true });
+  expect(await kept.hangUp()).toContain(saved);
+
+  for (const reading of [settled, { appointment: "unclear" }] as const) {
+    const during = await bookingCall({ reading, google: lost });
+    await during.save();
+    expect(await during.hangUp()).toContain(unknown);
+  }
+  const after = await bookingCall({ google: lost });
+  expect(await after.hangUp()).toContain(unknown);
+  // A later refusal does not undo the doubt about the first attempt.
+  const mixed = await bookingCall({ google: (attempt) => (attempt === 1 ? lost() : refused()) });
+  await mixed.save();
+  expect(await mixed.hangUp()).toContain(unknown);
 });
 const slotEvent = ({ sent }: { sent: unknown[] }) => sent.at(-1) as Record<string, unknown>;
 
 test("a cancelled or narrowed errand saves nothing after the call, and says so", async () => {
   const cancelled = await bookingCall();
-  cancelled.cancel();
-  expect(await cancelled.save()).toMatchObject({ kind: "denied" });
+  await cancelled.refuse();
   expect(await cancelled.hangUp()).toContain(missing);
   expect(cancelled.sent).toEqual([]);
 
@@ -239,6 +289,7 @@ test("nothing is saved unless the venue confirmed a booking", async () => {
   const doubted: ErrandReview[] = [
     { verdict: "possible", commitment: "possible", evidence: 0 },
     { verdict: "outside", commitment: "made", evidence: 0 },
+    { verdict: "unverified", commitment: "made" },
     { verdict: "unverified", commitment: "possible" },
     { verdict: "unverified", commitment: "beyond" },
     { verdict: "unverified" },
@@ -248,9 +299,6 @@ test("nothing is saved unless the venue confirmed a booking", async () => {
     expect(await call.hangUp()).toContain(missing);
     expect(call.sent).toEqual([]);
   }
-  // A commitment that stands, on a call the reviewer could not match to the request.
-  const doubtful = await bookingCall({ review: { verdict: "unverified", commitment: "made" } });
-  expect(await doubtful.hangUp()).toContain(saved);
 });
 
 test("a booking whose slot nobody can vouch for is reported, not guessed", async () => {

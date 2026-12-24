@@ -1528,16 +1528,25 @@ export class PhoneErrandStore {
   acceptedOffer(
     errandId: string,
   ): { question: string; askedAt: string; condition?: string } | undefined {
+    const { card, answer } = this.#lastDecision(errandId);
+    return card && answer?.kind === "yes"
+      ? { question: card.question, askedAt: card.createdAt, condition: card.freeTextReply }
+      : undefined;
+  }
+
+  /** Whether the owner's last word on this errand was no. */
+  refusedOffer(errandId: string): boolean {
+    return this.#lastDecision(errandId).answer?.kind === "no";
+  }
+
+  #lastDecision(errandId: string) {
     const row = this.#database
       .query<PhoneDecisionCardRow, [string]>(
         "SELECT * FROM phone_decision_cards WHERE errand_id = ? AND state = 'answered' ORDER BY answered_at DESC LIMIT 1",
       )
       .get(errandId);
     const card = row && rowToDecisionCard(row);
-    const answer = card?.options.find(({ id }) => id === card.selectedOptionId);
-    return card && answer?.kind === "yes"
-      ? { question: card.question, askedAt: card.createdAt, condition: card.freeTextReply }
-      : undefined;
+    return { card, answer: card?.options.find(({ id }) => id === card.selectedOptionId) };
   }
 
   updateDecisionCardSession(cardId: string, sessionId: string): void {

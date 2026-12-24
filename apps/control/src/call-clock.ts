@@ -1,7 +1,7 @@
 /**
- * The day, time and zone of a phone call, for whoever has to turn "tomorrow" into a date. It uses
- * the zone the phone line works in, never the zone of the owner's device, which would tell a call
- * with a stranger where the owner is.
+ * The day, time and offset of a phone call, for whoever has to turn "tomorrow" into a date. Pass the
+ * zone the phone line works in. Without one it uses this computer's, which may travel with the
+ * owner, so it leaves out the name of the place.
  */
 export function callClock(at: string | Date, timeZone?: string): string {
   const date = new Date(at);
@@ -16,5 +16,5 @@ export function callClock(at: string | Date, timeZone?: string): string {
     .find(({ type }) => type === "timeZoneName")!
     .value.replace(/^GMT$/u, "GMT+00:00")
     .replace("GMT", "UTC");
-  return `${spoken}, ${zone} (${offset})`;
+  return `${spoken}, ${timeZone ? `${zone} (${offset})` : offset}`;
 }

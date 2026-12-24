@@ -283,20 +283,27 @@ export type PendingOutboundCallContext = Readonly<{
 /** The slot as the calendar returned it after saving, never as the caller requested it. */
 type SavedCalendarEvent = Readonly<{ start?: string; end?: string }>;
 
-export type ActiveOutboundErrandSession = PendingOutboundCallContext & {
-  phoneSessionId: string;
+/** What a call did with the one calendar event of its errand. */
+type CalendarSaves = {
   savedEvent?: SavedCalendarEvent;
   calendarAttempted?: boolean;
+  /** An event was sent, and the calendar never said whether it kept it. */
+  saveUnconfirmed?: boolean;
   /** Settles when the save in progress has been recorded, whatever became of the call. */
   savingEvent?: Promise<void>;
-  connectedAt: string;
-  ending?: boolean;
-  escalated: boolean;
-  escalationCount: number;
-  lastEscalation?: OwnerPhoneEscalation;
-  /** Session ID where owner chat escalation was actually delivered (may differ from originatingSessionId on fallback). */
-  deliveredChatSessionId?: string;
 };
+
+export type ActiveOutboundErrandSession = PendingOutboundCallContext &
+  CalendarSaves & {
+    phoneSessionId: string;
+    connectedAt: string;
+    ending?: boolean;
+    escalated: boolean;
+    escalationCount: number;
+    lastEscalation?: OwnerPhoneEscalation;
+    /** Session ID where owner chat escalation was actually delivered (may differ from originatingSessionId on fallback). */
+    deliveredChatSessionId?: string;
+  };
 
 export type OutboundCallOutcome = Readonly<{
   errandId: string;
@@ -2205,7 +2212,7 @@ type QueuedOwnerCallback = {
   queuedAt: string;
 };
 
-type InboundCallbackSessionState = {
+type InboundCallbackSessionState = CalendarSaves & {
   phoneSessionId: string;
   callerNumberNormalized?: string;
   matchMode: Exclude<CallbackMatchMode, "none">;
@@ -2215,9 +2222,6 @@ type InboundCallbackSessionState = {
   confirmedAppointmentStatement?: string;
   attemptedMatch?: boolean;
   startedAt: string;
-  savedEvent?: SavedCalendarEvent;
-  calendarAttempted?: boolean;
-  savingEvent?: Promise<void>;
 };
 
 /**
@@ -2556,13 +2560,7 @@ export class OutboundErrandOrchestrator {
           }
         } else {
           errandId = this.#resolveErrandIdForPhoneSession(phoneSessionId);
-          if (boundActive)
-            calendarStillAuthorized = () =>
-              !ended() &&
-              !statusOnly() &&
-              this.#store.getErrand(boundActive.errandId)?.state !== "cancelled";
-          if (calendarStillAuthorized && !calendarStillAuthorized())
-            return { kind: "denied", reason: "The owner cancelled this errand." };
+          if (boundActive) calendarStillAuthorized = () => !ended() && !statusOnly();
         }
         if (!errandId) {
           return binding.invoke(name, args, { ...call, calendarStillAuthorized });
@@ -2578,9 +2576,7 @@ export class OutboundErrandOrchestrator {
   /** The only way an errand reaches the calendar, during its call or after it. Saves one event. */
   async #saveEvent(
     errandId: string,
-    session:
-      | Pick<ActiveOutboundErrandSession, "savedEvent" | "calendarAttempted" | "savingEvent">
-      | undefined,
+    session: CalendarSaves | undefined,
     args: unknown,
     save: (guard: { calendarEventId: string }) => Promise<unknown>,
   ) {
@@ -2648,10 +2644,13 @@ export class OutboundErrandOrchestrator {
           updatedAt: completedAt,
         });
       } else {
+        if (session && result && typeof result === "object" && "unconfirmed" in result)
+          session.saveUnconfirmed = true;
         this.#store.failEffect(effectKey);
       }
       return result;
     } catch (error) {
+      if (session) session.saveUnconfirmed = true;
       this.#store.failEffect(effectKey);
       throw error;
     } finally {
@@ -2681,16 +2680,16 @@ export class OutboundErrandOrchestrator {
         session.savingEvent,
         Bun.sleep(this.#options.calendarSaveWaitMs ?? CALENDAR_SAVE_WAIT_MS),
       ]);
-    const known = this.#calendarResult(errandId, session?.savedEvent);
-    if ((known && known.status !== "failed") || brief?.rehearsal || !this.#options.readBooking)
-      return known;
+    const known = this.#calendarResult(errandId, session);
+    const earlier = this.#store.getEffect(`calendar_upsert:${errandId}`)?.status ?? "failed";
+    if (earlier !== "failed" || brief?.rehearsal || !this.#options.readBooking) return known;
 
     // A booking the reviewer doubts is never saved, but the owner should know that it was not.
-    const agreed = review?.verdict === "agreed";
-    const doubted = review?.verdict === "unverified";
-    const settled = agreed || (doubted && review.commitment === "made");
     const mayStand =
-      !review || (review.commitment ? review.commitment !== "none" : agreed || doubted);
+      !review ||
+      (review.commitment
+        ? review.commitment !== "none"
+        : review.verdict === "agreed" || review.verdict === "unverified");
     if (brief?.mandate?.action !== "transaction" || !call.turns.length || !mayStand) return known;
     const reading = await this.#options
       .readBooking(
@@ -2717,11 +2716,12 @@ export class OutboundErrandOrchestrator {
       return (
         !this.#closed &&
         latest?.state !== "cancelled" &&
+        !this.#store.refusedOffer(errandId) &&
         latest?.brief?.mandate?.action === "transaction"
       );
     };
     if (
-      !settled ||
+      review?.verdict !== "agreed" ||
       !call.maySave ||
       reading?.appointment !== "settled" ||
       Date.parse(reading.event.start) <= Date.parse(call.connectedAt) ||
@@ -2739,16 +2739,21 @@ export class OutboundErrandOrchestrator {
         calendarStillAuthorized: mayStill,
       }),
     ).catch((error: unknown) => this.#options.onError?.(error));
-    return this.#calendarResult(errandId, session?.savedEvent) ?? unsaved;
+    return this.#calendarResult(errandId, session) ?? unsaved;
   }
 
-  #calendarResult(errandId: string, event?: SavedCalendarEvent): OutboundCallOutcome["calendar"] {
+  #calendarResult(errandId: string, session?: CalendarSaves): OutboundCallOutcome["calendar"] {
     const effect = this.#store.getEffect(`calendar_upsert:${errandId}`);
     if (!effect) return undefined;
     // Only one event is created per errand, so a later call may find an earlier one.
     if (effect.status === "completed")
-      return event ? { status: "saved", ...event } : { status: "earlier" };
-    return { status: effect.status === "failed" ? "failed" : "unknown" };
+      return session?.savedEvent
+        ? { status: "saved", ...session.savedEvent }
+        : { status: "earlier" };
+    // Only the call that was turned down knows that nothing is there. A restart forgets it.
+    const refused =
+      effect.status === "failed" && session?.calendarAttempted && !session.saveUnconfirmed;
+    return { status: refused ? "failed" : "unknown" };
   }
 
   /** Queued owner callbacks waiting for an active cellular call to hang up before dialing Bex. */
