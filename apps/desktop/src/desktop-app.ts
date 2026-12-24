@@ -140,6 +140,7 @@ import {
   LiveContextMeter,
   LiveSpeakingState,
   liveAppendEvent,
+  liveErrorText,
 } from "@overseer/provider-openai";
 import {
   activateDesktopWarmPeer,
@@ -3608,13 +3609,8 @@ function handleRealtime(raw: string) {
     });
   }
   if (event.type === "error") {
-    const liveError = event.error as { message?: unknown } | undefined;
-    entry(
-      "error",
-      typeof liveError?.message === "string"
-        ? liveError.message
-        : "The voice call reported an error",
-    );
+    const text = liveErrorText(event);
+    if (text) entry("error", text);
   }
 }
 

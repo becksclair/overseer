@@ -1325,8 +1325,11 @@ async function startDaemon(
   let handleInstantConnectTicketReplaced:
     | ((event: { sessionId: string; previousTicketId: string; ticket: { id: string } }) => void)
     | undefined;
+  // Off, because the voice model hears nothing while instructions are added to a running call. A
+  // ticket may not hold private text, so the whole persona came afterwards and cost about 10 s of
+  // the owner's words, to connect half a second sooner.
   const instantConnectClient =
-    process.env.OVERSEER_INSTANT_CONNECT !== "0" && openAiApiKey
+    process.env.OVERSEER_INSTANT_CONNECT === "1" && openAiApiKey
       ? new OpenAiInstantConnectClient({
           apiKey: openAiApiKey,
         })

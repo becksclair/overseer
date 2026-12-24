@@ -94,6 +94,16 @@ export function liveInterruptInstruction(locale?: VoiceLocale | null): string {
 export const LIVE_INTERRUPT_INSTRUCTION = liveInterruptInstruction("en");
 
 /**
+ * What to show for a call error, or nothing if it answers something the daemon sent. The provider
+ * reports those to every connection, and the daemon records them.
+ */
+export function liveErrorText(event: Record<string, unknown>): string | undefined {
+  const error = event.error as { message?: unknown; client_event_id?: unknown } | undefined;
+  if (String(error?.client_event_id ?? "").startsWith("overseer_")) return undefined;
+  return typeof error?.message === "string" ? error.message : "The voice call reported an error";
+}
+
+/**
  * An event that puts text into the call from the client side: `commentary` is spoken in the
  * assistant's own words, `instructions` steers what it does next (and can cut speech short).
  */
