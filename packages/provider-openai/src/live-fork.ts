@@ -1,5 +1,5 @@
 import type { OPENAI_WEBRTC_DATA_CHANNEL_ID, OpenAiSpeechEagerness } from "@overseer/protocol";
-import { LiveSessionRateLimit } from "./live-session-rate-limit.ts";
+import { liveSessionRefusal } from "./live-session-rate-limit.ts";
 import {
   OPENAI_INSTANT_CONNECT_DEFAULT_BASE_URL,
   buildInstantConnectSidebandUrl,
@@ -1048,16 +1048,14 @@ export class OpenAiLiveForkClient {
     signal?: AbortSignal,
   ): Promise<LiveForkError> {
     if (response.status === 429) {
-      // Apply the same creation cooldown as a fresh offer. Do not wait for
-      // (or include) a response body that may echo the private offer.
-      void response.body?.cancel().catch(() => {});
+      // The caller treats this like a refused fresh offer, including its cooldown.
       return new LiveForkError("Live fork HTTP 429", {
         code: "http_error",
         status: 429,
         endpoint,
         retryable: true,
         fallbackReason: "transient_http",
-        cause: new LiveSessionRateLimit(response.headers.get("retry-after")),
+        cause: await liveSessionRefusal(response),
       });
     }
     let rawBody = "";

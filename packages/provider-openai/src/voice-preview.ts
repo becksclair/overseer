@@ -1,6 +1,10 @@
 import { defineLocaleCatalog, formatOpenAiLiveVoice, type VoiceLocale } from "@overseer/protocol";
 import { OPENAI_INSTANT_CONNECT_MODEL } from "./instant-connect.ts";
-import { LiveSessionRateLimit } from "./live-session-rate-limit.ts";
+import {
+  isOutOfCredits,
+  LiveCreditsExhausted,
+  LiveSessionRateLimit,
+} from "./live-session-rate-limit.ts";
 
 const LIVE_SOCKET_URL = "wss://api.openai.com/v1/live/sessions";
 const SAMPLE_RATE_HZ = 24_000;
@@ -121,6 +125,7 @@ class PreviewAudio {
 
 /** Provider messages can quote the key, so only a plain error code is kept. */
 function providerError(event: Record<string, any>): Error {
+  if (isOutOfCredits(event.error)) return new LiveCreditsExhausted();
   const code = event.error?.code;
   if (code === "rate_limit_exceeded") return new LiveSessionRateLimit(null);
   return new Error(

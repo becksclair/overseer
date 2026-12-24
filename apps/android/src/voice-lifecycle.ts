@@ -1,4 +1,12 @@
+import { OPENAI_OUT_OF_CREDITS } from "@overseer/protocol";
 import { VoiceStartupFence } from "./control.ts";
+
+/** Why OpenAI refused a call for now, from the only thing the native bridge passes on. */
+export function voiceRefusal(error: unknown): Error | undefined {
+  const code = (error as { code?: unknown } | null)?.code;
+  if (code === "HTTP_402") return new Error(OPENAI_OUT_OF_CREDITS);
+  if (code === "HTTP_429") return new Error("Voice rate limit reached. Try again later.");
+}
 
 /** A user-started call can end independently while its thread remains open. */
 export class AndroidVoiceLifecycle extends VoiceStartupFence {
@@ -49,8 +57,8 @@ export class AndroidVoiceLifecycle extends VoiceStartupFence {
     try {
       return await post();
     } catch (error) {
-      if ((error as { code?: unknown } | null)?.code !== "HTTP_429") throw error;
-      const reason = new Error("Voice rate limit reached. Try again later.");
+      const reason = voiceRefusal(error);
+      if (!reason) throw error;
       if (isCurrent()) stop(reason);
       throw reason;
     }

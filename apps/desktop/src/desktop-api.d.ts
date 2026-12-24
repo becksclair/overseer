@@ -60,7 +60,11 @@ interface Window {
       },
     ): Promise<
       | { available: true; answerSdp: string }
-      | { available: false; reason: string; rateLimited?: boolean }
+      | {
+          available: false;
+          reason: string;
+          /** Trying again now cannot help. */ rateLimited?: boolean;
+        }
     >;
     warmConnection(request: {
       sessionId: string;

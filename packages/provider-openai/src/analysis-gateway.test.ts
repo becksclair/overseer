@@ -10,6 +10,11 @@ import {
 } from "./index.ts";
 import type { TurnIntentRequest } from "./intent.ts";
 import { FakeSocket } from "./gateway-fixture.ts";
+import {
+  LiveCreditsExhausted,
+  LiveSessionRateLimit,
+  liveSessionRefusal,
+} from "./live-session-rate-limit.ts";
 
 /**
  * The turn judge's verdicts for the utterances these scenes speak. Entering is judged on
@@ -60,6 +65,56 @@ test("Live Retry-After blocks even a fresh media offer before the cooldown ends"
   await expect(offer()).rejects.toThrow("rate limited");
   expect(posts).toBe(1);
   gateway.closeAll();
+});
+
+const NO_CREDITS = {
+  error: {
+    message: "private offer echo",
+    type: "insufficient_quota",
+    code: "credit_balance_exhausted",
+  },
+};
+
+for (const forkFrom of [undefined, { providerSessionId: "parent", required: true }])
+  test(`${forkFrom ? "fork" : "fresh offer"}: no credits is told apart from a rate limit and tried again after a top-up`, async () => {
+    let refusal: Response | undefined = Response.json(NO_CREDITS, { status: 429 });
+    let posts = 0;
+    const gateway = new OpenAiLiveGateway({
+      apiKey: "test-key",
+      recordCalls: true,
+      onFunctionCall: () => {},
+      fetch: async () => {
+        posts++;
+        return refusal ?? new Response(null, { status: 429 });
+      },
+    });
+    const offer = () =>
+      gateway
+        .createCall({
+          voiceSessionId: "no-credits",
+          sdp: "v=0\r\n",
+          persona: { effectiveLiveInstructions: "Be Kate.", voice: "marin" },
+          ...(forkFrom && { forkFrom }),
+        })
+        .catch((error: unknown) => error);
+    const error = (await offer()) as Error;
+    expect(error).toBeInstanceOf(LiveCreditsExhausted);
+    expect(error.message).toContain("out of credits");
+    expect(Bun.inspect(error)).not.toContain("private offer echo");
+    // Nothing to wait out: the next call asks OpenAI again.
+    refusal = undefined;
+    expect(await offer()).toBeInstanceOf(LiveSessionRateLimit);
+    expect(posts).toBe(2);
+    gateway.closeAll();
+  });
+
+test("a refusal whose body never ends counts as a rate limit", async () => {
+  const started = performance.now();
+  const refusal = await liveSessionRefusal(
+    new Response(new ReadableStream({}), { status: 429, headers: { "retry-after": "7" } }),
+  );
+  expect(refusal).toMatchObject({ retryAfterSeconds: 7 });
+  expect(performance.now() - started).toBeLessThan(3_000);
 });
 
 async function setupAnalysisCall(
