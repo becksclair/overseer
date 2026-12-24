@@ -1,4 +1,4 @@
-import { deviceCalendarItems, type DeviceCalendar } from "./device-calendar.ts";
+import { deviceCalendarItems, timeUntilPlans, type DeviceCalendar } from "./device-calendar.ts";
 import {
   AmbientSlots,
   type AmbientItem,
@@ -1257,6 +1257,8 @@ type CallAmbient = BriefingCall & {
 };
 /** Google Calendar and WhatsApp do not announce edits. While Bex talks, they are asked this often. */
 const ASK_AGAIN_MS = 2 * 60_000;
+/** She works out how long there is until a plan from the last time she was told. */
+const CLOCK_MS = 60_000;
 const localDay = (ms: number, timeZone?: string) =>
   new Date(ms).toLocaleDateString("en", { timeZone });
 const deviceOf = (device?: CallDevice) => JSON.stringify([device?.kind, device?.name]);
@@ -2845,7 +2847,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         "The voice assistant already has the calendar that this device shares with the call, from two days ago to three days ahead, and it stays current while shared. It can read that calendar, not change it. Its events are not included here. If a question is about those days and your tools do not show them, your whole reply is a note to the voice assistant: it holds the answer in that calendar and should give it now. Do not write that you cannot see a calendar.";
     else if (slots?.withdrawn("deviceCalendar"))
       calendar =
-        "This device has stopped sharing its calendar with the call. The voice assistant can no longer check it either. What was said about its plans earlier may be out of date by now, so do not offer it as an answer.";
+        "This device has stopped sharing its calendar with the call. The voice assistant can no longer check it either. What was said about its plans earlier may be out of date by now, so do not offer it as an answer. If a question rests on those plans, say right away that they cannot be checked now. What else you could look into is an offer, not something to keep Bex waiting for.";
     return [local, calendar, scene].filter(Boolean).join("\n\n");
   };
 
@@ -5673,9 +5675,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               const connection = openAiConnections.get(sessionId);
               const ambient = creatingOpenAiCalls.get(sessionId)?.ambient ?? connection?.ambient;
               if (!ambient) return;
+              // The time left until each plan goes with the clock.
+              ambient.clockAtMs = 0;
               if (timeZone && timeZone !== ambient.timeZone) {
                 ambient.timeZone = timeZone;
-                ambient.clockAtMs = 0;
                 if (connection?.callDevice)
                   connection.callDevice = { ...connection.callDevice, timeZone };
               }
@@ -9046,7 +9049,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       timeZone: device?.timeZone,
       locale,
       slots,
-      clockAtMs: Date.now(),
+      // The startup context has the time, but not how long is left until each plan.
+      clockAtMs: androidCallIntents.get(sessionId)?.calendar ? 0 : Date.now(),
       askedAtMs: Date.now(),
     };
     noteWorkerResults(ambient);
@@ -9082,18 +9086,23 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const now = Date.now();
     ambient.slots.prune();
     const timeZone = connection.callDevice?.timeZone;
-    // She has no clock, so she is told the time as often, and at once when a new day began.
+    // She has no clock, so she is told the time, and at once when a new day began.
     if (
-      now - ambient.clockAtMs >= ASK_AGAIN_MS ||
+      now - ambient.clockAtMs >= CLOCK_MS ||
       localDay(now, timeZone) !== localDay(ambient.clockAtMs, timeZone)
     ) {
       ambient.clockAtMs = now;
       const locale = resolveSessionLocale(sessionId);
+      const intent = androidCallIntents.get(sessionId);
+      const plans = intent?.ended ? undefined : intent?.calendar;
       if (timeZone)
         options.openAiRealtime?.addBackground?.({
           voiceSessionId: sessionId,
           providerSessionId,
-          brief: controlPrompts(locale).clockNow(localClock(now, { timeZone, locale })),
+          brief: controlPrompts(locale).clockNow(
+            localClock(now, { timeZone, locale }),
+            plans && timeUntilPlans(plans, timeZone, now),
+          ),
           volatile: true,
           trust: "daemon",
           isCurrent: () =>

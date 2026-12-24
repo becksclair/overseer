@@ -1,3 +1,4 @@
+import type { TimeUntil } from "../device-calendar.ts";
 import type { MotionActivity } from "../device-tools.ts";
 import type { LocalClock } from "../owner-clock.ts";
 import type { PluginApprovalChange } from "../plugin-approvals.ts";
@@ -17,7 +18,7 @@ export interface ControlPrompts {
   readonly localClock: (clock: LocalClock) => string;
   /** When the zone's offset last changed and next changes, for converting times on the other side. */
   readonly clockChanges: (clock: LocalClock) => string;
-  readonly clockNow: (clock: LocalClock) => string;
+  readonly clockNow: (clock: LocalClock, until?: readonly TimeUntil[]) => string;
   readonly conversationDeviceIdentity: (
     surface: string,
     detail: string,
@@ -86,8 +87,8 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     ]
       .filter(Boolean)
       .join(""),
-  clockNow: ({ formatted, zone, offset }) =>
-    `Local date and time now: ${formatted}${zone ? ` (${zone}, ${offset})` : ""}. This is only for you to know.`,
+  clockNow: ({ formatted, zone, offset }, until = []) =>
+    `Local date and time now: ${formatted}${zone ? ` (${zone}, ${offset})` : ""}.${until.map(({ at, hours, minutes }) => ` Until ${at} it is ${hours} h ${minutes} min.`).join("")} This is only for you to know.`,
   conversationDeviceIdentity: (surface, detail, delivery, clock) =>
     `Overseer conversation device: ${surface}.${detail}${delivery}${clock}`,
   directionsMacMaps:

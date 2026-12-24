@@ -460,10 +460,12 @@ describe.each(["sky", "marta"] as const)("a day that changes during a call with 
     for (const settledFact of ["Eggs", "Desk lamp", "telescope", "Photographs birds"])
       expect(update).not.toContain(settledFact);
 
-    // The same day, looked at again, is no news.
+    // The same day, looked at again, is no news. Only the time left until lunch is worked out anew.
     await day.speak();
     await day.speak();
-    expect(day.take()).toEqual([]);
+    expect(day.take().map(({ content }) => content)).toEqual([
+      expect.stringMatching(es ? /^Fecha y hora local ahora/u : /^Local date and time now/u),
+    ]);
   });
 
   test("nothing is read, sent or stored while nobody speaks", async () => {
@@ -600,7 +602,7 @@ test("midnight brings the new day into range and tells her the time", async () =
   expect(update).not.toContain("Late film");
 });
 
-test("the time she would give is never more than about two minutes old", async () => {
+test("the time she would give is never more than about a minute old", async () => {
   const day = await startDay();
   await day.call();
   await settled();
@@ -611,9 +613,45 @@ test("the time she would give is never more than about two minutes old", async (
   const [clock, ...more] = day.take();
   expect(clock?.content).toMatch(/^Local date and time now: Wednesday.* 9:03/u);
   expect(more).toEqual([]);
-  setSystemTime(Date.parse(at("09:04")));
+  setSystemTime(Date.parse(at("09:03")) + 50_000);
   await day.speak();
   expect(day.take()).toEqual([]);
+  setSystemTime(Date.parse(at("09:04")));
+  await day.speak();
+  expect(words(day.take())).toMatch(/^Local date and time now: Wednesday.* 9:04/u);
+});
+
+test("the clock says how long is left until today's plans, and follows one that moves", async () => {
+  const day = await startDay();
+  await day.call();
+  await settled();
+  const clock = () => day.take().find(({ content }) => content?.startsWith("Local date"))?.content;
+  await day.speak();
+  expect(clock()).toContain("Until 14:00 it is 5 h 0 min.");
+
+  setSystemTime(Date.parse(at("09:04")));
+  await day.speak();
+  const before = clock();
+  expect(before).toContain("Until 14:00 it is 4 h 56 min. Until 16:00 it is 6 h 56 min.");
+  expect(before).not.toContain("Nora");
+
+  // The phone may share again after a second.
+  await Bun.sleep(1_050);
+  day.shareCalendar([{ ...day.world.google[0]!, start: at("15:30"), endExclusive: at("16:45") }]);
+  await settled();
+  day.take();
+  setSystemTime(Date.parse(at("09:04")) + 5_000);
+  await day.speak();
+  const moved = clock();
+  expect(moved).toContain("Until 15:30 it is 6 h 26 min.");
+  expect(moved).not.toContain("Until 14:00");
+
+  day.stopSharing();
+  await settled();
+  day.take();
+  setSystemTime(Date.parse(at("09:04")) + 10_000);
+  await day.speak();
+  expect(clock()).toMatch(/ 9:04(?!.*Until)/u);
 });
 
 test("a day that begins right after she was told the time is told at once", async () => {
