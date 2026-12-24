@@ -8666,6 +8666,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       bookingCalendar: (phoneSessionId, isAuthorized) =>
         options.phoneCalendar?.(phoneSessionId, ledger.phoneLineSettings(), isAuthorized),
       deliverOwnerChat: (input) => service.deliverOwnerChatMessage(input),
+      reachesOwnerPhone: () => service.reachesPhone(),
+      onFullLinePhone: (sessionId) => service.onFullLinePhone(sessionId),
       nowFollowup: () => options.nowFollowup?.(),
       injectLiveCallContext: ({ phoneSessionId, brief, trust }) => {
         const conn = openAiConnections.get(phoneSessionId);

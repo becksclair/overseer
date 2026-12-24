@@ -6,8 +6,10 @@ import type { PhoneInboxItem } from "@overseer/protocol";
 import { GoogleAuth } from "google-auth-library";
 import { fcmPhoneInboxPush } from "./handoff-push.ts";
 import { Ledger } from "./ledger.ts";
+import { OutboundErrandOrchestrator } from "./outbound-errand.ts";
 import { PhoneInboxDelivery, type PhoneInboxPush } from "./phone-inbox-delivery.ts";
 import { createControlService } from "./service.ts";
+import { SessionPlanStore } from "./session-plan-store.ts";
 
 const cleanups: Array<() => unknown> = [];
 afterEach(async () => {
@@ -408,7 +410,7 @@ describe("errand results in the owner's chats", () => {
           sessionId,
           text: PRIVATE,
           turnId: `errand-summary:${sessionId}`,
-          result: true,
+          offFullLine: true,
         }),
       ).toEqual({
         delivered: false,
@@ -431,17 +433,155 @@ describe("errand results in the owner's chats", () => {
     await setPhones({ fullLineDeviceId: other });
     await openChat(other, "line-chat");
     await openChat("admin", "mac-chat");
-    const deliver = (turnId: string, options: { result?: true } = {}) =>
+    const deliver = (turnId: string, options: { offFullLine?: true } = {}) =>
       service.deliverOwnerChatMessage({ sessionId: "line-chat", text: turnId, turnId, ...options });
 
-    expect(await deliver("result", { result: true })).toMatchObject({
+    expect(await deliver("result", { offFullLine: true })).toMatchObject({
       delivered: true,
       sessionId: "mac-chat",
     });
     expect(texts(ledger, "line-chat")).toEqual([]);
     expect(texts(ledger, "mac-chat")).toEqual(["result"]);
-    // A question asked during a call still goes to the chat it came from.
-    expect(await deliver("question")).toMatchObject({ delivered: true, sessionId: "line-chat" });
+    // Anything else, such as a question before a call, still goes to the chat it came from.
+    expect(await deliver("before")).toMatchObject({ delivered: true, sessionId: "line-chat" });
+  });
+});
+
+/** An errand on the line, asked for in a chat on the phone that is now making the call. */
+async function onTheLine(phones: { companion: boolean }) {
+  const started = start();
+  const { ledger, service, device, other, call, setPhones, openChat } = started;
+  await setPhones({
+    fullLineDeviceId: other,
+    outboundCompanionDeviceId: phones.companion ? device : null,
+  });
+  if (phones.companion)
+    await call(device, "/v1/android/devices/self/handoff-token", "PUT", { token: "companion" });
+  await openChat(other, "line-chat");
+  const heard: string[] = [];
+  const plans = new SessionPlanStore(ledger.database);
+  const errands = new OutboundErrandOrchestrator({
+    store: ledger.phoneErrands,
+    schedulerIntervalMs: 0,
+    researchSources: {},
+    getPhoneLineSettings: () => ({
+      ...ledger.phoneLineSettings(),
+      ownerPhoneNumbers: ["+34600000111"],
+    }),
+    deliverOwnerChat: (input) => service.deliverOwnerChatMessage(input),
+    reachesOwnerPhone: () => service.reachesPhone(),
+    onFullLinePhone: (sessionId) => service.onFullLinePhone(sessionId),
+    sessionPlans: plans,
+    readSessionThreadGeneration: () => 1,
+    injectLiveCallContext: ({ brief }) => void heard.push(brief),
+    urgentEscalationChatWaitMs: 5,
+    phoneLineControl: {
+      snapshot: () => ({ connected: true, deviceId: other, callState: null, updatedAt: null }),
+      isCellularCallInProgress: () => true,
+      onCallStateChange: () => () => {},
+      placeCall: async () => ({ ok: true, commandId: "dial", timestamp: inHours(0) }),
+    },
+  });
+  cleanups.push(() => errands.close());
+  const line = {
+    phoneNumber: "+34900111222",
+    personaId: "marta-public",
+    personaDisplayName: "Marta",
+    voice: "marin",
+    targetLanguage: "es-ES",
+  } as const;
+  const brief = {
+    originatingGeneration: 1,
+    mandate: { action: "transaction" as const },
+    goal: "Book a table",
+    venueName: "Taberna",
+    ...line,
+    orderOrDetails: "Book a table",
+    officialBusiness: false,
+    clientNameForExternalParty: "Rebecca Clair",
+    sourcesConsulted: [],
+  };
+  ledger.phoneErrands.createErrand({
+    errandId: "errand-1",
+    originatingSessionId: "line-chat",
+    venueName: brief.venueName,
+    normalizedPhone: line.phoneNumber,
+    goal: brief.goal,
+    state: "active",
+    brief,
+  });
+  errands.registerPendingOutboundCall({
+    errandId: "errand-1",
+    kind: "errand",
+    originatingSessionId: "line-chat",
+    ...line,
+    brief: {
+      ...brief,
+      errandId: "errand-1",
+      fallbackConstraints: [],
+      evidenceSummary: [],
+      renderedPrompt: brief.goal,
+    },
+  });
+  errands.claimPendingOutboundCall({
+    phoneSessionId: "venue-call",
+    dialedNumber: line.phoneNumber,
+    callDirection: "outbound",
+  });
+  const plan = () => JSON.stringify(plans.getPlan("line-chat", 1).items);
+  return { ...started, errands, heard, plan };
+}
+const ask = (errands: OutboundErrandOrchestrator) =>
+  errands.handleOwnerEscalation({
+    escalationId: "question",
+    sessionId: "venue-call",
+    summary: PRIVATE,
+    question: PRIVATE,
+    urgency: "high",
+    createdAt: inHours(0),
+  });
+
+describe("a question from a call in progress", () => {
+  test("wakes the companion phone, whose answer reaches the call", async () => {
+    const { ledger, errands, pushes, heard, plan } = await onTheLine({ companion: true });
+    // Sending a push does not prove that the phone showed anything.
+    expect(await ask(errands)).toMatchObject({
+      delivered: false,
+      status: "queued",
+      channel: "owner_phone_notification",
+    });
+    expect(pushes).toEqual(["companion"]);
+    expect(texts(ledger, "line-chat")).toEqual([]);
+    // That chat's plan is shown on the same phone.
+    expect(plan()).toContain("See phone inbox");
+    expect(plan()).not.toContain(PRIVATE);
+
+    const card = ledger.phoneErrands.getPendingDecisionCardForErrand("errand-1")!;
+    const answer = await errands.answerDecisionCard({
+      cardId: card.cardId,
+      revision: card.revision,
+      selectedOptionId: "yes",
+      clientRequestId: "answer",
+    });
+    expect(answer.status).toBe("accepted");
+    expect(heard).toEqual([expect.stringContaining("Yes, proceed")]);
+  });
+
+  test("goes to the Mac's chat when one is open", async () => {
+    const { ledger, errands, openChat } = await onTheLine({ companion: false });
+    await openChat("admin", "mac-chat");
+    expect(await ask(errands)).toMatchObject({ delivered: true });
+    expect(texts(ledger, "line-chat")).toEqual([]);
+    expect(texts(ledger, "mac-chat")).toEqual([expect.stringContaining(PRIVATE)]);
+  });
+
+  test("is kept, and she is told nobody has seen it, when nothing else can take it", async () => {
+    const { ledger, errands, pushes } = await onTheLine({ companion: false });
+    expect(await ask(errands)).toMatchObject({ delivered: false });
+    expect(texts(ledger, "line-chat")).toEqual([]);
+    expect(pushes).toEqual([]);
+    expect(ledger.phoneErrands.getPendingDecisionCardForErrand("errand-1")).toBeDefined();
+    expect(errands.queuedOwnerCallbacks()).toHaveLength(1);
   });
 });
 

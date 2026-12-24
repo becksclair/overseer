@@ -364,14 +364,14 @@ export type OwnerChatDeliveryInput = {
   text: string;
   turnId?: string;
   urgency?: "low" | "normal" | "high";
-  /** How an errand ended, which stays out of chats on the full-line phone. */
-  result?: true;
+  /** An errand's result or a question from its call. Neither belongs in a chat on the full-line phone. */
+  offFullLine?: true;
 };
 
 export type OwnerChatDeliveryResult = {
   delivered: boolean;
   persisted: boolean;
-  /** Only the full-line phone's chat could take this result, so it stays in the inbox. */
+  /** Only the full-line phone's chat could take this, so it stays in the inbox. */
   inboxOnly?: true;
   sessionId?: string;
   liveClients: number;
@@ -432,6 +432,10 @@ export type OutboundErrandOrchestratorOptions = {
   /** How long a finished call waits for a save it had started. */
   calendarSaveWaitMs?: number;
   deliverOwnerChat?: (input: OwnerChatDeliveryInput) => Promise<OwnerChatDeliveryResult>;
+  /** Whether a saved decision alerts the owner's companion phone. */
+  reachesOwnerPhone?: () => boolean;
+  /** Whether a session runs on the phone that carries the public line. */
+  onFullLinePhone?: (sessionId: string) => boolean;
   nowFollowup?: () => NowFollowupWriteBinding | undefined;
   retainHindsight?: (input: OwnerHindsightRetainInput) => Promise<boolean>;
   readSessionEvents?: (sessionId: string) => readonly EventEnvelope[];
@@ -2282,7 +2286,11 @@ export class OutboundErrandOrchestrator {
               options.readSessionThreadGeneration?.(sessionId) &&
             errand
           )
-            projectPhoneProgress(plans, errand);
+            projectPhoneProgress(
+              plans,
+              errand,
+              options.onFullLinePhone?.(errand.originatingSessionId),
+            );
         } catch (error) {
           options.onError?.(error);
         }
@@ -2343,7 +2351,7 @@ export class OutboundErrandOrchestrator {
           ].join("\n"),
           turnId: `errand-interrupted:${errand.errandId}:${errand.updatedAt}`,
           urgency: "high",
-          result: true,
+          offFullLine: true,
         })
         .catch((error: unknown) => this.#options.onError?.(error));
     return recovery;
@@ -4621,6 +4629,7 @@ export class OutboundErrandOrchestrator {
           text: chatMessage,
           turnId: `escalation:${cleanEscalation.escalationId}`,
           urgency: cleanEscalation.urgency,
+          ...(meta.origin === "mid_call_external" ? { offFullLine: true as const } : {}),
         });
       } catch (error) {
         this.#options.onError?.(error);
@@ -4685,6 +4694,15 @@ export class OutboundErrandOrchestrator {
       decisionCardId: meta.decisionCardId,
       chatAlreadyDelivered: false,
     });
+    // Saving the decision card has already woken the companion phone, which can answer it there.
+    if (!callbackResult?.delivered && meta.decisionCardId && this.#options.reachesOwnerPhone?.()) {
+      return {
+        delivered: false,
+        status: "queued",
+        channel: "owner_phone_notification",
+        note: "On its way to Bex's phone as a notification they can answer from. Whether it has arrived is not known, so do not tell the caller that Bex has been notified. An answer during this call reaches you here.",
+      };
+    }
     if (callbackResult) {
       return callbackResult;
     }
@@ -5124,7 +5142,7 @@ export class OutboundErrandOrchestrator {
               text: chatPayload,
               turnId: `errand-summary:${active.errandId}:${active.phoneSessionId}`,
               urgency: outcome.status === "escalated" ? "high" : "normal",
-              result: true,
+              offFullLine: true,
             });
             ownerChatPosted = delivery.persisted || delivery.delivered;
             if (ownerChatPosted || delivery.inboxOnly) {
@@ -5669,7 +5687,7 @@ export class OutboundErrandOrchestrator {
                   ? `errand-callback:${updatedErrand.errandId}:resolved`
                   : `errand-callback:${updatedErrand.errandId}:${input.phoneSessionId}`,
               urgency: isResolved ? "normal" : "high",
-              result: true,
+              offFullLine: true,
             });
             ownerChatPosted = delivery.persisted || delivery.delivered;
             if (ownerChatPosted || delivery.inboxOnly) {
@@ -5924,7 +5942,7 @@ export class OutboundErrandOrchestrator {
               text,
               turnId: `errand-missed-callback:${errand.errandId}`,
               urgency: "high",
-              result: true,
+              offFullLine: true,
             });
             if (delivery.persisted || delivery.delivered || delivery.inboxOnly) {
               this.#store.completeEffect(chatKey, delivery.sessionId, nowIso);
