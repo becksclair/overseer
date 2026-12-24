@@ -25,7 +25,7 @@ import { chromium, type Page } from "playwright-core";
 import { createAndroidCommand } from "../apps/android/src/control.ts";
 import { NOW_FOLLOWUP_NOTE_PATH } from "../apps/control/src/now-followup-tool.ts";
 import { PERSONAL_REFERENCE_NOTE_PATH } from "../apps/control/src/personal-reference-tool.ts";
-import type { VoiceLocale } from "../packages/protocol/src/index.ts";
+import type { OpenAiSpeechEagerness, VoiceLocale } from "../packages/protocol/src/index.ts";
 import { freePort } from "../packages/test-support/src/index.ts";
 import type { DeviceCallEvidence } from "./live-awareness-page.ts";
 import type { Appended, Received } from "./live-awareness-tap.ts";
@@ -231,8 +231,10 @@ export async function openLab(options: {
   day: LabDay;
   /** Both voices come from here instead of GPT-Live. Such a call has no recording. */
   rehearsal?: RehearsalLine;
+  /** Her reply pacing. Without it she has the default of the app. */
+  speechEagerness?: OpenAiSpeechEagerness | undefined;
 }) {
-  const { root, evidence, personaId, zone, day, rehearsal } = options;
+  const { root, evidence, personaId, zone, day, rehearsal, speechEagerness } = options;
   const home = join(root, "h", crypto.randomUUID().slice(0, 8));
   const vault = join(home, "vault");
   const database = join(home, "ledger.sqlite");
@@ -375,7 +377,11 @@ export async function openLab(options: {
     const { voice: _voice, ...realtime } = defaults.settings.realtime as Record<string, unknown>;
     await request("/v1/settings/defaults", "PATCH", {
       expectedRevision: defaults.revision,
-      settings: { ...defaults.settings, persona_id: personaId, realtime },
+      settings: {
+        ...defaults.settings,
+        persona_id: personaId,
+        realtime: { ...realtime, ...(speechEagerness && { speech_eagerness: speechEagerness }) },
+      },
     });
     const plugin = whatsapp.plugin.name;
     await request("/v1/plugins/enable", "POST", { plugin, enabled: true });

@@ -5,6 +5,7 @@
  *   bun scripts/live-awareness-eval.ts --persona marta --file /path/outside/the/repo.ts
  *   bun scripts/live-awareness-eval.ts --persona sky --scenario lunch-moves --line live
  *   bun scripts/live-awareness-eval.ts --persona sky --suite --line live
+ *   bun scripts/live-awareness-eval.ts --scenario asks-to-check --line live --speech-eagerness medium
  *   bun scripts/live-awareness-eval.ts --recheck <run>/private
  *
  * A call is rehearsed unless `--line live` is given: text models find the words for both sides over
@@ -31,7 +32,11 @@ import { createHash } from "node:crypto";
 import { copyFile, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import type { VoiceLocale } from "../packages/protocol/src/index.ts";
+import {
+  openAiSpeechEagernessSchema,
+  type OpenAiSpeechEagerness,
+  type VoiceLocale,
+} from "../packages/protocol/src/index.ts";
 import {
   awarenessChecks,
   contestedTurns,
@@ -422,7 +427,14 @@ async function run(
     root,
     line,
     fresh,
-  }: { personaId: PersonaId; root: string; line: CallLine; fresh: boolean },
+    speechEagerness,
+  }: {
+    personaId: PersonaId;
+    root: string;
+    line: CallLine;
+    fresh: boolean;
+    speechEagerness: OpenAiSpeechEagerness | undefined;
+  },
 ) {
   const language = languages[personaId];
   const scenario = build(sayIn(language));
@@ -464,6 +476,7 @@ async function run(
     zone,
     day: scenario.day,
     rehearsal,
+    speechEagerness,
   }).catch(async (error: unknown) => {
     await rehearsal?.close();
     note.settle({ usd: 0, seconds: 0 });
@@ -589,6 +602,7 @@ if (import.meta.main) {
       line: { type: "string", default: "rehearsal" },
       fresh: { type: "boolean", default: false },
       root: { type: "string", default: "/var/tmp/overseer-awareness" },
+      "speech-eagerness": { type: "string" },
       list: { type: "boolean" },
       recheck: { type: "string" },
     },
@@ -602,6 +616,7 @@ if (import.meta.main) {
   if (!languages[personaId]) throw new Error("--persona takes sky or marta");
   const { line, fresh } = values;
   if (line !== "rehearsal" && line !== "live") throw new Error("--line takes rehearsal or live");
+  const speechEagerness = openAiSpeechEagernessSchema.optional().parse(values["speech-eagerness"]);
   const chosen: Record<string, ScenarioBuilder> = {};
   for (const id of [...(values.suite ? suite : []), ...(values.scenario ?? [])]) {
     if (!scenarios[id]) throw new Error(`No scenario ${id}. Try --list`);
@@ -616,7 +631,13 @@ if (import.meta.main) {
   const failures: boolean[] = [];
   for (const [id, build] of Object.entries(chosen))
     failures.push(
-      ...(await run(id, build, { personaId, root: resolve(values.root), line, fresh })),
+      ...(await run(id, build, {
+        personaId,
+        root: resolve(values.root),
+        line,
+        fresh,
+        speechEagerness,
+      })),
     );
   process.exit(failures.some(Boolean) ? 1 : 0);
 }
