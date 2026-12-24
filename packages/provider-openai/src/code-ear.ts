@@ -2,21 +2,21 @@
  * GPT-Live can drop, blur or double a digit it says aloud while its own transcript still shows the
  * right one, so neither it nor the transcript notices. This listens to what it really said.
  *
- * Only runs of characters said one at a time are compared: a reference, a booking code, a phone
- * number. Prices, dates and times are said as whole numbers and are never touched.
+ * Only the digits of codes and long numbers are compared. Recognisers are poor at single letters,
+ * and prices, dates and times are written in too many ways to compare digit by digit.
  */
 import type { VoiceLocale } from "@overseer/protocol";
 
 const words = (text: string) => text.split(" ");
-const numbered = (text: string, from = 0): [string, string][] =>
-  words(text).map((word, index) => [word, String(index + from)]);
+const numbered = (text: string, from = 0): [string, number][] =>
+  words(text).map((word, index) => [word, index + from]);
 
 const DIGIT = new Map([
   ...numbered("zero one two three four five six seven eight nine"),
   ...numbered("cero uno dos tres cuatro cinco seis siete ocho nueve"),
-  ["oh", "0"],
+  ["oh", 0],
 ]);
-const TWO_DIGITS = new Map([
+const TEEN = new Map([
   ...numbered(
     "ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen",
     10,
@@ -30,103 +30,201 @@ const TENS = new Map([
   ...numbered("twenty thirty forty fifty sixty seventy eighty ninety", 2),
   ...numbered("treinta cuarenta cincuenta sesenta setenta ochenta noventa", 3),
 ]);
+const HUNDREDS = new Map([
+  ["cien", 1],
+  ...numbered(
+    "ciento doscientos trescientos cuatrocientos quinientos seiscientos setecientos ochocientos novecientos",
+    1,
+  ),
+]);
 const REPEAT = new Map([
   ["double", 2],
   ["doble", 2],
   ["triple", 3],
 ]);
-const LETTER: Record<VoiceLocale, Map<string, string>> = {
-  en: new Map(
-    Object.entries({
-      ay: "A", bee: "B", be: "B", see: "C", sea: "C", dee: "D", ee: "E", eff: "F", gee: "G",
-      aitch: "H", jay: "J", kay: "K", el: "L", ell: "L", em: "M", en: "N", pee: "P", cue: "Q",
-      queue: "Q", are: "R", ar: "R", ess: "S", tee: "T", tea: "T", you: "U", vee: "V", ex: "X",
-      why: "Y", zee: "Z", zed: "Z",
-    }),
-  ), // prettier-ignore
-  "es-ES": new Map(
-    Object.entries({
-      be: "B", ce: "C", de: "D", efe: "F", ge: "G", hache: "H", jota: "J", ka: "K", ca: "K",
-      ele: "L", eme: "M", ene: "N", pe: "P", cu: "Q", erre: "R", ere: "R", ese: "S", te: "T",
-      uve: "V", equis: "X", zeta: "Z", ceta: "Z",
-    }),
-  ), // prettier-ignore
-};
+/** Letter names, and the words said between the parts of a code. They do not end it. */
+const INSIDE_CODE = new Set(
+  words(
+    "ay bee be see sea dee ee eff gee aitch jay kay el ell em en pee cue queue are ar ess tee tea you vee double ex why zee zed ce de efe ge hache jota ka ca ele eme ene pe cu erre ere ese te uve ve doble equis griega zeta ceta dash hyphen guion plus mas and",
+  ),
+);
+const CAPITALS = /^\p{Lu}+$/u;
+/** Recognisers write these as they like: 2:30, half past two, €24.90, twenty-four ninety. */
+const AMOUNT =
+  /[€$£]\s?\d[\d.,]*|\d[\d.,]*\s?(?:[€$£%]|(?:euros?|pounds?|dollars?)\b)|\d{1,2}:\d{2}/giu;
+/** "Oh, four five six": not a zero. */
+const EXCLAIMED = /(^|[.!?…]\s*)oh,/giu;
 
-/** Shorter runs are counting, a house number or a time. */
-const MIN_RUN = 4;
-const MIN_DIGITS = 3;
+/** One digit, or a break where an ordinary word was said. */
+type Heard = { digit?: string; code?: Code };
+type Code = { digits: string; said: string };
 
-const tokens = (text: string) =>
-  text
-    .normalize("NFD")
-    .replace(/\p{M}/gu, "")
+const tokenize = (text: string) => [
+  ...text
+    // Accents go one letter at a time, so that the positions still match `text`.
+    .replace(/\p{L}/gu, (letter) => letter.normalize("NFD")[0]!)
+    .replace(AMOUNT, (amount) => "_".repeat(amount.length))
+    .replace(EXCLAIMED, (oh) => "_".repeat(oh.length))
     // The end of "it's" is not the letter S.
-    .replace(/['’]\p{L}+/gu, " ")
-    .match(/\d+|\p{L}+/gu) ?? [];
+    .replace(/['’]\p{L}+/gu, (end) => " ".repeat(end.length))
+    .matchAll(/\d+|\p{L}+|_+/gu),
+];
 
-/** The character a word stands for when a code is spelled out. O and 0 sound alike. */
-function character(token: string, locale: VoiceLocale): string | undefined {
-  const word = token.toLowerCase();
-  const said = /^\d$/u.test(word) ? word : (DIGIT.get(word) ?? LETTER[locale].get(word));
-  if (said) return said;
-  if (word.length === 1) return word === "o" ? "0" : word.toUpperCase();
-  // "RES" and "KD" are written in capitals. An ordinary word is not.
-  if (/^\p{Lu}{2,4}$/u.test(token)) return token.replaceAll("O", "0");
+const digitOf = (token = "") => (/^\d$/u.test(token) ? Number(token) : DIGIT.get(token));
+
+/** The digits a number at `index` stands for, however it is said or written: 612, six one two. */
+function numberAt(tokens: string[], index: number): { digits: string; used: number } | undefined {
+  const word = tokens[index]!;
+  const next = tokens[index + 1] ?? "";
+  const times = REPEAT.get(word);
+  if (times) {
+    // "uve doble tres" is W3.
+    if (digitOf(next) === undefined || /^u?ve?$/u.test(tokens[index - 1] ?? "")) return;
+    return { digits: String(digitOf(next)).repeat(times), used: 2 };
+  }
+  if (/^\d+$/u.test(word) && !/^\d$/u.test(word)) return { digits: word, used: 1 };
+
+  const below100 = (at: number): { value: number; used: number } => {
+    const teen = TEEN.get(tokens[at] ?? "");
+    if (teen !== undefined) return { value: teen, used: 1 };
+    const tens = TENS.get(tokens[at] ?? "");
+    if (tens === undefined) return { value: DIGIT.get(tokens[at] ?? "") ?? 0, used: 0 };
+    const joined = tokens[at + 1] === "y" ? 2 : 1;
+    const unit = DIGIT.get(tokens[at + joined] ?? "");
+    return unit ? { value: tens * 10 + unit, used: joined + 1 } : { value: tens * 10, used: 1 };
+  };
+  const one = digitOf(word);
+  const hundreds = HUNDREDS.get(word) ?? (next === "hundred" ? one : undefined);
+  if (hundreds !== undefined) {
+    const from = index + (next === "hundred" ? 2 : 1);
+    const rest = below100(from + (tokens[from] === "and" ? 1 : 0));
+    if (!rest.used) return { digits: `${hundreds}00`, used: from - index };
+    const used = from - index + (tokens[from] === "and" ? 1 : 0) + rest.used;
+    return { digits: String(hundreds * 100 + rest.value), used };
+  }
+  if (one !== undefined) {
+    // "tres ceros", "two sevens"
+    const many = DIGIT.has(next)
+      ? undefined
+      : (DIGIT.get(next.replace(/s$/u, "")) ?? DIGIT.get(next.replace(/es$/u, "")));
+    if (one > 1 && one < 5 && many !== undefined)
+      return { digits: String(many).repeat(one), used: 2 };
+    return { digits: String(one), used: 1 };
+  }
+  const { value, used } = below100(index);
+  return used ? { digits: String(value), used } : undefined;
 }
 
-/** The codes and numbers in `text` that were said one character at a time. */
-export function spelledOut(text: string, locale: VoiceLocale): string[] {
-  const runs: string[] = [];
-  let run = "";
-  const all = tokens(text);
+/**
+ * The digits in `text`, in order, with a break wherever another word comes between them. With
+ * `codes`, the ones that belong to a code or long number are marked.
+ */
+function digitsIn(text: string, codes = false): Heard[] {
+  const matches = tokenize(text);
+  const tokens = matches.map(([token]) => token.toLowerCase());
+  const out: Heard[] = [];
+  let run: Heard[] = [];
+  let singles = 0;
+  let capitals = false;
+  let span: [number, number] | undefined;
   const end = () => {
-    if (run.length >= MIN_RUN && run.replaceAll(/\D/gu, "").length >= MIN_DIGITS) runs.push(run);
-    run = "";
+    // Counting to two, a time or a house number is not a code. "RES 408" is.
+    const code = singles >= 3 || run.length >= 6 || (capitals && run.length >= 3);
+    if (codes && code) {
+      const found = {
+        digits: run.map(({ digit }) => digit).join(""),
+        said: text.slice(...span!),
+      };
+      for (const heard of run) heard.code = found;
+    }
+    out.push(...run, {});
+    run = [];
+    singles = 0;
+    capitals = false;
+    span = undefined;
   };
-  for (let index = 0; index < all.length; index += 1) {
-    const token = all[index]!;
-    const times = REPEAT.get(token.toLowerCase());
-    const repeated = times && all[index + 1] && character(all[index + 1]!, locale);
-    const said = repeated ? repeated.repeat(times) : character(token, locale);
-    if (repeated) index += 1;
-    if (said) run += said;
-    else if (/^\d{5,}$/u.test(token)) run += token;
+  for (let index = 0; index < tokens.length; index += 1) {
+    const match = matches[index]!;
+    const number = numberAt(tokens, index);
+    if (number) {
+      const last = matches[index + number.used - 1]!;
+      span = [span?.[0] ?? match.index, last.index + last[0].length];
+      run.push(...[...number.digits].map((digit) => ({ digit })));
+      if (new Set(number.digits).size === 1) singles += number.digits.length;
+      index += number.used - 1;
+      continue;
+    }
+    const letters = CAPITALS.test(match[0]);
+    if (codes && (letters || match[0].length === 1 || INSIDE_CODE.has(tokens[index]!)))
+      capitals ||= letters && match[0].length > 1;
     else end();
   }
   end();
-  return runs;
-}
-
-/** Everything in `text` as characters, however the listener chose to write it: 612, six one two. */
-function characters(text: string, locale: VoiceLocale): string {
-  let out = "";
-  const all = tokens(text);
-  for (let index = 0; index < all.length; index += 1) {
-    const token = all[index]!;
-    const word = token.toLowerCase();
-    const next = all[index + 1];
-    const times = REPEAT.get(word);
-    if (times && next && character(next, locale)) {
-      out += character(next, locale)!.repeat(times);
-      index += 1;
-    } else if (/^\d+$/u.test(token)) out += token;
-    else if (TWO_DIGITS.has(word)) out += TWO_DIGITS.get(word);
-    else if (TENS.has(word)) {
-      const unit = next?.toLowerCase() === "y" ? all[index + 2] : next;
-      const digit = unit && DIGIT.get(unit.toLowerCase());
-      out += TENS.get(word)! + (digit && digit !== "0" ? digit : "0");
-      if (digit && digit !== "0") index += next === unit ? 1 : 2;
-    } else out += character(token, locale) ?? "";
-  }
   return out;
 }
 
-/** The codes she meant to say that are not in what was heard. */
-export function misread(said: readonly string[], heard: string, locale: VoiceLocale): string[] {
-  const characterRun = characters(heard, locale);
-  return said.filter((code) => !characterRun.includes(code));
+/** Codes and long numbers in what she meant to say. */
+export const codesIn = (said: string): Code[] => [
+  ...new Set(digitsIn(said, true).flatMap(({ code }) => code ?? [])),
+];
+
+/**
+ * The codes that did not come out as she meant them. Lines the two sequences of digits up, so that
+ * a digit too many at either end shows, and so does one bad reading of a code she said twice.
+ */
+export function misread(said: string, heard: string): Code[] {
+  const meant = digitsIn(said, true);
+  const came = digitsIn(heard);
+  // The cheapest way to turn one into the other, from each point on.
+  const cost: number[][] = [];
+  for (let i = meant.length; i >= 0; i -= 1) {
+    cost[i] = [];
+    for (let j = came.length; j >= 0; j -= 1) {
+      const options = [
+        i < meant.length ? cost[i + 1]![j]! + price(meant[i]!) : Infinity,
+        j < came.length ? cost[i]![j + 1]! + price(came[j]!) : Infinity,
+        i < meant.length && j < came.length
+          ? cost[i + 1]![j + 1]! + swap(meant[i]!, came[j]!)
+          : Infinity,
+      ];
+      cost[i]![j] = i === meant.length && j === came.length ? 0 : Math.min(...options);
+    }
+  }
+  const wrong = new Set<Code>();
+  // Digits nobody meant, touching the code on their left. One on their right may follow.
+  let extra = false;
+  let left: Code | undefined;
+  for (let i = 0, j = 0; i < meant.length || j < came.length;) {
+    const here = meant[i];
+    const there = came[j];
+    const total = cost[i]![j]!;
+    const near = (value: number) => Math.abs(total - value) < 1e-6;
+    if (here && there && near(cost[i + 1]![j + 1]! + swap(here, there))) {
+      if (here.code && (extra || here.digit !== there.digit)) wrong.add(here.code);
+      left = here.code;
+      extra = false;
+      i += 1;
+      j += 1;
+    } else if (here && near(cost[i + 1]![j]! + price(here))) {
+      if (here.code) wrong.add(here.code);
+      if (!here.digit) [left, extra] = [undefined, false];
+      i += 1;
+    } else {
+      if (!there!.digit) [left, extra] = [undefined, false];
+      else {
+        if (left) wrong.add(left);
+        extra = true;
+      }
+      j += 1;
+    }
+  }
+  return [...wrong];
 }
+
+/** What leaving one out costs. A break costs little: recognisers place them freely. */
+const price = (heard: Heard) => (heard.digit ? 1 : 0.1);
+/** A break is never mistaken for a digit. */
+const swap = (a: Heard, b: Heard) => (a.digit === b.digit ? 0 : a.digit && b.digit ? 1 : Infinity);
 
 export const EAR_SAMPLE_RATE_HZ = 24_000;
 
@@ -152,7 +250,9 @@ export type CodeEar = (clip: {
   pcm: Uint8Array;
   said: string;
   locale: VoiceLocale;
-}) => Promise<{ code: string; heard: string } | undefined>;
+  /** Asked before each upload: the call may have been locked since the last one. */
+  allowed: () => boolean;
+}) => Promise<{ code: string; said: string; heard: string } | undefined>;
 
 /** A recogniser sometimes drops a digit itself, so a slip counts only when two of them miss it. */
 const RECOGNISERS = ["gpt-transcribe", "gpt-4o-transcribe"] as const;
@@ -183,16 +283,17 @@ export function createCodeEar(options: {
     }
     return String(((await response.json()) as { text?: unknown }).text ?? "");
   };
-  return async ({ pcm, said, locale }) => {
-    let missed = spelledOut(said, locale);
-    if (!missed.length) return;
+  return async ({ pcm, said, locale, allowed }) => {
+    let missed = codesIn(said);
     const clip = wav(pcm);
     let heard = "";
     for (const model of RECOGNISERS) {
+      if (!allowed()) return;
       heard = await transcribe(model, clip, locale);
-      missed = misread(missed, heard, locale);
+      const now = new Set(misread(said, heard).map(({ digits }) => digits));
+      missed = missed.filter(({ digits }) => now.has(digits));
       if (!missed.length) return;
     }
-    return { code: missed[0]!, heard };
+    return { code: missed[0]!.digits, said: missed[0]!.said, heard };
   };
 }

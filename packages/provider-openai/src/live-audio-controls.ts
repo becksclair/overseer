@@ -428,6 +428,20 @@ export class ReflectedAudioTap {
     };
   }
 
+  /** What was said from `startMs` to `endMs` and just around it, or nothing if any of it is missing. */
+  outputBetween(startMs: number, endMs: number, marginMs: number): Uint8Array | undefined {
+    const chunks = this.output.filter(
+      (chunk) => chunk.endMs! > startMs - marginMs && chunk.startMs! < endMs + marginMs,
+    );
+    let from = Math.max(0, startMs);
+    for (const chunk of chunks) {
+      if (chunk.endMs! <= startMs) continue;
+      if (chunk.startMs! > from) break;
+      from = chunk.endMs!;
+    }
+    return from >= endMs && chunks.length ? concatPcm(chunks) : undefined;
+  }
+
   stats(): ReflectedAudioStats {
     return {
       enabled: this.enabledValue,

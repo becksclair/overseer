@@ -68,7 +68,7 @@ import {
   LiveSessionRateLimit,
   liveSessionRefusal,
 } from "./live-session-rate-limit.ts";
-import { type CodeEar, spelledOut } from "./code-ear.ts";
+import { type CodeEar, codesIn } from "./code-ear.ts";
 import { withSpokenCodes } from "./spoken-codes.ts";
 export { createCodeEar } from "./code-ear.ts";
 export { withSpokenCodes };
@@ -127,7 +127,6 @@ import {
   type OutputPcmSnapshot,
   type ReflectedAudioStats,
   type ReflectedAudioTapOptions,
-  REFLECTED_AUDIO_BYTES_PER_MS,
 } from "./live-audio-controls.ts";
 import { OrdinaryDialogueTracker, type OrdinaryDialogue } from "./ordinary-dialogue.ts";
 export type { OrdinaryDialogue } from "./ordinary-dialogue.ts";
@@ -1044,8 +1043,10 @@ type ActiveCall = {
   spokenAudio: ReflectedAudioTap;
   /** What she has said since her last pause. */
   spoken?: { text: string; startMs: number; endMs: number; timer?: Timer };
-  /** Codes she was already told to put right. A second miss is more likely the listener's. */
-  codeSlips: Set<string>;
+  /** Codes she was told to put right, once for each time. */
+  codeSlips: string[];
+  /** Her last words may still need putting right, so the call does not end before this. */
+  codeHoldUntil?: number;
   /** Event ids already handled; a re-attach replays the last few seconds. */
   seen: Set<string>;
   ordinary?: OrdinaryDialogueTracker;
@@ -2229,7 +2230,7 @@ export class OpenAiLiveGateway {
           enabled: this.opts.codeEar !== undefined,
           maxWindowMs: SPOKEN_AUDIO_MS,
         }),
-        codeSlips: new Set(),
+        codeSlips: [],
       };
       if (recall) call.privateExit = "recall";
       if (swapMode && swapFrom) {
@@ -2658,7 +2659,7 @@ export class OpenAiLiveGateway {
           enabled: this.opts.codeEar !== undefined,
           maxWindowMs: SPOKEN_AUDIO_MS,
         }),
-        codeSlips: new Set(),
+        codeSlips: [],
       };
       const publish = input.onOrdinaryDialogue;
       if (publish && this.opts.onTurn && !input.isMediaReconnect) {
@@ -3345,7 +3346,6 @@ export class OpenAiLiveGateway {
       if (call.reflectedAudio.enabled) {
         if (this.opts.isPhoneAuthLocked?.(call.voiceSessionId) === true) {
           call.reflectedAudio.clear();
-          call.spokenAudio.clear();
         } else {
           call.reflectedAudio.observe(
             event,
@@ -4090,53 +4090,64 @@ export class OpenAiLiveGateway {
     const spoken = (call.spoken ??= { text: "", startMs, endMs: startMs });
     spoken.text += event.delta;
     spoken.endMs = Math.max(spoken.endMs, Number(event.end_ms) || 0);
+    if (codesIn(spoken.text).length) call.codeHoldUntil = Infinity;
     clearTimeout(spoken.timer);
     spoken.timer = setTimeout(() => {
       call.spoken = undefined;
-      void this.checkSpokenCodes(call, spoken).catch((error) => this.opts.onError?.(error));
+      void this.checkSpokenCodes(call, spoken)
+        .catch((error) => this.opts.onError?.(error))
+        .then((corrected) => {
+          call.codeHoldUntil = corrected ? Date.now() + this.timing.callEndNoSpeechMs : undefined;
+          this.schedulePendingEndCheck(call);
+        });
     }, this.timing.codeEarQuietMs);
     spoken.timer.unref?.();
   }
 
+  /** True once she has been told about a slip. */
   private async checkSpokenCodes(
     call: ActiveCall,
     spoken: { text: string; startMs: number; endMs: number },
-  ): Promise<void> {
-    if (!this.codeEarAllowed(call) || !spelledOut(spoken.text, call.locale).length) return;
-    const audio = call.spokenAudio.snapshotOutputPcm();
-    const from = audio.startMs ?? 0;
-    const at = (ms: number) =>
-      Math.min(audio.pcm.length, Math.max(0, Math.round(ms - from) * REFLECTED_AUDIO_BYTES_PER_MS));
-    const pcm = audio.pcm.subarray(
-      at(spoken.startMs - SPOKEN_AUDIO_MARGIN_MS),
-      at(spoken.endMs + SPOKEN_AUDIO_MARGIN_MS),
+  ): Promise<boolean> {
+    const allowed = () => this.codeEarAllowed(call);
+    if (!allowed() || !codesIn(spoken.text).length) return false;
+    const pcm = call.spokenAudio.outputBetween(
+      spoken.startMs,
+      spoken.endMs,
+      SPOKEN_AUDIO_MARGIN_MS,
     );
-    // Without all of it, a digit that is missing here may well have been said.
-    const whole = audio.startMs !== undefined && (!audio.truncated || from <= spoken.startMs);
-    if (!whole || !pcm.length) return this.diagnose(call, "code_ear", { outcome: "no_audio" });
+    if (!pcm) {
+      this.diagnose(call, "code_ear", { outcome: "no_audio" });
+      return false;
+    }
 
     const startedAt = Date.now();
-    const slip = await this.opts.codeEar!({ pcm, said: spoken.text, locale: call.locale });
+    const slip = await this.opts.codeEar!({
+      pcm,
+      said: spoken.text,
+      locale: call.locale,
+      allowed,
+    });
     this.diagnose(call, "code_ear", {
       outcome: slip ? "slip" : "heard",
       latencyMs: Date.now() - startedAt,
       ...slip,
     });
-    if (!slip || call.codeSlips.has(slip.code)) return;
-    call.codeSlips.add(slip.code);
-    while (call.open.user && Date.now() - startedAt < this.timing.codeSlipWaitMs)
+    // The same digits can trip her twice. After that, more corrections would only confuse.
+    if (!slip || call.codeSlips.filter((code) => code === slip.code).length >= 2) return false;
+    while (
+      (call.open.user || !call.connected) &&
+      Date.now() - startedAt < this.timing.codeSlipWaitMs
+    )
       await new Promise((resolve) => setTimeout(resolve, 200));
-    if (!this.codeEarAllowed(call)) return;
-    this.append(
-      call,
-      "commentary",
-      undefined,
-      openAiPrompts(call.locale).codeSlip({
-        said: spoken.text.trim(),
-        code: withSpokenCodes(slip.code, call.locale),
-        heard: slip.heard.trim(),
-      }),
-    );
+    const note = openAiPrompts(call.locale).codeSlip({
+      said: spoken.text.trim(),
+      code: slip.said,
+      heard: slip.heard.trim(),
+    });
+    if (!allowed() || !this.append(call, "commentary", undefined, note)) return false;
+    call.codeSlips.push(slip.code);
+    return true;
   }
 
   private appendTranscript(
@@ -8803,7 +8814,7 @@ export class OpenAiLiveGateway {
     const desiredEndAt = pending.spokeAfterReady
       ? Math.max(playoutDoneAt, lastOutputDoneAt)
       : Math.max(playoutDoneAt, lastOutputDoneAt, readyAt + this.timing.callEndNoSpeechMs);
-    const dueAt = Math.min(hardDeadline, desiredEndAt);
+    const dueAt = Math.min(hardDeadline, Math.max(desiredEndAt, call.codeHoldUntil ?? 0));
     if (now < dueAt) {
       pending.timer = setTimeout(
         () => this.schedulePendingEndCheck(call),
@@ -8845,6 +8856,7 @@ export class OpenAiLiveGateway {
             ? Math.max(last.playoutUntil, last.at) + this.timing.phoneReplyWindowMs
             : 0,
         call.userSpeechStopped === false ? Date.now() + 100 : 0,
+        call.codeHoldUntil ?? 0,
       );
       const remaining = Math.min(deadline, queuedUntil) - Date.now();
       if (remaining <= 0) return;
