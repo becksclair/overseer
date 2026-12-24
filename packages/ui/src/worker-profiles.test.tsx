@@ -149,6 +149,29 @@ test("typing is saved once it pauses, or when the field is left", async () => {
   expect(sent).toHaveLength(2);
 });
 
+test("an amount means the same with a comma or a point, and with thousands apart", async () => {
+  const { panel, sent, limit, settled } = await mount(async (settings) => ({
+    ...saved,
+    ...settings,
+    revision: settings.revision + 1,
+  }));
+  for (const [text, amount] of [
+    ["1,000", 1000],
+    ["1.000", 1000],
+    ["100,000", 100_000],
+    ["1,234.50", 1234.5],
+    ["1.234,5", 1234.5],
+    ["$ 20", 20],
+    ["0.5", 0.5],
+    ["", null],
+  ] as const) {
+    panel.fire(limit(), "onChange", typed(text));
+    panel.fire(limit(), "onBlur");
+    await settled();
+    expect([text, sent.at(-1)!.monthlyLimitUsd]).toEqual([text, amount]);
+  }
+});
+
 test("what is typed during a save stays and is saved next", async () => {
   const replies: (() => void)[] = [];
   const { panel, sent, find, settled } = await mount(async (settings) => {
@@ -172,13 +195,19 @@ test("an empty description or an impossible limit is not saved, and the page say
   panel.fire(find("textarea"), "onChange", typed("  "));
   panel.fire(find("textarea"), "onBlur");
   await settled();
-  expect(panel.markup().split("Investigations")[0]).toContain("Say what this worker is for.");
+  expect(panel.markup().split("Investigations")[0]).toContain("Say what “Everyday work” is for.");
+  // It holds back a change elsewhere too, so it says there which worker is meant.
+  panel.fire(find("select", 3), "onChange", typed("low"));
+  await settled();
+  expect(panel.markup().split("Investigations").at(-1)).toContain(
+    "Say what “Everyday work” is for.",
+  );
   panel.fire(find("textarea"), "onChange", typed("Mail"));
-  for (const amount of ["-1", "0", "ten", "100001"]) {
+  for (const amount of ["-1", "0", "ten", "100001", "0.125", "1,00,0"]) {
     panel.fire(limit(), "onChange", typed(amount));
     panel.fire(limit(), "onBlur");
     await settled();
-    expect(panel.markup()).toContain("Not saved. Enter an amount");
+    expect(panel.markup()).toContain("Not saved. Enter a monthly limit");
   }
   expect(sent).toHaveLength(0);
 });

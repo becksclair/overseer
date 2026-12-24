@@ -31,6 +31,13 @@ type Place = WorkerProfileId | "limit";
 const modelKey = ({ provider, model }: Pick<WorkerProfile, "provider" | "model">) =>
   `${provider} ${model}`;
 
+/** Reads an amount typed with a comma or a point. Three digits after either are thousands. */
+function dollars(text: string) {
+  const [, whole, cents = "0"] =
+    /^\$?\s*([1-9]\d{0,2}(?:[.,]\d{3})+|\d+)(?:[.,](\d{1,2}))?$/u.exec(text) ?? [];
+  return whole ? Number(`${whole.replace(/[.,]/gu, "")}.${cents}`) : NaN;
+}
+
 /** The Claude route takes only an API key, so a Claude subscription never pays for it. */
 function payment({ provider, billing }: WorkerModelChoice) {
   if (billing === "subscription") return "ChatGPT plan";
@@ -81,7 +88,7 @@ export function WorkerProfilesPanel({
   function show(next: WorkerProfiles) {
     draft.revision = next.revision;
     draft.profiles = next.profiles;
-    draft.limit = next.monthlyLimitUsd === null ? "" : String(next.monthlyLimitUsd);
+    draft.limit = next.monthlyLimitUsd?.toFixed(2).replace(/\.00$/u, "") ?? "";
     draft.changed = false;
     setSaved(next);
     setProfiles(draft.profiles);
@@ -129,17 +136,19 @@ export function WorkerProfilesPanel({
       return;
     }
     const { revision, profiles: sent } = draft;
-    const amount = draft.limit.trim().replace(",", ".");
+    const amount = draft.limit.trim();
     const settings = workerProfileSettingsSchema.safeParse({
       revision,
       profiles: sent,
-      monthlyLimitUsd: amount ? Number(amount) : null,
+      monthlyLimitUsd: amount ? dollars(amount) : null,
     });
     if (!settings.success) {
+      // Everything is saved together, so the fault can be elsewhere on the page and is named.
+      const unnamed = sent.find(({ description }) => !description.trim());
       setError(
-        settings.error.issues.some(({ path }) => path[0] === "monthlyLimitUsd")
-          ? "Not saved. Enter an amount up to 100,000, or leave this empty for no limit."
-          : "Not saved. Say what this worker is for.",
+        unnamed
+          ? `Not saved. Say what “${names[unnamed.id]}” is for.`
+          : "Not saved. Enter a monthly limit up to 100,000, or leave it empty for no limit.",
       );
       return;
     }

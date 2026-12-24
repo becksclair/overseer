@@ -39,6 +39,7 @@ const findSchema = z.strictObject({
     ),
   text: z
     .string()
+    .trim()
     .min(1)
     .max(512)
     .optional()
@@ -62,6 +63,7 @@ export const workerFilesRule = (notes?: string) =>
   ].join(" ");
 
 class Refused extends Error {}
+class NoText extends Refused {}
 
 const expand = (value: string) => {
   const full = value === "~" || value.startsWith("~/") ? join(homedir(), value.slice(1)) : value;
@@ -105,19 +107,21 @@ async function textOf(file: string, signal: AbortSignal) {
   // Looks at the start first, so that a search does not load every photo and video whole.
   const start = await Bun.file(file).slice(0, 8192).bytes();
   if (!pdf && !isUtf16(start) && start.includes(0))
-    throw new Refused("This file holds no text that can be read.");
+    throw new NoText("This file holds no text that can be read.");
   const bytes = await readFile(file, { signal });
   if (pdf) {
     const text = await readPublicPdf(bytes, signal).catch(() => undefined);
     if (!text)
-      throw new Refused("No text could be read from this PDF. It may be locked or a scan.");
+      throw new Refused(
+        "No text could be read from this PDF. It may be locked, a scan or very long.",
+      );
     return text;
   }
   return decode(bytes);
 }
 
 const literal = (text: string) =>
-  new RegExp(text.replace(/[\\^$.*+?()[\]{}|/-]/g, "\\$&").replace(/\s+/g, "\\s+"), "giu");
+  new RegExp(text.replace(/[\\^$.*+?()[\]{}|/]/g, "\\$&").replace(/\s+/g, "\\s+"), "giu");
 
 function places(text: string, wanted: RegExp) {
   const found: { offset: number; text: string }[] = [];
@@ -134,8 +138,8 @@ function places(text: string, wanted: RegExp) {
 }
 
 /** Folders left out of a search from above, unless the worker names one as its folder. */
-const leftOut = ({ name }: Dirent, folder: string) =>
-  name.startsWith(".") || name === "node_modules" || (name === "Library" && folder === homedir());
+const leftOut = (name: string, full: string) =>
+  name.startsWith(".") || name === "node_modules" || full === join(homedir(), "Library");
 
 /** Keeps the first names and says how many there were, so that nothing drops out unseen. */
 function names() {
@@ -159,18 +163,23 @@ async function find(input: z.infer<typeof findSchema>, signal: AbortSignal) {
   const wanted = input.text === undefined ? undefined : literal(input.text);
 
   const found: Record<string, unknown>[] = [];
-  const [skipped, unreadable] = [names(), names()];
+  const [skipped, linked, unreadable] = [names(), names(), names()];
+  let withoutText = 0;
   const result = (stopped?: string) => {
-    const [left, failed] = [skipped.list(), unreadable.list()];
+    const [left, links, failed] = [skipped.list(), linked.list(), unreadable.list()];
     return {
       folder,
       found,
       ...(left && { foldersNotSearched: left }),
+      ...(links && { linkedFoldersNotSearched: links }),
+      ...(withoutText && { filesWithoutText: withoutText }),
       ...(failed && { couldNotRead: failed }),
       complete: !stopped,
       ...(stopped && { stopped }),
     };
   };
+
+  const tooLong = () => result("It took too long. Name a smaller folder or a tighter name.");
 
   const queue = [{ below: "", level: 1 }];
   for (let next; (next = queue.shift());) {
@@ -184,12 +193,18 @@ async function find(input: z.infer<typeof findSchema>, signal: AbortSignal) {
       continue;
     }
     for (const entry of entries.toSorted((a, b) => (a.name < b.name ? -1 : 1))) {
-      if (signal.aborted)
-        return result("It took too long. Name a smaller folder or a tighter name.");
+      if (signal.aborted) return tooLong();
       const at = below ? `${below}/${entry.name}` : entry.name;
-      if (entry.isDirectory() && level < depth) {
-        if (leftOut(entry, folder)) skipped.add(at + "/");
-        else queue.push({ below: at, level: level + 1 });
+      const file = join(folder, at);
+      if (level < depth) {
+        if (entry.isDirectory()) {
+          if (leftOut(entry.name, file)) skipped.add(at + "/");
+          else queue.push({ below: at, level: level + 1 });
+        } else if (entry.isSymbolicLink()) {
+          // Not followed, because it can lead back up.
+          const target = await stat(file).catch(() => undefined);
+          if (target?.isDirectory()) linked.add(at + "/");
+        }
       }
       if (!glob.match(at.normalize("NFC").toLowerCase())) continue;
       if (found.length === MAX_FOUND)
@@ -199,10 +214,8 @@ async function find(input: z.infer<typeof findSchema>, signal: AbortSignal) {
         if (!wanted) found.push({ path: at + "/" });
         continue;
       }
-      const file = join(folder, at);
       try {
         const info = await stat(file);
-        // A link to a folder is not followed, because it can lead back up.
         if (wanted && !info.isFile()) continue;
         const about = {
           path: at + (info.isDirectory() ? "/" : ""),
@@ -214,8 +227,10 @@ async function find(input: z.infer<typeof findSchema>, signal: AbortSignal) {
           const matches = places(await textOf(file, signal), wanted);
           if (matches.places.length) found.push({ ...about, ...matches });
         }
-      } catch {
-        if (!signal.aborted) unreadable.add(at);
+      } catch (error) {
+        if (signal.aborted) return tooLong();
+        if (error instanceof NoText) withoutText++;
+        else unreadable.add(at);
       }
     }
   }

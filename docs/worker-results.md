@@ -70,8 +70,8 @@ is told the home folder and where the notes are (`OVERSEER_AMBIENT_VAULT_ROOT`, 
   What a worker reads goes to the provider of its model.
 - **Read only.** It has no tool that changes, sends or runs anything.
 - **Nothing is left out unseen.** An answer names the folders it did not search (hidden ones,
-  `node_modules`, the home folder's `Library`), the files it could not read, and says when it stopped
-  early. A long file comes in pages.
+  `node_modules`, the home folder's `Library`, links to folders) and the files it could not read. It
+  counts the files that hold no text, such as photos, and says when it stopped early. A long file comes in pages.
 - **macOS asks once** before Overseer may open Desktop, Documents or Downloads. Until the owner
   allows it, the worker reports that the system refused.
 - Phone calls, public personas and anyone but the owner get no file tools, as with results. A plugin

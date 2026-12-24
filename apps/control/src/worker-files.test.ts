@@ -1,12 +1,12 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import * as os from "node:os";
 import { dirname, join } from "node:path";
 import { FIND_FILES_TOOL_NAME, READ_FILE_TOOL_NAME, workerFiles } from "./worker-files.ts";
 
 let root: string;
-beforeEach(() => (root = realpathSync(mkdtempSync(join(tmpdir(), "overseer-worker-files-")))));
+beforeEach(() => (root = realpathSync(mkdtempSync(join(os.tmpdir(), "overseer-worker-files-")))));
 afterEach(() => rmSync(root, { recursive: true, force: true }));
 
 const put = (path: string, content: string | Uint8Array) => {
@@ -69,16 +69,26 @@ describe("find_files", () => {
     expect((await read("a.md", offset)).data.text).toContain("The Deposit\nis €340 (paid).");
   });
 
+  test("takes the words as they are, with marks that mean something in a pattern", async () => {
+    put("bill.md", "Co-op (north) 2026-12-24, no. 7/A-3 [paid] *final*");
+    for (const text of ["2026-12-24", "co-op (north)", "7/a-3 [paid] *final*", " 2026-12-24 "])
+      expect(paths(await find({ text }))).toEqual(["bill.md"]);
+    expect(paths(await find({ text: "2026.12.24" }))).toEqual([]);
+  });
+
   test("names what it left out or could not read, so that nothing looks like an empty result", async () => {
     put(".private/a.md", "oak");
     put("node_modules/x/a.md", "oak");
     put("photo.jpg", new Uint8Array([255, 216, 0, 1]));
+    put("scan.pdf", "%PDF-1.4 broken");
     const data = await find({ text: "oak" });
     expect(data).toMatchObject({
       found: [],
       complete: true,
       foldersNotSearched: { count: 2, names: [".private/", "node_modules/"] },
-      couldNotRead: { count: 1, names: ["photo.jpg"] },
+      // Photos are only counted, so that they do not crowd out a file that could matter.
+      filesWithoutText: 1,
+      couldNotRead: { count: 1, names: ["scan.pdf"] },
     });
     expect(paths(await find({ folder: join(root, ".private"), text: "oak" }))).toEqual(["a.md"]);
   });
@@ -94,10 +104,48 @@ describe("find_files", () => {
     expect(file.morePlaces).toBe(4);
   });
 
-  test("does not follow a link that leads back up", async () => {
+  test("does not follow a link that leads back up, and names it", async () => {
     put("a.md", "oak");
     symlinkSync(root, join(root, "loop"));
-    expect(paths(await find({ text: "oak" }))).toEqual(["a.md"]);
+    const linkedFoldersNotSearched = { count: 1, names: ["loop/"] };
+    const data = await find({ text: "oak" });
+    expect(paths(data)).toEqual(["a.md"]);
+    expect(data).toMatchObject({ linkedFoldersNotSearched });
+    expect(await find({ name: "**/*invoice*" })).toMatchObject({ linkedFoldersNotSearched });
+    expect(await find({})).not.toHaveProperty("linkedFoldersNotSearched");
+  });
+
+  test("leaves out only the Library of the home folder", async () => {
+    put("Library/a.md", "oak");
+    put("Documents/Library/b.md", "oak");
+    const home = spyOn(os, "homedir").mockReturnValue(root);
+    try {
+      const data = await find({ text: "oak" });
+      expect(paths(data)).toEqual(["Documents/Library/b.md"]);
+      expect(data.foldersNotSearched.names).toEqual(["Library/"]);
+    } finally {
+      home.mockRestore();
+    }
+  });
+
+  test("a search that ran out of time in its last file is not complete", async () => {
+    put("a.md", "oak");
+    const stop = new AbortController();
+    const { file } = Bun;
+    const open = spyOn(Bun, "file").mockImplementation(((path: string) => {
+      stop.abort();
+      return file(path);
+    }) as typeof Bun.file);
+    try {
+      const { data } = (await workerFiles(() => true).invoke(
+        FIND_FILES_TOOL_NAME,
+        { folder: root, text: "oak" },
+        { toolCallId: "call", signal: stop.signal },
+      )) as Reply;
+      expect(data).toMatchObject({ found: [], complete: false });
+    } finally {
+      open.mockRestore();
+    }
   });
 });
 
@@ -119,13 +167,19 @@ describe("read_file", () => {
     expect(whole).toBe(text);
   });
 
-  test("reads old Windows text and a PDF", async () => {
+  test("reads old Windows text", async () => {
     put("banco.csv", Uint8Array.from([0x41, 0xf1, 0x6f, 0x3b, 0x80])); // "Año;€" there
     expect((await read("banco.csv")).data.text).toBe("Año;€");
-    put("oak.pdf", pdf("Deposit 340 EUR"));
-    expect((await read("oak.pdf")).data.text).toContain("Deposit 340 EUR");
-    expect(paths(await find({ text: "deposit 340" }))).toEqual(["oak.pdf"]);
   });
+
+  test.skipIf(process.platform !== "darwin" && !Bun.which("/usr/bin/pdftotext"))(
+    "reads and searches a PDF",
+    async () => {
+      put("oak.pdf", pdf("Deposit 340 EUR"));
+      expect((await read("oak.pdf")).data.text).toContain("Deposit 340 EUR");
+      expect(paths(await find({ text: "deposit 340" }))).toEqual(["oak.pdf"]);
+    },
+  );
 
   test("tells apart what is missing, a folder, no text and a wrong path", async () => {
     put("folder/a.md", "a");
@@ -137,7 +191,7 @@ describe("read_file", () => {
     expect(await why("scan.pdf")).toContain("No text could be read from this PDF");
     expect((await ask(READ_FILE_TOOL_NAME, { path: "a.md" })).reason).toContain("absolute path");
     expect((await ask(FIND_FILES_TOOL_NAME, { folder: "~" })).data.folder).toBe(
-      realpathSync(homedir()),
+      realpathSync(os.homedir()),
     );
   });
 });
