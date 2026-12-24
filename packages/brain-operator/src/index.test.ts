@@ -7770,8 +7770,11 @@ describe("Fireworks foreground Brain", () => {
       [...saveBoth, [finalCheck, both]],
       undefined,
       true,
-      (request) => (request === 8 ? "Both files are in Output." : "[observed] Both are saved."),
+      (request) =>
+        request === 8 ? "Both files are in Output." : "[observed] [verified] Both are saved.",
     );
+    expect(JSON.stringify(h.transcripts.commits)).toContain("Both are saved.");
+    expect(JSON.stringify(h.transcripts.commits)).not.toContain("[verified]");
     expect(h.calls).toHaveLength(7);
     expect(h.fixture.requests.map(({ tools }) => tools > 0)).toEqual([
       ...Array<boolean>(7).fill(true),

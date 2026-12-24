@@ -3659,7 +3659,7 @@ export class ObservationRun {
       const observed = /^[*_]*\[observed\]/iu.test(text);
       const marked = text;
       text = withoutLinks(
-        text.replaceAll(/[*_]*\[(?:observed|unfinished)\][*_]*:?\s*/giu, ""),
+        text.replaceAll(/[*_]*\[(?:observed|unfinished|verified)\][*_]*:?\s*/giu, ""),
       ).trim();
       if (!text) {
         // A repeated decline carries no answer. Ask once for the blocker instead.
