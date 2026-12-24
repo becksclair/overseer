@@ -1678,6 +1678,24 @@ describe("OpenAiLiveGateway", () => {
     expect(told()).toBeEmpty();
   });
 
+  test("a rule that changed in standby is told after it, whatever else came in", async () => {
+    const { live, note } = await blocked();
+    live.push({ type: "session.paused" });
+    note("A screen is connected.");
+    for (let index = 0; index < 20; index += 1)
+      live.gateway.noteWatch({
+        voiceSessionId: "voice-1",
+        providerSessionId: "live_1",
+        key: `mail:${index}`,
+        brief: `Mail ${index} came in.`,
+      });
+    const told = () => live.appends("instructions").at(-1)?.content;
+    expect(told()).not.toContain("A screen is connected.");
+    live.push({ type: "session.resumed" });
+    await Bun.sleep(1_100);
+    expect(told()).toContain("A screen is connected.");
+  });
+
   test("a message added to work from before a reconnection is told as well", async () => {
     const { live, told, ask } = await blocked();
     live.state.activeTask = "Tidy the notes";

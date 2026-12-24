@@ -6546,7 +6546,10 @@ export class OpenAiLiveGateway {
     call.watchFacts.delete(key);
     call.watchFacts.set(key, { brief, ...(input.standing && { standing: input.standing }) });
     while (call.watchFacts.size > MAX_WATCH_FACTS) {
-      const oldest = call.watchFacts.keys().next().value!;
+      // A rule in force outlasts news: it may still wait to be told, and is not sent again.
+      const oldest =
+        [...call.watchFacts].find(([, { standing }]) => !standing)?.[0] ??
+        call.watchFacts.keys().next().value!;
       call.watchFacts.delete(oldest);
       call.watchPending.delete(oldest);
     }
