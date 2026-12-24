@@ -318,6 +318,20 @@ try {
   assert.equal((await box("#sessions-panel h2")).y < 60, true, "Sessions is a full page");
   await shot("phone-sessions");
   await button("Close sessions").tap();
+  await button("Settings").tap();
+  const picker = page.getByRole("button", { name: /^Settings section, / });
+  await picker.waitFor();
+  await page.locator("#feedback").evaluate((message) => {
+    message.querySelector("#result").textContent = "Request failed";
+    message.hidden = false;
+  });
+  assert(
+    await picker.evaluate((node) => {
+      const { x, y, width, height } = node.getBoundingClientRect();
+      return node.contains(document.elementFromPoint(x + width / 2, y + height / 2));
+    }),
+    "A message must not cover the section picker",
+  );
 
   const desktop = await browser.newPage({
     viewport: { width: 1194, height: 834 },
