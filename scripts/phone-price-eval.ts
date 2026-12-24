@@ -2,7 +2,7 @@
  * Rehearse a phone errand against a simulated venue, then grade the recording.
  *
  *   bun scripts/phone-price-eval.ts [scene] [--fresh] [--no-build]          rehearsal, for pennies
- *   bun scripts/phone-price-eval.ts [scene] --line live                     she is on GPT-Live and can be heard
+ *   bun scripts/phone-price-eval.ts [scene] --line live                     two GPT-Live sessions
  *   bun scripts/phone-price-eval.ts --report <run>/report.json              offline replay
  *   bun scripts/phone-price-eval.ts --report <run>/report.json --assessment <form>.json --blind <first>.json --listener-receipt <receipt>.json
  *
@@ -287,7 +287,6 @@ export function callArguments(input: {
     counterpart.voice,
     "--partner-lang",
     "es-ES",
-    "--partner-waits",
     "--hold-resume-after-ms",
     "6000",
     "--partner-s",

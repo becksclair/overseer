@@ -18,7 +18,7 @@ Most of a voice test bill is GPT-Live minutes. Choose the line by what the call 
 | Line        | What it is                                                                                                                                                               | What it settles                                                                                                |
 | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------- |
 | `rehearsal` | Text models find the words for both sides over a local WebRTC line. The daemon, Brain, tools and deliveries are the real ones. About 1% of the live price for the voices | What reached her, and what the system did, saved, agreed, handed over and delivered                            |
-| `live`      | She is on GPT-Live and can be recorded and heard                                                                                                                         | What GPT-Live says, discloses and hands over by itself, timing, interruptions, her voice, mishearing and noise |
+| `live`      | Two GPT-Live sessions, recorded and heard                                                                                                                                | What GPT-Live says, discloses and hands over by itself, timing, interruptions, her voice, mishearing and noise |
 
 1. Iterate in rehearsal until the facts hold. `voice:awareness`, `phone-price-eval.ts`,
    `phone-voice-eval.ts` and `voice-web-eval.ts` rehearse unless given `--line live`. The other
@@ -32,35 +32,28 @@ Most of a voice test bill is GPT-Live minutes. Choose the line by what the call 
 
 ### Make a live call do more
 
-- **One paid voice.** On a live call the simulated partner is a text model with a synthesized
-  voice, so only she needs a GPT-Live session. That partner waits for a pause, answers after about
-  two seconds and never talks over her. She still murmurs and cuts in as she does with a person.
-  Pass `--caller gpt-live`, or `OVERSEER_VOICE_CALLER=gpt-live`, for a second GPT-Live session where
-  the partner's own laughter, murmurs or interruptions are what is being tested. It doubles the
-  price. The desktop harness always uses one.
-  After five seconds of silence that partner goes on. Give `--partner-waits` for a scene in which it
-  has to stay silent, such as a hold or a voicemail. The phone harnesses do.
-- **Several scenarios in one call.** `voice:awareness --suite` plays four calls that between them
-  cover the other scenarios. Play a single scenario to look into a failure.
+- **Keep a real person on the other end.** Both sides of a live call are on GPT-Live. She is judged
+  on how she handles someone who hums, hesitates, laughs, trails off and talks over her, so the
+  other side has to do all of that and react when she does. A text model with a synthesized voice
+  reads her transcript and does neither. Save minutes, not the person.
+- **Several scenarios in one call.** `voice:awareness --suite` covers the other scenarios in an
+  afternoon of two calls and one call at midnight. Play a single scenario to look into a failure.
 - **Replay what was already said.** `scripts/voice-takes/<persona>-<scenario>.json` holds the small
-  talk of an earlier call and the line each subject is opened with. The next call starts after the
-  small talk, through the path the daemon uses when a call drops and reconnects, and the caller opens
-  each subject with the same words in the same voice. She improvises the rest. So two builds hear the
-  same prompts. `--fresh` ignores the take.
+  talk of an earlier call and a line for each subject the caller brings up. The next call starts
+  after the small talk, through the path the daemon uses when a call drops and reconnects. On a live
+  call the caller brings the subjects up in their own way, on a rehearsal with exactly those lines.
+  `--fresh` ignores the take.
 - **Keep a take.** Every `voice:awareness` run leaves `private/take.json`. Copy it to
-  `scripts/voice-takes/` and edit it: a cue must not contain what the assistant is meant to bring
-  up. A take is ignored once its scenario's brief or steps change, and a test fails until it is
-  renewed. A scenario whose greeting matters has `fromTheTop` and keeps no small talk.
+  `scripts/voice-takes/` and write its empty cues: a cue must not contain what the assistant is
+  meant to bring up. A take is ignored once its scenario's brief or steps change, and a test fails
+  until it is renewed. A scenario whose greeting matters has `fromTheTop` and keeps no small talk.
 - **Fork a finished call.** `--fork-from` continues a recorded call. The fork keeps that call's
   instructions and voice, so use it to vary what happens next, not to compare personas.
 - **Listen again.** `--recheck` and `phone-price-eval.ts --report` judge a kept call for free.
 
-The caller's clips are kept in `~/.cache/overseer/voice-clips`. English is spoken by pocket-tts,
-Spanish by OpenAI.
-
 A change to timing, interruptions, the voice itself, or to when she delegates or discloses something
 needs a live call to prove it. Compare arms there one scenario at a time, and stop an arm once it has
-clearly lost. Rates of contested turns from before these callers do not compare with rates from now.
+clearly lost.
 
 Calls use the OpenAI key in the main checkout's `.env`, which linked worktrees share, then the one in
 `~/.overseer/daemon.env`. The shell's comes last, because it can belong to another project.
@@ -126,7 +119,7 @@ curl -s -X POST http://127.0.0.1:8799/hangup               # ends the call; the 
 
 ### A scene with a live partner
 
-For persona work at natural speed, a simulated partner can play the other side:
+For persona work at natural speed, a second GPT-Live session can play the other side:
 
 ```sh
 bun run voice:selftest --partner .agents/skills/verify-overseer-voice/scenes/flirt.md \
@@ -182,15 +175,15 @@ bun run voice:selftest --partner .agents/skills/verify-overseer-voice/scenes/fli
   own app is set higher. Pass `--brain-effort high` (also on `phone-voice-eval.ts` and
   `voice-web-eval.ts`) to match it. The report's `brainEffort` says what the run asked for.
 - The partner improvises, so two runs of a scene are comparable by beat, not word for word.
-  For identical lines, use `--converse`.
+  For identical lines, use `--converse`. A partner session costs voice minutes too.
 
 How it works: `--synthetic-mic` makes the desktop app use
 `apps/desktop/src/synthetic-microphone.ts` instead of a device. The driver
 (`scripts/voice-selftest.ts`) connects over the Chrome DevTools port, clicks `#start-session`,
-and calls `window.overseerSyntheticMic.speak(<base64 WAV>)` for each line. With `--partner`, the app page
-instead opens a second `RTCPeerConnection`. It takes her voice as its microphone, and its voice goes
-into hers through the synthetic microphone. At its other end is the caller of
-`scripts/voice-rehearsal.ts`, or GPT-Live with `--caller gpt-live`.
+and calls `window.overseerSyntheticMic.speak(<base64 WAV>)` for each line. With `--partner`, the
+driver instead opens a second GPT-Live session from inside the app page: its own
+`RTCPeerConnection` takes her voice as its microphone, and its voice goes into hers through the
+synthetic microphone, so the two talk in real time with no driver in between.
 
 ### Computer Use on a real desktop
 
@@ -233,7 +226,7 @@ recording for her.
    ```
 
    Each run takes four to five minutes (build or startup, three minutes of talk, the recording)
-   and costs voice minutes on one session.
+   and costs voice minutes on two sessions.
 
 3. **Read it.** `bun run voice:transcript <run folder>` (default: the latest run) prints:
    - the conversation, with control events in between: she asks to hand work to the operator,
@@ -353,8 +346,8 @@ leftovers with `pgrep -fl overseer-voice-selftest` and kill only those pids.
 - The scripted microphone cannot show echo (her own voice coming back as a user turn), a
   resumed session, the Interrupt button, or a recovered late result.
 - A window and the voice bubble appear on screen during the run.
-- On Linux, `--say` lines are read by the simulated caller's voice. `--voice` needs a Mac, except
-  for pocket-tts voices.
+- On Linux, `--say` lines are read by pocket-tts or OpenAI (`scripts/script-voice.ts`) and kept in
+  `~/.cache/overseer/voice-clips`. `--voice` needs a Mac, except for pocket-tts voices.
 
 See `features/README.md` for the behaviors worth checking and what proves each one.
 

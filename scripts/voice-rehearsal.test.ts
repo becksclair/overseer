@@ -1,5 +1,4 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
-import type { CallerVoice } from "./voice-caller.ts";
 import {
   createReader,
   RehearsalLine,
@@ -15,12 +14,15 @@ afterEach(async () => {
 });
 
 /** The line without a browser. `connect` opens a session as the daemon or the partner would. */
-async function openLine(read: Reader, voice?: CallerVoice) {
+async function openLine(read: Reader) {
   const exposed: Record<string, (...args: string[]) => unknown> = {};
+  const page: string[] = [];
   const line = await RehearsalLine.on(
     {
-      evaluate: (async (script: string) =>
-        script.startsWith("window.answer") ? "answer" : undefined) as never,
+      evaluate: (async (script: string) => {
+        page.push(script);
+        return script.startsWith("window.answer") ? "answer" : undefined;
+      }) as never,
       exposeFunction: (async (name: string, run: (...args: string[]) => unknown) => {
         exposed[name] = run;
       }) as never,
@@ -28,7 +30,6 @@ async function openLine(read: Reader, voice?: CallerVoice) {
     },
     read,
     async () => undefined,
-    voice,
   );
   closers.push(() => line.close());
 
@@ -53,15 +54,14 @@ async function openLine(read: Reader, voice?: CallerVoice) {
         events
           .filter(({ type }) => type === "session.output_transcript.delta")
           .map(({ delta }) => delta)
-          .join("")
-          .trim(),
+          .join(""),
       seen: async (type: string) => {
         while (!events.some((event) => event.type === type)) await Bun.sleep(10);
         return events.find((event) => event.type === type)!;
       },
     };
   };
-  return { line, connect };
+  return { line, connect, page };
 }
 
 const says = (say: string, hand_over = false): Reply => ({ say, hand_over });
@@ -157,117 +157,31 @@ test("a web page cannot reach the line", async () => {
   expect(response.status).toBe(403);
 });
 
-/** A line whose caller speaks on a live call. `overhear` is what the call's page reports. */
-async function openVoicedLine(read: Reader, ms = 100) {
-  const spoken: string[] = [];
-  const opened = await openLine(read, {
-    spent: { usd: 0 },
-    sentences: (text) => [
-      {
-        text,
-        clip: async () => {
-          spoken.push(text);
-          return { wav: new Uint8Array(4), ms };
-        },
-      },
-    ],
-  });
-  const caller = await opened.connect("caller");
-  const overhear = (words: string, audible: boolean) =>
-    caller.send({ type: "line.other", words, audible });
-  return { ...opened, caller, spoken, overhear };
-}
-
-test("a voiced caller waits until she has finished, and answers all of it", async () => {
-  const { line, caller, overhear } = await openVoicedLine(async (_, history) =>
-    says(history.at(-1)?.role === "user" ? `You said: ${history.at(-1)!.content}` : ""),
-  );
-  caller.pickUp();
-  overhear("Lunch is ", true);
-  overhear("at three.", true);
-  await settled();
-  expect(caller.said()).toBe("");
-  overhear("", false);
-  await settled();
-  expect(caller.said()).toBe("You said: Lunch is at three.");
-  expect(line.said.map(({ role }) => role)).toEqual(["assistant", "user"]);
-});
-
 test("a recited line replaces what the caller was about to say", async () => {
   const thinking = Promise.withResolvers<void>();
-  const { line, caller, spoken, overhear } = await openVoicedLine(async (_, history) => {
-    if (history.at(-1)?.role !== "user") return says("");
+  const { line, connect } = await openLine(async (_, history) => {
     await thinking.promise;
-    return says("Something else.");
+    return says(history.length ? "" : "Something else.");
   });
+  const caller = await connect("caller");
   caller.pickUp();
-  overhear("Hm.", true);
-  overhear("", false);
   await settled();
   await line.recite("Where are we eating?");
   thinking.resolve();
   await settled();
   expect(caller.said()).toBe("Where are we eating?");
-  expect(spoken).toContain("Where are we eating?");
-});
-
-test("a murmur while the caller speaks is heard and does not make her start again", async () => {
-  let answers = 0;
-  const { line, caller, overhear } = await openVoicedLine(async (_, history) => {
-    if (history.at(-1)?.role === "user") answers++;
-    return says("");
-  }, 1_200);
-  caller.pickUp();
-  const reciting = line.recite("I cannot decide between these two");
-  await caller.seen("session.output_transcript.delta");
-  overhear("Mm.", true);
-  overhear("", false);
-  await reciting;
-  await settled();
-  expect(line.said.map(({ text }) => text)).toEqual(["I cannot decide between these two", "Mm."]);
-  expect(answers).toBe(0);
-});
-
-test("a breath in the middle of her sentence does not hand the caller the floor", async () => {
-  const { caller, overhear } = await openVoicedLine(async (_, history) =>
-    says(history.at(-1)?.role === "user" ? "Right." : ""),
-  );
-  caller.pickUp();
-  overhear("You have an hour until—", true);
-  overhear("", false);
-  await Bun.sleep(700);
-  overhear(" until lunch.", true);
-  await Bun.sleep(700);
-  expect(caller.said()).toBe("");
-  overhear("", false);
-  await settled();
-  expect(caller.said()).toBe("Right.");
-});
-
-const afterSilence = async (patient: boolean) => {
-  const { line, caller } = await openVoicedLine(async (_, history) =>
-    says(history.at(-1)?.content.includes("gone quiet") ? "Are you there?" : ""),
-  );
-  line.patient = patient;
-  caller.pickUp();
-  await Bun.sleep(7_500);
-  return caller.said();
-};
-
-test("a caller goes on after a long silence, unless the scene needs it", async () => {
-  const [chatting, holding] = await Promise.all([afterSilence(false), afterSilence(true)]);
-  expect(chatting).toBe("Are you there?");
-  expect(holding).toBe("");
 });
 
 test("a caller takes its turn when something happens on its side", async () => {
-  const { line, caller } = await openVoicedLine(async (_, history) =>
+  const { line, connect } = await openLine(async (_, history) =>
     says(history.at(-1)?.content.includes("digits 2") ? "Connecting you." : ""),
   );
-  line.patient = true;
+  const caller = await connect("caller");
   caller.pickUp();
   await settled();
+  expect(caller.said()).toBe("");
   line.prompt("The assistant pressed the digits 2");
+  await caller.seen("session.output_transcript.delta");
   await settled();
   expect(caller.said()).toBe("Connecting you.");
 });
@@ -280,4 +194,33 @@ test("a reply without a message is asked for again", async () => {
   closers.push(() => fetching.mockRestore());
   expect(await createReader("key").read("", [])).toEqual(says("Hello."));
   expect(fetching).toHaveBeenCalledTimes(2);
+});
+
+test("a caller given a line while she is speaking says it once and then listens", async () => {
+  const { line, connect } = await openLine(async (instructions, history) => {
+    if (instructions.startsWith("assistant")) return says(history.length ? "" : "Lunch moved.");
+    return says(history.at(-1)?.role === "assistant" ? "Never mind, I will look." : "");
+  });
+  const assistant = await connect("assistant", "assistant");
+  const caller = await connect("caller", "caller");
+  caller.pickUp();
+  await settled();
+  assistant.pickUp();
+  await assistant.seen("session.output_transcript.delta");
+  await line.recite("Where to?");
+  await settled();
+  expect(caller.said()).toBe("Where to?");
+});
+
+test("the page hears of what she was told before its channel opened", async () => {
+  const { connect, page } = await openLine(async () => says(""));
+  const assistant = await connect("assistant");
+  const emitted = () => page.filter((script) => script.startsWith("window.emit"));
+  assistant.send({ type: "session.thinking.append", content: "Lunch moved.", event_id: "early" });
+  await assistant.seen("session.thinking.appended");
+  expect(emitted()).toEqual([]);
+  assistant.pickUp();
+  const [started, appended] = emitted();
+  expect(started).toContain("session.started");
+  expect(appended).toContain("early");
 });
