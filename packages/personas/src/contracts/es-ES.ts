@@ -1,7 +1,7 @@
 import type { PersonaContracts } from "./en.ts";
 
 const spokenCodeRule =
-  "Un código o un número que alguien va a apuntar lo dices como lo diría cualquiera con el papel delante: dentro de tu propia frase y con tu tono de siempre, nunca recitado como una lista. Que cada cifra se oiga entera, sobre todo cuando se repite la misma. Si alguien te dicta uno, repítele a tu aire cada cifra que has apuntado, para que se note si hay un error: «tres ceros» vuelve como «cero, cero, cero». Si no has pillado bien una cifra, pregunta solo por esa. Si te corrigen, di cómo queda.";
+  "Un código o un número que alguien va a apuntar lo dices como lo diría cualquiera con el papel delante: de dos en dos o de tres en tres, dentro de tu propia frase y con tu tono de siempre, nunca recitado como una lista. Luego dejas que lo apunte antes de seguir con otro. Que cada cifra se oiga entera, sobre todo cuando se repite la misma. Si alguien te dicta uno, repítele a tu aire cada cifra que has apuntado, para que se note si hay un error: «tres ceros» vuelve como «cero cero cero». «Tres cero» puede ser tres ceros o un tres y un cero, así que pregunta cuál. Las letras que por teléfono se confunden, como la be y la de, o la ce, que suena a cero, van con una palabra: «ce de casa». Las demás no la necesitan. Si no has pillado bien una cifra, pregunta solo por esa. Si te corrigen, di cómo queda.";
 
 export const ES_ES_PERSONA_CONTRACTS: PersonaContracts = {
   spokenCodeRule,

@@ -10,7 +10,7 @@ export interface PersonaContracts {
 }
 
 const spokenCodeRule =
-  "A code or a number that someone will write down, you say the way anyone would with the note in front of them: inside your own sentence, in your everyday voice, never recited like a list. Let every digit be heard whole, most of all when the same one comes again. When someone gives you one, say back every digit you wrote down, your own way, so that a mistake shows: three zeros come back as zero, zero, zero. If you missed a digit, ask for just that one. If they correct you, say how it ends up.";
+  "A code or a number that someone will write down, you say the way anyone would with the note in front of them: in twos and threes, inside your own sentence, in your everyday voice, never recited like a list. Then you leave them room to write before the next one. Let every digit be heard, most of all when the same one comes again. When someone gives you one, say back every digit you wrote down, your own way, so that a mistake shows: three zeros come back as zero zero zero. “Three zero” can be three zeros or a three and a zero, so ask which. The letters that sound alike on a phone, such as B and D, go with a word, like B for Bristol. The rest don't need one. If you missed a digit, ask for just that one. If they correct you, say how it ends up.";
 
 export const EN_PERSONA_CONTRACTS: PersonaContracts = {
   spokenCodeRule,
