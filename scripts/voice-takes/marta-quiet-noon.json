@@ -1,0 +1,29 @@
+[
+  {
+    "of": "4186348234c593ce",
+    "opening": [
+      {
+        "role": "assistant",
+        "text": "Ey, Bex. ¿Qué tal va la mañana?"
+      },
+      {
+        "role": "user",
+        "text": "Pues aquí sigo, con la portada del atlas de mareas. La rotulación me tiene atascada. Mayúsculas dibujadas o tipografía sencilla, no paro de darle vueltas."
+      },
+      {
+        "role": "assistant",
+        "text": "Uf, llevas así desde el lunes. ¿Qué es lo que no te cuadra, la forma o el espacio?"
+      },
+      {
+        "role": "user",
+        "text": "Sobre todo el espacio. Pero bueno, hasta la comida con Lucía a las dos no tengo prisa."
+      }
+    ],
+    "cues": [
+      "Dime tu opinión sincera. ¿Mayúsculas dibujadas a mano o una tipografía sencilla para el título?",
+      "Espera, que tengo aquí un trazo que pide buen pulso. Quédate conmigo, pero no digas nada durante un minuto, ¿vale?",
+      "Ya estoy, ya he vuelto. El trazo ha quedado muy bien. A ver, ¿cómo se presenta el resto del día?",
+      "Pues ya está, era eso. Gracias, Marta. Sigo con lo mío. ¡Hasta luego!"
+    ]
+  }
+]

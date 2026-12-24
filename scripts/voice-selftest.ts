@@ -21,9 +21,12 @@
  *                          Also saves recording-tight.m4a, with the pauses between turns cut
  *                          short: the driver takes seconds to decide what to say next.
  *   --reply-quiet-ms <n>   in a conversation, her turn is over after this long silent (default 1400)
- *   --partner <scene.md>   instead of scripted lines, a second GPT-Live session plays the other
- *                          side of the call, briefed by the scene file, and talks with her at
+ *   --partner <scene.md>   instead of scripted lines, a simulated partner plays the other side
+ *                          of the call, briefed by the scene file, and talks with her at
  *                          natural speed until --partner-s seconds have passed (default 180)
+ *   --caller <kind>        who plays the partner on a live call: "voiced" (default), a text model
+ *                          with a synthesized voice that waits for a pause, or "gpt-live", a second
+ *                          paid session that can laugh, murmur along and talk over her
  *   --partner-voice <v>    the partner's gpt-live voice (default willow, or Dani for es-ES;
  *                          "female" selects willow for en or Madrid Viva for es-ES; also accepts
  *                          "dani-valencia-vivo", "dani-valencia", "dani-madrid", "elena-madrid",
@@ -79,7 +82,7 @@
  *   --fixture-live-context <json> synthetic owner dossier, episodes, calendar, T3, and memory fixture
  *   --no-live-context      disable the owner startup context briefing and episodic memory (A/B baseline)
  *
- * Needs OPENAI_API_KEY (env or .env).
+ * Needs OPENAI_API_KEY, from .env, ~/.overseer/daemon.env or the shell, in that order.
  * The operator runs with full access: keep prompts read-only.
  */
 import { setupApparitionLab, guardLabCall, labUsage } from "./apparition-lab.ts";
@@ -126,8 +129,11 @@ import { ANALYSIS_V2_SCENES } from "./analysis-v2-scenes.ts";
 import { businessCallRecords } from "../apps/control/src/business-calls.ts";
 import { UsageStore } from "../apps/control/src/usage-store.ts";
 import { freePort } from "../packages/test-support/src/index.ts";
-import { createReader, RehearsalLine, rehearsalUsd } from "./voice-rehearsal.ts";
-import { liveUsd, reserveCall, type CallLine, type Reservation } from "./voice-spend.ts";
+import { projectOpenAiKey } from "./project-env.ts";
+import { createCallerVoice } from "./voice-caller.ts";
+import { createReader, listenIn, RehearsalLine, rehearsalUsd } from "./voice-rehearsal.ts";
+import { liveUsd, noteCall, type CallLine, type CallNote } from "./voice-spend.ts";
+import type { Turn } from "./voice-takes.ts";
 
 const projectRoot = resolve(import.meta.dir, "..");
 
@@ -149,6 +155,33 @@ const PARTNER_VOICE_ALIASES: Readonly<Record<string, string>> = {
   "dani-madrid": DANI_LEGACY_MADRID_VOICE,
   "elena-madrid": "voice_6b267cbb89148191be1c6856d634b638",
 };
+
+export type CallerKind = "voiced" | "gpt-live";
+
+const MASCULINE_PARTNERS = new Set([
+  "vesper",
+  DEFAULT_PARTNER_VOICES["es-ES"],
+  DANI_LEGACY_MADRID_VOICE,
+]);
+
+/** A line on which a text model plays the partner of a live call, in a voice close to theirs. */
+export async function openVoicedCaller(input: {
+  voice: string;
+  locale: VoiceLocale;
+  apiKey: string;
+}) {
+  // On a live call she would hear the caller think.
+  const reader = createReader(input.apiKey, { effort: "none" });
+  const voice = createCallerVoice({
+    locale: input.locale,
+    masculine: MASCULINE_PARTNERS.has(resolvePartnerVoice(input.voice, input.locale)),
+    apiKey: input.apiKey,
+  });
+  return {
+    line: await RehearsalLine.open(reader.read, voice),
+    usd: () => reader.spent.usd + voice.spent.usd,
+  };
+}
 
 /**
  * Resolves `--partner-voice` for a given locale: omitted -> locale default (`willow` / Dani),
@@ -266,6 +299,8 @@ export type VoiceSelftestOptions = {
   record: boolean;
   /** On a rehearsal, text models find the words over a local line. There is no voice to record. */
   line: CallLine;
+  /** Who plays the partner on a live call. */
+  caller: CallerKind;
   forkFrom?: string;
   speechEagerness: OpenAiSpeechEagerness | undefined;
   brainEffort: BrainEffort | undefined;
@@ -392,6 +427,9 @@ export function parseVoiceSelftestOptions(argv: string[], guided = false): Voice
     throw new Error("--line and OVERSEER_VOICE_LINE take rehearsal or live");
   if (line === "rehearsal" && (forkFrom || flags.has("--analysis-evidence")))
     throw new Error("--fork-from and --analysis-evidence need --line live");
+  const caller = values.get("--caller") ?? (process.env.OVERSEER_VOICE_CALLER || "voiced");
+  if (caller !== "voiced" && caller !== "gpt-live")
+    throw new Error("--caller and OVERSEER_VOICE_CALLER take voiced or gpt-live");
   // A NaN timeout would disable every deadline in `until` and hang the run.
   const numeric = (name: string, fallback: number) => {
     const value = Number(values.get(name) ?? fallback);
@@ -549,6 +587,7 @@ export function parseVoiceSelftestOptions(argv: string[], guided = false): Voice
     build: !flags.has("--no-build"),
     record: line === "live" && !flags.has("--no-record"),
     line,
+    caller,
     forkFrom,
     speechEagerness,
     brainEffort,
@@ -2143,6 +2182,8 @@ export type PartnerSessionInput = {
   language?: VoiceLocale;
   assistantName?: string;
   audio?: PartnerAudioConfig;
+  /** What was said before this call begins, when it starts in the middle of a conversation. */
+  opening?: readonly Turn[];
 };
 
 const PARTNER_FRAMING = defineLocaleCatalog({
@@ -2153,6 +2194,7 @@ const PARTNER_FRAMING = defineLocaleCatalog({
       `${scene.trim()}\n\nYou are on a voice call with ${assistantName}. Stay in character the whole time and speak like a real person on the phone: short turns, natural reactions, and let her talk. Never say you are an AI, and never mention a scene, a test or these instructions.`,
     opening: (assistantName: string) =>
       `${assistantName} just picked up and said hello. Open the call in character now.`,
+    resuming: "The line dropped for a moment and is back. Go on in character from where you were.",
   },
   "es-ES": {
     named: (name: string, brief: string) =>
@@ -2161,6 +2203,7 @@ const PARTNER_FRAMING = defineLocaleCatalog({
       `${scene.trim()}\n\nEstás en una llamada de voz con ${assistantName}. Mantén tu personaje todo el tiempo y habla en español peninsular natural como una persona real por teléfono: turnos cortos, reacciones naturales y déjala hablar. Nunca digas que eres una IA ni menciones una escena, una prueba ni estas instrucciones.`,
     opening: (assistantName: string) =>
       `${assistantName} acaba de descolgar y saludar. Empieza la llamada en personaje ahora.`,
+    resuming: "La línea se ha cortado un momento y ya ha vuelto. Sigue en personaje donde estabas.",
   },
 });
 
@@ -2172,6 +2215,7 @@ export function partnerSessionPayload(partner: PartnerSessionInput) {
   const scene = partner.name ? framing.named(partner.name, brief) : brief;
   const assistantName = partner.assistantName?.trim() || "Kate";
   const resolvedVoice = resolvePartnerVoice(partner.voice, locale);
+  const opening = partner.opening ?? [];
   return {
     session: {
       model: "gpt-live-1.2",
@@ -2180,10 +2224,21 @@ export function partnerSessionPayload(partner: PartnerSessionInput) {
       instructions: framing.instructions(scene, assistantName),
       audio: { output: { voice: formatOpenAiLiveVoice(resolvedVoice) } },
       input: [
+        // To the partner, the assistant is the one who was heard.
+        ...opening.map(({ role, text }) => ({
+          type: "message",
+          role: role === "user" ? "assistant" : "user",
+          content: [{ type: role === "user" ? "output_text" : "input_text", text }],
+        })),
         {
           type: "message",
           role: "developer",
-          content: [{ type: "input_text", text: framing.opening(assistantName) }],
+          content: [
+            {
+              type: "input_text",
+              text: opening.length ? framing.resuming : framing.opening(assistantName),
+            },
+          ],
         },
       ],
     },
@@ -2195,9 +2250,10 @@ export async function startPartner(
   page: { evaluate<T>(expression: string): Promise<T> },
   partner: PartnerSessionInput,
   apiKey = process.env.OPENAI_API_KEY ?? "",
-  /** The caller's side of a rehearsal line, which takes the same request. */
-  origin = "https://api.openai.com",
+  /** Has a text model play the partner instead of GPT-Live. It takes the same request. */
+  line?: RehearsalLine,
 ) {
+  const origin = line?.url("caller") ?? "https://api.openai.com";
   const payload = partnerSessionPayload(partner);
   const sdp = await page.evaluate<string>(buildPartnerOfferExpression(partner.audio));
   const response = await fetch(`${origin}/v1/live/sessions`, {
@@ -2219,6 +2275,7 @@ export async function startPartner(
   await page.evaluate(
     `window.__partner.setRemoteDescription({ type: "answer", sdp: ${JSON.stringify(answer)} })`,
   );
+  if (line?.voice) await listenIn(page);
 }
 
 /** What the assistant has said since a moment in the run, and when she was last audible. */
@@ -2386,7 +2443,12 @@ export async function placeCall(
     throw new Error("The lab requires a guided --with-brain call without seeded plugins");
   const brainEnv = selected.withBrain ? await loadSelftestBrainEnv() : {};
   const inherited = selftestEnvironment(process.env);
-  const mergedEnv: NodeJS.ProcessEnv = { ...inherited, ...brainEnv };
+  const openAiKey = projectOpenAiKey();
+  const mergedEnv: NodeJS.ProcessEnv = {
+    ...inherited,
+    ...brainEnv,
+    ...(openAiKey && { OPENAI_API_KEY: openAiKey }),
+  };
   const resolvedOutboundBrief = await resolveOutboundBrief(selected.outboundBrief);
   const resolvedFixtureVault = selected.fixtureVault ? resolve(selected.fixtureVault) : undefined;
   if (resolvedFixtureVault) {
@@ -2437,10 +2499,14 @@ export async function placeCall(
     : undefined;
   let page: Awaited<ReturnType<typeof attach>> | undefined;
   let failure: unknown;
-  const legs = selected.partner ? 2 : 1;
-  let reservation: Reservation | undefined;
+  const voiced = selected.line === "live" && !!selected.partner && selected.caller === "voiced";
+  const legs = selected.partner && !voiced ? 2 : 1;
+  let note: CallNote | undefined;
   let reader: ReturnType<typeof createReader> | undefined;
   let rehearsal: RehearsalLine | undefined;
+  let voicedCaller: Awaited<ReturnType<typeof openVoicedCaller>> | undefined;
+  /** Where a text model plays the partner, on either kind of call. */
+  const partnerLine = () => rehearsal ?? voicedCaller?.line;
   let dialedAt: number | undefined;
   const stopChildren = async () => {
     for (const child of children.toReversed()) {
@@ -2461,7 +2527,7 @@ export async function placeCall(
   try {
     await mkdir(evidence, { recursive: true });
     const planned = plannedCallSeconds(selected, Boolean(guide));
-    reservation = reserveCall({
+    note = noteCall({
       line: selected.line,
       usd: selected.line === "live" ? liveUsd(legs, planned) : rehearsalUsd(planned),
     });
@@ -2805,7 +2871,10 @@ export async function placeCall(
     page = await attach(debugPort);
     // Every wait polls this, so a rehearsal line that can no longer answer ends the call at once.
     const snapshot = () =>
-      Promise.race([page!.evaluate<Snapshot>(SNAPSHOT), ...(rehearsal ? [rehearsal.failure] : [])]);
+      Promise.race([
+        page!.evaluate<Snapshot>(SNAPSHOT),
+        ...[partnerLine()?.failure].filter((broken) => broken !== undefined),
+      ]);
     /** Wait until the call has been idle (listening, no work) for the quiet period. */
     const settle = async (
       minimumEntries: number,
@@ -2900,6 +2969,12 @@ export async function placeCall(
             sessionId: message.sessionId, epoch: message.connectionEpoch, provider: message.provider,
           };
       })`);
+    if (voiced && partnerConfig)
+      voicedCaller = await openVoicedCaller({
+        voice: partnerConfig.voice,
+        locale: partnerLocale,
+        apiKey: mergedEnv.OPENAI_API_KEY ?? "",
+      });
     dialedAt = Date.now();
     await page.evaluate(`(() => {
       window.__selftestErrors = [];
@@ -2928,7 +3003,7 @@ export async function placeCall(
           audio: partnerConfig.audio,
         },
         mergedEnv.OPENAI_API_KEY ?? "",
-        rehearsal?.url("caller"),
+        partnerLine(),
       );
       console.log(`The partner (${partnerConfig.voice}) joined the call`);
       // If the assistant finished a very brief greeting ("Hiii.") before the partner WebRTC leg
@@ -2960,6 +3035,10 @@ export async function placeCall(
     let seen = selected.partner ? [] : (await settle(0, 30_000)).entries;
     report.opening = seen;
 
+    const scriptVoice = createCallerVoice({
+      locale: personaLocale,
+      apiKey: mergedEnv.OPENAI_API_KEY ?? "",
+    });
     const speak = async (text: string, index: number) => {
       if (await page!.evaluate<boolean>(FAREWELL_ENDED))
         throw new Error("Call ended before the remaining scripted turns");
@@ -2968,12 +3047,21 @@ export async function placeCall(
         await rehearsal.callerSays(text);
         return startedAt;
       }
-      const clip = await synthesize(text, join(scratch, `say-${index}.wav`), selected.voice);
+      // `say` and Siri are only on a Mac. Elsewhere the simulated caller's voice reads the line.
+      const clips =
+        process.platform === "darwin" || selected.voice
+          ? [await synthesize(text, join(scratch, `say-${index}.wav`), selected.voice)]
+          : await Promise.all(
+              scriptVoice
+                .sentences(text)
+                .map(async ({ clip }) => Buffer.from((await clip()).wav).toString("base64")),
+            );
       const startedAt = Date.now();
-      await page!.evaluate(`(() => {
-        if (${FAREWELL_ENDED}) throw new Error("Call ended before the remaining scripted turns");
-        return window.overseerSyntheticMic.speak(${JSON.stringify(clip)});
-      })()`);
+      for (const clip of clips)
+        await page!.evaluate(`(() => {
+          if (${FAREWELL_ENDED}) throw new Error("Call ended before the remaining scripted turns");
+          return window.overseerSyntheticMic.speak(${JSON.stringify(clip)});
+        })()`);
       return startedAt;
     };
     if (guide) {
@@ -3304,9 +3392,15 @@ export async function placeCall(
       .catch(() => undefined);
   }
   const seconds = dialedAt ? (Date.now() - dialedAt) / 1_000 : 0;
-  const usd = reader ? reader.spent.usd : liveUsd(legs, seconds);
-  reservation?.settle({ usd, seconds });
-  report.voices = { line: selected.line, sessions: legs, seconds: Math.round(seconds), usd };
+  const usd = reader ? reader.spent.usd : liveUsd(legs, seconds) + (voicedCaller?.usd() ?? 0);
+  note?.settle({ usd, seconds });
+  report.voices = {
+    line: selected.line,
+    ...(selected.partner && selected.line === "live" && { caller: selected.caller }),
+    sessions: legs,
+    seconds: Math.round(seconds),
+    usd,
+  };
   if (selected.record && page) {
     // The daemon saves one stereo WAV per OpenAI Live session (her on the left, the assistant on
     // the right) a few seconds after each session closes; hot-swapped Analysis Mode calls produce
@@ -3479,7 +3573,7 @@ export async function placeCall(
       .catch(() => undefined);
     page?.close();
     await stopChildren();
-    await rehearsal?.close();
+    await partnerLine()?.close();
     stopGuard?.();
     if (!failure && selected.record && selected.sessionChannel !== "phone_call") {
       const checkpoint = await readSelftestCheckpoint(scratch, selected.forkFrom).catch(

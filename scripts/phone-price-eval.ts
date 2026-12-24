@@ -2,7 +2,7 @@
  * Rehearse a phone errand against a simulated venue, then grade the recording.
  *
  *   bun scripts/phone-price-eval.ts [scene] [--fresh] [--no-build]          rehearsal, for pennies
- *   bun scripts/phone-price-eval.ts [scene] --line live                     two GPT-Live sessions
+ *   bun scripts/phone-price-eval.ts [scene] --line live                     she is on GPT-Live and can be heard
  *   bun scripts/phone-price-eval.ts --report <run>/report.json              offline replay
  *   bun scripts/phone-price-eval.ts --report <run>/report.json --assessment <form>.json --blind <first>.json --listener-receipt <receipt>.json
  *
@@ -50,7 +50,8 @@ import {
   type CheckStatus,
   type Expectation,
 } from "./phone-listening.ts";
-import { loadSelftestBrainEnv, partnerTranscriptText, placeCall } from "./voice-selftest.ts";
+import { projectOpenAiKey } from "./project-env.ts";
+import { partnerTranscriptText, placeCall } from "./voice-selftest.ts";
 import type { CallLine } from "./voice-spend.ts";
 
 const owner = "fixture-owner";
@@ -887,8 +888,7 @@ if (import.meta.main) {
 
   const metered = !values.report || values["judge-report"];
   // The shell can carry a key that belongs to another project.
-  const project = metered ? await loadSelftestBrainEnv().catch(() => undefined) : undefined;
-  const apiKey = project?.OPENAI_API_KEY ?? process.env.OPENAI_API_KEY;
+  const apiKey = projectOpenAiKey();
   if (metered && !apiKey) throw Error("OPENAI_API_KEY required for post-call review");
   const judge = rehearsalReview(
     () => join(dir!, "report.json"),

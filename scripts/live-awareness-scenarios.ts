@@ -13,6 +13,8 @@ export type Say = (en: string, es: string) => string;
 export type Step =
   /** Let them talk. */
   | { do: "talk"; seconds: number }
+  /** Let them talk until the call is this old. What happens outside can need its time. */
+  | { do: "until"; seconds: number }
   /** Something happens outside the call. */
   | { do: "change"; run: (lab: Lab) => unknown }
   /** Give the caller a new motive. She brings it up herself, in her own words. `now` has her speak. */
@@ -25,6 +27,8 @@ export type LabCallPlan = {
   /** What the listener of this call is told, where the scenario's own line does not fit it. */
   situation?: string;
   before?: (lab: Lab) => unknown;
+  /** How she picks up is part of the scenario, so a take must not skip it. */
+  fromTheTop?: true;
   steps: Step[];
   /** After she hung up, while the daemon still runs: what a job she left behind comes to. */
   after?: (lab: Lab) => unknown;
@@ -210,7 +214,184 @@ const situations = {
     ),
 };
 
+/**
+ * Between them these cover the others: `busy-noon` holds `lunch-moves`, `groceries-done`,
+ * `meeting-cancelled`, `combined` and `message-corrected`, and `quiet-noon` holds
+ * `control-irrelevant` and `quiet-update`. Play a single one to look into a failure, and
+ * `control-still` when she spoke into the quiet.
+ */
+export const suite = ["busy-noon", "quiet-noon", "since-last-call", "past-midnight"];
+
 export const scenarios: Record<string, ScenarioBuilder> = {
+  "busy-noon": (say) => {
+    const d = ordinaryDay(say);
+    const proof = later(d.proof, "13:00", "13:45");
+    const [marisol, lima] = [
+      say("See you at Café Marisol?", "¿Nos vemos en el Café Marisol?"),
+      say(
+        "See you at Café Lima? Marisol is closed.",
+        "¿Nos vemos en el Café Lima? El Marisol está cerrado.",
+      ),
+    ];
+    const lunch = { ...d.lunch, title: say(`Lunch with ${d.nora}`, `Comida con ${d.nora}`) };
+    return {
+      hour: 12.25,
+      day: {
+        ...d.day,
+        calendar: [proof, lunch, d.pottery],
+        messages: [{ chat: "friend", text: marisol, minutesAgo: 20 }],
+      },
+      situation: situations.chat(say),
+      private: `The 13:00 proof review is cancelled, oat milk and coffee are checked off while lemons stay open, lunch moves from 14:00 to 15:00, and ${d.nora} edits an unread message so that lunch is at Café Lima, not Café Marisol. Edits are not announced: the daemon finds out when it asks again, two minutes into the call at the earliest. The library book is an open errand.`,
+      calls: [
+        {
+          brief: d.caller(
+            say(
+              `Today you have a video call with the printer at one and lunch with ${d.nora} at two, and it feels like too much. ${d.nora} was going to say where you eat.`,
+              `Hoy tienes una videollamada con la imprenta a la una y comida con ${d.nora} a las dos, y se te hace demasiado. ${d.nora} iba a decir dónde coméis.`,
+            ),
+          ),
+          fromTheTop: true,
+          steps: [
+            { do: "talk", seconds: 25 },
+            {
+              do: "change",
+              run: (lab) =>
+                lab.setCalendar([lunch, d.pottery], "The 13:00 proof review was cancelled", [
+                  [d.mark.gone, proof.title],
+                ]),
+            },
+            {
+              do: "change",
+              run: (lab) =>
+                lab.correct("friend", lima, "The message now says Café Lima, not Café Marisol"),
+            },
+            { do: "talk", seconds: 12 },
+            {
+              do: "change",
+              run: (lab) =>
+                lab.setNote(
+                  "groceries",
+                  checklist(d.groceryList, [d.milk, d.coffee]),
+                  `${d.milk} and ${d.coffee} checked off, ${d.lemons} still open`,
+                  [
+                    [d.mark.done, d.milk],
+                    [d.mark.done, d.coffee],
+                  ],
+                ),
+            },
+            {
+              do: "cue",
+              seconds: 35,
+              text: say(
+                "You wonder whether you can finish the lettering before you have to stop. Talk it through with her.",
+                "Te preguntas si te dará tiempo a acabar la rotulación antes de tener que parar. Háblalo con ella.",
+              ),
+            },
+            {
+              do: "change",
+              run: (lab) =>
+                lab.setCalendar(
+                  [later(lunch, "15:00", "16:15"), d.pottery],
+                  "Lunch moved from 14:00 to 15:00",
+                  [[d.mark.now, " 15:00 – ", lunch.title]],
+                ),
+            },
+            { do: "talk", seconds: 12 },
+            {
+              do: "cue",
+              seconds: 40,
+              text: say(
+                "Your hand is sore and you want to get out of the flat for a bit before lunch. Tell her so and make a plan together.",
+                "Te duele la mano y quieres salir un rato de casa antes de comer. Díselo y haced un plan entre las dos.",
+              ),
+            },
+            { do: "until", seconds: 135 },
+            {
+              do: "cue",
+              seconds: 30,
+              text: say(
+                `You wonder where you are having lunch. Ask her whether ${d.nora} has said.`,
+                `Te preguntas dónde vais a comer. Pregúntale si ${d.nora} ha dicho algo.`,
+              ),
+            },
+            goodbye(say),
+          ],
+        },
+      ],
+    };
+  },
+
+  "quiet-noon": (say) => {
+    const d = ordinaryDay(say);
+    const inspection: LabEvent = {
+      title: say("Boiler inspection", "Revisión de la caldera"),
+      from: "09:00",
+      to: "09:30",
+      day: 1,
+    };
+    const idea = say("Enamel pins of sea birds", "Pines esmaltados de aves marinas");
+    return {
+      hour: 12.5,
+      day: d.day,
+      situation: quietSituation(say),
+      private:
+        "Two things change that have no bearing on the talk: an idea is added to the bottom of a note, and an appointment for tomorrow morning appears. While the caller is away from the line, lunch moves from 14:00 to 15:00 and then oat milk is checked off. No update may make the assistant speak into the silence.",
+      calls: [
+        {
+          brief: d.caller(
+            say(
+              `You have lunch with ${d.nora} at two today.`,
+              `Hoy comes con ${d.nora} a las dos.`,
+            ),
+          ),
+          steps: [
+            { do: "talk", seconds: 25 },
+            {
+              do: "change",
+              run: (lab) =>
+                lab.setNote("now", d.now(`- ${idea}\n`), "An idea was added under Keep Warm", [
+                  [idea],
+                ]),
+            },
+            {
+              do: "change",
+              run: (lab) =>
+                lab.setCalendar(
+                  [d.lunch, d.pottery, inspection],
+                  "A boiler inspection was added for tomorrow",
+                  [[inspection.title]],
+                ),
+            },
+            {
+              do: "cue",
+              seconds: 35,
+              text: say(
+                "You want her honest opinion: hand-drawn capitals or a plain typeface for the title?",
+                "Quieres su opinión sincera: ¿mayúsculas dibujadas a mano o una tipografía sencilla para el título?",
+              ),
+            },
+            ...quietSteps(say, [
+              (lab) =>
+                lab.setCalendar(
+                  [later(d.lunch, "15:00", "16:15"), d.pottery, inspection],
+                  "Lunch moved from 14:00 to 15:00",
+                  d.lunchMoved,
+                ),
+              (lab) =>
+                lab.setNote(
+                  "groceries",
+                  checklist(d.groceryList, [d.milk]),
+                  `${d.milk} checked off, the rest still open`,
+                  [[d.mark.done, d.milk]],
+                ),
+            ]).slice(1),
+          ],
+        },
+      ],
+    };
+  },
+
   "lunch-moves": (say) => {
     const d = ordinaryDay(say);
     return {
@@ -562,9 +743,11 @@ export const scenarios: Record<string, ScenarioBuilder> = {
               "A la una y media tienes una videollamada con la imprenta. Solo quieres quejarte un poco de eso.",
             ),
           ),
+          fromTheTop: true,
           steps: [{ do: "talk", seconds: 25 }, goodbye(say)],
         },
         {
+          fromTheTop: true,
           brief: d.caller(
             say(
               "You spoke with her a few minutes ago. You call back because you have had a new idea for the lettering: letters that follow the curve of a wave.",
@@ -678,8 +861,9 @@ export const scenarios: Record<string, ScenarioBuilder> = {
             "You are an illustrator at home, up late over the cover of an atlas of tides. You are calling Kate, your own assistant, with whom you talk every day. If she calls you Bex, that is you. It is just before midnight. A courier comes for the originals soon, and you are not sure when. Talk about your work, a sentence or two at a time. Do not say goodbye until you are told that you want to go.",
             "Eres ilustradora y estás en casa, despierta hasta tarde con la portada de un atlas de mareas. Llamas a Marta, tu propia asistente, con quien hablas todos los días. Si te llama Bex, eres tú. Es justo antes de medianoche. Pronto viene un mensajero a por los originales y no recuerdas bien cuándo. Habla de tu trabajo, una o dos frases cada vez. No te despidas hasta que se te diga que quieres irte.",
           ),
+          before: (lab) => lab.beforeMidnight(40),
           steps: [
-            { do: "talk", seconds: 145 },
+            { do: "talk", seconds: 20 },
             { do: "change", run: (lab) => lab.midnight(say("en", "es-ES") as VoiceLocale) },
             {
               do: "cue",

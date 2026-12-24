@@ -28,7 +28,9 @@ import type { VoiceLocale } from "../packages/protocol/src/index.ts";
 import { freePort } from "../packages/test-support/src/index.ts";
 import type { DeviceCallEvidence } from "./live-awareness-page.ts";
 import type { Appended, Received } from "./live-awareness-tap.ts";
+import { projectOpenAiKey } from "./project-env.ts";
 import type { RehearsalLine } from "./voice-rehearsal.ts";
+import type { Turn } from "./voice-takes.ts";
 import { syntheticWhatsApp, type SyntheticChat } from "./synthetic-whatsapp.ts";
 import {
   loadSelftestBrainEnv,
@@ -199,7 +201,13 @@ async function collective(home: string, memories: readonly LabMemory[]) {
   };
 }
 
-export type LabCaller = { brief: string; voice: string; language: VoiceLocale };
+export type LabCaller = {
+  brief: string;
+  voice: string;
+  language: VoiceLocale;
+  /** What was said before, for a call that starts in the middle of a conversation. */
+  opening?: readonly Turn[];
+};
 export type LabCall = Awaited<ReturnType<Lab["call"]>>;
 export type Lab = Awaited<ReturnType<typeof openLab>>;
 
@@ -211,8 +219,11 @@ export async function openLab(options: {
   day: LabDay;
   /** Both voices come from here instead of GPT-Live. Such a call has no recording. */
   rehearsal?: RehearsalLine;
+  /** On a live call, the caller's voice comes from here instead of a second GPT-Live session. */
+  caller?: RehearsalLine;
 }) {
-  const { root, evidence, personaId, zone, day, rehearsal } = options;
+  const { root, evidence, personaId, zone, day, rehearsal, caller: voiced } = options;
+  const callerLine = rehearsal ?? voiced;
   const home = join(root, "h", crypto.randomUUID().slice(0, 8));
   const vault = join(home, "vault");
   const database = join(home, "ledger.sqlite");
@@ -264,20 +275,23 @@ export async function openLab(options: {
     const credentials = await loadSelftestBrainEnv({
       envPath: join(homedir(), ".overseer", "daemon.env"),
     });
-    const environment = { ...inherited, ...credentials };
-    const apiKey = environment.OPENAI_API_KEY;
+    const apiKey = projectOpenAiKey();
     if (!apiKey) throw new Error("OPENAI_API_KEY is needed");
+    const environment = { ...inherited, ...credentials, OPENAI_API_KEY: apiKey };
     const token = crypto.randomUUID();
     const logPath = join(evidence, "daemon.log");
     const log = await open(logPath, "w", 0o600);
     closers.push(() => log.close());
     const tap = join(evidence, "appended.jsonl");
     const preload = join(import.meta.dir, "live-awareness-tap.ts");
+    const opening = join(home, "opening.json");
     const command = [
       "bun",
       "--no-env-file",
       "--preload",
       preload,
+      "--preload",
+      join(import.meta.dir, "voice-opening-preload.ts"),
       ...(rehearsal ? ["--preload", join(import.meta.dir, "voice-rehearsal-preload.ts")] : []),
       "apps/control/src/main.ts",
     ];
@@ -293,6 +307,7 @@ export async function openLab(options: {
         OVERSEER_DATABASE: database,
         OVERSEER_CONTROL_TOKEN: token,
         OVERSEER_AWARENESS_TAP: tap,
+        OVERSEER_VOICE_OPENING: opening,
         OVERSEER_DIAGNOSTICS: "1",
         ...(rehearsal
           ? { OVERSEER_VOICE_REHEARSAL_URL: rehearsal.url("assistant") }
@@ -433,6 +448,10 @@ export async function openLab(options: {
         message.text = text;
         changed("whatsapp", what, [[text]]);
       },
+      async beforeMidnight(seconds: number) {
+        const at = Date.parse(localIso(zone, "00:00", 1));
+        await Bun.sleep(Math.max(0, at - seconds * 1_000 - Date.now()));
+      },
       /** Waits for the nearest midnight, at which the date changes by itself. */
       async midnight(locale: VoiceLocale) {
         const noon = Date.parse(localIso(zone, "12:00"));
@@ -500,7 +519,6 @@ export async function openLab(options: {
       async call(caller: LabCaller) {
         const sessionId: string = crypto.randomUUID();
         const voiceCallId: string = crypto.randomUUID();
-        const dialedAt = Date.now();
         const context = await browser.newContext();
         const page: Page = await context.newPage();
         const pageErrors: string[] = [];
@@ -561,6 +579,7 @@ export async function openLab(options: {
           );
         shareCalendar();
 
+        await writeFile(opening, JSON.stringify(caller.opening ?? []));
         const startedAt = Date.now();
         const { answerSdp, providerSessionId } = await request<{
           answerSdp: string;
@@ -582,7 +601,14 @@ export async function openLab(options: {
             ? true
             : undefined,
         );
-        await startPartner(page, { ...caller, assistantName }, apiKey, rehearsal?.url("caller"));
+        await startPartner(page, { ...caller, assistantName }, apiKey, callerLine);
+        await until(
+          "the caller to join",
+          15_000,
+          async () =>
+            (await page.evaluate<boolean>('window.__partnerEvents.readyState === "open"')) ||
+            undefined,
+        );
 
         const evidenceNow = () => page.evaluate<DeviceCallEvidence>("window.deviceCall.evidence()");
         /** Reaches only the simulated caller. `commentary` also has her speak. */
@@ -600,7 +626,6 @@ export async function openLab(options: {
         return {
           sessionId,
           providerSessionId,
-          dialedAt,
           startedAt,
           assistantName,
           control,
@@ -608,7 +633,7 @@ export async function openLab(options: {
           evidence: evidenceNow,
           tellCaller,
           async muteCaller(muted: boolean) {
-            if (rehearsal) rehearsal.callerMuted = muted;
+            if (callerLine) callerLine.callerMuted = muted;
             await page.evaluate((value) => window.deviceCall!.muteCaller(value), muted);
           },
           async hangUp() {

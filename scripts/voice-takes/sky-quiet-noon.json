@@ -1,0 +1,29 @@
+[
+  {
+    "of": "39a88b734b8c92ae",
+    "opening": [
+      {
+        "role": "assistant",
+        "text": "Hey, you. Good afternoon. What's happening?"
+      },
+      {
+        "role": "user",
+        "text": "Hey, Kate. I'm drawing the tide atlas cover, and the lettering's got me stuck. Drawn capitals or plain type, I keep going back and forth."
+      },
+      {
+        "role": "assistant",
+        "text": "Oof. You've been wrestling that since Monday. What's the bit that won't behave, the shape or the spacing?"
+      },
+      {
+        "role": "user",
+        "text": "Mostly the spacing. Anyway, I've got until lunch with Nora at two, so there's no rush."
+      }
+    ],
+    "cues": [
+      "Give me your honest opinion. Hand-drawn capitals, or a plain typeface for the title?",
+      "Hang on, I've got a line here that needs a steady hand. Stay with me, but don't say anything for a minute, okay?",
+      "Right, I'm back. That line came out really well. So, what does the rest of my day look like?",
+      "That's all I needed. Thanks, Kate. I'll get on with it. Bye!"
+    ]
+  }
+]

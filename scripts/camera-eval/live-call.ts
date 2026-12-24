@@ -24,6 +24,7 @@ import { placeCall, until, type PartnerScene } from "../voice-selftest.ts";
 import { prepareWebcamClip } from "./clip-webcam.ts";
 import { createOpenAIJudge, JUDGE_MODEL } from "./judge.ts";
 import { cueAssessment, cueEvent, partnerScript } from "./partner-script.ts";
+import { projectOpenAiKey } from "../project-env.ts";
 import { EVAL_DATA, SpendLedger } from "./spend.ts";
 
 const USD_PER_VOICE_MINUTE = 0.05;
@@ -182,7 +183,8 @@ async function main(): Promise<void> {
   }
   const clipId = value("clip");
   const limit = Number(value("lane-limit-usd"));
-  const { OPENAI_API_KEY: openai, FIREWORKS_API_KEY: fireworks } = process.env;
+  const openai = projectOpenAiKey();
+  const { FIREWORKS_API_KEY: fireworks } = process.env;
   if (!clipId || !(limit > 0)) throw new Error("Give --clip <id> and --lane-limit-usd <n>");
   if (!openai || !fireworks) throw new Error("Set OPENAI_API_KEY and FIREWORKS_API_KEY");
 

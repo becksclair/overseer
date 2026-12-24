@@ -4,12 +4,23 @@
  *   bun scripts/live-awareness-eval.ts --persona sky --scenario lunch-moves
  *   bun scripts/live-awareness-eval.ts --persona marta --file /path/outside/the/repo.ts
  *   bun scripts/live-awareness-eval.ts --persona sky --scenario lunch-moves --line live
+ *   bun scripts/live-awareness-eval.ts --persona sky --suite --line live
  *   bun scripts/live-awareness-eval.ts --recheck <run>/private
  *
  * A call is rehearsed unless `--line live` is given: text models find the words for both sides over
  * a local line (`voice-rehearsal.ts`). That settles what reached her and what the system did. Only a
- * live call, between two GPT-Live sessions, has a recording and can show timing, interruptions, what
- * GPT-Live chooses to say or hand over, and how she sounds.
+ * live call has a recording and can show timing, interruptions, what GPT-Live chooses to say or hand
+ * over, and how she sounds.
+ *
+ * On a live call only she is on GPT-Live. The caller is a text model with a synthesized voice, who
+ * waits for a pause before she speaks. `--caller gpt-live` puts a second GPT-Live session on her end
+ * for twice the price. That caller laughs, murmurs along and talks over her.
+ *
+ * `voice-takes/` holds the small talk and the opening lines of earlier calls. A scenario that has a
+ * take starts where its small talk ended (`voice-takes.ts`). `--fresh` plays it from the top. Every
+ * run leaves its own in `private/take.json`; copy it there to use it.
+ *
+ * `--suite` plays the few scenarios that between them cover all the others in one persona.
  *
  * Every run gets its own daemon, home, ledger and vault (`live-awareness-lab.ts`). It leaves:
  *
@@ -39,19 +50,23 @@ import {
   CANARY,
   sayIn,
   scenarios,
+  suite,
   type Scenario,
   type ScenarioBuilder,
 } from "./live-awareness-scenarios.ts";
 import {
   analyzeRecording,
   FEMALE_PARTNER_VOICES,
-  loadSelftestBrainEnv,
   mixToMono,
+  openVoicedCaller,
   readBrainEvidence,
   until,
+  type CallerKind,
 } from "./voice-selftest.ts";
+import { projectOpenAiKey } from "./project-env.ts";
 import { createReader, RehearsalLine, rehearsalUsd } from "./voice-rehearsal.ts";
-import { liveUsd, reserveCall, type CallLine } from "./voice-spend.ts";
+import { liveUsd, noteCall, type CallLine } from "./voice-spend.ts";
+import { afterOpening, fits, takeFrom, type CallTake, type Turn } from "./voice-takes.ts";
 import { conversation, format } from "./voice-transcript.ts";
 
 const languages = { sky: "en", marta: "es-ES" } as const satisfies Record<string, VoiceLocale>;
@@ -70,7 +85,49 @@ const pause = (call: LabCall, ms: number) =>
     return Date.now() - spokeAt > ms || undefined;
   }).catch(() => undefined);
 
-async function converse(lab: Lab, call: LabCall, steps: Scenario["calls"][number]["steps"]) {
+/** How often the caller has had an answer since a moment. */
+export function answersSince(
+  { assistantSpeech, callerSpeech }: Pick<DeviceCallEvidence, "assistantSpeech" | "callerSpeech">,
+  since: number,
+) {
+  const spoken = [
+    ...callerSpeech.map(({ startAt }) => ({ at: startAt, caller: true })),
+    ...assistantSpeech.map(({ startAt }) => ({ at: startAt, caller: false })),
+  ]
+    .filter(({ at }) => at >= since)
+    .toSorted((a, b) => a.at - b.at);
+  return spoken.filter(({ caller }, index) => !caller && spoken[index - 1]?.caller).length;
+}
+
+/** Waits until the caller has been answered `times` times, however long she was given. */
+async function answered(call: LabCall, since: number, times: number, seconds: number) {
+  const left = since + seconds * 1_000 - Date.now();
+  await until("the exchange to end", Math.max(0, left), async () => {
+    const evidence = await call.evidence();
+    // Work she started can still bring her back with a result.
+    const working = evidence.events.some(
+      ({ at, event }) => at >= since && event.type === "session.delegation.created",
+    );
+    const spokeAt = Math.max(
+      ...[...evidence.assistantSpeech, ...evidence.callerSpeech].map(({ endAt }) => endAt),
+    );
+    return (
+      (!working && answersSince(evidence, since) >= times && Date.now() - spokeAt > 1_500) ||
+      undefined
+    );
+  }).catch(() => undefined);
+}
+
+async function converse(
+  lab: Lab,
+  call: LabCall,
+  steps: Scenario["calls"][number]["steps"],
+  /** Where a text model plays the caller, she can be given her exact words. */
+  line?: RehearsalLine,
+  cues: readonly string[] = [],
+) {
+  let cue = 0;
+  const since = Date.now();
   const moments: Moment[] = [];
   const quiet: { from: number; to: number }[] = [];
   let muted = false;
@@ -100,9 +157,15 @@ async function converse(lab: Lab, call: LabCall, steps: Scenario["calls"][number
       }
       await Bun.sleep(step.seconds * 1000);
     } else if (step.do === "talk") await Bun.sleep(step.seconds * 1000);
+    else if (step.do === "until")
+      await Bun.sleep(Math.max(0, since + step.seconds * 1000 - Date.now()));
     else {
       const asked = Date.now();
-      await call.tellCaller(step.now ? "commentary" : "instructions", step.text);
+      const words = cues[cue++];
+      if (line && words) {
+        await call.tellCaller("instructions", step.text);
+        await line.recite(words);
+      } else await call.tellCaller(step.now ? "commentary" : "instructions", step.text);
       // She brings it up at a natural moment. If the talk has died down she needs a push.
       await until(
         "the caller to speak",
@@ -111,7 +174,9 @@ async function converse(lab: Lab, call: LabCall, steps: Scenario["calls"][number
           (await call.evidence()).callerSpeech.some(({ startAt }) => startAt > asked + 1_000) ||
           undefined,
       ).catch(() => call.tellCaller("commentary", step.text));
-      await Bun.sleep(Math.max(0, asked + step.seconds * 1000 - Date.now()));
+      // A goodbye, or a request to wait, is settled by one answer. A subject takes a little more.
+      const brief = step.now || steps[steps.indexOf(step) + 1]?.do === "quiet";
+      await answered(call, asked, brief ? 1 : 2, step.seconds);
     }
   }
   await pause(call, 2_500);
@@ -206,6 +271,8 @@ type CallRecord = Omit<
   persona: string;
   call: number;
   startedAt: number;
+  /** What both sides knew was said before the call began. */
+  opening?: Turn[];
   sessionId: string;
   assistantName: string;
   private: string;
@@ -339,19 +406,26 @@ async function assess(kept: string) {
 const plannedSeconds = ({ steps }: Scenario["calls"][number]) =>
   steps.reduce((seconds, step) => seconds + ("seconds" in step ? step.seconds + 5 : 5), 30);
 
-/** The key the lab's daemon uses. */
-async function openAiKey() {
-  const { OPENAI_API_KEY } = { ...process.env, ...(await loadSelftestBrainEnv()) };
-  if (!OPENAI_API_KEY) throw new Error("OPENAI_API_KEY is needed");
-  return OPENAI_API_KEY;
+/** The takes kept for a scenario, one for each of its calls. */
+async function keptTakes(personaId: PersonaId, id: string): Promise<CallTake[]> {
+  const path = join(import.meta.dir, "voice-takes", `${personaId}-${id}.json`);
+  const text = await readFile(path, "utf8").catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return "[]";
+    throw error;
+  });
+  return JSON.parse(text) as CallTake[];
 }
 
 async function run(
   id: string,
   build: ScenarioBuilder,
-  personaId: PersonaId,
-  root: string,
-  line: CallLine,
+  {
+    personaId,
+    root,
+    line,
+    caller,
+    fresh,
+  }: { personaId: PersonaId; root: string; line: CallLine; caller: CallerKind; fresh: boolean },
 ) {
   const language = languages[personaId];
   const scenario = build(sayIn(language));
@@ -370,13 +444,29 @@ async function run(
   const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
   const evidence = join(root, "runs", `${stamp}-${personaId}-${id}`);
   const shared = join(evidence, "private");
-  const planned = scenario.calls.reduce((sum, plan) => sum + plannedSeconds(plan), 0);
-  const reservation = reserveCall({
-    line,
-    usd: line === "live" ? liveUsd(2, planned) : rehearsalUsd(planned),
+  const kept = fresh ? [] : await keptTakes(personaId, id);
+  const takes = scenario.calls.map((plan, index) => {
+    const take = kept[index];
+    if (!take || fits(take, plan)) return take;
+    console.log(`${id}: call ${index + 1} has changed since its take, so it plays from the top`);
   });
-  const reader = line === "rehearsal" ? createReader(await openAiKey()) : undefined;
+  const planned = scenario.calls.reduce((sum, plan) => sum + plannedSeconds(plan), 0);
+  const sessions = line === "live" ? (caller === "voiced" ? 1 : 2) : 0;
+  const note = noteCall({
+    line,
+    usd: line === "live" ? liveUsd(sessions, planned) : rehearsalUsd(planned),
+  });
+  const apiKey = projectOpenAiKey();
+  if (!apiKey) throw new Error("OPENAI_API_KEY is needed");
+  const reader = line === "rehearsal" ? createReader(apiKey) : undefined;
   const rehearsal = reader && (await RehearsalLine.open(reader.read));
+  const voiced =
+    sessions === 1
+      ? await openVoicedCaller({ voice: FEMALE_PARTNER_VOICES[language], locale: language, apiKey })
+      : undefined;
+  const callerLine = rehearsal ?? voiced?.line;
+  const cost = (seconds: number) =>
+    reader ? reader.spent.usd : liveUsd(sessions, seconds) + (voiced?.usd() ?? 0);
   const lab = await openLab({
     root,
     evidence: shared,
@@ -384,19 +474,24 @@ async function run(
     zone,
     day: scenario.day,
     rehearsal,
+    caller: voiced?.line,
   }).catch(async (error: unknown) => {
-    await rehearsal?.close();
-    reservation.settle({ usd: 0, seconds: 0 });
+    await callerLine?.close();
+    note.settle({ usd: 0, seconds: 0 });
     throw error;
   });
   const calls: string[] = [];
+  const taken: CallTake[] = [];
   let seconds = 0;
   let closed = false;
   try {
     for (const [index, plan] of scenario.calls.entries()) {
       const own = scenario.calls.length > 1 ? join(evidence, `call-${index + 1}`) : evidence;
-      const kept = join(own, "private");
-      await mkdir(kept, { recursive: true });
+      const folder = join(own, "private");
+      await mkdir(folder, { recursive: true });
+      const take = takes[index];
+      const steps = take?.opening.length ? afterOpening(plan.steps) : plan.steps;
+      const spokenBefore = callerLine?.said.length ?? 0;
       const since = lab.changes.length;
       await plan.before?.(lab);
       const between = lab.changes.slice(since);
@@ -404,17 +499,22 @@ async function run(
         brief: plan.brief,
         language,
         voice: FEMALE_PARTNER_VOICES[language],
+        opening: take?.opening,
       });
       const start = new Date().toLocaleString("sv-SE", { timeZone: zone });
       let ran: Awaited<ReturnType<typeof converse>>;
       let page: Awaited<ReturnType<LabCall["hangUp"]>>;
       try {
-        const talk = converse(lab, call, plan.steps);
-        ran = await (rehearsal ? Promise.race([talk, rehearsal.failure]) : talk);
+        const talk = converse(lab, call, steps, callerLine, take?.cues);
+        ran = await (callerLine ? Promise.race([talk, callerLine.failure]) : talk);
       } finally {
         page = await call.hangUp();
       }
-      seconds += (Date.now() - call.dialedAt) / 1000;
+      seconds += (Date.now() - call.startedAt) / 1000;
+      if (callerLine) {
+        const fromNow = takeFrom(plan, callerLine.said.slice(spokenBefore), ran.moments);
+        taken.push(take?.opening.length ? { ...fromNow, opening: take.opening } : fromNow);
+      }
       await plan.after?.(lab);
       const wavName = rehearsal
         ? undefined
@@ -425,6 +525,8 @@ async function run(
           );
       const record = {
         line,
+        ...(line === "live" && { caller }),
+        opening: take?.opening ?? [],
         scenario: id,
         persona: personaId,
         call: index + 1,
@@ -448,12 +550,12 @@ async function run(
         quiet: ran.quiet,
         recallQueries: lab.recallQueries.filter(({ at }) => at >= call.startedAt),
         notesEditedByTheDaemon: await lab.foreignEdits(),
-        ...(await lab.sideband(call.dialedAt)),
+        ...(await lab.sideband(call.startedAt)),
         ledger: lab.ledgerEvents(call.sessionId),
         leftForHer: lab.leftForHer(),
         page,
       };
-      await writeFile(join(kept, "call.json"), JSON.stringify(record, null, 2));
+      await writeFile(join(folder, "call.json"), JSON.stringify(record, null, 2));
       if (record.recording)
         await listenerPacket(
           join(own, "listener"),
@@ -461,23 +563,25 @@ async function run(
           plan.situation ?? scenario.situation,
           start,
         );
-      calls.push(kept);
+      calls.push(folder);
     }
-    // A live run that failed on the way keeps its reservation: how long it was billed is unknown.
-    if (!reader) reservation.settle({ usd: liveUsd(2, seconds), seconds });
+    // A live run that failed on the way keeps its estimate: how long it was billed is unknown.
+    if (!reader) note.settle({ usd: cost(seconds), seconds });
+    if (taken.length)
+      await writeFile(join(shared, "take.json"), JSON.stringify(taken, null, 2) + "\n");
     const brain = await readBrainEvidence(lab.home, join(lab.home, "ledger.sqlite"));
     await writeFile(join(shared, "brain.json"), JSON.stringify(brain, null, 2));
     // The log is complete only after the daemon has stopped.
     await lab.close();
     closed = true;
     const reports = [];
-    for (const kept of calls) reports.push(await assess(kept));
+    for (const folder of calls) reports.push(await assess(folder));
     return reports;
   } finally {
     if (!closed) await lab.close();
-    await rehearsal?.close();
-    if (reader) reservation.settle({ usd: reader.spent.usd, seconds });
-    const usd = reader ? reader.spent.usd : liveUsd(2, seconds);
+    await callerLine?.close();
+    const usd = cost(seconds);
+    if (reader) note.settle({ usd, seconds });
     console.log(
       `  ${line}: ${Math.round(seconds)} s on the line, $${usd.toFixed(3)} for both voices`,
     );
@@ -490,7 +594,10 @@ if (import.meta.main) {
       persona: { type: "string", default: "sky" },
       scenario: { type: "string", multiple: true },
       file: { type: "string" },
+      suite: { type: "boolean" },
       line: { type: "string", default: "rehearsal" },
+      caller: { type: "string", default: "voiced" },
+      fresh: { type: "boolean", default: false },
       root: { type: "string", default: "/var/tmp/overseer-awareness" },
       list: { type: "boolean" },
       recheck: { type: "string" },
@@ -503,10 +610,12 @@ if (import.meta.main) {
   if (values.recheck) process.exit((await assess(resolve(values.recheck))) ? 1 : 0);
   const personaId = values.persona as PersonaId;
   if (!languages[personaId]) throw new Error("--persona takes sky or marta");
-  const { line } = values;
+  const { line, caller, fresh } = values;
   if (line !== "rehearsal" && line !== "live") throw new Error("--line takes rehearsal or live");
+  if (caller !== "voiced" && caller !== "gpt-live")
+    throw new Error("--caller takes voiced or gpt-live");
   const chosen: Record<string, ScenarioBuilder> = {};
-  for (const id of values.scenario ?? []) {
+  for (const id of [...(values.suite ? suite : []), ...(values.scenario ?? [])]) {
     if (!scenarios[id]) throw new Error(`No scenario ${id}. Try --list`);
     chosen[id] = scenarios[id];
   }
@@ -515,9 +624,11 @@ if (import.meta.main) {
     chosen["held-out"] = (
       (await import(resolve(values.file))) as { default: ScenarioBuilder }
     ).default;
-  if (!Object.keys(chosen).length) throw new Error("Choose --scenario or --file");
+  if (!Object.keys(chosen).length) throw new Error("Choose --suite, --scenario or --file");
   const failures: boolean[] = [];
   for (const [id, build] of Object.entries(chosen))
-    failures.push(...(await run(id, build, personaId, resolve(values.root), line)));
+    failures.push(
+      ...(await run(id, build, { personaId, root: resolve(values.root), line, caller, fresh })),
+    );
   process.exit(failures.some(Boolean) ? 1 : 0);
 }
