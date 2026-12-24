@@ -77,7 +77,7 @@ const tokenize = (text: string, amounts: boolean) => [
     .replace(EXCLAIMED, (oh) => "_".repeat(oh.length))
     // The end of "it's" is not the letter S.
     .replace(/['’]\p{L}+/gu, (end) => " ".repeat(end.length))
-    .matchAll(/\d+|\p{L}+|_+/gu),
+    .matchAll(/x-ray|\d+|\p{L}+|_+/giu),
 ];
 
 const digitOf = (token = "") => (/^\d$/u.test(token) ? Number(token) : DIGIT.get(token));
@@ -136,8 +136,8 @@ function numberAt(
 
 const SPELLED_BY = /^(?:for|like|de|como)$/u;
 /**
- * The letters a word at `index` stands for: "RES", "uve doble", "eme de Madrid". Then `spelled` is
- * the last of them, by its word: the recogniser may take the letter for another, but not the word.
+ * The letters a word at `index` stands for: "RES", "uve doble", "eme de Madrid". The last of them
+ * may be `spelled` with a word.
  */
 function lettersAt(
   matches: RegExpExecArray[],
@@ -157,14 +157,14 @@ function lettersAt(
       ? 2
       : 0;
   const name = by ? (matches[index + used + by]?.[0] ?? "") : "";
-  if (!/^\p{Lu}\p{Ll}/u.test(name) && !name.startsWith(letters.toLowerCase()))
-    return { letters, used };
-  const letter = name[0]!.toUpperCase();
-  return {
-    letters: letters.slice(0, -1) + letter,
-    spelled: { letter, word: name.toLowerCase() },
-    used: used + by + 1,
-  };
+  const letter = name.charAt(0).toUpperCase();
+  const spelled =
+    letters.length > 1
+      ? // "5WB for Bristol", but not "the PIN for Marta".
+        letter === letters.at(-1) && CAPITALS.test(name.charAt(0))
+      : /^\p{Lu}\p{Ll}/u.test(name) || letter === letters;
+  if (!spelled) return { letters, used };
+  return { letters, spelled: { letter, word: name.toLowerCase() }, used: used + by + 1 };
 }
 
 /** The words she spelled letters with: "B for Bravo" has bravo for B. */
@@ -177,6 +177,8 @@ function spellingWords(said: string): Map<string, string> {
     }),
   );
 }
+
+const signOf = (letter: string) => (letter === "O" ? "0" : letter);
 
 /** What stands between a word and the next one, or the end. */
 function between(text: string, matches: RegExpExecArray[], index: number): string {
@@ -225,6 +227,11 @@ function signsIn(
     span = undefined;
   };
   const joined = (index: number) => /^[\s-]*$/u.test(between(text, matches, index));
+  /** "5wb2203" has letters in it, however they are written. */
+  const touchesDigit = (index: number) => {
+    const { index: from, 0: word } = matches[index]!;
+    return /\d/u.test(text.charAt(from - 1) + text.charAt(from + word.length));
+  };
   /** The words of the code reach from here to there. */
   const include = (from: number, used: number) => {
     const last = matches[from + used - 1]!;
@@ -234,9 +241,17 @@ function signsIn(
     const match = matches[index]!;
     const spelling = lettersAt(matches, index);
     if (codes && spelling?.spelled) {
-      include(index, spelling.used);
-      run.push({ sign: spelling.spelled.letter });
-      index += spelling.used - 1;
+      const { letters, spelled, used } = spelling;
+      // "See you at nine. N for November, four five": the nine is no part of it.
+      if (index && /[.!?]\s/u.test(between(text, matches, index - 1))) end();
+      include(index, used);
+      // An O may be a zero, and "C for Karl" may be either letter.
+      run.push({
+        sign: signOf(spelled.letter),
+        loose: spelled.letter !== letters || letters === "O",
+      });
+      capitals = true;
+      index += used - 1;
       continue;
     }
     const number = numberAt(tokens, index, joined);
@@ -249,17 +264,20 @@ function signsIn(
       continue;
     }
     const letters = CAPITALS.test(match[0]);
-    if (letters && match[0].includes("O")) run.push({ sign: "0", loose: true });
     if (codes) {
+      if (letters && match[0].includes("O")) run.push({ sign: "0", loose: true });
       if (letters || match[0].length === 1 || INSIDE_CODE.has(tokens[index]!))
         capitals ||= letters && match[0].length > 1;
       else end();
       continue;
     }
-    const heard = spelling?.letters ?? spelledBy?.get(tokens[index]!) ?? "";
-    run.push(...[...heard].map((sign) => ({ sign, loose: true })));
+    // The recogniser may take the letter for another and get the word right, or the reverse.
+    const heard =
+      (spelling?.letters ?? (touchesDigit(index) ? tokens[index]!.toUpperCase() : "")) +
+      (spelling?.spelled?.letter ?? spelledBy?.get(tokens[index]!) ?? "");
+    run.push(...[...heard].map((letter) => ({ sign: signOf(letter), loose: true })));
     if (spelling) index += spelling.used - 1;
-    if (!letters || !match[0].includes("O")) end();
+    if (!heard.includes("O")) end();
   }
   end();
   return out;
@@ -314,9 +332,10 @@ export function writtenCodes(text: string, least = 4): string[] {
       index += number.used - 1;
     } else if (spelling) {
       const { letters, spelled, used } = spelling;
+      // The recogniser may take the letter for another, but not the word.
       parts.push({
-        text: letters,
-        unclear: !spelled && (letters.length > 1 || LETTER_OR_WORD.test(word)),
+        text: letters.slice(0, -1) + (spelled?.letter ?? letters.at(-1)),
+        unclear: letters.length > 1 || (!spelled && LETTER_OR_WORD.test(word)),
       });
       index += used - 1;
     } else if (!PASSED_OVER.test(word)) end();

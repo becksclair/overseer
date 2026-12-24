@@ -52,6 +52,11 @@ test("writes down a code as it was spoken", () => {
     ["siete, te, e, cuatro cuatro, uno seis", "7TE4416"],
     ["5WB for Bristol, 2203, K7", "5WB2203K7"],
     ["Cinco, uve doble de Washington, be de Barcelona, dos dos, cero tres", "5WB2203"],
+    ["Five, X for X-ray, two two zero three", "5X2203"],
+    ["El DNI de Marta, 12345678", "12345678"],
+    ["The PIN for Marta: 4567", "4567"],
+    ["The PIN for Nora: 4567", "PIN4567", "4567"],
+    ["OK. For Marta, 4567", "4567"],
     ["300055866's your order number. MM 4408", "300055866", "MM4408", "4408"],
     ["So the full one's three zero zero zero, five five, eight six six", "300055866"],
     ["El 22 de enero a las 9:15, 386,20 €."],
@@ -120,6 +125,28 @@ test("hears whether a letter with a word came out, and leaves bare letters alone
   expect(misread("B for Bristol, D for Dog, four five six", "Bristol, Dog, 456")).toEqual([]);
   expect(misread("Uve de Valencia, be de Barcelona, tres uno cero", "V310")).toHaveLength(1);
   expect(codes("I'm calling for Kate, D for Delta. Two of us.")).toEqual([]);
+});
+
+test("does not take a right code for a slip", () => {
+  for (const [said, ...heard] of [
+    [
+      "Quedamos a las nueve. Be de Barcelona, siete siete uno nueve.",
+      "A las 9:00. B de Barcelona, 7719.",
+    ],
+    [
+      "See you at nine. N for November, four five six seven.",
+      "See you at 9:00. N for November, 4567.",
+    ],
+    ["Son veinte. Be de Barcelona, siete siete uno nueve.", "Son 20,00 €. B de Barcelona, 7719."],
+    ["Seven, O for Oscar, B for Bravo, four five six", "70B456", "7OB456", "7, O for Oscar, B456"],
+    ["O de Oviedo, be de Barcelona, cuatro cinco seis", "0B456", "OB456"],
+    ["C for Carl, four five six seven", "C for Karl, 4567", "C4567"],
+    ["K for Cate, four five six seven", "K for Kate, 4567", "K4567"],
+    ["Five W, B for Bravo, two two, zero three", "5wb2203", "5WB2203"],
+    ["Five, X for X-ray, two two zero three", "5X2203", "5, X for Xray, 2203"],
+  ])
+    for (const text of heard) expect(misread(said!, text)).toEqual([]);
+  expect(misread("B for Bravo, M for Mike, 408", "B for Bravo, M for Mike, 488")).toHaveLength(1);
 });
 
 const yes = () => true;
