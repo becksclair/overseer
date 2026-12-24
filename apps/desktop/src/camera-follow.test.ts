@@ -96,7 +96,7 @@ function fixture() {
   async function pass(
     ms: number,
     look?: () => OwnerSighting | null | undefined,
-    faces?: () => number,
+    faces?: () => number | OwnerSighting["box"][],
   ) {
     const end = now + ms;
     while (now < end) {
@@ -111,7 +111,10 @@ function fixture() {
         await flush();
       }
       if (faces && now % 70 === 0) {
-        follow.look(CAMERA, { capturedAtMs: now - 80, faces: faces() });
+        const seen = faces();
+        const middle = { xMin: 0.43, xMax: 0.57, yMin: 0.3, yMax: 0.55 };
+        const boxes = typeof seen === "number" ? Array.from({ length: seen }, () => middle) : seen;
+        follow.look(CAMERA, { capturedAtMs: now - 80, faces: boxes });
         await flush();
       }
     }
@@ -454,13 +457,14 @@ const nobody = () => 0;
 /** The owner sits at this bearing. Comparisons are half a second apart. */
 function sitting(f: ReturnType<typeof fixture>, bearing: number) {
   const near = () => Math.abs(f.app.pan - bearing) < 20;
+  const at = () => f.at(0.5 - (bearing - f.app.pan) / 51.2)();
   let compared = -Infinity;
   let verified = 0;
   let looks = 0;
   return {
     see: () => {
       looks++;
-      const sighting = f.at(0.5)();
+      const sighting = at();
       if (!near()) {
         verified = 0;
         return undefined;
@@ -471,7 +475,7 @@ function sitting(f: ReturnType<typeof fixture>, bearing: number) {
       }
       return verified ? { ...sighting, verifiedAtMs: verified, strongAtMs: verified } : undefined;
     },
-    faces: () => (near() ? 1 : 0),
+    faces: () => (near() ? [at().box] : []),
   };
 }
 
@@ -490,7 +494,7 @@ describe("looking for the owner at the start of a call", () => {
     const f = fixture();
     const owner = sitting(f, 80);
     f.open();
-    await f.pass(1_900, undefined, nobody);
+    await f.pass(900, undefined, nobody);
     expect(f.orders()).toEqual([]);
     await f.pass(15_000, owner.see, owner.faces);
     expect(f.states).toEqual(["ready", "searching", "following"]);
@@ -509,8 +513,12 @@ describe("looking for the owner at the start of a call", () => {
 
     f.app.pan = 0;
     f.open("call-2");
-    await f.pass(3_800, undefined, nobody);
-    expect(Math.abs(f.app.pan - found)).toBeLessThan(5);
+    let nearest = Infinity;
+    for (let i = 0; i < 38; i++) {
+      await f.pass(100, undefined, nobody);
+      nearest = Math.min(nearest, Math.abs(f.app.pan - found));
+    }
+    expect(nearest).toBeLessThan(5);
   });
 
   test("looks up at a face that the top of the picture cuts off", async () => {
@@ -518,7 +526,7 @@ describe("looking for the owner at the start of a call", () => {
     f.open();
     const cut = { xMin: 0.5, xMax: 0.6, yMin: 0, yMax: 0.13 };
     for (let i = 0; i < 80 && f.app.tilt < 10; i++) {
-      f.follow.look(CAMERA, { capturedAtMs: 1_000_000 + i * 70, faces: 1, cut });
+      f.follow.look(CAMERA, { capturedAtMs: 1_000_000 + i * 70, faces: [cut] });
       await f.pass(70);
     }
     expect(f.states).toEqual(["ready", "searching"]);
@@ -647,7 +655,7 @@ describe("looking for the owner at the start of a call", () => {
     f.app.beginMs = 1_000;
     f.app.refuseBegin = "camera busy";
     f.open();
-    await f.pass(2_300, undefined, nobody);
+    await f.pass(1_300, undefined, nobody);
     expect(f.states.at(-1)).toBe("searching");
     await f.follow.forget();
     await f.pass(5_000, undefined, nobody);
@@ -702,7 +710,7 @@ describe("looking for the owner at the start of a call", () => {
     const f = fixture();
     f.app.beginMs = 1_000;
     f.open();
-    await f.pass(2_300, undefined, nobody);
+    await f.pass(1_300, undefined, nobody);
     expect(f.states.at(-1)).toBe("searching");
     await f.pass(1_500, f.at(0.5), () => 1);
     expect(f.states.at(-1)).toBe("following");

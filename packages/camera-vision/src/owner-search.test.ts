@@ -33,6 +33,8 @@ function simulate(options: {
   heldUntil?: number;
   /** How old the reported angles are when they arrive. */
   readbackMs?: number;
+  /** No face is found in a picture that was taken while the head turns. */
+  blurred?: boolean;
   /** A face was in the picture when the round began, as `box` shows it. */
   sawAtStart?: boolean;
 }) {
@@ -59,7 +61,7 @@ function simulate(options: {
     magnification: zoom,
     ...(options.last ? { last: options.last } : {}),
     ...(options.again ? { again: options.again } : {}),
-    ...(options.sawAtStart ? { cut: cutOffFace(atStart) } : {}),
+    ...(options.sawAtStart ? { faces: atStart } : {}),
   });
   const head = { ...start };
   const heads: HeadAngles[] = [];
@@ -117,7 +119,10 @@ function simulate(options: {
       );
       const still = Math.hypot(head.pan - before.pan, head.tilt - before.tilt) < 0.005;
       const found = some.filter((person) => !still || !person.glimpsed || seen.includes(person));
-      search.look(now - 90, found.length, cutOffFace(found.map((person) => box(person, from))));
+      const moved = heads.at(-150) ?? start;
+      const blurred =
+        options.blurred && Math.hypot(from.pan - moved.pan, from.tilt - moved.tilt) > 1;
+      search.look(now - 90, blurred ? [] : found.map((person) => box(person, from)));
       const compared = seen.filter(({ onTheWay }) => still || onTheWay);
       if (compared.length && now - comparedAt >= 500) {
         comparedAt = now;
@@ -135,10 +140,14 @@ function simulate(options: {
       const goal = search.step(now);
       sent.push({ at: now, ...goal });
       most.speed = Math.max(most.speed, (Math.abs(goal.pan - command.pan) * 1000) / 30);
-      const last = stops.at(-1);
+      // It stops where the head comes to rest, not where it only passes.
+      const [last, ago] = [stops.at(-1), heads.at(-120) ?? start];
+      const rests = Math.hypot(head.pan - ago.pan, head.tilt - ago.tilt) < 1;
       if (
+        rests &&
         goal.pan === command.pan &&
         goal.tilt === command.tilt &&
+        Math.hypot(head.pan - goal.pan, head.tilt - goal.tilt) < 2 &&
         (last?.pan !== goal.pan || last.tilt !== goal.tilt)
       )
         stops.push(goal);
@@ -147,7 +156,7 @@ function simulate(options: {
       else if (search.done()) end = "over";
     }
   }
-  return { end, seconds: (now - began) / 1000, matchedAt, head, stops, most, pushedMs };
+  return { end, seconds: (now - began) / 1000, matchedAt, head, heads, stops, most, pushedMs };
 }
 
 describe("looking for the owner", () => {
@@ -181,34 +190,43 @@ describe("looking for the owner", () => {
       for (const last of [undefined, { pan: 70, tilt: 12 }, { pan: -30, tilt: 22 }]) {
         const round = simulate({ start, ...(last ? { last } : {}) });
         expect(round.end).toBe("over");
-        expect(round.seconds).toBeLessThan(49);
+        expect(round.seconds).toBeLessThan(59);
         expect(Math.abs(round.head.pan - start.pan)).toBeLessThan(1);
         expect(Math.abs(round.head.tilt - start.tilt)).toBeLessThan(1);
         expect(round.most.pan).toBeLessThanOrEqual(145);
         expect(round.most.tilt).toBeLessThanOrEqual(35);
         expect(round.most.speed).toBeLessThanOrEqual(60.01);
-        // Every bearing the motors reach was in some picture, at both heights.
-        for (let pan = -165; pan <= 165; pan += 5)
-          for (const tilt of [0, 25])
+        // It passes everything first, without a stop.
+        const passed = round.heads.slice(0, 25_000).filter((_, i) => i % 67 === 0);
+        for (let pan = -160; pan <= 160; pan += 5)
+          for (const tilt of [-5, 0, 10, 20, 30])
             expect(
-              [start, ...round.stops].some(
-                (stop) => Math.abs(stop.pan - pan) <= 23 && Math.abs(stop.tilt - tilt) <= 16,
-              ),
-            ).toBe(true);
+              passed.filter(
+                (head) => Math.abs(head.pan - pan) <= 23 && Math.abs(head.tilt - tilt) <= 16,
+              ).length,
+            ).toBeGreaterThan(0);
+        // Then it stops all around the room at the height of a sitting person.
+        for (let pan = -165; pan <= 165; pan += 5)
+          expect(
+            [start, ...round.stops].some(
+              (stop) => Math.abs(stop.pan - pan) <= 23 && Math.abs(stop.tilt) <= 16,
+            ),
+          ).toBe(true);
       }
   });
 
   test("looks up and down in front before it goes around the room", () => {
     for (const zoom of [1, 1.5])
       for (const last of [undefined, { pan: -6, tilt: -7 }]) {
-        const { stops } = simulate({
+        const { heads } = simulate({
           start: { pan: 50, tilt: -2 },
           zoom,
           ...(last ? { last } : {}),
         });
         const middle = last?.pan ?? 0;
-        const beyond = stops.findIndex(({ pan }) => Math.abs(pan - middle) > 45 && pan !== 50);
-        const front = stops.slice(0, beyond);
+        const there = heads.findIndex(({ pan }) => Math.abs(pan - middle) < 10);
+        const beyond = heads.findIndex(({ pan }, i) => i > there && Math.abs(pan - middle) > 55);
+        const front = heads.slice(there, beyond).filter((_, i) => i % 67 === 0);
         for (const pan of [middle - 40, middle, middle + 40])
           for (const tilt of [-10, 0, 10, 20, 30])
             expect(
@@ -265,11 +283,44 @@ describe("looking for the owner", () => {
   });
 
   test("never turns towards somebody else", () => {
-    const empty = simulate({});
-    const guest = simulate({ people: [{ pan: 52, tilt: 6, owner: false }] });
-    expect(guest.end).toBe("over");
-    expect(guest.stops).toEqual(empty.stops);
-    expect(guest.seconds).toBeLessThan(45);
+    for (const [pan, tilt] of [
+      [52, 6],
+      [-90, 0],
+      [18, 20],
+      [130, 22],
+    ] as const) {
+      const guest = simulate({ people: [{ pan, tilt, owner: false }] });
+      expect(guest.end).toBe("over");
+      // It stops only where it would look in an empty room too.
+      expect(guest.stops.length).toBeGreaterThan(5);
+      for (const stop of guest.stops.slice(0, -1)) {
+        expect([-145, -120, -80, -40, 0, 40, 80, 120, 145]).toContain(stop.pan);
+        expect([-5, 20]).toContain(stop.tilt);
+      }
+      expect(guest.seconds).toBeLessThan(60);
+    }
+  });
+
+  test("looks once at a guest it passes", () => {
+    const guests = [];
+    for (let pan = -120; pan <= 120; pan += 12)
+      for (const tilt of [-4, 4, 10, 16, 24]) {
+        const { stops } = simulate({ people: [{ pan, tilt, owner: false }] });
+        const again = stops.filter((stop, i) => {
+          const same = (other: HeadAngles) =>
+            Math.abs(other.pan - stop.pan) < 5 && Math.abs(other.tilt - stop.tilt) < 5;
+          return stops.slice(0, i).some(same) && (stop.pan !== 0 || stop.tilt !== 0);
+        });
+        if (again.length) guests.push({ pan, tilt, again });
+      }
+    expect(guests).toEqual([]);
+  });
+
+  test("finds a face that a turning camera does not see", () => {
+    for (const pan of [-110, -40, 30, 90])
+      expect(simulate({ blurred: true, people: [{ pan, tilt: 5, owner: true }] }).end).toBe(
+        "found",
+      );
   });
 
   test("one match by chance is not enough", () => {
@@ -280,7 +331,8 @@ describe("looking for the owner", () => {
   test("the same picture reported twice is one match", () => {
     const search = createOwnerSearch({ start: { pan: 0, tilt: 0 }, now: 0, magnification: 1 });
     let now = 0;
-    for (; now < 2_000; now += 30) {
+    for (; now < 1_500; now += 30) {
+      search.look(now, [{ xMin: 0.4, xMax: 0.6, yMin: 0.3, yMax: 0.5 }]);
       const goal = search.step(now);
       search.measured("pan", now, goal.pan);
       search.measured("tilt", now, goal.tilt);
@@ -332,7 +384,8 @@ describe("looking for the owner", () => {
     expect(found.head.pan).toBeLessThan(-97);
     const round = simulate({ people: [guest] });
     expect(round.end).toBe("over");
-    expect(round.seconds).toBeLessThan(47);
+    const near = round.stops.filter(({ pan }) => Math.abs(pan - guest.pan) < 10);
+    expect(near.length).toBeLessThan(2);
   });
 
   test("a hand that holds the camera while it turns back to a match ends it", () => {
@@ -384,7 +437,7 @@ describe("looking for the owner", () => {
             late += Number(round.matchedAt! > (again ? 10 : 54));
             const inView = Math.abs(round.head.pan - pan) < 23 / zoom;
             // Going there, looking and coming back has to fit into the time that is left.
-            if (round.matchedAt! > (again ? 10.4 : 56.7 - Math.abs(pan) / 60)) continue;
+            if (round.matchedAt! > (again ? 10.4 : 56.4 - Math.abs(pan) / 60)) continue;
             if (round.matchedAt && round.end !== "found" && !inView)
               missed.push({
                 zoom,
@@ -417,7 +470,13 @@ describe("looking for the owner", () => {
   test("a head that somebody else moves ends it", () => {
     const pushed = simulate({ push: 9 });
     expect(pushed.end).toBe("unexpected");
-    expect(pushed.seconds).toBeLessThan(10);
+    // The head has to rest before this shows. On its first way around it passes every view.
+    expect(pushed.seconds).toBeLessThan(25);
+    for (const heldFrom of [0.5, 2, 5, 9, 13]) {
+      const held = simulate({ heldFrom });
+      expect(held.end).toBe("unexpected");
+      expect(held.seconds - heldFrom).toBeLessThan(4);
+    }
   });
 
   test("goes on with the other views when something stops the head", () => {
@@ -431,7 +490,7 @@ describe("looking for the owner", () => {
       const round = simulate({ start: from, obstacle: 97.3 });
       expect(round.end).toBe("over");
       expect(Math.abs(round.head.pan - from.pan)).toBeLessThan(1);
-      expect(round.seconds).toBeLessThan(45);
+      expect(round.seconds).toBeLessThan(59);
       // It finds the place once and does not push against it again.
       expect(round.stops.filter(({ pan }) => pan > 98).length).toBeLessThan(2);
       expect(round.pushedMs).toBeLessThan(1_500);
@@ -459,10 +518,18 @@ describe("looking for the owner", () => {
         expect(simulate({ start, zoom: 2.5, ceiling, readbackMs }).end).toBe("over");
   });
 
-  test("a head that cannot look up does not go around twice", () => {
+  test("a head that cannot look up still finds everybody it can see", () => {
+    for (const ceiling of [0, 5, 8])
+      for (const blurred of [false, true])
+        for (const pan of [-90, -40, 30, 75]) {
+          const people = [{ pan, tilt: ceiling + 13, owner: true }];
+          const last = { pan: -6, tilt: -7 };
+          const start = { pan: 50, tilt: -2 };
+          expect(simulate({ start, last, ceiling, blurred, people }).end).toBe("found");
+        }
     const round = simulate({ ceiling: 0 });
     expect(round.end).toBe("over");
-    expect(round.seconds).toBeLessThan(simulate({}).seconds - 8);
+    expect(round.pushedMs).toBeLessThan(1_500);
   });
 
   test("a person who holds the camera on its way back ends it", () => {

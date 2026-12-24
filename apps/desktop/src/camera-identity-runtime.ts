@@ -1,6 +1,5 @@
 import {
   createOwnerTracker,
-  cutOffFace,
   matchAlignedFaceCropsToOwner,
   extract5KeypointsFromFaceLandmarks,
   computeSimilarityTransform112,
@@ -48,8 +47,8 @@ export interface CameraIdentityStartInput {
 
 export interface CameraIdentityRuntimePorts {
   showTrack?(observation: OwnerTrackObservation): void;
-  /** One picture was checked. `faces` counts everybody in it, `cut` is one that the edge cuts off. */
-  looked?(look: { capturedAtMs: number; faces: number; cut?: FaceBox }): void;
+  /** One picture was checked. `faces` are all in it, whoever they are. */
+  looked?(look: { capturedAtMs: number; faces: FaceBox[] }): void;
   loadModels(): Promise<IdentityModelAssets>;
   loadOwnerProfile(): Promise<OwnerEmbedding | null>;
   sendIdentityHint(input: {
@@ -190,10 +189,8 @@ export function createCameraIdentityRuntime(
       if (token !== runToken) return null;
       detecting = false;
       if (revision !== sourceRevision) return null;
-      if (profile && embedder) {
-        const cut = cutOffFace(faces.map(({ faceBox }) => faceBox));
-        ports.looked?.({ capturedAtMs, faces: faces.length, ...(cut ? { cut } : {}) });
-      }
+      if (profile && embedder)
+        ports.looked?.({ capturedAtMs, faces: faces.map(({ faceBox }) => faceBox) });
       const frame = {
         generation: token,
         sequence: decoded?.sequence ?? ++sequence,
