@@ -404,6 +404,26 @@ test("owner attachments reach only their own DeepSeek request, fenced and outsid
       expect(stored).not.toContain("private α");
       expect(stored).not.toContain(image);
     }
+    // The turn has no tools, so she is told so and still answers with the files in front of her.
+    fixture.inspect((messages) => {
+      bodies.push(JSON.stringify(messages));
+      fixture.end(messages.at(-1)?.role === "user" ? { toolCall: "spawn_agent" } : {});
+    });
+    const tried = await operator.events();
+    expect(await operator.dispatch({ ...prompt, commandId: "tried" })).toMatchObject({
+      kind: "accepted",
+    });
+    for await (const event of tried) {
+      if (["completed", "failed", "cancelled"].includes(event.kind)) {
+        expect(event.kind).toBe("completed");
+        break;
+      }
+    }
+    expect(bodies).toHaveLength(4);
+    for (const body of bodies.splice(2)) {
+      expect(body).toContain("private α");
+      expect(body).toContain("data:image/png;base64," + image);
+    }
     const events = await operator.events();
     expect(
       (

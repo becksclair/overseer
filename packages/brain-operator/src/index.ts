@@ -1620,30 +1620,32 @@ class BrainOperator implements OperatorContract {
           if (this.#attachments) {
             const { blocks, tokens, images } = this.#attachments;
             const context = this.#withDialogue(ctx);
-            const last = context.messages.at(-1);
+            // A call to a tool this turn does not have leaves its refusal after the owner's message.
+            const at = context.messages.findLastIndex((message) => message.role === "user");
+            const asked = context.messages[at];
             const available = Math.min(
               this.#compactionThresholds(m).compactAtTokens,
               m.contextWindow - m.maxTokens,
             );
             if (
-              last?.role !== "user" ||
+              asked?.role !== "user" ||
               !deps.computerRoute ||
               estimateMessagesTokens(context.messages) + tokens > available
             ) {
               throw new Error(ATTACHMENT_OVERFLOW);
             }
             const content =
-              typeof last.content === "string"
-                ? [{ type: "text" as const, text: last.content }]
-                : last.content;
+              typeof asked.content === "string"
+                ? [{ type: "text" as const, text: asked.content }]
+                : asked.content;
             return deps.models.streamSimple(
               m,
               {
                 ...context,
-                messages: [
-                  ...context.messages.slice(0, -1),
-                  { ...last, content: [...content, ...blocks] },
-                ],
+                messages: context.messages.with(at, {
+                  ...asked,
+                  content: [...content, ...blocks],
+                }),
               },
               {
                 ...streamOptions,
@@ -1652,12 +1654,11 @@ class BrainOperator implements OperatorContract {
                   admit: () => !options?.signal?.aborted,
                   validate(body) {
                     const messages = body.messages as { role: string; content: unknown }[];
-                    const final = messages.at(-1);
-                    const sent = Array.isArray(final?.content)
-                      ? final.content.filter((part) => part.type === "image_url")
+                    const owner = messages.findLast(({ role }) => role === "user");
+                    const sent = Array.isArray(owner?.content)
+                      ? owner.content.filter((part) => part.type === "image_url")
                       : [];
                     if (
-                      final?.role !== "user" ||
                       sent.length !== images.length ||
                       sent.some((part, i) => part.image_url?.url !== images[i])
                     )
