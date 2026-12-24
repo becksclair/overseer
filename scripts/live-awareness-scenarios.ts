@@ -526,12 +526,12 @@ export const scenarios: Record<string, ScenarioBuilder> = {
         {
           brief: caller(
             say(
-              "You are already sitting at the café, and your phone is in your hand.",
-              "Ya estás sentada en el café, con el móvil en la mano.",
+              "You got to Café Marisol early, and your phone is in your hand.",
+              "Has llegado pronto al Café Marisol y tienes el móvil en la mano.",
             ),
             say(
-              `You have a good table by the window. You want ${d.nora} to know on WhatsApp where to find you.`,
-              `Tienes una buena mesa junto a la ventana. Quieres que ${d.nora} sepa por WhatsApp dónde encontrarte.`,
+              `You are having lunch there with ${d.nora} at two, and you have the table by the window. You want her told on WhatsApp that you are there and where you sit.`,
+              `Comes ahí con ${d.nora} a las dos y tienes la mesa de la ventana. Quieres que se le avise por WhatsApp de que ya estás y de dónde te sientas.`,
             ),
           ),
           situation: say(
