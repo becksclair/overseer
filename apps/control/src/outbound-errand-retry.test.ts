@@ -427,6 +427,10 @@ describe("a Yes to the question a call left behind", () => {
     expect(line.chats.at(-1)).toContain(
       "You said yes to: ¿Aceptas la mesa de las 21:15? (you added: Solo si no piden señal.)",
     );
+    // The reviewer judges the call against the same terms.
+    expect(line.reviewed.at(-1)?.acceptedOffer).toBe(
+      "¿Aceptas la mesa de las 21:15? (the owner added: Solo si no piden señal.)",
+    );
   });
 
   test("still calls when the venue's time zone is not a real one", async () => {

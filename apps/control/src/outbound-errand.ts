@@ -3310,9 +3310,11 @@ export class OutboundErrandOrchestrator {
   }
 
   /** What the owner agreed to since the request, with any condition they added. */
-  #agreedSince(errandId: string) {
+  #agreedSince(errandId: string, owner = "you") {
     const offer = this.#store.acceptedOffer(errandId);
-    return offer?.condition ? `${offer.question} (you added: ${offer.condition})` : offer?.question;
+    return offer?.condition
+      ? `${offer.question} (${owner} added: ${offer.condition})`
+      : offer?.question;
   }
 
   /** A call on a later day needs the day "tomorrow" was said to place it. */
@@ -4895,6 +4897,7 @@ export class OutboundErrandOrchestrator {
             details: active.brief.orderOrDetails,
             constraints: active.brief.fallbackConstraints,
             ownerDecisions: this.#store.getErrand(active.errandId)?.brief?.ownerInstructions,
+            acceptedOffer: this.#agreedSince(active.errandId, "the owner"),
             mayAlreadyStand:
               !active.checkStatusFirst &&
               this.#store.getErrand(active.errandId)?.brief?.earlierCommitment === "possible",
@@ -5411,6 +5414,7 @@ export class OutboundErrandOrchestrator {
             privateObjective: await scrubObjective(snapshot, scrubOpts),
             details: matchedErrand.brief?.orderOrDetails,
             ownerDecisions: matchedErrand.brief?.ownerInstructions,
+            acceptedOffer: this.#agreedSince(matchedErrand.errandId, "the owner"),
             authority: callbackMandate(matchedErrand.brief)?.action,
             partySize: matchedErrand.brief?.mandate?.partySize,
             noticeRequested: matchedErrand.brief?.mandate?.requested?.includes("notice"),
