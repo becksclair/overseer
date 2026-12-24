@@ -44,6 +44,7 @@ import {
 import {
   createDecisionsClassifier,
   type BackgroundJudge,
+  type LastWordsJudge,
   type OwnerBriefingArea,
   type Register,
   type RegisterJudge,
@@ -78,6 +79,8 @@ export {
   createBackgroundJudge,
   type BackgroundJudge,
   createDecisionsClassifier,
+  createLastWordsJudge,
+  type LastWordsJudge,
   createNarrationJudge,
   createRegisterJudge,
   createReplyJudge,
@@ -561,6 +564,8 @@ export type LiveGatewayOptions = {
   apiKey: string;
   baseUrl?: string;
   onFunctionCall: (call: FunctionCall) => void | Promise<void>;
+  /** Whether her last turn, which nobody answered, still asks for something. */
+  judgeLastWords?: LastWordsJudge;
   /** She asked for this as she hung up, and it needs the call. */
   onRequestDropped?: (
     request: Pick<FunctionCall, "voiceSessionId" | "providerSessionId" | "providerCallId"> & {
@@ -9232,8 +9237,11 @@ export class OpenAiLiveGateway {
         const running = this.opts.activeTask?.(voiceSessionId);
         const { waitingTask } = wanted === undefined ? this.waiting(call) : {};
         const activeTask = running ?? wanted;
+        const dialogue = [...context, { role: "user" as const, text }];
         const intent = await this.judge(call, turn, {
-          ...this.inspection(call, turn, [...context, { role: "user", text }]),
+          ...this.inspection(call, turn, dialogue),
+          // She already did.
+          allowHangup: false,
           ...(activeTask !== undefined ? { activeTask } : waitingTask && { waitingTask }),
         });
         const offered = waitingTask?.state === "offered";
@@ -9257,9 +9265,12 @@ export class OpenAiLiveGateway {
         } else if (
           intent === "delegate" ||
           intent === "steer" ||
-          // As during the call: a hand-off goes ahead unless the judge is sure that it is not work,
-          // or it could be an unclear answer to an offer.
-          (intent === "unsure" && handedOff && !offered)
+          // During the call the voice model catches a short correction of finished work and hands
+          // it over. Nobody does that now. An unclear answer to an offer stays unclear.
+          ((intent === "none" || intent === "unsure") &&
+            !offered &&
+            ((intent === "unsure" && handedOff) ||
+              (await this.opts.judgeLastWords?.(dialogue, { voiceSessionId, providerSessionId }))))
         ) {
           this.recordRoute(turn, "delegate_to_operator", "after_hang_up");
           this.promoteNonVisualTurn(call, turn);

@@ -109,7 +109,7 @@ async function delegatedJob(options: { opened?: Promise<void>; lastWordsWaitMs?:
         title,
         dueAt: "2099-01-03T18:00:00+01:00",
         timezone: "Europe/Madrid",
-        otherTime: null,
+        settledBy: "tomorrow at six in the evening",
       }),
     invoke,
     offered: () => tools!.tools.map(({ name }) => name),

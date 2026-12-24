@@ -1205,6 +1205,57 @@ export function createNarrationJudge(options: DecisionsOptions): NarrationJudge 
   };
 }
 
+/** Whether what a user said while hanging up still asks for something. */
+export type LastWordsJudge = (
+  dialogue: ReadonlyArray<{ role: "user" | "assistant"; text: string }>,
+  owner?: UsageOwner,
+) => Promise<boolean>;
+
+const LAST_WORDS_CHOICES = [
+  {
+    value: "open",
+    description:
+      "It asks for something, or corrects, changes or adds to something the user asked for earlier, even in a few words between goodbyes and even if that was already done. A different time, day, place or person than the assistant just confirmed is a correction",
+  },
+  {
+    value: "nothing",
+    description:
+      "It leaves nothing to do: a goodbye, thanks, chat, a feeling, or repeating or agreeing with what the assistant already has right",
+  },
+];
+/** In English and Spanish calls, open requests scored 0.64 and more, goodbyes and chat 0.22 and less. */
+const LAST_WORDS_THRESHOLD = 0.5;
+
+/** A last-words judge backed by the Decisions API. Any failure means that nothing is asked. */
+export function createLastWordsJudge(options: DecisionsOptions): LastWordsJudge {
+  return async (dialogue, owner) => {
+    try {
+      const [answer] = await decideWithConfidence(
+        { ...options, owner },
+        [
+          {
+            role: "developer",
+            text: "A voice call between a user and her assistant. The user hung up right after their last turn, so nobody answered it.",
+          },
+          ...dialogue,
+        ],
+        [
+          {
+            name: "last_words",
+            instructions:
+              "Judge only the user's last turn, in the light of what came before. Does it leave the assistant something to do?",
+            choices: LAST_WORDS_CHOICES,
+          },
+        ],
+      );
+      return (answer?.probabilities.open ?? 0) >= LAST_WORDS_THRESHOLD;
+    } catch (error) {
+      options.onError?.(error);
+      return false;
+    }
+  };
+}
+
 /** What became of a job the user handed over on a call that has ended since. */
 export type JobJudge = (
   input: {

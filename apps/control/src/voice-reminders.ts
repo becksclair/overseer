@@ -3,11 +3,15 @@ import { createReminderInput } from "./daemon-reminder-creates.ts";
 import type { ReminderClock } from "./reminders.ts";
 
 const saveReminderInput = createReminderInput.extend({
-  otherTime: createReminderInput.shape.dueAt
+  settledBy: z
+    .string()
+    .trim()
+    .min(1)
     .nullable()
     .describe(
-      "Another time still ahead that the owner could just as well have meant, such as the same " +
-        "hour in the other half of the day. Null if nothing else fits or they settled it.",
+      "The owner's own words that settle morning or evening, quoted exactly with nothing added, " +
+        "such as 'tonight', 'in an hour' or '18:00'. Null if they gave a bare hour like 'at " +
+        "eight', whichever comes first or seems likelier.",
     ),
 });
 
@@ -48,6 +52,12 @@ const spokenTime = (instant: number, timeZone: string) =>
     instant,
   );
 
+/** The same clock face on the same day, twelve hours away. */
+function otherHalfOfDay(instant: number, timeZone: string) {
+  const morning = Number(wallClock(instant, timeZone).slice(11, 13)) < 12;
+  return instant + (morning ? 1 : -1) * 12 * 60 * 60_000;
+}
+
 const refused = (reason: string) => ({
   kind: "denied" as const,
   reason: `Nothing was saved. ${reason}`,
@@ -55,7 +65,7 @@ const refused = (reason: string) => ({
 
 /** Saves the reminder, or says why not. A repeat of the same request saves nothing new. */
 export function saveReminder(
-  reminders: Pick<ReminderClock, "saveOnce">,
+  reminders: Pick<ReminderClock, "saveOnce" | "now">,
   args: unknown,
   requestId: string,
 ):
@@ -67,7 +77,7 @@ export function saveReminder(
       parsed.error.issues.map(({ path, message }) => [...path, message].join(": ")).join("; ") +
         ".",
     );
-  const { title, dueAt, timezone, otherTime }: z.infer<typeof saveReminderInput> = parsed.data;
+  const { title, dueAt, timezone, settledBy }: z.infer<typeof saveReminderInput> = parsed.data;
   const runAt = Date.parse(dueAt);
   // An offset from the wrong side of a clock change, or a skipped hour, would fire at another time.
   const local = wallClock(runAt, timezone);
@@ -75,10 +85,11 @@ export function saveReminder(
     return refused(
       `${dueAt} is ${local} in ${timezone}. Give the offset that applies there at that time.`,
     );
-  if (otherTime !== null && Date.parse(otherTime) !== runAt)
+  const other = otherHalfOfDay(runAt, timezone);
+  if (settledBy === null && Math.min(runAt, other) > reminders.now())
     return refused(
-      `They could mean ${spokenTime(runAt, timezone)} or ` +
-        `${spokenTime(Date.parse(otherTime), timezone)}. Ask which one.`,
+      `They could mean ${spokenTime(Math.min(runAt, other), timezone)} or ` +
+        `${spokenTime(Math.max(runAt, other), timezone)}. Ask which one.`,
     );
   const { status, now } = reminders.saveOnce({ title, runAt, timezone, requestId });
   if (status === "elapsed")

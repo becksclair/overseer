@@ -6,7 +6,7 @@ import {
   type TurnIntent,
   type WaitingTask,
 } from "./index.ts";
-import type { TurnIntentRequest } from "./intent.ts";
+import type { LastWordsJudge, TurnIntentRequest } from "./intent.ts";
 
 const ASK = "Look up whether the museum is open on Friday. I'm off, bye!";
 
@@ -18,11 +18,13 @@ async function call(
     waitingTask,
     turnGapMs = 5_000,
     lateHangUpMs = 60_000,
+    judgeLastWords,
   }: {
     activeTask?: string;
     waitingTask?: WaitingTask;
     turnGapMs?: number;
     lateHangUpMs?: number;
+    judgeLastWords?: LastWordsJudge;
   } = {},
 ) {
   const socket = {
@@ -60,6 +62,7 @@ async function call(
     },
     activeTask: () => activeTask,
     waitingTask: () => waitingTask,
+    judgeLastWords,
     onRequestDropped: ({ text }) => dropped.push(text),
     onFunctionCall: async (request) => void requests.push(request),
     onError: (error) => errors.push(error),
@@ -264,3 +267,26 @@ test.each(["desktop", "visual"] as const)(
     expect(c.requests).toEqual([]);
   },
 );
+
+test.each([
+  ["a correction of finished work", true, 1],
+  ["a goodbye", false, 0],
+])("%s that the router sees no work in", async (_case, open, requests) => {
+  const heard: string[] = [];
+  const c = await call((_text, { allowHangup }) => (allowHangup ? "hangup" : "none"), {
+    activeTask: "Compare hotels",
+    judgeLastWords: async (dialogue) => {
+      heard.push(dialogue.at(-1)!.text);
+      return open;
+    },
+  });
+  c.say("Oh, this evening, actually. Bye!");
+  c.hangUp();
+  await until(() => heard.length > 0);
+  await Bun.sleep(20);
+  expect(c.requests).toHaveLength(requests);
+  if (open)
+    expect(c.requests).toMatchObject([
+      { name: "steer_operator", instruction: "Oh, this evening, actually. Bye!" },
+    ]);
+});
