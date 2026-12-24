@@ -5661,7 +5661,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               const intent = androidCallIntents.get(sessionId);
               if (
                 !intent ||
-                intent.ended ||
+                (intent.ended && snapshot !== null) ||
                 intent.connectionEpoch !== epoch ||
                 sessionTrustTier(sessionId) !== "owner" ||
                 isPhoneCallSessionId(sessionId)
@@ -9195,10 +9195,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       trust: "untrusted",
       observedAtMs: Date.now(),
       scope: intent.calendarScope,
+      // Hanging up takes nothing back. The next call compares its day with this one.
       isCurrent: () =>
-        !intent.ended &&
-        intent.calendar === snapshot &&
-        androidCallIntents.get(sessionId) === intent,
+        intent.ended ||
+        (intent.calendar === snapshot && androidCallIntents.get(sessionId) === intent),
     });
   }
 

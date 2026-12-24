@@ -326,6 +326,15 @@ async function startDay(
       expect(response.status).toBe(200);
       if (!reason) socket!.close();
     },
+    /** The assistant ends the call. It closes once her goodbye is out. */
+    endCall: () =>
+      runtime.handleOpenAiFunctionCall({
+        voiceSessionId: sessionId,
+        providerSessionId: leg().id,
+        providerCallId: crypto.randomUUID(),
+        name: "end_voice_call",
+        reason: "Goodbye",
+      }),
     /** She starts to speak, which is when an answer is due. Live sends words, not a voice event. */
     async speak() {
       leg().receive({
@@ -525,6 +534,10 @@ test("the next call knows what moved or was cancelled in the one before, for tha
   const lunchAt3 = { ...lunch, start: at("15:00"), endExclusive: at("16:00") };
   day.shareCalendar([lunchAt3]);
   await until(() => day.given().includes("Cancelled"));
+  // Bex still says goodbye after the assistant has ended the call.
+  await day.endCall();
+  await day.speak();
+  expect(day.given()).not.toContain("No longer available");
   await day.hangUp();
 
   const again = async (events: (typeof lunch)[]) => {
@@ -543,6 +556,28 @@ test("the next call knows what moved or was cancelled in the one before, for tha
   await day.hangUp();
   setSystemTime(Date.parse(at("09:00", "2026-12-24")));
   expect(await again([lunchAt3])).not.toContain("before this call");
+});
+
+test("sharing that stops while the call is ending leaves nothing for the next one", async () => {
+  const day = await startDay();
+  day.world.google = [];
+  const lunch = { title: "Lunch", start: at("14:00"), endExclusive: at("15:00") };
+  const pottery = { title: "Pottery class", start: at("18:00"), endExclusive: at("19:00") };
+  await day.call();
+  day.shareCalendar([lunch, pottery]);
+  await until(() => day.given().includes("Pottery class"));
+  day.shareCalendar([lunch]);
+  await until(() => day.given().includes("Cancelled"));
+  await day.endCall();
+  day.stopSharing();
+  await until(() => day.given().includes("No longer available"));
+  await day.hangUp();
+
+  await day.call();
+  day.shareCalendar([lunch]);
+  await until(() => day.given().includes("Lunch"));
+  await Bun.sleep(150);
+  expect(day.given()).not.toContain("Pottery class");
 });
 
 test("midnight brings the new day into range and tells her the time", async () => {
