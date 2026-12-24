@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { HeadAngles } from "./owner-follow.ts";
-import { createOwnerSearch } from "./owner-search.ts";
+import { type Again, createOwnerSearch } from "./owner-search.ts";
 
 interface Person extends HeadAngles {
   /** Matches when compared. A guest never does. */
@@ -13,6 +13,7 @@ interface Person extends HeadAngles {
 function simulate(options: {
   start?: HeadAngles;
   last?: HeadAngles | undefined;
+  again?: Again;
   people?: Person[];
   zoom?: number;
   push?: number;
@@ -32,6 +33,7 @@ function simulate(options: {
     now: began,
     magnification: zoom,
     ...(options.last ? { last: options.last } : {}),
+    ...(options.again ? { again: options.again } : {}),
   });
   const head = { ...start };
   const heads: HeadAngles[] = [];
@@ -295,5 +297,64 @@ describe("looking for the owner", () => {
     expect(zoomed.end).toBe("over");
     expect(zoomed.seconds).toBeLessThan(60.1);
     expect(Math.abs(zoomed.head.pan)).toBeLessThan(1);
+  });
+});
+
+describe("looking again for an owner who just left the picture", () => {
+  // The angles of two real calls.
+  const right = {
+    start: { pan: 19, tilt: -17 },
+    again: { seat: { pan: -5.5, tilt: -10 }, left: { pan: -1, tilt: 0 } },
+  };
+  const upwards = {
+    start: { pan: -34, tilt: 3 },
+    again: { seat: { pan: -9.6, tilt: -10 }, left: { pan: 1, tilt: 1 } },
+  };
+
+  test("finds them where they sat, also when it looked past them", () => {
+    for (const { start, again } of [right, upwards]) {
+      const people = [{ pan: again.seat.pan + 3, tilt: again.seat.tilt + 2, owner: true }];
+      const found = simulate({ start, again, people });
+      expect(found.end).toBe("found");
+      expect(found.seconds).toBeLessThan(4);
+    }
+  });
+
+  test("finds them further on the way they went", () => {
+    const people = [{ pan: 62, tilt: -5, owner: true }];
+    const again = { seat: { pan: 0, tilt: -8 }, left: { pan: 1, tilt: 0 } };
+    const found = simulate({ start: { pan: 25, tilt: -8 }, again, people });
+    expect(found.end).toBe("found");
+    expect(found.seconds).toBeLessThan(2.5);
+  });
+
+  test("gives up after a few long seconds and waits where they sat", () => {
+    for (const zoom of [1, 2]) {
+      const { end, seconds, head, most } = simulate({ ...upwards, zoom });
+      expect(end).toBe("over");
+      expect(seconds).toBeGreaterThan(4);
+      expect(seconds).toBeLessThan(zoom === 1 ? 10 : 14.1);
+      expect(Math.abs(head.pan + 9.6)).toBeLessThan(1);
+      expect(Math.abs(head.tilt + 10)).toBeLessThan(1);
+      expect(most.pan).toBeLessThan(75);
+    }
+  });
+
+  test("a zoomed picture covers the same width", () => {
+    const people = [{ pan: 48, tilt: -9, owner: true }];
+    const again = { seat: { pan: 0, tilt: -10 }, left: { pan: 1, tilt: 0 } };
+    for (const zoom of [1, 1.5, 2])
+      expect(simulate({ start: { pan: 8, tilt: -10 }, again, people, zoom }).end).toBe("found");
+  });
+
+  test("a guest who sits there does not end it, and does not hold it up for long", () => {
+    const people = [{ pan: -8, tilt: -9, owner: false }];
+    const { end, seconds } = simulate({ ...upwards, people });
+    expect(end).toBe("over");
+    expect(seconds).toBeLessThan(14.1);
+  });
+
+  test("a hand that holds the camera still ends it", () => {
+    expect(simulate({ ...upwards, heldFrom: 0.5 }).end).toBe("unexpected");
   });
 });

@@ -395,6 +395,7 @@ describe("following on a shared camera", () => {
     const leaving = { ...sighting, box: { ...sighting.box, xMax: 1.2 } };
     host.followSighting({ cameraId: ID, sighting: leaving });
     host.followSighting({ cameraId: ID, sighting: null });
+    host.followSighting({ cameraId: ID, sighting: null, inSight: true });
     for (const bad of [
       { cameraId: OTHER_ID, sighting },
       { cameraId: ID },
@@ -410,7 +411,8 @@ describe("following on a shared camera", () => {
       ["open", ID, "call"],
       ["see", ID, sighting],
       ["see", ID, leaving],
-      ["see", ID, null],
+      ["see", ID, null, false],
+      ["see", ID, null, true],
     ]);
   });
 

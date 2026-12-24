@@ -375,11 +375,11 @@ export function createCameraHost(
     },
 
     followSighting(input) {
-      const { cameraId, sighting } = (input ?? {}) as { cameraId?: unknown; sighting?: unknown };
+      const { cameraId, sighting, inSight } = (input ?? {}) as Record<string, unknown>;
       const current = session;
       if (!current?.stream || current.cameraId !== cameraId) return;
       if (!sameConnection(ports.connection(), current.connection)) return;
-      if (sighting === null) return follow?.see(current.cameraId, null);
+      if (sighting === null) return follow?.see(current.cameraId, null, inSight === true);
       const { box, capturedAtMs, verifiedAtMs, strongAtMs } = (sighting ?? {}) as Record<
         string,
         unknown

@@ -70,17 +70,32 @@ const CHECK_TTL_MS = 2_000;
 const SEARCH_AFTER_MS = 2_000;
 /** A face in view gets more time to match first. */
 const SEARCH_AFTER_FACE_MS = 3_000;
+/** The owner left the picture during the call. The head has finished their move by then. */
+const AGAIN_AFTER_MS = 1_000;
+const AGAIN_AFTER_FACE_MS = 2_500;
+/** A face from this long ago may still be there. */
+const FACE_TTL_MS = 300;
+/** Where the head rests this long with the owner in sight is where they sit. */
+const SEAT_AFTER_MS = 3_000;
 
 interface Lease {
   id: string;
   share: string;
   /** Steers until the owner is found. */
   search?: ReturnType<typeof createOwnerSearch>;
+  /** That search is for an owner who was followed before. */
+  again?: boolean;
   control: ReturnType<typeof createOwnerFollow>;
   magnification: number;
   aimed: HeadAngles;
+  movedAt: number;
   /** Where the head was when it last saw the owner. */
   place?: HeadAngles;
+  /** Where it last rested with the owner in sight. */
+  seat: HeadAngles;
+  /** The owner went out of the picture this way, and since when nobody has seen them. */
+  left?: { way: HeadAngles; since?: number };
+  faceAt?: number;
   /** A new face position arrived since the last aim. */
   fresh?: boolean;
   wake?: () => void;
@@ -116,6 +131,13 @@ const endReason = (reply: Reply) => text(reply.error).replace(/^follow ended: /,
 /** Cam Kontrol answers the last one while it makes sure the motors have stopped. */
 const byHand = (reason: string) =>
   reason === "local control" || reason === "stopped" || reason.startsWith("stop not confirmed");
+
+/** Whether the owner left the picture and is not coming back by themselves. */
+function gone({ left, faceAt }: Lease, now: number) {
+  if (left?.since === undefined) return false;
+  const face = faceAt !== undefined && now - faceAt < FACE_TTL_MS;
+  return now - left.since >= (face ? AGAIN_AFTER_FACE_MS : AGAIN_AFTER_MS);
+}
 
 export function createCameraFollow(ports: CameraFollowPorts) {
   let run: Run | undefined;
@@ -237,6 +259,8 @@ export function createCameraFollow(ports: CameraFollowPorts) {
       control: createOwnerFollow(angles),
       magnification: finite(reply.magnification) ? reply.magnification : 0,
       aimed: angles,
+      movedAt: ports.now(),
+      seat: angles,
     };
     current.suspended = undefined;
     // The call can end, or the owner can stop following, while the camera changes mode.
@@ -306,19 +330,41 @@ export function createCameraFollow(ports: CameraFollowPorts) {
     show(current, "ready");
   }
 
+  /** A short round near where the owner was. It ends where they sat, and following goes on there. */
+  function lookAgain(current: Run, lease: Lease) {
+    lease.search = createOwnerSearch({
+      start: lease.aimed,
+      now: ports.now(),
+      magnification: Math.max(1, lease.magnification),
+      again: { seat: lease.seat, left: lease.left!.way },
+      reach: lease.control.reach,
+    });
+    lease.again = true;
+    lease.left = undefined;
+    show(current, "searching");
+  }
+
+  function followFrom(current: Run, lease: Lease) {
+    lease.control = createOwnerFollow(lease.aimed, lease.search?.reach);
+    lease.search = undefined;
+    if (!lease.again) lease.seat = lease.aimed;
+    lease.again = false;
+    show(current, "following");
+  }
+
   async function steer(current: Run, lease: Lease) {
     let last: { pan: number; tilt: number } | undefined;
-    let movedAt = ports.now();
     let checkedAt = ports.now();
     /** Whether a fruitless search may give Tracking back. */
     let tracking: boolean | undefined;
     let asked = false;
     while (current.lease === lease) {
       lease.fresh = false;
+      if (!lease.search && gone(lease, ports.now())) lookAgain(current, lease);
       const control = lease.search ?? lease.control;
       const goal = control.step(ports.now());
       lease.aimed = goal;
-      if (goal.pan !== last?.pan || goal.tilt !== last.tilt) movedAt = ports.now();
+      if (goal.pan !== last?.pan || goal.tilt !== last.tilt) lease.movedAt = ports.now();
       last = goal;
       const reply = await ports.request(
         {
@@ -344,7 +390,8 @@ export function createCameraFollow(ports: CameraFollowPorts) {
         control.measured("tilt", now - reply.tilt_age_ms, reply.tilt);
       if (finite(reply.magnification)) lease.magnification = reply.magnification;
       if (control.unexpected(now)) return void pause(current, true);
-      if (lease.search?.done()) {
+      if (lease.search?.done() && lease.again) followFrom(current, lease);
+      else if (lease.search?.done()) {
         if (current.owned?.mode !== "tracking") tracking = false;
         if (tracking !== undefined) return unfound(current, lease, tracking);
         if (!asked) {
@@ -366,7 +413,7 @@ export function createCameraFollow(ports: CameraFollowPorts) {
             unavailable(current, PERMISSION_PERIOD_MS);
           });
       }
-      if (lease.search || now - movedAt < REST_AFTER_MS) await ports.sleep(AIM_PERIOD_MS);
+      if (lease.search || now - lease.movedAt < REST_AFTER_MS) await ports.sleep(AIM_PERIOD_MS);
       else if (!lease.fresh)
         await Promise.race([
           ports.sleep(REST_PERIOD_MS),
@@ -403,7 +450,9 @@ export function createCameraFollow(ports: CameraFollowPorts) {
     look(cameraId: string, { capturedAtMs, faces }: CameraLook) {
       const current = run;
       if (!current || current.cameraId !== cameraId || current.forgotten) return;
-      current.lease?.search?.look(capturedAtMs, faces);
+      const { lease } = current;
+      lease?.search?.look(capturedAtMs, faces);
+      if (lease && faces) lease.faceAt = capturedAtMs;
       const { waiting } = current;
       const waited = waiting ? capturedAtMs - (waiting.since ??= capturedAtMs) : 0;
       if (current.lease || current.starting || !enabled || ports.now() < current.retryAt) return;
@@ -419,8 +468,12 @@ export function createCameraFollow(ports: CameraFollowPorts) {
         begin(current, start(current));
     },
 
-    /** Null means the match is gone. The head then holds its position. */
-    see(cameraId: string, sighting: OwnerSighting | null) {
+    /**
+     * Null means nothing to steer by, so the head stops. With `inSight` the owner is still there,
+     * only their face is not. Without it, and if they went out of the picture, the head soon looks
+     * for them nearby.
+     */
+    see(cameraId: string, sighting: OwnerSighting | null, inSight = false) {
       const current = run;
       if (!current || current.cameraId !== cameraId || current.forgotten) return;
       const now = ports.now();
@@ -428,15 +481,20 @@ export function createCameraFollow(ports: CameraFollowPorts) {
       if (sighting && !lease) settle(current);
       if (lease?.search) {
         if (!sighting || !lease.search.match(sighting.strongAtMs ?? 0)) return;
-        lease.control = createOwnerFollow(lease.aimed, lease.search.reach);
-        lease.search = undefined;
-        show(current, "following");
+        followFrom(current, lease);
       }
       if (lease) {
-        if (sighting) lease.place = lease.aimed;
-        if (!sighting) lease.control.lost(now);
-        else if (lease.magnification > 0)
-          lease.control.see(sighting.box, sighting.capturedAtMs, now, lease.magnification);
+        if (sighting) {
+          lease.place = lease.aimed;
+          if (now - lease.movedAt > SEAT_AFTER_MS) lease.seat = lease.aimed;
+          lease.left = undefined;
+          if (lease.magnification > 0)
+            lease.control.see(sighting.box, sighting.capturedAtMs, now, lease.magnification);
+        } else {
+          const way = lease.control.lost(now);
+          if (way) lease.left = { way };
+          if (lease.left) lease.left.since = inSight ? undefined : (lease.left.since ?? now);
+        }
         lease.fresh = true;
         lease.wake?.();
       } else if (
