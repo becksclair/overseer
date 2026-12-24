@@ -179,6 +179,10 @@ const closeAgentArgsSchema = z.strictObject({
   target: z.string().trim().min(1).max(128),
 });
 
+/** A result withheld because its request ended must not read as a failure of the plugin. */
+const REQUEST_OVER =
+  "These tools are no longer active: the request they belonged to has ended, for example because the owner hung up. This refusal is not a plugin failure. What the worker did, and whether a card is on screen, is not known here.";
+
 export type SubagentBrainFactory = Pick<BrainOperatorManager, "createSubagent" | "discard">;
 
 export type PluginCatalogSummary = {
@@ -1057,7 +1061,7 @@ export class BrainSubagentCoordinator {
       {
         name: SPAWN_AGENT_TOOL_NAME,
         description:
-          "Start a dedicated subagent thread (agent_type='plugin' for connector/code-mode tasks with explicit plugins[], or 'general' for isolated helper work). Pass skills[] (e.g. ['t3-orchestration'] or ['devspace/t3-orchestration']) to preload matching plugin skills on turn 0. Scope the prompt to the output the task needs (bounded summaries for interactive checks or broad listings; full/specialized formats when warranted). Defaults to wait=true so single-step requests return directly; set wait=false to fan out parallel subagents and await them with wait_agent. The worker keeps what it read and returns its result: the decision, the records that decide it and what is still open. Answered, found nothing, not settled and failed are different outcomes. Use a result it filed as your answer. Working it out again yourself costs the owner time and is less reliable than the worker that has the records. If something new contradicts it or a detail is missing, ask the same worker with send_input. When the owner wants a message sent, ask the worker to send it, not only to draft it. Unless the plugin has full access, Overseer then puts the exact message on an approval card and nothing goes out until the owner answers there. A draft alone puts nothing on their screen." +
+          "Start a dedicated subagent thread (agent_type='plugin' for connector/code-mode tasks with explicit plugins[], or 'general' for isolated helper work). Pass skills[] (e.g. ['t3-orchestration'] or ['devspace/t3-orchestration']) to preload matching plugin skills on turn 0. Scope the prompt to the output the task needs (bounded summaries for interactive checks or broad listings; full/specialized formats when warranted). Defaults to wait=true so single-step requests return directly; set wait=false to fan out parallel subagents and await them with wait_agent. The worker keeps what it read and returns its result: the decision, the records that decide it and what is still open. Answered, found nothing, not settled and failed are different outcomes. Use a result it filed as your answer. Working it out again yourself costs the owner time and is less reliable than the worker that has the records. If something new contradicts it or a detail is missing, ask the same worker with send_input. When the owner wants a message sent, ask the worker to send it, not only to draft it. Unless the plugin has full access, Overseer then shows them the exact message on a card and it goes out only if they approve it there. With full access it goes out at once. Writing, reading or saving a draft never shows them the message." +
           profiles,
         inputSchema: spawnAgentArgsSchema,
         validateRawArguments: true as const,
@@ -1065,14 +1069,14 @@ export class BrainSubagentCoordinator {
       {
         name: SEND_INPUT_TOOL_NAME,
         description:
-          "Send a follow-up instruction or steering message to an existing live subagent by agentId, preserving its loaded skills, discovered tool schemas, and prior context. An approval card for a message shows it as it was when the worker went to send it. After a change, ask the worker to send again, or the owner has no card to answer.",
+          "Send a follow-up instruction or steering message to an existing live subagent by agentId, preserving its loaded skills, discovered tool schemas, and prior context. The card that asks the owner to approve a message shows it as it was when the worker went to send it. Interrupting the worker takes that card away, and a changed message gets a new one only when the worker goes to send it again. With full access there is no card, and it goes out at once.",
         inputSchema: sendInputArgsSchema,
         validateRawArguments: true as const,
       },
       {
         name: WAIT_AGENT_TOOL_NAME,
         description:
-          "Wait for one or more running subagents (by agentId) to complete and return their summaries and statuses. awaitingOwnerApproval says whether a card is on the owner's screen, whatever the summary says. While it is true, nothing the worker asks for has happened yet, and only the owner's answer there lets it. A card that shows a message to send stays up after your reply, and what came of it reaches you with the owner's next message. Any other card closes when your turn ends.",
+          "Wait for one or more running subagents (by agentId) to complete and return their summaries and statuses. awaitingOwnerApproval says whether a card is on the owner's screen, whatever the summary says. While it is true, the action on that card has not happened, and only the owner's answer there lets it. A card that shows a message to send stays up after your reply, and what came of it reaches you with the owner's next message. Any other card closes when your turn ends.",
         inputSchema: waitAgentArgsSchema,
         validateRawArguments: true as const,
       },
@@ -1107,7 +1111,7 @@ export class BrainSubagentCoordinator {
       tools,
       invoke: async (name, rawArgs, call) => {
         if (this.#closed || call.signal?.aborted || !isCurrent()) {
-          return { kind: "denied", reason: "Subagent tool binding is no longer active." };
+          return { kind: "denied", reason: REQUEST_OVER };
         }
         if (ephemeralReplay && mutatingSubagentToolNames.has(name)) {
           return {
@@ -1294,7 +1298,7 @@ export class BrainSubagentCoordinator {
         if (isCurrent() || name === CLOSE_AGENT_TOOL_NAME) return reply;
         // The session changed hands while a worker ran, so this reply is not for whoever has it now.
         if (!ephemeralReplay) this.forgetTold(`${sessionId}/${threadGeneration}`);
-        return { kind: "denied", reason: "Subagent tool binding is no longer active." };
+        return { kind: "denied", reason: REQUEST_OVER };
       },
     };
   }
