@@ -102,6 +102,8 @@ export type TurnIntentRequest = {
   assistantAsked?: string;
   /** Which areas of the owner's startup briefing are already loaded in the voice session's instructions. */
   ownerBriefingCovers?: readonly OwnerBriefingArea[];
+  /** Today's plans settle the whole turn. Returns whether the call still holds them. */
+  onKnownPlans?: () => boolean;
   /** The host can run a simple front-window command itself, so the judge also names one. */
   desktopPhrases?: boolean;
   /** Receives the simple command a `desktop` turn asks for, when the judge is confident. */
@@ -131,6 +133,29 @@ export type TurnClassifier = (
 ) => Promise<TurnIntent>;
 
 const DECISIONS_MODEL = "gpt-6-luna";
+
+/**
+ * Asked beside the intent while the call holds today's plans. "Can you check whether..." reads as
+ * work whatever it is about, so what would settle it is a question of its own.
+ */
+const SETTLED_BY: Question = {
+  name: "settled_by",
+  instructions:
+    "What is enough to settle everything the user's last turn asks for? Being asked to check, look or confirm does not by itself take more than the assistant already holds.",
+  choices: [
+    {
+      value: "todays_plans",
+      description:
+        "Only the titles and times of today's plans: what is still to come today, when it starts, how long there is until then, or whether a plan for today is still on, has changed or moved, was cancelled, or is still in the calendar or gone from it",
+    },
+    {
+      value: "more",
+      description:
+        "Anything beyond that. Something to do: a reminder, adding, moving, cancelling or marking something, a message, a booking or any other action. Or something else to know: another day, a plan that may not be today, where a plan is, who is in it, its link or notes, how to get there, mail or messages, what somebody said, wrote or decided, notes, files, code or the web",
+    },
+    { value: "nothing", description: "Asks for nothing, or leaves unclear what is asked for" },
+  ],
+};
 
 const ACTIVE_CHOICES = [
   { value: "cancel", description: "Stop, abandon, or forget the work that is running" },
@@ -465,6 +490,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       recentDesktopAction,
       assistantAsked,
       ownerBriefingCovers,
+      onKnownPlans,
       analysis,
       desktopPhrases,
       onDesktopPhrase,
@@ -901,9 +927,11 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
                 },
               ]
             : []),
+          ...(hasBriefedCalendar ? [SETTLED_BY] : []),
         ],
         signal,
       );
+      const plansSettleIt = hasBriefedCalendar && additional.pop()?.choice === "todays_plans";
       const instant = desktopMode === "on" && desktopPhrases ? additional.shift() : undefined;
       const lookup = additional[0];
       if (
@@ -936,6 +964,15 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
             ? "other_work"
             : "delegate"
           : answer.choice;
+      // The operator cannot see a calendar that a phone shares with the call.
+      if (
+        plansSettleIt &&
+        (answer.choice === "none" ||
+          answer.choice === "delegate" ||
+          answer.choice === "other_work") &&
+        (onKnownPlans?.() ?? true)
+      )
+        return "none";
       if (choice === "other_work") {
         // Never downgrade `other_work` to `"unsure"` under `desktopMode`, because
         // `routeScreenIntent` intercepts `"unsure"` as a Mac desktop ambiguity.

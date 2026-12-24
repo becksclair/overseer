@@ -761,6 +761,8 @@ type DialogueTurn = {
   provisionalVisual?: boolean;
   desktopSpeech?: DesktopSpeech;
   lookupMode?: VisualQuestion["lookupMode"];
+  /** Today's plans, which the call holds, settle it. */
+  knownPlans?: true;
   desktopPhrase?: DesktopPhrase;
   sceneRouted?: true;
   /** What the assistant had just asked when the caller said this. */
@@ -4274,6 +4276,12 @@ export class OpenAiLiveGateway {
     let choice: string | undefined;
     const input: TurnIntentRequest = {
       ...request,
+      onKnownPlans: () => {
+        // Sharing may have ended, or a change may not have reached her yet.
+        const held = call.ownerBriefingCovers?.includes("calendar") ?? false;
+        if (held) turn.knownPlans = true;
+        return held;
+      },
       onLookupMode: (mode) => {
         turn.lookupMode = mode;
       },
@@ -4295,6 +4303,12 @@ export class OpenAiLiveGateway {
       if (accepted) turn.desktopPhrase = accepted;
     }
     return intent;
+  }
+
+  /** What a handoff that needs no work comes back with. */
+  private answerYourself({ locale }: ActiveCall, turn: DialogueTurn) {
+    const { knownPlans, notWork } = openAiPrompts(locale);
+    return turn.knownPlans ? knownPlans : notWork;
   }
 
   private async judgeOnce(call: ActiveCall, turn: DialogueTurn, input: TurnIntentRequest) {
@@ -4733,7 +4747,7 @@ export class OpenAiLiveGateway {
         if (running || inspection.desktopMode === "on") {
           if (this.routeScreenIntent(call, request.turn, intent, delegationId, folded)) return;
           if (intent === "none") {
-            const note = openAiPrompts(call.locale).notWork;
+            const note = this.answerYourself(call, request.turn);
             call.heldBack.set(request.turn, note);
             if (!delegationId) {
               this.recordRoute(request.turn, "no_handoff", "conversation");
@@ -4811,7 +4825,7 @@ export class OpenAiLiveGateway {
           const held =
             intent === "offer"
               ? openAiPrompts(call.locale).notAsked
-              : openAiPrompts(call.locale).notWork;
+              : this.answerYourself(call, request.turn);
           this.recordRoute(request.turn, intent === "offer" ? "NOT_ASKED" : "NOT_WORK", "withheld");
           call.heldBack.set(request.turn, held);
           for (const id of [delegationId, ...folded]) this.tell(call, id, held);
@@ -5104,7 +5118,7 @@ export class OpenAiLiveGateway {
               id,
               intent === "offer"
                 ? openAiPrompts(call.locale).notAsked
-                : openAiPrompts(call.locale).notWork,
+                : this.answerYourself(call, request.turn),
             );
         return;
       }
