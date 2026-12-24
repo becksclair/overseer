@@ -2595,8 +2595,13 @@ export class OutboundErrandOrchestrator {
       } as const;
     }
 
-    if (session) session.calendarAttempted = true;
     const effectKey = `calendar_upsert:${errandId}`;
+    if (session) {
+      // Nobody here saw how an earlier call's save ended, so its event may exist.
+      if (!session.calendarAttempted && this.#store.getEffect(effectKey))
+        session.saveUnconfirmed = true;
+      session.calendarAttempted = true;
+    }
     const claim = this.#store.claimEffect(
       effectKey,
       errandId,
@@ -2716,7 +2721,7 @@ export class OutboundErrandOrchestrator {
       return (
         !this.#closed &&
         latest?.state !== "cancelled" &&
-        !this.#store.refusedOffer(errandId) &&
+        !this.#store.refusedSince(errandId, call.connectedAt) &&
         latest?.brief?.mandate?.action === "transaction"
       );
     };

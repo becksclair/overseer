@@ -175,3 +175,13 @@ test("a save under way when she hangs up is reported by the call it belongs to",
   expect(booking.sent).toHaveLength(1);
   expect(booking.read).toHaveLength(0);
 });
+
+test("the operator is told when a save under way at the hang-up got no answer", async () => {
+  const google = Promise.withResolvers<void>();
+  await using booking = await bookingOnTheLine(google.promise);
+  const saving = booking.tools.invoke(saveEvent, slot, { toolCallId: "save" });
+  await until(() => booking.sent.length > 0, "calendar request");
+  await booking.hangUp();
+  google.reject(new Error("connection lost"));
+  expect(await saving).toMatchObject({ kind: "unavailable", unconfirmed: true });
+});

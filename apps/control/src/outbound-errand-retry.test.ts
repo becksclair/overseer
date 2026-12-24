@@ -135,14 +135,14 @@ function start(
   };
   const sayYes = (errandId: string) => answer(errandId, { selectedOptionId: "yes" });
   const followUp = () => errands.pendingCalls().at(-1)!;
-  const saveEvent = (phoneSessionId: string, kind: "saved" | "refused") =>
+  const saveEvent = (phoneSessionId: string, kind: "saved" | "refused" | "lost") =>
     errands
       .wrapPhoneCalendarBinding(phoneSessionId, {
         tools: [],
         invoke: async () =>
           kind === "saved"
             ? { kind: "untrusted", source: "pa_calendar", data: { eventId: "event-1" } }
-            : { kind: "denied", reason: "unavailable" },
+            : { kind: "unavailable", ...(kind === "lost" && { unconfirmed: true }) },
       })
       .invoke(paCalendarCreateEventToolName, {}, { toolCallId: "save" });
   const inbox = () => ledger.phoneErrands.listInboxItems();
@@ -412,6 +412,40 @@ describe("a Yes to the question a call left behind", () => {
     await line.hangUp("third", "V Apuntada a las ocho.", "A Gracias.");
     expect(line.chats.at(-1)).toContain("Casa Norte");
     expect(line.chats.at(-1)).not.toContain("You said yes to");
+  });
+
+  test("an earlier save without an answer stays in doubt when the next call's is refused", async () => {
+    let review: ErrandReview = { verdict: "changed", evidence: 0, commitment: "none" };
+    const line = start({ review: () => review });
+    const errandId = await line.place();
+    line.answerCall("first");
+    await line.askOwner("first");
+    await line.saveEvent("first", "lost");
+    await line.hangUp("first", ...offer);
+    expect(line.chats.at(-1)).toContain("its result is unknown");
+
+    await line.sayYes(errandId);
+    review = { verdict: "agreed", evidence: 0, commitment: "made" };
+    line.answerCall("second");
+    await line.saveEvent("second", "refused");
+    await line.hangUp("second", "V Hecho, apuntada.", "A Gracias.");
+    expect(line.chats.at(-1)).toContain("its result is unknown");
+    expect(line.chats.at(-1)).not.toContain("could not be saved");
+  });
+
+  test("a venue that rings back is judged against the offer the owner accepted", async () => {
+    let review = noCommitment();
+    const line = start({ review: () => review });
+    const errandId = await line.place();
+    line.answerCall("first");
+    await line.askOwner("first");
+    await line.hangUp("first", ...offer);
+    await line.sayYes(errandId);
+    review = { verdict: "callback", evidence: 0, commitment: "none" };
+    line.answerCall("second");
+    await line.hangUp("second", "V Ahora os llamo y os lo confirmo.", "A Vale.");
+    await line.ringBack("back", "V Llamo de Taberna del Mar por la reserva de mesa para dos.");
+    expect(line.reviewed.at(-1)?.acceptedOffer).toBe("¿Aceptas la mesa de las 21:15?");
   });
 
   test("reports the condition the owner added to a Yes", async () => {

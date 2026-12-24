@@ -1912,6 +1912,8 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
     privateObjective,
   }) => {
     if (!turns.length) return undefined;
+    // On a call that may arrange nothing, the offer stays in ownerDecisions as background.
+    if (authority !== "transaction") acceptedOffer = undefined;
     try {
       // Repeated identical spans within a turn are the same evidence. Listing
       // them as separate choices splits the model's confidence between copies.

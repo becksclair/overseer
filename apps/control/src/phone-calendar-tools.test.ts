@@ -1514,6 +1514,7 @@ describe("pa_calendar_create_event", () => {
     for (const unanswered of [
       () => jsonResponse({}, { status: 503 }),
       () => jsonResponse({ nothing: "useful" }),
+      () => new Response("saved", { status: 200 }),
       () => {
         throw new Error("connection lost");
       },

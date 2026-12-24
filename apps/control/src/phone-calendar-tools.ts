@@ -978,7 +978,8 @@ export function paCalendarCreateEvent(
               return googleCreatedEventSchema.parse(raw);
             } catch (error) {
               const status = error instanceof CalendarApiError ? error.status : undefined;
-              if (status !== undefined && status !== 409 && status < 500) unconfirmed = false;
+              if (status !== undefined && status !== 409 && status >= 400 && status < 500)
+                unconfirmed = false;
               if (!calendarEventId || status !== 409) throw error;
               // The first POST may have committed before a lost response. A conflict
               // alone does not prove that a live event exists.

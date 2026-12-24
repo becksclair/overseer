@@ -1534,9 +1534,10 @@ export class PhoneErrandStore {
       : undefined;
   }
 
-  /** Whether the owner's last word on this errand was no. */
-  refusedOffer(errandId: string): boolean {
-    return this.#lastDecision(errandId).answer?.kind === "no";
+  /** Whether the owner's last word since then was no. An older no was about another call. */
+  refusedSince(errandId: string, since: string): boolean {
+    const { card, answer } = this.#lastDecision(errandId);
+    return answer?.kind === "no" && Date.parse(card?.answeredAt ?? "") >= Date.parse(since);
   }
 
   #lastDecision(errandId: string) {

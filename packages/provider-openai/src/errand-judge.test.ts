@@ -415,7 +415,8 @@ test("an offer the owner accepted is judged as part of the goal", async () => {
   };
   const acceptedOffer = "Solo queda a las nueve y media. ¿La aceptas?";
   await judge({ ...call, authority: "transaction", acceptedOffer });
-  await judge({ ...call, authority: "information" });
+  // A status call arranges nothing, so the offer cannot become its goal.
+  await judge({ ...call, authority: "status", acceptedOffer });
   const [accepted, plain] = requests.map(({ input, questions }) => ({
     goal: JSON.parse(input[1]!.content[0]!.text).goal,
     rules: JSON.stringify(input[0]),

@@ -8,7 +8,6 @@ import { paCalendarCreateEvent, paCalendarCreateEventToolName } from "./phone-ca
 
 const venueName = "Taberna del Mar";
 const phoneNumber = "+34960000000";
-const phoneSessionId = "phone-booking";
 const now = "2026-12-23T18:00:00.000Z";
 const slot = {
   title: "Mesa para dos",
@@ -42,7 +41,10 @@ async function bookingCall(
   const sent: { id: string; start: { dateTime: string } }[] = [];
   const read: BookingCall[] = [];
   const messages: string[] = [];
+  let phoneSessionId = "phone-booking";
   let live = true;
+  let at = now;
+  let review = "review" in options ? options.review : confirmed;
   const calendar = paCalendarCreateEvent(
     { paCalendarId: "bookings@group.calendar.google.com" },
     {
@@ -62,13 +64,13 @@ async function bookingCall(
   );
   const errands = new OutboundErrandOrchestrator({
     store: ledger.phoneErrands,
-    now: () => new Date(now),
+    now: () => new Date(at),
     timeZone: "Europe/Madrid",
     schedulerIntervalMs: 0,
     researchSources: {},
     calendarSaveWaitMs: options.calendarSaveWaitMs,
     getPhoneLineSettings: () => ledger.phoneLineSettings(),
-    judgeErrand: async () => ("review" in options ? options.review : confirmed),
+    judgeErrand: async () => review,
     readBooking: async (call) => {
       read.push(call);
       options.onRead?.();
@@ -138,6 +140,27 @@ async function bookingCall(
       });
       expect(answer.status).toBe("accepted");
       messages.length = 0;
+    },
+    /** The venue took nothing. Later the owner writes that they want the table after all. */
+    async callAgain() {
+      review = { verdict: "changed", commitment: "none", evidence: 0 };
+      await this.hangUp();
+      at = "2026-12-23T18:30:00.000Z";
+      const resumed = await errands.resumeErrandWithOwnerAnswer(
+        errandId,
+        "Llama otra vez y reserva a las ocho.",
+        { source: "owner_chat", decision: "resume" },
+      );
+      expect(resumed).toMatchObject({ action: "dialing" });
+      phoneSessionId = "phone-second";
+      errands.claimPendingOutboundCall({
+        phoneSessionId,
+        dialedNumber: phoneNumber,
+        callDirection: "outbound",
+      });
+      messages.length = 0;
+      review = confirmed;
+      live = true;
     },
     /** The line drops and the call is wrapped up. Returns what the owner is told. */
     async hangUp() {
@@ -260,6 +283,12 @@ test("a cancelled or narrowed errand saves nothing after the call, and says so",
   await cancelled.refuse();
   expect(await cancelled.hangUp()).toContain(missing);
   expect(cancelled.sent).toEqual([]);
+
+  // That no was about the call it was given on. The owner then asked for another.
+  const reconsidered = await bookingCall();
+  await reconsidered.refuse();
+  await reconsidered.callAgain();
+  expect(await reconsidered.hangUp()).toContain(saved);
 
   // Cancelled between the hang-up and the save.
   const late = await bookingCall({ onRead: () => late.cancel() });
