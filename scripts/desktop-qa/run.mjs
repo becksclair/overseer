@@ -317,7 +317,6 @@ async function proveWorkerModels(page, port) {
   const headers = { authorization: `Bearer ${token}`, "content-type": "application/json" };
   const stored = async () => (await fetch(endpoint, { headers })).json();
   const panel = page.locator(".worker-panel");
-  const save = panel.getByRole("button", { name: "Save", exact: true });
   const profile = (id) => panel.locator(`fieldset[data-profile="${id}"]`);
   const shot = async (name) => {
     for (const theme of ["light", "dark"]) {
@@ -339,12 +338,19 @@ async function proveWorkerModels(page, port) {
   await profile("business-calls").scrollIntoViewIfNeeded();
   await shot("workers-business-calls");
 
+  assert.equal(await panel.getByRole("button", { name: "Save" }).count(), 0);
   await profile("everyday").getByLabel("Effort").selectOption("high");
-  await save.click();
-  await panel.getByText("Saved. New workers use these models.").waitFor();
+  await profile("everyday").getByRole("status").getByText("Saved", { exact: true }).waitFor();
+  assert.deepEqual((await stored()).profiles[0].effort, "high");
+  // Typing saves itself once it pauses, and the words and the cursor stay.
+  const purpose = profile("everyday").getByLabel("What it is for");
+  await purpose.press("ControlOrMeta+End");
+  await purpose.pressSequentially(" Also receipts.", { delay: 30 });
+  await profile("everyday").getByRole("status").getByText("Saved", { exact: true }).waitFor();
+  assert.equal(await purpose.evaluate((node) => document.activeElement === node), true);
   const saved = await stored();
-  assert.deepEqual([saved.revision, saved.profiles[0].effort], [1, "high"]);
-  await save.scrollIntoViewIfNeeded();
+  assert.equal(saved.revision, 2);
+  assert.match(saved.profiles[0].description, / Also receipts\./);
   await shot("workers-saved");
 
   // Another device saves while this page is open.
@@ -356,7 +362,6 @@ async function proveWorkerModels(page, port) {
   });
   assert.equal(other.status, 200);
   await profile("everyday").getByLabel("Effort").selectOption("low");
-  await save.click();
   await panel.getByRole("alert").getByText("The settings changed since you opened them").waitFor();
   assert.equal(await panel.getByLabel(/Monthly limit/).inputValue(), "25");
   assert.equal(await profile("everyday").getByLabel("Effort").inputValue(), "high");
@@ -374,14 +379,13 @@ async function proveWorkerModels(page, port) {
     .locator("option", { hasText: /Claude/ })
     .getAttribute("value");
   await profile("everyday").getByLabel("Model").selectOption(claude);
-  await save.click();
   await panel.getByRole("alert").getByText("has no access to claude-").waitFor();
   assert.match(
     await profile("everyday").locator("option:checked").first().innerText(),
     /not available/,
   );
   const after = await stored();
-  assert.deepEqual([after.revision, after.profiles[0]], [2, profiles[0]]);
+  assert.deepEqual([after.revision, after.profiles[0]], [3, profiles[0]]);
   await panel.getByRole("alert").scrollIntoViewIfNeeded();
   await shot("workers-refused");
   await writeFile("test-results/workers.json", JSON.stringify({ marker, saved, after }));
