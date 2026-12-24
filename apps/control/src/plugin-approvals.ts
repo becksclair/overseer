@@ -28,7 +28,8 @@ export type PluginApprovalOutcome =
   | "busy";
 
 const refusals: Record<Exclude<PluginApprovalOutcome, "approved">, string> = {
-  declined: "The owner declined on the approval card.",
+  declined:
+    "The owner saw the approval card and chose not to go ahead. That is their decision: nothing failed.",
   unanswered: "The owner was shown an approval card and it closed with no answer.",
   withdrawn:
     "The approval card was withdrawn before the owner answered: the request it belonged to ended or changed, or another card replaced it.",

@@ -2294,6 +2294,28 @@ describe("OpenAiLiveGateway", () => {
     }
   });
 
+  test("talk during a lookup postpones the working sound without restarting the wait", async () => {
+    const live = harness({ intent: "steer", timing: { workingNudgeMs: [300] } });
+    await live.start();
+    try {
+      live.say("Find the cabin number.");
+      live.delegate("item_1");
+      while (!live.calls.length) await Bun.sleep(1);
+      live.state.activeTask = "Find the cabin number.";
+      await Bun.sleep(100);
+      live.say("It is in an email.");
+      const said = Date.now();
+      // Still quiet for less than the wait when the first count from the handoff is up.
+      await Bun.sleep(260);
+      expect(live.appends("commentary")).toBeEmpty();
+      while (!live.appends("commentary").length && Date.now() - said < 1_000) await Bun.sleep(5);
+      expect(live.appends("commentary")).toMatchObject([{ content: firstBusyCue }]);
+      expect(Date.now() - said).toBeLessThan(450);
+    } finally {
+      live.gateway.closeAll();
+    }
+  });
+
   test("a local handoff cannot queue a working sound during standby", async () => {
     const live = harness({ intent: "delegate", timing: { workingNudgeMs: [30] } });
     await live.start();
@@ -2750,7 +2772,7 @@ describe("OpenAiLiveGateway", () => {
   });
 
   test("a follow-up while work is still starting steers it instead of starting more", async () => {
-    const live = harness({ intent: "steer" });
+    const live = harness({ intent: "steer", timing: { workingNudgeMs: [90] } });
     await live.start();
     let started!: () => void;
     live.state.callGate = new Promise((resolve) => (started = resolve));

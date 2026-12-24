@@ -532,8 +532,8 @@ export const DEFAULT_TIMING = {
   missedDelegationMs: 2_500,
   /** How long a delegation waits for speech before checking recent speech. */
   orphanDelegationMs: 3_000,
-  /** Delays between "still working" updates while work runs; none after the last. */
-  workingNudgeMs: [9_000, 20_000, 30_000] as readonly number[],
+  /** Quiet on the line before each "still working" sound while work runs; none after the last. */
+  workingNudgeMs: [6_000, 20_000, 30_000] as readonly number[],
   /** Minimum silence before speaking an unsolicited idle-beat watch nudge. */
   idleNudgeQuietMs: 2_500,
   /** How long after a delegation its spoken acknowledgement may still be coming. */
@@ -7060,34 +7060,32 @@ export class OpenAiLiveGateway {
     }
   }
 
-  /** While work runs, keep the voice model aware of it so it can say something in between. */
-  private scheduleNudge(call: ActiveCall, work: NonNullable<ActiveCall["work"]>): void {
+  /**
+   * While work runs, let her make a sound once the line has been quiet for a while. The quiet is
+   * counted from the last word either of them said, so talk during a lookup postpones the sound
+   * without starting the whole wait again.
+   */
+  private scheduleNudge(
+    call: ActiveCall,
+    work: NonNullable<ActiveCall["work"]>,
+    from = Date.now(),
+  ): void {
     if (this.isExternalPhone(call)) return;
     const kind = this.opts.workingNudges ?? "commentary";
     const delay = this.timing.workingNudgeMs[work.nudges];
     if (delay === undefined || kind === "off") return;
-    const lastSpeech = call.lastTranscriptAt;
+    const quietLeft = () =>
+      Math.max(from, call.lastTranscriptAt, call.outputPlayoutUntil ?? 0) + delay - Date.now();
     work.timer = setTimeout(() => {
       if (call.work !== work || call.closed || call.standby) return;
-      if (
-        call.lastTranscriptAt === lastSpeech &&
-        !call.open.user &&
-        !call.open.assistant &&
-        call.userSpeechStopped !== false &&
-        (call.outputPlayoutUntil ?? 0) <= Date.now()
-      ) {
-        this.append(
-          call,
-          kind,
-          work.callId,
-          openAiPrompts(call.locale).stillWorking[
-            work.nudges % openAiPrompts(call.locale).stillWorking.length
-          ]!,
-        );
+      if (quietLeft() > 0) return this.scheduleNudge(call, work, from);
+      if (!call.open.user && !call.open.assistant && call.userSpeechStopped !== false) {
+        const lines = openAiPrompts(call.locale).stillWorking;
+        this.append(call, kind, work.callId, lines[work.nudges % lines.length]!);
         work.nudges += 1;
       }
       this.scheduleNudge(call, work);
-    }, delay);
+    }, quietLeft());
   }
 
   /**
