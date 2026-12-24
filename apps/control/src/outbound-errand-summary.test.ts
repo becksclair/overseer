@@ -35,6 +35,7 @@ async function finish(call: {
   const asked: { callDate?: string }[] = [];
   const now = "2026-12-23T18:00:00.000Z";
   const errands = new OutboundErrandOrchestrator({
+    calendarSaveWaitMs: 5,
     store: ledger.phoneErrands,
     now: () => new Date(now),
     schedulerIntervalMs: 0,

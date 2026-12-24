@@ -1887,6 +1887,8 @@ export type ErrandJudge = (input: {
   details?: string;
   constraints?: readonly string[];
   ownerDecisions?: readonly string[];
+  /** The venue's earlier offer the owner said yes to, with anything they added. */
+  acceptedOffer?: string;
   turns: readonly { speaker: "assistant" | "venue"; text: string }[];
 }) => Promise<ErrandReview | undefined>;
 
@@ -1898,6 +1900,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
     details,
     constraints,
     ownerDecisions,
+    acceptedOffer,
     turns,
     prices,
     partySize,
@@ -1909,6 +1912,8 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
     privateObjective,
   }) => {
     if (!turns.length) return undefined;
+    // On a call that may arrange nothing, the offer stays in ownerDecisions as background.
+    if (authority !== "transaction") acceptedOffer = undefined;
     try {
       // Repeated identical spans within a turn are the same evidence. Listing
       // them as separate choices splits the model's confidence between copies.
@@ -1949,12 +1954,15 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
               (mayAlreadyStand
                 ? " An earlier call for this errand may already have arranged it, and this call had to find out first. If the venue confirms that arrangement on terms the owner's goal and answers allow, the requested action is agreed and the venue's commitment is made, even though it dates from the earlier call. If the venue cannot tell whether it exists, a commitment remains unclear."
                 : "") +
+              (acceptedOffer
+                ? " The owner has since said yes to goal.acceptedOffer. Its terms replace those of goal.asked where they differ, such as the time, and the rest still stands. An arrangement on those terms is the requested action, within the mandate. Anything beyond them is not."
+                : "") +
               (callDate ? ` The call took place on ${callDate}.` : ""),
           },
           {
             role: "user",
             text: JSON.stringify({
-              goal,
+              goal: acceptedOffer ? { asked: goal, acceptedOffer } : goal,
               details,
               constraints,
               ownerDecisions,
@@ -2180,6 +2188,31 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
               },
             ],
           },
+          ...(authority === "transaction"
+            ? [
+                {
+                  name: "terms",
+                  instructions:
+                    "Compare everything the venue will now act on with the terms the owner asked for or said yes to. Does all of it match?",
+                  choices: [
+                    {
+                      value: "match",
+                      description:
+                        "Yes. The venue clearly confirmed it, and its day, time, party size, cost and other stated terms are what the owner asked for or accepted.",
+                    },
+                    {
+                      value: "differ",
+                      description:
+                        "No. Something in it is different, extra or was never put to the owner, such as another time, a charge or a second booking.",
+                    },
+                    {
+                      value: "unclear",
+                      description: "Nothing was confirmed, or a term that matters is in doubt.",
+                    },
+                  ],
+                },
+              ]
+            : []),
         ],
       );
       const selected = prices?.length ? extra.shift() : undefined;
@@ -2209,15 +2242,25 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
       const objective = privateObjective ? extra.shift() : undefined;
       const included = extra.splice(0, handoffTurns.length);
       const standing = extra.shift();
+      const terms = authority === "transaction" ? extra.shift() : undefined;
       if (!verdict) return undefined;
       const evidence = source && source.choice !== "none" ? Number(source.choice.slice(5)) : -1;
+      const certain = standing && standing.confidence >= 0.75;
+      // The outcome question weighs ten answers, so a plain agreement can fall short of its bar.
+      // It counts when the venue surely committed and what it committed to matches the request.
+      const corroborated =
+        verdict.choice === "agreed" &&
+        verdict.confidence >= 0.5 &&
+        certain &&
+        standing.choice === "made" &&
+        terms?.choice === "match" &&
+        terms.confidence >= 0.5;
       const grounded =
-        verdict.confidence >= 0.75 &&
+        (verdict.confidence >= 0.75 || corroborated) &&
         turns[evidence] &&
         (turns[evidence].speaker === "venue" || verdict.choice === "possible");
       // Only a confident "none" clears the call. Any other doubtful answer is a sign
       // of a commitment, but too weak to overturn an outcome that passed its checks.
-      const certain = standing && standing.confidence >= 0.75;
       const commitment: ErrandCommitment | undefined =
         !standing || (!certain && (grounded || standing.choice === "none"))
           ? undefined

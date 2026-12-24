@@ -6,6 +6,7 @@ import {
 } from "@overseer/personas";
 import { resolveVoiceLocale, type PhoneCallDirection, type VoiceLocale } from "@overseer/protocol";
 import { withSpokenCodes } from "@overseer/provider-openai";
+import { callClock } from "./call-clock.ts";
 import {
   buildValidatedPhoneCallLessonsSection,
   type BuildValidatedPhoneCallLessonsOptions,
@@ -117,11 +118,17 @@ export function buildPhoneCallContextBlock(input: {
   locale: VoiceLocale;
   allowOwnerEscalation: boolean;
   courierCheckAvailable?: boolean;
+  /** The phone line's zone. Defaults to this computer's. */
+  timeZone?: string;
 }): string {
   const isSpanish = resolveVoiceLocale(input.locale) === "es-ES";
+  const now = callClock(new Date(), input.timeZone);
   const lines: string[] = [
     "## Phone Call Runtime Context",
     `- Call direction: ${input.callDirection}`,
+    isSpanish
+      ? `- Ahora es: ${now}. Cuenta desde ahí «mañana» o «el viernes». La zona horaria es solo para ti.`
+      : `- It is now: ${now}. Count "tomorrow" or "Friday" from there. The time zone is only for you.`,
     "- Phone call controls available: `end_phone_call` (to hang up cleanly when done or refusing spam/scam) and `send_dtmf` (to press IVR menu digits).",
   ];
   if (input.allowOwnerEscalation) {
@@ -200,6 +207,7 @@ export function buildExternalPublicPhoneInstructions(input: {
   skyphoneSkills: readonly LoadedSkyphoneSkill[];
   courierCheckAvailable?: boolean;
   allowOwnerEscalation: boolean;
+  timeZone?: string;
   validatedLessons?: readonly ValidatedPhoneCallLesson[];
   validatedLessonsOptions?: BuildValidatedPhoneCallLessonsOptions;
 }): { instructions: string; assistantName: string; locale: VoiceLocale } {
@@ -217,6 +225,7 @@ export function buildExternalPublicPhoneInstructions(input: {
       locale,
       allowOwnerEscalation: input.allowOwnerEscalation,
       courierCheckAvailable: input.courierCheckAvailable,
+      timeZone: input.timeZone,
     }),
   ];
   if (input.persona.id !== "marta-public") {

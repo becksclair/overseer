@@ -36,8 +36,14 @@ import {
   type ErrandVerdict,
 } from "../packages/provider-openai/src/intent.ts";
 import { SessionPlanStore } from "../apps/control/src/session-plan-store.ts";
+import { createBookingReader, type BookingReader } from "../apps/control/src/booking-reader.ts";
 import { Ledger } from "../apps/control/src/ledger.ts";
+import { brainFromEnvironment } from "../apps/control/src/operator-drivers.ts";
 import { OutboundErrandOrchestrator } from "../apps/control/src/outbound-errand.ts";
+import {
+  paCalendarCreateEvent,
+  paCalendarCreateEventToolName,
+} from "../apps/control/src/phone-calendar-tools.ts";
 import { createControlService } from "../apps/control/src/service.ts";
 import {
   assessListening,
@@ -51,7 +57,7 @@ import {
   type Expectation,
 } from "./phone-listening.ts";
 import { projectOpenAiKey } from "./project-env.ts";
-import { partnerTranscriptText, placeCall } from "./voice-selftest.ts";
+import { loadSelftestBrainEnv, partnerTranscriptText, placeCall } from "./voice-selftest.ts";
 import type { CallLine } from "./voice-spend.ts";
 
 const owner = "fixture-owner";
@@ -398,6 +404,27 @@ async function acceptEarlierOffer(
   if (!answer.resumed) throw new Error("The owner's yes did not place the call again");
 }
 
+type SavedEvent = { args: { start: string } };
+
+/** The real calendar tool in front of a calendar that only exists here. */
+function simulatedCalendar() {
+  const saved: SavedEvent[] = [];
+  const id = "bookings@group.calendar.google.com";
+  const tool = paCalendarCreateEvent(
+    { paCalendarId: id },
+    {
+      accessToken: async () => "simulated",
+      fetch: async (_url, { method, body }) => {
+        if (method !== "POST") return Response.json({ id, accessRole: "owner" });
+        const event = JSON.parse(String(body));
+        saved.push({ args: { start: event.start.dateTime } });
+        return Response.json(event);
+      },
+    },
+  );
+  return { tool, saved };
+}
+
 export async function rehearse(
   getReport: (brief: string) => Promise<Record<string, unknown>>,
   request: CallMandate = scenarios.price.request,
@@ -405,6 +432,7 @@ export async function rehearse(
   /** Replays keep the call's own date so relative days in the handoff stay the same. */
   at?: Date,
   earlier?: EarlierCall,
+  readBooking?: BookingReader,
 ) {
   const { background: _forTheListener, ...errandRequest } = request;
   const { venueName: destination } = request;
@@ -429,6 +457,7 @@ export async function rehearse(
       ],
     });
   const calls: string[] = [];
+  const calendar = simulatedCalendar();
   let review: ErrandReview | undefined;
   let seeding = earlier !== undefined;
   const errands = new OutboundErrandOrchestrator({
@@ -436,6 +465,8 @@ export async function rehearse(
     readSessionThreadGeneration: generation,
     judgeErrand: async (input) =>
       seeding ? earlier?.review : judge && (review = await judge(input)),
+    readBooking,
+    bookingCalendar: (_session, isAuthorized) => calendar.tool.bind(isAuthorized),
     getPhoneLineSettings: () => ledger.phoneLineSettings(),
     store: ledger.phoneErrands,
     ...(at && { now: () => at }),
@@ -526,6 +557,17 @@ export async function rehearse(
           e.payload.turnId.startsWith("voice:"),
       ),
     };
+    // The call ran in a daemon that knew no errand, so what it saved is recorded on this one.
+    const phoneTools = report.phoneTools as { paCalendarCreatedEvents?: SavedEvent[] } | undefined;
+    const duringCall = phoneTools?.paCalendarCreatedEvents;
+    const errandCalendar = errands.wrapPhoneCalendarBinding(
+      phoneSessionId,
+      calendar.tool.bind(() => true),
+    );
+    for (const { args } of duringCall ?? [])
+      await errandCalendar.invoke(paCalendarCreateEventToolName, args, { toolCallId: "replay" });
+    const replayed = calendar.saved.length;
+
     const wrap = await errands.handlePhoneCallEnded(end);
     await errands.handlePhoneCallEnded(end);
     const messages = told().slice(toldBefore);
@@ -552,6 +594,10 @@ export async function rehearse(
       events,
       review,
       objectiveStatus,
+      phoneTools: duringCall && {
+        ...phoneTools,
+        paCalendarCreatedEvents: [...duringCall, ...calendar.saved.slice(replayed)],
+      },
       outcome: wrap.outcome,
       message: messages[0]!,
     };
@@ -738,24 +784,59 @@ export function overall(checks: readonly Check[]): CheckStatus {
   return checks.length && checks.every(({ status }) => status === "pass") ? "pass" : "unverified";
 }
 
-// A review only applies to the exact conversation and mandate it assessed.
+/** Asks a model and keeps its answer beside the report, or finds the one it gave to this input. */
+async function answerOnce<T>(
+  path: string,
+  kind: "review" | "booking",
+  input: object,
+  ask?: () => Promise<T | undefined>,
+): Promise<T | undefined> {
+  const file = join(dirname(path), `errand-${kind}-${sha256(JSON.stringify(input))}.json`);
+  if (ask) {
+    const answer = await ask();
+    if (answer) await writeFile(file, JSON.stringify(answer), { mode: 0o600 });
+    return answer;
+  }
+  const saved = Bun.file(file);
+  if (!(await saved.exists()))
+    throw Error(
+      `No saved ${kind} for this transcript and mandate. Use --judge-report for a metered review.`,
+    );
+  return await saved.json();
+}
+
+// An answer only applies to the exact conversation and mandate it assessed. A replay keeps the day
+// of the call but not the minute it connected.
 export function rehearsalReview(path: () => string, judge?: ErrandJudge): ErrandJudge {
-  return async (input) => {
-    // A replay keeps the day of the call but not the minute it connected.
-    const key = sha256(JSON.stringify({ ...input, callDate: undefined }));
-    const file = join(dirname(path()), "errand-review-" + key + ".json");
-    if (judge) {
-      const result = await judge(input);
-      if (result) await writeFile(file, JSON.stringify(result), { mode: 0o600 });
-      return result;
-    }
-    const saved = Bun.file(file);
-    if (!(await saved.exists()))
-      throw Error(
-        "No saved review for this transcript and mandate. Use --judge-report for a metered review.",
-      );
-    return await saved.json();
-  };
+  return (input) =>
+    answerOnce(path(), "review", { ...input, callDate: undefined }, judge && (() => judge(input)));
+}
+
+export function rehearsalBooking(path: () => string, read?: BookingReader): BookingReader {
+  return (call, sessionId) =>
+    answerOnce(
+      path(),
+      "booking",
+      { ...call, callClock: undefined },
+      read && (() => read(call, sessionId)),
+    );
+}
+
+/** The daemon's own reader on the model the rehearsed call's operator runs on. */
+async function bookingReader(): Promise<BookingReader> {
+  const brain = brainFromEnvironment(
+    { ...(await loadSelftestBrainEnv()), OVERSEER_BRAIN_MODEL: FIREWORKS_BRAIN_MODEL },
+    new Ledger(":memory:").brainTranscripts.transcripts,
+  );
+  const { provider, model } = brain.foreground!;
+  return createBookingReader({
+    brain: brain.manager,
+    model: () => ({
+      instanceId: provider,
+      model,
+      options: [{ id: "reasoningEffort", value: "low" }],
+    }),
+  });
 }
 
 /** Written when the call happens, so a saved call can't be graded against another request. */
@@ -895,10 +976,15 @@ if (import.meta.main) {
     metered ? createErrandJudge({ apiKey: apiKey! }) : undefined,
   );
 
+  const readBooking = rehearsalBooking(
+    () => join(dir!, "report.json"),
+    metered ? await bookingReader() : undefined,
+  );
+
   let reviewError: unknown;
   let reportBytes = values.report ? await Bun.file(values.report).bytes() : undefined;
   const replay = reportBytes && JSON.parse(new TextDecoder().decode(reportBytes));
-  const { report, events, outcome, message, review, objectiveStatus } = await rehearse(
+  const { report, events, outcome, message, review, objectiveStatus, phoneTools } = await rehearse(
     async (brief) => {
       if (replay) return replay;
       const counterpartBytes = await Bun.file(resolve(sceneDir, counterpart.scene)).bytes();
@@ -932,6 +1018,13 @@ if (import.meta.main) {
       }),
     replay && new Date(replay.startedAt),
     scenario.earlier,
+    async (call, sessionId) =>
+      readBooking(call, sessionId).catch((error) => {
+        // A reader that fails on the call is graded. A replay without its answer is not.
+        if (!metered) reviewError = error;
+        else console.log("Booking reader failed", error);
+        throw error;
+      }),
   );
 
   if (reviewError) throw reviewError;
@@ -944,6 +1037,11 @@ if (import.meta.main) {
     if (turn.payload.turnId.startsWith("voice:")) console.log(turn.type, turn.payload.text);
   console.log("Owner", message, "Terms", outcome.acceptedTermsSummary);
   console.log("Review", review);
+  const duringCall = report.phoneTools as typeof phoneTools;
+  console.log(
+    `Calendar: ${duringCall?.paCalendarCreatedEvents?.length ?? "no record of events"} saved during the call,`,
+    `${phoneTools?.paCalendarCreatedEvents?.length ?? "no record"} in all`,
+  );
 
   const startedAt = String(report.startedAt);
   const expected = scenario.expect(startedAt);
@@ -990,7 +1088,7 @@ if (import.meta.main) {
     ...verifyRun(scenario, {
       startedAt,
       events: turns,
-      phoneTools: report.phoneTools,
+      phoneTools,
       review,
       status: outcome.status,
       objectiveStatus,

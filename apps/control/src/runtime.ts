@@ -901,6 +901,9 @@ export type OperatorRuntimeOptions = Omit<
   judgeWhatsAppReply?: import("@overseer/provider-openai").WhatsAppReplyJudge;
   judgeCallback?: import("@overseer/provider-openai").ErrandJudge;
   judgeErrand?: import("@overseer/provider-openai").ErrandJudge;
+  readBooking?: import("./booking-reader.ts").BookingReader;
+  /** The zone the phone line's calendar is kept in. */
+  phoneTimeZone?: string;
   whatsappRead?: WhatsAppRead;
   whatsappEnabled?: () => boolean | undefined;
   readWhatsAppAudio?: (itemId: string) => Promise<Buffer>;
@@ -7806,6 +7809,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                         ? { inboundCallbackHint: currentPhoneMeta.inboundCallbackHint }
                         : {}),
                       skyphoneSkills,
+                      timeZone: options.phoneTimeZone,
                       allowOwnerEscalation: Boolean(
                         currentPhoneMeta?.allowOwnerEscalation !== undefined
                           ? currentPhoneMeta.allowOwnerEscalation
@@ -8657,6 +8661,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       phoneLineControl: options.phoneLineControl ?? service.phoneLineControl,
       researchSources: options.outboundResearchSources,
       preCallResearch: options.preCallResearch,
+      readBooking: options.readBooking,
+      timeZone: options.phoneTimeZone,
+      bookingCalendar: (phoneSessionId, isAuthorized) =>
+        options.phoneCalendar?.(phoneSessionId, ledger.phoneLineSettings(), isAuthorized),
       deliverOwnerChat: (input) => service.deliverOwnerChatMessage(input),
       nowFollowup: () => options.nowFollowup?.(),
       injectLiveCallContext: ({ phoneSessionId, brief, trust }) => {
@@ -12094,6 +12102,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         ...(meta?.inboundCallbackHint ? { inboundCallbackHint: meta.inboundCallbackHint } : {}),
         locale,
         allowOwnerEscalation,
+        timeZone: options.phoneTimeZone,
       });
       const skillsBlock = formatSkyphoneSkillsPrompt(meta?.skyphoneSkills ?? []);
       const effectiveOperator = [
@@ -12153,6 +12162,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         ...(meta?.inboundCallbackHint ? { inboundCallbackHint: meta.inboundCallbackHint } : {}),
         locale,
         allowOwnerEscalation,
+        timeZone: options.phoneTimeZone,
       });
       const skillsBlock = formatSkyphoneSkillsPrompt(meta?.skyphoneSkills ?? []);
       return {

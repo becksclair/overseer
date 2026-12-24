@@ -583,6 +583,41 @@ test("offline review reuses only the exact transcript and mandate", async () => 
   }
 });
 
+test("the events graded are those of the call and of its wrap-up", async () => {
+  const { request } = scenarios.book;
+  const spoken = [
+    voice("La Barraca, buenas."),
+    voice("Hola, ¿una mesa para dos mañana a las ocho?", true),
+    voice("Perfecto, reservada."),
+  ];
+  const event = {
+    title: "Mesa para dos",
+    start: "2026-12-22T20:00:00+01:00",
+    end: "2026-12-22T21:30:00+01:00",
+  };
+  const during = { ...phoneTools, paCalendarCreatedEvents: [{ args: event }] };
+  for (const [tools, read, count] of [
+    [phoneTools, true, 1],
+    [phoneTools, false, 0],
+    // What the call saved is never saved again.
+    [during, true, 1],
+  ] as const) {
+    const result = await rehearse(
+      async () => reportOf(spoken, tools),
+      request,
+      async () => ({ verdict: "agreed", commitment: "made", evidence: 2 }),
+      new Date(startedAt),
+      undefined,
+      async () => (read ? { appointment: "settled", event } : { appointment: "unclear" }),
+    );
+    expect(result.phoneTools?.paCalendarCreatedEvents).toHaveLength(count);
+    expect(failures(run("book", { phoneTools: result.phoneTools }))).toEqual(
+      count ? [] : ["action:calendar"],
+    );
+    expect(result.message).toContain(count ? "Event saved" : "No event was saved");
+  }
+});
+
 let root = "";
 beforeAll(async () => {
   root = await mkdtemp(join(tmpdir(), "phone-replay-"));

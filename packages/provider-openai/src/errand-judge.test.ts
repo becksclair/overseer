@@ -302,6 +302,7 @@ const reviewBooking = async (
   outcome: [string, number],
   commitment: [string, number] | undefined,
   source = "turn_1",
+  terms?: [string, number],
 ) =>
   createErrandJudge({
     apiKey: "fixture",
@@ -311,6 +312,7 @@ const reviewBooking = async (
       const answers: Record<string, [string, number] | undefined> = {
         outcome,
         commitment,
+        terms,
         evidence: [source, 0.8],
         readback: ["no", 1],
         include_1: ["include", 0.3],
@@ -371,6 +373,62 @@ test("a commitment is judged apart from an outcome that could not be verified", 
     expect(review?.commitment).toBeUndefined();
   }
   expect((await reviewBooking(["declined", 0.99], ["unclear", 0.8]))?.commitment).toBe("possible");
+});
+
+test("a likely agreement counts once the commitment and its terms bear it out", async () => {
+  const likely = ["agreed", 0.64] as [string, number];
+  const made = ["made", 0.99] as [string, number];
+  expect(await reviewBooking(likely, made, "turn_1", ["match", 0.89])).toMatchObject({
+    verdict: "agreed",
+    commitment: "made",
+    evidence: 1,
+  });
+  for (const [outcome, commitment, source, terms] of [
+    [likely, made, "turn_1", ["differ", 0.9]],
+    [likely, made, "turn_1", ["unclear", 0.9]],
+    [likely, made, "turn_1", ["match", 0.4]],
+    [likely, made, "turn_1", undefined],
+    [likely, ["made", 0.6], "turn_1", ["match", 0.9]],
+    [likely, ["unclear", 0.9], "turn_1", ["match", 0.9]],
+    // Only the venue can confirm.
+    [likely, made, "turn_0", ["match", 0.9]],
+    [["agreed", 0.4], made, "turn_1", ["match", 0.9]],
+    [["outside", 0.7], made, "turn_1", ["match", 0.9]],
+    [["changed", 0.7], made, "turn_1", ["match", 0.9]],
+  ] as [[string, number], [string, number], string, [string, number] | undefined][])
+    expect((await reviewBooking(outcome, commitment, source, terms))?.verdict).toBe("unverified");
+});
+
+test("an offer the owner accepted is judged as part of the goal", async () => {
+  const requests: { input: { content: { text: string }[] }[]; questions: { name: string }[] }[] =
+    [];
+  const judge = createErrandJudge({
+    apiKey: "fixture",
+    fetch: (async (_, opts) => {
+      requests.push(JSON.parse(String(opts?.body)));
+      return Response.json({ answers: [] });
+    }) as typeof fetch,
+  });
+  const call = {
+    goal: "Reserva una mesa a las ocho",
+    turns: [{ speaker: "venue" as const, text: "Queda apuntada a las nueve y media." }],
+  };
+  const acceptedOffer = "Solo queda a las nueve y media. ¿La aceptas?";
+  await judge({ ...call, authority: "transaction", acceptedOffer });
+  // A status call arranges nothing, so the offer cannot become its goal.
+  await judge({ ...call, authority: "status", acceptedOffer });
+  const [accepted, plain] = requests.map(({ input, questions }) => ({
+    goal: JSON.parse(input[1]!.content[0]!.text).goal,
+    rules: JSON.stringify(input[0]),
+    asksForTerms: questions.some(({ name }) => name === "terms"),
+  }));
+  expect(accepted).toMatchObject({
+    goal: { asked: call.goal, acceptedOffer },
+    asksForTerms: true,
+  });
+  expect(accepted!.rules).toContain("goal.acceptedOffer");
+  expect(plain).toMatchObject({ goal: call.goal, asksForTerms: false });
+  expect(plain!.rules).not.toContain("acceptedOffer");
 });
 
 test("a call that may follow an earlier booking is asked what stands, not only what is new", async () => {

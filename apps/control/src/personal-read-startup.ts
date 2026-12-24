@@ -588,6 +588,7 @@ export function configureGmailLabelRead(
 }
 
 export type PhoneCalendarStartupBinding = {
+  timeZone?: string | undefined;
   bind(
     phoneLine: Pick<PhoneLineSettingsRecord, "paCalendarName" | "paCalendarId">,
     isAuthorized: () => boolean,
@@ -639,6 +640,7 @@ export function configurePhoneCalendarTools(
   const { current } = config;
   const tokens = googleTokens(current, phoneCalendarScope, dependencies);
   return {
+    timeZone: config.initial.defaultTimeZone,
     bind(phoneLine, isAuthorized, asyncScrubber) {
       const active = current();
       if (!active) return undefined;
