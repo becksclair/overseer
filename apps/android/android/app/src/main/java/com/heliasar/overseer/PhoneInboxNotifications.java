@@ -13,6 +13,7 @@ import android.content.SharedPreferences;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.PowerManager;
+import android.service.notification.StatusBarNotification;
 import android.util.Log;
 import androidx.core.app.NotificationCompat;
 import androidx.lifecycle.Lifecycle;
@@ -54,6 +55,8 @@ public final class PhoneInboxNotifications {
     static final String ACTION_PHONE_INBOX = "com.heliasar.overseer.action.PHONE_INBOX_OPEN";
     static final String EXTRA_ACTION_TOKEN = "com.heliasar.overseer.extra.PHONE_INBOX_ACTION_TOKEN";
     static final int NOTIFICATION_ID = 0x50494e42;
+    static final int SUMMARY_ID = NOTIFICATION_ID + 1;
+    private static final String GROUP = "phone-inbox";
     static final String REMINDER_KEY = "reminder:";
     /** A reminder waits until it is marked done. */
     static final long NEVER = Long.MAX_VALUE;
@@ -70,6 +73,8 @@ public final class PhoneInboxNotifications {
     private static final Object LOCK = new Object();
     private static final Tracker TRACKER = new Tracker();
     private static boolean restored;
+    /** Where the posted group summary is visible, or null while there is none. */
+    private static Integer summaryVisibility;
     private static final SecureRandom RANDOM = new SecureRandom();
 
     private PhoneInboxNotifications() {}
@@ -102,7 +107,7 @@ public final class PhoneInboxNotifications {
                 }
             }
             if (canPost(manager)) {
-                for (Candidate candidate : plan.fresh) post(context, manager, candidate);
+                for (Candidate candidate : plan.fresh) post(context, manager, candidate, false);
             }
             save(context);
             return true;
@@ -129,7 +134,7 @@ public final class PhoneInboxNotifications {
                 if (manager != null) manager.cancel(retired.notificationTag, NOTIFICATION_ID);
             }
             for (Candidate candidate : wanted) {
-                if (TRACKER.contains(candidate.key) || canPost && post(context, manager, candidate)) {
+                if (TRACKER.contains(candidate.key) || canPost && post(context, manager, candidate, false)) {
                     posted.add(candidate.key);
                 }
             }
@@ -166,9 +171,10 @@ public final class PhoneInboxNotifications {
         NotificationManager manager = context.getSystemService(NotificationManager.class);
         if (canPost(manager)) {
             for (Tracker.Entry entry : TRACKER.entriesSnapshot()) {
-                if (entry.closed || entry.kind.followed() != followed) continue;
+                if (entry.closed || entry.opening || entry.kind.followed() != followed) continue;
                 TRACKER.remove(entry.key);
-                post(context, manager, entry.candidate());
+                // It already alerted when it was first posted.
+                post(context, manager, entry.candidate(), true);
             }
         }
         save(context);
@@ -218,22 +224,42 @@ public final class PhoneInboxNotifications {
     }
 
     /**
-     * Consumes one opaque action token from a foreground, unlocked activity exactly once. Returns
-     * only enough information for the UI to focus or confirm; it never answers, calls, or dials.
+     * Keeps the entry of a tapped notification as it is until the web view asks for it. Android can
+     * report a boot to an app that the tap starts, and {@link #repost} would then alert the owner again
+     * and replace the token.
      */
-    public static JSObject consume(Activity activity, Intent intent) {
-        if (activity == null || intent == null) return null;
-        if (!ACTION_PHONE_INBOX.equals(intent.getAction())) return null;
+    static void opening(Context context, Intent intent) {
+        String token = token(context, intent);
+        if (token == null) return;
+        synchronized (LOCK) {
+            restore(context);
+            TRACKER.opening(token);
+        }
+    }
+
+    /** The opaque token of an intent that one of these notifications could have sent, or null. */
+    private static String token(Context context, Intent intent) {
+        if (intent == null || !ACTION_PHONE_INBOX.equals(intent.getAction())) return null;
         ComponentName component = intent.getComponent();
         if (component == null
                 || !MainActivity.class.getName().equals(component.getClassName())
-                || !activity.getPackageName().equals(component.getPackageName())) {
+                || !context.getPackageName().equals(component.getPackageName())) {
             return null;
         }
         if (intent.getData() != null || intent.getClipData() != null) return null;
         Bundle extras = intent.getExtras();
-        Object rawToken = extras == null ? null : extras.get(EXTRA_ACTION_TOKEN);
-        if (!(rawToken instanceof String token) || token.isEmpty()) return null;
+        Object token = extras == null ? null : extras.get(EXTRA_ACTION_TOKEN);
+        return token instanceof String text && !text.isEmpty() ? text : null;
+    }
+
+    /**
+     * Consumes one opaque action token from a foreground, unlocked activity exactly once. Returns
+     * only enough information for the UI to focus or confirm; it never answers, calls, or dials.
+     */
+    public static JSObject consume(Activity activity, Intent intent) {
+        if (activity == null) return null;
+        String token = token(activity, intent);
+        if (token == null) return null;
 
         boolean foreground = isForeground(activity);
         KeyguardManager keyguard = activity.getSystemService(KeyguardManager.class);
@@ -252,7 +278,9 @@ public final class PhoneInboxNotifications {
         }
     }
 
-    private static boolean post(Context context, NotificationManager manager, Candidate candidate) {
+    private static boolean post(
+        Context context, NotificationManager manager, Candidate candidate, boolean silent
+    ) {
         long remaining = candidate.expiresAtMs - System.currentTimeMillis();
         if (remaining <= 0L) return false;
         LinkedHashMap<Action, String> tokens = newTokens(candidate);
@@ -273,6 +301,9 @@ public final class PhoneInboxNotifications {
                     .setContentText(NOTIFICATION_BODY)
                     .build())
                 .setLocalOnly(NOTIFICATION_LOCAL_ONLY)
+                .setGroup(GROUP)
+                .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN)
+                .setSilent(silent)
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setCategory(candidate.kind == Kind.REMINDER
                     ? NotificationCompat.CATEGORY_REMINDER
@@ -365,6 +396,47 @@ public final class PhoneInboxNotifications {
 
     private static void save(Context context) {
         store(context).edit().putString(STORED_ENTRIES, TRACKER.stored().toString()).commit();
+        summarize(context);
+    }
+
+    /**
+     * Android bundles two or more notifications that name no group, and mutes the ones it adds. So
+     * these name one, which needs a summary of its own. It never alerts, and leaves with the last
+     * entry.
+     */
+    private static void summarize(Context context) {
+        NotificationManager manager = context.getSystemService(NotificationManager.class);
+        if (manager == null) return;
+        HashSet<String> active = new HashSet<>();
+        for (StatusBarNotification shown : manager.getActiveNotifications()) active.add(shown.getTag());
+        Integer visibility = null;
+        for (Tracker.Entry entry : TRACKER.entriesSnapshot()) {
+            // After a reboot or update an entry may still wait to be put back.
+            if (entry.closed || !entry.posted && !active.contains(entry.notificationTag)) continue;
+            int wanted = visibility(entry.candidate());
+            if (visibility == null || wanted > visibility) visibility = wanted;
+        }
+        if (visibility == null) {
+            manager.cancel(SUMMARY_ID);
+        } else if (!visibility.equals(summaryVisibility)) {
+            manager.notify(SUMMARY_ID, new NotificationCompat.Builder(context, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_voice_call)
+                .setContentTitle(NOTIFICATION_TITLE)
+                .setContentText(CHANNEL_NAME)
+                .setVisibility(visibility)
+                .setLocalOnly(NOTIFICATION_LOCAL_ONLY)
+                .setGroup(GROUP)
+                .setGroupSummary(true)
+                .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN)
+                .setContentIntent(PendingIntent.getActivity(
+                    context,
+                    SUMMARY_ID,
+                    new Intent(context, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                    PENDING_INTENT_FLAGS
+                ))
+                .build());
+        }
+        summaryVisibility = visibility;
     }
 
     private static SharedPreferences store(Context context) {
@@ -640,6 +712,10 @@ public final class PhoneInboxNotifications {
             long expiresAtMs;
             /** The owner opened or dismissed it. */
             boolean closed;
+            /** The owner tapped it in this process, and the app is about to open it. */
+            boolean opening;
+            /** This process posted it. Android may not list it as active yet. */
+            boolean posted;
 
             Entry(Candidate candidate) {
                 key = candidate.key;
@@ -766,6 +842,7 @@ public final class PhoneInboxNotifications {
             }
             if (targets.size() + tokens.size() > MAX_TRACKED_TARGETS) return false;
             Entry entry = new Entry(candidate);
+            entry.posted = true;
             entries.put(entry.key, entry);
             for (Map.Entry<Action, String> token : tokens.entrySet()) {
                 targets.put(token.getValue(), new Target(entry, token.getKey()));
@@ -785,6 +862,12 @@ public final class PhoneInboxNotifications {
             targets.remove(token);
             entry.closed = true;
             return target;
+        }
+
+        synchronized void opening(String token) {
+            Target target = targets.get(token);
+            Entry entry = target == null ? null : entries.get(target.entryKey);
+            if (entry != null) entry.opening = true;
         }
 
         synchronized void close(String key) {

@@ -138,6 +138,7 @@ public class MainActivity extends BridgeActivity {
             setIntent(launcher);
             if (!fromHistory && !creatingFromSavedState) {
                 pendingPhoneInboxAction = intent;
+                PhoneInboxNotifications.opening(this, intent);
                 SecureCredentialPlugin.phoneInboxActionPending();
             }
             return;
