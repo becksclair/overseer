@@ -37,9 +37,7 @@ export interface OwnerSighting {
 /** One picture was checked for faces, whoever they are. */
 export interface CameraLook {
   capturedAtMs: number;
-  faces: number;
-  /** One that the top or bottom of the picture cuts off. */
-  cut?: OwnerFaceBox;
+  faces: readonly OwnerFaceBox[];
 }
 
 /** Only `call-ended` may turn the camera's own Tracking back on. */
@@ -68,8 +66,8 @@ const REST_AFTER_MS = 1_000;
 const PERMISSION_PERIOD_MS = 10_000;
 /** A check of the camera is good this long. */
 const CHECK_TTL_MS = 2_000;
-/** Nobody matched for this long at the start of a call, so the camera looks around. */
-const SEARCH_AFTER_MS = 2_000;
+/** Nobody was in view for this long at the start of a call, so the camera looks around. */
+const SEARCH_AFTER_MS = 1_000;
 /** A face in view gets more time to match first. */
 const SEARCH_AFTER_FACE_MS = 3_000;
 /** The owner left the picture during the call. The head has finished their move by then. */
@@ -118,7 +116,7 @@ interface Run {
   freeAt?: number;
   retryAt: number;
   /** Nobody has matched yet since the call or Follow began. The first look of that wait. */
-  waiting?: { since?: number; cut?: OwnerFaceBox | undefined };
+  waiting?: { since?: number; faceAt?: number; faces?: readonly OwnerFaceBox[] };
   starting?: Promise<void>;
   /** Turning following off takes this away, so a takeover already on its way is given back. */
   attempt?: symbol;
@@ -281,14 +279,14 @@ export function createCameraFollow(ports: CameraFollowPorts) {
     // They can match while the camera changes mode.
     if (sighting || !current.waiting) show(current, "following");
     else {
-      const { cut } = current.waiting;
+      const { faces = [] } = current.waiting;
       settle(current);
       lease.search = createOwnerSearch({
         start: angles,
         now: ports.now(),
         magnification: Math.max(1, lease.magnification),
         ...(last ? { last } : {}),
-        cut,
+        faces,
       });
     }
     void steer(current, lease).catch(() => lost(current, lease, ""));
@@ -452,15 +450,18 @@ export function createCameraFollow(ports: CameraFollowPorts) {
     held: (capturedAtMs: number) => run?.state === "searching" || capturedAtMs <= heldUntil,
 
     /** Every picture that was checked, with or without a face. */
-    look(cameraId: string, { capturedAtMs, faces, cut }: CameraLook) {
+    look(cameraId: string, { capturedAtMs, faces }: CameraLook) {
       const current = run;
       if (!current || current.cameraId !== cameraId || current.forgotten) return;
       const { lease } = current;
-      lease?.search?.look(capturedAtMs, faces, cut);
-      if (lease && faces) lease.faceAt = capturedAtMs;
+      lease?.search?.look(capturedAtMs, faces);
+      if (lease && faces.length) lease.faceAt = capturedAtMs;
       const { waiting } = current;
-      const waited = waiting ? capturedAtMs - (waiting.since ??= capturedAtMs) : 0;
-      if (waiting) waiting.cut = cut;
+      if (waiting) {
+        waiting.since ??= capturedAtMs;
+        waiting.faces = faces;
+        if (faces.length) waiting.faceAt = capturedAtMs;
+      }
       if (current.lease || current.starting || !enabled || ports.now() < current.retryAt) return;
       // The Follow button has to be there before the owner is in view.
       if (!current.state || current.state === "unavailable") {
@@ -469,7 +470,9 @@ export function createCameraFollow(ports: CameraFollowPorts) {
       } else if (
         waiting &&
         !paused(current) &&
-        waited >= (faces ? SEARCH_AFTER_FACE_MS : SEARCH_AFTER_MS)
+        waiting.since !== undefined &&
+        (capturedAtMs - waiting.since >= SEARCH_AFTER_FACE_MS ||
+          capturedAtMs - (waiting.faceAt ?? waiting.since) >= SEARCH_AFTER_MS)
       )
         begin(current, start(current));
     },

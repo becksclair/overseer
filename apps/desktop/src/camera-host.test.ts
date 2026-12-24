@@ -419,21 +419,20 @@ describe("following on a shared camera", () => {
   test("a search hears about checked pictures and keeps the session open without one", async () => {
     const { host, calls, begin, searching, posts, state } = shared();
     begin();
-    host.followLook({ cameraId: ID, capturedAtMs: 10, faces: 0 });
-    const cut = { xMin: 0.4, xMax: 0.5, yMin: 0, yMax: 0.13 };
-    host.followLook({ cameraId: ID, capturedAtMs: 10, faces: 1, cut });
-    host.followLook({ cameraId: ID, capturedAtMs: 10, faces: 1, cut: { ...cut, yMax: 9 } });
+    host.followLook({ cameraId: ID, capturedAtMs: 10, faces: [] });
+    const face = { xMin: 0.4, xMax: 0.5, yMin: 0, yMax: 0.13 };
+    host.followLook({ cameraId: ID, capturedAtMs: 10, faces: [face, face] });
     for (const bad of [
-      { cameraId: OTHER_ID, capturedAtMs: 10, faces: 0 },
-      { cameraId: ID, capturedAtMs: "10", faces: 0 },
-      { cameraId: ID, capturedAtMs: 10, faces: 0.5 },
+      { cameraId: OTHER_ID, capturedAtMs: 10, faces: [] },
+      { cameraId: ID, capturedAtMs: "10", faces: [] },
+      { cameraId: ID, capturedAtMs: 10, faces: 1 },
+      { cameraId: ID, capturedAtMs: 10, faces: [face, { ...face, yMax: 9 }] },
       null,
     ])
       host.followLook(bad);
     expect(calls.slice(1)).toEqual([
-      ["look", ID, { capturedAtMs: 10, faces: 0 }],
-      ["look", ID, { capturedAtMs: 10, faces: 1, cut }],
-      ["look", ID, { capturedAtMs: 10, faces: 1 }],
+      ["look", ID, { capturedAtMs: 10, faces: [] }],
+      ["look", ID, { capturedAtMs: 10, faces: [face, face] }],
     ]);
 
     expect(host.searching()).toBeUndefined();
@@ -443,8 +442,8 @@ describe("following on a shared camera", () => {
       ["/v1/sessions/s%201/camera/searching", 0],
     ]);
     state.connection = { ...CONNECTION, connectionEpoch: 4 };
-    host.followLook({ cameraId: ID, capturedAtMs: 20, faces: 0 });
-    expect(calls).toHaveLength(4);
+    host.followLook({ cameraId: ID, capturedAtMs: 20, faces: [] });
+    expect(calls).toHaveLength(3);
   });
 
   test("a picture on its way arrives before the search is reported", async () => {
@@ -487,7 +486,7 @@ describe("following on a shared camera", () => {
   test("an ordinary webcam is never followed", () => {
     const { host, calls, begin } = shared();
     begin(false);
-    host.followLook({ cameraId: ID, capturedAtMs: 10, faces: 0 });
+    host.followLook({ cameraId: ID, capturedAtMs: 10, faces: [] });
     host.followSighting({ cameraId: ID, sighting });
     expect(calls).toEqual([]);
   });

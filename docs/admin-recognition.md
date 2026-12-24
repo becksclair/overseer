@@ -167,28 +167,35 @@ on for 1.5 s after the third failure in a row. That needs somebody who is alone 
 
 ### Looking around at the start of a call
 
-The camera looks around for its owner when nobody matched for 2 s after it came on, or for 3 s with a
-face in view. That happens once per call, not again when the camera restarts, and once more each time
+The camera looks around for its owner when nobody was in view for 1 s after it came on, or nobody matched for 3 s with
+a face in view. That happens once per call, not again when the camera restarts, and once more each time
 the owner presses Follow. The limits are in `owner-search.ts`.
 
-- It first turns to where the owner was last found, then goes outwards at sitting height and once more
-  25° higher for somebody who stands close. It keeps to ±145° sideways and -10° to 35° up, at most
-  60° a second. About 20° right behind the camera stay out of sight.
-- It judges only pictures taken after the motors came to rest. An empty view gets about 0.3 s, a face
-  1.5 s. It turns towards a face that has not matched only when the top or bottom of the picture cuts
-  that face off, because half a face hardly ever matches. It then looks at it once as a whole.
+- It first turns past every view without a stop, which takes about 25 s for the whole room at 1x zoom. A
+  turning camera sees a face as well as a still one: in recordings from a real PIXY it found the
+  owner's face in 97 % of the pictures, both at rest and at more than 20° a second.
+- It starts where the owner was last found, or straight ahead without such a place. There and up to
+  45° to each side it looks up and down before it goes on. Then it goes around the room, at sitting
+  height first and 25° higher after that. It keeps to ±145° sideways and -10° to 35° up, at most 60° a
+  second. About 20° right behind the camera stay out of sight.
+- Where it passes a face it stops, at the nearest of those views, and compares it for up to 1.5 s. It
+  judges only pictures taken after the motors came to rest. Every face gets one such stop.
+- After that it stops at each view in turn, about 0.3 s when it is empty, for a face that was turned
+  away or blurred before.
+- It turns towards a face itself only when that face has matched, or when the top or bottom of the
+  picture cuts it off, because half a face hardly ever matches. It then looks at it once as a whole.
 - A match while the head is turning does not count, but the head turns back to look there properly.
 - Two separate matches end the search, both good enough to give someone the mark. Following then goes
   on with the same lease.
-- One round takes 30 to 45 s in an empty room, and 60 s at most when other people are in view. The
-  camera then returns to where it was, and to Tracking if that was on. A match still starts following
-  after that. At 2x zoom the time runs out before the higher row is finished.
+- A round without a match takes just under 60 s. The camera then returns to where it was, and to
+  Tracking if that was on. A match still starts following after that. The time runs out before the
+  second time around is finished, sooner the more the picture is zoomed in.
 - Something in the way can stop the head, like a cable. The search then looks around from that place, leaves
   out the views behind it and goes on. Following does the same and keeps to the side it can reach.
-- Everything that ends following ends a search too, wherever the camera points. A hand that takes the
-  head back from where it was, or holds it against both directions, counts as manual control.
-- It looks at each view once. Somebody who has their back turned in that second is missed until they
-  press Follow. A face also needs about 43 pixels of width in the picture. Someone 4.5 m away has 23.
+- Everything that ends following ends a search too, wherever the camera points. A hand counts as manual
+  control when it takes the head back from where it was, holds it against both directions or where it
+  had passed before, or turns it faster than its motors can. A real head stayed under 75° a second.
+- Somebody who has their back turned each time the camera comes by is missed until they press Follow. A face also needs about 43 pixels of width in the picture. Someone 4.5 m away has 23.
 
 No picture taken during a search leaves the computer: not to the voice model, not to the daemon. The
 main process marks every one as held, also when it arrives later, and sends no identity hints. The
