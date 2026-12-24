@@ -5,6 +5,7 @@ import { loadBundledPersonas, PersonaRegistry } from "@overseer/personas";
 import { DEFAULT_VOICE_SETTINGS } from "@overseer/protocol";
 import {
   formatInstantConnectBindingMarker,
+  LiveCreditsExhausted,
   LiveSessionRateLimit,
   OpenAiLiveGateway,
   type FunctionCall,
@@ -311,6 +312,7 @@ describe("Control daemon Instant Connect wiring", () => {
     "late warm",
     "before admission",
     "rate limited callback",
+    "out of credits callback",
     "busy cancellation",
     "unconfirmed direct",
     "unconfirmed replacement",
@@ -331,6 +333,8 @@ describe("Control daemon Instant Connect wiring", () => {
             creates++;
             if (mode === "rate limited callback" && creates === 2)
               throw new LiveSessionRateLimit("30");
+            if (mode === "out of credits callback" && creates === 2)
+              throw new LiveCreditsExhausted();
             if (mode === "busy cancellation" || mode.startsWith("unconfirmed")) {
               throw Object.assign(new Error("provider cleanup pending"), {
                 code: "provider-hangup-unconfirmed",
@@ -465,14 +469,17 @@ describe("Control daemon Instant Connect wiring", () => {
           voice: { providerSessionCount: mode === "replacement" ? 2 : 1 },
         },
       });
-      if (mode === "rate limited callback") {
+      if (mode === "rate limited callback" || mode === "out of credits callback") {
         const callback = crypto.randomUUID();
         const refused = await post("calls", {
           sdp: offer.sdp,
           dcid: 4,
           desktopAttemptId: callback,
         });
-        expect(refused.status).toBe(429);
+        const limited = mode === "rate limited callback";
+        expect(refused.status).toBe(limited ? 429 : 402);
+        const { error } = (await refused.json()) as { error: { message: string } };
+        expect(error.message).toContain(limited ? "rate limited" : "out of credits");
         const cleanup = await end({ desktopAttemptId: callback });
         expect(cleanup.status).toBe(200);
         expect(await cleanup.json()).toEqual({ closed: false });

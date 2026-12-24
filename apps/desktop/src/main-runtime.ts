@@ -119,6 +119,7 @@ import {
   btwCancelCommandSchema,
   isSafePluginAuthorizationUrl,
   marketplaceIdSchema,
+  OPENAI_OUT_OF_CREDITS,
   OPENAI_WEBRTC_DATA_CHANNEL_ID,
   operatorModelChoiceSchema,
   PhoneDecisionReplyRequestSchema,
@@ -2843,6 +2844,8 @@ ipcMain.handle("openai-create-call", async (event, sdp, dcid, options) => {
           : "call response could not be read",
     };
   }
+  if (response.status === 402)
+    return { available: false, rateLimited: true, reason: OPENAI_OUT_OF_CREDITS };
   if (response.status === 429) {
     const seconds = response.headers.get("retry-after");
     return {

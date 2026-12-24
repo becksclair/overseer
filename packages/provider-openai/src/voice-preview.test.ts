@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import type { VoiceLocale } from "@overseer/protocol";
-import { LiveSessionRateLimit } from "./live-session-rate-limit.ts";
+import { LiveCreditsExhausted, LiveSessionRateLimit } from "./live-session-rate-limit.ts";
 import { generateOpenAiVoicePreview } from "./voice-preview.ts";
 
 const LINES: Record<VoiceLocale, string> = {
@@ -243,6 +243,12 @@ test("provider errors keep the code and drop the message", async () => {
 test("reports a provider rate limit as the shared error", async () => {
   const live = provider((send) => send({ type: "error", error: { code: "rate_limit_exceeded" } }));
   expect(await failure(preview(live.url))).toBeInstanceOf(LiveSessionRateLimit);
+});
+
+test("reports an account without credits as such", async () => {
+  const error = { type: "insufficient_quota", code: "credit_balance_exhausted" };
+  const live = provider((send) => send({ type: "error", error }));
+  expect(await failure(preview(live.url))).toBeInstanceOf(LiveCreditsExhausted);
 });
 
 test("a refused connection does not leak the key", async () => {

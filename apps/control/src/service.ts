@@ -35,6 +35,7 @@ import {
 } from "@overseer/protocol";
 import {
   isValidWebRtcSdp,
+  LiveCreditsExhausted,
   LiveSessionRateLimit,
   sanitizeInstantConnectDetail,
 } from "@overseer/provider-openai";
@@ -3972,6 +3973,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return errorResponse("invalid_request", "Voice unavailable for this persona");
           return privateJson(sample);
         } catch (error) {
+          if (error instanceof LiveCreditsExhausted)
+            return errorResponse("out_of_credits", error.message, 402);
           if (error instanceof LiveSessionRateLimit)
             return errorResponse(
               "rate_limited",
@@ -5236,6 +5239,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
         } catch (error) {
           if (error instanceof RequestBodyTooLarge)
             return errorResponse("invalid_request", "OpenAI call request is too large", 413);
+          // The phones' native bridge passes on only the status.
+          if (error instanceof LiveCreditsExhausted)
+            return errorResponse("out_of_credits", error.message, 402);
           if (error instanceof LiveSessionRateLimit) {
             const response = errorResponse("rate_limited", error.message, 429);
             if (error.retryAfterSeconds !== undefined)

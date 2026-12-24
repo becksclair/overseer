@@ -63,10 +63,14 @@ import {
 import type { DesktopPhrase } from "./desktop-phrases.ts";
 export type { DesktopPhrase } from "./desktop-phrases.ts";
 import { OpenAiLiveForkClient, LiveForkError } from "./live-fork.ts";
-import { LiveSessionRateLimit } from "./live-session-rate-limit.ts";
+import {
+  LiveCreditsExhausted,
+  LiveSessionRateLimit,
+  liveSessionRefusal,
+} from "./live-session-rate-limit.ts";
 import { withSpokenCodes } from "./spoken-codes.ts";
 export { withSpokenCodes };
-export { LiveSessionRateLimit };
+export { LiveCreditsExhausted, LiveSessionRateLimit };
 export {
   evaluateForkEligibility,
   DEFAULT_DROP_RECOVERY_MAX_AGE_MS,
@@ -1242,9 +1246,8 @@ async function postLiveOffer(
       signal: transport.signal,
     });
     if (!response.ok) {
+      if (response.status === 429) throw await liveSessionRefusal(response);
       await response.body?.cancel().catch(() => {});
-      if (response.status === 429)
-        throw new LiveSessionRateLimit(response.headers.get("retry-after"));
       throw new Error(`Live session creation HTTP ${response.status}`);
     }
     readingAnswer = true;
@@ -2071,7 +2074,11 @@ export class OpenAiLiveGateway {
             fork.store === false || (fork.model !== undefined && fork.model !== OPENAI_LIVE_MODEL),
         };
       } catch (error) {
-        if (error instanceof LiveForkError && error.cause instanceof LiveSessionRateLimit)
+        if (
+          error instanceof LiveForkError &&
+          (error.cause instanceof LiveSessionRateLimit ||
+            error.cause instanceof LiveCreditsExhausted)
+        )
           throw error.cause;
         signal.throwIfAborted();
         // Only a definitive provider refusal permits a second offer. A lost response
@@ -2391,7 +2398,7 @@ export class OpenAiLiveGateway {
       // A failed POST may echo its input. Neither the log nor a client-visible error
       // should ever carry the private offer, even if the provider included it verbatim.
       const failure =
-        recall && !(error instanceof LiveSessionRateLimit)
+        recall && !(error instanceof LiveSessionRateLimit || error instanceof LiveCreditsExhausted)
           ? new Error("Private voice handoff failed")
           : error;
       this.diagnose(input, "call.failed", { error: failure });

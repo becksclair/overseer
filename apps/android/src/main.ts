@@ -125,7 +125,7 @@ import {
   renderAndroidPhoneLineSettings,
 } from "./phone-line-settings.ts";
 import { PhoneLineController } from "./phone-line-controller.ts";
-import { AndroidVoiceLifecycle } from "./voice-lifecycle.ts";
+import { AndroidVoiceLifecycle, voiceRefusal } from "./voice-lifecycle.ts";
 import {
   coordinateStartupAssistantLaunch,
   coordinateWarmAssistantResume,
@@ -2475,7 +2475,9 @@ async function startOpenAiMedia(
               },
               isCurrent,
             )
-          : post();
+          : post().catch((error: unknown) => {
+              throw voiceRefusal(error) ?? error;
+            });
       },
     },
     undefined,

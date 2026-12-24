@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { AndroidVoiceLifecycle } from "./voice-lifecycle.ts";
+import { AndroidVoiceLifecycle, voiceRefusal } from "./voice-lifecycle.ts";
 
 for (const leg of ["enter", "exit", "recall", "recovery"]) {
   test(`${leg}: a native 429 fences replacement and recovery before teardown`, async () => {
@@ -38,6 +38,25 @@ for (const leg of ["enter", "exit", "recall", "recovery"]) {
     expect(call.phase).toBe("idle");
   });
 }
+
+test("no credits also ends a replacement, and says what helps", async () => {
+  const call = new AndroidVoiceLifecycle(() => {});
+  let stopped: Error | undefined;
+  const refused = call.signalReplacement(
+    0,
+    async () => {
+      throw Object.assign(new Error("private-sdp"), { code: "HTTP_402" });
+    },
+    (reason) => (stopped = reason),
+    () => true,
+  );
+  await expect(refused).rejects.toThrow("out of credits");
+  expect(stopped?.message).toContain("top it up");
+  expect(voiceRefusal({ code: "HTTP_429" })?.message).toBe(
+    "Voice rate limit reached. Try again later.",
+  );
+  expect(voiceRefusal({ code: "HTTP_500" })).toBeUndefined();
+});
 
 test("a transient error stays retryable and a stale 429 cannot stop a new call", async () => {
   const call = new AndroidVoiceLifecycle(() => {});
