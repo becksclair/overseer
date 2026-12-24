@@ -170,7 +170,6 @@ import {
   PhoneErrandStore,
   migrateSkyPhoneErrands,
   rebuildPhoneInbox,
-  purgePhoneErrandsForSession,
 } from "./phone-errand-store.ts";
 import { migrateTaskEffortChoices } from "./task-effort-choice.ts";
 import { BrainTranscriptStore, migrateBrainSchema } from "./brain-transcript-store.ts";
@@ -8334,7 +8333,7 @@ export class Ledger {
       purgeSessionPlans(this.database, expected.session_id);
       purgeCallEpisodes(this.database, expected.session_id);
       purgeContextPointers(this.database, expected.session_id);
-      purgePhoneErrandsForSession(this.database, expected.session_id);
+      this.phoneErrands.purgeSession(expected.session_id);
       this.database
         .query(`
           INSERT INTO deletion_tombstones (

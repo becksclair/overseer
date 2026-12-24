@@ -995,20 +995,23 @@ export class PhoneErrandStore {
           errandId,
         );
 
+      let retired = 0;
       if (["confirmed", "cancelled", "failed", "declined"].includes(merged.state)) {
-        this.#database
+        retired += this.#database
           .query(
             "UPDATE phone_decision_cards SET state = 'superseded' WHERE errand_id = ? AND state = 'pending'",
           )
-          .run(errandId);
+          .run(errandId).changes;
       }
       // A question from one venue, answered or not, says nothing about the next one.
       if (merged.normalizedPhone !== existing.normalizedPhone)
-        this.#database
+        retired += this.#database
           .query(
             "UPDATE phone_decision_cards SET state = 'superseded' WHERE errand_id = ? AND state IN ('pending', 'answered')",
           )
-          .run(errandId);
+          .run(errandId).changes;
+      // A phone that shows the question takes it down.
+      if (retired) this.#inboxChanged();
       this.#errandChanged(merged.originatingSessionId, merged.errandId);
       return merged;
     });
@@ -1836,6 +1839,12 @@ export class PhoneErrandStore {
       this.#inboxChanged();
       return effectiveItem;
     });
+  }
+
+  /** The owner deleted this conversation, and with it what it left in the inbox. */
+  purgeSession(sessionId: string): void {
+    purgePhoneErrandsForSession(this.#database, sessionId);
+    this.#inboxChanged();
   }
 
   /** Only remove the review copy, never cancel an errand or consume a pending decision. */
