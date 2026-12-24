@@ -8,8 +8,12 @@ import { setTimeout as delay } from "node:timers/promises";
 
 function installPageStandIns() {
   class Channel extends EventTarget {
-    readyState = "open";
+    readyState = "connecting";
     send() {}
+    open() {
+      this.readyState = "open";
+      this.dispatchEvent(new Event("open"));
+    }
     close() {
       this.readyState = "closed";
     }
@@ -17,7 +21,7 @@ function installPageStandIns() {
   class Peer extends EventTarget {
     localDescription = { type: "offer", sdp: "v=0\r\n" };
     createDataChannel() {
-      return (window.qaVoiceChannel = new Channel());
+      return (window.qaVoiceChannel = this.channel = new Channel());
     }
     addTrack(track) {
       if (track.kind === "audio") window.qaVoiceTrack = track;
@@ -29,7 +33,9 @@ function installPageStandIns() {
       return { type: "offer", sdp: "v=0\r\n" };
     }
     async setLocalDescription() {}
-    async setRemoteDescription() {}
+    async setRemoteDescription() {
+      if (!window.qaHoldChannel) this.channel.open();
+    }
     close() {}
   }
   window.RTCPeerConnection = Peer;
@@ -39,15 +45,16 @@ function installMainStandIns({ ipcMain }, fixtures) {
   const requests = (globalThis.analysisRequests = []);
   ipcMain.removeHandler("openai-create-call");
   globalThis.swapAttempts = 0;
-  ipcMain.handle("openai-create-call", () =>
-    ++globalThis.swapAttempts === 1
+  ipcMain.handle("openai-create-call", async () => {
+    await globalThis.callGate;
+    return ++globalThis.swapAttempts === 1
       ? { available: true, answerSdp: "v=0\r\n" }
       : {
           available: false,
           reason: "Voice rate limit reached. Try again later.",
           rateLimited: true,
-        },
-  );
+        };
+  });
   ipcMain.removeHandler("openai-end-call");
   ipcMain.handle("openai-end-call", () => ({ available: true, body: { closed: true } }));
   ipcMain.removeHandler("openai-set-analysis-mode");
@@ -57,6 +64,8 @@ function installMainStandIns({ ipcMain }, fixtures) {
   const actions = (globalThis.analysisActions = []);
   ipcMain.handle("openai-set-analysis-mode", ({ sender }, request) => {
     requests.push(request);
+    if (globalThis.refuseAnalysis)
+      return { available: false, reason: "Private analysis needs recording off." };
     globalThis.taskEvent = (type, payload, sequence) =>
       sender.send(
         "control-message",
@@ -150,7 +159,7 @@ export async function proveAnalysisMode({ app, page, selectQaSession, useTheme }
     await page.locator('.voice-stage[data-halo-layout="full"]').waitFor();
   }
 
-  // Before call starts: toggle and banner are hidden.
+  // A narrow window keeps its header clear until a call runs.
   assert.equal(await page.locator("#analysis-mode-toggle").isVisible(), false);
   assert.equal(await page.locator("#analysis-mode-banner").isVisible(), false);
 
@@ -475,8 +484,125 @@ export async function proveAnalysisMode({ app, page, selectQaSession, useTheme }
   });
   assert.equal(await app.evaluate(() => globalThis.swapAttempts), 2);
 
+  await proveAnalysisStart({ app, page, useTheme });
   await writeFile(
     "test-results/analysis-mode.json",
     JSON.stringify({ ok: true, requests: recorded }, null, 2),
   );
+}
+
+/** Between calls, the wide header's Analysis button starts a call that opens in Analysis. */
+async function proveAnalysisStart({ app, page, useTheme }) {
+  const toggle = page.locator("#analysis-mode-toggle");
+  const voice = page.locator("#start-session");
+  const companion = page.locator("#analysis-companion-root");
+  const set = (values) => app.evaluate((_, next) => Object.assign(globalThis, next), values);
+  const sent = () => app.evaluate(() => globalThis.analysisRequests.length);
+  const active = () => page.evaluate(() => document.documentElement.dataset.analysisMode);
+  const holdCall = () =>
+    app.evaluate(() => {
+      globalThis.callGate = new Promise((resolve) => {
+        globalThis.openCallGate = resolve;
+      });
+    });
+  const connect = () => app.evaluate(() => globalThis.openCallGate());
+  const idle = async () => {
+    await voice.filter({ hasText: "Start voice" }).waitFor();
+    await page.locator("#analysis-mode-toggle[data-idle]:enabled").waitFor({ timeout: 5_000 });
+  };
+  const inCall = () =>
+    page.locator("#analysis-mode-toggle:not([data-idle]):enabled").waitFor({ timeout: 5_000 });
+  const ordinaryCall = async () => {
+    const before = await sent();
+    await set({ swapAttempts: 0 });
+    await voice.click();
+    await inCall();
+    await delay(300);
+    assert.equal(await active(), undefined, "An old tap opened Analysis in a later call");
+    assert.equal(await sent(), before);
+    await voice.click();
+    await idle();
+  };
+
+  await (await app.browserWindow(page)).evaluate((window) => window.setSize(1194, 834));
+  await page.locator('html[data-shell="wide"]').waitFor();
+  await idle();
+  for (const theme of ["light", "dark"]) {
+    await useTheme(page, theme);
+    await delay(250);
+    await page.screenshot({ path: `test-results/analysis-idle-${theme}.png` });
+  }
+
+  await holdCall();
+  const attempts = () => app.evaluate(() => globalThis.swapAttempts);
+  const tried = await attempts();
+  await toggle.click();
+  await page.locator("#analysis-mode-toggle[aria-busy]:disabled").waitFor({ timeout: 5_000 });
+  await connect();
+  await idle();
+  assert.equal(await attempts(), tried + 1, "The idle Analysis button did not place a call");
+  await page
+    .getByText("Voice rate limit reached. Try again later.", { exact: true })
+    .last()
+    .waitFor({ timeout: 5_000 });
+  await ordinaryCall();
+
+  await holdCall();
+  await set({ swapAttempts: 0 });
+  await toggle.click();
+  await page.locator("#analysis-mode-toggle[aria-busy]:disabled").waitFor();
+  await voice.filter({ hasText: "End voice" }).click();
+  await connect();
+  await idle();
+  await ordinaryCall();
+
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await holdCall();
+  await set({ swapAttempts: 0 });
+  const before = await sent();
+  await toggle.click();
+  await page.locator("#analysis-mode-toggle[aria-busy]:disabled").waitFor();
+  assert.equal(await page.locator("#settings-panel").isVisible(), false);
+  for (const theme of ["light", "dark"]) {
+    await useTheme(page, theme);
+    await delay(250);
+    await page.screenshot({ path: `test-results/analysis-connecting-${theme}.png` });
+  }
+  // Analysis replaces the first connection, which must open first to release the microphone.
+  await page.evaluate(() => (window.qaHoldChannel = true));
+  await connect();
+  await delay(500);
+  assert.equal(await sent(), before, "Analysis replaced a connection that was still opening");
+  await page.locator("#analysis-mode-toggle[aria-busy]:disabled").waitFor({ timeout: 1_000 });
+  await page.evaluate(() => {
+    window.qaHoldChannel = false;
+    window.qaVoiceChannel.open();
+  });
+  const collapse = companion.getByRole("button", { name: "Collapse diagnostic console" });
+  await collapse.waitFor({ timeout: 5_000 });
+  assert.equal(await active(), "true");
+  assert.equal(await sent(), before + 1);
+  await collapse.click();
+  await page.locator("#analysis-mode-banner").waitFor({ timeout: 5_000 });
+  await delay(900);
+  for (const theme of ["light", "dark"]) {
+    await useTheme(page, theme);
+    await delay(250);
+    await page.screenshot({ path: `test-results/analysis-started-${theme}.png` });
+  }
+  await voice.click();
+  await idle();
+  await ordinaryCall();
+
+  await set({ swapAttempts: 0, refuseAnalysis: true });
+  await toggle.click();
+  const refusal = page.getByText("Private analysis needs recording off.", { exact: true });
+  await refusal.last().waitFor({ timeout: 5_000 });
+  await inCall();
+  assert.equal(await active(), undefined);
+  assert.equal(await voice.innerText(), "End voice", "The call stays when Analysis is refused");
+  await page.screenshot({ path: "test-results/analysis-refused.png" });
+  await set({ refuseAnalysis: false });
+  await voice.click();
+  await idle();
 }

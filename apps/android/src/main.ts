@@ -776,6 +776,20 @@ const analysisMode = createAnalysisModeController(
     onInspectToggle() {
       analysisCompanion.toggleExpanded();
     },
+    onStartCall() {
+      closePanel();
+      const blocker = lifecycleBusy
+        ? "Overseer is still finishing something. Try Analysis again in a moment."
+        : voiceCall.phase === "ending"
+          ? "The last call is still ending. Try Analysis again in a moment."
+          : undefined;
+      if (blocker) {
+        showError(new Error(blocker));
+        return false;
+      }
+      if (voiceCall.phase === "idle") toggleVoice();
+      return true;
+    },
     async onEnter() {
       if (
         voiceCall.phase !== "active" ||
@@ -851,6 +865,7 @@ function onVoicePhaseChanged() {
   renderActivity();
   renderConnectionBadge();
   const running = voiceCall.phase === "active" && !mediaRecovery;
+  if (voiceCall.phase === "idle" || voiceCall.phase === "ending") analysisMode.dropPendingEntry();
   analysisMode.setCallRunning(running);
   if (!running) {
     analysisCompanion.clear({ resetConnection: true });
@@ -2458,11 +2473,12 @@ const analysisSwapQueue = createAnalysisModeSwapQueue({
     }
     throw lastError ?? new Error("Analysis mode swap failed");
   },
-  onError(error) {
+  onError(error, { mode }) {
     const callId = activeOpenAiCallId;
     const generation = activeOpenAiGeneration;
-    if (callId && armMediaRecoveryAfterSwap(generation, callId)) return;
-    showError(error);
+    const recovering = callId !== undefined && armMediaRecoveryAfterSwap(generation, callId);
+    // Recovery keeps the call but not Analysis, so say why it closed.
+    if (!recovering || mode === "enter") showError(error);
   },
 });
 

@@ -4,8 +4,30 @@ import { FakeElement as MockElement } from "@overseer/test-support";
 
 const make = () => new MockElement() as unknown as HTMLButtonElement;
 
+function idleHarness(options: { canStart?: boolean; onEnter?: () => Promise<void> } = {}) {
+  const toggleButton = make();
+  const calls: string[] = [];
+  const controller = createAnalysisModeController(
+    { root: make(), pill: make(), toggleButton, showWhenIdle: true },
+    {
+      onStartCall: () => {
+        calls.push("start");
+        return options.canStart ?? true;
+      },
+      onEnter: () => {
+        calls.push("enter");
+        return options.onEnter?.();
+      },
+      onExit: () => {
+        calls.push("exit");
+      },
+    },
+  );
+  return { calls, controller, toggleButton };
+}
+
 describe("createAnalysisModeController inspect toggle integration", () => {
-  test("a persistent toggle stays visible without allowing analysis between calls", async () => {
+  test("a persistent toggle stays visible when the client cannot start calls", async () => {
     const toggleButton = make();
     let entries = 0;
     const controller = createAnalysisModeController(
@@ -29,6 +51,83 @@ describe("createAnalysisModeController inspect toggle integration", () => {
     expect(toggleButton.hidden).toBe(false);
     expect(toggleButton.disabled).toBe(true);
     controller.dispose();
+  });
+
+  describe("starting from an idle toggle", () => {
+    test("starts one call, shows it is working and enters when the call runs", async () => {
+      const { calls, controller, toggleButton } = idleHarness();
+      expect(toggleButton.disabled).toBe(false);
+      expect(toggleButton.dataset.idle).toBe("true");
+
+      await controller.toggle();
+      expect(calls).toEqual(["start"]);
+      expect(toggleButton.disabled).toBe(true);
+      expect(toggleButton.getAttribute("aria-busy")).toBe("true");
+      expect(toggleButton.dataset.idle).toBeUndefined();
+
+      await controller.toggle();
+      // The mobile client reports each connecting phase as a call that is not running yet.
+      controller.setCallRunning(false);
+      expect(calls).toEqual(["start"]);
+      expect(controller.getState().busy).toBe(true);
+
+      controller.setCallRunning(true);
+      await Bun.sleep(0);
+      expect(calls).toEqual(["start", "enter"]);
+      expect(controller.getState()).toEqual({ active: true, callRunning: true, busy: false });
+      expect(toggleButton.getAttribute("aria-busy")).toBeNull();
+    });
+
+    test("a dropped request never opens Analysis in a later call", async () => {
+      const { calls, controller, toggleButton } = idleHarness();
+      await controller.toggle();
+      controller.dropPendingEntry();
+      expect(toggleButton.disabled).toBe(false);
+      expect(toggleButton.dataset.idle).toBe("true");
+
+      controller.setCallRunning(true);
+      await Bun.sleep(0);
+      expect(calls).toEqual(["start"]);
+      expect(controller.getState().active).toBe(false);
+    });
+
+    test("a request ends with the call that used it", async () => {
+      const { calls, controller } = idleHarness();
+      await controller.toggle();
+      controller.setCallRunning(true);
+      await Bun.sleep(0);
+      controller.setCallRunning(false);
+      controller.setCallRunning(true);
+      await Bun.sleep(0);
+      expect(calls).toEqual(["start", "enter"]);
+      expect(controller.getState().active).toBe(false);
+    });
+
+    test("a call that cannot start leaves the toggle ready", async () => {
+      const { controller, toggleButton } = idleHarness({ canStart: false });
+      await controller.toggle();
+      expect(toggleButton.disabled).toBe(false);
+      controller.setCallRunning(true);
+      await Bun.sleep(0);
+      expect(controller.getState().active).toBe(false);
+    });
+
+    test("a refused entry keeps the call and allows another try", async () => {
+      const { controller, toggleButton } = idleHarness({
+        onEnter: () => Promise.reject(new Error("refused")),
+      });
+      await controller.toggle();
+      controller.setCallRunning(true);
+      await Bun.sleep(0);
+      expect(controller.getState()).toEqual({ active: false, callRunning: true, busy: false });
+      expect(toggleButton.disabled).toBe(false);
+    });
+
+    test("the shortcut still needs a call", () => {
+      const { calls, controller } = idleHarness();
+      expect(controller.handleKeydown({ key: "a", shiftKey: true, metaKey: true })).toBe(false);
+      expect(calls).toEqual([]);
+    });
   });
 
   test("manages inspectButton disabled/aria-expanded state and routes clicks only while active", () => {

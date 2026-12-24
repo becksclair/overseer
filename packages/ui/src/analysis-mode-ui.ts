@@ -61,7 +61,7 @@ export interface AnalysisModeElements {
   root: HTMLElement; // e.g. document.documentElement (sets data-analysis-mode)
   pill: HTMLElement; // active ANALYSIS MODE status banner/pill
   toggleButton: HTMLButtonElement; // toggle enter/exit button
-  /** A persistent navigation control can show the unavailable state between calls. */
+  /** Keeps the toggle in place between calls. */
   showWhenIdle?: boolean;
   inspectButton?: HTMLButtonElement; // optional expand/collapse button for visual companion
   exitButton?: HTMLButtonElement; // explicit Exit button inside pill
@@ -70,6 +70,11 @@ export interface AnalysisModeElements {
 }
 
 export interface AnalysisModeCallbacks {
+  /**
+   * Start a voice call, or join one that is still connecting. Analysis opens once it runs.
+   * Return false after telling the user why a call cannot start.
+   */
+  onStartCall?: () => boolean;
   onEnter: () => Promise<void> | void;
   onExit: (options: { forget: boolean }) => Promise<void> | void;
   onInspectToggle?: () => void;
@@ -79,6 +84,8 @@ export interface AnalysisModeController {
   getState(): AnalysisModeUiState;
   setActive(active: boolean): void;
   setCallRunning(running: boolean): void;
+  /** The call that was going to open Analysis failed or ended. Later calls start normally. */
+  dropPendingEntry(): void;
   setCompanionExpanded(expanded: boolean): void;
   toggle(): Promise<void>;
   /** Leave Analysis Mode from another control. Rejects when the call refuses the change. */
@@ -96,6 +103,7 @@ export function createAnalysisModeController(
   const state: AnalysisModeUiState = { active: false, callRunning: false, busy: false };
   let companionExpanded = false;
   let callEpoch = 0;
+  let pendingEntry = false;
 
   const announce = (message: string) => {
     if (liveRegion) liveRegion.textContent = message;
@@ -117,14 +125,18 @@ export function createAnalysisModeController(
     pill.hidden = !active;
 
     toggleButton.hidden = !callRunning && !elements.showWhenIdle;
-    toggleButton.disabled = !callRunning || busy;
+    toggleButton.disabled = busy || (!callRunning && !callbacks.onStartCall);
+    if (!callRunning && !busy) toggleButton.dataset.idle = "true";
+    else delete toggleButton.dataset.idle;
     toggleButton.setAttribute("aria-pressed", String(active));
     toggleButton.setAttribute("aria-label", active ? "Exit analysis" : "Analysis");
-    toggleButton.title = !callRunning
-      ? "Analysis is available during a supported voice call"
-      : active
-        ? "Exit Analysis Mode"
-        : "Enter Analysis Mode";
+    toggleButton.title = pendingEntry
+      ? "Analysis opens when the call connects"
+      : !callRunning
+        ? "Open Analysis Mode in a voice call"
+        : active
+          ? "Exit Analysis Mode"
+          : "Enter Analysis Mode";
     toggleButton.dataset.state = active ? "active" : "inactive";
     if (busy) toggleButton.setAttribute("aria-busy", "true");
     else toggleButton.removeAttribute("aria-busy");
@@ -166,11 +178,34 @@ export function createAnalysisModeController(
       state.active = false;
       announce("Analysis mode exited.");
     }
+    if (running && pendingEntry) {
+      pendingEntry = false;
+      state.busy = false;
+      if (!state.active) void toggle().catch(() => undefined);
+    }
     render();
   };
 
+  const dropPendingEntry = () => {
+    if (!pendingEntry) return;
+    pendingEntry = false;
+    state.busy = false;
+    announce("");
+    render();
+  };
+
+  const enterWithCall = () => {
+    if (!callbacks.onStartCall) return;
+    pendingEntry = true;
+    state.busy = true;
+    announce("Connecting. Analysis opens with the call.");
+    render();
+    if (!callbacks.onStartCall()) dropPendingEntry();
+  };
+
   const toggle = async () => {
-    if (state.busy || !state.callRunning) return;
+    if (state.busy) return;
+    if (!state.callRunning) return enterWithCall();
     const startedEpoch = callEpoch;
     state.busy = true;
     render();
@@ -245,6 +280,7 @@ export function createAnalysisModeController(
     getState: () => ({ ...state }),
     setActive,
     setCallRunning,
+    dropPendingEntry,
     setCompanionExpanded,
     toggle,
     exit: ({ forget }) => exitWith(forget),

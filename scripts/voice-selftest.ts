@@ -63,6 +63,7 @@
  *   --speech-eagerness <v> GPT-Live reply pacing: low, medium, or high
  *   --brain-effort <v>     the Brain's reasoning effort (default: a fresh install's, which is low)
  *   --analysis-evidence    capture companion IDs, routes, counts and timing for scripted QA only
+ *   --start-in-analysis    begin the call from the idle Analysis button instead of Start voice
  *   --with-brain           load allowlisted Brain/Fireworks/OpenAI credentials from
  *                          ~/.overseer/daemon.env into the isolated selftest daemon (never DB,
  *                          Hindsight, public origin, or tokens) so Analysis Brain queries work
@@ -274,6 +275,7 @@ export type VoiceSelftestOptions = {
   brainEffort: BrainEffort | undefined;
   withBrain: boolean;
   analysisEvidence: boolean;
+  startInAnalysis: boolean;
   /** Keep the Brain's messages, token usage and timings from the scratch ledger and log. */
   brainEvidence: boolean;
   sessionChannel: SessionChannel | undefined;
@@ -349,6 +351,7 @@ export function parseVoiceSelftestOptions(argv: string[], guided = false): Voice
       argument === "--owner-bypass" ||
       argument === "--no-live-context" ||
       argument === "--analysis-evidence" ||
+      argument === "--start-in-analysis" ||
       argument === "--with-brain" ||
       argument === "--brain-evidence" ||
       argument === "--partner-answer-loss" ||
@@ -557,6 +560,7 @@ export function parseVoiceSelftestOptions(argv: string[], guided = false): Voice
     brainEffort,
     withBrain: flags.has("--with-brain"),
     analysisEvidence: flags.has("--analysis-evidence"),
+    startInAnalysis: flags.has("--start-in-analysis"),
     brainEvidence: flags.has("--brain-evidence"),
     sessionChannel,
     callerNumber,
@@ -2926,7 +2930,7 @@ export async function placeCall(
       window.__selftestErrors = [];
       window.addEventListener("error", (event) => window.__selftestErrors.push(String(event.error ?? event.message)));
       window.addEventListener("unhandledrejection", (event) => window.__selftestErrors.push(String(event.reason)));
-      document.querySelector("#start-session").click();
+      document.querySelector("${selected.startInAnalysis ? "#analysis-mode-toggle" : "#start-session"}").click();
     })()`);
     await until("the call to connect", 30_000, async () =>
       (await snapshot()).activity === "listening" ? true : undefined,
