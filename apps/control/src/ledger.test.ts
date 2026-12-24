@@ -5491,3 +5491,62 @@ test("upgrading a schema 71 ledger adds the owner card without disturbing WhatsA
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+const shown = (ledger: Ledger) =>
+  ledger.database
+    .query("SELECT device_id, entry_key FROM phone_inbox_notifications ORDER BY device_id")
+    .all();
+
+test("schema 79 keeps what each phone has shown and lets the desktop app report too", () => {
+  const dir = mkdtempSync(join(tmpdir(), "overseer-ledger-v79-"));
+  const path = join(dir, "ledger.sqlite");
+  const deviceId = "11111111-1111-4111-8111-111111111111";
+  const desktop = "desktop:22222222-2222-4222-8222-222222222222";
+  const add =
+    "INSERT INTO phone_inbox_notifications VALUES (?, 'item:one', '2026-12-24T05:00:00Z')";
+  try {
+    const initial = new Ledger(path);
+    try {
+      const { payload } = initial.createAndroidEnrollmentTicket({
+        origin: "https://lab.invalid/",
+        displayName: "S26",
+      });
+      initial.enrollAndroidDevice({
+        ticket: JSON.parse(payload).ticket,
+        displayName: "S26",
+        credential: "a".repeat(43),
+        deviceId,
+      });
+      // The table as schema 78 had it.
+      initial.database.exec(`
+        DROP TABLE phone_inbox_notifications;
+        CREATE TABLE phone_inbox_notifications (
+          device_id TEXT NOT NULL REFERENCES android_devices(device_id) ON DELETE CASCADE,
+          entry_key TEXT NOT NULL,
+          posted_at TEXT NOT NULL,
+          PRIMARY KEY (device_id, entry_key)
+        ) STRICT;
+        PRAGMA user_version = 78;
+      `);
+      initial.database.query(add).run(deviceId);
+      expect(() => initial.database.query(add).run(desktop)).toThrow();
+    } finally {
+      initial.close();
+    }
+
+    const migrated = new Ledger(path);
+    try {
+      migrated.database.query(add).run(desktop);
+      expect(shown(migrated)).toEqual([
+        { device_id: deviceId, entry_key: "item:one" },
+        { device_id: desktop, entry_key: "item:one" },
+      ]);
+      migrated.revokeAndroidDevice(deviceId);
+      expect(shown(migrated)).toEqual([{ device_id: desktop, entry_key: "item:one" }]);
+    } finally {
+      migrated.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

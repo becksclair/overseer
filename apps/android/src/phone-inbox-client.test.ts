@@ -486,7 +486,7 @@ describe("Android private phone inbox wiring", () => {
     expect(main).toContain("thread.identity.recipientId === `android:${androidDeviceId}`");
     expect(main).toContain("hasAttachments: () => selectedFiles.size > 0");
     expect(main).toContain('thread.identity.owner !== "android"');
-    expect(main).toContain("if (isIPad || !enrolled || suspended || !thread.ready");
+    expect(main).toContain("if (!enrolled || suspended || !thread.ready");
     expect(main).toContain('deactivatePhoneInbox("Control disconnected.")');
     expect(main).toContain(
       'deactivatePhoneInbox("Phone inbox authorization lost.", { clearNotifications: true })',

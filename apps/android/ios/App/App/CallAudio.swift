@@ -110,6 +110,11 @@ final class CallAudio: CAPPlugin, CAPBridgedPlugin {
     }
   }
 
-  @objc func offerNotifications(_ call: CAPPluginCall) { call.resolve() }
+  @objc func offerNotifications(_ call: CAPPluginCall) {
+    Task { @MainActor in
+      await OwnerAlerts.shared.offer()
+      call.resolve()
+    }
+  }
   @objc func setOutputMenuOpen(_ call: CAPPluginCall) { call.resolve() }
 }

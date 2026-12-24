@@ -3,6 +3,9 @@
   "appName": "Overseer",
   "webDir": "dist",
   "loggingBehavior": "none",
+  "ios": {
+    "handleApplicationNotifications": false
+  },
   "cordova": {
     "preferences": {
       "StatusBarBackgroundColor": "#000000"

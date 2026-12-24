@@ -139,6 +139,9 @@ export type ReminderItem = {
   manual?: true;
 };
 
+/** One time that a scheduled reminder comes due. */
+export type UpcomingReminder = { reminderId: string; title: string; dueAt: string };
+
 /** Exactly one of `dueAt` (one-shot) or `cron` (recurring). */
 export type ReminderCreate = {
   title: string;
@@ -396,6 +399,8 @@ function validTimezone(timezone: string): string {
     throw new Error("timezone must be an IANA time zone");
   }
 }
+
+const soonest = (a: ScheduledReminder, b: ScheduledReminder) => a.dueAt.localeCompare(b.dueAt);
 
 /** Durable one-shot and recurring reminders on the ledger's shared connection (ADR 0004). */
 export class ReminderStore {
@@ -1108,6 +1113,28 @@ export class ReminderStore {
       )
       .all(limit)
       .map(scheduledReminder);
+  }
+
+  /**
+   * The next `limit` times that scheduled reminders come due. Each reminder's next one goes first,
+   * so that a frequent one cannot crowd out the others.
+   */
+  upcoming(limit: number): UpcomingReminder[] {
+    const next = this.scheduled();
+    const later = next.flatMap((reminder) => {
+      if (!reminder.cron) return [];
+      const slots: ScheduledReminder[] = [];
+      let at = Date.parse(reminder.dueAt);
+      while (slots.length < limit - next.length) {
+        const slot = nextSlot(reminder.cron, at, reminder.timezone);
+        if (slot === undefined) break;
+        slots.push({ ...reminder, dueAt: iso((at = slot)) });
+      }
+      return slots;
+    });
+    return [...next.toSorted(soonest), ...later.toSorted(soonest)]
+      .slice(0, limit)
+      .map(({ id, title, dueAt }) => ({ reminderId: id, title, dueAt }));
   }
 
   /**

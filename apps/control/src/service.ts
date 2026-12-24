@@ -773,6 +773,7 @@ export type ControlServiceOptions = {
   handoffPush?: HandoffPush;
   phoneLineWakePush?: PhoneLineWakePush;
   phoneInboxPush?: PhoneInboxPush;
+  phoneInboxTakeDownDelayMs?: number;
   decide?: CommandHandler;
   /** The owner had this conversation open in front of them, up to this event. */
   onSeen?: (sessionId: string, throughSequence: number) => void;
@@ -1044,7 +1045,9 @@ function imageSize(value: string | null): { width: number; height: number } | un
 
 const MAX_IDENTITY_HINT_AT_MS = 10_000_000_000_000;
 
-/** Keys as built by PhoneInboxNotifications.java. */
+/** iPadOS keeps the 64 notifications of an app that come due first. */
+const SCHEDULED_ALERTS = 64;
+/** Keys as built by PhoneInboxNotifications.java and OwnerAlerts.swift. */
 const inboxNotificationReceiptSchema = z.strictObject({
   keys: z.array(z.string().min(1).max(200)).min(1).max(250),
 });
@@ -1673,11 +1676,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
   function trackDeviceHttp(auth: AuthPrincipal, method: string, path: string) {
     if (auth.kind !== "device") return;
 
-    // The reminder strip, usage panel and post-call receipt refresh without user input.
+    // The reminder strip, the iPad's alerts, the usage panel and post-call receipt refresh without user input.
     // Other reads (including the watch's mid-call enrollment check) still count.
     if (
       method === "GET" &&
-      (path === "/v1/reminders" || path === "/v1/usage" || sessionUsagePath.test(path))
+      (path === "/v1/reminders" ||
+        path === "/v1/alerts" ||
+        path === "/v1/usage" ||
+        sessionUsagePath.test(path))
     )
       return;
 
@@ -1728,11 +1734,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
     database: ledger.database,
     store: ledger.phoneErrands,
     dueReminders: () => ledger.reminders.unacknowledged(),
-    recipient: () => {
-      const device = ledger.androidDevices().find(({ deviceId }) => receivesErrands(deviceId));
-      return device && { ...device, token: handoffs.tokenForDevice(device.deviceId) };
-    },
+    recipients: () =>
+      ledger
+        .androidDevices()
+        .filter(({ deviceId }) => receivesErrands(deviceId))
+        .map(({ deviceId }) => ({ deviceId, token: handoffs.tokenForDevice(deviceId) })),
     push: options.phoneInboxPush,
+    takeDownDelayMs: options.phoneInboxTakeDownDelayMs,
     onError: options.onError,
   });
   const routines = ledger.reminders.routineRunner(options.routineExecutors ?? {}, {
@@ -3695,10 +3703,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
             (token !== null && (typeof token !== "string" || !/^[!-~]{1,4096}$/.test(token)))
           )
             return errorResponse("invalid_request", "Invalid handoff token");
-          const previousToken = handoffs.tokenForDevice(deviceId);
           if (!handoffs.register(deviceId, token, walkingDirections))
             return errorResponse("forbidden", "Active Android device authorization required", 403);
-          if (token !== previousToken) inboxDelivery.recipientChanged();
+          inboxDelivery.wake();
           return new Response(null, { status: 204 });
         }
         if (handoffMatch) {
@@ -3716,12 +3723,43 @@ export function createControlService(options: ControlServiceOptions = {}) {
         return errorResponse("method_not_allowed", "Unsupported handoff request", 405);
       }
       const inboxNotifications = "/v1/android/devices/self/inbox-notifications";
-      if (url.pathname === inboxNotifications || url.pathname === `${inboxNotifications}/ack`) {
-        if (authenticated.kind !== "device" || !receivesErrands(authenticated.deviceId))
-          return errorResponse("forbidden", "This device does not receive phone errands", 403);
-        const { deviceId } = authenticated;
-        const ack = url.pathname !== inboxNotifications;
-        if (!ack && request.method === "GET") return json(inboxDelivery.fetch(deviceId));
+      // Only the iPad and the desktop app ask at this path. The Android app asks at the one above,
+      // which is for the companion phone alone.
+      const alerts = "/v1/alerts";
+      const alertPath = [inboxNotifications, alerts].find(
+        (path) => url.pathname === path || url.pathname === `${path}/ack`,
+      );
+      if (alertPath) {
+        let recipientId: string;
+        if (authenticated.kind === "device") {
+          recipientId = authenticated.deviceId;
+          const receives =
+            alertPath === alerts
+              ? handoffs.active(recipientId) &&
+                phoneLineControl.deviceRole(recipientId) !== "full_line"
+              : receivesErrands(recipientId);
+          if (!receives)
+            return errorResponse("forbidden", "This device does not receive phone errands", 403);
+        } else {
+          if (alertPath !== alerts)
+            return errorResponse("forbidden", "Android device authorization required", 403);
+          const desktop = z.uuid().safeParse(url.searchParams.get("desktop"));
+          if (!desktop.success)
+            return errorResponse("invalid_request", "A desktop installation ID is required");
+          recipientId = `desktop:${desktop.data}`;
+        }
+        const ack = url.pathname !== alertPath;
+        if (!ack && request.method === "GET")
+          return json({
+            ...inboxDelivery.fetch(recipientId),
+            // What the iPad schedules by itself, and how it tells which of it has come due.
+            ...(alertPath === alerts && {
+              due: ledger.reminders
+                .unacknowledged()
+                .map(({ id, reminderId, title, dueAt }) => ({ id, reminderId, title, dueAt })),
+              scheduled: ledger.reminders.upcoming(SCHEDULED_ALERTS),
+            }),
+          });
         if (ack && request.method === "POST") {
           let body: unknown;
           try {
@@ -3737,7 +3775,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (!receipt.success)
             return errorResponse("invalid_request", "Invalid notification receipt");
           note("phone_inbox.notifications_posted", {
-            posted: inboxDelivery.acknowledge(deviceId, receipt.data.keys),
+            posted: inboxDelivery.acknowledge(recipientId, receipt.data.keys),
           });
           return new Response(null, { status: 204 });
         }
@@ -4265,7 +4303,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               }
             }
             if (previous.outboundCompanionDeviceId !== saved.outboundCompanionDeviceId)
-              inboxDelivery.recipientChanged();
+              inboxDelivery.wake();
             phoneLineControl.notifySettingsUpdated?.({
               revision: saved.revision,
               answerRingDelay: saved.answerRingDelay,
@@ -6202,7 +6240,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 delete data.phoneUnlock;
                 const epoch = data.epoch;
                 const sessionId = data.sessionId;
-                const challenge: PhoneUnlockOffer | undefined = options.issuePhoneUnlock?.(
+                const offerUnlock = access === "companion" ? options.issuePhoneUnlock : undefined;
+                const challenge: PhoneUnlockOffer | undefined = offerUnlock?.(
                   data.principal.deviceId,
                   (): boolean =>
                     data.sessionId === sessionId &&
@@ -6677,7 +6716,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     return deviceId !== null && phoneLineControl.deviceRole(deviceId) === "full_line";
   };
 
-  function inboxAccess(data: SocketData): false | "companion" | "whatsapp" {
+  function inboxAccess(data: SocketData): false | "companion" | "ipad" | "whatsapp" {
     if (
       closed ||
       !data.sessionId ||
@@ -6702,9 +6741,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
     }
     const current = ledger.currentSessionConnection(data.sessionId);
     if (current?.connectionEpoch !== data.epoch || current.owner !== "android") return false;
-    return phoneLineControl.deviceRole(deviceId) === "outbound_companion"
-      ? "companion"
-      : "whatsapp";
+    if (phoneLineControl.deviceRole(deviceId) === "outbound_companion") return "companion";
+    return data.callDevice?.kind === "ipad" ? "ipad" : "whatsapp";
   }
 
   const stopInboxChanges = ledger.phoneErrands.onInboxChange(() => {

@@ -607,6 +607,11 @@
   flex-wrap: wrap;
 }
 
+/* Keeps an entry that is scrolled to clear of the sticky header. */
+.phone-inbox-drawer :is([data-card-id], [data-item-id]) {
+  scroll-margin-top: 4rem;
+}
+
 .phone-inbox-drawer__heading-group {
   display: flex;
   align-items: center;

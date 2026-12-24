@@ -351,6 +351,16 @@ if (regionOverlay) {
       set: (input: { mode: "local" | "remote"; url?: string; token?: string }) =>
         ipcRenderer.invoke("connection-preference-set", input),
     },
+    alerts: {
+      onOpen: (listener: (target: import("./desktop-alerts.ts").AlertTarget) => void) => {
+        const handler = (
+          _event: Electron.IpcRendererEvent,
+          target: Parameters<typeof listener>[0],
+        ) => listener(target);
+        ipcRenderer.on("alert-opened", handler);
+        return () => ipcRenderer.removeListener("alert-opened", handler);
+      },
+    },
     reminders: {
       list: () => ipcRenderer.invoke("reminders-list"),
       ack: (itemId: string) => ipcRenderer.invoke("reminders-ack", itemId),

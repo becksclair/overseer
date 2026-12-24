@@ -11,7 +11,7 @@ import Foundation
     "btw.ask", "btw.cancel",
     "client.delivery.read", "client.delivery.ack", "client.late_outcome.retrieve",
     "client.command.lookup",
-    "client.live_video.stats",
+    "client.live_video.stats", "phone_inbox.request",
   ]
 
   private weak var plugin: DevicePlugin?

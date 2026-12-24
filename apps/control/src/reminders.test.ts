@@ -2091,3 +2091,25 @@ describe("moving a one-shot an owner approved", () => {
     );
   });
 });
+
+test("lists the next times reminders come due, without letting a frequent one crowd out others", () => {
+  const ledger = new Ledger(":memory:");
+  const now = Date.UTC(2026, 11, 24, 10, 0, 30);
+  const create = (input: { title: string; dueAt?: string; cron?: string }) =>
+    ledger.reminders.create({ ...input, timezone: "Europe/Madrid" }, now).reminder.id;
+  try {
+    const often = create({ title: "Drink", cron: "* * * * *" });
+    const once = create({ title: "Vet", dueAt: "2026-12-26T09:00:00.000Z" });
+    const paused = create({ title: "Paused", dueAt: "2026-12-24T11:00:00.000Z" });
+    ledger.reminders.update(paused, { revision: 1, enabled: false }, now);
+    expect(ledger.reminders.upcoming(4)).toEqual([
+      { reminderId: often, title: "Drink", dueAt: "2026-12-24T10:01:00.000Z" },
+      { reminderId: once, title: "Vet", dueAt: "2026-12-26T09:00:00.000Z" },
+      { reminderId: often, title: "Drink", dueAt: "2026-12-24T10:02:00.000Z" },
+      { reminderId: often, title: "Drink", dueAt: "2026-12-24T10:03:00.000Z" },
+    ]);
+    expect(ledger.reminders.upcoming(1)).toHaveLength(1);
+  } finally {
+    ledger.close();
+  }
+});

@@ -1032,6 +1032,11 @@
   background: var(--t3-card);
 }
 
+.reminder-row:focus {
+  outline: 2px solid var(--t3-focus);
+  outline-offset: -2px;
+}
+
 .reminder-row[data-overdue="true"] {
   border-color: var(--t3-danger-border);
   background: var(--t3-danger);
