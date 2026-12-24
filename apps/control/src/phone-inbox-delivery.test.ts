@@ -532,6 +532,49 @@ describe("phone inbox notification requests", () => {
     expect(pushes).toHaveLength(2);
   });
 
+  test("wakes the phone when a shown entry is settled in any other way than answering it", async () => {
+    const { ledger, device, pushes, call, setCompanion } = start();
+    await call(device, TOKEN, "PUT", { token: "token-1" });
+    await setCompanion(device);
+    const settledBy = {
+      reading: () => ledger.phoneErrands.markInboxItemReviewed("one", "read"),
+      deleting: () => ledger.phoneErrands.removeInboxItem("one"),
+      "cancelling the errand": () =>
+        ledger.phoneErrands.updateErrand("errand-1", { state: "cancelled" }),
+      "calling another venue": () =>
+        ledger.phoneErrands.updateErrand("errand-1", { normalizedPhone: "+34900111333" }),
+      "deleting the conversation": () => ledger.phoneErrands.purgeSession("owner-1"),
+    };
+    for (const [how, change] of Object.entries(settledBy)) {
+      errand(ledger);
+      ledger.phoneErrands.updateErrand("errand-1", { state: "active" });
+      const other = result(`keep-${how}`, {
+        errandId: undefined,
+        sessionId: "owner-2",
+        job: { status: "finished" },
+      });
+      ledger.phoneErrands.upsertInboxItem(other);
+      const card = decision(ledger);
+      errand(ledger).upsertInboxItem(result("one"));
+      await Bun.sleep(0);
+      const shown = ["item:one", `card:${card.cardId}:${card.revision}`, `item:${other.itemId}`];
+      await call(device, `${NOTIFICATIONS}/ack`, "POST", { keys: shown });
+      const before = pushes.length;
+
+      change();
+      await Bun.sleep(0);
+      expect([how, pushes.length]).toEqual([how, before + 1]);
+      const { current } = await (await call(device, NOTIFICATIONS)).json();
+      expect(shown.filter((key) => !current.includes(key))).not.toEqual([]);
+      // What still waits for the owner stays.
+      expect(current).toContain(`item:${other.itemId}`);
+      ledger.phoneErrands.removeInboxItem("one");
+      ledger.phoneErrands.updateErrand("errand-1", { state: "cancelled" });
+      await Bun.sleep(0);
+      await call(device, NOTIFICATIONS);
+    }
+  });
+
   test("the phone that carries the assistant's line cannot read or clear a reminder", async () => {
     const { ledger, device, call } = start();
     await call("admin", "/v1/reminders", "POST", {
