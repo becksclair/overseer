@@ -67,6 +67,7 @@ import {
   type PortableMcpServerId,
   type PortableMcpTarget,
 } from "./portable-mcp-target.ts";
+import { Refused, withHandedFiles, withoutHandedBytes, type HandedFile } from "./worker-files.ts";
 
 const DEFAULT_IDLE_TTL_MS = 5 * 60_000;
 const DEFAULT_CALL_TIMEOUT_MS = 30_000;
@@ -914,6 +915,8 @@ export class PortableMcpPool {
       readOnlyOnly?: boolean;
       /** Return an embedded file. Off by default so its bytes never reach a model. */
       includeFile?: boolean;
+      /** Files an argument may name by reference. Only the server receives their bytes. */
+      files?: readonly HandedFile[];
     } = {},
   ): Promise<PortableMcpCallOutcome> {
     return this.#admitWork(id.plugin, options.signal, () =>
@@ -1001,9 +1004,18 @@ export class PortableMcpPool {
       throw new PortableMcpError("The MCP tool requires unsupported task execution.");
     }
 
+    const files = options.files ?? [];
+    let args: { sent: Record<string, unknown>; shown: Record<string, unknown> };
+    try {
+      args = withHandedFiles(parsedArgs.data, files);
+    } catch (error) {
+      if (error instanceof Refused)
+        throw new PortableMcpError(`MCP tool "${toolName}" did not run. ${error.message}`);
+      throw error;
+    }
     let validArgs = false;
     try {
-      validArgs = validator.getValidator(rawTool.inputSchema)(parsedArgs.data).valid;
+      validArgs = validator.getValidator(rawTool.inputSchema)(args.sent).valid;
     } catch {
       throw new PortableMcpError("The MCP tool input schema is unsupported.");
     }
@@ -1011,7 +1023,7 @@ export class PortableMcpPool {
       throw new PortableMcpError(`Arguments for "${toolName}" did not match the tool schema.`);
     }
 
-    const otherHints = hintsWithoutSending(rawTool["_meta"], parsedArgs.data);
+    const otherHints = hintsWithoutSending(rawTool["_meta"], args.sent);
     const tool = otherHints
       ? { ...cachedTool, annotations: { ...cachedTool.annotations, ...otherHints } }
       : cachedTool;
@@ -1029,18 +1041,12 @@ export class PortableMcpPool {
       this.#clearIdleTimer(conn);
       try {
         if (decision === "require_approval" && !otherHints)
-          reviewed = await this.#outgoingMessage(
-            id,
-            conn,
-            rawTool,
-            parsedArgs.data,
-            options.signal,
-          );
+          reviewed = await this.#outgoingMessage(id, conn, rawTool, args.sent, options.signal);
         allowed = await options.authorize({
           plugin: id.plugin,
           server: id.server,
           tool,
-          arguments: structuredClone(parsedArgs.data),
+          arguments: structuredClone(args.shown),
           permissionTier: installation.permissionTier,
           decision,
           ...reviewed,
@@ -1051,7 +1057,8 @@ export class PortableMcpPool {
         });
       } catch (error) {
         if (error instanceof MessageReviewError) {
-          throw new PortableMcpError(`MCP tool "${toolName}" did not run. ${error.message}`);
+          const reason = withoutHandedBytes(error.message, files);
+          throw new PortableMcpError(`MCP tool "${toolName}" did not run. ${reason}`);
         }
         throw error;
       } finally {
@@ -1121,7 +1128,7 @@ export class PortableMcpPool {
     try {
       options.signal?.throwIfAborted();
       const result = await conn.client.callTool(
-        { name: rawTool.name, arguments: parsedArgs.data },
+        { name: rawTool.name, arguments: args.sent },
         undefined,
         { timeout: timeoutMs, ...(signal && { signal }) },
       );
@@ -1145,8 +1152,7 @@ export class PortableMcpPool {
       const file = options.includeFile ? extractToolFile(result.content) : undefined;
       return {
         trust: "untrusted",
-        data,
-        text,
+        ...withoutHandedBytes({ data, text }, files),
         ...(file && { file }),
         isError: result.isError === true,
         durationMs,
@@ -1163,14 +1169,16 @@ export class PortableMcpPool {
       if (error instanceof PortableMcpError) throw error;
       // Drop potentially broken transport on failure so the next call reconnects cleanly.
       await this.evict(id);
+      const reason = withoutHandedBytes(
+        error instanceof Error ? error.message : String(error),
+        files,
+      );
       if (reviewed) {
         throw new PortableMcpError(
-          `Plugin MCP call "${toolName}" got no answer: ${error instanceof Error ? error.message : String(error)}. The owner approved this message and it may or may not have been sent. Find out which before trying again.`,
+          `Plugin MCP call "${toolName}" got no answer: ${reason}. The owner approved this message and it may or may not have been sent. Find out which before trying again.`,
         );
       }
-      throw new PortableMcpError(
-        `Plugin MCP call "${toolName}" failed: ${error instanceof Error ? error.message : String(error)}`,
-      );
+      throw new PortableMcpError(`Plugin MCP call "${toolName}" failed: ${reason}`);
     } finally {
       conn.inFlightCalls = Math.max(0, conn.inFlightCalls - 1);
       this.#touchIdleTimer(conn);

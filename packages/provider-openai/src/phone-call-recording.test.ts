@@ -649,6 +649,11 @@ describe("updateSessionInstructions and scrubDialogueTurn", () => {
   });
 });
 
+const until = async (done: () => boolean) => {
+  const deadline = Date.now() + 1_000;
+  while (!done() && Date.now() < deadline) await Bun.sleep(2);
+};
+
 describe("direct phone-call function events", () => {
   test("routes session.function_call end_phone_call and send_dtmf to onFunctionCall", async () => {
     const ctx = await setupCall({ sessionChannel: "phone_call" });
@@ -782,6 +787,45 @@ describe("direct phone-call function events", () => {
       expect(ctx.functionCalls[0]?.instruction).toContain(
         "Solo nos queda pollo o falafel, ¿qué prefieres?",
       );
+      expect(ctx.errors).toEqual([]);
+    } finally {
+      ctx.gateway.closeAll();
+    }
+  });
+
+  test("gives the worker everything said on the call, however long ago", async () => {
+    const ctx = await setupCall({
+      sessionChannel: "phone_call",
+      isPhoneAuthLocked: () => false,
+      classify: async () => "none",
+    });
+    try {
+      const lines = [
+        "The order number is B for Bravo, 7719.",
+        ...Array.from({ length: 15 }, (_, index) => `Line ${index}.`),
+      ];
+      for (const [index, delta] of lines.entries()) {
+        ctx.socket.emit({
+          type: "session.input_transcript.delta",
+          event_id: `ev-long-${index}`,
+          start_ms: index * 10_000,
+          delta,
+        });
+        ctx.socket.emit({
+          type: "session.input_audio.speech_stopped",
+          event_id: `ev-long-s${index}`,
+        });
+        await until(() => ctx.gateway.recentDialogue("sess-phone", 1)[0]?.text === delta);
+      }
+      ctx.socket.emit({
+        type: "session.delegation.created",
+        event_id: "ev-long-del",
+        delegation: { id: "del-long" },
+      });
+      await until(() => ctx.functionCalls.length > 0);
+
+      const instruction = ctx.functionCalls[0]?.instruction;
+      for (const line of lines) expect(instruction).toContain(`Caller: ${line}`);
       expect(ctx.errors).toEqual([]);
     } finally {
       ctx.gateway.closeAll();

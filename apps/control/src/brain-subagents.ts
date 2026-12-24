@@ -62,7 +62,13 @@ import {
   type WorkerResult,
 } from "./worker-results.ts";
 import type { JobWorkers } from "./job-alerts.ts";
-import { workerFiles, workerFilesRule } from "./worker-files.ts";
+import {
+  handedFilesRule,
+  handFiles,
+  workerFiles,
+  workerFilesRule,
+  type HandedFile,
+} from "./worker-files.ts";
 
 export const LIST_PLUGINS_TOOL_NAME = "list_plugins";
 export const SPAWN_AGENT_TOOL_NAME = "spawn_agent";
@@ -136,6 +142,13 @@ const spawnAgentArgsSchema = z.strictObject({
   agent_type: z.enum(["plugin", "general"]).optional(),
   plugins: z.array(z.string().trim().min(1).max(128)).max(6).optional(),
   skills: z.array(z.string().trim().min(1).max(256)).max(8).optional(),
+  files: z
+    .array(z.string().trim().min(1).max(4096))
+    .max(10)
+    .optional()
+    .describe(
+      'Files on this computer that a plugin worker needs to pass on, such as a photo to send: absolute paths, or ones that start with "~/". Name only what the owner\'s request calls for. The worker gets a reference to each, and the plugin gets the file itself.',
+    ),
   profile: z
     .enum(SPAWN_PROFILE_IDS)
     .optional()
@@ -1371,6 +1384,16 @@ export class BrainSubagentCoordinator {
       };
     }
 
+    const mayRead = this.#filesResults(sessionId, sessionContext);
+    if (input.files?.length && (agentType !== "plugin" || !mayRead)) {
+      return {
+        kind: "denied" as const,
+        reason: mayRead
+          ? 'Only a worker with agent_type="plugin" is handed "files". A general worker reads this computer itself.'
+          : "Files cannot be handed over in this session.",
+      };
+    }
+
     // Reserve slot synchronously before any async work to bound parallel spawn_agent calls.
     this.#reservedSpawnsBySession.set(sessionId, reservedCount + 1);
     const sessionEpoch = this.#sessionCloseEpoch.get(sessionId) ?? 0;
@@ -1447,6 +1470,15 @@ export class BrainSubagentCoordinator {
         resolvedPreloadSkills.push(...skillCheck.skills);
       }
 
+      let handed: HandedFile[] = [];
+      if (input.files?.length) {
+        const result = await handFiles(input.files, parentSignal);
+        if (isSpawnInvalidated() || !this.#filesResults(sessionId, sessionContext))
+          return { kind: "denied" as const, reason: "Subagent spawn was cancelled." };
+        if ("refused" in result) return { kind: "denied" as const, reason: result.refused };
+        handed = result.files;
+      }
+
       agentId = `ag_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
       this.#options.store.create({
         agentId,
@@ -1471,6 +1503,7 @@ export class BrainSubagentCoordinator {
           cameraSource: this.#options.cameraSource,
           store: this.#options.store,
           authorize: authorizeWorker(() => liveRef, authorizePluginCall),
+          files: handed,
         });
         if (isSpawnInvalidated()) {
           await pluginRuntime.close().catch(() => undefined);
@@ -1480,8 +1513,8 @@ export class BrainSubagentCoordinator {
         }
         systemPrompt = pluginRuntime.systemPrompt;
       }
-      const files = this.#filesResults(sessionId, sessionContext);
-      if (files) systemPrompt += this.#ownerRules(agentType);
+      if (mayRead) systemPrompt += this.#ownerRules(agentType);
+      if (handed.length) systemPrompt += `\n\n${handedFilesRule(handed)}`;
 
       operator = await this.#options.brain.createSubagent(agentId, model, systemPrompt, {
         transcripts: this.#options.store.transcripts,
@@ -1514,7 +1547,7 @@ export class BrainSubagentCoordinator {
         pluginRuntime,
         currentAuthorize: authorizePluginCall,
         awaitingApproval: 0,
-        files,
+        files: mayRead,
         turnLock: Promise.resolve(),
         closing: false,
         commandSeq: 0,
@@ -1527,6 +1560,7 @@ export class BrainSubagentCoordinator {
         taskName: input.task_name,
         agentType,
         plugins: requestedPlugins,
+        ...(handed.length > 0 && { files: handed.map(({ ref }) => ref) }),
         ...(resolvedPreloadSkills.length > 0 && { preloadSkills: resolvedPreloadSkills }),
         model: `${model.instanceId}/${model.model}`,
       });

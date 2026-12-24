@@ -326,17 +326,23 @@ export function fireworksRoute(
             return response;
           },
           validate(body) {
+            const messages = body.messages;
             if (
               body.model !== id ||
               typeof body.reasoning_effort !== "string" ||
               !allowedEfforts.has(body.reasoning_effort) ||
               body.stream !== true ||
-              !Array.isArray(body.messages) ||
-              !body.messages.length ||
+              !Array.isArray(messages) ||
+              !messages.length ||
               body[tokenLimit] !== MAX_OUTPUT ||
-              body.messages.some(
-                (message, index, messages) =>
-                  (!observation?.image || index !== messages.length - 1) &&
+              messages.some(
+                (message, index) =>
+                  // A desktop picture is the latest message. An upload stays on the owner's own.
+                  (!observation?.image ||
+                    index !==
+                      (observation.desktop
+                        ? messages.length - 1
+                        : messages.findLastIndex(({ role }) => role === "user"))) &&
                   Array.isArray(message.content) &&
                   message.content.some((part: { type?: string }) => part.type === "image_url"),
               )
