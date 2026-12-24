@@ -597,27 +597,6 @@ button:active:not(:disabled) {
   gap: 0.25rem;
   margin-top: 1rem;
 }
-.session-item {
-  border-bottom: 1px solid var(--t3-border);
-  padding: 0.65rem 0;
-}
-.session-item[data-selected="true"] .session-row {
-  color: var(--t3-thread-selected-foreground);
-}
-.session-item[data-selected="true"] .session-row span {
-  color: var(--t3-thread-selected-foreground-muted);
-}
-.session-item .session-row {
-  display: grid;
-  justify-content: start;
-  gap: 0.2rem;
-  overflow-wrap: anywhere;
-}
-.session-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.35rem;
-}
 .panel-close {
   color: var(--t3-foreground-secondary);
 }
@@ -942,36 +921,9 @@ button:active:not(:disabled) {
 .call-location-setting input {
   order: 1;
 }
-#sessions-panel .session-item .session-row {
-  width: 100%;
-  min-height: 44px;
-  margin-bottom: 6px;
-  padding: 0;
-  color: inherit;
-  background: transparent;
-  border: 0;
-  font-size: 17px;
-}
-#sessions-panel .session-row span {
-  color: var(--halo-muted);
-  font-size: 14px;
-}
-#sessions-panel .session-actions {
-  justify-content: start;
-  gap: 8px;
-}
-#sessions-panel .session-actions button {
-  padding-inline: 10px;
-}
 #sessions-panel #delete-all-sessions {
   float: right;
   color: var(--halo-red);
-}
-#settings-version:not(:empty) {
-  display: block;
-  margin: auto 12px 0;
-  padding-top: 20px;
-  font-size: 12px;
 }
 :root[data-platform="ipad"] .task-form textarea {
   font-size: 1rem;

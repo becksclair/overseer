@@ -79,6 +79,8 @@
   background: var(--halo-panel);
   border-right: 1px solid var(--halo-line);
   overflow: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--halo-line) transparent;
   overscroll-behavior: contain;
 }
 .settings-rail-title {

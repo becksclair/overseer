@@ -145,6 +145,9 @@ export async function proveAnalysisMode({ app, page, selectQaSession, useTheme }
   if (await browse.isVisible()) {
     await browse.click();
     await selectQaSession(page, true);
+    // Opening a session shows its conversation. The caption checks need the full stage.
+    await page.locator("#chat-drawer-toggle").click();
+    await page.locator('.voice-stage[data-halo-layout="full"]').waitFor();
   }
 
   // Before call starts: toggle and banner are hidden.

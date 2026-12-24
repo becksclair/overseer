@@ -152,12 +152,7 @@
         <p class="session-library__status" id="session-library-status" aria-live="polite">
           Loading sessions…
         </p>
-        <div
-          class="session-list"
-          id="session-list"
-          role="listbox"
-          aria-label="Voice sessions"
-        ></div>
+        <div class="session-list" id="session-list"></div>
         <div id="recorded-topics" hidden>
           <button class="button" id="load-recorded-topics" type="button">
             Browse recorded topics
@@ -169,13 +164,6 @@
         </div>
         <button class="button" id="load-more-sessions" type="button" hidden>Load more</button>
         <div class="session-library__actions">
-          <div id="selected-session-actions" hidden>
-            <button class="button" id="check-results" type="button" disabled>Check results</button>
-            <button class="button" id="reset-session" type="button" disabled>Reset</button>
-            <button class="button button--danger" id="delete-session" type="button" disabled>
-              Delete
-            </button>
-          </div>
           <button class="button button--danger" id="delete-all-sessions" type="button" disabled>
             Delete all
           </button>

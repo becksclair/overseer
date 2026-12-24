@@ -89,21 +89,25 @@ async function closeApp() {
     app = undefined;
   }
 }
+/** Opening a session selects it and shows its conversation in place of the list. */
+async function returnToConversation(page, id) {
+  await page.waitForFunction(
+    (session) =>
+      document.querySelector(`[data-session-id="${session}"]`)?.dataset.selected === "true",
+    id,
+  );
+  await page.locator("#sessions-panel").waitFor({ state: "hidden" });
+  await page.locator('#chat-drawer[data-open="true"]').waitFor();
+}
+
 async function selectQaSession(page, click = false) {
-  const card = page.locator(`[role="option"][data-session-id="${marker}"]`);
+  const card = page.locator(`[data-session-id="${marker}"] .session-row`);
   if (click) await card.click();
   else {
     await card.focus();
     await page.keyboard.press("Enter");
   }
-  await page.waitForFunction(
-    (id) =>
-      document.querySelector(`[data-session-id="${id}"]`)?.getAttribute("aria-selected") === "true",
-    marker,
-  );
-  const library = page.locator("#sessions-panel");
-  await library.getByRole("button", { name: "Close sessions" }).click();
-  await library.waitFor({ state: "hidden" });
+  await returnToConversation(page, marker);
 }
 
 const press = (region, name) => region.getByRole("button", { name, exact: true }).click();
@@ -314,6 +318,12 @@ async function proveWideShell(page) {
   assert(Math.abs(field.width - width * 0.4) < 2);
   assert((await box("#chat-drawer")).x >= field.width - 1);
 
+  // Playwright emulates light mode unless told otherwise, which hides the app's own choice.
+  await page.emulateMedia({ colorScheme: null });
+  assert(
+    await page.evaluate(() => matchMedia("(prefers-color-scheme: dark)").matches),
+    "The app did not open in rose",
+  );
   const tab = (name) => page.getByRole("button", { name, exact: true });
   await tab("Sessions").click();
   assert((await box("#sessions-panel")).x >= field.width - 1);
@@ -333,6 +343,7 @@ async function proveWideShell(page) {
   await tab("Call").click();
   await delay(300);
   await page.screenshot({ path: "test-results/wide-call.png" });
+  await page.emulateMedia({ colorScheme: "light" });
 }
 
 async function openSection(page, id) {
@@ -1013,7 +1024,7 @@ try {
     await delay(300);
   }
   await browse.click();
-  const card = page.locator(`[role="option"][data-session-id="${marker}"]`);
+  const card = page.locator(`[data-session-id="${marker}"] .session-row`);
   await card.waitFor({ state: "visible" });
   if (apparition) {
     await mkdir("test-results", { recursive: true });
@@ -1274,7 +1285,7 @@ try {
     await closeApp();
   } else if (attachments) {
     await mkdir("test-results", { recursive: true });
-    const archive = page.locator('[role="option"][data-session-id="qa-quarantined"]');
+    const archive = page.locator('[data-session-id="qa-quarantined"] .session-row');
     await archive.click();
     const history = page.getByRole("dialog", { name: "Read-only chat history" });
     await history.getByText("Saved message number 41.").waitFor({ timeout: 5000 });
@@ -1282,7 +1293,7 @@ try {
     await history.getByRole("button", { name: "Load earlier messages" }).click();
     await history.getByText("Saved message number 1.").waitFor({ timeout: 5000 });
     assert.equal(await history.locator("section p").count(), 41);
-    assert.equal(await archive.getAttribute("aria-selected"), "false");
+    assert.equal(await archive.getAttribute("aria-current"), null);
     assert.equal(await history.locator("input,textarea").count(), 0);
     for (const theme of ["light", "dark"]) {
       await useTheme(page, theme);
@@ -1306,33 +1317,25 @@ try {
     await page.keyboard.press("Shift+Tab");
     assert(await card.evaluate((element) => element === document.activeElement));
     await page.keyboard.press("Enter");
-    await page.waitForFunction(
-      (id) =>
-        document.querySelector(`[data-session-id="${id}"]`)?.getAttribute("aria-selected") ===
-        "true",
-      marker,
-    );
-    await page.waitForFunction(
-      (id) => document.activeElement?.getAttribute("data-session-id") === id,
-      marker,
-      { timeout: 5000 },
-    );
+    await returnToConversation(page, marker);
     await mkdir("test-results", { recursive: true });
-    await delay(350);
+    await browse.click();
+    assert.deepEqual(
+      await page
+        .locator(`[data-session-id="${marker}"] button`)
+        .allInnerTexts()
+        .then((names) => names.slice(1)),
+      ["Check results", "Reset", "Delete"],
+    );
     if (shell) {
-      const middle = page.locator(".session-card").nth(10);
-      const library = page.locator("#sessions-panel");
-      await middle.evaluate((row) => row.scrollIntoView({ block: "start" }));
-      const before = await library.evaluate((pane) => pane.scrollTop);
-      assert(before > 0, "Session fixture needs to overflow");
+      const middle = page.locator(".session-row").nth(10);
+      await middle.scrollIntoViewIfNeeded();
+      const id = await page.locator(".session-item").nth(10).getAttribute("data-session-id");
       await middle.click();
-      assert.equal(await middle.getAttribute("aria-selected"), "true");
-      assert.equal(
-        await library.evaluate((pane) => pane.scrollTop),
-        before,
-        "Session selection jumped",
-      );
+      await returnToConversation(page, id);
+      await browse.click();
     }
+    await delay(350);
     await page.screenshot({ path: "test-results/session-library.png" });
     await delay(1000);
     const video = page.video();

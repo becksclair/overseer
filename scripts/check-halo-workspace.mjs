@@ -347,6 +347,20 @@ try {
   await press("Sessions");
   assert((await place("#sessions-panel")).x >= stage.width - 1);
   assert(await desktop.locator("#start-session").isVisible());
+  await desktop.locator(".session-row").first().click();
+  assert(!(await desktop.locator("#sessions-panel").isVisible()));
+  assert(await desktop.locator("#chat-drawer").isVisible(), "A session opens its conversation");
+  await press("Sessions");
+  assert.deepEqual(
+    await desktop
+      .locator(".session-item")
+      .first()
+      .locator(".session-actions button")
+      .allInnerTexts(),
+    ["Check results", "Reset", "Delete"],
+  );
+  await desktop.keyboard.press("Escape");
+  assert(!(await desktop.locator("#sessions-panel").isVisible()));
   await press("Settings");
   assert.equal(await desktop.locator(".settings-summary h3").innerText(), "Kate");
   assert.equal(await desktop.locator("#app-version").innerText(), "v1.2.3");

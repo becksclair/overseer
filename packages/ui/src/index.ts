@@ -162,3 +162,4 @@ export {
   type StandingInstructionsApi,
 } from "./standing-instructions.tsx";
 export { WorkerProfilesPanel, type WorkerProfilesApi } from "./worker-profiles.tsx";
+export { lastPersona, rememberPersona } from "./last-persona.ts";

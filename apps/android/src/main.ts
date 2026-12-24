@@ -88,6 +88,7 @@ import {
 import {
   libraryRowText,
   resumeCandidate,
+  sessionRow,
   mountChatPreferences,
   mountChatTimeline,
   readOnlyReason,
@@ -173,7 +174,9 @@ import {
   mountProblemReporter,
   mountPausedReminders,
   configureVoicePreview,
+  lastPersona,
   mountReminderStrip,
+  rememberPersona,
   parseBtwCommand,
   type PlanChecklistPanelApi,
   type VoiceOrbActivity,
@@ -609,7 +612,7 @@ const phoneInboxOpener = createPhoneInboxTargetOpener({
     Boolean(phoneInboxHost?.isMounted()),
   consume: async () => (await Native.consumePhoneInboxAction()).target,
   showReminder: (reminderId) => {
-    delete document.documentElement.dataset.panel;
+    closePanel();
     chatDrawerController.close();
     reminderStrip.show(reminderId);
   },
@@ -866,10 +869,7 @@ const analysisMode = createAnalysisModeController(
           throw new Error("Voice session changed.");
         }
         if (!response.active) throw new Error("Analysis mode did not activate.");
-        if (document.documentElement.dataset.panel) {
-          delete document.documentElement.dataset.panel;
-          document.dispatchEvent(new CustomEvent("overseer-panel-change"));
-        }
+        if (document.documentElement.dataset.panel) closePanel();
         syncVoiceOrb(true);
       } catch (error) {
         if (voiceCall.isCurrent(generation) && voiceCall.phase === "active" && !mediaRecovery)
@@ -1249,6 +1249,10 @@ const chatTimeline = mountChatTimeline(conversation, {
   onSubmitEditableTable: submitEditedTable,
 });
 $("#jump-latest").addEventListener("click", () => chatTimeline.jumpToLatest());
+function closePanel() {
+  delete document.documentElement.dataset.panel;
+  document.dispatchEvent(new CustomEvent("overseer-panel-change"));
+}
 function assistantNameForPersona(personaId?: string, displayName?: string): string {
   if (personaId === "base") return "Overseer";
   return displayName?.trim() || "Kate";
@@ -1475,72 +1479,49 @@ function renderCatalog() {
   publishSettingsScope();
   sessionsRoot.replaceChildren();
   for (const item of catalog) {
-    const row = document.createElement("article");
-    row.className = "session-item";
-    row.dataset.sessionId = item.sessionId;
-    row.dataset.selected = String(item.sessionId === selectedSessionId);
-    const resume = document.createElement("button");
-    resume.type = "button";
-    resume.className = "session-row";
-    const label = libraryRowText(item);
-    const title = document.createElement("strong");
-    title.textContent = label.title;
-    const state = document.createElement("span");
-    state.textContent = readOnlyReason(item) ? "Read-only history" : label.detail;
-    resume.append(title, state);
-    resume.disabled = voiceCall.phase !== "idle" || lifecycleBusy || item.deletion !== undefined;
-    resume.addEventListener("click", () => void openCatalogItem(item).catch(showError));
-    const actions = document.createElement("div");
-    actions.className = "session-actions";
-    const checkResults = document.createElement("button");
-    checkResults.type = "button";
-    checkResults.textContent = "Check results";
-    checkResults.disabled =
-      !!readOnlyReason(item) ||
-      voiceCall.phase !== "idle" ||
-      lifecycleBusy ||
-      item.deletion !== undefined;
-    checkResults.addEventListener("click", () => {
-      checkResults.disabled = true;
-      sessionLifecycleStatus.textContent = "Checking this session for completed results…";
-      void withLifecycleControl(item, () => requestLateOutcome(), true)
-        .then((found) => {
-          sessionLifecycleStatus.textContent = found
-            ? "Recovered the newest completed result."
-            : "No new completed results for this session.";
-        })
-        .catch(showLifecycleError);
-    });
-    const reset = document.createElement("button");
-    reset.type = "button";
-    reset.textContent = "Reset";
-    reset.disabled =
-      voiceCall.phase !== "idle" ||
-      lifecycleBusy ||
-      item.hasOutstandingWork ||
-      item.deletion !== undefined;
-    reset.addEventListener("click", () => void resetSession(item).catch(showLifecycleError));
+    const busy = voiceCall.phase !== "idle" || lifecycleBusy;
     const deletion = retryableDeletion(item);
-    const remove = document.createElement("button");
-    remove.type = "button";
-    remove.className = "danger";
-    remove.textContent = deletion?.scope.kind === "session" ? "Retry deletion" : "Delete";
-    remove.disabled =
-      voiceCall.phase !== "idle" ||
-      lifecycleBusy ||
-      item.hasOutstandingWork ||
-      (item.deletion !== undefined && deletion?.scope.kind !== "session");
-    remove.addEventListener(
-      "click",
-      () =>
-        void deleteHistory({
-          kind: "session",
-          sessionId: item.sessionId,
-        }).catch(showLifecycleError),
+    sessionsRoot.append(
+      sessionRow(item, {
+        selected: item.sessionId === selectedSessionId,
+        disabled: busy || item.deletion !== undefined,
+        open: () => void openCatalogItem(item).catch(showError),
+        actions: [
+          {
+            label: "Check results",
+            disabled: busy || !!readOnlyReason(item) || item.deletion !== undefined,
+            run(button) {
+              button.disabled = true;
+              sessionLifecycleStatus.textContent = "Checking this session for completed results…";
+              void withLifecycleControl(item, () => requestLateOutcome(), true)
+                .then((found) => {
+                  sessionLifecycleStatus.textContent = found
+                    ? "Recovered the newest completed result."
+                    : "No new completed results for this session.";
+                })
+                .catch(showLifecycleError);
+            },
+          },
+          {
+            label: "Reset",
+            disabled: busy || item.hasOutstandingWork || item.deletion !== undefined,
+            run: () => void resetSession(item).catch(showLifecycleError),
+          },
+          {
+            label: deletion?.scope.kind === "session" ? "Retry deletion" : "Delete",
+            disabled:
+              busy ||
+              item.hasOutstandingWork ||
+              (item.deletion !== undefined && deletion?.scope.kind !== "session"),
+            danger: true,
+            run: () =>
+              void deleteHistory({ kind: "session", sessionId: item.sessionId }).catch(
+                showLifecycleError,
+              ),
+          },
+        ],
+      }),
     );
-    actions.append(checkResults, reset, remove);
-    row.append(resume, actions);
-    sessionsRoot.append(row);
   }
   if (!catalog.length)
     sessionsRoot.textContent = selectedCatalogRecord
@@ -2755,7 +2736,7 @@ async function openThread(item?: AndroidThread) {
       await voiceDefaults.settled();
       await connectThread("start", newThread());
     }
-    delete document.documentElement.dataset.panel;
+    closePanel();
     chatDrawerController.open();
     void refreshCatalog().catch(showError);
   } catch (error) {
@@ -3291,7 +3272,10 @@ function showDefaultAssistantName() {
   if (!personaId || thread.identity || voiceCall.phase !== "idle") return;
   const persona = settingsCapabilities?.personas.find((item) => item.id === personaId);
   setActiveAssistantName(persona?.displayName, personaId);
+  if (persona) rememberPersona({ id: persona.id, name: persona.displayName });
 }
+const launchPersona = lastPersona();
+setActiveAssistantName(launchPersona.name, launchPersona.id);
 
 const settingsSelect = (id: string) => Object.assign(document.createElement("select"), { id });
 let voiceDefaultsForm: ReturnType<typeof bindVoiceDefaults> | undefined;
@@ -3604,7 +3588,7 @@ function assistantStarter(refreshCatalogOnError = false) {
       if (active) screenShare.bind(captureId, active);
       void refreshScreen().catch(showError);
     }
-    delete document.documentElement.dataset.panel;
+    closePanel();
     if (!active) {
       void startVoice({ assistant: true, captureId })
         .catch((error) => {
@@ -3666,7 +3650,7 @@ async function displayApp(status: EnrollmentStatus) {
   }
   enrollment.hidden = status.enrolled;
   $("#app-chrome-root").hidden = !status.enrolled;
-  if (!status.enrolled) delete document.documentElement.dataset.panel;
+  if (!status.enrolled) closePanel();
   if (!status.enrolled || isIPad)
     deactivatePhoneInbox("Phone inbox unavailable.", { clearNotifications: true });
   voice.hidden = !status.enrolled;
@@ -3752,7 +3736,7 @@ if (isIPad) {
       document.documentElement.dataset.panel = event.key === "," ? "settings" : "sessions";
     } else if (event.key.toLowerCase() === "j") {
       event.preventDefault();
-      delete document.documentElement.dataset.panel;
+      closePanel();
       chatDrawerController.open();
       taskInput.focus();
     }

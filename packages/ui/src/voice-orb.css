@@ -311,7 +311,7 @@
   position: absolute;
   inset: 9%;
   border-radius: 50%;
-  background: var(--halo-kate) 133.333% 16.667% / 106% 106% no-repeat;
+  background: var(--halo-kate) 100% 12.5% / 108% 108% no-repeat;
   mask-image: radial-gradient(
     circle closest-side,
     #000 71%,

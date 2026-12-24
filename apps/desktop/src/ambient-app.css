@@ -67,8 +67,6 @@ select {
   top: var(--titlebar-height);
   height: calc(100dvh - var(--titlebar-height));
 }
-
-.session-actions,
 .composer,
 .task-form,
 .task-form input {
@@ -78,11 +76,6 @@ select {
 .ui-menu-item svg {
   width: 1rem;
   height: 1rem;
-}
-.session-actions {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
 }
 
 .button,
@@ -942,10 +935,6 @@ select {
 @media (max-width: 460px) {
   .shell {
     width: calc(100% - 1rem);
-  }
-
-  .session-actions {
-    gap: 0.4rem;
   }
 
   .button {

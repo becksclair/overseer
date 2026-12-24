@@ -46,8 +46,6 @@ button {
   gap: 16px;
   padding: 20px;
 }
-
-.session-actions,
 .task-form,
 .approval-actions {
   display: flex;
@@ -123,13 +121,6 @@ select:focus-visible {
 .session-library__status:empty {
   display: none;
 }
-.session-library__actions,
-#selected-session-actions:not([hidden]) {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
 #delete-all-sessions {
   margin-left: auto;
 }
@@ -151,26 +142,6 @@ select:focus-visible {
   color: var(--t3-foreground-secondary);
   font-size: 12px;
   line-height: 1.45;
-}
-
-.session-card {
-  width: 100%;
-  display: grid;
-  gap: 6px;
-  cursor: pointer;
-  text-align: left;
-}
-.session-card strong {
-  font-size: 17px;
-  font-weight: 600;
-  overflow-wrap: anywhere;
-}
-.session-card span {
-  color: var(--halo-muted);
-  font-size: 14px;
-}
-.session-card span:is([data-state="failed"], [data-state="indeterminate"]) {
-  color: var(--t3-danger-foreground);
 }
 
 .lifecycle-dialog {
@@ -400,16 +371,6 @@ select:focus-visible {
   .shell {
     gap: 14px;
     padding: 16px;
-  }
-
-  .session-actions {
-    justify-content: flex-end;
-    flex-wrap: wrap;
-  }
-
-  .session-actions .button {
-    min-height: 36px;
-    padding: 0 13px;
   }
 
   .task-form {

@@ -36,3 +36,54 @@ export function libraryRowText(item: SessionCatalogItem) {
   });
   return { title, detail: `${state} · ${date}` };
 }
+
+export type SessionRowAction = {
+  label: string;
+  disabled: boolean;
+  danger?: boolean;
+  run: (button: HTMLButtonElement) => void;
+};
+
+/** One saved session in the Sessions list, with its own actions. */
+export function sessionRow(
+  item: SessionCatalogItem,
+  options: {
+    selected: boolean;
+    disabled: boolean;
+    open: () => void;
+    actions: SessionRowAction[];
+  },
+) {
+  const row = document.createElement("article");
+  row.className = "session-item";
+  row.dataset.sessionId = item.sessionId;
+  row.dataset.selected = String(options.selected);
+
+  const open = document.createElement("button");
+  open.type = "button";
+  open.className = "session-row";
+  open.disabled = options.disabled;
+  if (options.selected) open.setAttribute("aria-current", "true");
+  const text = libraryRowText(item);
+  const title = document.createElement("strong");
+  title.textContent = text.title;
+  const state = document.createElement("span");
+  if (item.deletion) state.dataset.state = item.deletion.state;
+  state.textContent = text.detail;
+  open.append(title, state);
+  open.addEventListener("click", options.open);
+
+  const actions = document.createElement("div");
+  actions.className = "session-actions";
+  for (const { label, disabled, danger, run } of options.actions) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = label;
+    button.disabled = disabled;
+    if (danger) button.className = "danger";
+    button.addEventListener("click", () => run(button));
+    actions.append(button);
+  }
+  row.append(open, actions);
+  return row;
+}

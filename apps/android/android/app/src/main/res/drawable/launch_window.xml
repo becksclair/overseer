@@ -2,23 +2,19 @@
 <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
     <item>
         <shape android:shape="rectangle">
-            <solid android:color="#160d24" />
+            <solid android:color="@color/overseer_splash_bg" />
         </shape>
     </item>
-    <item>
-        <bitmap android:src="@drawable/launch_stars" android:tileMode="repeat" />
-    </item>
-    <item>
+    <item android:gravity="center" android:width="420dp" android:height="420dp">
         <shape android:shape="rectangle">
             <gradient
-                android:angle="270"
-                android:startColor="#612F1A52"
-                android:centerColor="#7A28143E"
-                android:endColor="#B8170F19"
-                android:centerY="0.45" />
+                android:type="radial"
+                android:gradientRadius="210dp"
+                android:startColor="#7d4266"
+                android:centerColor="#392034"
+                android:endColor="@color/overseer_splash_bg" />
         </shape>
     </item>
-    <item android:drawable="@drawable/launch_aurora" />
     <item android:gravity="center" android:width="288dp" android:height="288dp"
         android:drawable="@drawable/launch_orb" />
     <item android:gravity="center" android:top="276dp" android:width="220dp" android:height="72dp"

@@ -86,7 +86,7 @@ describe("Android T3 Chat theme", () => {
 
   test("keeps a touch-visible explicit late-result action with durable local deduplication", async () => {
     const source = await Bun.file(new URL("./main.ts", import.meta.url)).text();
-    expect(source).toContain('checkResults.textContent = "Check results"');
+    expect(source).toContain('label: "Check results"');
     expect(source).toContain('type: "client.late_outcome.retrieve"');
     expect(source).toContain("overseer.lateOutcomeDelivery:");
     expect(source).toContain(
@@ -113,8 +113,9 @@ describe("Android T3 Chat theme", () => {
     expect(styles).not.toContain("windowSplashScreenBrandingImage");
     expect(styles).not.toContain("launch_orbit_motion");
 
-    expect(launchWindow).toContain('android:src="@drawable/launch_stars"');
-    expect(launchWindow).toContain('android:drawable="@drawable/launch_aurora"');
+    expect(await Bun.file(new URL("values/colors.xml", resRoot)).text()).toContain(
+      '"overseer_splash_bg">#000000<',
+    );
     expect(launchWindow).toContain('android:drawable="@drawable/launch_orb"');
     expect(launchWindow).toContain('android:drawable="@drawable/launch_wordmark"');
     expect(launchWindow).not.toContain("<animated-image");
@@ -122,7 +123,6 @@ describe("Android T3 Chat theme", () => {
     // Verify all splash WebP drawables are static (non-animated) so cold launch decodes zero animation frames.
     for (const relPath of [
       "drawable-xxhdpi/launch_orb.webp",
-      "drawable-nodpi/launch_aurora.webp",
       "drawable-xxhdpi/launch_wordmark.webp",
     ]) {
       const bytes = new Uint8Array(await Bun.file(new URL(relPath, resRoot)).arrayBuffer());
@@ -160,7 +160,10 @@ test("keeps a dismissible sessions backdrop and gives Settings a full-height wor
   expect(settings).toContain("--settings-rail: 0px");
   expect(shell).toContain('<div className="panel-backdrop"');
   expect(shell).toContain("onClick={() => setPanel()}");
-  expect(shell).toContain('event.key !== "Escape"');
+  const header = await Bun.file(
+    new URL("../../../packages/ui/src/halo-shell.tsx", import.meta.url),
+  ).text();
+  expect(header).toContain('event.key !== "Escape"');
 });
 
 test("shares the Halo header, with the version in Settings", async () => {

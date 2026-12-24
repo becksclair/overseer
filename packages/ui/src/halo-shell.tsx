@@ -1,5 +1,5 @@
 import { History, Moon, ScanEye, Settings, Sun } from "lucide-react";
-import { useLayoutEffect, useRef, useSyncExternalStore } from "react";
+import { useEffect, useLayoutEffect, useRef, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import { animatePane, revealPane } from "./workspace-motion.ts";
 
@@ -93,6 +93,26 @@ export function HaloNavigation({
   onPanel: (panel?: "sessions" | "settings") => void;
 }) {
   useWorkspaceMotion(panel, useDark());
+  useEffect(() => {
+    if (!panel) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.key !== "Escape" ||
+        event.defaultPrevented ||
+        event.isComposing ||
+        [
+          ...document.querySelectorAll(
+            'dialog[open], :popover-open, [role="listbox"], [role="menu"], [role="alertdialog"]',
+          ),
+        ].some((layer) => layer.checkVisibility())
+      )
+        return;
+      event.preventDefault();
+      onPanel();
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [panel, onPanel]);
   const sessions = panel === "sessions";
   const settings = panel !== undefined && !sessions;
   const sessionsButton = (

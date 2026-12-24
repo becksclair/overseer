@@ -49,7 +49,7 @@
   pointer-events: none;
 }
 :root[data-call-layout] .voice-stage,
-:root[data-call-layout="phone"] .page-header {
+:root[data-call-layout="phone"]:not([data-panel]) .page-header {
   --halo-bg: #000000;
   --halo-panel: #1b1924;
   --halo-lift: #272230;
@@ -65,6 +65,15 @@
   --halo-amber: #ffca89;
   --halo-red: #ff84a3;
   --t3-screen: #000000;
+  --t3-thread-canvas: #000000;
+  --t3-secondary: #3e293a;
+  --t3-input: #1b1924;
+  --t3-placeholder: #b8aab9;
+  --t3-border-subtle: #3a3341;
+  --t3-primary: #f6b6d2;
+  --t3-primary-foreground: #271320;
+  --t3-prominent-action: #f6b6d2;
+  --t3-prominent-action-foreground: #271320;
   --t3-sheet-solid: #1b1924;
   --t3-card: #1b1924;
   --t3-card-alt: #272230;

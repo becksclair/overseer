@@ -28,12 +28,6 @@ main {
   justify-content: space-between;
   gap: 1rem;
 }
-.session-actions {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  gap: 0.4rem;
-}
 .eyebrow {
   margin: 0;
   color: var(--t3-primary-text);
@@ -120,37 +114,6 @@ summary:focus-visible {
   margin-top: 0.8rem;
   color: var(--t3-foreground-secondary);
   font-size: 0.8rem;
-}
-.session-row {
-  width: 100%;
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  border-radius: var(--radius-control);
-  text-align: left;
-}
-.session-item {
-  display: grid;
-  gap: 0.4rem;
-  padding: 0.45rem;
-  border: 1px solid var(--t3-border);
-  border-radius: calc(var(--radius-control) + 0.2rem);
-  background: var(--t3-card-translucent);
-}
-.session-item[data-selected="true"] {
-  border-color: var(--t3-focus);
-}
-.session-item .session-row {
-  border: 0;
-  background: transparent;
-}
-.session-actions button {
-  min-height: 2.25rem;
-  padding: 0.4rem 0.75rem;
-}
-.session-row span {
-  color: var(--t3-foreground-secondary);
-  font-size: 0.72rem;
 }
 .session-lifecycle-status {
   min-height: 1.2rem;
@@ -358,10 +321,6 @@ summary {
   .orb {
     width: 7.8rem;
     height: 7.8rem;
-  }
-  .session-row {
-    align-items: flex-start;
-    flex-direction: column;
   }
 }
 @media (prefers-reduced-motion: reduce) {

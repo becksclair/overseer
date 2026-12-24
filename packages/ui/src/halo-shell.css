@@ -516,7 +516,7 @@
   margin: 0 0 18px;
   padding: 0;
 }
-#sessions-panel :is(.session-card, .session-item) {
+#sessions-panel .session-item {
   padding: 14px 12px;
   color: var(--halo-ink);
   background: transparent;
@@ -525,10 +525,41 @@
   border-radius: 0;
   box-shadow: none;
 }
-#sessions-panel :is(.session-card[aria-selected="true"], .session-item[data-selected="true"]) {
+#sessions-panel .session-item[data-selected="true"] {
   background: var(--halo-mist);
   border-color: transparent;
   border-radius: 10px;
+}
+#sessions-panel .session-row {
+  display: grid;
+  justify-content: start;
+  gap: 0.2rem;
+  width: 100%;
+  margin-bottom: 6px;
+  padding: 0;
+  color: inherit;
+  background: transparent;
+  border: 0;
+  font-size: 17px;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+
+  & strong {
+    font-weight: 600;
+  }
+  & span {
+    color: var(--halo-muted);
+    font-size: 14px;
+  }
+  & span:is([data-state="failed"], [data-state="indeterminate"]) {
+    color: var(--halo-red);
+  }
+}
+#sessions-panel .session-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 :root:not([data-shell="wide"]) {

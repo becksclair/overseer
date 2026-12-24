@@ -114,25 +114,6 @@ function usePanelActive(panel: Panel) {
 
 function PanelBackdrop() {
   const active = useCurrentPanel() !== undefined;
-  useEffect(() => {
-    if (!active) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (
-        event.key !== "Escape" ||
-        event.defaultPrevented ||
-        event.isComposing ||
-        document.querySelector(
-          'dialog[open], :popover-open, [role="listbox"], [role="menu"], [role="alertdialog"]',
-        )
-      ) {
-        return;
-      }
-      event.preventDefault();
-      setPanel();
-    };
-    document.addEventListener("keydown", onKeyDown);
-    return () => document.removeEventListener("keydown", onKeyDown);
-  }, [active]);
   if (!active) return null;
   const host = document.querySelector("#app") ?? document.body;
   return createPortal(

@@ -120,13 +120,11 @@ describe("desktop T3 Chat theme", () => {
   });
 
   test("keeps explicit late-result recovery visible and locally deduplicated", async () => {
-    const html = await Bun.file(new URL("../renderer.html", import.meta.url)).text();
     const source = await Bun.file(new URL("./desktop-app.ts", import.meta.url)).text();
     const lateOutcomeSource = await Bun.file(
       new URL("./late-outcome-client.ts", import.meta.url),
     ).text();
-    expect(html).toContain('id="check-results"');
-    expect(html).toContain("Check results");
+    expect(source).toContain('label: "Check results"');
     expect(source).toContain('type: "client.late_outcome.retrieve"');
     expect(lateOutcomeSource).toContain("overseer.lateOutcomeDelivery:");
     expect(source).toContain("lateOutcomeClient.rejectAll(");

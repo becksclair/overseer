@@ -784,7 +784,11 @@ function createWindow() {
   window.webContents.ipc.on("appearance-set", (event, appearance: unknown) => {
     if (!fromDesktopPage(event) || !isAppearance(appearance)) return;
     nativeTheme.themeSource = appearance;
-    writeAppearance(daemonDirectory, appearance);
+    try {
+      writeAppearance(daemonDirectory, appearance);
+    } catch (error) {
+      console.error("The appearance was not saved", error);
+    }
   });
   const githubPreview = createGithubPreviewLookup();
   window.webContents.ipc.handle("github-preview", (event, href) => {
