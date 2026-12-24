@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -20,6 +21,7 @@ import {
   readPhoneToolsTelemetrySummary,
   type PhoneToolsFixture,
 } from "../apps/control/src/phone-selftest-fixture.ts";
+import { migrateUsageLedger, UsageStore } from "../apps/control/src/usage-store.ts";
 import {
   analyzeRecording,
   buildPartnerOfferExpression,
@@ -36,6 +38,7 @@ import {
   parseDtmfDigitsFromTelemetry,
   PARTNER_AUDIO_PROFILES,
   modelBrainEffort,
+  paidExtras,
   parseVoiceSelftestOptions,
   partnerSessionPayload,
   partnerSilentSince,
@@ -1580,4 +1583,47 @@ test("phone-tools telemetry summary records live harness takeover, hold and voic
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+const partnerOf = (...rest: string[]) =>
+  parseVoiceSelftestOptions(["--partner", "scene.md", ...rest]).partner;
+
+test("--beats shortens the call with the scene, unless its length is given", () => {
+  expect(partnerOf()).toMatchObject({ seconds: 180 });
+  expect(partnerOf()).not.toHaveProperty("beats");
+  expect(partnerOf("--beats", "1,4-5")).toMatchObject({ beats: [1, 4, 5], seconds: 74 });
+  expect(partnerOf("--beats", "1", "--partner-s", "90")).toMatchObject({ beats: [1], seconds: 90 });
+  expect(() => parseVoiceSelftestOptions(["--say", "Hi", "--beats", "1"])).toThrow("--beats");
+});
+
+test("what a call spends besides the voices is kept apart by who is paid", () => {
+  const ledger = new Database(":memory:");
+  migrateUsageLedger(ledger);
+  const usage = new UsageStore(ledger);
+  const row = {
+    createdAt: "2026-12-24T10:00:00Z",
+    inputTokens: 0,
+    cachedInputTokens: 0,
+    cacheWriteTokens: 0,
+    outputTokens: 0,
+  };
+  usage.recordAuxiliaryUsage({
+    ...row,
+    provider: "openai",
+    model: "gpt-transcribe",
+    requestId: "a",
+    reportedCostUsd: 0.02,
+  });
+  usage.recordAuxiliaryUsage({
+    ...row,
+    provider: "fireworks",
+    model: "any",
+    requestId: "b",
+    reportedCostUsd: 0.03,
+  });
+  const extras = paidExtras();
+  extras.addUsd(0.01);
+  extras.addLedger(ledger);
+  expect(extras.spent.openaiUsd).toBeCloseTo(0.03);
+  expect(extras.spent.otherUsd).toBeCloseTo(0.03);
 });

@@ -23,7 +23,10 @@
  *   --reply-quiet-ms <n>   in a conversation, her turn is over after this long silent (default 1400)
  *   --partner <scene.md>   instead of scripted lines, a second GPT-Live session plays the other
  *                          side of the call, briefed by the scene file, and talks with her at
- *                          natural speed until --partner-s seconds have passed (default 180)
+ *                          natural speed until the call is over, or --partner-s seconds have
+ *                          passed (default 180)
+ *   --beats <1,4-6>        play only these numbered beats of the scene, in a call to match. For
+ *                          iterating: the whole scene is what proves a change
  *   --partner-voice <v>    the partner's gpt-live voice (default willow, or Dani for es-ES;
  *                          "female" selects willow for en or Madrid Viva for es-ES; also accepts
  *                          "dani-valencia-vivo", "dani-valencia", "dani-madrid", "elena-madrid",
@@ -55,7 +58,8 @@
  *   --turn-timeout-s <n>   give up on a turn after n seconds (default 120)
  *   --quiet-ms <n>         a turn is over after this long idle (default 4000)
  *   --brain-evidence       keep the Brain's messages, tokens and timings in brain-evidence.json
- *   --no-build             reuse apps/desktop/dist instead of rebuilding it
+ *   --no-build             never build the desktop app, and place no call if it is out of date
+ *                          (default: build it when a source has changed)
  *   --fork-from <providerSessionId> fork a recorded synthetic GPT-Live 1.2 session (standard only).
  *                          Use report.json's providerSessionId as the next checkpoint, never a URL.
  *   --no-record            do not record the call (by default OpenAI stores the call for 30
@@ -125,9 +129,14 @@ import { runEffortSchema } from "../packages/operator-contract/src/index.ts";
 import { sessionChannelSchema, type SessionChannel } from "../apps/control/src/session-channel.ts";
 import { ANALYSIS_V2_SCENES, outputTranscript } from "./analysis-v2-scenes.ts";
 import { businessCallRecords } from "../apps/control/src/business-calls.ts";
+import { priceLlmUsage } from "../apps/control/src/usage-pricing.ts";
 import { UsageStore } from "../apps/control/src/usage-store.ts";
+import type { UsageObserver } from "../packages/provider-openai/src/request-usage.ts";
 import { freePort } from "../packages/test-support/src/index.ts";
+import { freshDesktop } from "./desktop-freshness.ts";
 import { projectOpenAiKey } from "./project-env.ts";
+import { beatsSeconds, parseBeats, withBeats } from "./scene-beats.ts";
+import { createSceneJudge, followScene } from "./scene-end.ts";
 import { readAloud } from "./script-voice.ts";
 import { createReader, RehearsalLine, rehearsalUsd } from "./voice-rehearsal.ts";
 import { liveUsd, noteCall, type CallLine, type CallNote } from "./voice-spend.ts";
@@ -260,6 +269,8 @@ export type VoiceSelftestOptions = {
         voice: string | undefined;
         name: string | undefined;
         seconds: number;
+        /** Only these beats of the scene. */
+        beats?: number[];
         audio: PartnerAudioConfig;
       }
     | undefined;
@@ -393,6 +404,10 @@ export function parseVoiceSelftestOptions(argv: string[], guided = false): Voice
     says.some((line) => !line.trim())
   )
     throw new Error('Give --say "<what to say>" lines, or --converse <port>, or --partner <scene>');
+  const rawBeats = values.get("--beats");
+  if (rawBeats !== undefined && partner === undefined)
+    throw new Error("--beats chooses from the scene of a --partner");
+  const beats = rawBeats === undefined ? undefined : parseBeats(rawBeats);
   const line = values.get("--line") ?? (process.env.OVERSEER_VOICE_LINE || "live");
   if (line !== "rehearsal" && line !== "live")
     throw new Error("--line and OVERSEER_VOICE_LINE take rehearsal or live");
@@ -545,7 +560,8 @@ export function parseVoiceSelftestOptions(argv: string[], guided = false): Voice
           scene: partner,
           voice: values.get("--partner-voice"),
           name: values.get("--partner-name"),
-          seconds: numeric("--partner-s", 180),
+          seconds: numeric("--partner-s", beats ? beatsSeconds(beats) : 180),
+          ...(beats && { beats }),
           audio,
         }
       : undefined,
@@ -745,6 +761,28 @@ function parseEnvFileLine(rawLine: string): { key: string; value: string } | und
     }
   }
   return { key, value };
+}
+
+/** Printed once both sides have been heard, which is when a call is known to work. */
+export const BOTH_TALKING = "Both sides are talking";
+
+/** What a call pays for besides the voices: text models, transcription and clips of speech. */
+export function paidExtras() {
+  const spent = { openaiUsd: 0, otherUsd: 0 };
+  const addUsd = (usd: number) => void (spent.openaiUsd += usd);
+  const add: UsageObserver = (usage) =>
+    addUsd(usage.reportedCostUsd ?? priceLlmUsage(usage).costUsd);
+  /** The daemon's own record of the call. */
+  const addLedger = (ledger: Database) => {
+    for (const { provider, usd } of ledger
+      .query<{ provider: string; usd: number }, []>(
+        "SELECT provider, sum(coalesce(reported_cost_usd, cost_usd)) AS usd FROM usage_events WHERE billing_mode = 'api' GROUP BY provider",
+      )
+      .all())
+      if (provider === "openai") spent.openaiUsd += usd;
+      else spent.otherUsd += usd;
+  };
+  return { spent, add, addUsd, addLedger };
 }
 
 /** About the longest a call should take, to reserve its cost before it is placed. */
@@ -2404,6 +2442,12 @@ export async function placeCall(
       selected.sessionChannel === "phone_call")
   )
     throw new Error("The lab requires a guided --with-brain call without seeded plugins");
+  const partnerBrief =
+    selected.partner &&
+    (await readFile(selected.partner.scene, "utf8").then((text) =>
+      selected.partner!.beats ? withBeats(text, selected.partner!.beats) : text,
+    ));
+  freshDesktop({ reuseOnly: !selected.build });
   const brainEnv = selected.withBrain ? await loadSelftestBrainEnv() : {};
   const inherited = selftestEnvironment(process.env);
   const openAiKey = projectOpenAiKey();
@@ -2467,6 +2511,7 @@ export async function placeCall(
   let reader: ReturnType<typeof createReader> | undefined;
   let rehearsal: RehearsalLine | undefined;
   let dialedAt: number | undefined;
+  const extras = paidExtras();
   const stopChildren = async () => {
     for (const child of children.toReversed()) {
       child.kill("SIGTERM");
@@ -2500,14 +2545,6 @@ export async function placeCall(
     if (selected.ownerPassphrase) {
       const store = new PhoneLinePassphraseStore(scratch);
       await store.setPassphrase(selected.ownerPassphrase);
-    }
-    if (selected.build) {
-      const build = Bun.spawnSync(["bun", "run", "--cwd", "apps/desktop", "build"], {
-        cwd: projectRoot,
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      if (!build.success) throw new Error(`Desktop build failed: ${build.stderr.toString()}`);
     }
     const revision = Bun.spawnSync(["git", "rev-parse", "--short", "HEAD"], { cwd: projectRoot });
     const dirty = Bun.spawnSync(["git", "status", "--porcelain"], { cwd: projectRoot });
@@ -2683,6 +2720,7 @@ export async function placeCall(
     if (partnerConfig) {
       report.partner = {
         scene: partnerConfig.scene,
+        ...(partnerConfig.beats && { beats: partnerConfig.beats }),
         voice: partnerConfig.voice,
         ...(partnerConfig.name ? { name: partnerConfig.name } : {}),
         language: partnerLocale,
@@ -2945,7 +2983,7 @@ export async function placeCall(
       await startPartner(
         page,
         {
-          brief: await readFile(partnerConfig.scene, "utf8"),
+          brief: partnerBrief!,
           voice: partnerConfig.voice,
           name: partnerConfig.name,
           language: partnerConfig.language,
@@ -3001,6 +3039,7 @@ export async function placeCall(
               await readAloud(text, {
                 locale: personaLocale,
                 apiKey: mergedEnv.OPENAI_API_KEY ?? "",
+                onPaid: extras.addUsd,
               }),
             ).toString("base64");
       const startedAt = Date.now();
@@ -3174,10 +3213,26 @@ export async function placeCall(
             )
             .catch(() => false);
         };
-        while (Date.now() < deadline && !(await snapshot()).farewellEnded) {
+        const follow = followScene(
+          createSceneJudge({ apiKey: mergedEnv.OPENAI_API_KEY ?? "", onUsage: extras.add }),
+          selected.holdResumeAfterMs,
+        );
+        let talking = false;
+        while (Date.now() < deadline) {
+          const { farewellEnded, working } = await snapshot();
+          if (farewellEnded) break;
           const trace = await page!
             .evaluate<PartnerTraceEvent[]>("window.overseerSyntheticMic?.trace ?? []")
             .catch(() => [] as PartnerTraceEvent[]);
+          const state = await follow(trace, Date.now(), working);
+          if (state.both && !talking) {
+            talking = true;
+            console.log(BOTH_TALKING);
+          }
+          if (state.hangUp) {
+            report.hungUpWhenOver = true;
+            break;
+          }
           if (selected.dtmfPartnerBridge && phoneToolsLogPath) {
             const raw = await readFile(phoneToolsLogPath, "utf8").catch(() => "");
             const digitsList = parseDtmfDigitsFromTelemetry(raw);
@@ -3189,7 +3244,8 @@ export async function placeCall(
             }
             dtmfNotified = Math.max(dtmfNotified, digitsList.length);
           }
-          if (selected.holdResumeAfterMs !== undefined) {
+          // Nobody who has said goodbye is on hold.
+          if (selected.holdResumeAfterMs !== undefined && state.waiting) {
             const now = Date.now();
             const silentSince = partnerSilentSince(trace, now, selected.holdResumeAfterMs);
             if (silentSince !== undefined && holdCueForLastDeltaAt !== silentSince) {
@@ -3395,6 +3451,9 @@ export async function placeCall(
   }
   try {
     const ledger = new Database(database, { readonly: true });
+    extras.addLedger(ledger);
+    note?.settle({ usd, seconds, ...extras.spent });
+    Object.assign(report.voices as object, extras.spent);
     if (selected.apparitionLab) report.labUsage = labUsage(ledger);
     if (callbackPhone) report.callbackOutcome = callbackEvidence(ledger);
     report.events = ledger
@@ -3643,7 +3702,10 @@ export async function placeCall(
     );
   if (report.providerSessionId)
     console.log(`Provider session (${report.callMode}): ${report.providerSessionId}`);
-  console.log(`${selected.line}: ${Math.round(seconds)} s, $${usd.toFixed(3)} for the voices`);
+  const { openaiUsd, otherUsd } = extras.spent;
+  console.log(
+    `${selected.line}: ${Math.round(seconds)} s, $${usd.toFixed(3)} for the voices, $${(openaiUsd + otherUsd).toFixed(3)} for everything else`,
+  );
   if (report.recording) console.log(`Recording: ${report.recording}`);
   if (report.recordingTight) console.log(`Without the pauses: ${report.recordingTight}`);
   console.log(`Evidence: ${evidence}`);

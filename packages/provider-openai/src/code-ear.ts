@@ -7,6 +7,7 @@
  */
 import type { VoiceLocale } from "@overseer/protocol";
 import type { CodeJudge } from "./intent.ts";
+import type { UsageObserver } from "./request-usage.ts";
 import { SPANISH_LETTERS } from "./spoken-codes.ts";
 
 const words = (text: string) => text.split(" ");
@@ -330,17 +331,18 @@ const swap = (a: Heard, b: Heard) =>
 
 export const EAR_SAMPLE_RATE_HZ = 24_000;
 
-function wav(pcm: Uint8Array): Blob {
+/** Mono unless `channels` says otherwise. */
+export function wav(pcm: Uint8Array, channels = 1): Blob {
   const header = Buffer.alloc(44);
   header.write("RIFF", 0);
   header.writeUInt32LE(36 + pcm.byteLength, 4);
   header.write("WAVEfmt ", 8);
   header.writeUInt32LE(16, 16);
   header.writeUInt16LE(1, 20);
-  header.writeUInt16LE(1, 22);
+  header.writeUInt16LE(channels, 22);
   header.writeUInt32LE(EAR_SAMPLE_RATE_HZ, 24);
-  header.writeUInt32LE(EAR_SAMPLE_RATE_HZ * 2, 28);
-  header.writeUInt16LE(2, 32);
+  header.writeUInt32LE(EAR_SAMPLE_RATE_HZ * 2 * channels, 28);
+  header.writeUInt16LE(2 * channels, 32);
   header.writeUInt16LE(16, 34);
   header.write("data", 36);
   header.writeUInt32LE(pcm.byteLength, 40);
@@ -357,20 +359,29 @@ export type CodeEar = (clip: {
 }) => Promise<{ code: string; said: string; heard: string } | undefined>;
 
 /** A recogniser sometimes drops a digit itself, so a slip counts only when two of them miss it. */
-const RECOGNISERS = ["gpt-transcribe", "gpt-4o-transcribe"] as const;
+export const RECOGNISERS = [
+  { model: "gpt-transcribe", minuteUsd: 0.0045 },
+  { model: "gpt-4o-transcribe", minuteUsd: 0.006 },
+] as const;
 
-export function createCodeEar(options: {
+type TranscriberOptions = {
   apiKey: string;
-  /** Asked once the digits differ, since "nine oh five" may be heard as "9:05". */
-  isCode: CodeJudge;
+  onUsage?: UsageObserver;
   fetch?: (url: string, init: RequestInit) => Promise<Response>;
   timeoutMs?: number;
-}): CodeEar {
-  const transcribe = async (model: string, clip: Blob, locale: VoiceLocale) => {
+};
+
+/** What one recogniser hears in a clip of 24 kHz mono PCM16. */
+export function createTranscriber(options: TranscriberOptions) {
+  return async (
+    { model, minuteUsd }: (typeof RECOGNISERS)[number],
+    pcm: Uint8Array,
+    locale: VoiceLocale,
+  ): Promise<string> => {
     const body = new FormData();
     body.set("model", model);
     body.set("language", locale.slice(0, 2));
-    body.set("file", clip, "said.wav");
+    body.set("file", wav(pcm), "said.wav");
     const response = await (options.fetch ?? fetch)(
       "https://api.openai.com/v1/audio/transcriptions",
       {
@@ -385,15 +396,36 @@ export function createCodeEar(options: {
       await response.body?.cancel().catch(() => {});
       throw new Error(`Transcription responded with HTTP ${response.status}`);
     }
-    return String(((await response.json()) as { text?: unknown }).text ?? "");
+    const { text } = (await response.json()) as { text?: unknown };
+    // Billed by the length of the clip, so the tokens it reports are left out.
+    options.onUsage?.({
+      provider: "openai",
+      model,
+      createdAt: new Date().toISOString(),
+      requestId: crypto.randomUUID(),
+      inputTokens: 0,
+      cachedInputTokens: 0,
+      cacheWriteTokens: 0,
+      outputTokens: 0,
+      reportedCostUsd: (pcm.byteLength / (EAR_SAMPLE_RATE_HZ * 2 * 60)) * minuteUsd,
+    });
+    return String(text ?? "");
   };
+}
+
+export function createCodeEar(
+  options: TranscriberOptions & {
+    /** Asked once the digits differ, since "nine oh five" may be heard as "9:05". */
+    isCode: CodeJudge;
+  },
+): CodeEar {
+  const transcribe = createTranscriber(options);
   return async ({ pcm, said, locale, allowed }) => {
     let missed = codesIn(said);
-    const clip = wav(pcm);
     let heard = "";
-    for (const model of RECOGNISERS) {
+    for (const recogniser of RECOGNISERS) {
       if (!allowed()) return;
-      heard = await transcribe(model, clip, locale);
+      heard = await transcribe(recogniser, pcm, locale);
       const now = new Set(misread(said, heard).map(({ digits }) => digits));
       missed = missed.filter(({ digits }) => now.has(digits));
       if (!missed.length) return;

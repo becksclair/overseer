@@ -21,6 +21,10 @@ const ACCENT: Record<VoiceLocale, string> = {
     "Castellano de España, con acento de Madrid. Tono natural y relajado, de charla por teléfono.",
 };
 
+/** 24 kHz mono PCM16, and what OpenAI's audio tokens come to for a minute of it. */
+const WAV_BYTES_PER_MINUTE = 24_000 * 2 * 60;
+const OPENAI_MINUTE_USD = 0.015;
+
 /** A WAV of the line. */
 export async function readAloud(
   input: string,
@@ -30,12 +34,15 @@ export async function readAloud(
     env = { ...process.env, ...projectEnv() },
     cache = join(homedir(), ".cache", "overseer", "voice-clips"),
     fetch: request = fetch as Fetch,
+    onPaid,
   }: {
     locale: VoiceLocale;
     apiKey: string;
     env?: NodeJS.ProcessEnv;
     cache?: string;
     fetch?: Fetch;
+    /** About what a new clip cost. */
+    onPaid?: (usd: number) => void;
   },
 ): Promise<Uint8Array> {
   const pocket = locale === "en" && env.POCKET_TTS_API_KEY && env.TTS_VOICE_FEMALE;
@@ -64,6 +71,7 @@ export async function readAloud(
   if (!response.ok)
     throw new Error(`Reading a line aloud (${service.voice.model}): HTTP ${response.status}`);
   const wav = new Uint8Array(await response.arrayBuffer());
+  if (!pocket) onPaid?.((wav.byteLength / WAV_BYTES_PER_MINUTE) * OPENAI_MINUTE_USD);
 
   // Runs in parallel can want the same clip, so none may read half of one.
   await mkdir(cache, { recursive: true });

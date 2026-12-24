@@ -47,7 +47,7 @@ If a grader rejects a valid response, fix the grader and verify it still catches
 
 ### Rehearse before paying for a voice
 
-Settle facts, tools and deliveries on the rehearsal line. Place live calls for what only a voice can show, with several checks in a call and a replayed opening where the scenario allows it. Both sides of a live call stay on a voice model that hears and speaks like a person. Never replace the simulated person with a text model and synthesized speech. `verify-overseer-voice` explains how.
+Settle facts, tools and deliveries on the rehearsal line. Replay a recorded call after changing only how it is checked. Try new wording for codes on a one-sided probe, shorten a scene to the beats that changed while iterating, and run whole scenes and large counts once, on the final version. Place live calls for what only a voice can show, with several checks in a call and a replayed opening where the scenario allows it. Both sides of a live call stay on a voice model that hears and speaks like a person. Never replace the simulated person with a text model and synthesized speech. `verify-overseer-voice` explains how.
 
 ### Evaluate GPT Live conversations by listening
 

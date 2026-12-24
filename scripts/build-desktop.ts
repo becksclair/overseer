@@ -190,6 +190,9 @@ export async function ensureLinuxClickthroughArtifact(
   }
 }
 
+/** Names the sources a build was made from. `desktop-freshness.ts` writes it once a build is done. */
+export const BUILT_FROM = ".sources";
+
 export interface DesktopBuildOutputs {
   outputRoot: string;
   rendererOutputRoot?: string;
@@ -227,6 +230,7 @@ export async function buildDesktopMainArtifacts(
 ): Promise<void> {
   const outputRoot = resolve(outputRootInput);
   await mkdir(outputRoot, { recursive: true });
+  await rm(join(outputRoot, BUILT_FROM), { force: true });
   if (process.platform === "darwin") {
     const source = resolve(projectRoot, "apps/desktop/native/mac-location");
     const helper = resolve(outputRoot, "Overseer Location.app");

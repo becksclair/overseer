@@ -29,6 +29,7 @@ import { join, resolve } from "node:path";
 import { parseEnv } from "node:util";
 import type { VoiceLocale } from "../packages/protocol/src/index.ts";
 import type { LiveContextFixture } from "../apps/control/src/live-context-briefing.ts";
+import { freshDesktop } from "./desktop-freshness.ts";
 import {
   assessmentForm,
   readAssessment,
@@ -867,12 +868,7 @@ async function runArms(opts: BexEvalOptions, assistantLabel: string) {
   if (opts.mode !== "enhanced") await writeFile(emptyFixturePath, "{}\n");
 
   if (opts.build) {
-    const build = Bun.spawnSync(["bun", "run", "--cwd", "apps/desktop", "build"], {
-      cwd: projectRoot,
-      stdout: "inherit",
-      stderr: "inherit",
-    });
-    if (!build.success) throw new Error("Desktop build failed before Bex context eval");
+    freshDesktop();
   }
 
   const arms: Array<"enhanced" | "baseline"> =
