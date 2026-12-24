@@ -13,6 +13,7 @@ import {
 import { createOwnerEmbedder } from "./owner-embedder.ts";
 import { consumeOwnerFrames, readVideoTrack } from "./owner-track-source.ts";
 import type { FaceBox, LandmarkerFrameSource } from "./face-detection.ts";
+import { brighten } from "./face-finder.ts";
 import { fromWallTime } from "./wall-clock.ts";
 import { createOwnerDetector, type OwnerDetector, DETECTOR_LIMIT } from "./owner-detector.ts";
 
@@ -47,8 +48,13 @@ export interface CameraIdentityStartInput {
 
 export interface CameraIdentityRuntimePorts {
   showTrack?(observation: OwnerTrackObservation): void;
-  /** One picture was checked. `faces` are all in it, whoever they are. */
-  looked?(look: { capturedAtMs: number; faces: FaceBox[] }): void;
+  /** One picture was checked. `faces` are all in it, whoever they are, and `faint` may be some. */
+  looked?(look: {
+    sequence: number;
+    capturedAtMs: number;
+    faces: FaceBox[];
+    faint: readonly FaceBox[];
+  }): void;
   loadModels(): Promise<IdentityModelAssets>;
   loadOwnerProfile(): Promise<OwnerEmbedding | null>;
   sendIdentityHint(input: {
@@ -185,15 +191,21 @@ export function createCameraIdentityRuntime(
       const detection = detector.detect(picture);
       detecting = true;
       const found = detection instanceof Promise ? await detection : detection;
-      const { faces, head, covered, mark } = found;
+      const { faces, faint = [], head, covered, mark } = found;
       if (token !== runToken) return null;
       detecting = false;
       if (revision !== sourceRevision) return null;
+      const picked = decoded?.sequence ?? ++sequence;
       if (profile && embedder)
-        ports.looked?.({ capturedAtMs, faces: faces.map(({ faceBox }) => faceBox) });
+        ports.looked?.({
+          sequence: picked,
+          capturedAtMs,
+          faces: faces.map(({ faceBox }) => faceBox),
+          faint,
+        });
       const frame = {
         generation: token,
-        sequence: decoded?.sequence ?? ++sequence,
+        sequence: picked,
         capturedAtMs,
         atMs,
         boxes: faces.length >= DETECTOR_LIMIT ? [] : faces.map((f) => f.faceBox),
@@ -208,6 +220,7 @@ export function createCameraIdentityRuntime(
       if (inFlight || !local.needsVerification(frame, now() < soonUntil)) return local.track(frame);
       const rgba = capture.readRgba();
       if (!rgba) return local.verified(frame, undefined);
+      brighten(rgba);
       local.beginVerification(frame);
       void local.track(frame);
       verifying = true;

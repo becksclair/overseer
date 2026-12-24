@@ -1411,6 +1411,22 @@ export class Ledger {
         migrateJobAlerts(this.database);
         this.database.exec("PRAGMA user_version = 78");
       });
+    if (version < 79)
+      this.transaction(() => {
+        // The desktop app reports what it posted too, and it is not an enrolled device.
+        this.database.exec(`
+          CREATE TABLE phone_inbox_notifications_v79 (
+            device_id TEXT NOT NULL,
+            entry_key TEXT NOT NULL,
+            posted_at TEXT NOT NULL,
+            PRIMARY KEY (device_id, entry_key)
+          ) STRICT;
+          INSERT INTO phone_inbox_notifications_v79 SELECT * FROM phone_inbox_notifications;
+          DROP TABLE phone_inbox_notifications;
+          ALTER TABLE phone_inbox_notifications_v79 RENAME TO phone_inbox_notifications;
+          PRAGMA user_version = 79;
+        `);
+      });
   }
 
   /** A request held until T3 Code answers waits as `queued`, outside the one-task slot. */
@@ -2525,6 +2541,9 @@ export class Ledger {
       const device = this.#androidEnrollment.revokeAndroidDevice(deviceId, now);
       this.database.query("DELETE FROM android_handoff_tokens WHERE device_id = ?").run(deviceId);
       this.database.query("DELETE FROM android_handoffs WHERE device_id = ?").run(deviceId);
+      this.database
+        .query("DELETE FROM phone_inbox_notifications WHERE device_id = ?")
+        .run(deviceId);
       return device;
     });
   }

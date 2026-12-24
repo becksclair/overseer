@@ -7,7 +7,9 @@ follower (ViTTrack) from the OpenCV model zoo in `apps/desktop/assets`, with the
 Paired Android and iPad calls require the owner's existing opt-in to share the profile with that device.
 Start a call and turn on a camera. On desktop choose Device or share a video feed in Cam Kontrol.
 Only the local preview gets the yellow ADMIN reticle. Its shape is measured from Person of Interest and is the same
-on desktop, Android and iPad. A match is visual context for this frame. It grants no
+on desktop, Android and iPad. On desktop every other face gets a white one without a label: somebody is there, and it is
+not known who. It appears with the second picture that shows the face, turns yellow when the owner matches and is only
+drawn. Nobody is compared or followed because of it. A match is visual context for this frame. It grants no
 authority, does not identify a speaker and makes no claim about later frames.
 
 The desktop detector reserves one overflow slot above the existing 32-face hint protocol. The mobile
@@ -27,6 +29,13 @@ This keeps a slow renewal from overrunning the previous verification. A non-matc
 500 ms interval. Mobile crop scheduling stays native.
 
 ## Following one head on the desktop
+
+A dark picture is brightened before the face finder and the comparison see it: fully up to a mean
+brightness of 40 of 255, less up to 60, not at all from there. This happens on the way to the models
+only, so the call and the screen show the picture as it is. On recordings from a real PIXY
+in a dark room it more than doubled the pictures with a face in them (16 to 35 of 45) and raised
+matches from 45 to 57 of 65 where there was a little more light. In the darkest place a face is found
+but never matches, whatever cropping, brightening or averaging was tried, so it does not get the mark.
 
 A matched owner who is alone in the picture is followed by their looks. From the matched picture on,
 ViTTrack finds the same head in every picture, in parallel with the face finder. While a face is
@@ -180,6 +189,8 @@ the owner presses Follow. The limits are in `owner-search.ts`.
   second. About 20° right behind the camera stay out of sight.
 - Where it passes a face it stops, at the nearest of those views, and compares it for up to 1.5 s. It
   judges only pictures taken after the motors came to rest. Every face gets one such stop.
+- In a dark picture (mean brightness under 60 of 255) a face that is too faint to compare also earns
+  that stop. It never gets the mark and is never followed.
 - After that it stops at each view in turn, about 0.3 s when it is empty, for a face that was turned
   away or blurred before.
 - It turns towards a face itself only when that face has matched, or when the top or bottom of the

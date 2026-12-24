@@ -29,22 +29,26 @@ test("the reticle follows centered cover cropping at every preview size", () => 
   }
 });
 
-test("the square surrounds the face, and stays centered on it", () => {
+test("the square has the whole head in it, with the hair and the chin", () => {
   const face = { left: 70, top: 30, width: 30, height: 40 };
   const square = reticleSquare(face, 184, 103.5);
-  expect(square.side).toBeCloseTo(53.2);
+  expect(square.side).toBeCloseTo(56);
   expect(square.left + square.side / 2).toBeCloseTo(85);
-  expect(square.top + square.side / 2).toBeCloseTo(50);
+  expect(square.top).toBeLessThan(face.top - 0.28 * face.height);
+  expect(square.top + square.side).toBeGreaterThan(face.top + 1.09 * face.height);
   expect(reticleSquare({ ...face, left: -20, top: -10 }, 184, 103.5)).toMatchObject({
-    left: -31.6,
-    top: -16.6,
+    left: -33,
+    top: -22,
   });
-  expect(reticleSquare({ ...face, height: 103 }, 184, 103.5).side).toBe(103.5);
-  expect(reticleSquare({ left: 80, top: 40, width: 4, height: 6 }, 184, 103.5)).toEqual({
-    left: 72,
-    top: 33,
-    side: 20,
-  });
+  expect(reticleSquare({ left: 80, top: 40, width: 4, height: 6 }, 184, 103.5).side).toBe(20);
+});
+
+test("the square of a face that fills the preview keeps the chin in it", () => {
+  for (const height of [80, 95, 103]) {
+    const { top, side } = reticleSquare({ left: 50, top: 0, width: 70, height }, 184, 103.5);
+    expect(side).toBe(103.5);
+    expect(top + side).toBeGreaterThanOrEqual(height);
+  }
 });
 
 const at = (x: number, size = 0.3) => ({
@@ -92,7 +96,6 @@ test("the square of a mostly cropped face stays off the face next to it", () => 
     { xMin: 0.42, yMin: 0.36, xMax: 0.58, yMax: 0.49 },
   ].map((box) => projectOwnerBox(box, 720, 1280, 180, 101)) as [Face, Face];
   const square = reticleSquare(owner, 180, 101);
-  expect(square.top + square.side / 2).toBeCloseTo(owner.top + owner.height / 2);
   expect(square.top + square.side).toBeLessThan(other.top + other.height / 2);
 });
 

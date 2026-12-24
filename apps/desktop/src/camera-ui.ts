@@ -92,7 +92,7 @@ export interface BoundCameraController extends CameraController {
 
 export function bindCamera(elements: CameraElements): BoundCameraController {
   const { button, panel, preview, title, follow, stop, notice, live } = elements;
-  const drawMark = bindOwnerOverlay(preview);
+  const overlay = bindOwnerOverlay(preview);
   /** The last picture that was only checked. The preview still shows one from before it. */
   let heldSequence = -1;
   let follows: { cameraId: string; state: CameraFollowState; takenOver: boolean } | undefined;
@@ -142,21 +142,28 @@ export function bindCamera(elements: CameraElements): BoundCameraController {
   }
 
   /** While the owner is out of sight, the main process also has to know what was looked at in vain. */
-  function reportLook({ capturedAtMs, ...look }: CameraLook) {
+  function reportLook({ capturedAtMs, faces }: CameraLook) {
     if (!activeRun?.shared || following() === "paused") return;
     if (following() === "following" && ownerInSight) return;
     void window.overseer.camera.followLook({
       cameraId: activeRun.cameraId,
       capturedAtMs: toWallTime(capturedAtMs),
-      ...look,
+      faces,
     });
   }
 
-  const identity = createBrowserCameraIdentityRuntime((observation) => {
-    const { box, ...unseen } = observation;
-    drawMark(box && observation.sequence > heldSequence ? observation : unseen);
-    reportOwner(observation);
-  }, reportLook);
+  const identity = createBrowserCameraIdentityRuntime(
+    (observation) => {
+      const { box, ...unseen } = observation;
+      overlay.showOwner(box && observation.sequence > heldSequence ? observation : unseen);
+      reportOwner(observation);
+    },
+    ({ sequence, capturedAtMs, faces, faint }) => {
+      if (sequence > heldSequence) overlay.showFaces(capturedAtMs, faces, faint);
+      else overlay.clearFaces();
+      reportLook({ capturedAtMs, faces: [...faces, ...faint] });
+    },
+  );
   let stream: MediaStream | undefined;
   let activeRun: { cameraId: string; shared: boolean } | undefined;
   let noticeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -201,6 +208,7 @@ export function bindCamera(elements: CameraElements): BoundCameraController {
           stop() {
             activeRun = undefined;
             identity.stop();
+            overlay.clearFaces();
             sharedSource.stop();
           },
         };
@@ -229,6 +237,7 @@ export function bindCamera(elements: CameraElements): BoundCameraController {
           released = true;
           activeRun = undefined;
           identity.stop();
+          overlay.clearFaces();
           if (capture) capture.stop();
           else for (const track of opened.getTracks()) track.stop();
           if (stream === opened) stream = undefined;

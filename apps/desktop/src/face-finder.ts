@@ -13,6 +13,8 @@ import type { FaceBox } from "./face-detection.ts";
 /** The model takes a square of this size. The picture fills its top left corner. */
 export const FINDER_SIZE = 640;
 const MIN_SCORE = 0.7;
+/** In a dark picture, a face from this score on is worth a stop of a camera that turns past it. */
+const FAINT_SCORE = 0.5;
 const MAX_OVERLAP = 0.3;
 /** How far the nose may be from the middle of the eyes, in eye distances, before a face is side-on. */
 const SIDE_ON = 0.5;
@@ -25,6 +27,28 @@ export interface FoundFace {
 }
 
 type Outputs = Record<string, { data: ArrayLike<number> } | undefined>;
+
+/** Mean brightness, of 255. Up to the first a picture gets all of the lift, from the second on none. */
+const DARK = { full: 40, none: 60 };
+const LIFT = 0.6;
+
+/** Brightens a dark picture in place, or leaves it alone. Tells whether it was dark. */
+export function brighten(rgba: Uint8ClampedArray | Uint8Array) {
+  let sum = 0;
+  let count = 0;
+  // Every 16th pixel is enough for the mean.
+  for (let i = 1; i < rgba.length; i += 64) {
+    sum += rgba[i]!;
+    count++;
+  }
+  const dark = Math.min(1, (DARK.none - sum / count) / (DARK.none - DARK.full));
+  if (!(dark > 0)) return false;
+  const power = 1 + (LIFT - 1) * dark;
+  const lifted = Uint8Array.from({ length: 256 }, (_, v) => Math.round(255 * (v / 255) ** power));
+  for (let i = 0; i < rgba.length; i += 4)
+    for (let channel = i; channel < i + 3; channel++) rgba[channel] = lifted[rgba[channel]!]!;
+  return true;
+}
 
 /** Blue, green and red planes with values from 0 to 255. */
 export function finderInput(rgba: Uint8ClampedArray, width: number, height: number) {
@@ -41,7 +65,7 @@ export function finderInput(rgba: Uint8ClampedArray, width: number, height: numb
   return input;
 }
 
-/** The faces in a picture of this size, largest first. */
+/** The faces in a picture of this size, largest first, and faces that are too faint to compare. */
 export function readFaces(outputs: Outputs, width: number, height: number, limit: number) {
   const found: { score: number; box: FaceBox; points: Point2[] }[] = [];
   for (const step of [8, 16, 32]) {
@@ -53,7 +77,7 @@ export function readFaces(outputs: Outputs, width: number, height: number, limit
     const columns = FINDER_SIZE / step;
     for (let i = 0; i < columns * columns; i++) {
       const score = Math.sqrt(Math.max(0, sure[i]!) * Math.max(0, there[i]!));
-      if (!(score >= MIN_SCORE)) continue;
+      if (!(score >= FAINT_SCORE)) continue;
       const column = i % columns;
       const row = Math.floor(i / columns);
       const x = (column + boxes[4 * i]!) * step;
@@ -82,7 +106,8 @@ export function readFaces(outputs: Outputs, width: number, height: number, limit
     if (kept.length < limit && kept.every(({ box }) => boundingBoxIou(box, face.box) < MAX_OVERLAP))
       kept.push(face);
   const area = ({ box }: (typeof found)[number]) => (box.xMax - box.xMin) * (box.yMax - box.yMin);
-  return kept
+  const faces = kept
+    .filter(({ score }) => score >= MIN_SCORE)
     .toSorted((a, b) => area(b) - area(a))
     .map(({ box, points }): FoundFace => {
       const [one, other, nose] = points as [Point2, Point2, Point2];
@@ -93,4 +118,5 @@ export function readFaces(outputs: Outputs, width: number, height: number, limit
         sideOn: !(Math.abs(nose.x - (one.x + other.x) / 2) < SIDE_ON * eyes),
       };
     });
+  return { faces, faint: kept.filter(({ score }) => score < MIN_SCORE).map(({ box }) => box) };
 }

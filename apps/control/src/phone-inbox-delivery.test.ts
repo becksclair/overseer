@@ -7,7 +7,11 @@ import { GoogleAuth } from "google-auth-library";
 import { fcmPhoneInboxPush } from "./handoff-push.ts";
 import { Ledger } from "./ledger.ts";
 import { OutboundErrandOrchestrator } from "./outbound-errand.ts";
-import { PhoneInboxDelivery, type PhoneInboxPush } from "./phone-inbox-delivery.ts";
+import {
+  PhoneInboxDelivery,
+  TAKE_DOWN_DELAY_MS,
+  type PhoneInboxPush,
+} from "./phone-inbox-delivery.ts";
 import { createControlService } from "./service.ts";
 import { SessionPlanStore } from "./session-plan-store.ts";
 
@@ -100,15 +104,16 @@ function openLedger(path = ":memory:") {
 
 function delivery(ledger: Ledger, push: PhoneInboxPush, deviceId = "phone-1") {
   const recipient = { deviceId, token: "token-1" as string | null };
+  const recipients = [recipient];
   const inbox = new PhoneInboxDelivery({
     database: ledger.database,
     store: ledger.phoneErrands,
     dueReminders: () => ledger.reminders.unacknowledged(),
-    recipient: () => recipient,
+    recipients: () => recipients,
     push,
   });
   cleanups.push(() => inbox.close());
-  return { inbox, recipient };
+  return { inbox, recipient, recipients };
 }
 
 /** Runs pending promise callbacks while timers are faked. */
@@ -228,7 +233,7 @@ describe("phone inbox delivery to a closed app", () => {
     inbox.wake();
     expect(pushes).toHaveLength(2);
     expect(inbox.acknowledge(mine, [cardKey])).toBe(1);
-    inbox.recipientChanged();
+    inbox.wake();
     expect(pushes).toHaveLength(2);
   });
 
@@ -260,11 +265,33 @@ describe("phone inbox delivery to a closed app", () => {
     expect(attempts).toBe(3);
   });
 
+  test("does not retry for a phone that was revoked in the meantime", async () => {
+    jest.useFakeTimers();
+    cleanups.push(() => jest.useRealTimers());
+    const ledger = openLedger();
+    let attempts = 0;
+    const { inbox, recipients } = delivery(ledger, async () => {
+      attempts++;
+      throw new Error("FCM offline");
+    });
+    errand(ledger).upsertInboxItem(result("one"));
+    inbox.wake();
+    await settle();
+    recipients.pop();
+    jest.advanceTimersByTime(HOUR);
+    await settle();
+    expect(attempts).toBe(1);
+  });
+
   test("a due reminder waits for the phone's receipt, however long that takes", () => {
     const ledger = openLedger();
     const mine = phone(ledger, "Phone");
     const pushes: number[] = [];
-    const { inbox } = delivery(ledger, async (_t, _id, ttl) => void pushes.push(ttl), mine);
+    const { inbox } = delivery(
+      ledger,
+      async (_token, _id, { ttlSeconds }) => void pushes.push(ttlSeconds),
+      mine,
+    );
     const id = dueReminder(ledger, "Call the vet");
     inbox.wake();
     inbox.wake();
@@ -285,29 +312,97 @@ describe("phone inbox delivery to a closed app", () => {
     expect(inbox.fetch(mine).current).toHaveLength(2);
   });
 
-  test("wakes the phone once to take down what was settled elsewhere", () => {
+  test("takes down together what was settled elsewhere, without delaying a new alert", async () => {
+    jest.useFakeTimers();
+    cleanups.push(() => jest.useRealTimers());
     const ledger = openLedger();
     const mine = phone(ledger, "Phone");
+    const pushes: boolean[] = [];
+    const { inbox } = delivery(
+      ledger,
+      async (_token, _id, { urgent }) => void pushes.push(urgent),
+      mine,
+    );
+    const names = Array.from({ length: 20 }, (_, index) => `result-${index}`);
+    for (const name of names) errand(ledger).upsertInboxItem(result(name));
+    inbox.wake();
+    inbox.acknowledge(
+      mine,
+      names.map((name) => `item:${name}`),
+    );
+    expect(pushes).toEqual([true]);
+    for (const name of names.slice(1)) {
+      ledger.phoneErrands.markInboxItemReviewed(name, "read");
+      inbox.wake();
+      jest.advanceTimersByTime(200);
+    }
+    expect(pushes).toEqual([true]);
+    jest.advanceTimersByTime(TAKE_DOWN_DELAY_MS);
+    expect(pushes).toEqual([true, false]);
+    expect(inbox.fetch(mine)).toMatchObject({ current: ["item:result-0"], items: [] });
+
+    // What is new is not held back, and the same fetch takes down what is settled.
+    ledger.phoneErrands.markInboxItemReviewed("result-0", "read");
+    inbox.wake();
+    dueReminder(ledger, "Call the vet");
+    inbox.wake();
+    expect(pushes).toEqual([true, false, true]);
+    jest.advanceTimersByTime(TAKE_DOWN_DELAY_MS);
+    expect(pushes).toEqual([true, false, true]);
+  });
+
+  test("each device is told once, keeps its own receipt and fails on its own", async () => {
+    jest.useFakeTimers();
+    cleanups.push(() => jest.useRealTimers());
+    const ledger = openLedger();
+    const [first, second] = [phone(ledger, "First"), phone(ledger, "Second")];
     const pushes: string[] = [];
-    const { inbox } = delivery(ledger, async (token) => void pushes.push(token), mine);
+    let offline = true;
+    const recipients = [
+      { deviceId: first, token: "first" },
+      { deviceId: second, token: "second" },
+    ];
+    const inbox = new PhoneInboxDelivery({
+      database: ledger.database,
+      store: ledger.phoneErrands,
+      dueReminders: () => ledger.reminders.unacknowledged(),
+      recipients: () => recipients,
+      push: async (token) => {
+        pushes.push(token);
+        if (token === "second" && offline) throw new Error("FCM offline");
+      },
+    });
+    cleanups.push(() => inbox.close());
     const id = dueReminder(ledger, "Call the vet");
-    errand(ledger).upsertInboxItem(result("one"));
+    const key = `reminder:${id}`;
     inbox.wake();
-    inbox.acknowledge(mine, [`reminder:${id}`, "item:one"]);
-    inbox.wake();
-    expect(pushes).toHaveLength(1);
+    await settle();
+    expect(pushes).toEqual(["first", "second"]);
+    expect(inbox.acknowledge(first, [key])).toBe(1);
+    expect(inbox.fetch(first).reminders).toEqual([]);
+    // The desktop app is not woken. It asks, and has its own receipt.
+    for (const device of [second, "desktop:one"])
+      expect(inbox.fetch(device).reminders).toEqual([{ id, title: "Call the vet" }]);
+
+    offline = false;
+    jest.advanceTimersByTime(15_000);
+    await settle();
+    expect(pushes).toEqual(["first", "second", "second"]);
+    inbox.acknowledge(second, [key]);
+    inbox.acknowledge("desktop:one", [key]);
 
     ledger.reminders.acknowledge(id, Date.now());
     inbox.wake();
+    jest.advanceTimersByTime(TAKE_DOWN_DELAY_MS);
+    expect(pushes.slice(3).toSorted()).toEqual(["first", "second"]);
+    for (const device of [first, second, "desktop:one"])
+      expect(inbox.fetch(device)).toMatchObject({ current: [], reminders: [] });
+
+    // A phone that is no longer a recipient is not woken for anything.
+    recipients.pop();
+    dueReminder(ledger, "Water the plants");
     inbox.wake();
-    expect(pushes).toHaveLength(2);
-    expect(inbox.fetch(mine)).toMatchObject({ current: ["item:one"], reminders: [] });
-    ledger.phoneErrands.markInboxItemReviewed("one", "read");
-    inbox.wake();
-    expect(pushes).toHaveLength(3);
-    expect(inbox.fetch(mine).current).toEqual([]);
-    inbox.wake();
-    expect(pushes).toHaveLength(3);
+    expect(pushes.slice(5)).toEqual(["first"]);
   });
 
   test("a new push token or phone is woken for what it has not shown", async () => {
@@ -319,8 +414,11 @@ describe("phone inbox delivery to a closed app", () => {
     inbox.wake();
     expect(pushes).toEqual([]);
     recipient.token = "token-2";
-    inbox.recipientChanged();
+    inbox.wake();
     expect(pushes).toEqual(["token-2"]);
+    recipient.token = "token-3";
+    inbox.wake();
+    expect(pushes).toEqual(["token-2", "token-3"]);
   });
 });
 
@@ -332,6 +430,7 @@ function start() {
   const service = createControlService({
     ledger,
     phoneInboxPush: async (token) => void pushes.push(token),
+    phoneInboxTakeDownDelayMs: 50,
     prepareSession: async () => ({ commit() {}, rollback() {} }),
     authenticate(request) {
       const identity = request.headers.get("authorization");
@@ -585,6 +684,83 @@ describe("a question from a call in progress", () => {
   });
 });
 
+/** Taking a notification down waits a moment for others. */
+async function waitForPushes(pushes: readonly unknown[], count: number) {
+  const deadline = Date.now() + 2_000;
+  while (pushes.length < count && Date.now() < deadline) await Bun.sleep(20);
+  expect(pushes).toHaveLength(count);
+}
+
+const json = async (response: Promise<Response>) => (await response).json();
+
+describe("alerts on the iPad and the desktop app", () => {
+  const ALERTS = "/v1/alerts";
+  const desktop = `${ALERTS}?desktop=${crypto.randomUUID()}`;
+  const acknowledge = (path: string) => path.replace(ALERTS, `${ALERTS}/ack`);
+
+  test("a due reminder reaches both once, and done on one takes it down on the other", async () => {
+    const { ledger, other: iPad, pushes, call } = start();
+    const dueAt = new Date(Date.now() + 300).toISOString();
+    const { reminder } = await json(
+      call(iPad, "/v1/reminders", "POST", {
+        title: "Call the vet",
+        dueAt,
+        timezone: "Europe/Madrid",
+        clientRequestId: "vet",
+      }),
+    );
+    const scheduled = [{ reminderId: reminder.id, title: "Call the vet", dueAt }];
+    expect(await json(call(iPad, ALERTS))).toMatchObject({ due: [], reminders: [], scheduled });
+    for (let tries = 0; !ledger.reminders.unacknowledged().length && tries < 100; tries++)
+      await Bun.sleep(10);
+    const [{ id }] = ledger.reminders.unacknowledged() as unknown as [{ id: string }];
+    for (const [identity, path] of [
+      [iPad, ALERTS],
+      ["admin", desktop],
+    ] as const) {
+      expect(await json(call(identity, path))).toMatchObject({
+        reminders: [{ id, title: "Call the vet" }],
+        due: [{ id, ...scheduled[0] }],
+        scheduled: [],
+      });
+      const receipt = { keys: [`reminder:${id}`] };
+      expect((await call(identity, acknowledge(path), "POST", receipt)).status).toBe(204);
+      expect((await json(call(identity, path))).reminders).toEqual([]);
+    }
+    expect((await call(iPad, `/v1/reminder-items/${id}/ack`, "POST")).status).toBe(204);
+    expect((await json(call("admin", desktop))).current).toEqual([]);
+    // Neither has a push token, and neither may look as if it was in use.
+    expect(pushes).toEqual([]);
+  });
+
+  test("refuses the phone line, a revoked iPad and a desktop app that does not name itself", async () => {
+    const { ledger, device, other: iPad, call, setPhones } = start();
+    await setPhones({ fullLineDeviceId: device });
+    dueReminder(ledger, PRIVATE);
+    for (const [method, path] of [
+      ["GET", ALERTS],
+      ["POST", `${ALERTS}/ack`],
+    ] as const) {
+      const refused = await call(
+        device,
+        path,
+        method,
+        method === "POST" ? { keys: ["x"] } : undefined,
+      );
+      expect(refused.status).toBe(403);
+      expect(await refused.text()).not.toContain(PRIVATE);
+    }
+    expect((await call("admin", ALERTS)).status).toBe(400);
+    expect((await call("admin", `${ALERTS}?desktop=mine`)).status).toBe(400);
+    expect((await call("stranger", desktop)).status).toBe(401);
+    // An enrolled phone that is not the companion still gets nothing where the Android app asks.
+    expect((await call(iPad, "/v1/android/devices/self/inbox-notifications")).status).toBe(403);
+    expect((await call(iPad, ALERTS)).status).toBe(200);
+    ledger.revokeAndroidDevice(iPad);
+    expect((await call(iPad, ALERTS)).status).toBe(403);
+  });
+});
+
 describe("phone inbox notification requests", () => {
   const NOTIFICATIONS = "/v1/android/devices/self/inbox-notifications";
   const TOKEN = "/v1/android/devices/self/handoff-token";
@@ -645,7 +821,7 @@ describe("phone inbox notification requests", () => {
     expect((await (await call(device, NOTIFICATIONS)).json()).reminders).toEqual([]);
 
     expect((await call("admin", `/v1/reminder-items/${id}/ack`, "POST")).status).toBe(204);
-    expect(pushes).toHaveLength(2);
+    await waitForPushes(pushes, 2);
     expect((await (await call(device, NOTIFICATIONS)).json()).current).toEqual([]);
     expect(ledger.reminders.unacknowledged()).toEqual([]);
   });
@@ -665,7 +841,7 @@ describe("phone inbox notification requests", () => {
     expect((await call("admin", `/v1/reminder-items/${id}/ack`, "POST")).status).toBe(204);
     expect(pushes).toHaveLength(1);
     await call(device, `${NOTIFICATIONS}/ack`, "POST", { keys: [`reminder:${id}`] });
-    expect(pushes).toHaveLength(2);
+    await waitForPushes(pushes, 2);
     expect((await (await call(device, NOTIFICATIONS)).json()).current).toEqual([]);
     // Nothing is left to take down.
     await call(device, `${NOTIFICATIONS}/ack`, "POST", { keys: [] });
@@ -702,8 +878,7 @@ describe("phone inbox notification requests", () => {
       const before = pushes.length;
 
       change();
-      await Bun.sleep(0);
-      expect([how, pushes.length]).toEqual([how, before + 1]);
+      await waitForPushes(pushes, before + 1);
       const { current } = await (await call(device, NOTIFICATIONS)).json();
       expect(shown.filter((key) => !current.includes(key))).not.toEqual([]);
       // What still waits for the owner stays.
@@ -748,22 +923,27 @@ describe("phone inbox notification requests", () => {
   });
 });
 
-test("the push holds an opaque ID only, wakes the phone and replaces an unread one", async () => {
+test("a push holds an opaque ID only, and only one that alerts the owner is urgent", async () => {
   const auth = spyOn(GoogleAuth.prototype, "getAccessToken").mockResolvedValue("access");
-  const transport = spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ name: "sent" }));
+  const transport = spyOn(globalThis, "fetch").mockImplementation((async () =>
+    Response.json({ name: "sent" })) as unknown as typeof fetch);
   cleanups.push(
     () => auth.mockRestore(),
     () => transport.mockRestore(),
   );
   const push = fcmPhoneInboxPush("test-project");
-  await push("test-token", "opaque-id", 3600);
-  const [url, init] = transport.mock.calls[0]!;
+  for (const urgent of [true, false])
+    await push("test-token", "opaque-id", { ttlSeconds: 3600, urgent });
+  const [url] = transport.mock.calls[0]!;
   expect(url).toBe("https://fcm.googleapis.com/v1/projects/test-project/messages:send");
-  expect(JSON.parse(String(init?.body)).message).toEqual({
-    token: "test-token",
-    data: { phoneInbox: "opaque-id" },
-    android: { priority: "HIGH", ttl: "3600s", collapse_key: "phone-inbox" },
-  });
+  const message = { token: "test-token", data: { phoneInbox: "opaque-id" } };
+  expect(transport.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).message)).toEqual([
+    // Firebase holds back collapsible messages after a burst of them.
+    { ...message, android: { priority: "HIGH", ttl: "3600s" } },
+    { ...message, android: { priority: "NORMAL", ttl: "3600s", collapse_key: "phone-inbox" } },
+  ]);
   transport.mockResolvedValue(new Response(null, { status: 503 }));
-  await expect(push("test-token", "opaque-id", 3600)).rejects.toThrow("HTTP 503");
+  await expect(push("test-token", "opaque-id", { ttlSeconds: 3600, urgent: true })).rejects.toThrow(
+    "HTTP 503",
+  );
 });

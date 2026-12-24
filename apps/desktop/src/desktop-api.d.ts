@@ -376,6 +376,10 @@ interface Window {
       }>;
       set(input: { mode: "local" | "remote"; url?: string; token?: string }): Promise<Availability>;
     };
+    alerts: {
+      /** The owner clicked a notification. */
+      onOpen(listener: (target: import("./desktop-alerts.ts").AlertTarget) => void): () => void;
+    };
     reminders: {
       list(): Promise<SettingsResponse>;
       ack(itemId: string): Promise<SettingsResponse>;

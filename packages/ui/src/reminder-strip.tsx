@@ -7,9 +7,10 @@ import { ReminderFeed, reminderDueLabel, type ReminderTransport } from "./remind
 /** How often a visible client reconciles with acknowledgements made on another client. */
 export const REMINDER_POLL_MS = 5_000;
 
-function ReminderStrip({ feed }: { feed: ReminderFeed }) {
+function ReminderStrip({ feed, onRendered }: { feed: ReminderFeed; onRendered: () => void }) {
   const [state, setState] = useState(feed.state);
   useEffect(() => feed.subscribe(setState), [feed]);
+  useEffect(onRendered);
   if (state.items.length === 0) return null;
   return (
     <section className="reminder-strip" aria-label="Reminders">
@@ -21,6 +22,7 @@ function ReminderStrip({ feed }: { feed: ReminderFeed }) {
             className="reminder-row"
             data-overdue={item.overdue}
             data-reminder-item={item.id}
+            data-reminder={`${item.reminderId}@${item.dueAt}`}
             key={item.id}
             tabIndex={-1}
           >
@@ -54,7 +56,18 @@ function ReminderStrip({ feed }: { feed: ReminderFeed }) {
  */
 export function mountReminderStrip(host: HTMLElement, transport: ReminderTransport) {
   const feed = new ReminderFeed(transport);
-  createRoot(host).render(<ReminderStrip feed={feed} />);
+  let wanted: string | undefined;
+  /** An app that a notification just started may draw the row only later. */
+  const focusWanted = () => {
+    if (wanted === undefined) return;
+    for (const row of host.querySelectorAll<HTMLElement>("[data-reminder-item]"))
+      if (row.dataset.reminderItem === wanted || row.dataset.reminder === wanted) {
+        wanted = undefined;
+        row.focus();
+        return;
+      }
+  };
+  createRoot(host).render(<ReminderStrip feed={feed} onRendered={focusWanted} />);
   const refresh = () => {
     if (document.visibilityState === "visible") void feed.refresh();
   };
@@ -63,12 +76,15 @@ export function mountReminderStrip(host: HTMLElement, transport: ReminderTranspo
   void feed.refresh();
   return {
     refresh: () => void feed.refresh(),
-    /** Brings a due reminder into view, if it is not done yet. */
-    show(itemId: string) {
+    /**
+     * Brings a due reminder into view, if it is not done yet. A notification that was scheduled
+     * before the reminder came due names it as `reminderId@dueAt`.
+     */
+    show(id: string) {
       void feed.refresh().then(() =>
         requestAnimationFrame(() => {
-          for (const row of host.querySelectorAll<HTMLElement>("[data-reminder-item]"))
-            if (row.dataset.reminderItem === itemId) row.focus();
+          wanted = id;
+          focusWanted();
         }),
       );
     },

@@ -1664,6 +1664,15 @@ const reminderStrip = mountReminderStrip(element("#reminders-root"), {
     if (!result.available && result.status !== 404) throw new Error(result.reason);
   },
 });
+window.overseer.alerts.onOpen((target) => {
+  closePanel();
+  if ("reminderId" in target) {
+    reminderStrip.show(target.reminderId);
+    return;
+  }
+  setChatDrawer(true);
+  phoneInbox.open(target);
+});
 const brainModel = mountBrainModel(element("#operator-picker-root"), async (sessionId, change) => {
   const result = await window.overseer.settings.operatorModel(sessionId, change);
   if (!result.available) throw new Error(result.reason);
@@ -2750,10 +2759,14 @@ function selectSession(item: SessionCatalogItem) {
   clearTimeline("Press Start voice to resume this session and replay its history.");
 }
 
-/** Sessions takes the conversation's place, so opening one from there returns to it. */
-function showConversation() {
+function closePanel() {
   delete document.documentElement.dataset.panel;
   document.dispatchEvent(new CustomEvent("overseer-panel-change"));
+}
+
+/** Sessions takes the conversation's place, so opening one from there returns to it. */
+function showConversation() {
+  closePanel();
   setChatDrawer(true);
   startButton.focus();
 }
