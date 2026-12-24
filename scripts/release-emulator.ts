@@ -220,11 +220,16 @@ export function errorDialog(nodes: UiNode[]) {
 export const labelled = (label: string) => (nodes: UiNode[]) =>
   nodes.find((node) => node.text === label || node["content-desc"] === label);
 
-/** The button that names the open Settings section. Android 16 also reads out what it is for. */
+/**
+ * The button that names the open Settings section. Android 16 reads out its label. Android 17 gives
+ * only the section's name, which the page also reports as a title that Android 16 leaves out.
+ */
 export function sectionButton(nodes: UiNode[]) {
   const title = nodes.find((node) => node["resource-id"] === "settings-section-title")?.text;
   return nodes.find(
-    (node) => title && node.class === "android.widget.Button" && node.text?.endsWith(title),
+    ({ class: type, text }) =>
+      type === "android.widget.Button" &&
+      (text?.startsWith("Settings section, ") || (title && text === title)),
   );
 }
 

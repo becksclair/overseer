@@ -318,13 +318,13 @@ test("finds a button by name on Android 16 and 17", () => {
 });
 
 test("finds the open Settings section on Android 16 and 17", () => {
-  const title = { "resource-id": "settings-section-title", text: "Voice &amp; replies" };
-  for (const text of ["Settings section, Voice &amp; replies", "Voice &amp; replies"]) {
-    const button = { class: "android.widget.Button", text };
-    const nodes = parseScreen([{ text: "Settings" }, title, button].map(node).join(""));
-    expect(sectionButton(nodes)).toBe(nodes[2]);
-  }
-  expect(sectionButton(parseScreen(node({ class: "android.widget.Button" })))).toBeUndefined();
+  const button = (text: string) => node({ class: "android.widget.Button", text });
+  const title = node({ "resource-id": "settings-section-title", text: "Voice &amp; replies" });
+  const android16 = parseScreen(button("Back") + button("Settings section, Voice &amp; replies"));
+  expect(sectionButton(android16)).toBe(android16[1]);
+  const android17 = parseScreen(button("Back") + title + button("Voice &amp; replies"));
+  expect(sectionButton(android17)).toBe(android17[2]);
+  expect(sectionButton(parseScreen(button("Back") + button("")))).toBeUndefined();
 });
 
 test("says what was on screen when a wait runs out", () => {
