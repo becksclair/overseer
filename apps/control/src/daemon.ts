@@ -19,6 +19,7 @@ import {
   createTandemPicker,
   createToolIntentJudge,
   createBackgroundJudge,
+  createCodeEar,
   createLastWordsJudge,
   createDecisionsClassifier,
   createJobJudge,
@@ -1214,6 +1215,10 @@ async function startDaemon(
           judgeBackground: createBackgroundJudge(decisions),
           onMemoryRecall: (input) => voice?.handleOpenAiMemoryRecall(input),
         }),
+    // On unless OVERSEER_CODE_EAR=0: listens to codes she says aloud, so she can put a slip right.
+    ...(process.env.OVERSEER_CODE_EAR === "0"
+      ? {}
+      : { codeEar: createCodeEar({ apiKey: openAiApiKey }) }),
     onRegister: ({ userTurn, register, confidence, latencyMs, switched }) =>
       console.log(
         `Register after user turn ${userTurn}: ${register} (${confidence.toFixed(2)}, ${latencyMs} ms)${switched ? ", switched" : ""}`,

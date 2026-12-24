@@ -113,6 +113,8 @@ export type DesktopStatusPrompts = {
 
 export type OpenAiLivePrompts = {
   readonly folded: string;
+  /** `said` is her transcript, which has the `code` right. `heard` is what the line carried. */
+  readonly codeSlip: (slip: { said: string; code: string; heard: string }) => string;
   readonly visualArmedNote: string;
   readonly androidScreenOfferNote: string;
   readonly cameraOnNote: string;
@@ -273,6 +275,9 @@ function desktopHostFacts(label: DesktopHostLabelInput, prompts: OpenAiLivePromp
 }
 
 const EN_PROMPTS: OpenAiLivePrompts = {
+  codeSlip: ({ said, code, heard }) =>
+    `A number you just said came out wrong, though you meant it right. What you meant: "${said}" What they heard: "${heard}" The one to put right is ${code}. They may be writing down the wrong one, so correct it now in your own words, the way you would catch any slip of the tongue. If they already have it right, leave it.`,
+
   folded:
     "This handoff concerned the same work as the earlier request. Do not assume it reached the operator or was completed without a receipt. No separate reply.",
   visualArmedNote:

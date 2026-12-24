@@ -62,6 +62,9 @@ function desktopHostFacts(label: DesktopHostLabelInput, prompts: OpenAiLivePromp
 }
 
 const ES_ES_PROMPTS: OpenAiLivePrompts = {
+  codeSlip: ({ said, code, heard }) =>
+    `Un número que acabas de decir te ha salido mal, aunque lo tenías bien. Lo que querías decir: «${said}» Lo que se ha oído: «${heard}» El que hay que arreglar es ${code}. Puede que estén apuntando el que no es, así que corrígelo ahora con tus palabras, como cuando te das cuenta de que se te ha trabado la lengua. Si ya lo tienen bien, déjalo.`,
+
   folded:
     "Este traspaso trataba del mismo trabajo que la petición anterior. No des por hecho que llegó al operador ni que se completó sin un recibo. No hace falta una respuesta aparte.",
   visualArmedNote:

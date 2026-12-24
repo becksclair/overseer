@@ -38,6 +38,12 @@ const SPOKEN: Record<VoiceLocale, { label: string; words: Record<string, string>
       "9": "nueve",
       "-": "guion",
       "+": "más",
+      // Left as letters, "RES" is said as a word and heard as "tres".
+      ...Object.fromEntries(
+        "A a,B be,C ce,D de,E e,F efe,G ge,H hache,I i,J jota,K ka,L ele,M eme,N ene,O o,P pe,Q cu,R erre,S ese,T te,U u,V uve,W uve doble,X equis,Y i griega,Z zeta"
+          .split(",")
+          .map((entry) => [entry[0]!, entry.slice(2)]),
+      ),
     },
   },
 };
@@ -49,8 +55,50 @@ const CODE = String.raw`(?<![\p{L}\p{N}_.,+-]|[€$£] ?)(?:\+?\d{2,4}(?: \d{2,4
 const TOKENS = new RegExp(`${ADDRESS}|(${CODE})`, "gu");
 const DATE = /^(?:\d{4}-\d{1,2}-\d{1,2}|\d{1,2}-\d{1,2}-\d{2,4})$/u;
 const MAX_CODE_CHARS = 20;
-/** The short groups a person dictates in: 007, 452, 18 or 3CG, 5172, B0. One even run sounds robotic. */
-const GROUPS = /-?\d?[A-Z]+(?:\d(?!\d))?|[-+]?\d{3}(?=\d{2})|[-+]?\d+/gu;
+const PARTS = /-?\d?[A-Z]+(?:\d(?!\d))?|[-+]?\d+/gu;
+/** A digit with its repeats, in twos and threes. */
+const REPEATS = /(\d)\1{2}(?!\1(?!\1))|(\d)\2|\d/gu;
+/** How odd a group of one, two, three or four digits sounds. */
+const ODD = [0, 3, 0.5, 0, 1.2];
+
+/**
+ * The short groups a person dictates in: 007, 452, 18 or 3CG, 51, 72, B0. The same digit twice in a
+ * row stays in one group. Cut in two, as in "226, 66, 00", one of them can get lost.
+ */
+function digitGroups(digits: string): string[] {
+  // From the end, so that of two equally good splits the shorter group comes last.
+  let splits: Split[] = [{ odd: 0, parts: [""] }];
+  for (const repeat of digits.match(REPEATS)!.toReversed()) {
+    const least = splits.toSorted(byOddness)[0]!;
+    splits = splits
+      .map(({ odd, parts }) => ({ odd, parts: parts.with(0, repeat + parts[0]!) }))
+      .concat({ odd: oddness(least), parts: [repeat].concat(least.parts) })
+      .filter(({ parts }) => parts[0]!.length < ODD.length);
+  }
+  return splits.toSorted(byOddness)[0]!.parts.filter(Boolean);
+}
+
+type Split = { odd: number; parts: string[] };
+/** `odd` covers the finished groups. The first one can still grow. */
+const oddness = ({ odd, parts }: Split) => odd + ODD[parts[0]!.length]!;
+const byOddness = (a: Split, b: Split) => oddness(a) - oddness(b);
+
+function groups(code: string): string[] {
+  const written = code.split(" ");
+  // A phone number keeps the groups it was written in, unless they cut a repeat in two.
+  const [country, ...local] = code.startsWith("+") ? written : ["", ...written];
+  if (local.some((group, index) => group.at(-1) === local[index + 1]?.[0]))
+    return groups([country, local.join("")].join(" ").trim());
+  return written.flatMap((group) =>
+    group.match(PARTS)!.flatMap((part) => {
+      const [sign = ""] = part.match(/^[-+]/u) ?? [];
+      const rest = part.slice(sign.length);
+      const [first, ...others] =
+        /[A-Z]/u.test(rest) || rest.length <= 3 ? [rest] : digitGroups(rest);
+      return [sign + first].concat(others);
+    }),
+  );
+}
 
 function isCode(token: string): boolean {
   const digits = token.replaceAll(/\D/gu, "").length;
@@ -65,12 +113,8 @@ export function withSpokenCodes(text: string, language?: VoiceLocale): string {
   const { label, words } = SPOKEN[resolveVoiceLocale(language)];
   return text.replaceAll(TOKENS, (match, code: string | undefined) => {
     if (!code || !isCode(code)) return match;
-    // Letters stay together: spelled out, "R E S" loses its E in Spanish.
-    const said = code.match(GROUPS)!.map((group) =>
-      group
-        .match(/[A-Z]+|./gu)!
-        .map((part) => words[part] ?? part)
-        .join(" "),
+    const said = groups(code).map((group) =>
+      [...group].map((character) => words[character] ?? character).join(" "),
     );
     return `${code} (${label}: ${said.join(", ")})`;
   });

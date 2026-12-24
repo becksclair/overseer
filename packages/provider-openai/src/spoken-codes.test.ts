@@ -9,7 +9,7 @@ test("puts the exact words beside each code, with every repeated digit", () => {
     "Order 20418877 (say it as: two zero four, one eight eight, seven seven).",
   );
   expect(withSpokenCodes("Microondas Balay 3CG5172B0, código RES-408", "es-ES")).toBe(
-    "Microondas Balay 3CG5172B0 (se dice así: tres CG, cinco uno siete dos, B cero), código RES-408 (se dice así: RES, guion cuatro cero ocho)",
+    "Microondas Balay 3CG5172B0 (se dice así: tres ce ge, cinco uno, siete dos, be cero), código RES-408 (se dice así: erre e ese, guion cuatro cero ocho)",
   );
   expect(withSpokenCodes("Llama al +34 612 345 678.", "es-ES")).toBe(
     "Llama al +34 612 345 678 (se dice así: más tres cuatro, seis uno dos, tres cuatro cinco, seis siete ocho).",
@@ -21,12 +21,24 @@ test("puts the exact words beside each code, with every repeated digit", () => {
     "+34 612345678 (say it as: plus three four, six one two, three four five, six seven eight)",
   );
   expect(withSpokenCodes("#ORD-2026-0042")).toBe(
-    "#ORD-2026-0042 (say it as: ORD, dash two zero two six, dash zero zero four two)",
+    "#ORD-2026-0042 (say it as: O R D, dash two zero, two six, dash zero zero, four two)",
   );
   for (const text of ["#00745218", "ref:00745218", "(00745218)"])
     expect(withSpokenCodes(text)).toContain(
       "00745218 (say it as: zero zero seven, four five two, one eight)",
     );
+});
+
+const said = (code: string) => withSpokenCodes(code).match(/: (.*)\)$/)?.[1];
+
+test("keeps a repeated digit in one group, where a cut would lose it", () => {
+  expect(said("2266600")).toBe("two two, six six six, zero zero");
+  expect(said("33119004")).toBe("three three, one one nine, zero zero four");
+  expect(said("88808880")).toBe("eight eight eight zero, eight eight eight zero");
+  expect(said("1000300422")).toBe("one zero zero zero, three zero zero, four two two");
+  expect(said("+34 612 255 577")).toBe(
+    "plus three four, six one, two two, five five five, seven seven",
+  );
 });
 
 test("leaves prices, sizes, dates, times, links and ordinary numbers alone", () => {

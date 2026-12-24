@@ -68,7 +68,9 @@ import {
   LiveSessionRateLimit,
   liveSessionRefusal,
 } from "./live-session-rate-limit.ts";
+import { type CodeEar, spelledOut } from "./code-ear.ts";
 import { withSpokenCodes } from "./spoken-codes.ts";
+export { createCodeEar } from "./code-ear.ts";
 export { withSpokenCodes };
 export { LiveCreditsExhausted, LiveSessionRateLimit };
 export {
@@ -125,6 +127,7 @@ import {
   type OutputPcmSnapshot,
   type ReflectedAudioStats,
   type ReflectedAudioTapOptions,
+  REFLECTED_AUDIO_BYTES_PER_MS,
 } from "./live-audio-controls.ts";
 import { OrdinaryDialogueTracker, type OrdinaryDialogue } from "./ordinary-dialogue.ts";
 export type { OrdinaryDialogue } from "./ordinary-dialogue.ts";
@@ -541,6 +544,10 @@ export const DEFAULT_TIMING = {
   workingNudgeMs: [6_000, 20_000, 30_000] as readonly number[],
   /** Minimum silence before speaking an unsolicited idle-beat watch nudge. */
   idleNudgeQuietMs: 2_500,
+  /** A pause this long ends what is listened back to. Between two groups of a code she takes less. */
+  codeEarQuietMs: 900,
+  /** How long a correction waits for the other person to finish speaking. */
+  codeSlipWaitMs: 6_000,
   /** How long after a delegation its spoken acknowledgement may still be coming. */
   ackWindowMs: 2_000,
   reconnectMinMs: 250,
@@ -749,6 +756,8 @@ export type LiveGatewayOptions = {
   audioControlFlags?: Partial<LiveAudioControlFlags>;
   /** Optional window/memory bounds when `audioControlFlags.reflectedAudioEnabled` is true. */
   reflectedAudioOptions?: Pick<ReflectedAudioTapOptions, "maxWindowMs" | "maxBytesPerChannel">;
+  /** Listens to codes and numbers she says aloud, so a slip can be put right. Off when unset. */
+  codeEar?: CodeEar;
   fetch?: Fetcher;
   socketFactory?: SocketFactory;
   timing?: Partial<typeof DEFAULT_TIMING>;
@@ -1031,6 +1040,12 @@ type ActiveCall = {
   muteController: LiveServerMuteController;
   /** Flagged bounded sideband reflected 24 kHz PCM tap (off by default). */
   reflectedAudio: ReflectedAudioTap;
+  /** Her own voice, briefly in memory and never stored, for `codeEar`. */
+  spokenAudio: ReflectedAudioTap;
+  /** What she has said since her last pause. */
+  spoken?: { text: string; startMs: number; endMs: number; timer?: Timer };
+  /** Codes she was already told to put right. A second miss is more likely the listener's. */
+  codeSlips: Set<string>;
   /** Event ids already handled; a re-attach replays the last few seconds. */
   seen: Set<string>;
   ordinary?: OrdinaryDialogueTracker;
@@ -1193,6 +1208,10 @@ const pickGreeting = (styles: readonly string[], random = Math.random) =>
 const REGISTER_CONFIDENCE = 0.75;
 /** Below this, a verdict neither switches nor counts towards two agreeing in a row. */
 const REGISTER_AGREE_CONFIDENCE = 0.6;
+/** Long enough for a sentence with a long code in it. */
+const SPOKEN_AUDIO_MS = 30_000;
+/** Audio kept around the words, since the transcript's times are rounded. */
+const SPOKEN_AUDIO_MARGIN_MS = 400;
 const failedAddition = (
   status: unknown,
 ): status is "steer_refused" | "steer_unconfirmed" | "answer_unconfirmed" =>
@@ -2206,6 +2225,11 @@ export class OpenAiLiveGateway {
           enabled: this.opts.audioControlFlags?.reflectedAudioEnabled === true,
           ...this.opts.reflectedAudioOptions,
         }),
+        spokenAudio: new ReflectedAudioTap({
+          enabled: this.opts.codeEar !== undefined,
+          maxWindowMs: SPOKEN_AUDIO_MS,
+        }),
+        codeSlips: new Set(),
       };
       if (recall) call.privateExit = "recall";
       if (swapMode && swapFrom) {
@@ -2630,6 +2654,11 @@ export class OpenAiLiveGateway {
           enabled: this.opts.audioControlFlags?.reflectedAudioEnabled === true,
           ...this.opts.reflectedAudioOptions,
         }),
+        spokenAudio: new ReflectedAudioTap({
+          enabled: this.opts.codeEar !== undefined,
+          maxWindowMs: SPOKEN_AUDIO_MS,
+        }),
+        codeSlips: new Set(),
       };
       const publish = input.onOrdinaryDialogue;
       if (publish && this.opts.onTurn && !input.isMediaReconnect) {
@@ -3311,10 +3340,12 @@ export class OpenAiLiveGateway {
       if (socket !== call.socket) return;
       if (event.type === "session.output_audio.delta") {
         this.observeAnalysisAudioOnset(call, "output_audio");
+        if (this.codeEarAllowed(call)) call.spokenAudio.observe(event);
       }
       if (call.reflectedAudio.enabled) {
         if (this.opts.isPhoneAuthLocked?.(call.voiceSessionId) === true) {
           call.reflectedAudio.clear();
+          call.spokenAudio.clear();
         } else {
           call.reflectedAudio.observe(
             event,
@@ -4015,6 +4046,7 @@ export class OpenAiLiveGateway {
     }
     // She is speaking, so any acknowledgement owed has started.
     if (role === "assistant") call.ackDueUntil = undefined;
+    if (role === "assistant" && this.codeEarAllowed(call)) this.listenBack(call, event);
     if (call.idleNudges.length > 0) this.scheduleIdleNudge(call);
     // The transcript may still be a prefix. Don't publish a backchannel or
     // diagnose its interrupted text until the caller's full request settles.
@@ -4039,6 +4071,72 @@ export class OpenAiLiveGateway {
       return;
     }
     this.appendTranscript(call, role, event, speech);
+  }
+
+  /** Never in Analysis or before the owner is verified, when nothing she says may leave the call. */
+  private codeEarAllowed(call: ActiveCall): boolean {
+    return (
+      call.spokenAudio.enabled &&
+      !call.closed &&
+      !call.analysis &&
+      !call.privateExit &&
+      this.opts.isPhoneAuthLocked?.(call.voiceSessionId) !== true
+    );
+  }
+
+  /** Once she pauses, check that the codes she said came out as she meant them. */
+  private listenBack(call: ActiveCall, event: Record<string, any>): void {
+    const startMs = Number(event.start_ms) || 0;
+    const spoken = (call.spoken ??= { text: "", startMs, endMs: startMs });
+    spoken.text += event.delta;
+    spoken.endMs = Math.max(spoken.endMs, Number(event.end_ms) || 0);
+    clearTimeout(spoken.timer);
+    spoken.timer = setTimeout(() => {
+      call.spoken = undefined;
+      void this.checkSpokenCodes(call, spoken).catch((error) => this.opts.onError?.(error));
+    }, this.timing.codeEarQuietMs);
+    spoken.timer.unref?.();
+  }
+
+  private async checkSpokenCodes(
+    call: ActiveCall,
+    spoken: { text: string; startMs: number; endMs: number },
+  ): Promise<void> {
+    if (!this.codeEarAllowed(call) || !spelledOut(spoken.text, call.locale).length) return;
+    const audio = call.spokenAudio.snapshotOutputPcm();
+    const from = audio.startMs ?? 0;
+    const at = (ms: number) =>
+      Math.min(audio.pcm.length, Math.max(0, Math.round(ms - from) * REFLECTED_AUDIO_BYTES_PER_MS));
+    const pcm = audio.pcm.subarray(
+      at(spoken.startMs - SPOKEN_AUDIO_MARGIN_MS),
+      at(spoken.endMs + SPOKEN_AUDIO_MARGIN_MS),
+    );
+    // Without all of it, a digit that is missing here may well have been said.
+    const whole = audio.startMs !== undefined && (!audio.truncated || from <= spoken.startMs);
+    if (!whole || !pcm.length) return this.diagnose(call, "code_ear", { outcome: "no_audio" });
+
+    const startedAt = Date.now();
+    const slip = await this.opts.codeEar!({ pcm, said: spoken.text, locale: call.locale });
+    this.diagnose(call, "code_ear", {
+      outcome: slip ? "slip" : "heard",
+      latencyMs: Date.now() - startedAt,
+      ...slip,
+    });
+    if (!slip || call.codeSlips.has(slip.code)) return;
+    call.codeSlips.add(slip.code);
+    while (call.open.user && Date.now() - startedAt < this.timing.codeSlipWaitMs)
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    if (!this.codeEarAllowed(call)) return;
+    this.append(
+      call,
+      "commentary",
+      undefined,
+      openAiPrompts(call.locale).codeSlip({
+        said: spoken.text.trim(),
+        code: withSpokenCodes(slip.code, call.locale),
+        heard: slip.heard.trim(),
+      }),
+    );
   }
 
   private appendTranscript(
@@ -8854,6 +8952,7 @@ export class OpenAiLiveGateway {
     call.pendingEnd = undefined;
     call.ordinary = undefined;
     call.reflectedAudio.clear();
+    call.spokenAudio.clear();
     call.reconnectAbort.abort();
     for (const timer of [
       call.reconnectTimer,
@@ -8889,6 +8988,7 @@ export class OpenAiLiveGateway {
     call.pendingEnd = undefined;
     call.ordinary = undefined;
     call.reflectedAudio.clear();
+    call.spokenAudio.clear();
     call.closed = true;
     call.pendingSwap = undefined;
     if (call.pendingSwapTimer) {
@@ -8984,6 +9084,7 @@ export class OpenAiLiveGateway {
     const call = this.calls.get(voiceSessionId);
     if (!call) return false;
     call.reflectedAudio.clear();
+    call.spokenAudio.clear();
     let updated = false;
     for (const turn of call.dialogue) {
       if ((role === undefined || turn.role === role) && turn.startMs === startMs) {
@@ -9078,6 +9179,7 @@ export class OpenAiLiveGateway {
     call.pendingEnd = undefined;
     call.ordinary = undefined;
     call.reflectedAudio.clear();
+    call.spokenAudio.clear();
     call.closed = true;
     call.pendingSwap = undefined;
     if (call.pendingSwapTimer) {
@@ -9134,6 +9236,7 @@ export class OpenAiLiveGateway {
     if (call.ordinary && !this.captureBlocked(call)) call.ordinary.close(call.inputClockOrigin);
     call.ordinary = undefined;
     call.reflectedAudio.clear();
+    call.spokenAudio.clear();
     // Keep what was said up to the hang-up.
     const unrouted = [...(call.unrouted?.values() ?? [])];
     const open = call.open.user;
