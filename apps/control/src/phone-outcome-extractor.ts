@@ -743,13 +743,13 @@ function reviewedCodes(
   found: readonly { code: string; sure: boolean }[],
   { goal, orderOrDetails }: PhoneOutcomeExtractionContext,
 ) {
-  const settled = found.filter(({ sure }) => sure).map(({ code }) => code);
-  const doubtful = found.filter(({ sure }) => !sure).map(({ code }) => code);
-  const known = [...settled, ...doubtful, ...writtenCodes(`${goal}. ${orderOrDetails ?? ""}`)];
-  return {
-    codes: settled.filter((code) => !isPiece(code, settled)),
-    doubtful: doubtful.filter((code) => !isPiece(code, known)),
-  };
+  const all = found.map(({ code }) => code);
+  const known = all.concat(writtenCodes(`${goal}. ${orderOrDetails ?? ""}`));
+  const report = (settled: boolean) =>
+    found
+      .filter(({ code, sure }) => sure === settled && !isPiece(code, settled ? all : known))
+      .map(({ code }) => code);
+  return { codes: report(true), doubtful: report(false) };
 }
 
 export function extractSpeakerAttributedOutcome(

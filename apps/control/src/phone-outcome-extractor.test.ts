@@ -1738,7 +1738,7 @@ describe("codes given on the call", () => {
       lines,
       order,
       { code: "TV5508", sure: false },
-      { code: "5866", sure: false },
+      { code: "5508", sure: true },
       { code: "5866", sure: true },
     );
     expect(one.notes).toStartWith("Codes they gave: 300055866. Codes to check with them: TV5508.");
