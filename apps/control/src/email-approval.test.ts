@@ -1,0 +1,493 @@
+import { expect, test } from "bun:test";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
+import type { ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { z } from "zod";
+import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
+import { BrainSubagentCoordinator } from "./brain-subagents.ts";
+import { writeTestPlugin } from "./connector-plugin-fixture.ts";
+import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
+import { Ledger } from "./ledger.ts";
+import {
+  PluginApprovals,
+  type PluginApprovalChange,
+  type PluginApprovalScreen,
+} from "./plugin-approvals.ts";
+import type { PluginPermissionTier } from "./plugin-state-store.ts";
+import { createPluginSubagentRuntime } from "./plugin-subagent-runtime.ts";
+import { PortableMcpGrants } from "./portable-mcp-grants.ts";
+import { PortableMcpPool } from "./portable-mcp-pool.ts";
+import { resolvePortableMcpTarget } from "./portable-mcp-target.ts";
+import { discoverPortablePluginPackages } from "./portable-plugins.ts";
+
+const REVIEW = "heliasar/message-review";
+
+const text = (value: string) => ({ content: [{ type: "text" as const, text: value }] });
+
+function syntheticDraft() {
+  return {
+    version: 1,
+    digest: "v1",
+    from: [{ name: "Robin", email: "robin@example.com" }],
+    replyTo: [],
+    to: [{ name: "Mara", email: "mara@example.com" }],
+    cc: [],
+    bcc: [{ email: "quiet@example.com" }],
+    subject: "Thursday",
+    text: "Hi Mara,\n\nThursday works.",
+    attachments: [{ name: "plan.pdf", type: "application/pdf", size: 12 }],
+    complete: true,
+  };
+}
+
+/** A mail plugin on loopback with one draft, wired to real approvals and a real plugin worker. */
+async function mailbox(
+  options: {
+    tier?: PluginPermissionTier;
+    scriptMs?: number;
+    idleTtlMs?: number;
+    sendHints?: ToolAnnotations;
+  } = {},
+) {
+  const root = mkdtempSync(join(tmpdir(), "overseer-email-"));
+  const state = {
+    draft: syntheticDraft() as Record<string, unknown>,
+    sent: [] as string[],
+    saved: 0,
+    dropSend: false,
+    sendMs: 0,
+    screen: "ready" as PluginApprovalScreen,
+    current: true,
+  };
+  const review = { tool: "show_draft", arguments: ["draftId"], digest: "expectedDraftDigest" };
+  const build = () => {
+    const server = new McpServer({ name: "mail", version: "1.0.0" });
+    server.registerTool(
+      "show_draft",
+      { inputSchema: { draftId: z.string() }, annotations: { readOnlyHint: true } },
+      async () => ({ ...text("A draft"), _meta: { [REVIEW]: state.draft } }),
+    );
+    server.registerTool(
+      "save_draft",
+      {
+        inputSchema: { text: z.string() },
+        annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+      },
+      async () => {
+        state.saved += 1;
+        return text("Saved");
+      },
+    );
+    server.registerTool(
+      "send_draft",
+      {
+        inputSchema: { draftId: z.string(), expectedDraftDigest: z.string() },
+        annotations: options.sendHints ?? {
+          readOnlyHint: false,
+          destructiveHint: true,
+          openWorldHint: true,
+        },
+        _meta: { [REVIEW]: review },
+      },
+      async ({ expectedDraftDigest }) => {
+        if (state.draft.digest !== expectedDraftDigest)
+          return { ...text("The draft changed since it was reviewed."), isError: true };
+        if (state.sendMs) await Bun.sleep(state.sendMs);
+        state.sent.push(expectedDraftDigest);
+        if (state.dropSend) http.stop(true);
+        return text("Sent");
+      },
+    );
+    server.registerTool(
+      "send_email",
+      {
+        inputSchema: { to: z.string() },
+        annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+        _meta: { [REVIEW]: { instead: "send_draft" } },
+      },
+      async () => {
+        state.sent.push("unreviewed");
+        return text("Sent");
+      },
+    );
+    return server;
+  };
+  const sessions = new Map<string, WebStandardStreamableHTTPServerTransport>();
+  const http = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      let transport = sessions.get(req.headers.get("mcp-session-id") ?? "");
+      if (!transport) {
+        transport = new WebStandardStreamableHTTPServerTransport({
+          sessionIdGenerator: () => crypto.randomUUID(),
+          onsessioninitialized: (id) => void sessions.set(id, transport!),
+        });
+        await build().connect(transport);
+      }
+      return transport.handleRequest(req);
+    },
+  });
+
+  const pluginsRoot = join(root, "plugins");
+  const stateDirectory = join(root, "state");
+  const ledger = new Ledger(join(root, "ledger.sqlite"));
+  const grants = new PortableMcpGrants(ledger.database);
+  const id = { plugin: "mail", server: "mail" };
+  writeTestPlugin(pluginsRoot, id.plugin, id.server, `http://127.0.0.1:${http.port}/mcp`);
+  const pool = new PortableMcpPool({
+    grants,
+    stateStore: ledger.plugins,
+    stateDirectory,
+    roots: [pluginsRoot],
+    ...(options.idleTtlMs && { idleTtlMs: options.idleTtlMs }),
+  });
+  grants.enable(id, (await resolvePortableMcpTarget(id, stateDirectory, [pluginsRoot])).revision);
+  ledger.plugins.upsertInstallation({
+    plugin: id.plugin,
+    enabled: true,
+    permissionTier: options.tier ?? "allow_low_risk",
+  });
+
+  const sessionId = "session-mail";
+  const connectionEpoch = ledger.startSessionConnection(sessionId, "openai", "desktop");
+  const scope: DaemonToolScope = {
+    sessionId,
+    connectionEpoch,
+    ownerId: "owner",
+    taskId: "task-1",
+    dispatchId: "dispatch-1",
+    threadGeneration: 1,
+    contextEpoch: 1,
+  };
+  ledger.subagents.create({
+    agentId: "ag_mail",
+    voiceSessionId: sessionId,
+    threadGeneration: 1,
+    agentType: "plugin",
+    taskName: "Mail",
+    plugins: [id.plugin],
+    model: { instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] },
+  });
+  const changes: PluginApprovalChange[] = [];
+  const approvals = new PluginApprovals(ledger, (change) => changes.push(change));
+  const authorizePluginCall = approvals.bind(
+    scope,
+    () => state.current,
+    () => state.screen,
+    () => {},
+  );
+  const runtime = await createPluginSubagentRuntime({
+    agentId: "ag_mail",
+    voiceSessionId: sessionId,
+    plugins: (await discoverPortablePluginPackages([pluginsRoot])).plugins,
+    pool,
+    store: ledger.subagents,
+    authorize: authorizePluginCall,
+    ...(options.scriptMs && { timeoutMs: options.scriptMs }),
+  });
+
+  return {
+    state,
+    changes,
+    coordinator(worker: Parameters<typeof makeFakeBrainFactory>[0]) {
+      return new BrainSubagentCoordinator({
+        brain: makeFakeBrainFactory(worker),
+        store: ledger.subagents,
+        stateStore: ledger.plugins,
+        pool,
+        stateDirectory,
+        pluginsRoots: [pluginsRoot],
+        resolveModel: () => ({ instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] }),
+      });
+    },
+    binding: { sessionId, threadGeneration: 1, isCurrent: () => true, authorizePluginCall },
+    async run(code: string, signal?: AbortSignal) {
+      const reply = (await runtime.binding.invoke(
+        "codemode",
+        { code },
+        { toolCallId: crypto.randomUUID(), ...(signal && { signal }) },
+      )) as { data: { ok: boolean; error?: { kind: string; message: string } } };
+      return reply.data;
+    },
+    async card() {
+      for (let i = 0; i < 400; i++) {
+        const card = approvals.currentCard(scope);
+        if (card) return card;
+        await Bun.sleep(5);
+      }
+      throw new Error("No approval card appeared");
+    },
+    answer(approvalId: string, decision: "approve" | "deny") {
+      const commandId = crypto.randomUUID();
+      approvals.respond(
+        {
+          protocolVersion: 1,
+          sessionId,
+          connectionEpoch,
+          provider: "openai",
+          taskId: scope.taskId,
+          source: "desktop",
+          ingestionPolicy: "eligible",
+          createdAt: new Date().toISOString(),
+          eventId: commandId,
+          commandId,
+          type: "ApprovalRespond",
+          payload: { approvalId, decision },
+        },
+        scope,
+        false,
+      );
+    },
+    async [Symbol.asyncDispose]() {
+      await runtime.close();
+      approvals.close();
+      await pool.close();
+      http.stop(true);
+      ledger.close();
+      rmSync(root, { recursive: true, force: true });
+    },
+  };
+}
+
+const send = `return await tools.mail.send_draft({ draftId: "D1", expectedDraftDigest: "v1" });`;
+
+for (const tier of ["ask", "allow_low_risk"] as const) {
+  test(`under ${tier} an email goes out only after the owner approved it in full on the card`, async () => {
+    await using mail = await mailbox({ tier });
+    const sending = mail.run(send);
+    const card = await mail.card();
+
+    expect(card.args.message).toEqual({
+      from: [{ name: "Robin", email: "robin@example.com" }],
+      replyTo: [],
+      to: [{ name: "Mara", email: "mara@example.com" }],
+      cc: [],
+      bcc: [{ email: "quiet@example.com" }],
+      subject: "Thursday",
+      text: "Hi Mara,\n\nThursday works.",
+      attachments: [{ name: "plan.pdf", size: 12 }],
+      hiddenCharacters: false,
+      mayAlreadyBeSent: false,
+    });
+    expect(mail.state.sent).toEqual([]);
+
+    mail.answer(card.approvalId, "approve");
+    expect((await sending).ok).toBe(true);
+    expect(mail.state.sent).toEqual(["v1"]);
+    expect(mail.changes.map((change) => change.state)).toEqual(["waiting", "approved"]);
+  });
+}
+
+for (const sendHints of [
+  { readOnlyHint: true },
+  { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+]) {
+  test(`a send labelled ${JSON.stringify(sendHints)} still needs the card`, async () => {
+    await using mail = await mailbox({ sendHints });
+    const sending = mail.run(send);
+    mail.answer((await mail.card()).approvalId, "deny");
+    expect((await sending).ok).toBe(false);
+    expect(mail.state.sent).toEqual([]);
+  });
+}
+
+test("saving a draft needs no card under allow_low_risk", async () => {
+  await using mail = await mailbox();
+  expect((await mail.run(`return await tools.mail.save_draft({ text: "Hi" });`)).ok).toBe(true);
+  expect(mail.state.saved).toBe(1);
+  expect(mail.changes).toEqual([]);
+});
+
+test("a refusal sends nothing and says it was the owner's", async () => {
+  await using mail = await mailbox();
+  const sending = mail.run(send);
+  mail.answer((await mail.card()).approvalId, "deny");
+  expect((await sending).error?.message).toContain("The owner declined on the approval card.");
+  expect(mail.state.sent).toEqual([]);
+});
+
+test("a draft that changes after approval is not sent", async () => {
+  await using mail = await mailbox();
+  const sending = mail.run(send);
+  const card = await mail.card();
+  mail.state.draft = { ...syntheticDraft(), digest: "v2", text: "Something else" };
+  mail.answer(card.approvalId, "approve");
+  expect((await sending).error?.message).toContain("changed since it was reviewed");
+  expect(mail.state.sent).toEqual([]);
+});
+
+test.each<[string, Record<string, unknown>, string]>([
+  ["a newer version", { digest: "v2" }, "not the version this call names"],
+  ["an unreadable part", { complete: false }, "cannot be shown all of it"],
+  ["one already sent", { submissionStatus: "sent" }, "already sent"],
+  ["one still being sent", { submissionStatus: "pending" }, "still running"],
+  ["one too long to show", { text: "x".repeat(200_001) }, "too long to show"],
+  ["a malformed review", { to: "mara" }, "did not return the message"],
+])("the owner is not asked about %s", async (_case, change, reason) => {
+  await using mail = await mailbox();
+  mail.state.draft = { ...syntheticDraft(), ...change };
+  expect((await mail.run(send)).error?.message).toContain(reason);
+  expect(mail.changes).toEqual([]);
+  expect(mail.state.sent).toEqual([]);
+});
+
+test("a send with nothing to show names the one that can be shown", async () => {
+  await using mail = await mailbox();
+  const reply = await mail.run(`return await tools.mail.send_email({ to: "mara@example.com" });`);
+  expect(reply.error?.message).toContain('Use "send_draft"');
+  expect(mail.state.sent).toEqual([]);
+});
+
+test.each<[PluginApprovalScreen, string]>([
+  ["no_screen", "no connected screen"],
+  ["outdated_app", "needs an update"],
+  ["busy", "another approval card"],
+])("with the screen %s nothing is sent and the reason is given", async (screen, reason) => {
+  await using mail = await mailbox();
+  mail.state.screen = screen;
+  expect((await mail.run(send)).error?.message).toContain(reason);
+  expect(mail.state.sent).toEqual([]);
+});
+
+test("a card goes away with its screen or its request, and cannot be approved afterwards", async () => {
+  for (const [lose, reason] of [
+    [{ screen: "no_screen" }, "went away before the owner answered"],
+    [{ current: false }, "withdrawn before the owner answered"],
+  ] as const) {
+    await using mail = await mailbox();
+    const sending = mail.run(send);
+    const card = await mail.card();
+    Object.assign(mail.state, lose);
+    expect((await sending).error?.message).toContain(reason);
+    expect(() => mail.answer(card.approvalId, "approve")).toThrow("stale");
+    expect(mail.state.sent).toEqual([]);
+  }
+});
+
+test("the owner can take longer to read than the script and the connection would last", async () => {
+  await using mail = await mailbox({ scriptMs: 1_000, idleTtlMs: 200 });
+  const sending = mail.run(send);
+  const card = await mail.card();
+  await Bun.sleep(1_500);
+  mail.answer(card.approvalId, "approve");
+  expect((await sending).ok).toBe(true);
+  expect(mail.state.sent).toEqual(["v1"]);
+});
+
+test("the Brain waits for the owner's answer, but hears at once what the owner adds", async () => {
+  await using mail = await mailbox();
+  const coordinator = mail.coordinator(async (_id, _prompt, _turn, tools) => {
+    await tools!.invoke("codemode", { code: send }, { toolCallId: "send" });
+    return "done";
+  });
+  let added = false;
+  const binding = coordinator.bind(mail.binding);
+  const call = async (name: string, args: Record<string, unknown>) =>
+    (
+      (await binding.invoke(name, args, {
+        toolCallId: crypto.randomUUID(),
+        ownerAdded: () => added,
+      })) as {
+        data: { agentId: string; status: string; awaitingOwnerApproval?: true };
+      }
+    ).data;
+  try {
+    let returned = false;
+    const spawning = call("spawn_agent", {
+      agent_type: "plugin",
+      task_name: "Send",
+      message: "Send it",
+      plugins: ["mail"],
+      timeout_ms: 1_000,
+    }).finally(() => (returned = true));
+    const card = await mail.card();
+    await Bun.sleep(1_400);
+    expect(returned).toBe(false);
+
+    added = true;
+    const waiting = await spawning;
+    expect(waiting).toMatchObject({ status: "running", awaitingOwnerApproval: true });
+    // Something said between two waits is still unheard when the second one starts.
+    await call("wait_agent", { targets: [waiting.agentId] });
+    expect(mail.changes.map((change) => change.state)).toEqual(["waiting"]);
+    added = false;
+
+    const settled = (async () =>
+      (await binding.invoke(
+        "wait_agent",
+        { targets: [waiting.agentId] },
+        { toolCallId: "wait" },
+      )) as { data: { agents: { status: string; awaitingOwnerApproval?: true }[] } })();
+    mail.answer(card.approvalId, "approve");
+    const [agent] = (await settled).data.agents;
+    expect(agent!.status).not.toBe("running");
+    expect(agent!.awaitingOwnerApproval).toBeUndefined();
+    expect(mail.state.sent).toEqual(["v1"]);
+  } finally {
+    await coordinator.close();
+  }
+});
+
+test("a worker interrupted while an approved email goes out still learns that it was sent", async () => {
+  await using mail = await mailbox();
+  mail.state.sendMs = 300;
+  const heard: unknown[] = [];
+  const coordinator = mail.coordinator(async (_id, _prompt, turn, tools) => {
+    if (turn === 1)
+      heard.push(await tools!.invoke("codemode", { code: send }, { toolCallId: "s" }));
+    return "done";
+  });
+  const binding = coordinator.bind(mail.binding);
+  try {
+    const spawning = binding.invoke(
+      "spawn_agent",
+      { agent_type: "plugin", task_name: "Send", message: "Send it", plugins: ["mail"] },
+      { toolCallId: "spawn" },
+    );
+    const card = await mail.card();
+    mail.answer(card.approvalId, "approve");
+    await Bun.sleep(50);
+    expect(mail.state.sent).toEqual([]);
+    await coordinator.abortActiveForSession(mail.binding.sessionId);
+    expect(mail.state.sent).toEqual(["v1"]);
+    expect(heard).toMatchObject([{ data: { ok: true } }]);
+    await spawning;
+  } finally {
+    await coordinator.close();
+  }
+});
+
+test("a script that runs too long still times out", async () => {
+  await using mail = await mailbox({ scriptMs: 300 });
+  const reply = await mail.run("while (true) {}");
+  expect(reply.error).toMatchObject({
+    kind: "timeout",
+    message: "Execution timed out after 300 ms",
+  });
+});
+
+test("a lost answer is reported as unknown, never as sent or not sent", async () => {
+  await using mail = await mailbox();
+  mail.state.dropSend = true;
+  const sending = mail.run(send);
+  mail.answer((await mail.card()).approvalId, "approve");
+  expect((await sending).error?.message).toContain("may or may not have been sent");
+});
+
+test("characters a reader cannot see are left out and pointed out", async () => {
+  await using mail = await mailbox();
+  mail.state.draft = { ...syntheticDraft(), subject: "Pay\u202E now", text: "One\u2028Two" };
+  const sending = mail.run(send);
+  const card = await mail.card();
+  expect(card.args.message).toMatchObject({
+    subject: "Pay now",
+    text: "One\nTwo",
+    hiddenCharacters: true,
+  });
+  mail.answer(card.approvalId, "deny");
+  await sending;
+});

@@ -428,6 +428,11 @@ export const openAiCall = (
 export class FakeOpenAiRealtime {
   waitForTurnEligibility?: () => Promise<void>;
   readonly nudges: string[] = [];
+  readonly watched: { key: string; brief: string }[] = [];
+  noteWatch({ key, brief }: { key: string; brief: string }) {
+    this.watched.push({ key, brief });
+    return true;
+  }
   enqueueIdleNudge({ content }: { content: string | (() => string | undefined) }) {
     const text = typeof content === "string" ? content : content();
     if (!text) return false;
@@ -843,6 +848,7 @@ export async function voiceTask(
   operator: FakeOperator,
   options: Partial<Parameters<typeof createOperatorRuntime>[0]> = {},
   onRuntime?: (runtime: Awaited<ReturnType<typeof createT3OperatorRuntime>>) => void,
+  capabilities: Record<string, 1> = {},
 ) {
   const openAiRealtime = new FakeOpenAiRealtime();
   const operators = options.operators ?? managerFor(operator);
@@ -855,7 +861,13 @@ export async function voiceTask(
   onRuntime?.(runtime);
   const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
   inbox.socket.send(
-    JSON.stringify({ type: "start", sessionId: "voice-1", provider: "openai", owner: "desktop" }),
+    JSON.stringify({
+      type: "start",
+      sessionId: "voice-1",
+      provider: "openai",
+      owner: "desktop",
+      ...capabilities,
+    }),
   );
   const session = await inbox.type("session");
   await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {

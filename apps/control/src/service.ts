@@ -176,7 +176,12 @@ import {
   onePasswordToolNames,
   type OnePasswordSecretPlane,
 } from "./onepassword-secrets.ts";
-import { pluginApprovalPrefix, PluginApprovals } from "./plugin-approvals.ts";
+import {
+  pluginApprovalPrefix,
+  PluginApprovals,
+  type PluginApprovalChange,
+  type PluginApprovalScreen,
+} from "./plugin-approvals.ts";
 import { WatchRuleStore, WatchTriageBusyError } from "./watch-rule-store.ts";
 import {
   daemonToolScopeKey,
@@ -377,6 +382,7 @@ type SocketData = {
   actionApprovalCards?: boolean;
   codingApprovalCards?: boolean;
   pluginApprovalCards?: boolean;
+  messageApprovalCards?: boolean;
   draftCards?: boolean;
   reminderPauseCards?: boolean;
   reminderCreateCards?: boolean;
@@ -682,6 +688,8 @@ export type ControlServiceOptions = {
   ) => VoiceCallEndOutcome | Promise<VoiceCallEndOutcome>;
   /** Receives structured voice-call hangup tool events for logging/telemetry. */
   onVoiceCallToolEvent?: (event: VoiceCallToolEvent) => void;
+  /** Hears when a plugin approval card appears on the owner's screen and what became of it. */
+  onPluginApproval?: (change: PluginApprovalChange) => void;
   /** Receives the complete shared calendar on each change, or null when the device stops sharing. */
   onCallCalendar?: (
     sessionId: string,
@@ -1502,7 +1510,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     throw error;
   }
   const codingApprovals = new CodingApprovals(ledger, options.judgeToolIntent);
-  const pluginApprovals = new PluginApprovals(ledger);
+  const pluginApprovals = new PluginApprovals(ledger, options.onPluginApproval);
   const drafts = new DaemonDrafts(ledger, options.draftTransport);
   const reminderPauses = new DaemonReminderPauses(ledger);
   const reminderCreates = new DaemonReminderCreates(ledger);
@@ -1918,6 +1926,20 @@ export function createControlService(options: ControlServiceOptions = {}) {
     );
   }
 
+  function approvalScreen(
+    socket: ServerWebSocket<SocketData> | undefined,
+    owner: DaemonToolScope,
+    active: DaemonToolScope | undefined,
+    withMessage: boolean,
+  ): PluginApprovalScreen {
+    if (!socket?.data.pluginApprovalCards) return "no_screen";
+    if (withMessage && !socket.data.messageApprovalCards) return "outdated_app";
+    const taken =
+      (active && codingApprovals.currentCard(active)) ||
+      daemonTools.currentCard(owner, active)?.state === "pending";
+    return taken ? "busy" : "ready";
+  }
+
   function sendApprovalCards(socket: ServerWebSocket<SocketData>): void {
     const {
       sessionId,
@@ -1943,8 +1965,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const owner = daemonToolOwner(sessionId, socket);
       const scope = owner && daemonToolScope(sessionId, socket);
       if (actionApprovalCards) {
-        const plugin =
+        const pluginOwner =
           socket.data.pluginApprovalCards && owner && pluginScope(sessionId, socket, scope);
+        const plugin = pluginOwner ? pluginApprovals.currentCard(pluginOwner) : undefined;
         const message: ActionApprovalControlMessage = {
           type: "action.approval",
           sessionId,
@@ -1953,7 +1976,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             (socket.data.codingApprovalCards && scope
               ? codingApprovals.currentCard(scope)
               : undefined) ??
-            (plugin ? pluginApprovals.currentCard(plugin) : undefined) ??
+            (plugin?.args.message && !socket.data.messageApprovalCards ? undefined : plugin) ??
             (owner ? daemonTools.currentCard(owner, scope) : null),
         };
         socket.send(JSON.stringify(message));
@@ -2838,14 +2861,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
               const current = currentScope();
               return !!current && daemonToolScopeKey(current) === daemonToolScopeKey(scope);
             },
-            () => {
-              const active = daemonToolScope(sessionId, socket);
-              return (
-                socket.data.pluginApprovalCards === true &&
-                !(active && codingApprovals.currentCard(active)) &&
-                daemonTools.currentCard(scope, active)?.state !== "pending"
-              );
-            },
+            (withMessage) =>
+              approvalScreen(socket, scope, daemonToolScope(sessionId, socket), withMessage),
             () => sendApprovalCards(socket),
             { signal: request.signal },
           );
@@ -5443,6 +5460,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
               data.principal.kind === "admin" &&
               value.codingApprovalCards === 1;
             data.pluginApprovalCards = data.actionApprovalCards && value.pluginApprovalCards === 1;
+            data.messageApprovalCards =
+              data.pluginApprovalCards && value.messageApprovalCards === 1;
             data.draftCards = value.draftCards === 1;
             data.reminderPauseCards =
               data.principal.kind === "admin" &&
@@ -7251,11 +7270,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ? pluginApprovals.bind(
             expected,
             isOwnerCurrent,
-            () =>
-              targetFor(ledger.actionSession(sessionId), false)?.socket?.data
-                .pluginApprovalCards === true &&
-              !codingApprovals.currentCard(expected) &&
-              daemonTools.currentCard(expected, expected)?.state !== "pending",
+            (withMessage) =>
+              approvalScreen(
+                targetFor(ledger.actionSession(sessionId), false)?.socket,
+                expected,
+                expected,
+                withMessage,
+              ),
             refreshCards,
           )
         : undefined;

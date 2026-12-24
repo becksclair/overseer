@@ -227,6 +227,39 @@ export function bindCameraCommand(tool: string, args: unknown, call?: { share?: 
   return { ...args, session: call.share };
 }
 
+/** A script's time limit. It stands still while the owner decides on a card. */
+/** How long an interruption waits for a message that is being sent. */
+const SEND_GRACE_MS = 15_000;
+
+function scriptClock(limitMs: number) {
+  const expired = new AbortController();
+  const expire = () => expired.abort();
+  let left = limitMs;
+  let since = performance.now();
+  let timer = setTimeout(expire, left);
+  let holds = 0;
+  let stopped = false;
+  return {
+    signal: expired.signal,
+    /** Stops the clock until the returned function is called. */
+    hold(): () => void {
+      if (holds++ === 0) {
+        clearTimeout(timer);
+        left -= performance.now() - since;
+      }
+      return () => {
+        if (--holds > 0 || stopped) return;
+        since = performance.now();
+        timer = setTimeout(expire, Math.max(0, left));
+      };
+    },
+    stop() {
+      stopped = true;
+      clearTimeout(timer);
+    },
+  };
+}
+
 export type PluginSubagentRuntimeOptions = SessionChannelContext & {
   agentId: string;
   voiceSessionId: string;
@@ -258,6 +291,8 @@ export type PluginSubagentRuntime = {
   consumeInitSkillOverride(): SkillModelEffortOverride | undefined;
   /** Restores default execution state when a subagent turn ends, fails, or aborts. */
   resetTurnSkillOverride(): void;
+  /** Settles once the scripts sending a message the owner approved have reported back. */
+  approvedSends(): Promise<void>;
   close(): Promise<void>;
 };
 
@@ -281,6 +316,8 @@ export async function createPluginSubagentRuntime(
   const bindingByNamespace = new Map(bindings.map((b) => [b.namespace, b]));
   const loadedSkillKeys = new Set<string>(options.initialLoadedSkills ?? []);
   let codeStore = plainScratchpad(options.initialScratchpad ?? store.getScratchpad(agentId));
+  /** Scripts whose approved message is on its way. */
+  const sending = new Set<Promise<unknown>>();
   let closed = false;
   let turnEpoch = 0;
   let pendingInitSkillOverride: SkillModelEffortOverride | undefined;
@@ -532,8 +569,8 @@ export async function createPluginSubagentRuntime(
     "1. Before calling unfamiliar tools in a multi-skill plugin, load any needed skill not already marked `[loaded below]` with `load_plugin_skill` (or `await skill(...)` inside `codemode`) so you follow the owner's preferences and conventions.",
     '2. Use `codemode` to inspect schemas with `await api("<namespace>")`, `await api("tool_a", "tool_b")`, or `await searchTools(...)` and chain MCP calls cleanly in JavaScript (`await tools.<namespace>__<tool>(args)` or `await tools.<namespace>.<tool>(args)`).',
     `3. Work within your ${maxTurns}-turn budget (tools are disabled on the final turn so you can summarize). Combine discovery, pagination, filtering, and aggregation inside one \`codemode\` run whenever possible, and return compact counts plus the relevant active/recent/top items directly instead of paging whole dumps back to yourself across turns.`,
-    "4. If a tool returns an OAuth sign-in error, do not retry in a loop — report clearly which plugin needs OAuth connection in Settings.",
-    "5. If a tool requires owner approval and is denied, report the denial plainly without working around it.",
+    "4. If a tool returns an OAuth sign-in error, do not retry in a loop — report clearly which plugin needs to be connected again in Settings → Plugins.",
+    "5. Some calls wait for the owner to answer an approval card, so they can take minutes. If one did not run, its error says why: report that reason as it is, and neither work around it nor ask again by yourself. Something was sent or changed only if the call's result confirms it.",
     "6. Inside `codemode`, `store(key, value)` and `load(key)` persist compact structured data across codemode runs and daemon restarts (up to 256 KB total). Do not `store()` raw API responses when a projection, summary, or direct return suffices, and clear stale keys with `store(key, undefined)` before storing new data.",
     ...(skillSections.length > 0 ? ["## Scoped Plugin Skills\n" + skillSections.join("\n\n")] : []),
     ...(preloadedSkillBodies.length > 0
@@ -683,9 +720,11 @@ export async function createPluginSubagentRuntime(
         const autoLoadedThisRun: { plugin: string; skill: string; body: string }[] = [];
         const started = performance.now();
 
-        const result = await sandbox.execute(source, {
-          signal: call.signal,
-          timeoutMs: runTimeoutMs,
+        const clock = scriptClock(runTimeoutMs);
+        const execution = sandbox.execute(source, {
+          signal: call.signal ? AbortSignal.any([call.signal, clock.signal]) : clock.signal,
+          // The clock above is the limit, because this one cannot pause.
+          timeoutMs: Number.POSITIVE_INFINITY,
           store: codeStore,
           pendingNamespaces,
           executePending: async (qualifiedName, args, toolCtx) => {
@@ -736,9 +775,19 @@ export async function createPluginSubagentRuntime(
             }
 
             const callStarted = performance.now();
+            let resumeClock: (() => void) | undefined;
             const wrappedAuthorize: PortableMcpCallAuthorization | undefined = options.authorize
               ? async (invocation) => {
-                  const approved = await options.authorize!(invocation);
+                  if (invocation.decision === "require_approval") resumeClock ??= clock.hold();
+                  let refusal: string | undefined;
+                  const approved = await options.authorize!({
+                    ...invocation,
+                    refuse(reason) {
+                      refusal = reason;
+                      invocation.refuse?.(reason);
+                    },
+                  });
+                  if (approved && invocation.message) sending.add(execution);
                   if (invocation.decision === "require_approval") {
                     const approvalDetail = sanitizeEventPayload({
                       plugin: invocation.plugin,
@@ -749,6 +798,7 @@ export async function createPluginSubagentRuntime(
                         invocation.tool.annotations?.destructiveHint !== false,
                       permissionTier: invocation.permissionTier,
                       approved,
+                      ...(refusal && { refusal }),
                     });
                     store.appendEvent(agentId, voiceSessionId, "approval", approvalDetail);
                     note("plugin.approval", {
@@ -792,6 +842,8 @@ export async function createPluginSubagentRuntime(
               store.appendEvent(agentId, voiceSessionId, "mcp_call", detail);
               note("plugin.mcp_call", { session: voiceSessionId, agentId, ...detail });
               throw error;
+            } finally {
+              resumeClock?.();
             }
 
             const detail = sanitizeEventPayload({
@@ -813,6 +865,20 @@ export async function createPluginSubagentRuntime(
             return outcome.data;
           },
         });
+        const finished = await execution.finally(() => {
+          clock.stop();
+          sending.delete(execution);
+        });
+        const result =
+          !finished.ok && clock.signal.aborted && !call.signal?.aborted
+            ? {
+                ...finished,
+                error: {
+                  kind: "timeout" as const,
+                  message: `Execution timed out after ${runTimeoutMs} ms`,
+                },
+              }
+            : finished;
 
         const durationMs = Math.round(performance.now() - started);
         let storeWarning: string | undefined;
@@ -890,6 +956,12 @@ export async function createPluginSubagentRuntime(
       pendingInitSkillOverride = undefined;
       pendingInitSkillOverrideSource = undefined;
       return override;
+    },
+    async approvedSends() {
+      if (sending.size === 0) return;
+      await Promise.race([Promise.allSettled(sending), Bun.sleep(SEND_GRACE_MS)]);
+      // The worker's turn takes the result up in the same event-loop turn.
+      await Bun.sleep(0);
     },
     resetTurnSkillOverride() {
       turnEpoch += 1;

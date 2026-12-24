@@ -33,7 +33,8 @@ final class ControlResume {
     JSONObject bootstrap(String mode, String phoneName, WearCallBinding wrist) throws JSONException {
         JSONObject message = new JSONObject().put("type", mode).put("sessionId", sessionId)
             .put("provider", provider).put("owner", "android").put("afterSequence", sequence)
-            .put("actionApprovalCards", 1).put("pluginApprovalCards", 1).put("draftCards", 1)
+            .put("actionApprovalCards", 1).put("pluginApprovalCards", 1)
+            .put("messageApprovalCards", 1).put("draftCards", 1)
             .put("phoneActions", 1).put("intentActions", 1).put("callLocality", 1);
         // The phone can join for text and actions while the same call still uses wrist audio.
         if (voiceCallId == null && wrist != null && wrist.session().equals(sessionId))

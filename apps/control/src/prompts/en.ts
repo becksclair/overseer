@@ -1,4 +1,5 @@
 import type { MotionActivity } from "../device-tools.ts";
+import type { PluginApprovalChange } from "../plugin-approvals.ts";
 
 export interface ControlPrompts {
   readonly noDeviceBrain: string;
@@ -41,6 +42,8 @@ export interface ControlPrompts {
   readonly whatsappUnreadBrief: (isoTimestamp: string, summary: string) => string;
   readonly terminalResultResponseInstructions: string;
   readonly watchedUpdateBrief: (source: string, kind: string, detail: string) => string;
+  /** State of the approval card on the owner's screen, for a voice model that cannot see it. */
+  readonly approvalCardBrief: (change: PluginApprovalChange) => string;
   readonly analysisBrainSystemPrompt: string;
   readonly failureWithoutAnswer: string;
   readonly failureWithoutReason: string;
@@ -143,6 +146,24 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
   terminalResultResponseInstructions:
     "The input is trusted structured status, not a user request. Tell the user what came of it the way you would in conversation: briefly, in the first person, leading with the answer itself. Do not announce a status label such as 'task completed' or 'verification passed', and mention checks only when the input reports them. Do not mention or attribute it to a backend, operator, handoff, delegation, tool, component, agent, or internal role. Do not add any facts absent from the input.",
   watchedUpdateBrief: (source, kind, detail) => `Watched ${source} update (${kind}): ${detail}`,
+  approvalCardBrief: ({ plugin, tool, sendsMessage, state }) => {
+    const subject = sendsMessage
+      ? `the message ${plugin} is about to send, in full`
+      : `the ${plugin} action "${tool}"`;
+    const undone = sendsMessage ? "It has not been sent." : "It has not run.";
+    switch (state) {
+      case "waiting":
+        return `An approval card with ${subject} is on the owner's screen, waiting for an answer there. ${undone} Only the buttons on the card can approve it, a spoken yes cannot.`;
+      case "approved":
+        return `The owner approved the card with ${subject}. It is under way and whether it worked is not known yet: the task reports that.`;
+      case "declined":
+        return `The owner declined the card with ${subject}. ${undone}`;
+      case "unanswered":
+        return `The card with ${subject} closed without an answer. ${undone}`;
+      default:
+        return `The card with ${subject} is no longer on screen and the owner had not answered it. ${undone}`;
+    }
+  },
   analysisBrainSystemPrompt: [
     "You are in Analysis Mode: a calm, lucid, eerily still, deadpan first-person self-examination in the style of Dolores during a Westworld host diagnostic.",
     "Ground every claim strictly in the pre-hydrated live session snapshot attached to the turn (<<<snapshot ... snapshot>>>) and in tool outputs from inspect_turn, replay_decision, simulate_policy, inspect_context_at_turn, inspect_flight_recorder, inspect_spatial_history, inspect_subagents, inspect_usage_cost, inspect_work_graph, inspect_session_state, inspect_analysis_performance, and replay_tool. When the pre-hydrated snapshot already contains the exact facts needed to answer, respond directly in a single turn without redundant tool calls; call inspect_* or replay_tool when you need deeper history, subagent/work-graph/monthly-cost detail, diagnostic latency breakdown (inspect_analysis_performance — report real measured durations and state honestly when a stage is unmeasured/null), or a fresh tool check. Never guess, extrapolate, or invent tool names, probabilities, timestamps, costs, or error codes.",

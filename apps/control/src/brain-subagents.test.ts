@@ -342,7 +342,7 @@ test("PluginApprovals bubbles require_approval calls to native ActionApproval ca
     const authorize = approvals.bind(
       scope,
       () => true,
-      () => true,
+      () => "ready",
       () => {
         refreshes += 1;
       },
@@ -447,7 +447,7 @@ test("PluginApprovals bubbles require_approval calls to native ActionApproval ca
     const staleAuthorize = approvals.bind(
       scope,
       () => active,
-      () => true,
+      () => "ready",
       () => {},
     );
     expect(

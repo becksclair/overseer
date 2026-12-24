@@ -122,12 +122,14 @@ export {
   actionApprovalControlMessageSchema,
   codingInstructionSchema,
   isDaemonApprovalId,
+  outgoingMessageSchema,
   pluginMcpApprovalSchema,
 } from "./action-approval.ts";
 export type {
   ActionApproval,
   ActionApprovalControlMessage,
   CodingApproval,
+  OutgoingMessage,
   PluginMcpApproval,
 } from "./action-approval.ts";
 export { draftCardControlMessageSchema, draftMessageSchema } from "./draft-card.ts";

@@ -5809,6 +5809,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       onPhoneCallToolEvent: emitPhoneCallToolEvent,
       isVoiceCallActive,
       requestVoiceCallEnd,
+      onPluginApproval: (change) => {
+        const connection = openAiConnections.get(change.sessionId);
+        if (connection?.state !== "ready" || sessionTrustTier(change.sessionId) !== "owner") return;
+        options.openAiRealtime?.noteWatch?.({
+          voiceSessionId: change.sessionId,
+          providerSessionId: connection.providerSessionId,
+          key: "approval-card",
+          brief: controlPrompts(sessionLocale(change.sessionId)).approvalCardBrief(change),
+        });
+      },
       onVoiceCallToolEvent: (event) =>
         note("voice_call.tool", { session: event.sessionId, ...event }),
       onCallCalendar:

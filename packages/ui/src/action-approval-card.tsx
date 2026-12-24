@@ -1,4 +1,4 @@
-import type { ActionApproval, CodingApproval } from "@overseer/protocol";
+import type { ActionApproval, CodingApproval, OutgoingMessage } from "@overseer/protocol";
 import { useEffect, useId, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Button } from "./button";
@@ -48,12 +48,102 @@ function isLongPayload(text: string): boolean {
   return text.length > 320 || text.split("\n").length > 6;
 }
 
+function fileSize(bytes: number): string {
+  const units = ["B", "KB", "MB", "GB"];
+  const step = Math.min(units.length - 1, Math.floor(Math.log10(Math.max(1, bytes)) / 3));
+  return `${Number((bytes / 1000 ** step).toFixed(1))} ${units[step]}`;
+}
+
+function People({ label, people }: { label: string; people: OutgoingMessage["to"] }) {
+  if (people.length === 0) return null;
+  return (
+    <>
+      <dt>{label}</dt>
+      {people.map(({ name, email }, index) => (
+        <dd key={index}>
+          {name && (
+            <>
+              <bdi>{name}</bdi>{" "}
+            </>
+          )}
+          <bdi>{name ? `<${email}>` : email}</bdi>
+        </dd>
+      ))}
+    </>
+  );
+}
+
+/** Shows the whole message as plain text, so what is approved is what the reader has seen. */
+function OutgoingEmail({ message }: { message: OutgoingMessage }) {
+  return (
+    <>
+      {message.mayAlreadyBeSent && (
+        <p className="action-approval-card__scope">
+          An earlier try to send this may have worked. Check Sent first, or it could arrive twice.
+        </p>
+      )}
+      {message.hiddenCharacters && (
+        <p className="action-approval-card__scope">
+          This email contains invisible characters that can't be shown here.
+        </p>
+      )}
+      <dl>
+        <People label="From" people={message.from} />
+        <People label="To" people={message.to} />
+        <People label="Cc" people={message.cc} />
+        <People label="Bcc" people={message.bcc} />
+        <People label="Replies go to" people={message.replyTo} />
+        <dt>Subject</dt>
+        <dd>
+          <bdi>{message.subject || "(none)"}</bdi>
+        </dd>
+        {message.attachments.length > 0 && (
+          <>
+            <dt>Attached</dt>
+            {message.attachments.map(({ name, size }, index) => (
+              <dd key={index}>
+                <bdi>{name}</bdi>
+                {size !== undefined && (
+                  <span className="action-approval-card__meta"> ({fileSize(size)})</span>
+                )}
+              </dd>
+            ))}
+          </>
+        )}
+      </dl>
+      <pre
+        className="action-approval-card__payload"
+        aria-label="Email text"
+        dir="auto"
+        tabIndex={0}
+      >
+        {message.text || "(no text)"}
+      </pre>
+      {message.plainText !== undefined && (
+        <>
+          <p>Mail apps that show plain text will show this version instead:</p>
+          <pre
+            className="action-approval-card__payload"
+            aria-label="Plain text version"
+            dir="auto"
+            tabIndex={0}
+          >
+            {message.plainText}
+          </pre>
+        </>
+      )}
+    </>
+  );
+}
+
 function ApprovalActions({
   state,
   onDecide,
+  labels = { deny: "Deny", approve: "Allow once" },
 }: {
   state: ApprovalDecisionState;
   onDecide: (decision: ApprovalDecision) => void;
+  labels?: Record<ApprovalDecision, string>;
 }) {
   return (
     <>
@@ -68,7 +158,7 @@ function ApprovalActions({
             disabled={state.busy}
             onClick={() => onDecide("deny")}
           >
-            Deny
+            {labels.deny}
           </Button>
           <Button
             type="button"
@@ -76,7 +166,7 @@ function ApprovalActions({
             disabled={state.busy}
             onClick={() => onDecide("approve")}
           >
-            Allow once
+            {labels.approve}
           </Button>
         </div>
       )}
@@ -151,6 +241,23 @@ export function ActionApprovalCard({
             {actions}
           </>
         )}
+      </section>
+    );
+  }
+
+  if (approval.tool === "plugin_mcp_call" && approval.args.message) {
+    return (
+      <section
+        className="action-approval-card action-approval-card--message"
+        aria-label="Send this email?"
+      >
+        <h2 aria-live="polite">Send this email?</h2>
+        <OutgoingEmail message={approval.args.message} />
+        <ApprovalActions
+          state={{ busy, expired, error }}
+          onDecide={decide}
+          labels={{ deny: "Don't send", approve: "Send" }}
+        />
       </section>
     );
   }

@@ -5,21 +5,56 @@ import {
   type DaemonToolScope,
 } from "./daemon-tool-approvals.ts";
 import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
+import { HIDDEN_CONTROL_CHARS, LINE_BREAK_CHARS } from "./approval-display.ts";
 import type { Ledger } from "./ledger.ts";
 import type { PortableMcpCallAuthorization } from "./portable-mcp-pool.ts";
 
 export const pluginApprovalPrefix = "daemon:plugin:";
 
 const APPROVAL_TTL_MS = 2 * 60_000;
-const HIDDEN_CONTROL_CHARS =
-  /(?![\t\r\n\u200C\u200D])[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Cn}\u034F\u115F\u1160\u3164\uFFA0]/gu;
-const LINE_BREAK_CHARS = /[\t\r\n\p{Zl}\p{Zp}]+/gu;
+/** A message takes longer to read than an action does. */
+const MESSAGE_APPROVAL_TTL_MS = 10 * 60_000;
+
+/** What became of a request for approval. The model is told which, so it never has to guess. */
+export type PluginApprovalOutcome =
+  | "approved"
+  | "declined"
+  | "unanswered"
+  | "withdrawn"
+  | "screen_lost"
+  | "no_screen"
+  | "outdated_app"
+  | "busy";
+
+const refusals: Record<Exclude<PluginApprovalOutcome, "approved">, string> = {
+  declined: "The owner declined on the approval card.",
+  unanswered: "The owner was shown an approval card and it closed with no answer.",
+  withdrawn:
+    "The approval card was withdrawn before the owner answered: the request it belonged to ended or changed, or another card replaced it.",
+  screen_lost: "The screen showing the approval card went away before the owner answered.",
+  no_screen: "The owner was not asked: no connected screen can show an approval card right now.",
+  outdated_app:
+    "The owner was not asked: the Overseer app they are using is an older version that cannot show a message for approval, so that app needs an update. The plugin and its connection are fine.",
+  busy: "The owner was not asked: another approval card is already waiting for an answer.",
+};
+
+/** Whether the owner's screen can show a card now or, if not, why the owner cannot be asked. */
+export type PluginApprovalScreen = "ready" | "no_screen" | "outdated_app" | "busy";
+
+/** A card appearing or going, without its contents. */
+export type PluginApprovalChange = {
+  sessionId: string;
+  plugin: string;
+  tool: string;
+  sendsMessage: boolean;
+  state: "waiting" | PluginApprovalOutcome;
+};
 
 type Pending = {
   scopeKey: string;
   card: PluginMcpApproval;
   current(): boolean;
-  finish(approved: boolean): void;
+  finish(outcome: PluginApprovalOutcome): void;
 };
 
 function sanitizeApprovalLine(text: string, fallback = "unknown"): string {
@@ -56,7 +91,10 @@ export class PluginApprovals {
   readonly #pending = new Map<string, Pending>();
   readonly #shutdown = new AbortController();
 
-  constructor(private readonly ledger: Ledger) {}
+  constructor(
+    private readonly ledger: Ledger,
+    private readonly onChange?: (change: PluginApprovalChange) => void,
+  ) {}
 
   close(): void {
     this.#shutdown.abort();
@@ -72,7 +110,7 @@ export class PluginApprovals {
   bind(
     scope: DaemonToolScope,
     current: () => boolean,
-    canShow: () => boolean,
+    screen: (withMessage: boolean) => PluginApprovalScreen,
     refresh: () => void,
     options: {
       signal?: AbortSignal;
@@ -94,6 +132,8 @@ export class PluginApprovals {
       permissionTier,
       decision,
       tainted,
+      message,
+      refuse,
       signal: callSignal,
     }) => {
       const destructive =
@@ -104,40 +144,24 @@ export class PluginApprovals {
       if (callSignal) signals.push(callSignal);
       const signal = signals.length === 1 ? signals[0]! : AbortSignal.any(signals);
       const valid = () => !signal.aborted && current();
-      if (!valid()) {
+      const withMessage = message !== undefined;
+      const settle = (outcome: PluginApprovalOutcome) => {
+        const approved = outcome === "approved";
+        if (outcome !== "approved") refuse?.(refusals[outcome]);
         options.onDecision?.({
           plugin,
           server,
           mcpTool: tool.name,
           destructive,
           decision,
-          approved: false,
+          approved,
         });
-        return false;
-      }
-      if (decision === "allow") {
-        options.onDecision?.({
-          plugin,
-          server,
-          mcpTool: tool.name,
-          destructive,
-          decision,
-          approved: true,
-        });
-        return true;
-      }
-
-      if (!canShow() || this.#pending.has(session)) {
-        options.onDecision?.({
-          plugin,
-          server,
-          mcpTool: tool.name,
-          destructive,
-          decision,
-          approved: false,
-        });
-        return false;
-      }
+        return approved;
+      };
+      if (!valid()) return settle("withdrawn");
+      if (decision === "allow") return settle("approved");
+      const ready = this.#pending.has(session) ? "busy" : screen(withMessage);
+      if (ready !== "ready") return settle(ready);
 
       const safePlugin = sanitizeApprovalLine(plugin, "plugin");
       const safeServer = sanitizeApprovalLine(server, "server");
@@ -147,7 +171,7 @@ export class PluginApprovals {
         state: "pending",
         taskId: scope.taskId,
         approvalId: pluginApprovalPrefix + crypto.randomUUID(),
-        expiresAt: Date.now() + APPROVAL_TTL_MS,
+        expiresAt: Date.now() + (message ? MESSAGE_APPROVAL_TTL_MS : APPROVAL_TTL_MS),
         tool: "plugin_mcp_call",
         args: {
           plugin: safePlugin,
@@ -155,6 +179,7 @@ export class PluginApprovals {
           mcpTool: safeTool,
           summary: safeSummary,
           destructive,
+          ...(message && { message }),
         },
         reason: tainted
           ? destructive
@@ -175,48 +200,58 @@ export class PluginApprovals {
               mcpTool: "tool",
               summary: "(arguments redacted for approval display)",
               destructive,
+              ...(message && { message }),
             },
             reason: `Plugin action requires owner approval (permission tier: ${permissionTier}).`,
           });
 
-      const approved = await new Promise<boolean>((resolve) => {
+      const report = (state: PluginApprovalChange["state"]) =>
+        this.onChange?.({
+          sessionId: session,
+          plugin: safePlugin,
+          tool: safeTool,
+          sendsMessage: withMessage,
+          state,
+        });
+      const outcome = await new Promise<PluginApprovalOutcome>((resolve) => {
         let settled = false;
-        const currentCard = () => valid() && Date.now() < card.expiresAt && canShow();
-        const finish = (outcome: boolean) => {
+        const lost = (): PluginApprovalOutcome | undefined => {
+          if (!valid()) return "withdrawn";
+          if (Date.now() >= card.expiresAt) return "unanswered";
+          const now = screen(withMessage);
+          if (now === "ready") return undefined;
+          return now === "busy" ? "withdrawn" : "screen_lost";
+        };
+        const finish = (result: PluginApprovalOutcome) => {
           if (settled) return;
           settled = true;
           clearInterval(timer);
-          signal.removeEventListener("abort", cancel);
+          signal.removeEventListener("abort", withdraw);
           if (this.#pending.get(session)?.card.approvalId === card.approvalId) {
             this.#pending.delete(session);
           }
-          resolve(outcome);
-          if (!this.#shutdown.signal.aborted) refresh();
+          resolve(result);
+          if (this.#shutdown.signal.aborted) return;
+          refresh();
+          report(result);
         };
-        const cancel = () => finish(false);
+        const withdraw = () => finish("withdrawn");
         const timer = setInterval(() => {
-          if (!currentCard()) cancel();
+          const reason = lost();
+          if (reason) finish(reason);
         }, 100);
         timer.unref?.();
         this.#pending.set(session, {
           scopeKey: daemonToolScopeKey(scope),
           card,
-          current: currentCard,
+          current: () => lost() === undefined,
           finish,
         });
-        signal.addEventListener("abort", cancel, { once: true });
+        signal.addEventListener("abort", withdraw, { once: true });
         refresh();
+        report("waiting");
       });
-
-      options.onDecision?.({
-        plugin,
-        server,
-        mcpTool: tool.name,
-        destructive,
-        decision,
-        approved,
-      });
-      return approved;
+      return settle(outcome);
     };
   }
 
@@ -247,7 +282,7 @@ export class PluginApprovals {
         this.ledger.completeDaemonApprovalReceipt(command, outcome);
       })
       .immediate();
-    pending.finish(decision === "approve");
+    pending.finish(decision === "approve" ? "approved" : "declined");
     return { duplicate: false, outcome };
   }
 }

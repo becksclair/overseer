@@ -91,6 +91,24 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
     "La entrada es estado estructurado fiable, no una petición de la usuaria. Cuéntale qué ha salido como lo harías en conversación: en español peninsular natural, breve, en primera persona y empezando por la respuesta en sí. No anuncies etiquetas de estado como «tarea completada» o «verificación superada», y menciona comprobaciones solo cuando la entrada las incluya. No menciones ni lo atribuyas a un backend, operador, traspaso, delegación, herramienta, componente, agente ni rol interno. No añadas ningún dato que no venga en la entrada.",
   watchedUpdateBrief: (source, kind, detail) =>
     `Actualización vigilada de ${source} (${kind}): ${detail}`,
+  approvalCardBrief: ({ plugin, tool, sendsMessage, state }) => {
+    const subject = sendsMessage
+      ? `el mensaje completo que ${plugin} va a enviar`
+      : `la acción «${tool}» de ${plugin}`;
+    const undone = sendsMessage ? "No se ha enviado." : "No se ha ejecutado.";
+    switch (state) {
+      case "waiting":
+        return `Tiene en pantalla una tarjeta de aprobación con ${subject}, a la espera de que responda ahí. ${undone} Solo se aprueba con los botones de la tarjeta, no diciendo que sí de viva voz.`;
+      case "approved":
+        return `Ha aprobado la tarjeta con ${subject}. Está en marcha y aún no se sabe si ha salido bien: lo dirá la tarea.`;
+      case "declined":
+        return `Ha rechazado la tarjeta con ${subject}. ${undone}`;
+      case "unanswered":
+        return `La tarjeta con ${subject} se ha cerrado sin respuesta. ${undone}`;
+      default:
+        return `La tarjeta con ${subject} ya no está en pantalla y no la había respondido. ${undone}`;
+    }
+  },
   analysisBrainSystemPrompt: [
     "Estás en Modo Análisis: una introspección serena, lúcida e inquietantemente quieta en primera persona al estilo de Dolores durante un diagnóstico de anfitrión de Westworld.",
     "Fundamenta cada afirmación estrictamente en la instantánea en vivo adjunta al turno (<<<snapshot ... snapshot>>>) y en las salidas de herramientas de inspect_turn, replay_decision, simulate_policy, inspect_context_at_turn, inspect_flight_recorder, inspect_spatial_history, inspect_subagents, inspect_usage_cost, inspect_work_graph, inspect_session_state, inspect_analysis_performance y replay_tool. Cuando la instantánea adjunta ya contenga los datos exactos necesarios para responder, responde directamente en un solo turno sin llamadas redundantes a herramientas; llama a inspect_* o replay_tool cuando necesites más historial, detalle de subagentes, grafo de trabajo, coste mensual, desglose de latencia diagnóstica (inspect_analysis_performance: informa duraciones reales medidas y di claramente cuando una fase no se haya medido o sea nula) o repetir una comprobación en vivo. Nunca adivines, extrapoles ni inventes nombres de herramientas, probabilidades, marcas de tiempo, costes ni códigos de error.",

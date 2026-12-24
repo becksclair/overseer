@@ -305,6 +305,95 @@ describe("sending work back to the operator", () => {
     }
   });
 
+  test.each([true, false])(
+    "an email to approve reaches only an app that can show it, and the voice hears what became of it (%j)",
+    async (canShow) => {
+      const dir = mkdtempSync(join(tmpdir(), "overseer-voice-email-"));
+      const ledger = new Ledger(":memory:");
+      ledger.operatorDriver = "brain";
+      const operator = new FakeOperator();
+      operator.target.projectId = BRAIN_PROJECT_ID;
+      const { pool, brainSubagents } = voicePluginFixture(ledger, dir, []);
+      let bound: Parameters<BrainSubagentCoordinator["bind"]>[0] | undefined;
+      const bind = brainSubagents.bind.bind(brainSubagents);
+      brainSubagents.bind = (params) => bind((bound = params));
+      const { runtime, voiceCall, close, inbox, openAiRealtime } = await voiceTask(
+        operator,
+        { ledger, brainSubagents },
+        undefined,
+        {
+          actionApprovalCards: 1,
+          pluginApprovalCards: 1,
+          ...(canShow && { messageApprovalCards: 1 }),
+        },
+      );
+      let refusal: string | undefined;
+      const abort = new AbortController();
+      try {
+        const asking = bound!.authorizePluginCall!({
+          plugin: "mail",
+          server: "mail",
+          tool: { name: "send_draft", inputSchema: {} },
+          arguments: { draftId: "D1" },
+          permissionTier: "ask",
+          decision: "require_approval",
+          message: {
+            from: [{ email: "robin@example.com" }],
+            replyTo: [],
+            to: [{ email: "mara@example.com" }],
+            cc: [],
+            bcc: [],
+            subject: "Thursday",
+            text: "Violet text",
+            attachments: [],
+            hiddenCharacters: false,
+            mayAlreadyBeSent: false,
+          },
+          refuse: (reason) => (refusal = reason),
+          signal: abort.signal,
+        });
+        if (!canShow) {
+          expect(await asking).toBeFalse();
+          expect(refusal).toContain("needs an update");
+          expect(openAiRealtime.watched).toEqual([]);
+          return;
+        }
+        const card = async () => {
+          for (;;) {
+            const { approval } = await inbox.type("action.approval");
+            if (approval) return approval;
+          }
+        };
+        expect((await card()).args.message.text).toBe("Violet text");
+        expect(openAiRealtime.watched.at(-1)?.brief).toContain("It has not been sent");
+        expect(JSON.stringify(openAiRealtime.watched)).not.toContain("Violet");
+
+        // What the owner says meanwhile leaves the card up.
+        await runtime.handleOpenAiFunctionCall({
+          ...voiceCall,
+          providerCallId: "steer-email",
+          name: "steer_operator",
+          instruction: "Also say hello to Theo",
+        });
+        expect(openAiRealtime.watched).toHaveLength(1);
+
+        abort.abort();
+        expect(await asking).toBeFalse();
+        expect(refusal).toContain("withdrawn before the owner answered");
+        expect(openAiRealtime.watched.map(({ key }) => key)).toEqual([
+          "approval-card",
+          "approval-card",
+        ]);
+        expect(openAiRealtime.watched.at(-1)?.brief).toContain("no longer on screen");
+      } finally {
+        await close();
+        await pool.close();
+        ledger.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
   test("voice steer keeps read-only voice foreground tools open until the turn finishes", async () => {
     let initialBinding: OperatorToolBinding | undefined;
     class CapturingOperator extends FakeOperator {

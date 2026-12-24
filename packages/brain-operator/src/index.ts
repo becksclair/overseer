@@ -2012,6 +2012,7 @@ class BrainOperator implements OperatorContract {
               binding,
               this.#nonce,
               () => this.#untrustedSources(),
+              () => this.#steered.size > 0,
               !ROUTINE_THREAD.test(this.target.threadId),
               effectiveTrustTier === "owner" &&
                 usageSurfaceForThread(this.target.threadId) === "brain",
@@ -3564,6 +3565,7 @@ function agentTools(
   binding: OperatorToolBinding,
   nonce: string,
   untrustedSources: () => readonly string[] | undefined,
+  ownerAdded: () => boolean,
   foreground: boolean,
   allowCaptions: boolean,
   request: string,
@@ -3670,6 +3672,7 @@ function agentTools(
           const call = {
             toolCallId,
             ...(signal && { signal }),
+            ownerAdded,
             ...(name === currentModelToolName && observed && { requestedModel: observed }),
           };
           const sources = untrustedSources();

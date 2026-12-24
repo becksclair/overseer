@@ -9,10 +9,17 @@ import {
   type Tool,
 } from "@modelcontextprotocol/sdk/types.js";
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/cfworker";
+import type { OutgoingMessage } from "@overseer/protocol";
 import { validateHeaderValue } from "node:http";
 import { z } from "zod";
 import { preferLocalCamKontrol } from "./cam-kontrol-mcp.ts";
 import { protectText } from "./diagnostic-note.ts";
+import {
+  MessageReviewError,
+  outgoingMessage,
+  sendReviewOf,
+  sendsMessage,
+} from "./message-review.ts";
 import {
   containsOnePasswordReference,
   OnePasswordError,
@@ -257,6 +264,10 @@ export type PortableMcpCallAuthorization = (invocation: {
   permissionTier: PluginPermissionTier;
   decision: PluginToolPermissionDecision;
   tainted?: boolean;
+  /** The exact message this call would send, for the owner to read before approving. */
+  message?: OutgoingMessage;
+  /** Says why the answer is no, so the model can report it instead of guessing. */
+  refuse?: (reason: string) => void;
   signal?: AbortSignal;
 }) => Promise<boolean> | boolean;
 
@@ -894,6 +905,47 @@ export class PortableMcpPool {
     );
   }
 
+  /** Reads what a send would deliver, through the read-only tool its plugin names for that. */
+  async #outgoingMessage(
+    id: PortableMcpServerId,
+    conn: PooledConnection,
+    tool: Tool,
+    args: Record<string, unknown>,
+    signal: AbortSignal | undefined,
+  ): Promise<OutgoingMessage | undefined> {
+    const review = sendReviewOf(tool["_meta"]);
+    if (!review) return undefined;
+    if ("instead" in review)
+      throw new MessageReviewError(
+        `It sends without a saved draft, so the owner cannot be shown the exact message first. Use "${review.instead}" with a saved draft instead.`,
+      );
+    if (conn.rawTools.get(review.tool)?.annotations?.readOnlyHint !== true)
+      throw new MessageReviewError("The plugin has no way to show this message to the owner.");
+    let shown;
+    try {
+      shown = await conn.client.callTool(
+        {
+          name: review.tool,
+          arguments: Object.fromEntries(review.arguments.map((name) => [name, args[name]])),
+        },
+        undefined,
+        { timeout: this.#defaultCallTimeoutMs, ...(signal && { signal }) },
+      );
+    } catch (error) {
+      await this.evict(id);
+      if (error instanceof PortableMcpAuthRequiredError) throw error;
+      if (error instanceof UnauthorizedError) throw new PortableMcpAuthRequiredError(id);
+      throw new MessageReviewError(
+        `The message could not be read to show the owner: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    if (shown.isError)
+      throw new MessageReviewError(
+        `The message could not be read to show the owner: ${extractToolText(shown as { content?: unknown[] })}`,
+      );
+    return outgoingMessage(shown["_meta"], args[review.digest]);
+  }
+
   async #callTool(
     id: PortableMcpServerId,
     toolName: string,
@@ -938,25 +990,52 @@ export class PortableMcpPool {
       throw new PortableMcpError(`Arguments for "${toolName}" did not match the tool schema.`);
     }
 
-    const decision = evaluatePluginToolPermission(
-      installation.permissionTier,
-      cachedTool.annotations,
-    );
+    const permission = (tier: PluginPermissionTier): PluginToolPermissionDecision =>
+      tier !== "full_access" && sendsMessage(rawTool["_meta"])
+        ? "require_approval"
+        : evaluatePluginToolPermission(tier, cachedTool.annotations);
+    const decision = permission(installation.permissionTier);
+    let message: OutgoingMessage | undefined;
     if (options.authorize) {
-      const allowed = await options.authorize({
-        plugin: id.plugin,
-        server: id.server,
-        tool: cachedTool,
-        arguments: structuredClone(parsedArgs.data),
-        permissionTier: installation.permissionTier,
-        decision,
-        ...(options.signal && { signal: options.signal }),
-      });
+      let refusal: string | undefined;
+      let allowed = false;
+      // The owner may take minutes to answer, and the approved call needs this connection.
+      conn.inFlightCalls += 1;
+      this.#clearIdleTimer(conn);
+      try {
+        if (decision === "require_approval")
+          message = await this.#outgoingMessage(id, conn, rawTool, parsedArgs.data, options.signal);
+        allowed = await options.authorize({
+          plugin: id.plugin,
+          server: id.server,
+          tool: cachedTool,
+          arguments: structuredClone(parsedArgs.data),
+          permissionTier: installation.permissionTier,
+          decision,
+          ...(message && { message }),
+          refuse: (reason) => {
+            refusal = reason;
+          },
+          ...(options.signal && { signal: options.signal }),
+        });
+      } catch (error) {
+        if (error instanceof MessageReviewError) {
+          throw new PortableMcpError(`MCP tool "${toolName}" did not run. ${error.message}`);
+        }
+        throw error;
+      } finally {
+        conn.inFlightCalls = Math.max(0, conn.inFlightCalls - 1);
+        this.#touchIdleTimer(conn);
+      }
       if (options.signal?.aborted) {
         throw new PortableMcpError(`MCP tool "${toolName}" was aborted.`);
       }
       if (!allowed) {
-        throw new PortableMcpError(`MCP tool "${toolName}" was denied by policy or approval.`);
+        throw new PortableMcpError(
+          refusal
+            ? `MCP tool "${toolName}" did not run. ${refusal}`
+            : `MCP tool "${toolName}" was denied by policy or approval.`,
+        );
       }
     } else if (decision === "require_approval") {
       throw new PortableMcpError(
@@ -968,8 +1047,6 @@ export class PortableMcpPool {
     const latestGrant = this.#grants.get(id);
     const latestInstallation = this.#stateStore.getInstallation(id.plugin);
     if (
-      conn.closed ||
-      conn.dirtyCatalog ||
       !latestGrant ||
       latestGrant.invalidated ||
       latestGrant.id !== conn.grantId ||
@@ -978,10 +1055,13 @@ export class PortableMcpPool {
       await this.evict(id);
       throw new PortableMcpError("The MCP server grant or plugin enablement changed.");
     }
-    const latestDecision = evaluatePluginToolPermission(
-      latestInstallation.permissionTier,
-      cachedTool.annotations,
-    );
+    if (conn.closed || conn.dirtyCatalog) {
+      await this.evict(id);
+      throw new PortableMcpError(
+        `MCP tool "${toolName}" did not run: the connection to "${id.plugin}" was replaced before the call was made.`,
+      );
+    }
+    const latestDecision = permission(latestInstallation.permissionTier);
     if (latestDecision === "require_approval" && decision !== "require_approval") {
       throw new PortableMcpError(
         `MCP tool "${toolName}" permission policy tightened during call; retry required.`,
@@ -996,10 +1076,14 @@ export class PortableMcpPool {
       );
     }
 
-    const timeoutMs = Math.min(
-      MAX_CALL_TIMEOUT_MS,
-      Math.max(1_000, options.timeoutMs ?? this.#defaultCallTimeoutMs),
-    );
+    // Once the owner has approved a message, stopping halfway would only hide whether it went out.
+    const signal = message ? undefined : options.signal;
+    const timeoutMs = message
+      ? MAX_CALL_TIMEOUT_MS
+      : Math.min(
+          MAX_CALL_TIMEOUT_MS,
+          Math.max(1_000, options.timeoutMs ?? this.#defaultCallTimeoutMs),
+        );
     const started = performance.now();
     conn.inFlightCalls += 1;
     this.#clearIdleTimer(conn);
@@ -1008,7 +1092,7 @@ export class PortableMcpPool {
       const result = await conn.client.callTool(
         { name: rawTool.name, arguments: parsedArgs.data },
         undefined,
-        { timeout: timeoutMs, ...(options.signal && { signal: options.signal }) },
+        { timeout: timeoutMs, ...(signal && { signal }) },
       );
       const durationMs = Math.round(performance.now() - started);
       if (
@@ -1042,6 +1126,11 @@ export class PortableMcpPool {
       if (error instanceof PortableMcpError) throw error;
       // Drop potentially broken transport on failure so the next call reconnects cleanly.
       await this.evict(id);
+      if (message) {
+        throw new PortableMcpError(
+          `Plugin MCP call "${toolName}" got no answer: ${error instanceof Error ? error.message : String(error)}. The owner approved this message and it may or may not have been sent. Find out which before trying again.`,
+        );
+      }
       throw new PortableMcpError(
         `Plugin MCP call "${toolName}" failed: ${error instanceof Error ? error.message : String(error)}`,
       );
