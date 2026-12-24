@@ -8,6 +8,7 @@ import {
   checkReleaseInstall,
   CommandFailed,
   type Emulator,
+  errorDialog,
   grantedPermissions,
   openEmulator,
   parseDataSpace,
@@ -188,12 +189,14 @@ async function emulatorWith(details: string) {
   const path = join(directories.make(), "pid_1.ini");
   await writeFile(path, details);
   const calls: string[] = [];
-  const state = { console: path };
+  const state = { console: path, unanswered: 0 };
   const exec: Run = async (command) => {
     calls.push(command.slice(3).join(" "));
+    if (state.unanswered-- > 0)
+      throw new CommandFailed("adb exited 1: device 'emulator-5554' not found");
     return command.includes("discoverypath") ? `${state.console}\r\nOK\r\n` : "1\n";
   };
-  return { calls, state, open: () => openEmulator("emulator-5554", exec) };
+  return { calls, state, open: (startupMs = 0) => openEmulator("emulator-5554", exec, startupMs) };
 }
 
 test("uses only a read-only emulator and notices when another takes its place", async () => {
@@ -213,10 +216,27 @@ test("uses only a read-only emulator and notices when another takes its place", 
   expect(throwaway.calls).not.toContain("install app.apk");
 });
 
+test("waits for an emulator that is still starting", async () => {
+  const starting = await emulatorWith(`cmdline="emulator" "-read-only"\nport.serial=5554\n`);
+  starting.state.unanswered = 1;
+  await starting.open(5_000);
+  expect(starting.calls.filter((call) => call.startsWith("emu avd")).length).toBeGreaterThan(1);
+});
+
+test("skips a check whose emulator crashes instead of blaming the app", async () => {
+  const crashing = await emulatorWith(`cmdline="emulator" "-read-only"\nport.serial=5554\n`);
+  const emulator = await crashing.open();
+  crashing.state.unanswered = Infinity;
+  const result = await check("calendar", async () => emulator.adb(["shell", "id"]));
+  expect(result).toMatchObject({ status: "skipped", detail: expect.stringContaining("crashed") });
+});
+
+const notRunning: Run = async () => {
+  throw new CommandFailed("adb exited 1: device 'emulator-5554' not found");
+};
+
 test("skips the Android checks when the emulator is not running", async () => {
-  const offline = openEmulator("emulator-5554", async () => {
-    throw new CommandFailed("adb exited 1: device 'emulator-5554' not found");
-  });
+  const offline = openEmulator("emulator-5554", notRunning, 0);
   await expect(offline).rejects.toEqual(new Skipped("emulator-5554 is not running"));
   const broken = openEmulator("emulator-5554", async () => {
     throw new Error("Executable not found in $PATH: adb");
@@ -284,6 +304,28 @@ test("recognizes the calendar prompt and both ways Android offers to deny it", (
   );
   expect(permissionPrompt(location)?.calendar).toBe(false);
   expect(permissionPrompt(parseScreen(node({ text: "Share calendar" })))).toBeUndefined();
+});
+
+const errorScreen = (title: string, ...buttons: string[]) =>
+  errorDialog(
+    parseScreen(
+      [
+        { "resource-id": "android:id/alertTitle", text: title },
+        ...buttons.map((name) => ({ "resource-id": `android:id/aerr_${name}`, text: name })),
+      ]
+        .map(node)
+        .join(""),
+    ),
+  );
+
+test("tells a stalled Android interface apart from an Overseer that stopped", () => {
+  const system = errorScreen("System UI isn't responding", "close", "wait");
+  expect(system).toMatchObject({ overseer: false, wait: { text: "wait" } });
+  const stalled = errorScreen("Overseer Dev isn't responding", "close", "wait");
+  expect(stalled).toMatchObject({ overseer: true });
+  const crashed = errorScreen("Overseer Dev keeps stopping", "close");
+  expect(crashed).toMatchObject({ overseer: true });
+  expect(errorScreen("Overseer")).toBeUndefined();
 });
 
 const setting = (checked: boolean, label: string, disabled = false) =>
