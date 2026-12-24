@@ -48,7 +48,7 @@ export type TimeUntil = { at: string; hours: number; minutes: number };
 
 /** How long it is until each plan that still starts today. */
 export function timeUntilPlans(
-  { events }: DeviceCalendar,
+  events: DeviceCalendar["events"],
   timeZone: string,
   now = Date.now(),
 ): TimeUntil[] {

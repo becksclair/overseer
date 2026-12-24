@@ -321,7 +321,8 @@ const wording = {
     shared: "Everything it lists is already stated by another source.",
     withdrawn:
       "No longer available. Disregard everything earlier from this source, in your instructions too: it can have changed since, so none of it counts as current. If a later update lists it again, that one holds.",
-    untoldPlans: "You have not told Bex this yet. When it bears on an answer, say what changed.",
+    untoldPlans:
+      "Unless it has already come up, this is news to Bex. When it bears on an answer, say what changed.",
     withdrawnPlans:
       "What you already told Bex from it in this call cannot be confirmed any more either, and if Bex still counts on it, Bex needs to know that.",
     empty: "Nothing is left. Everything earlier from this source is done or gone.",
@@ -344,7 +345,7 @@ const wording = {
     withdrawn:
       "Ya no está disponible. Descarta todo lo anterior de esta fuente, también en tus instrucciones: puede haber cambiado, así que nada de ella cuenta como actual. Si una actualización posterior la vuelve a traer, vale esa.",
     untoldPlans:
-      "Aún no se lo has contado a Bex. Cuando afecte a una respuesta, di qué ha cambiado.",
+      "Si no ha salido ya, Bex aún no lo sabe. Cuando afecte a una respuesta, di qué ha cambiado.",
     withdrawnPlans:
       "Lo que ya le has contado a Bex de ella en esta llamada tampoco se puede confirmar ya, y si Bex sigue contando con ello, tiene que saberlo.",
     empty: "No queda nada. Todo lo anterior de esta fuente está hecho o ya no está.",
@@ -572,6 +573,11 @@ export class AmbientSlots implements AmbientContext {
   withdrawn(source: AmbientSource) {
     const outcome = this.#slots.get(source)?.state?.outcome;
     return outcome !== undefined && withdrawn.has(outcome);
+  }
+
+  /** Another source has since reported this version moved or cancelled. */
+  replaced(value: string) {
+    return this.#gone.has(value);
   }
 
   /** What the model may still use: the sources it knows in full, and those with more to come. */
@@ -1119,7 +1125,9 @@ export class AmbientSlots implements AmbientContext {
     const lead = delivered.size
       ? `${title}. ${isEmpty ? words.empty : isChecked ? words.changed : words.changedInPart}`
       : `${title}:`;
-    const untold = delivered.size && calendars.has(slot.source) ? ` ${words.untoldPlans}` : "";
+    // A plan that only came into range did not change.
+    const isNews = dropped.length > 0 || news.some(({ item, line }) => line !== "- " + item.text);
+    const untold = isNews && calendars.has(slot.source) ? ` ${words.untoldPlans}` : "";
     const parts = [
       ...(lines.length ? [lead + untold, ...lines] : sinceLines.length ? [`${title}.`] : []),
       ...sinceLines,

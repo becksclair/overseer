@@ -639,13 +639,56 @@ test("the clock says how long is left until today's plans, and follows one that 
   await settled();
   // Before Bex asks: the change, that it is news to her, and the time that is left now.
   const told = words(day.take());
-  expect(told).toContain("You have not told Bex this yet.");
+  expect(told).toContain("this is news to Bex");
   expect(told).toContain("Until 15:30 it is 6 h 26 min.");
+  expect(told.indexOf("Changed to:")).toBeLessThan(told.indexOf("Until 15:30"));
   expect(told).not.toContain("Until 14:00");
 
   day.stopSharing();
   await settled();
   expect(clock()).toMatch(/ 9:04(?!.*Until)/u);
+});
+
+test("a time that Google already moved is not counted down to from the phone's older copy", async () => {
+  const day = await startDay();
+  await day.call();
+  await settled();
+  day.world.google = [{ ...day.world.google[0]!, start: at("15:30"), endExclusive: at("16:45") }];
+  setSystemTime(Date.parse(at("09:03")));
+  await day.speak();
+  await settled();
+  expect(words(day.take())).toMatch(/Lunch with Nora \(was: /u);
+  setSystemTime(Date.parse(at("09:05")));
+  await day.speak();
+  const told = words(day.take());
+  expect(told).toContain("9:05");
+  expect(told).not.toContain("Until 14:00");
+});
+
+test("whoever takes the session does not get the time left until her plans", async () => {
+  const day = await startDay();
+  await day.call();
+  await settled();
+  await Bun.sleep(1_050);
+  day.handOver("operator");
+  day.handOver("android");
+  day.take();
+  day.shareCalendar([{ ...day.world.google[0]!, start: at("18:00"), endExclusive: at("19:00") }]);
+  await settled();
+  expect(words(day.take())).not.toContain("Until");
+});
+
+test("a compacted call hears again how long is left", async () => {
+  const day = await startDay();
+  await day.call();
+  await settled();
+  await day.speak();
+  day.take();
+  day.compact();
+  await settled();
+  setSystemTime(morning + 5_000);
+  await day.speak();
+  expect(words(day.take())).toContain("Until 14:00 it is 5 h 0 min.");
 });
 
 test("a day that begins right after she was told the time is told at once", async () => {
