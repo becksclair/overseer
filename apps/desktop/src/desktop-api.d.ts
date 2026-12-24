@@ -69,47 +69,6 @@ interface Window {
           /** Trying again now cannot help. */ rateLimited?: boolean;
         }
     >;
-    warmConnection(request: {
-      sessionId: string;
-      sdp: string;
-      dcid?: import("@overseer/protocol").OwningClientSession["openaiDataChannelId"];
-      videoEnabled?: boolean;
-    }): Promise<
-      | {
-          available: true;
-          ticketId: string;
-          answerSdp: string;
-          expiresAtMs: number;
-          surface: string;
-          dcid?: number;
-        }
-      | { available: false; reason: string }
-    >;
-    revokeConnection(ticketId: string): Promise<SettingsResponse>;
-    activateConnection(request: {
-      ticketId: string;
-      desktopAttemptId?: string;
-      providerSessionId: string;
-      supportsAnalysisSwap?: boolean;
-    }): Promise<
-      | {
-          available: true;
-          ok: true;
-          providerSessionId: string;
-          connectMode: "instant_connect";
-          ticketAgeMs: number;
-          refreshedCount: number;
-          briefingDeltaSent?: number;
-        }
-      | {
-          available: true;
-          ok: false;
-          connectMode: "instant_connect_fallback";
-          fallbackReason: string;
-          ticketId?: string;
-        }
-      | { available: false; reason: string; status?: number }
-    >;
     reportCallLatency(
       sample: import("@overseer/protocol").CallConnectLatencySample,
     ): Promise<SettingsResponse>;
@@ -117,8 +76,6 @@ interface Window {
       desktopAttemptId?: string;
       sessionId: string;
       connectionEpoch: number;
-      providerSessionId?: string;
-      reason?: "media-recovery";
     }): Promise<SettingsResponse>;
     setAnalysisMode(request: {
       sessionId: string;

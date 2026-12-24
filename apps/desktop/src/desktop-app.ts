@@ -67,7 +67,6 @@ import {
 import type {
   ActionApprovalControlMessage,
   CallConnectLatencySample,
-  CallConnectMode,
   CallConnectStageTimestamps,
   DraftCardControlMessage,
   ReminderPauseControlMessage,
@@ -147,13 +146,7 @@ import {
   liveAppendEvent,
   liveErrorText,
 } from "@overseer/provider-openai";
-import {
-  activateDesktopWarmPeer,
-  waitForMicrophoneAccess,
-  untilCallEnds,
-  DesktopInstantConnectPrewarmer,
-  hasInboundAudioStarted,
-} from "./instant-connect-prewarm.ts";
+import { hasInboundAudioStarted, untilCallEnds, waitForMicrophoneAccess } from "./call-media.ts";
 import {
   clearSessionCursor,
   createNewSessionSelection,
@@ -1211,8 +1204,6 @@ const voiceDefaults = createVoiceDefaults({
   },
   capabilities: () => settingsCapabilities!,
   onSaved() {
-    // The daemon drops its warm connections on every settings change.
-    desktopPrewarmer.invalidate();
     if (!identity && sessionSelection.mode === "new") showDefaultPersona();
   },
 });
@@ -2298,19 +2289,10 @@ screenShareSwitch.addEventListener("click", () => {
 screenShareStop.addEventListener("click", () => {
   void liveVideo.stopScreenShare("user").catch(showError);
 });
-const desktopPrewarmer = new DesktopInstantConnectPrewarmer({
-  prepareVideo: (targetPeer) => liveVideo.preparePeer(targetPeer),
-  warmConnection: (input) => window.overseer.warmConnection(input),
-  revokeConnection: (ticketId) => window.overseer.revokeConnection(ticketId),
-});
 
 type ActiveDesktopCallLatency = {
   voiceSessionId: string;
-  connectMode: CallConnectMode;
-  fallbackReason?: string;
-  ticketAgeMs?: number;
   marks: CallConnectStageTimestamps;
-  activated: boolean;
   reported: boolean;
   fallbackTimer?: number;
   audioProbeTimer?: number;
@@ -2318,9 +2300,8 @@ type ActiveDesktopCallLatency = {
 
 let activeCallLatency: ActiveDesktopCallLatency | undefined;
 let callLifetime = new AbortController();
-// Only a committed call owns session-wide hangup (including analysis swaps).
-// Between recovery and replacement we own just the retired warm provider ID.
-let openAiHangup: { desktopAttemptId: string; providerSessionId?: string } | undefined;
+// The call attempt we must hang up, including any analysis swaps within it.
+let openAiHangup: { desktopAttemptId: string } | undefined;
 
 function clearDesktopCallLatencyTimers(tracker: ActiveDesktopCallLatency | undefined) {
   if (!tracker) return;
@@ -2335,7 +2316,7 @@ function clearDesktopCallLatencyTimers(tracker: ActiveDesktopCallLatency | undef
 }
 
 function flushDesktopCallLatency(tracker: ActiveDesktopCallLatency | undefined) {
-  if (!tracker || tracker.reported || !tracker.activated) return;
+  if (!tracker || tracker.reported) return;
   tracker.reported = true;
   clearDesktopCallLatencyTimers(tracker);
   const deltas = computeCallConnectLatencyDeltas(tracker.marks);
@@ -2343,10 +2324,7 @@ function flushDesktopCallLatency(tracker: ActiveDesktopCallLatency | undefined) 
     sampleId: crypto.randomUUID(),
     voiceSessionId: tracker.voiceSessionId,
     surface: "desktop",
-    connectMode: tracker.connectMode,
     recordedAt: new Date().toISOString(),
-    ...(tracker.fallbackReason ? { fallbackReason: tracker.fallbackReason } : {}),
-    ...(tracker.ticketAgeMs !== undefined ? { ticketAgeMs: tracker.ticketAgeMs } : {}),
     stageTimestampsMs: { ...tracker.marks },
     ...deltas,
   };
@@ -2357,12 +2335,7 @@ function armDesktopCallLatencyMonitor(
   tracker: ActiveDesktopCallLatency | undefined,
   currentPeer: RTCPeerConnection | undefined,
 ) {
-  if (
-    !tracker ||
-    tracker.reported ||
-    !tracker.activated ||
-    tracker.marks.sessionStartedAtMs === undefined
-  ) {
+  if (!tracker || tracker.reported || tracker.marks.sessionStartedAtMs === undefined) {
     return;
   }
   if (tracker.fallbackTimer === undefined) {
@@ -2395,17 +2368,8 @@ function armDesktopCallLatencyMonitor(
   }
 }
 
-function maybePrewarmSelectedSession() {
-  if (running) return;
-  if (sessionSelection.mode !== "resume" || !sessionSelection.sessionId) return;
-  const selected = selectedCatalogItem();
-  if (!selected || selected.provider !== "openai" || selected.deletion) return;
-  void desktopPrewarmer.prewarm(selected.sessionId);
-}
-
 const stopLiveVideoForUnload = () => {
   callLifetime.abort();
-  desktopPrewarmer.invalidate();
   screenSharePicker.cancel();
   attachedCameraTrack = undefined;
   liveVideoStats.stop();
@@ -2737,13 +2701,11 @@ function setSessionSelection(selection: SessionSelection) {
   if (selection.sessionId !== sessionSelection.sessionId) {
     clearTopics();
     computerUse.reset(true);
-    desktopPrewarmer.invalidate();
   }
   sessionSelection = selection;
   updateBrainModel();
   persistSessionSelection(localStorage, selection);
   sessionCatalogRequestFence = invalidateSessionCatalogLookup(sessionCatalogRequestFence);
-  if (selection.mode === "resume") maybePrewarmSelectedSession();
 }
 
 function retryableDeletion(session: SessionCatalogItem | undefined) {
@@ -3035,7 +2997,6 @@ async function refreshSessionCatalog() {
     await resolveSelectedCatalogRecord();
     if (canCommitSessionCatalogRefresh(sessionCatalogRequestFence, started.request)) {
       renderSessionCatalog();
-      maybePrewarmSelectedSession();
     }
   } catch (error) {
     if (canCommitSessionCatalogRefresh(sessionCatalogRequestFence, started.request)) throw error;
@@ -4107,10 +4068,9 @@ function attachDesktopRemoteAudioTrack(currentPeer: RTCPeerConnection, event: RT
 function bindOpenAiPeerHandlers(
   currentPeer: RTCPeerConnection,
   currentEvents: ReturnType<typeof createOpenAiEventChannel>,
-  initialTrackBound = false,
 ) {
   const currentChannel = currentEvents.channel;
-  let trackBound = initialTrackBound;
+  let trackBound = false;
   currentChannel.addEventListener("open", () => {
     if (
       running &&
@@ -4421,129 +4381,14 @@ async function startMedia(
     signal,
   );
   signal.throwIfAborted();
-  // An already-created idle offer cannot be converted into a stored-session fork.
-  if (forkPointerId || identity.preferRecordedCallback) desktopPrewarmer.invalidate();
-  const warmCheck = desktopPrewarmer.takeReady(currentSessionId, dcid);
-  let fallbackReason: string | undefined = warmCheck.ready
-    ? undefined
-    : warmCheck.fallbackReason === "not_warmed"
-      ? undefined
-      : warmCheck.fallbackReason;
-
-  if (warmCheck.ready) {
-    const warm = warmCheck.warm;
-    const activationIdentity = {
-      desktopAttemptId,
-      sessionId: identity.sessionId,
-      connectionEpoch: identity.connectionEpoch,
-    };
-    const cancelPeer = () => {
-      warm.events.channel.close();
-      warm.peer.close();
-    };
-    signal.addEventListener("abort", cancelPeer, { once: true });
-    const activation = await activateDesktopWarmPeer({
-      warm,
-      signal,
-      micTracks: capture.then(({ stream }) => stream.getAudioTracks()),
-      isStillActive: () =>
-        running &&
-        !signal.aborted &&
-        identity?.sessionId === currentSessionId &&
-        identity.connectionEpoch === activationIdentity.connectionEpoch,
-      activateConnection: (request) =>
-        window.overseer.activateConnection({ ...request, desktopAttemptId }),
-      endCall: async (providerSessionId) => {
-        const result = await window.overseer.endCall({ ...activationIdentity, providerSessionId });
-        return (
-          result.available && (result.body as { closed?: boolean } | undefined)?.closed === true
-        );
-      },
-      recoverCall: async (providerSessionId) => {
-        const result = await window.overseer.endCall({
-          ...activationIdentity,
-          providerSessionId,
-          reason: "media-recovery",
-        });
-        if (!result.available) throw new Error(result.reason);
-        if ((result.body as { closed?: boolean } | undefined)?.closed !== true)
-          throw new Error("Warm call recovery was not confirmed");
-      },
-    }).finally(() => signal.removeEventListener("abort", cancelPeer));
-    if (activation.outcome === "cancelled")
-      throw new Error("Voice session changed during activation");
-    if (activation.outcome === "activated") {
-      openAiHangup = { desktopAttemptId };
-      (await capture).open(currentSessionId);
-      const warmTracker: ActiveDesktopCallLatency = {
-        voiceSessionId: currentSessionId,
-        connectMode: "instant_connect",
-        ticketAgeMs: activation.ticketAgeMs,
-        marks: {
-          tapAtMs,
-          offerReadyAtMs: warm.offerReadyAtMs,
-          answerAppliedAtMs: activation.answerAppliedAtMs,
-          ...(activation.channelOpenAtMs !== undefined
-            ? { channelOpenAtMs: activation.channelOpenAtMs }
-            : {}),
-          ...(activation.sessionStartedAtMs !== undefined
-            ? { sessionStartedAtMs: activation.sessionStartedAtMs }
-            : {}),
-        },
-        activated: true,
-        reported: false,
-      };
-      activeCallLatency = warmTracker;
-      peer = warm.peer;
-      eventChannel = warm.events;
-      playbackIsAudible = undefined;
-      liveContext = new LiveContextMeter();
-      installLiveSpeaking(warm.events.channel);
-      const attachedBufferedTrack = activation.bufferedTrackEvent
-        ? attachDesktopRemoteAudioTrack(warm.peer, activation.bufferedTrackEvent)
-        : false;
-      bindOpenAiPeerHandlers(warm.peer, warm.events, attachedBufferedTrack);
-      for (const rawMessage of activation.bufferedMessages) {
-        if (!running || peer !== warm.peer) return;
-        handleRealtime(rawMessage);
-      }
-      armDesktopCallLatencyMonitor(warmTracker, warm.peer);
-      await liveVideo.bindPeer(warm.peer, warm.preparedVideo);
-      if (!running || peer !== warm.peer) return;
-      analyserFrame = requestAnimationFrame(updateOrbAudio);
-      return;
-    }
-    if (activation.replacingProviderSessionId)
-      openAiHangup = { desktopAttemptId, providerSessionId: activation.replacingProviderSessionId };
-    // Fallback path: ensure no stale peer/audio references exist before transparent direct call.
-    clearDesktopCallLatencyTimers(activeCallLatency);
-    activeCallLatency = undefined;
-    if (peer === warm.peer) peer = undefined;
-    if (eventChannel === warm.events) eventChannel = undefined;
-    if (remoteAudio) {
-      disposeRemoteAudio(remoteAudio, remoteAudioSource, outputAnalyser, remoteAudioNodes);
-      remoteAudio = undefined;
-      remoteAudioSource = undefined;
-      remoteAudioGateGain = undefined;
-      remoteAudioNodes = [];
-      outputAnalyser = undefined;
-      playbackIsAudible = undefined;
-    }
-    fallbackReason = activation.fallbackReason;
-    if (!running) return;
-  }
-
   const outgoing = await untilCallEnds(capture, signal);
   signal.throwIfAborted();
-  const directTracker: ActiveDesktopCallLatency = {
+  const latency: ActiveDesktopCallLatency = {
     voiceSessionId: currentSessionId,
-    connectMode: fallbackReason ? "instant_connect_fallback" : "direct",
-    ...(fallbackReason ? { fallbackReason } : {}),
     marks: { tapAtMs },
-    activated: true,
     reported: false,
   };
-  activeCallLatency = directTracker;
+  activeCallLatency = latency;
   const currentPeer = new RTCPeerConnection();
   const currentEvents = createOpenAiEventChannel(currentPeer, dcid);
   peer = currentPeer;
@@ -4564,9 +4409,9 @@ async function startMedia(
   const preparedVideo = liveVideo.preparePeer(currentPeer);
   await currentPeer.setLocalDescription(await currentPeer.createOffer());
   signal.throwIfAborted();
-  directTracker.marks.offerReadyAtMs = performance.now();
+  latency.marks.offerReadyAtMs = performance.now();
   // The daemon can commit before IPC returns (or loses) the answer. Own the
-  // attempt, not the retired warm leg, before starting the direct POST.
+  // attempt before starting the POST.
   // Even HTTP 400 can leave a retryable provider hangup in the daemon.
   // Attempt-scoped DELETE cannot close a conflicting call.
   openAiHangup = { desktopAttemptId };
@@ -4581,7 +4426,7 @@ async function startMedia(
     type: "answer",
     sdp: call.answerSdp,
   });
-  directTracker.marks.answerAppliedAtMs = performance.now();
+  latency.marks.answerAppliedAtMs = performance.now();
   await liveVideo.bindPeer(currentPeer, preparedVideo);
   analyserFrame = requestAnimationFrame(updateOrbAudio);
 }
@@ -4592,7 +4437,6 @@ async function stopSession() {
   bubbleRestoreFailure = undefined;
   running = false;
   callLifetime.abort();
-  desktopPrewarmer.invalidate();
   clearDesktopCallLatencyTimers(activeCallLatency);
   activeCallLatency = undefined;
   analysisSwapQueue.reset();
@@ -5215,7 +5059,6 @@ questionForm.addEventListener("submit", (event) => {
 });
 
 cameraEnabledInput.addEventListener("change", () => {
-  desktopPrewarmer.invalidate();
   void cameraSettings.update({ cameraEnabled: cameraEnabledInput.checked }).catch((error) => {
     cameraSettingsNote.textContent = `Error: ${error instanceof Error ? error.message : "camera setting update failed"}`;
     showError(error);

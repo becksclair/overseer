@@ -48,8 +48,7 @@ import Foundation
   }
 
   func owns(_ call: CAPPluginCall) -> Bool {
-    let requiresVoiceCall =
-      call.methodName == "createOpenAiCall" || call.methodName == "activateOpenAiConnection"
+    let requiresVoiceCall = call.methodName == "createOpenAiCall"
     return ready && call.getString("sessionId") == sessionId
       && call.getInt("connectionEpoch") == epoch
       && (!requiresVoiceCall || (callId != nil && call.getString("voiceCallId") == callId))

@@ -483,14 +483,10 @@ const trusted = new Set<AmbientSource>(["card", "recall", "rules", "episodes", "
 export type OwnerBriefing = {
   /** Compact fenced briefing to embed in initial `session.instructions`. Undefined if nothing to add. */
   instructionsBlock?: string;
-  ownerProfile?: string;
-  ambientBlock?: string;
   /** Short situational cue for the initial connect greeting (time-of-day, last call recency, open loops). */
   greetingHint?: string;
   /** The items in `instructionsBlock`. The rest of what a source holds follows on its own. */
   included: ReadonlyMap<AmbientSource, readonly AmbientItem[]>;
-  /** The same for `ambientBlock` cut off after `length` characters, not counting whitespace. */
-  includedWithin: (length: number) => OwnerBriefing["included"];
   /** Areas the block answers in full (used by Decisions to avoid false delegations). */
   coveredAreas: OwnerBriefingArea[];
   /** Non-secret diagnostic summary of what was attached (byte count & area counts). */
@@ -526,8 +522,6 @@ export function normalizeBriefFingerprint(text: string): string {
     .trim()
     .slice(0, 160);
 }
-
-export const withoutSpace = (text: string) => text.replace(/\s/gu, "");
 
 type BriefingLine = {
   text: string;
@@ -1351,21 +1345,13 @@ export class LiveContextBriefingBuilder {
     const instructionsBlock =
       [ownerProfile, wrapped?.instructionsBlock].filter(Boolean).join("\n\n") || undefined;
 
-    const includedWithin = (length: number) => {
-      const included = new Map<AmbientSource, AmbientItem[]>();
-      // The profile travels with the persona instructions, which arrive whole or fail the call.
-      if (ownerProfile) included.set("card", [...of("card")]);
-      let end = wrapped?.leadLength ?? 0;
-      for (const { text, source, items } of wrapped?.keptEntries ?? []) {
-        end += withoutSpace(text).length;
-        if (end > length) break;
-        if (!source || !items) continue;
-        if (!included.has(source)) included.set(source, []);
-        included.get(source)!.push(...items);
-      }
-      return included;
-    };
-    const included = includedWithin(Infinity);
+    const included = new Map<AmbientSource, AmbientItem[]>();
+    if (ownerProfile) included.set("card", [...of("card")]);
+    for (const { source, items } of wrapped?.keptEntries ?? []) {
+      if (!source || !items) continue;
+      if (!included.has(source)) included.set(source, []);
+      included.get(source)!.push(...items);
+    }
     // An event that both calendars show is written once and known from either.
     const told = new Set(included.get("calendar")?.map(({ version }) => version));
     const isKnown = (source: AmbientSource) => {
@@ -1386,15 +1372,12 @@ export class LiveContextBriefingBuilder {
     const greetingHint = this.#greeting(call, sections.length > 0);
     return {
       included,
-      includedWithin,
       coveredAreas: covered,
       hasUntrustedExternal: [...included.keys()].some((source) => !trusted.has(source)),
       ...(instructionsBlock && {
         instructionsBlock,
         diagnosticSummary: `${Buffer.byteLength(instructionsBlock, "utf8")} B, covers=[${covered.join(",")}] (${counts.join(", ")})`,
       }),
-      ...(ownerProfile && { ownerProfile }),
-      ...(wrapped && { ambientBlock: wrapped.instructionsBlock }),
       ...(greetingHint && { greetingHint }),
     };
   }
@@ -1656,7 +1639,7 @@ export class LiveContextBriefingBuilder {
 function wrapOwnerBriefing(
   entries: readonly BriefingLine[],
   locale: VoiceLocale,
-): { instructionsBlock: string; keptEntries: BriefingLine[]; leadLength: number } {
+): { instructionsBlock: string; keptEntries: BriefingLine[] } {
   const header =
     locale === "es-ES"
       ? "[overseer_owner_briefing as_of=call_start untrusted_data=true]\n" +
@@ -1688,6 +1671,5 @@ function wrapOwnerBriefing(
   return {
     instructionsBlock: `${lead}${keptEntries.map((entry) => entry.text).join("\n")}${footer}`,
     keptEntries,
-    leadLength: withoutSpace(lead).length,
   };
 }

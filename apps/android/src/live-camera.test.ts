@@ -666,13 +666,10 @@ for (const stage of ["model", "inference", "last-crop"]) {
   }
 }
 
-test("main.ts wires Wave 2D-Native videoEnabled, live video stats publisher, prewarm producer, and owner identity matcher", async () => {
+test("main.ts wires the live video stats publisher and owner identity matcher", async () => {
   const main = await Bun.file(new URL("./main.ts", import.meta.url)).text();
   expect(main).toContain("createMobileLiveVideoStatsPublisher");
-  expect(main).toContain("schedulePrewarmOpenAiMedia");
-  expect(main).toContain("videoEnabled: true");
   expect(main).toContain('message.type === "camera.owner_profile.changed"');
   expect(main).toContain("liveCamera.invalidateOwnerProfile()");
   expect(main).toContain("liveVideoStatsPublisher.onCallEnded");
-  expect(main).toContain("candidate.rebindActiveHooks");
 });

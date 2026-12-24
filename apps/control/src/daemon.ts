@@ -32,12 +32,10 @@ import {
   createWhatsAppReplyJudge,
   createErrandJudge,
   OPENAI_LIVE_MODEL,
-  OpenAiInstantConnectClient,
   OpenAiLiveGateway,
   resolveLiveAudioControlFlags,
 } from "@overseer/provider-openai";
 import { generateOpenAiVoicePreview } from "@overseer/provider-openai/voice-preview";
-import { InstantConnectManager } from "./instant-connect-manager.ts";
 import projectPackage from "../../../package.json";
 import { Ledger } from "./ledger.ts";
 import { OwnerClock } from "./owner-clock.ts";
@@ -1341,42 +1339,6 @@ async function startDaemon(
     },
     onDiagnostic: noteLive,
   });
-  let handleInstantConnectTicketInvalidated:
-    | ((event: { sessionId: string; ticketId: string; reason: string }) => void)
-    | undefined;
-  let handleInstantConnectTicketReplaced:
-    | ((event: { sessionId: string; previousTicketId: string; ticket: { id: string } }) => void)
-    | undefined;
-  // Off, because the voice model hears nothing while instructions are added to a running call. A
-  // ticket may not hold private text, so the whole persona came afterwards and cost about 10 s of
-  // the owner's words, to connect half a second sooner.
-  const instantConnectClient =
-    process.env.OVERSEER_INSTANT_CONNECT === "1" && openAiApiKey
-      ? new OpenAiInstantConnectClient({
-          apiKey: openAiApiKey,
-        })
-      : undefined;
-  const instantConnect = instantConnectClient
-    ? new InstantConnectManager({
-        client: instantConnectClient,
-        onTicketInvalidated(event) {
-          handleInstantConnectTicketInvalidated?.(event);
-        },
-        onTicketReplaced(event) {
-          handleInstantConnectTicketReplaced?.(event);
-        },
-        onBackgroundError(event) {
-          note("error", {
-            source: "instant_connect",
-            operation: event.operation,
-            sessionId: event.sessionId,
-            retryable: event.retryable,
-            attempt: event.attempt,
-            message: event.message,
-          });
-        },
-      })
-    : undefined;
   const { token, publish: publishControlToken } = await resolveControlToken({
     environmentToken: process.env.OVERSEER_CONTROL_TOKEN,
     port,
@@ -1445,13 +1407,6 @@ async function startDaemon(
     operators,
     t3Inspector: t3Operators.readOnlyInspector(),
     openAiRealtime,
-    ...(instantConnect ? { instantConnect } : {}),
-    ...(instantConnectClient
-      ? {
-          revokeInstantConnectTicket: (ticketId: string) =>
-            instantConnectClient.revokeTicket(ticketId),
-        }
-      : {}),
     visionLane,
     camera,
     cameraCapable: cameraEnabledByEnv,
@@ -1909,11 +1864,6 @@ async function startDaemon(
   resolveSessionTrustTier = runtime.sessionTrustTier;
   resolveSessionPersona = runtime.operatorPersonaSnapshot;
   resolveExternalPhoneContext = runtime.externalPhoneOperatorContext;
-  handleInstantConnectTicketInvalidated = (event) =>
-    runtime.handleInstantConnectTicketInvalidated(event);
-  handleInstantConnectTicketReplaced = (event) => {
-    void runtime.handleInstantConnectTicketReplaced(event);
-  };
   const connectorEventDispatcher = new ConnectorEventDispatcher({
     store: ledger.connectorEvents,
     pool: pluginMcpPool,

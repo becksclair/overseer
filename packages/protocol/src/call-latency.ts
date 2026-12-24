@@ -4,14 +4,6 @@ export const CALL_CONNECT_SURFACES = ["desktop", "android", "ios", "watch"] as c
 export const callConnectSurfaceSchema = z.enum(CALL_CONNECT_SURFACES);
 export type CallConnectSurface = z.infer<typeof callConnectSurfaceSchema>;
 
-export const CALL_CONNECT_MODES = [
-  "direct",
-  "instant_connect",
-  "instant_connect_fallback",
-] as const;
-export const callConnectModeSchema = z.enum(CALL_CONNECT_MODES);
-export type CallConnectMode = z.infer<typeof callConnectModeSchema>;
-
 export const CALL_CONNECT_LATENCY_METRICS = [
   "tapToOfferReadyMs",
   "offerToAnswerAppliedMs",
@@ -43,10 +35,7 @@ export const callConnectLatencySampleSchema = z
     voiceSessionId: z.string().min(1).max(128).optional(),
     callId: z.string().min(1).max(128).optional(),
     surface: callConnectSurfaceSchema,
-    connectMode: callConnectModeSchema,
     recordedAt: z.iso.datetime({ offset: true }),
-    fallbackReason: z.string().min(1).max(128).optional(),
-    ticketAgeMs: nonNegativeMsSchema.optional(),
     stageTimestampsMs: callConnectStageTimestampsSchema.optional(),
     tapToOfferReadyMs: nonNegativeMsSchema.optional(),
     offerToAnswerAppliedMs: nonNegativeMsSchema.optional(),
@@ -73,7 +62,6 @@ export const callConnectLatencySummarySchema = z
   .object({
     sampleCount: z.number().int().nonnegative(),
     surface: callConnectSurfaceSchema.optional(),
-    connectMode: callConnectModeSchema.optional(),
     tapToOfferReadyMs: callConnectLatencyMetricStatsSchema,
     offerToAnswerAppliedMs: callConnectLatencyMetricStatsSchema,
     answerToChannelOpenMs: callConnectLatencyMetricStatsSchema,
@@ -83,25 +71,6 @@ export const callConnectLatencySummarySchema = z
   })
   .strict();
 export type CallConnectLatencySummary = z.infer<typeof callConnectLatencySummarySchema>;
-
-export interface CallConnectLatencyMetricDelta {
-  p50DeltaMs: number | null;
-  p95DeltaMs: number | null;
-  p50ReductionPct: number | null;
-  p95ReductionPct: number | null;
-}
-
-export interface CallConnectLatencyComparison {
-  surface?: CallConnectSurface;
-  before: CallConnectLatencySummary;
-  after: CallConnectLatencySummary;
-  deltas: Record<CallConnectLatencyMetricKey, CallConnectLatencyMetricDelta>;
-}
-
-export interface CallConnectLatencyFilter {
-  surface?: CallConnectSurface;
-  connectMode?: CallConnectMode;
-}
 
 export type CallConnectLatencyDeltas = Pick<CallConnectLatencySample, CallConnectLatencyMetricKey>;
 
@@ -117,10 +86,6 @@ function isFiniteNonNegative(value: number | undefined): value is number {
 
 /**
  * Computes per-stage tap-to-audio connect latency deltas from monotonic stage timestamps.
- *
- * When a ticket was pre-warmed prior to the user tapping (`offerReadyAtMs <= tapAtMs`),
- * `tapToOfferReadyMs` is `0` and `offerToAnswerAppliedMs` is anchored at `tapAtMs` so
- * pre-tap warm dwell time is not conflated with post-tap connect latency.
  */
 export function computeCallConnectLatencyDeltas(
   marks: CallConnectStageTimestamps,
@@ -144,9 +109,8 @@ export function computeCallConnectLatencyDeltas(
   }
 
   if (offerReady !== undefined && answerApplied !== undefined) {
-    const answerAnchor = tap !== undefined ? Math.max(offerReady, tap) : offerReady;
-    if (answerApplied >= answerAnchor) {
-      deltas.offerToAnswerAppliedMs = roundMs(answerApplied - answerAnchor);
+    if (answerApplied >= offerReady) {
+      deltas.offerToAnswerAppliedMs = roundMs(answerApplied - offerReady);
     }
   }
 
@@ -206,32 +170,18 @@ export function calculateLatencyMetricStats(
   };
 }
 
-/** Summarizes tap-to-audio connect latency samples, optionally filtered by surface and/or mode. */
+/** Summarizes tap-to-audio connect latency samples, optionally for one surface. */
 export function summarizeCallConnectLatency(
   samples: readonly CallConnectLatencySample[],
-  filter: CallConnectLatencyFilter = {},
+  surface?: CallConnectSurface,
 ): CallConnectLatencySummary {
-  const filtered = samples.filter((sample) => {
-    if (filter.surface !== undefined && sample.surface !== filter.surface) return false;
-    if (filter.connectMode !== undefined && sample.connectMode !== filter.connectMode) return false;
-    return true;
-  });
-
-  const collect = (key: CallConnectLatencyMetricKey): CallConnectLatencyMetricStats => {
-    const values: number[] = [];
-    for (const sample of filtered) {
-      const value = sample[key];
-      if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
-        values.push(value);
-      }
-    }
-    return calculateLatencyMetricStats(values);
-  };
+  const filtered = surface ? samples.filter((sample) => sample.surface === surface) : samples;
+  const collect = (key: CallConnectLatencyMetricKey) =>
+    calculateLatencyMetricStats(filtered.flatMap((sample) => sample[key] ?? []));
 
   return {
     sampleCount: filtered.length,
-    ...(filter.surface !== undefined ? { surface: filter.surface } : {}),
-    ...(filter.connectMode !== undefined ? { connectMode: filter.connectMode } : {}),
+    ...(surface ? { surface } : {}),
     tapToOfferReadyMs: collect("tapToOfferReadyMs"),
     offerToAnswerAppliedMs: collect("offerToAnswerAppliedMs"),
     answerToChannelOpenMs: collect("answerToChannelOpenMs"),
@@ -244,50 +194,11 @@ export function summarizeCallConnectLatency(
 /** Produces a per-surface latency rollup across all four client surfaces. */
 export function summarizeCallConnectLatencyBySurface(
   samples: readonly CallConnectLatencySample[],
-  filter: Omit<CallConnectLatencyFilter, "surface"> = {},
 ): Record<CallConnectSurface, CallConnectLatencySummary> {
   return {
-    desktop: summarizeCallConnectLatency(samples, { ...filter, surface: "desktop" }),
-    android: summarizeCallConnectLatency(samples, { ...filter, surface: "android" }),
-    ios: summarizeCallConnectLatency(samples, { ...filter, surface: "ios" }),
-    watch: summarizeCallConnectLatency(samples, { ...filter, surface: "watch" }),
-  };
-}
-
-function computeReductionPct(before: number | null, after: number | null): number | null {
-  if (before === null || after === null || before <= 0) return null;
-  return roundMs(((before - after) / before) * 100);
-}
-
-/**
- * Compares baseline ("before", e.g. `direct`) vs target ("after", e.g. `instant_connect`)
- * connect latency samples for benchmarking. Negative `p50DeltaMs`/`p95DeltaMs` and positive
- * reduction percentages indicate faster connection times.
- */
-export function compareCallConnectLatency(
-  beforeSamples: readonly CallConnectLatencySample[],
-  afterSamples: readonly CallConnectLatencySample[],
-  surface?: CallConnectSurface,
-): CallConnectLatencyComparison {
-  const before = summarizeCallConnectLatency(beforeSamples, surface ? { surface } : {});
-  const after = summarizeCallConnectLatency(afterSamples, surface ? { surface } : {});
-
-  const deltas = {} as Record<CallConnectLatencyMetricKey, CallConnectLatencyMetricDelta>;
-  for (const key of CALL_CONNECT_LATENCY_METRICS) {
-    const b = before[key];
-    const a = after[key];
-    deltas[key] = {
-      p50DeltaMs: b.p50Ms !== null && a.p50Ms !== null ? roundMs(a.p50Ms - b.p50Ms) : null,
-      p95DeltaMs: b.p95Ms !== null && a.p95Ms !== null ? roundMs(a.p95Ms - b.p95Ms) : null,
-      p50ReductionPct: computeReductionPct(b.p50Ms, a.p50Ms),
-      p95ReductionPct: computeReductionPct(b.p95Ms, a.p95Ms),
-    };
-  }
-
-  return {
-    ...(surface !== undefined ? { surface } : {}),
-    before,
-    after,
-    deltas,
+    desktop: summarizeCallConnectLatency(samples, "desktop"),
+    android: summarizeCallConnectLatency(samples, "android"),
+    ios: summarizeCallConnectLatency(samples, "ios"),
+    watch: summarizeCallConnectLatency(samples, "watch"),
   };
 }

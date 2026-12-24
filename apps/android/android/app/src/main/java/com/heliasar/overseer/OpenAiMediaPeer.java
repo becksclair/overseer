@@ -19,14 +19,13 @@ import org.json.JSONObject;
 /** Handset bridge for the native media connection and its diagnostic callbacks. */
 final class OpenAiMediaPeer extends OpenAiRtcPeer {
     final String id;
-    String callId;
+    final String callId;
     private final NativeOpenAiMediaPlugin plugin;
     private final OpenAiMediaStats metrics;
     private final long startedAt;
     private final Set<PluginCall> pendingStats = new HashSet<>();
     private boolean sessionStarted;
     private boolean answerApplied;
-    boolean prewarmed;
     boolean inputEnabled = true;
     boolean outputEnabled = true;
     boolean videoAllowed;
@@ -37,26 +36,19 @@ final class OpenAiMediaPeer extends OpenAiRtcPeer {
 
     OpenAiMediaPeer(String id, String callId, NativeOpenAiMediaPlugin plugin, Handler main,
                     boolean negotiated, long startedAt) {
-        this(id, callId, plugin, main, negotiated, startedAt, false);
-    }
-
-    OpenAiMediaPeer(String id, String callId, NativeOpenAiMediaPlugin plugin, Handler main,
-                    boolean negotiated, long startedAt, boolean prewarmed) {
         super(main, negotiated);
         this.id = id;
         this.callId = callId;
         this.plugin = plugin;
         this.startedAt = startedAt;
-        this.prewarmed = prewarmed;
         metrics = new OpenAiMediaStats(startedAt);
         metrics.mark("sdkReady");
     }
 
     void offer(Context context, PluginCall call, boolean sendOnly) {
         pendingOffer = call;
-        boolean startMuted = prewarmed || call.getBoolean("startMuted", false);
-        inputEnabled = startMuted ? false : call.getBoolean("inputEnabled", true);
-        outputEnabled = startMuted ? false : call.getBoolean("outputEnabled", true);
+        inputEnabled = call.getBoolean("inputEnabled", true);
+        outputEnabled = call.getBoolean("outputEnabled", true);
         boolean enableVideo = call.getBoolean("videoEnabled", false);
         videoAllowed = enableVideo;
         Double outputGain = call.getDouble("outputGain");
@@ -65,9 +57,9 @@ final class OpenAiMediaPeer extends OpenAiRtcPeer {
             .setAudioBufferCallback(metrics::measureInput);
         if (BuildConfig.DEBUG && call.getBoolean("measurePlayback", false))
             audio.setPlaybackSamplesReadyCallback(metrics::measurePlayout);
-        boolean focus = !prewarmed && callId != null && !CallAudioPlugin.isInterrupted(callId);
+        boolean focus = callId != null && !CallAudioPlugin.isInterrupted(callId);
         open(audio.createAudioDeviceModule(), sendOnly, focus && inputEnabled, focus && outputEnabled,
-            enableVideo, prewarmed, sdp -> {
+            enableVideo, sdp -> {
                 metrics.local = new OpenAiMediaStats.Description(sdp);
                 pendingOffer.resolve(new JSObject().put("sdp", sdp));
                 pendingOffer = null;
@@ -84,39 +76,21 @@ final class OpenAiMediaPeer extends OpenAiRtcPeer {
         acceptAnswer(sdp, remote -> {
             metrics.remote = new OpenAiMediaStats.Description(remote);
             answerApplied = true;
-            if (prewarmed) {
-                setAudio(false, false);
-            } else {
-                applyAudio();
-                applyVideo(NativeOpenAiMediaPlugin.isCameraAttached());
-            }
+            applyAudio();
+            applyVideo(NativeOpenAiMediaPlugin.isCameraAttached());
             pendingAnswer.resolve();
             pendingAnswer = null;
         });
     }
 
-    void activatePrewarmed(String activeCallId, boolean enableInput, boolean enableOutput) {
-        boolean focus = !CallAudioPlugin.isInterrupted(activeCallId);
-        ensureAudioTrackAttached(focus && enableInput, focus && enableOutput);
-        callId = activeCallId;
-        prewarmed = false;
-        inputEnabled = enableInput;
-        outputEnabled = enableOutput;
-        applyVideo(NativeOpenAiMediaPlugin.isCameraAttached());
-    }
-
     void applyAudio() {
-        if (prewarmed) {
-            setAudio(false, false);
-            return;
-        }
         boolean focus = callId != null && !CallAudioPlugin.isInterrupted(callId);
         setAudio(focus && inputEnabled, focus && outputEnabled);
     }
 
     void applyVideo(boolean cameraAttached) {
         if (!hasVideoTransceiver()) return;
-        setVideoSending(!prewarmed && answerApplied && videoAllowed && cameraAttached);
+        setVideoSending(answerApplied && videoAllowed && cameraAttached);
     }
 
     void send(PluginCall call) {

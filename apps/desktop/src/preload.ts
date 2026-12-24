@@ -68,20 +68,6 @@ if (regionOverlay) {
         swapGeneration?: number;
       },
     ) => ipcRenderer.invoke("openai-create-call", sdp, dcid, options),
-    warmConnection: (request: {
-      sessionId: string;
-      sdp: string;
-      dcid?: OwningClientSession["openaiDataChannelId"];
-      videoEnabled?: boolean;
-    }) => ipcRenderer.invoke("openai-warm-connection", request),
-    revokeConnection: (ticketId: string) =>
-      ipcRenderer.invoke("openai-revoke-connection", ticketId),
-    activateConnection: (request: {
-      ticketId: string;
-      desktopAttemptId?: string;
-      providerSessionId: string;
-      supportsAnalysisSwap?: boolean;
-    }) => ipcRenderer.invoke("openai-activate-connection", request),
     reportCallLatency: (sample: import("@overseer/protocol").CallConnectLatencySample) =>
       ipcRenderer.invoke("telemetry-call-latency", sample),
     endCall: (identity: Identity) => ipcRenderer.invoke("openai-end-call", identity),

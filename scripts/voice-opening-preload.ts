@@ -19,8 +19,6 @@ function opening(file: string) {
 }
 
 if (path) {
-  // A session that was warmed up beforehand knows nothing of the opening.
-  process.env.OVERSEER_INSTANT_CONNECT = "0";
   const { prototype } = OpenAiLiveGateway;
   const { createCall } = prototype;
   prototype.createCall = function (input) {

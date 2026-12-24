@@ -11,8 +11,6 @@ const line = process.env.OVERSEER_VOICE_REHEARSAL_URL;
 if (line) {
   if (new URL(line).hostname !== "127.0.0.1")
     throw new Error("OVERSEER_VOICE_REHEARSAL_URL must be on 127.0.0.1");
-  // Its idle connections go to GPT-Live through a client of its own.
-  process.env.OVERSEER_INSTANT_CONNECT = "0";
   type Fetch = (url: string, init?: RequestInit) => Promise<Response>;
   type Gateway = { opts: { baseUrl?: string; fetch?: Fetch } };
   const { prototype } = OpenAiLiveGateway;

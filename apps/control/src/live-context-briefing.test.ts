@@ -1230,33 +1230,4 @@ describe("what a read may change", () => {
     expect(reads).toBe(before);
     expect(sent.map(({ brief }) => brief).join("\n")).not.toContain("Pack 1");
   });
-
-  test("a briefing cut short counts only what came before the cut", async () => {
-    const { briefing } = await startCall(
-      new LiveContextBriefingBuilder({
-        dashboardRead: () =>
-          notes({
-            "Home.md": [0, "![[Groceries]]\n![[Shopping]]"],
-            "Groceries.md": [0, "## Need Soon\n- [ ] Milk\n- [ ] Eggs"],
-            "Shopping.md": [0, "## Urgent\n- [ ] Milk\n- [ ] Lamp"],
-          }),
-      }),
-    );
-    const block = briefing.ambientBlock!;
-    const upTo = (text: string) =>
-      Object.fromEntries(
-        [
-          ...briefing.includedWithin(
-            block.slice(0, block.indexOf(text)).replace(/\s/gu, "").length,
-          ),
-        ].map(([source, items]) => [source, items.length]),
-      );
-    const all = Object.fromEntries(
-      [...briefing.included].map(([key, items]) => [key, items.length]),
-    );
-    expect(all).toEqual({ groceries: 2, shopping: 2 });
-    expect(upTo("Milk")).toEqual({});
-    expect(upTo("Lamp")).toEqual({ groceries: 2 });
-    expect(upTo("Current time")).toEqual({});
-  });
 });
