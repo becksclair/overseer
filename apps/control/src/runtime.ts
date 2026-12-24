@@ -2845,7 +2845,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         "The voice assistant already has the calendar that this device shares with the call, from two days ago to three days ahead, and it stays current while shared. It can read that calendar, not change it. Its events are not included here. If a question is about those days and your tools do not show them, your whole reply is a note to the voice assistant: it holds the answer in that calendar and should give it now. Do not write that you cannot see a calendar.";
     else if (slots?.withdrawn("deviceCalendar"))
       calendar =
-        "This device has stopped sharing its calendar with the call. The voice assistant can no longer check it either, whatever was said about it earlier.";
+        "This device has stopped sharing its calendar with the call. The voice assistant can no longer check it either. What was said about its plans earlier may be out of date by now, so do not offer it as an answer.";
     return [local, calendar, scene].filter(Boolean).join("\n\n");
   };
 

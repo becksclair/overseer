@@ -485,7 +485,7 @@ const EN_PROMPTS: OpenAiLivePrompts = {
   notWork:
     "This needs no work on her computer. Nothing was started. Answer her yourself, from what you know, in your own voice.",
   knownPlans:
-    "This is about today's plans. You already hold them and they are kept up to date, so nothing was started. Answer everything she asked now, in your own voice, from the latest you were told. A plan that moved or was taken off the calendar is an answer too. If what you hold leaves something open, say what you know and what you don't. Never present a guess as a plan.",
+    "This is about today's plans. You already hold them and they are kept up to date, so nothing was started. Answer everything she asked now, in your own voice, from the latest you were told. A plan that moved or was taken off the calendar is an answer too. If it differs from what she has in mind or what was said earlier, say so: what you were told last is what holds. If what you hold leaves something open, say what you know and what you don't. Never present a guess as a plan.",
   notAsked:
     "She has not asked for help with this yet, so nothing was started. React to it as a friend would, and if it fits, offer to help in a line, in your own voice. If she says yes, that is a request.",
   noRequestCameThrough: "No request came through. Ask her to repeat it.",

@@ -272,7 +272,7 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
   notWork:
     "Esto no requiere trabajo en su ordenador. No se ha iniciado nada. Respóndele tú misma, con lo que sepas, en tu propia voz.",
   knownPlans:
-    "Se trata de los planes de hoy. Ya los tienes y se mantienen al día, así que no se ha iniciado nada. Contesta ahora a todo lo que ha preguntado, en tu propia voz, con lo último que te han dicho. Que un plan se haya movido o ya no esté en el calendario también es una respuesta. Si con lo que tienes queda algo abierto, di lo que sabes y lo que no. Nunca presentes una suposición como un plan.",
+    "Se trata de los planes de hoy. Ya los tienes y se mantienen al día, así que no se ha iniciado nada. Contesta ahora a todo lo que ha preguntado, en tu propia voz, con lo último que te han dicho. Que un plan se haya movido o ya no esté en el calendario también es una respuesta. Si no coincide con lo que ella cree o con lo que se dijo antes, díselo: lo que vale es lo último que te han dicho. Si con lo que tienes queda algo abierto, di lo que sabes y lo que no. Nunca presentes una suposición como un plan.",
   notAsked:
     "Todavía no te ha pedido ayuda con esto, así que no se ha iniciado nada. Reacciona como lo haría una amiga y, si viene al caso, ofrécele ayuda en una frase, con tu propia voz. Si dice que sí, eso es una petición.",
   noRequestCameThrough: "No ha llegado ninguna petición. Pídele que lo repita.",
