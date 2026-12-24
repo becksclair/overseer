@@ -7,9 +7,11 @@ import {
   calendarState,
   checkReleaseInstall,
   CommandFailed,
+  describe,
   type Emulator,
   errorDialog,
   grantedPermissions,
+  labelled,
   openEmulator,
   parseDataSpace,
   parseScreen,
@@ -17,6 +19,7 @@ import {
   RefusedTarget,
   requiredSpace,
   type Run,
+  sectionButton,
   Skipped,
 } from "./release-emulator.ts";
 import { check, exitStatus, judgeMac, readStableRelease, type Result } from "./verify-release.ts";
@@ -304,6 +307,36 @@ test("recognizes the calendar prompt and both ways Android offers to deny it", (
   );
   expect(permissionPrompt(location)?.calendar).toBe(false);
   expect(permissionPrompt(parseScreen(node({ text: "Share calendar" })))).toBeUndefined();
+});
+
+test("finds a button by name on Android 16 and 17", () => {
+  for (const attribute of ["text", "content-desc"]) {
+    const nodes = parseScreen(node({ text: "" }) + node({ [attribute]: "Settings" }));
+    expect(labelled("Settings")(nodes)).toBe(nodes[1]);
+    expect(labelled("Sessions")(nodes)).toBeUndefined();
+  }
+});
+
+test("finds the open Settings section on Android 16 and 17", () => {
+  const title = { "resource-id": "settings-section-title", text: "Voice &amp; replies" };
+  for (const text of ["Settings section, Voice &amp; replies", "Voice &amp; replies"]) {
+    const button = { class: "android.widget.Button", text };
+    const nodes = parseScreen([{ text: "Settings" }, title, button].map(node).join(""));
+    expect(sectionButton(nodes)).toBe(nodes[2]);
+  }
+  expect(sectionButton(parseScreen(node({ class: "android.widget.Button" })))).toBeUndefined();
+});
+
+test("says what was on screen when a wait runs out", () => {
+  const screen: Record<string, string>[] = [
+    { package: "com.android.systemui" },
+    { text: "Wait" },
+    { "content-desc": "Home" },
+  ];
+  expect(describe(parseScreen(screen.map(node).join("")))).toBe(
+    "The screen belonged to com.android.systemui and showed: Wait | Home",
+  );
+  expect(describe([])).toBe("Android described no screen");
 });
 
 const errorScreen = (title: string, ...buttons: string[]) =>

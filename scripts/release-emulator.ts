@@ -216,8 +216,24 @@ export function errorDialog(nodes: UiNode[]) {
   return { title, wait, overseer: /\bOverseer\b/.test(title) };
 }
 
-const labelled = (label: string | RegExp) => (nodes: UiNode[]) =>
-  nodes.find(({ text = "" }) => (typeof label === "string" ? text === label : label.test(text)));
+/** Android 16 reports the name of a web page's button as its text, and Android 17 as `content-desc`. */
+export const labelled = (label: string) => (nodes: UiNode[]) =>
+  nodes.find((node) => node.text === label || node["content-desc"] === label);
+
+/** The button that names the open Settings section. Android 16 also reads out what it is for. */
+export function sectionButton(nodes: UiNode[]) {
+  const title = nodes.find((node) => node["resource-id"] === "settings-section-title")?.text;
+  return nodes.find(
+    (node) => title && node.class === "android.widget.Button" && node.text?.endsWith(title),
+  );
+}
+
+/** What a check was looking at when it gave up. */
+export function describe(nodes: UiNode[]): string {
+  if (!nodes.length) return "Android described no screen";
+  const names = nodes.map((node) => node.text || node["content-desc"]).filter(Boolean);
+  return `The screen belonged to ${nodes[0]!.package} and showed: ${names.join(" | ") || "no text"}`;
+}
 
 function ui(emulator: Emulator) {
   const tap = async (node: UiNode | undefined) => {
@@ -247,23 +263,26 @@ function ui(emulator: Emulator) {
   };
 
   /** Wait for something on screen, turning down the unrelated prompts of a first launch. */
-  const find = <T>(
+  const find = async <T>(
     what: string,
     pick: (nodes: UiNode[]) => T | undefined | Promise<T | undefined>,
-  ) =>
-    until(
-      async () => {
-        const nodes = await screen();
-        const prompt = permissionPrompt(nodes);
-        if (!prompt) return await pick(nodes);
-        if (prompt.calendar) throw new Error("Android asked for the calendar without an opt-in");
-        // A dialog that is still opening has no button yet. The next look finds it.
-        if (prompt.deny?.bounds) await tap(prompt.deny);
-        return undefined;
-      },
-      what,
-      { timeoutMs: 60_000, intervalMs: 500 },
-    );
+  ) => {
+    let last: UiNode[] = [];
+    const look = async () => {
+      const nodes = await screen();
+      last = nodes;
+      const prompt = permissionPrompt(nodes);
+      if (!prompt) return await pick(nodes);
+      if (prompt.calendar) throw new Error("Android asked for the calendar without an opt-in");
+      // A dialog that is still opening has no button yet. The next look finds it.
+      if (prompt.deny?.bounds) await tap(prompt.deny);
+      return undefined;
+    };
+    const expired = `Timed out waiting for ${what}`;
+    return await until(look, what, { timeoutMs: 60_000, intervalMs: 500 }).catch((error: Error) => {
+      throw error.message === expired ? new Error(`${expired}. ${describe(last)}`) : error;
+    });
+  };
 
   return { screen, tap, find };
 }
@@ -396,18 +415,23 @@ export async function checkCalendarConsent(
 
   const openSetting = async () => {
     await launch(emulator, ANDROID_DEBUG_MAIN_ACTIVITY);
-    const labels = ["Settings", /^Settings section, /, "During calls"];
-    for (const [index, label] of labels.entries()) {
-      const next = labels[index + 1];
-      const opened = next ? labelled(next) : calendarSwitch;
+    const steps = [
+      { what: "Settings", pick: labelled("Settings") },
+      { what: "the list of Settings sections", pick: sectionButton },
+      { what: "During calls", pick: labelled("During calls") },
+    ];
+    for (const [index, { what, pick }] of steps.entries()) {
+      const next = steps[index + 1]?.pick;
+      const opened = next ?? calendarSwitch;
       // A first-launch prompt that opens just before a tap swallows it, so tap again after a while.
+      // The last tap is never repeated, because by then it could land on the calendar switch.
       let tapAt = 0;
-      await find(`"${label}" to open`, async (nodes) => {
+      await find(`${what} to open`, async (nodes) => {
         if (opened(nodes)) return true;
-        const control = labelled(label)(nodes);
+        const control = pick(nodes);
         if (control && performance.now() >= tapAt) {
           await tap(control);
-          tapAt = performance.now() + 10_000;
+          tapAt = next ? performance.now() + 10_000 : Infinity;
         }
         return undefined;
       });
