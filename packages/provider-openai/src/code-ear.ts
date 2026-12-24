@@ -232,14 +232,14 @@ export function writtenCodes(text: string, least = 4): string[] {
     const pair = `${tokens[index]} ${tokens[index + 1]}`;
     const double = /^(?:uve doble|doble uve?)$/u.test(pair) ? "W" : SPANISH_LETTERS.get(pair);
     // "The full one's 300" is not 1300.
-    const owns = /^['’]\p{L}/u.test(between(spoken, matches, index));
+    const owns = tokens[index] === "one" && /^['’]\p{L}/u.test(between(spoken, matches, index));
     const number = double || owns ? undefined : numberAt(tokens, index, joined);
     const letters =
       double ?? SPANISH_LETTERS.get(tokens[index]!) ?? (CAPITALS.test(word) ? word : undefined);
     if (number) {
       parts.push({ text: number.digits });
       index += number.used - 1;
-    } else if (letters && (word.length === 1 || !PASSED_OVER.test(word))) {
+    } else if (letters) {
       if (double) index += 1;
       const by = SPELLED_BY.test(tokens[index + 1] ?? "")
         ? 2

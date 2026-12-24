@@ -1909,8 +1909,11 @@ export type ErrandReview = {
   objectiveResolved?: boolean;
   acceptedReadback?: boolean;
   price?: ErrandPrice | null;
-  /** Of the codes asked about, those the venue gave, in their final form. Without `sure`, in doubt. */
-  codes?: { code: string; sure: boolean }[];
+  /**
+   * Of the codes asked about, those the venue gave, in their final form. Without `sure`, in doubt.
+   * `corrected` ones were given and then called wrong.
+   */
+  codes?: { code: string; sure: boolean; corrected?: true }[];
 } & (
   | { verdict: ErrandVerdict; evidence: number }
   /** The outcome failed the confidence or speaker check. */
@@ -2223,6 +2226,14 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
               },
             ],
           })),
+          ...codes.map((code, index) => ({
+            name: "corrected_" + index,
+            instructions: `Did the venue give the caller ${code} as a reference, order number or code, and later say that it was wrong?`,
+            choices: [
+              { value: "yes", description: "The venue itself replaced or withdrew it" },
+              { value: "no", description: "It still stands, or it was never given as a code" },
+            ],
+          })),
           {
             name: "commitment",
             instructions:
@@ -2306,10 +2317,13 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
       const objective = privateObjective ? extra.shift() : undefined;
       const included = extra.splice(0, handoffTurns.length);
       const settled = extra.splice(0, codes.length);
+      const withdrawn = extra.splice(0, codes.length);
       const given = codes.flatMap((code, i) => {
         const { choice, confidence } = settled[i] ?? { choice: "yes", confidence: 0 };
-        if (choice === "yes") return { code, sure: confidence >= 0.5 };
-        return confidence < 0.5 ? { code, sure: false } : [];
+        const sure = choice === "yes" && confidence >= 0.5;
+        const wrong = withdrawn[i]?.choice === "yes" && withdrawn[i].confidence >= 0.5;
+        if (wrong && !sure) return { code, sure, corrected: true as const };
+        return choice === "yes" || confidence < 0.5 ? { code, sure } : [];
       });
       const standing = extra.shift();
       const terms = authority === "transaction" ? extra.shift() : undefined;

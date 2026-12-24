@@ -47,6 +47,7 @@ test("writes down a code as it was spoken", () => {
     ["Three zero zero, uh, zero five five, um, eight six six", "300055866"],
     ["M like Mike, D as in Delta, 9914", "MD9914"],
     ["[REDACTED] 4567 [laugh] 8", "45678"],
+    ["300055866's your order number. MM 4408", "300055866", "MM4408", "4408"],
     ["So the full one's three zero zero zero, five five, eight six six", "300055866"],
     ["El 22 de enero a las 9:15, 386,20 €."],
   ] as const)

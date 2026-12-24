@@ -714,59 +714,100 @@ export function conditionCandidates(
   return conditions;
 }
 
-/** Every code said on the call, except the ones the owner already had. */
+const plainCode = (text = "") => text.toUpperCase().replaceAll(/[^A-Z0-9]/gu, "");
+
+type KnownCodes = Pick<PhoneOutcomeExtractionContext, "goal" | "orderOrDetails" | "previousTerms">;
+
+const ownersCodes = ({ goal, orderOrDetails }: KnownCodes) =>
+  writtenCodes(`${goal}. ${orderOrDetails ?? ""}`);
+
+/**
+ * Every code said on the call, except the ones the owner already had. A reference from an earlier
+ * call is among them, because this call may correct it.
+ */
 export function codeCandidates(
   turns: readonly Pick<TranscriptTurn, "speaker" | "text">[],
-  ...known: readonly (string | undefined)[]
+  known: KnownCodes,
 ) {
-  const owners = new Set(known.flatMap((text) => writtenCodes(text ?? "")));
-  const codes: string[] = [];
-  let latest: string[] = [];
+  const owners = new Set(ownersCodes(known));
+  const earlier = plainCode(known.previousTerms?.confirmationReference);
+  const codes = new Set<string>();
+  let latest = earlier ? [earlier] : [];
   let dictated = "";
   let aside = true;
   for (const { speaker, text } of turns) {
     const said = writtenCodes(text);
-    if (speaker === "assistant") aside &&= text.split(" ").length <= 3 && !/\d/u.test(text);
-    else {
+    if (speaker === "assistant") {
+      const heard = writtenCodes(dictated, 1).at(-1);
+      const group = writtenCodes(text, 1);
+      const echo = group.length > 0 && group.every((code) => heard?.endsWith(code));
+      aside &&= echo || (text.split(" ").length <= 3 && !/\d/u.test(text));
+    } else {
       // A code can be dictated over several turns, with only an "uh-huh" in between.
       dictated = aside ? `${dictated.replace(/[.,;]\s*$/u, "")} ${text}` : text;
       said.push(...writtenCodes(dictated));
       aside = true;
     }
-    // "It ends in 866, not 826" can be all that is said of a corrected code.
+    // "It ends in 866, not 826" can be all that is said of a corrected code. When another code was
+    // said since, the reviewer still says that the first one was wrong.
     const endings = writtenCodes(text, 1).filter((code) => /^\d+$/u.test(code));
-    const corrected = latest.flatMap((code) =>
-      endings
-        .filter((ending) => ending.length < code.length)
-        .map((ending) => code.slice(0, -ending.length) + ending),
-    );
-    codes.push(...said, ...corrected.filter((code) => !said.some((other) => other.includes(code))));
+    for (const code of latest)
+      for (const ending of endings) {
+        const corrected = code.slice(0, -ending.length) + ending;
+        if (ending.length < code.length && !isPiece(corrected, said)) codes.add(corrected);
+      }
+    for (const code of said) codes.add(code);
     // Reading back the start of a code does not make that the code being corrected.
     if (said.some((code) => !latest.some((whole) => whole.includes(code))))
       latest = said.filter((code) => !owners.has(code));
   }
-  return [...new Set(codes)].filter((code) => !owners.has(code));
+  if (codes.size > 0 && earlier) codes.add(earlier);
+  return [...codes].filter((code) => code === earlier || !owners.has(code));
 }
 
 const isPiece = (code: string, others: readonly string[]) =>
   others.some((other) => other !== code && other.includes(code));
 
+/** Whether one may be the corrected form of the other: at least half of it is the same. */
+function akin(one: string, other: string) {
+  const least = Math.min(one.length, other.length);
+  let start = 0;
+  while (start < least && one[start] === other[start]) start += 1;
+  let end = 0;
+  while (end < least - start && one.at(-1 - end) === other.at(-1 - end)) end += 1;
+  return (start + end) * 2 >= Math.max(one.length, other.length);
+}
+
 /** The codes to report. A piece of a longer one is not a code of its own. */
 function reviewedCodes(
-  found: readonly { code: string; sure: boolean }[],
-  { goal, orderOrDetails }: PhoneOutcomeExtractionContext,
+  reviewed: NonNullable<NonNullable<PhoneOutcomeExtractionContext["review"]>["codes"]>,
+  context: PhoneOutcomeExtractionContext,
 ) {
-  const all = found.map(({ code }) => code);
-  const known = all.concat(writtenCodes(`${goal}. ${orderOrDetails ?? ""}`));
+  const owners = ownersCodes(context);
+  const current = reviewed.flatMap(({ code, corrected }) => (corrected ? [] : [code]));
+  // A corrected code whose final form was not caught is one to ask about.
+  const found = reviewed.filter(
+    ({ code, corrected }) =>
+      !corrected || !current.concat(owners).some((other) => akin(code, other)),
+  );
+  const sure = found.flatMap((one) => (one.sure ? [one.code] : []));
+  // "4821" said after a settled code may look like the rest of it, and so may "OK".
+  const doubtful = found.flatMap(({ code, sure: settled }) => {
+    if (settled) return [];
+    const rest = sure.reduce((left, piece) => left.replace(piece, " "), code);
+    return rest !== code && /^ [A-Z ]*$/u.test(rest) ? [] : [code];
+  });
   // Its letters are in doubt when it may be one of them fewer: MMD9914 or MD9914.
-  const lettered = found.filter(({ code, sure }) => !sure && /[A-Z]/u.test(code));
-  const settled = ({ code, sure }: { code: string; sure: boolean }) =>
-    sure && !lettered.some((other) => code.includes(other.code));
-  const report = (agreed: boolean) =>
-    found
-      .filter((one) => settled(one) === agreed && !isPiece(one.code, agreed ? all : known))
-      .map(({ code }) => code);
-  return { codes: report(true), doubtful: report(false) };
+  const unsure = sure.filter((code) =>
+    doubtful.some((other) => /[A-Z]/u.test(other) && code.includes(other)),
+  );
+  const settled = sure.filter((code) => !unsure.includes(code));
+  return {
+    codes: settled.filter((code) => !isPiece(code, settled.concat(doubtful, unsure))),
+    doubtful: doubtful
+      .concat(unsure)
+      .filter((code, _, all) => !isPiece(code, all.concat(settled, owners))),
+  };
 }
 
 export function extractSpeakerAttributedOutcome(
@@ -1003,15 +1044,25 @@ export function extractSpeakerAttributedOutcome(
 
   const { codes, doubtful } = reviewedCodes(review?.codes ?? [], context);
   if (review?.codes) {
-    // The reviewer knows about later corrections, so it can rule out a reference found above.
-    const judged = codeCandidates(turns, context.goal, context.orderOrDetails);
+    // The reviewer knows about later corrections, so it can rule out a reference found above. Only
+    // the first group of a spaced-out code may have been found.
+    const judged = codeCandidates(turns, context);
     for (const fact of facts) {
-      const code = fact.value.toUpperCase().replaceAll(/[^A-Z0-9]/gu, "");
-      if (fact.field === "confirmation_ref" && judged.includes(code) && !codes.includes(code))
+      const code = plainCode(fact.value);
+      if (
+        fact.field === "confirmation_ref" &&
+        !codes.includes(code) &&
+        judged.some((other) => other.includes(code))
+      )
         fact.acceptedByVenue = false;
     }
   }
-  const confirmationRefFact = latestAccepted("confirmation_ref");
+  const earlierReference = plainCode(context.previousTerms?.confirmationReference);
+  const correctedReference =
+    earlierReference && !codes.includes(earlierReference)
+      ? codes.find((code) => akin(code, earlierReference))
+      : undefined;
+  const reference = latestAccepted("confirmation_ref")?.value ?? correctedReference;
   const etaFact = latestAccepted("eta_or_time");
   const dateFact = latestAccepted("date");
   const priceFact = latestAccepted("price");
@@ -1043,7 +1094,7 @@ export function extractSpeakerAttributedOutcome(
     date: dateFact?.value,
     price: priceFact?.value,
     etaOrTime: etaFact?.value,
-    confirmationReference: confirmationRefFact?.value ?? codes[0],
+    confirmationReference: reference ?? codes[0],
     partNumber: partNumberFact?.value,
   };
   const missing: string[] = requested
@@ -1113,7 +1164,7 @@ export function extractSpeakerAttributedOutcome(
 
   // Rule 4: Concise natural readback summary built strictly from venue-accepted facts.
   const summaryParts: string[] = [];
-  if (confirmationRefFact) summaryParts.push(`ref ${confirmationRefFact.value}`);
+  if (reference) summaryParts.push(`ref ${reference}`);
   if (dateFact) summaryParts.push(dateFact.value);
   if (etaFact) summaryParts.push(etaFact.value);
   if (priceFact)
@@ -1231,7 +1282,7 @@ export function extractSpeakerAttributedOutcome(
     followupEntry = [
       context.venueName,
       context.goal,
-      confirmationRefFact ? `ref ${confirmationRefFact.value}` : undefined,
+      reference ? `ref ${reference}` : undefined,
       dateFact ? `date: ${dateFact.value}` : undefined,
       etaFact ? `ETA/time: ${etaFact.value}` : undefined,
       priceFact ? `price: ${priceFact.value}` : undefined,
@@ -1393,7 +1444,7 @@ export function extractSpeakerAttributedOutcome(
   })();
 
   const acceptedTerms: PhoneErrandAcceptedTerms = {
-    ...(confirmationRefFact ? { confirmationReference: confirmationRefFact.value } : {}),
+    ...(reference ? { confirmationReference: reference } : {}),
     ...(etaFact ? { etaOrTime: etaFact.value } : {}),
     ...(dateFact ? { date: dateFact.value } : {}),
     ...(priceFact ? { price: priceFact.value } : {}),
@@ -1425,7 +1476,7 @@ export function extractSpeakerAttributedOutcome(
     missingAnswers: missing,
     facts,
     acceptedTerms,
-    ...(confirmationRefFact ? { confirmationReference: confirmationRefFact.value } : {}),
+    ...(reference ? { confirmationReference: reference } : {}),
     ...(etaFact ? { etaOrTime: etaFact.value } : {}),
     ...(dateFact ? { date: dateFact.value } : {}),
     ...(priceFact ? { price: priceFact.value } : {}),
