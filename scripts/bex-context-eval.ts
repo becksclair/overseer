@@ -634,6 +634,9 @@ async function resolveEvalEnv(explicitEnvFile?: string): Promise<Record<string, 
   for (const [key, value] of Object.entries(process.env)) {
     if (value !== undefined) merged[key] = value;
   }
+  // An agent's shell can carry a key that belongs to another project, so the files come first.
+  const shellKey = merged.OPENAI_API_KEY;
+  delete merged.OPENAI_API_KEY;
   const candidates = [
     ...(explicitEnvFile ? [explicitEnvFile] : []),
     resolve(projectRoot, ".env"),
@@ -651,6 +654,7 @@ async function resolveEvalEnv(explicitEnvFile?: string): Promise<Record<string, 
       continue;
     }
   }
+  if (shellKey) merged.OPENAI_API_KEY ??= shellKey;
   if (!merged.OPENAI_API_KEY) {
     throw new Error("OPENAI_API_KEY is required. Set it in env, .env, or pass --env-file <path>.");
   }

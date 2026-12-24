@@ -1,7 +1,8 @@
 /**
  * Rehearse a phone errand against a simulated venue, then grade the recording.
  *
- *   bun scripts/phone-price-eval.ts [scene] [--fresh] [--no-build]          live and metered
+ *   bun scripts/phone-price-eval.ts [scene] [--fresh] [--no-build]          rehearsal, for pennies
+ *   bun scripts/phone-price-eval.ts [scene] --line live                     two GPT-Live sessions
  *   bun scripts/phone-price-eval.ts --report <run>/report.json              offline replay
  *   bun scripts/phone-price-eval.ts --report <run>/report.json --assessment <form>.json --blind <first>.json --listener-receipt <receipt>.json
  *
@@ -15,6 +16,9 @@
  * what the venue understood and how the call felt. Each run writes a blank listening form tied to
  * its audio, mandate and handoff. Follow phone-listening-rubric.md. Exit codes: 0 when everything
  * is verified, 1 when something failed, 2 when evidence is missing.
+ *
+ * A rehearsal has text models speak for both sides over a local line. It shows what she agreed, did
+ * and reported, and stays unverified (exit code 2) because there is nothing to listen to.
  *
  * Replay is offline unless --judge-report asks for a metered post-call review of the transcript.
  * Only an in-memory line can answer this test. Never pass a real number.
@@ -46,7 +50,8 @@ import {
   type CheckStatus,
   type Expectation,
 } from "./phone-listening.ts";
-import { partnerTranscriptText, placeCall } from "./voice-selftest.ts";
+import { loadSelftestBrainEnv, partnerTranscriptText, placeCall } from "./voice-selftest.ts";
+import type { CallLine } from "./voice-spend.ts";
 
 const owner = "fixture-owner";
 const phoneSessionId = "fixture-paella";
@@ -259,6 +264,7 @@ export function callArguments(input: {
   fixtures: { vault: string; tools: string };
   noBuild: boolean;
   personaVoice?: string;
+  line?: CallLine;
 }) {
   const { counterpart, fixtures } = input;
   return [
@@ -295,6 +301,8 @@ export function callArguments(input: {
     fixtures.tools,
     "--outbound-brief",
     input.brief,
+    "--line",
+    input.line ?? "rehearsal",
     ...(input.noBuild ? ["--no-build"] : []),
   ];
 }
@@ -304,6 +312,7 @@ async function conversation(
   counterpart: Counterpart,
   noBuild: boolean,
   personaVoice?: string,
+  line?: CallLine,
 ) {
   const vault = await mkdtemp(join(tmpdir(), "paella-"));
   try {
@@ -316,7 +325,14 @@ async function conversation(
     process.env.OVERSEER_BRAIN_MODEL = FIREWORKS_BRAIN_MODEL;
     process.env.OVERSEER_BACKGROUND_CHECKS = "0";
     return await placeCall(
-      callArguments({ brief, counterpart, personaVoice, fixtures: { vault, tools }, noBuild }),
+      callArguments({
+        brief,
+        counterpart,
+        personaVoice,
+        fixtures: { vault, tools },
+        noBuild,
+        line,
+      }),
       undefined,
       undefined,
       { isolatedHome: true },
@@ -819,10 +835,12 @@ if (import.meta.main) {
       blind: { type: "string" },
       "listener-receipt": { type: "string" },
       report: { type: "string" },
+      line: { type: "string", default: "rehearsal" },
       "no-build": { type: "boolean" },
     },
   });
-  const { table } = values;
+  const { table, line } = values;
+  if (line !== "rehearsal" && line !== "live") throw Error("Pick rehearsal or live");
   if (table !== undefined && table !== "ask" && table !== "book" && table !== "change")
     throw Error("Pick ask, book or change");
   const { followup } = values;
@@ -868,11 +886,13 @@ if (import.meta.main) {
   };
 
   const metered = !values.report || values["judge-report"];
-  if (metered && !process.env.OPENAI_API_KEY)
-    throw Error("OPENAI_API_KEY required for post-call review");
+  // The shell can carry a key that belongs to another project.
+  const project = metered ? await loadSelftestBrainEnv().catch(() => undefined) : undefined;
+  const apiKey = project?.OPENAI_API_KEY ?? process.env.OPENAI_API_KEY;
+  if (metered && !apiKey) throw Error("OPENAI_API_KEY required for post-call review");
   const judge = rehearsalReview(
     () => join(dir!, "report.json"),
-    metered ? createErrandJudge({ apiKey: process.env.OPENAI_API_KEY! }) : undefined,
+    metered ? createErrandJudge({ apiKey: apiKey! }) : undefined,
   );
 
   let reviewError: unknown;
@@ -887,6 +907,7 @@ if (import.meta.main) {
         counterpart,
         Boolean(values["no-build"]),
         values["persona-voice"],
+        line,
       );
       dir = live.evidence;
       reportBytes = await Bun.file(join(dir, "report.json")).bytes();

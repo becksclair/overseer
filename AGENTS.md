@@ -45,6 +45,10 @@ Give evaluators the original request, constraints and full conversation, includi
 
 If a grader rejects a valid response, fix the grader and verify it still catches a real failure. Never weaken a test or replace a difficult scenario to get a pass. A clean call can help diagnose a noisy one. Verify the fix under the original conditions.
 
+### Rehearse before paying for a voice
+
+Settle facts, tools and deliveries on the rehearsal line. Place live calls for what only a voice can show. `verify-overseer-voice` explains both lines and the daily limit they share, which is the owner's to raise.
+
 ### Evaluate GPT Live conversations by listening
 
 For every GPT Live conversational eval, use a fresh independent gpt-6.3-astra listener at Medium effort or higher. Provide the full recording, original objective, authority and intended experience. Withhold the scenario solution, scores, transcript, runtime traces and handoff until the listener records a verdict with timestamped evidence, diagnosis and improvements. Then reconcile it with actual actions, authorization and what reached the owner. Missing audio or independent review leaves the experience unverified. A correct task outcome cannot override a failed listening review.

@@ -1,14 +1,21 @@
 /**
- * Real GPT-Live calls in which the owner's day changes while she talks to her assistant.
+ * Calls in which the owner's day changes while she talks to her assistant.
  *
  *   bun scripts/live-awareness-eval.ts --persona sky --scenario lunch-moves
  *   bun scripts/live-awareness-eval.ts --persona marta --file /path/outside/the/repo.ts
+ *   bun scripts/live-awareness-eval.ts --persona sky --scenario lunch-moves --line live
  *   bun scripts/live-awareness-eval.ts --recheck <run>/private
+ *
+ * A call is rehearsed unless `--line live` is given: text models find the words for both sides over
+ * a local line (`voice-rehearsal.ts`). That settles what reached her and what the system did. Only a
+ * live call, between two GPT-Live sessions, has a recording and can show timing, interruptions, what
+ * GPT-Live chooses to say or hand over, and how she sounds.
  *
  * Every run gets its own daemon, home, ledger and vault (`live-awareness-lab.ts`). It leaves:
  *
  *   private/   recording, whole event log, transcript, facts and checks of the run
- *   listener/  what an independent listener gets, and nothing else (`live-awareness-listening.md`)
+ *   listener/  live calls only: what an independent listener gets, and nothing else
+ *              (`live-awareness-listening.md`)
  *
  * The checks settle facts. They never judge the conversation: until a listener has heard the whole
  * recording, `experience` in the report is "unverified".
@@ -38,10 +45,13 @@ import {
 import {
   analyzeRecording,
   FEMALE_PARTNER_VOICES,
+  loadSelftestBrainEnv,
   mixToMono,
   readBrainEvidence,
   until,
 } from "./voice-selftest.ts";
+import { createReader, RehearsalLine, rehearsalUsd } from "./voice-rehearsal.ts";
+import { liveUsd, reserveCall, type CallLine } from "./voice-spend.ts";
 import { conversation, format } from "./voice-transcript.ts";
 
 const languages = { sky: "en", marta: "es-ES" } as const satisfies Record<string, VoiceLocale>;
@@ -200,12 +210,21 @@ type CallRecord = Omit<
   assistantName: string;
   private: string;
   shared: string;
-  recording: string;
+  /** Absent in records from before calls could be rehearsed, which were all live. */
+  line?: CallLine;
+  /** Live calls only. */
+  recording?: string;
   changedBefore: AwarenessFacts["changes"];
   moments: Moment[];
   recallQueries: { at: number; query: string }[];
   page: DeviceCallEvidence;
 };
+
+/** Checks of what GPT-Live itself decides, which a rehearsal cannot settle. */
+const LIVE_ONLY = new Set(["silent-while-quiet", "no-speech-from-update", "no-lookup-task"]);
+
+const spans = (segments: readonly { startMs: number; endMs: number }[]) =>
+  segments.map(({ startMs, endMs }) => ({ startAt: startMs, endAt: endMs }));
 
 /** Judges the recorded facts of one call. It can run again on an old call after a check changed. */
 async function assess(kept: string) {
@@ -226,11 +245,18 @@ async function assess(kept: string) {
   const timed = <T extends { at: number }>(items: readonly T[]) =>
     items.map(({ at, ...rest }) => Object.assign({ atSeconds: seconds(at) }, rest));
 
-  const heard = analyzeRecording(new Uint8Array(await readFile(record.recording)));
-  const spans = (segments: typeof heard.user) =>
-    segments.map(({ startMs, endMs }) => ({ startAt: startMs, endAt: endMs }));
+  const heard = record.recording
+    ? analyzeRecording(new Uint8Array(await readFile(record.recording)))
+    : undefined;
 
-  const checks = awarenessChecks(facts);
+  const checks = awarenessChecks(facts).map((check) =>
+    heard || !LIVE_ONLY.has(check.id)
+      ? check
+      : Object.assign(check, {
+          status: "unverified" as const,
+          detail: "Only a live call shows when GPT-Live speaks or hands work over",
+        }),
+  );
   const lines = conversation(
     page.trace.map((event) => Object.assign({}, event, { at: event.at - startedAt })),
     { assistant: record.assistantName, caller: "Owner" },
@@ -279,10 +305,12 @@ async function assess(kept: string) {
     ]),
     // Seconds in the recording, which shows when each of them was heard at the model's end. The
     // caller hears her about a second later, and that delay alone makes them collide.
-    contestedTurns: contestedTurns(spans(heard.assistant), spans(heard.user)).map((span) => [
-      span.startAt / 1000,
-      span.endAt / 1000,
-    ]),
+    contestedTurns: heard
+      ? contestedTurns(spans(heard.assistant), spans(heard.user)).map((span) => [
+          span.startAt / 1000,
+          span.endAt / 1000,
+        ])
+      : null,
   };
   const happened = report.deliveries.map(
     ({ what, changedAtSeconds, reachedAtSeconds }) =>
@@ -294,17 +322,37 @@ async function assess(kept: string) {
     join(kept, "reconcile.md"),
     `# What really happened\n\n${truth}\n\n${happened.join("\n") || "Nothing changed during the call."}\n`,
   );
-  console.log(`\n${record.scenario} (${record.persona}, call ${record.call}): ${kept}`);
+  console.log(
+    `\n${record.scenario} (${record.persona}, call ${record.call}, ${record.line ?? "live"}): ${kept}`,
+  );
   for (const { id, status, detail } of checks)
     console.log(`  ${status.padEnd(10)} ${id}: ${detail}`);
   // One call proves little. Compare the rate over several.
-  console.log(
-    `  ${report.contestedTurns.length} contested turn(s) in ${Math.round(heard.durationMs / 1000)} s`,
-  );
+  if (heard && report.contestedTurns)
+    console.log(
+      `  ${report.contestedTurns.length} contested turn(s) in ${Math.round(heard.durationMs / 1000)} s`,
+    );
   return checks.some(({ status }) => status === "fail");
 }
 
-async function run(id: string, build: ScenarioBuilder, personaId: PersonaId, root: string) {
+/** What a plan may take: its steps, a pause and a push for each cue, connecting and hanging up. */
+const plannedSeconds = ({ steps }: Scenario["calls"][number]) =>
+  steps.reduce((seconds, step) => seconds + ("seconds" in step ? step.seconds + 5 : 5), 30);
+
+/** The key the lab's daemon uses. */
+async function openAiKey() {
+  const { OPENAI_API_KEY } = { ...process.env, ...(await loadSelftestBrainEnv()) };
+  if (!OPENAI_API_KEY) throw new Error("OPENAI_API_KEY is needed");
+  return OPENAI_API_KEY;
+}
+
+async function run(
+  id: string,
+  build: ScenarioBuilder,
+  personaId: PersonaId,
+  root: string,
+  line: CallLine,
+) {
   const language = languages[personaId];
   const scenario = build(sayIn(language));
   let zone: string;
@@ -322,8 +370,27 @@ async function run(id: string, build: ScenarioBuilder, personaId: PersonaId, roo
   const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
   const evidence = join(root, "runs", `${stamp}-${personaId}-${id}`);
   const shared = join(evidence, "private");
-  const lab = await openLab({ root, evidence: shared, personaId, zone, day: scenario.day });
+  const planned = scenario.calls.reduce((sum, plan) => sum + plannedSeconds(plan), 0);
+  const reservation = reserveCall({
+    line,
+    usd: line === "live" ? liveUsd(2, planned) : rehearsalUsd(planned),
+  });
+  const reader = line === "rehearsal" ? createReader(await openAiKey()) : undefined;
+  const rehearsal = reader && (await RehearsalLine.open(reader.read));
+  const lab = await openLab({
+    root,
+    evidence: shared,
+    personaId,
+    zone,
+    day: scenario.day,
+    rehearsal,
+  }).catch(async (error: unknown) => {
+    await rehearsal?.close();
+    reservation.settle({ usd: 0, seconds: 0 });
+    throw error;
+  });
   const calls: string[] = [];
+  let seconds = 0;
   let closed = false;
   try {
     for (const [index, plan] of scenario.calls.entries()) {
@@ -342,16 +409,21 @@ async function run(id: string, build: ScenarioBuilder, personaId: PersonaId, roo
       let ran: Awaited<ReturnType<typeof converse>>;
       let page: Awaited<ReturnType<LabCall["hangUp"]>>;
       try {
-        ran = await converse(lab, call, plan.steps);
+        const talk = converse(lab, call, plan.steps);
+        ran = await (rehearsal ? Promise.race([talk, rehearsal.failure]) : talk);
       } finally {
         page = await call.hangUp();
       }
-      const wavName = await until("the recording", 60_000, async () =>
-        (await readdir(shared)).find(
-          (name) => name.startsWith(call.sessionId) && name.endsWith(".wav"),
-        ),
-      );
+      seconds += (Date.now() - call.dialedAt) / 1000;
+      const wavName = rehearsal
+        ? undefined
+        : await until("the recording", 60_000, async () =>
+            (await readdir(shared)).find(
+              (name) => name.startsWith(call.sessionId) && name.endsWith(".wav"),
+            ),
+          );
       const record = {
+        line,
         scenario: id,
         persona: personaId,
         call: index + 1,
@@ -367,7 +439,7 @@ async function run(id: string, build: ScenarioBuilder, personaId: PersonaId, roo
         assistantName: call.assistantName,
         private: scenario.private,
         shared,
-        recording: join(shared, wavName),
+        recording: wavName && join(shared, wavName),
         pageErrors: call.pageErrors,
         changedBefore: between,
         changes: lab.changes.slice(since + between.length),
@@ -380,14 +452,17 @@ async function run(id: string, build: ScenarioBuilder, personaId: PersonaId, roo
         page,
       };
       await writeFile(join(kept, "call.json"), JSON.stringify(record, null, 2));
-      await listenerPacket(
-        join(own, "listener"),
-        new Uint8Array(await readFile(record.recording)),
-        plan.situation ?? scenario.situation,
-        start,
-      );
+      if (record.recording)
+        await listenerPacket(
+          join(own, "listener"),
+          new Uint8Array(await readFile(record.recording)),
+          plan.situation ?? scenario.situation,
+          start,
+        );
       calls.push(kept);
     }
+    // A live run that failed on the way keeps its reservation: how long it was billed is unknown.
+    if (!reader) reservation.settle({ usd: liveUsd(2, seconds), seconds });
     const brain = await readBrainEvidence(lab.home, join(lab.home, "ledger.sqlite"));
     await writeFile(join(shared, "brain.json"), JSON.stringify(brain, null, 2));
     // The log is complete only after the daemon has stopped.
@@ -398,6 +473,12 @@ async function run(id: string, build: ScenarioBuilder, personaId: PersonaId, roo
     return reports;
   } finally {
     if (!closed) await lab.close();
+    await rehearsal?.close();
+    if (reader) reservation.settle({ usd: reader.spent.usd, seconds });
+    const usd = reader ? reader.spent.usd : liveUsd(2, seconds);
+    console.log(
+      `  ${line}: ${Math.round(seconds)} s on the line, $${usd.toFixed(3)} for both voices`,
+    );
   }
 }
 
@@ -407,6 +488,7 @@ if (import.meta.main) {
       persona: { type: "string", default: "sky" },
       scenario: { type: "string", multiple: true },
       file: { type: "string" },
+      line: { type: "string", default: "rehearsal" },
       root: { type: "string", default: "/var/tmp/overseer-awareness" },
       list: { type: "boolean" },
       recheck: { type: "string" },
@@ -419,6 +501,8 @@ if (import.meta.main) {
   if (values.recheck) process.exit((await assess(resolve(values.recheck))) ? 1 : 0);
   const personaId = values.persona as PersonaId;
   if (!languages[personaId]) throw new Error("--persona takes sky or marta");
+  const { line } = values;
+  if (line !== "rehearsal" && line !== "live") throw new Error("--line takes rehearsal or live");
   const chosen: Record<string, ScenarioBuilder> = {};
   for (const id of values.scenario ?? []) {
     if (!scenarios[id]) throw new Error(`No scenario ${id}. Try --list`);
@@ -432,6 +516,6 @@ if (import.meta.main) {
   if (!Object.keys(chosen).length) throw new Error("Choose --scenario or --file");
   const failures: boolean[] = [];
   for (const [id, build] of Object.entries(chosen))
-    failures.push(...(await run(id, build, personaId, resolve(values.root))));
+    failures.push(...(await run(id, build, personaId, resolve(values.root), line)));
   process.exit(failures.some(Boolean) ? 1 : 0);
 }

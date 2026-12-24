@@ -15,6 +15,7 @@ import {
   type CheckStatus,
 } from "./transcript-assessment.ts";
 import { webMetrics } from "./voice-web-metrics.ts";
+import { wasRehearsed } from "./voice-rehearsal.ts";
 import { placeCall } from "./voice-selftest.ts";
 
 const scenes = {
@@ -511,6 +512,7 @@ if (import.meta.main) {
       scene: { type: "string" },
       report: { type: "string" },
       assessment: { type: "string" },
+      line: { type: "string", default: "rehearsal" },
       "no-build": { type: "boolean" },
       "brain-model": { type: "string", default: FIREWORKS_BRAIN_MODEL },
       "brain-effort": { type: "string" },
@@ -553,6 +555,8 @@ if (import.meta.main) {
           join(directory, brief),
           ...(values["brain-effort"] ? ["--brain-effort", values["brain-effort"]] : []),
           ...(values["no-build"] ? ["--no-build"] : []),
+          "--line",
+          values.line,
         ],
         undefined,
         undefined,
@@ -587,17 +591,23 @@ if (import.meta.main) {
     await Bun.write(formPath, `${JSON.stringify(score.form, null, 2)}\n`);
     console.log("Assessment form:", formPath);
   }
+  const rehearsed = wasRehearsed(report);
+  if (rehearsed && score.status === "pass") {
+    score.status = "unverified";
+    score.detail = "rehearsed. Only a live call shows timing, interruptions and how she sounds";
+  }
   const metrics = webMetrics(
     report,
     events,
     requestTurn(events),
     score.status === "fail" ? undefined : answerMarker(scene, events),
   );
+  if (rehearsed) metrics.timeToUsefulAnswerMs = null;
   console.log(JSON.stringify(metrics));
   console.log(
     scene,
     score.status === "pass" ? "PASS" : `${score.status.toUpperCase()}: ${score.detail}`,
-    report.recording,
+    rehearsed ? "(rehearsal)" : report.recording,
   );
   if (score.status !== "pass") process.exitCode = 1;
 }

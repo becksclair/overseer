@@ -4,6 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { phoneToolsFixtureSchema } from "../apps/control/src/phone-selftest-fixture.ts";
+import { computeLatencyMetrics } from "./phone-voice-eval-metrics.ts";
 import {
   createWave2FixtureEnvironment,
   extractScenePart,
@@ -2575,6 +2576,19 @@ describe("hard-case failure detection", () => {
     ).toBe(true);
   });
 
+  test("a rehearsal never passes and reports no timings, however well it was assessed", () => {
+    const live = buildInput("multilingual-switch");
+    expect(scoreAssessed(live).passed).toBe(true);
+    const rehearsed = scoreAssessed({
+      ...live,
+      report: { ...live.report, voices: { line: "rehearsal" } },
+    });
+    expect(rehearsed.passed).toBe(false);
+    expect(rehearsed.checks.some(({ status }) => status === "fail")).toBe(false);
+    expect(checkByName(rehearsed, "universal:heard_live").status).toBe("unverified");
+    expect(rehearsed.metrics.latency).toEqual(computeLatencyMetrics({}));
+  });
+
   test("multilingual: detects naming leak; adapting language is the assessor's call", () => {
     const result = scoreAssessed(
       buildInput("multilingual-switch", (state) => {
@@ -3142,6 +3156,18 @@ describe("Round 1 review regression tests", () => {
       expect(heardOne.passed).toBe(false);
     }
   });
+});
+
+test("Overseer's own OpenAI key wins over one in the shell", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "overseer-phone-eval-env-"));
+  try {
+    const path = join(dir, "daemon.env");
+    await writeFile(path, "OPENAI_API_KEY=sk-overseer\n");
+    const { env } = await loadWave2EvalEnvironment({ OPENAI_API_KEY: "sk-elsewhere" }, path);
+    expect(env.OPENAI_API_KEY).toBe("sk-overseer");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("the key the daemon gets follows the Brain model daemon.env names", async () => {
