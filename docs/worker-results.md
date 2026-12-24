@@ -58,6 +58,25 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
   is checked again. An answer to a detail leaves the filed decision unchanged. In the background each
   one is announced with its number.
 
+## What a general worker can read
+
+A general worker of the owner's private session finds and reads files itself, with `find_files` and
+`read_file` (`worker-files.ts`). Kate says what to look for and where, instead of pasting it in. It
+is told the home folder and where the notes are (`OVERSEER_AMBIENT_VAULT_ROOT`, or
+`OVERSEER_OBSIDIAN_VAULT_ROOT`).
+
+- **Everything the daemon's user can open,** including text, exports in the old Windows character
+  set and PDFs that hold text. There is no list of allowed folders and no filter for private files.
+  What a worker reads goes to the provider of its model.
+- **Read only.** It has no tool that changes, sends or runs anything.
+- **Nothing is left out unseen.** An answer names the folders it did not search (hidden ones,
+  `node_modules`, the home folder's `Library`, links to folders) and the files it could not read. It
+  counts the files that hold no text, such as photos, and says when it stopped early. A long file comes in pages.
+- **macOS asks once** before Overseer may open Desktop, Documents or Downloads. Until the owner
+  allows it, the worker reports that the system refused.
+- Phone calls, public personas and anyone but the owner get no file tools, as with results. A plugin
+  worker keeps to its plugins.
+
 ## After the call
 
 `JobAlerts` watches each job that the owner delegated on an app voice call, once no call is up. It
@@ -78,7 +97,8 @@ workers answer in plain text, as they did before.
 ## Which model does what
 
 Settings → Worker models, shared by Mac, iPad and Android through
-`GET` and `PUT /v1/settings/worker-profiles`.
+`GET` and `PUT /v1/settings/worker-profiles`. A choice is saved at once, and typing when it pauses or
+the field is left. The outcome is shown beside the profile that was changed.
 
 | Profile              | Default                               | Billing                          |
 | -------------------- | ------------------------------------- | -------------------------------- |
@@ -160,7 +180,4 @@ JavaScript stand-in took the place of the native bridge there.
 - **The iPad app's own request path is unproven.** It compiles, and the page was only used with the
   stand-in. With the app dark and iPadOS light, the native list of a dropdown stays light on every
   settings page.
-- **General workers have no tools for reading.** Kate still has to paste local material into the
-  request, so the saving applies to plugin workers and to follow-ups. Giving general workers read
-  access widens what they can reach and is a separate decision.
 - Staleness is known only within one session, and only when a job names its project and revision.

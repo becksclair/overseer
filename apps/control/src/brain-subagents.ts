@@ -62,6 +62,7 @@ import {
   type WorkerResult,
 } from "./worker-results.ts";
 import type { JobWorkers } from "./job-alerts.ts";
+import { workerFiles, workerFilesRule } from "./worker-files.ts";
 
 export const LIST_PLUGINS_TOOL_NAME = "list_plugins";
 export const SPAWN_AGENT_TOOL_NAME = "spawn_agent";
@@ -231,6 +232,8 @@ export type BrainSubagentCoordinatorOptions = {
   unavailable?: ModelAvailability;
   /** The speed the owner's own chats on a model ask for now. */
   brainSpeed?: (model: string) => BrainSpeed | undefined;
+  /** The folder that holds the owner's notes, so that a general worker knows where to look. */
+  notesFolder?: string;
 };
 
 type CachedPluginInventoryEntry = {
@@ -552,6 +555,20 @@ export class BrainSubagentCoordinator {
 
   #filesResults(voiceSessionId: string, context: SessionChannelContext) {
     return !isPhoneCallSession(context) && this.#options.allowResults?.(voiceSessionId) === true;
+  }
+
+  /** What a worker of the owner's private session is told on top of its own prompt. */
+  #ownerRules(agentType: BrainSubagentType) {
+    const reads = agentType === "general" ? [workerFilesRule(this.#options.notesFolder)] : [];
+    return ["", ...reads, WORKER_REPORT_RULE].join("\n\n");
+  }
+
+  /** A general worker of the owner's private session reads files. A plugin worker has its plugins. */
+  #reads(live: LiveSubagent) {
+    if (live.pluginRuntime) return live.pluginRuntime.binding;
+    return workerFiles(
+      () => !live.closing && this.#options.allowResults?.(live.voiceSessionId) === true,
+    );
   }
 
   /** The name of a plugin the worker read that is no longer installed and enabled. */
@@ -1051,7 +1068,7 @@ export class BrainSubagentCoordinator {
     const { sessionId, threadGeneration, isCurrent, ephemeralReplay } = params;
     const sessionContext = sessionContextOf(params);
     const profiles = this.#filesResults(sessionId, sessionContext)
-      ? `\n\nprofile picks the model for the job, for plugin workers too. Keep small reads yourself. When you hand a job over, judge what its hardest part is and name the profile for that, from what each is for and what has been seen of it. Without one, the job runs on a general default that was not chosen for it. Give one worker the whole job, reading and decision together: a plugin worker can compute over its records in code, while a general worker has only what you write. A profile that cannot run is refused, and nothing else is tried in its place.\n${this.profiles.menu()}`
+      ? `\n\nprofile picks the model for the job, for plugin workers too. Keep small reads yourself. When you hand a job over, judge what its hardest part is and name the profile for that, from what each is for and what has been seen of it. Without one, the job runs on a general default that was not chosen for it. Give one worker the whole job, reading and decision together: a plugin worker can compute over its records in code, while a general worker can find and read the files and notes on this computer. Tell it what to look for and where, if you know, instead of pasting it in. It has no calendar, mail or web, and it changes nothing. A profile that cannot run is refused, and nothing else is tried in its place.\n${this.profiles.menu()}`
       : "";
     const allTools = [
       {
@@ -1464,7 +1481,7 @@ export class BrainSubagentCoordinator {
         systemPrompt = pluginRuntime.systemPrompt;
       }
       const files = this.#filesResults(sessionId, sessionContext);
-      if (files) systemPrompt += "\n\n" + WORKER_REPORT_RULE;
+      if (files) systemPrompt += this.#ownerRules(agentType);
 
       operator = await this.#options.brain.createSubagent(agentId, model, systemPrompt, {
         transcripts: this.#options.store.transcripts,
@@ -1873,7 +1890,7 @@ export class BrainSubagentCoordinator {
         systemPrompt = pluginRuntime.systemPrompt;
       }
       const files = this.#filesResults(sessionId, sessionContext);
-      if (files) systemPrompt += "\n\n" + WORKER_REPORT_RULE;
+      if (files) systemPrompt += this.#ownerRules(record.agentType);
 
       // Pi restores the subagent's whole transcript from brain_subagent_entries.
       operator = await this.#options.brain.createSubagent(agentId, record.model, systemPrompt, {
@@ -2026,7 +2043,7 @@ export class BrainSubagentCoordinator {
     const tools =
       runId === undefined
         ? live.pluginRuntime?.binding
-        : withReportTool(live.pluginRuntime?.binding, (report) =>
+        : withReportTool(this.#reads(live), (report) =>
             live.activeAbort === abort && !live.closing
               ? this.results.file(runId, report)
               : "This turn is over.",

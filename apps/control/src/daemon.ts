@@ -882,6 +882,8 @@ async function startDaemon(
     unavailable,
     ...(brain.speed && { brainSpeed: brain.speed }),
     allowResults: (voiceSessionId) => voice?.canHoldWorkerResults(voiceSessionId) === true,
+    notesFolder:
+      process.env.OVERSEER_AMBIENT_VAULT_ROOT ?? process.env.OVERSEER_OBSIDIAN_VAULT_ROOT,
   });
   const businessCalls = new BusinessCallModels(
     ledger.database,

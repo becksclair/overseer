@@ -18,7 +18,7 @@
   padding: 0;
   font-weight: 600;
 }
-.worker-panel :is(select, input[type="number"]) {
+.worker-panel :is(select, input:not([type="checkbox"])) {
   box-sizing: border-box;
   width: 100%;
   min-width: 0;
