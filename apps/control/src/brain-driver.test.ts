@@ -3961,8 +3961,11 @@ describe("brain driver", () => {
       expect(fireworks.requests[1]?.tools).toBe(0);
       expect(captured(ledger, sessionId)).toEqual([]);
       // She is told why a file cannot be opened, and still has her tools.
+      const unreadable = resolveSharpModulePath()
+        ? "Cannot prepare this image"
+        : "Image processing is unavailable";
       for (const [id, name, body, reason] of [
-        ["bad", "broken.png", Buffer.from("89504e470d0a1a0a", "hex"), "Cannot prepare this image"],
+        ["bad", "broken.png", Buffer.from("89504e470d0a1a0a", "hex"), unreadable],
         ["large", "large.txt", "a".repeat(500000), "Attachments exceed"],
       ] as const) {
         expect(await send(id, [await upload(name, body)])).toBe("TaskCompleted");
