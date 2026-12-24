@@ -1973,6 +1973,37 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       )
       .digest("hex");
   };
+  /** Hangs up a revoked device's calls here, since the device may never see that it was revoked. */
+  const endCallsForDevice = async (deviceId: string) => {
+    const endCall = async (sessionId: string) => {
+      const intent = androidCallIntents.get(sessionId);
+      if (intent) intent.ended = true;
+
+      const creation = creatingOpenAiCalls.get(sessionId);
+      if (creation) {
+        creation.ended = true;
+        creation.abort.abort();
+      }
+
+      const connection = openAiConnections.get(sessionId);
+      if (connection && (connection.state !== "closed" || connection.pendingMediaReplacement))
+        closeOpenAiConnection(sessionId, connection, false);
+      else if (creation) settleOnHangup(sessionId);
+
+      await creation?.drained;
+      await creation?.retryHangup?.();
+    };
+    const sessionIds = new Set([
+      ...openAiConnections.keys(),
+      ...creatingOpenAiCalls.keys(),
+      ...androidCallIntents.keys(),
+    ]);
+    await Promise.all(
+      [...sessionIds]
+        .filter((sessionId) => ledger.sessionDeviceId(sessionId) === deviceId)
+        .map((sessionId) => endCall(sessionId).catch((error: unknown) => options.onError?.(error))),
+    );
+  };
   const invalidateWarmTicketsForDevice = async (deviceId: string) => {
     invalidateAmbient();
     const principalKey = `device:${deviceId}`;
@@ -6423,7 +6454,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         }
         await options.instantConnect?.onSettingsChanged(affectedSessionIds);
       },
-      onAndroidDeviceRevoked: invalidateWarmTicketsForDevice,
+      onAndroidDeviceRevoked: async (deviceId) => {
+        await Promise.all([endCallsForDevice(deviceId), invalidateWarmTicketsForDevice(deviceId)]);
+      },
       onDeletionPreviewCreated: async (scope) => {
         invalidateAmbient();
         if (scope.kind === "all") {

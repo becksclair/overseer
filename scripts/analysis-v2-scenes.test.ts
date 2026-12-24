@@ -4,6 +4,7 @@ import {
   ANALYSIS_V2_SCENES_VERSION,
   ANALYSIS_V2_STRUCTURAL_LIMITATIONS,
   containsPhrase,
+  outputTranscript,
   sceneById,
   selftestArgs,
   validateAnalysisV2Report,
@@ -222,6 +223,11 @@ function statusOf(report: Record<string, unknown>, scene: AnalysisV2Scene, id: s
     throw new Error(`No "${id}" check in ${result.checks.map((item) => item.id).join(", ")}`);
   return found.status satisfies AnalysisV2CheckStatus;
 }
+
+const said = (transcript: string) => ({
+  type: "session.output_transcript.delta",
+  transcript,
+});
 
 describe("scene fixtures", () => {
   test("the catalog is versioned, bilingual and every label is distinct", () => {
@@ -472,6 +478,32 @@ describe("evidence reader", () => {
     expect(statusOf(report, scene, "restored.recall")).toBe("passed");
     expect(containsPhrase("Nada, FARO  azul.", "Faro Azul")).toBe(true);
     expect(containsPhrase("Faro", "Faro Azul")).toBe(false);
+  });
+
+  test("words of two voice sessions never form one phrase", () => {
+    const started = { type: "session.started" };
+    const answer = outputTranscript([
+      said("Back to normal."),
+      started,
+      said("Cop"),
+      said("per kite."),
+    ]);
+    expect(containsPhrase(answer, "copper kite")).toBe(true);
+    expect(containsPhrase(answer, "normal copper")).toBe(false);
+    expect(outputTranscript([started, said(" ")])).toBe("");
+  });
+
+  test("the turn that Analysis Mode opened on counts only when it is the right one", () => {
+    const scene = sceneById("en-plain");
+    const report = syntheticReport(scene);
+    type Frame = { selectionSource: string; selectedTurnId: string };
+    const frames = (report.turns as { analysisEvidence: Frame[] }[]).flatMap(
+      (turn) => turn.analysisEvidence,
+    );
+    for (const frame of frames) frame.selectionSource = "auto";
+    expect(statusOf(report, scene, "analysis.highlight")).toBe("passed");
+    for (const frame of frames) frame.selectedTurnId = "turn:s:1";
+    expect(statusOf(report, scene, "analysis.highlight")).toBe("failed");
   });
 
   test("raw ledger canary and false companion highlights cannot pass", () => {

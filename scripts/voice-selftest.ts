@@ -122,7 +122,7 @@ import {
 } from "../apps/control/src/phone-selftest-fixture.ts";
 import { runEffortSchema } from "../packages/operator-contract/src/index.ts";
 import { sessionChannelSchema, type SessionChannel } from "../apps/control/src/session-channel.ts";
-import { ANALYSIS_V2_SCENES } from "./analysis-v2-scenes.ts";
+import { ANALYSIS_V2_SCENES, outputTranscript } from "./analysis-v2-scenes.ts";
 import { businessCallRecords } from "../apps/control/src/business-calls.ts";
 import { UsageStore } from "../apps/control/src/usage-store.ts";
 import { freePort } from "../packages/test-support/src/index.ts";
@@ -3305,9 +3305,11 @@ export async function placeCall(
         heard: after.entries.slice(seen.length),
         ...(selected.analysisEvidence && {
           analysisEvidence: await page.evaluate(`window.__analysisEvidence.splice(0)`),
-          outputTranscript: await page.evaluate(`(window.overseerSyntheticMic?.trace ?? [])
-            .filter(event => event.at >= ${startedAt} && event.type === "session.output_transcript.delta")
-            .map(event => event.transcript ?? "").join("")`),
+          outputTranscript: outputTranscript(
+            await page.evaluate<{ type: string; transcript?: string }[]>(
+              `(window.overseerSyntheticMic?.trace ?? []).filter(event => event.at >= ${startedAt})`,
+            ),
+          ),
         }),
       });
       said = [];
