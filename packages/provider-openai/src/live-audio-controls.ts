@@ -428,6 +428,9 @@ export class ReflectedAudioTap {
     };
   }
 
+  /** Chunk times may be rounded, so a gap this small is none. */
+  private static readonly ROUNDING_MS = 20;
+
   /** What was said from `startMs` to `endMs` and just around it, or nothing if any of it is missing. */
   outputBetween(startMs: number, endMs: number, marginMs: number): Uint8Array | undefined {
     const chunks = this.output.filter(
@@ -436,10 +439,12 @@ export class ReflectedAudioTap {
     let from = Math.max(0, startMs);
     for (const chunk of chunks) {
       if (chunk.endMs! <= startMs) continue;
-      if (chunk.startMs! > from) break;
+      if (chunk.startMs! > from + ReflectedAudioTap.ROUNDING_MS) break;
       from = chunk.endMs!;
     }
-    return from >= endMs && chunks.length ? concatPcm(chunks) : undefined;
+    return from >= endMs - ReflectedAudioTap.ROUNDING_MS && chunks.length
+      ? concatPcm(chunks)
+      : undefined;
   }
 
   stats(): ReflectedAudioStats {

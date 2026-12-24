@@ -88,6 +88,7 @@ export {
   createLastWordsJudge,
   type LastWordsJudge,
   createNarrationJudge,
+  createCodeJudge,
   createRegisterJudge,
   createReplyJudge,
   createTandemPicker,
@@ -1042,10 +1043,11 @@ type ActiveCall = {
   /** Her own voice, briefly in memory and never stored, for `codeEar`. */
   spokenAudio: ReflectedAudioTap;
   /** What she has said since her last pause. */
-  spoken?: { text: string; startMs: number; endMs: number; timer?: Timer };
+  spoken?: { text: string; startMs: number; endMs: number; code?: boolean; timer?: Timer };
   /** Codes she was told to put right, once for each time. */
   codeSlips: string[];
-  /** Her last words may still need putting right, so the call does not end before this. */
+  /** Codes still being checked. The call does not end meanwhile, nor right after a correction. */
+  codeChecks: number;
   codeHoldUntil?: number;
   /** Event ids already handled; a re-attach replays the last few seconds. */
   seen: Set<string>;
@@ -1209,6 +1211,7 @@ const pickGreeting = (styles: readonly string[], random = Math.random) =>
 const REGISTER_CONFIDENCE = 0.75;
 /** Below this, a verdict neither switches nor counts towards two agreeing in a row. */
 const REGISTER_AGREE_CONFIDENCE = 0.6;
+const codeHold = (call: ActiveCall) => (call.codeChecks ? Infinity : (call.codeHoldUntil ?? 0));
 /** Long enough for a sentence with a long code in it. */
 const SPOKEN_AUDIO_MS = 30_000;
 /** Audio kept around the words, since the transcript's times are rounded. */
@@ -2231,6 +2234,7 @@ export class OpenAiLiveGateway {
           maxWindowMs: SPOKEN_AUDIO_MS,
         }),
         codeSlips: [],
+        codeChecks: 0,
       };
       if (recall) call.privateExit = "recall";
       if (swapMode && swapFrom) {
@@ -2660,6 +2664,7 @@ export class OpenAiLiveGateway {
           maxWindowMs: SPOKEN_AUDIO_MS,
         }),
         codeSlips: [],
+        codeChecks: 0,
       };
       const publish = input.onOrdinaryDialogue;
       if (publish && this.opts.onTurn && !input.isMediaReconnect) {
@@ -4090,14 +4095,19 @@ export class OpenAiLiveGateway {
     const spoken = (call.spoken ??= { text: "", startMs, endMs: startMs });
     spoken.text += event.delta;
     spoken.endMs = Math.max(spoken.endMs, Number(event.end_ms) || 0);
-    if (codesIn(spoken.text).length) call.codeHoldUntil = Infinity;
+    if (!spoken.code && codesIn(spoken.text).length) {
+      spoken.code = true;
+      call.codeChecks += 1;
+    }
     clearTimeout(spoken.timer);
     spoken.timer = setTimeout(() => {
       call.spoken = undefined;
+      if (!spoken.code) return;
       void this.checkSpokenCodes(call, spoken)
         .catch((error) => this.opts.onError?.(error))
         .then((corrected) => {
-          call.codeHoldUntil = corrected ? Date.now() + this.timing.callEndNoSpeechMs : undefined;
+          call.codeChecks -= 1;
+          if (corrected) call.codeHoldUntil = Date.now() + this.timing.callEndNoSpeechMs;
           this.schedulePendingEndCheck(call);
         });
     }, this.timing.codeEarQuietMs);
@@ -4110,7 +4120,7 @@ export class OpenAiLiveGateway {
     spoken: { text: string; startMs: number; endMs: number },
   ): Promise<boolean> {
     const allowed = () => this.codeEarAllowed(call);
-    if (!allowed() || !codesIn(spoken.text).length) return false;
+    if (!allowed()) return false;
     const pcm = call.spokenAudio.outputBetween(
       spoken.startMs,
       spoken.endMs,
@@ -4142,7 +4152,7 @@ export class OpenAiLiveGateway {
       await new Promise((resolve) => setTimeout(resolve, 200));
     const note = openAiPrompts(call.locale).codeSlip({
       said: spoken.text.trim(),
-      code: slip.said,
+      code: withSpokenCodes(slip.said, call.locale),
       heard: slip.heard.trim(),
     });
     if (!allowed() || !this.append(call, "commentary", undefined, note)) return false;
@@ -8814,7 +8824,7 @@ export class OpenAiLiveGateway {
     const desiredEndAt = pending.spokeAfterReady
       ? Math.max(playoutDoneAt, lastOutputDoneAt)
       : Math.max(playoutDoneAt, lastOutputDoneAt, readyAt + this.timing.callEndNoSpeechMs);
-    const dueAt = Math.min(hardDeadline, Math.max(desiredEndAt, call.codeHoldUntil ?? 0));
+    const dueAt = Math.min(hardDeadline, Math.max(desiredEndAt, codeHold(call)));
     if (now < dueAt) {
       pending.timer = setTimeout(
         () => this.schedulePendingEndCheck(call),
@@ -8856,7 +8866,7 @@ export class OpenAiLiveGateway {
             ? Math.max(last.playoutUntil, last.at) + this.timing.phoneReplyWindowMs
             : 0,
         call.userSpeechStopped === false ? Date.now() + 100 : 0,
-        call.codeHoldUntil ?? 0,
+        codeHold(call),
       );
       const remaining = Math.min(deadline, queuedUntil) - Date.now();
       if (remaining <= 0) return;

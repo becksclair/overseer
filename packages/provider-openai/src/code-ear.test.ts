@@ -42,6 +42,13 @@ test("accepts a code however the listener writes it", () => {
     ["OK. Three three one, one nine zero.", "Okay, 331-190."],
     ["Your PIN: four five six seven.", "Your pin, 4567."],
     ["Oh, four five six seven.", "4567."],
+    ["We open at nine oh five.", "We open at 9:05."],
+    ["Between two hundred and three hundred pounds.", "Between £200 and £300."],
+    ["three O four five six", "30456", "3O456", "three oh four five six"],
+    ["R O four oh eight", "R0408", "RO408"],
+    ["seis doce, treinta, cinco cinco, setenta", "612 30 55 70"],
+    ["six twelve, fifty, five five, seventy", "612 50 55 70"],
+    ["La habitación doble, cuatro cinco seis siete.", "La habitación doble, 4567."],
     [
       "It's £24.90, and the code is four five six seven.",
       "It's twenty-four ninety. The code is 4567",
@@ -61,10 +68,12 @@ test("catches a digit dropped, doubled or changed, wherever it is", () => {
 });
 
 const yes = () => true;
+let isCode = true;
 const hear = async (allowed: () => boolean, ...answers: string[]) => {
   const models: unknown[] = [];
   const ear = createCodeEar({
     apiKey: "test-key",
+    isCode: async () => isCode,
     fetch: async (_url, { body }) => {
       models.push((body as FormData).get("model"));
       return Response.json({ text: answers[models.length - 1] });
@@ -90,6 +99,10 @@ test("needs two recognisers to miss a digit before it calls it a slip", async ()
       heard: "007 45 18",
     },
   });
+  // Two hearings differ, but it was no code: "nine oh five" and "9:05".
+  isCode = false;
+  expect(await hear(yes, "0074518", "007 45 18")).toEqual({ asked: 2, slip: undefined });
+  isCode = true;
   // The call is locked while the first one listens.
   let asked = 0;
   expect(await hear(() => (asked += 1) === 1, "0074518")).toEqual({ asked: 1, slip: undefined });
@@ -186,7 +199,9 @@ test("does not judge a code when part of the audio is missing", async () => {
 test("does not hang up on a code that may need putting right", async () => {
   const { promise, resolve } = Promise.withResolvers<typeof SLIP>();
   const line = await call(() => promise);
-  line.says("Three three one, one nine zero, zero four. Goodbye!");
+  line.says("Three three one, one nine zero, zero four.");
+  await Bun.sleep(10);
+  line.says("Goodbye!");
   await Bun.sleep(10);
   let done = false;
   const finished = line.gateway

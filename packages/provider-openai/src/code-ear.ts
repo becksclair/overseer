@@ -6,6 +6,7 @@
  * and prices, dates and times are written in too many ways to compare digit by digit.
  */
 import type { VoiceLocale } from "@overseer/protocol";
+import type { CodeJudge } from "./intent.ts";
 
 const words = (text: string) => text.split(" ");
 const numbered = (text: string, from = 0): [string, number][] =>
@@ -55,15 +56,18 @@ const AMOUNT =
 /** "Oh, four five six": not a zero. */
 const EXCLAIMED = /(^|[.!?…]\s*)oh,/giu;
 
-/** One digit, or a break where an ordinary word was said. */
-type Heard = { digit?: string; code?: Code };
+/**
+ * One digit, or a break where an ordinary word was said. A letter O may be `loose`: it is a zero if
+ * the other side has one there, and nothing otherwise.
+ */
+type Heard = { digit?: string; loose?: boolean; code?: Code };
 type Code = { digits: string; said: string };
 
-const tokenize = (text: string) => [
+const tokenize = (text: string, amounts: boolean) => [
   ...text
     // Accents go one letter at a time, so that the positions still match `text`.
     .replace(/\p{L}/gu, (letter) => letter.normalize("NFD")[0]!)
-    .replace(AMOUNT, (amount) => "_".repeat(amount.length))
+    .replace(AMOUNT, (amount) => (amounts ? amount : "_".repeat(amount.length)))
     .replace(EXCLAIMED, (oh) => "_".repeat(oh.length))
     // The end of "it's" is not the letter S.
     .replace(/['’]\p{L}+/gu, (end) => " ".repeat(end.length))
@@ -73,13 +77,19 @@ const tokenize = (text: string) => [
 const digitOf = (token = "") => (/^\d$/u.test(token) ? Number(token) : DIGIT.get(token));
 
 /** The digits a number at `index` stands for, however it is said or written: 612, six one two. */
-function numberAt(tokens: string[], index: number): { digits: string; used: number } | undefined {
+function numberAt(
+  tokens: string[],
+  index: number,
+  /** Whether nothing but a space or hyphen comes between a word and the next: "fifty-five". */
+  joined: (index: number) => boolean,
+): { digits: string; used: number } | undefined {
   const word = tokens[index]!;
   const next = tokens[index + 1] ?? "";
   const times = REPEAT.get(word);
   if (times) {
     // "uve doble tres" is W3.
-    if (digitOf(next) === undefined || /^u?ve?$/u.test(tokens[index - 1] ?? "")) return;
+    if (digitOf(next) === undefined || !joined(index) || /^u?ve?$/u.test(tokens[index - 1] ?? ""))
+      return;
     return { digits: String(digitOf(next)).repeat(times), used: 2 };
   }
   if (/^\d+$/u.test(word) && !/^\d$/u.test(word)) return { digits: word, used: 1 };
@@ -89,9 +99,12 @@ function numberAt(tokens: string[], index: number): { digits: string; used: numb
     if (teen !== undefined) return { value: teen, used: 1 };
     const tens = TENS.get(tokens[at] ?? "");
     if (tens === undefined) return { value: DIGIT.get(tokens[at] ?? "") ?? 0, used: 0 };
-    const joined = tokens[at + 1] === "y" ? 2 : 1;
-    const unit = DIGIT.get(tokens[at + joined] ?? "");
-    return unit ? { value: tens * 10 + unit, used: joined + 1 } : { value: tens * 10, used: 1 };
+    // "Treinta, cinco" is 30 5. Only "treinta y cinco" is 35.
+    const spanish = tokens[at] !== "ninety" && tokens[at]!.endsWith("a");
+    const step = spanish ? 2 : 1;
+    const unit =
+      (spanish ? tokens[at + 1] === "y" : joined(at)) && DIGIT.get(tokens[at + step] ?? "");
+    return unit ? { value: tens * 10 + unit, used: step + 1 } : { value: tens * 10, used: 1 };
   };
   const one = digitOf(word);
   const hundreds = HUNDREDS.get(word) ?? (next === "hundred" ? one : undefined);
@@ -117,10 +130,11 @@ function numberAt(tokens: string[], index: number): { digits: string; used: numb
 
 /**
  * The digits in `text`, in order, with a break wherever another word comes between them. With
- * `codes`, the ones that belong to a code or long number are marked.
+ * `codes`, the ones that belong to a code or long number are marked. Those of a price or time in
+ * figures count only with `amounts`.
  */
-function digitsIn(text: string, codes = false): Heard[] {
-  const matches = tokenize(text);
+function digitsIn(text: string, { codes = false, amounts = false } = {}): Heard[] {
+  const matches = tokenize(text, amounts);
   const tokens = matches.map(([token]) => token.toLowerCase());
   const out: Heard[] = [];
   let run: Heard[] = [];
@@ -129,10 +143,11 @@ function digitsIn(text: string, codes = false): Heard[] {
   let span: [number, number] | undefined;
   const end = () => {
     // Counting to two, a time or a house number is not a code. "RES 408" is.
-    const code = singles >= 3 || run.length >= 6 || (capitals && run.length >= 3);
+    const digits = run.flatMap(({ digit, loose }) => (loose ? [] : digit!)).join("");
+    const code = singles >= 3 || digits.length >= 5 || (capitals && digits.length >= 3);
     if (codes && code) {
       const found = {
-        digits: run.map(({ digit }) => digit).join(""),
+        digits,
         said: text.slice(...span!),
       };
       for (const heard of run) heard.code = found;
@@ -143,9 +158,14 @@ function digitsIn(text: string, codes = false): Heard[] {
     capitals = false;
     span = undefined;
   };
+  const joined = (index: number) => {
+    const after = matches[index + 1];
+    const from = matches[index]!.index + matches[index]![0].length;
+    return after !== undefined && /^[\s-]*$/u.test(text.slice(from, after.index));
+  };
   for (let index = 0; index < tokens.length; index += 1) {
     const match = matches[index]!;
-    const number = numberAt(tokens, index);
+    const number = numberAt(tokens, index, joined);
     if (number) {
       const last = matches[index + number.used - 1]!;
       span = [span?.[0] ?? match.index, last.index + last[0].length];
@@ -155,6 +175,8 @@ function digitsIn(text: string, codes = false): Heard[] {
       continue;
     }
     const letters = CAPITALS.test(match[0]);
+    if (letters && match[0].includes("O")) run.push({ digit: "0", loose: true });
+    if (letters && !codes && match[0].includes("O")) continue;
     if (codes && (letters || match[0].length === 1 || INSIDE_CODE.has(tokens[index]!)))
       capitals ||= letters && match[0].length > 1;
     else end();
@@ -165,7 +187,7 @@ function digitsIn(text: string, codes = false): Heard[] {
 
 /** Codes and long numbers in what she meant to say. */
 export const codesIn = (said: string): Code[] => [
-  ...new Set(digitsIn(said, true).flatMap(({ code }) => code ?? [])),
+  ...new Set(digitsIn(said, { codes: true }).flatMap(({ code }) => code ?? [])),
 ];
 
 /**
@@ -173,8 +195,14 @@ export const codesIn = (said: string): Code[] => [
  * a digit too many at either end shows, and so does one bad reading of a code she said twice.
  */
 export function misread(said: string, heard: string): Code[] {
-  const meant = digitsIn(said, true);
-  const came = digitsIn(heard);
+  const meant = digitsIn(said, { codes: true });
+  // "Seven oh five" may be written 7:05. In "at 7:05, code 4567" those figures only get in the way.
+  const without = differing(meant, digitsIn(heard));
+  const within = differing(meant, digitsIn(heard, { amounts: true }));
+  return [...without].filter((code) => within.has(code));
+}
+
+function differing(meant: Heard[], came: Heard[]): Set<Code> {
   // The cheapest way to turn one into the other, from each point on.
   const cost: number[][] = [];
   for (let i = meant.length; i >= 0; i -= 1) {
@@ -206,25 +234,26 @@ export function misread(said: string, heard: string): Code[] {
       i += 1;
       j += 1;
     } else if (here && near(cost[i + 1]![j]! + price(here))) {
-      if (here.code) wrong.add(here.code);
+      if (here.code && !here.loose) wrong.add(here.code);
       if (!here.digit) [left, extra] = [undefined, false];
       i += 1;
     } else {
       if (!there!.digit) [left, extra] = [undefined, false];
-      else {
+      else if (!there!.loose) {
         if (left) wrong.add(left);
         extra = true;
       }
       j += 1;
     }
   }
-  return [...wrong];
+  return wrong;
 }
 
 /** What leaving one out costs. A break costs little: recognisers place them freely. */
-const price = (heard: Heard) => (heard.digit ? 1 : 0.1);
+const price = (heard: Heard) => (heard.digit && !heard.loose ? 1 : 0.1);
 /** A break is never mistaken for a digit. */
-const swap = (a: Heard, b: Heard) => (a.digit === b.digit ? 0 : a.digit && b.digit ? 1 : Infinity);
+const swap = (a: Heard, b: Heard) =>
+  a.digit === b.digit ? 0 : a.digit && b.digit && !a.loose && !b.loose ? 1 : Infinity;
 
 export const EAR_SAMPLE_RATE_HZ = 24_000;
 
@@ -259,6 +288,8 @@ const RECOGNISERS = ["gpt-transcribe", "gpt-4o-transcribe"] as const;
 
 export function createCodeEar(options: {
   apiKey: string;
+  /** Asked once the digits differ, since "nine oh five" may be heard as "9:05". */
+  isCode: CodeJudge;
   fetch?: (url: string, init: RequestInit) => Promise<Response>;
   timeoutMs?: number;
 }): CodeEar {
@@ -294,6 +325,8 @@ export function createCodeEar(options: {
       missed = missed.filter(({ digits }) => now.has(digits));
       if (!missed.length) return;
     }
-    return { code: missed[0]!.digits, said: missed[0]!.said, heard };
+    for (const slip of missed)
+      if (allowed() && (await options.isCode(said, slip.said)))
+        return { code: slip.digits, said: slip.said, heard };
   };
 }

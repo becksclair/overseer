@@ -1160,6 +1160,53 @@ export function createRegisterJudge(options: DecisionsOptions): RegisterJudge {
   };
 }
 
+/** Whether a number in something she said is a code, rather than a time, a price or an amount. */
+export type CodeJudge = (said: string, number: string) => Promise<boolean>;
+
+/**
+ * A code judge backed by the Decisions API. It only says what kind of number it is: asked whether
+ * two readings of one differ, it calls every slip the same. A bare run of digits is a code unless it is clearly
+ * something else. Without an answer it is not one.
+ */
+/** How sure it has to be that a number is no code. */
+const NOT_A_CODE = 0.9;
+
+export function createCodeJudge(options: DecisionsOptions): CodeJudge {
+  return async (said, number) => {
+    try {
+      const [kind] = await decideWithConfidence(
+        options,
+        [
+          { role: "assistant", text: said },
+          { role: "developer", text: `The number in question: "${number}"` },
+        ],
+        [
+          {
+            name: "kind",
+            instructions: "What is the number in question, as the assistant used it?",
+            choices: [
+              {
+                value: "code",
+                description:
+                  "A code, reference, order, PIN, account, serial, tracking or phone number, or part of one. Usually said digit by digit or in short groups. Digits with nothing said about them are a code",
+              },
+              {
+                value: "ordinary",
+                description:
+                  "A time, date, price, size, quantity, age or street number, by the words around it",
+              },
+            ],
+          },
+        ],
+      );
+      return kind !== undefined && (kind.choice === "code" || kind.confidence < NOT_A_CODE);
+    } catch (error) {
+      options.onError?.(error);
+      return false;
+    }
+  };
+}
+
 /** Whether an operator reply is only narration: what it is about to do, with no result in it. */
 export type NarrationJudge = (reply: string, owner?: UsageOwner) => Promise<boolean>;
 
