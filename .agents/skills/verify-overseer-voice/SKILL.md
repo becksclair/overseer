@@ -430,6 +430,12 @@ If a check was wrong, fix it and replay the call with `--recheck <run>/private`.
 build gave 1 to 12. Compare rates over at least four calls per side of the same scenario, run at
 the same time.
 
+`--speech-eagerness low|medium|high` sets her reply pacing for the run. Without it she has the
+default of the app. Low did not reduce contested turns in ten calls (#550). Her voice reaches the
+caller about a second after it begins in the recording, so in about half of the contested turns the
+caller had resumed before they could hear her. A reply that comes later than 1.5 s never counts as
+contested, which flatters slow pacing: read the reply times too.
+
 The owner's profile card needs the production scope of the installed Mac app, so it is absent.
 
 ### Phone errand harness
