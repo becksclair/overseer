@@ -2309,7 +2309,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
       const given = codes.flatMap((code, i) => {
         const { choice, confidence } = settled[i] ?? { choice: "yes", confidence: 0 };
         if (choice === "yes") return { code, sure: confidence >= 0.5 };
-        return confidence < 0.3 ? { code, sure: false } : [];
+        return confidence < 0.5 ? { code, sure: false } : [];
       });
       const standing = extra.shift();
       const terms = authority === "transaction" ? extra.shift() : undefined;

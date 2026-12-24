@@ -720,19 +720,32 @@ export function codeCandidates(
   ...known: readonly (string | undefined)[]
 ) {
   const owners = new Set(known.flatMap((text) => writtenCodes(text ?? "")));
-  // A code can be dictated over several turns, with only an "uh-huh" in between.
-  const dictated: string[] = [];
+  const codes: string[] = [];
+  let latest: string[] = [];
+  let dictated = "";
   let aside = true;
   for (const { speaker, text } of turns) {
+    const said = writtenCodes(text);
     if (speaker === "assistant") aside &&= text.split(" ").length <= 3 && !/\d/u.test(text);
     else {
-      const before = aside ? dictated.pop()?.replace(/[.,;]\s*$/u, "") : undefined;
-      dictated.push([before, text].filter(Boolean).join(" "));
+      // A code can be dictated over several turns, with only an "uh-huh" in between.
+      dictated = aside ? `${dictated.replace(/[.,;]\s*$/u, "")} ${text}` : text;
+      said.push(...writtenCodes(dictated));
       aside = true;
     }
+    // "It ends in 866, not 826" can be all that is said of a corrected code.
+    const endings = writtenCodes(text, 1).filter((code) => /^\d+$/u.test(code));
+    const corrected = latest.flatMap((code) =>
+      endings
+        .filter((ending) => ending.length < code.length)
+        .map((ending) => code.slice(0, -ending.length) + ending),
+    );
+    codes.push(...said, ...corrected.filter((code) => !said.some((other) => other.includes(code))));
+    // Reading back the start of a code does not make that the code being corrected.
+    if (said.some((code) => !latest.some((whole) => whole.includes(code))))
+      latest = said.filter((code) => !owners.has(code));
   }
-  const texts = turns.map(({ text }) => text).concat(dictated);
-  return [...new Set(texts.flatMap(writtenCodes))].filter((code) => !owners.has(code));
+  return [...new Set(codes)].filter((code) => !owners.has(code));
 }
 
 const isPiece = (code: string, others: readonly string[]) =>
@@ -745,9 +758,13 @@ function reviewedCodes(
 ) {
   const all = found.map(({ code }) => code);
   const known = all.concat(writtenCodes(`${goal}. ${orderOrDetails ?? ""}`));
-  const report = (settled: boolean) =>
+  // Its letters are in doubt when it may be one of them fewer: MMD9914 or MD9914.
+  const lettered = found.filter(({ code, sure }) => !sure && /[A-Z]/u.test(code));
+  const settled = ({ code, sure }: { code: string; sure: boolean }) =>
+    sure && !lettered.some((other) => code.includes(other.code));
+  const report = (agreed: boolean) =>
     found
-      .filter(({ code, sure }) => sure === settled && !isPiece(code, settled ? all : known))
+      .filter((one) => settled(one) === agreed && !isPiece(one.code, agreed ? all : known))
       .map(({ code }) => code);
   return { codes: report(true), doubtful: report(false) };
 }

@@ -201,9 +201,10 @@ const SPELLED_BY = /^(?:for|like|de|como)$/u;
 
 /**
  * Every code spoken in `text`, as it would be written: "eme de Madrid, tres, dos ceros" is M300.
- * Where that is unclear it gives each reading.
+ * Where that is unclear it gives each reading. A code has at least `least` digits, or one fewer
+ * beside letters.
  */
-export function writtenCodes(text: string): string[] {
+export function writtenCodes(text: string, least = 4): string[] {
   // A redacted name ends a code. "[laugh]" does not.
   const spoken = text.replaceAll("[REDACTED]", ". ").replace(/\[[^\]]*\]/gu, " ");
   const matches = tokenize(spoken, false);
@@ -222,7 +223,7 @@ export function writtenCodes(text: string): string[] {
           .map((part) => part.text)
           .join("");
         const digits = code.replaceAll(/\D/gu, "").length;
-        if (digits >= (/[A-Z]/u.test(code) ? 3 : 4)) codes.push(code);
+        if (digits >= (/[A-Z]/u.test(code) ? least - 1 : least)) codes.push(code);
       }
     parts = [];
   };
@@ -230,7 +231,9 @@ export function writtenCodes(text: string): string[] {
     const word = matches[index]![0];
     const pair = `${tokens[index]} ${tokens[index + 1]}`;
     const double = /^(?:uve doble|doble uve?)$/u.test(pair) ? "W" : SPANISH_LETTERS.get(pair);
-    const number = double ? undefined : numberAt(tokens, index, joined);
+    // "The full one's 300" is not 1300.
+    const owns = /^['’]\p{L}/u.test(between(spoken, matches, index));
+    const number = double || owns ? undefined : numberAt(tokens, index, joined);
     const letters =
       double ?? SPANISH_LETTERS.get(tokens[index]!) ?? (CAPITALS.test(word) ? word : undefined);
     if (number) {

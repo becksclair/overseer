@@ -1732,6 +1732,30 @@ describe("codes given on the call", () => {
     ).toContain("3000558");
   });
 
+  test("are offered with a corrected ending when nobody repeats the whole code", () => {
+    expect(
+      offered(
+        ["venue", "Apunta: tres cero cero, cero cinco cinco, ocho dos seis"],
+        ["venue", "Perdona, acaba en ocho seis seis, no en ocho dos seis."],
+        ["assistant", "Vale. Tres cero cero, cero cinco cinco, ocho... Ocho seis seis. Eso."],
+      ),
+    ).toContain("300055866");
+    // The transcript can write "eight" as the letter A.
+    expect(
+      offered(
+        ["assistant", "Three, zero, zero, zero, five, five, A, two, six."],
+        ["venue", "It ends in eight six six, not A two six"],
+      ),
+    ).toContain("300055866");
+    // The owner's own code is not the venue's to correct.
+    expect(
+      offered(
+        ["assistant", "Four zero zero, six six seven, one eight."],
+        ["venue", "It ends in one nine?"],
+      ),
+    ).toEqual([]);
+  });
+
   test("are reported as agreed, apart from the doubtful ones", () => {
     const lines = [turn("UserTurnFinal", "The order number is three, triple zero, five five")];
     const one = report(
@@ -1746,6 +1770,13 @@ describe("codes given on the call", () => {
     // It may be a door code. Only the venue's own label makes it the reference.
     expect(one.confirmationReference).toBeUndefined();
     expect(report(lines, { ...order, sure: false }).missingAnswers).toEqual(["reference number"]);
+    const letters = report(
+      lines,
+      { code: "MMD9914", sure: true },
+      { code: "MD9914", sure: false },
+      { code: "9914", sure: true },
+    );
+    expect(letters.notes).toStartWith("Codes to check with them: MMD9914.");
   });
 
   test("replace a reference that was corrected later", () => {
