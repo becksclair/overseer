@@ -282,14 +282,30 @@ function foldWords(text: string): string[] {
   );
 }
 
+/** Marks where one voice session ends and the next begins within a transcript. */
+export const SESSION_BREAK = "\u001E";
+
+/** What the assistant said, as the harness recorded it. Words never run on into another session. */
+export function outputTranscript(trace: readonly { type: string; transcript?: string }[]): string {
+  const sessions = [""];
+  for (const event of trace) {
+    if (event.type === "session.started") sessions.push("");
+    else if (event.type === "session.output_transcript.delta")
+      sessions[sessions.length - 1] += event.transcript ?? "";
+  }
+  return sessions.filter((text) => text.trim()).join(SESSION_BREAK);
+}
+
+/** Whole words in order, all from one voice session. */
 export function containsPhrase(text: string, phrase: string): boolean {
-  const haystack = foldWords(text);
   const needle = foldWords(phrase);
   if (needle.length === 0) return false;
-  for (let start = 0; start + needle.length <= haystack.length; start += 1) {
-    if (needle.every((word, offset) => haystack[start + offset] === word)) return true;
-  }
-  return false;
+  return text.split(SESSION_BREAK).some((session) => {
+    const haystack = foldWords(session);
+    return haystack.some((_, start) =>
+      needle.every((word, offset) => haystack[start + offset] === word),
+    );
+  });
 }
 
 const unit = (score: unknown): score is number =>
@@ -483,9 +499,15 @@ export function validateAnalysisV2Report(
     !complete ? "missing" : !missing.length,
     "Missing answers: " + missing.join(", "),
   );
-  const highlight = frames("analysis-last-non-delegation").findLast(
-    (frame) => frame.selectionSource === "assistant",
-  );
+  // Analysis Mode opens on the latest turn. When that is the right one, she need not select it again.
+  const highlight =
+    frames("analysis-last-non-delegation").findLast(
+      (frame) => frame.selectionSource === "assistant",
+    ) ??
+    scene.steps
+      .slice(0, index("analysis-last-non-delegation") + 1)
+      .flatMap((step) => frames(step.id))
+      .findLast((frame) => frame.active === true);
   const timeline = asArray(highlight?.timeline).map(asRecord);
   const target = timeline.findLast((turn) => turn?.route === "conversation");
   verify(
@@ -498,7 +520,7 @@ export function validateAnalysisV2Report(
           highlight.selectedTurnId === target.turnId &&
           highlight.inspectedTurnId === target.turnId &&
           timeline.some((turn) => turn?.route === "delegated"),
-    "Assistant highlighted the recorded non-delegation, not the delegated turn",
+    "The recorded non-delegation was selected, not the delegated turn",
   );
   const branch = timeline.find((turn) => turn?.route === "delegated");
   const original = frames("analysis-branch").findLast(
@@ -679,10 +701,7 @@ export function validateAnalysisV2Report(
     segments.length + " assistant segments",
   );
   if (!voice) gaps.add("report.voiceEvents");
-  const deltas = (voice ?? [])
-    .filter((e) => e.type === "session.output_transcript.delta")
-    .map((e) => e.transcript)
-    .join("");
+  const deltas = outputTranscript(voice ?? []);
   const words = foldWords(deltas).join(" ");
   let cursor = 0;
   const unmatchedSteps: string[] = [];
