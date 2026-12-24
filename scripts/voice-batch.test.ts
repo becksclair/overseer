@@ -59,7 +59,7 @@ test("a stopped batch hangs up its calls and waits for them", async () => {
         await Bun.write(${JSON.stringify(folder)} + "/" + process.argv[2] + ".ended", "");
         process.exit(1);
       };
-      process.on("SIGTERM", end);
+      process.once("SIGTERM", end);
       await Bun.write(${JSON.stringify(folder)} + "/" + process.argv[2] + ".started", "");
       console.log("Both sides are talking");
       setTimeout(() => {}, 60_000);`,
@@ -77,7 +77,9 @@ test("a stopped batch hangs up its calls and waits for them", async () => {
     const files = async (kind: string) =>
       (await readdir(folder)).filter((name) => name.endsWith(kind)).toSorted();
     while ((await files(".started")).length < 4) await Bun.sleep(20);
-    batch.kill("SIGTERM");
+    batch.kill("SIGHUP");
+    await Bun.sleep(30);
+    batch.kill("SIGINT");
     await batch.exited;
     expect(await files(".ended")).toEqual(["a.ended", "b.ended", "c.ended", "d.ended"]);
     expect(await files(".started")).toHaveLength(4);

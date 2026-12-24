@@ -107,23 +107,27 @@ test("a busy recogniser is asked again, but not for ever", async () => {
 test("codes that came out wrong before still fail when they are not paid for again", async () => {
   const home = await mkdtemp(join(tmpdir(), "voice-probe-"));
   try {
-    const run = async (wrong: number) => {
-      const counted = {
+    const run = async (...counts: number[]) => {
+      const rows = counts.map((wrong) => ({
         wording: wordingOf("kate-public"),
         spec: digest(codeSet("en", 7_000)),
         codes: 15,
         wrong,
         evidence: "before",
-      };
-      await Bun.write(join(home, ".overseer/voice-probes.jsonl"), `${JSON.stringify(counted)}\n`);
+      }));
+      await Bun.write(
+        join(home, ".overseer/voice-probes.jsonl"),
+        rows.map((row) => `${JSON.stringify(row)}\n`).join(""),
+      );
       const child = Bun.spawn(["bun", join(import.meta.dir, "voice-probe.ts"), "--seed", "7"], {
         env: { ...process.env, HOME: home, OPENAI_API_KEY: "test" },
         stdout: "pipe",
       });
-      expect(await new Response(child.stdout).text()).toContain(`${wrong} wrong of 15 before`);
+      expect(await new Response(child.stdout).text()).toContain(" codes before, kept in ");
       return child.exited;
     };
     expect(await run(2)).toBe(1);
+    expect(await run(0, 4)).toBe(1);
     expect(await run(0)).toBe(0);
   } finally {
     await rm(home, { recursive: true, force: true });

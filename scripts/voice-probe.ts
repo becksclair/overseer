@@ -241,10 +241,10 @@ if (import.meta.main) {
   );
   let failed = false;
   const todo = specs.filter((spec) => {
-    const before = known.find((row) => row.spec === digest(spec));
-    if (!before || values.again) return true;
-    console.log(`${before.wrong} wrong of ${before.codes} before, kept in ${before.evidence}`);
-    failed ||= before.wrong > 0;
+    const before = known.filter((row) => row.spec === digest(spec));
+    if (!before.length || values.again) return true;
+    console.log(`${total(before)} before, kept in ${before.map((row) => row.evidence).join(", ")}`);
+    failed ||= before.some((row) => row.wrong > 0);
     return false;
   });
   const run = async (spec: ProbeSpec, index: number) => {

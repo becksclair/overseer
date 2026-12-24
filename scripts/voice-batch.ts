@@ -16,6 +16,7 @@ import { BOTH_TALKING } from "./voice-selftest.ts";
 
 const projectRoot = resolve(import.meta.dir, "..");
 const AT_ONCE = 4;
+const STOPS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 
 export type Placed = {
   /** Resolves to true once the call works, or to false if it ends before that. */
@@ -73,6 +74,8 @@ export async function runBatch(
   const running = new Set<Bun.Subprocess>();
   let stopped = false;
   const stop = () => {
+    // A call that is told twice dies before it has hung up.
+    if (stopped) return;
     stopped = true;
     for (const child of running) child.kill("SIGTERM");
   };
@@ -115,11 +118,11 @@ export async function runBatch(
       .finally(() => works.resolve(false));
     return { works: works.promise, done };
   };
-  for (const signal of ["SIGINT", "SIGTERM"] as const) process.on(signal, stop);
+  for (const signal of STOPS) process.on(signal, stop);
   try {
     return await placeBatch(calls, place);
   } finally {
-    for (const signal of ["SIGINT", "SIGTERM"] as const) process.off(signal, stop);
+    for (const signal of STOPS) process.off(signal, stop);
   }
 }
 

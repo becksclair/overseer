@@ -60,27 +60,39 @@ export function createSceneJudge(options: {
   };
 }
 
-/** Follows a call and says, at each look, whether it is over and whether it can be hung up. */
+export type SceneState = {
+  /** Both sides have been heard. */
+  both: boolean;
+  over: boolean;
+  /** Quiet, and known to be unfinished, so somebody may be on hold. */
+  waiting: boolean;
+  hangUp: boolean;
+};
+
+/** Follows a call and says, at each look, how it stands and whether it can be hung up. */
 export function followScene(judge: SceneJudge, askAfterMs = HANG_UP_AFTER_MS) {
   let judged: { since: number; over: boolean } | undefined;
   let busyAt = 0;
-  return async (trace: readonly VoiceEvent[], now: number, working: boolean) => {
+  return async (
+    trace: readonly VoiceEvent[],
+    now: number,
+    working: boolean,
+  ): Promise<SceneState> => {
+    if (working) busyAt = now;
     const said = saidOn(trace);
     const both = new Set(said.map(({ role }) => role)).size === 2;
-    const spokeAt = trace.findLast(({ type }) =>
+    const since = trace.findLast(({ type }) =>
       type.endsWith("session.output_transcript.delta"),
     )?.at;
-    if (working) busyAt = now;
-    if (spokeAt === undefined || !both || working) return { both, over: false, hangUp: false };
-    // Work that has just ended leaves her something to say.
-    const since = Math.max(spokeAt, busyAt);
-    const quiet = now - since;
-    if (quiet < Math.min(askAfterMs, HANG_UP_AFTER_MS)) return { both, over: false, hangUp: false };
-    if (judged?.since !== since) {
-      judged = { since, over: await judge(said) };
-      // Somebody may have spoken while the model was asked, which only the next look can tell.
-      return { both, over: judged.over, hangUp: false };
-    }
-    return { both, over: judged.over, hangUp: judged.over && quiet >= HANG_UP_AFTER_MS };
+    if (since === undefined || !both) return { both, over: false, waiting: true, hangUp: false };
+    if (now - since < Math.min(askAfterMs, HANG_UP_AFTER_MS))
+      return { both, over: false, waiting: false, hangUp: false };
+    const asked = judged?.since !== since;
+    if (judged?.since !== since) judged = { since, over: await judge(said) };
+    const { over } = judged;
+    // Work that has just ended leaves her something to say. And somebody may have spoken while the
+    // model was asked, which only the next look can tell.
+    const quietMs = now - Math.max(since, busyAt);
+    return { both, over, waiting: !over, hangUp: over && !asked && quietMs >= HANG_UP_AFTER_MS };
   };
 }

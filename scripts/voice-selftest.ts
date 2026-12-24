@@ -3245,7 +3245,7 @@ export async function placeCall(
             dtmfNotified = Math.max(dtmfNotified, digitsList.length);
           }
           // Nobody who has said goodbye is on hold.
-          if (selected.holdResumeAfterMs !== undefined && !state.over) {
+          if (selected.holdResumeAfterMs !== undefined && state.waiting) {
             const now = Date.now();
             const silentSince = partnerSilentSince(trace, now, selected.holdResumeAfterMs);
             if (silentSince !== undefined && holdCueForLastDeltaAt !== silentSince) {

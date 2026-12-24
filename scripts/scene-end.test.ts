@@ -37,9 +37,8 @@ test("work that outlasts the goodbye leaves her time to say what came of it", as
   const follow = followScene(async () => true);
   await follow(goodbye, 30_000, true);
   for (const now of [30_250, 35_000, 41_000])
-    expect(await follow(goodbye, now, false)).toMatchObject({ over: false, hangUp: false });
-  await follow(goodbye, 42_000, false);
-  expect(await follow(goodbye, 42_250, false)).toMatchObject({ hangUp: true });
+    expect(await follow(goodbye, now, false)).toMatchObject({ waiting: false, hangUp: false });
+  expect(await follow(goodbye, 42_000, false)).toMatchObject({ hangUp: true });
 });
 
 test("a quiet call that is not over stays up, and is asked about once for each silence", async () => {
@@ -58,16 +57,24 @@ test("a quiet call that is not over stays up, and is asked about once for each s
 test("never hangs up on work in progress, or before both sides have spoken", async () => {
   const follow = followScene(async () => true);
   expect(await follow(goodbye, 60_000, true)).toMatchObject({ hangUp: false });
-  expect(await follow([her(1_000, "Hello?")], 60_000, false)).toEqual({
+  expect(await follow([her(1_000, "Hello?")], 60_000, false)).toMatchObject({
     both: false,
-    over: false,
     hangUp: false,
   });
 });
 
 test("somebody who said goodbye is known to be gone before a hold would be resumed", async () => {
   const follow = followScene(async () => true, 6_000);
-  expect(await follow(goodbye, 8_500, false)).toMatchObject({ over: true, hangUp: false });
+  // Not before the model was asked, nor while she still saves something.
+  expect(await follow(goodbye, 7_000, false)).toMatchObject({ waiting: false });
+  expect(await follow(goodbye, 8_500, true)).toMatchObject({ over: true, waiting: false });
+  expect(await follow(goodbye, 9_000, false)).toMatchObject({ waiting: false, hangUp: false });
+});
+
+test("a call on hold is waiting, also while she works", async () => {
+  const follow = followScene(async () => false, 6_000);
+  const hold = [her(1_000, "Do you have it?"), them(2_000, "Hold on, I'll look.")];
+  expect(await follow(hold, 8_500, true)).toMatchObject({ waiting: true, hangUp: false });
 });
 
 const answering = (answer: unknown, status = 200) =>
