@@ -48,6 +48,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { chooseAppearance, initialAppearance } from "./appearance.ts";
+import { keepFocusedFieldVisible } from "./focused-field.ts";
 
 type Panel = "sessions" | "settings" | "plugins" | "standing" | "workers" | "usage";
 
@@ -87,11 +88,7 @@ function isDark() {
   return choice ? choice === "dark" : systemDark.matches;
 }
 
-// The iPad keyboard shortens the page, and WebKit leaves the field being edited below the fold.
-addEventListener("resize", () => {
-  const field = document.activeElement;
-  if (field?.matches(".panel :is(input, textarea)")) field.scrollIntoView({ block: "nearest" });
-});
+keepFocusedFieldVisible();
 
 function setPanel(panel?: Panel) {
   if (panel) document.documentElement.dataset.panel = panel;
