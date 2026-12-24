@@ -28,6 +28,7 @@ import {
   personaLanguage,
   resolvePersonaVoice,
   resolvePersonaVoiceOutputGainDb,
+  type PersonaContracts,
 } from "@overseer/personas";
 import { controlPrompts } from "./prompts/index.ts";
 import {
@@ -2704,6 +2705,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         : "Connect recent context, messages, the calendar and open errands. When they suggest a useful, timely opportunity, mention it briefly at a natural opening after answering. Never interrupt, recite a list or repeat a suggestion. An invitation is not a confirmed plan. Do not invent routes, shops or opening times. Context does not authorize actions.")
     );
   };
+  /** Without a phone that receives them, results only wait in the app, and she must not promise more. */
+  const afterCallGuidance = (id: string, contracts: PersonaContracts) =>
+    isPrivatePersona(id) && service.reachesPhone() ? `\n\n${contracts.afterCallRules}` : "";
   const liveRules = (sessionId: string) => {
     const rules = ownerRules(sessionId);
     return rules ? "\n\n" + liveStandingGuidance + "\n" + rules : "";
@@ -6974,7 +6978,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                           sidebandReady: ready.promise,
                         });
                   void pendingBriefing?.catch(() => {});
-                  const ownerInstructionsBase = `${ledger.privateLivePrompt(persona)}${rules}\n\n${contracts.openAiLiveCallRules}${desktopRules ? `\n\n${contracts.openAiLiveDesktopRules}` : ""}\n\n${contracts.spokenFarewellRule}\n\n${localDeviceContext(service.conversationDeviceContext(sessionId, undefined, callDevice), surroundings, locale)}${ambientGuidance(persona.id)}`;
+                  const ownerInstructionsBase = `${ledger.privateLivePrompt(persona)}${rules}\n\n${contracts.openAiLiveCallRules}${desktopRules ? `\n\n${contracts.openAiLiveDesktopRules}` : ""}\n\n${contracts.spokenFarewellRule}\n\n${localDeviceContext(service.conversationDeviceContext(sessionId, undefined, callDevice), surroundings, locale)}${ambientGuidance(persona.id)}${afterCallGuidance(persona.id, contracts)}`;
                   // Priority order: Active tasks and newest Recent dialogue MUST precede long
                   // background Owner briefing so recent turns are never evicted by a large dossier.
                   const activationSections: Record<string, string | undefined> = {};
@@ -7074,7 +7078,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                           recordCheckpoint(sessionId, id, connection, warmRevision, 0),
                       }),
                     deferredPersonaInstructions:
-                      ledger.privateLivePrompt(persona) + rules + ambientGuidance(persona.id),
+                      ledger.privateLivePrompt(persona) +
+                      rules +
+                      ambientGuidance(persona.id) +
+                      afterCallGuidance(persona.id, contracts),
                     sessionChannel: "standard",
                     ...(settings.desired.realtime.speech_eagerness
                       ? { speechEagerness: settings.desired.realtime.speech_eagerness }
@@ -7780,7 +7787,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                       language: built.locale,
                     };
                   }
-                  const ownerInstructionsBase = `${ledger.privateLivePrompt(persona)}${rules}\n\n${contracts.openAiLiveCallRules}${desktopAccess?.mode(effectiveToolContext) ? `\n\n${contracts.openAiLiveDesktopRules}` : ""}\n\n${contracts.spokenFarewellRule}\n\n${localDeviceContext(service.conversationDeviceContext(sessionId, undefined, callDevice), surroundings, locale)}${ambientGuidance(persona.id)}`;
+                  const ownerInstructionsBase = `${ledger.privateLivePrompt(persona)}${rules}\n\n${contracts.openAiLiveCallRules}${desktopAccess?.mode(effectiveToolContext) ? `\n\n${contracts.openAiLiveDesktopRules}` : ""}\n\n${contracts.spokenFarewellRule}\n\n${localDeviceContext(service.conversationDeviceContext(sessionId, undefined, callDevice), surroundings, locale)}${ambientGuidance(persona.id)}${afterCallGuidance(persona.id, contracts)}`;
                   return {
                     effectiveLiveInstructions: isOwnerSession
                       ? ownerBriefing?.instructionsBlock
