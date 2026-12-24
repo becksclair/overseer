@@ -4,9 +4,13 @@ import { resolveVoiceLocale, type VoiceLocale } from "@overseer/protocol";
  * GPT-Live can garble a code it reads from a block of digits: `00745218` came out as "007451218",
  * while its own transcript still showed the right number. Read from words, it says every digit.
  */
-const SPOKEN: Record<VoiceLocale, { label: string; words: Record<string, string> }> = {
+const SPOKEN: Record<
+  VoiceLocale,
+  { label: string; words: Record<string, string>; spelled: (name: string, word: string) => string }
+> = {
   en: {
     label: "say it as",
+    spelled: (name, word) => `${name} for ${word}`,
     words: {
       "0": "zero",
       "1": "one",
@@ -25,6 +29,7 @@ const SPOKEN: Record<VoiceLocale, { label: string; words: Record<string, string>
   // A label that is itself a number, such as "uno a uno", gets read out as part of the code.
   "es-ES": {
     label: "se dice así",
+    spelled: (name, word) => `${name} de ${word}`,
     words: {
       "0": "cero",
       "1": "uno",
@@ -54,6 +59,20 @@ export const SPANISH_LETTERS = new Map(
     /[A-Z]/u.test(letter) ? [[name, letter]] : [],
   ),
 );
+
+const byInitial = (words: string) => new Map(words.split(" ").map((word) => [word[0]!, word]));
+/**
+ * A word for each letter that a phone line turns into another: said bare, GTC came out as GPC and
+ * MNF as MNS. With its word beside it, the letter survives even when its own name does not.
+ */
+export const LETTER_WORDS: Record<VoiceLocale, Map<string, string>> = {
+  en: byInitial(
+    "Bravo Charlie Delta Echo Foxtrot Golf Mike November Papa Sierra Tango Victor Zulu",
+  ),
+  "es-ES": byInitial(
+    "Barcelona Cáceres Dinamarca España Francia Granada Madrid Navarra París Sevilla Toledo Valencia Washington",
+  ),
+};
 
 /** Web and email addresses, and paths. Codes inside them are not read out on their own. */
 const ADDRESS = String.raw`(?<!\S)\S*(?:://|@|/)\S*`;
@@ -120,14 +139,28 @@ function isCode(token: string): boolean {
   return digits >= 6 || (token.startsWith("0") && digits >= 4);
 }
 
+/** A group as it is said. A letter with its word stands on its own: "five, B for Bravo". */
+function aloud(group: string, locale: VoiceLocale): string {
+  const { words, spelled } = SPOKEN[locale];
+  let said = "";
+  let apart = false;
+  for (const character of group) {
+    const name = words[character] ?? character;
+    const word = LETTER_WORDS[locale].get(character);
+    if (said) said += word || apart ? ", " : " ";
+    said += word ? spelled(name, word) : name;
+    apart = word !== undefined;
+  }
+  return said;
+}
+
 /** `text` with the exact words for each code beside it. Prices, sizes, dates and links are left alone. */
 export function withSpokenCodes(text: string, language?: VoiceLocale): string {
-  const { label, words } = SPOKEN[resolveVoiceLocale(language)];
+  const locale = resolveVoiceLocale(language);
+  const { label } = SPOKEN[locale];
   return text.replaceAll(TOKENS, (match, code: string | undefined) => {
     if (!code || !isCode(code)) return match;
-    const said = groups(code).map((group) =>
-      [...group].map((character) => words[character] ?? character).join(" "),
-    );
+    const said = groups(code).map((group) => aloud(group, locale));
     return `${code} (${label}: ${said.join(", ")})`;
   });
 }

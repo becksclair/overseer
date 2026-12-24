@@ -3,7 +3,7 @@ import { codesIn, createCodeEar, misread, writtenCodes, type CodeEar } from "./c
 import { FakeSocket } from "./gateway-fixture.ts";
 import { OpenAiLiveGateway } from "./index.ts";
 
-const codes = (text: string) => codesIn(text).map(({ digits }) => digits);
+const codes = (text: string) => codesIn(text).map(({ signs }) => signs);
 
 test("finds the codes and long numbers she says, and nothing else", () => {
   expect(codes("Es el cero cero siete, cuatro cinco dos... uno ocho.")).toEqual(["00745218"]);
@@ -14,7 +14,7 @@ test("finds the codes and long numbers she says, and nothing else", () => {
     "346122555",
   ]);
   expect(codesIn("Sí, es tres ce ge, cinco uno, siete siete, be cero. ¿Vale?")).toEqual([
-    { digits: "351770", said: "tres ce ge, cinco uno, siete siete, be cero" },
+    { signs: "351770", said: "tres ce ge, cinco uno, siete siete, be cero" },
   ]);
   for (const text of [
     "Son veinticuatro con noventa, IVA incluido. O mil doscientos cuarenta y nueve con cincuenta.",
@@ -47,6 +47,11 @@ test("writes down a code as it was spoken", () => {
     ["Three zero zero, uh, zero five five, um, eight six six", "300055866"],
     ["M like Mike, D as in Delta, 9914", "MD9914"],
     ["[REDACTED] 4567 [laugh] 8", "45678"],
+    // "TE" is two letters. Only "te" is the name of one.
+    ["Seven TE, four four, one six, M three", "7TE4416M3"],
+    ["siete, te, e, cuatro cuatro, uno seis", "7TE4416"],
+    ["5WB for Bristol, 2203, K7", "5WB2203K7"],
+    ["Cinco, uve doble de Washington, be de Barcelona, dos dos, cero tres", "5WB2203"],
     ["300055866's your order number. MM 4408", "300055866", "MM4408", "4408"],
     ["So the full one's three zero zero zero, five five, eight six six", "300055866"],
     ["El 22 de enero a las 9:15, 386,20 €."],
@@ -89,10 +94,31 @@ test("accepts a code however the listener writes it", () => {
 test("catches a digit dropped, doubled or changed, wherever it is", () => {
   const said = "tres tres uno, uno nueve cero, cero cuatro";
   for (const heard of ["331-190-4", "3311900", "33119003", "333119004", "331190044", ""])
-    expect(misread(said, heard)).toEqual([{ digits: "33119004", said }]);
+    expect(misread(said, heard)).toEqual([{ signs: "33119004", said }]);
   expect(misread(`${said}. Repito, ${said}.`, "3311904. Repito, 33119004.")).toHaveLength(1);
   // The letters came out as one more digit.
   expect(misread("RES, cuatro cero ocho ocho", "Tres 4088")).toHaveLength(1);
+});
+
+test("hears whether a letter with a word came out, and leaves bare letters alone", () => {
+  const said = "Five W, B for Bravo, two two, zero three, D for Delta";
+  for (const heard of [
+    "5WB2203D.",
+    "5 W, V for Bravo, 2203, T for Delta.",
+    "5W Bravo 2203 Delta.",
+    "5 V, B for Bravo, 2203, D for Delta.",
+  ])
+    expect(misread(said, heard)).toEqual([]);
+  for (const heard of ["5W 2203, D for Delta.", "5WV2203D.", "5WB2203.", "5WB203D."])
+    expect(misread(said, heard)).toEqual([{ signs: "5B2203D", said }]);
+  // Every digit of it is checked, also one that stands between two letters.
+  expect(misread("Three, C for Charlie, five one, B for Bravo, zero", "3C51B.")).toHaveLength(1);
+  expect(misread("Uve de Valencia, be de Barcelona, tres uno cero", "VB310")).toEqual([]);
+  expect(misread("Ge de Granada, ce de Cáceres, nueve cero dos", "Granada Cáceres 902")).toEqual(
+    [],
+  );
+  expect(misread("Uve de Valencia, be de Barcelona, tres uno cero", "V310")).toHaveLength(1);
+  expect(codes("I'm calling for Kate, D for Delta. Two of us.")).toEqual([]);
 });
 
 const yes = () => true;

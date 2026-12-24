@@ -2,13 +2,14 @@
  * GPT-Live can drop, blur or double a digit it says aloud while its own transcript still shows the
  * right one, so neither it nor the transcript notices. This listens to what it really said.
  *
- * Only the digits of codes and long numbers are compared. Recognisers are poor at single letters,
- * and prices, dates and times are written in too many ways to compare digit by digit.
+ * Codes and long numbers are compared by their digits, and by the letters she spelled with a word.
+ * Recognisers are poor at a single letter, but not at "B for Bravo". Prices, dates and times are
+ * written in too many ways to compare digit by digit.
  */
 import type { VoiceLocale } from "@overseer/protocol";
 import type { CodeJudge } from "./intent.ts";
 import type { UsageObserver } from "./request-usage.ts";
-import { SPANISH_LETTERS } from "./spoken-codes.ts";
+import { LETTER_WORDS, SPANISH_LETTERS } from "./spoken-codes.ts";
 
 const words = (text: string) => text.split(" ");
 const numbered = (text: string, from = 0): [string, number][] =>
@@ -59,16 +60,19 @@ const AMOUNT =
 const EXCLAIMED = /(^|[.!?…]\s*)oh,/giu;
 
 /**
- * One digit, or a break where an ordinary word was said. A letter O may be `loose`: it is a zero if
- * the other side has one there, and nothing otherwise.
+ * One digit or spelled letter, or a break where an ordinary word was said. What is `loose` counts
+ * only if the other side has the same there: an O may be a zero, and a bare letter may be misheard.
  */
-type Heard = { digit?: string; loose?: boolean; code?: Code };
-type Code = { digits: string; said: string };
+type Heard = { sign?: string; loose?: boolean; code?: Code };
+/** `signs` are its digits, and the letters spelled with a word: "B for Bravo, four five six" is B456. */
+type Code = { signs: string; said: string };
+
+/** One letter at a time, so that the positions still match `text`. */
+const unaccented = (text: string) =>
+  text.replace(/\p{L}/gu, (letter) => letter.normalize("NFD")[0]!);
 
 const tokenize = (text: string, amounts: boolean) => [
-  ...text
-    // Accents go one letter at a time, so that the positions still match `text`.
-    .replace(/\p{L}/gu, (letter) => letter.normalize("NFD")[0]!)
+  ...unaccented(text)
     .replace(AMOUNT, (amount) => (amounts ? amount : "_".repeat(amount.length)))
     .replace(EXCLAIMED, (oh) => "_".repeat(oh.length))
     // The end of "it's" is not the letter S.
@@ -130,6 +134,42 @@ function numberAt(
   return used ? { digits: String(value), used } : undefined;
 }
 
+const SPELLED_BY = /^(?:for|like|de|como)$/u;
+/** The word on its own: a recogniser may write "Bravo" and leave the B out. */
+const ALONE = new Map(
+  Object.values(LETTER_WORDS).flatMap((spelling) =>
+    [...spelling].map(([letter, word]) => [unaccented(word).toLowerCase(), letter] as const),
+  ),
+);
+
+/**
+ * The letters a word at `index` stands for: "RES", "uve doble", "eme de Madrid". Then `spelled` is
+ * the last of them, by its word: the recogniser may take the letter for another, but not the word.
+ */
+function lettersAt(
+  matches: RegExpExecArray[],
+  index: number,
+): { letters: string; spelled?: string; used: number } | undefined {
+  const token = (at: number) => matches[at]?.[0].toLowerCase() ?? "";
+  const word = matches[index]![0];
+  const pair = `${token(index)} ${token(index + 1)}`;
+  const double = /^(?:uve doble|doble uve?)$/u.test(pair) ? "W" : SPANISH_LETTERS.get(pair);
+  // "TE" is written out. Only "te" is the name of a T.
+  const letters = double ?? (CAPITALS.test(word) ? word : SPANISH_LETTERS.get(token(index)));
+  if (!letters) return;
+  const used = double ? 2 : 1;
+  const by = SPELLED_BY.test(token(index + used))
+    ? 1
+    : token(index + used) === "as" && token(index + used + 1) === "in"
+      ? 2
+      : 0;
+  const name = by ? (matches[index + used + by]?.[0] ?? "") : "";
+  if (!/^\p{Lu}\p{Ll}/u.test(name) && !name.startsWith(letters.toLowerCase()))
+    return { letters, used };
+  const spelled = name[0]!.toUpperCase();
+  return { letters: letters.slice(0, -1) + spelled, spelled, used: used + by + 1 };
+}
+
 /** What stands between a word and the next one, or the end. */
 function between(text: string, matches: RegExpExecArray[], index: number): string {
   const here = matches[index]!;
@@ -137,25 +177,26 @@ function between(text: string, matches: RegExpExecArray[], index: number): strin
 }
 
 /**
- * The digits in `text`, in order, with a break wherever another word comes between them. With
- * `codes`, the ones that belong to a code or long number are marked. Those of a price or time in
- * figures count only with `amounts`.
+ * The digits and spelled letters in `text`, in order, with a break wherever another word comes
+ * between them. With `codes`, the ones that belong to a code or long number are marked. Otherwise
+ * this is what a recogniser wrote, and every letter in it is loose. The figures of a price or time
+ * count only with `amounts`.
  */
-function digitsIn(text: string, { codes = false, amounts = false } = {}): Heard[] {
+function signsIn(text: string, { codes = false, amounts = false } = {}): Heard[] {
   const matches = tokenize(text, amounts);
   const tokens = matches.map(([token]) => token.toLowerCase());
   const out: Heard[] = [];
   let run: Heard[] = [];
   let singles = 0;
+  let digits = 0;
   let capitals = false;
   let span: [number, number] | undefined;
   const end = () => {
     // Counting to two, a time or a house number is not a code. "RES 408" is.
-    const digits = run.flatMap(({ digit, loose }) => (loose ? [] : digit!)).join("");
-    const code = singles >= 3 || digits.length >= 5 || (capitals && digits.length >= 3);
+    const code = singles >= 3 || digits >= 5 || (capitals && digits >= 3);
     if (codes && code) {
       const found = {
-        digits,
+        signs: run.flatMap(({ sign, loose }) => (loose ? [] : sign!)).join(""),
         said: text.slice(...span!),
       };
       for (const heard of run) heard.code = found;
@@ -163,27 +204,46 @@ function digitsIn(text: string, { codes = false, amounts = false } = {}): Heard[
     out.push(...run, {});
     run = [];
     singles = 0;
+    digits = 0;
     capitals = false;
     span = undefined;
   };
   const joined = (index: number) => /^[\s-]*$/u.test(between(text, matches, index));
+  /** The words of the code reach from here to there. */
+  const include = (from: number, used: number) => {
+    const last = matches[from + used - 1]!;
+    span = [span?.[0] ?? matches[from]!.index, last.index + last[0].length];
+  };
   for (let index = 0; index < tokens.length; index += 1) {
     const match = matches[index]!;
+    const spelling = lettersAt(matches, index);
+    if (codes && spelling?.spelled) {
+      include(index, spelling.used);
+      run.push({ sign: spelling.spelled });
+      index += spelling.used - 1;
+      continue;
+    }
     const number = numberAt(tokens, index, joined);
     if (number) {
-      const last = matches[index + number.used - 1]!;
-      span = [span?.[0] ?? match.index, last.index + last[0].length];
-      run.push(...[...number.digits].map((digit) => ({ digit })));
+      include(index, number.used);
+      run.push(...[...number.digits].map((sign) => ({ sign })));
+      digits += number.digits.length;
       if (new Set(number.digits).size === 1) singles += number.digits.length;
       index += number.used - 1;
       continue;
     }
     const letters = CAPITALS.test(match[0]);
-    if (letters && match[0].includes("O")) run.push({ digit: "0", loose: true });
-    if (letters && !codes && match[0].includes("O")) continue;
-    if (codes && (letters || match[0].length === 1 || INSIDE_CODE.has(tokens[index]!)))
-      capitals ||= letters && match[0].length > 1;
-    else end();
+    if (letters && match[0].includes("O")) run.push({ sign: "0", loose: true });
+    if (codes) {
+      if (letters || match[0].length === 1 || INSIDE_CODE.has(tokens[index]!))
+        capitals ||= letters && match[0].length > 1;
+      else end();
+      continue;
+    }
+    const heard = spelling?.letters ?? ALONE.get(tokens[index]!) ?? "";
+    run.push(...[...heard].map((sign) => ({ sign, loose: true })));
+    if (spelling) index += spelling.used - 1;
+    if (!letters || !match[0].includes("O")) end();
   }
   end();
   return out;
@@ -191,14 +251,13 @@ function digitsIn(text: string, { codes = false, amounts = false } = {}): Heard[
 
 /** Codes and long numbers in what she meant to say. */
 export const codesIn = (said: string): Code[] => [
-  ...new Set(digitsIn(said, { codes: true }).flatMap(({ code }) => code ?? [])),
+  ...new Set(signsIn(said, { codes: true }).flatMap(({ code }) => code ?? [])),
 ];
 
 /** Also ordinary words, so it is unclear whether a code starts or ends with one: "a 4567". */
 const LETTER_OR_WORD = /^(?:a|e|o|y|i|be|ce|de|ka|te|u)$/iu;
 /** Said inside a code without being part of it. */
 const PASSED_OVER = /^(?:dash|hyphen|gui[oó]n|u[hm]+|e[hm]+|erm?|m+|hm+)$/iu;
-const SPELLED_BY = /^(?:for|like|de|como)$/u;
 
 /**
  * Every code spoken in `text`, as it would be written: "eme de Madrid, tres, dos ceros" is M300.
@@ -230,32 +289,20 @@ export function writtenCodes(text: string, least = 4): string[] {
   };
   for (let index = 0; index < tokens.length; index += 1) {
     const word = matches[index]![0];
-    const pair = `${tokens[index]} ${tokens[index + 1]}`;
-    const double = /^(?:uve doble|doble uve?)$/u.test(pair) ? "W" : SPANISH_LETTERS.get(pair);
+    const spelling = lettersAt(matches, index);
     // "The full one's 300" is not 1300.
     const owns = tokens[index] === "one" && /^['’]\p{L}/u.test(between(spoken, matches, index));
-    const number = double || owns ? undefined : numberAt(tokens, index, joined);
-    const letters =
-      double ?? SPANISH_LETTERS.get(tokens[index]!) ?? (CAPITALS.test(word) ? word : undefined);
+    const number = owns || (spelling?.used ?? 1) > 1 ? undefined : numberAt(tokens, index, joined);
     if (number) {
       parts.push({ text: number.digits });
       index += number.used - 1;
-    } else if (letters) {
-      if (double) index += 1;
-      const by = SPELLED_BY.test(tokens[index + 1] ?? "")
-        ? 2
-        : tokens[index + 1] === "as" && tokens[index + 2] === "in"
-          ? 3
-          : 0;
-      const name = by ? (matches[index + by]?.[0] ?? "") : "";
-      // "D for Delta". The recogniser may take the letter for another, but not the word.
-      const named = /^\p{Lu}\p{Ll}/u.test(name) || name.startsWith(letters.toLowerCase());
-      parts.push(
-        named
-          ? { text: name[0]!.toUpperCase() }
-          : { text: letters, unclear: letters.length > 1 || LETTER_OR_WORD.test(word) },
-      );
-      if (named) index += by;
+    } else if (spelling) {
+      const { letters, spelled, used } = spelling;
+      parts.push({
+        text: letters,
+        unclear: !spelled && (letters.length > 1 || LETTER_OR_WORD.test(word)),
+      });
+      index += used - 1;
     } else if (!PASSED_OVER.test(word)) end();
     // The dots of a hesitation can come inside a code. The end of a sentence cannot.
     if (/(?<!\.)[.!?](?!\.)/u.test(between(spoken, matches, index))) end();
@@ -269,10 +316,10 @@ export function writtenCodes(text: string, least = 4): string[] {
  * a digit too many at either end shows, and so does one bad reading of a code she said twice.
  */
 export function misread(said: string, heard: string): Code[] {
-  const meant = digitsIn(said, { codes: true });
+  const meant = signsIn(said, { codes: true });
   // "Seven oh five" may be written 7:05. In "at 7:05, code 4567" those figures only get in the way.
-  const without = differing(meant, digitsIn(heard));
-  const within = differing(meant, digitsIn(heard, { amounts: true }));
+  const without = differing(meant, signsIn(heard));
+  const within = differing(meant, signsIn(heard, { amounts: true }));
   return [...without].filter((code) => within.has(code));
 }
 
@@ -302,17 +349,17 @@ function differing(meant: Heard[], came: Heard[]): Set<Code> {
     const total = cost[i]![j]!;
     const near = (value: number) => Math.abs(total - value) < 1e-6;
     if (here && there && near(cost[i + 1]![j + 1]! + swap(here, there))) {
-      if (here.code && (extra || here.digit !== there.digit)) wrong.add(here.code);
+      if (here.code && (extra || here.sign !== there.sign)) wrong.add(here.code);
       left = here.code;
       extra = false;
       i += 1;
       j += 1;
     } else if (here && near(cost[i + 1]![j]! + price(here))) {
       if (here.code && !here.loose) wrong.add(here.code);
-      if (!here.digit) [left, extra] = [undefined, false];
+      if (!here.sign) [left, extra] = [undefined, false];
       i += 1;
     } else {
-      if (!there!.digit) [left, extra] = [undefined, false];
+      if (!there!.sign) [left, extra] = [undefined, false];
       else if (!there!.loose) {
         if (left) wrong.add(left);
         extra = true;
@@ -324,10 +371,10 @@ function differing(meant: Heard[], came: Heard[]): Set<Code> {
 }
 
 /** What leaving one out costs. A break costs little: recognisers place them freely. */
-const price = (heard: Heard) => (heard.digit && !heard.loose ? 1 : 0.1);
+const price = (heard: Heard) => (heard.sign && !heard.loose ? 1 : 0.1);
 /** A break is never mistaken for a digit. */
 const swap = (a: Heard, b: Heard) =>
-  a.digit === b.digit ? 0 : a.digit && b.digit && !a.loose && !b.loose ? 1 : Infinity;
+  a.sign === b.sign ? 0 : a.sign && b.sign && !a.loose && !b.loose ? 1 : Infinity;
 
 export const EAR_SAMPLE_RATE_HZ = 24_000;
 
@@ -426,12 +473,12 @@ export function createCodeEar(
     for (const recogniser of RECOGNISERS) {
       if (!allowed()) return;
       heard = await transcribe(recogniser, pcm, locale);
-      const now = new Set(misread(said, heard).map(({ digits }) => digits));
-      missed = missed.filter(({ digits }) => now.has(digits));
+      const now = new Set(misread(said, heard).map(({ signs }) => signs));
+      missed = missed.filter(({ signs }) => now.has(signs));
       if (!missed.length) return;
     }
     for (const slip of missed)
       if (allowed() && (await options.isCode(said, slip.said)))
-        return { code: slip.digits, said: slip.said, heard };
+        return { code: slip.signs, said: slip.said, heard };
   };
 }

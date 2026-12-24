@@ -9,7 +9,7 @@ test("puts the exact words beside each code, with every repeated digit", () => {
     "Order 20418877 (say it as: two zero four, one eight eight, seven seven).",
   );
   expect(withSpokenCodes("Microondas Balay 3CG5172B0, código RES-408", "es-ES")).toBe(
-    "Microondas Balay 3CG5172B0 (se dice así: tres ce ge, cinco uno, siete dos, be cero), código RES-408 (se dice así: erre e ese, guion cuatro cero ocho)",
+    "Microondas Balay 3CG5172B0 (se dice así: tres, ce de Cáceres, ge de Granada, cinco uno, siete dos, be de Barcelona, cero), código RES-408 (se dice así: erre, e de España, ese de Sevilla, guion cuatro cero ocho)",
   );
   expect(withSpokenCodes("Llama al +34 612 345 678.", "es-ES")).toBe(
     "Llama al +34 612 345 678 (se dice así: más tres cuatro, seis uno dos, tres cuatro cinco, seis siete ocho).",
@@ -21,12 +21,21 @@ test("puts the exact words beside each code, with every repeated digit", () => {
     "+34 612345678 (say it as: plus three four, six one two, three four five, six seven eight)",
   );
   expect(withSpokenCodes("#ORD-2026-0042")).toBe(
-    "#ORD-2026-0042 (say it as: O R D, dash two zero, two six, dash zero zero, four two)",
+    "#ORD-2026-0042 (say it as: O R, D for Delta, dash two zero, two six, dash zero zero, four two)",
   );
   for (const text of ["#00745218", "ref:00745218", "(00745218)"])
     expect(withSpokenCodes(text)).toContain(
       "00745218 (say it as: zero zero seven, four five two, one eight)",
     );
+});
+
+test("gives each letter that a phone line garbles its word", () => {
+  expect(withSpokenCodes("Fridge 5WB2203K7, ticket HJK-408")).toBe(
+    "Fridge 5WB2203K7 (say it as: five W, B for Bravo, two two, zero three, K seven), ticket HJK-408 (say it as: H J K, dash four zero eight)",
+  );
+  expect(withSpokenCodes("Nevera 5WB2203K7", "es-ES")).toBe(
+    "Nevera 5WB2203K7 (se dice así: cinco, uve doble de Washington, be de Barcelona, dos dos, cero tres, ka siete)",
+  );
 });
 
 const said = (code: string) => withSpokenCodes(code).match(/: (.*)\)$/)?.[1];
