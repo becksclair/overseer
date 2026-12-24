@@ -151,6 +151,7 @@ export {
   LiveContextMeter,
   LiveSpeakingState,
   liveAppendEvent,
+  liveErrorText,
   liveInterruptInstruction,
 } from "./client.ts";
 export { openAiPrompts, OPENAI_LIVE_PROMPTS, type OpenAiLivePrompts } from "./prompts/index.ts";

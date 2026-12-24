@@ -143,6 +143,7 @@ import {
   liveInterruptInstruction,
   LiveSpeakingState,
   liveAppendEvent,
+  liveErrorText,
 } from "@overseer/provider-openai";
 import {
   AssistantScreenShare,
@@ -2318,14 +2319,8 @@ async function startOpenAiMedia(
         if (!analysisMode.getState().active) void speakPendingOpenAiResults().catch(showError);
         setActivity("listening");
       } else if (value.type === "error") {
-        const failure = value.error as { message?: unknown } | undefined;
-        chatTimeline.append({
-          role: "error",
-          text:
-            typeof failure?.message === "string"
-              ? failure.message
-              : "The voice call reported an error",
-        });
+        const text = liveErrorText(value);
+        if (text) chatTimeline.append({ role: "error", text });
       } else if (value.type === "session.closed") {
         if (openAiMedia === target && !analysisSwapQueue.isSwapping()) {
           screenShare.clear();
