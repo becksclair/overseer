@@ -3688,7 +3688,9 @@ export class OpenAiLiveGateway {
     }
     if (turn.visualAnswer !== "desktop" && !isAnalysisTurn && !turn.analysisForgotten) {
       call.dialogue.push(finished);
-      if (call.dialogue.length > MAX_DIALOGUE_TURNS) call.dialogue.shift();
+      // The worker on a phone call may need a code or a promise from any point of it.
+      if (call.sessionChannel !== "phone_call" && call.dialogue.length > MAX_DIALOGUE_TURNS)
+        call.dialogue.shift();
     }
     // The ledger still stores excluded transcripts. Only publish desktop speech after
     // ordinary routing promotes it. Screen answers never enter dialogue or the ledger.
@@ -6245,29 +6247,28 @@ export class OpenAiLiveGateway {
     }
   }
 
-  /** Builds a concise phone-call handoff prompt with recent call turns for the sandboxed Brain operator. */
+  /** A phone-call handoff for the sandboxed Brain operator, with everything said on the call. */
   private buildPhoneCallDelegationInstruction(call: ActiveCall, latestCallerText?: string): string {
-    const recent = call.dialogue
+    const spoken = call.dialogue
       .filter((entry) => !entry.visual && entry.text.trim().length > 0)
-      .slice(-6)
       .map((entry) => `${entry.role === "user" ? "Caller" : "Assistant"}: ${entry.text.trim()}`);
     const trimmedLatest = latestCallerText?.trim();
     if (
       trimmedLatest &&
-      recent.at(-1) !== `Caller: ${trimmedLatest}` &&
+      spoken.at(-1) !== `Caller: ${trimmedLatest}` &&
       !call.dialogue
         .slice(-2)
         .some((entry) => entry.role === "user" && entry.text.trim() === trimmedLatest)
     ) {
-      recent.push(`Caller: ${trimmedLatest}`);
+      spoken.push(`Caller: ${trimmedLatest}`);
     }
     const openAssistant = call.open.assistant?.text?.trim();
-    if (openAssistant && recent.at(-1) !== `Assistant: ${openAssistant}`) {
-      recent.push(`Assistant: ${openAssistant}`);
+    if (openAssistant && spoken.at(-1) !== `Assistant: ${openAssistant}`) {
+      spoken.push(`Assistant: ${openAssistant}`);
     }
     const header =
-      "Phone call handoff from live voice assistant. Inspect the recent call dialogue and your active call context/playbooks, execute only the tools currently authorized for this call's trust state as needed, and reply concisely with the verified result or action taken.";
-    return recent.length > 0 ? `${header}\n\nRecent call dialogue:\n${recent.join("\n")}` : header;
+      "Phone call handoff from live voice assistant. Inspect the call dialogue and your active call context/playbooks, execute only the tools currently authorized for this call's trust state as needed, and reply concisely with the verified result or action taken.";
+    return spoken.length > 0 ? `${header}\n\nCall dialogue so far:\n${spoken.join("\n")}` : header;
   }
 
   /**
