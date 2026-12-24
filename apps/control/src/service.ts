@@ -6670,7 +6670,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     options.isPhoneCallSession?.(sessionId) !== true &&
     options.sessionTrustTier?.(sessionId) !== "external_phone";
 
-  /** Errand results stay off the phone that carries the public line. */
+  /** Errand results and questions stay off the phone that carries the public line. */
   const onFullLinePhone = (sessionId: string): boolean => {
     const deviceId = ledger.sessionDeviceId(sessionId);
     return deviceId !== null && phoneLineControl.deviceRole(deviceId) === "full_line";
@@ -8218,7 +8218,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       let inboxOnly: true | undefined;
       const mayReceive = (sessionId: string): boolean => {
         if (!isEligibleOwnerChatSession(sessionId)) return false;
-        if (!input.result || !onFullLinePhone(sessionId)) return true;
+        if (!input.offFullLine || !onFullLinePhone(sessionId)) return true;
         inboxOnly = true;
         return false;
       };

@@ -8658,6 +8658,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       researchSources: options.outboundResearchSources,
       preCallResearch: options.preCallResearch,
       deliverOwnerChat: (input) => service.deliverOwnerChatMessage(input),
+      reachesOwnerPhone: () => service.reachesPhone(),
       nowFollowup: () => options.nowFollowup?.(),
       injectLiveCallContext: ({ phoneSessionId, brief, trust }) => {
         const conn = openAiConnections.get(phoneSessionId);
