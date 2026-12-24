@@ -465,6 +465,14 @@ test("the Brain waits for the owner's answer, but hears at once what the owner a
     expect(waiting).toMatchObject({ status: "running", awaitingOwnerApproval: true });
     // Something said between two waits is still unheard when the second one starts.
     await call("wait_agent", { targets: [waiting.agentId] });
+    // Waiting would last until the owner answers a card they want changed.
+    expect(
+      await binding.invoke(
+        "send_input",
+        { target: waiting.agentId, message: "Add dessert" },
+        { toolCallId: "change" },
+      ),
+    ).toMatchObject({ kind: "denied", reason: expect.stringContaining("takes the card away") });
     expect(mail.changes.map((change) => change.state)).toEqual(["waiting"]);
     added = false;
 
