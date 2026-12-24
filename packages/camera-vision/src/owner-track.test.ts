@@ -664,8 +664,11 @@ describe("a followed head", () => {
   test("a covered face keeps the mark and says so", async () => {
     const run = await followed(0.5);
     run.frame([], 0, 1, box(0.5), true);
-    expect(run.shown.at(-1)).toMatchObject({ state: "covered", box: box(0.5) });
+    expect(run.shown.at(-1)).toMatchObject({ state: "covered", box: box(0.5), covered: true });
+    // Once the mark is gone, nobody knows any more whose face that was.
     run.tracker.stop();
+    expect(run.shown.at(-1)!.state).toBe("lost");
+    expect(run.shown.at(-1)!.covered).toBeUndefined();
   });
 
   test("a comparison that ends after the head went out of sight does not bring it back", async () => {

@@ -376,4 +376,17 @@ describe("looking again for an owner who just left the picture", () => {
     expect(found.end).toBe("found");
     expect(found.seconds).toBeLessThan(3);
   });
+
+  test("goes back to a seat beside the end of the range too", () => {
+    const people = [{ pan: 143, tilt: 0, owner: true }];
+    const again = { seat: { pan: 143, tilt: 0 }, left: { pan: 1, tilt: 0 } };
+    expect(simulate({ start: { pan: 145, tilt: 0 }, again, people, zoom: 3 }).end).toBe("found");
+  });
+
+  test("an obstacle right behind the seat is not a hand", () => {
+    // Motors settle a little short of their order, so the seat can be just beyond it.
+    const again = { seat: { pan: 98, tilt: 0 }, left: { pan: -1, tilt: 0 } };
+    for (const obstacle of [93.5, 97.3])
+      expect(simulate({ start: { pan: 60, tilt: 0 }, again, obstacle }).end).toBe("over");
+  });
 });

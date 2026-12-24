@@ -44,6 +44,12 @@ const SAME_MATCH_MS = 100;
 
 const same = (a: HeadAngles, b: HeadAngles) =>
   Math.abs(a.pan - b.pan) < 5 && Math.abs(a.tilt - b.tilt) < 5;
+/** Without the views that look at the same as one before them or one in `seen`. */
+function distinct(views: HeadAngles[], seen: HeadAngles[] = []) {
+  const kept: HeadAngles[] = [];
+  for (const view of views) if (![...seen, ...kept].some((v) => same(v, view))) kept.push(view);
+  return kept;
+}
 const clamp = (value: number, low: number, high: number) => Math.min(high, Math.max(low, value));
 
 /** The nearest view first, but without swinging past everything already seen for every step. */
@@ -114,16 +120,15 @@ function planAgain(
     // One view at 1x zoom. A narrower picture takes more to cover the same width.
     for (let out = step; out - step / 2 < BESIDE; out += step)
       beside.push({ pan: seat.pan + way * out, tilt: seat.tilt });
-  return [onward, seat, ...beside]
-    .map(({ pan, tilt }) => ({
-      pan: clamp(clamp(pan, -PAN_LIMIT, PAN_LIMIT), reach.pan.low, reach.pan.high),
-      tilt: clamp(tilt, reach.tilt.low, reach.tilt.high),
-    }))
-    .filter(
-      (view, i, all) =>
-        // They may be back in their seat by now, also when the round began close to it.
-        (i === 1 || !same(view, start)) && !all.slice(0, i).some((v) => same(v, view)),
-    );
+  return distinct(
+    [onward, seat, ...beside]
+      .map(({ pan, tilt }) => ({
+        pan: clamp(clamp(pan, -PAN_LIMIT, PAN_LIMIT), reach.pan.low, reach.pan.high),
+        tilt: clamp(tilt, reach.tilt.low, reach.tilt.high),
+      }))
+      // They may be back in their seat by now, also when the round began close to it.
+      .filter((view, i) => i === 1 || !same(view, start)),
+  );
 }
 
 export interface Again {
@@ -201,9 +206,7 @@ export function createOwnerSearch(input: {
     goal = reach(goal);
     command[axis] = angle;
     rate[axis] = 0;
-    views = views
-      .map(reach)
-      .filter((view, i, all) => ![goal, ...visited, ...all.slice(0, i)].some((v) => same(v, view)));
+    views = distinct(views.map(reach), [goal, ...visited]);
   }
 
   /** Since when both motors have been still where they were sent. */
@@ -269,8 +272,8 @@ export function createOwnerSearch(input: {
         const stuck = stops[axis].stuck();
         if (stuck) {
           // The way back was free before, so on it a person holds the camera. In a round nearby that
-          // is every turn towards the seat.
-          const back = (home || again) && stuck.side === Math.sign(end[axis] - stuck.angle);
+          // is every turn towards the seat. A stop right beside the seat is no such turn.
+          const back = (home || again) && stuck.side * (end[axis] - stuck.angle) > OFF_DEGREES;
           if (stuck.byHand || back) heldByHand = true;
           else stopAt(axis, stuck.angle, stuck.side);
         }
