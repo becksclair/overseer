@@ -8,7 +8,7 @@ import {
   foregroundCatalog,
   foregroundEfforts,
 } from "./fireworks.ts";
-import type { BrainSpeed } from "@overseer/operator-contract";
+import { openAttachmentsTool, type BrainSpeed } from "@overseer/operator-contract";
 import { requestedModel } from "./requested-model.ts";
 import { startCompletionsFixture } from "./testing/completions-fixture.ts";
 import { freshTestDirectory } from "./testing/test-directory.ts";
@@ -311,6 +311,119 @@ const textAttachment = (value: string) => ({
   dataBase64: Buffer.from(value).toString("base64"),
   sha256: "a".repeat(64),
   sizeBytes: Buffer.byteLength(value),
+});
+
+const uploadPrompt = (commandId: string) => ({
+  kind: "prompt" as const,
+  text: "Read this",
+  commandId,
+  ingestionPolicy: "eligible" as const,
+});
+
+test("uploads named by reference open only into a run that then has no tools", async () => {
+  const limit = 8_000;
+  const key = join(await freshTestDirectory("fireworks-uploads-"), "key");
+  await writeFile(key, "fw_synthetic\n", { mode: 0o600 });
+  const fixture = startCompletionsFixture();
+  const manager = new BrainOperatorManager({
+    systemPrompt: "Synthetic upload test",
+    compaction: { enabled: false, compactAtTokens: limit },
+    fireworksKeyFile: key,
+    fireworksTestBaseUrl: fixture.baseUrl,
+  });
+  const requests: { text: string; tools: string[] }[] = [];
+  const invoked: string[] = [];
+  const tools = {
+    tools: [
+      { name: "spawn_agent", description: "Fixture", inputSchema: openAttachmentsTool.inputSchema },
+    ],
+    invoke: async (name: string) => void invoked.push(name),
+  };
+  let opened = 0;
+  let text = "private α";
+  let whileOpening: (() => Promise<void>) | undefined;
+  const uploads = {
+    files: [{ reference: "upload:1", filename: "a.txt", mime: "text/plain", sizeBytes: 9 }],
+    open: async () => {
+      opened++;
+      await whileOpening?.();
+      return [textAttachment(text)];
+    },
+  };
+  fixture.answer(() => "Synthetic answer");
+  try {
+    const operator = await manager.create("uploads", 1, {
+      instanceId: "fireworks",
+      model: latest,
+      options: [{ id: "reasoningEffort", value: "high" }],
+    });
+    const turn = async (commandId: string, script: string[]) => {
+      const before = requests.length;
+      fixture.inspect((messages, offered) => {
+        const names = offered.map((tool) => tool.function.name);
+        requests.push({ text: JSON.stringify(messages), tools: names });
+        const toolCall = script.shift();
+        // Without the fixture's made-up usage, the conversation counts at its real size.
+        fixture.end({ usage: false, ...(toolCall && { toolCall }) });
+      });
+      const events = await operator.events();
+      const result = await operator.dispatch(uploadPrompt(commandId), { tools, uploads });
+      expect(result.kind).toBe("accepted");
+      for await (const event of events)
+        if (["completed", "failed", "cancelled"].includes(event.kind)) {
+          expect(event.kind).toBe("completed");
+          break;
+        }
+      return requests.slice(before);
+    };
+
+    // Files that must not enter this run are refused before anything is recorded.
+    for (const action of [
+      { ...uploadPrompt("steer"), delivery: "steer" as const },
+      { ...uploadPrompt("both"), attachments: [textAttachment("both")] },
+    ])
+      expect((await operator.dispatch(action, { uploads })).kind).toBe("rejected");
+    const phone = await manager.create("phone", 1, operator.target.model, undefined, {
+      trustTier: "external_phone",
+    });
+    expect((await phone.dispatch(uploadPrompt("phone"), { uploads })).kind).toBe("rejected");
+
+    // A tool still works before the files are open, and none does afterwards.
+    const read = await turn("read", ["spawn_agent", "open_attachments", "spawn_agent"]);
+    expect(read.map((request) => request.tools)).toEqual([
+      ["spawn_agent", "open_attachments"],
+      ["spawn_agent", "open_attachments"],
+      [],
+      [],
+    ]);
+    expect(read.map((request) => request.text.includes("private α"))).toEqual([
+      false,
+      false,
+      true,
+      true,
+    ]);
+    expect(invoked).toEqual(["spawn_agent"]);
+
+    // What the owner adds while the files are being opened keeps its tools, so they stay closed.
+    whileOpening = async () => {
+      const added = { ...uploadPrompt("added"), text: "Wait", delivery: "steer" as const };
+      expect((await operator.dispatch(added, { voiceSteerTools: tools })).kind).toBe("accepted");
+    };
+    const steered = await turn("steered", ["open_attachments"]);
+    expect(opened).toBe(2);
+    for (const request of steered) expect(request.text).not.toContain("private α");
+    expect(steered.at(-1)?.text).toContain("has just added something");
+
+    // Files that would fit an empty conversation but not this one are refused, not a failed run.
+    whileOpening = undefined;
+    text = "x".repeat(limit - 200);
+    const full = await turn("full", ["open_attachments"]);
+    expect(full.at(-1)?.text).toContain("Attachments exceed the available Brain context");
+    expect(full.at(-1)?.tools).toContain("spawn_agent");
+  } finally {
+    await manager.close();
+    fixture.stop();
+  }
 });
 
 test("owner attachments reach only their own DeepSeek request, fenced and outside replay and memory", async () => {

@@ -3867,7 +3867,7 @@ describe("brain driver", () => {
     }
   });
 
-  test("authenticated uploads reach the native Brain as a tool-free turn, with no silent text-only fallback", async () => {
+  test("authenticated uploads are named to the native Brain, and their content leaves its run no tools", async () => {
     const { directory, openLedger, start } = await daemonParts();
     const keyFile = join(directory, "fireworks.key");
     writeFileSync(keyFile, "fw_synthetic\n", { mode: 0o600 });
@@ -3906,9 +3906,14 @@ describe("brain driver", () => {
     const socket = await connect(runtime.port!, sessionId, undefined, clientId);
     const wire: string[] = [];
     fireworks.answer(() => "Files inspected");
-    fireworks.inspect((messages) => {
+    // She opens what the owner attached, then answers.
+    const record = (...[messages, tools]: Parameters<Parameters<typeof fireworks.inspect>[0]>) => {
       wire.push(JSON.stringify(messages));
-    });
+      const offered = tools.some((tool) => tool.function.name === "open_attachments");
+      const opens = offered && messages.at(-1)?.role === "user";
+      fireworks.end(opens ? { toolCall: "open_attachments" } : {});
+    };
+    fireworks.inspect(record);
     const upload = async (name: string, body: string | Buffer) => {
       const response = await fetch(
         `http://127.0.0.1:${runtime.port}/v1/sessions/${sessionId}/attachments`,
@@ -3948,30 +3953,39 @@ describe("brain driver", () => {
           ),
         );
       expect(await send("files", files)).toBe("TaskCompleted");
-      expect(wire[0]).toContain("unique file contents");
-      if (files.length === 2) expect(wire[0]).toContain("data:image/png;base64,");
-      expect(fireworks.requests[0]?.tools).toBe(0);
-      expect(captured(ledger, sessionId)).toEqual([]);
-      expect(
-        await send("bad", [await upload("broken.png", Buffer.from("89504e470d0a1a0a", "hex"))]),
-      ).toBe("TaskFailed");
-      expect(await send("large", [await upload("large.txt", "a".repeat(500000))])).toBe(
-        "TaskFailed",
-      );
-      expect(wire).toHaveLength(1);
-      expect(await send("fresh", [])).toBe("TaskCompleted");
       expect(wire).toHaveLength(2);
-      expect(wire[1]).not.toContain("unique file contents");
-      expect(wire[1]).not.toContain("image_url");
+      expect(wire[0]).toContain(`overseer-file:${files[0]}`);
+      expect(wire[0]).not.toContain("unique file contents");
+      expect(wire[1]).toContain("unique file contents");
+      if (files.length === 2) expect(wire[1]).toContain("data:image/png;base64,");
+      expect(fireworks.requests[1]?.tools).toBe(0);
+      expect(captured(ledger, sessionId)).toEqual([]);
+      // She is told why a file cannot be opened, and still has her tools.
+      const unreadable = resolveSharpModulePath()
+        ? "Cannot prepare this image"
+        : "Image processing is unavailable";
+      for (const [id, name, body, reason] of [
+        ["bad", "broken.png", Buffer.from("89504e470d0a1a0a", "hex"), unreadable],
+        ["large", "large.txt", "a".repeat(500000), "Attachments exceed"],
+      ] as const) {
+        expect(await send(id, [await upload(name, body)])).toBe("TaskCompleted");
+        expect(wire.at(-1)).toContain(reason);
+        expect(fireworks.requests.at(-1)?.tools).toBeGreaterThan(0);
+      }
+      expect(wire).toHaveLength(6);
+      expect(await send("fresh", [])).toBe("TaskCompleted");
+      expect(wire).toHaveLength(7);
+      expect(wire[6]).not.toContain("unique file contents");
+      expect(wire[6]).not.toContain("image_url");
       incomplete = true;
       expect(await send("partial", [await upload("notes.txt", "partial details")])).toBe(
         "TaskCompleted",
       );
-      expect(wire).toHaveLength(3);
+      expect(wire).toHaveLength(9);
       incomplete = false;
-      fireworks.inspect((messages) => {
-        wire.push(JSON.stringify(messages));
-        if (wire.length === 4) {
+      fireworks.inspect((messages, tools) => {
+        record(messages, tools);
+        if (wire.length === 11) {
           ledger.database.exec(`VACUUM INTO '${crash}'`);
           return new Response("No", { status: 400 });
         }
@@ -3979,7 +3993,7 @@ describe("brain driver", () => {
       expect(await send("rejected", [await upload("bad.txt", "rejected details")])).toBe(
         "TaskFailed",
       );
-      expect(wire).toHaveLength(4);
+      expect(wire).toHaveLength(11);
       expect(t3.actions).toHaveLength(0);
     } finally {
       socket.close();
@@ -3991,7 +4005,7 @@ describe("brain driver", () => {
     try {
       await until(() => outcomes(restored, sessionId).length === 6);
       expect(outcomes(restored, sessionId).at(-1)?.type).toBe("TaskFailed");
-      expect(wire).toHaveLength(4);
+      expect(wire).toHaveLength(11);
     } finally {
       await restarted.close();
       restored.close();

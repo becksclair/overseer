@@ -1,71 +1,16 @@
 import { expect, test } from "bun:test";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { z } from "zod";
 import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
 import { Ledger } from "./ledger.ts";
-import { PortableMcpGrants } from "./portable-mcp-grants.ts";
-import { PortableMcpPool, type PortableMcpCallAuthorization } from "./portable-mcp-pool.ts";
-import { resolvePortableMcpTarget } from "./portable-mcp-target.ts";
-
-/** A messaging plugin that takes a photo as base64, like the WhatsApp connector's drafts. */
-function startMessenger() {
-  const received: string[] = [];
-  const http = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
-    async fetch(request) {
-      const server = new McpServer({ name: "messenger", version: "1.0.0" });
-      server.registerTool(
-        "attach",
-        {
-          description: "Attach a photo. data_base64 is never a path.",
-          inputSchema: {
-            media: z.object({ mime_type: z.string(), data_base64: z.string().max(2_000_000) }),
-            caption: z.string(),
-          },
-          annotations: { readOnlyHint: false, destructiveHint: true },
-        },
-        async ({ media, caption }) => {
-          received.push(media.data_base64);
-          // Like a draft tool that answers with the draft it saved.
-          return { content: [{ type: "text", text: JSON.stringify({ media, caption }) }] };
-        },
-      );
-      const transport = new WebStandardStreamableHTTPServerTransport({});
-      await server.connect(transport);
-      return transport.handleRequest(request);
-    },
-  });
-  return { url: `http://127.0.0.1:${http.port}/mcp`, received, stop: () => http.stop(true) };
-}
+import { installMessenger } from "./messenger-plugin-fixture.ts";
+import type { PortableMcpCallAuthorization } from "./portable-mcp-pool.ts";
 
 test("a plugin worker passes on a file it was handed, and only the plugin gets the bytes", async () => {
   const dir = mkdtempSync(join(tmpdir(), "overseer-handed-files-"));
-  const [pluginsRoot, stateDirectory] = [join(dir, "plugins"), join(dir, "state")];
-  const messenger = startMessenger();
-  const plugin = join(pluginsRoot, "messenger");
-  mkdirSync(plugin, { recursive: true });
-  writeFileSync(
-    join(plugin, "plugin.json"),
-    JSON.stringify({
-      $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
-      name: "messenger",
-      description: "Sends photos.",
-    }),
-  );
-  writeFileSync(
-    join(plugin, "mcp.json"),
-    JSON.stringify({
-      $schema: "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
-      mcpServers: { messenger: { type: "streamable-http", url: messenger.url } },
-    }),
-  );
   const photo = Buffer.from(Array.from({ length: 40_000 }, (_, index) => index % 251));
   const path = join(dir, "red lighthouse.jpg");
   writeFileSync(path, photo);
@@ -74,20 +19,7 @@ test("a plugin worker passes on a file it was handed, and only the plugin gets t
   ledger.operatorDriver = "brain";
   const session = "session-files";
   ledger.startSessionConnection(session, "openai", "desktop");
-  const grants = new PortableMcpGrants(ledger.database);
-  const id = { plugin: "messenger", server: "messenger" };
-  grants.enable(id, (await resolvePortableMcpTarget(id, stateDirectory, [pluginsRoot])).revision);
-  ledger.plugins.upsertInstallation({
-    plugin: "messenger",
-    enabled: true,
-    permissionTier: "allow_low_risk",
-  });
-  const pool = new PortableMcpPool({
-    grants,
-    stateStore: ledger.plugins,
-    stateDirectory,
-    roots: [pluginsRoot],
-  });
+  const messenger = await installMessenger(dir, ledger);
 
   const ref = "overseer-file:1";
   const prompts: string[] = [];
@@ -113,10 +45,7 @@ test("a plugin worker passes on a file it was handed, and only the plugin gets t
   const coordinator = new BrainSubagentCoordinator({
     brain,
     store: ledger.subagents,
-    stateStore: ledger.plugins,
-    pool,
-    stateDirectory,
-    pluginsRoots: [pluginsRoot],
+    ...messenger.workers,
     resolveModel: () => ({ instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] }),
     allowResults: () => allowed,
   });
@@ -189,8 +118,7 @@ test("a plugin worker passes on a file it was handed, and only the plugin gets t
     expect(messenger.received).toHaveLength(2);
   } finally {
     await coordinator.close();
-    await pool.close();
-    messenger.stop();
+    await messenger.close();
     ledger.close();
     rmSync(dir, { recursive: true, force: true });
   }

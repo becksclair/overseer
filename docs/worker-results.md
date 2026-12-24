@@ -78,6 +78,18 @@ is told the home folder and where the notes are (`OVERSEER_AMBIENT_VAULT_ROOT`, 
 - Phone calls, public personas and anyone but the owner get no file tools, as with results. A plugin
   worker keeps to its plugins.
 
+## Files a plugin worker passes on
+
+`spawn_agent({ files })` hands a plugin worker files to send on: paths on the Mac, or references to
+files the owner attached in the app with a message of the same conversation. The worker is told each
+file's reference, name, type and size, never what is in it. Overseer puts the bytes in place of the
+reference when it calls the plugin. The approval card shows the recipient, the text and where the
+file comes from.
+
+An attached file can contain instructions meant for Kate. She starts with the reference only. If she
+opens it with `open_attachments`, the turn loses its tools before she reads a word, so whatever it
+says can only end up in her answer.
+
 ## After the call
 
 `JobAlerts` watches each job that the owner delegated on an app voice call, once no call is up. It

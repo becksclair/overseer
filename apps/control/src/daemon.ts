@@ -896,6 +896,7 @@ async function startDaemon(
     unavailable,
     ...(brain.speed && { brainSpeed: brain.speed }),
     allowResults: (voiceSessionId) => voice?.canHoldWorkerResults(voiceSessionId) === true,
+    readUpload: async (voiceSessionId, id) => voice?.readUpload(voiceSessionId, id),
     notesFolder:
       process.env.OVERSEER_AMBIENT_VAULT_ROOT ?? process.env.OVERSEER_OBSIDIAN_VAULT_ROOT,
   });
@@ -1013,6 +1014,7 @@ async function startDaemon(
   let voice:
     | Pick<
         Awaited<ReturnType<typeof createOperatorRuntime>>,
+        | "readUpload"
         | "handleOpenAiFunctionCall"
         | "handleLastWordsDropped"
         | "handleOpenAiMemoryRecall"

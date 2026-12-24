@@ -226,9 +226,11 @@ export async function connect(
     socket.addEventListener("open", () => resolve(), { once: true }),
   );
   const errors: string[] = [];
+  const messages: Record<string, unknown>[] = [];
   const session = Promise.withResolvers<number>();
   socket.addEventListener("message", ({ data }) => {
     const message = JSON.parse(String(data));
+    messages.push(message);
     if (message.type === "session") session.resolve(message.connectionEpoch);
     if (message.type === "error") errors.push(message.error.message);
   });
@@ -237,6 +239,7 @@ export async function connect(
   return {
     epoch,
     errors,
+    messages,
     send: (message: unknown) => socket.send(JSON.stringify(message)),
     close: () => socket.close(),
   };
