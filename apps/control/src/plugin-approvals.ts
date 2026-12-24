@@ -1,8 +1,8 @@
 import { pluginMcpApprovalSchema, type PluginMcpApproval } from "@overseer/protocol";
-import {
-  daemonToolScopeKey,
-  type DaemonApprovalCommand,
-  type DaemonToolScope,
+import type {
+  DaemonApprovalCommand,
+  DaemonToolOwner,
+  DaemonToolScope,
 } from "./daemon-tool-approvals.ts";
 import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
 import { HIDDEN_CONTROL_CHARS, LINE_BREAK_CHARS } from "./approval-display.ts";
@@ -21,6 +21,7 @@ export type PluginApprovalOutcome =
   | "declined"
   | "unanswered"
   | "withdrawn"
+  | "over"
   | "screen_lost"
   | "no_screen"
   | "outdated_app"
@@ -31,6 +32,7 @@ const refusals: Record<Exclude<PluginApprovalOutcome, "approved">, string> = {
   unanswered: "The owner was shown an approval card and it closed with no answer.",
   withdrawn:
     "The approval card was withdrawn before the owner answered: the request it belonged to ended or changed, or another card replaced it.",
+  over: "The request this call belonged to is over.",
   screen_lost: "The screen showing the approval card went away before the owner answered.",
   no_screen: "The owner was not asked: no connected screen can show an approval card right now.",
   outdated_app:
@@ -51,7 +53,7 @@ export type PluginApprovalChange = {
 };
 
 type Pending = {
-  scopeKey: string;
+  owner: DaemonToolOwner;
   card: PluginMcpApproval;
   current(): boolean;
   finish(outcome: PluginApprovalOutcome): void;
@@ -100,11 +102,18 @@ export class PluginApprovals {
     this.#shutdown.abort();
   }
 
-  currentCard(scope: DaemonToolScope): PluginMcpApproval | undefined {
-    const pending = this.#pending.get(scope.sessionId);
-    if (pending && pending.scopeKey === daemonToolScopeKey(scope) && pending.current()) {
-      return pending.card;
-    }
+  #current(owner: DaemonToolOwner): Pending | undefined {
+    const pending = this.#pending.get(owner.sessionId);
+    if (
+      pending?.owner.ownerId === owner.ownerId &&
+      pending.owner.connectionEpoch === owner.connectionEpoch &&
+      pending.current()
+    )
+      return pending;
+  }
+
+  currentCard(owner: DaemonToolOwner): PluginMcpApproval | undefined {
+    return this.#current(owner)?.card;
   }
 
   bind(
@@ -114,6 +123,12 @@ export class PluginApprovals {
     refresh: () => void,
     options: {
       signal?: AbortSignal;
+      /**
+       * Whether the same owner still has this conversation open. A worker can outlive the turn that
+       * started it: the owner may still answer a message it asked about, and it may still look up
+       * what came of it.
+       */
+      ownerStays?: () => boolean;
       onDecision?: (entry: {
         plugin: string;
         server: string;
@@ -143,8 +158,11 @@ export class PluginApprovals {
       if (options.signal) signals.push(options.signal);
       if (callSignal) signals.push(callSignal);
       const signal = signals.length === 1 ? signals[0]! : AbortSignal.any(signals);
-      const valid = () => !signal.aborted && current();
       const withMessage = message !== undefined;
+      const outlivesTurn =
+        withMessage || (decision === "allow" && tool.annotations?.readOnlyHint === true);
+      const valid = () =>
+        !signal.aborted && (current() || (outlivesTurn && options.ownerStays?.() === true));
       const settle = (outcome: PluginApprovalOutcome) => {
         const approved = outcome === "approved";
         if (outcome !== "approved") refuse?.(refusals[outcome]);
@@ -158,7 +176,7 @@ export class PluginApprovals {
         });
         return approved;
       };
-      if (!valid()) return settle("withdrawn");
+      if (!valid()) return settle("over");
       if (decision === "allow") return settle("approved");
       const ready = this.#pending.has(session) ? "busy" : screen(withMessage);
       if (ready !== "ready") return settle(ready);
@@ -242,7 +260,7 @@ export class PluginApprovals {
         }, 100);
         timer.unref?.();
         this.#pending.set(session, {
-          scopeKey: daemonToolScopeKey(scope),
+          owner: scope,
           card,
           current: () => lost() === undefined,
           finish,
@@ -255,23 +273,21 @@ export class PluginApprovals {
     };
   }
 
-  respond(command: DaemonApprovalCommand, scope: DaemonToolScope | undefined, lookup: boolean) {
+  respond(command: DaemonApprovalCommand, owner: DaemonToolOwner | undefined, lookup: boolean) {
     const { approvalId, decision, response } = command.payload;
     if (response !== undefined) {
       throw new Error("Plugin approval requires Approve or Deny.");
     }
     const receipt = this.ledger.commandResult(command);
     if (receipt) return receipt;
-    const pending = this.#pending.get(command.sessionId);
+    const pending = owner && this.#current(owner);
     if (
       lookup ||
       !pending ||
-      !scope ||
-      pending.scopeKey !== daemonToolScopeKey(scope) ||
-      command.connectionEpoch !== scope.connectionEpoch ||
-      command.taskId !== scope.taskId ||
-      approvalId !== pending.card.approvalId ||
-      !pending.current()
+      command.sessionId !== owner.sessionId ||
+      command.connectionEpoch !== owner.connectionEpoch ||
+      command.taskId !== pending.card.taskId ||
+      approvalId !== pending.card.approvalId
     ) {
       throw new Error("Plugin approval is stale or unavailable");
     }

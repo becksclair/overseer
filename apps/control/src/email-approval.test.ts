@@ -61,6 +61,7 @@ async function mailbox(
     sendMs: 0,
     screen: "ready" as PluginApprovalScreen,
     current: true,
+    ownerStays: true,
   };
   const review = { tool: "show_draft", arguments: ["draftId"], digest: "expectedDraftDigest" };
   const build = () => {
@@ -179,6 +180,7 @@ async function mailbox(
     () => state.current,
     () => state.screen,
     () => {},
+    { ownerStays: () => state.ownerStays },
   );
   const runtime = await createPluginSubagentRuntime({
     agentId: "ag_mail",
@@ -356,7 +358,7 @@ test.each<[PluginApprovalScreen, string]>([
 test("a card goes away with its screen or its request, and cannot be approved afterwards", async () => {
   for (const [lose, reason] of [
     [{ screen: "no_screen" }, "went away before the owner answered"],
-    [{ current: false }, "withdrawn before the owner answered"],
+    [{ current: false, ownerStays: false }, "withdrawn before the owner answered"],
   ] as const) {
     await using mail = await mailbox();
     const sending = mail.run(send);
@@ -366,6 +368,27 @@ test("a card goes away with its screen or its request, and cannot be approved af
     expect(() => mail.answer(card.approvalId, "approve")).toThrow("stale");
     expect(mail.state.sent).toEqual([]);
   }
+});
+
+test("a card outlives the turn that asked, and the worker can then check but not act", async () => {
+  await using mail = await mailbox();
+  const sending = mail.run(`${send.replace(/^return /u, "const sent = ")}
+    const seen = await tools.mail.show_draft({ draftId: "D1" });
+    const saved = await tools.mail.save_draft({ text: "More" }).catch((error) => error.message);
+    return { sent, seen, saved };`);
+  const card = await mail.card();
+  mail.state.current = false;
+  await Bun.sleep(250);
+  expect((await mail.card()).approvalId).toBe(card.approvalId);
+  expect(mail.state.sent).toEqual([]);
+
+  mail.answer(card.approvalId, "approve");
+  const reply = await sending;
+  expect(reply.ok).toBe(true);
+  expect(JSON.stringify(reply)).toContain("A draft");
+  expect(JSON.stringify(reply)).toContain("request this call belonged to is over");
+  expect(mail.state.sent).toEqual(["v1"]);
+  expect(mail.state.saved).toBe(0);
 });
 
 test("the owner can take longer to read than the script and the connection would last", async () => {

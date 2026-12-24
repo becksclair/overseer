@@ -1063,14 +1063,14 @@ export class BrainSubagentCoordinator {
       {
         name: SEND_INPUT_TOOL_NAME,
         description:
-          "Send a follow-up instruction or steering message to an existing live subagent by agentId, preserving its loaded skills, discovered tool schemas, and prior context.",
+          "Send a follow-up instruction or steering message to an existing live subagent by agentId, preserving its loaded skills, discovered tool schemas, and prior context. An approval card appears only when the worker asks to send, and shows the message as it was then. If the message changes, tell the worker to ask again, or the owner has no card to answer.",
         inputSchema: sendInputArgsSchema,
         validateRawArguments: true as const,
       },
       {
         name: WAIT_AGENT_TOOL_NAME,
         description:
-          "Wait for one or more running subagents (by agentId) to complete and return their summaries and statuses. One marked awaitingOwnerApproval has a card on the owner's screen: nothing it asks for has happened yet, and only the owner's answer there lets it.",
+          "Wait for one or more running subagents (by agentId) to complete and return their summaries and statuses. One marked awaitingOwnerApproval has a card on the owner's screen: nothing it asks for has happened yet, and only the owner's answer there lets it. The card stays up after your reply, and what came of it reaches you with the owner's next message.",
         inputSchema: waitAgentArgsSchema,
         validateRawArguments: true as const,
       },

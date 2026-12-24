@@ -1,3 +1,4 @@
+import { command as ownerCommand } from "./brain-driver-fixture.ts";
 import { afterEach, describe, expect, jest, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -305,9 +306,10 @@ describe("sending work back to the operator", () => {
     }
   });
 
-  test.each([true, false])(
-    "an email to approve reaches only an app that can show it, and the voice hears what became of it (%j)",
-    async (canShow) => {
+  test.each(["withdrawn", "answered after its task", "not shown"] as const)(
+    "an email to approve reaches only an app that can show it, and the voice hears what became of it (%s)",
+    async (ending) => {
+      const canShow = ending !== "not shown";
       const dir = mkdtempSync(join(tmpdir(), "overseer-voice-email-"));
       const ledger = new Ledger(":memory:");
       ledger.operatorDriver = "brain";
@@ -317,7 +319,7 @@ describe("sending work back to the operator", () => {
       let bound: Parameters<BrainSubagentCoordinator["bind"]>[0] | undefined;
       const bind = brainSubagents.bind.bind(brainSubagents);
       brainSubagents.bind = (params) => bind((bound = params));
-      const { runtime, voiceCall, close, inbox, openAiRealtime } = await voiceTask(
+      const { runtime, voiceCall, close, inbox, openAiRealtime, session, types } = await voiceTask(
         operator,
         { ledger, brainSubagents },
         undefined,
@@ -364,7 +366,8 @@ describe("sending work back to the operator", () => {
             if (approval) return approval;
           }
         };
-        expect((await card()).args.message.text).toBe("Violet text");
+        const shown = await card();
+        expect(shown.args.message.text).toBe("Violet text");
         expect(openAiRealtime.watched.at(-1)?.brief).toContain("It has not been sent");
         expect(JSON.stringify(openAiRealtime.watched)).not.toContain("Violet");
 
@@ -376,6 +379,30 @@ describe("sending work back to the operator", () => {
           instruction: "Also say hello to Theo",
         });
         expect(openAiRealtime.watched).toHaveLength(1);
+
+        if (ending === "answered after its task") {
+          operatorReply(operator, "answer", "The email is waiting for you");
+          operator.emit({
+            kind: "completed",
+            eventId: "done",
+            threadId: operator.target.threadId,
+            lastPromptId: operator.actions.at(-1)!.commandId,
+          });
+          await until(() => types().includes("TaskCompleted"));
+          await Bun.sleep(250);
+          expect(openAiRealtime.watched).toHaveLength(1);
+          inbox.socket.send(
+            JSON.stringify({
+              ...ownerCommand("voice-1", session.connectionEpoch, "approve-email"),
+              taskId: shown.taskId,
+              type: "ApprovalRespond",
+              payload: { approvalId: shown.approvalId, decision: "approve" },
+            }),
+          );
+          expect(await asking).toBeTrue();
+          expect(openAiRealtime.watched.at(-1)?.brief).toContain("The owner approved the card");
+          return;
+        }
 
         abort.abort();
         expect(await asking).toBeFalse();

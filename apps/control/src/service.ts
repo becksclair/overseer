@@ -1803,14 +1803,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
     const task = options.activeToolDispatch?.(sessionId);
     return task && daemonToolScopeForDispatch(sessionId, task, confirmingSocket);
   }
-  function pluginScope(
-    sessionId: string,
-    socket: ServerWebSocket<SocketData>,
-    scope = daemonToolScope(sessionId, socket),
-  ) {
-    const scene = sceneScope(sessionId, socket);
-    return scene && pluginApprovals.currentCard(scene) ? scene : scope;
-  }
   function sceneScope(sessionId: string, socket: ServerWebSocket<SocketData>) {
     if (
       !options.apparition ||
@@ -1970,9 +1962,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const owner = daemonToolOwner(sessionId, socket);
       const scope = owner && daemonToolScope(sessionId, socket);
       if (actionApprovalCards) {
-        const pluginOwner =
-          socket.data.pluginApprovalCards && owner && pluginScope(sessionId, socket, scope);
-        const plugin = pluginOwner ? pluginApprovals.currentCard(pluginOwner) : undefined;
+        const plugin =
+          socket.data.pluginApprovalCards && owner ? pluginApprovals.currentCard(owner) : undefined;
         const message: ActionApprovalControlMessage = {
           type: "action.approval",
           sessionId,
@@ -6468,13 +6459,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
               throw new Error("No plugin approval card is available");
             if (!data.epoch) throw new Error("Control session is incomplete");
             ledger.assertCurrentConnection(command.sessionId, command.provider, data.epoch);
-            if (!daemonToolOwner(command.sessionId, socket))
-              throw new Error("Plugin approval is outside the current owner");
-            const result = pluginApprovals.respond(
-              command,
-              pluginScope(command.sessionId, socket),
-              lookup,
-            );
+            const owner = daemonToolOwner(command.sessionId, socket);
+            if (!owner) throw new Error("Plugin approval is outside the current owner");
+            const result = pluginApprovals.respond(command, owner, lookup);
             options.workGraph?.markDirty(command.sessionId);
             socket.send(JSON.stringify({ type: "command", commandId, ...result }));
             return;
@@ -6967,8 +6954,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         return combineOperatorToolBindings([policyWrapped, guardedCallbackMatch]);
       }
       const initialTrustTier: TrustTier = initialPhoneContext?.trustTier ?? "owner";
-      const isOwnerCurrent = () =>
-        isCurrent() && (!readPhoneContext || !isSandboxedPhoneContext(readPhoneContext()));
+      const ownerTrusted = () => !readPhoneContext || !isSandboxedPhoneContext(readPhoneContext());
+      const isOwnerCurrent = () => isCurrent() && ownerTrusted();
       // Only what is checked with this outlives the call. Cards, screens, devices, phone errands
       // and call controls stay bound to the live connection.
       const jobRuns = () => bindOptions?.afterCall?.jobRuns() === true;
@@ -7313,6 +7300,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 withMessage,
               ),
             refreshCards,
+            { ownerStays: () => sameOwner() && ownerTrusted() },
           )
         : undefined;
       // Its workers may go on with what needs no card. A card needs the owner at the screen.
@@ -8060,7 +8048,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
             metadata: { kind: "coding", expiresAt: new Date(coding.expiresAt).toISOString() },
           });
         }
-        const plugin = pluginApprovals.currentCard(scope);
+      }
+      if (owner) {
+        const plugin = pluginApprovals.currentCard(owner);
         if (plugin) {
           items.push({
             approvalId: plugin.approvalId,
@@ -8075,8 +8065,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
             },
           });
         }
-      }
-      if (owner) {
         const pause = reminderPauses.currentCard(owner, scope);
         if (pause && pause.state === "pending") {
           items.push({
