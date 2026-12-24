@@ -218,6 +218,7 @@ export function buildExternalPublicPhoneInstructions(input: {
     locale === "es-ES"
       ? "Habla en primera persona. Escucha y sigue el hilo, también si te interrumpen o se corrigen. Lo que ocurra en segundo plano es privado. La otra persona te oye hasta que se corta la línea, incluso después de la despedida. end_phone_call es un botón privado para colgar, sin anuncio. Si añaden algo, atiéndelo."
       : "Speak in the first person. Listen and follow the conversation, including interruptions and corrections. Keep internal work private. They can hear you until the line disconnects, even after goodbye. Treat end_phone_call as a private hangup button, with no announcement. Listen if they add something.",
+    personaContracts(locale).spokenCodeRule,
     buildPhoneCallContextBlock({
       callDirection: input.callDirection,
       outboundBrief: input.outboundBrief && withSpokenCodes(input.outboundBrief, locale),
