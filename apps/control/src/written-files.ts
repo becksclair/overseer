@@ -13,6 +13,8 @@ export type WrittenFile = {
   inputsSince: number;
   /** A download the browser has not finished, or a file still being written. */
   unfinished?: true;
+  /** For an unfinished file, how long ago anything last arrived in it. */
+  quietSeconds?: number;
 };
 export type WrittenFiles = {
   /** Call it just before an input is sent. */
@@ -136,7 +138,10 @@ export function watchWrittenFiles(home = homedir(), volumes = "/Volumes"): Writt
         folder: place(path),
         ...(item.isFile() && { bytes: item.size }),
         inputsSince: inputsSince(written, events),
-        ...(unfinished && { unfinished }),
+        ...(unfinished && {
+          unfinished,
+          quietSeconds: Math.max(0, Math.floor((Date.now() - written) / 1000)),
+        }),
       };
     } catch {
       // Moved or removed since, as a save's own temporary file always is.

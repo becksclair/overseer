@@ -214,8 +214,19 @@ describe("files written during a request", () => {
         folder: "Downloads",
         inputsSince: 0,
         unfinished: true,
+        quietSeconds: 0,
       },
     ]);
+  });
+
+  test("a download says how long nothing has arrived in it", async () => {
+    const partial = join(home, "Downloads/report.csv.download");
+    await mkdir(partial);
+    await writeFile(join(partial, "report.csv"), "half");
+    const quiet = () => written.list()?.files[0]?.quietSeconds;
+    await until(() => quiet() === 1);
+    await writeFile(join(partial, "report.csv"), "half and more");
+    await until(() => quiet() === 0);
   });
 
   test("another disk counts, and what does not fit the list is counted", async () => {
