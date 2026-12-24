@@ -1,5 +1,6 @@
 import {
   createOwnerTracker,
+  cutOffFace,
   matchAlignedFaceCropsToOwner,
   extract5KeypointsFromFaceLandmarks,
   computeSimilarityTransform112,
@@ -12,7 +13,7 @@ import {
 } from "@overseer/camera-vision";
 import { createOwnerEmbedder } from "./owner-embedder.ts";
 import { consumeOwnerFrames, readVideoTrack } from "./owner-track-source.ts";
-import type { LandmarkerFrameSource } from "./face-detection.ts";
+import type { FaceBox, LandmarkerFrameSource } from "./face-detection.ts";
 import { fromWallTime } from "./wall-clock.ts";
 import { createOwnerDetector, type OwnerDetector, DETECTOR_LIMIT } from "./owner-detector.ts";
 
@@ -47,8 +48,8 @@ export interface CameraIdentityStartInput {
 
 export interface CameraIdentityRuntimePorts {
   showTrack?(observation: OwnerTrackObservation): void;
-  /** One picture was checked. `faces` counts everybody in it. */
-  looked?(look: { capturedAtMs: number; faces: number }): void;
+  /** One picture was checked. `faces` counts everybody in it, `cut` is one that the edge cuts off. */
+  looked?(look: { capturedAtMs: number; faces: number; cut?: FaceBox }): void;
   loadModels(): Promise<IdentityModelAssets>;
   loadOwnerProfile(): Promise<OwnerEmbedding | null>;
   sendIdentityHint(input: {
@@ -189,7 +190,10 @@ export function createCameraIdentityRuntime(
       if (token !== runToken) return null;
       detecting = false;
       if (revision !== sourceRevision) return null;
-      if (profile && embedder) ports.looked?.({ capturedAtMs, faces: faces.length });
+      if (profile && embedder) {
+        const cut = cutOffFace(faces.map(({ faceBox }) => faceBox));
+        ports.looked?.({ capturedAtMs, faces: faces.length, ...(cut ? { cut } : {}) });
+      }
       const frame = {
         generation: token,
         sequence: decoded?.sequence ?? ++sequence,

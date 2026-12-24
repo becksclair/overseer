@@ -395,14 +395,16 @@ export function createCameraHost(
     },
 
     followLook(input) {
-      const { cameraId, capturedAtMs, faces } = (input ?? {}) as Record<string, unknown>;
+      const { cameraId, capturedAtMs, faces, cut } = (input ?? {}) as Record<string, unknown>;
       const current = session;
       if (!current?.stream || current.cameraId !== cameraId) return;
       if (!sameConnection(ports.connection(), current.connection)) return;
       if (!Number.isFinite(capturedAtMs) || !Number.isSafeInteger(faces)) return;
+      const cutOff = faceBox(cut);
       follow?.look(current.cameraId, {
         capturedAtMs: capturedAtMs as number,
         faces: faces as number,
+        ...(cutOff ? { cut: cutOff } : {}),
       });
     },
 

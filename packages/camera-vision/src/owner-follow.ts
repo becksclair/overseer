@@ -98,6 +98,19 @@ const AXES = {
   },
 } as const;
 
+/** Where the head has to turn to bring this face to a good place in the picture. */
+export function headTowards(
+  head: HeadAngles,
+  box: OwnerFaceBox,
+  magnification: number,
+): HeadAngles {
+  const [x, y] = [(box.xMin + box.xMax) / 2, (box.yMin + box.yMax) / 2];
+  return {
+    pan: head.pan + ((0.5 - x) * AXES.pan.view) / magnification,
+    tilt: head.tilt + ((0.42 - y) * AXES.tilt.view) / magnification,
+  };
+}
+
 const clamp = (value: number, low: number, high: number) => Math.min(high, Math.max(low, value));
 const within = (value: number, most: number) => clamp(value, -most, most);
 

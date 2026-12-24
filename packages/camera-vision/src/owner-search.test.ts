@@ -1,12 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import type { HeadAngles } from "./owner-follow.ts";
-import { type Again, createOwnerSearch } from "./owner-search.ts";
+import { type Again, createOwnerSearch, cutOffFace } from "./owner-search.ts";
 
 interface Person extends HeadAngles {
   /** Matches when compared. A guest never does. */
   owner: boolean;
   /** How many comparisons match by chance or luck. */
   matches?: number;
+  /** Matches while the head turns past them too. */
+  onTheWay?: boolean;
 }
 
 /** The measured motors of a PIXY, people at fixed bearings, 15 looks and 2 comparisons a second. */
@@ -27,15 +29,30 @@ function simulate(options: {
   heldUntil?: number;
   /** How old the reported angles are when they arrive. */
   readbackMs?: number;
+  /** A face was in the picture when the round began, as `box` shows it. */
+  sawAtStart?: boolean;
 }) {
   const { start = { pan: 0, tilt: 0 }, people = [], zoom = 1, readbackMs = 20 } = options;
   const began = 1_000_000;
+  const box = ({ pan, tilt }: HeadAngles, from: HeadAngles) => {
+    const [x, y] = [
+      0.5 - ((pan - from.pan) * zoom) / 51.2,
+      0.5 - ((tilt - from.tilt) * zoom) / 40.2,
+    ];
+    return {
+      xMin: x - 0.06,
+      xMax: x + 0.06,
+      yMin: Math.max(0, y - 0.1),
+      yMax: Math.min(1, y + 0.1),
+    };
+  };
   const search = createOwnerSearch({
     start,
     now: began,
     magnification: zoom,
     ...(options.last ? { last: options.last } : {}),
     ...(options.again ? { again: options.again } : {}),
+    ...(options.sawAtStart ? { cut: cutOffFace(people.map((person) => box(person, start))) } : {}),
   });
   const head = { ...start };
   const heads: HeadAngles[] = [];
@@ -83,15 +100,22 @@ function simulate(options: {
         ({ pan, tilt }) =>
           Math.abs(pan - from.pan) < 23 / zoom && Math.abs(tilt - from.tilt) < 16 / zoom,
       );
-      search.look(now - 90, seen.length);
+      // The top or bottom edge can cut a face off. Then it is seen, but it never matches.
+      const some = people.filter(
+        ({ pan, tilt }) =>
+          Math.abs(pan - from.pan) < 23 / zoom && Math.abs(tilt - from.tilt) < 20 / zoom,
+      );
+      search.look(now - 90, some.length, cutOffFace(some.map((person) => box(person, from))));
       const still = Math.hypot(head.pan - before.pan, head.tilt - before.tilt) < 0.005;
-      if (seen.length && still && now - comparedAt >= 500) {
+      const compared = seen.filter(({ onTheWay }) => still || onTheWay);
+      if (compared.length && now - comparedAt >= 500) {
         comparedAt = now;
-        for (const person of seen) {
+        for (const person of compared) {
           const count = (counts.get(person) ?? 0) + 1;
           counts.set(person, count);
-          if (person.owner && count <= (person.matches ?? Infinity) && search.match(now - 90))
-            end = "found";
+          const matches = person.owner && count <= (person.matches ?? Infinity);
+          const sighting = { box: box(person, from), capturedAtMs: now - 90 };
+          if (matches && search.match(now - 90, sighting)) end = "found";
         }
       }
     }
@@ -207,9 +231,53 @@ describe("looking for the owner", () => {
       search.measured("tilt", now, goal.tilt);
     }
     // The page turns its clock into wall time for every report, which is not exact.
-    expect(search.match(now)).toBe(false);
-    expect(search.match(now + 0.4)).toBe(false);
-    expect(search.match(now + 480)).toBe(true);
+    const match = (at: number) =>
+      search.match(at, {
+        box: { xMin: 0.4, xMax: 0.6, yMin: 0.3, yMax: 0.5 },
+        capturedAtMs: at,
+      });
+    expect(match(now)).toBe(false);
+    expect(match(now + 0.4)).toBe(false);
+    expect(match(now + 480)).toBe(true);
+  });
+
+  test("looks up at a face that the edge of the picture cuts off", () => {
+    // Seen on a real PIXY: it began at -10, and the owner stood in front of it.
+    const people = [{ pan: -5, tilt: 8, owner: true }];
+    const found = simulate({ start: { pan: 0, tilt: -10 }, people, sawAtStart: true });
+    expect(found.end).toBe("found");
+    expect(found.seconds).toBeLessThan(2);
+
+    const further = simulate({
+      start: { pan: 0, tilt: -10 },
+      people: [{ pan: 85, tilt: 8, owner: true }],
+    });
+    expect(further.end).toBe("found");
+    expect(further.seconds).toBeLessThan(simulate({ start: { pan: 0, tilt: -10 } }).seconds / 2);
+  });
+
+  test("turns back to an owner who matched while it turned past them", () => {
+    const missed: unknown[] = [];
+    for (let pan = -140; pan <= 140; pan += 7)
+      for (const tilt of [-4, 8])
+        for (const readbackMs of [20, 140]) {
+          const people = [{ pan, tilt, owner: true, onTheWay: true }];
+          const found = simulate({ people, readbackMs });
+          if (found.end !== "found" || Math.abs(found.head.pan - pan) > 23)
+            missed.push({ pan, tilt, readbackMs, end: found.end, at: found.head.pan });
+        }
+    expect(missed).toEqual([]);
+  });
+
+  test("chance matches on the way delay it only once for each place", () => {
+    const guest = { pan: 27, tilt: 0, owner: true, matches: 1, onTheWay: true };
+    const people = [guest, { pan: -120, tilt: 0, owner: true }];
+    const found = simulate({ people });
+    expect(found.end).toBe("found");
+    expect(found.head.pan).toBeLessThan(-97);
+    const round = simulate({ people: [guest] });
+    expect(round.end).toBe("over");
+    expect(round.seconds).toBeLessThan(47);
   });
 
   test("a guest who is seen first does not end it", () => {

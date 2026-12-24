@@ -142,13 +142,13 @@ export function bindCamera(elements: CameraElements): BoundCameraController {
   }
 
   /** While the owner is out of sight, the main process also has to know what was looked at in vain. */
-  function reportLook(look: CameraLook) {
+  function reportLook({ capturedAtMs, ...look }: CameraLook) {
     if (!activeRun?.shared || following() === "paused") return;
     if (following() === "following" && ownerInSight) return;
     void window.overseer.camera.followLook({
       cameraId: activeRun.cameraId,
-      capturedAtMs: toWallTime(look.capturedAtMs),
-      faces: look.faces,
+      capturedAtMs: toWallTime(capturedAtMs),
+      ...look,
     });
   }
 

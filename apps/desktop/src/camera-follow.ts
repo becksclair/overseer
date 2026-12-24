@@ -38,6 +38,8 @@ export interface OwnerSighting {
 export interface CameraLook {
   capturedAtMs: number;
   faces: number;
+  /** One that the top or bottom of the picture cuts off. */
+  cut?: OwnerFaceBox;
 }
 
 /** Only `call-ended` may turn the camera's own Tracking back on. */
@@ -116,7 +118,7 @@ interface Run {
   freeAt?: number;
   retryAt: number;
   /** Nobody has matched yet since the call or Follow began. The first look of that wait. */
-  waiting?: { since?: number };
+  waiting?: { since?: number; cut?: OwnerFaceBox | undefined };
   starting?: Promise<void>;
   /** Turning following off takes this away, so a takeover already on its way is given back. */
   attempt?: symbol;
@@ -279,12 +281,14 @@ export function createCameraFollow(ports: CameraFollowPorts) {
     // They can match while the camera changes mode.
     if (sighting || !current.waiting) show(current, "following");
     else {
+      const { cut } = current.waiting;
       settle(current);
       lease.search = createOwnerSearch({
         start: angles,
         now: ports.now(),
         magnification: Math.max(1, lease.magnification),
         ...(last ? { last } : {}),
+        cut,
       });
     }
     void steer(current, lease).catch(() => lost(current, lease, ""));
@@ -448,14 +452,15 @@ export function createCameraFollow(ports: CameraFollowPorts) {
     held: (capturedAtMs: number) => run?.state === "searching" || capturedAtMs <= heldUntil,
 
     /** Every picture that was checked, with or without a face. */
-    look(cameraId: string, { capturedAtMs, faces }: CameraLook) {
+    look(cameraId: string, { capturedAtMs, faces, cut }: CameraLook) {
       const current = run;
       if (!current || current.cameraId !== cameraId || current.forgotten) return;
       const { lease } = current;
-      lease?.search?.look(capturedAtMs, faces);
+      lease?.search?.look(capturedAtMs, faces, cut);
       if (lease && faces) lease.faceAt = capturedAtMs;
       const { waiting } = current;
       const waited = waiting ? capturedAtMs - (waiting.since ??= capturedAtMs) : 0;
+      if (waiting) waiting.cut = cut;
       if (current.lease || current.starting || !enabled || ports.now() < current.retryAt) return;
       // The Follow button has to be there before the owner is in view.
       if (!current.state || current.state === "unavailable") {
@@ -481,7 +486,7 @@ export function createCameraFollow(ports: CameraFollowPorts) {
       const { lease } = current;
       if (sighting && !lease) settle(current);
       if (lease?.search) {
-        if (!sighting || !lease.search.match(sighting.strongAtMs ?? 0)) return;
+        if (!sighting || !lease.search.match(sighting.strongAtMs ?? 0, sighting)) return;
         followFrom(current, lease);
       }
       if (lease) {

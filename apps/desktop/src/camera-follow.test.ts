@@ -513,6 +513,19 @@ describe("looking for the owner at the start of a call", () => {
     expect(Math.abs(f.app.pan - found)).toBeLessThan(5);
   });
 
+  test("looks up at a face that the top of the picture cuts off", async () => {
+    const f = fixture();
+    f.open();
+    const cut = { xMin: 0.5, xMax: 0.6, yMin: 0, yMax: 0.13 };
+    for (let i = 0; i < 80 && f.app.tilt < 10; i++) {
+      f.follow.look(CAMERA, { capturedAtMs: 1_000_000 + i * 70, faces: 1, cut });
+      await f.pass(70);
+    }
+    expect(f.states).toEqual(["ready", "searching"]);
+    expect(f.app.tilt).toBeGreaterThan(10);
+    expect(Math.abs(f.app.pan)).toBeLessThan(5);
+  });
+
   test("looks around once, comes back and gives Tracking back", async () => {
     const f = await searching();
     await f.pass(45_000, undefined, nobody);
