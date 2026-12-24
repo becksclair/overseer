@@ -184,7 +184,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     }
   },
   sendApprovalBrief: (senders, screen) => {
-    if (!senders.length) return "Sending a message needs no approval card now.";
+    if (!senders.length) return "No enabled plugin asks for approval to send a message now.";
     const names = new Intl.ListFormat("en-GB").format(senders.map(({ name }) => name));
     const draft = senders.every(({ draftsFreely }) => draftsFreely)
       ? " Preparing a draft takes none."

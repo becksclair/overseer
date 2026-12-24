@@ -118,7 +118,7 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
   },
   sendApprovalBrief: (senders, screen) => {
     if (!senders.length)
-      return "Ahora enviar un mensaje no necesita ninguna tarjeta de aprobación.";
+      return "Ahora ningún plugin activo pide aprobación para enviar un mensaje.";
     const names = new Intl.ListFormat("es-ES").format(senders.map(({ name }) => name));
     const draft = senders.every(({ draftsFreely }) => draftsFreely)
       ? " Preparar un borrador no la requiere."

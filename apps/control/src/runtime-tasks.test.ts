@@ -536,7 +536,7 @@ describe("sending work back to the operator", () => {
       senders = [];
       changed();
       await until(() => facts().length === 4);
-      expect(facts()[3]).toBe("Sending a message needs no approval card now.");
+      expect(facts()[3]).toBe("No enabled plugin asks for approval to send a message now.");
     } finally {
       await close();
     }

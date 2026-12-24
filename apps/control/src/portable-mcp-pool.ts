@@ -11,6 +11,7 @@ import {
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/cfworker";
 import type { OutgoingMessage } from "@overseer/protocol";
 import { validateHeaderValue } from "node:http";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { preferLocalCamKontrol } from "./cam-kontrol-mcp.ts";
 import { protectText } from "./diagnostic-note.ts";
@@ -459,12 +460,19 @@ export class PortableMcpPool {
   ): Promise<{ changed: boolean } | undefined> {
     if (this.hasActiveWork(id.plugin) || this.#replacements.has(id.plugin)) return undefined;
     return this.#trackWork(id.plugin, async () => {
-      const before = this.#grants.get(id)?.toolsRevision;
-      const { toolsRevision } = await this.#ensureConnected(id, {
+      const saved = () => this.#stateStore.getCachedTools(id.plugin, id.server);
+      const before = saved();
+      await this.#ensureConnected(id, {
         forceRefreshCatalog: true,
         signal: options.signal,
       });
-      return { changed: toolsRevision !== before };
+      const after = saved();
+      // This version may also read more from an unchanged list than the one that saved it.
+      return {
+        changed:
+          after?.toolsRevision !== before?.toolsRevision ||
+          !isDeepStrictEqual(after?.tools, before?.tools),
+      };
     });
   }
 

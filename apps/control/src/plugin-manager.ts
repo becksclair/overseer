@@ -649,9 +649,10 @@ export class PluginManager {
     request: PluginInstallRequest,
     context: { allowLocalPaths: boolean },
   ): Promise<PluginsSnapshot> {
-    return this.#runSerialized(async () => {
-      const updating = "update" in request && request.update === true;
-      const plugin = await this.#install(updating ? { ...request, replace: true } : request, {
+    const updating = "update" in request && request.update === true;
+    let plugin!: string;
+    const installed = await this.#runSerialized(async () => {
+      plugin = await this.#install(updating ? { ...request, replace: true } : request, {
         allowLocalPaths: context.allowLocalPaths,
         ...(updating && {
           admit: (replacement: PluginReplacement) => {
@@ -663,6 +664,8 @@ export class PluginManager {
       this.options.stateStore.clearUpdate(plugin);
       return this.#emitChange();
     });
+    if (updating || request.replace) this.#warmTools(plugin).catch(() => undefined);
+    return installed;
   }
 
   /** Install or replace one package. Call only while holding the mutation queue. */
