@@ -15,7 +15,7 @@ const reviewedSend = z.object({
   tool: z.string().min(1),
   arguments: z.array(z.string().min(1)),
   digest: z.string().min(1),
-  /** The argument values that make a call a send. Every call is one when this is left out. */
+  /** The argument values that make a call a send, for required enums. Without this every call is one. */
   when: z.record(z.string(), z.string()).optional(),
   otherwise: z
     .object({
