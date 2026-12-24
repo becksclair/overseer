@@ -100,6 +100,13 @@ export function bucketAngleOffset(signedOffsetDeg: number): LookRayBucket {
   return "behind";
 }
 
+/** The same pose some time later: its position has aged with it. */
+export function agePose(pose: FramePose, elapsedMs: number): FramePose {
+  if (!pose.location) return pose;
+  const ageMs = (pose.location.ageMs ?? 0) + Math.max(0, elapsedMs);
+  return { ...pose, location: { ...pose.location, ageMs } };
+}
+
 export function assessLookRayQuality(
   pose: FramePose | undefined,
   options?: LookRayOptions,

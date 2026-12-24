@@ -2,6 +2,7 @@ import type { FramePose } from "@overseer/camera-vision";
 import {
   type LookRayOptions,
   type LookRayResult,
+  agePose,
   assessLookRayQuality,
   formatLookRayContext,
   rankPlacesInLookRay,
@@ -142,10 +143,12 @@ export class LookRayPlacesResolver {
 
     const lookup = existing ?? this.startLookup(sessionId, center);
     const places = await awaitWithSignal(lookup.promise, signal);
+    // The position kept aging during the search.
+    const aged = agePose(pose!, this.now() - currentTime);
     if (places !== undefined) {
-      return this.buildResult(pose, places, false);
+      return this.buildResult(aged, places, false);
     }
-    return this.fallbackResult(sessionId, pose);
+    return this.fallbackResult(sessionId, aged);
   }
 
   peekCached(sessionId: string, pose: FramePose | undefined): PeekedLookRayPlaces | undefined {

@@ -59,6 +59,26 @@ test("resolve returns unusable immediately without searching", async () => {
   expect(searches).toBe(0);
 });
 
+test("a position that expires during the search names no place", async () => {
+  for (const [searchMs, usable] of [
+    [1_000, true],
+    [1_001, false],
+  ] as const) {
+    let now = 0;
+    const resolver = new LookRayPlacesResolver({
+      now: () => now,
+      search: async () => {
+        now += searchMs;
+        return defaultPlaces;
+      },
+    });
+    const position = pose({ location: { ...pose().location!, ageMs: 29_000 } });
+    const { result, context } = await resolver.resolve("s1", position);
+    expect(result.candidates.length > 0).toBe(usable);
+    expect(context !== undefined).toBe(usable);
+  }
+});
+
 test("resolve fetches once then re-ranks cached places for heading turns", async () => {
   const clock = createClock();
   const centers: Coordinates[] = [];
